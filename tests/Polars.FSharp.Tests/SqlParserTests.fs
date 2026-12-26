@@ -272,10 +272,33 @@ module SqlParserTests =
 
     [<Fact>]
     let ``Unsupported forms are refused by name`` () =
-        Assert.StartsWith("NATURAL joins are not supported", (fails "SELECT * FROM a NATURAL JOIN b").Message)
-        Assert.StartsWith("Named windows are not supported", (fails "SELECT sum(x) OVER w FROM t").Message)
         Assert.StartsWith("Row values are not supported", (fails "SELECT (a, b) FROM t").Message)
         Assert.StartsWith("Table functions are not supported", (fails "SELECT * FROM read_parquet('x')").Message)
+
+    [<Fact>]
+    let ``Casts by ::, TRIM and POSITION, FILTER, WITHIN GROUP, the WINDOW clause, QUALIFY and NATURAL joins are read`` () =
+        // x::type is a cast, tighter than a sign and than arithmetic.
+        Assert.Equal(expr "-(CAST(a AS INTEGER)) + CAST(CAST(b AS DECIMAL(7, 2)) AS BIGINT)", expr "-a::integer + b::decimal(7,2)::bigint")
+        Assert.Equal(expr "CAST(m['k'] AS DOUBLE PRECISION)", expr "m['k']::double precision")
+        // The ISO forms are the functions.
+        Assert.Equal(expr "ltrim(s, 'x')", expr "TRIM(LEADING 'x' FROM s)")
+        Assert.Equal(expr "rtrim(s)", expr "trim(trailing from s)")
+        Assert.Equal(expr "trim(s, 'xy')", expr "TRIM('xy' FROM s)")
+        Assert.Equal(expr "trim(s, 'xy')", expr "TRIM(BOTH 'xy' FROM s)")
+        Assert.Equal(expr "strpos(s, 'a' || b)", expr "POSITION('a' || b IN s)")
+        Assert.Equal(expr "quantile_cont(x, 0.5)", expr "percentile_cont(0.5) WITHIN GROUP (ORDER BY x)")
+        // Printed as they are read.
+        for text in
+            [ "SELECT count(*) FILTER (WHERE (a > 1)) OVER (PARTITION BY b) FROM t"
+              "SELECT sum(x) OVER w, rank() OVER (w ORDER BY y) FROM t WINDOW w AS (PARTITION BY a), v AS (w ORDER BY b ROWS UNBOUNDED PRECEDING) QUALIFY (rank() OVER v = 1)"
+              "SELECT a FROM (t NATURAL JOIN u)"
+              "SELECT a FROM ((t NATURAL LEFT JOIN u) NATURAL FULL JOIN v)" ] do
+            Assert.Equal(text, formatted text)
+        // The Spark expression profile reads none of them.
+        let spark text = (Assert.Throws<SqlException>(fun () -> SqlParser.parseExpression SqlDialect.SparkExpression text |> ignore)).Message
+        Assert.StartsWith("The :: cast is not supported", spark "a::int")
+        Assert.StartsWith("FILTER clauses are not supported", spark "count(a) FILTER (WHERE a > 1)")
+        Assert.StartsWith("Named windows are not supported", spark "sum(a) OVER w")
 
     [<Fact>]
     let ``Backticks quote names in the Spark expression dialect only`` () =

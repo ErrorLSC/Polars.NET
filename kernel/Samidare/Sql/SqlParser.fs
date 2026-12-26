@@ -326,9 +326,17 @@ module internal SqlParser =
                     this.CommaList(fun () -> this.GroupingItem())
                 else []
             let having = if this.AcceptWord "HAVING" then Some(this.Expression()) else None
-            if this.IsWord "WINDOW" || this.IsWord "QUALIFY" then
-                this.Fail($"{this.Peek.Text.ToUpperInvariant()} clauses are not supported", this.Peek.Span)
-            { Distinct = distinct; Items = items; From = from; Where = where; GroupBy = groupBy; Having = having; Span = this.SpanFrom start }
+            let windows =
+                if this.AcceptWord "WINDOW" then
+                    this.CommaList(fun () ->
+                        let name = this.Identifier "after WINDOW"
+                        this.ExpectWord("AS", "after a window's name")
+                        if not (this.IsSymbol "(") then this.Expected("'(' and the window", "after AS")
+                        name, this.Window())
+                else []
+            let qualify = if this.AcceptWord "QUALIFY" then Some(this.Expression()) else None
+            { Distinct = distinct; Items = items; From = from; Where = where; GroupBy = groupBy; Having = having; Windows = windows; Qualify = qualify
+              Span = this.SpanFrom start }
 
         member this.SelectItem() : SqlSelectItem =
             let start = this.Peek.Span.Start
@@ -421,6 +429,7 @@ module internal SqlParser =
                     this.Advance() |> ignore
                     left <- SqlTableRef.Join(left, this.LateralQuery(this.Peek.Span.Start, "after APPLY"), kind, condition, this.SpanFrom start)
                 | None ->
+                let mutable natural = false
                 let kind =
                     if this.AcceptWord "JOIN" then Some SqlJoinKind.Inner
                     elif this.IsWord "INNER" then
@@ -436,13 +445,26 @@ module internal SqlParser =
                         this.AcceptWord "OUTER" |> ignore
                         this.ExpectWord("JOIN", $"after {side}")
                         Some(match side with "LEFT" -> SqlJoinKind.Left | "RIGHT" -> SqlJoinKind.Right | _ -> SqlJoinKind.Full)
-                    elif this.IsWord "NATURAL" then this.Fail("NATURAL joins are not supported", this.Peek.Span, "Name the columns with USING (...) or ON.")
+                    elif this.IsWord "NATURAL" then
+                        this.Advance() |> ignore
+                        natural <- true
+                        if this.AcceptWord "JOIN" then Some SqlJoinKind.Inner
+                        elif this.AcceptWord "INNER" then
+                            this.ExpectWord("JOIN", "after NATURAL INNER")
+                            Some SqlJoinKind.Inner
+                        elif this.IsWord "LEFT" || this.IsWord "RIGHT" || this.IsWord "FULL" then
+                            let side = this.Advance().Text.ToUpperInvariant()
+                            this.AcceptWord "OUTER" |> ignore
+                            this.ExpectWord("JOIN", $"after NATURAL {side}")
+                            Some(match side with "LEFT" -> SqlJoinKind.Left | "RIGHT" -> SqlJoinKind.Right | _ -> SqlJoinKind.Full)
+                        else this.Expected("JOIN, or LEFT, RIGHT, FULL or INNER JOIN", "after NATURAL")
                     else None
                 match kind with
                 | Some kind ->
                     let right = this.TablePrimary()
                     let condition =
-                        if kind = SqlJoinKind.Cross then SqlJoinCondition.None
+                        if natural then SqlJoinCondition.Natural
+                        elif kind = SqlJoinKind.Cross then SqlJoinCondition.None
                         elif this.AcceptWord "ON" then SqlJoinCondition.On(this.Expression())
                         elif this.AcceptWord "USING" then
                             if not (this.IsSymbol "(") then this.Expected("'(' and the joined columns", "after USING")
@@ -626,11 +648,14 @@ module internal SqlParser =
         member this.Postfix() : SqlExpr =
             let start = this.Peek.Span.Start
             let mutable e = this.Primary()
-            while this.IsSymbol "[" do
-                this.Advance() |> ignore
-                let key = this.Expression()
-                if not (this.AcceptSymbol "]") then this.Expected("']'", "to close the subscript")
-                e <- this.Node(SqlExprKind.Subscript(e, key), start)
+            while this.IsSymbol "[" || this.IsSymbol "::" do
+                if this.Advance().Text = "[" then
+                    let key = this.Expression()
+                    if not (this.AcceptSymbol "]") then this.Expected("']'", "to close the subscript")
+                    e <- this.Node(SqlExprKind.Subscript(e, key), start)
+                else
+                    // `x::type` is CAST(x AS type); it binds tighter than a sign (`-1::INTEGER` negates the cast).
+                    e <- this.Node(SqlExprKind.Cast(e, this.TypeName(), false), start)
             e
 
         member this.Primary() : SqlExpr =
@@ -727,7 +752,37 @@ module internal SqlParser =
                             subject :: this.CommaList(fun () -> this.Expression())
                         else [ subject ])
                 let name = [ { Text = word.Text; Quoted = false; Span = word.Span } ]
-                this.Node(SqlExprKind.Function { Name = name; Distinct = false; Star = false; Arguments = arguments; IgnoreNulls = false; Over = None }, start)
+                this.Node(SqlExprKind.Function { Name = name; Distinct = false; Star = false; Arguments = arguments; IgnoreNulls = false; Filter = None; Over = None }, start)
+            // TRIM([BOTH | LEADING | TRAILING] [characters] FROM x) as well as trim(x[, characters]).
+            | SqlTokenKind.Word when not dialect.IsSpark && this.IsWord "TRIM" && this.IsSymbol("(", 1) ->
+                let word = this.Advance()
+                let functionName, arguments =
+                    this.Parenthesized(fun () ->
+                        let side =
+                            if this.AcceptWord "LEADING" then Some "ltrim"
+                            elif this.AcceptWord "TRAILING" then Some "rtrim"
+                            elif this.AcceptWord "BOTH" then Some "trim"
+                            else None
+                        let functionName = defaultArg side "trim"
+                        if this.AcceptWord "FROM" then functionName, [ this.Expression() ]
+                        else
+                            let first = this.Expression()
+                            if this.AcceptWord "FROM" then functionName, [ this.Expression(); first ]
+                            elif side.IsSome then this.Expected("FROM", "in TRIM(... FROM text)")
+                            elif this.AcceptSymbol "," then functionName, first :: this.CommaList(fun () -> this.Expression())
+                            else functionName, [ first ])
+                let name = [ { Text = functionName; Quoted = false; Span = word.Span } ]
+                this.Node(SqlExprKind.Function { Name = name; Distinct = false; Star = false; Arguments = arguments; IgnoreNulls = false; Filter = None; Over = None }, start)
+            // POSITION(text IN x): where the text starts in x, counted from 1.
+            | SqlTokenKind.Word when not dialect.IsSpark && this.IsWord "POSITION" && this.IsSymbol("(", 1) ->
+                let word = this.Advance()
+                let arguments =
+                    this.Parenthesized(fun () ->
+                        let search = this.Binary 5
+                        this.ExpectWord("IN", "in POSITION(text IN value)")
+                        [ this.Expression(); search ])
+                let name = [ { Text = "strpos"; Quoted = false; Span = word.Span } ]
+                this.Node(SqlExprKind.Function { Name = name; Distinct = false; Star = false; Arguments = arguments; IgnoreNulls = false; Filter = None; Over = None }, start)
             | SqlTokenKind.Word when this.IsWord "EXTRACT" && this.IsSymbol("(", 1) ->
                 this.Advance() |> ignore
                 let field, expr =
@@ -775,20 +830,57 @@ module internal SqlParser =
                 | Some i, None
                 | None, Some i -> i
                 | None, None -> false
-            if this.IsWord "FILTER" && this.IsSymbol("(", 1) then
-                this.Fail("FILTER clauses are not supported", this.Peek.Span, "Write the condition in a CASE inside the aggregate.")
+            // percentile_cont(fraction) WITHIN GROUP (ORDER BY x) is quantile_cont(x, fraction), and percentile_disc alike.
+            let name, arguments =
+                if not dialect.IsSpark && this.IsWord "WITHIN" && this.IsWord("GROUP", 1) then
+                    let within = this.Peek.Span
+                    this.Advance() |> ignore
+                    this.Advance() |> ignore
+                    let quantile =
+                        match name with
+                        | [ n ] when n.Text.Equals("percentile_cont", StringComparison.OrdinalIgnoreCase) -> "quantile_cont"
+                        | [ n ] when n.Text.Equals("percentile_disc", StringComparison.OrdinalIgnoreCase) -> "quantile_disc"
+                        | _ -> this.Fail("WITHIN GROUP is read after percentile_cont() and percentile_disc() only", within)
+                    if not (this.IsSymbol "(") then this.Expected("'(' and ORDER BY", "after WITHIN GROUP")
+                    let order =
+                        this.Parenthesized(fun () ->
+                            this.ExpectWord("ORDER", "in WITHIN GROUP (ORDER BY value)")
+                            this.ExpectWord("BY", "after ORDER")
+                            this.OrderItem())
+                    if order.Direction = SqlSortDirection.Descending then
+                        this.Fail("WITHIN GROUP orders ascending here", order.Span, "Order ascending, and count the fraction from the other end.")
+                    [ { name.Head with Text = quantile } ], order.Expr :: arguments
+                else name, arguments
+            let filter =
+                if this.IsWord "FILTER" && this.IsSymbol("(", 1) then
+                    if dialect.IsSpark then this.Fail("FILTER clauses are not supported", this.Peek.Span, "Write the condition in a CASE inside the aggregate.")
+                    this.Advance() |> ignore
+                    Some(
+                        this.Parenthesized(fun () ->
+                            this.ExpectWord("WHERE", "in FILTER (WHERE condition)")
+                            this.Expression()))
+                else None
             let over =
                 if this.AcceptWord "OVER" then
-                    if not (this.IsSymbol "(") then
-                        this.Fail("Named windows are not supported", this.Peek.Span, "Write the window in parentheses after OVER.")
-                    Some(this.Window())
+                    if this.IsSymbol "(" then Some(this.Window())
+                    elif dialect.IsSpark then this.Fail("Named windows are not supported", this.Peek.Span, "Write the window in parentheses after OVER.")
+                    else
+                        // A window of the WINDOW clause, as it is.
+                        let named = this.Identifier "after OVER"
+                        Some { Base = Some named; PartitionBy = []; OrderBy = []; Frame = None; Span = named.Span }
                 else None
-            this.Node(SqlExprKind.Function { Name = name; Distinct = distinct; Star = star; Arguments = arguments; IgnoreNulls = ignoreNulls; Over = over }, start)
+            this.Node(SqlExprKind.Function { Name = name; Distinct = distinct; Star = star; Arguments = arguments; IgnoreNulls = ignoreNulls; Filter = filter; Over = over }, start)
 
         member this.Window() : SqlWindow =
             let start = this.Peek.Span.Start
-            let partitionBy, orderBy, frame =
+            let named, partitionBy, orderBy, frame =
                 this.Parenthesized(fun () ->
+                    // A window of the WINDOW clause this one builds on: a name before the window's own clauses.
+                    let named =
+                        if not dialect.IsSpark && this.AtName()
+                           && not (this.IsWord "PARTITION" || this.IsWord "ORDER" || this.IsWord "ROWS" || this.IsWord "RANGE" || this.IsWord "GROUPS") then
+                            Some(this.Identifier "in a window")
+                        else None
                     let partitionBy =
                         if this.AcceptWord "PARTITION" then
                             this.ExpectWord("BY", "after PARTITION")
@@ -801,8 +893,8 @@ module internal SqlParser =
                         else []
                     let frame =
                         if this.IsWord "ROWS" || this.IsWord "RANGE" || this.IsWord "GROUPS" then Some(this.Frame()) else None
-                    partitionBy, orderBy, frame)
-            { PartitionBy = partitionBy; OrderBy = orderBy; Frame = frame; Span = this.SpanFrom start }
+                    named, partitionBy, orderBy, frame)
+            { Base = named; PartitionBy = partitionBy; OrderBy = orderBy; Frame = frame; Span = this.SpanFrom start }
 
         member this.Frame() : SqlFrame =
             let start = this.Peek.Span.Start

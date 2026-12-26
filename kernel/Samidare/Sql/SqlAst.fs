@@ -8,7 +8,8 @@ namespace Kaminari.Samidare.Sql
 /// keys equal in a row keep the first position and the last value), `CAST(x AS MAP(K, V))` / `MAP<K, V>` (a map to a
 /// map), `element_at(m, k)` (the value, as Spark and Trino give it; DuckDB gives a list of it), `map_contains_key`
 /// (DuckDB's `map_contains`), `cardinality` (BIGINT), `map_keys` and `map_values` (lists, selected as they are); maps
-/// compare, sort, group and join entry by entry, in entry order (as DuckDB).
+/// compare, sort, group and join entry by entry, in entry order (as DuckDB); `x::type` for `CAST(x AS type)`; QUALIFY
+/// (a condition over the rows the window functions have ranked, after HAVING and before DISTINCT).
 [<RequireQualifiedAccess>]
 type internal SqlDialect =
     | Standard
@@ -147,10 +148,14 @@ and internal SqlFunctionCall =
       /// `IGNORE NULLS`, written inside the parentheses (`lag(x IGNORE NULLS)`) or after them (`lag(x) IGNORE NULLS`);
       /// false for `RESPECT NULLS` and when not written.
       IgnoreNulls: bool
+      /// `FILTER (WHERE condition)` after an aggregate: the rows it aggregates.
+      Filter: SqlExpr option
       Over: SqlWindow option }
 
 and internal SqlWindow =
-    { PartitionBy: SqlExpr list
+    { /// The window of the query's WINDOW clause this one names (`OVER w`) or builds on (`OVER (w ORDER BY x)`).
+      Base: SqlIdentifier option
+      PartitionBy: SqlExpr list
       OrderBy: SqlOrderItem list
       Frame: SqlFrame option
       Span: SqlSpan }
@@ -214,6 +219,10 @@ and internal SqlSelect =
       Where: SqlExpr option
       GroupBy: SqlGroupingItem list
       Having: SqlExpr option
+      /// `WINDOW w AS (...), ...`: the windows OVER names, each over those before it.
+      Windows: (SqlIdentifier * SqlWindow) list
+      /// `QUALIFY condition`: over the rows as selected, window functions included.
+      Qualify: SqlExpr option
       Span: SqlSpan }
 
 and [<RequireQualifiedAccess>] internal SqlSelectItem =
@@ -244,6 +253,8 @@ and [<RequireQualifiedAccess>] internal SqlJoinKind =
 and [<RequireQualifiedAccess>] internal SqlJoinCondition =
     | On of SqlExpr
     | Using of SqlIdentifier list
+    /// NATURAL JOIN: USING the columns both sides name.
+    | Natural
     /// CROSS JOIN.
     | None
 

@@ -107,11 +107,19 @@ module internal SqlFormat =
                     (if call.Distinct then "DISTINCT " else "")
                     + (call.Arguments |> List.map expression |> join ", ")
                     + (if call.IgnoreNulls then " IGNORE NULLS" else "")
-            let over = call.Over |> Option.map (fun w -> " OVER (" + window w + ")") |> Option.defaultValue ""
-            $"{qualified call.Name}({arguments}){over}"
+            let filter = call.Filter |> Option.map (fun f -> " FILTER (WHERE " + expression f + ")") |> Option.defaultValue ""
+            let over =
+                match call.Over with
+                | Some { Base = Some named; PartitionBy = []; OrderBy = []; Frame = None } -> " OVER " + name named
+                | Some w -> " OVER (" + window w + ")"
+                | None -> ""
+            $"{qualified call.Name}({arguments}){filter}{over}"
 
     and private window (w: SqlWindow) =
-        [ if not w.PartitionBy.IsEmpty then yield "PARTITION BY " + (w.PartitionBy |> List.map expression |> join ", ")
+        [ match w.Base with
+          | Some named -> yield name named
+          | None -> ()
+          if not w.PartitionBy.IsEmpty then yield "PARTITION BY " + (w.PartitionBy |> List.map expression |> join ", ")
           if not w.OrderBy.IsEmpty then yield "ORDER BY " + (w.OrderBy |> List.map orderItem |> join ", ")
           match w.Frame with
           | Some frame -> yield frameText frame
@@ -167,8 +175,10 @@ module internal SqlFormat =
                 | SqlJoinKind.Right -> "RIGHT JOIN"
                 | SqlJoinKind.Full -> "FULL JOIN"
                 | SqlJoinKind.Cross -> "CROSS JOIN"
+            let kindText = if condition = SqlJoinCondition.Natural then "NATURAL " + kindText else kindText
             let conditionText =
                 match condition with
+                | SqlJoinCondition.Natural -> ""
                 | SqlJoinCondition.On e -> " ON " + expression e
                 | SqlJoinCondition.Using columns -> " USING (" + (columns |> List.map name |> join ", ") + ")"
                 | SqlJoinCondition.None -> ""
@@ -198,6 +208,11 @@ module internal SqlFormat =
           if not s.GroupBy.IsEmpty then yield "GROUP BY " + (s.GroupBy |> List.map groupingItem |> join ", ")
           match s.Having with
           | Some h -> yield "HAVING " + expression h
+          | None -> ()
+          if not s.Windows.IsEmpty then
+              yield "WINDOW " + (s.Windows |> List.map (fun (n, w) -> name n + " AS (" + window w + ")") |> join ", ")
+          match s.Qualify with
+          | Some q -> yield "QUALIFY " + expression q
           | None -> () ]
         |> join " "
 

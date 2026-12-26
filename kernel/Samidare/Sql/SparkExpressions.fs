@@ -771,24 +771,18 @@ module internal SparkExpressions =
             i <- i + run
         if ok && out.Length > 0 then Some(out.ToString()) else None
 
-    let private daysOf (date: ScalarExpr) = cast date LogicalTypes.Int32
-    let private dateOfDays (days: ScalarExpr) = cast days LogicalTypes.Date
-    let private part (f: ScalarFunction) (e: ScalarExpr) = cast (fn f [ e ] LogicalTypes.Int32) LogicalTypes.Int32
+    let private part = SqlFunctions.datePart
 
     /// The first day of a date's year, quarter, month or week (Monday).
     let private truncateDate (cx: SparkContext) (span: SqlSpan) (unit: string) (date: ScalarExpr) =
-        let back (f: ScalarFunction) = dateOfDays (bin BinaryOp.Subtract (daysOf date) (bin BinaryOp.Subtract (part f date) (i32 1)))
-        match unit.ToUpperInvariant() with
-        | "YEAR" | "YYYY" | "YY" -> back ScalarFunction.DtOrdinalDay
-        | "MONTH" | "MM" | "MON" -> back ScalarFunction.DtDay
-        | "WEEK" -> back ScalarFunction.DtWeekday
-        | "QUARTER" ->
-            let monthStart = back ScalarFunction.DtDay
-            let intoQuarter = bin BinaryOp.Modulo (bin BinaryOp.Subtract (part ScalarFunction.DtMonth date) (i32 1)) (i32 3)
-            let back' (months: int) = fn ScalarFunction.DtOffsetMonths [ monthStart; i32 -months ] LogicalTypes.Date
-            ScalarExpr.Conditional(bin BinaryOp.Eq intoQuarter (i32 0), monthStart,
-                ScalarExpr.Conditional(bin BinaryOp.Eq intoQuarter (i32 1), back' 1, back' 2))
-        | _ -> fail cx span $"'{unit}' is not a unit of trunc()" (Some "Units: YEAR, QUARTER, MONTH, WEEK.")
+        let canonical =
+            match unit.ToUpperInvariant() with
+            | "YYYY" | "YY" -> "YEAR"
+            | "MM" | "MON" -> "MONTH"
+            | other -> other
+        match SqlFunctions.truncateDate canonical date with
+        | Some truncated -> truncated
+        | None -> fail cx span $"'{unit}' is not a unit of trunc()" (Some "Units: YEAR, QUARTER, MONTH, WEEK.")
 
     // ----------------------------------------------------------------------------------------------------------
     // Expressions
@@ -1184,11 +1178,7 @@ module internal SparkExpressions =
         | "least" ->
             if args.Length < 2 then fail cx span $"{name}() takes at least 2 arguments" None
             let values, t = combine $"compare {name}() arguments of" args
-            // Nulls are skipped; NaN is above every number, as the engine's comparisons order it.
-            let pick (a: ScalarExpr) (b: ScalarExpr) =
-                let ordered = ScalarExpr.Conditional(bin (if name = "greatest" then BinaryOp.GtEq else BinaryOp.LtEq) a b, a, b)
-                ScalarExpr.Conditional(isNull a, b, ScalarExpr.Conditional(isNull b, a, ordered))
-            value (values |> List.map (fun v -> v.Expr) |> List.reduce pick) t
+            value (SqlFunctions.extreme (name = "greatest") (values |> List.map (fun v -> v.Expr))) t
         | "length"
         | "char_length"
         | "character_length" ->
@@ -1238,14 +1228,7 @@ module internal SparkExpressions =
             let separator = stringArg 0
             // Null values are skipped (all null: the empty string).
             let items = args.Tail |> List.mapi (fun i v -> (asText cx (argSpan (i + 1)) v).Expr)
-            let joined =
-                items
-                |> List.fold
-                    (fun (acc: ScalarExpr) (x: ScalarExpr) ->
-                        ScalarExpr.Conditional(isNull x, acc,
-                            ScalarExpr.Conditional(isNull acc, x, bin BinaryOp.StringConcat (bin BinaryOp.StringConcat acc (str separator)) x)))
-                    (lit (LiteralValue.Null LogicalTypes.String))
-            str' (ScalarExpr.Coalesce [ joined; str "" ])
+            str' (SqlFunctions.joinedSkippingNulls separator items)
         | "trim"
         | "ltrim"
         | "rtrim" ->
@@ -1270,11 +1253,7 @@ module internal SparkExpressions =
             let n = max 0 (wholeLiteral 1)
             let pad = if args.Length = 3 then stringArg 2 else " "
             if pad.Length <> 1 then fail cx (argSpan 2) $"{name}() pads with one character in this version" None
-            // Longer text is cut to n characters (from the start).
-            let cut = fn ScalarFunction.Slice [ s; i64 0L; i64 (int64 n) ] LogicalTypes.String
-            let padded = fn (if name = "lpad" then ScalarFunction.PadStart else ScalarFunction.PadEnd) [ s; i32 n; str pad ] LogicalTypes.String
-            let long = bin BinaryOp.GtEq (cast (fn ScalarFunction.LenChars [ s ] LogicalTypes.UInt32) LogicalTypes.Int64) (i64 (int64 n))
-            str' (ScalarExpr.Conditional(long, cut, padded))
+            str' (SqlFunctions.padded (name = "lpad") s n pad)
         | "startswith"
         | "endswith"
         | "contains" ->
@@ -1326,14 +1305,8 @@ module internal SparkExpressions =
                 // Java's conversion: saturated, NaN 0 (the IR's floating-to-integer cast).
                 value (cast (fn (if floor then ScalarFunction.Floor else ScalarFunction.Ceil) [ v.Expr ] v.Type) LogicalTypes.Int64) LogicalTypes.Int64
             | SqlTypeClass.Decimal(p, s) ->
-                let t = SqlTypes.decimal (min SqlTypes.maxPrecision (p - s + 1), 0)
-                // The nearest whole number (the engine's cast rounds), then one step down (floor) or up (ceil) where it
-                // lies on the other side; compared at the value's scale, one digit wider.
-                let whole = cast v.Expr t
-                let wider = SqlTypes.decimal (min SqlTypes.maxPrecision (p + 1), s)
-                let past = bin (if floor then BinaryOp.Gt else BinaryOp.Lt) (cast whole wider) (cast v.Expr wider)
-                let step = bin (if floor then BinaryOp.Subtract else BinaryOp.Add) (cast whole wider) (ScalarExpr.Cast(lit (LiteralValue.Decimal 1m), wider, false))
-                value (ScalarExpr.Conditional(past, cast step t, whole)) t
+                let whole, t = SqlFunctions.wholeDecimal floor v.Expr p s
+                value whole t
             | _ -> nullOf LogicalTypes.Int64
         | "pmod" ->
             arity [ 2 ]

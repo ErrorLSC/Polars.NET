@@ -151,9 +151,10 @@ module internal SqlQueries =
     let private join left right (keys: (ScalarExpr * ScalarExpr) list) kind =
         LogicalPlan.Join(left, right, keys |> List.map fst, keys |> List.map snd, kind, None, JoinKeyCoalescing.KeepBoth, false, true)
 
-    /// Rewrites the column names an expression holds (not inside subqueries): SELECT aliases in ORDER BY.
-    let rec private substitute (f: SqlName -> SqlExpr option) (e: SqlExpr) : SqlExpr =
-        let s = substitute f
+    /// Rewrites the column names and the windows an expression holds (not inside subqueries): SELECT aliases in ORDER
+    /// BY, the windows of a WINDOW clause.
+    let rec private rewrite (f: SqlName -> SqlExpr option) (window: SqlWindow -> SqlWindow) (e: SqlExpr) : SqlExpr =
+        let s = rewrite f window
         let kind =
             match e.Kind with
             | SqlExprKind.Column name ->
@@ -183,13 +184,55 @@ module internal SqlQueries =
                 SqlExprKind.Function
                     { call with
                         Arguments = List.map s call.Arguments
+                        Filter = Option.map s call.Filter
                         Over =
                             call.Over
                             |> Option.map (fun w ->
+                                let w = window w
                                 { w with
                                     PartitionBy = List.map s w.PartitionBy
                                     OrderBy = w.OrderBy |> List.map (fun o -> { o with Expr = s o.Expr }) }) }
         { e with Kind = kind }
+
+    let private substitute (f: SqlName -> SqlExpr option) (e: SqlExpr) : SqlExpr = rewrite f id e
+
+    /// A query's WINDOW clause written into the windows that name it: `OVER w` is w, `OVER (w ORDER BY x)` w with an
+    /// order of its own (w has none) and a frame of its own. A window of the clause may build on those before it.
+    let private namedWindows (t: SqlTranslation) (s: SqlSelect) (orderBy: SqlOrderItem list) : SqlSelect * SqlOrderItem list =
+        if s.Windows.IsEmpty then s, orderBy
+        else
+            let resolve (defined: (SqlIdentifier * SqlWindow) list) (w: SqlWindow) : SqlWindow =
+                match w.Base with
+                | None -> w
+                | Some named ->
+                    match defined |> List.tryFind (fun (n, _) -> SqlNames.matches named n.Text) with
+                    | None -> fail t named.Span $"No window named {named.Text} in this query" (Some "Name it in the WINDOW clause before the window that builds on it.")
+                    | Some(_, definition) ->
+                        if not w.PartitionBy.IsEmpty then
+                            fail t w.Span $"A window over {named.Text} cannot partition again" (Some $"Write PARTITION BY where {named.Text} is defined.")
+                        if not w.OrderBy.IsEmpty && not definition.OrderBy.IsEmpty then
+                            fail t w.Span $"A window over {named.Text} cannot order again: {named.Text} has an ORDER BY" None
+                        if w.Frame.IsSome && definition.Frame.IsSome then
+                            fail t w.Span $"A window over {named.Text} cannot take another frame: {named.Text} has one" None
+                        { Base = None
+                          PartitionBy = definition.PartitionBy
+                          OrderBy = (if definition.OrderBy.IsEmpty then w.OrderBy else definition.OrderBy)
+                          Frame = (if w.Frame.IsSome then w.Frame else definition.Frame)
+                          Span = w.Span }
+            let defined =
+                s.Windows
+                |> List.fold
+                    (fun (defined: (SqlIdentifier * SqlWindow) list) (name: SqlIdentifier, w: SqlWindow) ->
+                        if defined |> List.exists (fun (n, _) -> SqlNames.matches name n.Text) then
+                            fail t name.Span $"The window {name.Text} is defined twice" None
+                        defined @ [ name, resolve defined w ])
+                    []
+            let written = rewrite (fun _ -> None) (resolve defined)
+            { s with
+                Items = s.Items |> List.map (function SqlSelectItem.Expr(e, alias) -> SqlSelectItem.Expr(written e, alias) | wildcard -> wildcard)
+                Qualify = Option.map written s.Qualify
+                Windows = [] },
+            orderBy |> List.map (fun o -> { o with Expr = written o.Expr })
 
     /// The name a SELECT item shows: its alias, a column's name, otherwise its text.
     let private displayName (t: SqlTranslation) (e: SqlExpr) (alias: SqlIdentifier option) =
@@ -645,7 +688,18 @@ module internal SqlQueries =
             let lCols, rCols = relationColumns lr, relationColumns rr
             match kind, condition with
             | SqlJoinKind.Cross, _ -> LogicalPlan.Join(lp, rp, [], [], JoinKind.Cross, None, JoinKeyCoalescing.KeepBoth, false, true), relations
-            | _, SqlJoinCondition.Using names ->
+            | _, (SqlJoinCondition.Using _ | SqlJoinCondition.Natural) ->
+                let names =
+                    match condition with
+                    | SqlJoinCondition.Using names -> names
+                    | _ ->
+                        // The columns both sides name, in the left side's order.
+                        let named (relations: SqlRelation list) =
+                            relations |> List.collect (fun r -> r.Columns) |> List.filter (fun c -> c.Unqualified) |> List.map (fun c -> c.Name) |> List.distinct
+                        let right = named rr
+                        match named lr |> List.filter (fun l -> right |> List.exists (fun r -> String.Equals(l, r, StringComparison.OrdinalIgnoreCase))) with
+                        | [] -> fail t span "NATURAL JOIN: the two sides share no column name" (Some "Name the columns to join on with ON, or write CROSS JOIN for every pair of rows.")
+                        | shared -> shared |> List.map (fun n -> { Text = n; Quoted = false; Span = span })
                 let scope (rs: SqlRelation list) = { Relations = rs; Outer = None }
                 let find (rs: SqlRelation list) (n: SqlIdentifier) side =
                     match SqlNames.resolve (scope rs) [ n ] with
@@ -756,7 +810,7 @@ module internal SqlQueries =
         let onOf (nodes: FromNode list) (e: SqlExpr) = bindCondition t env (nodes |> List.collect relationsOf) "in a JOIN condition" e
         match ref with
         | SqlTableRef.Join(left, right, ((SqlJoinKind.Inner | SqlJoinKind.Cross) as kind), condition, _) when
-            (match condition with SqlJoinCondition.Using _ -> false | _ -> true)
+            (match condition with SqlJoinCondition.Using _ | SqlJoinCondition.Natural -> false | _ -> true)
             ->
             let withLeft = extend t env (items, conditions) left
             let joined, conditions = extend t env withLeft right
@@ -931,6 +985,7 @@ module internal SqlQueries =
     // ----------------------------------------------------------------------------------------------------------
 
     and private bindSelect (t: SqlTranslation) (env: SqlEnvironment) (s: SqlSelect) (orderBy: SqlOrderItem list) : SqlBound =
+        let s, orderBy = namedWindows t s orderBy
         let from =
             s.From
             |> List.fold
@@ -977,6 +1032,7 @@ module internal SqlQueries =
             not s.GroupBy.IsEmpty || s.Having.IsSome
             || selectExprs |> List.exists (fst >> SqlExpressions.containsAggregate)
             || orderBy |> List.exists (fun o -> SqlExpressions.containsAggregate o.Expr)
+            || s.Qualify |> Option.exists SqlExpressions.containsAggregate
 
         // The value each SELECT item names, bound by `bindItem`, and the plan the items are evaluated over.
         let outputsOf (bindItem: SqlExpr -> SqlValue) =
@@ -1152,7 +1208,25 @@ module internal SqlQueries =
                         hidden.Add((name, v))
                         Choice2Of2 name, item)
 
-        // The plan: input, grouping, HAVING, the items (and hidden sort keys), DISTINCT, ORDER BY.
+        // QUALIFY: a condition over the rows as selected, a hidden item the rows are filtered by (SELECT aliases in it
+        // stand for their expressions).
+        let qualify =
+            s.Qualify
+            |> Option.map (fun q ->
+                // (A column of the FROM comes before a SELECT item of its name, as in GROUP BY.)
+                let aliasOrColumn (name: SqlName) =
+                    match SqlNames.resolve scope name with
+                    | SqlResolution.NotFound _ -> aliasExpr name
+                    | _ -> None
+                let v = SqlExpressions.bind selectBinder (substitute aliasOrColumn q)
+                match SqlTypes.classify v.Type with
+                | SqlTypeClass.Boolean ->
+                    let name = t.Fresh "qualify"
+                    hidden.Add((name, { v with Expr = twoValuedInUnderOr v.Expr }))
+                    name
+                | _ -> fail t q.Span "QUALIFY needs a condition" None)
+
+        // The plan: input, grouping, HAVING, the items (and hidden sort keys), QUALIFY, DISTINCT, ORDER BY.
         let columns = outputs |> List.map (fun (name, v, _) -> { Name = name; Internal = t.Fresh name; Type = v.Type })
         let items = (List.map2 (fun (o: SqlOutput) (_, v: SqlValue, _) -> o.Internal, v.Expr) columns outputs) @ (hidden |> Seq.map (fun (n, v) -> n, v.Expr) |> List.ofSeq)
         let projected =
@@ -1161,7 +1235,7 @@ module internal SqlQueries =
             let inlined =
                 match keylessInline with
                 // A window reads the row the aggregates give.
-                | Some writeIn when having.IsNone && not (items |> List.exists (snd >> ScalarExprOps.containsWindow)) ->
+                | Some writeIn when having.IsNone && qualify.IsNone && not (items |> List.exists (snd >> ScalarExprOps.containsWindow)) ->
                     let items = items |> List.map (fun (n, e) -> n, writeIn e)
                     if items |> List.forall (snd >> ScalarExprOps.aggregatesRows) then Some(LogicalPlan.Project(input, items)) else None
                 | _ -> None
@@ -1171,6 +1245,8 @@ module internal SqlQueries =
                 let source = match grouped with Some g -> g input | None -> input
                 let source = match having with Some h -> LogicalPlan.Filter(source, h) | None -> source
                 LogicalPlan.Project(source, items)
+        let projected = match qualify with Some name -> LogicalPlan.Filter(projected, col name) | None -> projected
+        // (With DISTINCT, the rows are distinct by their items: the hidden condition is true on every row left.)
         let distinct = if s.Distinct then LogicalPlan.Distinct(projected, None, DistinctKeep.Any, false) else projected
         let sorted =
             if orders.IsEmpty then distinct

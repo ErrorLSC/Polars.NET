@@ -55,13 +55,22 @@ module internal SqlExpressions =
     let private boolLit b = value (lit (LiteralValue.Bool b)) LogicalTypes.Boolean
 
     let private aggregateNames =
-        set [ "count"; "sum"; "avg"; "min"; "max"; "stddev"; "stddev_samp"; "stddev_pop"; "variance"; "var_samp"; "var_pop" ]
+        set [ "count"; "sum"; "avg"; "min"; "max"; "stddev"; "stddev_samp"; "stddev_pop"; "variance"; "var_samp"; "var_pop"
+              "median"; "quantile_cont"; "quantile_disc"; "bool_and"; "bool_or"; "every"; "any_value"; "count_if" ]
     let private rankNames = set [ "rank"; "dense_rank"; "row_number" ]
+    /// Window functions placing a row among its partition's rows.
+    let private distributionNames = set [ "ntile"; "percent_rank"; "cume_dist" ]
     /// Window functions reading other rows' values.
     let private navigationNames = set [ "lag"; "lead"; "first_value"; "last_value" ]
     let private scalarNames =
         set [ "abs"; "round"; "upper"; "lower"; "substr"; "substring"; "left"; "right"; "concat"; "coalesce"; "nullif"; "length"; "char_length"; "isnan"; "grouping"
-              "map"; "element_at"; "map_contains_key"; "map_contains"; "cardinality"; "map_keys"; "map_values" ]
+              "map"; "element_at"; "map_contains_key"; "map_contains"; "cardinality"; "map_keys"; "map_values"
+              "character_length"; "octet_length"; "trim"; "ltrim"; "rtrim"; "replace"; "strpos"; "instr"; "lpad"; "rpad"; "reverse"; "starts_with"; "ends_with"
+              "contains"; "concat_ws"; "split_part"; "ifnull"; "greatest"; "least"
+              "floor"; "ceil"; "ceiling"; "trunc"; "sign"; "mod"; "sqrt"; "cbrt"; "exp"; "ln"; "log"; "log10"; "log2"; "power"; "pow"; "pi"; "degrees"; "radians"
+              "sin"; "cos"; "tan"; "asin"; "acos"; "atan"; "atan2"; "sinh"; "cosh"; "tanh"
+              "date_trunc"; "date_part"; "datepart"; "date_diff"; "datediff"; "last_day"
+              "year"; "quarter"; "month"; "day"; "dayofmonth"; "dayofweek"; "dayofyear"; "hour"; "minute"; "second" ]
 
     let private functionName (call: SqlFunctionCall) =
         match call.Name with
@@ -79,6 +88,7 @@ module internal SqlExpressions =
         | SqlExprKind.Function call when isAggregateCall call -> true
         | SqlExprKind.Function call ->
             call.Arguments |> List.exists containsAggregate
+            || call.Filter |> Option.exists containsAggregate
             || (call.Over
                 |> Option.exists (fun w -> w.PartitionBy |> List.exists containsAggregate || w.OrderBy |> List.exists (fun o -> containsAggregate o.Expr)))
         | _ -> children e |> List.exists containsAggregate
@@ -109,6 +119,7 @@ module internal SqlExpressions =
             Option.toList operand @ (whens |> List.collect (fun (t, v) -> [ t; v ])) @ Option.toList otherwise
         | SqlExprKind.Function call ->
             call.Arguments
+            @ Option.toList call.Filter
             @ (call.Over |> Option.map (fun w -> w.PartitionBy @ (w.OrderBy |> List.map (fun o -> o.Expr))) |> Option.defaultValue [])
 
     /// Whether an expression holds a window function, a subquery or grouping() (none is a grouping key).
@@ -249,6 +260,145 @@ module internal SqlExpressions =
     let private expectNumeric (binder: SqlBinder) (span: SqlSpan) (what: string) (v: SqlValue) =
         if not (SqlTypes.isNumeric v.Type || SqlTypes.isNull v.Type) then
             fail binder span $"{what} needs a number, not a value of type {SqlTypes.display v.Type}" None
+
+    /// The fields EXTRACT and date_part() read.
+    let private dateFields = "YEAR, QUARTER, MONTH, DAY, DOY, DOW, ISODOW, HOUR, MINUTE, SECOND"
+
+    /// A field of a date or a timestamp as an INTEGER: `EXTRACT(field FROM v)`, `date_part('field', v)`, `year(v)`.
+    /// DOW counts from Sunday, 0; ISODOW from Monday, 1.
+    let private datePartOf (binder: SqlBinder) (span: SqlSpan) (operandSpan: SqlSpan) (what: string) (field: string) (v: SqlValue) : SqlValue =
+        let kind = SqlTypes.classify v.Type
+        match kind with
+        | SqlTypeClass.Date
+        | SqlTypeClass.Timestamp
+        | SqlTypeClass.Null ->
+            // (The engine counts a part in 8 or 16 bits, which `month * 100` leaves: each is made an INTEGER.)
+            let part (f: ScalarFunction) = SqlFunctions.datePart f v.Expr
+            // A date's time is midnight.
+            let timePart (f: ScalarFunction) =
+                if kind = SqlTypeClass.Date then SqlFunctions.datePart f (ScalarExpr.Cast(v.Expr, LogicalTypes.Datetime, false)) else part f
+            let int32 (n: int) = lit (LiteralValue.Int32 n)
+            let e =
+                match field with
+                | "YEAR" -> part ScalarFunction.DtYear
+                | "MONTH" -> part ScalarFunction.DtMonth
+                | "DAY" -> part ScalarFunction.DtDay
+                | "HOUR" -> timePart ScalarFunction.DtHour
+                | "MINUTE" -> timePart ScalarFunction.DtMinute
+                | "SECOND" -> timePart ScalarFunction.DtSecond
+                | "DOY"
+                | "DAYOFYEAR" -> part ScalarFunction.DtOrdinalDay
+                | "QUARTER" -> ScalarExpr.Binary(BinaryOp.TruncatedDivide, ScalarExpr.Binary(BinaryOp.Add, part ScalarFunction.DtMonth, int32 2), int32 3)
+                | "DOW"
+                | "DAYOFWEEK" -> ScalarExpr.Binary(BinaryOp.Modulo, part ScalarFunction.DtWeekday, int32 7)
+                | "ISODOW" -> part ScalarFunction.DtWeekday
+                | _ -> fail binder span $"{what} does not read {field}" (Some $"Fields: {dateFields}.")
+            if kind = SqlTypeClass.Null then nullOf LogicalTypes.Int32 else value e LogicalTypes.Int32
+        | _ -> fail binder operandSpan $"{what} needs a date or a timestamp, not {SqlTypes.display v.Type}" None
+
+    /// The ticks of a second in a timestamp type.
+    let private ticksPerSecond (t: LogicalType) : int64 =
+        match t with
+        | LogicalType.Arrow(:? Apache.Arrow.Types.TimestampType as ts) -> Kaminari.Sazanami.Arrow.TypeSystem.ArrowTypes.UnitsPerSecond ts.Unit
+        | _ -> 1_000_000L
+
+    /// date_trunc() and date_diff() count a timestamp's ticks, which are UTC's: a timestamp in another time zone is
+    /// refused, its days and hours being the zone's.
+    let private expectNoZone (binder: SqlBinder) (span: SqlSpan) (what: string) (v: SqlValue) =
+        match v.Type with
+        | LogicalType.Arrow(:? Apache.Arrow.Types.TimestampType as ts) when
+            not (String.IsNullOrEmpty ts.Timezone || ts.Timezone = "UTC" || ts.Timezone = "Etc/UTC" || ts.Timezone = "+00:00")
+            ->
+            fail binder span $"{what} of a timestamp in the time zone {ts.Timezone} is not supported" (Some "Convert it to a timestamp without a time zone first.")
+        | _ -> ()
+
+    let private dateOf (v: SqlValue) : ScalarExpr =
+        match SqlTypes.classify v.Type with
+        | SqlTypeClass.Timestamp -> ScalarExpr.Function(ScalarFunction.DtDate, [ v.Expr ], LogicalTypes.Date)
+        | SqlTypeClass.Null -> lit (LiteralValue.Null LogicalTypes.Date)
+        | _ -> v.Expr
+
+    /// `date_trunc('unit', v)`: the start of the unit v lies in. A date stays a date down to DAY and is a timestamp (its
+    /// midnight) for the units of a day's time; a timestamp keeps its type.
+    let private dateTrunc (binder: SqlBinder) (unitSpan: SqlSpan) (operandSpan: SqlSpan) (unit: string) (v: SqlValue) : SqlValue =
+        expectNoZone binder operandSpan "date_trunc()" v
+        let refuseUnit () = fail binder unitSpan $"'{unit}' is not a unit of date_trunc()" (Some "Units: YEAR, QUARTER, MONTH, WEEK, DAY, HOUR, MINUTE, SECOND, MILLISECOND, MICROSECOND.")
+        let seconds =
+            match unit with
+            | "DAY" -> Some 86_400_000_000L
+            | "HOUR" -> Some 3_600_000_000L
+            | "MINUTE" -> Some 60_000_000L
+            | "SECOND" -> Some 1_000_000L
+            | "MILLISECOND" -> Some 1_000L
+            | "MICROSECOND" -> Some 1L
+            | _ -> None
+        match SqlTypes.classify v.Type, SqlFunctions.truncateDate unit (dateOf v), seconds with
+        | SqlTypeClass.Null, None, None -> refuseUnit ()
+        | SqlTypeClass.Null, _, _ -> nullOf LogicalTypes.Date
+        | SqlTypeClass.Date, Some truncated, _ -> value truncated LogicalTypes.Date
+        | SqlTypeClass.Date, None, Some _ when unit = "DAY" -> v
+        | SqlTypeClass.Date, None, Some _ -> value (ScalarExpr.Cast(v.Expr, LogicalTypes.Datetime, false)) LogicalTypes.Datetime
+        | SqlTypeClass.Timestamp, Some truncated, _ -> value (ScalarExpr.Cast(truncated, v.Type, false)) v.Type
+        | SqlTypeClass.Timestamp, None, Some micros ->
+            // Whole units since 1970-01-01, counted down for the instants before it.
+            let perSecond = ticksPerSecond v.Type
+            let ticks = if perSecond >= 1_000_000L then micros * (perSecond / 1_000_000L) else micros / (1_000_000L / perSecond)
+            if ticks <= 1L then v
+            else
+                let count = ScalarExpr.Binary(BinaryOp.FloorDivide, ScalarExpr.Cast(v.Expr, LogicalTypes.Int64, false), lit (LiteralValue.Int64 ticks))
+                value (ScalarExpr.Cast(ScalarExpr.Binary(BinaryOp.Multiply, count, lit (LiteralValue.Int64 ticks)), v.Type, false)) v.Type
+        | (SqlTypeClass.Date | SqlTypeClass.Timestamp), None, None -> refuseUnit ()
+        | _ -> fail binder operandSpan $"date_trunc() takes a date or a timestamp, not {SqlTypes.display v.Type}" None
+
+    /// `date_diff('unit', a, b)`: the unit's boundaries between a and b (b's count less a's), a BIGINT: the days between
+    /// two dates, 1 YEAR from December 31 to January 1. WEEK is the whole weeks of seven days between the two days.
+    let private dateDiff (binder: SqlBinder) (unitSpan: SqlSpan) (spans: SqlSpan list) (unit: string) (a: SqlValue) (b: SqlValue) : SqlValue =
+        List.iter2
+            (fun (v: SqlValue) (vSpan: SqlSpan) ->
+                match SqlTypes.classify v.Type with
+                | SqlTypeClass.Date
+                | SqlTypeClass.Timestamp
+                | SqlTypeClass.Null -> expectNoZone binder vSpan "date_diff()" v
+                | _ -> fail binder vSpan $"date_diff() takes dates or timestamps, not {SqlTypes.display v.Type}" None)
+            [ a; b ]
+            spans
+        let int64 (n: int64) = lit (LiteralValue.Int64 n)
+        let wide (e: ScalarExpr) = ScalarExpr.Cast(e, LogicalTypes.Int64, false)
+        let sub (count: SqlValue -> ScalarExpr) = ScalarExpr.Binary(BinaryOp.Subtract, count b, count a)
+        let part (f: ScalarFunction) (v: SqlValue) = wide (SqlFunctions.datePart f (dateOf v))
+        let days (v: SqlValue) = wide (SqlFunctions.daysOf (dateOf v))
+        let every (micros: int64) (v: SqlValue) =
+            ScalarExpr.Binary(BinaryOp.FloorDivide, wide (ScalarExpr.Cast(v.Expr, LogicalTypes.Datetime, false)), int64 micros)
+        let years (perYear: int64) (within: SqlValue -> ScalarExpr) (v: SqlValue) =
+            ScalarExpr.Binary(BinaryOp.Add, ScalarExpr.Binary(BinaryOp.Multiply, part ScalarFunction.DtYear v, int64 perYear), within v)
+        let month (v: SqlValue) = part ScalarFunction.DtMonth v
+        let e =
+            match unit with
+            | "DAY" -> sub days
+            // Whole weeks of seven days between the two days (a week has no boundary every calendar agrees on).
+            | "WEEK" -> ScalarExpr.Binary(BinaryOp.TruncatedDivide, sub days, int64 7L)
+            | "MONTH" -> sub (years 12L month)
+            | "QUARTER" -> sub (years 4L (fun v -> ScalarExpr.Binary(BinaryOp.TruncatedDivide, ScalarExpr.Binary(BinaryOp.Subtract, month v, int64 1L), int64 3L)))
+            | "YEAR" -> sub (part ScalarFunction.DtYear)
+            | "HOUR" -> sub (every 3_600_000_000L)
+            | "MINUTE" -> sub (every 60_000_000L)
+            | "SECOND" -> sub (every 1_000_000L)
+            | _ -> fail binder unitSpan $"'{unit}' is not a unit of date_diff()" (Some "Units: YEAR, QUARTER, MONTH, WEEK, DAY, HOUR, MINUTE, SECOND.")
+        value e LogicalTypes.Int64
+
+    /// The position of the first `sub` in a text, counted in characters from 1; 0 where it has none.
+    let private positionOf (s: ScalarExpr) (sub: string) : SqlValue =
+        let int64 (n: int64) = lit (LiteralValue.Int64 n)
+        if sub = "" then
+            value (ScalarExpr.Conditional(ScalarExpr.Unary(UnaryOp.IsNull, s), lit (LiteralValue.Null LogicalTypes.Int64), int64 1L)) LogicalTypes.Int64
+        else
+            let found = ScalarExpr.Function(ScalarFunction.StrContains, [ s; lit (LiteralValue.String sub); lit (LiteralValue.Bool true) ], LogicalTypes.Boolean)
+            // The text before the first occurrence: the occurrence and all after it taken away.
+            let pattern = "(?s:" + Text.RegularExpressions.Regex.Escape sub + ".*)"
+            let before = ScalarExpr.Function(ScalarFunction.Replace, [ s; lit (LiteralValue.String pattern); lit (LiteralValue.String ""); int64 1L ], LogicalTypes.String)
+            let position = ScalarExpr.Binary(BinaryOp.Add, ScalarExpr.Cast(ScalarExpr.Function(ScalarFunction.LenChars, [ before ], LogicalTypes.UInt32), LogicalTypes.Int64, false), int64 1L)
+            let absent = ScalarExpr.Conditional(ScalarExpr.Unary(UnaryOp.IsNull, found), lit (LiteralValue.Null LogicalTypes.Int64), int64 0L)
+            value (ScalarExpr.Conditional(found, position, absent)) LogicalTypes.Int64
 
     /// The type an interval of months stands as until it is added to a date (it is never a value of its own).
     let private monthsType = LogicalTypes.Duration
@@ -497,22 +647,7 @@ module internal SqlExpressions =
 
         | SqlExprKind.Extract(field, operand) ->
             let v = bind binder operand
-            match SqlTypes.classify v.Type with
-            | SqlTypeClass.Date
-            | SqlTypeClass.Timestamp
-            | SqlTypeClass.Null ->
-                let f =
-                    match field with
-                    | "YEAR" -> ScalarFunction.DtYear
-                    | "MONTH" -> ScalarFunction.DtMonth
-                    | "DAY" -> ScalarFunction.DtDay
-                    | "HOUR" -> ScalarFunction.DtHour
-                    | "MINUTE" -> ScalarFunction.DtMinute
-                    | "SECOND" -> ScalarFunction.DtSecond
-                    | "DOY" -> ScalarFunction.DtOrdinalDay
-                    | _ -> fail binder span $"EXTRACT({field} ...) is not supported" (Some "Fields: YEAR, MONTH, DAY, HOUR, MINUTE, SECOND, DOY.")
-                value (ScalarExpr.Function(f, [ v.Expr ], LogicalTypes.Int32)) LogicalTypes.Int32
-            | _ -> fail binder operand.Span $"EXTRACT needs a date or a timestamp, not {SqlTypes.display v.Type}" None
+            datePartOf binder span operand.Span "EXTRACT" field v
 
         | SqlExprKind.Function call -> bindCall binder span call
         | SqlExprKind.Subscript(target, key) -> mapLookup binder span (bind binder target) key.Span (bind binder key)
@@ -774,6 +909,21 @@ module internal SqlExpressions =
             | None -> fail binder span "Qualified function names are not supported" None
         if call.IgnoreNulls && not (navigationNames.Contains name) then
             fail binder span $"IGNORE NULLS is for lag(), lead(), first_value() and last_value(), not {name}()" None
+        // FILTER (WHERE condition): the aggregate reads its argument on the rows the condition holds for and a null on
+        // the others, which every aggregate skips; count(*) counts the rows it holds for.
+        let call =
+            match call.Filter with
+            | None -> call
+            | Some condition ->
+                if not (aggregateNames.Contains name) then fail binder condition.Span $"FILTER is for aggregates, not {name}()" None
+                let kept (x: SqlExpr) = { Kind = SqlExprKind.Case(None, [ condition, x ], None); Span = x.Span }
+                match call.Arguments with
+                | _ when call.Star && name = "count" ->
+                    { call with Star = false; Filter = None; Arguments = [ kept { Kind = SqlExprKind.Literal(SqlLiteral.Integer "1"); Span = condition.Span } ] }
+                // (Another aggregate of * is refused as it is without FILTER.)
+                | _ when call.Star -> { call with Filter = None }
+                | first :: rest -> { call with Filter = None; Arguments = kept first :: rest }
+                | [] -> call
         match call.Over with
         | Some window ->
             match binder.WindowsRefused with
@@ -795,7 +945,7 @@ module internal SqlExpressions =
             | SqlAggregates.Grouped grouping ->
                 let inner = { binder with Aggregates = SqlAggregates.Refused "inside another aggregate"; WindowsRefused = Some "inside an aggregate" }
                 grouping.Aggregate(aggregate inner span name call)
-        | None when rankNames.Contains name || navigationNames.Contains name -> fail binder span $"{name}() needs OVER (...)" (Some $"Write {name}() OVER (ORDER BY ...).")
+        | None when rankNames.Contains name || navigationNames.Contains name || distributionNames.Contains name -> fail binder span $"{name}() needs OVER (...)" (Some $"Write {name}() OVER (ORDER BY ...).")
         | None -> scalarFunction binder span name call
 
     /// An aggregate over its (input) arguments: its IR expression and SQL type.
@@ -855,6 +1005,56 @@ module internal SqlExpressions =
             match SqlTypes.classify v.Type with
             | SqlTypeClass.Other -> fail binder span $"{name}() cannot order values of type {SqlTypes.display v.Type}" None
             | _ -> value (agg (if name = "min" then AggKind.MinNanLargest else AggKind.MaxNanLargest) v.Expr) v.Type
+        | "median" ->
+            // The middle value, or the mean of the two in the middle: a DOUBLE.
+            let v = single ()
+            expectNumeric binder span "median()" v
+            value (agg AggKind.Median (ScalarExpr.Cast(v.Expr, LogicalTypes.Float64, false))) LogicalTypes.Float64
+        | "quantile_cont"
+        | "quantile_disc" ->
+            // The value at a fraction of the way through the ordered values: between two of them, a DOUBLE (cont), or
+            // the first whose share of the values reaches the fraction, a value of the argument's type (disc).
+            let v, fraction =
+                match call.Arguments with
+                | [ a; f ] ->
+                    let fraction =
+                        match (bind binder f).Expr with
+                        | ScalarExpr.Literal(LiteralValue.Float64 x) -> x
+                        | ScalarExpr.Literal(LiteralValue.Int32 n) -> float n
+                        | ScalarExpr.Literal(LiteralValue.Decimal d)
+                        | ScalarExpr.Cast(ScalarExpr.Literal(LiteralValue.Decimal d), _, _) -> float d
+                        | _ -> fail binder f.Span $"The fraction of {name}() must be a number written as a literal" None
+                    if not (fraction >= 0.0 && fraction <= 1.0) then fail binder f.Span $"The fraction of {name}() is between 0 and 1" None
+                    bind binder a, fraction
+                | args -> fail binder span $"{name}() takes a value and a fraction, not {args.Length} argument(s)" None
+            expectNumeric binder span $"{name}()" v
+            // The engine reads the values as doubles: a type whose values a double does not hold exactly is refused,
+            // its quantile being a value of the column.
+            if name = "quantile_disc" then
+                match SqlTypes.classify v.Type with
+                | SqlTypeClass.Integer(64, _) ->
+                    fail binder span $"{name}() of a {SqlTypes.display v.Type} is not supported: its values pass what the engine's quantile holds exactly" (Some "Use quantile_cont(), or CAST the value to INTEGER or DOUBLE.")
+                | SqlTypeClass.Decimal(p, _) when p > 15 ->
+                    fail binder span $"{name}() of a {SqlTypes.display v.Type} is not supported: its values pass what the engine's quantile holds exactly" (Some "Use quantile_cont(), or CAST the value to a DECIMAL of 15 digits or to DOUBLE.")
+                | _ -> ()
+            if name = "quantile_cont" then
+                value (agg (AggKind.Quantile(fraction, QuantileMethod.Linear)) (ScalarExpr.Cast(v.Expr, LogicalTypes.Float64, false))) LogicalTypes.Float64
+            else value (ScalarExpr.Cast(agg (AggKind.Quantile(fraction, QuantileMethod.Equiprobable)) v.Expr, v.Type, false)) v.Type
+        | "bool_and"
+        | "bool_or"
+        | "every" ->
+            // Whether every value is true (bool_and, ISO's every) or one is (bool_or): nulls are skipped, no value is null.
+            let v = expectBoolean binder span $"The argument of {name}()" (single ())
+            value (agg (if name = "bool_or" then AggKind.MaxNanLargest else AggKind.MinNanLargest) v.Expr) LogicalTypes.Boolean
+        | "any_value" ->
+            // A value of the group that is not null: its first.
+            let v = single ()
+            value (agg AggKind.FirstNonNull v.Expr) v.Type
+        | "count_if" ->
+            if distinct then fail binder span "count_if(DISTINCT ...) is not supported" (Some "Write bool_or(...) to know whether a condition holds on some row.")
+            let v = expectBoolean binder span "The argument of count_if()" (single ())
+            let counted = ScalarExpr.Conditional(v.Expr, lit (LiteralValue.Int32 1), lit (LiteralValue.Null LogicalTypes.Int32))
+            value (asBigint (ScalarExpr.Aggregation(AggKind.Count, Some counted, false))) LogicalTypes.Int64
         | _ ->
             // Standard deviation and variance, over the values as doubles.
             let v = single ()
@@ -961,6 +1161,10 @@ module internal SqlExpressions =
                 WindowFrame.Between(unit, start, finish)
 
     and private bindWindow (binder: SqlBinder) (span: SqlSpan) (name: string) (call: SqlFunctionCall) (window: SqlWindow) : SqlValue =
+        // (A query's WINDOW clause is written into the windows naming it before they are bound.)
+        match window.Base with
+        | Some named -> fail binder named.Span $"No window named {named.Text} in this query" (Some "Name it in the query's WINDOW clause: WINDOW w AS (...).")
+        | None -> ()
         let inWindow = { binder with WindowsRefused = Some "inside a window function" }
         let partition = window.PartitionBy |> List.map (fun p -> (bind inWindow p).Expr)
         let orders = window.OrderBy |> List.map (orderOf inWindow)
@@ -980,6 +1184,43 @@ module internal SqlExpressions =
                 | _ -> RankMethod.Ordinal
             let rank = ScalarExpr.Function(ScalarFunction.Rank(method, None), [], LogicalType.Unknown)
             value (ScalarExpr.Cast(windowed sorts WindowFrame.Partition rank, LogicalTypes.Int64, false)) LogicalTypes.Int64
+        elif distributionNames.Contains name then
+            if orders.IsEmpty then fail binder span $"{name}() needs ORDER BY in its window" None
+            let i64 (n: int64) = lit (LiteralValue.Int64 n)
+            let wide (e: ScalarExpr) = ScalarExpr.Cast(e, LogicalTypes.Int64, false)
+            let ranked (method: RankMethod) = wide (windowed sorts WindowFrame.Partition (ScalarExpr.Function(ScalarFunction.Rank(method, None), [], LogicalType.Unknown)))
+            let rows = windowed [] WindowFrame.Partition (wide (ScalarExpr.Aggregation(AggKind.Len, None, false)))
+            let bin (op: BinaryOp) (a: ScalarExpr) (b: ScalarExpr) = ScalarExpr.Binary(op, a, b)
+            let asDouble (e: ScalarExpr) = ScalarExpr.Cast(e, LogicalTypes.Float64, false)
+            match name with
+            | "ntile" ->
+                // The partition's rows in n buckets as even as they go, the larger ones first: with r rows over, the
+                // first r buckets hold one row more.
+                let n =
+                    match call.Arguments |> List.map (bind inWindow) with
+                    | [ { Expr = ScalarExpr.Literal(LiteralValue.Int32 n) } ] when n > 0 -> i64 (int64 n)
+                    | _ -> fail binder span "ntile() takes the number of buckets, a whole number above 0 written as a literal" None
+                let position = bin BinaryOp.Subtract (ranked RankMethod.Ordinal) (i64 1L)
+                let small = bin BinaryOp.TruncatedDivide rows n
+                let larger = bin BinaryOp.Modulo rows n
+                let inLarger = bin BinaryOp.Multiply larger (bin BinaryOp.Add small (i64 1L))
+                // (More buckets than rows: every row is in a larger bucket, and the size divided by is not 0.)
+                let divisor = ScalarExpr.Conditional(bin BinaryOp.Eq small (i64 0L), i64 1L, small)
+                let bucket =
+                    ScalarExpr.Conditional(bin BinaryOp.Lt position inLarger,
+                        bin BinaryOp.TruncatedDivide position (bin BinaryOp.Add small (i64 1L)),
+                        bin BinaryOp.Add larger (bin BinaryOp.TruncatedDivide (bin BinaryOp.Subtract position inLarger) divisor))
+                value (bin BinaryOp.Add bucket (i64 1L)) LogicalTypes.Int64
+            | _ ->
+                if not call.Arguments.IsEmpty then fail binder span $"{name}() takes no arguments" None
+                if name = "percent_rank" then
+                    // The share of the partition's other rows before the row: (rank - 1) / (rows - 1), 0 in a partition of one.
+                    let before = asDouble (bin BinaryOp.Subtract (ranked RankMethod.Min) (i64 1L))
+                    let others = asDouble (bin BinaryOp.Subtract rows (i64 1L))
+                    value (ScalarExpr.Conditional(bin BinaryOp.Eq rows (i64 1L), lit (LiteralValue.Float64 0.0), bin BinaryOp.Divide before others)) LogicalTypes.Float64
+                else
+                    // The share of the partition's rows up to the row and its peers.
+                    value (bin BinaryOp.Divide (asDouble (ranked RankMethod.Max)) (asDouble rows)) LogicalTypes.Float64
         elif name = "lag" || name = "lead" then
             if orders.IsEmpty then fail binder span $"{name}() needs ORDER BY in its window" None
             let args = call.Arguments |> List.map (bind inWindow)
@@ -1073,7 +1314,203 @@ module internal SqlExpressions =
             match args.[i].Expr with
             | ScalarExpr.Literal(LiteralValue.Int32 n) -> n
             | _ -> fail binder call.Arguments.[i].Span $"Argument {i + 1} of {name}() must be a whole number written as a literal" None
+        let textArg (i: int) : ScalarExpr =
+            match SqlTypes.classify args.[i].Type with
+            | SqlTypeClass.String -> args.[i].Expr
+            | SqlTypeClass.Null -> lit (LiteralValue.Null LogicalTypes.String)
+            | _ -> fail binder call.Arguments.[i].Span $"Argument {i + 1} of {name}() is text, not a value of type {SqlTypes.display args.[i].Type}" (Some "Convert it with CAST(... AS VARCHAR).")
+        let stringLiteral (i: int) : string =
+            match args.[i].Expr with
+            | ScalarExpr.Literal(LiteralValue.String s) -> s
+            | _ -> fail binder call.Arguments.[i].Span $"Argument {i + 1} of {name}() must be text written as a literal" None
+        /// A number as a DOUBLE.
+        let doubleArg (i: int) : ScalarExpr =
+            expectNumeric binder call.Arguments.[i].Span $"{name}()" args.[i]
+            match SqlTypes.classify args.[i].Type with
+            | SqlTypeClass.Floating 64 -> args.[i].Expr
+            | _ -> ScalarExpr.Cast(args.[i].Expr, LogicalTypes.Float64, false)
+        let fn (f: ScalarFunction) (arguments: ScalarExpr list) (t: LogicalType) = ScalarExpr.Function(f, arguments, t)
+        let str (s: string) = lit (LiteralValue.String s)
+        let text (e: ScalarExpr) = value e LogicalTypes.String
+        let double (e: ScalarExpr) = value e LogicalTypes.Float64
         match name with
+        | "trim"
+        | "ltrim"
+        | "rtrim" ->
+            // Spaces are trimmed, or the characters of the second argument.
+            arity [ 1; 2 ]
+            let s = textArg 0
+            let characters = if args.Length = 2 then stringLiteral 1 else " "
+            let f =
+                match name with
+                | "trim" -> ScalarFunction.Strip
+                | "ltrim" -> ScalarFunction.StripStart
+                | _ -> ScalarFunction.StripEnd
+            if characters = "" then text s else text (fn f [ s; str characters ] LogicalTypes.String)
+        | "replace" ->
+            arity [ 3 ]
+            let s = textArg 0
+            let search, replacement = stringLiteral 1, stringLiteral 2
+            if search = "" then text s
+            else text (fn ScalarFunction.ReplaceAll [ s; str search; str replacement; lit (LiteralValue.Bool true) ] LogicalTypes.String)
+        | "strpos"
+        | "instr" ->
+            arity [ 2 ]
+            positionOf (textArg 0) (stringLiteral 1)
+        | "lpad"
+        | "rpad" ->
+            arity [ 2; 3 ]
+            let s = textArg 0
+            let n = integerLiteral 1
+            let pad = if args.Length = 3 then stringLiteral 2 else " "
+            if pad.Length <> 1 then fail binder call.Arguments.[2].Span $"{name}() pads with one character, not with '{pad}'" None
+            text (SqlFunctions.padded (name = "lpad") s (max 0 n) pad)
+        | "reverse" ->
+            arity [ 1 ]
+            text (fn ScalarFunction.Reverse [ textArg 0 ] LogicalTypes.String)
+        | "starts_with"
+        | "ends_with" ->
+            arity [ 2 ]
+            value (fn (if name = "starts_with" then ScalarFunction.StartsWith else ScalarFunction.EndsWith) [ textArg 0; textArg 1 ] LogicalTypes.Boolean) LogicalTypes.Boolean
+        | "contains" ->
+            arity [ 2 ]
+            value (fn ScalarFunction.StrContains [ textArg 0; textArg 1; lit (LiteralValue.Bool true) ] LogicalTypes.Boolean) LogicalTypes.Boolean
+        | "concat_ws" ->
+            if args.Length < 2 then fail binder span "concat_ws() takes a separator and at least one text" None
+            let separator = stringLiteral 0
+            text (SqlFunctions.joinedSkippingNulls separator (List.init (args.Length - 1) (fun i -> textArg (i + 1))))
+        | "split_part" ->
+            arity [ 3 ]
+            let s = textArg 0
+            let separator = stringLiteral 1
+            let n = integerLiteral 2
+            if separator = "" then fail binder call.Arguments.[1].Span "The separator of split_part() cannot be empty" None
+            if n < 1 then fail binder call.Arguments.[2].Span $"split_part() counts the parts from 1; part {n} is not supported" None
+            let parts = fn ScalarFunction.StrSplit [ s; str separator; lit (LiteralValue.Bool true) ] (LogicalType.ListOf LogicalTypes.String)
+            let part = fn ScalarFunction.ListGet [ parts; lit (LiteralValue.Int64(int64 (n - 1))) ] LogicalTypes.String
+            // A part the text does not have is the empty text.
+            text (ScalarExpr.Conditional(ScalarExpr.Unary(UnaryOp.IsNull, s), lit (LiteralValue.Null LogicalTypes.String), ScalarExpr.Coalesce [ part; str "" ]))
+        | "octet_length" ->
+            arity [ 1 ]
+            value (ScalarExpr.Cast(fn ScalarFunction.LenBytes [ textArg 0 ] LogicalTypes.UInt32, LogicalTypes.Int64, false)) LogicalTypes.Int64
+        | "ifnull" ->
+            arity [ 2 ]
+            let values, t = unifyAll binder (call.Arguments |> List.map (fun a -> a.Span)) "combine ifnull() arguments of" args
+            value (ScalarExpr.Coalesce(values |> List.map (fun v -> v.Expr))) t
+        | "greatest"
+        | "least" ->
+            if args.IsEmpty then fail binder span $"{name}() needs arguments" None
+            let values, t = unifyAll binder (call.Arguments |> List.map (fun a -> a.Span)) $"compare {name}() arguments of" args
+            value (SqlFunctions.extreme (name = "greatest") (values |> List.map (fun v -> v.Expr))) t
+        | "floor"
+        | "ceil"
+        | "ceiling"
+        | "trunc" ->
+            // A whole number of the value's own kind: a DOUBLE stays one, a DECIMAL(p, s) is a DECIMAL(p - s + 1, 0).
+            arity [ 1 ]
+            let x = args.[0]
+            expectNumeric binder span $"{name}()" x
+            match SqlTypes.classify x.Type with
+            | SqlTypeClass.Floating _ ->
+                let f =
+                    match name with
+                    | "floor" -> ScalarFunction.Floor
+                    | "trunc" -> ScalarFunction.Truncate
+                    | _ -> ScalarFunction.Ceil
+                value (fn f [ x.Expr ] x.Type) x.Type
+            | SqlTypeClass.Decimal(p, s) ->
+                let down, t = SqlFunctions.wholeDecimal true x.Expr p s
+                let up, _ = SqlFunctions.wholeDecimal false x.Expr p s
+                match name with
+                | "floor" -> value down t
+                | "trunc" ->
+                    let negative = ScalarExpr.Binary(BinaryOp.Lt, x.Expr, ScalarExpr.Cast(lit (LiteralValue.Decimal 0m), x.Type, false))
+                    value (ScalarExpr.Conditional(negative, up, down)) t
+                | _ -> value up t
+            | _ -> x
+        | "sign" ->
+            // -1, 0 or 1 (NaN is above every number: 1).
+            arity [ 1 ]
+            let x = args.[0]
+            expectNumeric binder span "sign()" x
+            match SqlTypes.classify x.Type with
+            | SqlTypeClass.Null -> nullOf LogicalTypes.Int32
+            | _ ->
+                let zero = ScalarExpr.Cast(lit (LiteralValue.Int32 0), x.Type, false)
+                let int32 (n: int) = lit (LiteralValue.Int32 n)
+                let test (op: BinaryOp) = ScalarExpr.Binary(op, x.Expr, zero)
+                value
+                    (ScalarExpr.Conditional(test BinaryOp.Gt, int32 1,
+                        ScalarExpr.Conditional(test BinaryOp.Lt, int32 -1, ScalarExpr.Conditional(test BinaryOp.Eq, int32 0, lit (LiteralValue.Null LogicalTypes.Int32)))))
+                    LogicalTypes.Int32
+        | "mod" ->
+            arity [ 2 ]
+            arithmetic binder span SqlBinaryOp.Modulo args.[0] args.[1] call.Arguments.[0].Span call.Arguments.[1].Span
+        | "sqrt" | "cbrt" | "exp" | "ln" | "log10" | "log2" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "sinh" | "cosh" | "tanh" | "degrees" | "radians" ->
+            // Over DOUBLE values, as IEEE 754 has them: the root of a negative number is NaN, the logarithm of 0 -infinity.
+            arity [ 1 ]
+            let x = doubleArg 0
+            let one (f: ScalarFunction) = double (fn f [ x ] LogicalTypes.Float64)
+            let logarithm (b: float) = double (fn ScalarFunction.Log [ x; lit (LiteralValue.Float64 b) ] LogicalTypes.Float64)
+            match name with
+            | "sqrt" -> one ScalarFunction.Sqrt
+            | "cbrt" -> one ScalarFunction.Cbrt
+            | "exp" -> one ScalarFunction.Exp
+            | "ln" -> one ScalarFunction.Log
+            | "log10" -> logarithm 10.0
+            | "log2" -> logarithm 2.0
+            | "sin" -> one ScalarFunction.Sin
+            | "cos" -> one ScalarFunction.Cos
+            | "tan" -> one ScalarFunction.Tan
+            | "asin" -> one ScalarFunction.Asin
+            | "acos" -> one ScalarFunction.Acos
+            | "atan" -> one ScalarFunction.Atan
+            | "sinh" -> one ScalarFunction.Sinh
+            | "cosh" -> one ScalarFunction.Cosh
+            | "tanh" -> one ScalarFunction.Tanh
+            | "degrees" -> double (ScalarExpr.Binary(BinaryOp.Multiply, x, lit (LiteralValue.Float64(180.0 / Math.PI))))
+            | _ -> double (ScalarExpr.Binary(BinaryOp.Multiply, x, lit (LiteralValue.Float64(Math.PI / 180.0))))
+        | "log" ->
+            // log(x) is the logarithm to base 10; log(b, x) the one to base b (ISO).
+            arity [ 1; 2 ]
+            if args.Length = 1 then double (fn ScalarFunction.Log [ doubleArg 0; lit (LiteralValue.Float64 10.0) ] LogicalTypes.Float64)
+            else double (fn ScalarFunction.Log [ doubleArg 1; doubleArg 0 ] LogicalTypes.Float64)
+        | "power"
+        | "pow" ->
+            arity [ 2 ]
+            double (fn ScalarFunction.Pow [ doubleArg 0; doubleArg 1 ] LogicalTypes.Float64)
+        | "atan2" ->
+            arity [ 2 ]
+            double (fn ScalarFunction.Atan2 [ doubleArg 0; doubleArg 1 ] LogicalTypes.Float64)
+        | "pi" ->
+            arity [ 0 ]
+            double (lit (LiteralValue.Float64 Math.PI))
+        | "date_trunc" ->
+            arity [ 2 ]
+            dateTrunc binder call.Arguments.[0].Span call.Arguments.[1].Span ((stringLiteral 0).ToUpperInvariant()) args.[1]
+        | "date_part"
+        | "datepart" ->
+            arity [ 2 ]
+            datePartOf binder call.Arguments.[0].Span call.Arguments.[1].Span $"{name}()" ((stringLiteral 0).ToUpperInvariant()) args.[1]
+        | "year" | "quarter" | "month" | "day" | "dayofmonth" | "dayofweek" | "dayofyear" | "hour" | "minute" | "second" ->
+            arity [ 1 ]
+            let field = if name = "dayofmonth" then "DAY" else name.ToUpperInvariant()
+            datePartOf binder span call.Arguments.[0].Span $"{name}()" field args.[0]
+        | "date_diff"
+        | "datediff" ->
+            arity [ 3 ]
+            dateDiff binder call.Arguments.[0].Span [ call.Arguments.[1].Span; call.Arguments.[2].Span ] ((stringLiteral 0).ToUpperInvariant()) args.[1] args.[2]
+        | "last_day" ->
+            // The last day of the date's month.
+            arity [ 1 ]
+            match SqlTypes.classify args.[0].Type with
+            | SqlTypeClass.Date
+            | SqlTypeClass.Timestamp
+            | SqlTypeClass.Null ->
+                let monthStart = (SqlFunctions.truncateDate "MONTH" (dateOf args.[0])).Value
+                let next = fn ScalarFunction.DtOffsetMonths [ monthStart; lit (LiteralValue.Int32 1) ] LogicalTypes.Date
+                value (fn ScalarFunction.DtOffsetBy [ next; lit (LiteralValue.TimeSpan(TimeSpan.FromDays -1.0)) ] LogicalTypes.Date) LogicalTypes.Date
+            | _ -> fail binder call.Arguments.[0].Span $"last_day() takes a date or a timestamp, not {SqlTypes.display args.[0].Type}" None
         | "abs" ->
             arity [ 1 ]
             expectNumeric binder span "abs()" args.[0]
@@ -1091,7 +1528,8 @@ module internal SqlExpressions =
             let s = asText binder call.Arguments.[0] args.[0]
             value (ScalarExpr.Function((if name = "upper" then ScalarFunction.ToUpper else ScalarFunction.ToLower), [ s.Expr ], LogicalTypes.String)) LogicalTypes.String
         | "length"
-        | "char_length" ->
+        | "char_length"
+        | "character_length" ->
             arity [ 1 ]
             let s = asText binder call.Arguments.[0] args.[0]
             value (ScalarExpr.Cast(ScalarExpr.Function(ScalarFunction.LenChars, [ s.Expr ], LogicalTypes.UInt32), LogicalTypes.Int64, false)) LogicalTypes.Int64
@@ -1179,6 +1617,6 @@ module internal SqlExpressions =
                 | None -> fail binder call.Arguments.[0].Span "The argument of grouping() must be a GROUP BY key" None
             | SqlAggregates.Refused where -> fail binder span $"grouping() is not allowed {where}" None
         | _ ->
-            let known = Set.unionMany [ aggregateNames; rankNames; scalarNames ] |> Set.toList
+            let known = Set.unionMany [ aggregateNames; rankNames; navigationNames; distributionNames; scalarNames ] |> Set.toList
             let hint = SqlNames.suggest name known |> Option.map (fun n -> $"Did you mean {n}?")
             fail binder span $"Unknown function {name}()" hint
