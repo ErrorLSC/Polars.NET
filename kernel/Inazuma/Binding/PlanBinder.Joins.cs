@@ -24,6 +24,7 @@ internal sealed partial class PlanBinder
     private Bound? Join(LogicalPlan.Join join, Bound left, Bound right)
     {
         JoinKind kind = join.how;
+        bool onlyLeft = kind.IsSemi || kind.IsAnti;
         if (join.leftOn.IsEmpty && !kind.IsCross)
         {
             _unsupported.Add("Join: without keys");
@@ -35,7 +36,7 @@ internal sealed partial class PlanBinder
         {
             // The left side, kept with a table of its keys, lets those right rows through that match; then it is the one to probe the few.
             Draft first = left.Draft;
-            first.Sink = SinkOf(left, ofLeft, marks: false);
+            first.Sink = SinkOf(left, ofLeft, KeyTypes(left, ofLeft, right, ofRight), marks: false);
             JoinStep matching = new([.. ofRight], anti: false, right.Draft.Joins++);
             right.Expressions.Steps.Add(matching);
             right.Draft.Kept.Add((matching, first));
@@ -49,11 +50,11 @@ internal sealed partial class PlanBinder
             (ofLeft, ofRight) = ([left.Expressions.BindKey(one, left.Scope, "Join")], [right.Expressions.BindKey(one, right.Scope, "Join")]);
         }
 
-        bool onlyLeft = kind.IsSemi || kind.IsAnti, buildsLeft = BuildsLeft(join);
+        bool buildsLeft = BuildsLeft(join);
         var (build, probe, buildKeys, probeKeys) = buildsLeft ? (left, right, ofLeft, ofRight) : (right, left, ofRight, ofLeft);
         // The built side's rows that come after the probes.
         BuildRows after = kind.IsFull || buildsLeft && (kind.IsLeft || kind.IsAnti) ? BuildRows.Unmatched : buildsLeft && kind.IsSemi ? BuildRows.Matched : BuildRows.All;
-        build.Draft.Sink = SinkOf(build, buildKeys, after != BuildRows.All);
+        build.Draft.Sink = SinkOf(build, buildKeys, KeyTypes(left, ofLeft, right, ofRight), after != BuildRows.All);
         if (onlyLeft && !buildsLeft)
         {
             JoinStep step = new([.. probeKeys], kind.IsAnti, probe.Draft.Joins++);
@@ -69,7 +70,7 @@ internal sealed partial class PlanBinder
         {
             Draft rest = new(_unsupported) { Reads = build.Draft, Part = after };
             int[] own = Carried(Moved(build, rest));
-            int none = probe.Draft.Given.Length == 0 ? -1 : rest.Expressions.Bind(ScalarExpr.NewLiteral(LiteralValue.NewNull(LogicalTypes.Null)), new([]), "Join");
+            int none = probe.Draft.Given.Length == 0 ? -1 : rest.Expressions.Bind(s_none, new([]), "Join");
             rest.Given = [.. probe.Draft.Given.Select(_ => none), .. own];
             inputs = [probe.Draft, rest];
         }
@@ -142,8 +143,6 @@ internal sealed partial class PlanBinder
                 if (at < 0) return null;
                 var (l, r) = (ofLeft[at], ofRight[at]);
                 IArrowType a = left.Expressions.TypeOf(l), b = right.Expressions.TypeOf(r);
-                // (A name two columns of a side have says nothing of which one is in order.)
-                if (left.Scope.Columns.Count(c => c.Name == key.Left) != 1 || right.Scope.Columns.Count(c => c.Name == key.Right) != 1) return null;
                 // The columns the orders speak of, as they are or cast to a type that keeps every value: then the key compared is in
                 // the column's order, with a null where it has one. A cast that may change a value makes nulls, in no order.
                 if (!InOrderOf(left, key.Left, l) || !InOrderOf(right, key.Right, r) || !ValueTypes.Same(ResultType(a), ResultType(b)) || !ArrowOrder.CanOrder(a)) return null;
@@ -151,15 +150,14 @@ internal sealed partial class PlanBinder
                 rightKeys.Add(r);
             }
             MergeKind how = kind.IsInner ? MergeKind.Inner : kind.IsLeft ? MergeKind.Left : kind.IsSemi ? MergeKind.Semi : MergeKind.Anti;
-            bool leftAlone = kind.IsSemi || kind.IsAnti;
-            SortKey[] order = [.. keys.Select(static k => new SortKey(k.Descending, k.NullsLast.IsSome && !k.NullsLast.Value))];
+            SortKey[] order = [.. keys.Select(static k => KeyOf(k.Descending, k.NullsLast))];
             Draft reader = new(_unsupported)
             {
-                Merge = new(left.Draft, right.Draft, Carried(left), leftAlone ? [] : Carried(right), [.. leftKeys], [.. rightKeys], [.. keys.Select(static k => (k.Left, k.Right))], order, how, join.nullsEqual, Checks(leftSlot), Checks(rightSlot)),
+                Merge = new(left.Draft, right.Draft, Carried(left), onlyLeft ? [] : Carried(right), [.. leftKeys], [.. rightKeys], [.. keys.Select(static k => (k.Left, k.Right))], order, how, join.nullsEqual, Checks(leftSlot), Checks(rightSlot)),
             };
             Bound leftRows = Moved(left, reader);
             // Columns that cannot be named are refused whichever way the join is done: said once, by the other way.
-            if ((leftAlone ? leftRows : Named(reader, leftRows, Moved(right, reader), quiet: true)) is not { } rows) return null;
+            if ((onlyLeft ? leftRows : Named(reader, leftRows, Moved(right, reader), quiet: true)) is not { } rows) return null;
             if (leftSlot >= 0) _inOrder.Add(leftSlot);
             if (rightSlot >= 0) _inOrder.Add(rightSlot);
             _merged++;
@@ -168,21 +166,22 @@ internal sealed partial class PlanBinder
             return rows;
 
             // Whether a key's register holds the values of the column it reads (RowOrders.KeyColumn), each as it is.
+            // (A name two columns of a side have says nothing of which one is in order.)
             static bool InOrderOf(Bound side, string column, int key)
             {
-                int register = side.Scope.Find(column);
+                int register = side.Scope.FindOnly(column);
                 if (register == ExpressionBinder.None || side.Expressions.TypeOf(register) is NullType) return false;
                 return key == register || side.Expressions.TypeOf(register) is IntegerType && side.Expressions.TypeOf(key) is IntegerType && Keeps(side.Expressions.TypeOf(register), side.Expressions.TypeOf(key));
             }
 
         }
 
-        // The rows of a side with a table of their keys.
-        JoinSink SinkOf(Bound side, List<int> keys, bool marks)
-        {
-            IArrowType[] types = [.. ofLeft.Zip(ofRight, (l, r) => left.Expressions.TypeOf(l) is NullType ? right.Expressions.TypeOf(r) : left.Expressions.TypeOf(l))];
-            return new([.. Carried(side).Select(r => ColumnOf(side, r))], [.. keys.Select(r => ColumnOf(side, r))], types, join.nullsEqual, marks);
-        }
+        // The rows of a side with a table of their keys, which are of the types given.
+        JoinSink SinkOf(Bound side, List<int> keys, IArrowType[] types, bool marks) => new(Columns(side), [.. keys.Select(r => ColumnOf(side, r))], types, join.nullsEqual, marks);
+
+        // The type of each pair of keys: the left one's, or the right one's beside a left one that is all nulls.
+        static IArrowType[] KeyTypes(Bound left, List<int> ofLeft, Bound right, List<int> ofRight) =>
+            [.. ofLeft.Zip(ofRight, (l, r) => left.Expressions.TypeOf(l) is NullType ? right.Expressions.TypeOf(r) : left.Expressions.TypeOf(l))];
 
         // The keys of both sides, pair by pair; null: one is not supported (noted).
         (List<int> Left, List<int> Right)? Keys()
@@ -245,6 +244,9 @@ internal sealed partial class PlanBinder
 
     /// <summary>Whether a subplan that several nodes read is among the nodes of <paramref name="plan"/>: its stage is not one to run for one reader alone.</summary>
     private bool HoldsShared(LogicalPlan plan) => plan is LogicalPlan.Shared shared && _uses[shared.id] > 1 || LogicalPlanOps.getInputs(plan).Any(HoldsShared);
+
+    /// <summary>How rows are sorted by a column an order is said of: its nulls first where the order says they are not last.</summary>
+    private static SortKey KeyOf(bool descending, FSharpValueOption<bool> nullsLast) => new(descending, nullsLast.IsSome && !nullsLast.Value);
 
     /// <summary>The source an order leans on, where it has that checked: whoever reads rows by that order then checks them too.</summary>
     private string? Checks(int slot) => slot >= 0 && _sources[slot] is SourceBinding.Table { source: IBatchSource { ChecksOrder: true } source } ? source.Name : null;

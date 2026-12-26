@@ -66,8 +66,7 @@ internal sealed partial class PlanBinder
                 left[e] = round.Failed ? null : taken;
             }
             if (round.Functions.Count == 0) continue; // windows of a value of the row itself, or refused ones
-            WindowSink sink = new([.. Carried(rows).Select(r => ColumnOf(rows, r))], [.. round.Orders], [.. round.Functions.Select(static f => f.Function)]);
-            Bound next = Moved(rows, Follow(rows.Draft, sink));
+            Bound next = Behind(rows, new WindowSink(Columns(rows), [.. round.Orders], [.. round.Functions.Select(static f => f.Function)]));
             next.Draft.OwnsWindows = true;
             rows = next with { Scope = new([.. next.Scope.Columns, .. round.Functions.Select(f => (f.Name, next.Draft.Read(next.Expressions.Column(f.Function)), (string?)null))]) };
         }
@@ -88,10 +87,7 @@ internal sealed partial class PlanBinder
                 return ReadsOtherRows(inner) ? ScalarExpr.NewWindow(inner, w.partitionBy, w.orderBy, w.frame) : inner;
             }
             case ScalarExpr.Function { func.IsNUnique: true, args: [var values], returnType: var type }:
-            {
-                ScalarExpr count = Taken(ScalarExpr.NewAggregation(AggKind.Count, FSharpOption<ScalarExpr>.Some(values), true), around, rows, round, node);
-                return type is LogicalType.Arrow ? ScalarExpr.NewCast(count, type, false) : count;
-            }
+                return DistinctCount(values, type, count => Taken(count, around, rows, round, node));
             case ScalarExpr.Function { func: ScalarFunction.RollingWindow rolling, args: [var value, var index] } when !ReadsOtherRows(index):
             {
                 // The frame of values from behind `offset` on, `length` of them, of the window's key.
@@ -118,8 +114,7 @@ internal sealed partial class PlanBinder
         ScalarExpr Refused()
         {
             round.Failed = true;
-            string part = $"{node}: {ExactExpressions.Text(Shown())}";
-            if (!_unsupported.Contains(part)) _unsupported.Add(part);
+            Note($"{node}: {ExactExpressions.Text(Shown())}");
             return e;
         }
 
@@ -199,13 +194,12 @@ internal sealed partial class PlanBinder
         static ScalarExpr OfArguments<T>(ScalarExpr e, Func<ScalarExpr, T, ScalarExpr> replaced, T state) => e switch
         {
             // (The least and the greatest of the distinct values are those of all.)
-            ScalarExpr.Aggregation { expr.Value: ScalarExpr.Function { func.IsUnique: true, args: [var values] } } extreme when IsExtreme(extreme.kind) =>
-                OfArguments(ScalarExpr.NewAggregation(extreme.kind, FSharpOption<ScalarExpr>.Some(values), false), replaced, state),
+            _ when ExtremeOfDistinct(e) is { } ofAll => OfArguments(ofAll, replaced, state),
             // (A value of the rows a condition holds for is the aggregate's own to read: PlanBinder.Where.)
             ScalarExpr.Aggregation { expr.Value: var argument } when Where(argument) is not null => e,
-            ScalarExpr.Aggregation { kind.IsList: true, expr.Value: var argument } when Step(argument) is not null && ListOf(argument) is not null => e,
+            ScalarExpr.Aggregation { kind.IsList: true, expr.Value: var argument } when BySteps(argument) is not null => e,
             // (So is the first or the last of what steps leave of the rows.)
-            ScalarExpr.Aggregation { isDistinct: false, kind: { IsFirst: true } or { IsLast: true } or { IsFirstNonNull: true } or { IsLastNonNull: true }, expr.Value: var argument } when Step(argument) is not null && ListOf(argument) is not null => e,
+            ScalarExpr.Aggregation { isDistinct: false, expr.Value: var argument } pick when IsPick(pick.kind) && BySteps(argument) is not null => e,
             ScalarExpr.Aggregation { expr.Value: var argument } a => ScalarExpr.NewAggregation(a.kind, FSharpOption<ScalarExpr>.Some(replaced(argument, state)), a.isDistinct),
             _ when ReadsRowsItsOwnWay(e) => e,
             _ => ScalarExprOps.mapChildren(FuncConvert.FromFunc<ScalarExpr, ScalarExpr>(part => OfArguments(part, replaced, state)), e),

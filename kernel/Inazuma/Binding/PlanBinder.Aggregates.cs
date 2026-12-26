@@ -56,8 +56,8 @@ internal sealed partial class PlanBinder
             foreach (ColumnOrder column in order)
             {
                 // The columns the order speaks of, as they are, each a key. (A name two columns have says nothing of which one is in order.)
-                int register = input.Scope.Find(column.Column);
-                if (input.Scope.Columns.Count(c => c.Name == column.Column) != 1 || register == ExpressionBinder.None || !keyRegisters.Contains(register)) return null;
+                int register = input.Scope.FindOnly(column.Column);
+                if (register == ExpressionBinder.None || !keyRegisters.Contains(register)) return null;
                 if (before.TypeOf(register) is NullType || !ArrowOrder.CanOrder(before.TypeOf(register))) return null;
                 ordered.Add(register);
             }
@@ -68,7 +68,7 @@ internal sealed partial class PlanBinder
             _orders.Keeps(group);
             // (In the order they are met, which is the one asked for where one is.)
             return new(input.Draft, new AggregateSink(groups, [.. aggregates], inOrder: false), [.. ordered], [.. order.Select(static o => o.Column)],
-                [.. order.Select(static o => new SortKey(o.Descending, o.NullsLast.IsSome && !o.NullsLast.Value))], Checks(slot));
+                [.. order.Select(static o => KeyOf(o.Descending, o.NullsLast))], Checks(slot));
         }
     }
 
@@ -100,8 +100,7 @@ internal sealed partial class PlanBinder
                 ExpressionBinder alone = new([]);
                 if (alone.Bind(literal, new([]), node) is var register and not ExpressionBinder.None && ValueTypes.Same(alone.TypeOf(register), type) && alone.Literals is [var only]) return only; // (a list without items is no stored literal)
             }
-            string part = $"{node}: the column '{name}', which is not a literal of one type in each level";
-            if (!_unsupported.Contains(part)) _unsupported.Add(part);
+            Note($"{node}: the column '{name}', which is not a literal of one type in each level");
             return null;
         }
     }
@@ -124,20 +123,15 @@ internal sealed partial class PlanBinder
             switch (e)
             {
                 // The least and the greatest of a group's distinct values are those of all its values.
-                case ScalarExpr.Aggregation { expr.Value: ScalarExpr.Function { func.IsUnique: true, args: [var values] } } extreme when IsExtreme(extreme.kind):
-                    return Map(ScalarExpr.NewAggregation(extreme.kind, FSharpOption<ScalarExpr>.Some(values), false));
+                case var _ when ExtremeOfDistinct(e) is { } ofAll:
+                    return Map(ofAll);
                 // The value of the row whose key is the least or the greatest, of the first such row (`g.MinBy(k)`): rows without a
                 // key are passed over, and the first of the others in the key's order is taken.
                 case ScalarExpr.Function { func: { IsMinBy: true } or { IsMaxBy: true }, args: [var value, var by] } extremum:
                 {
                     // (A NaN among floating keys would be the greatest: no front end writes one bare, they order by FloatOrderKey.)
                     // (The key is not computed for that: it is the rows' with a key, and of those the conditions before it leave.)
-                    if (ListOf(by) is not { Value: var key } || input.Expressions.TypeOf(key, input.Scope, node) is null or HalfFloatType or FloatType or DoubleType)
-                    {
-                        Refuse(e);
-                        supported = false;
-                        return e;
-                    }
+                    if (ListOf(by) is not { Value: var key } || input.Expressions.TypeOf(key, input.Scope, node) is null or HalfFloatType or FloatType or DoubleType) return Refused(e);
                     ScalarExpr has = ScalarExpr.NewUnary(UnaryOp.IsNotNull, by);
                     ScalarExpr ordered = ScalarExpr.NewSortBy(ScalarExpr.NewFunction(ScalarFunction.Filter, ListModule.OfArray([value, has]), LogicalType.Unknown),
                         ListModule.OfArray([new SortOrder(ScalarExpr.NewFunction(ScalarFunction.Filter, ListModule.OfArray([by, has]), LogicalType.Unknown), extremum.func.IsMaxBy, false)]));
@@ -146,7 +140,7 @@ internal sealed partial class PlanBinder
                 // The first or the last value of the rows a condition holds for, or of what steps leave of a group's rows
                 // (`g.Where(p).First()`, `g.OrderBy(k).First()`).
                 case ScalarExpr.Aggregation { isDistinct: false, expr.Value: var written } pick
-                    when (pick.kind.IsFirst || pick.kind.IsLast || pick.kind.IsFirstNonNull || pick.kind.IsLastNonNull) && (Step(written) is not null || Where(written) is not null) && ListOf(written) is { } rows:
+                    when IsPick(pick.kind) && BySteps(written) is { } rows:
                 {
                     // By a condition alone, or in one order of keys that are compared as the rows come, the rows are taken as they come: no
                     // value but that of the row a group goes by is kept, and of an order the keys of that row.
@@ -154,14 +148,10 @@ internal sealed partial class PlanBinder
                     if (rows.Steps is [] or [{ Kind: RowStepKind.Sort }] && input.Expressions.TypeOf(rows.Value, input.Scope, node) is { } held && StorageTypes.TryOf(held) is not null
                         && rows.Steps.SelectMany(static s => s.Of).All(k => k.Expr is ScalarExpr.Literal || input.Expressions.TypeOf(k.Expr, input.Scope, node) is { } type && ExpressionBinder.PicksBy(type)))
                     {
-                        ScalarExpr none = ScalarExpr.NewLiteral(LiteralValue.NewNull(LogicalTypes.Null));
-                        ScalarExpr Read(ScalarExpr of) => rows.Condition is null ? of : ScalarExpr.NewConditional(rows.Condition, of, none);
-                        // (A key that is one value orders nothing.)
-                        SortOrder[] by = [.. rows.Steps.SelectMany(static s => s.Of).Where(static k => k.Expr is not ScalarExpr.Literal).Select(k => new SortOrder(Read(k.Expr), k.Descending, k.NullsLast))];
-                        var read = (ScalarExpr.Aggregation)ScalarExpr.NewAggregation(pick.kind, FSharpOption<ScalarExpr>.Some(Read(rows.Value)), false);
+                        SortOrder[] by = KeysWhere(rows.Condition, rows.Steps.SelectMany(static s => s.Of), ordering: true);
+                        var read = (ScalarExpr.Aggregation)ScalarExpr.NewAggregation(pick.kind, FSharpOption<ScalarExpr>.Some(WhereHolds(rows.Condition, rows.Value)), false);
                         if (input.Expressions.Aggregate(read, input.Scope, node, e, rows.Condition, by.Length == 0 ? [] : [new(RowStepKind.Sort, by)]) is { } picked) return Known(picked);
-                        supported = false;
-                        return e;
+                        return Failed(e);
                     }
                     // Behind other steps: the one item of the list they leave, of the rows with a value where those alone
                     // count, turned around for the last, cut to its first.
@@ -175,11 +165,9 @@ internal sealed partial class PlanBinder
                 // How many values the rows a condition holds for have, each counted once, a null one of them (`g.Where(p).Select(v).Distinct().Count()`).
                 case ScalarExpr.Aggregation { kind.IsCount: true, isDistinct: true, expr.Value: var filtered } when Where(filtered) is var (value, condition):
                 {
-                    ScalarExpr none = ScalarExpr.NewLiteral(LiteralValue.NewNull(LogicalTypes.Null));
-                    var read = (ScalarExpr.Aggregation)ScalarExpr.NewAggregation(AggKind.Count, FSharpOption<ScalarExpr>.Some(ScalarExpr.NewConditional(condition, value, none)), true);
+                    var read = (ScalarExpr.Aggregation)ScalarExpr.NewAggregation(AggKind.Count, FSharpOption<ScalarExpr>.Some(WhereHolds(condition, value)), true);
                     if (input.Expressions.Aggregate(read, input.Scope, node, e, condition) is { } counted) return Known(counted);
-                    supported = false;
-                    return e;
+                    return Failed(e);
                 }
                 // An aggregate of the rows a condition holds for (`g.Where(p).Sum(v)`): one that passes nulls over reads the value
                 // where the condition is true and a null elsewhere; the rows counted are the true ones.
@@ -189,56 +177,47 @@ internal sealed partial class PlanBinder
                     bool passesNulls = kind.IsSum || kind.IsSumOrNull || kind.IsMean || IsExtreme(kind) || kind.IsCount || kind.IsLen || kind.IsStd || kind.IsVar || kind.IsMedian || kind.IsQuantile;
                     // (Not the first or the last value, which may be a null of its own; not distinct values, a null being one of them: but
                     // for the least and the greatest, which are those of the distinct values.)
-                    if (!passesNulls || some.isDistinct && !IsExtreme(kind))
-                    {
-                        Refuse(e);
-                        supported = false;
-                        return e;
-                    }
-                    ScalarExpr none = ScalarExpr.NewLiteral(LiteralValue.NewNull(LogicalTypes.Null));
-                    ScalarExpr read = ScalarExpr.NewConditional(condition, kind.IsLen ? ScalarExpr.NewLiteral(LiteralValue.NewInt32(1)) : value, none);
+                    if (!passesNulls || some.isDistinct && !IsExtreme(kind)) return Refused(e);
+                    ScalarExpr read = WhereHolds(condition, kind.IsLen ? ScalarExpr.NewLiteral(LiteralValue.NewInt32(1)) : value);
                     return Map(ScalarExpr.NewAggregation(kind.IsLen ? AggKind.Count : kind, FSharpOption<ScalarExpr>.Some(read), false));
                 }
                 // A list of some of the group's rows, in an order of its own, of each value once (`Implode` over the steps, or `List` over them).
-                case ScalarExpr.Function { func.IsImplode: true, args: { Length: 1 } or [_, ScalarExpr.Literal { value: LiteralValue.Bool }] } listed when ListOf(listed.args.Head) is { } rows:
+                case var _ when Imploded(e) is { } rows:
                     return Listed(rows, e);
-                case ScalarExpr.Aggregation { kind.IsList: true, isDistinct: false, expr.Value: var written } when (Step(written) is not null || Where(written) is not null) && ListOf(written) is { } rows:
+                case ScalarExpr.Aggregation { kind.IsList: true, isDistinct: false, expr.Value: var written } when BySteps(written) is { } rows:
                     return Listed(rows, e);
                 case ScalarExpr.Aggregation a:
-                {
-                    if (input.Expressions.Aggregate(a, input.Scope, node) is not { } aggregate)
-                    {
-                        supported = false;
-                        return e;
-                    }
-                    return Known(aggregate);
-                }
+                    return input.Expressions.Aggregate(a, input.Scope, node) is { } aggregate ? Known(aggregate) : Failed(e);
                 // (A list over steps that are not built, or in an order that is not: by keys after rows were left out by their number.)
                 case ScalarExpr.Function { func.IsImplode: true }:
-                    Refuse(e);
-                    supported = false;
-                    return e;
+                    return Refused(e);
                 case ScalarExpr.Function { func.IsNUnique: true, args: [var values], returnType: var type }:
-                {
-                    ScalarExpr count = Map(ScalarExpr.NewAggregation(AggKind.Count, FSharpOption<ScalarExpr>.Some(values), true));
-                    return type is LogicalType.Arrow ? ScalarExpr.NewCast(count, type, false) : count;
-                }
+                    return DistinctCount(values, type, Map);
                 case ScalarExpr.Column c:
-                    supported = false;
                     Note($"{node}: column '{c.name}' beside aggregates: {ExactExpressions.Text(expression)}");
-                    return e;
+                    return Failed(e);
                 case ScalarExpr.Literal:
                     return e;
                 case var _ when ReadsRowsItsOwnWay(e):
-                    Refuse(e);
-                    supported = false;
-                    return e;
+                    return Refused(e);
                 default:
                     return ScalarExprOps.mapChildren(FuncConvert.FromFunc<ScalarExpr, ScalarExpr>(Map), e);
             }
         }
 
-        void Refuse(ScalarExpr e) => Note($"{node}: {ExactExpressions.Text(e)}");
+        // What is not supported, and is noted where it was found.
+        ScalarExpr Failed(ScalarExpr e)
+        {
+            supported = false;
+            return e;
+        }
+
+        // What is not supported, noted by its text.
+        ScalarExpr Refused(ScalarExpr e)
+        {
+            Note($"{node}: {ExactExpressions.Text(e)}");
+            return Failed(e);
+        }
 
         // The column of an aggregate, bound once.
         ScalarExpr Known(Aggregate aggregate)
@@ -256,12 +235,10 @@ internal sealed partial class PlanBinder
         // (`written`: how many of the steps the plan wrote; those behind them are the engine's own, which leave rows out of what it keeps alone.)
         ScalarExpr Listed(ListRows rows, ScalarExpr whole, int written = int.MaxValue)
         {
-            ScalarExpr none = ScalarExpr.NewLiteral(LiteralValue.NewNull(LogicalTypes.Null));
             // A value, a key and a condition are those of the rows kept alone: what fails on a row left out (a checked conversion) does
             // not fail the query. A row a condition is not true for reaches no later step; which rows a slice or the first of each
             // value leave is known of no row alone, and what could fail behind one is not computed.
             ScalarExpr? holds = rows.Condition;
-            ScalarExpr Read(ScalarExpr of) => holds is null ? of : ScalarExpr.NewConditional(holds, of, none);
             List<ExpressionBinder.WrittenStep> steps = [];
             bool leftByNumber = false;
             // (What a step before read is computed on those rows already: it fails on none that a later step leaves out.)
@@ -269,33 +246,19 @@ internal sealed partial class PlanBinder
             bool Fails(ScalarExpr of) => leftByNumber && !read.Contains(of) && input.Expressions.MayFail(of, input.Scope, node);
             foreach (var (step, number) in rows.Steps.Select(static (s, i) => (s, i)))
             {
-                if (step.Of.Any(o => Fails(o.Expr))) return Refused();
+                if (step.Of.Any(o => Fails(o.Expr))) return Refused(whole);
                 read.AddRange(step.Of.Select(static o => o.Expr));
-                // (A key that is one value orders nothing.)
-                SortOrder[] of = [.. step.Of.Where(o => step.Kind != RowStepKind.Sort || o.Expr is not ScalarExpr.Literal).Select(o => new SortOrder(Read(o.Expr), o.Descending, o.NullsLast))];
+                SortOrder[] of = KeysWhere(holds, step.Of, ordering: step.Kind == RowStepKind.Sort);
                 if (step.Kind != RowStepKind.Sort || of.Length > 0) steps.Add(step with { Of = of });
-                if (step.Kind == RowStepKind.Keep) holds = holds is null ? step.Of[0].Expr : ScalarExpr.NewConditional(holds, step.Of[0].Expr, ScalarExpr.NewLiteral(LiteralValue.NewBool(false)));
+                if (step.Kind == RowStepKind.Keep) holds = AndThen(holds, step.Of[0].Expr);
                 leftByNumber |= number < written && step.Kind is RowStepKind.Slice or RowStepKind.Once;
             }
             // (The value is that of the rows all the steps leave.)
-            if (Fails(rows.Value)) return Refused();
-            var list = (ScalarExpr.Aggregation)ScalarExpr.NewAggregation(AggKind.List, FSharpOption<ScalarExpr>.Some(Read(rows.Value)), false);
+            if (Fails(rows.Value)) return Refused(whole);
+            var list = (ScalarExpr.Aggregation)ScalarExpr.NewAggregation(AggKind.List, FSharpOption<ScalarExpr>.Some(WhereHolds(holds, rows.Value)), false);
             if (rows.Condition is null && steps.Count == 0) return Map(list);
             if (input.Expressions.Aggregate(list, input.Scope, node, ScalarExpr.NewAggregation(AggKind.List, FSharpOption<ScalarExpr>.Some(rows.Written), false), rows.Condition, [.. steps]) is { } aggregate) return Known(aggregate);
-            supported = false;
-            return list;
-
-            ScalarExpr Refused()
-            {
-                Refuse(whole);
-                supported = false;
-                return whole;
-            }
-        }
-
-        void Note(string part)
-        {
-            if (!_unsupported.Contains(part)) _unsupported.Add(part);
+            return Failed(list);
         }
     }
 
@@ -303,14 +266,44 @@ internal sealed partial class PlanBinder
     private static bool ReadsRowsItsOwnWay(ScalarExpr e) => e is ScalarExpr.Window or ScalarExpr.Subquery or ScalarExpr.SortBy or ScalarExpr.Slice or ScalarExpr.Udf or ScalarExpr.OuterColumn;
 
     /// <summary>Whether an expression aggregates the rows of its node.</summary>
-    private static bool HasAggregate(ScalarExpr e) => e is ScalarExpr.Aggregation or ScalarExpr.Function { func.IsNUnique: true }
-        || e is ScalarExpr.Function { func.IsImplode: true, args: { Length: 1 } or [_, ScalarExpr.Literal { value: LiteralValue.Bool }] } listed && ListOf(listed.args.Head) is not null
+    private static bool HasAggregate(ScalarExpr e) => e is ScalarExpr.Aggregation or ScalarExpr.Function { func.IsNUnique: true } || Imploded(e) is not null
         || !ReadsRowsItsOwnWay(e) && ScalarExprOps.children(e).Any(HasAggregate);
 
     internal static bool IsExtreme(AggKind kind) => kind.IsMin || kind.IsMax || kind.IsMinNanLargest || kind.IsMaxNanLargest;
 
     /// <summary>Whether an aggregate gives the value of one row of a group: the first or the last, or of those with a value.</summary>
     internal static bool IsPick(AggKind kind) => kind.IsFirst || kind.IsLast || kind.IsFirstNonNull || kind.IsLastNonNull;
+
+    /// <summary>A null of no type: the value of a row a condition does not hold for.</summary>
+    private static readonly ScalarExpr s_none = ScalarExpr.NewLiteral(LiteralValue.NewNull(LogicalTypes.Null));
+
+    /// <summary>A value as the rows a condition holds for have it, a null in the others (no condition: as all have it).</summary>
+    private static ScalarExpr WhereHolds(ScalarExpr? condition, ScalarExpr of) => condition is null ? of : ScalarExpr.NewConditional(condition, of, s_none);
+
+    /// <summary>A condition that holds where <paramref name="first"/> does and then <paramref name="then"/>, which is computed on those rows alone.</summary>
+    private static ScalarExpr AndThen(ScalarExpr? first, ScalarExpr then) => first is null ? then : ScalarExpr.NewConditional(first, then, ScalarExpr.NewLiteral(LiteralValue.NewBool(false)));
+
+    /// <summary>The keys of a step as the rows a condition holds for have them; of those a step is <paramref name="ordering"/> by, not the ones that are one value: they order nothing.</summary>
+    private static SortOrder[] KeysWhere(ScalarExpr? condition, IEnumerable<SortOrder> keys, bool ordering) =>
+        [.. keys.Where(k => !ordering || k.Expr is not ScalarExpr.Literal).Select(k => new SortOrder(WhereHolds(condition, k.Expr), k.Descending, k.NullsLast))];
+
+    /// <summary>The least or the greatest of a group's distinct values as that of all its values, which it is; null: the expression is no such aggregate.</summary>
+    private static ScalarExpr? ExtremeOfDistinct(ScalarExpr e) => e is ScalarExpr.Aggregation { expr.Value: ScalarExpr.Function { func.IsUnique: true, args: [var values] } } extreme && IsExtreme(extreme.kind)
+        ? ScalarExpr.NewAggregation(extreme.kind, FSharpOption<ScalarExpr>.Some(values), false) : null;
+
+    /// <summary>How many distinct values there are (<c>NUnique</c>) as the count of each value once, which <paramref name="bound"/> binds, in the type the plan says.</summary>
+    private static ScalarExpr DistinctCount(ScalarExpr values, LogicalType type, Func<ScalarExpr, ScalarExpr> bound)
+    {
+        ScalarExpr count = bound(ScalarExpr.NewAggregation(AggKind.Count, FSharpOption<ScalarExpr>.Some(values), true));
+        return type is LogicalType.Arrow ? ScalarExpr.NewCast(count, type, false) : count;
+    }
+
+    /// <summary>The rows an aggregate's argument is of, where it is written over steps or over the rows a condition holds for; null: it is not, or the steps are none a list is built by.</summary>
+    private static ListRows? BySteps(ScalarExpr written) => Step(written) is not null || Where(written) is not null ? ListOf(written) : null;
+
+    /// <summary>The rows the list of an <c>Implode</c> is of; null: the expression is none, or its argument no such rows.</summary>
+    private static ListRows? Imploded(ScalarExpr e) =>
+        e is ScalarExpr.Function { func.IsImplode: true, args: { Length: 1 } or [_, ScalarExpr.Literal { value: LiteralValue.Bool }] } listed ? ListOf(listed.args.Head) : null;
 
     /// <summary>
     /// The rows of a group a list is of (SEMANTICS.md, "A group's list over steps"): the value of each, the condition whose rows
@@ -361,7 +354,7 @@ internal sealed partial class PlanBinder
                     if (Under(kept, depth) is not { } also) return null;
                     // The conditions before any other step leave their rows out as the values come: no value of those is kept.
                     // (The second is computed on the rows the first left alone: what it would fail on elsewhere does not fail the query.)
-                    if (then.Count == 0) condition = condition is null ? also : ScalarExpr.NewConditional(condition, also, ScalarExpr.NewLiteral(LiteralValue.NewBool(false)));
+                    if (then.Count == 0) condition = AndThen(condition, also);
                     else then.Add(new(RowStepKind.Keep, [new(also, false, false)]));
                     break;
                 case ScalarExpr.SortBy { by: var orders }:

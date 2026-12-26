@@ -207,7 +207,7 @@ internal sealed partial class PlanBinder
             if (next.TryGetValue(draft, out Draft? taker))
             {
                 // A join's build side gives the columns behind its own.
-                int[] taken = [.. pipelines[taker].Columns.Select(static c => c.Ordinal)];
+                int[] taken = Ordinals(pipelines[taker]);
                 output = [.. taken.Where(o => o < draft.Given.Length).Select(o => draft.Given[o])];
                 if (draft.Probe is var (build, join))
                 {
@@ -257,7 +257,7 @@ internal sealed partial class PlanBinder
         MergeJoin Merged(MergeDraft merge, Pipeline reader)
         {
             int ofLeft = merge.LeftGiven.Length;
-            int[] taken = [.. reader.Columns.Select(static c => c.Ordinal)];
+            int[] taken = Ordinals(reader);
             // (The numbers of the join's rows, where the reader numbers them, are no column of a side.)
             int[] left = [.. taken.Where(o => o != SourceColumn.RowNumber && o < ofLeft).Select(o => merge.LeftGiven[o]).Concat(merge.LeftKeys).Distinct()];
             int[] right = [.. taken.Where(o => o >= ofLeft).Select(o => merge.RightGiven[o - ofLeft]).Concat(merge.RightKeys).Distinct()];
@@ -270,11 +270,14 @@ internal sealed partial class PlanBinder
         // values of the aggregates the reader reads.
         GroupedInput Grouped(GroupDraft group, Pipeline reader)
         {
-            int[] taken = [.. reader.Columns.Select(static c => c.Ordinal)];
+            int[] taken = Ordinals(reader);
             AggregateSink sink = (AggregateSink)group.Sink.Pruned(taken.Where(static o => o != SourceColumn.RowNumber).ToHashSet());
             int[] inputs = sink.Inputs;
             return new(Stages(group.Input, inputs), SchemaOf(group.Input, inputs), sink, taken, [.. group.Keys.Select(k => inputs.IndexOf(k))], group.Names, group.Order, group.Checks);
         }
+
+        // The columns a pipeline reads, by their number in what it reads.
+        static int[] Ordinals(Pipeline pipeline) => [.. pipeline.Columns.Select(static c => c.Ordinal)];
 
         static Schema SchemaOf(Draft side, int[] registers) => new([.. registers.Select((r, i) => new Field($"c{i}", ResultType(side.Expressions.TypeOf(r)), true))], null);
 
@@ -320,20 +323,19 @@ internal sealed partial class PlanBinder
                 if (ReadsOtherRows(filter.predicate))
                 {
                     var (all, taken) = Windowed(input, [filter.predicate], "Filter");
-                    if (taken[0] is { } over && all.Expressions.BindPredicate(over, all.Scope, "Filter") is { } kept)
-                    {
-                        AskForLeading(all, over);
-                        all.Expressions.Steps.Add(new FilterStep(kept));
-                    }
+                    if (taken[0] is { } over) Keep(all, over);
                     return Without(all, input.Scope.Columns.Count);
                 }
-                if (LeftBySource(input, filter.predicate) is not { } left) return input;
-                if (input.Expressions.BindPredicate(left, input.Scope, "Filter") is { } predicate)
-                {
-                    AskForLeading(input, left);
-                    input.Expressions.Steps.Add(new FilterStep(predicate));
-                }
+                if (LeftBySource(input, filter.predicate) is { } left) Keep(input, left);
                 return input;
+
+                // The rows a predicate is true for, where it is supported (else noted).
+                static void Keep(Bound rows, ScalarExpr predicate)
+                {
+                    if (rows.Expressions.BindPredicate(predicate, rows.Scope, "Filter") is not { } kept) return;
+                    AskForLeading(rows, predicate);
+                    rows.Expressions.Steps.Add(new FilterStep(kept));
+                }
             }
 
             // Aggregates beside a column with a value of each row are of all rows, for each of them.
@@ -459,6 +461,14 @@ internal sealed partial class PlanBinder
         }
     }
 
+    /// <summary>Notes a part the engine does not run, where the same was not noted yet.</summary>
+    internal static void Note(List<string> unsupported, string part)
+    {
+        if (!unsupported.Contains(part)) unsupported.Add(part);
+    }
+
+    private void Note(string part) => Note(_unsupported, part);
+
     // An expression that is null was refused already.
     private static int BindOrNone(Bound rows, ScalarExpr? e, string node) => e is null ? ExpressionBinder.None : rows.Expressions.Bind(e, rows.Scope, node);
 
@@ -485,7 +495,7 @@ internal sealed partial class PlanBinder
             int moved = to.Expressions.Column(rows.Expressions, register);
             now.Add(register, read ? to.Read(moved) : moved);
         }
-        return new(to, new([.. rows.Scope.Columns.Select(c => c with { Register = now.GetValueOrDefault(c.Register, ExpressionBinder.None) })]));
+        return new(to, rows.Scope.With(now));
     }
 
     /// <summary>The registers of the columns, each once.</summary>
@@ -493,8 +503,14 @@ internal sealed partial class PlanBinder
 
     private static KeptColumn ColumnOf(Bound rows, int register) => new(register, ResultType(rows.Expressions.TypeOf(register)));
 
+    /// <summary>The columns of the rows as a sink keeps them, each register once.</summary>
+    private static KeptColumn[] Columns(Bound rows) => [.. Carried(rows).Select(r => ColumnOf(rows, r))];
+
+    /// <summary>The rows as the pipeline has them that reads what <paramref name="sink"/> makes of them.</summary>
+    private Bound Behind(Bound rows, StageSink sink) => Moved(rows, Follow(rows.Draft, sink));
+
     /// <summary>The rows gathered in order, to be read again or numbered.</summary>
-    private Bound Kept(Bound rows) => Moved(rows, Follow(rows.Draft, new KeepSink([.. Carried(rows).Select(r => ColumnOf(rows, r))])));
+    private Bound Kept(Bound rows) => Behind(rows, new KeepSink(Columns(rows)));
 
     /// <summary>The rows of a subplan several nodes read: computed once, by a stage of its own (a sort's or an aggregation's, when that is the last of it), and read by each.</summary>
     private Bound? Shared(int id, LogicalPlan input)
@@ -510,7 +526,7 @@ internal sealed partial class PlanBinder
                 another.Columns.Add(column with { Register = register });
                 now.Add(column.Register, register);
             }
-            return new(another, new([.. first.Scope.Columns.Select(c => c with { Register = now.GetValueOrDefault(c.Register, ExpressionBinder.None) })]));
+            return new(another, first.Scope.With(now));
         }
         Bound? rows = Node(input);
         if (rows is { Draft.IsUntouched: false }) rows = Kept(rows);
@@ -536,7 +552,8 @@ internal sealed partial class PlanBinder
                 columns.Add((field.Name, ExpressionBinder.None, why));
                 continue;
             }
-            (ofLeft, ofRight) = ([.. ofLeft, l], [.. ofRight, r]);
+            ofLeft.Add(l);
+            ofRight.Add(r);
             // Both sides' digits: as many as either has.
             columns.Add((field.Name, both.Read(both.Expressions.Column(left.Expressions, l, right.Expressions, r, ValueTypes.ValueType(((LogicalType.Arrow)field.DataType).arrowType))), null));
         }
@@ -629,8 +646,7 @@ internal sealed partial class PlanBinder
         // The first of equal rows is the input's first also where the order they come out in is free; it is any of them when
         // they are equal to the bit (floating values may not be: 0.0 and -0.0).
         bool differ = subset is not null || keys.Any(static k => k.Type is HalfFloatType or FloatType or DoubleType);
-        DistinctSink sink = new([.. Carried(rows).Select(r => ColumnOf(rows, r))], [.. keys.DistinctBy(static k => k.Register)], inOrder || keep.IsFirst && differ);
-        return Moved(rows, Follow(rows.Draft, sink));
+        return Behind(rows, new DistinctSink(Columns(rows), [.. keys.DistinctBy(static k => k.Register)], inOrder || keep.IsFirst && differ));
     }
 
     private Bound Sort(SortOrder[] orderings, Bound input)
@@ -640,11 +656,11 @@ internal sealed partial class PlanBinder
         List<(KeptColumn, SortKey)> keys = [];
         foreach (var (order, value) in orderings.Zip(values))
         {
-            int key = BindOrNone(rows, value, "Sort");
-            if (key != ExpressionBinder.None && rows.Expressions.CanBeKey(key, "Sort")) keys.Add((ColumnOf(rows, key), new(order.Descending, !order.NullsLast)));
+            // (A value that is null was refused already.)
+            if (value is not null && rows.Expressions.BindKey(value, rows.Scope, "Sort") is var key and not ExpressionBinder.None) keys.Add((ColumnOf(rows, key), new(order.Descending, !order.NullsLast)));
         }
         input = Without(rows, input.Scope.Columns.Count);
-        return Moved(input, Follow(input.Draft, new SortSink([.. Carried(input).Select(r => ColumnOf(input, r))], [.. keys])));
+        return Behind(input, new SortSink(Columns(input), [.. keys]));
     }
 
     /// <summary>What is left to do of a filter once the source of <paramref name="rows"/> took the parts it applies itself; null: nothing.</summary>
@@ -713,7 +729,7 @@ internal sealed partial class PlanBinder
         LogicalPlan.JoinAsOf => "JoinAsOf",
         LogicalPlan.Lateral => "Lateral",
         LogicalPlan.Unpivot => "Unpivot",
-        LogicalPlan.Reverse or { IsReverse: true } => "Reverse",
+        LogicalPlan.Reverse => "Reverse",
         LogicalPlan.SkipLast => "SkipLast",
         LogicalPlan.HorizontalConcat => "HorizontalConcat",
         _ => "An unknown node",

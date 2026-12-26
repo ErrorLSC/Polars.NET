@@ -474,8 +474,5 @@ internal sealed partial class ExpressionBinder(List<string> unsupported)
         Note($"{node}: {ExactExpressions.Text(Shown(e))}{(types.Length > 0 ? $" (over {types})" : "")}");
     }
 
-    private void Note(string part)
-    {
-        if (!unsupported.Contains(part)) unsupported.Add(part);
-    }
+    private void Note(string part) => PlanBinder.Note(unsupported, part);
 }
