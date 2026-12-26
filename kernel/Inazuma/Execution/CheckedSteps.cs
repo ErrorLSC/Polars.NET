@@ -58,6 +58,9 @@ internal abstract unsafe class CheckedStep(int target, ActiveRows? active, Scala
     /// <summary>What is wrong with a row that has no value.</summary>
     protected abstract string Failure(Worker worker, int row);
 
+    /// <summary>The failure of the query: a value beyond its type, unless the step says otherwise.</summary>
+    protected virtual Exception Error(string message) => new OverflowException(message);
+
     /// <summary>The whole message: that, and what was computed.</summary>
     protected virtual string Message(Worker worker, int row, ScalarExpr computed) => $"{Failure(worker, row)}: {ExactExpressions.Text(computed)}";
 
@@ -68,7 +71,7 @@ internal abstract unsafe class CheckedStep(int target, ActiveRows? active, Scala
         {
             if (active is null) result = DecimalBlocks.Without(result, failed, worker.Scratch);
             else if (active.TryFind(worker, new(failed, Masks.Words(worker.Length)), out int row))
-                throw shown is null ? new OverflowException() : new OverflowException(Message(worker, row, shown));
+                throw shown is null ? new OverflowException() : Error(Message(worker, row, shown));
         }
         worker.Registers[target] = result;
     }
@@ -94,6 +97,35 @@ internal abstract unsafe class CheckedStep(int target, ActiveRows? active, Scala
         };
 
         static string Number<T>(in ColumnBlock values, int at) where T : unmanaged, INumber<T> => ((T*)values.Values)[at].ToString(null, CultureInfo.InvariantCulture);
+    }
+}
+
+/// <summary>
+/// The strings of a register read as values of <paramref name="type"/> (<see cref="TextBlocks.Read"/>): one that is no such value fails
+/// the query as a cast that does not convert (SEMANTICS.md, Casts), naming the text, what converts and what to write instead.
+/// </summary>
+internal sealed unsafe class TextCastStep(int target, int source, IArrowType type, ActiveRows? active, ScalarExpr shown) : CheckedStep(target, active, shown)
+{
+    protected override int[] Inputs => [source];
+
+    protected override ColumnBlock Compute(Worker worker, out ulong* failed) => TextBlocks.Read(worker.Registers[source], type, worker.Scratch, out failed);
+
+    protected override Exception Error(string message) => new InvalidCastException(message);
+
+    protected override string Failure(Worker worker, int row)
+    {
+        ReadOnlySpan<byte> bytes = BlockKernels.Flatten(worker.Registers[source], StorageType.Views, worker.Scratch).Bytes(row);
+        string text = $"The text '{Utf8Text.Shown(bytes)}'", name = LogicalType.NewArrow(type).Display;
+        const string OrNull = "TRY_CAST gives null instead";
+        return type switch
+        {
+            IntegerType when TextBlocks.IsWhole(bytes) => $"{text} is a number outside the range of {name} ({OrNull})",
+            IntegerType => $"{text} is no {name}: a whole number converts, as 12, 1e3 or 1.0 (to round a number with places, cast it to DOUBLE first; {OrNull})",
+            Decimal128Type decimals => $"{text} is no {name}: a number of up to {decimals.Precision - decimals.Scale} digits before the point and {decimals.Scale} after it converts (to round one with more places, cast it to DOUBLE first; {OrNull})",
+            BooleanType => $"{text} is no {name}: true / false, t / f and 1 / 0 convert ({OrNull})",
+            Date32Type or TimestampType => $"{text} is no {name}: ISO 8601 text converts, as 2024-02-29 or 2024-02-29 13:45:56.789 ({OrNull})",
+            _ => $"{text} is no number ({OrNull})",
+        };
     }
 }
 

@@ -122,6 +122,12 @@ internal sealed class PadStep(int target, int input, int length, System.Text.Run
     protected override ColumnBlock Rewrite(in ColumnBlock block, BlockScratch scratch, TextRoom room) => TextBlocks.Padded(block, length, pad, atStart, scratch, room);
 }
 
+/// <summary>Values of <paramref name="type"/> as text.</summary>
+internal sealed class TextOfStep(int target, int input, IArrowType type) : RewriteStep(target, input)
+{
+    protected override ColumnBlock Rewrite(in ColumnBlock block, BlockScratch scratch, TextRoom room) => TextBlocks.Shown(block, type, scratch, room);
+}
+
 /// <summary>The strings of registers one behind another, null as an empty one.</summary>
 internal sealed class ConcatStep(int target, int[] inputs) : Step
 {
