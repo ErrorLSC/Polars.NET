@@ -433,6 +433,110 @@ public sealed class NestedCarryTests
     }
 
     /// <summary>
+    /// Behind a filter, every way: a struct made of a column, a literal, a list, a struct and a null is never null and holds
+    /// them under their names; a field read gives the field, and null where the struct is null; a struct that a test makes
+    /// null is null there alone (not where the test is null), with its fields; a null of a struct type is a struct column.
+    /// </summary>
+    [Fact]
+    public void Structs_AreMadeReadAndMadeNullByATest()
+    {
+        using Table table = new(new Random(14), 300, 0);
+        const int Lists = 0, Structs = 5;
+        Assert.True(NestedArrays.Types[Lists] is ListType && NestedArrays.Types[Structs] is StructType { Fields: [{ Name: "p" }, { Name: "q" }, { Name: "r", DataType: Int16Type }] });
+        const string Long = "a text longer than what a view holds";
+        static ScalarExpr Text(string text) => Lit(LiteralValue.NewString(text));
+        static ScalarExpr Field(ScalarExpr structs, string name) => Fn(ScalarFunction.StructFieldByName, structs, Text(name));
+        ScalarExpr none = Lit(LiteralValue.NewNull(LogicalTypes.Null));
+        ScalarExpr made = Fn(ScalarFunction.AsStruct, ScalarExpr.NewAlias(Col("k"), "a"), ScalarExpr.NewAlias(Text(Long), "b"), Col("n0"), ScalarExpr.NewAlias(Col("n5"), "inner"), ScalarExpr.NewAlias(none, "z"));
+        // Null for a null key: the struct is then the other branch's.
+        ScalarExpr small = Bin(BinaryOp.Lt, Col("k"), Int(4));
+        ScalarExpr missing = ScalarExpr.NewConditional(small, none, made), present = ScalarExpr.NewConditional(small, Col("n5"), none);
+        LogicalPlan plan = Project(LogicalPlan.NewFilter(table.Scan(), Below(70)),
+            ("id", Col("id")),
+            ("s", made),
+            ("a", Field(made, "a")),
+            ("items", Fn(ScalarFunction.ListLen, Field(made, "n0"))),
+            ("q", Field(Col("n5"), "q")),
+            ("r", Fn(ScalarFunction.StructFieldByIndex, Col("n5"), Int(2))),
+            ("inner_r", Field(Field(made, "inner"), "r")),
+            ("next", Bin(BinaryOp.Add, ScalarExpr.NewCast(Field(Col("n5"), "r"), LogicalTypes.Int64, false), Lit(LiteralValue.NewInt64(1)))),
+            ("m", missing),
+            ("ma", Field(missing, "a")),
+            ("mb", Field(missing, "b")),
+            ("gone", ScalarExpr.NewUnary(UnaryOp.IsNull, missing)),
+            ("p", present),
+            ("same", Bin(BinaryOp.Eq, missing, made)),
+            // What the struct is made of fails on the rows of the other branch, which never compute it.
+            ("safe", Field(ScalarExpr.NewConditional(Bin(BinaryOp.GtEq, Col("id"), Lit(LiteralValue.NewInt64(100))), none, Fn(ScalarFunction.AsStruct, ScalarExpr.NewAlias(ScalarExpr.NewCast(Col("id"), LogicalTypes.Int8, true), "t"))), "t")),
+            ("never", Lit(LiteralValue.NewNull(LogicalType.NewArrow(NestedArrays.Types[Structs])))),
+            ("never_q", Field(Lit(LiteralValue.NewNull(LogicalType.NewArrow(NestedArrays.Types[Structs]))), "q")));
+        Dictionary<long, string[]> expected = [];
+        foreach (RecordBatch batch in table.Batches)
+        {
+            var lists = (ListArray)batch.Column(3 + Lists);
+            var structs = (StructArray)batch.Column(3 + Structs);
+            for (int i = 0; i < batch.Length; i++)
+            {
+                int? k = ((Int32Array)batch.Column(1)).GetValue(i);
+                if (((Int32Array)batch.Column(2)).GetValue(i)!.Value >= 70) continue;
+                string key = k?.ToString() ?? "null", list = NestedArrays.Render(lists, i), inner = NestedArrays.Render(structs, i);
+                string s = $"{{{key},{Long},{list},{inner},null}}";
+                string Of(int field) => structs.IsNull(i) ? "null" : NestedArrays.Render(structs.Fields[field], i);
+                bool isSmall = k < 4;
+                long id = ((Int64Array)batch.Column(0)).GetValue(i)!.Value;
+                expected.Add(id,
+                [
+                    s, key, lists.IsNull(i) ? "null" : lists.GetValueLength(i).ToString(), Of(1), Of(2), Of(2), Of(2) == "null" ? "null" : (int.Parse(Of(2)) + 1).ToString(),
+                    isSmall ? "null" : s, isSmall ? "null" : key, isSmall ? "null" : Long, isSmall.ToString(), isSmall ? inner : "null", isSmall ? "null" : "True", id >= 100 ? "null" : id.ToString(), "null", "null",
+                ]);
+            }
+        }
+        Assert.Contains(expected.Values, static row => row[7] == "null" && row[11] != "null");
+        Assert.Contains(expected.Values, static row => row[1] == "null" && row[7] != "null");
+        Assert.Contains(expected.Values, static row => row[3] != "null");
+        static string Shown(IArrowArray column, int i) => column is UInt32Array counts ? counts.GetValue(i)?.ToString() ?? "null" : NestedArrays.Render(column, i);
+        foreach (EngineOptions way in Ways)
+        {
+            using IBatchStream stream = CompiledQuery.Create(plan, [SourceBinding.NewTable(table.Source)], way).Execute();
+            int rows = 0;
+            while (stream.ReadNextRecordBatch() is { } batch)
+            {
+                using (batch)
+                {
+                    Assert.Equal(["a", "b", "n0", "inner", "z"], ((StructType)batch.Schema.GetFieldByName("s").DataType).Fields.Select(static f => f.Name));
+                    Assert.True(Kaminari.Sazanami.Arrow.TypeSystem.ArrowTypes.SameType(NestedArrays.Types[Structs], batch.Schema.GetFieldByName("never").DataType));
+                    for (int i = 0; i < batch.Length; i++, rows++)
+                    {
+                        long id = ((Int64Array)batch.Column(0)).GetValue(i)!.Value;
+                        string[] got = [.. Enumerable.Range(1, batch.ColumnCount - 1).Select(c => Shown(batch.Column(c), i))];
+                        Assert.True(expected[id].SequenceEqual(got), $"{way}: row {id}:\n{string.Join(" | ", got)}\nnot\n{string.Join(" | ", expected[id])}");
+                    }
+                }
+            }
+            Assert.Equal(expected.Count, rows);
+        }
+
+        // Rows grouped by a struct made of their columns: a group for each value, and the key comes back with its fields.
+        LogicalPlan grouped = LogicalPlan.NewGroupBy(table.Scan(), ListModule.OfArray([ScalarExpr.NewAlias(Fn(ScalarFunction.AsStruct, ScalarExpr.NewAlias(Col("k"), "a"), ScalarExpr.NewAlias(Bin(BinaryOp.Lt, Col("sel"), Int(50)), "low")), "key")]),
+            ListModule.OfArray([Tuple.Create("rows", ScalarExpr.NewAggregation(AggKind.Len, FSharpOption<ScalarExpr>.None, false))]), FSharpOption<ScalarExpr>.None, false);
+        List<string> counted = [.. table.Rows.GroupBy(static r => (r.K, r.Sel < 50)).Select(static g => $"{{{g.Key.K?.ToString() ?? "null"},{g.Key.Item2}}}: {g.Count()}").Order(StringComparer.Ordinal)];
+        foreach (EngineOptions way in Ways)
+        {
+            using IBatchStream stream = CompiledQuery.Create(grouped, [SourceBinding.NewTable(table.Source)], way).Execute();
+            List<string> got = [];
+            while (stream.ReadNextRecordBatch() is { } batch)
+            {
+                using (batch)
+                {
+                    for (int i = 0; i < batch.Length; i++) got.Add($"{NestedArrays.Render(batch.Column(0), i)}: {Shown(batch.Column(1), i)}");
+                }
+            }
+            got.Sort(StringComparer.Ordinal);
+            Assert.Equal(counted, got);
+        }
+    }
+
+    /// <summary>
     /// A batch of the result, and of the rows a thread makes, ends before the items of a column of lists would pass what a
     /// batch may hold of them: the rows come all the same, in more batches, none with more items than that.
     /// </summary>
@@ -648,7 +752,11 @@ public sealed class NestedCarryTests
                             ELSE MAP {'a': (i % 5)::INTEGER, 'k' || (i % 3): CASE WHEN i % 4 = 0 THEN NULL ELSE (i % 2)::INTEGER END} END AS m,
                         CASE WHEN i % 11 = 0 THEN NULL WHEN i % 11 = 1 THEN []::BIGINT[] ELSE [i % 4, NULL, i % 3] END AS l,
                         CASE WHEN i % 17 = 0 THEN NULL ELSE {'a': (i % 3)::INTEGER, 'b': CASE WHEN i % 5 = 0 THEN NULL ELSE 'a text of more than twelve bytes ' || (i % 4) END, 'c': [i % 2, i % 3]} END AS s,
-                        CASE WHEN i % 19 = 0 THEN NULL WHEN i % 4 = 0 THEN []::BIGINT[] WHEN i % 4 = 1 THEN [(i % 7) - 3] WHEN i % 4 = 2 THEN [(i % 7) - 3, i % 5] ELSE [(i % 7) - 3, i % 5, -(i % 3)] END AS o
+                        CASE WHEN i % 19 = 0 THEN NULL WHEN i % 4 = 0 THEN []::BIGINT[] WHEN i % 4 = 1 THEN [(i % 7) - 3] WHEN i % 4 = 2 THEN [(i % 7) - 3, i % 5] ELSE [(i % 7) - 3, i % 5, -(i % 3)] END AS o,
+                        CASE WHEN i % 7 = 0 THEN NULL WHEN i % 11 = 1 THEN []::BIGINT[] ELSE [i % 2, NULL, i % 3] END AS l2,
+                        CASE WHEN i % 6 = 0 THEN NULL ELSE {'a': (i % 2)::INTEGER, 'b': CASE WHEN i % 5 = 0 THEN NULL ELSE 'a text of more than twelve bytes ' || (i % 4) END, 'c': [i % 2, i % 3]} END AS s2,
+                        {'b': 'x', 'a': (i % 3)::INTEGER, 'c': [i % 2, i % 3]} AS r,
+                        [(i % 4)::INTEGER] AS li
                         FROM range(500) t(i)) TO '{{directory}}/w.parquet' (FORMAT parquet, ROW_GROUP_SIZE 120);
                     """;
                 command.ExecuteNonQuery();
@@ -669,6 +777,14 @@ public sealed class NestedCarryTests
                 ("SELECT a.id AS x, b.id AS y FROM w a JOIN w b ON a.m = b.m WHERE a.id < 60 AND b.id < 200", false),
                 ("SELECT a.id AS x, b.id AS y FROM (SELECT * FROM w WHERE id < 50) a LEFT JOIN (SELECT * FROM w WHERE id BETWEEN 100 AND 180) b ON a.m = b.m", false),
                 ("SELECT a.id AS x, b.id AS y FROM w a JOIN w b ON a.m = b.m AND a.id % 5 = b.id % 5 WHERE a.id < 100 AND b.id > 400", false),
+                // Lists and structs of one type compared: a null inside equals a null, a whole null gives null.
+                ("SELECT id FROM w WHERE l = l2", false),
+                ("SELECT id FROM w WHERE l <> l2", false),
+                ("SELECT id FROM w WHERE (l = l2) IS NULL", false),
+                ("SELECT id FROM w WHERE s = s2", false),
+                ("SELECT id FROM w WHERE s <> s2", false),
+                ("SELECT a.id AS x, b.id AS y FROM w a JOIN w b ON a.l = b.l2 WHERE a.id < 60 AND b.id < 200", false),
+                ("SELECT a.id AS x, b.id AS y FROM w a JOIN w b ON a.s = b.s2 WHERE a.id < 60 AND b.id < 150", false),
                 ("SELECT id, CAST(count(*) OVER (PARTITION BY m) AS BIGINT) AS c FROM w", false),
                 ("SELECT id, CAST(row_number() OVER (PARTITION BY l ORDER BY id) AS BIGINT) AS r FROM w", false),
                 ("SELECT id, CAST(rank() OVER (PARTITION BY id % 2 ORDER BY o) AS BIGINT) AS r FROM w", false),
@@ -706,6 +822,13 @@ public sealed class NestedCarryTests
                     Assert.True(expected.SequenceEqual(actual), $"{sql}, {way}: {actual.Count} rows for {expected.Count}; first that differs: {expected.Zip(actual).Select(static (p, i) => (i, p.First, p.Second)).FirstOrDefault(static p => p.First != p.Second)}");
                 }
             }
+            // Structs with their fields in another order and lists of other items are not compared: refused, naming both types.
+            SqlException order = Assert.Throws<SqlException>(() => SqlFrontend.Plan(catalog, new MemoryBatchSourceTests.Backend(), "SELECT id FROM w WHERE s = r"));
+            Assert.Contains("Cannot compare", order.Reason);
+            Assert.Contains("another order", order.Suggestion.Value);
+            SqlException items = Assert.Throws<SqlException>(() => SqlFrontend.Plan(catalog, new MemoryBatchSourceTests.Backend(), "SELECT id FROM w WHERE l <> li"));
+            Assert.Contains("Cannot compare", items.Reason);
+            Assert.Contains("items are of one type", items.Suggestion.Value);
         }
         finally
         {
@@ -736,6 +859,11 @@ public sealed class NestedCarryTests
             ("Project: ", Project(table.Scan(), ("c", ScalarExpr.NewCast(n, LogicalTypes.String, false)))),
             ("Project: ", Project(table.Scan(), ("c", ScalarExpr.NewCast(Col("sel"), LogicalType.NewArrow(NestedArrays.Types[0]), false)))),
             ("Project: ", Project(table.Scan(), ("c", ScalarExpr.NewCast(n, LogicalType.NewArrow(NestedArrays.Types[3]), false)))),
+            // Structs of the same fields in another order are other types; a field a struct has not is no field.
+            ("Project: ", Project(table.Scan(), ("c", Bin(BinaryOp.Eq, Fn(ScalarFunction.AsStruct, Col("k"), Col("sel")), Fn(ScalarFunction.AsStruct, Col("sel"), Col("k")))))),
+            ("Project: ", Project(table.Scan(), ("c", Fn(ScalarFunction.StructFieldByName, Col("n5"), Lit(LiteralValue.NewString("none")))))),
+            ("Project: ", Project(table.Scan(), ("c", Fn(ScalarFunction.StructFieldByIndex, Col("n5"), Int(3))))),
+            ("Project: ", Project(table.Scan(), ("c", Fn(ScalarFunction.AsStruct, ScalarExpr.NewAlias(Col("k"), "a"), ScalarExpr.NewAlias(Col("sel"), "a"))))),
             // Lists of other items, maps of other values: other types, however alike their names.
             ("Union: column 'x'", LogicalPlan.NewUnion(Project(table.Scan(), ("x", n)), Project(table.Scan(), ("x", Col("n3"))), true)),
             ("Union: column 'x'", LogicalPlan.NewUnion(Project(table.Scan(), ("x", Col("n9"))), Project(table.Scan(), ("x", n)), true)),

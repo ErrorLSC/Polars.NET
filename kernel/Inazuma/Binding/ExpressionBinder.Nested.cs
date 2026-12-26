@@ -61,6 +61,37 @@ internal sealed partial class ExpressionBinder
                 Steps.Add(new ListItemStep(target, lists, index));
                 return target;
             }
+            // The registers of the fields are the struct's as they lie; the fields are named by their aliases (InRegisters).
+            case ScalarExpr.Function { func.IsAsStruct: true, args: var named } when named.Length > 0 && named.All(static field => field is ScalarExpr.Alias):
+            {
+                int[] fields = [.. named.Select(field => Bind(((ScalarExpr.Alias)field).expr, node))];
+                if (fields.Contains(None)) return None;
+                string[] names = [.. named.Select(static field => ((ScalarExpr.Alias)field).alias)];
+                if (names.Distinct().Count() < names.Length) return null;
+                var type = new StructType([.. fields.Select((field, f) => new Field(names[f], Held(TypeOf(field)), true))]);
+                if (StorageTypes.Carried(type) is null) return null;
+                int target = Add(type, e, Under(fields));
+                Steps.Add(new StructOfStep(target, fields, [.. fields.Select(StorageOf)]));
+                return target;
+            }
+            case ScalarExpr.Function { func: { IsStructFieldByName: true } or { IsStructFieldByIndex: true }, args: [var whole, ScalarExpr.Literal { value: var which }] } f:
+            {
+                int structs = Bind(whole, node);
+                if (structs == None) return None;
+                if (TypeOf(structs) is not StructType type) return null;
+                int field = which switch
+                {
+                    LiteralValue.String name when f.func.IsStructFieldByName => type.GetFieldIndex(name.Item),
+                    LiteralValue.Int32 at when f.func.IsStructFieldByIndex => at.Item,
+                    LiteralValue.Int64 at when f.func.IsStructFieldByIndex => (int)Math.Clamp(at.Item, -1, int.MaxValue),
+                    _ => -1,
+                };
+                if ((uint)field >= (uint)type.Fields.Count) return null;
+                IArrowType item = ValueTypes.ValueType(type.Fields[field].DataType);
+                int target = Add(item, e, Under(structs), item is Decimal128Type decimals ? decimals.Precision : 0);
+                Steps.Add(new StructFieldStep(target, structs, field));
+                return target;
+            }
             // [key; value; ...; guard]: off the guard's rows the map is null, and no key fails.
             case ScalarExpr.Function { func.IsMapOf: true, args: var args, returnType: LogicalType.Arrow { arrowType: MapType map } } when args.Length % 2 == 1 && args.Length > 1
                 && StorageTypes.TryOf(map.KeyField.DataType) is not null && StorageTypes.TryOf(map.ValueField.DataType) is not null:
@@ -117,6 +148,14 @@ internal sealed partial class ExpressionBinder
                 return null;
         }
 
+        // The type a struct has for a field whose values are a register's: strings and binaries are views there.
+        static IArrowType Held(IArrowType type) => type switch
+        {
+            StringType => StringViewType.Default,
+            BinaryType => BinaryViewType.Default,
+            _ => type,
+        };
+
         static StorageType Storage(IArrowType type) => ValueTypes.IsBytes(type) ? StorageType.Views : StorageTypes.Carried(type) ?? StorageTypes.Of(type);
 
         // Whether the values of one type are those of another as they lie in blocks: the same type, or strings and binaries of any layout.
@@ -162,9 +201,28 @@ internal sealed partial class ExpressionBinder
     // Whether an expression over registers gives lists, maps or structs, as far as it shows before it is bound.
     private bool LooksNested(ScalarExpr e) => e switch
     {
-        ScalarExpr.Column c => StorageTypes.IsNested(_registers[Number(c.name)].Storage),
-        ScalarExpr.Function { func: { IsMapOf: true } or { IsMapKeys: true } or { IsMapValues: true } } => true,
+        ScalarExpr.Function { func: { IsMapOf: true } or { IsMapKeys: true } or { IsMapValues: true } or { IsAsStruct: true } } => true,
         ScalarExpr.Cast { targetType: LogicalType.Arrow { arrowType: MapType or ListType or LargeListType or StructType } } => true,
-        _ => false,
+        ScalarExpr.Literal { value: LiteralValue.Null { DataType: LogicalType.Arrow { arrowType: MapType or ListType or LargeListType or StructType } } } => true,
+        ScalarExpr.Conditional c => LooksNested(c.ifTrue) || LooksNested(c.ifFalse),
+        _ => Read(e) is { } type && StorageTypes.Carried(type) is { } storage && StorageTypes.IsNested(storage),
+    };
+
+    // The type of what a column, or a read of a part of one (a field, an item, a map's value, its keys or values), gives; null for another expression.
+    private IArrowType? Read(ScalarExpr e) => e switch
+    {
+        ScalarExpr.Column c => TypeOf(Number(c.name)),
+        ScalarExpr.Function { func.IsStructFieldByName: true, args: [var whole, ScalarExpr.Literal { value: LiteralValue.String name }] } =>
+            Read(whole) is StructType type && type.GetFieldIndex(name.Item) is >= 0 and var field ? type.Fields[field].DataType : null,
+        ScalarExpr.Function { func.IsListGet: true, args: [var whole, _] } => Read(whole) switch
+        {
+            ListType list => list.ValueDataType,
+            LargeListType list => list.ValueDataType,
+            _ => null,
+        },
+        ScalarExpr.Function { func.IsMapGet: true, args: [var whole, _] } => Read(whole) is MapType map ? map.ValueField.DataType : null,
+        ScalarExpr.Function { func: { IsMapKeys: true } or { IsMapValues: true }, args: [var whole] } f =>
+            Read(whole) is MapType map ? new ListType(f.func.IsMapKeys ? map.KeyField.DataType : map.ValueField.DataType) : null,
+        _ => null,
     };
 }

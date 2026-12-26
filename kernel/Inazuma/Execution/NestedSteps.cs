@@ -63,6 +63,44 @@ internal sealed class NestedEqualStep(int target, int left, int right, bool diff
     protected override ColumnBlock Make(in ColumnBlock first, in ColumnBlock second, ReadOnlySpan<ulong> wanted, BlockScratch scratch) => NestedBlocks.Equal(first, second, differ, wanted, scratch);
 }
 
+/// <summary>A struct of each row from registers, one a field, stored as <paramref name="storages"/> say; never null.</summary>
+internal sealed class StructOfStep(int target, int[] fields, StorageType[] storages) : Step
+{
+    public override IEnumerable<int> Reads => fields;
+
+    public override int Writes => target;
+
+    public override bool Computes => false;
+
+    public override void Run(Worker worker) => worker.Registers[target] = NestedBlocks.StructOf(worker.Gather(fields), storages, worker.Length, worker.Scratch);
+}
+
+/// <summary>A field of structs; null where the struct is null.</summary>
+internal sealed class StructFieldStep(int target, int input, int field) : MappingStep(target, input)
+{
+    public override bool Computes => false;
+
+    protected override ColumnBlock Map(in ColumnBlock block, BlockScratch scratch) => NestedBlocks.FieldOf(block, field, scratch);
+}
+
+/// <summary>
+/// Lists, maps or structs where a test is true (<paramref name="whenTrue"/>) or where it is not (false or null), null on
+/// the other rows: their validity alone is made, the values stay where they lie.
+/// </summary>
+internal sealed class NestedGuardStep(int target, PredicateProgram test, int value, bool whenTrue) : Step
+{
+    public override IEnumerable<int> Reads => [.. test.Inputs, value];
+
+    public override int Writes => target;
+
+    public override void Run(Worker worker)
+    {
+        test.Outcomes(worker, out Span<ulong> isTrue, out _);
+        if (!whenTrue) Masks.Not(isTrue, worker.Length);
+        worker.Registers[target] = NestedBlocks.Only(worker.Registers[value], isTrue, worker.Scratch);
+    }
+}
+
 /// <summary>
 /// A map of each row from registers: a key, its value, the next key, ... Where <paramref name="guard"/> (a register of
 /// booleans; -1: none) is not true the map is null and no key is looked at. Elsewhere a null key on one of the rows of

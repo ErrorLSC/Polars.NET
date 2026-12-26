@@ -54,11 +54,11 @@ Polars.NET.Linq.Conformance.Tests.RaisingRowsConformance.A raising expression ne
 Polars.NET.Linq.Conformance.Tests.RaisingRowsConformance.A raising expression never sees rows a filter or a join beneath it removes	685CABE8E969	Filter: require_listed(col("V"), COALESCE((col("K") != 2L), true)) (over Int64)
 Polars.NET.Linq.Conformance.Tests.RaisingRowsConformance.A raising expression never sees rows a filter or a join beneath it removes	8F29CC3D2003	Filter: checked_divide(col("V"), col("Z"), true) (over Int64, Int64, Boolean)
 Polars.NET.Linq.Conformance.Tests.RaisingRowsConformance.A raising expression never sees rows a filter or a join beneath it removes	B9F6A23389B4	Filter: require_listed(col("V"), true) (over Int64, Boolean)
-Polars.NET.Linq.Conformance.Tests.RaisingRowsConformance.A raising expression never sees rows a filter or a join beneath it removes	BF0BBE02FFCD	Filter: checked_cast(col("V"), COALESCE((col("K") != 2L), true)) (over Int64)
+Polars.NET.Linq.Conformance.Tests.RaisingRowsConformance.A raising expression never sees rows a filter or a join beneath it removes	BF0BBE02FFCD	Filter: checked_cast(col("V"), true) (over Int64, Boolean)
 Polars.NET.Linq.Conformance.Tests.RaisingRowsConformance.A raising expression never sees rows a filter or a join beneath it removes	C7018B447C07	Project: checked_divide(col("V"), col("Z"), true) (over Int64, Int64, Boolean)
 Polars.NET.Linq.Conformance.Tests.RaisingRowsConformance.A raising expression never sees rows a filter or a join beneath it removes	CF6EE8B9891D	Filter: require_listed(col("V"), COALESCE((col("K") != 2L), true)) (over Int64)
 Polars.NET.Linq.Conformance.Tests.RaisingRowsConformance.A raising expression never sees rows a filter or a join beneath it removes	D5B9079B12AB	Filter: checked_cast(col("V"), true) (over Int64, Boolean)
-Polars.NET.Linq.Conformance.Tests.RaisingRowsConformance.A raising expression never sees rows a filter or a join beneath it removes	D7ABA8DB3041	Filter: checked_cast(col("V"), COALESCE((col("K") != 2L), true)) (over Int64)
+Polars.NET.Linq.Conformance.Tests.RaisingRowsConformance.A raising expression never sees rows a filter or a join beneath it removes	D7ABA8DB3041	Filter: checked_cast(col("V"), true) (over Int64, Boolean)
 Polars.NET.Linq.Conformance.Tests.RaisingRowsConformance.A raising expression never sees rows a filter or a join beneath it removes	DC95AE8D3E05	Filter: checked_divide(col("V"), col("Z"), true) (over Int64, Int64, Boolean)
 Polars.NET.Linq.Conformance.Tests.RaisingRowsConformance.A raising expression never sees rows a filter or a join beneath it removes	E563550D61E0	Filter: checked_divide(col("V"), col("Z"), COALESCE((col("K") != 2L), true)) (over Int64, Int64)
 Polars.NET.Linq.Conformance.Tests.RaisingRowsConformance.A raising expression never sees rows a filter or a join beneath it removes	EF150DD69EDF	Project: require_listed(col("V"), true) (over Int64, Boolean)
@@ -82,10 +82,9 @@ Polars.NET.Linq.Conformance.Tests.ReshapeConformance.SkipLast of more rows than 
 Polars.NET.Linq.Conformance.Tests.ReshapeConformance.SkipLast of more rows than there are leaves none, and row numbers start anywhere	60000265FC98	SkipLast: the operator
 Polars.NET.Linq.Conformance.Tests.ReshapeConformance.SkipLast of more rows than there are leaves none, and row numbers start anywhere	B681F50CA841	SkipLast: the operator
 Polars.NET.Linq.Conformance.Tests.ReshapeConformance.Unpivot lists one block per on column	3251100A3B8F	Unpivot: the operator
-Polars.NET.Linq.Conformance.Tests.SparkExpressionConformance.A struct's fields are read by name, ignoring case	97B88580C6A9	Project: Scan column 'st' of type Struct<X: Int32, y: StringView>
 Polars.NET.Linq.Conformance.Tests.SparkFunctionConformance.DtInZone reads an instant as the zone's wall clock	B6531CA46EBF	Project: dt_in_zone(col("T")) (over Timestamp(us, UTC)); Project: dt_hour(dt_in_zone(col("T")))
-Polars.NET.Linq.Conformance.Tests.StringAndMembershipConformance.ListContains matches a null item to a null element exactly when nullsEqual	8F659988A919	Project: Scan column 'Tags' of type LargeList<StringView>
-Polars.NET.Linq.Conformance.Tests.StringAndMembershipConformance.String building reads null as empty	D70EE7146528	Project: Scan column 'Tags' of type LargeList<StringView>
+Polars.NET.Linq.Conformance.Tests.StringAndMembershipConformance.ListContains matches a null item to a null element exactly when nullsEqual	8F659988A919	Project: list_contains(col("Tags"), null(StringView)) (over LargeList<StringView>, StringView); Project: list_contains(col("Tags"), "c") (over LargeList<StringView>, StringView)
+Polars.NET.Linq.Conformance.Tests.StringAndMembershipConformance.String building reads null as empty	D70EE7146528	Project: list_join(col("Tags"), ",") (over LargeList<StringView>, StringView)
 Polars.NET.Linq.Conformance.Tests.SubqueryConformance.Aggregates over no correlated rows keep their rules	BAC9ED7981D0	GroupBy: List(col("Day")) (over Int64)
 Polars.NET.Linq.Conformance.Tests.SubqueryConformance.Aggregates over no correlated rows keep their rules	EF402527DC7C	GroupBy: List(col("Day")) (over Int64)
 Polars.NET.Linq.Conformance.Tests.SubqueryConformance.Operators over several rows run for each outer row's rows apart	3A89755865F1	Reverse: the operator

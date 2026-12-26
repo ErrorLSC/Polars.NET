@@ -24,14 +24,12 @@ append	Engine	Project: Scan column 'value' of type Unknown
 cast to an interface	Elements	elements as IEquatable`1
 cast to object	Elements	elements as Object
 chunk	Elements	chunks of rows (arrays)
-group composite key kept	Engine	Project: as_struct(col("Region"), col("Paid")) (over StringView, Boolean)
 group first	Engine	GroupBy: col("Id").sort_by([col("Id") ASC]) (over Int32, Int32)
 group join groups	ClientEvaluation	Failed projection bindings
 group list of members	Engine	GroupBy: List(col("Id")) (over Int32)
 group string.Join	ClientEvaluation	The query's elements are groups
 group where sum	Engine	GroupBy: filter(col("Quantity"), col("Paid")) (over Int32, Boolean)
 groups themselves	Elements	groups of rows (IGrouping)
-join rows kept	Engine	Project: as_struct(col("Id"), col("Customer"), col("Item"), col("Price"), col("Quantity"), col("Units"), col("Amount"), col("Day"), col("At"), col("Paid"), col("Region")) (over Int32, Int32, StringView, Double, Int32, Int64, Decimal128(38, 18), Date32, Timestamp(us), Boolean, StringView); Project: a ...
 order by double then int	Engine	Sort: float_order_key(col("Price")) (over Double)
 prepend	Engine	Project: Scan column 'value' of type Unknown
 reverse	Engine	Reverse: the operator
@@ -42,7 +40,6 @@ select datetime - datetime	Engine	Project: (col("At") - datetime("2024-06-01T12:
 select datetime ToString format	Engine	Project: dt_to_text(col("At")) (over Timestamp(us))
 select double to int	Engine	Project: CAST(col("Price") AS Int32) (over Double)
 select int.Parse	Engine	Project: str_to_integer(CAST(col("Id") AS StringView), 10) (over Int32)
-select nested anonymous	Engine	Project: as_struct(col("Price"), col("Quantity")) (over Double, Int32)
 skip last	Engine	SkipLast: the operator
 take last	Engine	Limit: counted from the end
 where Equals ignore case	Engine	Filter: fold_ordinal(col("Region")) (over StringView); Filter: fold_ordinal("NORTH") (over StringView)

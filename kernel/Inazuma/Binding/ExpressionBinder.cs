@@ -9,6 +9,7 @@ using Kaminari.Sazanami.Blocks;
 using Kaminari.Sazanami.Expressions;
 using Kaminari.Sazanami.Filters;
 using Kaminari.Sazanami.Kernels;
+using Microsoft.FSharp.Collections;
 using Microsoft.FSharp.Core;
 
 namespace Kaminari.Inazuma.Binding;
@@ -136,6 +137,14 @@ internal sealed partial class ExpressionBinder(List<string> unsupported)
                     return Map(a.expr);
                 case ScalarExpr.Function { func.IsFillNull: true } f:
                     return Map(ScalarExpr.NewCoalesce(f.args));
+                // The fields of a struct are named by their aliases (a column's: its name), which stay.
+                case ScalarExpr.Function { func.IsAsStruct: true } f:
+                    return ScalarExpr.NewFunction(f.func, ListModule.OfSeq(f.args.Select(field => field switch
+                    {
+                        ScalarExpr.Alias named => ScalarExpr.NewAlias(Map(named.expr), named.alias),
+                        ScalarExpr.Column column => ScalarExpr.NewAlias(Map(field), column.name),
+                        _ => Map(field),
+                    })), f.returnType);
                 case ScalarExpr.Column c:
                     int register = scope.Find(c.name);
                     if (register != None) return Name(register);
@@ -220,14 +229,18 @@ internal sealed partial class ExpressionBinder(List<string> unsupported)
         // Only a boolean is a predicate: to the lowering of one, nulls of any type are the null outcome.
         if (IrOps.InferType(read, e).Equals(LogicalTypes.Boolean))
         {
-            if (FilterLowering.tryPredicate(schema, e) is not { } predicate) return null;
+            if (FilterLowering.tryPredicate(schema, e) is not { } predicate || !Whole(predicate.Columns)) return null;
             int[] inputs = Inputs(predicate.Columns);
             return new(new PredicateProgram(predicate, inputs, _predicates++), null, inputs, BooleanType.Default);
         }
         var (value, columns) = FilterLowering.tryValue(schema, e);
-        return value is null ? null : new(null, value, Inputs(columns), value.Type);
+        return value is null || !Whole(columns) ? null : new(null, value, Inputs(columns), value.Type);
 
         static int[] Inputs(IEnumerable<FilterColumn> columns) => [.. columns.Select(static c => Number(c.Path[0]))];
+
+        // A program reads registers whole. The lowering knows a field of a struct column as a column of its own (a file's
+        // leaf): here that is a register a step makes of the struct first (Nested), so such a program is none.
+        static bool Whole(IEnumerable<FilterColumn> columns) => columns.All(static c => c.Path.Length == 1);
     }
 
     /// <summary>The registers an expression reads, as columns.</summary>
@@ -296,7 +309,7 @@ internal sealed partial class ExpressionBinder(List<string> unsupported)
         if (e is not ScalarExpr.Cast { targetType: LogicalType.Arrow { arrowType: var target } } cast || cast.expr is not ScalarExpr.Column c) return None;
         int operand = Number(c.name);
         IArrowType type = _registers[operand].Type;
-        if (type is NullType && StorageTypes.TryOf(target) is not null) return Literal(LiteralValue.NewNull(cast.targetType), e, node);
+        if (type is NullType && StorageTypes.Carried(target) is not null) return Literal(LiteralValue.NewNull(cast.targetType), e, node);
         if (type is Decimal128Type) return None; // a cast that looks at each value (Checked), or one to a type no block holds
         return Common(type, target) is not null ? operand : None;
     }
@@ -311,6 +324,7 @@ internal sealed partial class ExpressionBinder(List<string> unsupported)
             Bind(e.ifFalse, node);
             return None;
         }
+        if (Guarded(e, test, node) is { } guarded) return guarded;
         int ifTrue = InBranch(e.test, true, () => Bind(e.ifTrue, node)), ifFalse = InBranch(e.test, false, () => Bind(e.ifFalse, node));
         if (ifTrue == None || ifFalse == None) return None;
         // A null written as the first branch has the type of the other (SchemaInference), whatever its own.
@@ -323,6 +337,28 @@ internal sealed partial class ExpressionBinder(List<string> unsupported)
         int target = Add(type, e, under, Math.Max(_registers[ifTrue].Digits, _registers[ifFalse].Digits));
         Steps.Add(new ConditionalStep(target, test, ifTrue, ifFalse, _registers[target].Storage));
         return target;
+    }
+
+    /// <summary>
+    /// A list, map or struct that a test makes null (<c>CASE WHEN c THEN null ELSE s END</c>, or the other way around): its
+    /// validity alone is made. Null for another conditional.
+    /// </summary>
+    private int? Guarded(ScalarExpr.Conditional e, PredicateProgram test, string node)
+    {
+        bool whenTrue = IsNull(e.ifFalse);
+        if (!whenTrue && !IsNull(e.ifTrue)) return null;
+        ScalarExpr kept = whenTrue ? e.ifTrue : e.ifFalse;
+        if (!LooksNested(kept)) return null;
+        int value = InBranch(e.test, whenTrue, () => Bind(kept, node));
+        if (value == None) return None;
+        if (!StorageTypes.IsNested(_registers[value].Storage)) return null;
+        // What the branch computed for its own rows alone is not read on the others.
+        Guard? under = _registers[value].Under?.Covers(_guard) == false ? _guard : Under([.. test.Inputs, value]);
+        int target = Add(TypeOf(value), e, under);
+        Steps.Add(new NestedGuardStep(target, test, value, whenTrue));
+        return target;
+
+        static bool IsNull(ScalarExpr branch) => branch is ScalarExpr.Literal { value: LiteralValue.Null } || branch is ScalarExpr.Cast { expr: var inner } && IsNull(inner);
     }
 
     private int Coalesce(ScalarExpr.Coalesce e, string node)
@@ -357,7 +393,8 @@ internal sealed partial class ExpressionBinder(List<string> unsupported)
 
     private int Literal(LiteralValue value, ScalarExpr shown, string node)
     {
-        if (value.DataType is not LogicalType.Arrow { arrowType: var type } || StorageTypes.TryOf(type) is null) return None;
+        // (A null of lists, maps or structs is a literal too: blocks hold such values, and a null one has none to store.)
+        if (value.DataType is not LogicalType.Arrow { arrowType: var type } || StorageTypes.TryOf(type) is null && !(value is LiteralValue.Null && StorageTypes.Carried(type) is not null)) return None;
         byte[]? bytes = null;
         if (value is not LiteralValue.Null)
         {
