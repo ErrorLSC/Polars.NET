@@ -20,6 +20,8 @@ public static class NestedArrays
         new ListType(Point),
         new ListType(new ListType(StringType.Default)),
         new StructType([new Field("m", new MapType(Int64Type.Default, Point), true), new Field("n", NullType.Default, true)]),
+        new LargeListType(Int32Type.Default),
+        new LargeListType(new StructType([new Field("t", StringType.Default, true), new Field("more", new LargeListType(BooleanType.Default), true)])),
     ];
 
     private static ArrowBuffer Validity(Random random, int length, out int nulls)
@@ -90,6 +92,14 @@ public static class NestedArrays
                 ArrowBuffer validity = nulls ? Validity(random, length, out int missing) : Validity(new Random(0), 0, out missing);
                 return new StructArray(fields, length, children, validity, missing);
             }
+            case LargeListType large:
+            {
+                var offsets = new long[length + 1];
+                for (int i = 0; i < length; i++) offsets[i + 1] = offsets[i] + (random.Next(4) == 0 ? 0 : random.Next(5));
+                ArrowBuffer validity = nulls ? Validity(random, length, out int missing) : Validity(new Random(0), 0, out missing);
+                ArrayData items = Make(random, large.ValueDataType, (int)offsets[length]).Data;
+                return ArrowArrayFactory.BuildArray(new ArrayData(type, length, missing, 0, [validity, new ArrowBuffer(MemoryMarshal.AsBytes(offsets.AsSpan()).ToArray())], [items]));
+            }
             case MapType or ListType:
             {
                 var offsets = new int[length + 1];
@@ -121,6 +131,7 @@ public static class NestedArrays
             StructArray s => "{" + string.Join(",", s.Fields.Select(f => Render(f, i))) + "}",
             MapArray m => "{" + string.Join(",", Enumerable.Range(m.ValueOffsets[i], m.GetValueLength(i)).Select(j => $"{Render(m.Keys, j)}:{Render(m.Values, j)}")) + "}",
             ListArray l => "[" + string.Join(",", Enumerable.Range(l.ValueOffsets[i], l.GetValueLength(i)).Select(j => Render(l.Values, j))) + "]",
+            LargeListArray l => "[" + string.Join(",", Enumerable.Range((int)l.ValueOffsets[i], (int)l.GetValueLength(i)).Select(j => Render(l.Values, j))) + "]",
             BooleanArray b => b.GetValue(i).ToString()!,
             DoubleArray d => d.GetValue(i)!.Value.ToString("R"),
             StringArray t => t.GetString(i),

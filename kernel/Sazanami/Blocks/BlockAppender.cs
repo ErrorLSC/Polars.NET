@@ -126,6 +126,9 @@ internal sealed unsafe class BlockAppender : ISelectingBlockSink, IDisposable
         /// <summary>Appends some rows of such a block straight from it; false when the column takes them compacted only.</summary>
         public virtual bool AppendKept(in ColumnBlock block, ReadOnlySpan<ulong> keep, int kept, BlockScratch scratch, bool share) => false;
 
+        /// <summary>The bytes a row takes in the widest buffer the column fills row by row (a view's 16, a list's offset); what lists and strings hold beside is counted where it is appended.</summary>
+        public abstract int Width { get; }
+
         public static Column For(NativeColumnBuilder builder) => builder switch
         {
             NativeNullBuilder nulls => new Nulls(nulls),
@@ -133,7 +136,8 @@ internal sealed unsafe class BlockAppender : ISelectingBlockSink, IDisposable
             NativeBinaryViewBuilder views => new Views(views),
             NativeBinaryBuilder binary => new Bytes<NativeBinaryBuilder>(binary, static (b, value) => b.Append(value)),
             NativeFixedSizeBinaryBuilder binary => new Bytes<NativeFixedSizeBinaryBuilder>(binary, static (b, value) => b.Append(value)),
-            NativeListBuilder lists => new Lists(lists),
+            NativeListBuilder lists => new Lists(lists.Values, lists.AppendLists, lists.AppendNull, () => lists.ItemCount),
+            NativeLargeListBuilder lists => new Lists(lists.Values, lists.AppendLists, lists.AppendNull, () => lists.ItemCount),
             NativeStructBuilder structs => new Structs(structs),
             _ => ValueTypes.Visit<FixedFactory, Column>(builder.Type, new(builder)),
         };
@@ -150,6 +154,8 @@ internal sealed unsafe class BlockAppender : ISelectingBlockSink, IDisposable
 
     private sealed class Nulls(NativeNullBuilder builder) : Column(StorageType.Null)
     {
+        public override int Width => 0;
+
         public override void Append(in ColumnBlock block, BlockScratch scratch, bool share)
         {
             for (int i = 0; i < block.Length; i++) builder.AppendNull();
@@ -158,6 +164,8 @@ internal sealed unsafe class BlockAppender : ISelectingBlockSink, IDisposable
 
     private sealed class Bits(NativeBooleanBuilder builder) : Column(StorageType.Bit)
     {
+        public override int Width => 1;
+
         public override void Append(in ColumnBlock block, BlockScratch scratch, bool share)
         {
             ReadOnlySpan<byte> bits = MemoryMarshal.AsBytes(block.Bits);
@@ -168,6 +176,8 @@ internal sealed unsafe class BlockAppender : ISelectingBlockSink, IDisposable
 
     private sealed class Fixed<T>(NativeFixedWidthBuilder<T> builder) : Column(StorageTypes.Of<T>()) where T : unmanaged
     {
+        public override int Width => sizeof(T);
+
         public override void Append(in ColumnBlock block, BlockScratch scratch, bool share) =>
             block.As<T>().CopyTo(block.Valid == null ? builder.AppendSlots(block.Length) : builder.AppendUninitializedSlots(Mask(block)));
 
@@ -186,6 +196,8 @@ internal sealed unsafe class BlockAppender : ISelectingBlockSink, IDisposable
 
     private sealed class Views(NativeBinaryViewBuilder builder) : Column(StorageType.Views)
     {
+        public override int Width => 16;
+
         public override void Append(in ColumnBlock block, BlockScratch scratch, bool share) =>
             builder.AppendViews(block.As<Int128>(), block.Valid == null ? default : Mask(block), block.DataBuffers, share);
 
@@ -196,22 +208,37 @@ internal sealed unsafe class BlockAppender : ISelectingBlockSink, IDisposable
         }
     }
 
-    private sealed class Lists(NativeListBuilder builder) : Column(StorageType.List)
+    private delegate void AppendLists(ReadOnlySpan<int> lengths, SlotMask valid);
+
+    /// <summary>Lists of either width of offsets: the items into <paramref name="values"/>, then their lengths.</summary>
+    private sealed class Lists(NativeColumnBuilder values, AppendLists appendLists, Action appendNull, Func<long> itemCount) : Column(StorageType.List)
     {
-        private readonly Column _items = For(builder.Values);
+        private readonly Column _items = For(values);
+
+        public override int Width => sizeof(long);
+
+        // A buffer has at most 2^31 - 1 bytes, and is given in whole blocks of 64: the items of a batch's lists are counted against it here.
+        private void Count(long more)
+        {
+            long items = itemCount() + more;
+            if (items * Math.Max(1, _items.Width) > int.MaxValue - 63)
+                throw new NotSupportedException($"A query that holds {items} items of lists at once, of {_items.Width} bytes each (in a sort, a join's build side, rows read more than once, or one batch of the result): a column of them would pass 2 GB.");
+        }
 
         public override void Append(in ColumnBlock block, BlockScratch scratch, bool share)
         {
             if (block.Storage == StorageType.Null)
             {
-                for (int i = 0; i < block.Length; i++) builder.AppendNull();
+                for (int i = 0; i < block.Length; i++) appendNull();
                 return;
             }
             int* offsets = (int*)block.Values;
             Span<int> lengths = scratch.Rent<int>(block.Length);
             for (int i = 0; i < lengths.Length; i++) lengths[i] = offsets[i + 1] - offsets[i];
-            _items.AppendAll(block.Items, scratch, share);
-            builder.AppendLists(lengths, block.Valid == null ? default : Mask(block));
+            ColumnBlock items = block.Items;
+            Count(items.Length);
+            _items.AppendAll(items, scratch, share);
+            appendLists(lengths, block.Valid == null ? default : Mask(block));
         }
 
         // The items of the rows kept straight from where they lie: copied once.
@@ -222,8 +249,9 @@ internal sealed unsafe class BlockAppender : ISelectingBlockSink, IDisposable
             int taken = BlockKernels.KeptItems((int*)block.Values, block.Length, keep, offsets, out ulong* itemsKept, scratch);
             Span<int> lengths = scratch.Rent<int>(kept);
             for (int i = 0; i < lengths.Length; i++) lengths[i] = offsets[i + 1] - offsets[i];
+            Count(taken);
             _items.AppendAllKept(block.Items, new ReadOnlySpan<ulong>(itemsKept, Masks.Words(items)), taken, scratch, share);
-            builder.AppendLists(lengths, Mask(block, keep, kept, scratch));
+            appendLists(lengths, Mask(block, keep, kept, scratch));
             return true;
         }
     }
@@ -231,6 +259,8 @@ internal sealed unsafe class BlockAppender : ISelectingBlockSink, IDisposable
     private sealed class Structs(NativeStructBuilder builder) : Column(StorageType.Struct)
     {
         private readonly Column[] _fields = [.. builder.Children.Select(For)];
+
+        public override int Width => _fields.Max(static f => f.Width);
 
         public override void Append(in ColumnBlock block, BlockScratch scratch, bool share)
         {
@@ -258,6 +288,8 @@ internal sealed unsafe class BlockAppender : ISelectingBlockSink, IDisposable
 
     private sealed class Bytes<TBuilder>(TBuilder builder, AppendBytes<TBuilder> append) : Column(StorageType.Views) where TBuilder : NativeColumnBuilder
     {
+        public override int Width => builder is NativeFixedSizeBinaryBuilder ? ((FixedSizeBinaryType)builder.Type).ByteWidth : sizeof(int);
+
         public override void Append(in ColumnBlock block, BlockScratch scratch, bool share)
         {
             ReadOnlySpan<ulong> valid = block.ValidWords;

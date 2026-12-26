@@ -140,7 +140,7 @@ internal sealed class RowGatherer : IDisposable
         MostRows = (int.MaxValue - 63) / columns.Select(static c => WidthOf(c.Type)).Append(1).Max();
 
         static int WidthOf(IArrowType type) => type is FixedSizeBinaryType f and not Decimal128Type ? f.ByteWidth
-            : StorageTypes.Carried(type) is { } nested && StorageTypes.IsNested(nested) ? sizeof(int) // (a list's offsets; its items are counted by the builder, which says when a batch holds too many)
+            : StorageTypes.Carried(type) is { } nested && StorageTypes.IsNested(nested) ? sizeof(long) // (a list's offsets; its items are counted where they are appended: BlockAppender says when a batch holds too many)
             : StorageTypes.Size(ValueTypes.IsBytes(type) ? StorageType.Views : StorageTypes.Of(type));
     }
 

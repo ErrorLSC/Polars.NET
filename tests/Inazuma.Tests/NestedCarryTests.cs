@@ -32,7 +32,8 @@ public sealed class NestedCarryTests
         public readonly string[] Names = [.. NestedArrays.Types.Select(static (_, i) => $"n{i}")];
 
         /// <param name="sorted">The rows come in the order of <c>k</c> (never null then), and the table says so.</param>
-        public Table(Random random, int rows, long firstId, bool sorted = false)
+        /// <param name="unique">Each row has a key of its own, counted from 0.</param>
+        public Table(Random random, int rows, long firstId, bool sorted = false, bool unique = false)
         {
             Schema schema = new([new Field("id", Int64Type.Default, true), new Field("k", Int32Type.Default, true), new Field("sel", Int32Type.Default, true),
                 .. NestedArrays.Types.Select(static (t, i) => new Field($"n{i}", t, true))], null);
@@ -45,7 +46,7 @@ public sealed class NestedCarryTests
                 for (int i = 0; i < length; i++)
                 {
                     id.Append(i < before ? -1 : firstId + start + i - before);
-                    _ = sorted ? k.Append(i < before ? -1 : (int)((long)(start + i - before) * 8 / rows)) : random.Next(8) == 0 ? k.AppendNull() : k.Append(random.Next(8));
+                    _ = unique ? k.Append(i < before ? -1 : start + i - before) : sorted ? k.Append(i < before ? -1 : (int)((long)(start + i - before) * 8 / rows)) : random.Next(8) == 0 ? k.AppendNull() : k.Append(random.Next(8));
                     sel.Append(random.Next(100));
                 }
                 IArrowArray[] columns = [id.Build(), k.Build(), sel.Build(), .. NestedArrays.Types.Select(t => NestedArrays.Make(random, t, length))];
@@ -106,7 +107,7 @@ public sealed class NestedCarryTests
                                 for (int c = 0; c < tables[t].Names.Length; c++)
                                 {
                                     IArrowArray column = batch.Column(batch.Schema.GetFieldIndex(tables[t].Names[c] + suffix));
-                                    Assert.True(NestedArrays.Types[c].TypeId == column.Data.DataType.TypeId, $"{tables[t].Names[c]} came as {column.Data.DataType.Name}");
+                                    Assert.True(Kaminari.Sazanami.Arrow.TypeSystem.ArrowTypes.SameType(NestedArrays.Types[c], column.Data.DataType), $"{tables[t].Names[c]} came as {column.Data.DataType.Name}");
                                     string wanted = row[t] is { } id ? tables[t].Nested[id][c] : "null", has = NestedArrays.Render(column, i);
                                     Assert.True(wanted == has, $"{way}: row {ids[t]} = {row[t]}, column {tables[t].Names[c]}{suffix}: {has}, not {wanted}");
                                 }
@@ -196,6 +197,15 @@ public sealed class NestedCarryTests
             Check(Joined(other, JoinKind.Semi), [left], ["id"], Ids(left.Rows.Where(l => other.Rows.Any(r => l.K is not null && r.K == l.K)).Select(static l => l.Id)), ordered: false, [left, other]);
             Check(Joined(other, JoinKind.Anti), [left], ["id"], Ids(left.Rows.Where(l => !other.Rows.Any(r => l.K is not null && r.K == l.K)).Select(static l => l.Id)), ordered: false, [left, other]);
         }
+        // A side whose keys are each one row's (a row has one match at most), and rows of either side without a match.
+        using Table one = new(random, 6, 300_000, unique: true);
+        List<long?[]> matched = [.. left.Rows.SelectMany(l => one.Rows.Where(r => r.K == l.K).Select(r => (long?[])[l.Id, r.Id]))];
+        List<long?[]> alone = [.. left.Rows.Where(l => !one.Rows.Any(r => r.K == l.K)).Select(static l => (long?[])[l.Id, null])];
+        Check(Joined(one, JoinKind.Inner), [left, one], ["id", "id_r"], matched, ordered: false);
+        Check(Joined(one, JoinKind.Left), [left, one], ["id", "id_r"], [.. matched, .. alone], ordered: false);
+        Check(Joined(right, JoinKind.Full), [left, right], ["id", "id_r"],
+            [.. left.Rows.SelectMany(l => right.Rows.Where(r => l.K is not null && r.K == l.K).Select(r => (long?[])[l.Id, r.Id]).DefaultIfEmpty([l.Id, null])),
+                .. right.Rows.Where(r => !left.Rows.Any(l => l.K is not null && l.K == r.K)).Select(static r => (long?[])[null, r.Id])], ordered: false);
         // The other way round: many rows of the side that is built.
         LogicalPlan swapped = LogicalPlan.NewJoin(right.Scan(0), left.Scan(1), ListModule.OfArray([Col("k")]), ListModule.OfArray([Col("k")]), JoinKind.Left,
             FSharpOption<string>.Some("_r"), JoinKeyCoalescing.KeepBoth, false, true);
@@ -229,6 +239,9 @@ public sealed class NestedCarryTests
         // A window beside them: the rows pass a sink that gathers partitions.
         ScalarExpr sum = Over(ScalarExpr.NewAggregation(AggKind.Sum, FSharpOption<ScalarExpr>.Some(Col("sel")), false), [Col("k")]);
         Check(WithColumns(table.Scan(), ("s", sum)), [table], ["id"], Ids(table.Rows.Select(static r => r.Id)), ordered: false);
+        // The first row of each key: nested values beside a key are no part of it.
+        Check(LogicalPlan.NewDistinct(table.Scan(), FSharpOption<FSharpList<string>>.Some(ListModule.OfArray(["k"])), DistinctKeep.First, true), [table], ["id"],
+            Ids(table.Rows.GroupBy(static r => r.K).Select(static g => g.First().Id)), ordered: true);
         Check(LogicalPlan.NewWithRowIndex(LogicalPlan.NewFilter(table.Scan(), Below(60)), "#", FSharpOption<uint>.None), [table], ["id"],
             Ids(table.Rows.Where(static r => r.Sel < 60).Select(static r => r.Id)), ordered: true);
     }
@@ -318,11 +331,32 @@ public sealed class NestedCarryTests
             ("Filter: ", LogicalPlan.NewFilter(table.Scan(), Bin(BinaryOp.Eq, n, n))),
             ("Project: ", Project(table.Scan(), ("c", Fn(ScalarFunction.ListLen, n)))),
             ("Filter: ", LogicalPlan.NewFilter(table.Scan(), ScalarExpr.NewUnary(UnaryOp.IsNull, n))),
+            ("GroupBy: ", LogicalPlan.NewGroupBy(table.Scan(), ListModule.OfArray([Col("k")]), ListModule.OfArray([Tuple.Create("c", ScalarExpr.NewAggregation(AggKind.Count, FSharpOption<ScalarExpr>.Some(n), false))]), FSharpOption<ScalarExpr>.None, false)),
+            ("GroupBy: ", LogicalPlan.NewGroupBy(table.Scan(), ListModule.OfArray([Col("k")]), ListModule.OfArray([Tuple.Create("c", ScalarExpr.NewAggregation(AggKind.Count, FSharpOption<ScalarExpr>.Some(n), true))]), FSharpOption<ScalarExpr>.None, false)),
+            ("", WithColumns(table.Scan(), ("c", Over(ScalarExpr.NewAggregation(AggKind.Count, FSharpOption<ScalarExpr>.Some(n), false), [Col("k")])))),
+            ("", WithColumns(table.Scan(), ("c", Over(first, [Col("k")], [(Col("id"), false, false)])))),
+            ("", WithColumns(table.Scan(), ("c", Over(Fn(ScalarFunction.Shift, n, Int(1)), [Col("k")], [(Col("id"), false, false)])))),
+            ("a key of", LogicalPlan.NewUnion(table.Scan(), table.Scan(), false)),
+            ("Project: ", Project(table.Scan(), ("c", ScalarExpr.NewCast(n, LogicalTypes.String, false)))),
+            ("Project: ", Project(table.Scan(), ("c", ScalarExpr.NewCast(Col("sel"), LogicalType.NewArrow(NestedArrays.Types[0]), false)))),
+            ("Project: ", Project(table.Scan(), ("c", ScalarExpr.NewCast(n, LogicalType.NewArrow(NestedArrays.Types[3]), false)))),
+            // Lists of other items, maps of other values: other types, however alike their names.
+            ("Union: column 'x'", LogicalPlan.NewUnion(Project(table.Scan(), ("x", n)), Project(table.Scan(), ("x", Col("n3"))), true)),
+            ("Union: column 'x'", LogicalPlan.NewUnion(Project(table.Scan(), ("x", Col("n9"))), Project(table.Scan(), ("x", n)), true)),
         ];
         foreach (var (part, plan) in refused)
         {
-            var e = Assert.Throws<UnsupportedPlanException>(() => CompiledQuery.Create(plan, [SourceBinding.NewTable(table.Source)]));
-            Assert.Contains(e.Parts, p => p.Contains(part));
+            string[] parts;
+            try
+            {
+                CompiledQuery.Create(plan, [SourceBinding.NewTable(table.Source)]);
+                parts = [];
+            }
+            catch (UnsupportedPlanException e)
+            {
+                parts = [.. e.Parts];
+            }
+            Assert.True(parts.Any(p => p.Contains(part)), $"Not refused for '{part}' ({string.Join("; ", parts)}):\n{IrOps.Format(plan)}");
         }
     }
 }

@@ -55,7 +55,7 @@ internal sealed partial class ExpressionBinder
             if (args is not [var shifted, ScalarExpr.Literal count] || Whole(count) is not { } offset) return Refused();
             int from = Bind(shifted, scope, node);
             if (from == None) return null;
-            return Is(TypeOf(from)) ? new(f.IsShift ? WindowKind.Shift : WindowKind.ShiftNonNull, Of(Picking(AggKind.First), from, TypeOf(from))) { Offset = offset } : Refused();
+            return Is(TypeOf(from)) && Aggregates(AggKind.First, TypeOf(from)) ? new(f.IsShift ? WindowKind.Shift : WindowKind.ShiftNonNull, Of(Picking(AggKind.First), from, TypeOf(from))) { Offset = offset } : Refused();
         }
         AggKind? kind = f.IsCumCount ? AggKind.Count : f.IsCumSum ? AggKind.Sum : f.IsCumMin ? AggKind.MinNanLargest : f.IsCumMax ? AggKind.Max : f.IsForwardFill ? AggKind.LastNonNull : null;
         if (kind is null || args.IsEmpty || Backwards() is not { } backwards) return Refused();

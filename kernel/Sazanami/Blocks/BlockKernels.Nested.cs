@@ -72,7 +72,7 @@ internal static unsafe partial class BlockKernels
             if (row >= 0) total += from[row + 1] - from[row];
             offsets[i + 1] = (int)total;
         }
-        if (total > int.MaxValue) throw new InvalidOperationException("Rows taken together hold more than 2^31 items of a list column; use a smaller batch size.");
+        if (total > int.MaxValue) throw new NotSupportedException($"A query that takes {count} rows whose lists hold {total} items at once (rows of a join that match many others, or of a sort): more than a column of lists holds.");
         int* items = scratch.RentPointer<int>((int)total);
         for (int i = 0, at = 0; i < count; i++)
         {

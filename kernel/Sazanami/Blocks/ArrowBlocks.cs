@@ -43,6 +43,7 @@ internal sealed unsafe class ArrowBlocks : IRowBlocks
         public long EntriesId;
         public Column* Children; // a list's items, a struct's fields
         public int ChildCount;
+        public bool Wide; // a list's offsets are of 64 bits
     }
 
     private static long s_dictionaries;
@@ -119,15 +120,17 @@ internal sealed unsafe class ArrowBlocks : IRowBlocks
                 Children();
                 // An array without rows may come without offsets. The offsets are checked once, here: every mover trusts them.
                 if (data.Length == 0) break;
-                Values((end + 1) * sizeof(int));
-                var offsets = new ReadOnlySpan<int>((int*)column.Values + data.Offset, data.Length + 1);
-                int before = offsets[0];
+                column.Wide = data.DataType is LargeListType;
+                Values((end + 1) * (column.Wide ? sizeof(long) : sizeof(int)));
+                long before = column.Wide ? ((long*)column.Values)[data.Offset] : ((int*)column.Values)[data.Offset];
                 bool ordered = before >= 0;
-                foreach (int offset in offsets)
+                for (long i = data.Offset; i <= end; i++)
                 {
+                    long offset = column.Wide ? ((long*)column.Values)[i] : ((int*)column.Values)[i];
                     ordered &= offset >= before;
                     before = offset;
                 }
+                // (Past the items covers a large list's offsets beyond 32 bits too: an array has fewer items.)
                 if (!ordered || before > column.Children[0].Length) throw new ArgumentException($"A {data.DataType.Name} array whose offsets go down or past its {column.Children[0].Length} items.");
                 break;
             }
@@ -270,8 +273,13 @@ internal sealed unsafe class ArrowBlocks : IRowBlocks
             {
                 // The items from the first row's first on: no more of them than the rows have (their validity is read for these alone).
                 int* offsets;
-                if (column.Values != null) offsets = (int*)column.Values + first;
-                else *(offsets = scratch.RentPointer<int>(1)) = 0;
+                if (column.Values == null) *(offsets = scratch.RentPointer<int>(1)) = 0;
+                else if (!column.Wide) offsets = (int*)column.Values + first;
+                else
+                {
+                    offsets = scratch.RentPointer<int>(length + 1);
+                    for (int i = 0; i <= length; i++) offsets[i] = (int)((long*)column.Values)[first + i];
+                }
                 block.Values = offsets;
                 block.Entries = scratch.RentPointer<ColumnBlock>(1);
                 *block.Entries = Cut(column.Children[0], offsets[0], offsets[length] - offsets[0], scratch, views);

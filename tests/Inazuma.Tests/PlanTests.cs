@@ -454,7 +454,7 @@ public sealed partial class PlanTests
     [Fact]
     public void AColumnOfATypeNotHeld_IsRefusedOnlyWhereItIsRead()
     {
-        Schema schema = new([new Field("a", Int32Type.Default, true), new Field("list", new LargeListType(Int32Type.Default), true)], null);
+        Schema schema = new([new Field("a", Int32Type.Default, true), new Field("list", new FixedSizeListType(Int32Type.Default, 2), true)], null);
         MemoryBatchSource source = new("nested", schema, []);
         Assert.Empty(Tables.Run(Project(Scan(source.Schema), ("a", Col("a"))), source));
         string whole = Assert.Throws<UnsupportedPlanException>(() => CompiledQuery.Create(Scan(source.Schema), [SourceBinding.NewTable(source)])).Message;

@@ -125,7 +125,7 @@ public unsafe class NestedBlockTests
                     using RecordBatch batch = appender.Take();
                     Assert.Equal(wanted.Count, count);
                     Assert.Equal(wanted.Count, batch.Length);
-                    Assert.Equal(type.TypeId, batch.Column(0).Data.DataType.TypeId);
+                    Assert.True(Kaminari.Sazanami.Arrow.TypeSystem.ArrowTypes.SameType(type, batch.Column(0).Data.DataType), $"{type.Name} came as {batch.Column(0).Data.DataType.Name}");
                     List<string> got = Rows(batch.Column(0));
                     for (int i = 0; i < wanted.Count; i++) Assert.True(wanted[i] == got[i], $"{type.Name}, round {round}, {what}, row {i}: {got[i]}, not {wanted[i]}");
                 }
@@ -158,6 +158,13 @@ public unsafe class NestedBlockTests
     public void BrokenOffsets_AreRefused()
     {
         using var blocks = new ArrowBlocks();
+        foreach (long[] wide in (long[][])[[0, 2, 1], [0, 2, 4], [-1, 0, 1], [0, 1, 1L << 32]])
+        {
+            ArrayData some = new Int64Array.Builder().AppendRange([1, 2, 3]).Build().Data;
+            using IArrowArray large = ArrowArrayFactory.BuildArray(new ArrayData(new LargeListType(Int64Type.Default), 2, 0, 0, [ArrowBuffer.Empty, new ArrowBuffer(MemoryMarshal.AsBytes(wide.AsSpan()).ToArray())], [some]));
+            Assert.Contains("offsets", Assert.Throws<ArgumentException>(() => blocks.Open([large], views: true)).Message);
+            blocks.Close();
+        }
         foreach (int[] offsets in (int[][])[[0, 2, 1], [0, 2, 4], [-1, 0, 1]])
         {
             ArrayData items = new Int64Array.Builder().AppendRange([1, 2, 3]).Build().Data;
@@ -167,14 +174,39 @@ public unsafe class NestedBlockTests
         }
     }
 
+    /// <summary>The items of a batch's lists are counted against what a buffer holds before they are copied: too many fail by name.</summary>
+    [Fact]
+    public void ItemsPastWhatABufferHolds_AreRefusedBeforeTheyAreCopied()
+    {
+        const int Width = 1 << 20;
+        IArrowType type = new ListType(new FixedSizeBinaryType(Width));
+        ArrayData item = new(new FixedSizeBinaryType(Width), 1, 0, 0, [ArrowBuffer.Empty, new ArrowBuffer(new byte[Width])]);
+        using IArrowArray one = ArrowArrayFactory.BuildArray(new ArrayData(type, 1, 0, 0, [ArrowBuffer.Empty, new ArrowBuffer(MemoryMarshal.AsBytes<int>([0, 1]).ToArray())], [item]));
+        using var blocks = new ArrowBlocks();
+        using var scratch = new BlockScratch();
+        using var appender = new BlockAppender(new Schema([new Field("v", type, true)], null));
+        blocks.Open([one], views: true);
+        int[] rows = new int[2100];
+        fixed (int* at = rows)
+        {
+            ColumnBlock few = BlockKernels.Take(blocks.Block(0, 0, 1, scratch), at, 3, false, scratch), many = BlockKernels.Take(blocks.Block(0, 0, 1, scratch), at, rows.Length, false, scratch);
+            appender.Append([few], 3, scratch);
+            string message = Assert.Throws<NotSupportedException>(() => Append(appender, many, rows.Length, scratch)).Message;
+            Assert.Contains("2103 items of lists at once", message);
+            Assert.Contains("2 GB", message);
+        }
+        blocks.Close();
+
+        static void Append(BlockAppender appender, ColumnBlock block, int rows, BlockScratch scratch) => appender.Append([block], rows, scratch);
+    }
+
     [Fact]
     public void TypesNoBlockHolds_AreNamed()
     {
-        Assert.Null(StorageTypes.Carried(new LargeListType(Int32Type.Default)));
         Assert.Null(StorageTypes.Carried(new FixedSizeListType(Int32Type.Default, 2)));
         Assert.Null(StorageTypes.Carried(new ListType(new DictionaryType(Int32Type.Default, StringType.Default, false))));
         Assert.Null(StorageTypes.Carried(new ListType(LargeStringType.Default)));
         Assert.Equal(StorageType.Views, StorageTypes.Carried(new DictionaryType(Int32Type.Default, StringViewType.Default, false)));
-        Assert.Throws<ArgumentException>(() => new BlockAppender(new Schema([new Field("v", new LargeListType(Int32Type.Default), true)], null)));
+        Assert.Throws<ArgumentException>(() => new BlockAppender(new Schema([new Field("v", new FixedSizeListType(Int32Type.Default, 2), true)], null)));
     }
 }

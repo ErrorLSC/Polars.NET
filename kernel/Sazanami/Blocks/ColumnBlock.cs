@@ -42,7 +42,8 @@ internal enum StorageType : byte
     FixedBytes,
 
     /// <summary>
-    /// Lists (a map: lists of entries, each a struct of its key and its value) as Arrow lays them out: 32-bit offsets, one
+    /// Lists (a map: lists of entries, each a struct of its key and its value) as Arrow lays them out: 32-bit offsets (a
+    /// large list's 64-bit ones are narrowed as its rows are read), one
     /// more than the rows, into the items, which are one block (<see cref="ColumnBlock.Entries"/>, read through
     /// <see cref="ColumnBlock.Items"/>). The block of the items
     /// starts at the first row's first item: an item's place in it is its offset less the first offset. Always flat; carried
@@ -296,12 +297,13 @@ internal static class StorageTypes
     /// How blocks hold the values of <paramref name="type"/>, those that are only carried too: what <see cref="TryOf"/>
     /// says, a <see cref="StorageType.List"/> for lists and maps and a <see cref="StorageType.Struct"/> for structs whose
     /// items and fields blocks hold in turn (no dictionary inside them, no struct without fields); null for the rest
-    /// (large and fixed-size lists, unions).
+    /// (fixed-size lists, unions). A large list's offsets are read as 32-bit ones: a batch of them holds no more items.
     /// </summary>
     public static StorageType? Carried(IArrowType type) => type is DictionaryType ? TryOf(type) : type switch
     {
         MapType map => Inside(map.KeyValueType) ? StorageType.List : null,
         ListType list => Inside(list.ValueDataType) ? StorageType.List : null,
+        LargeListType list => Inside(list.ValueDataType) ? StorageType.List : null,
         StructType fields => fields.Fields.Count > 0 && fields.Fields.All(static f => Inside(f.DataType)) ? StorageType.Struct : null,
         var other => TryOf(other),
     };

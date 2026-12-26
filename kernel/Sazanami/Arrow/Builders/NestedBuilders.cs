@@ -109,23 +109,40 @@ internal sealed unsafe class NativeLargeListBuilder : NativeColumnBuilder
 
     protected override void ReserveValues(long slots, long dataBytes) => _offsets.EnsureAdditional(slots * sizeof(long));
 
+    /// <summary>The items the lists appended so far span (the last offset).</summary>
+    public long ItemCount { get; private set; }
+
+    /// <summary>
+    /// Appends one list per entry of <paramref name="lengths"/> (counts, never negative: their items appended to
+    /// <see cref="Values"/> by the caller); with a <paramref name="mask"/> of as many slots, the lists it says are null are null.
+    /// </summary>
+    public void AppendLists(ReadOnlySpan<int> lengths, Kernels.SlotMask mask = default)
+    {
+        long end = ItemCount;
+        var offsets = new Span<long>(_offsets.Reserve((long)lengths.Length * sizeof(long)), lengths.Length);
+        for (int i = 0; i < lengths.Length; i++) offsets[i] = end += lengths[i];
+        ItemCount = end;
+        if (mask.IsEmpty) MarkValid(lengths.Length);
+        else MarkMask(mask);
+    }
+
     /// <summary>Closes a list whose items were appended to <see cref="Values"/> since the previous one.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void EndList()
     {
-        _offsets.Append(Values.Length);
+        _offsets.Append(ItemCount = Values.Length);
         MarkValid();
     }
 
     public override void AppendNull()
     {
-        _offsets.Append(Values.Length);
+        _offsets.Append(ItemCount = Values.Length);
         MarkNull();
     }
 
     public override void AppendDefault()
     {
-        _offsets.Append(Values.Length);
+        _offsets.Append(ItemCount = Values.Length);
         MarkValid();
     }
 
@@ -138,6 +155,7 @@ internal sealed unsafe class NativeLargeListBuilder : NativeColumnBuilder
         var a = export.NewArray(Length, nulls, [validity, offsets], [(nint)child]);
         Length = 0;
         _offsets.Append(0L);
+        ItemCount = 0;
         return a;
     }
 

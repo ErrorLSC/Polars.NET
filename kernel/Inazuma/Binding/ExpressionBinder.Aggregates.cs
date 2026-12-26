@@ -37,7 +37,8 @@ internal sealed partial class ExpressionBinder
 
     private static bool Aggregates(AggKind kind, IArrowType type)
     {
-        if (kind.IsLen || kind.IsCount) return true;
+        // Nothing of lists, maps and structs yet: not their count either, which reads their blocks as values.
+        if (kind.IsLen || kind.IsCount) return kind.IsLen || StorageTypes.TryOf(type) is not null;
         bool isNumber = type is IntegerType or HalfFloatType or FloatType or DoubleType;
         if (kind.IsMean || kind.IsStd || kind.IsVar || kind.IsMedian) return isNumber;
         // The value a fraction of the way through the others: between two of them, of doubles, or one of them (the other ways to pick are not the engine's).
