@@ -11,6 +11,8 @@ open Kaminari.Samidare.IR
 
 type KV = { K: int64; V: Nullable<int64> }
 
+type KVW = { K: int64; V: Nullable<int64>; W: Nullable<int64> }
+
 let private aggregates =
     [
         "sum", agg AggKind.Sum (col "V")
@@ -56,6 +58,24 @@ let ``A group's list has every value in the rows' order, and no items over no ro
     Conformance.rowsInOrder t (project (t.Scan rows) lists) [ [ 5L; 1L; 2L; null; false ] ]
     let none = filter (t.Scan rows) (bin BinaryOp.Gt (col "K") (i64 5L))
     Conformance.rowsInOrder t (project none lists) [ [ 0L; null; null; null; false ] ]
+
+/// An aggregate over `Filter` of a value by a condition (SEMANTICS.md) reads the rows the condition is true for: not
+/// those it is false or null for. A null value of such a row is an item of the list, and passed over by the others. A
+/// group left without rows has a list without items, a sum and a count of 0, no mean and no least value.
+[<Fact>]
+let ``An aggregate over Filter reads the rows its condition holds for`` () =
+    let t = Tables()
+    let row k v w = { K = k; V = v; W = w }
+    let rows = [| row 3L (n 1L) (n 1L); row 1L (n 2L) (n 0L); row 3L nul (n 5L); row 2L (n 4L) nul; row 3L (n 5L) (n 0L); row 1L (n 7L) (n 2L) |]
+    let kept = fn ScalarFunction.Filter [ col "V"; bin BinaryOp.Gt (col "W") (i64 0L) ]
+    let list = agg AggKind.List kept
+    let at (i: int64) = fn ScalarFunction.ListGet [ list; i64 i ]
+    let aggregates =
+        [ "n", fn ScalarFunction.ListLen [ list ]; "a", at 0L; "b", at 1L; "sum", agg AggKind.Sum kept; "count", agg AggKind.Count kept
+          "min", agg AggKind.Min kept; "mean", agg AggKind.Mean kept; "all", agg AggKind.Sum (col "V") ]
+    Conformance.rowsInOrder t (LogicalPlan.GroupBy(t.Scan rows, [ col "K" ], aggregates, None, true))
+        [ [ 3L; 2L; 1L; null; 1L; 1L; 1L; 1.0; 6L ]; [ 1L; 1L; 7L; null; 7L; 1L; 7L; 7.0; 9L ]; [ 2L; 0L; null; null; 0L; 0L; null; null; 4L ] ]
+    Conformance.rowsInOrder t (project (t.Scan rows) aggregates) [ [ 3L; 1L; null; 8L; 2L; 1L; 4.0; 19L ] ]
 
 [<Fact>]
 let ``Std is null with no more than ddof values`` () =

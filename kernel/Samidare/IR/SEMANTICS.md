@@ -519,6 +519,11 @@ a list of the group's values is written as `List`, not as a bare value of each r
 would read as one). `Implode` over a value is the same list where a function over a sequence is wanted. A group's list is
 never null: over no rows (no keys, no rows) it is a list without items.
 
+**An aggregate of the rows a condition holds for.** The argument of an aggregate (or of `Implode`) may be `Filter` of a
+value by a condition, each of one row: the aggregate reads the rows the condition is true for, not those it is false or
+null for (`g.Where(p).Sum(v)`, SQL's `FILTER (WHERE p)` on a list). A group left without such a row is a group without
+rows to that aggregate: a list without items, a sum and a count of 0, no mean, no least and no greatest value.
+
 **Aggregates read a value per row.** The argument of an aggregate, of a shift or cumulative function, or of a function over a sequence (`Filter`,
 `Slice`, `SortBy`, `Implode`, `Unique`, ...), has one value for each row of the group, partition or input, also when it
 reads no column: `Sum` of the literal 4 over three rows is 12, over no rows 0.

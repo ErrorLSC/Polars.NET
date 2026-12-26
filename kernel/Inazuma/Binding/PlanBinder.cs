@@ -999,6 +999,29 @@ internal sealed partial class PlanBinder
         {
             switch (e)
             {
+                // An aggregate of the rows a condition holds for (`g.Where(p).Sum(v)`): one that passes nulls over reads the value
+                // where the condition is true and a null elsewhere; the rows counted are the true ones.
+                case ScalarExpr.Aggregation { expr.Value: var filtered } some when !some.kind.IsList && Where(filtered) is var (value, condition):
+                {
+                    AggKind kind = some.kind;
+                    bool passesNulls = kind.IsSum || kind.IsSumOrNull || kind.IsMean || kind.IsMin || kind.IsMax || kind.IsMinNanLargest || kind.IsMaxNanLargest
+                        || kind.IsCount || kind.IsLen || kind.IsStd || kind.IsVar || kind.IsMedian || kind.IsQuantile;
+                    // (Not the first or the last value, which may be a null of its own; not distinct values, a null being one of them.)
+                    if (!passesNulls || some.isDistinct)
+                    {
+                        Refuse(e);
+                        supported = false;
+                        return e;
+                    }
+                    ScalarExpr none = ScalarExpr.NewLiteral(LiteralValue.NewNull(LogicalTypes.Null));
+                    ScalarExpr read = ScalarExpr.NewConditional(condition, kind.IsLen ? ScalarExpr.NewLiteral(LiteralValue.NewInt32(1)) : value, none);
+                    return Map(ScalarExpr.NewAggregation(kind.IsLen ? AggKind.Count : kind, FSharpOption<ScalarExpr>.Some(read), false));
+                }
+                // A list of the values of the rows a condition holds for.
+                case ScalarExpr.Aggregation { kind.IsList: true, isDistinct: false, expr.Value: var filtered } when Where(filtered) is var (value, condition):
+                    return Kept(value, condition);
+                case ScalarExpr.Function { func.IsImplode: true } listed when ListedOnce(listed) is null && ListedWhere(listed) is var (value, condition):
+                    return Kept(value, condition);
                 case ScalarExpr.Aggregation a:
                 {
                     if (input.Expressions.Aggregate(a, input.Scope, node) is not { } aggregate)
@@ -1006,7 +1029,7 @@ internal sealed partial class PlanBinder
                         supported = false;
                         return e;
                     }
-                    int known = aggregates.FindIndex(x => x.Input == aggregate.Input && x.Kind.Equals(aggregate.Kind) && x.Distinct == aggregate.Distinct);
+                    int known = aggregates.FindIndex(x => x.Input == aggregate.Input && x.Kind.Equals(aggregate.Kind) && x.Distinct == aggregate.Distinct && x.Keep == aggregate.Keep);
                     if (known < 0)
                     {
                         known = aggregates.Count;
@@ -1047,6 +1070,27 @@ internal sealed partial class PlanBinder
 
         void Refuse(ScalarExpr e) => Note($"{node}: {ExactExpressions.Text(e)}");
 
+        // The list of the values of the rows a condition is true for, as an aggregate of its own.
+        ScalarExpr Kept(ScalarExpr value, ScalarExpr condition)
+        {
+            // The value is one of those rows alone: what fails on a row left out (a checked conversion) does not fail the query.
+            ScalarExpr read = ScalarExpr.NewConditional(condition, value, ScalarExpr.NewLiteral(LiteralValue.NewNull(LogicalTypes.Null)));
+            var list = (ScalarExpr.Aggregation)ScalarExpr.NewAggregation(AggKind.List, FSharpOption<ScalarExpr>.Some(read), false);
+            ScalarExpr written = ScalarExpr.NewFunction(ScalarFunction.Filter, ListModule.OfArray([value, condition]), LogicalType.Unknown);
+            if (input.Expressions.Aggregate(list, input.Scope, node, ScalarExpr.NewAggregation(AggKind.List, FSharpOption<ScalarExpr>.Some(written), false), condition) is not { } aggregate)
+            {
+                supported = false;
+                return list;
+            }
+            int known = aggregates.FindIndex(x => x.Input == aggregate.Input && x.Kind.Equals(aggregate.Kind) && x.Distinct == aggregate.Distinct && x.Keep == aggregate.Keep);
+            if (known < 0)
+            {
+                known = aggregates.Count;
+                aggregates.Add(aggregate);
+            }
+            return ScalarExpr.NewColumn(AggregateName(known));
+        }
+
         void Note(string part)
         {
             if (!_unsupported.Contains(part)) _unsupported.Add(part);
@@ -1057,7 +1101,7 @@ internal sealed partial class PlanBinder
     private static bool ReadsRowsItsOwnWay(ScalarExpr e) => e is ScalarExpr.Window or ScalarExpr.Subquery or ScalarExpr.SortBy or ScalarExpr.Slice or ScalarExpr.Udf or ScalarExpr.OuterColumn;
 
     /// <summary>Whether an expression aggregates the rows of its node.</summary>
-    private static bool HasAggregate(ScalarExpr e) => e is ScalarExpr.Aggregation or ScalarExpr.Function { func.IsNUnique: true } || Listed(e) is not null || ListedOnce(e) is not null || !ReadsRowsItsOwnWay(e) && ScalarExprOps.children(e).Any(HasAggregate);
+    private static bool HasAggregate(ScalarExpr e) => e is ScalarExpr.Aggregation or ScalarExpr.Function { func.IsNUnique: true } || Listed(e) is not null || ListedOnce(e) is not null || ListedWhere(e) is not null || !ReadsRowsItsOwnWay(e) && ScalarExprOps.children(e).Any(HasAggregate);
 
     /// <summary>
     /// The aggregate that <c>Implode</c> over a value of each row is (SEMANTICS.md, "A group's values as a list"): <see cref="AggKind.List"/> of it, whether
@@ -1077,6 +1121,36 @@ internal sealed partial class PlanBinder
         && value.Equals(first) && IsOfARow(value)
             ? ScalarExpr.NewFunction(ScalarFunction.ListUnique, ListModule.OfArray([ScalarExpr.NewAggregation(AggKind.List, FSharpOption<ScalarExpr>.Some(value), false)]), listed.returnType)
             : null;
+
+    /// <summary>
+    /// The value and the condition of <c>Implode</c> over <c>Filter</c> (`g.Where(p).Select(v).ToList()`): the list of the values of
+    /// the rows the condition is true for. Null for another expression (the distinct values are <see cref="ListedOnce"/>).
+    /// </summary>
+    private static (ScalarExpr Value, ScalarExpr Condition)? ListedWhere(ScalarExpr e) =>
+        e is ScalarExpr.Function { func.IsImplode: true, args: { Length: 1 } or [_, ScalarExpr.Literal { value: LiteralValue.Bool }] } listed
+            ? Where(listed.args.Head) : null;
+
+    /// <summary>
+    /// A value of the rows a condition holds for (<c>Filter</c> of a value of each row, or a value computed from such ones, all by one
+    /// condition: `g.Where(p).Sum(x => (long)x.A)` casts what the filter leaves): the value as each row has it, and the condition.
+    /// Null for another expression.
+    /// </summary>
+    private static (ScalarExpr Value, ScalarExpr Condition)? Where(ScalarExpr? e)
+    {
+        if (e is null) return null;
+        ScalarExpr? condition = null;
+        bool one = true;
+        ScalarExpr value = Whole(e);
+        return one && condition is not null && IsOfARow(value) && IsOfARow(condition) ? (value, condition) : null;
+
+        ScalarExpr Whole(ScalarExpr part)
+        {
+            if (part is not ScalarExpr.Function { func.IsFilter: true, args: [var inner, var kept] }) return ScalarExprOps.mapChildren(FuncConvert.FromFunc<ScalarExpr, ScalarExpr>(Whole), part);
+            one &= condition is null || condition.Equals(kept);
+            condition ??= kept;
+            return Whole(inner);
+        }
+    }
 
     // Whether an expression has one value for each row, read from that row alone.
     private static bool IsOfARow(ScalarExpr e) => !ReadsOtherRows(e) && !ReadsRowsItsOwnWay(e) && ScalarExprOps.children(e).All(IsOfARow);

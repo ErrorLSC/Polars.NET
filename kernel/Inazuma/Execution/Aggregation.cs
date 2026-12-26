@@ -26,6 +26,12 @@ internal sealed record Aggregate(AggKind Kind, int Input, IArrowType InputType, 
     /// <summary>Whether equal values count once (of a Count; null is one of them).</summary>
     public bool Distinct { get; init; }
 
+    /// <summary>
+    /// The register of a condition whose rows alone are the group's (of a list: `Implode` over `Filter`, the values of the rows it
+    /// is true for; not of those it is false or null for); -1: every row.
+    /// </summary>
+    public int Keep { get; init; } = -1;
+
     /// <summary>Whether it is the value of one row, the first or the last: the order of the rows tells which.</summary>
     public bool Picks => Kind.IsFirst || Kind.IsLast || Kind.IsFirstNonNull || Kind.IsLastNonNull;
 
@@ -63,7 +69,7 @@ internal sealed class AggregateSink(GroupKey[] keys, Aggregate[] aggregates, boo
     public bool ReadsOrder => InOrder || aggregates.Where((a, i) => (a.Picks || a.Lists) && Reads(i)).Any();
 
     public override int[] Inputs => _inputs ??=
-        [.. keys.Select(static k => k.Register).Concat(aggregates.Where((a, i) => a.Input >= 0 && Reads(i)).Select(static a => a.Input)).Distinct()];
+        [.. keys.Select(static k => k.Register).Concat(aggregates.Where((a, i) => a.Input >= 0 && Reads(i)).SelectMany(static a => a.Keep >= 0 ? (int[])[a.Input, a.Keep] : [a.Input])).Distinct()];
 
     private int[]? _inputs;
 
@@ -125,12 +131,12 @@ internal sealed unsafe partial class AggregateTable : IPartialGathering, IRowBlo
         _nulls = new NativeArray<long>?[sink.Inputs.Length];
         _countsNulls = [.. sink.Inputs.Select((_, input) => sink.Aggregates.Where((a, i) => _inputs[i] == input && !a.Picks && !a.Distinct && !a.Spreads && !a.Lists).Any())];
         if (sink.InOrder) _ = PickedBy(false, -1);
-        _states = [.. sink.Aggregates.Select((a, i) => _inputs[i] < 0 ? -1 : StateOf(a, _inputs[i]))];
+        _states = [.. sink.Aggregates.Select((a, i) => _inputs[i] < 0 ? -1 : StateOf(a, _inputs[i], a.Keep < 0 ? -1 : sink.Inputs.IndexOf(a.Keep)))];
         _groups = groups;
         if (_groups is null) Grow(1);
     }
 
-    private int StateOf(Aggregate aggregate, int input)
+    private int StateOf(Aggregate aggregate, int input, int keep)
     {
         AggKind kind = aggregate.Kind;
         if (aggregate.Distinct)
@@ -142,10 +148,10 @@ internal sealed unsafe partial class AggregateTable : IPartialGathering, IRowBlo
         }
         if (aggregate.Collects || aggregate.Lists)
         {
-            Collected? values = _collected.Find(c => c.Input == input && c is Listed == aggregate.Lists);
+            Collected? values = _collected.Find(c => c.Input == input && c is Listed == aggregate.Lists && (c is Listed listed ? listed.Keep : -1) == keep);
             if (values is null)
             {
-                _collected.Add(values = aggregate.Lists ? new Listed(input, ((ListType)aggregate.Type).ValueDataType, _sink.Keys.Length > 0, aggregate.Shown)
+                _collected.Add(values = aggregate.Lists ? new Listed(input, keep, ((ListType)aggregate.Type).ValueDataType, _sink.Keys.Length > 0, aggregate.Shown)
                     : ValueTypes.Visit<CollectedOf, Collected>(aggregate.InputType, new(input, _sink.Keys.Length > 0, aggregate.Shown)));
             }
             _quantiles.Add((values, values.Of(kind)));
@@ -345,7 +351,11 @@ internal sealed unsafe partial class AggregateTable : IPartialGathering, IRowBlo
         _deviations.Add(columns, groups, only, length, scratch);
         foreach (Extremes extremes in _extremes) extremes.Add(columns[extremes.Input], groups, only, length, scratch);
         foreach (Distincts distincts in _distincts) distincts.Add(columns[distincts.Input], groups, only, length, scratch);
-        foreach (Collected collected in _collected) collected.Add(columns[collected.Input], groups, only, length, _row, places, scratch);
+        foreach (Collected collected in _collected)
+        {
+            if (collected is Listed { Keep: >= 0 } some) some.Add(columns[some.Input], columns[some.Keep], groups, only, length, _row, places, scratch);
+            else collected.Add(columns[collected.Input], groups, only, length, _row, places, scratch);
+        }
         foreach (Picked picked in _picked) Pick(picked, columns, groups, only, length, known, places, scratch);
         _row += length;
     }
@@ -1726,7 +1736,7 @@ internal sealed unsafe class PartitionedRows : IPartialGathering
 
         // As blocks hold it: strings as views.
         IArrowType TypeOf(int register) => (sink.Keys.Where(k => k.Register == register).Select(static k => k.Type).FirstOrDefault()
-            ?? sink.Aggregates.First(a => a.Input == register).InputType) switch
+            ?? sink.Aggregates.FirstOrDefault(a => a.Input == register)?.InputType ?? BooleanType.Default) switch
         {
             StringType => StringViewType.Default,
             BinaryType => BinaryViewType.Default,

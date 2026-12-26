@@ -15,8 +15,20 @@ internal sealed partial class ExpressionBinder
     private const int SumDigits = 19;
 
     /// <summary>An aggregate over the columns of <paramref name="scope"/>; null when it is not supported (noted, as <paramref name="whole"/> where that is given).</summary>
-    public Aggregate? Aggregate(ScalarExpr.Aggregation e, Scope scope, string node, ScalarExpr? whole = null)
+    public Aggregate? Aggregate(ScalarExpr.Aggregation e, Scope scope, string node, ScalarExpr? whole = null, ScalarExpr? where = null)
     {
+        // The condition whose rows alone a list is of.
+        int keep = None;
+        if (where is not null)
+        {
+            keep = Bind(where, scope, node);
+            if (keep == None) return null;
+            if (!e.kind.IsList || TypeOf(keep) is not (BooleanType or NullType))
+            {
+                Note($"{node}: {ExactExpressions.Text(whole ?? e)}");
+                return null;
+            }
+        }
         int input = None;
         if (!e.kind.IsLen)
         {
@@ -35,7 +47,7 @@ internal sealed partial class ExpressionBinder
             else Note($"{node}: {ExactExpressions.Text(whole)}");
             return null;
         }
-        return new(e.kind, input, from, input == None ? 0 : _registers[input].Digits, type, whole ?? Shown(over)) { Distinct = distinct };
+        return new(e.kind, input, from, input == None ? 0 : _registers[input].Digits, type, whole ?? Shown(over)) { Distinct = distinct, Keep = keep };
     }
 
     private static bool Aggregates(AggKind kind, IArrowType type)

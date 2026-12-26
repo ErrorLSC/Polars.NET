@@ -1049,6 +1049,66 @@ public sealed class NestedCarryTests
     }
 
     /// <summary>
+    /// A group's values of the rows a condition holds for, as a list (in the order of the rows, however the threads took them and the
+    /// tables were merged; none of them: a list without items) and under aggregates that pass nulls over; the same without keys.
+    /// </summary>
+    [Fact]
+    public void AGroupsValues_OfTheRowsAConditionHoldsFor()
+    {
+        using Table table = new(new Random(63), 300, 0);
+        EngineOptions[] ways = [.. Ways, new(Threads: 4, BlockRows: 64, MorselRows: 64, RowsApart: 4, MostApart: 8), new(Threads: 4, BlockRows: 64, MorselRows: 128, RowsApart: 2)];
+        static ScalarExpr Of(AggKind kind, ScalarExpr value) => ScalarExpr.NewAggregation(kind, FSharpOption<ScalarExpr>.Some(value), false);
+        foreach (int below in (int[])[40, 0, 1000])
+        {
+            ScalarExpr Kept(string name) => Fn(ScalarFunction.Filter, Col(name), Below(below));
+            (string, ScalarExpr)[] aggregates = [("ids", Fn(ScalarFunction.Implode, Kept("id"), Flag(true))), ("ks", Of(AggKind.List, Kept("k"))), ("sum", Of(AggKind.Sum, ScalarExpr.NewCast(Kept("sel"), LogicalTypes.Int64, false))),
+                ("count", Of(AggKind.Count, Kept("k"))), ("least", Of(AggKind.Min, Kept("id"))), ("all", Of(AggKind.List, Col("id"))),
+                // A conversion that fails on the rows left out alone (below zero there): they are not converted.
+                ("narrow", Fn(ScalarFunction.Implode, ScalarExpr.NewCast(Bin(BinaryOp.Subtract, Int(below - 1), Kept("sel")), LogicalTypes.UInt32, true), Flag(true)))];
+            FSharpList<Tuple<string, ScalarExpr>> results = ListModule.OfSeq(aggregates.Select(static a => Tuple.Create(a.Item1, a.Item2)));
+            foreach (bool keyed in (bool[])[true, false])
+            {
+                LogicalPlan plan = LogicalPlan.NewGroupBy(table.Scan(), keyed ? ListModule.OfArray([Col("k")]) : ListModule.Empty<ScalarExpr>(), results, FSharpOption<ScalarExpr>.None, true);
+                List<(int? Key, List<(long Id, int? K, int Sel)> Rows)> expected = keyed ? [.. table.Rows.GroupBy(static r => r.K).Select(static g => (g.Key, g.ToList()))] : [(null, [.. table.Rows])];
+                foreach (EngineOptions way in ways)
+                {
+                    int groups = 0;
+                    using IBatchStream stream = CompiledQuery.Create(plan, [SourceBinding.NewTable(table.Source)], way).Execute();
+                    while (stream.ReadNextRecordBatch() is { } batch)
+                    {
+                        using (batch)
+                        {
+                            int at = keyed ? 1 : 0;
+                            var ids = (ListArray)batch.Column(at);
+                            var ks = (ListArray)batch.Column(at + 1);
+                            var all = (ListArray)batch.Column(at + 5);
+                            var narrow = (ListArray)batch.Column(at + 6);
+                            Assert.Equal(0, ids.NullCount + ks.NullCount);
+                            for (int i = 0; i < batch.Length; i++, groups++)
+                            {
+                                int? key = keyed ? ((Int32Array)batch.Column(0)).GetValue(i) : null;
+                                var group = expected.Single(g => g.Key == key).Rows;
+                                List<(long Id, int? K, int Sel)> kept = [.. group.Where(r => r.Sel < below)];
+                                string where = $"{way}, below {below}, group {key}";
+                                Assert.True(kept.Select(static r => (long?)r.Id).SequenceEqual(Enumerable.Range(ids.ValueOffsets[i], ids.ValueOffsets[i + 1] - ids.ValueOffsets[i]).Select(j => ((Int64Array)ids.Values).GetValue(j))), $"{where}: other rows, or in another order");
+                                Assert.True(kept.Select(static r => r.K).SequenceEqual(Enumerable.Range(ks.ValueOffsets[i], ks.ValueOffsets[i + 1] - ks.ValueOffsets[i]).Select(j => ((Int32Array)ks.Values).GetValue(j))), $"{where}: other values");
+                                Assert.Equal(kept.Sum(static r => (long)r.Sel), Number(batch.Column(at + 2), i));
+                                Assert.Equal(kept.Count(static r => r.K is not null), Number(batch.Column(at + 3), i));
+                                Assert.Equal(kept.Count == 0, batch.Column(at + 4).IsNull(i));
+                                if (kept.Count > 0) Assert.Equal(kept.Min(static r => r.Id), Number(batch.Column(at + 4), i));
+                                Assert.True(kept.Select(r => (uint?)(below - 1 - r.Sel)).SequenceEqual(Enumerable.Range(narrow.ValueOffsets[i], narrow.ValueOffsets[i + 1] - narrow.ValueOffsets[i]).Select(j => ((UInt32Array)narrow.Values).GetValue(j))), $"{where}: other converted values");
+                                // The list of every row beside it is whole.
+                                Assert.Equal(group.Count, all.ValueOffsets[i + 1] - all.ValueOffsets[i]);
+                            }
+                        }
+                    }
+                    Assert.Equal(expected.Count, groups);
+                }
+            }
+        }
+    }
+
+    /// <summary>
     /// A group's values as a list: every row's value, nulls among them, in the order of the rows, however the threads took them and
     /// the tables were merged; a group's list is never null, and that of no rows has no items.
     /// </summary>
@@ -1398,7 +1458,10 @@ public sealed class NestedCarryTests
             ("Project: ", Project(table.Scan(), ("c", Fn(ScalarFunction.StructFieldByIndex, Col("n5"), Int(3))))),
             ("Project: ", Project(table.Scan(), ("c", Fn(ScalarFunction.AsStruct, ScalarExpr.NewAlias(Col("k"), "a"), ScalarExpr.NewAlias(Col("sel"), "a"))))),
             // A group's list of some of its rows, or of each value once; of the rows of a window; rows made of the items of two columns, of what is no list.
-            ("GroupBy: implode(", LogicalPlan.NewGroupBy(table.Scan(), ListModule.OfArray([Col("k")]), ListModule.OfArray([Tuple.Create("c", Fn(ScalarFunction.Implode, Fn(ScalarFunction.Filter, Col("id"), Below(5)), Flag(true)))]), FSharpOption<ScalarExpr>.None, false)),
+            // The first value and the distinct ones of the rows a condition holds for; a list of the rows two conditions hold for, one inside the other's.
+            ("GroupBy: ", LogicalPlan.NewGroupBy(table.Scan(), ListModule.OfArray([Col("k")]), ListModule.OfArray([Tuple.Create("c", ScalarExpr.NewAggregation(AggKind.First, FSharpOption<ScalarExpr>.Some(Fn(ScalarFunction.Filter, Col("id"), Below(5))), false))]), FSharpOption<ScalarExpr>.None, false)),
+            ("GroupBy: ", LogicalPlan.NewGroupBy(table.Scan(), ListModule.OfArray([Col("k")]), ListModule.OfArray([Tuple.Create("c", ScalarExpr.NewAggregation(AggKind.Count, FSharpOption<ScalarExpr>.Some(Fn(ScalarFunction.Filter, Col("id"), Below(5))), true))]), FSharpOption<ScalarExpr>.None, false)),
+            ("GroupBy: implode(", LogicalPlan.NewGroupBy(table.Scan(), ListModule.OfArray([Col("k")]), ListModule.OfArray([Tuple.Create("c", Fn(ScalarFunction.Implode, Fn(ScalarFunction.Filter, Fn(ScalarFunction.Filter, Col("id"), Below(5)), Below(3)), Flag(true)))]), FSharpOption<ScalarExpr>.None, false)),
             ("GroupBy: ", LogicalPlan.NewGroupBy(table.Scan(), ListModule.OfArray([Col("k")]), ListModule.OfArray([Tuple.Create("c", ScalarExpr.NewAggregation(AggKind.List, FSharpOption<ScalarExpr>.Some(Col("id")), true))]), FSharpOption<ScalarExpr>.None, false)),
             ("", WithColumns(table.Scan(), ("c", Over(ScalarExpr.NewAggregation(AggKind.List, FSharpOption<ScalarExpr>.Some(Col("id")), false), [Col("k")])))),
             ("Explode: of 2 columns", LogicalPlan.NewExplode(table.Scan(), ListModule.OfArray(["n0", "n1"]), false, false)),

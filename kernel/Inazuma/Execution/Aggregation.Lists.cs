@@ -1,3 +1,4 @@
+using System.Numerics;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Inazuma.Binding;
@@ -5,6 +6,7 @@ using Kaminari.Samidare.IR;
 using Kaminari.Sazanami.Arrow.Compute;
 using Kaminari.Sazanami.Blocks;
 using Kaminari.Sazanami.Buffers;
+using Kaminari.Sazanami.Filters;
 
 namespace Kaminari.Inazuma.Execution;
 
@@ -16,10 +18,14 @@ internal sealed unsafe partial class AggregateTable
     /// values are kept as they come, of whatever a block holds, each with its group and its place in the order of all rows: threads
     /// take the rows of a group in any order, and tables are merged in any. Once a group has all its rows its values are put in the
     /// order of their places and the lists are made (<see cref="Pick"/>): one batch of a column of lists, read as any other.
-    /// Until then the values only grow, as those of a median do (<see cref="HeldValues"/>).
+    /// Until then the values only grow, as those of a median do (<see cref="HeldValues"/>). With <paramref name="keep"/> (the
+    /// column of a condition; -1: none) the values of the rows it is true for alone are kept.
     /// </summary>
-    private sealed class Listed(int input, IArrowType item, bool keyed, ScalarExpr shown) : Collected(input)
+    private sealed class Listed(int input, int keep, IArrowType item, bool keyed, ScalarExpr shown) : Collected(input)
     {
+        /// <summary>The column of the condition whose rows alone are listed; -1: every row.</summary>
+        public int Keep => keep;
+
         private readonly Schema _values = new([new Field("item", item, true)], null);
         private readonly Schema _made = new([new Field("list", new ListType(item), true)], null);
         private readonly List<RecordBatch> _pieces = []; // the values, one piece behind another, but for those still being appended
@@ -65,6 +71,41 @@ internal sealed unsafe partial class AggregateTable
                 for (int i = 0; i < rows; i++) placed[i] = first + i;
             }
             _length += rows;
+        }
+
+        /// <summary>The same of the rows <paramref name="condition"/> is true for (not of those it is false or null for).</summary>
+        public void Add(in ColumnBlock block, in ColumnBlock condition, int* groups, int only, int rows, Int128 first, Int128* places, BlockScratch scratch)
+        {
+            if (rows == 0) return;
+            Span<ulong> kept = scratch.RentMask(rows);
+            int count = True(condition, kept, scratch);
+            if (count == rows) Add(block, groups, only, rows, first, places, scratch);
+            if (count == 0 || count == rows) return;
+            Room(count);
+            (_open ??= new(_values)).Append([block], rows, kept, count, scratch, share: false);
+            Span<Int128> placed = _places.AsSpan(_length, count);
+            Span<int> groupOf = keyed ? _groupOf.AsSpan(_length, count) : default;
+            int at = 0;
+            for (int w = 0; w < kept.Length; w++)
+            {
+                for (ulong word = kept[w]; word != 0; word &= word - 1)
+                {
+                    int row = (w << 6) + BitOperations.TrailingZeroCount(word);
+                    placed[at] = places != null ? places[row] : first + row;
+                    if (keyed) groupOf[at] = groups != null ? groups[row] : only;
+                    at++;
+                }
+            }
+            _length += count;
+        }
+
+        // The rows a condition is true for (not false, not null) as bits, and how many they are.
+        private static int True(in ColumnBlock condition, Span<ulong> kept, BlockScratch scratch)
+        {
+            ColumnBlock flat = BlockKernels.Flatten(condition, StorageType.Bit, scratch);
+            flat.Bits.CopyTo(kept);
+            if (flat.Valid != null) Masks.And(kept, flat.ValidWords);
+            return Masks.Count(kept);
         }
 
         // Room for so many values more.
