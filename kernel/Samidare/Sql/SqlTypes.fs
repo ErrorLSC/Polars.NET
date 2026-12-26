@@ -146,6 +146,25 @@ module internal SqlTypes =
             Some(decimal (fitDecimal (max (p1 - s1) (p2 - s2) + scale) scale))
         | _ -> None
 
+    /// Whether a type is a list or a struct.
+    let isListOrStruct (t: LogicalType) =
+        match t with
+        | LogicalType.Arrow(:? ListType | :? LargeListType | :? StructType) -> true
+        | _ -> false
+
+    /// What to do about two types that do not meet, where both are lists or both are structs; None for other types.
+    let nestedAdvice (a: LogicalType) (b: LogicalType) : string option =
+        match a, b with
+        | LogicalType.Arrow(:? StructType as x), LogicalType.Arrow(:? StructType as y) ->
+            let names (t: StructType) = t.Fields |> Seq.map (fun f -> f.Name) |> Seq.sort |> List.ofSeq
+            if names x = names y && (x.Fields |> Seq.map (fun f -> f.Name) |> List.ofSeq) <> (y.Fields |> Seq.map (fun f -> f.Name) |> List.ofSeq) then
+                Some "Two structs are compared field by field in the order of their fields, and these have them in another order: compare the fields one by one (a.x = b.x AND a.y = b.y)."
+            else
+                Some "Two structs are compared only where they have the same fields, of the same types, in the same order: compare the fields one by one."
+        | LogicalType.Arrow(:? ListType | :? LargeListType), LogicalType.Arrow(:? ListType | :? LargeListType) ->
+            Some "Two lists are compared only where their items are of one type."
+        | _ -> None
+
     /// The type two values compare, combine (CASE, COALESCE, UNION) or are tested for equality in: equal families,
     /// numeric promotion, a string meeting a date or timestamp as that (its text read as one), NULL meeting anything.
     let common (a: LogicalType) (b: LogicalType) : LogicalType option =
@@ -162,6 +181,8 @@ module internal SqlTypes =
         | (SqlTypeClass.Date | SqlTypeClass.Timestamp), SqlTypeClass.String -> Some a
         // Maps meet only maps of the same types (compared entry by entry, in entry order).
         | SqlTypeClass.Map _, SqlTypeClass.Map _ -> if display a = display b then Some a else None
+        // Lists and structs meet only their own type: the same items, the same fields in the same order.
+        | SqlTypeClass.Other, SqlTypeClass.Other when isListOrStruct a && a = b -> Some a
         | _ -> commonNumeric a b
 
     /// The result of `a op b` over two decimals (integers taken as decimals), as Spark types it.

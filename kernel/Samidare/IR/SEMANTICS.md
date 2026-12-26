@@ -278,6 +278,15 @@ A whole value that is null follows the rules of every other value: a comparison 
 is one key, and a join's `nullsEqual` decides whether it matches. A grouping key of such values comes back as every key
 does, as it was compared: a zero without its sign and one NaN, inside the value too.
 
+Two values are compared only where they are of one type: lists of the same items, structs of the same fields in the
+same order, maps of the same keys and values. In SQL a comparison of two others is refused, naming both types (two
+structs with their fields in another order too: they are not paired by name), and not answered with false.
+
+**Structs made and read.** `AsStruct` makes a struct of its arguments, a field each, named by its alias (a column: by
+its name): it is never null, whatever its fields are. A field read (`StructFieldByName`, `StructFieldByIndex` counted
+from 0) gives the field's value, and null where the struct itself is null. An element that may be missing (the other
+side of an outer join) is `CASE WHEN test THEN null ELSE AsStruct(..) END`: a null struct, not a struct of nulls.
+
 **`ListGet`.** The item at an index counted from 0; an index outside the list gives null (see Null propagation). An
 indexer of the frontends (`xs[i]`) is this function.
 

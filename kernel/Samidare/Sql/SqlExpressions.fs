@@ -206,7 +206,7 @@ module internal SqlExpressions =
     let private unify (binder: SqlBinder) (span: SqlSpan) (what: string) (a: SqlValue) (b: SqlValue) =
         match SqlTypes.common a.Type b.Type with
         | Some t -> convert binder span a t, convert binder span b t, t
-        | None -> fail binder span $"Cannot {what} {SqlTypes.display a.Type} and {SqlTypes.display b.Type}" None
+        | None -> fail binder span $"Cannot {what} {SqlTypes.display a.Type} and {SqlTypes.display b.Type}" (SqlTypes.nestedAdvice a.Type b.Type)
 
     /// Values in the one type they all meet in.
     let private unifyAll (binder: SqlBinder) (spans: SqlSpan list) (what: string) (values: SqlValue list) =
