@@ -1119,6 +1119,7 @@ public sealed class NestedCarryTests
     public void AGroupsValues_InAnOrderOfTheirOwn()
     {
         using Table table = new(new Random(64), 300, 0);
+        using Table sorted = new(new Random(65), 300, 0, sorted: true);
         EngineOptions[] ways = [.. Ways, new(Threads: 4, BlockRows: 64, MorselRows: 64, RowsApart: 4, MostApart: 8), new(Threads: 4, BlockRows: 64, MorselRows: 128, RowsApart: 2)];
         static ScalarExpr By(ScalarExpr value, params (ScalarExpr Key, bool Descending, bool NullsLast)[] keys) =>
             ScalarExpr.NewSortBy(value, ListModule.OfSeq(keys.Select(static k => new SortOrder(k.Key, k.Descending, k.NullsLast))));
@@ -1160,17 +1161,17 @@ public sealed class NestedCarryTests
         ];
         FSharpList<Tuple<string, ScalarExpr>> results = ListModule.OfSeq(lists.Select(static l => Tuple.Create(l.Name, l.List)).Concat(others.Select(static o => Tuple.Create(o.Item1, o.Item2))));
         // By k: few groups of many rows. By the id's remainder: nearly as many groups as rows, each of rows far apart, which tables put aside
-        // keep ungrouped and hand on with the place of each (PartitionedRows).
-        foreach (int keyed in (int[])[1, 0, 2])
+        // keep ungrouped and hand on with the place of each (PartitionedRows). Of a table in the order of k: grouped as the rows come.
+        foreach (var (from, keyed) in ((Table, int)[])[(table, 1), (table, 0), (table, 2), (sorted, 1)])
         {
             ScalarExpr apart = Bin(BinaryOp.Modulo, Col("id"), Lit(LiteralValue.NewInt64(150)));
-            LogicalPlan plan = LogicalPlan.NewGroupBy(table.Scan(), keyed == 1 ? ListModule.OfArray([Col("k")]) : keyed == 2 ? ListModule.OfArray([ScalarExpr.NewAlias(apart, "a")]) : ListModule.Empty<ScalarExpr>(), results, FSharpOption<ScalarExpr>.None, true);
-            List<(long? Key, List<(long Id, int? K, int Sel)> Rows)> expected = keyed == 1 ? [.. table.Rows.GroupBy(static r => r.K).Select(static g => ((long?)g.Key, g.ToList()))]
-                : keyed == 2 ? [.. table.Rows.GroupBy(static r => r.Id % 150).Select(static g => ((long?)g.Key, g.ToList()))] : [(null, [.. table.Rows])];
+            LogicalPlan plan = LogicalPlan.NewGroupBy(from.Scan(), keyed == 1 ? ListModule.OfArray([Col("k")]) : keyed == 2 ? ListModule.OfArray([ScalarExpr.NewAlias(apart, "a")]) : ListModule.Empty<ScalarExpr>(), results, FSharpOption<ScalarExpr>.None, true);
+            List<(long? Key, List<(long Id, int? K, int Sel)> Rows)> expected = keyed == 1 ? [.. from.Rows.GroupBy(static r => r.K).Select(static g => ((long?)g.Key, g.ToList()))]
+                : keyed == 2 ? [.. from.Rows.GroupBy(static r => r.Id % 150).Select(static g => ((long?)g.Key, g.ToList()))] : [(null, [.. from.Rows])];
             foreach (EngineOptions way in ways)
             {
                 int groups = 0;
-                using IBatchStream stream = CompiledQuery.Create(plan, [SourceBinding.NewTable(table.Source)], way).Execute();
+                using IBatchStream stream = CompiledQuery.Create(plan, [SourceBinding.NewTable(from.Source)], way).Execute();
                 while (stream.ReadNextRecordBatch() is { } batch)
                 {
                     using (batch)

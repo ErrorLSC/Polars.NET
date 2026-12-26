@@ -118,6 +118,25 @@ let ``A group's list over steps is in the order of its keys, of each value once,
             2L; null; 6L; null; null
             0L; null; null; null; null ] ]
 
+/// A condition that asks a subquery, under an aggregate of the rows it holds for: the value, also one computed from
+/// what the filter leaves, and the condition are each a value of a row (the subquery is evaluated for each row of the
+/// group's input, never for a group).
+[<Fact>]
+let ``An aggregate over Filter by a subquery reads the rows it holds for`` () =
+    let t = Tables()
+    let row k v w = { K = k; V = v; W = w }
+    let rows = [| row 1L (n 10L) (n 2L); row 2L nul (n 5L); row 1L (n 20L) nul; row 2L (n 6L) (n 5L); row 1L (n 30L) (n 1L); row 2L (n 7L) (n 3L); row 1L (n 40L) (n 2L) |]
+    let picked: KV array = [| { K = 0L; V = n 10L }; { K = 0L; V = n 40L }; { K = 0L; V = n 7L } |]
+    let among = ScalarExpr.Subquery(1, project (t.Scan picked) [ "V", col "V" ], SubqueryKind.In(col "V", false))
+    let kept = fn ScalarFunction.Filter [ col "V"; among ]
+    let more = bin BinaryOp.Add kept (i64 1L)
+    let aggregates =
+        [ "sum", agg AggKind.Sum more
+          "n", fn ScalarFunction.ListLen [ fn ScalarFunction.Implode [ more; ScalarExpr.Literal(LiteralValue.Bool true) ] ]
+          "most", agg AggKind.Max (fn ScalarFunction.Unique [ kept ])
+          "all", agg AggKind.Count (col "V") ]
+    Conformance.rowsInOrder t (LogicalPlan.GroupBy(t.Scan rows, [ col "K" ], aggregates, None, true)) [ [ 1L; 52L; 2L; 40L; 4L ]; [ 2L; 8L; 1L; 7L; 2L ] ]
+
 [<Fact>]
 let ``Std is null with no more than ddof values`` () =
     let t = Tables()
