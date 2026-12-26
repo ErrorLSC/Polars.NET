@@ -441,6 +441,11 @@ reads no column: `Sum` of the literal 4 over three rows is 12, over no rows 0.
   depend on the order of the rows and on how a backend splits them.
 - `First` and `Last` take the first and the last row's value, null or not; `FirstNonNull` and `LastNonNull` (SQL's
   `first_value` / `last_value` `IGNORE NULLS`) the first and the last non-null value, null when there is none.
+- `Median` and `Quantile` go by the values in order, NaN the largest. `Quantile` with `Linear` lies a fraction p of the way from
+  the first to the last of n values, at the place p(n - 1) counted from 0: that value, or between it and the next by what is left
+  of the place (between two equal values that value itself, an infinite one too); `Median` is that for p = 0.5, of any numbers, a
+  `Float64`. `Quantile` with `Equiprobable` is one of the values, in their type: the first whose share of them reaches p as it is
+  written (the value at place ceil(pn) - 1, the first for p = 0), so 0.07 of a hundred values is the seventh.
 - `Std` / `Var` with ddof d are null with at most d values. As for a floating `Sum`, the last bits may depend on the order of
   the rows; an infinity or a NaN among the values gives NaN, distances whose squares are beyond a double infinity or NaN.
 - A `Project` whose projections all aggregate (outside windows) yields exactly one row, even over no input rows. A `GroupBy`

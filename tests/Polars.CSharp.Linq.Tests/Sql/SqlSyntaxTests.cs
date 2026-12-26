@@ -47,8 +47,6 @@ public class SqlSyntaxTests
     [InlineData("SELECT g FROM t QUALIFY o", "QUALIFY needs a condition")]
     [InlineData("SELECT sum(*) FILTER (WHERE o > 1) FROM t", "sum(*) is not an aggregate; only count(*) is")]
     [InlineData("SELECT count_if(DISTINCT o > 1) FROM t", "count_if(DISTINCT ...) is not supported")]
-    [InlineData("SELECT quantile_disc(CAST(o AS BIGINT), 0.5) FROM t", "quantile_disc() of a BIGINT is not supported")]
-    [InlineData("SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY CAST(d AS DECIMAL(18, 2))) FROM t", "quantile_disc() of a DECIMAL(18, 2) is not supported")]
     [InlineData("SELECT * FROM t NATURAL JOIN (SELECT label FROM u) v", "NATURAL JOIN: the two sides share no column name")]
     [InlineData("SELECT max(o) WITHIN GROUP (ORDER BY o) FROM t", "WITHIN GROUP is read after percentile_cont() and percentile_disc() only")]
     [InlineData("SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY o DESC) FROM t", "WITHIN GROUP orders ascending here")]

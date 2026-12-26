@@ -1018,15 +1018,6 @@ module internal SqlExpressions =
                     bind binder a, fraction
                 | args -> fail binder span $"{name}() takes a value and a fraction, not {args.Length} argument(s)" None
             expectNumeric binder span $"{name}()" v
-            // The engine reads the values as doubles: a type whose values a double does not hold exactly is refused,
-            // its quantile being a value of the column.
-            if name = "quantile_disc" then
-                match SqlTypes.classify v.Type with
-                | SqlTypeClass.Integer(64, _) ->
-                    fail binder span $"{name}() of a {SqlTypes.display v.Type} is not supported: its values pass what the engine's quantile holds exactly" (Some "Use quantile_cont(), or CAST the value to INTEGER or DOUBLE.")
-                | SqlTypeClass.Decimal(p, _) when p > 15 ->
-                    fail binder span $"{name}() of a {SqlTypes.display v.Type} is not supported: its values pass what the engine's quantile holds exactly" (Some "Use quantile_cont(), or CAST the value to a DECIMAL of 15 digits or to DOUBLE.")
-                | _ -> ()
             if name = "quantile_cont" then
                 value (agg (AggKind.Quantile(fraction, QuantileMethod.Linear)) (ScalarExpr.Cast(v.Expr, LogicalTypes.Float64, false))) LogicalTypes.Float64
             else value (ScalarExpr.Cast(agg (AggKind.Quantile(fraction, QuantileMethod.Equiprobable)) v.Expr, v.Type, false)) v.Type
