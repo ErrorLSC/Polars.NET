@@ -56,10 +56,12 @@ module internal GroupRows =
         t.IsGenericType && not t.IsValueType && t.FullName.StartsWith "System.Tuple`" && t.GetGenericArguments().Length <= 7
         && t.GetGenericArguments() |> Array.forall ClrTypeHelper.IsScalarType
 
-    /// What a call or a member is of: the object, or the first argument of a static method.
+    /// What a call or a member is of: the object, or the first argument of a static method (of `string.Join(separator, values)`
+    /// the values: the separator comes first there).
     let private targetOf (e: Expression) : Expression option =
         match e with
         | :? MethodCallExpression as call when not (isNull call.Object) -> Some call.Object
+        | :? MethodCallExpression as call when call.Method.DeclaringType = typeof<string> && call.Method.Name = "Join" && call.Arguments.Count = 2 -> Some call.Arguments.[1]
         | :? MethodCallExpression as call when call.Arguments.Count > 0 -> Some call.Arguments.[0]
         | :? MemberExpression as m when not (isNull m.Expression) -> Some m.Expression
         | _ -> None

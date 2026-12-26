@@ -487,4 +487,12 @@ public class LinqGroupSequenceTests
         string callback = weighted.Explain().Split('\n').Single(line => line.Contains("Weight("));
         Assert.Contains(callback, q.GroupBy(x => x.Kind).Select(g => g.SelectMany(x => x.Tags).Count()).Concat(weighted).Explain());
     }
+
+    /// <summary>The texts of a group joined into one (<c>string.Join</c> over the group's values): a list of them joined by the engine, the query's elements no groups.</summary>
+    [Fact]
+    public void A_groups_texts_are_joined_by_the_engine()
+    {
+        Native(q => q.GroupBy(x => x.Kind).Select(g => new { g.Key, All = string.Join(",", g.Select(x => x.Name)) }).OrderBy(r => r.Key));
+        Native(q => q.GroupBy(x => x.Kind).Select(g => string.Join('|', g.Select(x => x.Name))).OrderBy(s => s));
+    }
 }

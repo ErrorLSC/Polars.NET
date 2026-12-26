@@ -51,6 +51,7 @@
 
 * `Sum()` of an `int[]` or `long[]` member (a list column) throws `OverflowException` where the total leaves its type, as .NET's `Sum` does and as a group's `Sum` did already. It wrapped around.
 * An index below 0 into a list column (`x.Items[i]` with a negative `i`) gives null, as an index past the list does. It counted from the end.
+* `string.Join(separator, g.Select(...))` over a group is computed by the engine. The query read every group into memory first and joined the texts there.
 
 ### Fixed
 
