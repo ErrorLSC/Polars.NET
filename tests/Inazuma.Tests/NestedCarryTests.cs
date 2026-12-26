@@ -537,6 +537,109 @@ public sealed class NestedCarryTests
     }
 
     /// <summary>
+    /// Behind a filter, every way: the sum, the mean, the least and the greatest item of a list (null items passed over, an
+    /// empty list's sum 0 and its others null, a null list's null), whether it holds a value (a null one by the flag), its
+    /// strings joined (a null item as none), and a list made of the row's values, are what the arrays hold.
+    /// </summary>
+    [Fact]
+    public void Lists_AreSummedSearchedJoinedAndMade()
+    {
+        using Table table = new(new Random(15), 300, 0);
+        const int Longs = 0, Texts = 1, Views = 2, Flags = 3, Ints = 9;
+        Assert.True(NestedArrays.Types[Longs] is ListType { ValueDataType: Int64Type } && NestedArrays.Types[Texts] is ListType { ValueDataType: StringType } && NestedArrays.Types[Views] is ListType { ValueDataType: StringViewType }
+            && NestedArrays.Types[Flags] is ListType { ValueDataType: BooleanType } && NestedArrays.Types[Ints] is LargeListType { ValueDataType: Int32Type });
+        static ScalarExpr Holds(string list, ScalarExpr value, bool nullsEqual) => Fn(ScalarFunction.NewListContains(nullsEqual), Col(list), value);
+        ScalarExpr made = Fn(ScalarFunction.ListOf, Col("k"), Col("sel"), Int(7));
+        // A value the list holds (its greatest, null where it has none), or one it seldom does.
+        ScalarExpr value = ScalarExpr.NewConditional(Below(30), Fn(ScalarFunction.ListMax, Col("n9")), Bin(BinaryOp.Multiply, Col("k"), Int(100)));
+        LogicalPlan plan = Project(LogicalPlan.NewFilter(table.Scan(), Below(60)),
+            ("id", Col("id")),
+            ("sum", Fn(ScalarFunction.ListSum, Col("n0"))),
+            ("ints", Fn(ScalarFunction.ListSum, Col("n9"))),
+            ("mean", Fn(ScalarFunction.ListMean, Col("n9"))),
+            ("least", Fn(ScalarFunction.ListMin, Col("n0"))),
+            ("greatest", Fn(ScalarFunction.ListMax, Col("n9"))),
+            ("first", Fn(ScalarFunction.ListMin, Col("n1"))),
+            ("last", Fn(ScalarFunction.ListMax, Col("n2"))),
+            ("any", Fn(ScalarFunction.ListMax, Col("n3"))),
+            ("all", Fn(ScalarFunction.ListMin, Col("n3"))),
+            ("holds", Holds("n9", value, true)),
+            ("holds_sql", Holds("n9", value, false)),
+            ("holds_text", Holds("n1", ScalarExpr.NewConditional(Below(30), Fn(ScalarFunction.ListMin, Col("n1")), Lit(LiteralValue.NewString("t7"))), false)),
+            ("joined", Fn(ScalarFunction.ListJoin, Col("n2"), Lit(LiteralValue.NewString("+")))),
+            ("made", made),
+            ("made_sum", Fn(ScalarFunction.ListSum, made)));
+        // A sum of decimals that has more than 38 digits where id is 100 or more: on the other branch of a test it fails no row, read it fails the query.
+        var wide = LogicalType.NewArrow(new Decimal128Type(38, 0));
+        ScalarExpr most = ScalarExpr.NewCast(Lit(LiteralValue.NewDecimal(decimal.MaxValue)), wide, true), billions = ScalarExpr.NewBinary(BinaryOp.Multiply, most, ScalarExpr.NewCast(Lit(LiteralValue.NewInt64(1_000_000_000)), wide, true));
+        ScalarExpr large = Lit(LiteralValue.NewInt64(100));
+        ScalarExpr item = ScalarExpr.NewConditional(Bin(BinaryOp.GtEq, Col("id"), large), billions, ScalarExpr.NewCast(Col("id"), wide, true));
+        ScalarExpr total = Fn(ScalarFunction.ListSum, Fn(ScalarFunction.ListOf, item, item));
+        LogicalPlan guarded = Project(table.Scan(), ("id", Col("id")), ("t", ScalarExpr.NewConditional(Bin(BinaryOp.GtEq, Col("id"), large), ScalarExpr.NewCast(Lit(LiteralValue.NewInt64(-1)), wide, true), total)));
+        foreach (EngineOptions way in Ways)
+        {
+            using IBatchStream stream = CompiledQuery.Create(guarded, [SourceBinding.NewTable(table.Source)], way).Execute();
+            Assert.All(Tables.Rows(stream), static row => Assert.Equal((long)row[0]! >= 100 ? -1m : 2 * (long)row[0]!, row[1]));
+            using IBatchStream failing = CompiledQuery.Create(Project(table.Scan(), ("t", total)), [SourceBinding.NewTable(table.Source)], way).Execute();
+            Assert.Contains("38 digits", Assert.Throws<OverflowException>(() => Tables.Rows(failing)).Message);
+        }
+        static string Show(object? value) => value switch { null => "null", double d => d.ToString("R"), _ => value.ToString()! };
+        Dictionary<long, string[]> expected = [];
+        foreach (RecordBatch batch in table.Batches)
+        {
+            for (int i = 0; i < batch.Length; i++)
+            {
+                int? k = ((Int32Array)batch.Column(1)).GetValue(i);
+                int sel = ((Int32Array)batch.Column(2)).GetValue(i)!.Value;
+                if (sel >= 60) continue;
+                // The items of a row's list as objects (strings as text); null for a null list.
+                object?[]? Items(int column) => NestedArrays.Model(batch.Column(3 + column), i) is object?[] items ? [.. items.Select(static v => v is byte[] text ? System.Text.Encoding.UTF8.GetString(text) : v)] : null;
+                object?[]? longs = Items(Longs), texts = Items(Texts), views = Items(Views), flags = Items(Flags), ints = Items(Ints);
+                static IEnumerable<T> Some<T>(object?[] items) => items.Where(static v => v is not null).Select(static v => (T)v!);
+                int? looked = sel >= 30 ? k * 100 : ints is null || !Some<int>(ints).Any() ? null : Some<int>(ints).Max();
+                expected.Add(((Int64Array)batch.Column(0)).GetValue(i)!.Value,
+                [
+                    Show(longs is null ? null : Some<long>(longs).Sum()),
+                    Show(ints is null ? null : Some<int>(ints).Aggregate(0, static (a, b) => unchecked(a + b))),
+                    Show(ints is null || !Some<int>(ints).Any() ? null : Some<int>(ints).Average()),
+                    Show(longs is null || !Some<long>(longs).Any() ? null : Some<long>(longs).Min()),
+                    Show(ints is null || !Some<int>(ints).Any() ? null : Some<int>(ints).Max()),
+                    Show(texts is null ? null : Some<string>(texts).Min(StringComparer.Ordinal)),
+                    Show(views is null ? null : Some<string>(views).Max(StringComparer.Ordinal)),
+                    Show(flags is null || !Some<bool>(flags).Any() ? null : Some<bool>(flags).Max()),
+                    Show(flags is null || !Some<bool>(flags).Any() ? null : Some<bool>(flags).Min()),
+                    Show(ints is null ? null : ints.Contains(looked)),
+                    Show(ints is null || looked is null ? null : ints.Contains(looked)),
+                    Show(texts is null || sel < 30 && !Some<string>(texts).Any() ? null : texts.Contains(sel < 30 ? Some<string>(texts).Min(StringComparer.Ordinal) : "t7")),
+                    Show(views is null ? null : string.Join("+", views)),
+                    $"[{Show(k)},{sel},7]",
+                    Show((k ?? 0) + sel + 7),
+                ]);
+            }
+        }
+        // (A column that is one value for every row checks nothing.)
+        for (int c = 0; c < 13; c++) Assert.True(expected.Values.Select(row => row[c]).Distinct().Count() > 2, $"column {c}");
+        foreach (EngineOptions way in Ways)
+        {
+            using IBatchStream stream = CompiledQuery.Create(plan, [SourceBinding.NewTable(table.Source)], way).Execute();
+            int rows = 0;
+            while (stream.ReadNextRecordBatch() is { } batch)
+            {
+                using (batch)
+                {
+                    for (int i = 0; i < batch.Length; i++, rows++)
+                    {
+                        long id = ((Int64Array)batch.Column(0)).GetValue(i)!.Value;
+                        string[] got = [.. Enumerable.Range(1, batch.ColumnCount - 1).Select(c => batch.Column(c) is ListArray or LargeListArray ? NestedArrays.Render(batch.Column(c), i) : Show(Tables.Value(batch.Column(c), i)))];
+                        Assert.True(expected[id].SequenceEqual(got), $"{way}: row {id}:\n{string.Join(" | ", got)}\nnot\n{string.Join(" | ", expected[id])}");
+                    }
+                }
+            }
+            Assert.Equal(expected.Count, rows);
+        }
+    }
+
+    /// <summary>
     /// A batch of the result, and of the rows a thread makes, ends before the items of a column of lists would pass what a
     /// batch may hold of them: the rows come all the same, in more batches, none with more items than that.
     /// </summary>
@@ -865,6 +968,15 @@ public sealed class NestedCarryTests
             ("Project: ", Project(table.Scan(), ("c", ScalarExpr.NewCast(n, LogicalTypes.String, false)))),
             ("Project: ", Project(table.Scan(), ("c", ScalarExpr.NewCast(Col("sel"), LogicalType.NewArrow(NestedArrays.Types[0]), false)))),
             ("Project: ", Project(table.Scan(), ("c", ScalarExpr.NewCast(n, LogicalType.NewArrow(NestedArrays.Types[3]), false)))),
+            // What has no sum, no mean or no strings to join; a value of another type than the items; items of two types.
+            ("Project: ", Project(table.Scan(), ("c", Fn(ScalarFunction.ListSum, Col("n1"))))),
+            ("Project: ", Project(table.Scan(), ("c", Fn(ScalarFunction.ListMean, Col("n3"))))),
+            ("Project: ", Project(table.Scan(), ("c", Fn(ScalarFunction.ListSum, Fn(ScalarFunction.ListOf, ScalarExpr.NewCast(Col("sel"), LogicalTypes.Date, false)))))),
+            ("Project: ", Project(table.Scan(), ("c", Fn(ScalarFunction.ListMean, Fn(ScalarFunction.ListOf, ScalarExpr.NewCast(Col("sel"), LogicalTypes.Date, false)))))),
+            ("Project: ", Project(table.Scan(), ("c", Fn(ScalarFunction.ListMin, Col("n6"))))),
+            ("Project: ", Project(table.Scan(), ("c", Fn(ScalarFunction.ListJoin, n, Lit(LiteralValue.NewString(",")))))),
+            ("Project: ", Project(table.Scan(), ("c", Fn(ScalarFunction.NewListContains(true), n, Col("sel"))))),
+            ("Project: ", Project(table.Scan(), ("c", Fn(ScalarFunction.ListOf, Col("id"), Col("sel"))))),
             // Structs of the same fields in another order are other types; a field a struct has not is no field.
             ("Project: ", Project(table.Scan(), ("c", Bin(BinaryOp.Eq, Fn(ScalarFunction.AsStruct, Col("k"), Col("sel")), Fn(ScalarFunction.AsStruct, Col("sel"), Col("k")))))),
             ("Project: ", Project(table.Scan(), ("c", Fn(ScalarFunction.StructFieldByName, Col("n5"), Lit(LiteralValue.NewString("none")))))),

@@ -4,6 +4,7 @@ using Kaminari.Samidare.IR;
 using Kaminari.Sazanami.Blocks;
 using Kaminari.Sazanami.Expressions;
 using Kaminari.Sazanami.Filters;
+using Kaminari.Sazanami.Kernels;
 
 namespace Kaminari.Inazuma.Execution;
 
@@ -28,6 +29,70 @@ internal sealed class MapPartStep(int target, int input, int field) : MappingSte
 internal sealed class NestedNullStep(int target, int input, bool not) : MappingStep(target, input)
 {
     protected override ColumnBlock Map(in ColumnBlock block, BlockScratch scratch) => NestedBlocks.IsNull(block, not, scratch);
+}
+
+/// <summary>What a step makes of one register, for the rows kept.</summary>
+internal abstract class NestedStep1(int target, int input) : Step
+{
+    public sealed override IEnumerable<int> Reads => [input];
+
+    public sealed override int Writes => target;
+
+    public sealed override bool TakesSelection => true;
+
+    public sealed override void Run(Worker worker) => worker.Registers[target] = Make(worker.Registers[input], worker.Wanted, worker.Scratch);
+
+    protected abstract ColumnBlock Make(in ColumnBlock block, ReadOnlySpan<ulong> wanted, BlockScratch scratch);
+}
+
+/// <summary>The sum of each list's items, as values of <paramref name="storage"/>.</summary>
+internal sealed class ListSumStep(int target, int lists, StorageType storage) : NestedStep1(target, lists)
+{
+    protected override ColumnBlock Make(in ColumnBlock block, ReadOnlySpan<ulong> wanted, BlockScratch scratch) => ListBlocks.Sum(block, storage, wanted, scratch);
+}
+
+/// <summary>The sum of each list's decimals: a total of more than 38 digits on one of the rows of <paramref name="active"/> fails the query.</summary>
+internal sealed unsafe class ListDecimalSumStep(int target, int lists, ActiveRows active, ScalarExpr shown) : CheckedStep(target, active, shown)
+{
+    protected override int[] Inputs => [lists];
+
+    protected override ColumnBlock Compute(Worker worker, out ulong* failed) => ListBlocks.SumDecimals(worker.Registers[lists], default, worker.Scratch, out failed);
+
+    protected override string Failure(Worker worker, int row) => $"The sum of a list has more than the {DecimalMath.MaxDigits} digits a decimal holds";
+}
+
+/// <summary>The mean of each list's items.</summary>
+internal sealed class ListMeanStep(int target, int lists) : NestedStep1(target, lists)
+{
+    protected override ColumnBlock Make(in ColumnBlock block, ReadOnlySpan<ulong> wanted, BlockScratch scratch) => ListBlocks.Mean(block, wanted, scratch);
+}
+
+/// <summary>The least item of each list, or with <paramref name="greatest"/> the greatest.</summary>
+internal sealed class ListExtremeStep(int target, int lists, bool greatest) : NestedStep1(target, lists)
+{
+    protected override ColumnBlock Make(in ColumnBlock block, ReadOnlySpan<ulong> wanted, BlockScratch scratch) => ListBlocks.Extreme(block, greatest, wanted, scratch);
+}
+
+/// <summary>The strings of each list joined, <paramref name="separator"/> (UTF-8) between them.</summary>
+internal sealed class ListJoinStep(int target, int lists, byte[] separator) : NestedStep1(target, lists)
+{
+    protected override ColumnBlock Make(in ColumnBlock block, ReadOnlySpan<ulong> wanted, BlockScratch scratch) => ListBlocks.Join(block, separator, wanted, scratch);
+}
+
+/// <summary>Whether each list holds the value of a register; <paramref name="nullsEqual"/>: a null is held by a list with a null item.</summary>
+internal sealed class ListContainsStep(int target, int lists, int value, bool nullsEqual) : NestedStep2(target, lists, value)
+{
+    protected override ColumnBlock Make(in ColumnBlock first, in ColumnBlock second, ReadOnlySpan<ulong> wanted, BlockScratch scratch) => ListBlocks.Contains(first, second, nullsEqual, wanted, scratch);
+}
+
+/// <summary>A list of each row from registers, one an item; never null.</summary>
+internal sealed class ListOfStep(int target, int[] parts) : Step
+{
+    public override IEnumerable<int> Reads => parts;
+
+    public override int Writes => target;
+
+    public override void Run(Worker worker) => worker.Registers[target] = ListBlocks.Of(worker.Gather(parts), worker.Length, worker.Scratch);
 }
 
 /// <summary>What a step makes of two registers, for the rows kept.</summary>

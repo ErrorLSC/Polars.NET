@@ -15,7 +15,7 @@ namespace Kaminari.Tests;
 /// </summary>
 public sealed class ShapeTests
 {
-    public static TheoryData<string> Names => new(Shapes.All.Select(static shape => shape.Name));
+    public static TheoryData<string> Names => new([.. Shapes.All.Select(static shape => shape.Name), .. Shapes.Lists.Select(static shape => shape.Name)]);
 
     // The engine as it is of itself over batches of a morsel, and over batches of a few rows on one thread and on some.
     private static readonly (EngineOptions? Options, int BatchRows)[] Runs = [(null, 65536), (new EngineOptions(Threads: 1), 64), (new EngineOptions(Threads: 4), 37)];
@@ -27,23 +27,34 @@ public sealed class ShapeTests
     private static readonly Lock Writing = new();
 
     [Fact]
-    public void TheNamesAreApart() => Assert.Empty(Shapes.All.GroupBy(static shape => shape.Name).Where(static g => g.Count() > 1).Select(static g => g.Key));
+    public void TheNamesAreApart() => Assert.Empty(Shapes.All.Select(static shape => shape.Name).Concat(Shapes.Lists.Select(static shape => shape.Name)).GroupBy(static name => name).Where(static g => g.Count() > 1).Select(static g => g.Key));
 
     [Fact]
-    public void TheListNamesShapesAlone() => Assert.Empty(Listed.Keys.Except(Shapes.All.Select(static shape => shape.Name)));
+    public void TheListNamesShapesAlone() => Assert.Empty(Listed.Keys.Except(Shapes.All.Select(static shape => shape.Name)).Except(Shapes.Lists.Select(static shape => shape.Name)));
 
     [Theory]
     [MemberData(nameof(Names))]
     public void AShape_GivesWhatLinqToObjectsGives_OrIsListedAsRefused(string name)
     {
-        Shape shape = Shapes.All.Single(s => s.Name == name);
-        List<string> expected = Formatted(shape.Query(Rows.Orders.AsQueryable(), Rows.Customers.AsQueryable()), shape.Ordered);
+        // (A shape over the baskets reads them in place of the orders: the same test, the same list.)
+        if (Shapes.All.SingleOrDefault(s => s.Name == name) is { } shape)
+            Check(name, shape.Ordered, () => shape.Query(Rows.Orders.AsQueryable(), Rows.Customers.AsQueryable()), (options, batchRows) => shape.Query(Rows.Orders.AsQuery(options, batchRows), Rows.Customers.AsQuery(options, batchRows)));
+        else
+        {
+            ListShape lists = Shapes.Lists.Single(s => s.Name == name);
+            Check(name, lists.Ordered, () => lists.Query(Rows.Baskets.AsQueryable()), (options, batchRows) => lists.Query(Rows.Baskets.AsQuery(options, batchRows)));
+        }
+    }
+
+    private static void Check(string name, bool ordered, Func<object?> objects, Func<EngineOptions?, int, object?> engine)
+    {
+        List<string> expected = Formatted(objects(), ordered);
         foreach (var (options, batchRows) in Runs)
         {
             List<string> actual;
             try
             {
-                actual = Formatted(shape.Query(Rows.Orders.AsQuery(options, batchRows), Rows.Customers.AsQuery(options, batchRows)), shape.Ordered);
+                actual = Formatted(engine(options, batchRows), ordered);
             }
             catch (QueryRefusedException refused)
             {

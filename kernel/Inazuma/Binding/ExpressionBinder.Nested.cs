@@ -4,6 +4,7 @@ using Kaminari.Inazuma.Execution;
 using Kaminari.Samidare.IR;
 using Kaminari.Sazanami.Blocks;
 using Kaminari.Sazanami.Expressions;
+using Kaminari.Sazanami.Kernels;
 using Microsoft.FSharp.Collections;
 
 namespace Kaminari.Inazuma.Binding;
@@ -59,6 +60,73 @@ internal sealed partial class ExpressionBinder
                 item = ValueTypes.ValueType(item);
                 int target = Add(item, e, Under(lists, index), item is Decimal128Type decimals ? decimals.Precision : 0);
                 Steps.Add(new ListItemStep(target, lists, index));
+                return target;
+            }
+            case ScalarExpr.Function { func: { IsListSum: true } or { IsListMean: true } or { IsListMin: true } or { IsListMax: true }, args: [var whole] } f:
+            {
+                int lists = Bind(whole, node);
+                if (lists == None) return None;
+                if (ItemOf(TypeOf(lists)) is not { } item || StorageTypes.TryOf(item) is null) return null;
+                item = ValueTypes.ValueType(item);
+                StorageType items = Storage(item);
+                if (f.func.IsListSum)
+                {
+                    // Numbers alone have a sum (not dates or times, however they are stored).
+                    if (item is not (IntegerType or FloatType or DoubleType or Decimal128Type) || ListBlocks.SumOf(items) is not { } sums) return null;
+                    if (item is Decimal128Type decimals)
+                    {
+                        // It may fail: on the rows of the branch being bound alone.
+                        int total = Add(new Decimal128Type(DecimalMath.MaxDigits, decimals.Scale), e, _guard, DecimalMath.MaxDigits);
+                        Steps.Add(new ListDecimalSumStep(total, lists, Active(node), _registers[total].Shown));
+                        return total;
+                    }
+                    // Of integers of fewer than 32 bits it is a long.
+                    int target = Add(sums == items ? item : Int64Type.Default, e, Under(lists));
+                    Steps.Add(new ListSumStep(target, lists, sums));
+                    return target;
+                }
+                if (f.func.IsListMean)
+                {
+                    if (item is not (IntegerType or FloatType or DoubleType) || !ListBlocks.HasMean(items)) return null;
+                    int target = Add(DoubleType.Default, e, Under(lists));
+                    Steps.Add(new ListMeanStep(target, lists));
+                    return target;
+                }
+                else
+                {
+                    if (!ListBlocks.HasExtreme(items)) return null;
+                    int target = Add(item, e, Under(lists), item is Decimal128Type decimals ? decimals.Precision : 0);
+                    Steps.Add(new ListExtremeStep(target, lists, f.func.IsListMax));
+                    return target;
+                }
+            }
+            case ScalarExpr.Function { func: ScalarFunction.ListContains { nullsEqual: var nullsEqual }, args: [var whole, var looked] }:
+            {
+                int lists = Bind(whole, node), value = Bind(looked, node);
+                if (lists == None || value == None) return None;
+                if (ItemOf(TypeOf(lists)) is not { } item || StorageTypes.Carried(item) is null || !SameKind(ValueTypes.ValueType(item), TypeOf(value))) return null;
+                int target = Add(BooleanType.Default, e, Under(lists, value));
+                Steps.Add(new ListContainsStep(target, lists, value, nullsEqual));
+                return target;
+            }
+            case ScalarExpr.Function { func.IsListJoin: true, args: [var whole, ScalarExpr.Literal { value: LiteralValue.String separator }] }:
+            {
+                int lists = Bind(whole, node);
+                if (lists == None) return None;
+                if (ItemOf(TypeOf(lists)) is not (StringType or StringViewType or NullType)) return null;
+                int target = Add(StringViewType.Default, e, Under(lists));
+                Steps.Add(new ListJoinStep(target, lists, System.Text.Encoding.UTF8.GetBytes(separator.Item)));
+                return target;
+            }
+            // A list of the row's values, which are of one type.
+            case ScalarExpr.Function { func.IsListOf: true, args: var items } when items.Length > 0:
+            {
+                int[] parts = [.. items.Select(item => Bind(item, node))];
+                if (parts.Contains(None)) return None;
+                IArrowType? item = parts.Select(TypeOf).FirstOrDefault(static t => t is not NullType);
+                if (item is null || StorageTypes.TryOf(item) is null || parts.Any(part => !SameKind(item, TypeOf(part)))) return null;
+                int target = Add(new ListType(new Field("item", Held(item), true)), e, Under(parts));
+                Steps.Add(new ListOfStep(target, parts));
                 return target;
             }
             // The registers of the fields are the struct's as they lie; the fields are named by their aliases (InRegisters).
@@ -148,7 +216,15 @@ internal sealed partial class ExpressionBinder
                 return null;
         }
 
-        // The type a struct has for a field whose values are a register's: strings and binaries are views there.
+        // The type of a list's items; null for another type.
+        static IArrowType? ItemOf(IArrowType type) => type switch
+        {
+            ListType list => list.ValueDataType,
+            LargeListType list => list.ValueDataType,
+            _ => null,
+        };
+
+        // The type a struct has for a field, or a list for its items, whose values are a register's: strings and binaries are views there.
         static IArrowType Held(IArrowType type) => type switch
         {
             StringType => StringViewType.Default,
@@ -201,7 +277,7 @@ internal sealed partial class ExpressionBinder
     // Whether an expression over registers gives lists, maps or structs, as far as it shows before it is bound.
     private bool LooksNested(ScalarExpr e) => e switch
     {
-        ScalarExpr.Function { func: { IsMapOf: true } or { IsMapKeys: true } or { IsMapValues: true } or { IsAsStruct: true } } => true,
+        ScalarExpr.Function { func: { IsMapOf: true } or { IsMapKeys: true } or { IsMapValues: true } or { IsAsStruct: true } or { IsListOf: true } } => true,
         ScalarExpr.Cast { targetType: LogicalType.Arrow { arrowType: MapType or ListType or LargeListType or StructType } } => true,
         ScalarExpr.Literal { value: LiteralValue.Null { DataType: LogicalType.Arrow { arrowType: MapType or ListType or LargeListType or StructType } } } => true,
         ScalarExpr.Conditional c => LooksNested(c.ifTrue) || LooksNested(c.ifFalse),

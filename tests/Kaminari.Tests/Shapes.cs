@@ -11,7 +11,10 @@ namespace Kaminari.Tests;
 /// <param name="Ordered">Whether the rows come in an order the query says.</param>
 public sealed record Shape(string Name, Func<IQueryable<Order>, IQueryable<Customer>, object?> Query, bool Ordered = false);
 
-public static class Shapes
+/// <summary>A query over the baskets, rows with lists: as a <see cref="Shape"/>.</summary>
+public sealed record ListShape(string Name, Func<IQueryable<Basket>, IQueryable> Query, bool Ordered = true);
+
+public static partial class Shapes
 {
     private static readonly int[] SomeCustomers = [3, 7, 11, 19, 42];
     private static readonly string[] SomeRegions = ["north", "west"];
