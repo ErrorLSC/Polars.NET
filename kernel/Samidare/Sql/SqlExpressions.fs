@@ -1433,18 +1433,24 @@ module internal SqlExpressions =
 
     /// `x[low:high]`, `list_slice(x, low, high)`: the items numbered low to high, both in, numbered from 1. A bound left
     /// out is the list's end on its side; a low bound below 1 is 1 (numbers below 1 name no item), a high bound past
-    /// the list is its last item; no item between them: the empty list. NULL for a NULL list or bound.
+    /// the list is its last item; no item between them: the empty list. NULL for a NULL list or bound. A bound written
+    /// as a number below 0 is refused: some engines count it from the list's end, and the items would silently be others.
     and private slice (binder: SqlBinder) (span: SqlSpan) (list: SqlValue) (low: (SqlSpan * SqlValue) option) (high: (SqlSpan * SqlValue) option) : SqlValue =
         match SqlTypes.classify list.Type with
         | SqlTypeClass.List _ ->
             let one = lit (LiteralValue.Int64 1L)
+            let bound (boundSpan: SqlSpan, v: SqlValue) : ScalarExpr =
+                match whole binder boundSpan "A slice's bound" v with
+                | ScalarExpr.Literal(LiteralValue.Int64 n) when n < 0L ->
+                    fail binder boundSpan $"A slice's bound counts the items from 1, and {n} names none: it does not count from the list's end" (Some "The last n items of a list a are a[len(a) - n + 1:].")
+                | e -> e
             let start =
-                match low |> Option.map (fun (lowSpan, v) -> whole binder lowSpan "A slice's bound" v) with
+                match low |> Option.map bound with
                 | None -> one
                 | Some(ScalarExpr.Literal(LiteralValue.Int64 n)) -> lit (LiteralValue.Int64(max n 1L))
                 | Some e -> ScalarExpr.Conditional(ScalarExpr.Binary(BinaryOp.Lt, e, one), one, e)
             let length =
-                match high |> Option.map (fun (highSpan, v) -> whole binder highSpan "A slice's bound" v), start with
+                match high |> Option.map bound, start with
                 | None, _ -> ScalarExpr.Conditional(ScalarExpr.Unary(UnaryOp.IsNull, start), lit (LiteralValue.Null LogicalTypes.Int64), lit (LiteralValue.Int64 Int64.MaxValue))
                 | Some(ScalarExpr.Literal(LiteralValue.Int64 last)), ScalarExpr.Literal(LiteralValue.Int64 first) -> lit (LiteralValue.Int64(max 0L (last - first + 1L)))
                 | Some last, _ -> ScalarExpr.Binary(BinaryOp.Add, ScalarExpr.Binary(BinaryOp.Subtract, last, start), one)
