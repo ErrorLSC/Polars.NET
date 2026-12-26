@@ -226,9 +226,10 @@ internal sealed unsafe partial class AggregateTable
         /// <summary>
         /// Where each value goes for them to lie group after group (the groups in <paramref name="order"/>, or, without one, as they are
         /// numbered: <paramref name="count"/> of them), each group's in the order of their rows: the values to take, one after another.
-        /// The groups and places are put so; null: the values lie so already.
+        /// The groups and places are put so, unless nobody looks at them again (<paramref name="last"/>: the lists are made of the
+        /// values next, the groups as they are numbered); null: the values lie so already.
         /// </summary>
-        private NativeArray<int>? Arrange(ReadOnlySpan<int> order, int count)
+        private NativeArray<int>? Arrange(ReadOnlySpan<int> order, int count, bool last = false)
         {
             int length = _length;
             ReadOnlySpan<Int128> places = _places.AsSpan(0, length);
@@ -240,35 +241,40 @@ internal sealed unsafe partial class AggregateTable
                 Span<int> next = starts.AsSpan(0, count + 1), now = renumbered.AsSpan(0, count);
                 next.Clear(); // counted up
                 for (int g = 0; g < count; g++) now[order.IsEmpty ? g : order[g]] = g;
-                if (!keyed)
+                // (Values that came in the order of their places lie so in every group.)
+                bool moved = false, asTheyCame = true;
+                for (int v = 1; v < length && asTheyCame; v++) asTheyCame = places[v - 1] < places[v];
+                if (asTheyCame || !ByNumbers(places, now, rows))
                 {
-                    for (int v = 0; v < length; v++) rows[v] = v;
-                    next[0] = length;
-                }
-                else
-                {
-                    ReadOnlySpan<int> groupOf = _groupOf.AsSpan(0, length);
-                    foreach (int group in groupOf) next[now[group] + 1]++;
-                    for (int g = 0; g < count; g++) next[g + 1] += next[g];
-                    for (int v = 0; v < length; v++) rows[next[now[groupOf[v]]]++] = v;
-                }
-                // Each group's values by their places, where they did not come so: `next` has the end of each group now.
-                using NativeArray<Int128> keys = new(1);
-                bool moved = false;
-                for (int g = 0, start = 0; g < count; start = next[g++])
-                {
-                    Span<int> own = rows[start..next[g]];
-                    bool ascending = true;
-                    for (int v = 1; v < own.Length && ascending; v++) ascending = places[own[v - 1]] < places[own[v]];
-                    if (ascending) continue;
-                    keys.Grow(own.Length, 0);
-                    Span<Int128> by = keys.AsSpan(0, own.Length);
-                    for (int v = 0; v < own.Length; v++) by[v] = places[own[v]];
-                    by.Sort(own);
+                    if (!keyed)
+                    {
+                        for (int v = 0; v < length; v++) rows[v] = v;
+                        next[0] = length;
+                    }
+                    else
+                    {
+                        ReadOnlySpan<int> groupOf = _groupOf.AsSpan(0, length);
+                        foreach (int group in groupOf) next[now[group] + 1]++;
+                        for (int g = 0; g < count; g++) next[g + 1] += next[g];
+                        for (int v = 0; v < length; v++) rows[next[now[groupOf[v]]]++] = v;
+                    }
+                    // Each group's values by their places, where they did not come so: `next` has the end of each group now.
+                    using NativeArray<Int128> keys = new(1);
+                    for (int g = 0, start = 0; !asTheyCame && g < count; start = next[g++])
+                    {
+                        Span<int> own = rows[start..next[g]];
+                        bool ascending = true;
+                        for (int v = 1; v < own.Length && ascending; v++) ascending = places[own[v - 1]] < places[own[v]];
+                        if (ascending) continue;
+                        keys.Grow(own.Length, 0);
+                        Span<Int128> by = keys.AsSpan(0, own.Length);
+                        for (int v = 0; v < own.Length; v++) by[v] = places[own[v]];
+                        by.Sort(own);
+                    }
                 }
                 for (int v = 0; v < length && !moved; v++) moved = rows[v] != v;
                 // The groups under their new numbers, and the places, as the values will lie.
-                if (keyed && (moved || !order.IsEmpty))
+                if (keyed && !last && (moved || !order.IsEmpty))
                 {
                     NativeArray<int> groups = new(Math.Max(1, length));
                     for (int v = 0; v < length; v++) groups.At(v) = now[_groupOf.At(rows[v])];
@@ -280,7 +286,7 @@ internal sealed unsafe partial class AggregateTable
                     taken.Dispose();
                     return null;
                 }
-                _places.Reorder(rows);
+                if (!last) _places.Reorder(rows);
                 return taken;
             }
             catch
@@ -288,6 +294,33 @@ internal sealed unsafe partial class AggregateTable
                 taken.Dispose();
                 throw;
             }
+        }
+
+        /// <summary>
+        /// The values in the order of their groups (as <paramref name="now"/> numbers them) and, in a group, of their places, where a
+        /// group's number and a place together are one number of 64 bits (both halves of a place take few bits of theirs, but for
+        /// places no one has): sorted as numbers are, on this thread. False: they are no such number, and nothing is written.
+        /// </summary>
+        private bool ByNumbers(ReadOnlySpan<Int128> places, ReadOnlySpan<int> now, Span<int> rows)
+        {
+            int length = rows.Length;
+            ulong upper = 0, lower = 0;
+            foreach (Int128 place in places) (upper, lower) = (upper | (ulong)((UInt128)place >> 64), lower | (ulong)place);
+            int low = 64 - BitOperations.LeadingZeroCount(lower), high = 64 - BitOperations.LeadingZeroCount(upper);
+            int ofGroup = keyed ? 32 - BitOperations.LeadingZeroCount((uint)Math.Max(0, now.Length - 1)) : 0, bits = low + high + ofGroup;
+            if (bits > 64) return false;
+            using NativeArray<ulong> numbers = new(Math.Max(1, length)); // every one is written
+            Span<ulong> keys = numbers.AsSpan(0, length);
+            ReadOnlySpan<int> groupOf = keyed ? _groupOf.AsSpan(0, length) : default;
+            for (int v = 0; v < length; v++)
+            {
+                UInt128 place = (UInt128)places[v];
+                // (A shift by all 64 bits is none: such a half leaves no room for the other, which is 0 then.)
+                ulong number = (ulong)place | (low == 64 ? 0 : (ulong)(place >> 64) << low);
+                keys[v] = keyed && ofGroup > 0 ? number | (ulong)now[groupOf[v]] << (low + high) : number;
+            }
+            RowSort.Order(keys, bits, rows, 1);
+            return true;
         }
 
         public override void Seal(ReadOnlySpan<int> order)
@@ -312,7 +345,7 @@ internal sealed unsafe partial class AggregateTable
             }
             _picked = true;
             RecordBatch? values = Whole();
-            using NativeArray<int>? taken = Arrange([], count);
+            using NativeArray<int>? taken = Arrange([], count, last: true);
             _sealed = true;
             using NativeArray<int> ends = new(count + 1);
             Span<int> offsets = ends.AsSpan(0, count + 1);
