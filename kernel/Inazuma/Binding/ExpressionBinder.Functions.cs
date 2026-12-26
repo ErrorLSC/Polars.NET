@@ -30,38 +30,24 @@ internal sealed partial class ExpressionBinder
                 int dates = Bind(c.expr, node);
                 if (dates == None) return None;
                 // A strict cast fails on the rows of its branch; another one gives null.
-                ActiveRows? active = c.isStrict ? Active(node) : null;
-                int target = Add(to, e, c.isStrict ? _guard : Under(dates));
-                Steps.Add(new MidnightStep(target, dates, to.Unit, active, _registers[target].Shown));
-                return target;
+                return Failing(e, to, [dates], c.isStrict, true, 0, node, (target, active, shown) => new MidnightStep(target, dates, to.Unit, active, shown));
             }
             case ScalarExpr.Cast { targetType: LogicalType.Arrow { arrowType: TimestampType to } } c when TypeOf(c.expr) is TimestampType from && from.Unit != to.Unit && TemporalBlocks.HasYears(from) && TemporalBlocks.HasYears(to):
             {
                 int times = Bind(c.expr, node);
                 if (times == None) return None;
                 // Only a finer unit may have no count for a time.
-                bool fails = c.isStrict && to.Unit > from.Unit;
-                int target = Add(to, e, fails ? _guard : Under(times));
-                Steps.Add(new TimeUnitStep(target, times, from.Unit, to.Unit, fails ? Active(node) : c.isStrict ? ActiveRows.All : null, _registers[target].Shown));
-                return target;
+                return Failing(e, to, [times], c.isStrict, to.Unit > from.Unit, 0, node, (target, active, shown) => new TimeUnitStep(target, times, from.Unit, to.Unit, active, shown));
             }
             // A date is stored as its days, a time as its count: the same values under another type.
             case ScalarExpr.Cast { targetType: LogicalType.Arrow { arrowType: var to } } c when TypeOf(c.expr) is { } from
                 && (from, to) is (Date32Type, Int32Type) or (Int32Type, Date32Type) or (TimestampType, Int64Type) or (Int64Type, TimestampType):
-            {
-                int input = Bind(c.expr, node);
-                if (input == None) return None;
-                int target = Add(to, e, Under(input));
-                Steps.Add(new SameStorageStep(target, input));
-                return target;
-            }
+                return Mapped(e, c.expr, to, node, static (target, input) => new SameStorageStep(target, input));
             case ScalarExpr.Function { func.IsDtOffsetMonths: true, args: [var date, var months] } when TypeOf(date) is Date32Type && TypeOf(months) is Int32Type && TypeOf(e) is Date32Type:
             {
                 int dates = Bind(date, node), by = Bind(months, node);
                 if (dates == None || by == None) return None;
-                int target = Add(Date32Type.Default, e, Under(dates, by));
-                Steps.Add(new OffsetMonthsStep(target, dates, by));
-                return target;
+                return Made(e, Date32Type.Default, [dates, by], target => new OffsetMonthsStep(target, dates, by));
             }
             // The whole number at or below a quotient of integers: the quotient towards zero, one less where something is left over and the signs differ.
             case ScalarExpr.Binary { op.IsFloorDivide: true } divided when TypeOf(divided.left) is IntegerType whole && TypeOf(divided.right) is { } by && ValueTypes.Same(whole, by):
@@ -78,7 +64,7 @@ internal sealed partial class ExpressionBinder
                 return Bind(ScalarExpr.NewConditional(below, ScalarExpr.NewBinary(BinaryOp.Subtract, quotient, one), quotient), node);
             }
             case ScalarExpr.Function { func.IsSlice: true, args: [var text, ScalarExpr.Literal start, ScalarExpr.Literal count] } // without a count (null) to the end
-                when TypeOf(text) is StringType or StringViewType && Whole(start) is { } from and >= 0 && (count.value is LiteralValue.Null ? long.MaxValue : Whole(count)) is { } length and >= 0:
+                when IsText(text) && Whole(start) is { } from and >= 0 && (count.value is LiteralValue.Null ? long.MaxValue : Whole(count)) is { } length and >= 0:
                 return Mapped(e, text, TypeOf(text)!, node, (target, input) => new SubstringStep(target, input, from, length));
             case ScalarExpr.Cast { targetType: LogicalType.Arrow { arrowType: (IntegerType or FloatType or DoubleType) and var number } } c when TypeOf(c.expr) is BooleanType:
                 return Mapped(e, c.expr, number, node, (target, input) => new BooleanCastStep(target, input, number));
@@ -92,7 +78,7 @@ internal sealed partial class ExpressionBinder
                 return Read(e, Trimmed(text), read, strict: false, node);
             case ScalarExpr.Function { func.IsCheckedCast: true, args: [var text, var guard], returnType: LogicalType.Arrow { arrowType: var read } } when IsTrue(guard) && IsText(text) && TextBlocks.Reads(read):
                 return Read(e, text, read, strict: true, node);
-            case ScalarExpr.Function { func: { IsToUpper: true } or { IsToLower: true } } f when f.args is [var text] && TypeOf(text) is StringType or StringViewType:
+            case ScalarExpr.Function { func: { IsToUpper: true } or { IsToLower: true } } f when f.args is [var text] && IsText(text):
                 return Mapped(e, text, TypeOf(text)!, node, (target, input) => new CaseStep(target, input, f.func.IsToLower));
             case ScalarExpr.Function { func: { IsStrip: true } or { IsStripStart: true } or { IsStripEnd: true }, args: [var text, ScalarExpr.Literal { value: (LiteralValue.String or LiteralValue.Null) and var set }] } f when IsText(text):
                 return Mapped(e, text, TypeOf(text)!, node, (target, input) => new StripStep(target, input, (set as LiteralValue.String)?.Item, !f.func.IsStripEnd, !f.func.IsStripStart));
@@ -136,9 +122,7 @@ internal sealed partial class ExpressionBinder
             {
                 int x = Bind(first, node), y = Bind(second, node);
                 if (x == None || y == None) return None;
-                int target = Add(floating, e, Under(x, y));
-                Steps.Add(new MathStep2(target, x, y, floating, function));
-                return target;
+                return Made(e, floating, [x, y], target => new MathStep2(target, x, y, floating, function));
             }
             // Where a guard is not true there is null, and no failure.
             case ScalarExpr.Function { func: var f, args: [var value, var guard], returnType: var type } when (f.IsCheckedRescale || f.IsCheckedNarrow || f.IsCheckedCast) && !IsTrue(guard):
@@ -195,18 +179,11 @@ internal sealed partial class ExpressionBinder
         {
             int times = Bind(time, node);
             if (times == None) return None;
-            bool fails = strict && type.Unit is TimeUnit.Second or TimeUnit.Millisecond;
-            int target = Add(Date32Type.Default, e, fails ? _guard : Under(times));
-            Steps.Add(new DateStep(target, times, type, fails ? Active(node) : strict ? ActiveRows.All : null, _registers[target].Shown));
-            return target;
+            return Failing(e, Date32Type.Default, [times], strict, type.Unit is TimeUnit.Second or TimeUnit.Millisecond, 0, node, (target, active, shown) => new DateStep(target, times, type, active, shown));
         }
 
         static ScalarExpr Trimmed(ScalarExpr text) =>
             ScalarExpr.NewFunction(ScalarFunction.Strip, Microsoft.FSharp.Collections.ListModule.OfArray([text, ScalarExpr.NewLiteral(LiteralValue.NewNull(LogicalTypes.String))]), LogicalTypes.String);
-
-        bool IsText(ScalarExpr text) => TypeOf(text) is StringType or StringViewType;
-
-        static bool IsTrue(ScalarExpr guard) => guard is ScalarExpr.Literal { value: LiteralValue.Bool { Item: true } };
 
         int Guarded(ScalarExpr guard, LogicalType type, Func<ScalarExpr, ScalarExpr> under)
         {
@@ -220,11 +197,14 @@ internal sealed partial class ExpressionBinder
     {
         int input = Bind(text, node);
         if (input == None) return None;
-        ActiveRows? active = strict ? Active(node) : null;
-        int target = Add(type, e, strict ? _guard : Under(input), type is Decimal128Type decimals ? decimals.Precision : 0);
-        Steps.Add(new TextCastStep(target, input, type, active, _registers[target].Shown));
-        return target;
+        return Failing(e, type, [input], strict, true, OwnDigits(type), node, (target, active, shown) => new TextCastStep(target, input, type, active, shown));
     }
+
+    /// <summary>Whether an expression over registers gives strings.</summary>
+    private bool IsText(ScalarExpr text) => TypeOf(text) is StringType or StringViewType;
+
+    /// <summary>Whether a guard is the literal true: every row is taken.</summary>
+    private static bool IsTrue(ScalarExpr guard) => guard is ScalarExpr.Literal { value: LiteralValue.Bool { Item: true } };
 
     private static ScalarExpr Text(string value) => ScalarExpr.NewLiteral(LiteralValue.NewString(value));
 
@@ -257,9 +237,7 @@ internal sealed partial class ExpressionBinder
         if (known.Length > 0 || joined.Count == 0) joined.Add(Text(known));
         int[] inputs = [.. joined.Select(p => Bind(p, node))];
         if (inputs.Contains(None)) return None;
-        int target = Add(StringViewType.Default, e, Under(inputs));
-        Steps.Add(new ConcatStep(target, inputs));
-        return target;
+        return Made(e, StringViewType.Default, inputs, target => new ConcatStep(target, inputs));
     }
 
     /// <summary>The places a number is rounded to: none said are 0; null where they are no literal, or below 0.</summary>
@@ -285,11 +263,8 @@ internal sealed partial class ExpressionBinder
                 if (input == None || digits >= decimals.Scale) return input;
                 // Rounded up, 9.99 is 10.0.
                 int most = _registers[input].Digits + (mode == MidpointRounding.ToZero ? 0 : 1);
-                bool fails = most > DecimalMath.MaxDigits;
-                ActiveRows active = fails ? Active(node) : ActiveRows.All;
-                int target = Add(type, e, fails ? _guard : Under(input), most);
-                Steps.Add(new DecimalRoundStep(target, new(input, decimals.Scale), decimals.Scale - (int)digits, mode, active, _registers[target].Shown));
-                return target;
+                return Failing(e, type, [input], true, most > DecimalMath.MaxDigits, most, node,
+                    (target, active, shown) => new DecimalRoundStep(target, new(input, decimals.Scale), decimals.Scale - (int)digits, mode, active!, shown));
             }
             default:
                 return null;
@@ -300,8 +275,14 @@ internal sealed partial class ExpressionBinder
     {
         int input = Bind(operand, node);
         if (input == None) return None;
-        int target = Add(type, e, Under(input));
-        Steps.Add(step(target, input));
+        return Made(e, type, [input], target => step(target, input));
+    }
+
+    /// <summary>A new register of <paramref name="type"/> for <paramref name="e"/>, made of <paramref name="inputs"/> by the step that <paramref name="step"/> gives for it.</summary>
+    private int Made(ScalarExpr e, IArrowType type, ReadOnlySpan<int> inputs, Func<int, Step> step, int digits = 0)
+    {
+        int target = Add(type, e, Under(inputs), digits);
+        Steps.Add(step(target));
         return target;
     }
 

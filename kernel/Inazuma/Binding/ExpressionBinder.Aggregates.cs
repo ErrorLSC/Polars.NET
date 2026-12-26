@@ -29,7 +29,7 @@ internal sealed partial class ExpressionBinder
     {
         List<RowStep> program = [];
         // (A first or a last value is chosen by one order alone, with no value kept: other steps are a list's.)
-        bool picks = e.kind.IsFirst || e.kind.IsLast || e.kind.IsFirstNonNull || e.kind.IsLastNonNull;
+        bool picks = PlanBinder.IsPick(e.kind);
         foreach (WrittenStep step in steps)
         {
             if (!e.kind.IsList && !(picks && steps.Length == 1 && step.Kind == RowStepKind.Sort)) return Refused();
@@ -66,7 +66,7 @@ internal sealed partial class ExpressionBinder
             if (keep == None) return null;
             // (A list, a first or a last value and a count of distinct values take the rows by the condition itself: a null among the
             // values of those rows is one of them. Another aggregate reads the value made null where the condition does not hold.)
-            bool takes = e.kind.IsList || e.kind.IsFirst || e.kind.IsLast || e.kind.IsFirstNonNull || e.kind.IsLastNonNull || e.kind.IsCount && e.isDistinct;
+            bool takes = e.kind.IsList || picks || e.kind.IsCount && e.isDistinct;
             if (!takes || TypeOf(keep) is not (BooleanType or NullType)) return Refused();
         }
         int input = None;
@@ -76,7 +76,7 @@ internal sealed partial class ExpressionBinder
             if (input == None) return null;
         }
         // The least and the greatest value are those of the distinct ones.
-        bool distinct = e.isDistinct && !(e.kind.IsMin || e.kind.IsMax || e.kind.IsMinNanLargest || e.kind.IsMaxNanLargest);
+        bool distinct = e.isDistinct && !PlanBinder.IsExtreme(e.kind);
         ScalarExpr over = ScalarExpr.NewAggregation(e.kind, input == None ? FSharpOption<ScalarExpr>.None : FSharpOption<ScalarExpr>.Some(Name(input)), distinct);
         IArrowType from = input == None ? NullType.Default : TypeOf(input);
         // A group's list is of the values as the blocks hold them (strings as views), whatever the plan says its items are.
@@ -141,8 +141,8 @@ internal sealed partial class ExpressionBinder
         if (kind is AggKind.Quantile { prob: var fraction, interpolation: var method })
             return fraction is >= 0 and <= 1 && (method.IsLinear ? type is DoubleType : method.IsEquiprobable && (isNumber || type is Decimal128Type));
         if (kind.IsSum || kind.IsSumOrNull) return isNumber || type is BooleanType or Decimal128Type or DurationType;
-        if (kind.IsFirst || kind.IsLast || kind.IsFirstNonNull || kind.IsLastNonNull) return StorageTypes.TryOf(type) is not null;
-        return (kind.IsMin || kind.IsMax || kind.IsMinNanLargest || kind.IsMaxNanLargest) && StorageTypes.TryOf(type) is not (null or StorageType.Null);
+        if (PlanBinder.IsPick(kind)) return StorageTypes.TryOf(type) is not null;
+        return PlanBinder.IsExtreme(kind) && StorageTypes.TryOf(type) is not (null or StorageType.Null);
     }
 
     /// <summary>A register for what an aggregate of the stage before gives.</summary>

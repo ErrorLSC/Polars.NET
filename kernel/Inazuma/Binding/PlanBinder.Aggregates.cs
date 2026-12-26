@@ -307,7 +307,10 @@ internal sealed partial class PlanBinder
         || e is ScalarExpr.Function { func.IsImplode: true, args: { Length: 1 } or [_, ScalarExpr.Literal { value: LiteralValue.Bool }] } listed && ListOf(listed.args.Head) is not null
         || !ReadsRowsItsOwnWay(e) && ScalarExprOps.children(e).Any(HasAggregate);
 
-    private static bool IsExtreme(AggKind kind) => kind.IsMin || kind.IsMax || kind.IsMinNanLargest || kind.IsMaxNanLargest;
+    internal static bool IsExtreme(AggKind kind) => kind.IsMin || kind.IsMax || kind.IsMinNanLargest || kind.IsMaxNanLargest;
+
+    /// <summary>Whether an aggregate gives the value of one row of a group: the first or the last, or of those with a value.</summary>
+    internal static bool IsPick(AggKind kind) => kind.IsFirst || kind.IsLast || kind.IsFirstNonNull || kind.IsLastNonNull;
 
     /// <summary>
     /// The rows of a group a list is of (SEMANTICS.md, "A group's list over steps"): the value of each, the condition whose rows

@@ -46,6 +46,9 @@ internal sealed partial class ExpressionBinder
     /// <summary>The digits an integer type's values may have, or 0 for another type.</summary>
     private static int IntegerDigits(IArrowType type) => type is IntegerType integer ? ArrowWidening.Digits(integer) : 0;
 
+    /// <summary>The digits of a decimal type, which its values may all have, or 0 for another type.</summary>
+    private static int OwnDigits(IArrowType type) => type is Decimal128Type decimals ? decimals.Precision : 0;
+
     /// <summary>The types decimal arithmetic takes: integers, and decimals with places (a negative scale has no kernel).</summary>
     private static bool IsExact(IArrowType? type) => type is Decimal128Type { Scale: >= 0 } or IntegerType;
 
@@ -73,16 +76,16 @@ internal sealed partial class ExpressionBinder
                 if (target is Decimal128Type t) return ToDecimal(e, c.expr, c.isStrict, false, t, node);
                 // Integers to integers wrap, or are known to fit: only a strict cast looks at them.
                 return source is Decimal128Type || c.isStrict && !FilterShapes.castKeepsValues(source, target) ? ToInteger(e, c, source, target, node) : null;
-            case ScalarExpr.Function { func.IsCheckedRescale: true, args: [var value, ScalarExpr.Literal { value: LiteralValue.Bool { Item: true } }], returnType: LogicalType.Arrow { arrowType: Decimal128Type { Scale: >= 0 } rescaled } } when IsExact(TypeOf(value)):
+            case ScalarExpr.Function { func.IsCheckedRescale: true, args: [var value, var guard], returnType: LogicalType.Arrow { arrowType: Decimal128Type { Scale: >= 0 } rescaled } } when IsTrue(guard) && IsExact(TypeOf(value)):
                 return ToDecimal(e, value, true, true, rescaled, node);
             // A checked conversion that every row takes is a strict cast; its guard is for a branch otherwise.
-            case ScalarExpr.Function { func.IsCheckedNarrow: true, args: [var value, ScalarExpr.Literal { value: LiteralValue.Bool { Item: true } }], returnType: LogicalType.Arrow { arrowType: IntegerType } narrow }:
+            case ScalarExpr.Function { func.IsCheckedNarrow: true, args: [var value, var guard], returnType: LogicalType.Arrow { arrowType: IntegerType } narrow } when IsTrue(guard):
             {
                 if (TypeOf(value) is not { } source || !IsExact(source)) return null;
                 ScalarExpr cast = ScalarExpr.NewCast(value, narrow, true);
                 return FilterShapes.castKeepsValues(source, narrow.arrowType) ? Bind(cast, node) : ToInteger(e, (ScalarExpr.Cast)cast, source, narrow.arrowType, node, ofNet: true);
             }
-            case ScalarExpr.Function { func: ScalarFunction.AssertCount { check: var check }, args: [var count, var value, ScalarExpr.Literal { value: LiteralValue.Bool { Item: true } }] } when TypeOf(count) is IntegerType counts:
+            case ScalarExpr.Function { func: ScalarFunction.AssertCount { check: var check }, args: [var count, var value, var guard] } when IsTrue(guard) && TypeOf(count) is IntegerType counts:
             {
                 int counted = Bind(counts is Int64Type ? count : ScalarExpr.NewCast(count, LogicalTypes.Int64, false), node), values = Bind(value, node);
                 if (counted == None || values == None) return None;
@@ -111,11 +114,8 @@ internal sealed partial class ExpressionBinder
             DecimalOp.Divide => l.Digits + type.Scale + r.Scale - l.Scale, // at most the dividend: the divisor is 1 or more
             _ => Math.Max(l.Digits + type.Scale - l.Scale, r.Digits + type.Scale - r.Scale) + 1,
         };
-        bool fails = digits > DecimalMath.MaxDigits;
-        ActiveRows active = fails ? Active(node) : ActiveRows.All;
-        int target = Add(type, e, fails ? _guard : Under(l.Register, r.Register), digits);
-        Steps.Add(new DecimalStep(target, op, l.Bound, r.Bound, type.Scale, active, _registers[target].Shown));
-        return target;
+        return Failing(e, type, [l.Register, r.Register], true, digits > DecimalMath.MaxDigits, digits, node,
+            (target, active, shown) => new DecimalStep(target, op, l.Bound, r.Bound, type.Scale, active!, shown));
     }
 
     /// <summary>
@@ -158,7 +158,7 @@ internal sealed partial class ExpressionBinder
         int moved = type.Scale - source.Scale, digits = source.Digits + moved + (moved < 0 ? 1 : 0);
         bool mayFail = digits > type.Precision;
         if (moved == 0 && !mayFail) return Convert(source, PlainConversion.Same, type, e);
-        return Cast(strict, mayFail, source, type, e, digits, node, (target, active) => new DecimalCastStep(target, source.Bound, type, awayFromZero, active, _registers[target].Shown));
+        return Failing(e, type, [source.Register], strict, mayFail, digits, node, (target, active, shown) => new DecimalCastStep(target, source.Bound, type, awayFromZero, active, shown));
     }
 
     private int ToInteger(ScalarExpr e, ScalarExpr.Cast cast, IArrowType from, IArrowType type, string node, bool ofNet = false)
@@ -177,25 +177,29 @@ internal sealed partial class ExpressionBinder
         }
         // Whether fewer digits than the type's own are left: every number of those fits.
         bool mayFail = source.Digits - source.Scale >= IntegerDigits(type) || type is UInt8Type or UInt16Type or UInt32Type or UInt64Type;
-        return Cast(cast.isStrict, mayFail, source, type, e, 0, node,
-            (target, active) => new IntegerCastStep(target, source.Bound, from, type, active, ofNet ? null : _registers[target].Shown));
+        return Failing(e, type, [source.Register], cast.isStrict, mayFail, 0, node,
+            (target, active, shown) => new IntegerCastStep(target, source.Bound, from, type, active, ofNet ? null : shown));
     }
 
-    private int Cast(bool strict, bool mayFail, Operand source, IArrowType type, ScalarExpr e, int digits, string node, Func<int, ActiveRows?, Step> step)
+    /// <summary>
+    /// A new register for what a step that may fail the query makes of <paramref name="inputs"/>. Where it is
+    /// <paramref name="strict"/> and a value <paramref name="mayFail"/>, it fails on the rows of the branch being bound alone,
+    /// and holds no value outside of them; strict otherwise, it looks at every row and fails on none; not strict, it has no
+    /// rows to fail on (null) and gives null for such a value.
+    /// </summary>
+    private int Failing(ScalarExpr e, IArrowType type, ReadOnlySpan<int> inputs, bool strict, bool mayFail, int digits, string node, Func<int, ActiveRows?, ScalarExpr, Step> step)
     {
         bool fails = strict && mayFail;
         ActiveRows? active = !strict ? null : fails ? Active(node) : ActiveRows.All;
-        int target = Add(type, e, fails ? _guard : Under(source.Register), digits);
-        Steps.Add(step(target, active));
+        int target = Add(type, e, fails ? _guard : Under(inputs), digits);
+        Steps.Add(step(target, active, _registers[target].Shown));
         return target;
     }
 
     private int Convert(Operand source, PlainConversion conversion, IArrowType type, ScalarExpr e)
     {
         if (conversion == PlainConversion.Same && TypeOf(source.Register) is Decimal128Type own && own.Precision == ((Decimal128Type)type).Precision) return source.Register;
-        int target = Add(type, e, Under(source.Register), source.Digits);
-        Steps.Add(new PlainConversionStep(target, source.Bound, conversion));
-        return target;
+        return Made(e, type, [source.Register], target => new PlainConversionStep(target, source.Bound, conversion), source.Digits);
     }
 
     /// <summary>The rows of the branch being bound, its tests computed into registers.</summary>
@@ -223,6 +227,19 @@ internal sealed partial class ExpressionBinder
             if (_registers[r].Under is { } under && (inner is null || inner.Covers(under))) inner = under;
         }
         return inner;
+    }
+
+    /// <summary>
+    /// The rows outside of which a conditional of <paramref name="test"/> holds no value to be read: what a branch computed
+    /// for its own rows alone is not read on the others.
+    /// </summary>
+    private Guard? UnderBranches(PredicateProgram test, params ReadOnlySpan<int> branches)
+    {
+        foreach (int branch in branches)
+        {
+            if (_registers[branch].Under?.Covers(_guard) == false) return _guard;
+        }
+        return Under([.. test.Inputs, .. branches]);
     }
 
     /// <summary>
@@ -265,17 +282,15 @@ internal sealed partial class ExpressionBinder
         {
             if (operand.Scale == scale) return operand.Register;
             if (operand.Digits + scale - operand.Scale <= DecimalMath.MaxDigits) return Aligned(operand.Register, type, node);
-            int target = Add(type, e, Under(operand.Register), DecimalMath.MaxDigits);
-            Steps.Add(new DecimalCompareStep(target, operand.Bound, scale));
-            return target;
+            return Made(e, type, [operand.Register], target => new DecimalCompareStep(target, operand.Bound, scale), DecimalMath.MaxDigits);
         }
     }
 
     private static bool IsComparison(BinaryOp op) => op.IsEq || op.IsNotEq || op.IsLt || op.IsLtEq || op.IsGt || op.IsGtEq || op.IsEqMissing || op.IsNotEqMissing;
 
-    private int ConstantOf(Constant constant, ScalarExpr shown, string node)
+    private int ConstantOf(Constant constant, ScalarExpr shown)
     {
-        if (constant.Value is not { } value) return Literal(LiteralValue.NewNull(LogicalType.NewArrow(constant.Type)), shown, node);
+        if (constant.Value is not { } value) return Literal(LiteralValue.NewNull(LogicalType.NewArrow(constant.Type)), shown);
         return Literal(constant.Type, ValueTypes.Visit<Writer, byte[]>(constant.Type, new(StoredScalar.Integer(value), constant.Type)), shown);
     }
 

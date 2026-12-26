@@ -583,10 +583,8 @@ internal sealed partial class PlanBinder
         int lists = input.Scope.Find(name);
         IArrowType? item = lists == ExpressionBinder.None ? null : input.Expressions.TypeOf(lists) switch
         {
-            ListType list => list.ValueDataType,
-            LargeListType list => list.ValueDataType,
             NullType none => none,
-            _ => null,
+            var type => ExpressionBinder.ItemOf(type),
         };
         if (item is null)
         {

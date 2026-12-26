@@ -73,7 +73,7 @@ internal sealed partial class ExpressionBinder
 
         Aggregate Of(ScalarExpr.Aggregation what, int input, IArrowType type) => new(what.kind, input, input == None ? NullType.Default : TypeOf(input), input == None ? 0 : _registers[input].Digits, type, whole);
 
-        static ScalarExpr.Aggregation Len() => (ScalarExpr.Aggregation)ScalarExpr.NewAggregation(AggKind.Len, FSharpOption<ScalarExpr>.None, false);
+        static ScalarExpr.Aggregation Len() => Picking(AggKind.Len);
 
         static ScalarExpr.Aggregation Picking(AggKind kind) => (ScalarExpr.Aggregation)ScalarExpr.NewAggregation(kind, FSharpOption<ScalarExpr>.None, false);
 
