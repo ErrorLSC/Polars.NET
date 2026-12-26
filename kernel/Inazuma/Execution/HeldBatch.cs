@@ -1,0 +1,84 @@
+using Apache.Arrow;
+using Kaminari.Sazanami.Arrow.Compute;
+using Kaminari.Sazanami.Blocks;
+using Kaminari.Sazanami.Concurrency;
+using Kaminari.Sazanami.Joining;
+
+namespace Kaminari.Inazuma.Execution;
+
+/// <summary>
+/// A batch of rows that come sorted by keys (a side of a join that merges, the input of a grouping done as the rows come) while its
+/// rows are read: the last one to let go of it frees it. Read by any number of threads at once.
+/// </summary>
+internal sealed class HeldBatch
+{
+    private readonly RecordBatch _batch;
+    private readonly ByteBudget? _budget;
+    private readonly BlockScratch? _lasting;
+    private readonly ColumnBlock[]? _columns; // each whole
+    private readonly ColumnBlock[]? _copied; // the same, their long strings held by no one: who takes them copies them
+    private int _holders = 1;
+
+    /// <param name="batch">The batch, this one's from now on.</param>
+    /// <param name="keys">Where the keys lie in it.</param>
+    /// <param name="budget">Counts the bytes of its rows while it is held; null: no one does.</param>
+    /// <param name="wholeColumns">Whether <see cref="Column"/> is asked.</param>
+    public HeldBatch(RecordBatch batch, int[] keys, ByteBudget? budget, bool wholeColumns)
+    {
+        _batch = batch;
+        try
+        {
+            Blocks.Open(batch, views: true);
+            if (wholeColumns)
+            {
+                BlockScratch lasting = _lasting = new();
+                _columns = [.. Enumerable.Range(0, batch.ColumnCount).Select(c => Blocks.Block(c, 0, batch.Length, lasting))];
+                _copied = [.. _columns.Select(c => JoinRows.Unheld(c, lasting))];
+            }
+            Keys = new([.. keys.Select(batch.Column)], pins: Blocks.Pins); // after the blocks are open: opening lets go of what was held in place
+            if (budget is null) return;
+            Bytes = ArrowSizes.AboutBytes(batch);
+            (_budget = budget).Take(Bytes);
+        }
+        catch
+        {
+            Free();
+            throw;
+        }
+    }
+
+    /// <summary>The bytes of its rows, about, where they are counted.</summary>
+    public long Bytes { get; }
+
+    public ArrowBlocks Blocks { get; } = new();
+
+    /// <summary>Compared by several threads at once (<see cref="MergeKeys.Compare"/>, <see cref="MergeKeys.Ties"/>, the runs' ends): nothing that writes to them.</summary>
+    public MergeKeys Keys { get; }
+
+    public int Rows => _batch.Length;
+
+    /// <summary>All rows of a column; <paramref name="share"/>: what is made of them may hold the batch rather than copy long strings.</summary>
+    public ColumnBlock Column(int column, bool share) => share ? _columns![column] : _copied![column];
+
+    public void Hold() => Interlocked.Increment(ref _holders);
+
+    public void Release()
+    {
+        if (Interlocked.Decrement(ref _holders) == 0) Free();
+    }
+
+    /// <summary>Lets go of one that is held, if any, and forgets it.</summary>
+    public static void Release(ref HeldBatch? held)
+    {
+        held?.Release();
+        held = null;
+    }
+
+    private void Free()
+    {
+        _budget?.Give(Bytes);
+        _lasting?.Dispose();
+        Blocks.Dispose();
+        _batch.Dispose();
+    }
+}

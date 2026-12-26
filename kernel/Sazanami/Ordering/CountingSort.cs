@@ -17,6 +17,19 @@ namespace Kaminari.Sazanami.Ordering;
 /// </remarks>
 internal static class CountingSort
 {
+    /// <summary>The first row of a group, or of the first one behind it that has rows (the row count: none has), in group ids that never go down.</summary>
+    public static int FirstOf(ReadOnlySpan<int> groups, int group)
+    {
+        int low = 0, high = groups.Length;
+        while (low < high)
+        {
+            int middle = (int)(((uint)low + (uint)high) >> 1);
+            if (groups[middle] < group) low = middle + 1;
+            else high = middle;
+        }
+        return low;
+    }
+
     /// <summary>
     /// The rows of <paramref name="groups"/> in group order: <paramref name="permutation"/> receives row numbers
     /// (group 0's rows first, each group's in their order), <paramref name="starts"/> where each group starts (its

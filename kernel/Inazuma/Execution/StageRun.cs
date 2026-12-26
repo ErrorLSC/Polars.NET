@@ -107,7 +107,7 @@ internal sealed class StageRun : IDisposable
     {
         cancellationToken.ThrowIfCancellationRequested();
         bool more;
-        using (cancellationToken.UnsafeRegister(static stop => ((StopFlag)stop!).Set(), _stop)) more = await StepOnAsync(async, cancellationToken).ConfigureAwait(false);
+        using (_stop.On(cancellationToken)) more = await StepOnAsync(async, cancellationToken).ConfigureAwait(false);
         // Cancelled after the last look at it: this read may have all its rows, but those at work on the next ones have stopped.
         if (_stop.IsSet) throw new OperationCanceledException(cancellationToken);
         return more;
@@ -477,7 +477,7 @@ internal sealed class StageRun : IDisposable
     /// <summary>What the stage gathered, once <see cref="StepAsync"/> found its end.</summary>
     public IRowBlocks Finish(CancellationToken cancellationToken)
     {
-        using CancellationTokenRegistration stopping = cancellationToken.UnsafeRegister(static stop => ((StopFlag)stop!).Set(), _stop);
+        using CancellationTokenRegistration stopping = _stop.On(cancellationToken);
         if (_workers is null && _ordered is null)
         {
             if (!Combined(cancellationToken, [.. _lanes.Select(static l => (IPartialGathering)l.Sink)])) MergeLanes();
@@ -542,4 +542,7 @@ internal sealed class StopFlag
     public bool IsSet => _set;
 
     public void Set() => _set = true;
+
+    /// <summary>Sets it when the token is cancelled, until what is returned is disposed.</summary>
+    public CancellationTokenRegistration On(CancellationToken cancellationToken) => cancellationToken.UnsafeRegister(static stop => ((StopFlag)stop!).Set(), this);
 }

@@ -14,76 +14,14 @@ namespace Kaminari.Inazuma.Execution;
 // A batch held with its key columns, and the pairs made as rows.
 internal sealed partial class MergedRows
 {
-    /// <summary>A batch of a side while pairs of its rows are read: the last one to let go of it frees it. Read by any number of threads at once.</summary>
-    private sealed class Held
-    {
-        private readonly RecordBatch _batch;
-        private readonly ByteBudget? _budget;
-        private readonly BlockScratch _lasting = new();
-        private readonly ColumnBlock[] _columns; // each whole
-        private readonly ColumnBlock[] _copied; // the same, their long strings held by no one: who takes them copies them
-        private int _holders = 1;
-
-        /// <param name="batch">The batch, this one's from now on.</param>
-        /// <param name="keys">Where the keys lie in it.</param>
-        /// <param name="budget">Counts the bytes of its rows while it is held; null: no one does.</param>
-        public Held(RecordBatch batch, int[] keys, ByteBudget? budget)
-        {
-            _batch = batch;
-            try
-            {
-                Blocks.Open(batch, views: true);
-                _columns = [.. Enumerable.Range(0, batch.ColumnCount).Select(c => Blocks.Block(c, 0, batch.Length, _lasting))];
-                _copied = [.. _columns.Select(c => JoinRows.Unheld(c, _lasting))];
-                Keys = new([.. keys.Select(batch.Column)], pins: Blocks.Pins); // after the blocks are open: opening lets go of what was held in place
-                if (budget is null) return;
-                Bytes = ArrowSizes.AboutBytes(batch);
-                (_budget = budget).Take(Bytes);
-            }
-            catch
-            {
-                Free();
-                throw;
-            }
-        }
-
-        /// <summary>The bytes of its rows, about, where they are counted.</summary>
-        public long Bytes { get; }
-
-        public ArrowBlocks Blocks { get; } = new();
-
-        /// <summary>Compared by several threads at once (<see cref="MergeKeys.Compare"/>, <see cref="MergeKeys.Ties"/>, the runs' ends): nothing that writes to them.</summary>
-        public MergeKeys Keys { get; }
-
-        public int Rows => _batch.Length;
-
-        /// <summary>All rows of a column; <paramref name="share"/>: what is made of them may hold the batch rather than copy long strings.</summary>
-        public ColumnBlock Column(int column, bool share) => share ? _columns[column] : _copied[column];
-
-        public void Hold() => Interlocked.Increment(ref _holders);
-
-        public void Release()
-        {
-            if (Interlocked.Decrement(ref _holders) == 0) Free();
-        }
-
-        private void Free()
-        {
-            _budget?.Give(Bytes);
-            _lasting.Dispose();
-            Blocks.Dispose();
-            _batch.Dispose();
-        }
-    }
-
     /// <summary>
     /// Pairs of rows as the rows of a join: a column is the left batch's or the right one's, taken by the pairs' numbers. Left rows
     /// that come one after another, each once, are read as they lie. Read by any number of threads at once.
     /// </summary>
     private sealed unsafe class Chunk : IRowBlocks
     {
-        private readonly Held _left;
-        private readonly Held? _right; // null: no row has a match
+        private readonly HeldBatch _left;
+        private readonly HeldBatch? _right; // null: no row has a match
         private int* _lefts, _rights; // _rights null: no right column is read
         private readonly (bool Right, int Column)[] _columns;
         private readonly bool _inPlace; // the left rows are those from the first on, one each
@@ -103,7 +41,7 @@ internal sealed partial class MergedRows
         /// <param name="firstRight">The first right row of the run.</param>
         /// <param name="run">Its rows.</param>
         /// <param name="columns">Of each column the side and its place there.</param>
-        public Chunk(Held left, Held right, int firstLeft, int leftRows, int firstRight, int run, (bool Right, int Column)[] columns)
+        public Chunk(HeldBatch left, HeldBatch right, int firstLeft, int leftRows, int firstRight, int run, (bool Right, int Column)[] columns)
         {
             // (No block read is checked against the batches: these numbers are.)
             if (firstLeft < 0 || leftRows < 1 || firstLeft > left.Rows - leftRows || firstRight < 0 || run < 1 || firstRight > right.Rows - run || (long)leftRows * run > int.MaxValue)
@@ -126,7 +64,7 @@ internal sealed partial class MergedRows
         /// <param name="columns">Of each column the side and its place there.</param>
         /// <param name="unmatched">Whether a pair may be without a right row (a left join's).</param>
         /// <param name="budget">Counts that memory while the pairs are held; null: no one does.</param>
-        public Chunk(Held left, Held? right, int* lefts, int* rights, int count, int room, (bool Right, int Column)[] columns, bool unmatched, ByteBudget? budget)
+        public Chunk(HeldBatch left, HeldBatch? right, int* lefts, int* rights, int count, int room, (bool Right, int Column)[] columns, bool unmatched, ByteBudget? budget)
         {
             _bytes = (long)room * sizeof(int) * (rights == null ? 1 : 2);
             (_budget = budget)?.Take(_bytes);

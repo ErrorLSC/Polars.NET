@@ -74,7 +74,7 @@ internal sealed class GroupedRows : IStageEntry
     private readonly List<Piece> _open = []; // the item that is not cut yet: its last group may go on
     private long _openRows;
     private GroupFiller? _mine; // the reading thread's own
-    private Held? _before; // the batch read last
+    private HeldBatch? _before; // the batch read last
     private bool _alone; // the open rows end in a group too long for an item: the reading thread groups it
     private bool _ended;
     private ExceptionDispatchInfo? _failed; // what the input failed with, thrown once the items of the rows before it are taken
@@ -98,7 +98,7 @@ internal sealed class GroupedRows : IStageEntry
     /// <exception cref="InvalidDataException">The rows, whose order is checked, do not come in it.</exception>
     public async ValueTask<SharedRows?> NextAsync(bool async, CancellationToken cancellationToken)
     {
-        using CancellationTokenRegistration stopping = cancellationToken.UnsafeRegister(static stop => ((StopFlag)stop!).Set(), _stop);
+        using CancellationTokenRegistration stopping = _stop.On(cancellationToken);
         while (true)
         {
             if (_ready.TryDequeue(out SharedRows? lot)) return lot;
@@ -130,7 +130,7 @@ internal sealed class GroupedRows : IStageEntry
     // Reads a batch and cuts where the group of the last row before it ends: what is open up to there is an item.
     private async ValueTask CutAsync(bool async, CancellationToken cancellationToken)
     {
-        Held? batch = null;
+        HeldBatch? batch = null;
         int head = 0;
         try
         {
@@ -156,7 +156,7 @@ internal sealed class GroupedRows : IStageEntry
         {
             _ended = true;
             Fork();
-            Release(ref _before);
+            HeldBatch.Release(ref _before);
             return;
         }
         if (head > 0) Open(batch, 0, head);
@@ -170,11 +170,11 @@ internal sealed class GroupedRows : IStageEntry
             _alone = true;
             if (_options.Watch is { } watch) Interlocked.Increment(ref watch.Alone);
         }
-        Release(ref _before);
+        HeldBatch.Release(ref _before);
         _before = batch;
     }
 
-    private void Open(Held batch, int from, int to)
+    private void Open(HeldBatch batch, int from, int to)
     {
         batch.Hold();
         _open.Add(new(batch, from, to));
@@ -254,12 +254,12 @@ internal sealed class GroupedRows : IStageEntry
                 Close();
                 return;
             }
-            Held? batch = await ReadAsync(async, cancellationToken).ConfigureAwait(false);
+            HeldBatch? batch = await ReadAsync(async, cancellationToken).ConfigureAwait(false);
             if (batch is null)
             {
                 _ended = true;
                 _mine.Finish(_made);
-                Release(ref _before);
+                HeldBatch.Release(ref _before);
                 return;
             }
             try
@@ -281,7 +281,7 @@ internal sealed class GroupedRows : IStageEntry
                 batch.Release();
                 throw;
             }
-            Release(ref _before);
+            HeldBatch.Release(ref _before);
             _before = batch;
         }
         finally
@@ -292,7 +292,7 @@ internal sealed class GroupedRows : IStageEntry
     }
 
     // The next batch that has rows, its keys checked to come in order where the source asks for that.
-    private async ValueTask<Held?> ReadAsync(bool async, CancellationToken cancellationToken)
+    private async ValueTask<HeldBatch?> ReadAsync(bool async, CancellationToken cancellationToken)
     {
         while (await _input.ReadAsync(async, cancellationToken).ConfigureAwait(false) is { } batch)
         {
@@ -313,7 +313,7 @@ internal sealed class GroupedRows : IStageEntry
                     throw;
                 }
             }
-            Held held = new(batch, _grouped.Keys, _budget); // its own from here, also where that fails
+            HeldBatch held = new(batch, _grouped.Keys, _budget, wholeColumns: false); // its own from here, also where that fails
             if (_options.Watch is { } watch && !held.Keys.ByAddress) Interlocked.Increment(ref watch.ThroughArrays);
             return held;
         }
@@ -332,12 +332,6 @@ internal sealed class GroupedRows : IStageEntry
             + $"Give or open the table '{_grouped.Checks}' with DeclaredOrder.Ignore to have the grouping done without it.");
     }
 
-    private static void Release(ref Held? held)
-    {
-        held?.Release();
-        held = null;
-    }
-
     private static void Free(List<SharedRows>? lots)
     {
         if (lots is null) return;
@@ -352,7 +346,7 @@ internal sealed class GroupedRows : IStageEntry
         Free(_made);
         while (_ready.TryDequeue(out SharedRows? lot)) lot.Release();
         Close();
-        Release(ref _before);
+        HeldBatch.Release(ref _before);
         _mine?.Dispose();
         _mine = null;
         while (_fillers.TryTake(out GroupFiller? filler)) filler.Dispose();
@@ -361,7 +355,7 @@ internal sealed class GroupedRows : IStageEntry
     }
 
     /// <summary>Rows of a batch that are grouped together, with others or not: those from <paramref name="From"/> to before <paramref name="To"/>. Whoever has one holds its batch.</summary>
-    private readonly record struct Piece(Held Batch, int From, int To);
+    private readonly record struct Piece(HeldBatch Batch, int From, int To);
 
     /// <summary>
     /// What one thread groups rows with: the table at hand, handed on where a group ends once it holds
@@ -383,7 +377,7 @@ internal sealed class GroupedRows : IStageEntry
         /// the batch whose last row lies above the first of this one, where rows of it are in the table at hand (it tells whether row
         /// 0 goes on with its group); else null.
         /// </summary>
-        public bool Add(Held batch, Held? above, int from, int to, List<SharedRows> lots, StopFlag? stop)
+        public bool Add(HeldBatch batch, HeldBatch? above, int from, int to, List<SharedRows> lots, StopFlag? stop)
         {
             int start = from;
             while (start < to)
@@ -412,7 +406,7 @@ internal sealed class GroupedRows : IStageEntry
         /// last one added: up to where that group ends, which is returned (the rows of the batch: it may go on). The keys are looked
         /// at once, a block at a time, as they are for the rows of any group.
         /// </summary>
-        public int AddRun(Held batch, Held above)
+        public int AddRun(HeldBatch batch, HeldBatch above)
         {
             if (!_byRuns)
             {
@@ -429,7 +423,7 @@ internal sealed class GroupedRows : IStageEntry
         }
 
         // Rows of a batch into the table. With `run` only those before the first that starts a group: which that is, among them, is returned (`length` without one).
-        private int Append(Held batch, Held? above, int start, int length, bool run = false)
+        private int Append(HeldBatch batch, HeldBatch? above, int start, int length, bool run = false)
         {
             if (_table is null)
             {
@@ -528,56 +522,6 @@ internal sealed class GroupedRows : IStageEntry
             _scratch.Dispose();
             _mask.Dispose();
             _starts.Dispose();
-        }
-    }
-
-    /// <summary>A batch of the input while its rows are grouped: the last one to let go of it frees it. Read by any number of threads at once.</summary>
-    private sealed class Held
-    {
-        private readonly RecordBatch _batch;
-        private readonly ByteBudget? _budget;
-        private readonly long _bytes;
-        private int _holders = 1;
-
-        /// <param name="batch">The batch, this one's from now on.</param>
-        /// <param name="keys">Where the keys lie in it.</param>
-        /// <param name="budget">Counts the bytes of its rows while it is held; null: no one does.</param>
-        public Held(RecordBatch batch, int[] keys, ByteBudget? budget)
-        {
-            _batch = batch;
-            try
-            {
-                Blocks.Open(batch, views: true);
-                Keys = new([.. keys.Select(batch.Column)], pins: Blocks.Pins); // after the blocks are open: opening lets go of what was held in place
-                if (budget is null) return;
-                _bytes = ArrowSizes.AboutBytes(batch);
-                (_budget = budget).Take(_bytes);
-            }
-            catch
-            {
-                Free();
-                throw;
-            }
-        }
-
-        public ArrowBlocks Blocks { get; } = new();
-
-        public MergeKeys Keys { get; }
-
-        public int Rows => _batch.Length;
-
-        public void Hold() => Interlocked.Increment(ref _holders);
-
-        public void Release()
-        {
-            if (Interlocked.Decrement(ref _holders) == 0) Free();
-        }
-
-        private void Free()
-        {
-            _budget?.Give(_bytes);
-            Blocks.Dispose();
-            _batch.Dispose();
         }
     }
 

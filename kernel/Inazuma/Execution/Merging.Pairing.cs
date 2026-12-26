@@ -29,18 +29,18 @@ internal sealed partial class MergedRows
     private interface IRights : IDisposable
     {
         /// <summary>Whether rows of the key of the last row of <paramref name="last"/>, the batch given last, may follow it: a run of them at its end is then not whole yet.</summary>
-        bool GoesOn(Held last);
+        bool GoesOn(HeldBatch last);
 
         /// <summary>The next batch and its first row to read; null: none is left.</summary>
-        ValueTask<(Held Batch, int From)?> NextAsync(bool async, CancellationToken cancellationToken);
+        ValueTask<(HeldBatch Batch, int From)?> NextAsync(bool async, CancellationToken cancellationToken);
     }
 
     /// <summary>The right side as the reading thread reads it: the batches it holds for the left rows to come, then the side's stream.</summary>
     private sealed class Live(MergedRows merge) : IRights
     {
-        public bool GoesOn(Held last) => merge._window.Count > 0 || !merge._rightEnded;
+        public bool GoesOn(HeldBatch last) => merge._window.Count > 0 || !merge._rightEnded;
 
-        public async ValueTask<(Held Batch, int From)?> NextAsync(bool async, CancellationToken cancellationToken)
+        public async ValueTask<(HeldBatch Batch, int From)?> NextAsync(bool async, CancellationToken cancellationToken)
         {
             if (merge._window is [var first, ..])
             {
@@ -64,9 +64,9 @@ internal sealed partial class MergedRows
         private int _next;
 
         // The next one is held: a look at its first row tells.
-        public bool GoesOn(Held last) => _next < rights.Length && rights[_next].Batch.Keys.Ties(0, last.Keys, last.Rows - 1);
+        public bool GoesOn(HeldBatch last) => _next < rights.Length && rights[_next].Batch.Keys.Ties(0, last.Keys, last.Rows - 1);
 
-        public ValueTask<(Held Batch, int From)?> NextAsync(bool async, CancellationToken cancellationToken) =>
+        public ValueTask<(HeldBatch Batch, int From)?> NextAsync(bool async, CancellationToken cancellationToken) =>
             new(_next < rights.Length ? (rights[_next].Batch, rights[_next++].From) : null);
 
         public void Dispose()
@@ -83,8 +83,8 @@ internal sealed partial class MergedRows
     private sealed class Pairing(MergedRows merge, IRights rights) : IDisposable
     {
         private MergeState _state;
-        private Held? _l, _r; // the left batch at hand; the right one, or the rows of one key put together
-        private Held? _behind; // the right batch a run of equal keys ended in, read on from _behindStart once the run is done with
+        private HeldBatch? _l, _r; // the left batch at hand; the right one, or the rows of one key put together
+        private HeldBatch? _behind; // the right batch a run of equal keys ended in, read on from _behindStart once the run is done with
         private int _behindStart;
         private bool _wholeRun; // _r is the rows of one key
         private bool _none; // no right batch is left
@@ -100,14 +100,14 @@ internal sealed partial class MergedRows
         public bool Clean => !_wholeRun && _behind is null;
 
         /// <summary>The next left batch, this one's from now on: its rows are paired from where the merge stands in the right ones.</summary>
-        public void Begin(Held left)
+        public void Begin(HeldBatch left)
         {
             _l = left;
             _state.NextLeft();
         }
 
         /// <summary>The right batch it stands in and the row it stands at, the caller's from now on; null: it stands in none, or at its end.</summary>
-        public (Held Batch, int From)? GiveBack()
+        public (HeldBatch Batch, int From)? GiveBack()
         {
             if (_r is not { } right) return null;
             _r = null;
@@ -136,7 +136,7 @@ internal sealed partial class MergedRows
                 if (_r is null && join.Kind is MergeKind.Inner or MergeKind.Semi)
                 {
                     Over = true;
-                    Release(ref _l);
+                    HeldBatch.Release(ref _l);
                     break;
                 }
                 Chunk? chunk = Pair(out MergeStop stop);
@@ -145,10 +145,10 @@ internal sealed partial class MergedRows
                     switch (stop)
                     {
                         case MergeStop.LeftEnd:
-                            Release(ref _l);
+                            HeldBatch.Release(ref _l);
                             break;
                         case MergeStop.RightEnd:
-                            Release(ref _r);
+                            HeldBatch.Release(ref _r);
                             break;
                         case MergeStop.RunAtEnd:
                             await GatherRunAsync(async, cancellationToken).ConfigureAwait(false);
@@ -156,7 +156,7 @@ internal sealed partial class MergedRows
                         case MergeStop.Product:
                             break; // the same batches, on from the left rows taken
                         case MergeStop.RunDone:
-                            Release(ref _r);
+                            HeldBatch.Release(ref _r);
                             // No rows of one key are at hand any more: also where none follow them (the right side ended in the run).
                             _wholeRun = false;
                             if (_behind is not null)
@@ -241,7 +241,7 @@ internal sealed partial class MergedRows
         private async ValueTask GatherRunAsync(bool async, CancellationToken cancellationToken)
         {
             MergeJoin join = merge._join;
-            Held first = _r!;
+            HeldBatch first = _r!;
             using BlockAppender run = new(join.RightSchema);
             using BlockScratch scratch = new();
             Append(first, _state.Right, first.Rows - _state.Right);
@@ -272,13 +272,13 @@ internal sealed partial class MergedRows
                 }
                 next.Release();
             }
-            Held whole = new(run.Take(), join.RightKeys, merge._budget);
-            Release(ref _r);
+            HeldBatch whole = new(run.Take(), join.RightKeys, merge._budget, wholeColumns: true);
+            HeldBatch.Release(ref _r);
             (_r, _wholeRun) = (whole, true);
             _state.NextRight();
 
             // Copied whole: a run holds none of the batches it came from.
-            void Append(Held from, int start, int length)
+            void Append(HeldBatch from, int start, int length)
             {
                 if (length == 0) return;
                 scratch.Reset();
@@ -290,9 +290,9 @@ internal sealed partial class MergedRows
 
         public void Dispose()
         {
-            Release(ref _l);
-            Release(ref _r);
-            Release(ref _behind);
+            HeldBatch.Release(ref _l);
+            HeldBatch.Release(ref _r);
+            HeldBatch.Release(ref _behind);
             rights.Dispose();
         }
     }

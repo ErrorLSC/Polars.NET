@@ -127,15 +127,7 @@ internal sealed unsafe partial class AggregateTable
         }
 
         // Room for so many values more.
-        private void Room(int more)
-        {
-            long needed = (long)_length + more;
-            if (needed <= _places.Capacity && (!keyed || needed <= _groupOf.Capacity)) return;
-            if (needed > System.Array.MaxLength) throw new NotSupportedException($"{needed} values at once are more than a query holds: {ExactExpressions.Text(shown)}");
-            _places.Grow((int)needed, _length);
-            if (keyed) _groupOf.Grow((int)needed, _length);
-            HeldValues.Check(shown, needed);
-        }
+        private void Room(int more) => Room(_places, keyed ? _groupOf : null, _length, more, shown);
 
         // The values being appended as a piece: what others read is whole then.
         private void Close()
@@ -179,33 +171,14 @@ internal sealed unsafe partial class AggregateTable
                 }
             }
             from._places.AsSpan(start, count).CopyTo(_places.AsSpan(_length, count));
-            if (keyed)
-            {
-                Span<int> ours = _groupOf.AsSpan(_length, count);
-                if (!from.IsKeyed) ours.Fill(groups[0]);
-                else
-                {
-                    ReadOnlySpan<int> theirs = from._groupOf.AsSpan(start, count);
-                    for (int i = 0; i < count; i++) ours[i] = groups[theirs[i] - first];
-                }
-            }
+            if (keyed) Renumber(_groupOf.AsSpan(_length, count), from.IsKeyed ? from._groupOf.AsSpan(start, count) : default, groups, first);
             _length += count;
         }
 
         private bool IsKeyed => keyed;
 
         // The first value of a group or of one behind it, of values that lie group after group.
-        private int FirstOf(int group)
-        {
-            int low = 0, high = _length;
-            while (low < high)
-            {
-                int middle = (int)(((uint)low + (uint)high) >> 1);
-                if (_groupOf.At(middle) < group) low = middle + 1;
-                else high = middle;
-            }
-            return low;
-        }
+        private int FirstOf(int group) => CountingSort.FirstOf(_groupOf.AsSpan(0, _length), group);
 
         // All the values as one piece; null: there is none.
         private RecordBatch? Whole()

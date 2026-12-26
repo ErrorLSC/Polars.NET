@@ -78,7 +78,7 @@ internal sealed partial class MergedRows : IStageEntry
     private readonly Pairing _live; // the reading thread's own: of the left batches that are no items
     private bool _living; // the left batch at hand is the reading thread's, and so are those after it until items begin again
     private Pairing? _rest; // an item that made as many pairs as it may ahead: the reading thread goes on with it, as they are read
-    private Held? _wide; // a left batch that is no item, to be paired once the items before it are taken
+    private HeldBatch? _wide; // a left batch that is no item, to be paired once the items before it are taken
     private bool _leftEnded, _rightEnded, _ended;
     private ExceptionDispatchInfo? _leftFailure, _rightFailure; // what a side's read failed with: every later read of it fails with that
     private ExceptionDispatchInfo? _failed; // met while reading ahead: thrown once the items of the rows before it are taken
@@ -128,7 +128,7 @@ internal sealed partial class MergedRows : IStageEntry
     /// <exception cref="InvalidDataException">A side whose order is checked gave rows that do not come in it.</exception>
     public async ValueTask<SharedRows?> NextAsync(bool async, CancellationToken cancellationToken)
     {
-        using CancellationTokenRegistration stopping = cancellationToken.UnsafeRegister(static stop => ((StopFlag)stop!).Set(), _stop);
+        using CancellationTokenRegistration stopping = _stop.On(cancellationToken);
         while (true)
         {
             if (_ready.TryDequeue(out Chunk? made)) return new(made, made.Rows);
@@ -187,7 +187,7 @@ internal sealed partial class MergedRows : IStageEntry
     // Reads a left batch and the right batches its rows can have a match in: an item, or the reading thread's own.
     private async ValueTask CutAsync(bool async, CancellationToken cancellationToken)
     {
-        Held? left = null;
+        HeldBatch? left = null;
         try
         {
             if ((left = await ReadAsync(left: true, async, cancellationToken).ConfigureAwait(false)) is null)
@@ -249,7 +249,7 @@ internal sealed partial class MergedRows : IStageEntry
             {
                 // No right row for these: and for none to come, once that side has ended.
                 if (_rightEnded && _window.Count == 0) _leftEnded = true;
-                Release(ref left);
+                HeldBatch.Release(ref left);
                 return;
             }
             // The rows before the first that does not sort before the first left row are behind every left row to come as well.
@@ -274,17 +274,17 @@ internal sealed partial class MergedRows : IStageEntry
         catch (Exception e) when (e is not OperationCanceledException && !cancellationToken.IsCancellationRequested)
         {
             // The rows before it come first, or their failure; the left batch at hand, whose right rows are not all read, never.
-            Release(ref left);
+            HeldBatch.Release(ref left);
             _failed = ExceptionDispatchInfo.Capture(e);
             _leftEnded = true;
         }
         catch
         {
-            Release(ref left);
+            HeldBatch.Release(ref left);
             throw;
         }
 
-        int Sign(Held right, int row, Held ofLeft, int leftRow) => right.Keys.Compare(row, ofLeft.Keys, leftRow, _join.Order);
+        int Sign(HeldBatch right, int row, HeldBatch ofLeft, int leftRow) => right.Keys.Compare(row, ofLeft.Keys, leftRow, _join.Order);
     }
 
     // On any thread: the pairs of an item, up to `most` of them and the run they end in; null when no one wants them any more.
@@ -336,7 +336,7 @@ internal sealed partial class MergedRows : IStageEntry
 
     // The next batch of a side that has rows, its keys checked to come in order where the side's source asks for that. A side that
     // failed fails ever after: no batch is read past one that was not given.
-    private async ValueTask<Held?> ReadAsync(bool left, bool async, CancellationToken cancellationToken)
+    private async ValueTask<HeldBatch?> ReadAsync(bool left, bool async, CancellationToken cancellationToken)
     {
         (left ? _leftFailure : _rightFailure)?.Throw();
         IBatchStream side = left ? _left : _right;
@@ -363,7 +363,7 @@ internal sealed partial class MergedRows : IStageEntry
                         throw;
                     }
                 }
-                Held held = new(batch, keys, _budget); // its own from here, also where that fails
+                HeldBatch held = new(batch, keys, _budget, wholeColumns: true); // its own from here, also where that fails
                 if (_options.Merging is { } watch && !held.Keys.ByAddress) Interlocked.Increment(ref watch.ThroughArrays);
                 return held;
             }
@@ -390,12 +390,6 @@ internal sealed partial class MergedRows : IStageEntry
             + $"Give or open the table '{table}' with DeclaredOrder.Ignore to have the join done without it.");
     }
 
-    private static void Release(ref Held? held)
-    {
-        held?.Release();
-        held = null;
-    }
-
     public void Dispose()
     {
         _stop.Set();
@@ -403,7 +397,7 @@ internal sealed partial class MergedRows : IStageEntry
         while (_ready.TryDequeue(out Chunk? chunk)) chunk.Dispose();
         _rest?.Dispose();
         _rest = null;
-        Release(ref _wide);
+        HeldBatch.Release(ref _wide);
         _live?.Dispose();
         foreach (Window right in _window) right.Batch.Release();
         _window.Clear();
@@ -414,5 +408,5 @@ internal sealed partial class MergedRows : IStageEntry
     }
 
     /// <summary>A right batch the reading thread holds for the left rows to come: its rows from <paramref name="From"/> on. <paramref name="GoesOn"/>: all its rows have the key of the last row of the batch before it.</summary>
-    private readonly record struct Window(Held Batch, int From, bool GoesOn);
+    private readonly record struct Window(HeldBatch Batch, int From, bool GoesOn);
 }

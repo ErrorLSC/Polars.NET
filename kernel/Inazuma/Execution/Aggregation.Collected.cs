@@ -69,6 +69,27 @@ internal sealed unsafe partial class AggregateTable
         public abstract void Settle();
 
         public abstract void Dispose();
+
+        // Room for so many values more beside those held, and for their groups' numbers where there are keys.
+        protected static void Room<T>(NativeArray<T> values, NativeArray<int>? groupOf, int length, int more, ScalarExpr shown) where T : unmanaged
+        {
+            long needed = (long)length + more;
+            if (needed <= values.Capacity && (groupOf is null || needed <= groupOf.Capacity)) return;
+            if (needed > System.Array.MaxLength) throw new NotSupportedException($"{needed} values at once are more than a query holds: {ExactExpressions.Text(shown)}");
+            values.Grow((int)needed, length);
+            groupOf?.Grow((int)needed, length);
+            HeldValues.Check(shown, needed);
+        }
+
+        // The groups of values taken from another: the numbers its own have here, or, where it has no keys, that of its one group.
+        protected static void Renumber(Span<int> ours, ReadOnlySpan<int> theirs, ReadOnlySpan<int> groups, int first)
+        {
+            if (theirs.IsEmpty) ours.Fill(groups[0]);
+            else
+            {
+                for (int i = 0; i < ours.Length; i++) ours[i] = groups[theirs[i] - first];
+            }
+        }
     }
 
     private sealed class Collected<T>(int input, bool floating, bool keyed, ScalarExpr shown) : Collected(input) where T : unmanaged, INumber<T>
@@ -164,15 +185,7 @@ internal sealed unsafe partial class AggregateTable
         }
 
         // Room for so many values more.
-        private void Room(int more)
-        {
-            long needed = (long)_length + more;
-            if (needed <= _values.Capacity && (!keyed || needed <= _groupOf.Capacity)) return;
-            if (needed > System.Array.MaxLength) throw new NotSupportedException($"{needed} values at once are more than a query holds: {ExactExpressions.Text(shown)}");
-            _values.Grow((int)needed, _length);
-            if (keyed) _groupOf.Grow((int)needed, _length);
-            HeldValues.Check(shown, needed);
-        }
+        private void Room(int more) => Room(_values, keyed ? _groupOf : null, _length, more, shown);
 
         public override void Merge(Collected other, ReadOnlySpan<int> groups, int first)
         {
@@ -182,33 +195,14 @@ internal sealed unsafe partial class AggregateTable
             if (count == 0) return;
             Room(count);
             from._values.AsSpan(start, count).CopyTo(_values.AsSpan(_length));
-            if (keyed)
-            {
-                Span<int> ours = _groupOf.AsSpan(_length, count);
-                if (!from.IsKeyed) ours.Fill(groups[0]);
-                else
-                {
-                    ReadOnlySpan<int> theirs = from._groupOf.AsSpan(start, count);
-                    for (int i = 0; i < count; i++) ours[i] = groups[theirs[i] - first];
-                }
-            }
+            if (keyed) Renumber(_groupOf.AsSpan(_length, count), from.IsKeyed ? from._groupOf.AsSpan(start, count) : default, groups, first);
             _length += count;
         }
 
         private bool IsKeyed => keyed;
 
         // The first value of a group or of one behind it, of values that lie group after group.
-        private int FirstOf(int group)
-        {
-            int low = 0, high = _length;
-            while (low < high)
-            {
-                int middle = (int)(((uint)low + (uint)high) >> 1);
-                if (_groupOf.At(middle) < group) low = middle + 1;
-                else high = middle;
-            }
-            return low;
-        }
+        private int FirstOf(int group) => CountingSort.FirstOf(_groupOf.AsSpan(0, _length), group);
 
         public override void Seal(ReadOnlySpan<int> order)
         {

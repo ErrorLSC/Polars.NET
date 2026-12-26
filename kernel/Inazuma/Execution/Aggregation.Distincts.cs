@@ -99,17 +99,7 @@ internal sealed unsafe partial class AggregateTable
         }
 
         // The first pair of a group or of one behind it.
-        private int FirstOf(int group)
-        {
-            int low = 0, high = Pairs;
-            while (low < high)
-            {
-                int middle = (int)(((uint)low + (uint)high) >> 1);
-                if (_groupOf.At(middle) < group) low = middle + 1;
-                else high = middle;
-            }
-            return low;
-        }
+        private int FirstOf(int group) => CountingSort.FirstOf(_groupOf.AsSpan(0, Pairs), group);
 
         /// <summary>The pairs in the order their groups are about to get; the counts are left. No more are added.</summary>
         public void Seal(ReadOnlySpan<int> order)
