@@ -14,10 +14,10 @@ namespace Kaminari.Sazanami.Blocks;
 internal static unsafe class NestedBlocks
 {
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static bool Has(ReadOnlySpan<ulong> rows, int row) => rows.IsEmpty || (rows[row >> 6] >> (row & 63) & 1) != 0;
+    internal static bool Has(ReadOnlySpan<ulong> rows, int row) => rows.IsEmpty || (rows[row >> 6] >> (row & 63) & 1) != 0;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static bool IsValid(in ColumnBlock block, int at) => block.Storage != StorageType.Null && (block.Valid == null || (block.Valid[at >> 6] >> (at & 63) & 1) != 0);
+    internal static bool IsValid(in ColumnBlock block, int at) => block.Storage != StorageType.Null && (block.Valid == null || (block.Valid[at >> 6] >> (at & 63) & 1) != 0);
 
     /// <summary>The items of each list (the entries of each map) counted: UInt32, null for a null list.</summary>
     public static ColumnBlock Lengths(in ColumnBlock lists, BlockScratch scratch)
@@ -373,7 +373,7 @@ internal static unsafe class NestedBlocks
     /// <paramref name="count"/> values, each from one of <paramref name="blocks"/> (flat or constant, of one storage or of
     /// nulls): value k is that of row <paramref name="rows"/>[k] of block <paramref name="from"/>[k]. A null is written as zeros.
     /// </summary>
-    private static ColumnBlock Gather(ReadOnlySpan<ColumnBlock> blocks, int* from, int* rows, int count, BlockScratch scratch)
+    internal static ColumnBlock Gather(ReadOnlySpan<ColumnBlock> blocks, int* from, int* rows, int count, BlockScratch scratch)
     {
         StorageType storage = StorageType.Null;
         int width = 0, buffers = 0;

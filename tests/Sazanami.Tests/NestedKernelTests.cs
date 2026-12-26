@@ -92,6 +92,84 @@ public unsafe class NestedKernelTests
         }
     }
 
+    /// <summary>A null item is passed over whatever lies in its slot: the sum, the mean and the least of [5, null, 7], [null] and [] with 99 under the nulls.</summary>
+    [Fact]
+    public void ReducesOfLists_PassOverWhatLiesUnderANullItem()
+    {
+        long[] values = [5, 99, 7, 99];
+        byte[] valid = [0b0101];
+        using var items = new Int64Array(new ArrowBuffer(MemoryMarshal.AsBytes(values.AsSpan()).ToArray()), new ArrowBuffer(valid), 4, 2, 0);
+        int[] offsets = [0, 3, 4, 4];
+        using var lists = new ListArray(new ListType(Int64Type.Default), 3, new ArrowBuffer(MemoryMarshal.AsBytes(offsets.AsSpan()).ToArray()), items, ArrowBuffer.Empty, 0, 0);
+        using var scratch = new BlockScratch();
+        using var blocks = new ArrowBlocks();
+        blocks.Open([lists], views: true);
+        ColumnBlock all = blocks.Block(0, 0, 3, scratch);
+        Assert.Equal([12L, 0L, 0L], ListBlocks.Sum(all, StorageType.Int64, default, scratch).As<long>().ToArray());
+        ColumnBlock mean = ListBlocks.Mean(all, default, scratch);
+        Assert.Equal(6.0, mean.As<double>()[0]);
+        Assert.Equal(0b001UL, mean.Valid[0]);
+        Assert.Equal(["5", "null", "null"], Rendered(Int64Type.Default, ListBlocks.Extreme(all, greatest: false, default, scratch), scratch));
+        Assert.Equal(["7", "null", "null"], Rendered(Int64Type.Default, ListBlocks.Extreme(all, greatest: true, default, scratch), scratch));
+        blocks.Close();
+    }
+
+    /// <summary>
+    /// A sum of decimals fails by its total alone: sums on the way may pass what 128 bits hold and come back; a total of 39
+    /// digits, or one that never came back, has no value.
+    /// </summary>
+    [Fact]
+    public void ASumOfDecimals_FailsByItsTotalAlone()
+    {
+        Int128 most = Int128.Parse("99999999999999999999999999999999999999");
+        // [most, most, -most, -most, 5] = 5; [most, 1] has 39 digits; [most x 4] is past 128 bits and inside the limit when wrapped; [] = 0.
+        Int128[] values = [most, most, -most, -most, 5, most, 1, most, most, most, most];
+        using var items = new Decimal128Array(new ArrayData(new Decimal128Type(38, 2), values.Length, 0, 0, [ArrowBuffer.Empty, new ArrowBuffer(MemoryMarshal.AsBytes(values.AsSpan()).ToArray())]));
+        int[] offsets = [0, 5, 7, 11, 11];
+        using var lists = new ListArray(new ListType(items.Data.DataType), 4, new ArrowBuffer(MemoryMarshal.AsBytes(offsets.AsSpan()).ToArray()), items, ArrowBuffer.Empty, 0, 0);
+        using var scratch = new BlockScratch();
+        using var blocks = new ArrowBlocks();
+        blocks.Open([lists], views: true);
+        ColumnBlock sums = ListBlocks.SumDecimals(blocks.Block(0, 0, 4, scratch), default, scratch, out ulong* failed);
+        Assert.True(failed != null);
+        Assert.Equal(0b0110UL, failed[0]);
+        Assert.Equal((Int128)5, sums.As<Int128>()[0]);
+        Assert.Equal((Int128)0, sums.As<Int128>()[3]);
+        ListBlocks.SumDecimals(blocks.Block(0, 0, 1, scratch), default, scratch, out failed);
+        Assert.True(failed == null);
+        blocks.Close();
+    }
+
+    /// <summary>Floating items: the least and the greatest pass a NaN over unless every item is one; a NaN is found among NaNs and -0.0 is 0.0; Float32 items are added as doubles.</summary>
+    [Fact]
+    public void FloatingItems_AreReducedAndFoundByTheRuleOfValues()
+    {
+        double[] values = [double.NaN, 2, -1, double.NaN, double.NaN, -0.0];
+        using var items = new DoubleArray(new ArrowBuffer(MemoryMarshal.AsBytes(values.AsSpan()).ToArray()), ArrowBuffer.Empty, values.Length, 0, 0);
+        int[] offsets = [0, 3, 5, 6];
+        using var lists = new ListArray(new ListType(DoubleType.Default), 3, new ArrowBuffer(MemoryMarshal.AsBytes(offsets.AsSpan()).ToArray()), items, ArrowBuffer.Empty, 0, 0);
+        float[] singles = [16777216f, 1f, 1f];
+        using var floats = new FloatArray(new ArrowBuffer(MemoryMarshal.AsBytes(singles.AsSpan()).ToArray()), ArrowBuffer.Empty, 3, 0, 0);
+        int[] one = [0, 3];
+        using var single = new ListArray(new ListType(FloatType.Default), 1, new ArrowBuffer(MemoryMarshal.AsBytes(one.AsSpan()).ToArray()), floats, ArrowBuffer.Empty, 0, 0);
+        using var scratch = new BlockScratch();
+        using var blocks = new ArrowBlocks();
+        blocks.Open([lists, single], views: true);
+        ColumnBlock all = blocks.Block(0, 0, 3, scratch);
+        Assert.Equal([-1, double.NaN, -0.0], ListBlocks.Extreme(all, greatest: false, default, scratch).As<double>().ToArray());
+        Assert.Equal([2, double.NaN, -0.0], ListBlocks.Extreme(all, greatest: true, default, scratch).As<double>().ToArray());
+        double nan = double.NaN, zero = 0.0;
+        ColumnBlock looked = ColumnBlock.Flat(StorageType.Float64, &nan, null, 3);
+        looked.Encoding = BlockEncoding.Constant;
+        Assert.Equal(0b011UL, ListBlocks.Contains(all, looked, nullsEqual: true, default, scratch).Bits[0]);
+        looked.Values = &zero;
+        Assert.Equal(0b100UL, ListBlocks.Contains(all, looked, nullsEqual: true, default, scratch).Bits[0]);
+        // As floats one after another the two ones are lost; as doubles they are not.
+        Assert.Equal(singles.Sum(), ListBlocks.Sum(blocks.Block(1, 0, 1, scratch), StorageType.Float32, default, scratch).As<float>()[0]);
+        Assert.Equal(16777218f, singles.Sum());
+        blocks.Close();
+    }
+
     /// <summary>Inside a value every NaN is one value and -0.0 is 0.0; a null is a null's equal and no other's.</summary>
     [Fact]
     public void Equal_TakesNaNsAsOneValue_AndZerosAsOne()
