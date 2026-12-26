@@ -289,13 +289,14 @@ side of an outer join) is `CASE WHEN test THEN null ELSE AsStruct(..) END`: a nu
 
 **`ListGet`.** The item at an index counted from 0; an index outside the list gives null (see Null propagation). An
 indexer of the frontends (`xs[i]`) is this function. An index below 0 names no item: the last item (`xs.Last()`) is the one at
-the list's length less one. (The Polars backend counts an index below 0 from the end.)
+the list's length less one.
 
 **A list's sum, mean, least and greatest item.** `ListSum`, `ListMean`, `ListMin` and `ListMax` of a null list are
 null. Null items are passed over. The sum of a list without an item that is not null is 0; its mean, its least and its
 greatest are null (.NET raises for an empty sequence). A sum is of the items' type (of integers of fewer than 32 bits:
-Int64; of decimals: 38 digits at their scale): integers wrap, as arithmetic does (the frontend does not check a
-list's `Sum` as it checks a group's: see Checked sums), and a sum of decimals whose total has more than 38 digits fails
+Int64; of decimals: 38 digits at their scale): integers wrap, as arithmetic does, and the frontend's `Sum` of a list of
+`int` or `long` is checked as a group's is (see Checked sums): the items cast to a list of `Int64` or of `Decimal(38, 0)`,
+summed there and narrowed back by `CheckedNarrow`, which fails where the total leaves its range. A sum of decimals whose total has more than 38 digits fails
 (`QueryErrorKind.Overflow`) for a row whose value is read, as decimal arithmetic does: not on a row of a `Conditional`'s
 other branch, and whatever the sums on the way to the total were. The items of a sum of floating values are added in
 their order, Float32 ones as doubles. A mean is a Float64; only numbers have a sum or a mean. The least and the greatest pass a NaN over unless every item is one; strings compare by their bytes, false
@@ -307,6 +308,20 @@ null. See the `nullsEqual` flag for a null value: with it, a list with a null it
 **`ListJoin`** of a null list is null; a null item is the empty string (see Null as the empty string).
 
 **`ListOf`** makes a list of its arguments, an item each, in their order: never null, a null argument a null item.
+
+**Lists made of a list's items.** Of a null list each is null.
+
+- `ListHead` and `ListTail` give the first and the last `count` items, `ListSlice` those from `offset` on (counted from
+  0), `length` of them at most: a count, an offset or a length below 0 is 0, one past the list reaches its end, a null
+  one gives a null list.
+- `ListReverse` gives the items from the last to the first.
+- `ListSort` puts them in the order of values inside a value (a null item first, NaN the largest; with its flag the
+  other way around), equal items in the order they had.
+- `ListUnique` gives each item once, in the order of its first place; equal as values inside a value are (a null and
+  a null, every NaN and another, -0.0 and 0.0).
+- `ListIntersection`, `ListUnion` and `ListDifference` give the items of the first list that the second holds too, those
+  of the first and then those of the second it does not hold, and those of the first the second does not hold: each
+  once, in the order of its first place. Null where either list is null.
 
 Strict materialization then reports a null that reaches a non-nullable member.
 

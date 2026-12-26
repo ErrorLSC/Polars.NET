@@ -535,7 +535,25 @@ module internal ListTranslator =
                 // The item at the list's length less one: an index is counted from 0, and one below 0 names no item.
                 let last = ScalarExpr.Binary(BinaryOp.Subtract, ScalarExpr.Cast(ScalarExpr.Function(ScalarFunction.ListLen, [ t ], LogicalTypes.UInt32), LogicalTypes.Int64, false), ScalarExpr.Literal(LiteralValue.Int64 1L))
                 ScalarExpr.Function(ScalarFunction.ListGet, [ t; last ], LogicalType.Unknown))
-        | ListSum target -> elementsOf target |> Option.map (fun t -> ScalarExpr.Function(ScalarFunction.ListSum, [ t ], LogicalType.Unknown))
+        // .NET's Sum of int and long items is checked: the items are summed in a type that holds every such sum (Int64 for
+        // int, DECIMAL(38,0) for long) and the total narrowed back by CheckedNarrow, as a group's Sum is (SEMANTICS.md,
+        // Checked sums).
+        | ListSum target ->
+            elementsOf target
+            |> Option.map (fun t ->
+                let wide =
+                    match ClrTypeHelper.TryGetEnumerableElementType (unwrapSpanOrArray target).Type with
+                    | null -> None
+                    | element ->
+                        match ClrTypeHelper.UnwrapCoreType element with
+                        | e when e = typeof<int> -> Some(LogicalTypes.Int64, LogicalTypes.Int32)
+                        | e when e = typeof<int64> -> Some(LogicalTypes.decimalOf 38 0, LogicalTypes.Int64)
+                        | _ -> None
+                match wide with
+                | Some(wide, summed) ->
+                    ScalarExpr.Function(ScalarFunction.ListSum, [ ScalarExpr.Cast(t, LogicalType.ListOf wide, false) ], wide)
+                    |> ScalarExprOps.checkedNarrow summed ScalarExprOps.unguarded
+                | None -> ScalarExpr.Function(ScalarFunction.ListSum, [ t ], LogicalType.Unknown))
         | ListMean target -> elementsOf target |> Option.map (fun t -> ScalarExpr.Function(ScalarFunction.ListMean, [ t ], LogicalTypes.Float64))
         // .NET's Min of floating values is NaN as soon as one is; the engine's min of a list passes NaN over.
         | ListMin target ->
