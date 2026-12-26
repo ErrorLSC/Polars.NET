@@ -262,6 +262,47 @@ internal static unsafe class NestedBlocks
     }
 
     /// <summary>
+    /// A struct for each row from <paramref name="fields"/>, a block of the rows for each field, of any encoding, stored as
+    /// <paramref name="storages"/> say: never null, whatever its fields are. Flat fields are the struct's as they lie.
+    /// </summary>
+    public static ColumnBlock StructOf(ReadOnlySpan<ColumnBlock> fields, ReadOnlySpan<StorageType> storages, int length, BlockScratch scratch)
+    {
+        ColumnBlock* held = scratch.RentPointer<ColumnBlock>(fields.Length);
+        for (int f = 0; f < fields.Length; f++) held[f] = BlockKernels.Flatten(fields[f], storages[f], scratch);
+        return new ColumnBlock { Storage = StorageType.Struct, Width = fields.Length, Length = length, Entries = held };
+    }
+
+    /// <summary>Field <paramref name="field"/> of structs: its values as they lie, null where the struct is null too.</summary>
+    public static ColumnBlock FieldOf(in ColumnBlock structs, int field, BlockScratch scratch)
+    {
+        if (structs.Storage == StorageType.Null) return ColumnBlock.Nulls(structs.Length);
+        ColumnBlock values = structs.Field(field);
+        if (structs.Valid == null || values.Storage == StorageType.Null) return values;
+        if (values.Valid == null)
+        {
+            values.Valid = structs.Valid;
+            return values;
+        }
+        Span<ulong> both = scratch.RentMask(values.Length);
+        values.ValidWords.CopyTo(both);
+        Masks.And(both, structs.ValidWords);
+        fixed (ulong* bits = both) values.Valid = bits; // scratch: native memory, whose address holds
+        return values;
+    }
+
+    /// <summary>Lists, maps or structs on <paramref name="rows"/> alone: the values as they lie, null on every other row.</summary>
+    public static ColumnBlock Only(in ColumnBlock block, ReadOnlySpan<ulong> rows, BlockScratch scratch)
+    {
+        if (block.Storage == StorageType.Null) return block;
+        Span<ulong> valid = scratch.RentMask(block.Length);
+        rows.CopyTo(valid);
+        if (block.Valid != null) Masks.And(valid, block.ValidWords);
+        ColumnBlock only = block;
+        fixed (ulong* bits = valid) only.Valid = bits; // scratch: native memory, whose address holds
+        return only;
+    }
+
+    /// <summary>
     /// A map for each row from <paramref name="parts"/>: a key, its value, the next key, its value, ... (blocks of the
     /// rows, the keys of one storage and the values of one, strings as views; none of lists or structs). A key that
     /// comes again in a row keeps its first place and takes the last value (<paramref name="distinct"/>: no row has
