@@ -275,7 +275,8 @@ grouping keys, `Distinct` and join keys alike:
   smallest.)
 
 A whole value that is null follows the rules of every other value: a comparison with it is null, as a grouping key it
-is one key, and a join's `nullsEqual` decides whether it matches.
+is one key, and a join's `nullsEqual` decides whether it matches. A grouping key of such values comes back as every key
+does, as it was compared: a zero without its sign and one NaN, inside the value too.
 
 **`ListGet`.** The item at an index counted from 0; an index outside the list gives null (see Null propagation). An
 indexer of the frontends (`xs[i]`) is this function.
