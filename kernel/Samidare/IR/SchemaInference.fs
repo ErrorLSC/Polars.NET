@@ -370,7 +370,7 @@ module internal SchemaInference =
                 | ScalarFunction.ListContains _
                 | ScalarFunction.MapContainsKey
                 | ScalarFunction.IsIn _ -> LogicalTypes.Boolean
-                | ScalarFunction.ListJoin
+                | ScalarFunction.ListJoin _
                 | ScalarFunction.FormatString
                 | ScalarFunction.ConcatString -> LogicalTypes.String
                 | ScalarFunction.FloatOrderKey -> LogicalTypes.Int64

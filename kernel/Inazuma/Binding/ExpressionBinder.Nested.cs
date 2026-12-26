@@ -121,13 +121,13 @@ internal sealed partial class ExpressionBinder
                 Steps.Add(new ListContainsStep(target, lists, value, nullsEqual));
                 return target;
             }
-            case ScalarExpr.Function { func.IsListJoin: true, args: [var whole, ScalarExpr.Literal { value: LiteralValue.String separator }] }:
+            case ScalarExpr.Function { func: ScalarFunction.ListJoin { skipNulls: var skipNulls }, args: [var whole, ScalarExpr.Literal { value: LiteralValue.String separator }] }:
             {
                 int lists = Bind(whole, node);
                 if (lists == None) return None;
                 if (ItemOf(TypeOf(lists)) is not (StringType or StringViewType or NullType)) return null;
                 int target = Add(StringViewType.Default, e, Under(lists));
-                Steps.Add(new ListJoinStep(target, lists, System.Text.Encoding.UTF8.GetBytes(separator.Item)));
+                Steps.Add(new ListJoinStep(target, lists, System.Text.Encoding.UTF8.GetBytes(separator.Item), skipNulls));
                 return target;
             }
             // Lists made of a list's items: the type is the list's own.
@@ -171,6 +171,16 @@ internal sealed partial class ExpressionBinder
                 if (ItemOf(TypeOf(first)) is not { } item || ItemOf(TypeOf(second)) is not { } items || !ListBlocks.HasOrder(Storage(item)) || !SameKind(ValueTypes.ValueType(item), ValueTypes.ValueType(items))) return null;
                 int target = Add(TypeOf(first), e, Under(first, second));
                 Steps.Add(new ListSetStep(target, first, second, f.func.IsListIntersection ? ListBlocks.SetKind.Both : f.func.IsListUnion ? ListBlocks.SetKind.Either : ListBlocks.SetKind.FirstAlone));
+                return target;
+            }
+            case ScalarExpr.Function { func.IsListConcat: true, args: [var one, var other] }:
+            {
+                int first = Bind(one, node), second = Bind(other, node);
+                if (first == None || second == None) return None;
+                // (Items that are lists, maps or structs are not gathered from two blocks.)
+                if (ItemOf(TypeOf(first)) is not { } item || ItemOf(TypeOf(second)) is not { } items || StorageTypes.TryOf(item) is null || !SameKind(ValueTypes.ValueType(item), ValueTypes.ValueType(items))) return null;
+                int target = Add(TypeOf(first), e, Under(first, second));
+                Steps.Add(new ListConcatStep(target, first, second));
                 return target;
             }
             // A list of the row's values, which are of one type.
@@ -364,7 +374,7 @@ internal sealed partial class ExpressionBinder
             Read(whole) is MapType map ? new ListType(f.func.IsMapKeys ? map.KeyField.DataType : map.ValueField.DataType) : null,
         // A list made of a list's items is of the list's type.
         ScalarExpr.Function { func: { IsListHead: true } or { IsListTail: true } or { IsListSlice: true } or { IsListReverse: true } or { IsListSort: true } or { IsListUnique: true }
-            or { IsListIntersection: true } or { IsListUnion: true } or { IsListDifference: true }, args: { IsEmpty: false } args } => Read(args.Head),
+            or { IsListIntersection: true } or { IsListUnion: true } or { IsListDifference: true } or { IsListConcat: true }, args: { IsEmpty: false } args } => Read(args.Head),
         _ => null,
     };
 }

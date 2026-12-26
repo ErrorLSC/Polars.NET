@@ -569,8 +569,9 @@ type ScalarFunction =
     | ListMean
     | ListMin
     | ListMax
-    /// Joins a list of strings with a separator, as String.Join: a null element contributes the empty string.
-    | ListJoin
+    /// Joins a list of strings with a separator. As String.Join, a null element contributes the empty string; with
+    /// `skipNulls` (SQL's array_to_string and string_agg) it is left out, with its separator.
+    | ListJoin of skipNulls: bool
     | ListHead
     | ListTail
     | ListSlice
@@ -580,6 +581,9 @@ type ScalarFunction =
     | ListIntersection
     | ListUnion
     | ListDifference
+    /// `[first; second]`, lists of items of one type: the items of the first and behind them those of the second, every
+    /// one (SQL's `a || b` of lists, list_concat). Null where either list is null.
+    | ListConcat
     | ListAny
     | ListAll
     /// The elements of a list (the first argument) a condition of each (the second, read as `Column ""`) holds for.
@@ -869,7 +873,7 @@ type ScalarFunction =
         | ScalarFunction.ListMean -> "list_mean"
         | ScalarFunction.ListMin -> "list_min"
         | ScalarFunction.ListMax -> "list_max"
-        | ScalarFunction.ListJoin -> "list_join"
+        | ScalarFunction.ListJoin _ -> "list_join"
         | ScalarFunction.ListHead -> "list_head"
         | ScalarFunction.ListTail -> "list_tail"
         | ScalarFunction.ListSlice -> "list_slice"
@@ -878,6 +882,7 @@ type ScalarFunction =
         | ScalarFunction.ListSort -> "list_sort"
         | ScalarFunction.ListIntersection -> "list_intersection"
         | ScalarFunction.ListUnion -> "list_union"
+        | ScalarFunction.ListConcat -> "list_concat"
         | ScalarFunction.ListDifference -> "list_difference"
         | ScalarFunction.ListAny -> "list_any"
         | ScalarFunction.ListAll -> "list_all"
@@ -1062,7 +1067,7 @@ type ScalarFunction =
         | "list_mean" -> ScalarFunction.ListMean
         | "list_min" -> ScalarFunction.ListMin
         | "list_max" -> ScalarFunction.ListMax
-        | "list_join" -> ScalarFunction.ListJoin
+        | "list_join" -> ScalarFunction.ListJoin false
         | "list_head" -> ScalarFunction.ListHead
         | "list_tail" -> ScalarFunction.ListTail
         | "list_slice" -> ScalarFunction.ListSlice
@@ -1071,6 +1076,7 @@ type ScalarFunction =
         | "list_sort" -> ScalarFunction.ListSort
         | "list_intersection" -> ScalarFunction.ListIntersection
         | "list_union" -> ScalarFunction.ListUnion
+        | "list_concat" -> ScalarFunction.ListConcat
         | "list_difference" -> ScalarFunction.ListDifference
         | "list_any" -> ScalarFunction.ListAny
         | "list_all" -> ScalarFunction.ListAll

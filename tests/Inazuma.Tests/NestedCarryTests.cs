@@ -566,7 +566,7 @@ public sealed class NestedCarryTests
             ("holds", Holds("n9", value, true)),
             ("holds_sql", Holds("n9", value, false)),
             ("holds_text", Holds("n1", ScalarExpr.NewConditional(Below(30), Fn(ScalarFunction.ListMin, Col("n1")), Lit(LiteralValue.NewString("t7"))), false)),
-            ("joined", Fn(ScalarFunction.ListJoin, Col("n2"), Lit(LiteralValue.NewString("+")))),
+            ("joined", Fn(ScalarFunction.NewListJoin(false), Col("n2"), Lit(LiteralValue.NewString("+")))),
             ("made", made),
             ("made_sum", Fn(ScalarFunction.ListSum, made)));
         // A sum of decimals that has more than 38 digits where id is 100 or more: on the other branch of a test it fails no row, read it fails the query.
@@ -1384,7 +1384,7 @@ public sealed class NestedCarryTests
             ("Project: ", Project(table.Scan(), ("c", Fn(ScalarFunction.ListSum, Fn(ScalarFunction.ListOf, ScalarExpr.NewCast(Col("sel"), LogicalTypes.Date, false)))))),
             ("Project: ", Project(table.Scan(), ("c", Fn(ScalarFunction.ListMean, Fn(ScalarFunction.ListOf, ScalarExpr.NewCast(Col("sel"), LogicalTypes.Date, false)))))),
             ("Project: ", Project(table.Scan(), ("c", Fn(ScalarFunction.ListMin, Col("n6"))))),
-            ("Project: ", Project(table.Scan(), ("c", Fn(ScalarFunction.ListJoin, n, Lit(LiteralValue.NewString(",")))))),
+            ("Project: ", Project(table.Scan(), ("c", Fn(ScalarFunction.NewListJoin(false), n, Lit(LiteralValue.NewString(",")))))),
             ("Project: ", Project(table.Scan(), ("c", Fn(ScalarFunction.NewListContains(true), n, Col("sel"))))),
             ("Project: ", Project(table.Scan(), ("c", Fn(ScalarFunction.ListOf, Col("id"), Col("sel"))))),
             // Items that are structs or lists are not put in order yet; two lists of other items are not put together.

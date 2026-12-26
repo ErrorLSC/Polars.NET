@@ -25,7 +25,7 @@ let ``String building reads null as empty`` () =
             "plus", bin BinaryOp.StringConcat (col "A") (col "B")
             "concat", fn ScalarFunction.ConcatString [ str ","; col "A"; col "B" ]
             "format", fn ScalarFunction.FormatString [ str "{}|{}"; col "A"; col "B" ]
-            "join", fn ScalarFunction.ListJoin [ col "Tags"; str "," ]
+            "join", fn (ScalarFunction.ListJoin false) [ col "Tags"; str "," ]
         ]
     Conformance.rowsInOrder t plan [
         [ "x"; "x,"; "x|"; "a,,b" ]

@@ -505,7 +505,7 @@ module AggTranslator =
                 tryExtractSep sepExpr
                 |> Option.map (fun sep ->
                     let listExpr = ScalarExpr.Function(ScalarFunction.Implode, [ colS; ScalarExpr.Literal(LiteralValue.Bool true) ], LogicalTypes.ListOfUnknown)
-                    ScalarExpr.Function(ScalarFunction.ListJoin, [ listExpr; ScalarExpr.Literal(LiteralValue.String sep) ], LogicalTypes.String)))
+                    ScalarExpr.Function(ScalarFunction.ListJoin false, [ listExpr; ScalarExpr.Literal(LiteralValue.String sep) ], LogicalTypes.String)))
 
         // ---------------------------------------------------------------------
         // Count / LongCount over Sequence Chain (e.g. g.Count(), g.Distinct().Count(), g.Count(predicate))

@@ -915,6 +915,9 @@ internal static class PolarsScalarLowerer
             case ({ IsListMean: true }, [var a]): return PolarsWrapper.ListMean(L(a));
             case ({ IsListMin: true }, [var a]): return PolarsWrapper.ListMin(L(a));
             case ({ IsListMax: true }, [var a]): return PolarsWrapper.ListMax(L(a));
+            // Null items left out with their separators: the engine's own rule.
+            case (ScalarFunction.ListJoin { skipNulls: true }, [var a, ScalarExpr.Literal { value: LiteralValue.String separator }]):
+                return PolarsWrapper.ListJoin(L(a), separator.Item, ignoreNulls: true);
             case ({ IsListJoin: true }, [var a, ScalarExpr.Literal { value: LiteralValue.String separator }]):
             {
                 // Elements join as their string form (an Enum as its name), a null as "".
@@ -923,7 +926,20 @@ internal static class PolarsScalarLowerer
             }
             case ({ IsListHead: true }, [var a, var c]): return PolarsWrapper.ListHead(L(a), L(c));
             case ({ IsListTail: true }, [var a, var c]): return PolarsWrapper.ListTail(L(a), L(c));
-            case ({ IsListSlice: true }, [var a, var offset, var length]): return PolarsWrapper.ListSlice(L(a), L(offset), L(length));
+            // An offset or a length below 0 is 0, and a null length gives a null list (SEMANTICS.md); the engine would
+            // count an offset from the list's end, and take a null length for the rest of the list.
+            case ({ IsListSlice: true }, [var a, var offset, var length]):
+            {
+                static ScalarExpr NotBelowZero(ScalarExpr count)
+                {
+                    if (count is ScalarExpr.Literal { value: LiteralValue.Int32 { Item: >= 0 } or LiteralValue.Int64 { Item: >= 0 } }) return count;
+                    var zero = ScalarExpr.NewLiteral(LiteralValue.NewInt64(0));
+                    return ScalarExpr.NewConditional(ScalarExpr.NewBinary(BinaryOp.Lt, count, zero), zero, count);
+                }
+
+                var sliced = PolarsWrapper.ListSlice(L(a), L(NotBelowZero(offset)), L(NotBelowZero(length)));
+                return length is ScalarExpr.Literal { value: not LiteralValue.Null } ? sliced : PolarsWrapper.IfElse(PolarsWrapper.IsNull(L(length)), PolarsWrapper.LitNull(), sliced);
+            }
             case ({ IsListUnique: true }, [var a]): return PolarsWrapper.ListEval(L(a), PolarsWrapper.ExprUnique(PolarsWrapper.Col("")));
             case ({ IsListReverse: true }, [var a]): return PolarsWrapper.ListEval(L(a), PolarsWrapper.Reverse(PolarsWrapper.Col("")));
             case ({ IsListSort: true }, [var a, ScalarExpr.Literal { value: LiteralValue.Bool descending }]):
@@ -931,6 +947,8 @@ internal static class PolarsScalarLowerer
                 return PolarsWrapper.ListSort(L(a), descending: descending.Item, nullsLast: descending.Item, maintainOrder: false);
             case ({ IsListIntersection: true }, [var a, var b]): return PolarsWrapper.ListSetIntersection(L(a), L(b));
             case ({ IsListUnion: true }, [var a, var b]): return PolarsWrapper.ListSetUnion(L(a), L(b));
+            // (The engine's list of lists is their items one behind another, null where one of them is null.)
+            case ({ IsListConcat: true }, [var a, var b]): return PolarsWrapper.ConcatList([L(a), L(b)]);
             case ({ IsListDifference: true }, [var a, var b]): return PolarsWrapper.ListSetDifference(L(a), L(b));
             case ({ IsListAny: true }, [var t, var condition]):
                 return PolarsWrapper.ListGet(PolarsWrapper.ListEval(L(t), PolarsWrapper.Any(L(condition), ignoreNulls: false)), PolarsWrapper.Lit(0), nullOnOob: true);

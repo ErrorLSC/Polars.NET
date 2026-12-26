@@ -73,10 +73,13 @@ internal sealed class ListExtremeStep(int target, int lists, bool greatest) : Ne
     protected override ColumnBlock Make(in ColumnBlock block, ReadOnlySpan<ulong> wanted, BlockScratch scratch) => ListBlocks.Extreme(block, greatest, wanted, scratch);
 }
 
-/// <summary>The strings of each list joined, <paramref name="separator"/> (UTF-8) between them.</summary>
-internal sealed class ListJoinStep(int target, int lists, byte[] separator) : NestedStep1(target, lists)
+/// <summary>
+/// The strings of each list joined, <paramref name="separator"/> (UTF-8) between them; a null item an empty string, or
+/// with <paramref name="skipNulls"/> left out.
+/// </summary>
+internal sealed class ListJoinStep(int target, int lists, byte[] separator, bool skipNulls) : NestedStep1(target, lists)
 {
-    protected override ColumnBlock Make(in ColumnBlock block, ReadOnlySpan<ulong> wanted, BlockScratch scratch) => ListBlocks.Join(block, separator, wanted, scratch);
+    protected override ColumnBlock Make(in ColumnBlock block, ReadOnlySpan<ulong> wanted, BlockScratch scratch) => ListBlocks.Join(block, separator, skipNulls, wanted, scratch);
 }
 
 /// <summary>Whether each list holds the value of a register; <paramref name="nullsEqual"/>: a null is held by a list with a null item.</summary>
@@ -130,6 +133,12 @@ internal sealed class ListSortStep(int target, int lists, bool descending, bool 
 internal sealed class ListSetStep(int target, int first, int second, ListBlocks.SetKind kind) : NestedStep2(target, first, second)
 {
     protected override ColumnBlock Make(in ColumnBlock first, in ColumnBlock second, ReadOnlySpan<ulong> wanted, BlockScratch scratch) => ListBlocks.Together(first, second, kind, wanted, scratch);
+}
+
+/// <summary>The items of a first list and behind them those of a second, every one.</summary>
+internal sealed class ListConcatStep(int target, int first, int second) : NestedStep2(target, first, second)
+{
+    protected override ColumnBlock Make(in ColumnBlock first, in ColumnBlock second, ReadOnlySpan<ulong> wanted, BlockScratch scratch) => ListBlocks.Concat(first, second, wanted, scratch);
 }
 
 /// <summary>A list of each row from registers, one an item; never null.</summary>

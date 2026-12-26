@@ -305,7 +305,9 @@ comes before true. (.NET's `Min` of floating values is NaN as soon as one is: th
 **`ListContains`** compares as values inside a value do (a NaN is found among NaNs, -0.0 is 0.0). Of a null list it is
 null. See the `nullsEqual` flag for a null value: with it, a list with a null item holds it; without, the answer is null.
 
-**`ListJoin`** of a null list is null; a null item is the empty string (see Null as the empty string).
+**`ListJoin`** of a null list is null; a null item is the empty string (see Null as the empty string). With its
+`skipNulls` flag (SQL's `array_to_string` and `string_agg`) a null item is left out, and its separator with it: a list
+without an item that is not null joins to the empty string.
 
 **`ListOf`** makes a list of its arguments, an item each, in their order: never null, a null argument a null item.
 
@@ -322,6 +324,8 @@ null. See the `nullsEqual` flag for a null value: with it, a list with a null it
 - `ListIntersection`, `ListUnion` and `ListDifference` give the items of the first list that the second holds too, those
   of the first and then those of the second it does not hold, and those of the first the second does not hold: each
   once, in the order of its first place. Null where either list is null.
+- `ListConcat` gives the items of the first list and behind them those of the second, every one as often as it stands
+  there. Null where either list is null.
 
 Strict materialization then reports a null that reaches a non-nullable member.
 

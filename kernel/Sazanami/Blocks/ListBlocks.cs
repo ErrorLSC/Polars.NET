@@ -323,9 +323,9 @@ internal static unsafe partial class ListBlocks
 
     /// <summary>
     /// The strings of each list one behind another with <paramref name="separator"/> between them, a null item as an empty
-    /// string: views, the long ones in the scratch.
+    /// string, or with <paramref name="skipNulls"/> left out with its separator: views, the long ones in the scratch.
     /// </summary>
-    public static ColumnBlock Join(in ColumnBlock lists, ReadOnlySpan<byte> separator, ReadOnlySpan<ulong> wanted, BlockScratch scratch)
+    public static ColumnBlock Join(in ColumnBlock lists, ReadOnlySpan<byte> separator, bool skipNulls, ReadOnlySpan<ulong> wanted, BlockScratch scratch)
     {
         int length = lists.Length;
         if (lists.Storage == StorageType.Null) return ColumnBlock.Nulls(length);
@@ -351,16 +351,22 @@ internal static unsafe partial class ListBlocks
         for (int i = 0; i < length; i++)
         {
             int start = written;
+            bool joined = false;
             if (Has(wanted, i) && IsValid(lists, i))
             {
                 for (int k = offsets[i] - first, end = offsets[i + 1] - first, from = k; k < end; k++)
                 {
-                    if (k > from)
+                    bool valid = IsValid(items, k);
+                    if (skipNulls && !valid) continue;
+                    // (With nulls skipped: behind an item written, which the bytes written since the row's start tell,
+                    // or an empty one, which they do not: the flag.)
+                    if (skipNulls ? joined : k > from)
                     {
                         separator.CopyTo(new Span<byte>(text + written, separator.Length));
                         written += separator.Length;
                     }
-                    if (!IsValid(items, k)) continue;
+                    joined = true;
+                    if (!valid) continue;
                     ReadOnlySpan<byte> item = items.Bytes(k);
                     item.CopyTo(new Span<byte>(text + written, item.Length));
                     written += item.Length;

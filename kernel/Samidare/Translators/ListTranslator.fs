@@ -595,7 +595,7 @@ module internal ListTranslator =
                 | None -> None
             | _ ->
                 match elementsOf target, sepOpt with
-                | Some t, Some sep -> Some(ScalarExpr.Function(ScalarFunction.ListJoin, [ t; ScalarExpr.Literal(LiteralValue.String sep) ], LogicalTypes.String))
+                | Some t, Some sep -> Some(ScalarExpr.Function(ScalarFunction.ListJoin false, [ t; ScalarExpr.Literal(LiteralValue.String sep) ], LogicalTypes.String))
                 | _ -> None
 
         | ListHead(target, countExpr) -> elementsAnd target countExpr |> Option.map (fun (t, c) -> ScalarExpr.Function(ScalarFunction.ListHead, [ t; elementCount c ], LogicalTypes.ListOfUnknown))

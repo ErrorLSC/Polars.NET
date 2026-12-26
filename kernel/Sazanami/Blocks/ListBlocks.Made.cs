@@ -255,6 +255,39 @@ internal static unsafe partial class ListBlocks
         fixed (ulong* bits = valid) return new ColumnBlock { Storage = StorageType.List, Values = made, Valid = bits, Length = length, Entries = together }; // scratch: native memory, whose address holds
     }
 
+    /// <summary>
+    /// For each row a list of the items of <paramref name="a"/> and behind them those of <paramref name="b"/> (lists of
+    /// items of one storage), every one. Null where either list is null.
+    /// </summary>
+    public static ColumnBlock Concat(in ColumnBlock a, in ColumnBlock b, ReadOnlySpan<ulong> wanted, BlockScratch scratch)
+    {
+        int length = a.Length;
+        if (a.Storage == StorageType.Null || b.Storage == StorageType.Null) return ColumnBlock.Nulls(length);
+        Span<ColumnBlock> items = scratch.Rent<ColumnBlock>(2);
+        items[0] = a.Items;
+        items[1] = b.Items;
+        int* x = (int*)a.Values, y = (int*)b.Values, made = scratch.RentPointer<int>(length + 1);
+        int firstA = length == 0 ? 0 : x[0], firstB = length == 0 ? 0 : y[0], most = items[0].Length + items[1].Length;
+        // (Every number is written before it is read: `total` of them.)
+        int* block = scratch.RentPointer<int>(Math.Max(1, most)), place = scratch.RentPointer<int>(Math.Max(1, most));
+        Span<ulong> valid = scratch.RentMask(length);
+        valid.Clear();
+        int total = 0;
+        for (int i = 0; i < length; i++)
+        {
+            made[i] = total;
+            if (!IsValid(a, i) || !IsValid(b, i)) continue;
+            valid[i >> 6] |= 1UL << (i & 63);
+            if (!Has(wanted, i)) continue;
+            for (int k = x[i] - firstA; k < x[i + 1] - firstA; k++) (block[total], place[total++]) = (0, k);
+            for (int k = y[i] - firstB; k < y[i + 1] - firstB; k++) (block[total], place[total++]) = (1, k);
+        }
+        made[length] = total;
+        ColumnBlock* together = scratch.RentPointer<ColumnBlock>(1);
+        *together = NestedBlocks.Gather(items, block, place, total, scratch);
+        fixed (ulong* bits = valid) return new ColumnBlock { Storage = StorageType.List, Values = made, Valid = bits, Length = length, Entries = together }; // scratch: native memory, whose address holds
+    }
+
     // Whether one of `sorted` (numbers of items of `among`, in the order of the rule) is an item equal to item `item` of `of`.
     private static bool Holds(in ColumnBlock among, ReadOnlySpan<int> sorted, in ColumnBlock of, int item)
     {

@@ -190,6 +190,39 @@ public unsafe class NestedKernelTests
         blocks.Close();
     }
 
+    /// <summary>
+    /// Two lists one behind another: every item of the first, then every one of the second, null ones and repeated ones too; null
+    /// where either list is null. From blocks that start inside their columns (the offsets do not start at 0).
+    /// </summary>
+    [Fact]
+    public void Concat_PutsTheSecondListsItemsBehindTheFirsts()
+    {
+        static IArrowArray Lists(long?[]?[] rows)
+        {
+            var values = new Int64Array.Builder();
+            int[] offsets = new int[rows.Length + 1];
+            byte[] valid = new byte[(rows.Length + 7) / 8];
+            for (int i = 0; i < rows.Length; i++)
+            {
+                offsets[i + 1] = offsets[i] + (rows[i]?.Length ?? 0);
+                if (rows[i] is not { } row) continue;
+                valid[i >> 3] |= (byte)(1 << (i & 7));
+                foreach (long? v in row) _ = v is { } some ? values.Append(some) : values.AppendNull();
+            }
+            ArrowBuffer[] buffers = [new ArrowBuffer(valid), new ArrowBuffer(MemoryMarshal.AsBytes(offsets.AsSpan()).ToArray())];
+            return ArrowArrayFactory.BuildArray(new ArrayData(new ListType(Int64Type.Default), rows.Length, rows.Count(static r => r is null), 0, buffers, [values.Build().Data]));
+        }
+        using IArrowArray left = Lists([[9], [1, null], null, [], [3, 3], [5]]), right = Lists([[9, 9], [null, 2], [1], [], null, [6, 7, 6]]);
+        using var scratch = new BlockScratch();
+        using var blocks = new ArrowBlocks();
+        blocks.Open([left, right], views: true);
+        var type = new ListType(Int64Type.Default);
+        ColumnBlock a = blocks.Block(0, 1, 5, scratch), b = blocks.Block(1, 1, 5, scratch);
+        Assert.Equal(["[1,null,null,2]", "null", "[]", "null", "[5,6,7,6]"], Rendered(type, ListBlocks.Concat(a, b, default, scratch), scratch));
+        Assert.Equal(["[null,2,1,null]", "null", "[]", "null", "[6,7,6,5]"], Rendered(type, ListBlocks.Concat(b, a, default, scratch), scratch));
+        blocks.Close();
+    }
+
     /// <summary>Inside a value every NaN is one value and -0.0 is 0.0; a null is a null's equal and no other's.</summary>
     [Fact]
     public void Equal_TakesNaNsAsOneValue_AndZerosAsOne()
