@@ -17,7 +17,10 @@ internal sealed unsafe class RowPlaces(bool last, bool skips) : IDisposable
     private int _count;
 
     /// <summary>The place of a group without a row: one that any row's is before (or behind, of a last one).</summary>
-    private Int128 None => last ? -1 : Int128.MaxValue;
+    public Int128 None => last ? -1 : Int128.MaxValue;
+
+    /// <summary>The places of the groups, for one that chooses the rows by more than their places and writes those it takes.</summary>
+    public Int128* Pointer => _places.Pointer;
 
     public Int128 this[int group] => _places.At(group);
 

@@ -30,6 +30,9 @@ public sealed partial class PlanTests
         (string Name, ScalarExpr)[] keys = [("i", Col("I")), ("t", Col("T")), ("s", Col("S"))];
         (string, ScalarExpr)[] all = [("n", Agg(AggKind.Len, null)), ("sum", Agg(AggKind.SumOrNull, Col("M"))), ("m", Agg(AggKind.Max, Col("L"))), ("a", Agg(AggKind.Mean, Col("D"))), ("d", Agg(AggKind.Count, Col("V"), true)), ("c", Agg(AggKind.Count, Col("I"))),
             ("first", Agg(AggKind.First, Col("V"))), ("last", Agg(AggKind.Last, Col("M"))), ("some", Agg(AggKind.LastNonNull, Col("V"))), ("least", Agg(AggKind.Min, Col("V"))),
+            // (The first and the last row in an order of few values: of the rows that tie, of finer groups made one, the first and the last by its place.)
+            ("by", Agg(AggKind.First, ScalarExpr.NewSortBy(Col("M"), ListModule.OfArray([new SortOrder(Col("L"), false, false)])))),
+            ("by last", Agg(AggKind.Last, ScalarExpr.NewSortBy(Col("I"), ListModule.OfArray([new SortOrder(Col("V"), true, false), new SortOrder(Col("L"), false, true)])))),
             ("mid", Agg(AggKind.Median, Col("L"))), ("part", Agg(AggKind.NewQuantile(0.3, QuantileMethod.Equiprobable), Col("M")))];
         WithRows(random, rows, source =>
         {

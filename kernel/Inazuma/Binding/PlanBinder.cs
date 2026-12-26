@@ -1024,12 +1024,18 @@ internal sealed partial class PlanBinder
                 case ScalarExpr.Aggregation { isDistinct: false, expr.Value: var written } pick
                     when (pick.kind.IsFirst || pick.kind.IsLast || pick.kind.IsFirstNonNull || pick.kind.IsLastNonNull) && (Step(written) is not null || Where(written) is not null) && ListOf(written) is { } rows:
                 {
-                    if (rows.Steps.Length == 0)
+                    // By a condition alone, or in one order of keys that are compared as the rows come, the rows are taken as they come: no
+                    // value but that of the row a group goes by is kept, and of an order the keys of that row.
+                    // (A list, a map or a struct is no value kept by a group's number: it is an item of the list below.)
+                    if (rows.Steps is [] or [{ Kind: RowStepKind.Sort }] && input.Expressions.TypeOf(rows.Value, input.Scope, node) is { } held && StorageTypes.TryOf(held) is not null
+                        && rows.Steps.SelectMany(static s => s.Of).All(k => k.Expr is ScalarExpr.Literal || input.Expressions.TypeOf(k.Expr, input.Scope, node) is { } type && ExpressionBinder.PicksBy(type)))
                     {
-                        // By the condition alone the rows are taken as they come, and no value but the one picked is kept.
                         ScalarExpr none = ScalarExpr.NewLiteral(LiteralValue.NewNull(LogicalTypes.Null));
-                        var read = (ScalarExpr.Aggregation)ScalarExpr.NewAggregation(pick.kind, FSharpOption<ScalarExpr>.Some(ScalarExpr.NewConditional(rows.Condition, rows.Value, none)), false);
-                        if (input.Expressions.Aggregate(read, input.Scope, node, e, rows.Condition) is { } picked) return Known(picked);
+                        ScalarExpr Read(ScalarExpr of) => rows.Condition is null ? of : ScalarExpr.NewConditional(rows.Condition, of, none);
+                        // (A key that is one value orders nothing.)
+                        SortOrder[] by = [.. rows.Steps.SelectMany(static s => s.Of).Where(static k => k.Expr is not ScalarExpr.Literal).Select(k => new SortOrder(Read(k.Expr), k.Descending, k.NullsLast))];
+                        var read = (ScalarExpr.Aggregation)ScalarExpr.NewAggregation(pick.kind, FSharpOption<ScalarExpr>.Some(Read(rows.Value)), false);
+                        if (input.Expressions.Aggregate(read, input.Scope, node, e, rows.Condition, by.Length == 0 ? [] : [new(RowStepKind.Sort, by)]) is { } picked) return Known(picked);
                         supported = false;
                         return e;
                     }

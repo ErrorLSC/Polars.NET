@@ -28,9 +28,11 @@ internal sealed partial class ExpressionBinder
     public Aggregate? Aggregate(ScalarExpr.Aggregation e, Scope scope, string node, ScalarExpr? whole = null, ScalarExpr? where = null, ReadOnlySpan<WrittenStep> steps = default)
     {
         List<RowStep> program = [];
+        // (A first or a last value is chosen by one order alone, with no value kept: other steps are a list's.)
+        bool picks = e.kind.IsFirst || e.kind.IsLast || e.kind.IsFirstNonNull || e.kind.IsLastNonNull;
         foreach (WrittenStep step in steps)
         {
-            if (!e.kind.IsList) return Refused();
+            if (!e.kind.IsList && !(picks && steps.Length == 1 && step.Kind == RowStepKind.Sort)) return Refused();
             List<ListKey> columns = [];
             foreach (SortOrder order in step.Of)
             {
@@ -42,6 +44,8 @@ internal sealed partial class ExpressionBinder
                     case RowStepKind.Keep when read is not BooleanType:
                     // (Values that are lists or structs are not told apart here yet.)
                     case RowStepKind.Once when StorageTypes.Carried(read) is not { } storage || !ListBlocks.HasOrder(storage) && storage != StorageType.Null:
+                        return Refused();
+                    case RowStepKind.Sort when picks && !PicksBy(read):
                         return Refused();
                     // The keys a list's values are put in order by: what rows are sorted by.
                     case RowStepKind.Sort when !CanBeKey(column, node):
@@ -108,7 +112,8 @@ internal sealed partial class ExpressionBinder
         bool Fails(ScalarExpr e) =>
             e is ScalarExpr.Cast { isStrict: true } c && !(c.targetType is LogicalType.Arrow { arrowType: var to } && TypeOf(c.expr) is { } from && Holds(to, from)) || ScalarExprOps.children(e).Any(Fails);
 
-        static bool Holds(IArrowType to, IArrowType from) => to is StringType or StringViewType or LargeStringType
+        // (Text of the values the engine writes as text: not of bytes, which may be none.)
+        static bool Holds(IArrowType to, IArrowType from) => to is StringType or StringViewType or LargeStringType && (TextBlocks.Shows(from) || from is StringType or StringViewType or LargeStringType)
             || from is IntegerType narrow && to is IntegerType wide && (narrow.IsSigned == wide.IsSigned ? wide.BitWidth >= narrow.BitWidth : !narrow.IsSigned && wide.BitWidth > narrow.BitWidth)
             || from is BooleanType && to is BooleanType or IntegerType
             || from is FloatType or HalfFloatType or DoubleType && to is DoubleType;
@@ -116,6 +121,13 @@ internal sealed partial class ExpressionBinder
 
     /// <summary>The type of an expression over the columns of <paramref name="scope"/>, which is not bound for it; null: it has none, or reads what the scope lacks.</summary>
     public IArrowType? TypeOf(ScalarExpr expression, Scope scope, string node) => InRegisters(expression, scope, node) is { } over ? TypeOf(over) : null;
+
+    /// <summary>
+    /// Whether the row a group goes by is chosen by keys of a type as the rows come, the keys of that row alone kept: values that
+    /// are compared one against another as a sort orders them (numbers, dates and times, decimals of 128 bits, texts, booleans).
+    /// </summary>
+    public static bool PicksBy(IArrowType type) => type is BooleanType or IntegerType or HalfFloatType or FloatType or DoubleType or Date32Type or Date64Type or TimestampType or Time32Type or Time64Type
+        or DurationType or Decimal128Type or StringType or StringViewType;
 
     private static bool Aggregates(AggKind kind, IArrowType type)
     {
