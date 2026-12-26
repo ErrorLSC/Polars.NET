@@ -11,7 +11,7 @@ namespace Kaminari.Sazanami.Blocks;
 /// whether it holds a value, its strings joined; and lists made of values of the row. A null list gives null. Each for
 /// the rows wanted alone (an empty <c>wanted</c>: every row); a row not wanted gets any value.
 /// </summary>
-internal static unsafe class ListBlocks
+internal static unsafe partial class ListBlocks
 {
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static bool Has(ReadOnlySpan<ulong> rows, int row) => NestedBlocks.Has(rows, row);
@@ -36,6 +36,9 @@ internal static unsafe class ListBlocks
             (StorageType.Int16, StorageType.Int64) => Sum<short, long, long>(lists, items, wanted, scratch),
             (StorageType.UInt16, StorageType.Int64) => Sum<ushort, long, long>(lists, items, wanted, scratch),
             (StorageType.Int32, StorageType.Int32) => Sum<int, int, int>(lists, items, wanted, scratch),
+            // Summed in a type that holds every sum of such items: the caller checks the total.
+            (StorageType.Int32, StorageType.Int64) => Sum<int, long, long>(lists, items, wanted, scratch),
+            (StorageType.Int64, StorageType.Int128) => Sum<long, Int128, Int128>(lists, items, wanted, scratch),
             (StorageType.UInt32, StorageType.UInt32) => Sum<uint, uint, uint>(lists, items, wanted, scratch),
             (StorageType.Int64, StorageType.Int64) => Sum<long, long, long>(lists, items, wanted, scratch),
             (StorageType.UInt64, StorageType.UInt64) => Sum<ulong, ulong, ulong>(lists, items, wanted, scratch),

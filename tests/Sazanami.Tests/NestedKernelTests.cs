@@ -170,6 +170,26 @@ public unsafe class NestedKernelTests
         blocks.Close();
     }
 
+    /// <summary>Floating items in order and each once: a null first, NaN the largest and one value, -0.0 and 0.0 one value, equal items as they were.</summary>
+    [Fact]
+    public void FloatingItems_AreOrderedAndToldApartByTheRuleOfValues()
+    {
+        double[] values = [double.NaN, 1, 99, -0.0, double.NaN, 0.0, -2];
+        byte[] valid = [0b1111011];
+        using var items = new DoubleArray(new ArrowBuffer(MemoryMarshal.AsBytes(values.AsSpan()).ToArray()), new ArrowBuffer(valid), values.Length, 1, 0);
+        int[] offsets = [0, 7];
+        using var lists = new ListArray(new ListType(DoubleType.Default), 1, new ArrowBuffer(MemoryMarshal.AsBytes(offsets.AsSpan()).ToArray()), items, ArrowBuffer.Empty, 0, 0);
+        using var scratch = new BlockScratch();
+        using var blocks = new ArrowBlocks();
+        blocks.Open([lists], views: true);
+        ColumnBlock all = blocks.Block(0, 0, 1, scratch);
+        var type = new ListType(DoubleType.Default);
+        Assert.Equal(["[null,-2,-0,0,1,NaN,NaN]"], Rendered(type, ListBlocks.Sort(all, descending: false, distinct: false, default, scratch), scratch));
+        Assert.Equal(["[NaN,NaN,1,-0,0,-2,null]"], Rendered(type, ListBlocks.Sort(all, descending: true, distinct: false, default, scratch), scratch));
+        Assert.Equal(["[NaN,1,null,-0,-2]"], Rendered(type, ListBlocks.Sort(all, descending: false, distinct: true, default, scratch), scratch));
+        blocks.Close();
+    }
+
     /// <summary>Inside a value every NaN is one value and -0.0 is 0.0; a null is a null's equal and no other's.</summary>
     [Fact]
     public void Equal_TakesNaNsAsOneValue_AndZerosAsOne()
