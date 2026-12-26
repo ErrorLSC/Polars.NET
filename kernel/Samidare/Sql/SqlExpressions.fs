@@ -56,7 +56,7 @@ module internal SqlExpressions =
 
     let private aggregateNames =
         set [ "count"; "sum"; "avg"; "min"; "max"; "stddev"; "stddev_samp"; "stddev_pop"; "variance"; "var_samp"; "var_pop"
-              "median"; "quantile_cont"; "quantile_disc"; "bool_and"; "bool_or"; "every"; "any_value"; "count_if" ]
+              "median"; "quantile_cont"; "quantile_disc"; "bool_and"; "bool_or"; "every"; "any_value"; "count_if"; "approx_count_distinct" ]
     let private rankNames = set [ "rank"; "dense_rank"; "row_number" ]
     /// Window functions placing a row among its partition's rows.
     let private distributionNames = set [ "ntile"; "percent_rank"; "cume_dist" ]
@@ -70,7 +70,9 @@ module internal SqlExpressions =
               "floor"; "ceil"; "ceiling"; "trunc"; "sign"; "mod"; "sqrt"; "cbrt"; "exp"; "ln"; "log"; "log10"; "log2"; "power"; "pow"; "pi"; "degrees"; "radians"
               "sin"; "cos"; "tan"; "asin"; "acos"; "atan"; "atan2"; "sinh"; "cosh"; "tanh"
               "date_trunc"; "date_part"; "datepart"; "date_diff"; "datediff"; "last_day"
-              "year"; "quarter"; "month"; "day"; "dayofmonth"; "dayofweek"; "dayofyear"; "hour"; "minute"; "second" ]
+              "year"; "quarter"; "month"; "day"; "dayofmonth"; "dayofweek"; "dayofyear"; "hour"; "minute"; "second"
+              "week"; "weekofyear"; "isoyear"; "yearweek"; "decade"; "century"; "millennium"; "millisecond"; "microsecond"; "epoch"; "epoch_ms"
+              "dayname"; "monthname"; "lcase"; "ucase"; "prefix"; "suffix"; "bit_length"; "cot"; "isinf"; "isfinite" ]
 
     let private functionName (call: SqlFunctionCall) =
         match call.Name with
@@ -261,11 +263,26 @@ module internal SqlExpressions =
         if not (SqlTypes.isNumeric v.Type || SqlTypes.isNull v.Type) then
             fail binder span $"{what} needs a number, not a value of type {SqlTypes.display v.Type}" None
 
-    /// The fields EXTRACT and date_part() read.
-    let private dateFields = "YEAR, QUARTER, MONTH, DAY, DOY, DOW, ISODOW, HOUR, MINUTE, SECOND"
+    /// date_trunc(), date_diff() and the fields counted from 1970 or from a minute's start read a timestamp's ticks, which are UTC's: a timestamp in another time zone is
+    /// refused, its days and hours being the zone's.
+    let private expectNoZone (binder: SqlBinder) (span: SqlSpan) (what: string) (v: SqlValue) =
+        match v.Type with
+        | LogicalType.Arrow(:? Apache.Arrow.Types.TimestampType as ts) when
+            not (String.IsNullOrEmpty ts.Timezone || ts.Timezone = "UTC" || ts.Timezone = "Etc/UTC" || ts.Timezone = "+00:00")
+            ->
+            fail binder span $"{what} of a timestamp in the time zone {ts.Timezone} is not supported" (Some "Convert it to a timestamp without a time zone first.")
+        | _ -> ()
 
-    /// A field of a date or a timestamp as an INTEGER: `EXTRACT(field FROM v)`, `date_part('field', v)`, `year(v)`.
-    /// DOW counts from Sunday, 0; ISODOW from Monday, 1.
+    /// The fields EXTRACT and date_part() read.
+    let private dateFields =
+        "YEAR, ISOYEAR, QUARTER, MONTH, WEEK, YEARWEEK, DAY, DOY, DOW, ISODOW, HOUR, MINUTE, SECOND, MILLISECOND, MICROSECOND, EPOCH, DECADE, CENTURY, MILLENNIUM"
+
+    /// A field of a date or a timestamp: `EXTRACT(field FROM v)`, `date_part('field', v)`, `year(v)`. An INTEGER, but
+    /// EPOCH, a DOUBLE: the seconds since 1970-01-01 00:00:00, with their fraction.
+    /// DOW counts from Sunday, 0; ISODOW from Monday, 1. WEEK is ISO 8601's: weeks start on Monday, and a year's first
+    /// week is the one its first Thursday lies in, so a year's first days may be in week 52 or 53 of the year before and
+    /// its last ones in week 1 of the next; ISOYEAR is the year that week belongs to, YEARWEEK both (202501).
+    /// MILLISECOND and MICROSECOND count from the start of the minute, the seconds included (56789 at 13:45:56.789).
     let private datePartOf (binder: SqlBinder) (span: SqlSpan) (operandSpan: SqlSpan) (what: string) (field: string) (v: SqlValue) : SqlValue =
         let kind = SqlTypes.classify v.Type
         match kind with
@@ -278,39 +295,72 @@ module internal SqlExpressions =
             let timePart (f: ScalarFunction) =
                 if kind = SqlTypeClass.Date then SqlFunctions.datePart f (ScalarExpr.Cast(v.Expr, LogicalTypes.Datetime, false)) else part f
             let int32 (n: int) = lit (LiteralValue.Int32 n)
-            let e =
-                match field with
-                | "YEAR" -> part ScalarFunction.DtYear
-                | "MONTH" -> part ScalarFunction.DtMonth
-                | "DAY" -> part ScalarFunction.DtDay
-                | "HOUR" -> timePart ScalarFunction.DtHour
-                | "MINUTE" -> timePart ScalarFunction.DtMinute
-                | "SECOND" -> timePart ScalarFunction.DtSecond
-                | "DOY"
-                | "DAYOFYEAR" -> part ScalarFunction.DtOrdinalDay
-                | "QUARTER" -> ScalarExpr.Binary(BinaryOp.TruncatedDivide, ScalarExpr.Binary(BinaryOp.Add, part ScalarFunction.DtMonth, int32 2), int32 3)
-                | "DOW"
-                | "DAYOFWEEK" -> ScalarExpr.Binary(BinaryOp.Modulo, part ScalarFunction.DtWeekday, int32 7)
-                | "ISODOW" -> part ScalarFunction.DtWeekday
-                | _ -> fail binder span $"{what} does not read {field}" (Some $"Fields: {dateFields}.")
-            if kind = SqlTypeClass.Null then nullOf LogicalTypes.Int32 else value e LogicalTypes.Int32
+            let int64 (n: int64) = lit (LiteralValue.Int64 n)
+            let bin (op: BinaryOp) (a: ScalarExpr) (b: ScalarExpr) = ScalarExpr.Binary(op, a, b)
+            /// The microseconds since 1970-01-01 00:00:00.
+            let micros = ScalarExpr.Cast(ScalarExpr.Cast(v.Expr, LogicalTypes.Datetime, false), LogicalTypes.Int64, false)
+            /// The microseconds since the minute's start (also of the instants before 1970).
+            let inMinute = bin BinaryOp.Subtract micros (bin BinaryOp.Multiply (bin BinaryOp.FloorDivide micros (int64 60_000_000L)) (int64 60_000_000L))
+            let day = if kind = SqlTypeClass.Timestamp then ScalarExpr.Function(ScalarFunction.DtDate, [ v.Expr ], LogicalTypes.Date) else v.Expr
+            /// The Thursday of the date's week (Monday to Sunday): the ISO week is counted in its year.
+            let thursday = SqlFunctions.dateOfDays (bin BinaryOp.Add (bin BinaryOp.Subtract (SqlFunctions.daysOf day) (part ScalarFunction.DtWeekday)) (int32 4))
+            let isoYear = SqlFunctions.datePart ScalarFunction.DtYear thursday
+            let isoWeek = bin BinaryOp.Add (bin BinaryOp.TruncatedDivide (bin BinaryOp.Subtract (SqlFunctions.datePart ScalarFunction.DtOrdinalDay thursday) (int32 1)) (int32 7)) (int32 1)
+            /// The years in spans of `n`, the first one the years 1 to n.
+            let spanOf (n: int) = bin BinaryOp.TruncatedDivide (bin BinaryOp.Add (part ScalarFunction.DtYear) (int32 (n - 1))) (int32 n)
+            match field with
+            | "EPOCH"
+            | "MILLISECOND"
+            | "MICROSECOND" -> expectNoZone binder operandSpan $"{what} reading {field}" v
+            | _ -> ()
+            match field with
+            | "EPOCH" ->
+                let seconds =
+                    if kind = SqlTypeClass.Date then
+                        bin BinaryOp.Multiply (ScalarExpr.Cast(SqlFunctions.daysOf v.Expr, LogicalTypes.Float64, false)) (lit (LiteralValue.Float64 86_400.0))
+                    else bin BinaryOp.Divide (ScalarExpr.Cast(micros, LogicalTypes.Float64, false)) (lit (LiteralValue.Float64 1_000_000.0))
+                if kind = SqlTypeClass.Null then nullOf LogicalTypes.Float64 else value seconds LogicalTypes.Float64
+            | _ ->
+                let e =
+                    match field with
+                    | "YEAR" -> part ScalarFunction.DtYear
+                    | "MONTH" -> part ScalarFunction.DtMonth
+                    | "DAY" -> part ScalarFunction.DtDay
+                    | "HOUR" -> timePart ScalarFunction.DtHour
+                    | "MINUTE" -> timePart ScalarFunction.DtMinute
+                    | "SECOND" -> timePart ScalarFunction.DtSecond
+                    | "MILLISECOND" -> ScalarExpr.Cast(bin BinaryOp.TruncatedDivide inMinute (int64 1_000L), LogicalTypes.Int32, false)
+                    | "MICROSECOND" -> ScalarExpr.Cast(inMinute, LogicalTypes.Int32, false)
+                    | "DOY"
+                    | "DAYOFYEAR" -> part ScalarFunction.DtOrdinalDay
+                    | "QUARTER" -> bin BinaryOp.TruncatedDivide (bin BinaryOp.Add (part ScalarFunction.DtMonth) (int32 2)) (int32 3)
+                    | "DOW"
+                    | "DAYOFWEEK" -> bin BinaryOp.Modulo (part ScalarFunction.DtWeekday) (int32 7)
+                    | "ISODOW" -> part ScalarFunction.DtWeekday
+                    | "WEEK"
+                    | "WEEKOFYEAR" -> isoWeek
+                    | "ISOYEAR" -> isoYear
+                    | "YEARWEEK" -> bin BinaryOp.Add (bin BinaryOp.Multiply isoYear (int32 100)) isoWeek
+                    | "DECADE" -> bin BinaryOp.TruncatedDivide (part ScalarFunction.DtYear) (int32 10)
+                    | "CENTURY" -> spanOf 100
+                    | "MILLENNIUM" -> spanOf 1000
+                    | _ -> fail binder span $"{what} does not read {field}" (Some $"Fields: {dateFields}.")
+                if kind = SqlTypeClass.Null then nullOf LogicalTypes.Int32 else value e LogicalTypes.Int32
         | _ -> fail binder operandSpan $"{what} needs a date or a timestamp, not {SqlTypes.display v.Type}" None
+
+    /// The English name of the day of the week or of the month a part counts from 1 (Monday, January).
+    let private nameOf (names: string list) (part: ScalarExpr) : ScalarExpr =
+        List.foldBack
+            (fun (number: int, name: string) (otherwise: ScalarExpr) ->
+                ScalarExpr.Conditional(ScalarExpr.Binary(BinaryOp.Eq, part, lit (LiteralValue.Int32 number)), lit (LiteralValue.String name), otherwise))
+            (names |> List.mapi (fun i name -> i + 1, name))
+            (lit (LiteralValue.Null LogicalTypes.String))
 
     /// The ticks of a second in a timestamp type.
     let private ticksPerSecond (t: LogicalType) : int64 =
         match t with
         | LogicalType.Arrow(:? Apache.Arrow.Types.TimestampType as ts) -> Kaminari.Sazanami.Arrow.TypeSystem.ArrowTypes.UnitsPerSecond ts.Unit
         | _ -> 1_000_000L
-
-    /// date_trunc() and date_diff() count a timestamp's ticks, which are UTC's: a timestamp in another time zone is
-    /// refused, its days and hours being the zone's.
-    let private expectNoZone (binder: SqlBinder) (span: SqlSpan) (what: string) (v: SqlValue) =
-        match v.Type with
-        | LogicalType.Arrow(:? Apache.Arrow.Types.TimestampType as ts) when
-            not (String.IsNullOrEmpty ts.Timezone || ts.Timezone = "UTC" || ts.Timezone = "Etc/UTC" || ts.Timezone = "+00:00")
-            ->
-            fail binder span $"{what} of a timestamp in the time zone {ts.Timezone} is not supported" (Some "Convert it to a timestamp without a time zone first.")
-        | _ -> ()
 
     let private dateOf (v: SqlValue) : ScalarExpr =
         match SqlTypes.classify v.Type with
@@ -949,9 +999,12 @@ module internal SqlExpressions =
         let asBigint (e: ScalarExpr) = ScalarExpr.Cast(e, LogicalTypes.Int64, false)
         match name with
         | "count" when call.Star -> value (asBigint (ScalarExpr.Aggregation(AggKind.Len, None, false))) LogicalTypes.Int64
-        | "count" ->
+        | "approx_count_distinct" when call.Star -> fail binder span "approx_count_distinct(*) is not an aggregate; only count(*) is" None
+        | "count"
+        | "approx_count_distinct" ->
             let v = single ()
-            if distinct then
+            // (The distinct values are counted exactly, which an approximate count may be.)
+            if distinct || name = "approx_count_distinct" then
                 // The IR's distinct count counts null as a value; SQL's skips it.
                 let distinctCount = asBigint (ScalarExpr.Aggregation(AggKind.Count, Some v.Expr, true))
                 let anyNull =
@@ -1350,9 +1403,11 @@ module internal SqlExpressions =
             arity [ 1 ]
             text (fn ScalarFunction.Reverse [ textArg 0 ] LogicalTypes.String)
         | "starts_with"
-        | "ends_with" ->
+        | "ends_with"
+        | "prefix"
+        | "suffix" ->
             arity [ 2 ]
-            value (fn (if name = "starts_with" then ScalarFunction.StartsWith else ScalarFunction.EndsWith) [ textArg 0; textArg 1 ] LogicalTypes.Boolean) LogicalTypes.Boolean
+            value (fn (if name = "starts_with" || name = "prefix" then ScalarFunction.StartsWith else ScalarFunction.EndsWith) [ textArg 0; textArg 1 ] LogicalTypes.Boolean) LogicalTypes.Boolean
         | "contains" ->
             arity [ 2 ]
             value (fn ScalarFunction.StrContains [ textArg 0; textArg 1; lit (LiteralValue.Bool true) ] LogicalTypes.Boolean) LogicalTypes.Boolean
@@ -1471,10 +1526,44 @@ module internal SqlExpressions =
         | "datepart" ->
             arity [ 2 ]
             datePartOf binder call.Arguments.[0].Span call.Arguments.[1].Span $"{name}()" ((stringLiteral 0).ToUpperInvariant()) args.[1]
-        | "year" | "quarter" | "month" | "day" | "dayofmonth" | "dayofweek" | "dayofyear" | "hour" | "minute" | "second" ->
+        | "year" | "quarter" | "month" | "day" | "dayofmonth" | "dayofweek" | "dayofyear" | "hour" | "minute" | "second"
+        | "week" | "weekofyear" | "isoyear" | "yearweek" | "decade" | "century" | "millennium" | "millisecond" | "microsecond" | "epoch" ->
             arity [ 1 ]
             let field = if name = "dayofmonth" then "DAY" else name.ToUpperInvariant()
             datePartOf binder span call.Arguments.[0].Span $"{name}()" field args.[0]
+        | "epoch_ms" ->
+            // The milliseconds since 1970-01-01 00:00:00, a BIGINT; those begun before it are counted down.
+            arity [ 1 ]
+            match SqlTypes.classify args.[0].Type with
+            | SqlTypeClass.Date
+            | SqlTypeClass.Timestamp ->
+                expectNoZone binder call.Arguments.[0].Span "epoch_ms()" args.[0]
+                let micros = ScalarExpr.Cast(ScalarExpr.Cast(args.[0].Expr, LogicalTypes.Datetime, false), LogicalTypes.Int64, false)
+                value (ScalarExpr.Binary(BinaryOp.FloorDivide, micros, lit (LiteralValue.Int64 1_000L))) LogicalTypes.Int64
+            | SqlTypeClass.Null -> nullOf LogicalTypes.Int64
+            | _ -> fail binder call.Arguments.[0].Span $"epoch_ms() takes a date or a timestamp, not {SqlTypes.display args.[0].Type}" None
+        | "dayname"
+        | "monthname" ->
+            // English names, whatever the machine's language.
+            arity [ 1 ]
+            let names, field =
+                if name = "dayname" then [ "Monday"; "Tuesday"; "Wednesday"; "Thursday"; "Friday"; "Saturday"; "Sunday" ], "ISODOW"
+                else [ "January"; "February"; "March"; "April"; "May"; "June"; "July"; "August"; "September"; "October"; "November"; "December" ], "MONTH"
+            text (nameOf names (datePartOf binder span call.Arguments.[0].Span $"{name}()" field args.[0]).Expr)
+        | "bit_length" ->
+            arity [ 1 ]
+            let bytes = ScalarExpr.Cast(fn ScalarFunction.LenBytes [ textArg 0 ] LogicalTypes.UInt32, LogicalTypes.Int64, false)
+            value (ScalarExpr.Binary(BinaryOp.Multiply, bytes, lit (LiteralValue.Int64 8L))) LogicalTypes.Int64
+        | "cot" ->
+            arity [ 1 ]
+            double (ScalarExpr.Binary(BinaryOp.Divide, lit (LiteralValue.Float64 1.0), fn ScalarFunction.Tan [ doubleArg 0 ] LogicalTypes.Float64))
+        | "isinf"
+        | "isfinite" ->
+            // NaN is neither: it is above every number, infinity too, and equal to itself alone.
+            arity [ 1 ]
+            let size = ScalarExpr.Unary(UnaryOp.Abs, doubleArg 0)
+            let infinity = lit (LiteralValue.Float64 Double.PositiveInfinity)
+            value (ScalarExpr.Binary((if name = "isinf" then BinaryOp.Eq else BinaryOp.Lt), size, infinity)) LogicalTypes.Boolean
         | "date_diff"
         | "datediff" ->
             arity [ 3 ]
@@ -1502,10 +1591,12 @@ module internal SqlExpressions =
             let rounded = SchemaInference.roundedType (int64 digits) args.[0].Type
             value (ScalarExpr.Function(ScalarFunction.Round RoundMode.HalfAwayFromZero, [ args.[0].Expr; lit (LiteralValue.Int32 digits) ], rounded)) rounded
         | "upper"
-        | "lower" ->
+        | "lower"
+        | "ucase"
+        | "lcase" ->
             arity [ 1 ]
             let s = asText binder call.Arguments.[0] args.[0]
-            value (ScalarExpr.Function((if name = "upper" then ScalarFunction.ToUpper else ScalarFunction.ToLower), [ s.Expr ], LogicalTypes.String)) LogicalTypes.String
+            value (ScalarExpr.Function((if name = "upper" || name = "ucase" then ScalarFunction.ToUpper else ScalarFunction.ToLower), [ s.Expr ], LogicalTypes.String)) LogicalTypes.String
         | "length"
         | "char_length"
         | "character_length" ->

@@ -42,6 +42,16 @@ public class SqlFunctionTests
         var truncated = TpcdsSqlResultTests.Run(catalog, "SELECT date_trunc('month', d) AS a, date_trunc('hour', d) AS b FROM (VALUES (DATE '2024-02-29')) w(d)");
         Assert.IsType<DateOnly>(truncated[0][0]);
         Assert.IsType<DateTime>(truncated[0][1]);
+        // The milliseconds since 1970 are counted down for an instant before it, as date_trunc() does and as a timestamp of
+        // nanoseconds is read in microseconds (DuckDB: towards zero, 0);
+        // the cotangent of 0 is infinite, as a division by 0.0 is (DuckDB: an error).
+        var before = TpcdsSqlResultTests.Run(catalog, "SELECT epoch_ms(TIMESTAMP '1969-12-31 23:59:59.9995') AS a, cot(0.0) AS b, isinf(cot(0.0)) AS c");
+        Assert.Equal(-1L, Convert.ToInt64(before[0][0]));
+        Assert.Equal(double.PositiveInfinity, Convert.ToDouble(before[0][1]));
+        Assert.True((bool)before[0][2]!);
+        // A field of NULL is NULL, the epoch a DOUBLE; a name of NULL too.
+        var ofNull = Assert.Single(TpcdsSqlResultTests.Run(catalog, "SELECT week(NULL) AS a, epoch(NULL) AS b, dayname(NULL) AS c, epoch_ms(NULL) AS d, isinf(NULL) AS e"));
+        Assert.All(ofNull, Assert.Null);
         var unknown = TpcdsSqlResultTests.Run(catalog, "SELECT g, count_if(d > 1) AS n FROM t GROUP BY g ORDER BY g");
         Assert.Equal([2L, 1L, 0L], unknown.Select(row => Convert.ToInt64(row[1])));
         Assert.Null(none[0][1]);

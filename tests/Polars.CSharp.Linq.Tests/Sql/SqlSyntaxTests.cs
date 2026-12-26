@@ -58,8 +58,9 @@ public class SqlSyntaxTests
     [InlineData("SELECT lpad(s, 5, 'ab') FROM t", "lpad() pads with one character, not with 'ab'")]
     [InlineData("SELECT trim(s, label) FROM t NATURAL JOIN u", "Argument 2 of trim() must be text written as a literal")]
     [InlineData("SELECT date_trunc('century', DATE '2024-01-01')", "'CENTURY' is not a unit of date_trunc()")]
-    [InlineData("SELECT date_part('epoch', DATE '2024-01-01')", "date_part() does not read EPOCH")]
-    [InlineData("SELECT EXTRACT(WEEK FROM DATE '2024-01-01')", "EXTRACT does not read WEEK")]
+    [InlineData("SELECT date_part('era', DATE '2024-01-01')", "date_part() does not read ERA")]
+    [InlineData("SELECT EXTRACT(JULIAN FROM DATE '2024-01-01')", "EXTRACT does not read JULIAN")]
+    [InlineData("SELECT approx_count_distinct(*) FROM t", "approx_count_distinct(*) is not an aggregate; only count(*) is")]
     [InlineData("SELECT floor(s) FROM t", "floor() needs a number")]
     [InlineData("SELECT strpos(o, 'a') FROM t", "Argument 1 of strpos() is text, not a value of type INTEGER")]
     public void Refuses_by_name(string sql, string message)

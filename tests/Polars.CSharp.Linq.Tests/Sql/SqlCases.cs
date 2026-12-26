@@ -14,6 +14,10 @@ public static class SqlCases
         + "(DATE '2024-01-01', TIMESTAMP '2024-01-01 00:00:00'), (DATE '1969-07-20', TIMESTAMP '1969-07-20 20:17:40.5'), (NULL, NULL), "
         + "(DATE '2021-08-15', TIMESTAMP '2021-08-15 06:00:00')) w(d, ts)";
 
+    internal const string Weeks =
+        "(VALUES (DATE '2024-12-30'), (DATE '2021-01-01'), (DATE '2020-12-31'), (DATE '2023-01-01'), (DATE '2026-01-01'), (DATE '2018-12-31'), (DATE '2016-01-03'), "
+        + "(DATE '2000-12-31'), (DATE '2001-01-01'), (DATE '1969-07-20'), (DATE '0401-10-31'), (DATE '0009-06-15'), (NULL)) w(d)";
+
     internal const string SyntaxTexts = "(VALUES ('  héllo wörld  '), ('xxabcxx'), (''), (NULL), ('a b a b')) w(s)";
 
     /// <summary>
@@ -60,6 +64,22 @@ public static class SqlCases
         "SELECT g, any_value(k) AS a, any_value(d) AS b FROM t WHERE o > 1 GROUP BY g ORDER BY g",
         "SELECT median(k) AS a, bool_and(k > 5) AS b, bool_or(k > 5) AS c, any_value(k) AS d, quantile_cont(k, 0.5) AS f FROM t WHERE o > 9",
         "SELECT g, o, median(o) OVER (PARTITION BY g) AS a, bool_or(k IS NULL) OVER (PARTITION BY g) AS b, count_if(d > 1) OVER (ORDER BY g, o) AS c, count_if(k = 2) OVER () AS e FROM t ORDER BY g, o",
+        // ISO weeks around a year's ends (a year's first days in week 52 or 53 of the year before, its last ones in week 1 of
+        // the next), the week's year, and both; decades, centuries and millennia (2000 ends its own); names of days and months.
+        $"SELECT d, week(d) AS a, weekofyear(d) AS b, isoyear(d) AS c, yearweek(d) AS e, EXTRACT(WEEK FROM d) AS f, date_part('isoyear', d) AS h, decade(d) AS i, century(d) AS j, millennium(d) AS k, dayname(d) AS l, monthname(d) AS m FROM {Weeks} ORDER BY d",
+        $"SELECT ts, week(ts) AS a, isoyear(ts) AS b, yearweek(ts) AS c, century(ts) AS e, dayname(ts) AS f, monthname(ts) AS h, EXTRACT(DECADE FROM ts) AS i, date_part('yearweek', d) AS j, week(d) * 100 + isoyear(d) AS k FROM {Days} ORDER BY ts",
+        // The seconds since 1970 with their fraction, also before it; the milliseconds and microseconds of a minute, its
+        // seconds included; a date's are those of its midnight.
+        $"SELECT ts, epoch(ts) AS a, epoch(d) AS b, EXTRACT(EPOCH FROM ts) AS c, millisecond(ts) AS e, microsecond(ts) AS f, date_part('millisecond', d) AS h, microsecond(d) AS i, epoch_ms(ts) AS j, epoch_ms(d) AS k, millisecond(ts) + microsecond(ts) AS l FROM {Days} ORDER BY ts",
+        "SELECT ts, v, epoch(ts) AS a, epoch_ms(ts) AS b, millisecond(ts) AS c, week(ts) AS e, dayname(ts) AS f FROM n ORDER BY ts, v",
+        // Other names of functions; a text's bits; the cotangent; whether a number is infinite, or neither that nor NaN.
+        $"SELECT s, lcase(s) AS a, ucase(s) AS b, prefix(s, 'xx') AS c, suffix(s, 'c') AS e, bit_length(s) AS f FROM {Texts} ORDER BY s",
+        "SELECT f, i, isinf(f) AS a, isfinite(f) AS b, isinf(i) AS c, isfinite(v) AS e FROM num ORDER BY v",
+        "SELECT v, cot(v) AS a, cot(CAST(v AS DOUBLE)) AS b, cot(CAST(v * 2 AS INTEGER)) AS c FROM (VALUES (0.5), (1.0), (-2), (NULL), (4)) w(v) ORDER BY v",
+        // Distinct values counted, nulls not: exactly.
+        "SELECT g, approx_count_distinct(k) AS a, approx_count_distinct(s) AS b, approx_count_distinct(o) AS c, approx_count_distinct(k) FILTER (WHERE o > 1) AS e FROM t GROUP BY g ORDER BY g",
+        "SELECT approx_count_distinct(g) AS a, approx_count_distinct(k) AS b FROM t WHERE o > 9",
+        "SELECT g, o, approx_count_distinct(k) OVER (PARTITION BY g) AS a, approx_count_distinct(s) OVER () AS b, count(DISTINCT k) OVER (PARTITION BY g) AS c FROM t ORDER BY g, o",
         // Windows: n buckets as even as they go (more buckets than rows, one bucket), the share of rows before a row and up
         // to it with its peers; keys with ties and nulls, in both directions; partitions of one row.
         "SELECT g, o, ntile(2) OVER (ORDER BY g, o) AS a, ntile(4) OVER (ORDER BY g DESC, o) AS b, ntile(1) OVER (ORDER BY o) AS c, ntile(9) OVER (ORDER BY g, o) AS d, ntile(2) OVER (PARTITION BY g ORDER BY o) AS e, ntile(3) OVER (PARTITION BY o ORDER BY g DESC) AS f FROM t ORDER BY g, o",
