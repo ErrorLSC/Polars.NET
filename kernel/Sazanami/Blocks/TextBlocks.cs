@@ -11,7 +11,7 @@ using Kaminari.Sazanami.Text;
 namespace Kaminari.Sazanami.Blocks;
 
 /// <summary>Kernels over blocks of strings, held as views.</summary>
-internal static unsafe class TextBlocks
+internal static unsafe partial class TextBlocks
 {
     /// <summary>
     /// Of each string the <paramref name="count"/> characters (code points) after the first <paramref name="start"/>, or
