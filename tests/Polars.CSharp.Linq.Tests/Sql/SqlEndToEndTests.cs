@@ -11,6 +11,7 @@ namespace Polars.CSharp.Linq.Tests.Sql;
 /// ranks, outer joins, grouping sets, casts and string functions. Rows compare as in TpcdsSqlResultTests.
 /// </summary>
 [Trait("Category", "Sql")]
+[Collection(SqlTables.Collection)]
 public class SqlEndToEndTests
 {
     /// Tables written as Parquet by DuckDB, read by both sides.
@@ -348,3 +349,17 @@ public class SqlEndToEndTests
         Assert.True(difference is null, $"{difference}; {expected.Count} rows expected, {actual.Count} given");
     }
 }
+
+/// <summary>The directory of <see cref="SqlEndToEndTests.Data"/> is deleted when the classes reading it are done.</summary>
+public sealed class SqlTables : IDisposable
+{
+    public const string Collection = "SQL tables";
+
+    public void Dispose()
+    {
+        if (SqlEndToEndTests.Data.IsValueCreated) Directory.Delete(SqlEndToEndTests.Data.Value.Dir, recursive: true);
+    }
+}
+
+[CollectionDefinition(SqlTables.Collection)]
+public sealed class SqlTablesCollection : ICollectionFixture<SqlTables>;

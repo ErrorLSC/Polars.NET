@@ -11,8 +11,17 @@ namespace Polars.CSharp.Linq.Tests.Sql;
 /// maps entry-order sensitive, as Polars and DuckDB compare them. Rows compared with DuckDB where it means the same.
 /// </summary>
 [Trait("Category", "Sql")]
-public class SqlMapTests
+public class SqlMapTests : IClassFixture<SqlMapTests.Tables>
 {
+    /// The directory of the table is deleted when the class is done.
+    public sealed class Tables : IDisposable
+    {
+        public void Dispose()
+        {
+            if (Data.IsValueCreated) Directory.Delete(Data.Value.Dir, recursive: true);
+        }
+    }
+
     /// A table of maps written as Parquet by DuckDB (Parquet MAP columns), read by both sides.
     static readonly Lazy<(string Dir, ISqlCatalog Catalog)> Data = new(() =>
     {

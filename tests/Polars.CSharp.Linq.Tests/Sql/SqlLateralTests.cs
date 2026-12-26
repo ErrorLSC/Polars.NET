@@ -8,6 +8,7 @@ namespace Polars.CSharp.Linq.Tests.Sql;
 /// LATERAL alone), and what is refused.
 /// </summary>
 [Trait("Category", "Sql")]
+[Collection(SqlTables.Collection)]
 public class SqlLateralTests
 {
     [Theory]
