@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Compute;
@@ -215,9 +216,68 @@ internal sealed class RowGatherer : IDisposable
     }
 
     /// <summary>The rows of <paramref name="pieces"/> in one: itself where it is alone, else copied, and the pieces stay the caller's.</summary>
-    public static RecordBatch Together(List<RecordBatch> pieces, int threads) => pieces.Count == 1 ? pieces[0]
-        : pieces[0].ColumnCount == 0 ? new(pieces[0].Schema, [], pieces.Sum(static p => p.Length))
-        : ArrowConcat.Concatenate(pieces, threads);
+    /// <exception cref="NotSupportedException">The items of a column of lists would pass <paramref name="itemBytes"/> (what a buffer holds) in the one batch.</exception>
+    public static RecordBatch Together(List<RecordBatch> pieces, int threads, long itemBytes = BlockAppender.MostItemBytes)
+    {
+        if (pieces.Count == 1) return pieces[0];
+        if (pieces[0].ColumnCount == 0) return new(pieces[0].Schema, [], pieces.Sum(static p => p.Length));
+        for (int c = 0; c < pieces[0].ColumnCount; c++)
+        {
+            if (pieces[0].Column(c).Data.DataType is NestedType type) CheckItems(type, [.. pieces.Select(p => p.Column(c).Data)], itemBytes);
+        }
+        return ArrowConcat.Concatenate(pieces, threads);
+    }
+
+    // The items of the lists of a column's parts, which one buffer holds once the parts are one: counted before any is copied, as BlockAppender counts those of a batch.
+    private static void CheckItems(IArrowType type, ArrayData[] parts, long itemBytes)
+    {
+        switch (type)
+        {
+            case StructType fields:
+                for (int f = 0; f < fields.Fields.Count; f++)
+                {
+                    if (fields.Fields[f].DataType is NestedType) CheckItems(fields.Fields[f].DataType, [.. parts.Select(p => p.Children[f].Slice(p.Offset, p.Length))], itemBytes);
+                }
+                break;
+            case ListType or LargeListType or MapType:
+                IArrowType of = type switch { MapType map => map.KeyValueType, ListType list => list.ValueDataType, var large => ((LargeListType)large).ValueDataType };
+                long items = 0;
+                var ranges = new (long First, long Count)[parts.Length];
+                for (int p = 0; p < parts.Length; p++)
+                {
+                    ArrayData part = parts[p];
+                    var (first, count) = (0L, 0L);
+                    if (part.Length > 0)
+                    {
+                        ReadOnlySpan<byte> offsets = part.Buffers[1].Span;
+                        (first, long end) = type is LargeListType
+                            ? (MemoryMarshal.Cast<byte, long>(offsets)[part.Offset], MemoryMarshal.Cast<byte, long>(offsets)[part.Offset + part.Length])
+                            : (MemoryMarshal.Cast<byte, int>(offsets)[part.Offset], MemoryMarshal.Cast<byte, int>(offsets)[part.Offset + part.Length]);
+                        count = end - first;
+                    }
+                    items += count;
+                    ranges[p] = (first, count);
+                }
+                int width = Math.Max(1, ItemWidth(of));
+                if (items * width > itemBytes)
+                    throw new NotSupportedException($"A query that holds {items} items of lists at once, of {width} bytes each (in a sort, a join's build side, or rows read more than once): a column of them would pass 2 GB.");
+                // (Each part's items are fewer than those of all, which a buffer holds.)
+                if (of is NestedType) CheckItems(of, [.. parts.Select((part, p) => part.Children[0].Slice(checked((int)ranges[p].First), (int)ranges[p].Count))], itemBytes);
+                break;
+        }
+
+        // The bytes an item takes in the widest buffer filled item by item (BlockAppender's columns say the same of theirs).
+        static int ItemWidth(IArrowType type) => type switch
+        {
+            NullType => 0,
+            BooleanType => 1,
+            StructType fields => fields.Fields.Max(static f => ItemWidth(f.DataType)),
+            NestedType => sizeof(long),
+            FixedSizeBinaryType binary and not Decimal128Type => binary.ByteWidth,
+            StringType or BinaryType => sizeof(int),
+            _ => ValueTypes.IsBytes(type) ? 16 : StorageTypes.TryOf(type) is { } storage ? StorageTypes.Size(storage) : sizeof(long),
+        };
+    }
 
     private void Clear()
     {
@@ -233,13 +293,28 @@ internal sealed class RowGatherer : IDisposable
 }
 
 /// <summary>Rows gathered into batches: of a few rows a join may make any number.</summary>
-/// <param name="schema">Their columns.</param>
-/// <param name="pieceRows">The rows of a batch, about.</param>
-/// <param name="made">Told of the rows of each as it is made: there may be more of them than anyone takes.</param>
-internal sealed class PieceGatherer(Schema schema, int pieceRows, Action<long> made) : ISelectingBlockSink, IDisposable
+internal sealed class PieceGatherer : ISelectingBlockSink, IDisposable
 {
-    private readonly BlockAppender _rows = new(schema);
+    private readonly int _pieceRows;
+    private readonly Action<long> _made;
+    private readonly BlockAppender _rows;
     private List<RecordBatch> _pieces = [];
+
+    /// <param name="schema">Their columns.</param>
+    /// <param name="pieceRows">The rows of a batch, about.</param>
+    /// <param name="made">Told of the rows of each as it is made: there may be more of them than anyone takes.</param>
+    /// <param name="itemBytes">The bytes the items of a column of lists take at most in a batch: one ends before its rows where they would pass that.</param>
+    public PieceGatherer(Schema schema, int pieceRows, Action<long> made, long itemBytes = BlockAppender.MostItemBytes)
+    {
+        (_pieceRows, _made) = (pieceRows, made);
+        _rows = new(schema, Full, itemBytes);
+
+        void Full(RecordBatch piece)
+        {
+            _pieces.Add(piece);
+            _made(piece.Length);
+        }
+    }
 
     public void Append(ReadOnlySpan<ColumnBlock> columns, int length, BlockScratch scratch, bool share = true)
     {
@@ -255,8 +330,8 @@ internal sealed class PieceGatherer(Schema schema, int pieceRows, Action<long> m
 
     private void Cut()
     {
-        if (_rows.Rows < pieceRows) return;
-        made(_rows.Rows);
+        if (_rows.Rows < _pieceRows) return;
+        _made(_rows.Rows);
         _pieces.Add(_rows.Take());
     }
 

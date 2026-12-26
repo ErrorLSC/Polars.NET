@@ -390,7 +390,7 @@ internal sealed class StageRun : IDisposable
     private IBlockSink Apart()
     {
         if (_ordered is null) return _stage.Sink!.Start();
-        PieceGatherer pieces = new(_ordered.Schema, Math.Max(_options.BatchRows, _options.MorselRows), Made);
+        PieceGatherer pieces = new(_ordered.Schema, Math.Max(_options.BatchRows, _options.MorselRows), Made, _options.ItemBytes);
         return _passesKept ? Kept(pieces) : pieces;
     }
 

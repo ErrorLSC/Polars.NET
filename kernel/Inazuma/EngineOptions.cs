@@ -124,6 +124,9 @@ internal sealed record EngineOptions(int BlockRows = 2048, double CompactBelow =
     /// <summary>Told what the joins that merge their sides do; for tests.</summary>
     public MergingWatch? Merging { get; init; }
 
+    /// <summary>The bytes the items of a column of lists take at most in a batch of the result or of a stage's rows, which ends before it would hold more; less than a buffer holds: for tests.</summary>
+    public long ItemBytes { get; init; } = Kaminari.Sazanami.Blocks.BlockAppender.MostItemBytes;
+
     /// <summary><see cref="Threads"/>, counted.</summary>
     public int Workers => Threads == 0 ? Environment.ProcessorCount : Threads;
 

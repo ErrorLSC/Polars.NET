@@ -27,7 +27,7 @@ internal sealed class ResultStream(Stage[] stages, Schema schema, EngineOptions 
     /// </summary>
     public static ByteBudget? Ahead(ByteBudget? entry) => entry is null ? null : new(Math.Max(1, entry.Max / AheadShare));
 
-    private readonly ResultRows _result = new(schema, options.BatchRows, options.PassRows, feeds);
+    private readonly ResultRows _result = new(schema, options.BatchRows, options.PassRows, feeds, options.ItemBytes);
     private int _stage;
     private StageRun? _run; // of the stage at hand
     private readonly SharedRows?[] _gathered = new SharedRows?[stages.Length]; // by the stages before, those still to be read
@@ -108,18 +108,28 @@ internal sealed class ResultStream(Stage[] stages, Schema schema, EngineOptions 
 
     /// <summary>
     /// The rows of the result on their way into batches: what comes by blocks, and by small pieces, is put together up to
-    /// <paramref name="batchRows"/>; a piece of half as many is a batch as it is, and so is a piece of the source's own memory
-    /// from <paramref name="passRows"/> on (a copy of it would cost what it did not). What was put together before such a piece is
+    /// <c>batchRows</c>; a piece of half as many is a batch as it is, and so is a piece of the source's own memory
+    /// from <c>passRows</c> on (a copy of it would cost what it did not). What was put together before such a piece is
     /// a batch of its own then, however short: copying a large piece to fill it up would cost more than a short batch does.
-    /// Where the rows feed a stage's entry (<paramref name="feeds"/>), every piece is a batch as it is from <paramref name="passRows"/>
-    /// on (or from half of <paramref name="batchRows"/>, where that is fewer): a merge or a grouping takes batches of any size, and a second copy would be made by the one thread that reads for all.
+    /// Where the rows feed a stage's entry (<c>feeds</c>), every piece is a batch as it is from <c>passRows</c>
+    /// on (or from half of <c>batchRows</c>, where that is fewer): a merge or a grouping takes batches of any size, and a second copy would be made by the one thread that reads for all.
+    /// A batch ends before <c>batchRows</c> too where the items of a column of lists would pass <c>itemBytes</c> in it.
     /// </summary>
-    private sealed class ResultRows(Schema schema, int batchRows, int passRows, bool feeds) : IOrderedSink, IDisposable
+    private sealed class ResultRows : IOrderedSink, IDisposable
     {
-        private readonly BlockAppender _rows = new(schema);
+        private readonly Schema _schema;
+        private readonly int _batchRows, _passRows;
+        private readonly bool _feeds;
+        private readonly BlockAppender _rows;
         private readonly Queue<RecordBatch> _whole = []; // before those in _rows
 
-        public Schema Schema => schema;
+        public ResultRows(Schema schema, int batchRows, int passRows, bool feeds, long itemBytes)
+        {
+            (_schema, _batchRows, _passRows, _feeds) = (schema, batchRows, passRows, feeds);
+            _rows = new(schema, _whole.Enqueue, itemBytes);
+        }
+
+        public Schema Schema => _schema;
 
         /// <summary>Whether a batch is there to take.</summary>
         public bool IsReady => _whole.Count > 0;
@@ -136,9 +146,9 @@ internal sealed class ResultStream(Stage[] stages, Schema schema, EngineOptions 
             Cut();
         }
 
-        public void Append(RecordBatch piece) => Append(piece, feeds ? Math.Min(passRows, batchRows / 2) : batchRows / 2);
+        public void Append(RecordBatch piece) => Append(piece, _feeds ? Math.Min(_passRows, _batchRows / 2) : _batchRows / 2);
 
-        public void AppendPassed(RecordBatch piece) => Append(piece, Math.Min(passRows, batchRows / 2));
+        public void AppendPassed(RecordBatch piece) => Append(piece, Math.Min(_passRows, _batchRows / 2));
 
         private void Append(RecordBatch piece, int whole)
         {
@@ -165,7 +175,7 @@ internal sealed class ResultStream(Stage[] stages, Schema schema, EngineOptions 
 
         private void Cut()
         {
-            if (_rows.Rows >= batchRows) _whole.Enqueue(_rows.Take());
+            if (_rows.Rows >= _batchRows) _whole.Enqueue(_rows.Take());
         }
 
         /// <summary>The next rows there are; null without any.</summary>

@@ -430,6 +430,96 @@ public sealed class NestedCarryTests
         }
     }
 
+    /// <summary>
+    /// A batch of the result, and of the rows a thread makes, ends before the items of a column of lists would pass what a
+    /// batch may hold of them: the rows come all the same, in more batches, none with more items than that.
+    /// </summary>
+    [Fact]
+    public void BatchesEndBeforeTheItemsOfTheirListsPassWhatTheyHold()
+    {
+        const int Most = 8192; // a morsel of 64 rows has 256 items of at most 16 bytes, and 1024 of 4 inside those: any goes into a batch alone
+        using Table table = new(new Random(20261227), 4000, 0);
+        EngineOptions[] ways = [.. ((int[])[1, 4]).Select(static threads => new EngineOptions(Threads: threads, BlockRows: 64, MorselRows: 64, BatchRows: 1 << 21, PassRows: 1 << 20) { ItemBytes = Most })];
+        (LogicalPlan Plan, List<long?[]> Rows)[] plans =
+        [
+            (LogicalPlan.NewFilter(table.Scan(), Below(50)), Ids(table.Rows.Where(static r => r.Sel < 50).Select(static r => r.Id))),
+            (LogicalPlan.NewSort(table.Scan(), ListModule.OfArray([new SortOrder(Col("id"), true, false)])), Ids(table.Rows.Select(static r => r.Id).OrderDescending())),
+        ];
+        foreach (var (plan, rows) in plans)
+        {
+            Check(plan, [table], ["id"], rows, ordered: true, ways: ways);
+            foreach (EngineOptions way in ways)
+            {
+                int batches = 0;
+                using IBatchStream stream = CompiledQuery.Create(plan, [SourceBinding.NewTable(table.Source)], way).Execute();
+                while (stream.ReadNextRecordBatch() is { } batch)
+                {
+                    using (batch)
+                    {
+                        batches++;
+                        Assert.True(((ListArray)batch.Column(batch.Schema.GetFieldIndex("n0"))).Values.Length * sizeof(long) <= Most, $"{way}: a batch of {batch.Length} rows");
+                    }
+                }
+                Assert.True(batches > 4, $"{way}: {batches} batches");
+            }
+        }
+    }
+
+    /// <summary>The pieces a thread gathers end where the items of their lists would not fit; pieces put together are counted first, and fail by name where one batch would not hold their items.</summary>
+    [Fact]
+    public void PiecesAreCutByItems_AndCountedBeforeTheyAreOne()
+    {
+        using Table table = new(new Random(5), 1500, 0);
+        Schema schema = table.Batches[0].Schema;
+        List<string> expected = [.. table.Batches.SelectMany(b => Enumerable.Range(0, b.Length).Select(i => NestedArrays.Render(b.Column(3), i)))];
+
+        long made = 0;
+        using (Kaminari.Inazuma.Execution.PieceGatherer gatherer = new(schema, 1 << 20, rows => made += rows, itemBytes: 8192))
+        using (Kaminari.Sazanami.Blocks.ArrowBlocks blocks = new())
+        using (Kaminari.Sazanami.Blocks.BlockScratch scratch = new())
+        {
+            foreach (RecordBatch batch in table.Batches)
+            {
+                blocks.Open([.. Enumerable.Range(0, batch.ColumnCount).Select(batch.Column)], views: true);
+                for (int start = 0; start < batch.Length; start += 50)
+                {
+                    scratch.Reset();
+                    int length = Math.Min(50, batch.Length - start);
+                    Kaminari.Sazanami.Blocks.ColumnBlock[] columns = [.. Enumerable.Range(0, batch.ColumnCount).Select(c => blocks.Block(c, start, length, scratch))];
+                    gatherer.Append(columns, length, scratch);
+                }
+                blocks.Close();
+            }
+            List<RecordBatch> pieces = gatherer.Take();
+            try
+            {
+                Assert.True(pieces.Count > 2, $"{pieces.Count} pieces");
+                Assert.Equal(pieces.SkipLast(1).Sum(static p => (long)p.Length), made);
+                Assert.Equal(expected, [.. pieces.SelectMany(b => Enumerable.Range(0, b.Length).Select(i => NestedArrays.Render(b.Column(3), i)))]);
+            }
+            finally
+            {
+                foreach (RecordBatch piece in pieces) piece.Dispose();
+            }
+        }
+
+        // The table's batches are slices: the items of each are counted from where its rows start.
+        using (RecordBatch whole = Kaminari.Inazuma.Execution.RowGatherer.Together(table.Batches, threads: 2))
+        {
+            Assert.Equal(expected, [.. Enumerable.Range(0, whole.Length).Select(i => NestedArrays.Render(whole.Column(3), i))]);
+        }
+        // (As the offsets say: a null row may have items too.)
+        long items = table.Batches.Sum(static b => b.Length == 0 ? 0L : ((ListArray)b.Column(3)).ValueOffsets[b.Length] - ((ListArray)b.Column(3)).ValueOffsets[0]);
+        using (RecordBatch whole = Kaminari.Inazuma.Execution.RowGatherer.Together(table.Batches, threads: 1, itemBytes: items * sizeof(long) + 100_000)) Assert.Equal(expected.Count, whole.Length);
+        // n0's items alone pass it; so do those of a list inside a struct, with room for all the lists beside it.
+        string message = Assert.Throws<NotSupportedException>(() => Kaminari.Inazuma.Execution.RowGatherer.Together(table.Batches, threads: 1, itemBytes: items * sizeof(long) - 1)).Message;
+        Assert.Contains($"{items} items of lists at once, of 8 bytes each", message);
+        Assert.Contains("2 GB", message);
+        Schema inside = new([schema.GetFieldByName("n8")], null);
+        List<RecordBatch> columns8 = [.. table.Batches.Select(b => new RecordBatch(inside, [b.Column(schema.GetFieldIndex("n8"))], b.Length))]; // not disposed: the columns are the table's
+        Assert.Contains("items of lists at once", Assert.Throws<NotSupportedException>(() => Kaminari.Inazuma.Execution.RowGatherer.Together(columns8, threads: 1, itemBytes: 64)).Message);
+    }
+
     /// <summary>What the engine does not do with nested values yet is refused when the query is made, by name: never a fault while it runs.</summary>
     [Fact]
     public void NestedValuesAsKeysOrUnderFunctions_AreRefusedByName()
