@@ -42,6 +42,21 @@ let ``Aggregates over no rows`` () =
     let none = filter (t.Scan rows) (bin BinaryOp.Gt (col "K") (i64 5L))
     Conformance.rowsInOrder t (project none aggregates) [ [ 0L; null; null; null; 0L; 0L; null; null ] ]
 
+/// A group's values as a list (SEMANTICS.md): every row's value in the rows' order, nulls among them; never null, and
+/// over no rows a list without items.
+[<Fact>]
+let ``A group's list has every value in the rows' order, and no items over no rows`` () =
+    let t = Tables()
+    let rows = [| { K = 3L; V = n 1L }; { K = 1L; V = n 2L }; { K = 3L; V = nul }; { K = 2L; V = n 4L }; { K = 3L; V = n 5L } |]
+    let list = agg AggKind.List (col "V")
+    let at (i: int64) = fn ScalarFunction.ListGet [ list; i64 i ]
+    let lists = [ "n", fn ScalarFunction.ListLen [ list ]; "a", at 0L; "b", at 1L; "c", at 2L; "none", ScalarExpr.Unary(UnaryOp.IsNull, list) ]
+    Conformance.rowsInOrder t (LogicalPlan.GroupBy(t.Scan rows, [ col "K" ], lists, None, true))
+        [ [ 3L; 3L; 1L; null; 5L; false ]; [ 1L; 1L; 2L; null; null; false ]; [ 2L; 1L; 4L; null; null; false ] ]
+    Conformance.rowsInOrder t (project (t.Scan rows) lists) [ [ 5L; 1L; 2L; null; false ] ]
+    let none = filter (t.Scan rows) (bin BinaryOp.Gt (col "K") (i64 5L))
+    Conformance.rowsInOrder t (project none lists) [ [ 0L; null; null; null; false ] ]
+
 [<Fact>]
 let ``Std is null with no more than ddof values`` () =
     let t = Tables()

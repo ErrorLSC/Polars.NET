@@ -512,7 +512,8 @@ guarantee beneath them. `GroupOrderRelaxation` frees order only under order-free
 **A group's values as a list.** The aggregate `List` gives the values of its argument over the group's rows as one
 list, in the rows' order, nulls among them; its type is the list of the argument's type. Among a `GroupBy`'s aggregates
 a list of the group's values is written as `List`, not as a bare value of each row (which the Polars backend alone
-would read as one). `Implode` over a value is the same list where a function over a sequence is wanted.
+would read as one). `Implode` over a value is the same list where a function over a sequence is wanted. A group's list is
+never null: over no rows (no keys, no rows) it is a list without items.
 
 **Aggregates read a value per row.** The argument of an aggregate, of a shift or cumulative function, or of a function over a sequence (`Filter`,
 `Slice`, `SortBy`, `Implode`, `Unique`, ...), has one value for each row of the group, partition or input, also when it
