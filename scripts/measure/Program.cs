@@ -887,7 +887,7 @@ IEnumerable<string> Lines(CompiledQuery q)
     while (s.ReadNextRecordBatch() is { } b)
         using (b)
             for (int i = 0; i < b.Length; i++)
-                yield return string.Join('\t', Enumerable.Range(0, b.ColumnCount).Select(c => b.Column(c).IsNull(i) ? "NULL" : b.Column(c) switch { StringViewArray a => a.GetString(i), Decimal128Array a => a.GetString(i), DoubleArray a => a.GetValue(i)!.Value.ToString("R", System.Globalization.CultureInfo.InvariantCulture), UInt32Array a => $"{a.GetValue(i)}", Int32Array a => $"{a.GetValue(i)}", Int64Array a => $"{a.GetValue(i)}", Date32Array a => a.GetDateOnly(i)!.Value.ToString("yyyy-MM-dd"), var a => a.Data.DataType.Name }));
+                yield return string.Join('\t', Enumerable.Range(0, b.ColumnCount).Select(c => b.Column(c).IsNull(i) ? "NULL" : b.Column(c) switch { StringViewArray a => a.GetString(i), Decimal128Array a => a.GetString(i), DoubleArray a => a.GetValue(i)!.Value.ToString("R", System.Globalization.CultureInfo.InvariantCulture), UInt32Array a => $"{a.GetValue(i)}", Int32Array a => $"{a.GetValue(i)}", Int64Array a => $"{a.GetValue(i)}", Date32Array a => a.GetDateOnly(i)!.Value.ToString("yyyy-MM-dd"), BooleanArray a => a.GetValue(i) == true ? "true" : "false", TimestampArray a => a.GetTimestamp(i)!.Value.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss.ffffff"), StringArray a => a.GetString(i), FloatArray a => a.GetValue(i)!.Value.ToString("R", System.Globalization.CultureInfo.InvariantCulture), Int8Array a => $"{a.GetValue(i)}", Int16Array a => $"{a.GetValue(i)}", UInt64Array a => $"{a.GetValue(i)}", var a => a.Data.DataType.Name }));
 }
 
 delegate int SnappyDecoder(ReadOnlySpan<byte> source, Span<byte> destination);
