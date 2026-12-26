@@ -992,10 +992,10 @@ module internal SqlExpressions =
         let call =
             match call.Filter with
             | None -> call
+            // (A list is of the rows the condition holds for alone: a null in place of the others would be an item.)
+            | Some _ when name = "array_agg" || name = "list" -> call
             | Some condition ->
                 if not (aggregateNames.Contains name) then fail binder condition.Span $"FILTER is for aggregates, not {name}()" None
-                // (The rows left out would be nulls in the list.)
-                if name = "array_agg" || name = "list" then fail binder condition.Span $"FILTER on {name}() is not supported yet" None
                 let kept (x: SqlExpr) = { Kind = SqlExprKind.Case(None, [ condition, x ], None); Span = x.Span }
                 match call.Arguments with
                 | _ when call.Star && name = "count" ->
@@ -1146,14 +1146,24 @@ module internal SqlExpressions =
         | "array_agg"
         | "list" ->
             // The group's values as a list, nulls too, in the order of the rows; over no rows NULL (the IR's list has no item).
+            // With FILTER the rows its condition holds for are the group's.
             if distinct then fail binder span $"{name}(DISTINCT ...) is not supported yet" (Some $"Write list_distinct({name}(...)).")
             let v = single ()
+            let kept = call.Filter |> Option.map (fun c -> (expectBoolean binder c.Span "A FILTER condition" (bind binder c)).Expr)
             match SqlTypes.classify v.Type with
             | SqlTypeClass.Null -> fail binder span $"{name}() of NULL has no item type" (Some "Give it one: CAST(NULL AS INTEGER).")
             | _ ->
                 let t = LogicalType.ListOf v.Type
-                let noRows = ScalarExpr.Binary(BinaryOp.Eq, asBigint (ScalarExpr.Aggregation(AggKind.Len, None, false)), lit (LiteralValue.Int64 0L))
-                value (ScalarExpr.Conditional(noRows, lit (LiteralValue.Null t), ScalarExpr.Aggregation(AggKind.List, Some v.Expr, false))) t
+                let zero = lit (LiteralValue.Int64 0L)
+                let noRows, list =
+                    match kept with
+                    | None -> ScalarExpr.Binary(BinaryOp.Eq, asBigint (ScalarExpr.Aggregation(AggKind.Len, None, false)), zero), ScalarExpr.Aggregation(AggKind.List, Some v.Expr, false)
+                    | Some condition ->
+                        let counted = ScalarExpr.Conditional(condition, lit (LiteralValue.Int32 1), lit (LiteralValue.Null LogicalTypes.Int32))
+                        let rows = ScalarExpr.Function(ScalarFunction.Filter, [ v.Expr; condition ], v.Type)
+                        ScalarExpr.Binary(BinaryOp.Eq, asBigint (ScalarExpr.Aggregation(AggKind.Count, Some counted, false)), zero),
+                        ScalarExpr.Function(ScalarFunction.Implode, [ rows; lit (LiteralValue.Bool true) ], t)
+                value (ScalarExpr.Conditional(noRows, lit (LiteralValue.Null t), list)) t
         | "any_value" ->
             // A value of the group that is not null: its first.
             let v = single ()

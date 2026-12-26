@@ -112,6 +112,12 @@ public static class SqlCases
         // A group's values as a list, NULL ones too; no rows: NULL.
         "SELECT g, list_sort(array_agg(o)) AS a, len(array_agg(k)) AS b, len(list(s)) AS c, list_sum(array_agg(k)) AS e, list_max(array_agg(d)) AS f FROM t GROUP BY g ORDER BY g",
         "SELECT array_agg(o) AS a, list(s) AS b FROM t WHERE o > 9",
+        // Of the rows a condition holds for (not those it is false or NULL for): a group with none of them NULL; beside other aggregates.
+        "SELECT g, array_agg(o) FILTER (WHERE k IS NOT NULL) AS a, list(s) FILTER (WHERE o > 1) AS b, array_agg(k) FILTER (WHERE k > 1) AS c, array_agg(d) FILTER (WHERE o > 5) AS e, count(*) AS n, sum(o) FILTER (WHERE k > 1) AS f, array_agg(o) AS h FROM t GROUP BY g ORDER BY g",
+        // (A condition that is NULL keeps no row, whatever lies under the NULL: NOT of one, a comparison with one.)
+        "SELECT g, array_agg(o) FILTER (WHERE NOT (k > 1)) AS a, array_agg(o) FILTER (WHERE NOT (k IS NULL OR k > 1) IS NOT FALSE) AS b, list(o) FILTER (WHERE (k > 1) IS NOT TRUE) AS c, array_agg(o) FILTER (WHERE NOT (d < 2 AND k = 2)) AS e FROM t GROUP BY g ORDER BY g",
+        "SELECT array_agg(g) FILTER (WHERE x > 1.5) AS a, array_agg(s) FILTER (WHERE g = 9) AS b, len(array_agg(o) FILTER (WHERE s LIKE 'a%')) AS c FROM t",
+        "SELECT g, array_to_string(array_agg(s) FILTER (WHERE o < 3), '+') AS a, list_sum(array_agg(o) FILTER (WHERE o <> 2)) AS b FROM t GROUP BY g ORDER BY g",
         // Lists one behind another: a column's and one written out, three of them, with an empty and a NULL one (NULL).
         "SELECT id, a || [7, 8] AS a, [0] || a AS b, a || a AS c, s || ['z'] AS f, a || NULL AS j, a || CAST([] AS INTEGER[]) AS k, len(a || [i]) AS l FROM arrays ORDER BY id",
         "SELECT id, list_concat(a, [id], a) AS a, array_concat(d, d) AS b, list_cat(s, s) AS c, array_cat([id], [i]) AS e FROM arrays WHERE id <> 3 ORDER BY id",

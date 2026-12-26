@@ -93,7 +93,7 @@ public class SqlSyntaxTests
     [InlineData("SELECT list_sum([CAST(1 AS REAL)])", "list_sum() of REAL items is not supported yet")]
     [InlineData("SELECT list_sum([CAST(1 AS SMALLINT)])", "list_sum() of SMALLINT items is not supported yet")]
     [InlineData("SELECT min(a) FROM arrays", "min() cannot order values of type INTEGER[]")]
-    [InlineData("SELECT array_agg(o) FILTER (WHERE o > 1) FROM t", "FILTER on array_agg() is not supported yet")]
+    [InlineData("SELECT array_agg(o) FILTER (WHERE o) FROM t", "A FILTER condition must be a condition, not a value of type INTEGER")]
     [InlineData("SELECT array_agg(DISTINCT o) FROM t", "array_agg(DISTINCT ...) is not supported yet")]
     [InlineData("SELECT list(o) OVER (PARTITION BY g) FROM t", "list() OVER (...) is not supported yet")]
     [InlineData("SELECT array_agg(NULL) FROM t", "array_agg() of NULL has no item type")]
