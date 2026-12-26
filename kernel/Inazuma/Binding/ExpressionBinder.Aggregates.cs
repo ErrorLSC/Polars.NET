@@ -23,7 +23,7 @@ internal sealed partial class ExpressionBinder
 
     /// <summary>
     /// An aggregate over the columns of <paramref name="scope"/>; null when it is not supported (noted, as <paramref name="whole"/> where that is given).
-    /// A list may be of the rows <paramref name="where"/> is true for alone, and of what <paramref name="steps"/> leave of those, in the order they put them.
+    /// A list, a first or a last value and a count of distinct values may be of the rows <paramref name="where"/> is true for alone, a list of what <paramref name="steps"/> leave of those, in the order they put them.
     /// </summary>
     public Aggregate? Aggregate(ScalarExpr.Aggregation e, Scope scope, string node, ScalarExpr? whole = null, ScalarExpr? where = null, ReadOnlySpan<WrittenStep> steps = default)
     {
@@ -60,7 +60,10 @@ internal sealed partial class ExpressionBinder
         {
             keep = Bind(where, scope, node);
             if (keep == None) return null;
-            if (!e.kind.IsList || TypeOf(keep) is not (BooleanType or NullType)) return Refused();
+            // (A list, a first or a last value and a count of distinct values take the rows by the condition itself: a null among the
+            // values of those rows is one of them. Another aggregate reads the value made null where the condition does not hold.)
+            bool takes = e.kind.IsList || e.kind.IsFirst || e.kind.IsLast || e.kind.IsFirstNonNull || e.kind.IsLastNonNull || e.kind.IsCount && e.isDistinct;
+            if (!takes || TypeOf(keep) is not (BooleanType or NullType)) return Refused();
         }
         int input = None;
         if (!e.kind.IsLen)
@@ -110,6 +113,9 @@ internal sealed partial class ExpressionBinder
             || from is BooleanType && to is BooleanType or IntegerType
             || from is FloatType or HalfFloatType or DoubleType && to is DoubleType;
     }
+
+    /// <summary>The type of an expression over the columns of <paramref name="scope"/>, which is not bound for it; null: it has none, or reads what the scope lacks.</summary>
+    public IArrowType? TypeOf(ScalarExpr expression, Scope scope, string node) => InRegisters(expression, scope, node) is { } over ? TypeOf(over) : null;
 
     private static bool Aggregates(AggKind kind, IArrowType type)
     {

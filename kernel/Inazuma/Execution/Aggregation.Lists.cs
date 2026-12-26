@@ -14,6 +14,15 @@ namespace Kaminari.Inazuma.Execution;
 // The values of a group as a list.
 internal sealed unsafe partial class AggregateTable
 {
+    // The rows a condition is true for (not false, not null) as bits, and how many they are.
+    private static int True(in ColumnBlock condition, Span<ulong> kept, BlockScratch scratch)
+    {
+        ColumnBlock flat = BlockKernels.Flatten(condition, StorageType.Bit, scratch);
+        flat.Bits.CopyTo(kept);
+        if (flat.Valid != null) Masks.And(kept, flat.ValidWords);
+        return Masks.Count(kept);
+    }
+
     /// <summary>
     /// Every value of an input in each group, nulls among them, as a list in the order of the rows (<see cref="AggKind.List"/>). The
     /// values are kept as they come, of whatever a block holds, each with its group and its place in the order of all rows: threads
@@ -123,15 +132,6 @@ internal sealed unsafe partial class AggregateTable
                 }
             }
             _length += count;
-        }
-
-        // The rows a condition is true for (not false, not null) as bits, and how many they are.
-        private static int True(in ColumnBlock condition, Span<ulong> kept, BlockScratch scratch)
-        {
-            ColumnBlock flat = BlockKernels.Flatten(condition, StorageType.Bit, scratch);
-            flat.Bits.CopyTo(kept);
-            if (flat.Valid != null) Masks.And(kept, flat.ValidWords);
-            return Masks.Count(kept);
         }
 
         // Room for so many values more.

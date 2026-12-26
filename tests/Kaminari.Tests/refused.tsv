@@ -24,8 +24,8 @@ append	Engine	Project: Scan column 'value' of type Unknown
 cast to an interface	Elements	elements as IEquatable`1
 cast to object	Elements	elements as Object
 chunk	Elements	chunks of rows (arrays)
-group first	Engine	GroupBy: col("Id").sort_by([col("Id") ASC]) (over Int32, Int32)
 group join groups	ClientEvaluation	Failed projection bindings
+group ordered take sum	Engine	GroupBy: col("Quantity").sort_by([col("Id") ASC]) (over Int32, Int32)
 groups themselves	Elements	groups of rows (IGrouping)
 list All predicate	Engine	Filter: there is no column ''
 list Any predicate	Engine	Filter: there is no column ''

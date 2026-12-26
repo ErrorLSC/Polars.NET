@@ -195,7 +195,7 @@ internal sealed unsafe partial class AggregateTable : IPartialGathering, IRowBlo
         _inputs = [.. sink.Aggregates.Select((a, i) => a.Input >= 0 && sink.Reads(i) ? sink.Inputs.IndexOf(a.Input) : -1)];
         _nulls = new NativeArray<long>?[sink.Inputs.Length];
         _countsNulls = [.. sink.Inputs.Select((_, input) => sink.Aggregates.Where((a, i) => _inputs[i] == input && !a.Picks && !a.Distinct && !a.Spreads && !a.Lists).Any())];
-        if (sink.InOrder) _ = PickedBy(false, -1);
+        if (sink.InOrder) _ = PickedBy(false, -1, -1);
         _states = [.. sink.Aggregates.Select((a, i) => _inputs[i] < 0 ? -1 : StateOf(a, _inputs[i], a.Keep < 0 ? -1 : sink.Inputs.IndexOf(a.Keep), [.. a.Steps.Select(s => s.Over(r => sink.Inputs.IndexOf(r)))]))];
         _groups = groups;
         if (_groups is null) Grow(1);
@@ -206,9 +206,9 @@ internal sealed unsafe partial class AggregateTable : IPartialGathering, IRowBlo
         AggKind kind = aggregate.Kind;
         if (aggregate.Distinct)
         {
-            int counted = _distincts.FindIndex(d => d.Input == input);
+            int counted = _distincts.FindIndex(d => d.Input == input && d.Keep == keep);
             if (counted >= 0) return counted;
-            _distincts.Add(new(input, aggregate.InputType));
+            _distincts.Add(new(input, keep, aggregate.InputType));
             return _distincts.Count - 1;
         }
         if (aggregate.Collects || aggregate.Lists)
@@ -238,7 +238,7 @@ internal sealed unsafe partial class AggregateTable : IPartialGathering, IRowBlo
         StorageType storage = ValueTypes.IsBytes(aggregate.InputType) ? StorageType.Views : StorageTypes.Of(aggregate.InputType);
         if (aggregate.Picks)
         {
-            PickedBy(kind.IsLast || kind.IsLastNonNull, kind.IsFirstNonNull || kind.IsLastNonNull ? input : -1).Values.Add((input, _values.Count));
+            PickedBy(kind.IsLast || kind.IsLastNonNull, kind.IsFirstNonNull || kind.IsLastNonNull ? input : -1, keep).Values.Add((input, _values.Count));
             _values.Add(ValueSlots.Create(storage));
             return _values.Count - 1;
         }
@@ -251,10 +251,10 @@ internal sealed unsafe partial class AggregateTable : IPartialGathering, IRowBlo
     }
 
     // The aggregates that go by the first or the last row, or by that of those with a value of an input: all by the same rows.
-    private Picked PickedBy(bool last, int nonNull)
+    private Picked PickedBy(bool last, int nonNull, int keep)
     {
-        if (_picked.Find(p => p.Last == last && p.NonNull == nonNull) is { } known) return known;
-        _picked.Add(new(last, nonNull));
+        if (_picked.Find(p => p.Last == last && p.NonNull == nonNull && p.Keep == keep) is { } known) return known;
+        _picked.Add(new(last, nonNull, keep));
         return _picked[^1];
     }
 
@@ -415,7 +415,7 @@ internal sealed unsafe partial class AggregateTable : IPartialGathering, IRowBlo
         _doubles.Add(columns, groups, only, length, scratch);
         _deviations.Add(columns, groups, only, length, scratch);
         foreach (Extremes extremes in _extremes) extremes.Add(columns[extremes.Input], groups, only, length, scratch);
-        foreach (Distincts distincts in _distincts) distincts.Add(columns[distincts.Input], groups, only, length, scratch);
+        foreach (Distincts distincts in _distincts) distincts.Add(columns[distincts.Input], distincts.Keep < 0 ? null : columns[distincts.Keep], groups, only, length, scratch);
         foreach (Collected collected in _collected)
         {
             if (collected is Listed listed) listed.Add(columns, groups, only, length, _row, places, scratch);
@@ -433,6 +433,14 @@ internal sealed unsafe partial class AggregateTable : IPartialGathering, IRowBlo
         {
             ulong* loaded = scratch.RentPointer<ulong>(Masks.Words(length));
             if (!columns[picked.NonNull].LoadValid(new(loaded, Masks.Words(length)))) valid = loaded;
+        }
+        // The rows a condition is true for alone count (not by nulls: a value of theirs may be a null of its own).
+        if (picked.Keep >= 0)
+        {
+            Span<ulong> kept = scratch.RentMask(length);
+            True(columns[picked.Keep], kept, scratch);
+            if (valid != null) Masks.And(kept, new ReadOnlySpan<ulong>(valid, kept.Length));
+            fixed (ulong* bits = kept) valid = bits; // scratch: native memory, whose address holds
         }
         int* rows = scratch.RentPointer<int>(length), slots = scratch.RentPointer<int>(length);
         if (places != null && groups == null)
@@ -1166,9 +1174,41 @@ internal sealed unsafe partial class AggregateTable : IPartialGathering, IRowBlo
         }
     }
 
-    /// <summary>The distinct values of an input in each group, null as one of them, counted: every pair of a group and a value is kept once.</summary>
-    private sealed class Distincts(int input, IArrowType type) : IDisposable
+    /// <summary>
+    /// The distinct values of an input in each group, null as one of them, counted: every pair of a group and a value is kept once.
+    /// With <paramref name="keep"/> (the column of a condition; -1: none) the values of the rows it is true for alone.
+    /// </summary>
+    private sealed class Distincts(int input, int keep, IArrowType type) : IDisposable
     {
+        /// <summary>The column of the condition whose rows alone are counted; -1: every row.</summary>
+        public int Keep => keep;
+
+        /// <summary>Takes the values of a block's rows, of those <paramref name="condition"/> is true for where there is one.</summary>
+        public void Add(in ColumnBlock block, ColumnBlock? condition, int* groups, int only, int rows, BlockScratch scratch)
+        {
+            if (condition is not { } holds || rows == 0)
+            {
+                Add(block, groups, only, rows, scratch);
+                return;
+            }
+            Span<ulong> kept = scratch.RentMask(rows);
+            int count = True(holds, kept, scratch);
+            if (count == rows) Add(block, groups, only, rows, scratch);
+            if (count == 0 || count == rows) return;
+            int* taken = scratch.RentPointer<int>(count), groupOf = groups == null ? null : scratch.RentPointer<int>(count); // every one is written
+            int at = 0;
+            for (int w = 0; w < kept.Length; w++)
+            {
+                for (ulong word = kept[w]; word != 0; word &= word - 1)
+                {
+                    int row = (w << 6) + BitOperations.TrailingZeroCount(word);
+                    if (groupOf != null) groupOf[at] = groups[row];
+                    taken[at++] = row;
+                }
+            }
+            Add(BlockKernels.Take(block, taken, count, nullRows: false, scratch), groupOf, only, count, scratch);
+        }
+
         private readonly KeyGroups _pairs = new(2);
         private readonly IArrowType[] _types = [Int32Type.Default, type];
         private readonly StorageType _storage = ValueTypes.IsBytes(type) ? StorageType.Views : StorageTypes.Of(type);
@@ -1726,15 +1766,18 @@ internal sealed unsafe partial class AggregateTable : IPartialGathering, IRowBlo
 
     /// <summary>
     /// The aggregates that take a value of each group's first row, or of its <paramref name="last"/> one: of all its rows, or of those with
-    /// a value of the input <paramref name="nonNull"/> (-1: all).
+    /// a value of the input <paramref name="nonNull"/> (-1: all), of those a condition is true for (<paramref name="keep"/>: its column; -1: all).
     /// </summary>
-    private sealed class Picked(bool last, int nonNull)
+    private sealed class Picked(bool last, int nonNull, int keep)
     {
         public bool Last => last;
 
         public int NonNull => nonNull;
 
-        public RowPlaces Places { get; } = new(last, skips: nonNull >= 0);
+        /// <summary>The column of a condition whose rows alone count; -1: every row.</summary>
+        public int Keep => keep;
+
+        public RowPlaces Places { get; } = new(last, skips: nonNull >= 0 || keep >= 0);
 
         /// <summary>What is taken of the row: the input, and where its values are kept.</summary>
         public List<(int Input, int Values)> Values { get; } = [];

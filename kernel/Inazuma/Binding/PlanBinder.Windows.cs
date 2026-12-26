@@ -204,6 +204,8 @@ internal sealed partial class PlanBinder
             // (A value of the rows a condition holds for is the aggregate's own to read: PlanBinder.Where.)
             ScalarExpr.Aggregation { expr.Value: var argument } when Where(argument) is not null => e,
             ScalarExpr.Aggregation { kind.IsList: true, expr.Value: var argument } when Step(argument) is not null && ListOf(argument) is not null => e,
+            // (So is the first or the last of what steps leave of the rows.)
+            ScalarExpr.Aggregation { isDistinct: false, kind: { IsFirst: true } or { IsLast: true } or { IsFirstNonNull: true } or { IsLastNonNull: true }, expr.Value: var argument } when Step(argument) is not null && ListOf(argument) is not null => e,
             ScalarExpr.Aggregation { expr.Value: var argument } a => ScalarExpr.NewAggregation(a.kind, FSharpOption<ScalarExpr>.Some(replaced(argument, state)), a.isDistinct),
             _ when ReadsRowsItsOwnWay(e) => e,
             _ => ScalarExprOps.mapChildren(FuncConvert.FromFunc<ScalarExpr, ScalarExpr>(part => OfArguments(part, replaced, state)), e),

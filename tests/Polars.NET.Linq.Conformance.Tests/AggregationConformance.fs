@@ -155,6 +155,32 @@ let ``The steps of a group's list run in the order they are written`` () =
             2L; 7L; 6L; null
             2L; null; 7L; null ] ]
 
+/// The value of one row of a group: `First` and `Last` over steps take the first and the last of the rows the steps
+/// leave, in the order they put them (a null of that row is the value; `FirstNonNull` passes rows without a value
+/// over; no row left: null); `MinBy` and `MaxBy` take the first row whose key is the least or the greatest, rows
+/// without a key passed over; a distinct `Count` over `Filter` counts the values of the rows the condition holds for,
+/// a null one of them.
+[<Fact>]
+let ``The first and the last of a group's rows over steps, and the row of the least key`` () =
+    let t = Tables()
+    let row k v w = { K = k; V = v; W = w }
+    let rows = [| row 1L (n 10L) (n 2L); row 2L nul (n 5L); row 1L (n 20L) nul; row 2L (n 6L) (n 5L); row 1L (n 30L) (n 1L); row 2L (n 7L) (n 3L); row 1L (n 40L) (n 2L) |]
+    let byW (value: ScalarExpr) = ScalarExpr.SortBy(value, [ asc (col "W") ])
+    let where (limit: int64) (value: ScalarExpr) = fn ScalarFunction.Filter [ value; bin BinaryOp.Gt (col "W") (i64 limit) ]
+    let picks =
+        [ agg AggKind.First (byW (col "V"))
+          agg AggKind.Last (byW (col "V"))
+          agg AggKind.First (where 1L (col "V"))
+          agg AggKind.FirstNonNull (where 1L (col "V"))
+          agg AggKind.Last (where 4L (col "V"))
+          fn ScalarFunction.MinBy [ col "V"; col "W" ]
+          fn ScalarFunction.MaxBy [ col "V"; col "W" ]
+          ScalarExpr.Aggregation(AggKind.Count, Some(fn ScalarFunction.Filter [ col "W"; bin BinaryOp.Gt (col "V") (i64 10L) ]), true)
+          agg AggKind.First (ScalarExpr.Slice(byW (col "V"), 1L, 2u)) ]
+    Conformance.rowsInOrder t (LogicalPlan.GroupBy(t.Scan rows, [ col "K" ], picks |> List.mapi (fun i e -> $"c{i}", e), None, true))
+        [ [ 1L; 20L; 40L; 10L; 10L; null; 30L; 10L; 3L; 30L ]
+          [ 2L; 7L; 6L; null; 6L; 6L; 7L; null; 0L; null ] ]
+
 /// A condition that asks a subquery, under an aggregate of the rows it holds for: the value, also one computed from
 /// what the filter leaves, and the condition are each a value of a row (the subquery is evaluated for each row of the
 /// group's input, never for a group).

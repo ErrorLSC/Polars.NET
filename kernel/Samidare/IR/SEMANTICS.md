@@ -522,7 +522,9 @@ never null: over no rows (no keys, no rows) it is a list without items.
 **An aggregate of the rows a condition holds for.** The argument of an aggregate (or of `Implode`) may be `Filter` of a
 value by a condition, each of one row: the aggregate reads the rows the condition is true for, not those it is false or
 null for (`g.Where(p).Sum(v)`, SQL's `FILTER (WHERE p)` on a list). A group left without such a row is a group without
-rows to that aggregate: a list without items, a sum and a count of 0, no mean, no least and no greatest value.
+rows to that aggregate: a list without items, a sum and a count of 0, no mean, no least and no greatest value, no first
+and no last one. `First` and `Last` take the first and the last of those rows, whose value may be a null of its own;
+a distinct `Count` counts their values, a null one of them.
 
 **A group's list over steps.** The argument of `Implode` (or of `List`) may be a value under steps over the group's
 rows. The steps run in the order they are written, each over the rows the steps before it left, as they left them:
@@ -542,6 +544,13 @@ before them left alone: what would fail on a row a condition leaves out does not
 refuses by name a condition, a key or a value that may fail (a raising function, a checked conversion) behind a `Slice`
 or an `IsFirstDistinct`: which rows those leave is known of no row alone. Under `Min` and `Max` the distinct values
 (`Unique`, or the aggregate's distinct flag) are all the values.
+
+**The value of one row of a group.** `First` and `Last` (and `FirstNonNull`, `LastNonNull`) over the same steps take
+the first and the last of the rows the steps leave, in the order they put them (`g.OrderBy(k).First()` is `First` of
+`SortBy(v, [k])`, SQL's `any_value(v ORDER BY k)` is `FirstNonNull` of it); no row left: null. `MinBy(v, k)` and
+`MaxBy(v, k)` give the value of the row whose key is the least or the greatest, of the first such row; rows without a
+key are passed over, and with no key at all the result is null. (The Inazuma engine takes them as `First` of the rows
+with a key in the key's order; it refuses a bare floating key, which the frontends order by `FloatOrderKey`.)
 
 **Aggregates read a value per row.** The argument of an aggregate, of a shift or cumulative function, or of a function over a sequence (`Filter`,
 `Slice`, `SortBy`, `Implode`, `Unique`, ...), has one value for each row of the group, partition or input, also when it
