@@ -200,7 +200,7 @@ internal sealed unsafe class Worker : IDisposable
                 matched += JoinKeys.One(counts[i] != 0);
                 firsts[i] = counts[i] == 0 ? -1 : firsts[i];
             }
-            next.Run(Joined(probe, build, Gather(_pipeline.Output), firsts, Length, matched, Scratch), Length, _selection, Kept);
+            next.Run(Joined(probe, build, Gather(_pipeline.Output), firsts, Length, matched, nullRows: matched < Length, Scratch), Length, _selection, Kept);
         }
         else
         {
@@ -223,7 +223,7 @@ internal sealed unsafe class Worker : IDisposable
             {
                 for (int i = 0; i < Length; i++) firsts[i] = counts[i] == 0 ? 0 : firsts[i]; // any row: it is not kept
             }
-            next.Run(Joined(probe, build, Gather(_pipeline.Output), firsts, Length, Length, Scratch), Length, _selection, kept);
+            next.Run(Joined(probe, build, Gather(_pipeline.Output), firsts, Length, kept, nullRows: false, Scratch), Length, _selection, kept);
         }
     }
 
@@ -256,11 +256,7 @@ internal sealed unsafe class Worker : IDisposable
         // False when no more are needed.
         bool Flush()
         {
-            _pairs ??= new();
-            _pairs.Reset();
-            Span<ColumnBlock> carried = _pairs.Rent<ColumnBlock>(_pipeline.Output.Length);
-            for (int c = 0; c < carried.Length; c++) carried[c] = BlockKernels.Take(Registers[_pipeline.Output[c]], left, pairs, false, _pairs);
-            next.Run(Joined(probe, build, carried, right, pairs, pairs - nulls, _pairs), pairs, null, pairs);
+            next.Run(Joined(probe, build, Carried(left, pairs), right, pairs, pairs - nulls, nullRows: nulls > 0, _pairs), pairs, null, pairs);
             pairs = nulls = 0;
             return !_all.IsOver(_pipeline.Next);
         }
@@ -276,25 +272,34 @@ internal sealed unsafe class Worker : IDisposable
         {
             int count = ListBlocks.Exploded(lists, Wanted, end.EmptyAsNull, end.KeepNulls, ref row, ref item, rows, items, _options.BlockRows, out bool nulls);
             if (count == 0) continue;
-            _pairs ??= new();
-            _pairs.Reset();
-            Span<ColumnBlock> given = _pairs.Rent<ColumnBlock>(_pipeline.Output.Length + (end.Items ? 1 : 0));
-            for (int c = 0; c < _pipeline.Output.Length; c++) given[c] = BlockKernels.Take(Registers[_pipeline.Output[c]], rows, count, false, _pairs);
+            Span<ColumnBlock> given = Carried(rows, count, end.Items ? 1 : 0);
             if (end.Items) given[^1] = lists.Storage == StorageType.Null ? ColumnBlock.Nulls(count) : BlockKernels.Take(lists.Items, items, count, nullRows: nulls, _pairs);
             next.Run(given, count, null, count);
             if (_all.IsOver(_pipeline.Next)) return;
         }
     }
 
-    // The columns carried, then those of the build side's rows, `matched` of them (-1: none). Its long strings are copied until an eighth of
-    // its rows were taken: a few rows should not hold all of it.
-    private ReadOnlySpan<ColumnBlock> Joined(JoinProbe probe, JoinRows build, ReadOnlySpan<ColumnBlock> carried, int* rows, int count, int matched, BlockScratch scratch)
+    // The columns carried of `count` rows, each as often as `rows` names it, and room for `extra` more behind them: in the memory of the
+    // pairs, which starts anew.
+    [System.Diagnostics.CodeAnalysis.MemberNotNull(nameof(_pairs))]
+    private Span<ColumnBlock> Carried(int* rows, int count, int extra = 0)
     {
-        _taken += matched;
+        _pairs ??= new();
+        _pairs.Reset();
+        Span<ColumnBlock> carried = _pairs.Rent<ColumnBlock>(_pipeline.Output.Length + extra);
+        for (int c = 0; c < _pipeline.Output.Length; c++) carried[c] = BlockKernels.Take(Registers[_pipeline.Output[c]], rows, count, false, _pairs);
+        return carried;
+    }
+
+    // The columns carried, then those of the build side's rows `rows` names (with `nullRows`, -1: none). `taken` of its rows are kept: its
+    // long strings are copied until an eighth of its rows were taken, as a few rows should not hold all of it.
+    private ReadOnlySpan<ColumnBlock> Joined(JoinProbe probe, JoinRows build, ReadOnlySpan<ColumnBlock> carried, int* rows, int count, int taken, bool nullRows, BlockScratch scratch)
+    {
+        _taken += taken;
         bool share = _taken >= build.Rows * ArrowFilter.ShareViewDataFrom;
         Span<ColumnBlock> joined = scratch.Rent<ColumnBlock>(carried.Length + probe.Built.Length);
         carried.CopyTo(joined);
-        for (int c = 0; c < probe.Built.Length; c++) joined[carried.Length + c] = BlockKernels.Take(build.Column(probe.Built[c], share), rows, count, nullRows: matched < count, scratch);
+        for (int c = 0; c < probe.Built.Length; c++) joined[carried.Length + c] = BlockKernels.Take(build.Column(probe.Built[c], share), rows, count, nullRows, scratch);
         return joined;
     }
 

@@ -11,7 +11,7 @@ using Kaminari.Sazanami.Filters;
 namespace Kaminari.Sazanami.Blocks;
 
 /// <summary>
-/// The columns of an Arrow batch read as <see cref="ColumnBlock"/>s: <see cref="Open"/>
+/// The columns of an Arrow batch read as <see cref="ColumnBlock"/>s: <see cref="Open(ReadOnlySpan{IArrowArray}, bool, IReadOnlyList{int})"/>
 /// finds and checks the buffers once, <see cref="Block"/> then gives any run of rows, copying nothing but the bits
 /// (validity, booleans), dictionary indices of other widths than 32 bits and, where asked for, the views of strings.
 /// The arrays must stay undisposed until the next <c>Open</c> or <see cref="Dispose"/>. One object serves many batches,
@@ -61,7 +61,16 @@ internal sealed unsafe class ArrowBlocks : IRowBlocks
         for (; _count < arrays.Length; _count++) _columns[_count] = reads is null || reads.Contains(_count) ? Read(arrays[_count].Data) : default;
     }
 
-    /// <summary>What holds the open columns' buffers in place: until the next <see cref="Open"/> or <see cref="Dispose"/>, as the columns.</summary>
+    /// <summary>The same of all columns of <paramref name="batch"/>.</summary>
+    public void Open(RecordBatch batch, bool views = false)
+    {
+        Close();
+        _views = views;
+        _columns = _batch.RentPointer<Column>(batch.ColumnCount);
+        for (; _count < batch.ColumnCount; _count++) _columns[_count] = Read(batch.Column(_count).Data);
+    }
+
+    /// <summary>What holds the open columns' buffers in place: until the next <see cref="Open(ReadOnlySpan{IArrowArray}, bool, IReadOnlyList{int})"/> or <see cref="Dispose"/>, as the columns.</summary>
     internal Pins Pins => _pins;
 
     /// <summary>The columns open.</summary>
@@ -327,7 +336,7 @@ internal sealed unsafe class ArrowBlocks : IRowBlocks
         return views;
     }
 
-    /// <summary>Lets go of the batch open, and keeps its own memory for the next one (<see cref="Open"/>).</summary>
+    /// <summary>Lets go of the batch open, and keeps its own memory for the next one (<see cref="Open(ReadOnlySpan{IArrowArray}, bool, IReadOnlyList{int})"/>).</summary>
     public void Close()
     {
         _pins.Dispose(); // usable again: it holds nothing then

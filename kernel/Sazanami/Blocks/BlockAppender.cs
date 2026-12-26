@@ -109,7 +109,7 @@ internal sealed unsafe class BlockAppender : ISelectingBlockSink, IDisposable
     {
         _read ??= new();
         _scratch ??= new();
-        _read.Open([.. Enumerable.Range(0, batch.ColumnCount).Select(batch.Column)], views: true);
+        _read.Open(batch, views: true);
         try
         {
             Span<ColumnBlock> columns = _scratch.Rent<ColumnBlock>(batch.ColumnCount);

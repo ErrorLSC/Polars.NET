@@ -15,7 +15,7 @@ internal sealed class KeepSink(KeptColumn[] columns, IReadOnlySet<int>? read = n
 {
     private readonly KeptColumn[] _inputs = [.. columns.Where((_, c) => read?.Contains(c) != false).DistinctBy(static c => c.Register)];
 
-    public override int[] Inputs => field ??= [.. _inputs.Select(static c => c.Register)];
+    public override int[] Inputs => field ??= KeptColumns.Registers(_inputs);
 
     public override StageSink Pruned(IReadOnlySet<int> read) => new KeepSink(columns, read);
 
@@ -23,33 +23,51 @@ internal sealed class KeepSink(KeptColumn[] columns, IReadOnlySet<int>? read = n
 
     public override bool Merges => false;
 
-    private sealed class Gathering(KeepSink sink) : IGathering, IOrderedSink
+    private sealed class Gathering(KeepSink sink) : RowGathering(sink._inputs)
     {
-        private readonly RowGatherer _rows = new(sink._inputs);
-
-        public Schema Schema => _rows.Schema;
-
-        public long MostRows => _rows.MostRows;
-
-        public void Append(ReadOnlySpan<ColumnBlock> columns, int length, BlockScratch scratch, bool share = true) => _rows.Append(columns, length, scratch, share);
-
-        public void Append(ReadOnlySpan<ColumnBlock> columns, int length, ReadOnlySpan<ulong> keep, int kept, BlockScratch scratch, bool share = true) =>
-            _rows.Append(columns, length, keep, kept, scratch, share);
-
-        public void Append(RecordBatch piece) => _rows.Append(piece);
-
-        public IRowBlocks Finish(int threads, StopFlag stop)
+        public override IRowBlocks Finish(int threads, StopFlag stop)
         {
-            KeptRows rows = new(_rows.Take(threads), sink.Positions());
+            KeptRows rows = new(Rows.Take(threads), sink.Positions());
             Dispose();
             return rows;
         }
-
-        public void Dispose() => _rows.Dispose();
     }
 
     /// <summary>For each column its place among the inputs; -1 where it is not read.</summary>
-    private int[] Positions() => [.. columns.Select((column, c) => read?.Contains(c) == false ? -1 : Inputs.IndexOf(column.Register))];
+    private int[] Positions() => KeptColumns.Places(columns, Inputs, read);
+}
+
+/// <summary>The rows of a sink that keeps them as they come, column beside column, until it makes of them what it gives.</summary>
+internal abstract class RowGathering(KeptColumn[] inputs, long pieceRows = long.MaxValue) : IGathering, IOrderedSink
+{
+    /// <summary>The rows so far.</summary>
+    protected RowGatherer Rows { get; } = new(inputs, pieceRows);
+
+    public Schema Schema => Rows.Schema;
+
+    public long MostRows => Rows.MostRows;
+
+    public void Append(ReadOnlySpan<ColumnBlock> columns, int length, BlockScratch scratch, bool share = true) => Rows.Append(columns, length, scratch, share);
+
+    public void Append(ReadOnlySpan<ColumnBlock> columns, int length, ReadOnlySpan<ulong> keep, int kept, BlockScratch scratch, bool share = true) =>
+        Rows.Append(columns, length, keep, kept, scratch, share);
+
+    public void Append(RecordBatch piece) => Rows.Append(piece);
+
+    public abstract IRowBlocks? Finish(int threads, StopFlag stop);
+
+    public void Dispose() => Rows.Dispose();
+}
+
+/// <summary>What a sink that keeps rows says of its columns.</summary>
+internal static class KeptColumns
+{
+    /// <summary>The register of each column.</summary>
+    public static int[] Registers(KeptColumn[] columns) => [.. columns.Select(static c => c.Register)];
+
+    /// <summary>For each column its place among the registers <paramref name="inputs"/>; -1 for one that <paramref name="read"/> (null: all are read) leaves out.</summary>
+    public static int[] Places(KeptColumn[] columns, int[] inputs, IReadOnlySet<int>? read = null) =>
+        [.. columns.Select((column, c) => read?.Contains(c) == false ? -1 : inputs.IndexOf(column.Register))];
 }
 
 /// <summary>The rows of a batch, which it disposes, their columns found by number.</summary>
@@ -66,13 +84,18 @@ internal sealed class KeptRows : IRowBlocks
         (_batch, _at) = (batch, at);
         try
         {
-            _blocks.Open([.. Enumerable.Range(0, batch.ColumnCount).Select(batch.Column)], views: true);
+            _blocks.Open(batch, views: true);
         }
         catch
         {
             Dispose();
             throw;
         }
+    }
+
+    /// <summary>The same with every column where it lies in the batch.</summary>
+    public KeptRows(RecordBatch batch) : this(batch, [.. Enumerable.Range(0, batch.ColumnCount)])
+    {
     }
 
     public int Rows => _batch.Length;

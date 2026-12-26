@@ -242,10 +242,8 @@ internal sealed unsafe class MapOfStep(int target, int[] parts, int guard, bool 
         if (guard >= 0)
         {
             // The rows kept where the guard is true: the others get no entry, and a null map.
-            ColumnBlock test = BlockKernels.Flatten(worker.Registers[guard], StorageType.Bit, worker.Scratch);
             Span<ulong> isTrue = worker.Scratch.RentMask(worker.Length);
-            test.Bits.CopyTo(isTrue);
-            if (test.Valid != null) Masks.And(isTrue, test.ValidWords);
+            BlockKernels.LoadTrue(worker.Registers[guard], isTrue, worker.Scratch);
             fixed (ulong* bits = isTrue) reached = bits; // scratch: native memory, whose address holds
             Span<ulong> both = worker.Scratch.RentMask(worker.Length);
             isTrue.CopyTo(both);

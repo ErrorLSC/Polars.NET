@@ -47,7 +47,7 @@ internal sealed unsafe partial class AggregateTable
         if (picked.Keep >= 0)
         {
             Span<ulong> kept = scratch.RentMask(length);
-            True(columns[picked.Keep], kept, scratch);
+            BlockKernels.LoadTrue(columns[picked.Keep], kept, scratch);
             if (valid != null) Masks.And(kept, new ReadOnlySpan<ulong>(valid, kept.Length));
             fixed (ulong* bits = kept) valid = bits; // scratch: native memory, whose address holds
         }

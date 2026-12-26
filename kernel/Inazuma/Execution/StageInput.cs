@@ -409,7 +409,7 @@ internal sealed class StageInput(Stage stage, SharedRows?[] gathered, EngineOpti
                 if (type is Decimal128Type given && columns[c].Type is Decimal128Type declared && given.Precision > declared.Precision)
                     throw new InvalidDataException($"The source '{pipeline.Source!.Name}' gave column '{columns[c].Name}' as Decimal({given.Precision}, {given.Scale}), not Decimal({declared.Precision}, {declared.Scale}).");
             }
-            blocks.Open(arrays, views: true);
+            blocks.Open(batch, views: true);
             bool[]? views = null;
             IArrowArray[]? whole = passed is null ? null : PassedArrays(passedAt!, arrays, batch.Length, passed, out views);
             return new(blocks, batch.Length, batch) { Passed = whole, PassedAsViews = whole is null ? null : views, Readers = readers };

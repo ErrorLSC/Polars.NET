@@ -547,7 +547,7 @@ internal sealed class GroupedRows : IStageEntry
             _batch = batch;
             try
             {
-                Blocks.Open([.. Enumerable.Range(0, batch.ColumnCount).Select(batch.Column)], views: true);
+                Blocks.Open(batch, views: true);
                 Keys = new([.. keys.Select(batch.Column)], pins: Blocks.Pins); // after the blocks are open: opening lets go of what was held in place
                 if (budget is null) return;
                 _bytes = ArrowSizes.AboutBytes(batch);

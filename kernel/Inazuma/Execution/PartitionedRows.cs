@@ -83,7 +83,7 @@ internal sealed unsafe class PartitionedRows : IPartialGathering
             using ArrowBlocks blocks = new();
             using BlockScratch scratch = new();
             using KeyGroups hashing = new(_sink.Keys.Length);
-            blocks.Open([.. Enumerable.Range(0, batch.ColumnCount).Select(batch.Column)], views: true);
+            blocks.Open(batch, views: true);
             hashing.Partition([.. _sink.Keys.Select(k => blocks.Block(_sink.Inputs.IndexOf(k.Register), 0, _count, scratch))], [.. _sink.Keys.Select(static k => k.Type)], rows, _starts, scratch);
         }
         int[] all = [.. Enumerable.Range(0, batch.ColumnCount)];

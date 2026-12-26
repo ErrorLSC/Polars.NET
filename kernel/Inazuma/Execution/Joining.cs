@@ -17,7 +17,7 @@ internal sealed class JoinSink(KeptColumn[] columns, KeptColumn[] keys, IArrowTy
 {
     private readonly KeptColumn[] _inputs = [.. columns.Where((_, c) => read?.Contains(c) == true).Concat(keys).DistinctBy(static c => c.Register)];
 
-    public override int[] Inputs => field ??= [.. _inputs.Select(static c => c.Register)];
+    public override int[] Inputs => field ??= KeptColumns.Registers(_inputs);
 
     public override StageSink Pruned(IReadOnlySet<int> read) => new JoinSink(columns, keys, types, nullsEqual, marks, read);
 
@@ -25,31 +25,14 @@ internal sealed class JoinSink(KeptColumn[] columns, KeptColumn[] keys, IArrowTy
 
     public override bool Merges => false;
 
-    private int[] Places(KeptColumn[] of) => [.. of.Select(c => Inputs.IndexOf(c.Register))];
-
-    private sealed class Gathering(JoinSink sink) : IGathering, IOrderedSink
+    private sealed class Gathering(JoinSink sink) : RowGathering(sink._inputs)
     {
-        private readonly RowGatherer _rows = new(sink._inputs);
-
-        public Schema Schema => _rows.Schema;
-
-        public long MostRows => _rows.MostRows;
-
-        public void Append(ReadOnlySpan<ColumnBlock> columns, int length, BlockScratch scratch, bool share = true) => _rows.Append(columns, length, scratch, share);
-
-        public void Append(ReadOnlySpan<ColumnBlock> columns, int length, ReadOnlySpan<ulong> keep, int kept, BlockScratch scratch, bool share = true) =>
-            _rows.Append(columns, length, keep, kept, scratch, share);
-
-        public void Append(RecordBatch piece) => _rows.Append(piece);
-
-        public IRowBlocks Finish(int threads, StopFlag stop)
+        public override IRowBlocks Finish(int threads, StopFlag stop)
         {
-            JoinRows rows = new(_rows.Take(threads), sink.Places(sink.Columns), sink.Places(sink.Keys), new(sink.Types, sink.NullsEqual), sink.Types, sink.Marks, threads);
+            JoinRows rows = new(Rows.Take(threads), KeptColumns.Places(sink.Columns, sink.Inputs), KeptColumns.Places(sink.Keys, sink.Inputs), new(sink.Types, sink.NullsEqual), sink.Types, sink.Marks, threads);
             Dispose();
             return rows;
         }
-
-        public void Dispose() => _rows.Dispose();
     }
 
     private KeptColumn[] Columns => columns;
@@ -85,7 +68,7 @@ internal sealed unsafe class JoinRows : IRowBlocks
     {
         KeyTypes = keyTypes;
         _at = at;
-        _rows = new(batch, [.. Enumerable.Range(0, batch.ColumnCount)]);
+        _rows = new(batch);
         try
         {
             ColumnBlock[] all = [.. Enumerable.Range(0, batch.ColumnCount).Select(c => _rows.Block(c, 0, batch.Length, _lasting))];

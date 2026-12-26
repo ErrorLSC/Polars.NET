@@ -14,15 +14,6 @@ namespace Kaminari.Inazuma.Execution;
 // The values of a group as a list.
 internal sealed unsafe partial class AggregateTable
 {
-    // The rows a condition is true for (not false, not null) as bits, and how many they are.
-    private static int True(in ColumnBlock condition, Span<ulong> kept, BlockScratch scratch)
-    {
-        ColumnBlock flat = BlockKernels.Flatten(condition, StorageType.Bit, scratch);
-        flat.Bits.CopyTo(kept);
-        if (flat.Valid != null) Masks.And(kept, flat.ValidWords);
-        return Masks.Count(kept);
-    }
-
     /// <summary>
     /// Every value of an input in each group, nulls among them, as a list in the order of the rows (<see cref="AggKind.List"/>). The
     /// values are kept as they come, of whatever a block holds, each with its group and its place in the order of all rows: threads
@@ -113,7 +104,8 @@ internal sealed unsafe partial class AggregateTable
         {
             if (rows == 0) return;
             Span<ulong> kept = scratch.RentMask(rows);
-            int count = True(condition, kept, scratch);
+            BlockKernels.LoadTrue(condition, kept, scratch);
+            int count = Masks.Count(kept);
             if (count == rows) AddAll(groups, only, rows, first, places, scratch);
             if (count == 0 || count == rows) return;
             Room(count);
@@ -176,7 +168,7 @@ internal sealed unsafe partial class AggregateTable
                     int low = Math.Max(start, before) - before, high = Math.Min(end, before + piece.Length) - before;
                     before += piece.Length;
                     if (low >= high) continue;
-                    read.Open([.. Enumerable.Range(0, piece.ColumnCount).Select(piece.Column)], views: true);
+                    read.Open(piece, views: true);
                     for (int at = low; at < high; at += Step)
                     {
                         scratch.Reset();
@@ -337,7 +329,7 @@ internal sealed unsafe partial class AggregateTable
                 ColumnBlock items = ColumnBlock.Nulls(0);
                 if (values is not null)
                 {
-                    read.Open([.. Enumerable.Range(0, values.ColumnCount).Select(values.Column)], views: true);
+                    read.Open(values, views: true);
                     items = read.Block(0, 0, _length, scratch);
                     if (_program.Length == 0)
                     {

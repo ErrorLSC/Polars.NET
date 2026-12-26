@@ -26,10 +26,8 @@ internal sealed unsafe record ActiveRows((int Test, bool When)[] Tests)
         Masks.And(active, rows);
         foreach (var (test, when) in Tests)
         {
-            ColumnBlock block = BlockKernels.Flatten(worker.Registers[test], StorageType.Bit, worker.Scratch);
             Span<ulong> isTrue = worker.Scratch.RentMask(worker.Length);
-            block.Bits.CopyTo(isTrue);
-            if (block.Valid != null) Masks.And(isTrue, block.ValidWords);
+            BlockKernels.LoadTrue(worker.Registers[test], isTrue, worker.Scratch);
             if (when) Masks.And(active, isTrue);
             else Masks.AndNot(active, isTrue);
         }

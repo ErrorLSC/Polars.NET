@@ -32,7 +32,7 @@ internal sealed partial class MergedRows
             _batch = batch;
             try
             {
-                Blocks.Open([.. Enumerable.Range(0, batch.ColumnCount).Select(batch.Column)], views: true);
+                Blocks.Open(batch, views: true);
                 _columns = [.. Enumerable.Range(0, batch.ColumnCount).Select(c => Blocks.Block(c, 0, batch.Length, _lasting))];
                 _copied = [.. _columns.Select(c => JoinRows.Unheld(c, _lasting))];
                 Keys = new([.. keys.Select(batch.Column)], pins: Blocks.Pins); // after the blocks are open: opening lets go of what was held in place

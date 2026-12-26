@@ -48,7 +48,7 @@ internal sealed class SortSink(KeptColumn[] columns, (KeptColumn Column, SortKey
 {
     private readonly KeptColumn[] _inputs = [.. columns.Where((_, c) => read?.Contains(c) != false).Concat(keys.Select(static k => k.Column)).DistinctBy(static c => c.Register)];
 
-    public override int[] Inputs => field ??= [.. _inputs.Select(static c => c.Register)];
+    public override int[] Inputs => field ??= KeptColumns.Registers(_inputs);
 
     public override StageSink Pruned(IReadOnlySet<int> read) => new SortSink(columns, keys, most, read);
 
@@ -83,29 +83,14 @@ internal sealed class SortSink(KeptColumn[] columns, (KeptColumn Column, SortKey
 
     private int At(KeptColumn column) => Inputs.IndexOf(column.Register);
 
-    private sealed class Gathering(SortSink sort) : IGathering, IOrderedSink
+    private sealed class Gathering(SortSink sort) : RowGathering(sort._inputs, PieceRows)
     {
-        private readonly RowGatherer _rows = new(sort._inputs, PieceRows);
-
-        public Schema Schema => _rows.Schema;
-
-        public long MostRows => _rows.MostRows;
-
-        public void Append(ReadOnlySpan<ColumnBlock> columns, int length, BlockScratch scratch, bool share = true) => _rows.Append(columns, length, scratch, share);
-
-        public void Append(ReadOnlySpan<ColumnBlock> columns, int length, ReadOnlySpan<ulong> keep, int kept, BlockScratch scratch, bool share = true) =>
-            _rows.Append(columns, length, keep, kept, scratch, share);
-
-        public void Append(RecordBatch piece) => _rows.Append(piece);
-
-        public IRowBlocks Finish(int threads, StopFlag stop)
+        public override IRowBlocks Finish(int threads, StopFlag stop)
         {
-            IRowBlocks sorted = sort.Sorted(_rows.TakePieces(), [.. sort.KeysAt], [.. sort.Orders], threads);
+            IRowBlocks sorted = sort.Sorted(Rows.TakePieces(), [.. sort.KeysAt], [.. sort.Orders], threads);
             Dispose();
             return sorted;
         }
-
-        public void Dispose() => _rows.Dispose();
     }
 
     /// <summary>The first rows of <paramref name="pieces"/>, one behind another, the result's from now on, by the columns <paramref name="keysAt"/>: this sort's, and more that tell tied rows apart.</summary>
@@ -115,7 +100,7 @@ internal sealed class SortSink(KeptColumn[] columns, (KeptColumn Column, SortKey
         try
         {
             int length = pieces.Sum(static p => p.Length), rows = (int)Math.Min(length, most);
-            int[] at = [.. columns.Select((column, c) => read?.Contains(c) == false ? -1 : At(column))];
+            int[] at = KeptColumns.Places(columns, Inputs, read);
             order = new(Math.Max(1, rows));
             bool mayPay = InterleavedRows.MayPay([.. at.Where(static c => c >= 0).Distinct().Select(c => ValueTypes.IsBytes(_inputs[c].Type) && _inputs[c].Type is not FixedSizeBinaryType ? StorageType.Views : StorageTypes.Carried(_inputs[c].Type) ?? StorageTypes.Of(_inputs[c].Type))], length, rows);
             bool asTheyCame;
@@ -187,7 +172,7 @@ internal sealed unsafe class SortedRows : IRowBlocks
     /// <param name="at">Where each column lies in the batch; -1: it is not read.</param>
     public SortedRows(RecordBatch batch, NativeArray<int> order, int rows, int[] at) : this(order, rows)
     {
-        _rows = new(batch, [.. Enumerable.Range(0, batch.ColumnCount)]);
+        _rows = new(batch);
         _columns = Whole(_rows, at, _lasting);
     }
 
@@ -198,7 +183,7 @@ internal sealed unsafe class SortedRows : IRowBlocks
         List<KeptRows> kept = [];
         try
         {
-            foreach (RecordBatch piece in pieces) kept.Add(new(piece, [.. Enumerable.Range(0, piece.ColumnCount)]));
+            foreach (RecordBatch piece in pieces) kept.Add(new(piece));
             _together = new([.. kept.Select(k => new InterleavedRows.Piece(Whole(k, at, scratch), k.Rows))], threads);
         }
         finally

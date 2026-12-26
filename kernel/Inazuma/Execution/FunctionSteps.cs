@@ -57,13 +57,9 @@ internal sealed class SubstringStep(int target, int input, long start, long coun
 }
 
 /// <summary>Strings in upper case, or in <paramref name="lower"/> case.</summary>
-internal sealed class CaseStep(int target, int input, bool lower) : Step
+internal sealed class CaseStep(int target, int input, bool lower) : RewriteStep(target, input)
 {
-    public override IEnumerable<int> Reads => [input];
-
-    public override int Writes => target;
-
-    public override void Run(Worker worker) => worker.Registers[target] = TextBlocks.Cased(worker.Registers[input], lower, worker.Scratch, worker.State(this, static () => new TextRoom()));
+    protected override ColumnBlock Rewrite(in ColumnBlock block, BlockScratch scratch, TextRoom room) => TextBlocks.Cased(block, lower, scratch, room);
 }
 
 /// <summary>Strings without the characters of <paramref name="characters"/> (null: white space) at their start, their end or both.</summary>
@@ -135,12 +131,8 @@ internal sealed class ConcatStep(int target, int[] inputs) : Step
 
     public override int Writes => target;
 
-    public override void Run(Worker worker)
-    {
-        Span<ColumnBlock> pieces = worker.Scratch.Rent<ColumnBlock>(inputs.Length);
-        for (int i = 0; i < inputs.Length; i++) pieces[i] = worker.Registers[inputs[i]];
-        worker.Registers[target] = TextBlocks.Concat(pieces, worker.Length, worker.Scratch, worker.State(this, static () => new TextRoom()));
-    }
+    public override void Run(Worker worker) =>
+        worker.Registers[target] = TextBlocks.Concat(worker.Gather(inputs), worker.Length, worker.Scratch, worker.State(this, static () => new TextRoom()));
 }
 
 /// <summary>Floating values of <paramref name="type"/> rounded to <paramref name="digits"/> places, as .NET does.</summary>

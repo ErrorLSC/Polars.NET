@@ -78,7 +78,7 @@ internal sealed class WindowSink(KeptColumn[] columns, WindowOrder[] orders, Win
     private readonly KeptColumn[] _inputs = [.. columns.Where((_, c) => read?.Contains(c) != false)
         .Concat(functions.Where((_, f) => IsRead(read, columns.Length + f)).SelectMany(f => InputsOf(f, orders[f.Order]))).DistinctBy(static c => c.Register)];
 
-    public override int[] Inputs => field ??= [.. _inputs.Select(static c => c.Register)];
+    public override int[] Inputs => field ??= KeptColumns.Registers(_inputs);
 
     public override StageSink Pruned(IReadOnlySet<int> read) => new WindowSink(columns, orders, functions, read);
 
@@ -123,29 +123,16 @@ internal sealed class WindowSink(KeptColumn[] columns, WindowOrder[] orders, Win
         _ => type,
     };
 
-    private sealed class Gathering(WindowSink sink) : IGathering, IOrderedSink
+    private sealed class Gathering(WindowSink sink) : RowGathering(sink._inputs)
     {
-        private readonly RowGatherer _rows = new(sink._inputs);
-
-        public Schema Schema => _rows.Schema;
-
-        public long MostRows => _rows.MostRows;
-
-        public void Append(ReadOnlySpan<ColumnBlock> columns, int length, BlockScratch scratch, bool share = true) => _rows.Append(columns, length, scratch, share);
-
-        public void Append(ReadOnlySpan<ColumnBlock> columns, int length, ReadOnlySpan<ulong> keep, int kept, BlockScratch scratch, bool share = true) =>
-            _rows.Append(columns, length, keep, kept, scratch, share);
-
-        public void Append(RecordBatch piece) => _rows.Append(piece);
-
-        public IRowBlocks? Finish(int threads, StopFlag stop)
+        public override IRowBlocks? Finish(int threads, StopFlag stop)
         {
-            RecordBatch batch = _rows.Take(threads);
+            RecordBatch batch = Rows.Take(threads);
             WindowRows? rows = null;
             bool done = false;
             try
             {
-                rows = new(batch, [.. sink.Positions()], sink.Functions.Length);
+                rows = new(batch, sink.Positions(), sink.Functions.Length);
                 done = new WindowWork(sink, batch, rows, threads, stop).Run();
                 if (!done) return null;
                 Dispose();
@@ -157,11 +144,9 @@ internal sealed class WindowSink(KeptColumn[] columns, WindowOrder[] orders, Win
                 else if (!done) rows.Dispose();
             }
         }
-
-        public void Dispose() => _rows.Dispose();
     }
 
-    private IEnumerable<int> Positions() => columns.Select((column, c) => IsRead(read, c) ? At(column) : -1);
+    private int[] Positions() => KeptColumns.Places(columns, Inputs, read);
 
     private int At(KeptColumn column) => Inputs.IndexOf(column.Register);
 
@@ -552,7 +537,7 @@ internal sealed class WindowRows : IRowBlocks
     public WindowRows(RecordBatch batch, int[] at, int computed)
     {
         (_at, _computed) = (at, new WindowColumn?[computed]);
-        _kept = new(batch, [.. Enumerable.Range(0, batch.ColumnCount)]);
+        _kept = new(batch);
     }
 
     public int Rows => _kept.Rows;

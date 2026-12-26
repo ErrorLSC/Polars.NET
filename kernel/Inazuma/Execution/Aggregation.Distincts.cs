@@ -1,4 +1,3 @@
-using System.Numerics;
 using System.Runtime.CompilerServices;
 using Apache.Arrow;
 using Apache.Arrow.Types;
@@ -36,21 +35,12 @@ internal sealed unsafe partial class AggregateTable
                 return;
             }
             Span<ulong> kept = scratch.RentMask(rows);
-            int count = True(holds, kept, scratch);
+            BlockKernels.LoadTrue(holds, kept, scratch);
+            int count = Masks.Count(kept);
             if (count == rows) Add(block, groups, only, rows, scratch);
             if (count == 0 || count == rows) return;
-            int* taken = scratch.RentPointer<int>(count), groupOf = groups == null ? null : scratch.RentPointer<int>(count); // every one is written
-            int at = 0;
-            for (int w = 0; w < kept.Length; w++)
-            {
-                for (ulong word = kept[w]; word != 0; word &= word - 1)
-                {
-                    int row = (w << 6) + BitOperations.TrailingZeroCount(word);
-                    if (groupOf != null) groupOf[at] = groups[row];
-                    taken[at++] = row;
-                }
-            }
-            Add(BlockKernels.Take(block, taken, count, nullRows: false, scratch), groupOf, only, count, scratch);
+            int* groupOf = groups == null ? null : (int*)BlockKernels.Compact(ColumnBlock.Flat(StorageType.Int32, groups, null, rows), kept, count, scratch).Values;
+            Add(BlockKernels.Compact(block, kept, count, scratch), groupOf, only, count, scratch);
         }
 
         private readonly KeyGroups _pairs = new(2);
@@ -150,7 +140,11 @@ internal sealed unsafe partial class AggregateTable
         /// <summary>The counts in another order: the pairs are not asked for again.</summary>
         public void Reorder(ReadOnlySpan<int> order) => _counts.Reorder(order);
 
-        public void Clear() => _pairs.Clear();
+        public void Clear()
+        {
+            _pairs.Clear();
+            _sealed = false;
+        }
 
         /// <summary>Nothing but the counts is read from now on.</summary>
         public void Settle()

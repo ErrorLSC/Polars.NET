@@ -493,16 +493,13 @@ internal sealed unsafe partial class AggregateTable : IPartialGathering, IRowBlo
         // The medians and quantiles are picked first: it is they that are put in order then, not the values they come from.
         foreach (Collected collected in _collected) collected.Pick(_count);
         // Those of one thread, or of few rows, are in order already.
-        if (_sink.InOrder && !_picked[0].Places.InOrder(_count))
-        {
-            // The states are put in order, not what is made of them: that is worked out for the groups someone reads.
-            using NativeArray<int> order = new(Math.Max(1, _count));
-            Span<int> groups = order.AsSpan(0, _count);
-            _picked[0].Places.Sort(groups, threads);
-            foreach (Picked picked in _picked) picked.Dispose();
-            Renumber(groups, places: false, threads);
-        }
+        using NativeArray<int>? order = _sink.InOrder && !_picked[0].Places.InOrder(_count) ? new(Math.Max(1, _count)) : null;
+        Span<int> groups = order is null ? default : order.AsSpan(0, _count);
+        if (order is not null) _picked[0].Places.Sort(groups, threads);
+        // Let go before the states are put in order, which takes memory of its own.
         foreach (Picked picked in _picked) picked.Dispose();
+        // The states are put in order, not what is made of them: that is worked out for the groups someone reads.
+        if (order is not null) Renumber(groups, places: false, threads);
         foreach (Distincts distincts in _distincts) distincts.Settle();
         foreach (Collected collected in _collected) collected.Settle();
     }

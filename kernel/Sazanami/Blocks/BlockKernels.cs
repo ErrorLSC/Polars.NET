@@ -62,6 +62,14 @@ internal static unsafe partial class BlockKernels
         return flat;
     }
 
+    /// <summary>The rows a boolean <paramref name="condition"/> is true for (not false, not null) as bits, into <paramref name="rows"/>.</summary>
+    public static void LoadTrue(in ColumnBlock condition, Span<ulong> rows, BlockScratch scratch)
+    {
+        ColumnBlock flat = Flatten(condition, StorageType.Bit, scratch);
+        flat.Bits.CopyTo(rows);
+        if (flat.Valid != null) Masks.And(rows, flat.ValidWords);
+    }
+
     /// <summary>
     /// The bytes of a flat block that lie outside its rows: of views the strings in the data buffers, of offsets the strings
     /// they span, of lists their items (the width of each, and what lies outside those in turn), of structs what lies outside

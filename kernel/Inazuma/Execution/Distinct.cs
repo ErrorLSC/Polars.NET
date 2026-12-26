@@ -86,7 +86,7 @@ internal sealed class DistinctSink(KeptColumn[] columns, GroupKey[] keys, bool f
             from._groups.Clear();
             using ArrowBlocks blocks = new();
             using BlockScratch scratch = new();
-            blocks.Open([.. Enumerable.Range(0, batch.ColumnCount).Select(batch.Column)], views: true);
+            blocks.Open(batch, views: true);
             for (int start = 0; start < batch.Length; start += Step)
             {
                 scratch.Reset();
