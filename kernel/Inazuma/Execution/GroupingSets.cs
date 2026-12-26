@@ -294,7 +294,8 @@ internal sealed class GroupingLevels(GroupingSetsSink sink, AggregateTable[][] t
     private sealed class LevelRows : IRowBlocks
     {
         private readonly GroupingSetsSink _sink;
-        private readonly List<(int Start, AggregateTable Table, int Level)> _pieces = [];
+        private readonly List<(AggregateTable Table, int Level)> _pieces = [];
+        private readonly int[] _starts; // the number of each one's first row
         private readonly int[][] _keys; // by level: where each key is among its own (-1: it is none of them)
         private readonly ColumnBlock[][] _values;
         private readonly BlockScratch _lasting = new();
@@ -308,42 +309,35 @@ internal sealed class GroupingLevels(GroupingSetsSink sink, AggregateTable[][] t
             Dictionary<UInt128, int[]> order = levels.DistinctBy(static l => MaskOf(l.Keys)).ToDictionary(static l => MaskOf(l.Keys), static l => l.Keys);
             _keys = [.. levels.Select(l => (int[])[.. Enumerable.Range(0, sink.Keys).Select(k => order[MaskOf(l.Keys)].IndexOf(k))])];
             long rows = 0;
+            List<int> starts = [];
             foreach (var (l, level) in levels.Index())
             {
                 foreach (AggregateTable table in groups[MaskOf(level.Keys)])
                 {
                     if (table.Groups == 0) continue;
-                    if (rows <= int.MaxValue) _pieces.Add(((int)rows, table, l));
+                    if (rows <= int.MaxValue)
+                    {
+                        starts.Add((int)rows);
+                        _pieces.Add((table, l));
+                    }
                     rows += table.Groups;
                 }
             }
             if (rows > int.MaxValue) throw new NotSupportedException($"{rows} groups in {levels.Length} levels are more than a query holds.");
             Rows = (int)rows;
+            _starts = [.. starts];
             _tables = [.. groups.Values.SelectMany(static t => t)];
             _values = [.. levels.Select(l => (ColumnBlock[])[.. l.Values.Select(v => v.Load(_lasting))])];
         }
 
         public int Rows { get; }
 
-        public int EndOfPiece(int start) => PieceOf(start) + 1 is var next && next < _pieces.Count ? _pieces[next].Start : Rows;
-
-        // The last piece that starts at a row or before it.
-        private int PieceOf(int row)
-        {
-            int low = 0, high = _pieces.Count - 1;
-            while (low < high)
-            {
-                int middle = (low + high + 1) / 2;
-                if (_pieces[middle].Start <= row) low = middle;
-                else high = middle - 1;
-            }
-            return low;
-        }
+        public int EndOfPiece(int start) => KeptPieces.PieceOf(_starts, start) + 1 is var next && next < _starts.Length ? _starts[next] : Rows;
 
         public ColumnBlock Block(int column, int start, int length, BlockScratch scratch)
         {
-            var (first, table, level) = _pieces[PieceOf(start)];
-            int keys = _sink.Keys;
+            int piece = KeptPieces.PieceOf(_starts, start), first = _starts[piece], keys = _sink.Keys;
+            var (table, level) = _pieces[piece];
             if (column < keys) return _keys[level][column] is >= 0 and var own ? table.Block(own, start - first, length, scratch) : ColumnBlock.Nulls(length);
             column -= keys;
             if (column < _sink.Aggregates) return table.Block(_sink.Levels[level].Keys.Length + column, start - first, length, scratch);

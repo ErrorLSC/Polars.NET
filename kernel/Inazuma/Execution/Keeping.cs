@@ -22,11 +22,11 @@ internal sealed class KeepSink(KeptColumn[] columns, IReadOnlySet<int>? read = n
 
     public override bool Merges => false;
 
-    private sealed class Gathering(KeepSink sink) : RowGathering(sink._inputs)
+    private sealed class Gathering(KeepSink sink) : RowGathering(sink._inputs, KeptPieces.MostRows, inPieces: true)
     {
         public override IRowBlocks Finish(int threads, StopFlag stop)
         {
-            KeptRows rows = new(Rows.Take(threads), sink.Positions());
+            IRowBlocks rows = KeptPieces.Of(Rows.TakePieces(), sink.Positions(), threads);
             Dispose();
             return rows;
         }
@@ -37,10 +37,10 @@ internal sealed class KeepSink(KeptColumn[] columns, IReadOnlySet<int>? read = n
 }
 
 /// <summary>The rows of a sink that keeps them as they come, column beside column, until it makes of them what it gives.</summary>
-internal abstract class RowGathering(KeptColumn[] inputs, long pieceRows = long.MaxValue) : IGathering, IOrderedSink
+internal abstract class RowGathering(KeptColumn[] inputs, long pieceRows = long.MaxValue, bool inPieces = false) : IGathering, IOrderedSink
 {
     /// <summary>The rows so far.</summary>
-    protected RowGatherer Rows { get; } = new(inputs, pieceRows);
+    protected RowGatherer Rows { get; } = new(inputs, pieceRows, inPieces);
 
     public Schema Schema => Rows.Schema;
 
@@ -155,12 +155,13 @@ internal sealed class RowGatherer : IDisposable
 
     /// <param name="columns">The columns.</param>
     /// <param name="pieceRows">The rows after which a piece ends that blocks were gathered in: for one who takes the pieces, and need not have them in one.</param>
-    public RowGatherer(KeptColumn[] columns, long pieceRows = long.MaxValue)
+    /// <param name="inPieces">Whether they are never put into one: then one batch need not hold them all.</param>
+    public RowGatherer(KeptColumn[] columns, long pieceRows = long.MaxValue, bool inPieces = false)
     {
         _pieceRows = pieceRows;
         _rows = new(new Schema([.. columns.Select(static (c, i) => new Field($"{i}", c.Type, true))], null));
         // A buffer has at most 2^31 - 1 bytes, and is given in whole blocks of 64.
-        MostRows = (int.MaxValue - 63) / columns.Select(static c => WidthOf(c.Type)).Append(1).Max();
+        MostRows = inPieces ? int.MaxValue : (int.MaxValue - 63) / columns.Select(static c => WidthOf(c.Type)).Append(1).Max();
 
         static int WidthOf(IArrowType type) => type is FixedSizeBinaryType f and not Decimal128Type ? f.ByteWidth
             : StorageTypes.InBlocks(type) is var storage && StorageTypes.IsNested(storage) ? sizeof(long) // (a list's offsets; its items are counted where they are appended: BlockAppender says when a batch holds too many)
@@ -169,7 +170,7 @@ internal sealed class RowGatherer : IDisposable
 
     public Schema Schema => _rows.Schema;
 
-    /// <summary>The most rows a batch of these columns holds.</summary>
+    /// <summary>The most rows there may be: what a batch of these columns holds, or what rows are numbered by.</summary>
     public long MostRows { get; }
 
     public void Append(ReadOnlySpan<ColumnBlock> columns, int length, BlockScratch scratch, bool share)

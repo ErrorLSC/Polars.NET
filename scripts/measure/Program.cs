@@ -777,6 +777,16 @@ else
         Case($"list in the order of d1, first 3, by {k}: i1", G(scan, [C(k)], ("f", Call(ScalarFunction.Implode, LogicalType.Unknown, ScalarExpr.NewSlice(By(C("i1")), 0, 3), L(LiteralValue.NewBool(true))))), src, n);
         Case($"median where by {k}: d1", G(scan, [C(k)], ("f", A(AggKind.Median, ScalarExpr.NewConditional(few, C("d1"), L(LiteralValue.NewNull(LogicalTypes.Float64)))))), src, n);
     }
+    // Rows kept because two parts of a plan read them: once all of them, and half of them.
+    foreach (var (name, columns) in ((string, string[])[])[("few numbers", ["sel", "i1", "d1"]), ("nine numbers", [.. src.Schema.Fields.Where(f => f.Name[0] != 's' || f.Name == "sel").Select(f => f.Name)]), ("strings", ["sel", "s0", "s2"])])
+    {
+        foreach (int most in (int[])[98, 49])
+        {
+            LogicalPlan kept = LogicalPlan.NewShared(1, P(LogicalPlan.NewFilter(scan, B(BinaryOp.LtEq, C("sel"), L(LiteralValue.NewInt64(most)))), [.. columns.Select(c => (c, C(c)))]));
+            string last = columns[^1];
+            Case($"read twice, {most + 1} %: {name}", LogicalPlan.NewUnion(P(kept, ("n", A(AggKind.Count, C(last))), ("x", A(AggKind.Max, C(columns[1])))), P(kept, ("n", A(AggKind.Count, C(columns[1]))), ("x", A(AggKind.Min, C(columns[1])))), true), src, n);
+        }
+    }
     Case("min and max of all: s2", P(scan, ("f", A(AggKind.Min, C("s2"))), ("g", A(AggKind.Max, C("s2")))), src, n);
     Case("min and max of all: s0", P(scan, ("f", A(AggKind.Min, C("s0"))), ("g", A(AggKind.Max, C("s0")))), src, n);
     Case("first and last of all: i1, s2", P(scan, ("f", A(AggKind.First, C("i1"))), ("g", A(AggKind.Last, C("s2")))), src, n);
