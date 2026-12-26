@@ -879,7 +879,11 @@ internal static class PolarsScalarLowerer
                 return PolarsWrapper.StructFieldByIndex(L(a), index.Item);
             case ({ IsStructFieldByName: true }, [var a, ScalarExpr.Literal { value: LiteralValue.String name }]):
                 return PolarsWrapper.StructFieldByName(L(a), [name.Item]);
-            case ({ IsListGet: true }, [var a, var index]): return PolarsWrapper.ListGet(L(a), L(index), nullOnOob: true);
+            // An index below 0 names no item (SEMANTICS.md, ListGet): the engine would count it from the end.
+            case ({ IsListGet: true }, [var a, ScalarExpr.Literal { value: LiteralValue.Int32 { Item: >= 0 } or LiteralValue.Int64 { Item: >= 0 } } index]):
+                return PolarsWrapper.ListGet(L(a), L(index), nullOnOob: true);
+            case ({ IsListGet: true }, [var a, var index]):
+                return PolarsWrapper.ListGet(L(a), PolarsWrapper.IfElse(PolarsWrapper.Lt(L(index), PolarsWrapper.Lit(0)), PolarsWrapper.LitNull(), L(index)), nullOnOob: true);
             case (ScalarFunction.ListContains c, [var a, var item]): return PolarsWrapper.ListContains(L(a), L(item), nullsEqual: c.nullsEqual);
             case ({ IsListLen: true }, [var a]): return PolarsWrapper.ListLen(L(a));
             case ({ IsMapGet: true }, [var map, var key]): return PolarsWrapper.MapGet(L(map), L(key));
@@ -923,7 +927,8 @@ internal static class PolarsScalarLowerer
             case ({ IsListUnique: true }, [var a]): return PolarsWrapper.ListEval(L(a), PolarsWrapper.ExprUnique(PolarsWrapper.Col("")));
             case ({ IsListReverse: true }, [var a]): return PolarsWrapper.ListEval(L(a), PolarsWrapper.Reverse(PolarsWrapper.Col("")));
             case ({ IsListSort: true }, [var a, ScalarExpr.Literal { value: LiteralValue.Bool descending }]):
-                return PolarsWrapper.ListSort(L(a), descending: descending.Item, nullsLast: false, maintainOrder: false);
+                // A null item is the smallest (SEMANTICS.md): first going up, last going down.
+                return PolarsWrapper.ListSort(L(a), descending: descending.Item, nullsLast: descending.Item, maintainOrder: false);
             case ({ IsListIntersection: true }, [var a, var b]): return PolarsWrapper.ListSetIntersection(L(a), L(b));
             case ({ IsListUnion: true }, [var a, var b]): return PolarsWrapper.ListSetUnion(L(a), L(b));
             case ({ IsListDifference: true }, [var a, var b]): return PolarsWrapper.ListSetDifference(L(a), L(b));
