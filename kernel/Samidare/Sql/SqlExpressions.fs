@@ -56,7 +56,7 @@ module internal SqlExpressions =
 
     let private aggregateNames =
         set [ "count"; "sum"; "avg"; "min"; "max"; "stddev"; "stddev_samp"; "stddev_pop"; "variance"; "var_samp"; "var_pop"
-              "median"; "quantile_cont"; "quantile_disc"; "bool_and"; "bool_or"; "every"; "any_value"; "count_if"; "approx_count_distinct" ]
+              "median"; "quantile_cont"; "quantile_disc"; "bool_and"; "bool_or"; "every"; "any_value"; "count_if"; "approx_count_distinct"; "array_agg"; "list"; "string_agg"; "listagg"; "group_concat" ]
     let private rankNames = set [ "rank"; "dense_rank"; "row_number" ]
     /// Window functions placing a row among its partition's rows.
     let private distributionNames = set [ "ntile"; "percent_rank"; "cume_dist" ]
@@ -72,7 +72,10 @@ module internal SqlExpressions =
               "date_trunc"; "date_part"; "datepart"; "date_diff"; "datediff"; "last_day"
               "year"; "quarter"; "month"; "day"; "dayofmonth"; "dayofweek"; "dayofyear"; "hour"; "minute"; "second"
               "week"; "weekofyear"; "isoyear"; "yearweek"; "decade"; "century"; "millennium"; "millisecond"; "microsecond"; "epoch"; "epoch_ms"
-              "dayname"; "monthname"; "lcase"; "ucase"; "prefix"; "suffix"; "bit_length"; "cot"; "isinf"; "isfinite" ]
+              "dayname"; "monthname"; "lcase"; "ucase"; "prefix"; "suffix"; "bit_length"; "cot"; "isinf"; "isfinite"
+              "array_length"; "len"; "list_contains"; "array_contains"; "list_has"; "list_slice"; "array_slice"; "list_reverse"; "array_reverse"
+              "list_sort"; "array_sort"; "list_reverse_sort"; "array_reverse_sort"; "list_distinct"; "array_distinct"
+              "list_min"; "list_max"; "list_sum"; "list_avg"; "array_to_string"; "list_concat"; "array_concat"; "list_cat"; "array_cat" ]
 
     let private functionName (call: SqlFunctionCall) =
         match call.Name with
@@ -112,6 +115,8 @@ module internal SqlExpressions =
         | SqlExprKind.Subscript(a, b)
         | SqlExprKind.IsDistinctFrom(a, b, _) -> [ a; b ]
         | SqlExprKind.MapLiteral entries -> entries |> List.collect (fun (k, v) -> [ k; v ])
+        | SqlExprKind.ArrayLiteral items -> items
+        | SqlExprKind.Slice(a, low, high) -> a :: Option.toList low @ Option.toList high
         | SqlExprKind.Between(a, b, c, _) -> [ a; b; c ]
         | SqlExprKind.InList(a, items, _) -> a :: items
         | SqlExprKind.Like(a, b, escape, _)
@@ -193,7 +198,7 @@ module internal SqlExpressions =
     /// A value as type `target`, for an implicit conversion: a NULL literal typed, a numeric literal widened, a string
     /// literal read as a date, otherwise a cast (numeric widening, which cannot fail).
     let convert (binder: SqlBinder) (span: SqlSpan) (v: SqlValue) (target: LogicalType) : SqlValue =
-        if v.Type.Display = target.Display then v
+        if v.Type.Display = target.Display || SqlTypes.sameList v.Type target then v
         else
             match v.Expr, SqlTypes.classify target with
             | ScalarExpr.Literal(LiteralValue.Null _), _ -> nullOf target
@@ -558,10 +563,16 @@ module internal SqlExpressions =
             value (ScalarExpr.Binary(irOp, l.Expr, r.Expr)) LogicalTypes.Boolean
 
         | SqlExprKind.Binary(SqlBinaryOp.Concat, left, right) ->
-            let l, r = asText binder left (bind binder left), asText binder right (bind binder right)
-            // SQL's || is null when an operand is (the IR's StringConcat reads null as the empty string).
-            let anyNull = ScalarExpr.Binary(BinaryOp.Or, ScalarExpr.Unary(UnaryOp.IsNull, l.Expr), ScalarExpr.Unary(UnaryOp.IsNull, r.Expr))
-            value (ScalarExpr.Conditional(anyNull, lit (LiteralValue.Null LogicalTypes.String), ScalarExpr.Binary(BinaryOp.StringConcat, l.Expr, r.Expr))) LogicalTypes.String
+            let lv, rv = bind binder left, bind binder right
+            match SqlTypes.classify lv.Type, SqlTypes.classify rv.Type with
+            // Of lists: the items of the first and behind them those of the second; NULL when either is.
+            | SqlTypeClass.List _, _
+            | _, SqlTypeClass.List _ -> listsConcatenated binder span [ left.Span, lv; right.Span, rv ]
+            | _ ->
+                let l, r = asText binder left lv, asText binder right rv
+                // SQL's || is null when an operand is (the IR's StringConcat reads null as the empty string).
+                let anyNull = ScalarExpr.Binary(BinaryOp.Or, ScalarExpr.Unary(UnaryOp.IsNull, l.Expr), ScalarExpr.Unary(UnaryOp.IsNull, r.Expr))
+                value (ScalarExpr.Conditional(anyNull, lit (LiteralValue.Null LogicalTypes.String), ScalarExpr.Binary(BinaryOp.StringConcat, l.Expr, r.Expr))) LogicalTypes.String
 
         | SqlExprKind.Binary(op, left, right) -> arithmetic binder span op (bind binder left) (bind binder right) left.Span right.Span
 
@@ -645,6 +656,14 @@ module internal SqlExpressions =
                 | _ -> invalidOp "CASE arms"
             value (chain tests results) t
 
+        // A list written out, cast to a list type: each item cast to the item type (an empty one gets its type so).
+        | SqlExprKind.Cast({ Kind = SqlExprKind.ArrayLiteral items }, ({ Name = "ARRAY"; Arguments = [ itemTypeName ] } as typeName), isTry) ->
+            match SqlTypes.ofTypeName typeName with
+            | Some(LogicalType.ListOf itemType) ->
+                let cast (item: SqlExpr) = (bind binder { Kind = SqlExprKind.Cast(item, itemTypeName, isTry); Span = item.Span }).Expr
+                listValue binder span (items |> List.map cast) itemType
+            | _ -> fail binder typeName.Span $"Unknown type {itemTypeName.Name}" (Some "Types: BOOLEAN, SMALLINT, INTEGER, BIGINT, DECIMAL(p, s), REAL, DOUBLE, VARCHAR, DATE, TIMESTAMP, MAP(key, value), and lists of them (INTEGER[]).")
+
         | SqlExprKind.Cast(operand, typeName, isTry) ->
             let target =
                 match SqlTypes.ofTypeName typeName with
@@ -664,13 +683,16 @@ module internal SqlExpressions =
                 value (lit (tryParseTemporal text target |> Option.defaultValue (LiteralValue.Null target))) target
             | ScalarExpr.Literal(LiteralValue.String text), _, (SqlTypeClass.Date | SqlTypeClass.Timestamp) ->
                 value (lit (parseTemporal binder operand.Span text target)) target
-            | _ when v.Type.Display = target.Display -> v
+            | _ when v.Type.Display = target.Display || SqlTypes.sameList v.Type target -> v
             | _, SqlTypeClass.Null, _ -> exact
             // A map casts to a map (keys and values converted; TRY_CAST: null where a value does not convert).
             | _, SqlTypeClass.Map _, SqlTypeClass.Map _ -> if isTry then lenient v.Expr else exact
             | _, SqlTypeClass.Map _, _
             | _, _, SqlTypeClass.Map _ ->
                 fail binder span $"Cannot cast {SqlTypes.display v.Type} to {SqlTypes.display target}: a map casts only to a map" None
+            | _, SqlTypeClass.List _, _
+            | _, _, SqlTypeClass.List _ ->
+                fail binder span $"Cannot cast {SqlTypes.display v.Type} to {SqlTypes.display target}" (Some "A list written out casts to a list type, item by item: CAST([1, 2] AS BIGINT[]).")
             // SQL rounds to the nearest integer, halves away from zero (the IR's cast truncates); beyond the type fails.
             | _, SqlTypeClass.Floating _, SqlTypeClass.Integer _ ->
                 narrowed (ScalarExpr.Function(ScalarFunction.Round RoundMode.HalfAwayFromZero, [ v.Expr; lit (LiteralValue.Int32 0) ], v.Type))
@@ -699,6 +721,14 @@ module internal SqlExpressions =
 
         | SqlExprKind.Function call -> bindCall binder span call
         | SqlExprKind.Subscript(target, key) -> mapLookup binder span (bind binder target) key.Span (bind binder key)
+        | SqlExprKind.Slice(target, low, high) ->
+            let bound (e: SqlExpr option) = e |> Option.map (fun e -> e.Span, bind binder e)
+            slice binder span (bind binder target) (bound low) (bound high)
+        | SqlExprKind.ArrayLiteral [] -> fail binder span "An empty list has no item type" (Some "Give it one: CAST([] AS INTEGER[]).")
+        | SqlExprKind.ArrayLiteral items ->
+            let values, itemType = unifyAll binder (items |> List.map (fun i -> i.Span)) "combine list items of" (items |> List.map (bind binder))
+            if SqlTypes.isNull itemType then fail binder span "A list of NULLs has no item type" (Some "Give it one: CAST([NULL] AS INTEGER[]).")
+            listValue binder span (values |> List.map (fun v -> v.Expr)) itemType
         | SqlExprKind.MapLiteral [] ->
             fail binder span "MAP {} has no key and value types" (Some "Give the map entries (MAP {'k': 1}), or read empty maps from a table.")
         | SqlExprKind.MapLiteral entries ->
@@ -964,6 +994,8 @@ module internal SqlExpressions =
             | None -> call
             | Some condition ->
                 if not (aggregateNames.Contains name) then fail binder condition.Span $"FILTER is for aggregates, not {name}()" None
+                // (The rows left out would be nulls in the list.)
+                if name = "array_agg" || name = "list" then fail binder condition.Span $"FILTER on {name}() is not supported yet" None
                 let kept (x: SqlExpr) = { Kind = SqlExprKind.Case(None, [ condition, x ], None); Span = x.Span }
                 match call.Arguments with
                 | _ when call.Star && name = "count" ->
@@ -1054,6 +1086,7 @@ module internal SqlExpressions =
         | "max" ->
             let v = single ()
             match SqlTypes.classify v.Type with
+            | SqlTypeClass.List _
             | SqlTypeClass.Other -> fail binder span $"{name}() cannot order values of type {SqlTypes.display v.Type}" None
             | _ -> value (agg (if name = "min" then AggKind.MinNanLargest else AggKind.MaxNanLargest) v.Expr) v.Type
         | "median" ->
@@ -1088,6 +1121,39 @@ module internal SqlExpressions =
             // Whether every value is true (bool_and, ISO's every) or one is (bool_or): nulls are skipped, no value is null.
             let v = expectBoolean binder span $"The argument of {name}()" (single ())
             value (agg (if name = "bool_or" then AggKind.MaxNanLargest else AggKind.MinNanLargest) v.Expr) LogicalTypes.Boolean
+        | "string_agg"
+        | "listagg"
+        | "group_concat" ->
+            // The group's texts that are not NULL, in the order of the rows, with the separator (a comma when not given)
+            // between them; none: NULL.
+            if distinct then fail binder span $"{name}(DISTINCT ...) is not supported yet" None
+            let v, separator =
+                match call.Arguments with
+                | [ a ] -> bind binder a, ","
+                | [ a; s ] ->
+                    match (bind binder s).Expr with
+                    | ScalarExpr.Literal(LiteralValue.String separator) -> bind binder a, separator
+                    | _ -> fail binder s.Span $"The separator of {name}() must be text written as a literal" None
+                | args -> fail binder span $"{name}() takes a text and a separator, not {args.Length} argument(s)" None
+            match SqlTypes.classify v.Type with
+            | SqlTypeClass.String ->
+                let texts = ScalarExpr.Aggregation(AggKind.List, Some v.Expr, false)
+                let joined = ScalarExpr.Function(ScalarFunction.ListJoin true, [ texts; lit (LiteralValue.String separator) ], LogicalTypes.String)
+                let none = ScalarExpr.Binary(BinaryOp.Eq, asBigint (ScalarExpr.Aggregation(AggKind.Count, Some v.Expr, false)), lit (LiteralValue.Int64 0L))
+                value (ScalarExpr.Conditional(none, lit (LiteralValue.Null LogicalTypes.String), joined)) LogicalTypes.String
+            | SqlTypeClass.Null -> nullOf LogicalTypes.String
+            | _ -> fail binder call.Arguments.Head.Span $"{name}() joins texts, not values of type {SqlTypes.display v.Type}" (Some "Convert them with CAST(... AS VARCHAR).")
+        | "array_agg"
+        | "list" ->
+            // The group's values as a list, nulls too, in the order of the rows; over no rows NULL (the IR's list has no item).
+            if distinct then fail binder span $"{name}(DISTINCT ...) is not supported yet" (Some $"Write list_distinct({name}(...)).")
+            let v = single ()
+            match SqlTypes.classify v.Type with
+            | SqlTypeClass.Null -> fail binder span $"{name}() of NULL has no item type" (Some "Give it one: CAST(NULL AS INTEGER).")
+            | _ ->
+                let t = LogicalType.ListOf v.Type
+                let noRows = ScalarExpr.Binary(BinaryOp.Eq, asBigint (ScalarExpr.Aggregation(AggKind.Len, None, false)), lit (LiteralValue.Int64 0L))
+                value (ScalarExpr.Conditional(noRows, lit (LiteralValue.Null t), ScalarExpr.Aggregation(AggKind.List, Some v.Expr, false))) t
         | "any_value" ->
             // A value of the group that is not null: its first.
             let v = single ()
@@ -1308,6 +1374,8 @@ module internal SqlExpressions =
                 | _, false -> AggKind.Last
                 | _, true -> AggKind.LastNonNull
             value (windowed sorts (frameOf binder window orders) (ScalarExpr.Aggregation(kind, Some x.Expr, false))) x.Type
+        elif name = "array_agg" || name = "list" || name = "string_agg" || name = "listagg" || name = "group_concat" then
+            fail binder span $"{name}() OVER (...) is not supported yet" None
         elif aggregateNames.Contains name then
             // An aggregate with OVER computes over its window; its arguments bind where the window is, so over groups
             // in an aggregating query (`avg(sum(x)) OVER ()` averages the groups' sums).
@@ -1321,8 +1389,68 @@ module internal SqlExpressions =
     and private mapLookup (binder: SqlBinder) (span: SqlSpan) (m: SqlValue) (keySpan: SqlSpan) (key: SqlValue) : SqlValue =
         match SqlTypes.classify m.Type with
         | SqlTypeClass.Map(keyType, valueType) -> value (SqlMaps.get m.Expr (mapKey binder keySpan keyType key).Expr valueType) valueType
+        // A list's item by its number, from 1: a number that names no item (0, one below it, one past the list) gives NULL.
+        | SqlTypeClass.List itemType ->
+            let place = whole binder keySpan "A list's subscript" key
+            value (ScalarExpr.Function(ScalarFunction.ListGet, [ m.Expr; less place 1L ], itemType)) itemType
         | SqlTypeClass.Null -> nullOf LogicalTypes.Null
-        | _ -> fail binder span $"A subscript or element_at() reads a map's value; {SqlTypes.display m.Type} is no map" None
+        | _ -> fail binder span $"A subscript or element_at() reads a map's value or a list's item; {SqlTypes.display m.Type} is neither" None
+
+    /// Lists of one type one behind another (`a || b`, list_concat): NULL when one of them is.
+    and private listsConcatenated (binder: SqlBinder) (span: SqlSpan) (lists: (SqlSpan * SqlValue) list) : SqlValue =
+        let values, t = unifyAll binder (lists |> List.map fst) "concatenate" (lists |> List.map snd)
+        match SqlTypes.classify t with
+        | SqlTypeClass.List _ -> value (values |> List.map (fun v -> v.Expr) |> List.reduce (fun a b -> ScalarExpr.Function(ScalarFunction.ListConcat, [ a; b ], t))) t
+        | SqlTypeClass.Null -> nullOf LogicalTypes.Null
+        | _ -> fail binder span $"Lists are concatenated, not values of type {SqlTypes.display t}" None
+
+    /// A whole number as a BIGINT, or a refusal.
+    and private whole (binder: SqlBinder) (span: SqlSpan) (what: string) (v: SqlValue) : ScalarExpr =
+        match v.Expr, SqlTypes.classify v.Type with
+        | ScalarExpr.Literal(LiteralValue.Int32 n), _ -> lit (LiteralValue.Int64(int64 n))
+        | _, SqlTypeClass.Integer(64, true) -> v.Expr
+        | _, SqlTypeClass.Integer _ -> ScalarExpr.Cast(v.Expr, LogicalTypes.Int64, false)
+        | _, SqlTypeClass.Null -> lit (LiteralValue.Null LogicalTypes.Int64)
+        | _ -> fail binder span $"{what} is a whole number, not a value of type {SqlTypes.display v.Type}" None
+
+    /// `e - n`, computed here for a literal.
+    and private less (e: ScalarExpr) (n: int64) : ScalarExpr =
+        match e with
+        | ScalarExpr.Literal(LiteralValue.Int64 v) when v > Int64.MinValue + n -> lit (LiteralValue.Int64(v - n))
+        | _ -> ScalarExpr.Binary(BinaryOp.Subtract, e, lit (LiteralValue.Int64 n))
+
+    /// A list of the items (each already of the item type), in order; no item: the empty list of that type.
+    and private listValue (binder: SqlBinder) (span: SqlSpan) (items: ScalarExpr list) (itemType: LogicalType) : SqlValue =
+        match SqlTypes.classify itemType with
+        | SqlTypeClass.List _
+        | SqlTypeClass.Map _ -> fail binder span $"A list of {SqlTypes.display itemType} items cannot be written out" (Some "Lists of numbers, texts, booleans, dates and timestamps can.")
+        | _ -> ()
+        let t = LogicalType.ListOf itemType
+        match items with
+        | [] -> value (lit (LiteralValue.EmptyList itemType)) t
+        // (Each item as the item type: a literal's own type may not be settled in the engine.)
+        | _ -> value (ScalarExpr.Function(ScalarFunction.ListOf, items |> List.map (fun e -> ScalarExpr.Cast(e, itemType, true)), t)) t
+
+    /// `x[low:high]`, `list_slice(x, low, high)`: the items numbered low to high, both in, numbered from 1. A bound left
+    /// out is the list's end on its side; a low bound below 1 is 1 (numbers below 1 name no item), a high bound past
+    /// the list is its last item; no item between them: the empty list. NULL for a NULL list or bound.
+    and private slice (binder: SqlBinder) (span: SqlSpan) (list: SqlValue) (low: (SqlSpan * SqlValue) option) (high: (SqlSpan * SqlValue) option) : SqlValue =
+        match SqlTypes.classify list.Type with
+        | SqlTypeClass.List _ ->
+            let one = lit (LiteralValue.Int64 1L)
+            let start =
+                match low |> Option.map (fun (lowSpan, v) -> whole binder lowSpan "A slice's bound" v) with
+                | None -> one
+                | Some(ScalarExpr.Literal(LiteralValue.Int64 n)) -> lit (LiteralValue.Int64(max n 1L))
+                | Some e -> ScalarExpr.Conditional(ScalarExpr.Binary(BinaryOp.Lt, e, one), one, e)
+            let length =
+                match high |> Option.map (fun (highSpan, v) -> whole binder highSpan "A slice's bound" v), start with
+                | None, _ -> ScalarExpr.Conditional(ScalarExpr.Unary(UnaryOp.IsNull, start), lit (LiteralValue.Null LogicalTypes.Int64), lit (LiteralValue.Int64 Int64.MaxValue))
+                | Some(ScalarExpr.Literal(LiteralValue.Int64 last)), ScalarExpr.Literal(LiteralValue.Int64 first) -> lit (LiteralValue.Int64(max 0L (last - first + 1L)))
+                | Some last, _ -> ScalarExpr.Binary(BinaryOp.Add, ScalarExpr.Binary(BinaryOp.Subtract, last, start), one)
+            value (ScalarExpr.Function(ScalarFunction.ListSlice, [ list.Expr; less start 1L; length ], list.Type)) list.Type
+        | SqlTypeClass.Null -> nullOf LogicalTypes.Null
+        | _ -> fail binder span $"A slice reads a list's items; {SqlTypes.display list.Type} is no list" None
 
     /// A key converted to a map's key type, or a refusal.
     and private mapKey (binder: SqlBinder) (span: SqlSpan) (keyType: LogicalType) (key: SqlValue) : SqlValue =
@@ -1372,6 +1500,11 @@ module internal SqlExpressions =
             | SqlTypeClass.Floating 64 -> args.[i].Expr
             | _ -> ScalarExpr.Cast(args.[i].Expr, LogicalTypes.Float64, false)
         let fn (f: ScalarFunction) (arguments: ScalarExpr list) (t: LogicalType) = ScalarExpr.Function(f, arguments, t)
+        /// The item type of an argument that is a list.
+        let listArg (i: int) : LogicalType =
+            match SqlTypes.classify args.[i].Type with
+            | SqlTypeClass.List itemType -> itemType
+            | _ -> fail binder call.Arguments.[i].Span $"Argument {i + 1} of {name}() is a list, not a value of type {SqlTypes.display args.[i].Type}" None
         let str (s: string) = lit (LiteralValue.String s)
         let text (e: ScalarExpr) = value e LogicalTypes.String
         let double (e: ScalarExpr) = value e LogicalTypes.Float64
@@ -1661,6 +1794,15 @@ module internal SqlExpressions =
         | "element_at" ->
             arity [ 2 ]
             mapLookup binder span args.[0] call.Arguments.[1].Span args.[1]
+        | "cardinality"
+        | "array_length"
+        | "len" when name <> "cardinality" || (args.Length = 1 && (match SqlTypes.classify args.[0].Type with SqlTypeClass.List _ -> true | _ -> false)) ->
+            // The number of a list's items, null ones too.
+            arity [ 1 ]
+            match SqlTypes.classify args.[0].Type with
+            | SqlTypeClass.List _ -> value (ScalarExpr.Cast(fn ScalarFunction.ListLen [ args.[0].Expr ] LogicalTypes.UInt32, LogicalTypes.Int64, false)) LogicalTypes.Int64
+            | SqlTypeClass.Null -> nullOf LogicalTypes.Int64
+            | _ -> fail binder call.Arguments.[0].Span $"{name}() takes a list, not {SqlTypes.display args.[0].Type}" None
         | "map_contains_key"
         | "map_contains"
         | "cardinality"
@@ -1681,6 +1823,97 @@ module internal SqlExpressions =
                 | _ -> value (ScalarExpr.Function(ScalarFunction.MapValues, [ m ], LogicalType.ListOf valueType)) (LogicalType.ListOf valueType)
             | SqlTypeClass.Null -> nullOf (if name = "map_contains_key" then LogicalTypes.Boolean elif name = "cardinality" then LogicalTypes.Int64 else LogicalTypes.Null)
             | _ -> fail binder call.Arguments.[0].Span $"{name}() takes a map, not {SqlTypes.display args.[0].Type}" None
+        | "list_contains"
+        | "array_contains"
+        | "list_has" ->
+            // Whether a list has an item equal to the value: NULL for a NULL list or value.
+            arity [ 2 ]
+            let itemType = listArg 0
+            let item =
+                match SqlTypes.common itemType args.[1].Type with
+                | Some t when t = itemType -> convert binder call.Arguments.[1].Span args.[1] itemType
+                | _ -> fail binder call.Arguments.[1].Span $"The list's items are {SqlTypes.display itemType}, not {SqlTypes.display args.[1].Type}" None
+            value (fn (ScalarFunction.ListContains false) [ args.[0].Expr; item.Expr ] LogicalTypes.Boolean) LogicalTypes.Boolean
+        | "list_slice"
+        | "array_slice" ->
+            arity [ 3 ]
+            slice binder span args.[0] (Some(call.Arguments.[1].Span, args.[1])) (Some(call.Arguments.[2].Span, args.[2]))
+        | "list_reverse"
+        | "array_reverse" ->
+            arity [ 1 ]
+            listArg 0 |> ignore
+            value (fn ScalarFunction.ListReverse [ args.[0].Expr ] args.[0].Type) args.[0].Type
+        | "list_sort"
+        | "array_sort"
+        | "list_reverse_sort"
+        | "array_reverse_sort" ->
+            // Upwards a NULL item comes first, downwards last: it is the smallest.
+            arity [ 1 ]
+            listArg 0 |> ignore
+            value (fn ScalarFunction.ListSort [ args.[0].Expr; lit (LiteralValue.Bool(name.Contains "reverse")) ] args.[0].Type) args.[0].Type
+        | "list_distinct"
+        | "array_distinct" ->
+            // Each item once, where it first stands; a NULL item is an item.
+            arity [ 1 ]
+            listArg 0 |> ignore
+            value (fn ScalarFunction.ListUnique [ args.[0].Expr ] args.[0].Type) args.[0].Type
+        | "list_min"
+        | "list_max" ->
+            // The least or the greatest item, nulls passed over; none: NULL.
+            arity [ 1 ]
+            let itemType = listArg 0
+            match SqlTypes.classify itemType with
+            | SqlTypeClass.Floating _ -> fail binder call.Arguments.[0].Span $"{name}() of {SqlTypes.display itemType} items is not supported yet" None
+            | SqlTypeClass.Map _
+            | SqlTypeClass.List _
+            | SqlTypeClass.Other -> fail binder call.Arguments.[0].Span $"{name}() cannot order values of type {SqlTypes.display itemType}" None
+            | _ -> value (fn (if name = "list_min" then ScalarFunction.ListMin else ScalarFunction.ListMax) [ args.[0].Expr ] itemType) itemType
+        | "list_sum" ->
+            // The sum of the items that are not NULL, as sum() types it; none: NULL.
+            arity [ 1 ]
+            let itemType = listArg 0
+            let wide =
+                match SqlTypes.classify itemType with
+                | SqlTypeClass.Integer((32 | 64), true) -> LogicalTypes.Int64
+                | SqlTypeClass.Decimal(_, s) -> SqlTypes.decimal (SqlTypes.maxPrecision, s)
+                | SqlTypeClass.Floating 64 -> LogicalTypes.Float64
+                // (Their items would be added as wider ones, by a cast of the list the engines do not all have.)
+                | SqlTypeClass.Integer _
+                | SqlTypeClass.Floating _ -> fail binder call.Arguments.[0].Span $"list_sum() of {SqlTypes.display itemType} items is not supported yet" (Some "Lists of INTEGER, BIGINT, DECIMAL and DOUBLE items have a sum.")
+                | _ -> fail binder call.Arguments.[0].Span $"list_sum() needs numbers, not {SqlTypes.display itemType}" None
+            let sum =
+                match SqlTypes.classify itemType with
+                // INTEGERs are added as BIGINTs; decimals at 38 digits, which the IR's sum does.
+                | SqlTypeClass.Integer(32, _) -> fn ScalarFunction.ListSum [ ScalarExpr.Cast(args.[0].Expr, LogicalType.ListOf wide, false) ] wide
+                | _ -> fn ScalarFunction.ListSum [ args.[0].Expr ] wide
+            // (The IR's sum of no item is 0; its mean and its greatest item of none are null.)
+            let none =
+                match SqlTypes.classify itemType with
+                | SqlTypeClass.Floating _ -> ScalarExpr.Unary(UnaryOp.IsNull, fn ScalarFunction.ListMean [ args.[0].Expr ] LogicalTypes.Float64)
+                | _ -> ScalarExpr.Unary(UnaryOp.IsNull, fn ScalarFunction.ListMax [ args.[0].Expr ] itemType)
+            value (ScalarExpr.Conditional(none, lit (LiteralValue.Null wide), sum)) wide
+        | "list_concat"
+        | "array_concat"
+        | "list_cat"
+        | "array_cat" ->
+            if args.Length < 2 then fail binder span $"{name}() takes two lists or more" None
+            listsConcatenated binder span (List.zip (call.Arguments |> List.map (fun a -> a.Span)) args)
+        | "array_to_string" ->
+            // The texts of a list with the separator between them: a NULL item is left out, with its separator (no item
+            // that is not NULL: the empty text).
+            arity [ 2 ]
+            match SqlTypes.classify (listArg 0) with
+            | SqlTypeClass.String -> text (fn (ScalarFunction.ListJoin true) [ args.[0].Expr; str (stringLiteral 1) ] LogicalTypes.String)
+            | _ -> fail binder call.Arguments.[0].Span $"{name}() joins a list of texts, not {SqlTypes.display args.[0].Type}" None
+        | "list_avg" ->
+            arity [ 1 ]
+            let itemType = listArg 0
+            match SqlTypes.classify itemType with
+            | SqlTypeClass.Integer _
+            | SqlTypeClass.Floating _ -> ()
+            | SqlTypeClass.Decimal _ -> fail binder call.Arguments.[0].Span $"list_avg() of {SqlTypes.display itemType} items is not supported yet" None
+            | _ -> fail binder call.Arguments.[0].Span $"list_avg() needs numbers, not {SqlTypes.display itemType}" None
+            double (fn ScalarFunction.ListMean [ args.[0].Expr ] LogicalTypes.Float64)
         | "grouping" ->
             match binder.Aggregates with
             | SqlAggregates.Grouped grouping ->

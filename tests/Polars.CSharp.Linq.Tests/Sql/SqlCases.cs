@@ -88,6 +88,51 @@ public static class SqlCases
         "SELECT g, o, percent_rank() OVER (ORDER BY k) AS a, cume_dist() OVER (ORDER BY k) AS b, percent_rank() OVER (PARTITION BY g ORDER BY k DESC, o) AS c, cume_dist() OVER (PARTITION BY g ORDER BY d DESC) AS d, percent_rank() OVER (PARTITION BY g, o ORDER BY k) AS e, cume_dist() OVER (ORDER BY g) AS f FROM t ORDER BY g, o",
     ];
 
+    /// <summary>
+    /// Lists (table arrays: a of INTEGER, s of VARCHAR, d of DECIMAL(7,2), a number i; NULL and empty lists, NULL items):
+    /// written out, read by an item's number and by slices, their functions, a group's values as a list.
+    /// </summary>
+    public static TheoryData<string> Arrays =>
+    [
+        // An item by its number from 1 (none at 0 and past the end), by a column's number; element_at; the count of items.
+        "SELECT id, a[1] AS a, a[2] AS b, a[0] AS c, a[9] AS e, a[i] AS f, s[1] AS h, d[2] AS j, a[i + 1] AS k, len(a) AS l, array_length(s) AS m, len(d) AS n FROM arrays ORDER BY id",
+        "SELECT id FROM arrays WHERE a[1] > 3 OR s[2] IS NULL AND len(s) > 1 ORDER BY id",
+        // Slices, both ends in: bounds left out, past the list, a first one behind the last, columns as bounds, NULL bounds.
+        "SELECT id, a[1:2] AS a, a[2:] AS b, a[:2] AS c, a[2:9] AS e, a[3:2] AS f, a[i:3] AS h, a[2:i] AS j, s[1:1] AS k, list_slice(a, 2, 3) AS l, array_slice(d, 1, 2) AS m, a[0:2] AS n, a[NULL:2] AS o, a[i - 2:2] AS p, a[i - 1:i] AS q, a[1:NULLIF(i, 2)] AS r, a[NULLIF(i, 3):2] AS t, CAST(a AS INTEGER[]) AS u, len(a::INTEGER[]) AS v FROM arrays ORDER BY id",
+        // Lists written out: of literals and columns, typed by a cast, empty; compared with a column.
+        "SELECT id, [1, 2, 3] AS a, ARRAY[i, id, NULL] AS b, ['x', NULL] AS c, [1.5, 2] AS e, CAST([] AS INTEGER[]) AS f, [1, 2]::BIGINT[] AS h, CAST(['1', ' 2 '] AS INTEGER[]) AS j, ARRAY[DATE '2024-02-29'] AS k, len([id, i]) AS l, [id, i][2] AS m FROM arrays ORDER BY id",
+        "SELECT id, a = [5] AS a, a = [3, 1, 2] AS b, a = CAST([] AS INTEGER[]) AS c, s = ['b', 'a'] AS e, [id] = [1] AS f FROM arrays ORDER BY id",
+        // Whether a list holds a value: NULL items beside it, a NULL value, a NULL list, an empty one.
+        "SELECT id, list_contains(a, 4) AS a, array_contains(a, i) AS b, list_has(s, 'x') AS c, list_contains(a, NULL) AS e, list_contains(d, 2.25) AS f, list_contains([1, 2], id) AS h FROM arrays ORDER BY id",
+        // Items the other way around, in order (no NULL item: DuckDB puts it last), each once (compared in order: DuckDB's are in none).
+        "SELECT id, list_reverse(a) AS a, array_reverse(s) AS b, list_reverse(d) AS c FROM arrays ORDER BY id",
+        "SELECT id, list_sort(a) AS a, list_reverse_sort(a) AS b, array_sort(s) AS c, list_sort(d) AS e, list_sort(list_distinct(a)) AS f, list_sort(array_distinct(s)) AS h FROM arrays WHERE id IN (1, 4) OR id = 3 ORDER BY id",
+        // The least and greatest item, the sum and the mean: NULL items passed over, none NULL.
+        "SELECT id, list_min(a) AS a, list_max(a) AS b, list_sum(a) AS c, list_avg(a) AS e, list_min(s) AS f, list_max(s) AS h, list_sum(d) AS j, list_min(d) AS l, list_sum([1.5, 2.5]) AS m, list_sum([id, i]) AS n, list_avg([id, i]) AS o, list_sum([CAST(id AS DOUBLE), 0.5]) AS p, list_sum([CAST(id AS BIGINT), 9000000000]) AS q FROM arrays ORDER BY id",
+        // A group's values as a list, NULL ones too; no rows: NULL.
+        "SELECT g, list_sort(array_agg(o)) AS a, len(array_agg(k)) AS b, len(list(s)) AS c, list_sum(array_agg(k)) AS e, list_max(array_agg(d)) AS f FROM t GROUP BY g ORDER BY g",
+        "SELECT array_agg(o) AS a, list(s) AS b FROM t WHERE o > 9",
+        // Lists one behind another: a column's and one written out, three of them, with an empty and a NULL one (NULL).
+        "SELECT id, a || [7, 8] AS a, [0] || a AS b, a || a AS c, s || ['z'] AS f, a || NULL AS j, a || CAST([] AS INTEGER[]) AS k, len(a || [i]) AS l FROM arrays ORDER BY id",
+        "SELECT id, list_concat(a, [id], a) AS a, array_concat(d, d) AS b, list_cat(s, s) AS c, array_cat([id], [i]) AS e FROM arrays WHERE id <> 3 ORDER BY id",
+        "SELECT g, list_sort(array_agg(o) || [9]) AS a FROM t GROUP BY g ORDER BY g",
+        // Texts joined: a list's (NULL items left out, with their separators), a group's (no text that is not NULL: NULL).
+        "SELECT id, array_to_string(s, '-') AS a, array_to_string(s, '') AS b, array_to_string(list_reverse(s), ', ') AS c, array_to_string(['x', NULL, 'y', NULL], '+') AS e FROM arrays WHERE id <> 6 ORDER BY id",
+        "SELECT g, string_agg(s, '-') AS a, string_agg(s) AS b, listagg(s, '') AS c, string_agg(s, ', ') FILTER (WHERE o > 1) AS e, string_agg(CAST(k AS VARCHAR), '/') AS f FROM t GROUP BY g ORDER BY g",
+        "SELECT string_agg(s, ',') AS a, string_agg(label, '|') AS b FROM t LEFT JOIN u ON u.k = t.k WHERE o > 9",
+        "SELECT id, string_agg(x, '+') AS a FROM arrays LEFT JOIN UNNEST(s) u(x) ON TRUE WHERE id IN (2, 3, 4, 6) GROUP BY id ORDER BY id",
+        // UNNEST: a row for each item of a row's list (none for an empty or a NULL list; with LEFT JOIN ... ON TRUE the row stays),
+        // of a list written out, alone; filtered, grouped and joined on.
+        "SELECT id, x FROM arrays, UNNEST(a) u(x) ORDER BY id, x",
+        "SELECT id, u.x, len(a) AS n FROM arrays CROSS JOIN UNNEST(s) AS u(x) WHERE id <> 5 ORDER BY id, x",
+        "SELECT id, x FROM arrays LEFT JOIN UNNEST(a) u(x) ON TRUE ORDER BY id, x",
+        "SELECT x FROM UNNEST([3, 1, 2]) u(x) ORDER BY x",
+        "SELECT id, sum(x) AS total, count(*) AS n, count(x) AS m FROM arrays, UNNEST(d) u(x) GROUP BY id ORDER BY id",
+        "SELECT id, item, t.s FROM arrays, UNNEST(a) u(item) JOIN t ON t.o = item AND t.g = 1 WHERE item > 1 ORDER BY id, item",
+        "SELECT id, x + i AS y FROM arrays, UNNEST([id, i, 7]) u(x) WHERE id < 3 ORDER BY id, y",
+        "SELECT g, list_sort(array_agg(x)) AS xs FROM (SELECT id % 2 AS g, x FROM arrays, UNNEST(a) u(x)) v GROUP BY g ORDER BY g",
+    ];
+
     /// <summary>Forms of SQL beyond TPC-DS's.</summary>
     public static TheoryData<string> Syntax =>
     [

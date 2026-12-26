@@ -180,6 +180,8 @@ module internal SqlQueries =
             | SqlExprKind.Extract(field, a) -> SqlExprKind.Extract(field, s a)
             | SqlExprKind.Subscript(a, k) -> SqlExprKind.Subscript(s a, s k)
             | SqlExprKind.MapLiteral entries -> SqlExprKind.MapLiteral(entries |> List.map (fun (k, v) -> s k, s v))
+            | SqlExprKind.ArrayLiteral items -> SqlExprKind.ArrayLiteral(items |> List.map s)
+            | SqlExprKind.Slice(a, low, high) -> SqlExprKind.Slice(s a, Option.map s low, Option.map s high)
             | SqlExprKind.Function call ->
                 SqlExprKind.Function
                     { call with
@@ -269,7 +271,8 @@ module internal SqlQueries =
     /// Whether a FROM item is, or joins, a LATERAL query.
     let rec private holdsLateral (ref: SqlTableRef) : bool =
         match ref with
-        | SqlTableRef.Lateral _ -> true
+        | SqlTableRef.Lateral _
+        | SqlTableRef.Unnest _ -> true
         | SqlTableRef.Join(left, right, _, _, _) -> holdsLateral left || holdsLateral right
         | SqlTableRef.Table _
         | SqlTableRef.Derived _ -> false
@@ -671,6 +674,7 @@ module internal SqlQueries =
                         { bound with Plan = LogicalPlan.Shared(id, bound.Plan) }
             bound.Plan, [ relationOf t bound alias span ]
         | SqlTableRef.Lateral _ -> failwith "[Samidare Bug] A LATERAL query bound as a table of its own."
+        | SqlTableRef.Unnest _ -> failwith "[Samidare Bug] UNNEST bound as a table of its own."
         | SqlTableRef.Join(left, right, kind, condition, span) ->
             let side (ref: SqlTableRef) =
                 if holdsLateral ref then
@@ -681,6 +685,7 @@ module internal SqlQueries =
                     bindTable t env ref
             match right with
             | SqlTableRef.Lateral(_, _, span) -> fail t span "A LATERAL query is not joined with USING" (Some "Write the condition with ON, or in the query's WHERE.")
+            | SqlTableRef.Unnest(_, _, span) -> fail t span "UNNEST is not joined with USING" (Some "Write CROSS JOIN UNNEST(...), or LEFT JOIN UNNEST(...) ON TRUE.")
             | _ -> ()
             let lp, lr = side left
             let rp, rr = side right
@@ -827,6 +832,15 @@ module internal SqlQueries =
             let on = onOf [ left; FromNode.Leaf(plan, [ relation ]) ] e |> FilterShapes.conjuncts |> List.filter (fun c -> c <> ScalarExpr.Literal(LiteralValue.Bool true))
             let plan = if on.IsEmpty then plan else LogicalPlan.Filter(plan, conjoin (on |> List.map (readingLeft left scope)))
             [ FromNode.Lateral(left, scope, plan, [ relation ], true) ], []
+        // LEFT JOIN UNNEST(list) ON TRUE: a row of the left whose list has no item (or is NULL) stays, once, with a NULL.
+        | SqlTableRef.Join(left, SqlTableRef.Unnest(list, alias, span), SqlJoinKind.Left, SqlJoinCondition.On e, _) ->
+            match e.Kind with
+            | SqlExprKind.Literal(SqlLiteral.Boolean true) -> ()
+            | _ -> fail t e.Span "A LEFT JOIN with UNNEST takes the condition ON TRUE" (Some "Filter the items in WHERE, or in a query around.")
+            [ unnested t env (FromNode.Group(extend t env (items, conditions) left)) list alias span true ], []
+        | SqlTableRef.Join(_, SqlTableRef.Unnest(_, _, span), ((SqlJoinKind.Right | SqlJoinKind.Full) as kind), _, _) ->
+            let word = if kind = SqlJoinKind.Right then "RIGHT" else "FULL"
+            fail t span $"A {word} JOIN cannot take UNNEST: its rows exist only for a row of the left side" (Some "Use CROSS JOIN UNNEST(...) or LEFT JOIN UNNEST(...) ON TRUE.")
         | SqlTableRef.Join(_, SqlTableRef.Lateral(_, _, span), ((SqlJoinKind.Right | SqlJoinKind.Full) as kind), _, _) ->
             let word = if kind = SqlJoinKind.Right then "RIGHT" else "FULL"
             fail t span $"A {word} JOIN cannot take a LATERAL query: its rows exist only for a row of the left side" (Some "Use JOIN LATERAL or LEFT JOIN LATERAL.")
@@ -843,8 +857,41 @@ module internal SqlQueries =
             let scope, plan, relation = bindLateral t env before query alias span
             if items.IsEmpty then [ FromNode.Leaf(plan, [ relation ]) ], conditions
             else [ FromNode.Lateral(before, scope, plan, [ relation ], false) ], []
+        | SqlTableRef.Unnest(list, alias, span) -> [ unnested t env before list alias span false ], []
         | SqlTableRef.Derived _ -> items @ [ after t env before ref ], conditions
         | other -> items @ [ FromNode.Leaf(bindTable t env other) ], conditions
+
+    /// UNNEST(list) after the items to its left, which it takes in: their rows, one for each item of the row's list with
+    /// the item in a column of its own (`keepsUnmatched`: a row whose list has no item, or is NULL, stays with a NULL).
+    and private unnested (t: SqlTranslation) (env: SqlEnvironment) (left: FromNode) (list: SqlExpr) (alias: SqlTableAlias option) (span: SqlSpan) (keepsUnmatched: bool) : FromNode =
+        let relations = relationsOf left
+        let binder =
+            { Text = t.Text
+              Scope = { Relations = relations; Outer = env.Outer }
+              Aggregates = SqlAggregates.Refused "in UNNEST"
+              WindowsRefused = Some "in UNNEST"
+              Subquery = subquery t env
+              NextScope = t.NextScope
+              WindowRefusal = t.WindowRefusal }
+        let lists = SqlExpressions.bind binder list
+        let itemType =
+            match SqlTypes.classify lists.Type with
+            | SqlTypeClass.List itemType -> itemType
+            | _ -> fail t list.Span $"UNNEST takes a list, not a value of type {SqlTypes.display lists.Type}" None
+        if not (rowLocal lists.Expr) then fail t list.Span "UNNEST of a list read from the query around or made by a subquery is not supported" None
+        let rows, unused = build t left []
+        let rows = if unused.IsEmpty then rows else LogicalPlan.Filter(rows, conjoin unused)
+        let name, column =
+            match alias with
+            | Some { Name = name; Columns = [ column ] } -> name, column.Text
+            | Some { Name = name; Columns = [] } -> name, "unnest"
+            | Some { Columns = _ :: extra :: _ } -> fail t extra.Span "UNNEST gives one column" None
+            | None -> { Text = "unnest"; Quoted = false; Span = span }, "unnest"
+        let item = t.Fresh column
+        let kept = relations |> List.collect (fun r -> r.Columns) |> List.map (fun c -> c.Internal) |> List.distinct
+        let withLists = LogicalPlan.Project(rows, (kept |> List.map (fun c -> c, col c)) @ [ item, lists.Expr ])
+        let relation = { Name = Some name; Columns = [ { Name = column; Internal = item; Type = itemType; Unqualified = true } ] }
+        FromNode.Leaf(LogicalPlan.Explode(withLists, [ item ], keepsUnmatched, keepsUnmatched), relations @ [ relation ])
 
     /// A FROM item as a node of its own, which comes after `before`: a query that reads the rows of those items without the
     /// word LATERAL is refused with the word, not taken for one (a name mistyped would silently choose other rows).

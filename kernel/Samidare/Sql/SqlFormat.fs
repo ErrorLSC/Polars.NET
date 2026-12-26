@@ -52,7 +52,8 @@ module internal SqlFormat =
         | SqlSetOp.Except -> "EXCEPT"
 
     let rec private typeName (t: SqlTypeName) =
-        if not t.Arguments.IsEmpty then t.Name + "(" + (t.Arguments |> List.map typeName |> String.concat ", ") + ")"
+        if t.Name = "ARRAY" && t.Arguments.Length = 1 then typeName t.Arguments.Head + "[]"
+        elif not t.Arguments.IsEmpty then t.Name + "(" + (t.Arguments |> List.map typeName |> String.concat ", ") + ")"
         elif t.Parameters.IsEmpty then t.Name
         else t.Name + "(" + (t.Parameters |> List.map string |> String.concat ", ") + ")"
 
@@ -98,6 +99,10 @@ module internal SqlFormat =
         | SqlExprKind.Cast(operand, t, isTry) -> $"""{(if isTry then "TRY_CAST" else "CAST")}({expression operand} AS {typeName t})"""
         | SqlExprKind.Extract(field, operand) -> $"EXTRACT({field} FROM {expression operand})"
         | SqlExprKind.Subscript(target, key) -> $"({expression target}[{expression key}])"
+        | SqlExprKind.ArrayLiteral items -> "[" + (items |> List.map expression |> join ", ") + "]"
+        | SqlExprKind.Slice(target, low, high) ->
+            let bound (e: SqlExpr option) = e |> Option.map expression |> Option.defaultValue ""
+            $"({expression target}[{bound low}:{bound high}])"
         | SqlExprKind.MapLiteral entries ->
             "MAP {" + (entries |> List.map (fun (k, v) -> $"{expression k}: {expression v}") |> join ", ") + "}"
         | SqlExprKind.Function call ->
@@ -167,6 +172,7 @@ module internal SqlFormat =
         | SqlTableRef.Table(parts, a, _) -> qualified parts + alias a
         | SqlTableRef.Derived(q, a, _) -> "(" + query q + ")" + alias a
         | SqlTableRef.Lateral(q, a, _) -> "LATERAL (" + query q + ")" + alias a
+        | SqlTableRef.Unnest(e, a, _) -> "UNNEST(" + expression e + ")" + alias a
         | SqlTableRef.Join(left, right, kind, condition, _) ->
             let kindText =
                 match kind with

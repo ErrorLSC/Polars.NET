@@ -81,7 +81,7 @@ public class SqlMapTests : IClassFixture<SqlMapTests.Tables>
     [InlineData("SELECT MAP {'a': 1, 'a': 2} AS e", "repeats the key 'a'")]
     [InlineData("SELECT map(NULL, 1) AS e", "cannot be NULL")]
     [InlineData("SELECT m[1] AS e FROM maps", "keys are VARCHAR")]
-    [InlineData("SELECT id[1] AS e FROM maps", "no map")]
+    [InlineData("SELECT id[1] AS e FROM maps", "is neither")]
     [InlineData("SELECT CAST(m AS VARCHAR) AS e FROM maps", "a map casts only to a map")]
     [InlineData("SELECT map('a') AS e", "in pairs")]
     public void Refusals_name_the_problem(string sql, string message)

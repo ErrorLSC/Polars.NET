@@ -276,6 +276,23 @@ module SqlParserTests =
         Assert.StartsWith("Table functions are not supported", (fails "SELECT * FROM read_parquet('x')").Message)
 
     [<Fact>]
+    let ``Lists written out, list types, subscripts and slices are read`` () =
+        Assert.Equal(expr "[1, a, NULL]", expr "ARRAY[1, a, NULL]")
+        Assert.Equal(expr "CAST(a AS INTEGER[])", expr "a::integer[]")
+        Assert.Equal(expr "CAST(a AS INTEGER[])", expr "CAST(a AS ARRAY<INTEGER>)")
+        Assert.Equal(expr "CAST(a AS DECIMAL(7, 2)[][])", expr "CAST(a AS ARRAY(ARRAY(DECIMAL(7, 2))))")
+        // A subscript after a cast reads the cast's value; brackets with nothing between them make the type a list's.
+        Assert.Equal(expr "(CAST(a AS INTEGER[]))[1]", expr "a::integer[][1]")
+        Assert.Equal(expr "CAST(m['k'] AS BIGINT)", expr "m['k']::bigint")
+        Assert.Equal(expr "(a[1:2])[1]", expr "a[1:2][1]")
+        // Printed as they are read: a slice with both bounds, one, none; an empty list.
+        for text in [ "(a[1:(b + 1)])"; "(a[:2])"; "(a[b:])"; "(a[:])"; "[]"; "([1, 2][2])"; "CAST([] AS VARCHAR[])" ] do
+            Assert.Equal(text, expr text)
+        // The Spark expression profile reads none of them.
+        for text in [ "[1, 2]"; "a[1:2]"; "CAST(a AS INT[])" ] do
+            Assert.Throws<SqlException>(fun () -> SqlParser.parseExpression SqlDialect.SparkExpression text |> ignore) |> ignore
+
+    [<Fact>]
     let ``Casts by ::, TRIM and POSITION, FILTER, WITHIN GROUP, the WINDOW clause, QUALIFY and NATURAL joins are read`` () =
         // x::type is a cast, tighter than a sign and than arithmetic.
         Assert.Equal(expr "-(CAST(a AS INTEGER)) + CAST(CAST(b AS DECIMAL(7, 2)) AS BIGINT)", expr "-a::integer + b::decimal(7,2)::bigint")

@@ -17,6 +17,8 @@ type internal SqlTypeClass =
     | Timestamp
     /// A map of these key and value types.
     | Map of key: LogicalType * value: LogicalType
+    /// A list of items of this type.
+    | List of item: LogicalType
     | Other
 
 /// SQL's type rules over IR types (sql-frontend design, Q4): numeric promotion, decimal results as Spark computes them,
@@ -52,7 +54,10 @@ module internal SqlTypes =
             | :? Date64Type -> SqlTypeClass.Date
             | :? TimestampType -> SqlTypeClass.Timestamp
             | :? MapType as m -> SqlTypeClass.Map(LogicalType.Arrow m.KeyField.DataType, LogicalType.Arrow m.ValueField.DataType)
+            | :? ListType as l -> SqlTypeClass.List(LogicalType.Arrow l.ValueDataType)
+            | :? LargeListType as l -> SqlTypeClass.List(LogicalType.Arrow l.ValueDataType)
             | _ -> SqlTypeClass.Other
+        | LogicalType.ListOf item -> SqlTypeClass.List item
         | _ -> SqlTypeClass.Other
 
     let isNumeric (t: LogicalType) =
@@ -87,6 +92,7 @@ module internal SqlTypes =
         | SqlTypeClass.Date -> "DATE"
         | SqlTypeClass.Timestamp -> "TIMESTAMP"
         | SqlTypeClass.Map(key, value) -> $"MAP({display key}, {display value})"
+        | SqlTypeClass.List item -> $"{display item}[]"
         | SqlTypeClass.Other -> t.Display
 
     /// The map type of these key and value types (keys never null).
@@ -152,6 +158,12 @@ module internal SqlTypes =
         | LogicalType.Arrow(:? ListType | :? LargeListType | :? StructType) -> true
         | _ -> false
 
+    /// Whether two types are lists of the same items, however an engine lays a list out (offsets of 32 or 64 bits).
+    let rec sameList (a: LogicalType) (b: LogicalType) : bool =
+        match classify a, classify b with
+        | SqlTypeClass.List x, SqlTypeClass.List y -> x = y || sameList x y
+        | _ -> false
+
     /// What to do about two types that do not meet, where both are lists or both are structs; None for other types.
     let nestedAdvice (a: LogicalType) (b: LogicalType) : string option =
         match a, b with
@@ -182,6 +194,7 @@ module internal SqlTypes =
         // Maps meet only maps of the same types (compared entry by entry, in entry order).
         | SqlTypeClass.Map _, SqlTypeClass.Map _ -> if display a = display b then Some a else None
         // Lists and structs meet only their own type: the same items, the same fields in the same order.
+        | SqlTypeClass.List _, SqlTypeClass.List _ when sameList a b -> Some a
         | SqlTypeClass.Other, SqlTypeClass.Other when isListOrStruct a && a = b -> Some a
         | _ -> commonNumeric a b
 
@@ -207,6 +220,10 @@ module internal SqlTypes =
         | "MAP", [] ->
             match t.Arguments |> List.map ofTypeName with
             | [ Some key; Some value ] -> mapOf key value
+            | _ -> None
+        | "ARRAY", [] ->
+            match t.Arguments |> List.map ofTypeName with
+            | [ Some item ] -> Some(LogicalType.ListOf item)
             | _ -> None
         | ("BOOLEAN" | "BOOL"), [] -> Some LogicalTypes.Boolean
         | "TINYINT", [] -> Some LogicalTypes.Int8

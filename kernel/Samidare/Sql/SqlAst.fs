@@ -137,6 +137,11 @@ and [<RequireQualifiedAccess>] internal SqlExprKind =
     | Subscript of SqlExpr * key: SqlExpr
     /// `MAP {k: v, ...}`: a map of the entries, in order (DuckDB's literal; not in SparkExpression).
     | MapLiteral of entries: (SqlExpr * SqlExpr) list
+    /// `ARRAY[a, b]` or `[a, b]`: a list of the items, in order (not in SparkExpression).
+    | ArrayLiteral of items: SqlExpr list
+    /// `x[low:high]`: a list's items from the one numbered `low` (from 1; the first when left out) to the one numbered
+    /// `high` (the last when left out), both of them in.
+    | Slice of SqlExpr * low: SqlExpr option * high: SqlExpr option
 
 /// A function call: `f(a, b)`, `count(DISTINCT x)`, `count(*)`, with OVER for a window function.
 and internal SqlFunctionCall =
@@ -265,6 +270,10 @@ and [<RequireQualifiedAccess>] internal SqlTableRef =
     /// `LATERAL (query) [AS] alias`: evaluated for each row of the FROM items to its left, whose columns it reads. CROSS
     /// APPLY and OUTER APPLY are a cross join and a left join ON TRUE with one.
     | Lateral of SqlQuery * alias: SqlTableAlias option * span: SqlSpan
+    /// `UNNEST(list) [AS] alias(column)`: a row for each item of a list, which may be a value of the FROM items to its
+    /// left (a row of theirs for each item of its list; none for an empty or a NULL list, unless it is the right side
+    /// of a LEFT JOIN ... ON TRUE).
+    | Unnest of SqlExpr * alias: SqlTableAlias option * span: SqlSpan
     | Join of left: SqlTableRef * right: SqlTableRef * kind: SqlJoinKind * condition: SqlJoinCondition * span: SqlSpan
 
     member this.Span =
@@ -272,4 +281,5 @@ and [<RequireQualifiedAccess>] internal SqlTableRef =
         | Table(_, _, span)
         | Derived(_, _, span)
         | Lateral(_, _, span)
+        | Unnest(_, _, span)
         | Join(_, _, _, _, span) -> span

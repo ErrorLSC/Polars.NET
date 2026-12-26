@@ -494,6 +494,13 @@ module internal SqlParser =
                     this.Leave()
                     inner
             elif this.AcceptWord "LATERAL" then this.LateralQuery(start, "after LATERAL")
+            elif not dialect.IsSpark && this.IsWord "UNNEST" && this.IsSymbol("(", 1) then
+                this.Advance() |> ignore
+                let list = this.Parenthesized(fun () -> this.CommaList(fun () -> this.Expression()))
+                if list.Length > 1 then this.Fail("UNNEST of several lists is not supported", list.[1].Span, "Unnest one list in each FROM item.")
+                if this.IsWord "WITH" && this.IsWord("ORDINALITY", 1) then this.Fail("WITH ORDINALITY is not supported", this.Peek.Span)
+                let alias = this.Alias "for the rows of UNNEST"
+                SqlTableRef.Unnest(list.Head, alias, this.SpanFrom start)
             else
                 let name = this.Name "for a table"
                 if this.IsSymbol "(" then
@@ -650,9 +657,16 @@ module internal SqlParser =
             let mutable e = this.Primary()
             while this.IsSymbol "[" || this.IsSymbol "::" do
                 if this.Advance().Text = "[" then
-                    let key = this.Expression()
-                    if not (this.AcceptSymbol "]") then this.Expected("']'", "to close the subscript")
-                    e <- this.Node(SqlExprKind.Subscript(e, key), start)
+                    // `x[key]`, or a slice: `x[low:high]`, `x[:high]`, `x[low:]`.
+                    let low = if this.IsSymbol ":" then None else Some(this.Expression())
+                    if this.IsSymbol ":" && dialect.IsSpark then this.Fail("Slices are not supported", this.Peek.Span)
+                    if this.AcceptSymbol ":" then
+                        let high = if this.IsSymbol "]" then None else Some(this.Expression())
+                        if not (this.AcceptSymbol "]") then this.Expected("']'", "to close the slice")
+                        e <- this.Node(SqlExprKind.Slice(e, low, high), start)
+                    else
+                        if not (this.AcceptSymbol "]") then this.Expected("']'", "to close the subscript")
+                        e <- this.Node(SqlExprKind.Subscript(e, low.Value), start)
                 else
                     // `x::type` is CAST(x AS type); it binds tighter than a sign (`-1::INTEGER` negates the cast).
                     e <- this.Node(SqlExprKind.Cast(e, this.TypeName(), false), start)
@@ -721,6 +735,11 @@ module internal SqlParser =
                             key, this.Expression())
                 if not (this.AcceptSymbol "}") then this.Expected("'}'", "to close the map")
                 this.Node(SqlExprKind.MapLiteral entries, start)
+            // A list of items: ARRAY[a, b], or [a, b] as DuckDB writes it.
+            | SqlTokenKind.Word when not dialect.IsSpark && this.IsWord "ARRAY" && this.IsSymbol("[", 1) ->
+                this.Advance() |> ignore
+                this.ArrayItems start
+            | SqlTokenKind.Symbol when not dialect.IsSpark && t.Text = "[" -> this.ArrayItems start
             | SqlTokenKind.Word when (this.IsWord "CAST" || this.IsWord "TRY_CAST") && this.IsSymbol("(", 1) ->
                 let isTry = this.Advance().Text.Length > 4
                 let expr, typeName =
@@ -954,21 +973,38 @@ module internal SqlParser =
             this.ExpectWord("END", "to close CASE")
             this.Node(SqlExprKind.Case(operand, List.ofSeq whens, otherwise), start)
 
-        /// A type in CAST: words (`DOUBLE PRECISION`, `TIMESTAMP WITH TIME ZONE`) and integer parameters.
+        /// The items of a list after `ARRAY`, from its `[` to its `]`.
+        member this.ArrayItems(start: int) : SqlExpr =
+            this.Advance() |> ignore
+            let items = if this.IsSymbol "]" then [] else this.CommaList(fun () -> this.Expression())
+            if not (this.AcceptSymbol "]") then this.Expected("']'", "to close the list")
+            this.Node(SqlExprKind.ArrayLiteral items, start)
+
+        /// A type in CAST, and the lists of it: `INTEGER[]`, `INTEGER[][]`.
         member this.TypeName() : SqlTypeName =
+            let start = this.Peek.Span.Start
+            let mutable t = this.ItemTypeName()
+            while not dialect.IsSpark && this.IsSymbol "[" && this.IsSymbol("]", 1) do
+                this.Advance() |> ignore
+                this.Advance() |> ignore
+                t <- { Name = "ARRAY"; Parameters = []; Arguments = [ t ]; Span = this.SpanFrom start }
+            t
+
+        /// A type in CAST: words (`DOUBLE PRECISION`, `TIMESTAMP WITH TIME ZONE`) and integer parameters.
+        member this.ItemTypeName() : SqlTypeName =
             let start = this.Peek.Span.Start
             if this.Peek.Kind <> SqlTokenKind.Word then this.Expected("a type", "after AS")
             let words = ResizeArray [ this.Advance().Text.ToUpperInvariant() ]
             let continuation = [ "PRECISION"; "VARYING"; "WITH"; "WITHOUT"; "TIME"; "ZONE" ]
             while continuation |> List.exists (fun w -> this.IsWord w) do
                 words.Add(this.Advance().Text.ToUpperInvariant())
-            // Type arguments: MAP(K, V) as DuckDB writes it, MAP<K, V> as Spark does.
-            if words.Count = 1 && words.[0] = "MAP" && (this.IsSymbol "(" || this.IsSymbol "<") then
+            // Type arguments: MAP(K, V) as DuckDB writes it, MAP<K, V> as Spark does; ARRAY<T> and ARRAY(T).
+            if words.Count = 1 && (words.[0] = "MAP" || (words.[0] = "ARRAY" && not dialect.IsSpark)) && (this.IsSymbol "(" || this.IsSymbol "<") then
                 let angled = this.Advance().Text = "<"
                 let arguments = this.CommaList(fun () -> this.TypeName())
                 let close = if angled then ">" else ")"
-                if not (this.AcceptSymbol close) then this.Expected($"'{close}'", "to close the map type")
-                { Name = "MAP"; Parameters = []; Arguments = arguments; Span = this.SpanFrom start }
+                if not (this.AcceptSymbol close) then this.Expected($"'{close}'", $"to close the {words.[0].ToLowerInvariant()} type")
+                { Name = words.[0]; Parameters = []; Arguments = arguments; Span = this.SpanFrom start }
             else
             let parameters =
                 if this.IsSymbol "(" then

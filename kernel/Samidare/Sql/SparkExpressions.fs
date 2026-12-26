@@ -961,6 +961,8 @@ module internal SparkExpressions =
             mapLookup cx span (bind cx target) key.Span (bind cx key)
 
         | SqlExprKind.MapLiteral _ -> fail cx span "MAP {...} is not Spark SQL" (Some "Write map(key, value, ...).")
+        | SqlExprKind.ArrayLiteral _
+        | SqlExprKind.Slice _ -> fail cx span "Lists are not supported in these expressions" None
 
     and private column (cx: SparkContext) (span: SqlSpan) (name: SqlName) : SqlValue =
         let first = name.Head

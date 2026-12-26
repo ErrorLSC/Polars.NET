@@ -12,6 +12,7 @@ public class SqlFunctionTests
 {
     [Theory]
     [MemberData(nameof(SqlCases.Functions), MemberType = typeof(SqlCases))]
+    [MemberData(nameof(SqlCases.Arrays), MemberType = typeof(SqlCases))]
     public void Gives_DuckDBs_rows(string sql)
     {
         var (dir, catalog) = SqlEndToEndTests.Data.Value;
@@ -19,6 +20,31 @@ public class SqlFunctionTests
         var actual = TpcdsSqlResultTests.Run(catalog, sql);
         var difference = SqlOracle.Difference(expected, actual);
         Assert.True(difference is null, $"{difference}; {expected.Count} rows expected, {actual.Count} given");
+    }
+
+    /// Lists where the frontend means something else than DuckDB: an item's number below 1 names no item (DuckDB counts
+    /// -1 from the end), and a slice's bound below 1 is the list's start; a NULL item is the smallest, first in a list
+    /// sorted upwards (DuckDB: last, unless told otherwise); the distinct items are in the order they first stand in, a
+    /// NULL among them (DuckDB: in no order, without it); cardinality and element_at read lists too (DuckDB: maps).
+    [Fact]
+    public void Lists_where_DuckDB_differs()
+    {
+        var catalog = SqlEndToEndTests.Data.Value.Catalog;
+        var row = Assert.Single(TpcdsSqlResultTests.Run(catalog,
+            "SELECT [1, 2, 3][-1] AS a, [1, 2, 3][-2:] AS b, [1, 2, 3][-5:2] AS c, list_sort([3, NULL, 1]) AS d, list_reverse_sort([3, NULL, 1]) AS e, "
+            + "list_distinct([3, 1, NULL, 3, NULL, 1]) AS f, cardinality([1, NULL]) AS g, element_at(['a', 'b'], 2) AS h, element_at([1], 0) AS i, list_slice([1, 2, 3], 2, -1) AS j"));
+        object?[] expected =
+        [
+            null, (int?[])[1, 2, 3], (int?[])[1, 2], (int?[])[null, 1, 3], (int?[])[3, 1, null],
+            (int?[])[3, 1, null], 2L, "b", null, (int?[])[],
+        ];
+        Assert.Null(SqlOracle.Difference([expected], [row]));
+        // A list of NULL items alone joins to the empty text, as a list without items does (DuckDB: NULL for the first).
+        var joined = Assert.Single(TpcdsSqlResultTests.Run(catalog, "SELECT array_to_string(CAST([NULL, NULL] AS VARCHAR[]), ',') AS a, array_to_string(CAST([] AS VARCHAR[]), ',') AS b, array_to_string(CAST(NULL AS VARCHAR[]), ',') AS c"));
+        Assert.Equal(["", "", null], joined);
+        // A NULL list concatenated gives NULL, by the function as by || (DuckDB's list_concat passes a NULL list over).
+        var concatenated = Assert.Single(TpcdsSqlResultTests.Run(catalog, "SELECT list_concat(a, [1]) AS a, a || [1] AS b, list_concat([1], a, [2]) AS c FROM arrays WHERE id = 3"));
+        Assert.All(concatenated, Assert.Null);
     }
 
     /// The bytes of a text, not its characters (DuckDB's octet_length reads blobs); ISO's every(), which DuckDB lacks;

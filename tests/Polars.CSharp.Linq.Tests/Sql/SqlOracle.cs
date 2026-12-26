@@ -48,6 +48,14 @@ public static class SqlOracle
             ) w(d, ts);
             COPY days TO '{{dir}}/days.parquet' (FORMAT parquet);
             COPY (SELECT * FROM (VALUES (DATE '0001-01-01 (BC)'), (DATE '0044-03-15 (BC)'), (DATE '0101-06-01 (BC)'), (DATE '1001-12-31 (BC)'), (DATE '0001-01-01')) w(d)) TO '{{dir}}/bc.parquet' (FORMAT parquet);
+            COPY (SELECT * FROM (VALUES
+                (1, [3, 1, 2], ['b', 'a'], [1.50, 2.25]::DECIMAL(7,2)[], 2),
+                (2, [5]::INTEGER[], ['x', NULL, 'x'], [NULL]::DECIMAL(7,2)[], 1),
+                (3, NULL, NULL, NULL, NULL),
+                (4, []::INTEGER[], []::VARCHAR[], []::DECIMAL(7,2)[], 0),
+                (5, [4, NULL, 4, -1], ['日本', '', 'a much longer text than twelve bytes'], [0.00, -1.25, 9.75], 3),
+                (6, [NULL, NULL]::INTEGER[], [NULL]::VARCHAR[], [3.10], 0)
+            ) v(id, a, s, d, i)) TO '{{dir}}/arrays.parquet' (FORMAT parquet);
             COPY (SELECT ts::TIMESTAMP_S AS s, ts::TIMESTAMP_MS AS ms, ts AS us FROM days) TO '{{dir}}/units.parquet' (FORMAT parquet);
             COPY (SELECT * FROM (VALUES
                 (1, MAP {'a': 1, 'b': 2}, MAP {1: 'one', 2: 'two'}),
@@ -80,10 +88,38 @@ public static class SqlOracle
         while (reader.Read())
         {
             var row = new object?[reader.FieldCount];
-            for (var i = 0; i < reader.FieldCount; i++) row[i] = reader.IsDBNull(i) ? null : reader.GetValue(i);
+            for (var i = 0; i < reader.FieldCount; i++) row[i] = reader.IsDBNull(i) ? null : Value(reader, i);
             rows.Add(row);
         }
         return rows;
+    }
+
+    /// A column's value; a list of values with a null item is asked for as a list of nullable ones (the reader's own
+    /// list type has no null item).
+    static object Value(DuckDBDataReader reader, int column)
+    {
+        try
+        {
+            return reader.GetValue(column);
+        }
+        catch (Exception e) when (e is InvalidCastException or ArgumentNullException)
+        {
+            // (The reader names the column's type "List": the item types are tried in turn.)
+            return Items<int>(reader, column) ?? Items<long>(reader, column) ?? Items<decimal>(reader, column) ?? Items<double>(reader, column)
+                ?? Items<bool>(reader, column) ?? Items<DateOnly>(reader, column) ?? throw new InvalidOperationException("A list with a null item of a type not read here: add it", e);
+        }
+
+        static object? Items<T>(DuckDBDataReader reader, int column) where T : struct
+        {
+            try
+            {
+                return reader.GetFieldValue<List<T?>>(column);
+            }
+            catch (Exception e) when (e is InvalidCastException or ArgumentNullException or InvalidOperationException or NotSupportedException)
+            {
+                return null;
+            }
+        }
     }
 
     internal static List<object?[]> Sorted(List<object?[]> rows) =>
@@ -102,11 +138,23 @@ public static class SqlOracle
         return expected.Count == actual.Count ? null : "row count";
     }
 
-    static string Show(object? v) => v is null ? "NULL" : $"{Convert.ToString(v, CultureInfo.InvariantCulture)} ({v.GetType().Name})";
+    static string Show(object? v) => v switch
+    {
+        null => "NULL",
+        string s => $"{s} (String)",
+        System.Collections.IEnumerable items => $"[{string.Join(", ", items.Cast<object?>().Select(Show))}]",
+        _ => $"{Convert.ToString(v, CultureInfo.InvariantCulture)} ({v.GetType().Name})",
+    };
 
     static bool Same(object? e, object? a)
     {
         if (e is null || a is null) return e is null && a is null;
+        // Lists: item by item.
+        if (e is not string && a is not string && e is System.Collections.IEnumerable expected && a is System.Collections.IEnumerable actual)
+        {
+            object?[] x = [.. expected.Cast<object?>()], y = [.. actual.Cast<object?>()];
+            return x.Length == y.Length && x.Zip(y).All(pair => Same(pair.First, pair.Second));
+        }
         if (e is double or float || a is double or float)
         {
             var x = Convert.ToDouble(e, CultureInfo.InvariantCulture);
