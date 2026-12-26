@@ -10,7 +10,7 @@ open Kaminari.Samidare.IR
 type RR = { K: int64; V: Nullable<int64>; Z: Nullable<int64> }
 type RU = { RK: int64; W: int64 }
 
-/// Row 2 makes every raising kind fail: V leaves Int32, is not listed, and Z is zero.
+/// Row 2 makes every raising kind fail: V leaves Int32, is not listed, Z is zero, and the key of the map made is null.
 let private bad = int64 Int32.MaxValue + 1L
 let private rows: RR array = [| { K = 1L; V = n 1L; Z = n 1L }; { K = 2L; V = n bad; Z = n 0L }; { K = 3L; V = n 5L; Z = n 1L } |]
 let private others: RU array = [| { RK = 1L; W = 10L }; { RK = 3L; W = 30L } |]
@@ -24,6 +24,18 @@ let private kinds: (string * ScalarExpr) list =
         ScalarExpr.Function(
             ScalarFunction.RequireListed([ LiteralValue.Int64 1L; LiteralValue.Int64 5L ], "Value '{}' is not listed."),
             [ col "V"; ScalarExprOps.unguarded ],
+            LogicalTypes.Int64
+        )
+        // A map whose key is null on row 2, looked up.
+        "MapOf",
+        ScalarExpr.Function(
+            ScalarFunction.MapGet,
+            [ ScalarExpr.Function(
+                  ScalarFunction.MapOf,
+                  [ ScalarExpr.Conditional(bin BinaryOp.Eq (col "K") (i64 2L), ScalarExpr.Literal(LiteralValue.Null LogicalTypes.String), str "k"); col "K"; ScalarExprOps.unguarded ],
+                  LogicalType.Arrow(Apache.Arrow.Types.MapType(Apache.Arrow.Field("key", Apache.Arrow.Types.StringViewType.Default, false), Apache.Arrow.Field("value", Apache.Arrow.Types.Int64Type.Default, true)))
+              )
+              str "k" ],
             LogicalTypes.Int64
         )
     ]

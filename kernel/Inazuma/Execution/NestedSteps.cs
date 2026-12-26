@@ -1,0 +1,132 @@
+using Apache.Arrow.Types;
+using Kaminari.Inazuma.Binding;
+using Kaminari.Samidare.IR;
+using Kaminari.Sazanami.Blocks;
+using Kaminari.Sazanami.Expressions;
+using Kaminari.Sazanami.Filters;
+
+namespace Kaminari.Inazuma.Execution;
+
+// Lists, maps and structs looked into (NestedBlocks): each step works on the rows kept alone (Worker.Wanted), whatever
+// lies in the registers beside them.
+
+/// <summary>The items of lists, or the entries of maps, counted.</summary>
+internal sealed class ListLengthStep(int target, int input) : MappingStep(target, input)
+{
+    protected override ColumnBlock Map(in ColumnBlock block, BlockScratch scratch) => NestedBlocks.Lengths(block, scratch);
+}
+
+/// <summary>The keys of maps (<paramref name="field"/> 0) or their values (1), as lists.</summary>
+internal sealed class MapPartStep(int target, int input, int field) : MappingStep(target, input)
+{
+    public override bool Computes => false;
+
+    protected override ColumnBlock Map(in ColumnBlock block, BlockScratch scratch) => NestedBlocks.MapPart(block, field, scratch);
+}
+
+/// <summary>Whether lists, maps or structs are null as a whole, or with <paramref name="not"/> whether they are not.</summary>
+internal sealed class NestedNullStep(int target, int input, bool not) : MappingStep(target, input)
+{
+    protected override ColumnBlock Map(in ColumnBlock block, BlockScratch scratch) => NestedBlocks.IsNull(block, not, scratch);
+}
+
+/// <summary>What a step makes of two registers, for the rows kept.</summary>
+internal abstract class NestedStep2(int target, int first, int second) : Step
+{
+    public sealed override IEnumerable<int> Reads => [first, second];
+
+    public sealed override int Writes => target;
+
+    public sealed override bool TakesSelection => true;
+
+    public sealed override void Run(Worker worker) => worker.Registers[target] = Make(worker.Registers[first], worker.Registers[second], worker.Wanted, worker.Scratch);
+
+    protected abstract ColumnBlock Make(in ColumnBlock first, in ColumnBlock second, ReadOnlySpan<ulong> wanted, BlockScratch scratch);
+}
+
+/// <summary>The item of each list at an index from 0, null outside the list.</summary>
+internal sealed class ListItemStep(int target, int lists, int index) : NestedStep2(target, lists, index)
+{
+    protected override ColumnBlock Make(in ColumnBlock first, in ColumnBlock second, ReadOnlySpan<ulong> wanted, BlockScratch scratch) => NestedBlocks.Item(first, second, wanted, scratch);
+}
+
+/// <summary>The value each map has for a key, null where it has none; or with <paramref name="has"/> whether it has the key.</summary>
+internal sealed class MapKeyStep(int target, int maps, int key, bool has) : NestedStep2(target, maps, key)
+{
+    protected override ColumnBlock Make(in ColumnBlock first, in ColumnBlock second, ReadOnlySpan<ulong> wanted, BlockScratch scratch) =>
+        has ? NestedBlocks.MapHas(first, second, wanted, scratch) : NestedBlocks.MapValue(first, second, wanted, scratch);
+}
+
+/// <summary>Whether two lists, maps or structs are the same value, or with <paramref name="differ"/> whether they are not; null where either is null.</summary>
+internal sealed class NestedEqualStep(int target, int left, int right, bool differ) : NestedStep2(target, left, right)
+{
+    protected override ColumnBlock Make(in ColumnBlock first, in ColumnBlock second, ReadOnlySpan<ulong> wanted, BlockScratch scratch) => NestedBlocks.Equal(first, second, differ, wanted, scratch);
+}
+
+/// <summary>
+/// A map of each row from registers: a key, its value, the next key, ... Where <paramref name="guard"/> (a register of
+/// booleans; -1: none) is not true the map is null and no key is looked at. Elsewhere a null key on one of the rows of
+/// <paramref name="active"/> fails the query (SEMANTICS.md, Maps); on another row the map is not read.
+/// <paramref name="distinct"/>: no row can have a key twice. <paramref name="shown"/>: what it computes, in the plan's own
+/// columns (for the message).
+/// </summary>
+internal sealed unsafe class MapOfStep(int target, int[] parts, int guard, bool distinct, ActiveRows active, ScalarExpr shown) : Step
+{
+    public override IEnumerable<int> Reads => guard < 0 ? [.. parts, .. active.Tests.Select(static t => t.Test)] : [.. parts, guard, .. active.Tests.Select(static t => t.Test)];
+
+    public override int Writes => target;
+
+    public override void Run(Worker worker)
+    {
+        ReadOnlySpan<ulong> rows = worker.Wanted;
+        ulong* reached = null;
+        if (guard >= 0)
+        {
+            // The rows kept where the guard is true: the others get no entry, and a null map.
+            ColumnBlock test = BlockKernels.Flatten(worker.Registers[guard], StorageType.Bit, worker.Scratch);
+            Span<ulong> isTrue = worker.Scratch.RentMask(worker.Length);
+            test.Bits.CopyTo(isTrue);
+            if (test.Valid != null) Masks.And(isTrue, test.ValidWords);
+            fixed (ulong* bits = isTrue) reached = bits; // scratch: native memory, whose address holds
+            Span<ulong> both = worker.Scratch.RentMask(worker.Length);
+            isTrue.CopyTo(both);
+            if (!rows.IsEmpty) Masks.And(both, rows);
+            rows = both;
+        }
+        ColumnBlock maps = NestedBlocks.MapOf(worker.Gather(parts), worker.Length, distinct, rows, worker.Scratch, out ulong* nullKeys);
+        maps.Valid = reached;
+        if (nullKeys != null && active.TryFind(worker, new(nullKeys, Masks.Words(worker.Length)), out _))
+            throw new InvalidOperationException($"A map key is NULL: {ExactExpressions.Text(shown)}. A map holds no NULL key: leave such rows out before the map is made (WHERE key IS NOT NULL), or give the key a value (COALESCE).");
+        worker.Registers[target] = maps;
+    }
+}
+
+/// <summary>
+/// Maps as maps of other key and value types: the keys and the values each through a program (null: as they are) that
+/// gives every one of them a value of the new type.
+/// </summary>
+internal sealed unsafe class MapCastStep(int target, int input, ValueProgram? keys, ValueProgram? values, StorageType keyStorage, StorageType valueStorage) : Step
+{
+    public override IEnumerable<int> Reads => [input];
+
+    public override int Writes => target;
+
+    public override void Run(Worker worker)
+    {
+        ColumnBlock maps = worker.Registers[input];
+        if (maps.Storage != StorageType.Null && maps.Entries->Storage == StorageType.Struct)
+        {
+            ColumnBlock entries = maps.Items;
+            ColumnBlock* fields = worker.Scratch.RentPointer<ColumnBlock>(2), items = worker.Scratch.RentPointer<ColumnBlock>(1);
+            fields[0] = Cast(entries.Field(0), keys, keyStorage, worker.Scratch);
+            fields[1] = Cast(entries.Field(1), values, valueStorage, worker.Scratch);
+            entries.Entries = fields;
+            *items = entries;
+            maps.Entries = items;
+        }
+        worker.Registers[target] = maps;
+
+        static ColumnBlock Cast(in ColumnBlock block, ValueProgram? program, StorageType storage, BlockScratch scratch) =>
+            program is null || block.Storage == StorageType.Null ? block : BlockKernels.Flatten(program.Root.EvaluateBlock(new ValueContext(block, scratch)), storage, scratch);
+    }
+}

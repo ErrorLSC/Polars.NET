@@ -23,6 +23,9 @@ internal abstract class Step
     /// <summary>Whether it computes a value for each row (a filter before it then leaves rows out sooner).</summary>
     public virtual bool Computes => true;
 
+    /// <summary>Whether it works on the rows kept alone (<see cref="Worker.Wanted"/>), whatever lies in the registers beside them.</summary>
+    public virtual bool TakesSelection => false;
+
     public abstract void Run(Worker worker);
 }
 
@@ -152,6 +155,12 @@ internal abstract class SelectingStep : Step
 
     /// <summary>When values are computed next: whether the rows kept are compacted whatever their share.</summary>
     public bool CompactsAnyway { get; set; }
+
+    /// <summary>
+    /// Whether a step that takes the selection (<see cref="Step.TakesSelection"/>) reads lists, maps or structs of
+    /// <see cref="Live"/>: the rows kept are then compacted at a lesser share (<see cref="EngineOptions.CompactNestedBelow"/>).
+    /// </summary>
+    public bool Nested { get; set; }
 
     /// <summary>The filters that come before anything else is computed.</summary>
     public PredicateProgram[] Filters { get; set; } = [];

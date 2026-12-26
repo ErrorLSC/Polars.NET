@@ -76,8 +76,8 @@ public sealed class NestedCarryTests
     [
         new(Threads: 1),
         new(Threads: 4, BlockRows: 64, MorselRows: 256, BatchRows: 300, PassRows: 64),
-        new(Threads: 3, BlockRows: 2048, MorselRows: 2048, BatchRows: 1000, CompactBelow: 0),
-        new(Threads: 2, BlockRows: 128, MorselRows: 512, CompactBelow: 1),
+        new(Threads: 3, BlockRows: 2048, MorselRows: 2048, BatchRows: 1000, CompactBelow: 0, CompactNestedBelow: 0),
+        new(Threads: 2, BlockRows: 128, MorselRows: 512, CompactBelow: 1, CompactNestedBelow: 1),
     ];
 
     /// <summary>
@@ -312,6 +312,124 @@ public sealed class NestedCarryTests
         }
     }
 
+    /// <summary>
+    /// Behind a filter, every way: a nested value is its own equal (null where it is null), is null or not as the row says, and a
+    /// list has the items, a map the entries, the array has; a filter by a null test keeps the rows it says.
+    /// </summary>
+    [Fact]
+    public void NestedValues_AreComparedTestedAndCounted()
+    {
+        using Table table = new(new Random(11), 3000, 0);
+        Dictionary<long, int?[]> lengths = [];
+        foreach (RecordBatch batch in table.Batches)
+        {
+            for (int i = 0; i < batch.Length; i++)
+            {
+                lengths.Add(((Int64Array)batch.Column(0)).GetValue(i)!.Value, [.. table.Names.Select((_, c) => batch.Column(3 + c) switch
+                {
+                    var a when a.IsNull(i) => null,
+                    ListArray a => a.GetValueLength(i),
+                    LargeListArray a => (int)a.GetValueLength(i),
+                    _ => (int?)null,
+                })]);
+            }
+        }
+        for (int c = 0; c < table.Names.Length; c++)
+        {
+            ScalarExpr n = Col(table.Names[c]);
+            bool counted = NestedArrays.Types[c] is ListType or LargeListType or MapType;
+            ScalarExpr length = counted ? Fn(NestedArrays.Types[c] is MapType ? ScalarFunction.MapLen : ScalarFunction.ListLen, n) : Int(0);
+            LogicalPlan plan = Project(LogicalPlan.NewFilter(table.Scan(), Below(40 + 5 * c)),
+                ("id", Col("id")), ("same", Bin(BinaryOp.Eq, n, n)), ("differs", Bin(BinaryOp.NotEq, n, n)), ("none", ScalarExpr.NewUnary(UnaryOp.IsNull, n)), ("some", ScalarExpr.NewUnary(UnaryOp.IsNotNull, n)), ("length", length));
+            LogicalPlan kept = Project(LogicalPlan.NewFilter(table.Scan(), ScalarExpr.NewUnary(c % 2 == 0 ? UnaryOp.IsNull : UnaryOp.IsNotNull, n)), ("id", Col("id")));
+            foreach (EngineOptions way in Ways)
+            {
+                HashSet<long> seen = [];
+                using (IBatchStream stream = CompiledQuery.Create(plan, [SourceBinding.NewTable(table.Source)], way).Execute())
+                {
+                    while (stream.ReadNextRecordBatch() is { } batch)
+                    {
+                        using (batch)
+                        {
+                            for (int i = 0; i < batch.Length; i++)
+                            {
+                                long id = ((Int64Array)batch.Column(0)).GetValue(i)!.Value;
+                                bool isNull = table.Nested[id][c] == "null";
+                                Assert.True(seen.Add(id));
+                                Assert.Equal(isNull ? null : true, ((BooleanArray)batch.Column(1)).GetValue(i));
+                                Assert.Equal(isNull ? null : false, ((BooleanArray)batch.Column(2)).GetValue(i));
+                                Assert.Equal(isNull, ((BooleanArray)batch.Column(3)).GetValue(i));
+                                Assert.Equal(!isNull, ((BooleanArray)batch.Column(4)).GetValue(i));
+                                if (counted) Assert.Equal((uint?)lengths[id][c], ((UInt32Array)batch.Column(5)).GetValue(i));
+                            }
+                        }
+                    }
+                }
+                Assert.Equal([.. table.Rows.Where(r => r.Sel < 40 + 5 * c).Select(static r => r.Id).Order()], seen.Order());
+                using IBatchStream rows = CompiledQuery.Create(kept, [SourceBinding.NewTable(table.Source)], way).Execute();
+                Assert.Equal([.. table.Rows.Where(r => table.Nested[r.Id][c] == "null" == (c % 2 == 0)).Select(static r => r.Id).Order()], Tables.Rows(rows).Select(static r => (long)r[0]!).Order());
+            }
+        }
+    }
+
+    /// <summary>
+    /// Behind a filter, every way: a map's value of a key and whether it has one, a list's item at a number of the row and at a
+    /// literal one, a map as one of wider values, and a map made of a literal key and a column's are what the arrays hold.
+    /// </summary>
+    [Fact]
+    public void MapsAndLists_AreLookedInto()
+    {
+        using Table table = new(new Random(12), 3000, 0);
+        const int Maps = 4, Lists = 0, Large = 9;
+        Assert.True(NestedArrays.Types[Maps] is MapType { KeyField.DataType: StringType, ValueField.DataType: Int32Type } && NestedArrays.Types[Lists] is ListType { ValueDataType: Int64Type } && NestedArrays.Types[Large] is LargeListType { ValueDataType: Int32Type });
+        static ScalarExpr Text(string text) => Lit(LiteralValue.NewString(text));
+        var wider = new MapType(StringViewType.Default, Int64Type.Default);
+        ScalarExpr made = ScalarExpr.NewFunction(ScalarFunction.MapOf, ListModule.OfArray([Text("a"), Col("sel"), Text("t7"), Col("k"), Lit(LiteralValue.NewBool(true))]), LogicalType.NewArrow(new MapType(StringViewType.Default, Int32Type.Default)));
+        LogicalPlan plan = Project(LogicalPlan.NewFilter(table.Scan(), Below(55)),
+            ("id", Col("id")),
+            ("value", Fn(ScalarFunction.MapGet, Col("n4"), Text("t7"))),
+            ("has", Fn(ScalarFunction.MapContainsKey, Col("n4"), Text("eight or 3"))),
+            ("item", Fn(ScalarFunction.ListGet, Col("n0"), Col("k"))),
+            ("second", Fn(ScalarFunction.ListGet, Col("n9"), Int(1))),
+            ("wide", Fn(ScalarFunction.MapGet, ScalarExpr.NewCast(Col("n4"), LogicalType.NewArrow(wider), true), Text("t7"))),
+            ("made", Fn(ScalarFunction.MapGet, made, Text("t7"))),
+            ("entries", Fn(ScalarFunction.MapLen, made)));
+        Dictionary<long, object?[]> expected = [];
+        foreach (RecordBatch batch in table.Batches)
+        {
+            var maps = (MapArray)batch.Column(3 + Maps);
+            var lists = (ListArray)batch.Column(3 + Lists);
+            var large = (LargeListArray)batch.Column(3 + Large);
+            for (int i = 0; i < batch.Length; i++)
+            {
+                int? k = ((Int32Array)batch.Column(1)).GetValue(i);
+                int sel = ((Int32Array)batch.Column(2)).GetValue(i)!.Value;
+                if (sel >= 55) continue;
+                int Entry(string key) => maps.IsNull(i) ? -1 : Enumerable.Range(maps.ValueOffsets[i], maps.GetValueLength(i)).Where(j => ((StringArray)maps.Keys).GetString(j) == key).DefaultIfEmpty(-1).First();
+                int? value = Entry("t7") is >= 0 and var at ? ((Int32Array)maps.Values).GetValue(at) : null;
+                expected.Add(((Int64Array)batch.Column(0)).GetValue(i)!.Value,
+                [
+                    value,
+                    maps.IsNull(i) ? null : Entry("eight or 3") >= 0,
+                    lists.IsNull(i) || k is null || k >= lists.GetValueLength(i) ? null : ((Int64Array)lists.Values).GetValue(lists.ValueOffsets[i] + k.Value),
+                    large.IsNull(i) || large.GetValueLength(i) < 2 ? null : ((Int32Array)large.Values).GetValue((int)large.ValueOffsets[i] + 1),
+                    (long?)value,
+                    k,
+                    2u,
+                ]);
+            }
+        }
+        Assert.Contains(expected.Values, static row => row[0] is not null);
+        Assert.Contains(expected.Values, static row => row[1] is true);
+        foreach (EngineOptions way in Ways)
+        {
+            using IBatchStream stream = CompiledQuery.Create(plan, [SourceBinding.NewTable(table.Source)], way).Execute();
+            List<object?[]> rows = Tables.Rows(stream);
+            Assert.Equal(expected.Count, rows.Count);
+            foreach (object?[] row in rows) Assert.Equal(expected[(long)row[0]!], row[1..]);
+        }
+    }
+
     /// <summary>What the engine does not do with nested values yet is refused when the query is made, by name: never a fault while it runs.</summary>
     [Fact]
     public void NestedValuesAsKeysOrUnderFunctions_AreRefusedByName()
@@ -328,9 +446,10 @@ public sealed class NestedCarryTests
             ("GroupBy: ", LogicalPlan.NewGroupBy(table.Scan(), ListModule.OfArray([Col("k")]), ListModule.OfArray([Tuple.Create("f", first)]), FSharpOption<ScalarExpr>.None, false)),
             ("Project: ", Project(table.Scan(), ("c", ScalarExpr.NewConditional(Below(5), n, n)))),
             ("Project: ", Project(table.Scan(), ("c", ScalarExpr.NewCoalesce(ListModule.OfArray([n, Col("n0")]))))),
-            ("Filter: ", LogicalPlan.NewFilter(table.Scan(), Bin(BinaryOp.Eq, n, n))),
-            ("Project: ", Project(table.Scan(), ("c", Fn(ScalarFunction.ListLen, n)))),
-            ("Filter: ", LogicalPlan.NewFilter(table.Scan(), ScalarExpr.NewUnary(UnaryOp.IsNull, n))),
+            ("Filter: ", LogicalPlan.NewFilter(table.Scan(), Bin(BinaryOp.Lt, n, n))),
+            ("Filter: ", LogicalPlan.NewFilter(table.Scan(), Bin(BinaryOp.Eq, n, Col("n3")))),
+            ("Project: ", Project(table.Scan(), ("c", Fn(ScalarFunction.MapLen, n)))),
+            ("Project: ", Project(table.Scan(), ("c", Fn(ScalarFunction.ListGet, n, Col("n3"))))),
             ("GroupBy: ", LogicalPlan.NewGroupBy(table.Scan(), ListModule.OfArray([Col("k")]), ListModule.OfArray([Tuple.Create("c", ScalarExpr.NewAggregation(AggKind.Count, FSharpOption<ScalarExpr>.Some(n), false))]), FSharpOption<ScalarExpr>.None, false)),
             ("GroupBy: ", LogicalPlan.NewGroupBy(table.Scan(), ListModule.OfArray([Col("k")]), ListModule.OfArray([Tuple.Create("c", ScalarExpr.NewAggregation(AggKind.Count, FSharpOption<ScalarExpr>.Some(n), true))]), FSharpOption<ScalarExpr>.None, false)),
             ("", WithColumns(table.Scan(), ("c", Over(ScalarExpr.NewAggregation(AggKind.Count, FSharpOption<ScalarExpr>.Some(n), false), [Col("k")])))),

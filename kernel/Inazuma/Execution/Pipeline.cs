@@ -96,6 +96,7 @@ internal sealed record Pipeline(
         List<Step> steps = [];
         NextUse next = NextUse.Result;
         PredicateProgram[] filters = []; // those that come before anything else is computed
+        HashSet<int> looked = []; // the lists, maps and structs that a later step looks into, for the rows kept alone
         foreach (Step step in whole.Steps.Reverse())
         {
             if (step.Writes >= 0 && !live.Remove(step.Writes)) continue;
@@ -104,6 +105,7 @@ internal sealed record Pipeline(
                 selecting.Live = [.. live.Order()];
                 selecting.Next = next;
                 selecting.Copies = Copies(live);
+                selecting.Nested = live.Any(r => looked.Contains(r));
                 // The last filter's rows are compacted anyway: before values are computed, where that is less to copy.
                 selecting.CompactsAnyway = gathers && next == NextUse.Values && !steps.OfType<SelectingStep>().Any() && selecting.Copies <= Copies(whole.Output.Distinct());
                 if (next == NextUse.Filter) selecting.Filters = filters;
@@ -116,6 +118,7 @@ internal sealed record Pipeline(
                 else if (step is JoinStep) (filters, next) = ([], NextUse.Filter);
             }
             else if (step.Computes) next = NextUse.Values;
+            if (step.TakesSelection) looked.UnionWith(step.Reads.Where(r => StorageTypes.IsNested(storageOf(r))));
             live.UnionWith(step.Reads);
             steps.Add(step);
         }

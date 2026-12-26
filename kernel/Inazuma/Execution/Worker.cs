@@ -290,6 +290,9 @@ internal sealed unsafe class Worker : IDisposable
         return blocks;
     }
 
+    /// <summary>The rows kept so far, as bits; empty: every row.</summary>
+    public ReadOnlySpan<ulong> Wanted => _selection == null ? default : new(_selection, Masks.Words(Length));
+
     /// <summary>The rows kept so far as a mask.</summary>
     public void LoadKept(Span<ulong> mask)
     {
@@ -300,7 +303,7 @@ internal sealed unsafe class Worker : IDisposable
     /// <summary>
     /// Keeps, of the rows kept so far, those of <paramref name="mask"/> (which it may change) for the steps after
     /// <paramref name="by"/>: compacted at once when they are few enough for what is done with them next
-    /// (<see cref="EngineOptions.CompactBelow"/>, <see cref="SelectingStep.CompactBeforeFilter"/>). Else the block goes on
+    /// (<see cref="EngineOptions.CompactBelow"/>, <see cref="EngineOptions.CompactNestedBelow"/>, <see cref="SelectingStep.CompactBeforeFilter"/>). Else the block goes on
     /// whole, with the rows kept as a selection.
     /// </summary>
     public void Keep(Span<ulong> mask, SelectingStep by)
@@ -311,7 +314,8 @@ internal sealed unsafe class Worker : IDisposable
         fixed (ulong* rows = mask) _selection = rows; // scratch: native memory, whose address holds
         double most = by.Next switch
         {
-            NextUse.Values => by.CompactsAnyway ? 1 : _options.CompactBelow,
+            // (Lists and maps a step looks into come first: compacting them anyway, before a join gathers, copies their items.)
+            NextUse.Values => by.Nested ? _options.CompactNestedBelow : by.CompactsAnyway ? 1 : _options.CompactBelow,
             NextUse.Filter => _options.CompactBeforeFilter ?? by.CompactBeforeFilter(Registers),
             _ => 0,
         };

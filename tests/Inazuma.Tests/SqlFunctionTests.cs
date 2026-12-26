@@ -8,17 +8,11 @@ namespace Inazuma.Tests;
 
 /// <summary>
 /// The SQL front end's functions and forms on this engine: the queries the Polars backend is tested with
-/// (<see cref="SqlCases"/>) give DuckDB's rows over the same Parquet tables. A query that uses something of
-/// <see cref="Refused"/> is refused by name instead; one that runs is no longer listed there.
+/// (<see cref="SqlCases"/>) give DuckDB's rows over the same Parquet tables. What the engine does not run yet (maps as
+/// keys) is refused by name.
 /// </summary>
 public sealed class SqlFunctionTests : IClassFixture<SqlFunctionTests.SqlData>
 {
-    /// <summary>What the engine has no kernel for yet, as the queries spell it: maps.</summary>
-    private static readonly string[] Refused = ["MAP {"];
-
-    /// <summary>How the engine names those in the parts of a plan it does not run: a refusal for anything else is a failure.</summary>
-    private static readonly string[] RefusedParts = ["map_of("];
-
     private readonly SqlData _tables;
 
     public SqlFunctionTests(SqlData tables) => _tables = tables;
@@ -46,26 +40,61 @@ public sealed class SqlFunctionTests : IClassFixture<SqlFunctionTests.SqlData>
     [MemberData(nameof(SqlCases.Functions), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.Syntax), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.Kernels), MemberType = typeof(SqlCases))]
+    [MemberData(nameof(SqlCases.Maps), MemberType = typeof(SqlCases))]
     public void GivesDuckDBsRows(string sql)
     {
-        bool refused = Refused.Any(sql.Contains);
-        List<object?[]> actual;
-        try
-        {
-            var (plan, sources, inOrder) = SqlFrontend.Plan(_tables.Catalog, new MemoryBatchSourceTests.Backend(), sql);
-            using IBatchStream stream = CompiledQuery.Create(plan, sources, new EngineOptions(Threads: 2), inOrder).Execute();
-            actual = Tables.Rows(stream);
-        }
-        catch (UnsupportedPlanException e) when (refused)
-        {
-            Assert.NotEmpty(e.Parts);
-            Assert.All(e.Parts, part => Assert.True(RefusedParts.Any(part.Contains), $"Refused for something that is not listed: {part}"));
-            return;
-        }
-        Assert.False(refused, $"The engine runs this now: take what it uses off {nameof(Refused)}.");
+        List<object?[]> actual = Rows(sql);
         List<object?[]> expected = SqlOracle.DuckDbRows(_tables.Directory, sql);
         string? difference = SqlOracle.Difference(expected, actual);
         Assert.True(difference is null, $"{difference}; {expected.Count} rows expected, {actual.Count} given");
+    }
+
+    /// <summary>Maps order, group and match rows by no kernel yet: such a query is refused, and for that alone.</summary>
+    [Theory]
+    [MemberData(nameof(SqlCases.MapKeys), MemberType = typeof(SqlCases))]
+    public void MapsAsKeys_AreRefusedByName(string sql)
+    {
+        var refused = Assert.Throws<UnsupportedPlanException>(() => Rows(sql));
+        Assert.NotEmpty(refused.Parts);
+        Assert.All(refused.Parts, static part => Assert.Contains("a key of Map<", part));
+    }
+
+    /// <summary>element_at is a map's value, map_contains_key whether it has a key, map() a map of computed keys and values; map_keys and map_values are lists.</summary>
+    [Fact]
+    public void MapFunctions_OfSparksNames()
+    {
+        List<object?[]> rows = Rows("SELECT id, element_at(m, 'a') AS a, map_contains_key(m, 'b') AS h, map('k', id, 'j', 2 * id)['j'] AS j FROM maps ORDER BY id");
+        Assert.Equal([1, 1, null, null, 1, null], rows.Select(static r => r[1] is null ? (long?)null : Convert.ToInt64(r[1])));
+        Assert.Equal([true, true, null, false, true, false], rows.Select(static r => (bool?)r[2]));
+        Assert.Equal([2L, 4, 6, 8, 10, 12], rows.Select(static r => Convert.ToInt64(r[3])));
+        rows = Rows("SELECT map_keys(m) AS k, map_values(n) AS v FROM maps WHERE id = 1");
+        Assert.Equal(["a", "b"], ((System.Collections.IEnumerable)rows[0][0]!).Cast<object>().Select(static k => k.ToString()));
+        Assert.Equal(["one", "two"], ((System.Collections.IEnumerable)rows[0][1]!).Cast<object>().Select(static v => v.ToString()));
+    }
+
+    /// <summary>
+    /// A computed key that is NULL fails the query, naming the map (SEMANTICS.md, Maps); a row a filter beneath leaves out, or
+    /// one of another branch of a CASE, fails nothing. A key that comes twice in a row keeps its first place and takes the last value.
+    /// </summary>
+    [Fact]
+    public void AMapOfComputedKeys_FailsOnANullKey_OfARowInUse()
+    {
+        var failed = Assert.Throws<InvalidOperationException>(() => Rows("SELECT g, map(s, o)['apple'] AS v FROM t ORDER BY g, o"));
+        Assert.Contains("A map key is NULL", failed.Message);
+        Assert.Contains("map_of(", failed.Message);
+        List<object?[]> rows = Rows("SELECT o, map(s, o)['apple'] AS v FROM (SELECT * FROM t WHERE s IS NOT NULL) x ORDER BY g, o");
+        Assert.Equal([1L, null, null, null, null], rows.Select(static r => r[1] is null ? (long?)null : Convert.ToInt64(r[1])));
+        rows = Rows("SELECT o, CASE WHEN s IS NOT NULL THEN map(s, o)[s] ELSE -1 END AS v FROM t ORDER BY g, o");
+        Assert.Equal([1L, 2, -1, 1, 2, 1], rows.Select(static r => Convert.ToInt64(r[1])));
+        // The left of AND and OR and an earlier argument of COALESCE keep it from the rows they decide; such a row's map is null (a CASE that gives maps is not run yet).
+        rows = Rows("SELECT o FROM t WHERE s IS NOT NULL AND map(s, o)[s] = 2 ORDER BY g, o");
+        Assert.Equal([2L, 2], rows.Select(static r => Convert.ToInt64(r[0])));
+        rows = Rows("SELECT o, s IS NULL OR cardinality(map(s, o)) = 1 AS a, COALESCE(s, 'none') = 'none' OR map(s, 1, 'k', 2)['k'] = 2 AS b FROM t ORDER BY g, o");
+        Assert.All(rows, static r => Assert.Equal([true, true], [r[1], r[2]]));
+        Assert.Throws<InvalidOperationException>(() => Rows("SELECT o FROM t WHERE o > 0 AND map(s, o)[s] = 2"));
+        rows = Rows("SELECT map(s, 1, 'apple', o, s, 3)['apple'] AS v, cardinality(map(s, 1, 'apple', o, s, 3)) AS c FROM t WHERE s IS NOT NULL ORDER BY g, o");
+        Assert.Equal([3L, 2, 1, 2, 1], rows.Select(static r => Convert.ToInt64(r[0])));
+        Assert.Equal([1L, 2, 2, 2, 2], rows.Select(static r => Convert.ToInt64(r[1])));
     }
 
     private List<object?[]> Rows(string sql)

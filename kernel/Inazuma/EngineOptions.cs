@@ -14,6 +14,13 @@ namespace Kaminari.Inazuma;
 /// above it the block goes on whole, with the rows kept as a selection, as it does when they go to the result (which
 /// takes the rows kept as it copies them).
 /// </param>
+/// <param name="CompactNestedBelow">
+/// The same share where a step to come looks into lists, maps or structs (a map's value of a key, a list's item, two of
+/// them compared): compacting copies their items, and such a step works on the rows kept alone, so the block goes on
+/// whole from an eighth of its rows on (measured on maps looked up behind a filter: from half the rows on compacting
+/// first took 1.3 to 4 times as long; at a tenth it was 1.2 times faster on maps of 8 entries and 1.3 to 1.7 times
+/// slower on maps of 64). Not measured, and left as it was: such columns only carried, beside other steps.
+/// </param>
 /// <param name="CompactBeforeFilter">
 /// The same share when another filter comes next; null: by what the filters to come cost against copying the columns
 /// read later (a comparison of numbers is cheaper than any copy, a search in strings dearer than most).
@@ -106,7 +113,7 @@ namespace Kaminari.Inazuma;
 /// threads need 40 MB to work side by side, and sixteen work no faster with more than 64 MB (measured; with less they wait in turn).
 /// </param>
 internal sealed record EngineOptions(int BlockRows = 2048, double CompactBelow = 0.75, double? CompactBeforeFilter = null, int BatchRows = 65536, int Threads = 0,
-    int MorselRows = 65536, int RowsApart = 16384, int MostApart = 1 << 21, JoinSide? Build = null, long KeyTestRows = 500_000, int PassRows = 8192, bool? Merge = null, bool? Group = null, int GroupRows = 65536, int RunRows = 128, int GroupAhead = 0, int MergeAhead = 0, long AheadBytes = 64 << 20, int RunPairs = 16384)
+    int MorselRows = 65536, int RowsApart = 16384, int MostApart = 1 << 21, JoinSide? Build = null, long KeyTestRows = 500_000, int PassRows = 8192, bool? Merge = null, bool? Group = null, int GroupRows = 65536, int RunRows = 128, int GroupAhead = 0, int MergeAhead = 0, long AheadBytes = 64 << 20, int RunPairs = 16384, double CompactNestedBelow = 0.125)
 {
     /// <summary>Told what the groupings done as the rows come do; for tests.</summary>
     public GroupingWatch? Watch { get; init; }

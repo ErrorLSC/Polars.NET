@@ -1,0 +1,170 @@
+using Apache.Arrow;
+using Apache.Arrow.Types;
+using Kaminari.Inazuma.Execution;
+using Kaminari.Samidare.IR;
+using Kaminari.Sazanami.Blocks;
+using Kaminari.Sazanami.Expressions;
+using Microsoft.FSharp.Collections;
+
+namespace Kaminari.Inazuma.Binding;
+
+// Lists, maps and structs looked into: a step each (NestedSteps). The types come from the registers, not from the IR's
+// inference, which knows a list made by a function as its own list type and not as Arrow's.
+internal sealed partial class ExpressionBinder
+{
+    /// <summary>The register of a function of lists or maps, a comparison of two nested values or a null test of one; null for another expression, or operands it does not take.</summary>
+    private int? Nested(ScalarExpr e, string node)
+    {
+        switch (e)
+        {
+            case ScalarExpr.Function { func: { IsMapLen: true } or { IsListLen: true }, args: [var counted] } f:
+            {
+                int lists = Bind(counted, node);
+                if (lists == None) return None;
+                if (!(f.func.IsMapLen ? TypeOf(lists) is MapType : TypeOf(lists) is ListType or LargeListType)) return null;
+                int target = Add(UInt32Type.Default, e, Under(lists));
+                Steps.Add(new ListLengthStep(target, lists));
+                return target;
+            }
+            case ScalarExpr.Function { func: { IsMapKeys: true } or { IsMapValues: true }, args: [var whole] } f:
+            {
+                int maps = Bind(whole, node);
+                if (maps == None) return None;
+                if (TypeOf(maps) is not MapType map) return null;
+                int target = Add(new ListType(f.func.IsMapKeys ? map.KeyField.DataType : map.ValueField.DataType), e, Under(maps));
+                Steps.Add(new MapPartStep(target, maps, f.func.IsMapKeys ? 0 : 1));
+                return target;
+            }
+            case ScalarExpr.Function { func: { IsMapGet: true } or { IsMapContainsKey: true }, args: [var whole, var looked] } f:
+            {
+                int maps = Bind(whole, node), key = Bind(looked, node);
+                if (maps == None || key == None) return None;
+                if (TypeOf(maps) is not MapType map || !SameKind(map.KeyField.DataType, TypeOf(key))) return null;
+                IArrowType type = f.func.IsMapGet ? ValueTypes.ValueType(map.ValueField.DataType) : BooleanType.Default;
+                int target = Add(type, e, Under(maps, key), type is Decimal128Type decimals ? decimals.Precision : 0);
+                Steps.Add(new MapKeyStep(target, maps, key, f.func.IsMapContainsKey));
+                return target;
+            }
+            case ScalarExpr.Function { func.IsListGet: true, args: [var whole, var at] }:
+            {
+                int lists = Bind(whole, node), index = Bind(at, node);
+                if (lists == None || index == None) return None;
+                IArrowType? item = TypeOf(lists) switch
+                {
+                    ListType list => list.ValueDataType,
+                    LargeListType list => list.ValueDataType,
+                    _ => null,
+                };
+                if (item is null || TypeOf(index) is not (Int32Type or Int64Type or NullType)) return null;
+                item = ValueTypes.ValueType(item);
+                int target = Add(item, e, Under(lists, index), item is Decimal128Type decimals ? decimals.Precision : 0);
+                Steps.Add(new ListItemStep(target, lists, index));
+                return target;
+            }
+            // [key; value; ...; guard]: off the guard's rows the map is null, and no key fails.
+            case ScalarExpr.Function { func.IsMapOf: true, args: var args, returnType: LogicalType.Arrow { arrowType: MapType map } } when args.Length % 2 == 1 && args.Length > 1
+                && StorageTypes.TryOf(map.KeyField.DataType) is not null && StorageTypes.TryOf(map.ValueField.DataType) is not null:
+            {
+                ScalarExpr reached = args[args.Length - 1];
+                bool always = reached is ScalarExpr.Literal { value: LiteralValue.Bool { Item: true } };
+                int guard = always ? None : Bind(reached, node);
+                if (!always && guard == None) return None;
+                if (!always && TypeOf(guard) is not (BooleanType or NullType)) return null;
+                int[] parts = [.. args.Take(args.Length - 1).Select(a => Bind(a, node))];
+                if (parts.Contains(None)) return None;
+                for (int p = 0; p < parts.Length; p++)
+                {
+                    if (!SameKind(p % 2 == 0 ? map.KeyField.DataType : map.ValueField.DataType, TypeOf(parts[p]))) return null;
+                }
+                ScalarExpr[] keys = [.. ScalarExprOps.mapKeys(args)];
+                // A key that may be null may fail: on the rows of the branch being bound alone.
+                bool fails = !ScalarExprOps.mapKeysNeverNull(args);
+                ActiveRows active = fails ? Active(node) : ActiveRows.All;
+                int target = Add(map, e, fails ? _guard : guard == None ? Under(parts) : Under([.. parts, guard]));
+                Steps.Add(new MapOfStep(target, parts, guard, Distinct(keys), active, _registers[target].Shown));
+                return target;
+            }
+            case ScalarExpr.Cast { targetType: LogicalType.Arrow { arrowType: MapType to } } cast:
+            {
+                int maps = Bind(cast.expr, node);
+                if (maps == None) return None;
+                if (TypeOf(maps) is not MapType from) return null;
+                if (ValueTypes.Same(from, to)) return maps;
+                if (!Kept(from.KeyField.DataType, to.KeyField.DataType, out ValueProgram? keys) || !Kept(from.ValueField.DataType, to.ValueField.DataType, out ValueProgram? values)) return null;
+                int target = Add(to, e, Under(maps));
+                Steps.Add(new MapCastStep(target, maps, keys, values, Storage(to.KeyField.DataType), Storage(to.ValueField.DataType)));
+                return target;
+            }
+            case ScalarExpr.Binary { op: { IsEq: true } or { IsNotEq: true } } b when LooksNested(b.left) || LooksNested(b.right):
+            {
+                int left = Bind(b.left, node), right = Bind(b.right, node);
+                if (left == None || right == None) return None;
+                if (!StorageTypes.IsNested(_registers[left].Storage) || !ValueTypes.Same(TypeOf(left), TypeOf(right))) return null;
+                int target = Add(BooleanType.Default, e, Under(left, right));
+                Steps.Add(new NestedEqualStep(target, left, right, b.op.IsNotEq));
+                return target;
+            }
+            case ScalarExpr.Unary { op: { IsIsNull: true } or { IsIsNotNull: true } } u when LooksNested(u.expr):
+            {
+                int value = Bind(u.expr, node);
+                if (value == None) return None;
+                if (!StorageTypes.IsNested(_registers[value].Storage)) return null;
+                int target = Add(BooleanType.Default, e, Under(value));
+                Steps.Add(new NestedNullStep(target, value, u.op.IsIsNotNull));
+                return target;
+            }
+            default:
+                return null;
+        }
+
+        static StorageType Storage(IArrowType type) => ValueTypes.IsBytes(type) ? StorageType.Views : StorageTypes.Carried(type) ?? StorageTypes.Of(type);
+
+        // Whether the values of one type are those of another as they lie in blocks: the same type, or strings and binaries of any layout.
+        static bool SameKind(IArrowType type, IArrowType other) =>
+            other is NullType || ValueTypes.Same(type, other)
+            || (type, other) is (StringType or StringViewType, StringType or StringViewType) or (BinaryType or BinaryViewType, BinaryType or BinaryViewType);
+
+        // Whether a cast between the types of a map's keys or values gives each value one of the new type (FilterShapes.castKeepsValues): as it is, or through a program.
+        static bool Kept(IArrowType from, IArrowType to, out ValueProgram? program)
+        {
+            program = null;
+            if (SameKind(to, from) && from is not NullType) return true;
+            if (!FilterShapes.castKeepsValues(from, to) || StorageTypes.TryOf(from) is null || StorageTypes.TryOf(to) is null) return false;
+            var schema = new Schema([new Field("0", from, true)], null);
+            program = FilterLowering.tryValue(schema, ScalarExpr.NewCast(ScalarExpr.NewColumn("0"), LogicalType.NewArrow(to), false)).Item1;
+            return program is not null;
+        }
+
+        // Whether no row has one of the keys twice: literals, each another value of one kind.
+        static bool Distinct(ScalarExpr[] keys)
+        {
+            LiteralValue?[] values = [.. keys.Select(Literal)];
+            if (values.Contains(null)) return false;
+            for (int i = 0; i < values.Length; i++)
+            {
+                if (values[i]!.GetType() != values[0]!.GetType()) return false;
+                for (int j = 0; j < i; j++)
+                {
+                    if (values[i]!.Equals(values[j])) return false;
+                }
+            }
+            return true;
+
+            static LiteralValue? Literal(ScalarExpr key) => key switch
+            {
+                ScalarExpr.Literal { value: var value } => value,
+                ScalarExpr.Cast { isStrict: true, expr: var inner } => Literal(inner),
+                _ => null,
+            };
+        }
+    }
+
+    // Whether an expression over registers gives lists, maps or structs, as far as it shows before it is bound.
+    private bool LooksNested(ScalarExpr e) => e switch
+    {
+        ScalarExpr.Column c => StorageTypes.IsNested(_registers[Number(c.name)].Storage),
+        ScalarExpr.Function { func: { IsMapOf: true } or { IsMapKeys: true } or { IsMapValues: true } } => true,
+        ScalarExpr.Cast { targetType: LogicalType.Arrow { arrowType: MapType or ListType or LargeListType or StructType } } => true,
+        _ => false,
+    };
+}
