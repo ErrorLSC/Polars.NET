@@ -589,7 +589,7 @@ internal sealed partial class PlanBinder
         {
             // Every row has the one key.
             ScalarExpr one = ScalarExpr.NewLiteral(LiteralValue.NewInt32(1));
-            (ofLeft, ofRight) = ([left.Expressions.Bind(one, left.Scope, "Join")], [right.Expressions.Bind(one, right.Scope, "Join")]);
+            (ofLeft, ofRight) = ([left.Expressions.BindKey(one, left.Scope, "Join")], [right.Expressions.BindKey(one, right.Scope, "Join")]);
         }
 
         bool onlyLeft = kind.IsSemi || kind.IsAnti, buildsLeft = BuildsLeft(join);
@@ -743,7 +743,7 @@ internal sealed partial class PlanBinder
         // The keys of a pair as registers of one type.
         (int, int)? Key(ScalarExpr l, ScalarExpr r)
         {
-            int one = left.Expressions.Bind(l, left.Scope, "Join"), other = right.Expressions.Bind(r, right.Scope, "Join");
+            int one = left.Expressions.BindKey(l, left.Scope, "Join"), other = right.Expressions.BindKey(r, right.Scope, "Join");
             if (one == ExpressionBinder.None || other == ExpressionBinder.None) return null;
             IArrowType a = left.Expressions.TypeOf(one), b = right.Expressions.TypeOf(other);
             if (a is NullType || b is NullType || ValueTypes.Same(ResultType(a), ResultType(b))) return (one, other);
@@ -833,7 +833,10 @@ internal sealed partial class PlanBinder
         foreach (string name in subset ?? [.. rows.Scope.Columns.Select(static c => c.Name)])
         {
             int register = rows.Scope.Find(name);
-            if (register != ExpressionBinder.None) keys.Add(new(register, rows.Expressions.TypeOf(register), rows.Expressions.StorageOf(register)));
+            if (register != ExpressionBinder.None)
+            {
+                if (rows.Expressions.CanBeKey(register, "Distinct")) keys.Add(new(register, rows.Expressions.TypeOf(register), rows.Expressions.StorageOf(register)));
+            }
             else if (rows.Scope.WhyNot(name) is { } why) _unsupported.Add($"Distinct: {why}");
         }
         // The first of equal rows is the input's first also where the order they come out in is free; it is any of them when
@@ -855,7 +858,7 @@ internal sealed partial class PlanBinder
         keys = [.. keys.Zip(keyValues, static (k, value) => (k.Name, value))];
         results = [.. results.Zip(values, static (r, value) => (r.Name, value))];
         ExpressionBinder before = input.Expressions;
-        int[] keyRegisters = [.. keys.Select(k => before.Bind(k.Value, input.Scope, node))];
+        int[] keyRegisters = [.. keys.Select(k => before.BindKey(k.Value, input.Scope, node))];
         List<Aggregate> aggregates = [];
         ScalarExpr?[] over = [.. results.Select(r => OverAggregates(r.Value, input, aggregates, node))];
         ScalarExpr? kept = having is null ? null : OverAggregates(having, input, aggregates, node);
@@ -1008,7 +1011,7 @@ internal sealed partial class PlanBinder
         foreach (var (order, value) in orderings.Zip(values))
         {
             int key = BindOrNone(rows, value, "Sort");
-            if (key != ExpressionBinder.None) keys.Add((ColumnOf(rows, key), new(order.Descending, !order.NullsLast)));
+            if (key != ExpressionBinder.None && rows.Expressions.CanBeKey(key, "Sort")) keys.Add((ColumnOf(rows, key), new(order.Descending, !order.NullsLast)));
         }
         input = Without(rows, input.Scope.Columns.Count);
         return Moved(input, Follow(input.Draft, new SortSink([.. Carried(input).Select(r => ColumnOf(input, r))], [.. keys])));
@@ -1070,7 +1073,7 @@ internal sealed partial class PlanBinder
     }
 
     private static (string, int, string?) Column(LogicalField field, string node, Func<string, IArrowType, int> register) =>
-        field.DataType is LogicalType.Arrow { arrowType: var type } && StorageTypes.TryOf(type) is not null
+        field.DataType is LogicalType.Arrow { arrowType: var type } && StorageTypes.Carried(type) is not null
             ? (field.Name, register(field.Name, ValueTypes.ValueType(type)), null)
             : (field.Name, ExpressionBinder.None, $"{node} column '{field.Name}' of type {field.DataType.Display}");
 

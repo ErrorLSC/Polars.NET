@@ -82,7 +82,7 @@ internal sealed class SortSink(KeptColumn[] columns, (KeptColumn Column, SortKey
             int length = pieces.Sum(static p => p.Length), rows = (int)Math.Min(length, most);
             int[] at = [.. columns.Select((column, c) => read?.Contains(c) == false ? -1 : At(column))];
             order = new(Math.Max(1, rows));
-            bool mayPay = InterleavedRows.MayPay([.. at.Where(static c => c >= 0).Distinct().Select(c => ValueTypes.IsBytes(_inputs[c].Type) && _inputs[c].Type is not FixedSizeBinaryType ? StorageType.Views : StorageTypes.Of(_inputs[c].Type))], length, rows);
+            bool mayPay = InterleavedRows.MayPay([.. at.Where(static c => c >= 0).Distinct().Select(c => ValueTypes.IsBytes(_inputs[c].Type) && _inputs[c].Type is not FixedSizeBinaryType ? StorageType.Views : StorageTypes.Carried(_inputs[c].Type) ?? StorageTypes.Of(_inputs[c].Type))], length, rows);
             bool asTheyCame;
             if (mayPay && pieces.Count > 1)
             {

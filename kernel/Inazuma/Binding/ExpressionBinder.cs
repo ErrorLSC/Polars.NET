@@ -32,7 +32,7 @@ internal sealed partial class ExpressionBinder(List<string> unsupported)
     private sealed record Register(IArrowType Type, ScalarExpr Shown, Guard? Under, int Digits)
     {
         /// <summary>How its blocks store the values: strings and binaries always as views.</summary>
-        public StorageType Storage => ValueTypes.IsBytes(Type) ? StorageType.Views : StorageTypes.Of(Type);
+        public StorageType Storage => ValueTypes.IsBytes(Type) ? StorageType.Views : StorageTypes.Carried(Type) ?? StorageTypes.Of(Type);
     }
 
     private readonly List<Register> _registers = [];
@@ -57,6 +57,25 @@ internal sealed partial class ExpressionBinder(List<string> unsupported)
 
     /// <summary>The register of <paramref name="expression"/>, whose columns are those of <paramref name="scope"/>; <see cref="None"/> when it is not supported.</summary>
     public int Bind(ScalarExpr expression, Scope scope, string node) => InRegisters(expression, scope, node) is { } e ? Bind(e, node) : None;
+
+    /// <summary>As <see cref="Bind(ScalarExpr, Scope, string)"/>, for a key (of a sort, a grouping, a join, a window): one of lists, maps or structs is noted and not supported.</summary>
+    public int BindKey(ScalarExpr expression, Scope scope, string node) => Bind(expression, scope, node) is var register and not None && CanBeKey(register, node) ? register : None;
+
+    /// <summary>Whether rows are ordered, grouped or matched by a register's values: by lists, maps and structs not yet, which is noted.</summary>
+    public bool CanBeKey(int register, string node)
+    {
+        if (!StorageTypes.IsNested(_registers[register].Storage)) return true;
+        Note($"{node}: a key of {LogicalType.NewArrow(TypeOf(register)).Display} values: {ExactExpressions.Text(Shown(Name(register)))}");
+        return false;
+    }
+
+    // Lists, maps and structs are carried, not chosen among: a conditional or a coalesced value of them is noted.
+    private bool Chosen(IArrowType type, ScalarExpr e, string node)
+    {
+        if (StorageTypes.Carried(type) is not { } storage || !StorageTypes.IsNested(storage)) return true;
+        Note($"{node}: {ExactExpressions.Text(Shown(e))} (of {LogicalType.NewArrow(type).Display} values)");
+        return false;
+    }
 
     /// <summary>A predicate whose true rows are asked for; null when it is not supported.</summary>
     public PredicateProgram? BindPredicate(ScalarExpr expression, Scope scope, string node) => InRegisters(expression, scope, node) is { } e ? Predicate(e, node) : null;
@@ -293,7 +312,7 @@ internal sealed partial class ExpressionBinder(List<string> unsupported)
         if (ifTrue == None || ifFalse == None) return None;
         // A null written as the first branch has the type of the other (SchemaInference), whatever its own.
         IArrowType? common = e.ifTrue is ScalarExpr.Literal { value: LiteralValue.Null } && TypeOf(ifFalse) is not NullType ? TypeOf(ifFalse) : Common(TypeOf(ifTrue), TypeOf(ifFalse));
-        if (common is not { } type) return None;
+        if (common is not { } type || !Chosen(type, e, node)) return None;
         ifTrue = InBranch(e.test, true, () => Aligned(ifTrue, type, node));
         ifFalse = InBranch(e.test, false, () => Aligned(ifFalse, type, node));
         // What a branch computed for its own rows alone is not read on the others.
@@ -309,7 +328,7 @@ internal sealed partial class ExpressionBinder(List<string> unsupported)
         if (values.Length == 0 || values.Contains(None)) return None;
         IArrowType? type = TypeOf(values[0]);
         foreach (int v in values.AsSpan(1)) type = type is null ? null : Common(type, TypeOf(v));
-        if (type is null) return None;
+        if (type is null || !Chosen(type, e, node)) return None;
         values = [.. values.Select(v => Aligned(v, type, node))];
         int target = Add(type, e, Under(values), values.Max(v => _registers[v].Digits));
         Steps.Add(new CoalesceStep(target, values, _registers[target].Storage));

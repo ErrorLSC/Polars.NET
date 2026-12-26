@@ -454,11 +454,11 @@ public sealed partial class PlanTests
     [Fact]
     public void AColumnOfATypeNotHeld_IsRefusedOnlyWhereItIsRead()
     {
-        Schema schema = new([new Field("a", Int32Type.Default, true), new Field("list", new ListType(Int32Type.Default), true)], null);
+        Schema schema = new([new Field("a", Int32Type.Default, true), new Field("list", new LargeListType(Int32Type.Default), true)], null);
         MemoryBatchSource source = new("nested", schema, []);
         Assert.Empty(Tables.Run(Project(Scan(source.Schema), ("a", Col("a"))), source));
         string whole = Assert.Throws<UnsupportedPlanException>(() => CompiledQuery.Create(Scan(source.Schema), [SourceBinding.NewTable(source)])).Message;
-        Assert.Contains("column 'list' of type List<Int32>", whole);
+        Assert.Contains("column 'list' of type ", whole);
         LogicalPlan read = Project(Scan(source.Schema), ("n", ScalarExpr.NewUnary(UnaryOp.IsNull, Col("list"))));
         // A column the source does not have.
         LogicalPlan missing = Scan(LogicalSchema.OfFields([Tuple.Create("b", LogicalTypes.Int32)]));

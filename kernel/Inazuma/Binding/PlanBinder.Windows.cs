@@ -130,8 +130,8 @@ internal sealed partial class PlanBinder
         {
             ExpressionBinder binder = rows.Expressions;
             ScalarExpr shown = Shown();
-            int[] partitionBy = [.. around.PartitionBy.Where(static p => p is not ScalarExpr.Literal).Select(p => binder.Bind(p, rows.Scope, node)).Distinct()];
-            var orderBy = around.OrderBy.Where(static o => o.Expr is not ScalarExpr.Literal).Select(o => (Register: binder.Bind(o.Expr, rows.Scope, node), Order: new SortKey(o.Descending, !o.NullsLast))).ToArray();
+            int[] partitionBy = [.. around.PartitionBy.Where(static p => p is not ScalarExpr.Literal).Select(p => binder.BindKey(p, rows.Scope, node)).Distinct()];
+            var orderBy = around.OrderBy.Where(static o => o.Expr is not ScalarExpr.Literal).Select(o => (Register: binder.BindKey(o.Expr, rows.Scope, node), Order: new SortKey(o.Descending, !o.NullsLast))).ToArray();
             if (partitionBy.Contains(ExpressionBinder.None) || orderBy.Any(static o => o.Register == ExpressionBinder.None)
                 || binder.Window(e, around.OrderBy, [.. orderBy.Select(static o => o.Register)], around.Frame, shown, rows.Scope, node) is not { } function)
             {

@@ -182,6 +182,15 @@ internal sealed unsafe class JoinRows : IRowBlocks
     /// <summary>The same block with its long strings held by no one: who takes them copies them. Its table of buffers lies in <paramref name="lasting"/>.</summary>
     public static ColumnBlock Unheld(ColumnBlock block, BlockScratch lasting)
     {
+        if (StorageTypes.IsNested(block.Storage))
+        {
+            // The strings inside lists and structs too.
+            int children = block.Storage == StorageType.Struct ? block.Width : 1;
+            ColumnBlock* unheld = lasting.RentPointer<ColumnBlock>(children);
+            for (int c = 0; c < children; c++) unheld[c] = Unheld(block.Entries[c], lasting);
+            block.Entries = unheld;
+            return block;
+        }
         if (block.BufferCount == 0) return block;
         var buffers = new Span<BytesBuffer>(lasting.RentPointer<BytesBuffer>(block.BufferCount), block.BufferCount);
         for (int b = 0; b < buffers.Length; b++) buffers[b] = new(block.Buffers[b].Pointer, block.Buffers[b].Length);

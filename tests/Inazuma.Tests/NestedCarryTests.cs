@@ -1,0 +1,328 @@
+using Apache.Arrow;
+using Apache.Arrow.Types;
+using Kaminari.Inazuma;
+using Kaminari.Samidare;
+using Kaminari.Samidare.IR;
+using Kaminari.Samidare.Sql;
+using Polars.CSharp.Linq.Tests.Sql;
+using Kaminari.Sazanami.Arrow.Compute;
+using Microsoft.FSharp.Collections;
+using Microsoft.FSharp.Core;
+using Polars.TestSupport;
+
+using static Inazuma.Tests.PlanTests;
+using static Inazuma.Tests.WindowTests;
+
+namespace Inazuma.Tests;
+
+/// <summary>
+/// Columns of lists, maps and structs carried by the engine: whatever a plan does with the rows (keeps some, sorts them,
+/// joins them, unites them, numbers them), each row comes out with the nested values it went in with. As keys and under
+/// functions they are refused by name.
+/// </summary>
+public sealed class NestedCarryTests
+{
+    /// <summary>A table of rows numbered by <c>id</c>, with a key <c>k</c> (null at times), a number <c>sel</c> below 100 and a column of each nested type.</summary>
+    private sealed class Table : IDisposable
+    {
+        public readonly List<RecordBatch> Batches = [];
+        public readonly List<(long Id, int? K, int Sel)> Rows = [];
+        public readonly Dictionary<long, string[]> Nested = [];
+        public readonly MemoryBatchSource Source;
+        public readonly string[] Names = [.. NestedArrays.Types.Select(static (_, i) => $"n{i}")];
+
+        /// <param name="sorted">The rows come in the order of <c>k</c> (never null then), and the table says so.</param>
+        public Table(Random random, int rows, long firstId, bool sorted = false)
+        {
+            Schema schema = new([new Field("id", Int64Type.Default, true), new Field("k", Int32Type.Default, true), new Field("sel", Int32Type.Default, true),
+                .. NestedArrays.Types.Select(static (t, i) => new Field($"n{i}", t, true))], null);
+            for (int start = 0; start < rows || Batches.Count == 0;)
+            {
+                int count = Math.Min(rows - start, random.Next(1, 700)), before = random.Next(3) == 0 ? random.Next(1, 70) : 0, length = before + count;
+                var id = new Int64Array.Builder();
+                var k = new Int32Array.Builder();
+                var sel = new Int32Array.Builder();
+                for (int i = 0; i < length; i++)
+                {
+                    id.Append(i < before ? -1 : firstId + start + i - before);
+                    _ = sorted ? k.Append(i < before ? -1 : (int)((long)(start + i - before) * 8 / rows)) : random.Next(8) == 0 ? k.AppendNull() : k.Append(random.Next(8));
+                    sel.Append(random.Next(100));
+                }
+                IArrowArray[] columns = [id.Build(), k.Build(), sel.Build(), .. NestedArrays.Types.Select(t => NestedArrays.Make(random, t, length))];
+                using RecordBatch whole = new(schema, columns, length);
+                RecordBatch batch = ArrowBatches.SliceShared(schema, columns, before, count);
+                Batches.Add(batch);
+                for (int i = 0; i < count; i++)
+                {
+                    long row = ((Int64Array)batch.Column(0)).GetValue(i)!.Value;
+                    Rows.Add((row, ((Int32Array)batch.Column(1)).GetValue(i), ((Int32Array)batch.Column(2)).GetValue(i)!.Value));
+                    Nested.Add(row, [.. Names.Select((_, c) => NestedArrays.Render(batch.Column(3 + c), i))]);
+                }
+                start += count;
+            }
+            Source = sorted ? new("rows", schema, Batches, [("k", new Kaminari.Sazanami.Ordering.SortKey())], DeclaredOrder.Check) : new("rows", schema, Batches);
+        }
+
+        public LogicalPlan Scan(int slot = 0) => LogicalPlan.NewScan(LogicalPlanSource.NewSlot(slot), Source.Schema);
+
+        public void Dispose()
+        {
+            foreach (RecordBatch batch in Batches) batch.Dispose();
+        }
+    }
+
+    private static readonly EngineOptions[] Ways =
+    [
+        new(Threads: 1),
+        new(Threads: 4, BlockRows: 64, MorselRows: 256, BatchRows: 300, PassRows: 64),
+        new(Threads: 3, BlockRows: 2048, MorselRows: 2048, BatchRows: 1000, CompactBelow: 0),
+        new(Threads: 2, BlockRows: 128, MorselRows: 512, CompactBelow: 1),
+    ];
+
+    /// <summary>
+    /// Runs the plan every way; each row of the result must be one of <paramref name="expected"/> (the values of its id columns,
+    /// null for no row), in that order when <paramref name="ordered"/>, and hold beside each id the nested values of that row
+    /// (nulls beside no row). The columns are the ids (<paramref name="ids"/>) and, for each, those of <paramref name="tables"/> in turn.
+    /// </summary>
+    private static void Check(LogicalPlan plan, Table[] tables, string[] ids, List<long?[]> expected, bool ordered, Table[]? sources = null, EngineOptions[]? ways = null)
+    {
+        foreach (EngineOptions way in ways ?? Ways)
+        {
+            CompiledQuery query = CompiledQuery.Create(plan, [.. (sources ?? tables).Select(static t => SourceBinding.NewTable(t.Source))], way);
+            List<long?[]> got = [];
+            using (IBatchStream stream = query.Execute())
+            {
+                while (stream.ReadNextRecordBatch() is { } batch)
+                {
+                    using (batch)
+                    {
+                        for (int i = 0; i < batch.Length; i++)
+                        {
+                            long?[] row = new long?[ids.Length];
+                            for (int t = 0; t < ids.Length; t++)
+                            {
+                                row[t] = ((Int64Array)batch.Column(batch.Schema.GetFieldIndex(ids[t]))).GetValue(i);
+                                string suffix = ids[t]["id".Length..];
+                                for (int c = 0; c < tables[t].Names.Length; c++)
+                                {
+                                    IArrowArray column = batch.Column(batch.Schema.GetFieldIndex(tables[t].Names[c] + suffix));
+                                    Assert.True(NestedArrays.Types[c].TypeId == column.Data.DataType.TypeId, $"{tables[t].Names[c]} came as {column.Data.DataType.Name}");
+                                    string wanted = row[t] is { } id ? tables[t].Nested[id][c] : "null", has = NestedArrays.Render(column, i);
+                                    Assert.True(wanted == has, $"{way}: row {ids[t]} = {row[t]}, column {tables[t].Names[c]}{suffix}: {has}, not {wanted}");
+                                }
+                            }
+                            got.Add(row);
+                        }
+                    }
+                }
+            }
+            static string Text(long?[] row) => string.Join(",", row.Select(static v => v?.ToString() ?? "-"));
+            List<string> wantedRows = [.. expected.Select(Text)], gotRows = [.. got.Select(Text)];
+            if (!ordered)
+            {
+                wantedRows.Sort(StringComparer.Ordinal);
+                gotRows.Sort(StringComparer.Ordinal);
+            }
+            Assert.Equal(wantedRows, gotRows);
+        }
+    }
+
+    private static List<long?[]> Ids(IEnumerable<long> ids) => [.. ids.Select(static id => (long?[])[id])];
+
+    private static ScalarExpr Below(int sel) => Bin(BinaryOp.Lt, Col("sel"), Int(sel));
+
+    [Fact]
+    public void RowsKept_ComeWithTheirNestedValues()
+    {
+        var random = new Random(20261226);
+        using Table table = new(random, 5000, 0);
+        Check(table.Scan(), [table], ["id"], Ids(table.Rows.Select(static r => r.Id)), ordered: true);
+        foreach (int sel in (int[])[0, 3, 50, 97, 100])
+        {
+            List<long?[]> kept = Ids(table.Rows.Where(r => r.Sel < sel).Select(static r => r.Id));
+            // Straight into the result, behind a step that computes a value, and behind a second filter.
+            Check(LogicalPlan.NewFilter(table.Scan(), Below(sel)), [table], ["id"], kept, ordered: true);
+            Check(WithColumns(LogicalPlan.NewFilter(table.Scan(), Below(sel)), ("x", Bin(BinaryOp.Add, Col("sel"), Col("sel")))), [table], ["id"], kept, ordered: true);
+            Check(LogicalPlan.NewFilter(LogicalPlan.NewFilter(table.Scan(), Below(sel)), Bin(BinaryOp.GtEq, Col("sel"), Int(2))), [table], ["id"],
+                Ids(table.Rows.Where(r => r.Sel < sel && r.Sel >= 2).Select(static r => r.Id)), ordered: true);
+        }
+        Check(LogicalPlan.NewLimit(table.Scan(), 700, 1234), [table], ["id"], Ids(table.Rows.Skip(700).Take(1234).Select(static r => r.Id)), ordered: true);
+        // Some of the columns, in another order, one of them twice.
+        LogicalPlan some = Project(table.Scan(), ("n3", Col("n3")), ("id", Col("id")), ("n0", Col("n0")), ("again", Col("n0")));
+        using IBatchStream stream = CompiledQuery.Create(some, [SourceBinding.NewTable(table.Source)], Ways[1]).Execute();
+        while (stream.ReadNextRecordBatch() is { } batch)
+        {
+            using (batch)
+            {
+                for (int i = 0; i < batch.Length; i++)
+                {
+                    string[] row = table.Nested[((Int64Array)batch.Column(1)).GetValue(i)!.Value];
+                    Assert.Equal((string[])[row[3], row[0], row[0]], (string[])[NestedArrays.Render(batch.Column(0), i), NestedArrays.Render(batch.Column(2), i), NestedArrays.Render(batch.Column(3), i)]);
+                }
+            }
+        }
+    }
+
+    [Fact]
+    public void RowsSorted_ComeWithTheirNestedValues()
+    {
+        var random = new Random(3);
+        using Table table = new(random, 4000, 0);
+        LogicalPlan Sorted(LogicalPlan input, params (string Key, bool Descending)[] keys) =>
+            LogicalPlan.NewSort(input, ListModule.OfSeq(keys.Select(static k => new SortOrder(Col(k.Key), k.Descending, false))));
+        Check(Sorted(table.Scan(), ("id", true)), [table], ["id"], Ids(table.Rows.Select(static r => r.Id).OrderDescending()), ordered: true);
+        Check(Sorted(LogicalPlan.NewFilter(table.Scan(), Below(40)), ("sel", false), ("id", true)), [table], ["id"],
+            Ids(table.Rows.Where(static r => r.Sel < 40).OrderBy(static r => r.Sel).ThenByDescending(static r => r.Id).Select(static r => r.Id)), ordered: true);
+        // The first rows of an order alone.
+        Check(LogicalPlan.NewLimit(Sorted(table.Scan(), ("sel", true), ("id", false)), 0, 77), [table], ["id"],
+            Ids(table.Rows.OrderByDescending(static r => r.Sel).ThenBy(static r => r.Id).Take(77).Select(static r => r.Id)), ordered: true);
+        Check(LogicalPlan.NewLimit(Sorted(table.Scan(), ("sel", true), ("id", false)), 10, 3000), [table], ["id"],
+            Ids(table.Rows.OrderByDescending(static r => r.Sel).ThenBy(static r => r.Id).Skip(10).Take(3000).Select(static r => r.Id)), ordered: true);
+    }
+
+    [Fact]
+    public void RowsJoined_ComeWithTheNestedValuesOfBothSides()
+    {
+        var random = new Random(5);
+        using Table left = new(random, 1500, 0), right = new(random, 40, 100_000), none = new(random, 0, 200_000);
+        LogicalPlan Joined(Table other, JoinKind kind) => LogicalPlan.NewJoin(left.Scan(0), other.Scan(1), ListModule.OfArray([Col("k")]), ListModule.OfArray([Col("k")]), kind,
+            FSharpOption<string>.Some("_r"), JoinKeyCoalescing.KeepBoth, false, true);
+        foreach (Table other in (Table[])[right, none])
+        {
+            List<long?[]> inner = [.. left.Rows.SelectMany(l => other.Rows.Where(r => l.K is not null && r.K == l.K).Select(r => (long?[])[l.Id, r.Id]))];
+            List<long?[]> outer = [.. left.Rows.SelectMany(l => other.Rows.Where(r => l.K is not null && r.K == l.K).Select(r => (long?[])[l.Id, r.Id]).DefaultIfEmpty([l.Id, null]))];
+            Check(Joined(other, JoinKind.Inner), [left, other], ["id", "id_r"], inner, ordered: false);
+            Check(Joined(other, JoinKind.Left), [left, other], ["id", "id_r"], outer, ordered: false);
+            Check(Joined(other, JoinKind.Semi), [left], ["id"], Ids(left.Rows.Where(l => other.Rows.Any(r => l.K is not null && r.K == l.K)).Select(static l => l.Id)), ordered: false, [left, other]);
+            Check(Joined(other, JoinKind.Anti), [left], ["id"], Ids(left.Rows.Where(l => !other.Rows.Any(r => l.K is not null && r.K == l.K)).Select(static l => l.Id)), ordered: false, [left, other]);
+        }
+        // The other way round: many rows of the side that is built.
+        LogicalPlan swapped = LogicalPlan.NewJoin(right.Scan(0), left.Scan(1), ListModule.OfArray([Col("k")]), ListModule.OfArray([Col("k")]), JoinKind.Left,
+            FSharpOption<string>.Some("_r"), JoinKeyCoalescing.KeepBoth, false, true);
+        Check(swapped, [right, left], ["id", "id_r"],
+            [.. right.Rows.SelectMany(r => left.Rows.Where(l => r.K is not null && l.K == r.K).Select(l => (long?[])[r.Id, l.Id]).DefaultIfEmpty([r.Id, null]))], ordered: false);
+    }
+
+    /// <summary>Joined by merging two sides that come in the order of their key: the rows of a key as left rows times right rows.</summary>
+    [Fact]
+    public void RowsMerged_ComeWithTheNestedValuesOfBothSides()
+    {
+        var random = new Random(11);
+        using Table left = new(random, 900, 0, sorted: true), right = new(random, 60, 100_000, sorted: true);
+        EngineOptions[] merging = [.. Ways.Select(static w => w with { Merge = true })];
+        foreach (JoinKind kind in (JoinKind[])[JoinKind.Inner, JoinKind.Left])
+        {
+            LogicalPlan plan = LogicalPlan.NewJoin(left.Scan(0), right.Scan(1), ListModule.OfArray([Col("k")]), ListModule.OfArray([Col("k")]), kind,
+                FSharpOption<string>.Some("_r"), JoinKeyCoalescing.KeepBoth, false, true);
+            Assert.True(CompiledQuery.Create(plan, [SourceBinding.NewTable(left.Source), SourceBinding.NewTable(right.Source)], merging[0]).Merged > 0);
+            Check(plan, [left, right], ["id", "id_r"], [.. left.Rows.SelectMany(l => right.Rows.Where(r => r.K == l.K).Select(r => (long?[])[l.Id, r.Id]))], ordered: false, ways: merging);
+        }
+    }
+
+    [Fact]
+    public void RowsUnitedAndNumbered_ComeWithTheirNestedValues()
+    {
+        var random = new Random(9);
+        using Table table = new(random, 3000, 0);
+        Check(LogicalPlan.NewUnion(table.Scan(), LogicalPlan.NewFilter(table.Scan(), Below(30)), true), [table], ["id"],
+            Ids(table.Rows.Select(static r => r.Id).Concat(table.Rows.Where(static r => r.Sel < 30).Select(static r => r.Id))), ordered: false);
+        // A window beside them: the rows pass a sink that gathers partitions.
+        ScalarExpr sum = Over(ScalarExpr.NewAggregation(AggKind.Sum, FSharpOption<ScalarExpr>.Some(Col("sel")), false), [Col("k")]);
+        Check(WithColumns(table.Scan(), ("s", sum)), [table], ["id"], Ids(table.Rows.Select(static r => r.Id)), ordered: false);
+        Check(LogicalPlan.NewWithRowIndex(LogicalPlan.NewFilter(table.Scan(), Below(60)), "#", FSharpOption<uint>.None), [table], ["id"],
+            Ids(table.Rows.Where(static r => r.Sel < 60).Select(static r => r.Id)), ordered: true);
+    }
+
+    /// <summary>A value of a column as JSON, as DuckDB's <c>to_json</c> writes it (whole numbers, strings, booleans, lists, maps of strings, structs).</summary>
+    private static string Json(IArrowArray array, int i)
+    {
+        if (array.IsNull(i)) return "null";
+        return array switch
+        {
+            MapArray m => "{" + string.Join(",", Enumerable.Range(m.ValueOffsets[i], m.GetValueLength(i)).Select(j => $"{Json(m.Keys, j)}:{Json(m.Values, j)}")) + "}",
+            ListArray l => "[" + string.Join(",", Enumerable.Range(l.ValueOffsets[i], l.GetValueLength(i)).Select(j => Json(l.Values, j))) + "]",
+            StructArray s => "{" + string.Join(",", ((StructType)s.Data.DataType).Fields.Select((f, at) => $"\"{f.Name}\":{Json(s.Fields[at], i)}")) + "}",
+            StringArray t => $"\"{t.GetString(i)}\"",
+            StringViewArray t => $"\"{t.GetString(i)}\"",
+            Int32Array x => x.GetValue(i)!.Value.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            Int64Array x => x.GetValue(i)!.Value.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            BooleanArray b => b.GetValue(i)!.Value ? "true" : "false",
+            _ => throw new NotSupportedException(array.Data.DataType.Name),
+        };
+    }
+
+    /// <summary>Maps, lists and structs of a Parquet file DuckDB wrote, read and carried by the engine through SQL: the rows DuckDB gives.</summary>
+    [Fact]
+    public void NestedColumnsOfAFile_ComeAsDuckDBGivesThem()
+    {
+        string directory = Directory.CreateTempSubdirectory("inazuma-nested").FullName;
+        try
+        {
+            using (var connection = new DuckDB.NET.Data.DuckDBConnection("Data Source=:memory:"))
+            {
+                connection.Open();
+                using var command = connection.CreateCommand();
+                command.CommandText = $$"""
+                    COPY (SELECT i AS id,
+                        CASE i % 4 WHEN 0 THEN NULL WHEN 1 THEN MAP {}::MAP(VARCHAR, INTEGER) WHEN 2 THEN MAP {'a': i::INTEGER, 'b': NULL} ELSE MAP {'k' || i: (i * 2)::INTEGER} END AS m,
+                        CASE i % 5 WHEN 0 THEN NULL WHEN 1 THEN []::BIGINT[] ELSE [i, NULL, i + 1] END AS l,
+                        CASE WHEN i % 11 = 0 THEN NULL ELSE {'a': i::INTEGER, 'b': CASE WHEN i % 3 = 0 THEN NULL ELSE 'v' || i END, 'c': [i, i + 1], 'd': i % 2 = 0} END AS s,
+                        [{'x': i, 'y': 'a text of more than twelve bytes ' || i}, {'x': NULL, 'y': NULL}] AS ls
+                        FROM range(3000) t(i)) TO '{{directory}}/w.parquet' (FORMAT parquet, ROW_GROUP_SIZE 700);
+                    """;
+                command.ExecuteNonQuery();
+            }
+            SqlCatalog catalog = new();
+            catalog.Register("w", Kaminari.Inazuma.Files.ParquetBatchSource.Open(Path.Combine(directory, "w.parquet")));
+            foreach (string rest in (string[])["FROM w", "FROM w WHERE id % 3 <> 1 ORDER BY id DESC", "FROM w WHERE id < 40 OR id > 2900", "FROM w ORDER BY id % 7, id LIMIT 500"])
+            {
+                List<object?[]> expected = SqlOracle.DuckDbRows(directory, $"SELECT id, to_json(m)::VARCHAR, to_json(l)::VARCHAR, to_json(s)::VARCHAR, to_json(ls)::VARCHAR {rest}");
+                var (plan, sources, inOrder) = SqlFrontend.Plan(catalog, new MemoryBatchSourceTests.Backend(), $"SELECT id, m, l, s, ls {rest}");
+                foreach (EngineOptions way in Ways)
+                {
+                    List<string> actual = [];
+                    using IBatchStream stream = CompiledQuery.Create(plan, sources, way, inOrder).Execute();
+                    while (stream.ReadNextRecordBatch() is { } batch)
+                    {
+                        using (batch)
+                        {
+                            for (int i = 0; i < batch.Length; i++) actual.Add(string.Join(" | ", Enumerable.Range(0, batch.ColumnCount).Select(c => Json(batch.Column(c), i))));
+                        }
+                    }
+                    Assert.Equal([.. expected.Select(static row => string.Join(" | ", row.Select(static v => v?.ToString() ?? "null")))], actual);
+                }
+            }
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    /// <summary>What the engine does not do with nested values yet is refused when the query is made, by name: never a fault while it runs.</summary>
+    [Fact]
+    public void NestedValuesAsKeysOrUnderFunctions_AreRefusedByName()
+    {
+        using Table table = new(new Random(1), 10, 0);
+        ScalarExpr n = Col("n0"), first = ScalarExpr.NewAggregation(AggKind.First, FSharpOption<ScalarExpr>.Some(n), false);
+        (string Part, LogicalPlan Plan)[] refused =
+        [
+            ("Sort: a key of", LogicalPlan.NewSort(table.Scan(), ListModule.OfArray([new SortOrder(n, false, false)]))),
+            ("GroupBy: a key of", LogicalPlan.NewGroupBy(table.Scan(), ListModule.OfArray([n]), ListModule.OfArray([Tuple.Create("c", ScalarExpr.NewAggregation(AggKind.Len, FSharpOption<ScalarExpr>.None, false))]), FSharpOption<ScalarExpr>.None, false)),
+            ("Distinct: a key of", LogicalPlan.NewDistinct(table.Scan(), FSharpOption<FSharpList<string>>.None, DistinctKeep.First, true)),
+            ("Join: a key of", LogicalPlan.NewJoin(table.Scan(0), table.Scan(0), ListModule.OfArray([n]), ListModule.OfArray([n]), JoinKind.Inner, FSharpOption<string>.Some("_r"), JoinKeyCoalescing.KeepBoth, false, true)),
+            ("a key of", WithColumns(table.Scan(), ("s", Over(ScalarExpr.NewAggregation(AggKind.Sum, FSharpOption<ScalarExpr>.Some(Col("sel")), false), [n])))),
+            ("GroupBy: ", LogicalPlan.NewGroupBy(table.Scan(), ListModule.OfArray([Col("k")]), ListModule.OfArray([Tuple.Create("f", first)]), FSharpOption<ScalarExpr>.None, false)),
+            ("Project: ", Project(table.Scan(), ("c", ScalarExpr.NewConditional(Below(5), n, n)))),
+            ("Project: ", Project(table.Scan(), ("c", ScalarExpr.NewCoalesce(ListModule.OfArray([n, Col("n0")]))))),
+            ("Filter: ", LogicalPlan.NewFilter(table.Scan(), Bin(BinaryOp.Eq, n, n))),
+            ("Project: ", Project(table.Scan(), ("c", Fn(ScalarFunction.ListLen, n)))),
+            ("Filter: ", LogicalPlan.NewFilter(table.Scan(), ScalarExpr.NewUnary(UnaryOp.IsNull, n))),
+        ];
+        foreach (var (part, plan) in refused)
+        {
+            var e = Assert.Throws<UnsupportedPlanException>(() => CompiledQuery.Create(plan, [SourceBinding.NewTable(table.Source)]));
+            Assert.Contains(e.Parts, p => p.Contains(part));
+        }
+    }
+}
