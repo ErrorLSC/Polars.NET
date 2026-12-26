@@ -169,8 +169,8 @@ public sealed partial class PlanTests
             }
             default:
             {
-                (string Name, LogicalType Type)[] ordered = [.. model.Columns.Where(static c => !c.Type.Equals(LogicalTypes.Boolean))];
-                LogicalType type = ordered.Length == 0 ? LogicalTypes.Int32 : ordered[random.Next(ordered.Length)].Type;
+                // Booleans too: false is below true.
+                LogicalType type = model.Columns[random.Next(model.Columns.Count)].Type;
                 ScalarExpr value = expressions.Of(type, model.Columns, depth);
                 if (IrOps.InferType(schema, value) is LogicalType.Arrow { arrowType: NullType }) value = ScalarExpr.NewCast(value, type, false);
                 var values = Values(OneZero(value, type));
@@ -526,10 +526,9 @@ public sealed partial class PlanTests
         string[] Parts(LogicalPlan plan) => [.. Assert.Throws<UnsupportedPlanException>(() => CompiledQuery.Create(plan, [SourceBinding.NewTable(NoRows)])).Parts];
         Assert.Equal(["Project: column 'I' beside aggregates: (Sum(col(\"I\")) + col(\"I\"))"], Parts(Project(Scan(), ("x", Bin(BinaryOp.Add, Agg(AggKind.Sum, Col("I")), Col("I"))))));
         string[] parts = Parts(GroupBy(Scan(), [("k", Col("I"))], [("middle", Agg(AggKind.Median, Col("L"))), ("truth", Agg(AggKind.Min, Col("B"))), ("distinct", Agg(AggKind.Sum, Col("L"), true)), ("fine", Agg(AggKind.Sum, Col("L")))]));
-        Assert.Equal(3, parts.Length);
+        Assert.Equal(2, parts.Length);
         Assert.StartsWith("GroupBy: Median(col(\"L\"))", parts[0]);
-        Assert.StartsWith("GroupBy: Min(col(\"B\"))", parts[1]);
-        Assert.StartsWith("GroupBy: ", parts[2]);
+        Assert.StartsWith("GroupBy: ", parts[1]);
         // What is above a grouping is looked at too.
         Assert.Contains(Parts(Project(GroupBy(Scan(), [("k", Col("T"))], [("m", Agg(AggKind.Median, Col("D")))]), ("u", ScalarExpr.NewFunction(ScalarFunction.ToTitlecase, ListModule.OfArray([Col("k")]), LogicalTypes.String)))), static p => p.Contains("to_titlecase"));
     }

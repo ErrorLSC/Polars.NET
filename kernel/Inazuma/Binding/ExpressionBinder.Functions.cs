@@ -18,6 +18,65 @@ internal sealed partial class ExpressionBinder
         {
             case ScalarExpr.Function { func.IsDtYear: true, args: [var time], returnType: LogicalType.Arrow { arrowType: Int32Type } } when TypeOf(time) is { } type && TemporalBlocks.HasYears(type):
                 return Mapped(e, time, Int32Type.Default, node, (target, input) => new YearStep(target, input, type));
+            case ScalarExpr.Function { func: var f, args: [var time] } when PartOf(f) is { } part && TypeOf(time) is { } type && TemporalBlocks.HasYears(type)
+                && TypeOf(e) is (Int8Type or Int16Type or Int32Type) and var counted && !(part == DatePart.OrdinalDay && counted is Int8Type):
+                return Mapped(e, time, counted, node, (target, input) => new DatePartStep(target, input, type, part, StorageTypes.Of(counted)));
+            case ScalarExpr.Function { func.IsDtDate: true, args: [var time] } when TypeOf(time) is TimestampType type && TemporalBlocks.HasYears(type) && TypeOf(e) is Date32Type:
+                return Dated(time, type, strict: false);
+            case ScalarExpr.Cast { targetType: LogicalType.Arrow { arrowType: Date32Type } } c when TypeOf(c.expr) is TimestampType type && TemporalBlocks.HasYears(type):
+                return Dated(c.expr, type, c.isStrict);
+            case ScalarExpr.Cast { targetType: LogicalType.Arrow { arrowType: TimestampType to } } c when TypeOf(c.expr) is Date32Type && TemporalBlocks.HasYears(to):
+            {
+                int dates = Bind(c.expr, node);
+                if (dates == None) return None;
+                // A strict cast fails on the rows of its branch; another one gives null.
+                ActiveRows? active = c.isStrict ? Active(node) : null;
+                int target = Add(to, e, c.isStrict ? _guard : Under(dates));
+                Steps.Add(new MidnightStep(target, dates, to.Unit, active, _registers[target].Shown));
+                return target;
+            }
+            case ScalarExpr.Cast { targetType: LogicalType.Arrow { arrowType: TimestampType to } } c when TypeOf(c.expr) is TimestampType from && from.Unit != to.Unit && TemporalBlocks.HasYears(from) && TemporalBlocks.HasYears(to):
+            {
+                int times = Bind(c.expr, node);
+                if (times == None) return None;
+                // Only a finer unit may have no count for a time.
+                bool fails = c.isStrict && to.Unit > from.Unit;
+                int target = Add(to, e, fails ? _guard : Under(times));
+                Steps.Add(new TimeUnitStep(target, times, from.Unit, to.Unit, fails ? Active(node) : c.isStrict ? ActiveRows.All : null, _registers[target].Shown));
+                return target;
+            }
+            // A date is stored as its days, a time as its count: the same values under another type.
+            case ScalarExpr.Cast { targetType: LogicalType.Arrow { arrowType: var to } } c when TypeOf(c.expr) is { } from
+                && (from, to) is (Date32Type, Int32Type) or (Int32Type, Date32Type) or (TimestampType, Int64Type) or (Int64Type, TimestampType):
+            {
+                int input = Bind(c.expr, node);
+                if (input == None) return None;
+                int target = Add(to, e, Under(input));
+                Steps.Add(new SameStorageStep(target, input));
+                return target;
+            }
+            case ScalarExpr.Function { func.IsDtOffsetMonths: true, args: [var date, var months] } when TypeOf(date) is Date32Type && TypeOf(months) is Int32Type && TypeOf(e) is Date32Type:
+            {
+                int dates = Bind(date, node), by = Bind(months, node);
+                if (dates == None || by == None) return None;
+                int target = Add(Date32Type.Default, e, Under(dates, by));
+                Steps.Add(new OffsetMonthsStep(target, dates, by));
+                return target;
+            }
+            // The whole number at or below a quotient of integers: the quotient towards zero, one less where something is left over and the signs differ.
+            case ScalarExpr.Binary { op.IsFloorDivide: true } divided when TypeOf(divided.left) is IntegerType whole && TypeOf(divided.right) is { } by && ValueTypes.Same(whole, by):
+            {
+                int x = Bind(divided.left, node), y = Bind(divided.right, node);
+                if (x == None || y == None) return None;
+                ScalarExpr quotient = ScalarExpr.NewBinary(BinaryOp.TruncatedDivide, Name(x), Name(y));
+                if (!whole.IsSigned) return Bind(quotient, node);
+                ScalarExpr zero = ScalarExpr.NewCast(ScalarExpr.NewLiteral(LiteralValue.NewInt32(0)), LogicalType.NewArrow(whole), false), one = ScalarExpr.NewCast(ScalarExpr.NewLiteral(LiteralValue.NewInt32(1)), LogicalType.NewArrow(whole), false);
+                ScalarExpr rest = ScalarExpr.NewBinary(BinaryOp.Modulo, Name(x), Name(y));
+                ScalarExpr below = ScalarExpr.NewBinary(BinaryOp.Or,
+                    ScalarExpr.NewBinary(BinaryOp.And, ScalarExpr.NewBinary(BinaryOp.Lt, rest, zero), ScalarExpr.NewBinary(BinaryOp.Gt, Name(y), zero)),
+                    ScalarExpr.NewBinary(BinaryOp.And, ScalarExpr.NewBinary(BinaryOp.Gt, rest, zero), ScalarExpr.NewBinary(BinaryOp.Lt, Name(y), zero)));
+                return Bind(ScalarExpr.NewConditional(below, ScalarExpr.NewBinary(BinaryOp.Subtract, quotient, one), quotient), node);
+            }
             case ScalarExpr.Function { func.IsSlice: true, args: [var text, ScalarExpr.Literal start, ScalarExpr.Literal count] } // without a count (null) to the end
                 when TypeOf(text) is StringType or StringViewType && Whole(start) is { } from and >= 0 && (count.value is LiteralValue.Null ? long.MaxValue : Whole(count)) is { } length and >= 0:
                 return Mapped(e, text, TypeOf(text)!, node, (target, input) => new SubstringStep(target, input, from, length));
@@ -25,6 +84,22 @@ internal sealed partial class ExpressionBinder
                 return Mapped(e, c.expr, number, node, (target, input) => new BooleanCastStep(target, input, number));
             case ScalarExpr.Function { func: { IsToUpper: true } or { IsToLower: true } } f when f.args is [var text] && TypeOf(text) is StringType or StringViewType:
                 return Mapped(e, text, TypeOf(text)!, node, (target, input) => new CaseStep(target, input, f.func.IsToLower));
+            case ScalarExpr.Function { func: { IsStrip: true } or { IsStripStart: true } or { IsStripEnd: true }, args: [var text, ScalarExpr.Literal { value: (LiteralValue.String or LiteralValue.Null) and var set }] } f when IsText(text):
+                return Mapped(e, text, TypeOf(text)!, node, (target, input) => new StripStep(target, input, (set as LiteralValue.String)?.Item, !f.func.IsStripEnd, !f.func.IsStripStart));
+            case ScalarExpr.Function { func: { IsLenChars: true } or { IsLenBytes: true } } f when f.args is [var text] && IsText(text) && TypeOf(e) is UInt32Type:
+                return Mapped(e, text, UInt32Type.Default, node, (target, input) => new TextLengthStep(target, input, f.func.IsLenBytes));
+            case ScalarExpr.Function { func.IsReverse: true, args: [var text] } when IsText(text):
+                return Mapped(e, text, StringViewType.Default, node, (target, input) => new ReverseStep(target, input));
+            // No pattern: the bytes searched for as they are.
+            case ScalarExpr.Function { func.IsReplaceAll: true, args: [var text, ScalarExpr.Literal { value: LiteralValue.String { Item: { Length: > 0 } search } }, ScalarExpr.Literal { value: LiteralValue.String { Item: var replacement } }, ScalarExpr.Literal { value: LiteralValue.Bool { Item: true } }] } when IsText(text):
+                return Mapped(e, text, StringViewType.Default, node, (target, input) => new ReplaceStep(target, input, System.Text.Encoding.UTF8.GetBytes(search), System.Text.Encoding.UTF8.GetBytes(replacement)));
+            case ScalarExpr.Function { func: { IsPadStart: true } or { IsPadEnd: true }, args: [var text, ScalarExpr.Literal count, ScalarExpr.Literal { value: LiteralValue.String { Item: var pad } }] } f
+                when IsText(text) && Whole(count) is >= 0 and <= int.MaxValue and var length && pad.EnumerateRunes().Count() == 1:
+                return Mapped(e, text, StringViewType.Default, node, (target, input) => new PadStep(target, input, (int)length, pad.EnumerateRunes().First(), f.func.IsPadStart));
+            case ScalarExpr.Function { func.IsStrPosition: true, args: [var text, ScalarExpr.Literal { value: LiteralValue.String { Item: var search } }] } when IsText(text) && TypeOf(e) is Int64Type:
+                return Mapped(e, text, Int64Type.Default, node, (target, input) => new PositionStep(target, input, System.Text.Encoding.UTF8.GetBytes(search)));
+            case ScalarExpr.Function { func.IsSplitPart: true, args: [var text, ScalarExpr.Literal { value: LiteralValue.String { Item: { Length: > 0 } separator } }, ScalarExpr.Literal number] } when IsText(text) && Whole(number) is >= 1 and var part:
+                return Mapped(e, text, TypeOf(text)!, node, (target, input) => new SplitPartStep(target, input, System.Text.Encoding.UTF8.GetBytes(separator), part));
             case ScalarExpr.Function { func.IsConcatString: true, args: { IsEmpty: false, Head: ScalarExpr.Literal separator, Tail: var items } } when TextOf(separator) is { } between:
                 return Joined(e, [.. items.SelectMany((item, i) => i == 0 || between.Length == 0 ? (ScalarExpr[])[item] : [Text(between), item])], node);
             case ScalarExpr.Function { func.IsFormatString: true, args: { IsEmpty: false, Head: ScalarExpr.Literal { value: LiteralValue.String { Item: var format } }, Tail: var items } }:
@@ -38,6 +113,20 @@ internal sealed partial class ExpressionBinder
                 return Joined(e, [joined.left, joined.right], node);
             case ScalarExpr.Function { func: ScalarFunction.Round { mode: var mode }, args: { IsEmpty: false, Head: var number, Tail: var places } } when TypeOf(e) is { } rounded && Places(places) is { } digits:
                 return Rounded(e, number, digits, mode.IsHalfToEven ? MidpointRounding.ToEven : mode.IsToZero ? MidpointRounding.ToZero : MidpointRounding.AwayFromZero, rounded, node);
+            // The logarithms to the bases 2 and 10 have functions of their own, exact where the general one is not (1000 to the base 10).
+            case ScalarExpr.Function { func.IsLog: true, args: [var number, ScalarExpr.Literal { value: LiteralValue.Float64 { Item: (2 or 10) and var to } }] } when TypeOf(number) is DoubleType && TypeOf(e) is DoubleType:
+                return Mapped(e, number, DoubleType.Default, node, (target, input) => new MathStep(target, input, DoubleType.Default, to == 2 ? MathFunction.Log2 : MathFunction.Log10));
+            case ScalarExpr.Function { func: var f, args: [var number] } when OfOne(f) is { } function && TypeOf(number) is (FloatType or DoubleType) and var floating && ValueTypes.Same(TypeOf(e) ?? NullType.Default, floating):
+                return Mapped(e, number, floating, node, (target, input) => new MathStep(target, input, floating, function));
+            case ScalarExpr.Function { func: var f, args: [var first, var second] } when OfTwo(f) is { } function && TypeOf(first) is (FloatType or DoubleType) and var floating
+                && ValueTypes.Same(TypeOf(second) ?? NullType.Default, floating) && ValueTypes.Same(TypeOf(e) ?? NullType.Default, floating):
+            {
+                int x = Bind(first, node), y = Bind(second, node);
+                if (x == None || y == None) return None;
+                int target = Add(floating, e, Under(x, y));
+                Steps.Add(new MathStep2(target, x, y, floating, function));
+                return target;
+            }
             // Where a guard is not true there is null, and no failure.
             case ScalarExpr.Function { func: var f, args: [var value, var guard], returnType: var type } when (f.IsCheckedRescale || f.IsCheckedNarrow) && !IsTrue(guard):
                 return Guarded(guard, type, always => ScalarExpr.NewFunction(f, Microsoft.FSharp.Collections.ListModule.OfArray([value, always]), type));
@@ -46,6 +135,60 @@ internal sealed partial class ExpressionBinder
             default:
                 return null;
         }
+
+        static DatePart? PartOf(ScalarFunction f) => f switch
+        {
+            { IsDtMonth: true } => DatePart.Month,
+            { IsDtDay: true } => DatePart.Day,
+            { IsDtOrdinalDay: true } => DatePart.OrdinalDay,
+            { IsDtWeekday: true } => DatePart.Weekday,
+            { IsDtHour: true } => DatePart.Hour,
+            { IsDtMinute: true } => DatePart.Minute,
+            { IsDtSecond: true } => DatePart.Second,
+            _ => null,
+        };
+
+        static MathFunction? OfOne(ScalarFunction f) => f switch
+        {
+            { IsFloor: true } => MathFunction.Floor,
+            { IsCeil: true } => MathFunction.Ceiling,
+            { IsTruncate: true } => MathFunction.Truncate,
+            { IsSqrt: true } => MathFunction.Sqrt,
+            { IsCbrt: true } => MathFunction.Cbrt,
+            { IsExp: true } => MathFunction.Exp,
+            { IsLog: true } => MathFunction.Log,
+            { IsSin: true } => MathFunction.Sin,
+            { IsCos: true } => MathFunction.Cos,
+            { IsTan: true } => MathFunction.Tan,
+            { IsAsin: true } => MathFunction.Asin,
+            { IsAcos: true } => MathFunction.Acos,
+            { IsAtan: true } => MathFunction.Atan,
+            { IsSinh: true } => MathFunction.Sinh,
+            { IsCosh: true } => MathFunction.Cosh,
+            { IsTanh: true } => MathFunction.Tanh,
+            _ => null,
+        };
+
+        static MathFunction2? OfTwo(ScalarFunction f) => f switch
+        {
+            { IsLog: true } => MathFunction2.Log,
+            { IsPow: true } => MathFunction2.Pow,
+            { IsAtan2: true } => MathFunction2.Atan2,
+            _ => null,
+        };
+
+        // The dates of times: only those in seconds or milliseconds reach days that no date counts, which fail a strict cast on the rows of its branch and are null otherwise.
+        int Dated(ScalarExpr time, TimestampType type, bool strict)
+        {
+            int times = Bind(time, node);
+            if (times == None) return None;
+            bool fails = strict && type.Unit is TimeUnit.Second or TimeUnit.Millisecond;
+            int target = Add(Date32Type.Default, e, fails ? _guard : Under(times));
+            Steps.Add(new DateStep(target, times, type, fails ? Active(node) : strict ? ActiveRows.All : null, _registers[target].Shown));
+            return target;
+        }
+
+        bool IsText(ScalarExpr text) => TypeOf(text) is StringType or StringViewType;
 
         static bool IsTrue(ScalarExpr guard) => guard is ScalarExpr.Literal { value: LiteralValue.Bool { Item: true } };
 

@@ -33,6 +33,43 @@ internal sealed class RandomExpressions(Random random)
         if (type.Equals(LogicalTypes.String))
             return ScalarExpr.NewFunction(ScalarFunction.Slice, ListModule.OfArray([Sub(type), Lit(LiteralValue.NewInt64(random.Next(random.Next(20)))), Lit(random.Next(6) == 0 ? LiteralValue.NewNull(LogicalTypes.Int64) : LiteralValue.NewInt64(random.Next(18)))]), type);
         bool floating = Floats.Contains(type);
+        if (random.Next(8) == 0 && type.Equals(LogicalTypes.UInt32))
+            return ScalarExpr.NewFunction(random.Next(2) == 0 ? ScalarFunction.LenChars : ScalarFunction.LenBytes, ListModule.OfArray([Sub(LogicalTypes.String)]), type);
+        if (random.Next(8) == 0 && type.Equals(LogicalTypes.Int64))
+        {
+            return random.Next(2) == 0
+                ? ScalarExpr.NewFunction(ScalarFunction.StrPosition, ListModule.OfArray([Sub(LogicalTypes.String), Lit(LiteralValue.NewString(Any<string>(["", "a", "e", "日", "en byte", "no such"])))]), type)
+                : ScalarExpr.NewCast(Sub(LogicalTypes.Datetime), type, random.Next(2) == 0);
+        }
+        if (random.Next(8) == 0 && (type.Equals(LogicalTypes.Int32) || type.Equals(LogicalTypes.Int16)))
+        {
+            ScalarFunction part = Any<ScalarFunction>([ScalarFunction.DtMonth, ScalarFunction.DtDay, ScalarFunction.DtOrdinalDay, ScalarFunction.DtWeekday, ScalarFunction.DtHour, ScalarFunction.DtMinute, ScalarFunction.DtSecond]);
+            return ScalarExpr.NewFunction(part, ListModule.OfArray([Sub(random.Next(2) == 0 ? LogicalTypes.Date : LogicalTypes.Datetime)]), type);
+        }
+        if (random.Next(10) == 0 && type.Equals(LogicalTypes.Int32)) return ScalarExpr.NewCast(Sub(LogicalTypes.Date), type, random.Next(2) == 0);
+        if (random.Next(3) == 0 && type.Equals(LogicalTypes.Date))
+        {
+            return random.Next(3) switch
+            {
+                0 => ScalarExpr.NewFunction(ScalarFunction.DtOffsetMonths, ListModule.OfArray([Sub(type), Lit(LiteralValue.NewInt32(random.Next(-30, 31)))]), type),
+                1 => ScalarExpr.NewFunction(ScalarFunction.DtDate, ListModule.OfArray([Sub(LogicalTypes.Datetime)]), type),
+                _ => ScalarExpr.NewCast(Sub(LogicalTypes.Datetime), type, random.Next(2) == 0),
+            };
+        }
+        if (random.Next(4) == 0 && type.Equals(LogicalTypes.Datetime)) return ScalarExpr.NewCast(Sub(LogicalTypes.Date), type, random.Next(2) == 0);
+        if (random.Next(6) == 0 && floating)
+        {
+            if (random.Next(3) == 0)
+            {
+                // The logarithms to the bases 2 and 10 are functions of their own.
+                ScalarExpr second = type.Equals(LogicalTypes.Float64) && random.Next(2) == 0 ? Lit(LiteralValue.NewFloat64(random.Next(2) == 0 ? 2 : 10)) : Sub(type);
+                bool log = second is ScalarExpr.Literal || random.Next(3) == 0;
+                return ScalarExpr.NewFunction(log ? ScalarFunction.Log : Any<ScalarFunction>([ScalarFunction.Pow, ScalarFunction.Atan2]), ListModule.OfArray([Sub(type), second]), type);
+            }
+            ScalarFunction one = Any<ScalarFunction>([ScalarFunction.Floor, ScalarFunction.Ceil, ScalarFunction.Truncate, ScalarFunction.Sqrt, ScalarFunction.Cbrt, ScalarFunction.Exp, ScalarFunction.Log, ScalarFunction.Sin, ScalarFunction.Cos,
+                ScalarFunction.Tan, ScalarFunction.Asin, ScalarFunction.Acos, ScalarFunction.Atan, ScalarFunction.Sinh, ScalarFunction.Cosh, ScalarFunction.Tanh]);
+            return ScalarExpr.NewFunction(one, ListModule.OfArray([Sub(type)]), type);
+        }
         if (random.Next(8) == 0 && (floating || Integers.Contains(type))) return ScalarExpr.NewCast(Sub(LogicalTypes.Boolean), type, random.Next(2) == 0);
         if (random.Next(8) == 0 && type.Equals(LogicalTypes.Int32))
             return ScalarExpr.NewFunction(ScalarFunction.DtYear, ListModule.OfArray([Sub(random.Next(2) == 0 ? LogicalTypes.Date : LogicalTypes.Datetime)]), type);
@@ -49,7 +86,7 @@ internal sealed class RandomExpressions(Random random)
             0 when !type.Equals(LogicalTypes.UInt32) => ScalarExpr.NewUnary(UnaryOp.Negate, Sub(type)),
             1 => ScalarExpr.NewCast(Sub(floating && random.Next(2) == 0 ? Any(Floats) : Any(Integers)), type, false),
             2 => ScalarExpr.NewBinary(BinaryOp.Modulo, Sub(type), Sub(type)),
-            3 => ScalarExpr.NewBinary(floating ? BinaryOp.Divide : BinaryOp.TruncatedDivide, Sub(type), Sub(type)),
+            3 => ScalarExpr.NewBinary(floating ? BinaryOp.Divide : random.Next(2) == 0 ? BinaryOp.TruncatedDivide : BinaryOp.FloorDivide, Sub(type), Sub(type)),
             _ => ScalarExpr.NewBinary(Any<BinaryOp>([BinaryOp.Add, BinaryOp.Subtract, BinaryOp.Multiply]), Sub(type), Sub(type)),
         };
     }
@@ -58,8 +95,14 @@ internal sealed class RandomExpressions(Random random)
     {
         ScalarExpr Sub() => Of(LogicalTypes.String, columns, depth - 1);
         ScalarExpr String(string value) => Lit(LiteralValue.NewString(value));
-        return random.Next(5) switch
+        return random.Next(11) switch
         {
+            5 => ScalarExpr.NewFunction(Any<ScalarFunction>([ScalarFunction.Strip, ScalarFunction.StripStart, ScalarFunction.StripEnd]),
+                ListModule.OfArray([Sub(), Lit(random.Next(4) == 0 ? LiteralValue.NewNull(LogicalTypes.String) : LiteralValue.NewString(Any<string>([" ", "a", "ae t", "aé日", ""])))]), LogicalTypes.String),
+            6 => ScalarExpr.NewFunction(ScalarFunction.ReplaceAll, ListModule.OfArray([Sub(), String(Any<string>(["a", "e", "en", " ", "日本", "thirteen byte"])), String(Any<string>(["", "a", "é", "a text of more than twelve bytes"])), Lit(LiteralValue.NewBool(true))]), LogicalTypes.String),
+            7 => ScalarExpr.NewFunction(ScalarFunction.Reverse, ListModule.OfArray([Sub()]), LogicalTypes.String),
+            8 => ScalarExpr.NewFunction(random.Next(2) == 0 ? ScalarFunction.PadStart : ScalarFunction.PadEnd, ListModule.OfArray([Sub(), Lit(LiteralValue.NewInt32(random.Next(24))), String(Any<string>(["*", " ", "é", "日"]))]), LogicalTypes.String),
+            9 => ScalarExpr.NewFunction(ScalarFunction.SplitPart, ListModule.OfArray([Sub(), String(Any<string>(["a", "e", " ", "en", "日"])), Lit(LiteralValue.NewInt64(random.Next(1, 5)))]), LogicalTypes.String),
             0 => ScalarExpr.NewFunction(ScalarFunction.ToUpper, ListModule.OfArray([Sub()]), LogicalTypes.String),
             1 => ScalarExpr.NewFunction(ScalarFunction.ToLower, ListModule.OfArray([Sub()]), LogicalTypes.String),
             2 => ScalarExpr.NewBinary(BinaryOp.StringConcat, Sub(), Sub()),
@@ -154,7 +197,7 @@ internal sealed class RandomExpressions(Random random)
             : type.Equals(LogicalTypes.UInt32) ? LiteralValue.NewUInt32((uint)Math.Abs(small))
             : type.Equals(LogicalTypes.Float32) ? LiteralValue.NewFloat32(random.Next(8) == 0 ? float.NaN : small / 2f)
             : type.Equals(LogicalTypes.Float64) ? LiteralValue.NewFloat64(random.Next(8) == 0 ? double.NaN : small / 2.0)
-            : type.Equals(LogicalTypes.String) ? LiteralValue.NewString(Any<string>(["", "a", "thirteen byte", "a value too long for a view"]))
+            : type.Equals(LogicalTypes.String) ? LiteralValue.NewString(Any<string>(["", "a", "thirteen byte", "a value too long for a view", " é日本語 e\u0301 "]))
             : type.Equals(LogicalTypes.Boolean) ? LiteralValue.NewBool(small > 0)
             : type.Equals(LogicalTypes.Date) ? LiteralValue.NewDate(new DateOnly(1970, 1, 1).AddDays(small))
             : type.Equals(LogicalTypes.Datetime) ? LiteralValue.NewDateTime(DateTime.UnixEpoch.AddMicroseconds(small))

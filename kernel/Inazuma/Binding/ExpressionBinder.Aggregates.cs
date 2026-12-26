@@ -42,7 +42,7 @@ internal sealed partial class ExpressionBinder
         if (kind.IsMean || kind.IsStd || kind.IsVar) return isNumber;
         if (kind.IsSum || kind.IsSumOrNull) return isNumber || type is BooleanType or Decimal128Type or DurationType;
         if (kind.IsFirst || kind.IsLast || kind.IsFirstNonNull || kind.IsLastNonNull) return StorageTypes.TryOf(type) is not null;
-        return (kind.IsMin || kind.IsMax || kind.IsMinNanLargest || kind.IsMaxNanLargest) && StorageTypes.TryOf(type) is not (null or StorageType.Null or StorageType.Bit);
+        return (kind.IsMin || kind.IsMax || kind.IsMinNanLargest || kind.IsMaxNanLargest) && StorageTypes.TryOf(type) is not (null or StorageType.Null);
     }
 
     /// <summary>A register for what an aggregate of the stage before gives.</summary>

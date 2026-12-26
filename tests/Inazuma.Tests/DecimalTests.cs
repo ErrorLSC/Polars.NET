@@ -45,7 +45,7 @@ public sealed class DecimalTests
                 if (row[c] is null) table.Children[c].AppendNull();
                 else if (columns[c].Type is BooleanType) ((NativeBooleanBuilder)table.Children[c]).Append((bool)row[c]!);
                 else if (columns[c].Type is Decimal128Type) ((NativeFixedWidthBuilder<Int128>)table.Children[c]).Append((Int128)(BigInteger)row[c]!);
-                else if (columns[c].Type is Int32Type) ((NativeFixedWidthBuilder<int>)table.Children[c]).Append((int)(BigInteger)row[c]!);
+                else if (columns[c].Type is Int32Type or Date32Type) ((NativeFixedWidthBuilder<int>)table.Children[c]).Append((int)(BigInteger)row[c]!);
                 else ((NativeFixedWidthBuilder<long>)table.Children[c]).Append((long)(BigInteger)row[c]!);
             }
         }
@@ -74,6 +74,7 @@ public sealed class DecimalTests
         {
             BooleanArray a => a.GetValue(i),
             Decimal128Array a => new BigInteger(a.ValueBuffer.Span.Slice((a.Offset + i) * 16, 16)),
+            Int8Array a => (BigInteger)a.GetValue(i)!.Value,
             Int16Array a => (BigInteger)a.GetValue(i)!.Value,
             UInt8Array a => (BigInteger)a.GetValue(i)!.Value,
             Int32Array a => (BigInteger)a.GetValue(i)!.Value,
@@ -202,16 +203,18 @@ public sealed class DecimalTests
                     Node left = Decimal(depth - 1), right = random.Next(5) == 0 ? Integer(depth - 1) : Decimal(depth - 1);
                     if (random.Next(2) == 0) (left, right) = (right, left);
                     if (random.Next(4) == 0) return Product(left, right);
-                    int op = random.Next(4);
+                    int op = random.Next(5);
                     Decimal128Type type = new(38, Math.Max(left.Scale, right.Scale));
-                    return new(Bin(op switch { 0 => BinaryOp.Add, 1 => BinaryOp.Subtract, 2 => BinaryOp.Multiply, _ => BinaryOp.Divide }, left.Expr, right.Expr), type, row =>
+                    return new(Bin(op switch { 0 => BinaryOp.Add, 1 => BinaryOp.Subtract, 2 => BinaryOp.Multiply, 4 => BinaryOp.Modulo, _ => BinaryOp.Divide }, left.Expr, right.Expr), type, row =>
                     {
                         BigInteger? x = left.Number(row), y = right.Number(row);
-                        if (x is not { } a || y is not { } b || op == 3 && b.IsZero) return null;
+                        if (x is not { } a || y is not { } b || op >= 3 && b.IsZero) return null;
                         return Within(op switch
                         {
                             0 or 1 => a * Pow(type.Scale - left.Scale) + (op == 0 ? b : -b) * Pow(type.Scale - right.Scale),
                             2 => Rescaled(a * b, type.Scale - left.Scale - right.Scale),
+                            // What is left has the sign of the dividend, and always a value.
+                            4 => BigInteger.Remainder(a * Pow(type.Scale - left.Scale), b * Pow(type.Scale - right.Scale)),
                             _ => Rounded(a * Pow(type.Scale + right.Scale - left.Scale), b),
                         }, type, true);
                     });
@@ -475,7 +478,7 @@ public sealed class DecimalTests
 
     private static readonly BigInteger s_most = Pow(38) - 1;
 
-    private static List<object?[]> OnRows((string, IArrowType)[] columns, object?[][] rows, Func<LogicalPlan, LogicalPlan> plan, EngineOptions? options = null)
+    internal static List<object?[]> OnRows((string, IArrowType)[] columns, object?[][] rows, Func<LogicalPlan, LogicalPlan> plan, EngineOptions? options = null)
     {
         using RecordBatch batch = Batch(columns, rows);
         MemoryBatchSource source = new("t", batch.Schema, [batch]);

@@ -151,7 +151,14 @@ internal static class Tables
         DoubleArray a => a.GetValue(i),
         Decimal128Array a => a.GetValue(i),
         Date32Array a => a.GetDateOnly(i),
-        TimestampArray a => DateTime.UnixEpoch.AddMicroseconds(a.GetValue(i)!.Value),
+        // In ticks (100 ns): what is finer is cut off.
+        TimestampArray a => DateTime.UnixEpoch.AddTicks(((Apache.Arrow.Types.TimestampType)a.Data.DataType).Unit switch
+        {
+            Apache.Arrow.Types.TimeUnit.Second => a.GetValue(i)!.Value * TimeSpan.TicksPerSecond,
+            Apache.Arrow.Types.TimeUnit.Millisecond => a.GetValue(i)!.Value * TimeSpan.TicksPerMillisecond,
+            Apache.Arrow.Types.TimeUnit.Microsecond => a.GetValue(i)!.Value * TimeSpan.TicksPerMicrosecond,
+            _ => a.GetValue(i)!.Value / TimeSpan.NanosecondsPerTick,
+        }),
         StringViewArray a => a.GetString(i),
         _ => throw new NotSupportedException(array.Data.DataType.Name),
     };

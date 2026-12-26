@@ -10,6 +10,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <PackageReference Include="DuckDB.NET.Data.Full" Version="1.5.6.1" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />
     <PackageReference Include="xunit" Version="2.9.3" />
     <PackageReference Include="xunit.runner.visualstudio" Version="3.1.4" />
@@ -19,6 +20,9 @@
     <Using Include="Xunit" />
     <!-- The IR evaluated row by row: the oracle the file readers' filters are tested against too. -->
     <Compile Include="../Seseragi.Files.Tests/IrEvaluator.cs" Link="IrEvaluator.cs" />
+    <!-- The SQL tests' queries and DuckDB's rows for them: the ones the Polars backend is tested with. -->
+    <Compile Include="../Polars.CSharp.Linq.Tests/Sql/SqlCases.cs" Link="SqlCases.cs" />
+    <Compile Include="../Polars.CSharp.Linq.Tests/Sql/SqlOracle.cs" Link="SqlOracle.cs" />
   </ItemGroup>
 
   <ItemGroup>

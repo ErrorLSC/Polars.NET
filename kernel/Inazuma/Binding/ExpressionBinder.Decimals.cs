@@ -57,10 +57,10 @@ internal sealed partial class ExpressionBinder
     {
         switch (e)
         {
-            case ScalarExpr.Binary { op: var o } b when o.IsAdd || o.IsSubtract || o.IsMultiply || o.IsDivide:
+            case ScalarExpr.Binary { op: var o } b when o.IsAdd || o.IsSubtract || o.IsMultiply || o.IsDivide || o.IsModulo:
             {
                 if (TypeOf(e) is not Decimal128Type type || !IsExact(TypeOf(b.left)) || !IsExact(TypeOf(b.right))) return null;
-                return Arithmetic(e, o.IsAdd ? DecimalOp.Add : o.IsSubtract ? DecimalOp.Subtract : o.IsMultiply ? DecimalOp.Multiply : DecimalOp.Divide, b.left, b.right, type, node);
+                return Arithmetic(e, o.IsAdd ? DecimalOp.Add : o.IsSubtract ? DecimalOp.Subtract : o.IsMultiply ? DecimalOp.Multiply : o.IsDivide ? DecimalOp.Divide : DecimalOp.Remainder, b.left, b.right, type, node);
             }
             case ScalarExpr.Unary { op: { IsNegate: true } or { IsAbs: true } } u when TypeOf(u.expr) is Decimal128Type type:
             {
@@ -102,8 +102,11 @@ internal sealed partial class ExpressionBinder
         Operand? first = AsOperand(left, node), second = AsOperand(right, node);
         if (first is not { } l || second is not { } r) return None;
         int moved = type.Scale - l.Scale - r.Scale;
+        // What is left of a division has at least the places of both operands (which may have fewer than their types say).
+        if (op == DecimalOp.Remainder && type.Scale < Math.Max(l.Scale, r.Scale)) return None;
         int digits = op switch
         {
+            DecimalOp.Remainder => Math.Min(DecimalMath.MaxDigits, Math.Min(l.Digits - l.Scale, r.Digits - r.Scale) + type.Scale), // no further from zero than either operand
             DecimalOp.Multiply => l.Digits + r.Digits + moved + (moved < 0 ? 1 : 0), // rounded up, 9.99 is 10.0
             DecimalOp.Divide => l.Digits + type.Scale + r.Scale - l.Scale, // at most the dividend: the divisor is 1 or more
             _ => Math.Max(l.Digits + type.Scale - l.Scale, r.Digits + type.Scale - r.Scale) + 1,

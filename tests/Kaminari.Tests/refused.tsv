@@ -36,26 +36,14 @@ order by double then int	Engine	Sort: float_order_key(col("Price")) (over Double
 prepend	Engine	Project: Scan column 'value' of type Unknown
 reverse	Engine	Reverse: the operator
 select IndexOf	Engine	Project: str_find(col("Region"), "t", true) (over StringView, StringView, Boolean)
-select Math.Ceiling	Engine	Project: ceil(col("Price")) (over Double)
-select Math.Floor	Engine	Project: floor(col("Price")) (over Double)
 select Math.Pow	Engine	Project: (CAST(col("Quantity") AS Double) ** 2) (over Double)
-select Math.Sqrt	Engine	Project: sqrt(CAST(col("Quantity") AS Double))
-select PadLeft	Engine	Project: pad_start(col("Region"), 8, ".") (over StringView, Int32, StringView)
-select Replace	Engine	Project: replace_all(col("Region"), "o", "0", true) (over StringView, StringView, StringView, Boolean)
-select Trim	Engine	Project: strip(((" " + col("Region")) + " "), null(StringView)) (over StringView)
 select a user method	Method	Project: UDF:Twice(col("Quantity")) (over Int32)
-select date AddMonths	Engine	Project: dt_offset_months(col("Day"), 1) (over Date32, Int32); Project: dt_year(dt_offset_months(col("Day"), 1))
-select date Day	Engine	Project: dt_day(col("Day")) (over Date32)
-select date Month	Engine	Project: dt_month(col("Day")) (over Date32)
 select datetime - datetime	Engine	Project: (col("At") - datetime("2024-06-01T12:00:00.0000000")) (over Timestamp(us), Timestamp(us))
-select datetime Date	Engine	Project: dt_date(col("At")) (over Timestamp(us))
-select datetime Hour	Engine	Project: dt_hour(col("At")) (over Timestamp(us))
 select datetime ToString format	Engine	Project: dt_to_text(col("At")) (over Timestamp(us))
 select double to int	Engine	Project: CAST(col("Price") AS Int32) (over Double)
 select int ToString	Engine	Project: CAST(col("Id") AS StringView) (over Int32)
 select int.Parse	Engine	Project: CAST(col("Id") AS StringView) (over Int32)
 select nested anonymous	Engine	Project: as_struct(col("Price"), col("Quantity")) (over Double, Int32)
-select string Length	Engine	Project: len_chars(col("Region")) (over StringView)
 select string interpolation	Engine	Project: CAST(col("Id") AS StringView) (over Int32)
 skip last	Engine	SkipLast: the operator
 take last	Engine	Limit: counted from the end
@@ -64,12 +52,7 @@ where Regex.IsMatch class	Engine	Filter: str_contains(col("Region"), "^[ns]o", f
 where Regex.IsMatch pieces	Engine	Filter: str_contains(col("Region"), "^no.*th$", false) (over StringView, StringView, Boolean)
 where a user method	Method	Filter: UDF:Twice(col("Quantity")) (over Int32)
 where bitwise and	Engine	Filter: (col("Id") & 1) (over Int32, Int32)
-where date DayOfWeek	Engine	Filter: dt_weekday(col("Day")) (over Date32)
-where date Month	Engine	Filter: dt_month(col("Day")) (over Date32)
-where datetime Date ==	Engine	Filter: dt_date(col("At")) (over Timestamp(us))
-where datetime Hour	Engine	Filter: dt_hour(col("At")) (over Timestamp(us))
 where over objects	Elements	elements as Object
-where string Length	Engine	Filter: len_chars(col("Region")) (over StringView)
 where string.Compare	Method	Filter: UDF:Compare(col("Region")) (over StringView)
 where string.CompareOrdinal	Engine	Filter: compare_ordinal(col("Region"), "m") (over StringView, StringView)
 zip	Engine	HorizontalConcat: the operator

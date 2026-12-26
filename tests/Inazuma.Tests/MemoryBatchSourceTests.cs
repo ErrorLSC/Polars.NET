@@ -41,7 +41,7 @@ public class MemoryBatchSourceTests
     }
 
     // An engine as the SQL front end sees it, which has sources check the order they say.
-    private sealed class Backend : IQueryBackend
+    internal sealed class Backend : IQueryBackend
     {
         public bool SupportsAssertions => true;
         public bool RunsWindowFrames => true;

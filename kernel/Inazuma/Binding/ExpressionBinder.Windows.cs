@@ -63,7 +63,7 @@ internal sealed partial class ExpressionBinder
         if (input == None) return null;
         IArrowType values = TypeOf(input);
         ScalarExpr total = ScalarExpr.NewAggregation(kind, FSharpOption<ScalarExpr>.Some(Name(input)), false);
-        if (!Aggregates(kind, values) && !((kind.IsMax || kind.IsMinNanLargest) && values is BooleanType) || TypeOf(total) is not { } result || !Is(result)) return Refused();
+        if (!Aggregates(kind, values) || TypeOf(total) is not { } result || !Is(result)) return Refused();
         return Running(Of((ScalarExpr.Aggregation)total, input, result)) with { NullWhereInputIs = f.IsCumSum || f.IsCumMin || f.IsCumMax };
 
         WindowFunction Running(Aggregate of) => new(WindowKind.Aggregate, of) { Span = WindowSpan.ToRow, Reversed = backwards };

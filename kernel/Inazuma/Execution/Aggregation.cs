@@ -154,7 +154,9 @@ internal sealed unsafe class AggregateTable : IPartialGathering, IRowBlocks
         }
         int known = _extremes.FindIndex(e => e.Input == input && e.Kind.Equals(kind));
         if (known >= 0) return known;
-        _extremes.Add(storage == StorageType.Views ? new TextExtremes(kind, input) : ValueTypes.Visit<ExtremesOf, Extremes>(aggregate.InputType, new(kind, input)));
+        _extremes.Add(storage == StorageType.Views ? new TextExtremes(kind, input)
+            : storage == StorageType.Bit ? new BitExtremes(kind, input)
+            : ValueTypes.Visit<ExtremesOf, Extremes>(aggregate.InputType, new(kind, input)));
         return _extremes.Count - 1;
     }
 
@@ -1236,6 +1238,42 @@ internal sealed unsafe class AggregateTable : IPartialGathering, IRowBlocks
         public override void Reorder(ReadOnlySpan<int> order) => _states.Reorder(order);
 
         public override void Dispose() => _states.Dispose();
+    }
+
+    /// <summary>Of booleans, false below true: kept as the numbers 0 and 1, read as bits.</summary>
+    private sealed class BitExtremes(AggKind kind, int input) : Extremes(kind, input)
+    {
+        private readonly Extremes _numbers = kind.IsMin || kind.IsMinNanLargest ? new Extremes<byte, AggregateKernels.Least>(kind, input, false) : new Extremes<byte, AggregateKernels.GreatestNanLargest>(kind, input, false);
+
+        public override void Grow(int from, int to) => _numbers.Grow(from, to);
+
+        public override void Add(in ColumnBlock block, int* groups, int only, int rows, BlockScratch scratch)
+        {
+            // The validity of the rows is kept: a null is no value to pick.
+            ColumnBlock numbers = block.Storage == StorageType.Null ? block : BlockKernels.FromBits<byte>(block, scratch);
+            _numbers.Add(numbers, groups, only, rows, scratch);
+        }
+
+        public override void Merge(Extremes other, ReadOnlySpan<int> groups, int first) => _numbers.Merge(((BitExtremes)other)._numbers, groups, first);
+
+        public override void Reserve(int count, int parts) => _numbers.Reserve(count, parts);
+
+        public override void Put(Extremes part, int number, int count, int at) => _numbers.Put(((BitExtremes)part)._numbers, number, count, at);
+
+        public override ColumnBlock Read(int start, int length, BlockScratch scratch)
+        {
+            ReadOnlySpan<byte> numbers = _numbers.Read(start, length, scratch).As<byte>();
+            int words = Masks.Words(length);
+            ulong* bits = scratch.RentPointer<ulong>(words);
+            new Span<ulong>(bits, words).Clear(); // set by OR
+            // What a group without values holds (the identity) is not read: any bit does.
+            for (int i = 0; i < length; i++) bits[i >> 6] |= (ulong)(numbers[i] & 1) << (i & 63);
+            return ColumnBlock.Flat(StorageType.Bit, bits, null, length);
+        }
+
+        public override void Reorder(ReadOnlySpan<int> order) => _numbers.Reorder(order);
+
+        public override void Dispose() => _numbers.Dispose();
     }
 
     /// <summary>Of strings and binaries, by their bytes.</summary>

@@ -103,9 +103,9 @@ public class SqlLateralTests
     private static void Same(string sql, string duckDb)
     {
         var (dir, catalog) = SqlEndToEndTests.Data.Value;
-        var expected = TpcdsSqlResultTests.DuckDbRows(dir, duckDb);
+        var expected = SqlOracle.DuckDbRows(dir, duckDb);
         var actual = TpcdsSqlResultTests.Run(catalog, sql);
-        var difference = TpcdsSqlResultTests.Difference(expected, actual);
+        var difference = SqlOracle.Difference(expected, actual);
         Assert.True(difference is null, $"{difference}; {expected.Count} rows expected, {actual.Count} given");
     }
 }

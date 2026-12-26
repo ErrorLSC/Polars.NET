@@ -11,46 +11,14 @@ namespace Polars.CSharp.Linq.Tests.Sql;
 [Collection(SqlTables.Collection)]
 public class SqlSyntaxTests
 {
-    const string Texts = "(VALUES ('  héllo wörld  '), ('xxabcxx'), (''), (NULL), ('a b a b')) w(s)";
-
     [Theory]
-    // x::type is CAST(x AS type): it binds tighter than a sign and than arithmetic, and takes type parameters.
-    [InlineData("SELECT v, v::INTEGER AS a, v::DECIMAL(7,3) AS b, -v::INTEGER AS c, (v + 0.5)::BIGINT AS d, v::DOUBLE / 2 AS e, '2024-02-29'::DATE AS f, v::INTEGER::VARCHAR || 'x' AS g FROM (VALUES (1.4), (2.5), (-2.5), (NULL)) w(v) ORDER BY v")]
-    [InlineData("SELECT g, o, k::BIGINT + 1 AS a, MAP {'a': o}['a']::BIGINT AS b FROM t WHERE k::DOUBLE > 1.5 ORDER BY g, o")]
-    // TRIM([BOTH | LEADING | TRAILING] [characters] FROM x) and POSITION(text IN x).
-    [InlineData($"SELECT s, TRIM(s) AS a, TRIM(BOTH FROM s) AS b, TRIM(LEADING 'x' FROM s) AS c, TRIM(TRAILING 'x' FROM s) AS d, TRIM('x' FROM s) AS e, TRIM(BOTH 'x ' FROM s) AS f, POSITION('b' IN s) AS g, POSITION('ö' IN s) AS h, POSITION('b' IN s) + 1 AS i FROM {Texts} ORDER BY s")]
-    // FILTER (WHERE ...): the rows an aggregate reads; none: a count of 0, the others null. Over groups, a table, windows.
-    [InlineData("SELECT g, count(*) FILTER (WHERE k IS NOT NULL) AS a, sum(d) FILTER (WHERE o > 1) AS b, count(DISTINCT k) FILTER (WHERE o < 3) AS c, avg(x) FILTER (WHERE x < 3) AS e, max(s) FILTER (WHERE o > 5) AS f, count(k) FILTER (WHERE o > 5) AS h, min(d) FILTER (WHERE k IS NULL) AS i, count(*) AS j FROM t GROUP BY g ORDER BY g")]
-    [InlineData("SELECT count(*) FILTER (WHERE g = 2) AS a, sum(o) FILTER (WHERE g = 9) AS b, count(*) FILTER (WHERE g = 9) AS c, median(o) FILTER (WHERE g < 3) AS d, bool_or(k > 2) FILTER (WHERE g = 3) AS e FROM t")]
-    [InlineData("SELECT g, o, sum(o) FILTER (WHERE k IS NOT NULL) OVER (PARTITION BY g) AS a, count(*) FILTER (WHERE o > 1) OVER (ORDER BY g, o) AS b FROM t ORDER BY g, o")]
-    // The WINDOW clause: a window named as it is, built on with an order or a frame, one over another; in ORDER BY.
-    [InlineData("SELECT g, o, sum(o) OVER w AS a, rank() OVER (w ORDER BY o DESC) AS b, max(d) OVER (w ORDER BY o ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS c, count(*) OVER w2 AS e, row_number() OVER w3 AS f FROM t WINDOW w AS (PARTITION BY g), w2 AS (w ORDER BY o), w3 AS (ORDER BY g DESC, o) ORDER BY g, o")]
-    [InlineData("SELECT g, o FROM t WINDOW W AS (ORDER BY g DESC, o DESC) ORDER BY row_number() OVER w")]
-    // QUALIFY: the rows the window functions pick, by a window written there or a SELECT item's name; over groups;
-    // before DISTINCT; with a named window.
-    [InlineData("SELECT g, o, s FROM t QUALIFY row_number() OVER (PARTITION BY g ORDER BY o DESC) = 1 ORDER BY g")]
-    [InlineData("SELECT g, o, rank() OVER (PARTITION BY g ORDER BY o) AS r FROM t QUALIFY r <= 2 AND k IS NOT NULL ORDER BY g, o")]
-    [InlineData("SELECT g, sum(o) AS total FROM t GROUP BY g QUALIFY rank() OVER (ORDER BY sum(o) DESC) <= 2 ORDER BY g")]
-    [InlineData("SELECT DISTINCT g FROM t QUALIFY count(*) OVER (PARTITION BY g) > 1 ORDER BY g")]
-    [InlineData("SELECT g, o FROM t WINDOW w AS (PARTITION BY g ORDER BY o) QUALIFY lag(o) OVER w IS NULL OR lead(k) OVER w IS NULL ORDER BY g, o")]
-    [InlineData("SELECT g, o FROM t WHERE o < 3 QUALIFY max(o) OVER (PARTITION BY g) = o ORDER BY g LIMIT 2")]
-    // A column of the FROM comes before a SELECT item of its name; an aggregate only QUALIFY has makes the query one.
-    [InlineData("SELECT o AS g, rank() OVER (ORDER BY o) AS r FROM t QUALIFY g = 1 ORDER BY 1, 2")]
-    [InlineData("SELECT 1 AS one FROM t QUALIFY rank() OVER (ORDER BY sum(o)) = 1")]
-    // NATURAL joins: USING the columns both sides name (null keys match nothing), in every kind of join.
-    [InlineData("SELECT * FROM t NATURAL JOIN u ORDER BY g, o, label")]
-    [InlineData("SELECT g, o, k, label FROM t NATURAL LEFT JOIN u ORDER BY g, o, label")]
-    [InlineData("SELECT k, label, g, o FROM t NATURAL RIGHT OUTER JOIN u ORDER BY label, g, o")]
-    [InlineData("SELECT k, label, g, o FROM t NATURAL FULL JOIN u ORDER BY label, g, o")]
-    [InlineData("SELECT * FROM (SELECT g, o, k FROM t) a NATURAL INNER JOIN (SELECT g, o, s FROM t) b ORDER BY g, o")]
-    // WITHIN GROUP: ISO's spelling of the quantiles.
-    [InlineData("SELECT g, percentile_cont(0.5) WITHIN GROUP (ORDER BY o) AS a, percentile_disc(0.3) WITHIN GROUP (ORDER BY d) AS b, percentile_cont(0.25) WITHIN GROUP (ORDER BY d ASC) AS c FROM t GROUP BY g ORDER BY g")]
+    [MemberData(nameof(SqlCases.Syntax), MemberType = typeof(SqlCases))]
     public void Gives_DuckDBs_rows(string sql)
     {
         var (dir, catalog) = SqlEndToEndTests.Data.Value;
-        var expected = TpcdsSqlResultTests.DuckDbRows(dir, sql);
+        var expected = SqlOracle.DuckDbRows(dir, sql);
         var actual = TpcdsSqlResultTests.Run(catalog, sql);
-        var difference = TpcdsSqlResultTests.Difference(expected, actual);
+        var difference = SqlOracle.Difference(expected, actual);
         Assert.True(difference is null, $"{difference}; {expected.Count} rows expected, {actual.Count} given");
     }
 
@@ -60,9 +28,9 @@ public class SqlSyntaxTests
     public void A_frame_on_a_window_built_on_another()
     {
         var (dir, catalog) = SqlEndToEndTests.Data.Value;
-        var expected = TpcdsSqlResultTests.DuckDbRows(dir, "SELECT g, o, sum(o) OVER (PARTITION BY g ORDER BY o ROWS UNBOUNDED PRECEDING) AS h FROM t ORDER BY g, o");
+        var expected = SqlOracle.DuckDbRows(dir, "SELECT g, o, sum(o) OVER (PARTITION BY g ORDER BY o ROWS UNBOUNDED PRECEDING) AS h FROM t ORDER BY g, o");
         var actual = TpcdsSqlResultTests.Run(catalog, "SELECT g, o, sum(o) OVER (w2 ROWS UNBOUNDED PRECEDING) AS h FROM t WINDOW w AS (PARTITION BY g), w2 AS (w ORDER BY o) ORDER BY g, o");
-        Assert.Null(TpcdsSqlResultTests.Difference(expected, actual));
+        Assert.Null(SqlOracle.Difference(expected, actual));
         Assert.Equal(expected.Count, actual.Count);
     }
 

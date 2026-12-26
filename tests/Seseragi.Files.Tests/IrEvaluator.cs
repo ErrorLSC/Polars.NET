@@ -79,6 +79,86 @@ internal static class IrEvaluator
                 return Matches(Eval(target, column), Eval(pattern, column));
             case ScalarExpr.Function { func.IsDtYear: true, args: [var time] }:
                 return Eval(time, column) switch { DateOnly d => d.Year, DateTime d => d.Year, _ => null };
+            case ScalarExpr.Function { func: var part, args: [var time], returnType: var counted } when part.IsDtMonth || part.IsDtDay || part.IsDtOrdinalDay || part.IsDtWeekday || part.IsDtHour || part.IsDtMinute || part.IsDtSecond:
+            {
+                if (Eval(time, column) is not { } at) return null;
+                DateTime moment = at is DateOnly day ? day.ToDateTime(TimeOnly.MinValue) : (DateTime)at;
+                int of = part.IsDtMonth ? moment.Month : part.IsDtDay ? moment.Day : part.IsDtOrdinalDay ? moment.DayOfYear
+                    : part.IsDtWeekday ? ((int)moment.DayOfWeek + 6) % 7 + 1 // Monday is 1
+                    : part.IsDtHour ? moment.Hour : part.IsDtMinute ? moment.Minute : moment.Second;
+                return Cast(of, counted);
+            }
+            case ScalarExpr.Function { func.IsDtDate: true, args: [var time] }:
+            {
+                return Eval(time, column) is DateTime moment ? DateOnly.FromDateTime(moment) : null;
+            }
+            case ScalarExpr.Function { func.IsDtOffsetMonths: true, args: [var date, var months] }:
+            {
+                return Eval(date, column) is DateOnly day && Eval(months, column) is int by ? day.AddMonths(by) : null;
+            }
+            case ScalarExpr.Function { func: var math, args: [var number] } when One(math) is { } one:
+            {
+                return Eval(number, column) switch { double v => one(v), float v => SingleOf(math, v), _ => null };
+            }
+            case ScalarExpr.Function { func.IsLog: true, args: [var number, ScalarExpr.Literal { value: LiteralValue.Float64 { Item: (2 or 10) and var to } }] } when Eval(number, column) is double or null:
+            {
+                return Eval(number, column) is double x ? to == 2 ? Math.Log2(x) : Math.Log10(x) : null;
+            }
+            case ScalarExpr.Function { func: var math, args: [var first, var second] } when math.IsLog || math.IsPow || math.IsAtan2:
+            {
+                return (Eval(first, column), Eval(second, column)) switch
+                {
+                    (double x, double y) => math.IsLog ? Math.Log(x, y) : math.IsPow ? Math.Pow(x, y) : Math.Atan2(x, y),
+                    (float x, float y) => math.IsLog ? MathF.Log(x, y) : math.IsPow ? MathF.Pow(x, y) : MathF.Atan2(x, y),
+                    _ => null,
+                };
+            }
+            case ScalarExpr.Function { func: var strip, args: [var text, var set] } when strip.IsStrip || strip.IsStripStart || strip.IsStripEnd:
+            {
+                if (Eval(text, column) is not string whole) return null;
+                char[]? characters = ((string?)Eval(set, column))?.ToCharArray(); // null: white space
+                return strip.IsStrip ? whole.Trim(characters) : strip.IsStripStart ? whole.TrimStart(characters) : whole.TrimEnd(characters);
+            }
+            case ScalarExpr.Function { func.IsReplaceAll: true, args: [var text, var search, var replacement, ScalarExpr.Literal { value: LiteralValue.Bool { Item: true } }] }:
+            {
+                return ((string?)Eval(text, column))?.Replace((string)Eval(search, column)!, (string)Eval(replacement, column)!, StringComparison.Ordinal);
+            }
+            case ScalarExpr.Function { func.IsReverse: true, args: [var text] }:
+            {
+                if (Eval(text, column) is not string whole) return null;
+                List<string> seen = [];
+                for (var elements = System.Globalization.StringInfo.GetTextElementEnumerator(whole); elements.MoveNext();) seen.Add(elements.GetTextElement());
+                seen.Reverse();
+                return string.Concat(seen);
+            }
+            case ScalarExpr.Function { func.IsLenChars: true, args: [var text] }:
+            {
+                return Eval(text, column) is string whole ? (uint)whole.EnumerateRunes().Count() : null;
+            }
+            case ScalarExpr.Function { func.IsLenBytes: true, args: [var text] }:
+            {
+                return Eval(text, column) is string whole ? (uint)Encoding.UTF8.GetByteCount(whole) : null;
+            }
+            case ScalarExpr.Function { func: var pad, args: [var text, var length, var with] } when pad.IsPadStart || pad.IsPadEnd:
+            {
+                if (Eval(text, column) is not string whole) return null;
+                int missing = Math.Max(0, System.Convert.ToInt32(Eval(length, column), System.Globalization.CultureInfo.InvariantCulture) - whole.EnumerateRunes().Count());
+                string filling = string.Concat(Enumerable.Repeat((string)Eval(with, column)!, missing));
+                return pad.IsPadStart ? filling + whole : whole + filling;
+            }
+            case ScalarExpr.Function { func.IsStrPosition: true, args: [var text, var search] }:
+            {
+                if (Eval(text, column) is not string whole || Eval(search, column) is not string wanted) return null;
+                int at = whole.IndexOf(wanted, StringComparison.Ordinal);
+                return at < 0 ? 0L : whole[..at].EnumerateRunes().Count() + 1L;
+            }
+            case ScalarExpr.Function { func.IsSplitPart: true, args: [var text, var separator, var number] }:
+            {
+                if (Eval(text, column) is not string whole) return null;
+                string[] parts = whole.Split((string)Eval(separator, column)!);
+                long nth = System.Convert.ToInt64(Eval(number, column), System.Globalization.CultureInfo.InvariantCulture);
+                return nth <= parts.Length ? parts[nth - 1] : "";
+            }
             case ScalarExpr.Function { func.IsSlice: true, args: [var text, var start, var count] }:
                 return Eval(text, column) is string t ? string.Concat(t.EnumerateRunes().Skip((int)(long)Eval(start, column)!).Take(Eval(count, column) is long n ? (int)n : int.MaxValue)) : null;
             case ScalarExpr.Function { func.IsToUpper: true, args: [var text] }:
@@ -199,6 +279,18 @@ internal static class IrEvaluator
         }
     }
 
+    /// <summary>A function of one floating number, as <see cref="Math"/> has it.</summary>
+    private static Func<double, double>? One(ScalarFunction f) =>
+        f.IsFloor ? Math.Floor : f.IsCeil ? Math.Ceiling : f.IsTruncate ? Math.Truncate : f.IsSqrt ? Math.Sqrt : f.IsCbrt ? Math.Cbrt : f.IsExp ? Math.Exp : f.IsLog ? Math.Log
+        : f.IsSin ? Math.Sin : f.IsCos ? Math.Cos : f.IsTan ? Math.Tan : f.IsAsin ? Math.Asin : f.IsAcos ? Math.Acos : f.IsAtan ? Math.Atan
+        : f.IsSinh ? Math.Sinh : f.IsCosh ? Math.Cosh : f.IsTanh ? Math.Tanh : null;
+
+    /// <summary>The same of a Float32, as <see cref="MathF"/> has it: not always the double's result made narrower.</summary>
+    private static float? SingleOf(ScalarFunction f, float v) =>
+        f.IsFloor ? MathF.Floor(v) : f.IsCeil ? MathF.Ceiling(v) : f.IsTruncate ? MathF.Truncate(v) : f.IsSqrt ? MathF.Sqrt(v) : f.IsCbrt ? MathF.Cbrt(v) : f.IsExp ? MathF.Exp(v) : f.IsLog ? MathF.Log(v)
+        : f.IsSin ? MathF.Sin(v) : f.IsCos ? MathF.Cos(v) : f.IsTan ? MathF.Tan(v) : f.IsAsin ? MathF.Asin(v) : f.IsAcos ? MathF.Acos(v) : f.IsAtan ? MathF.Atan(v)
+        : f.IsSinh ? MathF.Sinh(v) : f.IsCosh ? MathF.Cosh(v) : f.IsTanh ? MathF.Tanh(v) : null;
+
     // Its own method: a lambda capturing column inside Eval would cost a closure on every call of Eval.
     private static object? Coalesce(ScalarExpr.Coalesce c, Func<string, object?> column) =>
         c.exprs.Select(x => Eval(x, column)).FirstOrDefault(x => x is not null);
@@ -256,6 +348,14 @@ internal static class IrEvaluator
     {
         if (value is bool b && !target.Equals(LogicalTypes.Boolean)) value = b ? 1 : 0;
         if (value is null || target is not LogicalType.Arrow { arrowType: var type }) return value;
+        // A date as its days, a time as its count of microseconds, and one as the other.
+        switch (value, type)
+        {
+            case (DateOnly day, Apache.Arrow.Types.Int32Type): return day.DayNumber - DateOnly.FromDateTime(DateTime.UnixEpoch).DayNumber;
+            case (DateTime moment, Apache.Arrow.Types.Int64Type): return (moment - DateTime.UnixEpoch).Ticks / TimeSpan.TicksPerMicrosecond;
+            case (DateTime moment, Apache.Arrow.Types.Date32Type): return DateOnly.FromDateTime(moment);
+            case (DateOnly day, Apache.Arrow.Types.TimestampType): return DateTime.SpecifyKind(day.ToDateTime(TimeOnly.MinValue), DateTimeKind.Utc);
+        }
         if (value is not (sbyte or byte or short or ushort or int or uint or long or ulong or float or double)) return value;
         return type switch
         {

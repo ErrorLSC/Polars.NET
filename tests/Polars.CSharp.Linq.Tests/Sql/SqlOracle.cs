@@ -1,0 +1,120 @@
+#nullable enable
+using System.Globalization;
+using DuckDB.NET.Data;
+
+namespace Polars.CSharp.Linq.Tests.Sql;
+
+/// <summary>
+/// DuckDB as the oracle of SQL tests: its rows for a query over Parquet tables, and how they are compared with an
+/// engine's: integers, decimals, strings and dates exactly, floating values within 1e-9 relative; a double against a
+/// decimal within one unit of the decimal's last digit. NULL only matches NULL. Inazuma.Tests links this file.
+/// </summary>
+public static class SqlOracle
+{
+    /// The small tables of the semantics tests (t, u, n), written as Parquet by DuckDB into a directory.
+    internal static void WriteTables(string dir)
+    {
+        using var connection = new DuckDBConnection("Data Source=:memory:");
+        connection.Open();
+        using var command = connection.CreateCommand();
+        command.CommandText = $"""
+            CREATE TABLE t AS SELECT * FROM (VALUES
+                (1, 1, 'apple', 1.50::DECIMAL(7,2), 2.0::DOUBLE, 1),
+                (1, NULL, 'banana', NULL, NULL, 2),
+                (1, 2, NULL, 2.25, 5.0, 3),
+                (2, 2, 'apricot', 0.00, 'NaN'::DOUBLE, 1),
+                (2, NULL, 'cherry', 4.10, 1.0, 2),
+                (3, 3, 'a_b%c', NULL, NULL, 1)
+            ) v(g, k, s, d, x, o);
+            CREATE TABLE u AS SELECT * FROM (VALUES (1, 'one'), (2, 'two'), (NULL, 'none'), (2, 'deux')) v(k, label);
+            COPY t TO '{dir}/t.parquet' (FORMAT parquet);
+            COPY u TO '{dir}/u.parquet' (FORMAT parquet);
+            COPY (SELECT * FROM (VALUES
+                ('2020-01-01 10:00:00'::TIMESTAMP_NS, 1), ('2020-01-01 11:30:00'::TIMESTAMP_NS, 2), (NULL, 4), ('2020-01-01 13:00:00'::TIMESTAMP_NS, 8), ('2020-01-01 13:00:00'::TIMESTAMP_NS, 16)
+            ) w(ts, v)) TO '{dir}/n.parquet' (FORMAT parquet);
+            """;
+        command.ExecuteNonQuery();
+    }
+
+    /// The query on DuckDB, a view over each Parquet file of the directory, with LINQ's NULL order.
+    internal static List<object?[]> DuckDbRows(string dataDir, string text)
+    {
+        using var connection = new DuckDBConnection("Data Source=:memory:");
+        connection.Open();
+        using (var setup = connection.CreateCommand())
+        {
+            var views = Directory.GetFiles(dataDir, "*.parquet")
+                .Select(path => $"CREATE VIEW {Path.GetFileNameWithoutExtension(path)} AS SELECT * FROM read_parquet('{path}');");
+            setup.CommandText = "SET default_null_order = 'nulls_first_on_asc_last_on_desc';" + string.Concat(views);
+            setup.ExecuteNonQuery();
+        }
+        using var command = connection.CreateCommand();
+        command.CommandText = text;
+        using var reader = command.ExecuteReader();
+        var rows = new List<object?[]>();
+        while (reader.Read())
+        {
+            var row = new object?[reader.FieldCount];
+            for (var i = 0; i < reader.FieldCount; i++) row[i] = reader.IsDBNull(i) ? null : reader.GetValue(i);
+            rows.Add(row);
+        }
+        return rows;
+    }
+
+    internal static List<object?[]> Sorted(List<object?[]> rows) =>
+        [.. rows.OrderBy(r => string.Join("\u0001", r.Select(v => v is null ? "\u0000" : Convert.ToString(v, CultureInfo.InvariantCulture))), StringComparer.Ordinal)];
+
+    /// The first difference, or null when the rows are the same.
+    internal static string? Difference(List<object?[]> expected, List<object?[]> actual)
+    {
+        for (var i = 0; i < Math.Min(expected.Count, actual.Count); i++)
+        {
+            if (expected[i].Length != actual[i].Length) return $"{expected[i].Length} columns expected, {actual[i].Length} given";
+            for (var c = 0; c < expected[i].Length; c++)
+                if (!Same(expected[i][c], actual[i][c]))
+                    return $"row {i}, column {c}: expected {Show(expected[i][c])}, got {Show(actual[i][c])}";
+        }
+        return expected.Count == actual.Count ? null : "row count";
+    }
+
+    static string Show(object? v) => v is null ? "NULL" : $"{Convert.ToString(v, CultureInfo.InvariantCulture)} ({v.GetType().Name})";
+
+    static bool Same(object? e, object? a)
+    {
+        if (e is null || a is null) return e is null && a is null;
+        if (e is double or float || a is double or float)
+        {
+            var x = Convert.ToDouble(e, CultureInfo.InvariantCulture);
+            var y = Convert.ToDouble(a, CultureInfo.InvariantCulture);
+            if (double.IsNaN(x) || double.IsNaN(y)) return double.IsNaN(x) && double.IsNaN(y);
+            // A decimal against a double: within one unit of the decimal's last digit.
+            var unit = (e, a) switch
+            {
+                (decimal d, _) => (double)Unit(d),
+                (_, decimal d) => (double)Unit(d),
+                _ => 0.0,
+            };
+            return Math.Abs(x - y) <= unit + 1e-9 * Math.Max(1.0, Math.Max(Math.Abs(x), Math.Abs(y)));
+        }
+        if (IsExact(e) && IsExact(a)) return ToDecimal(e) == ToDecimal(a);
+        return Equals(Normalize(e), Normalize(a));
+    }
+
+    static decimal ToDecimal(object v) => v switch
+    {
+        System.Numerics.BigInteger b => (decimal)b,
+        Int128 i => (decimal)i,
+        UInt128 u => (decimal)u,
+        _ => Convert.ToDecimal(v, CultureInfo.InvariantCulture),
+    };
+
+    static decimal Unit(decimal d) => 1m / (decimal)Math.Pow(10, (decimal.GetBits(d)[3] >> 16) & 0x7F);
+
+    static bool IsExact(object v) => v is sbyte or short or int or long or byte or ushort or uint or ulong or decimal or System.Numerics.BigInteger or Int128 or UInt128;
+
+    static object Normalize(object v) => v switch
+    {
+        DateTime d when d.TimeOfDay == TimeSpan.Zero => DateOnly.FromDateTime(d),
+        _ => v,
+    };
+}

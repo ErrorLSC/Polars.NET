@@ -18,28 +18,7 @@ public class SqlEndToEndTests
     internal static readonly Lazy<(string Dir, ISqlCatalog Catalog)> Data = new(() =>
     {
         var dir = Directory.CreateTempSubdirectory("sql-e2e-").FullName;
-        using (var connection = new DuckDBConnection("Data Source=:memory:"))
-        {
-            connection.Open();
-            using var command = connection.CreateCommand();
-            command.CommandText = $"""
-                CREATE TABLE t AS SELECT * FROM (VALUES
-                    (1, 1, 'apple', 1.50::DECIMAL(7,2), 2.0::DOUBLE, 1),
-                    (1, NULL, 'banana', NULL, NULL, 2),
-                    (1, 2, NULL, 2.25, 5.0, 3),
-                    (2, 2, 'apricot', 0.00, 'NaN'::DOUBLE, 1),
-                    (2, NULL, 'cherry', 4.10, 1.0, 2),
-                    (3, 3, 'a_b%c', NULL, NULL, 1)
-                ) v(g, k, s, d, x, o);
-                CREATE TABLE u AS SELECT * FROM (VALUES (1, 'one'), (2, 'two'), (NULL, 'none'), (2, 'deux')) v(k, label);
-                COPY t TO '{dir}/t.parquet' (FORMAT parquet);
-                COPY u TO '{dir}/u.parquet' (FORMAT parquet);
-                COPY (SELECT * FROM (VALUES
-                    ('2020-01-01 10:00:00'::TIMESTAMP_NS, 1), ('2020-01-01 11:30:00'::TIMESTAMP_NS, 2), (NULL, 4), ('2020-01-01 13:00:00'::TIMESTAMP_NS, 8), ('2020-01-01 13:00:00'::TIMESTAMP_NS, 16)
-                ) w(ts, v)) TO '{dir}/n.parquet' (FORMAT parquet);
-                """;
-            command.ExecuteNonQuery();
-        }
+        SqlOracle.WriteTables(dir);
         var catalog = new SqlCatalog();
         foreach (var path in Directory.GetFiles(dir, "*.parquet"))
             catalog.Register(Path.GetFileNameWithoutExtension(path), PolarsTableSources.OfLazyFrame(LazyFrame.ScanParquet(path).Handle));
@@ -282,9 +261,9 @@ public class SqlEndToEndTests
     public void Gives_DuckDBs_rows(string sql)
     {
         var (dir, catalog) = Data.Value;
-        var expected = TpcdsSqlResultTests.DuckDbRows(dir, sql);
+        var expected = SqlOracle.DuckDbRows(dir, sql);
         var actual = TpcdsSqlResultTests.Run(catalog, sql);
-        var difference = TpcdsSqlResultTests.Difference(expected, actual);
+        var difference = SqlOracle.Difference(expected, actual);
         Assert.True(difference is null, $"{difference}; {expected.Count} rows expected, {actual.Count} given");
     }
 
@@ -330,9 +309,9 @@ public class SqlEndToEndTests
         var (dir, catalog) = Data.Value;
         const string iso = "SELECT g, o, lag(k) IGNORE NULLS OVER (ORDER BY g, o) AS a, last_value(d) IGNORE NULLS OVER (ORDER BY g, o) AS b, lead(s) RESPECT NULLS OVER (ORDER BY g, o) AS c FROM t ORDER BY g, o";
         const string inside = "SELECT g, o, lag(k IGNORE NULLS) OVER (ORDER BY g, o) AS a, last_value(d IGNORE NULLS) OVER (ORDER BY g, o) AS b, lead(s) OVER (ORDER BY g, o) AS c FROM t ORDER BY g, o";
-        var expected = TpcdsSqlResultTests.DuckDbRows(dir, inside);
+        var expected = SqlOracle.DuckDbRows(dir, inside);
         var actual = TpcdsSqlResultTests.Run(catalog, iso);
-        var difference = TpcdsSqlResultTests.Difference(expected, actual);
+        var difference = SqlOracle.Difference(expected, actual);
         Assert.True(difference is null, $"{difference}; {expected.Count} rows expected, {actual.Count} given");
     }
 
@@ -343,9 +322,9 @@ public class SqlEndToEndTests
     {
         var (dir, catalog) = Data.Value;
         const string text = "SELECT g, o, (SELECT count(*) FROM t z WHERE z.g = t.g AND z.o > t.o) AS a, (SELECT count(*) FROM t z WHERE z.g = t.g AND z.x <= t.x) AS b, (SELECT count(*) FROM t z WHERE z.k = t.k AND t.o > z.o) AS c, (SELECT count(*) FROM t z WHERE z.g = t.g AND z.x >= t.x) AS e FROM t ORDER BY g, o";
-        var expected = TpcdsSqlResultTests.DuckDbRows(dir, text);
+        var expected = SqlOracle.DuckDbRows(dir, text);
         var actual = TpcdsSqlResultTests.Run(catalog, text);
-        var difference = TpcdsSqlResultTests.Difference(expected, actual);
+        var difference = SqlOracle.Difference(expected, actual);
         Assert.True(difference is null, $"{difference}; {expected.Count} rows expected, {actual.Count} given");
     }
 }

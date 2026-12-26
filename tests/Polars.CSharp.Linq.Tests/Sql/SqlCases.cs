@@ -1,0 +1,104 @@
+#nullable enable
+namespace Polars.CSharp.Linq.Tests.Sql;
+
+/// <summary>
+/// Queries whose rows DuckDB gives too, over the tables of <see cref="SqlOracle.WriteTables"/>: run on Polars
+/// (SqlFunctionTests, SqlSyntaxTests) and on the managed engine (Inazuma.Tests links this file).
+/// </summary>
+public static class SqlCases
+{
+    internal const string Texts = "(VALUES ('  héllo wörld  '), ('xxabcxx'), (''), (NULL), ('a b a b'), ('日本語のテキスト'), ('a.b.c')) w(s)";
+    internal const string Numbers = "(VALUES (-1.50), (1.50), (-0.25), (2.00), (0.00), (NULL), (-3.00)) w(v)";
+    internal const string Days =
+        "(VALUES (DATE '2024-02-29', TIMESTAMP '2024-02-29 13:45:56.789'), (DATE '2023-12-31', TIMESTAMP '2023-12-31 23:59:59'), "
+        + "(DATE '2024-01-01', TIMESTAMP '2024-01-01 00:00:00'), (DATE '1969-07-20', TIMESTAMP '1969-07-20 20:17:40.5'), (NULL, NULL), "
+        + "(DATE '2021-08-15', TIMESTAMP '2021-08-15 06:00:00')) w(d, ts)";
+
+    internal const string SyntaxTexts = "(VALUES ('  héllo wörld  '), ('xxabcxx'), (''), (NULL), ('a b a b')) w(s)";
+
+    /// <summary>
+    /// Functions over text, numbers and dates, aggregates and window functions beyond TPC-DS's (nulls, empty and
+    /// non-ASCII text, negative numbers, the days around a year's end and before 1970).
+    /// </summary>
+    public static TheoryData<string> Functions =>
+    [
+        // Text: spaces or the given characters trimmed; every occurrence replaced (no pattern characters); positions counted
+        // in characters from 1, 0 where absent; padding to a length, a longer text cut; parts between separators.
+        $"SELECT s, trim(s) AS a, ltrim(s) AS b, rtrim(s) AS c, trim(s, 'x') AS d, ltrim(s, 'x ') AS e, rtrim(s, 'xc') AS f FROM {Texts} ORDER BY s",
+        $"SELECT s, replace(s, 'b', 'ZZ') AS a, replace(s, 'ö', '') AS b, replace(s, 'a b', '$1') AS c, replace(s, '.', '\\') AS d FROM {Texts} ORDER BY s",
+        $"SELECT s, strpos(s, 'b') AS a, instr(s, 'ö') AS b, strpos(s, '') AS c, strpos(s, 'a b') AS d, strpos(s, 'のテ') AS e, strpos(s, '.') AS f, strpos(s, 'b a') AS g FROM {Texts} ORDER BY s",
+        $"SELECT s, lpad(s, 9, '*') AS a, rpad(s, 9, '-') AS b, lpad(s, 3, 'é') AS c, rpad(s, 0, 'x') AS d FROM {Texts} ORDER BY s",
+        $"SELECT s, reverse(s) AS a, starts_with(s, 'xx') AS b, ends_with(s, 'xx') AS c, contains(s, 'b') AS d, contains(s, '.') AS e, character_length(s) AS f FROM {Texts} ORDER BY s",
+        $"SELECT s, concat_ws('-', s, 'q', NULL, s) AS a, concat_ws(', ', NULL, s) AS b, ifnull(s, 'none') AS c, greatest(s, 'b') AS d, least(s, 'b', NULL) AS e FROM {Texts} ORDER BY s",
+        $"SELECT s, split_part(s, ' ', 1) AS a, split_part(s, ' ', 2) AS b, split_part(s, 'b', 9) AS c, split_part(s, 'xx', 2) AS d, split_part(s, '.', 3) AS e FROM {Texts} ORDER BY s",
+        // Numbers: whole numbers of a decimal and of a double, below, above and towards zero; signs; remainders.
+        $"SELECT v, floor(v) AS a, ceil(v) AS b, ceiling(v) AS c, trunc(v) AS d, sign(v) AS e, floor(CAST(v AS DOUBLE)) AS f, ceil(CAST(v AS DOUBLE)) AS g, trunc(CAST(v AS DOUBLE)) AS h, sign(CAST(v AS DOUBLE)) AS i FROM {Numbers} ORDER BY v",
+        "SELECT g, o, k, floor(k) AS a, ceil(k) AS b, sign(k - 2) AS c, mod(k, 2) AS d, mod(d, 2) AS e, greatest(k, o, 2) AS f, least(k, o) AS h, greatest(d, k) AS i, least(d, 1.6) AS j FROM t ORDER BY g, o",
+        "SELECT v, sqrt(v) AS a, cbrt(v) AS b, exp(v) AS c, ln(v) AS d, log10(v) AS e, log2(v) AS f, log(v) AS g, log(2, v) AS h, power(v, 2) AS i, pow(2, v) AS j, degrees(v) AS k, radians(v) AS l, pi() AS m FROM (VALUES (0.5), (1.0), (4), (NULL)) w(v) ORDER BY v",
+        "SELECT v, sin(v) AS a, cos(v) AS b, tan(v) AS c, asin(v / 10) AS d, acos(v / 10) AS e, atan(v) AS f, atan2(v, 2) AS g, sinh(v) AS h, cosh(v) AS i, tanh(v) AS j FROM (VALUES (0.5), (1.0), (4), (NULL), (-2)) w(v) ORDER BY v",
+        // Dates: the start of a year, quarter, month, week (Monday) and day, and of an hour, minute and second; fields;
+        // boundaries between two days; a month's last day.
+        $"SELECT d, date_trunc('year', d) AS a, date_trunc('quarter', d) AS b, date_trunc('month', d) AS c, date_trunc('week', d) AS e, date_trunc('day', d) AS f FROM {Days} ORDER BY d",
+        $"SELECT ts, date_trunc('year', ts) AS a, date_trunc('quarter', ts) AS b, date_trunc('month', ts) AS c, date_trunc('week', ts) AS e, date_trunc('day', ts) AS f, date_trunc('hour', ts) AS g, date_trunc('minute', ts) AS h, date_trunc('second', ts) AS i, date_trunc('microsecond', ts) AS j FROM {Days} ORDER BY ts",
+        $"SELECT d, year(d) AS a, quarter(d) AS b, month(ts) AS c, day(d) AS e, dayofmonth(ts) AS f, dayofweek(d) AS g, dayofyear(d) AS h, hour(ts) AS i, minute(ts) AS j, second(ts) AS k FROM {Days} ORDER BY d",
+        $"SELECT d, date_part('isodow', d) AS a, date_part('dow', ts) AS b, datepart('quarter', ts) AS c, EXTRACT(QUARTER FROM d) AS e, EXTRACT(DOW FROM d) AS f, EXTRACT(ISODOW FROM ts) AS g, EXTRACT(DOY FROM d) AS h FROM {Days} ORDER BY d",
+        $"SELECT d, date_diff('week', d, DATE '2024-03-15') AS a, date_diff('week', DATE '2024-03-17', d) AS b, date_diff('week', d, DATE '2024-03-07') AS c FROM {Days} ORDER BY d",
+        $"SELECT d, date_diff('day', d, DATE '2024-03-15') AS a, date_diff('month', d, DATE '2024-03-15') AS c, date_diff('quarter', d, DATE '2024-03-15') AS e, date_diff('year', d, DATE '2024-03-15') AS f, datediff('day', DATE '2024-03-15', d) AS g FROM {Days} ORDER BY d",
+        $"SELECT ts, date_diff('hour', ts, TIMESTAMP '2024-03-01 00:30:00') AS a, date_diff('minute', ts, TIMESTAMP '2024-03-01 00:30:00') AS b, date_diff('second', ts, TIMESTAMP '2024-03-01 00:30:00') AS c, date_diff('day', ts, TIMESTAMP '2024-03-01 00:30:00') AS e, date_diff('month', ts, TIMESTAMP '2024-03-01 00:30:00') AS f, date_diff('year', TIMESTAMP '2024-03-01 00:30:00', ts) AS g FROM {Days} ORDER BY ts",
+        $"SELECT d, last_day(d) AS a, last_day(ts) AS b FROM {Days} ORDER BY d",
+        // Parts are INTEGERs (the engine counts them in 8 or 16 bits): arithmetic on them; a date's time is midnight.
+        $"SELECT d, year(d) * 10000 + month(d) * 100 + day(d) AS a, month(d) * day(d) AS b, hour(ts) * 60 + minute(ts) AS c, hour(ts) * minute(ts) * second(ts) AS e, dayofyear(d) * dayofyear(d) AS f, hour(d) AS h, minute(d) AS i, second(d) AS j, date_part('hour', d) AS k, EXTRACT(MINUTE FROM d) AS l FROM {Days} ORDER BY d",
+        // Timestamps of nanoseconds (a day of them passes 32 bits many times over), nulls and ties.
+        "SELECT ts, v, date_trunc('day', ts) AS a, date_trunc('hour', ts) AS b, date_trunc('second', ts) AS c, date_trunc('month', ts) AS e, date_diff('minute', ts, TIMESTAMP '2020-01-02 00:00:00') AS f, date_diff('day', ts, TIMESTAMP '2020-03-02 00:00:00') AS h, hour(ts) * 100 + minute(ts) AS i, last_day(ts) AS j FROM n ORDER BY ts, v",
+        // Whole numbers of decimals of the widest precision, where the nearest whole number has a digit more.
+        "SELECT CAST(floor(v) AS VARCHAR) AS a, CAST(ceil(v) AS VARCHAR) AS b, CAST(trunc(v) AS VARCHAR) AS c FROM (VALUES (CAST('999999999999999999999999999999999999.99' AS DECIMAL(38,2))), (CAST('-999999999999999999999999999999999999.99' AS DECIMAL(38,2))), (CAST('1.50' AS DECIMAL(38,2))), (CAST('-1.50' AS DECIMAL(38,2))), (CAST('2.00' AS DECIMAL(38,2)))) w(v) ORDER BY v",
+        // Aggregates: the median and quantiles (between two values, or one of them), nulls skipped, no values null; whether
+        // every or any condition holds; a value that is not null; conditions counted. Over groups, a table and windows.
+        "SELECT g, median(d) AS a, median(x) AS b, median(k) AS c, quantile_cont(o, 0.3) AS e, quantile_disc(o, 0.3) AS f, quantile_cont(d, 0.5) AS h, quantile_disc(d, 0.75) AS i FROM t WHERE x IS NULL OR NOT isnan(x) GROUP BY g ORDER BY g",
+        "SELECT median(v) AS a, quantile_cont(v, 0) AS b, quantile_cont(v, 1) AS c, quantile_cont(v, 0.25) AS d, quantile_disc(v, 0.25) AS e, quantile_disc(v, 0.3) AS f, quantile_disc(v, 0.5) AS g, quantile_disc(v, 1) AS h, quantile_disc(v, 0) AS i FROM (VALUES (4), (1), (3), (2), (NULL)) w(v)",
+        "SELECT g, bool_and(k > 1) AS a, bool_or(k > 1) AS b, bool_and(o < 3) AS c, bool_or(k IS NULL) AS e, any_value(k) AS f, any_value(s) AS h, count_if(o = 1) AS i, count_if(k IS NULL) AS j FROM t GROUP BY g ORDER BY g",
+        "SELECT g, any_value(k) AS a, any_value(d) AS b FROM t WHERE o > 1 GROUP BY g ORDER BY g",
+        "SELECT median(k) AS a, bool_and(k > 5) AS b, bool_or(k > 5) AS c, any_value(k) AS d, quantile_cont(k, 0.5) AS f FROM t WHERE o > 9",
+        "SELECT g, o, median(o) OVER (PARTITION BY g) AS a, bool_or(k IS NULL) OVER (PARTITION BY g) AS b, count_if(d > 1) OVER (ORDER BY g, o) AS c, count_if(k = 2) OVER () AS e FROM t ORDER BY g, o",
+        // Windows: n buckets as even as they go (more buckets than rows, one bucket), the share of rows before a row and up
+        // to it with its peers; keys with ties and nulls, in both directions; partitions of one row.
+        "SELECT g, o, ntile(2) OVER (ORDER BY g, o) AS a, ntile(4) OVER (ORDER BY g DESC, o) AS b, ntile(1) OVER (ORDER BY o) AS c, ntile(9) OVER (ORDER BY g, o) AS d, ntile(2) OVER (PARTITION BY g ORDER BY o) AS e, ntile(3) OVER (PARTITION BY o ORDER BY g DESC) AS f FROM t ORDER BY g, o",
+        "SELECT g, o, percent_rank() OVER (ORDER BY k) AS a, cume_dist() OVER (ORDER BY k) AS b, percent_rank() OVER (PARTITION BY g ORDER BY k DESC, o) AS c, cume_dist() OVER (PARTITION BY g ORDER BY d DESC) AS d, percent_rank() OVER (PARTITION BY g, o ORDER BY k) AS e, cume_dist() OVER (ORDER BY g) AS f FROM t ORDER BY g, o",
+    ];
+
+    /// <summary>Forms of SQL beyond TPC-DS's.</summary>
+    public static TheoryData<string> Syntax =>
+    [
+        // x::type is CAST(x AS type): it binds tighter than a sign and than arithmetic, and takes type parameters.
+        "SELECT v, v::INTEGER AS a, v::DECIMAL(7,3) AS b, -v::INTEGER AS c, (v + 0.5)::BIGINT AS d, v::DOUBLE / 2 AS e, '2024-02-29'::DATE AS f, v::INTEGER::VARCHAR || 'x' AS g FROM (VALUES (1.4), (2.5), (-2.5), (NULL)) w(v) ORDER BY v",
+        "SELECT g, o, k::BIGINT + 1 AS a, MAP {'a': o}['a']::BIGINT AS b FROM t WHERE k::DOUBLE > 1.5 ORDER BY g, o",
+        // TRIM([BOTH | LEADING | TRAILING] [characters] FROM x) and POSITION(text IN x).
+        $"SELECT s, TRIM(s) AS a, TRIM(BOTH FROM s) AS b, TRIM(LEADING 'x' FROM s) AS c, TRIM(TRAILING 'x' FROM s) AS d, TRIM('x' FROM s) AS e, TRIM(BOTH 'x ' FROM s) AS f, POSITION('b' IN s) AS g, POSITION('ö' IN s) AS h, POSITION('b' IN s) + 1 AS i FROM {SyntaxTexts} ORDER BY s",
+        // FILTER (WHERE ...): the rows an aggregate reads; none: a count of 0, the others null. Over groups, a table, windows.
+        "SELECT g, count(*) FILTER (WHERE k IS NOT NULL) AS a, sum(d) FILTER (WHERE o > 1) AS b, count(DISTINCT k) FILTER (WHERE o < 3) AS c, avg(x) FILTER (WHERE x < 3) AS e, max(s) FILTER (WHERE o > 5) AS f, count(k) FILTER (WHERE o > 5) AS h, min(d) FILTER (WHERE k IS NULL) AS i, count(*) AS j FROM t GROUP BY g ORDER BY g",
+        "SELECT count(*) FILTER (WHERE g = 2) AS a, sum(o) FILTER (WHERE g = 9) AS b, count(*) FILTER (WHERE g = 9) AS c, median(o) FILTER (WHERE g < 3) AS d, bool_or(k > 2) FILTER (WHERE g = 3) AS e FROM t",
+        "SELECT g, o, sum(o) FILTER (WHERE k IS NOT NULL) OVER (PARTITION BY g) AS a, count(*) FILTER (WHERE o > 1) OVER (ORDER BY g, o) AS b FROM t ORDER BY g, o",
+        // The WINDOW clause: a window named as it is, built on with an order or a frame, one over another; in ORDER BY.
+        "SELECT g, o, sum(o) OVER w AS a, rank() OVER (w ORDER BY o DESC) AS b, max(d) OVER (w ORDER BY o ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS c, count(*) OVER w2 AS e, row_number() OVER w3 AS f FROM t WINDOW w AS (PARTITION BY g), w2 AS (w ORDER BY o), w3 AS (ORDER BY g DESC, o) ORDER BY g, o",
+        "SELECT g, o FROM t WINDOW W AS (ORDER BY g DESC, o DESC) ORDER BY row_number() OVER w",
+        // QUALIFY: the rows the window functions pick, by a window written there or a SELECT item's name; over groups;
+        // before DISTINCT; with a named window.
+        "SELECT g, o, s FROM t QUALIFY row_number() OVER (PARTITION BY g ORDER BY o DESC) = 1 ORDER BY g",
+        "SELECT g, o, rank() OVER (PARTITION BY g ORDER BY o) AS r FROM t QUALIFY r <= 2 AND k IS NOT NULL ORDER BY g, o",
+        "SELECT g, sum(o) AS total FROM t GROUP BY g QUALIFY rank() OVER (ORDER BY sum(o) DESC) <= 2 ORDER BY g",
+        "SELECT DISTINCT g FROM t QUALIFY count(*) OVER (PARTITION BY g) > 1 ORDER BY g",
+        "SELECT g, o FROM t WINDOW w AS (PARTITION BY g ORDER BY o) QUALIFY lag(o) OVER w IS NULL OR lead(k) OVER w IS NULL ORDER BY g, o",
+        "SELECT g, o FROM t WHERE o < 3 QUALIFY max(o) OVER (PARTITION BY g) = o ORDER BY g LIMIT 2",
+        // A column of the FROM comes before a SELECT item of its name; an aggregate only QUALIFY has makes the query one.
+        "SELECT o AS g, rank() OVER (ORDER BY o) AS r FROM t QUALIFY g = 1 ORDER BY 1, 2",
+        "SELECT 1 AS one FROM t QUALIFY rank() OVER (ORDER BY sum(o)) = 1",
+        // NATURAL joins: USING the columns both sides name (null keys match nothing), in every kind of join.
+        "SELECT * FROM t NATURAL JOIN u ORDER BY g, o, label",
+        "SELECT g, o, k, label FROM t NATURAL LEFT JOIN u ORDER BY g, o, label",
+        "SELECT k, label, g, o FROM t NATURAL RIGHT OUTER JOIN u ORDER BY label, g, o",
+        "SELECT k, label, g, o FROM t NATURAL FULL JOIN u ORDER BY label, g, o",
+        "SELECT * FROM (SELECT g, o, k FROM t) a NATURAL INNER JOIN (SELECT g, o, s FROM t) b ORDER BY g, o",
+        // WITHIN GROUP: ISO's spelling of the quantiles.
+        "SELECT g, percentile_cont(0.5) WITHIN GROUP (ORDER BY o) AS a, percentile_disc(0.3) WITHIN GROUP (ORDER BY d) AS b, percentile_cont(0.25) WITHIN GROUP (ORDER BY d ASC) AS c FROM t GROUP BY g ORDER BY g",
+    ];
+}

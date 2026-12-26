@@ -134,6 +134,7 @@ internal enum DecimalOp
     Subtract,
     Multiply,
     Divide,
+    Remainder,
 }
 
 /// <summary>An operand of decimal arithmetic: a register of decimals of <paramref name="Scale"/> places.</summary>
@@ -151,13 +152,22 @@ internal sealed unsafe class DecimalStep(int target, DecimalOp op, DecimalOperan
         {
             DecimalOp.Multiply => DecimalBlocks.Multiply(ref a, ref b, scale - left.Scale - right.Scale, worker.Scratch, out failed),
             DecimalOp.Divide => DecimalBlocks.Divide(ref a, ref b, scale + right.Scale - left.Scale, worker.Scratch, out failed),
+            DecimalOp.Remainder => Remainder(ref a, ref b, worker.Scratch, out failed),
             _ => DecimalBlocks.Add(ref a, scale - left.Scale, ref b, scale - right.Scale, op == DecimalOp.Subtract, worker.Scratch, out failed),
         };
     }
 
+    // No row fails: what is left has no more digits than the operands. Computed at the places of the operand with more of them, then brought to the result's.
+    private ColumnBlock Remainder(ref ColumnBlock a, ref ColumnBlock b, BlockScratch scratch, out ulong* failed)
+    {
+        failed = null;
+        int places = Math.Max(left.Scale, right.Scale);
+        return DecimalBlocks.Remainder(ref a, places - left.Scale, ref b, places - right.Scale, scale - places, scratch);
+    }
+
     protected override string Failure(Worker worker, int row)
     {
-        string sign = op switch { DecimalOp.Add => "+", DecimalOp.Subtract => "-", DecimalOp.Multiply => "*", _ => "/" };
+        string sign = op switch { DecimalOp.Add => "+", DecimalOp.Subtract => "-", DecimalOp.Multiply => "*", DecimalOp.Remainder => "%", _ => "/" };
         return $"{Text(worker, left.Register, left.Scale, row)} {sign} {Text(worker, right.Register, right.Scale, row)} has more than the 38 digits a decimal holds at {scale} decimal places";
     }
 }
@@ -175,6 +185,36 @@ internal sealed unsafe class DecimalCastStep(int target, DecimalOperand source, 
     // A checked rescale fails with a message of the query's language, the same on every engine (the native library's expr.rs has it too).
     protected override string Message(Worker worker, int row, ScalarExpr computed) => !awayFromZero ? base.Message(worker, row, computed)
         : $"The decimal {Failure(worker, row)}, the type the query gives it ({type.Precision - type.Scale} integer digits and {type.Scale} places), where System.Decimal holds up to 7.9e28: the engine's decimals are fixed-point. Compute it as a double, or scale the values down first.";
+}
+
+/// <summary>The midnights of dates as times in <paramref name="unit"/>.</summary>
+internal sealed unsafe class MidnightStep(int target, int dates, TimeUnit unit, ActiveRows? active, ScalarExpr shown) : CheckedStep(target, active, shown)
+{
+    protected override int[] Inputs => [dates];
+
+    protected override ColumnBlock Compute(Worker worker, out ulong* failed) => TemporalBlocks.Midnights(worker.Registers[dates], unit, worker.Scratch, out failed);
+
+    protected override string Failure(Worker worker, int row) => $"The date {Text(worker, dates, 0, row)} days from 1970-01-01 has no time in {unit}s that 64 bits hold";
+}
+
+/// <summary>The dates of times of <paramref name="type"/>.</summary>
+internal sealed unsafe class DateStep(int target, int times, TimestampType type, ActiveRows? active, ScalarExpr shown) : CheckedStep(target, active, shown)
+{
+    protected override int[] Inputs => [times];
+
+    protected override ColumnBlock Compute(Worker worker, out ulong* failed) => TemporalBlocks.Dates(worker.Registers[times], type, worker.Scratch, out failed);
+
+    protected override string Failure(Worker worker, int row) => $"The time {Text(worker, times, 0, row)} {type.Unit}s from 1970-01-01 is on a day no date counts in 32 bits";
+}
+
+/// <summary>Times counted in one unit as counted in another.</summary>
+internal sealed unsafe class TimeUnitStep(int target, int times, TimeUnit from, TimeUnit to, ActiveRows? active, ScalarExpr shown) : CheckedStep(target, active, shown)
+{
+    protected override int[] Inputs => [times];
+
+    protected override ColumnBlock Compute(Worker worker, out ulong* failed) => TemporalBlocks.InUnit(worker.Registers[times], from, to, worker.Scratch, out failed);
+
+    protected override string Failure(Worker worker, int row) => $"The time {Text(worker, times, 0, row)} {from}s from 1970-01-01 has no count in {to}s that 64 bits hold";
 }
 
 /// <summary>Decimals without their last <paramref name="places"/> digits, rounded away.</summary>

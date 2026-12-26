@@ -64,9 +64,9 @@ public class SqlMapTests : IClassFixture<SqlMapTests.Tables>
     public void Gives_DuckDBs_rows(string sql)
     {
         var (dir, catalog) = Data.Value;
-        var expected = TpcdsSqlResultTests.DuckDbRows(dir, sql);
+        var expected = SqlOracle.DuckDbRows(dir, sql);
         var actual = TpcdsSqlResultTests.Run(catalog, sql);
-        var difference = TpcdsSqlResultTests.Difference(expected, actual);
+        var difference = SqlOracle.Difference(expected, actual);
         Assert.True(difference is null, $"{difference}; {expected.Count} rows expected, {actual.Count} given");
     }
 
