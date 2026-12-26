@@ -16,24 +16,43 @@ internal sealed partial class ExpressionBinder
     private const int SumDigits = 19;
 
     /// <summary>
-    /// An aggregate over the columns of <paramref name="scope"/>; null when it is not supported (noted, as <paramref name="whole"/> where that is given).
-    /// A list may be of the rows <paramref name="where"/> is true for alone, and in the order of the keys <paramref name="by"/>.
+    /// A step over the rows of a group as the plan writes it (<see cref="RowStep"/>): its condition, the values taken once or its
+    /// keys as expressions of a row (<paramref name="Of"/>).
     /// </summary>
-    public Aggregate? Aggregate(ScalarExpr.Aggregation e, Scope scope, string node, ScalarExpr? whole = null, ScalarExpr? where = null, ReadOnlySpan<SortOrder> by = default)
+    internal sealed record WrittenStep(RowStepKind Kind, SortOrder[] Of, long Offset = 0, long Length = 0);
+
+    /// <summary>
+    /// An aggregate over the columns of <paramref name="scope"/>; null when it is not supported (noted, as <paramref name="whole"/> where that is given).
+    /// A list may be of the rows <paramref name="where"/> is true for alone, and of what <paramref name="steps"/> leave of those, in the order they put them.
+    /// </summary>
+    public Aggregate? Aggregate(ScalarExpr.Aggregation e, Scope scope, string node, ScalarExpr? whole = null, ScalarExpr? where = null, ReadOnlySpan<WrittenStep> steps = default)
     {
-        // The keys a list's values are put in order by: what rows are sorted by.
-        List<ListKey> keys = [];
-        foreach (SortOrder order in by)
+        List<RowStep> program = [];
+        foreach (WrittenStep step in steps)
         {
-            int key = Bind(order.Expr, scope, node);
-            if (key == None || !CanBeKey(key, node)) return null;
-            if (!e.kind.IsList)
+            if (!e.kind.IsList) return Refused();
+            List<ListKey> columns = [];
+            foreach (SortOrder order in step.Of)
             {
-                Note($"{node}: {ExactExpressions.Text(whole ?? e)}");
-                return null;
+                int column = Bind(order.Expr, scope, node);
+                if (column == None) return null;
+                IArrowType read = TypeOf(column);
+                switch (step.Kind)
+                {
+                    case RowStepKind.Keep when read is not BooleanType:
+                    // (Values that are lists or structs are not told apart here yet.)
+                    case RowStepKind.Once when StorageTypes.Carried(read) is not { } storage || !ListBlocks.HasOrder(storage) && storage != StorageType.Null:
+                        return Refused();
+                    // The keys a list's values are put in order by: what rows are sorted by.
+                    case RowStepKind.Sort when !CanBeKey(column, node):
+                        return null;
+                    // (Values that are all null are in no order.)
+                    case RowStepKind.Sort when read is NullType:
+                        continue;
+                }
+                columns.Add(new(column, PlanBinder.ResultType(ValueTypes.ValueType(read)), new(order.Descending, !order.NullsLast)));
             }
-            // (Values that are all null are in no order.)
-            if (TypeOf(key) is not NullType) keys.Add(new(key, PlanBinder.ResultType(ValueTypes.ValueType(TypeOf(key))), new(order.Descending, !order.NullsLast)));
+            if (step.Kind != RowStepKind.Sort || columns.Count > 0) program.Add(new(step.Kind, [.. columns], step.Offset, step.Length));
         }
         // The condition whose rows alone a list is of.
         int keep = None;
@@ -41,11 +60,7 @@ internal sealed partial class ExpressionBinder
         {
             keep = Bind(where, scope, node);
             if (keep == None) return null;
-            if (!e.kind.IsList || TypeOf(keep) is not (BooleanType or NullType))
-            {
-                Note($"{node}: {ExactExpressions.Text(whole ?? e)}");
-                return null;
-            }
+            if (!e.kind.IsList || TypeOf(keep) is not (BooleanType or NullType)) return Refused();
         }
         int input = None;
         if (!e.kind.IsLen)
@@ -65,7 +80,35 @@ internal sealed partial class ExpressionBinder
             else Note($"{node}: {ExactExpressions.Text(whole)}");
             return null;
         }
-        return new(e.kind, input, from, input == None ? 0 : _registers[input].Digits, type, whole ?? Shown(over)) { Distinct = distinct, Keep = keep, By = [.. keys] };
+        return new(e.kind, input, from, input == None ? 0 : _registers[input].Digits, type, whole ?? Shown(over)) { Distinct = distinct, Keep = keep, Steps = [.. program] };
+
+        Aggregate? Refused()
+        {
+            Note($"{node}: {ExactExpressions.Text(whole ?? e)}");
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Whether computing an expression over the columns of <paramref name="scope"/> may fail the query on a row: what raises, and
+    /// a checked conversion to a type that does not hold every value of its source's (text holds any; a wider integer those of a
+    /// narrower one).
+    /// </summary>
+    public bool MayFail(ScalarExpr expression, Scope scope, string node)
+    {
+        if (ScalarExprOps.raises(expression)) return true;
+        if (!Checks(expression)) return false;
+        return InRegisters(expression, scope, node) is not { } over || Fails(over);
+
+        static bool Checks(ScalarExpr e) => e is ScalarExpr.Cast { isStrict: true } || ScalarExprOps.children(e).Any(Checks);
+
+        bool Fails(ScalarExpr e) =>
+            e is ScalarExpr.Cast { isStrict: true } c && !(c.targetType is LogicalType.Arrow { arrowType: var to } && TypeOf(c.expr) is { } from && Holds(to, from)) || ScalarExprOps.children(e).Any(Fails);
+
+        static bool Holds(IArrowType to, IArrowType from) => to is StringType or StringViewType or LargeStringType
+            || from is IntegerType narrow && to is IntegerType wide && (narrow.IsSigned == wide.IsSigned ? wide.BitWidth >= narrow.BitWidth : !narrow.IsSigned && wide.BitWidth > narrow.BitWidth)
+            || from is BooleanType && to is BooleanType or IntegerType
+            || from is FloatType or HalfFloatType or DoubleType && to is DoubleType;
     }
 
     private static bool Aggregates(AggKind kind, IArrowType type)

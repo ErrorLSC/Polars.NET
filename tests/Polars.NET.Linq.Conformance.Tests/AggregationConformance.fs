@@ -118,6 +118,43 @@ let ``A group's list over steps is in the order of its keys, of each value once,
             2L; null; 6L; null; null
             0L; null; null; null; null ] ]
 
+/// The steps of a group's list run in the order they are written, each over the rows the steps before it left, as they
+/// left them: a condition after some rows were taken by their number, an order after that, rows counted from the end
+/// (`Slice` from an offset below 0: so many before the end, the offset and the end both kept within the rows), the first
+/// row of each value of rows turned around (by another value than the list's), a condition after it.
+[<Fact>]
+let ``The steps of a group's list run in the order they are written`` () =
+    let t = Tables()
+    let row k v w = { K = k; V = v; W = w }
+    let rows = [| row 1L (n 10L) (n 2L); row 2L nul (n 5L); row 1L (n 20L) nul; row 2L (n 6L) (n 5L); row 1L (n 30L) (n 1L); row 2L (n 7L) (n 3L); row 1L (n 40L) (n 2L) |]
+    let by (keys: (ScalarExpr * bool * bool) list) (value: ScalarExpr) = ScalarExpr.SortBy(value, keys |> List.map (fun (key, descending, nullsLast) -> { Expr = key; Descending = descending; NullsLast = nullsLast }))
+    let listed (rows: ScalarExpr) = fn ScalarFunction.Implode [ rows; ScalarExpr.Literal(LiteralValue.Bool true) ]
+    let some (value: ScalarExpr) = ScalarExpr.Slice(value, 1L, 3u)
+    let firstTwo (value: ScalarExpr) = ScalarExpr.Slice(by [ col "W", false, false ] value, 0L, 2u)
+    let turned (value: ScalarExpr) = fn ScalarFunction.ReverseRows [ value ]
+    let once (value: ScalarExpr) = fn ScalarFunction.Filter [ value; fn ScalarFunction.IsFirstDistinct [ col "W" ] ]
+    let lists =
+        [ fn ScalarFunction.Filter [ some (col "V"); bin BinaryOp.Gt (some (col "W")) (i64 1L) ] |> listed
+          by [ firstTwo (col "V"), true, false ] (firstTwo (col "V")) |> listed
+          ScalarExpr.Slice(col "V", -3L, 2u) |> listed
+          fn ScalarFunction.Filter [ turned (col "V"); fn ScalarFunction.IsFirstDistinct [ turned (col "W") ] ] |> listed
+          fn ScalarFunction.Filter [ once (col "V"); once (bin BinaryOp.Gt (col "W") (i64 1L)) ] |> listed ]
+    let items (list: ScalarExpr) = [ fn ScalarFunction.ListLen [ list ]; yield! [ 0L .. 2L ] |> List.map (fun i -> fn ScalarFunction.ListGet [ list; i64 i ]) ]
+    let columns = lists |> List.collect items |> List.mapi (fun i e -> $"c{i}", e)
+    Conformance.rowsInOrder t (LogicalPlan.GroupBy(t.Scan rows, [ col "K" ], columns, None, true))
+        [ [ 1L
+            1L; 40L; null; null
+            2L; 30L; 20L; null
+            2L; 20L; 30L; null
+            3L; 40L; 30L; 20L
+            1L; 10L; null; null ]
+          [ 2L
+            2L; 6L; 7L; null
+            2L; null; 7L; null
+            2L; null; 6L; null
+            2L; 7L; 6L; null
+            2L; null; 7L; null ] ]
+
 /// A condition that asks a subquery, under an aggregate of the rows it holds for: the value, also one computed from
 /// what the filter leaves, and the condition are each a value of a row (the subquery is evaluated for each row of the
 /// group's input, never for a group).

@@ -190,6 +190,44 @@ internal static unsafe partial class ListBlocks
         return kept;
     }
 
+    /// <summary>
+    /// Of the items numbered <paramref name="numbers"/> (of one flat block, in an order of their own) each value once (equal by
+    /// <see cref="Compare"/>: a null and a null too): of equal ones the first in that order stays, and those that stay keep
+    /// that order, at the front of <paramref name="numbers"/>. How many they are. <paramref name="room"/> holds as many numbers.
+    /// </summary>
+    public static int Once(in ColumnBlock items, Span<int> numbers, Span<int> room)
+    {
+        int count = numbers.Length;
+        if (count <= 1) return count;
+        if (items.Storage == StorageType.Null) return 1; // one value, the null
+        Span<int> places = room[..count];
+        for (int k = 0; k < count; k++) places[k] = k;
+        int kept = 0;
+        fixed (int* numbered = numbers)
+        {
+            places.Sort(new ByNumbered(items, numbered));
+            for (int k = 0; k < count; k++)
+            {
+                if (k == 0 || Compare(items, numbered[places[k - 1]], items, numbered[places[k]]) != 0) places[kept++] = places[k];
+            }
+        }
+        places = places[..kept];
+        places.Sort();
+        // (A place is never before the one it goes to.)
+        for (int k = 0; k < kept; k++) numbers[k] = numbers[places[k]];
+        return kept;
+    }
+
+    // Places in a run of numbered items: in the order of the items' rule, equal ones in that of their places.
+    private readonly struct ByNumbered(ColumnBlock items, int* numbers) : IComparer<int>
+    {
+        public int Compare(int x, int y)
+        {
+            int order = ListBlocks.Compare(items, numbers[x], items, numbers[y]);
+            return order != 0 ? order : x.CompareTo(y);
+        }
+    }
+
     /// <summary>How two lists are put together: <see cref="Together"/>.</summary>
     public enum SetKind
     {

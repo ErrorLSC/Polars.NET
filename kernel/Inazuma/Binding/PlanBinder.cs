@@ -1022,9 +1022,9 @@ internal sealed partial class PlanBinder
                 }
                 // A list of some of the group's rows, in an order of its own, of each value once (`Implode` over the steps, or `List` over them).
                 case ScalarExpr.Function { func.IsImplode: true, args: { Length: 1 } or [_, ScalarExpr.Literal { value: LiteralValue.Bool }] } listed when ListOf(listed.args.Head) is { } rows:
-                    return Listed(rows, listed.returnType);
+                    return Listed(rows, e);
                 case ScalarExpr.Aggregation { kind.IsList: true, isDistinct: false, expr.Value: var written } when (Step(written) is not null || Where(written) is not null) && ListOf(written) is { } rows:
-                    return Listed(rows, LogicalTypes.ListOfUnknown);
+                    return Listed(rows, e);
                 case ScalarExpr.Aggregation a:
                 {
                     if (input.Expressions.Aggregate(a, input.Scope, node) is not { } aggregate)
@@ -1073,34 +1073,44 @@ internal sealed partial class PlanBinder
             return ScalarExpr.NewColumn(AggregateName(known));
         }
 
-        // A list of the values of some of a group's rows, in an order of its own, and what is made of it then.
-        ScalarExpr Listed(ListRows rows, LogicalType type)
+        // A list of the values of what steps leave of a group's rows, in the order they put them.
+        ScalarExpr Listed(ListRows rows, ScalarExpr whole)
         {
             ScalarExpr none = ScalarExpr.NewLiteral(LiteralValue.NewNull(LogicalTypes.Null));
-            // A value and a key are those of the rows kept alone: what fails on a row left out (a checked conversion) does not fail the query.
-            ScalarExpr Read(ScalarExpr of) => rows.Condition is null ? of : ScalarExpr.NewConditional(rows.Condition, of, none);
+            // A value, a key and a condition are those of the rows kept alone: what fails on a row left out (a checked conversion) does
+            // not fail the query. A row a condition is not true for reaches no later step; which rows a slice or the first of each
+            // value leave is known of no row alone, and what could fail behind one is not computed.
+            ScalarExpr? holds = rows.Condition;
+            ScalarExpr Read(ScalarExpr of) => holds is null ? of : ScalarExpr.NewConditional(holds, of, none);
+            List<ExpressionBinder.WrittenStep> steps = [];
+            bool leftByNumber = false;
+            // (What a step before read is computed on those rows already: it fails on none that a later step leaves out.)
+            List<ScalarExpr> read = [];
+            bool Fails(ScalarExpr of) => leftByNumber && !read.Contains(of) && input.Expressions.MayFail(of, input.Scope, node);
+            foreach (ExpressionBinder.WrittenStep step in rows.Steps)
+            {
+                if (step.Of.Any(o => Fails(o.Expr))) return Refused();
+                read.AddRange(step.Of.Select(static o => o.Expr));
+                // (A key that is one value orders nothing.)
+                SortOrder[] of = [.. step.Of.Where(o => step.Kind != RowStepKind.Sort || o.Expr is not ScalarExpr.Literal).Select(o => new SortOrder(Read(o.Expr), o.Descending, o.NullsLast))];
+                if (step.Kind != RowStepKind.Sort || of.Length > 0) steps.Add(step with { Of = of });
+                if (step.Kind == RowStepKind.Keep) holds = holds is null ? step.Of[0].Expr : ScalarExpr.NewConditional(holds, step.Of[0].Expr, ScalarExpr.NewLiteral(LiteralValue.NewBool(false)));
+                leftByNumber |= step.Kind is RowStepKind.Slice or RowStepKind.Once;
+            }
+            // (The value is that of the rows all the steps leave.)
+            if (Fails(rows.Value)) return Refused();
             var list = (ScalarExpr.Aggregation)ScalarExpr.NewAggregation(AggKind.List, FSharpOption<ScalarExpr>.Some(Read(rows.Value)), false);
-            // (A key that is one value orders nothing.)
-            SortOrder[] by = [.. rows.By.Where(static k => k.Expr is not ScalarExpr.Literal).Select(k => new SortOrder(Read(k.Expr), k.Descending, k.NullsLast))];
-            ScalarExpr made;
-            if (rows.Condition is null && by.Length == 0) made = Map(list);
-            else if (input.Expressions.Aggregate(list, input.Scope, node, ScalarExpr.NewAggregation(AggKind.List, FSharpOption<ScalarExpr>.Some(rows.Written), false), rows.Condition, by) is { } aggregate) made = Known(aggregate);
-            else
+            if (rows.Condition is null && steps.Count == 0) return Map(list);
+            if (input.Expressions.Aggregate(list, input.Scope, node, ScalarExpr.NewAggregation(AggKind.List, FSharpOption<ScalarExpr>.Some(rows.Written), false), rows.Condition, [.. steps]) is { } aggregate) return Known(aggregate);
+            supported = false;
+            return list;
+
+            ScalarExpr Refused()
             {
+                Refuse(whole);
                 supported = false;
-                return list;
+                return whole;
             }
-            foreach (ListStep step in rows.Then)
-            {
-                made = step.Kind switch
-                {
-                    ListStepKind.Once => ScalarExpr.NewFunction(ScalarFunction.ListUnique, ListModule.OfArray([made]), type),
-                    ListStepKind.Backwards => ScalarExpr.NewFunction(ScalarFunction.ListReverse, ListModule.OfArray([made]), type),
-                    ListStepKind.Last => ScalarExpr.NewFunction(ScalarFunction.ListTail, ListModule.OfArray([made, ScalarExpr.NewLiteral(LiteralValue.NewInt64(step.Length))]), type),
-                    _ => ScalarExpr.NewFunction(ScalarFunction.ListSlice, ListModule.OfArray([made, ScalarExpr.NewLiteral(LiteralValue.NewInt64(step.Offset)), ScalarExpr.NewLiteral(LiteralValue.NewInt64(step.Length))]), type),
-                };
-            }
-            return made;
         }
 
         void Note(string part)
@@ -1119,17 +1129,12 @@ internal sealed partial class PlanBinder
 
     private static bool IsExtreme(AggKind kind) => kind.IsMin || kind.IsMax || kind.IsMinNanLargest || kind.IsMaxNanLargest;
 
-    /// <summary>What is made of a group's list once its values lie in their order: each item once, the items backwards, some of them by their number from the start, or the last ones.</summary>
-    private enum ListStepKind { Once, Backwards, Some, Last }
-
-    private readonly record struct ListStep(ListStepKind Kind, long Offset = 0, long Length = 0);
-
     /// <summary>
-    /// The rows of a group a list is of (SEMANTICS.md, "A group's values as a list"): the value of each, the condition whose rows
-    /// alone are taken (null: all), the keys they are put in order by (none: as the rows come), and what is made of the list then,
-    /// step by step. <paramref name="Written"/> is the value with the steps up to the order, as the plan has them.
+    /// The rows of a group a list is of (SEMANTICS.md, "A group's list over steps"): the value of each, the condition whose rows
+    /// alone are taken (null: all; the conditions the steps begin with), and the steps behind it as they are written, the first to
+    /// run first, their conditions, keys and values as each row has them. <paramref name="Written"/> is the value under all the steps, as the plan has it.
     /// </summary>
-    private sealed record ListRows(ScalarExpr Value, ScalarExpr? Condition, SortOrder[] By, ListStep[] Then, ScalarExpr Written);
+    private sealed record ListRows(ScalarExpr Value, ScalarExpr? Condition, ExpressionBinder.WrittenStep[] Steps, ScalarExpr Written);
 
     /// <summary>What a step over the rows of a sequence is over (the rows left by `Filter`, put in order by `SortBy`, counted off by `Slice`, turned by `ReverseRows`); null: the expression is no such step.</summary>
     private static ScalarExpr? Step(ScalarExpr e) => e switch
@@ -1142,17 +1147,17 @@ internal sealed partial class PlanBinder
     };
 
     /// <summary>
-    /// The list that <c>Implode</c> (or <c>List</c>) over a value of each row is, the value under steps or not: the rows a condition holds
-    /// for (`Filter`; one inside another: those both hold for), each value once (`Filter` by `IsFirstDistinct` of the value itself:
-    /// the list's items once, in the order of their first places), in the order of keys (`SortBy`), some by their number (`Slice` from
-    /// the start) and backwards (`ReverseRows`). A condition and a key are written as the value is, under the steps before theirs, step
-    /// for step (a column under none of them only where those steps are conditions), and are read as each row's. Null for what is not built: a condition or keys after rows were left out by their number or turned, a
-    /// condition after each value was taken once, keys other than the value itself after that, rows counted from the end but the last ones.
+    /// The list that <c>Implode</c> (or <c>List</c>) over a value of each row is, the value under steps or not, each over the rows the
+    /// steps before it left, in the order they put them: the rows a condition holds for (`Filter`), the first row of each value
+    /// (`Filter` by `IsFirstDistinct`), the rows in the order of keys (`SortBy`; one right over another: by its own keys first), some
+    /// by their number (`Slice`; an offset below 0 counts from the end) and backwards (`ReverseRows`). A condition, a key and the
+    /// values taken once are written as the value is, under the steps before theirs, step for step (a column under none of them only
+    /// where those steps are conditions), and are read as each row's. Null for what is no such list.
     /// </summary>
     private static ListRows? ListOf(ScalarExpr e)
     {
         // A value computed from those of the rows a condition holds for (`g.Where(p).Select(x => (long)x.A)`): the computed values of those rows.
-        if (Step(e) is null) return Where(e) is var (computed, holds) ? new(computed, holds, [], [], e) : IsOfARow(e) ? new(e, null, [], [], e) : null;
+        if (Step(e) is null) return Where(e) is var (computed, holds) ? new(computed, holds, [], e) : IsOfARow(e) ? new(e, null, [], e) : null;
         // The steps, the first to run first.
         List<ScalarExpr> steps = [];
         ScalarExpr value = e;
@@ -1160,55 +1165,46 @@ internal sealed partial class PlanBinder
         steps.Reverse();
         if (!IsOfARow(value)) return null;
         ScalarExpr? condition = null;
-        List<SortOrder> by = [];
-        List<ListStep> then = [];
-        bool once = false; // each value once, before any order
-        ScalarExpr written = value;
+        List<ExpressionBinder.WrittenStep> then = [];
         for (int depth = 0; depth < steps.Count; depth++)
         {
             switch (steps[depth])
             {
                 case ScalarExpr.Function { func.IsFilter: true, args: [_, ScalarExpr.Function { func.IsIsFirstDistinct: true, args: [var first] }] }:
-                    if (Under(first, depth) is not { } distinct || !distinct.Equals(value)) return null;
-                    if (by.Count == 0 && then.Count == 0) once = true;
-                    else then.Add(new(ListStepKind.Once));
+                    if (Under(first, depth) is not { } distinct) return null;
+                    then.Add(new(RowStepKind.Once, [new(distinct, false, false)]));
                     break;
                 case ScalarExpr.Function { func.IsFilter: true, args: [_, var kept] }:
-                    if (once || by.Count > 0 || then.Count > 0 || Under(kept, depth) is not { } also) return null;
+                    if (Under(kept, depth) is not { } also) return null;
+                    // The conditions before any other step leave their rows out as the values come: no value of those is kept.
                     // (The second is computed on the rows the first left alone: what it would fail on elsewhere does not fail the query.)
-                    condition = condition is null ? also : ScalarExpr.NewConditional(condition, also, ScalarExpr.NewLiteral(LiteralValue.NewBool(false)));
+                    if (then.Count == 0) condition = condition is null ? also : ScalarExpr.NewConditional(condition, also, ScalarExpr.NewLiteral(LiteralValue.NewBool(false)));
+                    else then.Add(new(RowStepKind.Keep, [new(also, false, false)]));
                     break;
                 case ScalarExpr.SortBy { by: var orders }:
                 {
-                    if (then.Count > 0) return null;
                     List<SortOrder> keys = [];
                     foreach (SortOrder order in orders)
                     {
-                        // (Of values taken once the order is that of the values themselves: any other key would be the first row's.)
-                        if (Under(order.Expr, depth) is not { } key || once && !key.Equals(value)) return null;
+                        if (Under(order.Expr, depth) is not { } key) return null;
                         keys.Add(new(key, order.Descending, order.NullsLast));
                     }
                     // A later order is the first: rows it ties stay as the earlier one put them.
-                    by.InsertRange(0, keys);
+                    if (then is [.., { Kind: RowStepKind.Sort } before]) then[^1] = before with { Of = [.. keys, .. before.Of] };
+                    else then.Add(new(RowStepKind.Sort, [.. keys]));
                     break;
                 }
-                case ScalarExpr.Slice { offset: >= 0 and var offset, length: var length }:
-                    then.Add(new(ListStepKind.Some, offset, length));
-                    break;
-                // The last rows, all of them (`g.TakeLast(n)`: from the n-th from the end on, n at most).
-                case ScalarExpr.Slice { offset: < 0 and var offset, length: var length } when length >= -offset:
-                    then.Add(new(ListStepKind.Last, 0, -offset));
+                case ScalarExpr.Slice { offset: var offset, length: var length }:
+                    then.Add(new(RowStepKind.Slice, [], offset, length));
                     break;
                 case ScalarExpr.Function { func.IsReverseRows: true }:
-                    then.Add(new(ListStepKind.Backwards));
+                    then.Add(new(RowStepKind.Reverse, []));
                     break;
                 default:
                     return null;
             }
-            if (then.Count == 0) written = steps[depth];
         }
-        if (once) then.Insert(0, new(ListStepKind.Once));
-        return new(value, condition, [.. by], [.. then], written);
+        return new(value, condition, [.. then], e);
 
         // A value written under the first `depth` steps (as the list's is, step for step, or a computation over such values), as each row has it.
         ScalarExpr? Under(ScalarExpr part, int depth)
@@ -1254,7 +1250,7 @@ internal sealed partial class PlanBinder
         ScalarExpr Whole(ScalarExpr part)
         {
             if (part is not ScalarExpr.Function { func.IsFilter: true }) return ScalarExprOps.mapChildren(FuncConvert.FromFunc<ScalarExpr, ScalarExpr>(Whole), part);
-            if (ListOf(part) is not { Condition: { } kept, By: [], Then: [] } rows)
+            if (ListOf(part) is not { Condition: { } kept, Steps: [] } rows)
             {
                 one = false;
                 return part;

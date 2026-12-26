@@ -20,21 +20,27 @@ internal sealed unsafe partial class AggregateTable
     /// take the rows of a group in any order, and tables are merged in any. Once a group has all its rows its values are put in the
     /// order of their places and the lists are made (<see cref="Pick"/>): one batch of a column of lists, read as any other.
     /// Until then the values only grow, as those of a median do (<see cref="HeldValues"/>). With <paramref name="keep"/> (the
-    /// column of a condition; -1: none) the values of the rows it is true for alone are kept. With keys (<paramref name="by"/>: each
-    /// a column) a group's values are put in the order of those, as the rows of a sort are (<see cref="RowSort"/>: the same
-    /// places of nulls, the same order of values), values equal in all keys in the order of their rows: the keys are kept beside
-    /// the values, and are what the values are sorted by once they lie group after group in the order of the rows.
+    /// column of a condition; -1: none) the values of the rows it is true for alone are kept. With <paramref name="steps"/> the
+    /// list is of the rows those leave of a group, in the order they put them (<see cref="RowStep"/>): the columns they read (a
+    /// condition, keys, the values taken once) are kept beside the values, each once, and once the values lie group after group in
+    /// the order of the rows the steps run over each group's run of row numbers (<see cref="Run"/>); the values are taken by
+    /// what is left of the numbers, once. Keys order as the rows of a sort are ordered (<see cref="RowSort"/>: the same places of
+    /// nulls, the same order of values, rows equal in all keys as they were).
     /// </summary>
-    private sealed class Listed(int input, int keep, ListKey[] by, IArrowType item, bool keyed, ScalarExpr shown) : Collected(input)
+    private sealed class Listed(int input, int keep, RowStep[] steps, IArrowType item, bool keyed, ScalarExpr shown) : Collected(input)
     {
         /// <summary>The column of the condition whose rows alone are listed; -1: every row.</summary>
         public int Keep => keep;
 
-        /// <summary>The columns a group's values are put in order by, and how; none: in the order of the rows.</summary>
-        public ListKey[] By => by;
+        /// <summary>The steps over a group's rows, over the columns of the sink's inputs; none: every row, in the order of the rows.</summary>
+        public RowStep[] Steps => steps;
 
-        private readonly Schema _values = new([new Field("item", item, true), .. by.Select(static (k, i) => new Field($"key {i}", k.Type, true))], null);
-        private readonly ColumnBlock[] _row = new ColumnBlock[1 + by.Length]; // a block of values and of each key, as they are appended
+        private readonly ListKey[] _beside = Beside(steps, input); // the columns of the steps other than the values
+        private readonly RowStep[] _program = [.. steps.Select(s => s.Over(r => r == input ? 0 : 1 + System.Array.FindIndex(Beside(steps, input), k => k.Register == r)))]; // over the columns as they are kept
+        private readonly Schema _values = new([new Field("item", item, true), .. Beside(steps, input).Select(static (k, i) => new Field($"beside {i}", k.Type, true))], null);
+        private readonly ColumnBlock[] _row = new ColumnBlock[1 + Beside(steps, input).Length]; // a block of values and of each column beside them, as they are appended
+
+        private static ListKey[] Beside(RowStep[] steps, int input) => [.. steps.SelectMany(static s => s.Columns).Where(k => k.Register != input).DistinctBy(static k => k.Register)];
         private readonly Schema _made = new([new Field("list", new ListType(item), true)], null);
         private readonly List<RecordBatch> _pieces = []; // the values, one piece behind another, but for those still being appended
         private readonly object _gate = new();
@@ -62,13 +68,13 @@ internal sealed unsafe partial class AggregateTable
         public override int Of(AggKind kind) => 0;
 
         public override void Add(in ColumnBlock block, int* groups, int only, int rows, Int128 first, Int128* places, BlockScratch scratch) =>
-            throw new InvalidOperationException("A group's list takes its values with their keys.");
+            throw new InvalidOperationException("A group's list takes its values with the columns of its steps.");
 
-        /// <summary>Takes the values of a block's rows (<paramref name="columns"/>: the sink's inputs), of those the condition is true for where there is one, with their keys.</summary>
+        /// <summary>Takes the values of a block's rows (<paramref name="columns"/>: the sink's inputs), of those the condition is true for where there is one, with the columns the steps read.</summary>
         public void Add(ReadOnlySpan<ColumnBlock> columns, int* groups, int only, int rows, Int128 first, Int128* places, BlockScratch scratch)
         {
             _row[0] = columns[Input];
-            for (int k = 0; k < by.Length; k++) _row[1 + k] = columns[by[k].Register];
+            for (int k = 0; k < _beside.Length; k++) _row[1 + k] = columns[_beside[k].Register];
             if (keep >= 0) AddTrue(columns[keep], groups, only, rows, first, places, scratch);
             else AddAll(groups, only, rows, first, places, scratch);
         }
@@ -333,8 +339,24 @@ internal sealed unsafe partial class AggregateTable
                 {
                     read.Open([.. Enumerable.Range(0, values.ColumnCount).Select(values.Column)], views: true);
                     items = read.Block(0, 0, _length, scratch);
-                    using NativeArray<int>? ordered = by.Length > 0 && _length > 1 ? InOrder(read, taken, scratch) : null;
-                    if ((ordered ?? taken) is { } rows) items = BlockKernels.Take(items, rows.Pointer, _length, nullRows: false, scratch);
+                    if (_program.Length == 0)
+                    {
+                        if (taken is not null) items = BlockKernels.Take(items, taken.Pointer, _length, nullRows: false, scratch);
+                    }
+                    else
+                    {
+                        using NativeArray<int> rows = new(Math.Max(1, _length));
+                        Span<int> numbers = rows.AsSpan(0, _length);
+                        if (taken is not null) taken.AsSpan(0, _length).CopyTo(numbers);
+                        else
+                        {
+                            for (int v = 0; v < numbers.Length; v++) numbers[v] = v;
+                        }
+                        int left = Run(read, numbers, offsets, scratch);
+                        bool asTheyLie = left == _length;
+                        for (int v = 0; v < left && asTheyLie; v++) asTheyLie = numbers[v] == v;
+                        if (!asTheyLie) items = BlockKernels.Take(items, rows.Pointer, left, nullRows: false, scratch);
+                    }
                 }
                 _lists = Made(new ColumnBlock { Storage = StorageType.List, Values = ends.Pointer, Length = count, Entries = &items }, scratch);
             }
@@ -342,48 +364,111 @@ internal sealed unsafe partial class AggregateTable
         }
 
         /// <summary>
-        /// The values to take, one after another, for each group's to lie in the order of its keys, those equal in all of them in
-        /// the order of their rows; null: the values taken as <paramref name="taken"/> says (group after group, each group's in the order
-        /// of its rows; null: as they lie) are in that order already. The keys are sorted as the columns of rows are, behind the
-        /// group's number: a sort that keeps tied rows as they came keeps them in the order of the rows.
+        /// Runs the steps over the rows of each group: <paramref name="rows"/> holds the numbers of the values group after group, each
+        /// group's in the order of its rows, and <paramref name="offsets"/> where each group's begin (one more than there are groups).
+        /// Each step leaves some of a group's numbers, in an order, at the front of what the groups together took before it; both
+        /// are as the last step leaves them. How many numbers are left.
         /// </summary>
-        private NativeArray<int>? InOrder(ArrowBlocks read, NativeArray<int>? taken, BlockScratch scratch)
+        private int Run(ArrowBlocks read, Span<int> rows, Span<int> offsets, BlockScratch scratch)
         {
-            int length = _length, first = keyed ? 1 : 0;
-            ColumnBlock[] keys = new ColumnBlock[first + by.Length];
-            if (keyed) keys[0] = ColumnBlock.Flat(StorageType.Int32, _groupOf.Pointer, null, length);
-            for (int k = 0; k < by.Length; k++)
+            int groups = offsets.Length - 1, all = rows.Length;
+            using NativeArray<int> room = new(Math.Max(1, all));
+            foreach (RowStep step in _program)
             {
-                ColumnBlock key = read.Block(1 + k, 0, length, scratch);
-                keys[first + k] = taken is null ? key : BlockKernels.Take(key, taken.Pointer, length, nullRows: false, scratch);
+                int left = offsets[groups], at = 0, start = 0;
+                switch (step.Kind)
+                {
+                    case RowStepKind.Keep:
+                    {
+                        // The rows the condition is true for (not false, not null): `True`, by the numbers.
+                        ColumnBlock condition = BlockKernels.Flatten(read.Block(step.Columns[0].Register, 0, all, scratch), StorageType.Bit, scratch);
+                        ulong* bits = condition.Bits.IsEmpty ? null : (ulong*)condition.Values, valid = condition.Valid;
+                        for (int g = 0; g < groups; g++)
+                        {
+                            int end = offsets[g + 1];
+                            offsets[g] = at;
+                            for (int v = start; v < end; v++)
+                            {
+                                int row = rows[v];
+                                if (bits != null && (bits[row >> 6] >> (row & 63) & 1) != 0 && (valid == null || (valid[row >> 6] >> (row & 63) & 1) != 0)) rows[at++] = row;
+                            }
+                            start = end;
+                        }
+                        break;
+                    }
+                    case RowStepKind.Once:
+                    {
+                        ColumnBlock block = read.Block(step.Columns[0].Register, 0, all, scratch);
+                        ColumnBlock values = block.Storage == StorageType.Null ? block : BlockKernels.Flatten(block, block.Storage, scratch);
+                        for (int g = 0; g < groups; g++)
+                        {
+                            int end = offsets[g + 1];
+                            offsets[g] = at;
+                            int kept = ListBlocks.Once(values, rows[start..end], room.AsSpan(0, end - start));
+                            rows.Slice(start, kept).CopyTo(rows[at..]);
+                            at += kept;
+                            start = end;
+                        }
+                        break;
+                    }
+                    case RowStepKind.Sort:
+                        if (left > 1) InOrder(read, step.Columns, rows[..left], offsets, room.AsSpan(0, left), scratch);
+                        continue;
+                    case RowStepKind.Slice:
+                        for (int g = 0; g < groups; g++)
+                        {
+                            int end = offsets[g + 1];
+                            offsets[g] = at;
+                            // From the offset on (below 0: so many before the end), so many at most: what of that the group has.
+                            long count = end - start, from = step.Offset < 0 ? step.Offset + count : step.Offset, to = from > long.MaxValue - step.Length ? long.MaxValue : from + step.Length;
+                            (from, to) = (Math.Clamp(from, 0, count), Math.Clamp(to, 0, count));
+                            if (to > from)
+                            {
+                                rows.Slice(start + (int)from, (int)(to - from)).CopyTo(rows[at..]);
+                                at += (int)(to - from);
+                            }
+                            start = end;
+                        }
+                        break;
+                    case RowStepKind.Reverse:
+                        for (int g = 0; g < groups; g++) rows[offsets[g]..offsets[g + 1]].Reverse();
+                        continue;
+                    default:
+                        throw new InvalidOperationException($"A step over a group's rows: {step.Kind}.");
+                }
+                offsets[groups] = at;
             }
-            Schema schema = new([.. keyed ? [new Field("group", Int32Type.Default, false)] : (ReadOnlySpan<Field>)[], .. by.Select(static (k, i) => new Field($"key {i}", k.Type, true))], null);
+            return offsets[groups];
+        }
+
+        /// <summary>
+        /// Puts each group's numbers (<paramref name="rows"/>, the groups beginning at <paramref name="offsets"/>) in the order of the
+        /// keys, those equal in all of them as they were. The keys are sorted as the columns of rows are, behind the group's number:
+        /// a sort that keeps tied rows as they came.
+        /// </summary>
+        private void InOrder(ArrowBlocks read, ListKey[] by, Span<int> rows, ReadOnlySpan<int> offsets, Span<int> order, BlockScratch scratch)
+        {
+            int length = rows.Length, groups = offsets.Length - 1, first = groups > 1 ? 1 : 0;
+            ColumnBlock[] keys = new ColumnBlock[first + by.Length];
+            using NativeArray<int> groupOf = new(first == 0 ? 1 : length);
+            if (first > 0)
+            {
+                for (int g = 0; g < groups; g++) groupOf.AsSpan(offsets[g], offsets[g + 1] - offsets[g]).Fill(g);
+                keys[0] = ColumnBlock.Flat(StorageType.Int32, groupOf.Pointer, null, length);
+            }
+            fixed (int* numbers = rows)
+            {
+                for (int k = 0; k < by.Length; k++) keys[first + k] = BlockKernels.Take(read.Block(by[k].Register, 0, _length, scratch), numbers, length, nullRows: false, scratch);
+            }
+            Schema schema = new([.. first > 0 ? [new Field("group", Int32Type.Default, false)] : (ReadOnlySpan<Field>)[], .. by.Select(static (k, i) => new Field($"key {i}", k.Type, true))], null);
             using BlockAppender appender = new(schema);
             appender.Append(keys, length, scratch, share: false);
             using RecordBatch batch = appender.Take();
-            NativeArray<int> order = new(length);
-            try
-            {
-                // (One thread's: the groups of a table's parts are picked by several at a time.)
-                using SortColumns columns = new(Enumerable.Range(0, batch.ColumnCount).Select(batch.Column), 1);
-                if (RowSort.Order(columns.Columns, [.. keyed ? [default] : (ReadOnlySpan<SortKey>)[], .. by.Select(static k => k.Order)], length, order.AsSpan(0, length), 1))
-                {
-                    order.Dispose();
-                    return null;
-                }
-                if (taken is not null)
-                {
-                    Span<int> rows = order.AsSpan(0, length);
-                    ReadOnlySpan<int> from = taken.AsSpan(0, length);
-                    for (int i = 0; i < rows.Length; i++) rows[i] = from[rows[i]];
-                }
-                return order;
-            }
-            catch
-            {
-                order.Dispose();
-                throw;
-            }
+            // (One thread's: the groups of a table's parts are picked by several at a time.)
+            using SortColumns columns = new(Enumerable.Range(0, batch.ColumnCount).Select(batch.Column), 1);
+            if (RowSort.Order(columns.Columns, [.. first > 0 ? [default] : (ReadOnlySpan<SortKey>)[], .. by.Select(static k => k.Order)], length, order, 1)) return;
+            for (int i = 0; i < length; i++) order[i] = rows[order[i]];
+            order.CopyTo(rows);
         }
 
         // A batch of the lists of a block.

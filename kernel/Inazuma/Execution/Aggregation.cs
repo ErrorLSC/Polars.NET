@@ -18,8 +18,60 @@ namespace Kaminari.Inazuma.Execution;
 /// <summary>A key rows are grouped by: its register, the type of its values and how they are stored.</summary>
 internal readonly record struct GroupKey(int Register, IArrowType Type, StorageType Storage);
 
-/// <summary>A key a group's list is put in order by: its register, the type its values are kept as, and its direction.</summary>
+/// <summary>A column a step over a group's rows reads (a key they are put in order by, a condition, the values taken once): its register, the type its values are kept as, and for a key its direction.</summary>
 internal readonly record struct ListKey(int Register, IArrowType Type, SortKey Order);
+
+/// <summary>What a step over the rows of a group does (<see cref="RowStep"/>).</summary>
+internal enum RowStepKind : byte
+{
+    /// <summary>The rows a condition is true for stay (not those it is false or null for).</summary>
+    Keep,
+
+    /// <summary>Of rows with equal values the first stays (a null is a value).</summary>
+    Once,
+
+    /// <summary>The rows in the order of keys, as a sort puts rows: those equal in all of them as they were.</summary>
+    Sort,
+
+    /// <summary>Some rows by their number: from <see cref="RowStep.Offset"/> on (below 0: counted from the end), <see cref="RowStep.Length"/> at most.</summary>
+    Slice,
+
+    /// <summary>The rows from the last to the first.</summary>
+    Reverse,
+}
+
+/// <summary>
+/// A step over the rows of a group before their values are a list, over the rows the steps before it left, in the order
+/// those put them (SEMANTICS.md, "A group's list over steps"). <paramref name="Columns"/>: the condition, the values
+/// taken once, or the keys.
+/// </summary>
+internal sealed record RowStep(RowStepKind Kind, ListKey[] Columns, long Offset = 0, long Length = 0)
+{
+    /// <summary>Whether another is the same step over the same columns.</summary>
+    public bool IsSameAs(RowStep other)
+    {
+        if (Kind != other.Kind || Offset != other.Offset || Length != other.Length || Columns.Length != other.Columns.Length) return false;
+        for (int c = 0; c < Columns.Length; c++)
+        {
+            if (Columns[c].Register != other.Columns[c].Register || Columns[c].Order != other.Columns[c].Order) return false;
+        }
+        return true;
+    }
+
+    /// <summary>The same step over the columns under other numbers.</summary>
+    public RowStep Over(Func<int, int> numbered) => this with { Columns = [.. Columns.Select(k => k with { Register = numbered(k.Register) })] };
+
+    /// <summary>Whether two programs are one.</summary>
+    public static bool AreSame(ReadOnlySpan<RowStep> some, ReadOnlySpan<RowStep> others)
+    {
+        if (some.Length != others.Length) return false;
+        for (int s = 0; s < some.Length; s++)
+        {
+            if (!some[s].IsSameAs(others[s])) return false;
+        }
+        return true;
+    }
+}
 
 /// <summary>
 /// An aggregate of the values of a register (-1: of the rows). <paramref name="Digits"/> are the most an unscaled
@@ -37,13 +89,13 @@ internal sealed record Aggregate(AggKind Kind, int Input, IArrowType InputType, 
     public int Keep { get; init; } = -1;
 
     /// <summary>
-    /// The keys a list's values are put in order by (`Implode` over `SortBy`), first the first, as the rows of a sort are: values
-    /// equal in all of them in the order of their rows. None: in the order of the rows.
+    /// The steps over a group's rows behind that condition, the first to run first (of a list: `Implode` over `SortBy`, `Slice`,
+    /// `ReverseRows`, `Filter`): the list is of the rows they leave, in the order they put them. None: every row, in the order of the rows.
     /// </summary>
-    public ListKey[] By { get; init; } = [];
+    public RowStep[] Steps { get; init; } = [];
 
     /// <summary>Whether another is the same aggregate of the same rows: one state is both's.</summary>
-    public bool IsSameAs(Aggregate other) => Input == other.Input && Kind.Equals(other.Kind) && Distinct == other.Distinct && Keep == other.Keep && By.AsSpan().SequenceEqual(other.By);
+    public bool IsSameAs(Aggregate other) => Input == other.Input && Kind.Equals(other.Kind) && Distinct == other.Distinct && Keep == other.Keep && RowStep.AreSame(Steps, other.Steps);
 
     /// <summary>Whether it is the value of one row, the first or the last: the order of the rows tells which.</summary>
     public bool Picks => Kind.IsFirst || Kind.IsLast || Kind.IsFirstNonNull || Kind.IsLastNonNull;
@@ -82,7 +134,7 @@ internal sealed class AggregateSink(GroupKey[] keys, Aggregate[] aggregates, boo
     public bool ReadsOrder => InOrder || aggregates.Where((a, i) => (a.Picks || a.Lists) && Reads(i)).Any();
 
     public override int[] Inputs => _inputs ??=
-        [.. keys.Select(static k => k.Register).Concat(aggregates.Where((a, i) => a.Input >= 0 && Reads(i)).SelectMany(static a => (int[])[a.Input, .. a.Keep >= 0 ? [a.Keep] : (ReadOnlySpan<int>)[], .. a.By.Select(static k => k.Register)])).Distinct()];
+        [.. keys.Select(static k => k.Register).Concat(aggregates.Where((a, i) => a.Input >= 0 && Reads(i)).SelectMany(static a => (int[])[a.Input, .. a.Keep >= 0 ? [a.Keep] : (ReadOnlySpan<int>)[], .. a.Steps.SelectMany(static s => s.Columns).Select(static k => k.Register)])).Distinct()];
 
     private int[]? _inputs;
 
@@ -144,12 +196,12 @@ internal sealed unsafe partial class AggregateTable : IPartialGathering, IRowBlo
         _nulls = new NativeArray<long>?[sink.Inputs.Length];
         _countsNulls = [.. sink.Inputs.Select((_, input) => sink.Aggregates.Where((a, i) => _inputs[i] == input && !a.Picks && !a.Distinct && !a.Spreads && !a.Lists).Any())];
         if (sink.InOrder) _ = PickedBy(false, -1);
-        _states = [.. sink.Aggregates.Select((a, i) => _inputs[i] < 0 ? -1 : StateOf(a, _inputs[i], a.Keep < 0 ? -1 : sink.Inputs.IndexOf(a.Keep), [.. a.By.Select(k => k with { Register = sink.Inputs.IndexOf(k.Register) })]))];
+        _states = [.. sink.Aggregates.Select((a, i) => _inputs[i] < 0 ? -1 : StateOf(a, _inputs[i], a.Keep < 0 ? -1 : sink.Inputs.IndexOf(a.Keep), [.. a.Steps.Select(s => s.Over(r => sink.Inputs.IndexOf(r)))]))];
         _groups = groups;
         if (_groups is null) Grow(1);
     }
 
-    private int StateOf(Aggregate aggregate, int input, int keep, ListKey[] by)
+    private int StateOf(Aggregate aggregate, int input, int keep, RowStep[] steps)
     {
         AggKind kind = aggregate.Kind;
         if (aggregate.Distinct)
@@ -161,10 +213,10 @@ internal sealed unsafe partial class AggregateTable : IPartialGathering, IRowBlo
         }
         if (aggregate.Collects || aggregate.Lists)
         {
-            Collected? values = _collected.Find(c => c.Input == input && c is Listed == aggregate.Lists && (c is not Listed listed || listed.Keep == keep && listed.By.AsSpan().SequenceEqual(by)));
+            Collected? values = _collected.Find(c => c.Input == input && c is Listed == aggregate.Lists && (c is not Listed listed || listed.Keep == keep && RowStep.AreSame(listed.Steps, steps)));
             if (values is null)
             {
-                _collected.Add(values = aggregate.Lists ? new Listed(input, keep, by, ((ListType)aggregate.Type).ValueDataType, _sink.Keys.Length > 0, aggregate.Shown)
+                _collected.Add(values = aggregate.Lists ? new Listed(input, keep, steps, ((ListType)aggregate.Type).ValueDataType, _sink.Keys.Length > 0, aggregate.Shown)
                     : ValueTypes.Visit<CollectedOf, Collected>(aggregate.InputType, new(input, _sink.Keys.Length > 0, aggregate.Shown)));
             }
             _quantiles.Add((values, values.Of(kind)));
@@ -1747,10 +1799,10 @@ internal sealed unsafe class PartitionedRows : IPartialGathering
         (_sink, _before) = (sink, before);
         _rows = new([.. sink.Inputs.Select(r => new KeptColumn(r, TypeOf(r)))]);
 
-        // As blocks hold it: strings as views. (What is neither a key, a value nor a key of a list's order is a condition.)
+        // As blocks hold it: strings as views. (What is neither a key, a value nor a column of a step over a list's rows is a condition.)
         IArrowType TypeOf(int register) => (sink.Keys.Where(k => k.Register == register).Select(static k => k.Type).FirstOrDefault()
             ?? sink.Aggregates.FirstOrDefault(a => a.Input == register)?.InputType
-            ?? sink.Aggregates.SelectMany(static a => a.By).Where(k => k.Register == register).Select(static k => k.Type).FirstOrDefault() ?? BooleanType.Default) switch
+            ?? sink.Aggregates.SelectMany(static a => a.Steps).SelectMany(static s => s.Columns).Where(k => k.Register == register).Select(static k => k.Type).FirstOrDefault() ?? BooleanType.Default) switch
         {
             StringType => StringViewType.Default,
             BinaryType => BinaryViewType.Default,

@@ -525,17 +525,23 @@ null for (`g.Where(p).Sum(v)`, SQL's `FILTER (WHERE p)` on a list). A group left
 rows to that aggregate: a list without items, a sum and a count of 0, no mean, no least and no greatest value.
 
 **A group's list over steps.** The argument of `Implode` (or of `List`) may be a value under steps over the group's
-rows, each over the rows the steps before it left: `Filter` by a condition (above; one inside another keeps the rows
-both hold for), `Filter` by `IsFirstDistinct` of the value itself (each value once, at its first place, a null one of
-them), `SortBy` (the values in the order of the keys, as `Sort` puts rows: a null key where the order says, rows that
-tie in every key as they came; a `SortBy` over a `SortBy` orders by its own keys first), `Slice` (some of the rows by
-their number) and `ReverseRows`. A condition, a key and the distinct values are written under the same steps as the
-value before theirs (`g.Where(p).OrderBy(k)` is `SortBy(Filter(v, p), [Filter(k, p)])`), and are computed on the rows
-those steps left alone: what would fail on a row left out does not fail the query. The Inazuma engine runs the steps in
-the order conditions, each value once, keys, then slices and turns; it refuses by name a condition or keys after a
-slice, a condition after each value was taken once, keys other than the value itself after that, and rows counted from
-the end other than the last ones. Under `Min` and `Max` the distinct values (`Unique`, or the aggregate's distinct
-flag) are all the values.
+rows. The steps run in the order they are written, each over the rows the steps before it left, as they left them:
+
+- `Filter` by a condition keeps the rows it is true for (above; one inside another keeps the rows both hold for);
+- `Filter` by `IsFirstDistinct` of a value keeps the first row of each value, a null one of them (of the list's own
+  value: each value once, at its first place);
+- `SortBy` puts the rows in the order of the keys, as `Sort` puts rows: a null key where the order says, rows that tie
+  in every key as they were (a `SortBy` right over a `SortBy` orders by its own keys first);
+- `Slice` keeps some rows by their number: from `offset` on (below 0: so many before the end), `length` at most; the
+  start and the end both stay within the rows (`Slice(-5, 2)` of three rows keeps none, `Slice(-4, 3)` the first two);
+- `ReverseRows` turns them around.
+
+A condition, a key and the values taken once are written under the same steps as the value before theirs, step for
+step (`g.Where(p).OrderBy(k)` is `SortBy(Filter(v, p), [Filter(k, p)])`), and are computed on the rows the conditions
+before them left alone: what would fail on a row a condition leaves out does not fail the query. The Inazuma engine
+refuses by name a condition, a key or a value that may fail (a raising function, a checked conversion) behind a `Slice`
+or an `IsFirstDistinct`: which rows those leave is known of no row alone. Under `Min` and `Max` the distinct values
+(`Unique`, or the aggregate's distinct flag) are all the values.
 
 **Aggregates read a value per row.** The argument of an aggregate, of a shift or cumulative function, or of a function over a sequence (`Filter`,
 `Slice`, `SortBy`, `Implode`, `Unique`, ...), has one value for each row of the group, partition or input, also when it

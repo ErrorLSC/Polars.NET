@@ -1144,10 +1144,16 @@ public sealed class NestedCarryTests
             // (The second condition is no UInt32 on the rows the first leaves out.)
             ("where both", Listed(Fn(ScalarFunction.Filter, Where(Col("id")), Where(Bin(BinaryOp.LtEq, ScalarExpr.NewCast(Bin(BinaryOp.Subtract, Int(Kept - 1), Col("sel")), LogicalTypes.UInt32, true), Lit(LiteralValue.NewUInt32(Kept - 21)))))),
                 static g => g.Where(static r => r.Sel is < Kept and >= 20).Select(static r => (long?)r.Id)),
+            // (Behind an order the conditions are steps of their own: the second is still no UInt32 on the rows the first leaves out, and is not computed there.)
+            ("in order, where both", Listed(Fn(ScalarFunction.Filter, Fn(ScalarFunction.Filter, By(Col("id"), (Col("sel"), false, false)), By(Below(Kept), (Col("sel"), false, false))),
+                    Fn(ScalarFunction.Filter, By(Bin(BinaryOp.LtEq, ScalarExpr.NewCast(Bin(BinaryOp.Subtract, Int(Kept - 1), Col("sel")), LogicalTypes.UInt32, true), Lit(LiteralValue.NewUInt32(Kept - 21))), (Col("sel"), false, false)), By(Below(Kept), (Col("sel"), false, false))))),
+                static g => g.OrderBy(static r => r.Sel).Where(static r => r.Sel is < Kept and >= 20).Select(static r => (long?)r.Id)),
             ("a list of values computed from those of some rows", ScalarExpr.NewAggregation(AggKind.List, FSharpOption<ScalarExpr>.Some(ScalarExpr.NewCast(Where(Col("id")), LogicalTypes.Int64, false)), false), static g => g.Where(static r => r.Sel < Kept).Select(static r => (long?)r.Id)),
             ("each once, in order", Listed(By(Once(Col("sel")), (Once(Col("sel")), false, false))), static g => g.Select(static r => r.Sel).Distinct().Order().Select(static v => (long?)v)),
             ("in order, each once", Listed(Once(By(Col("sel"), (Col("id"), true, false)))), static g => g.OrderByDescending(static r => r.Id).Select(static r => r.Sel).Distinct().Select(static v => (long?)v)),
             ("where, each once", Listed(Once(Where(Col("sel")))), static g => g.Where(static r => r.Sel < Kept).Select(static r => r.Sel).Distinct().Select(static v => (long?)v)),
+            // (A value that may fail, taken once by itself: it is computed on every row for that, and fails behind it on none.)
+            ("each checked value once", Listed(Once(ScalarExpr.NewCast(Col("sel"), LogicalTypes.UInt32, true))), static g => g.Select(static r => r.Sel).Distinct().Select(static v => (long?)v)),
             ("some by their number", Listed(ScalarExpr.NewSlice(By(Col("id"), (Col("sel"), false, false)), 1, 3)), static g => g.OrderBy(static r => r.Sel).Skip(1).Take(3).Select(static r => (long?)r.Id)),
             ("the last", Listed(ScalarExpr.NewSlice(By(Col("id"), (Col("sel"), false, false)), -2, 2)), static g => g.OrderBy(static r => r.Sel).TakeLast(2).Select(static r => (long?)r.Id)),
             ("backwards", Listed(Fn(ScalarFunction.ReverseRows, By(Col("id"), (Col("sel"), false, false)))), static g => g.OrderBy(static r => r.Sel).Reverse().Select(static r => (long?)r.Id)),
@@ -1192,6 +1198,131 @@ public sealed class NestedCarryTests
                             Assert.Equal(kept.Where(static r => r.Sel >= 20).Sum(static r => (long)r.Sel), Number(batch.Column(at + lists.Length), i));
                             Assert.Equal(kept.Count == 0, batch.Column(at + lists.Length + 1).IsNull(i));
                             if (kept.Count > 0) Assert.Equal((kept.Min(static r => r.Id), (long)kept.Max(static r => r.Sel)), (Number(batch.Column(at + lists.Length + 1), i), Number(batch.Column(at + lists.Length + 2), i)));
+                        }
+                    }
+                }
+                Assert.Equal(expected.Count, groups);
+            }
+        }
+    }
+
+    /// <summary>
+    /// A group's list over steps in any order, each over the rows the steps before it left, as they left them: a condition, the
+    /// first row of each value, an order, some rows by their number (from the start or from the end), backwards; a condition, a key
+    /// and the values taken once written under the steps before theirs. Programs made at random, against LINQ to Objects, however
+    /// the threads took the rows and the tables were merged, by few groups, by none and by groups of rows far apart.
+    /// </summary>
+    [Fact]
+    public void AGroupsRows_UnderStepsInAnyOrder()
+    {
+        using Table table = new(new Random(71), 300, 0);
+        EngineOptions[] ways = [.. Ways, new(Threads: 4, BlockRows: 64, MorselRows: 64, RowsApart: 4, MostApart: 8), new(Threads: 4, BlockRows: 64, MorselRows: 128, RowsApart: 2)];
+        Random random = new(72);
+        List<(string Name, ScalarExpr List, Func<IEnumerable<(long Id, int? K, int Sel)>, IEnumerable<long?>> Expected)> lists = [];
+        (string Name, ScalarExpr Of, Func<(long Id, int? K, int Sel), long?> Read)[] values =
+        [
+            ("id", Col("id"), static r => r.Id), ("sel", Col("sel"), static r => r.Sel), ("k", Col("k"), static r => r.K),
+            ("sel % 7", Bin(BinaryOp.Modulo, Col("sel"), Int(7)), static r => r.Sel % 7), ("sel % 3", Bin(BinaryOp.Modulo, Col("sel"), Int(3)), static r => r.Sel % 3),
+        ];
+        for (int program = 0; program < 48; program++)
+        {
+            var (name, value, read) = values[random.Next(3)];
+            Func<IEnumerable<(long Id, int? K, int Sel)>, IEnumerable<(long Id, int? K, int Sel)>> rows = static g => g;
+            List<Func<ScalarExpr, ScalarExpr>> steps = [];
+            ScalarExpr Under(ScalarExpr of) => steps.Aggregate(of, static (under, step) => step(under));
+            for (int s = random.Next(1, 6); s > 0; s--)
+            {
+                var before = rows;
+                switch (random.Next(5))
+                {
+                    case 0:
+                    {
+                        int limit = random.Next(20, 90), which = random.Next(3);
+                        ScalarExpr holds = Under(which == 0 ? Below(limit) : which == 1 ? Bin(BinaryOp.Gt, Col("k"), Int(limit % 6)) : Bin(BinaryOp.NotEq, Bin(BinaryOp.Modulo, Col("id"), Lit(LiteralValue.NewInt64(3))), Lit(LiteralValue.NewInt64(0))));
+                        steps.Add(x => Fn(ScalarFunction.Filter, x, holds));
+                        rows = which == 0 ? g => before(g).Where(r => r.Sel < limit) : which == 1 ? g => before(g).Where(r => r.K > limit % 6) : g => before(g).Where(static r => r.Id % 3 != 0);
+                        name += which == 0 ? $", sel < {limit}" : which == 1 ? $", k > {limit % 6}" : ", id % 3 != 0";
+                        break;
+                    }
+                    case 1:
+                    {
+                        var (shown, of, by) = values[random.Next(1, values.Length)];
+                        ScalarExpr first = Fn(ScalarFunction.IsFirstDistinct, Under(of));
+                        steps.Add(x => Fn(ScalarFunction.Filter, x, first));
+                        rows = g => before(g).DistinctBy(by);
+                        name += $", once by {shown}";
+                        break;
+                    }
+                    case 2:
+                    {
+                        (string Name, ScalarExpr Of, Func<(long Id, int? K, int Sel), long?> Read, bool Descending, bool NullsLast)[] keys =
+                            [.. Enumerable.Range(0, random.Next(1, 3)).Select(_ => values[random.Next(1, values.Length)]).Select(v => (v.Name, v.Of, v.Read, random.Next(2) == 0, random.Next(2) == 0))];
+                        FSharpList<SortOrder> by = ListModule.OfSeq(keys.Select(k => new SortOrder(Under(k.Of), k.Descending, k.NullsLast)));
+                        steps.Add(x => ScalarExpr.NewSortBy(x, by));
+                        rows = g =>
+                        {
+                            IOrderedEnumerable<(long Id, int? K, int Sel)> ordered = before(g).OrderBy(static _ => 0);
+                            foreach (var key in keys)
+                            {
+                                ordered = ordered.ThenBy(r => key.Read(r) is null == key.NullsLast);
+                                ordered = key.Descending ? ordered.ThenByDescending(key.Read) : ordered.ThenBy(key.Read);
+                            }
+                            return ordered;
+                        };
+                        name += $", by {string.Join(" then ", keys.Select(static k => $"{k.Name}{(k.Descending ? " down" : "")}{(k.NullsLast ? " nulls last" : "")}"))}";
+                        break;
+                    }
+                    case 3:
+                    {
+                        int offset = random.Next(-6, 7), length = random.Next(0, 7);
+                        steps.Add(x => ScalarExpr.NewSlice(x, offset, (uint)length));
+                        rows = g =>
+                        {
+                            List<(long Id, int? K, int Sel)> all = [.. before(g)];
+                            int from = Math.Clamp(offset < 0 ? offset + all.Count : offset, 0, all.Count), to = Math.Clamp((offset < 0 ? offset + all.Count : offset) + length, 0, all.Count);
+                            return all.Skip(from).Take(to - from);
+                        };
+                        name += $", [{offset}:{length}]";
+                        break;
+                    }
+                    default:
+                        steps.Add(static x => Fn(ScalarFunction.ReverseRows, x));
+                        rows = g => before(g).Reverse();
+                        name += ", backwards";
+                        break;
+                }
+            }
+            var left = rows;
+            ScalarExpr under = Under(value);
+            lists.Add((name, program % 2 == 0 ? Fn(ScalarFunction.Implode, under, Flag(true)) : ScalarExpr.NewAggregation(AggKind.List, FSharpOption<ScalarExpr>.Some(under), false), g => left(g).Select(read)));
+        }
+        FSharpList<Tuple<string, ScalarExpr>> results = ListModule.OfSeq(lists.Select(static (l, i) => Tuple.Create($"l{i}", l.List)));
+        foreach (int keyed in (int[])[1, 0, 2])
+        {
+            ScalarExpr apart = Bin(BinaryOp.Modulo, Col("id"), Lit(LiteralValue.NewInt64(150)));
+            LogicalPlan plan = LogicalPlan.NewGroupBy(table.Scan(), keyed == 1 ? ListModule.OfArray([Col("k")]) : keyed == 2 ? ListModule.OfArray([ScalarExpr.NewAlias(apart, "a")]) : ListModule.Empty<ScalarExpr>(), results, FSharpOption<ScalarExpr>.None, true);
+            List<(long? Key, List<(long Id, int? K, int Sel)> Rows)> expected = keyed == 1 ? [.. table.Rows.GroupBy(static r => r.K).Select(static g => ((long?)g.Key, g.ToList()))]
+                : keyed == 2 ? [.. table.Rows.GroupBy(static r => r.Id % 150).Select(static g => ((long?)g.Key, g.ToList()))] : [(null, [.. table.Rows])];
+            foreach (EngineOptions way in ways)
+            {
+                int groups = 0;
+                using IBatchStream stream = CompiledQuery.Create(plan, [SourceBinding.NewTable(table.Source)], way).Execute();
+                while (stream.ReadNextRecordBatch() is { } batch)
+                {
+                    using (batch)
+                    {
+                        int at = keyed == 0 ? 0 : 1;
+                        for (int i = 0; i < batch.Length; i++, groups++)
+                        {
+                            long? key = keyed == 0 || batch.Column(0).IsNull(i) ? null : Number(batch.Column(0), i);
+                            var group = expected.Single(g => g.Key == key).Rows;
+                            for (int l = 0; l < lists.Count; l++)
+                            {
+                                var list = (ListArray)batch.Column(at + l);
+                                Assert.False(list.IsNull(i));
+                                IEnumerable<long?> items = Enumerable.Range(list.ValueOffsets[i], list.ValueOffsets[i + 1] - list.ValueOffsets[i]).Select(j => list.Values.IsNull(j) ? (long?)null : Number(list.Values, j));
+                                Assert.True(lists[l].Expected(group).SequenceEqual(items), $"{way}, group {key}, {lists[l].Name}: [{string.Join(",", items)}], not [{string.Join(",", lists[l].Expected(group))}]");
+                            }
                         }
                     }
                 }
@@ -1553,11 +1684,10 @@ public sealed class NestedCarryTests
             // The first value and the distinct ones of the rows a condition holds for; a list of the rows two conditions hold for, one inside the other's.
             ("GroupBy: ", LogicalPlan.NewGroupBy(table.Scan(), ListModule.OfArray([Col("k")]), ListModule.OfArray([Tuple.Create("c", ScalarExpr.NewAggregation(AggKind.First, FSharpOption<ScalarExpr>.Some(Fn(ScalarFunction.Filter, Col("id"), Below(5))), false))]), FSharpOption<ScalarExpr>.None, false)),
             ("GroupBy: ", LogicalPlan.NewGroupBy(table.Scan(), ListModule.OfArray([Col("k")]), ListModule.OfArray([Tuple.Create("c", ScalarExpr.NewAggregation(AggKind.Count, FSharpOption<ScalarExpr>.Some(Fn(ScalarFunction.Filter, Col("id"), Below(5))), true))]), FSharpOption<ScalarExpr>.None, false)),
-            // A list of rows left out by a condition, or put in order, after some were taken by their number; in the order of another key than the value after each value was taken once; of rows counted from the end that are not the last ones.
-            ("GroupBy: implode(", LogicalPlan.NewGroupBy(table.Scan(), ListModule.OfArray([Col("k")]), ListModule.OfArray([Tuple.Create("c", Fn(ScalarFunction.Implode, Fn(ScalarFunction.Filter, ScalarExpr.NewSlice(Col("id"), 0, 3), ScalarExpr.NewSlice(Below(3), 0, 3)), Flag(true)))]), FSharpOption<ScalarExpr>.None, false)),
-            ("GroupBy: implode(", LogicalPlan.NewGroupBy(table.Scan(), ListModule.OfArray([Col("k")]), ListModule.OfArray([Tuple.Create("c", Fn(ScalarFunction.Implode, ScalarExpr.NewSortBy(ScalarExpr.NewSlice(Col("id"), 0, 3), ListModule.OfArray([new SortOrder(ScalarExpr.NewSlice(Col("sel"), 0, 3), false, false)])), Flag(true)))]), FSharpOption<ScalarExpr>.None, false)),
-            ("GroupBy: implode(", LogicalPlan.NewGroupBy(table.Scan(), ListModule.OfArray([Col("k")]), ListModule.OfArray([Tuple.Create("c", Fn(ScalarFunction.Implode, ScalarExpr.NewSortBy(Fn(ScalarFunction.Filter, Col("sel"), Fn(ScalarFunction.IsFirstDistinct, Col("sel"))), ListModule.OfArray([new SortOrder(Fn(ScalarFunction.Filter, Col("id"), Fn(ScalarFunction.IsFirstDistinct, Col("sel"))), false, false)])), Flag(true)))]), FSharpOption<ScalarExpr>.None, false)),
-            ("GroupBy: implode(", LogicalPlan.NewGroupBy(table.Scan(), ListModule.OfArray([Col("k")]), ListModule.OfArray([Tuple.Create("c", Fn(ScalarFunction.Implode, ScalarExpr.NewSlice(Col("id"), -3, 2), Flag(true)))]), FSharpOption<ScalarExpr>.None, false)),
+            // A condition, a key or the value that may fail, behind rows taken by their number or the first of each value: which rows those leave is known of no row alone.
+            ("GroupBy: implode(", LogicalPlan.NewGroupBy(table.Scan(), ListModule.OfArray([Col("k")]), ListModule.OfArray([Tuple.Create("c", Fn(ScalarFunction.Implode, Fn(ScalarFunction.Filter, ScalarExpr.NewSlice(Col("id"), 0, 3), ScalarExpr.NewSlice(Bin(BinaryOp.Lt, ScalarExpr.NewCast(Col("sel"), LogicalTypes.UInt32, true), Lit(LiteralValue.NewUInt32(3))), 0, 3)), Flag(true)))]), FSharpOption<ScalarExpr>.None, false)),
+            ("GroupBy: implode(", LogicalPlan.NewGroupBy(table.Scan(), ListModule.OfArray([Col("k")]), ListModule.OfArray([Tuple.Create("c", Fn(ScalarFunction.Implode, ScalarExpr.NewSortBy(Fn(ScalarFunction.Filter, Col("sel"), Fn(ScalarFunction.IsFirstDistinct, Col("sel"))), ListModule.OfArray([new SortOrder(Fn(ScalarFunction.Filter, ScalarExpr.NewCast(Col("id"), LogicalTypes.UInt32, true), Fn(ScalarFunction.IsFirstDistinct, Col("sel"))), false, false)])), Flag(true)))]), FSharpOption<ScalarExpr>.None, false)),
+            ("GroupBy: implode(", LogicalPlan.NewGroupBy(table.Scan(), ListModule.OfArray([Col("k")]), ListModule.OfArray([Tuple.Create("c", Fn(ScalarFunction.Implode, ScalarExpr.NewSlice(ScalarExpr.NewCast(Col("id"), LogicalTypes.UInt32, true), -3, 2), Flag(true)))]), FSharpOption<ScalarExpr>.None, false)),
             // A key written under none of the steps, after the rows were put in an order: it would be read in the order they had.
             ("GroupBy: implode(", LogicalPlan.NewGroupBy(table.Scan(), ListModule.OfArray([Col("k")]), ListModule.OfArray([Tuple.Create("c", Fn(ScalarFunction.Implode, ScalarExpr.NewSortBy(ScalarExpr.NewSortBy(Col("id"), ListModule.OfArray([new SortOrder(Col("sel"), true, false)])), ListModule.OfArray([new SortOrder(Col("k"), false, false)])), Flag(true)))]), FSharpOption<ScalarExpr>.None, false)),
             ("GroupBy: ", LogicalPlan.NewGroupBy(table.Scan(), ListModule.OfArray([Col("k")]), ListModule.OfArray([Tuple.Create("c", ScalarExpr.NewAggregation(AggKind.List, FSharpOption<ScalarExpr>.Some(Col("id")), true))]), FSharpOption<ScalarExpr>.None, false)),
