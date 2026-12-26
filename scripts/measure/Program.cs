@@ -766,6 +766,16 @@ else
         Case($"first and last by {k}: s2", G(scan, [C(k)], ("f", A(AggKind.First, C("s2"))), ("g", A(AggKind.Last, C("s2")))), src, n);
         Case($"last by {k}: not null d1", G(scan, [C(k)], ("f", A(AggKind.LastNonNull, C("d1")))), src, n);
         Case($"min and max by {k}: s2", G(scan, [C(k)], ("f", A(AggKind.Min, C("s2"))), ("g", A(AggKind.Max, C("s2")))), src, n);
+        // The value of the row chosen by a key, of the rows a condition holds for; all the values of a group, some of them in an order.
+        ScalarExpr few = B(BinaryOp.Lt, C("sel"), L(LiteralValue.NewInt64(50)));
+        ScalarExpr Where(ScalarExpr value) => Call(ScalarFunction.Filter, LogicalType.Unknown, value, few);
+        ScalarExpr By(ScalarExpr value) => ScalarExpr.NewSortBy(value, ListModule.OfArray([new SortOrder(C("d1"), false, false)]));
+        Case($"first in the order of d1 by {k}: i1", G(scan, [C(k)], ("f", A(AggKind.First, By(C("i1"))))), src, n);
+        Case($"first where by {k}: i1", G(scan, [C(k)], ("f", A(AggKind.First, Where(C("i1"))))), src, n);
+        Case($"distinct count where by {k}: n1", G(scan, [C(k)], ("f", ScalarExpr.NewAggregation(AggKind.Count, FSharpOption<ScalarExpr>.Some(Where(C("n1"))), true))), src, n);
+        Case($"list by {k}: i1", G(scan, [C(k)], ("f", A(AggKind.List, C("i1")))), src, n);
+        Case($"list in the order of d1, first 3, by {k}: i1", G(scan, [C(k)], ("f", Call(ScalarFunction.Implode, LogicalType.Unknown, ScalarExpr.NewSlice(By(C("i1")), 0, 3), L(LiteralValue.NewBool(true))))), src, n);
+        Case($"median where by {k}: d1", G(scan, [C(k)], ("f", A(AggKind.Median, ScalarExpr.NewConditional(few, C("d1"), L(LiteralValue.NewNull(LogicalTypes.Float64)))))), src, n);
     }
     Case("min and max of all: s2", P(scan, ("f", A(AggKind.Min, C("s2"))), ("g", A(AggKind.Max, C("s2")))), src, n);
     Case("min and max of all: s0", P(scan, ("f", A(AggKind.Min, C("s0"))), ("g", A(AggKind.Max, C("s0")))), src, n);
