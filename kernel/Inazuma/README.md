@@ -11,8 +11,8 @@ it through its facade, `api/Kaminari`.
   of every kind on any number of keys.
 * **Aggregates:** Len, Count (also of distinct values), Sum and SumOrNull of numbers, booleans, decimals (exact, a total checked against 38
   digits) and durations, Mean, variance and standard deviation of numbers, the four Min and Max of numbers, dates, times, strings and binaries, First and Last (also of the values
-  that are not null) of every type; expressions over them.
-* **Windows:** every aggregate over a whole partition, and those without distinct values over a frame of rows, groups of peers or a range of the order's key, with any ends; `RollingWindow`, as such a range;
+  that are not null) of every type, the Median of numbers and Quantiles between two values (of doubles) or as one of them (of numbers and decimals); expressions over them.
+* **Windows:** every aggregate over a whole partition, and those without distinct values, medians and quantiles over a frame of rows, groups of peers or a range of the order's key, with any ends; `RollingWindow`, as such a range;
   ranks by the order or by a value, shifts, cumulative functions, the last value that is not null. A frame function stands for a window over all rows, and so does an aggregate in a filter, or in a projection beside other columns (where every column aggregates there is one row).
 * **Expressions:** columns, literals, arithmetic and numeric casts, decimal arithmetic and casts (exact, checked against
   38 digits), comparisons, three-valued logic, IN over values, prefix, suffix and substring tests, LIKE and regular
@@ -179,7 +179,13 @@ batches (`IBatchStream`), read by awaiting or by waiting.
 * **Aggregates** are taken out of the expressions around them, equal ones once; the expression itself and the having are
   steps of the next stage. The states (`AggregateTable`) are few in kind: rows of each group, nulls of each input, sums
   in 128 bits, 64 bits and doubles, extremes, and for variances how many values, their mean and the squares of their distances from it. A count is rows less nulls, a mean a sum by that count, and no values are
-  told by it too. A count of distinct values keeps every pair of a group and a value once, null as a value.
+  told by it too. A count of distinct values keeps every pair of a group and a value once, null as a value. A median and the
+  quantiles of an input keep every value of it with its group (`Collected`), nulls left out, until a group has all its rows:
+  then the values are put in order, by group and by value, and each is the value at a place among its group's or lies between
+  two. Tables merge them by appending; a table put aside has them group after group, so that a range of its groups is a range
+  of them. Nothing is spilled: they are held until the groups are done (a grouping done as the rows come lets go of them lot
+  by lot), and where the process's data pass half of the memory it may have meanwhile (`HeldValues`) the query fails, naming
+  the aggregate.
 * **Groupings by several sets of keys** (`GroupingSetsSink`): the rows are grouped once for each set that is no part of
   another; at the end every other level is made of the groups of a finer one, that with the fewest, by merging their states
   (`AggregateTable.MergeFiner`), never what is made of them: so a mean and a distinct count can be too. Each thread puts groups

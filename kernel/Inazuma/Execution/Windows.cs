@@ -191,8 +191,15 @@ internal sealed class WindowSink(KeptColumn[] columns, WindowOrder[] orders, Win
                 List<(int, WindowFunction)> grouped = [];
                 foreach (var function in whole[o])
                 {
-                    int by = function.Function.Of.Distinct || function.Function.ReadsOrder && shared != o ? -1 : shared;
+                    int by = function.Function.Of.Distinct || function.Function.Of.Collects || function.Function.ReadsOrder && shared != o ? -1 : shared;
                     (by < 0 ? grouped : sorted[by]).Add(function);
+                }
+                // A median or a quantile is picked from a partition's values in their own order, whatever that of its rows: by a grouping always.
+                List<(int, WindowFunction)> collecting = [.. grouped.Where(static f => f.Item2.Of.Collects)];
+                if (collecting.Count > 0)
+                {
+                    grouped.RemoveAll(static f => f.Item2.Of.Collects);
+                    if (Grouped(_orders[o], collecting) is null) return false;
                 }
                 if (grouped.Count == 0) continue;
                 if (_orders[o].OrderBy.Length > 0) sorted[o].AddRange(grouped);
@@ -302,7 +309,7 @@ internal sealed class WindowSink(KeptColumn[] columns, WindowOrder[] orders, Win
         private bool? Grouped(WindowOrder order, List<(int At, WindowFunction Function)> functions)
         {
             // What only a grouping does is done by one, however many groups there are.
-            bool must = functions.Any(static f => f.Function.Of.Distinct);
+            bool must = functions.Any(static f => f.Function.Of.Distinct || f.Function.Of.Collects);
             int most = must ? int.MaxValue : MostGroups;
             AggregateSink aggregates = new([.. order.PartitionBy.Select(static k => new GroupKey(k.Register, k.Type, ValueTypes.IsBytes(k.Type) ? StorageType.Views : StorageTypes.Of(k.Type)))],
                 [.. functions.Select(static f => f.Function.Of)], inOrder: false);

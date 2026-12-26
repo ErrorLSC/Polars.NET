@@ -39,7 +39,10 @@ internal sealed partial class ExpressionBinder
     {
         if (kind.IsLen || kind.IsCount) return true;
         bool isNumber = type is IntegerType or HalfFloatType or FloatType or DoubleType;
-        if (kind.IsMean || kind.IsStd || kind.IsVar) return isNumber;
+        if (kind.IsMean || kind.IsStd || kind.IsVar || kind.IsMedian) return isNumber;
+        // The value a fraction of the way through the others: between two of them, of doubles, or one of them (the other ways to pick are not the engine's).
+        if (kind is AggKind.Quantile { prob: var fraction, interpolation: var method })
+            return fraction is >= 0 and <= 1 && (method.IsLinear ? type is DoubleType : method.IsEquiprobable && (isNumber || type is Decimal128Type));
         if (kind.IsSum || kind.IsSumOrNull) return isNumber || type is BooleanType or Decimal128Type or DurationType;
         if (kind.IsFirst || kind.IsLast || kind.IsFirstNonNull || kind.IsLastNonNull) return StorageTypes.TryOf(type) is not null;
         return (kind.IsMin || kind.IsMax || kind.IsMinNanLargest || kind.IsMaxNanLargest) && StorageTypes.TryOf(type) is not (null or StorageType.Null);

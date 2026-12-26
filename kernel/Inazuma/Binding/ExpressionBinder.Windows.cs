@@ -28,7 +28,8 @@ internal sealed partial class ExpressionBinder
             if (aggregation is { kind.IsCount: true, isDistinct: false } && IsValue(over.Value)) aggregation = Len();
             if (Aggregate(aggregation, scope, node, whole) is not { } aggregate) return null;
             WindowFunction reads = new(WindowKind.Aggregate, aggregate) { Span = span, Reversed = reversed, Frame = distances };
-            return aggregate.Distinct && !reads.OfWhole ? Refused() : reads;
+            // All the values of a partition are counted once, or put in order, as a grouping's are: not those of a frame, row after row.
+            return (aggregate.Distinct || aggregate.Collects) && !reads.OfWhole ? Refused() : reads;
         }
         if (function is not ScalarExpr.Function { func: var f, args: var args, returnType: var declared } || !frame.IsPartition) return Refused();
         if (f is ScalarFunction.Rank rank)
