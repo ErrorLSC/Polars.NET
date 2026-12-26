@@ -81,8 +81,12 @@ internal sealed record Pipeline(
     /// <summary>The columns a source gives, in the order it is asked for them: the numbers of its rows are none of them.</summary>
     public IEnumerable<SourceColumn> Given => Columns.Where(static c => c.Ordinal != SourceColumn.RowNumber);
 
-    /// <summary>Where the column of <paramref name="register"/> lies among those a source gives (<see cref="Given"/>): a batch of the source, and its blocks, have it there.</summary>
-    public int GivenAt(int register) => Given.Index().First(c => c.Item.Register == register).Index;
+    /// <summary>Where each column of <see cref="Output"/>, all of them the source's own, lies among those it gives (<see cref="Given"/>): a batch of the source, and its blocks, have it there.</summary>
+    public int[] GivenAt()
+    {
+        int[] given = [.. Given.Select(static c => c.Register)];
+        return [.. Output.Select(register => given.IndexOf(register))];
+    }
 
     /// <summary>Whether it leaves some rows out.</summary>
     public bool Selects => Probe is not null || Explode is not null || Part != BuildRows.All || Steps.Any(static s => s is SelectingStep);

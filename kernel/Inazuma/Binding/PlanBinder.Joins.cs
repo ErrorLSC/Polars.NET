@@ -145,7 +145,7 @@ internal sealed partial class PlanBinder
                 IArrowType a = left.Expressions.TypeOf(l), b = right.Expressions.TypeOf(r);
                 // The columns the orders speak of, as they are or cast to a type that keeps every value: then the key compared is in
                 // the column's order, with a null where it has one. A cast that may change a value makes nulls, in no order.
-                if (!InOrderOf(left, key.Left, l) || !InOrderOf(right, key.Right, r) || !ValueTypes.Same(ResultType(a), ResultType(b)) || !ArrowOrder.CanOrder(a)) return null;
+                if (!InOrderOf(left, key.Left, l) || !InOrderOf(right, key.Right, r) || !ValueTypes.Same(ValueTypes.AsViews(a), ValueTypes.AsViews(b)) || !ArrowOrder.CanOrder(a)) return null;
                 leftKeys.Add(l);
                 rightKeys.Add(r);
             }
@@ -202,7 +202,7 @@ internal sealed partial class PlanBinder
             int one = left.Expressions.BindKey(l, left.Scope, "Join"), other = right.Expressions.BindKey(r, right.Scope, "Join");
             if (one == ExpressionBinder.None || other == ExpressionBinder.None) return null;
             IArrowType a = left.Expressions.TypeOf(one), b = right.Expressions.TypeOf(other);
-            if (a is NullType || b is NullType || ValueTypes.Same(ResultType(a), ResultType(b))) return (one, other);
+            if (a is NullType || b is NullType || ValueTypes.Same(ValueTypes.AsViews(a), ValueTypes.AsViews(b))) return (one, other);
             if (Common(a, b) is not { } common)
             {
                 _unsupported.Add($"Join: keys of {a.Name} and {b.Name}");

@@ -5,6 +5,8 @@ using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Interop;
 using Kaminari.Sazanami.Arrow.TypeSystem;
+using Kaminari.Sazanami.Blocks;
+using Kaminari.Sazanami.Expressions;
 using Kaminari.Sazanami.Kernels;
 using Kaminari.Sazanami.Concurrency;
 
@@ -27,6 +29,62 @@ internal static unsafe class ArrowConcat
 {
     /// <summary>The longest value a view holds inline (longer ones name a data buffer).</summary>
     private const int MaxInlineView = 12;
+
+    /// <summary>
+    /// The items of lists that <paramref name="parts"/>, of <paramref name="type"/> each, have together, and the bytes of one, where a buffer
+    /// of them would pass <paramref name="itemBytes"/>: of the column's own lists, or else of lists inside it. Null: they fit. For who asks
+    /// before anything is copied, as a <see cref="BlockAppender"/> counts those of a batch.
+    /// </summary>
+    public static (long Items, int Width)? ItemsPast(long itemBytes, IArrowType type, ArrayData[] parts)
+    {
+        switch (type)
+        {
+            case StructType fields:
+                for (int f = 0; f < fields.Fields.Count; f++)
+                {
+                    if (fields.Fields[f].DataType is NestedType && ItemsPast(itemBytes, fields.Fields[f].DataType, [.. parts.Select(p => p.Children[f].Slice(p.Offset, p.Length))]) is { } past) return past;
+                }
+                return null;
+            case ListType or LargeListType or MapType:
+                IArrowType of = type switch { MapType map => map.KeyValueType, ListType list => list.ValueDataType, var large => ((LargeListType)large).ValueDataType };
+                long items = 0;
+                var ranges = new (long First, long Count)[parts.Length];
+                for (int p = 0; p < parts.Length; p++)
+                {
+                    ArrayData part = parts[p];
+                    var (first, count) = (0L, 0L);
+                    if (part.Length > 0)
+                    {
+                        ReadOnlySpan<byte> offsets = part.Buffers[1].Span;
+                        (first, long end) = type is LargeListType
+                            ? (MemoryMarshal.Cast<byte, long>(offsets)[part.Offset], MemoryMarshal.Cast<byte, long>(offsets)[part.Offset + part.Length])
+                            : (MemoryMarshal.Cast<byte, int>(offsets)[part.Offset], MemoryMarshal.Cast<byte, int>(offsets)[part.Offset + part.Length]);
+                        count = end - first;
+                    }
+                    items += count;
+                    ranges[p] = (first, count);
+                }
+                int width = Math.Max(1, ItemWidth(of));
+                if (items * width > itemBytes) return (items, width);
+                // (Each part's items are fewer than those of all, which a buffer holds.)
+                return of is NestedType ? ItemsPast(itemBytes, of, [.. parts.Select((part, p) => part.Children[0].Slice(checked((int)ranges[p].First), (int)ranges[p].Count))]) : null;
+
+            default:
+                return null;
+        }
+
+        // The bytes an item takes in the widest buffer filled item by item (BlockAppender's columns say the same of theirs).
+        static int ItemWidth(IArrowType type) => type switch
+        {
+            NullType => 0,
+            BooleanType => 1,
+            StructType fields => fields.Fields.Max(static f => ItemWidth(f.DataType)),
+            NestedType => sizeof(long),
+            FixedSizeBinaryType binary and not Decimal128Type => binary.ByteWidth,
+            StringType or BinaryType => sizeof(int),
+            _ => ValueTypes.IsBytes(type) ? 16 : StorageTypes.TryOf(type) is { } storage ? StorageTypes.Size(storage) : sizeof(long),
+        };
+    }
 
     /// <summary>
     /// One batch of every row of <paramref name="batches"/> (one schema), in order, the copies run on up to

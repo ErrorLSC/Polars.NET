@@ -240,7 +240,7 @@ internal sealed unsafe partial class AggregateTable : IPartialGathering, IRowBlo
             };
         }
         if (kind.IsCount || kind.IsLen) return -1;
-        StorageType storage = ValueTypes.IsBytes(aggregate.InputType) ? StorageType.Views : StorageTypes.Of(aggregate.InputType);
+        StorageType storage = StorageTypes.InBlocks(aggregate.InputType);
         if (aggregate.Picks)
         {
             PickedBy(kind.IsLast || kind.IsLastNonNull, kind.IsFirstNonNull || kind.IsLastNonNull ? input : -1, keep, steps is [{ Kind: RowStepKind.Sort, Columns: var by }] ? by : []).Values.Add((input, _values.Count));
@@ -485,6 +485,9 @@ internal sealed unsafe partial class AggregateTable : IPartialGathering, IRowBlo
     {
         if (groups * Math.Max(1, sink.Aggregates.Length) > System.Array.MaxLength) throw new NotSupportedException($"{groups} groups of {sink.Aggregates.Length} aggregates are more than a query holds.");
     }
+
+    /// <summary>What is thrown for a sum of decimals that none holds.</summary>
+    public static OverflowException TooLarge(ScalarExpr shown) => new($"A total has more than the {DecimalMath.MaxDigits} digits a decimal holds: {ExactExpressions.Text(shown)}");
 
     private static T* Pointer<T>(NativeArray<T> array) where T : unmanaged => array.Pointer;
 

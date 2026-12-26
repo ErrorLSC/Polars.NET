@@ -113,15 +113,7 @@ internal sealed class WindowSink(KeptColumn[] columns, WindowOrder[] orders, Win
     private static bool IsRead(IReadOnlySet<int>? read, int column) => read?.Contains(column) != false;
 
     private static IEnumerable<KeptColumn> InputsOf(WindowFunction function, WindowOrder order) =>
-        [.. order.PartitionBy, .. order.OrderBy.Select(static o => o.Column), .. function.Of.Input < 0 ? (KeptColumn[])[] : [new(function.Of.Input, Kept(function.Of.InputType))]];
-
-    // As a batch keeps it: strings as views.
-    private static IArrowType Kept(IArrowType type) => type switch
-    {
-        StringType => StringViewType.Default,
-        BinaryType => BinaryViewType.Default,
-        _ => type,
-    };
+        [.. order.PartitionBy, .. order.OrderBy.Select(static o => o.Column), .. function.Of.Input < 0 ? (KeptColumn[])[] : [new(function.Of.Input, ValueTypes.AsViews(function.Of.InputType))]];
 
     private sealed class Gathering(WindowSink sink) : RowGathering(sink._inputs)
     {
@@ -297,7 +289,7 @@ internal sealed class WindowSink(KeptColumn[] columns, WindowOrder[] orders, Win
             // What only a grouping does is done by one, however many groups there are.
             bool must = functions.Any(static f => f.Function.Of.Distinct || f.Function.Of.Collects);
             int most = must ? int.MaxValue : MostGroups;
-            AggregateSink aggregates = new([.. order.PartitionBy.Select(static k => new GroupKey(k.Register, k.Type, ValueTypes.IsBytes(k.Type) ? StorageType.Views : StorageTypes.Carried(k.Type) ?? StorageTypes.Of(k.Type)))],
+            AggregateSink aggregates = new([.. order.PartitionBy.Select(static k => new GroupKey(k.Register, k.Type, StorageTypes.InBlocks(k.Type)))],
                 [.. functions.Select(static f => f.Function.Of)], inOrder: false);
             int[] inputs = [.. aggregates.Inputs.Select(r => sink.Inputs.IndexOf(r))];
             NativeArray<int>? ids = order.PartitionBy.Length == 0 ? null : new(_rows);
@@ -407,7 +399,7 @@ internal sealed class WindowSink(KeptColumn[] columns, WindowOrder[] orders, Win
             if (kind.IsCount) return Folded<ValueCount, uint, uint>(new(new(valid)), nullable: false);
             if (input.Storage == StorageType.Views)
             {
-                TextExtreme fold = new(input, new(valid), greatest: kind.IsMax || kind.IsMaxNanLargest);
+                TextExtreme fold = new(input, new(valid), Extrema.IsGreatest(kind));
                 return Rows(input, rows =>
                 {
                     Fold<TextExtreme, int, int>(function, around, fold, rows, null);
@@ -424,8 +416,7 @@ internal sealed class WindowSink(KeptColumn[] columns, WindowOrder[] orders, Win
                 byte* bytes = result.Lasting.RentPointer<byte>(_rows);
                 Masks.ToBytes(input.Bits, _rows, new(bytes, _rows));
                 return kind.IsSum || kind.IsSumOrNull ? Folded<IntegerSum<byte, uint>, Total<long>, uint>(new(bytes, new(valid), kind.IsSumOrNull), nullable: !kind.IsSum)
-                    : kind.IsMin || kind.IsMinNanLargest ? Folded<Extreme<byte, AggregateKernels.Least>, Found<byte>, byte>(new(bytes, new(valid)), nullable: true, bits: true)
-                    : Folded<Extreme<byte, AggregateKernels.GreatestNanLargest>, Found<byte>, byte>(new(bytes, new(valid)), nullable: true, bits: true);
+                    : Extrema.Visit<ExtremeOf, byte, WindowColumn>(kind, floating: false, new(this, function, around, bytes, valid, bits: true));
             }
             return ValueTypes.Visit<Numbers, WindowColumn>(of.InputType, new(this, function, around, input, valid));
 
@@ -452,7 +443,7 @@ internal sealed class WindowSink(KeptColumn[] columns, WindowOrder[] orders, Win
                 if (kind.IsSum || kind.IsSumOrNull)
                 {
                     bool orNull = kind.IsSumOrNull;
-                    if (typeof(T) == typeof(Int128)) return Folded<DecimalSum, WideTotal, Int128>(new((Int128*)input.Values, new(valid), orNull, TooLarge(of.Shown)), orNull);
+                    if (typeof(T) == typeof(Int128)) return Folded<DecimalSum, WideTotal, Int128>(new((Int128*)input.Values, new(valid), orNull, () => AggregateTable.TooLarge(of.Shown)), orNull);
                     if (floating) return Folded<RealSum<T, T>, Total<double>, T>(new(values, new(valid), orNull, mean: false), orNull);
                     return StorageTypes.Of(of.Type) switch // the sum wraps in its type
                     {
@@ -462,20 +453,18 @@ internal sealed class WindowSink(KeptColumn[] columns, WindowOrder[] orders, Win
                         _ => Folded<IntegerSum<T, long>, Total<long>, long>(new(values, new(valid), orNull), orNull),
                     };
                 }
-                // Without NaN the two orders are one.
-                return kind.IsMin ? Extreme<T, AggregateKernels.Least>()
-                    : kind.IsMax ? floating ? Extreme<T, AggregateKernels.Greatest>() : Extreme<T, AggregateKernels.GreatestNanLargest>()
-                    : kind.IsMinNanLargest ? floating ? Extreme<T, AggregateKernels.LeastNanLargest>() : Extreme<T, AggregateKernels.Least>()
-                    : Extreme<T, AggregateKernels.GreatestNanLargest>();
+                return Extrema.Visit<ExtremeOf, T, WindowColumn>(kind, floating, new(work, function, around, values, valid, bits: false));
             }
-
-            private WindowColumn Extreme<T, TPick>() where T : unmanaged, INumber<T> where TPick : struct, IExtremum =>
-                Folded<Extreme<T, TPick>, Found<T>, T>(new((T*)input.Values, new(valid)), nullable: true);
 
             private WindowColumn Folded<TFold, TState, TValue>(TFold fold, bool nullable) where TFold : struct, IFold<TState, TValue> where TState : unmanaged where TValue : unmanaged =>
                 work.Folded<TFold, TState, TValue>(function, around, fold, nullable, valid, bits: false);
+        }
 
-            private static Func<Exception> TooLarge(ScalarExpr shown) => () => new OverflowException($"A total has more than the {DecimalMath.MaxDigits} digits a decimal holds: {ExactExpressions.Text(shown)}");
+        // The least or the greatest of numbers, or of booleans as the bytes 0 and 1 (`bits`: read as bits again).
+        private readonly struct ExtremeOf(WindowWork work, WindowFunction function, Around around, void* values, ulong* valid, bool bits) : IExtremumVisitor<WindowColumn>
+        {
+            public WindowColumn Visit<T, TPick>(bool floating) where T : unmanaged, INumber<T> where TPick : struct, IExtremum =>
+                work.Folded<Extreme<T, TPick>, Found<T>, T>(function, around, new((T*)values, new(valid)), nullable: true, valid, bits);
         }
 
         // Where every row reads one at least, all have a value without nulls (a variance wants more than one).

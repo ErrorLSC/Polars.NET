@@ -43,15 +43,10 @@ internal sealed unsafe class PartitionedRows : IPartialGathering
         (_sink, _before) = (sink, before);
         _rows = new([.. sink.Inputs.Select(r => new KeptColumn(r, TypeOf(r)))]);
 
-        // As blocks hold it: strings as views. (What is neither a key, a value nor a column of a step over a list's rows is a condition.)
-        IArrowType TypeOf(int register) => (sink.Keys.Where(k => k.Register == register).Select(static k => k.Type).FirstOrDefault()
+        // (What is neither a key, a value nor a column of a step over a list's rows is a condition.)
+        IArrowType TypeOf(int register) => ValueTypes.AsViews(sink.Keys.Where(k => k.Register == register).Select(static k => k.Type).FirstOrDefault()
             ?? sink.Aggregates.FirstOrDefault(a => a.Input == register)?.InputType
-            ?? sink.Aggregates.SelectMany(static a => a.Steps).SelectMany(static s => s.Columns).Where(k => k.Register == register).Select(static k => k.Type).FirstOrDefault() ?? BooleanType.Default) switch
-        {
-            StringType => StringViewType.Default,
-            BinaryType => BinaryViewType.Default,
-            var type => type,
-        };
+            ?? sink.Aggregates.SelectMany(static a => a.Steps).SelectMany(static s => s.Columns).Where(k => k.Register == register).Select(static k => k.Type).FirstOrDefault() ?? BooleanType.Default);
     }
 
     public int Rows => _count / RowsPerGroup;

@@ -52,11 +52,10 @@ internal sealed class MemoryBatchSource(string name, Schema schema, IReadOnlyLis
     private string? OutOfOrder()
     {
         using OrderCheck check = new([.. _order.Select(static key => key.Order)]);
-        var keys = new OrderColumn[_order.Length];
+        int[] keys = [.. _order.Select(static key => key.Column)];
         foreach (RecordBatch batch in batches)
         {
-            for (int k = 0; k < keys.Length; k++) keys[k] = new(batch.Column(_order[k].Column));
-            if (check.Check(keys, 0, batch.Length, out OrderBreak broken)) continue;
+            if (check.Check(batch, keys, out OrderBreak broken)) continue;
             var (_, column, key) = _order[broken.Key];
             string tied = broken.Key == 0 ? "" : $" (the keys before it tie: {string.Join(", ", _order[..broken.Key].Select(static k => $"'{k.Name}'"))})";
             return $"Row {broken.Row} of '{name}' sorts before the row above it by '{column}'{tied}: {broken.Value} after {broken.Previous}, while the table was said to come sorted by "

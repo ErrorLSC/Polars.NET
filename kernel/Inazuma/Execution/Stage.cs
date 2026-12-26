@@ -16,17 +16,18 @@ internal sealed record Stage(Pipeline[] Pipelines, StageSink? Sink)
     /// engine, and they are the result. (Rows the source leaves out itself are none of the engine's.) A batch of the source may then
     /// be handed on by pieces that share its memory (<see cref="SharedRows.Passed"/> says of each whether it can).
     /// </summary>
-    public bool Passes => Sink is null
-        && Pipelines is [{ Source: not null, Reads: < 0, Enters: true, Next: < 0, Probe: null, Part: BuildRows.All, Steps.Length: 0, Limits.Length: 0 } only]
-        && only.Output.All(register => only.Columns.Any(c => c.Register == register && c.Ordinal != SourceColumn.RowNumber));
+    public bool Passes => GivesSourceColumns && Pipelines[0].Steps.Length == 0;
 
     /// <summary>
     /// Whether its rows are rows of a source in columns of the source alone, some left out by its steps (filters and what those
     /// compute, which only ever leave rows out): a run of rows one thread takes (a morsel) of which none is left out may then be
     /// handed on as a piece that shares the source's memory, as every one is where there are no steps (<see cref="Passes"/>).
     /// </summary>
-    public bool PassesKept => Sink is null
-        && Pipelines is [{ Source: not null, Reads: < 0, Enters: true, Next: < 0, Probe: null, Part: BuildRows.All, Steps.Length: > 0, Limits.Length: 0 } only]
+    public bool PassesKept => GivesSourceColumns && Pipelines[0].Steps.Length > 0;
+
+    // Whether the result is columns of one source alone, whatever steps its rows go through on the way.
+    private bool GivesSourceColumns => Sink is null
+        && Pipelines is [{ Source: not null, Reads: < 0, Enters: true, Next: < 0, Probe: null, Part: BuildRows.All, Limits.Length: 0 } only]
         && only.Output.All(register => only.Columns.Any(c => c.Register == register && c.Ordinal != SourceColumn.RowNumber));
 
     /// <summary>The stages whose rows it reads, or whose tables it probes: each as often as it does.</summary>

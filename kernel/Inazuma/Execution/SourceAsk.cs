@@ -1,0 +1,130 @@
+using Apache.Arrow.Types;
+using Kaminari.Samidare.IR;
+using Kaminari.Sazanami.Arrow.TypeSystem;
+using Kaminari.Sazanami.Expressions;
+using Kaminari.Sazanami.Filters;
+using Kaminari.Sazanami.Joining;
+using Microsoft.FSharp.Collections;
+using Microsoft.FSharp.Core;
+
+namespace Kaminari.Inazuma.Execution;
+
+/// <summary>What a source is told of the joins its rows go to, once those have their build sides.</summary>
+internal static class SourceAsk
+{
+    /// <summary>
+    /// What the source of <paramref name="pipeline"/> is asked to filter by: the plan's filter, and the keys that joins on the way look for
+    /// where they are few, or their range (other rows match none); and the tests it is handed beside that, each a join's own table to ask
+    /// for the keys of its rows. The joins' build sides are among <paramref name="gathered"/>.
+    /// </summary>
+    public static (ScalarExpr? Filter, IReadOnlyList<IRowTest> Tests) Of(Stage stage, Pipeline pipeline, SharedRows?[] gathered, EngineOptions options)
+    {
+        ScalarExpr? asked = pipeline.Filter;
+        List<IRowTest> tests = [];
+        // Down the way of its rows, as far as one left out here is not missed: which of the registers there are columns of the source.
+        Dictionary<int, SourceColumn> known = pipeline.Columns.ToDictionary(static c => c.Register);
+        if (!pipeline.Columns.Any(static c => c.Ordinal == SourceColumn.RowNumber)) Walk();
+        // A source of few rows is read in fewer pieces with a test than without one. Beside a filter of the plan, or keys asked for one by
+        // one, the tests are handed in too: a source reads their columns after those of its filter, for the rows that keeps.
+        // (The rows are asked for only where there is a test: a source may have to read for them.)
+        if (tests.Count > 0 && pipeline.Source is ISourceStatistics { EstimatedRows: { } rows } && OptionModule.IsSome(rows) && rows.Value < options.KeyTestRows) tests.Clear();
+        return (asked, tests);
+
+        JoinRows Built(int number) => (JoinRows)gathered[number]!.Blocks;
+
+        void Walk()
+        {
+            for (Pipeline at = pipeline; ;)
+            {
+                foreach (Step step in at.Steps)
+                {
+                    // A limit takes the first of all rows; whatever else keeps rows by those it saw may keep others of fewer.
+                    if (step is SelectingStep and not FilterStep and not JoinStep) return;
+                    if (step is JoinStep { NeedsMatch: true } join) Add(join.Table, join.Keys);
+                }
+                if (at.Probe is { } probe)
+                {
+                    if (!probe.KeepsUnmatched) Add(probe.Table, probe.Keys);
+                    if (probe.Marks) return; // a row that finds something tells of the build side's
+                }
+                if (at.Next < 0) return;
+                Pipeline next = stage.Pipelines[at.Next];
+                known = next.Columns.Where(c => c.Ordinal >= 0 && c.Ordinal < at.Output.Length && known.ContainsKey(at.Output[c.Ordinal])).ToDictionary(static c => c.Register, c => known[at.Output[c.Ordinal]]);
+                at = next;
+            }
+        }
+
+        // A join that leaves out the rows without a match: what the source can be told of its keys.
+        void Add(int built, int[] keys)
+        {
+            if (Built(built).Table is not { Rows: > 0 } table) return;
+            bool told = keys.Length == 1 && table.KeyRange is var (least, greatest) && known.TryGetValue(keys[0], out SourceColumn? column) && Told(table, least, greatest, column);
+            if (!told && Test(built, keys) is { } test) tests.Add(test);
+        }
+
+        // Asks for the keys of one whole number one by one where they are few, else for their range; whether the source then leaves out
+        // every row without a match, or has none.
+        bool Told(JoinTable table, Int128 least, Int128 greatest, SourceColumn column)
+        {
+            ScalarExpr key = ScalarExpr.NewColumn(column.Name);
+            // The values the source has, where it says so: what it has no others of is not worth asking.
+            Int128 values = Int128.MaxValue;
+            bool inRange = false;
+            if (pipeline.Source is IColumnStatisticsSource source && source.TryGetColumnRange(column.Name)?.Value is var (low, high) && Whole(low) is { } from && Whole(high) is { } to)
+            {
+                values = to - from + 1;
+                inRange = from >= least && to <= greatest;
+            }
+            // Every number between the least key and the greatest is one, and the source has no other: no row that has a key is left out by
+            // it (those without one are, by the join alone), and there is nothing to say, nor a test to hand in.
+            bool whole = table.Distinct == greatest - least + 1;
+            if (inRange && whole) return true;
+            // Beside a filter of the plan the key column would be decoded for every row, not for those the filter leaves: only worth it for
+            // whole parts of the file left out.
+            if (pipeline.Filter is { } own && !ScalarExprOps.collectColumns(own).Contains(column.Name) && 4 * (greatest - least) > values) return false;
+            if (2 * (Int128)table.Distinct < values && table.FewKeys(MostKeys) is { } few && few.Select(k => Literal(k, column.Type)?.value).ToArray() is var list && !list.Contains(null))
+            {
+                return Ask(ScalarExpr.NewInList(key, InListSource.NewLiterals(ListModule.OfArray(list!)), false, false));
+            }
+            // Within the range, with gaps in it: the range says nothing.
+            if (inRange) return false;
+            // Every number between the least key and the greatest is one: the range says all there is to say.
+            if (Literal(least, column.Type) is not { } first || Literal(greatest, column.Type) is not { } last) return false;
+            return Ask(ScalarExpr.NewBinary(BinaryOp.And, ScalarExpr.NewBinary(BinaryOp.GtEq, key, first), ScalarExpr.NewBinary(BinaryOp.LtEq, key, last))) && whole;
+        }
+
+        // The join's table itself for the source to ask, where the keys are columns of the source as the join compares them.
+        JoinKeyTest? Test(int built, int[] keys)
+        {
+            if (keys.Length == 0 || !keys.All(known.ContainsKey)) return null;
+            SourceColumn[] of = [.. keys.Select(k => known[k])];
+            IArrowType[] types = Built(built).KeyTypes;
+            for (int k = 0; k < of.Length; k++)
+            {
+                if (!ArrowTypes.SameType(ValueTypes.ValueType(of[k].Type), ValueTypes.ValueType(types[k])) && !(ValueTypes.IsBytes(of[k].Type) && ValueTypes.IsBytes(types[k]))) return null;
+            }
+            return new(gathered[built]!, [.. of.Select(static c => c.Name)], [.. of.Select(static c => c.Type)]);
+        }
+
+        bool Ask(ScalarExpr more)
+        {
+            if (!pipeline.Source!.Filters(more)) return false;
+            asked = asked is null ? more : ScalarExpr.NewBinary(BinaryOp.And, asked, more);
+            return true;
+        }
+
+        static Int128? Whole(LiteralValue value) => value switch { LiteralValue.Int64 v => v.Item, LiteralValue.UInt64 v => v.Item, _ => null };
+
+        static ScalarExpr.Literal? Literal(Int128 value, IArrowType type) => type switch
+        {
+            Date32Type => (long)value + s_epoch is >= 0L and var day && day <= DateOnly.MaxValue.DayNumber ? (ScalarExpr.Literal)ScalarExpr.NewLiteral(LiteralValue.NewDate(DateOnly.FromDayNumber((int)day))) : null,
+            IntegerType => (ScalarExpr.Literal)(value > long.MaxValue ? ScalarExpr.NewLiteral(LiteralValue.NewUInt64((ulong)value)) : ScalarExpr.NewLiteral(LiteralValue.NewInt64((long)value))),
+            _ => null, // times have units of their own
+        };
+    }
+
+    /// <summary>The most keys a source is given one by one, rather than their range.</summary>
+    private const int MostKeys = 4096;
+
+    private static readonly int s_epoch = new DateOnly(1970, 1, 1).DayNumber;
+}

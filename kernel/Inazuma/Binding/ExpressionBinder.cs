@@ -33,11 +33,8 @@ internal sealed partial class ExpressionBinder(List<string> unsupported)
     private sealed record Register(IArrowType Type, ScalarExpr Shown, Guard? Under, int Digits)
     {
         /// <summary>How its blocks store the values.</summary>
-        public StorageType Storage => ExpressionBinder.Storage(Type);
+        public StorageType Storage => StorageTypes.InBlocks(Type);
     }
-
-    /// <summary>How blocks store the values of a type: strings and binaries always as views.</summary>
-    private static StorageType Storage(IArrowType type) => ValueTypes.IsBytes(type) ? StorageType.Views : StorageTypes.Carried(type) ?? StorageTypes.Of(type);
 
     private readonly List<Register> _registers = [];
     private readonly Dictionary<ScalarExpr, List<int>> _known = new(ExactExpressions.Instance); // over registers: an expression computed twice is computed once (again for rows of other branches)
@@ -400,7 +397,7 @@ internal sealed partial class ExpressionBinder(List<string> unsupported)
     private int Literal(LiteralValue value, ScalarExpr shown)
     {
         // A list without items: of whatever a list holds.
-        if (value is LiteralValue.EmptyList { element: LogicalType.Arrow { arrowType: var item } } && new ListType(PlanBinder.ResultType(item)) is var empty && StorageTypes.Carried(empty) is not null)
+        if (value is LiteralValue.EmptyList { element: LogicalType.Arrow { arrowType: var item } } && new ListType(ValueTypes.AsViews(item)) is var empty && StorageTypes.Carried(empty) is not null)
         {
             int made = Add(empty, shown, null);
             Steps.Add(new ListOrEmptyStep(made, None));

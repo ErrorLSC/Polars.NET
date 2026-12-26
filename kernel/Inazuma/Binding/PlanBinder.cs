@@ -171,7 +171,7 @@ internal sealed partial class PlanBinder
         foreach (Draft scan in binder._scans) scan.InOrder = binder._inOrder.Contains(scan.Slot);
         (leaned, merged, grouped) = ([.. binder._inOrder.Order()], binder._merged, binder._grouped);
         Stage[] stages = binder.Stages(result.Draft, [.. result.Scope.Columns.Select(static c => c.Register)]);
-        return (stages, new Schema([.. result.Scope.Columns.Select(c => new Field(c.Name, ResultType(result.Expressions.TypeOf(c.Register)), true))], null));
+        return (stages, new Schema([.. result.Scope.Columns.Select(c => new Field(c.Name, ValueTypes.AsViews(result.Expressions.TypeOf(c.Register)), true))], null));
     }
 
     private void CountShared(LogicalPlan plan)
@@ -279,7 +279,7 @@ internal sealed partial class PlanBinder
         // The columns a pipeline reads, by their number in what it reads.
         static int[] Ordinals(Pipeline pipeline) => [.. pipeline.Columns.Select(static c => c.Ordinal)];
 
-        static Schema SchemaOf(Draft side, int[] registers) => new([.. registers.Select((r, i) => new Field($"c{i}", ResultType(side.Expressions.TypeOf(r)), true))], null);
+        static Schema SchemaOf(Draft side, int[] registers) => new([.. registers.Select((r, i) => new Field($"c{i}", ValueTypes.AsViews(side.Expressions.TypeOf(r)), true))], null);
 
         void Visit(Draft draft)
         {
@@ -291,14 +291,6 @@ internal sealed partial class PlanBinder
             drafts.Add(draft);
         }
     }
-
-    // Strings and binaries come out as views, whatever layout the source had.
-    internal static IArrowType ResultType(IArrowType type) => type switch
-    {
-        StringType => StringViewType.Default,
-        BinaryType => BinaryViewType.Default,
-        _ => type,
-    };
 
     /// <summary>The rows of a node, its steps added after its input's; null below a node that is not supported.</summary>
     private Bound? Node(LogicalPlan plan)
@@ -501,7 +493,7 @@ internal sealed partial class PlanBinder
     /// <summary>The registers of the columns, each once.</summary>
     private static int[] Carried(Bound rows) => [.. rows.Scope.Columns.Where(static c => c.Register != ExpressionBinder.None).Select(static c => c.Register).Distinct()];
 
-    private static KeptColumn ColumnOf(Bound rows, int register) => new(register, ResultType(rows.Expressions.TypeOf(register)));
+    private static KeptColumn ColumnOf(Bound rows, int register) => new(register, ValueTypes.AsViews(rows.Expressions.TypeOf(register)));
 
     /// <summary>The columns of the rows as a sink keeps them, each register once.</summary>
     private static KeptColumn[] Columns(Bound rows) => [.. Carried(rows).Select(r => ColumnOf(rows, r))];
@@ -565,7 +557,7 @@ internal sealed partial class PlanBinder
             int register = side.Scope.Find(name);
             if (register == ExpressionBinder.None || type is not LogicalType.Arrow { arrowType: var wanted }) return register;
             IArrowType has = side.Expressions.TypeOf(register);
-            if (ValueTypes.Same(ResultType(has), ResultType(ValueTypes.ValueType(wanted)))) return register;
+            if (ValueTypes.Same(ValueTypes.AsViews(has), ValueTypes.AsViews(ValueTypes.ValueType(wanted)))) return register;
             // A strict cast between integers, or between decimals, fails for a value it would change; others are not to be trusted.
             bool checks = has is IntegerType && wanted is IntegerType || has is Decimal128Type && wanted is Decimal128Type;
             if (!checks && has is not NullType && !FilterShapes.castKeepsValuesOf(LogicalType.NewArrow(has), type))

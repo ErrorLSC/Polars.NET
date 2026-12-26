@@ -1139,6 +1139,14 @@ public sealed class OrderCheck(IReadOnlyList<SortKey> order) : IDisposable
         return true;
     }
 
+    /// <summary>The same of all rows of <paramref name="batch"/>, whose keys are its columns <paramref name="keys"/>.</summary>
+    internal bool Check(RecordBatch batch, ReadOnlySpan<int> keys, out OrderBreak broken)
+    {
+        var columns = new OrderColumn[keys.Length];
+        for (int k = 0; k < keys.Length; k++) columns[k] = new(batch.Column(keys[k]));
+        return Check(columns, 0, batch.Length, out broken);
+    }
+
     /// <summary>How the row kept compares with row <paramref name="start"/> of the batch, key by key (the first key that does not tie).</summary>
     private int Boundary(ArrowOrder.Column[] columns, int start, out int key)
     {

@@ -318,6 +318,10 @@ internal static class StorageTypes
     public static StorageType Of(IArrowType type) =>
         TryOf(type) ?? throw new ArgumentException($"{ValueTypes.ValueType(type).Name} values are not computed with.");
 
+    /// <summary>How the blocks an engine works on store the values of <paramref name="type"/>, those only carried too: strings and binaries always as views.</summary>
+    /// <exception cref="ArgumentException">No block holds values of the type.</exception>
+    public static StorageType InBlocks(IArrowType type) => ValueTypes.IsBytes(type) ? StorageType.Views : Carried(type) ?? Of(type);
+
     /// <summary>How numbers of type <typeparamref name="T"/> are stored.</summary>
     public static StorageType Of<T>() where T : unmanaged =>
         typeof(T) == typeof(sbyte) ? StorageType.Int8

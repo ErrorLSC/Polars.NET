@@ -1,6 +1,7 @@
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Blocks;
+using Kaminari.Sazanami.Expressions;
 using Kaminari.Sazanami.Filters;
 using Kaminari.Sazanami.Grouping;
 
@@ -43,14 +44,7 @@ internal sealed class DistinctSink(KeptColumn[] columns, GroupKey[] keys, bool f
             _keys = [.. sink.Keys.Select(k => sink.Inputs.IndexOf(k.Register))];
             _keyTypes = [.. sink.Keys.Select(static k => k.Type)];
             // A key that is none of them is only merged by: its type may be any its blocks are stored for.
-            _rows = new([.. sink._kept, .. sink.Inputs.AsSpan(sink._kept.Length).ToArray().Select(r => new KeptColumn(r, Views(sink.Keys.First(k => k.Register == r).Type)))]);
-
-            static IArrowType Views(IArrowType type) => type switch
-            {
-                StringType => StringViewType.Default,
-                BinaryType => BinaryViewType.Default,
-                _ => type,
-            };
+            _rows = new([.. sink._kept, .. sink.Inputs.AsSpan(sink._kept.Length).ToArray().Select(r => new KeptColumn(r, ValueTypes.AsViews(sink.Keys.First(k => k.Register == r).Type)))]);
         }
 
         public int Rows => _groups.Count;

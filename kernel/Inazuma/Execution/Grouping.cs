@@ -294,37 +294,14 @@ internal sealed class GroupedRows : IStageEntry
     // The next batch that has rows, its keys checked to come in order where the source asks for that.
     private async ValueTask<HeldBatch?> ReadAsync(bool async, CancellationToken cancellationToken)
     {
-        while (await _input.ReadAsync(async, cancellationToken).ConfigureAwait(false) is { } batch)
-        {
-            if (batch.Length == 0)
-            {
-                batch.Dispose();
-                continue;
-            }
-            if (_check is not null)
-            {
-                try
-                {
-                    Check(batch, _check);
-                }
-                catch
-                {
-                    batch.Dispose();
-                    throw;
-                }
-            }
-            HeldBatch held = new(batch, _grouped.Keys, _budget, wholeColumns: false); // its own from here, also where that fails
-            if (_options.Watch is { } watch && !held.Keys.ByAddress) Interlocked.Increment(ref watch.ThroughArrays);
-            return held;
-        }
-        return null;
+        HeldBatch? held = await HeldBatch.NextAsync(_input, _grouped.Keys, _budget, wholeColumns: false, _check is null ? null : Check, async, cancellationToken).ConfigureAwait(false);
+        if (_options.Watch is { } watch && held is { Keys.ByAddress: false }) Interlocked.Increment(ref watch.ThroughArrays);
+        return held;
     }
 
-    private void Check(RecordBatch batch, OrderCheck check)
+    private void Check(RecordBatch batch)
     {
-        var columns = new OrderColumn[_grouped.Keys.Length];
-        for (int k = 0; k < columns.Length; k++) columns[k] = new(batch.Column(_grouped.Keys[k]));
-        if (check.Check(columns, 0, batch.Length, out OrderBreak broken)) return;
+        if (_check!.Check(batch, _grouped.Keys, out OrderBreak broken)) return;
         SortKey key = _grouped.Order[broken.Key];
         throw new InvalidDataException(
             $"Row {broken.Row} of the rows a grouping reads sorts before the row above it by '{_grouped.Names[broken.Key]}' (key {broken.Key + 1} of the order): {broken.Value} after {broken.Previous}, while the rows "

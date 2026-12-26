@@ -21,7 +21,7 @@ internal sealed class Workers(Stage stage, SharedRows?[] gathered, EngineOptions
     private int _read;
     private long _kept;
 
-    private readonly bool _late = stage.PassesKept; // a morsel kept whole is handed on unread but for what the steps read
+    private readonly bool _late = sink is KeptMorsel; // a morsel kept whole is handed on unread but for what the steps read
 
     public Worker this[int pipeline] => _workers[pipeline] ??= new(stage.Pipelines[pipeline], this, options, _late);
 
@@ -30,6 +30,15 @@ internal sealed class Workers(Stage stage, SharedRows?[] gathered, EngineOptions
 
     /// <summary>Takes the rows kept; not its own.</summary>
     public IBlockSink Sink { get; set; } = sink;
+
+    /// <summary>The sink where it remembers the blocks kept whole (<see cref="Stage.PassesKept"/>); else null.</summary>
+    public KeptMorsel? Kept => Sink as KeptMorsel;
+
+    /// <summary>The sink where it gathers a part of the stage's rows, to be merged with the others'; else null.</summary>
+    public IPartialGathering? Apart => Sink as IPartialGathering;
+
+    /// <summary>What makes the rows pieces of their own, to be handed on in order: the sink, or what that hands them to; else null.</summary>
+    public PieceGatherer? Pieces => (Kept?.Sink ?? Sink) as PieceGatherer;
 
     /// <summary>The number of the morsel at hand.</summary>
     public long Morsel { get; set; }

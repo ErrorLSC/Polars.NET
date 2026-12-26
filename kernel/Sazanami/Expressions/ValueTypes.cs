@@ -23,6 +23,14 @@ internal static class ValueTypes
     public static bool IsBytes(IArrowType type) =>
         type is StringType or BinaryType or StringViewType or BinaryViewType or FixedSizeBinaryType and not (Decimal128Type or Decimal256Type);
 
+    /// <summary><paramref name="type"/> as a batch of rows that were blocks keeps its values: strings and binaries as views, whatever layout they came in.</summary>
+    public static IArrowType AsViews(IArrowType type) => type switch
+    {
+        StringType => StringViewType.Default,
+        BinaryType => BinaryViewType.Default,
+        _ => type,
+    };
+
     /// <summary>The types arithmetic takes: integers of 8 to 64 bits, Float32 and Float64.</summary>
     public static bool IsArithmetic(IArrowType type) =>
         type is Int8Type or UInt8Type or Int16Type or UInt16Type or Int32Type or UInt32Type or Int64Type or UInt64Type or FloatType or DoubleType;

@@ -344,30 +344,9 @@ internal sealed partial class MergedRows : IStageEntry
         OrderCheck? check = left ? _checkLeft : _checkRight;
         try
         {
-            while (await side.ReadAsync(async, cancellationToken).ConfigureAwait(false) is { } batch)
-            {
-                if (batch.Length == 0)
-                {
-                    batch.Dispose();
-                    continue;
-                }
-                if (check is not null)
-                {
-                    try
-                    {
-                        Check(batch, keys, check, left);
-                    }
-                    catch
-                    {
-                        batch.Dispose();
-                        throw;
-                    }
-                }
-                HeldBatch held = new(batch, keys, _budget, wholeColumns: true); // its own from here, also where that fails
-                if (_options.Merging is { } watch && !held.Keys.ByAddress) Interlocked.Increment(ref watch.ThroughArrays);
-                return held;
-            }
-            return null;
+            HeldBatch? held = await HeldBatch.NextAsync(side, keys, _budget, wholeColumns: true, check is null ? null : batch => Check(batch, keys, check, left), async, cancellationToken).ConfigureAwait(false);
+            if (_options.Merging is { } watch && held is { Keys.ByAddress: false }) Interlocked.Increment(ref watch.ThroughArrays);
+            return held;
         }
         catch (Exception e) when (e is not OperationCanceledException && !cancellationToken.IsCancellationRequested)
         {
@@ -379,9 +358,7 @@ internal sealed partial class MergedRows : IStageEntry
 
     private void Check(RecordBatch batch, int[] keys, OrderCheck check, bool left)
     {
-        var columns = new OrderColumn[keys.Length];
-        for (int k = 0; k < keys.Length; k++) columns[k] = new(batch.Column(keys[k]));
-        if (check.Check(columns, 0, batch.Length, out OrderBreak broken)) return;
+        if (check.Check(batch, keys, out OrderBreak broken)) return;
         string table = (left ? _join.ChecksLeft : _join.ChecksRight)!, column = left ? _join.Names[broken.Key].Left : _join.Names[broken.Key].Right;
         SortKey key = _join.Order[broken.Key];
         throw new InvalidDataException(

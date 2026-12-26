@@ -44,7 +44,7 @@ internal sealed unsafe partial class AggregateTable
 
         private readonly KeyGroups _pairs = new(2);
         private readonly IArrowType[] _types = [Int32Type.Default, type];
-        private readonly StorageType _storage = ValueTypes.IsBytes(type) ? StorageType.Views : StorageTypes.Of(type);
+        private readonly StorageType _storage = StorageTypes.InBlocks(type);
         private readonly NativeArray<long> _counts = new();
         private readonly NativeArray<int> _groupOf = new(); // of each pair
         private bool _sealed; // the pairs are in order of their groups

@@ -61,7 +61,7 @@ internal sealed class SortSink(KeptColumn[] columns, (KeptColumn Column, SortKey
     /// <summary>What the threads of a run know of the first rows by the first key: of numbers, and only when few are asked for.</summary>
     public FirstImages? First { get; private init; }
 
-    public override StageSink ForRun() => Merges && most > 0 && !NestedKeys.Are(keys[0].Column.Type) && OrderedPrefix.HasValue(ValueTypes.IsBytes(keys[0].Column.Type) ? StorageType.Views : StorageTypes.Of(keys[0].Column.Type))
+    public override StageSink ForRun() => Merges && most > 0 && !NestedKeys.Are(keys[0].Column.Type) && OrderedPrefix.HasValue(StorageTypes.InBlocks(keys[0].Column.Type))
         ? new SortSink(columns, keys, most, read) { First = new((int)most) } : this;
 
     public override void Dispose() => First?.Dispose();

@@ -291,7 +291,7 @@ internal sealed unsafe partial class AggregateTable
             for (int i = 0; i < length; i++)
             {
                 if (!DecimalMath.Fits(values[i], DecimalMath.MaxDigits) || _carrying && _carries.At((start + i) * Stride + state) != 0)
-                    throw new OverflowException($"A total has more than the {DecimalMath.MaxDigits} digits a decimal holds: {ExactExpressions.Text(shown)}");
+                    throw TooLarge(shown);
             }
             return sums;
         }

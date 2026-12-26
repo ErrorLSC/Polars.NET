@@ -157,7 +157,12 @@ internal sealed partial class ExpressionBinder
         if (AsOperand(value, node) is not { } source) return None;
         int moved = type.Scale - source.Scale, digits = source.Digits + moved + (moved < 0 ? 1 : 0);
         bool mayFail = digits > type.Precision;
-        if (moved == 0 && !mayFail) return Convert(source, PlainConversion.Same, type, e);
+        if (moved == 0 && !mayFail)
+        {
+            // The same values, under a type of its own where that is another.
+            return TypeOf(source.Register) is Decimal128Type own && own.Precision == type.Precision ? source.Register
+                : Made(e, type, [source.Register], target => new SameStorageStep(target, source.Register), source.Digits);
+        }
         return Failing(e, type, [source.Register], strict, mayFail, digits, node, (target, active, shown) => new DecimalCastStep(target, source.Bound, type, awayFromZero, active, shown));
     }
 
@@ -196,11 +201,8 @@ internal sealed partial class ExpressionBinder
         return target;
     }
 
-    private int Convert(Operand source, PlainConversion conversion, IArrowType type, ScalarExpr e)
-    {
-        if (conversion == PlainConversion.Same && TypeOf(source.Register) is Decimal128Type own && own.Precision == ((Decimal128Type)type).Precision) return source.Register;
-        return Made(e, type, [source.Register], target => new PlainConversionStep(target, source.Bound, conversion), source.Digits);
-    }
+    private int Convert(Operand source, PlainConversion conversion, IArrowType type, ScalarExpr e) =>
+        Made(e, type, [source.Register], target => new PlainConversionStep(target, source.Bound, conversion), source.Digits);
 
     /// <summary>The rows of the branch being bound, its tests computed into registers.</summary>
     private ActiveRows Active(string node)

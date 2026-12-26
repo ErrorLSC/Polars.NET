@@ -54,7 +54,7 @@ internal sealed partial class ExpressionBinder
                     case RowStepKind.Sort when read is NullType:
                         continue;
                 }
-                columns.Add(new(column, PlanBinder.ResultType(ValueTypes.ValueType(read)), new(order.Descending, !order.NullsLast)));
+                columns.Add(new(column, ValueTypes.AsViews(ValueTypes.ValueType(read)), new(order.Descending, !order.NullsLast)));
             }
             if (step.Kind != RowStepKind.Sort || columns.Count > 0) program.Add(new(step.Kind, [.. columns], step.Offset, step.Length));
         }
@@ -80,7 +80,7 @@ internal sealed partial class ExpressionBinder
         ScalarExpr over = ScalarExpr.NewAggregation(e.kind, input == None ? FSharpOption<ScalarExpr>.None : FSharpOption<ScalarExpr>.Some(Name(input)), distinct);
         IArrowType from = input == None ? NullType.Default : TypeOf(input);
         // A group's list is of the values as the blocks hold them (strings as views), whatever the plan says its items are.
-        IArrowType? type = !e.kind.IsList ? TypeOf(over) : StorageTypes.Carried(from) is null ? null : new ListType(PlanBinder.ResultType(ValueTypes.ValueType(from)));
+        IArrowType? type = !e.kind.IsList ? TypeOf(over) : StorageTypes.Carried(from) is null ? null : new ListType(ValueTypes.AsViews(ValueTypes.ValueType(from)));
         if (distinct && !(e.kind.IsCount && StorageTypes.TryOf(from) is not null) || !Aggregates(e.kind, from) || type is null)
         {
             if (whole is null) Refuse(over, node);

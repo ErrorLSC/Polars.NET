@@ -57,7 +57,7 @@ internal sealed partial class ExpressionBinder
                 if (lists == None) return None;
                 if ((ItemOf(TypeOf(lists)), wide) is not ((Int32Type, Int64Type) or (Int64Type, Decimal128Type { Scale: 0, Precision: DecimalMath.MaxDigits }))) return null;
                 // (Of longs: the 19 digits of an item and the 10 of how many a list has at most.)
-                return Made(e, wide, [lists], target => new ListSumStep(target, lists, Storage(wide)), 29);
+                return Made(e, wide, [lists], target => new ListSumStep(target, lists, StorageTypes.InBlocks(wide)), 29);
             }
             case ScalarExpr.Function { func: { IsListSum: true } or { IsListMean: true } or { IsListMin: true } or { IsListMax: true }, args: [var whole] } f:
             {
@@ -65,7 +65,7 @@ internal sealed partial class ExpressionBinder
                 if (lists == None) return None;
                 if (ItemOf(TypeOf(lists)) is not { } item || StorageTypes.TryOf(item) is null) return null;
                 item = ValueTypes.ValueType(item);
-                StorageType items = Storage(item);
+                StorageType items = StorageTypes.InBlocks(item);
                 if (f.func.IsListSum)
                 {
                     // Numbers alone have a sum (not dates or times, however they are stored).
@@ -129,14 +129,14 @@ internal sealed partial class ExpressionBinder
                 int lists = Bind(sorted[0], node);
                 if (lists == None) return None;
                 // Items that are lists or structs are not put in order here yet.
-                if (ItemOf(TypeOf(lists)) is not { } item || !ListBlocks.HasOrder(Storage(item))) return null;
+                if (ItemOf(TypeOf(lists)) is not { } item || !ListBlocks.HasOrder(StorageTypes.InBlocks(item))) return null;
                 return Made(e, TypeOf(lists), [lists], target => new ListSortStep(target, lists, f.func.IsListSort && IsTrue(sorted[1]), f.func.IsListUnique));
             }
             case ScalarExpr.Function { func: { IsListIntersection: true } or { IsListUnion: true } or { IsListDifference: true }, args: [var one, var other] } f:
             {
                 int first = Bind(one, node), second = Bind(other, node);
                 if (first == None || second == None) return None;
-                if (ItemOf(TypeOf(first)) is not { } item || ItemOf(TypeOf(second)) is not { } items || !ListBlocks.HasOrder(Storage(item)) || !SameKind(ValueTypes.ValueType(item), ValueTypes.ValueType(items))) return null;
+                if (ItemOf(TypeOf(first)) is not { } item || ItemOf(TypeOf(second)) is not { } items || !ListBlocks.HasOrder(StorageTypes.InBlocks(item)) || !SameKind(ValueTypes.ValueType(item), ValueTypes.ValueType(items))) return null;
                 return Made(e, TypeOf(first), [first, second], target => new ListSetStep(target, first, second, f.func.IsListIntersection ? ListBlocks.SetKind.Both : f.func.IsListUnion ? ListBlocks.SetKind.Either : ListBlocks.SetKind.FirstAlone));
             }
             case ScalarExpr.Function { func.IsListConcat: true, args: [var one, var other] }:
@@ -154,7 +154,7 @@ internal sealed partial class ExpressionBinder
                 if (parts.Contains(None)) return None;
                 IArrowType? item = parts.Select(TypeOf).FirstOrDefault(static t => t is not NullType);
                 if (item is null || StorageTypes.TryOf(item) is null || parts.Any(part => !SameKind(item, TypeOf(part)))) return null;
-                return Made(e, new ListType(new Field("item", PlanBinder.ResultType(item), true)), parts, target => new ListOfStep(target, parts));
+                return Made(e, new ListType(new Field("item", ValueTypes.AsViews(item), true)), parts, target => new ListOfStep(target, parts));
             }
             // The registers of the fields are the struct's as they lie; the fields are named by their aliases (InRegisters).
             case ScalarExpr.Function { func.IsAsStruct: true, args: var named } when named.Length > 0 && named.All(static field => field is ScalarExpr.Alias):
@@ -163,7 +163,7 @@ internal sealed partial class ExpressionBinder
                 if (fields.Contains(None)) return None;
                 string[] names = [.. named.Select(static field => ((ScalarExpr.Alias)field).alias)];
                 if (names.Distinct().Count() < names.Length) return null;
-                var type = new StructType([.. fields.Select((field, f) => new Field(names[f], PlanBinder.ResultType(TypeOf(field)), true))]);
+                var type = new StructType([.. fields.Select((field, f) => new Field(names[f], ValueTypes.AsViews(TypeOf(field)), true))]);
                 if (StorageTypes.Carried(type) is null) return null;
                 return Made(e, type, fields, target => new StructOfStep(target, fields, [.. fields.Select(StorageOf)]));
             }
@@ -210,7 +210,7 @@ internal sealed partial class ExpressionBinder
                 if (TypeOf(maps) is not MapType from) return null;
                 if (ValueTypes.Same(from, to)) return maps;
                 if (!Kept(from.KeyField.DataType, to.KeyField.DataType, out ValueProgram? keys) || !Kept(from.ValueField.DataType, to.ValueField.DataType, out ValueProgram? values)) return null;
-                return Made(e, to, [maps], target => new MapCastStep(target, maps, keys, values, Storage(to.KeyField.DataType), Storage(to.ValueField.DataType)));
+                return Made(e, to, [maps], target => new MapCastStep(target, maps, keys, values, StorageTypes.InBlocks(to.KeyField.DataType), StorageTypes.InBlocks(to.ValueField.DataType)));
             }
             case ScalarExpr.Binary { op: { IsEq: true } or { IsNotEq: true } } b when LooksNested(b.left) || LooksNested(b.right):
             {

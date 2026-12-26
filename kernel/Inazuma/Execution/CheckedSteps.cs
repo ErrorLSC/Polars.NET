@@ -342,9 +342,6 @@ internal sealed unsafe class IntegerCastStep(int target, DecimalOperand source, 
 /// <summary>Conversions between decimals and other numbers that every value has.</summary>
 internal enum PlainConversion
 {
-    /// <summary>The same values, under a type of its own.</summary>
-    Same,
-
     /// <summary>Integers as decimals without places.</summary>
     OfIntegers,
 
@@ -366,14 +363,11 @@ internal sealed class PlainConversionStep(int target, DecimalOperand source, Pla
 
     public override int Writes => target;
 
-    public override bool Computes => conversion != PlainConversion.Same;
-
     public override void Run(Worker worker)
     {
         ref ColumnBlock block = ref worker.Registers[source.Register];
         worker.Registers[target] = conversion switch
         {
-            PlainConversion.Same => block,
             PlainConversion.OfIntegers => DecimalBlocks.FromIntegers(block, worker.Scratch),
             PlainConversion.Negate => DecimalBlocks.Negate(ref block, worker.Scratch),
             PlainConversion.Abs => DecimalBlocks.Abs(ref block, worker.Scratch),

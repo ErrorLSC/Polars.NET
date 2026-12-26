@@ -40,7 +40,6 @@ internal sealed class StageRun : IDisposable
     private readonly SharedRows?[] _gathered;
     private readonly bool _passes; // the rows are a source's as they come
     private readonly bool _passesKept; // the rows are a source's, some left out: a morsel kept whole is handed on as it lies
-    private readonly KeptMorsel? _kept; // the one thread's, before what takes its rows
     private Morsel? _passed; // rows to hand on as they are, once those the threads are at work on, which come before, are
     private readonly ByteBudget? _side; // counts what the threads hold ahead of an entry these rows are an input of
     private double _pieceBytes; // the bytes of a morsel's pieces for each of its rows, as the last one done had them
@@ -90,8 +89,7 @@ internal sealed class StageRun : IDisposable
         _mostHeld = options.MostApart;
         if (alone)
         {
-            if (_passesKept) _kept = Kept(_ordered!);
-            _workers = new(stage, gathered, options, (IBlockSink?)_kept ?? (IBlockSink?)_gathering ?? _ordered!, _stop);
+            _workers = new(stage, gathered, options, _passesKept ? Kept(_ordered!) : (IBlockSink?)_gathering ?? _ordered!, _stop);
             if (_gathering is IPartialGathering { Partitions: true }) _workers.Appended = Look;
         }
         else _ahead = new(feeds ? options.Workers : 2 * options.Workers, options.Workers, help: !feeds, opened: stage.Sink is not null, dropped: Drop);
@@ -127,19 +125,7 @@ internal sealed class StageRun : IDisposable
         if (await _input.NextAsync(_passes || _passesKept ? _options.MorselRows : _options.BlockRows, Spread, workers, idle: true, async, cancellationToken).ConfigureAwait(false) is not { } block) return false;
         try
         {
-            if (_passes && block.Rows.Passed is not null) Pass(block);
-            else
-            {
-                _kept?.Begin(block);
-                for (int done = 0; done < block.Length && !_stop.IsSet; done += _options.BlockRows)
-                {
-                    int rows = Math.Min(_options.BlockRows, block.Length - done);
-                    _kept?.Block(block.Start + done, rows);
-                    workers.Run(block, done, rows);
-                }
-                // Every row kept: the morsel as it lies. (Of one left before its end no one wants the rows remembered either.)
-                if (!_stop.IsSet && _kept?.End() == true) Pass(block);
-            }
+            if (_passes && block.Rows.Passed is not null || Kept(workers, block)) Pass(block);
         }
         finally
         {
@@ -147,6 +133,21 @@ internal sealed class StageRun : IDisposable
         }
         cancellationToken.ThrowIfCancellationRequested();
         return true;
+    }
+
+    // Runs a morsel, block by block, until no one wants its rows. Whether all of them were kept, by a stage that then hands them on as
+    // they lie in the source's memory: nothing of them was copied. (Of a morsel left before its end no one wants the rows remembered.)
+    private bool Kept(Workers workers, in Morsel morsel)
+    {
+        KeptMorsel? kept = workers.Kept;
+        kept?.Begin(morsel);
+        for (int done = 0; done < morsel.Length && !_stop.IsSet; done += _options.BlockRows)
+        {
+            int rows = Math.Min(_options.BlockRows, morsel.Length - done);
+            kept?.Block(morsel.Start + done, rows);
+            workers.Run(morsel, done, rows);
+        }
+        return !_stop.IsSet && kept?.End() == true;
     }
 
     // One thread's gathering took rows. Once full it goes on with one that shrinks, for there is no other thread to work on another part.
@@ -316,19 +317,9 @@ internal sealed class StageRun : IDisposable
                 }
                 if (lane is null && !_lanes.TryTake(out lane)) lane = Lane();
                 lane.Morsel = first + m;
-                (lane.Sink as IPartialGathering)?.Begin(first + m);
-                KeptMorsel? kept = lane.Sink as KeptMorsel;
-                kept?.Begin(morsel);
-                for (int done = 0; done < morsel.Length && !_stop.IsSet; done += _options.BlockRows)
-                {
-                    int length = Math.Min(_options.BlockRows, morsel.Length - done);
-                    kept?.Block(morsel.Start + done, length);
-                    lane.Run(morsel, done, length);
-                }
-                // Every row kept: the morsel as it lies in the source's memory, of which nothing was copied. (Of a morsel left before
-                // its end no one wants the rows remembered.)
-                if (!_stop.IsSet && kept?.End() == true) Whole(morsel);
-                else if (lane.Sink is IPartialGathering { Partitions: false } apart && apart.Rows > _options.RowsApart) Merge(lane);
+                lane.Apart?.Begin(first + m);
+                if (Kept(lane, morsel)) Whole(morsel);
+                else if (lane.Apart is { Partitions: false } apart && apart.Rows > _options.RowsApart) Merge(lane);
             }
             Gathered();
             long bytes = 0;
@@ -358,7 +349,7 @@ internal sealed class StageRun : IDisposable
         // What the lane gathered of the morsels so far, as pieces of their own.
         void Gathered()
         {
-            if (lane is null || ((lane.Sink as KeptMorsel)?.Sink ?? lane.Sink) is not PieceGatherer rows) return;
+            if (lane?.Pieces is not { } rows) return;
             foreach (RecordBatch piece in rows.Take())
             {
                 pieces!.Add(piece);
@@ -380,7 +371,7 @@ internal sealed class StageRun : IDisposable
     private static void Free(Workers lane)
     {
         lane.Dispose();
-        ((lane.Sink as KeptMorsel)?.Sink as IDisposable)?.Dispose();
+        (lane.Kept?.Sink as IDisposable)?.Dispose();
         (lane.Sink as IDisposable)?.Dispose();
     }
 
@@ -395,21 +386,17 @@ internal sealed class StageRun : IDisposable
     }
 
     // Before a sink of the source's rows, some left out: remembers the blocks kept whole (the sink's columns as a block of the source has them).
-    private KeptMorsel Kept(ISelectingBlockSink sink)
-    {
-        Pipeline only = _stage.Pipelines[0];
-        return new(sink, [.. only.Output.Select(only.GivenAt)], _options.BlockRows, _options.PassRows);
-    }
+    private KeptMorsel Kept(ISelectingBlockSink sink) => new(sink, _input.PassedAt!, _options.BlockRows, _options.PassRows);
 
     private Workers Lane()
     {
         Workers lane = new(_stage, _gathered, _options, Apart(), _stop, _common);
-        if (lane.Sink is IPartialGathering { Partitions: true })
+        if (lane.Apart is { Partitions: true })
         {
             lane.Appended = () =>
             {
                 // Before it outgrows the thread's cache.
-                if (lane.Sink is IPartialGathering full && full.Rows > _options.RowsApart) SetApart(lane, full);
+                if (lane.Apart is { } full && full.Rows > _options.RowsApart) SetApart(lane, full);
             };
         }
         return lane;
@@ -464,12 +451,12 @@ internal sealed class StageRun : IDisposable
         {
             if (_gathering is null)
             {
-                _gathering = (IGathering)lane.Sink;
+                _gathering = lane.Apart!;
                 lane.Sink = Apart();
             }
             else
             {
-                ((IPartialGathering)_gathering).Merge((IPartialGathering)lane.Sink);
+                ((IPartialGathering)_gathering).Merge(lane.Apart!);
             }
         }
     }
@@ -480,7 +467,7 @@ internal sealed class StageRun : IDisposable
         using CancellationTokenRegistration stopping = _stop.On(cancellationToken);
         if (_workers is null && _ordered is null)
         {
-            if (!Combined(cancellationToken, [.. _lanes.Select(static l => (IPartialGathering)l.Sink)])) MergeLanes();
+            if (!Combined(cancellationToken, [.. _lanes.Select(static l => l.Apart!)])) MergeLanes();
         }
         else if (!_full.IsEmpty) Combined(cancellationToken, [(IPartialGathering)_gathering!]);
         _gathering ??= _stage.Sink!.Start(); // there was no row
@@ -504,7 +491,7 @@ internal sealed class StageRun : IDisposable
     private void MergeLanes()
     {
         if (_gathering is null && _lanes.TryPeek(out Workers? first)) Merge(first);
-        IPartialGathering[] parts = [.. _gathering is IPartialGathering merged ? [merged] : (IPartialGathering[])[], .. _lanes.Select(static l => (IPartialGathering)l.Sink)];
+        IPartialGathering[] parts = [.. _gathering is IPartialGathering merged ? [merged] : (IPartialGathering[])[], .. _lanes.Select(static l => l.Apart!)];
         for (int apart = 1; apart < parts.Length; apart *= 2)
         {
             int pairs = (parts.Length - apart + 2 * apart - 1) / (2 * apart), distance = apart;
@@ -526,7 +513,7 @@ internal sealed class StageRun : IDisposable
         _full.Clear();
         _common.Dispose();
         _workers?.Dispose();
-        _kept?.Dispose();
+        _workers?.Kept?.Dispose();
         _gathering?.Dispose();
         _gathering = null;
         _stage.Sink?.Dispose();

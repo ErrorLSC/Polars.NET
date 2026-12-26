@@ -84,7 +84,7 @@ internal sealed unsafe partial class AggregateTable
     /// <summary>Of booleans, false below true: kept as the numbers 0 and 1, read as bits.</summary>
     private sealed class BitExtremes(AggKind kind, int input) : Extremes(kind, input)
     {
-        private readonly Extremes _numbers = kind.IsMin || kind.IsMinNanLargest ? new Extremes<byte, AggregateKernels.Least>(kind, input, false) : new Extremes<byte, AggregateKernels.GreatestNanLargest>(kind, input, false);
+        private readonly Extremes _numbers = new ExtremesOf(kind, input).Visit<byte>(floating: false);
 
         public override void Grow(int from, int to) => _numbers.Grow(from, to);
 
@@ -121,7 +121,7 @@ internal sealed unsafe partial class AggregateTable
     private sealed class TextExtremes(AggKind kind, int input) : Extremes(kind, input)
     {
         private readonly TextSlots _values = new();
-        private readonly bool _greatest = kind.IsMax || kind.IsMaxNanLargest;
+        private readonly bool _greatest = Extrema.IsGreatest(kind);
 
         public override long BytesUsed => _values.BytesUsed;
 
@@ -144,13 +144,30 @@ internal sealed unsafe partial class AggregateTable
         public override void Dispose() => _values.Dispose();
     }
 
-    private readonly struct ExtremesOf(AggKind kind, int input) : INumericVisitor<Extremes>
+    private readonly struct ExtremesOf(AggKind kind, int input) : INumericVisitor<Extremes>, IExtremumVisitor<Extremes>
     {
-        public Extremes Visit<T>(bool floating) where T : unmanaged, INumber<T> =>
-            // Without NaN the two orders are one.
-            kind.IsMin ? new Extremes<T, AggregateKernels.Least>(kind, input, floating)
-            : kind.IsMax ? floating ? new Extremes<T, AggregateKernels.Greatest>(kind, input, floating) : new Extremes<T, AggregateKernels.GreatestNanLargest>(kind, input, floating)
-            : kind.IsMinNanLargest ? floating ? new Extremes<T, AggregateKernels.LeastNanLargest>(kind, input, floating) : new Extremes<T, AggregateKernels.Least>(kind, input, floating)
-            : new Extremes<T, AggregateKernels.GreatestNanLargest>(kind, input, floating);
+        public Extremes Visit<T>(bool floating) where T : unmanaged, INumber<T> => Extrema.Visit<ExtremesOf, T, Extremes>(kind, floating, this);
+
+        public Extremes Visit<T, TPick>(bool floating) where T : unmanaged, INumber<T> where TPick : struct, IExtremum => new Extremes<T, TPick>(kind, input, floating);
     }
+}
+
+/// <summary>Makes something of numbers and the way the one asked for is picked among them (<see cref="Extrema.Visit"/>).</summary>
+internal interface IExtremumVisitor<out TResult>
+{
+    TResult Visit<T, TPick>(bool floating) where T : unmanaged, INumber<T> where TPick : struct, IExtremum;
+}
+
+/// <summary>What the kinds of a least and a greatest value mean, for a grouping and a window alike.</summary>
+internal static class Extrema
+{
+    /// <summary>Whether <paramref name="kind"/>, one of the four, is a greatest value.</summary>
+    public static bool IsGreatest(AggKind kind) => kind.IsMax || kind.IsMaxNanLargest;
+
+    /// <summary>Calls <paramref name="visitor"/> with how <paramref name="kind"/>, one of the four, picks among numbers <typeparamref name="T"/>: without NaN the two orders are one.</summary>
+    public static TResult Visit<TVisitor, T, TResult>(AggKind kind, bool floating, TVisitor visitor) where TVisitor : struct, IExtremumVisitor<TResult> where T : unmanaged, INumber<T> =>
+        kind.IsMin ? visitor.Visit<T, AggregateKernels.Least>(floating)
+        : kind.IsMax && floating ? visitor.Visit<T, AggregateKernels.Greatest>(floating)
+        : kind.IsMinNanLargest ? floating ? visitor.Visit<T, AggregateKernels.LeastNanLargest>(floating) : visitor.Visit<T, AggregateKernels.Least>(floating)
+        : visitor.Visit<T, AggregateKernels.GreatestNanLargest>(floating);
 }

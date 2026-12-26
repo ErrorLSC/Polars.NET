@@ -47,6 +47,30 @@ internal sealed class HeldBatch
         }
     }
 
+    /// <summary>The next batch of <paramref name="stream"/> that has rows, looked at by <paramref name="check"/> first (it throws where something is wrong; null: nothing is looked at); null at the end.</summary>
+    public static async ValueTask<HeldBatch?> NextAsync(IBatchStream stream, int[] keys, ByteBudget? budget, bool wholeColumns, Action<RecordBatch>? check, bool async, CancellationToken cancellationToken)
+    {
+        while (await stream.ReadAsync(async, cancellationToken).ConfigureAwait(false) is { } batch)
+        {
+            if (batch.Length == 0)
+            {
+                batch.Dispose();
+                continue;
+            }
+            try
+            {
+                check?.Invoke(batch);
+            }
+            catch
+            {
+                batch.Dispose();
+                throw;
+            }
+            return new(batch, keys, budget, wholeColumns); // its own from here, also where that fails
+        }
+        return null;
+    }
+
     /// <summary>The bytes of its rows, about, where they are counted.</summary>
     public long Bytes { get; }
 
