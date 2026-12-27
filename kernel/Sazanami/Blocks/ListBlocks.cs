@@ -374,10 +374,7 @@ internal static unsafe partial class ListBlocks
     {
         int length = lists.Length;
         if (lists.Storage == StorageType.Null) return ColumnBlock.Nulls(length);
-        ColumnBlock items = lists.Items;
-        ColumnBlock looked = value.Encoding == BlockEncoding.Dictionary ? BlockKernels.Flatten(value, value.Storage, scratch) : value;
-        if (looked.Storage != StorageType.Null && items.Storage != StorageType.Null && looked.Storage != items.Storage)
-            throw new ArgumentException($"A value of {looked.Storage} looked for among items of {items.Storage}.");
+        ColumnBlock items = lists.Items, looked = LookedFor(value, items, scratch);
         int* offsets = (int*)lists.Values;
         int first = length == 0 ? 0 : offsets[0], step = looked.Encoding == BlockEncoding.Constant ? 0 : 1;
         Span<ulong> held = scratch.RentMask(length), valid = scratch.RentMask(length);
@@ -389,15 +386,54 @@ internal static unsafe partial class ListBlocks
             bool isNull = !IsValid(looked, i * step);
             if (isNull && !nullsEqual) continue;
             valid[i >> 6] |= 1UL << (i & 63);
-            for (int k = offsets[i] - first, end = offsets[i + 1] - first; k < end; k++)
-            {
-                bool same = isNull ? !IsValid(items, k) : IsValid(items, k) && NestedBlocks.Same(items, k, looked, i * step);
-                if (!same) continue;
-                held[i >> 6] |= 1UL << (i & 63);
-                break;
-            }
+            if (Find(items, offsets[i] - first, offsets[i + 1] - first, looked, i * step, isNull) >= 0) held[i >> 6] |= 1UL << (i & 63);
         }
         fixed (ulong* bits = held, validBits = valid) return ColumnBlock.Flat(StorageType.Bit, bits, validBits, length); // scratch: native memory, whose addresses hold
+    }
+
+    // The first of the items `from` to `end` that is the value `at` of `looked`, or with `isNull` that is null; -1: none.
+    private static int Find(in ColumnBlock items, int from, int end, in ColumnBlock looked, int at, bool isNull)
+    {
+        for (int k = from; k < end; k++)
+        {
+            if (isNull ? !IsValid(items, k) : IsValid(items, k) && NestedBlocks.Same(items, k, looked, at)) return k;
+        }
+        return -1;
+    }
+
+    /// <summary>
+    /// The number, from 1, of the first item of each list that is the row's value of <paramref name="value"/>, as <see cref="Contains"/> finds it, a null
+    /// value at a null item: 64-bit integers, null where the list has none or is null.
+    /// </summary>
+    public static ColumnBlock Position(in ColumnBlock lists, in ColumnBlock value, ReadOnlySpan<ulong> wanted, BlockScratch scratch)
+    {
+        int length = lists.Length;
+        if (lists.Storage == StorageType.Null) return ColumnBlock.Nulls(length);
+        ColumnBlock items = lists.Items, looked = LookedFor(value, items, scratch);
+        int* offsets = (int*)lists.Values;
+        int first = length == 0 ? 0 : offsets[0], step = looked.Encoding == BlockEncoding.Constant ? 0 : 1;
+        long* numbers = scratch.RentPointer<long>(Math.Max(1, length));
+        Span<ulong> valid = scratch.RentMask(length);
+        valid.Clear();
+        for (int i = 0; i < length; i++)
+        {
+            numbers[i] = 0;
+            if (!Has(wanted, i) || !IsValid(lists, i)) continue;
+            int from = offsets[i] - first, found = Find(items, from, offsets[i + 1] - first, looked, i * step, !IsValid(looked, i * step));
+            if (found < 0) continue;
+            numbers[i] = found - from + 1;
+            valid[i >> 6] |= 1UL << (i & 63);
+        }
+        fixed (ulong* validBits = valid) return ColumnBlock.Flat(StorageType.Int64, numbers, validBits, length); // scratch: native memory, whose address holds
+    }
+
+    // A block of values looked for among `items`, each where its row says.
+    private static ColumnBlock LookedFor(in ColumnBlock value, in ColumnBlock items, BlockScratch scratch)
+    {
+        ColumnBlock looked = value.Encoding == BlockEncoding.Dictionary ? BlockKernels.Flatten(value, value.Storage, scratch) : value;
+        if (looked.Storage != StorageType.Null && items.Storage != StorageType.Null && looked.Storage != items.Storage)
+            throw new ArgumentException($"A value of {looked.Storage} looked for among items of {items.Storage}.");
+        return looked;
     }
 
     /// <summary>

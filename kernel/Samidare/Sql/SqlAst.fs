@@ -13,7 +13,8 @@ namespace Kaminari.Samidare.Sql
 /// writes them: `s.a` (of `x.a`, x is a table before it is a column), `(expr).a`, `s['a']`, `s.*`, `{'a': 1}`,
 /// `struct_pack(a := 1)`, `struct_insert(s, b := 2)`, `STRUCT(a INTEGER)` in a cast, which pairs fields by name; `s[1]`, a
 /// field by its place; `list_zip(a, n := b, ...)`, whose structs' fields are named as the lists are (`:=`, else a column's name,
-/// else `f1`, `f2`, ... by the place); `UNNEST(a, b)` in FROM and `unnest(a), unnest(b)` in SELECT, lists side by side.
+/// else `f1`, `f2`, ... by the place); `UNNEST(a, b)` in FROM and `unnest(a), unnest(b)` in SELECT, lists side by side; of two
+/// lists, `a && b` (list_has_any), `a @> b` and `b <@ a` (list_has_all).
 [<RequireQualifiedAccess>]
 type internal SqlDialect =
     | Standard

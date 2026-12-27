@@ -593,6 +593,11 @@ type ScalarFunction =
     | ListZip of shortest: bool
     /// The numbers of a list's items, from 1 (Int64): `[1, 2, 3]` of a list of three. Null for a null list.
     | ListNumbers
+    /// The items of a list's lists, one behind another, as one list: one level alone. A null list in it has no items; null for a null list.
+    | ListFlatten
+    /// `[list; item]`: the number, from 1 (Int64), of the first item equal to the value, as `ListContains` compares and a null
+    /// equal to a null item; null where the list has none, and for a null list.
+    | ListPosition
     /// `[first; second; guard]` over two lists of Float32 or two of Float64 items, the vectors: what the metric says of
     /// them, of the items' type. Null where either is null, and on every row whose guard is not true (false or null). On a
     /// guarded row two vectors of different lengths, or one with a null item, fail the query with
@@ -900,6 +905,8 @@ type ScalarFunction =
         | ScalarFunction.ListConcat -> "list_concat"
         | ScalarFunction.ListZip shortest -> if shortest then "list_zip_shortest" else "list_zip"
         | ScalarFunction.ListNumbers -> "list_numbers"
+        | ScalarFunction.ListFlatten -> "list_flatten"
+        | ScalarFunction.ListPosition -> "list_position"
         | ScalarFunction.VectorDistance VectorMetric.Euclidean -> "vector_distance"
         | ScalarFunction.VectorDistance VectorMetric.CosineSimilarity -> "vector_cosine_similarity"
         | ScalarFunction.VectorDistance VectorMetric.InnerProduct -> "vector_inner_product"
@@ -1101,6 +1108,8 @@ type ScalarFunction =
         | "list_zip" -> ScalarFunction.ListZip false
         | "list_zip_shortest" -> ScalarFunction.ListZip true
         | "list_numbers" -> ScalarFunction.ListNumbers
+        | "list_flatten" -> ScalarFunction.ListFlatten
+        | "list_position" -> ScalarFunction.ListPosition
         | "vector_distance" -> ScalarFunction.VectorDistance VectorMetric.Euclidean
         | "vector_cosine_similarity" -> ScalarFunction.VectorDistance VectorMetric.CosineSimilarity
         | "vector_inner_product" -> ScalarFunction.VectorDistance VectorMetric.InnerProduct

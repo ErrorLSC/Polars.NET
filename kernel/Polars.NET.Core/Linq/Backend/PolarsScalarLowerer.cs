@@ -973,6 +973,9 @@ internal static class PolarsScalarLowerer
                 var reached = PolarsWrapper.IfElse(L(guard), Entries(), PolarsWrapper.ListHead(Entries(), PolarsWrapper.Lit(0)));
                 return PolarsWrapper.IfElse(L(guard), PolarsWrapper.ListToMap(reached), PolarsWrapper.LitNull());
             }
+            case ({ IsListPosition: true }, _): throw new NotSupportedException("The place of an item in a list (list_position) is not supported by the Polars engine.");
+            // (A null list has no items, and one without items none.)
+            case ({ IsListFlatten: true }, [var a]): return PolarsWrapper.ListEval(L(a), PolarsWrapper.Explode(PolarsWrapper.Col(""), emptyAsNull: false, keepNulls: false));
             case ({ IsMapOfEntries: true } or { IsListZip: true } or { IsListNumbers: true }, _):
                 throw new NotSupportedException("Lists side by side (list_zip, map_entries), the numbers of a list's items (WITH ORDINALITY, (x, i) -> ...) and a map of a list of entries (map_from_entries) are not supported by the Polars engine.");
             // Each row's items as a list (a literal item is the same in every row).

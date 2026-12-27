@@ -133,6 +133,17 @@ public sealed class SqlFunctionTests : IClassFixture<SqlFunctionTests.SqlData>
         static IEnumerable<ScalarExpr> Maps(ScalarExpr e) => [.. e is ScalarExpr.Function { func.IsMapOfEntries: true } ? (ScalarExpr[])[e] : [], .. ScalarExprOps.children(e).SelectMany(Maps)];
     }
 
+    /// <summary>A NULL is an item, equal to a NULL, to all that is asked of two lists (DuckDB: to list_has_all alone); a NULL list gives NULL.</summary>
+    [Fact]
+    public void ItemsTwoListsShare_NullsToo()
+    {
+        const string Rows4 = "(VALUES (1, [1, NULL], [NULL, 2, NULL]), (2, [1], [NULL, 1]), (3, [NULL, 1], [1]), (4, NULL, [1])) v(id, a, b)";
+        Assert.Null(SqlOracle.Difference(
+            [[1, new object?[] { null }, true, false], [2, new object?[] { 1 }, true, false], [3, new object?[] { 1 }, true, true], [4, null, null, null]],
+            Rows($"SELECT id, list_intersect(a, b), a && b, a @> b FROM {Rows4} ORDER BY id")));
+        Assert.Null(SqlOracle.Difference([[null, null, null]], Rows("SELECT list_intersect([1], NULL), NULL && [1], list_has_all(NULL, NULL)")));
+    }
+
     /// <summary>UNNEST of several lists in FROM, which DuckDB takes in SELECT alone: the same rows as there, the rows without items too where the join keeps them.</summary>
     [Theory]
     [InlineData("SELECT id, x, y FROM arrays, UNNEST(a, s) u(x, y) ORDER BY id, x, y", "SELECT id, unnest(a) AS x, unnest(s) AS y FROM arrays ORDER BY id, x, y")]

@@ -150,6 +150,62 @@ internal static unsafe partial class ListBlocks
         return Made(lists, made, taken, total, null, scratch);
     }
 
+    /// <summary>
+    /// The items of each list's lists one behind another: a null list among them has none, and a null row is null. The items stay where they
+    /// lie, unless a null list has some under it.
+    /// </summary>
+    public static ColumnBlock Flattened(in ColumnBlock lists, ReadOnlySpan<ulong> wanted, BlockScratch scratch)
+    {
+        int length = lists.Length;
+        if (lists.Storage == StorageType.Null) return lists;
+        ColumnBlock inner = lists.Items;
+        int* outer = (int*)lists.Values, made = scratch.RentPointer<int>(length + 1);
+        ColumnBlock* items = scratch.RentPointer<ColumnBlock>(1);
+        if (inner.Storage == StorageType.Null || inner.Length == 0)
+        {
+            new Span<int>(made, length + 1).Clear();
+            *items = inner.Storage == StorageType.Null ? ColumnBlock.Nulls(0) : inner.Items;
+            return Of(lists);
+        }
+        if (inner.Storage != StorageType.List) throw new ArgumentException($"Items of {inner.Storage} flattened as lists.");
+        int* offsets = (int*)inner.Values;
+        int first = outer[0], under = offsets[0];
+        if (!HidesItems(inner))
+        {
+            for (int i = 0; i <= length; i++) made[i] = offsets[outer[i] - first] - under;
+            *items = inner.Items;
+            return Of(lists);
+        }
+        int* taken = scratch.RentPointer<int>(offsets[inner.Length] - under);
+        int total = 0;
+        for (int i = 0; i < length; i++)
+        {
+            made[i] = total;
+            if (!Has(wanted, i) || !IsValid(lists, i)) continue;
+            for (int l = outer[i] - first; l < outer[i + 1] - first; l++)
+            {
+                if (!IsValid(inner, l)) continue;
+                for (int k = offsets[l] - under; k < offsets[l + 1] - under; k++) taken[total++] = k;
+            }
+        }
+        made[length] = total;
+        *items = BlockKernels.Take(inner.Items, taken, total, nullRows: false, scratch);
+        return Of(lists);
+
+        ColumnBlock Of(in ColumnBlock lists) => new() { Storage = StorageType.List, Values = made, Valid = lists.Valid, Length = length, Entries = items };
+
+        static bool HidesItems(in ColumnBlock lists)
+        {
+            if (lists.Valid == null) return false;
+            int* offsets = (int*)lists.Values;
+            for (int l = 0; l < lists.Length; l++)
+            {
+                if (!IsValid(lists, l) && offsets[l + 1] > offsets[l]) return true;
+            }
+            return false;
+        }
+    }
+
     /// <summary>The items of each list from the last to the first.</summary>
     public static ColumnBlock Reverse(in ColumnBlock lists, ReadOnlySpan<ulong> wanted, BlockScratch scratch)
     {

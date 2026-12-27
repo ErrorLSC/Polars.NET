@@ -314,6 +314,8 @@ comes before true. (.NET's `Min` of floating values is NaN as soon as one is: th
 
 **`ListContains`** compares as values inside a value do (a NaN is found among NaNs, -0.0 is 0.0). Of a null list it is
 null. See the `nullsEqual` flag for a null value: with it, a list with a null item holds it; without, the answer is null.
+`ListPosition` compares so too, and gives the number of the first such item, from 1: a null value is found at a null item.
+Where the list has none it is null, as for a null list.
 
 **`ListJoin`** of a null list is null; a null item is the empty string (see Null as the empty string). With its
 `skipNulls` flag (SQL's `array_to_string` and `string_agg`) a null item is left out, and its separator with it: a list
@@ -352,8 +354,12 @@ list that is reached has another number of items (`QueryErrorKind.Overflow`), a 
   shortest. A null list beside another is one without items; where every one is null the result is.
 - `ListNumbers` gives the numbers of the items, from 1. Beside its list (`ListZip`) it numbers the items: what SQL's
   `WITH ORDINALITY` and the second name of a lambda (`(x, i) -> ...`) are made of.
+- `ListFlatten` gives the items of a list's lists one behind another, one level alone: a null list among them has no items.
 
-The Polars backend refuses `ListZip`, `ListNumbers` and `MapOfEntries`.
+SQL's `list_has_any` is whether the `ListIntersection` has an item, `list_has_all(a, b)` whether the `ListDifference` of `b`
+and `a` has none: a null item is an item, equal to a null one, in both as in `list_intersect` and `list_distinct`.
+
+The Polars backend refuses `ListZip`, `ListNumbers`, `ListPosition` and `MapOfEntries`.
 
 Strict materialization then reports a null that reaches a non-nullable member.
 

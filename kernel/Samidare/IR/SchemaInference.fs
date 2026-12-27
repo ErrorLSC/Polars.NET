@@ -382,6 +382,7 @@ module internal SchemaInference =
                 | ScalarFunction.ListJoin _
                 | ScalarFunction.FormatString
                 | ScalarFunction.ConcatString -> LogicalTypes.String
+                | ScalarFunction.ListPosition
                 | ScalarFunction.FloatOrderKey -> LogicalTypes.Int64
                 | ScalarFunction.GuidOrderKey -> LogicalTypes.Binary
                 | ScalarFunction.GuidText _ -> LogicalTypes.String

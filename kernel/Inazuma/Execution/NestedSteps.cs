@@ -126,6 +126,18 @@ internal sealed class ListContainsStep(int target, int lists, int value, bool nu
     protected override ColumnBlock Make(in ColumnBlock first, in ColumnBlock second, ReadOnlySpan<ulong> wanted, BlockScratch scratch) => ListBlocks.Contains(first, second, nullsEqual, wanted, scratch);
 }
 
+/// <summary>The number of the first item of each list equal to the value of a register, from 1; null where it has none.</summary>
+internal sealed class ListPositionStep(int target, int lists, int value) : NestedStep2(target, lists, value)
+{
+    protected override ColumnBlock Make(in ColumnBlock first, in ColumnBlock second, ReadOnlySpan<ulong> wanted, BlockScratch scratch) => ListBlocks.Position(first, second, wanted, scratch);
+}
+
+/// <summary>The items of each list's lists, one behind another.</summary>
+internal sealed class ListFlattenStep(int target, int lists) : NestedStep1(target, lists)
+{
+    protected override ColumnBlock Make(in ColumnBlock block, ReadOnlySpan<ulong> wanted, BlockScratch scratch) => ListBlocks.Flattened(block, wanted, scratch);
+}
+
 /// <summary>
 /// Of each list the items from an offset on (register <paramref name="offset"/>; -1: from the first), so many at most
 /// (register <paramref name="count"/>; -1: all), or with <paramref name="last"/> the last so many.

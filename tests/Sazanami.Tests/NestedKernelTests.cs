@@ -39,6 +39,90 @@ public unsafe class NestedKernelTests
         return [.. Enumerable.Range(0, batch.Length).Select(i => Render(batch.Column(0), i))];
     }
 
+    /// <summary>The items of lists of lists as one list, with items under null lists too, and the place of an item in each list, against the rows' items.</summary>
+    [Fact]
+    public void ListsFlattened_AndThePlaceOfAnItem()
+    {
+        IArrowType[] listed = [.. Types.Where(static t => t is ListType or LargeListType)];
+        int copied = 0, found = 0, none = 0;
+        for (int round = 0; round < 150; round++)
+        {
+            Random random = new(round);
+            int rows = random.Next(1, 80);
+            using ArrowBlocks blocks = new();
+            using BlockScratch scratch = new();
+            IArrowType inner = listed[random.Next(listed.Length)], item = ((NestedType)inner).Fields[0].DataType;
+            IArrowArray outer = Make(random, new ListType(inner), rows), lists = Make(random, inner, rows);
+            blocks.Open([outer, lists], views: true);
+            int start = random.Next(rows), length = rows - start;
+            ulong[] wanted = random.Next(2) == 0 ? [] : Mask(random, length);
+
+            ColumnBlock block = blocks.Block(0, start, length, scratch);
+            // Some of the lists inside made null where they lie, their items under them.
+            ColumnBlock within = block.Items;
+            HashSet<int> hidden = [];
+            if (random.Next(2) == 0 && within.Length > 0)
+            {
+                Span<ulong> valid = scratch.RentMask(within.Length);
+                valid.Clear();
+                for (int k = 0; k < within.Length; k++)
+                {
+                    if (random.Next(4) == 0) hidden.Add(k);
+                    else if (NestedBlocks.IsValid(within, k)) valid[k >> 6] |= 1UL << (k & 63);
+                }
+                ColumnBlock* changed = scratch.RentPointer<ColumnBlock>(1);
+                fixed (ulong* bits = valid) *changed = within with { Valid = bits }; // scratch: native memory, whose address holds
+                block = block with { Entries = changed };
+                if (hidden.Any(k => ((int*)within.Values)[k + 1] > ((int*)within.Values)[k])) copied++;
+            }
+            List<string> flat = Rendered(new ListType(item), ListBlocks.Flattened(block, wanted, scratch), scratch);
+            var (lying, begin, _) = Span(outer, start);
+            for (int i = 0; i < length; i++)
+            {
+                if (!Has(wanted, i)) continue;
+                var (_, from, count) = Span(outer, start + i);
+                List<string> parts = [];
+                for (int l = from; l < from + count; l++)
+                {
+                    if (lying.IsNull(l) || hidden.Contains(l - begin)) continue;
+                    var (values, first, many) = Span(lying, l);
+                    parts.AddRange(Enumerable.Range(first, many).Select(k => Render(values, k)));
+                }
+                Assert.Equal(outer.IsNull(start + i) ? "null" : $"[{string.Join(',', parts)}]", flat[i]);
+            }
+
+            // The items of a row's list, one of them for each row, or a null.
+            ColumnBlock searched = blocks.Block(1, start, length, scratch);
+            int* rowsItems = scratch.RentPointer<int>(length);
+            for (int i = 0; i < length; i++)
+            {
+                int from = ((int*)searched.Values)[i] - ((int*)searched.Values)[0], count = ((int*)searched.Values)[i + 1] - ((int*)searched.Values)[i];
+                rowsItems[i] = count > 0 && random.Next(4) > 0 ? from + random.Next(count) : searched.Items.Length > 0 && random.Next(2) == 0 ? random.Next(searched.Items.Length) : -1;
+            }
+            ColumnBlock looked = BlockKernels.Take(searched.Items, rowsItems, length, nullRows: true, scratch), places = ListBlocks.Position(searched, looked, wanted, scratch);
+            var (held, origin, _) = Span(lists, start);
+            for (int i = 0; i < length; i++)
+            {
+                if (!Has(wanted, i)) continue;
+                object? value = rowsItems[i] < 0 ? null : Model(held, origin + rowsItems[i]);
+                int at = Model(lists, start + i) is object?[] items ? System.Array.FindIndex(items, v => Compare(v, value) == 0) : -1;
+                bool valid = places.Storage != StorageType.Null && NestedBlocks.IsValid(places, i);
+                Assert.Equal(at >= 0, valid);
+                if (at >= 0) Assert.Equal(at + 1, ((long*)places.Values)[i]);
+                if (at >= 0) found++; else none++;
+            }
+        }
+        Assert.True(copied > 20 && found > 500 && none > 200, $"{copied} {found} {none}");
+
+        // The array a row's list lies in, where it starts and how many items it has.
+        static (IArrowArray Values, int From, int Count) Span(IArrowArray lists, int row) => lists switch
+        {
+            ListArray l => (l.Values, l.ValueOffsets[row], l.ValueOffsets[row + 1] - l.ValueOffsets[row]),
+            LargeListArray l => (l.Values, (int)l.ValueOffsets[row], (int)(l.ValueOffsets[row + 1] - l.ValueOffsets[row])),
+            _ => throw new ArgumentException($"{lists.GetType().Name} is no array of lists."),
+        };
+    }
+
     /// <summary>Lists side by side, padded or cut, their items' numbers, and maps of lists of entries, against the rows' texts.</summary>
     [Fact]
     public void ListsSideBySide_NumbersAndMapsOfEntries()

@@ -214,6 +214,19 @@ public static class SqlCases
         // A list of the query around: its items are read for each of its rows.
         ..OfTheRowAround,
         ..InSelect,
+        ..OfTwoLists,
+    ];
+
+    // Lists of lists flattened, and what two lists share (a NULL item is one here, DuckDB is of two minds: ItemsTwoListsShare).
+    private static readonly string[] OfTwoLists =
+    [
+        "SELECT id, flatten([a, [id], NULL, a]) AS a, flatten(CASE WHEN id <> 4 THEN [s, []] END) AS b, flatten(flatten([[a], [[7]]])) AS c, len(flatten([a, a])) AS e FROM arrays ORDER BY id",
+        "SELECT g, flatten(array_agg([o, k] ORDER BY o)) AS a FROM t GROUP BY g ORDER BY g",
+        "SELECT flatten([[CAST([1, 2] AS INTEGER[2])], [CAST([3, 4] AS INTEGER[2])]]) AS a",
+        "SELECT id, list_sort(list_intersect(a, [1, 3, 5, 3, id])) AS a, list_has_any(a, [1, 5]) AS b, array_has_all(a, [1, 3]) AS c, list_has_all(a, CAST([] AS INTEGER[])) AS e, a && [id] AS f FROM arrays WHERE id < 5 ORDER BY id",
+        "SELECT id, [1, 2, 3] @> [id] AS a, [id, 2] <@ [1, 2] AS b, [id] && [2.0, 3.5] AS c, NOT [id] && [4] AND id < 6 AS e FROM arrays ORDER BY id",
+        "SELECT id, list_has_any(s, ['a', 'zz']) AS a, list_sort(list_intersect(s, ['b', 'a', 'a much longer text than twelve bytes'])) AS b, s @> ['a'] AS c FROM arrays WHERE id NOT IN (2, 6) ORDER BY id",
+        "SELECT id FROM arrays WHERE id < 5 AND a && [5, 2] ORDER BY id",
     ];
 
     // UNNEST in SELECT: the row for each item, worked on in the expression it stands in; behind groups, windows and QUALIFY, before DISTINCT, ORDER BY and LIMIT.
@@ -444,6 +457,9 @@ public static class SqlCases
         "SELECT id, list_transform(items, (x, i) -> x.qty + i) AS a, list_filter(items, (x, i) -> i = 2 OR x.qty = 1)[1].name AS b FROM structs ORDER BY id",
         "SELECT id, list_transform(a, (x, i) -> i * 10 + id) AS b, list_transform(a, (x, i) -> len(list_filter(a, (y, j) -> j < i AND y >= x))) AS c FROM arrays ORDER BY id",
         "SELECT id, list_transform(list_filter(a, (x, i) -> i <> 2), x -> x + 1) AS b, list_sum(list_transform(a, (x, i) -> CASE WHEN i % 2 = 1 THEN x ELSE -x END)) AS c FROM arrays ORDER BY id",
+        // The place of an item: none where there is no such item, a NULL's that of a NULL item.
+        "SELECT id, list_position(a, 1) AS a, array_position(s, 'x') AS b, list_indexof(a, NULL) AS c, list_position(d, 2.25) AS e, list_position(a, i) AS f, list_position([[id], a], a) AS h FROM arrays ORDER BY id",
+        "SELECT id, list_position(items, {'name': 'pen', 'price': 1.25, 'qty': 1}) AS a FROM structs ORDER BY id",
         // Several lists of UNNEST in SELECT: side by side, NULL behind the end of the shorter ones.
         "SELECT id, unnest(a) AS x, unnest(s) AS y, unnest(d) AS z FROM arrays ORDER BY id, x, y, z",
         "SELECT unnest(a) + len(unnest([a, []])) AS x, id FROM arrays ORDER BY id, x",

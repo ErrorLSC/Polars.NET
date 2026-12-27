@@ -319,6 +319,8 @@ module SqlParserTests =
         Assert.Equal(expr "trim(s, 'xy')", expr "TRIM(BOTH 'xy' FROM s)")
         Assert.Equal(expr "strpos(s, 'a' || b)", expr "POSITION('a' || b IN s)")
         Assert.Equal(expr "quantile_cont(x, 0.5)", expr "percentile_cont(0.5) WITHIN GROUP (ORDER BY x)")
+        Assert.Equal(expr "list_has_any(a, b || c) AND list_has_all(b, a)", expr "a && (b || c) AND a <@ b")
+        Assert.Equal(expr "list_has_all(a, b)", expr "a @> b")
         // Printed as they are read.
         for text in
             [ "SELECT count(*) FILTER (WHERE (a > 1)) OVER (PARTITION BY b) FROM t"

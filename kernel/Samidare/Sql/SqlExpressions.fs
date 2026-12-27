@@ -95,7 +95,8 @@ module internal SqlExpressions =
               "array_length"; "len"; "list_contains"; "array_contains"; "list_has"; "list_slice"; "array_slice"; "list_reverse"; "array_reverse"
               "list_sort"; "array_sort"; "list_reverse_sort"; "array_reverse_sort"; "list_distinct"; "array_distinct"
               "list_min"; "list_max"; "list_sum"; "list_avg"; "array_to_string"; "list_concat"; "array_concat"; "list_cat"; "array_cat"
-              "list_transform"; "array_transform"; "list_apply"; "array_apply"; "list_filter"; "array_filter"; "list_zip"; "array_zip"; "unnest" ]
+              "list_transform"; "array_transform"; "list_apply"; "array_apply"; "list_filter"; "array_filter"; "list_zip"; "array_zip"; "unnest"; "flatten"
+              "list_position"; "list_indexof"; "array_position"; "array_indexof"; "list_intersect"; "array_intersect"; "list_has_any"; "array_has_any"; "list_has_all"; "array_has_all" ]
 
     /// Functions of a list and of what is worked out for each item of it (`x -> x + 1`).
     let private itemNames = set [ "list_transform"; "array_transform"; "list_apply"; "array_apply"; "list_filter"; "array_filter" ]
@@ -2029,6 +2030,7 @@ module internal SqlExpressions =
             match name with
             | "coalesce" | "ifnull" -> bindTogether binder $"combine {name}() arguments of" call.Arguments
             | "list_concat" | "array_concat" | "list_cat" | "array_cat" -> bindTogether binder "concatenate" call.Arguments
+            | "list_intersect" | "array_intersect" | "list_has_any" | "array_has_any" | "list_has_all" | "array_has_all" -> bindTogether binder "compare the items of" call.Arguments
             | "nullif" | "map" -> call.Arguments |> List.map (bind binder)
             | _ -> call.Arguments |> List.map (bind binder >> ofAnySize)
         let arity (counts: int list) =
@@ -2410,8 +2412,13 @@ module internal SqlExpressions =
             | _ -> refuse ()
         | "list_contains"
         | "array_contains"
-        | "list_has" ->
-            // Whether a list has an item equal to the value: NULL for a NULL list or value.
+        | "list_has"
+        | "list_position"
+        | "list_indexof"
+        | "array_position"
+        | "array_indexof" ->
+            // Whether a list has an item equal to the value: NULL for a NULL list or value. Or the number of the first one, from 1: NULL where there
+            // is none; a NULL is found at a NULL item.
             arity [ 2 ]
             let itemType = listArg 0
             let item =
@@ -2419,7 +2426,39 @@ module internal SqlExpressions =
                 | Some _ when SqlTypes.isInteger itemType && (widenLiteral args.[1].Expr itemType).IsSome -> convert binder call.Arguments.[1].Span args.[1] itemType
                 | Some t when t = itemType -> convert binder call.Arguments.[1].Span args.[1] itemType
                 | _ -> fail binder call.Arguments.[1].Span $"The list's items are {SqlTypes.display itemType}, not {SqlTypes.display args.[1].Type}" None
-            value (fn (ScalarFunction.ListContains false) [ args.[0].Expr; item.Expr ] LogicalTypes.Boolean) LogicalTypes.Boolean
+            if name.EndsWith "position" || name.EndsWith "indexof" then value (fn ScalarFunction.ListPosition [ args.[0].Expr; item.Expr ] LogicalTypes.Int64) LogicalTypes.Int64
+            else value (fn (ScalarFunction.ListContains false) [ args.[0].Expr; item.Expr ] LogicalTypes.Boolean) LogicalTypes.Boolean
+        | "list_intersect"
+        | "array_intersect"
+        | "list_has_any"
+        | "array_has_any"
+        | "list_has_all"
+        | "array_has_all" ->
+            // The items of the first list that the second has too, each once; whether there is one; whether the first has every item of the second.
+            // A NULL is an item, equal to a NULL. NULL where either list is.
+            arity [ 2 ]
+            args |> List.iteri (fun i a -> if not (SqlTypes.isNull a.Type) then listArg i |> ignore)
+            if args |> List.exists (fun a -> SqlTypes.isNull a.Type) then
+                match args |> List.tryFind (fun a -> not (SqlTypes.isNull a.Type)) with
+                | Some list when name.EndsWith "intersect" -> nullOf list.Type
+                | _ when name.EndsWith "intersect" -> nullOf LogicalTypes.Null
+                | _ -> nullOf LogicalTypes.Boolean
+            else
+                let lists, t = unifyAll binder (call.Arguments |> List.map (fun a -> a.Span)) "compare the items of" (args |> List.map ofAnySize)
+                let a, b = lists.[0].Expr, lists.[1].Expr
+                let count made = ScalarExpr.Cast(fn ScalarFunction.ListLen [ made ] LogicalTypes.UInt32, LogicalTypes.Int64, false)
+                let none = lit (LiteralValue.Int64 0L)
+                if name.EndsWith "intersect" then value (fn ScalarFunction.ListIntersection [ a; b ] t) t
+                elif name.EndsWith "any" then value (ScalarExpr.Binary(BinaryOp.Gt, count (fn ScalarFunction.ListIntersection [ a; b ] t), none)) LogicalTypes.Boolean
+                else value (ScalarExpr.Binary(BinaryOp.Eq, count (fn ScalarFunction.ListDifference [ b; a ] t), none)) LogicalTypes.Boolean
+        | "flatten" ->
+            // The items of a list's lists as one list, one level alone: a NULL list among them has none.
+            arity [ 1 ]
+            match SqlTypes.classify (listArg 0) with
+            | SqlTypeClass.List item ->
+                let t = LogicalType.ListOf item
+                value (fn ScalarFunction.ListFlatten [ args.[0].Expr ] t) t
+            | _ -> fail binder call.Arguments.[0].Span $"flatten() takes a list of lists, not {SqlTypes.display args.[0].Type}" None
         | "list_slice"
         | "array_slice" ->
             arity [ 3 ]

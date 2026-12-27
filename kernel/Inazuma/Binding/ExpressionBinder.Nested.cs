@@ -110,6 +110,20 @@ internal sealed partial class ExpressionBinder
                 if (ItemOf(TypeOf(lists)) is not { } item || StorageTypes.Carried(item) is null || !SameKind(ValueTypes.ValueType(item), TypeOf(value))) return null;
                 return Made(e, BooleanType.Default, [lists, value], target => new ListContainsStep(target, lists, value, nullsEqual));
             }
+            case ScalarExpr.Function { func.IsListPosition: true, args: [var whole, var looked] }:
+            {
+                int lists = Bind(whole, node), value = Bind(looked, node);
+                if (lists == None || value == None) return None;
+                if (ItemOf(TypeOf(lists)) is not { } item || StorageTypes.Carried(item) is null || !SameKind(ValueTypes.ValueType(item), TypeOf(value))) return null;
+                return Made(e, Int64Type.Default, [lists, value], target => new ListPositionStep(target, lists, value));
+            }
+            case ScalarExpr.Function { func.IsListFlatten: true, args: [var whole] }:
+            {
+                int lists = Bind(whole, node);
+                if (lists == None) return None;
+                if (ItemOf(TypeOf(lists)) is not { } inner || ItemOf(inner) is null) return null;
+                return Made(e, OfAnySize(inner), [lists], target => new ListFlattenStep(target, lists));
+            }
             case ScalarExpr.Function { func: ScalarFunction.ListJoin { skipNulls: var skipNulls }, args: [var whole, ScalarExpr.Literal { value: LiteralValue.String separator }] }:
             {
                 int lists = Bind(whole, node);
@@ -508,7 +522,7 @@ internal sealed partial class ExpressionBinder
     {
         ScalarExpr.Function { func: { IsMapOf: true } or { IsMapKeys: true } or { IsMapValues: true } or { IsAsStruct: true } or { IsListOf: true } or { IsListEval: true } or { IsListFilter: true }
             or { IsListHead: true } or { IsListTail: true } or { IsListSlice: true } or { IsListReverse: true } or { IsListSort: true } or { IsListUnique: true }
-            or { IsListIntersection: true } or { IsListUnion: true } or { IsListDifference: true } or { IsListConcat: true } or { IsListZip: true } or { IsListNumbers: true } or { IsMapOfEntries: true } } => true,
+            or { IsListIntersection: true } or { IsListUnion: true } or { IsListDifference: true } or { IsListConcat: true } or { IsListZip: true } or { IsListNumbers: true } or { IsListFlatten: true } or { IsMapOfEntries: true } } => true,
         ScalarExpr.Cast { targetType: var to } when Written(to) is NestedType => true,
         ScalarExpr.Function { func.IsCheckedCast: true, returnType: LogicalType.Arrow { arrowType: NestedType } } => true,
         ScalarExpr.Literal { value: LiteralValue.Null none } when Written(none.DataType) is NestedType => true,
@@ -523,6 +537,7 @@ internal sealed partial class ExpressionBinder
         ScalarExpr.Function { func.IsStructFieldByName: true, args: [var whole, ScalarExpr.Literal { value: LiteralValue.String name }] } =>
             Read(whole) is StructType type && type.GetFieldIndex(name.Item, StringComparer.Ordinal) is >= 0 and var field ? type.Fields[field].DataType : null,
         ScalarExpr.Function { func.IsListGet: true, args: [var whole, _] } => ItemOf(Read(whole)),
+        ScalarExpr.Function { func.IsListFlatten: true, args: [var whole] } => ItemOf(Read(whole)),
         ScalarExpr.Function { func.IsMapGet: true, args: [var whole, _] } => Read(whole) is MapType map ? map.ValueField.DataType : null,
         ScalarExpr.Function { func: { IsMapKeys: true } or { IsMapValues: true }, args: [var whole] } f =>
             Read(whole) is MapType map ? new ListType(f.func.IsMapKeys ? map.KeyField.DataType : map.ValueField.DataType) : null,

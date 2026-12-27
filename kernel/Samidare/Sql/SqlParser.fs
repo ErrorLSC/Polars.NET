@@ -564,6 +564,13 @@ module internal SqlParser =
                     let op = if this.Advance().Text = "<->" then SqlBinaryOp.Distance else SqlBinaryOp.CosineDistance
                     let right = this.Binary 6
                     left <- this.Node(SqlExprKind.Binary(op, left, right), start)
+                // Of two lists: a && b is list_has_any(a, b), a @> b and b <@ a are list_has_all(a, b).
+                elif minPrecedence <= 5 && not dialect.IsSpark && (this.IsSymbol "&&" || this.IsSymbol "@>" || this.IsSymbol "<@") then
+                    let op = this.Advance()
+                    let right = this.Binary 6
+                    let name = [ { Text = (if op.Text = "&&" then "list_has_any" else "list_has_all"); Quoted = false; Span = op.Span } ]
+                    let arguments = if op.Text = "<@" then [ right; left ] else [ left; right ]
+                    left <- this.Node(SqlExprKind.Function { Name = name; Distinct = false; Star = false; Arguments = arguments; OrderBy = []; IgnoreNulls = false; Filter = None; Over = None }, start)
                 elif minPrecedence <= 6 && (this.IsSymbol "+" || this.IsSymbol "-") then
                     let op = if this.Advance().Text = "+" then SqlBinaryOp.Add else SqlBinaryOp.Subtract
                     let right = this.Binary 7
