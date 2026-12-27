@@ -49,7 +49,17 @@ internal sealed unsafe class ItemsStep(int target, int lists, int[] rows, Pipeli
     /// <summary>What the program reads of the row, where it does so by the rows alone (the lists themselves are read as they lie).</summary>
     public override bool TakesReferred(int register) => register != lists && body.Columns.Index().All(c => c.Item.Ordinal == 0 || rows[c.Item.Ordinal - 1] != register || _referred[c.Index]);
 
-    private Pipeline Body => body;
+    /// <summary>The program.</summary>
+    public Pipeline Body => body;
+
+    /// <summary>The register of the lists.</summary>
+    public int Lists => lists;
+
+    /// <summary>Whether nothing is taken of the items but what the program reads: they are no part of the result, and no value of the row's.</summary>
+    public bool OnlyReadsItems => result != ItemResult.Where && !rows.Contains(lists);
+
+    /// <summary>The step with another program: over items that have fewer fields.</summary>
+    public ItemsStep With(Pipeline other) => new(target, lists, rows, other, storage, result, active);
 
     public override void Run(Worker worker)
     {

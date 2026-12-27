@@ -279,6 +279,9 @@ batches (`IBatchStream`), read by awaiting or by waiting.
 * **Sources** are `IBatchSource`s: batches of the columns asked for, opened once per run, and not read past a limit. A source may
   filter its rows itself (`Filters` says which parts of a filter it applies to the row): the engine then has no step for them. As it is
   opened it is also told the keys that joins on the way of its rows look for, a few of them or their range.
+* **Of structs the fields a query reads are read alone**, where the source can (`ReadsFields`: Parquet), and of lists of structs the fields read of
+  their items (`UNNEST(items)`, `list_transform(items, x -> x.price)`, `len(items)`: one narrow field). `StructFieldsRead` finds what the scan's own steps
+  read; Samidare's pass `FieldReads`, run over the finished plan, brings to the scan what is read behind joins, sorts, windows and UNION.
 * **A series of numbers** (Samidare's `SeriesSource`: SQL's `range` and `generate_series` over constants) is a source like any other,
   `SeriesBatchSource`, which makes a batch as it is read: a long one takes no memory, and the optimizer knows its order, its range and its rows.
   Over the values of rows (`range(t.n)`) a series is an `Explode` of lists of indices that are never made: the pipeline ends in how many

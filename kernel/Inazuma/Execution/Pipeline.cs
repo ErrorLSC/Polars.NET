@@ -50,66 +50,146 @@ internal sealed record SourceColumn(int Ordinal, string Name, IArrowType Type, i
 }
 
 /// <summary>
-/// The structs of a source of which a pipeline reads some fields alone: those are asked for, not the structs whole, and the steps that read them
-/// find them at their places among these. A struct that goes on whole (to the result, the next pipeline, any other step) stays whole.
+/// The structs of a source, and those in its lists, of which a pipeline reads some fields alone: those are asked for, not the structs whole, and the steps
+/// that read them find them at their places among these. A struct that goes on whole (to the result, the next pipeline, any other step) stays whole.
 /// </summary>
 internal static class StructFieldsRead
 {
     public static Pipeline Narrowed(Pipeline pipeline)
     {
-        if (pipeline.Source is not { ReadsFields: true } || !pipeline.Columns.Any(static c => c.Type is StructType)) return pipeline;
-        HashSet<int> whole = [.. pipeline.Output, .. pipeline.Probe?.Keys ?? [], .. pipeline.Explode is { } explode ? (int[])[explode.Lists] : []];
-        Dictionary<int, List<StructFieldStep>> fieldsOf = [];
-        foreach (Step step in pipeline.Steps)
-        {
-            if (step is StructFieldStep field)
-            {
-                if (!fieldsOf.TryGetValue(field.Input, out List<StructFieldStep>? read)) fieldsOf.Add(field.Input, read = []);
-                read.Add(field);
-            }
-            // (Whether a struct is null any of its fields says.)
-            else if (step is not NestedNullStep) whole.UnionWith(step.Reads);
-        }
-        Dictionary<StructFieldStep, StructFieldStep> moved = [];
+        if (pipeline.Source is not { ReadsFields: true } || !pipeline.Columns.Any(static c => c.Type is StructType or ListType { ValueDataType: StructType })) return pipeline;
+        Dictionary<Step, Step> moved = [];
         SourceColumn[] columns = [.. pipeline.Columns.Select(column =>
         {
+            if (column.Type is not (StructType or ListType)) return column;
             List<string[]> paths = [];
-            if (Read(column.Register, column.Type, [], paths) is not StructType type || ReferenceEquals(type, column.Type)) return column;
-            return column with { Type = type, Fields = [.. paths] };
+            Kept kept = Keep(column.Type, NeedOf(pipeline, column.Register), [], paths);
+            if (kept.IsWhole) return column;
+            Move(pipeline, column.Register, kept, moved);
+            return column with { Type = kept.Type, Fields = [.. paths] };
         })];
-        return moved.Count == 0 && columns.SequenceEqual(pipeline.Columns)
-            ? pipeline
-            : pipeline with { Columns = columns, Steps = [.. pipeline.Steps.Select(s => s is StructFieldStep field && moved.TryGetValue(field, out StructFieldStep? now) ? now : s)] };
+        return columns.SequenceEqual(pipeline.Columns) ? pipeline : pipeline with { Columns = columns, Steps = [.. pipeline.Steps.Select(s => moved.GetValueOrDefault(s, s))] };
+    }
 
-        // The type of what is read of the values of a register, `paths` told where they lie.
-        IArrowType Read(int register, IArrowType type, string[] path, List<string[]> paths)
+    /// <summary>What is read of a register's values: all of them, or fields by their places, and of the items of lists; nothing of these: whether there is a value, and how many items.</summary>
+    private sealed class Need
+    {
+        public bool Whole { get; set; }
+
+        public SortedDictionary<int, Need> Fields { get; } = [];
+
+        public Need? Items { get; set; }
+
+        public Need With(Need other)
         {
-            // (A field by a name that two have is not to be asked for.)
-            if (type is not StructType structs || whole.Contains(register) || !fieldsOf.TryGetValue(register, out List<StructFieldStep>? steps)
-                || structs.Fields.Select(static f => f.Name).Distinct(StringComparer.Ordinal).Count() < structs.Fields.Count)
+            Whole |= other.Whole;
+            foreach (var (place, need) in other.Fields)
             {
-                paths.Add(path);
-                return type;
+                if (Fields.TryGetValue(place, out Need? known)) known.With(need);
+                else Fields.Add(place, need);
             }
-            List<Field> fields = [];
-            bool same = true;
-            foreach (IGrouping<int, StructFieldStep> read in steps.GroupBy(static s => s.Field).OrderBy(static g => g.Key))
-            {
-                Field field = structs.Fields[read.Key];
-                string[] below = [.. path, field.Name];
-                // Read twice (by its name and by its number, say), it is taken whole: the steps would have to agree on what they leave out.
-                IArrowType kept = read.Count() == 1 ? Read(read.First().Writes, field.DataType, below, paths) : Whole();
-                foreach (StructFieldStep step in read) moved[step] = step.At(fields.Count);
-                same &= ReferenceEquals(kept, field.DataType);
-                fields.Add(ReferenceEquals(kept, field.DataType) ? field : new Field(field.Name, kept, field.IsNullable, field.Metadata));
+            if (other.Items is { } items) Items = Items?.With(items) ?? items;
+            return this;
+        }
+    }
 
-                IArrowType Whole()
-                {
-                    paths.Add(below);
-                    return field.DataType;
-                }
+    private static Need NeedOf(Pipeline pipeline, int register)
+    {
+        Need need = new() { Whole = pipeline.Output.Contains(register) || pipeline.Probe?.Keys.Contains(register) == true || pipeline.Explode?.Lists == register };
+        foreach (Step step in pipeline.Steps)
+        {
+            if (need.Whole) break;
+            if (!step.Reads.Contains(register)) continue;
+            switch (step)
+            {
+                case StructFieldStep field:
+                    Need of = new();
+                    of.Fields.Add(field.Field, NeedOf(pipeline, field.Writes));
+                    need.With(of);
+                    break;
+                case ItemsStep { OnlyReadsItems: true } items when items.Lists == register:
+                    need.With(new() { Items = Item(items.Body) is { } item ? NeedOf(items.Body, item) : new() });
+                    break;
+                case ListLengthStep:
+                    need.With(new() { Items = new() });
+                    break;
+                // (Whether a struct or a list is null any of its fields says.)
+                case NestedNullStep:
+                    break;
+                default:
+                    need.Whole = true;
+                    break;
             }
-            return same && fields.Count == structs.Fields.Count ? type : new StructType(fields);
+        }
+        return need;
+    }
+
+    /// <summary>The register of the item in a program that is run for each.</summary>
+    private static int? Item(Pipeline body) => body.Columns.FirstOrDefault(static c => c.Ordinal == 0)?.Register;
+
+    /// <summary>What is read of values of a type: the type they then are of, and what of the fields that are left (by their old places) with their new places, or of the items.</summary>
+    private sealed record Kept(IArrowType Type, bool IsWhole, Dictionary<int, (int Place, Kept Kept)>? Fields = null, Kept? Items = null);
+
+    /// <summary>What is read of values of <paramref name="type"/> that lie at <paramref name="path"/>; <paramref name="paths"/> takes the paths read.</summary>
+    private static Kept Keep(IArrowType type, Need need, string[] path, List<string[]> paths)
+    {
+        Kept whole = new(type, true);
+        if (!need.Whole && type is ListType { ValueDataType: StructType } lists)
+        {
+            Kept items = Keep(lists.ValueDataType, need.Items ?? new(), path, paths);
+            return items.IsWhole ? whole : new(new ListType(new Field(lists.ValueField.Name, items.Type, lists.ValueField.IsNullable, lists.ValueField.Metadata)), false, Items: items);
+        }
+        // (A field by a name that two have is not to be asked for.)
+        if (!need.Whole && type is StructType structs && structs.Fields.Select(static f => f.Name).Distinct(StringComparer.Ordinal).Count() == structs.Fields.Count
+            && (need.Fields.Count > 0 ? need.Fields : Least(structs)) is { } read)
+        {
+            List<string[]> below = [];
+            List<Field> fields = [];
+            Dictionary<int, (int, Kept)> kept = [];
+            foreach (var (place, of) in read)
+            {
+                Field field = structs.Fields[place];
+                Kept one = Keep(field.DataType, of, [.. path, field.Name], below);
+                kept.Add(place, (fields.Count, one));
+                fields.Add(one.IsWhole ? field : new Field(field.Name, one.Type, field.IsNullable, field.Metadata));
+            }
+            if (fields.Count < structs.Fields.Count || kept.Values.Any(static k => !k.Item2.IsWhole))
+            {
+                paths.AddRange(below);
+                return new(new StructType(fields), false, kept);
+            }
+        }
+        paths.Add(path);
+        return whole;
+    }
+
+    // The narrowest field, where nothing is read of a struct but that it is there; null where none has values of one width.
+    private static SortedDictionary<int, Need>? Least(StructType structs) =>
+        structs.Fields.Index().Where(static f => f.Item.DataType is FixedWidthType).OrderBy(static f => ((FixedWidthType)f.Item.DataType).BitWidth).Select(static f => (int?)f.Index).FirstOrDefault() is { } least
+            ? new() { [least] = new Need { Whole = true } } : null;
+
+    /// <summary>The steps that read a register's values, and what they take of them, over what is <paramref name="kept"/> of these.</summary>
+    private static void Move(Pipeline pipeline, int register, Kept kept, Dictionary<Step, Step> moved)
+    {
+        if (kept.IsWhole) return;
+        foreach (Step step in pipeline.Steps)
+        {
+            if (step is StructFieldStep field && field.Input == register)
+            {
+                var (place, below) = kept.Fields![field.Field];
+                moved[step] = field.At(place);
+                Move(pipeline, field.Writes, below, moved);
+            }
+            else if (step is ItemsStep items && items.Lists == register && Item(items.Body) is { } item)
+            {
+                Dictionary<Step, Step> within = [];
+                Move(items.Body, item, kept.Items!, within);
+                moved[step] = items.With(items.Body with
+                {
+                    Columns = [.. items.Body.Columns.Select(c => c.Ordinal == 0 ? c with { Type = kept.Items!.Type } : c)],
+                    Steps = [.. items.Body.Steps.Select(s => within.GetValueOrDefault(s, s))],
+                });
+            }
         }
     }
 }
