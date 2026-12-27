@@ -91,6 +91,70 @@ public sealed class SqlFunctionTests : IClassFixture<SqlFunctionTests.SqlData>
         Gives([[1], [3], [2], [4]], "SELECT x FROM (VALUES (1, {'a': 1}), (2, {'a': NULL}), (3, {'a': -5}), (4, NULL)) v(x, r) ORDER BY r DESC");
     }
 
+    /// <summary>
+    /// Of a struct in a file the fields a query reads are read alone; the struct is read whole where it goes on whole: to the result, a join, a sort.
+    /// </summary>
+    [Theory]
+    [InlineData("SELECT id, s.a FROM structs ORDER BY id", "s.a")]
+    [InlineData("SELECT id, s.b, s.a, s.b || 'x' AS c FROM structs ORDER BY id", "s.a s.B")]
+    [InlineData("SELECT id, s.n.d, k.y + k.x AS z FROM structs ORDER BY id", "s.n.d k")]
+    [InlineData("SELECT id, s.n, s.n.c, s.a FROM structs ORDER BY id", "s.a s.n")]
+    [InlineData("SELECT id, s IS NULL AS a, s.n IS NULL AS b, s.n.c FROM structs ORDER BY id", "s.n.c")]
+    [InlineData("SELECT id, s IS NULL AS a FROM structs ORDER BY id", "s")]
+    [InlineData("SELECT id, s, s.a FROM structs ORDER BY id", "s")]
+    [InlineData("SELECT id, s.b FROM structs WHERE s.a = 1 ORDER BY id", "s.B")]
+    [InlineData("SELECT s.a, max(k.y) AS m FROM structs GROUP BY s.a ORDER BY 1", "s.a k.y")]
+    [InlineData("SELECT id, s.b FROM structs WHERE id = 4 AND s.b <> 'one'", "s.B")]
+    public void TheFieldsOfAStruct_AreReadAlone(string sql, string read)
+    {
+        Counted counted = new(ParquetBatchSource.Open(Path.Combine(_tables.Directory, "structs.parquet")));
+        SqlCatalog catalog = new();
+        catalog.Register("structs", counted);
+        var (plan, sources, inOrder) = SqlFrontend.Plan(catalog, new MemoryBatchSourceTests.Backend(), sql);
+        using IBatchStream stream = CompiledQuery.Create(plan, sources, new EngineOptions(Threads: 2), inOrder).Execute();
+        string? difference = SqlOracle.Difference(SqlOracle.DuckDbRows(_tables.Directory, sql), Tables.Rows(stream));
+        Assert.True(difference is null, difference);
+        SourceRead asked = Assert.Single(counted.Reads);
+        string[] names = [.. counted.Schema.Fields.Select(static f => f.Name)];
+        Assert.Equal(read.Split(' ').Order(StringComparer.Ordinal), asked.Columns.SelectMany((column, c) => asked.Fields?[c] is { } paths ? paths.Select(p => $"{names[column]}.{string.Join('.', p)}") : [names[column]])
+            .Where(static n => n != "id").Order(StringComparer.Ordinal));
+    }
+
+    /// <summary>A field that some of a table's files lack, and one they have as a narrower type.</summary>
+    [Fact]
+    public void TheFieldsOfAStruct_OfFilesThatDiffer()
+    {
+        string folder = Directory.CreateTempSubdirectory("inazuma-structs").FullName;
+        try
+        {
+            using (DuckDB.NET.Data.DuckDBConnection connection = new("Data Source=:memory:"))
+            {
+                connection.Open();
+                using var command = connection.CreateCommand();
+                command.CommandText = $$"""
+                    COPY (SELECT {'c': 'x', 'a': 1::BIGINT, 'b': 2} AS s, 1 AS id) TO '{{folder}}/0.parquet' (FORMAT parquet);
+                    COPY (SELECT 2 AS id, {'a': 5::INTEGER, 'c': 'y'} AS s UNION ALL SELECT 3, NULL) TO '{{folder}}/1.parquet' (FORMAT parquet);
+                    """;
+                command.ExecuteNonQuery();
+            }
+            SqlCatalog catalog = new();
+            catalog.Register("files", ParquetBatchSource.Open(folder, new() { SchemaMode = Kaminari.Seseragi.Files.DatasetSchemaMode.UnionByName }));
+            List<object?[]> Run(string sql)
+            {
+                var (plan, sources, inOrder) = SqlFrontend.Plan(catalog, new MemoryBatchSourceTests.Backend(), sql);
+                using IBatchStream stream = CompiledQuery.Create(plan, sources, new EngineOptions(Threads: 2), inOrder).Execute();
+                return Tables.Rows(stream);
+            }
+            Assert.Equal([[1, 1L, 2], [2, 5L, null], [3, null, null]], Run("SELECT id, s.a, s.b FROM files ORDER BY id"));
+            Assert.Equal([[1, 2, false], [2, null, false], [3, null, true]], Run("SELECT id, s.b, s IS NULL FROM files ORDER BY id"));
+            Assert.Equal([[2, "y"]], Run("SELECT id, s.c FROM files WHERE s.b IS NULL AND s.a = 5"));
+        }
+        finally
+        {
+            Directory.Delete(folder, recursive: true);
+        }
+    }
+
     /// <summary>A subquery that reads no item of the list is a value of the row, read for each (DuckDB takes no subquery there: it is given the value as a column).</summary>
     [Fact]
     public void ASubquery_BesideAListsItems()

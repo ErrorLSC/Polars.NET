@@ -1,3 +1,4 @@
+using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Samidare.IR;
 using Kaminari.Sazanami.Arrow.Builders;
@@ -42,6 +43,74 @@ internal sealed record ExplodeEnd(int Lists, bool EmptyAsNull, bool KeepNulls, b
 internal sealed record SourceColumn(int Ordinal, string Name, IArrowType Type, int Register, uint First = 0)
 {
     public const int RowNumber = -1;
+
+    /// <summary>The fields read of a source's structs, each a path of names down from the column, whose <see cref="Type"/> has them alone; null: the column whole.</summary>
+    public string[][]? Fields { get; init; }
+}
+
+/// <summary>
+/// The structs of a source of which a pipeline reads some fields alone: those are asked for, not the structs whole, and the steps that read them
+/// find them at their places among these. A struct that goes on whole (to the result, the next pipeline, any other step) stays whole.
+/// </summary>
+internal static class StructFieldsRead
+{
+    public static Pipeline Narrowed(Pipeline pipeline)
+    {
+        if (pipeline.Source is not { ReadsFields: true } || !pipeline.Columns.Any(static c => c.Type is StructType)) return pipeline;
+        HashSet<int> whole = [.. pipeline.Output, .. pipeline.Probe?.Keys ?? [], .. pipeline.Explode is { } explode ? (int[])[explode.Lists] : []];
+        Dictionary<int, List<StructFieldStep>> fieldsOf = [];
+        foreach (Step step in pipeline.Steps)
+        {
+            if (step is StructFieldStep field)
+            {
+                if (!fieldsOf.TryGetValue(field.Input, out List<StructFieldStep>? read)) fieldsOf.Add(field.Input, read = []);
+                read.Add(field);
+            }
+            // (Whether a struct is null any of its fields says.)
+            else if (step is not NestedNullStep) whole.UnionWith(step.Reads);
+        }
+        Dictionary<StructFieldStep, StructFieldStep> moved = [];
+        SourceColumn[] columns = [.. pipeline.Columns.Select(column =>
+        {
+            List<string[]> paths = [];
+            if (Read(column.Register, column.Type, [], paths) is not StructType type || ReferenceEquals(type, column.Type)) return column;
+            return column with { Type = type, Fields = [.. paths] };
+        })];
+        return moved.Count == 0 && columns.SequenceEqual(pipeline.Columns)
+            ? pipeline
+            : pipeline with { Columns = columns, Steps = [.. pipeline.Steps.Select(s => s is StructFieldStep field && moved.TryGetValue(field, out StructFieldStep? now) ? now : s)] };
+
+        // The type of what is read of the values of a register, `paths` told where they lie.
+        IArrowType Read(int register, IArrowType type, string[] path, List<string[]> paths)
+        {
+            // (A field by a name that two have is not to be asked for.)
+            if (type is not StructType structs || whole.Contains(register) || !fieldsOf.TryGetValue(register, out List<StructFieldStep>? steps)
+                || structs.Fields.Select(static f => f.Name).Distinct(StringComparer.Ordinal).Count() < structs.Fields.Count)
+            {
+                paths.Add(path);
+                return type;
+            }
+            List<Field> fields = [];
+            bool same = true;
+            foreach (IGrouping<int, StructFieldStep> read in steps.GroupBy(static s => s.Field).OrderBy(static g => g.Key))
+            {
+                Field field = structs.Fields[read.Key];
+                string[] below = [.. path, field.Name];
+                // Read twice (by its name and by its number, say), it is taken whole: the steps would have to agree on what they leave out.
+                IArrowType kept = read.Count() == 1 ? Read(read.First().Writes, field.DataType, below, paths) : Whole();
+                foreach (StructFieldStep step in read) moved[step] = step.At(fields.Count);
+                same &= ReferenceEquals(kept, field.DataType);
+                fields.Add(ReferenceEquals(kept, field.DataType) ? field : new Field(field.Name, kept, field.IsNullable, field.Metadata));
+
+                IArrowType Whole()
+                {
+                    paths.Add(below);
+                    return field.DataType;
+                }
+            }
+            return same && fields.Count == structs.Fields.Count ? type : new StructType(fields);
+        }
+    }
 }
 
 /// <summary>
@@ -149,7 +218,7 @@ internal sealed record Pipeline(
             steps.Add(step);
         }
         steps.Reverse();
-        return whole with { Steps = [.. steps], Columns = [.. whole.Columns.Where(c => live.Contains(c.Register))] };
+        return StructFieldsRead.Narrowed(whole with { Steps = [.. steps], Columns = [.. whole.Columns.Where(c => live.Contains(c.Register))] });
 
         double Copies(IEnumerable<int> registers) => registers.Sum(r => storageOf(r) is StorageType.Int128 or StorageType.Views ? 2.0 : 1);
     }

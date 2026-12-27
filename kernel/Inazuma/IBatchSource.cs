@@ -25,6 +25,11 @@ internal interface IBatchSource : ILogicalTableSource
     bool Filters(ScalarExpr filter) => false;
 
     /// <summary>
+    /// Whether it reads of a struct column the fields alone that are asked for (<see cref="SourceRead.Fields"/>), at less cost than the whole.
+    /// </summary>
+    bool ReadsFields => false;
+
+    /// <summary>
     /// Whether the order it says is to be checked by whoever leans on it (<see cref="DeclaredOrder.Check"/>): a join that merges its rows by
     /// that order, or a grouping done as its rows come, then checks them too, as it reads them. A source that is trusted is never checked.
     /// </summary>
@@ -57,6 +62,12 @@ internal enum DeclaredOrder
 /// <param name="Threads">The threads the query runs on.</param>
 internal sealed record SourceRead(IReadOnlyList<int> Columns, ScalarExpr? Filter = null, int Threads = 1)
 {
+    /// <summary>
+    /// For each of <see cref="Columns"/> the fields read of the struct it holds, each a path of names from the column down: the column is then
+    /// given as structs of these fields alone, in their order; null for a column read whole. Asked only of a source that says it can (<see cref="IBatchSource.ReadsFields"/>).
+    /// </summary>
+    public IReadOnlyList<string[][]?>? Fields { get; init; }
+
     /// <summary>Tests of the rows needed that a source may apply too, each over columns of its own by name.</summary>
     public IReadOnlyList<Kaminari.Sazanami.Filters.IRowTest> Tests { get; init; } = [];
 

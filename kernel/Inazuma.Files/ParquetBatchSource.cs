@@ -58,6 +58,8 @@ internal sealed class ParquetBatchSource(string name, ParquetDataset dataset, De
         return reader.FiltersExactly;
     }
 
+    public bool ReadsFields => true;
+
     public IBatchStream Open(IReadOnlyList<int> columns) => Open(new SourceRead(columns));
 
     public bool ChecksOrder => declaredOrder == DeclaredOrder.Check && !RowOrder.IsEmpty;
@@ -67,7 +69,9 @@ internal sealed class ParquetBatchSource(string name, ParquetDataset dataset, De
         string[] names = [.. read.Columns.Select(c => _schema.FieldsList[c].Name)];
         ParquetDatasetReader reader = dataset.OpenReader(new ParquetReadOptions
         {
-            Columns = names,
+            // (A column of which some fields are read is named by their paths alone.)
+            Columns = read.Fields is null ? names : [.. names.Where((_, c) => read.Fields[c] is null)],
+            ColumnPaths = read.Fields is null ? null : [.. names.SelectMany((n, c) => read.Fields[c]?.Select(path => (string[])[n, .. path]) ?? [])],
             Filter = read.Filter,
             FilterRows = read.Filter is not null || read.Tests.Count > 0,
             RowTests = read.Tests,
@@ -80,7 +84,7 @@ internal sealed class ParquetBatchSource(string name, ParquetDataset dataset, De
         });
         // The reader gives them in the files' order, and with them the file's path and the rows' numbers where it has those.
         int[] places = [.. names.Select(n => reader.Schema.GetFieldIndex(n))];
-        return new Batches(new Schema([.. read.Columns.Select(c => _schema.FieldsList[c])], null), reader, places);
+        return new Batches(new Schema([.. places.Select((at, c) => read.Fields?[c] is null ? _schema.FieldsList[read.Columns[c]] : reader.Schema.FieldsList[at])], null), reader, places);
     }
 
     private sealed class Batches(Schema schema, ParquetDatasetReader reader, int[] places) : IBatchStream

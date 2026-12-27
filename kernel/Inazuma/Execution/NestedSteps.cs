@@ -237,11 +237,19 @@ internal sealed class StructOfStep(int target, int[] fields, StorageType[] stora
 }
 
 /// <summary>A field of structs; null where the struct is null.</summary>
-internal sealed class StructFieldStep(int target, int input, int field) : MappingStep(target, input)
+internal sealed class StructFieldStep(int target, int input, int place) : MappingStep(target, input)
 {
+    public int Input => Reads.Single();
+
+    /// <summary>The field's place in the struct.</summary>
+    public int Field => place;
+
     public override bool Computes => false;
 
-    protected override ColumnBlock Map(in ColumnBlock block, BlockScratch scratch) => NestedBlocks.FieldOf(block, field, scratch);
+    /// <summary>The step over structs that have the field at another place.</summary>
+    public StructFieldStep At(int other) => other == place ? this : new(Writes, Input, other);
+
+    protected override ColumnBlock Map(in ColumnBlock block, BlockScratch scratch) => NestedBlocks.FieldOf(block, place, scratch);
 }
 
 /// <summary>

@@ -307,7 +307,12 @@ internal sealed class StageInput(Stage stage, SharedRows?[] gathered, EngineOpti
             if (pipeline.Source is null) return;
             _given = [.. pipeline.Given];
             var (asked, tests) = SourceAsk.Of(stage, pipeline, gathered, options);
-            _source = pipeline.Source.Open(new SourceRead([.. _given.Select(static c => c.Ordinal)], asked, options.Workers) { Tests = tests, InOrder = pipeline.InOrder });
+            _source = pipeline.Source.Open(new SourceRead([.. _given.Select(static c => c.Ordinal)], asked, options.Workers) 
+            {
+                Tests = tests,
+                InOrder = pipeline.InOrder,
+                Fields = _given.Any(static c => c.Fields is not null) ? [.. _given.Select(static c => c.Fields)] : null,
+            });
         }
     }
 

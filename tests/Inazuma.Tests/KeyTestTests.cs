@@ -186,6 +186,8 @@ internal sealed class Counted(IBatchSource source) : IBatchSource, ISourceStatis
 
     public bool Filters(ScalarExpr filter) => source.Filters(filter);
 
+    public bool ReadsFields => source.ReadsFields;
+
     public IBatchStream Open(IReadOnlyList<int> columns) => Open(new SourceRead(columns));
 
     public IBatchStream Open(SourceRead read)
