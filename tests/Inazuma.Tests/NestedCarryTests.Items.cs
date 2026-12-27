@@ -181,6 +181,50 @@ public sealed partial class NestedCarryTests
     }
 
     /// <summary>
+    /// A value of each nested type chosen by a test between two columns (a null of either is one), by the first that is not null of two and of three, every way: the
+    /// values of the row each came from, whatever lies under the nulls.
+    /// </summary>
+    [Fact]
+    public void NestedValues_AreChosenAmong()
+    {
+        using Table left = new(new Random(95), 200, 0, unique: true), right = new(new Random(96), 200, 1000, unique: true);
+        LogicalPlan both = LogicalPlan.NewJoin(left.Scan(0), Project(right.Scan(1), [("k2", Col("k")), ("id2", Col("id")), .. right.Names.Select(static n => ($"{n}_2", Col(n)))]), ListModule.OfArray([Col("k")]), ListModule.OfArray([Col("k2")]), JoinKind.Inner,
+            Microsoft.FSharp.Core.FSharpOption<string>.None, JoinKeyCoalescing.KeepBoth, false, false);
+        List<(string, ScalarExpr)> columns = [("id", Col("id")), ("id2", Col("id2")), ("sel", Col("sel"))];
+        foreach (string name in left.Names)
+        {
+            ScalarExpr one = Col(name), other = Col($"{name}_2");
+            columns.Add(($"case {name}", ScalarExpr.NewConditional(Below(40), one, other)));
+            columns.Add(($"first {name}", ScalarExpr.NewCoalesce(ListModule.OfArray([one, other]))));
+            columns.Add(($"both {name}", ScalarExpr.NewConditional(Below(20), other, ScalarExpr.NewConditional(Below(60), ScalarExpr.NewCoalesce(ListModule.OfArray([other, one])), one))));
+        }
+        LogicalPlan plan = Project(LogicalPlan.NewFilter(both, Below(80)), [.. columns]);
+        foreach (EngineOptions way in Ways)
+        {
+            using IBatchStream stream = CompiledQuery.Create(plan, [SourceBinding.NewTable(left.Source), SourceBinding.NewTable(right.Source)], way).Execute();
+            int rows = 0;
+            while (stream.ReadNextRecordBatch() is { } batch)
+            {
+                using (batch)
+                {
+                    for (int i = 0; i < batch.Length; i++, rows++)
+                    {
+                        object?[] one = left.Models[((Int64Array)batch.Column(0)).GetValue(i)!.Value], other = right.Models[((Int64Array)batch.Column(1)).GetValue(i)!.Value];
+                        int sel = ((Int32Array)batch.Column(2)).GetValue(i)!.Value;
+                        for (int c = 0; c < left.Names.Length; c++)
+                        {
+                            object?[] wanted = [sel < 40 ? one[c] : other[c], one[c] ?? other[c], sel < 20 ? other[c] : sel < 60 ? other[c] ?? one[c] : one[c]];
+                            for (int w = 0; w < wanted.Length; w++)
+                                Assert.True(NestedArrays.Compare(wanted[w], NestedArrays.Model(batch.Column(3 + 3 * c + w), i)) == 0, $"{way}, row {i}, column {left.Names[c]}, way {w}: {NestedArrays.Render(batch.Column(3 + 3 * c + w), i)}");
+                        }
+                    }
+                }
+            }
+            Assert.Equal(left.Rows.Count(static r => r.Sel < 80), rows);
+        }
+    }
+
+    /// <summary>
     /// A raising body behind a condition of its row (the left of an And or an Or, a conditional's test, an earlier value of a Coalesce) is not reached where that keeps it from
     /// being: the guards (<see cref="RaisingGuards"/>) go to the list, for the body reads no column of the row, inside another body too.
     /// </summary>

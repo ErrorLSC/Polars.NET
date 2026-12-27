@@ -204,13 +204,14 @@ internal static unsafe partial class BlockKernels
 
     /// <summary>
     /// For each row the value (or null) of <paramref name="taken"/> where <paramref name="take"/> has its bit, else that
-    /// of <paramref name="other"/>: a flat block of <paramref name="storage"/>. Both blocks have as many rows.
+    /// of <paramref name="other"/>: a flat block of <paramref name="storage"/> (of lists or structs too). Both blocks have as many rows.
     /// </summary>
     public static ColumnBlock Choose(ReadOnlySpan<ulong> take, in ColumnBlock taken, in ColumnBlock other, StorageType storage, BlockScratch scratch)
     {
         int length = taken.Length, words = Masks.Words(length);
         if (other.Length != length) throw new ArgumentException($"Blocks of {length} and {other.Length} rows.");
         if (storage == StorageType.Null) return ColumnBlock.Nulls(length);
+        if (StorageTypes.IsNested(storage)) return NestedBlocks.Choose(take, taken, other, scratch);
         take = take[..words];
         ColumnBlock a = Flatten(taken, storage, scratch), b = Flatten(other, storage, scratch);
         ColumnBlock result = ColumnBlock.Flat(storage, null, null, length);

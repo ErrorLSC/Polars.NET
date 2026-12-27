@@ -73,14 +73,6 @@ internal sealed partial class ExpressionBinder(List<string> unsupported)
         return false;
     }
 
-    // Lists, maps and structs are carried, not chosen among: a conditional or a coalesced value of them is noted.
-    private bool Chosen(IArrowType type, ScalarExpr e, string node)
-    {
-        if (StorageTypes.Carried(type) is not { } storage || !StorageTypes.IsNested(storage)) return true;
-        Note($"{node}: {ExactExpressions.Text(Shown(e))} (of {LogicalType.NewArrow(type).Display} values)");
-        return false;
-    }
-
     /// <summary>A predicate whose true rows are asked for; null when it is not supported.</summary>
     public PredicateProgram? BindPredicate(ScalarExpr expression, Scope scope, string node) => InRegisters(expression, scope, node) is { } e ? Predicate(e, node) : null;
 
@@ -332,7 +324,7 @@ internal sealed partial class ExpressionBinder(List<string> unsupported)
         if (ifTrue == None || ifFalse == None) return None;
         // A null written as the first branch has the type of the other (SchemaInference), whatever its own.
         IArrowType? common = e.ifTrue is ScalarExpr.Literal { value: LiteralValue.Null } && TypeOf(ifFalse) is not NullType ? TypeOf(ifFalse) : Common(TypeOf(ifTrue), TypeOf(ifFalse));
-        if (common is not { } type || !Chosen(type, e, node)) return None;
+        if (common is not { } type) return None;
         ifTrue = InBranch(e.test, true, () => Aligned(ifTrue, type, node));
         ifFalse = InBranch(e.test, false, () => Aligned(ifFalse, type, node));
         int target = Add(type, e, UnderBranches(test, ifTrue, ifFalse), Math.Max(_registers[ifTrue].Digits, _registers[ifFalse].Digits));
@@ -376,7 +368,7 @@ internal sealed partial class ExpressionBinder(List<string> unsupported)
         if (values.Length == 0 || values.Contains(None)) return None;
         IArrowType? type = TypeOf(values[0]);
         foreach (int v in values.AsSpan(1)) type = type is null ? null : Common(type, TypeOf(v));
-        if (type is null || !Chosen(type, e, node)) return None;
+        if (type is null) return None;
         values = [.. values.Select(v => Aligned(v, type, node))];
         int target = Add(type, e, Under(values), values.Max(v => _registers[v].Digits));
         Steps.Add(new CoalesceStep(target, values, _registers[target].Storage));
@@ -387,7 +379,7 @@ internal sealed partial class ExpressionBinder(List<string> unsupported)
     private static IArrowType? Common(IArrowType a, IArrowType b) =>
         a is NullType ? b
         : (a, b) is (Decimal128Type x, Decimal128Type y) ? (x.Scale == y.Scale || IsExact(x) && IsExact(y) ? Wider(x, y) : null)
-        : SameKind(a, b) ? a
+        : SameKind(a, b) || ItemOf(a) is { } item && ItemOf(b) is { } other && SameKind(item, other) ? a // (lists by 32-bit and by 64-bit offsets are held alike)
         : null;
 
     private static Decimal128Type Wider(Decimal128Type x, Decimal128Type y)

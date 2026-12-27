@@ -1033,7 +1033,7 @@ public sealed partial class NestedCarryTests
             Assert.Contains("Cannot compare", order.Reason);
             Assert.Contains("another order", order.Suggestion.Value);
             // What SQL's types let through and the engine does not do yet is refused by the engine, by name.
-            foreach (string sql in (string[])["SELECT id FROM w WHERE l < l2", "SELECT id, CASE WHEN id > 3 THEN s ELSE s2 END AS x FROM w"])
+            foreach (string sql in (string[])["SELECT id FROM w WHERE l < l2"])
             {
                 var (refusedPlan, refusedSources, _) = SqlFrontend.Plan(catalog, new MemoryBatchSourceTests.Backend(), sql);
                 Assert.NotEmpty(Assert.Throws<UnsupportedPlanException>(() => CompiledQuery.Create(refusedPlan, refusedSources)).Parts);
@@ -1834,8 +1834,8 @@ public sealed partial class NestedCarryTests
         (string Part, LogicalPlan Plan)[] refused =
         [
             ("GroupBy: ", LogicalPlan.NewGroupBy(table.Scan(), ListModule.OfArray([Col("k")]), ListModule.OfArray([Tuple.Create("f", first)]), FSharpOption<ScalarExpr>.None, false)),
-            ("Project: ", Project(table.Scan(), ("c", ScalarExpr.NewConditional(Below(5), n, n)))),
-            ("Project: ", Project(table.Scan(), ("c", ScalarExpr.NewCoalesce(ListModule.OfArray([n, Col("n0")]))))),
+            // Values of two types are not chosen among.
+            ("Project: ", Project(table.Scan(), ("c", ScalarExpr.NewConditional(Below(5), n, Col("n3"))))),
             ("Filter: ", LogicalPlan.NewFilter(table.Scan(), Bin(BinaryOp.Lt, n, n))),
             ("Filter: ", LogicalPlan.NewFilter(table.Scan(), Bin(BinaryOp.Eq, n, Col("n3")))),
             ("Project: ", Project(table.Scan(), ("c", Fn(ScalarFunction.MapLen, n)))),

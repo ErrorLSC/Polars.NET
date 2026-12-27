@@ -75,6 +75,7 @@ public static partial class Shapes
         OfLists("list Count predicate", static b => b.Select(static x => x.Counts.Count(static v => v > 0))),
         OfLists("list Select", static b => b.Select(static x => x.Counts.Select(static v => v * 2).ToArray())),
         OfLists("list Where", static b => b.Select(static x => x.Counts.Where(static v => v > 0).ToArray())),
+        OfLists("list one or another", static b => b.Select(static x => x.Id % 3 == 0 ? x.Counts.Select(static v => v / 3).ToArray() : x.Counts.Where(static v => v > 5).ToArray())),
         OfLists("list Any of decimals", static b => b.Where(static x => x.Amounts.Any(static v => v * 1.1m > 900m)).Select(static x => x.Id)),
         OfLists("list Any of texts", static b => b.Where(static x => x.Names.Any(static v => v != null && v.StartsWith("b"))).Select(static x => x.Id)),
         OfLists("list Select texts", static b => b.Select(static x => x.Names.Select(static v => v == null ? "none" : v.ToUpper()).ToArray())),

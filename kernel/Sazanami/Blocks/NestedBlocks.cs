@@ -371,7 +371,8 @@ internal static unsafe class NestedBlocks
 
     /// <summary>
     /// <paramref name="count"/> values, each from one of <paramref name="blocks"/> (flat or constant, of one storage or of
-    /// nulls): value k is that of row <paramref name="rows"/>[k] of block <paramref name="from"/>[k]. A null is written as zeros.
+    /// nulls; lists and structs of such in turn): value k is that of row <paramref name="rows"/>[k] of block <paramref name="from"/>[k]. A null is
+    /// written as zeros, a null list as one without items.
     /// </summary>
     internal static ColumnBlock Gather(ReadOnlySpan<ColumnBlock> blocks, int* from, int* rows, int count, BlockScratch scratch)
     {
@@ -385,6 +386,7 @@ internal static unsafe class NestedBlocks
             buffers += block.BufferCount;
         }
         if (storage == StorageType.Null) return ColumnBlock.Nulls(count);
+        if (StorageTypes.IsNested(storage)) return GatherNested(blocks, storage, width, from, rows, count, scratch);
         int size = storage switch
         {
             StorageType.Bit => 0,
@@ -446,5 +448,67 @@ internal static unsafe class NestedBlocks
         }
         fixed (ulong* words = valid) result.Valid = set == count ? null : words; // scratch: native memory, whose address holds
         return result;
+    }
+
+    // The same of lists or structs: the items the values have, one value's behind another's, gathered in turn, or each field.
+    private static ColumnBlock GatherNested(ReadOnlySpan<ColumnBlock> blocks, StorageType storage, int width, int* from, int* rows, int count, BlockScratch scratch)
+    {
+        ColumnBlock result = new() { Storage = storage, Width = width, Length = count };
+        Span<ulong> valid = scratch.RentMask(count);
+        valid.Clear(); // set by OR
+        int set = 0;
+        for (int k = 0; k < count; k++)
+        {
+            if (!IsValid(blocks[from[k]], rows[k])) continue;
+            valid[k >> 6] |= 1UL << (k & 63);
+            set++;
+        }
+        fixed (ulong* words = valid) result.Valid = set == count ? null : words; // scratch: native memory, whose address holds
+        Span<ColumnBlock> parts = scratch.Rent<ColumnBlock>(blocks.Length);
+        if (storage == StorageType.Struct)
+        {
+            result.Entries = scratch.RentPointer<ColumnBlock>(width);
+            for (int f = 0; f < width; f++)
+            {
+                for (int b = 0; b < parts.Length; b++) parts[b] = blocks[b].Storage == StorageType.Null ? ColumnBlock.Nulls(blocks[b].Length) : blocks[b].Field(f);
+                result.Entries[f] = Gather(parts, from, rows, count, scratch);
+            }
+            return result;
+        }
+        int* offsets = scratch.RentPointer<int>(count + 1);
+        long total = 0;
+        for (int k = 0; k < count; k++)
+        {
+            offsets[k] = (int)total;
+            if (Items(blocks[from[k]], rows[k]) is var (_, items)) total += items;
+        }
+        if (total > int.MaxValue) throw new NotSupportedException($"Lists of {total} items in one block of {count} rows: more than a column of lists holds.");
+        offsets[count] = (int)total;
+        int* block = scratch.RentPointer<int>((int)Math.Max(1, total)), place = scratch.RentPointer<int>((int)Math.Max(1, total));
+        for (int k = 0, at = 0; k < count; k++)
+        {
+            if (Items(blocks[from[k]], rows[k]) is not var (first, items)) continue;
+            for (int i = 0; i < items; i++) (block[at], place[at++]) = (from[k], first + i);
+        }
+        for (int b = 0; b < parts.Length; b++) parts[b] = blocks[b].Storage == StorageType.Null ? ColumnBlock.Nulls(0) : blocks[b].Items;
+        result.Values = offsets;
+        result.Entries = scratch.RentPointer<ColumnBlock>(1);
+        *result.Entries = Gather(parts, block, place, (int)total, scratch);
+        return result;
+
+        // Where the items of a list begin among those of its block, and how many it has; null for a null list, whatever lies under it.
+        static (int First, int Items)? Items(in ColumnBlock lists, int row) =>
+            IsValid(lists, row) && (int*)lists.Values is var offsets ? (offsets[row] - offsets[0], offsets[row + 1] - offsets[row]) : null;
+    }
+
+    /// <summary>For each row the list, map or struct (or null) of <paramref name="taken"/> where <paramref name="take"/> has its bit, else that of <paramref name="other"/>, a block of as many rows and of one type.</summary>
+    internal static ColumnBlock Choose(ReadOnlySpan<ulong> take, in ColumnBlock taken, in ColumnBlock other, BlockScratch scratch)
+    {
+        int length = taken.Length;
+        int* from = scratch.RentPointer<int>(length), rows = scratch.RentPointer<int>(length);
+        for (int i = 0; i < length; i++) (from[i], rows[i]) = ((int)(take[i >> 6] >> (i & 63) & 1), i);
+        Span<ColumnBlock> blocks = scratch.Rent<ColumnBlock>(2);
+        (blocks[0], blocks[1]) = (other, taken);
+        return Gather(blocks, from, rows, length, scratch);
     }
 }
