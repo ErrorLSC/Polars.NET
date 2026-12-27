@@ -97,7 +97,7 @@ internal sealed class PolarsQueryProvider : IQueryProvider
         // None of a value type (FirstOrDefault over no rows) is its default.
         if (ElementUpcast.TryStripTerminal(expression) is { } narrowed) return ((IQueryProvider)this).Execute(narrowed) is { } element ? (TResult)element : default!;
         if ((expression is MethodCallExpression call && QueryCompiler.IsScalarReductionMethod(call.Method)) || ClrTypeHelper.IsScalarType(targetType))
-            return PolarsScalarRunner.Execute(Materializer, QueryCompiler.PlanScalar<TResult>(PolarsQueryBackend.Instance, this, expression));
+            return PolarsScalarRunner.Execute(this, Materializer, QueryCompiler.PlanScalar<TResult>(PolarsQueryBackend.Instance, this, expression));
 
         var query = ((IQueryProvider)this).CreateQuery(expression);
         if (query is TResult matched) return matched;

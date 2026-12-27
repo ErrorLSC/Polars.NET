@@ -1,7 +1,6 @@
 using System.Collections;
 using System.Linq.Expressions;
 using System.Reflection;
-using Apache.Arrow;
 using Kaminari.Inazuma;
 using Kaminari.Samidare;
 using Kaminari.Samidare.IR;
@@ -15,9 +14,10 @@ namespace Kaminari.Linq;
 /// A query over rows, built with LINQ and run by the managed engine when its rows are asked for (<c>ToList</c>,
 /// <c>foreach</c>): the whole of it, or none. A query the engine cannot run as a whole is refused with a
 /// <see cref="NotSupportedException"/> that names the parts, before a row is read; no step of it is ever run over the rows
-/// in memory instead. Made by <see cref="QueryExtensions.AsQuery{T}(IEnumerable{T})"/>.
+/// in memory instead. One that ends in one value (<c>Count</c>, <c>First</c>, <c>Sum</c>, ...) runs there and then, by the same rule.
+/// Made by <see cref="QueryExtensions.AsQuery{T}(IEnumerable{T})"/>.
 /// </summary>
-public sealed class Query<T> : IOrderedQueryable<T>, IRootQuery, IInternalQueryExplainable, IInternalPlanSource
+public sealed class Query<T> : IOrderedQueryable<T>, IRootQuery, IInternalQueryExplainable, IInternalPlanSource, IBoundQuery
 {
     private readonly QueryProvider _provider;
     private readonly bool _isRoot;
@@ -43,7 +43,7 @@ public sealed class Query<T> : IOrderedQueryable<T>, IRootQuery, IInternalQueryE
     public IEnumerator<T> GetEnumerator()
     {
         var (query, folding) = Bind();
-        return Rows(query, folding);
+        return PlanRun.Rows<T>(query, folding).GetEnumerator();
     }
 
     IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
@@ -109,42 +109,13 @@ public sealed class Query<T> : IOrderedQueryable<T>, IRootQuery, IInternalQueryE
                 throw Refusals.Client(
                     $"{Reason(pipeline)} The steps that are not the engine's: {string.Join("; ", ops.Ops.Select(static op => op.Lambda.ToString()))}.");
         }
-        SourceBinding[] sources =
-            [.. compiled.Sources.Select(static source => source is SourceBinding.InMemory rows ? SourceBinding.NewTable(RowsSource.Of(rows.rows, rows.elementType)) : source)];
-        try
-        {
-            return (CompiledQuery.Create(compiled.Plan, sources, _provider.Options), compiled.RowsMayBeMissing ? NullFolding.All : NullFolding.Nested);
-        }
-        catch (UnsupportedPlanException refused)
-        {
-            throw Refusals.Engine(refused.Parts);
-        }
+        return (PlanRun.Bind(compiled.Plan, compiled.Sources, _provider.Options), PlanRun.Folding(compiled.RowsMayBeMissing));
 
         static string Reason(CompiledPipeline pipeline) =>
             pipeline.FallbackDiagnostic?.Value is { } reason ? reason : "a step of it is not one the engine has, or reads what an earlier such step made.";
     }
 
-    private static IEnumerator<T> Rows(CompiledQuery query, NullFolding folding)
-    {
-        using IBatchStream stream = query.Execute();
-        while (stream.ReadNextRecordBatch() is { } batch)
-        {
-            ArrowBatchCursor<T> rows;
-            try
-            {
-                rows = ArrowRowMapper<T>.CreateCursor(batch, ownsBatch: true, folding);
-            }
-            catch
-            {
-                batch.Dispose();
-                throw;
-            }
-            using (rows)
-            {
-                for (int row = 0; row < rows.Length; row++) yield return rows.ReadRow(row);
-            }
-        }
-    }
+    void IBoundQuery.EnsureRuns() => Bind();
 
     /// <summary>The plan the compiler makes of the query, as text.</summary>
     internal string Plan => IrOps.Format(Compile(false).Compiled.Plan);
@@ -172,12 +143,13 @@ public sealed class Query<T> : IOrderedQueryable<T>, IRootQuery, IInternalQueryE
 
     Tuple<CompiledLogicalQuery, bool, FSharpOption<Tuple<Type, Func<object, object>>>> IInternalPlanSource.GetLogicalPlanInfo()
     {
+        if (Upcast() is { } upcast) throw upcast;
         CompiledPipeline pipeline = Compile(false);
         return Tuple.Create(pipeline.Compiled, MadeInMemory(pipeline) is not null || !ClientResidualOps.isNative(pipeline.Compiled.Residual), (FSharpOption<Tuple<Type, Func<object, object>>>)null!);
     }
 }
 
-/// <summary>The provider of the queries over one table: it makes the queries of their steps, and runs none of them itself.</summary>
+/// <summary>The provider of the queries over one table: it makes the queries of their steps, and runs those that end in one value.</summary>
 internal sealed class QueryProvider(ILogicalTableSource root, EngineOptions? options) : IQueryProvider
 {
     /// <summary>The table every query of this provider reads first.</summary>
@@ -196,10 +168,15 @@ internal sealed class QueryProvider(ILogicalTableSource root, EngineOptions? opt
 
     public IQueryable<TElement> CreateQuery<TElement>(Expression expression) => new Query<TElement>(this, expression);
 
-    public object? Execute(Expression expression) => throw Refused(expression);
+    public object? Execute(Expression expression) =>
+        ExecuteOf.MakeGenericMethod(expression.Type).Invoke(this, BindingFlags.DoNotWrapExceptions, null, [expression], null);
 
-    public TResult Execute<TResult>(Expression expression) => throw Refused(expression);
+    /// <summary>The value a query ends in.</summary>
+    /// <exception cref="NotSupportedException">The query cannot run in the engine as a whole.</exception>
+    public TResult Execute<TResult>(Expression expression) =>
+        expression is MethodCallExpression call && call.Method.DeclaringType == typeof(Queryable) && QueryCompiler.IsScalarReductionMethod(call.Method)
+            ? Terminals.Execute<TResult>(this, call)
+            : throw Refusals.Terminal(expression is MethodCallExpression { Method.Name: var name } ? name : expression.NodeType.ToString());
 
-    private static QueryRefusedException Refused(Expression expression) =>
-        Refusals.Terminal(expression is MethodCallExpression call ? call.Method.Name : expression.NodeType.ToString());
+    private static readonly MethodInfo ExecuteOf = typeof(QueryProvider).GetMethod(nameof(Execute), 1, [typeof(Expression)])!;
 }

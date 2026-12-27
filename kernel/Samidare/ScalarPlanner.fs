@@ -47,8 +47,12 @@ type ScalarTerminal =
     | FramesEqual of left: LogicalPlan * right: LogicalPlan
     /// Collects the plan and applies a managed operation to its rows.
     | Rows of plan: LogicalPlan * op: RowsOp
-    /// Pure managed computation that does not consume a native plan directly.
-    | Deferred of compute: (unit -> obj)
+    /// The value of another terminal, planned and run in its place by the same provider: of the result's type, or with
+    /// `negated` a bool whose opposite is the result.
+    | Replanned of terminal: Expression * negated: bool
+    /// Enumerates the query `source` and makes the value of its elements in .NET. With `few`, the query gives at most a
+    /// few elements (First over rows made in memory: the engine chose them already); else it is client evaluation of all.
+    | OverElements of source: Expression * few: bool * compute: Func<IEnumerable, obj>
     /// Result known at planning time.
     | Constant of value: obj
 
@@ -134,11 +138,6 @@ module internal ScalarPlanner =
     /// Wraps a plan so that collecting it tells whether it has rows: in which order is nothing to sort for.
     let private anyRowOf (plan: LogicalPlan) : LogicalPlan = firstRowOf (Passes.GroupOrderRelaxation.applyToRowsAlone plan)
 
-    let private filterOpt (plan: LogicalPlan) (predOpt: ScalarExpr option) : LogicalPlan =
-        match predOpt with
-        | Some p -> LogicalPlan.Filter(plan, p)
-        | None -> plan
-
     /// Resolves the predicate into either native ScalarExpr pushdown or a composed client Func<obj, bool>.
     let private tryResolvePredicate
         (src: ScalarSource)
@@ -178,9 +177,12 @@ module internal ScalarPlanner =
     /// Builds a symbolic equality filter matching an item (scalar primitive or composite entity/record)
     /// against the columns of the target plan. None where a member has no column or no literal: the rows are compared then,
     /// as for an item of nulls alone among rows that may be missing (`mayMiss`), which have no values either.
-    let private buildItemEqualityFilter (itemVal: obj) (targetPlan: LogicalPlan) (mayMiss: bool) : ScalarExpr option =
+    let private buildItemEqualityFilter (elemType: Type) (itemVal: obj) (targetPlan: LogicalPlan) (mayMiss: bool) : ScalarExpr option =
         if isNull itemVal then
-            None
+            // Among values, the null of their one column.
+            match planColumns targetPlan with
+            | [ only ] when ClrTypeHelper.IsScalarType elemType -> Some(ScalarExpr.Unary(UnaryOp.IsNull, ScalarExpr.Column only))
+            | _ -> None
         else
             let itemType = itemVal.GetType()
 
@@ -343,19 +345,33 @@ module internal ScalarPlanner =
             m.Name <> "Aggregate"
             && (isGroupingType elemType || src.RequiresClientEvaluation || m.GetParameters().Length > 1 && ConstructedRows.areElementsOf source || src.HasRowScopes && not isRowCountOnly)
 
-        /// Evaluates the terminal with LINQ-to-Objects over the rows produced by enumerating the source query.
-        /// Enumeration applies client predicates / full fallback (and the pipeline policy) exactly like ToList().
-        let evaluateOverClientRows (m: MethodInfo) (source: Expression) (rest: Expression list) : ScalarQuery<'TResult> =
-            let compute () : obj =
+        /// Evaluates the terminal with LINQ-to-Objects over the rows produced by enumerating the source query, which gives
+        /// a few of them at most where `few` says so. Enumeration applies client predicates / full fallback (and the
+        /// pipeline policy) exactly like ToList().
+        let evaluateOverRows (few: bool) (m: MethodInfo) (source: Expression) (rest: Expression list) : ScalarQuery<'TResult> =
+            let compute (elements: IEnumerable) : obj =
                 let elemType = getSequenceElementType source.Type
-                let rows = Expression.Constant(provider.CreateQuery source, typedefof<IEnumerable<_>>.MakeGenericType elemType)
+                let rows = Expression.Constant(elements, typedefof<IEnumerable<_>>.MakeGenericType elemType)
                 let localRows = Expression.Call(LinqReflectionCache.GetEnumerableMethod("ToList", 1, [| elemType |]), rows)
                 let localQuery = Expression.Call(LinqReflectionCache.GetQueryableMethod("AsQueryable", 1, [| elemType |]), localRows)
                 let terminalCall = Expression.Call(m, (localQuery :> Expression) :: rest) :> Expression
                 let terminalCall = if isGroupingType elemType || readsMadeElements source then TextOrder.makeOrdinal terminalCall else terminalCall
                 Expression.Lambda<Func<obj>>(Expression.Convert(terminalCall, typeof<obj>)).Compile().Invoke()
 
-            { Terminal = ScalarTerminal.Deferred compute; Finish = castFinish<'TResult> }
+            { Terminal = ScalarTerminal.OverElements(source, few, Func<_, _> compute); Finish = castFinish<'TResult> }
+
+        let evaluateOverClientRows = evaluateOverRows false
+        let evaluateOverFewRows = evaluateOverRows true
+
+        /// The terminal `Where(pred).terminal()` in place of `terminal(pred)`: the source with the predicate as a step of
+        /// its own, through the passes every step goes through (a predicate on the finished plan would stay above it).
+        /// None where the engine does not compute the predicate.
+        let tryFiltered (source: Expression) (pred: LambdaExpression) : ScalarSource option =
+            if typeof<IQueryable>.IsAssignableFrom source.Type then
+                let filtered = resolveSource (Expression.Call(typeof<Queryable>, "Where", [| getSequenceElementType source.Type |], source, Expression.Quote pred))
+                if filtered.RequiresClientEvaluation || filtered.ClientProjection.IsSome then None else Some filtered
+            else
+                None
 
         /// A terminal over a source whose rows are still flat join scopes, rewritten so that the native plan does
         /// the narrowing, or None to enumerate the whole source:
@@ -372,12 +388,12 @@ module internal ScalarPlanner =
                 let group = getSequenceElementType source.Type
                 let chosen (name: string) (count: int) (groups: Expression) : Expression = Expression.Call(typeof<Queryable>, name, [| group |], groups, Expression.Constant count)
                 match m.Name, rest with
-                | ("First" | "FirstOrDefault"), [] -> Some(evaluateOverClientRows m (chosen "Take" 1 source) [])
-                | ("Single" | "SingleOrDefault"), [] -> Some(evaluateOverClientRows m (chosen "Take" 2 source) [])
-                | ("Last" | "LastOrDefault"), [] -> Some(evaluateOverClientRows m (chosen "TakeLast" 1 source) [])
+                | ("First" | "FirstOrDefault"), [] -> Some(evaluateOverFewRows m (chosen "Take" 1 source) [])
+                | ("Single" | "SingleOrDefault"), [] -> Some(evaluateOverFewRows m (chosen "Take" 2 source) [])
+                | ("Last" | "LastOrDefault"), [] -> Some(evaluateOverFewRows m (chosen "TakeLast" 1 source) [])
                 | ("ElementAt" | "ElementAtOrDefault"), [ index ] when index.Type = typeof<int> ->
                     match PartialEvaluator.tryEvaluate index with
-                    | Some(:? int as i) when i >= 0 -> Some(evaluateOverClientRows m (source |> chosen "Skip" i |> chosen "Take" 1) [ Expression.Constant 0 ])
+                    | Some(:? int as i) when i >= 0 -> Some(evaluateOverFewRows m (source |> chosen "Skip" i |> chosen "Take" 1) [ Expression.Constant 0 ])
                     | _ -> None
                 | _ -> None
             elif not src.HasRowScopes || src.RequiresClientEvaluation then
@@ -391,10 +407,8 @@ module internal ScalarPlanner =
                     match ExpressionPatterns.unwrap pred with
                     | :? LambdaExpression as lam -> Some(Expression.Quote(Expression.Lambda(Expression.Not lam.Body, lam.Parameters)) :> Expression)
                     | _ -> None
-                let replan (rewritten: Expression) =
-                    let compute () = box (provider.Execute<'TResult> rewritten)
-                    Some { Terminal = ScalarTerminal.Deferred compute; Finish = castFinish<'TResult> }
-                let overRows (narrowed: Expression) (args: Expression list) = Some(evaluateOverClientRows m narrowed args)
+                let replan (rewritten: Expression) = Some { Terminal = ScalarTerminal.Replanned(rewritten, false); Finish = castFinish<'TResult> }
+                let overRows (narrowed: Expression) (args: Expression list) = Some(evaluateOverFewRows m narrowed args)
                 let takeOf (n: int) (seq: Expression) = call "Take" [| elemType |] [ seq; Expression.Constant n ]
 
                 match m.Name, rest with
@@ -404,8 +418,7 @@ module internal ScalarPlanner =
                     negated pred
                     |> Option.map (fun notPred ->
                         let anyFailing = call "Any" [| elemType |] [ where notPred ]
-                        let compute () = box (not (provider.Execute<bool> anyFailing))
-                        { Terminal = ScalarTerminal.Deferred compute; Finish = castFinish<'TResult> })
+                        { Terminal = ScalarTerminal.Replanned(anyFailing, true); Finish = castFinish<'TResult> })
                 | ("First" | "FirstOrDefault"), [] -> overRows (takeOf 1 source) rest
                 | ("First" | "FirstOrDefault"), pred :: _ -> overRows (takeOf 1 (where pred)) rest
                 | ("Single" | "SingleOrDefault"), [] -> overRows (takeOf 2 source) rest
@@ -439,7 +452,7 @@ module internal ScalarPlanner =
         | MethodCall(m, null, source :: [ CleanLambda p ]) when m.Name = "All" && isGroupingType (getSequenceElementType source.Type) ->
             let failing = Expression.Quote(Expression.Lambda(Expression.Not p.Body, p.Parameters))
             let any = Expression.Call(typeof<Queryable>, "Any", [| getSequenceElementType source.Type |], source, failing)
-            { Terminal = ScalarTerminal.Deferred(fun () -> box (not (provider.Execute<bool> any))); Finish = castFinish<'TResult> }
+            { Terminal = ScalarTerminal.Replanned(any, true); Finish = castFinish<'TResult> }
 
         // The least or greatest tuple is the first of the tuples sorted by their members, the order of Comparer<T>.Default.
         // Missing tuples (null, a Nullable's none) are skipped (none when the selector builds the tuple), and of none the
@@ -466,7 +479,7 @@ module internal ScalarPlanner =
             let key = lambda tuple (fun t -> if tuple <> targetType then Expression.Property(t, "Value") else t)
             let sorted = call (if m.Name = "Min" then "OrderBy" else "OrderByDescending") [| targetType; tuple |] [ present; key ]
             let first = call (if mayMiss then "FirstOrDefault" else "First") [| targetType |] [ sorted ]
-            { Terminal = ScalarTerminal.Deferred(fun () -> box (provider.Execute<'TResult> first)); Finish = castFinish<'TResult> }
+            { Terminal = ScalarTerminal.Replanned(first, false); Finish = castFinish<'TResult> }
 
         // The number of chunks follows from the number of rows.
         | MethodCall(m, null, [ source ]) when
@@ -500,9 +513,9 @@ module internal ScalarPlanner =
 
             let toResult (count: int64) : 'TResult = Convert.ChangeType(count, targetType) :?> 'TResult
 
-            let nativeCount (predOpt: ScalarExpr option) : ScalarQuery<'TResult> =
+            let nativeCount (rows: LogicalPlan) : ScalarQuery<'TResult> =
                 let lenPlan =
-                    LogicalPlan.Project(filterOpt src.Plan predOpt, [ ("len", ScalarExpr.Aggregation(AggKind.Len, None, false)) ])
+                    LogicalPlan.Project(rows, [ ("len", ScalarExpr.Aggregation(AggKind.Len, None, false)) ])
                 {
                     Terminal = ScalarTerminal.RowCount lenPlan
                     Finish = fun outcome -> valueOf outcome :?> int64 |> toResult
@@ -514,12 +527,15 @@ module internal ScalarPlanner =
                     Finish = fun outcome -> valueOf outcome :?> int64 |> toResult
                 }
 
-            match tryResolvePredicate src elemType predOpt with
-            | ValueSome(Pushdown filterExpr) -> nativeCount (Some filterExpr)
-            | ValueSome(Client(srcType, combinedPred)) ->
-                enforceClientPredicatePolicy ("Count", predOpt)
-                clientCount srcType combinedPred
-            | ValueNone -> nativeCount None
+            match predOpt |> Option.bind (tryFiltered source) with
+            | Some filtered -> nativeCount filtered.Plan
+            | None ->
+                match tryResolvePredicate src elemType predOpt with
+                | ValueSome(Pushdown filterExpr) -> nativeCount (LogicalPlan.Filter(src.Plan, filterExpr))
+                | ValueSome(Client(srcType, combinedPred)) ->
+                    enforceClientPredicatePolicy ("Count", predOpt)
+                    clientCount srcType combinedPred
+                | ValueNone -> nativeCount src.Plan
 
         // =========================================================================
         // 2. Any / All
@@ -533,6 +549,11 @@ module internal ScalarPlanner =
                 let b = valueOf outcome :?> bool
                 box (if negate then not b else b) :?> 'TResult
 
+            // All(p) is !Any(!p).
+            let sought (pred: LambdaExpression) = if isAll then Expression.Lambda(Expression.Not pred.Body, pred.Parameters) else pred
+            match predOpt |> Option.bind (sought >> tryFiltered source) with
+            | Some filtered -> { Terminal = ScalarTerminal.HasRows(anyRowOf filtered.Plan); Finish = boolFinish isAll }
+            | None ->
             match tryResolvePredicate src elemType predOpt with
             | ValueSome(Pushdown filterExpr) ->
                 let effectiveFilter = if isAll then ScalarExpr.Unary(UnaryOp.Not, filterExpr) else filterExpr
@@ -710,7 +731,7 @@ module internal ScalarPlanner =
 
             let filterExprOpt =
                 if src.ClientProjection.IsNone && isNull comparerObj then
-                    buildItemEqualityFilter itemVal src.Plan src.RowsMayBeMissing
+                    buildItemEqualityFilter elemType itemVal src.Plan src.RowsMayBeMissing
                 else
                     None
 
@@ -840,9 +861,7 @@ module internal ScalarPlanner =
                 | Some s -> s
                 | None -> failwith "Failed to evaluate seed parameter for Aggregate."
 
-            let compute () : obj =
-                let rawRows = provider.CreateQuery source :> IEnumerable
-
+            let compute (rawRows: IEnumerable) : obj =
                 match rest with
                 | [ CleanLambda func ] ->
                     let invoker = LinqReflectionCache.GetAggregateInvoker elemType
@@ -858,7 +877,7 @@ module internal ScalarPlanner =
 
                 | _ -> failwith $"Unsupported Aggregate overload: {expression}"
 
-            { Terminal = ScalarTerminal.Deferred compute; Finish = castFinish<'TResult> }
+            { Terminal = ScalarTerminal.OverElements(source, false, Func<_, _> compute); Finish = castFinish<'TResult> }
 
         | _ -> failwith $"Scalar execution for expression is not supported: {expression}"
 

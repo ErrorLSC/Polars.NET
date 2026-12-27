@@ -323,10 +323,13 @@ public sealed class QueryTests
         Assert.Contains("col(\"Item\")", two);
         Assert.Contains("col(\"Region\")", two);
 
-        string terminal = Refused(() => orders.Count(static x => x.Paid)).Message;
-        Assert.Contains("Count asks for one value", terminal);
-        Assert.Contains("AsEnumerable() before Count", terminal);
-        Assert.Contains("First asks for one value", Refused(() => orders.Provider.Execute(Expression.Call(typeof(Queryable), nameof(Queryable.First), [typeof(Order)], orders.Expression))).Message);
+        string fold = Refused(() => orders.Select(static x => x.Id).Aggregate(static (a, b) => a + b)).Message;
+        Assert.Contains("Aggregate folds the rows by a function of the caller's", fold);
+        Assert.Contains("AsEnumerable().Aggregate(...)", fold);
+        Assert.Contains("it calls a method the engine has no operator for (Twice)", Refused(() => orders.Count(static x => Twice(x.Quantity) > 3)).Message);
+        Assert.Contains("Contains reads the rows by a function or a comparer", Refused(() => orders.Select(static x => x.Region).Contains("NORTH", StringComparer.OrdinalIgnoreCase)).Message);
+        Assert.Contains("asked for as Object", Refused(() => orders.Cast<object>().Count()).Message);
+        Assert.Contains("groups of rows (IGrouping)", Refused(() => orders.GroupBy(static x => x.Region).First()).Message);
 
         string groups = Refused(() => orders.GroupBy(static x => x.Region).ToList()).Message;
         Assert.Contains("groups of rows (IGrouping)", groups);

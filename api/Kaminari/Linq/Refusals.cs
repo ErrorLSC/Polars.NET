@@ -12,7 +12,7 @@ internal enum RefusalKind
     /// <summary>The elements are not rows: groups, chunks, pairs of a key and what its rows fold to.</summary>
     Elements,
 
-    /// <summary>The query ends in one value (Count, First, Sum, ...).</summary>
+    /// <summary>The query ends in a value the engine does not work out: a fold by a function of the caller's (Aggregate).</summary>
     Terminal,
 
     /// <summary>The query calls a method the compiler knows no plan for: one of the caller's own, or of a library.</summary>
@@ -76,7 +76,12 @@ internal static class Refusals
 
     public static QueryRefusedException Terminal(string method) =>
         new(RefusalKind.Terminal,
-            $"The query cannot run: {method} asks for one value, and queries give rows alone for now (ToList, ToArray, foreach). "
-            + $"End the query with AsEnumerable() before {method} to take the value of the rows in memory.",
+            $"The query cannot run: {method} is no value the engine works out. End the query with AsEnumerable() before {method} to take it of the rows in memory.",
             [method]);
+
+    public static QueryRefusedException Fold() =>
+        new(RefusalKind.Terminal,
+            "The query cannot run: Aggregate folds the rows by a function of the caller's, one after another, and such a function is never called on the rows unasked. "
+            + "Sum, Min, Max, Count and Average run in the engine; to fold the rows in memory, end the query before it: AsEnumerable().Aggregate(...).",
+            [nameof(Queryable.Aggregate)]);
 }

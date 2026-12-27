@@ -63,7 +63,7 @@ internal static class PolarsScalarRunner
     }
 
     /// <summary>Executes a planned scalar terminal against Polars and returns its raw outcome.</summary>
-    public static ScalarOutcome Run(IDataFrameMaterializer mat, SourceBinding[] sources, ScalarTerminal terminal)
+    private static ScalarOutcome Run<T>(IQueryProvider provider, IDataFrameMaterializer mat, SourceBinding[] sources, ScalarTerminal terminal)
     {
         switch (terminal)
         {
@@ -83,13 +83,14 @@ internal static class PolarsScalarRunner
                     : Value(PolarsWrapper.DataFrameEquals(left, right, nullEqual: true));
             }
             case ScalarTerminal.Rows t: return RunRowsOp(mat, sources, Collect(sources, t.plan), t.op);
-            case ScalarTerminal.Deferred t: return Value(t.compute.Invoke(null!));
+            case ScalarTerminal.Replanned t: return Value(t.negated ? !provider.Execute<bool>(t.terminal) : provider.Execute<T>(t.terminal));
+            case ScalarTerminal.OverElements t: return Value(t.compute.Invoke(provider.CreateQuery(t.source)));
             case ScalarTerminal.Constant t: return Value(t.value);
             default: throw new ArgumentOutOfRangeException(nameof(terminal));
         }
     }
 
     /// <summary>Executes a planned scalar query and applies its managed post-processing.</summary>
-    public static T Execute<T>(IDataFrameMaterializer mat, PlannedScalar<T> planned) =>
-        planned.Query.Finish.Invoke(Run(mat.WithRows(planned.RowsMayBeMissing), planned.Sources, planned.Query.Terminal));
+    public static T Execute<T>(IQueryProvider provider, IDataFrameMaterializer mat, PlannedScalar<T> planned) =>
+        planned.Query.Finish.Invoke(Run<T>(provider, mat.WithRows(planned.RowsMayBeMissing), planned.Sources, planned.Query.Terminal));
 }

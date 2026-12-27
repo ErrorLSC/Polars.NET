@@ -36,8 +36,11 @@ record Total(string Region, decimal Amount);
 * **Semantics** are the IR's (`kernel/Samidare/IR/SEMANTICS.md`): the rows LINQ to Objects gives of the same rows, in
   its order, is what the tests compare with. Where the IR says otherwise it holds: strings are ordered by their code
   points, not by a culture; a decimal has the 38 digits and 18 places of its column.
-* **Terminals**: the rows (`ToList`, `ToArray`, `foreach`), as the type the query makes them. One value (`Count`,
-  `First`, `Sum`, ...) is refused for now, and so are elements asked for as another type (`Cast<object>()`).
+* **Terminals**: the rows (`ToList`, `ToArray`, `foreach`), as the type the query makes them, and one value (`Count`, `Any`,
+  `First`, `Last`, `ElementAt`, `Sum`, `Average`, `Min`, `MaxBy`, `Contains`, `SequenceEqual`, ...), which the engine works out;
+  one known early (`Any`, `First`) ends the enumeration there. What has no value fails as LINQ to Objects does.
+  `SequenceEqual` compares the elements of both by their `Equals`, as they come. `Aggregate` is refused: it folds by a
+  function of the caller's. So are elements asked for as another type (`Cast<object>()`).
 
 ## Structure
 
@@ -45,6 +48,8 @@ record Total(string Region, decimal Amount);
 |---|---|
 | `Linq/QueryExtensions.cs` | `AsQuery()`: the entry |
 | `Linq/Query.cs` | `Query<T>` (an `IQueryable<T>`: compiles, refuses, binds, reads the rows) and its provider |
+| `Linq/Terminals.cs` | The queries that end in one value |
+| `Linq/PlanRun.cs` | A plan bound for the engine, and what it gives read as rows or as one value |
 | `Linq/EngineBackend.cs` | The engine as the compiler sees it: its capabilities, and collections in memory as tables |
 | `Linq/RowsSource.cs` | An enumerable as a table the engine reads (`IBatchSource`), a batch at a time |
 | `Linq/Refusals.cs` | The refusals: their kinds and what they say |
