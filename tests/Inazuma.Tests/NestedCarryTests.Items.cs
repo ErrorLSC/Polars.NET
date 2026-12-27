@@ -2,6 +2,7 @@ using System.Text;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Inazuma;
+using Kaminari.Sazanami.Data.Building;
 using Kaminari.Samidare.IR;
 using Microsoft.FSharp.Collections;
 using Polars.TestSupport;
@@ -268,6 +269,56 @@ public sealed partial class NestedCarryTests
         Assert.All(query.Schema.FieldsList, static f => Assert.Equal(38, ((Decimal128Type)((ListType)((ListType)f.DataType).ValueDataType).ValueDataType).Precision));
         using IBatchStream stream = query.Execute();
         Assert.Equal(20, Tables.Rows(stream).Count);
+    }
+
+    private sealed record ListRow(long Id, long[]? L);
+
+    /// <summary>
+    /// Rows whose lists hold many items are cut by those: a row in seven a list of 2000, the others one of 100, no more than 6400 in a morsel (64 rows and up
+    /// to one longer list), each an item of work of its own; a longer list is one alone. So are a group's lists, which one thread took before for the few
+    /// rows they are. The rows are those of one thread, in their order, and pieces of many items come as batches as they are.
+    /// </summary>
+    [Fact]
+    public void MorselsAreCutByTheItemsOfTheirLists()
+    {
+        ListRow[] rows = [.. Enumerable.Range(0, 1000).Select(static i => new ListRow(i, i % 11 == 5 ? null : [.. Enumerable.Range(0, i == 500 ? 20_000 : i % 7 == 0 ? 2000 : 100).Select(k => (long)(i + k))]))];
+        using ArrowRowBuilder<ListRow> builder = new();
+        builder.AppendRange(rows);
+        using RecordBatch all = builder.ExportBatch();
+        MemoryBatchSource source = new("rows", all.Schema, [all]);
+        LogicalPlan scan = LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), source.Schema);
+        ScalarExpr odd = Bin(BinaryOp.Eq, Bin(BinaryOp.Modulo, Item, Lit(LiteralValue.NewInt64(2))), Lit(LiteralValue.NewInt64(1)));
+        long items = rows.Sum(static r => r.L?.Length ?? 0L);
+        LogicalPlan groups = LogicalPlan.NewGroupBy(LogicalPlan.NewExplode(scan, ListModule.OfArray(["L"]), false, false), ListModule.OfArray([ScalarExpr.NewAlias(Bin(BinaryOp.Modulo, Col("Id"), Lit(LiteralValue.NewInt64(20))), "g")]),
+            ListModule.OfArray([Tuple.Create("L", Agg(AggKind.List, Col("L")))]), Microsoft.FSharp.Core.FSharpOption<ScalarExpr>.None, true);
+        (string Name, LogicalPlan Plan, int Least)[] plans =
+        [
+            ("of each", Project(scan, ("Id", Col("Id")), ("x", OfItems(ScalarFunction.ListEval, Col("L"), Bin(BinaryOp.Add, Item, Item)))), (int)(items / 6400)),
+            ("kept", LogicalPlan.NewFilter(scan, OfItems(ScalarFunction.ListAny, Col("L"), odd)), (int)(items / 6400)),
+            ("of a group's", Project(groups, ("g", Col("g")), ("x", OfItems(ScalarFunction.ListFilter, Col("L"), odd))), (int)(items / 6400) + 20),
+            // Where a list is only looked at, or handed on, its items count nothing.
+            ("counted", Project(scan, ("Id", Col("Id")), ("x", ScalarExpr.NewCast(Fn(ScalarFunction.ListLen, Col("L")), LogicalTypes.Int64, false))), 0),
+        ];
+        foreach (var (name, plan, least) in plans)
+        {
+            List<string> alone = Rendered(new(Threads: 1), out _);
+            WorkWatch work = new();
+            Assert.Equal(alone, Rendered(new(Threads: 4, MorselItems: 6400) { Work = work }, out int batches));
+            if (least == 0) Assert.True(work.Items == 1 && batches == 1, $"{name}: {work.Items} items, {batches} batches");
+            else Assert.True(work.Items >= least && batches >= (name == "of a group's" ? 20 : least / 2), $"{name}: {work.Items} items of work, {batches} batches, not {least}");
+
+            List<string> Rendered(EngineOptions options, out int batches)
+            {
+                List<string> shown = [];
+                batches = 0;
+                using IBatchStream stream = CompiledQuery.Create(plan, [SourceBinding.NewTable(source)], options).Execute();
+                for (; stream.ReadNextRecordBatch() is { } batch; batches++)
+                {
+                    using (batch) shown.AddRange(Enumerable.Range(0, batch.Length).Select(i => $"{NestedArrays.Render(batch.Column(0), i)}: {NestedArrays.Render(batch.Column(1), i)}"));
+                }
+                return shown;
+            }
+        }
     }
 
     /// <summary>

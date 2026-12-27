@@ -15,6 +15,8 @@ namespace Kaminari.Inazuma.Execution;
 /// <summary>The items of lists, or the entries of maps, counted.</summary>
 internal sealed class ListLengthStep(int target, int input) : MappingStep(target, input)
 {
+    public override bool ReadsItems => false;
+
     protected override ColumnBlock Map(in ColumnBlock block, BlockScratch scratch) => NestedBlocks.Lengths(block, scratch);
 }
 
@@ -29,6 +31,8 @@ internal sealed class MapPartStep(int target, int input, int field) : MappingSte
 /// <summary>Whether lists, maps or structs are null as a whole, or with <paramref name="not"/> whether they are not.</summary>
 internal sealed class NestedNullStep(int target, int input, bool not) : MappingStep(target, input)
 {
+    public override bool ReadsItems => false;
+
     protected override ColumnBlock Map(in ColumnBlock block, BlockScratch scratch) => NestedBlocks.IsNull(block, not, scratch);
 }
 
@@ -202,6 +206,8 @@ internal abstract class NestedStep2(int target, int first, int second) : Step
 /// <summary>The item of each list at an index from 0, null outside the list.</summary>
 internal sealed class ListItemStep(int target, int lists, int index) : NestedStep2(target, lists, index)
 {
+    public override bool ReadsItems => false;
+
     protected override ColumnBlock Make(in ColumnBlock first, in ColumnBlock second, ReadOnlySpan<ulong> wanted, BlockScratch scratch) => NestedBlocks.Item(first, second, wanted, scratch);
 }
 

@@ -100,6 +100,12 @@ internal sealed class KeptPieces : IRowBlocks
         return _pieces[piece].Block(column, start - _starts[piece], length, scratch);
     }
 
+    public long Items(int column, int start, int length)
+    {
+        int piece = PieceOf(_starts, start);
+        return _pieces[piece].Items(column, start - _starts[piece], length);
+    }
+
     public void Blocks(ReadOnlySpan<int> columns, int start, int length, BlockScratch scratch, Span<ColumnBlock> blocks)
     {
         int piece = PieceOf(_starts, start);

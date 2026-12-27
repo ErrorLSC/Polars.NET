@@ -31,6 +31,12 @@ namespace Kaminari.Inazuma;
 /// </param>
 /// <param name="Threads">The threads at work at once, the caller's among them; 0: one per processor. The source's own are not counted, and each side of a join that merges its inputs, the pairing of that join, the input of a grouping done as the rows come, and that grouping itself work with as many of their own.</param>
 /// <param name="MorselRows">The rows a thread takes at a time (whole blocks; fewer at the end of a source's batch).</param>
+/// <param name="MorselItems">
+/// The items of the lists (the entries of the maps) a thread takes at a time, where a step on the way of the rows looks into them: a
+/// morsel ends before its rows would hold more, unless one row does, and where morsels of few rows are put together it counts as the same
+/// share of their rows as its items are of these (measured with lists of 1000 items on 16 threads: four times as many took up to a quarter longer,
+/// morsels cut by their rows alone two to four times as long; lists of 100 items were as fast with any number).
+/// </param>
 /// <param name="RowsApart">The groups in a thread's table before it is put aside, to be merged with the others by partitions, and another one begun.</param>
 /// <param name="MostApart">The groups in tables put aside before those are merged, not only at the end.</param>
 /// <param name="Build">The side of a join that is built, where either may be (the left one is at least read first where only its order is in the way); null: the one estimated to have fewer rows.</param>
@@ -113,7 +119,7 @@ namespace Kaminari.Inazuma;
 /// threads need 40 MB to work side by side, and sixteen work no faster with more than 64 MB (measured; with less they wait in turn).
 /// </param>
 internal sealed record EngineOptions(int BlockRows = 2048, double CompactBelow = 0.75, double? CompactBeforeFilter = null, int BatchRows = 65536, int Threads = 0,
-    int MorselRows = 65536, int RowsApart = 16384, int MostApart = 1 << 21, JoinSide? Build = null, long KeyTestRows = 500_000, int PassRows = 8192, bool? Merge = null, bool? Group = null, int GroupRows = 65536, int RunRows = 128, int GroupAhead = 0, int MergeAhead = 0, long AheadBytes = 64 << 20, int RunPairs = 16384, double CompactNestedBelow = 0.125)
+    int MorselRows = 65536, int RowsApart = 16384, int MostApart = 1 << 21, JoinSide? Build = null, long KeyTestRows = 500_000, int PassRows = 8192, bool? Merge = null, bool? Group = null, int GroupRows = 65536, int RunRows = 128, int GroupAhead = 0, int MergeAhead = 0, long AheadBytes = 64 << 20, int RunPairs = 16384, double CompactNestedBelow = 0.125, int MorselItems = 1 << 18)
 {
     /// <summary>Told what the groupings done as the rows come do; for tests.</summary>
     public GroupingWatch? Watch { get; init; }
@@ -126,6 +132,9 @@ internal sealed record EngineOptions(int BlockRows = 2048, double CompactBelow =
 
     /// <summary>The bytes the items of a column of lists take at most in a batch of the result or of a stage's rows, which ends before it would hold more; less than a buffer holds: for tests.</summary>
     public long ItemBytes { get; init; } = Kaminari.Sazanami.Blocks.BlockAppender.MostItemBytes;
+
+    /// <summary>The items in the lists of a piece from which on it is handed on as it is, however few its rows are (<see cref="PassRows"/>): so many are no less to copy.</summary>
+    public int PassItems => Math.Max(1, MorselItems / 4);
 
     /// <summary><see cref="Threads"/>, counted.</summary>
     public int Workers => Threads == 0 ? Environment.ProcessorCount : Threads;

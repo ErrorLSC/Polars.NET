@@ -77,8 +77,8 @@ public sealed partial class NestedCarryTests
     private static readonly EngineOptions[] Ways =
     [
         new(Threads: 1),
-        new(Threads: 4, BlockRows: 64, MorselRows: 256, BatchRows: 300, PassRows: 64),
-        new(Threads: 3, BlockRows: 2048, MorselRows: 2048, BatchRows: 1000, CompactBelow: 0, CompactNestedBelow: 0),
+        new(Threads: 4, BlockRows: 64, MorselRows: 256, BatchRows: 300, PassRows: 64, MorselItems: 40),
+        new(Threads: 3, BlockRows: 2048, MorselRows: 2048, BatchRows: 1000, CompactBelow: 0, CompactNestedBelow: 0, MorselItems: 2),
         new(Threads: 2, BlockRows: 128, MorselRows: 512, CompactBelow: 1, CompactNestedBelow: 1),
     ];
 

@@ -49,11 +49,13 @@ internal sealed unsafe partial class AggregateTable
         private NativeArray<Int128> _places = new(); // of each value: where its row is among all
         private int _length;
         private bool _sealed; // the values lie group after group, each group's in the order of their rows, in one piece
-        private bool _picked;
         private long _bytes; // of the pieces
         private RecordBatch? _lists; // the lists of the groups, once they are made
         private ArrowBlocks? _read;
         private List<(int At, RecordBatch Lists)>? _parts; // the lists of the parts of a table put together, until they are one batch
+
+        // Whether the lists are made, or taken from the parts of a table as those make them: no more values are added.
+        private bool IsMade => _lists is not null || _parts is not null;
 
         /// <summary>The rows of values that go from one batch to another at a time.</summary>
         private const int Step = 4096;
@@ -311,15 +313,13 @@ internal sealed unsafe partial class AggregateTable
 
         public override void Pick(int count)
         {
-            if (_picked)
+            if (IsMade)
             {
                 Together();
                 return;
             }
-            _picked = true;
             RecordBatch? values = Whole();
             using NativeArray<int>? taken = Arrange([], count, last: true);
-            _sealed = true;
             using NativeArray<int> ends = new(count + 1);
             Span<int> offsets = ends.AsSpan(0, count + 1);
             offsets.Clear();
@@ -477,11 +477,7 @@ internal sealed unsafe partial class AggregateTable
             return made.Take();
         }
 
-        public override void Reserve(int count)
-        {
-            _parts = [];
-            _picked = true;
-        }
+        public override void Reserve(int count) => _parts = [];
 
         public override void Put(Collected part, int count, int at)
         {
@@ -529,7 +525,7 @@ internal sealed unsafe partial class AggregateTable
 
         public override void Reorder(ReadOnlySpan<int> order)
         {
-            if (!_picked) return; // (before that the values were put in the order: `Seal`)
+            if (!IsMade) return; // (before that the values were put in the order: `Seal`)
             Together();
             using BlockScratch scratch = new();
             RecordBatch reordered;
@@ -546,9 +542,12 @@ internal sealed unsafe partial class AggregateTable
 
         public override ColumnBlock Read(int pick, int start, int length, BlockScratch scratch)
         {
-            if (!_picked || _lists is null) throw new InvalidOperationException("A group's list is read once its groups are settled.");
+            if (_lists is null) throw new InvalidOperationException("A group's list is read once its groups are settled.");
             return Lists().Block(0, start, length, scratch);
         }
+
+        /// <summary>The items of the lists of <paramref name="length"/> groups from <paramref name="start"/> on.</summary>
+        public long Items(int start, int length) => _lists is not null ? Lists().Items(0, start, length) : 0;
 
         public override void Clear()
         {
@@ -559,7 +558,7 @@ internal sealed unsafe partial class AggregateTable
             _lists = null;
             foreach (var (_, lists) in _parts ?? []) lists.Dispose();
             _parts = null;
-            (_sealed, _picked) = (false, false);
+            _sealed = false;
         }
 
         public override void Settle()

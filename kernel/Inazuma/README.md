@@ -234,6 +234,10 @@ batches (`IBatchStream`), read by awaiting or by waiting.
     an item (each is a batch held, with its objects, until the item is done), the first of all at once, and so is one that took
     long to read (a tenth of a millisecond: a hundred reads from memory): rows of a slow source are not held back. A batch's reader
     (`ArrowBlocks`) is used for one batch after another (`BatchReaders`).
+  * Where a step on the way looks into lists or maps, their items are what a row costs: a morsel ends before its rows' lists hold more than
+    `EngineOptions.MorselItems` (one row at least; `IRowBlocks.Items` tells them from the offsets), its items count as rows where
+    morsels of few rows are put together (`Morsel.Weight`), and a few rows a stage gathered are given to threads where their lists
+    hold many. A piece of few rows and many items (`EngineOptions.PassItems`) is handed on as it is.
   * Rows that are a source's as they come (a result of the source's columns alone, nothing computed, left out or numbered by the
     engine: `Stage.Passes`) are given to no thread: the reader of the result hands pieces of the source's batches on, cut at the
     morsels, which share the source's memory (`ArrowBatches.SliceShared`). Strings and binaries the source has with 32-bit offsets

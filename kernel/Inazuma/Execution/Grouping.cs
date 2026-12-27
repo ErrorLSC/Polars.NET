@@ -529,6 +529,8 @@ internal sealed class GroupedRows : IStageEntry
 
         public ColumnBlock Block(int column, int start, int length, BlockScratch scratch) => _table.Block(_columns[column], start, length, scratch);
 
+        public long Items(int column, int start, int length) => _table.Items(_columns[column], start, length);
+
         public void Dispose()
         {
             if (Interlocked.Exchange(ref _disposed, 1) != 0) return;

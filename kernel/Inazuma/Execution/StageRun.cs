@@ -45,7 +45,7 @@ internal sealed class StageRun : IDisposable
     private double _pieceBytes; // the bytes of a morsel's pieces for each of its rows, as the last one done had them
 
     private readonly List<Morsel> _group = []; // morsels of few rows read and not yet given to a thread: one item of work together
-    private int _groupRows;
+    private int _groupRows; // as they weigh (Morsel.Weight)
 
     // The most morsels of an item: each is a batch held with all its objects until the item is done, and what the threads hold
     // at once the collector walks through.
@@ -81,7 +81,8 @@ internal sealed class StageRun : IDisposable
         (_stage, _options, _gathered, _input) = (stage, options, gathered, new(stage, gathered, options, _passes || _passesKept ? result.Schema : null, _passesKept ? options.PassRows : Math.Min(options.PassRows, options.BatchRows / 2)));
         // A limit counts rows in order, and a few rows, and what joins make of them, are not worth a thread.
         bool alone = options.Workers == 1 || stage.Sink is { OneThread: true } || stage.Pipelines.Any(static p => p.Limits.Length > 0)
-            || stage.Pipelines.All(static p => p.Source is null && p.Entry is null) && stage.Pipelines.Index().Where(static p => p.Item.Reads >= 0).Sum(p => gathered[p.Item.Reads]!.Count * _input.FanOut(p.Index)) <= options.BlockRows;
+            || stage.Pipelines.All(static p => p.Source is null && p.Entry is null) && stage.Pipelines.Index().Where(static p => p.Item.Reads >= 0).Sum(p => gathered[p.Item.Reads]!.Count * _input.FanOut(p.Index)) <= options.BlockRows
+                && stage.Pipelines.Index().Where(static p => p.Item.Reads >= 0).Sum(p => _input.ItemsRead(p.Index)) <= (long)options.BlockRows * options.MorselItems / options.MorselRows;
         if (alone || stage.Sink is { Merges: false }) _gathering = stage.Sink?.Start();
         _ordered = stage.Sink is null ? result : _gathering as IOrderedSink;
         if (alone) (_gathering as IPartialGathering)?.Begin(0);
@@ -201,13 +202,13 @@ internal sealed class StageRun : IDisposable
                 // thread is given at a time: giving each to a thread would cost more than its rows do. The first of all is given at
                 // once, and so is one that took long to read (GroupRead): the rows of a source that is slow to give are not held back
                 // for those to come.
-                if (_group.Count > 0 && (_groupRows + morsel.Length > _input.Most || morsel.Pipeline != _group[0].Pipeline)) Fork();
+                if (_group.Count > 0 && (_groupRows + morsel.Weight > _input.Most || morsel.Pipeline != _group[0].Pipeline)) Fork();
                 _group.Add(morsel);
-                _groupRows += morsel.Length;
+                _groupRows += morsel.Weight;
                 // (What a stage before gathered, or an entry makes as it is asked, comes cut as it is to be worked on; and a morsel
                 // of an eighth of the rows a thread is given or more is worth a thread of its own at once: a file's row groups are
                 // such, and each takes the reader long enough that one held back for the next would lie idle.)
-                if (_groupRows >= _input.Most || _group.Count >= GroupMost || _morsels == 0 || morsel.Length >= _input.Most / GroupFrom
+                if (_groupRows >= _input.Most || _group.Count >= GroupMost || _morsels == 0 || morsel.Weight >= _input.Most / GroupFrom
                     || _stage.Pipelines[morsel.Pipeline].Source is null || slow) Fork();
             }
             else
@@ -276,7 +277,7 @@ internal sealed class StageRun : IDisposable
     {
         if (_group.Count == 0) return;
         Morsel[] morsels = [.. _group];
-        long first = _morsels, rows = _groupRows;
+        long first = _morsels, rows = morsels.Sum(static m => (long)m.Length);
         _morsels += morsels.Length;
         if (_options.Work is { } watch)
         {
@@ -386,7 +387,7 @@ internal sealed class StageRun : IDisposable
     }
 
     // Before a sink of the source's rows, some left out: remembers the blocks kept whole (the sink's columns as a block of the source has them).
-    private KeptMorsel Kept(ISelectingBlockSink sink) => new(sink, _input.PassedAt!, _options.BlockRows, _options.PassRows);
+    private KeptMorsel Kept(ISelectingBlockSink sink) => new(sink, _input.PassedAt!, _options);
 
     private Workers Lane()
     {

@@ -101,6 +101,8 @@ internal sealed class KeptRows : IRowBlocks
 
     public ColumnBlock Block(int column, int start, int length, BlockScratch scratch) => _blocks.Block(_at[column], start, length, scratch);
 
+    public long Items(int column, int start, int length) => _blocks.Items(_at[column], start, length);
+
     public void Dispose()
     {
         _blocks.Dispose();
@@ -137,6 +139,8 @@ internal sealed class TakenRows : IRowBlocks
     public int Rows { get; }
 
     public ColumnBlock Block(int column, int start, int length, BlockScratch scratch) => _blocks.Block(_at[column], start, length, scratch);
+
+    public long Items(int column, int start, int length) => _blocks.Items(_at[column], start, length);
 
     public void Dispose()
     {
@@ -334,10 +338,10 @@ internal sealed class PieceGatherer : ISelectingBlockSink, IDisposable
 /// </summary>
 /// <param name="sink">Takes the rows that are copied; not its own.</param>
 /// <param name="columns">Where the sink's columns lie among those a block of the source is read by (<see cref="Pipeline.GivenAt"/>).</param>
-/// <param name="blockRows">The rows of a block (<see cref="EngineOptions.BlockRows"/>).</param>
-/// <param name="passRows">The rows a morsel has at least to be handed on as it is (<see cref="EngineOptions.PassRows"/>).</param>
-internal sealed class KeptMorsel(ISelectingBlockSink sink, int[] columns, int blockRows, int passRows) : ISelectingBlockSink, IDisposable
+/// <param name="options">The rows of a block (<see cref="EngineOptions.BlockRows"/>), and those a morsel has at least to be handed on as it is (<see cref="EngineOptions.PassRows"/>), or items in its lists.</param>
+internal sealed class KeptMorsel(ISelectingBlockSink sink, int[] columns, EngineOptions options) : ISelectingBlockSink, IDisposable
 {
+    private readonly int _blockRows = options.BlockRows;
     private readonly BlockScratch _scratch = new();
     private SharedRows? _rows; // the batch at hand, while every row of the morsel so far was kept and it can be handed on
     private int _start, _end; // the morsel
@@ -352,11 +356,18 @@ internal sealed class KeptMorsel(ISelectingBlockSink sink, int[] columns, int bl
     public void Begin(in Morsel morsel)
     {
         // Few rows are worth no piece of their own: they go on as they come.
-        _rows = morsel.Rows.Passed is null || morsel.Length < passRows ? null : morsel.Rows;
+        _rows = morsel.Rows.Passed is null || morsel.Length < options.PassRows && Items(morsel) < options.PassItems ? null : morsel.Rows;
         (_start, _end) = (morsel.Start, morsel.Start + morsel.Length);
         _to = _start;
-        int blocks = (morsel.Length + blockRows - 1) / blockRows;
+        int blocks = (morsel.Length + _blockRows - 1) / _blockRows;
         if (_rows is not null && _shared.Length * 64 < blocks) _shared = new ulong[(blocks + 63) / 64];
+    }
+
+    private long Items(in Morsel morsel)
+    {
+        long items = 0;
+        foreach (int column in columns) items += morsel.Rows.Blocks.Items(column, morsel.Start, morsel.Length);
+        return items;
     }
 
     /// <summary>The rows appended next are those kept of <paramref name="length"/> rows of the batch, from <paramref name="start"/> on.</summary>
@@ -388,7 +399,7 @@ internal sealed class KeptMorsel(ISelectingBlockSink sink, int[] columns, int bl
             Copy();
             return false;
         }
-        int block = (_block - _start) / blockRows;
+        int block = (_block - _start) / _blockRows;
         if (share) _shared[block >> 6] |= 1UL << (block & 63);
         else _shared[block >> 6] &= ~(1UL << (block & 63));
         _to = _block + _length;
@@ -400,9 +411,9 @@ internal sealed class KeptMorsel(ISelectingBlockSink sink, int[] columns, int bl
     {
         IRowBlocks rows = _rows!.Blocks;
         _rows = null;
-        for (int at = _start, block = 0; at < _to; at += blockRows, block++)
+        for (int at = _start, block = 0; at < _to; at += _blockRows, block++)
         {
-            int length = Math.Min(blockRows, _to - at);
+            int length = Math.Min(_blockRows, _to - at);
             _scratch.Reset();
             Span<ColumnBlock> blocks = _scratch.Rent<ColumnBlock>(columns.Length);
             rows.Blocks(columns, at, length, _scratch, blocks);

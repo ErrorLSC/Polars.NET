@@ -344,6 +344,13 @@ internal sealed class GroupingLevels(GroupingSetsSink sink, AggregateTable[][] t
             return _values[level][column - _sink.Aggregates] with { Length = length };
         }
 
+        public long Items(int column, int start, int length)
+        {
+            int piece = KeptPieces.PieceOf(_starts, start), keys = _sink.Keys;
+            var (table, level) = _pieces[piece];
+            return column >= keys && column < keys + _sink.Aggregates ? table.Items(_sink.Levels[level].Keys.Length + column - keys, start - _starts[piece], length) : 0;
+        }
+
         public void Dispose()
         {
             foreach (AggregateTable table in _tables) table.Dispose();

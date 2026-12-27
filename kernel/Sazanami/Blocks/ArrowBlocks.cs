@@ -217,6 +217,16 @@ internal sealed unsafe class ArrowBlocks : IRowBlocks
         return blocks;
     }
 
+    public long Items(int column, int start, int length)
+    {
+        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual((uint)column, (uint)_count, nameof(column));
+        Column lists = _columns[column];
+        if (lists.Storage != StorageType.List || lists.Values == null) return 0;
+        if ((uint)start > (uint)lists.Length || (uint)length > (uint)(lists.Length - start)) throw new ArgumentOutOfRangeException(nameof(length), "Rows outside the batch.");
+        long first = lists.Offset + start;
+        return lists.Wide ? ((long*)lists.Values)[first + length] - ((long*)lists.Values)[first] : ((int*)lists.Values)[first + length] - ((int*)lists.Values)[first];
+    }
+
     private static ColumnBlock Cut(in Column column, int start, int length, BlockScratch scratch, bool views)
     {
         if ((uint)start > (uint)column.Length || (uint)length > (uint)(column.Length - start)) throw new ArgumentOutOfRangeException(nameof(length), "Rows outside the batch.");

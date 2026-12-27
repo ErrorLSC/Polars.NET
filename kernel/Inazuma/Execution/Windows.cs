@@ -550,6 +550,9 @@ internal sealed class WindowRows : IRowBlocks
     public ColumnBlock Block(int column, int start, int length, BlockScratch scratch) =>
         column < _at.Length ? _kept.Block(_at[column], start, length, scratch) : _computed[column - _at.Length]!.Block(start, length, scratch);
 
+    // (What a window gives a row of the lists of its partition is not known without making it.)
+    public long Items(int column, int start, int length) => column < _at.Length ? _kept.Items(_at[column], start, length) : 0;
+
     public void Dispose()
     {
         foreach (WindowColumn? column in _computed) column?.Dispose();

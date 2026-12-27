@@ -149,7 +149,8 @@ internal interface IStageEntry : IDisposable
 /// <param name="Length">Its rows.</param>
 /// <param name="Pipeline">The pipeline they enter at.</param>
 /// <param name="Number">The number of its first row among all that enter there.</param>
-internal readonly record struct Morsel(SharedRows Rows, int Start, int Length, int Pipeline, long Number);
+/// <param name="Weight">Its rows, or as many as its items are worth, where the steps look into lists of more (<see cref="EngineOptions.MorselItems"/>).</param>
+internal readonly record struct Morsel(SharedRows Rows, int Start, int Length, int Pipeline, long Number, int Weight);
 
 /// <summary>
 /// The rows a stage reads, cut into runs: for each pipeline where rows enter, in turn, the batches of its source, what a
@@ -165,6 +166,7 @@ internal sealed class StageInput(Stage stage, SharedRows?[] gathered, EngineOpti
     private readonly BatchReaders _readers = new();
     private SourceColumn[] _given = []; // the columns asked of the source at hand
     private IStageEntry? _entry; // where the rows read are an entry's: a merged join's, a grouping's
+    private int[] _lists = []; // the columns of the rows at hand whose lists the steps look into
     private int _at = -1; // the pipeline whose rows are read
     private IBatchStream? _source;
     private SharedRows? _rows;
@@ -221,11 +223,59 @@ internal sealed class StageInput(Stage stage, SharedRows?[] gathered, EngineOpti
         }
         most = Math.Max(1, most / Math.Max(1, _fanOut / spread));
         Most = most;
-        Morsel morsel = new(_rows, _next, Math.Min(most, Math.Min(_rows.Count, _rows.Blocks.EndOfPiece(_next)) - _next), _at, _number);
+        int length = Math.Min(most, Math.Min(_rows.Count, _rows.Blocks.EndOfPiece(_next)) - _next);
+        long items = Items(_rows.Blocks, _lists, _next, length);
+        if (items > options.MorselItems)
+        {
+            // The most rows whose lists hold no more, in whole words of a mask where they are so many; one row at least, whatever it holds.
+            int fits = 1;
+            for (int past = length; past - fits > 1;)
+            {
+                int middle = (fits + past) >>> 1;
+                if (Items(_rows.Blocks, _lists, _next, middle) <= options.MorselItems) fits = middle;
+                else past = middle;
+            }
+            length = fits >= 64 ? fits & ~63 : fits;
+            items = Items(_rows.Blocks, _lists, _next, length);
+        }
+        Morsel morsel = new(_rows, _next, length, _at, _number, (int)Math.Clamp(items * options.MorselRows / options.MorselItems, length, Math.Max(length, options.MorselRows)));
         _next += morsel.Length;
         _number += morsel.Length;
         _rows.Hold();
         return morsel;
+    }
+
+    private static long Items(IRowBlocks rows, int[] lists, int start, int length)
+    {
+        long items = 0;
+        foreach (int column in lists) items += rows.Items(column, start, length);
+        return items;
+    }
+
+    /// <summary>The items in all the rows a stage before gathered for the pipeline <paramref name="entry"/>, of the lists its steps look into.</summary>
+    public long ItemsRead(int entry)
+    {
+        SharedRows rows = gathered[stage.Pipelines[entry].Reads]!;
+        int[] lists = Lists(entry);
+        long items = 0;
+        for (int start = 0, end; lists.Length > 0 && start < rows.Count; start = end)
+        {
+            end = Math.Min(rows.Count, rows.Blocks.EndOfPiece(start));
+            items += Items(rows.Blocks, lists, start, end - start);
+        }
+        return items;
+    }
+
+    // The columns of the rows that enter at a pipeline, by their places there, that are lists or maps whose items a step reads: one of its own, or
+    // (of those it hands on) any of the pipelines after it.
+    private int[] Lists(int entry)
+    {
+        Pipeline pipeline = stage.Pipelines[entry];
+        HashSet<int> read = [.. pipeline.Steps.Where(static s => s.ReadsItems).SelectMany(static s => s.Reads)];
+        if (pipeline.Explode is { } explode) read.Add(explode.Lists);
+        if (stage.Route(entry).Skip(1).Select(p => stage.Pipelines[p]).Any(static p => p.Explode is not null || p.Steps.Any(static s => s.TakesSelection && s.ReadsItems))) read.UnionWith(pipeline.Output);
+        return [.. pipeline.Given.Select((column, given) => (Column: column, At: pipeline.Reads >= 0 ? column.Ordinal : given))
+            .Where(c => read.Contains(c.Column.Register) && StorageTypes.Carried(c.Column.Type) == StorageType.List).Select(static c => c.At)];
     }
 
     // The next pipeline where rows enter that are needed; -1: there is none.
@@ -243,6 +293,7 @@ internal sealed class StageInput(Stage stage, SharedRows?[] gathered, EngineOpti
         _at = next;
         Pipeline pipeline = stage.Pipelines[_at];
         _number = 0;
+        _lists = Lists(next);
         _fanOut = (int)Math.Min(int.MaxValue, FanOut(_at));
         if (pipeline.Reads >= 0)
         {

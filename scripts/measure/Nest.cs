@@ -652,16 +652,20 @@ static unsafe class Nest
             ("count", Fn(ScalarFunction.ListSum, Fn(ScalarFunction.ListEval, ScalarExpr.NewColumn("l"), ScalarExpr.NewCast(over, LogicalTypes.Int32, false)))),
             ("any", ScalarExpr.NewCast(ScalarExpr.NewFunction(ScalarFunction.ListAny, Microsoft.FSharp.Collections.ListModule.OfArray([ScalarExpr.NewColumn("l"), over]), LogicalTypes.Boolean), LogicalTypes.Int32, false)),
             ("where", Fn(ScalarFunction.ListSum, Fn(ScalarFunction.ListFilter, ScalarExpr.NewColumn("l"), over))),
+            ("len", ScalarExpr.NewCast(Fn(ScalarFunction.ListLen, ScalarExpr.NewColumn("l")), LogicalTypes.Int64, false)),
+            // The lists made are the result.
+            ("rows", Fn(ScalarFunction.ListFilter, ScalarExpr.NewColumn("l"), over)),
         ];
         foreach (var (name, value) in asked)
         {
             LogicalPlan plan = LogicalPlan.NewProject(LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), source.Schema), Microsoft.FSharp.Collections.ListModule.OfArray([Tuple.Create("s",
-                ScalarExpr.NewAggregation(AggKind.Sum, Microsoft.FSharp.Core.FSharpOption<ScalarExpr>.Some(value), false))]));
+                name == "rows" ? value : ScalarExpr.NewAggregation(AggKind.Sum, Microsoft.FSharp.Core.FSharpOption<ScalarExpr>.Some(value), false))]));
             foreach (string o in (Environment.GetEnvironmentVariable("T") ?? "1,16").Split(','))
             {
                 foreach (int block in (Environment.GetEnvironmentVariable("BLOCKS") ?? "2048,256,64").Split(',').Select(int.Parse))
+                foreach (int most in (Environment.GetEnvironmentVariable("MITEMS") ?? "1048576").Split(',').Select(int.Parse))
                 {
-                    var query = Kaminari.Inazuma.CompiledQuery.Create(plan, [SourceBinding.NewTable(source)], new(Threads: int.Parse(o), BlockRows: block));
+                    var query = Kaminari.Inazuma.CompiledQuery.Create(plan, [SourceBinding.NewTable(source)], new(Threads: int.Parse(o), BlockRows: block, MorselItems: most));
                     List<double> times = [];
                     for (var w = Stopwatch.StartNew(); w.Elapsed.TotalSeconds < 2 || times.Count < 6;)
                     {
@@ -670,7 +674,7 @@ static unsafe class Nest
                         times.Add(Stopwatch.GetElapsedTime(t).TotalMilliseconds);
                     }
                     double median = times.Order().ElementAt(times.Count / 2);
-                    Console.WriteLine($"items {name,-6} {from}, {rows} rows  T{o,-3} blocks of {block,5} rows  {median,8:F2} ms  {median * 1e6 / items,6:F3} ns/item");
+                    Console.WriteLine($"items {name,-6} {from}, {rows} rows  T{o,-3} blocks of {block,5} rows, morsels of {most,10} items  {median,8:F2} ms  {median * 1e6 / items,6:F3} ns/item");
                 }
             }
         }

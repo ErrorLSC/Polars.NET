@@ -186,6 +186,8 @@ internal sealed unsafe class JoinRows : IRowBlocks
 
     public ColumnBlock Block(int column, int start, int length, BlockScratch scratch) => _rows.Block(_at[column], start, length, scratch);
 
+    public long Items(int column, int start, int length) => _rows.Items(_at[column], start, length);
+
     /// <summary>Lets go of the table: no more rows are looked for in it. The rows stay.</summary>
     public void CloseTable()
     {

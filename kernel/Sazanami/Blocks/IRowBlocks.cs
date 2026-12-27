@@ -9,6 +9,9 @@ internal interface IRowBlocks : IDisposable
     /// <summary>The first row behind <paramref name="start"/> that no block has together with it, where rows lie in several pieces; else any number behind them all.</summary>
     int EndOfPiece(int start) => int.MaxValue;
 
+    /// <summary>The items the lists (the entries the maps) of <paramref name="length"/> rows of column <paramref name="column"/> from <paramref name="start"/> on hold, of one piece (<see cref="EndOfPiece"/>): told by where they begin and end. 0 for other columns, and where it is not known so.</summary>
+    long Items(int column, int start, int length) => 0;
+
     /// <summary><paramref name="length"/> rows of column <paramref name="column"/> from <paramref name="start"/> on, all of one piece (<see cref="EndOfPiece"/>), valid until the scratch is reset.</summary>
     ColumnBlock Block(int column, int start, int length, BlockScratch scratch);
 

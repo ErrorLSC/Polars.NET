@@ -27,7 +27,7 @@ internal sealed class ResultStream(Stage[] stages, Schema schema, EngineOptions 
     /// </summary>
     public static ByteBudget? Ahead(ByteBudget? entry) => entry is null ? null : new(Math.Max(1, entry.Max / AheadShare));
 
-    private readonly ResultRows _result = new(schema, options.BatchRows, options.PassRows, feeds, options.ItemBytes);
+    private readonly ResultRows _result = new(schema, options, feeds);
     private int _stage;
     private StageRun? _run; // of the stage at hand
     private readonly SharedRows?[] _gathered = new SharedRows?[stages.Length]; // by the stages before, those still to be read
@@ -119,14 +119,15 @@ internal sealed class ResultStream(Stage[] stages, Schema schema, EngineOptions 
     {
         private readonly Schema _schema;
         private readonly int _batchRows, _passRows;
+        private readonly int _passItems;
         private readonly bool _feeds;
         private readonly BlockAppender _rows;
         private readonly Queue<RecordBatch> _whole = []; // before those in _rows
 
-        public ResultRows(Schema schema, int batchRows, int passRows, bool feeds, long itemBytes)
+        public ResultRows(Schema schema, EngineOptions options, bool feeds)
         {
-            (_schema, _batchRows, _passRows, _feeds) = (schema, batchRows, passRows, feeds);
-            _rows = new(schema, _whole.Enqueue, itemBytes);
+            (_schema, _batchRows, _passRows, _passItems, _feeds) = (schema, options.BatchRows, options.PassRows, options.PassItems, feeds);
+            _rows = new(schema, _whole.Enqueue, options.ItemBytes);
         }
 
         public Schema Schema => _schema;
@@ -152,7 +153,8 @@ internal sealed class ResultStream(Stage[] stages, Schema schema, EngineOptions 
 
         private void Append(RecordBatch piece, int whole)
         {
-            using (RecordBatch? copied = piece.Length >= whole && piece.Length > 0 ? null : piece)
+            // (Few rows whose lists hold many items are no less to copy.)
+            using (RecordBatch? copied = piece.Length > 0 && (piece.Length >= whole || Items(piece) >= _passItems) ? null : piece)
             {
                 if (copied is not null) _rows.Append(copied);
                 else
@@ -171,6 +173,21 @@ internal sealed class ResultStream(Stage[] stages, Schema schema, EngineOptions 
                 }
             }
             Cut();
+        }
+
+        private static long Items(RecordBatch piece)
+        {
+            long items = 0;
+            for (int c = 0; c < piece.ColumnCount; c++)
+            {
+                items += piece.Column(c) switch
+                {
+                    ListArray lists => lists.ValueOffsets[lists.Length] - lists.ValueOffsets[0],
+                    LargeListArray lists => lists.ValueOffsets[lists.Length] - lists.ValueOffsets[0],
+                    _ => 0,
+                };
+            }
+            return items;
         }
 
         private void Cut()

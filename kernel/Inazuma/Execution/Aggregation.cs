@@ -563,6 +563,9 @@ internal sealed unsafe partial class AggregateTable : IPartialGathering, IRowBlo
 
     int IRowBlocks.Rows => _count;
 
+    public long Items(int column, int start, int length) =>
+        column - _sink.Keys.Length is >= 0 and var number && _sink.Aggregates[number].Lists ? ((Listed)_quantiles[_states[number]].Values).Items(start, length) : 0;
+
     public ColumnBlock Block(int column, int start, int length, BlockScratch scratch)
     {
         if (column < _sink.Keys.Length) return _groups!.Keys(column, start, length, _sink.Keys[column].Storage, scratch);
