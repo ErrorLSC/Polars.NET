@@ -47,6 +47,24 @@ internal readonly struct CivilDay
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static bool IsLeap(uint year) => (year & (year % 25 == 0 ? 15u : 3u)) == 0;
 
+    /// <summary>The day (from 1970-01-01) of a year from 1 to 9999, a month and a day of it; false where there is no such day.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static bool TryOf(int year, int month, int day, out int days)
+    {
+        uint y = (uint)year, m = (uint)month;
+        // 31 days in January, March, May, July, and from August on in the even months.
+        uint most = m == 2 ? (IsLeap(y) ? 29u : 28u) : 30 | (m ^ m >> 3) & 1;
+        bool isNext = m <= 2;
+        if (isNext)
+        {
+            y--;
+            m += 12;
+        }
+        uint century = y / 100;
+        days = (int)(y * 1461 / 4 - century + century / 4 + (979 * m - 2919) / 32 + (uint)day - 1 - ToEpoch);
+        return (uint)year - 1 < 9999 && (uint)month - 1 < 12 && (uint)day - 1 < most;
+    }
+
     /// <summary>
     /// The day (from 1970-01-01) so many months later (earlier, below 0), the same day of its month or the month's last; false where this
     /// arithmetic does not reach: before the year 1, or from the year 2 000 000 on.

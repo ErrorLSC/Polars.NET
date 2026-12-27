@@ -225,7 +225,7 @@ internal sealed partial class ExpressionBinder
             case ScalarExpr.Function { func.IsStrExtract: true, args: [var text, ScalarExpr.Literal { value: LiteralValue.String { Item: var pattern } }, ScalarExpr.Literal { value: LiteralValue.Int32 { Item: var group } }] }:
                 return Matched(text, pattern, PatternUse.First, StringViewType.Default, _ => group);
             case ScalarExpr.Function { func.IsStructFieldByName: true, args: [ScalarExpr.Function { func.IsStrExtractGroups: true, args: [var text, ScalarExpr.Literal { value: LiteralValue.String { Item: var pattern } }] }, ScalarExpr.Literal { value: LiteralValue.String { Item: var name } }] }:
-                return Matched(text, pattern, PatternUse.First, StringViewType.Default, p => p.Places.GroupNumberFromName(name));
+                return Matched(text, pattern, PatternUse.First, StringViewType.Default, p => p.GroupOf(name));
             case ScalarExpr.Function { func.IsStrExtractAll: true, args: [var text, ScalarExpr.Literal { value: LiteralValue.String { Item: var pattern } }] }:
                 return Matched(text, pattern, PatternUse.All, s_texts);
             case ScalarExpr.Function { func.IsStrExtractAll: true, args: [var text, ScalarExpr.Literal { value: LiteralValue.String { Item: var pattern } }, ScalarExpr.Literal { value: LiteralValue.Int32 { Item: var group } }] }:

@@ -12,8 +12,20 @@ public sealed unsafe class PatternBlocksTests
 
     private static readonly string[] s_quantifiers = ["", "", "", "", "*", "+", "?", "{2}", "{1,2}", "*?"];
 
+    // One class of characters, repeated or not, as LINQ and as SQL write it: read over bytes.
+    private static string Class(Random random)
+    {
+        string items = ((string[])["ab", "a-c", @"\u0061-\u007A", "1 ", @"\.x", "a1.", @"\n", "^a", "A-Za-z0-9", "x-"])[random.Next(10)];
+        string one = random.Next(3) == 0 ? $@"(?:[^{items.TrimStart('^')}\uD800-\uDFFF]|[\uD800-\uDBFF][\uDC00-\uDFFF])" : $"[{items}]";
+        string repeated = one + ((string[])["", "+", "{2}", "{2,}", "{1,3}", "{3}", "+"])[random.Next(7)];
+        if (random.Next(4) == 0) repeated = $"({repeated})";
+        if (random.Next(6) == 0) repeated = $"(?:{repeated})";
+        return (random.Next(5) == 0 ? random.Next(2) == 0 ? "^" : @"\A" : "") + repeated + (random.Next(5) == 0 ? @"\z" : "");
+    }
+
     private static string Pattern(Random random)
     {
+        if (random.Next(3) == 0) return Class(random);
         string pattern = string.Concat(Enumerable.Range(0, random.Next(1, 5)).Select(_ => s_atoms[random.Next(s_atoms.Length)] is var atom && atom.StartsWith("(?<!") || atom == @"\b" || atom.StartsWith("(?=") || atom.EndsWith('?') ? atom
             : (atom.Length > 1 && atom[0] is not ('(' or '[' or '\\') ? $"(?:{atom})" : atom) + s_quantifiers[random.Next(s_quantifiers.Length)]));
         if (random.Next(8) == 0) pattern += "|" + s_atoms[random.Next(4)];
@@ -27,11 +39,13 @@ public sealed unsafe class PatternBlocksTests
     public void WhatAPatternReads_IsWhatDotNetReads()
     {
         Random random = new(11);
-        for (int round = 0; round < 1500; round++)
+        int runs = 0;
+        for (int round = 0; round < 3000; round++)
         {
             string pattern = Pattern(random);
             Regex plain = new(pattern, RegexOptions.CultureInvariant);
             TextPattern compiled = new(pattern, mayBacktrack: true);
+            runs += compiled.Runs is null ? 0 : 1;
             string?[] rows = [.. Enumerable.Range(0, 20).Select(_ => Text(random))];
             // A needed text is in every text that has a match.
             string needed = TextPattern.NeededBy(pattern);
@@ -67,6 +81,8 @@ public sealed unsafe class PatternBlocksTests
             }
         }
 
+        Assert.True(runs > 600, $"{runs} patterns read over bytes");
+
         static bool IsWhole(string text) => !text.EnumerateRunes().Contains(System.Text.Rune.ReplacementChar);
 
         static string?[] Bits(ColumnBlock block) => [.. Enumerable.Range(0, block.Length).Select(r => block.Valid != null && (block.Valid[r >> 6] >> (r & 63) & 1) == 0 ? null : (block.Bits[r >> 6] >> (r & 63) & 1) != 0 ? "true" : "false")];
@@ -85,8 +101,9 @@ public sealed unsafe class PatternBlocksTests
     {
         TextPattern pattern = new("(a+)+$", mayBacktrack: false, TimeSpan.FromMilliseconds(50));
         string text = new string('a', 60) + "!";
-        Assert.False(pattern.IsMatch(text));
-        Assert.Throws<RegexMatchTimeoutException>(() => pattern.Places.Count(text));
+        using TextPattern.Reader reader = new(pattern);
+        Assert.False(reader.IsMatch(text));
+        Assert.Throws<RegexMatchTimeoutException>(() => reader.Places.Count(text));
         Assert.StartsWith("The pattern '(a+)+$' was not done with one text in 0.05 seconds", pattern.TooSlow().Message);
     }
 

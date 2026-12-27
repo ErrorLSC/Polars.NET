@@ -145,8 +145,10 @@ internal sealed class TimeReader
         }
         else
         {
-            if (day > TemporalPatterns.DaysInMonth(year, month)) return false;
-            days = IsoTemporal.DaysFromCivil(year, month, day);
+            if (CivilDay.TryOf(year, month, day, out int date)) days = date;
+            // (The year 0, which that does not know.)
+            else if (year > 0 || day > TemporalPatterns.DaysInMonth(year, month)) return false;
+            else days = IsoTemporal.DaysFromCivil(year, month, day);
         }
         micros = (days * 86_400 + hour * 3600 + minute * 60 + second) * 1_000_000 + fraction;
         return true;

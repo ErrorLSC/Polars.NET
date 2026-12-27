@@ -422,10 +422,15 @@ module internal SqlPatterns =
         (if options.IgnoresCase then "(?i)" else "") + RegularExpressions.Regex.Escape text
 
     /// Whether a pattern has a match in the empty text.
-    let matchesNothing (p: SqlPattern) : bool = Kaminari.Sazanami.Text.TextPattern(p.Net, false).IsMatch("".AsSpan())
+    let matchesNothing (p: SqlPattern) : bool = 
+        use reader = new Kaminari.Sazanami.Text.TextPattern.Reader(Kaminari.Sazanami.Text.TextPattern(p.Net, false))
+        reader.IsMatch("".AsSpan())
 
     /// The whole text, not a part of it.
-    let whole (p: SqlPattern) : SqlPattern = { p with Net = @"\A(?:" + p.Net + @")\z" }
+    let whole (p: SqlPattern) : SqlPattern =
+        // (An option before the whole stays there.)
+        let options, net = if p.Net.StartsWith("(?i)", StringComparison.Ordinal) then "(?i)", p.Net.Substring 4 else "", p.Net
+        { p with Net = options + @"\A(?:" + net + @")\z" }
 
     /// The text put in place of a match, `\1` the first group and `\0` the match, in .NET's writing; or what is wrong with it.
     let replacement (groups: int) (text: string) : Result<string, string> =

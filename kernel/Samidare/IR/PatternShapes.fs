@@ -97,8 +97,14 @@ module internal PatternShapes =
     let private str (s: string) = lit (LiteralValue.String s)
 
     /// Whether a text has a match, as tests for plain texts; None where the pattern is no such search.
+    /// (With `(?i)` before the whole the text and the texts in lower case: .NET holds two characters for one there where `ToLowerInvariant` makes one of them.)
     let test (text: ScalarExpr) (pattern: string) : ScalarExpr option =
-        match read pattern with
+        let ignoresCase = pattern.StartsWith("(?i)", StringComparison.Ordinal)
+        let text = if ignoresCase then ScalarExpr.Function(ScalarFunction.ToLower, [ text ], LogicalTypes.String) else text
+        let shape =
+            if ignoresCase then read (pattern.Substring 4) |> Option.map (fun shape -> { shape with Texts = shape.Texts |> List.map _.ToLowerInvariant() |> List.distinct })
+            else read pattern
+        match shape with
         | None -> None
         | Some shape ->
             let texts = if shape.End = End.LastLine then shape.Texts @ (shape.Texts |> List.map (fun t -> t + "\n")) else shape.Texts

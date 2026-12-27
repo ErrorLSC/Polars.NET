@@ -21,6 +21,34 @@ public sealed unsafe class FunctionBlocksTests
             Assert.Equal(Reference(day).Year, TemporalBlocks.Year(day));
     }
 
+    /// <summary>Every day there is of the years 1 to 9999 is the calendar's, and no other is one; characters are counted alike at every length and place.</summary>
+    [Fact]
+    public void DaysOfParts_AndCharacters()
+    {
+        for (int year = -1; year <= 10_001; year++)
+        {
+            for (int month = -1; month <= 14; month++)
+            {
+                int most = year is >= 1 and <= 9999 && month is >= 1 and <= 12 ? DateTime.DaysInMonth(year, month) : 0;
+                foreach (int day in (int[])[0, 1, 15, 28, 29, 30, 31, 32, -5])
+                {
+                    bool exists = day >= 1 && day <= most;
+                    if (CivilDay.TryOf(year, month, day, out int days) != exists || exists && days != new DateOnly(year, month, day).DayNumber - DateOnly.FromDateTime(DateTime.UnixEpoch).DayNumber) Assert.Fail($"{year}-{month}-{day}: {days}");
+                }
+            }
+        }
+        Assert.False(CivilDay.TryOf(int.MinValue, int.MaxValue, int.MinValue, out _));
+        Random random = new(5);
+        for (int length = 0; length < 70; length++)
+        {
+            for (int round = 0; round < 50; round++)
+            {
+                string text = string.Concat(Enumerable.Range(0, length).Select(_ => ((string[])["a", "é", "日", "👨", "z"])[random.Next(round % 5 + 1)]));
+                Assert.Equal(text.EnumerateRunes().Count(), Utf8Text.CodePoints(Encoding.UTF8.GetBytes(text)));
+            }
+        }
+    }
+
     // Howard Hinnant's civil_from_days, for any day.
     private static (long Year, int Month, int Day) Reference(long days)
     {

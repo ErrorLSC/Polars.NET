@@ -238,7 +238,7 @@ the row null. The empty text is found in every text, at its start, and replacing
 character and its number in Unicode; SQL's `chr` fails for a number that is no character's, and SQL's `substr` for a length below 0.
 
 **Regular expressions** are .NET's, culture-invariant where case is ignored, and what is taken of a text is of its characters. A search for plain
-texts (`abc`, `^abc`, `(a|b)$`, `.*abc.*`) is written as one (`PatternShapes`): .NET's `$` stands before a last line feed too. A match
+texts (`abc`, `^abc`, `(a|b)$`, `.*abc.*`) is written as one (`PatternShapes`), over the text in lower case where case is ignored: .NET's `$` stands before a last line feed too. A match
 of .NET's may part the two units of a character beyond U+FFFF, which no text here can: it is taken from the character's start. `StrExtract` is null without a match and
 for a group that took no part, `StrExtractAll` with a group has a null there. The Inazuma engine gives a pattern ten seconds for the matches of one text and
 fails the query then; whether there is a match takes a time linear in the text, but for a pattern with lookaround or a backreference.

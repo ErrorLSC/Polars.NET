@@ -9,7 +9,7 @@ namespace Kaminari.Sazanami.Text;
 /// <summary>
 /// A regular expression of .NET's syntax over UTF-8 text, known only when a query is compiled: the one place where a <see cref="Regex"/> is made at run time.
 /// Whether a text matches takes a time linear in it (<see cref="RegexOptions.NonBacktracking"/>) where the pattern has no lookaround, backreference or the like.
-/// Safe for any number of threads; each has a <see cref="Reader"/> of its own.
+/// Safe for any number of threads; each reads by a <see cref="Reader"/> of its own.
 /// </summary>
 /// <remarks>
 /// Where the matches are is asked of the engine that goes back: that of <see cref="RegexOptions.NonBacktracking"/> skips some (.NET 8 to 11: of
@@ -26,8 +26,8 @@ internal sealed class TextPattern
 
     private readonly byte[] _needed;
     private readonly string _pattern;
-    private readonly Regex _test;
     private readonly Regex _places;
+    private readonly bool _isLinear, _isGrouped;
 
     /// <param name="pattern">The pattern, its options written inline.</param>
     /// <param name="mayBacktrack">Whether one that cannot be tested in linear time is tested by trying.</param>
@@ -41,34 +41,31 @@ internal sealed class TextPattern
         _places = new(pattern, Options, _patience);
         try
         {
-            _test = new(pattern, Options | RegexOptions.NonBacktracking);
+            _ = Test();
+            _isLinear = true;
         }
         catch (NotSupportedException) when (mayBacktrack)
         {
-            _test = _places;
         }
         Groups = _places.GetGroupNumbers().Length - 1;
         _needed = Encoding.UTF8.GetBytes(NeededBy(pattern));
+        Runs = CharacterRuns.Of(pattern, out bool grouped);
+        _isGrouped = grouped;
     }
 
-    /// <summary>Whether a text has a match.</summary>
-    public bool IsMatch(ReadOnlySpan<char> text)
-    {
-        try
-        {
-            return _test.IsMatch(text);
-        }
-        catch (RegexMatchTimeoutException)
-        {
-            throw TooSlow();
-        }
-    }
+    private Regex Test() => new(_pattern, Options | RegexOptions.NonBacktracking);
 
-    /// <summary>What finds the matches in a text, one after another.</summary>
-    public Regex Places => _places;
+    /// <summary>The number of the group of a name; below 0: there is none.</summary>
+    public int GroupOf(string name) => _places.GroupNumberFromName(name);
 
-    /// <summary>What is thrown where <see cref="Places"/> ran out of time.</summary>
+    /// <summary>What is thrown where <see cref="Reader.Places"/> ran out of time.</summary>
     public InvalidOperationException TooSlow() => new($"The pattern '{_pattern}' was not done with one text in {_patience.TotalSeconds} seconds: it may repeat what is repeated already, as (a+)+ does. Write it without.");
+
+    /// <summary>What it is over bytes, where it is one class of characters; null: .NET matches it.</summary>
+    public CharacterRuns? Runs { get; }
+
+    /// <summary>Whether what a group captures is the whole match.</summary>
+    public bool IsWhole(int group) => group == 0 || Runs is not null && _isGrouped;
 
     /// <summary>The groups it captures, the whole match aside.</summary>
     public int Groups { get; }
@@ -195,16 +192,43 @@ internal sealed class TextPattern
         }
     }
 
-    /// <summary>One thread's texts as UTF-16, in memory that is used again, and where its characters lie among the bytes.</summary>
-    internal sealed unsafe class Reader(TextPattern pattern) : IDisposable
+    /// <summary>
+    /// One thread's texts as UTF-16, in memory that is used again, where its characters lie among the bytes, and the expressions that read them: a
+    /// <see cref="Regex"/> keeps what one thread works with, and makes it anew for each text of any other that comes meanwhile.
+    /// </summary>
+    internal sealed class Reader(TextPattern pattern) : IDisposable
     {
+        private readonly Regex _places = new(pattern._pattern, Options, pattern._patience);
+        private Regex? _test;
         private NativeByteBuffer? _units;
-        private byte* _text;
         private int _bytes;
         private bool _isAscii;
         private (int Unit, int Byte) _known;
 
         public TextPattern Pattern => pattern;
+
+        /// <summary>What finds the matches in a text, one after another.</summary>
+        public Regex Places => _places;
+
+        /// <summary>The matches in a text, from its start on: of memory that stays where it is, until the next text is read.</summary>
+        public Matches Find(ReadOnlySpan<byte> text) => new(this, text);
+
+        /// <summary>
+        /// The first match in the units of the text last read, with what its groups captured, which .NET tells of a string alone: until the next text is read,
+        /// for they are copied into one string that is used again and again.
+        /// </summary>
+        public Match First(ReadOnlySpan<char> units)
+        {
+            // (A string of this reader's own, seen by no one else: no literal, and in no table.)
+            if (_string.Length < units.Length) _string = new('\0', Math.Max(256, 2 * units.Length));
+            units.CopyTo(System.Runtime.InteropServices.MemoryMarshal.AsMemory(_string.AsMemory()).Span);
+            return _places.Match(_string, 0, units.Length);
+        }
+
+        private string _string = "";
+
+        /// <summary>Whether a text has a match.</summary>
+        public bool IsMatch(ReadOnlySpan<char> text) => (_test ??= pattern._isLinear ? pattern.Test() : _places).IsMatch(text);
 
         /// <summary>Whether a match has what every one needs: false where <paramref name="text"/> has none, whatever else it is.</summary>
         public bool MayMatch(ReadOnlySpan<byte> text) => pattern.Needed.IsEmpty || text.IndexOf(pattern.Needed) >= 0;
@@ -219,7 +243,6 @@ internal sealed class TextPattern
                 _units = new((int)Math.Min(int.MaxValue & ~1, Math.Max(1024, 4L * text.Length)));
             }
             Span<char> units = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, char>(_units.Span);
-            fixed (byte* start = text) _text = start;
             (_bytes, _known) = (text.Length, default);
             // A byte that is no UTF-8 is read as U+FFFD, as .NET reads it.
             if (Utf8.ToUtf16(text, units, out _, out int written) != OperationStatus.Done) throw new InvalidOperationException("The units of a text are more than its bytes.");
@@ -241,9 +264,48 @@ internal sealed class TextPattern
             return _known.Byte;
         }
 
-        /// <summary>The bytes of the text last read.</summary>
-        public ReadOnlySpan<byte> Text => new(_text, _bytes);
-
         public void Dispose() => (_units as IDisposable)?.Dispose();
+    }
+
+    /// <summary>The matches in a text one after another, as the bytes they take.</summary>
+    internal ref struct Matches
+    {
+        private readonly Reader _reader;
+        private readonly CharacterRuns? _runs;
+        private readonly ReadOnlySpan<byte> _text;
+        private readonly ReadOnlySpan<char> _units;
+        private Regex.ValueMatchEnumerator _matches;
+        private int _at; // of runs: where the last one ended; else below 0 where no text of the pattern's is there
+
+        public Matches(Reader reader, ReadOnlySpan<byte> text)
+        {
+            _reader = reader;
+            _runs = reader.Pattern.Runs;
+            _text = text;
+            if (_runs is not null) return;
+            if (!reader.MayMatch(text))
+            {
+                _at = -1;
+                return;
+            }
+            _units = reader.Read(text);
+            _matches = reader.Places.EnumerateMatches(_units);
+        }
+
+        public bool Next(out int from, out int end)
+        {
+            if (_runs is not null)
+            {
+                bool found = _runs.Next(_text, ref _at, out from);
+                end = _at;
+                return found;
+            }
+            (from, end) = (0, 0);
+            if (_at < 0 || !_matches.MoveNext()) return false;
+            ValueMatch match = _matches.Current;
+            from = _reader.ByteOf(_units, match.Index);
+            end = _reader.ByteOf(_units, match.Index + match.Length);
+            return true;
+        }
     }
 }

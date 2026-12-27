@@ -1,4 +1,7 @@
 using System.Buffers;
+using System.Numerics;
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 using System.Text;
 using System.Text.RegularExpressions;
 using Kaminari.Sazanami.Buffers;
@@ -36,7 +39,9 @@ internal static unsafe partial class TextBlocks
         {
             if (!IsValid(flat, row) || !NestedBlocks.Has(wanted, row)) continue;
             ReadOnlySpan<byte> text = flat.Bytes(row);
-            if (reader.MayMatch(text) && reader.Pattern.IsMatch(reader.Read(text))) holds[row >> 6] |= 1UL << (row & 63);
+            int at = 0;
+            bool does = reader.Pattern.Runs is { } runs ? runs.Next(text, ref at, out _) : reader.MayMatch(text) && reader.IsMatch(reader.Read(text));
+            if (does) holds[row >> 6] |= 1UL << (row & 63);
         }
         return ColumnBlock.Flat(StorageType.Bit, holds, flat.Valid, flat.Length);
     }
@@ -50,8 +55,8 @@ internal static unsafe partial class TextBlocks
         {
             counts[row] = 0;
             if (!IsValid(flat, row) || !NestedBlocks.Has(wanted, row)) continue;
-            ReadOnlySpan<byte> text = flat.Bytes(row);
-            if (reader.MayMatch(text)) counts[row] = (uint)reader.Pattern.Places.Count(reader.Read(text));
+            TextPattern.Matches matches = reader.Find(flat.Bytes(row));
+            while (matches.Next(out _, out _)) counts[row]++;
         }
         return ColumnBlock.Flat(StorageType.UInt32, counts, flat.Valid, flat.Length);
     }
@@ -67,24 +72,20 @@ internal static unsafe partial class TextBlocks
             target[row] = default;
             if (!IsValid(flat, row) || !NestedBlocks.Has(wanted, row)) continue;
             ReadOnlySpan<byte> text = flat.Bytes(row);
-            if (!reader.MayMatch(text)) continue;
-            ReadOnlySpan<char> units = reader.Read(text);
-            int from, length;
-            if (group == 0)
+            int from, end;
+            if (reader.Pattern.IsWhole(group))
             {
-                Regex.ValueMatchEnumerator matches = reader.Pattern.Places.EnumerateMatches(units);
-                if (!matches.MoveNext()) continue;
-                (from, length) = (matches.Current.Index, matches.Current.Length);
+                if (!reader.Find(text).Next(out from, out end)) continue;
             }
             else
             {
-                // (What a group captured .NET tells of a string alone.)
-                Group captured = reader.Pattern.Places.Match(units.ToString()).Groups[group];
+                if (!reader.MayMatch(text)) continue;
+                ReadOnlySpan<char> units = reader.Read(text);
+                Group captured = reader.First(units).Groups[group];
                 if (!captured.Success) continue;
-                (from, length) = (captured.Index, captured.Length);
+                (from, end) = (reader.ByteOf(units, captured.Index), reader.ByteOf(units, captured.Index + captured.Length));
             }
-            int start = reader.ByteOf(units, from);
-            SetPart(target + row, flat, row, start, reader.ByteOf(units, from + length) - start);
+            SetPart(target + row, flat, row, from, end - from);
             found[row >> 6] |= 1UL << (row & 63);
         }
         result.Values = target;
@@ -100,10 +101,10 @@ internal static unsafe partial class TextBlocks
     {
         ColumnBlock flat = BlockKernels.Flatten(texts, StorageType.Views, scratch);
         TextPattern.Reader reader = work.Reader;
-        Regex regex = reader.Pattern.Places;
         NativeBufferWriter made = work.Made;
         made.ResetWrittenCount();
         byte[] put = isPlain ? Encoding.UTF8.GetBytes(replacement) : [];
+        (byte[] Text, int Group)[]? pieces = isPlain ? null : PiecesOf(replacement, reader.Pattern.Groups);
         // Those with a match are made one behind another first; where each lies, -1 the ones that stay as they are.
         int* starts = scratch.RentPointer<int>(flat.Length), lengths = scratch.RentPointer<int>(flat.Length);
         for (int row = 0; row < flat.Length; row++)
@@ -111,28 +112,41 @@ internal static unsafe partial class TextBlocks
             starts[row] = -1;
             if (!IsValid(flat, row) || !NestedBlocks.Has(wanted, row)) continue;
             ReadOnlySpan<byte> text = flat.Bytes(row);
-            if (!reader.MayMatch(text)) continue;
-            ReadOnlySpan<char> units = reader.Read(text);
             int start = made.WrittenCount, done = 0, left = most;
             if (isPlain)
             {
-                foreach (ValueMatch match in regex.EnumerateMatches(units))
+                TextPattern.Matches matches = reader.Find(text);
+                while (left > 0 && matches.Next(out int from, out int end))
                 {
-                    if (left-- == 0) break;
-                    int from = reader.ByteOf(units, match.Index);
+                    left--;
                     made.Write(text[done..from]);
                     made.Write(put);
-                    done = reader.ByteOf(units, match.Index + match.Length);
+                    done = end;
                 }
             }
             else
             {
-                for (Match match = regex.Match(units.ToString()); match.Success && left > 0; match = match.NextMatch(), left--)
+                if (!reader.MayMatch(text)) continue;
+                ReadOnlySpan<char> units = reader.Read(text);
+                for (Match match = reader.First(units); match.Success && left > 0; match = match.NextMatch(), left--)
                 {
                     int from = reader.ByteOf(units, match.Index);
                     made.Write(text[done..from]);
-                    string result = match.Result(replacement);
-                    made.Advance(Encoding.UTF8.GetBytes(result, made.GetSpan(Encoding.UTF8.GetMaxByteCount(result.Length))));
+                    if (pieces is not null)
+                    {
+                        foreach (var (plain, group) in pieces)
+                        {
+                            made.Write(plain);
+                            if (group < 0 || match.Groups[group] is not { Success: true } captured) continue;
+                            int at = reader.ByteOf(units, captured.Index);
+                            made.Write(text[at..reader.ByteOf(units, captured.Index + captured.Length)]);
+                        }
+                    }
+                    else
+                    {
+                        string result = match.Result(replacement);
+                        made.Advance(Encoding.UTF8.GetBytes(result, made.GetSpan(Encoding.UTF8.GetMaxByteCount(result.Length))));
+                    }
                     done = reader.ByteOf(units, match.Index + match.Length);
                 }
             }
@@ -143,9 +157,40 @@ internal static unsafe partial class TextBlocks
         return Rewritten(flat, new MadeBefore(made.WrittenSpan, starts, lengths), scratch, work.Room);
     }
 
+    // A replacement as texts and the group behind each (-1: none), where it names groups by number alone (`$1`, `${1}`, and `$$`); null for any other.
+    private static (byte[] Text, int Group)[]? PiecesOf(string replacement, int groups)
+    {
+        List<(byte[], int)> pieces = [];
+        StringBuilder text = new();
+        for (int i = 0; i < replacement.Length; i++)
+        {
+            if (replacement[i] != '$')
+            {
+                text.Append(replacement[i]);
+                continue;
+            }
+            ReadOnlySpan<char> rest = replacement.AsSpan(i + 1);
+            if (rest.StartsWith("$"))
+            {
+                text.Append('$');
+                i++;
+                continue;
+            }
+            // (More digits than one are .NET's to read: $12 may be the group 1 and a 2.)
+            bool isBraced = rest.Length >= 3 && rest[0] == '{' && rest[2] == '}';
+            char digit = isBraced ? rest[1] : rest.Length > 0 && !(rest.Length > 1 && char.IsAsciiDigit(rest[1])) ? rest[0] : ' ';
+            if (!char.IsAsciiDigit(digit) || digit - '0' > groups) return null;
+            pieces.Add((Encoding.UTF8.GetBytes(text.ToString()), digit - '0'));
+            text.Clear();
+            i += isBraced ? 3 : 1;
+        }
+        pieces.Add((Encoding.UTF8.GetBytes(text.ToString()), -1));
+        return [.. pieces];
+    }
+
     private readonly struct MadeBefore(ReadOnlySpan<byte> made, int* starts, int* lengths) : IRewrite
     {
-        private readonly byte* _made = (byte*)System.Runtime.CompilerServices.Unsafe.AsPointer(ref System.Runtime.InteropServices.MemoryMarshal.GetReference(made)); // native memory
+        private readonly byte* _made = (byte*)System.Runtime.CompilerServices.Unsafe.AsPointer(ref MemoryMarshal.GetReference(made)); // native memory
 
         public int Most(ReadOnlySpan<byte> text, int row) => starts[row] < 0 ? text.Length : lengths[row];
 
@@ -167,18 +212,15 @@ internal static unsafe partial class TextBlocks
             lists.Begin(row);
             if (!IsValid(flat, row) || !NestedBlocks.Has(wanted, row)) continue;
             ReadOnlySpan<byte> text = flat.Bytes(row);
-            if (!reader.MayMatch(text)) continue;
-            ReadOnlySpan<char> units = reader.Read(text);
-            if (group == 0)
+            if (reader.Pattern.IsWhole(group))
             {
-                foreach (ValueMatch match in reader.Pattern.Places.EnumerateMatches(units))
-                {
-                    int start = reader.ByteOf(units, match.Index);
-                    lists.Add(start, reader.ByteOf(units, match.Index + match.Length) - start);
-                }
+                TextPattern.Matches matches = reader.Find(text);
+                while (matches.Next(out int from, out int end)) lists.Add(from, end - from);
                 continue;
             }
-            for (Match match = reader.Pattern.Places.Match(units.ToString()); match.Success; match = match.NextMatch())
+            if (!reader.MayMatch(text)) continue;
+            ReadOnlySpan<char> units = reader.Read(text);
+            for (Match match = reader.First(units); match.Success; match = match.NextMatch())
             {
                 Group captured = match.Groups[group];
                 int start = captured.Success ? reader.ByteOf(units, captured.Index) : 0;
@@ -199,30 +241,28 @@ internal static unsafe partial class TextBlocks
             if (!IsValid(flat, row) || !NestedBlocks.Has(wanted, row)) continue;
             ReadOnlySpan<byte> text = flat.Bytes(row);
             int done = 0;
-            if (reader.MayMatch(text))
+            if (reader.Pattern.Groups == 0)
+            {
+                TextPattern.Matches matches = reader.Find(text);
+                while (matches.Next(out int from, out int end))
+                {
+                    lists.Add(done, from - done);
+                    done = end;
+                }
+            }
+            else if (reader.MayMatch(text))
             {
                 ReadOnlySpan<char> units = reader.Read(text);
-                if (reader.Pattern.Groups == 0)
+                for (Match match = reader.First(units); match.Success; match = match.NextMatch())
                 {
-                    foreach (ValueMatch match in reader.Pattern.Places.EnumerateMatches(units))
+                    lists.Add(done, reader.ByteOf(units, match.Index) - done);
+                    for (int g = 1; g < match.Groups.Count; g++)
                     {
-                        lists.Add(done, reader.ByteOf(units, match.Index) - done);
-                        done = reader.ByteOf(units, match.Index + match.Length);
+                        if (match.Groups[g] is not { Success: true } captured) continue;
+                        int start = reader.ByteOf(units, captured.Index);
+                        lists.Add(start, reader.ByteOf(units, captured.Index + captured.Length) - start);
                     }
-                }
-                else
-                {
-                    for (Match match = reader.Pattern.Places.Match(units.ToString()); match.Success; match = match.NextMatch())
-                    {
-                        lists.Add(done, reader.ByteOf(units, match.Index) - done);
-                        for (int g = 1; g < match.Groups.Count; g++)
-                        {
-                            if (match.Groups[g] is not { Success: true } captured) continue;
-                            int start = reader.ByteOf(units, captured.Index);
-                            lists.Add(start, reader.ByteOf(units, captured.Index + captured.Length) - start);
-                        }
-                        done = reader.ByteOf(units, match.Index + match.Length);
-                    }
+                    done = reader.ByteOf(units, match.Index + match.Length);
                 }
             }
             lists.Add(done, text.Length - done);
@@ -270,6 +310,18 @@ internal static unsafe partial class TextBlocks
             ReadOnlySpan<byte> separator = separators.Bytes(row);
             // (Up to the n-th of no separator at all there is nothing.)
             if (number == 0 || upTo && separator.IsEmpty) return (0, 0);
+            if (number < 0 && separator.Length == 1)
+            {
+                // (One byte lies in no two places at once: from the end the parts are the same.)
+                int end = text.Length;
+                while (true)
+                {
+                    int before = text[..end].LastIndexOf(separator[0]);
+                    if (++number == 0) return (before + 1, upTo ? text.Length - before - 1 : end - before - 1);
+                    if (before < 0) return upTo ? (0, text.Length) : (0, 0);
+                    end = before;
+                }
+            }
             if (number < 0)
             {
                 long count = 0;
@@ -296,12 +348,43 @@ internal static unsafe partial class TextBlocks
     private ref struct Parted(ReadOnlySpan<byte> text, ReadOnlySpan<byte> separator)
     {
         private readonly ReadOnlySpan<byte> _text = text, _separator = separator;
+        private readonly bool _isByte = separator.Length == 1;
         private int _at;
+
+        // Of a separator of one byte: where it is among 32 bytes, those from `_seen` on not looked at yet.
+        private uint _found;
+        private int _from, _seen;
 
         public bool Next(out int from, out int length)
         {
             (from, length) = (_at, 0);
             if (_at < 0) return false;
+            if (_isByte)
+            {
+                while (_found == 0 && _seen <= _text.Length - Vector256<byte>.Count)
+                {
+                    _from = _seen;
+                    _found = Vector256.Equals(Vector256.LoadUnsafe(ref MemoryMarshal.GetReference(_text), (nuint)_seen), Vector256.Create(_separator[0])).ExtractMostSignificantBits();
+                    _seen += Vector256<byte>.Count;
+                }
+                int next;
+                if (_found != 0)
+                {
+                    next = _from + BitOperations.TrailingZeroCount(_found);
+                    _found &= _found - 1;
+                }
+                else
+                {
+                    // (Behind the last whole 32: one byte after another.)
+                    next = Math.Max(_seen, _at);
+                    byte wanted = _separator[0];
+                    while (next < _text.Length && _text[next] != wanted) next++;
+                    _seen = next + 1;
+                }
+                length = Math.Min(next, _text.Length) - _at;
+                _at = next >= _text.Length ? -1 : next + 1;
+                return true;
+            }
             ReadOnlySpan<byte> left = _text[_at..];
             if (_separator.IsEmpty)
             {

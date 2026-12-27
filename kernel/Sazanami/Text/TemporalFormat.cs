@@ -419,6 +419,23 @@ internal sealed class TemporalFormat
     // A number at least `width` digits wide (zeros or spaces before it, or none), a '-' before a negative one.
     private static int Number(long value, int width, Pad pad, Span<byte> destination)
     {
+        // Most fields of most formats: two digits, or the four of a year.
+        if (pad == Pad.Zero && width == 2 && (ulong)value < 100)
+        {
+            (uint tens, uint ones) = Math.DivRem((uint)value, 10);
+            destination[1] = (byte)('0' + ones);
+            destination[0] = (byte)('0' + tens);
+            return 2;
+        }
+        if (width == 4 && value is >= 1000 and <= 9999)
+        {
+            (uint high, uint low) = Math.DivRem((uint)value, 100);
+            destination[3] = (byte)('0' + low % 10);
+            destination[2] = (byte)('0' + low / 10);
+            destination[1] = (byte)('0' + high % 10);
+            destination[0] = (byte)('0' + high / 10);
+            return 4;
+        }
         ulong magnitude = value < 0 ? (ulong)-value : (ulong)value;
         int count = 1;
         for (ulong m = magnitude; m >= 10; m /= 10) count++;

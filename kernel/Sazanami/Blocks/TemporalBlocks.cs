@@ -70,9 +70,9 @@ internal static unsafe class TemporalBlocks
         new Span<ulong>(valid, Masks.Words(length)).Clear(); // set by OR
         for (int i = 0; i < length; i++)
         {
-            bool exists = year[i] is >= 1 and <= 9999 && month[i] is >= 1 and <= 12 && day[i] >= 1 && day[i] <= TemporalPatterns.DaysInMonth(year[i], month[i]);
-            dates[i] = exists ? (int)IsoTemporal.DaysFromCivil(year[i], month[i], day[i]) : 0;
-            if (exists) valid[i >> 6] |= 1UL << (i & 63);
+            bool exists = CivilDay.TryOf(year[i], month[i], day[i], out int date);
+            dates[i] = exists ? date : 0;
+            valid[i >> 6] |= (exists ? 1UL : 0) << (i & 63);
         }
         y.Valid = BlockKernels.ValidInBoth(y, m, scratch);
         y.Valid = BlockKernels.ValidInBoth(y, d, scratch);

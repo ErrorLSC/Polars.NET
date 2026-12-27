@@ -80,9 +80,16 @@ internal static class Utf8Text
                 count -= BitOperations.PopCount(Vector128.Equals(bytes & mask, continues).ExtractMostSignificantBits());
             }
         }
-        for (; at < text.Length; at++) count -= (text[at] & 0xC0) == 0x80 ? 1 : 0;
+        // What is left, eight bytes at a time, the last eight again where fewer are: shifted until those counted are gone.
+        for (; at <= text.Length - 8; at += 8) count -= Continuing(Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref first, at)));
+        if (at < text.Length && BitConverter.IsLittleEndian && text.Length >= 8) count -= Continuing(Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref first, text.Length - 8)) >> 8 * (8 - (text.Length - at)));
+        else for (; at < text.Length; at++) count -= (text[at] & 0xC0) == 0x80 ? 1 : 0;
         return count;
     }
+
+    /// <summary>How many of eight bytes continue a character (10xxxxxx).</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static int Continuing(ulong bytes) => BitOperations.PopCount(bytes & ~bytes << 1 & 0x8080_8080_8080_8080);
 
     /// <summary>
     /// The end of the first <paramref name="count"/> characters (code points) of <paramref name="text"/>: the text's

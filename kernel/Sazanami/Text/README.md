@@ -28,6 +28,7 @@ a decoder or a record splitter of your own.
 | A `DateTime` / `DateTimeOffset` as microseconds since the epoch, nanoseconds as ticks (floored, as .NET reads an instant before 1970; every writer and reader of instant columns goes through it) | `EpochUnits` (`MicrosOfTicks`, `TicksOfNanos`, `FloorTicks`, `FloorDivide`) |
 | Temporal values in the engine's CSV patterns | `TemporalPatterns` (inferred per column group, then parsed) |
 | A regular expression known when a query is compiled, over UTF-8: a text it needs looked for first, then its units read by .NET | `TextPattern` (`Reader`) |
+| A regular expression that is one class of characters, repeated or not (`[^0-9]`, `[aeiou]{3}`), over bytes | `CharacterRuns` (`TextPattern.Runs`) |
 | LIKE over bytes, with any one character in it | `LikePattern` |
 | A date / time format compiled once (a .NET format, or chrono's with '%') | `TemporalFormat` |
 | UTC offsets of a time zone at any instant; the instant a wall-clock time stands for | `TimeZoneOffsets` (`For`, `OffsetAt`, `TryUtcOf`) |

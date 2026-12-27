@@ -180,7 +180,14 @@ internal static unsafe partial class TextBlocks
         for (int row = 0; row < flat.Length; row++)
         {
             int length = ((int*)flat.Values)[(long)row * 4];
-            lengths[row] = !IsValid(flat, row) ? 0 : bytes ? (uint)length : (uint)Utf8Text.CodePoints(flat.Bytes(row));
+            if (bytes || length > BytesTests.MaxInline)
+            {
+                lengths[row] = !IsValid(flat, row) ? 0 : bytes ? (uint)length : (uint)Utf8Text.CodePoints(flat.Bytes(row));
+                continue;
+            }
+            // The bytes of a short one are in its view, zeros behind them: those that continue a character counted at once. (A null's view may be anything: its length is not read.)
+            ulong* view = (ulong*)flat.Values + 2L * row;
+            lengths[row] = (uint)(length - Utf8Text.Continuing(view[0] >> 32) - Utf8Text.Continuing(view[1]));
         }
         return ColumnBlock.Flat(StorageType.UInt32, lengths, flat.Valid, flat.Length);
     }
