@@ -265,6 +265,8 @@ public static class SqlCases
         "SELECT f, asin(f / 10) AS a, acos(f / 10) AS b, sinh(f) AS c, cosh(f) AS d, tanh(f) AS e FROM num WHERE abs(f) < 1000 ORDER BY f, i",
         "SELECT v, v % 2 AS a, mod(v, 0.7) AS b, v % CAST(i AS DECIMAL(4,0)) AS c, mod(v, -1.1) AS d FROM num WHERE i <> 0 ORDER BY v",
         "SELECT v, floor(v) AS a, ceil(v) AS b, trunc(v) AS c FROM num ORDER BY v",
+        // Each value once over a running frame, which holds it from the first row it is in.
+        "SELECT g, o, sum(DISTINCT o % 3) OVER (PARTITION BY g ORDER BY o) AS a, count(DISTINCT k) OVER (ORDER BY g, o) AS b, avg(DISTINCT k) OVER (ORDER BY o) AS c, stddev(DISTINCT o) OVER (ORDER BY g, o ROWS UNBOUNDED PRECEDING) AS e, sum(DISTINCT o) OVER (ORDER BY g, o ROWS BETWEEN UNBOUNDED PRECEDING AND 1 FOLLOWING) AS f, count(DISTINCT s) OVER (ORDER BY o DESC) AS h FROM t ORDER BY g, o",
         // The median and quantiles among NaN and the infinities (NaN the largest), and a quantile that is one of the values where a double does not hold them all.
         "SELECT median(f) AS a, quantile_cont(f, 0.9) AS b, quantile_cont(f, 0.1) AS c, quantile_cont(f, 0.05) AS c2, quantile_cont(f, 0.95) AS c3, quantile_disc(f, 0.95) AS d, quantile_disc(f, 1) AS e, quantile_disc(f, 0) AS g, quantile_cont(f, 0.5) FILTER (WHERE abs(f) < 1000) AS h FROM num",
         "SELECT i % 3 AS g, median(f) AS a, quantile_disc(v, 0.5) AS b, quantile_disc(i, 0.34) AS c, median(v) AS d, count(*) AS n FROM num GROUP BY i % 3 ORDER BY g",

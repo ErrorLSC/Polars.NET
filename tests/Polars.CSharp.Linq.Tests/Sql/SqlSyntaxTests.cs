@@ -87,7 +87,6 @@ public class SqlSyntaxTests
     [InlineData("SELECT list_contains(a, 'x') FROM arrays", "The list's items are INTEGER, not VARCHAR")]
     [InlineData("SELECT list_sort(o) FROM t", "Argument 1 of list_sort() is a list, not a value of type INTEGER")]
     [InlineData("SELECT len(s) FROM t", "len() takes a list, not VARCHAR")]
-    [InlineData("SELECT list_transform(a, x -> list_transform([1], y -> y + x)) FROM arrays", "list_transform() within list_transform() reads the item of the one around it, which is not supported yet")]
     [InlineData("SELECT list_transform(a, x -> z) FROM arrays", "Unknown column z")]
     [InlineData("SELECT list_transform(a, (x, n) -> x) FROM arrays", "list_transform() works out a value for each item, by one name; the item's number (a second name) is not supported yet")]
     [InlineData("SELECT list_transform(a, 1) FROM arrays", "list_transform() takes a list and what is worked out for each item of it")]

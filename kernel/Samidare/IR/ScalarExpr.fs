@@ -254,6 +254,32 @@ module ScalarExprOps =
     // 2. Traversal, Visitors & Transformations
     // =========================================================================
 
+    /// What stands before the number in the name of the element of a list around.
+    [<Literal>]
+    let private AroundElement = "\000item around "
+
+    /// The name an element goes by in what is worked out for it: "" in the innermost lambda, that of the lambda `out` further out in one within.
+    let elementName (out: int) : string = if out = 0 then "" else AroundElement + string out
+
+    /// How many lambdas further out the element is that a column's name is of.
+    let (|Element|_|) (column: string) : int option =
+        if column = "" then Some 0
+        elif column.StartsWith(AroundElement, StringComparison.Ordinal) then Some(int (column.Substring AroundElement.Length))
+        else None
+
+    /// How many lambdas further out the element is that a column's name is of; -1: it is a column's.
+    let ElementOf (column: string) : int = match column with Element out -> out | _ -> -1
+
+    /// Whether a function's arguments after the first are read in the context of each element of the list that is the first:
+    /// `Column ""` is the element (elementName), any other column that of the row the list is of.
+    let hasElementLambda (fn: ScalarFunction) =
+        match fn with
+        | ScalarFunction.ListEval
+        | ScalarFunction.ListFilter
+        | ScalarFunction.ListAny
+        | ScalarFunction.ListAll -> true
+        | _ -> false
+
     /// Recursively collects all physical column names referenced within a scalar expression.
     let rec collectColumns (expr: ScalarExpr) : Set<string> =
         match expr with
@@ -262,6 +288,9 @@ module ScalarExprOps =
         | ScalarExpr.Binary(_, left, right) -> Set.union (collectColumns left) (collectColumns right)
         | ScalarExpr.Unary(_, inner) -> collectColumns inner
         | ScalarExpr.Cast(inner, _, _) -> collectColumns inner
+        // (An element of the list is no column of the row.)
+        | ScalarExpr.Function(fn, list :: bodies, _) when hasElementLambda fn ->
+            Set.union (collectColumns list) (bodies |> List.map collectColumns |> Set.unionMany |> Set.filter (function Element _ -> false | _ -> true))
         | ScalarExpr.Function(_, args, _) -> args |> List.map collectColumns |> Set.unionMany
         | ScalarExpr.Aggregation(_, innerOpt, _) ->
             innerOpt |> Option.map collectColumns |> Option.defaultValue Set.empty
@@ -559,27 +588,28 @@ module ScalarExprOps =
             mapChildren (fun child -> found.AddRange(countChecks child); child) expr |> ignore
             List.ofSeq found
 
-    /// Whether a function's arguments after the first are read in the context of each element of the list that is the first:
-    /// `Column ""` is the element, any other column that of the row the list is of.
-    let hasElementLambda (fn: ScalarFunction) =
-        match fn with
-        | ScalarFunction.ListEval
-        | ScalarFunction.ListFilter
-        | ScalarFunction.ListAny
-        | ScalarFunction.ListAll -> true
-        | _ -> false
+    /// Whether an expression reads the list element it is worked out for, or that of a list around: not that of a list within it.
+    let readsElement (expr: ScalarExpr) : bool =
+        let rec reads (within: int) (e: ScalarExpr) =
+            match e with
+            | ScalarExpr.Column(Element k) -> k >= within
+            | ScalarExpr.Function(fn, list :: bodies, _) when hasElementLambda fn -> reads within list || bodies |> List.exists (reads (within + 1))
+            | _ -> children e |> List.exists (reads within)
+        reads 0 expr
 
-    /// Whether an expression reads the list element it is worked out for (`Column ""`): not that of a list within it.
-    let rec readsElement (expr: ScalarExpr) : bool =
-        match expr with
-        | ScalarExpr.Column name -> name = ""
-        | ScalarExpr.Function(fn, list :: _, _) when hasElementLambda fn -> readsElement list
-        | _ -> children expr |> List.exists readsElement
+    /// An expression over an element, as a lambda over the elements of another list within that one's body has it: one lambda further out.
+    let elementsFromWithin (expr: ScalarExpr) : ScalarExpr =
+        let rec moved (within: int) (e: ScalarExpr) =
+            match e with
+            | ScalarExpr.Column(Element k) when k >= within -> ScalarExpr.Column(elementName (k + 1))
+            | ScalarExpr.Function(fn, list :: bodies, t) when hasElementLambda fn -> ScalarExpr.Function(fn, moved within list :: (bodies |> List.map (moved (within + 1))), t)
+            | _ -> mapChildren (moved within) e
+        moved 0 expr
 
     /// The columns of the row that what is worked out for each element of a list in an expression reads.
     let rec elementsReadOfRow (expr: ScalarExpr) : Set<string> =
         match expr with
-        | ScalarExpr.Function(fn, list :: bodies, _) when hasElementLambda fn -> Set.unionMany (elementsReadOfRow list :: (bodies |> List.map (collectColumns >> Set.remove "")))
+        | ScalarExpr.Function(fn, list :: bodies, _) when hasElementLambda fn -> Set.unionMany (elementsReadOfRow list :: (bodies |> List.map (collectColumns >> Set.filter (function Element _ -> false | _ -> true))))
         | _ -> children expr |> List.map elementsReadOfRow |> Set.unionMany
 
     /// Substitutes column references in an expression using a mapping function.
@@ -594,6 +624,10 @@ module ScalarExprOps =
             ScalarExpr.Binary(op, substitute subst left, substitute subst right)
         | ScalarExpr.Unary(op, inner) -> ScalarExpr.Unary(op, substitute subst inner)
         | ScalarExpr.Cast(inner, dtype, strict) -> ScalarExpr.Cast(substitute subst inner, dtype, strict)
+        // (The element a list's function is worked out for is no column of the row.)
+        | ScalarExpr.Function(fn, list :: bodies, ret) when hasElementLambda fn ->
+            let ofRow (name: string) = match name with Element _ -> None | _ -> subst name
+            ScalarExpr.Function(fn, substitute subst list :: (bodies |> List.map (substitute ofRow)), ret)
         | ScalarExpr.Function(fn, args, ret) ->
             ScalarExpr.Function(fn, args |> List.map (substitute subst), ret)
         | ScalarExpr.Aggregation(kind, innerOpt, dist) ->

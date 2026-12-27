@@ -332,7 +332,7 @@ internal sealed partial class ExpressionBinder
         {
             if (e is ScalarExpr.Literal || !ReadsRow(e)) return e;
             if (e is ScalarExpr.Alias named) return ScalarExpr.NewAlias(OfItem(named.expr), named.alias);
-            if (ReadsItem(e) || !(e is ScalarExpr.Column || !MayFail(e) && !OfDecimals(e))) return ScalarExprOps.mapChildren(FuncConvert.FromFunc<ScalarExpr, ScalarExpr>(OfItem), e);
+            if (ScalarExprOps.readsElement(e) || !(e is ScalarExpr.Column || !MayFail(e) && !OfDecimals(e))) return ScalarExprOps.mapChildren(FuncConvert.FromFunc<ScalarExpr, ScalarExpr>(OfItem), e);
             int register = Bind(e, node), at = rows.IndexOf(register);
             if (at < 0)
             {
@@ -344,10 +344,7 @@ internal sealed partial class ExpressionBinder
 
         static bool Computes(ScalarExpr e) => e is ScalarExpr.Binary { op: not ({ IsAnd: true } or { IsOr: true }) and var op } && !IsComparison(op) || ScalarExprOps.children(e).Any(Computes);
 
-        static bool ReadsRow(ScalarExpr e) => e is ScalarExpr.Column c ? c.name.Length > 0 : ScalarExprOps.children(e).Any(ReadsRow);
-
-        // (The item of a list within the body is that list's.)
-        static bool ReadsItem(ScalarExpr e) => e is ScalarExpr.Column c ? c.name.Length == 0 : e is ScalarExpr.Function { args: [var lists, _] } f && IsOfItems(f.func) ? ReadsItem(lists) : ScalarExprOps.children(e).Any(ReadsItem);
+        static bool ReadsRow(ScalarExpr e) => e is ScalarExpr.Column c ? ScalarExprOps.ElementOf(c.name) < 0 : ScalarExprOps.children(e).Any(ReadsRow);
 
         // (Of what is worked out for the items of another list no types are known here: any arithmetic may be one of decimals.)
         bool OfDecimals(ScalarExpr e) => e is ScalarExpr.Function { args: [var lists, var body] } f && IsOfItems(f.func) ? OfDecimals(lists) || Computes(body) : e is ScalarExpr.Binary or ScalarExpr.Function && TypeOf(e) is Decimal128Type || ScalarExprOps.children(e).Any(OfDecimals);

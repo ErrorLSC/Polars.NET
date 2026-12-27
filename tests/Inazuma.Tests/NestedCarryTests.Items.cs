@@ -16,6 +16,9 @@ public sealed partial class NestedCarryTests
     /// <summary>The item in the body of a function of a list's items.</summary>
     private static ScalarExpr Item => Col("");
 
+    /// <summary>The item of the list so many lists around.</summary>
+    private static ScalarExpr Around(int lists) => Col(ScalarExprOps.elementName(lists));
+
     private static ScalarExpr OfItems(ScalarFunction function, ScalarExpr lists, ScalarExpr body) => Fn(function, lists, body);
 
     /// <summary>
@@ -78,6 +81,13 @@ public sealed partial class NestedCarryTests
             // (A cast that is checked is left in the body: the list itself goes there, for each item.)
             ("the row's list for each", OfItems(ScalarFunction.ListEval, Col("n9"), Bin(BinaryOp.Add, ScalarExpr.NewCast(Item, LogicalTypes.Int64, true), Fn(ScalarFunction.ListSum, OfItems(ScalarFunction.ListEval, Col("n9"), ScalarExpr.NewCast(Bin(BinaryOp.Add, Item, Col("sel")), LogicalTypes.Int64, true))))),
                 static n => Of(n[9], l => l.Select(v => (object?)((int?)v + l.Sum(w => (long?)((int?)w + (int)n[12]!) ?? 0))))),
+            // The item of the list around, one and two lists out, beside the row's values.
+            ("less than each", OfItems(ScalarFunction.ListEval, Col("n9"), Fn(ScalarFunction.ListLen, OfItems(ScalarFunction.ListFilter, Col("n9"), Bin(BinaryOp.Lt, Item, Around(1))))),
+                static n => Of(n[9], l => l.Select(v => (object?)(uint)l.Count(w => (int?)w < (int?)v)))),
+            ("texts of each list there are in it", OfItems(ScalarFunction.ListEval, Col("n7"), OfItems(ScalarFunction.ListFilter, Col("n1"), Fn(ScalarFunction.NewListContains(false), Around(1), Item))),
+                static n => Of(n[7], l => l.Select(v => v is not object?[] inner ? n[1] is null ? null : (object?[])[] : Of(n[1], own => own.Where(t => t is byte[] one && inner.Any(i => i is byte[] two && one.AsSpan().SequenceEqual(two))))))),
+            ("any of three", OfItems(ScalarFunction.ListAny, Col("n9"), OfItems(ScalarFunction.ListAny, Col("n9"), OfItems(ScalarFunction.ListAll, Col("n9"), Bin(BinaryOp.Lt, Bin(BinaryOp.Add, Around(2), Item), Bin(BinaryOp.Add, Around(1), Col("sel")))))),
+                static n => Said(n[9], l => l.Any(a => l.Any(b => l.All(c => (int?)a + (int?)c < (int?)b + (int)n[12]!))))),
             // How many: the sum of ones, as the front end counts.
             ("small ones", Fn(ScalarFunction.ListSum, OfItems(ScalarFunction.ListEval, Col("n9"), ScalarExpr.NewCast(ScalarExpr.NewCoalesce(ListModule.OfArray([small, Lit(LiteralValue.NewBool(false))])), LogicalTypes.Int32, false))),
                 static n => n[9] is object?[] l ? l.Count(IsSmall) : null),

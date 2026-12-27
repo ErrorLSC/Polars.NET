@@ -50,8 +50,6 @@ module internal SqlExpressions =
         raise (SqlException(reason, binder.Text, span, suggestion))
 
     let private value expr t = { Expr = expr; Type = t }
-    /// What stands for the item of a function of a list's items within another one in its body.
-    let private itemAround = "\000item around"
     let private lit (v: LiteralValue) = ScalarExpr.Literal v
     let private nullOf (t: LogicalType) = value (lit (LiteralValue.Null t)) t
     let private boolLit b = value (lit (LiteralValue.Bool b)) LogicalTypes.Boolean
@@ -506,7 +504,7 @@ module internal SqlExpressions =
     /// Whether a column name is that of the item a function of a list's items is worked out for.
     and private isItem (binder: SqlBinder) (name: SqlName) =
         match SqlNames.resolve binder.Scope name with
-        | SqlResolution.Found({ Internal = "" }, []) -> true
+        | SqlResolution.Found({ Internal = ScalarExprOps.Element _ }, []) -> true
         | _ -> false
 
     /// A subquery bound where the query around gives groups (SELECT, HAVING and ORDER BY of a grouping query, outside
@@ -1600,7 +1598,7 @@ module internal SqlExpressions =
             // The item, then the columns of the row the list is of: one of the item's name is reached by its table's name alone.
             let around (c: SqlColumn) =
                 { c with
-                    Internal = (if c.Internal = "" then itemAround else c.Internal)
+                    Internal = (match c.Internal with ScalarExprOps.Element out -> ScalarExprOps.elementName (out + 1) | name -> name)
                     Unqualified = c.Unqualified && not (SqlNames.matches item c.Name) }
             let scope =
                 { binder.Scope with
@@ -1614,8 +1612,6 @@ module internal SqlExpressions =
                     WindowsRefused = Some "for each item of a list" }
             let made = bind inner body
             if LogicalPlanOps.subqueryReadsElement made.Expr then fail binder bodySpan $"A subquery that reads the item ({item.Text}) is not supported: it is another one for each item of a list" (Some "Unnest the list, and join.")
-            if (ScalarExprOps.collectColumns made.Expr).Contains itemAround then
-                fail binder bodySpan $"{name}() within {name}() reads the item of the one around it, which is not supported yet" (Some "Unnest the outer list.")
             if filters then
                 match SqlTypes.classify made.Type with
                 | SqlTypeClass.Boolean

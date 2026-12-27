@@ -64,13 +64,13 @@ module internal ExprTranslator =
                 translated
 
     /// In a lambda over a list's elements: an expression that reads the row the list is of and not the element, translated as
-    /// around the lambda. None: it is no such expression. (The element of a lambda around this one has no name in the IR.)
+    /// around the lambda. None: it is no such expression.
     and private tryTranslateAroundElement (ctx: TranslationContext) (expr: Expression) : ScalarExpr option option =
         match ctx with
         | TranslationContext.ListElement(element, around) ->
             let free = ExpressionPatterns.freeParameters expr
             if free.IsEmpty || free.Contains element then None
-            else Some(tryTranslateToScalar around expr |> Option.filter (ScalarExprOps.readsElement >> not))
+            else Some(tryTranslateToScalar around expr |> Option.map ScalarExprOps.elementsFromWithin)
         | _ -> None
 
     and private translateNode (ctx: TranslationContext) (expr: Expression) : ScalarExpr option =

@@ -90,6 +90,9 @@ public static partial class Shapes
         OfLists("list Any above average", static b => b.Select(static x => x.Counts.Count(v => v > x.Counts.Average()))),
         OfLists("list Select texts with row", static b => b.Select(static x => x.Names.Select(v => v + ":" + x.Id).ToArray())),
         OfLists("list Any of another list", static b => b.Where(static x => x.Counts.Any(v => x.Units.Contains(v))).Select(static x => x.Id)),
+        OfLists("list Any within Any", static b => b.Where(static x => x.Counts.Any(v => x.Units.Any(u => u > v && u % 7 == x.Id % 7))).Select(static x => x.Id)),
+        OfLists("list Count within Select", static b => b.Select(static x => x.Counts.Select(v => x.Counts.Count(w => w < v)).ToArray())),
+        OfLists("list three deep", static b => b.Select(static x => x.Counts.Take(4).Count(v => x.Units.Take(4).Any(u => x.Counts.Skip(1).Any(w => w > v + u))))),
         OfLists("list Select with a query's value", static b => b.Select(x => x.Counts.Select(v => v + b.Max(y => y.Id)).ToArray())),
         OfLists("list Select Contains", static b => b.Select(static x => x.Counts.Select(static v => v % 5).Contains(3))),
     ];

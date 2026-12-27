@@ -254,7 +254,7 @@ module internal LogicalPlanOps =
     /// Whether a subquery in what is worked out for each element of a list reads the element: it is another for each.
     let rec subqueryReadsElement (body: ScalarExpr) : bool =
         match body with
-        | ScalarExpr.Subquery(scope, plan, _) when (outerColumns scope plan).Contains "" -> true
+        | ScalarExpr.Subquery(scope, plan, _) when outerColumns scope plan |> Set.exists (function ScalarExprOps.Element _ -> true | _ -> false) -> true
         | ScalarExpr.Subquery(_, _, SubqueryKind.In(target, _)) when ScalarExprOps.readsElement target -> true
         | _ -> ScalarExprOps.children body |> List.exists subqueryReadsElement
 

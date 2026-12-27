@@ -99,6 +99,18 @@ internal sealed partial class PlanBinder
             // What is made of the rows of a whole partition as of a group's: a list of them, the value of the row of the least key, an aggregate of some of them.
             case var _ when around.Frame.IsPartition && around.OrderBy.All(static o => o.Expr is ScalarExpr.Literal) && IsOfGroup(e):
                 return OfPartition();
+            // Of each value once, over the rows from the partition's first on: a value counts in the frames that hold the first row it is in, by the window's order (rows equal in
+            // every key by their place, as a frame of rows has them).
+            case ScalarExpr.Aggregation { isDistinct: true, expr.Value: var once } distinct when around.Frame is WindowFrame.Between { start: null, finish: not null }
+                && (distinct.kind.IsCount || distinct.kind.IsSum || distinct.kind.IsSumOrNull || distinct.kind.IsMean || distinct.kind.IsStd || distinct.kind.IsVar) && !ReadsOtherRows(once) && !HasAggregate(once):
+            {
+                ScalarExpr place = ScalarExpr.NewWindow(ScalarExpr.NewFunction(ScalarFunction.NewRank(RankMethod.Ordinal, null), ListModule.Empty<ScalarExpr>(), LogicalType.Unknown),
+                    ListModule.OfSeq([.. around.PartitionBy, once]), around.OrderBy, WindowFrame.Partition);
+                ScalarExpr first = ScalarExpr.NewBinary(BinaryOp.Eq, ScalarExpr.NewCast(place, LogicalTypes.Int64, false), ScalarExpr.NewLiteral(LiteralValue.NewInt64(1)));
+                // (A null is one of the values counted.)
+                ScalarExpr value = WhereHolds(first, distinct.kind.IsCount ? ScalarExpr.NewLiteral(LiteralValue.NewInt32(1)) : once);
+                return Mapped(ScalarExpr.NewAggregation(distinct.kind, FSharpOption<ScalarExpr>.Some(value), false));
+            }
             case ScalarExpr.Aggregation:
             case ScalarExpr.Function { func: var f } when ScalarExprOps.isFrameFunction(f):
                 // An aggregate over aggregates has no rows of its own to read.

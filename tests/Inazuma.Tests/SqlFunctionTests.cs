@@ -77,6 +77,16 @@ public sealed class SqlFunctionTests : IClassFixture<SqlFunctionTests.SqlData>
         Assert.True(difference is null, difference);
     }
 
+    /// <summary>A function of a list's items within another one's reads the item of both. (Polars does not run it.)</summary>
+    [Theory]
+    [InlineData("SELECT id, list_transform(a, x -> len(list_filter(a, y -> y < x))) AS a, list_transform(a, x -> list_sum(list_transform([1, 2], y -> y * x + id))) AS b FROM arrays ORDER BY id")]
+    [InlineData("SELECT id, list_filter(a, x -> list_contains(list_transform(a, y -> y = x + 1), true)) AS a FROM arrays ORDER BY id")]
+    public void AnItemOfTheListAround(string sql)
+    {
+        string? difference = SqlOracle.Difference(SqlOracle.DuckDbRows(_tables.Directory, sql), Rows(sql));
+        Assert.True(difference is null, difference);
+    }
+
     /// <summary>element_at is a map's value, map_contains_key whether it has a key, map() a map of computed keys and values; map_keys and map_values are lists.</summary>
     [Fact]
     public void MapFunctions_OfSparksNames()

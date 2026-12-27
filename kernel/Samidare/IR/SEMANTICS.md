@@ -333,7 +333,8 @@ Strict materialization then reports a null that reaches a non-nullable member.
 out for each item: it reads the item as the column `""`, and any other column as that of the row the list is of. `ListEval` gives the list of
 what the body gives, `ListFilter` that of the items it is true for, `ListAny` whether it is true for one of them, `ListAll`
 whether it is for every one (true of a list without items). A null answer of a condition is no true one. Of a null list
-each is null. A body inside a body reads the items of the innermost list and the row: the item of the list around has no name there. An aggregate in
+each is null. A body inside a body reads the item of its own list as `""` and that of the list around by a name of
+its own (`ScalarExprOps.elementName`; the Polars backend refuses that), beside the row. An aggregate in
 a body is one of the group's rows, not of the items (the Polars backend refuses it), and a subquery there reads no item.
 
 A body that may fail fails the query on an item that .NET would get to: `ListEval` and `ListFilter` read every item of a

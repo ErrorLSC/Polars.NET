@@ -465,7 +465,7 @@ internal sealed partial class PlanBinder
     private static int BindOrNone(Bound rows, ScalarExpr? e, string node) => e is null ? ExpressionBinder.None : rows.Expressions.Bind(e, rows.Scope, node);
 
     /// <summary>Whether an expression has a value of its own for each row: it reads a column, or a function of the rows' order, outside of every aggregate.</summary>
-    private static bool ReadsRow(ScalarExpr e) => e is ScalarExpr.Column { name.Length: > 0 } or ScalarExpr.Window || e is ScalarExpr.Function { func: { IsNUnique: false } f } && ScalarExprOps.isFrameFunction(f)
+    private static bool ReadsRow(ScalarExpr e) => e is ScalarExpr.Column c && ScalarExprOps.ElementOf(c.name) < 0 || e is ScalarExpr.Window || e is ScalarExpr.Function { func: { IsNUnique: false } f } && ScalarExprOps.isFrameFunction(f)
         || e is not (ScalarExpr.Aggregation or ScalarExpr.Function { func.IsNUnique: true }) && OfRow(e).Any(ReadsRow);
 
     /// <summary>The pipeline that reads what <paramref name="sink"/> makes of the rows of <paramref name="draft"/>, with which their stage ends.</summary>

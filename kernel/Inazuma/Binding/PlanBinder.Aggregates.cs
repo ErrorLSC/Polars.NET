@@ -244,7 +244,7 @@ internal sealed partial class PlanBinder
                 case ScalarExpr.Function { func.IsNUnique: true, args: [var values], returnType: var type }:
                     return DistinctCount(values, type, Map);
                 // (The item what is worked out for each reads.)
-                case ScalarExpr.Column { name: "" }:
+                case ScalarExpr.Column item when ScalarExprOps.ElementOf(item.name) >= 0:
                     return e;
                 case ScalarExpr.Column c:
                     Note($"{node}: column '{c.name}' beside aggregates: {ExactExpressions.Text(expression)}");

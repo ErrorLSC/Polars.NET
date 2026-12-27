@@ -207,6 +207,8 @@ internal static class PolarsScalarLowerer
     {
         switch (expr)
         {
+            case ScalarExpr.Column c when ScalarExprOps.ElementOf(c.name) > 0:
+                throw new NotSupportedException("A lambda over a list's items that reads the item of a lambda around it is not supported by the Polars engine: unnest the outer list (SelectMany) and group its rows again.");
             case ScalarExpr.Column c:
                 return PolarsWrapper.Col(c.name);
 
