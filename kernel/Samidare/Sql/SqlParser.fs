@@ -826,6 +826,30 @@ module internal SqlParser =
                 Some ignoreNulls
             else None
 
+        /// An argument of a function: an expression, or what is worked out for each item of a list (`x -> x + 1`, `(x, i) -> x`,
+        /// `lambda x: x + 1`).
+        member this.Argument() : SqlExpr =
+            let start = this.Peek.Span.Start
+            let isName ahead = match this.PeekAt(ahead).Kind with SqlTokenKind.Word | SqlTokenKind.QuotedIdentifier -> true | _ -> false
+            // The names between parentheses up to an arrow: `(x)`, `(x, i)`.
+            let rec named ahead = isName ahead && (if this.IsSymbol(",", ahead + 1) then named (ahead + 2) else this.IsSymbol(")", ahead + 1) && this.IsSymbol("->", ahead + 2))
+            let names () = this.CommaList(fun () -> this.Identifier "as the name of an item")
+            if dialect.IsSpark then this.Expression()
+            elif isName 0 && this.IsSymbol("->", 1) then
+                let item = this.Identifier "as the name of an item"
+                this.Advance() |> ignore
+                this.Node(SqlExprKind.Lambda([ item ], this.Expression()), start)
+            elif this.IsSymbol "(" && named 1 then
+                let items = this.Parenthesized names
+                this.Advance() |> ignore
+                this.Node(SqlExprKind.Lambda(items, this.Expression()), start)
+            elif this.IsWord "LAMBDA" && isName 1 && (this.IsSymbol(":", 2) || this.IsSymbol(",", 2)) then
+                this.Advance() |> ignore
+                let items = names ()
+                this.ExpectSymbol(":", "after the names of a lambda")
+                this.Node(SqlExprKind.Lambda(items, this.Expression()), start)
+            else this.Expression()
+
         member this.FunctionCall(name: SqlName, start: int) : SqlExpr =
             let distinct, star, arguments, orderBy, inside =
                 this.Parenthesized(fun () ->
@@ -839,7 +863,7 @@ module internal SqlParser =
                             else
                                 this.AcceptWord "ALL" |> ignore
                                 false
-                        let arguments = this.CommaList(fun () -> this.Expression())
+                        let arguments = this.CommaList(fun () -> this.Argument())
                         // The order an aggregate reads its rows in: `array_agg(x ORDER BY y DESC, z)`.
                         let orderBy =
                             if this.IsWord "ORDER" && this.IsWord("BY", 1) then

@@ -142,6 +142,9 @@ and [<RequireQualifiedAccess>] internal SqlExprKind =
     /// `x[low:high]`: a list's items from the one numbered `low` (from 1; the first when left out) to the one numbered
     /// `high` (the last when left out), both of them in.
     | Slice of SqlExpr * low: SqlExpr option * high: SqlExpr option
+    /// `x -> body`, `(x, i) -> body` or `lambda x: body`: what a function works out for each item of a list, named x in the
+    /// body (an argument of list_transform and list_filter alone; not in SparkExpression).
+    | Lambda of parameters: SqlIdentifier list * body: SqlExpr
 
 /// A function call: `f(a, b)`, `count(DISTINCT x)`, `count(*)`, with OVER for a window function.
 and internal SqlFunctionCall =

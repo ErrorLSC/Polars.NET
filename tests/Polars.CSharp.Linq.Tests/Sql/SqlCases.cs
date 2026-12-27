@@ -145,6 +145,12 @@ public static class SqlCases
         "SELECT id, a || [7, 8] AS a, [0] || a AS b, a || a AS c, s || ['z'] AS f, a || NULL AS j, a || CAST([] AS INTEGER[]) AS k, len(a || [i]) AS l FROM arrays ORDER BY id",
         "SELECT id, list_concat(a, [id], a) AS a, array_concat(d, d) AS b, list_cat(s, s) AS c, array_cat([id], [i]) AS e FROM arrays WHERE id <> 3 ORDER BY id",
         "SELECT g, list_sort(array_agg(o) || [9]) AS a FROM t GROUP BY g ORDER BY g",
+        // What is worked out for each item: values, conditions (a NULL one leaves the item out), one inside another, of a group's list, named as a column is.
+        "SELECT id, list_transform(a, x -> x * 2 + 1) AS a, list_filter(a, x -> x > 1) AS b, list_transform(s, t -> upper(t)) AS c, list_filter(d, (v) -> v >= 1.5) AS e, list_transform(a, x -> x IS NULL) AS f, array_transform(a, id -> id + 1) AS h FROM arrays ORDER BY id",
+        "SELECT id, len(list_filter(a, x -> x % 2 = 1)) AS a, list_sum(list_transform(a, x -> CASE WHEN x > 2 THEN x ELSE 0 END)) AS b, list_transform(list_filter(a, x -> x IS NOT NULL), y -> y * y) AS c, list_filter(s, x -> x <> 'x')[1] AS e FROM arrays ORDER BY id",
+        "SELECT id FROM arrays WHERE list_contains(list_transform(a, x -> x > 2), true) ORDER BY id",
+        "SELECT g, list_transform(array_agg(o ORDER BY o), x -> x * 10) AS a, list_filter(array_agg(k ORDER BY k), x -> x > 5) AS b FROM t GROUP BY g ORDER BY g",
+        "SELECT id, list_transform(a, lambda x: x + 1) AS a, CASE WHEN id > 2 THEN list_filter(a, lambda x: x < 3) END AS b FROM arrays ORDER BY id",
         // Texts joined: a list's (NULL items left out, with their separators), a group's (no text that is not NULL: NULL).
         "SELECT id, array_to_string(s, '-') AS a, array_to_string(s, '') AS b, array_to_string(list_reverse(s), ', ') AS c, array_to_string(['x', NULL, 'y', NULL], '+') AS e FROM arrays WHERE id <> 6 ORDER BY id",
         "SELECT g, string_agg(s, '-') AS a, string_agg(s) AS b, listagg(s, '') AS c, string_agg(s, ', ') FILTER (WHERE o > 1) AS e, string_agg(CAST(k AS VARCHAR), '/') AS f FROM t GROUP BY g ORDER BY g",

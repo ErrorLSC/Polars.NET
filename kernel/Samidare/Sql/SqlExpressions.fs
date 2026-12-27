@@ -78,7 +78,11 @@ module internal SqlExpressions =
               "dayname"; "monthname"; "lcase"; "ucase"; "prefix"; "suffix"; "bit_length"; "cot"; "isinf"; "isfinite"
               "array_length"; "len"; "list_contains"; "array_contains"; "list_has"; "list_slice"; "array_slice"; "list_reverse"; "array_reverse"
               "list_sort"; "array_sort"; "list_reverse_sort"; "array_reverse_sort"; "list_distinct"; "array_distinct"
-              "list_min"; "list_max"; "list_sum"; "list_avg"; "array_to_string"; "list_concat"; "array_concat"; "list_cat"; "array_cat" ]
+              "list_min"; "list_max"; "list_sum"; "list_avg"; "array_to_string"; "list_concat"; "array_concat"; "list_cat"; "array_cat"
+              "list_transform"; "array_transform"; "list_apply"; "array_apply"; "list_filter"; "array_filter" ]
+
+    /// Functions of a list and of what is worked out for each item of it (`x -> x + 1`).
+    let private itemNames = set [ "list_transform"; "array_transform"; "list_apply"; "array_apply"; "list_filter"; "array_filter" ]
 
     let private functionName (call: SqlFunctionCall) =
         match call.Name with
@@ -94,6 +98,8 @@ module internal SqlExpressions =
     let rec containsAggregate (e: SqlExpr) : bool =
         match e.Kind with
         | SqlExprKind.Function call when isAggregateCall call -> true
+        // (One in what is worked out for each item of a list is refused there: it makes no groups of the query's rows.)
+        | SqlExprKind.Lambda _ -> false
         | SqlExprKind.Function call ->
             call.Arguments |> List.exists containsAggregate
             || call.OrderBy |> List.exists (fun o -> containsAggregate o.Expr)
@@ -120,6 +126,7 @@ module internal SqlExpressions =
         | SqlExprKind.IsDistinctFrom(a, b, _) -> [ a; b ]
         | SqlExprKind.MapLiteral entries -> entries |> List.collect (fun (k, v) -> [ k; v ])
         | SqlExprKind.ArrayLiteral items -> items
+        | SqlExprKind.Lambda(_, body) -> [ body ]
         | SqlExprKind.Slice(a, low, high) -> a :: Option.toList low @ Option.toList high
         | SqlExprKind.Between(a, b, c, _) -> [ a; b; c ]
         | SqlExprKind.InList(a, items, _) -> a :: items
@@ -734,6 +741,8 @@ module internal SqlExpressions =
             let values, itemType = unifyAll binder (items |> List.map (fun i -> i.Span)) "combine list items of" (items |> List.map (bind binder))
             if SqlTypes.isNull itemType then fail binder span "A list of NULLs has no item type" (Some "Give it one: CAST([NULL] AS INTEGER[]).")
             listValue binder span (values |> List.map (fun v -> v.Expr)) itemType
+        | SqlExprKind.Lambda _ ->
+            fail binder span "A function of each item (x -> ...) is no value of its own" (Some "It is the second argument of list_transform(list, x -> ...) and list_filter(list, x -> ...).")
         | SqlExprKind.MapLiteral [] ->
             fail binder span "MAP {} has no key and value types" (Some "Give the map entries (MAP {'k': 1}), or read empty maps from a table.")
         | SqlExprKind.MapLiteral entries ->
@@ -1548,9 +1557,63 @@ module internal SqlExpressions =
         | Some mapType -> value (SqlMaps.construct (List.zip (keyValues |> List.map (fun k -> k.Expr)) (valueValues |> List.map (fun v -> v.Expr))) mapType) mapType
         | None -> fail binder span $"A map of {SqlTypes.display keyType} keys and {SqlTypes.display valueType} values is not supported" None
 
+    /// `list_transform(list, x -> value)`: the value of each item, in order; `list_filter(list, x -> condition)`: the items the
+    /// condition is true for (not those it is false or NULL for). NULL for a NULL list. The body reads its item alone.
+    and private ofItems (binder: SqlBinder) (span: SqlSpan) (name: string) (call: SqlFunctionCall) : SqlValue =
+        let list, item, body, bodySpan =
+            match call.Arguments with
+            | [ list; { Kind = SqlExprKind.Lambda([ item ], body) } as lambda ] -> list, item, body, lambda.Span
+            | [ _; { Kind = SqlExprKind.Lambda(_, _) } as lambda ] ->
+                fail binder lambda.Span $"{name}() works out a value for each item, by one name; the item's number (a second name) is not supported yet" (Some "Write x -> ...")
+            | [ _; other ] -> fail binder other.Span $"{name}() takes a list and what is worked out for each item of it" (Some $"Write {name}(list, x -> ...).")
+            | arguments -> fail binder span $"{name}() takes 2 argument(s), not {arguments.Length}" (Some $"Write {name}(list, x -> ...).")
+        let filters = name.EndsWith "filter"
+        let l = bind binder list
+        match SqlTypes.classify l.Type with
+        | SqlTypeClass.Null -> nullOf LogicalTypes.Null
+        | SqlTypeClass.List itemType ->
+            let scope =
+                { Relations = [ { Name = None; Columns = [ { Name = item.Text; Internal = ""; Type = itemType; Unqualified = true } ] } ]
+                  Outer = None }
+            // A name that is not the item's, but one from around: said so, and not that there is none.
+            let rec names (items: SqlIdentifier list) (e: SqlExpr) =
+                match e.Kind with
+                | SqlExprKind.Column written when not (items |> List.exists (fun i -> SqlNames.matches written.Head i.Text)) ->
+                    match SqlNames.resolve binder.Scope written with
+                    | SqlResolution.Found _
+                    | SqlResolution.Ambiguous _ ->
+                        let shown = written |> List.map (fun p -> p.Text) |> String.concat "."
+                        fail binder e.Span $"{shown} is not the item: what is worked out for each item of a list reads the item ({item.Text}) alone here" (Some "Unnest the list beside the row's columns, and aggregate the items again.")
+                    | _ -> ()
+                | SqlExprKind.Lambda(inner, body) -> names (items @ inner) body
+                | SqlExprKind.ScalarSubquery _
+                | SqlExprKind.Exists _
+                | SqlExprKind.InSubquery _
+                | SqlExprKind.Quantified _ -> fail binder e.Span "A subquery for each item of a list is not supported" (Some "Unnest the list, and join.")
+                | _ -> children e |> List.iter (names items)
+            names [ item ] body
+            let inner =
+                { binder with
+                    Scope = scope
+                    Aggregates = SqlAggregates.Refused "for each item of a list"
+                    WindowsRefused = Some "for each item of a list" }
+            let made = bind inner body
+            if filters then
+                match SqlTypes.classify made.Type with
+                | SqlTypeClass.Boolean
+                | SqlTypeClass.Null -> ()
+                | _ -> fail binder body.Span $"{name}() takes a condition, not {SqlTypes.display made.Type}" None
+                value (ScalarExpr.Function(ScalarFunction.ListFilter, [ l.Expr; ScalarExpr.Cast(made.Expr, LogicalTypes.Boolean, false) ], l.Type)) l.Type
+            elif SqlTypes.isNull made.Type then fail binder bodySpan "A list of NULLs has no item type" (Some $"Give the value one: CAST(NULL AS INTEGER).")
+            else
+                let t = LogicalType.ListOf made.Type
+                value (ScalarExpr.Function(ScalarFunction.ListEval, [ l.Expr; made.Expr ], t)) t
+        | _ -> fail binder list.Span $"{name}() takes a list, not {SqlTypes.display l.Type}" None
+
     and private scalarFunction (binder: SqlBinder) (span: SqlSpan) (name: string) (call: SqlFunctionCall) : SqlValue =
         if call.Distinct then fail binder span $"DISTINCT is for aggregates, not {name}()" None
         if call.Star then fail binder span $"{name}(*) is not a function call; only count(*) is" None
+        if itemNames.Contains name then ofItems binder span name call else
         let args = call.Arguments |> List.map (bind binder)
         let arity (counts: int list) =
             if not (counts |> List.contains args.Length) then

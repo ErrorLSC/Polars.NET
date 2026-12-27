@@ -182,6 +182,10 @@ module internal SqlQueries =
             | SqlExprKind.MapLiteral entries -> SqlExprKind.MapLiteral(entries |> List.map (fun (k, v) -> s k, s v))
             | SqlExprKind.ArrayLiteral items -> SqlExprKind.ArrayLiteral(items |> List.map s)
             | SqlExprKind.Slice(a, low, high) -> SqlExprKind.Slice(s a, Option.map s low, Option.map s high)
+            // (The item's name is the item's in the body, whatever else has it.)
+            | SqlExprKind.Lambda(parameters, body) ->
+                let isItem (written: SqlName) = parameters |> List.exists (fun p -> SqlNames.matches written.Head p.Text)
+                SqlExprKind.Lambda(parameters, rewrite (fun written -> if isItem written then None else f written) window body)
             | SqlExprKind.Function call ->
                 SqlExprKind.Function
                     { call with

@@ -103,6 +103,10 @@ module internal SqlFormat =
         | SqlExprKind.Slice(target, low, high) ->
             let bound (e: SqlExpr option) = e |> Option.map expression |> Option.defaultValue ""
             $"({expression target}[{bound low}:{bound high}])"
+        | SqlExprKind.Lambda(parameters, body) ->
+            match parameters with
+            | [ item ] -> $"{name item} -> {expression body}"
+            | _ -> "(" + (parameters |> List.map name |> join ", ") + $") -> {expression body}"
         | SqlExprKind.MapLiteral entries ->
             "MAP {" + (entries |> List.map (fun (k, v) -> $"{expression k}: {expression v}") |> join ", ") + "}"
         | SqlExprKind.Function call ->
