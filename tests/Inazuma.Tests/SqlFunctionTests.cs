@@ -46,6 +46,7 @@ public sealed class SqlFunctionTests : IClassFixture<SqlFunctionTests.SqlData>
     [MemberData(nameof(SqlCases.Arrays), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.PartitionLists), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.Series), MemberType = typeof(SqlCases))]
+    [MemberData(nameof(SqlCases.SeriesOfRows), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.Vectors), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.Unsigned), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.Structs), MemberType = typeof(SqlCases))]
@@ -184,6 +185,34 @@ public sealed class SqlFunctionTests : IClassFixture<SqlFunctionTests.SqlData>
         Assert.Equal([[131073L, 131072L * 131073]], Rows("SELECT count(*), sum(i) * 2 FROM generate_series(131072) g(i)"));
     }
 
+    /// <summary>What is wrong with a row's numbers fails the query as it runs, where the row is reached: a step of 0, a number the type named does not hold, lists beyond what a block holds.</summary>
+    [Theory]
+    [InlineData("SELECT id, j FROM arrays, range(5, 1, id - 3) g(j)", "The step of range(5, 1, 0) is 0")]
+    [InlineData("SELECT generate_series(1, 5, id - 3) FROM arrays", "The step of generate_series(1, 5, 0) is 0")]
+    [InlineData("SELECT count(*) FROM arrays, range(-9223372036854775807, 9223372036854775807 - id) g(j)", "More numbers than a BIGINT counts: range(-9223372036854775807, 9223372036854775806, 1)")]
+    [InlineData("SELECT range(id * 100000000) FROM arrays", "have more than 134217728 numbers in one block")]
+    [InlineData("SELECT j FROM arrays, range(id * 100, type := TINYINT) g(j)", "overflow")]
+    [InlineData("SELECT range(id * 100, type := TINYINT) FROM arrays", "overflow")]
+    public void ASeriesOfARow_FailsWhereItIsNone(string sql, string message)
+    {
+        Assert.Contains(message, Assert.ThrowsAny<Exception>(() => Rows(sql)).Message);
+        Assert.NotEmpty(Rows(sql.Replace("FROM arrays", "FROM (SELECT * FROM arrays WHERE id = 1) arrays").Replace("id * 100000000", "id").Replace("-9223372036854775807,", "9223372036854775800,")));
+        // Of a row that is not reached nothing fails.
+        if (sql.StartsWith("SELECT range(id * 100000000)", StringComparison.Ordinal)) Assert.NotEmpty(Rows("SELECT CASE WHEN id < 1 THEN range(id * 100000000) END FROM arrays"));
+    }
+
+    /// <summary>A row's numbers in FROM are made a block at a time, no list of them: more than a list holds, the first of them alone where no more are read; of the type named.</summary>
+    [Fact]
+    public void ARowsNumbers_AreNoList()
+    {
+        Assert.Equal([[1, 0L], [1, 1L]], Rows("SELECT id, j FROM arrays, range(id * 10000000000) g(j) LIMIT 2"));
+        Assert.Equal([[200000000L, 199999999L]], Rows("SELECT count(*), max(i) FROM (SELECT 200000000 AS n) t, range(n) g(i)"));
+        Assert.Equal([[1, (sbyte)-1], [1, (sbyte)0]], Rows("SELECT id, j FROM arrays, generate_series(-id, 0, type := TINYINT) g(j) WHERE id = 1 ORDER BY j"));
+        Assert.Equal([[new object?[] { (short)1, (short)2 }]], Rows("SELECT range(id, 3, type := SMALLINT) FROM arrays WHERE id = 1"));
+        Assert.Equal([[long.MaxValue - 1], [long.MaxValue]], Rows("SELECT j FROM arrays, generate_series(9223372036854775807 - id, 9223372036854775807) g(j) WHERE id = 1 ORDER BY j"));
+        Assert.Equal([[-long.MaxValue], [0L], [long.MaxValue]], Rows("SELECT i FROM (SELECT 9223372036854775807 AS m) t, generate_series(-m, m, m) g(i) ORDER BY i"));
+    }
+
     /// <summary>The name of a series, or of UNNEST, is that of its one column too, unless a column has it.</summary>
     [Fact]
     public void TheNameOfAnItem_IsItsColumn()
@@ -210,13 +239,17 @@ public sealed class SqlFunctionTests : IClassFixture<SqlFunctionTests.SqlData>
     [InlineData("range(0, 200, type := TINYINT)", "range gives 199, which is outside the range of TINYINT")]
     [InlineData("generate_series(-1, 5, type := UBIGINT)", "generate_series gives -1, which is outside the range of UBIGINT")]
     [InlineData("range(CAST(300 AS TINYINT))", "300 is outside the range of TINYINT")]
-    [InlineData("range(CAST(2.7 AS INTEGER))", "range in FROM takes constants so far")]
     [InlineData("range(9223372036854775807 + 1)", "outside the range of BIGINT")]
     [InlineData("range(-9223372036854775807, 9223372036854775807)", "more than a table has")]
     [InlineData("range(3) g(a, b)", "range gives one column")]
     [InlineData("range(3) WITH ORDINALITY g(a, b, c)", "range WITH ORDINALITY gives two columns")]
-    [InlineData("arrays, range(id)", "range in FROM takes constants so far")]
-    [InlineData("range((SELECT 3))", "range in FROM takes constants so far")]
+    [InlineData("arrays, range(d)", "range takes whole numbers, not a value of type DECIMAL")]
+    [InlineData("arrays, range(id, 9, 0)", "The step of range is 0")]
+    [InlineData("arrays, range((SELECT max(o) FROM t WHERE t.o < arrays.id)) g(j)", "A subquery in range that reads a column of the tables to its left")]
+    [InlineData("arrays RIGHT JOIN range(id) g(j) ON g.j = id", "A RIGHT JOIN cannot take range")]
+    [InlineData("arrays LEFT JOIN range(id) g(j) ON g.j = 1", "A LEFT JOIN with range takes the condition ON TRUE")]
+    [InlineData("arrays JOIN generate_series(id) g(id) USING (id)", "generate_series is not joined with USING")]
+    [InlineData("(SELECT range(row_number() OVER (ORDER BY id), 5) FROM arrays) q", "A window function in range() is not supported")]
     public void ASeriesThatIsNone_IsRefusedByName(string from, string message) =>
         Assert.Contains(message, Assert.Throws<SqlException>(() => Rows($"SELECT * FROM {from}")).Message);
 

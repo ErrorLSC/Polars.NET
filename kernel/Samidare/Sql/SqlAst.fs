@@ -155,6 +155,8 @@ and [<RequireQualifiedAccess>] internal SqlExprKind =
     | MapLiteral of entries: (SqlExpr * SqlExpr) list
     /// `ARRAY[a, b]` or `[a, b]`: a list of the items, in order (not in SparkExpression).
     | ArrayLiteral of items: SqlExpr list
+    /// `range(1, 9, 2)` and `generate_series(...)` as a value: the list of the numbers.
+    | Series of SqlSeries
     /// `x[low:high]`: a list's items from the one numbered `low` (from 1; the first when left out) to the one numbered
     /// `high` (the last when left out), both of them in.
     | Slice of SqlExpr * low: SqlExpr option * high: SqlExpr option
@@ -289,7 +291,10 @@ and [<RequireQualifiedAccess>] internal SqlJoinCondition =
 
 /// The numbers `range(stop)`, `range(start, stop)` and `range(start, stop, step)` name, without the stop, or with `includesStop`
 /// (`generate_series`) up to it: BIGINTs, or of the type `type := INTEGER` names. WITH ORDINALITY: beside each its number, from 1.
-and internal SqlSeries = { IncludesStop: bool; Arguments: SqlExpr list; Type: SqlTypeName option; Ordinality: bool }
+and internal SqlSeries =
+    { IncludesStop: bool; Arguments: SqlExpr list; Type: SqlTypeName option; Ordinality: bool }
+
+    member this.Name = if this.IncludesStop then "generate_series" else "range"
 
 and [<RequireQualifiedAccess>] internal SqlTableRef =
     | Table of name: SqlName * alias: SqlTableAlias option * span: SqlSpan
@@ -303,7 +308,7 @@ and [<RequireQualifiedAccess>] internal SqlTableRef =
     /// of a LEFT JOIN ... ON TRUE). Several lists lie side by side, a column for each, as long as the longest of them.
     /// WITH ORDINALITY: beside each item its number in the list, from 1.
     | Unnest of SqlExpr list * ordinality: bool * alias: SqlTableAlias option * span: SqlSpan
-    /// `range(...)` and `generate_series(...) [AS] alias(column)`.
+    /// `range(...)` and `generate_series(...) [AS] alias(column)`: the numbers as rows. They may be of the values of the FROM items to its left, as UNNEST's list.
     | Series of SqlSeries * alias: SqlTableAlias option * span: SqlSpan
     | Join of left: SqlTableRef * right: SqlTableRef * kind: SqlJoinKind * condition: SqlJoinCondition * span: SqlSpan
 

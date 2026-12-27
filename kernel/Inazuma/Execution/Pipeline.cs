@@ -32,9 +32,10 @@ internal sealed unsafe record Literal(IArrowType Type, StorageType Storage, byte
 /// Where a pipeline ends in a column of lists (<see cref="LogicalPlan.Explode"/>), those of the register <paramref name="Lists"/>: the next
 /// one takes, for each item of a row's list, the row's columns and, behind them, the item (where it reads it: <paramref name="Items"/>).
 /// A list without items gives one row without an item where <paramref name="EmptyAsNull"/>, a null list where <paramref name="KeepNulls"/>,
-/// else none.
+/// else none. With <paramref name="Counts"/> the register holds a number for each row, and stands for the list of the numbers from 0 up to it
+/// (<see cref="ScalarFunction.ListIndices"/>), which is never made.
 /// </summary>
-internal sealed record ExplodeEnd(int Lists, bool EmptyAsNull, bool KeepNulls, bool Items);
+internal sealed record ExplodeEnd(int Lists, bool EmptyAsNull, bool KeepNulls, bool Items, bool Counts = false);
 
 /// <summary>
 /// A column a pipeline reads: its place among those of the source, the stage or the pipelines before it, its type, and the

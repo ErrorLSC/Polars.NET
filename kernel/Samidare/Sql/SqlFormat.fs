@@ -99,6 +99,7 @@ module internal SqlFormat =
                 builder.Append(" WHEN ").Append(expression test).Append(" THEN ").Append(expression value) |> ignore
             otherwise |> Option.iter (fun o -> builder.Append(" ELSE ").Append(expression o) |> ignore)
             builder.Append(" END)").ToString()
+        | SqlExprKind.Series s -> series s
         | SqlExprKind.Cast(operand, t, isTry) -> $"""{(if isTry then "TRY_CAST" else "CAST")}({expression operand} AS {typeName t})"""
         | SqlExprKind.Extract(field, operand) -> $"EXTRACT({field} FROM {expression operand})"
         | SqlExprKind.Subscript(target, key) -> $"({expression target}[{expression key}])"
@@ -177,6 +178,10 @@ module internal SqlFormat =
             | SqlNullOrder.Last -> " NULLS LAST"
         expression item.Expr + direction + nulls
 
+    and private series (s: SqlSeries) =
+        let arguments = (s.Arguments |> List.map expression) @ (s.Type |> Option.toList |> List.map (fun t -> "type := " + typeName t))
+        s.Name + "(" + join ", " arguments + ")"
+
     and private alias (a: SqlTableAlias option) =
         match a with
         | None -> ""
@@ -190,8 +195,7 @@ module internal SqlFormat =
         | SqlTableRef.Lateral(q, a, _) -> "LATERAL (" + query q + ")" + alias a
         | SqlTableRef.Unnest(e, ordinality, a, _) -> "UNNEST(" + (e |> List.map expression |> join ", ") + ")" + (if ordinality then " WITH ORDINALITY" else "") + alias a
         | SqlTableRef.Series(s, a, _) ->
-            let arguments = (s.Arguments |> List.map expression) @ (s.Type |> Option.toList |> List.map (fun t -> "type := " + typeName t))
-            (if s.IncludesStop then "generate_series(" else "range(") + join ", " arguments + ")" + (if s.Ordinality then " WITH ORDINALITY" else "") + alias a
+            series s + (if s.Ordinality then " WITH ORDINALITY" else "") + alias a
         | SqlTableRef.Join(left, right, kind, condition, _) ->
             let kindText =
                 match kind with

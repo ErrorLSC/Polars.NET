@@ -3,6 +3,7 @@ using System.Runtime.InteropServices;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Builders;
+using Kaminari.Sazanami.Kernels;
 
 namespace Kaminari.Sazanami.Arrow.Compute;
 
@@ -14,13 +15,13 @@ internal static class RowNumbers
 {
     /// <summary>The numbers <paramref name="start"/>, <paramref name="start"/> + 1, … of <paramref name="length"/> rows.</summary>
     public static IArrowArray Range(long start, int length)
-        => Series(Int64Type.Default, start, 1, length);
+        => SeriesOf(Int64Type.Default, start, 1, length);
 
     /// <summary>
     /// The numbers <paramref name="first"/>, <paramref name="first"/> + <paramref name="step"/>, … as <paramref name="length"/> integers of
     /// <paramref name="type"/>, which holds them all.
     /// </summary>
-    public static IArrowArray Series(IArrowType type, long first, long step, int length)
+    public static IArrowArray SeriesOf(IArrowType type, long first, long step, int length)
     {
         return type switch
         {
@@ -38,24 +39,9 @@ internal static class RowNumbers
         IArrowArray Of<T>() where T : unmanaged, IBinaryInteger<T>
         {
             using var builder = new NativeFixedWidthBuilder<T>(type);
-            Fill(builder.AppendSlots(length), T.CreateTruncating(first), T.CreateTruncating(step));
+            Series.Fill(builder.AppendSlots(length), T.CreateTruncating(first), T.CreateTruncating(step));
             return builder.ExportArray();
         }
-    }
-
-    // (What is added behind the last number may wrap: it is not written.)
-    private static void Fill<T>(Span<T> numbers, T first, T step) where T : unmanaged, IBinaryInteger<T>
-    {
-        int at = 0;
-        if (numbers.Length >= Vector<T>.Count)
-        {
-            Span<T> start = stackalloc T[Vector<T>.Count];
-            for (int i = 0; i < start.Length; i++, first = unchecked(first + step)) start[i] = first;
-            Vector<T> next = new(start), by = new(unchecked(step * T.CreateTruncating(Vector<T>.Count)));
-            for (; at <= numbers.Length - Vector<T>.Count; at += Vector<T>.Count, next += by) next.CopyTo(numbers[at..]);
-            first = next[0];
-        }
-        for (; at < numbers.Length; at++, first = unchecked(first + step)) numbers[at] = first;
     }
 
     /// <summary>

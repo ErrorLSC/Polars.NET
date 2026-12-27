@@ -33,7 +33,7 @@ internal sealed class SeriesBatchSource(SeriesSource series) : IBatchSource
             long at = _next;
             _next += length;
             return new(schema, columns.Select((column, c) => column == 0
-                ? RowNumbers.Series(schema.FieldsList[c].DataType, series.First + series.Step * at, series.Step, length)
+                ? RowNumbers.SeriesOf(schema.FieldsList[c].DataType, series.First + series.Step * at, series.Step, length)
                 : RowNumbers.Range(at + 1, length)), length);
         }
 

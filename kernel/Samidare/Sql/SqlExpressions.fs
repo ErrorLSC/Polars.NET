@@ -52,6 +52,20 @@ type internal SqlBinder =
       /// Why the engine does not run a window, as what follows the function's name, and what to write instead.
       WindowRefusal: ScalarExpr -> (string * string option) option }
 
+/// The numbers of range or generate_series as expressions over BIGINT: `First`, a `Step` apart, before `Stop` or up to it.
+type internal SqlSeriesNumbers =
+    { IncludesStop: bool; First: ScalarExpr; Stop: ScalarExpr; Step: ScalarExpr }
+
+    /// How many there are.
+    member this.Count =
+        ScalarExpr.Function(ScalarFunction.SeriesCount this.IncludesStop, [ this.First; this.Stop; this.Step; ScalarExprOps.unguarded ], LogicalTypes.Int64)
+
+    /// The number at an index, from 0.
+    member this.At(index: ScalarExpr) =
+        let isLiteral n (e: ScalarExpr) = (e = ScalarExpr.Literal(LiteralValue.Int64 n))
+        let distance = if isLiteral 1L this.Step then index else ScalarExpr.Binary(BinaryOp.Multiply, index, this.Step)
+        if isLiteral 0L this.First then distance else ScalarExpr.Binary(BinaryOp.Add, this.First, distance)
+
 /// Binds expressions (sql-frontend design, S2): names to columns, SQL's types and functions to the IR's.
 module internal SqlExpressions =
 
@@ -155,6 +169,7 @@ module internal SqlExpressions =
         | SqlExprKind.IsDistinctFrom(a, b, _) -> [ a; b ]
         | SqlExprKind.MapLiteral entries -> entries |> List.collect (fun (k, v) -> [ k; v ])
         | SqlExprKind.ArrayLiteral items -> items
+        | SqlExprKind.Series series -> series.Arguments
         | SqlExprKind.StructLiteral fields -> fields |> List.map snd
         | SqlExprKind.StructInsert(a, fields) -> a :: List.map snd fields
         | SqlExprKind.Lambda(_, body) -> [ body ]
@@ -943,6 +958,17 @@ module internal SqlExpressions =
             let values, itemType = unifyAll binder (items |> List.map (fun i -> i.Span)) "combine list items of" (bindTogether binder "combine list items of" items)
             if SqlTypes.isNull itemType then fail binder span "A list of NULLs has no item type" (Some "Give it one: CAST([NULL] AS INTEGER[]).")
             listValue (values |> List.map (fun v -> v.Expr)) itemType
+        | SqlExprKind.Series series ->
+            // The numbers as a list: worked out of their indices.
+            let numbers = seriesNumbers binder series
+            let numberType = seriesType binder series
+            if ScalarExprOps.containsWindow numbers.First || ScalarExprOps.containsWindow numbers.Step then
+                fail binder span $"A window function in {series.Name}() is not supported" (Some "Work it out in a query in FROM, and read its column.")
+            let indices = ScalarExpr.Function(ScalarFunction.ListIndices, [ numbers.Count ], LogicalType.ListOf LogicalTypes.Int64)
+            let number = { numbers with First = ScalarExprOps.elementsFromWithin numbers.First; Step = ScalarExprOps.elementsFromWithin numbers.Step }.At(ScalarExpr.Column "")
+            let list = if number = ScalarExpr.Column "" then indices else ScalarExpr.Function(ScalarFunction.ListEval, [ indices; number ], LogicalType.ListOf LogicalTypes.Int64)
+            if LogicalPlanOps.subqueryReadsElement list then fail binder span "A subquery that reads the item is not supported: it is another one for each item of a list" (Some "Unnest the list, and join.")
+            castTo binder span span (value list (LogicalType.ListOf LogicalTypes.Int64)) (LogicalType.ListOf numberType) false
         | SqlExprKind.Lambda _ ->
             fail binder span "A function of each item (x -> ...) is no value of its own" (Some "It is the second argument of list_transform(list, x -> ...) and list_filter(list, x -> ...).")
         | SqlExprKind.MapLiteral [] ->
@@ -1992,6 +2018,35 @@ module internal SqlExpressions =
                 let t = LogicalType.ListOf made.Type
                 value (ScalarExpr.Function(ScalarFunction.ListEval, [ items; made.Expr ], t)) t
         | _ -> fail binder list.Span $"{name}() takes a list, not {SqlTypes.display l.Type}" None
+
+    /// What range or generate_series is given, as BIGINTs: refused where one is no whole number, or the step is 0 as it is written.
+    and internal seriesNumbers (binder: SqlBinder) (series: SqlSeries) : SqlSeriesNumbers =
+        let number (argument: SqlExpr) =
+            let v = bind binder argument
+            match v.Expr with
+            | _ when SqlTypes.isNull v.Type -> lit (LiteralValue.Null LogicalTypes.Int64)
+            | _ when not (SqlTypes.isInteger v.Type) ->
+                fail binder argument.Span $"{series.Name} takes whole numbers, not a value of type {SqlTypes.display v.Type}" (if SqlTypes.isNumeric v.Type then Some "Cast it: CAST(x AS BIGINT)." else None)
+            | ScalarExpr.Literal(LiteralValue.Int32 n) -> lit (LiteralValue.Int64(int64 n))
+            | _ -> (castTo binder argument.Span argument.Span v LogicalTypes.Int64 false).Expr
+        let first, stop, step =
+            match series.Arguments |> List.map number with
+            | [ stop ] -> lit (LiteralValue.Int64 0L), stop, lit (LiteralValue.Int64 1L)
+            | [ first; stop ] -> first, stop, lit (LiteralValue.Int64 1L)
+            | [ first; stop; step ] -> first, stop, step
+            | _ -> failwith "[Samidare Bug] A series of no numbers."
+        if step = lit (LiteralValue.Int64 0L) then
+            fail binder (List.last series.Arguments).Span $"The step of {series.Name} is 0" (Some "Its numbers never come to the stop: a step is above 0, or below it to count down.")
+        { IncludesStop = series.IncludesStop; First = first; Stop = stop; Step = step }
+
+    /// The type of the numbers of range or generate_series: an integer type.
+    and internal seriesType (binder: SqlBinder) (series: SqlSeries) : LogicalType =
+        match series.Type with
+        | None -> LogicalTypes.Int64
+        | Some written ->
+            match SqlTypes.ofTypeName written with
+            | Some known when (SeriesSource.Bounds known).IsSome -> known
+            | _ -> fail binder written.Span $"The numbers of {series.Name} are of an integer type" (Some "type := INTEGER, or TINYINT, SMALLINT, BIGINT and those without a sign.")
 
     /// `list_zip(a, b, ...)`, which the parser gives as a struct of the lists by their names: structs of their first items, of their second ones, ..., as many as
     /// the longest list has, or with TRUE behind them as the shortest. Lists that are all NULL give a list without items.

@@ -193,6 +193,20 @@ internal sealed partial class ExpressionBinder
                 if (ItemOf(TypeOf(lists)) is null) return null;
                 return Made(e, new ListType(Int64Type.Default), [lists], target => new ListNumbersStep(target, lists));
             }
+            case ScalarExpr.Function { func.IsListIndices: true, args: [var count] }:
+            {
+                int counts = Bind(count, node);
+                if (counts == None) return None;
+                if (TypeOf(counts) is not (Int64Type or NullType)) return null;
+                return Failing(e, new ListType(Int64Type.Default), [counts], true, true, 0, node, (target, active, _) => new ListIndicesStep(target, counts, active!));
+            }
+            case ScalarExpr.Function { func: ScalarFunction.SeriesCount { includesStop: var includesStop }, args: [var from, var to, var by, var guard] } when IsTrue(guard):
+            {
+                int first = Bind(from, node), stop = Bind(to, node), step = Bind(by, node);
+                if (first == None || stop == None || step == None) return None;
+                if (((int[])[first, stop, step]).Any(r => TypeOf(r) is not (Int64Type or NullType))) return null;
+                return Failing(e, Int64Type.Default, [first, stop, step], true, true, 0, node, (target, active, shown) => new SeriesCountStep(target, first, stop, step, includesStop, active, shown));
+            }
             // (The fields are named by the arguments' aliases, as a struct's: InRegisters.)
             case ScalarExpr.Function { func: ScalarFunction.ListZip { shortest: var shortest }, args: var named } when named.Length > 0 && named.All(static field => field is ScalarExpr.Alias):
             {
@@ -530,7 +544,7 @@ internal sealed partial class ExpressionBinder
     {
         ScalarExpr.Function { func: { IsMapOf: true } or { IsMapKeys: true } or { IsMapValues: true } or { IsAsStruct: true } or { IsListOf: true } or { IsListEval: true } or { IsListFilter: true }
             or { IsListHead: true } or { IsListTail: true } or { IsListSlice: true } or { IsListReverse: true } or { IsListSort: true } or { IsListUnique: true }
-            or { IsListIntersection: true } or { IsListUnion: true } or { IsListDifference: true } or { IsListConcat: true } or { IsListZip: true } or { IsListNumbers: true } or { IsListFlatten: true } or { IsMapOfEntries: true } } => true,
+            or { IsListIntersection: true } or { IsListUnion: true } or { IsListDifference: true } or { IsListConcat: true } or { IsListZip: true } or { IsListNumbers: true } or { IsListIndices: true } or { IsListFlatten: true } or { IsMapOfEntries: true } } => true,
         ScalarExpr.Cast { targetType: var to } when Written(to) is NestedType => true,
         ScalarExpr.Function { func.IsCheckedCast: true, returnType: LogicalType.Arrow { arrowType: NestedType } } => true,
         ScalarExpr.Literal { value: LiteralValue.Null none } when Written(none.DataType) is NestedType => true,

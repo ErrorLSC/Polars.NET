@@ -505,12 +505,11 @@ module internal SqlParser =
                 let ordinality = this.WithOrdinality()
                 let alias = this.Alias "for the rows of UNNEST"
                 SqlTableRef.Unnest(lists, ordinality, alias, this.SpanFrom start)
-            elif not dialect.IsSpark && (this.IsWord "RANGE" || this.IsWord "GENERATE_SERIES") && this.IsSymbol("(", 1) then
-                let includesStop = this.Advance().Text.Equals("GENERATE_SERIES", StringComparison.OrdinalIgnoreCase)
-                let arguments, numberType = this.SeriesArguments(if includesStop then "generate_series" else "range")
+            elif this.AtSeries() then
+                let series = this.Series()
                 let ordinality = this.WithOrdinality()
                 let alias = this.Alias "for a series"
-                SqlTableRef.Series({ IncludesStop = includesStop; Arguments = arguments; Type = numberType; Ordinality = ordinality }, alias, this.SpanFrom start)
+                SqlTableRef.Series({ series with Ordinality = ordinality }, alias, this.SpanFrom start)
             else
                 let name = this.Name "for a table"
                 if this.IsSymbol "(" then
@@ -820,6 +819,7 @@ module internal SqlParser =
                 let call = [ { Text = word.Text.ToLowerInvariant(); Quoted = false; Span = word.Span } ]
                 let arguments = this.Node(SqlExprKind.StructLiteral named, start) :: shortest
                 this.Node(SqlExprKind.Function { Name = call; Distinct = false; Star = false; Arguments = arguments; OrderBy = []; IgnoreNulls = false; Filter = None; Over = None }, start)
+            | SqlTokenKind.Word when this.AtSeries() -> this.Node(SqlExprKind.Series(this.Series()), start)
             | SqlTokenKind.Word when not dialect.IsSpark && this.IsWord "UNNEST" && this.IsSymbol("(", 1) ->
                 let word = this.Advance()
                 let name = [ { Text = word.Text; Quoted = false; Span = word.Span } ]
@@ -915,8 +915,12 @@ module internal SqlParser =
                 this.Advance() |> ignore
             ordinality
 
-        /// The arguments of range or generate_series: one to three numbers, and `type := INTEGER` behind them.
-        member private this.SeriesArguments(name: string) : SqlExpr list * SqlTypeName option =
+        member private this.AtSeries() = not dialect.IsSpark && (this.IsWord "RANGE" || this.IsWord "GENERATE_SERIES") && this.IsSymbol("(", 1)
+
+        /// range(...) or generate_series(...): one to three numbers, and `type := INTEGER` behind them.
+        member private this.Series() : SqlSeries =
+            let includesStop = this.Advance().Text.Equals("GENERATE_SERIES", StringComparison.OrdinalIgnoreCase)
+            let name = if includesStop then "generate_series" else "range"
             let opening = this.Peek.Span
             let arguments =
                 this.Parenthesized(fun () ->
@@ -933,7 +937,7 @@ module internal SqlParser =
             if types.Length > 1 then this.Fail($"{name} is given its type twice", types.[1].Span)
             if numbers.IsEmpty || numbers.Length > 3 then
                 this.Fail($"{name} takes one to three numbers, not {numbers.Length}", opening, $"{name}(stop), {name}(start, stop) or {name}(start, stop, step).")
-            numbers, List.tryHead types
+            { IncludesStop = includesStop; Arguments = numbers; Type = List.tryHead types; Ordinality = false }
 
         /// The arguments of UNNEST, in FROM and in SELECT.
         member private this.ListsToUnnest() : SqlExpr list =

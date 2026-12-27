@@ -192,6 +192,7 @@ module internal SqlQueries =
             | SqlExprKind.Subscript(a, k) -> SqlExprKind.Subscript(s a, s k)
             | SqlExprKind.MapLiteral entries -> SqlExprKind.MapLiteral(entries |> List.map (fun (k, v) -> s k, s v))
             | SqlExprKind.ArrayLiteral items -> SqlExprKind.ArrayLiteral(items |> List.map s)
+            | SqlExprKind.Series series -> SqlExprKind.Series { series with Arguments = List.map s series.Arguments }
             | SqlExprKind.Field(a, field) -> SqlExprKind.Field(s a, field)
             | SqlExprKind.StructLiteral fields -> SqlExprKind.StructLiteral(fields |> List.map (fun (name, v) -> name, s v))
             | SqlExprKind.StructInsert(a, fields) -> SqlExprKind.StructInsert(s a, fields |> List.map (fun (name, v) -> name, s v))
@@ -307,14 +308,23 @@ module internal SqlQueries =
         | FromNode.Lateral(left, _, _, rs, _) -> relationsOf left @ rs
         | FromNode.Unnest(left, _, relation) -> relationsOf left @ [ relation ]
 
+    /// A FROM item whose rows are each row's of the items to its left, by its name: UNNEST, and a series over a column.
+    let private (|PerRow|_|) (ref: SqlTableRef) : string option =
+        let rec readsColumn (e: SqlExpr) = e.Kind.IsColumn || SqlExpressions.children e |> List.exists readsColumn
+        match ref with
+        | SqlTableRef.Unnest _ -> Some "UNNEST"
+        | SqlTableRef.Series(series, _, _) when series.Arguments |> List.exists readsColumn -> Some series.Name
+        | _ -> None
+
     /// Whether a FROM item is, or joins, a LATERAL query.
     let rec private holdsLateral (ref: SqlTableRef) : bool =
         match ref with
         | SqlTableRef.Lateral _
-        | SqlTableRef.Unnest _ -> true
+        | PerRow _ -> true
         | SqlTableRef.Join(left, right, _, _, _) -> holdsLateral left || holdsLateral right
         | SqlTableRef.Table _
         | SqlTableRef.Series _
+        | SqlTableRef.Unnest _
         | SqlTableRef.Derived _ -> false
 
     /// The columns a conjunct reads of this row, the outer columns of its subqueries included.
@@ -719,8 +729,9 @@ module internal SqlQueries =
         | SqlTableRef.Lateral _ -> failwith "[Samidare Bug] A LATERAL query bound as a table of its own."
         | SqlTableRef.Unnest _ -> failwith "[Samidare Bug] UNNEST bound as a table of its own."
         | SqlTableRef.Series(series, alias, span) ->
-            let plan, relation = bindSeries t env series alias span
-            plan, [ relation ]
+            match bindSeries t env None series alias span false with
+            | FromNode.Leaf(plan, relations) -> plan, relations
+            | _ -> failwith "[Samidare Bug] A series that reads no row bound as one that does."
         | SqlTableRef.Join(left, right, kind, condition, span) ->
             let side (ref: SqlTableRef) =
                 if holdsLateral ref then
@@ -731,7 +742,7 @@ module internal SqlQueries =
                     bindTable t env ref
             match right with
             | SqlTableRef.Lateral(_, _, span) -> fail t span "A LATERAL query is not joined with USING" (Some "Write the condition with ON, or in the query's WHERE.")
-            | SqlTableRef.Unnest(_, _, _, span) -> fail t span "UNNEST is not joined with USING" (Some "Write CROSS JOIN UNNEST(...), or LEFT JOIN UNNEST(...) ON TRUE.")
+            | PerRow what -> fail t right.Span $"{what} is not joined with USING" (Some $"Write CROSS JOIN {what}(...), or LEFT JOIN {what}(...) ON TRUE.")
             | _ -> ()
             let lp, lr = side left
             let rp, rr = side right
@@ -803,104 +814,120 @@ module internal SqlQueries =
                 onJoin t kind (lp, lr) (rp, rr) conjuncts on.Span, relations
             | _, SqlJoinCondition.None -> fail t span "This join needs ON or USING" None
 
-    /// range or generate_series over constants: a table whose rows the backend makes.
-    and private bindSeries (t: SqlTranslation) (env: SqlEnvironment) (series: SqlSeries) (alias: SqlTableAlias option) (span: SqlSpan) : LogicalPlan * SqlRelation =
-        let name = if series.IncludesStop then "generate_series" else "range"
+    /// range or generate_series after the items to its left. Over constants alone a table whose rows the backend makes; else each row's numbers behind an
+    /// Explode: of the rows to the left where it reads them (`left`), of the one row there is where it reads none (a subquery's value).
+    /// (`keepsUnmatched`: a row without numbers stays, with NULLs.)
+    and private bindSeries (t: SqlTranslation) (env: SqlEnvironment) (left: FromNode option) (series: SqlSeries) (alias: SqlTableAlias option) (span: SqlSpan) (keepsUnmatched: bool) : FromNode =
+        let name = series.Name
         let where = $"in {name}"
-        let notConstant (at: SqlSpan) = fail t at $"{name} in FROM takes constants so far, not a value of a row or of a query" None
+        let relations = left |> Option.map relationsOf |> Option.defaultValue []
         let binder =
             { Text = t.Text
-              Scope = SqlScope.Empty
+              Scope = { Relations = relations; Outer = env.Outer }
               Aggregates = SqlAggregates.Refused where
               WindowsRefused = Some where
               Unnests = SqlUnnests.Refused where
               Subquery = subquery t env
               NextScope = t.NextScope
               WindowRefusal = t.WindowRefusal }
-        // The number an argument is; None: NULL.
-        let number (argument: SqlExpr) : Int128 option =
-            substitute (fun _ -> notConstant argument.Span) argument |> ignore
-            let v = SqlExpressions.bind binder argument
-            if not (SqlTypes.isInteger v.Type || SqlTypes.isNull v.Type) then
-                fail t argument.Span $"{name} takes whole numbers, not a value of type {SqlTypes.display v.Type}" None
-            let rec valueOf (e: ScalarExpr) : Int128 option =
-                let both a b (f: Int128 -> Int128 -> Int128) =
-                    match valueOf a, valueOf b with
-                    | Some a, Some b -> Some(f a b)
-                    | _ -> None
-                let castTo (toType: LogicalType) (outside: Int128 -> Int128 option) (inner: ScalarExpr) =
-                    match SeriesSource.Bounds toType with
-                    | Some(least, greatest) ->
-                        valueOf inner |> Option.bind (fun n -> if n < Int128.op_Implicit least || n > Int128.op_Implicit greatest then outside n else Some n)
-                    | None -> notConstant argument.Span
-                let refused (toType: LogicalType) (n: Int128) = fail t argument.Span $"{n} is outside the range of {SqlTypes.display toType}" None
-                match e with
-                | ScalarExpr.Literal(LiteralValue.Null _) -> None
-                | ScalarExpr.Literal(LiteralValue.Int32 n) -> Some(Int128.op_Implicit n)
-                | ScalarExpr.Literal(LiteralValue.Int64 n) -> Some(Int128.op_Implicit n)
-                | ScalarExpr.Literal(LiteralValue.UInt64 n) -> Some(Int128.op_Implicit n)
-                // (TRY_CAST of a number the type does not hold is NULL.)
-                | ScalarExpr.Function(ScalarFunction.NarrowOrNull, [ inner ], toType) -> castTo toType (fun _ -> None) inner
-                | ScalarExpr.Function(ScalarFunction.CheckedNarrow, inner :: _, toType)
-                | ScalarExpr.Cast(inner, toType, _) -> castTo toType (refused toType) inner
-                | ScalarExpr.Unary(UnaryOp.Negate, a) -> valueOf a |> Option.map (fun n -> -n)
-                | ScalarExpr.Binary(BinaryOp.Add, a, b) -> both a b (fun a b -> a + b)
-                | ScalarExpr.Binary(BinaryOp.Subtract, a, b) -> both a b (fun a b -> a - b)
-                | ScalarExpr.Binary(BinaryOp.Multiply, a, b) -> both a b (fun a b -> a * b)
-                | _ -> notConstant argument.Span
-            valueOf v.Expr
-            |> Option.map (fun n ->
-                if n < Int128.op_Implicit Int64.MinValue || n > Int128.op_Implicit Int64.MaxValue then fail t argument.Span $"{n} is outside the range of BIGINT" None
-                n)
-        let numbers = series.Arguments |> List.map number
-        let numberType =
-            match series.Type with
-            | None -> LogicalTypes.Int64
-            | Some written ->
-                match SqlTypes.ofTypeName written with
-                | Some known when (SeriesSource.Bounds known).IsSome -> known
-                | _ -> fail t written.Span $"The numbers of {name} are of an integer type" (Some "type := INTEGER, or TINYINT, SMALLINT, BIGINT and those without a sign.")
-        let one = Int128.One
-        let first, stop, step =
-            match numbers with
-            | [ stop ] -> Some Int128.Zero, stop, Some one
-            | [ first; stop ] -> first, stop, Some one
-            | [ first; stop; step ] -> first, stop, step
-            | _ -> failwith "[Samidare Bug] A series of no numbers."
-        if step = Some Int128.Zero then
-            fail t (List.last series.Arguments).Span $"The step of {name} is 0" (Some "Its numbers never come to the stop: a step is above 0, or below it to count down.")
-        let first, step, count =
-            match first, stop, step with
-            | Some first, Some stop, Some step ->
-                // The distance to go, and how much of it a step takes; the stop itself is one number more.
-                let distance, by = if step > Int128.Zero then stop - first, step else first - stop, -step
-                let count =
-                    if series.IncludesStop then (if distance < Int128.Zero then Int128.Zero else distance / by + one)
-                    elif distance <= Int128.Zero then Int128.Zero
-                    else (distance - one) / by + one
-                if count > Int128.op_Implicit Int64.MaxValue then fail t span $"{name} gives {count} rows, more than a table has" None
-                let toInt64 (n: Int128) : int64 = Int128.op_Explicit n
-                toInt64 first, toInt64 step, toInt64 count
-            // (Of a NULL there are no numbers.)
-            | _ -> 0L, 1L, 0L
-        let source = t.Series(name, first, step, count, numberType)
-        if count > 0L then
-            let least, greatest = (SeriesSource.Bounds numberType).Value
-            let outside = [ first; source.Last ] |> List.tryFind (fun n -> n < least || n > greatest)
-            match outside with
-            | Some n -> fail t series.Type.Value.Span $"{name} gives {n}, which is outside the range of {SqlTypes.display numberType}" (Some "Name a wider type, or none: the numbers are BIGINTs then.")
-            | None -> ()
-        let fields = (source :> ILogicalTableSource).Schema.Fields |> List.truncate (if series.Ordinality then 2 else 1)
+        let numbers = SqlExpressions.seriesNumbers binder series
+        let numberType = SqlExpressions.seriesType binder series
+        let given = if series.Ordinality then [ name, numberType; "ordinality", LogicalTypes.Int64 ] else [ name, numberType ]
         let renames = alias |> Option.map _.Columns |> Option.defaultValue []
-        if renames.Length > fields.Length then
+        if renames.Length > given.Length then
             let what = if series.Ordinality then $"{name} WITH ORDINALITY gives two columns" else $"{name} gives one column"
-            fail t renames.[fields.Length].Span what (if series.Ordinality then None else Some "WITH ORDINALITY gives the number's place as one more.")
+            fail t renames.[given.Length].Span what (if series.Ordinality then None else Some "WITH ORDINALITY gives the number's place as one more.")
         let columns =
-            fields
-            |> List.mapi (fun i f -> { Name = (if i < renames.Length then renames.[i].Text else f.Name); Internal = t.Fresh f.Name; Type = f.DataType; Field = None; Unqualified = true })
-        let scan = LogicalPlan.Scan(LogicalPlanSource.Slot(t.Slot source), (source :> ILogicalTableSource).Schema)
-        let relationName = alias |> Option.map _.Name |> Option.defaultValue { Text = name; Quoted = false; Span = span }
-        LogicalPlan.Project(scan, List.map2 (fun (c: SqlColumn) (f: LogicalField) -> c.Internal, col f.Name) columns fields), { Name = Some relationName; Columns = columns; IsItem = true }
+            given
+            |> List.mapi (fun i (n, numberType) -> { Name = (if i < renames.Length then renames.[i].Text else n); Internal = t.Fresh n; Type = numberType; Field = None; Unqualified = true })
+        let relation = { Name = Some(alias |> Option.map _.Name |> Option.defaultValue { Text = name; Quoted = false; Span = span }); Columns = columns; IsItem = true }
+        match left, constantSeries t series span numbers numberType with
+        | None, Some source ->
+            let scan = LogicalPlan.Scan(LogicalPlanSource.Slot(t.Slot source), (source :> ILogicalTableSource).Schema)
+            FromNode.Leaf(LogicalPlan.Project(scan, List.map2 (fun (c: SqlColumn) source -> c.Internal, col source) columns (List.truncate columns.Length [ source.Name; source.Ordinality ])), [ relation ])
+        | _ ->
+            let kept = relations |> List.collect _.Columns |> List.map _.Internal |> List.distinct |> List.map (fun c -> c, col c)
+            // What is worked out once for a row: a value that is no literal.
+            let held = ResizeArray<string * ScalarExpr>()
+            let hold (what: string) (e: ScalarExpr) =
+                match e with
+                | ScalarExpr.Literal _
+                | ScalarExpr.Column _ -> e
+                | _ ->
+                    let column = t.Fresh what
+                    held.Add((column, e))
+                    col column
+            let numbers = { numbers with First = hold "first" numbers.First; Stop = hold "stop" numbers.Stop; Step = hold "step" numbers.Step }
+            let index = t.Fresh "index"
+            // (The columns read behind the Explode go through it.)
+            let through = held |> Seq.map (fun (c, _) -> c, col c) |> Seq.filter (fun (_, c) -> c = numbers.First || c = numbers.Step) |> List.ofSeq
+            let number =
+                match numbers.At(col index) with
+                | number when numberType.Display = LogicalTypes.Int64.Display -> number
+                | number -> ScalarExprOps.checkedNarrow numberType ScalarExprOps.unguarded number
+            let values = number :: [ ScalarExpr.Binary(BinaryOp.Add, col index, ScalarExpr.Literal(LiteralValue.Int64 1L)) ]
+            let explode rows =
+                let rows = if held.Count = 0 then rows else LogicalPlan.Project(rows, kept @ List.ofSeq held)
+                let indices = ScalarExpr.Function(ScalarFunction.ListIndices, [ numbers.Count ], LogicalType.ListOf LogicalTypes.Int64)
+                let exploded = LogicalPlan.Explode(LogicalPlan.Project(rows, kept @ through @ [ index, indices ]), [ index ], keepsUnmatched, keepsUnmatched)
+                LogicalPlan.Project(exploded, kept @ List.map2 (fun (c: SqlColumn) v -> c.Internal, v) columns (List.truncate columns.Length values))
+            match left with
+            | Some left -> FromNode.Unnest(left, explode, relation)
+            | None -> FromNode.Leaf(explode oneRow, [ relation ])
+
+    /// The table of a series whose numbers are known; None where one is worked out as the query runs.
+    and private constantSeries (t: SqlTranslation) (series: SqlSeries) (span: SqlSpan) (numbers: SqlSeriesNumbers) (numberType: LogicalType) : SeriesSource option =
+        // The number an expression is, None within: NULL.
+        let rec valueOf (e: ScalarExpr) : Int128 option option =
+            let both a b (f: Int128 -> Int128 -> Int128) = Option.map2 (Option.map2 f) (valueOf a) (valueOf b)
+            let castTo (toType: LogicalType) (outside: Int128 -> Int128 option) (inner: ScalarExpr) =
+                match SeriesSource.Bounds toType with
+                | Some(least, greatest) ->
+                    valueOf inner |> Option.map (Option.bind (fun n -> if n < Int128.op_Implicit least || n > Int128.op_Implicit greatest then outside n else Some n))
+                | None -> None
+            let refused (toType: LogicalType) (n: Int128) = fail t span $"{n} is outside the range of {SqlTypes.display toType}" None
+            match e with
+            | ScalarExpr.Literal(LiteralValue.Null _) -> Some None
+            | ScalarExpr.Literal(LiteralValue.Int32 n) -> Some(Some(Int128.op_Implicit n))
+            | ScalarExpr.Literal(LiteralValue.Int64 n) -> Some(Some(Int128.op_Implicit n))
+            | ScalarExpr.Literal(LiteralValue.UInt64 n) -> Some(Some(Int128.op_Implicit n))
+            // (TRY_CAST of a number the type does not hold is NULL.)
+            | ScalarExpr.Function(ScalarFunction.NarrowOrNull, [ inner ], toType) -> castTo toType (fun _ -> None) inner
+            | ScalarExpr.Function(ScalarFunction.CheckedNarrow, inner :: _, toType)
+            | ScalarExpr.Cast(inner, toType, _) -> castTo toType (refused toType) inner
+            | ScalarExpr.Unary(UnaryOp.Negate, a) -> valueOf a |> Option.map (Option.map (fun n -> -n))
+            | ScalarExpr.Binary(BinaryOp.Add, a, b) -> both a b (fun a b -> a + b)
+            | ScalarExpr.Binary(BinaryOp.Subtract, a, b) -> both a b (fun a b -> a - b)
+            | ScalarExpr.Binary(BinaryOp.Multiply, a, b) -> both a b (fun a b -> a * b)
+            | _ -> None
+        let bigint (e: ScalarExpr) = valueOf (ScalarExpr.Cast(e, LogicalTypes.Int64, true))
+        match bigint numbers.First, bigint numbers.Stop, bigint numbers.Step with
+        | Some first, Some stop, Some step ->
+            if step = Some Int128.Zero then
+                fail t (List.last series.Arguments).Span $"The step of {series.Name} is 0" (Some "Its numbers never come to the stop: a step is above 0, or below it to count down.")
+            let first, step, count =
+                match first, stop, step with
+                | Some first, Some stop, Some step ->
+                    // The distance to go, and how much of it a step takes; the stop itself is one number more.
+                    let one = Int128.One
+                    let distance, by = if step > Int128.Zero then stop - first, step else first - stop, -step
+                    let count =
+                        if series.IncludesStop then (if distance < Int128.Zero then Int128.Zero else distance / by + one)
+                        elif distance <= Int128.Zero then Int128.Zero
+                        else (distance - one) / by + one
+                    if count > Int128.op_Implicit Int64.MaxValue then fail t span $"{series.Name} gives {count} rows, more than a table has" None
+                    let toInt64 (n: Int128) : int64 = Int128.op_Explicit n
+                    toInt64 first, toInt64 step, toInt64 count
+                // (Of a NULL there are no numbers.)
+                | _ -> 0L, 1L, 0L
+            let source = t.Series(series.Name, first, step, count, numberType)
+            if count > 0L then
+                let least, greatest = (SeriesSource.Bounds numberType).Value
+                match [ first; source.Last ] |> List.tryFind (fun n -> n < least || n > greatest) with
+                | Some n -> fail t series.Type.Value.Span $"{series.Name} gives {n}, which is outside the range of {SqlTypes.display numberType}" (Some "Name a wider type, or none: the numbers are BIGINTs then.")
+                | None -> ()
+            Some source
+        | _ -> None
 
     /// A condition bound over relations: its IR expression, SQL's IN under OR made two-valued.
     and private bindCondition (t: SqlTranslation) (env: SqlEnvironment) (relations: SqlRelation list) (where: string) (e: SqlExpr) : ScalarExpr =
@@ -980,14 +1007,13 @@ module internal SqlQueries =
             let plan = if on.IsEmpty then plan else LogicalPlan.Filter(plan, conjoin (on |> List.map (readingLeft left scope)))
             [ FromNode.Lateral(left, scope, plan, [ relation ], true) ], []
         // LEFT JOIN UNNEST(list) ON TRUE: a row of the left whose list has no item (or is NULL) stays, once, with a NULL.
-        | SqlTableRef.Join(left, SqlTableRef.Unnest(lists, ordinality, alias, span), SqlJoinKind.Left, SqlJoinCondition.On e, _) ->
-            match e.Kind with
-            | SqlExprKind.Literal(SqlLiteral.Boolean true) -> ()
-            | _ -> fail t e.Span "A LEFT JOIN with UNNEST takes the condition ON TRUE" (Some "Filter the items in WHERE, or in a query around.")
-            [ unnested t env (FromNode.Group(extend t env (items, conditions) left)) lists ordinality alias span true ], []
-        | SqlTableRef.Join(_, SqlTableRef.Unnest(_, _, _, span), ((SqlJoinKind.Right | SqlJoinKind.Full) as kind), _, _) ->
+        | SqlTableRef.Join(left, ((PerRow _ | SqlTableRef.Series _) as right), SqlJoinKind.Left, SqlJoinCondition.On { Kind = SqlExprKind.Literal(SqlLiteral.Boolean true) }, _) ->
+            [ perRow t env (FromNode.Group(extend t env (items, conditions) left)) right true ], []
+        | SqlTableRef.Join(_, PerRow what, SqlJoinKind.Left, SqlJoinCondition.On e, _) ->
+            fail t e.Span $"A LEFT JOIN with {what} takes the condition ON TRUE" (Some "Filter the items in WHERE, or in a query around.")
+        | SqlTableRef.Join(_, (PerRow what as right), ((SqlJoinKind.Right | SqlJoinKind.Full) as kind), _, _) ->
             let word = if kind = SqlJoinKind.Right then "RIGHT" else "FULL"
-            fail t span $"A {word} JOIN cannot take UNNEST: its rows exist only for a row of the left side" (Some "Use CROSS JOIN UNNEST(...) or LEFT JOIN UNNEST(...) ON TRUE.")
+            fail t right.Span $"A {word} JOIN cannot take {what}: its rows exist only for a row of the left side" (Some $"Use CROSS JOIN {what}(...) or LEFT JOIN {what}(...) ON TRUE.")
         | SqlTableRef.Join(_, SqlTableRef.Lateral(_, _, span), ((SqlJoinKind.Right | SqlJoinKind.Full) as kind), _, _) ->
             let word = if kind = SqlJoinKind.Right then "RIGHT" else "FULL"
             fail t span $"A {word} JOIN cannot take a LATERAL query: its rows exist only for a row of the left side" (Some "Use JOIN LATERAL or LEFT JOIN LATERAL.")
@@ -1004,9 +1030,30 @@ module internal SqlQueries =
             let scope, plan, relation = bindLateral t env before query alias span
             if items.IsEmpty then [ FromNode.Leaf(plan, [ relation ]) ], conditions
             else [ FromNode.Lateral(before, scope, plan, [ relation ], false) ], []
-        | SqlTableRef.Unnest(lists, ordinality, alias, span) -> [ unnested t env before lists ordinality alias span false ], []
+        | PerRow _ -> [ perRow t env before ref false ], []
+        | SqlTableRef.Series(series, _, span) when not items.IsEmpty ->
+            let rows =
+                try
+                    bindTable t env ref
+                with :? SqlException ->
+                    let readsBefore =
+                        try
+                            perRow t env before ref false |> ignore
+                            true
+                        with :? SqlException -> false
+                    if readsBefore then
+                        fail t span $"A subquery in {series.Name} that reads a column of the tables to its left is not supported" (Some $"Work it out before: ... CROSS JOIN LATERAL (SELECT max(x) AS n FROM ...) q, {series.Name}(q.n).")
+                    reraise ()
+            items @ [ FromNode.Leaf rows ], conditions
         | SqlTableRef.Derived _ -> items @ [ after t env before ref ], conditions
         | other -> items @ [ FromNode.Leaf(bindTable t env other) ], conditions
+
+    /// UNNEST or a series for each row of the items to its left.
+    and private perRow (t: SqlTranslation) (env: SqlEnvironment) (left: FromNode) (ref: SqlTableRef) (keepsUnmatched: bool) : FromNode =
+        match ref with
+        | SqlTableRef.Unnest(lists, ordinality, alias, span) -> unnested t env left lists ordinality alias span keepsUnmatched
+        | SqlTableRef.Series(series, alias, span) -> bindSeries t env (Some left) series alias span keepsUnmatched
+        | _ -> failwith "[Samidare Bug] No rows for each row of the left."
 
     /// UNNEST(list, ...) after the items to its left, which it takes in: their rows, one for each item of the row's list with
     /// the item in a column of its own (several lists: side by side, a column for each), WITH ORDINALITY its number in another (`keepsUnmatched`: a row whose list has no item, or is NULL, stays with a NULL).

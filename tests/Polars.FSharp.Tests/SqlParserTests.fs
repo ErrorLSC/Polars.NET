@@ -279,6 +279,7 @@ module SqlParserTests =
     let ``Series in FROM are read, and printed as they are read`` () =
         Assert.Equal("SELECT * FROM range(1, 5, 2, type := INTEGER) WITH ORDINALITY AS g(i, n)", formatted "select * from RANGE(1, 5, Type := integer, 2) with ordinality g(i, n)")
         Assert.Equal("SELECT * FROM generate_series(3)", formatted "SELECT * FROM generate_series(3)")
+        Assert.Equal("SELECT (range(a, type := SMALLINT)[1]), range FROM t", formatted "SELECT range(a, type := smallint)[1], range FROM t")
         Assert.Equal("SELECT * FROM range", formatted "SELECT * FROM range")
 
     [<Fact>]

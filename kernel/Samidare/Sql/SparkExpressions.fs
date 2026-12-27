@@ -962,6 +962,7 @@ module internal SparkExpressions =
 
         | SqlExprKind.MapLiteral _ -> fail cx span "MAP {...} is not Spark SQL" (Some "Write map(key, value, ...).")
         | SqlExprKind.ArrayLiteral _
+        | SqlExprKind.Series _
         | SqlExprKind.Lambda _
         | SqlExprKind.Slice _ -> fail cx span "Lists are not supported in these expressions" None
         | SqlExprKind.Field _

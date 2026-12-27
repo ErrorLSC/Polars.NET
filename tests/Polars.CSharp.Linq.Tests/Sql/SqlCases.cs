@@ -540,11 +540,55 @@ public static class SqlCases
         "SELECT i, j FROM range(3) a(i), range(3) b(j) WHERE i < j ORDER BY i, j",
         "SELECT i % 7 AS m, count(*) AS n, sum(i) AS s FROM range(200000) g(i) WHERE i % 3 = 0 GROUP BY i % 7 ORDER BY m",
         "SELECT i, row_number() OVER (ORDER BY i DESC) AS r FROM range(4) g(i) ORDER BY i",
-        "SELECT id FROM arrays WHERE id IN (SELECT i FROM range(2, 100, 2) g(i)) ORDER BY id",
-        "SELECT id, (SELECT count(*) FROM range(5) g(i) WHERE i < id) AS n FROM arrays ORDER BY id",
+        "SELECT id FROM arrays WHERE id IN (SELECT j FROM range(2, 100, 2) g(j)) ORDER BY id",
+        "SELECT id, (SELECT count(*) FROM range(5) g(j) WHERE j < id) AS n FROM arrays ORDER BY id",
         "WITH d AS (SELECT i FROM range(3) g(i)) SELECT a.i, b.i AS j FROM d a JOIN d b ON a.i = b.i + 1 ORDER BY 1",
         "SELECT i FROM range(100000) g(i) ORDER BY i DESC LIMIT 3",
         "SELECT i FROM range(100000) g(i) ORDER BY i LIMIT 3 OFFSET 70000",
+    ];
+
+    /// <summary>range and generate_series over the values of rows and of queries, in FROM, and as lists: run by the managed engine alone.</summary>
+    public static TheoryData<string> SeriesOfRows =>
+    [
+        "SELECT id, j FROM arrays, range(id) g(j) ORDER BY id, j",
+        "SELECT id, j FROM arrays, generate_series(id, 6, 2) g(j) ORDER BY id, j",
+        "SELECT id, j FROM arrays CROSS JOIN range(5, id, -id) g(j) ORDER BY id, j",
+        "SELECT id, j, n FROM arrays, generate_series(id * 10, id + 3, -4) WITH ORDINALITY g(j, n) WHERE n > 1 ORDER BY id, n",
+        "SELECT x.id, g.range, x.range FROM (SELECT id, id AS range FROM arrays) x, range(x.id) g ORDER BY 1, 2",
+        // A row without numbers goes, or with LEFT JOIN stays; so does one with a NULL among them.
+        "SELECT o, k, i FROM t, range(k) g(i) ORDER BY o, k, i",
+        "SELECT o, k, i FROM t LEFT JOIN range(k) g(i) ON TRUE ORDER BY o, k, i",
+        "SELECT o, k, i, n FROM t LEFT JOIN generate_series(o, k) WITH ORDINALITY g(i, n) ON TRUE ORDER BY o, k, i",
+        "SELECT id, j FROM arrays LEFT JOIN range(2) g(j) ON TRUE ORDER BY id, j",
+        // Filtered, joined on, grouped, one series of another's numbers, limited.
+        "SELECT id, j, t.s FROM arrays JOIN range(id) g(j) ON j > 1 JOIN t ON t.o = g.j ORDER BY id, j, t.s",
+        "SELECT id, count(*) AS n, sum(j) AS s FROM arrays, range(id * 1000) g(j) GROUP BY id ORDER BY id",
+        "SELECT a, b FROM range(4) x(a), range(x.a) y(b) ORDER BY a, b",
+        "SELECT count(*) AS n, sum(b) AS s FROM range(3000) x(a), range(a % 200) y(b)",
+        "SELECT id, j FROM arrays, range(id) g(j) WHERE j % 2 = 1 AND id > 2 ORDER BY id DESC, j LIMIT 4",
+        // For the row of a query around.
+        "SELECT id, (SELECT sum(j) FROM range(id) g(j)) AS s FROM arrays ORDER BY id",
+        "SELECT id FROM arrays WHERE EXISTS (SELECT 1 FROM generate_series(1, id) g(j) WHERE j * j = id) ORDER BY id",
+        "SELECT id, j FROM arrays, LATERAL (SELECT j FROM range(id) g(j) ORDER BY j DESC LIMIT 2) q ORDER BY id, j",
+        "SELECT id, j FROM arrays CROSS JOIN LATERAL (SELECT max(o) AS n FROM t WHERE t.o < arrays.id) q, range(q.n) g(j) ORDER BY id, j",
+        // Of what a query gives, a table of its own: joined on either side.
+        "SELECT i FROM generate_series((SELECT min(o) FROM t), (SELECT max(o) FROM t)) g(i) ORDER BY i",
+        "SELECT i, count(t.o) AS n FROM generate_series(0, (SELECT max(o) + 2 FROM t)) g(i) LEFT JOIN t ON t.o = g.i GROUP BY i ORDER BY i",
+        "SELECT t.o, i FROM t FULL JOIN range(1, (SELECT 4)) g(i) ON t.o = g.i ORDER BY i, o",
+        "SELECT o, s FROM t JOIN range((SELECT 3)) g(o) USING (o) ORDER BY o, s",
+        "SELECT * FROM range((SELECT max(o) FROM t WHERE o > 99))",
+        "SELECT i FROM range(CAST(abs(-3.0) AS INTEGER)) g(i) ORDER BY i",
+        // As lists.
+        "SELECT range(3) AS a, generate_series(1, 3) AS b, range(5, 1) AS c, range(5, 1, -2) AS d, range(NULL) AS e, range(1, NULL) AS f",
+        "SELECT id, range(id) AS a, generate_series(id, 6, 2) AS b, range(10, id, -3) AS c, len(range(id * 100)) AS e FROM arrays ORDER BY id",
+        "SELECT o, k, range(k) AS a, range(o, k + 2) AS b FROM t ORDER BY o, k",
+        "SELECT id, unnest(range(id)) AS i FROM arrays ORDER BY id, i",
+        "SELECT id, x FROM arrays, UNNEST(range(id, id + 2)) u(x) ORDER BY id, x",
+        "SELECT id, list_transform(range(id), x -> range(x, id)) AS a, list_transform(a, x -> generate_series(x, x + 1)) AS b FROM arrays ORDER BY id",
+        "SELECT id, list_filter(range(id * 3), x -> x % id = 1) AS a, list_sum(range(id)) AS b, 3 IN (SELECT unnest(range(id))) AS c FROM arrays ORDER BY id",
+        "SELECT g, range(count(*)) AS a, range(min(o), max(o) + 1) AS b FROM t GROUP BY g ORDER BY g",
+        "SELECT id, CASE WHEN id > 2 THEN range(6, 0, 2 - id) END AS a FROM arrays ORDER BY id",
+        "SELECT id FROM arrays WHERE id > 2 AND len(range(0, 9, id - 2)) > 3 ORDER BY id",
     ];
 
     /// <summary>Maps (table maps): subscripts, MAP {k: v}, CAST to MAP(K, V), cardinality, map_contains, and = entry by entry in the entries' order.</summary>

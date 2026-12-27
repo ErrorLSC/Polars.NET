@@ -4,7 +4,7 @@ namespace Kaminari.Samidare.IR
 /// right of AND / OR, the untaken branch of CASE and the later arguments of COALESCE (SQL as Spark evaluates it, C#'s
 /// `&&`, `||`, `?:`, `??`) runs this once, right after binding and before the optimizer (which may reorder conjuncts):
 /// it conjoins into each `CheckedNarrow` / `CheckedRescale` / `CheckedCast` / `CheckedDivide` / `RequireListed` /
-/// `AssertCount` / `MapOf` / `MapOfEntries` / `VectorDistance` guard the conditions under which the node
+/// `AssertCount` / `MapOf` / `MapOfEntries` / `VectorDistance` / `SeriesCount` guard the conditions under which the node
 /// is reached.
 /// Running it twice repeats conditions, which changes nothing but the plan's size.
 module RaisingGuards =
@@ -19,6 +19,7 @@ module RaisingGuards =
         | ScalarFunction.MapOf
         | ScalarFunction.MapOfEntries
         | ScalarFunction.VectorDistance _
+        | ScalarFunction.SeriesCount _
         | ScalarFunction.RequireListed _ -> true
         | _ -> false
 
@@ -45,6 +46,10 @@ module RaisingGuards =
             ScalarExpr.Cast(disarmed value, t, false)
         | ScalarExpr.Function(ScalarFunction.RequireListed _, [ value; _ ], _) -> disarmed value
         | ScalarExpr.Function(ScalarFunction.AssertCount _, [ _; value; _ ], _) -> disarmed value
+        // (Of more numbers than there are it fails still: where the condition is evaluated it does so too.)
+        | ScalarExpr.Function(ScalarFunction.SeriesCount _ as count, [ first; stop; step; _ ], t) ->
+            let step = disarmed step
+            ScalarExpr.Function(count, [ disarmed first; disarmed stop; step; ScalarExpr.Binary(BinaryOp.NotEq, step, ScalarExpr.Literal(LiteralValue.Int64 0L)) ], t)
         // The map where no key is null, and null (no failure) where one is.
         | ScalarExpr.Function(ScalarFunction.MapOf, (_ :: _ as args), t) ->
             let operands = args |> List.take (args.Length - 1) |> List.map disarmed

@@ -129,6 +129,8 @@ internal sealed partial class ExpressionBinder
                 return Guarded(guard, type, always => ScalarExpr.NewFunction(f, Microsoft.FSharp.Collections.ListModule.OfArray([value, always]), type));
             case ScalarExpr.Function { func: { IsVectorDistance: true } vectors, args: [var one, var other, var guard], returnType: var type } when !IsTrue(guard):
                 return Guarded(guard, type, always => ScalarExpr.NewFunction(vectors, Microsoft.FSharp.Collections.ListModule.OfArray([one, other, always]), type));
+            case ScalarExpr.Function { func: { IsSeriesCount: true } numbers, args: [var first, var stop, var step, var guard], returnType: var type } when !IsTrue(guard):
+                return Guarded(guard, type, always => ScalarExpr.NewFunction(numbers, Microsoft.FSharp.Collections.ListModule.OfArray([first, stop, step, always]), type));
             case ScalarExpr.Function { func: { IsAssertCount: true } check, args: [var count, var value, var guard] } when !IsTrue(guard) && TypeOf(value) is { } held:
                 return Guarded(guard, LogicalType.NewArrow(held), always => ScalarExpr.NewFunction(check, Microsoft.FSharp.Collections.ListModule.OfArray([count, value, always]), LogicalType.NewArrow(held)));
             default:

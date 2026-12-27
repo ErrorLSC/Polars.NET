@@ -358,12 +358,15 @@ list that is reached has another number of items (`QueryErrorKind.Overflow`), a 
   shortest. A null list beside another is one without items; where every one is null the result is.
 - `ListNumbers` gives the numbers of the items, from 1. Beside its list (`ListZip`) it numbers the items: what SQL's
   `WITH ORDINALITY` and the second name of a lambda (`(x, i) -> ...`) are made of.
+- `ListIndices` makes of a count the list of the whole numbers from 0 up to it. With `SeriesCount`, how many numbers a step apart
+  lie between two others, it is SQL's `range` and `generate_series` of a row's values: the numbers are worked out of the indices
+  (`first + index * step`, which does not leave Int64), in FROM behind an `Explode`, for which no list needs to be made.
 - `ListFlatten` gives the items of a list's lists one behind another, one level alone: a null list among them has no items.
 
 SQL's `list_has_any` is whether the `ListIntersection` has an item, `list_has_all(a, b)` whether the `ListDifference` of `b`
 and `a` has none: a null item is an item, equal to a null one, in both as in `list_intersect` and `list_distinct`.
 
-The Polars backend refuses `ListZip`, `ListNumbers`, `ListPosition` and `MapOfEntries`.
+The Polars backend refuses `ListZip`, `ListNumbers`, `ListIndices`, `SeriesCount`, `ListPosition` and `MapOfEntries`.
 
 Strict materialization then reports a null that reaches a non-nullable member.
 
@@ -391,7 +394,7 @@ are not looked at for each item: where a frontend's language skips such a functi
 
 **`AssertCount`.** The nodes that raise are `ScalarFunction.AssertCount` (`[count; value; guard]`), `RequireListed`,
 `CheckedNarrow` (see Checked sums), `CheckedRescale`, `CheckedCast` (see Casts), `CheckedDivide` (see Checked
-division) and `VectorDistance` (see Vectors). `AssertCount` yields the value when the count (any 64-bit integer: a
+division), `SeriesCount` and `VectorDistance` (see Vectors). `AssertCount` yields the value when the count (any 64-bit integer: a
 row count, an overflow flag) lies in range. Otherwise the query fails with the check's `QueryError`, which the
 backend surfaces as the matching .NET exception (`QueryErrorKind`: InvalidOperation, ArgumentOutOfRange, Overflow,
 DivideByZero, InvalidCast, and ArgumentNull, whose message is the parameter's name). It has an effect, so it must be
@@ -409,7 +412,7 @@ correlated one is made for each outer row under its guard; a row that another co
 may not be checked, whichever of the two is written first.
 
 **Guards.** `CheckedNarrow`, `CheckedRescale`, `CheckedCast`, `RequireListed` (each `[value; guard]`), `CheckedDivide`
-(`[dividend; divisor; guard]`), `MapOf` (`[key; value; ...; guard]`), `MapOfEntries` (`[entries; guard]`), `VectorDistance` (`[first; second; guard]`) and `AssertCount` raise only on rows
+(`[dividend; divisor; guard]`), `MapOf` (`[key; value; ...; guard]`), `MapOfEntries` (`[entries; guard]`), `VectorDistance` (`[first; second; guard]`), `SeriesCount` (`[first; stop; step; guard]`) and `AssertCount` raise only on rows
 where their guard, a Boolean in the operands' context, is true; elsewhere (false or null) they are null and never
 raise. The guard is the node's whole precondition, so a backend or a pass may evaluate the node on more rows than
 its plan position reaches (split conjuncts, reorder them, push them, merge filters) without raising more. The

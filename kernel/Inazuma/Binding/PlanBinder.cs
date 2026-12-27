@@ -392,6 +392,11 @@ internal sealed partial class PlanBinder
                 return input with { Scope = new([(numbered.name, register, null), .. input.Scope.Columns]) };
             }
 
+            // Lists of the numbers up to a count, made to be taken apart: the counts say it all.
+            case LogicalPlan.Explode { columns: { Length: 1, Head: var name }, input: LogicalPlan.Project made } explode
+                when made.projections.Where(p => p.Item1 == name).ToArray() is [{ Item2: ScalarExpr.Function { func.IsListIndices: true, args: [var count] } }]:
+                return Node(LogicalPlan.NewProject(made.input, ListModule.OfSeq(made.projections.Select(p => p.Item1 == name ? Tuple.Create(name, count) : p)))) is { } counts ? Explode(explode, counts, ofCounts: true) : null;
+
             case LogicalPlan.Explode explode:
                 return Node(explode.input) is { } lists ? Explode(explode, lists) : null;
 
@@ -591,7 +596,7 @@ internal sealed partial class PlanBinder
     /// A row for each item of the lists of a column, the item in the column's place and the row's other columns beside it: the pipeline
     /// ends in the lists, and the next one takes the rows, in the order of the rows and of the items.
     /// </summary>
-    private Bound? Explode(LogicalPlan.Explode explode, Bound input)
+    private Bound? Explode(LogicalPlan.Explode explode, Bound input, bool ofCounts = false)
     {
         if (explode.columns.Length != 1)
         {
@@ -602,6 +607,7 @@ internal sealed partial class PlanBinder
         int lists = input.Scope.Find(name);
         IArrowType? item = lists == ExpressionBinder.None ? null : input.Expressions.TypeOf(lists) switch
         {
+            Int64Type or NullType when ofCounts => Int64Type.Default,
             NullType none => none,
             var type => ExpressionBinder.ItemOf(type),
         };
@@ -614,7 +620,7 @@ internal sealed partial class PlanBinder
         }
         Bound others = input with { Scope = new([.. input.Scope.Columns.Where(c => c.Name != name)]) };
         input.Draft.Given = Carried(others);
-        input.Draft.Explode = new(lists, explode.emptyAsNull, explode.keepNulls, Items: true);
+        input.Draft.Explode = new(lists, explode.emptyAsNull, explode.keepNulls, Items: true, ofCounts);
         Draft exploded = new(_unsupported) { Inputs = [input.Draft] };
         Bound carried = Moved(others, exploded);
         int items = exploded.Read(exploded.Expressions.Column(name, item));

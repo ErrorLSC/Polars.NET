@@ -599,6 +599,9 @@ type ScalarFunction =
     | ListMode of greatest: bool
     /// The numbers of a list's items, from 1 (Int64): `[1, 2, 3]` of a list of three. Null for a null list.
     | ListNumbers
+    /// `[count]` over Int64: the whole numbers from 0 up to the count, without it (Int64), as a list: `[0, 1, 2]` of 3, none of 0. Null for a null.
+    /// A list has room for so many; an Explode of it needs none.
+    | ListIndices
     /// The items of a list's lists, one behind another, as one list: one level alone. A null list in it has no items; null for a null list.
     | ListFlatten
     /// `[list; item]`: the number, from 1 (Int64), of the first item equal to the value, as `ListContains` compares and a null
@@ -742,6 +745,11 @@ type ScalarFunction =
     /// decimal beyond its precision) with `QueryErrorKind.Overflow`; MinValue % -1 is 0. The guard is a Boolean in
     /// the operands' context; see SEMANTICS.md, Guards. It has an effect, as AssertCount.
     | CheckedDivide of kind: DivisionKind
+    /// `[first; stop; step; guard]` over Int64: how many of the numbers `first`, `first + step`, ... come before `stop`, or with
+    /// `includesStop` up to it (Int64): none where the step leads away from it. Null where one of them is, and on every row whose guard is not
+    /// true (false or null). On a guarded row a step of 0 fails the query with `QueryErrorKind.InvalidOperation`, and more numbers than
+    /// Int64 counts with `QueryErrorKind.Overflow`. See SEMANTICS.md, Guards. It has an effect, as AssertCount.
+    | SeriesCount of includesStop: bool
     /// `[value; guard]` over decimals: the value as the function's decimal type, rounded half away from
     /// zero at its scale (ANSI SQL's CAST to DECIMAL); the query fails with `QueryErrorKind.Overflow` where the result
     /// leaves the type's precision on a row where the guard is true. Null stays null, and so does every row whose guard
@@ -911,6 +919,8 @@ type ScalarFunction =
         | ScalarFunction.ListConcat -> "list_concat"
         | ScalarFunction.ListZip shortest -> if shortest then "list_zip_shortest" else "list_zip"
         | ScalarFunction.ListNumbers -> "list_numbers"
+        | ScalarFunction.ListIndices -> "list_indices"
+        | ScalarFunction.SeriesCount includesStop -> if includesStop then "series_count_with_stop" else "series_count"
         | ScalarFunction.ListMode greatest -> if greatest then "list_mode_greatest" else "list_mode"
         | ScalarFunction.ListFlatten -> "list_flatten"
         | ScalarFunction.ListPosition -> "list_position"
@@ -1115,6 +1125,9 @@ type ScalarFunction =
         | "list_zip" -> ScalarFunction.ListZip false
         | "list_zip_shortest" -> ScalarFunction.ListZip true
         | "list_numbers" -> ScalarFunction.ListNumbers
+        | "list_indices" -> ScalarFunction.ListIndices
+        | "series_count" -> ScalarFunction.SeriesCount false
+        | "series_count_with_stop" -> ScalarFunction.SeriesCount true
         | "list_mode" -> ScalarFunction.ListMode false
         | "list_mode_greatest" -> ScalarFunction.ListMode true
         | "list_flatten" -> ScalarFunction.ListFlatten

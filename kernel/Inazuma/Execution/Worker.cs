@@ -346,6 +346,11 @@ internal sealed unsafe class Worker : IDisposable
     // its columns, then the item.
     private void Explode(ExplodeEnd end, Worker next)
     {
+        if (end.Counts)
+        {
+            ExplodeCounts(end, next);
+            return;
+        }
         ColumnBlock lists = Registers[end.Lists];
         int* rows = Scratch.RentPointer<int>(_options.BlockRows), items = Scratch.RentPointer<int>(_options.BlockRows);
         for (int row = 0, item = 0; row < Length;)
@@ -356,6 +361,35 @@ internal sealed unsafe class Worker : IDisposable
             if (end.Items) given[^1] = lists.Storage == StorageType.Null ? ColumnBlock.Nulls(count) : BlockKernels.Take(lists.Items, items, count, nullRows: nulls, _pairs);
             next.Run(given, count, null, count);
             if (_all.IsOver(_pipeline.Next)) return;
+        }
+    }
+
+    // The same of the lists that numbers stand for.
+    private void ExplodeCounts(ExplodeEnd end, Worker next)
+    {
+        ColumnBlock counts = Registers[end.Lists];
+        if (counts.Storage != StorageType.Null) counts = BlockKernels.Flatten(counts, StorageType.Int64, Scratch);
+        int* rows = Scratch.RentPointer<int>(_options.BlockRows);
+        long* indices = Scratch.RentPointer<long>(_options.BlockRows);
+        ulong* valid = Scratch.RentPointer<ulong>(Masks.Words(_options.BlockRows));
+        int row = 0;
+        for (long index = 0; row < Length;)
+        {
+            int count = ListBlocks.Counted(counts, Wanted, end.EmptyAsNull, end.KeepNulls, ref row, ref index, rows, indices, valid, _options.BlockRows, out bool nulls);
+            if (count == 0) continue;
+            Span<ColumnBlock> given = Carried(rows, count, end.Items ? 1 : 0);
+            if (nulls) Masks.And(new(valid, Masks.Words(count)), FirstRows(count));
+            if (end.Items) given[^1] = ColumnBlock.Flat(StorageType.Int64, indices, nulls ? valid : null, count);
+            next.Run(given, count, null, count);
+            if (_all.IsOver(_pipeline.Next)) return;
+        }
+
+        // (A block's bits past its last row are clear.)
+        ReadOnlySpan<ulong> FirstRows(int count)
+        {
+            Span<ulong> mask = _pairs!.RentMask(count);
+            Masks.Fill(mask, count, true);
+            return mask;
         }
     }
 

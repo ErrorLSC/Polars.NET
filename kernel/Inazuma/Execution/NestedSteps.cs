@@ -203,6 +203,57 @@ internal sealed class ListNumbersStep(int target, int lists) : MappingStep(targe
     protected override ColumnBlock Map(in ColumnBlock block, BlockScratch scratch) => ListBlocks.Numbers(block, scratch);
 }
 
+/// <summary>How many numbers a step apart lie between two others: a step of 0 on one of the rows of <paramref name="active"/>, or more numbers than an Int64 counts, fails the query.</summary>
+internal sealed unsafe class SeriesCountStep(int target, int first, int stop, int step, bool includesStop, ActiveRows? active, ScalarExpr shown) : CheckedStep(target, active, shown)
+{
+    protected override int[] Inputs => [first, stop, step];
+
+    protected override ColumnBlock Compute(Worker worker, out ulong* failed) =>
+        ListBlocks.SeriesCounts(worker.Registers[first], worker.Registers[stop], worker.Registers[step], includesStop, worker.Scratch, out failed);
+
+    private bool StandsStill(Worker worker, int row) => Text(worker, step, 0, row) == "0";
+
+    // (What it is computed from says nothing to who wrote range or generate_series: the numbers do.)
+    protected override string Message(Worker worker, int row, ScalarExpr computed)
+    {
+        string name = includesStop ? "generate_series" : "range", call = $"{name}({Text(worker, first, 0, row)}, {Text(worker, stop, 0, row)}, {Text(worker, step, 0, row)})";
+        return StandsStill(worker, row)
+            ? $"The step of {call} is 0: its numbers never come to the stop. Leave such rows out before it is computed, or give them no step (NULLIF(step, 0): no numbers)."
+            : $"{Failure(worker, row)}: {call}";
+    }
+
+    protected override string Failure(Worker worker, int row) => "More numbers than a BIGINT counts";
+
+    protected override Exception Error(string message) => message.StartsWith("The step", StringComparison.Ordinal) ? new InvalidOperationException(message) : new OverflowException(message);
+}
+
+/// <summary>
+/// The numbers from 0 up to each row's count as a list, for the rows of <paramref name="active"/> alone: more of them than a block has room for (<see cref="Most"/>) fail the query.
+/// </summary>
+internal sealed class ListIndicesStep(int target, int counts, ActiveRows active) : Step
+{
+    /// <summary>The numbers the lists of a block hold at most: 1 GB of them.</summary>
+    public const int Most = 1 << 27;
+
+    public override IEnumerable<int> Reads => [counts, .. active.Tests.Select(static t => t.Test)];
+
+    public override int Writes => target;
+
+    public override bool TakesSelection => true;
+
+    public override bool MayFail => true;
+
+    public override void Run(Worker worker)
+    {
+        worker.Registers[target] = ListBlocks.Indices(worker.Registers[counts], active.Load(worker), Most, worker.Scratch, out int past);
+        if (past < 0) return;
+        Span<ulong> failed = worker.Scratch.RentMask(worker.Length);
+        failed.Clear();
+        failed[past >> 6] |= 1UL << (past & 63);
+        worker.Fail(failed, static _ => new NotSupportedException($"The lists of range or generate_series have more than {Most} numbers in one block of rows. In FROM no list is made of them: FROM t, range(t.n) r(i)."));
+    }
+}
+
 /// <summary>Lists side by side: a struct of their first items, of their second ones, ..., as many as the longest has (<paramref name="shortest"/>: the shortest).</summary>
 internal sealed class ListZipStep(int target, int[] lists, bool shortest) : Step
 {
