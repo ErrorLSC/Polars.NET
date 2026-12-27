@@ -29,12 +29,12 @@ public class ParquetReaderDisposeTests
         return memory.ToArray();
     }
 
-    /// <summary>A source in memory but not local (chunks are fetched); once armed, each read waits for Go, whatever the cancellation.</summary>
+    /// <summary>A source in memory but not local (chunks are fetched); each read that begins between two places waits for Go, whatever the cancellation.</summary>
     private sealed class Gated(byte[] bytes) : IRandomAccess
     {
         private readonly TaskCompletionSource _go = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly TaskCompletionSource _waiting = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        public volatile bool Armed;
+        public (long Start, long End) Held;
         public Task Waiting => _waiting.Task;
         public long Length => bytes.Length;
         public void Go() => _go.TrySetResult();
@@ -48,7 +48,7 @@ public class ParquetReaderDisposeTests
 
         public async ValueTask<int> ReadAtAsync(long offset, Memory<byte> destination, CancellationToken cancellationToken)
         {
-            if (Armed)
+            if (offset >= Held.Start && offset < Held.End)
             {
                 _waiting.TrySetResult();
                 await _go.Task;
@@ -64,11 +64,12 @@ public class ParquetReaderDisposeTests
     {
         var source = new Gated(File(20_000, 1000));
         await using ParquetFile parquet = await ParquetFile.OpenAsync(source);
+        // The third row group waits in its reads. (By its place, not by when a read begins: one of the second begun late would wait for a Go that comes after its batch.)
+        source.Held = (Start(2), Start(3));
         await using ParquetReader reader = parquet.OpenReader(new ParquetReadOptions { MaxDegreeOfParallelism = 4 });
         IAsyncEnumerator<RecordBatch> batches = reader.ReadBatchesAsync().GetAsyncEnumerator();
         Assert.True(await batches.MoveNextAsync());
         batches.Current.Dispose();
-        source.Armed = true; // the row groups started from now on wait in their reads
         Assert.True(await batches.MoveNextAsync());
         batches.Current.Dispose();
         await source.Waiting.WaitAsync(TimeSpan.FromSeconds(10));
@@ -78,6 +79,8 @@ public class ParquetReaderDisposeTests
         Assert.False(disposing.IsCompleted); // a row group still reads
         source.Go();
         await disposing.AsTask().WaitAsync(TimeSpan.FromSeconds(10));
+
+        long Start(int rowGroup) => parquet.Thrift.RowGroups[rowGroup].Columns.Min(static c => c.MetaData!.DictionaryPageOffset ?? c.MetaData.DataPageOffset);
     }
 
     [Theory]
