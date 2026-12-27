@@ -28,6 +28,23 @@ public sealed class SqlFunctionTests : IClassFixture<SqlFunctionTests.SqlData>
         public SqlData()
         {
             SqlOracle.WriteTables(Directory);
+            using (DuckDB.NET.Data.DuckDBConnection connection = new("Data Source=:memory:"))
+            {
+                connection.Open();
+                using var command = connection.CreateCommand();
+                // Lists in structs, and lists in their items, each of them null and empty somewhere.
+                command.CommandText = $$"""
+                    CREATE TABLE orders(id INTEGER, o STRUCT(t VARCHAR, items STRUCT(name VARCHAR, price INTEGER, tags STRUCT(t VARCHAR, w INTEGER)[])[]));
+                    INSERT INTO orders VALUES
+                        (1, {'t': 'x', 'items': [{'name': 'pen', 'price': 3, 'tags': [{'t': 'a', 'w': 1}, NULL]}, NULL, {'name': NULL, 'price': 2, 'tags': NULL}]}),
+                        (2, NULL),
+                        (3, {'t': NULL, 'items': NULL}),
+                        (4, {'t': 'y', 'items': []}),
+                        (5, {'t': 'z', 'items': [{'name': 'cup', 'price': NULL, 'tags': []}]});
+                    COPY orders TO '{{Directory}}/orders.parquet' (FORMAT parquet);
+                    """;
+                command.ExecuteNonQuery();
+            }
             foreach (string path in System.IO.Directory.GetFiles(Directory, "*.parquet"))
             {
                 Catalog.Register(Path.GetFileNameWithoutExtension(path), ParquetBatchSource.Open(path));
@@ -385,7 +402,7 @@ public sealed class SqlFunctionTests : IClassFixture<SqlFunctionTests.SqlData>
     [InlineData("SELECT id, x.price, x.name FROM structs, UNNEST(items) u(x) WHERE x.qty > 3 ORDER BY 1, 2", "items")]
     [InlineData("SELECT id, x.price FROM structs LEFT JOIN UNNEST(items) u(x) ON TRUE ORDER BY 1, 2", "items.price")]
     [InlineData("SELECT id, x FROM structs, UNNEST(items) u(x) ORDER BY 1, x.price", "items")]
-    [InlineData("SELECT id, x.price, x IS NULL AS n FROM structs, UNNEST(items) u(x) ORDER BY 1, 2", "items")]
+    [InlineData("SELECT id, x.price, x IS NULL AS n FROM structs, UNNEST(items) u(x) ORDER BY 1, 2, 3", "items.price")]
     [InlineData("SELECT id, n FROM structs, UNNEST(items) WITH ORDINALITY u(x, n) ORDER BY 1, 2", "items.qty")]
     [InlineData("SELECT id, x.name, n FROM structs, UNNEST(items) WITH ORDINALITY u(x, n) WHERE n < 2 ORDER BY 1, 3", "items.name")]
     [InlineData("SELECT id, x.name, y FROM structs, UNNEST(list_filter(items, i -> i.qty < 9)) WITH ORDINALITY u(x, y) ORDER BY 1, 3", "items.name items.qty")]
@@ -406,7 +423,7 @@ public sealed class SqlFunctionTests : IClassFixture<SqlFunctionTests.SqlData>
     [InlineData("SELECT y.id, y.items[z.s.a].name AS p FROM structs y JOIN structs z ON y.id = z.id ORDER BY 1", "items.name s.a")]
     [InlineData("SELECT id, items[1].price AS p, len(items) AS n, row_number() OVER (ORDER BY id) AS r FROM structs ORDER BY id", "items.price")]
     [InlineData("SELECT id, list_filter(items, x -> x.qty > 3)[1].name AS p FROM structs ORDER BY id", "items.name items.qty")]
-    [InlineData("SELECT id, items[1].price AS p, row_number() OVER (ORDER BY id) AS r, items[1] IS NULL AS n FROM structs ORDER BY id", "items")]
+    [InlineData("SELECT id, items[1].price AS p, row_number() OVER (ORDER BY id) AS r, items[1] IS NULL AS n FROM structs ORDER BY id", "items.price")]
     [InlineData("SELECT id, list_transform(list_filter(items, x -> x.qty > 3), x -> x.name) AS l FROM structs ORDER BY id", "items.name items.qty")]
     [InlineData("SELECT id, len(list_filter(items, x -> x.qty > id)) AS l FROM structs ORDER BY id", "items.qty")]
     [InlineData("SELECT id, list_filter(items, x -> x.qty > 3) AS l FROM structs ORDER BY id", "items")]
@@ -416,13 +433,52 @@ public sealed class SqlFunctionTests : IClassFixture<SqlFunctionTests.SqlData>
     [InlineData("SELECT y.id, list_transform(y.items, x -> x.price + z.s.a) AS l FROM structs y JOIN structs z ON y.id = z.id ORDER BY 1", "items.price s.a")]
     [InlineData("SELECT id, len(items) AS n, row_number() OVER (ORDER BY id) AS r FROM structs ORDER BY id", "items.qty")]
     [InlineData("SELECT q.i, x.name FROM (SELECT id AS i, items AS l FROM structs ORDER BY id LIMIT 4) q, UNNEST(q.l) u(x) ORDER BY 1, 2", "items.name")]
-    [InlineData("SELECT q.i, x.name FROM (SELECT id AS i, items AS l FROM structs UNION ALL SELECT id + 10, items FROM structs) q, UNNEST(q.l) u(x) ORDER BY 1, 2", "items")]
+    [InlineData("SELECT q.i, x.name FROM (SELECT id AS i, items AS l FROM structs UNION ALL SELECT id + 10, items FROM structs) q, UNNEST(q.l) u(x) ORDER BY 1, 2", "items.name")]
+    // Lists over UNION: one side read more of than the other, only how many items there are, a side whose rows come whole.
+    [InlineData("SELECT q.i, x.name FROM (SELECT id AS i, items AS l FROM structs WHERE len(list_filter(items, y -> y.qty > 3)) > 0 UNION ALL SELECT id + 10, items FROM structs) q, UNNEST(q.l) u(x) ORDER BY 1, 2", "items.name items.qty")]
+    [InlineData("SELECT q.i, len(q.l) AS n FROM (SELECT id AS i, items AS l FROM structs WHERE items[1].price > 1 UNION ALL SELECT id + 10, items FROM structs) q ORDER BY 1", "items.price items.qty")]
+    [InlineData("SELECT q.i, x.name, x IS NULL AS n FROM (SELECT id AS i, items AS l FROM structs UNION ALL SELECT DISTINCT id + 10, items FROM structs) q, UNNEST(q.l) u(x) ORDER BY 1, 2, 3", "items items.name")]
+    [InlineData("SELECT id, list_filter(items, x -> x.qty > 3)[1].name AS a, list_filter(items, x -> x.qty > 3) IS NULL AS b FROM structs WHERE len(list_filter(items, x -> x.price > 1)) > 0 ORDER BY id", "items")]
+    [InlineData("SELECT id, list_filter(items, x -> x.qty > 3)[1].name AS a FROM structs WHERE len(list_filter(items, x -> x.qty > 4)) > 0 ORDER BY id", "items.name items.qty")]
+    [InlineData("SELECT q.i, q.l FROM (SELECT id AS i, items AS l FROM structs UNION ALL SELECT id + 10, items FROM structs) q ORDER BY 1", "items")]
+    // Whether an item or a struct is null: of items that are, of rows without one, of an outer join's missing side.
+    [InlineData("SELECT id, x.price FROM structs, UNNEST(items) u(x) WHERE x IS NOT NULL ORDER BY 1, 2", "items.price")]
+    [InlineData("SELECT id, x IS NULL AS n FROM structs LEFT JOIN UNNEST(items) u(x) ON TRUE ORDER BY 1, 2", "items.qty")]
+    [InlineData("SELECT x.id, y.s.a, y.s IS NULL AS n FROM structs x LEFT JOIN structs y ON x.id = y.id + 1 ORDER BY 1", "s.a")]
+    [InlineData("SELECT x.id, y.s.n.c, y.s.n IS NULL AS n, y.s IS NOT NULL AS m FROM structs x LEFT JOIN structs y ON x.id = y.id + 1 ORDER BY 1", "s.n.c")]
+    [InlineData("SELECT x.id, y.s.n, y.s.n IS NULL AS n FROM structs x LEFT JOIN structs y ON x.id = y.id + 1 ORDER BY 1", "s.n")]
+    [InlineData("SELECT x.id, y.s.a IS NULL AS n, CASE WHEN y.s IS NULL THEN 'none' ELSE y.s.b END AS b FROM structs x LEFT JOIN structs y ON x.id = y.id + 1 ORDER BY 1", "s.B s.a")]
+    [InlineData("SELECT q.i, q.t.a, q.t IS NULL AS n FROM (SELECT id AS i, s AS t FROM structs UNION ALL SELECT id + 10, s FROM structs) q ORDER BY 1", "s.a")]
+    [InlineData("SELECT q.t.c, q.t IS NULL AS n FROM (SELECT id AS i, s.n AS t FROM structs ORDER BY id LIMIT 4) q ORDER BY i", "s.n.c")]
+    [InlineData("SELECT id, items IS NULL AS n, row_number() OVER (ORDER BY id) AS r FROM structs ORDER BY id", "items.qty")]
     [InlineData("WITH q AS (SELECT id, items FROM structs ORDER BY id LIMIT 4) SELECT a.id, x.name, len(b.items) AS n FROM q a JOIN q b ON a.id = b.id, UNNEST(a.items) u(x) ORDER BY 1, 2", "items.name")]
-    public void TheFieldsOfAStruct_AreReadAlone(string sql, string read)
+    public void TheFieldsOfAStruct_AreReadAlone(string sql, string read) => ReadsOf("structs", sql, read);
+
+    /// <summary>Lists that lie in structs, and in the items of lists.</summary>
+    [Theory]
+    [InlineData("SELECT id, x.price FROM orders, UNNEST(o.items) u(x) ORDER BY 1, 2", "o.items.price")]
+    [InlineData("SELECT id, o.t, x.price, x IS NULL AS n FROM orders LEFT JOIN UNNEST(o.items) u(x) ON TRUE ORDER BY 1, 3, 4", "o.items.price o.t")]
+    [InlineData("SELECT id, list_transform(o.items, x -> x.name) AS l FROM orders ORDER BY id", "o.items.name")]
+    [InlineData("SELECT a.id, list_transform(b.o.items, x -> x.name) AS l, len(b.o.items) AS n FROM orders a LEFT JOIN orders b ON a.id = b.id + 1 ORDER BY 1", "o.items.name")]
+    [InlineData("SELECT a.id, b.o.items[1].price AS p, b.o IS NULL AS n, b.o.items IS NULL AS m FROM orders a LEFT JOIN orders b ON a.id = b.id + 1 ORDER BY 1", "o.items.price")]
+    [InlineData("SELECT a.id, b.o.items AS p, len(b.o.items) AS n FROM orders a JOIN orders b ON a.id = b.id ORDER BY 1", "o.items")]
+    [InlineData("SELECT q.i, x.name FROM (SELECT id AS i, o AS l FROM orders UNION ALL SELECT id + 10, o FROM orders WHERE o.items[1].price > 1) q, UNNEST(q.l.items) u(x) ORDER BY 1, 2", "o.items.name o.items.price")]
+    [InlineData("SELECT q.i, len(q.l.items) AS n, q.l IS NULL AS m FROM (SELECT id AS i, o AS l FROM orders UNION ALL SELECT id + 10, o FROM orders) q ORDER BY 1", "o.items.price")]
+    [InlineData("SELECT id, y.w FROM orders, UNNEST(o.items) u(x), UNNEST(x.tags) v(y) ORDER BY 1, 2", "o.items.tags.w")]
+    [InlineData("SELECT id, x.name, y.t, y IS NULL AS n FROM orders, UNNEST(o.items) u(x) LEFT JOIN UNNEST(x.tags) v(y) ON TRUE ORDER BY 1, 2, 3, 4", "o.items.name o.items.tags.t")]
+    [InlineData("SELECT a.id, list_transform(b.o.items, x -> list_transform(x.tags, y -> y.t)) AS l FROM orders a JOIN orders b ON a.id = b.id ORDER BY 1", "o.items.tags.t")]
+    [InlineData("SELECT a.id, list_transform(b.o.items, x -> len(x.tags) + a.id) AS l FROM orders a JOIN orders b ON a.id = b.id ORDER BY 1", "o.items.tags.w")]
+    [InlineData("SELECT id, list_transform(o.items, x -> x.tags[1].w) AS l FROM orders ORDER BY id", "o.items.tags.w")]
+    [InlineData("SELECT a.id, list_transform(list_filter(b.o.items, x -> x.price > 2), x -> x.name) AS l FROM orders a JOIN orders b ON a.id = b.id ORDER BY 1", "o.items.name o.items.price")]
+    [InlineData("SELECT id, list_transform([1, 3], y -> o.items[y].price) AS l FROM orders ORDER BY id", "o.items.price")]
+    [InlineData("SELECT a.id, list_transform(b.o.items, x -> x IS NULL) AS l FROM orders a JOIN orders b ON a.id = b.id ORDER BY 1", "o.items.price")]
+    public void TheItemsOfListsInStructs_AreReadAlone(string sql, string read) => ReadsOf("orders", sql, read);
+
+    private void ReadsOf(string table, string sql, string read)
     {
-        Counted counted = new(ParquetBatchSource.Open(Path.Combine(_tables.Directory, "structs.parquet")));
+        Counted counted = new(ParquetBatchSource.Open(Path.Combine(_tables.Directory, table + ".parquet")));
         SqlCatalog catalog = new();
-        catalog.Register("structs", counted);
+        catalog.Register(table, counted);
         var (plan, sources, inOrder) = SqlFrontend.Plan(catalog, new MemoryBatchSourceTests.Backend(), sql);
         using IBatchStream stream = CompiledQuery.Create(plan, sources, new EngineOptions(Threads: 2), inOrder).Execute();
         string? difference = SqlOracle.Difference(SqlOracle.DuckDbRows(_tables.Directory, sql), Tables.Rows(stream));

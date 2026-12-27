@@ -109,6 +109,7 @@ internal static class StructFieldsRead
                     break;
                 case ItemsStep { OnlyReadsItems: true } items when items.Lists == register:
                     need.With(new() { Items = Item(items.Body) is { } item ? NeedOf(items.Body, item) : new() });
+                    if (items.KeepsItems) need.With(NeedOf(pipeline, items.Writes));
                     break;
                 case ListItemStep one when one.Lists == register:
                     need.With(new() { Items = NeedOf(pipeline, one.Writes) });
@@ -184,8 +185,10 @@ internal static class StructFieldsRead
                 Move(pipeline, field.Writes, below, moved);
             }
             else if (step is ListItemStep one && one.Lists == register) Move(pipeline, one.Writes, kept.Items!, moved);
-            else if (step is ItemsStep items && items.Lists == register && Item(items.Body) is { } item)
+            else if (step is ItemsStep items && items.Lists == register)
             {
+                if (items.KeepsItems) Move(pipeline, items.Writes, kept, moved);
+                if (Item(items.Body) is not { } item) continue;
                 Dictionary<Step, Step> within = [];
                 Move(items.Body, item, kept.Items!, within);
                 moved[step] = items.With(items.Body with

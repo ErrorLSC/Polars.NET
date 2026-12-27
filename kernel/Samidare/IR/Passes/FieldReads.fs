@@ -13,49 +13,47 @@ open Kaminari.Samidare.IR
 /// read by nobody: a backend that leaves out the columns nobody reads (the managed engine) then reads the field alone.
 ///
 /// Of a list of structs (`UNNEST(items)`, `list_transform(items, x -> x.price)`) the fields read of its items are found the same way; the column then holds
-/// lists of structs with those fields alone, under its own name.
+/// lists of structs with those fields alone, null where they were, under its own name. A list in a struct is held as a field is, its items the same way.
+/// Whether a struct is null is held too: a column that is true, or null where the struct is, which it then is behind an outer join as well.
 ///
 /// A field that is read with nothing between it and the scan but steps of each row stays where it is. A column that is read whole anywhere (a
-/// null test, a comparison, the result) is left alone, as are nodes that take their input's columns as they come (DISTINCT over all of them).
+/// comparison, the result) is left alone, as are nodes that take their input's columns as they come (DISTINCT over all of them).
 /// For a complete plan, after every other pass: the columns it adds have names no one else knows.
 module internal FieldReads =
 
-    /// What is read of a column: all of it, or fields (each by the names that lead to it, with their types); whether one of them
-    /// is read behind a node that takes the rows on to others (a join, a sort).
+    /// What is read of values: all of them, or of structs these fields, and of lists this of their items. (Nothing of these: how many there are.)
     [<RequireQualifiedAccess>]
     type private Read =
         | Whole
-        | Fields of paths: Map<string list, LogicalType list> * isBehind: bool
-        /// Of a list: how many items it has, and these fields of each.
-        | Items of paths: Map<string list, LogicalType list> * isBehind: bool
+        | Parts of fields: Map<string, Read> * items: Read option
 
-    /// What is read of a node's columns; None: every one, whole.
-    type private Reads = Map<string, Read> option
+    /// What is read of a node's columns, and whether that is behind a node that takes the rows on to others (a join, a sort); None: every one, whole.
+    type private Reads = Map<string, Read * bool> option
 
     /// The columns that hold a field each: of a column, by the names that lead to the field.
     type private Held = Map<string, Map<string list, string>>
 
-    let private union (x: Map<string list, LogicalType list>) (y: Map<string list, LogicalType list>) = Map.fold (fun all path types -> Map.add path types all) x y
+    /// Whether a value is null, as if it were a field of it.
+    [<Literal>]
+    let private NullTest = "\000"
 
-    let private both (a: Read) (b: Read) =
+    let private nothing = Read.Parts(Map.empty, None)
+    let private fieldOnly (name: string) (read: Read) = Read.Parts(Map.ofList [ name, read ], None)
+    let private itemsOnly (read: Read) = Read.Parts(Map.empty, Some read)
+
+    let rec private both (a: Read) (b: Read) =
         match a, b with
-        | Read.Fields(x, behindX), Read.Fields(y, behindY) -> Read.Fields(union x y, behindX || behindY)
-        | Read.Items(x, behindX), Read.Items(y, behindY) -> Read.Items(union x y, behindX || behindY)
+        | Read.Parts(fields, items), Read.Parts(more, others) ->
+            let fields = Map.fold (fun all name read -> all |> Map.change name (function Some known -> Some(both known read) | None -> Some read)) fields more
+            Read.Parts(fields, (match items, others with Some x, Some y -> Some(both x y) | _ -> Option.orElse others items))
         | _ -> Read.Whole
 
-    let private add (column: string) (read: Read) (reads: Map<string, Read>) =
-        reads |> Map.change column (function Some known -> Some(both known read) | None -> Some read)
+    let private merge (a: Map<string, Read * bool>) (b: Map<string, Read * bool>) =
+        Map.fold (fun all column (read, isBehind) -> all |> Map.change column (function Some(known, wasBehind) -> Some(both known read, wasBehind || isBehind) | None -> Some(read, isBehind))) a b
 
-    let private merge (a: Map<string, Read>) (b: Map<string, Read>) = Map.fold (fun all column read -> add column read all) a b
+    let private mergeAll (reads: Map<string, Read * bool> list) = List.fold merge Map.empty reads
 
-    /// Whether two say the same (the types of a field are).
-    let private said (a: Reads) (b: Reads) =
-        let words (reads: Reads) =
-            reads |> Option.map (Map.map (fun _ read -> match read with Read.Whole -> None | Read.Fields(paths, isBehind) | Read.Items(paths, isBehind) -> Some(paths |> Map.toList |> List.map fst, isBehind, read.IsItems)))
-        words a = words b
-
-    let private behind (reads: Map<string, Read>) =
-        reads |> Map.map (fun _ read -> match read with Read.Fields(paths, _) -> Read.Fields(paths, true) | Read.Items(paths, _) -> Read.Items(paths, true) | Read.Whole -> Read.Whole)
+    let private behind (reads: Map<string, Read * bool>) = reads |> Map.map (fun _ (read, _) -> read, true)
 
     /// A column, or a field in one: the column and the fields that lead there, from the outermost.
     let rec private fieldOf (expr: ScalarExpr) : (string * (string * LogicalType) list) option =
@@ -65,62 +63,57 @@ module internal FieldReads =
             fieldOf inner |> Option.map (fun (column, path) -> column, path @ [ field, fieldType ])
         | _ -> None
 
-    /// A field of one item of a list (`items[1].price`): the list, the item's place, and the fields that lead there.
-    let rec private fieldOfItem (expr: ScalarExpr) : (ScalarExpr * ScalarExpr * string list * LogicalType list) option =
-        match expr with
-        | ScalarExpr.Function(ScalarFunction.StructFieldByName, [ inner; ScalarExpr.Literal(LiteralValue.String field) ], fieldType) ->
-            match inner with
-            | ScalarExpr.Function(ScalarFunction.ListGet, [ list; place ], _) -> Some(list, place, [ field ], [ fieldType ])
-            | _ -> fieldOfItem inner |> Option.map (fun (list, place, path, types) -> list, place, path @ [ field ], types @ [ fieldType ])
-        | _ -> None
+    /// Whether parts of the items of lists are read, or of lists in structs.
+    let rec private isOfItems (read: Read) =
+        match read with
+        | Read.Whole -> false
+        | Read.Parts(fields, items) -> items.IsSome || fields |> Map.exists (fun _ read -> isOfItems read)
 
-    let private readOf (path: (string * LogicalType) list) =
-        if path.IsEmpty then Read.Whole else Read.Fields(Map.ofList [ List.unzip path ], false)
-
-    /// The fields that what is worked out for each item of a list reads of the item, which is the element `out` lambdas further out; None: all of it.
-    let rec private itemReads (out: int) (body: ScalarExpr) : Map<string list, LogicalType list> option =
-        let all (reads: Map<string list, LogicalType list> option list) =
-            List.fold (fun known more -> match known, more with Some x, Some y -> Some(union x y) | _ -> None) (Some Map.empty) reads
-        match fieldOf body, body with
-        | Some(name, path), _ when ScalarExprOps.ElementOf name = out -> if path.IsEmpty then None else Some(Map.ofList [ List.unzip path ])
-        | Some _, _ -> Some Map.empty
-        | None, ScalarExpr.Function(fn, list :: bodies, _) when ScalarExprOps.hasElementLambda fn -> all (itemReads out list :: (bodies |> List.map (itemReads (out + 1))))
-        | None, _ -> ScalarExprOps.children body |> List.map (itemReads out) |> all
-
-    /// What an expression reads of the columns.
-    let rec private readsOf (expr: ScalarExpr) : Map<string, Read> =
-        match fieldOf expr, expr with
-        // (An element of a list is no column.)
-        | Some(column, _), _ when ScalarExprOps.ElementOf column >= 0 -> Map.empty
-        | Some(column, path), _ -> Map.ofList [ column, readOf path ]
-        | None, ScalarExpr.Function(ScalarFunction.StructFieldByName, _, _) when (fieldOfItem expr).IsSome ->
-            let list, place, path, types = (fieldOfItem expr).Value
-            merge (ofList list (Some(Map.ofList [ path, types ])) false) (readsOf place)
-        | None, ScalarExpr.Function(ScalarFunction.ListLen, [ list ], _) -> ofList list (Some Map.empty) false
+    /// What is read of the columns, and of the elements around it by their names, by who reads `read` of the value of an expression, behind it or not.
+    let rec private readBy (read: Read) (isBehind: bool) (expr: ScalarExpr) : Map<string, Read * bool> =
+        let whole = readBy Read.Whole false
+        let ofElement (body: Map<string, Read * bool>) = Map.tryFind (ScalarExprOps.elementName 0) body |> Option.map fst |> Option.defaultValue nothing
+        // What the body of a lambda reads but of its element: the elements around it are one lambda nearer out there. (A list of the row is a value the
+        // body is given, whole: it is to have fewer fields before that.)
+        let ofRow (body: Map<string, Read * bool>) =
+            Map.ofList
+                [ for KeyValue(name, read) in body do
+                      match ScalarExprOps.ElementOf name with
+                      | 0 -> ()
+                      | -1 -> name, (fst read, snd read || isOfItems (fst read))
+                      | out -> ScalarExprOps.elementName (out - 1), read ]
+        match expr, read with
+        | ScalarExpr.Column name, _ -> Map.ofList [ name, (read, isBehind) ]
+        | ScalarExpr.Function(ScalarFunction.StructFieldByName, [ inner; ScalarExpr.Literal(LiteralValue.String field) ], _), _ -> readBy (fieldOnly field read) isBehind inner
+        | ScalarExpr.Function(ScalarFunction.ListGet, [ list; place ], _), _ -> merge (readBy (itemsOnly read) isBehind list) (whole place)
+        | ScalarExpr.Function(ScalarFunction.ListLen, [ list ], _), _ -> readBy (itemsOnly nothing) false list
         // (Not looked through by who runs it: the lists are to have fewer fields before it.)
-        | None, ScalarExpr.Function(ScalarFunction.ListNumbers, [ list ], _) -> ofList list (Some Map.empty) true
-        | None, ScalarExpr.Function((ScalarFunction.ListEval | ScalarFunction.ListAny | ScalarFunction.ListAll), [ list; body ], _) -> merge (ofList list (itemReads 0 body) false) (readsOf body)
-        | None, _ -> ScalarExprOps.children expr |> List.map readsOf |> List.fold merge Map.empty
-
-    /// What is read of the columns by who reads these fields (None: everything) of the items of a list. The items a condition keeps go on as they are:
-    /// those of the column are then to have fewer fields before it, as where they are read behind other rows' work.
-    and private ofList (list: ScalarExpr) (paths: Map<string list, LogicalType list> option) (isFiltered: bool) : Map<string, Read> =
-        match list, paths with
-        | ScalarExpr.Column name, Some paths when ScalarExprOps.ElementOf name < 0 -> Map.ofList [ name, Read.Items(paths, isFiltered) ]
-        | ScalarExpr.Function(ScalarFunction.ListFilter, [ all; test ], _), Some paths ->
-            merge (ofList all (itemReads 0 test |> Option.map (union paths)) true) (readsOf test)
+        | ScalarExpr.Function(ScalarFunction.ListNumbers, [ list ], _), _ -> readBy (itemsOnly nothing) true list
+        | ScalarExpr.Unary((UnaryOp.IsNull | UnaryOp.IsNotNull), value), _ -> readBy (fieldOnly NullTest Read.Whole) false value
+        // (The items a condition keeps go on as they are.)
+        | ScalarExpr.Function(ScalarFunction.ListFilter, [ all; test ], _), Read.Parts(_, items) ->
+            let test = whole test
+            merge (readBy (itemsOnly (both (defaultArg items nothing) (ofElement test))) isBehind all) (ofRow test)
         // (Of each list side by side, what is read of its own field of the items.)
-        | ScalarExpr.Function(ScalarFunction.ListZip _, lists, _), Some paths when lists |> List.forall _.IsAlias ->
+        | ScalarExpr.Function(ScalarFunction.ListZip _, lists, _), Read.Parts(_, items) when items <> Some Read.Whole && lists |> List.forall _.IsAlias ->
+            let fields = match items with Some(Read.Parts(fields, _)) -> fields | _ -> Map.empty
             lists
             |> List.map (function
-                | ScalarExpr.Alias(own, name) ->
-                    let below = [ for KeyValue(path, types) in paths do if path.Head = name then path.Tail, types.Tail ]
-                    ofList own (if below |> List.exists (fst >> List.isEmpty) then None else Some(Map.ofList below)) true
-                | other -> readsOf other)
-            |> List.fold merge Map.empty
-        | _ -> readsOf list
+                | ScalarExpr.Alias(own, name) -> readBy (itemsOnly (Map.tryFind name fields |> Option.defaultValue nothing)) true own
+                | other -> whole other)
+            |> mergeAll
+        | ScalarExpr.Function((ScalarFunction.ListEval | ScalarFunction.ListAny | ScalarFunction.ListAll), [ list; body ], _), _ ->
+            let body = whole body
+            merge (readBy (itemsOnly (ofElement body)) false list) (ofRow body)
+        | ScalarExpr.Function(fn, list :: bodies, _), _ when ScalarExprOps.hasElementLambda fn -> mergeAll (whole list :: (bodies |> List.map (whole >> ofRow)))
+        | _ -> ScalarExprOps.children expr |> List.map whole |> mergeAll
 
-    let private readsOfAll (exprs: ScalarExpr list) = exprs |> List.map readsOf |> List.fold merge Map.empty
+    /// What is read of the columns by who reads `read` of an expression's value. (An element of a list is no column.)
+    let private readsBy (read: Read) (isBehind: bool) (expr: ScalarExpr) = readBy read isBehind expr |> Map.filter (fun name _ -> ScalarExprOps.ElementOf name < 0)
+
+    let private readsOf = readsBy Read.Whole false
+
+    let private readsOfAll (exprs: ScalarExpr list) = exprs |> List.map readsOf |> mergeAll
 
     let private fieldRead (from: ScalarExpr) (path: (string * LogicalType) list) =
         path |> List.fold (fun inner (field, t) -> ScalarExpr.Function(ScalarFunction.StructFieldByName, [ inner; ScalarExpr.Literal(LiteralValue.String field) ], t)) from
@@ -130,14 +123,18 @@ module internal FieldReads =
         Map.tryFind column held |> Option.bind (fun fields -> [ 1 .. path.Length ] |> List.tryPick (fun n -> let start = List.truncate n path in Map.tryFind start fields |> Option.map (fun name -> start, name)))
 
     let rec private reading (held: Held) (expr: ScalarExpr) : ScalarExpr =
-        match fieldOf expr with
-        | Some(column, path) ->
-            match heldFor held column (List.map fst path) with
-            | Some(start, name) -> fieldRead (ScalarExpr.Column name) (List.skip start.Length path)
-            | None -> expr
-        | None -> if held.IsEmpty then expr else ScalarExprOps.mapChildren (reading held) expr
+        let inHeld (value: ScalarExpr) (more: string list) =
+            fieldOf value
+            |> Option.bind (fun (column, path) ->
+                heldFor held column (List.map fst path @ more)
+                |> Option.map (fun (start, name) -> fieldRead (ScalarExpr.Column name) (path |> List.skip (min start.Length path.Length))))
+        match expr with
+        | _ when held.IsEmpty -> expr
+        | ScalarExpr.Unary((UnaryOp.IsNull | UnaryOp.IsNotNull) as test, value) when (fieldOf value).IsSome -> ScalarExpr.Unary(test, inHeld value [ NullTest ] |> Option.defaultValue value)
+        | _ when (fieldOf expr).IsSome -> inHeld expr [] |> Option.defaultValue expr
+        | _ -> ScalarExprOps.mapChildren (reading held) expr
 
-    /// Whether the plan reads a field of a struct or takes lists apart, and holds no subquery. (Each shared subplan is looked at once: nested ones have as many readers
+    /// Whether the plan reads a field of a struct, asks whether a column is null or takes lists apart, and holds no subquery. (Each shared subplan is looked at once: nested ones have as many readers
     /// as there are ways to them.)
     let private applies (plan: LogicalPlan) =
         let seen = HashSet<int>()
@@ -145,6 +142,7 @@ module internal FieldReads =
         let rec inExpr (expr: ScalarExpr) =
             match expr with
             | ScalarExpr.Function((ScalarFunction.StructFieldByName | ScalarFunction.ListLen), _, _) -> readsField <- true
+            | ScalarExpr.Unary((UnaryOp.IsNull | UnaryOp.IsNotNull), ScalarExpr.Column _) -> readsField <- true
             | ScalarExpr.Subquery _ -> holdsPlans <- true
             | _ -> ()
             ScalarExprOps.children expr |> List.iter inExpr
@@ -164,46 +162,90 @@ module internal FieldReads =
         | LogicalPlan.Filter(input, _) -> isTable input
         | _ -> false
 
-    /// The narrowest field of a struct whose values have a width: what says at the least cost how many there are.
-    let private leastField (fields: StructType) =
-        fields.Fields
-        |> Seq.choose (fun f -> match f.DataType with :? FixedWidthType as t -> Some(t.BitWidth, f) | _ -> None)
-        |> Seq.sortBy fst
-        |> Seq.tryHead
-        |> Option.map (fun (_, f) -> [ f.Name ])
+    /// The field of a struct by its name; None: it has none, or several.
+    let private fieldNamed (structs: StructType) (name: string) = structs.Fields |> Seq.filter (fun f -> f.Name = name) |> List.ofSeq |> List.tryExactlyOne
 
-    /// `value`, a struct of `fields`, with these of them alone, each in the structs it lies in; None where that is all of them, or where a name is not that of one field.
-    let rec private narrowed (value: ScalarExpr) (fields: StructType) (paths: string list list) : ScalarExpr option =
-        let wanted = paths |> List.map List.head |> Set.ofList
-        let kept = fields.Fields |> Seq.filter (fun f -> wanted.Contains f.Name) |> List.ofSeq
-        if kept.Length <> wanted.Count then None
+    /// The fields read of structs that are items or lie in items: where there is none, the narrowest whose values have a width, which says at the least cost how
+    /// many there are, and which are null.
+    let private fieldsOrLeast (structs: StructType) (fields: Map<string, Read>) =
+        let fields = Map.remove NullTest fields
+        if not fields.IsEmpty then fields
         else
-            let items =
-                kept
-                |> List.map (fun f ->
-                    let whole = fieldRead value [ f.Name, LogicalType.Arrow f.DataType ]
-                    let below = paths |> List.choose (function head :: rest when head = f.Name -> Some rest | _ -> None)
-                    match f.DataType with
-                    | :? StructType as inner when not (below |> List.exists List.isEmpty) ->
-                        match narrowed whole inner below with
-                        | Some(ScalarExpr.Function(_, _, LogicalType.Arrow t) as less) -> Field(f.Name, t, true), less, true
-                        | _ -> f, whole, false
-                    | _ -> f, whole, false)
-            if items.Length = fields.Fields.Count && not (items |> List.exists (fun (_, _, isLess) -> isLess)) then None
-            else Some(ScalarExpr.Function(ScalarFunction.AsStruct, items |> List.map (fun (f, value, _) -> ScalarExpr.Alias(value, f.Name)), LogicalType.Arrow(StructType(items |> List.map (fun (f, _, _) -> f)))))
+            structs.Fields
+            |> Seq.choose (fun f -> match f.DataType with :? FixedWidthType as t -> Some(t.BitWidth, f.Name) | _ -> None)
+            |> Seq.sortBy fst
+            |> Seq.tryHead
+            |> Option.map (fun (_, name) -> name, Read.Whole)
+            |> Option.toList
+            |> Map.ofList
 
-    /// The lists of a column with these fields of their items alone (none: the least that says how many items there are).
-    let private narrowedItems (column: string) (listType: LogicalType) (paths: string list list) : ScalarExpr option =
-        let item =
-            match listType with
-            | LogicalType.ListOf(LogicalType.Arrow(:? StructType as fields)) -> Some fields
-            | LogicalType.Arrow(:? ListType as t) -> (match t.ValueDataType with :? StructType as fields -> Some fields | _ -> None)
-            | _ -> None
-        item
-        |> Option.bind (fun fields ->
-            let paths = if paths.IsEmpty then leastField fields |> Option.toList else paths
-            if paths.IsEmpty then None else narrowed (ScalarExpr.Column "") fields paths)
-        |> Option.map (fun less -> ScalarExpr.Function(ScalarFunction.ListEval, [ ScalarExpr.Column column; less ], LogicalType.ListOf(match less with ScalarExpr.Function(_, _, t) -> t | _ -> LogicalType.Unknown)))
+    /// `value`, of a type, with what is read of it alone: structs with fewer fields, null where they were, and lists of those; with its type then. None where that is
+    /// all of it, or where a name is not that of one field.
+    let rec private narrowed (value: ScalarExpr) (valueType: IArrowType) (read: Read) : (ScalarExpr * IArrowType) option =
+        match valueType, read with
+        | (:? StructType as structs), Read.Parts(fields, _) ->
+            let fields = fieldsOrLeast structs fields
+            if fields.IsEmpty || fields |> Map.exists (fun name _ -> (fieldNamed structs name).IsNone) then None
+            else
+                let kept =
+                    [ for f in structs.Fields do
+                          match Map.tryFind f.Name fields with
+                          | None -> ()
+                          | Some read ->
+                              let whole = fieldRead value [ f.Name, LogicalType.Arrow f.DataType ]
+                              match narrowed whole f.DataType read with
+                              | Some(less, t) -> Field(f.Name, t, true), less, true
+                              | None -> f, whole, false ]
+                if kept.Length = structs.Fields.Count && not (kept |> List.exists (fun (_, _, isLess) -> isLess)) then None
+                else
+                    let less = StructType(kept |> List.map (fun (f, _, _) -> f))
+                    let made = ScalarExpr.Function(ScalarFunction.AsStruct, kept |> List.map (fun (f, value, _) -> ScalarExpr.Alias(value, f.Name)), LogicalType.Arrow less)
+                    Some(ScalarExpr.Conditional(ScalarExpr.Unary(UnaryOp.IsNull, value), ScalarExpr.Literal(LiteralValue.Null(LogicalType.Arrow less)), made), less)
+        | (:? ListType as lists), Read.Parts(_, items) ->
+            narrowed (ScalarExpr.Column(ScalarExprOps.elementName 0)) lists.ValueDataType (defaultArg items nothing)
+            |> Option.map (fun (less, item) -> ScalarExpr.Function(ScalarFunction.ListEval, [ value; less ], LogicalType.ListOf(LogicalType.Arrow item)), ListType(Field("item", item, true)))
+        | _ -> None
+
+    /// The values that hold what is read of the structs at a path, each by the names that lead to it: their fields, lists of these with what is read of their
+    /// items alone, and whether a struct is null.
+    let rec private holding (path: string list) (value: ScalarExpr) (valueType: IArrowType) (read: Read) : (string list * ScalarExpr) list =
+        match valueType, read with
+        | (:? StructType as structs), Read.Parts(fields, _) ->
+            [ for KeyValue(name, read) in fields do
+                  if name = NullTest then
+                      path @ [ name ],
+                      ScalarExpr.Conditional(ScalarExpr.Unary(UnaryOp.IsNull, value), ScalarExpr.Literal(LiteralValue.Null LogicalTypes.Boolean), ScalarExpr.Literal(LiteralValue.Bool true))
+                  else
+                      match fieldNamed structs name with
+                      | Some f -> yield! holding (path @ [ name ]) (fieldRead value [ name, LogicalType.Arrow f.DataType ]) f.DataType read
+                      | None -> () ]
+        | _ when path.IsEmpty -> []
+        | _ -> [ path, narrowed value valueType read |> Option.map fst |> Option.defaultValue value ]
+
+    /// What is read, with the field said that stands for how many items there are: lists with it alone are then of one type wherever they come from.
+    let rec private settled (isItem: bool) (valueType: IArrowType) (read: Read) : Read =
+        match valueType, read with
+        | (:? StructType as structs), Read.Parts(fields, _) ->
+            let fields = if isItem then fieldsOrLeast structs fields else fields
+            Read.Parts(fields |> Map.map (fun name read -> match fieldNamed structs name with Some f -> settled isItem f.DataType read | None -> read), None)
+        | (:? ListType as lists), Read.Parts(_, items) -> itemsOnly (settled true lists.ValueDataType (defaultArg items nothing))
+        | _ -> read
+
+    /// What is read, lists whole.
+    let rec private listsWhole (valueType: IArrowType) (read: Read) : Read =
+        match valueType, read with
+        | (:? StructType as structs), Read.Parts(fields, items) ->
+            Read.Parts(fields |> Map.map (fun name read -> match fieldNamed structs name with Some f -> listsWhole f.DataType read | None -> read), items)
+        | (:? ListType), _ -> Read.Whole
+        | _ -> read
+
+    /// What is read of what lies at a path of names; None: nothing asks for it.
+    let rec private readAt (read: Read) (path: string list) : Read option =
+        match path, read with
+        | [], _ | _, Read.Whole -> Some read
+        | name :: rest, Read.Parts(fields, _) -> Map.tryFind name fields |> Option.bind (fun read -> readAt read rest)
+
+    let private typeIn (schema: LogicalSchema) (column: string) = schema.TryFindField column |> Option.bind (fun field -> LogicalTypes.tryArrow field.DataType)
 
     let private namesOf (plan: LogicalPlan) = (SchemaInference.inferPlanSchema plan).ColumnNames
 
@@ -236,18 +278,12 @@ module internal FieldReads =
                 let input, held = this.Node(input, reads |> Option.map (behind >> merge (orderings |> List.map _.Expr |> readsOfAll)))
                 LogicalPlan.Sort(input, orderings |> List.map (fun o -> { o with Expr = reading held o.Expr })), held
             | LogicalPlan.Distinct(input, Some subset, keep, ordered) ->
-                let input, held = this.Node(input, reads |> Option.map (behind >> merge (subset |> List.map (fun c -> c, Read.Whole) |> Map.ofList)))
+                let input, held = this.Node(input, reads |> Option.map (behind >> merge (subset |> List.map (fun c -> c, (Read.Whole, false)) |> Map.ofList)))
                 LogicalPlan.Distinct(input, Some subset, keep, ordered), held
             | LogicalPlan.Explode(input, columns, emptyAsNull, keepNulls) ->
                 // Whoever reads fields of the items as rows reads them of the lists; whoever reads nothing of them, how many there are.
-                let ofItems (reads: Map<string, Read>) =
-                    columns
-                    |> List.map (fun c ->
-                        match Map.tryFind c reads with
-                        | None -> c, Read.Items(Map.empty, true)
-                        | Some(Read.Fields(paths, _)) -> c, Read.Items(paths, true)
-                        | Some _ -> c, Read.Whole)
-                    |> Map.ofList
+                let ofItems (reads: Map<string, Read * bool>) =
+                    columns |> List.map (fun c -> c, (itemsOnly (Map.tryFind c reads |> Option.map fst |> Option.defaultValue nothing), true)) |> Map.ofList
                 let input, held = this.Node(input, reads |> Option.map (fun reads -> merge (ofItems reads) (reads |> Map.filter (fun c _ -> not (List.contains c columns)) |> behind)))
                 LogicalPlan.Explode(input, columns, emptyAsNull, keepNulls), held
             | LogicalPlan.GroupBy(input, keys, aggs, having, ordered) ->
@@ -299,7 +335,7 @@ module internal FieldReads =
                     | None, _ -> reads |> Option.map behind
                     | Some(Some known), Some reads -> Some(merge known (behind reads))
                     | _ -> None
-                if known |> Option.forall (said all >> not) then
+                if known <> Some all then
                     shared.[id] <- all
                     this.Learned <- true
                 let input, held =
@@ -320,24 +356,10 @@ module internal FieldReads =
                 | LogicalPlan.Filter(input, predicate) -> merge (readsOf predicate) (ofFilters input)
                 | _ -> Map.empty
             let all = match reads with None -> Map.empty | Some reads -> merge reads (ofFilters plan)
-            let lists =
-                let schema = SchemaInference.inferPlanSchema plan
-                [ for KeyValue(column, read) in all do
-                      match read, schema.TryFindField column with
-                      | Read.Items(paths, true), Some field ->
-                          match narrowedItems column field.DataType (paths |> Map.toList |> List.map fst) with
-                          | Some lists -> column, lists
-                          | None -> ()
-                      | _ -> () ]
-            let columns =
-                [ for KeyValue(column, read) in all do
-                      match read with
-                      | Read.Fields(paths, true) ->
-                          for KeyValue(path, types) in paths do
-                              // (Of `s.n` and `s.n.c`, the one the other lies in.)
-                              if not ([ 1 .. path.Length - 1 ] |> List.exists (fun n -> paths.ContainsKey(List.truncate n path))) then
-                                  column, path, fresh column path, fieldRead (ScalarExpr.Column column) (List.zip path types)
-                      | _ -> () ]
+            let schema = SchemaInference.inferPlanSchema plan
+            let parts = [ for KeyValue(column, (read, isBehind)) in all do if isBehind && read <> Read.Whole then match typeIn schema column with Some t -> column, t, read | None -> () ]
+            let lists = parts |> List.choose (fun (column, t, read) -> match t with :? ListType -> narrowed (ScalarExpr.Column column) t read |> Option.map (fun (less, _) -> column, less) | _ -> None)
+            let columns = [ for column, t, read in parts do for path, value in holding [] (ScalarExpr.Column column) t read do column, path, fresh column path, value ]
             if columns.IsEmpty && lists.IsEmpty then plan, Map.empty
             else
                 let held = columns |> List.groupBy (fun (column, _, _, _) -> column) |> List.map (fun (column, fields) -> column, fields |> List.map (fun (_, path, name, _) -> path, name) |> Map.ofList)
@@ -345,31 +367,26 @@ module internal FieldReads =
 
         /// The input, the values and the held fields of a node that names values, `others` read of the input's columns beside them.
         member private this.Values(input: LogicalPlan, values: (string * ScalarExpr) list, reads: Reads, others: Reads) =
-            let readOfName (name: string) = match reads with None -> Some Read.Whole | Some reads -> Map.tryFind name reads
+            let readOfName (name: string) = match reads with None -> Some(Read.Whole, false) | Some reads -> Map.tryFind name reads
             let isWindowed = values |> List.exists (snd >> ScalarExprOps.containsWindow)
             let ofValue (name: string, value: ScalarExpr) =
                 match fieldOf value, readOfName name with
                 // What nobody reads is not worked out.
                 | Some _, None -> Map.empty
-                | Some(column, path), Some(Read.Fields(fields, isBehind)) ->
-                    let names, types = List.unzip path
-                    Map.ofList [ column, Read.Fields(fields |> Map.toList |> List.map (fun (path, t) -> names @ path, types @ t) |> Map.ofList, isBehind) ]
-                | Some(column, []), Some(Read.Items _ as read) -> Map.ofList [ column, read ]
-                | None, Some(Read.Items(paths, _)) -> ofList value (Some paths) true
-                | _ -> readsOf value
-            let inner = others |> Option.map (merge (values |> List.map ofValue |> List.fold merge Map.empty) >> (if isWindowed then behind else id))
+                | _, Some(read, isBehind) -> readsBy read isBehind value
+                | None, None -> readsOf value
+            let inner = others |> Option.map (merge (values |> List.map ofValue |> mergeAll) >> (if isWindowed then behind else id))
             let input, held = this.Node(input, inner)
             let more =
                 [ for name, value in values do
                       match fieldOf value, readOfName name with
-                      | Some(column, path), Some(Read.Fields(fields, _)) ->
+                      | Some(column, path), Some(read, _) ->
                           let start = List.map fst path
-                          for KeyValue(path, _) in fields do
-                              match heldFor held column (start @ path) with
-                              | Some(whole, own) when whole.Length > start.Length -> name, List.skip start.Length whole, own
-                              | _ -> ()
+                          for KeyValue(whole, own) in Map.tryFind column held |> Option.defaultValue Map.empty do
+                              if whole.Length > start.Length && List.truncate start.Length whole = start && read <> Read.Whole then
+                                  let below = List.skip start.Length whole
+                                  if (readAt read below).IsSome then name, below, own
                       | _ -> () ]
-                |> List.distinct
                 |> List.map (fun (name, path, own) -> name, path, fresh name path, own)
             let now = (values |> List.map (fun (name, value) -> name, reading held value)) @ (more |> List.map (fun (_, _, name, own) -> name, ScalarExpr.Column own))
             let ofNames = more |> List.groupBy (fun (name, _, _, _) -> name) |> List.map (fun (name, fields) -> name, fields |> List.map (fun (_, path, own, _) -> path, own) |> Map.ofList)
@@ -383,10 +400,26 @@ module internal FieldReads =
             let rightName (name: string) = if ofRight.Length = 1 then ofRight.Head else name
             match reads with
             | Some reads when ofLeft.Length = ofRight.Length && (ofLeft.Length = 1 || Set.ofList ofLeft = Set.ofList ofRight) ->
-                // (The lists of both sides are to stay of one type.)
-                let reads = reads |> Map.map (fun _ read -> if read.IsItems then Read.Whole else read) |> behind
+                // (The lists of both sides are to stay of one type: they are looked into where they are of one, and then each side gives what is read, and no more.)
+                let before, beforeRight = SchemaInference.inferPlanSchema left, SchemaInference.inferPlanSchema right
+                let reads =
+                    reads
+                    |> Map.map (fun name (read, _) ->
+                        match typeIn before name, typeIn beforeRight (rightName name) with
+                        | Some l, Some r when LogicalType.Arrow l = LogicalType.Arrow r -> settled false l read, true
+                        | Some t, _ | _, Some t -> listsWhole t read, true
+                        | _ -> Read.Whole, true)
                 let left, heldLeft = this.Node(left, Some reads)
                 let right, heldRight = this.Node(right, Some(reads |> Map.toList |> List.map (fun (name, read) -> rightName name, read) |> Map.ofList))
+                let now, nowRight = SchemaInference.inferPlanSchema left, SchemaInference.inferPlanSchema right
+                let exactly (schema: LogicalSchema) (column: string) (read: Read) =
+                    typeIn schema column |> Option.bind (fun t -> match t with :? ListType -> narrowed (ScalarExpr.Column column) t read |> Option.map fst | _ -> None) |> Option.defaultValue (ScalarExpr.Column column)
+                let readOf (name: string) (path: string list) = Map.tryFind name reads |> Option.bind (fun (read, _) -> readAt read path) |> Option.defaultValue Read.Whole
+                let isLess (was: LogicalSchema) (schema: LogicalSchema) (column: string) =
+                    match typeIn was column, typeIn schema column with
+                    | Some(:? ListType as a), Some b -> LogicalType.Arrow a <> LogicalType.Arrow b
+                    | _ -> false
+                let lists = ofLeft |> List.filter (fun name -> isLess before now name || isLess beforeRight nowRight (rightName name)) |> Set.ofList
                 let more =
                     [ for name in ofLeft do
                           match Map.tryFind name heldLeft, Map.tryFind (rightName name) heldRight with
@@ -396,12 +429,16 @@ module internal FieldReads =
                                   | Some r -> name, path, fresh name path, l, r
                                   | None -> ()
                           | _ -> () ]
-                if more.IsEmpty then LogicalPlan.Union(left, right, true), Map.empty
+                if more.IsEmpty && lists.IsEmpty then LogicalPlan.Union(left, right, true), Map.empty
                 else
-                    let side (input: LogicalPlan) (own: string -> string) (field: string * string -> string) =
-                        LogicalPlan.Project(input, (ofLeft |> List.map (fun name -> name, ScalarExpr.Column(own name))) @ (more |> List.map (fun (_, _, name, l, r) -> name, ScalarExpr.Column(field (l, r)))))
+                    let side (input: LogicalPlan) (schema: LogicalSchema) (own: string -> string) (field: string * string -> string) =
+                        LogicalPlan.Project(
+                            input,
+                            (ofLeft |> List.map (fun name -> name, (if lists.Contains name then exactly schema (own name) (readOf name []) else ScalarExpr.Column(own name))))
+                            @ (more |> List.map (fun (column, path, name, l, r) -> name, exactly schema (field (l, r)) (readOf column path)))
+                        )
                     let held = more |> List.groupBy (fun (name, _, _, _, _) -> name) |> List.map (fun (name, fields) -> name, fields |> List.map (fun (_, path, own, _, _) -> path, own) |> Map.ofList)
-                    LogicalPlan.Union(side left id fst, side right rightName snd, true), Map.ofList held
+                    LogicalPlan.Union(side left now id fst, side right nowRight rightName snd, true), Map.ofList held
             | _ -> LogicalPlanOps.mapInputs (fun input -> fst (this.Node(input, None))) plan, Map.empty
 
     /// The plan, its rows and columns the same.

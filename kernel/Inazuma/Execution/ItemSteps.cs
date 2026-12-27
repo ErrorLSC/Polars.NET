@@ -55,8 +55,11 @@ internal sealed unsafe class ItemsStep(int target, int lists, int[] rows, Pipeli
     /// <summary>The register of the lists.</summary>
     public int Lists => lists;
 
-    /// <summary>Whether nothing is taken of the items but what the program reads: they are no part of the result, and no value of the row's.</summary>
-    public bool OnlyReadsItems => result != ItemResult.Where && !rows.Contains(lists);
+    /// <summary>Whether nothing is taken of the items but what the program reads, and what is read of the result where that is of them (<see cref="KeepsItems"/>): they are no value of the row's.</summary>
+    public bool OnlyReadsItems => !rows.Contains(lists);
+
+    /// <summary>Whether the result's lists are of the items themselves.</summary>
+    public bool KeepsItems => result == ItemResult.Where;
 
     /// <summary>The step with another program: over items that have fewer fields.</summary>
     public ItemsStep With(Pipeline other) => new(target, lists, rows, other, storage, result, active);
