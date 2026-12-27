@@ -9,7 +9,7 @@ open Kaminari.Samidare.Sql
 /// groups and windows, and the errors.
 module SqlExpressionTests =
 
-    let private column name (t: LogicalType) = { Name = name; Internal = $"{name}#1"; Type = t; Unqualified = true }
+    let private column name (t: LogicalType) = { Name = name; Internal = $"{name}#1"; Type = t; Field = None; Unqualified = true }
 
     let private sales: SqlRelation =
         { Name = Some { Text = "sales"; Quoted = false; Span = { Start = 0; Length = 0 } }

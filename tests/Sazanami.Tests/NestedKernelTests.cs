@@ -39,6 +39,70 @@ public unsafe class NestedKernelTests
         return [.. Enumerable.Range(0, batch.Length).Select(i => Render(batch.Column(0), i))];
     }
 
+    /// <summary>Lists side by side, padded or cut, their items' numbers, and maps of lists of entries, against the rows' texts.</summary>
+    [Fact]
+    public void ListsSideBySide_NumbersAndMapsOfEntries()
+    {
+        IArrowType[] listed = [.. Types.Where(static t => t is ListType or LargeListType)];
+        StructType entry = new([new Field("k", Int16Type.Default, true), new Field("v", StringViewType.Default, true)]);
+        for (int round = 0; round < 150; round++)
+        {
+            Random random = new(round);
+            int rows = random.Next(1, 80);
+            using ArrowBlocks blocks = new();
+            using BlockScratch scratch = new();
+            IArrowType[] types = [.. Enumerable.Range(0, random.Next(1, 4)).Select(_ => listed[random.Next(listed.Length)])];
+            IArrowArray[] arrays = [.. types.Select(t => Make(random, t, rows))];
+            IArrowArray entries = Make(random, new ListType(entry), rows, nulls: random.Next(2) == 0);
+            blocks.Open([.. arrays, entries], views: true);
+            int start = random.Next(rows), length = rows - start;
+            ColumnBlock[] lists = [.. types.Select((_, c) => blocks.Block(c, start, length, scratch))];
+            ulong[] wanted = random.Next(2) == 0 ? [] : Mask(random, length);
+            bool shortest = random.Next(2) == 0;
+
+            ColumnBlock numbers = ListBlocks.Numbers(lists[0], scratch);
+            List<string> counted = Rendered(new ListType(Int64Type.Default), numbers, scratch);
+            StructType side = new([.. types.Select((t, c) => new Field($"f{c}", ((NestedType)t).Fields[0].DataType, true)), new Field("n", Int64Type.Default, true)]);
+            List<string> zipped = Rendered(new ListType(side), ListBlocks.Zip([.. lists, numbers], shortest, wanted, scratch), scratch);
+            ColumnBlock given = blocks.Block(types.Length, start, length, scratch);
+            ColumnBlock maps = ListBlocks.MapOfEntries(given, wanted, scratch, out ulong* nullKeys);
+            List<string> mapped = Rendered(new MapType(Int16Type.Default, StringViewType.Default), maps, scratch);
+            for (int i = 0; i < length; i++)
+            {
+                string[]?[] own = [.. arrays.Select(a => ItemsOf(a, start + i))];
+                string[]? ordinals = own[0] is { } first ? [.. first.Select(static (_, k) => $"{k + 1}")] : null;
+                Assert.Equal(Listed(ordinals), counted[i]);
+                if (!Has(wanted, i)) continue;
+                string[]?[] all = [.. own, ordinals];
+                int[] lengths = [.. all.Select(static l => l?.Length ?? 0)];
+                IEnumerable<string> structs = Enumerable.Range(0, shortest ? lengths.Min() : lengths.Max()).Select(k => "{" + string.Join(",", all.Select(l => l is not null && k < l.Length ? l[k] : "null")) + "}");
+                Assert.Equal(all.All(static l => l is null) ? "null" : Listed([.. structs]), zipped[i]);
+
+                object?[]? pairs = (object?[]?)Model(entries, start + i);
+                bool fails = pairs?.Any(static p => p is not object?[] { } e || e[0] is null) == true;
+                Assert.Equal(fails, nullKeys != null && (nullKeys[i >> 6] >> (i & 63) & 1) != 0);
+                if (fails) continue;
+                List<(object Key, object? Value)> kept = [];
+                foreach (object?[] pair in pairs?.Cast<object?[]>() ?? [])
+                {
+                    int known = kept.FindIndex(e => e.Key.Equals(pair[0]));
+                    if (known < 0) kept.Add((pair[0]!, pair[1]));
+                    else kept[known] = (pair[0]!, pair[1]);
+                }
+                Assert.Equal(pairs is null ? "null" : "{" + string.Join(",", kept.Select(static e => $"{e.Key}:{(e.Value is byte[] text ? System.Text.Encoding.UTF8.GetString(text) : "null")}")) + "}", mapped[i]);
+            }
+        }
+
+        static string[]? ItemsOf(IArrowArray lists, int row)
+        {
+            if (lists.IsNull(row)) return null;
+            var (from, count) = Range(lists, row);
+            return [.. Enumerable.Range(from, count).Select(k => Render(Items(lists), k))];
+        }
+
+        static string Listed(string[]? items) => items is null ? "null" : $"[{string.Join(",", items)}]";
+    }
+
     /// <summary>Two values where they lie compare as the rule of lists, maps and structs as values says.</summary>
     [Fact]
     public void Values_CompareByTheRule()

@@ -342,7 +342,7 @@ module internal EnumResolution =
         | ScalarFunction.ListLen | ScalarFunction.ListSum | ScalarFunction.ListMean | ScalarFunction.ListMin | ScalarFunction.ListMax
         | ScalarFunction.ListContains _ | ScalarFunction.ListJoin _ | ScalarFunction.ListGet | ScalarFunction.ListHead | ScalarFunction.ListTail
         | ScalarFunction.ListSlice | ScalarFunction.ListReverse | ScalarFunction.ListSort | ScalarFunction.ListUnique | ScalarFunction.ListElements
-        | ScalarFunction.ListEval | ScalarFunction.ListFilter | ScalarFunction.ListAny | ScalarFunction.ListAll -> 1
+        | ScalarFunction.ListNumbers | ScalarFunction.ListEval | ScalarFunction.ListFilter | ScalarFunction.ListAny | ScalarFunction.ListAll -> 1
         | _ -> 0
 
     /// Lists of a fixed size as lists of any number of items; another value as it is.

@@ -252,6 +252,9 @@ below): NaN finds NaN, -0.0 finds 0.0. `MapOf` builds a map of its `[key; value;
 a key repeated keeping its first position and its last value. Maps compare, sort, group and join entry by entry, in
 entry order: `{a: 1, b: 2}` and `{b: 2, a: 1}` are two values.
 
+`MapOfEntries` (`[entries; guard]`) builds one of a list of structs of two fields, the key and the value, by the same rules: a
+null entry fails as a null key does, and of a null list the map is null.
+
 **A null key fails `MapOf`.** A key that is null in a row fails the query, as SQL engines refuse such a map (Spark's
 `NULL_MAP_KEY`, DuckDB, Trino): `MapOf` comes from the SQL frontends alone, and the rule of null where .NET would
 throw does not reach it. It is a raising expression (`ScalarExprOps.raises`) unless every key is a literal that is
@@ -344,6 +347,13 @@ list that is reached has another number of items (`QueryErrorKind.Overflow`), a 
   once, in the order of its first place. Null where either list is null.
 - `ListConcat` gives the items of the first list and behind them those of the second, every one as often as it stands
   there. Null where either list is null.
+- `ListZip` puts lists side by side: a struct of their first items, one of their second ones and so on, the fields named by
+  the arguments' aliases. As many as the longest list has, with nulls for what another lacks, or (`shortest`) as the
+  shortest. A null list beside another is one without items; where every one is null the result is.
+- `ListNumbers` gives the numbers of the items, from 1. Beside its list (`ListZip`) it numbers the items: what SQL's
+  `WITH ORDINALITY` and the second name of a lambda (`(x, i) -> ...`) are made of.
+
+The Polars backend refuses `ListZip`, `ListNumbers` and `MapOfEntries`.
 
 Strict materialization then reports a null that reaches a non-nullable member.
 
@@ -389,7 +399,7 @@ correlated one is made for each outer row under its guard; a row that another co
 may not be checked, whichever of the two is written first.
 
 **Guards.** `CheckedNarrow`, `CheckedRescale`, `CheckedCast`, `RequireListed` (each `[value; guard]`), `CheckedDivide`
-(`[dividend; divisor; guard]`), `MapOf` (`[key; value; ...; guard]`), `VectorDistance` (`[first; second; guard]`) and `AssertCount` raise only on rows
+(`[dividend; divisor; guard]`), `MapOf` (`[key; value; ...; guard]`), `MapOfEntries` (`[entries; guard]`), `VectorDistance` (`[first; second; guard]`) and `AssertCount` raise only on rows
 where their guard, a Boolean in the operands' context, is true; elsewhere (false or null) they are null and never
 raise. The guard is the node's whole precondition, so a backend or a pass may evaluate the node on more rows than
 its plan position reaches (split conjuncts, reorder them, push them, merge filters) without raising more. The

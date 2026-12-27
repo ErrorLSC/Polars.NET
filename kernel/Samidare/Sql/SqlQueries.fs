@@ -568,7 +568,7 @@ module internal SqlQueries =
     and private sortByOutputs (t: SqlTranslation) (env: SqlEnvironment) (bound: SqlBound) (orderBy: SqlOrderItem list) : SqlBound =
         if orderBy.IsEmpty then bound
         else
-            let relation = { Name = None; Columns = bound.Columns |> List.map (fun o -> { Name = o.Name; Internal = o.Internal; Type = o.Type; Unqualified = true }) }
+            let relation = { Name = None; Columns = bound.Columns |> List.map (fun o -> { Name = o.Name; Internal = o.Internal; Type = o.Type; Field = None; Unqualified = true }) }
             let binder =
                 { Text = t.Text
                   Scope = { Relations = [ relation ]; Outer = env.Outer }
@@ -613,7 +613,7 @@ module internal SqlQueries =
         if renames.Length > bound.Columns.Length then fail t span $"The derived table has {bound.Columns.Length} columns; the alias names {renames.Length}" None
         let columns =
             bound.Columns
-            |> List.mapi (fun i o -> { Name = (if i < renames.Length then renames.[i].Text else o.Name); Internal = o.Internal; Type = o.Type; Unqualified = true })
+            |> List.mapi (fun i o -> { Name = (if i < renames.Length then renames.[i].Text else o.Name); Internal = o.Internal; Type = o.Type; Field = None; Unqualified = true })
         { Name = alias |> Option.map (fun a -> a.Name); Columns = columns }
 
     and private bindTable (t: SqlTranslation) (env: SqlEnvironment) (ref: SqlTableRef) : LogicalPlan * SqlRelation list =
@@ -631,7 +631,7 @@ module internal SqlQueries =
                     fail t span $"{relationName.Text} has {columns.Length} columns; the alias names {renames.Length}" None
                 columns
                 |> List.mapi (fun i (n, internalName, ty) ->
-                    { Name = (if i < renames.Length then renames.[i].Text else n); Internal = internalName; Type = ty; Unqualified = true })
+                    { Name = (if i < renames.Length then renames.[i].Text else n); Internal = internalName; Type = ty; Field = None; Unqualified = true })
             match env.Ctes |> List.tryFind (fun (cte, _, _) -> SqlNames.matches part cte.Text) with
             | Some(_, bound, id) ->
                 // A reference of its own: the CTE's plan, shared by every reference (see `unshareSelectingBranches` and
@@ -694,7 +694,7 @@ module internal SqlQueries =
                     bindTable t env ref
             match right with
             | SqlTableRef.Lateral(_, _, span) -> fail t span "A LATERAL query is not joined with USING" (Some "Write the condition with ON, or in the query's WHERE.")
-            | SqlTableRef.Unnest(_, _, span) -> fail t span "UNNEST is not joined with USING" (Some "Write CROSS JOIN UNNEST(...), or LEFT JOIN UNNEST(...) ON TRUE.")
+            | SqlTableRef.Unnest(_, _, _, span) -> fail t span "UNNEST is not joined with USING" (Some "Write CROSS JOIN UNNEST(...), or LEFT JOIN UNNEST(...) ON TRUE.")
             | _ -> ()
             let lp, lr = side left
             let rp, rr = side right
@@ -842,12 +842,12 @@ module internal SqlQueries =
             let plan = if on.IsEmpty then plan else LogicalPlan.Filter(plan, conjoin (on |> List.map (readingLeft left scope)))
             [ FromNode.Lateral(left, scope, plan, [ relation ], true) ], []
         // LEFT JOIN UNNEST(list) ON TRUE: a row of the left whose list has no item (or is NULL) stays, once, with a NULL.
-        | SqlTableRef.Join(left, SqlTableRef.Unnest(list, alias, span), SqlJoinKind.Left, SqlJoinCondition.On e, _) ->
+        | SqlTableRef.Join(left, SqlTableRef.Unnest(list, ordinality, alias, span), SqlJoinKind.Left, SqlJoinCondition.On e, _) ->
             match e.Kind with
             | SqlExprKind.Literal(SqlLiteral.Boolean true) -> ()
             | _ -> fail t e.Span "A LEFT JOIN with UNNEST takes the condition ON TRUE" (Some "Filter the items in WHERE, or in a query around.")
-            [ unnested t env (FromNode.Group(extend t env (items, conditions) left)) list alias span true ], []
-        | SqlTableRef.Join(_, SqlTableRef.Unnest(_, _, span), ((SqlJoinKind.Right | SqlJoinKind.Full) as kind), _, _) ->
+            [ unnested t env (FromNode.Group(extend t env (items, conditions) left)) list ordinality alias span true ], []
+        | SqlTableRef.Join(_, SqlTableRef.Unnest(_, _, _, span), ((SqlJoinKind.Right | SqlJoinKind.Full) as kind), _, _) ->
             let word = if kind = SqlJoinKind.Right then "RIGHT" else "FULL"
             fail t span $"A {word} JOIN cannot take UNNEST: its rows exist only for a row of the left side" (Some "Use CROSS JOIN UNNEST(...) or LEFT JOIN UNNEST(...) ON TRUE.")
         | SqlTableRef.Join(_, SqlTableRef.Lateral(_, _, span), ((SqlJoinKind.Right | SqlJoinKind.Full) as kind), _, _) ->
@@ -866,13 +866,13 @@ module internal SqlQueries =
             let scope, plan, relation = bindLateral t env before query alias span
             if items.IsEmpty then [ FromNode.Leaf(plan, [ relation ]) ], conditions
             else [ FromNode.Lateral(before, scope, plan, [ relation ], false) ], []
-        | SqlTableRef.Unnest(list, alias, span) -> [ unnested t env before list alias span false ], []
+        | SqlTableRef.Unnest(list, ordinality, alias, span) -> [ unnested t env before list ordinality alias span false ], []
         | SqlTableRef.Derived _ -> items @ [ after t env before ref ], conditions
         | other -> items @ [ FromNode.Leaf(bindTable t env other) ], conditions
 
     /// UNNEST(list) after the items to its left, which it takes in: their rows, one for each item of the row's list with
-    /// the item in a column of its own (`keepsUnmatched`: a row whose list has no item, or is NULL, stays with a NULL).
-    and private unnested (t: SqlTranslation) (env: SqlEnvironment) (left: FromNode) (list: SqlExpr) (alias: SqlTableAlias option) (span: SqlSpan) (keepsUnmatched: bool) : FromNode =
+    /// the item in a column of its own, WITH ORDINALITY its number in another (`keepsUnmatched`: a row whose list has no item, or is NULL, stays with a NULL).
+    and private unnested (t: SqlTranslation) (env: SqlEnvironment) (left: FromNode) (list: SqlExpr) (ordinality: bool) (alias: SqlTableAlias option) (span: SqlSpan) (keepsUnmatched: bool) : FromNode =
         let relations = relationsOf left
         let binder =
             { Text = t.Text
@@ -890,17 +890,31 @@ module internal SqlQueries =
         if not (rowLocal lists.Expr) then fail t list.Span "UNNEST of a list read from the query around or made by a subquery is not supported" None
         let rows, unused = build t left []
         let rows = if unused.IsEmpty then rows else LogicalPlan.Filter(rows, conjoin unused)
-        let name, column =
+        let given = if ordinality then [ "unnest"; "ordinality" ] else [ "unnest" ]
+        let name, renamed =
             match alias with
-            | Some { Name = name; Columns = [ column ] } -> name, column.Text
-            | Some { Name = name; Columns = [] } -> name, "unnest"
-            | Some { Columns = _ :: extra :: _ } -> fail t extra.Span "UNNEST gives one column" None
-            | None -> { Text = "unnest"; Quoted = false; Span = span }, "unnest"
+            | Some { Name = name; Columns = columns } ->
+                if columns.Length > given.Length then
+                    fail t columns.[given.Length].Span (if ordinality then "UNNEST WITH ORDINALITY gives two columns" else "UNNEST gives one column") (if ordinality then None else Some "WITH ORDINALITY gives the item's number as a second one.")
+                name, columns |> List.map _.Text
+            | None -> { Text = "unnest"; Quoted = false; Span = span }, []
+        let columns = renamed @ List.skip renamed.Length given
+        let column = columns.Head
         let item = t.Fresh column
         let kept = relations |> List.collect (fun r -> r.Columns) |> List.map (fun c -> c.Internal) |> List.distinct
-        let withLists = LogicalPlan.Project(rows, (kept |> List.map (fun c -> c, col c)) @ [ item, lists.Expr ])
-        let relation = { Name = Some name; Columns = [ { Name = column; Internal = item; Type = itemType; Unqualified = true } ] }
-        FromNode.Leaf(LogicalPlan.Explode(withLists, [ item ], keepsUnmatched, keepsUnmatched), relations @ [ relation ])
+        let exploded (lists: ScalarExpr) =
+            LogicalPlan.Explode(LogicalPlan.Project(rows, (kept |> List.map (fun c -> c, col c)) @ [ item, lists ]), [ item ], keepsUnmatched, keepsUnmatched)
+        // (Two columns that are the fields of the one the items lie in.)
+        let made, columns =
+            if ordinality then
+                let number = t.Fresh columns.[1]
+                let field name fieldType = ScalarExpr.Function(ScalarFunction.StructFieldByName, [ col item; ScalarExpr.Literal(LiteralValue.String name) ], fieldType)
+                let packed = exploded (SqlExpressions.numbered lists.Expr itemType).Expr
+                LogicalPlan.Project(packed, (kept |> List.map (fun c -> c, col c)) @ [ item, field SqlExpressions.ItemField itemType; number, field SqlExpressions.NumberField LogicalTypes.Int64 ]),
+                [ columns.[0], item, itemType; columns.[1], number, LogicalTypes.Int64 ]
+            else exploded lists.Expr, [ column, item, itemType ]
+        let relation = { Name = Some name; Columns = columns |> List.map (fun (name, column, t) -> { Name = name; Internal = column; Type = t; Field = None; Unqualified = true }) }
+        FromNode.Leaf(made, relations @ [ relation ])
 
     /// A FROM item as a node of its own, which comes after `before`: a query that reads the rows of those items without the
     /// word LATERAL is refused with the word, not taken for one (a name mistyped would silently choose other rows).

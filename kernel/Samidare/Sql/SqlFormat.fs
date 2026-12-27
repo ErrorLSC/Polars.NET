@@ -117,6 +117,9 @@ module internal SqlFormat =
             | _ -> "(" + (parameters |> List.map name |> join ", ") + $") -> {expression body}"
         | SqlExprKind.MapLiteral entries ->
             "MAP {" + (entries |> List.map (fun (k, v) -> $"{expression k}: {expression v}") |> join ", ") + "}"
+        | SqlExprKind.Function({ Name = [ { Text = ("list_zip" | "array_zip") as zip } ]; Arguments = { Kind = SqlExprKind.StructLiteral lists } :: shortest }) ->
+            let named = lists |> List.map (fun (list, v) -> $"{name list} := {expression v}")
+            zip + "(" + (named @ (shortest |> List.map expression) |> join ", ") + ")"
         | SqlExprKind.Function call ->
             let arguments =
                 if call.Star then "*"
@@ -185,7 +188,7 @@ module internal SqlFormat =
         | SqlTableRef.Table(parts, a, _) -> qualified parts + alias a
         | SqlTableRef.Derived(q, a, _) -> "(" + query q + ")" + alias a
         | SqlTableRef.Lateral(q, a, _) -> "LATERAL (" + query q + ")" + alias a
-        | SqlTableRef.Unnest(e, a, _) -> "UNNEST(" + expression e + ")" + alias a
+        | SqlTableRef.Unnest(e, ordinality, a, _) -> "UNNEST(" + expression e + ")" + (if ordinality then " WITH ORDINALITY" else "") + alias a
         | SqlTableRef.Join(left, right, kind, condition, _) ->
             let kindText =
                 match kind with

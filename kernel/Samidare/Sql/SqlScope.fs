@@ -35,6 +35,8 @@ type internal SqlColumn =
     { Name: string
       Internal: string
       Type: LogicalType
+      /// The field of the struct the IR column holds that it is; None: the whole column. (An item and its number are the two fields of one struct.)
+      Field: string option
       /// Whether an unqualified name reaches it (false for a USING key's second occurrence).
       Unqualified: bool }
 

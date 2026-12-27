@@ -498,9 +498,12 @@ module internal SqlParser =
                 this.Advance() |> ignore
                 let list = this.Parenthesized(fun () -> this.CommaList(fun () -> this.Expression()))
                 if list.Length > 1 then this.Fail("UNNEST of several lists is not supported", list.[1].Span, "Unnest one list in each FROM item.")
-                if this.IsWord "WITH" && this.IsWord("ORDINALITY", 1) then this.Fail("WITH ORDINALITY is not supported", this.Peek.Span)
+                let ordinality = this.IsWord "WITH" && this.IsWord("ORDINALITY", 1)
+                if ordinality then
+                    this.Advance() |> ignore
+                    this.Advance() |> ignore
                 let alias = this.Alias "for the rows of UNNEST"
-                SqlTableRef.Unnest(list.Head, alias, this.SpanFrom start)
+                SqlTableRef.Unnest(list.Head, ordinality, alias, this.SpanFrom start)
             else
                 let name = this.Name "for a table"
                 if this.IsSymbol "(" then
@@ -774,6 +777,35 @@ module internal SqlParser =
                         target, this.CommaList(fun () -> this.NamedValue "struct_insert(struct, name := value)"))
                 this.EachOnce(fields |> List.map fst)
                 this.Node(SqlExprKind.StructInsert(target, fields), start)
+            // list_zip(a, n := b, ...[, true]): the lists by the names their items go by, as a struct of them.
+            | SqlTokenKind.Word when not dialect.IsSpark && (this.IsWord "LIST_ZIP" || this.IsWord "ARRAY_ZIP") && this.IsSymbol("(", 1) ->
+                let word = this.Advance()
+                let arguments =
+                    this.Parenthesized(fun () ->
+                        this.CommaList(fun () ->
+                            if this.AtName() && this.IsSymbol(":=", 1) then
+                                let name, list = this.NamedValue "list_zip(name := list)"
+                                Some name, list
+                            else None, this.Expression()))
+                let lists, shortest =
+                    match List.last arguments with
+                    | None, ({ Kind = SqlExprKind.Literal(SqlLiteral.Boolean _) } as shortest) -> List.take (arguments.Length - 1) arguments, [ shortest ]
+                    | _ -> arguments, []
+                if lists.IsEmpty then this.Fail("list_zip() takes one list at least", word.Span)
+                let named =
+                    lists
+                    |> List.mapi (fun i (name, list) ->
+                        match name, list.Kind with
+                        | Some name, _ -> name, list
+                        | None, SqlExprKind.Column column -> List.last column, list
+                        | None, _ -> { Text = $"f{i + 1}"; Quoted = false; Span = list.Span }, list)
+                named
+                |> List.iteri (fun i (name, _) ->
+                    if named |> List.take i |> List.exists (fun (before, _) -> String.Equals(before.Text, name.Text, StringComparison.OrdinalIgnoreCase)) then
+                        this.Fail($"Two lists of list_zip() are named {name.Text}", name.Span, "Name them: list_zip(x := ..., y := ...)."))
+                let call = [ { Text = word.Text.ToLowerInvariant(); Quoted = false; Span = word.Span } ]
+                let arguments = this.Node(SqlExprKind.StructLiteral named, start) :: shortest
+                this.Node(SqlExprKind.Function { Name = call; Distinct = false; Star = false; Arguments = arguments; OrderBy = []; IgnoreNulls = false; Filter = None; Over = None }, start)
             // A list of items: ARRAY[a, b], or [a, b] as DuckDB writes it.
             | SqlTokenKind.Word when not dialect.IsSpark && this.IsWord "ARRAY" && this.IsSymbol("[", 1) ->
                 this.Advance() |> ignore

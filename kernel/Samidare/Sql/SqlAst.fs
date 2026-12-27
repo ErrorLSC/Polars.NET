@@ -11,7 +11,9 @@ namespace Kaminari.Samidare.Sql
 /// compare, sort, group and join entry by entry, in entry order (as DuckDB); `x::type` for `CAST(x AS type)`; QUALIFY
 /// (a condition over the rows the window functions have ranked, after HAVING and before DISTINCT); structs, as DuckDB
 /// writes them: `s.a` (of `x.a`, x is a table before it is a column), `(expr).a`, `s['a']`, `s.*`, `{'a': 1}`,
-/// `struct_pack(a := 1)`, `struct_insert(s, b := 2)`, `STRUCT(a INTEGER)` in a cast, which pairs fields by name.
+/// `struct_pack(a := 1)`, `struct_insert(s, b := 2)`, `STRUCT(a INTEGER)` in a cast, which pairs fields by name; `s[1]`, a
+/// field by its place; `list_zip(a, n := b, ...)`, whose structs' fields are named as the lists are (`:=`, else a column's name,
+/// else `f1`, `f2`, ... by the place).
 [<RequireQualifiedAccess>]
 type internal SqlDialect =
     | Standard
@@ -290,8 +292,8 @@ and [<RequireQualifiedAccess>] internal SqlTableRef =
     | Lateral of SqlQuery * alias: SqlTableAlias option * span: SqlSpan
     /// `UNNEST(list) [AS] alias(column)`: a row for each item of a list, which may be a value of the FROM items to its
     /// left (a row of theirs for each item of its list; none for an empty or a NULL list, unless it is the right side
-    /// of a LEFT JOIN ... ON TRUE).
-    | Unnest of SqlExpr * alias: SqlTableAlias option * span: SqlSpan
+    /// of a LEFT JOIN ... ON TRUE). WITH ORDINALITY: beside each item its number in the list, from 1.
+    | Unnest of SqlExpr * ordinality: bool * alias: SqlTableAlias option * span: SqlSpan
     | Join of left: SqlTableRef * right: SqlTableRef * kind: SqlJoinKind * condition: SqlJoinCondition * span: SqlSpan
 
     member this.Span =
@@ -299,5 +301,5 @@ and [<RequireQualifiedAccess>] internal SqlTableRef =
         | Table(_, _, span)
         | Derived(_, _, span)
         | Lateral(_, _, span)
-        | Unnest(_, _, span)
+        | Unnest(_, _, _, span)
         | Join(_, _, _, _, span) -> span

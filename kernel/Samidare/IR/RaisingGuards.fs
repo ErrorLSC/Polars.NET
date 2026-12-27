@@ -4,7 +4,7 @@ namespace Kaminari.Samidare.IR
 /// right of AND / OR, the untaken branch of CASE and the later arguments of COALESCE (SQL as Spark evaluates it, C#'s
 /// `&&`, `||`, `?:`, `??`) runs this once, right after binding and before the optimizer (which may reorder conjuncts):
 /// it conjoins into each `CheckedNarrow` / `CheckedRescale` / `CheckedCast` / `CheckedDivide` / `RequireListed` /
-/// `AssertCount` / `MapOf` / `VectorDistance` guard the conditions under which the node
+/// `AssertCount` / `MapOf` / `MapOfEntries` / `VectorDistance` guard the conditions under which the node
 /// is reached.
 /// Running it twice repeats conditions, which changes nothing but the plan's size.
 module RaisingGuards =
@@ -17,6 +17,7 @@ module RaisingGuards =
         | ScalarFunction.CheckedDivide _
         | ScalarFunction.AssertCount _
         | ScalarFunction.MapOf
+        | ScalarFunction.MapOfEntries
         | ScalarFunction.VectorDistance _
         | ScalarFunction.RequireListed _ -> true
         | _ -> false
@@ -52,6 +53,12 @@ module RaisingGuards =
                 |> List.filter (ScalarExprOps.mapKeyNeverNull >> not)
                 |> List.map (fun key -> ScalarExpr.Unary(UnaryOp.IsNotNull, key))
             ScalarExpr.Function(ScalarFunction.MapOf, operands @ [ conjoin present ], t)
+        | ScalarExpr.Function(ScalarFunction.MapOfEntries, [ entries; _ ], t) ->
+            let entries = disarmed entries
+            // (A null entry has a null key.)
+            let key = ScalarExpr.Function(ScalarFunction.StructFieldByIndex, [ ScalarExpr.Column(ScalarExprOps.elementName 0); ScalarExpr.Literal(LiteralValue.Int32 0) ], LogicalType.Unknown)
+            let present = ScalarExpr.Function(ScalarFunction.ListAll, [ entries; ScalarExpr.Unary(UnaryOp.IsNotNull, key) ], LogicalTypes.Boolean)
+            ScalarExpr.Function(ScalarFunction.MapOfEntries, [ entries; present ], t)
         | ScalarExpr.Aggregation _
         | ScalarExpr.Window _
         | ScalarExpr.SortBy _

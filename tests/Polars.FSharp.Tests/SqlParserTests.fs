@@ -323,6 +323,9 @@ module SqlParserTests =
         for text in
             [ "SELECT count(*) FILTER (WHERE (a > 1)) OVER (PARTITION BY b) FROM t"
               "SELECT sum(x) OVER w, rank() OVER (w ORDER BY y) FROM t WINDOW w AS (PARTITION BY a), v AS (w ORDER BY b ROWS UNBOUNDED PRECEDING) QUALIFY (rank() OVER v = 1)"
+              "SELECT list_zip(a := t.a, n := b, f3 := [1], TRUE) FROM t"
+              "SELECT x, i FROM (t CROSS JOIN UNNEST(a) WITH ORDINALITY AS u(x, i))"
+              "SELECT list_transform(a, (x, i) -> (x + i)) FROM t"
               "SELECT a FROM (t NATURAL JOIN u)"
               "SELECT a FROM ((t NATURAL LEFT JOIN u) NATURAL FULL JOIN v)" ] do
             Assert.Equal(text, formatted text)

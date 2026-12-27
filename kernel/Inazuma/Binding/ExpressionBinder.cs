@@ -131,7 +131,7 @@ internal sealed partial class ExpressionBinder(List<string> unsupported)
                 case ScalarExpr.Function { func.IsFillNull: true } f:
                     return Map(ScalarExpr.NewCoalesce(f.args), within);
                 // The fields of a struct are named by their aliases (a column's: its name), which stay.
-                case ScalarExpr.Function { func.IsAsStruct: true } f:
+                case ScalarExpr.Function { func: { IsAsStruct: true } or { IsListZip: true } } f:
                     return ScalarExpr.NewFunction(f.func, ListModule.OfSeq(f.args.Select(field => field switch
                     {
                         ScalarExpr.Alias named => ScalarExpr.NewAlias(Map(named.expr, within), named.alias),

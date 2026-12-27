@@ -164,6 +164,25 @@ internal sealed partial class ExpressionBinder
                 if (ItemOf(TypeOf(first)) is not { } item || ItemOf(TypeOf(second)) is not { } items || StorageTypes.Carried(item) is null || Together(TypeOf(first), TypeOf(second)) is not { } type) return null;
                 return Made(e, OfAnySize(type), [first, second], target => new ListConcatStep(target, first, second));
             }
+            case ScalarExpr.Function { func.IsListNumbers: true, args: [var whole] }:
+            {
+                int lists = Bind(whole, node);
+                if (lists == None) return None;
+                if (ItemOf(TypeOf(lists)) is null) return null;
+                return Made(e, new ListType(Int64Type.Default), [lists], target => new ListNumbersStep(target, lists));
+            }
+            // (The fields are named by the arguments' aliases, as a struct's: InRegisters.)
+            case ScalarExpr.Function { func: ScalarFunction.ListZip { shortest: var shortest }, args: var named } when named.Length > 0 && named.All(static field => field is ScalarExpr.Alias):
+            {
+                int[] lists = [.. named.Select(field => Bind(((ScalarExpr.Alias)field).expr, node))];
+                if (lists.Contains(None)) return None;
+                string[] names = [.. named.Select(static field => ((ScalarExpr.Alias)field).alias)];
+                IArrowType?[] items = [.. lists.Select(l => ItemOf(TypeOf(l)))];
+                if (names.Distinct().Count() < names.Length || items.Contains(null)) return null;
+                var type = new ListType(new Field("item", new StructType([.. items.Select((item, f) => new Field(names[f], ValueTypes.AsViews(ValueTypes.ValueType(item!)), true))]), true));
+                if (StorageTypes.Carried(type) is null) return null;
+                return Made(e, type, lists, target => new ListZipStep(target, lists, shortest));
+            }
             case ScalarExpr.Function { func: ScalarFunction.VectorDistance { metric: var metric }, args: [var one, var other, var guard], returnType: LogicalType.Arrow { arrowType: (FloatType or DoubleType) and var number } } when IsTrue(guard):
                 return number is FloatType ? Vectors<float>(one, other, metric, number) : Vectors<double>(one, other, metric, number);
             // A list of the row's values, which are of one type.
@@ -223,6 +242,16 @@ internal sealed partial class ExpressionBinder
                 // A key that may be null may fail: on the rows of the branch being bound alone.
                 return Failing(e, map, guard == None ? parts : [.. parts, guard], true, !ScalarExprOps.mapKeysNeverNull(args), 0, node,
                     (target, active, shown) => new MapOfStep(target, parts, guard, Distinct(keys), active!, shown));
+            }
+            // [entries; guard]: as MapOf.
+            case ScalarExpr.Function { func.IsMapOfEntries: true, args: [var whole, var reached], returnType: LogicalType.Arrow { arrowType: MapType map } }:
+            {
+                bool always = IsTrue(reached);
+                int entries = Bind(whole, node), guard = always ? None : Bind(reached, node);
+                if (entries == None || !always && guard == None) return None;
+                if (!always && TypeOf(guard) is not (BooleanType or NullType)) return null;
+                if (ItemOf(TypeOf(entries)) is not StructType { Fields: [var key, var mapped] } || !Holds(map.KeyField.DataType, key.DataType) || !Holds(map.ValueField.DataType, mapped.DataType)) return null;
+                return Failing(e, map, always ? [entries] : [entries, guard], true, true, 0, node, (target, active, shown) => new MapOfEntriesStep(target, entries, guard, active!, shown));
             }
             case ScalarExpr.Cast { targetType: LogicalType.Arrow { arrowType: MapType to } } cast:
             {
@@ -479,7 +508,7 @@ internal sealed partial class ExpressionBinder
     {
         ScalarExpr.Function { func: { IsMapOf: true } or { IsMapKeys: true } or { IsMapValues: true } or { IsAsStruct: true } or { IsListOf: true } or { IsListEval: true } or { IsListFilter: true }
             or { IsListHead: true } or { IsListTail: true } or { IsListSlice: true } or { IsListReverse: true } or { IsListSort: true } or { IsListUnique: true }
-            or { IsListIntersection: true } or { IsListUnion: true } or { IsListDifference: true } or { IsListConcat: true } } => true,
+            or { IsListIntersection: true } or { IsListUnion: true } or { IsListDifference: true } or { IsListConcat: true } or { IsListZip: true } or { IsListNumbers: true } or { IsMapOfEntries: true } } => true,
         ScalarExpr.Cast { targetType: var to } when Written(to) is NestedType => true,
         ScalarExpr.Function { func.IsCheckedCast: true, returnType: LogicalType.Arrow { arrowType: NestedType } } => true,
         ScalarExpr.Literal { value: LiteralValue.Null none } when Written(none.DataType) is NestedType => true,

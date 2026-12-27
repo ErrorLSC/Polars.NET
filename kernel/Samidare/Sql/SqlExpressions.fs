@@ -74,7 +74,7 @@ module internal SqlExpressions =
         vectorNames
         + set
             [ "abs"; "round"; "upper"; "lower"; "substr"; "substring"; "left"; "right"; "concat"; "coalesce"; "nullif"; "length"; "char_length"; "isnan"; "grouping"
-              "map"; "element_at"; "map_contains_key"; "map_contains"; "cardinality"; "map_keys"; "map_values"; "struct_extract"
+              "map"; "element_at"; "map_contains_key"; "map_contains"; "cardinality"; "map_keys"; "map_values"; "map_entries"; "map_from_entries"; "struct_extract"
               "character_length"; "octet_length"; "trim"; "ltrim"; "rtrim"; "replace"; "strpos"; "instr"; "lpad"; "rpad"; "reverse"; "starts_with"; "ends_with"
               "contains"; "concat_ws"; "split_part"; "ifnull"; "greatest"; "least"
               "floor"; "ceil"; "ceiling"; "trunc"; "sign"; "mod"; "sqrt"; "cbrt"; "exp"; "ln"; "log"; "log10"; "log2"; "power"; "pow"; "pi"; "degrees"; "radians"
@@ -86,7 +86,7 @@ module internal SqlExpressions =
               "array_length"; "len"; "list_contains"; "array_contains"; "list_has"; "list_slice"; "array_slice"; "list_reverse"; "array_reverse"
               "list_sort"; "array_sort"; "list_reverse_sort"; "array_reverse_sort"; "list_distinct"; "array_distinct"
               "list_min"; "list_max"; "list_sum"; "list_avg"; "array_to_string"; "list_concat"; "array_concat"; "list_cat"; "array_cat"
-              "list_transform"; "array_transform"; "list_apply"; "array_apply"; "list_filter"; "array_filter" ]
+              "list_transform"; "array_transform"; "list_apply"; "array_apply"; "list_filter"; "array_filter"; "list_zip"; "array_zip" ]
 
     /// Functions of a list and of what is worked out for each item of it (`x -> x + 1`).
     let private itemNames = set [ "list_transform"; "array_transform"; "list_apply"; "array_apply"; "list_filter"; "array_filter" ]
@@ -268,6 +268,22 @@ module internal SqlExpressions =
         // (Each value as its type: a literal's own may not be settled in the engine.)
         let typed (v: SqlValue) = match v.Expr with ScalarExpr.Literal _ when not (SqlTypes.isNull v.Type) -> ScalarExpr.Cast(v.Expr, v.Type, true) | e -> e
         value (ScalarExpr.Function(ScalarFunction.AsStruct, fields |> List.map (fun (name, v) -> ScalarExpr.Alias(typed v, name)), t)) t
+
+    /// The fields of an item with its number (`numbered`).
+    [<Literal>]
+    let internal ItemField = "item"
+
+    [<Literal>]
+    let internal NumberField = "number"
+
+    /// Lists side by side, as one of structs with a field for each.
+    let private zipped (shortest: bool) (fields: (string * ScalarExpr * LogicalType) list) : SqlValue =
+        let t = LogicalType.ListOf(SqlTypes.structOf (fields |> List.map (fun (name, _, item) -> name, item)))
+        value (ScalarExpr.Function(ScalarFunction.ListZip shortest, fields |> List.map (fun (name, list, _) -> ScalarExpr.Alias(list, name)), t)) t
+
+    /// A list whose items are structs of the item and its number, from 1; NULL for a NULL list.
+    let internal numbered (list: ScalarExpr) (itemType: LogicalType) : SqlValue =
+        zipped false [ ItemField, list, itemType; NumberField, ScalarExpr.Function(ScalarFunction.ListNumbers, [ list ], LogicalType.ListOf LogicalTypes.Int64), LogicalTypes.Int64 ]
 
     /// Structs of one type as structs of another, each field of it made by `field` of the fields the struct has (its values by name): written out
     /// field by field, as no engine pairs fields so in a cast. A NULL struct stays NULL.
@@ -629,8 +645,10 @@ module internal SqlExpressions =
 
     // The row is that of the last query reached, which holds the last of the subqueries gone through.
     and private columnValue (column: SqlColumn) (subqueries: int list) : SqlValue =
-        match subqueries with
-        | [] -> value (ScalarExpr.Column column.Internal) column.Type
+        match subqueries, column.Field with
+        | [], None -> value (ScalarExpr.Column column.Internal) column.Type
+        | [], Some field -> value (fieldOf (ScalarExpr.Column column.Internal) (field, column.Type)) column.Type
+        // (A column that is a field is an item's: a subquery that reads one is refused.)
         | _ -> value (ScalarExpr.OuterColumn(List.last subqueries, column.Internal, column.Type)) column.Type
 
     /// Whether a column name reaches a column of a query around this one (constant over this query's groups).
@@ -934,7 +952,7 @@ module internal SqlExpressions =
             fail binder span $"No table or alias named {qualifier} in this query" hint
         | SqlResolution.NoField(column, field) ->
             match SqlTypes.classify column.Type with
-            | SqlTypeClass.Struct _ -> fieldRead binder span (value (ScalarExpr.Column column.Internal) column.Type) field
+            | SqlTypeClass.Struct _ -> fieldRead binder span (columnValue column []) field
             | _ -> fail binder span $"{column.Name} is no table of this query and no struct, but a column of type {SqlTypes.display column.Type}: it has no {field.Text}" None
         | SqlResolution.NotFound inReach ->
             let last = (List.last name).Text
@@ -1663,7 +1681,13 @@ module internal SqlExpressions =
         | SqlTypeClass.Struct _ ->
             match key.Expr with
             | ScalarExpr.Literal(LiteralValue.String name) -> fieldRead binder span m { Text = name; Quoted = true; Span = keySpan }
-            | _ -> fail binder keySpan "A struct's field is read by its name, text written as a literal: s['a']" None
+            // By its place, from 1.
+            | ScalarExpr.Literal(LiteralValue.Int32 n) ->
+                match SqlTypes.classify m.Type with
+                | SqlTypeClass.Struct fields when n >= 1 && n <= fields.Length -> value (fieldOf m.Expr fields.[n - 1]) (snd fields.[n - 1])
+                | SqlTypeClass.Struct fields -> fail binder keySpan $"The struct has {fields.Length} field(s), and none at place {n}" (Some "Places count from 1.")
+                | _ -> nullOf LogicalTypes.Null
+            | _ -> fail binder keySpan "A struct's field is read by its name or its place, written as a literal: s['a'], s[1]" None
         | SqlTypeClass.Null -> nullOf LogicalTypes.Null
         | _ -> fail binder span $"A subscript or element_at() reads a map's value or a list's item; {SqlTypes.display m.Type} is neither" None
 
@@ -1851,11 +1875,12 @@ module internal SqlExpressions =
     /// `list_transform(list, x -> value)`: the value of each item, in order; `list_filter(list, x -> condition)`: the items the
     /// condition is true for (not those it is false or NULL for). NULL for a NULL list. The body reads its item and the row's columns.
     and private ofItems (binder: SqlBinder) (span: SqlSpan) (name: string) (call: SqlFunctionCall) : SqlValue =
-        let list, item, body, bodySpan =
+        let list, item, number, body, bodySpan =
             match call.Arguments with
-            | [ list; { Kind = SqlExprKind.Lambda([ item ], body) } as lambda ] -> list, item, body, lambda.Span
+            | [ list; { Kind = SqlExprKind.Lambda([ item ], body) } as lambda ] -> list, item, None, body, lambda.Span
+            | [ list; { Kind = SqlExprKind.Lambda([ item; number ], body) } as lambda ] -> list, item, Some number, body, lambda.Span
             | [ _; { Kind = SqlExprKind.Lambda(_, _) } as lambda ] ->
-                fail binder lambda.Span $"{name}() works out a value for each item, by one name; the item's number (a second name) is not supported yet" (Some "Write x -> ...")
+                fail binder lambda.Span $"{name}() works out a value for each item, by its name and that of its number" (Some "Write x -> ..., or (x, i) -> ...")
             | [ _; other ] -> fail binder other.Span $"{name}() takes a list and what is worked out for each item of it" (Some $"Write {name}(list, x -> ...).")
             | arguments -> fail binder span $"{name}() takes 2 argument(s), not {arguments.Length}" (Some $"Write {name}(list, x -> ...).")
         let filters = name.EndsWith "filter"
@@ -1867,11 +1892,19 @@ module internal SqlExpressions =
             let around (c: SqlColumn) =
                 { c with
                     Internal = (match c.Internal with ScalarExprOps.Element out -> ScalarExprOps.elementName (out + 1) | name -> name)
-                    Unqualified = c.Unqualified && not (SqlNames.matches item c.Name) }
+                    Unqualified = c.Unqualified && not (SqlNames.matches item c.Name || number |> Option.exists (fun i -> SqlNames.matches i c.Name)) }
+            // With a name for its number an item is the first field of a struct, the number the second.
+            let named =
+                match number with
+                | None -> [ { Name = item.Text; Internal = ""; Type = itemType; Field = None; Unqualified = true } ]
+                | Some number ->
+                    [ { Name = item.Text; Internal = ""; Type = itemType; Field = Some ItemField; Unqualified = true }
+                      { Name = number.Text; Internal = ""; Type = LogicalTypes.Int64; Field = Some NumberField; Unqualified = true } ]
+            let items = if number.IsSome then (numbered l.Expr itemType).Expr else l.Expr
             let scope =
                 { binder.Scope with
                     Relations =
-                        { Name = None; Columns = [ { Name = item.Text; Internal = ""; Type = itemType; Unqualified = true } ] }
+                        { Name = None; Columns = named }
                         :: (binder.Scope.Relations |> List.map (fun r -> { r with Columns = r.Columns |> List.map around })) }
             let inner =
                 { binder with
@@ -1885,12 +1918,34 @@ module internal SqlExpressions =
                 | SqlTypeClass.Boolean
                 | SqlTypeClass.Null -> ()
                 | _ -> fail binder body.Span $"{name}() takes a condition, not {SqlTypes.display made.Type}" None
-                value (ScalarExpr.Function(ScalarFunction.ListFilter, [ l.Expr; ScalarExpr.Cast(made.Expr, LogicalTypes.Boolean, false) ], l.Type)) l.Type
+                let kept = ScalarExpr.Function(ScalarFunction.ListFilter, [ items; ScalarExpr.Cast(made.Expr, LogicalTypes.Boolean, false) ], (if number.IsSome then LogicalType.Unknown else l.Type))
+                value (if number.IsSome then ScalarExpr.Function(ScalarFunction.ListEval, [ kept; fieldOf (ScalarExpr.Column "") (ItemField, itemType) ], l.Type) else kept) l.Type
             elif SqlTypes.isNull made.Type then fail binder bodySpan "A list of NULLs has no item type" (Some $"Give the value one: CAST(NULL AS INTEGER).")
             else
                 let t = LogicalType.ListOf made.Type
-                value (ScalarExpr.Function(ScalarFunction.ListEval, [ l.Expr; made.Expr ], t)) t
+                value (ScalarExpr.Function(ScalarFunction.ListEval, [ items; made.Expr ], t)) t
         | _ -> fail binder list.Span $"{name}() takes a list, not {SqlTypes.display l.Type}" None
+
+    /// `list_zip(a, b, ...)`, which the parser gives as a struct of the lists by their names: structs of their first items, of their second ones, ..., as many as
+    /// the longest list has, or with TRUE behind them as the shortest. Lists that are all NULL give a list without items.
+    and private zip (binder: SqlBinder) (call: SqlFunctionCall) : SqlValue =
+        let lists, shortest =
+            match call.Arguments with
+            | [ { Kind = SqlExprKind.StructLiteral lists } ] -> lists, false
+            | [ { Kind = SqlExprKind.StructLiteral lists }; { Kind = SqlExprKind.Literal(SqlLiteral.Boolean shortest) } ] -> lists, shortest
+            | _ -> failwith "[Samidare Bug] list_zip() without its lists."
+        let fields =
+            lists
+            |> List.map (fun (name, e) ->
+                let v = ofAnySize (bind binder e)
+                match SqlTypes.classify v.Type with
+                | SqlTypeClass.List item when not (SqlTypes.isNull item) -> name.Text, v.Expr, item
+                | SqlTypeClass.List _
+                | SqlTypeClass.Null -> fail binder e.Span "list_zip() needs to know the type of each list's items" (Some "Give it one: CAST(NULL AS INTEGER[]), CAST([] AS INTEGER[]).")
+                | _ -> fail binder e.Span $"list_zip() takes lists, not {SqlTypes.display v.Type}" (Some "Behind the lists it takes TRUE or FALSE, written out: whether it ends with the shortest list."))
+        let zipped = zipped shortest fields
+        let item = match SqlTypes.classify zipped.Type with SqlTypeClass.List item -> item | t -> failwith $"[Samidare Bug] list_zip() gives {t}."
+        value (ScalarExpr.Coalesce [ zipped.Expr; lit (LiteralValue.EmptyList item) ]) zipped.Type
 
     /// What a function says of two lists of numbers taken as vectors: of FLOAT items both a FLOAT, else a DOUBLE. NULL for a NULL list; two lists of
     /// different lengths and a NULL item fail the query. `shown` is what is written, `measure` the function's name without what it is a function of.
@@ -1927,6 +1982,7 @@ module internal SqlExpressions =
         if call.Distinct then fail binder span $"DISTINCT is for aggregates, not {name}()" None
         if call.Star then fail binder span $"{name}(*) is not a function call; only count(*) is" None
         if itemNames.Contains name then ofItems binder span name call
+        elif name = "list_zip" || name = "array_zip" then zip binder call
         elif vectorNames.Contains name then
             if call.Arguments.Length <> 2 then fail binder span $"{name}() takes 2 argument(s), not {call.Arguments.Length}" None
             ofVectors binder $"{name}()" (name.Substring(name.IndexOf '_' + 1)) call.Arguments
@@ -2292,6 +2348,29 @@ module internal SqlExpressions =
                 | _ -> value (ScalarExpr.Function(ScalarFunction.MapValues, [ m ], LogicalType.ListOf valueType)) (LogicalType.ListOf valueType)
             | SqlTypeClass.Null -> nullOf (if name = "map_contains_key" then LogicalTypes.Boolean elif name = "cardinality" then LogicalTypes.Int64 else LogicalTypes.Null)
             | _ -> fail binder call.Arguments.[0].Span $"{name}() takes a map, not {SqlTypes.display args.[0].Type}" None
+        | "map_entries" ->
+            // The entries of a map as structs of `key` and `value`, in their order.
+            arity [ 1 ]
+            match SqlTypes.classify args.[0].Type with
+            | SqlTypeClass.Map(keyType, valueType) ->
+                let part f t = ScalarExpr.Function(f, [ args.[0].Expr ], LogicalType.ListOf t)
+                zipped false [ "key", part ScalarFunction.MapKeys keyType, keyType; "value", part ScalarFunction.MapValues valueType, valueType ]
+            | SqlTypeClass.Null -> nullOf LogicalTypes.Null
+            | _ -> fail binder call.Arguments.[0].Span $"map_entries() takes a map, not {SqlTypes.display args.[0].Type}" None
+        | "map_from_entries" ->
+            // A map of structs of a key and its value, whatever the names of the two; NULL for a NULL list.
+            arity [ 1 ]
+            let refuse () = fail binder call.Arguments.[0].Span $"map_from_entries() takes a list of structs of two fields, a key and its value, not {SqlTypes.display args.[0].Type}" (Some "Write map_from_entries([{'key': 1, 'value': 'a'}]).")
+            match SqlTypes.classify args.[0].Type with
+            | SqlTypeClass.List item ->
+                match SqlTypes.classify item with
+                | SqlTypeClass.Struct [ _, keyType; _, valueType ] when not (SqlTypes.isNull keyType || SqlTypes.isNull valueType) ->
+                    match SqlTypes.mapOf keyType valueType with
+                    | Some mapType -> value (ScalarExpr.Function(ScalarFunction.MapOfEntries, [ args.[0].Expr; ScalarExprOps.unguarded ], mapType)) mapType
+                    | None -> refuse ()
+                | _ -> refuse ()
+            | SqlTypeClass.Null -> nullOf LogicalTypes.Null
+            | _ -> refuse ()
         | "list_contains"
         | "array_contains"
         | "list_has" ->

@@ -556,6 +556,10 @@ type ScalarFunction =
     /// A map of the entries given as arguments (key, value, key, value, ..., guard): a key repeated keeps its first
     /// position and its last value; a null key fails where the guard is true, and where it is not the map is null.
     | MapOf
+    /// `[entries; guard]`: a map of a list of structs of two fields, each a key and its value; a key that comes again keeps its first
+    /// position and its last value. Null for a null list and where the guard is not true. An entry that is null, or whose key is,
+    /// fails the query where the guard is true.
+    | MapOfEntries
     /// A list of the arguments, each row's (`new[] { x.A, x.B }`, F#'s `[ x.A; x.B ]`), as the function's list type: an
     /// argument that is a literal is the same in every row, a null one a null element. No argument is a list (an engine
     /// would concatenate it).
@@ -584,6 +588,11 @@ type ScalarFunction =
     /// `[first; second]`, lists of items of one type: the items of the first and behind them those of the second, every
     /// one (SQL's `a || b` of lists, list_concat). Null where either list is null.
     | ListConcat
+    /// Lists side by side, each argument named by its alias: a list of structs of their first items, of their second ones and so on, as long as the
+    /// longest of them (null items for what a list lacks), with `shortest` as the shortest. A null list is one without items beside another; null where every one is.
+    | ListZip of shortest: bool
+    /// The numbers of a list's items, from 1 (Int64): `[1, 2, 3]` of a list of three. Null for a null list.
+    | ListNumbers
     /// `[first; second; guard]` over two lists of Float32 or two of Float64 items, the vectors: what the metric says of
     /// them, of the items' type. Null where either is null, and on every row whose guard is not true (false or null). On a
     /// guarded row two vectors of different lengths, or one with a null item, fail the query with
@@ -870,6 +879,7 @@ type ScalarFunction =
         | ScalarFunction.MapKeys -> "map_keys"
         | ScalarFunction.MapValues -> "map_values"
         | ScalarFunction.MapOf -> "map_of"
+        | ScalarFunction.MapOfEntries -> "map_of_entries"
         | ScalarFunction.ListOf -> "list_of"
         | ScalarFunction.ListContains _ -> "list_contains"
         | ScalarFunction.ListLen -> "list_len"
@@ -888,6 +898,8 @@ type ScalarFunction =
         | ScalarFunction.ListIntersection -> "list_intersection"
         | ScalarFunction.ListUnion -> "list_union"
         | ScalarFunction.ListConcat -> "list_concat"
+        | ScalarFunction.ListZip shortest -> if shortest then "list_zip_shortest" else "list_zip"
+        | ScalarFunction.ListNumbers -> "list_numbers"
         | ScalarFunction.VectorDistance VectorMetric.Euclidean -> "vector_distance"
         | ScalarFunction.VectorDistance VectorMetric.CosineSimilarity -> "vector_cosine_similarity"
         | ScalarFunction.VectorDistance VectorMetric.InnerProduct -> "vector_inner_product"
@@ -1067,6 +1079,7 @@ type ScalarFunction =
         | "map_keys" -> ScalarFunction.MapKeys
         | "map_values" -> ScalarFunction.MapValues
         | "map_of" -> ScalarFunction.MapOf
+        | "map_of_entries" -> ScalarFunction.MapOfEntries
         | "list_of" -> ScalarFunction.ListOf
         | "list_contains" -> ScalarFunction.ListContains true
         | "list_len" -> ScalarFunction.ListLen
@@ -1085,6 +1098,9 @@ type ScalarFunction =
         | "list_intersection" -> ScalarFunction.ListIntersection
         | "list_union" -> ScalarFunction.ListUnion
         | "list_concat" -> ScalarFunction.ListConcat
+        | "list_zip" -> ScalarFunction.ListZip false
+        | "list_zip_shortest" -> ScalarFunction.ListZip true
+        | "list_numbers" -> ScalarFunction.ListNumbers
         | "vector_distance" -> ScalarFunction.VectorDistance VectorMetric.Euclidean
         | "vector_cosine_similarity" -> ScalarFunction.VectorDistance VectorMetric.CosineSimilarity
         | "vector_inner_product" -> ScalarFunction.VectorDistance VectorMetric.InnerProduct

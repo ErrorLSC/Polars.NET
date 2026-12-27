@@ -179,6 +179,24 @@ internal sealed class ListConcatStep(int target, int first, int second) : Nested
     protected override ColumnBlock Make(in ColumnBlock first, in ColumnBlock second, ReadOnlySpan<ulong> wanted, BlockScratch scratch) => ListBlocks.Concat(first, second, wanted, scratch);
 }
 
+/// <summary>The numbers of each list's items, from 1.</summary>
+internal sealed class ListNumbersStep(int target, int lists) : MappingStep(target, lists)
+{
+    protected override ColumnBlock Map(in ColumnBlock block, BlockScratch scratch) => ListBlocks.Numbers(block, scratch);
+}
+
+/// <summary>Lists side by side: a struct of their first items, of their second ones, ..., as many as the longest has (<paramref name="shortest"/>: the shortest).</summary>
+internal sealed class ListZipStep(int target, int[] lists, bool shortest) : Step
+{
+    public override IEnumerable<int> Reads => lists;
+
+    public override int Writes => target;
+
+    public override bool TakesSelection => true;
+
+    public override void Run(Worker worker) => worker.Registers[target] = ListBlocks.Zip(worker.Gather(lists), shortest, worker.Wanted, worker.Scratch);
+}
+
 /// <summary>A list of each row from registers, one an item; never null.</summary>
 internal sealed class ListOfStep(int target, int[] parts) : Step
 {
@@ -277,8 +295,23 @@ internal sealed class NestedGuardStep(int target, PredicateProgram test, int val
 /// <paramref name="distinct"/>: no row can have a key twice. <paramref name="shown"/>: what it computes, in the plan's own
 /// columns (for the message).
 /// </summary>
-internal sealed unsafe class MapOfStep(int target, int[] parts, int guard, bool distinct, ActiveRows active, ScalarExpr shown) : Step
+internal sealed unsafe class MapOfStep(int target, int[] parts, int guard, bool distinct, ActiveRows active, ScalarExpr shown) : MapMakingStep(target, parts, guard, active, shown)
 {
+    protected override ColumnBlock Make(ReadOnlySpan<ColumnBlock> parts, int length, ReadOnlySpan<ulong> rows, BlockScratch scratch, out ulong* nullKeys) => NestedBlocks.MapOf(parts, length, distinct, rows, scratch, out nullKeys);
+}
+
+/// <summary>A map of each list of entries, structs of a key and its value: null for a null list, else as of <see cref="MapOfStep"/>.</summary>
+internal sealed unsafe class MapOfEntriesStep(int target, int entries, int guard, ActiveRows active, ScalarExpr shown) : MapMakingStep(target, [entries], guard, active, shown)
+{
+    protected override ColumnBlock Make(ReadOnlySpan<ColumnBlock> parts, int length, ReadOnlySpan<ulong> rows, BlockScratch scratch, out ulong* nullKeys) => ListBlocks.MapOfEntries(parts[0], rows, scratch, out nullKeys);
+}
+
+/// <summary>A map made of the registers <paramref name="parts"/>, null where a guard is not true; a null key of a row that is reached fails the query.</summary>
+internal abstract unsafe class MapMakingStep(int target, int[] parts, int guard, ActiveRows active, ScalarExpr shown) : Step
+{
+    /// <summary>The maps of the rows wanted; those with a null key in <paramref name="nullKeys"/> (null: none).</summary>
+    protected abstract ColumnBlock Make(ReadOnlySpan<ColumnBlock> parts, int length, ReadOnlySpan<ulong> rows, BlockScratch scratch, out ulong* nullKeys);
+
     public override IEnumerable<int> Reads => guard < 0 ? [.. parts, .. active.Tests.Select(static t => t.Test)] : [.. parts, guard, .. active.Tests.Select(static t => t.Test)];
 
     public override int Writes => target;
@@ -300,8 +333,13 @@ internal sealed unsafe class MapOfStep(int target, int[] parts, int guard, bool 
             if (!rows.IsEmpty) Masks.And(both, rows);
             rows = both;
         }
-        ColumnBlock maps = NestedBlocks.MapOf(worker.Gather(parts), worker.Length, distinct, rows, worker.Scratch, out ulong* nullKeys);
-        maps.Valid = reached;
+        ColumnBlock maps = Make(worker.Gather(parts), worker.Length, rows, worker.Scratch, out ulong* nullKeys);
+        // (Of nulls every map is null.)
+        if (reached != null && maps.Storage != StorageType.Null)
+        {
+            if (maps.Valid != null) Masks.And(new(reached, Masks.Words(worker.Length)), maps.ValidWords);
+            maps.Valid = reached;
+        }
         if (nullKeys != null) active.Check(worker, new(nullKeys, Masks.Words(worker.Length)), _ =>
             new InvalidOperationException($"A map key is NULL: {ExactExpressions.Text(shown)}. A map holds no NULL key: leave such rows out before the map is made (WHERE key IS NOT NULL), or give the key a value (COALESCE)."));
         worker.Registers[target] = maps;

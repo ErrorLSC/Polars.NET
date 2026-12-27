@@ -374,6 +374,37 @@ public static class SqlCases
         "SELECT map_keys(MAP {[1, 2]: 'a', [1]: 'b'}) AS a, MAP {{'x': 1}: 'a', {'x': 2}: 'b'}[{'x': 2}] AS b",
     ];
 
+    /// <summary>
+    /// The numbers of a list's items (WITH ORDINALITY, a lambda's second name), lists side by side (list_zip, whose structs DuckDB gives no names: read by place) and
+    /// maps as lists of entries and back: run by the managed engine alone.
+    /// </summary>
+    public static TheoryData<string> ItemsWithNumbers =>
+    [
+        "SELECT id, x, n FROM arrays, UNNEST(a) WITH ORDINALITY u(x, n) ORDER BY id, n",
+        "SELECT id, x, u.i FROM arrays LEFT JOIN UNNEST(s) WITH ORDINALITY AS u(x, i) ON TRUE ORDER BY id, u.i",
+        "SELECT id, u.unnest, ordinality FROM arrays CROSS JOIN UNNEST(d) WITH ORDINALITY u WHERE ordinality < 3 ORDER BY id, ordinality",
+        "SELECT x, ordinality + 1 AS n FROM UNNEST([10, 20, 30]) WITH ORDINALITY u(x) ORDER BY 1",
+        "SELECT o, count(*) AS n, sum(x) AS t FROM arrays, UNNEST(a) WITH ORDINALITY u(x, o) GROUP BY o ORDER BY o",
+        "SELECT id, i, j, y FROM structs, UNNEST(items) WITH ORDINALITY u(x, i), UNNEST([x.qty, i]) WITH ORDINALITY w(y, j) ORDER BY id, i, j",
+        "SELECT id, x.name, i FROM structs, UNNEST(items) WITH ORDINALITY u(x, i) ORDER BY id, i",
+        "SELECT id, list_transform(a, (x, i) -> x * i) AS b, list_filter(a, (x, i) -> i > 1) AS c, list_transform(a, (x, i) -> i) AS e, list_filter(s, (x, k) -> k <= id AND x IS NOT NULL) AS f FROM arrays ORDER BY id",
+        "SELECT id, list_transform(items, (x, i) -> x.qty + i) AS a, list_filter(items, (x, i) -> i = 2 OR x.qty = 1)[1].name AS b FROM structs ORDER BY id",
+        "SELECT id, list_transform(a, (x, i) -> i * 10 + id) AS b, list_transform(a, (x, i) -> len(list_filter(a, (y, j) -> j < i AND y >= x))) AS c FROM arrays ORDER BY id",
+        "SELECT id, list_transform(list_filter(a, (x, i) -> i <> 2), x -> x + 1) AS b, list_sum(list_transform(a, (x, i) -> CASE WHEN i % 2 = 1 THEN x ELSE -x END)) AS c FROM arrays ORDER BY id",
+        // Side by side: as long as the longest list, or as the shortest.
+        "SELECT id, list_transform(list_zip(a, s), z -> z[1]) AS b, list_transform(list_zip(a, s), z -> z[2]) AS c, len(list_zip(a, s, d)) AS e, len(list_zip(a, s, true)) AS f, len(list_zip(a, s, d, false)) AS g FROM arrays ORDER BY id",
+        "SELECT id, list_zip(a, d)[2][2] AS b, list_zip(a, a || a, [id])[1][3] AS c, list_zip(s, true)[1][1] AS e FROM arrays ORDER BY id",
+        "SELECT id, z[1] AS a, z[2] AS b FROM arrays, UNNEST(list_zip(a, d)) u(z) ORDER BY id, a, b",
+        "SELECT list_zip([1, 2], ['a'])[2][1] AS a, len(list_zip(CAST(NULL AS INTEGER[]), CAST(NULL AS VARCHAR[]))) AS b",
+        "SELECT list_zip([[1], []], [{'k': 1}])[1][2] AS a, list_zip([[1], [2, 3]], [{'k': 1}])[2][1] AS b, list_zip([[1]], [{'k': 1}, {'k': 2}])[2][2].k AS c",
+        // A map's entries, and a map of entries.
+        "SELECT id, map_entries(m) AS a, map_entries(n)[1].value AS b, map_from_entries(map_entries(m)) = m AS c, len(map_entries(m)) AS e FROM maps ORDER BY id",
+        "SELECT id, map_from_entries(list_filter(map_entries(m), e -> e.value > 1)) AS a, map_from_entries(list_transform(map_entries(n), e -> {'v': e.value, 'k': e.key}))['one'] AS b FROM maps WHERE id < 5 AND id <> 2 ORDER BY id",
+        "SELECT id, e.key, e.value FROM maps, UNNEST(map_entries(m)) u(e) ORDER BY id, e.key",
+        "SELECT g, map_from_entries(array_agg({'k': o, 'v': s} ORDER BY o)) AS a FROM t GROUP BY g ORDER BY g",
+        "SELECT id, map_from_entries(list_zip(a, s, true)) AS b FROM (SELECT id, a, s FROM arrays) q WHERE id < 5 ORDER BY id",
+    ];
+
     /// <summary>Maps (table maps): subscripts, MAP {k: v}, CAST to MAP(K, V), cardinality, map_contains, and = entry by entry in the entries' order.</summary>
     public static TheoryData<string> Maps =>
     [

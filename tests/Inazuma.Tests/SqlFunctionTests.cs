@@ -50,6 +50,7 @@ public sealed class SqlFunctionTests : IClassFixture<SqlFunctionTests.SqlData>
     [MemberData(nameof(SqlCases.Structs), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.NestedValues), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.NestedValuesOfTheEngine), MemberType = typeof(SqlCases))]
+    [MemberData(nameof(SqlCases.ItemsWithNumbers), MemberType = typeof(SqlCases))]
     public void GivesDuckDBsRows(string sql)
     {
         List<object?[]> actual = Rows(sql);
@@ -90,6 +91,46 @@ public sealed class SqlFunctionTests : IClassFixture<SqlFunctionTests.SqlData>
         // A null inside is the smallest, as in a map; a whole one is where the sort says.
         Gives([[2], [3], [1], [4]], "SELECT x FROM (VALUES (1, {'a': 1}), (2, {'a': NULL}), (3, {'a': -5}), (4, NULL)) v(x, r) ORDER BY r NULLS LAST");
         Gives([[1], [3], [2], [4]], "SELECT x FROM (VALUES (1, {'a': 1}), (2, {'a': NULL}), (3, {'a': -5}), (4, NULL)) v(x, r) ORDER BY r DESC");
+    }
+
+    /// <summary>
+    /// Lists side by side and maps of entries where they are ours: the structs' fields go by the lists' names, a key that comes again takes the last value (DuckDB: fails), and a NULL
+    /// key or entry fails the query on the rows that reach it alone.
+    /// </summary>
+    [Fact]
+    public void ListsSideBySideAndMapsOfEntries_OfOurOwn()
+    {
+        void Gives(List<object?[]> expected, string sql) => Assert.Null(SqlOracle.Difference(expected, Rows(sql)));
+        Gives([[1, 1, 3, "b", 2], [1, 2, 1, "a", null], [1, 3, 2, null, null]], "SELECT id, n, z.a, z.S, z.f3 FROM arrays, UNNEST(list_zip(a, arrays.s, [id + 1])) WITH ORDINALITY u(z, n) WHERE id = 1 ORDER BY n");
+        Gives([[1, "x"]], "SELECT z.n, z.p FROM (SELECT list_zip(n := [1], p := ['x'])[1] AS z) q");
+        Gives([[2, 3]], "SELECT cardinality(m), m['a'] FROM (SELECT map_from_entries([{'k': 'a', 'v': 1}, {'k': 'b', 'v': 2}, {'k': 'a', 'v': 3}]) AS m) q");
+        Gives([[new object?[] { "a", "b" }]], "SELECT map_keys(map_from_entries([{'k': 'a', 'v': 1}, {'k': 'b', 'v': 2}, {'k': 'a', 'v': 3}]))");
+        const string Entries = "SELECT id, list_transform(a, x -> {'k': x, 'v': id}) AS e FROM arrays";
+        Assert.Contains("A map key is NULL", Assert.Throws<InvalidOperationException>(() => Rows($"SELECT map_from_entries(e) FROM ({Entries}) q")).Message);
+        Assert.Contains("A map key is NULL", Assert.Throws<InvalidOperationException>(() => Rows("SELECT map_from_entries(list_transform(a, x -> CASE WHEN x > 2 THEN {'k': x, 'v': id} END)) FROM arrays")).Message);
+        Gives([[1, 1], [2, 2], [3, null], [4, null], [5, null], [6, null]], $"SELECT id, (CASE WHEN id < 3 THEN map_from_entries(e) END)[CASE WHEN id = 1 THEN 1 ELSE 5 END] FROM ({Entries}) q ORDER BY id");
+        // The map behind the test is itself a condition's: reached where its keys are none of them null.
+        Gives([[1], [2]], $"SELECT id FROM ({Entries}) q WHERE id < 3 AND cardinality(map_from_entries(e)) > 0 AND map_from_entries(e)[id] IS DISTINCT FROM 7 ORDER BY id");
+    }
+
+    /// <summary>A map of entries fails under the conditions alone it is reached under, and a condition that holds one is copied into the guards behind it as one that does not fail.</summary>
+    [Fact]
+    public void AMapOfEntries_IsGuarded()
+    {
+        static ScalarExpr Call(ScalarFunction function, LogicalType type, params ScalarExpr[] arguments) => ScalarExpr.NewFunction(function, Microsoft.FSharp.Collections.ListModule.OfArray(arguments), type);
+        ScalarExpr always = ScalarExpr.NewLiteral(LiteralValue.NewBool(true)), test = ScalarExpr.NewColumn("test");
+        ScalarExpr map = Call(ScalarFunction.MapOfEntries, LogicalType.Unknown, ScalarExpr.NewColumn("entries"), always), holds = Call(ScalarFunction.MapContainsKey, LogicalTypes.Boolean, map, ScalarExpr.NewColumn("k"));
+        var guarded = (ScalarExpr.Conditional)RaisingGuards.ofExpr(ScalarExpr.NewConditional(test, map, ScalarExpr.NewConditional(holds, map, map)));
+        Assert.NotEqual(always, Guard(guarded.ifTrue));
+        var inner = (ScalarExpr.Conditional)guarded.ifFalse;
+        // (Of the maps in the guards none has the guard that is always true.)
+        List<ScalarExpr> copies = [.. Maps(Guard(inner.ifTrue))];
+        Assert.NotEmpty(copies);
+        Assert.All(copies, copy => Assert.True(((ScalarExpr.Function)Guard(copy)).func.IsListAll));
+
+        static ScalarExpr Guard(ScalarExpr map) => ((ScalarExpr.Function)map).args[1];
+
+        static IEnumerable<ScalarExpr> Maps(ScalarExpr e) => [.. e is ScalarExpr.Function { func.IsMapOfEntries: true } ? (ScalarExpr[])[e] : [], .. ScalarExprOps.children(e).SelectMany(Maps)];
     }
 
     /// <summary>

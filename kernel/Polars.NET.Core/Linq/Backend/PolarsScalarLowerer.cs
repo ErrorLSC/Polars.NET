@@ -973,6 +973,8 @@ internal static class PolarsScalarLowerer
                 var reached = PolarsWrapper.IfElse(L(guard), Entries(), PolarsWrapper.ListHead(Entries(), PolarsWrapper.Lit(0)));
                 return PolarsWrapper.IfElse(L(guard), PolarsWrapper.ListToMap(reached), PolarsWrapper.LitNull());
             }
+            case ({ IsMapOfEntries: true } or { IsListZip: true } or { IsListNumbers: true }, _):
+                throw new NotSupportedException("Lists side by side (list_zip, map_entries), the numbers of a list's items (WITH ORDINALITY, (x, i) -> ...) and a map of a list of entries (map_from_entries) are not supported by the Polars engine.");
             // Each row's items as a list (a literal item is the same in every row).
             case ({ IsListOf: true }, var items) when items.Length > 0:
                 return PolarsWrapper.ConcatList([.. items.Select(L)]);
