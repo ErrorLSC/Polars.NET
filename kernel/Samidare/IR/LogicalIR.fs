@@ -591,6 +591,9 @@ type ScalarFunction =
     /// Lists side by side, each argument named by its alias: a list of structs of their first items, of their second ones and so on, as long as the
     /// longest of them (null items for what a list lacks), with `shortest` as the shortest. A null list is one without items beside another; null where every one is.
     | ListZip of shortest: bool
+    /// The item of a list that comes most often, equal as values inside a value are, null items passed over; of several that
+    /// come as often the least, or with `greatest` the greatest. Null without an item, and for a null list.
+    | ListMode of greatest: bool
     /// The numbers of a list's items, from 1 (Int64): `[1, 2, 3]` of a list of three. Null for a null list.
     | ListNumbers
     /// The items of a list's lists, one behind another, as one list: one level alone. A null list in it has no items; null for a null list.
@@ -905,6 +908,7 @@ type ScalarFunction =
         | ScalarFunction.ListConcat -> "list_concat"
         | ScalarFunction.ListZip shortest -> if shortest then "list_zip_shortest" else "list_zip"
         | ScalarFunction.ListNumbers -> "list_numbers"
+        | ScalarFunction.ListMode greatest -> if greatest then "list_mode_greatest" else "list_mode"
         | ScalarFunction.ListFlatten -> "list_flatten"
         | ScalarFunction.ListPosition -> "list_position"
         | ScalarFunction.VectorDistance VectorMetric.Euclidean -> "vector_distance"
@@ -1108,6 +1112,8 @@ type ScalarFunction =
         | "list_zip" -> ScalarFunction.ListZip false
         | "list_zip_shortest" -> ScalarFunction.ListZip true
         | "list_numbers" -> ScalarFunction.ListNumbers
+        | "list_mode" -> ScalarFunction.ListMode false
+        | "list_mode_greatest" -> ScalarFunction.ListMode true
         | "list_flatten" -> ScalarFunction.ListFlatten
         | "list_position" -> ScalarFunction.ListPosition
         | "vector_distance" -> ScalarFunction.VectorDistance VectorMetric.Euclidean

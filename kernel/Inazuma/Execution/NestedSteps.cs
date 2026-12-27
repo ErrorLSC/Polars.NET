@@ -111,6 +111,12 @@ internal sealed class ListExtremeStep(int target, int lists, bool greatest) : Ne
     protected override ColumnBlock Make(in ColumnBlock block, ReadOnlySpan<ulong> wanted, BlockScratch scratch) => ListBlocks.Extreme(block, greatest, wanted, scratch);
 }
 
+/// <summary>The item of each list that comes most often, of several the least, or with <paramref name="greatest"/> the greatest.</summary>
+internal sealed class ListModeStep(int target, int lists, bool greatest) : NestedStep1(target, lists)
+{
+    protected override ColumnBlock Make(in ColumnBlock block, ReadOnlySpan<ulong> wanted, BlockScratch scratch) => ListBlocks.Mode(block, greatest, wanted, scratch);
+}
+
 /// <summary>
 /// The strings of each list joined, <paramref name="separator"/> (UTF-8) between them; a null item an empty string, or
 /// with <paramref name="skipNulls"/> left out.

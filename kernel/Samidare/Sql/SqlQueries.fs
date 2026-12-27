@@ -239,6 +239,7 @@ module internal SqlQueries =
                     []
             let written = rewrite (fun _ -> None) (resolve defined)
             { s with
+                DistinctOn = List.map written s.DistinctOn
                 Items = s.Items |> List.map (function SqlSelectItem.Expr(e, alias) -> SqlSelectItem.Expr(written e, alias) | wildcard -> wildcard)
                 Qualify = Option.map written s.Qualify
                 Windows = [] },
@@ -1142,6 +1143,7 @@ module internal SqlQueries =
             not s.GroupBy.IsEmpty || s.Having.IsSome
             || selectExprs |> List.exists (fst >> SqlExpressions.containsAggregate)
             || orderBy |> List.exists (fun o -> SqlExpressions.containsAggregate o.Expr)
+            || s.DistinctOn |> List.exists SqlExpressions.containsAggregate
             || s.Qualify |> Option.exists SqlExpressions.containsAggregate
 
         // The value each SELECT item names, bound by `bindItem`, and the plan the items are evaluated over.
@@ -1306,32 +1308,34 @@ module internal SqlQueries =
                 | _ -> None
             | _ -> None
         let hidden = ResizeArray<string * SqlValue>()
-        let orders =
-            orderBy
-            |> List.map (fun item ->
-                let output =
-                    match integerLiteral item.Expr, item.Expr.Kind with
-                    | Some n, _ ->
-                        if n < 1L || n > int64 outputs.Length then fail t item.Expr.Span $"ORDER BY {n} is not a column position (1 to {outputs.Length})" None
-                        Some(int n - 1)
-                    | None, SqlExprKind.Column [ n ] ->
-                        match outputNames |> List.indexed |> List.filter (fun (_, o) -> SqlNames.matches n o) with
-                        | [ (i, _) ] -> Some i
-                        | (i, _) :: more when more |> List.forall (fun (j, _) -> let (_, a, _), (_, b, _) = outputs.[i], outputs.[j] in a.Expr = b.Expr) -> Some i
-                        | _ :: _ -> fail t item.Expr.Span $"ORDER BY {n.Text} could be more than one SELECT item" None
-                        | [] -> None
-                    | _ -> None
-                match output with
-                | Some i -> Choice1Of2 i, item
-                | None ->
-                    let v = SqlExpressions.bind selectBinder (substitute aliasExpr item.Expr)
-                    match outputs |> List.tryFindIndex (fun (_, o, _) -> o.Expr = v.Expr) with
-                    | Some i -> Choice1Of2 i, item
-                    | None ->
-                        if s.Distinct then fail t item.Expr.Span "With SELECT DISTINCT, ORDER BY expressions must appear in the select list" None
-                        let name = t.Fresh "sort"
-                        hidden.Add((name, v))
-                        Choice2Of2 name, item)
+        // (DISTINCT ON reads its expressions as ORDER BY does: `clause` names the one.)
+        let placed (clause: string) (e: SqlExpr) =
+            let output =
+                match integerLiteral e, e.Kind with
+                | Some n, _ ->
+                    if n < 1L || n > int64 outputs.Length then fail t e.Span $"{clause} {n} is not a column position (1 to {outputs.Length})" None
+                    Some(int n - 1)
+                | None, SqlExprKind.Column [ n ] ->
+                    match outputNames |> List.indexed |> List.filter (fun (_, o) -> SqlNames.matches n o) with
+                    | [ (i, _) ] -> Some i
+                    | (i, _) :: more when more |> List.forall (fun (j, _) -> let (_, a, _), (_, b, _) = outputs.[i], outputs.[j] in a.Expr = b.Expr) -> Some i
+                    | _ :: _ -> fail t e.Span $"{clause} {n.Text} could be more than one SELECT item" None
+                    | [] -> None
+                | _ -> None
+            match output with
+            | Some i -> Choice1Of2 i
+            | None ->
+                let v = SqlExpressions.bind selectBinder (substitute aliasExpr e)
+                match outputs |> List.tryFindIndex (fun (_, o, _) -> o.Expr = v.Expr), hidden |> Seq.tryFind (fun (_, h) -> h.Expr = v.Expr) with
+                | Some i, _ -> Choice1Of2 i
+                | None, Some(name, _) -> Choice2Of2 name
+                | None, None ->
+                    if s.Distinct && s.DistinctOn.IsEmpty then fail t e.Span "With SELECT DISTINCT, ORDER BY expressions must appear in the select list" None
+                    let name = t.Fresh "sort"
+                    hidden.Add((name, v))
+                    Choice2Of2 name
+        let orders = orderBy |> List.map (fun item -> placed "ORDER BY" item.Expr, item)
+        let distinctOn = s.DistinctOn |> List.map (placed "DISTINCT ON")
 
         // QUALIFY: a condition over the rows as selected, a hidden item the rows are filtered by (SELECT aliases in it
         // stand for their expressions).
@@ -1372,7 +1376,24 @@ module internal SqlQueries =
             | None ->
                 let source = match grouped with Some g -> g input | None -> input
                 let source = match having with Some h -> LogicalPlan.Filter(source, h) | None -> source
-                if unnests.Count = 0 then LogicalPlan.Project(source, items)
+                // A window that reads another one's value (nth_value) reads it as a column, worked out beneath.
+                let beneath = ResizeArray<string * ScalarExpr>()
+                let rec lifted (inWindow: bool) (e: ScalarExpr) =
+                    match e with
+                    | ScalarExpr.Window _ when inWindow ->
+                        let window = ScalarExprOps.mapChildren (lifted true) e
+                        match beneath |> Seq.tryFind (fun (_, w) -> w = window) with
+                        | Some(name, _) -> col name
+                        | None ->
+                            let name = t.Fresh "window"
+                            beneath.Add((name, window))
+                            col name
+                    | _ -> ScalarExprOps.mapChildren (lifted (inWindow || e.IsWindow)) e
+                let items = items |> List.map (fun (n, e) -> n, lifted false e)
+                let unnests = unnests |> Seq.map (fun (list, item) -> lifted false list, item) |> List.ofSeq
+                let qualify = qualify |> Option.map (fun (name, condition) -> name, lifted false condition)
+                let source = if beneath.Count = 0 then source else LogicalPlan.WithColumns(source, List.ofSeq beneath)
+                if unnests.IsEmpty then LogicalPlan.Project(source, items)
                 else
                     // UNNEST: the windows and QUALIFY see the rows as they are, the items are worked out over those repeated for the lists' items.
                     let windows = ResizeArray<string * ScalarExpr>()
@@ -1401,17 +1422,19 @@ module internal SqlQueries =
                     LogicalPlan.Project(takenApart t kept lists None false source, items)
         let projected = match qualify with Some(name, _) when unnests.Count = 0 -> LogicalPlan.Filter(projected, col name) | _ -> projected
         // (With DISTINCT, the rows are distinct by their items: the hidden condition is true on every row left.)
-        let distinct = if s.Distinct then LogicalPlan.Distinct(projected, None, DistinctKeep.Any, false) else projected
+        let distinct = if s.Distinct && distinctOn.IsEmpty then LogicalPlan.Distinct(projected, None, DistinctKeep.Any, false) else projected
+        let nameOf = function Choice1Of2 i -> columns.[i].Internal | Choice2Of2 name -> name
         let sorted =
             if orders.IsEmpty then distinct
             else
                 let sortOrders =
                     orders
-                    |> List.map (fun (target, item) ->
-                        match target with
-                        | Choice1Of2 i -> sortOrder item (col columns.[i].Internal)
-                        | Choice2Of2 name -> sortOrder item (col name))
+                    |> List.map (fun (target, item) -> sortOrder item (col (nameOf target)))
                 LogicalPlan.Sort(distinct, sortOrders)
+        // DISTINCT ON: of the rows alike in its expressions the first as they are sorted, which keep that order.
+        let sorted =
+            if distinctOn.IsEmpty then sorted
+            else LogicalPlan.Distinct(sorted, Some(distinctOn |> List.map nameOf |> List.distinct), DistinctKeep.First, not orders.IsEmpty)
         let plan = if hidden.Count = 0 then sorted else LogicalPlan.Project(sorted, columns |> List.map (fun c -> c.Internal, col c.Internal))
         { Plan = plan; Columns = columns }
 

@@ -215,6 +215,7 @@ public static class SqlCases
         ..OfTheRowAround,
         ..InSelect,
         ..OfTwoLists,
+        ..OfTheMostFrequent,
     ];
 
     // Lists of lists flattened, and what two lists share (a NULL item is one here, DuckDB is of two minds: ItemsTwoListsShare).
@@ -227,6 +228,18 @@ public static class SqlCases
         "SELECT id, [1, 2, 3] @> [id] AS a, [id, 2] <@ [1, 2] AS b, [id] && [2.0, 3.5] AS c, NOT [id] && [4] AND id < 6 AS e FROM arrays ORDER BY id",
         "SELECT id, list_has_any(s, ['a', 'zz']) AS a, list_sort(list_intersect(s, ['b', 'a', 'a much longer text than twelve bytes'])) AS b, s @> ['a'] AS c FROM arrays WHERE id NOT IN (2, 6) ORDER BY id",
         "SELECT id FROM arrays WHERE id < 5 AND a && [5, 2] ORDER BY id",
+    ];
+
+    // mode: the value that comes most often; of several as often the least here (DuckDB: the first met, so the order is written there).
+    private static readonly string[] OfTheMostFrequent =
+    [
+        "SELECT g, mode(k ORDER BY k) AS a, mode(s ORDER BY s DESC) AS b, mode(d ORDER BY d) AS c, mode(x ORDER BY x) AS e FROM t GROUP BY g ORDER BY g",
+        "SELECT mode(g ORDER BY g) AS a, mode(k ORDER BY k) AS b, mode(o) AS c, mode() WITHIN GROUP (ORDER BY g DESC) AS e, mode(g > 1) AS f FROM t",
+        "SELECT mode(o) AS a, mode(k) FILTER (WHERE k > 1) AS b FROM t WHERE o > 99",
+        "SELECT g, mode(k ORDER BY k) FILTER (WHERE o < 3) AS a, mode(CASE WHEN o > 1 THEN DATE '2024-01-02' ELSE DATE '2024-01-01' END ORDER BY CASE WHEN o > 1 THEN DATE '2024-01-02' ELSE DATE '2024-01-01' END) AS b FROM t GROUP BY g ORDER BY g",
+        "SELECT id, list_mode([id, 7, id, NULL, NULL, NULL]) AS a, list_mode(CAST(a AS INTEGER[])[2:2]) AS b FROM arrays ORDER BY id",
+        "SELECT g, o, mode(k ORDER BY k) OVER (PARTITION BY g) AS a FROM t ORDER BY g, o",
+        "SELECT id, (SELECT mode(x ORDER BY x) FROM UNNEST(a) u(x)) AS m FROM arrays ORDER BY id",
     ];
 
     // UNNEST in SELECT: the row for each item, worked on in the expression it stands in; behind groups, windows and QUALIFY, before DISTINCT, ORDER BY and LIMIT.
@@ -299,6 +312,23 @@ public static class SqlCases
         // A column of the FROM comes before a SELECT item of its name; an aggregate only QUALIFY has makes the query one.
         "SELECT o AS g, rank() OVER (ORDER BY o) AS r FROM t QUALIFY g = 1 ORDER BY 1, 2",
         "SELECT 1 AS one FROM t QUALIFY rank() OVER (ORDER BY sum(o)) = 1",
+        // nth_value: the n-th row of the frame, or of its rows with a value; NULL where it has fewer.
+        "SELECT g, o, nth_value(s, 2) OVER (PARTITION BY g ORDER BY o) AS a, nth_value(d, 1) OVER (PARTITION BY g ORDER BY o) AS b, nth_value(k, 3) OVER (PARTITION BY g ORDER BY o ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS c FROM t ORDER BY g, o",
+        "SELECT g, o, nth_value(k, 2 IGNORE NULLS) OVER (ORDER BY g, o) AS a, nth_value(s, 2 IGNORE NULLS) OVER (ORDER BY g DESC, o DESC) AS b, nth_value(k, 1 IGNORE NULLS) OVER (ORDER BY g, o) AS c, nth_value(d, 2 IGNORE NULLS) OVER (PARTITION BY g ORDER BY o ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS e FROM t ORDER BY g, o",
+        "SELECT g, o, nth_value(o, 2) OVER (ORDER BY g, o ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS a, nth_value(o, 3) OVER (ORDER BY g, o ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS b, nth_value(k, 2 IGNORE NULLS) OVER (ORDER BY g, o ROWS BETWEEN 2 PRECEDING AND 2 FOLLOWING) AS c, nth_value(o, 2) OVER (ORDER BY g, o ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS e, nth_value(d, 2 IGNORE NULLS) OVER (ORDER BY g, o ROWS BETWEEN CURRENT ROW AND 2 FOLLOWING) AS f FROM t ORDER BY g, o",
+        "SELECT g, o, nth_value(g, 2) OVER (ORDER BY o) AS a, nth_value(g + o, 4) OVER (ORDER BY g) AS b FROM t ORDER BY g, o",
+        "SELECT g, nth_value(sum(o), 2) OVER (ORDER BY g) AS a, coalesce(nth_value(g, 3) OVER (ORDER BY g), 0) + 1 AS b FROM t GROUP BY g ORDER BY g",
+        "SELECT g, o FROM t QUALIFY nth_value(o, 2) OVER (PARTITION BY g ORDER BY o DESC ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) = o ORDER BY g",
+        // DISTINCT ON: of the rows alike in it the first as ORDER BY sorts them.
+        "SELECT DISTINCT ON (g) g, o, s FROM t ORDER BY g, o DESC",
+        "SELECT DISTINCT ON (k) k, g, o FROM t ORDER BY g DESC, o DESC",
+        "SELECT DISTINCT ON (g) s FROM t ORDER BY g, o",
+        "SELECT DISTINCT ON (a) o + 1 AS a, s FROM t ORDER BY o, g DESC",
+        "SELECT DISTINCT ON (1, o % 2) g, o, k FROM t ORDER BY g, o LIMIT 4",
+        "SELECT DISTINCT ON (g) g FROM t ORDER BY g",
+        "SELECT count(*) AS n FROM (SELECT DISTINCT ON (g, k) * FROM t) q",
+        "SELECT DISTINCT ON (g % 2) g, sum(o) AS n FROM t GROUP BY g ORDER BY sum(o) DESC, g",
+        "SELECT DISTINCT ON (g) g, o, rank() OVER (ORDER BY o, g) AS r FROM t QUALIFY r > 1 ORDER BY g, r",
         // NATURAL joins: USING the columns both sides name (null keys match nothing), in every kind of join.
         "SELECT * FROM t NATURAL JOIN u ORDER BY g, o, label",
         "SELECT g, o, k, label FROM t NATURAL LEFT JOIN u ORDER BY g, o, label",

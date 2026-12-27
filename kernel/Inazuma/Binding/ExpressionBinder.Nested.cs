@@ -110,6 +110,14 @@ internal sealed partial class ExpressionBinder
                 if (ItemOf(TypeOf(lists)) is not { } item || StorageTypes.Carried(item) is null || !SameKind(ValueTypes.ValueType(item), TypeOf(value))) return null;
                 return Made(e, BooleanType.Default, [lists, value], target => new ListContainsStep(target, lists, value, nullsEqual));
             }
+            case ScalarExpr.Function { func: ScalarFunction.ListMode { greatest: var greatest }, args: [var whole] }:
+            {
+                int lists = Bind(whole, node);
+                if (lists == None) return None;
+                if (ItemOf(TypeOf(lists)) is not { } item || !ListBlocks.HasOrder(StorageTypes.InBlocks(item))) return null;
+                item = ValueTypes.ValueType(item);
+                return Made(e, item, [lists], target => new ListModeStep(target, lists, greatest), OwnDigits(item));
+            }
             case ScalarExpr.Function { func.IsListPosition: true, args: [var whole, var looked] }:
             {
                 int lists = Bind(whole, node), value = Bind(looked, node);
@@ -537,6 +545,7 @@ internal sealed partial class ExpressionBinder
         ScalarExpr.Function { func.IsStructFieldByName: true, args: [var whole, ScalarExpr.Literal { value: LiteralValue.String name }] } =>
             Read(whole) is StructType type && type.GetFieldIndex(name.Item, StringComparer.Ordinal) is >= 0 and var field ? type.Fields[field].DataType : null,
         ScalarExpr.Function { func.IsListGet: true, args: [var whole, _] } => ItemOf(Read(whole)),
+        ScalarExpr.Function { func.IsListMode: true, args: [var whole] } => ItemOf(Read(whole)),
         ScalarExpr.Function { func.IsListFlatten: true, args: [var whole] } => ItemOf(Read(whole)),
         ScalarExpr.Function { func.IsMapGet: true, args: [var whole, _] } => Read(whole) is MapType map ? map.ValueField.DataType : null,
         ScalarExpr.Function { func: { IsMapKeys: true } or { IsMapValues: true }, args: [var whole] } f =>

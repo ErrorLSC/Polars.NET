@@ -317,6 +317,11 @@ module internal SqlParser =
                 else
                     this.AcceptWord "ALL" |> ignore
                     false
+            let distinctOn =
+                if distinct && this.IsWord "ON" && this.IsSymbol("(", 1) then
+                    this.Advance() |> ignore
+                    this.Parenthesized(fun () -> this.CommaList(fun () -> this.Expression()))
+                else []
             let items = this.CommaList(fun () -> this.SelectItem())
             let from = if this.AcceptWord "FROM" then this.CommaList(fun () -> this.TableReference()) else []
             let where = if this.AcceptWord "WHERE" then Some(this.Expression()) else None
@@ -335,7 +340,7 @@ module internal SqlParser =
                         name, this.Window())
                 else []
             let qualify = if this.AcceptWord "QUALIFY" then Some(this.Expression()) else None
-            { Distinct = distinct; Items = items; From = from; Where = where; GroupBy = groupBy; Having = having; Windows = windows; Qualify = qualify
+            { Distinct = distinct; DistinctOn = distinctOn; Items = items; From = from; Where = where; GroupBy = groupBy; Having = having; Windows = windows; Qualify = qualify
               Span = this.SpanFrom start }
 
         member this.SelectItem() : SqlSelectItem =
@@ -985,27 +990,29 @@ module internal SqlParser =
                 | Some i, None
                 | None, Some i -> i
                 | None, None -> false
-            // percentile_cont(fraction) WITHIN GROUP (ORDER BY x) is quantile_cont(x, fraction), and percentile_disc alike.
-            let name, arguments =
+            // percentile_cont(fraction) WITHIN GROUP (ORDER BY x) is quantile_cont(x, fraction), and percentile_disc alike;
+            // mode() WITHIN GROUP (ORDER BY x) is mode(x ORDER BY x).
+            let name, arguments, orderBy =
                 if not dialect.IsSpark && this.IsWord "WITHIN" && this.IsWord("GROUP", 1) then
                     let within = this.Peek.Span
                     this.Advance() |> ignore
                     this.Advance() |> ignore
                     let quantile =
                         match name with
+                        | [ n ] when n.Text.Equals("mode", StringComparison.OrdinalIgnoreCase) && arguments.IsEmpty && not star -> "mode"
                         | [ n ] when n.Text.Equals("percentile_cont", StringComparison.OrdinalIgnoreCase) -> "quantile_cont"
                         | [ n ] when n.Text.Equals("percentile_disc", StringComparison.OrdinalIgnoreCase) -> "quantile_disc"
-                        | _ -> this.Fail("WITHIN GROUP is read after percentile_cont() and percentile_disc() only", within)
+                        | _ -> this.Fail("WITHIN GROUP is read after percentile_cont(), percentile_disc() and mode() only", within)
                     if not (this.IsSymbol "(") then this.Expected("'(' and ORDER BY", "after WITHIN GROUP")
                     let order =
                         this.Parenthesized(fun () ->
                             this.ExpectWord("ORDER", "in WITHIN GROUP (ORDER BY value)")
                             this.ExpectWord("BY", "after ORDER")
                             this.OrderItem())
-                    if order.Direction = SqlSortDirection.Descending then
+                    if quantile <> "mode" && order.Direction = SqlSortDirection.Descending then
                         this.Fail("WITHIN GROUP orders ascending here", order.Span, "Order ascending, and count the fraction from the other end.")
-                    [ { name.Head with Text = quantile } ], order.Expr :: arguments
-                else name, arguments
+                    [ { name.Head with Text = quantile } ], order.Expr :: arguments, (if quantile = "mode" then [ order ] else orderBy)
+                else name, arguments, orderBy
             let filter =
                 if this.IsWord "FILTER" && this.IsSymbol("(", 1) then
                     if dialect.IsSpark then this.Fail("FILTER clauses are not supported", this.Peek.Span, "Write the condition in a CASE inside the aggregate.")

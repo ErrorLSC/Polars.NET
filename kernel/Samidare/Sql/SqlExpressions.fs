@@ -66,14 +66,14 @@ module internal SqlExpressions =
     let private aggregateNames =
         set [ "count"; "sum"; "avg"; "min"; "max"; "stddev"; "stddev_samp"; "stddev_pop"; "variance"; "var_samp"; "var_pop"
               "median"; "quantile_cont"; "quantile_disc"; "bool_and"; "bool_or"; "every"; "any_value"; "count_if"; "approx_count_distinct"; "array_agg"; "list"; "string_agg"; "listagg"; "group_concat"
-              "arg_min"; "arg_max"; "min_by"; "max_by" ]
+              "arg_min"; "arg_max"; "min_by"; "max_by"; "mode" ]
     /// Aggregates that are a list of the group's values, or made of one: FILTER, DISTINCT and ORDER BY inside the call say which rows it is of and in which order.
     let private listNames = set [ "array_agg"; "list"; "string_agg"; "listagg"; "group_concat" ]
     let private rankNames = set [ "rank"; "dense_rank"; "row_number" ]
     /// Window functions placing a row among its partition's rows.
     let private distributionNames = set [ "ntile"; "percent_rank"; "cume_dist" ]
     /// Window functions reading other rows' values.
-    let private navigationNames = set [ "lag"; "lead"; "first_value"; "last_value" ]
+    let private navigationNames = set [ "lag"; "lead"; "first_value"; "last_value"; "nth_value" ]
     /// Functions of two lists of numbers, taken as vectors.
     let private vectorNames =
         set [ "list_distance"; "list_cosine_similarity"; "list_cosine_distance"; "list_inner_product"; "list_dot_product"; "list_negative_inner_product"; "list_negative_dot_product"
@@ -95,7 +95,7 @@ module internal SqlExpressions =
               "array_length"; "len"; "list_contains"; "array_contains"; "list_has"; "list_slice"; "array_slice"; "list_reverse"; "array_reverse"
               "list_sort"; "array_sort"; "list_reverse_sort"; "array_reverse_sort"; "list_distinct"; "array_distinct"
               "list_min"; "list_max"; "list_sum"; "list_avg"; "array_to_string"; "list_concat"; "array_concat"; "list_cat"; "array_cat"
-              "list_transform"; "array_transform"; "list_apply"; "array_apply"; "list_filter"; "array_filter"; "list_zip"; "array_zip"; "unnest"; "flatten"
+              "list_transform"; "array_transform"; "list_apply"; "array_apply"; "list_filter"; "array_filter"; "list_zip"; "array_zip"; "unnest"; "flatten"; "list_mode"; "array_mode"
               "list_position"; "list_indexof"; "array_position"; "array_indexof"; "list_intersect"; "array_intersect"; "list_has_any"; "array_has_any"; "list_has_all"; "array_has_all" ]
 
     /// Functions of a list and of what is worked out for each item of it (`x -> x + 1`).
@@ -1231,7 +1231,7 @@ module internal SqlExpressions =
             | Some n -> n
             | None -> fail binder span "Qualified function names are not supported" None
         if call.IgnoreNulls && not (navigationNames.Contains name) then
-            fail binder span $"IGNORE NULLS is for lag(), lead(), first_value() and last_value(), not {name}()" None
+            fail binder span $"IGNORE NULLS is for lag(), lead(), first_value(), last_value() and nth_value(), not {name}()" None
         // FILTER (WHERE condition): the aggregate reads its argument on the rows the condition holds for and a null on
         // the others, which every aggregate skips; count(*) counts the rows it holds for.
         let call =
@@ -1248,7 +1248,10 @@ module internal SqlExpressions =
                     { call with Star = false; Filter = None; Arguments = [ kept { Kind = SqlExprKind.Literal(SqlLiteral.Integer "1"); Span = condition.Span } ] }
                 // (Another aggregate of * is refused as it is without FILTER.)
                 | _ when call.Star -> { call with Filter = None }
-                | first :: rest -> { call with Filter = None; Arguments = kept first :: rest }
+                | first :: rest ->
+                    // (mode() is ordered by its value, which stays the one it reads.)
+                    let orderBy = if name = "mode" then call.OrderBy |> List.map (fun o -> { o with Expr = kept o.Expr }) else call.OrderBy
+                    { call with Filter = None; Arguments = kept first :: rest; OrderBy = orderBy }
                 | [] -> call
         // ORDER BY inside the parentheses is the order an aggregate reads its rows in.
         match call.OrderBy with
@@ -1439,6 +1442,17 @@ module internal SqlExpressions =
                         let counted = ScalarExpr.Conditional(condition, lit (LiteralValue.Int32 1), lit (LiteralValue.Null LogicalTypes.Int32))
                         ScalarExpr.Binary(BinaryOp.Eq, asBigint (ScalarExpr.Aggregation(AggKind.Count, Some counted, false)), zero)
                 value (ScalarExpr.Conditional(noRows, lit (LiteralValue.Null t), listOf v kept)) t
+        | "mode" ->
+            // The value that comes most often, NULLs passed over: of several that come as often the least, or the first in the order of the values
+            // where one is written (`ORDER BY x DESC`: the greatest).
+            let v = single ()
+            let greatest =
+                match orders with
+                | [] -> false
+                | [ (order, _), _ ] when order.Expr = v.Expr -> order.Descending
+                | (_, item) :: _ -> fail binder item.Span "mode() is ordered by its own values alone: of several that come as often it is the first in that order" (Some "Write mode(x), mode(x ORDER BY x DESC) or mode() WITHIN GROUP (ORDER BY x).")
+            if SqlTypes.isNull v.Type then nullOf LogicalTypes.Null
+            else value (ScalarExpr.Function(ScalarFunction.ListMode greatest, [ agg AggKind.List v.Expr ], v.Type)) v.Type
         | "any_value" ->
             // A value of the group that is not null: its first, in the order written inside the call where there is one.
             let v = single ()
@@ -1678,13 +1692,37 @@ module internal SqlExpressions =
                 | _, false -> AggKind.Last
                 | _, true -> AggKind.LastNonNull
             value (windowed sorts (frameOf binder window orders) (ScalarExpr.Aggregation(kind, Some x.Expr, false))) x.Type
+        elif name = "nth_value" then
+            let x, n =
+                match call.Arguments with
+                | [ a; n ] ->
+                    match (bind inWindow n).Expr with
+                    | ScalarExpr.Literal(LiteralValue.Int32 count) when count > 0 -> bind inWindow a, int64 count
+                    | _ -> fail binder n.Span "nth_value() takes the number of the row in its frame, a whole number above 0 written as a literal" None
+                | args -> fail binder span $"nth_value() takes two arguments (a value and the number of the row), not {args.Length}" None
+            let missing = lit (LiteralValue.Null x.Type)
+            let frame = frameOf binder window orders
+            // The rows of a frame lie together: its n-th is the one n - 1 behind its first, if it has as many (with IGNORE NULLS, of the rows with a
+            // value). The value behind each row is a window of its own, which the query works out beneath this one.
+            let behind (shift: ScalarFunction) = windowed sorts WindowFrame.Partition (ScalarExpr.Function(shift, [ x.Expr; lit (LiteralValue.Int64(1L - n)) ], LogicalType.Unknown))
+            let nth =
+                match n, call.IgnoreNulls with
+                | 1L, _ -> x.Expr
+                | _, false -> behind ScalarFunction.Shift
+                | _, true -> ScalarExpr.Conditional(ScalarExpr.Unary(UnaryOp.IsNull, x.Expr), missing, behind ScalarFunction.ShiftNonNull)
+            let first = windowed sorts frame (ScalarExpr.Aggregation((if call.IgnoreNulls then AggKind.FirstNonNull else AggKind.First), Some nth, false))
+            if n = 1L || frame = WindowFrame.Partition then value first x.Type
+            else
+                let rows = if call.IgnoreNulls then ScalarExpr.Aggregation(AggKind.Count, Some x.Expr, false) else ScalarExpr.Aggregation(AggKind.Len, None, false)
+                let count = windowed sorts frame (ScalarExpr.Cast(rows, LogicalTypes.Int64, false))
+                value (ScalarExpr.Conditional(ScalarExpr.Binary(BinaryOp.GtEq, count, lit (LiteralValue.Int64 n)), first, missing)) x.Type
         elif aggregateNames.Contains name then
             // An aggregate with OVER computes over its window; its arguments bind where the window is, so over groups
             // in an aggregating query (`avg(sum(x)) OVER ()` averages the groups' sums).
             let frame = frameOf binder window orders
             let whole = (frame = WindowFrame.Partition)
             // A list, joined texts and the value of the row of a key are made of the partition's rows as of a group's.
-            let ofRows = listNames.Contains name || name = "arg_min" || name = "arg_max" || name = "min_by" || name = "max_by"
+            let ofRows = listNames.Contains name || name = "mode" || name = "arg_min" || name = "arg_max" || name = "min_by" || name = "max_by"
             let inside = Some $"Write the order inside the call, over the whole partition: {name}(... ORDER BY ...) OVER (PARTITION BY ...)."
             if ofRows && not whole then fail binder span $"{name}() over the rows up to each row, or over a frame, is not supported" (if listNames.Contains name then inside else Some "Leave ORDER BY out of OVER: the value is that of the whole partition.")
             match call.OrderBy with
@@ -2463,6 +2501,12 @@ module internal SqlExpressions =
         | "array_slice" ->
             arity [ 3 ]
             slice binder span args.[0] (Some(call.Arguments.[1].Span, args.[1])) (Some(call.Arguments.[2].Span, args.[2]))
+        | "list_mode"
+        | "array_mode" ->
+            // The item that comes most often, as mode() of a group.
+            arity [ 1 ]
+            let itemType = listArg 0
+            value (fn (ScalarFunction.ListMode false) [ args.[0].Expr ] itemType) itemType
         | "list_reverse"
         | "array_reverse" ->
             arity [ 1 ]

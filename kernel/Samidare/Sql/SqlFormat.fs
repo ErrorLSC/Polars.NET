@@ -222,7 +222,7 @@ module internal SqlFormat =
             | SqlSelectItem.Wildcard(Some q, _) -> qualified q + ".*"
             | SqlSelectItem.Expr(e, None) -> expression e
             | SqlSelectItem.Expr(e, Some a) -> expression e + " AS " + name a
-        [ yield "SELECT " + (if s.Distinct then "DISTINCT " else "") + (s.Items |> List.map item |> join ", ")
+        [ yield "SELECT " + (if s.Distinct then "DISTINCT " else "") + (if s.DistinctOn.IsEmpty then "" else "ON (" + (s.DistinctOn |> List.map expression |> join ", ") + ") ") + (s.Items |> List.map item |> join ", ")
           if not s.From.IsEmpty then yield "FROM " + (s.From |> List.map tableRef |> join ", ")
           match s.Where with
           | Some w -> yield "WHERE " + expression w

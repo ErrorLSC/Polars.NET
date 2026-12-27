@@ -13,7 +13,7 @@ namespace Kaminari.Samidare.Sql
 /// writes them: `s.a` (of `x.a`, x is a table before it is a column), `(expr).a`, `s['a']`, `s.*`, `{'a': 1}`,
 /// `struct_pack(a := 1)`, `struct_insert(s, b := 2)`, `STRUCT(a INTEGER)` in a cast, which pairs fields by name; `s[1]`, a
 /// field by its place; `list_zip(a, n := b, ...)`, whose structs' fields are named as the lists are (`:=`, else a column's name,
-/// else `f1`, `f2`, ... by the place); `UNNEST(a, b)` in FROM and `unnest(a), unnest(b)` in SELECT, lists side by side; of two
+/// else `f1`, `f2`, ... by the place); `UNNEST(a, b)` in FROM and `unnest(a), unnest(b)` in SELECT, lists side by side; `DISTINCT ON (a)`; of two
 /// lists, `a && b` (list_has_any), `a @> b` and `b <@ a` (list_has_all).
 [<RequireQualifiedAccess>]
 type internal SqlDialect =
@@ -239,6 +239,8 @@ and [<RequireQualifiedAccess>] internal SqlQueryBody =
 
 and internal SqlSelect =
     { Distinct: bool
+      /// `DISTINCT ON (a, b)`: of the rows alike in these one stays, the first in the order of ORDER BY.
+      DistinctOn: SqlExpr list
       Items: SqlSelectItem list
       /// The FROM list: comma-separated items, each a table, a derived table or joins.
       From: SqlTableRef list

@@ -144,6 +144,16 @@ public sealed class SqlFunctionTests : IClassFixture<SqlFunctionTests.SqlData>
         Assert.Null(SqlOracle.Difference([[null, null, null]], Rows("SELECT list_intersect([1], NULL), NULL && [1], list_has_all(NULL, NULL)")));
     }
 
+    /// <summary>Of values that come as often mode() takes the least, wherever they stand and whatever threads there are (DuckDB: the first met); NaN is one value, above every number.</summary>
+    [Fact]
+    public void ModeOfValuesAsFrequent_IsTheLeast()
+    {
+        void Gives(List<object?[]> expected, string sql) => Assert.Null(SqlOracle.Difference(expected, Rows(sql)));
+        Gives([[1, "a", null]], "SELECT mode(x), mode(s), mode(n) FROM (VALUES (2, 'b', CAST(NULL AS INTEGER)), (1, 'c', NULL), (3, 'a', NULL), (1, 'a', NULL), (2, 'b', NULL)) v(x, s, n)");
+        Gives([[1.5, double.NaN, double.NaN]], "SELECT mode(x), mode(x ORDER BY x DESC), mode(y) FROM (VALUES ('NaN'::DOUBLE, 'NaN'::DOUBLE), (1.5, 1), ('NaN'::DOUBLE, 'NaN'::DOUBLE), (1.5, 2)) v(x, y)");
+        Gives([[1, new object?[] { 1 }], [2, new object?[] { 2, 3 }]], "SELECT g, mode(l) FROM (VALUES (1, [2]), (1, [1]), (2, [2, 3]), (2, [2]), (2, [2, 3])) v(g, l) GROUP BY g ORDER BY g");
+    }
+
     /// <summary>UNNEST of several lists in FROM, which DuckDB takes in SELECT alone: the same rows as there, the rows without items too where the join keeps them.</summary>
     [Theory]
     [InlineData("SELECT id, x, y FROM arrays, UNNEST(a, s) u(x, y) ORDER BY id, x, y", "SELECT id, unnest(a) AS x, unnest(s) AS y FROM arrays ORDER BY id, x, y")]

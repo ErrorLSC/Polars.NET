@@ -973,6 +973,9 @@ internal static class PolarsScalarLowerer
                 var reached = PolarsWrapper.IfElse(L(guard), Entries(), PolarsWrapper.ListHead(Entries(), PolarsWrapper.Lit(0)));
                 return PolarsWrapper.IfElse(L(guard), PolarsWrapper.ListToMap(reached), PolarsWrapper.LitNull());
             }
+            // The modes in order, the first of them: none, and null, for a list without an item.
+            case (ScalarFunction.ListMode { greatest: var greatest }, [var a]):
+                return PolarsWrapper.ListGet(PolarsWrapper.ListSort(PolarsWrapper.ListEval(PolarsWrapper.ListDropNulls(L(a)), PolarsWrapper.Mode(PolarsWrapper.Col(""))), descending: greatest, nullsLast: true, maintainOrder: false), PolarsWrapper.Lit(0), nullOnOob: true);
             case ({ IsListPosition: true }, _): throw new NotSupportedException("The place of an item in a list (list_position) is not supported by the Polars engine.");
             // (A null list has no items, and one without items none.)
             case ({ IsListFlatten: true }, [var a]): return PolarsWrapper.ListEval(L(a), PolarsWrapper.Explode(PolarsWrapper.Col(""), emptyAsNull: false, keepNulls: false));

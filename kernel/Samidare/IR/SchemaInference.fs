@@ -332,6 +332,7 @@ module internal SchemaInference =
                 // The sum, least or greatest element of a list of decimals is a decimal of their scale (an Average of
                 // such values is then a decimal's).
                 | ScalarFunction.ListSum
+                | ScalarFunction.ListMode _
                 | ScalarFunction.ListMin
                 | ScalarFunction.ListMax ->
                     let element =

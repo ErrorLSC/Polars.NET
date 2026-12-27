@@ -151,6 +151,40 @@ internal static unsafe partial class ListBlocks
     }
 
     /// <summary>
+    /// The item of each list that comes most often, null items passed over: of several that come as often the least in the rule's order
+    /// (<see cref="Compare"/>), or with <paramref name="greatest"/> the greatest. Null for a list without such an item.
+    /// </summary>
+    public static ColumnBlock Mode(in ColumnBlock lists, bool greatest, ReadOnlySpan<ulong> wanted, BlockScratch scratch)
+    {
+        int length = lists.Length;
+        if (lists.Storage == StorageType.Null || lists.Items.Storage == StorageType.Null) return ColumnBlock.Nulls(length);
+        ColumnBlock items = lists.Items;
+        int* offsets = (int*)lists.Values, picked = scratch.RentPointer<int>(length), numbers = scratch.RentPointer<int>(Math.Max(1, items.Length));
+        int first = length == 0 ? 0 : offsets[0];
+        for (int i = 0; i < length; i++)
+        {
+            picked[i] = -1;
+            if (!Has(wanted, i) || !IsValid(lists, i)) continue;
+            int count = 0;
+            for (int k = offsets[i] - first; k < offsets[i + 1] - first; k++)
+            {
+                if (IsValid(items, k)) numbers[count++] = k;
+            }
+            new Span<int>(numbers, count).Sort(new ByValue(items, greatest));
+            // The longest run of equal items, the first of those as long.
+            int most = 0;
+            for (int start = 0, end; start < count; start = end)
+            {
+                for (end = start + 1; end < count && Compare(items, numbers[start], items, numbers[end]) == 0; end++) { }
+                if (end - start <= most) continue;
+                most = end - start;
+                picked[i] = numbers[start];
+            }
+        }
+        return BlockKernels.Take(items, picked, length, nullRows: true, scratch);
+    }
+
+    /// <summary>
     /// The items of each list's lists one behind another: a null list among them has none, and a null row is null. The items stay where they
     /// lie, unless a null list has some under it.
     /// </summary>

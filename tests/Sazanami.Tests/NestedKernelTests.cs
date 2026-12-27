@@ -91,6 +91,27 @@ public unsafe class NestedKernelTests
                 Assert.Equal(outer.IsNull(start + i) ? "null" : $"[{string.Join(',', parts)}]", flat[i]);
             }
 
+            // The most frequent item of each, by counting; of several the least or the greatest.
+            bool greatest = random.Next(2) == 0;
+            List<string> modes = Rendered(item, ListBlocks.Mode(blocks.Block(1, start, length, scratch), greatest, wanted, scratch), scratch);
+            for (int i = 0; i < length; i++)
+            {
+                if (!Has(wanted, i)) continue;
+                var (values, from, count) = Span(lists, start + i);
+                List<(object? Value, int Count, string Text)> counted = [];
+                for (int k = from; !lists.IsNull(start + i) && k < from + count; k++)
+                {
+                    object? value = Model(values, k);
+                    if (value is null) continue;
+                    int known = counted.FindIndex(c => Compare(c.Value, value) == 0);
+                    if (known < 0) counted.Add((value, 1, Render(values, k)));
+                    else counted[known] = counted[known] with { Count = counted[known].Count + 1 };
+                }
+                int most = counted.Count == 0 ? 0 : counted.Max(static c => c.Count);
+                var best = counted.Where(c => c.Count == most).OrderBy(static c => c.Value, Comparer<object?>.Create((a, b) => greatest ? Compare(b, a) : Compare(a, b)));
+                Assert.Equal(counted.Count == 0 ? "null" : best.First().Text, modes[i]);
+            }
+
             // The items of a row's list, one of them for each row, or a null.
             ColumnBlock searched = blocks.Block(1, start, length, scratch);
             int* rowsItems = scratch.RentPointer<int>(length);

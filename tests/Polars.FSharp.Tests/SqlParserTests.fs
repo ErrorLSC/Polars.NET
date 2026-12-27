@@ -320,6 +320,7 @@ module SqlParserTests =
         Assert.Equal(expr "strpos(s, 'a' || b)", expr "POSITION('a' || b IN s)")
         Assert.Equal(expr "quantile_cont(x, 0.5)", expr "percentile_cont(0.5) WITHIN GROUP (ORDER BY x)")
         Assert.Equal(expr "list_has_any(a, b || c) AND list_has_all(b, a)", expr "a && (b || c) AND a <@ b")
+        Assert.Equal(expr "mode(x ORDER BY x DESC)", expr "mode() WITHIN GROUP (ORDER BY x DESC)")
         Assert.Equal(expr "list_has_all(a, b)", expr "a @> b")
         // Printed as they are read.
         for text in
@@ -327,6 +328,7 @@ module SqlParserTests =
               "SELECT sum(x) OVER w, rank() OVER (w ORDER BY y) FROM t WINDOW w AS (PARTITION BY a), v AS (w ORDER BY b ROWS UNBOUNDED PRECEDING) QUALIFY (rank() OVER v = 1)"
               "SELECT list_zip(a := t.a, n := b, f3 := [1], TRUE) FROM t"
               "SELECT x, i FROM (t CROSS JOIN UNNEST(a) WITH ORDINALITY AS u(x, i))"
+              "SELECT DISTINCT ON (a, (b + 1)) c FROM t"
               "SELECT unnest(a) FROM (t CROSS JOIN UNNEST(a, b) AS u(x, y))"
               "SELECT list_transform(a, (x, i) -> (x + i)) FROM t"
               "SELECT a FROM (t NATURAL JOIN u)"

@@ -312,6 +312,10 @@ other branch, and whatever the sums on the way to the total were. The items of a
 their order, Float32 ones as doubles. A mean is a Float64; only numbers have a sum or a mean. The least and the greatest pass a NaN over unless every item is one; strings compare by their bytes, false
 comes before true. (.NET's `Min` of floating values is NaN as soon as one is: the frontend says so around `ListMin`.)
 
+**`ListMode`** is the item that comes most often, equal as values inside a value are (every NaN one value), null items passed
+over: of several that come as often the least in the order of those values, or with its flag the greatest. It is null
+without an item that is not null, and for a null list. SQL's `mode(x)` is that of the group's values.
+
 **`ListContains`** compares as values inside a value do (a NaN is found among NaNs, -0.0 is 0.0). Of a null list it is
 null. See the `nullsEqual` flag for a null value: with it, a list with a null item holds it; without, the answer is null.
 `ListPosition` compares so too, and gives the number of the first such item, from 1: a null value is found at a null item.
