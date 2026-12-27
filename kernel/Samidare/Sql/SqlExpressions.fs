@@ -29,6 +29,14 @@ type internal SqlAggregates =
     | Refused of where: string
     | Grouped of SqlGrouping
 
+/// What `unnest(list)` is where an expression is bound.
+[<RequireQualifiedAccess>]
+type internal SqlUnnests =
+    /// Refused here; the text names where. (Where window functions are refused UNNEST is too, by the same name.)
+    | Refused of where: string
+    /// The value that holds the item of a list, given the list: the query repeats its rows for the items.
+    | Items of (SqlValue -> SqlValue)
+
 /// What an expression is bound in.
 type internal SqlBinder =
     { Text: string
@@ -36,6 +44,7 @@ type internal SqlBinder =
       Aggregates: SqlAggregates
       /// Where window functions are refused, the text naming where; None where they are allowed (SELECT, ORDER BY).
       WindowsRefused: string option
+      Unnests: SqlUnnests
       /// Binds a subquery inside this binder's scope.
       Subquery: SqlBinder -> SqlQuery -> SqlSubquery
       /// A scope number no subquery of the translation has (for one more subquery over a bound subquery's plan).
@@ -86,7 +95,7 @@ module internal SqlExpressions =
               "array_length"; "len"; "list_contains"; "array_contains"; "list_has"; "list_slice"; "array_slice"; "list_reverse"; "array_reverse"
               "list_sort"; "array_sort"; "list_reverse_sort"; "array_reverse_sort"; "list_distinct"; "array_distinct"
               "list_min"; "list_max"; "list_sum"; "list_avg"; "array_to_string"; "list_concat"; "array_concat"; "list_cat"; "array_cat"
-              "list_transform"; "array_transform"; "list_apply"; "array_apply"; "list_filter"; "array_filter"; "list_zip"; "array_zip" ]
+              "list_transform"; "array_transform"; "list_apply"; "array_apply"; "list_filter"; "array_filter"; "list_zip"; "array_zip"; "unnest" ]
 
     /// Functions of a list and of what is worked out for each item of it (`x -> x + 1`).
     let private itemNames = set [ "list_transform"; "array_transform"; "list_apply"; "array_apply"; "list_filter"; "array_filter" ]
@@ -269,7 +278,7 @@ module internal SqlExpressions =
         let typed (v: SqlValue) = match v.Expr with ScalarExpr.Literal _ when not (SqlTypes.isNull v.Type) -> ScalarExpr.Cast(v.Expr, v.Type, true) | e -> e
         value (ScalarExpr.Function(ScalarFunction.AsStruct, fields |> List.map (fun (name, v) -> ScalarExpr.Alias(typed v, name)), t)) t
 
-    /// The fields of an item with its number (`numbered`).
+    /// The fields of an item with its number.
     [<Literal>]
     let internal ItemField = "item"
 
@@ -281,9 +290,25 @@ module internal SqlExpressions =
         let t = LogicalType.ListOf(SqlTypes.structOf (fields |> List.map (fun (name, _, item) -> name, item)))
         value (ScalarExpr.Function(ScalarFunction.ListZip shortest, fields |> List.map (fun (name, list, _) -> ScalarExpr.Alias(list, name)), t)) t
 
-    /// A list whose items are structs of the item and its number, from 1; NULL for a NULL list.
-    let internal numbered (list: ScalarExpr) (itemType: LogicalType) : SqlValue =
-        zipped false [ ItemField, list, itemType; NumberField, ScalarExpr.Function(ScalarFunction.ListNumbers, [ list ], LogicalType.ListOf LogicalTypes.Int64), LogicalTypes.Int64 ]
+    /// The type of the items UNNEST gives of a list.
+    let internal unnestedItem (binder: SqlBinder) (span: SqlSpan) (list: SqlValue) : LogicalType =
+        match SqlTypes.classify list.Type with
+        | SqlTypeClass.List itemType -> itemType
+        | other ->
+            let hint =
+                match other with
+                | SqlTypeClass.Struct _ -> Some "The fields of a struct s are s.*."
+                | SqlTypeClass.Map _ -> Some "The entries of a map m are map_entries(m)."
+                | _ -> None
+            fail binder span $"UNNEST takes a list, not a value of type {SqlTypes.display list.Type}" hint
+
+    /// Lists as one of structs, the item of each list in its field and, with `number`, the items' number from 1 in that field: as long as the longest.
+    let internal sideBySide (lists: (string * ScalarExpr * LogicalType) list) (number: string option) : SqlValue =
+        match number with
+        | None -> zipped false lists
+        | Some number ->
+            let longest = match lists with [ (_, list, _) ] -> list | _ -> (zipped false lists).Expr
+            zipped false (lists @ [ number, ScalarExpr.Function(ScalarFunction.ListNumbers, [ longest ], LogicalType.ListOf LogicalTypes.Int64), LogicalTypes.Int64 ])
 
     /// Structs of one type as structs of another, each field of it made by `field` of the fields the struct has (its values by name): written out
     /// field by field, as no engine pairs fields so in a cast. A NULL struct stays NULL.
@@ -313,7 +338,7 @@ module internal SqlExpressions =
             | _ -> ScalarExpr.Cast(e, target, false)
 
     /// Lists of a fixed size as lists of any, which the functions of lists take and give; another value as it is.
-    let private ofAnySize (v: SqlValue) : SqlValue =
+    let internal ofAnySize (v: SqlValue) : SqlValue =
         match SqlTypes.fixedSize v.Type, SqlTypes.classify v.Type with
         | Some _, SqlTypeClass.List item -> value (ScalarExpr.Cast(v.Expr, LogicalType.ListOf item, true)) (LogicalType.ListOf item)
         | _ -> v
@@ -614,7 +639,8 @@ module internal SqlExpressions =
         match binder.Aggregates with
         | SqlAggregates.Grouped grouping when not (containsAggregate e) && not (holdsWindowOrSubquery e) ->
             // Over groups: an expression equal to a grouping key is that key's column.
-            let ungrouped = { binder with Aggregates = SqlAggregates.Refused "" }
+            // (An item of a list is no key, and the list is to be read of the groups: it is not unnested here.)
+            let ungrouped = { binder with Aggregates = SqlAggregates.Refused ""; Unnests = SqlUnnests.Items(fun list -> value (ScalarExpr.Column "unnest()") (unnestedItem binder e.Span list)) }
             let asInput = bindNode ungrouped e
             match grouping.Keys |> List.tryFind (fun (key, _) -> key = asInput.Expr) with
             | Some(_, grouped) -> grouped
@@ -1900,7 +1926,7 @@ module internal SqlExpressions =
                 | Some number ->
                     [ { Name = item.Text; Internal = ""; Type = itemType; Field = Some ItemField; Unqualified = true }
                       { Name = number.Text; Internal = ""; Type = LogicalTypes.Int64; Field = Some NumberField; Unqualified = true } ]
-            let items = if number.IsSome then (numbered l.Expr itemType).Expr else l.Expr
+            let items = if number.IsSome then (sideBySide [ ItemField, l.Expr, itemType ] (Some NumberField)).Expr else l.Expr
             let scope =
                 { binder.Scope with
                     Relations =
@@ -1983,6 +2009,17 @@ module internal SqlExpressions =
         if call.Star then fail binder span $"{name}(*) is not a function call; only count(*) is" None
         if itemNames.Contains name then ofItems binder span name call
         elif name = "list_zip" || name = "array_zip" then zip binder call
+        elif name = "unnest" then
+            let refuse (where: string) = fail binder span $"UNNEST is not allowed {where}" (Some "Unnest in FROM, or in the SELECT of a query in FROM, and read the column of the items.")
+            match binder.WindowsRefused, binder.Unnests, call.Arguments with
+            | Some where, _, _
+            | None, SqlUnnests.Refused where, _ -> refuse where
+            | None, SqlUnnests.Items itemOf, [ list ] ->
+                let bound = ofAnySize (bind { binder with Unnests = SqlUnnests.Refused "inside another UNNEST" } list)
+                unnestedItem binder list.Span bound |> ignore
+                itemOf bound
+            | _, _, second :: _ -> fail binder second.Span "UNNEST in SELECT takes one list" (Some "Lists unnested beside each other lie side by side: SELECT unnest(a), unnest(b).")
+            | _ -> fail binder span "UNNEST takes a list" None
         elif vectorNames.Contains name then
             if call.Arguments.Length <> 2 then fail binder span $"{name}() takes 2 argument(s), not {call.Arguments.Length}" None
             ofVectors binder $"{name}()" (name.Substring(name.IndexOf '_' + 1)) call.Arguments

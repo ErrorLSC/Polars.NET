@@ -205,6 +205,59 @@ public static class SqlCases
         "SELECT id, item, t.s FROM arrays, UNNEST(a) u(item) JOIN t ON t.o = item AND t.g = 1 WHERE item > 1 ORDER BY id, item",
         "SELECT id, x + i AS y FROM arrays, UNNEST([id, i, 7]) u(x) WHERE id < 3 ORDER BY id, y",
         "SELECT g, list_sort(array_agg(x)) AS xs FROM (SELECT id % 2 AS g, x FROM arrays, UNNEST(a) u(x)) v GROUP BY g ORDER BY g",
+        // What reads the rows alone filters and joins them before their lists are taken apart; what reads the items, after.
+        "SELECT r.id, t.s, v FROM arrays r, t, UNNEST(r.a) u(v) WHERE r.id = t.o AND t.g < 3 AND v > 1 ORDER BY 1, 2, 3",
+        "SELECT r.id, t.s, v FROM arrays r JOIN t ON t.o = r.id LEFT JOIN UNNEST(r.a) u(v) ON TRUE WHERE t.g = 1 AND (v IS NULL OR v <> 1) ORDER BY 1, 2, 3",
+        "SELECT r.id, x, y FROM arrays r, UNNEST(r.a) u(x), UNNEST(r.s) w(y) WHERE x > r.id AND r.id <> 2 AND y <> '' ORDER BY 1, 2, 3",
+        "SELECT r.id, x, u.label FROM arrays r, UNNEST(r.a) v(x), u WHERE u.k = r.id AND x = u.k + 1 ORDER BY 1, 2, 3",
+        "SELECT r.id, v, t.s FROM arrays r CROSS JOIN UNNEST(r.a) u(v) LEFT JOIN t ON t.o = v AND t.g = 1 WHERE r.id IN (SELECT o FROM t) ORDER BY 1, 2, 3",
+        // A list of the query around: its items are read for each of its rows.
+        ..OfTheRowAround,
+        ..InSelect,
+    ];
+
+    // UNNEST in SELECT: the row for each item, worked on in the expression it stands in; behind groups, windows and QUALIFY, before DISTINCT, ORDER BY and LIMIT.
+    private static readonly string[] InSelect =
+    [
+        "SELECT id, unnest(a) AS x FROM arrays ORDER BY id, x",
+        "SELECT unnest([3, 1, 2]) AS x ORDER BY x DESC LIMIT 2",
+        "SELECT id, unnest(a) + id AS x, CASE WHEN id = 1 THEN unnest(a) ELSE 0 END AS y FROM arrays WHERE id <> 2 ORDER BY id, x",
+        "SELECT g, unnest(array_agg(o ORDER BY o)) AS x, count(*) AS n FROM t GROUP BY g HAVING count(*) > 1 ORDER BY g, x",
+        "SELECT max(o) AS m, unnest(array_agg(o ORDER BY o)) AS x FROM t ORDER BY x",
+        "SELECT unnest(a) AS x, count(*) AS n FROM arrays GROUP BY a ORDER BY x, n",
+        "SELECT id, unnest(a) AS x, count(*) OVER () AS n, row_number() OVER (ORDER BY id DESC) AS r FROM arrays ORDER BY id, x",
+        "SELECT id, unnest(a) AS x, row_number() OVER (ORDER BY id DESC) AS r FROM arrays QUALIFY r > 2 AND id <> 3 ORDER BY id, x",
+        "SELECT DISTINCT unnest(s) AS x FROM arrays ORDER BY x",
+        "SELECT id FROM arrays ORDER BY unnest(a), id",
+        "SELECT id, unnest(a) AS x FROM arrays ORDER BY unnest(a) DESC, id LIMIT 3",
+        "SELECT id, x FROM (SELECT id, unnest(a) AS x FROM arrays) q WHERE id < 6 AND x > 1 ORDER BY id, x",
+        "SELECT unnest(items).name AS a, unnest(items).qty * 2 AS b, id FROM structs ORDER BY id, a, b",
+        "SELECT unnest(a) AS x FROM arrays UNION ALL SELECT unnest([7]) ORDER BY x",
+        "SELECT id, 4 IN (SELECT unnest(a)) AS b FROM arrays ORDER BY id",
+        "SELECT id, (SELECT max(x) FROM (SELECT unnest(a) AS x) q) AS m FROM arrays ORDER BY id",
+        "SELECT unnest(a) IN (SELECT o FROM t) AS b, id FROM arrays ORDER BY id, b",
+        "SELECT unnest([[id], a])[1] AS x, id FROM arrays ORDER BY id, x",
+        "SELECT unnest(a) AS x, (SELECT count(*) FROM t WHERE t.o = arrays.id) AS n, id FROM arrays ORDER BY id, x",
+        "SELECT i, unnest(a) AS x, * FROM (SELECT id, i, a FROM arrays) q ORDER BY id, x",
+        "SELECT DISTINCT unnest(s) AS x FROM arrays QUALIFY row_number() OVER (ORDER BY id) < 3 ORDER BY x",
+        "SELECT g, unnest(array_agg(o ORDER BY o)) AS x, rank() OVER (ORDER BY count(*) DESC) AS r, sum(count(*)) OVER () AS n FROM t GROUP BY g ORDER BY g, x",
+        "SELECT id, unnest(CAST([id, i] AS INTEGER[2])) AS x FROM arrays ORDER BY id, x",
+    ];
+
+    private static readonly string[] OfTheRowAround =
+    [
+        "SELECT id, (SELECT sum(x) FROM UNNEST(a) u(x)) AS t, (SELECT count(*) FROM UNNEST(arrays.s) u(x) WHERE x <> '') AS n FROM arrays ORDER BY id",
+        "SELECT id FROM arrays WHERE EXISTS (SELECT 1 FROM UNNEST(a) u(x) WHERE x > arrays.id) ORDER BY id",
+        "SELECT id FROM arrays WHERE NOT EXISTS (SELECT 1 FROM UNNEST(a) u(x) WHERE x > 3) ORDER BY id",
+        "SELECT id, 4 IN (SELECT x FROM UNNEST(a) u(x)) AS b FROM arrays ORDER BY id",
+        "SELECT id FROM arrays WHERE 1 NOT IN (SELECT x FROM UNNEST(a) u(x)) ORDER BY id",
+        "SELECT id, (SELECT max(t.s) FROM UNNEST(a) u(v) JOIN t ON t.o = v) AS m FROM arrays ORDER BY id",
+        "SELECT id, (SELECT sum(x) FROM UNNEST([id, i, 7]) u(x)) AS t FROM arrays ORDER BY id",
+        "SELECT id, q.t FROM arrays, LATERAL (SELECT sum(x) AS t FROM UNNEST(a) u(x) WHERE x < 4) q ORDER BY id",
+        "SELECT id, q.x FROM arrays, LATERAL (SELECT x FROM UNNEST(a) u(x) ORDER BY x DESC LIMIT 1) q ORDER BY id",
+        "SELECT x.id, (SELECT count(*) FROM arrays y, UNNEST(x.a) u(v) WHERE v = y.id) AS n FROM arrays x ORDER BY 1",
+        "SELECT id, (SELECT sum(x.qty) FROM UNNEST(items) u(x)) AS n FROM structs ORDER BY id",
+        "SELECT id, (SELECT count(*) FROM UNNEST(map_keys(m)) u(k) WHERE k <> 'a') AS n FROM maps ORDER BY id",
     ];
 
     /// <summary>Forms of SQL beyond TPC-DS's.</summary>
@@ -391,6 +444,12 @@ public static class SqlCases
         "SELECT id, list_transform(items, (x, i) -> x.qty + i) AS a, list_filter(items, (x, i) -> i = 2 OR x.qty = 1)[1].name AS b FROM structs ORDER BY id",
         "SELECT id, list_transform(a, (x, i) -> i * 10 + id) AS b, list_transform(a, (x, i) -> len(list_filter(a, (y, j) -> j < i AND y >= x))) AS c FROM arrays ORDER BY id",
         "SELECT id, list_transform(list_filter(a, (x, i) -> i <> 2), x -> x + 1) AS b, list_sum(list_transform(a, (x, i) -> CASE WHEN i % 2 = 1 THEN x ELSE -x END)) AS c FROM arrays ORDER BY id",
+        // Several lists of UNNEST in SELECT: side by side, NULL behind the end of the shorter ones.
+        "SELECT id, unnest(a) AS x, unnest(s) AS y, unnest(d) AS z FROM arrays ORDER BY id, x, y, z",
+        "SELECT unnest(a) + len(unnest([a, []])) AS x, id FROM arrays ORDER BY id, x",
+        "SELECT id, unnest(a) AS x, unnest(s) AS y, sum(id) OVER (ORDER BY id) AS t FROM arrays QUALIFY t < 11 ORDER BY id, x, y",
+        "SELECT g, unnest(array_agg(o ORDER BY o)) AS x, unnest(array_agg(s ORDER BY o)) AS y FROM t GROUP BY g ORDER BY g, x",
+        "SELECT unnest([1, 2]) AS a, unnest(['x']) AS b, unnest(CAST(NULL AS INTEGER[])) AS c ORDER BY 1",
         // Side by side: as long as the longest list, or as the shortest.
         "SELECT id, list_transform(list_zip(a, s), z -> z[1]) AS b, list_transform(list_zip(a, s), z -> z[2]) AS c, len(list_zip(a, s, d)) AS e, len(list_zip(a, s, true)) AS f, len(list_zip(a, s, d, false)) AS g FROM arrays ORDER BY id",
         "SELECT id, list_zip(a, d)[2][2] AS b, list_zip(a, a || a, [id])[1][3] AS c, list_zip(s, true)[1][1] AS e FROM arrays ORDER BY id",

@@ -133,6 +133,39 @@ public sealed class SqlFunctionTests : IClassFixture<SqlFunctionTests.SqlData>
         static IEnumerable<ScalarExpr> Maps(ScalarExpr e) => [.. e is ScalarExpr.Function { func.IsMapOfEntries: true } ? (ScalarExpr[])[e] : [], .. ScalarExprOps.children(e).SelectMany(Maps)];
     }
 
+    /// <summary>UNNEST of several lists in FROM, which DuckDB takes in SELECT alone: the same rows as there, the rows without items too where the join keeps them.</summary>
+    [Theory]
+    [InlineData("SELECT id, x, y FROM arrays, UNNEST(a, s) u(x, y) ORDER BY id, x, y", "SELECT id, unnest(a) AS x, unnest(s) AS y FROM arrays ORDER BY id, x, y")]
+    [InlineData("SELECT id, unnest1, z, unnest3 FROM arrays, UNNEST(a, [id], d) u(unnest1, z) ORDER BY 1, 2, 3, 4", "SELECT id, unnest(a), unnest([id]), unnest(d) FROM arrays ORDER BY 1, 2, 3, 4")]
+    [InlineData("SELECT id, n, x, y FROM arrays, UNNEST(a, s) WITH ORDINALITY u(x, y, n) WHERE n > 1 ORDER BY id, n", "SELECT * FROM (SELECT id, unnest(range(1, greatest(len(a), len(s)) + 1)) AS n, unnest(a) AS x, unnest(s) AS y FROM arrays) WHERE n > 1 ORDER BY id, n")]
+    [InlineData("SELECT id, x, y, n FROM arrays LEFT JOIN UNNEST(a, d) WITH ORDINALITY u(x, y, n) ON TRUE WHERE x IS NULL AND y IS NULL ORDER BY id, n", "SELECT * FROM (VALUES (2, NULL, NULL, NULL)) v(id, x, y, n) WHERE false UNION ALL SELECT id, NULL, NULL, CASE WHEN id = 6 THEN 2 END FROM arrays WHERE id IN (3, 4, 6) ORDER BY id")]
+    public void SeveralLists_LieSideBySide(string ours, string sql)
+    {
+        string? difference = SqlOracle.Difference(SqlOracle.DuckDbRows(_tables.Directory, sql), Rows(ours));
+        Assert.True(difference is null, difference);
+    }
+
+    /// <summary>
+    /// The conditions on the rows alone filter and join them before their lists are taken apart: no join of every row with every other, and the lists of
+    /// the rows left alone. One that may fail runs on the rows that have an item.
+    /// </summary>
+    [Fact]
+    public void RowsAreFilteredAndJoined_BeforeTheirListsAreTakenApart()
+    {
+        foreach (string unnest in (string[])[", UNNEST(r.a) u(v)", " LEFT JOIN UNNEST(r.a) u(v) ON TRUE", ", UNNEST(r.a, r.s) WITH ORDINALITY u(v, w, n)"])
+        {
+            string plan = IrOps.Format(SqlFrontend.Plan(_tables.Catalog, new MemoryBatchSourceTests.Backend(), $"SELECT r.id, v, t.o FROM arrays r, t{unnest} WHERE r.id = t.o AND t.g = 1 AND r.i > 0").Item1);
+            Assert.DoesNotContain("Cross", plan);
+            Assert.True(plan.LastIndexOf("Explode", StringComparison.Ordinal) is var explode and >= 0 && explode < plan.IndexOf("Join", StringComparison.Ordinal) && explode < plan.IndexOf("Filter", StringComparison.Ordinal), plan);
+        }
+        string outside = IrOps.Format(SqlFrontend.Plan(_tables.Catalog, new MemoryBatchSourceTests.Backend(), "SELECT * FROM (SELECT id, unnest(a) AS v FROM arrays) q WHERE id = 1").Item1);
+        Assert.True(outside.IndexOf("Explode", StringComparison.Ordinal) < outside.IndexOf("Filter", StringComparison.Ordinal), outside);
+
+        const string Two = "(VALUES (1, [5], '7'), (2, CAST(NULL AS INTEGER[]), 'x')) q(id, l, s)";
+        Assert.Equal([[1, 5]], Rows($"SELECT id, v FROM {Two}, UNNEST(l) u(v) WHERE CAST(s AS INTEGER) = 7"));
+        Assert.ThrowsAny<Exception>(() => Rows($"SELECT id, v FROM {Two} LEFT JOIN UNNEST(l) u(v) ON TRUE WHERE CAST(s AS INTEGER) = 7"));
+    }
+
     /// <summary>
     /// Of a struct in a file the fields a query reads are read alone; the struct is read whole where it goes on whole: to the result, a join, a sort.
     /// </summary>

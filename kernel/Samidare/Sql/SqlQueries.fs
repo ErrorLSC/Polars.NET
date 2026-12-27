@@ -244,6 +244,21 @@ module internal SqlQueries =
                 Windows = [] },
             orderBy |> List.map (fun o -> { o with Expr = written o.Expr })
 
+    /// The rows with lists of theirs taken apart, the lists side by side: each row once for every item of its longest list, with the columns `kept`, the
+    /// item of each list (NULL beyond its end) in the column named with it and in `number` the items' number. (`keepsUnmatched`: a row without items stays, with NULLs.)
+    let private takenApart (t: SqlTranslation) (kept: string list) (lists: (string * ScalarExpr * LogicalType) list) (number: string option) (keepsUnmatched: bool) : LogicalPlan -> LogicalPlan =
+        let kept = kept |> List.map (fun c -> c, col c)
+        let exploded column (list: ScalarExpr) rows = LogicalPlan.Explode(LogicalPlan.Project(rows, kept @ [ column, list ]), [ column ], keepsUnmatched, keepsUnmatched)
+        match lists, number with
+        | [ (column, list, _) ], None -> exploded column list
+        | _ ->
+            // (The columns are the fields of the one the items lie in.)
+            let items = t.Fresh "items"
+            let field (name, fieldType) = name, ScalarExpr.Function(ScalarFunction.StructFieldByName, [ col items; ScalarExpr.Literal(LiteralValue.String name) ], fieldType)
+            let fields = (lists |> List.map (fun (name, _, itemType) -> name, itemType)) @ (number |> Option.toList |> List.map (fun name -> name, LogicalTypes.Int64))
+            let apart = kept @ List.map field fields
+            exploded items (SqlExpressions.sideBySide lists number).Expr >> (fun rows -> LogicalPlan.Project(rows, apart))
+
     /// The name a SELECT item shows: its alias, a column's name, otherwise its text.
     let private displayName (t: SqlTranslation) (e: SqlExpr) (alias: SqlIdentifier option) =
         match alias, e.Kind with
@@ -269,6 +284,8 @@ module internal SqlQueries =
         | Outer of SqlJoinKind * FromNode * FromNode * on: ScalarExpr * span: SqlSpan
         /// A LATERAL query after every item to its left: its OuterColumns of `scope` read their row.
         | Lateral of left: FromNode * scope: int * plan: LogicalPlan * SqlRelation list * keepsUnmatched: bool
+        /// UNNEST after every item to its left: `explode` makes of their rows one for each item, with the relation's columns.
+        | Unnest of left: FromNode * explode: (LogicalPlan -> LogicalPlan) * SqlRelation
 
     let rec private relationsOf (node: FromNode) : SqlRelation list =
         match node with
@@ -276,6 +293,7 @@ module internal SqlQueries =
         | FromNode.Group(items, _) -> items |> List.collect relationsOf
         | FromNode.Outer(_, l, r, _, _) -> relationsOf l @ relationsOf r
         | FromNode.Lateral(left, _, _, rs, _) -> relationsOf left @ rs
+        | FromNode.Unnest(left, _, relation) -> relationsOf left @ [ relation ]
 
     /// Whether a FROM item is, or joins, a LATERAL query.
     let rec private holdsLateral (ref: SqlTableRef) : bool =
@@ -390,7 +408,8 @@ module internal SqlQueries =
                 else
                     None
             | FromNode.Outer _
-            | FromNode.Lateral _ -> None
+            | FromNode.Lateral _
+            | FromNode.Unnest _ -> None
         // A table as `bindTable` reads it: every column of a scan under its own name.
         let slotOf (plan: LogicalPlan) =
             match plan with
@@ -544,6 +563,7 @@ module internal SqlQueries =
               Scope = { Relations = []; Outer = env.Outer }
               Aggregates = SqlAggregates.Refused "in VALUES"
               WindowsRefused = Some "in VALUES"
+              Unnests = SqlUnnests.Refused "in VALUES"
               Subquery = subquery t env
               NextScope = t.NextScope
               WindowRefusal = t.WindowRefusal }
@@ -574,6 +594,7 @@ module internal SqlQueries =
                   Scope = { Relations = [ relation ]; Outer = env.Outer }
                   Aggregates = SqlAggregates.Refused "in ORDER BY"
                   WindowsRefused = Some "in the ORDER BY of a set operation"
+                  Unnests = SqlUnnests.Refused "in the ORDER BY of a set operation"
                   Subquery = subquery t env
                   NextScope = t.NextScope
                   WindowRefusal = t.WindowRefusal }
@@ -772,6 +793,7 @@ module internal SqlQueries =
               Scope = { Relations = relations; Outer = env.Outer }
               Aggregates = SqlAggregates.Refused where
               WindowsRefused = Some where
+              Unnests = SqlUnnests.Refused where
               Subquery = subquery t env
               NextScope = t.NextScope
               WindowRefusal = t.WindowRefusal }
@@ -842,11 +864,11 @@ module internal SqlQueries =
             let plan = if on.IsEmpty then plan else LogicalPlan.Filter(plan, conjoin (on |> List.map (readingLeft left scope)))
             [ FromNode.Lateral(left, scope, plan, [ relation ], true) ], []
         // LEFT JOIN UNNEST(list) ON TRUE: a row of the left whose list has no item (or is NULL) stays, once, with a NULL.
-        | SqlTableRef.Join(left, SqlTableRef.Unnest(list, ordinality, alias, span), SqlJoinKind.Left, SqlJoinCondition.On e, _) ->
+        | SqlTableRef.Join(left, SqlTableRef.Unnest(lists, ordinality, alias, span), SqlJoinKind.Left, SqlJoinCondition.On e, _) ->
             match e.Kind with
             | SqlExprKind.Literal(SqlLiteral.Boolean true) -> ()
             | _ -> fail t e.Span "A LEFT JOIN with UNNEST takes the condition ON TRUE" (Some "Filter the items in WHERE, or in a query around.")
-            [ unnested t env (FromNode.Group(extend t env (items, conditions) left)) list ordinality alias span true ], []
+            [ unnested t env (FromNode.Group(extend t env (items, conditions) left)) lists ordinality alias span true ], []
         | SqlTableRef.Join(_, SqlTableRef.Unnest(_, _, _, span), ((SqlJoinKind.Right | SqlJoinKind.Full) as kind), _, _) ->
             let word = if kind = SqlJoinKind.Right then "RIGHT" else "FULL"
             fail t span $"A {word} JOIN cannot take UNNEST: its rows exist only for a row of the left side" (Some "Use CROSS JOIN UNNEST(...) or LEFT JOIN UNNEST(...) ON TRUE.")
@@ -866,55 +888,54 @@ module internal SqlQueries =
             let scope, plan, relation = bindLateral t env before query alias span
             if items.IsEmpty then [ FromNode.Leaf(plan, [ relation ]) ], conditions
             else [ FromNode.Lateral(before, scope, plan, [ relation ], false) ], []
-        | SqlTableRef.Unnest(list, ordinality, alias, span) -> [ unnested t env before list ordinality alias span false ], []
+        | SqlTableRef.Unnest(lists, ordinality, alias, span) -> [ unnested t env before lists ordinality alias span false ], []
         | SqlTableRef.Derived _ -> items @ [ after t env before ref ], conditions
         | other -> items @ [ FromNode.Leaf(bindTable t env other) ], conditions
 
-    /// UNNEST(list) after the items to its left, which it takes in: their rows, one for each item of the row's list with
-    /// the item in a column of its own, WITH ORDINALITY its number in another (`keepsUnmatched`: a row whose list has no item, or is NULL, stays with a NULL).
-    and private unnested (t: SqlTranslation) (env: SqlEnvironment) (left: FromNode) (list: SqlExpr) (ordinality: bool) (alias: SqlTableAlias option) (span: SqlSpan) (keepsUnmatched: bool) : FromNode =
+    /// UNNEST(list, ...) after the items to its left, which it takes in: their rows, one for each item of the row's list with
+    /// the item in a column of its own (several lists: side by side, a column for each), WITH ORDINALITY its number in another (`keepsUnmatched`: a row whose list has no item, or is NULL, stays with a NULL).
+    and private unnested (t: SqlTranslation) (env: SqlEnvironment) (left: FromNode) (lists: SqlExpr list) (ordinality: bool) (alias: SqlTableAlias option) (span: SqlSpan) (keepsUnmatched: bool) : FromNode =
         let relations = relationsOf left
         let binder =
             { Text = t.Text
               Scope = { Relations = relations; Outer = env.Outer }
               Aggregates = SqlAggregates.Refused "in UNNEST"
               WindowsRefused = Some "in UNNEST"
+              Unnests = SqlUnnests.Refused "in UNNEST"
               Subquery = subquery t env
               NextScope = t.NextScope
               WindowRefusal = t.WindowRefusal }
-        let lists = SqlExpressions.bind binder list
-        let itemType =
-            match SqlTypes.classify lists.Type with
-            | SqlTypeClass.List itemType -> itemType
-            | _ -> fail t list.Span $"UNNEST takes a list, not a value of type {SqlTypes.display lists.Type}" None
-        if not (rowLocal lists.Expr) then fail t list.Span "UNNEST of a list read from the query around or made by a subquery is not supported" None
-        let rows, unused = build t left []
-        let rows = if unused.IsEmpty then rows else LogicalPlan.Filter(rows, conjoin unused)
-        let given = if ordinality then [ "unnest"; "ordinality" ] else [ "unnest" ]
+        let bound =
+            lists
+            |> List.map (fun list ->
+                let v = SqlExpressions.ofAnySize (SqlExpressions.bind binder list)
+                let itemType = SqlExpressions.unnestedItem binder list.Span v
+                if not (ScalarExprOps.subqueries v.Expr).IsEmpty then
+                    fail t list.Span "UNNEST of a list made by a subquery is not supported" (Some "Make the list in a query in FROM, and unnest its column.")
+                v.Expr, itemType)
+        let given =
+            (match lists with
+             | [ _ ] -> [ "unnest" ]
+             | _ -> lists |> List.mapi (fun i _ -> $"unnest{i + 1}"))
+            @ (if ordinality then [ "ordinality" ] else [])
         let name, renamed =
             match alias with
             | Some { Name = name; Columns = columns } ->
                 if columns.Length > given.Length then
-                    fail t columns.[given.Length].Span (if ordinality then "UNNEST WITH ORDINALITY gives two columns" else "UNNEST gives one column") (if ordinality then None else Some "WITH ORDINALITY gives the item's number as a second one.")
+                    let count = match given.Length with 1 -> "one column" | 2 -> "two columns" | n -> $"{n} columns"
+                    let what = if ordinality then "UNNEST WITH ORDINALITY" elif lists.Length > 1 then "UNNEST of several lists" else "UNNEST"
+                    fail t columns.[given.Length].Span $"{what} gives {count}" (if ordinality then None else Some "WITH ORDINALITY gives the item's number as one more.")
                 name, columns |> List.map _.Text
             | None -> { Text = "unnest"; Quoted = false; Span = span }, []
-        let columns = renamed @ List.skip renamed.Length given
-        let column = columns.Head
-        let item = t.Fresh column
+        let columns =
+            List.map2 (fun name itemType -> { Name = name; Internal = t.Fresh name; Type = itemType; Field = None; Unqualified = true })
+                (renamed @ List.skip renamed.Length given)
+                ((bound |> List.map snd) @ (if ordinality then [ LogicalTypes.Int64 ] else []))
         let kept = relations |> List.collect (fun r -> r.Columns) |> List.map (fun c -> c.Internal) |> List.distinct
-        let exploded (lists: ScalarExpr) =
-            LogicalPlan.Explode(LogicalPlan.Project(rows, (kept |> List.map (fun c -> c, col c)) @ [ item, lists ]), [ item ], keepsUnmatched, keepsUnmatched)
-        // (Two columns that are the fields of the one the items lie in.)
-        let made, columns =
-            if ordinality then
-                let number = t.Fresh columns.[1]
-                let field name fieldType = ScalarExpr.Function(ScalarFunction.StructFieldByName, [ col item; ScalarExpr.Literal(LiteralValue.String name) ], fieldType)
-                let packed = exploded (SqlExpressions.numbered lists.Expr itemType).Expr
-                LogicalPlan.Project(packed, (kept |> List.map (fun c -> c, col c)) @ [ item, field SqlExpressions.ItemField itemType; number, field SqlExpressions.NumberField LogicalTypes.Int64 ]),
-                [ columns.[0], item, itemType; columns.[1], number, LogicalTypes.Int64 ]
-            else exploded lists.Expr, [ column, item, itemType ]
-        let relation = { Name = Some name; Columns = columns |> List.map (fun (name, column, t) -> { Name = name; Internal = column; Type = t; Field = None; Unqualified = true }) }
-        FromNode.Leaf(made, relations @ [ relation ])
+        let items = List.map2 (fun (list, itemType) (c: SqlColumn) -> c.Internal, list, itemType) bound (List.take bound.Length columns)
+        let explode = takenApart t kept items (if ordinality then Some (List.last columns).Internal else None) keepsUnmatched
+        let relation = { Name = Some name; Columns = columns }
+        FromNode.Unnest(left, explode, relation)
 
     /// A FROM item as a node of its own, which comes after `before`: a query that reads the rows of those items without the
     /// word LATERAL is refused with the word, not taken for one (a name mistyped would silently choose other rows).
@@ -978,6 +999,7 @@ module internal SqlQueries =
                         | FromNode.Group(members, _) -> members |> List.collect leaves
                         | FromNode.Outer(_, l, r, _, _) -> leaves l @ leaves r
                         | FromNode.Lateral(left, _, plan, _, _) -> plan :: leaves left
+                        | FromNode.Unnest(left, _, _) -> leaves left
                     items |> List.mapi (fun i item -> i, leaves item |> List.map t.EstimatedRows |> List.fold max 0L) |> List.maxBy snd |> fst
             let owner (c: ScalarExpr) =
                 items
@@ -1007,6 +1029,13 @@ module internal SqlQueries =
             let mine, rest = outside |> List.partition (within (relationColumns (relationsOf left)))
             let rows, unused = build t left mine
             LogicalPlan.Lateral((if unused.IsEmpty then rows else LogicalPlan.Filter(rows, conjoin unused)), scope, plan, keepsUnmatched, None), rest
+        // What reads the rows alone filters them before their lists are taken apart (and joins them: a comma list's WHERE);
+        // what reads the items filters the items.
+        | FromNode.Unnest(left, explode, _) ->
+            let ofRows, others = outside |> List.partition (within (relationColumns (relationsOf left)))
+            let ofItems, rest = others |> List.partition (within (relationColumns (relationsOf node)))
+            let filtered plan conjuncts = if List.isEmpty conjuncts then plan else LogicalPlan.Filter(plan, conjoin conjuncts)
+            filtered (explode (build t left ofRows ||> filtered)) ofItems, rest
 
     /// Items joined one after another, starting from the one with the most rows (the fact table, as a LINQ query is
     /// written: the optimizer's rewrites read the fact table on the left), each next on the equalities between it and
@@ -1074,11 +1103,22 @@ module internal SqlQueries =
         |> List.tryFind (fun (_, ns) -> ns.Length > 1)
         |> Option.iter (fun (_, ns) -> fail t ns.[1].Span $"The name {ns.[1].Text} is given to two tables in this FROM" (Some "Give one of them another alias."))
         let scope = { Relations = relations; Outer = env.Outer }
+        // The lists UNNEST takes apart in SELECT and ORDER BY, each with the column of its items: one list is taken apart once.
+        let unnests = ResizeArray<ScalarExpr * SqlValue>()
+        let itemOf (list: SqlValue) =
+            match unnests |> Seq.tryFind (fun (known, _) -> known = list.Expr) with
+            | Some(_, item) -> item
+            | None ->
+                let itemType = match SqlTypes.classify list.Type with SqlTypeClass.List itemType -> itemType | _ -> failwith "[Samidare Bug] UNNEST of no list."
+                let item = { Expr = col (t.Fresh "unnest"); Type = itemType }
+                unnests.Add((list.Expr, item))
+                item
         let binderFor aggregates windows =
             { Text = t.Text
               Scope = scope
               Aggregates = aggregates
               WindowsRefused = windows
+              Unnests = SqlUnnests.Items itemOf
               Subquery = subquery t env
               NextScope = t.NextScope
               WindowRefusal = t.WindowRefusal }
@@ -1304,12 +1344,14 @@ module internal SqlQueries =
                     | SqlResolution.Found _
                     | SqlResolution.Ambiguous _ -> None
                     | _ -> aliasExpr name
-                let v = SqlExpressions.bind selectBinder (substitute aliasOrColumn q)
+                let v = SqlExpressions.bind { selectBinder with Unnests = SqlUnnests.Refused "in QUALIFY" } (substitute aliasOrColumn q)
                 match SqlTypes.classify v.Type with
                 | SqlTypeClass.Boolean ->
                     let name = t.Fresh "qualify"
-                    hidden.Add((name, { v with Expr = twoValuedInUnderOr v.Expr }))
-                    name
+                    let condition = { v with Expr = twoValuedInUnderOr v.Expr }
+                    // (The lists taken apart are those of the rows it leaves: it is no item beside theirs.)
+                    if unnests.Count = 0 then hidden.Add((name, condition))
+                    name, condition.Expr
                 | _ -> fail t q.Span "QUALIFY needs a condition" None)
 
         // The plan: input, grouping, HAVING, the items (and hidden sort keys), QUALIFY, DISTINCT, ORDER BY.
@@ -1321,7 +1363,7 @@ module internal SqlQueries =
             let inlined =
                 match keylessInline with
                 // A window reads the row the aggregates give, and so may what is worked out for each item of a list.
-                | Some writeIn when having.IsNone && qualify.IsNone && not (items |> List.exists (fun (_, e) -> ScalarExprOps.containsWindow e || not (ScalarExprOps.elementsReadOfRow e).IsEmpty)) ->
+                | Some writeIn when unnests.Count = 0 && having.IsNone && qualify.IsNone && not (items |> List.exists (fun (_, e) -> ScalarExprOps.containsWindow e || not (ScalarExprOps.elementsReadOfRow e).IsEmpty)) ->
                     let items = items |> List.map (fun (n, e) -> n, writeIn e)
                     if items |> List.forall (snd >> ScalarExprOps.aggregatesRows) then Some(LogicalPlan.Project(input, items)) else None
                 | _ -> None
@@ -1330,8 +1372,34 @@ module internal SqlQueries =
             | None ->
                 let source = match grouped with Some g -> g input | None -> input
                 let source = match having with Some h -> LogicalPlan.Filter(source, h) | None -> source
-                LogicalPlan.Project(source, items)
-        let projected = match qualify with Some name -> LogicalPlan.Filter(projected, col name) | None -> projected
+                if unnests.Count = 0 then LogicalPlan.Project(source, items)
+                else
+                    // UNNEST: the windows and QUALIFY see the rows as they are, the items are worked out over those repeated for the lists' items.
+                    let windows = ResizeArray<string * ScalarExpr>()
+                    let rec overWindows (e: ScalarExpr) =
+                        match e with
+                        | ScalarExpr.Window _ ->
+                            match windows |> Seq.tryFind (fun (_, w) -> w = e) with
+                            | Some(name, _) -> col name
+                            | None ->
+                                let name = t.Fresh "window"
+                                windows.Add((name, e))
+                                col name
+                        | _ -> ScalarExprOps.mapChildren overWindows e
+                    let items = items |> List.map (fun (n, e) -> n, overWindows e)
+                    let lists = [ for list, item in unnests -> (match item.Expr with ScalarExpr.Column n -> n | _ -> invalidOp "item"), overWindows list, item.Type ]
+                    let read = (items |> List.map (snd >> reads)) @ (lists |> List.map (fun (_, list, _) -> reads list)) |> Set.unionMany
+                    let ofItems = lists |> List.map (fun (name, _, _) -> name) |> Set.ofList
+                    let kept = Set.difference read ofItems |> Set.toList
+                    let made = Seq.toList windows
+                    let ofRows = kept |> List.filter (fun c -> made |> List.forall (fun (name, _) -> name <> c)) |> List.map (fun c -> c, col c)
+                    let source =
+                        match qualify with
+                        | Some(name, condition) -> LogicalPlan.Filter(LogicalPlan.Project(source, ofRows @ made @ [ name, condition ]), col name)
+                        | None when made.IsEmpty -> source
+                        | None -> LogicalPlan.Project(source, ofRows @ made)
+                    LogicalPlan.Project(takenApart t kept lists None false source, items)
+        let projected = match qualify with Some(name, _) when unnests.Count = 0 -> LogicalPlan.Filter(projected, col name) | _ -> projected
         // (With DISTINCT, the rows are distinct by their items: the hidden condition is true on every row left.)
         let distinct = if s.Distinct then LogicalPlan.Distinct(projected, None, DistinctKeep.Any, false) else projected
         let sorted =

@@ -136,6 +136,16 @@ module PredicatePushdownTests =
         Assert.Equal(offSubset, PredicatePushdown.apply offSubset)
 
     [<Fact>]
+    let ``Lists taken apart let a predicate through that reads no item`` () =
+        let listed = LogicalPlan.Scan(LogicalPlanSource.Slot 0, LogicalSchema.OfFields [ ("k", LogicalTypes.Int32); ("l", LogicalType.ListOf LogicalTypes.Int32); ("m", LogicalType.ListOf LogicalTypes.Int32) ])
+        for keepsUnmatched in [ false; true ] do
+            let exploded input = LogicalPlan.Explode(input, [ "l"; "m" ], keepsUnmatched, keepsUnmatched)
+            Assert.Equal(exploded (LogicalPlan.Filter(listed, gt "k" 1)), PredicatePushdown.apply (LogicalPlan.Filter(exploded listed, gt "k" 1)))
+            for ofItems in [ gt "l" 1; gt "m" 1; ScalarExpr.Binary(BinaryOp.Gt, col "k", col "m") ] do
+                let plan = LogicalPlan.Filter(exploded listed, ofItems)
+                Assert.Equal(plan, PredicatePushdown.apply plan)
+
+    [<Fact>]
     let ``Optimizing again changes nothing: filters at one depth keep their order`` () =
         // Subplans optimized a different number of times must stay equal, or they are not recognized as common.
         let stacked = LogicalPlan.Filter(LogicalPlan.Filter(left, gt "v" 1), gt "v" 2)

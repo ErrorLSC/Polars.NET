@@ -498,18 +498,6 @@ module internal Decorrelation =
         | Some p -> LogicalPlan.Filter(pairs, p)
         | None -> pairs
 
-    /// Whether values of the type can be a join key and compared for distinctness on every backend.
-    let rec private isKeyType (t: LogicalType) =
-        match t with
-        | LogicalType.ListOf _ -> false
-        | LogicalType.StructOf fields -> fields |> List.forall (snd >> isKeyType)
-        | LogicalType.Arrow arrow ->
-            match arrow with
-            | :? Apache.Arrow.Types.NestedType -> false
-            | _ -> true
-        | LogicalType.Enum _
-        | LogicalType.Unknown -> true
-
     /// The plan's rows for every distinct combination of the outer columns of `scope` it reads, each row with the
     /// combination it is for in fresh columns, and the correlation left: those columns equal the outer row's.
     let private joinOuterValues (opts: Options) (outer: LogicalPlan) (scope: int) (plan: LogicalPlan) : LogicalPlan * ScalarExpr list =
@@ -519,8 +507,6 @@ module internal Decorrelation =
             |> Set.toList
             |> List.map (fun c ->
                 let t = outerSchema.TryFindField c |> Option.map _.DataType |> Option.defaultValue LogicalType.Unknown
-                if not (isKeyType t) then
-                    unsupported $"a subquery inside the subquery reads the column {c} of type {t.Display}, which is no join key"
                 c, (opts.Fresh "outer", t))
         let names = values |> List.map (fun (_, (name, _)) -> name)
         let nameOf = Map values

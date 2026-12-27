@@ -13,7 +13,7 @@ namespace Kaminari.Samidare.Sql
 /// writes them: `s.a` (of `x.a`, x is a table before it is a column), `(expr).a`, `s['a']`, `s.*`, `{'a': 1}`,
 /// `struct_pack(a := 1)`, `struct_insert(s, b := 2)`, `STRUCT(a INTEGER)` in a cast, which pairs fields by name; `s[1]`, a
 /// field by its place; `list_zip(a, n := b, ...)`, whose structs' fields are named as the lists are (`:=`, else a column's name,
-/// else `f1`, `f2`, ... by the place).
+/// else `f1`, `f2`, ... by the place); `UNNEST(a, b)` in FROM and `unnest(a), unnest(b)` in SELECT, lists side by side.
 [<RequireQualifiedAccess>]
 type internal SqlDialect =
     | Standard
@@ -292,8 +292,9 @@ and [<RequireQualifiedAccess>] internal SqlTableRef =
     | Lateral of SqlQuery * alias: SqlTableAlias option * span: SqlSpan
     /// `UNNEST(list) [AS] alias(column)`: a row for each item of a list, which may be a value of the FROM items to its
     /// left (a row of theirs for each item of its list; none for an empty or a NULL list, unless it is the right side
-    /// of a LEFT JOIN ... ON TRUE). WITH ORDINALITY: beside each item its number in the list, from 1.
-    | Unnest of SqlExpr * ordinality: bool * alias: SqlTableAlias option * span: SqlSpan
+    /// of a LEFT JOIN ... ON TRUE). Several lists lie side by side, a column for each, as long as the longest of them.
+    /// WITH ORDINALITY: beside each item its number in the list, from 1.
+    | Unnest of SqlExpr list * ordinality: bool * alias: SqlTableAlias option * span: SqlSpan
     | Join of left: SqlTableRef * right: SqlTableRef * kind: SqlJoinKind * condition: SqlJoinCondition * span: SqlSpan
 
     member this.Span =

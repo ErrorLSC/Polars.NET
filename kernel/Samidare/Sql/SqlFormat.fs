@@ -188,7 +188,7 @@ module internal SqlFormat =
         | SqlTableRef.Table(parts, a, _) -> qualified parts + alias a
         | SqlTableRef.Derived(q, a, _) -> "(" + query q + ")" + alias a
         | SqlTableRef.Lateral(q, a, _) -> "LATERAL (" + query q + ")" + alias a
-        | SqlTableRef.Unnest(e, ordinality, a, _) -> "UNNEST(" + expression e + ")" + (if ordinality then " WITH ORDINALITY" else "") + alias a
+        | SqlTableRef.Unnest(e, ordinality, a, _) -> "UNNEST(" + (e |> List.map expression |> join ", ") + ")" + (if ordinality then " WITH ORDINALITY" else "") + alias a
         | SqlTableRef.Join(left, right, kind, condition, _) ->
             let kindText =
                 match kind with

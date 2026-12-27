@@ -212,6 +212,12 @@ module internal PredicatePushdown =
                         LogicalPlan.Filter(LogicalPlan.GroupBy(filtered, keys, aggs, having, maintainOrder), pred)
                     | None -> LogicalPlan.Filter(plan, pred)
 
+            // 10. Past lists taken apart, when it reads none of the items: the rows of one list stay or go together.
+            | LogicalPlan.Explode(input, columns, emptyAsNull, keepNulls) when
+                not refCols.IsEmpty && columns |> List.forall (refCols.Contains >> not)
+                ->
+                LogicalPlan.Explode(pushdownConjunct pred input, columns, emptyAsNull, keepNulls)
+
             // Base case: cannot push down further
             | _ ->
                 LogicalPlan.Filter(plan, pred)

@@ -496,14 +496,13 @@ module internal SqlParser =
             elif this.AcceptWord "LATERAL" then this.LateralQuery(start, "after LATERAL")
             elif not dialect.IsSpark && this.IsWord "UNNEST" && this.IsSymbol("(", 1) then
                 this.Advance() |> ignore
-                let list = this.Parenthesized(fun () -> this.CommaList(fun () -> this.Expression()))
-                if list.Length > 1 then this.Fail("UNNEST of several lists is not supported", list.[1].Span, "Unnest one list in each FROM item.")
+                let lists = this.ListsToUnnest()
                 let ordinality = this.IsWord "WITH" && this.IsWord("ORDINALITY", 1)
                 if ordinality then
                     this.Advance() |> ignore
                     this.Advance() |> ignore
                 let alias = this.Alias "for the rows of UNNEST"
-                SqlTableRef.Unnest(list.Head, ordinality, alias, this.SpanFrom start)
+                SqlTableRef.Unnest(lists, ordinality, alias, this.SpanFrom start)
             else
                 let name = this.Name "for a table"
                 if this.IsSymbol "(" then
@@ -806,6 +805,11 @@ module internal SqlParser =
                 let call = [ { Text = word.Text.ToLowerInvariant(); Quoted = false; Span = word.Span } ]
                 let arguments = this.Node(SqlExprKind.StructLiteral named, start) :: shortest
                 this.Node(SqlExprKind.Function { Name = call; Distinct = false; Star = false; Arguments = arguments; OrderBy = []; IgnoreNulls = false; Filter = None; Over = None }, start)
+            | SqlTokenKind.Word when not dialect.IsSpark && this.IsWord "UNNEST" && this.IsSymbol("(", 1) ->
+                let word = this.Advance()
+                let name = [ { Text = word.Text; Quoted = false; Span = word.Span } ]
+                let lists = this.ListsToUnnest()
+                this.Node(SqlExprKind.Function { Name = name; Distinct = false; Star = false; Arguments = lists; OrderBy = []; IgnoreNulls = false; Filter = None; Over = None }, start)
             // A list of items: ARRAY[a, b], or [a, b] as DuckDB writes it.
             | SqlTokenKind.Word when not dialect.IsSpark && this.IsWord "ARRAY" && this.IsSymbol("[", 1) ->
                 this.Advance() |> ignore
@@ -888,6 +892,14 @@ module internal SqlParser =
                 if this.IsSymbol "(" then this.FunctionCall(name, start)
                 else this.Node(SqlExprKind.Column name, start)
             | _ -> this.Expected("an expression", "")
+
+        /// The arguments of UNNEST, in FROM and in SELECT.
+        member private this.ListsToUnnest() : SqlExpr list =
+            this.Parenthesized(fun () ->
+                this.CommaList(fun () ->
+                    if this.AtName() && this.IsSymbol(":=", 1) then
+                        this.Fail($"UNNEST takes lists, and no option {this.Peek.Text} := ...", this.Peek.Span, "The lists that are its items are unnested by an UNNEST in a query around, or by a second one in FROM.")
+                    this.Expression()))
 
         /// `name := value`, a field and what it holds.
         member this.NamedValue(where: string) : SqlIdentifier * SqlExpr =
