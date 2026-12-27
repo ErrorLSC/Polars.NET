@@ -44,7 +44,9 @@ type internal SqlColumn =
 /// and its columns.
 type internal SqlRelation =
     { Name: SqlIdentifier option
-      Columns: SqlColumn list }
+      Columns: SqlColumn list
+      /// Whether its name alone names its first column too, where no column has that name: `SELECT g FROM generate_series(1, 3) g`, as PostgreSQL has it.
+      IsItem: bool }
 
 /// The relations a name is resolved in, and the scope of the query around (a subquery's correlation): with the IR scope
 /// number the subquery's OuterColumns carry.
@@ -93,7 +95,11 @@ module internal SqlNames =
                           if c.Unqualified && matches column c.Name then relation, c ]
             match hits with
             | [ _, c ] -> SqlResolution.Found(c, outer, fields)
-            | [] -> SqlResolution.NotFound [ for r in scope.Relations do for c in r.Columns do if c.Unqualified then c.Name ]
+            | [] ->
+              // (No two tables of a FROM have one name.)
+              match scope.Relations |> List.tryFind (fun r -> r.IsItem && r.Columns.Head.Unqualified && matches column r.Name.Value.Text) with
+              | Some item -> SqlResolution.Found(item.Columns.Head, outer, fields)
+              | None -> SqlResolution.NotFound [ for r in scope.Relations do for c in r.Columns do if c.Unqualified then c.Name ]
             | many -> SqlResolution.Ambiguous(many |> List.map (fun (r, c) -> qualified r c))
         let ofRelation (qualifier: SqlIdentifier) (column: SqlIdentifier) (fields: SqlIdentifier list) =
             let relations = scope.Relations |> List.filter (fun r -> r.Name |> Option.exists (fun n -> matches qualifier n.Text))

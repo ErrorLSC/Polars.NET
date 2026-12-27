@@ -13,7 +13,8 @@ namespace Kaminari.Samidare.Sql
 /// writes them: `s.a` (of `x.a`, x is a table before it is a column), `(expr).a`, `s['a']`, `s.*`, `{'a': 1}`,
 /// `struct_pack(a := 1)`, `struct_insert(s, b := 2)`, `STRUCT(a INTEGER)` in a cast, which pairs fields by name; `s[1]`, a
 /// field by its place; `list_zip(a, n := b, ...)`, whose structs' fields are named as the lists are (`:=`, else a column's name,
-/// else `f1`, `f2`, ... by the place); `UNNEST(a, b)` in FROM and `unnest(a), unnest(b)` in SELECT, lists side by side; `DISTINCT ON (a)`; of two
+/// else `f1`, `f2`, ... by the place); `UNNEST(a, b)` in FROM and `unnest(a), unnest(b)` in SELECT, lists side by side; `range(1, 9, 2)`
+/// and `generate_series(1, 9, 2)` in FROM, BIGINTs or `type := INTEGER`; the alias of a series or of UNNEST names its one column too (`SELECT g FROM range(3) g`, as PostgreSQL has it); `DISTINCT ON (a)`; of two
 /// lists, `a && b` (list_has_any), `a @> b` and `b <@ a` (list_has_all).
 [<RequireQualifiedAccess>]
 type internal SqlDialect =
@@ -286,6 +287,10 @@ and [<RequireQualifiedAccess>] internal SqlJoinCondition =
     /// CROSS JOIN.
     | None
 
+/// The numbers `range(stop)`, `range(start, stop)` and `range(start, stop, step)` name, without the stop, or with `includesStop`
+/// (`generate_series`) up to it: BIGINTs, or of the type `type := INTEGER` names. WITH ORDINALITY: beside each its number, from 1.
+and internal SqlSeries = { IncludesStop: bool; Arguments: SqlExpr list; Type: SqlTypeName option; Ordinality: bool }
+
 and [<RequireQualifiedAccess>] internal SqlTableRef =
     | Table of name: SqlName * alias: SqlTableAlias option * span: SqlSpan
     /// `(query) [AS] alias`; the alias may be left out (an extension).
@@ -298,6 +303,8 @@ and [<RequireQualifiedAccess>] internal SqlTableRef =
     /// of a LEFT JOIN ... ON TRUE). Several lists lie side by side, a column for each, as long as the longest of them.
     /// WITH ORDINALITY: beside each item its number in the list, from 1.
     | Unnest of SqlExpr list * ordinality: bool * alias: SqlTableAlias option * span: SqlSpan
+    /// `range(...)` and `generate_series(...) [AS] alias(column)`.
+    | Series of SqlSeries * alias: SqlTableAlias option * span: SqlSpan
     | Join of left: SqlTableRef * right: SqlTableRef * kind: SqlJoinKind * condition: SqlJoinCondition * span: SqlSpan
 
     member this.Span =
@@ -306,4 +313,5 @@ and [<RequireQualifiedAccess>] internal SqlTableRef =
         | Derived(_, _, span)
         | Lateral(_, _, span)
         | Unnest(_, _, _, span)
+        | Series(_, _, span)
         | Join(_, _, _, _, span) -> span

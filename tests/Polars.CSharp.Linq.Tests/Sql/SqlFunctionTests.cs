@@ -17,6 +17,7 @@ public class SqlFunctionTests
     [MemberData(nameof(SqlCases.Functions), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.Arrays), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.PartitionLists), MemberType = typeof(SqlCases))]
+    [MemberData(nameof(SqlCases.Series), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.Vectors), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.Unsigned), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.Structs), MemberType = typeof(SqlCases))]

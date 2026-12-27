@@ -510,6 +510,43 @@ public static class SqlCases
         "SELECT id, map_from_entries(list_zip(a, s, true)) AS b FROM (SELECT id, a, s FROM arrays) q WHERE id < 5 ORDER BY id",
     ];
 
+    /// <summary>range and generate_series in FROM, over constants.</summary>
+    public static TheoryData<string> Series =>
+    [
+        "SELECT * FROM range(5) ORDER BY 1",
+        "SELECT * FROM generate_series(5) ORDER BY 1",
+        "SELECT i, i * 2 AS b FROM range(1, 10, 3) g(i) ORDER BY i",
+        "SELECT generate_series AS a FROM generate_series(1, 10, 3) ORDER BY 1",
+        "SELECT i FROM generate_series(10, -3, -4) AS g(i) ORDER BY i DESC",
+        "SELECT i FROM range(10, 2, -4) g(i) ORDER BY i",
+        "SELECT i FROM range(-3 - 1, 2 * 3 + CAST(1 AS BIGINT), +2) g(i) ORDER BY i",
+        // Without a number: past the stop from the start, of a NULL.
+        "SELECT count(*) AS n, sum(i) AS s FROM range(5, 1) g(i)",
+        "SELECT count(*) AS n, min(i) AS s FROM generate_series(1, 5, -1) g(i)",
+        "SELECT count(*) AS n FROM range(5, 5)",
+        "SELECT * FROM generate_series(5, 5)",
+        "SELECT * FROM range(NULL)",
+        "SELECT * FROM range(1, NULL, 2)",
+        "SELECT * FROM range(CAST(3 AS TINYINT)) ORDER BY 1",
+        "SELECT * FROM range(TRY_CAST(300 AS TINYINT))",
+        "SELECT i, n FROM range(10, 0, -3) WITH ORDINALITY g(i, n) ORDER BY n",
+        "SELECT range, ordinality FROM range(3) WITH ORDINALITY ORDER BY ordinality DESC",
+        "SELECT ordinality FROM generate_series(7, 9) WITH ORDINALITY ORDER BY 1",
+        // Beside tables: joined on, on either side, filtered, grouped, crossed, twice.
+        "SELECT i, o, s FROM range(0, 6) g(i) LEFT JOIN t ON t.o = g.i ORDER BY i, o, s",
+        "SELECT o, i FROM t RIGHT JOIN generate_series(1, 9, 2) g(i) ON t.o = g.i ORDER BY i, o",
+        "SELECT o, i FROM t FULL JOIN generate_series(-1, 2) g(i) ON t.o = g.i ORDER BY i, o",
+        "SELECT o, s FROM t JOIN range(1, 4) g(o) USING (o) ORDER BY o, s",
+        "SELECT i, j FROM range(3) a(i), range(3) b(j) WHERE i < j ORDER BY i, j",
+        "SELECT i % 7 AS m, count(*) AS n, sum(i) AS s FROM range(200000) g(i) WHERE i % 3 = 0 GROUP BY i % 7 ORDER BY m",
+        "SELECT i, row_number() OVER (ORDER BY i DESC) AS r FROM range(4) g(i) ORDER BY i",
+        "SELECT id FROM arrays WHERE id IN (SELECT i FROM range(2, 100, 2) g(i)) ORDER BY id",
+        "SELECT id, (SELECT count(*) FROM range(5) g(i) WHERE i < id) AS n FROM arrays ORDER BY id",
+        "WITH d AS (SELECT i FROM range(3) g(i)) SELECT a.i, b.i AS j FROM d a JOIN d b ON a.i = b.i + 1 ORDER BY 1",
+        "SELECT i FROM range(100000) g(i) ORDER BY i DESC LIMIT 3",
+        "SELECT i FROM range(100000) g(i) ORDER BY i LIMIT 3 OFFSET 70000",
+    ];
+
     /// <summary>Maps (table maps): subscripts, MAP {k: v}, CAST to MAP(K, V), cardinality, map_contains, and = entry by entry in the entries' order.</summary>
     public static TheoryData<string> Maps =>
     [

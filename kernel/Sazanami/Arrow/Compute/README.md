@@ -23,7 +23,7 @@ between Arrow types or a size estimate of your own.
 | The bytes of a string or binary view over pinned buffers (writers' cells, accessors) | `ArrowBytes.OfView` |
 | A row's index into its dictionary, any integer index type | `ArrowDictionaries.Index` |
 | The bytes rows hold / the memory batches keep alive | `ArrowSizes.LogicalBytes` / `ArrowSizes.RetainedBytes` |
-| A row index column (Int64) | `RowNumbers` (`Range`, `Selected`, `Runs`, `Shifted`, `Shift`) |
+| A row index column (Int64), and numbers a step apart of any integer type (`Series`) | `RowNumbers` (`Range`, `Selected`, `Runs`, `Shifted`, `Shift`) |
 | The fields of a schema picked by name, in that order | `ArrowProjection.Select` |
 | A field below a struct column, down a path of names (a filter's argument) | `ArrowProjection.Below` |
 | A batch's first rows, without copying | `ArrowBatches.Head` |
@@ -101,6 +101,6 @@ once per pair of types; `Convert(array)` then applies it to every array.
   share it: for memory budgets.
 * **`ArrowNulls.NullWhereAncestorsNull`** returns the value itself when no ancestor nulls a valid slot (`owned` false);
   else a new array the caller disposes, keeping the value alive until then.
-* **`RowNumbers`** arrays are Int64 in native memory of their own. `Shift` adds in place: only to an array made here
+* **`RowNumbers`** arrays are Int64 (but a `Series`, of the type asked for) in native memory of their own. `Shift` adds in place: only to an array made here
   that the caller alone holds.
 * **`ArrowByteValues`** is a `ref struct`; a null slot reads as whatever bytes it holds.

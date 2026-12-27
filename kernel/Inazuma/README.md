@@ -279,6 +279,8 @@ batches (`IBatchStream`), read by awaiting or by waiting.
 * **Sources** are `IBatchSource`s: batches of the columns asked for, opened once per run, and not read past a limit. A source may
   filter its rows itself (`Filters` says which parts of a filter it applies to the row): the engine then has no step for them. As it is
   opened it is also told the keys that joins on the way of its rows look for, a few of them or their range.
+* **A series of numbers** (Samidare's `SeriesSource`: SQL's `range` and `generate_series` over constants) is a source like any other,
+  `SeriesBatchSource`, which makes a batch as it is read: a long one takes no memory, and the optimizer knows its order, its range and its rows.
 * **A source may say the order of its rows** (Samidare's `ISourceOrdering`: `ParquetBatchSource` of one file, `MemoryBatchSource` where its
   caller says one). The optimizer takes a Sort out by it (`SqlFrontend.Plan`, for a backend that
   `ChecksSourceOrder`) and gives, with the plan, the slots of the sources it leaned on; `CompiledQuery.Create` takes them, and every run

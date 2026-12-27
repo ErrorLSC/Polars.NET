@@ -33,6 +33,7 @@ type internal SqlJoinCore =
 type internal SqlTranslation(text: string, catalog: ISqlCatalog, supportsAssertions: bool, runsWindowFrames: bool) =
     let sources = ResizeArray<SourceBinding>()
     let slots = Dictionary<ILogicalTableSource, int>(HashIdentity.Reference)
+    let series = Dictionary<struct (string * int64 * int64 * int64 * string), SeriesSource>()
     let mutable names = 0
     let mutable scopes = 0
     let mutable shared = 0
@@ -77,6 +78,16 @@ type internal SqlTranslation(text: string, catalog: ISqlCatalog, supportsAsserti
             | SourceBinding.Table table -> QueryStatistics.RowCount table
             | SourceBinding.InMemory(rows, _) -> Some(int64 rows.Length))
         |> List.fold max 0L
+
+    /// The source of a series: one for every place that reads the same, so that they compare as one.
+    member _.Series(name: string, first: int64, step: int64, count: int64, numberType: LogicalType) : SeriesSource =
+        let key = struct (name, first, step, count, numberType.Display)
+        match series.TryGetValue key with
+        | true, known -> known
+        | _ ->
+            let made = SeriesSource(name, first, step, count, numberType)
+            series.[key] <- made
+            made
 
     member _.Slot(source: ILogicalTableSource) =
         match slots.TryGetValue source with
@@ -303,6 +314,7 @@ module internal SqlQueries =
         | SqlTableRef.Unnest _ -> true
         | SqlTableRef.Join(left, right, _, _, _) -> holdsLateral left || holdsLateral right
         | SqlTableRef.Table _
+        | SqlTableRef.Series _
         | SqlTableRef.Derived _ -> false
 
     /// The columns a conjunct reads of this row, the outer columns of its subqueries included.
@@ -589,7 +601,7 @@ module internal SqlQueries =
     and private sortByOutputs (t: SqlTranslation) (env: SqlEnvironment) (bound: SqlBound) (orderBy: SqlOrderItem list) : SqlBound =
         if orderBy.IsEmpty then bound
         else
-            let relation = { Name = None; Columns = bound.Columns |> List.map (fun o -> { Name = o.Name; Internal = o.Internal; Type = o.Type; Field = None; Unqualified = true }) }
+            let relation = { Name = None; Columns = bound.Columns |> List.map (fun o -> { Name = o.Name; Internal = o.Internal; Type = o.Type; Field = None; Unqualified = true }); IsItem = false }
             let binder =
                 { Text = t.Text
                   Scope = { Relations = [ relation ]; Outer = env.Outer }
@@ -636,7 +648,7 @@ module internal SqlQueries =
         let columns =
             bound.Columns
             |> List.mapi (fun i o -> { Name = (if i < renames.Length then renames.[i].Text else o.Name); Internal = o.Internal; Type = o.Type; Field = None; Unqualified = true })
-        { Name = alias |> Option.map (fun a -> a.Name); Columns = columns }
+        { Name = alias |> Option.map (fun a -> a.Name); Columns = columns; IsItem = false }
 
     and private bindTable (t: SqlTranslation) (env: SqlEnvironment) (ref: SqlTableRef) : LogicalPlan * SqlRelation list =
         match ref with
@@ -661,7 +673,7 @@ module internal SqlQueries =
                 let renamed = bound.Columns |> List.map (fun o -> o.Name, t.Fresh o.Name, o.Type)
                 let body = if LogicalPlanOps.containsSubqueries bound.Plan then bound.Plan else LogicalPlan.Shared(id, bound.Plan)
                 let plan = LogicalPlan.Project(body, List.map2 (fun (_, fresh, _) (o: SqlOutput) -> fresh, col o.Internal) renamed bound.Columns)
-                plan, [ { Name = Some relationName; Columns = named renamed } ]
+                plan, [ { Name = Some relationName; Columns = named renamed; IsItem = false } ]
             | None ->
                 match t.Catalog.FindTables part with
                 | [ (_, source) ] ->
@@ -669,7 +681,7 @@ module internal SqlQueries =
                     let renamed = fields |> List.map (fun f -> f.Name, t.Fresh f.Name, f.DataType)
                     let scan = LogicalPlan.Scan(LogicalPlanSource.Slot(t.Slot source), source.Schema)
                     let plan = LogicalPlan.Project(scan, List.map2 (fun (_, fresh, _) (f: LogicalField) -> fresh, col f.Name) renamed fields)
-                    plan, [ { Name = Some relationName; Columns = named renamed } ]
+                    plan, [ { Name = Some relationName; Columns = named renamed; IsItem = false } ]
                 | [] ->
                     let hint = SqlNames.suggest part.Text t.Catalog.TableNames |> Option.map (fun n -> $"Did you mean {n}?")
                     fail t part.Span $"Unknown table {part.Text}" hint
@@ -706,6 +718,9 @@ module internal SqlQueries =
             bound.Plan, [ relationOf t bound alias span ]
         | SqlTableRef.Lateral _ -> failwith "[Samidare Bug] A LATERAL query bound as a table of its own."
         | SqlTableRef.Unnest _ -> failwith "[Samidare Bug] UNNEST bound as a table of its own."
+        | SqlTableRef.Series(series, alias, span) ->
+            let plan, relation = bindSeries t env series alias span
+            plan, [ relation ]
         | SqlTableRef.Join(left, right, kind, condition, span) ->
             let side (ref: SqlTableRef) =
                 if holdsLateral ref then
@@ -773,6 +788,7 @@ module internal SqlQueries =
                         |> List.collect (fun r ->
                             [ { r with Columns = r.Columns |> List.map (fun c -> { c with Unqualified = false }) }
                               { Name = None
+                                IsItem = false
                                 Columns =
                                   r.Columns
                                   |> List.map (fun c ->
@@ -786,6 +802,105 @@ module internal SqlQueries =
                 let conjuncts = bindCondition t env relations "in a JOIN condition" on |> FilterShapes.conjuncts
                 onJoin t kind (lp, lr) (rp, rr) conjuncts on.Span, relations
             | _, SqlJoinCondition.None -> fail t span "This join needs ON or USING" None
+
+    /// range or generate_series over constants: a table whose rows the backend makes.
+    and private bindSeries (t: SqlTranslation) (env: SqlEnvironment) (series: SqlSeries) (alias: SqlTableAlias option) (span: SqlSpan) : LogicalPlan * SqlRelation =
+        let name = if series.IncludesStop then "generate_series" else "range"
+        let where = $"in {name}"
+        let notConstant (at: SqlSpan) = fail t at $"{name} in FROM takes constants so far, not a value of a row or of a query" None
+        let binder =
+            { Text = t.Text
+              Scope = SqlScope.Empty
+              Aggregates = SqlAggregates.Refused where
+              WindowsRefused = Some where
+              Unnests = SqlUnnests.Refused where
+              Subquery = subquery t env
+              NextScope = t.NextScope
+              WindowRefusal = t.WindowRefusal }
+        // The number an argument is; None: NULL.
+        let number (argument: SqlExpr) : Int128 option =
+            substitute (fun _ -> notConstant argument.Span) argument |> ignore
+            let v = SqlExpressions.bind binder argument
+            if not (SqlTypes.isInteger v.Type || SqlTypes.isNull v.Type) then
+                fail t argument.Span $"{name} takes whole numbers, not a value of type {SqlTypes.display v.Type}" None
+            let rec valueOf (e: ScalarExpr) : Int128 option =
+                let both a b (f: Int128 -> Int128 -> Int128) =
+                    match valueOf a, valueOf b with
+                    | Some a, Some b -> Some(f a b)
+                    | _ -> None
+                let castTo (toType: LogicalType) (outside: Int128 -> Int128 option) (inner: ScalarExpr) =
+                    match SeriesSource.Bounds toType with
+                    | Some(least, greatest) ->
+                        valueOf inner |> Option.bind (fun n -> if n < Int128.op_Implicit least || n > Int128.op_Implicit greatest then outside n else Some n)
+                    | None -> notConstant argument.Span
+                let refused (toType: LogicalType) (n: Int128) = fail t argument.Span $"{n} is outside the range of {SqlTypes.display toType}" None
+                match e with
+                | ScalarExpr.Literal(LiteralValue.Null _) -> None
+                | ScalarExpr.Literal(LiteralValue.Int32 n) -> Some(Int128.op_Implicit n)
+                | ScalarExpr.Literal(LiteralValue.Int64 n) -> Some(Int128.op_Implicit n)
+                | ScalarExpr.Literal(LiteralValue.UInt64 n) -> Some(Int128.op_Implicit n)
+                // (TRY_CAST of a number the type does not hold is NULL.)
+                | ScalarExpr.Function(ScalarFunction.NarrowOrNull, [ inner ], toType) -> castTo toType (fun _ -> None) inner
+                | ScalarExpr.Function(ScalarFunction.CheckedNarrow, inner :: _, toType)
+                | ScalarExpr.Cast(inner, toType, _) -> castTo toType (refused toType) inner
+                | ScalarExpr.Unary(UnaryOp.Negate, a) -> valueOf a |> Option.map (fun n -> -n)
+                | ScalarExpr.Binary(BinaryOp.Add, a, b) -> both a b (fun a b -> a + b)
+                | ScalarExpr.Binary(BinaryOp.Subtract, a, b) -> both a b (fun a b -> a - b)
+                | ScalarExpr.Binary(BinaryOp.Multiply, a, b) -> both a b (fun a b -> a * b)
+                | _ -> notConstant argument.Span
+            valueOf v.Expr
+            |> Option.map (fun n ->
+                if n < Int128.op_Implicit Int64.MinValue || n > Int128.op_Implicit Int64.MaxValue then fail t argument.Span $"{n} is outside the range of BIGINT" None
+                n)
+        let numbers = series.Arguments |> List.map number
+        let numberType =
+            match series.Type with
+            | None -> LogicalTypes.Int64
+            | Some written ->
+                match SqlTypes.ofTypeName written with
+                | Some known when (SeriesSource.Bounds known).IsSome -> known
+                | _ -> fail t written.Span $"The numbers of {name} are of an integer type" (Some "type := INTEGER, or TINYINT, SMALLINT, BIGINT and those without a sign.")
+        let one = Int128.One
+        let first, stop, step =
+            match numbers with
+            | [ stop ] -> Some Int128.Zero, stop, Some one
+            | [ first; stop ] -> first, stop, Some one
+            | [ first; stop; step ] -> first, stop, step
+            | _ -> failwith "[Samidare Bug] A series of no numbers."
+        if step = Some Int128.Zero then
+            fail t (List.last series.Arguments).Span $"The step of {name} is 0" (Some "Its numbers never come to the stop: a step is above 0, or below it to count down.")
+        let first, step, count =
+            match first, stop, step with
+            | Some first, Some stop, Some step ->
+                // The distance to go, and how much of it a step takes; the stop itself is one number more.
+                let distance, by = if step > Int128.Zero then stop - first, step else first - stop, -step
+                let count =
+                    if series.IncludesStop then (if distance < Int128.Zero then Int128.Zero else distance / by + one)
+                    elif distance <= Int128.Zero then Int128.Zero
+                    else (distance - one) / by + one
+                if count > Int128.op_Implicit Int64.MaxValue then fail t span $"{name} gives {count} rows, more than a table has" None
+                let toInt64 (n: Int128) : int64 = Int128.op_Explicit n
+                toInt64 first, toInt64 step, toInt64 count
+            // (Of a NULL there are no numbers.)
+            | _ -> 0L, 1L, 0L
+        let source = t.Series(name, first, step, count, numberType)
+        if count > 0L then
+            let least, greatest = (SeriesSource.Bounds numberType).Value
+            let outside = [ first; source.Last ] |> List.tryFind (fun n -> n < least || n > greatest)
+            match outside with
+            | Some n -> fail t series.Type.Value.Span $"{name} gives {n}, which is outside the range of {SqlTypes.display numberType}" (Some "Name a wider type, or none: the numbers are BIGINTs then.")
+            | None -> ()
+        let fields = (source :> ILogicalTableSource).Schema.Fields |> List.truncate (if series.Ordinality then 2 else 1)
+        let renames = alias |> Option.map _.Columns |> Option.defaultValue []
+        if renames.Length > fields.Length then
+            let what = if series.Ordinality then $"{name} WITH ORDINALITY gives two columns" else $"{name} gives one column"
+            fail t renames.[fields.Length].Span what (if series.Ordinality then None else Some "WITH ORDINALITY gives the number's place as one more.")
+        let columns =
+            fields
+            |> List.mapi (fun i f -> { Name = (if i < renames.Length then renames.[i].Text else f.Name); Internal = t.Fresh f.Name; Type = f.DataType; Field = None; Unqualified = true })
+        let scan = LogicalPlan.Scan(LogicalPlanSource.Slot(t.Slot source), (source :> ILogicalTableSource).Schema)
+        let relationName = alias |> Option.map _.Name |> Option.defaultValue { Text = name; Quoted = false; Span = span }
+        LogicalPlan.Project(scan, List.map2 (fun (c: SqlColumn) (f: LogicalField) -> c.Internal, col f.Name) columns fields), { Name = Some relationName; Columns = columns; IsItem = true }
 
     /// A condition bound over relations: its IR expression, SQL's IN under OR made two-valued.
     and private bindCondition (t: SqlTranslation) (env: SqlEnvironment) (relations: SqlRelation list) (where: string) (e: SqlExpr) : ScalarExpr =
@@ -935,7 +1050,7 @@ module internal SqlQueries =
         let kept = relations |> List.collect (fun r -> r.Columns) |> List.map (fun c -> c.Internal) |> List.distinct
         let items = List.map2 (fun (list, itemType) (c: SqlColumn) -> c.Internal, list, itemType) bound (List.take bound.Length columns)
         let explode = takenApart t kept items (if ordinality then Some (List.last columns).Internal else None) keepsUnmatched
-        let relation = { Name = Some name; Columns = columns }
+        let relation = { Name = Some name; Columns = columns; IsItem = lists.Length = 1 }
         FromNode.Unnest(left, explode, relation)
 
     /// A FROM item as a node of its own, which comes after `before`: a query that reads the rows of those items without the

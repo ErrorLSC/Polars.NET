@@ -603,6 +603,27 @@ internal static class PolarsPhysicalLowerer
     private static ExprHandle[] Aliased(IEnumerable<Tuple<string, ScalarExpr>> items) =>
         [.. items.Select(i => PolarsWrapper.Alias(PolarsScalarLowerer.Lower(i.Item2), i.Item1))];
 
+    /// <summary>The rows of a series: Polars makes all of them at once.</summary>
+    private static LazyFrameHandle LowerSeries(SeriesSource series)
+    {
+        return PolarsWrapper.LazySelect(CreateEmptyLazyFrame(),
+        [
+            PolarsWrapper.Alias(Numbers(series.First, series.Step, series.NumberType), series.Name),
+            PolarsWrapper.Alias(Numbers(1, 1, LogicalTypes.Int64), series.Ordinality),
+        ]);
+
+        ExprHandle Numbers(long first, long step, LogicalType type)
+        {
+            // (The stop is not among the numbers: the one that would come next.)
+            Int128 stop = first + (Int128)step * series.Count;
+            if (stop > long.MaxValue || stop < long.MinValue) throw new NotSupportedException($"A series up to the end of BIGINT ({series.Name}) is not supported by the Polars engine.");
+            using var int64 = PolarsVocabulary.ToDataTypeHandle(LogicalTypes.Int64);
+            using var numberType = PolarsVocabulary.ToDataTypeHandle(type);
+            return PolarsWrapper.ExprCast(PolarsWrapper.IntRange(PolarsWrapper.Lit(first), PolarsWrapper.Lit((long)stop), step, PolarsWrapper.DataTypeExprFromDataType(int64)),
+                PolarsWrapper.DataTypeExprFromDataType(numberType), strict: true, wrapNumerical: false);
+        }
+    }
+
     private static ExprHandle[] LowerAll(IEnumerable<ScalarExpr> exprs) => [.. exprs.Select(PolarsScalarLowerer.Lower)];
 
     private static LazyFrameHandle LowerNode(SourceBinding[] sources, Dictionary<int, LazyFrameHandle> shared, LogicalPlan plan)
@@ -631,6 +652,7 @@ internal static class PolarsPhysicalLowerer
                         {
                             SourceBinding.Table { source: PolarsTableSource pts } => PolarsWrapper.LazyClone(pts.Handle),
                             SourceBinding.Table { source: DeltaKernelSource delta } => delta.Open(),
+                            SourceBinding.Table { source: SeriesSource series } => LowerSeries(series),
                             SourceBinding.Table other => throw new InvalidOperationException($"Unsupported table source in PolarsPhysicalLowerer: {other.source.Name}"),
                             SourceBinding.InMemory inMemory => MaterializeInMemory(inMemory.rows, inMemory.elementType, scan.schema),
                             _ => throw new ArgumentOutOfRangeException(nameof(plan)),

@@ -276,6 +276,12 @@ module SqlParserTests =
         Assert.StartsWith("Table functions are not supported", (fails "SELECT * FROM read_parquet('x')").Message)
 
     [<Fact>]
+    let ``Series in FROM are read, and printed as they are read`` () =
+        Assert.Equal("SELECT * FROM range(1, 5, 2, type := INTEGER) WITH ORDINALITY AS g(i, n)", formatted "select * from RANGE(1, 5, Type := integer, 2) with ordinality g(i, n)")
+        Assert.Equal("SELECT * FROM generate_series(3)", formatted "SELECT * FROM generate_series(3)")
+        Assert.Equal("SELECT * FROM range", formatted "SELECT * FROM range")
+
+    [<Fact>]
     let ``Lists written out, list types, subscripts and slices are read`` () =
         Assert.Equal(expr "[1, a, NULL]", expr "ARRAY[1, a, NULL]")
         Assert.Equal(expr "CAST(a AS INTEGER[])", expr "a::integer[]")

@@ -189,6 +189,9 @@ module internal SqlFormat =
         | SqlTableRef.Derived(q, a, _) -> "(" + query q + ")" + alias a
         | SqlTableRef.Lateral(q, a, _) -> "LATERAL (" + query q + ")" + alias a
         | SqlTableRef.Unnest(e, ordinality, a, _) -> "UNNEST(" + (e |> List.map expression |> join ", ") + ")" + (if ordinality then " WITH ORDINALITY" else "") + alias a
+        | SqlTableRef.Series(s, a, _) ->
+            let arguments = (s.Arguments |> List.map expression) @ (s.Type |> Option.toList |> List.map (fun t -> "type := " + typeName t))
+            (if s.IncludesStop then "generate_series(" else "range(") + join ", " arguments + ")" + (if s.Ordinality then " WITH ORDINALITY" else "") + alias a
         | SqlTableRef.Join(left, right, kind, condition, _) ->
             let kindText =
                 match kind with

@@ -45,6 +45,7 @@ public sealed class SqlFunctionTests : IClassFixture<SqlFunctionTests.SqlData>
     [MemberData(nameof(SqlCases.MapKeys), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.Arrays), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.PartitionLists), MemberType = typeof(SqlCases))]
+    [MemberData(nameof(SqlCases.Series), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.Vectors), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.Unsigned), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.Structs), MemberType = typeof(SqlCases))]
@@ -153,6 +154,71 @@ public sealed class SqlFunctionTests : IClassFixture<SqlFunctionTests.SqlData>
         Gives([[1.5, double.NaN, double.NaN]], "SELECT mode(x), mode(x ORDER BY x DESC), mode(y) FROM (VALUES ('NaN'::DOUBLE, 'NaN'::DOUBLE), (1.5, 1), ('NaN'::DOUBLE, 'NaN'::DOUBLE), (1.5, 2)) v(x, y)");
         Gives([[1, new object?[] { 1 }], [2, new object?[] { 2, 3 }]], "SELECT g, mode(l) FROM (VALUES (1, [2]), (1, [1]), (2, [2, 3]), (2, [2]), (2, [2, 3])) v(g, l) GROUP BY g ORDER BY g");
     }
+
+    /// <summary>The numbers of a series are of the type that is named; they reach the ends of it, and of BIGINT.</summary>
+    [Theory]
+    [InlineData("TINYINT", -128, 127, 5, typeof(sbyte))]
+    [InlineData("SMALLINT", 32767, -32768, -1000, typeof(short))]
+    [InlineData("INTEGER", int.MinValue, int.MaxValue, 100_000_007, typeof(int))]
+    [InlineData("BIGINT", long.MinValue, long.MaxValue, long.MaxValue / 9, typeof(long))]
+    [InlineData("UTINYINT", 0, 255, 1, typeof(byte))]
+    [InlineData("USMALLINT", 65535, 0, -77, typeof(ushort))]
+    [InlineData("UINTEGER", 0, uint.MaxValue, 100_000_007, typeof(uint))]
+    [InlineData("UBIGINT", 0, long.MaxValue, long.MaxValue / 20, typeof(ulong))]
+    public void ASeries_IsOfTheTypeNamed(string type, long first, long stop, long step, Type clr)
+    {
+        List<object> expected = [];
+        for (Int128 n = first; step > 0 ? n <= stop : n >= stop; n += step) expected.Add(Convert.ChangeType((long)n, clr));
+        // (The first of BIGINT is no literal: its digits are read before their sign.)
+        string from = first == long.MinValue ? "-9223372036854775807 - 1" : $"{first}";
+        Assert.Equal(expected, Rows($"SELECT g FROM generate_series({from}, {stop}, {step}, type := {type}) g").Select(static r => r[0]));
+    }
+
+    /// <summary>A series is made as it is read, its order known: no sort, and the first rows of ten thousand million at once.</summary>
+    [Fact]
+    public void ASeries_IsNoLongerThanWhatIsReadOfIt()
+    {
+        Assert.Equal([[3L], [4L]], Rows("SELECT i FROM range(10000000000) g(i) WHERE i > 2 ORDER BY i LIMIT 2"));
+        var (plan, _, _) = SqlFrontend.Plan(_tables.Catalog, new MemoryBatchSourceTests.Backend(), "SELECT i FROM range(5, 0, -1) g(i) ORDER BY i DESC");
+        Assert.DoesNotContain("Sort", IrOps.Format(plan));
+        Assert.Equal([[131073L, 131072L * 131073]], Rows("SELECT count(*), sum(i) * 2 FROM generate_series(131072) g(i)"));
+    }
+
+    /// <summary>The name of a series, or of UNNEST, is that of its one column too, unless a column has it.</summary>
+    [Fact]
+    public void TheNameOfAnItem_IsItsColumn()
+    {
+        Assert.Equal([[2L, 2L, 2L]], Rows("SELECT g, g.generate_series, generate_series FROM generate_series(1, 3) g WHERE g = 2"));
+        Assert.Equal([[7L, 1L]], Rows("SELECT g, ordinality FROM range(7, 8) WITH ORDINALITY g"));
+        Assert.Equal([[1], [2]], Rows("SELECT x FROM UNNEST([2, 1]) x ORDER BY x"));
+        Assert.Equal([[5]], Rows("SELECT x.a FROM UNNEST([{'a': 5}]) x"));
+        Assert.Equal([[9]], Rows("SELECT g FROM range(1) g, (VALUES (9)) v(g)"));
+        Assert.Contains("The name g is given to two tables", Assert.Throws<SqlException>(() => Rows("SELECT g FROM range(1) g(a), range(1) g(b)")).Message);
+    }
+
+    [Theory]
+    [InlineData("range(1, 5, 0)", "The step of range is 0")]
+    [InlineData("generate_series(1, 5, 1 - 1)", "The step of generate_series is 0")]
+    [InlineData("range(1.5)", "range takes whole numbers, not a value of type DECIMAL")]
+    [InlineData("range('5')", "range takes whole numbers")]
+    [InlineData("range()", "Expected an expression")]
+    [InlineData("range(1, 2, 3, 4)", "range takes one to three numbers, not 4")]
+    [InlineData("range(type := INTEGER)", "range takes one to three numbers, not 0")]
+    [InlineData("range(1, step := 3)", "range has no option step")]
+    [InlineData("range(1, type := INTEGER, type := INTEGER)", "range is given its type twice")]
+    [InlineData("range(1, type := DOUBLE)", "The numbers of range are of an integer type")]
+    [InlineData("range(0, 200, type := TINYINT)", "range gives 199, which is outside the range of TINYINT")]
+    [InlineData("generate_series(-1, 5, type := UBIGINT)", "generate_series gives -1, which is outside the range of UBIGINT")]
+    [InlineData("range(CAST(300 AS TINYINT))", "300 is outside the range of TINYINT")]
+    [InlineData("range(CAST(2.7 AS INTEGER))", "range in FROM takes constants so far")]
+    [InlineData("range(9223372036854775807 + 1)", "outside the range of BIGINT")]
+    [InlineData("range(-9223372036854775807, 9223372036854775807)", "more than a table has")]
+    [InlineData("range(3) g(a, b)", "range gives one column")]
+    [InlineData("range(3) WITH ORDINALITY g(a, b, c)", "range WITH ORDINALITY gives two columns")]
+    [InlineData("arrays, range(id)", "range in FROM takes constants so far")]
+    [InlineData("range((SELECT 3))", "range in FROM takes constants so far")]
+    public void ASeriesThatIsNone_IsRefusedByName(string from, string message) =>
+        Assert.Contains(message, Assert.Throws<SqlException>(() => Rows($"SELECT * FROM {from}")).Message);
 
     /// <summary>UNNEST of several lists in FROM, which DuckDB takes in SELECT alone: the same rows as there, the rows without items too where the join keeps them.</summary>
     [Theory]

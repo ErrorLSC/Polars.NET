@@ -26,6 +26,7 @@
     <Compile Include="IR/JsonDataType.fs" />
     <Compile Include="IR/RowShape.fs" />
     <Compile Include="IR/LogicalIR.fs" />
+    <Compile Include="IR/SeriesSource.fs" />
     <Compile Include="IR/ScalarExpr.fs" />
     <Compile Include="IR/TextShapes.fs" />
     <Compile Include="IR/FilterShapes.fs" />
@@ -131,6 +132,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="Polars.NET.Core" />
     <InternalsVisibleTo Include="Polars.Tpcds.Sweep" />
     <InternalsVisibleTo Include="Polars.TestSupport" />
     <InternalsVisibleTo Include="Polars.CSharp.Tests" />

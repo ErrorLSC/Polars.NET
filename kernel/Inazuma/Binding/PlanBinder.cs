@@ -712,7 +712,7 @@ internal sealed partial class PlanBinder
             _unsupported.Add("Scan: a source that is not one of the query's");
             return null;
         }
-        if (_sources[index] is not SourceBinding.Table { source: IBatchSource source })
+        if ((_sources[index] is SourceBinding.Table { source: SeriesSource series } ? new SeriesBatchSource(series) : (_sources[index] as SourceBinding.Table)?.source) is not IBatchSource source)
         {
             _unsupported.Add($"Scan: {(_sources[index] is SourceBinding.Table { source: var other } ? $"the source '{other.Name}'" : "an in-memory collection")} (it gives no Arrow batches)");
             return null;

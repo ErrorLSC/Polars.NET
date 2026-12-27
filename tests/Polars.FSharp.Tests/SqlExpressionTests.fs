@@ -19,11 +19,13 @@ module SqlExpressionTests =
               column "price" (LogicalTypes.decimalOf 7 2)
               column "ratio" LogicalTypes.Float64
               column "name" LogicalTypes.String
-              column "sold" LogicalTypes.Date ] }
+              column "sold" LogicalTypes.Date ]
+          IsItem = false }
 
     let private items: SqlRelation =
         { Name = Some { Text = "items"; Quoted = false; Span = { Start = 0; Length = 0 } }
-          Columns = [ { column "item" LogicalTypes.Int32 with Internal = "item#2" }; column "label" LogicalTypes.String ] }
+          Columns = [ { column "item" LogicalTypes.Int32 with Internal = "item#2" }; column "label" LogicalTypes.String ]
+          IsItem = false }
 
     let private noSubqueries: SqlBinder -> SqlQuery -> SqlSubquery = fun _ _ -> failwith "no subqueries here"
 

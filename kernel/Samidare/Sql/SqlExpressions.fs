@@ -1971,7 +1971,7 @@ module internal SqlExpressions =
             let scope =
                 { binder.Scope with
                     Relations =
-                        { Name = None; Columns = named }
+                        { Name = None; Columns = named; IsItem = false }
                         :: (binder.Scope.Relations |> List.map (fun r -> { r with Columns = r.Columns |> List.map around })) }
             let inner =
                 { binder with
