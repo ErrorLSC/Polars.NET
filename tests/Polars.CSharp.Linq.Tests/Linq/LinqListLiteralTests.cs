@@ -120,4 +120,39 @@ public class LinqListLiteralTests
         Assert.Equal(3, q.Select(x => new { L = new[] { x.A } }).Where(p => p.L != null).Count());
         Assert.Equal(6, q.Select(x => new[] { x.B }).Concat(q.Select(x => new[] { x.A })).ToList().Count);
     }
+
+    public record LlDecimals(int Id, string Few, string Many);
+    public record LlDecimalLists(int Id, decimal?[] Few, decimal?[] Many);
+
+    /// <summary>Lists of decimals of 2 and of 10 places as items of one list hold them at 10: a value too large for that fails, never wraps.</summary>
+    [Fact]
+    public void Lists_Of_Decimals_Of_Several_Scales_Are_Items_Of_One_List()
+    {
+        using var texts = DataFrame.From<LlDecimals>([new(1, "1.25", "0.0000000001"), new(2, "79228162514264337593543950335", "2.5")]);
+        using var frame = texts.Select(Polars.Col("Id"),
+            Polars.ConcatList(Polars.Col("Few").Cast(DataType.Decimal(38, 2)), Polars.Lit((string?)null).Cast(DataType.Decimal(38, 2))).Alias("Few"),
+            Polars.ConcatList(Polars.Col("Many").Cast(DataType.Decimal(38, 10))).Alias("Many"));
+        var rows = frame.AsQueryable<LlDecimalLists>();
+        Assert.Equal([1.25m, null, 0.0000000001m], rows.Where(x => x.Id == 1).Select(x => new { L = new[] { x.Few, x.Many } }).ToList().Single().L.SelectMany(l => l));
+        Assert.Throws<OverflowException>(() => rows.Select(x => new { L = new[] { x.Few, x.Many } }).ToList());
+        Assert.Throws<OverflowException>(() => rows.Select(x => new { L = new[] { new[] { x.Few }, new[] { x.Many } } }).ToList());
+        Assert.Throws<OverflowException>(() => rows.Select(x => new[] { x.Few.Where(v => v != null).ToArray(), x.Many }).ToList());
+        // A null, an empty list and constants of fewer places take the column's: nothing is widened to System.Decimal's 18.
+        decimal?[] few = [decimal.MaxValue, null];
+        Assert.Equal([few, [], null], rows.Where(x => x.Id == 2).Select(x => new { L = new[] { x.Few, new decimal?[0], null } }).ToList().Single().L);
+        Assert.Equal([few, [1.5m, null]], rows.Where(x => x.Id == 2).Select(x => new { L = new[] { x.Few, new decimal?[] { 1.5m, null } } }).ToList().Single().L);
+        Assert.Equal(few, rows.Where(x => x.Id == 2).Select(x => new { L = new[] { x.Few[0], null } }).ToList().Single().L);
+    }
+
+    /// <summary>A list among the items of a list is one item, whole: never its items in its place.</summary>
+    [Fact]
+    public void Lists_Of_Lists_Hold_Lists()
+    {
+        using var frame = DataFrame.From(Rows);
+        var rows = frame.AsQueryable<LlRow>();
+        Assert.Equal(Rows.Select(x => new[] { new[] { x.A }, new[] { x.A, x.B } }), rows.Select(x => new[] { new[] { x.A }, new[] { x.A, x.B } }).ToList());
+        Native(q => q.Select(x => new[] { new[] { x.A }, new[] { x.A, x.B } }.Length));
+        Native(q => q.Select(x => new[] { new[] { x.S }, new[] { x.S, "z" } }[1]));
+        Native(q => q.Select(x => new[] { new[] { new[] { x.A } }, new[] { new[] { x.B }, new[] { x.A } } }[1].Length));
+    }
 }

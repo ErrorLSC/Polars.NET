@@ -46,6 +46,7 @@ public static partial class Shapes
         OfLists("list of lists", static b => b.Select(static x => new[] { x.Counts, x.Counts.Take(1).ToArray(), x.Counts.Where(static v => v > 3).ToArray() })),
         OfLists("list of lists of texts", static b => b.Where(static x => x.Names.Length > 1).Select(static x => new { x.Id, Both = new[] { x.Names, x.Names.Reverse().ToArray() } })),
         OfLists("list of lists with one of constants", static b => b.Select(static x => new[] { x.Counts, new[] { 1, 2 } })),
+        OfLists("list of lists of decimals of several scales", static b => b.Select(static x => new[] { x.Amounts, new[] { 1.5m, 0.25m }, x.Amounts.Where(static v => v > 2m).ToArray() })),
         OfLists("list of lists indexer", static b => b.Select(static x => new[] { x.Counts, x.Counts.Skip(1).ToArray() }[1].Length)),
         OfLists("list where array Contains member item", static b => b.Where(static x => x.Counts.Length > 0 && SomeCounts.Contains(x.Counts[0])).Select(static x => x.Id)),
         OfLists("list order by Length", static b => b.OrderBy(static x => x.Counts.Length).ThenBy(static x => x.Id).Select(static x => x.Id)),

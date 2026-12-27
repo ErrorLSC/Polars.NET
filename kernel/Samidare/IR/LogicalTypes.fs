@@ -201,6 +201,15 @@ module LogicalTypes =
     /// List whose element type is not statically known.
     let ListOfUnknown = LogicalType.ListOf LogicalType.Unknown
 
+    /// The type of a list's items, of whatever layout; None for another type.
+    let tryItem (t: LogicalType) : LogicalType option =
+        match t with
+        | LogicalType.ListOf item -> Some item
+        | LogicalType.Arrow(:? ListType as list) -> Some(LogicalType.Arrow list.ValueDataType)
+        | LogicalType.Arrow(:? LargeListType as list) -> Some(LogicalType.Arrow list.ValueDataType)
+        | LogicalType.Arrow(:? FixedSizeListType as list) -> Some(LogicalType.Arrow list.ValueDataType)
+        | _ -> None
+
     /// The Arrow type of the values of a type, a list's and a struct's built of their parts'; None where a part has none (an Enum, an unknown type).
     let rec tryArrow (t: LogicalType) : IArrowType option =
         match t with

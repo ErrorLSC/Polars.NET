@@ -322,12 +322,7 @@ module internal SchemaInference =
                 | ScalarFunction.ListMax ->
                     let element =
                         match args with
-                        | list :: _ ->
-                            match inferScalarType schema list with
-                            | LogicalType.ListOf element -> element
-                            | LogicalType.Arrow(:? Apache.Arrow.Types.ListType as l) -> LogicalType.Arrow l.ValueDataType
-                            | LogicalType.Arrow(:? Apache.Arrow.Types.LargeListType as l) -> LogicalType.Arrow l.ValueDataType
-                            | _ -> LogicalType.Unknown
+                        | list :: _ -> LogicalTypes.tryItem (inferScalarType schema list) |> Option.defaultValue LogicalType.Unknown
                         | [] -> LogicalType.Unknown
                     match element with
                     | LogicalType.Arrow(:? Apache.Arrow.Types.Decimal128Type as d) -> LogicalTypes.decimalOf 38 d.Scale
@@ -400,20 +395,11 @@ module internal SchemaInference =
                     | _ -> LogicalType.Unknown
                 | ScalarFunction.ListElements ->
                     match args with
-                    | [ lists ] ->
-                        match inferScalarType schema lists with
-                        | LogicalType.ListOf element -> element
-                        | LogicalType.Arrow(:? Apache.Arrow.Types.ListType as list) -> LogicalType.Arrow list.ValueDataType
-                        | LogicalType.Arrow(:? Apache.Arrow.Types.LargeListType as list) -> LogicalType.Arrow list.ValueDataType
-                        | LogicalType.Arrow(:? Apache.Arrow.Types.FixedSizeListType as list) -> LogicalType.Arrow list.ValueDataType
-                        | _ -> LogicalType.Unknown
+                    | [ lists ] -> LogicalTypes.tryItem (inferScalarType schema lists) |> Option.defaultValue LogicalType.Unknown
                     | _ -> LogicalType.Unknown
                 | ScalarFunction.ListGet ->
                     match args with
-                    | list :: _ ->
-                        match inferScalarType schema list with
-                        | LogicalType.ListOf element -> element
-                        | _ -> LogicalType.Unknown
+                    | list :: _ -> LogicalTypes.tryItem (inferScalarType schema list) |> Option.defaultValue LogicalType.Unknown
                     | [] -> LogicalType.Unknown
                 // A map's value, keys and values take its declared types.
                 | ScalarFunction.MapGet
@@ -551,13 +537,7 @@ module internal SchemaInference =
         // The exploded columns hold the elements of their lists.
         | LogicalPlan.Explode(input, columns, _, _) ->
             let schema = inferPlanSchema input
-            let elementOf (t: LogicalType) =
-                match t with
-                | LogicalType.ListOf element -> element
-                | LogicalType.Arrow(:? Apache.Arrow.Types.ListType as list) -> LogicalType.Arrow list.ValueDataType
-                | LogicalType.Arrow(:? Apache.Arrow.Types.LargeListType as list) -> LogicalType.Arrow list.ValueDataType
-                | LogicalType.Arrow(:? Apache.Arrow.Types.FixedSizeListType as list) -> LogicalType.Arrow list.ValueDataType
-                | _ -> LogicalType.Unknown
+            let elementOf (t: LogicalType) = LogicalTypes.tryItem t |> Option.defaultValue LogicalType.Unknown
             { schema with
                 Fields = schema.Fields |> List.map (fun f -> if List.contains f.Name columns then { f with DataType = elementOf f.DataType; Nullable = true } else f) }
 

@@ -694,12 +694,8 @@ internal static class PolarsScalarLowerer
     private static string? StringLiteral(ScalarExpr e) => e is ScalarExpr.Literal { value: LiteralValue.String s } ? s.Item : null;
 
     // Whether a type is one of lists whose items are lists or maps, whatever those hold (an Enum has no Arrow type).
-    private static bool HoldsLists(LogicalType type) => type switch
-    {
-        LogicalType.ListOf { element: LogicalType.ListOf or LogicalType.Arrow { arrowType: ListType or LargeListType or MapType } } => true,
-        LogicalType.Arrow { arrowType: ListType { ValueDataType: ListType or LargeListType or MapType } } => true,
-        _ => false,
-    };
+    private static bool HoldsLists(LogicalType type) =>
+        LogicalTypes.tryItem(type) is { Value: var item } && (item is LogicalType.Arrow { arrowType: MapType } || LogicalTypes.tryItem(item) is not null);
 
     private static ExprHandle LowerFunction(ScalarFunction fn, FSharpList<ScalarExpr> args)
     {

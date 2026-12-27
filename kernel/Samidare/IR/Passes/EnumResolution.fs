@@ -334,6 +334,51 @@ module internal EnumResolution =
         if integerDigits false typeOf 8 value + scale <= 38 then ScalarExpr.Cast(value, target, true)
         else ScalarExprOps.checkedRescale target ScalarExprOps.unguarded value
 
+    /// The scale of the decimals of a type: its own, or those of the lists it is of, at whatever depth.
+    let rec private scaleWithin (t: LogicalType) : int option =
+        match LogicalTypes.tryItem t with
+        | Some item -> scaleWithin item
+        | None -> scaleOf t
+
+    /// A list's type, whatever its layout, as a ListOf, those of its items too.
+    let rec private asListOf (t: LogicalType) : LogicalType =
+        match LogicalTypes.tryItem t with
+        | Some item -> LogicalType.ListOf(asListOf item)
+        | None -> t
+
+    /// The type of a value as its parts have it: a list some items are taken from has that list's, one written out its
+    /// items' (what the functions say is unknown, or the scale of System.Decimal, not the columns').
+    let rec private typeWithin (typeOf: ScalarExpr -> LogicalType) (value: ScalarExpr) : LogicalType =
+        match value with
+        | ScalarExpr.Function(taken, list :: _, _) when
+            (match taken with
+             | ScalarFunction.ListFilter | ScalarFunction.ListHead | ScalarFunction.ListTail | ScalarFunction.ListSlice
+             | ScalarFunction.ListReverse | ScalarFunction.ListSort | ScalarFunction.ListUnique -> true
+             | _ -> false)
+            ->
+            typeWithin typeOf list
+        | ScalarExpr.Function(ScalarFunction.ListOf, items, t) ->
+            items
+            |> List.choose (function
+                | ScalarExpr.Literal(LiteralValue.Null _ | LiteralValue.EmptyList _) -> None
+                | item -> Some(typeWithin typeOf item))
+            |> function [] -> t | held -> LogicalType.ListOf(List.reduce SchemaInference.wider held)
+        | _ -> asListOf (typeOf value)
+
+    /// `value`, of type `t`, as `widened` makes it: the items of a list each, those of a list of lists in turn.
+    let rec private widenedWithin (typeOf: ScalarExpr -> LogicalType) (scale: int) (t: LogicalType) (value: ScalarExpr) : ScalarExpr =
+        match LogicalTypes.tryItem t with
+        | Some item ->
+            let ofItem = widenedWithin (fun _ -> item) scale item (ScalarExpr.Column "")
+            ScalarExpr.Function(ScalarFunction.ListEval, [ value; ofItem ], LogicalTypes.ListOfUnknown)
+        | None -> widened typeOf scale value
+
+    /// `t` with its decimals of 38 digits, `scale` of them places.
+    let rec private withScale (scale: int) (t: LogicalType) : LogicalType =
+        match LogicalTypes.tryItem t with
+        | Some item -> LogicalType.ListOf(withScale scale item)
+        | None -> if (scaleOf t).IsSome then LogicalTypes.decimalOf 38 scale else t
+
     /// The scale a dividend of `typeOf dividend` is widened to: 18 places (System.Decimal's columns), as many as its integer
     /// digits leave room for, never fewer than it has, nor than 9 (38 digits less System.Decimal's 29 integer digits: a
     /// value .NET can hold fits them).
@@ -592,17 +637,32 @@ module internal EnumResolution =
                 ScalarExpr.Binary(BinaryOp.Multiply, widened digitsOf (max a product) left', right')
             else
                 ScalarExpr.Binary(BinaryOp.Multiply, left', widened digitsOf (max b product) right')
-        // A list of decimals of several scales: each widened to the largest (an engine casts them to one type silently,
-        // a value too large for it wrapping), checked where its digits may not fit.
+        // A list of decimals of several scales, or of lists of them: each widened to the largest (an engine casts them to
+        // one type silently, a value too large for it wrapping), checked where its digits may not fit. A null and an
+        // empty list have no digits to keep: they take the others' scale.
         | ScalarExpr.Function(ScalarFunction.ListOf, items, t) ->
             let items' = items |> List.map resolve
-            let scales = items' |> List.choose (typeOf >> scaleOf)
-            if scales.IsEmpty || List.distinct scales |> List.length = 1 && scales.Length = items'.Length then
-                ScalarExpr.Function(ScalarFunction.ListOf, items', t)
-            else
+            let holdsNone = function ScalarExpr.Literal(LiteralValue.Null _ | LiteralValue.EmptyList _) -> true | _ -> false
+            let held = items' |> List.map (fun item -> if holdsNone item then None else scaleWithin (typeWithin typeOf item))
+            match List.choose id held with
+            | [] ->
+                // (Beside values of a scale not known here a null says none, not System.Decimal's.)
+                let unsaid =
+                    if List.forall holdsNone items' then items'
+                    else
+                        items' |> List.map (function
+                            | ScalarExpr.Literal(LiteralValue.Null none) when (scaleOf none).IsSome -> ScalarExpr.Literal(LiteralValue.Null LogicalTypes.Null)
+                            | item -> item)
+                ScalarExpr.Function(ScalarFunction.ListOf, unsaid, t)
+            | scales ->
                 let scale = List.max scales
-                let widen item = match scaleOf (typeOf item) with Some s when s = scale -> item | _ -> widened digitsOf scale item
-                ScalarExpr.Function(ScalarFunction.ListOf, items' |> List.map widen, t)
+                let widen item own =
+                    match item, own with
+                    | ScalarExpr.Literal(LiteralValue.Null none), _ -> ScalarExpr.Literal(LiteralValue.Null(withScale scale none))
+                    | ScalarExpr.Literal(LiteralValue.EmptyList none), _ -> ScalarExpr.Literal(LiteralValue.EmptyList(withScale scale none))
+                    | _, Some s when s = scale -> item
+                    | _ -> widenedWithin digitsOf scale (typeWithin typeOf item) item
+                ScalarExpr.Function(ScalarFunction.ListOf, List.map2 widen items' held, t)
         | ScalarExpr.Function(ScalarFunction.DecimalQuotient, [ dividend; divisor ], _) ->
             let dividend' = resolve dividend
             // The null that stands for a zero divisor has the divisor's type: one of more places would widen it (and fail
