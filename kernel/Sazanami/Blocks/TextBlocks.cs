@@ -10,6 +10,16 @@ using Kaminari.Sazanami.Text;
 
 namespace Kaminari.Sazanami.Blocks;
 
+/// <summary>The case strings are put in.</summary>
+internal enum TextCase : byte
+{
+    Upper,
+    Lower,
+
+    /// <summary>That of <see cref="StringComparison.OrdinalIgnoreCase"/>: two strings are equal without case where they are equal in it.</summary>
+    Folded,
+}
+
 /// <summary>Kernels over blocks of strings, held as views.</summary>
 internal static unsafe partial class TextBlocks
 {
@@ -73,7 +83,7 @@ internal static unsafe partial class TextBlocks
 
     private readonly struct SplitPart(ReadOnlyMemory<byte> separator, long number) : IPart
     {
-        public (int From, int Length) Of(ReadOnlySpan<byte> text)
+        public (int From, int Length) Of(ReadOnlySpan<byte> text, int row)
         {
             ReadOnlySpan<byte> between = separator.Span;
             int from = 0;
@@ -90,12 +100,12 @@ internal static unsafe partial class TextBlocks
     /// <summary>A part of a string: where it starts and how many bytes it has.</summary>
     private interface IPart
     {
-        (int From, int Length) Of(ReadOnlySpan<byte> text);
+        (int From, int Length) Of(ReadOnlySpan<byte> text, int row);
     }
 
     private readonly struct CharacterRange(long start, long count) : IPart
     {
-        public (int From, int Length) Of(ReadOnlySpan<byte> text)
+        public (int From, int Length) Of(ReadOnlySpan<byte> text, int row)
         {
             int from = Skip(text, start);
             return (from, Skip(text[from..], count));
@@ -105,7 +115,7 @@ internal static unsafe partial class TextBlocks
     // Characters of one byte each: no byte of a longer character is one of them.
     private readonly struct AsciiStrip(SearchValues<byte> characters, bool atStart, bool atEnd) : IPart
     {
-        public (int From, int Length) Of(ReadOnlySpan<byte> text)
+        public (int From, int Length) Of(ReadOnlySpan<byte> text, int row)
         {
             int from = atStart ? text.IndexOfAnyExcept(characters) : 0;
             if (from < 0) return (0, 0);
@@ -115,7 +125,7 @@ internal static unsafe partial class TextBlocks
 
     private readonly struct Strip(Rune[]? characters, bool atStart, bool atEnd) : IPart
     {
-        public (int From, int Length) Of(ReadOnlySpan<byte> text)
+        public (int From, int Length) Of(ReadOnlySpan<byte> text, int row)
         {
             int from = 0, end = text.Length;
             while (atStart && from < end && Rune.DecodeFromUtf8(text[from..end], out Rune first, out int read) == OperationStatus.Done && Has(first)) from += read;
@@ -140,7 +150,7 @@ internal static unsafe partial class TextBlocks
                 continue;
             }
             ReadOnlySpan<byte> text = flat.Bytes(row);
-            var (from, length) = part.Of(text);
+            var (from, length) = part.Of(text, row);
             int* view = (int*)(target + row), whole = (int*)((UInt128*)flat.Values + row);
             view[0] = length;
             if (length > BytesTests.MaxInline)
@@ -195,28 +205,31 @@ internal static unsafe partial class TextBlocks
         return EachRewritten(texts, new Pad(length, pad, atStart), scratch, room);
     }
 
-    /// <summary>A string made of another.</summary>
+    /// <summary>A string made of another, that of a row.</summary>
     private interface IRewrite
     {
         /// <summary>The most bytes what <paramref name="text"/> becomes has: no more than it takes, where that is far from the text's own (the room for a block is the sum).</summary>
-        int Most(ReadOnlySpan<byte> text);
+        int Most(ReadOnlySpan<byte> text, int row);
 
         /// <summary>Writes what <paramref name="text"/> becomes to the start of <paramref name="to"/>: the bytes written.</summary>
-        int Write(ReadOnlySpan<byte> text, Span<byte> to);
+        int Write(ReadOnlySpan<byte> text, Span<byte> to, int row);
     }
 
     private readonly struct Replace(ReadOnlyMemory<byte> search, ReadOnlyMemory<byte> replacement) : IRewrite
     {
-        public int Most(ReadOnlySpan<byte> text)
+        public int Most(ReadOnlySpan<byte> text, int row) => Most(text, search.Span, replacement.Span);
+
+        public int Write(ReadOnlySpan<byte> text, Span<byte> to, int row) => Write(text, to, search.Span, replacement.Span);
+
+        public static int Most(ReadOnlySpan<byte> text, ReadOnlySpan<byte> wanted, ReadOnlySpan<byte> put)
         {
-            if (replacement.Length <= search.Length) return text.Length;
+            if (put.Length <= wanted.Length) return text.Length;
             // Longer for every occurrence: counted, for a text without one takes no more room than it has.
-            return checked(text.Length + (replacement.Length - search.Length) * text.Count(search.Span));
+            return checked(text.Length + (put.Length - wanted.Length) * text.Count(wanted));
         }
 
-        public int Write(ReadOnlySpan<byte> text, Span<byte> to)
+        public static int Write(ReadOnlySpan<byte> text, Span<byte> to, ReadOnlySpan<byte> wanted, ReadOnlySpan<byte> put)
         {
-            ReadOnlySpan<byte> wanted = search.Span, put = replacement.Span;
             int written = 0;
             while (true)
             {
@@ -237,10 +250,10 @@ internal static unsafe partial class TextBlocks
         /// <summary>The UTF-16 units taken from the stack.</summary>
         private const int OnStack = 256;
 
-        public int Most(ReadOnlySpan<byte> text) => text.Length;
+        public int Most(ReadOnlySpan<byte> text, int row) => text.Length;
 
         [SkipLocalsInit] // the units are written before they are read
-        public int Write(ReadOnlySpan<byte> text, Span<byte> to)
+        public int Write(ReadOnlySpan<byte> text, Span<byte> to, int row)
         {
             if (Ascii.IsValid(text))
             {
@@ -291,12 +304,12 @@ internal static unsafe partial class TextBlocks
 
     private readonly struct Pad(int length, Rune pad, bool atStart) : IRewrite
     {
-        public int Most(ReadOnlySpan<byte> text) => checked(text.Length + Missing(text) * pad.Utf8SequenceLength);
+        public int Most(ReadOnlySpan<byte> text, int row) => checked(text.Length + Missing(text) * pad.Utf8SequenceLength);
 
         // A character has 4 bytes at most: a string of so many bytes is long enough.
         private int Missing(ReadOnlySpan<byte> text) => text.Length >= 4L * length ? 0 : Math.Max(0, length - Utf8Text.CodePoints(text));
 
-        public int Write(ReadOnlySpan<byte> text, Span<byte> to)
+        public int Write(ReadOnlySpan<byte> text, Span<byte> to, int row)
         {
             int missing = Missing(text);
             int written = 0;
@@ -334,7 +347,7 @@ internal static unsafe partial class TextBlocks
     {
         ColumnBlock flat = BlockKernels.Flatten(texts, StorageType.Views, scratch);
         long total = 0;
-        for (int row = 0; row < flat.Length; row++) total += IsValid(flat, row) ? rewrite.Most(flat.Bytes(row)) : 0;
+        for (int row = 0; row < flat.Length; row++) total += IsValid(flat, row) ? rewrite.Most(flat.Bytes(row), row) : 0;
         ColumnBlock result = Written(flat.Length, total, scratch, shared, out int used);
         result.Valid = flat.Valid;
         int room = (int)result.Buffers->Length;
@@ -345,7 +358,7 @@ internal static unsafe partial class TextBlocks
             target[row] = default;
             if (!IsValid(flat, row)) continue;
             Span<byte> to = new(bytes + used, room - used);
-            int written = rewrite.Write(flat.Bytes(row), to);
+            int written = rewrite.Write(flat.Bytes(row), to, row);
             if (written > BytesTests.MaxInline)
             {
                 SetLong((int*)(target + row), bytes, ref used, written);
@@ -616,23 +629,27 @@ internal static unsafe partial class TextBlocks
     /// Each string in upper case, or in <paramref name="lower"/> case, as .NET's invariant culture has it: a character for a character. Bytes that are not UTF-8 stay. With
     /// <paramref name="room"/> long ones lie there, else in the scratch.
     /// </summary>
-    public static ColumnBlock Cased(in ColumnBlock texts, bool lower, BlockScratch scratch, TextRoom? room = null)
+    public static ColumnBlock Cased(in ColumnBlock texts, bool lower, BlockScratch scratch, TextRoom? room = null) => Cased(texts, lower ? TextCase.Lower : TextCase.Upper, scratch, room);
+
+    /// <summary>The same, or each character as .NET's comparison without case takes it (<see cref="TextCase.Folded"/>).</summary>
+    public static ColumnBlock Cased(in ColumnBlock texts, TextCase to, BlockScratch scratch, TextRoom? room = null)
     {
         ColumnBlock given = texts;
         if (texts.Encoding == BlockEncoding.Constant)
         {
             given.Length = 1;
-            return Constant(Flat(given, lower, scratch, null), texts.Length);
+            return Constant(Flat(given, to, scratch, null), texts.Length);
         }
-        if (texts.Encoding != BlockEncoding.Dictionary || texts.Entries->Length > texts.Length) return Flat(given, lower, scratch, room);
+        if (texts.Encoding != BlockEncoding.Dictionary || texts.Entries->Length > texts.Length) return Flat(given, to, scratch, room);
         // Each entry once. The rows are given flat: a dictionary of other entries would want a number of its own for every block.
         given.Entries = scratch.RentPointer<ColumnBlock>(1);
-        *given.Entries = Flat(*texts.Entries, lower, scratch, room);
+        *given.Entries = Flat(*texts.Entries, to, scratch, room);
         return BlockKernels.Flatten(given, StorageType.Views, scratch);
     }
 
-    private static ColumnBlock Flat(in ColumnBlock texts, bool lower, BlockScratch scratch, TextRoom? shared)
+    private static ColumnBlock Flat(in ColumnBlock texts, TextCase wanted, BlockScratch scratch, TextRoom? shared)
     {
+        bool lower = wanted == TextCase.Lower;
         ColumnBlock flat = BlockKernels.Flatten(texts, StorageType.Views, scratch);
         long total = 0;
         for (int row = 0; row < flat.Length; row++) total += IsValid(flat, row) ? ((int*)flat.Values)[(long)row * 4] : 0;
@@ -659,7 +676,7 @@ internal static unsafe partial class TextBlocks
             }
             ReadOnlySpan<byte> text = flat.Bytes(row);
             Span<byte> to = new(bytes + used, room - used);
-            if ((lower ? Ascii.ToLower(text, to, out int written) : Ascii.ToUpper(text, to, out written)) != OperationStatus.Done) written = Characters(text, to, written, lower);
+            if ((lower ? Ascii.ToLower(text, to, out int written) : Ascii.ToUpper(text, to, out written)) != OperationStatus.Done) written = Characters(text, to, written, wanted);
             if (written > BytesTests.MaxInline)
             {
                 SetLong((int*)(target + row), bytes, ref used, written);
@@ -673,13 +690,13 @@ internal static unsafe partial class TextBlocks
     }
 
     // The characters from `at` on, up to which there are as many bytes in both.
-    private static int Characters(ReadOnlySpan<byte> text, Span<byte> to, int at, bool lower)
+    private static int Characters(ReadOnlySpan<byte> text, Span<byte> to, int at, TextCase wanted)
     {
         int written = at;
         while (at < text.Length)
         {
             if (Rune.DecodeFromUtf8(text[at..], out Rune character, out int read) == OperationStatus.Done)
-                written += (lower ? Rune.ToLowerInvariant(character) : Rune.ToUpperInvariant(character)).EncodeToUtf8(to[written..]);
+                written += (wanted == TextCase.Lower ? Rune.ToLowerInvariant(character) : wanted == TextCase.Upper ? Rune.ToUpperInvariant(character) : Folded(character)).EncodeToUtf8(to[written..]);
             else
             {
                 text.Slice(at, read).CopyTo(to[written..]);

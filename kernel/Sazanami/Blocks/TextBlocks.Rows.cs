@@ -1,0 +1,331 @@
+using System.Buffers;
+using System.Text;
+using Kaminari.Sazanami.Filters;
+using Kaminari.Sazanami.Text;
+
+namespace Kaminari.Sazanami.Blocks;
+
+/// <summary>What is asked of a string and another that is looked for in it.</summary>
+internal enum TextSearch : byte
+{
+    /// <summary>Where it starts first, in characters (code points) from 1, 0 where it is not there: an Int64.</summary>
+    Position,
+
+    /// <summary>Where it starts first, in characters from 0, null where it is not there: an Int64.</summary>
+    Find,
+
+    /// <summary>Whether it is there.</summary>
+    Contains,
+
+    /// <summary>Whether the string starts with it.</summary>
+    StartsWith,
+
+    /// <summary>Whether the string ends with it.</summary>
+    EndsWith,
+}
+
+// Kernels whose other operands change from row to row; a row is null where one of them is.
+internal static unsafe partial class TextBlocks
+{
+    /// <summary>Each string of <paramref name="search"/> looked for in that of its row (no pattern; the empty one is everywhere, at the start first).</summary>
+    public static ColumnBlock Searched(in ColumnBlock texts, in ColumnBlock search, TextSearch what, BlockScratch scratch)
+    {
+        ColumnBlock flat = Flattened(texts, search.Length, scratch), wanted = Flattened(search, texts.Length, scratch);
+        ulong* valid = BlockKernels.ValidInBoth(flat, wanted, scratch);
+        int rows = flat.Length;
+        if (what is TextSearch.Position or TextSearch.Find)
+        {
+            long* places = scratch.RentPointer<long>(rows); // every row is written
+            ulong* found = null;
+            if (what == TextSearch.Find)
+            {
+                found = scratch.RentPointer<ulong>(Masks.Words(rows)); // set by OR
+                new Span<ulong>(found, Masks.Words(rows)).Clear();
+            }
+            for (int row = 0; row < rows; row++)
+            {
+                places[row] = 0;
+                if (!IsSet(valid, row)) continue;
+                ReadOnlySpan<byte> text = flat.Bytes(row);
+                int at = text.IndexOf(wanted.Bytes(row));
+                if (at < 0) continue;
+                places[row] = Utf8Text.CodePoints(text[..at]) + (found == null ? 1 : 0);
+                if (found != null) found[row >> 6] |= 1UL << (row & 63);
+            }
+            return ColumnBlock.Flat(StorageType.Int64, places, found == null ? valid : found, rows);
+        }
+        ulong* holds = scratch.RentPointer<ulong>(Masks.Words(rows));
+        new Span<ulong>(holds, Masks.Words(rows)).Clear(); // set by OR
+        for (int row = 0; row < rows; row++)
+        {
+            if (!IsSet(valid, row)) continue;
+            ReadOnlySpan<byte> text = flat.Bytes(row), one = wanted.Bytes(row);
+            bool does = what switch
+            {
+                TextSearch.Contains => text.IndexOf(one) >= 0,
+                TextSearch.StartsWith => text.StartsWith(one),
+                _ => text.EndsWith(one),
+            };
+            if (does) holds[row >> 6] |= 1UL << (row & 63);
+        }
+        return ColumnBlock.Flat(StorageType.Bit, holds, valid, rows);
+    }
+
+    /// <summary>
+    /// Of each string the characters (code points) from <paramref name="starts"/> on (Int64; below 0: from so many before its end), as many as
+    /// <paramref name="counts"/> says (Int64, none where it is below 0; null: all there are): those of the string alone, where the range goes beyond it on
+    /// either side. Views of the same buffers.
+    /// </summary>
+    public static ColumnBlock Substring(in ColumnBlock texts, in ColumnBlock starts, ColumnBlock* counts, BlockScratch scratch)
+    {
+        ColumnBlock flat = Flattened(texts, starts.Length, scratch), from = BlockKernels.Flatten(starts, StorageType.Int64, scratch);
+        flat.Valid = BlockKernels.ValidInBoth(flat, from, scratch);
+        ColumnBlock many = default;
+        if (counts != null)
+        {
+            many = BlockKernels.Flatten(*counts, StorageType.Int64, scratch);
+            flat.Valid = BlockKernels.ValidInBoth(flat, many, scratch);
+        }
+        return Parts(flat, new RowRange((long*)from.Values, counts == null ? null : (long*)many.Values), scratch);
+    }
+
+    private readonly struct RowRange(long* starts, long* counts) : IPart
+    {
+        public (int From, int Length) Of(ReadOnlySpan<byte> text, int row)
+        {
+            long start = starts[row], count = counts == null ? long.MaxValue : Math.Max(0, counts[row]);
+            if (start < 0)
+            {
+                start += Utf8Text.CodePoints(text);
+                // The part of the range before the string is no part of it.
+                if (start < 0)
+                {
+                    if (count != long.MaxValue) count = Math.Max(0, count + start);
+                    start = 0;
+                }
+            }
+            int from = Skip(text, start);
+            return (from, Skip(text[from..], count));
+        }
+    }
+
+    /// <summary>As <see cref="Replaced(in ColumnBlock, ReadOnlyMemory{byte}, ReadOnlyMemory{byte}, BlockScratch, TextRoom)"/> with what is searched for and what comes in its place of each row; nothing searched for: the string as it is.</summary>
+    public static ColumnBlock Replaced(in ColumnBlock texts, in ColumnBlock search, in ColumnBlock replacement, BlockScratch scratch, TextRoom? room = null)
+    {
+        ColumnBlock flat = Flattened(texts, search.Length, scratch), wanted = Flattened(search, texts.Length, scratch), put = Flattened(replacement, texts.Length, scratch);
+        flat.Valid = BlockKernels.ValidInBoth(flat, wanted, scratch);
+        flat.Valid = BlockKernels.ValidInBoth(flat, put, scratch);
+        return Rewritten(flat, new ReplaceByRow(wanted, put), scratch, room);
+    }
+
+    private readonly struct ReplaceByRow(ColumnBlock search, ColumnBlock replacement) : IRewrite
+    {
+        public int Most(ReadOnlySpan<byte> text, int row) => search.Bytes(row) is { IsEmpty: false } wanted ? Replace.Most(text, wanted, replacement.Bytes(row)) : text.Length;
+
+        public int Write(ReadOnlySpan<byte> text, Span<byte> to, int row)
+        {
+            ReadOnlySpan<byte> wanted = search.Bytes(row);
+            if (!wanted.IsEmpty) return Replace.Write(text, to, wanted, replacement.Bytes(row));
+            text.CopyTo(to);
+            return text.Length;
+        }
+    }
+
+    /// <summary>Each string <paramref name="times"/> times (Int64) one behind another: the empty one for 0 and below.</summary>
+    public static ColumnBlock Repeated(in ColumnBlock texts, in ColumnBlock times, BlockScratch scratch, TextRoom? room = null)
+    {
+        ColumnBlock flat = Flattened(texts, times.Length, scratch), many = BlockKernels.Flatten(times, StorageType.Int64, scratch);
+        flat.Valid = BlockKernels.ValidInBoth(flat, many, scratch);
+        return Rewritten(flat, new Repeat((long*)many.Values), scratch, room);
+    }
+
+    private readonly struct Repeat(long* times) : IRewrite
+    {
+        public int Most(ReadOnlySpan<byte> text, int row)
+        {
+            Int128 bytes = (Int128)text.Length * Math.Max(0, times[row]);
+            return bytes <= int.MaxValue ? (int)bytes : throw new NotSupportedException($"A text of {text.Length} bytes repeated {times[row]} times is more than a text holds (2 GB).");
+        }
+
+        public int Write(ReadOnlySpan<byte> text, Span<byte> to, int row)
+        {
+            int bytes = Most(text, row);
+            if (bytes == 0) return 0;
+            text.CopyTo(to);
+            // What is written so far behind itself.
+            for (int written = text.Length; written < bytes; written *= 2) to[..Math.Min(written, bytes - written)].CopyTo(to[written..]);
+            return bytes;
+        }
+    }
+
+    /// <summary>
+    /// Each string with every character (code point) of <paramref name="characters"/> changed to the one that stands for it there, or left out.
+    /// </summary>
+    public static ColumnBlock Translated(in ColumnBlock texts, Translation characters, BlockScratch scratch, TextRoom? room = null) => EachRewritten(texts, new Translate(characters), scratch, room);
+
+    /// <summary>
+    /// What <see cref="Translated"/> changes characters to: each of the first string to the one at the same place of the second, or to none where that has fewer; of
+    /// a character that is there twice the first place counts.
+    /// </summary>
+    public sealed class Translation
+    {
+        private const int Same = -1, Gone = -2;
+
+        private readonly int[] _ascii = new int[128];
+        private readonly Dictionary<int, int> _others = [];
+
+        /// <summary>By how much the bytes of a string grow at most: a character of one byte may become one of four.</summary>
+        public int Growth { get; } = 1;
+
+        public Translation(string from, string to)
+        {
+            _ascii.AsSpan().Fill(Same);
+            Rune[] targets = [.. to.EnumerateRunes()];
+            int next = 0;
+            foreach (Rune character in from.EnumerateRunes())
+            {
+                int place = next++;
+                int target = place < targets.Length ? targets[place].Value : Gone;
+                if (!character.IsAscii) _others.TryAdd(character.Value, target);
+                else if (_ascii[character.Value] == Same) _ascii[character.Value] = target;
+                else continue;
+                if (place < targets.Length) Growth = Math.Max(Growth, (targets[place].Utf8SequenceLength + character.Utf8SequenceLength - 1) / character.Utf8SequenceLength);
+            }
+        }
+
+        public int Write(ReadOnlySpan<byte> text, Span<byte> to)
+        {
+            int written = 0;
+            for (int at = 0; at < text.Length;)
+            {
+                int read = 1, target;
+                if (text[at] < 128) target = _ascii[text[at]];
+                else target = Rune.DecodeFromUtf8(text[at..], out Rune character, out read) == OperationStatus.Done ? _others.GetValueOrDefault(character.Value, Same) : Same;
+                if (target >= 0) written += new Rune(target).EncodeToUtf8(to[written..]);
+                else if (target == Same)
+                {
+                    text.Slice(at, read).CopyTo(to[written..]);
+                    written += read;
+                }
+                at += read;
+            }
+            return written;
+        }
+    }
+
+    private readonly struct Translate(Translation characters) : IRewrite
+    {
+        public int Most(ReadOnlySpan<byte> text, int row) => checked(text.Length * characters.Growth);
+
+        public int Write(ReadOnlySpan<byte> text, Span<byte> to, int row) => characters.Write(text, to);
+    }
+
+    /// <summary>The first character (code point) of each string as its number, an Int32: null for an empty string.</summary>
+    public static ColumnBlock CodePoints(in ColumnBlock texts, BlockScratch scratch)
+    {
+        ColumnBlock flat = BlockKernels.Flatten(texts, StorageType.Views, scratch);
+        int rows = flat.Length;
+        int* codes = scratch.RentPointer<int>(rows); // every row is written
+        ulong* valid = scratch.RentPointer<ulong>(Masks.Words(rows));
+        new Span<ulong>(valid, Masks.Words(rows)).Clear(); // set by OR
+        for (int row = 0; row < rows; row++)
+        {
+            codes[row] = 0;
+            if (!IsValid(flat, row) || flat.Bytes(row) is not { IsEmpty: false } text) continue;
+            Rune.DecodeFromUtf8(text, out Rune first, out _);
+            codes[row] = first.Value;
+            valid[row >> 6] |= 1UL << (row & 63);
+        }
+        return ColumnBlock.Flat(StorageType.Int32, codes, valid, rows);
+    }
+
+    /// <summary>The character of each number (Int64) as a string: null where Unicode has none of it (below 0, a surrogate, above 10FFFF).</summary>
+    public static ColumnBlock OfCodePoints(in ColumnBlock codes, BlockScratch scratch)
+    {
+        ColumnBlock flat = BlockKernels.Flatten(codes, StorageType.Int64, scratch);
+        int rows = flat.Length;
+        UInt128* views = scratch.RentPointer<UInt128>(rows); // every view is written
+        ulong* valid = scratch.RentPointer<ulong>(Masks.Words(rows));
+        new Span<ulong>(valid, Masks.Words(rows)).Clear(); // set by OR
+        for (int row = 0; row < rows; row++)
+        {
+            views[row] = default;
+            long code = ((long*)flat.Values)[row];
+            if (!IsValid(flat, row) || code is < 0 or > 0x10FFFF || !Rune.TryCreate((int)code, out Rune character)) continue;
+            *(int*)(views + row) = character.EncodeToUtf8(new((byte*)(views + row) + 4, BytesTests.MaxInline));
+            valid[row >> 6] |= 1UL << (row & 63);
+        }
+        return ColumnBlock.Flat(StorageType.Views, views, valid, rows);
+    }
+
+    /// <summary>
+    /// What .NET's <see cref="string.CompareOrdinal(string, string)"/> gives for the two strings of each row (<paramref name="ignoresCase"/>:
+    /// <see cref="string.Compare(string, string, StringComparison)"/> with <see cref="StringComparison.OrdinalIgnoreCase"/>), an Int32: the difference of the first UTF-16 units that differ, or,
+    /// where one is the start of the other, of the lengths (not always: see within); a null comes before every string and equals another.
+    /// </summary>
+    public static ColumnBlock Compared(in ColumnBlock first, in ColumnBlock second, bool ignoresCase, BlockScratch scratch)
+    {
+        ColumnBlock x = Flattened(first, second.Length, scratch), y = Flattened(second, first.Length, scratch);
+        int* results = scratch.RentPointer<int>(x.Length); // every row is written
+        for (int row = 0; row < x.Length; row++)
+        {
+            bool isX = IsValid(x, row), isY = IsValid(y, row);
+            results[row] = isX && isY ? Compare(x.Bytes(row), y.Bytes(row), ignoresCase) : isX.CompareTo(isY);
+        }
+        return ColumnBlock.Flat(StorageType.Int32, results, null, x.Length);
+    }
+
+    private static int Compare(ReadOnlySpan<byte> x, ReadOnlySpan<byte> y, bool ignoresCase)
+    {
+        if (!ignoresCase)
+        {
+            int same = x.CommonPrefixLength(y);
+            if (same == x.Length || same == y.Length)
+            {
+                // One is the other's start. (.NET looks at the first two units before all else, and behind a string of fewer it finds a zero.)
+                ReadOnlySpan<byte> rest = same < x.Length ? x[same..] : y[same..];
+                int units = Encoding.UTF8.GetCharCount(x[..same]), by = !rest.IsEmpty && units <= 1 ? First(rest) : 0;
+                if (by == 0) by = Encoding.UTF8.GetCharCount(rest);
+                return same < x.Length ? by : -by;
+            }
+            // From the start of the character on that has the first byte that differs.
+            while (same > 0 && (same < x.Length && (x[same] & 0xC0) == 0x80 || same < y.Length && (y[same] & 0xC0) == 0x80)) same--;
+            x = x[same..];
+            y = y[same..];
+        }
+        while (!x.IsEmpty && !y.IsEmpty)
+        {
+            Rune.DecodeFromUtf8(x, out Rune a, out int readA);
+            Rune.DecodeFromUtf8(y, out Rune b, out int readB);
+            if (ignoresCase) (a, b) = (Folded(a), Folded(b));
+            if (a != b)
+            {
+                // (Without case .NET says of a character of two units and one of one no more than which comes first, and takes two of two units by their numbers.)
+                if (ignoresCase && !(a.IsBmp && b.IsBmp)) return a.IsBmp ? -1 : b.IsBmp ? 1 : a.Value - b.Value;
+                var (high, low) = Units(a);
+                var (otherHigh, otherLow) = Units(b);
+                return high != otherHigh ? high - otherHigh : low - otherLow;
+            }
+            x = x[readA..];
+            y = y[readB..];
+        }
+        return Encoding.UTF8.GetCharCount(x) - Encoding.UTF8.GetCharCount(y);
+
+        static int First(ReadOnlySpan<byte> text)
+        {
+            Rune.DecodeFromUtf8(text, out Rune first, out _);
+            return Units(first).High;
+        }
+
+        static (int High, int Low) Units(Rune character) => character.IsBmp ? (character.Value, 0) : ((character.Value - 0x10000 >> 10) + 0xD800, (character.Value & 0x3FF) + 0xDC00);
+    }
+
+    /// <summary>A character as <see cref="StringComparison.OrdinalIgnoreCase"/> compares it: in upper case, but the long s, which is no S.</summary>
+    private static Rune Folded(Rune character) => character.Value == 0x17F ? character : Rune.ToUpperInvariant(character);
+
+    // The strings of so many rows as views.
+    private static ColumnBlock Flattened(in ColumnBlock texts, int rows, BlockScratch scratch) =>
+        texts.Length == rows ? BlockKernels.Flatten(texts, StorageType.Views, scratch) : throw new ArgumentException($"Blocks of {texts.Length} and {rows} rows.");
+
+    private static bool IsSet(ulong* mask, int row) => mask == null || (mask[row >> 6] >> (row & 63) & 1) != 0;
+}

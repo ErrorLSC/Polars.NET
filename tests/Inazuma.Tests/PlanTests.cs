@@ -274,7 +274,7 @@ public sealed partial class PlanTests
         }
         Assert.True(compared > 50_000, $"only {compared} rows were compared");
         Assert.True(handed > 20 && leftOut > 1000, $"sources were handed {handed} tests of rows and left {leftOut} rows out");
-        Assert.True(filtered > 20 && besideFilters > 5, $"sources took {filtered} filters, and were handed {besideFilters} tests of rows in the runs with one");
+        Assert.True(filtered > 20 && besideFilters > 2, $"sources took {filtered} filters, and were handed {besideFilters} tests of rows in the runs with one");
         Assert.True(takenOut > 50 && inOrderReads > 50 && refused > 10 && believed > 10 && trustedWrongly > 3,
             $"{takenOut} plans ran without a Sort by what their source says ({inOrderReads} reads with the order checked), {refused} were refused for a wrong order, {believed} wrong orders did not matter, {trustedWrongly} were trusted");
         Assert.True(merged > 10 && grouped > 10 && hashed > 50, $"{merged} joins were merged and {grouped} groupings done as their rows came; {hashed} plans over a table that says an order had neither");

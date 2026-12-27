@@ -56,10 +56,10 @@ internal sealed class SubstringStep(int target, int input, long start, long coun
     protected override ColumnBlock Map(in ColumnBlock block, BlockScratch scratch) => TextBlocks.Substring(block, start, count, scratch);
 }
 
-/// <summary>Strings in upper case, or in <paramref name="lower"/> case.</summary>
-internal sealed class CaseStep(int target, int input, bool lower) : RewriteStep(target, input)
+/// <summary>Strings in the case <paramref name="to"/>.</summary>
+internal sealed class CaseStep(int target, int input, TextCase to) : RewriteStep(target, input)
 {
-    protected override ColumnBlock Rewrite(in ColumnBlock block, BlockScratch scratch, TextRoom room) => TextBlocks.Cased(block, lower, scratch, room);
+    protected override ColumnBlock Rewrite(in ColumnBlock block, BlockScratch scratch, TextRoom room) => TextBlocks.Cased(block, to, scratch, room);
 }
 
 /// <summary>Strings without the characters of <paramref name="characters"/> (null: white space) at their start, their end or both.</summary>
@@ -104,6 +104,67 @@ internal abstract class RewriteStep(int target, int input) : Step
 internal sealed class ReplaceStep(int target, int input, byte[] search, byte[] replacement) : RewriteStep(target, input)
 {
     protected override ColumnBlock Rewrite(in ColumnBlock block, BlockScratch scratch, TextRoom room) => TextBlocks.Replaced(block, search, replacement, scratch, room);
+}
+
+/// <summary>The strings of one register looked for in those of another.</summary>
+internal sealed class SearchStep(int target, int texts, int search, TextSearch what) : Step
+{
+    public override IEnumerable<int> Reads => [texts, search];
+
+    public override int Writes => target;
+
+    public override void Run(Worker worker) => worker.Registers[target] = TextBlocks.Searched(worker.Registers[texts], worker.Registers[search], what, worker.Scratch);
+}
+
+/// <summary>Of strings the characters from a place of the row's own on, as many as another register says (-1: to the end).</summary>
+internal sealed unsafe class RangeStep(int target, int texts, int starts, int counts) : Step
+{
+    public override IEnumerable<int> Reads => counts < 0 ? [texts, starts] : [texts, starts, counts];
+
+    public override int Writes => target;
+
+    public override void Run(Worker worker)
+    {
+        ColumnBlock many = counts < 0 ? default : worker.Registers[counts];
+        worker.Registers[target] = TextBlocks.Substring(worker.Registers[texts], worker.Registers[starts], counts < 0 ? null : &many, worker.Scratch);
+    }
+}
+
+/// <summary>Strings made of those of a register and of what others hold on the row, the long ones in a room of the step's own.</summary>
+internal sealed class RowRewriteStep(int target, int[] inputs, RowRewriteStep.Kernel kernel) : Step
+{
+    /// <summary>What makes the strings.</summary>
+    public delegate ColumnBlock Kernel(ReadOnlySpan<ColumnBlock> inputs, BlockScratch scratch, TextRoom room);
+
+    public override IEnumerable<int> Reads => inputs;
+
+    public override int Writes => target;
+
+    public override void Run(Worker worker) => worker.Registers[target] = kernel(worker.Gather(inputs), worker.Scratch, worker.State(this, static () => new TextRoom()));
+}
+
+/// <summary>Strings with some of their characters changed to others, or left out.</summary>
+internal sealed class TranslateStep(int target, int input, string from, string to) : RewriteStep(target, input)
+{
+    private readonly TextBlocks.Translation _characters = new(from, to);
+
+    protected override ColumnBlock Rewrite(in ColumnBlock block, BlockScratch scratch, TextRoom room) => TextBlocks.Translated(block, _characters, scratch, room);
+}
+
+/// <summary>The numbers of the first characters of strings, or the characters of numbers (<paramref name="toText"/>).</summary>
+internal sealed class CodePointStep(int target, int input, bool toText) : MappingStep(target, input)
+{
+    protected override ColumnBlock Map(in ColumnBlock block, BlockScratch scratch) => toText ? TextBlocks.OfCodePoints(block, scratch) : TextBlocks.CodePoints(block, scratch);
+}
+
+/// <summary>The strings of two registers compared as .NET compares them by their units.</summary>
+internal sealed class CompareTextStep(int target, int first, int second, bool ignoresCase) : Step
+{
+    public override IEnumerable<int> Reads => [first, second];
+
+    public override int Writes => target;
+
+    public override void Run(Worker worker) => worker.Registers[target] = TextBlocks.Compared(worker.Registers[first], worker.Registers[second], ignoresCase, worker.Scratch);
 }
 
 /// <summary>Strings with their characters in the opposite order.</summary>
@@ -184,6 +245,21 @@ internal sealed class ShiftStep(int target, int input, int counts, StorageType s
 internal sealed class BitCountStep(int target, int input, StorageType storage, BitCount counted) : MappingStep(target, input)
 {
     protected override ColumnBlock Map(in ColumnBlock block, BlockScratch scratch) => BitBlocks.Counted(block, storage, counted, scratch);
+}
+
+/// <summary>The whole part of floating numbers of <paramref name="from"/> as integers of <paramref name="type"/>, the nearest it has for one beyond its range and 0 for a NaN, as .NET converts them.</summary>
+internal sealed class SaturatingCastStep(int target, int input, IArrowType from, IArrowType type) : MappingStep(target, input)
+{
+    private readonly Kernel _kernel = ValueTypes.Visit<To, Kernel>(type, new(from is FloatType));
+
+    protected override ColumnBlock Map(in ColumnBlock block, BlockScratch scratch) => _kernel(block, scratch);
+
+    private delegate ColumnBlock Kernel(in ColumnBlock block, BlockScratch scratch);
+
+    private readonly struct To(bool isSingle) : INumericVisitor<Kernel>
+    {
+        public Kernel Visit<T>(bool floating) where T : unmanaged, System.Numerics.INumber<T> => isSingle ? MathBlocks.Saturated<float, T> : MathBlocks.Saturated<double, T>;
+    }
 }
 
 /// <summary>Booleans as the numbers 0 and 1 of <paramref name="type"/>.</summary>

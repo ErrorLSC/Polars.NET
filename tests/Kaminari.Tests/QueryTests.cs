@@ -314,15 +314,15 @@ public sealed class QueryTests
         Watched<Order> rows = new(Rows.Orders);
         Query<Order> orders = rows.AsQuery();
 
-        string engine = Refused(() => orders.Select(static x => (int)x.Price).ToList()).Message;
+        string engine = Refused(() => orders.Select(static x => int.Parse(x.Region)).ToList()).Message;
         Assert.Contains("the engine does not run this part of its plan yet", engine);
-        Assert.Contains("CAST(col(\"Price\") AS Int32)", engine);
+        Assert.Contains("str_to_integer(col(\"Region\")", engine);
         Assert.Contains("AsEnumerable()", engine);
 
-        string two = Refused(() => orders.Where(static x => x.At.ToString("yyyy-MM", CultureInfo.InvariantCulture) != "").Select(static x => (int)x.Price).ToList()).Message;
+        string two = Refused(() => orders.Where(static x => x.At.ToString("yyyy-MM", CultureInfo.InvariantCulture) != "").Select(static x => int.Parse(x.Region)).ToList()).Message;
         Assert.Contains("these 2 parts", two);
         Assert.Contains("dt_to_text", two);
-        Assert.Contains("AS Int32", two);
+        Assert.Contains("str_to_integer", two);
 
         string terminal = Refused(() => orders.Count(static x => x.Paid)).Message;
         Assert.Contains("Count asks for one value", terminal);
@@ -382,7 +382,7 @@ public sealed class QueryTests
         Assert.Equal(Rows.Orders.Count(static x => x.Customer is > 10 and < 40), query.ToList().Count);
         Assert.Equal((1, 1), (customers.Enumerations, customers.Disposals));
         // Refused, and nothing read of it.
-        Refused(() => Rows.Orders.AsQuery().Join(old, static x => x.Customer, static y => y.Id, static (x, y) => (int)x.Price).ToList());
+        Refused(() => Rows.Orders.AsQuery().Join(old, static x => x.Customer, static y => y.Id, static (x, y) => int.Parse(x.Region)).ToList());
         Assert.Equal(1, customers.Enumerations);
     }
 }

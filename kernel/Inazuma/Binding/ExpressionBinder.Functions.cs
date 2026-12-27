@@ -79,7 +79,7 @@ internal sealed partial class ExpressionBinder
             case ScalarExpr.Function { func.IsCheckedCast: true, args: [var text, var guard], returnType: LogicalType.Arrow { arrowType: var read } } when IsTrue(guard) && IsText(text) && TextBlocks.Reads(read):
                 return Read(e, text, read, strict: true, node);
             case ScalarExpr.Function { func: { IsToUpper: true } or { IsToLower: true } } f when f.args is [var text] && IsText(text):
-                return Mapped(e, text, TypeOf(text)!, node, (target, input) => new CaseStep(target, input, f.func.IsToLower));
+                return Mapped(e, text, TypeOf(text)!, node, (target, input) => new CaseStep(target, input, f.func.IsToLower ? TextCase.Lower : TextCase.Upper));
             case ScalarExpr.Function { func: { IsStrip: true } or { IsStripStart: true } or { IsStripEnd: true }, args: [var text, ScalarExpr.Literal { value: (LiteralValue.String or LiteralValue.Null) and var set }] } f when IsText(text):
                 return Mapped(e, text, TypeOf(text)!, node, (target, input) => new StripStep(target, input, (set as LiteralValue.String)?.Item, !f.func.IsStripEnd, !f.func.IsStripStart));
             case ScalarExpr.Function { func: { IsLenChars: true } or { IsLenBytes: true } } f when f.args is [var text] && IsText(text) && TypeOf(e) is UInt32Type:
@@ -94,6 +94,49 @@ internal sealed partial class ExpressionBinder
                 return Mapped(e, text, StringViewType.Default, node, (target, input) => new PadStep(target, input, (int)length, pad.EnumerateRunes().First(), f.func.IsPadStart));
             case ScalarExpr.Function { func.IsStrPosition: true, args: [var text, ScalarExpr.Literal { value: LiteralValue.String { Item: var search } }] } when IsText(text) && TypeOf(e) is Int64Type:
                 return Mapped(e, text, Int64Type.Default, node, (target, input) => new PositionStep(target, input, System.Text.Encoding.UTF8.GetBytes(search)));
+            // What changes from row to row, and is looked for as it is.
+            case ScalarExpr.Function { func.IsStrPosition: true, args: [var text, var search] } when TypeOf(e) is Int64Type:
+                return Searched(text, search, TextSearch.Position, Int64Type.Default);
+            case ScalarExpr.Function { func.IsStrFind: true, args: [var text, var search, var plain] } when IsTrue(plain) && TypeOf(e) is Int64Type:
+                return Searched(text, search, TextSearch.Find, Int64Type.Default);
+            case ScalarExpr.Function { func.IsStrContains: true, args: [var text, var search, var plain] } when IsTrue(plain):
+                return Searched(text, search, TextSearch.Contains, BooleanType.Default);
+            case ScalarExpr.Function { func: { IsStartsWith: true } or { IsEndsWith: true }, args: [var text, var search] } f:
+                return Searched(text, search, f.func.IsStartsWith ? TextSearch.StartsWith : TextSearch.EndsWith, BooleanType.Default);
+            case ScalarExpr.Binary { op: { IsStartsWith: true } or { IsEndsWith: true } } b:
+                return Searched(b.left, b.right, b.op.IsStartsWith ? TextSearch.StartsWith : TextSearch.EndsWith, BooleanType.Default);
+            case ScalarExpr.Function { func.IsSlice: true, args: [var text, var start, var count] } when IsText(text) && TypeOf(start) is IntegerType && TypeOf(count) is IntegerType or NullType:
+            {
+                // (Without a count to the end: a null written out is none, one of a row makes the row null.)
+                bool toEnd = count is ScalarExpr.Literal { value: LiteralValue.Null };
+                int texts = Bind(text, node), starts = Bind(Wide(start), node), counts = toEnd ? -1 : Bind(Wide(count), node);
+                if (texts == None || starts == None || counts == None && !toEnd) return None;
+                return Made(e, StringViewType.Default, toEnd ? [texts, starts] : [texts, starts, counts], target => new RangeStep(target, texts, starts, toEnd ? -1 : counts));
+            }
+            case ScalarExpr.Function { func.IsReplaceAll: true, args: [var text, var search, var replacement, var plain] } when IsTrue(plain) && IsText(text) && IsText(search) && IsText(replacement):
+                return ByRow([text, search, replacement], static (inputs, scratch, room) => TextBlocks.Replaced(inputs[0], inputs[1], inputs[2], scratch, room));
+            case ScalarExpr.Function { func.IsStrRepeat: true, args: [var text, var times] } when IsText(text) && TypeOf(times) is Int64Type:
+                return ByRow([text, times], static (inputs, scratch, room) => TextBlocks.Repeated(inputs[0], inputs[1], scratch, room));
+            case ScalarExpr.Function { func.IsStrTranslate: true, args: [var text, ScalarExpr.Literal { value: LiteralValue.String { Item: var from } }, ScalarExpr.Literal { value: LiteralValue.String { Item: var to } }] } when IsText(text):
+                return Mapped(e, text, StringViewType.Default, node, (target, input) => new TranslateStep(target, input, from, to));
+            case ScalarExpr.Function { func.IsCodePoint: true, args: [var text] } when IsText(text):
+                return Mapped(e, text, Int32Type.Default, node, static (target, input) => new CodePointStep(target, input, toText: false));
+            case ScalarExpr.Function { func.IsTextOfCodePoint: true, args: [var code] } when TypeOf(code) is Int64Type:
+                return Mapped(e, code, StringViewType.Default, node, static (target, input) => new CodePointStep(target, input, toText: true));
+            case ScalarExpr.Function { func.IsFoldOrdinal: true, args: [var text] } when IsText(text):
+                return Mapped(e, text, TypeOf(text)!, node, static (target, input) => new CaseStep(target, input, TextCase.Folded));
+            case ScalarExpr.Function { func: { IsCompareOrdinal: true } or { IsCompareOrdinalIgnoreCase: true }, args: [var first, var second] } f when IsText(first) && IsText(second):
+            {
+                int x = Bind(first, node), y = Bind(second, node);
+                if (x == None || y == None) return None;
+                // (Of a null it is a number too.)
+                int target = Add(Int32Type.Default, e, Under([x, y]));
+                Steps.Add(new CompareTextStep(target, x, y, f.func.IsCompareOrdinalIgnoreCase));
+                return target;
+            }
+            // .NET's conversion of a floating number: towards zero, and no farther than the type goes.
+            case ScalarExpr.Cast { isStrict: false, targetType: LogicalType.Arrow { arrowType: IntegerType whole } } c when TypeOf(c.expr) is (FloatType or DoubleType) and var number:
+                return Mapped(e, c.expr, whole, node, (target, input) => new SaturatingCastStep(target, input, number, whole));
             case ScalarExpr.Function { func.IsSplitPart: true, args: [var text, ScalarExpr.Literal { value: LiteralValue.String { Item: { Length: > 0 } separator } }, ScalarExpr.Literal number] } when IsText(text) && Whole(number) is >= 1 and var part:
                 return Mapped(e, text, TypeOf(text)!, node, (target, input) => new SplitPartStep(target, input, System.Text.Encoding.UTF8.GetBytes(separator), part));
             case ScalarExpr.Function { func.IsConcatString: true, args: { IsEmpty: false, Head: ScalarExpr.Literal separator, Tail: var items } } when TextOf(separator) is { } between:
@@ -151,6 +194,22 @@ internal sealed partial class ExpressionBinder
             default:
                 return null;
         }
+
+        // A string looked for in another, of the row or the same for every one.
+        int? Searched(ScalarExpr text, ScalarExpr search, TextSearch what, IArrowType type)
+        {
+            if (!IsText(text) || !IsText(search)) return null;
+            int texts = Bind(text, node), wanted = Bind(search, node);
+            return texts == None || wanted == None ? None : Made(e, type, [texts, wanted], target => new SearchStep(target, texts, wanted, what));
+        }
+
+        int ByRow(ScalarExpr[] operands, RowRewriteStep.Kernel kernel)
+        {
+            int[] inputs = [.. operands.Select(o => Bind(o, node))];
+            return inputs.Contains(None) ? None : Made(e, StringViewType.Default, inputs, target => new RowRewriteStep(target, inputs, kernel));
+        }
+
+        ScalarExpr Wide(ScalarExpr number) => TypeOf(number) is Int64Type ? number : ScalarExpr.NewCast(number, LogicalTypes.Int64, false);
 
         static DatePart? PartOf(ScalarFunction f) => f switch
         {

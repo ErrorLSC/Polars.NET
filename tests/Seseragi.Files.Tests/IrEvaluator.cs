@@ -122,7 +122,8 @@ internal static class IrEvaluator
             }
             case ScalarExpr.Function { func.IsReplaceAll: true, args: [var text, var search, var replacement, ScalarExpr.Literal { value: LiteralValue.Bool { Item: true } }] }:
             {
-                return ((string?)Eval(text, column))?.Replace((string)Eval(search, column)!, (string)Eval(replacement, column)!, StringComparison.Ordinal);
+                if (Eval(text, column) is not string whole || Eval(search, column) is not string wanted || Eval(replacement, column) is not string put) return null;
+                return wanted.Length == 0 ? whole : whole.Replace(wanted, put, StringComparison.Ordinal);
             }
             case ScalarExpr.Function { func.IsReverse: true, args: [var text] }:
             {
@@ -160,8 +161,66 @@ internal static class IrEvaluator
                 long nth = System.Convert.ToInt64(Eval(number, column), System.Globalization.CultureInfo.InvariantCulture);
                 return nth <= parts.Length ? parts[nth - 1] : "";
             }
+            // The characters of the range that the text has; a start below 0 is so many before its end.
             case ScalarExpr.Function { func.IsSlice: true, args: [var text, var start, var count] }:
-                return Eval(text, column) is string t ? string.Concat(t.EnumerateRunes().Skip((int)(long)Eval(start, column)!).Take(Eval(count, column) is long n ? (int)n : int.MaxValue)) : null;
+            {
+                bool toEnd = count is ScalarExpr.Literal { value: LiteralValue.Null };
+                if (Eval(text, column) is not string t || Eval(start, column) is not long first || !toEnd && Eval(count, column) is not long) return null;
+                Rune[] runes = [.. t.EnumerateRunes()];
+                Int128 from = first < 0 ? (Int128)first + runes.Length : first, until = toEnd ? runes.Length : from + Math.Max(0, (long)Eval(count, column)!);
+                return string.Concat(runes.Where((_, i) => i >= from && i < until));
+            }
+            case ScalarExpr.Function { func.IsStrFind: true, args: [var text, var search, _] }:
+            {
+                if (Eval(text, column) is not string whole || Eval(search, column) is not string wanted) return null;
+                int at = whole.IndexOf(wanted, StringComparison.Ordinal);
+                return at < 0 ? null : (long)whole[..at].EnumerateRunes().Count();
+            }
+            case ScalarExpr.Function { func: { IsStartsWith: true } or { IsEndsWith: true }, args: [var text, var search] } f:
+            {
+                if (Eval(text, column) is not string whole || Eval(search, column) is not string wanted) return null;
+                return f.func.IsStartsWith ? whole.StartsWith(wanted, StringComparison.Ordinal) : whole.EndsWith(wanted, StringComparison.Ordinal);
+            }
+            case ScalarExpr.Function { func.IsStrRepeat: true, args: [var text, var times] }:
+                return Eval(text, column) is string repeated && Eval(times, column) is long many ? string.Concat(Enumerable.Repeat(repeated, (int)Math.Max(0, many))) : null;
+            case ScalarExpr.Function { func.IsStrTranslate: true, args: [var text, var from, var to] }:
+            {
+                if (Eval(text, column) is not string whole) return null;
+                Rune[] sources = [.. ((string)Eval(from, column)!).EnumerateRunes()], targets = [.. ((string)Eval(to, column)!).EnumerateRunes()];
+                return string.Concat(whole.EnumerateRunes().Select(r => Array.IndexOf(sources, r) is var at && at < 0 ? r.ToString() : at < targets.Length ? targets[at].ToString() : ""));
+            }
+            case ScalarExpr.Function { func.IsCodePoint: true, args: [var text] }:
+                return Eval(text, column) is string { Length: > 0 } some ? some.EnumerateRunes().First().Value : null;
+            case ScalarExpr.Function { func.IsTextOfCodePoint: true, args: [var code] }:
+                return Eval(code, column) is long point && point is >= 0 and <= 0x10FFFF && Rune.TryCreate((int)point, out Rune character) ? character.ToString() : null;
+            case ScalarExpr.Function { func.IsFoldOrdinal: true, args: [var text] }:
+                return Eval(text, column) is string folded ? string.Concat(folded.EnumerateRunes().Select(static r => r.Value == 0x17F ? r : Rune.ToUpperInvariant(r))) : null;
+            case ScalarExpr.Function { func.IsCompareOrdinal: true, args: [var first, var second] }:
+                return string.CompareOrdinal((string?)Eval(first, column), (string?)Eval(second, column));
+            case ScalarExpr.Function { func.IsCompareOrdinalIgnoreCase: true, args: [var first, var second] }:
+                return string.Compare((string?)Eval(first, column), (string?)Eval(second, column), StringComparison.OrdinalIgnoreCase);
+            case ScalarExpr.Function { func: { IsBitLeftShift: true } or { IsBitRightShift: true }, args: [var bits, var count] } f:
+            {
+                if (Eval(count, column) is not int by) return null;
+                bool left = f.func.IsBitLeftShift;
+                return Eval(bits, column) switch
+                {
+                    int v => left ? v << by : v >> by,
+                    uint v => left ? v << by : v >> by,
+                    long v => left ? v << by : v >> by,
+                    ulong v => left ? v << by : v >> by,
+                    short v => (short)(left ? v << (by & 15) : v >> (by & 15)),
+                    null => null,
+                    var other => throw new NotSupportedException($"shift of {other.GetType().Name}"),
+                };
+            }
+            case ScalarExpr.Function { func: { IsBitwiseCountOnes: true } or { IsBitwiseLeadingZeros: true } or { IsBitwiseTrailingZeros: true }, args: [var bits] } f:
+            {
+                if (Eval(bits, column) is not { } whole) return null;
+                (ulong set, int width) = whole switch { int v => ((ulong)(uint)v, 32), uint v => (v, 32), long v => ((ulong)v, 64), ulong v => (v, 64), short v => ((ushort)v, 16), _ => throw new NotSupportedException($"bits of {whole.GetType().Name}") };
+                string digits = Convert.ToString((long)set, 2).PadLeft(64, '0')[(64 - width)..];
+                return (uint)(f.func.IsBitwiseCountOnes ? digits.Count(static d => d == '1') : f.func.IsBitwiseLeadingZeros ? digits.TakeWhile(static d => d == '0').Count() : digits.Reverse().TakeWhile(static d => d == '0').Count());
+            }
             case ScalarExpr.Function { func.IsToUpper: true, args: [var text] }:
                 return ((string?)Eval(text, column))?.ToUpperInvariant();
             case ScalarExpr.Function { func.IsToLower: true, args: [var text] }:
@@ -297,7 +356,7 @@ internal static class IrEvaluator
         c.exprs.Select(x => Eval(x, column)).FirstOrDefault(x => x is not null);
 
     private static bool IsArithmetic(BinaryOp op) =>
-        op.IsAdd || op.IsSubtract || op.IsMultiply || op.IsDivide || op.IsTruncatedDivide || op.IsFloorDivide || op.IsModulo || op.IsPower;
+        op.IsAdd || op.IsSubtract || op.IsMultiply || op.IsDivide || op.IsTruncatedDivide || op.IsFloorDivide || op.IsModulo || op.IsPower || op.IsBitAnd || op.IsBitOr;
 
     /// <summary>
     /// Integer arithmetic in the operands' type (SEMANTICS.md, Arithmetic): wrapping; truncated division and the
@@ -311,6 +370,8 @@ internal static class IrEvaluator
         if (op.IsAdd) return x + y;
         if (op.IsSubtract) return x - y;
         if (op.IsMultiply) return x * y;
+        if (op.IsBitAnd) return x & y;
+        if (op.IsBitOr) return x | y;
         if (op.IsPower)
         {
             T p = T.One;

@@ -136,7 +136,7 @@ module internal SqlExpressions =
             [ "abs"; "round"; "upper"; "lower"; "substr"; "substring"; "left"; "right"; "concat"; "coalesce"; "nullif"; "length"; "char_length"; "isnan"; "grouping"
               "map"; "element_at"; "map_contains_key"; "map_contains"; "cardinality"; "map_keys"; "map_values"; "map_entries"; "map_from_entries"; "struct_extract"
               "character_length"; "octet_length"; "trim"; "ltrim"; "rtrim"; "replace"; "strpos"; "instr"; "lpad"; "rpad"; "reverse"; "starts_with"; "ends_with"
-              "contains"; "concat_ws"; "split_part"; "ifnull"; "greatest"; "least"; "xor"; "bit_count"
+              "contains"; "concat_ws"; "split_part"; "ifnull"; "greatest"; "least"; "xor"; "bit_count"; "repeat"; "chr"; "ascii"; "unicode"; "ord"; "translate"; "strlen"
               "floor"; "ceil"; "ceiling"; "trunc"; "sign"; "mod"; "sqrt"; "cbrt"; "exp"; "ln"; "log"; "log10"; "log2"; "power"; "pow"; "pi"; "degrees"; "radians"
               "sin"; "cos"; "tan"; "asin"; "acos"; "atan"; "atan2"; "sinh"; "cosh"; "tanh"
               "date_trunc"; "date_part"; "datepart"; "date_diff"; "datediff"; "last_day"
@@ -678,8 +678,8 @@ module internal SqlExpressions =
         value e LogicalTypes.Int64
 
     /// The position of the first `sub` in a text, counted in characters from 1; 0 where it has none.
-    let private positionOf (s: ScalarExpr) (sub: string) : SqlValue =
-        value (ScalarExpr.Function(ScalarFunction.StrPosition, [ s; lit (LiteralValue.String sub) ], LogicalTypes.Int64)) LogicalTypes.Int64
+    let private positionOf (s: ScalarExpr) (sub: ScalarExpr) : SqlValue =
+        value (ScalarExpr.Function(ScalarFunction.StrPosition, [ s; sub ], LogicalTypes.Int64)) LogicalTypes.Int64
 
     /// The type an interval of months stands as until it is added to a date (it is never a value of its own).
     let private monthsType = LogicalTypes.Duration
@@ -2399,14 +2399,38 @@ module internal SqlExpressions =
             if characters = "" then text s else text (fn f [ s; str characters ] LogicalTypes.String)
         | "replace" ->
             arity [ 3 ]
+            match args.[1].Expr with
+            | ScalarExpr.Literal(LiteralValue.String "") -> text (textArg 0)
+            | _ -> text (fn ScalarFunction.ReplaceAll [ textArg 0; textArg 1; textArg 2; lit (LiteralValue.Bool true) ] LogicalTypes.String)
+        | "repeat" ->
+            // So many times: the empty text for 0 and below.
+            arity [ 2 ]
+            text (fn ScalarFunction.StrRepeat [ textArg 0; whole binder call.Arguments.[1].Span "The count of repeat()" args.[1] ] LogicalTypes.String)
+        | "chr" ->
+            // The character with a number of Unicode's: one that has none fails the query.
+            arity [ 1 ]
+            let code = whole binder call.Arguments.[0].Span "The number of chr()" args.[0]
+            let long (v: int64) = lit (LiteralValue.Int64 v)
+            // (The surrogates are no characters.)
+            let isSurrogate = ScalarExpr.Binary(BinaryOp.And, ScalarExpr.Binary(BinaryOp.GtEq, code, long 0xD800L), ScalarExpr.Binary(BinaryOp.LtEq, code, long 0xDFFFL))
+            let error = { Kind = QueryErrorKind.InvalidOperation; Message = "chr() takes the number of a character of Unicode: 0 to 1114111 (0x10FFFF), without 55296 to 57343" }
+            let check = { Min = 0L; Max = Some 0x10FFFFL; TooFew = error; TooMany = error }
+            text (fn (ScalarFunction.AssertCount check) [ ScalarExpr.Conditional(isSurrogate, long -1L, code); fn ScalarFunction.TextOfCodePoint [ code ] LogicalTypes.String; ScalarExprOps.unguarded ] LogicalTypes.String)
+        | "ascii"
+        | "unicode"
+        | "ord" ->
+            // The number of the first character, whatever it is: of the empty text 0 (ascii), or -1.
+            arity [ 1 ]
             let s = textArg 0
-            let search, replacement = stringLiteral 1, stringLiteral 2
-            if search = "" then text s
-            else text (fn ScalarFunction.ReplaceAll [ s; str search; str replacement; lit (LiteralValue.Bool true) ] LogicalTypes.String)
+            let none = lit (LiteralValue.Int32(if name = "ascii" then 0 else -1))
+            value (ScalarExpr.Conditional(ScalarExpr.Binary(BinaryOp.Eq, s, str ""), none, fn ScalarFunction.CodePoint [ s ] LogicalTypes.Int32)) LogicalTypes.Int32
+        | "translate" ->
+            arity [ 3 ]
+            text (fn ScalarFunction.StrTranslate [ textArg 0; str (stringLiteral 1); str (stringLiteral 2) ] LogicalTypes.String)
         | "strpos"
         | "instr" ->
             arity [ 2 ]
-            positionOf (textArg 0) (stringLiteral 1)
+            positionOf (textArg 0) (textArg 1)
         | "lpad"
         | "rpad" ->
             arity [ 2; 3 ]
@@ -2440,7 +2464,8 @@ module internal SqlExpressions =
             if n < 1 then fail binder call.Arguments.[2].Span $"split_part() counts the parts from 1; part {n} is not supported" None
             // A part the text does not have is the empty text.
             text (fn ScalarFunction.SplitPart [ s; str separator; lit (LiteralValue.Int64(int64 n)) ] LogicalTypes.String)
-        | "octet_length" ->
+        | "octet_length"
+        | "strlen" ->
             arity [ 1 ]
             value (ScalarExpr.Cast(fn ScalarFunction.LenBytes [ textArg 0 ] LogicalTypes.UInt32, LogicalTypes.Int64, false)) LogicalTypes.Int64
         | "ifnull" ->
@@ -2633,25 +2658,49 @@ module internal SqlExpressions =
         | "substr"
         | "substring" ->
             arity [ 2; 3 ]
+            // Characters from 1 on; a start below 0 counts from the end, and 0 is the place before the first, which holds none.
             let s = asText binder call.Arguments.[0] args.[0]
-            let start = integerLiteral 1
-            if start < 1 then fail binder call.Arguments.[1].Span $"{name}() counts from 1; a start of {start} is not supported" None
-            let length = if args.Length = 3 then integerLiteral 2 else Int32.MaxValue
-            if length < 0 then fail binder call.Arguments.[2].Span $"The length of {name}() cannot be negative" None
-            let lengthArg = if args.Length = 3 then lit (LiteralValue.Int64(int64 length)) else lit (LiteralValue.Null LogicalTypes.Int64)
-            value (ScalarExpr.Function(ScalarFunction.Slice, [ s.Expr; lit (LiteralValue.Int64(int64 (start - 1))); lengthArg ], LogicalTypes.String)) LogicalTypes.String
+            let long (v: int64) = lit (LiteralValue.Int64 v)
+            let start = whole binder call.Arguments.[1].Span $"The start of {name}()" args.[1]
+            let length = if args.Length = 3 then Some(whole binder call.Arguments.[2].Span $"The length of {name}()" args.[2]) else None
+            let negative = $"The length of {name}() cannot be negative"
+            match length with
+            | Some(ScalarExpr.Literal(LiteralValue.Int64 n)) when n < 0L -> fail binder call.Arguments.[2].Span negative None
+            | _ -> ()
+            let error = { Kind = QueryErrorKind.InvalidOperation; Message = negative }
+            let is (op: BinaryOp) = ScalarExpr.Binary(op, start, long 0L)
+            let offset, length =
+                match start, length with
+                | ScalarExpr.Literal(LiteralValue.Int64 0L), Some n -> long 0L, Some(less n 1L)
+                | ScalarExpr.Literal(LiteralValue.Int64 n), length -> long (if n > 0L then n - 1L else n), length
+                | _, length -> ScalarExpr.Conditional(is BinaryOp.Gt, less start 1L, start), length |> Option.map (fun n -> ScalarExpr.Conditional(is BinaryOp.Eq, less n 1L, n))
+            let part = ScalarExpr.Function(ScalarFunction.Slice, [ s.Expr; offset; length |> Option.defaultValue (lit (LiteralValue.Null LogicalTypes.Int64)) ], LogicalTypes.String)
+            match args with
+            | [ _; _; { Expr = ScalarExpr.Literal _ } ]
+            | [ _; _ ] -> value part LogicalTypes.String
+            | _ ->
+                let check = { Min = 0L; Max = None; TooFew = error; TooMany = error }
+                value (fn (ScalarFunction.AssertCount check) [ whole binder call.Arguments.[2].Span "" args.[2]; part; ScalarExprOps.unguarded ] LogicalTypes.String) LogicalTypes.String
         | "left"
         | "right" ->
             arity [ 2 ]
             let s = asText binder call.Arguments.[0] args.[0]
-            let n = integerLiteral 1
-            if n < 0 then fail binder call.Arguments.[1].Span $"A negative length in {name}() is not supported" None
-            // The first n characters, or the last n (a slice from the end, which a string shorter than n gives whole).
-            let offset, length =
-                if name = "left" || n = 0 then 0L, int64 n
-                else int64 -n, Int64.MaxValue
-            let lengthArg = if length = Int64.MaxValue then lit (LiteralValue.Null LogicalTypes.Int64) else lit (LiteralValue.Int64 length)
-            value (ScalarExpr.Function(ScalarFunction.Slice, [ s.Expr; lit (LiteralValue.Int64 offset); lengthArg ], LogicalTypes.String)) LogicalTypes.String
+            let long (v: int64) = lit (LiteralValue.Int64 v)
+            let toEnd = lit (LiteralValue.Null LogicalTypes.Int64)
+            let slice (offset: ScalarExpr) (length: ScalarExpr) = ScalarExpr.Function(ScalarFunction.Slice, [ s.Expr; offset; length ], LogicalTypes.String)
+            // The first n characters, or the last n (a slice from the end, which a string shorter than n gives whole); n below 0: all but
+            // the last -n, or all but the first -n.
+            let n = whole binder call.Arguments.[1].Span $"The length of {name}()" args.[1]
+            let characters = ScalarExpr.Cast(fn ScalarFunction.LenChars [ s.Expr ] LogicalTypes.UInt32, LogicalTypes.Int64, false)
+            let is (op: BinaryOp) = ScalarExpr.Binary(op, n, long 0L)
+            let part =
+                match name, n with
+                | "left", ScalarExpr.Literal(LiteralValue.Int64 k) when k >= 0L -> slice (long 0L) n
+                | "left", _ -> slice (long 0L) (ScalarExpr.Conditional(is BinaryOp.Lt, ScalarExpr.Binary(BinaryOp.Add, characters, n), n))
+                | _, ScalarExpr.Literal(LiteralValue.Int64 0L) -> slice (long 0L) n
+                | _, ScalarExpr.Literal(LiteralValue.Int64 k) when k <> Int64.MinValue -> slice (long -k) toEnd
+                | _ -> slice (ScalarExpr.Unary(UnaryOp.Negate, n)) (ScalarExpr.Conditional(is BinaryOp.Eq, n, long Int64.MaxValue))
+            value part LogicalTypes.String
         | "isnan" ->
             arity [ 1 ]
             let x = args.[0]

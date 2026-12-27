@@ -32,19 +32,15 @@ list Intersect	ClientEvaluation	a step of it is not one the engine has, or reads
 list Union	ClientEvaluation	a step of it is not one the engine has, or reads what an earlier such step made. The steps that are not the engine's
 prepend	Engine	Project: Scan column 'value' of type Unknown
 reverse	Engine	Reverse: the operator
-select IndexOf	Engine	Project: str_find(col("Region"), "t", true) (over StringView, StringView, Boolean)
 select a user method	Method	Project: UDF:Twice(col("Quantity")) (over Int32)
 select datetime - datetime	Engine	Project: (col("At") - datetime("2024-06-01T12:00:00.0000000")) (over Timestamp(us), Timestamp(us))
 select datetime ToString format	Engine	Project: dt_to_text(col("At")) (over Timestamp(us))
-select double to int	Engine	Project: CAST(col("Price") AS Int32) (over Double)
 select int.Parse	Engine	Project: str_to_integer(CAST(col("Id") AS StringView), 10) (over Int32)
 skip last	Engine	SkipLast: the operator
 take last	Engine	Limit: counted from the end
-where Equals ignore case	Engine	Filter: fold_ordinal(col("Region")) (over StringView); Filter: fold_ordinal("NORTH") (over StringView)
 where Regex.IsMatch class	Engine	Filter: str_contains(col("Region"), "^[ns]o", false) (over StringView, StringView, Boolean)
 where Regex.IsMatch pieces	Engine	Filter: str_contains(col("Region"), "^no.*th$", false) (over StringView, StringView, Boolean)
 where a user method	Method	Filter: UDF:Twice(col("Quantity")) (over Int32)
 where over objects	Elements	elements as Object
 where string.Compare	Method	Filter: UDF:Compare(col("Region")) (over StringView)
-where string.CompareOrdinal	Engine	Filter: compare_ordinal(col("Region"), "m") (over StringView, StringView)
 zip	Engine	HorizontalConcat: the operator

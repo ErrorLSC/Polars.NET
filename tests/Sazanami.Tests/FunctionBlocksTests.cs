@@ -30,6 +30,52 @@ public sealed unsafe class FunctionBlocksTests
         return (yoe + era * 400 + (month <= 2 ? 1 : 0), month, (int)(doy - (153 * mp + 2) / 5 + 1));
     }
 
+    /// <summary>Strings compared, and folded to be compared, as .NET itself does it: every pair of short ones of characters on both sides of each border there is.</summary>
+    [Fact]
+    public void StringsCompare_AsDotNetComparesThem()
+    {
+        string[] characters = ["a", "A", "z", "[", "ſ", "s", "S", "é", "É", "ß", "ı", "I", "\uD7FF", "\uE000", "\uFFFF", "😀", "😁", "𐐀", "𐐨", "日"];
+        string?[] texts = [null, "", .. characters, .. characters.SelectMany(x => characters.Select(y => x + y)), "twelve bytes and more", "twelve bytes and More", "twelve bytes and morf", "twelve bytes", "twelve bytes ", "aéſ", "aéſb", "aéſ日"];
+        string?[] left = [.. texts.SelectMany(x => texts.Select(_ => x))], right = [.. texts.SelectMany(_ => texts)];
+        using BlockScratch scratch = new();
+        using StringViewArray first = Texts(left), second = Texts(right);
+        using ArrowBlocks x = new(), y = new();
+        x.Open([first]);
+        y.Open([second]);
+        ColumnBlock a = x.Block(0, 0, left.Length, scratch), b = y.Block(0, 0, left.Length, scratch);
+        int* ordinal = (int*)TextBlocks.Compared(a, b, false, scratch).Values, caseless = (int*)TextBlocks.Compared(a, b, true, scratch).Values;
+        string?[] foldedLeft = Read(TextBlocks.Cased(a, TextCase.Folded, scratch)), foldedRight = Read(TextBlocks.Cased(b, TextCase.Folded, scratch));
+        for (int i = 0; i < left.Length; i++)
+        {
+            if (ordinal[i] != string.CompareOrdinal(left[i], right[i]) || caseless[i] != string.Compare(left[i], right[i], StringComparison.OrdinalIgnoreCase)
+                || (foldedLeft[i] == foldedRight[i]) != string.Equals(left[i], right[i], StringComparison.OrdinalIgnoreCase))
+                Assert.Fail($"'{left[i]}' and '{right[i]}': {ordinal[i]}, not {string.CompareOrdinal(left[i], right[i])}; without case {caseless[i]}, not {string.Compare(left[i], right[i], StringComparison.OrdinalIgnoreCase)}; folded '{foldedLeft[i]}' and '{foldedRight[i]}'");
+        }
+    }
+
+    /// <summary>Floating numbers become integers as .NET converts them: towards zero, no farther than the type goes, a NaN 0.</summary>
+    [Fact]
+    public void FloatingNumbers_BecomeTheNearestIntegers()
+    {
+        double[] values = [0, -0.0, 0.9, -0.9, 2.5, -2.5, 127.9, 128, -128.9, -129, 255.5, 256, 32767.5, 65536, int.MaxValue, 2147483648.5, -2147483649.0, uint.MaxValue, 1e18, long.MaxValue, 1.8e19, 1e20, -1e20, double.NaN, double.PositiveInfinity, double.NegativeInfinity, 1e-300];
+        using BlockScratch scratch = new();
+        fixed (double* first = values)
+        {
+            ColumnBlock block = ColumnBlock.Flat(StorageType.Float64, first, null, values.Length);
+            Check<sbyte>(block);
+            Check<byte>(block);
+            Check<short>(block);
+            Check<ushort>(block);
+            Check<int>(block);
+            Check<uint>(block);
+            Check<long>(block);
+            Check<ulong>(block);
+        }
+
+        void Check<T>(ColumnBlock block) where T : unmanaged, System.Numerics.INumber<T> =>
+            Assert.Equal(values.Select(T.CreateSaturating), MathBlocks.Saturated<double, T>(block, scratch).As<T>().ToArray());
+    }
+
     /// <summary>Every part of a day, and the day months from it, from before the year 0 to past 9999 and at both ends of what 32 bits do, where another arithmetic takes over.</summary>
     [Fact]
     public void EveryPartOfADay_IsTheCalendars()

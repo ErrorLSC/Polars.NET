@@ -454,6 +454,15 @@ type ScalarFunction =
     /// The n-th (the third argument, counted from 1) of the parts of the first argument that the second (a separator,
     /// not empty) lies between: the empty text where it has fewer parts; null where the text is null.
     | SplitPart
+    /// `[text; count]`: the text so many times (an Int64) one behind another, the empty one for 0 and below; null where either is.
+    | StrRepeat
+    /// `[text; from; to]`, `from` and `to` texts that are the same for every row: each character that is one of `from` as the one at the same place of
+    /// `to`, or left out where that has fewer (SQL's translate). Null for null.
+    | StrTranslate
+    /// `[text]`: the first character (code point) of a text as its number, an Int32; null for the empty text and for null.
+    | CodePoint
+    /// `[code]` over Int64: the character with that number as a text; null where Unicode has none (below 0, a surrogate, above 10FFFF) and for null.
+    | TextOfCodePoint
     | StrSplit
     | StrSplitN
     | StrExtract
@@ -844,6 +853,10 @@ type ScalarFunction =
         | ScalarFunction.StrFind -> "str_find"
         | ScalarFunction.StrPosition -> "str_position"
         | ScalarFunction.SplitPart -> "split_part"
+        | ScalarFunction.StrRepeat -> "str_repeat"
+        | ScalarFunction.StrTranslate -> "str_translate"
+        | ScalarFunction.CodePoint -> "code_point"
+        | ScalarFunction.TextOfCodePoint -> "text_of_code_point"
         | ScalarFunction.StrSplit -> "str_split"
         | ScalarFunction.StrSplitN -> "str_split_n"
         | ScalarFunction.StrExtract -> "str_extract"
@@ -1058,6 +1071,10 @@ type ScalarFunction =
         | "str_find" -> ScalarFunction.StrFind
         | "str_position" -> ScalarFunction.StrPosition
         | "split_part" -> ScalarFunction.SplitPart
+        | "str_repeat" -> ScalarFunction.StrRepeat
+        | "str_translate" -> ScalarFunction.StrTranslate
+        | "code_point" -> ScalarFunction.CodePoint
+        | "text_of_code_point" -> ScalarFunction.TextOfCodePoint
         | "str_split" -> ScalarFunction.StrSplit
         | "str_split_n" -> ScalarFunction.StrSplitN
         | "str_extract" -> ScalarFunction.StrExtract

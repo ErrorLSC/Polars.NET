@@ -53,6 +53,23 @@ internal sealed class RandomExpressions(Random random)
             return ScalarExpr.NewFunction(part, ListModule.OfArray([Sub(random.Next(2) == 0 ? LogicalTypes.Date : LogicalTypes.Datetime)]), type);
         }
         if (random.Next(10) == 0 && type.Equals(LogicalTypes.Int32)) return ScalarExpr.NewCast(Sub(LogicalTypes.Date), type, random.Next(2) == 0);
+        if (random.Next(8) == 0 && type.Equals(LogicalTypes.Int32))
+        {
+            return random.Next(3) == 0
+                ? ScalarExpr.NewFunction(ScalarFunction.CodePoint, ListModule.OfArray([Sub(LogicalTypes.String)]), type)
+                : ScalarExpr.NewFunction(random.Next(2) == 0 ? ScalarFunction.CompareOrdinal : ScalarFunction.CompareOrdinalIgnoreCase, ListModule.OfArray([Sub(LogicalTypes.String), Sub(LogicalTypes.String)]), type);
+        }
+        if (random.Next(10) == 0 && type.Equals(LogicalTypes.Int64))
+            return ScalarExpr.NewFunction(ScalarFunction.StrFind, ListModule.OfArray([Sub(LogicalTypes.String), Sub(LogicalTypes.String), Lit(LiteralValue.NewBool(true))]), type);
+        // The bits of integers: counted, moved, put together.
+        if (random.Next(10) == 0 && type.Equals(LogicalTypes.UInt32))
+            return ScalarExpr.NewFunction(Any<ScalarFunction>([ScalarFunction.BitwiseCountOnes, ScalarFunction.BitwiseLeadingZeros, ScalarFunction.BitwiseTrailingZeros]), ListModule.OfArray([Sub(Any(Integers))]), type);
+        if (random.Next(8) == 0 && Integers.Contains(type))
+        {
+            return random.Next(2) == 0
+                ? ScalarExpr.NewBinary(random.Next(2) == 0 ? BinaryOp.BitAnd : BinaryOp.BitOr, Sub(type), Sub(type))
+                : ScalarExpr.NewFunction(random.Next(2) == 0 ? ScalarFunction.BitLeftShift : ScalarFunction.BitRightShift, ListModule.OfArray([Sub(type), random.Next(2) == 0 ? Lit(LiteralValue.NewInt32(random.Next(70))) : Sub(LogicalTypes.Int32)]), type);
+        }
         if (random.Next(3) == 0 && type.Equals(LogicalTypes.Date))
         {
             return random.Next(3) switch
@@ -90,7 +107,7 @@ internal sealed class RandomExpressions(Random random)
         {
             6 => ScalarExpr.NewUnary(UnaryOp.Abs, Sub(type)),
             0 when !type.Equals(LogicalTypes.UInt32) => ScalarExpr.NewUnary(UnaryOp.Negate, Sub(type)),
-            1 => ScalarExpr.NewCast(Sub(floating && random.Next(2) == 0 ? Any(Floats) : Any(Integers)), type, false),
+            1 => ScalarExpr.NewCast(Sub(random.Next(2) == 0 ? Any(Floats) : Any(Integers)), type, false),
             2 => ScalarExpr.NewBinary(BinaryOp.Modulo, Sub(type), Sub(type)),
             3 => ScalarExpr.NewBinary(floating ? BinaryOp.Divide : random.Next(2) == 0 ? BinaryOp.TruncatedDivide : BinaryOp.FloorDivide, Sub(type), Sub(type)),
             _ => ScalarExpr.NewBinary(Any<BinaryOp>([BinaryOp.Add, BinaryOp.Subtract, BinaryOp.Multiply]), Sub(type), Sub(type)),
@@ -101,8 +118,16 @@ internal sealed class RandomExpressions(Random random)
     {
         ScalarExpr Sub() => Of(LogicalTypes.String, columns, depth - 1);
         ScalarExpr String(string value) => Lit(LiteralValue.NewString(value));
-        return random.Next(12) switch
+        ScalarExpr Few() => ScalarExpr.NewBinary(BinaryOp.Modulo, Of(LogicalTypes.Int64, columns, depth - 1), Lit(LiteralValue.NewInt64(random.Next(2, 9))));
+        return random.Next(18) switch
         {
+            // What is looked for, taken, put in place or repeated is the row's own.
+            12 => ScalarExpr.NewFunction(ScalarFunction.ReplaceAll, ListModule.OfArray([Sub(), Sub(), Sub(), Lit(LiteralValue.NewBool(true))]), LogicalTypes.String),
+            13 => ScalarExpr.NewFunction(ScalarFunction.Slice, ListModule.OfArray([Sub(), Few(), random.Next(3) == 0 ? Lit(LiteralValue.NewNull(LogicalTypes.Int64)) : Few()]), LogicalTypes.String),
+            14 => ScalarExpr.NewFunction(ScalarFunction.StrRepeat, ListModule.OfArray([Sub(), Few()]), LogicalTypes.String),
+            15 => ScalarExpr.NewFunction(ScalarFunction.StrTranslate, ListModule.OfArray([Sub(), String(Any<string>(["ae", "日a", "t e", ""])), String(Any<string>(["x", "é日", "", "abc"]))]), LogicalTypes.String),
+            16 => ScalarExpr.NewFunction(ScalarFunction.FoldOrdinal, ListModule.OfArray([Sub()]), LogicalTypes.String),
+            17 => ScalarExpr.NewFunction(ScalarFunction.TextOfCodePoint, ListModule.OfArray([ScalarExpr.NewBinary(BinaryOp.Add, ScalarExpr.NewBinary(BinaryOp.Modulo, Of(LogicalTypes.Int64, columns, depth - 1), Lit(LiteralValue.NewInt64(60_000))), Lit(LiteralValue.NewInt64(100)))]), LogicalTypes.String),
             // Numbers, truths, dates and times as text.
             11 => ScalarExpr.NewCast(Of(Any<LogicalType>([.. Integers, LogicalTypes.Boolean, LogicalTypes.Date, LogicalTypes.Datetime]), columns, depth - 1), LogicalTypes.String, random.Next(2) == 0),
             5 => ScalarExpr.NewFunction(Any<ScalarFunction>([ScalarFunction.Strip, ScalarFunction.StripStart, ScalarFunction.StripEnd]),

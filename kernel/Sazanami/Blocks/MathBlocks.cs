@@ -81,6 +81,15 @@ internal static unsafe class MathBlocks
         }
     }
 
+    /// <summary>The whole part of each floating number as an integer: the nearest the type has for one beyond its range, 0 for a NaN (.NET's conversion); null where the number is.</summary>
+    public static ColumnBlock Saturated<TFrom, T>(in ColumnBlock block, BlockScratch scratch) where TFrom : unmanaged, IBinaryFloatingPointIeee754<TFrom> where T : unmanaged, INumber<T>
+    {
+        ColumnBlock flat = BlockKernels.Flatten(block, StorageTypes.Of<TFrom>(), scratch);
+        T* target = scratch.RentPointer<T>(flat.Length); // every value is written
+        TensorPrimitives.ConvertSaturating(flat.As<TFrom>(), new Span<T>(target, flat.Length));
+        return ColumnBlock.Flat(StorageTypes.Of<T>(), target, flat.Valid, flat.Length);
+    }
+
     /// <summary>
     /// An Int64 for each floating number whose order is .NET's order of the numbers (<see cref="Comparer{T}.Default"/>): NaN (any
     /// sign, any payload) before every number, -0.0 the same as 0.0, the numbers by value; null where the number is. A number is

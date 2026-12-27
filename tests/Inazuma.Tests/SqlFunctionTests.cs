@@ -59,6 +59,7 @@ public sealed class SqlFunctionTests : IClassFixture<SqlFunctionTests.SqlData>
     [MemberData(nameof(SqlCases.Syntax), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.Kernels), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.Bits), MemberType = typeof(SqlCases))]
+    [MemberData(nameof(SqlCases.TextsByRow), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.Maps), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.MapKeys), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.Arrays), MemberType = typeof(SqlCases))]
@@ -91,6 +92,17 @@ public sealed class SqlFunctionTests : IClassFixture<SqlFunctionTests.SqlData>
     {
         OverflowException error = Assert.ThrowsAny<OverflowException>(() => Rows(sql));
         Assert.Contains(message, error.Message);
+    }
+
+    /// <summary>What no text comes of fails on the rows that reach it: a number that is no character's, a length below 0 (which DuckDB counts backwards), more than a text holds.</summary>
+    [Fact]
+    public void ATextThatCannotBe_Fails()
+    {
+        foreach (string code in (string[])["-1", "i + 1114105", "i * 0 + 55296", "57343"])
+            Assert.Contains("chr() takes the number of a character of Unicode", Assert.Throws<InvalidOperationException>(() => Rows($"SELECT chr({code}) FROM num")).Message);
+        Assert.Contains("The length of substr() cannot be negative", Assert.Throws<InvalidOperationException>(() => Rows("SELECT substr(s, 1, length(s) - 5) FROM txt")).Message);
+        Assert.Equal(9, Rows("SELECT CASE WHEN length(s) >= 5 THEN substr(s, 1, length(s) - 5) END, chr(coalesce(length(s), 65)) FROM txt").Count);
+        Assert.Contains("more than a text holds", Assert.Throws<NotSupportedException>(() => Rows("SELECT repeat(s, 1000000000000) FROM txt")).Message);
     }
 
     /// <summary>

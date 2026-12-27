@@ -638,6 +638,22 @@ public static class SqlCases
         "SELECT a.id AS l, b.id AS r FROM maps a JOIN maps b ON a.m = b.m WHERE a.id < b.id ORDER BY l, r",
     ];
 
+    /// <summary>Functions of texts whose other arguments are the row's own (Inazuma's alone): what is looked for, how many characters are taken and from where, repeated; characters and their numbers.</summary>
+    public static TheoryData<string> TextsByRow =>
+    [
+        "SELECT s, left(s, 2) AS a, right(s, 2) AS b, left(s, -2) AS c, right(s, -2) AS d, left(s, 0) AS e, right(s, 0) AS f, right(s, 99) AS g FROM txt ORDER BY s",
+        "SELECT id, x, left(x, i) AS a, right(x, i) AS b, left(x, -i) AS c, right(x, -i) AS d, left(x, id - 3) AS e, right(x, id - 3) AS f FROM (SELECT id, i, unnest(s) AS x FROM arrays) q ORDER BY id, x",
+        "SELECT id, x, substr(x, i) AS a, substr(x, id - 3) AS b, substr(x, id - 3, i) AS c, substr(x, -3) AS d, substr(x, 0) AS e, substr(x, 0, 2) AS f, substr(x, -10, 12) AS g, substring(x FROM id FOR 2) AS h FROM (SELECT id, i, unnest(s) AS x FROM arrays) q ORDER BY id, x",
+        "SELECT a.s, b.s AS z, contains(a.s, b.s) AS c, strpos(a.s, b.s) AS d, instr(a.s, substr(b.s, 2, 1)) AS e, starts_with(a.s, left(b.s, 1)) AS f, ends_with(a.s, right(b.s, 1)) AS g, replace(a.s, substr(b.s, 2, 1), '<' || b.s || '>') AS h, position(b.s IN a.s || b.s) AS i FROM txt a, txt b ORDER BY 1, 2",
+        "SELECT s, strpos(s, NULL) AS a, contains(s, NULL) AS b, replace(s, 'a', NULL) AS c, replace(s, NULL, 'a') AS d, replace(s, 'a', s) AS e, replace(s, '', 'x') AS f FROM txt ORDER BY s",
+        "SELECT s FROM txt WHERE contains(s, left(s, 1) || 'x') OR starts_with(s, right(s, 1)) ORDER BY 1",
+        "SELECT s, repeat(s, 3) AS a, repeat(s, 0) AS b, repeat(s, -1) AS c, repeat(s, length(s)) AS d, repeat('ab', length(s)) AS e, repeat(s, NULL) AS f FROM txt ORDER BY s",
+        "SELECT i, chr(i + 65) AS a, chr(abs(i) * 1000 + 100) AS b, chr(128512) AS c, chr(0) AS d FROM num ORDER BY i",
+        "SELECT s, ascii(s) AS a, unicode(s) AS b, ord(s) AS c, strlen(s) AS d FROM txt ORDER BY s",
+        "SELECT s, translate(s, 'abx', 'xy') AS a, translate(s, ' .', '_日') AS b, translate(s, '本ö', 'o') AS c, translate(s, 'aab', 'xyz') AS d, translate(s, '', 'x') AS e, translate(s, 'a', 'xyz') AS f FROM txt ORDER BY s",
+        "SELECT id, list_transform(s, x -> left(x, id) || right(x, 1)) AS a FROM arrays ORDER BY id",
+    ];
+
     /// <summary>The bits of integers (Inazuma's alone): put together, turned round, moved, counted, over the rows of a group and of a window; what binds before what.</summary>
     public static TheoryData<string> Bits =>
     [

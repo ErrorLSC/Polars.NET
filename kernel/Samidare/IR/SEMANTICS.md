@@ -226,6 +226,10 @@ are given. `StrPosition` (SQL's `strpos` / `POSITION`) counts code points from 1
 `SplitPart` gives the empty text for a part a text does not have. A text reversed (`Reverse`) keeps what a reader
 sees as one character together (a letter with its accents, an emoji made of several code points): it turns grapheme
 clusters around, not code points.
+`Slice` takes the characters of a range that the text has: a start below 0 counts from its end, and what of the range lies before the text
+is no part of it. What is looked for, replaced or repeated, and where a slice starts and ends, may be the row's own; a null among them makes
+the row null. The empty text is found in every text, at its start, and replacing it changes nothing. `CodePoint` and `TextOfCodePoint` are a
+character and its number in Unicode; SQL's `chr` fails for a number that is no character's, and SQL's `substr` for a length below 0.
 
 **Membership of objects.** LINQ's `Contains` compares elements with their type's `Equals`. A class that keeps
 `object.Equals` (a plain class, an array) compares references, which the new objects of a query never match: the
