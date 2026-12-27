@@ -178,10 +178,12 @@ if (args[1] is "snappy")
     }
     return;
 }
-if (args[1] is "tpch")
+if (args[1] is "tpch" or "sql")
 {
     // Every query's text of a folder over a folder of Parquet tables held in memory. TPCH_OUT: the rows of each into a file, to be compared.
-    string tables = Environment.GetEnvironmentVariable("TPCH_DATA"), texts = Path.Combine(data, "..", "tpch-sql"), outTo = Environment.GetEnvironmentVariable("TPCH_OUT");
+    // sql: the queries of the file QUERIES, one a line, over the tables of the folder TABLES.
+    bool own = args[1] is "sql";
+    string tables = Environment.GetEnvironmentVariable(own ? "TABLES" : "TPCH_DATA"), texts = Path.Combine(data, "..", "tpch-sql"), outTo = Environment.GetEnvironmentVariable("TPCH_OUT");
     SqlCatalog catalog = new();
     foreach (string f in Directory.GetFiles(tables, "*.parquet").Order())
     {
@@ -193,14 +195,15 @@ if (args[1] is "tpch")
         catalog.Register(Path.GetFileNameWithoutExtension(f), new MemoryBatchSource(Path.GetFileNameWithoutExtension(f), batches[0].Schema, batches));
     }
     double sum = 0, logs = 0; int ran = 0;
-    foreach (string f in Directory.GetFiles(texts, "q*.sql").Order(StringComparer.Ordinal))
+    IEnumerable<(string Name, string Text)> queries = own ? File.ReadLines(Environment.GetEnvironmentVariable("QUERIES")).Where(static l => l.Trim().Length > 0).Select(static l => (l, l))
+        : Directory.GetFiles(texts, "q*.sql").Order(StringComparer.Ordinal).Select(static f => (Path.GetFileNameWithoutExtension(f), File.ReadAllText(f)));
+    foreach (var (q, text) in queries)
     {
-        string q = Path.GetFileNameWithoutExtension(f);
-        if (args.Length > 2 && q != args[2]) continue;
+        if (args.Length > 2 && args[2] != "plan" && (own ? !q.Contains(args[2]) : q != args[2])) continue;
         try
         {
             long c = Stopwatch.GetTimestamp();
-            var (plan, sources, inOrder) = SqlFrontend.Plan(catalog, Backend.Instance, File.ReadAllText(f));
+            var (plan, sources, inOrder) = SqlFrontend.Plan(catalog, Backend.Instance, text);
             double planned = Stopwatch.GetElapsedTime(c).TotalMilliseconds;
             if (args.Contains("plan")) Console.WriteLine(IrOps.Format(plan));
             List<string> line = [];

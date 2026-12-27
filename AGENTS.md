@@ -88,6 +88,18 @@ binaries are fat-LTO builds from CI. A performance measurement builds with `-p:R
 shipped) and checks the library it loads (`md5sum bin/Release/*/libnative_shim.so native_shim/target/release/libnative_shim.so`):
 the copy in `bin` is only replaced when the source is newer, so after switching profiles it may still be the other one.
 
+**Time the managed engine on Native AOT, not on the JIT.** The JIT's tiers make the first case of a run look several times
+slower than it is, and no number of repetitions tells you when that is over; an AOT build runs the same machine code from
+the first call on.
+
+- `ISA=x86-64-v3 scripts/measure/run.sh aot` builds it, `AOT=1 ISA=x86-64-v3 scripts/measure/run.sh time ...` times it (v3:
+  the default instruction set of AOT lacks AVX2, which the JIT uses). SQL of your own over Parquet files of your own:
+  `QUERIES=<file, a query a line> TABLES=<folder> ... run.sh time sql`. Never a timing loop in a test project.
+- Before and after a change: both as AOT builds (a `git worktree` of the old commit, with an `INAZUMA_BENCH` of its own),
+  run in turn, twice.
+- The JIT is checked once, at the end, before a decision to keep or drop a change: it has dynamic PGO and AOT has not, so
+  a gain may be of one of them alone. A number from the JIT is reported as one.
+
 Pick the limits for the job (a big diff may need more memory, a full suite more time), but never run without them.
 
 Timing harnesses that run Polars (native) and managed code in one process: Polars' rayon workers keep spinning for a
