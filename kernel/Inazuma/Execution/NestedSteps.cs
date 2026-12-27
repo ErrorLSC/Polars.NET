@@ -293,6 +293,9 @@ internal abstract class NestedStep2(int target, int first, int second) : Step
 /// <summary>The item of each list at an index from 0, null outside the list.</summary>
 internal sealed class ListItemStep(int target, int lists, int index) : NestedStep2(target, lists, index)
 {
+    /// <summary>The register of the lists.</summary>
+    public int Lists => Reads.First();
+
     public override bool ReadsItems => false;
 
     protected override ColumnBlock Make(in ColumnBlock first, in ColumnBlock second, ReadOnlySpan<ulong> wanted, BlockScratch scratch) => NestedBlocks.Item(first, second, wanted, scratch);

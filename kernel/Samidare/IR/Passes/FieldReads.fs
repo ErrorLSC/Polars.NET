@@ -65,6 +65,15 @@ module internal FieldReads =
             fieldOf inner |> Option.map (fun (column, path) -> column, path @ [ field, fieldType ])
         | _ -> None
 
+    /// A field of one item of a list (`items[1].price`): the list, the item's place, and the fields that lead there.
+    let rec private fieldOfItem (expr: ScalarExpr) : (ScalarExpr * ScalarExpr * string list * LogicalType list) option =
+        match expr with
+        | ScalarExpr.Function(ScalarFunction.StructFieldByName, [ inner; ScalarExpr.Literal(LiteralValue.String field) ], fieldType) ->
+            match inner with
+            | ScalarExpr.Function(ScalarFunction.ListGet, [ list; place ], _) -> Some(list, place, [ field ], [ fieldType ])
+            | _ -> fieldOfItem inner |> Option.map (fun (list, place, path, types) -> list, place, path @ [ field ], types @ [ fieldType ])
+        | _ -> None
+
     let private readOf (path: (string * LogicalType) list) =
         if path.IsEmpty then Read.Whole else Read.Fields(Map.ofList [ List.unzip path ], false)
 
@@ -84,6 +93,9 @@ module internal FieldReads =
         // (An element of a list is no column.)
         | Some(column, _), _ when ScalarExprOps.ElementOf column >= 0 -> Map.empty
         | Some(column, path), _ -> Map.ofList [ column, readOf path ]
+        | None, ScalarExpr.Function(ScalarFunction.StructFieldByName, _, _) when (fieldOfItem expr).IsSome ->
+            let list, place, path, types = (fieldOfItem expr).Value
+            merge (ofList list (Some(Map.ofList [ path, types ])) false) (readsOf place)
         | None, ScalarExpr.Function(ScalarFunction.ListLen, [ list ], _) -> ofList list (Some Map.empty) false
         // (Not looked through by who runs it: the lists are to have fewer fields before it.)
         | None, ScalarExpr.Function(ScalarFunction.ListNumbers, [ list ], _) -> ofList list (Some Map.empty) true
