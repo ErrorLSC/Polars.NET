@@ -365,7 +365,7 @@ internal sealed unsafe class Worker : IDisposable
         _pairs ??= new();
         _pairs.Reset();
         Span<ColumnBlock> carried = _pairs.Rent<ColumnBlock>(_pipeline.Output.Length + extra);
-        for (int c = 0; c < _pipeline.Output.Length; c++) carried[c] = BlockKernels.Take(Registers[_pipeline.Output[c]], rows, count, false, _pairs);
+        for (int c = 0; c < _pipeline.Output.Length; c++) carried[c] = Taken(Registers[_pipeline.Output[c]], _pipeline.Referred[c], rows, count, false, _pairs);
         return carried;
     }
 
@@ -377,9 +377,12 @@ internal sealed unsafe class Worker : IDisposable
         bool share = _taken >= build.Rows * ArrowFilter.ShareViewDataFrom;
         Span<ColumnBlock> joined = scratch.Rent<ColumnBlock>(carried.Length + probe.Built.Length);
         carried.CopyTo(joined);
-        for (int c = 0; c < probe.Built.Length; c++) joined[carried.Length + c] = BlockKernels.Take(build.Column(probe.Built[c], share), rows, count, nullRows, scratch);
+        for (int c = 0; c < probe.Built.Length; c++) joined[carried.Length + c] = Taken(build.Column(probe.Built[c], share), probe.Referred[c], rows, count, nullRows, scratch);
         return joined;
     }
+
+    private static ColumnBlock Taken(in ColumnBlock block, bool referred, int* rows, int count, bool nullRows, BlockScratch scratch) =>
+        referred ? BlockKernels.Refer(block, rows, count, nullRows, scratch) : BlockKernels.Take(block, rows, count, nullRows, scratch);
 
     /// <exception cref="OverflowException">A number is beyond the column's type.</exception>
     private ColumnBlock Numbers(long first, int length)

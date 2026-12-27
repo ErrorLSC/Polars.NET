@@ -92,6 +92,7 @@ internal static unsafe partial class ListBlocks
     /// <summary>How many items a list that is not null has, and the number, from 0, of the first null one (-1: none is).</summary>
     public static (int Count, int FirstNull) CountOf(in ColumnBlock lists, int row)
     {
+        if (lists.Encoding == BlockEncoding.Dictionary) return CountOf(*lists.Entries, lists.IndexOf(row));
         int* offsets = (int*)lists.Values;
         int start = offsets[row] - offsets[0], end = offsets[row + 1] - offsets[0];
         ColumnBlock items = lists.Items;
@@ -99,10 +100,12 @@ internal static unsafe partial class ListBlocks
         return (end - start, at < end ? at - start : -1);
     }
 
-    // The lists of a block, not all null, by their rows, or one vector for every row.
+    // The lists of a block, not all null, by their rows (or by the rows of another block they are: BlockKernels.Refer), or one vector for every row.
     private readonly ref struct Vectors<T> where T : unmanaged
     {
         private readonly ColumnBlock _lists;
+        private readonly int* _rows; // which of the lists each row's is; null: its own
+        private readonly ulong* _has; // whether a row has one of them, where the rows are numbers; null: each does
         private readonly T* _items;
         private readonly int* _offsets;
         private readonly bool _allNull;
@@ -110,9 +113,12 @@ internal static unsafe partial class ListBlocks
         private readonly ReadOnlySpan<T> _one;
         private readonly T* _wide; // room for the longest list, where the items are floats and are read as doubles
 
-        public Vectors(in ColumnBlock lists, BlockScratch scratch)
+        public Vectors(in ColumnBlock block, BlockScratch scratch)
         {
-            ColumnBlock items = lists.Items;
+            bool refers = block.Encoding == BlockEncoding.Dictionary;
+            ColumnBlock lists = refers ? *block.Entries : block, items = lists.Items;
+            _rows = refers ? (int*)block.Values : null;
+            _has = refers ? block.Valid : null;
             _lists = lists;
             _offsets = (int*)lists.Values;
             _items = (T*)items.Values; // (floats, where they are widened)
@@ -120,29 +126,37 @@ internal static unsafe partial class ListBlocks
             _valid = _allNull ? default : items.ValidWords;
             if (typeof(T) != typeof(double) || items.Storage != StorageType.Float32) return;
             int most = 0;
-            for (int i = 0; i < lists.Length; i++) most = Math.Max(most, _offsets[i + 1] - _offsets[i]);
+            for (int i = 0; i < block.Length; i++) most = Math.Max(most, _offsets[At(i) + 1] - _offsets[At(i)]);
             _wide = scratch.RentPointer<T>(Math.Max(1, most));
         }
 
         public Vectors(ReadOnlySpan<T> one) => _one = one;
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public bool IsValid(int row) => _offsets == null || ListBlocks.IsValid(_lists, row);
+        private int At(int row) => _rows == null ? row : _rows[row];
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public bool IsValid(int row) => _offsets == null || (_has == null || (_has[row >> 6] >> (row & 63) & 1) != 0) && ListBlocks.IsValid(_lists, At(row));
 
         public ReadOnlySpan<T> this[int row]
         {
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
-            get => _offsets == null ? _one : _wide != null ? Widened(row) : new(_items + (_offsets[row] - _offsets[0]), _offsets[row + 1] - _offsets[row]);
+            get
+            {
+                if (_offsets == null) return _one;
+                int at = At(row);
+                return _wide != null ? Widened(at) : new(_items + (_offsets[at] - _offsets[0]), _offsets[at + 1] - _offsets[at]);
+            }
         }
 
-        private ReadOnlySpan<T> Widened(int row)
+        private ReadOnlySpan<T> Widened(int at)
         {
-            int count = _offsets[row + 1] - _offsets[row];
-            TensorPrimitives.ConvertTruncating(new ReadOnlySpan<float>((float*)_items + (_offsets[row] - _offsets[0]), count), new Span<double>((double*)_wide, count));
+            int count = _offsets[at + 1] - _offsets[at];
+            TensorPrimitives.ConvertTruncating(new ReadOnlySpan<float>((float*)_items + (_offsets[at] - _offsets[0]), count), new Span<double>((double*)_wide, count));
             return new(_wide, count);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public bool HasNull(int row) => (_allNull || !_valid.IsEmpty) && CountOf(_lists, row).FirstNull >= 0;
+        public bool HasNull(int row) => (_allNull || !_valid.IsEmpty) && CountOf(_lists, At(row)).FirstNull >= 0;
     }
 }

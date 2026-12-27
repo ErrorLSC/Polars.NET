@@ -216,10 +216,11 @@ internal sealed unsafe class JoinRows : IRowBlocks
 /// <param name="Keys">The registers of the keys.</param>
 /// <param name="KeepsUnmatched">Whether a row without a match goes on once, with nulls (a left join); else it is left out.</param>
 /// <param name="Built">The columns of the build side that go on.</param>
+/// <param name="Referred">Which of those are lists that the next pipeline takes by their rows alone (<see cref="Pipeline.TakesReferred"/>): their items are not copied.</param>
 /// <param name="Number">Its place among the joins of its pipeline.</param>
 /// <param name="Marks">Whether the build side's rows found are marked, for a pipeline that reads some of them after it.</param>
 /// <param name="Joins">Whether rows go on at all; else they only mark.</param>
-internal sealed record JoinProbe(int Table, int[] Keys, bool KeepsUnmatched, int[] Built, int Number, bool Marks, bool Joins);
+internal sealed record JoinProbe(int Table, int[] Keys, bool KeepsUnmatched, int[] Built, bool[] Referred, int Number, bool Marks, bool Joins);
 
 /// <summary>Which rows of a stage a pipeline reads: of a join's build side, once all probes are done, those with a match or those without.</summary>
 internal enum BuildRows

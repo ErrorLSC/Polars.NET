@@ -79,6 +79,21 @@ public unsafe class NestedKernelTests
                     Check(of, failed, i, a, b);
                     Check(to, failedTo, i, a, [.. vector]);
                 }
+                // Lists named by their rows, in any order, some of no row: those of the rows, taken.
+                int* rows = scratch.RentPointer<int>(length);
+                for (int i = 0; i < length; i++) rows[i] = random.Next(round % 2 == 0 ? 0 : -1, length);
+                ColumnBlock named = BlockKernels.Refer(y, rows, length, round % 2 != 0, scratch);
+                Assert.Equal(BlockEncoding.Dictionary, named.Encoding);
+                ColumnBlock by = ListBlocks.Measure<float>(x, named, measure, wanted, scratch, out ulong* failedBy);
+                int kept = Kaminari.Sazanami.Filters.Masks.Count(wanted);
+                ColumnBlock some = ListBlocks.Measure<float>(BlockKernels.Compact(named, wanted, kept, scratch), vector, measure, default, scratch, out ulong* failedSome);
+                for (int i = 0, k = 0; i < length; i++)
+                {
+                    if (!Has(wanted, i)) continue;
+                    float?[]? b = rows[i] < 0 ? null : Items(other, before + rows[i]);
+                    Check(by, failedBy, i, Items(one, before + i), b);
+                    Check(some, failedSome, k++, b, [.. vector]);
+                }
 
                 void Check(in ColumnBlock given, ulong* named, int i, float?[]? a, float?[]? b)
                 {
@@ -119,21 +134,6 @@ public unsafe class NestedKernelTests
         }
     }
 
-    /// <summary>Floats measured as doubles are widened, whatever the lengths of the lists beside each other.</summary>
-    [Fact]
-    public void Measure_OfFloatsAsDoubles_IsThatOfTheWidened()
-    {
-        var random = new Random(5);
-        using var scratch = new BlockScratch();
-        using var blocks = new ArrowBlocks();
-        var floats = new ListArray.Builder(FloatType.Default);
-        var doubles = new ListArray.Builder(DoubleType.Default);
-        List<double[]> x = [], y = [];
-        for (int i = 0; i < 60; i++)
-        {
-            floats.Append();
-            doubles.Append();
-            float[] a = [.. Enumerable.Range(0, random.Next(0, 50)).Select(_ => random.NextSingle())];
     /// <summary>The whole part of a floating value is .NET's, at the ends of every integer type and beside them; what the type does not hold is named, but for a null row.</summary>
     [Fact]
     public void WholeParts_AreTheIntegersOfTheType()
@@ -172,6 +172,21 @@ public unsafe class NestedKernelTests
         }
     }
 
+    /// <summary>Floats measured as doubles are widened, whatever the lengths of the lists beside each other.</summary>
+    [Fact]
+    public void Measure_OfFloatsAsDoubles_IsThatOfTheWidened()
+    {
+        var random = new Random(5);
+        using var scratch = new BlockScratch();
+        using var blocks = new ArrowBlocks();
+        var floats = new ListArray.Builder(FloatType.Default);
+        var doubles = new ListArray.Builder(DoubleType.Default);
+        List<double[]> x = [], y = [];
+        for (int i = 0; i < 60; i++)
+        {
+            floats.Append();
+            doubles.Append();
+            float[] a = [.. Enumerable.Range(0, random.Next(0, 50)).Select(_ => random.NextSingle())];
             double[] b = [.. a.Select(_ => random.NextDouble())];
             ((FloatArray.Builder)floats.ValueBuilder).AppendRange(a);
             ((DoubleArray.Builder)doubles.ValueBuilder).AppendRange(b);

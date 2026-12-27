@@ -117,6 +117,23 @@ public sealed class SqlFunctionTests : IClassFixture<SqlFunctionTests.SqlData>
         Assert.Contains("list_distance() takes two lists of numbers, not", Assert.Throws<SqlException>(() => Rows("SELECT list_distance(s, s) FROM arrays")).Message);
     }
 
+    /// <summary>
+    /// A join does not copy the vectors that are measured alone: it names them by their rows. Those read otherwise too are copied. (What they give: <see cref="SqlCases.Vectors"/>.)
+    /// </summary>
+    [Theory]
+    [InlineData("SELECT list_distance(x.f, y.f) AS a FROM vectors x CROSS JOIN vectors y", true, true)]
+    [InlineData("SELECT array_distance(x.f::FLOAT[3], y.f::FLOAT[3]) AS a FROM vectors x CROSS JOIN vectors y WHERE x.id = 1", true, true)] // (the cast looks at the lengths alone)
+    [InlineData("SELECT list_distance(x.f, y.f) AS a, len(y.f) AS b FROM vectors x CROSS JOIN vectors y", true, false)]
+    [InlineData("SELECT list_distance(x.f, y.f) AS a, x.f AS b FROM vectors x CROSS JOIN vectors y", false, true)]
+    public void AJoin_NamesTheVectorsMeasuredAlone(string sql, bool left, bool right)
+    {
+        var (plan, sources, _) = SqlFrontend.Plan(_tables.Catalog, new MemoryBatchSourceTests.Backend(), sql);
+        var pipeline = Assert.Single(PlanBinder.Bind(plan, sources).Stages.SelectMany(static s => s.Pipelines), static p => p.Probe is not null);
+        // (Which side is built is the engine's choice: here both have as many rows, and the right one is.)
+        Assert.Equal([left], pipeline.Referred);
+        Assert.Equal([right], pipeline.Probe!.Referred);
+    }
+
     /// <summary>A floating value beyond an integer type, or NaN, fails a CAST by its value where the row is reached, and is NULL to TRY_CAST; the ends of the types.</summary>
     [Fact]
     public void AFloatingValueWithoutAnInteger_FailsWhereItIsReached()

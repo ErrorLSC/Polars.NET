@@ -78,6 +78,17 @@ internal sealed record Pipeline(
     /// <summary>The lists it ends in, each row going on once for each item of its own; null: the rows go on as they are, or by a join (<see cref="Probe"/>).</summary>
     public ExplodeEnd? Explode { get; init; }
 
+    /// <summary>The registers of <see cref="Output"/> whose lists the next pipeline takes by their rows alone, where a join or an explode ends this one (<see cref="Step.TakesReferred"/>).</summary>
+    public bool[] Referred { get; init; } = [];
+
+    /// <summary>
+    /// Whether every step that reads the lists of a register takes them named by their rows (<see cref="Step.TakesReferred"/>), and so does the next pipeline where they go on to it.
+    /// </summary>
+    public bool TakesReferred(int register) =>
+        Probe?.Keys.Contains(register) != true && Explode?.Lists != register
+        && Steps.All(step => !step.Reads.Contains(register) || step.TakesReferred || (step is SameStorageStep or ListOfSizeStep) && TakesReferred(step.Writes))
+        && Output.Index().All(o => o.Item != register || o.Index < Referred.Length && Referred[o.Index]);
+
     /// <summary>The columns a source gives, in the order it is asked for them: the numbers of its rows are none of them.</summary>
     public IEnumerable<SourceColumn> Given => Columns.Where(static c => c.Ordinal != SourceColumn.RowNumber);
 

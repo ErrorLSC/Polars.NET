@@ -29,6 +29,9 @@ internal abstract class Step
     /// <summary>Whether what it does with a register of lists or maps grows with their items: not where it looks at how many there are, or at one.</summary>
     public virtual bool ReadsItems => true;
 
+    /// <summary>Whether it takes lists that are named by their rows in another block alone (<see cref="BlockKernels.Refer"/>), their items not copied.</summary>
+    public virtual bool TakesReferred => false;
+
     /// <summary>Whether it may fail the query on a row (<see cref="Worker.Fail"/>).</summary>
     public virtual bool MayFail => false;
 

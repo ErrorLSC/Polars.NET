@@ -362,6 +362,13 @@ public static class SqlCases
         // The nearest, the pairs within a distance, the least distance of each group.
         "SELECT id, array_distance(v, [1.0, 2.0, 1.0]::FLOAT[3]) AS a FROM (SELECT id, [id * 0.5, id % 3, 1.25]::FLOAT[3] AS v FROM arrays) x ORDER BY v <-> [1.0, 2.0, 1.0]::FLOAT[3], id LIMIT 3",
         "SELECT x.id AS a, y.id AS b, x.f <-> y.f AS c FROM (SELECT * FROM vectors WHERE len = 3) x JOIN (SELECT * FROM vectors WHERE len = 3) y ON x.id < y.id AND x.f <-> y.f < 4 ORDER BY 1, 2",
+        // To the vector of another row, or of each of some: from one row, from several, where a row has none, over a second join and an UNNEST, given out too.
+        "SELECT x.id, list_distance(x.f, y.f) AS a FROM (SELECT * FROM vectors WHERE len = 3) x CROSS JOIN (SELECT f FROM vectors WHERE id = 9) y ORDER BY a, x.id",
+        "SELECT x.id AS a, y.id AS b, x.f <-> y.f AS c, x.f <-> y.d AS e, array_distance(x.f::FLOAT[3], y.f::FLOAT[3]) AS h, y.f AS j FROM (SELECT * FROM vectors WHERE len = 3) x CROSS JOIN (SELECT * FROM vectors WHERE len = 3) y ORDER BY 1, 2",
+        "SELECT x.id AS a, y.id AS b, array_distance(TRY_CAST(x.f AS FLOAT[3]), TRY_CAST(y.f AS FLOAT[3])) AS c FROM vectors x CROSS JOIN vectors y ORDER BY 1, 2",
+        "SELECT x.id, x.f <-> y.f AS a, list_inner_product(y.f, y.f) AS b FROM vectors x LEFT JOIN (SELECT * FROM vectors WHERE len > 5) y ON x.id = y.id ORDER BY x.id",
+        "SELECT x.id AS a, y.id AS b, z.id AS c, (x.f <-> y.f) + (y.f <-> z.f) AS e FROM (SELECT * FROM vectors WHERE len = 3) x CROSS JOIN (SELECT * FROM vectors WHERE len = 3) y JOIN vectors z ON z.id = y.id + 1 AND z.len = 3 WHERE x.f <-> y.f < 4 ORDER BY 1, 2, 3",
+        "SELECT x.id AS a, n, x.f <-> y.f AS b FROM (SELECT * FROM vectors WHERE len = 3) x CROSS JOIN (SELECT f FROM vectors WHERE id = 1) y, UNNEST([1, x.id]) u(n) ORDER BY 1, 2",
         "SELECT len % 2 AS g, min(f <-> f) AS a, max(list_inner_product(f, f)) AS b FROM vectors WHERE len > 0 GROUP BY len % 2 ORDER BY g",
         "SELECT id, CASE WHEN len = 3 THEN f <-> [1.0, 2.0, 3.0]::FLOAT[] ELSE -1 END AS a FROM vectors WHERE id IN (1, 6, 9, 10) ORDER BY id",
     ];

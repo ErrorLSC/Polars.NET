@@ -46,7 +46,8 @@ internal enum StorageType : byte
     /// large list's 64-bit ones are narrowed as its rows are read), one
     /// more than the rows, into the items, which are one block (<see cref="ColumnBlock.Entries"/>, read through
     /// <see cref="ColumnBlock.Items"/>). The block of the items
-    /// starts at the first row's first item: an item's place in it is its offset less the first offset. Always flat; carried
+    /// starts at the first row's first item: an item's place in it is its offset less the first offset. Flat, but for lists that
+    /// <see cref="BlockKernels.Refer"/> names by their rows for the kernels that take them so; carried
     /// and moved by the engine, computed with by the kernels made for lists alone.
     /// </summary>
     List,
@@ -139,7 +140,7 @@ internal unsafe struct ColumnBlock
 
     /// <summary>
     /// The entries of a dictionary: a flat block. Of a <see cref="StorageType.List"/> the block of its items, of a
-    /// <see cref="StorageType.Struct"/> the blocks of its fields (neither is ever a dictionary).
+    /// <see cref="StorageType.Struct"/> the blocks of its fields (none of them is a dictionary).
     /// </summary>
     public ColumnBlock* Entries;
 

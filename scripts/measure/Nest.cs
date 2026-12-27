@@ -760,6 +760,8 @@ static unsafe class Nest
             ("nearest 10", $"SELECT id, list_distance(v, {text}::REAL[]) AS d FROM docs ORDER BY d LIMIT 10"),
             ("nearest 10, of DOUBLEs", $"SELECT id, list_distance(v, {text}) AS d FROM docs ORDER BY d LIMIT 10"),
             ("nearest 10 to a row's", "SELECT x.id, list_distance(x.v, y.v) AS d FROM docs x CROSS JOIN (SELECT v FROM docs WHERE id = 7) y ORDER BY d LIMIT 10"),
+            ("nearest 10 to a row's, sized", $"SELECT x.id, array_distance(x.v::REAL[{dims}], y.v::REAL[{dims}]) AS d FROM docs x CROSS JOIN (SELECT v FROM docs WHERE id = 7) y ORDER BY d LIMIT 10"),
+            ("nearest 10 to 4 rows'", "SELECT x.id, list_distance(x.v, y.v) AS d FROM docs x CROSS JOIN (SELECT v FROM docs WHERE id < 4) y ORDER BY d LIMIT 10"),
         ];
         foreach (var (name, sql) in asked)
         {

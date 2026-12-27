@@ -260,8 +260,7 @@ internal sealed unsafe class ListOfSizeStep(int target, int lists, int size, Act
 
     protected override string Failure(Worker worker, int row)
     {
-        int* offsets = (int*)worker.Registers[lists].Values;
-        return $"A list of {offsets[row + 1] - offsets[row]} items is none of the {size} a list of the type has";
+        return $"A list of {ListBlocks.CountOf(worker.Registers[lists], row).Count} items is none of the {size} a list of the type has";
     }
 }
 
@@ -275,6 +274,8 @@ internal sealed unsafe class VectorStep<T>(int target, int lists, int others, T[
     protected override int[] Inputs => vector is null ? [lists, others] : [lists];
 
     public override bool TakesSelection => true;
+
+    public override bool TakesReferred => true;
 
     protected override ColumnBlock Compute(Worker worker, out ulong* failed) => vector is null
         ? ListBlocks.Measure<T>(worker.Registers[lists], worker.Registers[others], measure, worker.Wanted, worker.Scratch, out failed)
@@ -344,7 +345,6 @@ internal sealed class DecimalCompareStep(int target, DecimalOperand source, int 
         worker.Registers[target] = DecimalBlocks.Saturated(ref worker.Registers[source.Register], scale - source.Scale, worker.Scratch);
 }
 
-/// <summary>The whole part of decimals, or integers of another type, as integers.</summary>
 /// <summary>The whole part of floating values as integers of <paramref name="type"/>; NaN has none.</summary>
 internal sealed class FloatingToIntegerStep(int target, int source, IArrowType from, IArrowType type, ActiveRows? active, ScalarExpr shown) : CheckedStep(target, active, shown)
 {
@@ -375,6 +375,7 @@ internal sealed class FloatingToIntegerStep(int target, int source, IArrowType f
     }
 }
 
+/// <summary>The whole part of decimals, or integers of another type, as integers.</summary>
 internal sealed unsafe class IntegerCastStep(int target, DecimalOperand source, IArrowType from, IArrowType type, ActiveRows? active, ScalarExpr? shown) : CheckedStep(target, active, shown)
 {
     private readonly Kernel _kernel = ValueTypes.Visit<From, Kernel>(from, new(type));

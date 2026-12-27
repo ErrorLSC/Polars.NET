@@ -204,19 +204,25 @@ internal sealed partial class PlanBinder
             int[] output;
             JoinProbe? probe = null;
             ExplodeEnd? explode = null;
+            bool[] referred = [];
             if (next.TryGetValue(draft, out Draft? taker))
             {
                 // A join's build side gives the columns behind its own.
                 int[] taken = Ordinals(pipelines[taker]);
-                output = [.. taken.Where(o => o < draft.Given.Length).Select(o => draft.Given[o])];
+                int[] carried = [.. taken.Where(o => o < draft.Given.Length)];
+                output = [.. carried.Select(o => draft.Given[o])];
+                referred = Referred(carried);
                 if (draft.Probe is var (build, join))
                 {
                     int[] built = join.Joins ? [.. taken.Where(o => o >= draft.Given.Length).Select(o => o - draft.Given.Length)] : [];
                     read[build].UnionWith(built);
-                    probe = join with { Table = ends.IndexOf(build), Built = built };
+                    probe = join with { Table = ends.IndexOf(build), Built = built, Referred = Referred([.. built.Select(o => o + draft.Given.Length)]) };
                 }
                 // The item of each row comes behind the row's columns, where it is read.
                 if (draft.Explode is { } exploded) explode = exploded with { Items = taken.Contains(draft.Given.Length) };
+
+                // Of the columns the next pipeline takes, those whose lists it reads by their rows alone.
+                bool[] Referred(int[] ordinals) => [.. ordinals.Select(o => pipelines[taker].Columns.Where(c => c.Ordinal == o).All(c => pipelines[taker].TakesReferred(c.Register)))];
             }
             else
             {
@@ -224,7 +230,7 @@ internal sealed partial class PlanBinder
                 output = sinks[draft]?.Inputs ?? result;
             }
             foreach (var (step, build) in draft.Kept) step.Table = ends.IndexOf(build);
-            Pipeline pipeline = draft.Pipeline(output, draft.Reads is null ? -1 : ends.IndexOf(draft.Reads), probe, explode);
+            Pipeline pipeline = draft.Pipeline(output, draft.Reads is null ? -1 : ends.IndexOf(draft.Reads), probe, explode) with { Referred = referred };
             if (draft.Merge is { } merge) pipeline = pipeline with { Entry = Merged(merge, pipeline) };
             if (draft.Grouped is { } grouped) pipeline = pipeline with { Entry = Grouped(grouped, pipeline) };
             if (draft.Reads is not null) read[draft.Reads].UnionWith(pipeline.Columns.Select(static c => c.Ordinal).Where(static o => o != SourceColumn.RowNumber));

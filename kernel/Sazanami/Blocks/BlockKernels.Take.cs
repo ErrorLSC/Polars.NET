@@ -34,7 +34,7 @@ internal static unsafe partial class BlockKernels
                 for (int i = 0; i < count; i++) safe[i] = Math.Max(rows[i], 0);
             }
         }
-        if (StorageTypes.IsNested(block.Storage)) return TakeNested(block, rows, count, nullRows, result, scratch);
+        if (StorageTypes.IsNested(block.Storage) && block.Encoding != BlockEncoding.Dictionary) return TakeNested(block, rows, count, nullRows, result, scratch);
         if (block.Storage == StorageType.Bit && block.Encoding == BlockEncoding.Flat)
         {
             ulong* bits = scratch.RentPointer<ulong>(Masks.Words(count));
@@ -67,6 +67,26 @@ internal static unsafe partial class BlockKernels
             for (int i = 0; i < count; i++) zeros[i] = Math.Min(rows[i], 0);
             return zeros;
         }
+    }
+
+    /// <summary>
+    /// As <see cref="Take"/>, of a block of lists without a copy of their items: a dictionary whose entries are the lists of <paramref name="block"/>, for the
+    /// kernels that read lists through their rows' numbers (<see cref="ListBlocks.Measure{T}(in ColumnBlock, in ColumnBlock, VectorMeasure, ReadOnlySpan{ulong}, BlockScratch, out ulong*)"/>)
+    /// alone. The memory of <paramref name="block"/> must outlive it.
+    /// </summary>
+    public static ColumnBlock Refer(in ColumnBlock block, int* rows, int count, bool nullRows, BlockScratch scratch)
+    {
+        if (block.Storage != StorageType.List || block.Encoding == BlockEncoding.Dictionary || block.Length == 0 || count == 0) return Take(block, rows, count, nullRows, scratch);
+        int* places = scratch.RentPointer<int>(count);
+        ulong* valid = nullRows ? scratch.RentPointer<ulong>(Masks.Words(count)) : null;
+        if (nullRows && Bits(null, rows, count, valid) == count) valid = null;
+        for (int i = 0; i < count; i++) places[i] = Math.Max(rows[i], 0);
+        ColumnBlock* lists = scratch.RentPointer<ColumnBlock>(1);
+        *lists = block;
+        ColumnBlock result = ColumnBlock.Flat(StorageType.List, places, valid, count);
+        result.Encoding = BlockEncoding.Dictionary;
+        result.Entries = lists;
+        return result;
     }
 
     /// <summary>

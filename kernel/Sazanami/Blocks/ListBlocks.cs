@@ -48,20 +48,22 @@ internal static unsafe partial class ListBlocks
         };
     }
 
-    /// <summary>The rows whose list has another number of items than <paramref name="size"/> (a null list has none to count); null: there are none.</summary>
+    /// <summary>The rows whose list has another number of items than <paramref name="size"/> (a null list has none to count); null: there are none. The lists may be named by their rows (<see cref="BlockKernels.Refer"/>).</summary>
     public static ulong* OfOtherSize(in ColumnBlock lists, int size, BlockScratch scratch)
     {
         if (lists.Storage == StorageType.Null) return null;
-        int* offsets = (int*)lists.Values;
+        int* named = lists.Encoding == BlockEncoding.Dictionary ? (int*)lists.Values : null, offsets = (int*)(named == null ? lists.Values : lists.Entries->Values);
         int other = 0;
-        for (int i = 0; i < lists.Length; i++) other |= offsets[i + 1] - offsets[i] ^ size;
+        if (named == null) for (int i = 0; i < lists.Length; i++) other |= offsets[i + 1] - offsets[i] ^ size;
+        else for (int i = 0; i < lists.Length; i++) other |= offsets[named[i] + 1] - offsets[named[i]] ^ size;
         if (other == 0) return null;
         ulong* rows = scratch.RentPointer<ulong>(Masks.Words(lists.Length));
         var words = new Span<ulong>(rows, Masks.Words(lists.Length));
         words.Clear();
         for (int i = 0; i < lists.Length; i++)
         {
-            if (IsValid(lists, i) && offsets[i + 1] - offsets[i] != size) rows[i >> 6] |= 1UL << (i & 63);
+            int at = named == null ? i : named[i];
+            if (IsValid(lists, i) && (named == null || IsValid(*lists.Entries, at)) && offsets[at + 1] - offsets[at] != size) rows[i >> 6] |= 1UL << (i & 63);
         }
         return Masks.IsZero(words) ? null : rows;
     }

@@ -285,7 +285,7 @@ internal static unsafe partial class BlockKernels
         if (kept == block.Length || block.Encoding == BlockEncoding.Constant || block.Storage == StorageType.Null) return result;
         int length = block.Length;
         keep = keep[..Masks.Words(length)];
-        if (StorageTypes.IsNested(block.Storage)) return CompactNested(block, keep, kept, scratch);
+        if (StorageTypes.IsNested(block.Storage) && block.Encoding != BlockEncoding.Dictionary) return CompactNested(block, keep, kept, scratch);
         result.Valid = CompactValid(block, keep, kept, scratch);
         result.Values = block.Encoding == BlockEncoding.Dictionary ? Values<uint>(block.Values, keep, length, kept, scratch)
             : block.Storage == StorageType.Bit ? Bits(block.Bits, keep, length, kept, scratch, out _)

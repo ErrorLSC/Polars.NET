@@ -64,7 +64,7 @@ internal sealed partial class PlanBinder
         }
 
         probe.Draft.Given = onlyLeft ? [] : Carried(probe);
-        probe.Draft.Probe = (build.Draft, new(-1, [.. probeKeys], kind.IsFull || kind.IsLeft && !buildsLeft, [], probe.Draft.Joins++, after != BuildRows.All, !onlyLeft));
+        probe.Draft.Probe = (build.Draft, new(-1, [.. probeKeys], kind.IsFull || kind.IsLeft && !buildsLeft, [], [], probe.Draft.Joins++, after != BuildRows.All, !onlyLeft));
         Draft[] inputs = [probe.Draft];
         if (after != BuildRows.All)
         {
