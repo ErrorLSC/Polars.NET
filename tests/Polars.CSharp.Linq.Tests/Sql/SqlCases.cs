@@ -313,6 +313,9 @@ public static class SqlCases
         "SELECT q.r.n, q.r.total FROM (SELECT {'n': count(*), 'total': sum(d)} AS r FROM t) q",
         "SELECT {'g': g} AS r, sum(o) AS n FROM t GROUP BY {'g': g} ORDER BY n",
         "SELECT g, {'g': g, 'n': count(*)} AS r FROM t GROUP BY g ORDER BY g",
+        // Of no table, and of an aggregate's one row that is not read: a row still.
+        "SELECT {'a': 1}.a AS a, {'b': {'c': 'x'}}.b.c AS b",
+        "SELECT q.r.a FROM (SELECT {'a': 1} AS r, count(*) AS n FROM t) q",
         // Compared, a NULL field equal to another; met, field by field.
         "SELECT id, k = {'x': 1, 'y': 1} AS a, k <> {'x': 1, 'y': 1.0} AS b, k IS NOT DISTINCT FROM NULL AS c, k IS DISTINCT FROM {'x': id, 'y': 1} AS h, s = {'a': NULL, 'B': NULL, 'n': NULL} AS e, k IN ({'x': 2, 'y': 0}, {'x': 1, 'y': 2}) AS f, {'X': 1, 'y': id} = k AS g FROM structs ORDER BY id",
         "SELECT id, CASE WHEN id > 2 THEN k ELSE {'x': id, 'y': 0.5} END AS a, coalesce(k, {'x': 0, 'y': 0}) AS b, [k, {'x': 9, 'y': NULL}][2].x AS c, nullif(k, {'x': 1, 'y': 1}) AS e FROM structs ORDER BY id",

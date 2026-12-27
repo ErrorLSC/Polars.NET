@@ -16,7 +16,7 @@ open Kaminari.Samidare.IR
 /// A grouping or projection over a projection takes the projection's definitions in place of its columns when none of
 /// them reads other rows, may fail or calls back, and when nothing then builds a struct (an element read whole keeps its
 /// projection); a definition read more than once must be a column, a literal or a packed element, so that nothing is
-/// computed twice.
+/// computed twice. A projection that has other rows than its input (an aggregate among its definitions, read or not) stays.
 module internal StructFieldFolding =
 
     let private fieldName (item: ScalarExpr) =
@@ -110,6 +110,15 @@ module internal StructFieldFolding =
     let private inlinable (expr: ScalarExpr) =
         not (ScalarExprOps.dependsOnOtherRows expr || ScalarExprOps.raises expr || ScalarExprOps.containsSubquery expr)
 
+    /// Whether a projection has other rows than its input for this definition, read or not: an aggregate gives one row (SQL's SELECT without
+    /// FROM reads one that counts nothing). A window gives each row its value.
+    let rec private setsRows (definition: ScalarExpr) =
+        match definition with
+        | ScalarExpr.Alias(inner, _)
+        | ScalarExpr.Cast(inner, _, _) -> setsRows inner
+        | ScalarExpr.Window _ -> false
+        | _ -> ScalarExprOps.dependsOnOtherRows definition
+
     let rec private cheap (expr: ScalarExpr) =
         match expr with
         | ScalarExpr.Column _
@@ -133,6 +142,7 @@ module internal StructFieldFolding =
         let wanted =
             used |> Map.forall (fun name definition -> inlinable definition && (reads.[name] = 1 || cheap definition))
             && expressions |> List.exists readsField
+            && not (columns |> List.exists (snd >> setsRows))
         if not wanted then
             None
         else
@@ -156,7 +166,7 @@ module internal StructFieldFolding =
             definitions
             |> Map.forall (fun name definition ->
                 not (reads.ContainsKey name) || (inlinable definition && (reads.[name] = 1 || trivial definition)))
-        if not mergeable then
+        if not mergeable || inner |> List.exists (snd >> setsRows) then
             None
         else
             let schema = SchemaInference.inferPlanSchema input
