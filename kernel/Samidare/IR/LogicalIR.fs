@@ -200,6 +200,9 @@ type AggKind =
     | Std of ddof: byte
     | Var of ddof: byte
     | Quantile of prob: double * interpolation: QuantileMethod
+    /// The value that comes most often, nulls passed over: of several that come as often the least, or with `greatest` the
+    /// greatest, in the order of values inside a value (SQL's mode). Null over no values.
+    | Mode of greatest: bool
     | List
     | Len
 

@@ -518,6 +518,8 @@ internal static class PolarsScalarLowerer
             AggKind.Tags.FirstNonNull => PolarsWrapper.First(input, true),
             AggKind.Tags.LastNonNull => PolarsWrapper.Last(input, true),
             AggKind.Tags.Median => PolarsWrapper.Median(input),
+            // The modes in order, the first of them.
+            AggKind.Tags.Mode => PolarsWrapper.First(PolarsWrapper.Sort(PolarsWrapper.Mode(PolarsWrapper.DropNulls(input)), descending: ((AggKind.Mode)kind).greatest, nullsLast: true, multithreaded: false, maintainOrder: false, limit: null), false),
             // IR List keeps the input's order (an order-observing aggregate): the streaming engine reorders otherwise.
             AggKind.Tags.List => PolarsWrapper.Implode(input, maintainOrder: true),
             AggKind.Tags.Len => PolarsWrapper.Len(),

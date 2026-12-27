@@ -44,11 +44,11 @@ public unsafe class NestedKernelTests
     public void ListsFlattened_AndThePlaceOfAnItem()
     {
         IArrowType[] listed = [.. Types.Where(static t => t is ListType or LargeListType)];
-        int copied = 0, found = 0, none = 0;
+        int copied = 0, found = 0, none = 0, longer = 0;
         for (int round = 0; round < 150; round++)
         {
             Random random = new(round);
-            int rows = random.Next(1, 80);
+            int rows = random.Next(1, 250);
             using ArrowBlocks blocks = new();
             using BlockScratch scratch = new();
             IArrowType inner = listed[random.Next(listed.Length)], item = ((NestedType)inner).Fields[0].DataType;
@@ -91,25 +91,37 @@ public unsafe class NestedKernelTests
                 Assert.Equal(outer.IsNull(start + i) ? "null" : $"[{string.Join(',', parts)}]", flat[i]);
             }
 
-            // The most frequent item of each, by counting; of several the least or the greatest.
+            // The most frequent item of each, by counting; of several the least or the greatest. Then of the same items as fewer, longer lists: those are looked up.
             bool greatest = random.Next(2) == 0;
-            List<string> modes = Rendered(item, ListBlocks.Mode(blocks.Block(1, start, length, scratch), greatest, wanted, scratch), scratch);
-            for (int i = 0; i < length; i++)
+            ColumnBlock listing = blocks.Block(1, start, length, scratch);
+            var (itemsOf, origin, _) = Span(lists, start);
+            CheckModes(listing);
+            int[] cuts = [0, .. Enumerable.Range(0, length - 1).Select(_ => random.Next(length) < 5 ? random.Next(listing.Items.Length + 1) : 0).Order(), listing.Items.Length];
+            int* offsets = scratch.RentPointer<int>(length + 1);
+            for (int i = 0; i <= length; i++) offsets[i] = cuts[i];
+            longer += Enumerable.Range(0, length).Count(i => cuts[i + 1] - cuts[i] > 32);
+            CheckModes(listing with { Values = offsets, Valid = null });
+
+            void CheckModes(ColumnBlock block)
             {
-                if (!Has(wanted, i)) continue;
-                var (values, from, count) = Span(lists, start + i);
-                List<(object? Value, int Count, string Text)> counted = [];
-                for (int k = from; !lists.IsNull(start + i) && k < from + count; k++)
+                List<string> modes = Rendered(item, ListBlocks.Mode(block, Kaminari.Sazanami.Expressions.ValueTypes.ValueType(item), greatest, wanted, scratch), scratch);
+                int* at = (int*)block.Values;
+                for (int i = 0; i < length; i++)
                 {
-                    object? value = Model(values, k);
-                    if (value is null) continue;
-                    int known = counted.FindIndex(c => Compare(c.Value, value) == 0);
-                    if (known < 0) counted.Add((value, 1, Render(values, k)));
-                    else counted[known] = counted[known] with { Count = counted[known].Count + 1 };
+                    if (!Has(wanted, i)) continue;
+                    List<(object? Value, int Count, string Text)> counted = [];
+                    for (int k = at[i] - at[0]; NestedBlocks.IsValid(block, i) && k < at[i + 1] - at[0]; k++)
+                    {
+                        object? value = Model(itemsOf, origin + k);
+                        if (value is null) continue;
+                        int known = counted.FindIndex(c => Compare(c.Value, value) == 0);
+                        if (known < 0) counted.Add((value, 1, Render(itemsOf, origin + k)));
+                        else counted[known] = counted[known] with { Count = counted[known].Count + 1 };
+                    }
+                    int most = counted.Count == 0 ? 0 : counted.Max(static c => c.Count);
+                    var best = counted.Where(c => c.Count == most).OrderBy(static c => c.Value, Comparer<object?>.Create((a, b) => greatest ? Compare(b, a) : Compare(a, b)));
+                    Assert.Equal(counted.Count == 0 ? "null" : best.First().Text, modes[i]);
                 }
-                int most = counted.Count == 0 ? 0 : counted.Max(static c => c.Count);
-                var best = counted.Where(c => c.Count == most).OrderBy(static c => c.Value, Comparer<object?>.Create((a, b) => greatest ? Compare(b, a) : Compare(a, b)));
-                Assert.Equal(counted.Count == 0 ? "null" : best.First().Text, modes[i]);
             }
 
             // The items of a row's list, one of them for each row, or a null.
@@ -121,11 +133,10 @@ public unsafe class NestedKernelTests
                 rowsItems[i] = count > 0 && random.Next(4) > 0 ? from + random.Next(count) : searched.Items.Length > 0 && random.Next(2) == 0 ? random.Next(searched.Items.Length) : -1;
             }
             ColumnBlock looked = BlockKernels.Take(searched.Items, rowsItems, length, nullRows: true, scratch), places = ListBlocks.Position(searched, looked, wanted, scratch);
-            var (held, origin, _) = Span(lists, start);
             for (int i = 0; i < length; i++)
             {
                 if (!Has(wanted, i)) continue;
-                object? value = rowsItems[i] < 0 ? null : Model(held, origin + rowsItems[i]);
+                object? value = rowsItems[i] < 0 ? null : Model(itemsOf, origin + rowsItems[i]);
                 int at = Model(lists, start + i) is object?[] items ? System.Array.FindIndex(items, v => Compare(v, value) == 0) : -1;
                 bool valid = places.Storage != StorageType.Null && NestedBlocks.IsValid(places, i);
                 Assert.Equal(at >= 0, valid);
@@ -133,7 +144,7 @@ public unsafe class NestedKernelTests
                 if (at >= 0) found++; else none++;
             }
         }
-        Assert.True(copied > 20 && found > 500 && none > 200, $"{copied} {found} {none}");
+        Assert.True(copied > 20 && found > 500 && none > 200 && longer > 100, $"{copied} {found} {none} {longer}");
 
         // The array a row's list lies in, where it starts and how many items it has.
         static (IArrowArray Values, int From, int Count) Span(IArrowArray lists, int row) => lists switch

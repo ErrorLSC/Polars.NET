@@ -109,8 +109,8 @@ internal sealed record Aggregate(AggKind Kind, int Input, IArrowType InputType, 
     /// <summary>Whether it is a variance or its root: null over few values too, not over none alone.</summary>
     public bool Spreads => Kind.IsStd || Kind.IsVar;
 
-    /// <summary>Whether it is picked from all the values of a group in their order (a median, a quantile): they are kept until the group has all its rows.</summary>
-    public bool Collects => Kind.IsMedian || Kind.IsQuantile;
+    /// <summary>Whether it is picked from all the values of a group (a median, a quantile, the most frequent one): they are kept until the group has all its rows.</summary>
+    public bool Collects => Kind.IsMedian || Kind.IsQuantile || Kind.IsMode;
 
     /// <summary>Which value a median or a quantile is.</summary>
     public static QuantileRule QuantileOf(AggKind kind) => kind is AggKind.Quantile quantile ? new(quantile.prob, quantile.interpolation.IsLinear) : new(0.5, between: true);
@@ -230,10 +230,11 @@ internal sealed unsafe partial class AggregateTable : IPartialGathering, IRowBlo
         }
         if (aggregate.Collects || aggregate.Lists)
         {
-            Collected? values = _collected.Find(c => c.Input == input && c is Listed == aggregate.Lists && (c is not Listed listed || listed.Keep == keep && RowStep.AreSame(listed.Steps, steps)));
+            Collected? values = _collected.Find(c => c.Input == input && c is Listed == aggregate.Lists && c is Modes == kind.IsMode && (c is not Listed listed || listed.Keep == keep && RowStep.AreSame(listed.Steps, steps)));
             if (values is null)
             {
                 _collected.Add(values = aggregate.Lists ? new Listed(input, keep, steps, ((ListType)aggregate.Type).ValueDataType, _sink.Keys.Length > 0, aggregate.Shown)
+                    : kind.IsMode ? new Modes(input, aggregate.InputType, _sink.Keys.Length > 0)
                     : ValueTypes.Visit<CollectedOf, Collected>(aggregate.InputType, new(input, _sink.Keys.Length > 0, aggregate.Shown)));
             }
             _quantiles.Add((values, values.Of(kind)));

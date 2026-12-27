@@ -220,7 +220,7 @@ internal sealed partial class PlanBinder
                 case ScalarExpr.Aggregation { expr.Value: var filtered } some when !some.kind.IsList && Where(filtered) is var (value, condition):
                 {
                     AggKind kind = some.kind;
-                    bool passesNulls = kind.IsSum || kind.IsSumOrNull || kind.IsMean || IsExtreme(kind) || kind.IsCount || kind.IsLen || kind.IsStd || kind.IsVar || kind.IsMedian || kind.IsQuantile;
+                    bool passesNulls = kind.IsSum || kind.IsSumOrNull || kind.IsMean || IsExtreme(kind) || kind.IsCount || kind.IsLen || kind.IsStd || kind.IsVar || kind.IsMedian || kind.IsQuantile || kind.IsMode;
                     // (Not the first or the last value, which may be a null of its own; not distinct values, a null being one of them: but
                     // for the least and the greatest, which are those of the distinct values.)
                     if (!passesNulls || some.isDistinct && !IsExtreme(kind)) return Refused(e);

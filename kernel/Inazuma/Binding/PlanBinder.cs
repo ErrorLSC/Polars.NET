@@ -367,6 +367,10 @@ internal sealed partial class PlanBinder
                 return Sort([.. sort.orderings], unsorted);
             }
 
+            // The first of a sort's rows by some columns (SQL's DISTINCT ON): only rows that may be the first of theirs are sorted.
+            case LogicalPlan.Distinct { keep.IsFirst: true, subset.Value: var of, input: LogicalPlan.Sort sort } distinct when !((_merge || _group) && _orders.Sorted(sort, out _)):
+                return Node(sort.input) is { } some ? Distinct(Sort([.. sort.orderings], some, firstOf: [.. of]), [.. of], distinct.keep, distinct.maintainOrder) : null;
+
             case LogicalPlan.Distinct distinct:
                 return Node(distinct.input) is { } repeated ? Distinct(repeated, distinct.subset is null ? null : [.. distinct.subset.Value], distinct.keep, distinct.maintainOrder) : null;
 
@@ -649,17 +653,25 @@ internal sealed partial class PlanBinder
         return Behind(rows, new DistinctSink(Columns(rows), [.. keys.DistinctBy(static k => k.Register)], inOrder || keep.IsFirst && differ));
     }
 
-    private Bound Sort(SortOrder[] orderings, Bound input)
+    // (`firstOf`: only the first row of those equal in these columns will be looked at.)
+    private Bound Sort(SortOrder[] orderings, Bound input, string[]? firstOf = null)
     {
         if (orderings.Length == 0) return input;
         var (rows, values) = Windowed(input, [.. orderings.Select(static o => o.Expr)], "Sort");
         List<(KeptColumn, SortKey)> keys = [];
+        (int Register, SortKey Order)? leading = null; // the first key that tells rows equal in those columns apart
         foreach (var (order, value) in orderings.Zip(values))
         {
             // (A value that is null was refused already.)
-            if (value is not null && rows.Expressions.BindKey(value, rows.Scope, "Sort") is var key and not ExpressionBinder.None) keys.Add((ColumnOf(rows, key), new(order.Descending, !order.NullsLast)));
+            if (value is not null && rows.Expressions.BindKey(value, rows.Scope, "Sort") is var key and not ExpressionBinder.None)
+            {
+                keys.Add((ColumnOf(rows, key), new(order.Descending, !order.NullsLast)));
+                if (!(order.Expr is ScalarExpr.Column { name: var ordered } && firstOf?.Contains(ordered) == true)) leading ??= (key, keys[^1].Item2);
+            }
         }
         input = Without(rows, input.Scope.Columns.Count);
+        if (firstOf is not null && firstOf.Select(input.Scope.Find).ToArray() is var equal && !equal.Contains(ExpressionBinder.None) && equal.All(k => input.Expressions.CanBeKey(k, "Distinct")))
+            input.Expressions.Steps.Add(new LeadingStep([.. equal.Select(k => ColumnOf(input, k))], leading, 1));
         return Behind(input, new SortSink(Columns(input), [.. keys]));
     }
 

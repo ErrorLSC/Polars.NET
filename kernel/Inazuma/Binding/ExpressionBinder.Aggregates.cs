@@ -142,6 +142,7 @@ internal sealed partial class ExpressionBinder
     {
         // How many values there are, the values of a group as a list, or one of them: whatever a block holds, lists, maps and structs too.
         if (kind.IsLen || kind.IsCount || kind.IsList || PlanBinder.IsPick(kind)) return kind.IsLen || StorageTypes.Carried(type) is not null;
+        if (kind.IsMode) return StorageTypes.Carried(type) is not null && type is not NullType && (type is not NestedType || Kaminari.Sazanami.Grouping.NestedKeys.Are(type));
         bool isNumber = type is IntegerType or HalfFloatType or FloatType or DoubleType;
         if (kind.IsMean || kind.IsStd || kind.IsVar || kind.IsMedian) return isNumber;
         // The value a fraction of the way through the others: between two of them, of doubles, or one of them (the other ways to pick are not the engine's).

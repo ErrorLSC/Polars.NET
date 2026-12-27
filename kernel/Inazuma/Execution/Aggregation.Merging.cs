@@ -233,7 +233,7 @@ internal sealed unsafe partial class AggregateTable
         _deviations.Reserve(count);
         foreach (Extremes extremes in _extremes) extremes.Reserve(count, parts.Length);
         foreach (Distincts distincts in _distincts) distincts.Reserve(count);
-        foreach (Collected collected in _collected) collected.Reserve(count);
+        foreach (Collected collected in _collected) collected.Reserve(count, parts.Length);
         if (_sink.InOrder) _picked[0].Places.Reserve(count);
         foreach (ValueSlots values in _values) values.Reserve(count, parts.Length);
     }
@@ -256,7 +256,7 @@ internal sealed unsafe partial class AggregateTable
         _deviations.Put(part._deviations, count, at);
         for (int i = 0; i < _extremes.Count; i++) _extremes[i].Put(part._extremes[i], number, count, at);
         for (int i = 0; i < _distincts.Count; i++) _distincts[i].Put(part._distincts[i], count, at);
-        for (int i = 0; i < _collected.Count; i++) _collected[i].Put(part._collected[i], count, at);
+        for (int i = 0; i < _collected.Count; i++) _collected[i].Put(part._collected[i], number, count, at);
         if (_sink.InOrder) _picked[0].Places.Put(part._picked[0].Places, count, at);
         for (int i = 0; i < _values.Count; i++) _values[i].Put(part._values[i], number, count, at);
     }

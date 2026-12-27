@@ -477,9 +477,9 @@ internal sealed unsafe partial class AggregateTable
             return made.Take();
         }
 
-        public override void Reserve(int count) => _parts = [];
+        public override void Reserve(int count, int parts) => _parts = [];
 
-        public override void Put(Collected part, int count, int at)
+        public override void Put(Collected part, int number, int count, int at)
         {
             var from = (Listed)part;
             from.Pick(count);

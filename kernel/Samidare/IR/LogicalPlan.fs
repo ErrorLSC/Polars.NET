@@ -354,6 +354,7 @@ module internal LogicalPlanOps =
                 | QuantileMethod.Linear -> "Linear"
                 | QuantileMethod.Equiprobable -> "Equiprobable"
             $"Quantile ({prob}, {method})"
+        | AggKind.Mode greatest -> if greatest then "Mode (greatest)" else "Mode"
         | AggKind.List -> "List"
         | AggKind.Len -> "Len"
 

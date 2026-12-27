@@ -275,7 +275,7 @@ public sealed class WindowTests
                 var (aggregate, value) = RandomAggregate(random, model, expressions, depth);
                 FrameUnit unit = random.Next(model.InOrder ? 3 : 2) switch { 0 => FrameUnit.Groups, 1 => FrameUnit.Range, _ => FrameUnit.Rows };
                 // Distinct values, and a median or a quantile, are of a whole partition: not of a frame, but for how many distinct values there are from the first row on.
-                bool distinct = aggregate is ScalarExpr.Aggregation { isDistinct: true } or ScalarExpr.Aggregation { kind: { IsMedian: true } or { IsQuantile: true } } || aggregate is ScalarExpr.Function;
+                bool distinct = aggregate is ScalarExpr.Aggregation { isDistinct: true } or ScalarExpr.Aggregation { kind: { IsMedian: true } or { IsQuantile: true } or { IsMode: true } } || aggregate is ScalarExpr.Function;
                 bool counted = aggregate is ScalarExpr.Aggregation { isDistinct: true, kind.IsCount: true } or ScalarExpr.Function { func.IsNUnique: true };
                 WindowFrame frame = random.Next(counted ? 5 : distinct ? 2 : 7) switch { > 2 when counted => Between(unit, null, End()), 0 => WindowFrame.Partition, 1 => Between(unit, null, null), 2 => Between(unit, null, 0), 3 => Between(unit, 0, null), _ => Between(unit, End(), End()) };
                 long? End() => random.Next(6) switch

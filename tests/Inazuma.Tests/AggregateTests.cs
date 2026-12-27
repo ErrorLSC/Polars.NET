@@ -175,7 +175,22 @@ public sealed partial class PlanTests
                 ScalarExpr value = expressions.Of(type, model.Columns, depth);
                 if (IrOps.InferType(schema, value) is LogicalType.Arrow { arrowType: NullType }) value = ScalarExpr.NewCast(value, type, false);
                 var values = Values(OneZero(value, type));
-                int kind = random.Next(4);
+                int kind = random.Next(6);
+                // The most frequent value: of several as frequent the least, or the greatest.
+                if (kind >= 4)
+                    return (Agg(AggKind.NewMode(kind == 5), OneZero(value, type)), rows =>
+                    {
+                        List<object> v = values(rows);
+                        if (v.Count == 0) return null;
+                        v.Sort((a, b) => kind == 5 ? Order(b, a) : Order(a, b));
+                        var (most, best) = (0, 0);
+                        for (int start = 0, end; start < v.Count; start = end)
+                        {
+                            for (end = start + 1; end < v.Count && Order(v[start], v[end]) == 0; end++) { }
+                            if (end - start > most) (most, best) = (end - start, start);
+                        }
+                        return v[best];
+                    });
                 bool least = kind % 2 == 0, nanLargest = kind >= 2;
                 return (Agg(kind switch { 0 => AggKind.Min, 1 => AggKind.Max, 2 => AggKind.MinNanLargest, _ => AggKind.MaxNanLargest }, OneZero(value, type)), rows =>
                 {

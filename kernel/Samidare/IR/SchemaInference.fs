@@ -458,6 +458,7 @@ module internal SchemaInference =
             | AggKind.Last
             | AggKind.FirstNonNull
             | AggKind.LastNonNull
+            | AggKind.Mode _
             | AggKind.Quantile _ ->
                 match innerOpt with
                 | Some inner -> inferScalarType schema inner

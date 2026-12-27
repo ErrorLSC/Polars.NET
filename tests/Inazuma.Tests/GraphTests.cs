@@ -58,8 +58,38 @@ public sealed partial class PlanTests
         if (!model.InOrder || random.Next(3) == 0)
             return (Distinct(plan, null, random.Next(2) == 0 ? DistinctKeep.Any : DistinctKeep.First, inOrder), model with { Rows = [.. model.Rows.Distinct(new Keys())], InOrder = inOrder });
         int[] subset = [.. Enumerable.Range(0, model.Columns.Count).Shuffle().Take(random.Next(1, 4))];
+        // The first of each as a sort puts them (SQL's DISTINCT ON), by some of those columns too: rows that cannot be the first are left out before it.
+        if (random.Next(2) == 0)
+        {
+            int[] by = [.. subset.Where(_ => random.Next(2) == 0), .. Enumerable.Range(0, model.Columns.Count).Shuffle().Take(random.Next(3))];
+            if (by.Length > 0) (plan, model) = SortedBy(plan, model, [.. by.Shuffle().Select(c => (Col(model.Columns[c].Name), random.Next(2) == 0, random.Next(2) == 0))]);
+        }
         return (Distinct(plan, [.. subset.Select(c => model.Columns[c].Name)], DistinctKeep.First, inOrder),
             model with { Rows = [.. model.Rows.DistinctBy(r => (object?[])[.. subset.Select(c => r[c])], new Keys())], InOrder = inOrder });
+    }
+
+    /// <summary>Of a sort that only the first row of each group is read of, the rows that cannot be one are left out on the way: not where every row is read, or the last.</summary>
+    [Fact]
+    public void TheFirstRowsOfASort_AreNotSortedWithAll()
+    {
+        Row[] rows = [.. Enumerable.Range(0, 5000).Select(static i => new Row(i % 7, i * 37 % 1000 / 3, null, null, null, null, i % 11 == 0 ? null : $"t{i * 31 % 13}", $"{i}", null, null, null, null))];
+        LogicalPlan sorted = Sort(Scan(), (Col("I"), false, false), (Col("L"), true, true), (Col("T"), false, false));
+        Assert.True(Leaves(Distinct(sorted, ["I"], DistinctKeep.First, true)) && Leaves(Distinct(sorted, ["I", "L", "T"], DistinctKeep.First, true)));
+        // (By the first key that tells rows of one group apart, not by the group's own.)
+        Assert.All(Steps(Distinct(sorted, ["I"], DistinctKeep.First, true)).OfType<LeadingStep>(), static s => Assert.Equal(2, s.Reads.Distinct().Count()));
+        Assert.False(Leaves(sorted) || Leaves(Distinct(sorted, null, DistinctKeep.First, true)) || Leaves(Distinct(Scan(), ["I"], DistinctKeep.First, true)));
+        foreach (string[] of in (string[][])[["I"], ["T"], ["L"], ["I", "L", "T"], ["V"]])
+        foreach (int threads in (int[])[1, 6])
+        {
+            int[] at = [.. of.Select(static c => "ILSUFDTV".IndexOf(c[0]))];
+            var (_, model) = SortedBy(Scan(), Start(rows), [(Col("I"), false, false), (Col("L"), true, true), (Col("T"), false, false)]);
+            List<object?[]> first = [.. model.Rows.DistinctBy(r => (object?[])[.. at.Select(c => r[c])], new Keys())];
+            Assert.Equal(first, WithRows(new Random(threads), rows, source => Tables.Run(Distinct(sorted, of, DistinctKeep.First, true), source, new(BlockRows: 128, Threads: threads, MorselRows: 256))));
+        }
+
+        static IEnumerable<Step> Steps(LogicalPlan plan) => PlanBinder.Bind(plan, [SourceBinding.NewTable(NoRows)]).Stages.SelectMany(static s => s.Pipelines).SelectMany(static p => p.Steps);
+
+        static bool Leaves(LogicalPlan plan) => Steps(plan).Any(static s => s is LeadingStep);
     }
 
     internal static (LogicalPlan, Model) Numbered(Random random, LogicalPlan plan, Model model)

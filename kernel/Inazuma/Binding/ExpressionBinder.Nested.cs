@@ -116,7 +116,7 @@ internal sealed partial class ExpressionBinder
                 if (lists == None) return None;
                 if (ItemOf(TypeOf(lists)) is not { } item || !ListBlocks.HasOrder(StorageTypes.InBlocks(item))) return null;
                 item = ValueTypes.ValueType(item);
-                return Made(e, item, [lists], target => new ListModeStep(target, lists, greatest), OwnDigits(item));
+                return Made(e, item, [lists], target => new ListModeStep(target, lists, item, greatest), OwnDigits(item));
             }
             case ScalarExpr.Function { func.IsListPosition: true, args: [var whole, var looked] }:
             {

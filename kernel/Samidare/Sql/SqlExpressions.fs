@@ -1452,7 +1452,9 @@ module internal SqlExpressions =
                 | [ (order, _), _ ] when order.Expr = v.Expr -> order.Descending
                 | (_, item) :: _ -> fail binder item.Span "mode() is ordered by its own values alone: of several that come as often it is the first in that order" (Some "Write mode(x), mode(x ORDER BY x DESC) or mode() WITHIN GROUP (ORDER BY x).")
             if SqlTypes.isNull v.Type then nullOf LogicalTypes.Null
-            else value (ScalarExpr.Function(ScalarFunction.ListMode greatest, [ agg AggKind.List v.Expr ], v.Type)) v.Type
+            // (Each value once: the least or the greatest of them, of values of any type.)
+            elif distinct then value (ScalarExpr.Function(ScalarFunction.ListMode greatest, [ agg AggKind.List v.Expr ], v.Type)) v.Type
+            else value (agg (AggKind.Mode greatest) v.Expr) v.Type
         | "any_value" ->
             // A value of the group that is not null: its first, in the order written inside the call where there is one.
             let v = single ()

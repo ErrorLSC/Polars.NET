@@ -52,11 +52,11 @@ internal sealed unsafe partial class AggregateTable
         /// <summary>Makes the picks of <paramref name="count"/> groups, which have all their values. No more are added.</summary>
         public abstract void Pick(int count);
 
-        /// <summary>Room for the picks of <paramref name="count"/> groups, to be put there: it holds no values.</summary>
-        public abstract void Reserve(int count);
+        /// <summary>Room for the picks of <paramref name="count"/> groups, those of <paramref name="parts"/> parts, to be put there: it holds no values.</summary>
+        public abstract void Reserve(int count, int parts);
 
-        /// <summary>The picks of the <paramref name="count"/> groups of a part, made here, as those of the groups from <paramref name="at"/> on.</summary>
-        public abstract void Put(Collected part, int count, int at);
+        /// <summary>The picks of the <paramref name="count"/> groups of a part, the <paramref name="number"/>-th, made here, as those of the groups from <paramref name="at"/> on.</summary>
+        public abstract void Put(Collected part, int number, int count, int at);
 
         /// <summary>The picks in another order; before they are made, the values were put in it (<see cref="Seal"/>).</summary>
         public abstract void Reorder(ReadOnlySpan<int> order);
@@ -272,13 +272,13 @@ internal sealed unsafe partial class AggregateTable
             }
         }
 
-        public override void Reserve(int count)
+        public override void Reserve(int count, int parts)
         {
             foreach (Quantile pick in _picks) pick.Reserve(count);
             _picked = true;
         }
 
-        public override void Put(Collected part, int count, int at)
+        public override void Put(Collected part, int number, int count, int at)
         {
             var from = (Collected<T>)part;
             from.Pick(count);

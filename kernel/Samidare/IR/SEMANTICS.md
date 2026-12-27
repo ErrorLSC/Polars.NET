@@ -314,7 +314,7 @@ comes before true. (.NET's `Min` of floating values is NaN as soon as one is: th
 
 **`ListMode`** is the item that comes most often, equal as values inside a value are (every NaN one value), null items passed
 over: of several that come as often the least in the order of those values, or with its flag the greatest. It is null
-without an item that is not null, and for a null list. SQL's `mode(x)` is that of the group's values.
+without an item that is not null, and for a null list. The aggregate `Mode` is the same of a group's values (SQL's `mode(x)`).
 
 **`ListContains`** compares as values inside a value do (a NaN is found among NaNs, -0.0 is 0.0). Of a null list it is
 null. See the `nullsEqual` flag for a null value: with it, a list with a null item holds it; without, the answer is null.

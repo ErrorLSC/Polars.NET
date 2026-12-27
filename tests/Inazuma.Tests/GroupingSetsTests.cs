@@ -33,14 +33,14 @@ public sealed partial class PlanTests
             // (The first and the last row in an order of few values: of the rows that tie, of finer groups made one, the first and the last by its place.)
             ("by", Agg(AggKind.First, ScalarExpr.NewSortBy(Col("M"), ListModule.OfArray([new SortOrder(Col("L"), false, false)])))),
             ("by last", Agg(AggKind.Last, ScalarExpr.NewSortBy(Col("I"), ListModule.OfArray([new SortOrder(Col("V"), true, false), new SortOrder(Col("L"), false, true)])))),
-            ("mid", Agg(AggKind.Median, Col("L"))), ("part", Agg(AggKind.NewQuantile(0.3, QuantileMethod.Equiprobable), Col("M")))];
+            ("mid", Agg(AggKind.Median, Col("L"))), ("part", Agg(AggKind.NewQuantile(0.3, QuantileMethod.Equiprobable), Col("M"))), ("often", Agg(AggKind.NewMode(false), Col("V"))), ("often most", Agg(AggKind.NewMode(true), Col("V"))), ("often short", Agg(AggKind.NewMode(false), Col("S")))];
         WithRows(random, rows, source =>
         {
             EngineOptions options = new(Threads: threads);
             // All made of one grouping; and of two, that have a level in common.
             // Distinct counts, medians and quantiles keep a table whole: without them it is taken in pieces.
             foreach (int[][] sets in (int[][][])[[[0, 1, 2], [0, 1], [1, 0], [0], [], [2, 1], [2], [0]], [[1], [0, 2], [2, 1], [2]]])
-            foreach (var aggregates in ((string, ScalarExpr)[][])[all, [.. all.Where(static a => a.Item1 != "d")], [.. all.Where(static a => a.Item1 is not ("d" or "mid" or "part"))]])
+            foreach (var aggregates in ((string, ScalarExpr)[][])[all, [.. all.Where(static a => a.Item1 != "d")], [.. all.Where(static a => a.Item1 is not ("d" or "mid" or "part") && !a.Item1.StartsWith("often"))]])
             {
                 foreach (bool inOrder in aggregates == all ? (bool[])[true] : [false, true])
                 {
