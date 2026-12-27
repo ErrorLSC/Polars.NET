@@ -210,6 +210,52 @@ internal sealed class LeafNode(LeafDomain domain, LeafTest test, Bound literal, 
     }
 }
 
+/// <summary>
+/// <c>x IN (values)</c> over whole numbers, in ascending order and each once: what an OR of an equality with each says, found by where the unit's bounds lie
+/// among them. (The keys of a join are thousands, and asked of every row group and page.)
+/// </summary>
+/// <param name="domain">The leaf, of integers.</param>
+/// <param name="values">The numbers, as they are stored.</param>
+/// <param name="blooms">Whether Bloom filters are asked, where few of the numbers are within the bounds.</param>
+internal sealed class IntegerListNode(LeafDomain domain, Int128[] values, bool blooms) : PruneNode
+{
+    /// <summary>The numbers of a list up to which its Bloom filters are worth reading: among more one is nearly always there, or said to be.</summary>
+    public const int MostForBlooms = 256;
+
+    /// <summary>The numbers within a unit's bounds up to which its filter is asked for each.</summary>
+    private const int MostProbed = 64;
+
+    public override Outcomes Evaluate(IUnitStatistics unit)
+    {
+        if (!unit.TryGet(domain.Leaf, domain, out LeafStatistics s)) return Outcomes.Any;
+        Outcomes nulls = s.NullsPossible ? Outcomes.Null : Outcomes.None;
+        if (!s.ValuesPossible) return nulls;
+        Int128 value = default;
+        Int128? least = s.Min is { } min && domain.TryDecodeInteger(min, out value) ? value : null, most = s.Max is { } max && domain.TryDecodeInteger(max, out value) ? value : null;
+        if (least > most) return nulls | Outcomes.True | Outcomes.False; // damaged statistics, so nothing is assumed
+        int from = least is { } low ? Place(low) : 0, end = most is { } high ? high == Int128.MaxValue ? values.Length : Place(high + 1) : values.Length;
+        // (False too, but where every value is the one number and that is in the list.)
+        return nulls | (from < end && least is not null && least == most ? 0 : Outcomes.False) | (from < end && MayHold(unit, from, end) ? Outcomes.True : 0);
+    }
+
+    // The first of the numbers that is not below one.
+    private int Place(Int128 value)
+    {
+        int at = Array.BinarySearch(values, value);
+        return at >= 0 ? at : ~at;
+    }
+
+    private bool MayHold(IUnitStatistics unit, int from, int end)
+    {
+        if (!blooms || end - from > MostProbed) return true;
+        for (int i = from; i < end; i++)
+        {
+            if (unit.MightContain(domain.Leaf, domain, new Bound(values[i]))) return true;
+        }
+        return false;
+    }
+}
+
 /// <summary>Which signs of <c>value - literal</c> the values of a unit may have.</summary>
 [Flags]
 internal enum Signs : byte

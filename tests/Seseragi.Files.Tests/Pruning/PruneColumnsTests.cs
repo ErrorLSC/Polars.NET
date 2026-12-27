@@ -71,3 +71,40 @@ public class PruneColumnsTests
         Assert.False(none.Legacy(text));
     }
 }
+
+/// <summary>A list of whole numbers looked for as one, against the equalities it stands for.</summary>
+public class IntegerListNodeTests
+{
+    private sealed class Unit(LeafStatistics? statistics, HashSet<Int128>? bloom) : IUnitStatistics
+    {
+        public bool TryGet(int leaf, LeafDomain domain, out LeafStatistics found)
+        {
+            found = statistics.GetValueOrDefault();
+            return statistics is not null;
+        }
+
+        public bool MightContain(int leaf, LeafDomain domain, in Bound literal) => bloom?.Contains(literal.Integer) != false;
+    }
+
+    [Fact]
+    public void A_list_gives_what_an_equality_with_each_gives()
+    {
+        LeafDomain domain = LeafDomain.Create(0, new LeafColumn(Int64Type.Default, StoredBounds.Int64))!;
+        Random random = new(9);
+        for (int round = 0; round < 40_000; round++)
+        {
+            Int128[] values = [.. Enumerable.Range(0, random.Next(2, 9)).Select(_ => (Int128)(random.Next(12) == 0 ? long.MaxValue : random.Next(-9, 10))).Distinct().Order()];
+            byte[]? Bytes(int extreme) => random.Next(8) switch { 0 => null, 1 when random.Next(6) == 0 => [1], 2 => BitConverter.GetBytes(extreme < 0 ? long.MinValue : long.MaxValue), _ => BitConverter.GetBytes((long)random.Next(-11, 12)) };
+            byte[]? min = Bytes(-1), max = random.Next(5) == 0 ? min : Bytes(1); // the least above the greatest too: damage
+            long count = random.Next(1, 5);
+            LeafStatistics? statistics = random.Next(20) == 0 ? null : new(min, max, random.Next(4) == 0 ? null : random.Next((int)count + 1), count, null);
+            HashSet<Int128>? bloom = random.Next(2) == 0 ? null : [.. values.Where(_ => random.Next(3) == 0)];
+            Unit unit = new(statistics, bloom);
+            PruneNode apart = new OrNode([.. values.Select(v => new LeafNode(domain, LeafTest.Eq, new Bound(v), excludeNaN: false))]);
+            Outcomes expected = apart.Evaluate(unit), given = new IntegerListNode(domain, values, blooms: true).Evaluate(unit);
+            // (Of a least above the greatest nothing is assumed: the list then keeps what the equalities may leave out.)
+            bool damaged = min is { Length: 8 } && max is { Length: 8 } && BitConverter.ToInt64(min) > BitConverter.ToInt64(max);
+            Assert.True(damaged ? (expected & ~given) == 0 : expected == given, $"{string.Join(",", values)} in {(min is null ? "?" : Convert.ToHexString(min))}..{(max is null ? "?" : Convert.ToHexString(max))}, {statistics}: {given}, not {expected}");
+        }
+    }
+}

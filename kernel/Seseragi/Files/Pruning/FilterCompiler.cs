@@ -257,6 +257,13 @@ internal sealed class FilterCompiler(PruneColumns columns)
                 : null;
     }
 
+    private IntegerListNode ListNode(LeafDomain domain, Int128[] values)
+    {
+        bool blooms = values.Length <= IntegerListNode.MostForBlooms;
+        if (blooms) _equalities.Add(domain.Leaf);
+        return new(domain, values, blooms);
+    }
+
     private LeafNode EqualityNode(LeafDomain domain, LeafTest test, Bound bound, bool excludeNaN)
     {
         _equalities.Add(domain.Leaf);
@@ -271,16 +278,18 @@ internal sealed class FilterCompiler(PruneColumns columns)
     {
         if (Resolve(target) is not LeafDomain domain) return UnknownNode.Instance;
         bool excludeNaN = nonNaN.Contains(domain.Leaf), hasNull = false;
-        List<PruneNode> equals = [];
+        List<Bound> bounds = [];
         foreach (LiteralValue value in values)
         {
             if (value is LiteralValue.Null) { hasNull = true; continue; }
             if (!domain.TryConvert(value, out Bound bound)) return UnknownNode.Instance;
-            equals.Add(EqualityNode(domain, LeafTest.Eq, bound, excludeNaN));
+            bounds.Add(bound);
         }
+        // (A literal between two whole numbers equals none.)
+        Int128[] whole = domain.Kind == DomainKind.Integer ? [.. bounds.Where(static b => !b.Half).Select(static b => b.Integer).Distinct().Order()] : [];
         // No value is in an empty list: false on values, yet null on a null x, as every comparison is.
-        PruneNode any = equals.Count > 0
-            ? new OrNode([.. equals])
+        PruneNode any = whole.Length > 1 ? ListNode(domain, whole)
+            : bounds.Count > 0 ? new OrNode([.. bounds.Select(bound => EqualityNode(domain, LeafTest.Eq, bound, excludeNaN))])
             : new AndNode([new LeafNode(domain, LeafTest.IsNull, default, excludeNaN), new ConstantNode(Outcomes.Null)]);
         PruneNode inList = (nullsEqual, hasNull) switch
         {
