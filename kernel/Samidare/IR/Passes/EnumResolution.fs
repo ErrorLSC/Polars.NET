@@ -337,7 +337,8 @@ module internal EnumResolution =
     /// How many of the arguments of a function, from the first, are lists whose items it reads.
     let private listsTakenBy (fn: ScalarFunction) : int =
         match fn with
-        | ScalarFunction.ListConcat | ScalarFunction.ListIntersection | ScalarFunction.ListUnion | ScalarFunction.ListDifference -> 2
+        | ScalarFunction.ListConcat | ScalarFunction.ListIntersection | ScalarFunction.ListUnion | ScalarFunction.ListDifference
+        | ScalarFunction.VectorDistance _ -> 2
         | ScalarFunction.ListLen | ScalarFunction.ListSum | ScalarFunction.ListMean | ScalarFunction.ListMin | ScalarFunction.ListMax
         | ScalarFunction.ListContains _ | ScalarFunction.ListJoin _ | ScalarFunction.ListGet | ScalarFunction.ListHead | ScalarFunction.ListTail
         | ScalarFunction.ListSlice | ScalarFunction.ListReverse | ScalarFunction.ListSort | ScalarFunction.ListUnique | ScalarFunction.ListElements

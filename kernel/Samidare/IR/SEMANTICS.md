@@ -341,6 +341,15 @@ list that is reached has another number of items (`QueryErrorKind.Overflow`), a 
 
 Strict materialization then reports a null that reaches a non-nullable member.
 
+**Vectors.** `VectorDistance` (`[first; second; guard]`) takes two lists of Float32 or two of Float64 items (the frontends cast)
+and gives a value of the items' type: the Euclidean distance, the cosine similarity or the inner product. Null where either
+list is null. Two lists of different lengths, and a null item in either, fail the query on a row that is reached
+(`QueryErrorKind.InvalidOperation`): a vector without one of its numbers has no distance, and leaving the item out would
+compare the others with the wrong ones. Without items the distance and the inner product are 0 and the similarity is null
+(.NET's `Distance` and `CosineSimilarity` throw there). A NaN item gives NaN, and so does the similarity of a vector of zeros.
+The similarity lies in [-1, 1], also where rounding takes the quotient past it, so that `1 - similarity` is never below 0 (.NET's
+does not). The order in which the products are added is the engine's: the last digits may differ from one machine to another.
+
 **Functions of a list's items.** `ListEval`, `ListFilter`, `ListAny` and `ListAll` take a list and a body, which is worked
 out for each item: it reads the item as the column `""`, and any other column as that of the row the list is of. `ListEval` gives the list of
 what the body gives, `ListFilter` that of the items it is true for, `ListAny` whether it is true for one of them, `ListAll`
@@ -355,8 +364,8 @@ does not fail the query, and none does of a row that is not reached (see Rows a 
 are not looked at for each item: where a frontend's language skips such a function (see Guards) the list is made null there.
 
 **`AssertCount`.** The nodes that raise are `ScalarFunction.AssertCount` (`[count; value; guard]`), `RequireListed`,
-`CheckedNarrow` (see Checked sums), `CheckedRescale`, `CheckedCast` (see Casts) and `CheckedDivide` (see Checked
-division). `AssertCount` yields the value when the count (any 64-bit integer: a
+`CheckedNarrow` (see Checked sums), `CheckedRescale`, `CheckedCast` (see Casts), `CheckedDivide` (see Checked
+division) and `VectorDistance` (see Vectors). `AssertCount` yields the value when the count (any 64-bit integer: a
 row count, an overflow flag) lies in range. Otherwise the query fails with the check's `QueryError`, which the
 backend surfaces as the matching .NET exception (`QueryErrorKind`: InvalidOperation, ArgumentOutOfRange, Overflow,
 DivideByZero, InvalidCast, and ArgumentNull, whose message is the parameter's name). It has an effect, so it must be
@@ -374,7 +383,7 @@ correlated one is made for each outer row under its guard; a row that another co
 may not be checked, whichever of the two is written first.
 
 **Guards.** `CheckedNarrow`, `CheckedRescale`, `CheckedCast`, `RequireListed` (each `[value; guard]`), `CheckedDivide`
-(`[dividend; divisor; guard]`), `MapOf` (`[key; value; ...; guard]`) and `AssertCount` raise only on rows
+(`[dividend; divisor; guard]`), `MapOf` (`[key; value; ...; guard]`), `VectorDistance` (`[first; second; guard]`) and `AssertCount` raise only on rows
 where their guard, a Boolean in the operands' context, is true; elsewhere (false or null) they are null and never
 raise. The guard is the node's whole precondition, so a backend or a pass may evaluate the node on more rows than
 its plan position reaches (split conjuncts, reorder them, push them, merge filters) without raising more. The

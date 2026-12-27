@@ -54,6 +54,124 @@ public unsafe class NestedKernelTests
         _ => throw new NotSupportedException(),
     };
 
+    /// <summary>Two vectors by .NET's own kernels, whatever lies around them; named where the lengths differ or an item is null, on the rows wanted alone.</summary>
+    [Fact]
+    public void Measure_IsDotNets_AndNamesTheRowsWithoutOne()
+    {
+        var random = new Random(20261227);
+        using var scratch = new BlockScratch();
+        using var blocks = new ArrowBlocks();
+        for (int round = 0; round < 200; round++)
+        {
+            int before = random.Next(0, 9), length = random.Next(1, 80), size = random.Next(0, 40), odd = round % 3 == 0 ? 0 : 20;
+            using IArrowArray one = Vectors(), other = Vectors();
+            blocks.Open([one, other], views: true);
+            ColumnBlock x = blocks.Block(0, before, length, scratch), y = blocks.Block(1, before, length, scratch);
+            float[] vector = [.. Enumerable.Range(0, size).Select(_ => random.NextSingle() - 0.5f)];
+            ulong[] wanted = Mask(random, length);
+            foreach (VectorMeasure measure in Enum.GetValues<VectorMeasure>())
+            {
+                ColumnBlock of = ListBlocks.Measure<float>(x, y, measure, wanted, scratch, out ulong* failed), to = ListBlocks.Measure<float>(x, vector, measure, wanted, scratch, out ulong* failedTo);
+                for (int i = 0; i < length; i++)
+                {
+                    if (!Has(wanted, i)) continue;
+                    float?[]? a = Items(one, before + i), b = Items(other, before + i);
+                    Check(of, failed, i, a, b);
+                    Check(to, failedTo, i, a, [.. vector]);
+                }
+
+                void Check(in ColumnBlock given, ulong* named, int i, float?[]? a, float?[]? b)
+                {
+                    bool fails = a is not null && b is not null && (a.Length != b.Length || a.Contains(null) || b.Contains(null));
+                    Assert.Equal(fails, named != null && Has(new(named, 2), i));
+                    float? expected = a is null || b is null || fails ? null : measure switch
+                    {
+                        VectorMeasure.InnerProduct => System.Numerics.Tensors.TensorPrimitives.Dot<float>(Plain(a), Plain(b)),
+                        VectorMeasure.Distance => a.Length == 0 ? 0 : System.Numerics.Tensors.TensorPrimitives.Distance<float>(Plain(a), Plain(b)),
+                        _ => a.Length == 0 ? null : Math.Clamp(System.Numerics.Tensors.TensorPrimitives.CosineSimilarity<float>(Plain(a), Plain(b)), -1, 1),
+                    };
+                    Assert.Equal(expected, given.Valid != null && !Has(given.ValidWords, i) ? null : ((float*)given.Values)[i]);
+                }
+            }
+
+            static float[] Plain(float?[] items) => [.. items.Select(static v => v!.Value)];
+
+            static float?[]? Items(IArrowArray lists, int row) => lists.IsNull(row) ? null : [.. (FloatArray)((ListArray)lists).GetSlicedValues(row)];
+
+            IArrowArray Vectors()
+            {
+                var lists = new ListArray.Builder(FloatType.Default);
+                var items = (FloatArray.Builder)lists.ValueBuilder;
+                for (int i = 0; i < before + length; i++)
+                {
+                    int kind = odd == 0 ? 9 : random.Next(odd);
+                    if (kind == 0) { lists.AppendNull(); continue; }
+                    lists.Append();
+                    int count = kind == 1 ? random.Next(0, 40) : size;
+                    for (int k = 0; k < count; k++)
+                    {
+                        if (kind == 2 && random.Next(4) == 0) items.AppendNull();
+                        else items.Append(random.NextSingle() - 0.5f);
+                    }
+                }
+                return lists.Build(Kaminari.Sazanami.Arrow.Builders.PooledArrowAllocator.Instance);
+            }
+        }
+    }
+
+    /// <summary>Floats measured as doubles are widened, whatever the lengths of the lists beside each other.</summary>
+    [Fact]
+    public void Measure_OfFloatsAsDoubles_IsThatOfTheWidened()
+    {
+        var random = new Random(5);
+        using var scratch = new BlockScratch();
+        using var blocks = new ArrowBlocks();
+        var floats = new ListArray.Builder(FloatType.Default);
+        var doubles = new ListArray.Builder(DoubleType.Default);
+        List<double[]> x = [], y = [];
+        for (int i = 0; i < 60; i++)
+        {
+            floats.Append();
+            doubles.Append();
+            float[] a = [.. Enumerable.Range(0, random.Next(0, 50)).Select(_ => random.NextSingle())];
+            double[] b = [.. a.Select(_ => random.NextDouble())];
+            ((FloatArray.Builder)floats.ValueBuilder).AppendRange(a);
+            ((DoubleArray.Builder)doubles.ValueBuilder).AppendRange(b);
+            x.Add([.. a.Select(static v => (double)v)]);
+            y.Add(b);
+        }
+        var pool = Kaminari.Sazanami.Arrow.Builders.PooledArrowAllocator.Instance;
+        using IArrowArray one = floats.Build(pool), other = doubles.Build(pool);
+        blocks.Open([one, other], views: true);
+        ColumnBlock narrow = blocks.Block(0, 3, 50, scratch), wide = blocks.Block(1, 3, 50, scratch);
+        double[] products = ListBlocks.Measure<double>(narrow, wide, VectorMeasure.InnerProduct, default, scratch, out _).As<double>().ToArray();
+        double[] own = ListBlocks.Measure<double>(narrow, narrow, VectorMeasure.InnerProduct, default, scratch, out _).As<double>().ToArray();
+        for (int i = 0; i < 50; i++)
+        {
+            Assert.Equal(System.Numerics.Tensors.TensorPrimitives.Dot<double>(x[i + 3], y[i + 3]), products[i]);
+            Assert.Equal(System.Numerics.Tensors.TensorPrimitives.Dot<double>(x[i + 3], x[i + 3]), own[i]);
+        }
+    }
+
+    /// <summary>A vector is no farther than 1 from itself in direction: .NET's own quotient passes 1 for one in four.</summary>
+    [Fact]
+    public void ACosineSimilarity_IsNeverPastOne()
+    {
+        var random = new Random(3);
+        using var scratch = new BlockScratch();
+        using var blocks = new ArrowBlocks();
+        var lists = new ListArray.Builder(FloatType.Default);
+        for (int i = 0; i < 200; i++)
+        {
+            lists.Append();
+            for (int k = 0; k < 24; k++) ((FloatArray.Builder)lists.ValueBuilder).Append(random.NextSingle());
+        }
+        using IArrowArray made = lists.Build(Kaminari.Sazanami.Arrow.Builders.PooledArrowAllocator.Instance);
+        blocks.Open([made], views: true);
+        ColumnBlock x = blocks.Block(0, 0, 200, scratch);
+        Assert.All(ListBlocks.Measure<float>(x, x, VectorMeasure.CosineSimilarity, default, scratch, out _).As<float>().ToArray(), static s => Assert.InRange(s, 0.99999f, 1f));
+    }
+
     [Fact]
     public void Equal_IsTheRowsEquality_NullWhereEitherIsNull()
     {

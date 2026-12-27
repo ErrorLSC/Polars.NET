@@ -44,6 +44,8 @@ module internal SqlFormat =
         | SqlBinaryOp.Modulo -> "%"
         | SqlBinaryOp.IntegerDivide -> "DIV"
         | SqlBinaryOp.Concat -> "||"
+        | SqlBinaryOp.Distance -> "<->"
+        | SqlBinaryOp.CosineDistance -> "<=>"
 
     let setOperation (op: SqlSetOp) =
         match op with

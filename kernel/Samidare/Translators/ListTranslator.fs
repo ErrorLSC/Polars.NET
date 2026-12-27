@@ -61,10 +61,10 @@ module internal ListTranslator =
             (mc.Method.Name = "AsSpan" || mc.Method.Name = "AsMemory")
             && not (isNull mc.Method.DeclaringType)
             && mc.Method.DeclaringType.Name = "MemoryExtensions"
-            && (not (isNull mc.Object) || mc.Arguments.Count >= 1)
+            // (With a start it is some of the items.)
+            && mc.Arguments.Count = 1
             ->
-            let inner = if isNull mc.Object then mc.Arguments.[0] else mc.Object
-            unwrapSpanOrArray inner
+            unwrapSpanOrArray mc.Arguments.[0]
         | other -> other
 
     /// The elements of a `byte[]`, which is a binary column (one value), as a list of bytes; any other list as it is.
@@ -445,6 +445,40 @@ module internal ListTranslator =
                 | _ -> Some(ListMax selected)
             | _ -> None
 
+        | _ -> None
+
+    /// `TensorPrimitives.Distance(x.V, q)`, `CosineSimilarity` and `Dot` of floats or doubles: the metric and the two vectors.
+    let internal (|VectorInvocation|_|) (expr: Expression) : (VectorMetric * Expression * Expression) option =
+        match expr with
+        | MethodCall(m, null, [ first; second ]) when
+            not (isNull m.DeclaringType)
+            && m.DeclaringType.FullName = "System.Numerics.Tensors.TensorPrimitives"
+            && (expr.Type = typeof<float32> || expr.Type = typeof<double>)
+            ->
+            match m.Name with
+            | "Distance" -> Some(VectorMetric.Euclidean, first, second)
+            | "CosineSimilarity" -> Some(VectorMetric.CosineSimilarity, first, second)
+            | "Dot" -> Some(VectorMetric.InnerProduct, first, second)
+            | _ -> None
+        | _ -> None
+
+    /// Two vectors measured. One the query has captured (an array, a list) is written out of its numbers.
+    let internal translateVectorInvocation (eval: ScalarExprEvaluator) (ctx: TranslationContext) (item: Type) (metric: VectorMetric, first: Expression, second: Expression) : ScalarExpr option =
+        let itemType = if item = typeof<float32> then LogicalTypes.Float32 else LogicalTypes.Float64
+        let written (numbers: LiteralValue list) =
+            match numbers with
+            | [] -> ScalarExpr.Literal(LiteralValue.EmptyList itemType)
+            | _ -> ScalarExpr.Function(ScalarFunction.ListOf, numbers |> List.map ScalarExpr.Literal, LogicalType.ListOf itemType)
+        let vector (e: Expression) =
+            let list = unwrapSpanOrArray e
+            if not (isListContainer list.Type) then None
+            else
+                match PartialEvaluator.tryEvaluate list with
+                | Some(:? seq<float32> as numbers) -> Some(written [ for n in numbers -> LiteralValue.Float32 n ])
+                | Some(:? seq<double> as numbers) -> Some(written [ for n in numbers -> LiteralValue.Float64 n ])
+                | _ -> eval ctx list
+        match vector first, vector second with
+        | Some a, Some b -> Some(ScalarExprOps.vectorDistance metric itemType ScalarExprOps.unguarded a b)
         | _ -> None
 
     let internal translateListInvocation

@@ -50,6 +50,7 @@
 #                                  KEEP, ENTRIES=64; with the engine's own kernels beside), mapq (that query whole on the engine, the rows kept compacted first
 #                                  against the default for lists and maps, a b b a), items (l.Count(p), l.Any(p), l.Where(p) whole on the engine, by the rows of a block: BLOCKS=2048,256,64; ITEMS; MITEMS: EngineOptions.MorselItems, several in turn; SORT=<column>: the rows out of a sort by it; JOIN=1: out of a merged join), sum (sum(list_sum(l)); ITEMS), key (GROUP BY m: the map as bytes that keep its order, grouped,
 #                                  beside a string of those bytes; ENTRIES=64, KEYB: the rows encoded at once); ARM: the arms named so alone; ROUNDS
+#                                  vectors (the nearest of ROWS (100000) vectors of DIMS (768) floats to one written out, in SQL, beside .NET's kernel alone; made here; ONLY: the queries whose name contains it)
 #   run.sh nest-data               makes those tables with DuckDB (once; 700 MB)
 #   run.sh duck-nest               what `time nest` times, on Python DuckDB (T: one number of threads)
 #   run.sh prof <li|syn|tpch|grp|mjs> <name>    where the time goes (perf, with JIT names; AOT=1: of the Native AOT build)

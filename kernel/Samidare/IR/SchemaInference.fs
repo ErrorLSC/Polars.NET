@@ -398,6 +398,10 @@ module internal SchemaInference =
                     match args with
                     | _ :: value :: _ -> inferScalarType schema value
                     | _ -> LogicalType.Unknown
+                | ScalarFunction.VectorDistance _ ->
+                    match args with
+                    | first :: _ -> LogicalTypes.tryItem (inferScalarType schema first) |> Option.defaultValue LogicalType.Unknown
+                    | [] -> LogicalType.Unknown
                 // A struct field and a list element take their declared type (an Enum nested in a column).
                 | ScalarFunction.StructFieldByName ->
                     match args with

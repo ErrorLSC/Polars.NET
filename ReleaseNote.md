@@ -47,6 +47,10 @@
 
 ## LINQ
 
+### New
+
+* `TensorPrimitives.Distance`, `CosineSimilarity` and `Dot` (`System.Numerics.Tensors`) over `float[]` and `double[]` members are computed by the engine: `docs.OrderBy(x => TensorPrimitives.Distance<float>(x.Embedding, query)).Take(10)`. Two vectors of different lengths, and one with a null item, fail the query with an error that says so.
+
 ### Changed
 
 * `Sum()` of an `int[]` or `long[]` member (a list column) throws `OverflowException` where the total leaves its type, as .NET's `Sum` does and as a group's `Sum` did already. It wrapped around.

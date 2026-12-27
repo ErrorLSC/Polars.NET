@@ -381,6 +381,9 @@ internal static class PolarsScalarLowerer
                 return PolarsWrapper.ListEval(wrapped, PolarsWrapper.StructFieldByName(PolarsWrapper.Col(""), ["item"]));
             }
 
+            case ScalarExpr.Function { func: ScalarFunction.VectorDistance { metric: var metric }, args: [var first, var second, var guard] }:
+                return LowerVectorDistance(metric, first, second, guard);
+
             case ScalarExpr.Function f:
                 return LowerFunction(f.func, f.args);
 
@@ -672,6 +675,46 @@ internal static class PolarsScalarLowerer
         ScalarExpr.Function { args.IsEmpty: false } f => f.args.All(ReadsNoRow),
         _ => false,
     };
+
+    /// <summary>
+    /// What a metric says of two vectors, by the engine's arithmetic of lists, which is item by item. It fails for two of different lengths whatever the row, and
+    /// passes null items over: both are looked for first, and such a row, off the guard's rows null as any other there, goes into the arithmetic as null.
+    /// </summary>
+    private static ExprHandle LowerVectorDistance(VectorMetric metric, ScalarExpr first, ScalarExpr second, ScalarExpr guard)
+    {
+        string what = metric.IsEuclidean ? "distance" : metric.IsInnerProduct ? "inner product" : "cosine similarity";
+        var lengths = Checked(Differ(), $"Two vectors of different lengths have no {what}. Leave the rows of another length out before it is computed (WHERE len(v) = ...).");
+        var nulls = Checked(PolarsWrapper.Or(HasNull(X()), HasNull(Y())), $"An item of a vector is NULL, and without it there is no {what}. Leave such rows out before it is computed, or give the item a value.");
+        return PolarsWrapper.IfElse(lengths, PolarsWrapper.IfElse(nulls, Measured(), PolarsWrapper.LitNull()), PolarsWrapper.LitNull());
+
+        ExprHandle X() => Guarded(Lower(first), guard, ReadsNoRow(first) && ReadsNoRow(second));
+        ExprHandle Y() => Lower(second);
+        ExprHandle Differ() => PolarsWrapper.Neq(PolarsWrapper.ListLen(X()), PolarsWrapper.ListLen(Y()));
+        ExprHandle Alike() => PolarsWrapper.IfElse(Differ(), PolarsWrapper.LitNull(), X());
+
+        ExprHandle Measured()
+        {
+            if (metric.IsEuclidean)
+                return PolarsWrapper.Sqrt(PolarsWrapper.ListSum(PolarsWrapper.Mul(PolarsWrapper.Sub(Alike(), Y()), PolarsWrapper.Sub(Alike(), Y()))));
+            if (metric.IsInnerProduct) return Product(Alike, Y);
+            // From -1 to 1, also where rounding takes the quotient past it; a NaN (the largest to the engine) stays one; without items null.
+            return PolarsWrapper.IfElse(PolarsWrapper.Gt(PolarsWrapper.ListLen(X()), PolarsWrapper.Lit(0)),
+                PolarsWrapper.IfElse(PolarsWrapper.ExprIsNan(Cosine()), Cosine(),
+                    PolarsWrapper.IfElse(PolarsWrapper.Gt(Cosine(), PolarsWrapper.Lit(1)), PolarsWrapper.Lit(1),
+                        PolarsWrapper.IfElse(PolarsWrapper.Lt(Cosine(), PolarsWrapper.Lit(-1)), PolarsWrapper.Lit(-1), Cosine()))),
+                PolarsWrapper.LitNull());
+        }
+
+        ExprHandle Cosine() => PolarsWrapper.Div(Product(Alike, Y), PolarsWrapper.Mul(PolarsWrapper.Sqrt(Product(Alike, Alike)), PolarsWrapper.Sqrt(Product(Y, Y))));
+
+        static ExprHandle Product(Func<ExprHandle> x, Func<ExprHandle> y) => PolarsWrapper.ListSum(PolarsWrapper.Mul(x(), y()));
+
+        static ExprHandle HasNull(ExprHandle lists) =>
+            PolarsWrapper.ListGet(PolarsWrapper.ListEval(lists, PolarsWrapper.Any(PolarsWrapper.IsNull(PolarsWrapper.Col("")), ignoreNulls: false)), PolarsWrapper.Lit(0), nullOnOob: true);
+
+        static ExprHandle Checked(ExprHandle wrong, string message) =>
+            PolarsWrapper.DotNetAssertCount(PolarsWrapper.IfElse(wrong, PolarsWrapper.Lit(1L), PolarsWrapper.Lit(0L)), 0, 0, QueryErrorKind.InvalidOperation.Tag, message, QueryErrorKind.InvalidOperation.Tag, message);
+    }
 
     private static ExprHandle LowerUdf(ExprHandle[] args, UdfInvoker invoker)
     {

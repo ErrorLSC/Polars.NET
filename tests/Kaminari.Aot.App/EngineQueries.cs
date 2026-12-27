@@ -44,6 +44,7 @@ internal static class EngineQueries
         "SELECT Open, round(stddev(DISTINCT Price), 9) AS Spread, median(DISTINCT Lots) AS Middle, quantile_disc(DISTINCT Fee, 0.3) AS Part FROM sales GROUP BY Open ORDER BY Open",
         "SELECT Lots, array_to_string(list_transform(list_filter(array_agg(Note ORDER BY Id), x -> length(x) > 7), x -> upper(x)), ';') AS Notes, len(CASE WHEN Lots > 30 THEN array_agg(Id) ELSE [1, 2] END) AS Many FROM sales GROUP BY Lots ORDER BY Lots NULLS FIRST LIMIT 9",
         "SELECT Id, arg_max(Note, Id) OVER (PARTITION BY Lots) AS Last, list_max(list_transform(array_agg(Id) OVER (PARTITION BY Lots), lambda x: x * 2)) AS Most FROM sales ORDER BY Id LIMIT 9",
+        "SELECT Id, round([Price, Fee, 1]::REAL[] <-> [3.5, 0.25, 1]::REAL[], 3) AS Far, round(list_cosine_similarity([Price, Id + 1], [1, 2]), 6) AS Alike FROM sales ORDER BY [Price, Fee, 1]::REAL[] <-> [3.5, 0.25, 1]::REAL[], Id LIMIT 9",
     ];
 
     /// <summary>Each query's text and what it gave, over a file of rows written to <paramref name="directory"/>.</summary>

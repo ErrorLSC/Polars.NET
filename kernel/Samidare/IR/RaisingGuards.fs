@@ -4,7 +4,7 @@ namespace Kaminari.Samidare.IR
 /// right of AND / OR, the untaken branch of CASE and the later arguments of COALESCE (SQL as Spark evaluates it, C#'s
 /// `&&`, `||`, `?:`, `??`) runs this once, right after binding and before the optimizer (which may reorder conjuncts):
 /// it conjoins into each `CheckedNarrow` / `CheckedRescale` / `CheckedCast` / `CheckedDivide` / `RequireListed` /
-/// `AssertCount` / `MapOf` guard the conditions under which the node
+/// `AssertCount` / `MapOf` / `VectorDistance` guard the conditions under which the node
 /// is reached.
 /// Running it twice repeats conditions, which changes nothing but the plan's size.
 module RaisingGuards =
@@ -17,6 +17,7 @@ module RaisingGuards =
         | ScalarFunction.CheckedDivide _
         | ScalarFunction.AssertCount _
         | ScalarFunction.MapOf
+        | ScalarFunction.VectorDistance _
         | ScalarFunction.RequireListed _ -> true
         | _ -> false
 

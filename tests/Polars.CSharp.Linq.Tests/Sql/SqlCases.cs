@@ -335,4 +335,31 @@ public static class SqlCases
         "SELECT bool_and(k > 5) AS b, bool_or(k > 5) AS c FROM t WHERE o > 9",
         "SELECT g, o, bool_or(k IS NULL) OVER (PARTITION BY g) AS a, bool_and(k > 1) OVER (PARTITION BY g) AS b, bool_and(o < 3) OVER () AS c FROM t ORDER BY g, o",
     ];
+
+    /// <summary>
+    /// Distances, similarities and products of two lists of numbers taken as vectors (short ones and longer than any register, one with a NaN, one without
+    /// items, a NULL one: those two written out, as DuckDB fails for them where it has read them from Parquet; the similarity
+    /// that is NaN, of a NaN or of zeros, is -1 to DuckDB: not asked for here): of two columns, of a column and one written out, by the functions' names and by their operators.
+    /// </summary>
+    public static TheoryData<string> Vectors =>
+    [
+        "SELECT id, list_distance(f, f) AS a, list_cosine_similarity(f, f) AS b, list_cosine_distance(f, f) AS c, list_inner_product(f, f) AS e, list_dot_product(f, f) AS h, list_negative_inner_product(f, f) AS j, list_negative_dot_product(f, f) AS k FROM vectors ORDER BY id",
+        "SELECT id, list_distance(d, list_reverse(d)) AS a, list_cosine_similarity(d, list_reverse(d)) AS b, list_cosine_distance(d, list_reverse(d)) AS c, list_inner_product(d, list_reverse(d)) AS e, list_negative_inner_product(d, list_reverse(d)) AS h FROM vectors WHERE id <> 8 ORDER BY id",
+        // Of FLOAT and DOUBLE items, and of whole numbers: a DOUBLE.
+        "SELECT id, list_distance(f, d) AS a, f <-> d AS b, CASE WHEN id <> 8 THEN d <=> f END AS c, list_distance(list_transform(f, x -> 2), f) AS e FROM vectors ORDER BY id",
+        "SELECT id, list_distance(a, list_reverse(a)) AS a, list_inner_product(a, a) AS b, list_cosine_similarity(a, list_reverse(a)) AS c, list_distance(a, a || []) AS e, list_cosine_distance(d, a) AS h FROM (VALUES (1, [3, 1, 2], [0.5, 1.25, -2.0]), (2, NULL, NULL), (3, []::INTEGER[], []::DECIMAL(3,2)[])) v(id, a, d) ORDER BY id",
+        // One written out: of a list's type and of a fixed size's, on either side; decimals, whole numbers, negative ones.
+        "SELECT id, list_distance(f, [0.1, -0.5, 2]::FLOAT[]) AS a, list_distance([1, 2, 3], f) AS b, list_cosine_distance(f, [1e-3, 2.5, -1]) AS c, f <-> [0.1, 0.2, 0.3] AS e, [0.1, 0.2, 0.3]::FLOAT[] <=> f AS h FROM (SELECT * FROM vectors WHERE len = 3) x ORDER BY id",
+        "SELECT id, array_distance(v, [0.1, 0.2, 0.3]::FLOAT[3]) AS a, array_cosine_similarity(v, [3, 2, 1]::FLOAT[3]) AS b, array_cosine_distance([1, 0, 0]::FLOAT[3], v) AS c, array_inner_product(v, v) AS e, array_dot_product(v, v) AS h, array_negative_inner_product(v, v) AS j, array_negative_dot_product(v, v) AS k, v <-> [1, 1, 1]::FLOAT[3] AS l, v <=> v AS m FROM (SELECT id, [id * 0.5, id % 3, 1.25]::FLOAT[3] AS v FROM arrays) x ORDER BY id",
+        "SELECT id, array_distance(v, [0.1, 0.2]::DOUBLE[2]) AS a FROM (SELECT id, [id * 0.5, id % 3]::DOUBLE[2] AS v FROM arrays) x ORDER BY id",
+        // Vectors of zeros, two written out, a NULL one.
+        "SELECT id, list_inner_product(f, [0, 0, 0]::FLOAT[]) AS a, list_distance([0.0, 0.0], [0.0, 0.0]) AS b, list_distance([1.0, 2.0], [4.0, 6.0]) AS c, list_inner_product(f, NULL::FLOAT[]) AS e, list_distance(NULL::DOUBLE[], NULL::DOUBLE[]) AS h FROM (SELECT * FROM vectors WHERE len = 3) x ORDER BY id",
+        // As tight as ||: looser than arithmetic, tighter than a comparison.
+        "SELECT id, f || [] <-> f AS a, f <-> d < 3 AS b, 1 - (f <=> f) AS c, 2 * (f <-> d) + 1 AS e, f <-> d IS NULL AS h FROM vectors ORDER BY id",
+        // The nearest, the pairs within a distance, the least distance of each group.
+        "SELECT id, array_distance(v, [1.0, 2.0, 1.0]::FLOAT[3]) AS a FROM (SELECT id, [id * 0.5, id % 3, 1.25]::FLOAT[3] AS v FROM arrays) x ORDER BY v <-> [1.0, 2.0, 1.0]::FLOAT[3], id LIMIT 3",
+        "SELECT x.id AS a, y.id AS b, x.f <-> y.f AS c FROM (SELECT * FROM vectors WHERE len = 3) x JOIN (SELECT * FROM vectors WHERE len = 3) y ON x.id < y.id AND x.f <-> y.f < 4 ORDER BY 1, 2",
+        "SELECT len % 2 AS g, min(f <-> f) AS a, max(list_inner_product(f, f)) AS b FROM vectors WHERE len > 0 GROUP BY len % 2 ORDER BY g",
+        "SELECT id, CASE WHEN len = 3 THEN f <-> [1.0, 2.0, 3.0]::FLOAT[] ELSE -1 END AS a FROM vectors WHERE id IN (1, 6, 9, 10) ORDER BY id",
+    ];
 }

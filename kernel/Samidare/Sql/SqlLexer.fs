@@ -45,12 +45,13 @@ module internal SqlLexer =
     let private singles = "(),.;*+-/%=<>[]{}:"
     let private commentMarks = SearchValues.Create("*/")
 
-    /// The two-character operator at `i`, or null.
+    /// The operator of two characters or three at `i`, or null.
     let private pairAt (dialect: SqlDialect) (text: string) (i: int) =
         if i + 1 >= text.Length then null
         else
             match text.[i], text.[i + 1] with
-            | '<', '=' when dialect.IsSpark && i + 2 < text.Length && text.[i + 2] = '>' -> "<=>"
+            | '<', '=' when i + 2 < text.Length && text.[i + 2] = '>' -> "<=>"
+            | '<', '-' when not dialect.IsSpark && i + 2 < text.Length && text.[i + 2] = '>' -> "<->"
             | '<', '>' -> "<>"
             | '!', '=' -> "!="
             | '<', '=' -> "<="

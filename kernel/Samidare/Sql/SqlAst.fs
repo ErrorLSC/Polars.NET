@@ -79,6 +79,10 @@ type internal SqlBinaryOp =
     /// Spark's `div`: integral division, truncated toward zero (SparkExpression only).
     | IntegerDivide
     | Concat
+    /// `<->`: the Euclidean distance of two lists of numbers.
+    | Distance
+    /// `<=>`: the cosine distance of two lists of numbers (Spark's `<=>` is a comparison: IsDistinctFrom).
+    | CosineDistance
 
 /// An ORDER BY direction: written or left to the default.
 [<RequireQualifiedAccess>]

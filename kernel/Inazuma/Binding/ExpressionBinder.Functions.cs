@@ -127,6 +127,8 @@ internal sealed partial class ExpressionBinder
             // Where a guard is not true there is null, and no failure.
             case ScalarExpr.Function { func: var f, args: [var value, var guard], returnType: var type } when (f.IsCheckedRescale || f.IsCheckedNarrow || f.IsCheckedCast) && !IsTrue(guard):
                 return Guarded(guard, type, always => ScalarExpr.NewFunction(f, Microsoft.FSharp.Collections.ListModule.OfArray([value, always]), type));
+            case ScalarExpr.Function { func: { IsVectorDistance: true } vectors, args: [var one, var other, var guard], returnType: var type } when !IsTrue(guard):
+                return Guarded(guard, type, always => ScalarExpr.NewFunction(vectors, Microsoft.FSharp.Collections.ListModule.OfArray([one, other, always]), type));
             case ScalarExpr.Function { func: { IsAssertCount: true } check, args: [var count, var value, var guard] } when !IsTrue(guard) && TypeOf(value) is { } held:
                 return Guarded(guard, LogicalType.NewArrow(held), always => ScalarExpr.NewFunction(check, Microsoft.FSharp.Collections.ListModule.OfArray([count, value, always]), LogicalType.NewArrow(held)));
             default:

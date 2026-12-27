@@ -530,7 +530,7 @@ module internal SqlParser =
             let t = this.Peek
             (t.Kind = SqlTokenKind.Symbol
              && (t.Text = "=" || t.Text = "<>" || t.Text = "!=" || t.Text = "<" || t.Text = "<=" || t.Text = ">" || t.Text = ">="
-                 || t.Text = "==" || t.Text = "<=>"))
+                 || t.Text = "==" || (t.Text = "<=>" && dialect.IsSpark)))
             || this.IsWord "IS" || this.IsWord "IN" || this.IsWord "BETWEEN" || this.AtPatternWord 0 || this.AtNegatedPredicate()
 
         member this.Binary(minPrecedence: int) : SqlExpr =
@@ -558,6 +558,10 @@ module internal SqlParser =
                     this.Advance() |> ignore
                     let right = this.Binary 6
                     left <- this.Node(SqlExprKind.Binary(SqlBinaryOp.Concat, left, right), start)
+                elif minPrecedence <= 5 && not dialect.IsSpark && (this.IsSymbol "<->" || this.IsSymbol "<=>") then
+                    let op = if this.Advance().Text = "<->" then SqlBinaryOp.Distance else SqlBinaryOp.CosineDistance
+                    let right = this.Binary 6
+                    left <- this.Node(SqlExprKind.Binary(op, left, right), start)
                 elif minPrecedence <= 6 && (this.IsSymbol "+" || this.IsSymbol "-") then
                     let op = if this.Advance().Text = "+" then SqlBinaryOp.Add else SqlBinaryOp.Subtract
                     let right = this.Binary 7

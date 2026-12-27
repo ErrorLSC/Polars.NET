@@ -56,6 +56,8 @@ public static class SqlOracle
                 (5, [4, NULL, 4, -1], ['日本', '', 'a much longer text than twelve bytes'], [0.00, -1.25, 9.75], 3),
                 (6, [NULL, NULL]::INTEGER[], [NULL]::VARCHAR[], [3.10], 0)
             ) v(id, a, s, d, i)) TO '{{dir}}/arrays.parquet' (FORMAT parquet);
+            COPY (SELECT id, len, list_transform(range(len), x -> ((id * 37 + x * 101) % 23 - 11) / 8.0)::FLOAT[] AS f, list_transform(range(len), x -> CASE WHEN id = 8 AND x = 2 THEN 'NaN'::DOUBLE ELSE ((id * 53 + x * 29) % 19 - 9) / 7.0 END)::DOUBLE[] AS d
+                FROM (VALUES (1, 3), (2, 16), (3, 17), (5, 40), (6, 1), (8, 5), (9, 3), (10, 3), (11, 33)) v(id, len)) TO '{{dir}}/vectors.parquet' (FORMAT parquet);
             COPY (SELECT ts::TIMESTAMP_S AS s, ts::TIMESTAMP_MS AS ms, ts AS us FROM days) TO '{{dir}}/units.parquet' (FORMAT parquet);
             COPY (SELECT * FROM (VALUES
                 (1, MAP {'a': 1, 'b': 2}, MAP {1: 'one', 2: 'two'}),
@@ -105,7 +107,7 @@ public static class SqlOracle
         catch (Exception e) when (e is InvalidCastException or ArgumentNullException)
         {
             // (The reader names the column's type "List": the item types are tried in turn.)
-            return Items<int>(reader, column) ?? Items<long>(reader, column) ?? Items<decimal>(reader, column) ?? Items<double>(reader, column)
+            return Items<int>(reader, column) ?? Items<long>(reader, column) ?? Items<decimal>(reader, column) ?? Items<float>(reader, column) ?? Items<double>(reader, column)
                 ?? Items<bool>(reader, column) ?? Items<DateOnly>(reader, column)
                 ?? Lists<int>(reader, column) ?? Lists<long>(reader, column) ?? Lists<decimal>(reader, column)
                 ?? Read<List<List<List<int?>?>?>>(reader, column) ?? throw new InvalidOperationException("A list with a null item of a type not read here: add it", e);
@@ -175,7 +177,8 @@ public static class SqlOracle
                 (_, decimal d) => (double)Unit(d),
                 _ => 0.0,
             };
-            return Math.Abs(x - y) <= unit + 1e-9 * Math.Max(1.0, Math.Max(Math.Abs(x), Math.Abs(y)));
+            // (A FLOAT has 7 digits, and a sum of them is added in the engine's own order.)
+            return Math.Abs(x - y) <= unit + (e is float || a is float ? 1e-6 : 1e-9) * Math.Max(1.0, Math.Max(Math.Abs(x), Math.Abs(y)));
         }
         if (IsExact(e) && IsExact(a)) return ToDecimal(e) == ToDecimal(a);
         return Equals(Normalize(e), Normalize(a));

@@ -120,6 +120,8 @@ module internal ExprTranslator =
             | ObjectListUnfold unfolded -> eval ctx unfolded
             // 1b. Row-level List / Array method or property invocations
             | ListInvocation invocation -> ListTranslator.translateListInvocation eval ctx invocation
+            // 1b'. Two lists taken as vectors (System.Numerics.Tensors)
+            | VectorInvocation invocation -> ListTranslator.translateVectorInvocation eval ctx expr.Type invocation
             // A span method over an array or list (`array.Max()` in C# 14) as Enumerable's.
             | SpanAsEnumerable call -> eval ctx call
 

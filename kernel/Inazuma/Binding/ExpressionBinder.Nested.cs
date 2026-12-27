@@ -1,3 +1,4 @@
+using System.Numerics;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Inazuma.Execution;
@@ -164,6 +165,8 @@ internal sealed partial class ExpressionBinder
                 if (ItemOf(TypeOf(first)) is not { } item || ItemOf(TypeOf(second)) is not { } items || StorageTypes.Carried(item) is null || Together(TypeOf(first), TypeOf(second)) is not { } type) return null;
                 return Made(e, OfAnySize(type), [first, second], target => new ListConcatStep(target, first, second));
             }
+            case ScalarExpr.Function { func: ScalarFunction.VectorDistance { metric: var metric }, args: [var one, var other, var guard], returnType: LogicalType.Arrow { arrowType: (FloatType or DoubleType) and var number } } when IsTrue(guard):
+                return number is FloatType ? Vectors<float>(one, other, metric, number) : Vectors<double>(one, other, metric, number);
             // A list of the row's values, which are of one type.
             case ScalarExpr.Function { func.IsListOf: true, args: var items } when items.Length > 0:
             {
@@ -278,6 +281,33 @@ internal sealed partial class ExpressionBinder
             }
             default:
                 return null;
+        }
+
+        int? Vectors<T>(ScalarExpr one, ScalarExpr other, VectorMetric metric, IArrowType number) where T : unmanaged, IBinaryFloatingPointIeee754<T>
+        {
+            // One that is written out is known here: it is no register (of neither, the first of two is one).
+            T[]? vector = ConstantVector.Of<T>(other);
+            if (vector is null && (vector = ConstantVector.Of<T>(one)) is not null) one = other;
+            int first = Lists(one), second = vector is null ? Lists(other) : None;
+            if (first == None || vector is null && second == None) return None;
+            foreach (int lists in (int[])[first, .. vector is null ? (int[])[second] : []])
+            {
+                if (TypeOf(lists) is NullType) return Literal(LiteralValue.NewNull(LogicalType.NewArrow(number)), e);
+                if (!(ItemOf(TypeOf(lists)) is { } item && (ValueTypes.Same(item, number) || number is DoubleType && item is FloatType))) return null;
+            }
+            VectorMeasure measure = metric.IsEuclidean ? VectorMeasure.Distance : metric.IsInnerProduct ? VectorMeasure.InnerProduct : VectorMeasure.CosineSimilarity;
+            return Failing(e, number, vector is null ? [first, second] : [first], true, true, 0, node, (target, active, shown) => new VectorStep<T>(target, first, second, vector, measure, active!, shown));
+
+            // Lists of floats taken as ones of doubles are widened by the step, a vector at a time: not all of a block's as a column of their own.
+            int Lists(ScalarExpr lists)
+            {
+                if (number is DoubleType && lists is ScalarExpr.Function { func.IsListEval: true, args: [var narrow, ScalarExpr.Cast { expr: ScalarExpr.Column { name: "" }, targetType: LogicalType.Arrow { arrowType: DoubleType } }] })
+                {
+                    int register = Bind(narrow, node);
+                    if (register == None || ItemOf(TypeOf(register)) is FloatType) return register;
+                }
+                return Bind(lists, node);
+            }
         }
 
         int? OfSize(ScalarExpr value, FixedSizeListType to, bool strict)

@@ -263,6 +263,43 @@ internal sealed unsafe class ListOfSizeStep(int target, int lists, int size, Act
     }
 }
 
+/// <summary>
+/// What <paramref name="measure"/> says of the vectors of two registers, or of one register (<paramref name="others"/> -1) and a vector that is the same for every
+/// row (<paramref name="vector"/>). Two of different lengths, or one with a null item, fail the query on the rows of <paramref name="active"/>.
+/// </summary>
+internal sealed unsafe class VectorStep<T>(int target, int lists, int others, T[]? vector, VectorMeasure measure, ActiveRows active, ScalarExpr shown) : CheckedStep(target, active, shown)
+    where T : unmanaged, IBinaryFloatingPointIeee754<T>
+{
+    protected override int[] Inputs => vector is null ? [lists, others] : [lists];
+
+    public override bool TakesSelection => true;
+
+    protected override ColumnBlock Compute(Worker worker, out ulong* failed) => vector is null
+        ? ListBlocks.Measure<T>(worker.Registers[lists], worker.Registers[others], measure, worker.Wanted, worker.Scratch, out failed)
+        : ListBlocks.Measure<T>(worker.Registers[lists], vector, measure, worker.Wanted, worker.Scratch, out failed);
+
+    protected override Exception Error(string message) => new InvalidOperationException(message);
+
+    protected override string Failure(Worker worker, int row) => Wrong(worker, row).What;
+
+    protected override string Message(Worker worker, int row, ScalarExpr computed)
+    {
+        var (what, advice) = Wrong(worker, row);
+        return $"{what}: {ExactExpressions.Text(computed)}. {advice}";
+    }
+
+    private (string What, string Advice) Wrong(Worker worker, int row)
+    {
+        var (count, firstNull) = ListBlocks.CountOf(worker.Registers[lists], row);
+        var (otherCount, otherNull) = vector is null ? ListBlocks.CountOf(worker.Registers[others], row) : (vector.Length, -1);
+        string what = measure switch { VectorMeasure.Distance => "distance", VectorMeasure.InnerProduct => "inner product", _ => "cosine similarity" };
+        return count != otherCount
+            ? ($"A vector of {count} items and one of {otherCount} have no {what}", "Leave the rows of another length out before it is computed (WHERE len(v) = ...).")
+            : ($"Item {(firstNull >= 0 ? firstNull : otherNull) + 1} of a vector of {count} is NULL, and without it there is no {what}",
+                "Leave such rows out before it is computed (WHERE len(list_filter(v, x -> x IS NULL)) = 0), or give the item a value (list_transform(v, x -> coalesce(x, 0))).");
+    }
+}
+
 /// <summary>The dates of times of <paramref name="type"/>.</summary>
 internal sealed unsafe class DateStep(int target, int times, TimestampType type, ActiveRows? active, ScalarExpr shown) : CheckedStep(target, active, shown)
 {

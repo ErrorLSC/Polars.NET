@@ -74,6 +74,10 @@ module ScalarExprOps =
     let checkedCast (target: LogicalType) (guard: ScalarExpr) (value: ScalarExpr) : ScalarExpr =
         ScalarExpr.Function(ScalarFunction.CheckedCast, [ value; guard ], target)
 
+    /// ScalarFunction.VectorDistance of two lists of `item` (Float32 or Float64), raising only where `guard` is true.
+    let vectorDistance (metric: VectorMetric) (item: LogicalType) (guard: ScalarExpr) (first: ScalarExpr) (second: ScalarExpr) : ScalarExpr =
+        ScalarExpr.Function(ScalarFunction.VectorDistance metric, [ first; second; guard ], item)
+
     /// A count (`Count`, `LongCount`) as the type its method returns, Int32 or Int64, where the engine counts in an unsigned
     /// integer of its own: a strict Cast, so that a count past Int32's range fails the query as .NET's Count throws
     /// (SEMANTICS.md, Casts). A count of another type is left as it is.
@@ -457,7 +461,7 @@ module ScalarExprOps =
     let mapKeysNeverNull (args: ScalarExpr list) : bool = mapKeys args |> List.forall mapKeyNeverNull
 
     /// Whether evaluating the expression may fail the query (SEMANTICS.md, Exceptional cases): a raising function
-    /// (CheckedNarrow, CheckedRescale, CheckedCast, CheckedDivide, RequireListed, AssertCount), a `MapOf` one of whose
+    /// (CheckedNarrow, CheckedRescale, CheckedCast, CheckedDivide, RequireListed, AssertCount, VectorDistance), a `MapOf` one of whose
     /// keys may be null, a checked sum, or a user function, which
     /// may throw. Passes never move such an expression to rows its plan position does not reach (below a filter or a join).
     let rec raises (expr: ScalarExpr) : bool =
@@ -468,6 +472,7 @@ module ScalarExprOps =
                               | ScalarFunction.CheckedCast
                               | ScalarFunction.CheckedDivide _
                               | ScalarFunction.RequireListed _
+                              | ScalarFunction.VectorDistance _
                               | ScalarFunction.AssertCount _),
                               _,
                               _)

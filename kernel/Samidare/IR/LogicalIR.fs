@@ -584,6 +584,11 @@ type ScalarFunction =
     /// `[first; second]`, lists of items of one type: the items of the first and behind them those of the second, every
     /// one (SQL's `a || b` of lists, list_concat). Null where either list is null.
     | ListConcat
+    /// `[first; second; guard]` over two lists of Float32 or two of Float64 items, the vectors: what the metric says of
+    /// them, of the items' type. Null where either is null, and on every row whose guard is not true (false or null). On a
+    /// guarded row two vectors of different lengths, or one with a null item, fail the query with
+    /// `QueryErrorKind.InvalidOperation`. See SEMANTICS.md, Vectors and Guards. It has an effect, as AssertCount.
+    | VectorDistance of metric: VectorMetric
     | ListAny
     | ListAll
     /// The elements of a list (the first argument) a condition of each (the second, read as `Column ""`) holds for.
@@ -883,6 +888,9 @@ type ScalarFunction =
         | ScalarFunction.ListIntersection -> "list_intersection"
         | ScalarFunction.ListUnion -> "list_union"
         | ScalarFunction.ListConcat -> "list_concat"
+        | ScalarFunction.VectorDistance VectorMetric.Euclidean -> "vector_distance"
+        | ScalarFunction.VectorDistance VectorMetric.CosineSimilarity -> "vector_cosine_similarity"
+        | ScalarFunction.VectorDistance VectorMetric.InnerProduct -> "vector_inner_product"
         | ScalarFunction.ListDifference -> "list_difference"
         | ScalarFunction.ListAny -> "list_any"
         | ScalarFunction.ListAll -> "list_all"
@@ -1077,6 +1085,9 @@ type ScalarFunction =
         | "list_intersection" -> ScalarFunction.ListIntersection
         | "list_union" -> ScalarFunction.ListUnion
         | "list_concat" -> ScalarFunction.ListConcat
+        | "vector_distance" -> ScalarFunction.VectorDistance VectorMetric.Euclidean
+        | "vector_cosine_similarity" -> ScalarFunction.VectorDistance VectorMetric.CosineSimilarity
+        | "vector_inner_product" -> ScalarFunction.VectorDistance VectorMetric.InnerProduct
         | "list_difference" -> ScalarFunction.ListDifference
         | "list_any" -> ScalarFunction.ListAny
         | "list_all" -> ScalarFunction.ListAll

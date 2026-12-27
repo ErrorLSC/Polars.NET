@@ -1,6 +1,8 @@
 using Kaminari.Inazuma;
+using Kaminari.Inazuma.Binding;
 using Kaminari.Inazuma.Files;
 using Kaminari.Samidare;
+using Kaminari.Samidare.IR;
 using Kaminari.Samidare.Sql;
 using Polars.CSharp.Linq.Tests.Sql;
 
@@ -44,6 +46,7 @@ public sealed class SqlFunctionTests : IClassFixture<SqlFunctionTests.SqlData>
     [MemberData(nameof(SqlCases.MapKeys), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.Arrays), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.PartitionLists), MemberType = typeof(SqlCases))]
+    [MemberData(nameof(SqlCases.Vectors), MemberType = typeof(SqlCases))]
     public void GivesDuckDBsRows(string sql)
     {
         List<object?[]> actual = Rows(sql);
@@ -85,6 +88,53 @@ public sealed class SqlFunctionTests : IClassFixture<SqlFunctionTests.SqlData>
     {
         string? difference = SqlOracle.Difference(SqlOracle.DuckDbRows(_tables.Directory, sql), Rows(sql));
         Assert.True(difference is null, difference);
+    }
+
+    /// <summary>
+    /// Two vectors of different lengths and a vector with a NULL item fail the query by name, where a row that is reached has them: not one a filter beneath
+    /// leaves out, one of another branch, or one whose vector is NULL.
+    /// </summary>
+    [Fact]
+    public void AVectorWithoutADistance_FailsWhereItIsReached()
+    {
+        const string Three = "(VALUES (1, [1.0, 2.0]::FLOAT[]), (2, [1.0, NULL]::FLOAT[]), (3, [1.0]::FLOAT[]), (4, NULL)) v(id, f)";
+        string Failure(string sql) => Assert.Throws<InvalidOperationException>(() => Rows(sql)).Message;
+        void Gives(List<object?[]> expected, string sql) => Assert.Null(SqlOracle.Difference(expected, Rows(sql)));
+        Assert.StartsWith("A vector of 1 items and one of 2 have no distance: vector_distance(", Failure($"SELECT f <-> [1.0, 1.0]::FLOAT[] FROM {Three} WHERE id <> 2"));
+        Assert.EndsWith("Leave the rows of another length out before it is computed (WHERE len(v) = ...).", Failure($"SELECT f <-> [1.0, 1.0]::FLOAT[] FROM {Three} WHERE id <> 2"));
+        Assert.StartsWith("Item 2 of a vector of 2 is NULL, and without it there is no cosine similarity: ", Failure($"SELECT list_cosine_distance(f, f) FROM {Three}"));
+        Assert.StartsWith("Item 2 of a vector of 2 is NULL, and without it there is no inner product: ", Failure($"SELECT list_inner_product([1.0, NULL]::FLOAT[], [1.0, 2.0]::FLOAT[]) FROM {Three}"));
+        // What the messages say to write works.
+        Gives([[1, 1f]], $"SELECT id, f <-> [1.0, 1.0]::FLOAT[] FROM {Three} WHERE len(f) = 2 AND len(list_filter(f, x -> x IS NULL)) = 0 ORDER BY id");
+        Gives([[1, 1f], [2, 0f], [4, null]], $"SELECT id, list_transform(f, x -> coalesce(x, 1)) <-> [1.0, 1.0]::FLOAT[] FROM {Three} WHERE id <> 3 ORDER BY id");
+        Gives([[1, 1f], [2, null], [3, null], [4, null]], $"SELECT id, CASE WHEN id = 1 THEN f <-> [1.0, 1.0]::FLOAT[] END FROM {Three} ORDER BY id");
+        Gives([[1]], $"SELECT id FROM {Three} WHERE id = 1 AND f <-> [1.0, 1.0]::FLOAT[] < 2");
+        Assert.Throws<InvalidOperationException>(() => Rows($"SELECT id FROM {Three} WHERE id < 3 AND f <-> [1.0, 1.0]::FLOAT[] < 2"));
+        // The similarity of a vector with a NaN, or of zeros, is NaN, as .NET says, and so is the distance: the largest, behind every other (DuckDB: -1 and 2).
+        Gives([[float.NaN, float.NaN, float.NaN]], "SELECT f <=> f, list_cosine_similarity(z, z), z <=> f FROM (SELECT [1.0, 'NaN'::FLOAT]::FLOAT[] AS f, [0.0, 0.0]::FLOAT[] AS z) x");
+        // Two fixed sizes are told apart before the query runs.
+        Assert.Contains("two vectors of one length, not of 2 items and of 3", Assert.Throws<SqlException>(() => Rows("SELECT [1, 2]::FLOAT[2] <-> [1, 2, 3]::FLOAT[3]")).Message);
+        Assert.Contains("list_distance() takes two lists of numbers, not", Assert.Throws<SqlException>(() => Rows("SELECT list_distance(s, s) FROM arrays")).Message);
+    }
+
+    /// <summary>A vector written out in a query is known when the plan is bound, of whatever numbers it is written and cast to: not made anew for every row. One of the row's values, or with a NULL, is.</summary>
+    [Theory]
+    [InlineData("[0.1, -2, 3]::REAL[]", new[] { 0.1f, -2, 3 })]
+    [InlineData("[0.1, -2.5, 3.25]::REAL[3]", new[] { 0.1f, -2.5f, 3.25f })]
+    [InlineData("[1e-3, 2, 16777217]::REAL[]", new[] { 1e-3f, 2, 16777216 })]
+        [InlineData("[0.1, -2, 3]", new[] { 0.1, -2, 3 })]
+    [InlineData("[0.1, -2, 3]::DOUBLE[3]", new[] { 0.1, -2, 3 })]
+    [InlineData("[1, 2, 3]", new double[] { 1, 2, 3 })]
+    [InlineData("[1e-3, -2]", new[] { 1e-3, -2 })]
+    [InlineData("[0.1::REAL, 2]::DOUBLE[]", new[] { (double)0.1f, 2 })]
+    [InlineData("[id, 1.0]", null)]
+    [InlineData("[NULL, 1.0]::REAL[]", null)]
+    public void AVectorWrittenOut_IsKnownWhenThePlanIsBound(string written, Array? numbers)
+    {
+        var (plan, _, _) = SqlFrontend.Plan(_tables.Catalog, new MemoryBatchSourceTests.Backend(), $"SELECT f <-> {written} FROM vectors");
+        ScalarExpr vector = ((ScalarExpr.Function)((LogicalPlan.Project)plan).projections.Head.Item2).args[1];
+        Assert.Equal(numbers as float[], ConstantVector.Of<float>(vector));
+        Assert.Equal(numbers as double[], ConstantVector.Of<double>(vector));
     }
 
     /// <summary>element_at is a map's value, map_contains_key whether it has a key, map() a map of computed keys and values; map_keys and map_values are lists.</summary>

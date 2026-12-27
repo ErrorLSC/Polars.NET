@@ -65,8 +65,15 @@ module internal SqlExpressions =
     let private distributionNames = set [ "ntile"; "percent_rank"; "cume_dist" ]
     /// Window functions reading other rows' values.
     let private navigationNames = set [ "lag"; "lead"; "first_value"; "last_value" ]
+    /// Functions of two lists of numbers, taken as vectors.
+    let private vectorNames =
+        set [ "list_distance"; "list_cosine_similarity"; "list_cosine_distance"; "list_inner_product"; "list_dot_product"; "list_negative_inner_product"; "list_negative_dot_product"
+              "array_distance"; "array_cosine_similarity"; "array_cosine_distance"; "array_inner_product"; "array_dot_product"; "array_negative_inner_product"; "array_negative_dot_product" ]
+
     let private scalarNames =
-        set [ "abs"; "round"; "upper"; "lower"; "substr"; "substring"; "left"; "right"; "concat"; "coalesce"; "nullif"; "length"; "char_length"; "isnan"; "grouping"
+        vectorNames
+        + set
+            [ "abs"; "round"; "upper"; "lower"; "substr"; "substring"; "left"; "right"; "concat"; "coalesce"; "nullif"; "length"; "char_length"; "isnan"; "grouping"
               "map"; "element_at"; "map_contains_key"; "map_contains"; "cardinality"; "map_keys"; "map_values"
               "character_length"; "octet_length"; "trim"; "ltrim"; "rtrim"; "replace"; "strpos"; "instr"; "lpad"; "rpad"; "reverse"; "starts_with"; "ends_with"
               "contains"; "concat_ws"; "split_part"; "ifnull"; "greatest"; "least"
@@ -634,6 +641,9 @@ module internal SqlExpressions =
                 // SQL's || is null when an operand is (the IR's StringConcat reads null as the empty string).
                 let anyNull = ScalarExpr.Binary(BinaryOp.Or, ScalarExpr.Unary(UnaryOp.IsNull, l.Expr), ScalarExpr.Unary(UnaryOp.IsNull, r.Expr))
                 value (ScalarExpr.Conditional(anyNull, lit (LiteralValue.Null LogicalTypes.String), ScalarExpr.Binary(BinaryOp.StringConcat, l.Expr, r.Expr))) LogicalTypes.String
+
+        | SqlExprKind.Binary((SqlBinaryOp.Distance | SqlBinaryOp.CosineDistance) as op, left, right) ->
+            if op = SqlBinaryOp.Distance then ofVectors binder "<->" "distance" [ left; right ] else ofVectors binder "<=>" "cosine_distance" [ left; right ]
 
         | SqlExprKind.Binary(op, left, right) -> arithmetic binder span op (bind binder left) (bind binder right) left.Span right.Span
 
@@ -1696,10 +1706,45 @@ module internal SqlExpressions =
                 value (ScalarExpr.Function(ScalarFunction.ListEval, [ l.Expr; made.Expr ], t)) t
         | _ -> fail binder list.Span $"{name}() takes a list, not {SqlTypes.display l.Type}" None
 
+    /// What a function says of two lists of numbers taken as vectors: of REAL items both a REAL, else a DOUBLE. NULL for a NULL list; two lists of
+    /// different lengths and a NULL item fail the query. `shown` is what is written, `measure` the function's name without what it is a function of.
+    and private ofVectors (binder: SqlBinder) (shown: string) (measure: string) (arguments: SqlExpr list) : SqlValue =
+        let vectors = bindTogether binder "measure" arguments
+        let itemOf (e: SqlExpr) (v: SqlValue) =
+            match SqlTypes.classify v.Type with
+            | SqlTypeClass.Null -> None
+            | SqlTypeClass.List item when SqlTypes.isNumeric item || SqlTypes.isNull item -> Some item
+            | _ -> fail binder e.Span $"{shown} takes two lists of numbers, not {SqlTypes.display v.Type}" (if shown.StartsWith '<' then None else Some "A vector is a list of REAL or DOUBLE items: REAL[3], DOUBLE[].")
+        let items = List.map2 itemOf arguments vectors
+        let isFloat (item: LogicalType option) = match item |> Option.map SqlTypes.classify with None | Some(SqlTypeClass.Floating 32) -> true | _ -> false
+        let t = if items |> List.exists Option.isSome && items |> List.forall isFloat then LogicalTypes.Float32 else LogicalTypes.Float64
+        match vectors |> List.map (fun v -> SqlTypes.fixedSize v.Type) with
+        | [ Some x; Some y ] when x <> y ->
+            fail binder arguments.[1].Span $"{shown} takes two vectors of one length, not of {x} items and of {y}" None
+        | _ -> ()
+        if items |> List.exists Option.isNone then nullOf t
+        else
+            let lists = List.map2 (fun (e: SqlExpr) v -> (convert binder e.Span v (LogicalType.ListOf t)).Expr) arguments vectors
+            let measured metric = ScalarExprOps.vectorDistance metric t ScalarExprOps.unguarded lists.[0] lists.[1]
+            let expr =
+                match measure with
+                | "distance" -> measured VectorMetric.Euclidean
+                | "cosine_similarity" -> measured VectorMetric.CosineSimilarity
+                | "cosine_distance" ->
+                    let one = lit (if t = LogicalTypes.Float32 then LiteralValue.Float32 1.0f else LiteralValue.Float64 1.0)
+                    ScalarExpr.Binary(BinaryOp.Subtract, one, measured VectorMetric.CosineSimilarity)
+                | "inner_product" | "dot_product" -> measured VectorMetric.InnerProduct
+                | _ -> ScalarExpr.Unary(UnaryOp.Negate, measured VectorMetric.InnerProduct)
+            value expr t
+
     and private scalarFunction (binder: SqlBinder) (span: SqlSpan) (name: string) (call: SqlFunctionCall) : SqlValue =
         if call.Distinct then fail binder span $"DISTINCT is for aggregates, not {name}()" None
         if call.Star then fail binder span $"{name}(*) is not a function call; only count(*) is" None
-        if itemNames.Contains name then ofItems binder span name call else
+        if itemNames.Contains name then ofItems binder span name call
+        elif vectorNames.Contains name then
+            if call.Arguments.Length <> 2 then fail binder span $"{name}() takes 2 argument(s), not {call.Arguments.Length}" None
+            ofVectors binder $"{name}()" (name.Substring(name.IndexOf '_' + 1)) call.Arguments
+        else
         // (Values that only meet, or are asked for by a key or a number, keep their type; one without items takes the others'.)
         let args =
             match name with

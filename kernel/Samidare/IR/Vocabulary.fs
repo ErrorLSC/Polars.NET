@@ -53,6 +53,16 @@ type DivisionKind =
     /// The remainder of the truncated division: it carries the dividend's sign (-7 % 2 = -1, 7 % -3 = 1).
     | Remainder
 
+/// What a ScalarFunction.VectorDistance computes of two vectors.
+[<RequireQualifiedAccess>]
+type VectorMetric =
+    /// The root of the sum of the squares of the differences (L2).
+    | Euclidean
+    /// The inner product over the product of the lengths, from -1 to 1.
+    | CosineSimilarity
+    /// The sum of the products (the dot product).
+    | InnerProduct
+
 /// Tie-breaking method for Rank
 [<RequireQualifiedAccess>]
 type RankMethod =

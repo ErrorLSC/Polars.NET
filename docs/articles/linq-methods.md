@@ -394,8 +394,10 @@ See [Enums](/articles/linq#enums) in Query Semantics.
 | Sorting | `Order()`, `OrderDescending()`, `OrderBy(x => x)`, `OrderByDescending(x => x)` |
 | Two lists | `Union`, `Intersect`, `Except` |
 | Text | `string.Join(sep, list)` |
+| Vectors (`float[]`, `double[]`) | `TensorPrimitives.Distance(x.V, q)`, `CosineSimilarity(x.V, q)`, `Dot(x.V, q)` |
 
 * `Union`, `Intersect` and `Except` are native between two list columns. With an in-memory operand they run on the client.
+* `TensorPrimitives` is that of `System.Numerics.Tensors`; `q` is another list column or an array the query captures. Two vectors of different lengths fail the query, as they throw in .NET. The last digits may differ from .NET's.
 * A predicate that reads the row beside the element (`x.Tags.Count(t => t == x.Name)`) runs in .NET.
 
 A list of objects (records, classes, anonymous objects, tuples) is a list of structs, read by the members of its elements:

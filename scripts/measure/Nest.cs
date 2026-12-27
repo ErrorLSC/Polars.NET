@@ -62,7 +62,8 @@ static unsafe class Nest
             case "items": Items(data); break;
             case "sum": Sum(data); break;
             case "key": Key(data); break;
-            default: throw new ArgumentException($"no '{what}': carry, map, mapq, items, sum, key, look");
+            case "vectors": Vectors(); break;
+            default: throw new ArgumentException($"no '{what}': carry, map, mapq, items, sum, key, vectors, look");
         }
     }
 
@@ -701,6 +702,95 @@ static unsafe class Nest
                     Console.WriteLine($"items {name,-6} {from}, {rows} rows  T{o,-3} blocks of {block,5} rows, morsels of {most,10} items  {median,8:F2} ms  {median * 1e6 / items,6:F3} ns/item");
                 }
             }
+        }
+    }
+
+    // ---- vectors ---------------------------------------------------------------------------------------------------------------
+
+    // ROWS vectors of DIMS floats against one written out: SQL whole on the engine, beside .NET's kernel over the same memory on one thread.
+    private static void Vectors()
+    {
+        int rows = Env("ROWS", 100_000), dims = Env("DIMS", 768), size = Env("BATCH", 8192);
+        Schema schema = new([new Field("id", Int64Type.Default, false), new Field("v", new ListType(FloatType.Default), true)], null);
+        List<RecordBatch> batches = [];
+        var pool = PooledArrowAllocator.Instance;
+        Random random = new(1);
+        for (int first = 0; first < rows; first += size)
+        {
+            int n = Math.Min(size, rows - first);
+            ArrowBuffer.Builder<long> ids = new(n);
+            ArrowBuffer.Builder<int> offsets = new(n + 1);
+            ArrowBuffer.Builder<float> values = new(n * dims);
+            offsets.Append(0);
+            for (int r = 0; r < n; r++)
+            {
+                ids.Append(first + r);
+                for (int j = 0; j < dims; j++) values.Append(random.NextSingle() - 0.5f);
+                offsets.Append((r + 1) * dims);
+            }
+            ArrayData child = new(FloatType.Default, n * dims, 0, 0, [ArrowBuffer.Empty, values.Build(pool)]);
+            batches.Add(new(schema, [new Int64Array(ids.Build(pool), ArrowBuffer.Empty, n, 0, 0), new ListArray(new ArrayData(schema.GetFieldByName("v").DataType, n, 0, 0, [ArrowBuffer.Empty, offsets.Build(pool)], [child]))], n));
+        }
+        float[] looked = [.. Enumerable.Range(0, dims).Select(_ => random.NextSingle() - 0.5f)];
+        string text = "[" + string.Join(", ", looked.Select(static x => x.ToString("F8", System.Globalization.CultureInfo.InvariantCulture))) + "]";
+        double gigabytes = 4.0 * rows * dims / 1e9;
+        foreach (string measure in (string[])["distance", "cosine_distance", "inner_product"])
+        {
+            float least = 0;
+            Report($"kernel {measure}", 1, () =>
+            {
+                foreach (RecordBatch batch in batches)
+                {
+                    ReadOnlySpan<float> all = ((FloatArray)((ListArray)batch.Column(1)).Values).Values;
+                    for (int r = 0; r < batch.Length; r++)
+                    {
+                        ReadOnlySpan<float> v = all.Slice(r * dims, dims);
+                        least = Math.Min(least, measure switch { "distance" => System.Numerics.Tensors.TensorPrimitives.Distance<float>(v, looked), "inner_product" => System.Numerics.Tensors.TensorPrimitives.Dot<float>(v, looked), _ => 1 - System.Numerics.Tensors.TensorPrimitives.CosineSimilarity<float>(v, looked) });
+                    }
+                }
+            });
+        }
+        Kaminari.Samidare.Sql.SqlCatalog catalog = new();
+        catalog.Register("docs", new Kaminari.Inazuma.MemoryBatchSource("docs", schema, batches));
+        (string Name, string Sql)[] asked =
+        [
+            ("sum of the lengths", "SELECT sum(len(v)) FROM docs"),
+            ("least distance", $"SELECT min(list_distance(v, {text}::REAL[])) FROM docs"),
+            ("least cosine distance", $"SELECT min(list_cosine_distance(v, {text}::REAL[])) FROM docs"),
+            ("nearest 10", $"SELECT id, list_distance(v, {text}::REAL[]) AS d FROM docs ORDER BY d LIMIT 10"),
+            ("nearest 10, of DOUBLEs", $"SELECT id, list_distance(v, {text}) AS d FROM docs ORDER BY d LIMIT 10"),
+            ("nearest 10 to a row's", "SELECT x.id, list_distance(x.v, y.v) AS d FROM docs x CROSS JOIN (SELECT v FROM docs WHERE id = 7) y ORDER BY d LIMIT 10"),
+        ];
+        foreach (var (name, sql) in asked)
+        {
+            if (Environment.GetEnvironmentVariable("ONLY") is { } only && !name.Contains(only)) continue;
+            foreach (int threads in (Environment.GetEnvironmentVariable("T") ?? "1,16").Split(',').Select(int.Parse))
+            {
+                long start = Stopwatch.GetTimestamp();
+                var (plan, sources, inOrder) = SqlFrontend.Plan(catalog, Backend.Instance, sql);
+                double planned = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+                start = Stopwatch.GetTimestamp();
+                var query = Kaminari.Inazuma.CompiledQuery.Create(plan, sources, new(Threads: threads), inOrder);
+                double bound = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+                Report(name, threads, () =>
+                {
+                    using Kaminari.Inazuma.IBatchStream stream = query.Execute();
+                    while (stream.ReadNextRecordBatch() is { } batch) batch.Dispose();
+                }, $"planned {planned:F1} ms, bound {bound:F1} ms");
+            }
+        }
+
+        void Report(string name, int threads, Action run, string more = "")
+        {
+            List<double> times = [];
+            for (var w = Stopwatch.StartNew(); w.Elapsed.TotalSeconds < 1.5 || times.Count < 5;)
+            {
+                long t = Stopwatch.GetTimestamp();
+                run();
+                times.Add(Stopwatch.GetElapsedTime(t).TotalMilliseconds);
+            }
+            double median = times.Skip(times.Count / 3).Order().ElementAt((times.Count - times.Count / 3) / 2);
+            Console.WriteLine($"vectors {name,-24} {rows} x {dims}  T{threads,-3} {median,9:F2} ms  {gigabytes / median * 1e3,6:F1} GB/s  {more}");
         }
     }
 
