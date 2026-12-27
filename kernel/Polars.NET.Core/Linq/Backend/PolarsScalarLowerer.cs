@@ -523,6 +523,7 @@ internal static class PolarsScalarLowerer
             // IR List keeps the input's order (an order-observing aggregate): the streaming engine reorders otherwise.
             AggKind.Tags.List => PolarsWrapper.Implode(input, maintainOrder: true),
             AggKind.Tags.Len => PolarsWrapper.Len(),
+            AggKind.Tags.Regression => throw new NotSupportedException("Covariances, correlations and regressions (corr, covar_pop, regr_slope, ...) have no form on the Polars backend."),
             AggKind.Tags.BitAnd or AggKind.Tags.BitOr or AggKind.Tags.BitXor => throw new NotSupportedException("The bits of a group's integers put together (bit_and, bit_or, bit_xor) have no form on the Polars backend."),
             _ => throw new ArgumentOutOfRangeException(nameof(kind)),
         };

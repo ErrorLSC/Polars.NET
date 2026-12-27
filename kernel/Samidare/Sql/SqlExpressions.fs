@@ -117,7 +117,8 @@ module internal SqlExpressions =
     let private aggregateNames =
         set [ "count"; "sum"; "avg"; "min"; "max"; "stddev"; "stddev_samp"; "stddev_pop"; "variance"; "var_samp"; "var_pop"
               "median"; "quantile_cont"; "quantile_disc"; "bool_and"; "bool_or"; "every"; "any_value"; "count_if"; "bit_and"; "bit_or"; "bit_xor"; "approx_count_distinct"; "array_agg"; "list"; "string_agg"; "listagg"; "group_concat"
-              "arg_min"; "arg_max"; "min_by"; "max_by"; "mode" ]
+              "arg_min"; "arg_max"; "min_by"; "max_by"; "mode"; "first"; "last"
+              "corr"; "covar_pop"; "covar_samp"; "regr_count"; "regr_slope"; "regr_intercept"; "regr_r2"; "regr_avgx"; "regr_avgy"; "regr_sxx"; "regr_syy"; "regr_sxy" ]
     /// Aggregates that are a list of the group's values, or made of one: FILTER, DISTINCT and ORDER BY inside the call say which rows it is of and in which order.
     let private listNames = set [ "array_agg"; "list"; "string_agg"; "listagg"; "group_concat" ]
     let private rankNames = set [ "rank"; "dense_rank"; "row_number" ]
@@ -1498,7 +1499,8 @@ module internal SqlExpressions =
             | None -> call
             // (A list is of the rows the condition holds for alone: a null in place of the others would be an item. Joined
             // texts are a list's.)
-            | Some _ when listNames.Contains name -> call
+            // (The first or the last value is that of such a row, and may be a null of its own.)
+            | Some _ when listNames.Contains name || name = "first" || name = "last" -> call
             | Some condition ->
                 if not (aggregateNames.Contains name) then fail binder condition.Span $"FILTER is for aggregates, not {name}()" None
                 let kept (x: SqlExpr) = { Kind = SqlExprKind.Case(None, [ condition, x ], None); Span = x.Span }
@@ -1731,6 +1733,60 @@ module internal SqlExpressions =
             else
                 if distinct then fail binder span "any_value(DISTINCT ...) with ORDER BY is not supported" (Some "Leave DISTINCT out: one value is taken.")
                 value (ScalarExpr.Aggregation(AggKind.FirstNonNull, Some(ScalarExpr.SortBy(v.Expr, orders |> List.map (fun ((order, _), _) -> order))), false)) v.Type
+        | "first"
+        | "last" ->
+            // The value of the group's first or last row, NULL or not: in the order of the rows, or in the one written inside the call; with FILTER of
+            // the rows its condition holds for.
+            if distinct then fail binder span $"{name}(DISTINCT ...) is not supported" (Some "Leave DISTINCT out: one value is taken.")
+            let v = single ()
+            let kept = kept ()
+            let ofRows (e: ScalarExpr) (t: LogicalType) = match kept with Some condition -> ScalarExpr.Function(ScalarFunction.Filter, [ e; condition ], t) | None -> e
+            let values = ofRows v.Expr v.Type
+            let values = if orders.IsEmpty then values else ScalarExpr.SortBy(values, orders |> List.map (fun ((order, key), _) -> { order with Expr = ofRows order.Expr key.Type }))
+            value (ScalarExpr.Aggregation((if name = "first" then AggKind.First else AggKind.Last), Some values, false)) v.Type
+        | "corr"
+        | "covar_pop"
+        | "covar_samp"
+        | "regr_count"
+        | "regr_slope"
+        | "regr_intercept"
+        | "regr_r2"
+        | "regr_avgx"
+        | "regr_avgy"
+        | "regr_sxx"
+        | "regr_syy"
+        | "regr_sxy" ->
+            // Of pairs of numbers, y first: a row without either is passed over.
+            if distinct then fail binder span $"{name}(DISTINCT ...) is not supported" (Some "Take each pair once in a subquery: SELECT DISTINCT y, x FROM ...")
+            match call.Arguments with
+            | [ y; x ] ->
+                let number (a: SqlExpr) =
+                    let v = bind binder a
+                    expectNumeric binder a.Span $"{name}()" v
+                    v
+                let y, x = number y, number x
+                if name = "regr_count" then
+                    let has (v: SqlValue) = ScalarExpr.Unary(UnaryOp.IsNotNull, v.Expr)
+                    let counted = ScalarExpr.Conditional(ScalarExpr.Binary(BinaryOp.And, has y, has x), lit (LiteralValue.Int32 1), lit (LiteralValue.Null LogicalTypes.Int32))
+                    value (asBigint (ScalarExpr.Aggregation(AggKind.Count, Some counted, false))) LogicalTypes.Int64
+                else
+                    let measure =
+                        match name with
+                        | "corr" -> PairMeasure.Correlation
+                        | "covar_pop" -> PairMeasure.Covariance
+                        | "covar_samp" -> PairMeasure.SampleCovariance
+                        | "regr_slope" -> PairMeasure.Slope
+                        | "regr_intercept" -> PairMeasure.Intercept
+                        | "regr_r2" -> PairMeasure.Determination
+                        | "regr_avgx" -> PairMeasure.MeanX
+                        | "regr_avgy" -> PairMeasure.MeanY
+                        | "regr_sxx" -> PairMeasure.SquaresX
+                        | "regr_syy" -> PairMeasure.SquaresY
+                        | _ -> PairMeasure.Products
+                    let part (field: string) (v: SqlValue) = ScalarExpr.Alias(ScalarExpr.Cast(v.Expr, LogicalTypes.Float64, false), field)
+                    let pair = ScalarExpr.Function(ScalarFunction.AsStruct, [ part "y" y; part "x" x ], LogicalType.Unknown)
+                    value (ScalarExpr.Aggregation(AggKind.Regression measure, Some pair, false)) LogicalTypes.Float64
+            | args -> fail binder span $"{name}() takes two arguments (y and x), not {args.Length}" None
         | "arg_min"
         | "min_by"
         | "arg_max"
@@ -1996,8 +2052,12 @@ module internal SqlExpressions =
             match call.OrderBy with
             | first :: _ when not whole -> fail binder first.Span $"ORDER BY inside {name}() is not supported beside an order of its window" inside
             | _ -> ()
+            let ofARow = (name = "first" || name = "last")
+            match call.Filter with
+            | Some condition when ofARow && not whole -> fail binder condition.Span $"FILTER of {name}() over the rows up to each row, or over a frame, is not supported" (Some $"Use {name}_value(...) IGNORE NULLS over CASE WHEN ... THEN ... END, which passes over the values that are NULL too.")
+            | _ -> ()
             // Over the whole partition the window's order is that of the rows the call reads, behind its own.
-            let call = if whole && listNames.Contains name then { call with OrderBy = call.OrderBy @ window.OrderBy } else call
+            let call = if whole && (listNames.Contains name || ofARow) then { call with OrderBy = call.OrderBy @ window.OrderBy } else call
             let over = aggregate inWindow span name call
             // Over the whole partition an aggregate reads no order.
             value (windowed (if frame = WindowFrame.Partition then [] else sorts) frame over.Expr) over.Type

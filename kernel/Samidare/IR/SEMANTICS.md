@@ -664,6 +664,12 @@ reads no column: `Sum` of the literal 4 over three rows is 12, over no rows 0.
   written (the value at place ceil(pn) - 1, the first for p = 0), so 0.07 of a hundred values is the seventh.
 - `Std` / `Var` with ddof d are null with at most d values. As for a floating `Sum`, the last bits may depend on the order of
   the rows; an infinity or a NaN among the values gives NaN, distances whose squares are beyond a double infinity or NaN.
+- `Regression` reads structs of two doubles, y and x, and passes over a row without either; null over no pair. Its last bits
+  may depend on the order of the rows. `SquaresX`, `SquaresY` and `Products` add up the squares and the products of the
+  distances from the means, `Covariance` is those products by the number of pairs, `SampleCovariance` by one less (null over
+  one pair). `Correlation` is NaN where y or x is the same in every pair, and never beyond -1 and 1. Where x is the same in every
+  pair (one pair is such), there is no line: `Slope` is NaN, `Intercept` and `Determination` null; where only y is, `Slope` is 0
+  and `Determination` 1.
 - A `Project` whose projections all aggregate (outside windows) yields exactly one row, even over no input rows. A `GroupBy`
   over no rows yields no rows, and a `GroupingSets` level with an empty key subset still yields its one
   grand-total row.

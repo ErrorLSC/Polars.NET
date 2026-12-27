@@ -109,6 +109,9 @@ internal sealed record Aggregate(AggKind Kind, int Input, IArrowType InputType, 
     /// <summary>Whether it is a variance or its root: null over few values too, not over none alone.</summary>
     public bool Spreads => Kind.IsStd || Kind.IsVar;
 
+    /// <summary>Whether it is of pairs of numbers, a struct of two: a covariance, a correlation, or of the line through them. Null over none, and what some are of too few or too equal ones.</summary>
+    public bool Relates => Kind.IsRegression;
+
     /// <summary>Whether it is picked from all the values of a group (a median, a quantile, the most frequent one): they are kept until the group has all its rows.</summary>
     public bool Collects => Kind.IsMedian || Kind.IsQuantile || Kind.IsMode;
 
@@ -117,6 +120,23 @@ internal sealed record Aggregate(AggKind Kind, int Input, IArrowType InputType, 
 
     /// <summary>By how many values fewer than there are a variance divides, and whether its root is asked for.</summary>
     public static (int Ddof, bool Root) SpreadOf(AggKind kind) => kind is AggKind.Std std ? (std.ddof, true) : (((AggKind.Var)kind).ddof, false);
+
+    /// <summary>What an aggregate of pairs reads of them.</summary>
+    public static RegressionMeasure MeasureOf(AggKind kind) => ((AggKind.Regression)kind).measure.Tag switch
+    {
+        PairMeasure.Tags.Covariance => RegressionMeasure.Covariance,
+        PairMeasure.Tags.SampleCovariance => RegressionMeasure.SampleCovariance,
+        PairMeasure.Tags.Correlation => RegressionMeasure.Correlation,
+        PairMeasure.Tags.Slope => RegressionMeasure.Slope,
+        PairMeasure.Tags.Intercept => RegressionMeasure.Intercept,
+        PairMeasure.Tags.Determination => RegressionMeasure.Determination,
+        PairMeasure.Tags.MeanX => RegressionMeasure.MeanX,
+        PairMeasure.Tags.MeanY => RegressionMeasure.MeanY,
+        PairMeasure.Tags.SquaresX => RegressionMeasure.SquaresX,
+        PairMeasure.Tags.SquaresY => RegressionMeasure.SquaresY,
+        PairMeasure.Tags.Products => RegressionMeasure.Products,
+        _ => throw new ArgumentOutOfRangeException(nameof(kind)),
+    };
 
     /// <summary>Whether it is the values of a group as a list, in the order of the rows, nulls among them: kept as those are, with the place of each.</summary>
     public bool Lists => Kind.IsList;
@@ -185,6 +205,7 @@ internal sealed unsafe partial class AggregateTable : IPartialGathering, IRowBlo
     private readonly Sums<long> _longs = new();
     private readonly Sums<double> _doubles = new();
     private readonly Deviations _deviations = new();
+    private readonly Regressions _regressions = new();
     private readonly List<Extremes> _extremes = [];
     private readonly List<Distincts> _distincts = [];
     private readonly List<Collected> _collected = []; // by input: all its values, for the medians and quantiles
@@ -210,7 +231,7 @@ internal sealed unsafe partial class AggregateTable : IPartialGathering, IRowBlo
         _keyTypes = [.. sink.Keys.Select(static k => k.Type)];
         _inputs = [.. sink.Aggregates.Select((a, i) => a.Input >= 0 && sink.Reads(i) ? sink.Inputs.IndexOf(a.Input) : -1)];
         _nulls = new NativeArray<long>?[sink.Inputs.Length];
-        _countsNulls = [.. sink.Inputs.Select((_, input) => sink.Aggregates.Where((a, i) => _inputs[i] == input && !a.Picks && !a.Distinct && !a.Spreads && !a.Lists).Any())];
+        _countsNulls = [.. sink.Inputs.Select((_, input) => sink.Aggregates.Where((a, i) => _inputs[i] == input && !a.Picks && !a.Distinct && !a.Spreads && !a.Relates && !a.Lists).Any())];
         if (sink.InOrder) _ = PickedBy(false, -1, -1, []);
         _states = [.. sink.Aggregates.Select((a, i) => _inputs[i] < 0 ? -1 : StateOf(a, _inputs[i], a.Keep < 0 ? -1 : sink.Inputs.IndexOf(a.Keep), [.. a.Steps.Select(s => s.Over(r => sink.Inputs.IndexOf(r)))]))];
         _conditions = [.. _picked.Select(static p => p.Keep).Concat(_distincts.Select(static d => d.Keep)).Concat(_collected.OfType<Listed>().Select(static l => l.Keep)).Where(static k => k >= 0).Distinct()];
@@ -241,6 +262,7 @@ internal sealed unsafe partial class AggregateTable : IPartialGathering, IRowBlo
             return _quantiles.Count - 1;
         }
         if (aggregate.Spreads) return _deviations.Of(input, ValueTypes.Visit<Converter<double>, Loader<double>>(aggregate.InputType, default));
+        if (aggregate.Relates) return _regressions.Of(input);
         if (kind.IsMean) return _doubles.Of(input, ValueTypes.Visit<Converter<double>, Loader<double>>(aggregate.InputType, default));
         if (kind.IsSum || kind.IsSumOrNull)
         {
@@ -406,6 +428,7 @@ internal sealed unsafe partial class AggregateTable : IPartialGathering, IRowBlo
         _longs.Reserve(groups);
         _doubles.Reserve(groups);
         _deviations.Reserve(groups);
+        _regressions.Reserve(groups);
         foreach (Extremes extremes in _extremes)
         {
             if (extremes is not TextExtremes) extremes.Reserve(groups, 0);
@@ -424,6 +447,7 @@ internal sealed unsafe partial class AggregateTable : IPartialGathering, IRowBlo
         _longs.Add(columns, groups, only, length, scratch);
         _doubles.Add(columns, groups, only, length, scratch);
         _deviations.Add(columns, groups, only, length, scratch);
+        _regressions.Add(columns, groups, only, length, scratch);
         foreach (Extremes extremes in _extremes) extremes.Add(columns[extremes.Input], groups, only, length, scratch);
         // The rows each condition is true for (not by nulls: a value of theirs may be a null of its own), once for all the states that go
         // by it: every word is written.
@@ -487,6 +511,7 @@ internal sealed unsafe partial class AggregateTable : IPartialGathering, IRowBlo
         _longs.Grow(_count, count);
         _doubles.Grow(_count, count);
         _deviations.Grow(_count, count);
+        _regressions.Grow(_count, count);
         foreach (Extremes extremes in _extremes) extremes.Grow(_count, count);
         foreach (Distincts distincts in _distincts) distincts.Grow(_count, count);
         foreach (Picked picked in _picked) picked.Grow(_count, count);
@@ -587,6 +612,7 @@ internal sealed unsafe partial class AggregateTable : IPartialGathering, IRowBlo
         }
         if (aggregate.Picks) return _values[_states[number]].Read(start, length, scratch);
         if (aggregate.Spreads) return _deviations.Read(_states[number], start, length, kind, scratch);
+        if (aggregate.Relates) return _regressions.Read(_states[number], start, length, kind, scratch);
         ColumnBlock block = aggregate.Collects || aggregate.Lists ? _quantiles[_states[number]].Values.Read(_quantiles[_states[number]].Pick, start, length, scratch)
             : kind.IsMean ? Means(_states[number], start, rows, nulls, scratch)
             : !kind.IsSum && !kind.IsSumOrNull ? _extremes[_states[number]].Read(start, length, scratch)
@@ -631,6 +657,7 @@ internal sealed unsafe partial class AggregateTable : IPartialGathering, IRowBlo
         _longs.Dispose();
         _doubles.Dispose();
         _deviations.Dispose();
+        _regressions.Dispose();
         foreach (Extremes extremes in _extremes) extremes.Dispose();
         foreach (Distincts distincts in _distincts) distincts.Dispose();
         foreach (Collected collected in _collected) collected.Dispose();

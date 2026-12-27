@@ -111,68 +111,110 @@ internal sealed unsafe partial class AggregateTable
         public virtual void Dispose() => States.Dispose();
     }
 
-    /// <summary>What variances are made of, those of a group side by side: one for each input, whatever is asked of it.</summary>
-    private sealed class Deviations : IDisposable
+    /// <summary>What an input's numbers are told by, those of a group side by side: one for each input, whatever is asked of it.</summary>
+    private abstract class Moments<T> : IDisposable where T : unmanaged, IMoments<T>
     {
-        private readonly List<(int Input, Loader<double> Loader)> _columns = [];
-        private readonly NativeArray<Deviation> _states = new();
+        private readonly List<int> _inputs = [];
+        private readonly NativeArray<T> _states = new();
 
-        private int Stride => _columns.Count;
+        private int Stride => _inputs.Count;
 
-        public int Of(int input, Loader<double> loader)
+        /// <summary>The number of the state of an input, a new one when it has none yet.</summary>
+        protected int Of(int input)
         {
-            int known = _columns.FindIndex(c => c.Input == input);
+            int known = _inputs.IndexOf(input);
             if (known >= 0) return known;
-            _columns.Add((input, loader));
-            return _columns.Count - 1;
+            _inputs.Add(input);
+            return _inputs.Count - 1;
         }
 
         public void Grow(int from, int to) => Extend(_states, from * Stride, to * Stride, default);
 
         public void Add(ReadOnlySpan<ColumnBlock> blocks, int* groups, int only, int rows, BlockScratch scratch)
         {
-            for (int c = 0; c < Stride; c++)
-            {
-                ref readonly ColumnBlock block = ref blocks[_columns[c].Input];
-                ulong* valid = scratch.RentPointer<ulong>(Masks.Words(rows));
-                if (block.LoadValid(new(valid, Masks.Words(rows)))) valid = null;
-                AggregateKernels.Deviate(_columns[c].Loader.Load(block, scratch), valid, groups, rows, Pointer(_states) + (long)only * Stride + c, Stride, scratch);
-            }
+            for (int c = 0; c < Stride; c++) Add(c, blocks[_inputs[c]], groups, rows, Pointer(_states) + (long)only * Stride + c, Stride, scratch);
         }
 
+        /// <summary>Takes a block of the input of state <paramref name="number"/> in: a row into <c>states[groups[row] * stride]</c>, or without groups into the one state.</summary>
+        protected abstract void Add(int number, in ColumnBlock block, int* groups, int rows, T* states, int stride, BlockScratch scratch);
+
         /// <summary>Takes in the states of <paramref name="other"/>: those of its group <c>first + g</c> into those of <c>groups[g]</c>.</summary>
-        public void Merge(Deviations other, ReadOnlySpan<int> groups, int first)
+        public void Merge(Moments<T> other, ReadOnlySpan<int> groups, int first)
         {
             if (Stride == 0) return;
-            Deviation* states = Pointer(_states), others = Pointer(other._states) + (long)first * Stride;
+            T* states = Pointer(_states), others = Pointer(other._states) + (long)first * Stride;
             for (int g = 0; g < groups.Length; g++)
             {
-                Deviation* state = states + (long)groups[g] * Stride;
+                T* state = states + (long)groups[g] * Stride;
                 for (int c = 0; c < Stride; c++) state[c].Merge(*others++);
             }
         }
 
-        public ColumnBlock Read(int state, int start, int length, AggKind kind, BlockScratch scratch)
+        public ColumnBlock Read(int number, int start, int length, AggKind kind, BlockScratch scratch)
         {
-            (int ddof, bool root) = Aggregate.SpreadOf(kind);
             double* result = scratch.RentPointer<double>(length);
             Span<ulong> valid = scratch.RentMask(length);
             valid.Clear();
-            Deviation* states = Pointer(_states) + (long)start * Stride + state;
-            for (int i = 0; i < length; i++) valid[i >> 6] |= (states[(long)i * Stride].Read(ddof, root, out result[i]) ? 1UL : 0) << (i & 63);
+            Read(Pointer(_states) + (long)start * Stride + number, Stride, length, kind, result, valid);
             ColumnBlock block = ColumnBlock.Flat(StorageType.Float64, result, null, length);
             if (Masks.IsFull(valid, length)) return block;
             fixed (ulong* bits = valid) block.Valid = bits; // scratch: native memory, whose address holds
             return block;
         }
 
+        /// <summary>What an aggregate is of each state, <paramref name="stride"/> apart, and the bits (0 so far) of those it has a value of.</summary>
+        protected abstract void Read(T* states, int stride, int length, AggKind kind, double* result, Span<ulong> valid);
+
         public void Reorder(ReadOnlySpan<int> order) => _states.Reorder(order, Stride);
 
         public void Reserve(int count) => _states.Reserve(count * Stride);
 
-        public void Put(Deviations part, int count, int at) => part._states.AsSpan(0, count * Stride).CopyTo(_states.AsSpan(at * Stride));
+        public void Put(Moments<T> part, int count, int at) => part._states.AsSpan(0, count * Stride).CopyTo(_states.AsSpan(at * Stride));
 
         public void Dispose() => _states.Dispose();
+    }
+
+    /// <summary>What variances are made of.</summary>
+    private sealed class Deviations : Moments<Deviation>
+    {
+        private readonly List<Loader<double>> _loaders = [];
+
+        public int Of(int input, Loader<double> loader)
+        {
+            int number = Of(input);
+            if (number == _loaders.Count) _loaders.Add(loader);
+            return number;
+        }
+
+        protected override void Add(int number, in ColumnBlock block, int* groups, int rows, Deviation* states, int stride, BlockScratch scratch)
+        {
+            ulong* valid = scratch.RentPointer<ulong>(Masks.Words(rows));
+            if (block.LoadValid(new(valid, Masks.Words(rows)))) valid = null;
+            AggregateKernels.Deviate(_loaders[number].Load(block, scratch), valid, groups, rows, states, stride, scratch);
+        }
+
+        protected override void Read(Deviation* states, int stride, int length, AggKind kind, double* result, Span<ulong> valid)
+        {
+            (int ddof, bool root) = Aggregate.SpreadOf(kind);
+            for (int i = 0; i < length; i++) valid[i >> 6] |= (states[(long)i * stride].Read(ddof, root, out result[i]) ? 1UL : 0) << (i & 63);
+        }
+    }
+
+    /// <summary>What covariances, correlations and lines through pairs of numbers are made of: an input is structs of two doubles, y and x.</summary>
+    private sealed class Regressions : Moments<Regression>
+    {
+        public new int Of(int input) => base.Of(input);
+
+        protected override void Add(int number, in ColumnBlock block, int* groups, int rows, Regression* states, int stride, BlockScratch scratch)
+        {
+            if (NestedBlocks.Pairs(block, scratch, out double* y, out double* x, out ulong* valid)) AggregateKernels.Relate(y, x, valid, groups, rows, states, stride);
+        }
+
+        protected override void Read(Regression* states, int stride, int length, AggKind kind, double* result, Span<ulong> valid)
+        {
+            RegressionMeasure measure = Aggregate.MeasureOf(kind);
+            for (int i = 0; i < length; i++) valid[i >> 6] |= (states[(long)i * stride].Read(measure, out result[i]) ? 1UL : 0) << (i & 63);
+        }
     }
 
     /// <summary>

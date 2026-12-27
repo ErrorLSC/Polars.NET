@@ -401,3 +401,21 @@ internal readonly unsafe struct Spread<TFrom>(TFrom* values, ValidRows valid, in
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public bool Read(in Deviation state, out double value) => state.Read(ddof, root, out value);
 }
+
+/// <summary>What <paramref name="measure"/> says of pairs of numbers; rows without either are none.</summary>
+internal readonly unsafe struct Related(double* y, double* x, ValidRows valid, RegressionMeasure measure) : IFold<Regression, double>
+{
+    public Regression None => default;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public void Add(ref Regression state, int row)
+    {
+        if (valid[row]) state.Add(y[row], x[row]);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public void Merge(ref Regression state, in Regression next) => state.Merge(next);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public bool Read(in Regression state, out double value) => state.Read(measure, out value);
+}

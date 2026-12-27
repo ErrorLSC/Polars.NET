@@ -21,7 +21,7 @@ internal interface IExtremum
 }
 
 /// <summary>How many values there are, their mean, and the sum of the squares of their distances from it: enough for a variance, and to put two such together.</summary>
-internal struct Deviation
+internal struct Deviation : IMoments<Deviation>
 {
     public double Values;
     public double Mean;
@@ -270,6 +270,25 @@ internal static unsafe class AggregateKernels
             rows = count;
         }
         if (rows > 0) states->Merge(Deviation.Of(new(values, rows)));
+    }
+
+    /// <summary>Takes the pairs of the rows <paramref name="valid"/> has (null: all) into the state of their group, <c>states[groups[i] * stride]</c>, or, without groups, into the one state.</summary>
+    public static void Relate(double* y, double* x, ulong* valid, int* groups, int rows, Regression* states, int stride)
+    {
+        if (groups == null)
+        {
+            Regression one = default;
+            for (int i = 0; i < rows; i++)
+            {
+                if (valid == null || (valid[i >> 6] >> (i & 63) & 1) != 0) one.Add(y[i], x[i]);
+            }
+            states->Merge(one);
+            return;
+        }
+        for (int i = 0; i < rows; i++)
+        {
+            if (valid == null || (valid[i >> 6] >> (i & 63) & 1) != 0) states[(long)groups[i] * stride].Add(y[i], x[i]);
+        }
     }
 
     /// <summary>

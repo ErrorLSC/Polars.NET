@@ -145,6 +145,7 @@ internal sealed partial class ExpressionBinder
         if (kind.IsMode) return StorageTypes.Carried(type) is not null && type is not NullType && (type is not NestedType || Kaminari.Sazanami.Grouping.NestedKeys.Are(type));
         bool isNumber = type is IntegerType or HalfFloatType or FloatType or DoubleType;
         if (kind.IsMean || kind.IsStd || kind.IsVar || kind.IsMedian) return isNumber;
+        if (kind.IsRegression) return type is StructType { Fields: [{ DataType: DoubleType }, { DataType: DoubleType }] };
         // The value a fraction of the way through the others: between two of them, of doubles, or one of them (the other ways to pick are not the engine's).
         if (kind is AggKind.Quantile { prob: var fraction, interpolation: var method })
             return fraction is >= 0 and <= 1 && (method.IsLinear ? type is DoubleType : method.IsEquiprobable && (isNumber || type is Decimal128Type));

@@ -174,6 +174,22 @@ type UnaryOp =
     | IsNan
     | Abs
 
+/// What an aggregate says of pairs of numbers (y, x) (`AggKind.Regression`): SQL's covar_pop, covar_samp, corr, regr_slope, regr_intercept,
+/// regr_r2, regr_avgx, regr_avgy, regr_sxx, regr_syy and regr_sxy, in this order.
+[<RequireQualifiedAccess>]
+type PairMeasure =
+    | Covariance
+    | SampleCovariance
+    | Correlation
+    | Slope
+    | Intercept
+    | Determination
+    | MeanX
+    | MeanY
+    | SquaresX
+    | SquaresY
+    | Products
+
 /// Aggregation kinds supported in ScalarExpr and GroupBy/Window nodes
 [<RequireQualifiedAccess>]
 type AggKind =
@@ -203,6 +219,9 @@ type AggKind =
     /// The value that comes most often, nulls passed over: of several that come as often the least, or with `greatest` the
     /// greatest, in the order of values inside a value (SQL's mode). Null over no values.
     | Mode of greatest: bool
+    /// What `measure` says of pairs of numbers: over a struct of two doubles, y first and x second. Pairs without either are passed
+    /// over; null over none (SEMANTICS.md, "Aggregates").
+    | Regression of measure: PairMeasure
     /// The bits that every integer has (SQL's bit_and), nulls passed over; null over no values.
     | BitAnd
     /// The bits that any of the integers has, as BitAnd.

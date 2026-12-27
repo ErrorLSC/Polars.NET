@@ -449,7 +449,8 @@ module internal SchemaInference =
             | AggKind.Mean -> LogicalTypes.Float64
             | AggKind.Median -> LogicalTypes.Float64
             | AggKind.Std _
-            | AggKind.Var _ -> LogicalTypes.Float64
+            | AggKind.Var _
+            | AggKind.Regression _ -> LogicalTypes.Float64
             | AggKind.Sum
             | AggKind.SumOrNull ->
                 match innerOpt with

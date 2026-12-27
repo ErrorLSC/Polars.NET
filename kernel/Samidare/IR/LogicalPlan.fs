@@ -354,6 +354,21 @@ module internal LogicalPlanOps =
                 | QuantileMethod.Linear -> "Linear"
                 | QuantileMethod.Equiprobable -> "Equiprobable"
             $"Quantile ({prob}, {method})"
+        | AggKind.Regression measure ->
+            let name =
+                match measure with
+                | PairMeasure.Covariance -> "Covariance"
+                | PairMeasure.SampleCovariance -> "SampleCovariance"
+                | PairMeasure.Correlation -> "Correlation"
+                | PairMeasure.Slope -> "Slope"
+                | PairMeasure.Intercept -> "Intercept"
+                | PairMeasure.Determination -> "Determination"
+                | PairMeasure.MeanX -> "MeanX"
+                | PairMeasure.MeanY -> "MeanY"
+                | PairMeasure.SquaresX -> "SquaresX"
+                | PairMeasure.SquaresY -> "SquaresY"
+                | PairMeasure.Products -> "Products"
+            $"Regression ({name})"
         | AggKind.BitAnd -> "BitAnd"
         | AggKind.BitOr -> "BitOr"
         | AggKind.BitXor -> "BitXor"

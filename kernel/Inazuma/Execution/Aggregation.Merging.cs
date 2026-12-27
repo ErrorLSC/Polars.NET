@@ -64,6 +64,7 @@ internal sealed unsafe partial class AggregateTable
         _longs.Merge(other._longs, groups, first);
         _doubles.Merge(other._doubles, groups, first);
         _deviations.Merge(other._deviations, groups, first);
+        _regressions.Merge(other._regressions, groups, first);
         for (int i = 0; i < _extremes.Count; i++) _extremes[i].Merge(other._extremes[i], groups, first);
         for (int i = 0; i < _distincts.Count; i++) _distincts[i].Merge(other._distincts[i], groups, first);
         for (int i = 0; i < _collected.Count; i++) _collected[i].Merge(other._collected[i], groups, first);
@@ -231,6 +232,7 @@ internal sealed unsafe partial class AggregateTable
         _longs.Reserve(count);
         _doubles.Reserve(count);
         _deviations.Reserve(count);
+        _regressions.Reserve(count);
         foreach (Extremes extremes in _extremes) extremes.Reserve(count, parts.Length);
         foreach (Distincts distincts in _distincts) distincts.Reserve(count);
         foreach (Collected collected in _collected) collected.Reserve(count, parts.Length);
@@ -254,6 +256,7 @@ internal sealed unsafe partial class AggregateTable
         _longs.Put(part._longs, count, at);
         _doubles.Put(part._doubles, count, at);
         _deviations.Put(part._deviations, count, at);
+        _regressions.Put(part._regressions, count, at);
         for (int i = 0; i < _extremes.Count; i++) _extremes[i].Put(part._extremes[i], number, count, at);
         for (int i = 0; i < _distincts.Count; i++) _distincts[i].Put(part._distincts[i], count, at);
         for (int i = 0; i < _collected.Count; i++) _collected[i].Put(part._collected[i], number, count, at);
@@ -265,7 +268,7 @@ internal sealed unsafe partial class AggregateTable
     private void Renumber(ReadOnlySpan<int> order, bool places, int threads)
     {
         // Side by side: each looks through all of its memory.
-        List<Action<ReadOnlySpan<int>>> states = [_groups!.Seal, By(_rows), _wide.Reorder, _longs.Reorder, _doubles.Reorder, _deviations.Reorder];
+        List<Action<ReadOnlySpan<int>>> states = [_groups!.Seal, By(_rows), _wide.Reorder, _longs.Reorder, _doubles.Reorder, _deviations.Reorder, _regressions.Reorder];
         states.AddRange(_nulls.OfType<NativeArray<long>>().Select(By));
         states.AddRange(_extremes.Select(static e => (Action<ReadOnlySpan<int>>)e.Reorder));
         states.AddRange(_distincts.Select(static d => (Action<ReadOnlySpan<int>>)d.Reorder));

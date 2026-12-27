@@ -290,6 +290,26 @@ internal static unsafe class NestedBlocks
         return values;
     }
 
+    /// <summary>The two doubles of structs that have no other field, and the rows with both (<paramref name="valid"/>; null: all); false where no row has.</summary>
+    public static bool Pairs(in ColumnBlock structs, BlockScratch scratch, out double* first, out double* second, out ulong* valid)
+    {
+        first = second = null;
+        valid = null;
+        if (structs.Storage == StorageType.Null) return false;
+        ColumnBlock one = structs.Field(0), other = structs.Field(1);
+        if (one.Storage == StorageType.Null || other.Storage == StorageType.Null) return false;
+        first = (double*)one.Values;
+        second = (double*)other.Values;
+        if (structs.Valid == null && one.Valid == null && other.Valid == null) return true;
+        int words = Masks.Words(structs.Length);
+        valid = scratch.RentPointer<ulong>(words);
+        new Span<ulong>(valid, words).Fill(ulong.MaxValue);
+        if (structs.Valid != null) Masks.And(new(valid, words), structs.ValidWords);
+        if (one.Valid != null) Masks.And(new(valid, words), one.ValidWords);
+        if (other.Valid != null) Masks.And(new(valid, words), other.ValidWords);
+        return true;
+    }
+
     /// <summary>Lists, maps or structs on <paramref name="rows"/> alone: the values as they lie, null on every other row.</summary>
     public static ColumnBlock Only(in ColumnBlock block, ReadOnlySpan<ulong> rows, BlockScratch scratch)
     {

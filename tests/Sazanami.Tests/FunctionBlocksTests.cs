@@ -644,6 +644,60 @@ public sealed unsafe class FunctionBlocksTests
         }
     }
 
+    /// <summary>However the pairs are split, what is read of them is that of all, also far from 0, where sums of products would cancel.</summary>
+    [Fact]
+    public void Regressions_OfPiecesPutTogether_AreThoseOfAll()
+    {
+        Random random = new(4);
+        for (int round = 0; round < 300; round++)
+        {
+            int rows = random.Next(3, 300), groups = random.Next(1, 5);
+            double origin = random.Next(3) switch { 0 => 0, 1 => 1e9, _ => -1e-3 };
+            double[] x = [.. Enumerable.Range(0, rows).Select(i => origin + i % 3 + random.NextDouble())];
+            double[] y = [.. x.Select(v => 5 - 2 * (v - origin) + random.NextDouble())];
+            bool[] there = [.. x.Select((_, i) => i < 3 || random.Next(4) != 0)];
+            ulong[] valid = new ulong[(rows + 63) / 64];
+            for (int i = 0; i < rows; i++) valid[i >> 6] |= (there[i] ? 1UL : 0) << (i & 63);
+            int[] groupOf = [.. x.Select(_ => random.Next(groups))];
+            Regression[] states = new Regression[groups];
+            Regression whole = default, all = default;
+            fixed (double* first = y, second = x)
+            fixed (ulong* mask = valid)
+            fixed (int* g = groupOf)
+            fixed (Regression* s = states)
+            {
+                AggregateKernels.Relate(first, second, mask, g, rows, s, 1);
+                AggregateKernels.Relate(first, second, mask, null, rows, &whole, 1);
+            }
+            foreach (Regression state in states) all.Merge(state);
+            // (Counted from the origin: the sums of this check cancel nothing.)
+            (double Y, double X)[] kept = [.. Enumerable.Range(0, rows).Where(i => there[i]).Select(i => (y[i], x[i] - origin))];
+            double meanY = kept.Average(static p => p.Y), meanX = kept.Average(static p => p.X);
+            double products = kept.Sum(p => (p.Y - meanY) * (p.X - meanX)), squaresX = kept.Sum(p => (p.X - meanX) * (p.X - meanX)), squaresY = kept.Sum(p => (p.Y - meanY) * (p.Y - meanY));
+            foreach (Regression state in (Regression[])[whole, all])
+            {
+                Assert.Equal(kept.Length, state.Pairs);
+                Near(products, RegressionMeasure.Products);
+                Near(squaresX, RegressionMeasure.SquaresX);
+                Near(squaresY, RegressionMeasure.SquaresY);
+                Near(products / kept.Length, RegressionMeasure.Covariance);
+                Near(products / (kept.Length - 1), RegressionMeasure.SampleCovariance);
+                Near(products / Math.Sqrt(squaresX * squaresY), RegressionMeasure.Correlation);
+                Near(products / squaresX, RegressionMeasure.Slope);
+                Near(products * products / squaresX / squaresY, RegressionMeasure.Determination);
+                Near(meanY, RegressionMeasure.MeanY);
+                Near(origin + meanX, RegressionMeasure.MeanX);
+                Near(meanY - products / squaresX * (origin + meanX), RegressionMeasure.Intercept);
+
+                void Near(double expected, RegressionMeasure measure)
+                {
+                    Assert.True(state.Read(measure, out double value));
+                    Assert.True(Math.Abs(value - expected) <= 1e-5 * Math.Max(1e-3, Math.Abs(expected)), $"{measure}: {value}, not {expected}");
+                }
+            }
+        }
+    }
+
     /// <summary>However the values are split, the same but for the last bits; equal ones lie 0 apart.</summary>
     [Fact]
     public void Deviations_OfPiecesPutTogether_AreThoseOfAll()

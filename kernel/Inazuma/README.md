@@ -10,7 +10,7 @@ it through its facade, `api/Kaminari`.
   sets of up to 128 keys, with every aggregate a GroupBy has), a Project of aggregates (one row), windows in projections, filters, sort and group keys and the arguments of aggregates over all rows, Sort, Union, WithRowIndex, Distinct (keeping the first or any of equal rows), Join
   of every kind on any number of keys.
 * **Aggregates:** Len, Count (also of distinct values), Sum and SumOrNull of numbers, booleans, decimals (exact, a total checked against 38
-  digits) and durations, Mean, variance and standard deviation of numbers, the four Min and Max of numbers, dates, times, strings and binaries, First and Last (also of the values
+  digits) and durations, Mean, variance and standard deviation of numbers, covariance, correlation and regression of pairs of them, the four Min and Max of numbers, dates, times, strings and binaries, First and Last (also of the values
   that are not null) of every type, the Median of numbers and Quantiles between two values (of doubles) or as one of them (of numbers and decimals); expressions over them.
 * **Windows:** every aggregate over a whole partition, and those without distinct values, medians and quantiles over a frame of rows, groups of peers or a range of the order's key, with any ends; `RollingWindow`, as such a range;
   ranks by the order or by a value, shifts, cumulative functions, the last value that is not null. A frame function stands for a window over all rows, and so does an aggregate in a filter, or in a projection beside other columns (where every column aggregates there is one row).
@@ -178,7 +178,7 @@ batches (`IBatchStream`), read by awaiting or by waiting.
   fewer rows at a time where a join has many matches for each, on average; the pairs of those it took are held at once.
 * **Aggregates** are taken out of the expressions around them, equal ones once; the expression itself and the having are
   steps of the next stage. The states (`AggregateTable`) are few in kind: rows of each group, nulls of each input, sums
-  in 128 bits, 64 bits and doubles, extremes, and for variances how many values, their mean and the squares of their distances from it. A count is rows less nulls, a mean a sum by that count, and no values are
+  in 128 bits, 64 bits and doubles, extremes, and for variances how many values, their mean and the squares of their distances from it (for covariances, correlations and regressions the same of pairs). A count is rows less nulls, a mean a sum by that count, and no values are
   told by it too. A count of distinct values keeps every pair of a group and a value once, null as a value. A median and the
   quantiles of an input keep every value of it with its group (`Collected`), nulls left out, until a group has all its rows:
   then the values are put in order, by group and by value, and each is the value at a place among its group's or lies between

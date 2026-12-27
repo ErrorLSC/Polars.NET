@@ -695,6 +695,30 @@ public static class SqlCases
         "SELECT f, f ** 2 AS a, 2 ** f AS b FROM num WHERE abs(f) < 1000 ORDER BY f, i",
     ];
 
+    /// <summary>Aggregates of pairs of numbers, and the first and the last row's value (Inazuma's alone): over groups, rows a condition holds for, windows and frames.</summary>
+    public static TheoryData<string> PairsAndEnds =>
+    [
+        "SELECT corr(o, k) AS a, covar_pop(o, k) AS b, covar_samp(o, k) AS c, regr_slope(o, k) AS d, regr_intercept(o, k) AS e, regr_r2(o, k) AS f, regr_count(o, k) AS g, regr_avgx(o, k) AS h, regr_avgy(o, k) AS i, regr_sxx(o, k) AS j, regr_syy(o, k) AS l, regr_sxy(o, k) AS m FROM t",
+        // Two scales and types; the sides turned round.
+        "SELECT corr(f, i) AS a, covar_pop(v, f) AS b, covar_samp(v, i) AS c, regr_slope(v, i) AS d, regr_slope(i, v) AS e, regr_intercept(i, v) AS g, regr_r2(v, i) AS h, regr_avgx(i, v) AS j, regr_avgy(i, v) AS l, regr_sxx(i, v) AS m, regr_syy(i, v) AS n, regr_sxy(i, v) AS p FROM num WHERE abs(f) < 1000",
+        "SELECT i % 3 AS p, covar_pop(v, i) AS a, covar_samp(v, i) AS b, regr_count(v, i) AS c, regr_sxx(v, i) AS d, regr_sxy(v, i) AS e, regr_avgx(v, i) AS g FROM num GROUP BY i % 3 ORDER BY 1",
+        // One pair, none, no row; x or y the same in all.
+        "SELECT g, corr(o, k) AS a, covar_pop(o, k) AS b, covar_samp(o, k) AS c, regr_slope(o, k) AS d, regr_intercept(o, k) AS e, regr_r2(o, k) AS f, regr_count(o, k) AS h, regr_sxx(o, k) AS i FROM t GROUP BY g ORDER BY g",
+        "SELECT corr(o, k) AS a, covar_pop(o, k) AS b, covar_samp(o, k) AS c, regr_slope(o, k) AS d, regr_intercept(o, k) AS e, regr_r2(o, k) AS f, regr_count(o, k) AS g, regr_avgx(o, k) AS h, regr_syy(o, k) AS i FROM t WHERE o > 9",
+        "SELECT corr(1, o) AS a, regr_slope(1, o) AS b, regr_intercept(1, o) AS c, regr_r2(1, o) AS d, regr_slope(o, 1) AS e, regr_intercept(o, 1) AS f, regr_r2(o, 1) AS g, corr(o, 1) AS h, covar_pop(NULL, o) AS i, regr_count(o, NULL) AS j FROM t",
+        "SELECT g, covar_pop(o, k) FILTER (WHERE o < 3) AS a, regr_count(o, k) FILTER (WHERE s IS NOT NULL) AS b, covar_pop(o, k) + 1 AS c FROM t GROUP BY g HAVING regr_count(o, k) > 0 ORDER BY g",
+        "SELECT g, k, covar_pop(sum(o), g) OVER () AS a, sum(regr_avgy(o, g)) OVER () AS b FROM t GROUP BY g, k ORDER BY g, k",
+        // Over a partition, the rows so far and frames of them.
+        "SELECT id, covar_pop(len, id) OVER (PARTITION BY id % 2) AS a, regr_slope(len, id) OVER (ORDER BY id) AS b, regr_count(len, id) OVER (ORDER BY id) AS c, covar_samp(len, id) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND 1 FOLLOWING) AS d, covar_samp(len, id) OVER (ORDER BY id DESC) AS e, regr_r2(NULL, id) OVER (ORDER BY id) AS f FROM vectors ORDER BY id",
+        // The first and the last value, a NULL one too: as the rows come, in an order, of the rows of a condition.
+        "SELECT g, first(s ORDER BY o) AS a, last(s ORDER BY o) AS b, first(k ORDER BY o DESC) AS c, last(k ORDER BY o DESC) AS d, first(d ORDER BY k, o) AS e, last(s ORDER BY k DESC NULLS LAST, o) AS f FROM t GROUP BY g ORDER BY g",
+        "SELECT first(k ORDER BY g, o) AS a, last(k ORDER BY g, o) AS b, first(k ORDER BY g, o) FILTER (WHERE o = 2) AS c, last(s ORDER BY g, o) FILTER (WHERE g = 1) AS d, first(o ORDER BY g) FILTER (WHERE o > 9) AS e FROM t",
+        "SELECT first(o ORDER BY g, o) AS a, last(o ORDER BY g, o) AS b FROM t WHERE o > 9",
+        "SELECT first(x) AS a, last(x) AS b, first(x) FILTER (WHERE x > 1) AS c, last(x) FILTER (WHERE x < 3) AS d FROM (SELECT o AS x FROM t WHERE g = 1 ORDER BY o) y",
+        "SELECT g, o, first(k) OVER (PARTITION BY g ORDER BY o) AS a, last(k) OVER (PARTITION BY g ORDER BY o) AS b, first(k ORDER BY o DESC) OVER (PARTITION BY g) AS c, last(s) OVER (ORDER BY g, o ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS d, first(s) OVER (PARTITION BY g ORDER BY o DESC ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS e FROM t ORDER BY g, o",
+        "SELECT g, first({'k': k, 's': s} ORDER BY o DESC) AS a, last([o, k] ORDER BY o) AS b FROM t GROUP BY g ORDER BY g",
+    ];
+
     /// <summary>
     /// The edges of the managed engine's kernels, over the tables txt, num, days, units and casts: run by Inazuma.Tests alone
     /// (the Polars backend is not held to them).
