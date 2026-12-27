@@ -1210,7 +1210,8 @@ public sealed class NestedCarryTests
     /// A group's list over steps in any order, each over the rows the steps before it left, as they left them: a condition, the
     /// first row of each value, an order, some rows by their number (from the start or from the end), backwards; a condition, a key
     /// and the values taken once written under the steps before theirs. Programs made at random, against LINQ to Objects, however
-    /// the threads took the rows and the tables were merged, by few groups, by none and by groups of rows far apart.
+    /// the threads took the rows and the tables were merged, by few groups, by none and by groups of rows far apart. Beside each, an
+    /// aggregate of the same rows.
     /// </summary>
     [Fact]
     public void AGroupsRows_UnderStepsInAnyOrder()
@@ -1220,12 +1221,14 @@ public sealed class NestedCarryTests
         EngineOptions[] ways = [.. Ways, new(Threads: 4, BlockRows: 64, MorselRows: 64, RowsApart: 4, MostApart: 8), new(Threads: 4, BlockRows: 64, MorselRows: 128, RowsApart: 2)];
         Random random = new(72);
         List<(string Name, ScalarExpr List, Func<IEnumerable<(long Id, int? K, int Sel)>, IEnumerable<long?>> Expected)> lists = [];
+        // An aggregate of the values under each program, as if the rows it leaves were the group: a NaN in the place of every fifth value for some.
+        List<(string Name, ScalarExpr Value, Func<IEnumerable<(long Id, int? K, int Sel)>, double?> Expected)> folds = [];
         (string Name, ScalarExpr Of, Func<(long Id, int? K, int Sel), long?> Read)[] values =
         [
             ("id", Col("id"), static r => r.Id), ("sel", Col("sel"), static r => r.Sel), ("k", Col("k"), static r => r.K),
             ("sel % 7", Bin(BinaryOp.Modulo, Col("sel"), Int(7)), static r => r.Sel % 7), ("sel % 3", Bin(BinaryOp.Modulo, Col("sel"), Int(3)), static r => r.Sel % 3),
         ];
-        for (int program = 0; program < 48; program++)
+        for (int program = 0; program < 64; program++)
         {
             var (name, value, read) = values[random.Next(3)];
             Func<IEnumerable<(long Id, int? K, int Sel)>, IEnumerable<(long Id, int? K, int Sel)>> rows = static g => g;
@@ -1295,9 +1298,11 @@ public sealed class NestedCarryTests
             }
             var left = rows;
             ScalarExpr under = Under(value);
+            var (shownFold, fold, folded) = Fold(random.Next(16), value, Under);
+            folds.Add(($"{shownFold} of {name}", fold, g => folded([.. left(g).Select(read)])));
             lists.Add((name, program % 2 == 0 ? Fn(ScalarFunction.Implode, under, Flag(true)) : ScalarExpr.NewAggregation(AggKind.List, FSharpOption<ScalarExpr>.Some(under), false), g => left(g).Select(read)));
         }
-        FSharpList<Tuple<string, ScalarExpr>> results = ListModule.OfSeq(lists.Select(static (l, i) => Tuple.Create($"l{i}", l.List)));
+        FSharpList<Tuple<string, ScalarExpr>> results = ListModule.OfSeq([.. lists.Select(static (l, i) => Tuple.Create($"l{i}", l.List)), .. folds.Select(static (f, i) => Tuple.Create($"f{i}", f.Value))]);
         foreach (var (from, keyed) in ((Table, int)[])[(table, 1), (table, 0), (table, 2), (sorted, 1)])
         {
             ScalarExpr apart = Bin(BinaryOp.Modulo, Col("id"), Lit(LiteralValue.NewInt64(150)));
@@ -1324,11 +1329,45 @@ public sealed class NestedCarryTests
                                 IEnumerable<long?> items = Enumerable.Range(list.ValueOffsets[i], list.ValueOffsets[i + 1] - list.ValueOffsets[i]).Select(j => list.Values.IsNull(j) ? (long?)null : Number(list.Values, j));
                                 Assert.True(lists[l].Expected(group).SequenceEqual(items), $"{way}, group {key}, {lists[l].Name}: [{string.Join(",", items)}], not [{string.Join(",", lists[l].Expected(group))}]");
                             }
+                            for (int f = 0; f < folds.Count; f++)
+                            {
+                                IArrowArray column = batch.Column(at + lists.Count + f);
+                                double? value = column.IsNull(i) ? null : column is DoubleArray doubles ? doubles.GetValue(i) : Number(column, i);
+                                Assert.True(folds[f].Expected(group).Equals(value), $"{way}, group {key}, {folds[f].Name}: {value}, not {folds[f].Expected(group)}");
+                            }
                         }
                     }
                 }
                 Assert.Equal(expected.Count, groups);
             }
+        }
+
+        static (string, ScalarExpr, Func<List<long?>, double?>) Fold(int which, ScalarExpr value, Func<ScalarExpr, ScalarExpr> under)
+        {
+            ScalarExpr rows = under(value), wide = ScalarExpr.NewCast(value, LogicalTypes.Int64, true), real = ScalarExpr.NewCast(value, LogicalTypes.Float64, false);
+            ScalarExpr gaps = ScalarExpr.NewConditional(Bin(BinaryOp.Eq, Bin(BinaryOp.Modulo, wide, Lit(LiteralValue.NewInt64(5))), Lit(LiteralValue.NewInt64(0))), Lit(LiteralValue.NewFloat64(double.NaN)), real);
+            return which switch
+            {
+                0 => ("sum", Of(AggKind.Sum, rows), static v => v.Sum()),
+                1 => ("sum of longs", Of(AggKind.Sum, ScalarExpr.NewCast(rows, LogicalTypes.Int64, true)), static v => v.Sum()), // a value computed from those under the steps
+                2 => ("sum of doubles", Of(AggKind.Sum, under(real)), static v => v.Sum()),
+                3 => ("sum or null", Of(AggKind.SumOrNull, rows), static v => v.Any(static x => x is not null) ? v.Sum() : null),
+                4 => ("mean", Of(AggKind.Mean, rows), static v => v.Average()),
+                5 => ("count", Of(AggKind.Count, rows), static v => v.Count(static x => x is not null)),
+                6 => ("rows", Of(AggKind.Len, rows), static v => v.Count),
+                7 => ("distinct count", Of(AggKind.Count, rows, distinct: true), static v => v.Distinct().Count()),
+                8 => ("distinct sum", Of(AggKind.Sum, rows, distinct: true), static v => v.Distinct().Sum()),
+                9 => ("least", Of(AggKind.Min, rows), static v => v.Min()),
+                10 => ("greatest", Of(AggKind.Max, rows), static v => v.Max()),
+                11 => ("greatest by the total order", Of(AggKind.MaxNanLargest, rows), static v => v.Max()),
+                12 => ("least with NaN", Of(AggKind.Min, under(gaps)), static v => Gaps(v).Min()),
+                13 => ("greatest with NaN", Of(AggKind.Max, under(gaps)), static v => Gaps(v).Max()),
+                14 => ("least, NaN the largest", Of(AggKind.MinNanLargest, under(gaps)), static v => Gaps(v).OrderBy(static x => double.IsNaN(x!.Value)).ThenBy(static x => x).FirstOrDefault()),
+                _ => ("greatest, NaN the largest", Of(AggKind.MaxNanLargest, under(gaps)), static v => Gaps(v).OrderByDescending(static x => double.IsNaN(x!.Value)).ThenByDescending(static x => x).FirstOrDefault()),
+            };
+
+            static ScalarExpr Of(AggKind kind, ScalarExpr of, bool distinct = false) => ScalarExpr.NewAggregation(kind, FSharpOption<ScalarExpr>.Some(of), distinct);
+            static IEnumerable<double?> Gaps(List<long?> values) => values.Where(static x => x is not null).Select(static x => (double?)(x % 5 == 0 ? double.NaN : x));
         }
     }
 

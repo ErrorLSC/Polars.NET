@@ -69,6 +69,18 @@ public sealed class QueryTests
         Assert.Throws<OverflowException>(() => many.AsQuery().Select(static x => x.Units.Sum()).ToList());
     }
 
+    /// <summary>So is the sum of some of a group's rows, by their total alone: rows that steps leave out do not count towards it.</summary>
+    [Fact]
+    public void ASumOfSomeOfAGroupsRows_IsCheckedByItsTotal()
+    {
+        (int Id, long Value)[] rows = [(1, long.MaxValue), (2, 1), (3, -1), (4, long.MaxValue)];
+        Assert.Equal([long.MaxValue], rows.AsQuery().GroupBy(static x => 1).Select(static g => g.OrderBy(static x => x.Id).Take(3).Sum(static x => x.Value)).ToList());
+        Assert.Throws<OverflowException>(() => rows.AsQuery().GroupBy(static x => 1).Select(static g => g.OrderBy(static x => x.Id).Take(2).Sum(static x => x.Value)).ToList());
+        (int Id, int Value)[] small = [(1, int.MaxValue), (2, 1), (3, -1), (4, int.MaxValue)];
+        Assert.Equal([int.MaxValue], small.AsQuery().GroupBy(static x => 1).Select(static g => g.OrderBy(static x => x.Id).Take(3).Sum(static x => x.Value)).ToList());
+        Assert.Throws<OverflowException>(() => small.AsQuery().GroupBy(static x => 1).Select(static g => g.OrderBy(static x => x.Id).Take(2).Sum(static x => x.Value)).ToList());
+    }
+
     [Fact]
     public void TheRows_AreEnumeratedWhenTheQueryRuns_OnceARun_AndLetGo()
     {

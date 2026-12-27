@@ -200,6 +200,8 @@ internal sealed partial class PlanBinder
             ScalarExpr.Aggregation { kind.IsList: true, expr.Value: var argument } when BySteps(argument) is not null => e,
             // (So is the first or the last of what steps leave of the rows.)
             ScalarExpr.Aggregation { isDistinct: false, expr.Value: var argument } pick when IsPick(pick.kind) && BySteps(argument) is not null => e,
+            // (And any other aggregate of them.)
+            ScalarExpr.Aggregation { expr.Value: var argument } when Stepped(argument) is not null => e,
             ScalarExpr.Aggregation { expr.Value: var argument } a => ScalarExpr.NewAggregation(a.kind, FSharpOption<ScalarExpr>.Some(replaced(argument, state)), a.isDistinct),
             _ when ReadsRowsItsOwnWay(e) => e,
             _ => ScalarExprOps.mapChildren(FuncConvert.FromFunc<ScalarExpr, ScalarExpr>(part => OfArguments(part, replaced, state)), e),

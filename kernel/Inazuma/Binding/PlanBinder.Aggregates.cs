@@ -6,6 +6,7 @@ using Kaminari.Samidare.IR;
 using Kaminari.Sazanami.Blocks;
 using Kaminari.Sazanami.Expressions;
 using Kaminari.Sazanami.Joining;
+using Kaminari.Sazanami.Kernels;
 using Kaminari.Sazanami.Ordering;
 using Microsoft.FSharp.Collections;
 using Microsoft.FSharp.Core;
@@ -169,6 +170,12 @@ internal sealed partial class PlanBinder
                     if (input.Expressions.Aggregate(read, input.Scope, node, e, condition) is { } counted) return Known(counted);
                     return Failed(e);
                 }
+                // A sum or a mean of each value once: of the list of them, whatever rows they are of.
+                case ScalarExpr.Aggregation { isDistinct: true, expr.Value: var written } once when !once.kind.IsCount && !once.kind.IsList && !IsExtreme(once.kind) && !IsPick(once.kind):
+                {
+                    ListRows? rows = Stepped(written) ?? (Where(written) is var (value, condition) ? new(value, condition, [], written) : IsOfARow(written) ? new(written, null, [], written) : null);
+                    return rows is not null && Folded(once, rows) is { } folded ? folded : Refused(e);
+                }
                 // An aggregate of the rows a condition holds for (`g.Where(p).Sum(v)`): one that passes nulls over reads the value
                 // where the condition is true and a null elsewhere; the rows counted are the true ones.
                 case ScalarExpr.Aggregation { expr.Value: var filtered } some when !some.kind.IsList && Where(filtered) is var (value, condition):
@@ -181,6 +188,9 @@ internal sealed partial class PlanBinder
                     ScalarExpr read = WhereHolds(condition, kind.IsLen ? ScalarExpr.NewLiteral(LiteralValue.NewInt32(1)) : value);
                     return Map(ScalarExpr.NewAggregation(kind.IsLen ? AggKind.Count : kind, FSharpOption<ScalarExpr>.Some(read), false));
                 }
+                // An aggregate of what steps leave of a group's rows (`g.OrderBy(k).Take(3).Sum(v)`): of the list of their values.
+                case ScalarExpr.Aggregation { expr.Value: var written } folded when !folded.kind.IsList && !IsPick(folded.kind) && Stepped(written) is { } rows:
+                    return Folded(folded, rows) ?? Refused(e);
                 // A list of some of the group's rows, in an order of its own, of each value once (`Implode` over the steps, or `List` over them).
                 case var _ when Imploded(e) is { } rows:
                     return Listed(rows, e);
@@ -203,6 +213,52 @@ internal sealed partial class PlanBinder
                 default:
                     return ScalarExprOps.mapChildren(FuncConvert.FromFunc<ScalarExpr, ScalarExpr>(Map), e);
             }
+        }
+
+        // An aggregate of the values of what steps leave of a group's rows, made of their list as the aggregate of a group is made of its
+        // rows (SEMANTICS.md, "An aggregate over steps"); null: it is none that a list gives.
+        ScalarExpr? Folded(ScalarExpr.Aggregation e, ListRows rows)
+        {
+            AggKind kind = e.kind;
+            if (input.Expressions.TypeOf(rows.Value, input.Scope, node) is not { } type
+                || input.Expressions.TypeOf(ScalarExpr.NewAggregation(kind, FSharpOption<ScalarExpr>.Some(rows.Value), false), input.Scope, node) is not { } given) return null;
+            bool isNumber = type is IntegerType or FloatType or DoubleType;
+            if (kind.IsLen) return Of(ScalarFunction.ListLen, Values());
+            if (kind.IsCount) return Of(ScalarFunction.ListLen, e.isDistinct ? Values() : Values(Valued())); // (a null is one of the distinct values)
+            if (kind.IsMean && isNumber) return Of(ScalarFunction.ListMean, Values());
+            if (kind.IsSum && (isNumber || type is Decimal128Type)) return Sum();
+            if (kind.IsSumOrNull && (isNumber || type is Decimal128Type))
+            {
+                // Null where no row left has a value.
+                ScalarExpr some = ScalarExpr.NewBinary(BinaryOp.Gt, Of(ScalarFunction.ListLen, Values(Valued())), ScalarExpr.NewLiteral(LiteralValue.NewUInt32(0)));
+                return ScalarExpr.NewConditional(some, Sum(), s_none);
+            }
+            if (!IsExtreme(kind) || StorageTypes.TryOf(type) is null or StorageType.Null) return null;
+            bool greatest = Extrema.IsGreatest(kind);
+            // Among numbers a list's extreme takes a NaN only where it has nothing else.
+            if (!ValueTypes.IsFloating(type) || kind.IsMax || kind.IsMinNanLargest) return Of(greatest ? ScalarFunction.ListMax : ScalarFunction.ListMin, Values());
+            // The others take it before any number: the first value in the order that puts it there.
+            ScalarExpr key = kind.IsMin ? ScalarExpr.NewFunction(ScalarFunction.FloatOrderKey, ListModule.OfArray([rows.Value]), LogicalTypes.Int64) : rows.Value;
+            return Of(ScalarFunction.ListGet, Values(Valued(), new(RowStepKind.Sort, [new(key, greatest, false)]), new(RowStepKind.Slice, [], 0, 1)), ScalarExpr.NewLiteral(LiteralValue.NewInt64(0)));
+
+            // The list of them, each once where the aggregate says so, behind steps of the engine's own.
+            ScalarExpr Values(params ExpressionBinder.WrittenStep[] own) => Listed(rows with { Steps = [.. rows.Steps, .. Distinct(), .. own] }, e, rows.Steps.Length);
+
+            ExpressionBinder.WrittenStep[] Distinct() => e.isDistinct && !IsExtreme(kind) ? [new(RowStepKind.Once, [new(rows.Value, false, false)])] : [];
+
+            ExpressionBinder.WrittenStep Valued() => new(RowStepKind.Keep, [new(ScalarExpr.NewUnary(UnaryOp.IsNotNull, rows.Value), false, false)]);
+
+            // Integers widened for their sum (the frontends' checked sums) are widened as they are added, not kept so.
+            ScalarExpr Sum()
+            {
+                if (rows.Value is not ScalarExpr.Cast { expr: var narrow, targetType: var wide } || (input.Expressions.TypeOf(narrow, input.Scope, node), type) is not ((Int32Type, Int64Type) or (Int64Type, Decimal128Type { Scale: 0, Precision: DecimalMath.MaxDigits })))
+                    return Of(ScalarFunction.ListSum, Values());
+                ScalarExpr items = Listed(rows with { Value = narrow, Steps = [.. rows.Steps, .. Distinct()] }, e, rows.Steps.Length);
+                return Of(ScalarFunction.ListSum, ScalarExpr.NewCast(items, LogicalType.NewListOf(wide), false));
+            }
+
+            // (With the type: what narrows a checked sum looks at it.)
+            ScalarExpr Of(ScalarFunction function, params ScalarExpr[] of) => ScalarExpr.NewFunction(function, ListModule.OfArray(of), LogicalType.NewArrow(function.IsListLen ? UInt32Type.Default : given));
         }
 
         // What is not supported, and is noted where it was found.
@@ -401,14 +457,56 @@ internal sealed partial class PlanBinder
             return all ? whole : null;
         }
 
-        static bool IsSameStep(ScalarExpr one, ScalarExpr other) => (one, other) switch
+    }
+
+    private static bool IsSameStep(ScalarExpr one, ScalarExpr other) => (one, other) switch
+    {
+        (ScalarExpr.Function { func.IsFilter: true, args: [_, var p] }, ScalarExpr.Function { func.IsFilter: true, args: [_, var q] }) => p.Equals(q),
+        (ScalarExpr.Function { func.IsReverseRows: true }, ScalarExpr.Function { func.IsReverseRows: true }) => true,
+        (ScalarExpr.SortBy a, ScalarExpr.SortBy b) => a.by.Equals(b.by),
+        (ScalarExpr.Slice a, ScalarExpr.Slice b) => a.offset == b.offset && a.length == b.length,
+        _ => false,
+    };
+
+    /// <summary>
+    /// What steps that are more than conditions leave of a group's rows, for an aggregate of them: a value under the steps, or one computed
+    /// from values that are, all under the same (`g.Take(3).Sum(x => (long)x.A)` casts what the steps leave); the distinct values are such rows. Null for another expression.
+    /// </summary>
+    private static ListRows? Stepped(ScalarExpr written)
+    {
+        ListRows? rows = null;
+        bool one = true;
+        ScalarExpr value = Whole(written);
+        return one && rows is { Steps.Length: > 0 } && IsOfARow(value) ? rows with { Value = value, Written = written } : null;
+
+        ScalarExpr Whole(ScalarExpr part)
         {
-            (ScalarExpr.Function { func.IsFilter: true, args: [_, var p] }, ScalarExpr.Function { func.IsFilter: true, args: [_, var q] }) => p.Equals(q),
-            (ScalarExpr.Function { func.IsReverseRows: true }, ScalarExpr.Function { func.IsReverseRows: true }) => true,
-            (ScalarExpr.SortBy a, ScalarExpr.SortBy b) => a.by.Equals(b.by),
-            (ScalarExpr.Slice a, ScalarExpr.Slice b) => a.offset == b.offset && a.length == b.length,
-            _ => false,
-        };
+            // Each distinct value is the value of the first row that has it.
+            if (part is ScalarExpr.Function { func.IsUnique: true, args: [var values] })
+                part = ScalarExpr.NewFunction(ScalarFunction.Filter, ListModule.OfArray([values, ScalarExpr.NewFunction(ScalarFunction.IsFirstDistinct, ListModule.OfArray([values]), LogicalTypes.Boolean)]), LogicalType.Unknown);
+            if (Step(part) is null)
+            {
+                one &= part is not ScalarExpr.Column; // under no step: of other rows
+                return ScalarExprOps.mapChildren(FuncConvert.FromFunc<ScalarExpr, ScalarExpr>(Whole), part);
+            }
+            if (ListOf(part) is not { } of || rows is not null && !AreSameSteps(rows.Written, part))
+            {
+                one = false;
+                return part;
+            }
+            rows ??= of;
+            return of.Value;
+        }
+
+        static bool AreSameSteps(ScalarExpr a, ScalarExpr b)
+        {
+            while (Step(a) is { } x && Step(b) is { } y)
+            {
+                if (!IsSameStep(a, b)) return false;
+                (a, b) = (x, y);
+            }
+            return Step(a) is null && Step(b) is null;
+        }
     }
 
     /// <summary>

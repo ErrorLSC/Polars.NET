@@ -552,6 +552,12 @@ the first and the last of the rows the steps leave, in the order they put them (
 key are passed over, and with no key at all the result is null. (The Inazuma engine takes them as `First` of the rows
 with a key in the key's order; it refuses a bare floating key, which the frontends order by `FloatOrderKey`.)
 
+**An aggregate over steps.** Every other aggregate over the same steps (`g.OrderBy(k).Take(3).Sum(v)`) is the aggregate of
+the rows the steps leave, as if they were the group: a sum and a count of 0 where none is left, no mean, no least and no
+greatest value. A value computed from values under the steps, all under the same ones (a cast of what `Slice` leaves), is
+that value of each row left. The Inazuma engine makes it of the list of those values; it refuses by name what a list does
+not give (`Std`, `Var`, `Median`, `Quantile`, a sum of booleans or durations).
+
 **Aggregates read a value per row.** The argument of an aggregate, of a shift or cumulative function, or of a function over a sequence (`Filter`,
 `Slice`, `SortBy`, `Implode`, `Unique`, ...), has one value for each row of the group, partition or input, also when it
 reads no column: `Sum` of the literal 4 over three rows is 12, over no rows 0.

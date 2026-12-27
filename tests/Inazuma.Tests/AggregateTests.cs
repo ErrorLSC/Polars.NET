@@ -608,7 +608,7 @@ public sealed partial class PlanTests
     {
         string[] Parts(LogicalPlan plan) => [.. Assert.Throws<UnsupportedPlanException>(() => CompiledQuery.Create(plan, [SourceBinding.NewTable(NoRows)])).Parts];
         Assert.Equal(["Project: column 'I' beside aggregates: (Sum(col(\"I\")) + col(\"I\"))"], Parts(Project(Scan(), ("x", Bin(BinaryOp.Add, Agg(AggKind.Sum, Col("I")), Col("I"))))));
-        string[] parts = Parts(GroupBy(Scan(), [("k", Col("I"))], [("middle", Agg(AggKind.NewQuantile(0.5, QuantileMethod.Nearest), Col("L"))), ("truth", Agg(AggKind.Min, Col("B"))), ("distinct", Agg(AggKind.Sum, Col("L"), true)), ("fine", Agg(AggKind.Sum, Col("L")))]));
+        string[] parts = Parts(GroupBy(Scan(), [("k", Col("I"))], [("middle", Agg(AggKind.NewQuantile(0.5, QuantileMethod.Nearest), Col("L"))), ("truth", Agg(AggKind.Min, Col("B"))), ("distinct", Agg(AggKind.NewStd(1), Col("L"), true)), ("fine", Agg(AggKind.Sum, Col("L")))]));
         Assert.Equal(2, parts.Length);
         Assert.StartsWith("GroupBy: Quantile", parts[0]);
         Assert.StartsWith("GroupBy: ", parts[1]);
