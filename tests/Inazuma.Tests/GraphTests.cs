@@ -518,6 +518,26 @@ public sealed partial class PlanTests
         Assert.InRange(watch.Elapsed.TotalSeconds, 0, 10);
     }
 
+    /// <summary>The same of a struct read above them all: its field is found through every one, and read at the table alone.</summary>
+    [Fact]
+    public void AFieldReadBeyondNestedSharedJoins_IsReadAtTheTable()
+    {
+        Schema schema = new([new Field("I", Int32Type.Default, true), new Field("s", new StructType([new Field("a", Int32Type.Default, true), new Field("b", StringType.Default, true)]), true)], null);
+        MemoryBatchSource source = new("rows", schema, []);
+        LogicalPlan plan = LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), ((ILogicalTableSource)source).Schema);
+        for (int k = 0; k < 40; k++)
+        {
+            LogicalPlan shared = LogicalPlan.NewShared(1000 + k, plan);
+            plan = Join(shared, shared, Col("I"), Col("I"), JoinKind.Semi);
+        }
+        plan = Project(plan, ("a", ScalarExpr.NewFunction(ScalarFunction.StructFieldByName, ListModule.OfArray([Col("s"), ScalarExpr.NewLiteral(LiteralValue.NewString("a"))]), LogicalType.NewArrow(Int32Type.Default))));
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        LogicalPlan now = Kaminari.Samidare.IR.Passes.FieldReads.apply(plan);
+        Assert.IsType<ScalarExpr.Column>(((LogicalPlan.Project)now).projections.Head.Item2);
+        PlanBinder.Bind(plan, [SourceBinding.NewTable(source)]);
+        Assert.InRange(watch.Elapsed.TotalSeconds, 0, 10);
+    }
+
     /// <summary>The one key column of a full join has the values of both sides, in a type that holds them.</summary>
     [Fact]
     public void AFullJoinsKeyColumn_HoldsBothTypes()

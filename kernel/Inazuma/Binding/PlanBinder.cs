@@ -3,6 +3,7 @@ using Apache.Arrow.Types;
 using Kaminari.Inazuma.Execution;
 using Kaminari.Samidare;
 using Kaminari.Samidare.IR;
+using Kaminari.Samidare.IR.Passes;
 using Kaminari.Sazanami.Blocks;
 using Kaminari.Sazanami.Expressions;
 using Kaminari.Sazanami.Joining;
@@ -160,6 +161,7 @@ internal sealed partial class PlanBinder
             if (table is not ISourceOrdering { RowOrder.IsEmpty: false })
                 throw new ArgumentException($"The plan leans on the order the rows of '{table.Name}' come in, but that source says none: the plan was made for another source.", nameof(inOrder));
         }
+        plan = FieldReads.apply(plan);
         PlanBinder binder = new(sources, build, inOrder, merge, group);
         binder.CountShared(plan);
         Bound? result = binder.Node(plan);

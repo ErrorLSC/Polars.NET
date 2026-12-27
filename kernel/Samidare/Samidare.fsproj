@@ -120,6 +120,7 @@
     <Compile Include="IR/Passes/AntiJoinRecognition.fs" />
     <Compile Include="IR/Passes/MissingSideGuards.fs" />
     <Compile Include="IR/Passes/StructFieldFolding.fs" />
+    <Compile Include="IR/Passes/FieldReads.fs" />
     <Compile Include="IR/Passes/OuterJoinSimplification.fs" />
     <Compile Include="IR/Passes/EagerAggregation.fs" />
     <Compile Include="IR/Passes/UnionAggregateFlattening.fs" />

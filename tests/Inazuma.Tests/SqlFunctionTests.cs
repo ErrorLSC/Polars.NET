@@ -343,7 +343,8 @@ public sealed class SqlFunctionTests : IClassFixture<SqlFunctionTests.SqlData>
     }
 
     /// <summary>
-    /// Of a struct in a file the fields a query reads are read alone; the struct is read whole where it goes on whole: to the result, a join, a sort.
+    /// Of a struct in a file the fields a query reads are read alone; also where they are read behind other rows' work;
+    /// the struct is read whole where it is needed whole.
     /// </summary>
     [Theory]
     [InlineData("SELECT id, s.a FROM structs ORDER BY id", "s.a")]
@@ -356,6 +357,30 @@ public sealed class SqlFunctionTests : IClassFixture<SqlFunctionTests.SqlData>
     [InlineData("SELECT id, s.b FROM structs WHERE s.a = 1 ORDER BY id", "s.B")]
     [InlineData("SELECT s.a, max(k.y) AS m FROM structs GROUP BY s.a ORDER BY 1", "s.a k.y")]
     [InlineData("SELECT id, s.b FROM structs WHERE id = 4 AND s.b <> 'one'", "s.B")]
+    // Behind joins (either side, a side missing), sorts, windows, UNION, UNNEST, groups, DISTINCT ON and queries read twice, by other names.
+    [InlineData("SELECT x.id, x.s.a, y.k.y FROM structs x JOIN structs y ON x.id = y.k.x ORDER BY 1, 2, 3", "s.a k.x k.y")]
+    [InlineData("SELECT x.id, y.s.a, x.s.b, y.s.n.c FROM structs x LEFT JOIN structs y ON x.id = y.id + 1 ORDER BY 1", "s.a s.B s.n.c")]
+    [InlineData("SELECT x.id, y.id AS i, x.k.x, y.k.x AS z FROM structs x FULL JOIN structs y ON x.id = y.id + 3 ORDER BY 1, 2", "k.x")]
+    [InlineData("SELECT x.id, y.s FROM structs x JOIN structs y ON x.id = y.id ORDER BY x.s.a, x.id", "s.a s")]
+    [InlineData("SELECT x.id, y.s = x.s AS e, x.s.a FROM structs x JOIN structs y ON x.id = y.id ORDER BY 1", "s")]
+    [InlineData("SELECT x.id, x.s.b FROM structs x WHERE x.k.x = 1 AND EXISTS (SELECT 1 FROM structs y WHERE y.k.y > x.k.y) ORDER BY 1", "s.B k.y")]
+    [InlineData("SELECT x.id, x.s.b FROM structs x JOIN structs y ON x.id = y.id WHERE x.s.a = 1 AND x.s.b || y.s.b <> 'x' ORDER BY 1", "s.B")]
+    [InlineData("SELECT id, s.b FROM structs ORDER BY s.n.d, id LIMIT 3", "s.B s.n.d")]
+    [InlineData("SELECT id, s.n.c, s.n FROM structs ORDER BY s.a, id", "s.a s.n")]
+    [InlineData("SELECT id, s.b, row_number() OVER (PARTITION BY k.x ORDER BY id) AS r FROM structs ORDER BY id", "s.B k.x")]
+    [InlineData("SELECT q.id, q.r, q.t.c FROM (SELECT id, s.n AS t, sum(id) OVER (ORDER BY id) AS r FROM structs) q ORDER BY id", "s.n.c")]
+    [InlineData("SELECT q.i, q.t.a FROM (SELECT id AS i, s AS t FROM structs UNION ALL SELECT id + 10, s FROM structs WHERE id > 2) q ORDER BY i", "s.a")]
+    [InlineData("SELECT q.t.a FROM (SELECT s AS t FROM structs UNION ALL SELECT s AS v FROM structs) q ORDER BY 1", "s.a")]
+    [InlineData("SELECT q.t.a FROM (SELECT s AS t FROM structs UNION SELECT s FROM structs) q ORDER BY 1", "s")]
+    [InlineData("SELECT id, s.a, x.qty FROM structs, UNNEST(items) u(x) ORDER BY 1, 2, 3", "s.a items")]
+    [InlineData("WITH q AS (SELECT id, s, k FROM structs WHERE id <> 3) SELECT a.id, a.s.a, b.k.y FROM q a JOIN q b ON a.id = b.id ORDER BY 1", "s.a k.y")]
+    [InlineData("WITH q AS (SELECT id, s FROM structs ORDER BY id LIMIT 4) SELECT a.id, a.s.n.c, b.s.n.d FROM q a JOIN q b ON a.id = b.id ORDER BY 1", "s.n.c s.n.d")]
+    [InlineData("WITH q AS (SELECT id, s FROM structs ORDER BY id LIMIT 4) SELECT a.id, a.s.n.c, b.s.n FROM q a JOIN q b ON a.id = b.id ORDER BY 1", "s.n")]
+    [InlineData("SELECT DISTINCT ON (k.x) k.x, s.b FROM structs ORDER BY k.x, id", "k.x s.B")]
+    [InlineData("SELECT x.k.x, y.s.a, count(*) AS n, max(x.s.b) AS m FROM structs x JOIN structs y ON x.k.x = y.id GROUP BY x.k.x, y.s.a ORDER BY 1, 2", "k.x s.a s.B")]
+    [InlineData("SELECT x.k.x + 1 AS z, count(*) AS n FROM structs x JOIN structs y ON x.id = y.id GROUP BY x.k.x + 1 ORDER BY 1", "k.x")]
+    [InlineData("SELECT x.k.x, x.k.y, sum(x.s.a) AS n FROM structs x JOIN structs y ON x.id = y.id GROUP BY ROLLUP (x.k.x, x.k.y) ORDER BY 1, 2, 3", "k.x k.y s.a")]
+    [InlineData("SELECT x.id, list_transform([1, 2], i -> i + x.s.a) AS l FROM structs x JOIN structs y ON x.id = y.id ORDER BY 1", "s.a")]
     public void TheFieldsOfAStruct_AreReadAlone(string sql, string read)
     {
         Counted counted = new(ParquetBatchSource.Open(Path.Combine(_tables.Directory, "structs.parquet")));
@@ -365,10 +390,10 @@ public sealed class SqlFunctionTests : IClassFixture<SqlFunctionTests.SqlData>
         using IBatchStream stream = CompiledQuery.Create(plan, sources, new EngineOptions(Threads: 2), inOrder).Execute();
         string? difference = SqlOracle.Difference(SqlOracle.DuckDbRows(_tables.Directory, sql), Tables.Rows(stream));
         Assert.True(difference is null, difference);
-        SourceRead asked = Assert.Single(counted.Reads);
         string[] names = [.. counted.Schema.Fields.Select(static f => f.Name)];
-        Assert.Equal(read.Split(' ').Order(StringComparer.Ordinal), asked.Columns.SelectMany((column, c) => asked.Fields?[c] is { } paths ? paths.Select(p => $"{names[column]}.{string.Join('.', p)}") : [names[column]])
-            .Where(static n => n != "id").Order(StringComparer.Ordinal));
+        IEnumerable<string> asked = counted.Reads.SelectMany(r => r.Columns.SelectMany((column, c) => r.Fields?[c] is { } paths ? paths.Select(p => $"{names[column]}.{string.Join('.', p)}") : [names[column]]));
+        // (A struct of which both fields are read is read whole.)
+        Assert.Equal(read.Replace("k.x k.y", "k").Split(' ').Order(StringComparer.Ordinal), string.Join(' ', asked.Where(static n => n != "id").Distinct().Order(StringComparer.Ordinal)).Replace("k.x k.y", "k").Split(' ').Order(StringComparer.Ordinal));
     }
 
     /// <summary>A field that some of a table's files lack, and one they have as a narrower type.</summary>

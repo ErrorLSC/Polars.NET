@@ -837,7 +837,7 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
     /// <summary>
     /// Fetches (when the source needs it) and decodes the columns of a set over a row group's <paramref name="ranges"/>
     /// (null: all rows), appending only the rows <paramref name="keeping"/> keeps where a column can; with a
-    /// <paramref name="plan"/>, the ranges are the rows it reads, and the nested columns are read over
+    /// <paramref name="plan"/>, the ranges are the rows it reads, and the columns with lists are read over
     /// <paramref name="nestedRows"/> or by <paramref name="nestedPlan"/> when given (then they hold only those rows:
     /// <paramref name="keeping"/> is their masks over the rows the plan reads; both plans end the same batches).
     /// </summary>
@@ -872,7 +872,7 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
     /// <summary>
     /// <paramref name="rows"/> as runs and masks when they make many runs for their number (<see cref="ScatteredRunsFrom"/>:
     /// a deletion vector's rows): then the flat leaves that can append only the rows a mask keeps (LeafReader.Keep)
-    /// decode no step per run, the other flat columns are filtered after, and the nested ones read by steps. Null when
+    /// decode no step per run, the other flat columns and structs of such are filtered after, and those with lists read by steps. Null when
     /// the runs are few (read and skipped by steps).
     /// </summary>
     private ScatteredRows? Scattered(RowRanges? rows)
@@ -1280,9 +1280,9 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
             long enough = Math.Max(2, (long)Math.Ceiling(rows * ScatteredRunsFrom));
             KeptRows sparse = Kept(predicates.Rows, masks, kept, gaps: Runs(predicates.Rows, masks, enough) >= enough);
             if (sparse.Keeping is not null) Interlocked.Increment(ref _scatteredUnits);
-            // Nested columns hold what their own steps read: beside masks, the rows kept alone, by a plan of the same batches.
+            // Columns with lists hold what their own steps read: beside masks, the rows kept alone, by a plan of the same batches.
             return new(await DecodeSetAsync(set, unit.Group, sparse.Read, useAsync, parallel, cancellationToken, sparse.Keeping, plan: sparse.Plan,
-                nestedPlan: sparse.Keeping is not null && set.Columns.Any(static c => !c.IsFlat) ? Kept(predicates.Rows, masks, kept, gaps: false).Plan : null).ConfigureAwait(false),
+                nestedPlan: sparse.Keeping is not null && set.Columns.Any(static c => !c.HasEntryPerRow) ? Kept(predicates.Rows, masks, kept, gaps: false).Plan : null).ConfigureAwait(false),
                 sparse, masks, kept, predicates.Lengths);
         }
     }
@@ -1708,8 +1708,8 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
             if (rows > most) throw new ParquetFormatException($"Row group {g} has {rows} rows, more than any of its column chunks holds values ({most}).");
         }
         IEnumerable<Step> plan = steps ?? Plan(rows, ranges);
-        // Nested columns over rows of their own (a scattered selection's, the others reading its runs): the same batches.
-        IEnumerable<Step>? nestedPlan = !set.Columns.Any(static c => !c.IsFlat) ? null : nestedSteps ?? (nestedRows is not null ? Plan(rows, nestedRows) : null);
+        // Columns with lists over rows of their own (a scattered selection's, the others reading its runs): the same batches.
+        IEnumerable<Step>? nestedPlan = !set.Columns.Any(static c => !c.HasEntryPerRow) ? null : nestedSteps ?? (nestedRows is not null ? Plan(rows, nestedRows) : null);
         (long Start, long Length)[] at = ChunkRanges(set, g);
         // A hold on the file's mapping for the decode of this row group (the reader may outlive a disposed file), taken
         // only when a chunk of it is read from the mapping: making and dropping a mapping is not free (measured on
@@ -1762,7 +1762,7 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
             // The columns whose leaves all append only the rows kept (as their readers are configured); the others are filtered after.
             var filtered = new bool[set.Columns.Length];
             for (int c = 0; c < filtered.Length; c++)
-                filtered[c] = keeping is not null && (set.Columns[c].IsFlat ? CanKeep(readers.AsSpan(set.ColumnLeaves[c].First, set.ColumnLeaves[c].Count)) : nestedPlan is not null);
+                filtered[c] = keeping is not null && (set.Columns[c].IsFlat ? CanKeep(readers.AsSpan(set.ColumnLeaves[c].First, set.ColumnLeaves[c].Count)) : !set.Columns[c].HasEntryPerRow && nestedPlan is not null);
 
             if (parallel && set.Columns.Length > 1)
             {
@@ -1858,7 +1858,7 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
         }
 
         // A nested column read over its own rows holds the rows kept by its plan, not by masks.
-        IEnumerable<Step> PlanOf(int c) => nestedPlan is not null && !set.Columns[c].IsFlat ? nestedPlan : plan;
+        IEnumerable<Step> PlanOf(int c) => nestedPlan is not null && !set.Columns[c].HasEntryPerRow ? nestedPlan : plan;
 
         static bool CanKeep(ReadOnlySpan<LeafReader> leaves)
         {

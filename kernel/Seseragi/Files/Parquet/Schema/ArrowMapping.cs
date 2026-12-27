@@ -15,6 +15,11 @@ internal sealed record ColumnMapping(Field Field, SchemaNode Node, ReadNode Read
 {
     /// <summary>Whether the column is one leaf directly under the root (no nesting, no repetition).</summary>
     public bool IsFlat => Leaf is not null;
+
+    /// <summary>Whether every leaf of the column has one entry a row: a flat one, and structs of such. A row read to be dropped then costs what it does in a flat column; a list's may be of any length.</summary>
+    public bool HasEntryPerRow { get; } = OnePerRow(Read);
+
+    private static bool OnePerRow(ReadNode node) => node.Kind == ReadKind.Leaf || node.Kind == ReadKind.Struct && node.Children.All(OnePerRow);
 }
 
 /// <summary>How a node of the Arrow schema is read.</summary>
