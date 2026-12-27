@@ -560,7 +560,7 @@ module ScalarExprOps =
             List.ofSeq found
 
     /// Whether a function's arguments after the first are read in the context of each element of the list that is the first:
-    /// `Column ""` is the element, and no column of the row is in reach.
+    /// `Column ""` is the element, any other column that of the row the list is of.
     let hasElementLambda (fn: ScalarFunction) =
         match fn with
         | ScalarFunction.ListEval
@@ -568,6 +568,19 @@ module ScalarExprOps =
         | ScalarFunction.ListAny
         | ScalarFunction.ListAll -> true
         | _ -> false
+
+    /// Whether an expression reads the list element it is worked out for (`Column ""`): not that of a list within it.
+    let rec readsElement (expr: ScalarExpr) : bool =
+        match expr with
+        | ScalarExpr.Column name -> name = ""
+        | ScalarExpr.Function(fn, list :: _, _) when hasElementLambda fn -> readsElement list
+        | _ -> children expr |> List.exists readsElement
+
+    /// The columns of the row that what is worked out for each element of a list in an expression reads.
+    let rec elementsReadOfRow (expr: ScalarExpr) : Set<string> =
+        match expr with
+        | ScalarExpr.Function(fn, list :: bodies, _) when hasElementLambda fn -> Set.unionMany (elementsReadOfRow list :: (bodies |> List.map (collectColumns >> Set.remove "")))
+        | _ -> children expr |> List.map elementsReadOfRow |> Set.unionMany
 
     /// Substitutes column references in an expression using a mapping function.
     let rec substitute (subst: string -> ScalarExpr option) (expr: ScalarExpr) : ScalarExpr =

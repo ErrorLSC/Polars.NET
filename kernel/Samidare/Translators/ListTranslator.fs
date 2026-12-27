@@ -631,8 +631,9 @@ module internal ListTranslator =
         | ListAny(target, Some lam) when lam.Parameters.Count = 1 ->
             match listOf target with
             | Some t ->
-                let innerCtx = TranslationContext.ListElement lam.Parameters.[0].Name
+                let innerCtx = TranslationContext.ListElement(lam.Parameters.[0].Name, ctx)
                 eval innerCtx lam.Body
+                |> Option.filter (LogicalPlanOps.subqueryReadsElement >> not)
                 |> Option.map (fun innerCond -> ScalarExpr.Function(ScalarFunction.ListAny, [ t; innerCond ], LogicalTypes.Boolean))
             | None -> None
         | ListAny _ -> None
@@ -640,8 +641,9 @@ module internal ListTranslator =
         | ListAll(target, lam) when lam.Parameters.Count = 1 ->
             match listOf target with
             | Some t ->
-                let innerCtx = TranslationContext.ListElement lam.Parameters.[0].Name
+                let innerCtx = TranslationContext.ListElement(lam.Parameters.[0].Name, ctx)
                 eval innerCtx lam.Body
+                |> Option.filter (LogicalPlanOps.subqueryReadsElement >> not)
                 |> Option.map (fun innerCond -> ScalarExpr.Function(ScalarFunction.ListAll, [ t; innerCond ], LogicalTypes.Boolean))
             | None -> None
         | ListAll _ -> None
@@ -650,8 +652,9 @@ module internal ListTranslator =
         | ListCount(target, lam) when lam.Parameters.Count = 1 ->
             match listOf target with
             | Some t ->
-                let innerCtx = TranslationContext.ListElement lam.Parameters.[0].Name
+                let innerCtx = TranslationContext.ListElement(lam.Parameters.[0].Name, ctx)
                 eval innerCtx lam.Body
+                |> Option.filter (LogicalPlanOps.subqueryReadsElement >> not)
                 |> Option.map (fun condition ->
                     let ones = ScalarExpr.Cast(ScalarExpr.Coalesce [ condition; ScalarExpr.Literal(LiteralValue.Bool false) ], LogicalTypes.Int32, false)
                     let counted = ScalarExpr.Function(ScalarFunction.ListSum, [ ScalarExpr.Function(ScalarFunction.ListEval, [ t; ones ], LogicalTypes.ListOfUnknown) ], LogicalType.Unknown)
@@ -662,8 +665,9 @@ module internal ListTranslator =
         | ListSelect(target, lam) when lam.Parameters.Count = 1 ->
             match elementsOf target with
             | Some t ->
-                let innerCtx = TranslationContext.ListElement lam.Parameters.[0].Name
+                let innerCtx = TranslationContext.ListElement(lam.Parameters.[0].Name, ctx)
                 eval innerCtx lam.Body
+                |> Option.filter (LogicalPlanOps.subqueryReadsElement >> not)
                 |> Option.map (fun mapperExpr -> ScalarExpr.Function(ScalarFunction.ListEval, [ t; mapperExpr ], LogicalTypes.ListOfUnknown))
             | None -> None
         | ListSelect _ -> None
@@ -672,8 +676,9 @@ module internal ListTranslator =
         | ListWhere(target, lam) when lam.Parameters.Count = 1 && (textOf target).Type <> typeof<string> ->
             match elementsOf target with
             | Some t ->
-                let innerCtx = TranslationContext.ListElement lam.Parameters.[0].Name
+                let innerCtx = TranslationContext.ListElement(lam.Parameters.[0].Name, ctx)
                 eval innerCtx lam.Body
+                |> Option.filter (LogicalPlanOps.subqueryReadsElement >> not)
                 |> Option.map (fun condition -> ScalarExpr.Function(ScalarFunction.ListFilter, [ t; condition ], LogicalTypes.ListOfUnknown))
             | None -> None
         | ListWhere _ -> None

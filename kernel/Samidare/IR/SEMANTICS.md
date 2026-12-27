@@ -330,15 +330,16 @@ without an item that is not null joins to the empty string.
 Strict materialization then reports a null that reaches a non-nullable member.
 
 **Functions of a list's items.** `ListEval`, `ListFilter`, `ListAny` and `ListAll` take a list and a body, which is worked
-out for each item: it reads the item as the column `""`, and nothing of the row the list is of. `ListEval` gives the list of
+out for each item: it reads the item as the column `""`, and any other column as that of the row the list is of. `ListEval` gives the list of
 what the body gives, `ListFilter` that of the items it is true for, `ListAny` whether it is true for one of them, `ListAll`
 whether it is for every one (true of a list without items). A null answer of a condition is no true one. Of a null list
-each is null. A body inside a body reads the items of the innermost list alone.
+each is null. A body inside a body reads the items of the innermost list and the row: the item of the list around has no name there. An aggregate in
+a body is one of the group's rows, not of the items (the Polars backend refuses it), and a subquery there reads no item.
 
 A body that may fail fails the query on an item that .NET would get to: `ListEval` and `ListFilter` read every item of a
 row's list, `ListAny` and `ListAll` in their order up to the first that settles the answer. A failing item behind that one
-does not fail the query, and none does of a row that is not reached (see Rows a raising expression sees): the body cannot
-read the conditions of its row, so where a frontend's language skips such a function (see Guards) its list is made null there.
+does not fail the query, and none does of a row that is not reached (see Rows a raising expression sees). The conditions of the row
+are not looked at for each item: where a frontend's language skips such a function (see Guards) the list is made null there.
 
 **`AssertCount`.** The nodes that raise are `ScalarFunction.AssertCount` (`[count; value; guard]`), `RequireListed`,
 `CheckedNarrow` (see Checked sums), `CheckedRescale`, `CheckedCast` (see Casts) and `CheckedDivide` (see Checked

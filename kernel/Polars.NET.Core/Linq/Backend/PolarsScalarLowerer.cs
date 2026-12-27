@@ -687,6 +687,11 @@ internal static class PolarsScalarLowerer
     private static ExprHandle LowerFunction(ScalarFunction fn, FSharpList<ScalarExpr> args)
     {
         ExprHandle L(ScalarExpr e) => Lower(e);
+        // What is worked out for each item of a list: as many values as it has, also where the body reads no item. (An aggregate in it would be of the items there, not of the group's rows.)
+        ExprHandle OfItem(ScalarExpr body) => ScalarExprOps.containsAggregation(body) || ScalarExprOps.containsWindow(body)
+            ? throw new NotSupportedException("An aggregate or a window function in a lambda over a list's items is not supported by the Polars engine: compute it in a projection before (`let` in a query expression) and read its value in the lambda.")
+            : ScalarExprOps.readsElement(body) ? Lower(body)
+            : PolarsWrapper.IfElse(PolarsWrapper.Or(PolarsWrapper.IsNull(PolarsWrapper.Col("")), PolarsWrapper.IsNotNull(PolarsWrapper.Col(""))), Lower(body), Lower(body));
         switch (fn, args)
         {
             // Math
@@ -951,12 +956,12 @@ internal static class PolarsScalarLowerer
             case ({ IsListConcat: true }, [var a, var b]): return PolarsWrapper.ConcatList([L(a), L(b)]);
             case ({ IsListDifference: true }, [var a, var b]): return PolarsWrapper.ListSetDifference(L(a), L(b));
             case ({ IsListAny: true }, [var t, var condition]):
-                return PolarsWrapper.ListGet(PolarsWrapper.ListEval(L(t), PolarsWrapper.Any(L(condition), ignoreNulls: false)), PolarsWrapper.Lit(0), nullOnOob: true);
+                return PolarsWrapper.ListGet(PolarsWrapper.ListEval(L(t), PolarsWrapper.Any(OfItem(condition), ignoreNulls: false)), PolarsWrapper.Lit(0), nullOnOob: true);
             case ({ IsListAll: true }, [var t, var condition]):
-                return PolarsWrapper.ListGet(PolarsWrapper.ListEval(L(t), PolarsWrapper.All(L(condition), ignoreNulls: false)), PolarsWrapper.Lit(0), nullOnOob: true);
-            case ({ IsListEval: true }, [var t, var mapper]): return PolarsWrapper.ListEval(L(t), L(mapper));
+                return PolarsWrapper.ListGet(PolarsWrapper.ListEval(L(t), PolarsWrapper.All(OfItem(condition), ignoreNulls: false)), PolarsWrapper.Lit(0), nullOnOob: true);
+            case ({ IsListEval: true }, [var t, var mapper]): return PolarsWrapper.ListEval(L(t), OfItem(mapper));
             case ({ IsListFilter: true }, [var t, var condition]):
-                return PolarsWrapper.ListEval(L(t), PolarsWrapper.Filter(PolarsWrapper.Col(""), L(condition)));
+                return PolarsWrapper.ListEval(L(t), PolarsWrapper.Filter(PolarsWrapper.Col(""), OfItem(condition)));
 
             // JSON
             case ({ IsStrJsonPathMatch: true }, [var a, var b]): return PolarsWrapper.StrJsonPathMatch(L(a), L(b));

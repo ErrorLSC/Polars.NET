@@ -21,20 +21,21 @@ internal enum ItemResult
 
 /// <summary>
 /// Runs a program over the items of lists, all those of a block's rows one behind another: steps over registers of their own (<paramref name="body"/>, whose
-/// one column is the item), run by a <see cref="Worker"/> of their own on as many items at a time as a block has rows, so that what they compute stays in
+/// column 0 is the item, and the others values of the row its list is of), run by a <see cref="Worker"/> of their own on as many items at a time as a block has rows, so that what they compute stays in
 /// the cache however long the lists are. The items of rows left out, of null lists and of rows that are not among <paramref name="active"/> are not computed. An
 /// item the program fails on fails the row it is of, where the list is read as far as that item: whoever asks for any or all stops at the first item that
 /// settles it (SEMANTICS.md, "Functions of a list's items").
 /// </summary>
 /// <param name="target">The register of the result.</param>
 /// <param name="lists">The register of the lists.</param>
-/// <param name="body">The program: its steps, its one column (none: it reads no item) and its one output.</param>
+/// <param name="rows">The registers of what the program reads of the row: its columns from 1 on.</param>
+/// <param name="body">The program: its steps, its columns (without 0: it reads no item) and its one output.</param>
 /// <param name="storage">How the program's results are stored.</param>
 /// <param name="result">What becomes of them.</param>
 /// <param name="active">The rows of the branch it is computed for, where the program may fail.</param>
-internal sealed unsafe class ItemsStep(int target, int lists, Pipeline body, StorageType storage, ItemResult result, ActiveRows active) : Step
+internal sealed unsafe class ItemsStep(int target, int lists, int[] rows, Pipeline body, StorageType storage, ItemResult result, ActiveRows active) : Step
 {
-    public override IEnumerable<int> Reads => [lists, .. active.Tests.Select(static t => t.Test)];
+    public override IEnumerable<int> Reads => [lists, .. rows, .. active.Tests.Select(static t => t.Test)];
 
     public override int Writes => target;
 
@@ -60,6 +61,10 @@ internal sealed unsafe class ItemsStep(int target, int lists, Pipeline body, Sto
         // lists: no part of a block of them begins where one of its rows does.)
         bool inParts = BlockKernels.HasParts(items) && (result != ItemResult.Each || storage == StorageType.Bit || storage != StorageType.Views && StorageTypes.Size(storage) > 0);
         int most = inParts ? worker.BlockRows : count;
+        Span<ColumnBlock> values = scratch.Rent<ColumnBlock>(rows.Length);
+        for (int r = 0; r < rows.Length; r++) values[r] = worker.Registers[rows[r]];
+        int* owners = rows.Length == 0 ? null : scratch.RentPointer<int>(most);
+        int owner = 0;
         Failures? failures = null;
         if (result == ItemResult.Each)
         {
@@ -67,7 +72,7 @@ internal sealed unsafe class ItemsStep(int target, int lists, Pipeline body, Sto
             for (int start = 0; start < count; start += most)
             {
                 int length = Math.Min(most, count - start);
-                gathered.Add(program.Evaluate(count > most ? BlockKernels.Part(items, start, length, scratch) : items), start);
+                gathered.Add(program.Evaluate(count > most ? BlockKernels.Part(items, start, length, scratch) : items, values, Owners(own, start, length, owners, ref owner)), start);
                 if (program.HasFailures) (failures ??= new(worker, own)).Take(program, start, default);
             }
             failures?.Tell();
@@ -79,12 +84,30 @@ internal sealed unsafe class ItemsStep(int target, int lists, Pipeline body, Sto
         for (int start = 0; start < count; start += most)
         {
             int length = Math.Min(most, count - start);
-            BlockKernels.LoadTrue(program.Evaluate(count > most ? BlockKernels.Part(items, start, length, scratch) : items), isTrue.Slice(start >> 6, Masks.Words(length)), scratch);
+            BlockKernels.LoadTrue(program.Evaluate(count > most ? BlockKernels.Part(items, start, length, scratch) : items, values, Owners(own, start, length, owners, ref owner)), isTrue.Slice(start >> 6, Masks.Words(length)), scratch);
             // (The answers up to here, which are all that settle a row before an item of this part.)
             if (program.HasFailures) (failures ??= new(worker, own)).Take(program, start, result == ItemResult.Where ? default : ListBlocks.Deciding(isTrue[..Masks.Words(start + length)], start + length, isAll, scratch));
         }
         failures?.Tell();
         worker.Registers[target] = result == ItemResult.Where ? ListBlocks.Filter(own, isTrue, scratch) : ListBlocks.Quantified(own, isTrue, isAll, scratch);
+    }
+
+    /// <summary>Puts into <paramref name="owners"/> (null: nobody asks) the row of each of <paramref name="length"/> items from <paramref name="start"/> on, the first of a row not before <paramref name="row"/>, which goes to the last's.</summary>
+    private static int* Owners(in ColumnBlock lists, int start, int length, int* owners, ref int row)
+    {
+        if (owners == null) return null;
+        int* offsets = (int*)lists.Values;
+        for (int item = start, end = start + length; item < end;)
+        {
+            int behind = Math.Min(offsets[row + 1] - offsets[0], end);
+            if (behind > item)
+            {
+                new Span<int>(owners + (item - start), behind - item).Fill(row);
+                item = behind;
+            }
+            if (item < end) row++;
+        }
+        return owners;
     }
 
     /// <summary>What a program gives for the items, part after part, as one block.</summary>

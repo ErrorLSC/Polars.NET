@@ -251,6 +251,13 @@ module internal LogicalPlanOps =
             Set.unionMany ((expressionsOf p |> List.map ofExpr) @ (perRowPlans p |> List.map (snd >> ofPlan)) @ (getInputs p |> List.map ofPlan))
         ofPlan plan
 
+    /// Whether a subquery in what is worked out for each element of a list reads the element: it is another for each.
+    let rec subqueryReadsElement (body: ScalarExpr) : bool =
+        match body with
+        | ScalarExpr.Subquery(scope, plan, _) when (outerColumns scope plan).Contains "" -> true
+        | ScalarExpr.Subquery(_, _, SubqueryKind.In(target, _)) when ScalarExprOps.readsElement target -> true
+        | _ -> ScalarExprOps.children body |> List.exists subqueryReadsElement
+
     /// The plan with each OuterColumn of `scope` replaced, nested subquery plans included.
     let rec mapOuterColumns (scope: int) (replace: string -> LogicalType -> ScalarExpr) (plan: LogicalPlan) : LogicalPlan =
         let rec onExpr (e: ScalarExpr) =

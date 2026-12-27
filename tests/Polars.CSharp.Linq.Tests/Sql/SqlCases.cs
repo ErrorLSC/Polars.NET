@@ -152,6 +152,14 @@ public static class SqlCases
         "SELECT id, list_transform(a, x -> x * 2 + 1) AS a, list_filter(a, x -> x > 1) AS b, list_transform(s, t -> upper(t)) AS c, list_filter(d, (v) -> v >= 1.5) AS e, list_transform(a, x -> x IS NULL) AS f, array_transform(a, id -> id + 1) AS h FROM arrays ORDER BY id",
         "SELECT id, len(list_filter(a, x -> x % 2 = 1)) AS a, list_sum(list_transform(a, x -> CASE WHEN x > 2 THEN x ELSE 0 END)) AS b, list_transform(list_filter(a, x -> x IS NOT NULL), y -> y * y) AS c, list_filter(s, x -> x <> 'x')[1] AS e FROM arrays ORDER BY id",
         "SELECT id FROM arrays WHERE list_contains(list_transform(a, x -> x > 2), true) ORDER BY id",
+        // The row's columns beside the item: of the row the list is of, hidden by an item of their name; within a function of an item too.
+        "SELECT id, list_transform(a, x -> x * 10 + id) AS a, list_filter(a, x -> x > id - 2) AS b, list_transform(s, t -> t || '-' || CAST(id AS VARCHAR)) AS c, list_transform(a, id -> id + arrays.id) AS e, list_transform(a, x -> len(a)) AS f FROM arrays ORDER BY id",
+        "SELECT id FROM arrays WHERE list_contains(list_transform(a, x -> x = id), true) ORDER BY id",
+        "SELECT id, list_transform(a, x -> len(list_filter([1, 2, 3], y -> y < id))) AS a FROM arrays ORDER BY id",
+        "SELECT x.id, list_filter(x.a, v -> v < y.id) AS a FROM arrays x JOIN arrays y ON x.id = y.id + 1 ORDER BY 1",
+        // A group's key and its aggregates, each a value of the row.
+        "SELECT g, list_transform(array_agg(o ORDER BY o), x -> x - min(o) + g) AS a, list_filter(array_agg(o ORDER BY o), x -> x >= avg(o)) AS b FROM t GROUP BY g ORDER BY g",
+        "SELECT list_transform(array_agg(o ORDER BY o), x -> max(o) - x) AS a FROM t",
         "SELECT g, list_transform(array_agg(o ORDER BY o), x -> x * 10) AS a, list_filter(array_agg(k ORDER BY k), x -> x > 5) AS b FROM t GROUP BY g ORDER BY g",
         "SELECT id, list_transform(a, lambda x: x + 1) AS a, CASE WHEN id > 2 THEN list_filter(a, lambda x: x < 3) END AS b FROM arrays ORDER BY id",
         // Lists chosen among: a column's, one written out, one made, NULL ones.

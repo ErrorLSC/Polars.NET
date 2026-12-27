@@ -80,6 +80,17 @@ public static partial class Shapes
         OfLists("list Any of texts", static b => b.Where(static x => x.Names.Any(static v => v != null && v.StartsWith("b"))).Select(static x => x.Id)),
         OfLists("list Select texts", static b => b.Select(static x => x.Names.Select(static v => v == null ? "none" : v.ToUpper()).ToArray())),
         OfLists("list Where Select Sum", static b => b.Select(static x => x.Units.Where(static v => v % 2 == 0).Select(static v => v / 3).Sum())),
+        // The row's members beside the item.
+        OfLists("list Any with row", static b => b.Where(static x => x.Counts.Any(v => v > x.Id)).Select(static x => x.Id)),
+        OfLists("list All with row", static b => b.Where(static x => x.Counts.All(v => v < x.Id % 20 && v != x.Units.Length)).Select(static x => x.Id)),
+        OfLists("list Where with row", static b => b.Select(static x => x.Counts.Where(v => v % 3 == x.Id % 3).ToArray())),
+        OfLists("list Select with row", static b => b.Select(static x => x.Units.Select(v => v * x.Id + x.Counts.Length).ToArray())),
+        OfLists("list Count with row", static b => b.Select(static x => x.Counts.Count(v => v > x.Id % 7))),
+        OfLists("list Select divided by row", static b => b.Select(static x => x.Counts.Take(x.Id % 3).Select(v => v / (x.Id % 3)).ToArray())),
+        OfLists("list Any above average", static b => b.Select(static x => x.Counts.Count(v => v > x.Counts.Average()))),
+        OfLists("list Select texts with row", static b => b.Select(static x => x.Names.Select(v => v + ":" + x.Id).ToArray())),
+        OfLists("list Any of another list", static b => b.Where(static x => x.Counts.Any(v => x.Units.Contains(v))).Select(static x => x.Id)),
+        OfLists("list Select with a query's value", static b => b.Select(x => x.Counts.Select(v => v + b.Max(y => y.Id)).ToArray())),
         OfLists("list Select Contains", static b => b.Select(static x => x.Counts.Select(static v => v % 5).Contains(3))),
     ];
 }

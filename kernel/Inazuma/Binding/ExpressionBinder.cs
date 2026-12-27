@@ -118,25 +118,28 @@ internal sealed partial class ExpressionBinder(List<string> unsupported)
     private ScalarExpr? InRegisters(ScalarExpr expression, Scope scope, string node)
     {
         bool known = true;
-        ScalarExpr bound = Map(FilterShapes.canonical(expression));
+        ScalarExpr bound = Map(FilterShapes.canonical(expression), false);
         return known ? bound : null;
 
-        ScalarExpr Map(ScalarExpr e)
+        // (Within what is worked out for each item of a list the column "" is the item, which stays: Items.)
+        ScalarExpr Map(ScalarExpr e, bool ofItem)
         {
             switch (e)
             {
                 case ScalarExpr.Alias a:
-                    return Map(a.expr);
+                    return Map(a.expr, ofItem);
                 case ScalarExpr.Function { func.IsFillNull: true } f:
-                    return Map(ScalarExpr.NewCoalesce(f.args));
+                    return Map(ScalarExpr.NewCoalesce(f.args), ofItem);
                 // The fields of a struct are named by their aliases (a column's: its name), which stay.
                 case ScalarExpr.Function { func.IsAsStruct: true } f:
                     return ScalarExpr.NewFunction(f.func, ListModule.OfSeq(f.args.Select(field => field switch
                     {
-                        ScalarExpr.Alias named => ScalarExpr.NewAlias(Map(named.expr), named.alias),
-                        ScalarExpr.Column column => ScalarExpr.NewAlias(Map(field), column.name),
-                        _ => Map(field),
+                        ScalarExpr.Alias named => ScalarExpr.NewAlias(Map(named.expr, ofItem), named.alias),
+                        ScalarExpr.Column column => ScalarExpr.NewAlias(Map(field, ofItem), column.name),
+                        _ => Map(field, ofItem),
                     })), f.returnType);
+                case ScalarExpr.Column { name: "" } when ofItem:
+                    return e;
                 case ScalarExpr.Column c:
                     int register = scope.Find(c.name);
                     if (register != None) return Name(register);
@@ -144,14 +147,13 @@ internal sealed partial class ExpressionBinder(List<string> unsupported)
                     // A column that could not be bound is noted where it was; one of a type no block holds, here.
                     if (scope.WhyNot(c.name) is { } why) Note($"{node}: {why}");
                     return e;
-                // What is worked out for each item of a list reads the item, not the row: it is bound by itself (Items).
                 case ScalarExpr.Function { args: [var lists, var body] } f when IsOfItems(f.func):
-                    return ScalarExpr.NewFunction(f.func, ListModule.OfArray([Map(lists), body]), f.returnType);
+                    return ScalarExpr.NewFunction(f.func, ListModule.OfArray([Map(lists, ofItem), Map(body, true)]), f.returnType);
                 // A comparison with a value known now is one with a literal.
                 case ScalarExpr.Binary b when IsComparison(b.op):
-                    return ScalarExpr.NewBinary(b.op, Folded(Map(b.left)), Folded(Map(b.right)));
+                    return ScalarExpr.NewBinary(b.op, Folded(Map(b.left, ofItem)), Folded(Map(b.right, ofItem)));
                 default:
-                    return ScalarExprOps.mapChildren(FuncConvert.FromFunc<ScalarExpr, ScalarExpr>(Map), e);
+                    return ScalarExprOps.mapChildren(FuncConvert.FromFunc<ScalarExpr, ScalarExpr>(part => Map(part, ofItem)), e);
             }
         }
 

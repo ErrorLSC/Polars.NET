@@ -1286,8 +1286,8 @@ module internal SqlQueries =
             // in (the shape a scalar subquery's aggregate takes, which the Decorrelation pass reads).
             let inlined =
                 match keylessInline with
-                // A window reads the row the aggregates give.
-                | Some writeIn when having.IsNone && qualify.IsNone && not (items |> List.exists (snd >> ScalarExprOps.containsWindow)) ->
+                // A window reads the row the aggregates give, and so may what is worked out for each item of a list.
+                | Some writeIn when having.IsNone && qualify.IsNone && not (items |> List.exists (fun (_, e) -> ScalarExprOps.containsWindow e || not (ScalarExprOps.elementsReadOfRow e).IsEmpty)) ->
                     let items = items |> List.map (fun (n, e) -> n, writeIn e)
                     if items |> List.forall (snd >> ScalarExprOps.aggregatesRows) then Some(LogicalPlan.Project(input, items)) else None
                 | _ -> None

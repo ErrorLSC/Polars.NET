@@ -63,10 +63,26 @@ public sealed partial class NestedCarryTests
                 static n => Of(n[4], static m => m.Select(static e => (object?)(object?[])[((object?[])e!)[0], ((object?[])e)[1] is int v ? Encoding.UTF8.GetBytes(v.ToString(System.Globalization.CultureInfo.InvariantCulture)) : null]))),
             ("small values", ScalarExpr.NewCast(Col("n4"), LogicalType.NewArrow(new MapType(StringType.Default, UInt8Type.Default)), false),
                 static n => Of(n[4], static m => m.Select(static e => (object?)(object?[])[((object?[])e!)[0], ((object?[])e)[1] is int v ? unchecked((byte)v) : null]))),
+            // Values of the row beside the item (n[11]: k, n[12]: sel, n[13]: id), a text, whole expressions of the row, and in a body inside the body; a list of the row's read there.
+            ("beside sel", OfItems(ScalarFunction.ListEval, Col("n9"), Bin(BinaryOp.Add, Item, Bin(BinaryOp.Multiply, Col("sel"), Int(3)))), static n => Of(n[9], l => l.Select(v => (object?)((int?)v + (int)n[12]! * 3)))),
+            ("under k", OfItems(ScalarFunction.ListFilter, Col("n9"), Bin(BinaryOp.Lt, Item, Col("k"))), static n => Of(n[9], l => l.Where(v => (int?)v < (int?)n[11]))),
+            ("any over sel", OfItems(ScalarFunction.ListAny, Col("n9"), Bin(BinaryOp.Gt, Item, Col("sel"))), static n => Said(n[9], l => l.Any(v => (int?)v > (int)n[12]!))),
+            ("k alone", OfItems(ScalarFunction.ListEval, Col("n9"), Col("k")), static n => Of(n[9], l => l.Select(_ => n[11]))),
+            ("all where sel", OfItems(ScalarFunction.ListAll, Col("n9"), Bin(BinaryOp.Lt, Col("sel"), Int(50))), static n => Said(n[9], l => l.All(_ => (int)n[12]! < 50))),
+            ("texts with sel", OfItems(ScalarFunction.ListEval, Col("n1"), Bin(BinaryOp.StringConcat, Item, ScalarExpr.NewCast(Col("sel"), LogicalTypes.String, false))),
+                static n => Of(n[1], l => l.Select(v => (object?)Encoding.UTF8.GetBytes((v is byte[] text ? Encoding.UTF8.GetString(text) : "") + n[12])))),
+            ("texts not of sel's length", OfItems(ScalarFunction.ListEval, Col("n7"), OfItems(ScalarFunction.ListFilter, Item, Bin(BinaryOp.NotEq, Item, ScalarExpr.NewCast(Col("sel"), LogicalTypes.String, false)))),
+                static n => Of(n[7], l => l.Select(v => Of(v, inner => inner.Where(t => t is byte[] text && Encoding.UTF8.GetString(text) != $"{n[12]}"))))),
+            ("some of the row's list", OfItems(ScalarFunction.ListFilter, Col("n9"), Bin(BinaryOp.And, small, OfItems(ScalarFunction.ListAny, Col("n0"), Bin(BinaryOp.Eq, Bin(BinaryOp.Modulo, Item, Long(3)), Bin(BinaryOp.Modulo, Col("id"), Long(3)))))),
+                static n => Of(n[9], l => l.Where(v => IsSmall(v) && n[0] is object?[] others && others.Any(o => Even(o) % 3 == (long)n[13]! % 3)))),
+            // (A cast that is checked is left in the body: the list itself goes there, for each item.)
+            ("the row's list for each", OfItems(ScalarFunction.ListEval, Col("n9"), Bin(BinaryOp.Add, ScalarExpr.NewCast(Item, LogicalTypes.Int64, true), Fn(ScalarFunction.ListSum, OfItems(ScalarFunction.ListEval, Col("n9"), ScalarExpr.NewCast(Bin(BinaryOp.Add, Item, Col("sel")), LogicalTypes.Int64, true))))),
+                static n => Of(n[9], l => l.Select(v => (object?)((int?)v + l.Sum(w => (long?)((int?)w + (int)n[12]!) ?? 0))))),
             // How many: the sum of ones, as the front end counts.
             ("small ones", Fn(ScalarFunction.ListSum, OfItems(ScalarFunction.ListEval, Col("n9"), ScalarExpr.NewCast(ScalarExpr.NewCoalesce(ListModule.OfArray([small, Lit(LiteralValue.NewBool(false))])), LogicalTypes.Int32, false))),
                 static n => n[9] is object?[] l ? l.Count(IsSmall) : null),
         ];
+        var byId = table.Rows.ToDictionary(static r => r.Id);
         foreach (int below in (int[])[100, 40, 3])
         {
             LogicalPlan plan = Project(below == 100 ? table.Scan() : LogicalPlan.NewFilter(table.Scan(), Below(below)), [("id", Col("id")), .. results.Select(static r => (r.Name, r.Value))]);
@@ -80,7 +96,9 @@ public sealed partial class NestedCarryTests
                     {
                         for (int i = 0; i < batch.Length; i++, rows++)
                         {
-                            object?[] nested = table.Models[((Int64Array)batch.Column(0)).GetValue(i)!.Value];
+                            long id = ((Int64Array)batch.Column(0)).GetValue(i)!.Value;
+                            var (_, k, sel) = byId[id];
+                            object?[] nested = [.. table.Models[id], k, sel, id];
                             for (int r = 0; r < results.Length; r++)
                             {
                                 object? wanted = results[r].Expected(nested), got = NestedArrays.Model(batch.Column(1 + r), i);
@@ -226,7 +244,7 @@ public sealed partial class NestedCarryTests
 
     /// <summary>
     /// A raising body behind a condition of its row (the left of an And or an Or, a conditional's test, an earlier value of a Coalesce) is not reached where that keeps it from
-    /// being: the guards (<see cref="RaisingGuards"/>) go to the list, for the body reads no column of the row, inside another body too.
+    /// being: the guards (<see cref="RaisingGuards"/>) go to the list, which has no item to fail on then, inside another body too.
     /// </summary>
     [Fact]
     public void ARaisingBody_IsGuardedByTheConditionsOfItsRow()

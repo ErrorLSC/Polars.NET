@@ -94,11 +94,9 @@ module internal PipelineStageParser =
             | None -> Ok(List.ofArray members)
 
     /// What keeps a known shape within an expression from the engine, and the way around it: Contains of a row the engine
-    /// cannot compare as .NET does, a lambda over the characters of a text that reads another value of the row.
+    /// cannot compare as .NET does.
     let expressionAdvice (expr: Expression) : string option =
         let mutable advice = None
-        let readsOtherValues (arguments: Expression list) =
-            arguments |> List.exists (function CleanLambda l -> not (ExpressionPatterns.freeParameters l).IsEmpty | _ -> false)
         { new ExpressionVisitor() with
             override _.VisitMethodCall node =
                 if advice.IsNone then
@@ -110,13 +108,6 @@ module internal PipelineStageParser =
                         match rowEquality item.Type with
                         | Error why -> advice <- Some $"Contains of a row compares it as its Equals does: {why}. Compare by its key instead: `.Any(e => e.Id == x.Id)`."
                         | Ok _ -> ()
-                    | m, text :: rest when m.DeclaringType = typeof<Enumerable> && text.Type = typeof<string> && readsOtherValues rest ->
-                        advice <-
-                            Some(
-                                $"A lambda over the characters of a text that reads another value of the row ({node}) is not translated: the engine runs it "
-                                + "within the text alone. A test of one character is the text's own (`s.Any(c => c == x.C)` is `s.Contains(x.C)`); else insert "
-                                + "'.AsEnumerable()' (F#: '.AsSeq()') before the step."
-                            )
                     | _ -> ()
                 base.VisitMethodCall node }.Visit expr
         |> ignore

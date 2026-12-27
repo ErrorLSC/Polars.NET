@@ -50,6 +50,8 @@ module internal SqlExpressions =
         raise (SqlException(reason, binder.Text, span, suggestion))
 
     let private value expr t = { Expr = expr; Type = t }
+    /// What stands for the item of a function of a list's items within another one in its body.
+    let private itemAround = "\000item around"
     let private lit (v: LiteralValue) = ScalarExpr.Literal v
     let private nullOf (t: LogicalType) = value (lit (LiteralValue.Null t)) t
     let private boolLit b = value (lit (LiteralValue.Bool b)) LogicalTypes.Boolean
@@ -98,8 +100,8 @@ module internal SqlExpressions =
     let rec containsAggregate (e: SqlExpr) : bool =
         match e.Kind with
         | SqlExprKind.Function call when isAggregateCall call -> true
-        // (One in what is worked out for each item of a list is refused there: it makes no groups of the query's rows.)
-        | SqlExprKind.Lambda _ -> false
+        // (One of the items a function is worked out for is refused there: it makes no groups of the query's rows.)
+        | SqlExprKind.Lambda(items, body) -> containsAggregateBeside items body
         | SqlExprKind.Function call ->
             call.Arguments |> List.exists containsAggregate
             || call.OrderBy |> List.exists (fun o -> containsAggregate o.Expr)
@@ -107,6 +109,17 @@ module internal SqlExpressions =
             || (call.Over
                 |> Option.exists (fun w -> w.PartitionBy |> List.exists containsAggregate || w.OrderBy |> List.exists (fun o -> containsAggregate o.Expr)))
         | _ -> children e |> List.exists containsAggregate
+
+    /// Whether an expression has an aggregate that reads none of `items`.
+    and private containsAggregateBeside (items: SqlIdentifier list) (e: SqlExpr) : bool =
+        let rec reads (e: SqlExpr) =
+            match e.Kind with
+            | SqlExprKind.Column name -> items |> List.exists (fun i -> SqlNames.matches name.Head i.Text)
+            | _ -> children e |> List.exists reads
+        match e.Kind with
+        | SqlExprKind.Function call when isAggregateCall call -> not (reads e)
+        | SqlExprKind.Lambda(inner, body) -> containsAggregateBeside (inner @ items) body
+        | _ -> children e |> List.exists (containsAggregateBeside items)
 
     /// The expressions directly under one (not inside subqueries).
     and children (e: SqlExpr) : SqlExpr list =
@@ -478,7 +491,7 @@ module internal SqlExpressions =
             | Some(_, grouped) -> grouped
             | None ->
                 match e.Kind with
-                | SqlExprKind.Column name when not (isOuter binder name) ->
+                | SqlExprKind.Column name when not (isOuter binder name || isItem binder name) ->
                     let shown = name |> List.map (fun p -> p.Text) |> String.concat "."
                     fail binder e.Span $"The column {shown} must appear in GROUP BY or be used in an aggregate function" None
                 | _ -> bindNode binder e
@@ -488,6 +501,12 @@ module internal SqlExpressions =
     and private isOuter (binder: SqlBinder) (name: SqlName) =
         match SqlNames.resolve binder.Scope name with
         | SqlResolution.Found(_, _ :: _) -> true
+        | _ -> false
+
+    /// Whether a column name is that of the item a function of a list's items is worked out for.
+    and private isItem (binder: SqlBinder) (name: SqlName) =
+        match SqlNames.resolve binder.Scope name with
+        | SqlResolution.Found({ Internal = "" }, []) -> true
         | _ -> false
 
     /// A subquery bound where the query around gives groups (SELECT, HAVING and ORDER BY of a grouping query, outside
@@ -1043,7 +1062,9 @@ module internal SqlExpressions =
                 | _ -> fail binder span $"Aggregate functions are not allowed {where}" None
             | SqlAggregates.Grouped grouping ->
                 let inner = { binder with Aggregates = SqlAggregates.Refused "inside another aggregate"; WindowsRefused = Some "inside an aggregate" }
-                grouping.Aggregate(aggregate inner span name call)
+                let made = aggregate inner span name call
+                if ScalarExprOps.readsElement made.Expr then fail binder span $"Aggregate functions are not allowed for each item of a list: {name}() reads the item" (Some "A list's own functions (list_sum, list_max, ...) read its items.")
+                grouping.Aggregate made
         | None when rankNames.Contains name || navigationNames.Contains name || distributionNames.Contains name -> fail binder span $"{name}() needs OVER (...)" (Some $"Write {name}() OVER (ORDER BY ...).")
         | None -> scalarFunction binder span name call
 
@@ -1562,7 +1583,7 @@ module internal SqlExpressions =
         | None -> fail binder span $"A map of {SqlTypes.display keyType} keys and {SqlTypes.display valueType} values is not supported" None
 
     /// `list_transform(list, x -> value)`: the value of each item, in order; `list_filter(list, x -> condition)`: the items the
-    /// condition is true for (not those it is false or NULL for). NULL for a NULL list. The body reads its item alone.
+    /// condition is true for (not those it is false or NULL for). NULL for a NULL list. The body reads its item and the row's columns.
     and private ofItems (binder: SqlBinder) (span: SqlSpan) (name: string) (call: SqlFunctionCall) : SqlValue =
         let list, item, body, bodySpan =
             match call.Arguments with
@@ -1576,32 +1597,25 @@ module internal SqlExpressions =
         match SqlTypes.classify l.Type with
         | SqlTypeClass.Null -> nullOf LogicalTypes.Null
         | SqlTypeClass.List itemType ->
+            // The item, then the columns of the row the list is of: one of the item's name is reached by its table's name alone.
+            let around (c: SqlColumn) =
+                { c with
+                    Internal = (if c.Internal = "" then itemAround else c.Internal)
+                    Unqualified = c.Unqualified && not (SqlNames.matches item c.Name) }
             let scope =
-                { Relations = [ { Name = None; Columns = [ { Name = item.Text; Internal = ""; Type = itemType; Unqualified = true } ] } ]
-                  Outer = None }
-            // A name that is not the item's, but one from around: said so, and not that there is none.
-            let rec names (items: SqlIdentifier list) (e: SqlExpr) =
-                match e.Kind with
-                | SqlExprKind.Column written when not (items |> List.exists (fun i -> SqlNames.matches written.Head i.Text)) ->
-                    match SqlNames.resolve binder.Scope written with
-                    | SqlResolution.Found _
-                    | SqlResolution.Ambiguous _ ->
-                        let shown = written |> List.map (fun p -> p.Text) |> String.concat "."
-                        fail binder e.Span $"{shown} is not the item: what is worked out for each item of a list reads the item ({item.Text}) alone here" (Some "Unnest the list beside the row's columns, and aggregate the items again.")
-                    | _ -> ()
-                | SqlExprKind.Lambda(inner, body) -> names (items @ inner) body
-                | SqlExprKind.ScalarSubquery _
-                | SqlExprKind.Exists _
-                | SqlExprKind.InSubquery _
-                | SqlExprKind.Quantified _ -> fail binder e.Span "A subquery for each item of a list is not supported" (Some "Unnest the list, and join.")
-                | _ -> children e |> List.iter (names items)
-            names [ item ] body
+                { binder.Scope with
+                    Relations =
+                        { Name = None; Columns = [ { Name = item.Text; Internal = ""; Type = itemType; Unqualified = true } ] }
+                        :: (binder.Scope.Relations |> List.map (fun r -> { r with Columns = r.Columns |> List.map around })) }
             let inner =
                 { binder with
                     Scope = scope
-                    Aggregates = SqlAggregates.Refused "for each item of a list"
+                    Aggregates = (match binder.Aggregates with SqlAggregates.Refused _ -> SqlAggregates.Refused "for each item of a list" | grouped -> grouped)
                     WindowsRefused = Some "for each item of a list" }
             let made = bind inner body
+            if LogicalPlanOps.subqueryReadsElement made.Expr then fail binder bodySpan $"A subquery that reads the item ({item.Text}) is not supported: it is another one for each item of a list" (Some "Unnest the list, and join.")
+            if (ScalarExprOps.collectColumns made.Expr).Contains itemAround then
+                fail binder bodySpan $"{name}() within {name}() reads the item of the one around it, which is not supported yet" (Some "Unnest the outer list.")
             if filters then
                 match SqlTypes.classify made.Type with
                 | SqlTypeClass.Boolean

@@ -1889,7 +1889,7 @@ public sealed partial class NestedCarryTests
             // A condition of the items that is none; keys of maps that a cast changes; a column of the row beside the item.
             ("Project: ", Project(table.Scan(), ("c", Fn(ScalarFunction.ListAny, n, Bin(BinaryOp.Add, Col(""), Col("")))))),
             ("Project: ", Project(table.Scan(), ("c", ScalarExpr.NewCast(Col("n4"), LogicalType.NewArrow(new MapType(Int32Type.Default, Int32Type.Default)), true)))),
-            ("Project: there is no column 'k'", Project(table.Scan(), ("c", Fn(ScalarFunction.ListEval, n, Bin(BinaryOp.Add, Col(""), Col("k")))))),
+            ("Project: there is no column 'missing'", Project(table.Scan(), ("c", Fn(ScalarFunction.ListEval, n, Bin(BinaryOp.Add, Col(""), Col("missing")))))),
             // What has no sum, no mean or no strings to join; a value of another type than the items; items of two types.
             ("Project: ", Project(table.Scan(), ("c", Fn(ScalarFunction.ListSum, Col("n1"))))),
             ("Project: ", Project(table.Scan(), ("c", Fn(ScalarFunction.ListMean, Col("n3"))))),

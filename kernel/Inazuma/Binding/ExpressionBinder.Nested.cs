@@ -6,6 +6,7 @@ using Kaminari.Sazanami.Blocks;
 using Kaminari.Sazanami.Expressions;
 using Kaminari.Sazanami.Kernels;
 using Microsoft.FSharp.Collections;
+using Microsoft.FSharp.Core;
 
 namespace Kaminari.Inazuma.Binding;
 
@@ -300,23 +301,56 @@ internal sealed partial class ExpressionBinder
     internal static bool IsOfItems(ScalarFunction function) => function.IsListEval || function.IsListFilter || function.IsListAny || function.IsListAll;
 
     /// <summary>
-    /// What is worked out for each item of <paramref name="lists"/> by <paramref name="body"/>: a program with registers of its own, whose one column is the
-    /// item (the column "" of the body). What may fail in it does so on the rows of the branch being bound alone. Null: the body gives what
+    /// What is worked out for each item of <paramref name="lists"/> by <paramref name="body"/>: a program with registers of its own, whose columns are the
+    /// item (the column "" of the body) and what the body reads of the row the list is of. What may fail in it does so on the rows of the branch being bound alone. Null: the body gives what
     /// <paramref name="function"/> does not take. <paramref name="made"/>: the type of what is made of each item, where that is no list.
     /// </summary>
     private int? Items(ScalarExpr e, ScalarFunction function, int lists, IArrowType item, ScalarExpr body, string node, IArrowType? made = null)
     {
         ExpressionBinder inner = new(unsupported);
-        int read = inner.Column("item", item), given = inner.Bind(body, new([("", read, null)]), node);
+        int read = inner.Column("item", item);
+        List<int> rows = [];
+        ScalarExpr ofItem = OfItem(body);
+        if (rows.Contains(None)) return None;
+        int[] taken = [.. rows.Select(r => inner.Column(this, r))];
+        int given = inner.Bind(ofItem, new([("", read, null), .. rows.Select((r, i) => (Taken(i), taken[i], (string?)null))]), node);
         if (given == None) return None;
         IArrowType type = inner.TypeOf(given);
         ItemResult result = function.IsListEval ? ItemResult.Each : function.IsListFilter ? ItemResult.Where : function.IsListAny ? ItemResult.Any : ItemResult.All;
         if (result == ItemResult.Each ? type is NullType : type is not (BooleanType or NullType)) return null;
         if (result == ItemResult.Each && given == read) return lists;
-        Pipeline program = Pipeline.Pruned(new(null, -1, true, -1, [new(0, "", item, read)], [.. inner.Steps], [given], [.. inner.Literals], inner.Registers, inner.Predicates, [], 0, BuildRows.All, null),
+        Pipeline program = Pipeline.Pruned(new(null, -1, true, -1, [new(0, "", item, read), .. rows.Select((r, i) => new SourceColumn(i + 1, Taken(i), TypeOf(r), taken[i]))], [.. inner.Steps], [given], [.. inner.Literals], inner.Registers, inner.Predicates, [], 0, BuildRows.All, null),
             inner.StorageOf, gathers: false);
         return Failing(e, result switch { ItemResult.Each => made ?? new ListType(new Field("item", ValueTypes.AsViews(type), true)), ItemResult.Where => TypeOf(lists), _ => BooleanType.Default },
-            [lists], strict: true, program.Steps.Any(static s => s.MayFail), 0, node, (target, active, _) => new ItemsStep(target, lists, program, inner.StorageOf(given), result, active!));
+            [lists, .. rows], strict: true, program.Steps.Any(static s => s.MayFail), 0, node, (target, active, _) => new ItemsStep(target, lists, [.. rows], program, inner.StorageOf(given), result, active!));
+
+        static string Taken(int number) => $"of the row {number}";
+
+        // The body with what reads the row alone as columns of its program, computed once for a row. (Not what may fail, which fails for no list without
+        // items, nor arithmetic of decimals, which may: the columns it reads are.)
+        ScalarExpr OfItem(ScalarExpr e)
+        {
+            if (e is ScalarExpr.Literal || !ReadsRow(e)) return e;
+            if (e is ScalarExpr.Alias named) return ScalarExpr.NewAlias(OfItem(named.expr), named.alias);
+            if (ReadsItem(e) || !(e is ScalarExpr.Column || !MayFail(e) && !OfDecimals(e))) return ScalarExprOps.mapChildren(FuncConvert.FromFunc<ScalarExpr, ScalarExpr>(OfItem), e);
+            int register = Bind(e, node), at = rows.IndexOf(register);
+            if (at < 0)
+            {
+                at = rows.Count;
+                rows.Add(register);
+            }
+            return ScalarExpr.NewColumn(Taken(at));
+        }
+
+        static bool Computes(ScalarExpr e) => e is ScalarExpr.Binary { op: not ({ IsAnd: true } or { IsOr: true }) and var op } && !IsComparison(op) || ScalarExprOps.children(e).Any(Computes);
+
+        static bool ReadsRow(ScalarExpr e) => e is ScalarExpr.Column c ? c.name.Length > 0 : ScalarExprOps.children(e).Any(ReadsRow);
+
+        // (The item of a list within the body is that list's.)
+        static bool ReadsItem(ScalarExpr e) => e is ScalarExpr.Column c ? c.name.Length == 0 : e is ScalarExpr.Function { args: [var lists, _] } f && IsOfItems(f.func) ? ReadsItem(lists) : ScalarExprOps.children(e).Any(ReadsItem);
+
+        // (Of what is worked out for the items of another list no types are known here: any arithmetic may be one of decimals.)
+        bool OfDecimals(ScalarExpr e) => e is ScalarExpr.Function { args: [var lists, var body] } f && IsOfItems(f.func) ? OfDecimals(lists) || Computes(body) : e is ScalarExpr.Binary or ScalarExpr.Function && TypeOf(e) is Decimal128Type || ScalarExprOps.children(e).Any(OfDecimals);
     }
 
     /// <summary>The type of a list's items; null for another type.</summary>

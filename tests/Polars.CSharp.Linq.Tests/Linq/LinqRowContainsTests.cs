@@ -101,10 +101,9 @@ public class LinqRowContainsTests
         using var withArrays = DataFrame.From<WithArray>(arrays);
         var ofArray = Assert.Throws<PolarsPushdownException>(() => withArrays.AsQueryable<WithArray>().Where(p => withArrays.AsQueryable<WithArray>().Contains(p)).ToList());
         Assert.Contains("compares its member L (Int32[])", ofArray.Message);
-        // A lambda over a text's characters that reads another value of the row: the text's own test is suggested.
+        // A lambda over a text's characters may read another value of the row.
         using var rows = DataFrame.From<R>(Rows);
-        var characters = Assert.Throws<PolarsPushdownException>(() => rows.AsQueryable<R>().Where(r => r.N!.Any(c => c == (char)('a' + r.K))).ToList());
-        Assert.Contains("`s.Any(c => c == x.C)` is `s.Contains(x.C)`", characters.Message);
+        Assert.Equal(Rows.Where(static r => r.N is not null && r.N.Any(c => c == (char)('a' + r.K))), rows.AsQueryable<R>().Where(r => r.N!.Any(c => c == (char)('a' + r.K))).ToList());
     }
 
     [Fact]

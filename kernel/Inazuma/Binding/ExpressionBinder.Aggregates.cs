@@ -105,9 +105,13 @@ internal sealed partial class ExpressionBinder
     {
         if (ScalarExprOps.raises(expression)) return true;
         if (!Checks(expression)) return false;
-        return InRegisters(expression, scope, node) is not { } over || Fails(over);
+        return InRegisters(expression, scope, node) is not { } over || MayFail(over);
+    }
 
-        static bool Checks(ScalarExpr e) => e is ScalarExpr.Cast { isStrict: true } || ScalarExprOps.children(e).Any(Checks);
+    /// <summary>The same of an expression over registers.</summary>
+    private bool MayFail(ScalarExpr over)
+    {
+        return ScalarExprOps.raises(over) || Checks(over) && Fails(over);
 
         // (What is worked out for each item of a list reads the item, whose type is not looked for here.)
         bool Fails(ScalarExpr e) => e is ScalarExpr.Function { args: [var lists, var body] } f && IsOfItems(f.func) ? Fails(lists) || Checks(body) :
@@ -119,6 +123,8 @@ internal sealed partial class ExpressionBinder
             || from is BooleanType && to is BooleanType or IntegerType
             || from is FloatType or HalfFloatType or DoubleType && to is DoubleType;
     }
+
+    private static bool Checks(ScalarExpr e) => e is ScalarExpr.Cast { isStrict: true } || ScalarExprOps.children(e).Any(Checks);
 
     /// <summary>The type of an expression over the columns of <paramref name="scope"/>, which is not bound for it; null: it has none, or reads what the scope lacks.</summary>
     public IArrowType? TypeOf(ScalarExpr expression, Scope scope, string node) => InRegisters(expression, scope, node) is { } over ? TypeOf(over) : null;

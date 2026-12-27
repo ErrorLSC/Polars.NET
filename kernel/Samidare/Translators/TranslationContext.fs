@@ -33,8 +33,9 @@ type TranslationContext =
     /// across cascaded multi-table joins.
     | ScopedEntity of paramNames: string list * rowShape: RowShape * fallbackCols: string list
 
-    /// List element placeholder context for row-level ListEval (pl.element()).
-    | ListElement of paramName: string
+    /// The body of a lambda over a list's elements (ListEval, ListAny, ...): its parameter is the element, and what reads no
+    /// element is read in the context around it, of the row the list is of.
+    | ListElement of paramName: string * around: TranslationContext
 
     /// Determines whether the given parameter name matches any parameter active in the current scope.
     member this.ContainsParam(name: string) : bool =
@@ -44,7 +45,7 @@ type TranslationContext =
         | TranslationContext.EntityWithCols(p, _) -> p = name
         | TranslationContext.ScopedEntity(paramsList, rowShape, _) ->
             List.contains name paramsList || rowShape.HasScope(RowScope.Named name)
-        | TranslationContext.ListElement p -> p = name
+        | TranslationContext.ListElement(p, _) -> p = name
         | TranslationContext.Scalar(p, _) -> p = name
         | TranslationContext.BinaryJoin(left, right, _, _) -> name = left || name = right
         | TranslationContext.Merge(target, source, _) -> name = target || name = source
@@ -55,7 +56,7 @@ type TranslationContext =
         match this with
         | TranslationContext.Scalar(p, physicalCol) when p = name && not (String.IsNullOrEmpty physicalCol) ->
             Some(ScalarExpr.Column physicalCol)
-        | TranslationContext.ListElement p when p = name ->
+        | TranslationContext.ListElement(p, _) when p = name ->
             Some(ScalarExpr.Column "")
         | _ -> None
 

@@ -20,6 +20,14 @@ internal sealed partial class PlanBinder
     private Bound? Aggregation((string Name, ScalarExpr Value)[] keys, (string Name, ScalarExpr Value)[] results, ScalarExpr? having, bool inOrder, Bound input, string node,
         (GroupingLevel[] Levels, (string Name, IArrowType Type)[] Own)? sets = null, LogicalPlan.GroupBy? asRowsCome = null)
     {
+        if (sets is null)
+        {
+            if (WithinAggregates(input, [.. keys.Select(static k => k.Value)], [.. results.Select(static r => r.Value), .. having is null ? (ScalarExpr[])[] : [having]], node) is not var (beside, read)) return null;
+            if (beside.Draft != input.Draft) asRowsCome = null;
+            input = beside;
+            results = [.. results.Select((r, i) => (r.Name, read[i]))];
+            having = having is null ? null : read[^1];
+        }
         if (WindowedArguments(input, [.. keys.Select(static k => k.Value)], [.. results.Select(static r => r.Value)], node) is not var (with, keyValues, values)) return null;
         // (Rows that go through a stage of windows first are held there. No plan gets here so today: with keys only a key is windowed,
         // and one that is, is no column of an order.)
@@ -104,6 +112,38 @@ internal sealed partial class PlanBinder
             Note($"{node}: the column '{name}', which is not a literal of one type in each level");
             return null;
         }
+    }
+
+    /// <summary>
+    /// The rows with a column for each aggregate of the group that stands within another one in <paramref name="expressions"/> (<c>g.Count(x => x.V > g.Average(y => y.V))</c>), and the
+    /// expressions reading those: every row of the group has its value, as over the partition of <paramref name="keys"/>. Null when one is not supported (noted).
+    /// </summary>
+    private (Bound Rows, ScalarExpr[] Expressions)? WithinAggregates(Bound rows, ScalarExpr[] keys, ScalarExpr[] expressions, string node)
+    {
+        List<ScalarExpr> within = [];
+        foreach (ScalarExpr e in expressions) Find(e, false);
+        if (within.Count == 0) return (rows, expressions);
+        var (with, columns) = Windowed(rows, [.. within.Select(e => ScalarExpr.NewWindow(e, ListModule.OfArray(keys), ListModule.Empty<SortOrder>(), WindowFrame.Partition))], node);
+        if (columns.Contains(null)) return null;
+        return (with, [.. expressions.Select(e => Read(e, false))]);
+
+        // (A list over an aggregate is known as one of the group's once that is a column.)
+        static bool IsAround(ScalarExpr e) => IsAggregate(e) || e is ScalarExpr.Function { func.IsImplode: true };
+
+        void Find(ScalarExpr e, bool inside)
+        {
+            if (inside && IsAggregate(e))
+            {
+                if (!within.Contains(e)) within.Add(e);
+            }
+            else if (e is not (ScalarExpr.Window or ScalarExpr.Subquery))
+            {
+                foreach (ScalarExpr part in ScalarExprOps.children(e)) Find(part, inside || IsAround(e));
+            }
+        }
+
+        ScalarExpr Read(ScalarExpr e, bool inside) => inside && IsAggregate(e) ? columns[within.IndexOf(e)]! : e is ScalarExpr.Window or ScalarExpr.Subquery ? e
+            : ScalarExprOps.mapChildren(FuncConvert.FromFunc<ScalarExpr, ScalarExpr>(part => Read(part, inside || IsAround(e))), e);
     }
 
     // The columns an expression over aggregates reads them as.
@@ -203,6 +243,9 @@ internal sealed partial class PlanBinder
                     return Refused(e);
                 case ScalarExpr.Function { func.IsNUnique: true, args: [var values], returnType: var type }:
                     return DistinctCount(values, type, Map);
+                // (The item what is worked out for each reads.)
+                case ScalarExpr.Column { name: "" }:
+                    return e;
                 case ScalarExpr.Column c:
                     Note($"{node}: column '{c.name}' beside aggregates: {ExactExpressions.Text(expression)}");
                     return Failed(e);
@@ -210,9 +253,6 @@ internal sealed partial class PlanBinder
                     return e;
                 case var _ when ReadsRowsItsOwnWay(e):
                     return Refused(e);
-                // (What is worked out for each item of a list reads the item, no column.)
-                case ScalarExpr.Function { args: [var lists, var body] } f when ExpressionBinder.IsOfItems(f.func):
-                    return ScalarExpr.NewFunction(f.func, ListModule.OfArray([Map(lists), body]), f.returnType);
                 default:
                     return ScalarExprOps.mapChildren(FuncConvert.FromFunc<ScalarExpr, ScalarExpr>(Map), e);
             }
@@ -326,7 +366,8 @@ internal sealed partial class PlanBinder
             if (Fails(rows.Value))
             {
                 string[] read = [.. ScalarExprOps.collectColumns(rows.Value).Where(static c => c.Length > 0)];
-                if (read.Length == 0) return Refused(whole);
+                // (Nor where it works something out for each item of a list of its own, beside values of the row: that one's item would be taken for this.)
+                if (read.Length == 0 || !ScalarExprOps.elementsReadOfRow(rows.Value).IsEmpty) return Refused(whole);
                 ScalarExpr[] items = [.. read.Select((c, i) => read.Length == 1 ? ScalarExpr.NewColumn("")
                     : ScalarExpr.NewFunction(ScalarFunction.StructFieldByIndex, ListModule.OfArray([ScalarExpr.NewColumn(""), ScalarExpr.NewLiteral(LiteralValue.NewInt32(i))]),
                         input.Expressions.TypeOf(ScalarExpr.NewColumn(c), input.Scope, node) is { } type ? LogicalType.NewArrow(type) : LogicalType.Unknown))];
@@ -344,13 +385,15 @@ internal sealed partial class PlanBinder
     /// <summary>Whether an aggregate in an expression is one of other rows than its node's (a window's, a subquery's), or orders them.</summary>
     private static bool ReadsRowsItsOwnWay(ScalarExpr e) => e is ScalarExpr.Window or ScalarExpr.Subquery or ScalarExpr.SortBy or ScalarExpr.Slice or ScalarExpr.Udf or ScalarExpr.OuterColumn;
 
-    /// <summary>Whether an expression aggregates the rows of its node.</summary>
-    private static bool HasAggregate(ScalarExpr e) => e is ScalarExpr.Aggregation or ScalarExpr.Function { func.IsNUnique: true } or ScalarExpr.Function { func: { IsMinBy: true } or { IsMaxBy: true }, args: [_, _] }
-        || Imploded(e) is not null
-        || !ReadsRowsItsOwnWay(e) && OfRow(e).Any(HasAggregate);
+    /// <summary>Whether an expression is an aggregate of the rows of its node.</summary>
+    private static bool IsAggregate(ScalarExpr e) => e is ScalarExpr.Aggregation or ScalarExpr.Function { func.IsNUnique: true } or ScalarExpr.Function { func: { IsMinBy: true } or { IsMaxBy: true }, args: [_, _] }
+        || Imploded(e) is not null;
 
-    /// <summary>The parts of an expression that are of its row: not what is worked out for each item of a list.</summary>
-    private static IEnumerable<ScalarExpr> OfRow(ScalarExpr e) => e is ScalarExpr.Function { args: [var lists, _] } f && ExpressionBinder.IsOfItems(f.func) ? [lists] : ScalarExprOps.children(e);
+    /// <summary>Whether an expression aggregates the rows of its node.</summary>
+    private static bool HasAggregate(ScalarExpr e) => IsAggregate(e) || !ReadsRowsItsOwnWay(e) && OfRow(e).Any(HasAggregate);
+
+    /// <summary>The parts of an expression that are of its rows: not the aggregate of a list's items as <see cref="OverAggregates"/> writes it.</summary>
+    private static IEnumerable<ScalarExpr> OfRow(ScalarExpr e) => e is ScalarExpr.Function { args: [var lists, ScalarExpr.Aggregation { expr.Value: ScalarExpr.Column { name: "" } }] } f && ExpressionBinder.IsOfItems(f.func) ? [lists] : ScalarExprOps.children(e);
 
     internal static bool IsExtreme(AggKind kind) => kind.IsMin || kind.IsMax || kind.IsMinNanLargest || kind.IsMaxNanLargest;
 

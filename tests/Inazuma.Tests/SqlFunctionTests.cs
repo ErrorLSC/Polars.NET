@@ -68,6 +68,15 @@ public sealed class SqlFunctionTests : IClassFixture<SqlFunctionTests.SqlData>
         Assert.Equal([6, 2, 1, 5, 4, 3], Rows("SELECT id FROM maps ORDER BY m DESC NULLS LAST, id").Select(static r => Convert.ToInt32(r[0])));
     }
 
+    /// <summary>A subquery that reads no item of the list is a value of the row, read for each (DuckDB takes no subquery there: it is given the value as a column).</summary>
+    [Fact]
+    public void ASubquery_BesideAListsItems()
+    {
+        List<object?[]> actual = Rows("SELECT id, list_filter(a, x -> x < (SELECT min(o) + 1 FROM t)) AS a, list_transform(a, x -> x + (SELECT count(*) FROM t WHERE t.o < arrays.id)) AS b FROM arrays ORDER BY id");
+        string? difference = SqlOracle.Difference(SqlOracle.DuckDbRows(_tables.Directory, "SELECT id, list_filter(a, x -> x < m) AS a, list_transform(a, x -> x + n) AS b FROM (SELECT *, (SELECT min(o) + 1 FROM t) AS m, (SELECT count(*) FROM t WHERE t.o < arrays.id) AS n FROM arrays) ORDER BY id"), actual);
+        Assert.True(difference is null, difference);
+    }
+
     /// <summary>element_at is a map's value, map_contains_key whether it has a key, map() a map of computed keys and values; map_keys and map_values are lists.</summary>
     [Fact]
     public void MapFunctions_OfSparksNames()

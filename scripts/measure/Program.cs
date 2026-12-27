@@ -775,6 +775,10 @@ else
         Case($"distinct count where by {k}: n1", G(scan, [C(k)], ("f", ScalarExpr.NewAggregation(AggKind.Count, FSharpOption<ScalarExpr>.Some(Where(C("n1"))), true))), src, n);
         Case($"list by {k}: i1", G(scan, [C(k)], ("f", A(AggKind.List, C("i1")))), src, n);
         Case($"list in the order of d1, first 3, by {k}: i1", G(scan, [C(k)], ("f", Call(ScalarFunction.Implode, LogicalType.Unknown, ScalarExpr.NewSlice(By(C("i1")), 0, 3), L(LiteralValue.NewBool(true))))), src, n);
+        // How many items of each list are above a number, and above a value of the list's row.
+        LogicalPlan listed = G(scan, [C(k)], ("f", A(AggKind.List, C("i1"))), ("m", A(AggKind.Min, C("i1"))));
+        foreach (var (than, bound) in ((string, ScalarExpr)[])[("a number", L(LiteralValue.NewInt64(1000))), ("the row's", C("m"))])
+            Case($"items above {than}, lists by {k}: i1", P(listed, ("x", Call(ScalarFunction.ListAny, LogicalTypes.Boolean, C("f"), B(BinaryOp.Lt, C(""), bound)))), src, n);
         Case($"median where by {k}: d1", G(scan, [C(k)], ("f", A(AggKind.Median, ScalarExpr.NewConditional(few, C("d1"), L(LiteralValue.NewNull(LogicalTypes.Float64)))))), src, n);
     }
     // Rows kept because two parts of a plan read them: once all of them, and half of them.

@@ -106,7 +106,7 @@ internal sealed partial class PlanBinder
                 return ScalarExprOps.children(e).Any(ReadsOtherRows) ? Mapped(e) : Function();
             case var _ when ReadsRowsItsOwnWay(e):
                 return Refused();
-            case ScalarExpr.Function { args: [var lists, var body] } f when ExpressionBinder.IsOfItems(f.func):
+            case ScalarExpr.Function { args: [var lists, ScalarExpr.Aggregation { expr.Value: ScalarExpr.Column { name: "" } } body] } f when ExpressionBinder.IsOfItems(f.func):
                 return ScalarExpr.NewFunction(f.func, ListModule.OfArray([Taken(lists, around, rows, round, node), body]), f.returnType);
             default:
                 return Mapped(e);

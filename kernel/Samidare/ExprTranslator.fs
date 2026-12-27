@@ -41,7 +41,7 @@ module internal ExprTranslator =
             && not (t.IsGenericType && t.GetGenericTypeDefinition() = typedefof<Nullable<_>>)
         let isElementObject (e: Expression) =
             match ExpressionPatterns.unwrap e with
-            | :? ParameterExpression as p -> (match ctx with TranslationContext.ListElement name -> p.Name = name | _ -> false)
+            | :? ParameterExpression as p -> (match ctx with TranslationContext.ListElement(name, _) -> p.Name = name | _ -> false)
             | e -> ListTranslator.isTakenFromList e
         match expr with
         | :? MemberExpression as m when not (isNull m.Expression) && isObject m.Expression.Type && isElementObject m.Expression ->
@@ -63,12 +63,25 @@ module internal ExprTranslator =
                 | _ -> ()
                 translated
 
+    /// In a lambda over a list's elements: an expression that reads the row the list is of and not the element, translated as
+    /// around the lambda. None: it is no such expression. (The element of a lambda around this one has no name in the IR.)
+    and private tryTranslateAroundElement (ctx: TranslationContext) (expr: Expression) : ScalarExpr option option =
+        match ctx with
+        | TranslationContext.ListElement(element, around) ->
+            let free = ExpressionPatterns.freeParameters expr
+            if free.IsEmpty || free.Contains element then None
+            else Some(tryTranslateToScalar around expr |> Option.filter (ScalarExprOps.readsElement >> not))
+        | _ -> None
+
     and private translateNode (ctx: TranslationContext) (expr: Expression) : ScalarExpr option =
         let eval = tryTranslateToScalar
         try
             // Inside a subquery: an expression reading only the enclosing query's row (an OuterColumn).
             match SubqueryTranslator.tryTranslateOuterReference eval ctx expr with
             | Some s -> Some s
+            | None ->
+            match tryTranslateAroundElement ctx expr with
+            | Some s -> s
             | None ->
             // A subquery (Any, Contains, an aggregate, an element of another source) as an IR subquery.
             match SubqueryTranslator.tryTranslateSubquery eval ctx expr with
