@@ -12,7 +12,9 @@ open Kaminari.Samidare.IR
 /// Where they cannot be pulled (a projection or a subquery inside reads the outer row), the outer row goes in instead
 /// (the dependent join of Neumann and Kemper's "Unnesting Arbitrary Queries"): the distinct values of the outer columns
 /// the subquery reads are joined to its rows, so that each row holds the outer values it is for, and the correlation is
-/// equality with them, a null with a null.
+/// equality with them, a null with a null. Where one of them is a list or a map, the outer rows are numbered instead, and
+/// each stands for itself: the correlation is the number, and no list is hashed (the numbered rows are read twice, and
+/// shared, as those of theta conditions: CommonSubplanSharing).
 ///
 /// Subqueries nest to any depth, and the outermost goes first: once its rows no longer read its outer row, a subquery
 /// inside them reads the rows that hold it and no others, and is replaced in turn. A condition of the outer row thus
@@ -498,21 +500,51 @@ module internal Decorrelation =
         | Some p -> LogicalPlan.Filter(pairs, p)
         | None -> pairs
 
+    let rec private holdsList (t: LogicalType) =
+        match t with
+        | LogicalType.ListOf _ -> true
+        | LogicalType.StructOf fields -> fields |> List.exists (snd >> holdsList)
+        | LogicalType.Arrow(:? Apache.Arrow.Types.StructType as fields) -> fields.Fields |> Seq.exists (fun f -> holdsList (LogicalType.Arrow f.DataType))
+        | LogicalType.Arrow arrow -> arrow :? Apache.Arrow.Types.NestedType
+        | LogicalType.Enum _
+        | LogicalType.Unknown -> false
+
+    /// Whether a subquery reads a list or a map of its outer row.
+    let private readsLists (outer: LogicalPlan) (scope: int) (plan: LogicalPlan) =
+        let read = LogicalPlanOps.outerColumns scope plan
+        not read.IsEmpty && (SchemaInference.inferPlanSchema outer).Fields |> List.exists (fun f -> read.Contains f.Name && holdsList f.DataType)
+
+    /// The outer rows, numbered where one of the subqueries is to be joined to lists of theirs (`joinOuterValues`): with
+    /// the name of the number.
+    let private numbered (opts: Options) (outer: LogicalPlan) (subqueries: (int * LogicalPlan) list) : LogicalPlan * string option =
+        if subqueries |> List.exists (fun (scope, plan) -> readsLists outer scope plan && (pull opts scope plan).IsNone) then
+            let number = opts.Fresh "row"
+            LogicalPlan.WithRowIndex(outer, number, Some 0u), Some number
+        else
+            outer, None
+
     /// The plan's rows for every distinct combination of the outer columns of `scope` it reads, each row with the
-    /// combination it is for in fresh columns, and the correlation left: those columns equal the outer row's.
-    let private joinOuterValues (opts: Options) (outer: LogicalPlan) (scope: int) (plan: LogicalPlan) : LogicalPlan * ScalarExpr list =
+    /// combination it is for in fresh columns, and the correlation left: those columns equal the outer row's. Where it
+    /// reads lists, for every outer row, by its number (`numbered`).
+    let private joinOuterValues (opts: Options) (outer: LogicalPlan, number: string option) (scope: int) (plan: LogicalPlan) : LogicalPlan * ScalarExpr list =
         let outerSchema = SchemaInference.inferPlanSchema outer
+        let number = number |> Option.filter (fun _ -> readsLists outer scope plan)
         let values =
             LogicalPlanOps.outerColumns scope plan
             |> Set.toList
             |> List.map (fun c ->
                 let t = outerSchema.TryFindField c |> Option.map _.DataType |> Option.defaultValue LogicalType.Unknown
                 c, (opts.Fresh "outer", t))
+        let correlated, values =
+            match number with
+            | Some number -> let row = [ number, (opts.Fresh "outer", LogicalTypes.UInt32) ] in row, values @ row
+            | None -> values, values
         let names = values |> List.map (fun (_, (name, _)) -> name)
         let nameOf = Map values
         // In the outer rows' order: a subquery inside may number these rows in two places, which must agree.
         let combinations =
-            LogicalPlan.Distinct(LogicalPlan.Project(outer, values |> List.map (fun (c, (name, _)) -> name, ScalarExpr.Column c)), None, DistinctKeep.First, true)
+            let all = LogicalPlan.Project(outer, values |> List.map (fun (c, (name, _)) -> name, ScalarExpr.Column c))
+            if number.IsSome then all else LogicalPlan.Distinct(all, None, DistinctKeep.First, true)
         // An expression over rows that hold the outer values: it reads them there, and a subquery in it finds them in
         // the row it is evaluated for.
         let rec onRow (e: ScalarExpr) =
@@ -612,7 +644,7 @@ module internal Decorrelation =
                     | Some plan -> plan
                     | None -> unnestable ()
                 | _ -> unnestable ()
-        go plan, values |> List.map (fun (c, (name, t)) -> ScalarExpr.Binary(BinaryOp.EqMissing, ScalarExpr.Column name, ScalarExpr.OuterColumn(scope, c, t)))
+        go plan, correlated |> List.map (fun (c, (name, t)) -> ScalarExpr.Binary(BinaryOp.EqMissing, ScalarExpr.Column name, ScalarExpr.OuterColumn(scope, c, t)))
 
     /// What takes the correlation out of a subquery's rows: its scope and plan to the rows without it, and the
     /// correlation (over the rows' columns, holding no subquery).
@@ -620,7 +652,8 @@ module internal Decorrelation =
 
     /// For the subqueries of one node over the rows of `outer`. Those with equal plans up to their scope (the parts of
     /// a SQL NOT IN, of a comparison with ALL) get the same rows, and so share a grouping and what is computed in them.
-    let private uncorrelator (opts: Options) (outer: LogicalPlan) : Uncorrelate =
+    /// (`outer` as `numbered` gives it.)
+    let private uncorrelator (opts: Options) (outer: LogicalPlan * string option) : Uncorrelate =
         let known = System.Collections.Generic.Dictionary<LogicalPlan, LogicalPlan * ScalarExpr list>(HashIdentity.Structural)
         fun scope plan ->
             // No subquery has the number 0.
@@ -1177,7 +1210,8 @@ module internal Decorrelation =
         let subqueries = exprs |> List.collect ScalarExprOps.subqueries |> List.distinct
         if (subqueries |> List.distinctBy (fun (scope, _, _) -> scope)).Length <> subqueries.Length then
             failwith "[Samidare Bug] Two different subqueries of one node share a scope."
-        let uncorrelate = uncorrelator opts outer
+        let outer, number = numbered opts outer (subqueries |> List.map (fun (scope, plan, _) -> scope, plan))
+        let uncorrelate = uncorrelator opts (outer, number)
         let reduced = subqueries |> List.map (fun (scope, plan, kind) -> analyze opts uncorrelate scope plan kind)
         let groups =
             reduced
@@ -1215,12 +1249,15 @@ module internal Decorrelation =
         match disjuncts conjunct with
         | [ _ ] -> None
         | branches ->
+            let columns = columnsOf outer
+            let outer, number =
+                numbered opts outer (branches |> List.choose (function ScalarExpr.Subquery(scope, plan, _) -> Some(scope, plan) | _ -> None))
             let keyed =
                 branches
                 |> List.map (fun b ->
                     match b with
                     | ScalarExpr.Subquery(scope, plan, ((SubqueryKind.Exists | SubqueryKind.In(_, true)) as kind)) ->
-                        match analyze opts (uncorrelator opts outer) scope plan kind with
+                        match analyze opts (uncorrelator opts (outer, number)) scope plan kind with
                         | Reduced.Aggregated a ->
                             let c = classify scope a.Correlation
                             if c.Keys.IsEmpty || not c.Theta.IsEmpty || not c.OuterOnly.IsEmpty then None else Some(a.Rows, c.Keys)
@@ -1247,7 +1284,7 @@ module internal Decorrelation =
                                 | None -> rows
                             LogicalPlan.Project(nested rows, List.zip keyNames (keys |> List.map (fun (i, _, _) -> i))))
                         |> List.reduce (fun a b -> LogicalPlan.Union(a, b, true))
-                    Some(
+                    let joined =
                         LogicalPlan.Join(
                             outer,
                             union,
@@ -1258,7 +1295,7 @@ module internal Decorrelation =
                             JoinKeyCoalescing.Default,
                             nullsEqual
                         , true)
-                    )
+                    Some(if number.IsSome then keepOnly joined columns else joined)
 
     /// A filter conjunct `[Not] Exists` / `[Not] In` whose correlation is equi keys alone, as a semi or anti join.
     let private trySemiJoin (opts: Options) (nested: LogicalPlan -> LogicalPlan) (outer: LogicalPlan) (conjunct: ScalarExpr) : LogicalPlan option =
@@ -1272,7 +1309,9 @@ module internal Decorrelation =
             match kind with
             | SubqueryKind.In(_, false) when negated -> None
             | _ ->
-                match analyze opts (uncorrelator opts outer) scope plan kind with
+                let columns = columnsOf outer
+                let outer, number = numbered opts outer [ scope, plan ]
+                match analyze opts (uncorrelator opts (outer, number)) scope plan kind with
                 | Reduced.Aggregated a ->
                     let correlation = classify scope a.Correlation
                     // An uncorrelated Exists (no key, no theta) is attached instead; so is a negated one with a
@@ -1315,7 +1354,7 @@ module internal Decorrelation =
                             LogicalPlan.Distinct(LogicalPlan.Project(LogicalPlan.Filter(pairs, (conjoin theta).Value), [ (rid, ScalarExpr.Column rid) ]), None, DistinctKeep.Any, false)
                         let joined =
                             LogicalPlan.Join(indexed, matched, [ ScalarExpr.Column rid ], [ ScalarExpr.Column rid ], (if negated then JoinKind.Anti else JoinKind.Semi), None, JoinKeyCoalescing.Default, false, true)
-                        Some(keepOnly joined (columnsOf outer))
+                        Some(keepOnly joined columns)
                     else
                         let outer =
                             match conjoin correlation.OuterOnly with
@@ -1327,7 +1366,7 @@ module internal Decorrelation =
                             | Some guard -> LogicalPlan.Filter(nested a.Rows, guard)
                             | None -> nested a.Rows
                         // The inner key expressions are the join's right keys: a semi or anti join keeps left columns only.
-                        Some(
+                        let joined =
                             LogicalPlan.Join(
                                 outer,
                                 rows,
@@ -1338,7 +1377,7 @@ module internal Decorrelation =
                                 JoinKeyCoalescing.Default,
                                 nullsEqual
                             , true)
-                        )
+                        Some(if number.IsSome then keepOnly joined columns else joined)
                 | Reduced.RowScalar _ -> None
         | _ -> None
 
@@ -1353,6 +1392,7 @@ module internal Decorrelation =
         let joinedColumns = columnsOf (LogicalPlan.Lateral(left, scope, right, keepsUnmatched, suffix))
         // The right side's columns under their names in the result, which no left column has.
         let results = List.zip (columnsOf right) (List.skip leftColumns.Length joinedColumns)
+        let left, number = numbered opts left [ scope, right ]
         let rows, correlation =
             let pulled =
                 pull opts scope right
@@ -1362,7 +1402,7 @@ module internal Decorrelation =
             match pulled with
             | Some pulled -> pulled
             | None ->
-                let rows, correlation = joinOuterValues opts left scope right
+                let rows, correlation = joinOuterValues opts (left, number) scope right
                 rows, classify scope correlation
         let nullsEqual, nullGuards = joinNulls correlation.Keys
         let rows =

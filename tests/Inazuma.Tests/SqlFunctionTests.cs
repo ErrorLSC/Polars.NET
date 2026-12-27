@@ -156,6 +156,25 @@ public sealed class SqlFunctionTests : IClassFixture<SqlFunctionTests.SqlData>
         Assert.True(difference is null, difference);
     }
 
+    /// <summary>A subquery over a list of the row around is computed for each row by its number: no list is a key. One over a number of it is for each of the numbers there are.</summary>
+    [Theory]
+    [InlineData("SELECT id, (SELECT sum(x) FROM UNNEST(a) u(x)) AS n FROM arrays ORDER BY id", true)]
+    [InlineData("SELECT id, (SELECT count(*) FROM UNNEST(map_keys(m)) u(x)) AS n FROM maps ORDER BY id", true)]
+    [InlineData("SELECT id FROM arrays WHERE EXISTS (SELECT 1 FROM UNNEST(a) u(x) WHERE x > id) ORDER BY id", true)]
+    [InlineData("SELECT * FROM arrays WHERE EXISTS (SELECT 1 FROM UNNEST(a) u(x) WHERE x > 3) OR EXISTS (SELECT 1 FROM UNNEST(s) u(x) WHERE x = 'x') ORDER BY id", true)]
+    [InlineData("SELECT * FROM arrays WHERE 1 NOT IN (SELECT x FROM UNNEST(a) u(x)) AND i IS NOT NULL ORDER BY id", true)]
+    [InlineData("SELECT * FROM arrays WHERE i IN (SELECT x - 1 FROM UNNEST(a) u(x)) ORDER BY id", true)]
+    [InlineData("SELECT * FROM arrays, LATERAL (SELECT x FROM UNNEST(a) u(x) ORDER BY x DESC LIMIT 1) q ORDER BY id", true)]
+    [InlineData("SELECT id, (SELECT sum(x) FROM UNNEST([i, 1]) u(x)) AS n FROM arrays ORDER BY id", false)]
+    public void ASubqueryOverAListOfTheRow_GoesByItsNumber(string sql, bool numbered)
+    {
+        string plan = IrOps.Format(SqlFrontend.Plan(_tables.Catalog, new MemoryBatchSourceTests.Backend(), sql).Item1);
+        Assert.Equal(numbered, plan.Contains("WithRowIndex"));
+        Assert.Equal(numbered, !plan.Contains("Distinct: subset=None keep=First"));
+        string? difference = SqlOracle.Difference(SqlOracle.DuckDbRows(_tables.Directory, sql), Rows(sql));
+        Assert.True(difference is null, difference);
+    }
+
     /// <summary>
     /// The conditions on the rows alone filter and join them before their lists are taken apart: no join of every row with every other, and the lists of
     /// the rows left alone. One that may fail runs on the rows that have an item.
