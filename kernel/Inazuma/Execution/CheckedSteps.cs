@@ -102,6 +102,8 @@ internal abstract unsafe class CheckedStep(int target, ActiveRows? active, Scala
             StorageType.UInt32 => Number<uint>(values, at),
             StorageType.Int64 => Number<long>(values, at),
             StorageType.UInt64 => Number<ulong>(values, at),
+            StorageType.Float32 => Number<float>(values, at),
+            StorageType.Float64 => Number<double>(values, at),
             var other => throw new InvalidOperationException($"{other} values are not checked."),
         };
 
@@ -343,6 +345,36 @@ internal sealed class DecimalCompareStep(int target, DecimalOperand source, int 
 }
 
 /// <summary>The whole part of decimals, or integers of another type, as integers.</summary>
+/// <summary>The whole part of floating values as integers of <paramref name="type"/>; NaN has none.</summary>
+internal sealed class FloatingToIntegerStep(int target, int source, IArrowType from, IArrowType type, ActiveRows? active, ScalarExpr shown) : CheckedStep(target, active, shown)
+{
+    private readonly Kernel _kernel = ValueTypes.Visit<To, Kernel>(type, new(from is FloatType));
+
+    protected override int[] Inputs => [source];
+
+    protected override unsafe ColumnBlock Compute(Worker worker, out ulong* failed) => _kernel(worker.Registers[source], worker.Scratch, out failed);
+
+    protected override string Failure(Worker worker, int row) => $"{Text(worker, source, 0, row)} is outside the range of {LogicalType.NewArrow(type).Display} (TRY_CAST gives null instead)";
+
+    private unsafe delegate ColumnBlock Kernel(in ColumnBlock block, BlockScratch scratch, out ulong* failed);
+
+    private readonly struct To(bool isSingle) : INumericVisitor<Kernel>
+    {
+        public unsafe Kernel Visit<T>(bool floating) where T : unmanaged, INumber<T> =>
+            typeof(T) == typeof(sbyte) ? Of<sbyte>()
+            : typeof(T) == typeof(byte) ? Of<byte>()
+            : typeof(T) == typeof(short) ? Of<short>()
+            : typeof(T) == typeof(ushort) ? Of<ushort>()
+            : typeof(T) == typeof(int) ? Of<int>()
+            : typeof(T) == typeof(uint) ? Of<uint>()
+            : typeof(T) == typeof(long) ? Of<long>()
+            : typeof(T) == typeof(ulong) ? Of<ulong>()
+            : throw new ArgumentException($"{typeof(T).Name} is no integer type.");
+
+        private unsafe Kernel Of<T>() where T : unmanaged, IBinaryInteger<T>, IMinMaxValue<T> => isSingle ? DecimalBlocks.WholeParts<float, T> : DecimalBlocks.WholeParts<double, T>;
+    }
+}
+
 internal sealed unsafe class IntegerCastStep(int target, DecimalOperand source, IArrowType from, IArrowType type, ActiveRows? active, ScalarExpr? shown) : CheckedStep(target, active, shown)
 {
     private readonly Kernel _kernel = ValueTypes.Visit<From, Kernel>(from, new(type));

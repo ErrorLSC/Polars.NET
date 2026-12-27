@@ -175,6 +175,9 @@ public static class SqlCases
         "SELECT id, a FROM (SELECT id, a FROM arrays UNION ALL SELECT id, d FROM arrays UNION ALL SELECT 9, [0.5]) x ORDER BY id, len(a), a[1]",
         // Lists cast, item by item.
         "SELECT id, CAST(a AS BIGINT[]) AS a, CAST(d AS DOUBLE[]) AS b, CAST(a AS VARCHAR[]) AS c, CAST(d AS INTEGER[]) AS e, TRY_CAST(s AS INTEGER[]) AS f, CAST([a, [i]] AS DECIMAL(9, 1)[][]) AS h FROM arrays ORDER BY id",
+        // Floating values as integers, rounded (no halves here: DuckDB rounds them to even), items of lists and columns; beyond the type, and NaN, null where asked.
+        "SELECT id, list_transform(d, x -> CAST(x AS INTEGER)) AS a, CAST(d AS BIGINT[]) AS b, list_transform(f, x -> CAST(x + 0.01 AS SMALLINT)) AS c, CAST(d[1] AS INTEGER) AS e, CAST(d[1] * 1e9 AS BIGINT) AS h FROM vectors WHERE id <> 8 ORDER BY id",
+        "SELECT id, TRY_CAST(d AS INTEGER[]) AS a, list_transform(d, x -> TRY_CAST(x * 100 AS TINYINT)) AS b, TRY_CAST(d[1] * 1e10 AS INTEGER) AS c, TRY_CAST(f[1] * 1e30 AS BIGINT) AS e, TRY_CAST(id * 100 AS TINYINT) AS h, TRY_CAST(id * 30.25 AS TINYINT) AS j FROM vectors ORDER BY id",
         // Lists of a fixed size: written out, from lists that have it, read as lists.
         "SELECT id, CAST([id, i] AS INTEGER[2]) AS a, CAST([1.5, 0.25, 2] AS DOUBLE[3]) AS b, TRY_CAST(a AS INTEGER[2]) AS c, TRY_CAST(a AS BIGINT[3]) AS e, CAST(CAST([id, 1] AS INTEGER[2]) AS INTEGER[]) AS h FROM arrays ORDER BY id",
         "SELECT id, len(v) AS a, v[2] AS b, list_transform(v, x -> x + 1) AS c, list_filter(v, x -> x > 2) AS e, list_reverse(v) AS f, list_sum(v) AS h, list_contains(v, 3) AS j, v || [7] AS k, v[1:1] AS l, list_max(v) AS m FROM (SELECT id, CAST([id, i] AS INTEGER[2]) AS v FROM arrays) x ORDER BY id",

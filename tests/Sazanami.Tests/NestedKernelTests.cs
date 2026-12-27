@@ -134,6 +134,44 @@ public unsafe class NestedKernelTests
             floats.Append();
             doubles.Append();
             float[] a = [.. Enumerable.Range(0, random.Next(0, 50)).Select(_ => random.NextSingle())];
+    /// <summary>The whole part of a floating value is .NET's, at the ends of every integer type and beside them; what the type does not hold is named, but for a null row.</summary>
+    [Fact]
+    public void WholeParts_AreTheIntegersOfTheType()
+    {
+        using var scratch = new BlockScratch();
+        Of<sbyte>(); Of<byte>(); Of<short>(); Of<ushort>(); Of<int>(); Of<uint>(); Of<long>(); Of<ulong>();
+
+        void Of<T>() where T : unmanaged, System.Numerics.IBinaryInteger<T>, System.Numerics.IMinMaxValue<T>
+        {
+            From<double, T>(Math.BitIncrement, Math.BitDecrement);
+            From<float, T>(MathF.BitIncrement, MathF.BitDecrement);
+        }
+
+        void From<TFrom, T>(Func<TFrom, TFrom> up, Func<TFrom, TFrom> down)
+            where TFrom : unmanaged, System.Numerics.IBinaryFloatingPointIeee754<TFrom>
+            where T : unmanaged, System.Numerics.IBinaryInteger<T>, System.Numerics.IMinMaxValue<T>
+        {
+            TFrom least = TFrom.CreateChecked(T.MinValue), most = TFrom.CreateChecked(T.MaxValue), one = TFrom.One, half = one / (one + one);
+            TFrom[] ends = [least, up(least), down(least), least - half, least - one, most, up(most), down(most), most + half, most + one];
+            TFrom[] fits = [TFrom.Zero, half, -half, one, one + half];
+            foreach (TFrom[] values in (TFrom[][])[fits, [.. fits, .. ends, TFrom.NaN, TFrom.PositiveInfinity, TFrom.NegativeInfinity]])
+            {
+                int length = values.Length;
+                fixed (TFrom* from = values)
+                {
+                    ulong valid = (1UL << length) - 1 & ~2UL; // the second is null
+                    ColumnBlock given = DecimalBlocks.WholeParts<TFrom, T>(ColumnBlock.Flat(StorageTypes.Of<TFrom>(), from, &valid, length), scratch, out ulong* failed);
+                    for (int i = 0; i < length; i++)
+                    {
+                        bool holds = TFrom.IsFinite(values[i]) && System.Numerics.BigInteger.CreateTruncating(values[i]) is var whole && whole >= System.Numerics.BigInteger.CreateChecked(T.MinValue) && whole <= System.Numerics.BigInteger.CreateChecked(T.MaxValue);
+                        Assert.Equal(!holds && i != 1, failed != null && Has(new(failed, 1), i));
+                        if (holds && i != 1) Assert.Equal(System.Numerics.BigInteger.CreateTruncating(values[i]), System.Numerics.BigInteger.CreateChecked(((T*)given.Values)[i]));
+                    }
+                }
+            }
+        }
+    }
+
             double[] b = [.. a.Select(_ => random.NextDouble())];
             ((FloatArray.Builder)floats.ValueBuilder).AppendRange(a);
             ((DoubleArray.Builder)doubles.ValueBuilder).AppendRange(b);

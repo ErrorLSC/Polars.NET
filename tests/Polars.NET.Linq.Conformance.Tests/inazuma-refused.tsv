@@ -1,7 +1,6 @@
 Polars.NET.Linq.Conformance.Tests.AggregationConformance.A distinct that keeps no repeated row is not taken before a join	65A842E53176	Distinct: keeping none of equal rows
 Polars.NET.Linq.Conformance.Tests.AggregationConformance.Counts beside signed integers keep both values	5F9EB05B5B2C	Project: CASE WHEN (col("K") == 1L) THEN Len(*) ELSE Min(col("V")) END (over UInt32, Int64)
 Polars.NET.Linq.Conformance.Tests.AggregationConformance.Counts beside signed integers keep both values	E0CC5B5662FA	Project: COALESCE(Min(col("V")), Len(*)) (over Int64, UInt32)
-Polars.NET.Linq.Conformance.Tests.AggregationConformance.NarrowOrNull truncates, null outside the range	38AC1E45F4A3	Project: narrow_or_null(col("L")) (over Int64); Project: narrow_or_null(col("X")) (over Double); Project: narrow_or_null(col("M")) (over Decimal128(38, 18))
 Polars.NET.Linq.Conformance.Tests.CheckedDivisionConformance.A decimal quotient is rounded half away from zero at the result's scale	84B5A8AD12B1	Project: checked_divide(col("D"), col("E"), true) (over Decimal128(38, 18), Decimal128(38, 18), Boolean)
 Polars.NET.Linq.Conformance.Tests.CheckedDivisionConformance.A zero divisor of a value fails with DivideByZero, for every kind	0A099EA69F7A	Project: checked_divide(col("A"), 0L, true) (over Int64, Int64, Boolean)
 Polars.NET.Linq.Conformance.Tests.CheckedDivisionConformance.A zero divisor of a value fails with DivideByZero, for every kind	EA130C92FD1C	Project: checked_divide(col("A"), col("Z"), true) (over Int64, Int64, Boolean)

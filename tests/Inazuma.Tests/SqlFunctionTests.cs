@@ -117,6 +117,19 @@ public sealed class SqlFunctionTests : IClassFixture<SqlFunctionTests.SqlData>
         Assert.Contains("list_distance() takes two lists of numbers, not", Assert.Throws<SqlException>(() => Rows("SELECT list_distance(s, s) FROM arrays")).Message);
     }
 
+    /// <summary>A floating value beyond an integer type, or NaN, fails a CAST by its value where the row is reached, and is NULL to TRY_CAST; the ends of the types.</summary>
+    [Fact]
+    public void AFloatingValueWithoutAnInteger_FailsWhereItIsReached()
+    {
+        const string Four = "(VALUES (1, 1.75::DOUBLE), (2, 3e9::DOUBLE), (3, 'NaN'::DOUBLE), (4, NULL)) v(id, x)";
+        string Failure(string sql) => Assert.Throws<OverflowException>(() => Rows(sql)).Message;
+        Assert.StartsWith("3000000000 is outside the range of Int32 (TRY_CAST gives null instead): ", Failure($"SELECT CAST(x AS INTEGER) FROM {Four} WHERE id <> 3"));
+        Assert.StartsWith("NaN is outside the range of Int64 (TRY_CAST gives null instead): ", Failure($"SELECT CAST(x AS BIGINT) FROM {Four}"));
+        Assert.Contains("is outside the range of Int32", Failure($"SELECT list_transform([x], y -> CAST(y AS INTEGER)) FROM {Four}"));
+        Assert.Null(SqlOracle.Difference([[1, 2], [2, null], [3, null], [4, null]], Rows($"SELECT id, CASE WHEN id = 1 THEN CAST(x AS INTEGER) END FROM {Four} ORDER BY id")));
+        Assert.Null(SqlOracle.Difference([[1, 2], [2, null], [3, null], [4, null]], Rows($"SELECT id, TRY_CAST(x AS INTEGER) FROM {Four} ORDER BY id")));
+    }
+
     /// <summary>FLOAT is of 32 bits, as DuckDB's; FLOAT(n) as many as hold n bits of precision.</summary>
     [Theory]
     [InlineData("FLOAT", 32)]

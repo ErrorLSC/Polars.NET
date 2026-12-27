@@ -81,9 +81,20 @@ internal sealed partial class ExpressionBinder
             // A checked conversion that every row takes is a strict cast; its guard is for a branch otherwise.
             case ScalarExpr.Function { func.IsCheckedNarrow: true, args: [var value, var guard], returnType: LogicalType.Arrow { arrowType: IntegerType } narrow } when IsTrue(guard):
             {
-                if (TypeOf(value) is not { } source || !IsExact(source)) return null;
+                if (TypeOf(value) is not { } source) return null;
+                if (source is FloatType or DoubleType) return ToInteger(e, value, source, narrow.arrowType, true, node);
+                if (!IsExact(source)) return null;
                 ScalarExpr cast = ScalarExpr.NewCast(value, narrow, true);
                 return FilterShapes.castKeepsValues(source, narrow.arrowType) ? Bind(cast, node) : ToInteger(e, (ScalarExpr.Cast)cast, source, narrow.arrowType, node, ofNet: true);
+            }
+            case ScalarExpr.Function { func.IsNarrowOrNull: true, args: [var value], returnType: LogicalType.Arrow { arrowType: IntegerType } narrow }:
+            {
+                if (TypeOf(value) is not { } source) return null;
+                if (source is FloatType or DoubleType) return ToInteger(e, value, source, narrow.arrowType, false, node);
+                if (!IsExact(source)) return null;
+                bool keeps = FilterShapes.castKeepsValues(source, narrow.arrowType);
+                ScalarExpr cast = ScalarExpr.NewCast(value, narrow, keeps);
+                return keeps ? Bind(cast, node) : ToInteger(e, (ScalarExpr.Cast)cast, source, narrow.arrowType, node);
             }
             case ScalarExpr.Function { func: ScalarFunction.AssertCount { check: var check }, args: [var count, var value, var guard] } when IsTrue(guard) && TypeOf(count) is IntegerType counts:
             {
@@ -184,6 +195,13 @@ internal sealed partial class ExpressionBinder
         bool mayFail = source.Digits - source.Scale >= IntegerDigits(type) || type is UInt8Type or UInt16Type or UInt32Type or UInt64Type;
         return Failing(e, type, [source.Register], cast.isStrict, mayFail, 0, node,
             (target, active, shown) => new IntegerCastStep(target, source.Bound, from, type, active, ofNet ? null : shown));
+    }
+
+    /// <summary>The whole part of floating values as integers of <paramref name="type"/>: one beyond its range, or a NaN, fails the query where it is <paramref name="strict"/>, else it is null.</summary>
+    private int ToInteger(ScalarExpr e, ScalarExpr value, IArrowType from, IArrowType type, bool strict, string node)
+    {
+        int numbers = Bind(value, node);
+        return numbers == None ? None : Failing(e, type, [numbers], strict, true, 0, node, (target, active, shown) => new FloatingToIntegerStep(target, numbers, from, type, active, shown));
     }
 
     /// <summary>

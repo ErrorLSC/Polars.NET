@@ -479,6 +479,32 @@ internal static unsafe class DecimalBlocks
         static bool Holds(TFrom value) => Int128.CreateTruncating(TTo.CreateSaturating(value)) == Int128.CreateTruncating(value);
     }
 
+    /// <summary>The whole part (truncated toward zero) of floating values as integers; those beyond their range, and NaNs, failed.</summary>
+    public static ColumnBlock WholeParts<TFrom, TTo>(in ColumnBlock numbers, BlockScratch scratch, out ulong* failed)
+        where TFrom : unmanaged, IBinaryFloatingPointIeee754<TFrom>
+        where TTo : unmanaged, IBinaryInteger<TTo>, IMinMaxValue<TTo>
+    {
+        failed = null;
+        ColumnBlock a = numbers;
+        if (!Load(ref a, scratch)) return ColumnBlock.Nulls(a.Length);
+        ColumnBlock result = Like<TTo>(a, scratch);
+        ReadOnlySpan<TFrom> values = a.As<TFrom>();
+        if (values.IsEmpty) return result;
+        TensorPrimitives.ConvertSaturating(values, new Span<TTo>(result.Values, values.Length));
+        // Both are powers of two (or 0), which every floating type holds exactly; the greatest integer itself may not be.
+        TFrom least = TFrom.CreateChecked(TTo.MinValue), beyond = TFrom.CreateChecked(TTo.MaxValue / (TTo.One + TTo.One) + TTo.One) * (TFrom.One + TFrom.One);
+        // (A NaN among them is the least and the greatest.)
+        if (Holds(TensorPrimitives.Min(values)) && Holds(TensorPrimitives.Max(values))) return result;
+        for (int i = 0; i < values.Length; i++)
+        {
+            if (!Holds(values[i]) && IsValid(result.Valid, i)) Fail(ref failed, i, values.Length, scratch);
+        }
+        Spread(a, ref failed, scratch);
+        return result;
+
+        bool Holds(TFrom value) => TFrom.Truncate(value) is var whole && whole >= least && whole < beyond;
+    }
+
     /// <summary>Decimals of <paramref name="scale"/> places as the nearest <typeparamref name="T"/> (float or double), rounded once.</summary>
     public static ColumnBlock ToFloating<T>(ref ColumnBlock a, int scale, BlockScratch scratch) where T : unmanaged, IBinaryFloatingPointIeee754<T>
     {
