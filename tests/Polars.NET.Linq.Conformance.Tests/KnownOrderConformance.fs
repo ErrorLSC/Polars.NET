@@ -713,7 +713,7 @@ type private Generator(seed: int) =
         if not (KnownOrder.ofPlan noSources plan).IsEmpty && chance 0.17 then sortBy 1.0 plan else
         match random.Next 100 with
         | n when n < 10 -> LogicalPlan.Filter(plan, predicate plan)
-        // A negative offset counts from the end (Inazuma refuses it).
+        // A negative offset counts from the end.
         | n when n < 16 -> LogicalPlan.Limit(plan, (if chance 0.1 then -(1L + int64 (random.Next 10)) else int64 (random.Next 6)), uint32 (1 + random.Next 40))
         // SkipLast and Reverse are rare: Inazuma refuses them, and every plan above one with them.
         | n when n < 18 -> LogicalPlan.SkipLast(plan, uint32 (random.Next 8))
@@ -980,8 +980,8 @@ let ``The rows of generated plans are in their known order`` () =
     // Pinned from a measured run, at about 80% of it: the generator must keep reaching orders, and the engines the plans.
     Assert.True(get ran "Polars" = planCount - skipped, "Polars runs every plan")
     if pinned && not hypothesis then
-        // Measured: Inazuma ran 632 plans (it refuses SkipLast, Reverse, a Distinct keeping the last row or none, and a
-        // Limit from the end); 484 plans have a known order (144 of one key, 132 of two, 208 of more), and Inazuma was
+        // Measured: Inazuma ran 632 plans (it refuses SkipLast, Reverse, a Distinct keeping the last row or none, and
+        // then still a Limit from the end); 484 plans have a known order (144 of one key, 132 of two, 208 of more), and Inazuma was
         // asked to sort 409 of them.
         Assert.True(get ran "Inazuma" >= 505, "Inazuma runs " + string (get ran "Inazuma") + " plans, of at least 505")
         Assert.True(get sorted "Polars" >= 385, "Polars sorts " + string (get sorted "Polars") + " plans by a known order, of at least 385")

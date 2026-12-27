@@ -179,14 +179,14 @@ internal sealed class RowGatherer : IDisposable
 
     public void Append(ReadOnlySpan<ColumnBlock> columns, int length, BlockScratch scratch, bool share)
     {
-        Count(length);
+        Add(length);
         _rows.Append(columns, length, scratch, share);
         Cut();
     }
 
     public void Append(ReadOnlySpan<ColumnBlock> columns, int length, ReadOnlySpan<ulong> keep, int kept, BlockScratch scratch, bool share)
     {
-        Count(kept);
+        Add(kept);
         _rows.Append(columns, length, keep, kept, scratch, share);
         Cut();
     }
@@ -201,7 +201,7 @@ internal sealed class RowGatherer : IDisposable
     {
         try
         {
-            Count(piece.Length);
+            Add(piece.Length);
             if (_rows.Rows > 0) _pieces.Add(_rows.Take());
         }
         catch
@@ -212,7 +212,26 @@ internal sealed class RowGatherer : IDisposable
         _pieces.Add(piece);
     }
 
-    private void Count(int length) => Check(_count += length, MostRows);
+    /// <summary>The rows it holds.</summary>
+    public long Count => _count;
+
+    /// <summary>
+    /// Lets go of the first pieces, as many as may go with the last <paramref name="rows"/> rows still held; once a piece's
+    /// rows too many are there, not a small piece at a time.
+    /// </summary>
+    public void KeepLast(long rows)
+    {
+        if (_count - rows < _pieceRows) return;
+        int gone = 0;
+        while (gone < _pieces.Count && _count - _pieces[gone].Length >= rows)
+        {
+            _count -= _pieces[gone].Length;
+            _pieces[gone++].Dispose();
+        }
+        _pieces.RemoveRange(0, gone);
+    }
+
+    private void Add(int length) => Check(_count += length, MostRows);
 
     /// <exception cref="NotSupportedException">There are more rows than one batch holds.</exception>
     public static void Check(long rows, long most)

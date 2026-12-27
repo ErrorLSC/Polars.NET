@@ -348,7 +348,7 @@ public sealed partial class PlanTests
             Assert.Equal([[3, 3]], Tables.Run(Pairs(Col("I"), Col("M")), source));
             Assert.Equal([[3, 3]], Tables.Run(Pairs(ScalarExpr.NewCast(Col("I"), LogicalTypes.UInt64, false), Col("S")), source));
             Assert.Contains("Join: keys of int32 and double", Assert.Throws<UnsupportedPlanException>(() => Tables.Run(Pairs(Col("I"), Col("D")), source)).Message);
-            Assert.Contains("Limit: counted from the end", Assert.Throws<UnsupportedPlanException>(() => Tables.Run(LogicalPlan.NewLimit(Scan(), -3, 3), source)).Message);
+            Assert.Contains("SkipLast: the operator", Assert.Throws<UnsupportedPlanException>(() => Tables.Run(LogicalPlan.NewSkipLast(Scan(), 1), source)).Message);
             return 0;
         });
     }

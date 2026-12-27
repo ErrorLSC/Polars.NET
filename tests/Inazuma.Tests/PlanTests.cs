@@ -124,6 +124,12 @@ public sealed partial class PlanTests
             default:
             {
                 int offset = random.Next(3) == 0 ? 0 : random.Next(200), count = random.Next(5) == 0 ? 0 : random.Next(900);
+                if (random.Next(4) == 0)
+                {
+                    // Counted from the end: of fewer rows, those before the first are counted and not there.
+                    int first = model.Rows.Count - ++offset;
+                    return (LogicalPlan.NewLimit(plan, -offset, (uint)count), model with { Rows = [.. model.Rows.Skip(first).Take(count + Math.Min(first, 0))] });
+                }
                 return (LogicalPlan.NewLimit(plan, offset, (uint)count), model with { Rows = [.. model.Rows.Skip(offset).Take(count)] });
             }
         }

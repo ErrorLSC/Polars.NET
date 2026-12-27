@@ -51,6 +51,17 @@ let ``Limit takes count rows after offset`` () =
     let t = Tables()
     Conformance.rowsInOrder t (ids (LogicalPlan.Limit(t.Scan left, 1L, 2u))) [ [ 2L ]; [ 3L ] ]
 
+[<Fact>]
+let ``Limit from the end counts the rows missing before the first`` () =
+    let t = Tables()
+    let ofTwo (offset: int64) (count: uint32) = ids (LogicalPlan.Limit(LogicalPlan.Limit(t.Scan left, 0L, 2u), offset, count))
+    Conformance.rowsInOrder t (ofTwo -1L 1u) [ [ 2L ] ]
+    Conformance.rowsInOrder t (ofTwo -2L 1u) [ [ 1L ] ]
+    Conformance.rowsInOrder t (ofTwo -2L 5u) [ [ 1L ]; [ 2L ] ]
+    Conformance.rowsInOrder t (ofTwo -3L 1u) []
+    Conformance.rowsInOrder t (ofTwo -3L 2u) [ [ 1L ] ]
+    Conformance.rowsInOrder t (ofTwo -3L 3u) [ [ 1L ]; [ 2L ] ]
+
 let private right: RK array = [| { RK = n 2L; RV = "a" }; { RK = nul; RV = "n" }; { RK = n 2L; RV = "b" }; { RK = n 9L; RV = "z" } |]
 
 let private join how nullsEqual (t: Tables) =
