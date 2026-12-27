@@ -14,7 +14,7 @@ namespace Kaminari.Samidare.Sql
 /// `struct_pack(a := 1)`, `struct_insert(s, b := 2)`, `STRUCT(a INTEGER)` in a cast, which pairs fields by name; `s[1]`, a
 /// field by its place; `list_zip(a, n := b, ...)`, whose structs' fields are named as the lists are (`:=`, else a column's name,
 /// else `f1`, `f2`, ... by the place); `UNNEST(a, b)` in FROM and `unnest(a), unnest(b)` in SELECT, lists side by side; `range(1, 9, 2)`
-/// and `generate_series(1, 9, 2)` in FROM, BIGINTs or `type := INTEGER`; the alias of a series or of UNNEST names its one column too (`SELECT g FROM range(3) g`, as PostgreSQL has it); `DISTINCT ON (a)`; of two
+/// and `generate_series(1, 9, 2)` in FROM, BIGINTs or `type := INTEGER`, and of dates by days, months or years (`range(d, e, INTERVAL 1 MONTH)`), DATEs (DuckDB: timestamps), each month worked out from the start; the alias of a series or of UNNEST names its one column too (`SELECT g FROM range(3) g`, as PostgreSQL has it); `DISTINCT ON (a)`; of two
 /// lists, `a && b` (list_has_any), `a @> b` and `b <@ a` (list_has_all).
 [<RequireQualifiedAccess>]
 type internal SqlDialect =
@@ -290,7 +290,7 @@ and [<RequireQualifiedAccess>] internal SqlJoinCondition =
     | None
 
 /// The numbers `range(stop)`, `range(start, stop)` and `range(start, stop, step)` name, without the stop, or with `includesStop`
-/// (`generate_series`) up to it: BIGINTs, or of the type `type := INTEGER` names. WITH ORDINALITY: beside each its number, from 1.
+/// (`generate_series`) up to it: BIGINTs, or of the type `type := INTEGER` names; or the dates `range(start, stop, INTERVAL 1 MONTH)` names. WITH ORDINALITY: beside each its number, from 1.
 and internal SqlSeries =
     { IncludesStop: bool; Arguments: SqlExpr list; Type: SqlTypeName option; Ordinality: bool }
 

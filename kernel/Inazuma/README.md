@@ -283,6 +283,7 @@ batches (`IBatchStream`), read by awaiting or by waiting.
   `SeriesBatchSource`, which makes a batch as it is read: a long one takes no memory, and the optimizer knows its order, its range and its rows.
   Over the values of rows (`range(t.n)`) a series is an `Explode` of lists of indices that are never made: the pipeline ends in how many
   each row has (`ExplodeEnd.Counts`), and the next one takes them a block at a time. As a value it is a list, of which a block holds 2^27 numbers.
+  A series of dates is one of whole numbers with a projection on it (SEMANTICS.md, `ListIndices`).
 * **A source may say the order of its rows** (Samidare's `ISourceOrdering`: `ParquetBatchSource` of one file, `MemoryBatchSource` where its
   caller says one). The optimizer takes a Sort out by it (`SqlFrontend.Plan`, for a backend that
   `ChecksSourceOrder`) and gives, with the plan, the slots of the sources it leaned on; `CompiledQuery.Create` takes them, and every run

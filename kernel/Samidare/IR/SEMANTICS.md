@@ -361,6 +361,8 @@ list that is reached has another number of items (`QueryErrorKind.Overflow`), a 
 - `ListIndices` makes of a count the list of the whole numbers from 0 up to it. With `SeriesCount`, how many numbers a step apart
   lie between two others, it is SQL's `range` and `generate_series` of a row's values: the numbers are worked out of the indices
   (`first + index * step`, which does not leave Int64), in FROM behind an `Explode`, for which no list needs to be made.
+  Dates are made of whole numbers too: by days the days since 1970-01-01, by months or years the months from the start, whose `DtOffsetMonths`
+  each date is (January 31, February 29, March 31: worked out from the start, never from the date before it).
 - `ListFlatten` gives the items of a list's lists one behind another, one level alone: a null list among them has no items.
 
 SQL's `list_has_any` is whether the `ListIntersection` has an item, `list_has_all(a, b)` whether the `ListDifference` of `b`

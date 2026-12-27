@@ -830,44 +830,46 @@ module internal SqlQueries =
               Subquery = subquery t env
               NextScope = t.NextScope
               WindowRefusal = t.WindowRefusal }
-        let numbers = SqlExpressions.seriesNumbers binder series
-        let numberType = SqlExpressions.seriesType binder series
-        let given = if series.Ordinality then [ name, numberType; "ordinality", LogicalTypes.Int64 ] else [ name, numberType ]
+        // What is worked out once for a row, a value that is no literal: the dates, and the numbers made of them.
+        let held = ResizeArray<string * ScalarExpr>()
+        let hold (into: ResizeArray<string * ScalarExpr>) (what: string) (e: ScalarExpr) =
+            match e with
+            | ScalarExpr.Literal _
+            | ScalarExpr.Column _ -> e
+            | _ ->
+                let column = t.Fresh what
+                into.Add((column, e))
+                col column
+        let dates = ResizeArray<string * ScalarExpr>()
+        let numbers = SqlExpressions.seriesNumbers binder series (hold dates)
+        let given = if series.Ordinality then [ name, numbers.ItemType; "ordinality", LogicalTypes.Int64 ] else [ name, numbers.ItemType ]
         let renames = alias |> Option.map _.Columns |> Option.defaultValue []
         if renames.Length > given.Length then
             let what = if series.Ordinality then $"{name} WITH ORDINALITY gives two columns" else $"{name} gives one column"
             fail t renames.[given.Length].Span what (if series.Ordinality then None else Some "WITH ORDINALITY gives the number's place as one more.")
         let columns =
             given
-            |> List.mapi (fun i (n, numberType) -> { Name = (if i < renames.Length then renames.[i].Text else n); Internal = t.Fresh n; Type = numberType; Field = None; Unqualified = true })
+            |> List.mapi (fun i (n, itemType) -> { Name = (if i < renames.Length then renames.[i].Text else n); Internal = t.Fresh n; Type = itemType; Field = None; Unqualified = true })
         let relation = { Name = Some(alias |> Option.map _.Name |> Option.defaultValue { Text = name; Quoted = false; Span = span }); Columns = columns; IsItem = true }
-        match left, constantSeries t series span numbers numberType with
+        match left, constantSeries t series span numbers with
         | None, Some source ->
             let scan = LogicalPlan.Scan(LogicalPlanSource.Slot(t.Slot source), (source :> ILogicalTableSource).Schema)
-            FromNode.Leaf(LogicalPlan.Project(scan, List.map2 (fun (c: SqlColumn) source -> c.Internal, col source) columns (List.truncate columns.Length [ source.Name; source.Ordinality ])), [ relation ])
+            FromNode.Leaf(LogicalPlan.Project(scan, List.map2 (fun (c: SqlColumn) v -> c.Internal, v) columns (List.truncate columns.Length [ numbers.Of(col source.Name); col source.Ordinality ])), [ relation ])
         | _ ->
             let kept = relations |> List.collect _.Columns |> List.map _.Internal |> List.distinct |> List.map (fun c -> c, col c)
-            // What is worked out once for a row: a value that is no literal.
-            let held = ResizeArray<string * ScalarExpr>()
-            let hold (what: string) (e: ScalarExpr) =
-                match e with
-                | ScalarExpr.Literal _
-                | ScalarExpr.Column _ -> e
-                | _ ->
-                    let column = t.Fresh what
-                    held.Add((column, e))
-                    col column
-            let numbers = { numbers with First = hold "first" numbers.First; Stop = hold "stop" numbers.Stop; Step = hold "step" numbers.Step }
+            let numbers = { numbers with First = hold held "first" numbers.First; Stop = hold held "stop" numbers.Stop; Step = hold held "step" numbers.Step }
             let index = t.Fresh "index"
             // (The columns read behind the Explode go through it.)
-            let through = held |> Seq.map (fun (c, _) -> c, col c) |> Seq.filter (fun (_, c) -> c = numbers.First || c = numbers.Step) |> List.ofSeq
-            let number =
-                match numbers.At(col index) with
-                | number when numberType.Display = LogicalTypes.Int64.Display -> number
-                | number -> ScalarExprOps.checkedNarrow numberType ScalarExprOps.unguarded number
-            let values = number :: [ ScalarExpr.Binary(BinaryOp.Add, col index, ScalarExpr.Literal(LiteralValue.Int64 1L)) ]
+            let item = numbers.ItemAt(col index)
+            let readBehind = ScalarExprOps.collectColumns item
+            let through = Seq.append dates held |> Seq.filter (fun (c, _) -> readBehind.Contains c) |> Seq.map (fun (c, _) -> c, col c) |> List.ofSeq
+            let values = [ item; ScalarExpr.Binary(BinaryOp.Add, col index, ScalarExpr.Literal(LiteralValue.Int64 1L)) ]
             let explode rows =
-                let rows = if held.Count = 0 then rows else LogicalPlan.Project(rows, kept @ List.ofSeq held)
+                // (One held value may be made of those held before it.)
+                let rows =
+                    ((rows, kept), dates)
+                    ||> Seq.fold (fun (rows, had) (c, e) -> LogicalPlan.Project(rows, had @ [ c, e ]), had @ [ c, col c ])
+                    |> fun (rows, had) -> if held.Count = 0 then rows else LogicalPlan.Project(rows, had @ List.ofSeq held)
                 let indices = ScalarExpr.Function(ScalarFunction.ListIndices, [ numbers.Count ], LogicalType.ListOf LogicalTypes.Int64)
                 let exploded = LogicalPlan.Explode(LogicalPlan.Project(rows, kept @ through @ [ index, indices ]), [ index ], keepsUnmatched, keepsUnmatched)
                 LogicalPlan.Project(exploded, kept @ List.map2 (fun (c: SqlColumn) v -> c.Internal, v) columns (List.truncate columns.Length values))
@@ -876,7 +878,8 @@ module internal SqlQueries =
             | None -> FromNode.Leaf(explode oneRow, [ relation ])
 
     /// The table of a series whose numbers are known; None where one is worked out as the query runs.
-    and private constantSeries (t: SqlTranslation) (series: SqlSeries) (span: SqlSpan) (numbers: SqlSeriesNumbers) (numberType: LogicalType) : SeriesSource option =
+    and private constantSeries (t: SqlTranslation) (series: SqlSeries) (span: SqlSpan) (numbers: SqlSeriesNumbers) : SeriesSource option =
+        let numberType = numbers.NumberType
         // The number an expression is, None within: NULL.
         let rec valueOf (e: ScalarExpr) : Int128 option option =
             let both a b (f: Int128 -> Int128 -> Int128) = Option.map2 (Option.map2 f) (valueOf a) (valueOf b)
@@ -912,7 +915,7 @@ module internal SqlQueries =
                     let one = Int128.One
                     let distance, by = if step > Int128.Zero then stop - first, step else first - stop, -step
                     let count =
-                        if series.IncludesStop then (if distance < Int128.Zero then Int128.Zero else distance / by + one)
+                        if numbers.IncludesStop then (if distance < Int128.Zero then Int128.Zero else distance / by + one)
                         elif distance <= Int128.Zero then Int128.Zero
                         else (distance - one) / by + one
                     if count > Int128.op_Implicit Int64.MaxValue then fail t span $"{series.Name} gives {count} rows, more than a table has" None

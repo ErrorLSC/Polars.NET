@@ -545,6 +545,21 @@ public static class SqlCases
         "WITH d AS (SELECT i FROM range(3) g(i)) SELECT a.i, b.i AS j FROM d a JOIN d b ON a.i = b.i + 1 ORDER BY 1",
         "SELECT i FROM range(100000) g(i) ORDER BY i DESC LIMIT 3",
         "SELECT i FROM range(100000) g(i) ORDER BY i LIMIT 3 OFFSET 70000",
+        // Dates (DuckDB: timestamps, so both sides cast), by days, months and years, up and down, across a leap day and 1970; without one; of what a date and intervals come to.
+        "SELECT CAST(d AS DATE) AS d FROM range(DATE '2024-02-27', DATE '2024-03-02', INTERVAL 1 DAY) g(d) ORDER BY d",
+        "SELECT CAST(d AS DATE) AS d, n FROM generate_series(DATE '1970-01-10', DATE '1969-12-20', INTERVAL '-7' DAY) WITH ORDINALITY g(d, n) ORDER BY n",
+        "SELECT CAST(d AS DATE) AS d FROM range(DATE '2023-11-15', DATE '2024-03-15', INTERVAL 1 MONTH) g(d) ORDER BY d",
+        "SELECT CAST(d AS DATE) AS d FROM generate_series(DATE '2023-11-15', DATE '2024-03-15', INTERVAL 1 MONTH) g(d) ORDER BY d",
+        "SELECT CAST(d AS DATE) AS d FROM generate_series(DATE '2023-11-15', DATE '2024-03-14', INTERVAL 1 MONTH) g(d) ORDER BY d",
+        "SELECT CAST(d AS DATE) AS d FROM generate_series(DATE '2024-03-15', DATE '2023-01-15', INTERVAL '-5' MONTH) g(d) ORDER BY d",
+        "SELECT CAST(d AS DATE) AS d FROM range(DATE '2024-03-15', DATE '2023-12-15', INTERVAL '-1' MONTH) g(d) ORDER BY d",
+        "SELECT CAST(d AS DATE) AS d FROM generate_series(CAST('1968-07-04' AS DATE), DATE '1980-07-04' - INTERVAL 1 DAY, INTERVAL 4 YEAR) g(d) ORDER BY d",
+        "SELECT count(*) AS n FROM range(DATE '2024-03-15', DATE '2024-01-15', INTERVAL 1 MONTH)",
+        "SELECT count(*) AS n FROM generate_series(DATE '2024-03-15', DATE '2024-04-15', INTERVAL '-1' DAY)",
+        "SELECT count(*) AS n FROM range(DATE '2024-03-15', DATE '2024-03-15', INTERVAL 1 YEAR)",
+        "SELECT count(*) AS n FROM range(DATE '2024-03-15', CAST(NULL AS DATE), INTERVAL 1 MONTH)",
+        "SELECT month(d) AS m, count(*) AS n FROM range(DATE '2023-01-01', DATE '2025-01-01', INTERVAL 1 DAY) g(d) WHERE dayofweek(d) = 1 GROUP BY month(d) ORDER BY m",
+        "SELECT CAST(g.d AS DATE) AS d, days.d AS e FROM generate_series(DATE '1999-12-30', DATE '2000-03-02', INTERVAL 1 DAY) g(d) JOIN days ON days.d = g.d ORDER BY 1",
     ];
 
     /// <summary>range and generate_series over the values of rows and of queries, in FROM, and as lists: run by the managed engine alone.</summary>
@@ -578,6 +593,14 @@ public static class SqlCases
         "SELECT o, s FROM t JOIN range((SELECT 3)) g(o) USING (o) ORDER BY o, s",
         "SELECT * FROM range((SELECT max(o) FROM t WHERE o > 99))",
         "SELECT i FROM range(CAST(abs(-3.0) AS INTEGER)) g(i) ORDER BY i",
+        // Dates of rows and of queries.
+        "SELECT x, CAST(d AS DATE) AS d FROM (VALUES (1, DATE '2024-02-27', DATE '2024-03-02'), (2, DATE '1969-12-30', DATE '1970-01-02'), (3, NULL, DATE '2024-01-01'), (4, DATE '2024-01-02', DATE '2024-01-01')) v(x, a, b), generate_series(a, b, INTERVAL 1 DAY) g(d) ORDER BY x, d",
+        "SELECT x, CAST(d AS DATE) AS d, n FROM (VALUES (1, DATE '2023-11-27', DATE '2024-03-27'), (2, DATE '1970-02-10', DATE '1969-10-11'), (3, DATE '2024-01-01', NULL), (4, DATE '2024-01-28', DATE '2024-02-27')) v(x, a, b) LEFT JOIN range(a, b, INTERVAL 1 MONTH) WITH ORDINALITY g(d, n) ON TRUE ORDER BY x, d",
+        "SELECT x, CAST(d AS DATE) AS d FROM (VALUES (1, DATE '2023-11-27', DATE '2024-03-27'), (2, DATE '1970-02-10', DATE '1969-10-11'), (3, DATE '1970-02-10', DATE '1969-10-10')) v(x, a, b), generate_series(a, b, INTERVAL '-2' MONTH) g(d) ORDER BY x, d",
+        "SELECT CAST(g.d AS DATE) AS d, count(days.d) AS n FROM generate_series((SELECT min(d) FROM days WHERE d > DATE '2000-01-01'), (SELECT min(d) + INTERVAL 40 DAY FROM days WHERE d > DATE '2000-01-01'), INTERVAL 1 DAY) g(d) LEFT JOIN days ON days.d = g.d GROUP BY g.d ORDER BY 1",
+        "SELECT x, CAST(range(a, b, INTERVAL 1 MONTH) AS DATE[]) AS l, CAST(generate_series(a, b, INTERVAL 10 DAY) AS DATE[]) AS m FROM (VALUES (1, DATE '2023-11-27', DATE '2024-03-27'), (2, DATE '1970-02-10', DATE '1969-10-11')) v(x, a, b) ORDER BY x",
+        "SELECT CAST(generate_series((SELECT DATE '2024-01-05'), DATE '2024-04-05', INTERVAL 1 MONTH) AS DATE[]) AS l, CAST(range(NULL, DATE '2024-04-05', INTERVAL 1 MONTH) AS DATE[]) AS e",
+        "SELECT list_transform([DATE '2024-01-05', DATE '2023-12-31'], x -> len(range(x, DATE '2024-03-05', INTERVAL 1 DAY))) AS l",
         // As lists.
         "SELECT range(3) AS a, generate_series(1, 3) AS b, range(5, 1) AS c, range(5, 1, -2) AS d, range(NULL) AS e, range(1, NULL) AS f",
         "SELECT id, range(id) AS a, generate_series(id, 6, 2) AS b, range(10, id, -3) AS c, len(range(id * 100)) AS e FROM arrays ORDER BY id",
@@ -650,6 +673,7 @@ public static class SqlCases
         "SELECT ts, date_diff('hour', ts, TIMESTAMP '2024-03-01 00:30:00') AS a, date_diff('minute', ts, TIMESTAMP '2024-03-01 00:30:00') AS b, date_diff('second', ts, TIMESTAMP '2024-03-01 00:30:00') AS c, date_diff('day', ts, TIMESTAMP '2024-03-01 00:30:00') AS e, date_diff('month', ts, TIMESTAMP '2024-03-01 00:30:00') AS f FROM days ORDER BY ts",
         "SELECT d, last_day(d) AS a, last_day(ts) AS b FROM days ORDER BY d",
         "SELECT d, CAST(d + INTERVAL 1 MONTH AS DATE) AS a, CAST(d - INTERVAL 1 MONTH AS DATE) AS b, CAST(d + INTERVAL 1 YEAR AS DATE) AS c, CAST(d + INTERVAL 13 MONTH AS DATE) AS e, d + 30 AS f FROM days ORDER BY d",
+        "SELECT d, CAST(d + INTERVAL 1 DAY AS DATE) AS a, CAST(d - INTERVAL 40 DAY AS DATE) AS b, CAST(last_day(d) + INTERVAL 1 DAY AS DATE) AS c, CAST(CASE WHEN month(d) > 2 THEN d + INTERVAL 7 DAY END AS DATE) AS e, max(d + INTERVAL 1 DAY) OVER ()::DATE AS f, ts + INTERVAL 2 DAY AS g FROM days WHERE d - INTERVAL 1 DAY < DATE '2100-01-01' ORDER BY d + INTERVAL 1 DAY",
         "SELECT ts, CAST(ts AS DATE) AS a, CAST(d AS TIMESTAMP) AS b FROM days ORDER BY ts",
         "SELECT d, EXTRACT(MONTH FROM d) AS a, EXTRACT(DAY FROM ts) AS b, EXTRACT(DOW FROM d) AS c, EXTRACT(DOY FROM ts) AS e, EXTRACT(HOUR FROM ts) AS f, EXTRACT(QUARTER FROM d) AS g FROM days ORDER BY d",
         // Text with characters of several bytes, of several code points (an accent of its own, an emoji of three people) and of more than a view holds.

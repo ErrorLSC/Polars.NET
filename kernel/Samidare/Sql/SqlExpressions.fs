@@ -52,9 +52,39 @@ type internal SqlBinder =
       /// Why the engine does not run a window, as what follows the function's name, and what to write instead.
       WindowRefusal: ScalarExpr -> (string * string option) option }
 
-/// The numbers of range or generate_series as expressions over BIGINT: `First`, a `Step` apart, before `Stop` or up to it.
+/// What the items of range or generate_series are, made of its numbers.
+[<RequireQualifiedAccess>]
+type internal SqlSeriesItem =
+    /// The number itself, of this type.
+    | Number of LogicalType
+    /// The date so many days from 1970-01-01.
+    | Day
+    /// The date so many months from this one, its day of the month kept, or the month's last (January 31, February 29, March 31: none is worked out of the one before it).
+    | MonthsFrom of ScalarExpr
+
+/// The numbers of range or generate_series as expressions over BIGINT: `First`, a `Step` apart, before `Stop` or up to it; and what each is a number of.
 type internal SqlSeriesNumbers =
-    { IncludesStop: bool; First: ScalarExpr; Stop: ScalarExpr; Step: ScalarExpr }
+    { IncludesStop: bool; First: ScalarExpr; Stop: ScalarExpr; Step: ScalarExpr; Item: SqlSeriesItem }
+
+    member this.ItemType =
+        match this.Item with
+        | SqlSeriesItem.Number t -> t
+        | SqlSeriesItem.Day
+        | SqlSeriesItem.MonthsFrom _ -> LogicalTypes.Date
+
+    /// The type that holds the numbers: of dates they lie between two dates, or are the months between two.
+    member this.NumberType =
+        match this.Item with
+        | SqlSeriesItem.Number t -> t
+        | SqlSeriesItem.Day
+        | SqlSeriesItem.MonthsFrom _ -> LogicalTypes.Int32
+
+    /// The item of a number of NumberType.
+    member this.Of(number: ScalarExpr) =
+        match this.Item with
+        | SqlSeriesItem.Number _ -> number
+        | SqlSeriesItem.Day -> SqlFunctions.dateOfDays number
+        | SqlSeriesItem.MonthsFrom start -> ScalarExpr.Function(ScalarFunction.DtOffsetMonths, [ start; number ], LogicalTypes.Date)
 
     /// How many there are.
     member this.Count =
@@ -65,6 +95,13 @@ type internal SqlSeriesNumbers =
         let isLiteral n (e: ScalarExpr) = (e = ScalarExpr.Literal(LiteralValue.Int64 n))
         let distance = if isLiteral 1L this.Step then index else ScalarExpr.Binary(BinaryOp.Multiply, index, this.Step)
         if isLiteral 0L this.First then distance else ScalarExpr.Binary(BinaryOp.Add, this.First, distance)
+
+    /// The item at an index, from 0. A number its type does not hold fails.
+    member this.ItemAt(index: ScalarExpr) =
+        match this.Item with
+        | SqlSeriesItem.Number t when t.Display = LogicalTypes.Int64.Display -> this.At index
+        | SqlSeriesItem.Number t -> ScalarExprOps.checkedNarrow t ScalarExprOps.unguarded (this.At index)
+        | _ -> this.Of(ScalarExpr.Cast(this.At index, this.NumberType, false))
 
 /// Binds expressions (sql-frontend design, S2): names to columns, SQL's types and functions to the IR's.
 module internal SqlExpressions =
@@ -647,6 +684,22 @@ module internal SqlExpressions =
     /// The type an interval of months stands as until it is added to a date (it is never a value of its own).
     let private monthsType = LogicalTypes.Duration
 
+    /// The date (or NULL) that a date and intervals written out come to; None for another value, and for one outside the calendar.
+    let rec private constantDate (e: ScalarExpr) : LiteralValue option =
+        let moved (from: ScalarExpr) (by: DateTime -> DateTime) =
+            match constantDate from with
+            | Some(LiteralValue.Date d) ->
+                try Some(LiteralValue.Date(DateOnly.FromDateTime(by (d.ToDateTime TimeOnly.MinValue))))
+                with :? ArgumentOutOfRangeException -> None
+            | other -> other
+        match e with
+        | ScalarExpr.Literal(LiteralValue.Date _ as known) -> Some known
+        | ScalarExpr.Literal(LiteralValue.Null _)
+        | ScalarExpr.Cast(ScalarExpr.Literal(LiteralValue.Null _), _, _) -> Some(LiteralValue.Null LogicalTypes.Date)
+        | ScalarExpr.Function(ScalarFunction.DtOffsetBy, [ from; ScalarExpr.Literal(LiteralValue.TimeSpan by) ], _) -> moved from _.Add(by)
+        | ScalarExpr.Function(ScalarFunction.DtOffsetMonths, [ from; ScalarExpr.Literal(LiteralValue.Int32 by) ], _) -> moved from _.AddMonths(by)
+        | _ -> None
+
     let rec bind (binder: SqlBinder) (e: SqlExpr) : SqlValue =
         let reached = match e.Kind with SqlExprKind.Column name -> Some(name, SqlNames.resolve binder.Scope name) | _ -> None
         match reached with
@@ -744,6 +797,9 @@ module internal SqlExpressions =
             | SqlLiteral.Suffixed _ -> fail binder span "Typed number suffixes are Spark's, not SQL's" None
             | SqlLiteral.Interval(text, unit) ->
                 match Int32.TryParse(text.Trim(), NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture), unit with
+                // (No date is as far from another as this: the calendar has under four million days.)
+                | (true, n), ("DAY" | "DAYS" | "MONTH" | "MONTHS" | "YEAR" | "YEARS") when n < -10_000_000 || n > 10_000_000 ->
+                    fail binder span $"An interval of {n} {unit.ToLowerInvariant()} is longer than the calendar" None
                 | (true, n), ("DAY" | "DAYS") -> value (lit (LiteralValue.TimeSpan(TimeSpan.FromDays(float n)))) LogicalTypes.Duration
                 // Months and years: a whole number of calendar months, added to a date only (see `arithmetic`).
                 | (true, n), ("MONTH" | "MONTHS") -> value (ScalarExpr.Function(ScalarFunction.DtOffsetMonths, [ lit (LiteralValue.Int32 n) ], monthsType)) monthsType
@@ -960,15 +1016,21 @@ module internal SqlExpressions =
             listValue (values |> List.map (fun v -> v.Expr)) itemType
         | SqlExprKind.Series series ->
             // The numbers as a list: worked out of their indices.
-            let numbers = seriesNumbers binder series
-            let numberType = seriesType binder series
-            if ScalarExprOps.containsWindow numbers.First || ScalarExprOps.containsWindow numbers.Step then
+            let numbers = seriesNumbers binder series (fun _ date -> date)
+            let start = match numbers.Item with SqlSeriesItem.MonthsFrom start -> Some start | _ -> None
+            if numbers.First :: numbers.Step :: Option.toList start |> List.exists ScalarExprOps.containsWindow then
                 fail binder span $"A window function in {series.Name}() is not supported" (Some "Work it out in a query in FROM, and read its column.")
             let indices = ScalarExpr.Function(ScalarFunction.ListIndices, [ numbers.Count ], LogicalType.ListOf LogicalTypes.Int64)
-            let number = { numbers with First = ScalarExprOps.elementsFromWithin numbers.First; Step = ScalarExprOps.elementsFromWithin numbers.Step }.At(ScalarExpr.Column "")
-            let list = if number = ScalarExpr.Column "" then indices else ScalarExpr.Function(ScalarFunction.ListEval, [ indices; number ], LogicalType.ListOf LogicalTypes.Int64)
-            if LogicalPlanOps.subqueryReadsElement list then fail binder span "A subquery that reads the item is not supported: it is another one for each item of a list" (Some "Unnest the list, and join.")
-            castTo binder span span (value list (LogicalType.ListOf LogicalTypes.Int64)) (LogicalType.ListOf numberType) false
+            let within = ScalarExprOps.elementsFromWithin
+            let number = { numbers with First = within numbers.First; Step = within numbers.Step; Item = (match start with Some start -> SqlSeriesItem.MonthsFrom(within start) | None -> numbers.Item) }
+            let index = ScalarExpr.Column ""
+            let listOf (item: ScalarExpr) (t: LogicalType) =
+                let list = if item = index then indices else ScalarExpr.Function(ScalarFunction.ListEval, [ indices; item ], LogicalType.ListOf t)
+                if LogicalPlanOps.subqueryReadsElement list then fail binder span "A subquery that reads the item is not supported: it is another one for each item of a list" (Some "Unnest the list, and join.")
+                value list (LogicalType.ListOf t)
+            match numbers.Item with
+            | SqlSeriesItem.Number t -> castTo binder span span (listOf (number.At index) LogicalTypes.Int64) (LogicalType.ListOf t) false
+            | _ -> listOf (number.ItemAt index) LogicalTypes.Date
         | SqlExprKind.Lambda _ ->
             fail binder span "A function of each item (x -> ...) is no value of its own" (Some "It is the second argument of list_transform(list, x -> ...) and list_filter(list, x -> ...).")
         | SqlExprKind.MapLiteral [] ->
@@ -2019,28 +2081,91 @@ module internal SqlExpressions =
                 value (ScalarExpr.Function(ScalarFunction.ListEval, [ items; made.Expr ], t)) t
         | _ -> fail binder list.Span $"{name}() takes a list, not {SqlTypes.display l.Type}" None
 
-    /// What range or generate_series is given, as BIGINTs: refused where one is no whole number, or the step is 0 as it is written.
-    and internal seriesNumbers (binder: SqlBinder) (series: SqlSeries) : SqlSeriesNumbers =
-        let number (argument: SqlExpr) =
-            let v = bind binder argument
-            match v.Expr with
-            | _ when SqlTypes.isNull v.Type -> lit (LiteralValue.Null LogicalTypes.Int64)
-            | _ when not (SqlTypes.isInteger v.Type) ->
-                fail binder argument.Span $"{series.Name} takes whole numbers, not a value of type {SqlTypes.display v.Type}" (if SqlTypes.isNumeric v.Type then Some "Cast it: CAST(x AS BIGINT)." else None)
-            | ScalarExpr.Literal(LiteralValue.Int32 n) -> lit (LiteralValue.Int64(int64 n))
-            | _ -> (castTo binder argument.Span argument.Span v LogicalTypes.Int64 false).Expr
-        let first, stop, step =
-            match series.Arguments |> List.map number with
-            | [ stop ] -> lit (LiteralValue.Int64 0L), stop, lit (LiteralValue.Int64 1L)
-            | [ first; stop ] -> first, stop, lit (LiteralValue.Int64 1L)
+    /// What range or generate_series is given, as BIGINTs: refused where one is no whole number, or the step is 0 as it is written. Of dates, where one is a date
+    /// or the step an interval. (`hold`: a value that is read more than once, by a name for it, as the column it is worked out in once.)
+    and internal seriesNumbers (binder: SqlBinder) (series: SqlSeries) (hold: string -> ScalarExpr -> ScalarExpr) : SqlSeriesNumbers =
+        let given = series.Arguments |> List.map (fun argument -> argument, bind binder argument)
+        let isOfDates (v: SqlValue) = v.Type.Display = LogicalTypes.Duration.Display || (match SqlTypes.classify v.Type with SqlTypeClass.Date | SqlTypeClass.Timestamp -> true | _ -> false)
+        if given |> List.exists (snd >> isOfDates) then seriesDates binder series given hold
+        else
+            let numberType = seriesType binder series
+            let number (argument: SqlExpr, v: SqlValue) =
+                match v.Expr with
+                | _ when SqlTypes.isNull v.Type -> lit (LiteralValue.Null LogicalTypes.Int64)
+                | _ when not (SqlTypes.isInteger v.Type) ->
+                    fail binder argument.Span $"{series.Name} takes whole numbers, or dates, not a value of type {SqlTypes.display v.Type}" (if SqlTypes.isNumeric v.Type then Some "Cast it: CAST(x AS BIGINT)." else None)
+                | ScalarExpr.Literal(LiteralValue.Int32 n) -> lit (LiteralValue.Int64(int64 n))
+                | _ -> (castTo binder argument.Span argument.Span v LogicalTypes.Int64 false).Expr
+            let first, stop, step =
+                match given |> List.map number with
+                | [ stop ] -> lit (LiteralValue.Int64 0L), stop, lit (LiteralValue.Int64 1L)
+                | [ first; stop ] -> first, stop, lit (LiteralValue.Int64 1L)
+                | [ first; stop; step ] -> first, stop, step
+                | _ -> failwith "[Samidare Bug] A series of no numbers."
+            if step = lit (LiteralValue.Int64 0L) then
+                fail binder (List.last series.Arguments).Span $"The step of {series.Name} is 0" (Some "Its numbers never come to the stop: a step is above 0, or below it to count down.")
+            { IncludesStop = series.IncludesStop; First = first; Stop = stop; Step = step; Item = SqlSeriesItem.Number numberType }
+
+    /// The dates of range(start, stop, INTERVAL ...) by their numbers: by days those from 1970-01-01, by months those from the start.
+    and private seriesDates (binder: SqlBinder) (series: SqlSeries) (given: (SqlExpr * SqlValue) list) (hold: string -> ScalarExpr -> ScalarExpr) : SqlSeriesNumbers =
+        let name = series.Name
+        let written = $"{name}(DATE '2024-01-01', DATE '2024-12-31', INTERVAL 1 DAY)"
+        match series.Type with
+        | Some t -> fail binder t.Span $"The type := ... of {name} is that of whole numbers; of dates it gives dates" (Some "Leave it out, and cast the dates.")
+        | None -> ()
+        let first, stop, (stepExpr, step) =
+            match given with
             | [ first; stop; step ] -> first, stop, step
-            | _ -> failwith "[Samidare Bug] A series of no numbers."
-        if step = lit (LiteralValue.Int64 0L) then
-            fail binder (List.last series.Arguments).Span $"The step of {series.Name} is 0" (Some "Its numbers never come to the stop: a step is above 0, or below it to count down.")
-        { IncludesStop = series.IncludesStop; First = first; Stop = stop; Step = step }
+            | _ -> fail binder (fst (List.last given)).Span $"{name} takes of dates a start, a stop and a step" (Some $"As in {written}.")
+        let int64 (n: int64) = lit (LiteralValue.Int64 n)
+        let noInt64 = lit (LiteralValue.Null LogicalTypes.Int64)
+        // (A date that is known is a literal: the backend makes the rows of a series of those.)
+        let date (what: string) (argument: SqlExpr, v: SqlValue) =
+            match SqlTypes.classify v.Type with
+            | SqlTypeClass.Null -> lit (LiteralValue.Null LogicalTypes.Date)
+            | SqlTypeClass.Date -> (match constantDate v.Expr with Some known -> lit known | None -> hold what v.Expr)
+            | SqlTypeClass.Timestamp -> fail binder argument.Span $"{name} gives dates or whole numbers, no timestamps" (Some "Cast it: CAST(x AS DATE).")
+            | _ -> fail binder argument.Span $"The {what} of {name} is a value of type {SqlTypes.display v.Type}, and beside it is a date or an interval" (Some $"As in {written}.")
+        let first, stop = date "start" first, date "stop" stop
+        let step, byMonths =
+            match step.Expr with
+            | _ when SqlTypes.isNull step.Type -> None, false
+            | ScalarExpr.Literal(LiteralValue.TimeSpan by) -> Some(int64 (by.Ticks / TimeSpan.TicksPerDay)), false
+            | ScalarExpr.Function(ScalarFunction.DtOffsetMonths, [ ScalarExpr.Literal(LiteralValue.Int32 n) ], _) -> Some(int64 (Operators.int64 n)), true
+            | _ -> fail binder stepExpr.Span $"The step of {name} is an interval of days, months or years, written out" (Some "As in INTERVAL 1 MONTH, or INTERVAL '-7' DAY to count down.")
+        if step = Some(int64 0L) then
+            fail binder stepExpr.Span $"The step of {name} is 0" (Some "Its dates never come to the stop: a step is above 0, or below it to count down.")
+        let wide (e: ScalarExpr) = ScalarExpr.Cast(e, LogicalTypes.Int64, false)
+        let numbers = { IncludesStop = series.IncludesStop; First = noInt64; Stop = noInt64; Step = defaultArg step (int64 1L); Item = SqlSeriesItem.Day }
+        let isDown = match step with Some(ScalarExpr.Literal(LiteralValue.Int64 n)) -> n < 0L | _ -> false
+        match first, stop with
+        | ScalarExpr.Literal(LiteralValue.Null _), _
+        | _, ScalarExpr.Literal(LiteralValue.Null _) -> numbers
+        | _ when step.IsNone -> numbers
+        | _ when not byMonths ->
+            let days (d: ScalarExpr) = match d with ScalarExpr.Literal(LiteralValue.Date d) -> int64 (Operators.int64 (d.DayNumber - Kaminari.Sazanami.Text.IsoTemporal.UnixEpochDayNumber)) | _ -> wide (SqlFunctions.daysOf d)
+            { numbers with First = days first; Stop = days stop }
+        | _ ->
+            // The last number is that of the months between the two months, or one before it where the date so many months from the start is past the stop.
+            let last =
+                match first, stop with
+                | ScalarExpr.Literal(LiteralValue.Date a), ScalarExpr.Literal(LiteralValue.Date b) ->
+                    let months = 12 * (b.Year - a.Year) + b.Month - a.Month
+                    let reached = a.AddMonths months
+                    let isPast = (if isDown then reached < b else reached > b) || (not series.IncludesStop && reached = b)
+                    int64 (Operators.int64 (if not isPast then months elif isDown then months + 1 else months - 1))
+                | _ ->
+                    let monthsOf (d: ScalarExpr) =
+                        let part (f: ScalarFunction) = wide (SqlFunctions.datePart f d)
+                        ScalarExpr.Binary(BinaryOp.Add, ScalarExpr.Binary(BinaryOp.Multiply, part ScalarFunction.DtYear, int64 12L), part ScalarFunction.DtMonth)
+                    let months = hold "months" (ScalarExpr.Binary(BinaryOp.Subtract, monthsOf stop, monthsOf first))
+                    let reached = ScalarExpr.Function(ScalarFunction.DtOffsetMonths, [ first; ScalarExpr.Cast(months, LogicalTypes.Int32, false) ], LogicalTypes.Date)
+                    let past = match isDown, series.IncludesStop with | false, true -> BinaryOp.Gt | false, false -> BinaryOp.GtEq | true, true -> BinaryOp.Lt | true, false -> BinaryOp.LtEq
+                    ScalarExpr.Conditional(ScalarExpr.Binary(past, reached, stop), ScalarExpr.Binary((if isDown then BinaryOp.Add else BinaryOp.Subtract), months, int64 1L), months)
+            { numbers with IncludesStop = true; First = int64 0L; Stop = last; Item = SqlSeriesItem.MonthsFrom first }
 
     /// The type of the numbers of range or generate_series: an integer type.
-    and internal seriesType (binder: SqlBinder) (series: SqlSeries) : LogicalType =
+    and private seriesType (binder: SqlBinder) (series: SqlSeries) : LogicalType =
         match series.Type with
         | None -> LogicalTypes.Int64
         | Some written ->

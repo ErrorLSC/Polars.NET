@@ -213,6 +213,34 @@ public sealed class SqlFunctionTests : IClassFixture<SqlFunctionTests.SqlData>
         Assert.Equal([[-long.MaxValue], [0L], [long.MaxValue]], Rows("SELECT i FROM (SELECT 9223372036854775807 AS m) t, generate_series(-m, m, m) g(i) ORDER BY i"));
     }
 
+    /// <summary>
+    /// A series of dates gives DATEs, by months each worked out from the start: the day of the month it has, or the month's last. (DuckDB goes on from the one
+    /// before, and stays on the 29th.) Over constants, over the values of rows, and as a list.
+    /// </summary>
+    [Theory]
+    [InlineData("range", "2024-01-31", "2024-05-31", "1 MONTH", "2024-01-31 2024-02-29 2024-03-31 2024-04-30")]
+    [InlineData("generate_series", "2024-01-31", "2024-05-31", "1 MONTH", "2024-01-31 2024-02-29 2024-03-31 2024-04-30 2024-05-31")]
+    [InlineData("generate_series", "2024-01-31", "2024-04-30", "1 MONTH", "2024-01-31 2024-02-29 2024-03-31 2024-04-30")]
+    [InlineData("range", "2024-01-31", "2024-04-30", "1 MONTH", "2024-01-31 2024-02-29 2024-03-31")]
+    [InlineData("generate_series", "2024-01-31", "2024-04-29", "1 MONTH", "2024-01-31 2024-02-29 2024-03-31")]
+    [InlineData("generate_series", "2024-05-31", "2024-02-29", "'-1' MONTH", "2024-05-31 2024-04-30 2024-03-31 2024-02-29")]
+    [InlineData("range", "2024-05-31", "2024-02-29", "'-1' MONTH", "2024-05-31 2024-04-30 2024-03-31")]
+    [InlineData("range", "2024-05-31", "2024-02-28", "'-1' MONTH", "2024-05-31 2024-04-30 2024-03-31 2024-02-29")]
+    [InlineData("generate_series", "2024-02-29", "2032-02-29", "1 YEAR", "2024-02-29 2025-02-28 2026-02-28 2027-02-28 2028-02-29 2029-02-28 2030-02-28 2031-02-28 2032-02-29")]
+    [InlineData("generate_series", "9999-11-30", "9999-12-31", "1 MONTH", "9999-11-30 9999-12-30")]
+    [InlineData("generate_series", "9999-12-30", "9999-12-31", "1 DAY", "9999-12-30 9999-12-31")]
+    [InlineData("generate_series", "0001-01-02", "0001-01-01", "'-1' DAY", "0001-01-02 0001-01-01")]
+    [InlineData("generate_series", "2024-01-31", "2024-02-29", "10000000 MONTH", "2024-01-31")]
+    [InlineData("generate_series", "2024-01-31", "2024-01-30", "1 MONTH", "")]
+    public void ASeriesOfDates_IsWorkedOutFromItsStart(string name, string first, string stop, string step, string dates)
+    {
+        object[] expected = [.. dates.Split(' ', StringSplitOptions.RemoveEmptyEntries).Select(static d => (object)DateOnly.ParseExact(d, "yyyy-MM-dd"))];
+        Assert.Equal(expected, Rows($"SELECT d FROM {name}(DATE '{first}', DATE '{stop}', INTERVAL {step}) d ORDER BY d {(step.StartsWith('\'') ? "DESC" : "")}").Select(static r => r[0]));
+        string row = $"FROM (VALUES (DATE '{first}', DATE '{stop}'), (NULL, NULL)) v(a, b)";
+        Assert.Equal(expected, Rows($"SELECT d {row}, {name}(a, b, INTERVAL {step}) WITH ORDINALITY g(d, n) ORDER BY n").Select(static r => r[0]));
+        Assert.Equal([expected], Rows($"SELECT {name}(a, b, INTERVAL {step}) {row} WHERE a IS NOT NULL").Select(static r => r[0]));
+    }
+
     /// <summary>The name of a series, or of UNNEST, is that of its one column too, unless a column has it.</summary>
     [Fact]
     public void TheNameOfAnItem_IsItsColumn()
@@ -228,8 +256,17 @@ public sealed class SqlFunctionTests : IClassFixture<SqlFunctionTests.SqlData>
     [Theory]
     [InlineData("range(1, 5, 0)", "The step of range is 0")]
     [InlineData("generate_series(1, 5, 1 - 1)", "The step of generate_series is 0")]
-    [InlineData("range(1.5)", "range takes whole numbers, not a value of type DECIMAL")]
-    [InlineData("range('5')", "range takes whole numbers")]
+    [InlineData("range(DATE '2024-01-01', DATE '2024-02-01', INTERVAL 0 MONTH)", "The step of range is 0")]
+    [InlineData("range(DATE '2024-01-01', DATE '2024-02-01')", "range takes of dates a start, a stop and a step")]
+    [InlineData("range(DATE '2024-01-01', DATE '2024-02-01', 1)", "The step of range is an interval of days, months or years")]
+    [InlineData("range(1, DATE '2024-02-01', INTERVAL 1 DAY)", "The start of range is a value of type INTEGER")]
+    [InlineData("range(1, 5, INTERVAL 1 DAY)", "The start of range is a value of type INTEGER")]
+    [InlineData("range(DATE '2024-01-01', '2024-02-01', INTERVAL 1 DAY)", "The stop of range is a value of type VARCHAR")]
+    [InlineData("range(TIMESTAMP '2024-01-01 00:00:00', DATE '2024-02-01', INTERVAL 1 DAY)", "range gives dates or whole numbers, no timestamps")]
+    [InlineData("range(DATE '2024-01-01', DATE '2024-02-01', INTERVAL 1 DAY, type := INTEGER)", "The type := ... of range is that of whole numbers")]
+    [InlineData("range(DATE '2024-01-01', DATE '2024-02-01', INTERVAL 1000000000 YEAR)", "longer than the calendar")]
+    [InlineData("range(1.5)", "range takes whole numbers, or dates, not a value of type DECIMAL")]
+    [InlineData("range('5')", "range takes whole numbers, or dates")]
     [InlineData("range()", "Expected an expression")]
     [InlineData("range(1, 2, 3, 4)", "range takes one to three numbers, not 4")]
     [InlineData("range(type := INTEGER)", "range takes one to three numbers, not 0")]
@@ -243,7 +280,7 @@ public sealed class SqlFunctionTests : IClassFixture<SqlFunctionTests.SqlData>
     [InlineData("range(-9223372036854775807, 9223372036854775807)", "more than a table has")]
     [InlineData("range(3) g(a, b)", "range gives one column")]
     [InlineData("range(3) WITH ORDINALITY g(a, b, c)", "range WITH ORDINALITY gives two columns")]
-    [InlineData("arrays, range(d)", "range takes whole numbers, not a value of type DECIMAL")]
+    [InlineData("arrays, range(d)", "range takes whole numbers, or dates, not a value of type DECIMAL")]
     [InlineData("arrays, range(id, 9, 0)", "The step of range is 0")]
     [InlineData("arrays, range((SELECT max(o) FROM t WHERE t.o < arrays.id)) g(j)", "A subquery in range that reads a column of the tables to its left")]
     [InlineData("arrays RIGHT JOIN range(id) g(j) ON g.j = id", "A RIGHT JOIN cannot take range")]
