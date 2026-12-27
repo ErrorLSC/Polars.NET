@@ -123,7 +123,7 @@ internal sealed class StageRun : IDisposable
     private async ValueTask<bool> StepAloneAsync(Workers workers, bool async, CancellationToken cancellationToken)
     {
         // Rows to hand on are asked for a morsel at a time: a piece of the few rows of a block would only be copied again.
-        if (await _input.NextAsync(_passes || _passesKept ? _options.MorselRows : _options.BlockRows, Spread, workers, idle: true, async, cancellationToken).ConfigureAwait(false) is not { } block) return false;
+        if (await _input.NextAsync(_passes || _passesKept ? _options.MorselRows : _options.BlockRows, Spread, workers, idle: true, async, 0, cancellationToken).ConfigureAwait(false) is not { } block) return false;
         try
         {
             if (_passes && block.Rows.Passed is not null || Kept(workers, block)) Pass(block);
@@ -183,7 +183,7 @@ internal sealed class StageRun : IDisposable
             long asked = Stopwatch.GetTimestamp();
             try
             {
-                next = await _input.NextAsync(_options.MorselRows, 1, null, idle: _ahead.Count == 0 && _group.Count == 0, async, cancellationToken).ConfigureAwait(false);
+                next = await _input.NextAsync(_options.MorselRows, 1, null, idle: _ahead.Count == 0 && _group.Count == 0, async, _ordered is null ? 2 * _options.Workers : 0, cancellationToken).ConfigureAwait(false);
             }
             catch (Exception e) when (!cancellationToken.IsCancellationRequested)
             {

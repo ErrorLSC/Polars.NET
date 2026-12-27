@@ -592,7 +592,14 @@ module internal SqlQueries =
             let lp, rp = side l, side r
             let plan =
                 match op, all with
-                | SqlSetOp.Union, _ -> LogicalPlan.Union(lp, rp, all)
+                | SqlSetOp.Union, true -> LogicalPlan.Union(lp, rp, true)
+                | SqlSetOp.Union, false ->
+                    // Rows made distinct once, at the end: `a UNION b UNION c` tells the rows of a and b apart with those of c.
+                    let repeated (b: SqlBound) =
+                        match b.Plan with
+                        | LogicalPlan.Union(x, y, false) -> side { b with Plan = LogicalPlan.Union(x, y, true) }
+                        | _ -> side b
+                    LogicalPlan.Union(repeated l, repeated r, false)
                 | (SqlSetOp.Intersect | SqlSetOp.Except), false ->
                     // Distinct rows of the left with (without) an equal row on the right; NULL equals NULL here. The
                     // join only filters the left's rows, so they are made distinct before it, and the right only
@@ -602,7 +609,8 @@ module internal SqlQueries =
                     let distinct (b: SqlBound) (plan: LogicalPlan) =
                         match b.Plan with
                         | LogicalPlan.Join(_, _, _, _, (JoinKind.Semi | JoinKind.Anti), _, _, true, _)
-                        | LogicalPlan.Union(_, _, false) -> plan
+                        | LogicalPlan.Union(_, _, false)
+                        | LogicalPlan.Distinct(_, None, _, _) -> plan
                         | _ -> LogicalPlan.Distinct(plan, None, DistinctKeep.Any, false)
                     let keys = outputs |> List.map (fun o -> col o.Internal, col o.Internal)
                     let kind = if op = SqlSetOp.Intersect then JoinKind.Semi else JoinKind.Anti

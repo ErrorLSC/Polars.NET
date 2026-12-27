@@ -173,7 +173,8 @@ batches (`IBatchStream`), read by awaiting or by waiting.
   windows counts rows up to the row's own, nobody else reads them, and nothing between them and the filter looks at every row (a limit, a check that may fail). The threads share the bounds of
   the partitions (`LeadingBounds`): what one saw leaves out rows of the others. A thread that finds another one telling its rows goes on, and tells its own later.
 * **Row numbers** are places: those of a row among the rows that enter a pipeline. Behind a filter the rows are kept
-  first. A row that enters without a number of 32 bits fails the query, also in the block a limit ends in. **A distinct** keeps whole rows as they came, not its keys: the row that opens a group.
+  first. A row that enters without a number of 32 bits fails the query, also in the block a limit ends in. **A distinct** of every column is a grouping by them all without an aggregate (`PlanBinder.Distinct`), merged by partitions as one is; of some columns,
+  or of floating numbers, it keeps whole rows as they came, not its keys: the row that opens a group (`DistinctSink`).
 * **Memory:** what a stage gathers is one batch, whose columns hold at most 2 GB each; more is refused by name. A thread takes
   fewer rows at a time where a join has many matches for each, on average; the pairs of those it took are held at once.
 * **Aggregates** are taken out of the expressions around them, equal ones once; the expression itself and the having are
@@ -226,6 +227,8 @@ batches (`IBatchStream`), read by awaiting or by waiting.
 * **Threads** (`EngineOptions.Threads`, the reader of the result among them) each take a run of rows, a `Morsel`, of a
   batch they share (`SharedRows`: the last one done frees it) and work through it ahead of the reader:
   * Rows that must stay in order (the result, a sort's) come as a batch per morsel, taken in the order of the rows.
+  * What a stage before gathered is cut by how many rows there are, those the joins on the way make of them counted: into two runs a thread,
+    of 8192 rows at least (`StageInput.ShareRows`), where the stage gathers its rows apart. A hundred thousand rows are otherwise two threads' work.
   * Morsels of few rows (a source whose batches are small) are one item of work together, up to the rows of a morsel
     (`StageRun.Fork`): a thread is given some thousands of rows at least, whatever the batches, and what it copies of them is one
     piece. Only a source's morsels are (what a stage gathered or an entry makes comes cut as it is to be worked on), and only those of

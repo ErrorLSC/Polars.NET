@@ -25,8 +25,14 @@ namespace Kaminari.Sazanami.Ordering;
 /// </remarks>
 internal static unsafe class RowSort
 {
-    /// <summary>The rows a thread takes at a time, and from which more than one is worth it.</summary>
-    private const int ChunkRows = 65536;
+    /// <summary>The rows a thread takes at a time of few rows, half of those from which more than one thread is worth it.</summary>
+    private const int ChunkRows = 16384;
+
+    /// <summary>
+    /// The rows a thread takes at a time: more of many, where every thread has some anyway. What is worked out once a chunk (the numbers of the
+    /// strings that repeat in it, the counts of its parts) is then for more rows: repeated strings sorted in chunks of 16384 took a fifth longer.
+    /// </summary>
+    private static int ChunkOf(int rows) => rows < 1 << 20 ? ChunkRows : 4 * ChunkRows;
 
     /// <summary>The parts of many rows: as many as a thread can write to side by side.</summary>
     private const int PartBits = 8, Parts = 1 << PartBits;
@@ -276,8 +282,11 @@ internal static unsafe class RowSort
     /// <summary>Some rows of a key, which holds the key's memory until it is disposed.</summary>
     private static IArrowArray Slice(IArrowArray key, int start, int end) => ArrowBatches.SliceShared(key, start, end - start);
 
-    private static void Each(int rows, int threads, Action<int, int> body) =>
-        WorkGroup.For(0, (int)(((long)rows + ChunkRows - 1) / ChunkRows), threads, c => body(c * ChunkRows, (int)Math.Min(rows, (c + 1L) * ChunkRows)));
+    private static void Each(int rows, int threads, Action<int, int> body)
+    {
+        int chunk = ChunkOf(rows);
+        WorkGroup.For(0, (int)(((long)rows + chunk - 1) / chunk), threads, c => body(c * chunk, (int)Math.Min(rows, (c + 1L) * chunk)));
+    }
 
     /// <summary>Numbers that sort as the values of <paramref name="key"/> do, with the least and the greatest of them and how many of their lowest bits are the same in all (of rows without a value: any number, not counted); whether equal ones are equal values.</summary>
     private static bool Images(IArrowArray key, bool isLast, int rows, ulong* images, int threads, out ulong least, out ulong greatest, out int idle)
@@ -589,14 +598,14 @@ internal static unsafe class RowSort
         ulong[] sample = Sample(words, rows), bounds = Bounds(sample);
         int below = breaks.OrderBits;
         bool scatters = breaks.Wanted && below < bits && Scatters(sample, below);
-        int chunks = (int)(((long)rows + ChunkRows - 1) / ChunkRows);
+        int chunk = ChunkOf(rows), chunks = (int)(((long)rows + chunk - 1) / chunk);
         using NativeArray<int> counts = new(chunks * Parts);
         using NativeArray<byte> partOf = new(rows);
         int* count = (int*)Unsafe.AsPointer(ref counts.At(0));
         byte* parts = (byte*)Unsafe.AsPointer(ref partOf.At(0));
         Each(rows, threads, (start, end) =>
         {
-            int* own = count + start / ChunkRows * Parts;
+            int* own = count + start / chunk * Parts;
             new Span<int>(own, Parts).Clear();
             if (scatters)
             {
@@ -633,7 +642,7 @@ internal static unsafe class RowSort
         }
         Each(rows, threads, (start, end) =>
         {
-            int* next = count + start / ChunkRows * Parts;
+            int* next = count + start / chunk * Parts;
             for (int i = start; i < end; i++) from[next[parts[i]]++] = T.Of(words[i], i, rowBits);
         });
         WorkGroup.For(0, Parts, threads, p =>

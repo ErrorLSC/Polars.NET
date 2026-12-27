@@ -12,7 +12,7 @@ namespace Kaminari.Sazanami.Windowing;
 internal sealed unsafe class RowPartitions : IDisposable
 {
     /// <summary>The rows a thread takes at a time.</summary>
-    public const int ChunkRows = 65536;
+    public const int ChunkRows = 16384;
 
     private readonly NativeArray<int> _order = new(), _starts = new(), _peers = new();
     private readonly bool _ordered; // else the peers are the partitions

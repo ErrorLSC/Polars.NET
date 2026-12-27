@@ -26,7 +26,7 @@ internal sealed unsafe class JoinPlaces : IDisposable
     private const int SmallRange = 4096;
 
     /// <summary>The rows a thread takes at a time (whole mask words), and the rows of a partition, about.</summary>
-    private const int ChunkRows = 65536;
+    private const int ChunkRows = 16384;
 
     private readonly int _size; // of a key in bytes
     private readonly ulong _least; // as the bits of the key's type

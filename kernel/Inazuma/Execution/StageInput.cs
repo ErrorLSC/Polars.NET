@@ -173,6 +173,9 @@ internal sealed class StageInput(Stage stage, SharedRows?[] gathered, EngineOpti
     private int _next;
     private long _number;
 
+    /// <summary>The rows, counted as joins make them, that are worth a thread of their own where there are few of them in all.</summary>
+    private const int ShareRows = 8192;
+
     private int _fanOut = 1; // how many rows a join makes of one that enters, about
 
     /// <summary>Where the result's columns lie in a batch of the source, where pieces of it may be handed on; null: none is.</summary>
@@ -190,8 +193,9 @@ internal sealed class StageInput(Stage stage, SharedRows?[] gathered, EngineOpti
     /// <param name="workers">Those who need no more of some pipelines' rows, which are then left out; null: all are needed.</param>
     /// <param name="idle">Whether all rows given are done with.</param>
     /// <param name="async">Whether to await the source.</param>
+    /// <param name="shares">Into how many runs the rows of a stage before are cut at least, where there are enough of them (0: as <paramref name="most"/> says).</param>
     /// <param name="cancellationToken">Ends the wait for it.</param>
-    public async ValueTask<Morsel?> NextAsync(int most, int spread, Workers? workers, bool idle, bool async, CancellationToken cancellationToken)
+    public async ValueTask<Morsel?> NextAsync(int most, int spread, Workers? workers, bool idle, bool async, int shares, CancellationToken cancellationToken)
     {
         Waits = false;
         while (true)
@@ -222,6 +226,13 @@ internal sealed class StageInput(Stage stage, SharedRows?[] gathered, EngineOpti
             Enter(next);
         }
         most = Math.Max(1, most / Math.Max(1, _fanOut / spread));
+        // Of what a stage before gathered it is known how many rows there are: few enough at a time that every thread has some, where they, or those joins
+        // make of them, are worth it.
+        if (shares > 1 && stage.Pipelines[_at].Reads >= 0)
+        {
+            long parts = Math.Clamp((long)_rows.Count * _fanOut / ShareRows, 1, shares);
+            most = (int)Math.Min(most, Math.Max(1, (_rows.Count + parts - 1) / parts));
+        }
         Most = most;
         int length = Math.Min(most, Math.Min(_rows.Count, _rows.Blocks.EndOfPiece(_next)) - _next);
         long items = Items(_rows.Blocks, _lists, _next, length);

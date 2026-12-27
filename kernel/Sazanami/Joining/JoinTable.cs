@@ -31,7 +31,7 @@ internal sealed unsafe class JoinTable : IDisposable
     private const int PartitionRows = 16384;
 
     /// <summary>The rows a thread hashes at a time (whole mask words).</summary>
-    private const int ChunkRows = 65536;
+    private const int ChunkRows = 16384;
 
     private const int HashedRows = 2048;
 

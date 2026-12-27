@@ -658,7 +658,13 @@ internal sealed partial class PlanBinder
         // The first of equal rows is the input's first also where the order they come out in is free; it is any of them when
         // they are equal to the bit (floating values may not be: 0.0 and -0.0).
         bool differ = subset is not null || keys.Any(static k => k.Type is HalfFloatType or FloatType or DoubleType);
-        return Behind(rows, new DistinctSink(Columns(rows), [.. keys.DistinctBy(static k => k.Register)], inOrder || keep.IsFirst && differ));
+        GroupKey[] groups = [.. keys.DistinctBy(static k => k.Register)];
+        if (differ || groups.Length == 0) return Behind(rows, new DistinctSink(Columns(rows), groups, inOrder || keep.IsFirst && differ));
+        // Rows equal in every column are the groups by all of them, without an aggregate: those the threads find go together by partitions, not one table after another.
+        ExpressionBinder before = rows.Expressions;
+        Draft after = Follow(rows.Draft, new AggregateSink(groups, [], inOrder));
+        Dictionary<int, int> now = groups.ToDictionary(static k => k.Register, k => after.Read(after.Expressions.Column(before, k.Register)));
+        return new(after, new([.. rows.Scope.Columns.Select(c => (c.Name, c.Register == ExpressionBinder.None ? c.Register : now[c.Register], c.WhyNot))]));
     }
 
     // (`firstOf`: only the first row of those equal in these columns will be looked at.)
