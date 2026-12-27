@@ -149,21 +149,27 @@ internal static unsafe partial class TextBlocks
                 target[row] = default;
                 continue;
             }
-            ReadOnlySpan<byte> text = flat.Bytes(row);
-            var (from, length) = part.Of(text, row);
-            int* view = (int*)(target + row), whole = (int*)((UInt128*)flat.Values + row);
-            view[0] = length;
-            if (length > BytesTests.MaxInline)
-            {
-                view[1] = Unsafe.ReadUnaligned<int>(in text[from]);
-                view[2] = whole[2];
-                view[3] = whole[3] + from;
-                continue;
-            }
-            (view[1], view[2], view[3]) = (0, 0, 0);
-            text.Slice(from, length).CopyTo(new(view + 1, BytesTests.MaxInline));
+            var (from, length) = part.Of(flat.Bytes(row), row);
+            SetPart(target + row, flat, row, from, length);
         }
         return result;
+    }
+
+    // The view of some bytes of a string among flat ones, over the same buffers.
+    private static void SetPart(UInt128* target, in ColumnBlock flat, int row, int from, int length)
+    {
+        ReadOnlySpan<byte> text = flat.Bytes(row);
+        int* view = (int*)target, whole = (int*)((UInt128*)flat.Values + row);
+        view[0] = length;
+        if (length > BytesTests.MaxInline)
+        {
+            view[1] = Unsafe.ReadUnaligned<int>(in text[from]);
+            view[2] = whole[2];
+            view[3] = whole[3] + from;
+            return;
+        }
+        (view[1], view[2], view[3]) = (0, 0, 0);
+        text.Slice(from, length).CopyTo(new(view + 1, BytesTests.MaxInline));
     }
 
     /// <summary>The characters (code points) of each string, or its bytes, as UInt32.</summary>

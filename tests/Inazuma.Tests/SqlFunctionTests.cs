@@ -61,6 +61,7 @@ public sealed class SqlFunctionTests : IClassFixture<SqlFunctionTests.SqlData>
     [MemberData(nameof(SqlCases.Bits), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.PairsAndEnds), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.Forms), MemberType = typeof(SqlCases))]
+    [MemberData(nameof(SqlCases.Patterns), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.TimesAndIntervals), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.TextsByRow), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.Maps), MemberType = typeof(SqlCases))]
@@ -131,6 +132,20 @@ public sealed class SqlFunctionTests : IClassFixture<SqlFunctionTests.SqlData>
     public void ARowOfValues_IsComparedItemByItem(string sql, string writtenOut)
     {
         string? difference = SqlOracle.Difference(SqlOracle.DuckDbRows(_tables.Directory, writtenOut), Rows(sql));
+        Assert.True(difference is null, difference);
+    }
+
+    /// <summary>What DuckDB has no function for is what it makes of others: substring_index the first or the last parts of a split joined again, PostgreSQL's operators the functions they are.</summary>
+    [Theory]
+    [InlineData("SELECT s, d, n, substring_index(s, d, n) AS a FROM (VALUES ('a.b.c', '.'), ('aaaa', 'aa'), ('aaa', 'aa'), ('', '.'), ('none', '.'), ('.a..b.', '.'), ('日本語。テキスト。a text of more than twelve bytes', '。'), (NULL, '.'), ('a', NULL)) v(s, d) CROSS JOIN (VALUES (1), (2), (3), (0), (-1), (-2), (-3), (NULL)) c(n) ORDER BY 1, 2, 3",
+        "SELECT s, d, n, CASE WHEN s IS NOT NULL AND d IS NOT NULL THEN CASE WHEN n > 0 THEN list_reduce(string_split(s, d)[1:n], (x, y) -> x || d || y) WHEN n < 0 THEN list_reduce(string_split(s, d)[greatest(1, len(string_split(s, d)) + n + 1):], (x, y) -> x || d || y) WHEN n = 0 THEN '' END END AS a FROM (VALUES ('a.b.c', '.'), ('aaaa', 'aa'), ('aaa', 'aa'), ('', '.'), ('none', '.'), ('.a..b.', '.'), ('日本語。テキスト。a text of more than twelve bytes', '。'), (NULL, '.'), ('a', NULL)) v(s, d) CROSS JOIN (VALUES (1), (2), (3), (0), (-1), (-2), (-3), (NULL)) c(n) ORDER BY 1, 2, 3")]
+    [InlineData("SELECT substring_index('abc', '', 1) AS a, substring_index('abc', '', -1) AS b", "SELECT '', ''")]
+    [InlineData("SELECT s, s ~ 'an' AS a, s !~ 'an' AS b, s ~* 'AN' AS c, s !~* '^A' AS d, NOT s ~ 'a' AS e FROM t ORDER BY s",
+        "SELECT s, regexp_matches(s, 'an'), NOT regexp_matches(s, 'an'), regexp_matches(s, 'AN', 'i'), NOT regexp_matches(s, '^A', 'i'), NOT regexp_matches(s, 'a') FROM t ORDER BY s")]
+    [InlineData("SELECT regexp_replace('abc', 'b*', '-', 'g') AS a", "SELECT '-a--c-'")] // DuckDB leaves out an empty match right behind another; .NET, Perl and Python do not
+    public void WhatDuckDBHasNot_IsWhatItMakesOfOthers(string sql, string others)
+    {
+        string? difference = SqlOracle.Difference(SqlOracle.DuckDbRows(_tables.Directory, others), Rows(sql));
         Assert.True(difference is null, difference);
     }
 

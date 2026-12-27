@@ -33,7 +33,9 @@ This is the project's highest rule. It applies to new code, to code you touch, a
 - Search for characters or patterns with `SearchValues<T>` (SIMD-accelerated).
 - Never let Apache.Arrow report native memory to the GC as memory pressure: with our small managed heap it forces a full (gen2) collection per batch. Arrow arrays cross the C data interface through `Sazanami/Arrow/Interop/ArrowCImport` and `ArrowCExport` (Apache.Arrow's `CArrowArrayImporter`/`Exporter` and their stream versions are banned in `BannedSymbols.txt`), and every Apache.Arrow builder is built with `Build(PooledArrowAllocator.Instance)` (also `ArrowBuffer.Builder<T>`), never the default allocator: the analyzer cannot catch that one.
 - P/Invoke always uses `[LibraryImport]` on a `partial` method; never `[DllImport]`.
-- Regular expressions always use the `[GeneratedRegex]` source generator; never `new Regex(...)` at run time.
+- Regular expressions always use the `[GeneratedRegex]` source generator; never `new Regex(...)` at run time. One exception:
+  the patterns of queries, which no generator knows, are compiled by `Sazanami/Text/TextPattern` and nowhere else.
+  `RegexOptions.NonBacktracking` is for whether there is a match alone: where the matches are it gets wrong (.NET 8 to 11).
 - Hand-written SIMD uses .NET's portable, cross-platform vector APIs (`Vector128<T>`, `Vector256<T>`, `Vector<T>`, `Vector128.Shuffle`, `ExtractMostSignificantBits`, span helpers such as `IndexOfAnyInRange`), never platform-specific intrinsics (`Avx2`, `Bmi2`, `AdvSimd`, …): one code path for x64 and arm64, with a scalar fallback where no portable operation exists.
 - Work on the thread pool is help, never a dependency: a blocking wait only ever waits for work a running thread is
   doing. Work a blocking caller may wait for goes through `Sazanami/Concurrency/WorkGroup` (`Fork` / `Join`): a

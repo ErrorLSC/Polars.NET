@@ -481,6 +481,43 @@ module internal FilterLowering =
         | Some found when whole || found.Length = 1 || found |> List.forall (fun p -> not (p.Contains '\n')) -> Some(struct (found, whole, not whole))
         | _ -> None
 
+    /// A LIKE pattern as its front end writes it, `^(?s:a.*b.c)$`, where any one character stands somewhere: what lies between the `.*`, each the texts it
+    /// is made of and None for any one character. None for any other pattern, and for one of texts alone (`pieces`).
+    let likeRuns (pattern: string) : string option list list option =
+        if not (pattern.StartsWith("^(?s:", StringComparison.Ordinal) && pattern.EndsWith(")$", StringComparison.Ordinal)) then None
+        else
+            let text = pattern.Substring(5, pattern.Length - 7)
+            let runs = ResizeArray [ ResizeArray<string option>() ]
+            let piece = Text.StringBuilder()
+            let ended () =
+                if piece.Length > 0 then runs[runs.Count - 1].Add(Some(piece.ToString()))
+                piece.Clear() |> ignore
+            let rec go (at: int) =
+                if at = text.Length then
+                    ended ()
+                    true
+                else
+                    match text[at] with
+                    | '.' when at + 1 < text.Length && text[at + 1] = '*' ->
+                        ended ()
+                        runs.Add(ResizeArray())
+                        go (at + 2)
+                    | '.' ->
+                        ended ()
+                        runs[runs.Count - 1].Add None
+                        go (at + 1)
+                    | '\\' when at + 1 < text.Length && not (Char.IsAsciiLetterOrDigit text[at + 1]) ->
+                        piece.Append text[at + 1] |> ignore
+                        go (at + 2)
+                    | '\\' when at + 1 < text.Length && (match text[at + 1] with 'n' | 'r' | 't' | 'f' -> true | _ -> false) ->
+                        piece.Append(match text[at + 1] with 'n' -> '\n' | 'r' -> '\r' | 't' -> '\t' | _ -> '\012') |> ignore
+                        go (at + 2)
+                    | '\\' | '*' | '+' | '?' | '|' | '(' | ')' | '[' | '{' | '^' | '$' -> false
+                    | c ->
+                        piece.Append c |> ignore
+                        go (at + 1)
+            if go 0 && runs.Exists(fun run -> run.Exists _.IsNone) then Some [ for run in runs -> List.ofSeq run ] else None
+
     let rec private lowerNode (columns: Columns) (schema: Schema) (expr: ScalarExpr) : FilterNode option =
         let all (exprs: ScalarExpr list) =
             let nodes = exprs |> List.map (lowerNode columns schema)

@@ -470,9 +470,13 @@ type ScalarFunction =
     /// The place of the first occurrence of the second argument (a text) in the first, counted in characters (code
     /// points) from 1: 0 where it has none, 1 for the empty text; null where either is null. An Int64.
     | StrPosition
-    /// The n-th (the third argument, counted from 1) of the parts of the first argument that the second (a separator,
-    /// not empty) lies between: the empty text where it has fewer parts; null where the text is null.
+    /// The n-th (the third argument, counted from 1, below 0 from the last) of the parts of the first argument that the second (a separator)
+    /// lies between, the characters where that is empty: the empty text where it has fewer parts, and for n = 0; null where one of them is.
     | SplitPart
+    /// `[text; separator; n]`, the last two each row's own (n an integer): the text up to the end of the n-th of the parts the separator lies between, or
+    /// with n below 0 from the start of the n-th from the last on; the whole text where it has fewer, the empty one for n = 0 and for an empty
+    /// separator (MySQL's substring_index). Null where one of them is.
+    | SubstringIndex
     /// `[text; count]`: the text so many times (an Int64) one behind another, the empty one for 0 and below; null where either is.
     | StrRepeat
     /// `[text; from; to]`, `from` and `to` texts that are the same for every row: each character that is one of `from` as the one at the same place of
@@ -486,6 +490,8 @@ type ScalarFunction =
     | StrSplitN
     | StrExtract
     | StrExtractGroups
+    /// `[text; pattern]`, or with a group's number behind them (an Int32): every match as a list, or what the group captured of each, null
+    /// where it took no part.
     | StrExtractAll
     | StrCountMatches
     /// `[text]`: Regex.Escape of it.
@@ -880,6 +886,7 @@ type ScalarFunction =
         | ScalarFunction.StrFind -> "str_find"
         | ScalarFunction.StrPosition -> "str_position"
         | ScalarFunction.SplitPart -> "split_part"
+        | ScalarFunction.SubstringIndex -> "substring_index"
         | ScalarFunction.StrRepeat -> "str_repeat"
         | ScalarFunction.StrTranslate -> "str_translate"
         | ScalarFunction.CodePoint -> "code_point"
@@ -1101,6 +1108,7 @@ type ScalarFunction =
         | "str_find" -> ScalarFunction.StrFind
         | "str_position" -> ScalarFunction.StrPosition
         | "split_part" -> ScalarFunction.SplitPart
+        | "substring_index" -> ScalarFunction.SubstringIndex
         | "str_repeat" -> ScalarFunction.StrRepeat
         | "str_translate" -> ScalarFunction.StrTranslate
         | "code_point" -> ScalarFunction.CodePoint

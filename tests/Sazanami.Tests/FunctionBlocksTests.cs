@@ -238,7 +238,7 @@ public sealed unsafe class FunctionBlocksTests
         Assert.Equal(long.MinValue + 0x000F_FFFF_FFFF_FFFF, MathBlocks.OrderKey(double.NegativeInfinity));
     }
 
-    private static StringViewArray Texts(IEnumerable<string?> texts)
+    internal static StringViewArray Texts(IEnumerable<string?> texts)
     {
         StringViewArray.Builder builder = new();
         foreach (string? text in texts)
@@ -249,7 +249,7 @@ public sealed unsafe class FunctionBlocksTests
         return builder.Build();
     }
 
-    private static string?[] Read(in ColumnBlock block)
+    internal static string?[] Read(in ColumnBlock block)
     {
         string?[] texts = new string?[block.Length];
         for (int i = 0; i < texts.Length; i++)

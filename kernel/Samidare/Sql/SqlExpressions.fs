@@ -3,6 +3,7 @@ namespace Kaminari.Samidare.Sql
 open System
 open System.Globalization
 open System.Text
+open System.Text.RegularExpressions
 open Kaminari.Samidare.IR
 
 /// A bound expression: the IR expression and its SQL type.
@@ -137,7 +138,9 @@ module internal SqlExpressions =
             [ "abs"; "round"; "upper"; "lower"; "substr"; "substring"; "left"; "right"; "concat"; "coalesce"; "nullif"; "length"; "char_length"; "isnan"; "grouping"
               "map"; "element_at"; "map_contains_key"; "map_contains"; "cardinality"; "map_keys"; "map_values"; "map_entries"; "map_from_entries"; "struct_extract"
               "character_length"; "octet_length"; "trim"; "ltrim"; "rtrim"; "replace"; "strpos"; "instr"; "lpad"; "rpad"; "reverse"; "starts_with"; "ends_with"
-              "contains"; "concat_ws"; "split_part"; "ifnull"; "greatest"; "least"; "xor"; "bit_count"; "repeat"; "chr"; "ascii"; "unicode"; "ord"; "translate"; "strlen"
+              "contains"; "concat_ws"; "split_part"; "substring_index"; "string_split"; "str_split"; "split"; "string_to_array"
+              "regexp_matches"; "regexp_full_match"; "regexp_replace"; "regexp_extract"; "regexp_extract_all"; "regexp_split_to_array"; "str_split_regex"; "string_split_regex"; "regexp_escape"
+              "ifnull"; "greatest"; "least"; "xor"; "bit_count"; "repeat"; "chr"; "ascii"; "unicode"; "ord"; "translate"; "strlen"
               "floor"; "ceil"; "ceiling"; "trunc"; "sign"; "mod"; "sqrt"; "cbrt"; "exp"; "ln"; "log"; "log10"; "log2"; "power"; "pow"; "pi"; "degrees"; "radians"
               "sin"; "cos"; "tan"; "asin"; "acos"; "atan"; "atan2"; "sinh"; "cosh"; "tanh"
               "date_trunc"; "date_part"; "datepart"; "date_diff"; "datediff"; "last_day"
@@ -1398,6 +1401,103 @@ module internal SqlExpressions =
             // Spark's result type holds every result (a quotient's integral digits grow by the divisor's scale), so the
             // cast cannot fail: strict, it says so, and a non-null value stays non-null.
             value (if operandType.Display = result.Display then computed else ScalarExpr.Cast(computed, result, true)) result
+
+    /// The functions of regular expressions: `s` the text, the first argument. The pattern, its options and a replacement are literals.
+    and private byPattern (binder: SqlBinder) (span: SqlSpan) (name: string) (call: SqlFunctionCall) (args: SqlValue list) (s: ScalarExpr) : SqlValue =
+        let str (t: string) = lit (LiteralValue.String t)
+        let fn (f: ScalarFunction) (args: ScalarExpr list) (t: LogicalType) = ScalarExpr.Function(f, args, t)
+        let texts = LogicalType.ListOf LogicalTypes.String
+        let most = if name = "regexp_replace" || name.StartsWith("regexp_extract", StringComparison.Ordinal) then 4 else 3
+        let least = if name = "regexp_replace" then 3 else 2
+        if args.Length < least || args.Length > most then fail binder span $"{name}() takes {least} to {most} arguments, not {args.Length}" None
+        let literal (i: int) (what: string) =
+            match args.[i].Expr with
+            | ScalarExpr.Literal(LiteralValue.String t) -> t
+            | _ -> fail binder call.Arguments.[i].Span $"{what} of {name}() must be a text written as a literal" None
+        let returned =
+            match name with
+            | "regexp_matches"
+            | "regexp_full_match" -> LogicalTypes.Boolean
+            | "regexp_replace"
+            | "regexp_extract" -> LogicalTypes.String
+            | _ -> texts
+        let isExtract = name.StartsWith("regexp_extract", StringComparison.Ordinal)
+        if args |> List.exists (fun a -> SqlTypes.isNull a.Type) then nullOf returned
+        else
+            let options = if args.Length = most then literal (most - 1) "The options" else ""
+            let optionsSpan = if args.Length = most then call.Arguments.[most - 1].Span else span
+            let mutable read = { IgnoresCase = false; DotIsAny = false }
+            let mutable isPlain = false
+            let mutable everywhere = false
+            for c in options do
+                match c with
+                | 'i' -> read <- { read with IgnoresCase = true }
+                | 'c' -> read <- { read with IgnoresCase = false }
+                | 's' -> read <- { read with DotIsAny = true }
+                | 'm'
+                | 'n'
+                | 'p' -> read <- { read with DotIsAny = false }
+                | 'l' -> isPlain <- true
+                | 'g' when name = "regexp_replace" -> everywhere <- true
+                | 'g' -> fail binder optionsSpan $"The option g is for regexp_replace(), not {name}()" (Some(if name = "regexp_extract" then "regexp_extract_all() gives every match." else "Leave it out."))
+                | _ -> fail binder optionsSpan $"{name}() has no option {c}" (Some "i ignores case, c does not, s has . match a line feed too, l takes the pattern as plain text, and g replaces every match.")
+            /// The group asked for: 0 the whole match; or the names several are given.
+            let group, names =
+                if not isExtract || args.Length < 3 then 0, []
+                else
+                    match args.[2].Expr, call.Arguments.[2].Kind with
+                    | ScalarExpr.Literal(LiteralValue.Int32 n), _ when n >= 0 -> n, []
+                    | _, SqlExprKind.ArrayLiteral items when name = "regexp_extract" ->
+                        let named (item: SqlExpr) =
+                            match item.Kind with
+                            | SqlExprKind.Literal(SqlLiteral.String n) -> n
+                            | _ -> fail binder item.Span "The groups' names must be texts written as literals" None
+                        items.Length, List.map named items
+                    | _ -> fail binder call.Arguments.[2].Span $"The group of {name}() must be a whole number (0 or more) written as a literal" None
+            let written = literal 1 "The pattern"
+            // (Every group that captures costs: only where one is read.)
+            let captures = group > 0 || name = "regexp_replace" && (literal 2 "The replacement").Contains '\\'
+            let pattern =
+                if isPlain then { Net = SqlPatterns.plain read written; Groups = 0 }
+                else
+                    match SqlPatterns.translate read captures written with
+                    | Ok p -> p
+                    | Error what -> fail binder call.Arguments.[1].Span $"The pattern has {what}, which is not supported" (Some "Patterns are those of RE2, as in DuckDB: no lookaround and no backreferences.")
+            if group > pattern.Groups then
+                fail binder call.Arguments.[2].Span $"The pattern has {pattern.Groups} group(s), and {name}() is asked for {group}" (Some "A group is what stands between parentheses: '([a-z]+)@(.+)'.")
+            let regex = str pattern.Net
+            let isFalse = lit (LiteralValue.Bool false)
+            let orEmpty (group: int) =
+                let found = fn ScalarFunction.StrExtract [ s; regex; lit (LiteralValue.Int32 group) ] LogicalTypes.String
+                ScalarExpr.Conditional(ScalarExpr.Unary(UnaryOp.IsNull, s), lit (LiteralValue.Null LogicalTypes.String), ScalarExpr.Coalesce [ found; str "" ])
+            match name with
+            | "regexp_matches"
+            | "regexp_full_match" ->
+                let net = if name = "regexp_full_match" then (SqlPatterns.whole pattern).Net else pattern.Net
+                value (PatternShapes.test s net |> Option.defaultValue (fn ScalarFunction.StrContains [ s; str net; isFalse ] LogicalTypes.Boolean)) LogicalTypes.Boolean
+            | "regexp_replace" ->
+                let put =
+                    match SqlPatterns.replacement pattern.Groups (literal 2 "The replacement") with
+                    | Ok put -> put
+                    | Error what -> fail binder call.Arguments.[2].Span what None
+                let replaced =
+                    match PatternShapes.plain pattern.Net with
+                    | Some plain when everywhere && not (put.Contains '$') -> fn ScalarFunction.ReplaceAll [ s; str plain; str put; lit (LiteralValue.Bool true) ] LogicalTypes.String
+                    | _ when everywhere -> fn ScalarFunction.ReplaceAll [ s; regex; str put; isFalse ] LogicalTypes.String
+                    | _ -> fn ScalarFunction.Replace [ s; regex; str put; lit (LiteralValue.Int64 1L) ] LogicalTypes.String
+                value replaced LogicalTypes.String
+            | "regexp_extract" when not names.IsEmpty ->
+                let made = structValue (names |> List.mapi (fun i n -> n, value (orEmpty (i + 1)) LogicalTypes.String))
+                value (ScalarExpr.Conditional(ScalarExpr.Unary(UnaryOp.IsNull, s), lit (LiteralValue.Null made.Type), made.Expr)) made.Type
+            | "regexp_extract" -> value (orEmpty group) LogicalTypes.String
+            | "regexp_extract_all" -> value (fn ScalarFunction.StrExtractAll [ s; regex; lit (LiteralValue.Int32 group) ] texts) texts
+            | _ ->
+                // (Between matches of nothing there is no telling where a part ends; of the empty pattern alone it is each character.)
+                if written <> "" && SqlPatterns.matchesNothing pattern then
+                    fail binder call.Arguments.[1].Span $"The pattern of {name}() matches the empty text too, which separates nothing" (Some "Ask for one character at least: ',+' instead of ',*'.")
+                match (if written = "" then Some "" else PatternShapes.plain pattern.Net) with
+                | Some separator -> value (fn ScalarFunction.StrSplit [ s; str separator; lit (LiteralValue.Bool true) ] texts) texts
+                | None -> value (fn ScalarFunction.StrSplit [ s; regex; isFalse ] texts) texts
 
     /// `round(x, -places)`: to tens, hundreds and so on, halves away from 0.
     and private roundedToTens (binder: SqlBinder) (span: SqlSpan) (x: SqlValue) (places: int) : SqlValue =
@@ -2721,14 +2821,27 @@ module internal SqlExpressions =
             let separator = stringLiteral 0
             text (SqlFunctions.joinedSkippingNulls separator (List.init (args.Length - 1) (fun i -> textArg (i + 1))))
         | "split_part" ->
+            // The n-th part, below 0 from the last; one the text does not have is the empty text.
             arity [ 3 ]
-            let s = textArg 0
-            let separator = stringLiteral 1
-            let n = integerLiteral 2
-            if separator = "" then fail binder call.Arguments.[1].Span "The separator of split_part() cannot be empty" None
-            if n < 1 then fail binder call.Arguments.[2].Span $"split_part() counts the parts from 1; part {n} is not supported" None
-            // A part the text does not have is the empty text.
-            text (fn ScalarFunction.SplitPart [ s; str separator; lit (LiteralValue.Int64(int64 n)) ] LogicalTypes.String)
+            text (fn ScalarFunction.SplitPart [ textArg 0; textArg 1; whole binder call.Arguments.[2].Span "The part of split_part()" args.[2] ] LogicalTypes.String)
+        | "substring_index" ->
+            // MySQL's: the text before the n-th separator, or behind the n-th from the end.
+            arity [ 3 ]
+            text (fn ScalarFunction.SubstringIndex [ textArg 0; textArg 1; whole binder call.Arguments.[2].Span "The count of substring_index()" args.[2] ] LogicalTypes.String)
+        | "string_split"
+        | "str_split"
+        | "split"
+        | "string_to_array" ->
+            // The parts between a separator (no pattern), or each character where it is the empty text.
+            arity [ 2 ]
+            let t = LogicalType.ListOf LogicalTypes.String
+            value (fn ScalarFunction.StrSplit [ textArg 0; textArg 1; lit (LiteralValue.Bool true) ] t) t
+        | "regexp_escape" ->
+            arity [ 1 ]
+            match args.[0].Expr with
+            | ScalarExpr.Literal(LiteralValue.String s) -> text (str (Regex.Replace(s, @"[^\w\s]", @"\$0")))
+            | _ -> fail binder call.Arguments.[0].Span "regexp_escape() takes a text written as a literal" None
+        | _ when name.StartsWith("regexp_", StringComparison.Ordinal) || name.EndsWith("split_regex", StringComparison.Ordinal) -> byPattern binder span name call args (textArg 0)
         | "octet_length"
         | "strlen" ->
             arity [ 1 ]

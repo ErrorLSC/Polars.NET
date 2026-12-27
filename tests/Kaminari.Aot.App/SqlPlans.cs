@@ -18,7 +18,7 @@ internal static class SqlPlans
         "SELECT ss_nothing FROM store_sales",
         "SELECT * FROM store_sale",
         "SELECT ss_item_sk FROM store_sales UNION SELECT i_item_sk, i_brand FROM item",
-        "SELECT ss_item_sk FROM store_sales INTERSECT ALL SELECT i_item_sk FROM item",
+        "SELECT ss_item_sk FROM store_sales INTERSECT ALL SELECT i_item_sk, i_brand FROM item",
         "SELECT sum(i_brand) FROM item",
         "SELECT i_brand + 1 FROM item",
         "SELECT (SELECT i_item_sk, i_brand FROM item) FROM store",

@@ -135,7 +135,8 @@ internal sealed class RandomExpressions(Random random)
             6 => ScalarExpr.NewFunction(ScalarFunction.ReplaceAll, ListModule.OfArray([Sub(), String(Any<string>(["a", "e", "en", " ", "日本", "thirteen byte"])), String(Any<string>(["", "a", "é", "a text of more than twelve bytes"])), Lit(LiteralValue.NewBool(true))]), LogicalTypes.String),
             7 => ScalarExpr.NewFunction(ScalarFunction.Reverse, ListModule.OfArray([Sub()]), LogicalTypes.String),
             8 => ScalarExpr.NewFunction(random.Next(2) == 0 ? ScalarFunction.PadStart : ScalarFunction.PadEnd, ListModule.OfArray([Sub(), Lit(LiteralValue.NewInt32(random.Next(24))), String(Any<string>(["*", " ", "é", "日"]))]), LogicalTypes.String),
-            9 => ScalarExpr.NewFunction(ScalarFunction.SplitPart, ListModule.OfArray([Sub(), String(Any<string>(["a", "e", " ", "en", "日"])), Lit(LiteralValue.NewInt64(random.Next(1, 5)))]), LogicalTypes.String),
+            9 => ScalarExpr.NewFunction(ScalarFunction.SplitPart, ListModule.OfArray([Sub(), String(Any<string>(["a", "e", " ", "en", "日"])), Lit(LiteralValue.NewInt64(random.Next(-4, 5)))]), LogicalTypes.String),
+            10 => ScalarExpr.NewFunction(ScalarFunction.SubstringIndex, ListModule.OfArray([Sub(), random.Next(2) == 0 ? Sub() : String(Any<string>(["a", "e", "日", ""])), ScalarExpr.NewBinary(BinaryOp.Subtract, Few(), Lit(LiteralValue.NewInt64(random.Next(5))))]), LogicalTypes.String),
             0 => ScalarExpr.NewFunction(ScalarFunction.ToUpper, ListModule.OfArray([Sub()]), LogicalTypes.String),
             1 => ScalarExpr.NewFunction(ScalarFunction.ToLower, ListModule.OfArray([Sub()]), LogicalTypes.String),
             2 => ScalarExpr.NewBinary(BinaryOp.StringConcat, Sub(), Sub()),
@@ -190,6 +191,7 @@ internal sealed class RandomExpressions(Random random)
                 {
                     string[] pieces = [.. Enumerable.Range(0, random.Next(1, 4)).Select(_ => System.Text.RegularExpressions.Regex.Escape(Any<string>(["", "a", "b", "long", " v", "e ", "\n", "n", "."])))];
                     string within = string.Join(".*", pieces);
+                    if (random.Next(3) == 0) return ScalarExpr.NewBinary(BinaryOp.RegexMatch, text, Lit(LiteralValue.NewString($"^(?s:{string.Join(Any<string>([".", "..", ".*."]), pieces)})$")));
                     ScalarExpr whole = Lit(LiteralValue.NewString($"^(?s:{within})$"));
                     return random.Next(3) switch
                     {

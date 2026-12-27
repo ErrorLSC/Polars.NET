@@ -292,6 +292,10 @@ module internal RegexTranslator =
             eval ctx target
             |> Option.bind (fun t ->
                 let options = getOptions rxOpt
+                // A search for plain texts alone is one, whatever engine runs it.
+                match (if options = RegexOptions.None then PatternShapes.test t pat else None) with
+                | Some plain -> Some plain
+                | None ->
                 match tryNativePattern pat options with
                 | Some validPat ->
                     Some(ScalarExpr.Function(ScalarFunction.StrContains, [ t; ScalarExpr.Literal(LiteralValue.String validPat); ScalarExpr.Literal(LiteralValue.Bool false) ], LogicalTypes.Boolean))

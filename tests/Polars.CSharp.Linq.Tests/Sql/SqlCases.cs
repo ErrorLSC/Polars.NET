@@ -768,6 +768,39 @@ public static class SqlCases
         "SELECT u.label, t.o FROM u LEFT JOIN t ON t.k = u.k AND u.label IS NOT NULL AND false ORDER BY 1, 2",
     ];
 
+    /// <summary>Regular expressions, LIKE with any one character, and texts taken apart (Inazuma's alone).</summary>
+    public static TheoryData<string> Patterns =>
+    [
+        "SELECT regexp_matches(repeat('a', 5000) || '!', '(a+)+$') AS a, regexp_extract_all('a-b 5 6', '-?[0-9]+') AS b, regexp_replace('$x 1.5 2.5', '\\$?\\d+\\.\\d+', '#', 'g') AS c",
+        "SELECT s, regexp_matches(s, 'an') AS a, regexp_matches(s, '^a') AS b, regexp_matches(s, 'y$') AS c, regexp_matches(s, '^cherry$') AS d, regexp_matches(s, '^(apple|banana)$') AS e, regexp_matches(s, 'pp|rr') AS f, regexp_matches(s, '.*na.*') AS g FROM t ORDER BY s",
+        "SELECT s, regexp_matches(s, 'a.*o') AS a, regexp_matches(s, '^[ab]') AS b, regexp_matches(s, '[^a-m]{2}') AS c, regexp_matches(s, '(an)+a') AS d, regexp_matches(s, 'A', 'i') AS e, regexp_matches(s, '^.P', 'i') AS f, regexp_matches(s, 'b%c$') AS g, regexp_matches(s, 'a.b') AS h FROM t ORDER BY s",
+        "SELECT s, regexp_matches(s, '^..$') AS a, regexp_matches(s, '\\w+') AS b, regexp_matches(s, '^\\s') AS c, regexp_matches(s, '\\pL{4}') AS d, regexp_matches(s, '[[:alpha:]]{3}') AS e, regexp_matches(s, '[^\\x00-\\x7F]') AS f, regexp_matches(s, '\\.') AS g, regexp_matches(s, 'の.*') AS h, regexp_matches(s, '👨') AS i FROM txt ORDER BY s",
+        "SELECT s, regexp_full_match(s, 'a.*') AS a, regexp_full_match(s, 'a|apple') AS b, regexp_full_match(s, '[a-z]+') AS c, regexp_full_match(s, 'BANANA', 'i') AS d, regexp_full_match(s, 'an') AS e, s SIMILAR TO 'b.*' AS f, s NOT SIMILAR TO '(apricot|cherry)' AS g FROM t ORDER BY s",
+        "SELECT s, regexp_replace(s, 'a', 'X') AS a, regexp_replace(s, 'a', 'X', 'g') AS b, regexp_replace(s, '(.)(.)', '\\2\\1') AS c, regexp_replace(s, '(.)(.)', '\\2\\1', 'g') AS d, regexp_replace(s, '[aeiou]', '', 'g') AS e, regexp_replace(s, 'AP', '<\\0>', 'gi') AS f, regexp_replace(s, 'n', '$1', 'g') AS g, regexp_replace(s, 'zzz', 'y') AS h, regexp_replace(s, '^', '- ') AS i, regexp_replace(s, 'a', '\\\\') AS j FROM t ORDER BY s",
+        "SELECT s, regexp_replace(s, '\\s+', ' ', 'g') AS a, regexp_replace(s, '\\s', '', 'g') AS b, regexp_replace(s, '[^a-z]', '日本', 'g') AS c, regexp_replace(s, '.', '<\\0>', 'g') AS d FROM txt ORDER BY s",
+        "SELECT s, regexp_extract(s, '[aeiou].') AS a, regexp_extract(s, '(.)a(.)', 1) AS b, regexp_extract(s, '(.)a(.)', 2) AS c, regexp_extract(s, '(p)?r', 1) AS d, regexp_extract(s, 'AN', 0, 'i') AS e, regexp_extract(s, '^(\\w)(\\w+)', ['first', 'rest']) AS f, regexp_extract(s, 'zz') AS g FROM t ORDER BY s",
+        "SELECT s, regexp_extract(s, '[^\\s]+') AS a, regexp_extract(s, '.$') AS b, regexp_extract(s, '(ö|の).', 0) AS c, regexp_extract(s, '.{6,}') AS d, regexp_extract_all(s, '\\S+') AS e, regexp_extract_all(s, '(.)a', 1) AS f, regexp_extract_all(s, '.') AS g FROM txt ORDER BY s",
+        "SELECT s, regexp_extract_all(s, 'a') AS a, regexp_extract_all(s, '([a-z])(n)?', 2) AS b, regexp_extract_all(s, 'x*') AS c, regexp_extract_all(s, 'q') AS d, len(regexp_extract_all(s, '[aeiou]')) AS e FROM t ORDER BY s",
+        "SELECT s, regexp_split_to_array(s, 'a') AS a, regexp_split_to_array(s, '[an]+') AS b, regexp_split_to_array(s, '') AS c, string_split_regex(s, 'P', 'i') AS d, str_split_regex(s, 'zz') AS e, regexp_split_to_array(s, '(an)') AS f FROM t ORDER BY s",
+        "SELECT s, string_split(s, ' ') AS a, string_split(s, '') AS b, string_split(s, '.') AS c, str_split(s, 'xx') AS d, split(s, 'bytes, ') AS e, string_split(s, s) AS f, string_split(s, left(s, 1)) AS g FROM txt ORDER BY s",
+        "SELECT s, split_part(s, 'a', 2) AS a, split_part(s, 'a', -1) AS b, split_part(s, 'an', -2) AS c, split_part(s, 'a', 0) AS d, split_part(s, '', 2) AS e, split_part(s, '', -1) AS f, split_part(s, left(s, 1), o) AS g, split_part(s, 'a', -9) AS h FROM t ORDER BY s",
+        "SELECT s, s ILIKE 'B_NANA' AS a, s LIKE 'a%_t' AS b, s LIKE '_p%' AS c, s LIKE '%\\_b\\%_' ESCAPE '\\' AS d, s LIKE '%_n_%a' AS e, s LIKE '______' AS f, s NOT LIKE '%_' AS g, s LIKE '_%_%_%_%_%_%_' AS h FROM t ORDER BY s",
+        "SELECT s, s LIKE '_' AS a, s LIKE '%ö_ld%' AS b, s LIKE '日_語%' AS c, s LIKE '%_' AS d, s LIKE 'e_x%' AS e, s LIKE '%_x_%x' AS f, s ILIKE '%WÖ_L%' AS g, s LIKE '%の_キ__' AS h FROM txt ORDER BY s",
+        "SELECT g, count(*) FILTER (WHERE regexp_matches(s, '[pr]{2}')) AS a, string_agg(regexp_extract(s, '^.'), '' ORDER BY o) AS b FROM t GROUP BY g ORDER BY g",
+        "SELECT s FROM t WHERE regexp_matches(s, '^[a-c].*[^a]$') AND o < 3 ORDER BY s",
+        "SELECT unnest(regexp_extract_all(s, '[a-z]n')) AS a FROM t ORDER BY 1",
+        "SELECT unnest(string_split('a,b,,c', ',')) AS a, 1 AS b",
+        "SELECT regexp_matches(NULL, 'a') AS a, regexp_matches('a', NULL) AS b, regexp_replace('a', 'a', NULL) AS c, regexp_extract(NULL::VARCHAR, 'a') AS d, regexp_extract_all(NULL::VARCHAR, 'a') AS e, string_split(NULL::VARCHAR, ',') AS f",
+        "SELECT regexp_matches('a' || chr(10) || 'b', 'a.b') AS a, regexp_matches('a' || chr(10) || 'b', 'a.b', 's') AS b, regexp_matches('a' || chr(10) || 'b', 'a$') AS c, regexp_matches('a' || chr(10) || 'b', '(?m)a$') AS d, regexp_matches('a' || chr(10), 'a$') AS e, regexp_matches('a' || chr(10) || 'b', '(?m:^b)') AS f, regexp_matches('ab', '(?s)a(?-s).') AS g",
+        "SELECT regexp_matches('👨x', '^.x$') AS a, regexp_matches('👨x', '^[^a]x$') AS b, regexp_matches('👨', '^[👦-👩]$') AS c, regexp_matches('👨👨', '^👨{2}$') AS d, regexp_extract('a👨é', '.é') AS e, regexp_matches('é', '^\\W$') AS f, regexp_matches('é', '\\w') AS g, regexp_matches('٣', '\\d') AS h, regexp_matches('é', '^\\p{Ll}$') AS i, regexp_matches('é', '\\PL') AS j, regexp_matches('A', '\\p{^Lu}') AS k",
+        "SELECT regexp_matches('a.c', '\\Qa.c\\E') AS a, regexp_matches('abc', '\\Qa.c\\E') AS b, regexp_matches('A', '\\x41') AS c, regexp_matches('A', '\\x{41}') AS d, regexp_matches('A', '\\101') AS e, regexp_matches('a{,2}', 'a{,2}') AS f, regexp_matches('a-b', '[\\w-]b') AS g, regexp_matches(']', '[]a]') AS h, regexp_matches('^', '[\\^]') AS i, regexp_matches('b', '[^[:^alpha:]]') AS j, regexp_matches('5', '[^\\D]') AS k, regexp_matches('a.c', 'a.c', 'l') AS l, regexp_matches('ABC', 'a(?i)b') AS m, regexp_matches('aBC', 'a(?i)bc') AS n, regexp_matches('aBc', '(?i:ab)C') AS o, regexp_matches('ab', '(?P<n>a)b') AS p, regexp_matches('aab', '^a{2}b$') AS q",
+        "SELECT regexp_extract('aaa', 'a{1,2}?') AS a, regexp_extract('ab', 'a|ab') AS b, regexp_extract('foobar', 'foo(?:bar|baz)') AS c, regexp_extract('2024-05-06', '(\\d+)-(\\d+)-(\\d+)', 3) AS d, regexp_extract('key=value; k2=v2', '(\\w+)=(\\w+)', ['k', 'v']) AS e, regexp_replace('John Smith', '(\\w+) (\\w+)', '\\2, \\1') AS f, regexp_escape('a.b*c') AS g",
+        "SELECT count(*) AS n FROM range(100000) r(x) WHERE regexp_matches(x::VARCHAR, '^(1|2).*7$') AND regexp_matches(x::VARCHAR || 'k', '3{2}')",
+        "SELECT x, regexp_replace(repeat('ab' || x::VARCHAR, 40), '[0-9]+', '<\\0>', 'g') AS a, regexp_extract_all(repeat('é' || x::VARCHAR, 9), '\\d+') AS b, string_split(repeat('a much longer piece,', 5), ',') AS c FROM range(5000) r(x) ORDER BY x",
+        "SELECT s, o FROM t WHERE upper(s) LIKE '%_N%' OR regexp_matches(lower(s), 'r[iy]') ORDER BY s",
+        "SELECT CASE WHEN regexp_matches(s, '[a-c]n') THEN regexp_extract(s, '(n)(.)', 2) ELSE 'no' END AS a FROM t ORDER BY 1",
+    ];
+
     /// <summary>Aggregates of pairs of numbers, and the first and the last row's value (Inazuma's alone): over groups, rows a condition holds for, windows and frames.</summary>
     public static TheoryData<string> PairsAndEnds =>
     [

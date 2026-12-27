@@ -572,7 +572,12 @@ module internal SqlParser =
 
         /// Whether the next tokens are NOT followed by IN, BETWEEN or a pattern-matching word.
         member this.AtNegatedPredicate() =
-            this.IsWord "NOT" && (this.IsWord("IN", 1) || this.IsWord("BETWEEN", 1) || this.AtPatternWord 1)
+            this.IsWord "NOT" && (this.IsWord("SIMILAR", 1) && this.IsWord("TO", 2) || this.IsWord("IN", 1) || this.IsWord("BETWEEN", 1) || this.AtPatternWord 1)
+
+        /// Whether a test by a regular expression comes next: `~`, `!~`, `~*`, `!~*` or SIMILAR TO.
+        member this.AtRegexTest() =
+            not dialect.IsSpark
+            && (this.IsSymbol "~" || this.IsSymbol "!~" || this.IsSymbol "~*" || this.IsSymbol "!~*" || (this.IsWord "SIMILAR" && this.IsWord("TO", 1)))
 
         /// Whether the next token is a comparison-level operator.
         member this.AtComparison() =
@@ -580,7 +585,7 @@ module internal SqlParser =
             (t.Kind = SqlTokenKind.Symbol
              && (t.Text = "=" || t.Text = "<>" || t.Text = "!=" || t.Text = "<" || t.Text = "<=" || t.Text = ">" || t.Text = ">="
                  || t.Text = "==" || (t.Text = "<=>" && dialect.IsSpark)))
-            || this.IsWord "IS" || this.IsWord "IN" || this.IsWord "BETWEEN" || this.AtPatternWord 0 || this.AtNegatedPredicate()
+            || this.IsWord "IS" || this.IsWord "IN" || this.IsWord "BETWEEN" || this.AtPatternWord 0 || this.AtNegatedPredicate() || this.AtRegexTest()
 
         member this.Binary(minPrecedence: int) : SqlExpr =
             let start = this.Peek.Span.Start
@@ -669,7 +674,19 @@ module internal SqlParser =
                 else this.Expected("NULL, TRUE, FALSE, UNKNOWN or DISTINCT FROM", if negated then "after IS NOT" else "after IS")
             else
                 let negated = this.AcceptWord "NOT"
-                if this.AcceptWord "IN" then
+                if this.AtRegexTest() then
+                    // SIMILAR TO is of the whole text, the operators of any part of it, with a star whatever the case.
+                    let op = this.Advance()
+                    let name = if op.Kind = SqlTokenKind.Word then "regexp_full_match" else "regexp_matches"
+                    if op.Kind = SqlTokenKind.Word then this.Advance() |> ignore
+                    let pattern = operand ()
+                    if this.IsWord "ESCAPE" then this.Fail("SIMILAR TO ... ESCAPE is not supported", this.Peek.Span, @"A backslash stands before a character that is meant as it is: '10\.5'.")
+                    let options = if op.Text.EndsWith '*' then [ this.Node(SqlExprKind.Literal(SqlLiteral.String "i"), op.Span.Start) ] else []
+                    let call =
+                        { Name = [ { Text = name; Quoted = false; Span = op.Span } ]; Distinct = false; Star = false; Arguments = left :: pattern :: options; OrderBy = []; IgnoreNulls = false; Filter = None; Over = None }
+                    let test = this.Node(SqlExprKind.Function call, start)
+                    if negated || op.Text.StartsWith '!' then this.Node(SqlExprKind.Unary(SqlUnaryOp.Not, test), start) else test
+                elif this.AcceptWord "IN" then
                     if this.IsSymbol "(" && this.StartsQuery 1 then
                         let query = this.Parenthesized(fun () -> this.Query())
                         this.Node(SqlExprKind.InSubquery(left, query, negated), start)

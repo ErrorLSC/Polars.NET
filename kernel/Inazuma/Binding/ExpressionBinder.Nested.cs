@@ -242,7 +242,8 @@ internal sealed partial class ExpressionBinder
                 if (StorageTypes.Carried(type) is null) return null;
                 return Made(e, type, fields, target => new StructOfStep(target, fields, [.. fields.Select(StorageOf)]));
             }
-            case ScalarExpr.Function { func: { IsStructFieldByName: true } or { IsStructFieldByIndex: true }, args: [var whole, ScalarExpr.Literal { value: var which }] } f:
+            // (Not what a pattern's group of a name captured: it is read by itself, no struct of them all is made.)
+            case ScalarExpr.Function { func: { IsStructFieldByName: true } or { IsStructFieldByIndex: true }, args: [var whole, ScalarExpr.Literal { value: var which }] } f when whole is not ScalarExpr.Function { func.IsStrExtractGroups: true }:
             {
                 int structs = Bind(whole, node);
                 if (structs == None) return None;

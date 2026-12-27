@@ -228,13 +228,24 @@ counts once, where .NET counts it twice. Callbacks and client steps see .NET str
 The characters of a text taken by `Take`, `TakeLast` or `Reverse` stay text, and `Count` / `Any` of them count its
 code points; other operators over characters (`Skip`, `Where`) make a list of them, and operators read the form they
 are given. `StrPosition` (SQL's `strpos` / `POSITION`) counts code points from 1, with 0 for a text that is not there;
-`SplitPart` gives the empty text for a part a text does not have. A text reversed (`Reverse`) keeps what a reader
+`SplitPart` gives the empty text for a part a text does not have, and counts from the last one below 0; `SubstringIndex` is the first or the last
+of those parts with the separators between them. A text reversed (`Reverse`) keeps what a reader
 sees as one character together (a letter with its accents, an emoji made of several code points): it turns grapheme
 clusters around, not code points.
 `Slice` takes the characters of a range that the text has: a start below 0 counts from its end, and what of the range lies before the text
 is no part of it. What is looked for, replaced or repeated, and where a slice starts and ends, may be the row's own; a null among them makes
 the row null. The empty text is found in every text, at its start, and replacing it changes nothing. `CodePoint` and `TextOfCodePoint` are a
 character and its number in Unicode; SQL's `chr` fails for a number that is no character's, and SQL's `substr` for a length below 0.
+
+**Regular expressions** are .NET's, culture-invariant where case is ignored, and what is taken of a text is of its characters. A search for plain
+texts (`abc`, `^abc`, `(a|b)$`, `.*abc.*`) is written as one (`PatternShapes`): .NET's `$` stands before a last line feed too. A match
+of .NET's may part the two units of a character beyond U+FFFF, which no text here can: it is taken from the character's start. `StrExtract` is null without a match and
+for a group that took no part, `StrExtractAll` with a group has a null there. The Inazuma engine gives a pattern ten seconds for the matches of one text and
+fails the query then; whether there is a match takes a time linear in the text, but for a pattern with lookaround or a backreference.
+SQL's patterns are RE2's, as DuckDB's (`SqlPatterns` writes them in .NET's syntax): `\d`, `\w`, `\s` and the POSIX classes are ASCII, `^` and `$` the ends of the text without `(?m)`,
+`.` and a class one code point; lookaround and backreferences are refused by name. Apart from RE2, `\b` goes by Unicode's letters, and an empty match right
+behind another is replaced too (`regexp_replace('abc', 'b*', '-', 'g')` is `-a--c-`, as in .NET, Perl and Python). `SIMILAR TO` is of the whole text and takes such a pattern, as in DuckDB;
+`~`, `!~`, `~*` and `!~*` are of any part of it, as in PostgreSQL. A `_` of `LIKE` is one code point. `string_split` by a null separator is null.
 
 **Membership of objects.** LINQ's `Contains` compares elements with their type's `Equals`. A class that keeps
 `object.Equals` (a plain class, an array) compares references, which the new objects of a query never match: the

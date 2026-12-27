@@ -159,7 +159,17 @@ internal static class IrEvaluator
                 if (Eval(text, column) is not string whole) return null;
                 string[] parts = whole.Split((string)Eval(separator, column)!);
                 long nth = System.Convert.ToInt64(Eval(number, column), System.Globalization.CultureInfo.InvariantCulture);
-                return nth <= parts.Length ? parts[nth - 1] : "";
+                if (nth < 0) nth += parts.Length + 1;
+                return nth >= 1 && nth <= parts.Length ? parts[nth - 1] : "";
+            }
+            case ScalarExpr.Function { func.IsSubstringIndex: true, args: [var text, var separator, var number] }:
+            {
+                if (Eval(text, column) is not string whole || Eval(separator, column) is not string between || Eval(number, column) is not { } given) return null;
+                long count = System.Convert.ToInt64(given, System.Globalization.CultureInfo.InvariantCulture);
+                if (between.Length == 0) return "";
+                string[] parts = whole.Split(between);
+                int taken = (int)Math.Min(parts.Length, Math.Abs(count));
+                return string.Join(between, count >= 0 ? parts[..taken] : parts[^taken..]);
             }
             // The characters of the range that the text has; a start below 0 is so many before its end.
             case ScalarExpr.Function { func.IsSlice: true, args: [var text, var start, var count] }:
@@ -491,7 +501,11 @@ internal static class IrEvaluator
 
     // The engine's `$` is the end of the text; .NET's may stand before a last line feed.
     private static bool? Matches(object? text, object? pattern) => text is string t && pattern is string p
-        ? System.Text.RegularExpressions.Regex.IsMatch(t, p.EndsWith('$') ? p[..^1] + @"\z" : p) : null;
+        ? System.Text.RegularExpressions.Regex.IsMatch(t, Characters(p.EndsWith('$') ? p[..^1] + @"\z" : p)) : null;
+
+    // (Any one character of a LIKE pattern is a code point, the two units of one beyond U+FFFF.)
+    private static string Characters(string pattern) => !pattern.StartsWith("^(?s:") ? pattern
+        : pattern[..5] + System.Text.RegularExpressions.Regex.Replace(pattern[5..], @"\\.|\.(?!\*)", static m => m.Value == "." ? @"(?:[^\uD800-\uDFFF]|[\uD800-\uDBFF][\uDC00-\uDFFF])" : m.Value);
 
     public static bool IsNaN(object v) => v switch
     {

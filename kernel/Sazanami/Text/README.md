@@ -27,6 +27,8 @@ a decoder or a record splitter of your own.
 | A day as year, month, day and day of the year, and the day months from it: in a loop over dates, any day | `CivilDay` (32-bit, the days it `Holds`), `IsoTemporal` (`CivilFromDays`, `DaysFromCivil`) |
 | A `DateTime` / `DateTimeOffset` as microseconds since the epoch, nanoseconds as ticks (floored, as .NET reads an instant before 1970; every writer and reader of instant columns goes through it) | `EpochUnits` (`MicrosOfTicks`, `TicksOfNanos`, `FloorTicks`, `FloorDivide`) |
 | Temporal values in the engine's CSV patterns | `TemporalPatterns` (inferred per column group, then parsed) |
+| A regular expression known when a query is compiled, over UTF-8: a text it needs looked for first, then its units read by .NET | `TextPattern` (`Reader`) |
+| LIKE over bytes, with any one character in it | `LikePattern` |
 | A date / time format compiled once (a .NET format, or chrono's with '%') | `TemporalFormat` |
 | UTC offsets of a time zone at any instant; the instant a wall-clock time stands for | `TimeZoneOffsets` (`For`, `OffsetAt`, `TryUtcOf`) |
 | The kind of value a CSV field holds | `ValueInference` (the CSV reader's rules) / `TextValues` (CSV fields and Hive partition values) |

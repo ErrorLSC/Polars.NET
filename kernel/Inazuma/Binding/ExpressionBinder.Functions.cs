@@ -201,6 +201,45 @@ internal sealed partial class ExpressionBinder
                 return Mapped(e, c.expr, whole, node, (target, input) => new SaturatingCastStep(target, input, number, whole));
             case ScalarExpr.Function { func.IsSplitPart: true, args: [var text, ScalarExpr.Literal { value: LiteralValue.String { Item: { Length: > 0 } separator } }, ScalarExpr.Literal number] } when IsText(text) && Whole(number) is >= 1 and var part:
                 return Mapped(e, text, TypeOf(text)!, node, (target, input) => new SplitPartStep(target, input, System.Text.Encoding.UTF8.GetBytes(separator), part));
+            case ScalarExpr.Function { func: { IsSplitPart: true } or { IsSubstringIndex: true }, args: [var text, var separator, var number] } f when IsText(text) && IsText(separator) && TypeOf(number) is IntegerType:
+            {
+                bool upTo = f.func.IsSubstringIndex;
+                return ByRow([text, separator, Wide(number)], (inputs, scratch, _) => TextBlocks.Parts(inputs[0], inputs[1], inputs[2], upTo, scratch));
+            }
+            case ScalarExpr.Function { func.IsStrSplit: true, args: [var text, var separator, var plain] } when IsTrue(plain) && IsText(text) && IsText(separator):
+            {
+                int texts = Bind(text, node), separators = Bind(separator, node);
+                return texts == None || separators == None ? None : Made(e, s_texts, [texts, separators], target => new SplitStep(target, texts, separators));
+            }
+            // LIKE with any one character somewhere; without one it is a test of its pieces (FilterLowering).
+            case ScalarExpr.Binary { op.IsRegexMatch: true, right: ScalarExpr.Literal { value: LiteralValue.String { Item: var shape } } } like when IsText(like.left) && FilterLowering.likeRuns(shape)?.Value is { } runs:
+            {
+                LikePattern whole = new(runs.Select(static run => run.Select(static piece => piece?.Value)));
+                return Mapped(e, like.left, BooleanType.Default, node, (target, input) => new LikeStep(target, input, whole));
+            }
+            // Patterns, those of .NET.
+            case ScalarExpr.Function { func.IsStrContains: true, args: [var text, ScalarExpr.Literal { value: LiteralValue.String { Item: var pattern } }, ScalarExpr.Literal { value: LiteralValue.Bool { Item: false } }] }:
+                return Matched(text, pattern, PatternUse.Test, BooleanType.Default);
+            case ScalarExpr.Function { func.IsStrCountMatches: true, args: [var text, ScalarExpr.Literal { value: LiteralValue.String { Item: var pattern } }, ScalarExpr.Literal { value: LiteralValue.Bool { Item: var isPlain } }] }:
+                return Matched(text, isPlain ? System.Text.RegularExpressions.Regex.Escape(pattern) : pattern, PatternUse.Count, UInt32Type.Default);
+            case ScalarExpr.Function { func.IsStrExtract: true, args: [var text, ScalarExpr.Literal { value: LiteralValue.String { Item: var pattern } }, ScalarExpr.Literal { value: LiteralValue.Int32 { Item: var group } }] }:
+                return Matched(text, pattern, PatternUse.First, StringViewType.Default, _ => group);
+            case ScalarExpr.Function { func.IsStructFieldByName: true, args: [ScalarExpr.Function { func.IsStrExtractGroups: true, args: [var text, ScalarExpr.Literal { value: LiteralValue.String { Item: var pattern } }] }, ScalarExpr.Literal { value: LiteralValue.String { Item: var name } }] }:
+                return Matched(text, pattern, PatternUse.First, StringViewType.Default, p => p.Places.GroupNumberFromName(name));
+            case ScalarExpr.Function { func.IsStrExtractAll: true, args: [var text, ScalarExpr.Literal { value: LiteralValue.String { Item: var pattern } }] }:
+                return Matched(text, pattern, PatternUse.All, s_texts);
+            case ScalarExpr.Function { func.IsStrExtractAll: true, args: [var text, ScalarExpr.Literal { value: LiteralValue.String { Item: var pattern } }, ScalarExpr.Literal { value: LiteralValue.Int32 { Item: var group } }] }:
+                return Matched(text, pattern, PatternUse.All, s_texts, _ => group);
+            case ScalarExpr.Function { func.IsStrSplit: true, args: [var text, ScalarExpr.Literal { value: LiteralValue.String { Item: var pattern } }, ScalarExpr.Literal { value: LiteralValue.Bool { Item: false } }] }:
+                return Matched(text, pattern, PatternUse.Between, s_texts);
+            case ScalarExpr.Function { func: { IsReplaceAll: true } or { IsReplace: true }, args: [var text, ScalarExpr.Literal { value: LiteralValue.String { Item: var pattern } }, ScalarExpr.Literal { value: LiteralValue.String { Item: var replacement } }, ScalarExpr.Literal last] } f
+                when IsText(text) && (f.func.IsReplaceAll ? last.value is LiteralValue.Bool { Item: false } : Whole(last) is >= -1) && PatternOf(pattern) is { } replaced:
+            {
+                int most = f.func.IsReplaceAll || Whole(last) is not (>= 0 and < int.MaxValue and var times) ? int.MaxValue : (int)times;
+                // (A dollar names a group, or is written twice for itself.)
+                bool isPlain = !replacement.Contains('$');
+                return Mapped(e, text, StringViewType.Default, node, (target, input) => new PatternReplaceStep(target, input, replaced, replacement, isPlain, most));
+            }
             case ScalarExpr.Function { func.IsConcatString: true, args: { IsEmpty: false, Head: ScalarExpr.Literal separator, Tail: var items } } when TextOf(separator) is { } between:
                 return Joined(e, [.. items.SelectMany((item, i) => i == 0 || between.Length == 0 ? (ScalarExpr[])[item] : [Text(between), item])], node);
             case ScalarExpr.Function { func.IsFormatString: true, args: { IsEmpty: false, Head: ScalarExpr.Literal { value: LiteralValue.String { Item: var format } }, Tail: var items } }:
@@ -260,6 +299,25 @@ internal sealed partial class ExpressionBinder
         }
 
         // A string looked for in another, of the row or the same for every one.
+        // (A group the pattern has not, or a text that is no pattern: not supported.)
+        int? Matched(ScalarExpr text, string pattern, PatternUse use, IArrowType type, Func<TextPattern, int>? group = null)
+        {
+            if (!IsText(text) || PatternOf(pattern) is not { } read || (group?.Invoke(read) ?? 0) is not (>= 0 and var number) || number > read.Groups) return null;
+            return Mapped(e, text, type, node, (target, input) => new PatternStep(target, input, read, use, number));
+        }
+
+        static TextPattern? PatternOf(string pattern)
+        {
+            try
+            {
+                return new(pattern, mayBacktrack: true);
+            }
+            catch (ArgumentException)
+            {
+                return null;
+            }
+        }
+
         int? Searched(ScalarExpr text, ScalarExpr search, TextSearch what, IArrowType type)
         {
             if (!IsText(text) || !IsText(search)) return null;
@@ -357,6 +415,9 @@ internal sealed partial class ExpressionBinder
     }
 
     /// <summary>Whether an expression over registers gives strings.</summary>
+    /// <summary>Lists of strings.</summary>
+    private static readonly ListType s_texts = new(new Apache.Arrow.Field("item", StringViewType.Default, true));
+
     private bool IsText(ScalarExpr text) => TypeOf(text) is StringType or StringViewType;
 
     /// <summary>Whether a guard is the literal true: every row is taken.</summary>
