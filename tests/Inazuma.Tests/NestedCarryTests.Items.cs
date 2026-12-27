@@ -142,6 +142,45 @@ public sealed partial class NestedCarryTests
     }
 
     /// <summary>
+    /// The rows of whole partitions as lists, in the order they came and in one of their own, and the value of the row of the least key, beside every row: over more rows
+    /// than a thread takes at a time, so that partitions are put together from several threads' parts.
+    /// </summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(4)]
+    public void ThePartitionsRows_AreListedInTheirOrder(int threads)
+    {
+        const int Rows = 150_000, Partitions = 40_000; // three or four rows each, far apart
+        Row[] rows = [.. Enumerable.Range(0, Rows).Select(static i => new Row(i % Partitions, i, (short)(i * 7919L % 1000), null, null, null, null, null, null, null, null, null))];
+        WithRows(new Random(97), rows, source =>
+        {
+            ScalarExpr By(ScalarExpr value) => ScalarExpr.NewSortBy(value, ListModule.OfArray([new SortOrder(Col("S"), true, false)]));
+            ScalarExpr[] by = [Col("I")];
+            LogicalPlan plan = Project(Scan(), ("L", Col("L")), ("list", Over(Fn(ScalarFunction.Implode, Col("L"), Flag(true)), by)), ("sorted", Over(Fn(ScalarFunction.Implode, By(Col("L")), Flag(true)), by)),
+                ("least", Over(Fn(ScalarFunction.MinBy, Col("L"), Col("S")), by)), ("n", Over(Agg(AggKind.Len, null), by)));
+            using IBatchStream stream = CompiledQuery.Create(plan, [SourceBinding.NewTable(source)], new(Threads: threads)).Execute();
+            int seen = 0;
+            while (stream.ReadNextRecordBatch() is { } batch)
+            {
+                using (batch)
+                {
+                    for (int i = 0; i < batch.Length; i++, seen++)
+                    {
+                        long number = ((Int64Array)batch.Column(0)).GetValue(i)!.Value;
+                        Row[] of = [.. Enumerable.Range(0, 4).Select(k => number % Partitions + (long)k * Partitions).Where(static l => l < Rows).Select(l => rows[l])];
+                        Assert.Equal(of.Select(static r => (object?)r.L), (object?[])NestedArrays.Model(batch.Column(1), i)!);
+                        Assert.Equal(of.OrderByDescending(static r => r.S).Select(static r => (object?)r.L), (object?[])NestedArrays.Model(batch.Column(2), i)!);
+                        Assert.Equal(of.MinBy(static r => r.S)!.L, ((Int64Array)batch.Column(3)).GetValue(i));
+                        Assert.Equal((uint)of.Length, ((UInt32Array)batch.Column(4)).GetValue(i));
+                    }
+                }
+            }
+            Assert.Equal(Rows, seen);
+            return 0;
+        });
+    }
+
+    /// <summary>
     /// A raising body behind a condition of its row (the left of an And or an Or, a conditional's test, an earlier value of a Coalesce) is not reached where that keeps it from
     /// being: the guards (<see cref="RaisingGuards"/>) go to the list, for the body reads no column of the row, inside another body too.
     /// </summary>

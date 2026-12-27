@@ -1022,7 +1022,6 @@ module internal SqlExpressions =
         // ORDER BY inside the parentheses is the order an aggregate reads its rows in.
         match call.OrderBy with
         | first :: _ when not (aggregateNames.Contains name) -> fail binder first.Span $"ORDER BY inside the parentheses is for aggregates, not {name}()" None
-        | first :: _ when call.Over.IsSome -> fail binder first.Span $"ORDER BY inside {name}() is not supported with OVER" (Some "Order the window: OVER (... ORDER BY ...).")
         | _ -> ()
         match call.Over with
         | Some window ->
@@ -1450,16 +1449,21 @@ module internal SqlExpressions =
                 | _, false -> AggKind.Last
                 | _, true -> AggKind.LastNonNull
             value (windowed sorts (frameOf binder window orders) (ScalarExpr.Aggregation(kind, Some x.Expr, false))) x.Type
-        elif name = "array_agg" || name = "list" || name = "string_agg" || name = "listagg" || name = "group_concat" then
-            fail binder span $"{name}() OVER (...) is not supported yet" None
-        // (The value of the row of the least key reads its rows in the key's order: no frame of a window is taken into that yet.)
-        elif name = "arg_min" || name = "arg_max" || name = "min_by" || name = "max_by" then
-            fail binder span $"{name}() OVER (...) is not supported yet" None
         elif aggregateNames.Contains name then
             // An aggregate with OVER computes over its window; its arguments bind where the window is, so over groups
             // in an aggregating query (`avg(sum(x)) OVER ()` averages the groups' sums).
-            let over = aggregate inWindow span name call
             let frame = frameOf binder window orders
+            let whole = (frame = WindowFrame.Partition)
+            // A list, joined texts and the value of the row of a key are made of the partition's rows as of a group's.
+            let ofRows = listNames.Contains name || name = "arg_min" || name = "arg_max" || name = "min_by" || name = "max_by"
+            let inside = Some $"Write the order inside the call, over the whole partition: {name}(... ORDER BY ...) OVER (PARTITION BY ...)."
+            if ofRows && not whole then fail binder span $"{name}() over the rows up to each row, or over a frame, is not supported" (if listNames.Contains name then inside else Some "Leave ORDER BY out of OVER: the value is that of the whole partition.")
+            match call.OrderBy with
+            | first :: _ when not whole -> fail binder first.Span $"ORDER BY inside {name}() is not supported beside an order of its window" inside
+            | _ -> ()
+            // Over the whole partition the window's order is that of the rows the call reads, behind its own.
+            let call = if whole && listNames.Contains name then { call with OrderBy = call.OrderBy @ window.OrderBy } else call
+            let over = aggregate inWindow span name call
             // Over the whole partition an aggregate reads no order.
             value (windowed (if frame = WindowFrame.Partition then [] else sorts) frame over.Expr) over.Type
         else fail binder span $"{name}() is not a window function" None

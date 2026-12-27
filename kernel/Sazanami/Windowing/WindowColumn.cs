@@ -93,6 +93,13 @@ internal sealed unsafe class GroupsColumn(ColumnBlock values, int* groups) : Win
     public override ColumnBlock Block(int start, int length, BlockScratch scratch)
     {
         if (groups != null) return BlockKernels.Take(values, groups + start, length, nullRows: false, scratch);
+        if (StorageTypes.IsNested(values.Storage))
+        {
+            // (No block of lists or structs is one value for every row.)
+            int* first = scratch.RentPointer<int>(length);
+            new Span<int>(first, length).Clear();
+            return BlockKernels.Take(values, first, length, nullRows: false, scratch);
+        }
         ColumnBlock one = values;
         (one.Encoding, one.Length) = (BlockEncoding.Constant, length);
         return one;

@@ -469,6 +469,11 @@ whose `partitionBy` values equal its own, as grouping keys are equal (all rows w
 
 An aggregate in a window is none of the node's rows: a `Project` of windows gives a row for each of its input's.
 
+**A partition's rows as a group's.** Without an order and over the whole partition, `e` may be what is made of a group's rows
+alone: a list of them (`Implode`, `List`), an aggregate over steps or of the rows a condition holds for, `MinBy` and `MaxBy`. Each row has the
+value a `GroupBy` of the partition would, in the order of the rows as they come where it depends on one. (A list for every row
+is as many items as the squares of the partitions' rows: a block of rows that holds more than 2^31 fails by name.)
+
 **Order within a window.** Rows tied on `orderBy` come in an order the backend chooses, so a frontend that needs their input
 order among ties makes the row number the last key. Rows tied on it are *peers*; without `orderBy` all rows of a partition
 are. Whatever treats peers alike (`Groups` and `Range` frames of aggregates that read no order, `Rank` but for `Ordinal`)

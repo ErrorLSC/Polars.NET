@@ -97,6 +97,12 @@ internal sealed record Aggregate(AggKind Kind, int Input, IArrowType InputType, 
     /// <summary>Whether another is the same aggregate of the same rows: one state is both's.</summary>
     public bool IsSameAs(Aggregate other) => Input == other.Input && Kind.Equals(other.Kind) && Distinct == other.Distinct && Keep == other.Keep && RowStep.AreSame(Steps, other.Steps);
 
+    /// <summary>
+    /// Whether only a grouping computes it: each value counted once, all of a group's kept until the group has its rows, or those of the rows of a condition or in an
+    /// order of its own.
+    /// </summary>
+    public bool ByGrouping => Distinct || Collects || Lists || Keep >= 0 || Steps.Length > 0;
+
     /// <summary>Whether it is the value of one row, the first or the last: the order of the rows tells which.</summary>
     public bool Picks => Kind.IsFirst || Kind.IsLast || Kind.IsFirstNonNull || Kind.IsLastNonNull;
 

@@ -96,6 +96,9 @@ internal sealed partial class PlanBinder
                 ScalarExpr inner = Taken(value, around with { Frame = WindowFrame.NewBetween(FrameUnit.Range, FSharpOption<long>.Some(rolling.offset + 1), FSharpOption<long>.Some(finish)) }, rows, round, node);
                 return ReadsOtherRows(inner) ? ScalarExpr.NewFunction(rolling, ListModule.OfArray([inner, index]), LogicalType.Unknown) : inner;
             }
+            // What is made of the rows of a whole partition as of a group's: a list of them, the value of the row of the least key, an aggregate of some of them.
+            case var _ when around.Frame.IsPartition && around.OrderBy.All(static o => o.Expr is ScalarExpr.Literal) && IsOfGroup(e):
+                return OfPartition();
             case ScalarExpr.Aggregation:
             case ScalarExpr.Function { func: var f } when ScalarExprOps.isFrameFunction(f):
                 // An aggregate over aggregates has no rows of its own to read.
@@ -125,7 +128,7 @@ internal sealed partial class PlanBinder
         {
             ExpressionBinder binder = rows.Expressions;
             ScalarExpr shown = Shown();
-            int[] partitionBy = [.. around.PartitionBy.Where(static p => p is not ScalarExpr.Literal).Select(p => binder.BindKey(p, rows.Scope, node)).Distinct()];
+            int[] partitionBy = PartitionBy();
             var orderBy = around.OrderBy.Where(static o => o.Expr is not ScalarExpr.Literal).Select(o => (Register: binder.BindKey(o.Expr, rows.Scope, node), Order: new SortKey(o.Descending, !o.NullsLast))).ToArray();
             if (partitionBy.Contains(ExpressionBinder.None) || orderBy.Any(static o => o.Register == ExpressionBinder.None)
                 || binder.Window(e, around.OrderBy, [.. orderBy.Select(static o => o.Register)], around.Frame, shown, rows.Scope, node) is not { } function)
@@ -139,7 +142,30 @@ internal sealed partial class PlanBinder
             else if (!function.ReadsOrder) orderBy = [];
             // A key says nothing behind an equal one, nor where all rows of a partition have the same: but for its distances.
             orderBy = [.. orderBy.DistinctBy(static o => o.Register).Where(o => function.Frame is { Unit.IsRange: true } || !partitionBy.Contains(o.Register))];
-            function = function with { Order = round.Add(new([.. partitionBy.Select(r => ColumnOf(rows, r))], [.. orderBy.Select(o => (ColumnOf(rows, o.Register), o.Order))])) };
+            return Named(function, new([.. partitionBy.Select(r => ColumnOf(rows, r))], [.. orderBy.Select(o => (ColumnOf(rows, o.Register), o.Order))]), shown);
+        }
+
+        int[] PartitionBy() => [.. around.PartitionBy.Where(static p => p is not ScalarExpr.Literal).Select(p => rows.Expressions.BindKey(p, rows.Scope, node)).Distinct()];
+
+        // The aggregates it is made of are a grouping's of the partition's rows, each a column; what is around them reads those.
+        ScalarExpr OfPartition()
+        {
+            int[] partitionBy = PartitionBy();
+            List<Aggregate> aggregates = [];
+            if (partitionBy.Contains(ExpressionBinder.None) || OverAggregates(e, rows, aggregates, node) is not { } over)
+            {
+                round.Failed = true;
+                return e;
+            }
+            ScalarExpr shown = Shown();
+            ScalarExpr[] columns = [.. aggregates.Select(a => Named(new(WindowKind.Aggregate, a) { Span = WindowSpan.Partition }, new([.. partitionBy.Select(r => ColumnOf(rows, r))], []), shown))];
+            return ScalarExprOps.substitute(FuncConvert.FromFunc<string, FSharpOption<ScalarExpr>>(name => Enumerable.Range(0, columns.Length).FirstOrDefault(a => AggregateName(a) == name, -1) is >= 0 and var at ? columns[at] : FSharpOption<ScalarExpr>.None), over);
+        }
+
+        // The column of a function over the rows in an order, one for equal ones.
+        ScalarExpr Named(WindowFunction function, WindowOrder order, ScalarExpr shown)
+        {
+            function = function with { Order = round.Add(order) };
             int known = round.Functions.FindIndex(f => f.Function.IsSame(function));
             if (known < 0)
             {
@@ -151,6 +177,17 @@ internal sealed partial class PlanBinder
             return ScalarExpr.NewColumn(round.Functions[known].Name);
         }
     }
+
+    /// <summary>
+    /// Whether an expression is an aggregate that is made of a group's rows as <see cref="OverAggregates"/> makes it, and not as a window's function: a list, or of the rows a condition or steps leave,
+    /// or of the row of a key.
+    /// </summary>
+    private static bool IsOfGroup(ScalarExpr e) => e switch
+    {
+        ScalarExpr.Function { func: { IsMinBy: true } or { IsMaxBy: true } } => true,
+        ScalarExpr.Aggregation { kind: var kind, expr.Value: var of } a => kind.IsList || a.isDistinct && (kind.IsSum || kind.IsSumOrNull || kind.IsMean) || BySteps(of) is not null || Stepped(of) is not null || Where(of) is not null,
+        _ => Imploded(e) is not null,
+    };
 
     /// <summary>
     /// Has rows left out before the windows that <paramref name="rows"/> are read from, where a filter by <paramref name="predicate"/> drops them for their rank

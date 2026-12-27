@@ -204,6 +204,16 @@ public static class SqlCases
         "SELECT g, percentile_cont(0.5) WITHIN GROUP (ORDER BY o) AS a, percentile_disc(0.3) WITHIN GROUP (ORDER BY d) AS b, percentile_cont(0.25) WITHIN GROUP (ORDER BY d ASC) AS c FROM t GROUP BY g ORDER BY g",
     ];
 
+    /// <summary>What is made of all rows of a partition as of a group's, beside each of them: lists in an order, of some rows, of each value once; texts joined; the value of the row of a key.</summary>
+    public static TheoryData<string> PartitionLists =>
+    [
+        "SELECT g, o, array_agg(k ORDER BY o) OVER (PARTITION BY g) AS a, list_sort(array_agg(o) OVER ()) AS b, array_agg(o ORDER BY o DESC) FILTER (WHERE o > 1) OVER (PARTITION BY g) AS c, array_agg(DISTINCT o ORDER BY o) OVER (PARTITION BY g) AS e FROM t ORDER BY g, o",
+        "SELECT g, o, string_agg(s, ',' ORDER BY o) OVER (PARTITION BY g) AS a, string_agg(s, '-') OVER (PARTITION BY g ORDER BY o DESC ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS b, count(*) OVER (PARTITION BY g) AS c FROM t ORDER BY g, o",
+        "SELECT g, o, arg_min(s, o) OVER (PARTITION BY g) AS a, max_by(k, o) OVER (PARTITION BY g) AS b, arg_max(o, o) OVER () AS c, any_value(k ORDER BY o DESC) OVER (PARTITION BY g) AS e FROM t ORDER BY g, o",
+        "SELECT g, o, len(list_filter(array_agg(o) OVER (PARTITION BY g), x -> x > 1)) AS a, sum(o) OVER (PARTITION BY g ORDER BY o) AS b, row_number() OVER (PARTITION BY g ORDER BY o) AS c FROM t ORDER BY g, o",
+        "SELECT g, array_agg(sum(o) ORDER BY g) OVER () AS a FROM t GROUP BY g ORDER BY g",
+    ];
+
     /// <summary>Maps (table maps): subscripts, MAP {k: v}, CAST to MAP(K, V), cardinality, map_contains, and = entry by entry in the entries' order.</summary>
     public static TheoryData<string> Maps =>
     [
