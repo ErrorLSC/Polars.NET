@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.TypeSystem;
 using Kaminari.Sazanami.Filters;
@@ -48,10 +49,10 @@ internal static unsafe class TemporalBlocks
         else
         {
             long* values = (long*)flat.Values;
-            long perSecond = ((TimestampType)type).Unit switch { TimeUnit.Second => 1, TimeUnit.Millisecond => 1_000, TimeUnit.Microsecond => 1_000_000, _ => 1_000_000_000 };
+            TimeUnit unit = ((TimestampType)type).Unit;
             for (int i = 0; i < length; i++)
             {
-                long days = Math.DivRem(IsoTemporal.FloorSeconds(values[i], perSecond, out _), 86_400, out long rest) - (rest < 0 ? 1 : 0);
+                long days = IsoTemporal.DaysOf(values[i], unit);
                 years[i] = (int)days == days ? Year((int)days) : unchecked((int)IsoTemporal.CivilFromDays(days).Year);
             }
         }
@@ -59,16 +60,7 @@ internal static unsafe class TemporalBlocks
     }
 
     /// <summary>The year of a day counted from 1970-01-01.</summary>
-    internal static int Year(int day)
-    {
-        // Neri and Schneider's algorithm, for the days whose count from 0000-03-01 times 4 has 32 bits.
-        uint days = unchecked((uint)day + 719_468);
-        if (days > uint.MaxValue / 4 - 1) return (int)IsoTemporal.CivilFromDays(day).Year;
-        (uint century, uint rest) = Math.DivRem(4 * days + 3, 146_097);
-        ulong product = 2_939_745UL * (rest | 3);
-        bool isNext = (uint)product / 2_939_745 / 4 >= 306; // January and February end the year from March
-        return (int)(100 * century + (uint)(product >> 32)) + (isNext ? 1 : 0);
-    }
+    internal static int Year(int day) => CivilDay.Holds(day) ? new CivilDay(day).Year : (int)IsoTemporal.CivilFromDays(day).Year;
 
     private const long SecondsPerDay = 86_400;
 
@@ -85,21 +77,28 @@ internal static unsafe class TemporalBlocks
         {
             int* days = (int*)flat.Values;
             if (part >= DatePart.Hour) new Span<int>(parts, length).Clear(); // a date is its midnight
-            else for (int i = 0; i < length; i++) parts[i] = OfDay(days[i], part);
+            else if (part == DatePart.Month) EachDay<MonthPart>(days, parts, length);
+            else if (part == DatePart.Day) EachDay<DayPart>(days, parts, length);
+            else if (part == DatePart.OrdinalDay) EachDay<OrdinalDayPart>(days, parts, length);
+            else EachDay<WeekdayPart>(days, parts, length);
         }
         else
         {
             long* values = (long*)flat.Values;
-            long perSecond = ArrowTypes.UnitsPerSecond(((TimestampType)type).Unit);
-            for (int i = 0; i < length; i++)
+            TimeUnit unit = ((TimestampType)type).Unit;
+            long perSecond = ArrowTypes.UnitsPerSecond(unit);
+            if (part == DatePart.Month) EachTime<MonthPart>(values, unit, parts, length);
+            else if (part == DatePart.Day) EachTime<DayPart>(values, unit, parts, length);
+            else if (part == DatePart.OrdinalDay) EachTime<OrdinalDayPart>(values, unit, parts, length);
+            else if (part == DatePart.Weekday) EachTime<WeekdayPart>(values, unit, parts, length);
+            else for (int i = 0; i < length; i++)
             {
-                long days = Days(values[i], perSecond, out int second);
+                _ = Days(values[i], perSecond, out int second);
                 parts[i] = part switch
                 {
                     DatePart.Hour => second / 3600,
                     DatePart.Minute => second % 3600 / 60,
-                    DatePart.Second => second % 60,
-                    _ => OfDay(days, part),
+                    _ => second % 60,
                 };
             }
         }
@@ -121,18 +120,12 @@ internal static unsafe class TemporalBlocks
     }
 
     /// <summary>The day (counted from 1970-01-01) a time is in, and the second of that day.</summary>
-    private static long Days(long value, long perSecond, out int second)
-    {
-        long days = Math.DivRem(IsoTemporal.FloorSeconds(value, perSecond, out _), SecondsPerDay, out long rest);
-        if (rest < 0) (days, rest) = (days - 1, rest + SecondsPerDay);
-        second = (int)rest;
-        return days;
-    }
+    private static long Days(long value, long perSecond, out int second) => IsoTemporal.FloorDays(IsoTemporal.FloorSeconds(value, perSecond, out _), out second);
 
+    // Of a day that CivilDay does not hold.
     private static int OfDay(long day, DatePart part)
     {
-        // 1970-01-01 was a Thursday.
-        if (part == DatePart.Weekday) return (int)(((day + 3) % 7 + 7) % 7) + 1;
+        if (part == DatePart.Weekday) return Weekday(day);
         var (year, month, dayOfMonth) = IsoTemporal.CivilFromDays(day);
         return part switch
         {
@@ -140,6 +133,70 @@ internal static unsafe class TemporalBlocks
             DatePart.Day => dayOfMonth,
             _ => (int)(day - IsoTemporal.DaysFromCivil(year, 1, 1)) + 1,
         };
+    }
+
+    // 1970-01-01 was a Thursday.
+    private static int Weekday(long day) => (int)(((day + 3) % 7 + 7) % 7) + 1;
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void EachDay<TPart>(int* days, int* parts, int length) where TPart : struct, IDayPart
+    {
+        for (int i = 0; i < length; i++)
+        {
+            int day = days[i];
+            parts[i] = CivilDay.Holds(day) ? TPart.Of(day) : OfDay(day, TPart.Part);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void EachTime<TPart>(long* values, TimeUnit unit, int* parts, int length) where TPart : struct, IDayPart
+    {
+        for (int i = 0; i < length; i++)
+        {
+            long day = IsoTemporal.DaysOf(values[i], unit);
+            parts[i] = (int)day == day && CivilDay.Holds((int)day) ? TPart.Of((int)day) : OfDay(day, TPart.Part);
+        }
+    }
+
+    /// <summary>A part of a day, told by a type: a loop of its own for each.</summary>
+    private interface IDayPart
+    {
+        static abstract DatePart Part { get; }
+
+        /// <summary>Of a day that <see cref="CivilDay"/> holds.</summary>
+        static abstract int Of(int day);
+    }
+
+    private readonly struct MonthPart : IDayPart
+    {
+        public static DatePart Part => DatePart.Month;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static int Of(int day) => new CivilDay(day).Month;
+    }
+
+    private readonly struct DayPart : IDayPart
+    {
+        public static DatePart Part => DatePart.Day;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static int Of(int day) => new CivilDay(day).Day;
+    }
+
+    private readonly struct OrdinalDayPart : IDayPart
+    {
+        public static DatePart Part => DatePart.OrdinalDay;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static int Of(int day) => new CivilDay(day).OrdinalDay;
+    }
+
+    private readonly struct WeekdayPart : IDayPart
+    {
+        public static DatePart Part => DatePart.Weekday;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static int Of(int day) => (int)(unchecked((uint)day + CivilDay.ToEpoch + 2) % 7) + 1; // 0000-03-01 was a Wednesday
     }
 
     /// <summary>
@@ -241,6 +298,7 @@ internal static unsafe class TemporalBlocks
         ulong* beyond = null;
         for (int i = 0; i < length; i++)
         {
+            if (CivilDay.Holds(days[i]) && new CivilDay(days[i]).TryAddMonths(by[i], out moved[i])) continue;
             var (year, month, day) = IsoTemporal.CivilFromDays(days[i]);
             long count = year * 12 + (month - 1) + by[i];
             long toYear = Math.DivRem(count, 12, out long toMonth);

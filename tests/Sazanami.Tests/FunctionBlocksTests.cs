@@ -15,10 +15,49 @@ public sealed unsafe class FunctionBlocksTests
     {
         for (int day = -800_000; day < 4_000_000; day++)
         {
-            if (TemporalBlocks.Year(day) != IsoTemporal.CivilFromDays(day).Year) Assert.Fail($"day {day}: {TemporalBlocks.Year(day)}");
+            if (TemporalBlocks.Year(day) != Reference(day).Year) Assert.Fail($"day {day}: {TemporalBlocks.Year(day)}");
         }
         foreach (int day in (int[])[int.MinValue, int.MinValue + 1, int.MaxValue, int.MaxValue - 1, 1_073_741_823 - 719_468, 1_073_741_824 - 719_468, 1_073_741_822 - 719_468, -719_468, -719_469])
-            Assert.Equal(IsoTemporal.CivilFromDays(day).Year, TemporalBlocks.Year(day));
+            Assert.Equal(Reference(day).Year, TemporalBlocks.Year(day));
+    }
+
+    // Howard Hinnant's civil_from_days, for any day.
+    private static (long Year, int Month, int Day) Reference(long days)
+    {
+        long z = days + 719_468, era = (z >= 0 ? z : z - 146_096) / 146_097, doe = z - era * 146_097;
+        long yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365, doy = doe - (365 * yoe + yoe / 4 - yoe / 100), mp = (5 * doy + 2) / 153;
+        int month = (int)(mp < 10 ? mp + 3 : mp - 9);
+        return (yoe + era * 400 + (month <= 2 ? 1 : 0), month, (int)(doy - (153 * mp + 2) / 5 + 1));
+    }
+
+    /// <summary>Every part of a day, and the day months from it, from before the year 0 to past 9999 and at both ends of what 32 bits do, where another arithmetic takes over.</summary>
+    [Fact]
+    public void EveryPartOfADay_IsTheCalendars()
+    {
+        int[] ends = [int.MinValue, int.MaxValue, 1_073_741_822 - 719_468, 1_073_741_823 - 719_468, 1_073_741_824 - 719_468, -719_468, -719_469, -719_162 - 366, -719_162, -719_163, 729_765_514, 729_765_515, 729_765_516];
+        int[] days = [.. Enumerable.Range(-800_000, 4_800_000), .. ends];
+        int[] by = [0, 1, -1, 11, -12, 13, 25, -1200, 1207, 24_000_000, -24_000_000];
+        int[] months = [.. days.Select((_, i) => by[i % by.Length])];
+        using BlockScratch scratch = new();
+        fixed (int* first = days, moves = months)
+        {
+            ColumnBlock block = ColumnBlock.Flat(StorageType.Int32, first, null, days.Length);
+            int* Part(DatePart part) => (int*)TemporalBlocks.Parts(block, Date32Type.Default, part, StorageType.Int32, scratch).Values;
+            int* month = Part(DatePart.Month), day = Part(DatePart.Day), ordinal = Part(DatePart.OrdinalDay), weekday = Part(DatePart.Weekday);
+            ColumnBlock moved = TemporalBlocks.OffsetMonths(block, ColumnBlock.Flat(StorageType.Int32, moves, null, days.Length), scratch);
+            for (int i = 0; i < days.Length; i++)
+            {
+                var (y, m, d) = Reference(days[i]);
+                long count = y * 12 + m - 1 + months[i], toYear = Math.DivRem(count, 12, out long rest);
+                if (rest < 0) (toYear, rest) = (toYear - 1, rest + 12);
+                int last = rest == 1 ? (toYear % 4 == 0 && (toYear % 100 != 0 || toYear % 400 == 0) ? 29 : 28) : rest is 3 or 5 or 8 or 10 ? 30 : 31;
+                long to = IsoTemporal.DaysFromCivil(toYear, (int)rest + 1, Math.Min(d, last));
+                bool holds = moved.Valid == null || (moved.Valid[i >> 6] >> (i & 63) & 1) != 0;
+                if ((month[i], day[i], ordinal[i], weekday[i]) != (m, d, (int)(days[i] - IsoTemporal.DaysFromCivil(y, 1, 1)) + 1, (int)(((days[i] + 3L) % 7 + 7) % 7) + 1)
+                    || IsoTemporal.CivilFromDays(days[i]) != (y, m, d) || holds != ((int)to == to) || holds && ((int*)moved.Values)[i] != to)
+                    Assert.Fail($"day {days[i]} ({y}-{m}-{d}), {months[i]} months: {month[i]} {day[i]} {ordinal[i]} {weekday[i]}, {(holds ? ((int*)moved.Values)[i] : null)} for {to}");
+            }
+        }
     }
 
     [Theory]
@@ -31,10 +70,17 @@ public sealed unsafe class FunctionBlocksTests
         using BlockScratch scratch = new();
         long perDay = 86_400 * (unit switch { TimeUnit.Second => 1L, TimeUnit.Millisecond => 1_000, TimeUnit.Microsecond => 1_000_000, _ => 1_000_000_000 });
         long[] values = [0, -1, 365 * perDay - 1, 365 * perDay, -365 * perDay, -365 * perDay - 1];
-        fixed (long* first = values)
+        fixed (long* pinned = values)
         {
+            long* first = pinned; // (for the local function)
             ColumnBlock years = TemporalBlocks.Years(ColumnBlock.Flat(StorageType.Int64, first, null, values.Length), new TimestampType(unit, (string?)null), scratch);
             Assert.Equal([1970, 1969, 1970, 1971, 1969, 1968], years.As<int>().ToArray());
+            int[] Part(DatePart part) => TemporalBlocks.Parts(ColumnBlock.Flat(StorageType.Int64, first, null, values.Length), new TimestampType(unit, (string?)null), part, StorageType.Int32, scratch).As<int>().ToArray();
+            Assert.Equal([1, 12, 12, 1, 1, 12], Part(DatePart.Month));
+            Assert.Equal([1, 31, 31, 1, 1, 31], Part(DatePart.Day));
+            Assert.Equal([1, 365, 365, 1, 1, 366], Part(DatePart.OrdinalDay));
+            Assert.Equal([4, 3, 4, 5, 3, 2], Part(DatePart.Weekday));
+            Assert.Equal([0, 23, 23, 0, 0, 23], Part(DatePart.Hour));
         }
         Assert.False(TemporalBlocks.HasYears(new TimestampType(unit, "Europe/Paris")));
     }

@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Runtime.CompilerServices;
+using Apache.Arrow.Types;
 
 namespace Kaminari.Sazanami.Text;
 
@@ -24,6 +25,11 @@ internal static partial class IsoTemporal
     /// <summary>The year, month and day of <paramref name="days"/> since 1970-01-01 (proleptic Gregorian, any year).</summary>
     public static (long Year, int Month, int Day) CivilFromDays(long days)
     {
+        if ((int)days == days && CivilDay.Holds((int)days))
+        {
+            CivilDay known = new((int)days);
+            return (known.Year, known.Month, known.Day);
+        }
         // Howard Hinnant's civil_from_days.
         long z = days + 719_468;
         long era = (z >= 0 ? z : z - 146_096) / 146_097;
@@ -85,6 +91,20 @@ internal static partial class IsoTemporal
 
     /// <summary>The days since 1970-01-01 of <paramref name="millis"/> since the epoch (floored: a Date64 value).</summary>
     public static long DaysOfMillis(long millis) => Math.DivRem(millis, 86_400_000L, out long rest) - (rest < 0 ? 1 : 0);
+
+    /// <summary>The days since 1970-01-01 of <paramref name="value"/> in a unit since the epoch (floored): one division, by a constant of its unit.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static long DaysOf(long value, TimeUnit unit)
+    {
+        long days = unit switch
+        {
+            TimeUnit.Microsecond => Math.DivRem(value, 86_400_000_000L, out value),
+            TimeUnit.Millisecond => Math.DivRem(value, 86_400_000L, out value),
+            TimeUnit.Nanosecond => Math.DivRem(value, 86_400_000_000_000L, out value),
+            _ => Math.DivRem(value, 86_400L, out value),
+        };
+        return days + (value >> 63);
+    }
 
     /// <summary>Writes <paramref name="days"/> since 1970-01-01 as <c>yyyy-MM-dd</c>; returns the bytes written.</summary>
     public static int FormatDate(long days, Span<byte> destination)
