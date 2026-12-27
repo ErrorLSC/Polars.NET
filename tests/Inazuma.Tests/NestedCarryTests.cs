@@ -1033,7 +1033,7 @@ public sealed partial class NestedCarryTests
             // Structs with their fields in another order and lists whose items do not meet are not compared: refused, naming both types.
             SqlException order = Assert.Throws<SqlException>(() => SqlFrontend.Plan(catalog, new MemoryBatchSourceTests.Backend(), "SELECT id FROM w WHERE s = r"));
             Assert.Contains("Cannot compare", order.Reason);
-            Assert.Contains("another order", order.Suggestion.Value);
+            Assert.Contains("in the same order. CAST(", order.Suggestion.Value);
             // What SQL's types let through and the engine does not do yet is refused by the engine, by name.
             foreach (string sql in (string[])["SELECT id FROM w WHERE l < l2"])
             {

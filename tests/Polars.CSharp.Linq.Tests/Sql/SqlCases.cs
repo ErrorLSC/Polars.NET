@@ -273,6 +273,61 @@ public static class SqlCases
         "SELECT g, array_agg(sum(o) ORDER BY g) OVER () AS a FROM t GROUP BY g ORDER BY g",
     ];
 
+    /// <summary>Structs (table structs): their fields read, structs made, compared, met with others and cast; as keys, as items of lists.</summary>
+    public static TheoryData<string> Structs =>
+    [
+        // Fields, by the column's name and by the table's; of a field, of a NULL struct; whatever the case.
+        "SELECT id, s.a, x.S.b, x.s.n.c, (s).a AS e, s['B'] AS f, struct_extract(s, 'a') AS g, s.n.d, s IS NULL AS h, s.n IS NULL AS i, (s.n).c + 1 AS j FROM structs x ORDER BY id",
+        "SELECT id, s.* FROM structs ORDER BY id",
+        "SELECT s.a, id FROM structs WHERE s.a = 1 AND s.n.c > 1 AND s.b LIKE 'o%' ORDER BY id",
+        "SELECT id FROM structs WHERE s.a IS NULL ORDER BY id",
+        "SELECT id, s FROM structs ORDER BY id",
+        // A table is meant before a column.
+        "SELECT k.x, k.id FROM (SELECT id, id * 10 AS x, k FROM structs) k ORDER BY k.id",
+        "SELECT q.k.x, y FROM (SELECT id AS y, k FROM structs) q ORDER BY y",
+        // In groups, aggregates, windows, sorts, joins and subqueries.
+        "SELECT s.a, count(*) AS n, sum(s.n.c) AS t, max(s.b) AS m FROM structs GROUP BY s.a ORDER BY s.a",
+        "SELECT k.x, k.y, count(*) AS n FROM structs GROUP BY k ORDER BY k.x, k.y",
+        "SELECT k.x + 1 AS z, max(id) AS m FROM structs GROUP BY k.x HAVING k.x > 0 ORDER BY k.x DESC",
+        "SELECT id, sum(id) OVER (PARTITION BY k.x ORDER BY id) AS a, lag(s.a) OVER (ORDER BY id) AS b FROM structs ORDER BY id",
+        "SELECT t.g, t.o, x.id FROM t JOIN structs x ON t.g = x.k.x AND t.o = x.k.y ORDER BY 1, 2, 3",
+        "SELECT a.id AS l, b.id AS r FROM structs a JOIN structs b ON a.k = b.k ORDER BY l, r",
+        "SELECT id, (SELECT count(*) FROM t WHERE t.o = x.k.y) AS n FROM structs x ORDER BY id",
+        "SELECT id FROM structs x WHERE EXISTS (SELECT 1 FROM t WHERE t.g = k.x AND t.o > x.k.y) ORDER BY id",
+        "SELECT id FROM structs WHERE k IN (SELECT k FROM structs WHERE id = 1) ORDER BY id",
+        "SELECT count(*) AS n FROM (SELECT DISTINCT k FROM structs) q",
+        "SELECT id FROM structs ORDER BY k, id",
+        "SELECT id FROM structs ORDER BY k DESC, id",
+        "SELECT id, k.y AS m FROM structs QUALIFY row_number() OVER (PARTITION BY k.x ORDER BY k.y, id) = 1 ORDER BY id",
+        // As items of lists.
+        "SELECT id, items[1].price AS a, items[1]['qty'] AS b, list_sum(list_transform(items, x -> x.price * x.qty)) AS c, len(list_filter(items, i -> i.qty > 3)) AS e, list_filter(items, i -> i.qty > 3)[1].name AS f FROM structs ORDER BY id",
+        "SELECT id, x.name, x.price * x.qty AS total FROM structs, UNNEST(items) u(x) ORDER BY id, x.price",
+        "SELECT x.name, sum(u.x.qty) AS n FROM structs, UNNEST(items) u(x) WHERE x.price < 5 GROUP BY x.name ORDER BY 1",
+        "SELECT id, x.* FROM structs LEFT JOIN UNNEST(items) u(x) ON TRUE ORDER BY id, x.price",
+        "SELECT g, list_transform(array_agg({'o': o, 's': s} ORDER BY o), i -> i.s) AS a, array_agg({'o': o, 's': s} ORDER BY o DESC)[1].o AS b FROM t GROUP BY g ORDER BY g",
+        "SELECT g, o, (array_agg({'o': o, 'k': k} ORDER BY o) OVER (PARTITION BY g))[1].k AS a FROM t ORDER BY g, o",
+        "SELECT id, list_transform(items, x -> {'n': x.name, 'id': id})[1].id AS a, list_contains(items, {'name': 'pen', 'price': 1.25, 'qty': 1}) AS b FROM structs WHERE id <> 4 ORDER BY id",
+        // Made.
+        "SELECT g, o, {'g': g, o: o + 1, 'Long name': s, 'in': {'d': d, 'n': NULL}} AS a, struct_pack(k := k, d := d).d AS b, {'x': x}.x AS c FROM t ORDER BY g, o",
+        "SELECT id, struct_insert(k, z := id, w := 'w') AS a, struct_insert(s, z := id).z AS b, {'a': NULL} IS NULL AS c FROM structs ORDER BY id",
+        "SELECT q.r.n, q.r.total FROM (SELECT {'n': count(*), 'total': sum(d)} AS r FROM t) q",
+        "SELECT {'g': g} AS r, sum(o) AS n FROM t GROUP BY {'g': g} ORDER BY n",
+        "SELECT g, {'g': g, 'n': count(*)} AS r FROM t GROUP BY g ORDER BY g",
+        // Compared, a NULL field equal to another; met, field by field.
+        "SELECT id, k = {'x': 1, 'y': 1} AS a, k <> {'x': 1, 'y': 1.0} AS b, k IS NOT DISTINCT FROM NULL AS c, k IS DISTINCT FROM {'x': id, 'y': 1} AS h, s = {'a': NULL, 'B': NULL, 'n': NULL} AS e, k IN ({'x': 2, 'y': 0}, {'x': 1, 'y': 2}) AS f, {'X': 1, 'y': id} = k AS g FROM structs ORDER BY id",
+        "SELECT id, CASE WHEN id > 2 THEN k ELSE {'x': id, 'y': 0.5} END AS a, coalesce(k, {'x': 0, 'y': 0}) AS b, [k, {'x': 9, 'y': NULL}][2].x AS c, nullif(k, {'x': 1, 'y': 1}) AS e FROM structs ORDER BY id",
+        "SELECT k, id FROM structs UNION ALL SELECT {'x': 1.5, 'y': 2::BIGINT}, 9 ORDER BY id",
+        "SELECT count(*) AS n FROM (SELECT k FROM structs UNION SELECT {'x': 1::BIGINT, 'y': 1}) q",
+        "SELECT r.a, r.b FROM (VALUES ({'a': 1, 'b': 'x'}), ({'a': 2.5, 'b': NULL})) v(r) ORDER BY r.a",
+        "SELECT id, CASE WHEN id = 1 THEN items ELSE [{'name': 'n', 'price': 1, 'qty': 2.5}] END[1].qty AS q FROM structs ORDER BY id",
+        // Cast, the fields paired by name: in another order, one more, one less, nested, in lists.
+        "SELECT id, CAST(k AS STRUCT(y BIGINT, z VARCHAR, X DECIMAL(5,1))) AS a, (k::STRUCT(y VARCHAR)).y || '!' AS b, s::STRUCT(n STRUCT(d TIMESTAMP, c DOUBLE), a TINYINT) AS c, CAST(items AS STRUCT(qty DOUBLE, name VARCHAR)[])[1].qty AS e FROM structs ORDER BY id",
+        // (A cast that fails is not reached behind a test.)
+        "SELECT id, (CASE WHEN id < 3 THEN CAST({'a': id * 60, 'b': k} AS STRUCT(b STRUCT(y TINYINT), a TINYINT)) END).a AS a, (CASE WHEN s.a < 4 THEN CAST(s AS STRUCT(b VARCHAR, a TINYINT)) ELSE {'b': 'none', 'a': 0} END) AS b FROM structs ORDER BY id",
+        "SELECT k.x, (SELECT max(o) FROM t WHERE t.g = q.x) AS m, list_sum(list_transform(array_agg(k), i -> i.y + k.x)) AS n FROM (SELECT k, k.x FROM structs) q GROUP BY k.x, x ORDER BY 1",
+        "SELECT TRY_CAST({'a': 'x', 'b': '2'} AS STRUCT(b INTEGER, a INTEGER)) AS a, CAST({'a': [], 'b': NULL} AS STRUCT(a INTEGER[], b DATE, c INTEGER)) AS b, CAST(NULL AS STRUCT(a INTEGER)) IS NULL AS c, TRY_CAST(r AS STRUCT(a INTEGER)).a AS e FROM (SELECT {'a': s} AS r FROM t WHERE g = 1) q",
+    ];
+
     /// <summary>Maps (table maps): subscripts, MAP {k: v}, CAST to MAP(K, V), cardinality, map_contains, and = entry by entry in the entries' order.</summary>
     public static TheoryData<string> Maps =>
     [

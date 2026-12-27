@@ -67,6 +67,14 @@ public static class SqlOracle
                 (5, MAP {'a': 1, 'b': 2}, MAP {3: NULL}),
                 (6, MAP {'c': NULL}, MAP {1: 'uno'})
             ) v(id, m, n)) TO '{{dir}}/maps.parquet' (FORMAT parquet);
+            CREATE TABLE structs(id INTEGER, s STRUCT(a INTEGER, "B" VARCHAR, n STRUCT(c DECIMAL(7,2), d DATE)), items STRUCT(name VARCHAR, price DECIMAL(7,2), qty INTEGER)[], k STRUCT(x INTEGER, y INTEGER));
+            INSERT INTO structs VALUES
+                (1, {'a': 1, 'B': 'one', 'n': {'c': 1.50, 'd': DATE '2024-02-29'} }, [{'name': 'pen', 'price': 1.25, 'qty': 4}, {'name': 'a pencil of more than twelve bytes', 'price': 0.50, 'qty': 10}], {'x': 1, 'y': 1}),
+                (2, NULL, NULL, {'x': 1, 'y': 2}),
+                (3, {'a': NULL, 'B': NULL, 'n': NULL}, [], NULL),
+                (4, {'a': 4, 'B': 'a much longer text than twelve bytes', 'n': {'c': NULL, 'd': NULL} }, [{'name': NULL, 'price': 7.00, 'qty': NULL}], {'x': 1, 'y': 1}),
+                (5, {'a': 1, 'B': 'one', 'n': {'c': 1.50, 'd': DATE '2024-02-29'} }, [{'name': 'pen', 'price': 1.25, 'qty': 1}, NULL], {'x': 2, 'y': 0});
+            COPY structs TO '{{dir}}/structs.parquet' (FORMAT parquet);
             """;
         command.ExecuteNonQuery();
     }
@@ -158,6 +166,8 @@ public static class SqlOracle
     static bool Same(object? e, object? a)
     {
         if (e is null || a is null) return e is null && a is null;
+        // Structs: field by field, in order.
+        if (e is Dictionary<string, object?> fields) return Same(fields.Values.ToArray(), a is Dictionary<string, object?> given ? given.Values.ToArray() : a);
         // Lists: item by item.
         if (e is not string && a is not string && e is System.Collections.IEnumerable expected && a is System.Collections.IEnumerable actual)
         {

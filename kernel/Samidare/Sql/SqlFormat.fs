@@ -55,6 +55,7 @@ module internal SqlFormat =
 
     let rec private typeName (t: SqlTypeName) =
         if t.Name = "ARRAY" && t.Arguments.Length = 1 then typeName t.Arguments.Head + "[" + (t.Parameters |> List.map string |> String.concat "") + "]"
+        elif not t.Fields.IsEmpty then t.Name + "(" + (List.map2 (fun f part -> name f + " " + typeName part) t.Fields t.Arguments |> String.concat ", ") + ")"
         elif not t.Arguments.IsEmpty then t.Name + "(" + (t.Arguments |> List.map typeName |> String.concat ", ") + ")"
         elif t.Parameters.IsEmpty then t.Name
         else t.Name + "(" + (t.Parameters |> List.map string |> String.concat ", ") + ")"
@@ -101,6 +102,11 @@ module internal SqlFormat =
         | SqlExprKind.Cast(operand, t, isTry) -> $"""{(if isTry then "TRY_CAST" else "CAST")}({expression operand} AS {typeName t})"""
         | SqlExprKind.Extract(field, operand) -> $"EXTRACT({field} FROM {expression operand})"
         | SqlExprKind.Subscript(target, key) -> $"({expression target}[{expression key}])"
+        | SqlExprKind.Field(target, field) -> $"({expression target}).{name field}"
+        | SqlExprKind.StructLiteral fields -> "{" + (fields |> List.map (fun (f, v) -> $"{quote f.Text}: {expression v}") |> join ", ") + "}"
+        | SqlExprKind.StructInsert(target, fields) ->
+            let inserted = fields |> List.map (fun (f, v) -> $"{name f} := {expression v}") |> join ", "
+            $"struct_insert({expression target}, {inserted})"
         | SqlExprKind.ArrayLiteral items -> "[" + (items |> List.map expression |> join ", ") + "]"
         | SqlExprKind.Slice(target, low, high) ->
             let bound (e: SqlExpr option) = e |> Option.map expression |> Option.defaultValue ""

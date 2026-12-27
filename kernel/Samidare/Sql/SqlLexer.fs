@@ -58,6 +58,7 @@ module internal SqlLexer =
             | '>', '=' -> ">="
             | '|', '|' -> "||"
             | ':', ':' when not dialect.IsSpark -> "::"
+            | ':', '=' when not dialect.IsSpark -> ":="
             | '-', '>' when not dialect.IsSpark -> "->"
             | '=', '=' when dialect.IsSpark -> "=="
             | _ -> null

@@ -19,6 +19,7 @@ public class SqlFunctionTests
     [MemberData(nameof(SqlCases.PartitionLists), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.Vectors), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.Unsigned), MemberType = typeof(SqlCases))]
+    [MemberData(nameof(SqlCases.Structs), MemberType = typeof(SqlCases))]
     public void Gives_DuckDBs_rows(string sql)
     {
         var (dir, catalog) = SqlEndToEndTests.Data.Value;
@@ -50,6 +51,33 @@ public class SqlFunctionTests
         Assert.ThrowsAny<Exception>(() => Run("SELECT CAST(a AS INTEGER[2]) AS a FROM arrays"));
         Assert.All(Run("SELECT len(a) AS n, len(CASE WHEN len(a) = 2 THEN CAST(a AS BIGINT[2]) END) AS m FROM arrays"), static r => Assert.Equal(r[0] is 2L ? 2L : null, r[1]));
         Assert.Equal([[1], [2], [3], [4]], Run("SELECT x FROM (SELECT CAST([1, 2] AS INTEGER[2]) AS v UNION ALL SELECT CAST([3, 4] AS INTEGER[2])) t, UNNEST(v) u(x) ORDER BY x"));
+    }
+
+    /// <summary>
+    /// Structs where the frontend takes more than DuckDB, or something else: a quoted name matches exactly, which tells two fields apart that differ by
+    /// case; the fields of a field (`s.n.*`), and of a SELECT item in ORDER BY; what a struct does not meet a cast makes meet.
+    /// </summary>
+    [Fact]
+    public void Structs_of_our_own()
+    {
+        void Gives(List<object?[]> expected, string sql) => Assert.Null(SqlOracle.Difference(expected, TpcdsSqlResultTests.Run(SqlEndToEndTests.Data.Value.Catalog, sql)));
+        Gives([[1, 1.50m, new DateOnly(2024, 2, 29)], [2, null, null]], "SELECT id, s.n.* FROM structs WHERE id < 3 ORDER BY id");
+        Gives([[1, 1], [1, 2], [2, 0]], "SELECT structs.k.* FROM structs WHERE k IS NOT NULL GROUP BY k ORDER BY 1, 2");
+        Gives([[3], [2], [1]], "SELECT o FROM (SELECT {'v': o} AS r, o FROM t WHERE g = 1) q ORDER BY r.v DESC");
+        Gives([[new object?[] { 3 }], [new object?[] { 2 }], [new object?[] { 1 }]], "SELECT {'v': o} AS r FROM t WHERE g = 1 ORDER BY r.v DESC");
+        Gives([[true]], "SELECT CAST({'y': 1, 'x': 2} AS STRUCT(x INTEGER, y INTEGER)) = {'x': 2, 'y': 1}");
+        // A null inside is the smallest, as in a map; a whole one is where the sort says.
+        Gives([[2], [3], [1], [4]], "SELECT x FROM (VALUES (1, {'a': 1}), (2, {'a': NULL}), (3, {'a': -5}), (4, NULL)) v(x, r) ORDER BY r NULLS LAST");
+        Gives([[1], [3], [2], [4]], "SELECT x FROM (VALUES (1, {'a': 1}), (2, {'a': NULL}), (3, {'a': -5}), (4, NULL)) v(x, r) ORDER BY r DESC");
+    }
+
+    /// A struct a subquery gives, read field by field. (Inazuma takes no struct as the value of a subquery yet.)
+    [Fact]
+    public void A_struct_of_a_subquery()
+    {
+        const string Sql = "SELECT CAST((SELECT k FROM structs WHERE id = 1) AS STRUCT(x BIGINT, y VARCHAR)) AS a, (SELECT k FROM structs WHERE id = 2).y AS b, struct_insert((SELECT k FROM structs WHERE id = 1), z := 1).z AS c";
+        var (dir, catalog) = SqlEndToEndTests.Data.Value;
+        Assert.Null(SqlOracle.Difference(SqlOracle.DuckDbRows(dir, Sql), TpcdsSqlResultTests.Run(catalog, Sql)));
     }
 
     private enum Color { Red, Green }

@@ -655,12 +655,15 @@ module internal SqlParser =
                 this.Node(SqlExprKind.Unary(op, operand), start)
             else this.Postfix()
 
-        /// A primary expression and its subscripts: `m['k']`, `m['k']['j']`.
+        /// A primary expression, its subscripts and its fields: `m['k']`, `m['k']['j']`, `(x).a`, `x[1].a`.
         member this.Postfix() : SqlExpr =
             let start = this.Peek.Span.Start
             let mutable e = this.Primary()
-            while this.IsSymbol "[" || this.IsSymbol "::" do
-                if this.Advance().Text = "[" then
+            while this.IsSymbol "[" || this.IsSymbol "::" || (not dialect.IsSpark && this.IsSymbol "." && this.AtName 1) do
+                let opening = this.Advance().Text
+                if opening = "." then
+                    e <- this.Node(SqlExprKind.Field(e, this.Identifier "as a field"), start)
+                elif opening = "[" then
                     // `x[key]`, or a slice: `x[low:high]`, `x[:high]`, `x[low:]`.
                     let low = if this.IsSymbol ":" then None else Some(this.Expression())
                     if this.IsSymbol ":" && dialect.IsSpark then this.Fail("Slices are not supported", this.Peek.Span)
@@ -739,6 +742,38 @@ module internal SqlParser =
                             key, this.Expression())
                 if not (this.AcceptSymbol "}") then this.Expected("'}'", "to close the map")
                 this.Node(SqlExprKind.MapLiteral entries, start)
+            // DuckDB's struct literal: {'a': v, b: w}.
+            | SqlTokenKind.Symbol when not dialect.IsSpark && t.Text = "{" ->
+                this.Advance() |> ignore
+                if this.IsSymbol "}" then this.Fail("A struct has one field or more", { t.Span with Length = 2 })
+                let fields =
+                    this.CommaList(fun () ->
+                        let name =
+                            match this.Peek with
+                            | { Kind = SqlTokenKind.String } as text ->
+                                this.Advance() |> ignore
+                                { Text = text.Text; Quoted = true; Span = text.Span }
+                            | _ -> this.Identifier "for a field of a struct"
+                        if not (this.AcceptSymbol ":") then this.Expected("':'", "between a field's name and its value")
+                        name, this.Expression())
+                if not (this.AcceptSymbol "}") then this.Expected("'}'", "to close the struct")
+                this.EachOnce(fields |> List.map fst)
+                this.Node(SqlExprKind.StructLiteral fields, start)
+            // struct_pack(a := v, ...) and struct_insert(s, a := v, ...).
+            | SqlTokenKind.Word when not dialect.IsSpark && this.IsWord "STRUCT_PACK" && this.IsSymbol("(", 1) ->
+                this.Advance() |> ignore
+                let fields = this.Parenthesized(fun () -> this.CommaList(fun () -> this.NamedValue "struct_pack(name := value)"))
+                this.EachOnce(fields |> List.map fst)
+                this.Node(SqlExprKind.StructLiteral fields, start)
+            | SqlTokenKind.Word when not dialect.IsSpark && this.IsWord "STRUCT_INSERT" && this.IsSymbol("(", 1) ->
+                this.Advance() |> ignore
+                let target, fields =
+                    this.Parenthesized(fun () ->
+                        let target = this.Expression()
+                        if not (this.AcceptSymbol ",") then this.Expected("',' and the fields to add", "in struct_insert(struct, name := value)")
+                        target, this.CommaList(fun () -> this.NamedValue "struct_insert(struct, name := value)"))
+                this.EachOnce(fields |> List.map fst)
+                this.Node(SqlExprKind.StructInsert(target, fields), start)
             // A list of items: ARRAY[a, b], or [a, b] as DuckDB writes it.
             | SqlTokenKind.Word when not dialect.IsSpark && this.IsWord "ARRAY" && this.IsSymbol("[", 1) ->
                 this.Advance() |> ignore
@@ -821,6 +856,20 @@ module internal SqlParser =
                 if this.IsSymbol "(" then this.FunctionCall(name, start)
                 else this.Node(SqlExprKind.Column name, start)
             | _ -> this.Expected("an expression", "")
+
+        /// `name := value`, a field and what it holds.
+        member this.NamedValue(where: string) : SqlIdentifier * SqlExpr =
+            if not (this.AtName() && this.IsSymbol(":=", 1)) then this.Expected("a field's name and ':='", $"in {where}")
+            let name = this.Identifier "for a field"
+            this.Advance() |> ignore
+            name, this.Expression()
+
+        /// Refuses the fields of a struct where two have one name, case aside.
+        member this.EachOnce(names: SqlIdentifier list) =
+            names
+            |> List.iteri (fun i name ->
+                if names |> List.take i |> List.exists (fun before -> String.Equals(before.Text, name.Text, StringComparison.OrdinalIgnoreCase)) then
+                    this.Fail($"The struct has two fields named {name.Text}", name.Span, "The names of a struct's fields differ by more than case."))
 
         /// `IGNORE NULLS` (Some true) or `RESPECT NULLS` (Some false) when it comes next.
         member this.NullTreatment() : bool option =
@@ -1032,7 +1081,7 @@ module internal SqlParser =
                         | true, n -> [ n ]
                         | _ -> this.Fail($"Lists of {written.Text} items are too large", written.Span)
                 this.Advance() |> ignore
-                t <- { Name = "ARRAY"; Parameters = size; Arguments = [ t ]; Span = this.SpanFrom start }
+                t <- { Name = "ARRAY"; Parameters = size; Arguments = [ t ]; Fields = []; Span = this.SpanFrom start }
             t
 
         /// A type in CAST: words (`DOUBLE PRECISION`, `TIMESTAMP WITH TIME ZONE`) and integer parameters.
@@ -1049,7 +1098,14 @@ module internal SqlParser =
                 let arguments = this.CommaList(fun () -> this.TypeName())
                 let close = if angled then ">" else ")"
                 if not (this.AcceptSymbol close) then this.Expected($"'{close}'", $"to close the {words.[0].ToLowerInvariant()} type")
-                { Name = words.[0]; Parameters = []; Arguments = arguments; Span = this.SpanFrom start }
+                { Name = words.[0]; Parameters = []; Arguments = arguments; Fields = []; Span = this.SpanFrom start }
+            else
+            // STRUCT(a INTEGER, b VARCHAR).
+            if words.Count = 1 && words.[0] = "STRUCT" && not dialect.IsSpark then
+                if not (this.IsSymbol "(") then this.Expected("'(' and the fields", "after STRUCT")
+                let fields = this.Parenthesized(fun () -> this.CommaList(fun () -> this.Identifier "for a field of a struct", this.TypeName()))
+                this.EachOnce(fields |> List.map fst)
+                { Name = "STRUCT"; Parameters = []; Arguments = fields |> List.map snd; Fields = fields |> List.map fst; Span = this.SpanFrom start }
             else
             let parameters =
                 if this.IsSymbol "(" then
@@ -1062,7 +1118,7 @@ module internal SqlParser =
                             | true, v -> v
                             | _ -> this.Fail($"The type parameter {t.Text} is too large", t.Span)))
                 else []
-            { Name = String.Join(" ", words); Parameters = parameters; Arguments = []; Span = this.SpanFrom start }
+            { Name = String.Join(" ", words); Parameters = parameters; Arguments = []; Fields = []; Span = this.SpanFrom start }
 
         // ------------------------------------------------------------------------------------------------------
         // Statements

@@ -964,6 +964,9 @@ module internal SparkExpressions =
         | SqlExprKind.ArrayLiteral _
         | SqlExprKind.Lambda _
         | SqlExprKind.Slice _ -> fail cx span "Lists are not supported in these expressions" None
+        | SqlExprKind.Field _
+        | SqlExprKind.StructLiteral _
+        | SqlExprKind.StructInsert _ -> fail cx span "Structs are not made in these expressions" None
 
     and private column (cx: SparkContext) (span: SqlSpan) (name: SqlName) : SqlValue =
         let first = name.Head

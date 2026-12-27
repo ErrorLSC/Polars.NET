@@ -295,6 +295,19 @@ module SqlParserTests =
             Assert.Throws<SqlException>(fun () -> SqlParser.parseExpression SqlDialect.SparkExpression text |> ignore) |> ignore
 
     [<Fact>]
+    let ``Structs written out, struct types and fields are read`` () =
+        Assert.Equal(expr "{'a': 1, 'b c': x}", expr "{a: 1, \"b c\": x}")
+        Assert.Equal(expr "{'a': 1, 'b': x}", expr "struct_pack(a := 1, b := x)")
+        for text in [ "s.a.b"; "(s.a[1]).b"; "((a + 1)).b"; "{'a': {'b': 1}}"; "struct_insert(s, a := 1, \"B c\" := x)"; "CAST(s AS STRUCT(a INTEGER, \"B\" STRUCT(c DECIMAL(7, 2))[])[])" ] do
+            Assert.Equal(expr text, expr (expr text))
+        Assert.Equal("CAST(s AS STRUCT(a INTEGER, b VARCHAR[]))", expr "s::struct(a integer, b varchar[])")
+        // A field of a cast's value stands behind it, one of a cast to a list's item behind parentheses.
+        Assert.Equal(expr "(CAST(s AS STRUCT(a INTEGER))).a", expr "s::struct(a integer).a")
+        // The Spark expression profile reads none of them.
+        for text in [ "{'a': 1}"; "(s).a"; "CAST(s AS STRUCT(a INT))" ] do
+            Assert.Throws<SqlException>(fun () -> SqlParser.parseExpression SqlDialect.SparkExpression text |> ignore) |> ignore
+
+    [<Fact>]
     let ``Casts by ::, TRIM and POSITION, FILTER, WITHIN GROUP, the WINDOW clause, QUALIFY and NATURAL joins are read`` () =
         // x::type is a cast, tighter than a sign and than arithmetic.
         Assert.Equal(expr "-(CAST(a AS INTEGER)) + CAST(CAST(b AS DECIMAL(7, 2)) AS BIGINT)", expr "-a::integer + b::decimal(7,2)::bigint")

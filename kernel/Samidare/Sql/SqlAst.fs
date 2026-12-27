@@ -9,7 +9,9 @@ namespace Kaminari.Samidare.Sql
 /// map), `element_at(m, k)` (the value, as Spark and Trino give it; DuckDB gives a list of it), `map_contains_key`
 /// (DuckDB's `map_contains`), `cardinality` (BIGINT), `map_keys` and `map_values` (lists, selected as they are); maps
 /// compare, sort, group and join entry by entry, in entry order (as DuckDB); `x::type` for `CAST(x AS type)`; QUALIFY
-/// (a condition over the rows the window functions have ranked, after HAVING and before DISTINCT).
+/// (a condition over the rows the window functions have ranked, after HAVING and before DISTINCT); structs, as DuckDB
+/// writes them: `s.a` (of `x.a`, x is a table before it is a column), `(expr).a`, `s['a']`, `s.*`, `{'a': 1}`,
+/// `struct_pack(a := 1)`, `struct_insert(s, b := 2)`, `STRUCT(a INTEGER)` in a cast, which pairs fields by name.
 [<RequireQualifiedAccess>]
 type internal SqlDialect =
     | Standard
@@ -52,8 +54,8 @@ type internal SqlLiteral =
     | Interval of value: string * unit: string
 
 /// A type as written in CAST: its words upper case (`DOUBLE PRECISION`), its parameters (`DECIMAL(7, 2)`) and its type
-/// arguments (`MAP(VARCHAR, BIGINT)`, `MAP<STRING, BIGINT>`).
-type internal SqlTypeName = { Name: string; Parameters: int list; Arguments: SqlTypeName list; Span: SqlSpan }
+/// arguments (`MAP(VARCHAR, BIGINT)`, `MAP<STRING, BIGINT>`), named by `Fields` for a struct's (`STRUCT(a INTEGER, b VARCHAR)`).
+type internal SqlTypeName = { Name: string; Parameters: int list; Arguments: SqlTypeName list; Fields: SqlIdentifier list; Span: SqlSpan }
 
 [<RequireQualifiedAccess>]
 type internal SqlUnaryOp =
@@ -137,7 +139,13 @@ and [<RequireQualifiedAccess>] internal SqlExprKind =
     /// `EXTRACT(field FROM x)`, the field upper case.
     | Extract of field: string * SqlExpr
     | Function of SqlFunctionCall
-    /// `x[key]`: a map's value of a key.
+    /// `(x).a`, `x[1].a`: a field of a struct. (`s.a` is a Column: what its names lead to is the binder's to say.)
+    | Field of SqlExpr * SqlIdentifier
+    /// `{'a': x, b: y}`, `struct_pack(a := x)`: a struct of the fields, in order (not in SparkExpression).
+    | StructLiteral of fields: (SqlIdentifier * SqlExpr) list
+    /// `struct_insert(s, a := x)`: a struct's fields and behind them these.
+    | StructInsert of SqlExpr * fields: (SqlIdentifier * SqlExpr) list
+    /// `x[key]`: a map's value of a key, a list's item, a struct's field.
     | Subscript of SqlExpr * key: SqlExpr
     /// `MAP {k: v, ...}`: a map of the entries, in order (DuckDB's literal; not in SparkExpression).
     | MapLiteral of entries: (SqlExpr * SqlExpr) list
@@ -242,7 +250,7 @@ and internal SqlSelect =
 
 and [<RequireQualifiedAccess>] internal SqlSelectItem =
     | Expr of SqlExpr * alias: SqlIdentifier option
-    /// `*` (no qualifier) or `t.*`.
+    /// `*` (no qualifier), `t.*`, or a struct's fields `s.*`.
     | Wildcard of qualifier: SqlName option * span: SqlSpan
 
 /// A GROUP BY element.

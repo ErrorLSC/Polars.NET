@@ -53,9 +53,17 @@ public class TpcdsSqlResultTests
         for (var r = 0; r < df.Height; r++)
         {
             var row = new object?[width];
-            for (var c = 0; c < width; c++) row[c] = df[r, c];
+            for (var c = 0; c < width; c++) row[c] = Value(df.Column(c), r);
             rows.Add(row);
         }
         return rows;
+
+        // A struct: the values of its fields, in order.
+        static object? Value(Series series, int row)
+        {
+            if (series.DataType.Kind != DataTypeKind.Struct || series.IsNullAt(row)) return series[row];
+            using var fields = series.Unnest();
+            return Enumerable.Range(0, fields.ColumnNames.Length).Select(c => Value(fields.Column(c), row)).ToArray();
+        }
     }
 }

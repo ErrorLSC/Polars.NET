@@ -48,6 +48,7 @@ public sealed class SqlFunctionTests : IClassFixture<SqlFunctionTests.SqlData>
     [MemberData(nameof(SqlCases.PartitionLists), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.Vectors), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.Unsigned), MemberType = typeof(SqlCases))]
+    [MemberData(nameof(SqlCases.Structs), MemberType = typeof(SqlCases))]
     public void GivesDuckDBsRows(string sql)
     {
         List<object?[]> actual = Rows(sql);
@@ -70,6 +71,24 @@ public sealed class SqlFunctionTests : IClassFixture<SqlFunctionTests.SqlData>
         // The whole null alone is where the sort says.
         Assert.Equal([3, 4, 1, 5, 2, 6], Rows("SELECT id FROM maps ORDER BY m NULLS FIRST, id").Select(static r => Convert.ToInt32(r[0])));
         Assert.Equal([6, 2, 1, 5, 4, 3], Rows("SELECT id FROM maps ORDER BY m DESC NULLS LAST, id").Select(static r => Convert.ToInt32(r[0])));
+    }
+
+    /// <summary>
+    /// Structs where the frontend takes more than DuckDB, or something else: a quoted name matches exactly, which tells two fields apart that differ by
+    /// case; the fields of a field (`s.n.*`), and of a SELECT item in ORDER BY; what a struct does not meet a cast makes meet.
+    /// </summary>
+    [Fact]
+    public void StructsOfOurOwn()
+    {
+        void Gives(List<object?[]> expected, string sql) => Assert.Null(SqlOracle.Difference(expected, Rows(sql)));
+        Gives([[1, 1.50m, new DateOnly(2024, 2, 29)], [2, null, null]], "SELECT id, s.n.* FROM structs WHERE id < 3 ORDER BY id");
+        Gives([[1, 1], [1, 2], [2, 0]], "SELECT structs.k.* FROM structs WHERE k IS NOT NULL GROUP BY k ORDER BY 1, 2");
+        Gives([[3], [2], [1]], "SELECT o FROM (SELECT {'v': o} AS r, o FROM t WHERE g = 1) q ORDER BY r.v DESC");
+        Gives([[new object?[] { 3 }], [new object?[] { 2 }], [new object?[] { 1 }]], "SELECT {'v': o} AS r FROM t WHERE g = 1 ORDER BY r.v DESC");
+        Gives([[true]], "SELECT CAST({'y': 1, 'x': 2} AS STRUCT(x INTEGER, y INTEGER)) = {'x': 2, 'y': 1}");
+        // A null inside is the smallest, as in a map; a whole one is where the sort says.
+        Gives([[2], [3], [1], [4]], "SELECT x FROM (VALUES (1, {'a': 1}), (2, {'a': NULL}), (3, {'a': -5}), (4, NULL)) v(x, r) ORDER BY r NULLS LAST");
+        Gives([[1], [3], [2], [4]], "SELECT x FROM (VALUES (1, {'a': 1}), (2, {'a': NULL}), (3, {'a': -5}), (4, NULL)) v(x, r) ORDER BY r DESC");
     }
 
     /// <summary>A subquery that reads no item of the list is a value of the row, read for each (DuckDB takes no subquery there: it is given the value as a column).</summary>

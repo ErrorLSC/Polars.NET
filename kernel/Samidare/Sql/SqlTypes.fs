@@ -19,6 +19,8 @@ type internal SqlTypeClass =
     | Map of key: LogicalType * value: LogicalType
     /// A list of items of this type, of any number of them or of a fixed one (SqlTypes.fixedSize).
     | List of item: LogicalType
+    /// A struct of these fields, in order.
+    | Struct of fields: (string * LogicalType) list
     | Other
 
 /// SQL's type rules over IR types (sql-frontend design, Q4): numeric promotion, decimal results as Spark computes them,
@@ -57,8 +59,10 @@ module internal SqlTypes =
             | :? ListType as l -> SqlTypeClass.List(LogicalType.Arrow l.ValueDataType)
             | :? LargeListType as l -> SqlTypeClass.List(LogicalType.Arrow l.ValueDataType)
             | :? FixedSizeListType as l -> SqlTypeClass.List(LogicalType.Arrow l.ValueDataType)
+            | :? StructType as s -> SqlTypeClass.Struct [ for f in s.Fields -> f.Name, LogicalType.Arrow f.DataType ]
             | _ -> SqlTypeClass.Other
         | LogicalType.ListOf item -> SqlTypeClass.List item
+        | LogicalType.StructOf fields -> SqlTypeClass.Struct fields
         | _ -> SqlTypeClass.Other
 
     let isNumeric (t: LogicalType) =
@@ -87,6 +91,11 @@ module internal SqlTypes =
         | Some t -> LogicalType.Arrow(FixedSizeListType(Apache.Arrow.Field("item", t, true), size))
         | None -> LogicalType.ListOf item
 
+    /// The struct type of these fields (Arrow's, unless a field has no Arrow type: an Enum).
+    let structOf (fields: (string * LogicalType) list) : LogicalType =
+        let t = LogicalType.StructOf fields
+        LogicalTypes.tryArrow t |> Option.map LogicalType.Arrow |> Option.defaultValue t
+
     /// The SQL name of a type, for messages.
     let rec display (t: LogicalType) =
         match classify t with
@@ -112,6 +121,9 @@ module internal SqlTypes =
             match fixedSize t with
             | Some size -> $"{display item}[{size}]"
             | None -> $"{display item}[]"
+        | SqlTypeClass.Struct fields ->
+            let shown = fields |> List.map (fun (name, field) -> $"{name} {display field}") |> String.concat ", "
+            $"STRUCT({shown})"
         | SqlTypeClass.Other -> t.Display
 
     /// The map type of these key and value types (keys never null).
@@ -197,29 +209,35 @@ module internal SqlTypes =
         | _ -> false
 
     /// The names of the types a cast takes, for messages.
-    let names = "BOOLEAN, TINYINT, SMALLINT, INTEGER, BIGINT, the same without a sign (UTINYINT, USMALLINT, UINTEGER, UBIGINT), DECIMAL(p, s), REAL, DOUBLE, VARCHAR, DATE, TIMESTAMP, MAP(key, value)"
+    let names = "BOOLEAN, TINYINT, SMALLINT, INTEGER, BIGINT, the same without a sign (UTINYINT, USMALLINT, UINTEGER, UBIGINT), DECIMAL(p, s), REAL, DOUBLE, VARCHAR, DATE, TIMESTAMP, MAP(key, value), STRUCT(name type, ...)"
 
-    /// Whether a type is a list or a struct.
-    let isListOrStruct (t: LogicalType) =
-        match t with
-        | LogicalType.Arrow(:? ListType | :? LargeListType | :? StructType) -> true
+    /// Whether a type is a struct or holds one, whose values have an order to sort by and none that `<` tells.
+    let rec holdsStruct (t: LogicalType) : bool =
+        match classify t with
+        | SqlTypeClass.Struct _ -> true
+        | SqlTypeClass.List item -> holdsStruct item
+        | SqlTypeClass.Map(key, value) -> holdsStruct key || holdsStruct value
         | _ -> false
 
-    /// Whether two types are lists of the same items, of any number or of the same fixed one, however an engine lays a list out (offsets of 32 or 64 bits).
-    let rec sameList (a: LogicalType) (b: LogicalType) : bool =
+    /// Whether two types are lists of the same items, of any number or of the same fixed one, however an engine lays a list out (offsets of 32 or 64 bits),
+    /// or structs of the same fields under the same names.
+    let rec sameNested (a: LogicalType) (b: LogicalType) : bool =
         match classify a, classify b with
-        | SqlTypeClass.List x, SqlTypeClass.List y -> fixedSize a = fixedSize b && (x = y || sameList x y)
+        | SqlTypeClass.List x, SqlTypeClass.List y -> fixedSize a = fixedSize b && (x = y || sameNested x y)
+        | SqlTypeClass.Struct xs, SqlTypeClass.Struct ys -> xs.Length = ys.Length && List.forall2 (fun (n, x) (m, y) -> n = m && (x = y || sameNested x y)) xs ys
         | _ -> false
 
-    /// What to do about two types that do not meet, where both are structs; None for other types.
-    let nestedAdvice (a: LogicalType) (b: LogicalType) : string option =
-        match a, b with
-        | LogicalType.Arrow(:? StructType as x), LogicalType.Arrow(:? StructType as y) ->
-            let names (t: StructType) = t.Fields |> Seq.map (fun f -> f.Name) |> Seq.sort |> List.ofSeq
-            if names x = names y && (x.Fields |> Seq.map (fun f -> f.Name) |> List.ofSeq) <> (y.Fields |> Seq.map (fun f -> f.Name) |> List.ofSeq) then
-                Some "Two structs are compared field by field in the order of their fields, and these have them in another order: compare the fields one by one (a.x = b.x AND a.y = b.y)."
-            else
-                Some "Two structs are compared only where they have the same fields, of the same types, in the same order: compare the fields one by one."
+    /// Whether two names are one to SQL, which ignores the case of a name that is not quoted.
+    let private sameName (a: string) (b: string) = System.String.Equals(a, b, System.StringComparison.OrdinalIgnoreCase)
+
+    /// What to do about two types that do not meet, where both are structs (or lists of them); None for other types.
+    let rec nestedAdvice (a: LogicalType) (b: LogicalType) : string option =
+        match classify a, classify b with
+        | SqlTypeClass.List x, SqlTypeClass.List y -> nestedAdvice x y
+        | SqlTypeClass.Struct xs, SqlTypeClass.Struct ys ->
+            let sameNames = xs.Length = ys.Length && List.forall2 (fun (n, _) (m, _) -> sameName n m) xs ys
+            if sameNames then List.map2 (fun (_, x) (_, y) -> nestedAdvice x y) xs ys |> List.tryPick id
+            else Some $"Structs meet only where they have the same fields in the same order. CAST(... AS {display a}) pairs the fields by name: one the struct lacks is NULL, one the type lacks is dropped."
         | _ -> None
 
     /// The type two values compare, combine (CASE, COALESCE, UNION) or are tested for equality in: equal families,
@@ -239,15 +257,19 @@ module internal SqlTypes =
         // Maps meet only maps of the same types (compared entry by entry, in entry order).
         | SqlTypeClass.Map _, SqlTypeClass.Map _ -> if display a = display b then Some a else None
         // Lists meet where their items do: of one fixed size they keep it, else they are lists of any number of items.
-        | SqlTypeClass.List _, SqlTypeClass.List _ when sameList a b -> Some a
+        | SqlTypeClass.List _, SqlTypeClass.List _ when sameNested a b -> Some a
         | SqlTypeClass.List x, SqlTypeClass.List y ->
             common x y
             |> Option.map (fun item ->
                 match fixedSize a with
                 | Some size when fixedSize b = Some size -> listOfSize item size
                 | _ -> LogicalType.ListOf item)
-        // Structs meet only their own type: the same fields in the same order.
-        | SqlTypeClass.Other, SqlTypeClass.Other when isListOrStruct a && a = b -> Some a
+        // Structs meet where they have the same fields in the same order, each pair of fields meeting: never by name, where a name mistyped
+        // would give other rows.
+        | SqlTypeClass.Struct _, SqlTypeClass.Struct _ when sameNested a b -> Some a
+        | SqlTypeClass.Struct xs, SqlTypeClass.Struct ys when xs.Length = ys.Length && List.forall2 (fun (n, _) (m, _) -> sameName n m) xs ys ->
+            let met = List.map2 (fun (name, x) (_, y) -> common x y |> Option.map (fun t -> name, t)) xs ys
+            if met |> List.forall Option.isSome then Some(structOf (met |> List.map Option.get)) else None
         | _ -> commonNumeric a b
 
     /// The result of `a op b` over two decimals (integers taken as decimals), as Spark types it.
@@ -278,6 +300,9 @@ module internal SqlTypes =
             | [ Some item ], [] -> Some(LogicalType.ListOf item)
             | [ Some item ], [ size ] when size > 0 -> Some(listOfSize item size)
             | _ -> None
+        | "STRUCT", [] when not t.Fields.IsEmpty ->
+            let types = t.Arguments |> List.map ofTypeName
+            if types |> List.forall Option.isSome then Some(structOf (List.map2 (fun (f: SqlIdentifier) (field: LogicalType option) -> f.Text, field.Value) t.Fields types)) else None
         | ("BOOLEAN" | "BOOL"), [] -> Some LogicalTypes.Boolean
         | "TINYINT", [] -> Some LogicalTypes.Int8
         | ("SMALLINT" | "INT2"), [] -> Some LogicalTypes.Int16
@@ -300,3 +325,7 @@ module internal SqlTypes =
         | "DATE", [] -> Some LogicalTypes.Date
         | ("TIMESTAMP" | "TIMESTAMP WITHOUT TIME ZONE"), [] -> Some LogicalTypes.Datetime
         | _ -> None
+
+    /// The name in a type as written that SQL does not know: the type's own, or that of an item, a field, a key or a value in it.
+    let rec unknownName (t: SqlTypeName) : SqlTypeName =
+        t.Arguments |> List.tryFind (fun part -> (ofTypeName part).IsNone) |> Option.map unknownName |> Option.defaultValue t

@@ -265,6 +265,17 @@ internal sealed partial class ExpressionBinder
                 if (!StorageTypes.IsNested(_registers[left].Storage) || !SameKind(TypeOf(left), TypeOf(right))) return null;
                 return Made(e, BooleanType.Default, [left, right], target => new NestedEqualStep(target, left, right, b.op.IsNotEq));
             }
+            // Null equal to null: as `=` says where neither is null, else whether both are.
+            case ScalarExpr.Binary { op: { IsEqMissing: true } or { IsNotEqMissing: true } } b when LooksNested(b.left) || LooksNested(b.right):
+            {
+                int left = Bind(b.left, node), right = Bind(b.right, node);
+                if (left == None || right == None) return None;
+                if (!StorageTypes.IsNested(_registers[left].Storage) || !SameKind(TypeOf(left), TypeOf(right))) return null;
+                ScalarExpr l = Name(left), r = Name(right);
+                ScalarExpr neither = ScalarExpr.NewBinary(BinaryOp.And, ScalarExpr.NewUnary(UnaryOp.IsNull, l), ScalarExpr.NewUnary(UnaryOp.IsNull, r));
+                ScalarExpr same = ScalarExpr.NewCoalesce(ListModule.OfArray([ScalarExpr.NewBinary(BinaryOp.Eq, l, r), neither]));
+                return Bind(b.op.IsEqMissing ? same : ScalarExpr.NewUnary(UnaryOp.Not, same), node);
+            }
             case ScalarExpr.Unary { op: { IsIsNull: true } or { IsIsNotNull: true } } u when LooksNested(u.expr):
             {
                 int value = Bind(u.expr, node);

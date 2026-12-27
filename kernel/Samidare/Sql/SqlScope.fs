@@ -55,12 +55,15 @@ type internal SqlScope =
 /// Where a column name led.
 [<RequireQualifiedAccess>]
 type internal SqlResolution =
-    /// The column; `outer` = the subquery scopes it was reached through, innermost first (empty: this query's own).
-    | Found of SqlColumn * outer: int list
+    /// The column; `outer` = the subquery scopes it was reached through, innermost first (empty: this query's own); `fields` = the
+    /// names behind the column's, the fields read of the struct it holds (`s.a.b`).
+    | Found of SqlColumn * outer: int list * fields: SqlIdentifier list
     | Ambiguous of candidates: string list
     /// No such column: the names that were in reach (for a suggestion), or no such table qualifier.
     | NotFound of inReach: string list
     | NoRelation of qualifier: string
+    /// The name before the last is no table but a column, which has no such field (`column` holds a struct, or another value).
+    | NoField of column: SqlColumn * field: SqlIdentifier
 
 module internal SqlNames =
 
@@ -74,31 +77,53 @@ module internal SqlNames =
         | Some name -> $"{name.Text}.{column.Name}"
         | None -> column.Name
 
+    /// The field of a struct a name as written means: its name as defined and its type; several where only case tells them apart.
+    let fieldsNamed (written: SqlIdentifier) (t: LogicalType) : (string * LogicalType) list =
+        match SqlTypes.classify t with
+        | SqlTypeClass.Struct fields -> fields |> List.filter (fst >> matches written)
+        | _ -> []
+
     let rec private resolveIn (scope: SqlScope) (name: SqlName) (outer: int list) : SqlResolution =
+        let ofColumn (column: SqlIdentifier) (fields: SqlIdentifier list) =
+            let hits =
+                [ for relation in scope.Relations do
+                      for c in relation.Columns do
+                          if c.Unqualified && matches column c.Name then relation, c ]
+            match hits with
+            | [ _, c ] -> SqlResolution.Found(c, outer, fields)
+            | [] -> SqlResolution.NotFound [ for r in scope.Relations do for c in r.Columns do if c.Unqualified then c.Name ]
+            | many -> SqlResolution.Ambiguous(many |> List.map (fun (r, c) -> qualified r c))
+        let ofRelation (qualifier: SqlIdentifier) (column: SqlIdentifier) (fields: SqlIdentifier list) =
+            let relations = scope.Relations |> List.filter (fun r -> r.Name |> Option.exists (fun n -> matches qualifier n.Text))
+            match relations with
+            | [] -> SqlResolution.NoRelation qualifier.Text
+            | [ relation ] ->
+                match relation.Columns |> List.filter (fun c -> matches column c.Name) with
+                | [ c ] -> SqlResolution.Found(c, outer, fields)
+                | [] -> SqlResolution.NotFound(relation.Columns |> List.map (fun c -> c.Name))
+                | many -> SqlResolution.Ambiguous(many |> List.map (qualified relation))
+            | many -> SqlResolution.Ambiguous(many |> List.map (fun r -> r.Name.Value.Text + "." + column.Text))
+        // What a name leads to where the first field it reads is one of the column's.
+        let withField (found: SqlResolution) =
+            match found with
+            | SqlResolution.Found(c, _, field :: _) when (fieldsNamed field c.Type).IsEmpty -> SqlResolution.NoField(c, field)
+            | _ -> found
         let local =
             match name with
-            | [ column ] ->
-                let hits =
-                    [ for relation in scope.Relations do
-                          for c in relation.Columns do
-                              if c.Unqualified && matches column c.Name then relation, c ]
-                match hits with
-                | [ _, c ] -> SqlResolution.Found(c, outer)
-                | [] -> SqlResolution.NotFound [ for r in scope.Relations do for c in r.Columns do if c.Unqualified then c.Name ]
-                | many -> SqlResolution.Ambiguous(many |> List.map (fun (r, c) -> qualified r c))
-            | [ qualifier; column ] ->
-                let relations = scope.Relations |> List.filter (fun r -> r.Name |> Option.exists (fun n -> matches qualifier n.Text))
-                match relations with
-                | [] -> SqlResolution.NoRelation qualifier.Text
-                | [ relation ] ->
-                    match relation.Columns |> List.filter (fun c -> matches column c.Name) with
-                    | [ c ] -> SqlResolution.Found(c, outer)
-                    | [] -> SqlResolution.NotFound(relation.Columns |> List.map (fun c -> c.Name))
-                    | many -> SqlResolution.Ambiguous(many |> List.map (qualified relation))
-                | many -> SqlResolution.Ambiguous(many |> List.map (fun r -> r.Name.Value.Text + "." + column.Text))
-            | _ -> SqlResolution.NotFound []
+            | [] -> SqlResolution.NotFound []
+            | [ column ] -> ofColumn column []
+            // `x.a`: the column a of the table x, else the field a of the column x.
+            | first :: second :: rest ->
+                match withField (ofRelation first second rest) with
+                | (SqlResolution.Found _ | SqlResolution.Ambiguous _) as column -> column
+                | noColumn ->
+                    match withField (ofColumn first (second :: rest)) with
+                    | SqlResolution.NotFound _ -> noColumn
+                    // (A column that is no struct, beside a table of its name or a column of one: the name was the table's.)
+                    | SqlResolution.NoField _ when not noColumn.IsNoRelation -> noColumn
+                    | field -> field
         match local, scope.Outer with
-        | (SqlResolution.NotFound _ | SqlResolution.NoRelation _), Some(parent, subquery) ->
+        | (SqlResolution.NotFound _ | SqlResolution.NoRelation _ | SqlResolution.NoField _), Some(parent, subquery) ->
             match resolveIn parent name (outer @ [ subquery ]) with
             | SqlResolution.Found _ as found -> found
             | SqlResolution.Ambiguous _ as ambiguous -> ambiguous

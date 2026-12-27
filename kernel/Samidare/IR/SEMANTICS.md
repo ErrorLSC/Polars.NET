@@ -282,6 +282,12 @@ Two values are compared only where they are of one type: lists of the same items
 same order, maps of the same keys and values. In SQL a comparison of two others is refused, naming both types (two
 structs with their fields in another order too: they are not paired by name), and not answered with false. Lists whose
 items meet in one type (`INTEGER` and `DECIMAL`) meet in the list of it: the frontend converts their items (`ListEval`).
+Structs with the same field names (case aside) in the same order meet likewise, field by field, under the first one's
+names; the frontend writes the conversion out (`CASE WHEN s IS NULL THEN null ELSE AsStruct(..) END`). DuckDB pairs
+fields by name there and fills what is missing with nulls: a name mistyped would give other rows without a word. SQL's
+`CAST` to a struct type, which says what is wanted, does pair by name: a field the struct lacks is null, one the type
+lacks is dropped, and two structs with no name in common are refused. Structs are equal or not and are sorted; `<`,
+`BETWEEN`, `min` and `max` of them are refused in SQL, engines differing in where a null field stands.
 
 **Structs made and read.** `AsStruct` makes a struct of its arguments, a field each, named by its alias (a column: by
 its name): it is never null, whatever its fields are. A field read (`StructFieldByName`, `StructFieldByIndex` counted

@@ -181,6 +181,9 @@ module internal SqlQueries =
             | SqlExprKind.Subscript(a, k) -> SqlExprKind.Subscript(s a, s k)
             | SqlExprKind.MapLiteral entries -> SqlExprKind.MapLiteral(entries |> List.map (fun (k, v) -> s k, s v))
             | SqlExprKind.ArrayLiteral items -> SqlExprKind.ArrayLiteral(items |> List.map s)
+            | SqlExprKind.Field(a, field) -> SqlExprKind.Field(s a, field)
+            | SqlExprKind.StructLiteral fields -> SqlExprKind.StructLiteral(fields |> List.map (fun (name, v) -> name, s v))
+            | SqlExprKind.StructInsert(a, fields) -> SqlExprKind.StructInsert(s a, fields |> List.map (fun (name, v) -> name, s v))
             | SqlExprKind.Slice(a, low, high) -> SqlExprKind.Slice(s a, Option.map s low, Option.map s high)
             // (The item's name is the item's in the body, whatever else has it.)
             | SqlExprKind.Lambda(parameters, body) ->
@@ -246,6 +249,7 @@ module internal SqlQueries =
         match alias, e.Kind with
         | Some a, _ -> a.Text
         | None, SqlExprKind.Column name -> (List.last name).Text
+        | None, SqlExprKind.Field(_, field) -> field.Text
         | None, _ -> t.Text.Substring(e.Span.Start, e.Span.Length)
 
     let private integerLiteral (e: SqlExpr) =
@@ -496,7 +500,7 @@ module internal SqlQueries =
                     (fun (a: SqlOutput) (b: SqlOutput) ->
                         match SqlTypes.common a.Type b.Type with
                         | Some common -> { Name = a.Name; Internal = t.Fresh a.Name; Type = common }
-                        | None -> fail t span $"Column {a.Name} is {SqlTypes.display a.Type} on one side and {SqlTypes.display b.Type} on the other" None)
+                        | None -> fail t span $"Column {a.Name} is {SqlTypes.display a.Type} on one side and {SqlTypes.display b.Type} on the other" (SqlTypes.nestedAdvice a.Type b.Type))
                     l.Columns
                     r.Columns
             let side (b: SqlBound) =
@@ -551,7 +555,7 @@ module internal SqlQueries =
                 |> List.reduce (fun a b ->
                     match SqlTypes.common a b with
                     | Some c -> c
-                    | None -> fail t span $"Column {i + 1} of VALUES holds values of types {SqlTypes.display a} and {SqlTypes.display b}" None))
+                    | None -> fail t span $"Column {i + 1} of VALUES holds values of types {SqlTypes.display a} and {SqlTypes.display b}" (SqlTypes.nestedAdvice a b)))
         let columns = types |> List.mapi (fun i ty -> { Name = $"col{i}"; Internal = t.Fresh $"col{i}"; Type = ty })
         let rowPlan (row: SqlValue list) =
             LogicalPlan.Project(
@@ -713,7 +717,7 @@ module internal SqlQueries =
                 let scope (rs: SqlRelation list) = { Relations = rs; Outer = None }
                 let find (rs: SqlRelation list) (n: SqlIdentifier) side =
                     match SqlNames.resolve (scope rs) [ n ] with
-                    | SqlResolution.Found(c, _) -> c
+                    | SqlResolution.Found(c, _, _) -> c
                     | _ -> fail t n.Span $"USING names {n.Text}, which is not a single column of the {side} side" None
                 let pairs = names |> List.map (fun n -> find lr n "left", find rr n "right")
                 // Each pair's two keys in the type they meet in.
@@ -724,7 +728,7 @@ module internal SqlQueries =
                         | Some c ->
                             let cast (x: SqlColumn) = if x.Type.Display = c.Display then col x.Internal else SqlExpressions.widen x.Type c (col x.Internal)
                             (cast a, cast b), c
-                        | None -> fail t span $"USING compares {a.Name} of types {SqlTypes.display a.Type} and {SqlTypes.display b.Type}" None)
+                        | None -> fail t span $"USING compares {a.Name} of types {SqlTypes.display a.Type} and {SqlTypes.display b.Type}" (SqlTypes.nestedAdvice a.Type b.Type))
                 let keys = typed |> List.map fst
                 // The key is named once unqualified: the right side's copy is reached qualified only.
                 let hidden = pairs |> List.map (fun (_, b) -> b.Internal) |> Set.ofList
@@ -1092,6 +1096,20 @@ module internal SqlQueries =
             |> List.collect (fun item ->
                 match item with
                 | SqlSelectItem.Expr(e, alias) -> [ displayName t e alias, bindItem e, Some e ]
+                // `s.*`, `t.s.*`: the fields of a struct, where no table has the name.
+                | SqlSelectItem.Wildcard(Some name, span) when
+                    not (name.Tail.IsEmpty && relations |> List.exists (fun r -> r.Name |> Option.exists (fun n -> SqlNames.matches name.Head n.Text)))
+                    && (name.Length > 1 || not (SqlNames.resolve scope name).IsNotFound)
+                    ->
+                    let whole = { Kind = SqlExprKind.Column name; Span = span }
+                    match SqlTypes.classify (bindItem whole).Type with
+                    | SqlTypeClass.Struct fields ->
+                        [ for field, _ in fields do
+                              let read = { whole with Kind = SqlExprKind.Field(whole, { Text = field; Quoted = true; Span = span }) }
+                              field, bindItem read, Some read ]
+                    | _ ->
+                        let shown = name |> List.map (fun n -> n.Text) |> String.concat "."
+                        fail t span $"{shown}.* reads the fields of a struct, and {shown} is {SqlTypes.display (bindItem whole).Type}" None
                 | SqlSelectItem.Wildcard(qualifier, span) ->
                     if aggregating then fail t span "SELECT * cannot be used with GROUP BY or aggregates" (Some "Name the columns.")
                     let reached =
@@ -1227,9 +1245,10 @@ module internal SqlQueries =
         let outputNames = outputs |> List.map (fun (name, _, _) -> name)
         let aliasExpr (name: SqlName) =
             match name with
-            | [ n ] ->
+            // (`s.a`: the field a of the item s, where the FROM has neither a table s nor such a column.)
+            | n :: fields when fields.IsEmpty || not (SqlNames.resolve scope name).IsFound ->
                 match outputs |> List.filter (fun (o, _, e) -> e.IsSome && SqlNames.matches n o) with
-                | (_, _, Some e) :: _ -> Some e
+                | (_, _, Some e) :: _ -> Some(fields |> List.fold (fun (whole: SqlExpr) field -> { whole with Kind = SqlExprKind.Field(whole, field) }) e)
                 | _ -> None
             | _ -> None
         let hidden = ResizeArray<string * SqlValue>()
@@ -1268,8 +1287,9 @@ module internal SqlQueries =
                 // (A column of the FROM comes before a SELECT item of its name, as in GROUP BY.)
                 let aliasOrColumn (name: SqlName) =
                     match SqlNames.resolve scope name with
-                    | SqlResolution.NotFound _ -> aliasExpr name
-                    | _ -> None
+                    | SqlResolution.Found _
+                    | SqlResolution.Ambiguous _ -> None
+                    | _ -> aliasExpr name
                 let v = SqlExpressions.bind selectBinder (substitute aliasOrColumn q)
                 match SqlTypes.classify v.Type with
                 | SqlTypeClass.Boolean ->
