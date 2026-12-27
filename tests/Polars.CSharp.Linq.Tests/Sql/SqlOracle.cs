@@ -106,7 +106,8 @@ public static class SqlOracle
         }
         catch (Exception e) when (e is InvalidCastException or ArgumentNullException)
         {
-            // (The reader names the column's type "List": the item types are tried in turn.)
+            // (The reader names the column's type "List": the item types are tried in turn. It rounds floating items asked for as whole ones: those with places are looked for first.)
+            if (Items<double>(reader, column) is List<double?> floating && floating.Any(static v => v is { } x && x != Math.Floor(x))) return Items<decimal>(reader, column) ?? floating;
             return Items<int>(reader, column) ?? Items<long>(reader, column) ?? Items<decimal>(reader, column) ?? Items<float>(reader, column) ?? Items<double>(reader, column)
                 ?? Items<bool>(reader, column) ?? Items<DateOnly>(reader, column)
                 ?? Lists<int>(reader, column) ?? Lists<long>(reader, column) ?? Lists<decimal>(reader, column)

@@ -225,6 +225,17 @@ module internal SqlExpressions =
         | SqlTypeClass.Floating 32, _, Some m -> Some(lit (LiteralValue.Float32(float32 m)))
         | _ -> None
 
+    /// The mean of decimals of `p` digits and `s` places by their total and how many they are (0: NULL): a decimal (Spark: p + 4, s + 4). The
+    /// IR's Mean of decimals is LINQ's.
+    let private decimalMean (p: int, s: int) (total: ScalarExpr) (count: ScalarExpr) : SqlValue =
+        let p', s' = SqlTypes.fitDecimal (p + 4) (s + 4)
+        let result = SqlTypes.decimal (p', s')
+        let wide = SqlTypes.decimal (SqlTypes.maxPrecision, s')
+        // No values: the count is made null rather than 0 (the engine raises on a decimal division by zero).
+        let none = ScalarExpr.Binary(BinaryOp.Eq, ScalarExpr.Cast(count, LogicalTypes.Int64, false), lit (LiteralValue.Int64 0L))
+        let divisor = ScalarExpr.Conditional(none, lit (LiteralValue.Null wide), ScalarExpr.Cast(count, wide, false))
+        value (ScalarExpr.Cast(ScalarExpr.Binary(BinaryOp.Divide, ScalarExpr.Cast(total, wide, false), divisor), result, false)) result
+
     /// Lists of one type as lists of another: their items by `item`, where they are of two types, and lists a type says no
     /// size of as ones of a fixed size by `sized`.
     let private listsAs (item: ScalarExpr -> ScalarExpr) (sized: ScalarExpr -> ScalarExpr) (from: LogicalType, fromItem: LogicalType) (target: LogicalType, targetItem: LogicalType) (e: ScalarExpr) =
@@ -1140,17 +1151,7 @@ module internal SqlExpressions =
             let v = single ()
             match SqlTypes.classify v.Type with
             | SqlTypeClass.Decimal(p, s) ->
-                // AVG of a decimal is a decimal (Spark: p + 4, s + 4), the sum over the count; the IR's Mean of decimals
-                // is LINQ's.
-                let p', s' = SqlTypes.fitDecimal (p + 4) (s + 4)
-                let result = SqlTypes.decimal (p', s')
-                let wide = SqlTypes.decimal (SqlTypes.maxPrecision, s')
-                let total = ScalarExpr.Cast(agg AggKind.SumOrNull (ScalarExpr.Cast(v.Expr, SqlTypes.decimal (min SqlTypes.maxPrecision (p + 10), s), false)), wide, false)
-                let count = ScalarExpr.Aggregation(AggKind.Count, Some v.Expr, distinct)
-                // No values: the count is made null rather than 0 (the engine raises on a decimal division by zero).
-                let none = ScalarExpr.Binary(BinaryOp.Eq, asBigint count, lit (LiteralValue.Int64 0L))
-                let divisor = ScalarExpr.Conditional(none, lit (LiteralValue.Null wide), ScalarExpr.Cast(count, wide, false))
-                value (ScalarExpr.Cast(ScalarExpr.Binary(BinaryOp.Divide, total, divisor), result, false)) result
+                decimalMean (p, s) (agg AggKind.SumOrNull (ScalarExpr.Cast(v.Expr, SqlTypes.decimal (min SqlTypes.maxPrecision (p + 10), s), false))) (ScalarExpr.Aggregation(AggKind.Count, Some v.Expr, distinct))
             | SqlTypeClass.Integer _
             | SqlTypeClass.Floating _ -> value (agg AggKind.Mean (ScalarExpr.Cast(v.Expr, LogicalTypes.Float64, false))) LogicalTypes.Float64
             | SqlTypeClass.Null -> nullOf LogicalTypes.Float64
@@ -2139,7 +2140,11 @@ module internal SqlExpressions =
             arity [ 1 ]
             let itemType = listArg 0
             match SqlTypes.classify itemType with
-            | SqlTypeClass.Floating _ -> fail binder call.Arguments.[0].Span $"{name}() of {SqlTypes.display itemType} items is not supported yet" None
+            // NaN is above every number, as to max(); the IR's greatest item passes it over.
+            | SqlTypeClass.Floating bits when name = "list_max" ->
+                let nan = if bits = 32 then LiteralValue.Float32 Single.NaN else LiteralValue.Float64 Double.NaN
+                let holdsNaN = fn ScalarFunction.ListAny [ args.[0].Expr; ScalarExpr.Unary(UnaryOp.IsNan, ScalarExpr.Column "") ] LogicalTypes.Boolean
+                value (ScalarExpr.Conditional(holdsNaN, lit nan, fn ScalarFunction.ListMax [ args.[0].Expr ] itemType)) itemType
             | SqlTypeClass.Map _
             | SqlTypeClass.List _
             | SqlTypeClass.Other -> fail binder call.Arguments.[0].Span $"{name}() cannot order values of type {SqlTypes.display itemType}" None
@@ -2150,17 +2155,18 @@ module internal SqlExpressions =
             let itemType = listArg 0
             let wide =
                 match SqlTypes.classify itemType with
-                | SqlTypeClass.Integer((32 | 64), true) -> LogicalTypes.Int64
+                | SqlTypeClass.Integer _ -> LogicalTypes.Int64
                 | SqlTypeClass.Decimal(_, s) -> SqlTypes.decimal (SqlTypes.maxPrecision, s)
-                | SqlTypeClass.Floating 64 -> LogicalTypes.Float64
-                // (Their items would be added as wider ones, by a cast of the list the engines do not all have.)
-                | SqlTypeClass.Integer _
-                | SqlTypeClass.Floating _ -> fail binder call.Arguments.[0].Span $"list_sum() of {SqlTypes.display itemType} items is not supported yet" (Some "Lists of INTEGER, BIGINT, DECIMAL and DOUBLE items have a sum.")
+                | SqlTypeClass.Floating _ -> LogicalTypes.Float64
                 | _ -> fail binder call.Arguments.[0].Span $"list_sum() needs numbers, not {SqlTypes.display itemType}" None
             let sum =
                 match SqlTypes.classify itemType with
                 // INTEGERs are added as BIGINTs; decimals at 38 digits, which the IR's sum does.
-                | SqlTypeClass.Integer(32, _) -> fn ScalarFunction.ListSum [ ScalarExpr.Cast(args.[0].Expr, LogicalType.ListOf wide, false) ] wide
+                | SqlTypeClass.Integer(32, true) -> fn ScalarFunction.ListSum [ ScalarExpr.Cast(args.[0].Expr, LogicalType.ListOf wide, false) ] wide
+                // Other numbers narrower than their sum, each widened first.
+                | SqlTypeClass.Integer _
+                | SqlTypeClass.Floating _ when itemType.Display <> wide.Display ->
+                    fn ScalarFunction.ListSum [ fn ScalarFunction.ListEval [ args.[0].Expr; ScalarExpr.Cast(ScalarExpr.Column "", wide, false) ] (LogicalType.ListOf wide) ] wide
                 | _ -> fn ScalarFunction.ListSum [ args.[0].Expr ] wide
             // (The IR's sum of no item is 0; its mean and its greatest item of none are null.)
             let none =
@@ -2186,10 +2192,11 @@ module internal SqlExpressions =
             let itemType = listArg 0
             match SqlTypes.classify itemType with
             | SqlTypeClass.Integer _
-            | SqlTypeClass.Floating _ -> ()
-            | SqlTypeClass.Decimal _ -> fail binder call.Arguments.[0].Span $"list_avg() of {SqlTypes.display itemType} items is not supported yet" None
+            | SqlTypeClass.Floating _ -> double (fn ScalarFunction.ListMean [ args.[0].Expr ] LogicalTypes.Float64)
+            | SqlTypeClass.Decimal(p, s) ->
+                let valued = fn ScalarFunction.ListFilter [ args.[0].Expr; ScalarExpr.Unary(UnaryOp.IsNotNull, ScalarExpr.Column "") ] args.[0].Type
+                decimalMean (p, s) (fn ScalarFunction.ListSum [ args.[0].Expr ] (SqlTypes.decimal (SqlTypes.maxPrecision, s))) (fn ScalarFunction.ListLen [ valued ] LogicalTypes.UInt32)
             | _ -> fail binder call.Arguments.[0].Span $"list_avg() needs numbers, not {SqlTypes.display itemType}" None
-            double (fn ScalarFunction.ListMean [ args.[0].Expr ] LogicalTypes.Float64)
         | "grouping" ->
             match binder.Aggregates with
             | SqlAggregates.Grouped grouping ->
