@@ -47,6 +47,7 @@ public sealed class SqlFunctionTests : IClassFixture<SqlFunctionTests.SqlData>
     [MemberData(nameof(SqlCases.Arrays), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.PartitionLists), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.Vectors), MemberType = typeof(SqlCases))]
+    [MemberData(nameof(SqlCases.Unsigned), MemberType = typeof(SqlCases))]
     public void GivesDuckDBsRows(string sql)
     {
         List<object?[]> actual = Rows(sql);
@@ -147,6 +148,16 @@ public sealed class SqlFunctionTests : IClassFixture<SqlFunctionTests.SqlData>
         Assert.Contains("is outside the range of Int32", Failure($"SELECT list_transform([x], y -> CAST(y AS INTEGER)) FROM {Four}"));
         Assert.Null(SqlOracle.Difference([[1, 2], [2, null], [3, null], [4, null]], Rows($"SELECT id, CASE WHEN id = 1 THEN CAST(x AS INTEGER) END FROM {Four} ORDER BY id")));
         Assert.Null(SqlOracle.Difference([[1, 2], [2, null], [3, null], [4, null]], Rows($"SELECT id, TRY_CAST(x AS INTEGER) FROM {Four} ORDER BY id")));
+    }
+
+    /// <summary>Unsigned integers never wrap: what lies below zero is a signed number (DuckDB fails, and wraps a negation), what a UBIGINT and a BIGINT make a decimal; a key the map's type does not hold is none.</summary>
+    [Fact]
+    public void UnsignedIntegers_DoNotWrap()
+    {
+        Assert.Null(SqlOracle.Difference([[-1L, -5L, -1m, 40000L, 36893488147419103230m, null, null]],
+            Rows("SELECT a - b, -b, b::UBIGINT - 6::UBIGINT, 200::UTINYINT * 200::UTINYINT, d + d, MAP {4294967295::UINTEGER: 'x'}[-1], MAP {1::UTINYINT: 'x'}[257] FROM (SELECT 4::UINTEGER AS a, 5::UINTEGER AS b, 18446744073709551615::UBIGINT AS d) x")));
+        Assert.Contains("is outside the range of UInt8", Assert.Throws<OverflowException>(() => Rows("SELECT CAST(id * 100.0::DOUBLE AS UTINYINT) FROM arrays")).Message);
+        Assert.Throws<OverflowException>(() => Rows("SELECT CAST(-id AS UBIGINT) FROM arrays"));
     }
 
     /// <summary>FLOAT is of 32 bits, as DuckDB's; FLOAT(n) as many as hold n bits of precision.</summary>

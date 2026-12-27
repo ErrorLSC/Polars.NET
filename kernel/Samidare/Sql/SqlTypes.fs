@@ -96,7 +96,10 @@ module internal SqlTypes =
         | SqlTypeClass.Integer(16, true) -> "SMALLINT"
         | SqlTypeClass.Integer(32, true) -> "INTEGER"
         | SqlTypeClass.Integer(64, true) -> "BIGINT"
-        | SqlTypeClass.Integer(bits, _) -> $"UINT{bits}"
+        | SqlTypeClass.Integer(8, false) -> "UTINYINT"
+        | SqlTypeClass.Integer(16, false) -> "USMALLINT"
+        | SqlTypeClass.Integer(32, false) -> "UINTEGER"
+        | SqlTypeClass.Integer _ -> "UBIGINT"
         | SqlTypeClass.Decimal(p, s) -> $"DECIMAL({p}, {s})"
         | SqlTypeClass.Floating 32 -> "REAL"
         | SqlTypeClass.Floating 16 -> "HALF"
@@ -151,7 +154,14 @@ module internal SqlTypes =
         | SqlTypeClass.Integer(bits, signed) -> Some(integerDecimal bits signed)
         | _ -> None
 
-    /// The type two numeric operands meet in: the wider integer; a decimal holding both; a floating value as soon as one
+    let private unsignedOf (bits: int) =
+        match bits with
+        | 8 -> LogicalTypes.UInt8
+        | 16 -> LogicalTypes.UInt16
+        | 32 -> LogicalTypes.UInt32
+        | _ -> LogicalTypes.UInt64
+
+    /// The type two numeric values meet in, which holds every value of both: the wider integer; a decimal; a floating value as soon as one
     /// is floating. None when one is not numeric.
     let commonNumeric (a: LogicalType) (b: LogicalType) : LogicalType option =
         match classify a, classify b with
@@ -159,14 +169,35 @@ module internal SqlTypes =
         | SqlTypeClass.Floating _, (SqlTypeClass.Integer _ | SqlTypeClass.Decimal _)
         | (SqlTypeClass.Integer _ | SqlTypeClass.Decimal _), SqlTypeClass.Floating _ -> Some LogicalTypes.Float64
         | SqlTypeClass.Integer(x, true), SqlTypeClass.Integer(y, true) -> Some(integerOf (max x y))
-        // An unsigned integer meets in the signed type twice as wide (64 bits at most).
-        | SqlTypeClass.Integer(x, _), SqlTypeClass.Integer(y, _) -> Some(integerOf (min 64 (2 * max x y)))
+        | SqlTypeClass.Integer(x, false), SqlTypeClass.Integer(y, false) -> Some(unsignedOf (max x y))
+        // An unsigned integer beside a signed one takes a signed type twice as wide; of 64 bits, a decimal.
+        | SqlTypeClass.Integer(unsigned, false), SqlTypeClass.Integer(signed, true)
+        | SqlTypeClass.Integer(signed, true), SqlTypeClass.Integer(unsigned, false) when unsigned < 64 -> Some(integerOf (max signed (2 * unsigned)))
         | (SqlTypeClass.Integer _ | SqlTypeClass.Decimal _), (SqlTypeClass.Integer _ | SqlTypeClass.Decimal _) ->
             let p1, s1 = (asDecimal a).Value
             let p2, s2 = (asDecimal b).Value
             let scale = max s1 s2
             Some(decimal (fitDecimal (max (p1 - s1) (p2 - s2) + scale) scale))
         | _ -> None
+
+    /// The type of arithmetic of two numbers before a decimal's own rules: the one they meet in, but with unsigned integers a signed one with
+    /// room for a difference below zero and a product of small ones (a decimal for those of 64 bits).
+    let arithmeticType (a: LogicalType) (b: LogicalType) : LogicalType option =
+        match classify a, classify b with
+        | SqlTypeClass.Integer(64, false), SqlTypeClass.Integer _
+        | SqlTypeClass.Integer _, SqlTypeClass.Integer(64, false) -> Some(decimal (integerDecimal 64 false))
+        | SqlTypeClass.Integer(x, false), SqlTypeClass.Integer(y, _)
+        | SqlTypeClass.Integer(x, _), SqlTypeClass.Integer(y, false) -> Some(if max x y = 8 then LogicalTypes.Int32 else LogicalTypes.Int64)
+        | _ -> commonNumeric a b
+
+    /// Whether a type is an integer without a sign.
+    let isUnsigned (t: LogicalType) =
+        match classify t with
+        | SqlTypeClass.Integer(_, false) -> true
+        | _ -> false
+
+    /// The names of the types a cast takes, for messages.
+    let names = "BOOLEAN, TINYINT, SMALLINT, INTEGER, BIGINT, the same without a sign (UTINYINT, USMALLINT, UINTEGER, UBIGINT), DECIMAL(p, s), REAL, DOUBLE, VARCHAR, DATE, TIMESTAMP, MAP(key, value)"
 
     /// Whether a type is a list or a struct.
     let isListOrStruct (t: LogicalType) =
@@ -252,6 +283,11 @@ module internal SqlTypes =
         | ("SMALLINT" | "INT2"), [] -> Some LogicalTypes.Int16
         | ("INTEGER" | "INT" | "INT4"), [] -> Some LogicalTypes.Int32
         | ("BIGINT" | "INT8"), [] -> Some LogicalTypes.Int64
+        // DuckDB's names (its UINT8 is of 8 bits, as Arrow's, though its INT8 is a BIGINT, as PostgreSQL's).
+        | ("UTINYINT" | "UINT8"), [] -> Some LogicalTypes.UInt8
+        | ("USMALLINT" | "UINT16"), [] -> Some LogicalTypes.UInt16
+        | ("UINTEGER" | "UINT32"), [] -> Some LogicalTypes.UInt32
+        | ("UBIGINT" | "UINT64"), [] -> Some LogicalTypes.UInt64
         | ("DECIMAL" | "NUMERIC" | "DEC"), [] -> Some(decimal (18, 3))
         | ("DECIMAL" | "NUMERIC" | "DEC"), [ p ] when p >= 1 && p <= maxPrecision -> Some(decimal (p, 0))
         | ("DECIMAL" | "NUMERIC" | "DEC"), [ p; s ] when p >= 1 && p <= maxPrecision && s >= 0 && s <= p -> Some(decimal (p, s))

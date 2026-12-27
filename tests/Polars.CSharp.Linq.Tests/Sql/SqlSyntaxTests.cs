@@ -102,6 +102,7 @@ public class SqlSyntaxTests
     [InlineData("SELECT list_filter(a, v -> EXISTS (SELECT 1 FROM t WHERE t.o = v)) FROM arrays", "A subquery that reads the item (v) is not supported")]
     [InlineData("SELECT list_filter(a, x -> x IN (SELECT o FROM t)) FROM arrays", "A subquery that reads the item (x) is not supported")]
     [InlineData("SELECT len(x -> 1) FROM arrays", "A function of each item (x -> ...) is no value of its own")]
+    [InlineData("SELECT id::UBIGINT / id FROM arrays", "UBIGINT / INTEGER: no integer type holds the values of both")]
     [InlineData("SELECT list_sum(s) FROM arrays", "list_sum() needs numbers, not VARCHAR")]
     [InlineData("SELECT min(a) FROM arrays", "min() cannot order values of type INTEGER[]")]
     [InlineData("SELECT array_agg(o) FILTER (WHERE o) FROM t", "A FILTER condition must be a condition, not a value of type INTEGER")]

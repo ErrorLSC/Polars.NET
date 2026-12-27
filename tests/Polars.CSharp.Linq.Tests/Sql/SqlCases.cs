@@ -243,6 +243,26 @@ public static class SqlCases
         "SELECT g, percentile_cont(0.5) WITHIN GROUP (ORDER BY o) AS a, percentile_disc(0.3) WITHIN GROUP (ORDER BY d) AS b, percentile_cont(0.25) WITHIN GROUP (ORDER BY d ASC) AS c FROM t GROUP BY g ORDER BY g",
     ];
 
+    /// <summary>Integers without a sign: cast, compared, met with others, computed with, added up, as keys and items.</summary>
+    public static TheoryData<string> Unsigned =>
+    [
+        $"SELECT * FROM {Unsigneds} ORDER BY id",
+        $"SELECT id, a::UINT16 AS a, b::UINT32 AS b, c::UINT64 AS c, d::VARCHAR AS e, d::DOUBLE AS f, a::BOOLEAN AS h, (id - 2)::BOOLEAN AS q, (id - 2.5)::DOUBLE::BOOLEAN AS r, (id > 2)::UTINYINT AS s, c::DECIMAL(12, 1) AS j, TRY_CAST(-id AS UINTEGER) AS k, TRY_CAST(d AS BIGINT) AS l, TRY_CAST(id * 60.25 AS UTINYINT) AS m, '200'::UTINYINT AS n, TRY_CAST('-1' AS UBIGINT) AS o, TRY_CAST('18446744073709551615' AS UBIGINT) AS p FROM {Unsigneds} ORDER BY id",
+        $"SELECT id FROM {Unsigneds} WHERE a >= 2 AND c > 1000000000 AND d > 18446744073709551000 AND d <> 5 AND a > -1 AND c <> -1 AND a IN (2, 4, 5, 300) AND c BETWEEN 0 AND 4000000000 ORDER BY id",
+        $"SELECT id, d > id::BIGINT AS a, d = -id AS b, c < d AS c, a = b / 1000 AS e, c > id AS f FROM {Unsigneds} ORDER BY id",
+        $"SELECT id, CASE WHEN id > 2 THEN d ELSE id::BIGINT END AS a, coalesce(d, 0) AS b, CASE WHEN id > 2 THEN c ELSE -1 END AS c, greatest(a, b) AS e, [a, 7] AS f, nullif(a, 2) AS h FROM {Unsigneds} ORDER BY id",
+        $"SELECT id, c::BIGINT - c AS a, a - 5 AS b, a * 50 AS c, -a AS e, -c::BIGINT AS f, d + 1 AS h, d - id::BIGINT AS j, d % 10 AS k, c % 7::UINTEGER AS m, a + 0.5 AS n, abs(c) AS o, sign(d) AS p, a - b AS q, a * a * a * a * a AS r FROM (SELECT id, a::INTEGER AS a, b, c, d FROM {Unsigneds}) y ORDER BY id",
+        $"SELECT sum(a) AS a, sum(c) AS b, sum(d) AS c, avg(c) AS e, min(d) AS f, max(d) AS h, count(DISTINCT c) AS j, median(b) AS k FROM {Unsigneds}",
+        $"SELECT id % 2 AS g, sum(d) AS a, max(a) AS b, list_sum(array_agg(c)) AS c, list_sum(array_agg(d)) AS e, list_max(array_agg(d)) AS f, list_avg(array_agg(b)) AS h FROM {Unsigneds} GROUP BY id % 2 ORDER BY g",
+        $"SELECT a, count(*) AS n FROM (SELECT a FROM {Unsigneds} UNION ALL SELECT o FROM t UNION ALL SELECT 4) y GROUP BY a ORDER BY a",
+        $"SELECT x.id, t.g, t.o FROM {Unsigneds} JOIN t ON x.a = t.o AND x.b = t.o * 1000 ORDER BY 1, 2, 3",
+        $"SELECT id, sum(a) OVER (ORDER BY a RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) AS a, row_number() OVER (ORDER BY d DESC, id) AS b, lag(c) OVER (ORDER BY c) AS c, sum(d) OVER (ORDER BY id) AS e FROM {Unsigneds} ORDER BY id",
+        $"SELECT id, MAP {{a: 'x'}}[2] AS a, MAP {{c: 'x'}}[-1] AS b, list_contains([a, 9], 2) AS c, list_contains([id::SMALLINT], 2) AS e, [id, 7, 8][a] AS f, list_sort([a, 3, 200]) AS h, CAST([id, 300] AS UINTEGER[]) AS j FROM {Unsigneds} ORDER BY id",
+    ];
+
+    private const string Unsigneds =
+        "(SELECT id, id::UTINYINT AS a, (id * 1000)::USMALLINT AS b, (id * 700000000::BIGINT)::UINTEGER AS c, CASE WHEN id <> 3 THEN (18446744073709551615 - id)::UBIGINT END AS d FROM arrays) x";
+
     /// <summary>What is made of all rows of a partition as of a group's, beside each of them: lists in an order, of some rows, of each value once; texts joined; the value of the row of a key.</summary>
     public static TheoryData<string> PartitionLists =>
     [

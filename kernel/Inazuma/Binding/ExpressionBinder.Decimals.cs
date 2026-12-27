@@ -72,6 +72,9 @@ internal sealed partial class ExpressionBinder
             }
             case ScalarExpr.Function { func.IsDecimalToFloating: true, args: [var value], returnType: LogicalType.Arrow { arrowType: FloatType or DoubleType } floating } when TypeOf(value) is Decimal128Type { Scale: >= 0 }:
                 return AsOperand(value, node) is { } number ? Convert(number, floating.arrowType is FloatType ? PlainConversion.ToSingle : PlainConversion.ToDouble, floating.arrowType, e) : None;
+            // A number is true where it is not 0, a NaN too.
+            case ScalarExpr.Cast { targetType: LogicalType.Arrow { arrowType: BooleanType } } c when TypeOf(c.expr) is IntegerType or FloatType or DoubleType:
+                return Bind(ScalarExpr.NewBinary(BinaryOp.NotEq, c.expr, ScalarExpr.NewCast(ScalarExpr.NewLiteral(LiteralValue.NewInt32(0)), LogicalType.NewArrow(TypeOf(c.expr)!), false)), node);
             case ScalarExpr.Cast { targetType: LogicalType.Arrow { arrowType: var target } } c when TypeOf(c.expr) is { } source && IsExact(source) && IsExact(target):
                 if (target is Decimal128Type t) return ToDecimal(e, c.expr, c.isStrict, false, t, node);
                 // Integers to integers wrap, or are known to fit: only a strict cast looks at them.

@@ -217,6 +217,11 @@ module internal SqlExpressions =
             | ScalarExpr.Cast(ScalarExpr.Literal(LiteralValue.Decimal m), _, _), _ -> Some m
             | _ -> None
         match SqlTypes.classify target, integer, exact with
+        | SqlTypeClass.Integer(8, true), Some v, _ when v >= int64 SByte.MinValue && v <= int64 SByte.MaxValue -> Some(lit (LiteralValue.Int8(sbyte v)))
+        | SqlTypeClass.Integer(8, false), Some v, _ when v >= 0L && v <= int64 Byte.MaxValue -> Some(lit (LiteralValue.UInt8(byte v)))
+        | SqlTypeClass.Integer(16, false), Some v, _ when v >= 0L && v <= int64 UInt16.MaxValue -> Some(lit (LiteralValue.UInt16(uint16 v)))
+        | SqlTypeClass.Integer(32, false), Some v, _ when v >= 0L && v <= int64 UInt32.MaxValue -> Some(lit (LiteralValue.UInt32(uint32 v)))
+        | SqlTypeClass.Integer(64, false), _, Some m when m >= 0m && m <= decimal UInt64.MaxValue && Decimal.Truncate m = m -> Some(lit (LiteralValue.UInt64(uint64 m)))
         | SqlTypeClass.Integer(16, true), Some v, _ when v >= int64 Int16.MinValue && v <= int64 Int16.MaxValue -> Some(lit (LiteralValue.Int16(int16 v)))
         | SqlTypeClass.Integer(32, true), Some v, _ when v >= int64 Int32.MinValue && v <= int64 Int32.MaxValue -> Some(lit (LiteralValue.Int32(int v)))
         | SqlTypeClass.Integer(64, true), Some v, _ -> Some(lit (LiteralValue.Int64 v))
@@ -282,14 +287,30 @@ module internal SqlExpressions =
                 value (listsAs (fun item -> (convert binder span (value item x) y).Expr) (fun lists -> ScalarExpr.Cast(lists, target, true)) (v.Type, x) (target, y) v.Expr) target
             | _ -> value (ScalarExpr.Cast(v.Expr, target, false)) target
 
+    /// Values that meet, the whole numbers written out among them in the type of the unsigned integers beside them where it holds them (`u = 5`
+    /// compares UINTEGERs, `CASE ... THEN u ELSE 0 END` is one).
+    let private literalsBeside (values: SqlValue list) : SqlValue list =
+        match values |> List.map (fun v -> v.Type) |> List.filter SqlTypes.isUnsigned with
+        | [] -> values
+        | unsigned ->
+            let t = unsigned |> List.reduce (fun a b -> SqlTypes.commonNumeric a b |> Option.defaultValue a)
+            values
+            |> List.map (fun v ->
+                match SqlTypes.classify v.Type with
+                | SqlTypeClass.Integer _
+                | SqlTypeClass.Decimal(_, 0) -> widenLiteral v.Expr t |> Option.map (fun e -> value e t) |> Option.defaultValue v
+                | _ -> v)
+
     /// Two values in the type they meet in, or a failure naming both types.
     let private unify (binder: SqlBinder) (span: SqlSpan) (what: string) (a: SqlValue) (b: SqlValue) =
+        let a, b = match literalsBeside [ a; b ] with [ x; y ] -> x, y | _ -> a, b
         match SqlTypes.common a.Type b.Type with
         | Some t -> convert binder span a t, convert binder span b t, t
         | None -> fail binder span $"Cannot {what} {SqlTypes.display a.Type} and {SqlTypes.display b.Type}" (SqlTypes.nestedAdvice a.Type b.Type)
 
     /// Values in the one type they all meet in.
     let private unifyAll (binder: SqlBinder) (spans: SqlSpan list) (what: string) (values: SqlValue list) =
+        let values = literalsBeside values
         let t =
             values
             |> List.map (fun v -> v.Type)
@@ -616,6 +637,8 @@ module internal SqlExpressions =
             | ScalarExpr.Literal(LiteralValue.Int64 n) when n <> Int64.MinValue -> value (lit (LiteralValue.Int64 -n)) v.Type
             | ScalarExpr.Literal(LiteralValue.Float64 x) -> value (lit (LiteralValue.Float64 -x)) v.Type
             | ScalarExpr.Cast(ScalarExpr.Literal(LiteralValue.Decimal m), t, strict) -> value (ScalarExpr.Cast(lit (LiteralValue.Decimal -m), t, strict)) v.Type
+            // (Of an unsigned integer it is a signed one.)
+            | _ when SqlTypes.isUnsigned v.Type -> numeric binder SqlBinaryOp.Subtract "-" (value (lit (LiteralValue.Int32 0)) LogicalTypes.Int32) v span operand.Span
             | _ -> value (ScalarExpr.Unary(UnaryOp.Negate, v.Expr)) v.Type
         | SqlExprKind.Unary(SqlUnaryOp.Plus, operand) ->
             let v = bind binder operand
@@ -751,13 +774,13 @@ module internal SqlExpressions =
                     fail binder span $"A list of {items.Length} items is no {SqlTypes.display listType}, whose lists have {size}" (Some "TRY_CAST gives NULL there.")
                 | Some _ -> value (ScalarExpr.Cast((listValue (items |> List.map cast) itemType).Expr, listType, true)) listType
                 | None -> listValue (items |> List.map cast) itemType
-            | None -> fail binder typeName.Span $"Unknown type {itemTypeName.Name}" (Some "Types: BOOLEAN, SMALLINT, INTEGER, BIGINT, DECIMAL(p, s), REAL, DOUBLE, VARCHAR, DATE, TIMESTAMP, MAP(key, value), and lists of them (INTEGER[]).")
+            | None -> fail binder typeName.Span $"Unknown type {itemTypeName.Name}" (Some $"Types: {SqlTypes.names}, and lists of them (INTEGER[]).")
 
         | SqlExprKind.Cast(operand, typeName, isTry) ->
             let target =
                 match SqlTypes.ofTypeName typeName with
                 | Some t -> t
-                | None -> fail binder typeName.Span $"Unknown type {typeName.Name}" (Some "Types: BOOLEAN, SMALLINT, INTEGER, BIGINT, DECIMAL(p, s), REAL, DOUBLE, VARCHAR, DATE, TIMESTAMP, MAP(key, value), and lists of them (INTEGER[], of 3 items each INTEGER[3]).")
+                | None -> fail binder typeName.Span $"Unknown type {typeName.Name}" (Some $"Types: {SqlTypes.names}, and lists of them (INTEGER[], of 3 items each INTEGER[3]).")
             castTo binder span operand.Span (bind binder operand) target isTry
 
         | SqlExprKind.Extract(field, operand) ->
@@ -858,8 +881,18 @@ module internal SqlExpressions =
             if op = SqlBinaryOp.Divide || op = SqlBinaryOp.Modulo then
                 { divisor with Expr = ScalarExpr.Conditional(ScalarExpr.Binary(BinaryOp.Eq, divisor.Expr, lit zero), lit (LiteralValue.Null divisor.Type), divisor.Expr) }
             else divisor
+        let isLong (v: SqlValue) = (SqlTypes.classify v.Type = SqlTypeClass.Integer(64, false))
+        let whole = SqlTypes.isInteger l.Type && SqlTypes.isInteger r.Type
+        // A quotient and a remainder of unsigned integers are no larger than the first: they stay what they are.
+        let l, r =
+            match op, (if whole && (isLong l || isLong r) then literalsBeside [ l; r ] else []) with
+            | (SqlBinaryOp.Divide | SqlBinaryOp.Modulo), [ a; b ] -> a, b
+            | _ -> l, r
         let common =
-            match SqlTypes.commonNumeric l.Type r.Type with
+            match SqlTypes.arithmeticType l.Type r.Type with
+            | Some _ when (op = SqlBinaryOp.Divide || op = SqlBinaryOp.Modulo) && SqlTypes.isUnsigned l.Type && SqlTypes.isUnsigned r.Type -> (SqlTypes.commonNumeric l.Type r.Type).Value
+            | Some _ when op = SqlBinaryOp.Divide && whole && (isLong l || isLong r) ->
+                fail binder lSpan $"{SqlTypes.display l.Type} / {SqlTypes.display r.Type}: no integer type holds the values of both" (Some "Cast both to BIGINT for a whole quotient, or to DOUBLE.")
             | Some t -> t
             | None -> if SqlTypes.isNull l.Type then r.Type else l.Type
         match SqlTypes.classify common with
@@ -1140,6 +1173,10 @@ module internal SqlExpressions =
         | "sum" ->
             let v = single ()
             match SqlTypes.classify v.Type with
+            // (Their values alone pass a BIGINT.)
+            | SqlTypeClass.Integer(64, false) ->
+                let t = SqlTypes.decimal (30, 0)
+                value (agg AggKind.SumOrNull (ScalarExpr.Cast(v.Expr, t, false))) t
             | SqlTypeClass.Integer _ -> value (agg AggKind.SumOrNull (ScalarExpr.Cast(v.Expr, LogicalTypes.Int64, false))) LogicalTypes.Int64
             | SqlTypeClass.Decimal(p, s) ->
                 let t = SqlTypes.decimal (min SqlTypes.maxPrecision (p + 10), s)
@@ -1646,6 +1683,9 @@ module internal SqlExpressions =
     /// A key converted to a map's key type, or a refusal.
     and private mapKey (binder: SqlBinder) (span: SqlSpan) (keyType: LogicalType) (key: SqlValue) : SqlValue =
         match SqlTypes.common keyType key.Type with
+        // An integer the key type does not hold is no key of the map: NULL, not another key.
+        | Some t when t.Display <> keyType.Display && SqlTypes.isInteger keyType && SqlTypes.isInteger key.Type && (widenLiteral key.Expr keyType).IsNone ->
+            value (ScalarExpr.Function(ScalarFunction.NarrowOrNull, [ key.Expr ], keyType)) keyType
         | Some _ -> convert binder span key keyType
         | None -> fail binder span $"The map's keys are {SqlTypes.display keyType}, not {SqlTypes.display key.Type}" None
 
@@ -2108,6 +2148,7 @@ module internal SqlExpressions =
             let itemType = listArg 0
             let item =
                 match SqlTypes.common itemType args.[1].Type with
+                | Some _ when SqlTypes.isInteger itemType && (widenLiteral args.[1].Expr itemType).IsSome -> convert binder call.Arguments.[1].Span args.[1] itemType
                 | Some t when t = itemType -> convert binder call.Arguments.[1].Span args.[1] itemType
                 | _ -> fail binder call.Arguments.[1].Span $"The list's items are {SqlTypes.display itemType}, not {SqlTypes.display args.[1].Type}" None
             value (fn (ScalarFunction.ListContains false) [ args.[0].Expr; item.Expr ] LogicalTypes.Boolean) LogicalTypes.Boolean
@@ -2155,6 +2196,7 @@ module internal SqlExpressions =
             let itemType = listArg 0
             let wide =
                 match SqlTypes.classify itemType with
+                | SqlTypeClass.Integer(64, false) -> SqlTypes.decimal (SqlTypes.maxPrecision, 0)
                 | SqlTypeClass.Integer _ -> LogicalTypes.Int64
                 | SqlTypeClass.Decimal(_, s) -> SqlTypes.decimal (SqlTypes.maxPrecision, s)
                 | SqlTypeClass.Floating _ -> LogicalTypes.Float64
