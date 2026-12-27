@@ -151,16 +151,18 @@ internal sealed unsafe class Worker : IDisposable
 
     /// <summary>
     /// What the program gives for each of <paramref name="items"/>, its column 0: in memory of this worker's, until the next call. Its other columns are those of
-    /// <paramref name="rows"/>, the values of the lists' rows, of which each item has those of the row in <paramref name="owners"/>.
+    /// <paramref name="rows"/>, the values of the lists' rows, of which each item has those of the row in <paramref name="owners"/>; <paramref name="referred"/> says of each column whether its lists are named
+    /// by the rows alone (<see cref="Pipeline.TakesReferred"/>).
     /// </summary>
-    public ColumnBlock Evaluate(in ColumnBlock items, ReadOnlySpan<ColumnBlock> rows, int* owners)
+    public ColumnBlock Evaluate(in ColumnBlock items, ReadOnlySpan<ColumnBlock> rows, ReadOnlySpan<bool> referred, int* owners)
     {
         Length = Kept = items.Length;
         Scratch.Reset();
         _failures!.Clear();
-        foreach (SourceColumn column in _pipeline.Columns)
+        for (int c = 0; c < _pipeline.Columns.Length; c++)
         {
-            Registers[column.Register] = column.Ordinal == 0 ? items : BlockKernels.Take(rows[column.Ordinal - 1], owners, items.Length, nullRows: false, Scratch);
+            SourceColumn column = _pipeline.Columns[c];
+            Registers[column.Register] = column.Ordinal == 0 ? items : Taken(rows[column.Ordinal - 1], referred[c], owners, items.Length, nullRows: false, Scratch);
         }
         foreach (Step step in _pipeline.Steps) step.Run(this);
         return Registers[_pipeline.Output[0]];

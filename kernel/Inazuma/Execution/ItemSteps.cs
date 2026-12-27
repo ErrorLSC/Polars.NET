@@ -43,6 +43,12 @@ internal sealed unsafe class ItemsStep(int target, int lists, int[] rows, Pipeli
 
     public override bool MayFail { get; } = body.Steps.Any(static s => s.MayFail);
 
+    // The columns of the program whose lists are not copied for every item.
+    private readonly bool[] _referred = [.. body.Columns.Select(c => body.TakesReferred(c.Register))];
+
+    /// <summary>What the program reads of the row, where it does so by the rows alone (the lists themselves are read as they lie).</summary>
+    public override bool TakesReferred(int register) => register != lists && body.Columns.Index().All(c => c.Item.Ordinal == 0 || rows[c.Item.Ordinal - 1] != register || _referred[c.Index]);
+
     private Pipeline Body => body;
 
     public override void Run(Worker worker)
@@ -72,7 +78,7 @@ internal sealed unsafe class ItemsStep(int target, int lists, int[] rows, Pipeli
             for (int start = 0; start < count; start += most)
             {
                 int length = Math.Min(most, count - start);
-                gathered.Add(program.Evaluate(count > most ? BlockKernels.Part(items, start, length, scratch) : items, values, Owners(own, start, length, owners, ref owner)), start);
+                gathered.Add(program.Evaluate(count > most ? BlockKernels.Part(items, start, length, scratch) : items, values, _referred, Owners(own, start, length, owners, ref owner)), start);
                 if (program.HasFailures) (failures ??= new(worker, own)).Take(program, start, default);
             }
             failures?.Tell();
@@ -84,7 +90,7 @@ internal sealed unsafe class ItemsStep(int target, int lists, int[] rows, Pipeli
         for (int start = 0; start < count; start += most)
         {
             int length = Math.Min(most, count - start);
-            BlockKernels.LoadTrue(program.Evaluate(count > most ? BlockKernels.Part(items, start, length, scratch) : items, values, Owners(own, start, length, owners, ref owner)), isTrue.Slice(start >> 6, Masks.Words(length)), scratch);
+            BlockKernels.LoadTrue(program.Evaluate(count > most ? BlockKernels.Part(items, start, length, scratch) : items, values, _referred, Owners(own, start, length, owners, ref owner)), isTrue.Slice(start >> 6, Masks.Words(length)), scratch);
             // (The answers up to here, which are all that settle a row before an item of this part.)
             if (program.HasFailures) (failures ??= new(worker, own)).Take(program, start, result == ItemResult.Where ? default : ListBlocks.Deciding(isTrue[..Masks.Words(start + length)], start + length, isAll, scratch));
         }

@@ -83,6 +83,7 @@ public sealed class SqlFunctionTests : IClassFixture<SqlFunctionTests.SqlData>
     /// <summary>A function of a list's items within another one's reads the item of both. (Polars does not run it.)</summary>
     [Theory]
     [InlineData("SELECT id, list_transform(a, x -> len(list_filter(a, y -> y < x))) AS a, list_transform(a, x -> list_sum(list_transform([1, 2], y -> y * x + id))) AS b FROM arrays ORDER BY id")]
+    [InlineData("SELECT id, list_transform([f, list_reverse(f)], x -> list_transform([f, d::FLOAT[]], y -> list_inner_product(x, y) + list_inner_product(y, f))) AS a FROM vectors WHERE id <> 8 ORDER BY id")]
     [InlineData("SELECT id, list_filter(a, x -> list_contains(list_transform(a, y -> y = x + 1), true)) AS a FROM arrays ORDER BY id")]
     public void AnItemOfTheListAround(string sql)
     {
@@ -123,6 +124,7 @@ public sealed class SqlFunctionTests : IClassFixture<SqlFunctionTests.SqlData>
     [Theory]
     [InlineData("SELECT list_distance(x.f, y.f) AS a FROM vectors x CROSS JOIN vectors y", true, true)]
     [InlineData("SELECT array_distance(x.f::FLOAT[3], y.f::FLOAT[3]) AS a FROM vectors x CROSS JOIN vectors y WHERE x.id = 1", true, true)] // (the cast looks at the lengths alone)
+    [InlineData("SELECT list_transform([1, 2], i -> list_distance(x.f, y.f) + i) AS a FROM vectors x CROSS JOIN vectors y", true, true)]
     [InlineData("SELECT list_distance(x.f, y.f) AS a, len(y.f) AS b FROM vectors x CROSS JOIN vectors y", true, false)]
     [InlineData("SELECT list_distance(x.f, y.f) AS a, x.f AS b FROM vectors x CROSS JOIN vectors y", false, true)]
     public void AJoin_NamesTheVectorsMeasuredAlone(string sql, bool left, bool right)

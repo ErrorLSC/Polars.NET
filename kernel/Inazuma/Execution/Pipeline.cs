@@ -86,7 +86,7 @@ internal sealed record Pipeline(
     /// </summary>
     public bool TakesReferred(int register) =>
         Probe?.Keys.Contains(register) != true && Explode?.Lists != register
-        && Steps.All(step => !step.Reads.Contains(register) || step.TakesReferred || (step is SameStorageStep or ListOfSizeStep) && TakesReferred(step.Writes))
+        && Steps.All(step => !step.Reads.Contains(register) || step.TakesReferred(register) || (step is SameStorageStep or ListOfSizeStep) && TakesReferred(step.Writes))
         && Output.Index().All(o => o.Item != register || o.Index < Referred.Length && Referred[o.Index]);
 
     /// <summary>The columns a source gives, in the order it is asked for them: the numbers of its rows are none of them.</summary>

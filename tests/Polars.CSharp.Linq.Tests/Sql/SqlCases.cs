@@ -373,6 +373,9 @@ public static class SqlCases
         "SELECT x.id, x.f <-> y.f AS a, list_inner_product(y.f, y.f) AS b FROM vectors x LEFT JOIN (SELECT * FROM vectors WHERE len > 5) y ON x.id = y.id ORDER BY x.id",
         "SELECT x.id AS a, y.id AS b, z.id AS c, (x.f <-> y.f) + (y.f <-> z.f) AS e FROM (SELECT * FROM vectors WHERE len = 3) x CROSS JOIN (SELECT * FROM vectors WHERE len = 3) y JOIN vectors z ON z.id = y.id + 1 AND z.len = 3 WHERE x.f <-> y.f < 4 ORDER BY 1, 2, 3",
         "SELECT x.id AS a, n, x.f <-> y.f AS b FROM (SELECT * FROM vectors WHERE len = 3) x CROSS JOIN (SELECT f FROM vectors WHERE id = 1) y, UNNEST([1, x.id]) u(n) ORDER BY 1, 2",
+        // In a function of a list's items, to a vector of the row, of the row of another table, and to the item of the list around it.
+        "SELECT id, list_transform([f, d::FLOAT[], NULL, list_reverse(f)], x -> x <-> f) AS a, len(list_filter([f, list_reverse(f)], x -> x <-> d < 3)) AS b FROM vectors ORDER BY id",
+        "SELECT x.id AS a, y.id AS b, list_transform([x.f, list_reverse(x.f)], v -> v <-> y.f) AS c, x.f <-> y.f AS e FROM (SELECT * FROM vectors WHERE len = 3) x CROSS JOIN (SELECT * FROM vectors WHERE len = 3) y ORDER BY 1, 2",
         "SELECT len % 2 AS g, min(f <-> f) AS a, max(list_inner_product(f, f)) AS b FROM vectors WHERE len > 0 GROUP BY len % 2 ORDER BY g",
         "SELECT id, CASE WHEN len = 3 THEN f <-> [1.0, 2.0, 3.0]::FLOAT[] ELSE -1 END AS a FROM vectors WHERE id IN (1, 6, 9, 10) ORDER BY id",
     ];

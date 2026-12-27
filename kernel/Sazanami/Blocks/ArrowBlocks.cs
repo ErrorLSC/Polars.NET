@@ -228,11 +228,23 @@ internal sealed unsafe class ArrowBlocks : IRowBlocks
     {
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual((uint)column, (uint)_count, nameof(column));
         Column lists = _columns[column];
-        if (lists.Storage != StorageType.List || lists.Values == null && !lists.Even) return 0;
+        if (lists.Storage != StorageType.List) return 0;
         if ((uint)start > (uint)lists.Length || (uint)length > (uint)(lists.Length - start)) throw new ArgumentOutOfRangeException(nameof(length), "Rows outside the batch.");
-        if (lists.Even) return (long)length * lists.Width;
-        long first = lists.Offset + start;
-        return lists.Wide ? ((long*)lists.Values)[first + length] - ((long*)lists.Values)[first] : ((int*)lists.Values)[first + length] - ((int*)lists.Values)[first];
+        return Held(lists, lists.Offset + start, length);
+
+        // The items of the values from `first` on, and those that lists among them hold in turn.
+        static long Held(in Column column, long first, long length)
+        {
+            long held = 0;
+            if (column.Storage == StorageType.Struct)
+            {
+                for (int c = 0; c < column.ChildCount; c++) held += Held(column.Children[c], column.Children[c].Offset + first, length);
+            }
+            if (column.Storage != StorageType.List || column.Values == null && !column.Even) return held;
+            var (from, to) = column.Even ? (first * column.Width, (first + length) * column.Width)
+                : column.Wide ? (((long*)column.Values)[first], ((long*)column.Values)[first + length]) : (((int*)column.Values)[first], ((int*)column.Values)[first + length]);
+            return to - from + Held(column.Children[0], column.Children[0].Offset + from, to - from);
+        }
     }
 
     private static ColumnBlock Cut(in Column column, int start, int length, BlockScratch scratch, bool views)

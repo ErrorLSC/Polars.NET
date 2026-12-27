@@ -172,6 +172,30 @@ public unsafe class NestedKernelTests
         }
     }
 
+    /// <summary>The items of a list's rows are counted at every depth: those of the lists among them too.</summary>
+    [Fact]
+    public void Items_AreCountedAtEveryDepth()
+    {
+        var lists = new ListArray.Builder(new ListType(FloatType.Default));
+        var inner = (ListArray.Builder)lists.ValueBuilder;
+        // Row r: r lists, of 10 items each.
+        for (int r = 0; r < 5; r++)
+        {
+            lists.Append();
+            for (int k = 0; k < r; k++)
+            {
+                inner.Append();
+                for (int v = 0; v < 10; v++) ((FloatArray.Builder)inner.ValueBuilder).Append(v);
+            }
+        }
+        using ListArray whole = lists.Build(Kaminari.Sazanami.Arrow.Builders.PooledArrowAllocator.Instance);
+        using var blocks = new ArrowBlocks();
+        blocks.Open([whole]);
+        Assert.Equal([10 + 100, 7 + 70, 0], (long[])[blocks.Items(0, 0, 5), blocks.Items(0, 3, 2), blocks.Items(0, 0, 1)]);
+        blocks.Open([new ListArray(whole.Data.Slice(2, 3))]);
+        Assert.Equal([9 + 90, 4 + 40], (long[])[blocks.Items(0, 0, 3), blocks.Items(0, 2, 1)]);
+    }
+
     /// <summary>Floats measured as doubles are widened, whatever the lengths of the lists beside each other.</summary>
     [Fact]
     public void Measure_OfFloatsAsDoubles_IsThatOfTheWidened()

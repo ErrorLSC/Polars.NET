@@ -752,6 +752,19 @@ static unsafe class Nest
         }
         Kaminari.Samidare.Sql.SqlCatalog catalog = new();
         catalog.Register("docs", new Kaminari.Inazuma.MemoryBatchSource("docs", schema, batches));
+        // The same vectors, PARTS (4) of them a row in a list, beside one of their own.
+        int parts = Env("PARTS", 4);
+        IArrowType vector = schema.GetFieldByName("v").DataType;
+        Schema grouped = new([new Field("v", vector, true), new Field("vs", new ListType(vector), true)], null);
+        List<RecordBatch> groups = [];
+        foreach (RecordBatch batch in batches)
+        {
+            int n = batch.Length / parts;
+            ArrowBuffer.Builder<int> offsets = new(n + 1);
+            for (int r = 0; r <= n; r++) offsets.Append(r * parts);
+            groups.Add(new(grouped, [new ListArray(batch.Column(1).Data.Slice(0, n)), new ListArray(new ArrayData(grouped.GetFieldByName("vs").DataType, n, 0, 0, [ArrowBuffer.Empty, offsets.Build(pool)], [batch.Column(1).Data]))], n));
+        }
+        catalog.Register("parts", new Kaminari.Inazuma.MemoryBatchSource("parts", grouped, groups));
         (string Name, string Sql)[] asked =
         [
             ("sum of the lengths", "SELECT sum(len(v)) FROM docs"),
@@ -762,6 +775,8 @@ static unsafe class Nest
             ("nearest 10 to a row's", "SELECT x.id, list_distance(x.v, y.v) AS d FROM docs x CROSS JOIN (SELECT v FROM docs WHERE id = 7) y ORDER BY d LIMIT 10"),
             ("nearest 10 to a row's, sized", $"SELECT x.id, array_distance(x.v::REAL[{dims}], y.v::REAL[{dims}]) AS d FROM docs x CROSS JOIN (SELECT v FROM docs WHERE id = 7) y ORDER BY d LIMIT 10"),
             ("nearest 10 to 4 rows'", "SELECT x.id, list_distance(x.v, y.v) AS d FROM docs x CROSS JOIN (SELECT v FROM docs WHERE id < 4) y ORDER BY d LIMIT 10"),
+            ("in a lambda, to the row's", "SELECT sum(len(list_filter(vs, x -> list_distance(x, v) < 1))) FROM parts"),
+            ("in a lambda, to one", $"SELECT sum(len(list_filter(vs, x -> list_distance(x, {text}::REAL[]) < 1))) FROM parts"),
         ];
         foreach (var (name, sql) in asked)
         {

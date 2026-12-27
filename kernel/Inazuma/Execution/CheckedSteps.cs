@@ -275,7 +275,7 @@ internal sealed unsafe class VectorStep<T>(int target, int lists, int others, T[
 
     public override bool TakesSelection => true;
 
-    public override bool TakesReferred => true;
+    public override bool TakesReferred(int register) => true;
 
     protected override ColumnBlock Compute(Worker worker, out ulong* failed) => vector is null
         ? ListBlocks.Measure<T>(worker.Registers[lists], worker.Registers[others], measure, worker.Wanted, worker.Scratch, out failed)
