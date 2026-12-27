@@ -25,6 +25,7 @@ module internal SqlFormat =
         | SqlLiteral.Boolean false -> "FALSE"
         | SqlLiteral.Null -> "NULL"
         | SqlLiteral.Typed(typeName, value) -> typeName + " " + quote value
+        | SqlLiteral.Interval(value, "") -> "INTERVAL " + quote value
         | SqlLiteral.Interval(value, unit) -> "INTERVAL " + quote value + " " + unit
 
     let private binaryOp (op: SqlBinaryOp) =

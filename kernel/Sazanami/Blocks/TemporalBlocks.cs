@@ -59,6 +59,28 @@ internal static unsafe class TemporalBlocks
         return ColumnBlock.Flat(StorageType.Int32, years, flat.Valid, length);
     }
 
+    /// <summary>The dates of a year, a month and a day each (Int32): null where there is no such day in the years 1 to 9999, .NET's.</summary>
+    public static ColumnBlock OfParts(in ColumnBlock years, in ColumnBlock months, in ColumnBlock days, BlockScratch scratch)
+    {
+        int length = years.Length;
+        if (months.Length != length || days.Length != length) throw new ArgumentException($"Blocks of {length}, {months.Length} and {days.Length} rows.");
+        ColumnBlock y = BlockKernels.Flatten(years, StorageType.Int32, scratch), m = BlockKernels.Flatten(months, StorageType.Int32, scratch), d = BlockKernels.Flatten(days, StorageType.Int32, scratch);
+        int* year = (int*)y.Values, month = (int*)m.Values, day = (int*)d.Values, dates = scratch.RentPointer<int>(length); // every row is written
+        ulong* valid = scratch.RentPointer<ulong>(Masks.Words(length));
+        new Span<ulong>(valid, Masks.Words(length)).Clear(); // set by OR
+        for (int i = 0; i < length; i++)
+        {
+            bool exists = year[i] is >= 1 and <= 9999 && month[i] is >= 1 and <= 12 && day[i] >= 1 && day[i] <= TemporalPatterns.DaysInMonth(year[i], month[i]);
+            dates[i] = exists ? (int)IsoTemporal.DaysFromCivil(year[i], month[i], day[i]) : 0;
+            if (exists) valid[i >> 6] |= 1UL << (i & 63);
+        }
+        y.Valid = BlockKernels.ValidInBoth(y, m, scratch);
+        y.Valid = BlockKernels.ValidInBoth(y, d, scratch);
+        ColumnBlock made = ColumnBlock.Flat(StorageType.Int32, dates, valid, length);
+        made.Valid = BlockKernels.ValidInBoth(made, y, scratch);
+        return made;
+    }
+
     /// <summary>The year of a day counted from 1970-01-01.</summary>
     internal static int Year(int day) => CivilDay.Holds(day) ? new CivilDay(day).Year : (int)IsoTemporal.CivilFromDays(day).Year;
 

@@ -3,7 +3,7 @@ namespace Kaminari.Samidare.IR
 /// Short-circuit evaluation for the raising row nodes (SEMANTICS.md, Guards). A frontend whose language skips the
 /// right of AND / OR, the untaken branch of CASE and the later arguments of COALESCE (SQL as Spark evaluates it, C#'s
 /// `&&`, `||`, `?:`, `??`) runs this once, right after binding and before the optimizer (which may reorder conjuncts):
-/// it conjoins into each `CheckedNarrow` / `CheckedRescale` / `CheckedCast` / `CheckedDivide` / `RequireListed` /
+/// it conjoins into each `CheckedNarrow` / `CheckedRescale` / `CheckedCast` / `CheckedDivide` / `RequireListed` / `RequirePresent` /
 /// `AssertCount` / `MapOf` / `MapOfEntries` / `VectorDistance` / `SeriesCount` guard the conditions under which the node
 /// is reached.
 /// Running it twice repeats conditions, which changes nothing but the plan's size.
@@ -20,7 +20,8 @@ module RaisingGuards =
         | ScalarFunction.MapOfEntries
         | ScalarFunction.VectorDistance _
         | ScalarFunction.SeriesCount _
-        | ScalarFunction.RequireListed _ -> true
+        | ScalarFunction.RequireListed _
+        | ScalarFunction.RequirePresent _ -> true
         | _ -> false
 
     let private isTrue (e: ScalarExpr) =
@@ -45,6 +46,7 @@ module RaisingGuards =
         | ScalarExpr.Function((ScalarFunction.CheckedNarrow | ScalarFunction.CheckedRescale | ScalarFunction.CheckedCast), [ value; _ ], t) when t <> LogicalType.Unknown ->
             ScalarExpr.Cast(disarmed value, t, false)
         | ScalarExpr.Function(ScalarFunction.RequireListed _, [ value; _ ], _) -> disarmed value
+        | ScalarExpr.Function(ScalarFunction.RequirePresent _, value :: _, _) -> disarmed value
         | ScalarExpr.Function(ScalarFunction.AssertCount _, [ _; value; _ ], _) -> disarmed value
         // (Of more numbers than there are it fails still: where the condition is evaluated it does so too.)
         | ScalarExpr.Function(ScalarFunction.SeriesCount _ as count, [ first; stop; step; _ ], t) ->

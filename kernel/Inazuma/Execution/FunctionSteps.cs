@@ -1,6 +1,7 @@
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Blocks;
 using Kaminari.Sazanami.Expressions;
+using Kaminari.Sazanami.Text;
 
 namespace Kaminari.Inazuma.Execution;
 
@@ -183,6 +184,28 @@ internal sealed class PadStep(int target, int input, int length, System.Text.Run
 internal sealed class TextOfStep(int target, int input, IArrowType type) : RewriteStep(target, input)
 {
     protected override ColumnBlock Rewrite(in ColumnBlock block, BlockScratch scratch, TextRoom room) => TextBlocks.Shown(block, type, scratch, room);
+}
+
+/// <summary>Times of <paramref name="unit"/> as text, by a format.</summary>
+internal sealed class TimeTextStep(int target, int input, TimeUnit unit, TemporalFormat format) : RewriteStep(target, input)
+{
+    protected override ColumnBlock Rewrite(in ColumnBlock block, BlockScratch scratch, TextRoom room) => TextBlocks.TimesShown(block, unit, format, scratch, room);
+}
+
+/// <summary>The times strings say by a format, null where one says none.</summary>
+internal sealed class TimeReadStep(int target, int input, TimeReader reader) : MappingStep(target, input)
+{
+    protected override ColumnBlock Map(in ColumnBlock block, BlockScratch scratch) => TextBlocks.TimesOf(block, reader, scratch);
+}
+
+/// <summary>The dates of years, months and days.</summary>
+internal sealed class DateOfPartsStep(int target, int year, int month, int day) : Step
+{
+    public override IEnumerable<int> Reads => [year, month, day];
+
+    public override int Writes => target;
+
+    public override void Run(Worker worker) => worker.Registers[target] = TemporalBlocks.OfParts(worker.Registers[year], worker.Registers[month], worker.Registers[day], worker.Scratch);
 }
 
 /// <summary>The strings of registers one behind another, null as an empty one.</summary>

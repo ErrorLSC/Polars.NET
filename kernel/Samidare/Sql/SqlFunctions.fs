@@ -24,6 +24,36 @@ module internal SqlFunctions =
     /// A part of a date (its year, month, day ...) as an INTEGER.
     let datePart (f: ScalarFunction) (e: ScalarExpr) = cast (fn f [ e ] LogicalTypes.Int32) LogicalTypes.Int32
 
+    /// A format of DuckDB's strftime as one of chrono's, which ScalarFunction.StrFTime takes; the specifier there is no form for otherwise. (For a timestamp without
+    /// a zone: %z is +00, %Z nothing.)
+    let chronoFormat (format: string) : Result<string, string> =
+        let out = System.Text.StringBuilder()
+        let rec go (i: int) =
+            if i >= format.Length then Ok(out.ToString())
+            elif format.[i] <> '%' then
+                out.Append format.[i] |> ignore
+                go (i + 1)
+            else
+                let unpadded = i + 1 < format.Length && format.[i + 1] = '-'
+                let at = if unpadded then i + 2 else i + 1
+                let put (specifiers: string) =
+                    out.Append specifiers |> ignore
+                    go (at + 1)
+                match (if at < format.Length then format.[at] else '\000'), unpadded with
+                | ('d' | 'm' | 'y' | 'H' | 'I' | 'M' | 'S' | 'j' as c), true -> put $"%%-{c}"
+                | ('a' | 'A' | 'b' | 'B' | 'd' | 'm' | 'y' | 'Y' | 'G' | 'H' | 'I' | 'p' | 'M' | 'S' | 'j' | 'u' | 'w' | 'U' | 'W' | 'V' | '%' as c), false -> put $"%%{c}"
+                | 'h', false -> put "%b"
+                | 'c', false -> put "%Y-%m-%d %H:%M:%S"
+                | 'x', false -> put "%Y-%m-%d"
+                | ('X' | 'T'), false -> put "%H:%M:%S"
+                | 'g', false -> put "%3f"
+                | 'f', false -> put "%6f"
+                | 'n', false -> put "%9f"
+                | 'z', false -> put "+00"
+                | 'Z', false -> put ""
+                | _ -> Error(format.Substring(i, min 2 (format.Length - i)))
+        go 0
+
     /// The first day of a date's `YEAR`, `QUARTER`, `MONTH` or `WEEK` (its Monday); None for another unit.
     let truncateDate (unit: string) (date: ScalarExpr) : ScalarExpr option =
         let back (f: ScalarFunction) = dateOfDays (bin BinaryOp.Subtract (daysOf date) (bin BinaryOp.Subtract (datePart f date) (i32 1)))

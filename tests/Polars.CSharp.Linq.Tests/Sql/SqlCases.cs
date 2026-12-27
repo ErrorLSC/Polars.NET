@@ -654,6 +654,29 @@ public static class SqlCases
         "SELECT id, list_transform(s, x -> left(x, id) || right(x, 1)) AS a FROM arrays ORDER BY id",
     ];
 
+    /// <summary>Dates and times as text by a format and out of it, made of their parts, and what lies between them (Inazuma's alone).</summary>
+    public static TheoryData<string> TimesAndIntervals =>
+    [
+        "SELECT ts, strftime(ts, '%Y-%m-%d %H:%M:%S.%f|%y %-y %m %-m %d %-d %b %B %h %a %A') AS a, strftime(ts, '%j %-j %H %-H %I %-I %p %M %-M %S %-S %g %f %n') AS b, strftime(ts, '%u %w %U %W %V %G %c %x %X %T %z%Z %% é日') AS c FROM days ORDER BY ts",
+        "SELECT d, strftime(d, '%d.%m.%Y') AS a, strftime('%Y/%m', d) AS b, strftime(d, '%Y %H:%M') AS c, strftime(d, 'none') AS e FROM days ORDER BY d",
+        "SELECT s, strftime(s, '%c') AS a, strftime(ms, '%H:%M:%S.%g') AS b, strftime(us, '%f') AS c FROM units ORDER BY s",
+        // (DuckDB reads -Infinity by any format, as 1900-01-01.)
+        "SELECT s, try_strptime(s, '%Y-%m-%d') AS a, try_strptime(s, '%Y-%m-%d %H:%M') AS b, try_strptime(s, ['%d.%m.%Y', '%Y-%m-%d', '%Y-%m-%dT%H:%M:%S.%g']) AS c FROM casts WHERE s IS NULL OR s <> '-Infinity' ORDER BY s",
+        "SELECT strptime('9 feb 2024', '%d %b %Y') AS a, strptime('Fri 9 February 2024 03:04 PM', '%a %d %B %Y %I:%M %p') AS b, strptime('12:04 am', '%I:%M %p') AS c, strptime(' 2024-2-9 ', '%Y-%m-%d') AS d, strptime('2024 040', '%Y %j') AS e, strptime('69', '%y') AS f, strptime('68', '%y') AS g, strptime('20240209', '%Y%m%d') AS i, strptime('100%', '%y0%%') AS j",
+        "SELECT strptime('2024-02-09 03:04:05.5', '%Y-%m-%d %H:%M:%S.%f') AS a, strptime('2024-02-09 03:04:05', '%c') AS b, strptime('2024-02-09', '%x') AS c, strptime('03:04:05', '%T') AS d, strptime('pm 5', '%p %-I') AS e, strptime('2024  01', '%Y %m') AS f, strptime('12:04 pm', '%I:%M %p') AS g, strptime('x224', 'x%Y') AS h, strptime(NULL, '%Y') AS i",
+        "SELECT try_strptime(x, '%Y-%m-%d') AS a, try_strptime(x, '%I:%M') AS b, try_strptime(x, '%H %p') AS c, try_strptime(x, '%b %d') AS d, try_strptime(x, '%S.%g') AS e, x FROM (VALUES ('2024-001-02'), ('12024-01-02'), ('2024- 01-02'), ('2024-01-02x'), ('2024-02-30'), ('0:04'), ('13:04'), ('12:04'), ('15 pm'), ('Sept 1'), ('SEP 1'), ('1.1234'), ('60.1'), ('')) v(x) ORDER BY x",
+        "SELECT make_date(year(d), 1, 1) AS a, make_date(year(d), month(d), 1) AS b, make_date(NULL, 1, 1) AS c FROM days WHERE d IS NULL OR year(d) > 0 ORDER BY 1, 2",
+        "SELECT i, CASE WHEN i BETWEEN 3 AND 12 THEN make_date(2023, i, 30) END AS a, make_timestamp(2024, 2, 29, abs(i) % 24, 2, i % 3 + 3.5) AS b FROM num ORDER BY i",
+        "SELECT make_timestamp(2024, 2, 29, 1, 2, 3.5) AS a, make_timestamp(2024, 2, 29, 23, 59, 59.999999) AS b, make_timestamp(1, 1, 1, 0, 0, 0) AS c",
+        "SELECT d, d - DATE '2024-01-01' AS a, DATE '2024-01-01' - d AS b, isodow(d) AS c, d + INTERVAL '7 days' AS e, d + INTERVAL 1 WEEK AS f, d + INTERVAL '2 hours' AS g FROM days ORDER BY d",
+        "SELECT ts, ts - TIMESTAMP '2024-01-01 00:00:00' AS a, ts - d AS b, d - ts AS c, extract(epoch FROM ts - TIMESTAMP '2024-01-01 00:00:00') AS e, ts + (ts - d) AS f, (ts - d) - INTERVAL '1 hour' AS g FROM days ORDER BY ts",
+        "SELECT ts, ts + INTERVAL '1 day 2 hours' AS a, ts - INTERVAL '90 minutes' AS b, ts + INTERVAL 3 HOUR AS c, ts + INTERVAL '1.5 hours' AS e, ts + INTERVAL '2 weeks' AS f, ts + INTERVAL '1 month' AS h, ts - INTERVAL '1 year' AS i, ts + INTERVAL '1 quarter' AS j, ts + INTERVAL '5' MILLISECOND AS k FROM days ORDER BY ts",
+        "SELECT d, i, d + i AS a, d - i AS b, ts + i * INTERVAL '1 day' AS c, ts - INTERVAL '1 hour' * i AS e, d + NULL AS f FROM days, num WHERE i BETWEEN -3 AND 5 ORDER BY d, i, ts",
+        "SELECT ts - d > INTERVAL '12 hours' AS a, count(*) AS n, max(ts - d) AS b, min(d - ts) AS c FROM days WHERE d > DATE '1900-01-01' OR d IS NULL GROUP BY 1 ORDER BY 1",
+        "SELECT INTERVAL '1 day' AS a, -INTERVAL '2 hours' AS b, INTERVAL '3 days' * 2 AS c",
+        "SELECT ts, sum(1) OVER (ORDER BY ts RANGE BETWEEN INTERVAL '12 hours 30 minutes' PRECEDING AND CURRENT ROW) AS a FROM days ORDER BY 1",
+    ];
+
     /// <summary>The bits of integers (Inazuma's alone): put together, turned round, moved, counted, over the rows of a group and of a window; what binds before what.</summary>
     public static TheoryData<string> Bits =>
     [

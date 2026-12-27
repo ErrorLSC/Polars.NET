@@ -195,6 +195,11 @@ months, keeping the day unless the month is shorter (then its last day: 2000-01-
 `DtInZone` reads an instant (a date-time with a time zone) as the wall clock of a time zone: 2021-03-05 04:00 UTC in
 `America/Los_Angeles` is 2021-03-04 20:00, a date-time without a zone, whose date and parts are those of that zone.
 
+**Text by a format.** `StrFTime` writes a date-time by chrono's specifiers, with English names; `StrPTime` reads one by those of
+`Sazanami/Text/TimeReader`, as DuckDB does: what a format does not say is that of 1900-01-01 00:00, and a text that is not of the format, or names a
+day there is not, gives null (the 366th day of a year of 365 among them). SQL's `strptime`, `make_date` and `make_timestamp` fail instead
+(`RequirePresent`), naming the text or the numbers. Between two dates there are whole days (a BIGINT in SQL), between two date-times a duration.
+
 ## Strings and membership
 
 **Null as the empty string.** `StringConcat`, `ConcatString`, `FormatString` and `ListJoin` follow .NET

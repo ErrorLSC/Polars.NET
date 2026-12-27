@@ -33,8 +33,6 @@ list Union	ClientEvaluation	a step of it is not one the engine has, or reads wha
 prepend	Engine	Project: Scan column 'value' of type Unknown
 reverse	Engine	Reverse: the operator
 select a user method	Method	Project: UDF:Twice(col("Quantity")) (over Int32)
-select datetime - datetime	Engine	Project: (col("At") - datetime("2024-06-01T12:00:00.0000000")) (over Timestamp(us), Timestamp(us))
-select datetime ToString format	Engine	Project: dt_to_text(col("At")) (over Timestamp(us))
 select int.Parse	Engine	Project: str_to_integer(CAST(col("Id") AS StringView), 10) (over Int32)
 skip last	Engine	SkipLast: the operator
 take last	Engine	Limit: counted from the end

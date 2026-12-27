@@ -4,6 +4,7 @@ using Kaminari.Samidare.IR;
 using Kaminari.Sazanami.Blocks;
 using Kaminari.Sazanami.Expressions;
 using Kaminari.Sazanami.Kernels;
+using Kaminari.Sazanami.Text;
 using Microsoft.FSharp.Collections;
 
 namespace Kaminari.Inazuma.Binding;
@@ -48,6 +49,67 @@ internal sealed partial class ExpressionBinder
                 int dates = Bind(date, node), by = Bind(months, node);
                 if (dates == None || by == None) return None;
                 return Made(e, Date32Type.Default, [dates, by], target => new OffsetMonthsStep(target, dates, by));
+            }
+            // Of a time: its day moved, and the time of day behind it.
+            case ScalarExpr.Function { func.IsDtOffsetMonths: true, args: [var time, var months] } when TypeOf(time) is TimestampType { Timezone: null or "" } moved && TemporalBlocks.HasYears(moved) && TypeOf(months) is Int32Type:
+            {
+                int times = Bind(time, node), by = Bind(months, node);
+                if (times == None || by == None) return None;
+                LogicalType stamp = LogicalType.NewArrow(moved);
+                ScalarExpr date = ScalarExpr.NewCast(Name(times), LogicalTypes.Date, false);
+                ScalarExpr offset = ScalarExpr.NewFunction(ScalarFunction.DtOffsetMonths, ListModule.OfArray([date, Name(by)]), LogicalTypes.Date);
+                ScalarExpr ofDay = ScalarExpr.NewBinary(BinaryOp.Subtract, Count(Name(times)), Count(ScalarExpr.NewCast(date, stamp, false)));
+                return Bind(ScalarExpr.NewCast(ScalarExpr.NewBinary(BinaryOp.Add, Count(ScalarExpr.NewCast(offset, stamp, false)), ofDay), stamp, false), node);
+
+                static ScalarExpr Count(ScalarExpr time) => ScalarExpr.NewCast(time, LogicalTypes.Int64, false);
+            }
+            case ScalarExpr.Function { func: ScalarFunction.StrFTime { format: var written }, args: [var time] } when TypeOf(time) is TimestampType { Timezone: null or "" } shownTime:
+            {
+                TemporalFormat format = TemporalFormat.Compile(written, TemporalTarget.Naive);
+                return Mapped(e, time, StringViewType.Default, node, (target, input) => new TimeTextStep(target, input, shownTime.Unit, format));
+            }
+            // .NET's text of a date or a time, where its culture writes it as the invariant one does. (Of a date by a format of dates alone, which its midnight is written by as well.)
+            case ScalarExpr.Function { func: ScalarFunction.DtToText { format: var written, culture: var culture }, args: [var time] } when TypeOf(time) is Date32Type or TimestampType { Timezone: null or "" } && IsInvariant(written, culture):
+            {
+                bool isDate = TypeOf(time) is Date32Type;
+                TemporalFormat format;
+                try
+                {
+                    format = TemporalFormat.Compile(written, isDate ? TemporalTarget.Date : TemporalTarget.Naive);
+                }
+                catch (FormatException)
+                {
+                    return null;
+                }
+                TimeUnit unit = TypeOf(time) is TimestampType stamped ? stamped.Unit : TimeUnit.Microsecond;
+                return Mapped(e, isDate ? ScalarExpr.NewCast(time, LogicalTypes.Datetime, false) : time, StringViewType.Default, node, (target, input) => new TimeTextStep(target, input, unit, format));
+            }
+            // The time between two times, in the unit of both.
+            case ScalarExpr.Binary { op.IsSubtract: true } between when TypeOf(between.left) is TimestampType later && TypeOf(between.right) is TimestampType earlier && later.Unit == earlier.Unit:
+            {
+                ScalarExpr length = ScalarExpr.NewBinary(BinaryOp.Subtract, ScalarExpr.NewCast(between.left, LogicalTypes.Int64, false), ScalarExpr.NewCast(between.right, LogicalTypes.Int64, false));
+                return Bind(ScalarExpr.NewCast(length, LogicalType.NewArrow(DurationType.FromTimeUnit(later.Unit)), false), node);
+            }
+            case ScalarExpr.Function { func: ScalarFunction.StrPTime { format: var written }, args: [var text] } when IsText(text):
+            {
+                TimeReader reader = TimeReader.Compile(written);
+                return Mapped(e, text, ((LogicalType.Arrow)LogicalTypes.Datetime).arrowType, node, (target, input) => new TimeReadStep(target, input, reader));
+            }
+            case ScalarExpr.Function { func.IsDtFromParts: true, args: [var year, var month, var day] } when TypeOf(year) is Int32Type && TypeOf(month) is Int32Type && TypeOf(day) is Int32Type:
+            {
+                int y = Bind(year, node), m = Bind(month, node), d = Bind(day, node);
+                if (y == None || m == None || d == None) return None;
+                return Made(e, Date32Type.Default, [y, m, d], target => new DateOfPartsStep(target, y, m, d));
+            }
+            case ScalarExpr.Function { func: ScalarFunction.RequirePresent { message: var message }, args: var all } when IsTrue(all.Last()):
+            {
+                int value = Bind(all.Head, node);
+                int[] shown = [.. all.Skip(1).SkipLast(1).Select(s => Bind(s, node))];
+                if (value == None || shown.Contains(None)) return None;
+                // On a row of another branch the value stands for nothing.
+                int target = Add(_registers[value].Type, e, _guard ?? Under([value]), _registers[value].Digits);
+                Steps.Add(new PresentStep(target, value, shown, message, Active(node)));
+                return target;
             }
             // The whole number at or below a quotient of integers: the quotient towards zero, one less where something is left over and the signs differ.
             case ScalarExpr.Binary { op.IsFloorDivide: true } divided when TypeOf(divided.left) is IntegerType whole && TypeOf(divided.right) is { } by && ValueTypes.Same(whole, by):
@@ -185,6 +247,8 @@ internal sealed partial class ExpressionBinder
             // Where a guard is not true there is null, and no failure.
             case ScalarExpr.Function { func: var f, args: [var value, var guard], returnType: var type } when (f.IsCheckedRescale || f.IsCheckedNarrow || f.IsCheckedCast) && !IsTrue(guard):
                 return Guarded(guard, type, always => ScalarExpr.NewFunction(f, Microsoft.FSharp.Collections.ListModule.OfArray([value, always]), type));
+            case ScalarExpr.Function { func: { IsRequirePresent: true } required, args: var given } when !IsTrue(given.Last()) && TypeOf(given.Head) is { } present:
+                return Guarded(given.Last(), LogicalType.NewArrow(present), always => ScalarExpr.NewFunction(required, ListModule.OfArray([.. given.SkipLast(1), always]), LogicalType.NewArrow(present)));
             case ScalarExpr.Function { func: { IsVectorDistance: true } vectors, args: [var one, var other, var guard], returnType: var type } when !IsTrue(guard):
                 return Guarded(guard, type, always => ScalarExpr.NewFunction(vectors, Microsoft.FSharp.Collections.ListModule.OfArray([one, other, always]), type));
             case ScalarExpr.Function { func: { IsSeriesCount: true } numbers, args: [var first, var stop, var step, var guard], returnType: var type } when !IsTrue(guard):
@@ -210,6 +274,20 @@ internal sealed partial class ExpressionBinder
         }
 
         ScalarExpr Wide(ScalarExpr number) => TypeOf(number) is Int64Type ? number : ScalarExpr.NewCast(number, LogicalTypes.Int64, false);
+
+        // Whether a culture writes what a custom format asks for as the invariant one does. (A '%' is .NET's too, and strftime's here.)
+        static bool IsInvariant(string format, string culture)
+        {
+            if (format.Contains('%')) return false;
+            if (culture.Length == 0) return true;
+            System.Globalization.DateTimeFormatInfo own = System.Globalization.CultureInfo.GetCultureInfo(culture).DateTimeFormat, plain = System.Globalization.CultureInfo.InvariantCulture.DateTimeFormat;
+            return own.Calendar is System.Globalization.GregorianCalendar && !format.Contains('g')
+                && (!format.Contains("ddd") || own.DayNames.SequenceEqual(plain.DayNames) && own.AbbreviatedDayNames.SequenceEqual(plain.AbbreviatedDayNames))
+                && (!format.Contains("MMM") || own.MonthNames.SequenceEqual(plain.MonthNames) && own.AbbreviatedMonthNames.SequenceEqual(plain.AbbreviatedMonthNames)
+                    && own.MonthGenitiveNames.SequenceEqual(plain.MonthGenitiveNames) && own.AbbreviatedMonthGenitiveNames.SequenceEqual(plain.AbbreviatedMonthGenitiveNames))
+                && (!format.Contains('t') || own.AMDesignator == plain.AMDesignator && own.PMDesignator == plain.PMDesignator)
+                && (!format.Contains('/') || own.DateSeparator == plain.DateSeparator) && (!format.Contains(':') || own.TimeSeparator == plain.TimeSeparator);
+        }
 
         static DatePart? PartOf(ScalarFunction f) => f switch
         {

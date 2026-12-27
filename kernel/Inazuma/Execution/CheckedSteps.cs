@@ -86,9 +86,10 @@ internal abstract unsafe class CheckedStep(int target, ActiveRows? active, Scala
         active.Check(worker, failed, row => shown is null ? new OverflowException() : Error(Message(worker, row, shown)));
 
     /// <summary>A value of a register as text.</summary>
-    protected static string Text(Worker worker, int register, int scale, int row)
+    internal static string Text(Worker worker, int register, int scale, int row)
     {
         ref readonly ColumnBlock block = ref worker.Registers[register];
+        if (block.Storage == StorageType.Views) return Utf8Text.Shown(BlockKernels.Flatten(block, StorageType.Views, worker.Scratch).Bytes(row));
         int at = block.IndexOf(row);
         ref readonly ColumnBlock values = ref block.Encoding == BlockEncoding.Dictionary ? ref *block.Entries : ref block;
         return values.Storage switch
@@ -137,6 +138,44 @@ internal sealed unsafe class TextCastStep(int target, int source, IArrowType typ
             Date32Type or TimestampType => $"{text} is no {name}: ISO 8601 text converts, as 2024-02-29 or 2024-02-29 13:45:56.789 ({OrNull})",
             _ => $"{text} is no number ({OrNull})",
         };
+    }
+}
+
+/// <summary>
+/// The values of a register, given on: one that is null on a row of <paramref name="active"/> where none of <paramref name="shown"/> is fails the query with
+/// <paramref name="message"/>, each "{}" in it the next one of those.
+/// </summary>
+internal sealed class PresentStep(int target, int value, int[] shown, string message, ActiveRows active) : Step
+{
+    public override IEnumerable<int> Reads => [value, .. shown, .. active.Tests.Select(static t => t.Test)];
+
+    public override int Writes => target;
+
+    public override bool Computes => false;
+
+    public override bool MayFail => true;
+
+    public override void Run(Worker worker)
+    {
+        worker.Registers[target] = worker.Registers[value];
+        Span<ulong> failed = worker.Scratch.RentMask(worker.Length);
+        if (IsValid(value, failed)) return;
+        Masks.Not(failed, worker.Length);
+        Span<ulong> isThere = worker.Scratch.RentMask(worker.Length);
+        foreach (int one in shown)
+        {
+            if (!IsValid(one, isThere)) Masks.And(failed, isThere);
+        }
+        if (!Masks.IsZero(failed)) active.Check(worker, failed, row => new InvalidOperationException(Message(worker, row)));
+
+        // Whether every row has a value, else which do.
+        bool IsValid(int register, Span<ulong> valid) => worker.Registers[register].LoadValid(valid);
+    }
+
+    private string Message(Worker worker, int row)
+    {
+        string[] pieces = message.Split("{}");
+        return pieces[0] + string.Concat(shown.Select((register, i) => CheckedStep.Text(worker, register, 0, row) + pieces[i + 1]));
     }
 }
 

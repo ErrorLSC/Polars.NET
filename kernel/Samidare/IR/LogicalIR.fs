@@ -511,6 +511,10 @@ type ScalarFunction =
     /// trimming it; null where it is none of them: what a non-strict Cast of text to a temporal type means
     /// (SEMANTICS.md, Casts). A backend with no such reader parses the forms one by one (TextShapes.isoTextAs).
     | StrIsoTemporal
+    /// `[time]` over date-times without a zone: its text by a format of strftime (chrono's specifiers), with English names.
+    | StrFTime of format: string
+    /// `[text]`: the date-time it says by a format of strptime (the specifiers of Sazanami's TimeReader), in microseconds; null where it says none and for null.
+    | StrPTime of format: string
     /// `[year; month; day]` (integers): the date, null where a part is null or .NET's constructor would throw.
     | DtFromParts
     | DtIsLeapYear
@@ -743,6 +747,10 @@ type ScalarFunction =
     /// first "{}" replaced by the value. Null on every row whose guard is not true (false or null), which never fails;
     /// see SEMANTICS.md, Guards. It has an effect, as AssertCount.
     | RequireListed of values: LiteralValue list * message: string
+    /// `[value; shown; ...; guard]`: the value. A row whose guard is true, whose value is null and where none of `shown` is fails the query with
+    /// `QueryErrorKind.InvalidOperation` and the message, each "{}" in it the next one of `shown` (texts and integers): there is no value for them. A row whose
+    /// guard is not true gives null and never fails; see SEMANTICS.md, Guards. It has an effect, as AssertCount.
+    | RequirePresent of message: string
     /// `[count; value; guard]`: the value when the count lies in the check's range; otherwise the query fails with
     /// the check's error. A row whose guard is not true (false or null) is not checked: the language around never reads
     /// the value there; see SEMANTICS.md, Guards. It has an effect, so it must be evaluated wherever its value is used, never folded
@@ -897,6 +905,8 @@ type ScalarFunction =
         | ScalarFunction.StrToTime -> "str_to_time"
         | ScalarFunction.StrIsoTemporal -> "str_iso_temporal"
         | ScalarFunction.DtFromParts -> "dt_from_parts"
+        | ScalarFunction.StrFTime _ -> "strftime"
+        | ScalarFunction.StrPTime _ -> "strptime"
         | ScalarFunction.DtIsLeapYear -> "dt_is_leap_year"
         | ScalarFunction.DtToString -> "dt_to_string"
         | ScalarFunction.DtToText _ -> "dt_to_text"
@@ -1000,6 +1010,7 @@ type ScalarFunction =
         | ScalarFunction.DecimalQuotient -> "decimal_quotient"
         | ScalarFunction.FloatingToDecimal -> "floating_to_decimal"
         | ScalarFunction.RequireListed _ -> "require_listed"
+        | ScalarFunction.RequirePresent _ -> "require_present"
         | ScalarFunction.FloatOrderKey -> "float_order_key"
         | ScalarFunction.GuidOrderKey -> "guid_order_key"
         | ScalarFunction.GuidText _ -> "guid_text"

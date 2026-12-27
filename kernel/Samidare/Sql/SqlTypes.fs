@@ -15,6 +15,8 @@ type internal SqlTypeClass =
     | String
     | Date
     | Timestamp
+    /// A length of time (what lies between two timestamps, `INTERVAL '2 hours'`): no calendar's months.
+    | Interval
     /// A map of these key and value types.
     | Map of key: LogicalType * value: LogicalType
     /// A list of items of this type, of any number of them or of a fixed one (SqlTypes.fixedSize).
@@ -55,6 +57,7 @@ module internal SqlTypes =
             | :? Date32Type
             | :? Date64Type -> SqlTypeClass.Date
             | :? TimestampType -> SqlTypeClass.Timestamp
+            | :? DurationType -> SqlTypeClass.Interval
             | :? MapType as m -> SqlTypeClass.Map(LogicalType.Arrow m.KeyField.DataType, LogicalType.Arrow m.ValueField.DataType)
             | :? ListType as l -> SqlTypeClass.List(LogicalType.Arrow l.ValueDataType)
             | :? LargeListType as l -> SqlTypeClass.List(LogicalType.Arrow l.ValueDataType)
@@ -116,6 +119,7 @@ module internal SqlTypes =
         | SqlTypeClass.String -> "VARCHAR"
         | SqlTypeClass.Date -> "DATE"
         | SqlTypeClass.Timestamp -> "TIMESTAMP"
+        | SqlTypeClass.Interval -> "INTERVAL"
         | SqlTypeClass.Map(key, value) -> $"MAP({display key}, {display value})"
         | SqlTypeClass.List item ->
             match fixedSize t with
@@ -249,7 +253,8 @@ module internal SqlTypes =
         | SqlTypeClass.Boolean, SqlTypeClass.Boolean -> Some a
         | SqlTypeClass.String, SqlTypeClass.String -> Some LogicalTypes.String
         | SqlTypeClass.Date, SqlTypeClass.Date -> Some a
-        | SqlTypeClass.Timestamp, SqlTypeClass.Timestamp -> Some a
+        | SqlTypeClass.Timestamp, SqlTypeClass.Timestamp
+        | SqlTypeClass.Interval, SqlTypeClass.Interval -> Some a
         | SqlTypeClass.Date, SqlTypeClass.Timestamp
         | SqlTypeClass.Timestamp, SqlTypeClass.Date -> Some LogicalTypes.Datetime
         | SqlTypeClass.String, (SqlTypeClass.Date | SqlTypeClass.Timestamp) -> Some b

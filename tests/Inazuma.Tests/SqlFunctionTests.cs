@@ -59,6 +59,7 @@ public sealed class SqlFunctionTests : IClassFixture<SqlFunctionTests.SqlData>
     [MemberData(nameof(SqlCases.Syntax), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.Kernels), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.Bits), MemberType = typeof(SqlCases))]
+    [MemberData(nameof(SqlCases.TimesAndIntervals), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.TextsByRow), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.Maps), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.MapKeys), MemberType = typeof(SqlCases))]
@@ -94,12 +95,24 @@ public sealed class SqlFunctionTests : IClassFixture<SqlFunctionTests.SqlData>
         Assert.Contains(message, error.Message);
     }
 
+    /// <summary>What is no date or time fails on the rows that reach it, and says which it was; a day of a year without it too, which DuckDB takes for the next year's first.</summary>
+    [Theory]
+    [InlineData("strptime('2024-02-30', '%Y-%m-%d')", "The text '2024-02-30' is no date or time of the format '%Y-%m-%d' (try_strptime gives NULL instead)")]
+    [InlineData("strptime('2023 366', '%Y %j')", "The text '2023 366' is no date or time of the format '%Y %j'")]
+    [InlineData("strptime('x', ['%Y', '%m'])", "The text 'x' is no date or time of the format '%Y' or '%m'")]
+    [InlineData("make_date(2023, i, 30)", "make_date(2023, -3, 30): there is no such date")]
+    [InlineData("make_date(i + 3, 1, 1)", "make_date(0, 1, 1): there is no such date")]
+    [InlineData("make_date(5000000000 + i, 1, 1)", "make_date(4999999997, 1, 1): there is no such date")]
+    [InlineData("make_timestamp(2024, 2, 29, 24, 0, 3.5)", "make_timestamp(2024, 2, 29, 24, 0, 3.5): there is no such time")]
+    public void ADateThatIsNone_Fails(string value, string message) =>
+        Assert.StartsWith(message, Assert.Throws<InvalidOperationException>(() => Rows($"SELECT {value} FROM num WHERE i = -3")).Message);
+
     /// <summary>What no text comes of fails on the rows that reach it: a number that is no character's, a length below 0 (which DuckDB counts backwards), more than a text holds.</summary>
     [Fact]
     public void ATextThatCannotBe_Fails()
     {
         foreach (string code in (string[])["-1", "i + 1114105", "i * 0 + 55296", "57343"])
-            Assert.Contains("chr() takes the number of a character of Unicode", Assert.Throws<InvalidOperationException>(() => Rows($"SELECT chr({code}) FROM num")).Message);
+            Assert.Contains("chr() takes the number of a character of Unicode, not ", Assert.Throws<InvalidOperationException>(() => Rows($"SELECT chr({code}) FROM num")).Message);
         Assert.Contains("The length of substr() cannot be negative", Assert.Throws<InvalidOperationException>(() => Rows("SELECT substr(s, 1, length(s) - 5) FROM txt")).Message);
         Assert.Equal(9, Rows("SELECT CASE WHEN length(s) >= 5 THEN substr(s, 1, length(s) - 5) END, chr(coalesce(length(s), 65)) FROM txt").Count);
         Assert.Contains("more than a text holds", Assert.Throws<NotSupportedException>(() => Rows("SELECT repeat(s, 1000000000000) FROM txt")).Message);

@@ -757,11 +757,14 @@ module internal SqlParser =
                 let value = this.Advance().Text
                 this.Node(SqlExprKind.Literal(SqlLiteral.Typed(typeName, value)), start)
             | SqlTokenKind.Word when this.IsWord "INTERVAL" && (this.PeekAt(1).Kind = SqlTokenKind.String || this.PeekAt(1).Kind = SqlTokenKind.Integer) ->
-                // `INTERVAL '5' DAY`, or as DuckDB writes it, `INTERVAL 5 DAY`.
+                // `INTERVAL '5' DAY`, or as DuckDB writes it, `INTERVAL 5 DAY`; or with the units in the text, `INTERVAL '1 day 2 hours'`.
                 this.Advance() |> ignore
                 let value = this.Advance().Text
-                if this.Peek.Kind <> SqlTokenKind.Word then this.Expected("a unit (DAY, MONTH, ...)", "after the INTERVAL value")
-                let unit = this.Advance().Text.ToUpperInvariant()
+                let unit =
+                    if value |> Seq.exists Char.IsLetter then ""
+                    else
+                        if this.Peek.Kind <> SqlTokenKind.Word then this.Expected("a unit (DAY, MONTH, ...)", "after the INTERVAL value")
+                        this.Advance().Text.ToUpperInvariant()
                 this.Node(SqlExprKind.Literal(SqlLiteral.Interval(value, unit)), start)
             | SqlTokenKind.Word when this.IsWord "CASE" -> this.Case()
             // DuckDB's map literal: MAP {k: v, ...}.

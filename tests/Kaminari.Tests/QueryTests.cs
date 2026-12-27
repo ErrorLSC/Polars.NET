@@ -1,4 +1,3 @@
-using System.Globalization;
 using System.Collections;
 using System.Linq.Expressions;
 using Kaminari.Inazuma;
@@ -319,10 +318,10 @@ public sealed class QueryTests
         Assert.Contains("str_to_integer(col(\"Region\")", engine);
         Assert.Contains("AsEnumerable()", engine);
 
-        string two = Refused(() => orders.Where(static x => x.At.ToString("yyyy-MM", CultureInfo.InvariantCulture) != "").Select(static x => int.Parse(x.Region)).ToList()).Message;
+        string two = Refused(() => orders.Where(static x => int.Parse(x.Item!) > 0).Select(static x => int.Parse(x.Region)).ToList()).Message;
         Assert.Contains("these 2 parts", two);
-        Assert.Contains("dt_to_text", two);
-        Assert.Contains("str_to_integer", two);
+        Assert.Contains("col(\"Item\")", two);
+        Assert.Contains("col(\"Region\")", two);
 
         string terminal = Refused(() => orders.Count(static x => x.Paid)).Message;
         Assert.Contains("Count asks for one value", terminal);

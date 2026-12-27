@@ -44,6 +44,36 @@ internal static unsafe partial class TextBlocks
         _ => throw new ArgumentException($"{type.Name} values are not written as text."),
     };
 
+    /// <summary>Times in <paramref name="unit"/> since 1970-01-01, written by <paramref name="format"/> (compiled for times without a zone).</summary>
+    public static ColumnBlock TimesShown(in ColumnBlock times, TimeUnit unit, TemporalFormat format, BlockScratch scratch, TextRoom? room = null) =>
+        EachShown<long, Formatted>(times, new(format, ArrowTypes.UnitsPerSecond(unit)), scratch, room);
+
+    private readonly struct Formatted(TemporalFormat format, long perSecond) : IShow<long>
+    {
+        public int Most => format.MaxBytes;
+
+        public int Write(long value, Span<byte> to)
+        {
+            long seconds = IsoTemporal.FloorSeconds(value, perSecond, out long rest), days = IsoTemporal.FloorDays(seconds, out int second);
+            return format.Format(new() { Days = days, SecondOfDay = second, Nanosecond = (int)(rest * (1_000_000_000 / perSecond)), UnixSeconds = seconds }, to);
+        }
+    }
+
+    /// <summary>The time each string says by <paramref name="reader"/>, in microseconds since 1970-01-01: null where it says none.</summary>
+    public static ColumnBlock TimesOf(in ColumnBlock texts, TimeReader reader, BlockScratch scratch)
+    {
+        ColumnBlock flat = BlockKernels.Flatten(texts, StorageType.Views, scratch);
+        long* times = scratch.RentPointer<long>(flat.Length); // every row is written
+        ulong* valid = scratch.RentPointer<ulong>(Masks.Words(flat.Length));
+        new Span<ulong>(valid, Masks.Words(flat.Length)).Clear(); // set by OR
+        for (int row = 0; row < flat.Length; row++)
+        {
+            times[row] = 0;
+            if (IsValid(flat, row) && reader.TryRead(flat.Bytes(row), out times[row])) valid[row >> 6] |= 1UL << (row & 63);
+        }
+        return ColumnBlock.Flat(StorageType.Int64, times, valid, flat.Length);
+    }
+
     /// <summary>The text of a value.</summary>
     private interface IShow<T> where T : unmanaged
     {
