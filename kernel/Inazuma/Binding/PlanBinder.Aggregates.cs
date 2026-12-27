@@ -229,8 +229,9 @@ internal sealed partial class PlanBinder
             if (kind.IsLen) return Of(ScalarFunction.ListLen, Values());
             if (kind.IsCount) return Of(ScalarFunction.ListLen, e.isDistinct ? Values() : Values(Valued())); // (a null is one of the distinct values)
             if (kind.IsMean && isNumber) return Of(ScalarFunction.ListMean, Values());
-            if (kind.IsSum && (isNumber || type is Decimal128Type)) return Sum();
-            if (kind.IsSumOrNull && (isNumber || type is Decimal128Type))
+            bool sums = isNumber || type is BooleanType or Decimal128Type or DurationType;
+            if (kind.IsSum && sums) return Sum();
+            if (kind.IsSumOrNull && sums)
             {
                 // Null where no row left has a value.
                 ScalarExpr some = ScalarExpr.NewBinary(BinaryOp.Gt, Of(ScalarFunction.ListLen, Values(Valued())), ScalarExpr.NewLiteral(LiteralValue.NewUInt32(0)));
@@ -260,6 +261,8 @@ internal sealed partial class PlanBinder
             // Integers widened for their sum (the frontends' checked sums) are widened as they are added, not kept so.
             ScalarExpr Sum()
             {
+                // (Of booleans: how many are true.)
+                if (type is BooleanType) return Of(ScalarFunction.ListSum, Listed(rows with { Value = ScalarExpr.NewCast(rows.Value, LogicalTypes.UInt32, false), Steps = [.. rows.Steps, .. Distinct()] }, e, rows.Steps.Length));
                 if (rows.Value is not ScalarExpr.Cast { expr: var narrow, targetType: var wide } || (input.Expressions.TypeOf(narrow, input.Scope, node), type) is not ((Int32Type, Int64Type) or (Int64Type, Decimal128Type { Scale: 0, Precision: DecimalMath.MaxDigits })))
                     return Of(ScalarFunction.ListSum, Values());
                 ScalarExpr items = Listed(rows with { Value = narrow, Steps = [.. rows.Steps, .. Distinct()] }, e, rows.Steps.Length);

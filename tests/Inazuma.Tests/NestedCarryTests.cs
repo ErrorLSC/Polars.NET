@@ -930,6 +930,7 @@ public sealed partial class NestedCarryTests
     private static long Number(IArrowArray column, int i) => column switch
     {
         Int64Array x => x.GetValue(i)!.Value,
+        DurationArray x => x.GetValue(i)!.Value,
         UInt32Array x => x.GetValue(i)!.Value,
         UInt64Array x => checked((long)x.GetValue(i)!.Value),
         Int32Array x => x.GetValue(i)!.Value,
@@ -1298,7 +1299,7 @@ public sealed partial class NestedCarryTests
             }
             var left = rows;
             ScalarExpr under = Under(value);
-            var (shownFold, fold, folded) = Fold(program % 25, value, Under);
+            var (shownFold, fold, folded) = Fold(program % 28, value, Under);
             folds.Add(($"{shownFold} of {name}", fold, g => folded([.. left(g).Select(read)])));
             ScalarExpr list = program % 2 == 0 ? Fn(ScalarFunction.Implode, under, Flag(true)) : ScalarExpr.NewAggregation(AggKind.List, FSharpOption<ScalarExpr>.Some(under), false);
             // (Some of its items, by a condition worked out for each: beside the aggregate, not of the group's rows.)
@@ -1352,6 +1353,8 @@ public sealed partial class NestedCarryTests
         {
             ScalarExpr rows = under(value), wide = ScalarExpr.NewCast(value, LogicalTypes.Int64, true), real = ScalarExpr.NewCast(value, LogicalTypes.Float64, false);
             ScalarExpr gaps = ScalarExpr.NewConditional(Bin(BinaryOp.Eq, Bin(BinaryOp.Modulo, wide, Lit(LiteralValue.NewInt64(5))), Lit(LiteralValue.NewInt64(0))), Lit(LiteralValue.NewFloat64(double.NaN)), real);
+            ScalarExpr odd = Bin(BinaryOp.NotEq, Bin(BinaryOp.Modulo, wide, Lit(LiteralValue.NewInt64(2))), Lit(LiteralValue.NewInt64(0)));
+            ScalarExpr duration = ScalarExpr.NewCast(wide, LogicalType.NewArrow(DurationType.Microsecond), false);
             return which switch
             {
                 0 => ("sum", Of(AggKind.Sum, rows), static v => v.Sum()),
@@ -1378,6 +1381,9 @@ public sealed partial class NestedCarryTests
                 21 => ("distinct median", Of(AggKind.Median, rows, distinct: true), static v => Between(InOrder([.. v.Distinct()]), 0.5)),
                 22 => ("three quarters of the way, with NaN", Of(AggKind.NewQuantile(0.75, QuantileMethod.Linear), under(gaps)), static v => Between([.. Gaps(v).Select(static x => x!.Value).OrderBy(double.IsNaN).ThenBy(static x => x)], 0.75)),
                 23 => ("the one at 0.3", Of(AggKind.NewQuantile(0.3, QuantileMethod.Equiprobable), rows), static v => InOrder(v) is { Length: > 0 } o ? o[Math.Max(0, (3 * o.Length + 9) / 10 - 1)] : null),
+                25 => ("sum of booleans", Of(AggKind.Sum, under(odd)), static v => v.Count(static x => x % 2 != 0 && x is not null)),
+                26 => ("distinct sum of booleans or null", Of(AggKind.SumOrNull, under(odd), distinct: true), static v => v.Any(static x => x is not null) ? v.Any(static x => x is not null && x % 2 != 0) ? 1 : 0 : null),
+                27 => ("sum of durations", Of(AggKind.Sum, under(duration)), static v => v.Sum()),
                 _ => ("the one at 0.9 with NaN", Of(AggKind.NewQuantile(0.9, QuantileMethod.Equiprobable), under(gaps)), static v => Gaps(v).Select(static x => x!.Value).OrderBy(double.IsNaN).ThenBy(static x => x).ToArray() is { Length: > 0 } o ? o[(9 * o.Length + 9) / 10 - 1] : null),
             };
 

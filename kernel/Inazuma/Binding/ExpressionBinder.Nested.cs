@@ -78,8 +78,8 @@ internal sealed partial class ExpressionBinder
                 StorageType items = StorageTypes.InBlocks(item);
                 if (f.func.IsListSum)
                 {
-                    // Numbers alone have a sum (not dates or times, however they are stored).
-                    if (item is not (IntegerType or FloatType or DoubleType or Decimal128Type) || ListBlocks.SumOf(items) is not { } sums) return null;
+                    // Numbers and durations have a sum (not dates or times, however they are stored).
+                    if (item is not (IntegerType or FloatType or DoubleType or Decimal128Type or DurationType) || ListBlocks.SumOf(items) is not { } sums) return null;
                     if (item is Decimal128Type decimals)
                     {
                         // It may fail: on the rows of the branch being bound alone.

@@ -41,7 +41,7 @@ internal sealed partial class ExpressionBinder
             }
             // A date is stored as its days, a time as its count: the same values under another type.
             case ScalarExpr.Cast { targetType: LogicalType.Arrow { arrowType: var to } } c when TypeOf(c.expr) is { } from
-                && (from, to) is (Date32Type, Int32Type) or (Int32Type, Date32Type) or (TimestampType, Int64Type) or (Int64Type, TimestampType):
+                && (from, to) is (Date32Type, Int32Type) or (Int32Type, Date32Type) or (TimestampType or DurationType, Int64Type) or (Int64Type, TimestampType or DurationType):
                 return Mapped(e, c.expr, to, node, static (target, input) => new SameStorageStep(target, input));
             case ScalarExpr.Function { func.IsDtOffsetMonths: true, args: [var date, var months] } when TypeOf(date) is Date32Type && TypeOf(months) is Int32Type && TypeOf(e) is Date32Type:
             {
