@@ -224,7 +224,7 @@ public sealed partial class PlanTests
                     (LogicalPlan without, leaned) = KnownOrder.dropRedundantSortsLeaning(true, FuncConvert.FromFunc<LogicalPlanSource, FSharpList<ColumnOrder>>(slot => KnownOrder.saidBy(sources, slot)), plan);
                     try
                     {
-                        CompiledQuery query = CompiledQuery.Create(without, sources, options with { KeyTestRows = round % 4 == 0 ? EngineOptions.Default.KeyTestRows : 0 }, [.. leaned]);
+                        CompiledQuery query = CompiledQuery.Create(without, sources, options with { KeyTestRows = round % 4 == 0 ? EngineOptions.Default.KeyTestRows : 0, KeyRows = round % 4 == 0 ? EngineOptions.Default.KeyRows : 0 }, [.. leaned]);
                         // What the engine leans on of itself is read as what the optimizer left a Sort out for is.
                         leans = query.LeansOn.Count > 0;
                         (merged, grouped) = (merged + query.Merged, grouped + query.Grouped);

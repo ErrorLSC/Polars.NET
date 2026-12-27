@@ -82,7 +82,9 @@ internal static class SourceAsk
             // Beside a filter of the plan the key column would be decoded for every row, not for those the filter leaves: only worth it for
             // whole parts of the file left out.
             if (pipeline.Filter is { } own && !ScalarExprOps.collectColumns(own).Contains(column.Name) && 4 * (greatest - least) > values) return false;
-            if (2 * (Int128)table.Distinct < values && table.FewKeys(MostKeys) is { } few && few.Select(k => Literal(k, column.Type)?.value).ToArray() is var list && !list.Contains(null))
+            // (Each key told is worth many rows read: of a source of few rows, all of them are read sooner.)
+            bool pays = pipeline.Source is not ISourceStatistics { EstimatedRows: { } rows } || !OptionModule.IsSome(rows) || rows.Value >= (long)options.KeyRows * table.Distinct;
+            if (pays && 2 * (Int128)table.Distinct < values && table.FewKeys(MostKeys) is { } few && few.Select(k => Literal(k, column.Type)?.value).ToArray() is var list && !list.Contains(null))
             {
                 return Ask(ScalarExpr.NewInList(key, InListSource.NewLiterals(ListModule.OfArray(list!)), false, false));
             }

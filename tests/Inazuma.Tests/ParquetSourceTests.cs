@@ -125,7 +125,7 @@ public sealed class ParquetSourceTests : IDisposable
         {
             MemoryBatchSource memory = new("rows", batches[0].Schema, batches), small = new("few", fewBatches[0].Schema, fewBatches), large = new("many", manyBatches[0].Schema, manyBatches), listed = new("quarter", quarterBatches[0].Schema, quarterBatches);
             ParquetBatchSource files = Write($"joined-{pageIndex}", batches, 3, new ParquetWriteOptions { RowGroupRows = 4000, DataPageRows = 700, PageIndex = pageIndex });
-            EngineOptions told = new(BlockRows: 256, MorselRows: 1024, Build: JoinSide.Right, KeyTestRows: 0), untold = told with { KeyTestRows = long.MaxValue };
+            EngineOptions told = new(BlockRows: 256, MorselRows: 1024, Build: JoinSide.Right, KeyTestRows: 0) { KeyRows = 0 }, untold = told with { KeyTestRows = long.MaxValue };
             LogicalPlan Join(JoinKind kind, bool nullsEqual, int right, params string[] keys) => JoinOf(Scan(), kind, nullsEqual, right, keys);
             LogicalPlan JoinOf(LogicalPlan left, JoinKind kind, bool nullsEqual, int right, params string[] keys) => LogicalPlan.NewJoin(left, Scan(right), ListModule.OfSeq(keys.Select(Col)), ListModule.OfSeq(keys.Select(Col)), kind,
                 Microsoft.FSharp.Core.FSharpOption<string>.Some("_r"), JoinKeyCoalescing.KeepBoth, nullsEqual, false);

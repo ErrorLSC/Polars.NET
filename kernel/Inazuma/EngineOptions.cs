@@ -133,6 +133,12 @@ internal sealed record EngineOptions(int BlockRows = 2048, double CompactBelow =
     /// <summary>The bytes the items of a column of lists take at most in a batch of the result or of a stage's rows, which ends before it would hold more; less than a buffer holds: for tests.</summary>
     public long ItemBytes { get; init; } = Kaminari.Sazanami.Blocks.BlockAppender.MostItemBytes;
 
+    /// <summary>
+    /// The rows a source has at least for each key of a join it is given one by one. A key goes through a list, a filter and the file's statistics as an object of its own, about
+    /// two microseconds in all: the time a file's reader takes for some 300 rows of two columns of numbers (TPC-DS Q45: 3600 keys of the customers, 144 000 rows in all, 10 ms against 2).
+    /// </summary>
+    public int KeyRows { get; init; } = 256;
+
     /// <summary>The items in the lists of a piece from which on it is handed on as it is, however few its rows are (<see cref="PassRows"/>): so many are no less to copy.</summary>
     public int PassItems => Math.Max(1, MorselItems / 4);
 

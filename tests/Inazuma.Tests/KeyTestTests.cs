@@ -251,7 +251,7 @@ public sealed class KeyTestTests
     private static string[] Sorted(List<object?[]> rows) => [.. rows.Select(static r => string.Join("|", r.Select(static v => v ?? "null"))).Order(StringComparer.Ordinal)];
 
     // The big side is read as a probe: the other one is built.
-    private static EngineOptions Options(int threads = 2, long keyTestRows = 0) => new(Threads: threads, BlockRows: 256, MorselRows: 1024, Build: JoinSide.Right, KeyTestRows: keyTestRows);
+    private static EngineOptions Options(int threads = 2, long keyTestRows = 0) => new(Threads: threads, BlockRows: 256, MorselRows: 1024, Build: JoinSide.Right, KeyTestRows: keyTestRows) { KeyRows = 0 };
 
     /// <summary>
     /// For each kind of join and of key: the rows are those of the same plan without tests, and the source is handed a test exactly
@@ -368,6 +368,13 @@ public sealed class KeyTestTests
             Assert.Equal(100, Run(plan, [listed, small], Options()).Count);
             Assert.Empty(listed.Handed);
             Assert.Contains("IN", listed.Asked.Single());
+            // With fewer rows for each key than telling it takes, the join's own table is asked instead.
+            Filtering scant = new(big), just = new(big);
+            Assert.Equal(100, Run(plan, [scant, small], Options() with { KeyRows = 201 }).Count);
+            Assert.DoesNotContain(scant.Asked, static a => a.Contains("IN"));
+            Assert.Single(scant.Handed);
+            Assert.Equal(100, Run(plan, [just, small], Options() with { KeyRows = 200 }).Count);
+            Assert.Contains("IN", just.Asked.Single());
 
             // A second join on the way, whose keys are no numbers, is told of beside the list: its test is asked of the rows the list leaves.
             Filtering second = new(big);
