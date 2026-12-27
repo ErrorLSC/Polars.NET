@@ -40,6 +40,16 @@ internal sealed partial class ExpressionBinder
                 IArrowType type = f.func.IsMapGet ? ValueTypes.ValueType(map.ValueField.DataType) : BooleanType.Default;
                 return Made(e, type, [maps, key], target => new MapKeyStep(target, maps, key, f.func.IsMapContainsKey), OwnDigits(type));
             }
+            // An aggregate of a list's items (PlanBinder writes it so, of what steps leave of a group's rows): the one value there is of all of them.
+            case ScalarExpr.Function { func.IsListGet: true, args: [ScalarExpr.Function { func.IsListEval: true, args: [var whole, ScalarExpr.Aggregation { isDistinct: false, kind: var kind, expr.Value: ScalarExpr.Column { name: "" } }] },
+                ScalarExpr.Literal { value: LiteralValue.Int64 { Item: 0 } }] }:
+            {
+                int lists = Bind(whole, node);
+                if (lists == None) return None;
+                if (ItemOf(TypeOf(lists)) is not { } item || !ByItems(kind, item)) return null;
+                IArrowType type = kind is AggKind.Quantile { interpolation.IsLinear: false } ? item : DoubleType.Default;
+                return Made(e, type, [lists], target => new ListAggregateStep(target, lists, kind, item), OwnDigits(type));
+            }
             case ScalarExpr.Function { func.IsListGet: true, args: [var whole, var at] }:
             {
                 int lists = Bind(whole, node), index = Bind(at, node);
@@ -287,7 +297,7 @@ internal sealed partial class ExpressionBinder
     }
 
     /// <summary>Whether the second argument of a function is worked out for each item of the lists that are the first (it reads the item as the column "").</summary>
-    private static bool IsOfItems(ScalarFunction function) => function.IsListEval || function.IsListFilter || function.IsListAny || function.IsListAll;
+    internal static bool IsOfItems(ScalarFunction function) => function.IsListEval || function.IsListFilter || function.IsListAny || function.IsListAll;
 
     /// <summary>
     /// What is worked out for each item of <paramref name="lists"/> by <paramref name="body"/>: a program with registers of its own, whose one column is the

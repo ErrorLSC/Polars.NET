@@ -101,15 +101,12 @@ internal sealed unsafe partial class AggregateTable
         private bool _sealed; // the values lie group after group
         private bool _picked;
 
-        /// <summary>A median or a quantile: the value a <see cref="Fraction"/> of the way through those of a group, between two of them (a Double) or the first whose share reaches it.</summary>
-        private sealed class Quantile(double fraction, bool between) : IDisposable
+        /// <summary>A median or a quantile of each group.</summary>
+        private sealed class Quantile(QuantileRule rule) : IDisposable
         {
-            // The fraction as it is written, by the fewest digits that give the double: what the double itself holds of 0.07, times 100, is more than 7.
-            private readonly decimal _share = decimal.Parse(fraction.ToString("R", System.Globalization.CultureInfo.InvariantCulture), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture);
+            public QuantileRule Rule => rule;
 
-            public double Fraction => fraction;
-
-            public bool Between => between;
+            public bool Between => rule.Between;
 
             public NativeArray<double> Doubles { get; } = new();
 
@@ -118,15 +115,15 @@ internal sealed unsafe partial class AggregateTable
             /// <summary>Room for the picks of so many groups: 0 where a group has no value, which is not read.</summary>
             public void Reserve(int count)
             {
-                if (between) Extend(Doubles, 0, Math.Max(1, count), 0);
+                if (Between) Extend(Doubles, 0, Math.Max(1, count), 0);
                 else Extend(Values, 0, Math.Max(1, count), T.Zero);
             }
 
             /// <summary>The pick of a group from its values in order, NaN first: <paramref name="nans"/> of them, which count as the largest.</summary>
             public void Set(int group, ReadOnlySpan<T> values, int nans)
             {
-                if (between) Doubles.At(group) = AggregateKernels.Between(values, nans, fraction);
-                else Values.At(group) = AggregateKernels.Placed(values, nans, AggregateKernels.PlaceOf(_share, values.Length));
+                if (Between) Doubles.At(group) = rule.Double(values, nans);
+                else Values.At(group) = rule.One(values, nans);
             }
 
             public void Dispose()
@@ -142,10 +139,10 @@ internal sealed unsafe partial class AggregateTable
 
         public override int Of(AggKind kind)
         {
-            var (fraction, between) = kind is AggKind.Quantile quantile ? (quantile.prob, quantile.interpolation.IsLinear) : (0.5, true);
-            int known = _picks.FindIndex(p => p.Fraction == fraction && p.Between == between);
+            QuantileRule rule = Aggregate.QuantileOf(kind);
+            int known = _picks.FindIndex(p => p.Rule.Fraction == rule.Fraction && p.Between == rule.Between);
             if (known >= 0) return known;
-            _picks.Add(new(fraction, between));
+            _picks.Add(new(rule));
             return _picks.Count - 1;
         }
 

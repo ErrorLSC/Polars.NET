@@ -170,7 +170,7 @@ internal sealed partial class PlanBinder
                     if (input.Expressions.Aggregate(read, input.Scope, node, e, condition) is { } counted) return Known(counted);
                     return Failed(e);
                 }
-                // A sum or a mean of each value once: of the list of them, whatever rows they are of.
+                // An aggregate of each value once: of the list of them, whatever rows they are of.
                 case ScalarExpr.Aggregation { isDistinct: true, expr.Value: var written } once when !once.kind.IsCount && !once.kind.IsList && !IsExtreme(once.kind) && !IsPick(once.kind):
                 {
                     ListRows? rows = Stepped(written) ?? (Where(written) is var (value, condition) ? new(value, condition, [], written) : IsOfARow(written) ? new(written, null, [], written) : null);
@@ -210,6 +210,9 @@ internal sealed partial class PlanBinder
                     return e;
                 case var _ when ReadsRowsItsOwnWay(e):
                     return Refused(e);
+                // (What is worked out for each item of a list reads the item, no column.)
+                case ScalarExpr.Function { args: [var lists, var body] } f when ExpressionBinder.IsOfItems(f.func):
+                    return ScalarExpr.NewFunction(f.func, ListModule.OfArray([Map(lists), body]), f.returnType);
                 default:
                     return ScalarExprOps.mapChildren(FuncConvert.FromFunc<ScalarExpr, ScalarExpr>(Map), e);
             }
@@ -232,6 +235,12 @@ internal sealed partial class PlanBinder
                 // Null where no row left has a value.
                 ScalarExpr some = ScalarExpr.NewBinary(BinaryOp.Gt, Of(ScalarFunction.ListLen, Values(Valued())), ScalarExpr.NewLiteral(LiteralValue.NewUInt32(0)));
                 return ScalarExpr.NewConditional(some, Sum(), s_none);
+            }
+            // (A list is asked for its aggregate as for the one value made of all its items.)
+            if (ExpressionBinder.ByItems(kind, type))
+            {
+                ScalarExpr ofItems = ScalarExpr.NewAggregation(kind, FSharpOption<ScalarExpr>.Some(ScalarExpr.NewColumn("")), false);
+                return Of(ScalarFunction.ListGet, ScalarExpr.NewFunction(ScalarFunction.ListEval, ListModule.OfArray([Values(), ofItems]), LogicalTypes.ListOfUnknown), ScalarExpr.NewLiteral(LiteralValue.NewInt64(0)));
             }
             if (!IsExtreme(kind) || StorageTypes.TryOf(type) is null or StorageType.Null) return null;
             bool greatest = Extrema.IsGreatest(kind);
@@ -335,7 +344,10 @@ internal sealed partial class PlanBinder
     /// <summary>Whether an expression aggregates the rows of its node.</summary>
     private static bool HasAggregate(ScalarExpr e) => e is ScalarExpr.Aggregation or ScalarExpr.Function { func.IsNUnique: true } or ScalarExpr.Function { func: { IsMinBy: true } or { IsMaxBy: true }, args: [_, _] }
         || Imploded(e) is not null
-        || !ReadsRowsItsOwnWay(e) && ScalarExprOps.children(e).Any(HasAggregate);
+        || !ReadsRowsItsOwnWay(e) && OfRow(e).Any(HasAggregate);
+
+    /// <summary>The parts of an expression that are of its row: not what is worked out for each item of a list.</summary>
+    private static IEnumerable<ScalarExpr> OfRow(ScalarExpr e) => e is ScalarExpr.Function { args: [var lists, _] } f && ExpressionBinder.IsOfItems(f.func) ? [lists] : ScalarExprOps.children(e);
 
     internal static bool IsExtreme(AggKind kind) => kind.IsMin || kind.IsMax || kind.IsMinNanLargest || kind.IsMaxNanLargest;
 

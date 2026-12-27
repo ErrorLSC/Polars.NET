@@ -466,7 +466,7 @@ internal sealed partial class PlanBinder
 
     /// <summary>Whether an expression has a value of its own for each row: it reads a column, or a function of the rows' order, outside of every aggregate.</summary>
     private static bool ReadsRow(ScalarExpr e) => e is ScalarExpr.Column or ScalarExpr.Window || e is ScalarExpr.Function { func: { IsNUnique: false } f } && ScalarExprOps.isFrameFunction(f)
-        || e is not (ScalarExpr.Aggregation or ScalarExpr.Function { func.IsNUnique: true }) && ScalarExprOps.children(e).Any(ReadsRow);
+        || e is not (ScalarExpr.Aggregation or ScalarExpr.Function { func.IsNUnique: true }) && OfRow(e).Any(ReadsRow);
 
     /// <summary>The pipeline that reads what <paramref name="sink"/> makes of the rows of <paramref name="draft"/>, with which their stage ends.</summary>
     private Draft Follow(Draft draft, StageSink sink)

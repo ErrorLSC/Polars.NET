@@ -205,6 +205,65 @@ internal static unsafe partial class ListBlocks
     }
 
     /// <summary>
+    /// The variance of each list's numbers that are not null, or its <paramref name="root"/>, as Float64 (<see cref="Deviation"/>): null for a list
+    /// with at most <paramref name="ddof"/> such items.
+    /// </summary>
+    public static ColumnBlock Spread<TItem>(in ColumnBlock lists, int ddof, bool root, ReadOnlySpan<ulong> wanted, BlockScratch scratch) where TItem : unmanaged, INumber<TItem>
+    {
+        int length = lists.Length;
+        if (lists.Storage == StorageType.Null || lists.Items.Storage == StorageType.Null) return ColumnBlock.Nulls(length);
+        double* spreads = scratch.RentPointer<double>(length), there = scratch.RentPointer<double>(lists.Items.Length);
+        Span<ulong> valid = scratch.RentMask(length);
+        valid.Clear();
+        for (int i = 0; i < length; i++)
+        {
+            spreads[i] = 0;
+            int count = Has(wanted, i) ? There<TItem, double>(lists, i, there) : 0;
+            if (count > ddof && Deviation.Of(new(there, count)).Read(ddof, root, out spreads[i])) valid[i >> 6] |= 1UL << (i & 63);
+        }
+        fixed (ulong* bits = valid) return ColumnBlock.Flat(StorageType.Float64, spreads, bits, length); // scratch: native memory, whose address holds
+    }
+
+    /// <summary>The median or the quantile of each list's numbers that are not null (<paramref name="rule"/>): null for a list without such an item.</summary>
+    public static ColumnBlock Quantile<TItem>(in ColumnBlock lists, QuantileRule rule, bool floating, ReadOnlySpan<ulong> wanted, BlockScratch scratch) where TItem : unmanaged, INumber<TItem>
+    {
+        int length = lists.Length;
+        if (lists.Storage == StorageType.Null || lists.Items.Storage == StorageType.Null) return ColumnBlock.Nulls(length);
+        TItem* there = scratch.RentPointer<TItem>(lists.Items.Length), ones = rule.Between ? null : scratch.RentPointer<TItem>(length);
+        double* doubles = rule.Between ? scratch.RentPointer<double>(length) : null;
+        Span<ulong> valid = scratch.RentMask(length);
+        valid.Clear();
+        for (int i = 0; i < length; i++)
+        {
+            Span<TItem> values = new(there, Has(wanted, i) ? There<TItem, TItem>(lists, i, there) : 0);
+            int nans = values.IsEmpty ? 0 : AggregateKernels.Order(values, floating);
+            if (rule.Between) doubles[i] = values.IsEmpty ? 0 : rule.Double<TItem>(values, nans);
+            else ones[i] = values.IsEmpty ? TItem.Zero : rule.One<TItem>(values, nans);
+            if (!values.IsEmpty) valid[i >> 6] |= 1UL << (i & 63);
+        }
+        fixed (ulong* bits = valid) // scratch: native memory, whose address holds
+        {
+            return rule.Between ? ColumnBlock.Flat(StorageType.Float64, doubles, bits, length) : ColumnBlock.Flat(StorageTypes.Of<TItem>(), ones, bits, length);
+        }
+    }
+
+    // The items of a list that are not null, one after another; how many there are (none of a null list).
+    private static int There<TItem, T>(in ColumnBlock lists, int list, T* there) where TItem : unmanaged, INumber<TItem> where T : unmanaged, INumber<T>
+    {
+        if (!IsValid(lists, list)) return 0;
+        int* offsets = (int*)lists.Values;
+        ColumnBlock items = lists.Items;
+        TItem* values = (TItem*)items.Values;
+        int count = 0;
+        for (int k = offsets[list] - offsets[0], end = offsets[list + 1] - offsets[0]; k < end; k++)
+        {
+            there[count] = T.CreateTruncating(values[k]);
+            count += items.Valid == null ? 1 : (int)(items.Valid[k >> 6] >> (k & 63) & 1);
+        }
+        return count;
+    }
+
+    /// <summary>
     /// The least item of each list that is not null, or with <paramref name="greatest"/> the greatest: null for a list
     /// without such an item. Numbers by their value, a NaN passed over unless every item is one; strings and binaries by
     /// their bytes; booleans false before true.

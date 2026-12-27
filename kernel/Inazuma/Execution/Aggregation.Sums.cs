@@ -154,7 +154,7 @@ internal sealed unsafe partial class AggregateTable
 
         public ColumnBlock Read(int state, int start, int length, AggKind kind, BlockScratch scratch)
         {
-            (int ddof, bool root) = kind is AggKind.Std std ? (std.ddof, true) : (((AggKind.Var)kind).ddof, false);
+            (int ddof, bool root) = Aggregate.SpreadOf(kind);
             double* result = scratch.RentPointer<double>(length);
             Span<ulong> valid = scratch.RentMask(length);
             valid.Clear();

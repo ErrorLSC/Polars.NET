@@ -130,6 +130,9 @@ internal sealed partial class ExpressionBinder
     public static bool PicksBy(IArrowType type) => type is BooleanType or IntegerType or HalfFloatType or FloatType or DoubleType or Date32Type or Date64Type or TimestampType or Time32Type or Time64Type
         or DurationType or Decimal128Type or StringType or StringViewType;
 
+    /// <summary>Whether an aggregate of numbers of <paramref name="type"/> is made of a list of them by a step of its own (<see cref="ListAggregateStep"/>).</summary>
+    public static bool ByItems(AggKind kind, IArrowType type) => (kind.IsStd || kind.IsVar || kind.IsMedian || kind.IsQuantile) && Aggregates(kind, type);
+
     private static bool Aggregates(AggKind kind, IArrowType type)
     {
         // Nothing of lists, maps and structs yet: not their count either, which reads their blocks as values.

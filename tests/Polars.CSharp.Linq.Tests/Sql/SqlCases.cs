@@ -62,6 +62,9 @@ public static class SqlCases
         "SELECT median(v) AS a, quantile_cont(v, 0) AS b, quantile_cont(v, 1) AS c, quantile_cont(v, 0.25) AS d, quantile_disc(v, 0.25) AS e, quantile_disc(v, 0.3) AS f, quantile_disc(v, 0.5) AS g, quantile_disc(v, 1) AS h, quantile_disc(v, 0) AS i FROM (VALUES (4), (1), (3), (2), (NULL)) w(v)",
         "SELECT g, bool_and(k > 1) AS a, bool_or(k > 1) AS b, bool_and(o < 3) AS c, bool_or(k IS NULL) AS e, any_value(k) AS f, any_value(s) AS h, count_if(o = 1) AS i, count_if(k IS NULL) AS j FROM t GROUP BY g ORDER BY g",
         "SELECT g, any_value(k) AS a, any_value(d) AS b FROM t WHERE o > 1 GROUP BY g ORDER BY g",
+        // Each value once: a deviation, a variance, a median, quantiles, of groups, of some rows and of whole partitions.
+        "SELECT g, stddev(DISTINCT k) AS a, var_pop(DISTINCT o) AS b, median(DISTINCT d) AS c, quantile_cont(DISTINCT o, 0.3) AS e, quantile_disc(DISTINCT k, 0.6) AS f, stddev_pop(DISTINCT o % 3) FILTER (WHERE o > 1) AS h FROM t GROUP BY g ORDER BY g",
+        "SELECT g, o, var_samp(DISTINCT o % 3) OVER (PARTITION BY g) AS a, median(DISTINCT k) OVER () AS b FROM t ORDER BY g, o",
         "SELECT median(k) AS a, bool_and(k > 5) AS b, bool_or(k > 5) AS c, any_value(k) AS d, quantile_cont(k, 0.5) AS f FROM t WHERE o > 9",
         "SELECT g, o, median(o) OVER (PARTITION BY g) AS a, bool_or(k IS NULL) OVER (PARTITION BY g) AS b, count_if(d > 1) OVER (ORDER BY g, o) AS c, count_if(k = 2) OVER () AS e FROM t ORDER BY g, o",
         // ISO weeks around a year's ends (a year's first days in week 52 or 53 of the year before, its last ones in week 1 of

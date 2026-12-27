@@ -427,7 +427,7 @@ public sealed partial class PlanTests
             Typed(round, LogicalType.Unknown, Col("D"), Int(-1)), Typed(round, LogicalType.Unknown, Col("D"), Int(16)), Typed(round, LogicalType.Unknown, Col("F"), Int(7)), Typed(round, LogicalType.Unknown, Col("D"), Col("I")),
             Typed(ScalarFunction.ConcatString, LogicalTypes.String, Text(","), Col("T"), Col("I")), Typed(ScalarFunction.ConcatString, LogicalTypes.String, Col("V"), Col("T")),
             Typed(ScalarFunction.FormatString, LogicalTypes.String, Text("{{}}{}"), Col("T")), Typed(ScalarFunction.FormatString, LogicalTypes.String, Text("{}"), Col("I")),
-            Typed(ScalarFunction.DtOffsetBy, LogicalTypes.Date, Col("Day"), day), Agg(AggKind.NewStd(1), Col("L"), true), Agg(AggKind.NewVar(0), Col("M")),
+            Typed(ScalarFunction.DtOffsetBy, LogicalTypes.Date, Col("Day"), day), Agg(AggKind.NewVar(0), Col("M")),
         ])
             Assert.Single(Assert.Throws<UnsupportedPlanException>(() => CompiledQuery.Create(Project(Scan(), ("x", refused)), [SourceBinding.NewTable(NoRows)])).Parts);
     }

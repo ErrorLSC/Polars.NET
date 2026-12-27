@@ -45,7 +45,7 @@ internal sealed partial class PlanBinder
 
     /// <summary>Whether an expression reads rows other than its own.</summary>
     private static bool ReadsOtherRows(ScalarExpr e) =>
-        e is ScalarExpr.Window or ScalarExpr.Aggregation || e is ScalarExpr.Function { func: var f } && ScalarExprOps.isFrameFunction(f) || ScalarExprOps.children(e).Any(ReadsOtherRows);
+        e is ScalarExpr.Window or ScalarExpr.Aggregation || e is ScalarExpr.Function { func: var f } && ScalarExprOps.isFrameFunction(f) || OfRow(e).Any(ReadsOtherRows);
 
     /// <summary>
     /// The rows with a column for every function of other rows in <paramref name="expressions"/>, behind the columns there were, and the
@@ -106,6 +106,8 @@ internal sealed partial class PlanBinder
                 return ScalarExprOps.children(e).Any(ReadsOtherRows) ? Mapped(e) : Function();
             case var _ when ReadsRowsItsOwnWay(e):
                 return Refused();
+            case ScalarExpr.Function { args: [var lists, var body] } f when ExpressionBinder.IsOfItems(f.func):
+                return ScalarExpr.NewFunction(f.func, ListModule.OfArray([Taken(lists, around, rows, round, node), body]), f.returnType);
             default:
                 return Mapped(e);
         }
@@ -185,7 +187,7 @@ internal sealed partial class PlanBinder
     private static bool IsOfGroup(ScalarExpr e) => e switch
     {
         ScalarExpr.Function { func: { IsMinBy: true } or { IsMaxBy: true } } => true,
-        ScalarExpr.Aggregation { kind: var kind, expr.Value: var of } a => kind.IsList || a.isDistinct && (kind.IsSum || kind.IsSumOrNull || kind.IsMean) || BySteps(of) is not null || Stepped(of) is not null || Where(of) is not null,
+        ScalarExpr.Aggregation { kind: var kind, expr.Value: var of } a => kind.IsList || a.isDistinct && !kind.IsCount && !IsExtreme(kind) && !IsPick(kind) || BySteps(of) is not null || Stepped(of) is not null || Where(of) is not null,
         _ => Imploded(e) is not null,
     };
 

@@ -1,3 +1,4 @@
+using System.Numerics;
 using Apache.Arrow.Types;
 using Kaminari.Inazuma.Binding;
 using Kaminari.Samidare.IR;
@@ -65,6 +66,39 @@ internal sealed unsafe class ListDecimalSumStep(int target, int lists, ActiveRow
 internal sealed class ListMeanStep(int target, int lists) : NestedStep1(target, lists)
 {
     protected override ColumnBlock Make(in ColumnBlock block, ReadOnlySpan<ulong> wanted, BlockScratch scratch) => ListBlocks.Mean(block, wanted, scratch);
+}
+
+/// <summary>A variance, its root, a median or a quantile of each list's items, numbers of <paramref name="item"/>, as a group's is of its values.</summary>
+internal sealed class ListAggregateStep(int target, int lists, AggKind kind, IArrowType item) : NestedStep1(target, lists)
+{
+    private readonly Kernel _kernel = ValueTypes.Visit<Of, Kernel>(item, new(kind));
+
+    protected override ColumnBlock Make(in ColumnBlock block, ReadOnlySpan<ulong> wanted, BlockScratch scratch) => _kernel.Run(block, wanted, scratch);
+
+    private abstract class Kernel
+    {
+        public abstract ColumnBlock Run(in ColumnBlock lists, ReadOnlySpan<ulong> wanted, BlockScratch scratch);
+    }
+
+    private sealed class Spread<T>(int ddof, bool root) : Kernel where T : unmanaged, INumber<T>
+    {
+        public override ColumnBlock Run(in ColumnBlock lists, ReadOnlySpan<ulong> wanted, BlockScratch scratch) => ListBlocks.Spread<T>(lists, ddof, root, wanted, scratch);
+    }
+
+    private sealed class Quantile<T>(QuantileRule rule, bool floating) : Kernel where T : unmanaged, INumber<T>
+    {
+        public override ColumnBlock Run(in ColumnBlock lists, ReadOnlySpan<ulong> wanted, BlockScratch scratch) => ListBlocks.Quantile<T>(lists, rule, floating, wanted, scratch);
+    }
+
+    private readonly struct Of(AggKind kind) : INumericVisitor<Kernel>
+    {
+        public Kernel Visit<T>(bool floating) where T : unmanaged, INumber<T>
+        {
+            if (kind.IsMedian || kind.IsQuantile) return new Quantile<T>(Aggregate.QuantileOf(kind), floating);
+            var (ddof, root) = Aggregate.SpreadOf(kind);
+            return new Spread<T>(ddof, root);
+        }
+    }
 }
 
 /// <summary>The least item of each list, or with <paramref name="greatest"/> the greatest.</summary>

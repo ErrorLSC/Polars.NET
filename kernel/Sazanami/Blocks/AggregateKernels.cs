@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Numerics;
 using System.Numerics.Tensors;
 using System.Runtime.CompilerServices;
@@ -98,6 +99,26 @@ internal struct Deviation
         if (root) value = Math.Sqrt(value);
         return Values > ddof;
     }
+}
+
+/// <summary>
+/// A median or a quantile: the value a <paramref name="fraction"/> (0 to 1) of the way through others in order, <paramref name="between"/> two of
+/// them (a Double) or the first whose share of them reaches it.
+/// </summary>
+internal sealed class QuantileRule(double fraction, bool between)
+{
+    // The fraction as it is written, by the fewest digits that give the double: what the double itself holds of 0.07, times 100, is more than 7.
+    private readonly decimal _share = decimal.Parse(fraction.ToString("R", CultureInfo.InvariantCulture), NumberStyles.Float, CultureInfo.InvariantCulture);
+
+    public double Fraction => fraction;
+
+    public bool Between => between;
+
+    /// <summary>What lies there between two of <paramref name="values"/>, one at least, in order (<see cref="AggregateKernels.Order"/>).</summary>
+    public double Double<T>(ReadOnlySpan<T> values, int nans) where T : unmanaged, INumber<T> => AggregateKernels.Between(values, nans, fraction);
+
+    /// <summary>The one of <paramref name="values"/> it is, one at least, in order (<see cref="AggregateKernels.Order"/>).</summary>
+    public T One<T>(ReadOnlySpan<T> values, int nans) where T : unmanaged, INumber<T> => AggregateKernels.Placed(values, nans, AggregateKernels.PlaceOf(_share, values.Length));
 }
 
 /// <summary>

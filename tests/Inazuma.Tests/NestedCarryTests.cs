@@ -1298,9 +1298,12 @@ public sealed partial class NestedCarryTests
             }
             var left = rows;
             ScalarExpr under = Under(value);
-            var (shownFold, fold, folded) = Fold(random.Next(16), value, Under);
+            var (shownFold, fold, folded) = Fold(program % 25, value, Under);
             folds.Add(($"{shownFold} of {name}", fold, g => folded([.. left(g).Select(read)])));
-            lists.Add((name, program % 2 == 0 ? Fn(ScalarFunction.Implode, under, Flag(true)) : ScalarExpr.NewAggregation(AggKind.List, FSharpOption<ScalarExpr>.Some(under), false), g => left(g).Select(read)));
+            ScalarExpr list = program % 2 == 0 ? Fn(ScalarFunction.Implode, under, Flag(true)) : ScalarExpr.NewAggregation(AggKind.List, FSharpOption<ScalarExpr>.Some(under), false);
+            // (Some of its items, by a condition worked out for each: beside the aggregate, not of the group's rows.)
+            bool some = program % 8 < 2;
+            lists.Add((name, some ? Fn(ScalarFunction.ListFilter, list, ScalarExpr.NewUnary(UnaryOp.IsNotNull, Col(""))) : list, g => left(g).Select(read).Where(x => !some || x is not null)));
         }
         FSharpList<Tuple<string, ScalarExpr>> results = ListModule.OfSeq([.. lists.Select(static (l, i) => Tuple.Create($"l{i}", l.List)), .. folds.Select(static (f, i) => Tuple.Create($"f{i}", f.Value))]);
         foreach (var (from, keyed) in ((Table, int)[])[(table, 1), (table, 0), (table, 2), (sorted, 1)])
@@ -1333,7 +1336,7 @@ public sealed partial class NestedCarryTests
                             {
                                 IArrowArray column = batch.Column(at + lists.Count + f);
                                 double? value = column.IsNull(i) ? null : column is DoubleArray doubles ? doubles.GetValue(i) : Number(column, i);
-                                Assert.True(folds[f].Expected(group).Equals(value), $"{way}, group {key}, {folds[f].Name}: {value}, not {folds[f].Expected(group)}");
+                                Assert.True(Same(folds[f].Expected(group), value), $"{way}, group {key}, {folds[f].Name}: {value}, not {folds[f].Expected(group)}");
                             }
                         }
                     }
@@ -1341,6 +1344,9 @@ public sealed partial class NestedCarryTests
                 Assert.Equal(expected.Count, groups);
             }
         }
+
+        // (The last bits of a variance are not told.)
+        static bool Same(double? expected, double? value) => expected.Equals(value) || expected is { } a && value is { } b && Math.Abs(a - b) <= 1e-12 * Math.Abs(a);
 
         static (string, ScalarExpr, Func<List<long?>, double?>) Fold(int which, ScalarExpr value, Func<ScalarExpr, ScalarExpr> under)
         {
@@ -1363,8 +1369,34 @@ public sealed partial class NestedCarryTests
                 12 => ("least with NaN", Of(AggKind.Min, under(gaps)), static v => Gaps(v).Min()),
                 13 => ("greatest with NaN", Of(AggKind.Max, under(gaps)), static v => Gaps(v).Max()),
                 14 => ("least, NaN the largest", Of(AggKind.MinNanLargest, under(gaps)), static v => Gaps(v).OrderBy(static x => double.IsNaN(x!.Value)).ThenBy(static x => x).FirstOrDefault()),
-                _ => ("greatest, NaN the largest", Of(AggKind.MaxNanLargest, under(gaps)), static v => Gaps(v).OrderByDescending(static x => double.IsNaN(x!.Value)).ThenByDescending(static x => x).FirstOrDefault()),
+                15 => ("greatest, NaN the largest", Of(AggKind.MaxNanLargest, under(gaps)), static v => Gaps(v).OrderByDescending(static x => double.IsNaN(x!.Value)).ThenByDescending(static x => x).FirstOrDefault()),
+                16 => ("deviation", Of(AggKind.NewStd(1), rows), static v => Variance(v, 1) is { } variance ? Math.Sqrt(variance) : null),
+                17 => ("variance", Of(AggKind.NewVar(0), rows), static v => Variance(v, 0)),
+                18 => ("distinct variance", Of(AggKind.NewVar(2), rows, distinct: true), static v => Variance([.. v.Distinct()], 2)),
+                19 => ("variance with NaN", Of(AggKind.NewVar(1), under(gaps)), static v => Gaps(v).Any(static x => double.IsNaN(x!.Value)) && Gaps(v).Count() > 1 ? double.NaN : Variance(v, 1)),
+                20 => ("median", Of(AggKind.Median, rows), static v => Between(InOrder(v), 0.5)),
+                21 => ("distinct median", Of(AggKind.Median, rows, distinct: true), static v => Between(InOrder([.. v.Distinct()]), 0.5)),
+                22 => ("three quarters of the way, with NaN", Of(AggKind.NewQuantile(0.75, QuantileMethod.Linear), under(gaps)), static v => Between([.. Gaps(v).Select(static x => x!.Value).OrderBy(double.IsNaN).ThenBy(static x => x)], 0.75)),
+                23 => ("the one at 0.3", Of(AggKind.NewQuantile(0.3, QuantileMethod.Equiprobable), rows), static v => InOrder(v) is { Length: > 0 } o ? o[Math.Max(0, (3 * o.Length + 9) / 10 - 1)] : null),
+                _ => ("the one at 0.9 with NaN", Of(AggKind.NewQuantile(0.9, QuantileMethod.Equiprobable), under(gaps)), static v => Gaps(v).Select(static x => x!.Value).OrderBy(double.IsNaN).ThenBy(static x => x).ToArray() is { Length: > 0 } o ? o[(9 * o.Length + 9) / 10 - 1] : null),
             };
+
+            static double[] InOrder(List<long?> values) => [.. values.Where(static x => x is not null).Select(static x => (double)x!.Value).Order()];
+            static double? Variance(List<long?> values, int ddof)
+            {
+                double[] there = InOrder(values);
+                if (there.Length <= ddof) return null;
+                // Whole numbers: the sums are exact.
+                double sum = there.Sum(), squares = there.Sum(static x => x * x);
+                return (there.Length * squares - sum * sum) / there.Length / (there.Length - ddof);
+            }
+            static double? Between(double[] there, double fraction)
+            {
+                if (there.Length == 0) return null;
+                double place = fraction * (there.Length - 1);
+                int low = (int)place;
+                return place == low || there[low] == there[low + 1] ? there[low] : there[low] * (1 - (place - low)) + there[low + 1] * (place - low);
+            }
 
             static ScalarExpr Of(AggKind kind, ScalarExpr of, bool distinct = false) => ScalarExpr.NewAggregation(kind, FSharpOption<ScalarExpr>.Some(of), distinct);
             static IEnumerable<double?> Gaps(List<long?> values) => values.Where(static x => x is not null).Select(static x => (double?)(x % 5 == 0 ? double.NaN : x));

@@ -579,6 +579,10 @@ public sealed class WindowTests
         Assert.Equal([[1, 5u], [2, 5u], [3, 5u], [4, 5u], [5, 5u]], Run(Project(Scan(), ("i", Col("I")), ("n", len))));
         // The argument of an aggregate, a sort key, a group key.
         Assert.Equal([[60L]], Run(Project(Scan(), ("m", Agg(AggKind.Max, sum)))));
+        // So is one of each value once, made of the list of them: a window and an aggregate over it come a stage later.
+        ScalarExpr middle = Over(Agg(AggKind.Median, Col("L"), distinct: true), [Col("T")]);
+        Assert.Equal([[30d]], Run(Project(Scan(), ("m", Agg(AggKind.Max, middle)))));
+        Assert.Equal([[1, 90d], [2, 50d], [3, 90d], [4, 50d], [5, 90d]], Run(Project(Scan(), ("i", Col("I")), ("s", Over(Agg(AggKind.Sum, middle), [Col("T")])))));
         Assert.Equal([1, 3, 5, 2, 4], Run(Project(Sort(Scan(), (sum, true, false)), ("i", Col("I")))).Select(static r => r[0]));
         Assert.Equal([[60L, 3u], [50L, 2u]], Run(GroupBy(Scan(), [("s", sum)], [("n", len)])));
         // The filter's windows see all of its rows, also those another part of it drops.

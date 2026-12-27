@@ -112,6 +112,12 @@ internal sealed record Aggregate(AggKind Kind, int Input, IArrowType InputType, 
     /// <summary>Whether it is picked from all the values of a group in their order (a median, a quantile): they are kept until the group has all its rows.</summary>
     public bool Collects => Kind.IsMedian || Kind.IsQuantile;
 
+    /// <summary>Which value a median or a quantile is.</summary>
+    public static QuantileRule QuantileOf(AggKind kind) => kind is AggKind.Quantile quantile ? new(quantile.prob, quantile.interpolation.IsLinear) : new(0.5, between: true);
+
+    /// <summary>By how many values fewer than there are a variance divides, and whether its root is asked for.</summary>
+    public static (int Ddof, bool Root) SpreadOf(AggKind kind) => kind is AggKind.Std std ? (std.ddof, true) : (((AggKind.Var)kind).ddof, false);
+
     /// <summary>Whether it is the values of a group as a list, in the order of the rows, nulls among them: kept as those are, with the place of each.</summary>
     public bool Lists => Kind.IsList;
 }
