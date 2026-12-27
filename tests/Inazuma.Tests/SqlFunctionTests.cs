@@ -117,9 +117,31 @@ public sealed class SqlFunctionTests : IClassFixture<SqlFunctionTests.SqlData>
         Assert.Contains("list_distance() takes two lists of numbers, not", Assert.Throws<SqlException>(() => Rows("SELECT list_distance(s, s) FROM arrays")).Message);
     }
 
+    /// <summary>FLOAT is of 32 bits, as DuckDB's; FLOAT(n) as many as hold n bits of precision.</summary>
+    [Theory]
+    [InlineData("FLOAT", 32)]
+    [InlineData("REAL", 32)]
+    [InlineData("FLOAT4", 32)]
+    [InlineData("FLOAT(24)", 32)]
+    [InlineData("FLOAT(25)", 64)]
+    [InlineData("FLOAT(53)", 64)]
+    [InlineData("FLOAT8", 64)]
+    [InlineData("DOUBLE", 64)]
+    public void AFloatingType_IsOfTheBitsItsNameSays(string name, int bits)
+    {
+        object? tenth = Assert.Single(Rows($"SELECT CAST(CAST(0.1 AS {name}) AS DOUBLE)"))[0];
+        Assert.Equal(bits == 32 ? 0.1f : 0.1, tenth);
+    }
+
+    [Theory]
+    [InlineData("FLOAT(0)")]
+    [InlineData("FLOAT(54)")]
+    public void AFloatOfNoSuchPrecision_IsRefused(string name) => Assert.Throws<SqlException>(() => Rows($"SELECT CAST(0.1 AS {name})"));
+
     /// <summary>A vector written out in a query is known when the plan is bound, of whatever numbers it is written and cast to: not made anew for every row. One of the row's values, or with a NULL, is.</summary>
     [Theory]
     [InlineData("[0.1, -2, 3]::REAL[]", new[] { 0.1f, -2, 3 })]
+    [InlineData("[0.1, -2, 3]::FLOAT[3]", new[] { 0.1f, -2, 3 })]
     [InlineData("[0.1, -2.5, 3.25]::REAL[3]", new[] { 0.1f, -2.5f, 3.25f })]
     [InlineData("[1e-3, 2, 16777217]::REAL[]", new[] { 1e-3f, 2, 16777216 })]
         [InlineData("[0.1, -2, 3]", new[] { 0.1, -2, 3 })]

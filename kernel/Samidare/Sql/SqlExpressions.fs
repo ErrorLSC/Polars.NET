@@ -1706,7 +1706,7 @@ module internal SqlExpressions =
                 value (ScalarExpr.Function(ScalarFunction.ListEval, [ l.Expr; made.Expr ], t)) t
         | _ -> fail binder list.Span $"{name}() takes a list, not {SqlTypes.display l.Type}" None
 
-    /// What a function says of two lists of numbers taken as vectors: of REAL items both a REAL, else a DOUBLE. NULL for a NULL list; two lists of
+    /// What a function says of two lists of numbers taken as vectors: of FLOAT items both a FLOAT, else a DOUBLE. NULL for a NULL list; two lists of
     /// different lengths and a NULL item fail the query. `shown` is what is written, `measure` the function's name without what it is a function of.
     and private ofVectors (binder: SqlBinder) (shown: string) (measure: string) (arguments: SqlExpr list) : SqlValue =
         let vectors = bindTogether binder "measure" arguments
@@ -1714,7 +1714,7 @@ module internal SqlExpressions =
             match SqlTypes.classify v.Type with
             | SqlTypeClass.Null -> None
             | SqlTypeClass.List item when SqlTypes.isNumeric item || SqlTypes.isNull item -> Some item
-            | _ -> fail binder e.Span $"{shown} takes two lists of numbers, not {SqlTypes.display v.Type}" (if shown.StartsWith '<' then None else Some "A vector is a list of REAL or DOUBLE items: REAL[3], DOUBLE[].")
+            | _ -> fail binder e.Span $"{shown} takes two lists of numbers, not {SqlTypes.display v.Type}" (if shown.StartsWith '<' then None else Some "A vector is a list of FLOAT or DOUBLE items: FLOAT[3], DOUBLE[].")
         let items = List.map2 itemOf arguments vectors
         let isFloat (item: LogicalType option) = match item |> Option.map SqlTypes.classify with None | Some(SqlTypeClass.Floating 32) -> true | _ -> false
         let t = if items |> List.exists Option.isSome && items |> List.forall isFloat then LogicalTypes.Float32 else LogicalTypes.Float64

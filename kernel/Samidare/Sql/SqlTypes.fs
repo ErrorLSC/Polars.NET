@@ -255,8 +255,11 @@ module internal SqlTypes =
         | ("DECIMAL" | "NUMERIC" | "DEC"), [] -> Some(decimal (18, 3))
         | ("DECIMAL" | "NUMERIC" | "DEC"), [ p ] when p >= 1 && p <= maxPrecision -> Some(decimal (p, 0))
         | ("DECIMAL" | "NUMERIC" | "DEC"), [ p; s ] when p >= 1 && p <= maxPrecision && s >= 0 && s <= p -> Some(decimal (p, s))
-        | ("REAL" | "FLOAT4"), [] -> Some LogicalTypes.Float32
-        | ("DOUBLE" | "DOUBLE PRECISION" | "FLOAT" | "FLOAT8"), [] -> Some LogicalTypes.Float64
+        // FLOAT is of 32 bits, as DuckDB's and Spark's (PostgreSQL's and SQL Server's is a DOUBLE); FLOAT(n) has n bits of precision at least, as theirs.
+        | ("REAL" | "FLOAT" | "FLOAT4"), [] -> Some LogicalTypes.Float32
+        | "FLOAT", [ bits ] when bits >= 1 && bits <= 24 -> Some LogicalTypes.Float32
+        | "FLOAT", [ bits ] when bits >= 25 && bits <= 53 -> Some LogicalTypes.Float64
+        | ("DOUBLE" | "DOUBLE PRECISION" | "FLOAT8"), [] -> Some LogicalTypes.Float64
         | ("VARCHAR" | "CHAR" | "CHARACTER" | "CHARACTER VARYING" | "TEXT" | "STRING"), ([] | [ _ ]) -> Some LogicalTypes.String
         | "DATE", [] -> Some LogicalTypes.Date
         | ("TIMESTAMP" | "TIMESTAMP WITHOUT TIME ZONE"), [] -> Some LogicalTypes.Datetime
