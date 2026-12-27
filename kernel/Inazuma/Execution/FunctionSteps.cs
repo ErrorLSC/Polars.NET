@@ -170,6 +170,22 @@ internal sealed class MathStep2(int target, int first, int second, IArrowType ty
     }
 }
 
+/// <summary>Integers of <paramref name="storage"/> with their bits moved by the counts of another register.</summary>
+internal sealed class ShiftStep(int target, int input, int counts, StorageType storage, bool left) : Step
+{
+    public override IEnumerable<int> Reads => [input, counts];
+
+    public override int Writes => target;
+
+    public override void Run(Worker worker) => worker.Registers[target] = BitBlocks.Shifted(worker.Registers[input], worker.Registers[counts], storage, left, worker.Scratch);
+}
+
+/// <summary>How many bits of integers of <paramref name="storage"/> are the <paramref name="counted"/> ones.</summary>
+internal sealed class BitCountStep(int target, int input, StorageType storage, BitCount counted) : MappingStep(target, input)
+{
+    protected override ColumnBlock Map(in ColumnBlock block, BlockScratch scratch) => BitBlocks.Counted(block, storage, counted, scratch);
+}
+
 /// <summary>Booleans as the numbers 0 and 1 of <paramref name="type"/>.</summary>
 internal sealed class BooleanCastStep(int target, int input, IArrowType type) : MappingStep(target, input)
 {

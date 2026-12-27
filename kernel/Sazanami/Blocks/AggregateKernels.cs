@@ -389,7 +389,7 @@ internal static unsafe class AggregateKernels
         }
     }
 
-    // Four picks side by side. TensorPrimitives.MinNumber and MaxNumber are not for this: they give NaN where any value is.
+    // Four picks side by side, over the first value in each: for what the same value may be picked over twice. TensorPrimitives.MinNumber and MaxNumber are not for this: they give NaN where any value is.
     private static T Fold<T, TPick>(ReadOnlySpan<T> values) where T : unmanaged, INumber<T> where TPick : struct, IExtremum
     {
         T a = values[0], b = a, c = a, d = a;
@@ -442,4 +442,48 @@ internal static unsafe class AggregateKernels
         public static T Pick<T>(ReadOnlySpan<T> values) where T : unmanaged, INumber<T> => TensorPrimitives.Max(values);
         public static T Identity<T>(bool floating) where T : unmanaged, INumber<T> => Lowest<T>(floating);
     }
+
+    /// <summary>The bits that every integer has. (No extremum, but put together the same way: two at a time, in any order, over a value that changes none.)</summary>
+    public readonly struct BitsOfAll : IExtremum
+    {
+        public static T Pick<T>(T x, T y) where T : unmanaged, INumber<T> => FromBits<T>(ToBits(x) & ToBits(y));
+        public static T Pick<T>(ReadOnlySpan<T> values) where T : unmanaged, INumber<T> => Fold<T, BitsOfAll>(values);
+        public static T Identity<T>(bool floating) where T : unmanaged, INumber<T> => FromBits<T>(ulong.MaxValue);
+    }
+
+    /// <summary>The bits that any integer has.</summary>
+    public readonly struct BitsOfAny : IExtremum
+    {
+        public static T Pick<T>(T x, T y) where T : unmanaged, INumber<T> => FromBits<T>(ToBits(x) | ToBits(y));
+        public static T Pick<T>(ReadOnlySpan<T> values) where T : unmanaged, INumber<T> => Fold<T, BitsOfAny>(values);
+        public static T Identity<T>(bool floating) where T : unmanaged, INumber<T> => T.Zero;
+    }
+
+    /// <summary>The bits that an odd number of integers has.</summary>
+    public readonly struct BitsOfOdd : IExtremum
+    {
+        public static T Pick<T>(T x, T y) where T : unmanaged, INumber<T> => FromBits<T>(ToBits(x) ^ ToBits(y));
+
+        public static T Pick<T>(ReadOnlySpan<T> values) where T : unmanaged, INumber<T>
+        {
+            T all = T.Zero;
+            foreach (T value in values) all = Pick(all, value);
+            return all;
+        }
+
+        public static T Identity<T>(bool floating) where T : unmanaged, INumber<T> => T.Zero;
+    }
+
+    // (The bits of a value of up to 64, whatever its type; what lies above them is lost again.)
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static ulong ToBits<T>(T value) where T : unmanaged, INumber<T> => sizeof(T) switch
+    {
+        1 => *(byte*)&value,
+        2 => *(ushort*)&value,
+        4 => *(uint*)&value,
+        _ => *(ulong*)&value,
+    };
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static T FromBits<T>(ulong bits) where T : unmanaged, INumber<T> => *(T*)&bits;
 }

@@ -66,6 +66,8 @@ type internal SqlUnaryOp =
     | Negate
     | Plus
     | Not
+    /// `~x`: every bit of an integer the other way.
+    | BitNot
 
 [<RequireQualifiedAccess>]
 type internal SqlBinaryOp =
@@ -84,6 +86,13 @@ type internal SqlBinaryOp =
     | Modulo
     /// Spark's `div`: integral division, truncated toward zero (SparkExpression only).
     | IntegerDivide
+    /// `x ** y`.
+    | Power
+    /// `&`, `|`, `<<` and `>>`: of the bits of integers.
+    | BitAnd
+    | BitOr
+    | ShiftLeft
+    | ShiftRight
     | Concat
     /// `<->`: the Euclidean distance of two lists of numbers.
     | Distance

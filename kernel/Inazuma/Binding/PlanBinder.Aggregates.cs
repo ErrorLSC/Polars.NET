@@ -220,7 +220,7 @@ internal sealed partial class PlanBinder
                 case ScalarExpr.Aggregation { expr.Value: var filtered } some when !some.kind.IsList && Where(filtered) is var (value, condition):
                 {
                     AggKind kind = some.kind;
-                    bool passesNulls = kind.IsSum || kind.IsSumOrNull || kind.IsMean || IsExtreme(kind) || kind.IsCount || kind.IsLen || kind.IsStd || kind.IsVar || kind.IsMedian || kind.IsQuantile || kind.IsMode;
+                    bool passesNulls = kind.IsSum || kind.IsSumOrNull || kind.IsMean || IsExtreme(kind) || IsOfBits(kind) || kind.IsCount || kind.IsLen || kind.IsStd || kind.IsVar || kind.IsMedian || kind.IsQuantile || kind.IsMode;
                     // (Not the first or the last value, which may be a null of its own; not distinct values, a null being one of them: but
                     // for the least and the greatest, which are those of the distinct values.)
                     if (!passesNulls || some.isDistinct && !IsExtreme(kind)) return Refused(e);
@@ -393,6 +393,9 @@ internal sealed partial class PlanBinder
 
     /// <summary>The parts of an expression that are of its rows: not the aggregate of a list's items as <see cref="OverAggregates"/> writes it.</summary>
     private static IEnumerable<ScalarExpr> OfRow(ScalarExpr e) => e is ScalarExpr.Function { args: [var lists, ScalarExpr.Aggregation { expr.Value: ScalarExpr.Column { name: "" } }] } f && ExpressionBinder.IsOfItems(f.func) ? [lists] : ScalarExprOps.children(e);
+
+    /// <summary>Whether an aggregate puts the bits of integers together.</summary>
+    internal static bool IsOfBits(AggKind kind) => kind.IsBitAnd || kind.IsBitOr || kind.IsBitXor;
 
     internal static bool IsExtreme(AggKind kind) => kind.IsMin || kind.IsMax || kind.IsMinNanLargest || kind.IsMaxNanLargest;
 

@@ -186,7 +186,7 @@ internal sealed class ArithmeticStep<T>(ArithmeticOp op, ValueStep<T> left, Valu
             WithScalar(x, divisor.Value, result, valid, ref allValid);
             return result;
         }
-        if (left is ScalarStep<T> first && op is ArithmeticOp.Add or ArithmeticOp.Multiply)
+        if (left is ScalarStep<T> first && op is ArithmeticOp.Add or ArithmeticOp.Multiply or ArithmeticOp.And or ArithmeticOp.Or or ArithmeticOp.Xor)
         {
             ReadOnlySpan<T> y = right.Evaluate(context, valid, out allValid);
             WithScalar(y, first.Value, result, valid, ref allValid); // commutative
@@ -214,6 +214,9 @@ internal sealed class ArithmeticStep<T>(ArithmeticOp op, ValueStep<T> left, Valu
                 break;
             case ArithmeticOp.Remainder when s_floating:
                 for (int i = 0; i < length; i++) result[i] = a[i] % b[i];
+                break;
+            case ArithmeticOp.And or ArithmeticOp.Or or ArithmeticOp.Xor:
+                Bits(MemoryMarshal.AsBytes(a), MemoryMarshal.AsBytes(b), MemoryMarshal.AsBytes(result));
                 break;
             default:
                 for (int i = 0; i < length; i++)
@@ -252,6 +255,14 @@ internal sealed class ArithmeticStep<T>(ArithmeticOp op, ValueStep<T> left, Valu
             case ArithmeticOp.Remainder when s_floating:
                 for (int i = 0; i < length; i++) result[i] = x[i] % scalar;
                 return;
+            case ArithmeticOp.And or ArithmeticOp.Or or ArithmeticOp.Xor:
+                switch (Unsafe.SizeOf<T>())
+                {
+                    case 1: BitsWith<byte>(x, scalar, result); return;
+                    case 2: BitsWith<ushort>(x, scalar, result); return;
+                    case 4: BitsWith<uint>(x, scalar, result); return;
+                    default: BitsWith<ulong>(x, scalar, result); return;
+                }
         }
         if (scalar == T.Zero)
         {
@@ -274,6 +285,25 @@ internal sealed class ArithmeticStep<T>(ArithmeticOp op, ValueStep<T> left, Valu
         {
             for (int i = 0; i < length; i++) result[i] = x[i] % scalar;
         }
+    }
+
+    /// <summary>The operation bit by bit, which no width of the values changes.</summary>
+    private void Bits(ReadOnlySpan<byte> a, ReadOnlySpan<byte> b, Span<byte> result)
+    {
+        if (op == ArithmeticOp.And) TensorPrimitives.BitwiseAnd(a, b, result);
+        else if (op == ArithmeticOp.Or) TensorPrimitives.BitwiseOr(a, b, result);
+        else TensorPrimitives.Xor(a, b, result);
+    }
+
+    /// <summary>The same with one value, both as the integers <typeparamref name="TBits"/> of their width.</summary>
+    private void BitsWith<TBits>(ReadOnlySpan<T> x, T scalar, Span<T> result) where TBits : unmanaged, IBinaryInteger<TBits>
+    {
+        ReadOnlySpan<TBits> values = MemoryMarshal.Cast<T, TBits>(x);
+        TBits bits = Unsafe.As<T, TBits>(ref scalar);
+        Span<TBits> target = MemoryMarshal.Cast<T, TBits>(result);
+        if (op == ArithmeticOp.And) TensorPrimitives.BitwiseAnd(values, bits, target);
+        else if (op == ArithmeticOp.Or) TensorPrimitives.BitwiseOr(values, bits, target);
+        else TensorPrimitives.Xor(values, bits, target);
     }
 
     /// <summary>Integer <c>a / d</c> or <c>a % d</c> for a divisor that is not zero, <c>MinValue / -1</c> wrapping.</summary>
@@ -446,6 +476,7 @@ internal static class ValueCompiler
     {
         public ValueStep Visit<T>(bool floating) where T : unmanaged, INumber<T>
         {
+            if (floating && op is ArithmeticOp.And or ArithmeticOp.Or or ArithmeticOp.Xor) throw new ArgumentException($"{op} is of integers, not of {type.Name} values.");
             if (left is ScalarStep<T> && right is ScalarStep<T>) throw new ArgumentException("Arithmetic between two scalars is to be computed before (folded).");
             return new ArithmeticStep<T>(op, (ValueStep<T>)left, (ValueStep<T>)right, type);
         }

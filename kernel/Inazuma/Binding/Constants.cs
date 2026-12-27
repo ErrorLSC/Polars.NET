@@ -12,7 +12,7 @@ namespace Kaminari.Inazuma.Binding;
 internal sealed record Constant(IArrowType Type, Int128? Value)
 {
     /// <summary>
-    /// The value of an expression without columns: literals, their casts to decimals and integers, decimal arithmetic, a
+    /// The value of an expression without columns: literals, their casts to decimals and integers, decimal arithmetic, the bits of integers, a
     /// date moved by months or days (<c>0.06 - 0.01</c>, <c>DATE '1994-01-01' + INTERVAL '1' YEAR</c>). Null for any other
     /// expression, and for one that would fail: it does so when a row needs it, not when the plan is bound.
     /// </summary>
@@ -55,6 +55,12 @@ internal sealed record Constant(IArrowType Type, Int128? Value)
                     : op.IsDivide ? DecimalMath.TryDivide(x, y, type.Scale + right.Scale - left.Scale, out result)
                     : DecimalMath.TryAdd(x, type.Scale - left.Scale, op.IsSubtract ? -y : y, type.Scale - right.Scale, out result);
                 return fits ? new(type, result) : null;
+            }
+            // (Wide, a value has its sign or none on every bit above its own: so has the result.)
+            case ScalarExpr.Binary { op: var bits } b when bits.IsBitAnd || bits.IsBitOr || bits.IsXor:
+            {
+                if (Of(b.left) is not { Type: IntegerType of } left || Of(b.right) is not { Type: IntegerType } right || !ValueTypes.Same(left.Type, right.Type)) return null;
+                return left.Value is not { } x || right.Value is not { } y ? new(of, null) : new(of, bits.IsBitAnd ? x & y : bits.IsBitOr ? x | y : x ^ y);
             }
             case ScalarExpr.Function { func.IsDtOffsetMonths: true, args: [var moved, var by] } f when f.returnType.Equals(LogicalTypes.Date):
             {

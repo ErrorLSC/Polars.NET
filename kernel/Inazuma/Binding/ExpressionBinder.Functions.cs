@@ -124,6 +124,21 @@ internal sealed partial class ExpressionBinder
                 if (x == None || y == None) return None;
                 return Made(e, floating, [x, y], target => new MathStep2(target, x, y, floating, function));
             }
+            case ScalarExpr.Binary { op.IsPower: true } power when TypeOf(power.left) is DoubleType && TypeOf(power.right) is DoubleType:
+            {
+                int x = Bind(power.left, node), y = Bind(power.right, node);
+                if (x == None || y == None) return None;
+                return Made(e, DoubleType.Default, [x, y], target => new MathStep2(target, x, y, DoubleType.Default, MathFunction2.Pow));
+            }
+            case ScalarExpr.Function { func: { IsBitLeftShift: true } or { IsBitRightShift: true }, args: [var bits, var count] } f when TypeOf(bits) is IntegerType moved && TypeOf(count) is Int32Type:
+            {
+                int x = Bind(bits, node), by = Bind(count, node);
+                if (x == None || by == None) return None;
+                return Made(e, moved, [x, by], target => new ShiftStep(target, x, by, StorageTypes.Of(moved), f.func.IsBitLeftShift));
+            }
+            case ScalarExpr.Function { func: { IsBitwiseCountOnes: true } or { IsBitwiseLeadingZeros: true } or { IsBitwiseTrailingZeros: true }, args: [var bits] } f when TypeOf(bits) is IntegerType of && TypeOf(e) is UInt32Type:
+                return Mapped(e, bits, UInt32Type.Default, node, (target, input) => new BitCountStep(target, input, StorageTypes.Of(of),
+                    f.func.IsBitwiseCountOnes ? BitCount.Ones : f.func.IsBitwiseLeadingZeros ? BitCount.LeadingZeros : BitCount.TrailingZeros));
             // Where a guard is not true there is null, and no failure.
             case ScalarExpr.Function { func: var f, args: [var value, var guard], returnType: var type } when (f.IsCheckedRescale || f.IsCheckedNarrow || f.IsCheckedCast) && !IsTrue(guard):
                 return Guarded(guard, type, always => ScalarExpr.NewFunction(f, Microsoft.FSharp.Collections.ListModule.OfArray([value, always]), type));

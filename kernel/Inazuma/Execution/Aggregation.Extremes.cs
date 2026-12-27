@@ -164,9 +164,12 @@ internal static class Extrema
     /// <summary>Whether <paramref name="kind"/>, one of the four, is a greatest value.</summary>
     public static bool IsGreatest(AggKind kind) => kind.IsMax || kind.IsMaxNanLargest;
 
-    /// <summary>Calls <paramref name="visitor"/> with how <paramref name="kind"/>, one of the four, picks among numbers <typeparamref name="T"/>: without NaN the two orders are one.</summary>
+    /// <summary>Calls <paramref name="visitor"/> with how <paramref name="kind"/>, one of the four or of the three of bits, picks among numbers <typeparamref name="T"/>: without NaN the two orders are one.</summary>
     public static TResult Visit<TVisitor, T, TResult>(AggKind kind, bool floating, TVisitor visitor) where TVisitor : struct, IExtremumVisitor<TResult> where T : unmanaged, INumber<T> =>
-        kind.IsMin ? visitor.Visit<T, AggregateKernels.Least>(floating)
+        kind.IsBitAnd ? visitor.Visit<T, AggregateKernels.BitsOfAll>(floating)
+        : kind.IsBitOr ? visitor.Visit<T, AggregateKernels.BitsOfAny>(floating)
+        : kind.IsBitXor ? visitor.Visit<T, AggregateKernels.BitsOfOdd>(floating)
+        : kind.IsMin ? visitor.Visit<T, AggregateKernels.Least>(floating)
         : kind.IsMax && floating ? visitor.Visit<T, AggregateKernels.Greatest>(floating)
         : kind.IsMinNanLargest ? floating ? visitor.Visit<T, AggregateKernels.LeastNanLargest>(floating) : visitor.Visit<T, AggregateKernels.Least>(floating)
         : visitor.Visit<T, AggregateKernels.GreatestNanLargest>(floating);

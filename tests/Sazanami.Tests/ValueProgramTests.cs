@@ -171,6 +171,7 @@ public class ValueProgramTests
         IArrowType[] types = [Int32Type.Default, Int64Type.Default, DoubleType.Default, StringType.Default, Date32Type.Default, UInt8Type.Default];
         Assert.Throws<ArgumentException>(() => ValueProgram.Create(types, Op(ArithmeticOp.Add, Col(0), Col(1))));      // two types
         Assert.Throws<ArgumentException>(() => ValueProgram.Create(types, Op(ArithmeticOp.Add, Int(1), Int(2))));       // scalars alone
+        Assert.Throws<ArgumentException>(() => ValueProgram.Create([DoubleType.Default], Op(ArithmeticOp.Xor, Col(0), Float(1)))); // bits of what is no integer
         Assert.Throws<ArgumentException>(() => ValueProgram.Create(types, Op(ArithmeticOp.Add, Col(3), Col(3))));       // strings
         Assert.Throws<ArgumentException>(() => ValueProgram.Create(types, Op(ArithmeticOp.Add, Col(4), Int(1))));       // dates take no arithmetic
         Assert.Throws<ArgumentException>(() => ValueProgram.Create(types, new ValueNode.Negate(Col(5))));               // unsigned

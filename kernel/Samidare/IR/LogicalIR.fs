@@ -203,6 +203,12 @@ type AggKind =
     /// The value that comes most often, nulls passed over: of several that come as often the least, or with `greatest` the
     /// greatest, in the order of values inside a value (SQL's mode). Null over no values.
     | Mode of greatest: bool
+    /// The bits that every integer has (SQL's bit_and), nulls passed over; null over no values.
+    | BitAnd
+    /// The bits that any of the integers has, as BitAnd.
+    | BitOr
+    /// The bits that an odd number of the integers has, as BitAnd.
+    | BitXor
     | List
     | Len
 
@@ -653,7 +659,10 @@ type ScalarFunction =
     | ForwardFill
 
     // --- Bitwise ---
+    /// `[value; count]`: an integer's bits moved to the left by an Int32, those past its width lost (.NET's `<<`); a count outside of 0
+    /// to the type's width less one is taken modulo the width.
     | BitLeftShift
+    /// As BitLeftShift, to the right: a negative value keeps its sign (`>>`).
     | BitRightShift
     | BitwiseCountOnes
     | BitwiseLeadingZeros

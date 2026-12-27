@@ -571,6 +571,15 @@ module internal SqlParser =
                     let op = if this.Advance().Text = "<->" then SqlBinaryOp.Distance else SqlBinaryOp.CosineDistance
                     let right = this.Binary 6
                     left <- this.Node(SqlExprKind.Binary(op, left, right), start)
+                elif minPrecedence <= 5 && (this.IsSymbol "&" || this.IsSymbol "|" || this.IsSymbol "<<" || this.IsSymbol ">>") then
+                    let op =
+                        match this.Advance().Text with
+                        | "&" -> SqlBinaryOp.BitAnd
+                        | "|" -> SqlBinaryOp.BitOr
+                        | "<<" -> SqlBinaryOp.ShiftLeft
+                        | _ -> SqlBinaryOp.ShiftRight
+                    let right = this.Binary 6
+                    left <- this.Node(SqlExprKind.Binary(op, left, right), start)
                 // Of two lists: a && b is list_has_any(a, b), a @> b and b <@ a are list_has_all(a, b).
                 elif minPrecedence <= 5 && not dialect.IsSpark && (this.IsSymbol "&&" || this.IsSymbol "@>" || this.IsSymbol "<@") then
                     let op = this.Advance()
@@ -591,6 +600,11 @@ module internal SqlParser =
                         | _ -> SqlBinaryOp.IntegerDivide
                     let right = this.Binary 8
                     left <- this.Node(SqlExprKind.Binary(op, left, right), start)
+                // (From the left, and behind a sign: 2 ** 3 ** 2 is 64, -2 ** 2 is 4, as in PostgreSQL and DuckDB.)
+                elif minPrecedence <= 8 && this.IsSymbol "**" then
+                    this.Advance() |> ignore
+                    let right = this.Binary 9
+                    left <- this.Node(SqlExprKind.Binary(SqlBinaryOp.Power, left, right), start)
                 else go <- false
             this.Leave()
             left
@@ -667,8 +681,13 @@ module internal SqlParser =
                 this.Node(SqlExprKind.Unary(SqlUnaryOp.Not, operand), start)
             elif this.IsSymbol "-" || this.IsSymbol "+" then
                 let op = if this.Advance().Text = "-" then SqlUnaryOp.Negate else SqlUnaryOp.Plus
-                let operand = this.Binary 8
+                let operand = this.Binary 9
                 this.Node(SqlExprKind.Unary(op, operand), start)
+            // (Behind it a sum, before a & b: ~1 + 2 is ~(1 + 2).)
+            elif this.IsSymbol "~" then
+                this.Advance() |> ignore
+                let operand = this.Binary 6
+                this.Node(SqlExprKind.Unary(SqlUnaryOp.BitNot, operand), start)
             else this.Postfix()
 
         /// A primary expression, its subscripts and its fields: `m['k']`, `m['k']['j']`, `(x).a`, `x[1].a`.

@@ -205,7 +205,10 @@ module FilterShapes =
         | BinaryOp.Multiply
         | BinaryOp.Divide
         | BinaryOp.TruncatedDivide
-        | BinaryOp.Modulo -> true
+        | BinaryOp.Modulo
+        | BinaryOp.BitAnd
+        | BinaryOp.BitOr
+        | BinaryOp.Xor -> true
         | _ -> false
 
     /// <summary>
@@ -247,6 +250,9 @@ module FilterShapes =
                 // Int128 division truncates toward zero, as .NET's; MinValue / -1 wraps to MinValue.
                 | BinaryOp.TruncatedDivide -> Some(result (x / y))
                 | BinaryOp.Modulo -> Some(result (x % y))
+                | BinaryOp.BitAnd -> Some(result (x &&& y))
+                | BinaryOp.BitOr -> Some(result (x ||| y))
+                | BinaryOp.Xor -> Some(result (x ^^^ y))
                 | _ -> None
             | _ -> None
 

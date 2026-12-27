@@ -52,6 +52,9 @@ module internal SqlLexer =
             match text.[i], text.[i + 1] with
             | '<', '=' when i + 2 < text.Length && text.[i + 2] = '>' -> "<=>"
             | '<', '-' when not dialect.IsSpark && i + 2 < text.Length && text.[i + 2] = '>' -> "<->"
+            | '<', '<' when not dialect.IsSpark -> "<<"
+            | '>', '>' when not dialect.IsSpark -> ">>"
+            | '*', '*' when not dialect.IsSpark -> "**"
             | '<', '>' -> "<>"
             | '!', '=' -> "!="
             | '<', '=' -> "<="
@@ -237,13 +240,17 @@ module internal SqlLexer =
                 match pairAt dialect text i with
                 | null when dialect.IsSpark && c = ':' && i + 1 < text.Length && text.[i + 1] = ':' ->
                     fail "The :: cast is not supported" i 2 (Some "Write CAST(value AS type).")
-                | null when singles.Contains c || (c = '!' && dialect.IsSpark) ->
+                | null when singles.Contains c || (c = '!' && dialect.IsSpark) || (not dialect.IsSpark && (c = '&' || c = '|' || c = '~')) ->
                     add SqlTokenKind.Symbol (string c) i (i + 1)
                     i <- i + 1
                 | null when dialect.IsSpark && (c = '&' || c = '|' || c = '^' || c = '~') ->
                     fail $"Bitwise operators are not supported: '{c}'" i 1 None
                 | null ->
-                    let hint = if c = '`' then Some "Quote names with double quotes: \"name\"." else None
+                    let hint =
+                        match c with
+                        | '`' -> Some "Quote names with double quotes: \"name\"."
+                        | '^' -> Some "It is a power in some dialects and the exclusive or of bits in others: write x ** y or xor(x, y)."
+                        | _ -> None
                     fail $"Unexpected character '{c}'" i 1 hint
                 | pair ->
                     add SqlTokenKind.Symbol pair i (i + pair.Length)

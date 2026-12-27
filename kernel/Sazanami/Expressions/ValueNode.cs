@@ -88,6 +88,15 @@ internal enum ArithmeticOp
     /// is 0.
     /// </summary>
     Remainder,
+
+    /// <summary><c>a &amp; b</c> of integers.</summary>
+    And,
+
+    /// <summary><c>a | b</c> of integers.</summary>
+    Or,
+
+    /// <summary><c>a ^ b</c> of integers.</summary>
+    Xor,
 }
 
 /// <summary>

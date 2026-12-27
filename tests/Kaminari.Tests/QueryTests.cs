@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Collections;
 using System.Linq.Expressions;
 using Kaminari.Inazuma;
@@ -318,9 +319,9 @@ public sealed class QueryTests
         Assert.Contains("CAST(col(\"Price\") AS Int32)", engine);
         Assert.Contains("AsEnumerable()", engine);
 
-        string two = Refused(() => orders.Where(static x => (x.Id & 1) == 0).Select(static x => (int)x.Price).ToList()).Message;
+        string two = Refused(() => orders.Where(static x => x.At.ToString("yyyy-MM", CultureInfo.InvariantCulture) != "").Select(static x => (int)x.Price).ToList()).Message;
         Assert.Contains("these 2 parts", two);
-        Assert.Contains("& 1", two);
+        Assert.Contains("dt_to_text", two);
         Assert.Contains("AS Int32", two);
 
         string terminal = Refused(() => orders.Count(static x => x.Paid)).Message;

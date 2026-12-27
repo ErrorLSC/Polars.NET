@@ -293,7 +293,7 @@ internal sealed partial class ExpressionBinder(List<string> unsupported)
     /// <summary><c>l XOR r</c> as <c>(l OR r) AND NOT (l AND r)</c> (null where either is), or null for another expression.</summary>
     private ScalarExpr? Xor(ScalarExpr e, string node)
     {
-        if (e is not ScalarExpr.Binary { op.IsXor: true } b) return null;
+        if (e is not ScalarExpr.Binary { op.IsXor: true } b || TypeOf(b.left) is IntegerType) return null; // (the bits of integers are values)
         int left = Bind(b.left, node), right = Bind(b.right, node);
         if (left == None || right == None) return null;
         ScalarExpr l = Name(left), r = Name(right);

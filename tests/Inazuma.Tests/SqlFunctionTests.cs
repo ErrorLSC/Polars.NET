@@ -58,6 +58,7 @@ public sealed class SqlFunctionTests : IClassFixture<SqlFunctionTests.SqlData>
     [MemberData(nameof(SqlCases.Functions), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.Syntax), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.Kernels), MemberType = typeof(SqlCases))]
+    [MemberData(nameof(SqlCases.Bits), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.Maps), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.MapKeys), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.Arrays), MemberType = typeof(SqlCases))]
@@ -76,6 +77,20 @@ public sealed class SqlFunctionTests : IClassFixture<SqlFunctionTests.SqlData>
         List<object?[]> expected = SqlOracle.DuckDbRows(_tables.Directory, sql);
         string? difference = SqlOracle.Difference(expected, actual);
         Assert.True(difference is null, $"{difference}; {expected.Count} rows expected, {actual.Count} given");
+    }
+
+    /// <summary>A shift that loses bits, of a negative number to the left or by a count beyond the width fails on the rows that reach it, in DuckDB too (which gives 0 to the right).</summary>
+    [Theory]
+    [InlineData("SELECT 1::INTEGER << 31", "A number shifted to the left is beyond INTEGER")]
+    [InlineData("SELECT i::UINTEGER << 30 FROM num WHERE i > 3", "A number shifted to the left is beyond UINTEGER")]
+    [InlineData("SELECT i << 1 FROM num", "A negative number is not shifted to the left")]
+    [InlineData("SELECT i << 0 FROM num", "A negative number is not shifted to the left")]
+    [InlineData("SELECT 1 << i * 5 FROM num WHERE i > 0", "A shift of INTEGER is by 0 to 31 bits")]
+    [InlineData("SELECT 1 >> i FROM num", "A shift of INTEGER is by 0 to 31 bits")]
+    public void AShift_ThatLosesBits_Fails(string sql, string message)
+    {
+        OverflowException error = Assert.ThrowsAny<OverflowException>(() => Rows(sql));
+        Assert.Contains(message, error.Message);
     }
 
     /// <summary>

@@ -234,12 +234,17 @@ module internal SchemaInference =
             | BinaryOp.GtEq
             | BinaryOp.And
             | BinaryOp.Or
-            | BinaryOp.Xor
             | BinaryOp.Contains
             | BinaryOp.StartsWith
             | BinaryOp.EndsWith
             | BinaryOp.Like
             | BinaryOp.RegexMatch -> LogicalTypes.Boolean
+
+            // Of integers their bits, of booleans a boolean.
+            | BinaryOp.Xor ->
+                match inferScalarType schema left with
+                | LogicalType.Arrow(:? Apache.Arrow.Types.IntegerType) as integer -> integer
+                | _ -> LogicalTypes.Boolean
 
             | BinaryOp.StringConcat -> LogicalTypes.String
 
@@ -459,6 +464,9 @@ module internal SchemaInference =
             | AggKind.FirstNonNull
             | AggKind.LastNonNull
             | AggKind.Mode _
+            | AggKind.BitAnd
+            | AggKind.BitOr
+            | AggKind.BitXor
             | AggKind.Quantile _ ->
                 match innerOpt with
                 | Some inner -> inferScalarType schema inner

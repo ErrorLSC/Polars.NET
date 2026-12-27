@@ -89,6 +89,11 @@ a constant: a product with the constant's reciprocal is not (49.0 * (1 / 49.0) <
 
 A backend may compute both in one pass.
 
+**Bits.** `BitAnd`, `BitOr` and `Xor` over two integers of one type put their bits together; `BitLeftShift` and `BitRightShift` move them, a
+count beyond the width taken modulo it (.NET's `<<` and `>>`, a negative value keeping its sign to the right). SQL's `<<` and `>>` fail instead,
+by a check around them: for a count that is not from 0 to the type's width less one, and to the left for a negative number and for one that
+leaves its type. `AggKind.BitAnd`, `BitOr` and `BitXor` do the same over a group's values, nulls passed over; null over none.
+
 **Decimals.** Decimals are fixed-point. A decimal value has its column's scale, so its string form carries that
 scale (2.500, not 2.5), while its value is the same.
 

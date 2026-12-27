@@ -254,7 +254,13 @@ module internal FilterLowering =
         // .NET integer division (truncated) and floating division; the engine's integer Divide is not lowered.
         | BinaryOp.TruncatedDivide
         | BinaryOp.Divide -> ValueSome ArithmeticOp.Divide
+        | BinaryOp.BitAnd -> ValueSome ArithmeticOp.And
+        | BinaryOp.BitOr -> ValueSome ArithmeticOp.Or
+        | BinaryOp.Xor -> ValueSome ArithmeticOp.Xor
         | _ -> ValueNone
+
+    /// Whether an operation is of integers alone.
+    let private isOfBits (op: BinaryOp) = op = BinaryOp.BitAnd || op = BinaryOp.BitOr || op = BinaryOp.Xor
 
     /// Whether a cast from `source` to `target` lowers: one type to itself (a decimal to no less precision: beyond a
     /// smaller one the value is null, or fails the query), integers and Float32 / Float64 among
@@ -296,6 +302,8 @@ module internal FilterLowering =
             | _ -> Typing.No
         | ScalarExpr.Binary(op, left, right) when (arithmeticOp op).IsSome ->
             match typing schema left, typing schema right with
+            | Typing.Of a, _
+            | _, Typing.Of a when isOfBits op && ValueTypes.IsFloating a -> Typing.No
             | Typing.Of a, Typing.Of b when ValueTypes.Same(a, b) && ValueTypes.IsArithmetic a -> Typing.Of a
             | Typing.Of a, Typing.Untyped
             | Typing.Untyped, Typing.Of a when ValueTypes.IsArithmetic a -> Typing.Of a
@@ -360,6 +368,7 @@ module internal FilterLowering =
                     match op with
                     | BinaryOp.TruncatedDivide -> not (ValueTypes.IsFloating t)
                     | BinaryOp.Divide -> ValueTypes.IsFloating t
+                    | _ when isOfBits op -> not (ValueTypes.IsFloating t)
                     | _ -> true
                 match fits, lowerValue columns schema t left, lowerValue columns schema t right with
                 | true, Some l, Some r -> Some(ValueNode.Arithmetic(arithmetic, l, r) :> ValueNode)

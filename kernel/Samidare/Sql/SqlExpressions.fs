@@ -116,7 +116,7 @@ module internal SqlExpressions =
 
     let private aggregateNames =
         set [ "count"; "sum"; "avg"; "min"; "max"; "stddev"; "stddev_samp"; "stddev_pop"; "variance"; "var_samp"; "var_pop"
-              "median"; "quantile_cont"; "quantile_disc"; "bool_and"; "bool_or"; "every"; "any_value"; "count_if"; "approx_count_distinct"; "array_agg"; "list"; "string_agg"; "listagg"; "group_concat"
+              "median"; "quantile_cont"; "quantile_disc"; "bool_and"; "bool_or"; "every"; "any_value"; "count_if"; "bit_and"; "bit_or"; "bit_xor"; "approx_count_distinct"; "array_agg"; "list"; "string_agg"; "listagg"; "group_concat"
               "arg_min"; "arg_max"; "min_by"; "max_by"; "mode" ]
     /// Aggregates that are a list of the group's values, or made of one: FILTER, DISTINCT and ORDER BY inside the call say which rows it is of and in which order.
     let private listNames = set [ "array_agg"; "list"; "string_agg"; "listagg"; "group_concat" ]
@@ -136,7 +136,7 @@ module internal SqlExpressions =
             [ "abs"; "round"; "upper"; "lower"; "substr"; "substring"; "left"; "right"; "concat"; "coalesce"; "nullif"; "length"; "char_length"; "isnan"; "grouping"
               "map"; "element_at"; "map_contains_key"; "map_contains"; "cardinality"; "map_keys"; "map_values"; "map_entries"; "map_from_entries"; "struct_extract"
               "character_length"; "octet_length"; "trim"; "ltrim"; "rtrim"; "replace"; "strpos"; "instr"; "lpad"; "rpad"; "reverse"; "starts_with"; "ends_with"
-              "contains"; "concat_ws"; "split_part"; "ifnull"; "greatest"; "least"
+              "contains"; "concat_ws"; "split_part"; "ifnull"; "greatest"; "least"; "xor"; "bit_count"
               "floor"; "ceil"; "ceiling"; "trunc"; "sign"; "mod"; "sqrt"; "cbrt"; "exp"; "ln"; "log"; "log10"; "log2"; "power"; "pow"; "pi"; "degrees"; "radians"
               "sin"; "cos"; "tan"; "asin"; "acos"; "atan"; "atan2"; "sinh"; "cosh"; "tanh"
               "date_trunc"; "date_part"; "datepart"; "date_diff"; "datediff"; "last_day"
@@ -827,6 +827,21 @@ module internal SqlExpressions =
             let v = bind binder operand
             expectNumeric binder operand.Span "Unary +" v
             v
+        | SqlExprKind.Unary(SqlUnaryOp.BitNot, operand) ->
+            // Every bit the other way: -x - 1 of a signed integer, the type's greatest value less x of an unsigned one.
+            let v = bind binder operand
+            match SqlTypes.classify v.Type with
+            | SqlTypeClass.Null -> nullOf LogicalTypes.Null
+            | SqlTypeClass.Integer(width, signed) ->
+                let ones =
+                    match width, signed with
+                    | _, true -> ScalarExpr.Cast(lit (LiteralValue.Int32 -1), v.Type, false)
+                    | 8, _ -> lit (LiteralValue.UInt8 Byte.MaxValue)
+                    | 16, _ -> lit (LiteralValue.UInt16 UInt16.MaxValue)
+                    | 32, _ -> lit (LiteralValue.UInt32 UInt32.MaxValue)
+                    | _ -> lit (LiteralValue.UInt64 UInt64.MaxValue)
+                value (ScalarExpr.Binary(BinaryOp.Xor, v.Expr, ones)) v.Type
+            | _ -> notOfBits binder operand.Span "~" v
 
         | SqlExprKind.Binary((SqlBinaryOp.And | SqlBinaryOp.Or) as op, left, right) ->
             // A union case's ToString goes through reflection: name the operator directly.
@@ -862,6 +877,15 @@ module internal SqlExpressions =
 
         | SqlExprKind.Binary((SqlBinaryOp.Distance | SqlBinaryOp.CosineDistance) as op, left, right) ->
             if op = SqlBinaryOp.Distance then ofVectors binder "<->" "distance" [ left; right ] else ofVectors binder "<=>" "cosine_distance" [ left; right ]
+
+        | SqlExprKind.Binary(SqlBinaryOp.Power, left, right) ->
+            let call = { Name = [ { Text = "pow"; Quoted = false; Span = span } ]; Distinct = false; Star = false; Arguments = [ left; right ]; OrderBy = []; IgnoreNulls = false; Filter = None; Over = None }
+            scalarFunction binder span "pow" call
+        | SqlExprKind.Binary((SqlBinaryOp.BitAnd | SqlBinaryOp.BitOr) as op, left, right) ->
+            let shown, irOp = if op = SqlBinaryOp.BitAnd then "&", BinaryOp.BitAnd else "|", BinaryOp.BitOr
+            ofBits binder span shown irOp (bind binder left) (bind binder right) left.Span right.Span
+        | SqlExprKind.Binary((SqlBinaryOp.ShiftLeft | SqlBinaryOp.ShiftRight) as op, left, right) ->
+            shifted binder (op = SqlBinaryOp.ShiftLeft) (bind binder left) (bind binder right) left.Span right.Span
 
         | SqlExprKind.Binary(op, left, right) -> arithmetic binder span op (bind binder left) (bind binder right) left.Span right.Span
 
@@ -1116,6 +1140,70 @@ module internal SqlExpressions =
         | _, (SqlTypeClass.Date | SqlTypeClass.Timestamp), SqlBinaryOp.Add when SqlTypes.isInteger l.Type || l.Type.Display = LogicalTypes.Duration.Display ->
             value (ScalarExpr.Function(ScalarFunction.DtOffsetBy, [ r.Expr; days l lSpan ], r.Type)) r.Type
         | _ -> numeric binder op opText l r lSpan rSpan
+
+    and private notOfBits (binder: SqlBinder) (span: SqlSpan) (shown: string) (v: SqlValue) : SqlValue =
+        let hint = if SqlTypes.classify v.Type = SqlTypeClass.Boolean then "Write AND, OR, NOT or <> for booleans." else "Convert it with CAST(... AS BIGINT)."
+        fail binder span $"'{shown}' is of the bits of integers, not of a value of type {SqlTypes.display v.Type}" (Some hint)
+
+    /// Two integers put together bit by bit, in the type that holds the values of both.
+    and private ofBits (binder: SqlBinder) (span: SqlSpan) (shown: string) (op: BinaryOp) (l: SqlValue) (r: SqlValue) (lSpan: SqlSpan) (rSpan: SqlSpan) : SqlValue =
+        for v, at in [ l, lSpan; r, rSpan ] do
+            if not (SqlTypes.isInteger v.Type || SqlTypes.isNull v.Type) then notOfBits binder at shown v |> ignore
+        // (A number written out beside an unsigned one is one of its type.)
+        let l, r = match literalsBeside [ l; r ] with [ a; b ] -> a, b | _ -> l, r
+        match SqlTypes.commonNumeric l.Type r.Type with
+        | Some common when SqlTypes.isInteger common ->
+            let a, b = convert binder lSpan l common, convert binder rSpan r common
+            value (ScalarExpr.Binary(op, a.Expr, b.Expr)) common
+        | Some _ -> fail binder span $"{SqlTypes.display l.Type} {shown} {SqlTypes.display r.Type}: no integer type holds the values of both" (Some "Cast one to the other's type.")
+        | None -> nullOf (if SqlTypes.isNull l.Type then r.Type else l.Type)
+
+    /// `x << n` and `x >> n`, of the type of x. A count that is not from 0 to the type's width less one fails the query, and so does what the type
+    /// cannot hold: a bit moved past its width, or a negative number moved to the left. (To the right a negative one keeps its sign.)
+    and private shifted (binder: SqlBinder) (left: bool) (x: SqlValue) (n: SqlValue) (xSpan: SqlSpan) (nSpan: SqlSpan) : SqlValue =
+        let shown = if left then "<<" else ">>"
+        for v, at in [ x, xSpan; n, nSpan ] do
+            if not (SqlTypes.isInteger v.Type || SqlTypes.isNull v.Type) then notOfBits binder at shown v |> ignore
+        match SqlTypes.classify x.Type with
+        | SqlTypeClass.Integer(width, signed) ->
+            let error (message: string) = { Kind = QueryErrorKind.Overflow; Message = message }
+            let long (v: int64) = lit (LiteralValue.Int64 v)
+            let asserted (min: int64) (max: int64) (few: string) (many: string) (counted: ScalarExpr) (kept: ScalarExpr) =
+                let check = { Min = min; Max = Some max; TooFew = error few; TooMany = error many }
+                ScalarExpr.Function(ScalarFunction.AssertCount check, [ counted; kept; ScalarExprOps.unguarded ], x.Type)
+            let range = $"A shift of {SqlTypes.display x.Type} is by 0 to {width - 1} bits"
+            let moved (by: ScalarExpr) (e: ScalarExpr) (toLeft: bool) = ScalarExpr.Function((if toLeft then ScalarFunction.BitLeftShift else ScalarFunction.BitRightShift), [ e; by ], x.Type)
+            let zero = ScalarExpr.Cast(lit (LiteralValue.Int32 0), x.Type, false)
+            let greatest =
+                match width, signed with
+                | 8, true -> lit (LiteralValue.Int8 SByte.MaxValue)
+                | 16, true -> lit (LiteralValue.Int16 Int16.MaxValue)
+                | 32, true -> lit (LiteralValue.Int32 Int32.MaxValue)
+                | 64, true -> lit (LiteralValue.Int64 Int64.MaxValue)
+                | 8, _ -> lit (LiteralValue.UInt8 Byte.MaxValue)
+                | 16, _ -> lit (LiteralValue.UInt16 UInt16.MaxValue)
+                | 32, _ -> lit (LiteralValue.UInt32 UInt32.MaxValue)
+                | _ -> lit (LiteralValue.UInt64 UInt64.MaxValue)
+            // Moved to the left where the bits above those that stay are none: x lies from 0 to the greatest value moved to the right.
+            let toLeft (by: ScalarExpr) (isIn: ScalarExpr option) =
+                let few, many = "A negative number is not shifted to the left", $"A number shifted to the left is beyond {SqlTypes.display x.Type}"
+                let past = ScalarExpr.Binary(BinaryOp.Gt, x.Expr, moved by greatest false)
+                let side = ScalarExpr.Conditional(ScalarExpr.Binary(BinaryOp.Lt, x.Expr, zero), long -1L, ScalarExpr.Conditional(past, long 1L, long 0L))
+                let side = match isIn with Some isIn -> ScalarExpr.Conditional(isIn, side, long 0L) | None -> side
+                asserted 0L 0L few many side (moved by x.Expr true)
+            match n.Expr with
+            | _ when SqlTypes.isNull n.Type -> nullOf x.Type
+            | ScalarExpr.Literal(LiteralValue.Int32 by) ->
+                if by < 0 || by >= width then fail binder nSpan $"{range}, not by {by}" None
+                let count = lit (LiteralValue.Int32 by)
+                value (if left then toLeft count None else moved count x.Expr false) x.Type
+            | _ ->
+                let wide = if SqlTypes.classify n.Type = SqlTypeClass.Integer(64, false) then ScalarExprOps.checkedNarrow LogicalTypes.Int64 ScalarExprOps.unguarded n.Expr else whole binder nSpan "The count of a shift" n
+                let isIn = ScalarExpr.Binary(BinaryOp.And, ScalarExpr.Binary(BinaryOp.GtEq, wide, long 0L), ScalarExpr.Binary(BinaryOp.Lt, wide, long (int64 width)))
+                let by = ScalarExpr.Cast(wide, LogicalTypes.Int32, false)
+                let kept = if left then toLeft by (Some isIn) else moved by x.Expr false
+                value (asserted 0L (int64 (width - 1)) range range wide kept) x.Type
+        | _ -> nullOf LogicalTypes.Null
 
     and private numeric (binder: SqlBinder) (op: SqlBinaryOp) (opText: string) (l: SqlValue) (r: SqlValue) (lSpan: SqlSpan) (rSpan: SqlSpan) : SqlValue =
         expectNumeric binder lSpan $"'{opText}'" l
@@ -1490,6 +1578,16 @@ module internal SqlExpressions =
             // Whether every value is true (bool_and, ISO's every) or one is (bool_or): nulls are skipped, no value is null.
             let v = expectBoolean binder span $"The argument of {name}()" (single ())
             value (agg (if name = "bool_or" then AggKind.MaxNanLargest else AggKind.MinNanLargest) v.Expr) LogicalTypes.Boolean
+        | "bit_and"
+        | "bit_or"
+        | "bit_xor" ->
+            let v = single ()
+            match SqlTypes.classify v.Type with
+            | SqlTypeClass.Null -> nullOf LogicalTypes.Null
+            // (A value that comes again changes no bit that all or any have.)
+            | SqlTypeClass.Integer _ when name = "bit_xor" -> value (agg AggKind.BitXor v.Expr) v.Type
+            | SqlTypeClass.Integer _ -> value (ScalarExpr.Aggregation((if name = "bit_and" then AggKind.BitAnd else AggKind.BitOr), Some v.Expr, false)) v.Type
+            | _ -> notOfBits binder call.Arguments.Head.Span $"{name}()" v
         | "string_agg"
         | "listagg"
         | "group_concat" ->
@@ -2399,6 +2497,16 @@ module internal SqlExpressions =
         | "mod" ->
             arity [ 2 ]
             arithmetic binder span SqlBinaryOp.Modulo args.[0] args.[1] call.Arguments.[0].Span call.Arguments.[1].Span
+        | "xor" ->
+            arity [ 2 ]
+            ofBits binder span "xor" BinaryOp.Xor args.[0] args.[1] call.Arguments.[0].Span call.Arguments.[1].Span
+        | "bit_count" ->
+            // How many bits are set, of a negative number in its own width.
+            arity [ 1 ]
+            match SqlTypes.classify args.[0].Type with
+            | SqlTypeClass.Null -> nullOf LogicalTypes.Int32
+            | SqlTypeClass.Integer _ -> value (ScalarExpr.Cast(fn ScalarFunction.BitwiseCountOnes [ args.[0].Expr ] LogicalTypes.UInt32, LogicalTypes.Int32, false)) LogicalTypes.Int32
+            | _ -> notOfBits binder call.Arguments.[0].Span "bit_count()" args.[0]
         | "sqrt" | "cbrt" | "exp" | "ln" | "log10" | "log2" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "sinh" | "cosh" | "tanh" | "degrees" | "radians" ->
             // Over DOUBLE values, as IEEE 754 has them: the root of a negative number is NaN, the logarithm of 0 -infinity.
             arity [ 1 ]

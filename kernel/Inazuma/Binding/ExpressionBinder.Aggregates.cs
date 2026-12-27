@@ -149,6 +149,7 @@ internal sealed partial class ExpressionBinder
         if (kind is AggKind.Quantile { prob: var fraction, interpolation: var method })
             return fraction is >= 0 and <= 1 && (method.IsLinear ? type is DoubleType : method.IsEquiprobable && (isNumber || type is Decimal128Type));
         if (kind.IsSum || kind.IsSumOrNull) return isNumber || type is BooleanType or Decimal128Type or DurationType;
+        if (PlanBinder.IsOfBits(kind)) return type is IntegerType;
         return PlanBinder.IsExtreme(kind) && StorageTypes.TryOf(type) is not (null or StorageType.Null);
     }
 

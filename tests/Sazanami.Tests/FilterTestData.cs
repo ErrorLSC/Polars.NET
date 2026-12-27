@@ -396,6 +396,9 @@ internal static class ValueModel
                 ArithmeticOp.Add => Wrap(x + y, type),
                 ArithmeticOp.Subtract => Wrap(x - y, type),
                 ArithmeticOp.Multiply => Wrap(x * y, type),
+                ArithmeticOp.And => x & y,
+                ArithmeticOp.Or => x | y,
+                ArithmeticOp.Xor => x ^ y,
                 _ when y == 0 => null,
                 ArithmeticOp.Divide => signed && y == -1 ? Wrap(-x, type) : Wrap(x / y, type),
                 _ => signed && y == -1 ? Int128.Zero : x % y,
@@ -457,9 +460,10 @@ internal static class ValueModel
     {
         type = ValueTypes.ValueType(types[c]);
         ValueNode node = new ValueNode.Column(c);
-        ArithmeticOp[] ops = [ArithmeticOp.Add, ArithmeticOp.Subtract, ArithmeticOp.Multiply, ArithmeticOp.Divide, ArithmeticOp.Remainder];
         for (int step = random.Next(1, 4); step > 0; step--)
         {
+            // (The bits are of integers alone.)
+            ArithmeticOp[] ops = [ArithmeticOp.Add, ArithmeticOp.Subtract, ArithmeticOp.Multiply, ArithmeticOp.Divide, ArithmeticOp.Remainder, .. type is IntegerType ? [ArithmeticOp.And, ArithmeticOp.Or, ArithmeticOp.Xor] : (ReadOnlySpan<ArithmeticOp>)[]];
             IArrowType current = type;
             int[] partners = [.. Enumerable.Range(0, types.Count).Where(i => ValueTypes.ValueType(types[i]).TypeId == current.TypeId)];
             switch (random.Next(7))

@@ -844,6 +844,8 @@ module internal SparkExpressions =
             let v = bind cx operand
             if not (isNumeric v.Type || SqlTypes.isNull v.Type) then fail cx span $"Unary + takes a number, not {display v.Type}" None
             v
+        // (The lexer refuses the others of bits, and this one with them.)
+        | SqlExprKind.Unary(SqlUnaryOp.BitNot, _) -> fail cx span "Bitwise operators are not supported: '~'" None
 
         | SqlExprKind.Binary((SqlBinaryOp.And | SqlBinaryOp.Or) as op, left, right) ->
             let what = if op = SqlBinaryOp.And then "An operand of AND" else "An operand of OR"

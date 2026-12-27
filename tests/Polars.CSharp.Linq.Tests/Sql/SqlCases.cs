@@ -638,6 +638,24 @@ public static class SqlCases
         "SELECT a.id AS l, b.id AS r FROM maps a JOIN maps b ON a.m = b.m WHERE a.id < b.id ORDER BY l, r",
     ];
 
+    /// <summary>The bits of integers (Inazuma's alone): put together, turned round, moved, counted, over the rows of a group and of a window; what binds before what.</summary>
+    public static TheoryData<string> Bits =>
+    [
+        "SELECT i, i & 3 AS a, i | 4 AS b, xor(i, 1) AS c, ~i AS d, i & NULL AS e, 5 | i & 6 AS f, i::BIGINT | 4294967296 AS g, i::TINYINT & i::SMALLINT AS h FROM num ORDER BY i",
+        "SELECT i, i << 2 AS a, i >> 1 AS b, i << i AS c, 1 >> i AS d, i::BIGINT << 40 AS e, i::UTINYINT << 4 AS f, i::USMALLINT >> i AS g FROM num WHERE i >= 0 ORDER BY i",
+        "SELECT i, i >> 1 AS a, i >> 31 AS b, i::BIGINT >> 40 AS c, i::TINYINT >> 7 AS d FROM num ORDER BY i",
+        "SELECT i, CASE WHEN i >= 0 AND i < 4 THEN i << (i + 26) END AS a, CASE WHEN i >= 0 THEN 1 << i END AS b FROM num ORDER BY i",
+        "SELECT i, bit_count(i) AS a, bit_count(i::BIGINT) AS b, bit_count(i::TINYINT) AS c, bit_count(abs(i)::UTINYINT) AS d FROM num ORDER BY i",
+        "SELECT bit_and(i) AS a, bit_or(i) AS b, bit_xor(i) AS c, bit_and(i::BIGINT) AS d, bit_or(i::TINYINT) AS e, bit_xor(i::SMALLINT) AS f, bit_or(DISTINCT i) AS g FROM num",
+        "SELECT v > 0 AS p, bit_and(i) AS a, bit_or(i) AS b, bit_xor(i) AS c, bit_and(i) FILTER (WHERE i > 2) AS d FROM num GROUP BY v > 0 ORDER BY 1",
+        "SELECT bit_and(i) AS a, bit_or(i) AS b, bit_xor(i) AS c FROM num WHERE i > 100",
+        "SELECT i, bit_or(i) OVER (PARTITION BY v > 0) AS a, bit_xor(i) OVER () AS b, bit_and(i) OVER (ORDER BY i) AS c FROM num ORDER BY i",
+        "SELECT i FROM num WHERE i & 1 = 0 AND i | 8 > 9 AND ~i < 0 ORDER BY i",
+        "SELECT 1 | 2 + 4 AS a, 1 + 2 & 1 AS b, 4 | 1 & 1 AS c, 8 >> 1 + 1 AS d, 1 | 2 = 3 AS e, ~1 + 2 AS f, ~1 & 3 AS g, -2 ** 2 AS h, 2 ** 3 ** 2 AS i, 2 * 3 ** 2 AS j, 2 ** -1 AS k",
+        "SELECT ~(200::UTINYINT) AS a, ~(200::USMALLINT) AS b, ~(200::UINTEGER) AS c, ~(200::UBIGINT) AS d, 200::UTINYINT & 15 AS e, 5::UINTEGER | -3::INTEGER AS f, 3::UINTEGER << 30 AS g, 1::UBIGINT << 63 AS h, 0 << 31 AS i",
+        "SELECT f, f ** 2 AS a, 2 ** f AS b FROM num WHERE abs(f) < 1000 ORDER BY f, i",
+    ];
+
     /// <summary>
     /// The edges of the managed engine's kernels, over the tables txt, num, days, units and casts: run by Inazuma.Tests alone
     /// (the Polars backend is not held to them).
