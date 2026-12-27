@@ -105,6 +105,14 @@ internal sealed partial class MergedRows
         /// <summary>The pairs written, which hold memory: none where the rows are left rows by right rows.</summary>
         public int Written => _run > 0 ? 0 : Rows;
 
+        // As many as the lists of the batch have on average, but for left rows as they lie.
+        public long Items(int column, int start, int length)
+        {
+            var (right, at) = _columns[column];
+            if (_inPlace && !right) return _left.Blocks.Items(at, _lefts[0] + start, length);
+            return (right ? _right : _left) is { } held ? (long)((double)held.Blocks.Items(at, 0, held.Rows) * length / held.Rows) : 0;
+        }
+
         public ColumnBlock Block(int column, int start, int length, BlockScratch scratch)
         {
             var (right, at) = _columns[column];

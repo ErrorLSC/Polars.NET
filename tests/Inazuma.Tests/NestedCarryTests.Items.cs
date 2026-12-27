@@ -355,8 +355,11 @@ public sealed partial class NestedCarryTests
         using ArrowRowBuilder<ListRow> builder = new();
         builder.AppendRange(rows);
         using RecordBatch all = builder.ExportBatch();
-        MemoryBatchSource source = new("rows", all.Schema, [all]);
+        MemoryBatchSource source = new("rows", all.Schema, [all], [("Id", new Kaminari.Sazanami.Ordering.SortKey())], DeclaredOrder.Trust);
         LogicalPlan scan = LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), source.Schema);
+        // Out of a sort and out of a merged join the rows are named one by one: they count as many items as rows of the batch have on average.
+        LogicalPlan sorted = LogicalPlan.NewSort(scan, ListModule.OfArray([new SortOrder(Col("Id"), true, false)]));
+        LogicalPlan merged = LogicalPlan.NewJoin(scan, Project(scan, ("other", Col("Id"))), ListModule.OfArray([Col("Id")]), ListModule.OfArray([Col("other")]), JoinKind.Inner, Microsoft.FSharp.Core.FSharpOption<string>.None, JoinKeyCoalescing.KeepBoth, true, true);
         ScalarExpr odd = Bin(BinaryOp.Eq, Bin(BinaryOp.Modulo, Item, Lit(LiteralValue.NewInt64(2))), Lit(LiteralValue.NewInt64(1)));
         long items = rows.Sum(static r => r.L?.Length ?? 0L);
         LogicalPlan groups = LogicalPlan.NewGroupBy(LogicalPlan.NewExplode(scan, ListModule.OfArray(["L"]), false, false), ListModule.OfArray([ScalarExpr.NewAlias(Bin(BinaryOp.Modulo, Col("Id"), Lit(LiteralValue.NewInt64(20))), "g")]),
@@ -365,6 +368,8 @@ public sealed partial class NestedCarryTests
         [
             ("of each", Project(scan, ("Id", Col("Id")), ("x", OfItems(ScalarFunction.ListEval, Col("L"), Bin(BinaryOp.Add, Item, Item)))), (int)(items / 6400)),
             ("kept", LogicalPlan.NewFilter(scan, OfItems(ScalarFunction.ListAny, Col("L"), odd)), (int)(items / 6400)),
+            ("sorted", Project(sorted, ("Id", Col("Id")), ("x", OfItems(ScalarFunction.ListEval, Col("L"), Bin(BinaryOp.Add, Item, Item)))), (int)(items / 6400) / 2),
+            ("merged", Project(merged, ("Id", Col("Id")), ("x", OfItems(ScalarFunction.ListEval, Col("L"), Bin(BinaryOp.Add, Item, Item)))), (int)(items / 6400) / 2),
             ("of a group's", Project(groups, ("g", Col("g")), ("x", OfItems(ScalarFunction.ListFilter, Col("L"), odd))), (int)(items / 6400) + 20),
             // Where a list is only looked at, or handed on, its items count nothing.
             ("counted", Project(scan, ("Id", Col("Id")), ("x", ScalarExpr.NewCast(Fn(ScalarFunction.ListLen, Col("L")), LogicalTypes.Int64, false))), 0),

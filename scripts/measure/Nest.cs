@@ -656,16 +656,40 @@ static unsafe class Nest
             // The lists made are the result.
             ("rows", Fn(ScalarFunction.ListFilter, ScalarExpr.NewColumn("l"), over)),
         ];
+        // SORT=<column>: the rows out of a sort by it (what is made of the lists then runs behind the sort).
+        LogicalPlan rowsRead = LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), source.Schema);
+        if (Environment.GetEnvironmentVariable("SORT") is { Length: > 0 } by) rowsRead = LogicalPlan.NewSort(rowsRead, Microsoft.FSharp.Collections.ListModule.OfArray([new SortOrder(ScalarExpr.NewColumn(by), true, false)]));
+        // JOIN=1: the rows out of a merged join, each with its number, which both sides come in the order of.
+        Kaminari.Inazuma.MemoryBatchSource? numbers = null;
+        if (Env("JOIN", 0) == 1)
+        {
+            long first = 0;
+            Schema numbered = new([new Field("id", Int64Type.Default, false), .. batches[0].Schema.FieldsList], null), alone = new([new Field("number", Int64Type.Default, false)], null);
+            List<RecordBatch> left = [], right = [];
+            foreach (RecordBatch batch in batches)
+            {
+                IArrowArray Ids() => new Int64Array(new ArrowBuffer.Builder<long>().AppendRange(Enumerable.Range(0, batch.Length).Select(i => first + i)).Build(PooledArrowAllocator.Instance), ArrowBuffer.Empty, batch.Length, 0, 0);
+                left.Add(new(numbered, [Ids(), .. batch.Arrays], batch.Length));
+                right.Add(new(alone, [Ids()], batch.Length));
+                first += batch.Length;
+            }
+            source = new("lists", numbered, left, [("id", new Kaminari.Sazanami.Ordering.SortKey())], Kaminari.Inazuma.DeclaredOrder.Trust);
+            numbers = new("numbers", alone, right, [("number", new Kaminari.Sazanami.Ordering.SortKey())], Kaminari.Inazuma.DeclaredOrder.Trust);
+            rowsRead = LogicalPlan.NewJoin(LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), source.Schema), LogicalPlan.NewScan(LogicalPlanSource.NewSlot(1), numbers.Schema),
+                Microsoft.FSharp.Collections.ListModule.OfArray([ScalarExpr.NewColumn("id")]), Microsoft.FSharp.Collections.ListModule.OfArray([ScalarExpr.NewColumn("number")]), JoinKind.Inner,
+                Microsoft.FSharp.Core.FSharpOption<string>.None, JoinKeyCoalescing.KeepBoth, false, false);
+        }
+        SourceBinding[] sources = numbers is null ? [SourceBinding.NewTable(source)] : [SourceBinding.NewTable(source), SourceBinding.NewTable(numbers)];
         foreach (var (name, value) in asked)
         {
-            LogicalPlan plan = LogicalPlan.NewProject(LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), source.Schema), Microsoft.FSharp.Collections.ListModule.OfArray([Tuple.Create("s",
+            LogicalPlan plan = LogicalPlan.NewProject(rowsRead, Microsoft.FSharp.Collections.ListModule.OfArray([Tuple.Create("s",
                 name == "rows" ? value : ScalarExpr.NewAggregation(AggKind.Sum, Microsoft.FSharp.Core.FSharpOption<ScalarExpr>.Some(value), false))]));
             foreach (string o in (Environment.GetEnvironmentVariable("T") ?? "1,16").Split(','))
             {
                 foreach (int block in (Environment.GetEnvironmentVariable("BLOCKS") ?? "2048,256,64").Split(',').Select(int.Parse))
                 foreach (int most in (Environment.GetEnvironmentVariable("MITEMS") ?? "1048576").Split(',').Select(int.Parse))
                 {
-                    var query = Kaminari.Inazuma.CompiledQuery.Create(plan, [SourceBinding.NewTable(source)], new(Threads: int.Parse(o), BlockRows: block, MorselItems: most));
+                    var query = Kaminari.Inazuma.CompiledQuery.Create(plan, sources, new(Threads: int.Parse(o), BlockRows: block, MorselItems: most));
                     List<double> times = [];
                     for (var w = Stopwatch.StartNew(); w.Elapsed.TotalSeconds < 2 || times.Count < 6;)
                     {

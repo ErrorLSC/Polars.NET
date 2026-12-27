@@ -196,6 +196,10 @@ internal sealed unsafe class SortedRows : IRowBlocks
 
     public int Rows { get; }
 
+    // As many as the lists of the batch have on average: which rows these are is written one by one.
+    public long Items(int column, int start, int length) =>
+        _together is null && _columns[column] is { Storage: StorageType.List, Length: > 0 and var rows, Items.Length: var items } ? (long)((double)items * length / rows) : 0;
+
     public ColumnBlock Block(int column, int start, int length, BlockScratch scratch)
     {
         ColumnBlock block = default;
