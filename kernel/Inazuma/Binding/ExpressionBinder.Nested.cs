@@ -147,7 +147,6 @@ internal sealed partial class ExpressionBinder
             {
                 int lists = Bind(sorted[0], node);
                 if (lists == None) return None;
-                // Items that are lists or structs are not put in order here yet.
                 if (ItemOf(TypeOf(lists)) is not { } item || !ListBlocks.HasOrder(StorageTypes.InBlocks(item))) return null;
                 return Made(e, OfAnySize(TypeOf(lists)), [lists], target => new ListSortStep(target, lists, f.func.IsListSort && IsTrue(sorted[1]), f.func.IsListUnique));
             }
@@ -206,7 +205,7 @@ internal sealed partial class ExpressionBinder
             }
             // [key; value; ...; guard]: off the guard's rows the map is null, and no key fails.
             case ScalarExpr.Function { func.IsMapOf: true, args: var args, returnType: LogicalType.Arrow { arrowType: MapType map } } when args.Length % 2 == 1 && args.Length > 1
-                && StorageTypes.TryOf(map.KeyField.DataType) is not null && StorageTypes.Carried(map.ValueField.DataType) is not null:
+                && StorageTypes.Carried(map.KeyField.DataType) is not null && StorageTypes.Carried(map.ValueField.DataType) is not null:
             {
                 ScalarExpr reached = args[args.Length - 1];
                 bool always = IsTrue(reached);

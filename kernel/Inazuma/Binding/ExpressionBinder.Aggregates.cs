@@ -42,8 +42,7 @@ internal sealed partial class ExpressionBinder
                 switch (step.Kind)
                 {
                     case RowStepKind.Keep when read is not BooleanType:
-                    // (Values that are lists or structs are not told apart here yet.)
-                    case RowStepKind.Once when StorageTypes.Carried(read) is not { } storage || !ListBlocks.HasOrder(storage) && storage != StorageType.Null:
+                    case RowStepKind.Once when StorageTypes.Carried(read) is null:
                         return Refused();
                     case RowStepKind.Sort when picks && !PicksBy(read):
                         return Refused();
@@ -81,7 +80,7 @@ internal sealed partial class ExpressionBinder
         IArrowType from = input == None ? NullType.Default : TypeOf(input);
         // A group's list is of the values as the blocks hold them (strings as views), whatever the plan says its items are.
         IArrowType? type = !e.kind.IsList ? TypeOf(over) : StorageTypes.Carried(from) is null ? null : new ListType(ValueTypes.AsViews(ValueTypes.ValueType(from)));
-        if (distinct && !(e.kind.IsCount && StorageTypes.TryOf(from) is not null) || !Aggregates(e.kind, from) || type is null)
+        if (distinct && !(e.kind.IsCount && StorageTypes.Carried(from) is not null) || !Aggregates(e.kind, from) || type is null)
         {
             if (whole is null) Refuse(over, node);
             else Note($"{node}: {ExactExpressions.Text(whole)}");
@@ -141,17 +140,14 @@ internal sealed partial class ExpressionBinder
 
     private static bool Aggregates(AggKind kind, IArrowType type)
     {
-        // Nothing of lists, maps and structs yet: not their count either, which reads their blocks as values.
-        if (kind.IsLen || kind.IsCount) return kind.IsLen || StorageTypes.TryOf(type) is not null;
-        // The values of a group as a list: whatever a block holds.
-        if (kind.IsList) return StorageTypes.Carried(type) is not null;
+        // How many values there are, the values of a group as a list, or one of them: whatever a block holds, lists, maps and structs too.
+        if (kind.IsLen || kind.IsCount || kind.IsList || PlanBinder.IsPick(kind)) return kind.IsLen || StorageTypes.Carried(type) is not null;
         bool isNumber = type is IntegerType or HalfFloatType or FloatType or DoubleType;
         if (kind.IsMean || kind.IsStd || kind.IsVar || kind.IsMedian) return isNumber;
         // The value a fraction of the way through the others: between two of them, of doubles, or one of them (the other ways to pick are not the engine's).
         if (kind is AggKind.Quantile { prob: var fraction, interpolation: var method })
             return fraction is >= 0 and <= 1 && (method.IsLinear ? type is DoubleType : method.IsEquiprobable && (isNumber || type is Decimal128Type));
         if (kind.IsSum || kind.IsSumOrNull) return isNumber || type is BooleanType or Decimal128Type or DurationType;
-        if (PlanBinder.IsPick(kind)) return StorageTypes.TryOf(type) is not null;
         return PlanBinder.IsExtreme(kind) && StorageTypes.TryOf(type) is not (null or StorageType.Null);
     }
 

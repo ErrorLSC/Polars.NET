@@ -304,7 +304,7 @@ internal static unsafe class NestedBlocks
 
     /// <summary>
     /// A map for each row from <paramref name="parts"/>: a key, its value, the next key, its value, ... (blocks of the
-    /// rows, the keys of one storage and the values of one, strings as views; none of lists or structs). A key that
+    /// rows, the keys of one storage and the values of one, strings as views; of lists and structs too). A key that
     /// comes again in a row keeps its first place and takes the last value (<paramref name="distinct"/>: no row has
     /// one twice, which is then not looked for). A row with a null key has no map: its bit is set in
     /// <paramref name="nullKeys"/> (null: there is no such row) and its map has no entry.

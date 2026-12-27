@@ -5,13 +5,14 @@ namespace Kaminari.Sazanami.Blocks;
 // they lie until they are taken, once, by their numbers. A null list gives a null list.
 internal static unsafe partial class ListBlocks
 {
-    /// <summary>Whether items of <paramref name="items"/> are ordered and told apart here (<see cref="Compare"/>): every kind but lists and structs.</summary>
-    public static bool HasOrder(StorageType items) => items is >= StorageType.Bit and <= StorageType.FixedBytes;
+    /// <summary>Whether items of <paramref name="items"/> are ordered and told apart here (<see cref="Compare"/>): every kind but nulls, which are one value.</summary>
+    public static bool HasOrder(StorageType items) => items != StorageType.Null;
 
     /// <summary>
     /// Value <paramref name="i"/> of <paramref name="a"/> against value <paramref name="j"/> of <paramref name="b"/> (flat
     /// blocks of one storage, or of nulls), by the rule of values inside a value: a null the smallest, numbers by their
-    /// value with every NaN one value and the largest and -0.0 as 0.0, strings and binaries by their bytes, false before true.
+    /// value with every NaN one value and the largest and -0.0 as 0.0, strings and binaries by their bytes, false before true;
+    /// lists item by item, one that ends before those it begins, structs field by field, maps as the lists of their entries (kernel/Samidare/IR/SEMANTICS.md).
     /// </summary>
     public static int Compare(in ColumnBlock a, int i, in ColumnBlock b, int j)
     {
@@ -35,6 +36,24 @@ internal static unsafe partial class ListBlocks
             case StorageType.Float64: return Floating(((double*)a.Values)[i], ((double*)b.Values)[j]);
             case StorageType.Views or StorageType.Offsets or StorageType.FixedBytes:
                 return a.Bytes(i).SequenceCompareTo(b.Bytes(j));
+            case StorageType.List:
+            {
+                int* x = (int*)a.Values, y = (int*)b.Values;
+                int count = x[i + 1] - x[i], others = y[j + 1] - y[j], from = x[i] - x[0], start = y[j] - y[0];
+                for (int k = 0; k < Math.Min(count, others); k++)
+                {
+                    int order = Compare(*a.Entries, from + k, *b.Entries, start + k);
+                    if (order != 0) return order;
+                }
+                return count.CompareTo(others);
+            }
+            case StorageType.Struct:
+                for (int f = 0; f < a.Width; f++)
+                {
+                    int order = Compare(a.Entries[f], i, b.Entries[f], j);
+                    if (order != 0) return order;
+                }
+                return 0;
             default:
                 throw new InvalidOperationException($"{a.Storage} items are not ordered.");
         }

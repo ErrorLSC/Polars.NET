@@ -328,6 +328,49 @@ public static class SqlCases
         "SELECT TRY_CAST({'a': 'x', 'b': '2'} AS STRUCT(b INTEGER, a INTEGER)) AS a, CAST({'a': [], 'b': NULL} AS STRUCT(a INTEGER[], b DATE, c INTEGER)) AS b, CAST(NULL AS STRUCT(a INTEGER)) IS NULL AS c, TRY_CAST(r AS STRUCT(a INTEGER)).a AS e FROM (SELECT {'a': s} AS r FROM t WHERE g = 1) q",
     ];
 
+    // Queries of a column of a table: <v> of <t>.
+    private static readonly string[] s_ofNestedValues =
+    [
+        "SELECT id, (SELECT <v> FROM <t> WHERE id = 1) AS a, (SELECT <v> FROM <t> WHERE id = 99) AS b FROM <t> ORDER BY id",
+        "SELECT id FROM <t> WHERE <v> = (SELECT <v> FROM <t> WHERE id = 1) ORDER BY id",
+        "SELECT id, (SELECT b.<v> FROM <t> b WHERE b.id = a.id - 3) AS c FROM <t> a WHERE id < 5 ORDER BY id",
+        "SELECT id % 2 AS g, any_value(<v>) AS a, arg_min(<v>, id) AS b FROM <t> WHERE id IN (1, 2, 4) GROUP BY 1 ORDER BY 1",
+        "SELECT id % 2 AS g, count(<v>) AS a, count(DISTINCT <v>) AS b, count(<v>) FILTER (WHERE id > 2) AS c, count(DISTINCT <v>) FILTER (WHERE id > 2) AS d, len(array_agg(DISTINCT <v>)) AS e FROM <t> GROUP BY 1 ORDER BY 1",
+        "SELECT count(<v>) AS a, count(DISTINCT <v>) AS b, len(array_agg(DISTINCT <v>)) AS c FROM <t>",
+        "SELECT id, count(<v>) OVER (PARTITION BY id % 2) AS a, count(<v>) OVER (ORDER BY id) AS b, count(<v>) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS c, count(DISTINCT <v>) OVER (PARTITION BY id % 2) AS d FROM <t> ORDER BY id",
+        "SELECT id, lag(<v>) OVER (ORDER BY id) AS a, lead(<v>, 3) OVER (ORDER BY id) AS b FROM <t> WHERE id < 5 ORDER BY id",
+        "SELECT id, first_value(<v>) OVER (PARTITION BY id % 2 ORDER BY id) AS a, last_value(<v>) OVER (ORDER BY id) AS b, first_value(<v>) OVER (PARTITION BY id % 2) IS NULL AS c FROM <t> WHERE id < 5 ORDER BY id",
+        "SELECT id FROM <t> WHERE <v> NOT IN (SELECT <v> FROM <t> WHERE id = 1) ORDER BY id",
+        "SELECT id FROM <t> WHERE <v> NOT IN (SELECT <v> FROM <t>) ORDER BY id",
+        "SELECT id, <v> IN (SELECT <v> FROM <t> WHERE id = 1) AS a, <v> NOT IN (SELECT <v> FROM <t> WHERE id < 4) AS b FROM <t> ORDER BY id",
+    ];
+
+    private static readonly string[] s_ofNestedValuesOnTheEngine =
+    [
+        "SELECT id, list_distinct([<v>, <v>]) AS a FROM <t> WHERE id IN (1, 4) AND <v> IS NOT NULL ORDER BY id",
+        "SELECT id, lag(<v> IGNORE NULLS) OVER (ORDER BY id) AS a, last_value(<v> IGNORE NULLS) OVER (ORDER BY id) AS b FROM <t> WHERE id < 5 ORDER BY id",
+        "SELECT id, count(DISTINCT <v>) OVER (ORDER BY id) AS a FROM <t> ORDER BY id",
+        "SELECT id, MAP {<v>: id}[<v>] AS a, cardinality(MAP {<v>: 1}) AS b, map_contains(MAP {<v>: 1}, (SELECT <v> FROM <t> WHERE id = 4)) AS c FROM <t> WHERE id IN (1, 4) AND <v> IS NOT NULL ORDER BY id",
+    ];
+
+    private static IEnumerable<string> Of(string[] queries, params (string Table, string Column)[] columns) =>
+        from query in queries from column in columns select query.Replace("<v>", column.Column).Replace("<t>", column.Table);
+
+    /// <summary>Values that are lists, maps and structs under the functions that take a value as it is: picked, counted, shifted, told apart, looked for in a subquery.</summary>
+    public static TheoryData<string> NestedValues => [.. Of(s_ofNestedValues, ("arrays", "a"), ("arrays", "s"), ("maps", "m"), ("structs", "k"), ("structs", "s"))];
+
+    /// <summary>
+    /// The same of lists of structs (which the Polars backend's tests do not read back), and what the managed engine alone does: windows that pass nulls over, a running count of
+    /// distinct values, a list's items each once, lists, maps and structs as keys of a map.
+    /// </summary>
+    public static TheoryData<string> NestedValuesOfTheEngine =>
+    [
+        .. Of(s_ofNestedValues, ("structs", "items")),
+        .. Of(s_ofNestedValuesOnTheEngine, ("arrays", "a"), ("arrays", "s"), ("maps", "m"), ("structs", "k"), ("structs", "s"), ("structs", "items")),
+        "SELECT list_sort([[3], [1, 2], [], [1]]) AS a",
+        "SELECT map_keys(MAP {[1, 2]: 'a', [1]: 'b'}) AS a, MAP {{'x': 1}: 'a', {'x': 2}: 'b'}[{'x': 2}] AS b",
+    ];
+
     /// <summary>Maps (table maps): subscripts, MAP {k: v}, CAST to MAP(K, V), cardinality, map_contains, and = entry by entry in the entries' order.</summary>
     public static TheoryData<string> Maps =>
     [

@@ -996,6 +996,13 @@ public sealed partial class NestedCarryTests
                 ("SELECT id, CAST(count(*) OVER (PARTITION BY m) AS BIGINT) AS c FROM w", false),
                 ("SELECT id, CAST(row_number() OVER (PARTITION BY l ORDER BY id) AS BIGINT) AS r FROM w", false),
                 ("SELECT id, CAST(rank() OVER (PARTITION BY id % 2 ORDER BY o) AS BIGINT) AS r FROM w", false),
+                // Picked by each group's number, however the rows are shared out and the tables merged; counted, and each once.
+                ("SELECT id % 7 AS g, <m>, <l>, <s>, <o> FROM (SELECT id % 7 AS id, arg_min(m, id) AS m, max_by(l, id) AS l, any_value(s ORDER BY id) AS s, any_value(o ORDER BY id DESC) AS o FROM w GROUP BY id % 7) x", false),
+                ("SELECT id, <m>, <l>, <s>, <o> FROM (SELECT id - id % 3 AS id, max_by(m, id) AS m, any_value(l ORDER BY id DESC) AS l, arg_min(s, id) AS s, arg_max(o, id) AS o FROM w GROUP BY id - id % 3) x", false),
+                ("SELECT <m>, <l>, <s>, <o> FROM (SELECT any_value(m ORDER BY id DESC) AS m, arg_max(l, id) AS l, arg_max(s, id) AS s, arg_min(o, id) AS o FROM w) x", false),
+                ("SELECT id % 7 AS g, CAST(count(m) AS BIGINT) AS a, CAST(count(DISTINCT m) AS BIGINT) AS b, CAST(count(DISTINCT s) AS BIGINT) AS c, CAST(len(array_agg(DISTINCT l)) AS BIGINT) AS d, CAST(len(array_agg(DISTINCT s)) AS BIGINT) AS e FROM w GROUP BY id % 7", false),
+                ("SELECT id, <m>, <l>, <s>, <o> FROM (SELECT id, lag(m) OVER (ORDER BY id) AS m, first_value(l) OVER (PARTITION BY id % 9 ORDER BY id) AS l, any_value(s ORDER BY id) OVER (PARTITION BY id % 9) AS s, lead(o, 2) OVER (PARTITION BY id % 4 ORDER BY id) AS o FROM w) x", false),
+                ("SELECT id FROM w WHERE l NOT IN (SELECT l2 FROM w WHERE id < 3 AND l2 IS NOT NULL)", false),
                 // Above rows that come sorted by the key: none of it leans on that order.
                 ("SELECT <m>, CAST(count(*) AS BIGINT) AS c FROM (SELECT * FROM w ORDER BY m) x GROUP BY m", false),
                 ("SELECT <o>, CAST(count(*) AS BIGINT) AS c FROM (SELECT * FROM w ORDER BY o) x GROUP BY o", false),
@@ -1869,21 +1876,16 @@ public sealed partial class NestedCarryTests
     public void NestedValuesUnderFunctionsNotDoneYet_AreRefusedByName()
     {
         using Table table = new(new Random(1), 10, 0);
-        ScalarExpr n = Col("n0"), first = ScalarExpr.NewAggregation(AggKind.First, FSharpOption<ScalarExpr>.Some(n), false);
+        ScalarExpr n = Col("n0"), greatest = ScalarExpr.NewAggregation(AggKind.Max, FSharpOption<ScalarExpr>.Some(n), false);
         (string Part, LogicalPlan Plan)[] refused =
         [
-            ("GroupBy: ", LogicalPlan.NewGroupBy(table.Scan(), ListModule.OfArray([Col("k")]), ListModule.OfArray([Tuple.Create("f", first)]), FSharpOption<ScalarExpr>.None, false)),
+            ("GroupBy: ", LogicalPlan.NewGroupBy(table.Scan(), ListModule.OfArray([Col("k")]), ListModule.OfArray([Tuple.Create("f", greatest)]), FSharpOption<ScalarExpr>.None, false)),
             // Values of two types are not chosen among.
             ("Project: ", Project(table.Scan(), ("c", ScalarExpr.NewConditional(Below(5), n, Col("n3"))))),
             ("Filter: ", LogicalPlan.NewFilter(table.Scan(), Bin(BinaryOp.Lt, n, n))),
             ("Filter: ", LogicalPlan.NewFilter(table.Scan(), Bin(BinaryOp.Eq, n, Col("n3")))),
             ("Project: ", Project(table.Scan(), ("c", Fn(ScalarFunction.MapLen, n)))),
             ("Project: ", Project(table.Scan(), ("c", Fn(ScalarFunction.ListGet, n, Col("n3"))))),
-            ("GroupBy: ", LogicalPlan.NewGroupBy(table.Scan(), ListModule.OfArray([Col("k")]), ListModule.OfArray([Tuple.Create("c", ScalarExpr.NewAggregation(AggKind.Count, FSharpOption<ScalarExpr>.Some(n), false))]), FSharpOption<ScalarExpr>.None, false)),
-            ("GroupBy: ", LogicalPlan.NewGroupBy(table.Scan(), ListModule.OfArray([Col("k")]), ListModule.OfArray([Tuple.Create("c", ScalarExpr.NewAggregation(AggKind.Count, FSharpOption<ScalarExpr>.Some(n), true))]), FSharpOption<ScalarExpr>.None, false)),
-            ("", WithColumns(table.Scan(), ("c", Over(ScalarExpr.NewAggregation(AggKind.Count, FSharpOption<ScalarExpr>.Some(n), false), [Col("k")])))),
-            ("", WithColumns(table.Scan(), ("c", Over(first, [Col("k")], [(Col("id"), false, false)])))),
-            ("", WithColumns(table.Scan(), ("c", Over(Fn(ScalarFunction.Shift, n, Int(1)), [Col("k")], [(Col("id"), false, false)])))),
             ("Project: ", Project(table.Scan(), ("c", ScalarExpr.NewCast(n, LogicalTypes.String, false)))),
             ("Project: ", Project(table.Scan(), ("c", ScalarExpr.NewCast(Col("sel"), LogicalType.NewArrow(NestedArrays.Types[0]), false)))),
             ("Project: ", Project(table.Scan(), ("c", ScalarExpr.NewCast(n, LogicalType.NewArrow(NestedArrays.Types[3]), false)))),
@@ -1900,9 +1902,7 @@ public sealed partial class NestedCarryTests
             ("Project: ", Project(table.Scan(), ("c", Fn(ScalarFunction.NewListJoin(false), Col("n3"), Lit(LiteralValue.NewString(",")))))),
             ("Project: ", Project(table.Scan(), ("c", Fn(ScalarFunction.NewListContains(true), n, Col("sel"))))),
             ("Project: ", Project(table.Scan(), ("c", Fn(ScalarFunction.ListOf, Col("id"), Col("sel"))))),
-            // Items that are structs or lists are not put in order yet; two lists of other items are not put together.
-            ("Project: ", Project(table.Scan(), ("c", Fn(ScalarFunction.ListSort, Col("n6"), Lit(LiteralValue.NewBool(false)))))),
-            ("Project: ", Project(table.Scan(), ("c", Fn(ScalarFunction.ListUnique, Col("n7"))))),
+            // Two lists of other items are not put together.
             ("Project: ", Project(table.Scan(), ("c", Fn(ScalarFunction.ListUnion, n, Col("n9"))))),
             ("Project: ", Project(table.Scan(), ("c", Fn(ScalarFunction.ListHead, n, Lit(LiteralValue.NewString("2")))))),
             // Structs of the same fields in another order are other types; a field a struct has not is no field.

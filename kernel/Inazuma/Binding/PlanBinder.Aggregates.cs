@@ -185,8 +185,7 @@ internal sealed partial class PlanBinder
                 {
                     // By a condition alone, or in one order of keys that are compared as the rows come, the rows are taken as they come: no
                     // value but that of the row a group goes by is kept, and of an order the keys of that row.
-                    // (A list, a map or a struct is no value kept by a group's number: it is an item of the list below.)
-                    if (rows.Steps is [] or [{ Kind: RowStepKind.Sort }] && input.Expressions.TypeOf(rows.Value, input.Scope, node) is { } held && StorageTypes.TryOf(held) is not null
+                    if (rows.Steps is [] or [{ Kind: RowStepKind.Sort }] && input.Expressions.TypeOf(rows.Value, input.Scope, node) is { } held && StorageTypes.Carried(held) is not null
                         && rows.Steps.SelectMany(static s => s.Of).All(k => k.Expr is ScalarExpr.Literal || input.Expressions.TypeOf(k.Expr, input.Scope, node) is { } type && ExpressionBinder.PicksBy(type)))
                     {
                         SortOrder[] by = KeysWhere(rows.Condition, rows.Steps.SelectMany(static s => s.Of), ordering: true);

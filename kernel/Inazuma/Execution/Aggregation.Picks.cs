@@ -26,7 +26,7 @@ internal sealed unsafe partial class AggregateTable
         // The keys of the row a group goes by are kept as its values are, and written with them.
         for (int k = 0; k < by.Length; k++)
         {
-            picked.Keys[k] = ValueSlots.Create(StorageTypes.InBlocks(by[k].Type));
+            picked.Keys[k] = ValueSlots.Create(by[k].Type);
             picked.Values.Add((by[k].Register, _values.Count));
             _values.Add(picked.Keys[k]);
         }

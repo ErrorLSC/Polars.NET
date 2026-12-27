@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Runtime.CompilerServices;
+using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Builders;
 using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Filters;
@@ -12,7 +13,16 @@ namespace Kaminari.Sazanami.Blocks;
 /// </summary>
 internal abstract unsafe class ValueSlots : IDisposable
 {
-    /// <summary>Slots for values stored as <paramref name="storage"/> (strings and binaries: <see cref="TextSlots"/>).</summary>
+    /// <summary>Slots for values of <paramref name="type"/>, lists, maps and structs too (<see cref="ListSlots"/>, <see cref="StructSlots"/>).</summary>
+    public static ValueSlots Create(IArrowType type) => type switch
+    {
+        MapType map => new ListSlots(map.KeyValueType),
+        ListType or LargeListType or FixedSizeListType => new ListSlots(((NestedType)type).Fields[0].DataType),
+        StructType fields => new StructSlots([.. fields.Fields.Select(static f => Create(f.DataType))]),
+        _ => Create(StorageTypes.InBlocks(type)),
+    };
+
+    /// <summary>Slots for values stored as <paramref name="storage"/>, which are no lists or structs (strings and binaries: <see cref="TextSlots"/>).</summary>
     public static ValueSlots Create(StorageType storage) => storage switch
     {
         StorageType.Null => new NoSlots(),
@@ -29,8 +39,8 @@ internal abstract unsafe class ValueSlots : IDisposable
         },
     };
 
-    /// <summary>The bytes of long strings it holds memory for, lost ones among them.</summary>
-    public virtual int BytesUsed => 0;
+    /// <summary>The bytes of long strings and of the items of lists it holds memory for, lost ones among them.</summary>
+    public virtual long BytesUsed => 0;
 
     /// <summary>1 for a slot with a value, 0 for one that is null.</summary>
     protected NativeArray<byte> Valid { get; } = new();
@@ -52,11 +62,11 @@ internal abstract unsafe class ValueSlots : IDisposable
         if (taken.Storage == StorageType.Null) for (int i = 0; i < count; i++) valid[slots[i]] = 0;
         else if (taken.Valid == null) for (int i = 0; i < count; i++) valid[slots[i]] = 1;
         else for (int i = 0; i < count; i++) valid[slots[i]] = (byte)(taken.Valid[i >> 6] >> (i & 63) & 1);
-        if (taken.Storage != StorageType.Null) Write(taken, slots);
+        if (taken.Storage != StorageType.Null) Write(taken, slots, scratch);
     }
 
     /// <summary>The values of a flat block into the slots; what a null leaves there does not matter.</summary>
-    protected abstract void Write(in ColumnBlock values, int* slots);
+    protected abstract void Write(in ColumnBlock values, int* slots, BlockScratch scratch);
 
     /// <summary>Copies slot <c>from[i]</c> of <paramref name="other"/>, of the same storage, into slot <c>slots[i]</c>.</summary>
     public virtual void Set(ValueSlots other, int* from, int* slots, int count)
@@ -91,6 +101,19 @@ internal abstract unsafe class ValueSlots : IDisposable
         return block;
     }
 
+    /// <summary>The <paramref name="count"/> slots <paramref name="slots"/> names, in any order, as a flat block: until a slot is set.</summary>
+    public ColumnBlock Read(int* slots, int count, BlockScratch scratch)
+    {
+        ColumnBlock block = Values(slots, count, scratch);
+        if (block.Storage == StorageType.Null) return block;
+        // (Every byte is written.)
+        byte* ones = scratch.RentPointer<byte>(count), valid = Valid.Pointer;
+        for (int i = 0; i < count; i++) ones[i] = valid[slots[i]];
+        ReadOnlySpan<byte> all = new(ones, count);
+        if (all.Contains((byte)0)) block.Valid = Bits(all, scratch);
+        return block;
+    }
+
     /// <summary>Whether a slot holds a value.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public bool Has(int slot) => Valid.Pointer[slot] != 0;
@@ -103,6 +126,9 @@ internal abstract unsafe class ValueSlots : IDisposable
     public virtual ColumnBlock Raw(int* slots, int some, int count, BlockScratch scratch) => Values(0, count, scratch);
 
     protected abstract ColumnBlock Values(int start, int length, BlockScratch scratch);
+
+    /// <summary>The values alone of the slots named.</summary>
+    protected abstract ColumnBlock Values(int* slots, int count, BlockScratch scratch);
 
     private static ulong* Bits(ReadOnlySpan<byte> ones, BlockScratch scratch)
     {
@@ -122,9 +148,11 @@ internal abstract unsafe class ValueSlots : IDisposable
     /// <summary>Of a column that holds no value.</summary>
     private sealed class NoSlots : ValueSlots
     {
-        protected override void Write(in ColumnBlock values, int* slots) => throw new ArgumentException($"{values.Storage} values in a column of nulls.");
+        protected override void Write(in ColumnBlock values, int* slots, BlockScratch scratch) => throw new ArgumentException($"{values.Storage} values in a column of nulls.");
 
         protected override ColumnBlock Values(int start, int length, BlockScratch scratch) => ColumnBlock.Nulls(length);
+
+        protected override ColumnBlock Values(int* slots, int count, BlockScratch scratch) => ColumnBlock.Nulls(count);
     }
 
     private sealed class BitSlots : ValueSlots
@@ -138,7 +166,7 @@ internal abstract unsafe class ValueSlots : IDisposable
             _ones.AsSpan(from, to - from).Clear();
         }
 
-        protected override void Write(in ColumnBlock values, int* slots)
+        protected override void Write(in ColumnBlock values, int* slots, BlockScratch scratch)
         {
             ulong* bits = (ulong*)values.Values;
             for (int i = 0; i < values.Length; i++) _ones.At(slots[i]) = (byte)(bits[i >> 6] >> (i & 63) & 1);
@@ -171,6 +199,13 @@ internal abstract unsafe class ValueSlots : IDisposable
 
         protected override ColumnBlock Values(int start, int length, BlockScratch scratch) => ColumnBlock.Flat(StorageType.Bit, Bits(_ones.AsSpan(start, length), scratch), null, length);
 
+        protected override ColumnBlock Values(int* slots, int count, BlockScratch scratch)
+        {
+            byte* ones = scratch.RentPointer<byte>(count);
+            for (int i = 0; i < count; i++) ones[i] = _ones.At(slots[i]);
+            return ColumnBlock.Flat(StorageType.Bit, Bits(new(ones, count), scratch), null, count);
+        }
+
         // The bits of the slots named alone are written (the memory is not zeroed): no other is read.
         public override ColumnBlock Raw(int* slots, int some, int count, BlockScratch scratch)
         {
@@ -202,7 +237,7 @@ internal abstract unsafe class ValueSlots : IDisposable
             _values.AsSpan(from, to - from).Clear(); // a null's number may be computed with
         }
 
-        protected override void Write(in ColumnBlock values, int* slots)
+        protected override void Write(in ColumnBlock values, int* slots, BlockScratch scratch)
         {
             T* from = (T*)values.Values, to = _values.Pointer;
             for (int i = 0; i < values.Length; i++) to[slots[i]] = from[i];
@@ -235,6 +270,13 @@ internal abstract unsafe class ValueSlots : IDisposable
 
         protected override ColumnBlock Values(int start, int length, BlockScratch scratch) => ColumnBlock.Flat(storage, _values.Pointer + start, null, length);
 
+        protected override ColumnBlock Values(int* slots, int count, BlockScratch scratch)
+        {
+            T* from = _values.Pointer, to = scratch.RentPointer<T>(count);
+            for (int i = 0; i < count; i++) to[i] = from[slots[i]];
+            return ColumnBlock.Flat(storage, to, null, count);
+        }
+
         public override void Dispose()
         {
             base.Dispose();
@@ -261,7 +303,7 @@ internal sealed unsafe class TextSlots(int most) : ValueSlots
     private int _count;
     private NativeArray<byte>?[] _parts = []; // once it is put together of parts: the bytes of each
 
-    public override int BytesUsed => _used;
+    public override long BytesUsed => _used;
 
     public override void Grow(int from, int to)
     {
@@ -271,7 +313,7 @@ internal sealed unsafe class TextSlots(int most) : ValueSlots
         _count = to;
     }
 
-    protected override void Write(in ColumnBlock values, int* slots)
+    protected override void Write(in ColumnBlock values, int* slots, BlockScratch scratch)
     {
         for (int i = 0; i < values.Length; i++) Write(slots[i], Valid.At(slots[i]) != 0 ? values.Bytes(i) : default);
     }
@@ -476,6 +518,15 @@ internal sealed unsafe class TextSlots(int most) : ValueSlots
         block.Buffers = scratch.RentPointer<BytesBuffer>(block.BufferCount);
         block.Buffers[0] = new(_bytes.Pointer, _used);
         for (int p = 0; p < _parts.Length; p++) block.Buffers[p] = _parts[p] is { } bytes ? new(bytes.Pointer, bytes.Capacity) : default;
+        return block;
+    }
+
+    protected override ColumnBlock Values(int* slots, int count, BlockScratch scratch)
+    {
+        ColumnBlock block = Values(0, count, scratch);
+        Int128* views = scratch.RentPointer<Int128>(count);
+        for (int i = 0; i < count; i++) views[i] = _views.At(slots[i]);
+        block.Values = views;
         return block;
     }
 

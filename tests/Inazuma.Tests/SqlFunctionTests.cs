@@ -10,8 +10,7 @@ namespace Inazuma.Tests;
 
 /// <summary>
 /// The SQL front end's functions and forms on this engine: the queries the Polars backend is tested with
-/// (<see cref="SqlCases"/>) give DuckDB's rows over the same Parquet tables. What the engine does not run yet (maps as
-/// keys) is refused by name.
+/// (<see cref="SqlCases"/>) give DuckDB's rows over the same Parquet tables.
 /// </summary>
 public sealed class SqlFunctionTests : IClassFixture<SqlFunctionTests.SqlData>
 {
@@ -49,6 +48,8 @@ public sealed class SqlFunctionTests : IClassFixture<SqlFunctionTests.SqlData>
     [MemberData(nameof(SqlCases.Vectors), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.Unsigned), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.Structs), MemberType = typeof(SqlCases))]
+    [MemberData(nameof(SqlCases.NestedValues), MemberType = typeof(SqlCases))]
+    [MemberData(nameof(SqlCases.NestedValuesOfTheEngine), MemberType = typeof(SqlCases))]
     public void GivesDuckDBsRows(string sql)
     {
         List<object?[]> actual = Rows(sql);

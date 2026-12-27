@@ -1317,6 +1317,7 @@ module internal SqlExpressions =
         | "max" ->
             let v = single ()
             match SqlTypes.classify v.Type with
+            | SqlTypeClass.Map _
             | SqlTypeClass.List _
             | SqlTypeClass.Struct _
             | SqlTypeClass.Other -> fail binder span $"{name}() cannot order values of type {SqlTypes.display v.Type}" None

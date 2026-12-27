@@ -256,7 +256,7 @@ internal sealed unsafe partial class AggregateTable : IPartialGathering, IRowBlo
         if (aggregate.Picks)
         {
             PickedBy(kind.IsLast || kind.IsLastNonNull, kind.IsFirstNonNull || kind.IsLastNonNull ? input : -1, keep, steps is [{ Kind: RowStepKind.Sort, Columns: var by }] ? by : []).Values.Add((input, _values.Count));
-            _values.Add(ValueSlots.Create(storage));
+            _values.Add(ValueSlots.Create(aggregate.InputType));
             return _values.Count - 1;
         }
         int known = _extremes.FindIndex(e => e.Input == input && e.Kind.Equals(kind));

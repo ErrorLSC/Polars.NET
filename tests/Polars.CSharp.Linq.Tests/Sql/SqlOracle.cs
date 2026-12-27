@@ -168,6 +168,8 @@ public static class SqlOracle
         if (e is null || a is null) return e is null && a is null;
         // Structs: field by field, in order.
         if (e is Dictionary<string, object?> fields) return Same(fields.Values.ToArray(), a is Dictionary<string, object?> given ? given.Values.ToArray() : a);
+        // An entry of a map, as the list of its key and its value.
+        (e, a) = (Entry(e), Entry(a));
         // Lists: item by item.
         if (e is not string && a is not string && e is System.Collections.IEnumerable expected && a is System.Collections.IEnumerable actual)
         {
@@ -194,6 +196,9 @@ public static class SqlOracle
         if (IsExact(e) && IsExact(a)) return ToDecimal(e) == ToDecimal(a);
         return Equals(Normalize(e), Normalize(a));
     }
+
+    static object Entry(object v) => v.GetType() is { IsGenericType: true } type && type.GetGenericTypeDefinition() == typeof(KeyValuePair<,>)
+        ? (object?[])[type.GetProperty("Key")!.GetValue(v), type.GetProperty("Value")!.GetValue(v)] : v;
 
     static decimal ToDecimal(object v) => v switch
     {

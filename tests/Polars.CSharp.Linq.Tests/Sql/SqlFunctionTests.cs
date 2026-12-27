@@ -20,6 +20,7 @@ public class SqlFunctionTests
     [MemberData(nameof(SqlCases.Vectors), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.Unsigned), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.Structs), MemberType = typeof(SqlCases))]
+    [MemberData(nameof(SqlCases.NestedValues), MemberType = typeof(SqlCases))]
     public void Gives_DuckDBs_rows(string sql)
     {
         var (dir, catalog) = SqlEndToEndTests.Data.Value;

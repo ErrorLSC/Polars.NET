@@ -22,7 +22,7 @@ kernel that must handle offsets, dictionaries and constants itself.
 | Decimal arithmetic, rescaling, rounding to places, and casts between decimals, integers and floating values, the rows without room for their value named | `DecimalBlocks` |
 | Numbers added up or their extremes picked, over a block or by the group of each row; nulls counted | `AggregateKernels` (`Values`, `Sum`, `Add`, `AddCarrying`, `Pick`, `CountNulls`) |
 | Variances: of a block or by the group of each row, and of pieces put together | `Deviation`, `AggregateKernels.Deviate` |
-| Values of some rows kept by number (one of each group, say) and replaced; the least or greatest string of each | `ValueSlots`, `TextSlots` |
+| Values of some rows kept by number (one of each group, say) and replaced; the least or greatest string of each | `ValueSlots`, `TextSlots`; of lists, maps and structs `ListSlots`, `StructSlots` |
 | The first or the last row of each group, whatever the order blocks come in | `RowPlaces` |
 | Rows in memory to read by blocks, whoever holds them; something that takes blocks of rows, or some rows of them | `IRowBlocks`, `IBlockSink`, `ISelectingBlockSink` |
 | Many rows taken in an order of their own, of several columns | `InterleavedRows` (`MayPay`, `AreScattered`, `Take`); of few rows or columns `BlockKernels.Take` |

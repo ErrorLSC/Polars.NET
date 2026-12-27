@@ -1,7 +1,11 @@
 using System.Text;
+using Apache.Arrow;
+using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Builders;
 using Kaminari.Sazanami.Blocks;
 using Kaminari.Sazanami.Buffers;
+using Polars.TestSupport;
+using Array = System.Array;
 
 namespace Sazanami.Tests;
 
@@ -117,6 +121,120 @@ public sealed unsafe class ValueSlotsTests
             for (int p = 0, at = 0; p < parts.Count; at += counts[p++]) whole.Put(parts[p], p, counts[p], at);
             foreach (TextSlots slots in parts) slots.Dispose();
             Assert.Equal(expected, Read(whole, expected.Count, scratch));
+        }
+    }
+
+    /// <summary>Lists, maps and structs of every kind, set, replaced, copied, put in order and together of parts, against the rows' texts.</summary>
+    [Fact]
+    public void NestedValues_SetReplacedMergedAndPutTogether()
+    {
+        foreach (var (t, type) in NestedArrays.Types.Index())
+        {
+            for (int round = 0; round < 12; round++)
+            {
+                Random random = new(1000 * t + round);
+                using BlockScratch scratch = new();
+                List<ValueSlots> parts = [];
+                List<int> counts = [];
+                List<string> expected = [];
+                for (int part = random.Next(1, 4); part > 0; part--)
+                {
+                    ValueSlots slots = ValueSlots.Create(type);
+                    parts.Add(slots);
+                    string[] model = [];
+                    for (int step = random.Next(1, 10); step > 0; step--)
+                    {
+                        int before = model.Length, grown = before + random.Next(30);
+                        slots.Grow(before, grown);
+                        Array.Resize(ref model, grown);
+                        model.AsSpan(before).Fill("null");
+                        if (grown == 0) continue;
+                        IArrowArray rows = NestedArrays.Make(random, type, random.Next(1, 90));
+                        using ArrowBlocks blocks = new();
+                        blocks.Open([rows], views: true);
+                        ColumnBlock block = blocks.Block(0, 0, rows.Length, scratch);
+                        // (A slot may be named twice: the last one counts.)
+                        int[] taken = [.. Enumerable.Range(0, rows.Length).Where(_ => random.Next(3) == 0)], to = [.. taken.Select(_ => random.Next(grown))];
+                        fixed (int* from = taken, target = to)
+                        {
+                            if (random.Next(2) == 0) slots.Set(block, from, target, taken.Length, scratch);
+                            else
+                            {
+                                using ValueSlots other = ValueSlots.Create(type);
+                                other.Grow(0, rows.Length);
+                                int[] every = [.. Enumerable.Range(0, rows.Length)];
+                                fixed (int* all = every) other.Set(block, all, all, rows.Length, scratch);
+                                slots.Set(other, from, target, taken.Length);
+                            }
+                        }
+                        for (int i = 0; i < taken.Length; i++) model[to[i]] = NestedArrays.Render(rows, taken[i]);
+                        Assert.Equal(model, Rendered(slots, type, model.Length, scratch));
+                    }
+                    if (random.Next(2) == 0 && model.Length > 0)
+                    {
+                        int[] order = [.. Enumerable.Range(0, model.Length)];
+                        random.Shuffle(order);
+                        slots.Reorder(order);
+                        model = [.. order.Select(o => model[o])];
+                        Assert.Equal(model, Rendered(slots, type, model.Length, scratch));
+                    }
+                    expected.AddRange(model);
+                    counts.Add(model.Length);
+                }
+                using ValueSlots whole = ValueSlots.Create(type);
+                whole.Reserve(expected.Count + 1, parts.Count);
+                for (int p = 0, at = 0; p < parts.Count; at += counts[p++]) whole.Put(parts[p], p, counts[p], at);
+                foreach (ValueSlots slots in parts) slots.Dispose();
+                Assert.Equal(expected, Rendered(whole, type, expected.Count, scratch));
+                int[] mixed = [.. Enumerable.Range(0, expected.Count)];
+                random.Shuffle(mixed);
+                whole.Reorder(mixed);
+                Assert.Equal(mixed.Select(m => expected[m]), Rendered(whole, type, expected.Count, scratch));
+            }
+        }
+    }
+
+    private static string[] Rendered(ValueSlots slots, IArrowType type, int count, BlockScratch scratch)
+    {
+        using BlockAppender appender = new(new Schema([new Field("v", type, true)], null));
+        for (int start = 0; start < count; start += 20) appender.Append([slots.Read(start, Math.Min(20, count - start), scratch)], Math.Min(20, count - start), scratch, share: false);
+        using RecordBatch batch = appender.Take();
+        return [.. Enumerable.Range(0, count).Select(i => NestedArrays.Render(batch.Column(0), i))];
+    }
+
+    /// <summary>Lists replaced over and over take room for those that are there, not for all that were; and more items than there may be are refused.</summary>
+    [Fact]
+    public void TheItemsOfReplacedLists_AreWonBack()
+    {
+        ListType type = new(Int32Type.Default);
+        using ListSlots slots = new(Int32Type.Default, most: 1000);
+        slots.Grow(0, 20);
+        string[] model = [.. Enumerable.Repeat("null", 20)];
+        Random random = new(7);
+        for (int i = 0; i < 500; i++)
+        {
+            int[] to = [random.Next(20)];
+            string row = Set(to);
+            model[to[0]] = row;
+        }
+        using (BlockScratch scratch = new()) Assert.Equal(model, Rendered(slots, type, 20, scratch));
+        Assert.InRange(slots.Room, 1, 500);
+        slots.Clear();
+        slots.Grow(0, 2000);
+        Assert.Contains("more than 1000 items", Assert.Throws<NotSupportedException>(() =>
+        {
+            for (int slot = 0; slot < 2000; slot++) Set([slot]);
+        }).Message);
+
+        string Set(int[] to)
+        {
+            using BlockScratch scratch = new();
+            using ArrowBlocks blocks = new();
+            IArrowArray rows = NestedArrays.Make(random, type, 1);
+            blocks.Open([rows], views: true);
+            int row = 0;
+            fixed (int* target = to) slots.Set(blocks.Block(0, 0, 1, scratch), &row, target, 1, scratch);
+            return NestedArrays.Render(rows, 0);
         }
     }
 

@@ -128,8 +128,8 @@ module internal SqlTypes =
 
     /// The map type of these key and value types (keys never null).
     let mapOf (key: LogicalType) (value: LogicalType) : LogicalType option =
-        match key, LogicalTypes.tryArrow value with
-        | LogicalType.Arrow k, Some v -> Some(LogicalType.Arrow(MapType(Apache.Arrow.Field("key", k, false), Apache.Arrow.Field("value", v, true))))
+        match LogicalTypes.tryArrow key, LogicalTypes.tryArrow value with
+        | Some k, Some v -> Some(LogicalType.Arrow(MapType(Apache.Arrow.Field("key", k, false), Apache.Arrow.Field("value", v, true))))
         | _ -> None
 
     /// The decimal holding every value of an integer type.

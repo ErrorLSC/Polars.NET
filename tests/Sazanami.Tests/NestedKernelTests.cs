@@ -39,6 +39,29 @@ public unsafe class NestedKernelTests
         return [.. Enumerable.Range(0, batch.Length).Select(i => Render(batch.Column(0), i))];
     }
 
+    /// <summary>Two values where they lie compare as the rule of lists, maps and structs as values says.</summary>
+    [Fact]
+    public void Values_CompareByTheRule()
+    {
+        foreach (var (t, type) in Types.Index())
+        {
+            Random random = new(t);
+            IArrowArray a = Make(random, type, 60), b = Make(random, type, 60);
+            using ArrowBlocks blocks = new();
+            using BlockScratch scratch = new();
+            blocks.Open([a, b], views: true);
+            ColumnBlock x = blocks.Block(0, 5, 50, scratch), y = blocks.Block(1, 5, 50, scratch);
+            for (int i = 0; i < 50; i++)
+            {
+                for (int j = 0; j < 50; j++)
+                {
+                    Assert.Equal(Compare(Model(a, 5 + i), Model(b, 5 + j)), Math.Sign(ListBlocks.Compare(x, i, y, j)));
+                    Assert.Equal(Compare(Model(a, 5 + i), Model(a, 5 + j)), Math.Sign(ListBlocks.Compare(x, i, x, j)));
+                }
+            }
+        }
+    }
+
     private static (int Start, int Count) Range(IArrowArray lists, int i) => lists switch
     {
         LargeListArray l => ((int)l.ValueOffsets[i], (int)l.GetValueLength(i)),
