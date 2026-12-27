@@ -26,17 +26,10 @@ cast to object	Elements	elements as Object
 chunk	Elements	chunks of rows (arrays)
 group join groups	ClientEvaluation	Failed projection bindings
 groups themselves	Elements	groups of rows (IGrouping)
-list All predicate	Engine	Filter: there is no column ''
-list Any predicate	Engine	Filter: there is no column ''
-list Count predicate	Engine	Project: there is no column ''
 list Except	ClientEvaluation	a step of it is not one the engine has, or reads what an earlier such step made. The steps that are not the engine's
 list FirstOrDefault() of texts	Method	Project: UDF:FirstOrDefault(col("Names")) (over LargeList<StringView>)
 list Intersect	ClientEvaluation	a step of it is not one the engine has, or reads what an earlier such step made. The steps that are not the engine's
-list Min nullable double	Engine	Project: there is no column ''
-list Select	Engine	Project: there is no column ''
 list Union	ClientEvaluation	a step of it is not one the engine has, or reads what an earlier such step made. The steps that are not the engine's
-list Where	Engine	Project: there is no column ''
-list string.Join ints	Engine	Project: list_join(col("Counts"), "|") (over LargeList<Int32>, StringView)
 prepend	Engine	Project: Scan column 'value' of type Unknown
 reverse	Engine	Reverse: the operator
 select IndexOf	Engine	Project: str_find(col("Region"), "t", true) (over StringView, StringView, Boolean)

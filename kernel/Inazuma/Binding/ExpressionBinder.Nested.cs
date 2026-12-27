@@ -101,6 +101,12 @@ internal sealed partial class ExpressionBinder
             {
                 int lists = Bind(whole, node);
                 if (lists == None) return None;
+                // Whole numbers as their digits, which .NET writes too.
+                if (ItemOf(TypeOf(lists)) is IntegerType)
+                {
+                    ScalarExpr digits = ScalarExpr.NewFunction(ScalarFunction.ListEval, ListModule.OfArray([Name(lists), ScalarExpr.NewCast(ScalarExpr.NewColumn(""), LogicalTypes.String, false)]), LogicalTypes.ListOfUnknown);
+                    return Bind(ScalarExpr.NewFunction(ScalarFunction.NewListJoin(skipNulls), ListModule.OfArray([digits, ScalarExpr.NewLiteral(separator)]), LogicalTypes.String), node);
+                }
                 if (ItemOf(TypeOf(lists)) is not (StringType or StringViewType or NullType)) return null;
                 return Made(e, StringViewType.Default, [lists], target => new ListJoinStep(target, lists, System.Text.Encoding.UTF8.GetBytes(separator.Item), skipNulls));
             }
@@ -209,8 +215,19 @@ internal sealed partial class ExpressionBinder
                 if (maps == None) return None;
                 if (TypeOf(maps) is not MapType from) return null;
                 if (ValueTypes.Same(from, to)) return maps;
-                if (!Kept(from.KeyField.DataType, to.KeyField.DataType, out ValueProgram? keys) || !Kept(from.ValueField.DataType, to.ValueField.DataType, out ValueProgram? values)) return null;
-                return Made(e, to, [maps], target => new MapCastStep(target, maps, keys, values, StorageTypes.InBlocks(to.KeyField.DataType), StorageTypes.InBlocks(to.ValueField.DataType)));
+                // Each entry made anew, as the items of a list are. (Keys that a cast changes, or has no value for, might be one key, or none.)
+                IArrowType key = from.KeyField.DataType, other = to.KeyField.DataType;
+                if (!SameKind(other, key) && !FilterShapes.castKeepsValues(key, other)) return null;
+                ScalarExpr entry = ScalarExpr.NewFunction(ScalarFunction.AsStruct, ListModule.OfArray([Part(0, other), Part(1, to.ValueField.DataType)]), LogicalType.Unknown);
+                return Items(e, ScalarFunction.ListEval, maps, new StructType([from.KeyField, from.ValueField]), entry, node, to);
+
+                // (Named by its number: what a map's fields are called is the map's.)
+                ScalarExpr Part(int field, IArrowType type)
+                {
+                    IArrowType own = field == 0 ? key : from.ValueField.DataType;
+                    ScalarExpr part = ScalarExpr.NewFunction(ScalarFunction.StructFieldByIndex, ListModule.OfArray([ScalarExpr.NewColumn(""), ScalarExpr.NewLiteral(LiteralValue.NewInt32(field))]), LogicalType.NewArrow(own));
+                    return ScalarExpr.NewAlias(SameKind(type, own) ? part : ScalarExpr.NewCast(part, LogicalType.NewArrow(type), cast.isStrict), $"{field}");
+                }
             }
             case ScalarExpr.Binary { op: { IsEq: true } or { IsNotEq: true } } b when LooksNested(b.left) || LooksNested(b.right):
             {
@@ -226,6 +243,13 @@ internal sealed partial class ExpressionBinder
                 if (!StorageTypes.IsNested(_registers[value].Storage)) return null;
                 return Made(e, BooleanType.Default, [value], target => new NestedNullStep(target, value, u.op.IsIsNotNull));
             }
+            case ScalarExpr.Function { args: [var whole, var body] } f when IsOfItems(f.func):
+            {
+                int lists = Bind(whole, node);
+                if (lists == None) return None;
+                // (Refused here where it is: nothing else may look into the body, whose column is none of these registers.)
+                return ItemOf(TypeOf(lists)) is { } item ? Items(e, f.func, lists, ValueTypes.ValueType(item), body, node) ?? None : None;
+            }
             default:
                 return null;
         }
@@ -237,17 +261,6 @@ internal sealed partial class ExpressionBinder
             LogicalType.Arrow { arrowType: var list } when ItemOf(list) is Int64Type or Decimal128Type => ItemOf(list),
             _ => null,
         };
-
-        // Whether a cast between the types of a map's keys or values gives each value one of the new type (FilterShapes.castKeepsValues): as it is, or through a program.
-        static bool Kept(IArrowType from, IArrowType to, out ValueProgram? program)
-        {
-            program = null;
-            if (SameKind(to, from) && from is not NullType) return true;
-            if (!FilterShapes.castKeepsValues(from, to) || StorageTypes.TryOf(from) is null || StorageTypes.TryOf(to) is null) return false;
-            var schema = new Schema([new Field("0", from, true)], null);
-            program = FilterLowering.tryValue(schema, ScalarExpr.NewCast(ScalarExpr.NewColumn("0"), LogicalType.NewArrow(to), false)).Item1;
-            return program is not null;
-        }
 
         // Whether no row has one of the keys twice: literals, each another value of one kind.
         static bool Distinct(ScalarExpr[] keys)
@@ -273,6 +286,29 @@ internal sealed partial class ExpressionBinder
         }
     }
 
+    /// <summary>Whether the second argument of a function is worked out for each item of the lists that are the first (it reads the item as the column "").</summary>
+    private static bool IsOfItems(ScalarFunction function) => function.IsListEval || function.IsListFilter || function.IsListAny || function.IsListAll;
+
+    /// <summary>
+    /// What is worked out for each item of <paramref name="lists"/> by <paramref name="body"/>: a program with registers of its own, whose one column is the
+    /// item (the column "" of the body). What may fail in it does so on the rows of the branch being bound alone. Null: the body gives what
+    /// <paramref name="function"/> does not take. <paramref name="made"/>: the type of what is made of each item, where that is no list.
+    /// </summary>
+    private int? Items(ScalarExpr e, ScalarFunction function, int lists, IArrowType item, ScalarExpr body, string node, IArrowType? made = null)
+    {
+        ExpressionBinder inner = new(unsupported);
+        int read = inner.Column("item", item), given = inner.Bind(body, new([("", read, null)]), node);
+        if (given == None) return None;
+        IArrowType type = inner.TypeOf(given);
+        ItemResult result = function.IsListEval ? ItemResult.Each : function.IsListFilter ? ItemResult.Where : function.IsListAny ? ItemResult.Any : ItemResult.All;
+        if (result == ItemResult.Each ? type is NullType : type is not (BooleanType or NullType)) return null;
+        if (result == ItemResult.Each && given == read) return lists;
+        Pipeline program = Pipeline.Pruned(new(null, -1, true, -1, [new(0, "", item, read)], [.. inner.Steps], [given], [.. inner.Literals], inner.Registers, inner.Predicates, [], 0, BuildRows.All, null),
+            inner.StorageOf, gathers: false);
+        return Failing(e, result switch { ItemResult.Each => made ?? new ListType(new Field("item", ValueTypes.AsViews(type), true)), ItemResult.Where => TypeOf(lists), _ => BooleanType.Default },
+            [lists], strict: true, program.Steps.Any(static s => s.MayFail), 0, node, (target, active, _) => new ItemsStep(target, lists, program, inner.StorageOf(given), result, active!));
+    }
+
     /// <summary>The type of a list's items; null for another type.</summary>
     internal static IArrowType? ItemOf(IArrowType? type) => type switch
     {
@@ -289,7 +325,9 @@ internal sealed partial class ExpressionBinder
     // Whether an expression over registers gives lists, maps or structs, as far as it shows before it is bound.
     private bool LooksNested(ScalarExpr e) => e switch
     {
-        ScalarExpr.Function { func: { IsMapOf: true } or { IsMapKeys: true } or { IsMapValues: true } or { IsAsStruct: true } or { IsListOf: true } } => true,
+        ScalarExpr.Function { func: { IsMapOf: true } or { IsMapKeys: true } or { IsMapValues: true } or { IsAsStruct: true } or { IsListOf: true } or { IsListEval: true } or { IsListFilter: true }
+            or { IsListHead: true } or { IsListTail: true } or { IsListSlice: true } or { IsListReverse: true } or { IsListSort: true } or { IsListUnique: true }
+            or { IsListIntersection: true } or { IsListUnion: true } or { IsListDifference: true } or { IsListConcat: true } } => true,
         ScalarExpr.Cast { targetType: LogicalType.Arrow { arrowType: MapType or ListType or LargeListType or StructType } } => true,
         ScalarExpr.Literal { value: LiteralValue.Null { DataType: LogicalType.Arrow { arrowType: MapType or ListType or LargeListType or StructType } } } => true,
         ScalarExpr.Conditional c => LooksNested(c.ifTrue) || LooksNested(c.ifFalse),

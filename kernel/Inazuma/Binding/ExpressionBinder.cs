@@ -152,6 +152,9 @@ internal sealed partial class ExpressionBinder(List<string> unsupported)
                     // A column that could not be bound is noted where it was; one of a type no block holds, here.
                     if (scope.WhyNot(c.name) is { } why) Note($"{node}: {why}");
                     return e;
+                // What is worked out for each item of a list reads the item, not the row: it is bound by itself (Items).
+                case ScalarExpr.Function { args: [var lists, var body] } f when IsOfItems(f.func):
+                    return ScalarExpr.NewFunction(f.func, ListModule.OfArray([Map(lists), body]), f.returnType);
                 // A comparison with a value known now is one with a literal.
                 case ScalarExpr.Binary b when IsComparison(b.op):
                     return ScalarExpr.NewBinary(b.op, Folded(Map(b.left)), Folded(Map(b.right)));
@@ -202,8 +205,9 @@ internal sealed partial class ExpressionBinder(List<string> unsupported)
     {
         int before = unsupported.Count;
         if (Xor(e, node) is { } xor) e = xor;
-        // A conditional is bound as one: its branches fail on their own rows alone.
-        if (e is not ScalarExpr.Conditional && LowerWithin(ref e, node) is { Predicate: { } predicate }) return predicate;
+        // A conditional is bound as one: its branches fail on their own rows alone. So is a function of a list's items: its body reads no register.
+        bool whole = e is ScalarExpr.Conditional || e is ScalarExpr.Function f && IsOfItems(f.func);
+        if (!whole && LowerWithin(ref e, node) is { Predicate: { } predicate }) return predicate;
         // A conditional or coalesced boolean: a column of its own.
         int register = unsupported.Count == before ? Bind(e, node) : None;
         if (register == None) return null;
@@ -251,6 +255,7 @@ internal sealed partial class ExpressionBinder(List<string> unsupported)
         void Collect(ScalarExpr part)
         {
             if (part is ScalarExpr.Column c) read.Add(Number(c.name));
+            else if (part is ScalarExpr.Function { args: [var lists, _] } f && IsOfItems(f.func)) Collect(lists);
             else foreach (ScalarExpr child in ScalarExprOps.children(part)) Collect(child);
         }
     }
@@ -462,7 +467,7 @@ internal sealed partial class ExpressionBinder(List<string> unsupported)
 
     private void Refuse(ScalarExpr e, string node)
     {
-        string types = string.Join(", ", ScalarExprOps.children(e).Select(child => child switch
+        string types = string.Join(", ", (e is ScalarExpr.Function { args: [var lists, _] } f && IsOfItems(f.func) ? (IEnumerable<ScalarExpr>)[lists] : ScalarExprOps.children(e)).Select(child => child switch
         {
             ScalarExpr.Column c => LogicalType.NewArrow(TypeOf(Number(c.name))).Display,
             ScalarExpr.Literal l => l.value.DataType.Display,

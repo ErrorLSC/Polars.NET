@@ -70,6 +70,34 @@ internal static unsafe partial class BlockKernels
         if (flat.Valid != null) Masks.And(rows, flat.ValidWords);
     }
 
+    /// <summary>Whether <see cref="Part"/> cuts a block: a flat one of values that lie by the row, or of structs of such.</summary>
+    public static bool HasParts(in ColumnBlock block)
+    {
+        if (block.Storage == StorageType.Null) return true;
+        if (block.Encoding != BlockEncoding.Flat || block.Storage == StorageType.List) return false;
+        for (int f = 0; block.Storage == StorageType.Struct && f < block.Width; f++)
+        {
+            if (!HasParts(block.Entries[f])) return false;
+        }
+        return true;
+    }
+
+    /// <summary><paramref name="length"/> rows of a block that <see cref="HasParts"/>, from <paramref name="start"/> on, a multiple of 64: the same memory.</summary>
+    public static ColumnBlock Part(in ColumnBlock block, int start, int length, BlockScratch scratch)
+    {
+        ColumnBlock part = block;
+        part.Length = length;
+        if (block.Storage == StorageType.Null) return part;
+        if (block.Valid != null) part.Valid += start >> 6;
+        if (block.Storage == StorageType.Struct)
+        {
+            part.Entries = scratch.RentPointer<ColumnBlock>(block.Width);
+            for (int f = 0; f < block.Width; f++) part.Entries[f] = Part(block.Entries[f], start, length, scratch);
+        }
+        else part.Values = (byte*)block.Values + (block.Storage switch { StorageType.Bit => start >> 3, StorageType.FixedBytes => (long)start * block.Width, var storage => (long)start * StorageTypes.Size(storage) });
+        return part;
+    }
+
     /// <summary>
     /// The bytes of a flat block that lie outside its rows: of views the strings in the data buffers, of offsets the strings
     /// they span, of lists their items (the width of each, and what lies outside those in turn), of structs what lies outside

@@ -109,7 +109,8 @@ internal sealed partial class ExpressionBinder
 
         static bool Checks(ScalarExpr e) => e is ScalarExpr.Cast { isStrict: true } || ScalarExprOps.children(e).Any(Checks);
 
-        bool Fails(ScalarExpr e) =>
+        // (What is worked out for each item of a list reads the item, whose type is not looked for here.)
+        bool Fails(ScalarExpr e) => e is ScalarExpr.Function { args: [var lists, var body] } f && IsOfItems(f.func) ? Fails(lists) || Checks(body) :
             e is ScalarExpr.Cast { isStrict: true } c && !(c.targetType is LogicalType.Arrow { arrowType: var to } && TypeOf(c.expr) is { } from && Holds(to, from)) || ScalarExprOps.children(e).Any(Fails);
 
         // (Text of the values the engine writes as text: not of bytes, which may be none.)

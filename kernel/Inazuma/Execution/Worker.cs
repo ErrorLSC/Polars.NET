@@ -28,13 +28,24 @@ internal sealed unsafe class Worker : IDisposable
     private BlockScratch? _pairs; // the rows a join gives, one block of them after another
     private long _taken; // of the build side, by the join at the end
     private ulong* _selection; // the rows kept, or null: every row
+    private readonly List<Failure>? _failures; // of a program over items: the rows steps failed on, in the order of the steps; null: a step that fails, fails the query
+
+    /// <summary>The rows a step failed on, and what each failed with.</summary>
+    private readonly struct Failure(ulong* rows, Func<int, Exception> error)
+    {
+        public ulong* Rows => rows;
+
+        public Func<int, Exception> Error => error;
+    }
 
     /// <param name="pipeline">The pipeline.</param>
     /// <param name="all">The thread's workers, this one among them.</param>
     /// <param name="options">How to work.</param>
     /// <param name="late">Whether the columns no step reads are left unread until rows are appended (<see cref="Stage.PassesKept"/>: of a block kept whole they never are).</param>
-    public Worker(Pipeline pipeline, Workers all, EngineOptions options, bool late = false)
+    /// <param name="apart">Whether the rows are apart from one another (the items of lists), what fails on one being told and not thrown (<see cref="Failed"/>).</param>
+    public Worker(Pipeline pipeline, Workers all, EngineOptions options, bool late = false, bool apart = false)
     {
+        _failures = apart ? [] : null;
         (_pipeline, _all, _options) = (pipeline, all, options);
         Registers = new ColumnBlock[pipeline.Registers];
         Limits = [.. pipeline.Limits];
@@ -60,6 +71,9 @@ internal sealed unsafe class Worker : IDisposable
 
     /// <summary>The rows of the registers (kept or not).</summary>
     public int Length { get; private set; }
+
+    /// <summary>The most rows a block has (<see cref="EngineOptions.BlockRows"/>).</summary>
+    public int BlockRows => _options.BlockRows;
 
     /// <summary>How many of them are kept.</summary>
     public int Kept { get; private set; }
@@ -127,6 +141,55 @@ internal sealed unsafe class Worker : IDisposable
         Scratch.Reset();
         foreach (SourceColumn column in _pipeline.Columns) Registers[column.Register] = columns[column.Ordinal];
         RunSteps();
+    }
+
+    // ---------------------------------------------------------------------------------------------------------------
+    // Programs over the items of lists
+
+    /// <summary>One for the program <paramref name="body"/> over the items of this one's lists (<see cref="Evaluate"/>).</summary>
+    public Worker Nested(Pipeline body) => new(body, _all, _options, apart: true);
+
+    /// <summary>What the program gives for each of <paramref name="items"/>: in memory of this worker's, until the next call.</summary>
+    public ColumnBlock Evaluate(in ColumnBlock items)
+    {
+        Length = Kept = items.Length;
+        Scratch.Reset();
+        _failures!.Clear();
+        foreach (SourceColumn column in _pipeline.Columns) Registers[column.Register] = items;
+        foreach (Step step in _pipeline.Steps) step.Run(this);
+        return Registers[_pipeline.Output[0]];
+    }
+
+    /// <summary>
+    /// A step fails on <paramref name="rows"/> (one at least; a mask in the scratch), on each with an <paramref name="error"/> that is only made where it is thrown: the
+    /// first one's is, here, but where the rows are items, whose failures are looked at once their program is through (<see cref="HasFailures"/>).
+    /// </summary>
+    public void Fail(Span<ulong> rows, Func<int, Exception> error)
+    {
+        if (_failures is null) throw error(Masks.NextSet(rows, 0, Length));
+        fixed (ulong* bits = rows) _failures.Add(new(bits, error)); // scratch: native memory, whose address holds
+    }
+
+    /// <summary>Whether a step of the last <see cref="Evaluate"/> failed on an item.</summary>
+    public bool HasFailures => _failures!.Count > 0;
+
+    /// <summary>The items it failed on.</summary>
+    public ReadOnlySpan<ulong> Failed()
+    {
+        Span<ulong> failed = Scratch.RentMask(Length);
+        failed.Clear();
+        foreach (Failure failure in _failures!) Masks.Or(failed, new(failure.Rows, failed.Length));
+        return failed;
+    }
+
+    /// <summary>What an item of those failed with, in the first step that did.</summary>
+    public Exception ErrorOf(int item)
+    {
+        foreach (Failure failure in _failures!)
+        {
+            if ((failure.Rows[item >> 6] >> (item & 63) & 1) != 0) return failure.Error(item);
+        }
+        throw new InvalidOperationException($"No step failed on item {item}.");
     }
 
     // The columns left unread as the block began, before its rows are appended or compacted: all of them, as they lie in the input.

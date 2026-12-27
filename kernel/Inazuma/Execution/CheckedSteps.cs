@@ -18,12 +18,11 @@ internal sealed unsafe record ActiveRows((int Test, bool When)[] Tests)
 {
     public static ActiveRows All { get; } = new([]);
 
-    /// <summary>Whether <paramref name="rows"/> has any of them, and the first.</summary>
-    public bool TryFind(Worker worker, ReadOnlySpan<ulong> rows, out int first)
+    /// <summary>These rows as a mask.</summary>
+    public Span<ulong> Load(Worker worker)
     {
         Span<ulong> active = worker.Scratch.RentMask(worker.Length);
         worker.LoadKept(active);
-        Masks.And(active, rows);
         foreach (var (test, when) in Tests)
         {
             Span<ulong> isTrue = worker.Scratch.RentMask(worker.Length);
@@ -31,8 +30,15 @@ internal sealed unsafe record ActiveRows((int Test, bool When)[] Tests)
             if (when) Masks.And(active, isTrue);
             else Masks.AndNot(active, isTrue);
         }
-        first = Masks.NextSet(active, 0, worker.Length);
-        return first < worker.Length;
+        return active;
+    }
+
+    /// <summary>Fails the query where one of <paramref name="failed"/> is among these rows, with the <paramref name="error"/> of the first.</summary>
+    public void Check(Worker worker, ReadOnlySpan<ulong> failed, Func<int, Exception> error)
+    {
+        Span<ulong> rows = Load(worker);
+        Masks.And(rows, failed);
+        if (!Masks.IsZero(rows)) worker.Fail(rows, error);
     }
 }
 
@@ -47,6 +53,8 @@ internal abstract unsafe class CheckedStep(int target, ActiveRows? active, Scala
     public sealed override IEnumerable<int> Reads => active is null ? Inputs : [.. Inputs, .. active.Tests.Select(static t => t.Test)];
 
     public sealed override int Writes => target;
+
+    public sealed override bool MayFail => active is not null;
 
     protected abstract int[] Inputs { get; }
 
@@ -68,11 +76,14 @@ internal abstract unsafe class CheckedStep(int target, ActiveRows? active, Scala
         if (failed != null)
         {
             if (active is null) result = DecimalBlocks.Without(result, failed, worker.Scratch);
-            else if (active.TryFind(worker, new(failed, Masks.Words(worker.Length)), out int row))
-                throw shown is null ? new OverflowException() : Error(Message(worker, row, shown));
+            else Check(worker, new(failed, Masks.Words(worker.Length)), active);
         }
         worker.Registers[target] = result;
     }
+
+    // (Apart: what makes the message is made where a row has no value alone.)
+    private void Check(Worker worker, ReadOnlySpan<ulong> failed, ActiveRows active) =>
+        active.Check(worker, failed, row => shown is null ? new OverflowException() : Error(Message(worker, row, shown)));
 
     /// <summary>A value of a register as text.</summary>
     protected static string Text(Worker worker, int register, int scale, int row)
@@ -139,6 +150,8 @@ internal sealed unsafe class CountCheckStep(int target, int count, int value, Co
 
     public override bool Computes => false;
 
+    public override bool MayFail => true;
+
     /// <summary>Whether every row is checked, whatever is done with it later.</summary>
     public bool Always => active.Tests.Length == 0;
 
@@ -150,11 +163,15 @@ internal sealed unsafe class CountCheckStep(int target, int count, int value, Co
         failed.Clear();
         long most = check.Max?.Value ?? long.MaxValue;
         for (int i = 0; i < rows; i++) failed[i >> 6] |= (Of(counts, i) is var n && (n < check.Min || n > most) ? 1UL : 0) << (i & 63);
-        if (!Masks.IsZero(failed) && active.TryFind(worker, failed, out int row)) throw (Of(counts, row) < check.Min ? check.TooFew : check.TooMany).ToException();
+        if (!Masks.IsZero(failed)) Check(worker, failed, counts);
         worker.Registers[target] = worker.Registers[value];
 
-        static long Of(in ColumnBlock counts, int row) => counts.Valid == null || (counts.Valid[row >> 6] >> (row & 63) & 1) != 0 ? ((long*)counts.Values)[row] : 0;
     }
+
+    private void Check(Worker worker, ReadOnlySpan<ulong> failed, ColumnBlock counts) =>
+        active.Check(worker, failed, row => (Of(counts, row) < check.Min ? check.TooFew : check.TooMany).ToException());
+
+    private static long Of(in ColumnBlock counts, int row) => counts.Valid == null || (counts.Valid[row >> 6] >> (row & 63) & 1) != 0 ? ((long*)counts.Values)[row] : 0;
 }
 
 /// <summary>The arithmetic of decimals.</summary>

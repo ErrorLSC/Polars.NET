@@ -104,6 +104,14 @@ module RaisingGuards =
         | ScalarExpr.Aggregation _
         | ScalarExpr.Window _
         | ScalarExpr.SortBy _ -> ScalarExprOps.mapChildren (guard []) expr
+        // What is worked out for each element of a list reads the element alone: the conditions over the row go to the list, which is
+        // null, of no element, where the function is not reached.
+        | ScalarExpr.Function(fn, list :: bodies, t) when ScalarExprOps.hasElementLambda fn ->
+            let list = guard reached list
+            let list =
+                if reached.IsEmpty || not (bodies |> List.exists changes) then list
+                else ScalarExpr.Conditional(conjoin reached, list, ScalarExpr.Literal(LiteralValue.Null LogicalTypes.Null))
+            ScalarExpr.Function(fn, list :: (bodies |> List.map (guard [])), t)
         | ScalarExpr.Subquery(scope, subplan, kind) ->
             let kind =
                 match kind with

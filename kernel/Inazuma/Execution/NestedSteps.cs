@@ -235,6 +235,8 @@ internal sealed unsafe class MapOfStep(int target, int[] parts, int guard, bool 
 
     public override int Writes => target;
 
+    public override bool MayFail => true;
+
     public override void Run(Worker worker)
     {
         ReadOnlySpan<ulong> rows = worker.Wanted;
@@ -252,38 +254,8 @@ internal sealed unsafe class MapOfStep(int target, int[] parts, int guard, bool 
         }
         ColumnBlock maps = NestedBlocks.MapOf(worker.Gather(parts), worker.Length, distinct, rows, worker.Scratch, out ulong* nullKeys);
         maps.Valid = reached;
-        if (nullKeys != null && active.TryFind(worker, new(nullKeys, Masks.Words(worker.Length)), out _))
-            throw new InvalidOperationException($"A map key is NULL: {ExactExpressions.Text(shown)}. A map holds no NULL key: leave such rows out before the map is made (WHERE key IS NOT NULL), or give the key a value (COALESCE).");
+        if (nullKeys != null) active.Check(worker, new(nullKeys, Masks.Words(worker.Length)), _ =>
+            new InvalidOperationException($"A map key is NULL: {ExactExpressions.Text(shown)}. A map holds no NULL key: leave such rows out before the map is made (WHERE key IS NOT NULL), or give the key a value (COALESCE)."));
         worker.Registers[target] = maps;
-    }
-}
-
-/// <summary>
-/// Maps as maps of other key and value types: the keys and the values each through a program (null: as they are) that
-/// gives every one of them a value of the new type.
-/// </summary>
-internal sealed unsafe class MapCastStep(int target, int input, ValueProgram? keys, ValueProgram? values, StorageType keyStorage, StorageType valueStorage) : Step
-{
-    public override IEnumerable<int> Reads => [input];
-
-    public override int Writes => target;
-
-    public override void Run(Worker worker)
-    {
-        ColumnBlock maps = worker.Registers[input];
-        if (maps.Storage != StorageType.Null && maps.Entries->Storage == StorageType.Struct)
-        {
-            ColumnBlock entries = maps.Items;
-            ColumnBlock* fields = worker.Scratch.RentPointer<ColumnBlock>(2), items = worker.Scratch.RentPointer<ColumnBlock>(1);
-            fields[0] = Cast(entries.Field(0), keys, keyStorage, worker.Scratch);
-            fields[1] = Cast(entries.Field(1), values, valueStorage, worker.Scratch);
-            entries.Entries = fields;
-            *items = entries;
-            maps.Entries = items;
-        }
-        worker.Registers[target] = maps;
-
-        static ColumnBlock Cast(in ColumnBlock block, ValueProgram? program, StorageType storage, BlockScratch scratch) =>
-            program is null || block.Storage == StorageType.Null ? block : BlockKernels.Flatten(program.Root.EvaluateBlock(new ValueContext(block, scratch)), storage, scratch);
     }
 }

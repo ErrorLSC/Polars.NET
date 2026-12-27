@@ -1,0 +1,284 @@
+using System.Text;
+using Apache.Arrow;
+using Apache.Arrow.Types;
+using Kaminari.Inazuma;
+using Kaminari.Samidare.IR;
+using Microsoft.FSharp.Collections;
+using Polars.TestSupport;
+using static Inazuma.Tests.PlanTests;
+using static Inazuma.Tests.WindowTests;
+
+namespace Inazuma.Tests;
+
+// What is worked out for each item of a list: SEMANTICS.md, "Functions of a list's items".
+public sealed partial class NestedCarryTests
+{
+    /// <summary>The item in the body of a function of a list's items.</summary>
+    private static ScalarExpr Item => Col("");
+
+    private static ScalarExpr OfItems(ScalarFunction function, ScalarExpr lists, ScalarExpr body) => Fn(function, lists, body);
+
+    /// <summary>
+    /// A value for each item, the items a condition holds for (not those it is null for), whether it holds for one or for all (a list without items: for all),
+    /// of numbers, strings, booleans, structs and lists in lists, one inside another and behind a filter, every way: what LINQ to Objects makes of the same
+    /// lists. Null for a null list, whatever items lie under it.
+    /// </summary>
+    [Fact]
+    public void WhatIsMadeOfEachItem_IsWhatLinqMakesOfTheLists()
+    {
+        using Table table = new(new Random(91), 400, 0);
+        static ScalarExpr Long(long value) => Lit(LiteralValue.NewInt64(value));
+        ScalarExpr even = Bin(BinaryOp.Eq, Bin(BinaryOp.Modulo, Item, Long(2)), Long(0));
+        ScalarExpr small = Bin(BinaryOp.Lt, Item, Int(3)), valued = ScalarExpr.NewUnary(UnaryOp.IsNotNull, Item);
+        // (A body with a branch of its own, and one that reads no item.)
+        ScalarExpr branch = ScalarExpr.NewConditional(small, Bin(BinaryOp.Multiply, Item, Int(10)), ScalarExpr.NewCoalesce(ListModule.OfArray([Item, Int(-1)])));
+        static long? Even(object? v) => (long?)v;
+        static bool IsSmall(object? v) => (int?)v < 3;
+        (string Name, ScalarExpr Value, Func<object?[], object?> Expected)[] results =
+        [
+            ("doubled", OfItems(ScalarFunction.ListEval, Col("n0"), Bin(BinaryOp.Add, Item, Item)), static n => Of(n[0], static l => l.Select(static v => (object?)(Even(v) * 2)))),
+            ("even", OfItems(ScalarFunction.ListFilter, Col("n0"), even), static n => Of(n[0], static l => l.Where(static v => Even(v) % 2 == 0))),
+            ("any even", OfItems(ScalarFunction.ListAny, Col("n0"), even), static n => Said(n[0], static l => l.Any(static v => Even(v) % 2 == 0))),
+            ("all even", OfItems(ScalarFunction.ListAll, Col("n0"), even), static n => Said(n[0], static l => l.All(static v => Even(v) % 2 == 0))),
+            ("with a branch", OfItems(ScalarFunction.ListEval, Col("n9"), branch), static n => Of(n[9], static l => l.Select(static v => (object?)(IsSmall(v) ? (int)v! * 10 : (int?)v ?? -1)))),
+            ("one each", OfItems(ScalarFunction.ListEval, Col("n9"), Int(1)), static n => Of(n[9], static l => l.Select(static _ => (object?)1))),
+            ("itself", OfItems(ScalarFunction.ListEval, Col("n1"), Item), static n => n[1]),
+            ("some of some", OfItems(ScalarFunction.ListEval, OfItems(ScalarFunction.ListFilter, Col("n9"), small), Bin(BinaryOp.Add, Item, Int(1))), static n => Of(n[9], static l => l.Where(IsSmall).Select(static v => (object?)((int)v! + 1)))),
+            ("texts", OfItems(ScalarFunction.ListEval, Col("n1"), Bin(BinaryOp.StringConcat, Item, Lit(LiteralValue.NewString(", and a text of more than twelve bytes")))),
+                static n => Of(n[1], static l => l.Select(static v => (object?)Encoding.UTF8.GetBytes((v is byte[] text ? Encoding.UTF8.GetString(text) : "") + ", and a text of more than twelve bytes")))), // (a null is an empty string to a concatenation)
+            ("texts there are", OfItems(ScalarFunction.ListFilter, Col("n2"), valued), static n => Of(n[2], static l => l.Where(static v => v is not null))),
+            ("true ones", OfItems(ScalarFunction.ListFilter, Col("n3"), Item), static n => Of(n[3], static l => l.Where(static v => v is true))),
+            ("all true", OfItems(ScalarFunction.ListAll, Col("n3"), Item), static n => Said(n[3], static l => l.All(static v => v is true))),
+            // Structs whole.
+            ("structs there are", OfItems(ScalarFunction.ListFilter, Col("n6"), ScalarExpr.NewUnary(UnaryOp.IsNotNull, Item)), static n => Of(n[6], static l => l.Where(static v => v is not null))),
+            // Lists in lists: the texts there are in each, and whether one of the lists has none.
+            ("inner texts", OfItems(ScalarFunction.ListEval, Col("n7"), OfItems(ScalarFunction.ListFilter, Item, valued)), static n => Of(n[7], static l => l.Select(static v => Of(v, static inner => inner.Where(static t => t is not null))))),
+            ("any with all", OfItems(ScalarFunction.ListAny, Col("n7"), OfItems(ScalarFunction.ListAll, Item, valued)), static n => Said(n[7], static l => l.Any(static v => v is object?[] inner && inner.All(static t => t is not null)))),
+            // A field of each struct.
+            ("fields", OfItems(ScalarFunction.ListEval, Col("n6"), Fn(ScalarFunction.StructFieldByIndex, Item, Int(0))), static n => Of(n[6], static l => l.Select(static v => (v as object?[])?[0]))),
+            // Whole numbers joined: a null one is an empty string.
+            ("joined", Fn(ScalarFunction.NewListJoin(false), Col("n9"), Lit(LiteralValue.NewString(", "))), static n => n[9] is object?[] l ? Encoding.UTF8.GetBytes(string.Join(", ", l)) : null),
+            // The values of maps as other values: as texts, and as small numbers (which wrap, as such a cast does).
+            ("values as texts", ScalarExpr.NewCast(Col("n4"), LogicalType.NewArrow(new MapType(StringType.Default, StringType.Default)), true),
+                static n => Of(n[4], static m => m.Select(static e => (object?)(object?[])[((object?[])e!)[0], ((object?[])e)[1] is int v ? Encoding.UTF8.GetBytes(v.ToString(System.Globalization.CultureInfo.InvariantCulture)) : null]))),
+            ("small values", ScalarExpr.NewCast(Col("n4"), LogicalType.NewArrow(new MapType(StringType.Default, UInt8Type.Default)), false),
+                static n => Of(n[4], static m => m.Select(static e => (object?)(object?[])[((object?[])e!)[0], ((object?[])e)[1] is int v ? unchecked((byte)v) : null]))),
+            // How many: the sum of ones, as the front end counts.
+            ("small ones", Fn(ScalarFunction.ListSum, OfItems(ScalarFunction.ListEval, Col("n9"), ScalarExpr.NewCast(ScalarExpr.NewCoalesce(ListModule.OfArray([small, Lit(LiteralValue.NewBool(false))])), LogicalTypes.Int32, false))),
+                static n => n[9] is object?[] l ? l.Count(IsSmall) : null),
+        ];
+        foreach (int below in (int[])[100, 40, 3])
+        {
+            LogicalPlan plan = Project(below == 100 ? table.Scan() : LogicalPlan.NewFilter(table.Scan(), Below(below)), [("id", Col("id")), .. results.Select(static r => (r.Name, r.Value))]);
+            foreach (EngineOptions way in Ways)
+            {
+                using IBatchStream stream = CompiledQuery.Create(plan, [SourceBinding.NewTable(table.Source)], way).Execute();
+                int rows = 0;
+                while (stream.ReadNextRecordBatch() is { } batch)
+                {
+                    using (batch)
+                    {
+                        for (int i = 0; i < batch.Length; i++, rows++)
+                        {
+                            object?[] nested = table.Models[((Int64Array)batch.Column(0)).GetValue(i)!.Value];
+                            for (int r = 0; r < results.Length; r++)
+                            {
+                                object? wanted = results[r].Expected(nested), got = NestedArrays.Model(batch.Column(1 + r), i);
+                                Assert.True(NestedArrays.Compare(wanted, got) == 0, $"{way}, below {below}, row {i}, {results[r].Name}: {Text(got)}, not {Text(wanted)} of {Text(nested[0])} {Text(nested[9])}");
+                            }
+                        }
+                    }
+                }
+                Assert.Equal(table.Rows.Count(r => r.Sel < below), rows);
+            }
+        }
+
+        static object? Of(object? list, Func<IEnumerable<object?>, IEnumerable<object?>> made) => list is object?[] items ? (object?[])[.. made(items)] : null;
+        static object? Said(object? list, Func<IEnumerable<object?>, bool> asked) => list is object?[] items ? asked(items) : null;
+        static string Text(object? value) => value switch { null => "null", object?[] items => $"[{string.Join(", ", items.Select(Text))}]", byte[] text => Encoding.UTF8.GetString(text), _ => value.ToString()! };
+    }
+
+    /// <summary>
+    /// A value that fails on some rows of a group, of those taken by their number or once alone: computed on the rows left, of one column and of several, listed, picked
+    /// and added up; where one of those fails, the query does.
+    /// </summary>
+    [Fact]
+    public void AValueOfSomeOfAGroupsRows_IsComputedOnThoseAlone()
+    {
+        using Table table = new(new Random(93), 300, 0);
+        var groups = table.Rows.GroupBy(static r => r.K).ToList();
+        // Below zero (no UInt32) on the rows of the lesser numbers of every group, on none of the two greatest.
+        int least = groups.Min(static g => g.OrderByDescending(static r => r.Sel).ElementAt(1).Sel);
+        Assert.All(groups, g => Assert.Contains(g, r => r.Sel < least));
+        ScalarExpr one = ScalarExpr.NewCast(Bin(BinaryOp.Subtract, Col("sel"), Int(least)), LogicalTypes.UInt32, true);
+        ScalarExpr two = Bin(BinaryOp.Add, ScalarExpr.NewCast(one, LogicalTypes.Int64, true), Col("id"));
+        static ScalarExpr Aggregated(AggKind kind, ScalarExpr of) => ScalarExpr.NewAggregation(kind, Microsoft.FSharp.Core.FSharpOption<ScalarExpr>.Some(of), false);
+        ScalarExpr Two(ScalarExpr value, bool greatest) => ScalarExpr.NewSlice(ScalarExpr.NewSortBy(value, ListModule.OfArray([new SortOrder(Col("sel"), greatest, false)])), 0, 2);
+        LogicalPlan Plan(params (string, ScalarExpr)[] values) => GroupBy(table.Scan(), [("k", Col("k"))], values, null, true);
+        LogicalPlan plan = Plan(("one", Aggregated(AggKind.List, Two(one, true))), ("two", Aggregated(AggKind.List, Two(two, true))), ("sum", Aggregated(AggKind.Sum, Two(two, true))), ("first", Aggregated(AggKind.First, Two(two, true))));
+        foreach (EngineOptions way in Ways)
+        {
+            using IBatchStream stream = CompiledQuery.Create(plan, [SourceBinding.NewTable(table.Source)], way).Execute();
+            int g = 0;
+            while (stream.ReadNextRecordBatch() is { } batch)
+            {
+                using (batch)
+                {
+                    for (int i = 0; i < batch.Length; i++, g++)
+                    {
+                        var left = groups[g].OrderByDescending(static r => r.Sel).Take(2).ToList();
+                        long[] both = [.. left.Select(r => r.Sel - least + r.Id)];
+                        object?[] got = [.. Enumerable.Range(1, 4).Select(c => NestedArrays.Model(batch.Column(c), i))];
+                        Assert.Equal(left.Select(r => (object?)(uint)(r.Sel - least)), (object?[])got[0]!);
+                        Assert.Equal(both.Select(static v => (object?)v), (object?[])got[1]!);
+                        Assert.Equal([both.Sum(), both[0]], got[2..]);
+                    }
+                }
+            }
+            Assert.Equal(groups.Count, g);
+            using IBatchStream failing = CompiledQuery.Create(Plan(("one", Aggregated(AggKind.List, Two(one, false)))), [SourceBinding.NewTable(table.Source)], way).Execute();
+            Assert.Contains("is outside the range of UInt32", Assert.Throws<OverflowException>(() => { while (failing.ReadNextRecordBatch() is { } batch) batch.Dispose(); }).Message);
+        }
+    }
+
+    /// <summary>
+    /// A raising body behind a condition of its row (the left of an And or an Or, a conditional's test, an earlier value of a Coalesce) is not reached where that keeps it from
+    /// being: the guards (<see cref="RaisingGuards"/>) go to the list, for the body reads no column of the row, inside another body too.
+    /// </summary>
+    [Fact]
+    public void ARaisingBody_IsGuardedByTheConditionsOfItsRow()
+    {
+        using Table table = new(new Random(94), 300, 0);
+        // No UInt8: numbers below zero and above 255.
+        ScalarExpr number = ScalarExpr.NewFunction(ScalarFunction.CheckedNarrow, ListModule.OfArray([Item, Lit(LiteralValue.NewBool(true))]), LogicalTypes.UInt8);
+        ScalarExpr any = ScalarExpr.NewFunction(ScalarFunction.ListAny, ListModule.OfArray([Col("n9"), Bin(BinaryOp.Gt, number, Lit(LiteralValue.NewUInt8(200)))]), LogicalTypes.Boolean);
+        static bool Fits(object? n) => n is not object?[] items || items.All(static v => v is null or (int and >= 0 and <= 255));
+        HashSet<long> wide = [.. table.Models.Where(static m => !Fits(m.Value[9])).Select(static m => m.Key)];
+        Assert.InRange(wide.Count, 1, 299);
+        ScalarExpr bad = wide.Select(static id => Bin(BinaryOp.Eq, Col("id"), Lit(LiteralValue.NewInt64(id)))).Aggregate(static (a, b) => Bin(BinaryOp.Or, a, b)), good = ScalarExpr.NewUnary(UnaryOp.Not, bad);
+        ScalarExpr none = Lit(LiteralValue.NewNull(LogicalTypes.Boolean));
+        ScalarExpr length = ScalarExpr.NewFunction(ScalarFunction.ListLen, ListModule.OfArray([OfItems(ScalarFunction.ListEval, Col("n9"), number)]), LogicalTypes.UInt32);
+        (string, ScalarExpr)[] values =
+        [
+            ("and", Bin(BinaryOp.And, good, any)), ("or", Bin(BinaryOp.Or, bad, any)), ("case", ScalarExpr.NewConditional(good, any, none)),
+            ("coalesce", ScalarExpr.NewCoalesce(ListModule.OfArray([ScalarExpr.NewConditional(bad, Lit(LiteralValue.NewBool(false)), none), any]))), ("length", ScalarExpr.NewConditional(good, length, Lit(LiteralValue.NewUInt32(7)))),
+        ];
+        LogicalPlan guarded = RaisingGuards.ofPlan(Project(table.Scan(), [("id", Col("id")), .. values]));
+        foreach (EngineOptions way in Ways)
+        {
+            using IBatchStream stream = CompiledQuery.Create(guarded, [SourceBinding.NewTable(table.Source)], way).Execute();
+            foreach (object?[] row in Tables.Rows(stream))
+            {
+                bool isWide = wide.Contains((long)row[0]!);
+                object?[]? items = (object?[]?)table.Models[(long)row[0]!][9];
+                bool? said = items?.Any(static v => v is int and > 200);
+                Assert.Equal([isWide ? false : said, isWide ? true : said, isWide ? null : said, isWide ? false : said, isWide ? 7u : items is null ? null : (uint)items.Length], row[1..]);
+            }
+            using IBatchStream failing = CompiledQuery.Create(RaisingGuards.ofPlan(Project(table.Scan(), ("any", length))), [SourceBinding.NewTable(table.Source)], way).Execute();
+            Assert.Throws<OverflowException>(() => Tables.Rows(failing));
+        }
+    }
+
+    /// <summary>A checked cast of a map's values fails on the first value that is none of the new type, of the rows asked for alone.</summary>
+    [Fact]
+    public void AMapsValuesCast_FailWhereOneIsRead()
+    {
+        using Table table = new(new Random(92), 200, 0);
+        ScalarExpr cast = ScalarExpr.NewCast(Col("n4"), LogicalType.NewArrow(new MapType(StringType.Default, UInt8Type.Default)), true);
+        // The rows whose map has a value beyond a byte.
+        HashSet<long> wide = [.. table.Models.Where(static m => m.Value[4] is object?[] entries && entries.Any(static e => ((object?[])e!)[1] is int v && v is < 0 or > 255)).Select(static m => m.Key)];
+        Assert.InRange(wide.Count, 1, 199);
+        ScalarExpr fits = ScalarExpr.NewUnary(UnaryOp.Not, wide.Select(static id => Bin(BinaryOp.Eq, Col("id"), Lit(LiteralValue.NewInt64(id)))).Aggregate(static (a, b) => Bin(BinaryOp.Or, a, b)));
+        foreach (EngineOptions way in Ways)
+        {
+            using IBatchStream failing = CompiledQuery.Create(Project(table.Scan(), ("m", cast)), [SourceBinding.NewTable(table.Source)], way).Execute();
+            Assert.Contains("is outside the range of UInt8", Assert.Throws<OverflowException>(() => { while (failing.ReadNextRecordBatch() is { } batch) batch.Dispose(); }).Message);
+            using IBatchStream stream = CompiledQuery.Create(Project(LogicalPlan.NewFilter(table.Scan(), fits), ("m", cast)), [SourceBinding.NewTable(table.Source)], way).Execute();
+            int rows = 0;
+            while (stream.ReadNextRecordBatch() is { } batch)
+            {
+                rows += batch.Length;
+                batch.Dispose();
+            }
+            Assert.Equal(200 - wide.Count, rows);
+        }
+    }
+
+    /// <summary>
+    /// A body that fails on an item fails the query where LINQ would get to that item: a value for each item, and the items a condition holds for, read every
+    /// one; any and all stop at the first item that settles them. Not on the items of rows a filter or a branch leaves out. The error names the item.
+    /// </summary>
+    [Theory]
+    [InlineData("[1, 2, -1]", "Any > 1", true, 500)]
+    [InlineData("[1, -1, 2]", "Any > 1", null, 500)]
+    [InlineData("[1, 0, -1]", "All > 0", false, 500)]
+    [InlineData("[1, -1, 0]", "All > 0", null, 5000)]
+    [InlineData("[1, 2, -1]", "Select", null, 5000)]
+    [InlineData("[1, 2, -1]", "Any > 1", true)] // 2 settles it before -1
+    [InlineData("[1, -1, 2]", "Any > 1", null)]
+    [InlineData("[-1, 2]", "Any > 1", null)]
+    [InlineData("[1, 1, -1]", "Any > 1", null)] // none settles it
+    [InlineData("[1, 0, -1]", "All > 0", false)] // 0 settles it before -1
+    [InlineData("[1, -1, 0]", "All > 0", null)]
+    [InlineData("[1, 2, 3]", "All > 0", true)]
+    [InlineData("[]", "All > 0", true)]
+    [InlineData("[1, 2, -1]", "Where > 1", null)]
+    [InlineData("[1, 2, -1]", "Select", null)]
+    [InlineData("[1, 2]", "Select", true)] // no item fails
+    public void ABodyThatFails_FailsWhereTheItemIsReached(string list, string asked, bool? said, int before = 0)
+    {
+        long[] items = System.Text.Json.JsonDocument.Parse(list).RootElement.EnumerateArray().Select(static e => e.GetInt64()).ToArray();
+        // Rows of the list beside others without a failing item, more than a block of them.
+        const int Rows = 300, At = 170;
+        Int64Array.Builder id = new();
+        ListArray.Builder lists = new(Int64Type.Default);
+        var values = (Int64Array.Builder)lists.ValueBuilder;
+        for (int i = 0; i < Rows; i++)
+        {
+            id.Append(i);
+            lists.Append();
+            // (Before them in that row as many items as change nothing, so that they lie in another part of the block's items than the row's first.)
+            foreach (long item in i == At ? [.. Enumerable.Repeat(1L, before), .. items] : (long[])[i % 3 + 1]) values.Append(item);
+        }
+        using RecordBatch batch = new(new Schema([new Field("id", Int64Type.Default, true), new Field("l", new ListType(Int64Type.Default), true)], null), [id.Build(), lists.Build()], Rows);
+        MemoryBatchSource source = new("rows", batch.Schema, [batch]);
+        LogicalPlan scan = LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), source.Schema);
+        // No UInt32 is below zero.
+        ScalarExpr number = ScalarExpr.NewCast(Item, LogicalTypes.UInt32, true);
+        ScalarExpr Over(uint most) => Bin(BinaryOp.Gt, number, Lit(LiteralValue.NewUInt32(most)));
+        ScalarExpr made = asked switch
+        {
+            "Any > 1" => OfItems(ScalarFunction.ListAny, Col("l"), Over(1)),
+            "All > 0" => OfItems(ScalarFunction.ListAll, Col("l"), Over(0)),
+            "Where > 1" => OfItems(ScalarFunction.ListFilter, Col("l"), Over(1)),
+            _ => OfItems(ScalarFunction.ListEval, Col("l"), number),
+        };
+        ScalarExpr elsewhere = Bin(BinaryOp.NotEq, Col("id"), Lit(LiteralValue.NewInt64(At)));
+        foreach (EngineOptions way in Ways)
+        {
+            if (said is null)
+            {
+                Exception failure = Assert.ThrowsAny<OverflowException>(() => Run(Project(scan, ("x", made)), way));
+                Assert.Contains("-1 is outside the range of UInt32", failure.Message);
+            }
+            else if (asked != "Select") Assert.Equal(said, Run(Project(scan, ("x", made)), way)[At][0]);
+            else Run(Project(scan, ("x", made)), way);
+            Assert.Equal(Rows - 1, Run(Project(LogicalPlan.NewFilter(scan, elsewhere), ("x", made)), way).Count);
+            if (asked is "Any > 1" or "All > 0") Assert.Null(Run(Project(scan, ("x", ScalarExpr.NewConditional(elsewhere, made, Lit(LiteralValue.NewNull(LogicalTypes.Boolean))))), way)[At][0]);
+        }
+
+        List<object?[]> Run(LogicalPlan plan, EngineOptions way)
+        {
+            using IBatchStream stream = CompiledQuery.Create(plan, [SourceBinding.NewTable(source)], way).Execute();
+            List<object?[]> rows = [];
+            while (stream.ReadNextRecordBatch() is { } result)
+            {
+                using (result)
+                {
+                    for (int i = 0; i < result.Length; i++) rows.Add([.. Enumerable.Range(0, result.ColumnCount).Select(c => NestedArrays.Model(result.Column(c), i))]);
+                }
+            }
+            return rows;
+        }
+    }
+}

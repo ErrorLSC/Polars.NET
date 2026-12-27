@@ -559,6 +559,16 @@ module ScalarExprOps =
             mapChildren (fun child -> found.AddRange(countChecks child); child) expr |> ignore
             List.ofSeq found
 
+    /// Whether a function's arguments after the first are read in the context of each element of the list that is the first:
+    /// `Column ""` is the element, and no column of the row is in reach.
+    let hasElementLambda (fn: ScalarFunction) =
+        match fn with
+        | ScalarFunction.ListEval
+        | ScalarFunction.ListFilter
+        | ScalarFunction.ListAny
+        | ScalarFunction.ListAll -> true
+        | _ -> false
+
     /// Substitutes column references in an expression using a mapping function.
     let rec substitute (subst: string -> ScalarExpr option) (expr: ScalarExpr) : ScalarExpr =
         match expr with

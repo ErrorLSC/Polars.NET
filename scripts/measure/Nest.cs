@@ -6,6 +6,8 @@ using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 using Apache.Arrow;
 using Apache.Arrow.Types;
+using Kaminari.Samidare;
+using Kaminari.Samidare.IR;
 using Kaminari.Sazanami.Arrow.Builders;
 using Kaminari.Sazanami.Arrow.Compute;
 using Kaminari.Sazanami.Blocks;
@@ -57,9 +59,10 @@ static unsafe class Nest
             case "carry": Carry(data); break;
             case "map": Map(data); break;
             case "mapq": MapQuery(data); break;
+            case "items": Items(data); break;
             case "sum": Sum(data); break;
             case "key": Key(data); break;
-            default: throw new ArgumentException($"no '{what}': carry, map, sum, key, look");
+            default: throw new ArgumentException($"no '{what}': carry, map, mapq, items, sum, key, look");
         }
     }
 
@@ -628,6 +631,47 @@ static unsafe class Nest
                 }
                 double a = of[0].Order().ElementAt(of[0].Count / 2), b = of[1].Order().ElementAt(of[1].Count / 2);
                 Console.WriteLine($"query sum(m['k3']) {keep} % kept  T{o,-3} compacted first {a,8:F2} ms -> by the selection from an eighth on {b,8:F2} ms  x{b / a:F3}  (sum {said[0]})");
+            }
+        }
+    }
+
+    /// <summary>
+    /// A program over the items of lists, whole on the engine: how many of l's items x have x * 3 + 7 above 1000000 (`l.Count(..)`), by the rows of a block, whose
+    /// items are worked out in one go: BLOCKS ("2048,256,64"), ITEMS a list.
+    /// </summary>
+    private static void Items(string data)
+    {
+        List<RecordBatch> batches = ListBatches(data, out string from);
+        long rows = batches.Sum(static b => (long)b.Length), items = batches.Sum(static b => (long)((ListArray)b.Column(b.Schema.GetFieldIndex("l"))).Values.Length);
+        Kaminari.Inazuma.MemoryBatchSource source = new("lists", batches[0].Schema, batches);
+        static ScalarExpr Fn(ScalarFunction f, params ScalarExpr[] of) => ScalarExpr.NewFunction(f, Microsoft.FSharp.Collections.ListModule.OfArray(of), LogicalType.Unknown);
+        static ScalarExpr Long(long v) => ScalarExpr.NewLiteral(LiteralValue.NewInt64(v));
+        ScalarExpr over = ScalarExpr.NewBinary(BinaryOp.Gt, ScalarExpr.NewBinary(BinaryOp.Add, ScalarExpr.NewBinary(BinaryOp.Multiply, ScalarExpr.NewColumn(""), Long(3)), Long(7)), Long(1_000_000));
+        (string Name, ScalarExpr Value)[] asked =
+        [
+            ("count", Fn(ScalarFunction.ListSum, Fn(ScalarFunction.ListEval, ScalarExpr.NewColumn("l"), ScalarExpr.NewCast(over, LogicalTypes.Int32, false)))),
+            ("any", ScalarExpr.NewCast(ScalarExpr.NewFunction(ScalarFunction.ListAny, Microsoft.FSharp.Collections.ListModule.OfArray([ScalarExpr.NewColumn("l"), over]), LogicalTypes.Boolean), LogicalTypes.Int32, false)),
+            ("where", Fn(ScalarFunction.ListSum, Fn(ScalarFunction.ListFilter, ScalarExpr.NewColumn("l"), over))),
+        ];
+        foreach (var (name, value) in asked)
+        {
+            LogicalPlan plan = LogicalPlan.NewProject(LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), source.Schema), Microsoft.FSharp.Collections.ListModule.OfArray([Tuple.Create("s",
+                ScalarExpr.NewAggregation(AggKind.Sum, Microsoft.FSharp.Core.FSharpOption<ScalarExpr>.Some(value), false))]));
+            foreach (string o in (Environment.GetEnvironmentVariable("T") ?? "1,16").Split(','))
+            {
+                foreach (int block in (Environment.GetEnvironmentVariable("BLOCKS") ?? "2048,256,64").Split(',').Select(int.Parse))
+                {
+                    var query = Kaminari.Inazuma.CompiledQuery.Create(plan, [SourceBinding.NewTable(source)], new(Threads: int.Parse(o), BlockRows: block));
+                    List<double> times = [];
+                    for (var w = Stopwatch.StartNew(); w.Elapsed.TotalSeconds < 2 || times.Count < 6;)
+                    {
+                        long t = Stopwatch.GetTimestamp();
+                        using (Kaminari.Inazuma.IBatchStream stream = query.Execute()) while (stream.ReadNextRecordBatch() is { } batch) batch.Dispose();
+                        times.Add(Stopwatch.GetElapsedTime(t).TotalMilliseconds);
+                    }
+                    double median = times.Order().ElementAt(times.Count / 2);
+                    Console.WriteLine($"items {name,-6} {from}, {rows} rows  T{o,-3} blocks of {block,5} rows  {median,8:F2} ms  {median * 1e6 / items,6:F3} ns/item");
+                }
             }
         }
     }

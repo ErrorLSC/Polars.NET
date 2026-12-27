@@ -23,6 +23,23 @@ namespace Inazuma.Tests;
 [Collection(nameof(MemoryTests))]
 public sealed class MemoryTests
 {
+    /// <summary>A program over the items of lists, one inside another, leaves nothing behind it, also where an item fails.</summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(4)]
+    public void ProgramsOverTheItemsOfLists_LeaveNothing(int threads) => WithRows(new Random(19), [.. Enumerable.Range(0, 5000).Select(static i => new Row(i, i, null, null, null, null, null, null, null, null, null, null))], source =>
+    {
+        ScalarExpr lists = Fn(ScalarFunction.ListOf, Col("L"), Col("L"), Bin(BinaryOp.Subtract, Col("L"), Lit(LiteralValue.NewInt64(1))));
+        ScalarExpr small = Fn(ScalarFunction.ListEval, Fn(ScalarFunction.ListFilter, lists, Bin(BinaryOp.Gt, Col(""), Lit(LiteralValue.NewInt64(10)))), ScalarExpr.NewCast(Col(""), LogicalTypes.UInt32, true));
+        ScalarExpr failing = Fn(ScalarFunction.ListEval, lists, ScalarExpr.NewCast(Col(""), LogicalTypes.UInt32, true)); // the first row's last is -1
+        long before = NativeMemoryLedger.Bytes;
+        EngineOptions options = new(Threads: threads, BlockRows: 512, MorselRows: 1024);
+        Assert.Equal(5000, Tables.Run(Project(Scan(), ("n", Fn(ScalarFunction.ListLen, small))), source, options).Count);
+        Assert.Throws<OverflowException>(() => Tables.Run(Project(Scan(), ("n", Fn(ScalarFunction.ListLen, failing))), source, options));
+        Assert.Equal(before, NativeMemoryLedger.Bytes);
+        return 0;
+    });
+
     /// <summary>What a grouping holds follows its groups: the rows may be any number.</summary>
     [Theory]
     [InlineData(1, false)]

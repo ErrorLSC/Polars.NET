@@ -26,6 +26,9 @@ internal abstract class Step
     /// <summary>Whether it works on the rows kept alone (<see cref="Worker.Wanted"/>), whatever lies in the registers beside them.</summary>
     public virtual bool TakesSelection => false;
 
+    /// <summary>Whether it may fail the query on a row (<see cref="Worker.Fail"/>).</summary>
+    public virtual bool MayFail => false;
+
     public abstract void Run(Worker worker);
 }
 

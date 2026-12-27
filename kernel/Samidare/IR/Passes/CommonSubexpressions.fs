@@ -40,19 +40,10 @@ module internal CommonSubexpressions =
     /// Counts and sizes saturate: a tree of many shared levels has more paths than an int64 counts.
     let private saturated = Int64.MaxValue / 4L
 
-    /// The function's arguments read in a list element's context (`Column ""` is the element), after the first.
-    let private hasElementLambda (fn: ScalarFunction) =
-        match fn with
-        | ScalarFunction.ListEval
-        | ScalarFunction.ListFilter
-        | ScalarFunction.ListAny
-        | ScalarFunction.ListAll -> true
-        | _ -> false
-
     /// The immediate sub-expressions, each with whether it is read in a list element's context.
     let private childrenIn (inElement: bool) (expr: ScalarExpr) : (bool * ScalarExpr) list =
         match expr with
-        | ScalarExpr.Function(fn, first :: rest, _) when hasElementLambda fn -> (inElement, first) :: (rest |> List.map (fun e -> true, e))
+        | ScalarExpr.Function(fn, first :: rest, _) when ScalarExprOps.hasElementLambda fn -> (inElement, first) :: (rest |> List.map (fun e -> true, e))
         | _ -> ScalarExprOps.children expr |> List.map (fun e -> inElement, e)
 
     /// Whether the node itself computes a row from that row alone (its children aside).

@@ -169,6 +169,7 @@ public static class NestedArrays
             Int32Array x => x.GetValue(i),
             Int64Array x => x.GetValue(i),
             UInt8Array x => x.GetValue(i),
+            UInt32Array x => x.GetValue(i),
             UInt64Array x => x.GetValue(i),
             Decimal128Array x => x.GetValue(i),
             _ => throw new NotSupportedException(array.GetType().Name),

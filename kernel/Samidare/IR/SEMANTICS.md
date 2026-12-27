@@ -329,6 +329,17 @@ without an item that is not null joins to the empty string.
 
 Strict materialization then reports a null that reaches a non-nullable member.
 
+**Functions of a list's items.** `ListEval`, `ListFilter`, `ListAny` and `ListAll` take a list and a body, which is worked
+out for each item: it reads the item as the column `""`, and nothing of the row the list is of. `ListEval` gives the list of
+what the body gives, `ListFilter` that of the items it is true for, `ListAny` whether it is true for one of them, `ListAll`
+whether it is for every one (true of a list without items). A null answer of a condition is no true one. Of a null list
+each is null. A body inside a body reads the items of the innermost list alone.
+
+A body that may fail fails the query on an item that .NET would get to: `ListEval` and `ListFilter` read every item of a
+row's list, `ListAny` and `ListAll` in their order up to the first that settles the answer. A failing item behind that one
+does not fail the query, and none does of a row that is not reached (see Rows a raising expression sees): the body cannot
+read the conditions of its row, so where a frontend's language skips such a function (see Guards) its list is made null there.
+
 **`AssertCount`.** The nodes that raise are `ScalarFunction.AssertCount` (`[count; value; guard]`), `RequireListed`,
 `CheckedNarrow` (see Checked sums), `CheckedRescale`, `CheckedCast` (see Casts) and `CheckedDivide` (see Checked
 division). `AssertCount` yields the value when the count (any 64-bit integer: a
@@ -540,8 +551,9 @@ rows. The steps run in the order they are written, each over the rows the steps 
 
 A condition, a key and the values taken once are written under the same steps as the value before theirs, step for
 step (`g.Where(p).OrderBy(k)` is `SortBy(Filter(v, p), [Filter(k, p)])`), and are computed on the rows the conditions
-before them left alone: what would fail on a row a condition leaves out does not fail the query. The Inazuma engine
-refuses by name a condition, a key or a value that may fail (a raising function, a checked conversion) behind a `Slice`
+before them left alone: what would fail on a row a condition leaves out does not fail the query. The value is
+computed on the rows all the steps leave, so that `g.Take(3).Select(x => checked((int)x.A))` fails on no other. The Inazuma engine
+refuses by name a condition or a key that may fail (a raising function, a checked conversion) behind a `Slice`
 or an `IsFirstDistinct`: which rows those leave is known of no row alone. Under `Min` and `Max` the distinct values
 (`Unique`, or the aggregate's distinct flag) are all the values.
 

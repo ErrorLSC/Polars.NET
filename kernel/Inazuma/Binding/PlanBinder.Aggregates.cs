@@ -298,19 +298,30 @@ internal sealed partial class PlanBinder
             List<ExpressionBinder.WrittenStep> steps = [];
             bool leftByNumber = false;
             // (What a step before read is computed on those rows already: it fails on none that a later step leaves out.)
-            List<ScalarExpr> read = [];
-            bool Fails(ScalarExpr of) => leftByNumber && !read.Contains(of) && input.Expressions.MayFail(of, input.Scope, node);
+            List<ScalarExpr> known = [];
+            bool Fails(ScalarExpr of) => leftByNumber && !known.Contains(of) && input.Expressions.MayFail(of, input.Scope, node);
             foreach (var (step, number) in rows.Steps.Select(static (s, i) => (s, i)))
             {
                 if (step.Of.Any(o => Fails(o.Expr))) return Refused(whole);
-                read.AddRange(step.Of.Select(static o => o.Expr));
+                known.AddRange(step.Of.Select(static o => o.Expr));
                 SortOrder[] of = KeysWhere(holds, step.Of, ordering: step.Kind == RowStepKind.Sort);
                 if (step.Kind != RowStepKind.Sort || of.Length > 0) steps.Add(step with { Of = of });
                 if (step.Kind == RowStepKind.Keep) holds = AndThen(holds, step.Of[0].Expr);
                 leftByNumber |= number < written && step.Kind is RowStepKind.Slice or RowStepKind.Once;
             }
-            // (The value is that of the rows all the steps leave.)
-            if (Fails(rows.Value)) return Refused(whole);
+            // The value is that of the rows all the steps leave. One that may fail is computed once those are known: the list is of what it reads
+            // of them, and it is worked out for each item.
+            if (Fails(rows.Value))
+            {
+                string[] read = [.. ScalarExprOps.collectColumns(rows.Value).Where(static c => c.Length > 0)];
+                if (read.Length == 0) return Refused(whole);
+                ScalarExpr[] items = [.. read.Select((c, i) => read.Length == 1 ? ScalarExpr.NewColumn("")
+                    : ScalarExpr.NewFunction(ScalarFunction.StructFieldByIndex, ListModule.OfArray([ScalarExpr.NewColumn(""), ScalarExpr.NewLiteral(LiteralValue.NewInt32(i))]),
+                        input.Expressions.TypeOf(ScalarExpr.NewColumn(c), input.Scope, node) is { } type ? LogicalType.NewArrow(type) : LogicalType.Unknown))];
+                ScalarExpr row = read.Length == 1 ? ScalarExpr.NewColumn(read[0]) : ScalarExpr.NewFunction(ScalarFunction.AsStruct, ListModule.OfSeq(read.Select(static (c, i) => ScalarExpr.NewAlias(ScalarExpr.NewColumn(c), $"{i}"))), LogicalType.Unknown);
+                ScalarExpr body = ScalarExprOps.substitute(FuncConvert.FromFunc<string, FSharpOption<ScalarExpr>>(name => read.IndexOf(name) is >= 0 and var at ? items[at] : FSharpOption<ScalarExpr>.None), rows.Value);
+                return ScalarExpr.NewFunction(ScalarFunction.ListEval, ListModule.OfArray([Listed(rows with { Value = row }, whole, written), body]), LogicalTypes.ListOfUnknown);
+            }
             var list = (ScalarExpr.Aggregation)ScalarExpr.NewAggregation(AggKind.List, FSharpOption<ScalarExpr>.Some(WhereHolds(holds, rows.Value)), false);
             if (rows.Condition is null && steps.Count == 0) return Map(list);
             if (input.Expressions.Aggregate(list, input.Scope, node, ScalarExpr.NewAggregation(AggKind.List, FSharpOption<ScalarExpr>.Some(rows.Written), false), rows.Condition, [.. steps]) is { } aggregate) return Known(aggregate);

@@ -20,7 +20,7 @@ namespace Inazuma.Tests;
 /// joins them, unites them, numbers them), each row comes out with the nested values it went in with. As keys and under
 /// functions they are refused by name.
 /// </summary>
-public sealed class NestedCarryTests
+public sealed partial class NestedCarryTests
 {
     /// <summary>A table of rows numbered by <c>id</c>, with a key <c>k</c> (null at times), a number <c>sel</c> below 100 and a column of each nested type.</summary>
     private sealed class Table : IDisposable
@@ -1848,13 +1848,17 @@ public sealed class NestedCarryTests
             ("Project: ", Project(table.Scan(), ("c", ScalarExpr.NewCast(n, LogicalTypes.String, false)))),
             ("Project: ", Project(table.Scan(), ("c", ScalarExpr.NewCast(Col("sel"), LogicalType.NewArrow(NestedArrays.Types[0]), false)))),
             ("Project: ", Project(table.Scan(), ("c", ScalarExpr.NewCast(n, LogicalType.NewArrow(NestedArrays.Types[3]), false)))),
+            // A condition of the items that is none; keys of maps that a cast changes; a column of the row beside the item.
+            ("Project: ", Project(table.Scan(), ("c", Fn(ScalarFunction.ListAny, n, Bin(BinaryOp.Add, Col(""), Col("")))))),
+            ("Project: ", Project(table.Scan(), ("c", ScalarExpr.NewCast(Col("n4"), LogicalType.NewArrow(new MapType(Int32Type.Default, Int32Type.Default)), true)))),
+            ("Project: there is no column 'k'", Project(table.Scan(), ("c", Fn(ScalarFunction.ListEval, n, Bin(BinaryOp.Add, Col(""), Col("k")))))),
             // What has no sum, no mean or no strings to join; a value of another type than the items; items of two types.
             ("Project: ", Project(table.Scan(), ("c", Fn(ScalarFunction.ListSum, Col("n1"))))),
             ("Project: ", Project(table.Scan(), ("c", Fn(ScalarFunction.ListMean, Col("n3"))))),
             ("Project: ", Project(table.Scan(), ("c", Fn(ScalarFunction.ListSum, Fn(ScalarFunction.ListOf, ScalarExpr.NewCast(Col("sel"), LogicalTypes.Date, false)))))),
             ("Project: ", Project(table.Scan(), ("c", Fn(ScalarFunction.ListMean, Fn(ScalarFunction.ListOf, ScalarExpr.NewCast(Col("sel"), LogicalTypes.Date, false)))))),
             ("Project: ", Project(table.Scan(), ("c", Fn(ScalarFunction.ListMin, Col("n6"))))),
-            ("Project: ", Project(table.Scan(), ("c", Fn(ScalarFunction.NewListJoin(false), n, Lit(LiteralValue.NewString(",")))))),
+            ("Project: ", Project(table.Scan(), ("c", Fn(ScalarFunction.NewListJoin(false), Col("n3"), Lit(LiteralValue.NewString(",")))))),
             ("Project: ", Project(table.Scan(), ("c", Fn(ScalarFunction.NewListContains(true), n, Col("sel"))))),
             ("Project: ", Project(table.Scan(), ("c", Fn(ScalarFunction.ListOf, Col("id"), Col("sel"))))),
             // Items that are structs or lists are not put in order yet; two lists of other items are not put together.
@@ -1868,10 +1872,9 @@ public sealed class NestedCarryTests
             ("Project: ", Project(table.Scan(), ("c", Fn(ScalarFunction.StructFieldByIndex, Col("n5"), Int(3))))),
             ("Project: ", Project(table.Scan(), ("c", Fn(ScalarFunction.AsStruct, ScalarExpr.NewAlias(Col("k"), "a"), ScalarExpr.NewAlias(Col("sel"), "a"))))),
             // A group's list of some of its rows, or of each value once; of the rows of a window; rows made of the items of two columns, of what is no list.
-            // A condition, a key or the value that may fail, behind rows taken by their number or the first of each value: which rows those leave is known of no row alone.
+            // A condition or a key that may fail, behind rows taken by their number or the first of each value: which rows those leave is known of no row alone.
             ("GroupBy: implode(", LogicalPlan.NewGroupBy(table.Scan(), ListModule.OfArray([Col("k")]), ListModule.OfArray([Tuple.Create("c", Fn(ScalarFunction.Implode, Fn(ScalarFunction.Filter, ScalarExpr.NewSlice(Col("id"), 0, 3), ScalarExpr.NewSlice(Bin(BinaryOp.Lt, ScalarExpr.NewCast(Col("sel"), LogicalTypes.UInt32, true), Lit(LiteralValue.NewUInt32(3))), 0, 3)), Flag(true)))]), FSharpOption<ScalarExpr>.None, false)),
             ("GroupBy: implode(", LogicalPlan.NewGroupBy(table.Scan(), ListModule.OfArray([Col("k")]), ListModule.OfArray([Tuple.Create("c", Fn(ScalarFunction.Implode, ScalarExpr.NewSortBy(Fn(ScalarFunction.Filter, Col("sel"), Fn(ScalarFunction.IsFirstDistinct, Col("sel"))), ListModule.OfArray([new SortOrder(Fn(ScalarFunction.Filter, ScalarExpr.NewCast(Col("id"), LogicalTypes.UInt32, true), Fn(ScalarFunction.IsFirstDistinct, Col("sel"))), false, false)])), Flag(true)))]), FSharpOption<ScalarExpr>.None, false)),
-            ("GroupBy: implode(", LogicalPlan.NewGroupBy(table.Scan(), ListModule.OfArray([Col("k")]), ListModule.OfArray([Tuple.Create("c", Fn(ScalarFunction.Implode, ScalarExpr.NewSlice(ScalarExpr.NewCast(Col("id"), LogicalTypes.UInt32, true), -3, 2), Flag(true)))]), FSharpOption<ScalarExpr>.None, false)),
             // A key written under none of the steps, after the rows were put in an order: it would be read in the order they had.
             ("GroupBy: implode(", LogicalPlan.NewGroupBy(table.Scan(), ListModule.OfArray([Col("k")]), ListModule.OfArray([Tuple.Create("c", Fn(ScalarFunction.Implode, ScalarExpr.NewSortBy(ScalarExpr.NewSortBy(Col("id"), ListModule.OfArray([new SortOrder(Col("sel"), true, false)])), ListModule.OfArray([new SortOrder(Col("k"), false, false)])), Flag(true)))]), FSharpOption<ScalarExpr>.None, false)),
             ("GroupBy: ", LogicalPlan.NewGroupBy(table.Scan(), ListModule.OfArray([Col("k")]), ListModule.OfArray([Tuple.Create("c", ScalarExpr.NewAggregation(AggKind.List, FSharpOption<ScalarExpr>.Some(Col("id")), true))]), FSharpOption<ScalarExpr>.None, false)),
