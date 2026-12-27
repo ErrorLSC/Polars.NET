@@ -1,4 +1,7 @@
 #nullable enable
+using Kaminari.Samidare.Sql;
+using Polars.NET.Core.Linq.Backend;
+
 namespace Polars.CSharp.Linq.Tests.Sql;
 
 /// <summary>
@@ -21,6 +24,22 @@ public class SqlFunctionTests
         var actual = TpcdsSqlResultTests.Run(catalog, sql);
         var difference = SqlOracle.Difference(expected, actual);
         Assert.True(difference is null, $"{difference}; {expected.Count} rows expected, {actual.Count} given");
+    }
+
+    private enum Color { Red, Green }
+
+    private sealed record Painted(int Id, Color E);
+
+    /// A list of lists of an Enum, which has no Arrow type: the lists are its items, not theirs one behind another.
+    [Fact]
+    public void Lists_of_lists_of_an_Enum()
+    {
+        using var frame = DataFrame.From<Painted>([new(1, Color.Red), new(2, Color.Green)]);
+        using var lazy = frame.Lazy();
+        var catalog = new SqlCatalog();
+        catalog.Register("t", PolarsTableSources.OfLazyFrame(lazy.Handle));
+        var rows = TpcdsSqlResultTests.Run(catalog, "SELECT len([[E], [E]]) AS n, len([[E], [E]][1]) AS a, len(([[E]] || [[E], [E]])[3]) AS b FROM t");
+        Assert.All(rows, static row => Assert.Equal([2L, 1L, 1L], row.Select(static v => Convert.ToInt64(v))));
     }
 
     /// Lists where the frontend means something else than DuckDB: an item's number below 1 names no item (DuckDB counts

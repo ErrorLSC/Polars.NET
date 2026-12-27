@@ -369,6 +369,13 @@ internal static class PolarsScalarLowerer
             case ScalarExpr.Function { func.IsStrIsoTemporal: true, args: [var text], returnType: var target } when TextShapes.isoTextAs(target, text) is { Value: var parses }:
                 return Lower(parses);
 
+            // A list of lists: the engine puts the items of lists one behind another, so a list that is an item goes in as the field of a struct, and is taken out of it.
+            case ScalarExpr.Function { func.IsListOf: true, args: { IsEmpty: false } items } f when HoldsLists(f.returnType):
+            {
+                var wrapped = PolarsWrapper.ConcatList([.. items.Select(item => PolarsWrapper.AsStruct([PolarsWrapper.Alias(Lower(item), "item")]))]);
+                return PolarsWrapper.ListEval(wrapped, PolarsWrapper.StructFieldByName(PolarsWrapper.Col(""), ["item"]));
+            }
+
             case ScalarExpr.Function f:
                 return LowerFunction(f.func, f.args);
 
@@ -685,6 +692,14 @@ internal static class PolarsScalarLowerer
     }
 
     private static string? StringLiteral(ScalarExpr e) => e is ScalarExpr.Literal { value: LiteralValue.String s } ? s.Item : null;
+
+    // Whether a type is one of lists whose items are lists or maps, whatever those hold (an Enum has no Arrow type).
+    private static bool HoldsLists(LogicalType type) => type switch
+    {
+        LogicalType.ListOf { element: LogicalType.ListOf or LogicalType.Arrow { arrowType: ListType or LargeListType or MapType } } => true,
+        LogicalType.Arrow { arrowType: ListType { ValueDataType: ListType or LargeListType or MapType } } => true,
+        _ => false,
+    };
 
     private static ExprHandle LowerFunction(ScalarFunction fn, FSharpList<ScalarExpr> args)
     {

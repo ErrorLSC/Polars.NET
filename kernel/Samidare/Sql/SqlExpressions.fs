@@ -690,7 +690,7 @@ module internal SqlExpressions =
             match SqlTypes.ofTypeName typeName with
             | Some(LogicalType.ListOf itemType) ->
                 let cast (item: SqlExpr) = (bind binder { Kind = SqlExprKind.Cast(item, itemTypeName, isTry); Span = item.Span }).Expr
-                listValue binder span (items |> List.map cast) itemType
+                listValue (items |> List.map cast) itemType
             | _ -> fail binder typeName.Span $"Unknown type {itemTypeName.Name}" (Some "Types: BOOLEAN, SMALLINT, INTEGER, BIGINT, DECIMAL(p, s), REAL, DOUBLE, VARCHAR, DATE, TIMESTAMP, MAP(key, value), and lists of them (INTEGER[]).")
 
         | SqlExprKind.Cast(operand, typeName, isTry) ->
@@ -757,7 +757,7 @@ module internal SqlExpressions =
         | SqlExprKind.ArrayLiteral items ->
             let values, itemType = unifyAll binder (items |> List.map (fun i -> i.Span)) "combine list items of" (items |> List.map (bind binder))
             if SqlTypes.isNull itemType then fail binder span "A list of NULLs has no item type" (Some "Give it one: CAST([NULL] AS INTEGER[]).")
-            listValue binder span (values |> List.map (fun v -> v.Expr)) itemType
+            listValue (values |> List.map (fun v -> v.Expr)) itemType
         | SqlExprKind.Lambda _ ->
             fail binder span "A function of each item (x -> ...) is no value of its own" (Some "It is the second argument of list_transform(list, x -> ...) and list_filter(list, x -> ...).")
         | SqlExprKind.MapLiteral [] ->
@@ -1522,14 +1522,11 @@ module internal SqlExpressions =
         | _ -> ScalarExpr.Binary(BinaryOp.Subtract, e, lit (LiteralValue.Int64 n))
 
     /// A list of the items (each already of the item type), in order; no item: the empty list of that type.
-    and private listValue (binder: SqlBinder) (span: SqlSpan) (items: ScalarExpr list) (itemType: LogicalType) : SqlValue =
-        match SqlTypes.classify itemType with
-        | SqlTypeClass.List _
-        | SqlTypeClass.Map _ -> fail binder span $"A list of {SqlTypes.display itemType} items cannot be written out" (Some "Lists of numbers, texts, booleans, dates and timestamps can.")
-        | _ -> ()
+    and private listValue (items: ScalarExpr list) (itemType: LogicalType) : SqlValue =
         let t = LogicalType.ListOf itemType
-        match items with
-        | [] -> value (lit (LiteralValue.EmptyList itemType)) t
+        match items, SqlTypes.classify itemType with
+        | [], _ -> value (lit (LiteralValue.EmptyList itemType)) t
+        | _, (SqlTypeClass.List _ | SqlTypeClass.Map _ | SqlTypeClass.Other) -> value (ScalarExpr.Function(ScalarFunction.ListOf, items, t)) t
         // (Each item as the item type: a literal's own type may not be settled in the engine.)
         | _ -> value (ScalarExpr.Function(ScalarFunction.ListOf, items |> List.map (fun e -> ScalarExpr.Cast(e, itemType, true)), t)) t
 

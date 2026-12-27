@@ -110,16 +110,16 @@ module internal ListTranslator =
             | _ -> None
         literal
 
-    /// A list written out of single values (not bytes: a `byte[]` is a binary value; not collections: an engine would
-    /// concatenate them; not enums, whose layout is the column's): its element type and items.
+    /// A list written out of single values (not bytes: a `byte[]` is a binary value; not enums, whose layout is the column's),
+    /// or of lists of such in turn (`new[] { x.A, x.B.Take(2).ToArray() }`): its element type and items.
     let internal tryListLiteral (expr: Expression) : (Type * Expression list) option =
-        tryListItems expr
-        |> Option.filter (fun (element, _) ->
+        let rec isValue (element: Type) =
             let core = ClrTypeHelper.UnwrapCoreType element
-            (element = typeof<string> || ClrTypeHelper.IsScalarType element)
-            && not core.IsEnum
-            && core <> typeof<byte>
-            && (LogicalTypes.tryOfClrType element).IsSome)
+            if element.IsArray then isValue (element.GetElementType())
+            elif element.IsGenericType && (element.GetGenericTypeDefinition() = typedefof<list<_>> || element.GetGenericTypeDefinition() = typedefof<System.Collections.Generic.List<_>>) then
+                isValue (element.GetGenericArguments().[0])
+            else (element = typeof<string> || ClrTypeHelper.IsScalarType element) && not core.IsEnum && core <> typeof<byte>
+        tryListItems expr |> Option.filter (fun (element, _) -> isValue element && (LogicalTypes.tryOfClrType element).IsSome)
 
     /// A list written out of objects (records, classes, anonymous objects, tuples), also of F# options of them (`[ Some
     /// { V = x.K }; None ]`, a None a null item): its element type and items.

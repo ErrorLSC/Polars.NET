@@ -106,20 +106,25 @@ public static class ArrowReader
     {
         if (targetType == typeof(object))
         {
-            targetType = ArrowTypeResolver.GetNetTypeFromArrowType(array.Data.DataType);
-            // A list with a null item among values that have no null of their own (numbers, dates): an array of nullable
-            // items. A list without one stays an array of the items' own type.
+            targetType = WithNulls(array, ArrowTypeResolver.GetNetTypeFromArrowType(array.Data.DataType));
+        }
+
+        // A list with a null item among values that have no null of their own (numbers, dates): an array of nullable
+        // items, also inside a list of lists. A list without one stays an array of the items' own type.
+        static Type WithNulls(IArrowArray array, Type type)
+        {
             IArrowArray? items = array switch
             {
+                MapArray => null,
                 ListArray list => list.Values,
                 LargeListArray list => list.Values,
                 FixedSizeListArray list => list.Values,
                 _ => null,
             };
-            if (items is not null && targetType.IsArray && targetType.GetElementType() is { IsValueType: true } item && Nullable.GetUnderlyingType(item) is null && HasNull(items))
-            {
-                targetType = typeof(Nullable<>).MakeGenericType(item).MakeArrayType();
-            }
+            if (items is null || !type.IsArray) return type;
+            Type item = type.GetElementType()!;
+            if (item.IsValueType && Nullable.GetUnderlyingType(item) is null && HasNull(items)) return typeof(Nullable<>).MakeGenericType(item).MakeArrayType();
+            return item.IsArray ? WithNulls(items, item).MakeArrayType() : type;
         }
 
         // Direct check for FSharpOption<U>

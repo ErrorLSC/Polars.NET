@@ -139,7 +139,22 @@ module internal ExprTranslator =
                 match items with
                 | [] -> Some(ScalarExpr.Literal(LiteralValue.EmptyList elementType))
                 | _ ->
-                    let translated = items |> List.map (eval ctx)
+                    // The values the innermost of the lists hold; a list among the items that is there already (`new[] { x.A, new[] { 1, 2 } }`)
+                    // is written out of its values.
+                    let rec innermost (t: Type) =
+                        match ClrTypeHelper.TryGetEnumerableElementType t with
+                        | null -> t
+                        | _ when ClrTypeHelper.IsScalarType t -> t
+                        | item -> innermost item
+                    let rec writtenOut (item: Expression) =
+                        // (The item itself where it is no such list: a conversion around it is of its value.)
+                        match ExpressionPatterns.unwrap item with
+                        | :? ConstantExpression as c when not (isNull c.Value) && not (ClrTypeHelper.IsScalarType c.Type) ->
+                            let held = ClrTypeHelper.TryGetEnumerableElementType c.Type
+                            let values = [| for v in (c.Value :?> System.Collections.IEnumerable) -> writtenOut (Expression.Constant(v, held)) |]
+                            if values.Length = 0 then item else Expression.NewArrayInit(held, values) :> Expression
+                        | _ -> item
+                    let translated = items |> List.map (writtenOut >> eval ctx)
                     if translated |> List.forall Option.isSome then
                         // The type a column of such lists has (an Arrow list), as ingestion gives it.
                         let listType = LogicalTypes.tryOfClrType (element.MakeArrayType()) |> Option.defaultValue (LogicalType.ListOf elementType)
@@ -149,7 +164,7 @@ module internal ExprTranslator =
                         let typed (item: ScalarExpr) =
                             match item with
                             | ScalarExpr.Column _ | ScalarExpr.Literal _ -> item
-                            | _ when ClrTypeHelper.UnwrapCoreType element = typeof<decimal> -> item
+                            | _ when ClrTypeHelper.UnwrapCoreType(innermost element) = typeof<decimal> -> item
                             | _ -> ScalarExpr.Cast(item, elementType, false)
                         Some(ScalarExpr.Function(ScalarFunction.ListOf, translated |> List.map (Option.get >> typed), listType))
                     else

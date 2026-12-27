@@ -310,6 +310,7 @@ null. See the `nullsEqual` flag for a null value: with it, a list with a null it
 without an item that is not null joins to the empty string.
 
 **`ListOf`** makes a list of its arguments, an item each, in their order: never null, a null argument a null item.
+An argument that is a list is an item too, whole: its items are not taken out of it.
 
 **Lists made of a list's items.** Of a null list each is null.
 

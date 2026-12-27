@@ -442,7 +442,7 @@ internal static unsafe partial class ListBlocks
 
     /// <summary>
     /// A list for each row of the row's values of <paramref name="parts"/>, in their order (blocks of the rows of one
-    /// storage or of nulls, of any encoding; none of lists or structs): never null, a null value a null item.
+    /// storage or of nulls, of any encoding): never null, a null value a null item.
     /// </summary>
     public static ColumnBlock Of(ReadOnlySpan<ColumnBlock> parts, int length, BlockScratch scratch)
     {

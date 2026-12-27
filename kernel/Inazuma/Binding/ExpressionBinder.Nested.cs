@@ -2,6 +2,7 @@ using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Inazuma.Execution;
 using Kaminari.Samidare.IR;
+using Kaminari.Sazanami.Arrow.TypeSystem;
 using Kaminari.Sazanami.Blocks;
 using Kaminari.Sazanami.Expressions;
 using Kaminari.Sazanami.Kernels;
@@ -160,9 +161,8 @@ internal sealed partial class ExpressionBinder
             {
                 int first = Bind(one, node), second = Bind(other, node);
                 if (first == None || second == None) return None;
-                // (Items that are lists, maps or structs are not gathered from two blocks.)
-                if (ItemOf(TypeOf(first)) is not { } item || ItemOf(TypeOf(second)) is not { } items || StorageTypes.TryOf(item) is null || !SameKind(ValueTypes.ValueType(item), ValueTypes.ValueType(items))) return null;
-                return Made(e, TypeOf(first), [first, second], target => new ListConcatStep(target, first, second));
+                if (ItemOf(TypeOf(first)) is not { } item || ItemOf(TypeOf(second)) is not { } items || StorageTypes.Carried(item) is null || Together(TypeOf(first), TypeOf(second)) is not { } type) return null;
+                return Made(e, type, [first, second], target => new ListConcatStep(target, first, second));
             }
             // A list of the row's values, which are of one type.
             case ScalarExpr.Function { func.IsListOf: true, args: var items } when items.Length > 0:
@@ -170,7 +170,8 @@ internal sealed partial class ExpressionBinder
                 int[] parts = [.. items.Select(item => Bind(item, node))];
                 if (parts.Contains(None)) return None;
                 IArrowType? item = parts.Select(TypeOf).FirstOrDefault(static t => t is not NullType);
-                if (item is null || StorageTypes.TryOf(item) is null || parts.Any(part => !SameKind(item, TypeOf(part)))) return null;
+                foreach (int part in parts) item = item is null ? null : Together(item, TypeOf(part));
+                if (item is null || StorageTypes.Carried(item) is null) return null;
                 return Made(e, new ListType(new Field("item", ValueTypes.AsViews(item), true)), parts, target => new ListOfStep(target, parts));
             }
             // The registers of the fields are the struct's as they lie; the fields are named by their aliases (InRegisters).
@@ -202,7 +203,7 @@ internal sealed partial class ExpressionBinder
             }
             // [key; value; ...; guard]: off the guard's rows the map is null, and no key fails.
             case ScalarExpr.Function { func.IsMapOf: true, args: var args, returnType: LogicalType.Arrow { arrowType: MapType map } } when args.Length % 2 == 1 && args.Length > 1
-                && StorageTypes.TryOf(map.KeyField.DataType) is not null && StorageTypes.TryOf(map.ValueField.DataType) is not null:
+                && StorageTypes.TryOf(map.KeyField.DataType) is not null && StorageTypes.Carried(map.ValueField.DataType) is not null:
             {
                 ScalarExpr reached = args[args.Length - 1];
                 bool always = IsTrue(reached);
@@ -213,7 +214,8 @@ internal sealed partial class ExpressionBinder
                 if (parts.Contains(None)) return None;
                 for (int p = 0; p < parts.Length; p++)
                 {
-                    if (!SameKind(p % 2 == 0 ? map.KeyField.DataType : map.ValueField.DataType, TypeOf(parts[p]))) return null;
+                    IArrowType part = p % 2 == 0 ? map.KeyField.DataType : map.ValueField.DataType;
+                    if (!(part is NestedType ? Holds(part, TypeOf(parts[p])) : SameKind(part, TypeOf(parts[p])))) return null;
                 }
                 ScalarExpr[] keys = [.. ScalarExprOps.mapKeys(args)];
                 // A key that may be null may fail: on the rows of the branch being bound alone.
@@ -228,7 +230,7 @@ internal sealed partial class ExpressionBinder
                 if (ValueTypes.Same(from, to)) return maps;
                 // Each entry made anew, as the items of a list are. (Keys that a cast changes, or has no value for, might be one key, or none.)
                 IArrowType key = from.KeyField.DataType, other = to.KeyField.DataType;
-                if (!SameKind(other, key) && !FilterShapes.castKeepsValues(key, other)) return null;
+                if (!Holds(other, key) && !FilterShapes.castKeepsValues(key, other)) return null;
                 ScalarExpr entry = ScalarExpr.NewFunction(ScalarFunction.AsStruct, ListModule.OfArray([Part(0, other), Part(1, to.ValueField.DataType)]), LogicalType.Unknown);
                 return Items(e, ScalarFunction.ListEval, maps, new StructType([from.KeyField, from.ValueField]), entry, node, to);
 
@@ -237,7 +239,7 @@ internal sealed partial class ExpressionBinder
                 {
                     IArrowType own = field == 0 ? key : from.ValueField.DataType;
                     ScalarExpr part = ScalarExpr.NewFunction(ScalarFunction.StructFieldByIndex, ListModule.OfArray([ScalarExpr.NewColumn(""), ScalarExpr.NewLiteral(LiteralValue.NewInt32(field))]), LogicalType.NewArrow(own));
-                    return ScalarExpr.NewAlias(SameKind(type, own) ? part : ScalarExpr.NewCast(part, LogicalType.NewArrow(type), cast.isStrict), $"{field}");
+                    return ScalarExpr.NewAlias(Holds(type, own) ? part : ScalarExpr.NewCast(part, LogicalType.NewArrow(type), cast.isStrict), $"{field}");
                 }
             }
             case ScalarExpr.Binary { op: { IsEq: true } or { IsNotEq: true } } b when LooksNested(b.left) || LooksNested(b.right):
@@ -358,10 +360,46 @@ internal sealed partial class ExpressionBinder
         _ => null,
     };
 
-    /// <summary>Whether the values of one type are those of another as they lie in blocks: the same type, or strings and binaries of any layout.</summary>
-    private static bool SameKind(IArrowType type, IArrowType other) =>
-        other is NullType || ValueTypes.Same(type, other)
-        || (type, other) is (StringType or StringViewType, StringType or StringViewType) or (BinaryType or BinaryViewType, BinaryType or BinaryViewType);
+    /// <summary>Whether the values of one type are those of another as they lie in blocks (<see cref="Together"/>).</summary>
+    private static bool SameKind(IArrowType type, IArrowType other) => Together(type, other) is not null;
+
+    /// <summary>Whether values of <paramref name="other"/> are values of <paramref name="type"/> as they lie: decimals of no more digits than it says, too.</summary>
+    private static bool Holds(IArrowType type, IArrowType other) => Together(type, other) is { } both && ArrowTypes.SameType(both, type);
+
+    /// <summary>
+    /// The type of values of two types that lie in blocks alike: the same type, strings and binaries of any layout, lists by 32-bit and by 64-bit
+    /// offsets, all the way down; laid out as the first, its decimals of as many digits as either's. Null: they do not.
+    /// </summary>
+    private static IArrowType? Together(IArrowType type, IArrowType other)
+    {
+        switch (type, other)
+        {
+            case (_, NullType) or (StringType or StringViewType, StringType or StringViewType) or (BinaryType or BinaryViewType, BinaryType or BinaryViewType):
+                return type;
+            case (Decimal128Type x, Decimal128Type y):
+                return x.Scale != y.Scale ? null : x.Precision >= y.Precision ? x : y;
+            case (MapType x, MapType y):
+                return Part(x.KeyField, y.KeyField) is { } key && Part(x.ValueField, y.ValueField) is { } value ? new MapType(key, value, x.KeySorted) : null;
+            case (StructType x, StructType y):
+            {
+                if (x.Fields.Count != y.Fields.Count) return null;
+                Field?[] fields = [.. x.Fields.Zip(y.Fields, static (a, b) => a.Name == b.Name ? Part(a, b) : null)];
+                return fields.Contains(null) ? null : new StructType([.. fields.Select(static f => f!)]);
+            }
+            case (ListType or LargeListType, ListType or LargeListType):
+                if (Part(Items(type), Items(other)) is not { } item) return null;
+                return type is ListType ? new ListType(item) : new LargeListType(item);
+            default:
+                return ValueTypes.Same(type, other) ? type : null;
+        }
+
+        static Field? Part(Field a, Field b) => Together(a.DataType, b.DataType) is { } type ? new Field(a.Name, type, a.IsNullable, a.Metadata) : null;
+
+        static Field Items(IArrowType list) => list is ListType l ? l.ValueField : ((LargeListType)list).ValueField;
+    }
+
+    // The Arrow type of an expression's type as written; null where it has none.
+    private static IArrowType? Written(LogicalType type) => LogicalTypes.tryArrow(type)?.Value;
 
     // Whether an expression over registers gives lists, maps or structs, as far as it shows before it is bound.
     private bool LooksNested(ScalarExpr e) => e switch
@@ -369,8 +407,8 @@ internal sealed partial class ExpressionBinder
         ScalarExpr.Function { func: { IsMapOf: true } or { IsMapKeys: true } or { IsMapValues: true } or { IsAsStruct: true } or { IsListOf: true } or { IsListEval: true } or { IsListFilter: true }
             or { IsListHead: true } or { IsListTail: true } or { IsListSlice: true } or { IsListReverse: true } or { IsListSort: true } or { IsListUnique: true }
             or { IsListIntersection: true } or { IsListUnion: true } or { IsListDifference: true } or { IsListConcat: true } } => true,
-        ScalarExpr.Cast { targetType: LogicalType.Arrow { arrowType: MapType or ListType or LargeListType or StructType } } => true,
-        ScalarExpr.Literal { value: LiteralValue.Null { DataType: LogicalType.Arrow { arrowType: MapType or ListType or LargeListType or StructType } } } => true,
+        ScalarExpr.Cast { targetType: var to } when Written(to) is MapType or ListType or LargeListType or StructType => true,
+        ScalarExpr.Literal { value: LiteralValue.Null none } when Written(none.DataType) is MapType or ListType or LargeListType or StructType => true,
         ScalarExpr.Conditional c => LooksNested(c.ifTrue) || LooksNested(c.ifFalse),
         _ => Read(e) is { } type && StorageTypes.Carried(type) is { } storage && StorageTypes.IsNested(storage),
     };

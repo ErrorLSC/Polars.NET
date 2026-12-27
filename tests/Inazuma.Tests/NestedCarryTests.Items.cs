@@ -210,10 +210,10 @@ public sealed partial class NestedCarryTests
 
     /// <summary>
     /// A value of each nested type chosen by a test between two columns (a null of either is one), by the first that is not null of two and of three, every way: the
-    /// values of the row each came from, whatever lies under the nulls.
+    /// values of the row each came from, whatever lies under the nulls. Made the items of a list, and such lists put one behind another, they are the same values.
     /// </summary>
     [Fact]
-    public void NestedValues_AreChosenAmong()
+    public void NestedValues_AreChosenAmong_AndMadeItemsOfLists()
     {
         using Table left = new(new Random(95), 200, 0, unique: true), right = new(new Random(96), 200, 1000, unique: true);
         LogicalPlan both = LogicalPlan.NewJoin(left.Scan(0), Project(right.Scan(1), [("k2", Col("k")), ("id2", Col("id")), .. right.Names.Select(static n => ($"{n}_2", Col(n)))]), ListModule.OfArray([Col("k")]), ListModule.OfArray([Col("k2")]), JoinKind.Inner,
@@ -225,6 +225,9 @@ public sealed partial class NestedCarryTests
             columns.Add(($"case {name}", ScalarExpr.NewConditional(Below(40), one, other)));
             columns.Add(($"first {name}", ScalarExpr.NewCoalesce(ListModule.OfArray([one, other]))));
             columns.Add(($"both {name}", ScalarExpr.NewConditional(Below(20), other, ScalarExpr.NewConditional(Below(60), ScalarExpr.NewCoalesce(ListModule.OfArray([other, one])), one))));
+            ScalarExpr made = Fn(ScalarFunction.ListOf, one, other);
+            columns.Add(($"list {name}", made));
+            columns.Add(($"lists {name}", Fn(ScalarFunction.ListConcat, made, Fn(ScalarFunction.ListFilter, Fn(ScalarFunction.ListOf, other, other, one), ScalarExpr.NewUnary(UnaryOp.IsNotNull, Item)))));
         }
         LogicalPlan plan = Project(LogicalPlan.NewFilter(both, Below(80)), [.. columns]);
         foreach (EngineOptions way in Ways)
@@ -241,15 +244,30 @@ public sealed partial class NestedCarryTests
                         int sel = ((Int32Array)batch.Column(2)).GetValue(i)!.Value;
                         for (int c = 0; c < left.Names.Length; c++)
                         {
-                            object?[] wanted = [sel < 40 ? one[c] : other[c], one[c] ?? other[c], sel < 20 ? other[c] : sel < 60 ? other[c] ?? one[c] : one[c]];
+                            object?[] wanted = [sel < 40 ? one[c] : other[c], one[c] ?? other[c], sel < 20 ? other[c] : sel < 60 ? other[c] ?? one[c] : one[c],
+                                (object?[])[one[c], other[c]], (object?[])[one[c], other[c], .. ((object?[])[other[c], other[c], one[c]]).Where(static v => v is not null)]];
                             for (int w = 0; w < wanted.Length; w++)
-                                Assert.True(NestedArrays.Compare(wanted[w], NestedArrays.Model(batch.Column(3 + 3 * c + w), i)) == 0, $"{way}, row {i}, column {left.Names[c]}, way {w}: {NestedArrays.Render(batch.Column(3 + 3 * c + w), i)}");
+                                Assert.True(NestedArrays.Compare(wanted[w], NestedArrays.Model(batch.Column(3 + wanted.Length * c + w), i)) == 0, $"{way}, row {i}, column {left.Names[c]}, way {w}: {NestedArrays.Render(batch.Column(3 + wanted.Length * c + w), i)}");
                         }
                     }
                 }
             }
             Assert.Equal(left.Rows.Count(static r => r.Sel < 80), rows);
         }
+    }
+
+    /// <summary>Lists of decimals of one scale and of 5 and 38 digits, made items of a list, one behind another, or chosen among: decimals of 38 digits, whichever comes first.</summary>
+    [Fact]
+    public void DecimalsInsideListsPutTogether_AreOfTheMostDigits()
+    {
+        using Table table = new(new Random(97), 20, 0);
+        static ScalarExpr Of(int digits) => Fn(ScalarFunction.ListOf, ScalarExpr.NewCast(Col("sel"), LogicalTypes.decimalOf(digits, 0), true));
+        ScalarExpr few = Fn(ScalarFunction.ListOf, Of(5)), many = Fn(ScalarFunction.ListOf, Of(38));
+        LogicalPlan plan = Project(table.Scan(), ("a", Fn(ScalarFunction.ListOf, Of(5), Of(38))), ("b", Fn(ScalarFunction.ListConcat, few, many)), ("c", ScalarExpr.NewConditional(Below(50), few, many)), ("d", Fn(ScalarFunction.ListConcat, many, few)));
+        CompiledQuery query = CompiledQuery.Create(plan, [SourceBinding.NewTable(table.Source)]);
+        Assert.All(query.Schema.FieldsList, static f => Assert.Equal(38, ((Decimal128Type)((ListType)((ListType)f.DataType).ValueDataType).ValueDataType).Precision));
+        using IBatchStream stream = query.Execute();
+        Assert.Equal(20, Tables.Rows(stream).Count);
     }
 
     /// <summary>

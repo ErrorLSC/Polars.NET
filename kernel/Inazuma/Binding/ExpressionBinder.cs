@@ -303,7 +303,7 @@ internal sealed partial class ExpressionBinder(List<string> unsupported)
     /// <summary>A cast that leaves the values as they are (a string to a string, a null to another type): its operand.</summary>
     private int SameValues(ScalarExpr e)
     {
-        if (e is not ScalarExpr.Cast { targetType: LogicalType.Arrow { arrowType: var target } } cast || cast.expr is not ScalarExpr.Column c) return None;
+        if (e is not ScalarExpr.Cast { expr: ScalarExpr.Column c } cast || Written(cast.targetType) is not { } target) return None;
         int operand = Number(c.name);
         IArrowType type = _registers[operand].Type;
         if (type is NullType && StorageTypes.Carried(target) is not null) return Literal(LiteralValue.NewNull(cast.targetType), e);
@@ -381,8 +381,7 @@ internal sealed partial class ExpressionBinder(List<string> unsupported)
     private static IArrowType? Common(IArrowType a, IArrowType b) =>
         a is NullType ? b
         : (a, b) is (Decimal128Type x, Decimal128Type y) ? (x.Scale == y.Scale || IsExact(x) && IsExact(y) ? Wider(x, y) : null)
-        : SameKind(a, b) || ItemOf(a) is { } item && ItemOf(b) is { } other && SameKind(item, other) ? a // (lists by 32-bit and by 64-bit offsets are held alike)
-        : null;
+        : Together(a, b);
 
     private static Decimal128Type Wider(Decimal128Type x, Decimal128Type y)
     {
@@ -396,14 +395,14 @@ internal sealed partial class ExpressionBinder(List<string> unsupported)
     private int Literal(LiteralValue value, ScalarExpr shown)
     {
         // A list without items: of whatever a list holds.
-        if (value is LiteralValue.EmptyList { element: LogicalType.Arrow { arrowType: var item } } && new ListType(ValueTypes.AsViews(item)) is var empty && StorageTypes.Carried(empty) is not null)
+        if (value is LiteralValue.EmptyList { element: var element } && Written(element) is { } item && new ListType(ValueTypes.AsViews(item)) is var empty && StorageTypes.Carried(empty) is not null)
         {
             int made = Add(empty, shown, null);
             Steps.Add(new ListOrEmptyStep(made, None));
             return made;
         }
         // (A null of lists, maps or structs is a literal too: blocks hold such values, and a null one has none to store.)
-        if (value.DataType is not LogicalType.Arrow { arrowType: var type } || StorageTypes.TryOf(type) is null && !(value is LiteralValue.Null && StorageTypes.Carried(type) is not null)) return None;
+        if (Written(value.DataType) is not { } type || StorageTypes.TryOf(type) is null && !(value is LiteralValue.Null && StorageTypes.Carried(type) is not null)) return None;
         byte[]? bytes = null;
         if (value is not LiteralValue.Null)
         {

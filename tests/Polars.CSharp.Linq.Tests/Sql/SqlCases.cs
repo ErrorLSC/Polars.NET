@@ -164,6 +164,11 @@ public static class SqlCases
         "SELECT id, list_transform(a, lambda x: x + 1) AS a, CASE WHEN id > 2 THEN list_filter(a, lambda x: x < 3) END AS b FROM arrays ORDER BY id",
         // Lists chosen among: a column's, one written out, one made, NULL ones.
         "SELECT id, CASE WHEN id > 2 THEN a ELSE [0, id] END AS a, coalesce(a, [i], [9]) AS b, CASE WHEN id = 1 THEN list_reverse(a) WHEN id = 2 THEN a[2:] WHEN id = 4 THEN NULL ELSE a || [7] END AS c, coalesce(s, ['none']) AS e, CASE WHEN a[1] > 1 THEN d ELSE d[1:1] END AS f FROM arrays ORDER BY id",
+        // Lists whose items are lists: written out (a NULL and an empty one among them), of a column's, one behind another, made of a group's.
+        "SELECT id, [a, [id], NULL] AS a, [s, ['z']] AS b, [[a], [[7], a]] AS c, [d, d[1:1]][2] AS e, [a, [i]][1] AS f, len([a, a, a]) AS h FROM arrays ORDER BY id",
+        "SELECT id, [a] || [[id], NULL] AS a, list_concat([s], [['z'], s]) AS b, [a] || CAST([] AS INTEGER[][]) AS c, CAST([[1, 2], [], NULL] AS BIGINT[][]) AS e, CAST([[1.5], [2.5]] AS DECIMAL(7, 2)[][]) || [d] AS f FROM arrays WHERE id <> 3 ORDER BY id",
+        "SELECT id, list_transform([a, [i]], x -> len(x)) AS a, list_filter([a, [i], [id]], x -> x[1] > 1) AS b, list_transform(a, x -> [x, id]) AS c FROM arrays ORDER BY id",
+        "SELECT g, [array_agg(o ORDER BY o), [g]] AS a, len(array_agg([o, k])) AS b FROM t GROUP BY g ORDER BY g",
         // Texts joined: a list's (NULL items left out, with their separators), a group's (no text that is not NULL: NULL).
         "SELECT id, array_to_string(s, '-') AS a, array_to_string(s, '') AS b, array_to_string(list_reverse(s), ', ') AS c, array_to_string(['x', NULL, 'y', NULL], '+') AS e FROM arrays WHERE id <> 6 ORDER BY id",
         "SELECT g, string_agg(s, '-') AS a, string_agg(s) AS b, listagg(s, '') AS c, string_agg(s, ', ') FILTER (WHERE o > 1) AS e, string_agg(CAST(k AS VARCHAR), '/') AS f FROM t GROUP BY g ORDER BY g",
@@ -238,6 +243,7 @@ public static class SqlCases
         "SELECT id FROM maps WHERE m = MAP {'a': 1, 'b': 2} ORDER BY id",
         "SELECT id, m <> MAP {'a': 1, 'b': 2} AS d, m IS NULL AS e, n IS NOT NULL AS f FROM maps ORDER BY id",
         "SELECT id FROM maps WHERE id > 1 AND cardinality(n) = 1 AND n[3] IS NULL ORDER BY id",
+        "SELECT id, MAP {'a': [id, 1], 'b': NULL}['a'] AS a, [m, MAP {'z': 7}][2]['z'] AS b, [m, MAP {'z': 7}][1]['a'] AS c FROM maps ORDER BY id",
         "SELECT id, (CASE WHEN id > 2 THEN m ELSE MAP {'a': 50} END)['a'] AS a, coalesce(m, MAP {'b': 60})['b'] AS b FROM maps ORDER BY id",
     ];
 

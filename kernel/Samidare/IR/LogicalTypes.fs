@@ -201,6 +201,16 @@ module LogicalTypes =
     /// List whose element type is not statically known.
     let ListOfUnknown = LogicalType.ListOf LogicalType.Unknown
 
+    /// The Arrow type of the values of a type, a list's and a struct's built of their parts'; None where a part has none (an Enum, an unknown type).
+    let rec tryArrow (t: LogicalType) : IArrowType option =
+        match t with
+        | LogicalType.Arrow known -> Some known
+        | LogicalType.ListOf element -> tryArrow element |> Option.map (fun item -> ListType(Apache.Arrow.Field("item", item, true)) :> IArrowType)
+        | LogicalType.StructOf fields ->
+            let parts = fields |> List.map (fun (name, part) -> tryArrow part |> Option.map (fun known -> Apache.Arrow.Field(name, known, true)))
+            if parts |> List.forall Option.isSome then Some(StructType(parts |> List.map Option.get |> Array.ofList) :> IArrowType) else None
+        | _ -> None
+
     /// The Enum type a .NET enum is stored as (categories are its member names in underlying-value order),
     /// or None for a non-enum type or a [Flags] enum, which is stored as its underlying integer.
     let tryEnumOf (t: Type) : LogicalType option =

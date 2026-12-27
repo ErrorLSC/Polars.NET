@@ -106,16 +106,22 @@ public static class SqlOracle
         {
             // (The reader names the column's type "List": the item types are tried in turn.)
             return Items<int>(reader, column) ?? Items<long>(reader, column) ?? Items<decimal>(reader, column) ?? Items<double>(reader, column)
-                ?? Items<bool>(reader, column) ?? Items<DateOnly>(reader, column) ?? throw new InvalidOperationException("A list with a null item of a type not read here: add it", e);
+                ?? Items<bool>(reader, column) ?? Items<DateOnly>(reader, column)
+                ?? Lists<int>(reader, column) ?? Lists<long>(reader, column) ?? Lists<decimal>(reader, column)
+                ?? Read<List<List<List<int?>?>?>>(reader, column) ?? throw new InvalidOperationException("A list with a null item of a type not read here: add it", e);
         }
 
-        static object? Items<T>(DuckDBDataReader reader, int column) where T : struct
+        static object? Items<T>(DuckDBDataReader reader, int column) where T : struct => Read<List<T?>>(reader, column);
+
+        static object? Lists<T>(DuckDBDataReader reader, int column) where T : struct => Read<List<List<T?>?>>(reader, column);
+
+        static object? Read<T>(DuckDBDataReader reader, int column) where T : class
         {
             try
             {
-                return reader.GetFieldValue<List<T?>>(column);
+                return reader.GetFieldValue<T>(column);
             }
-            catch (Exception e) when (e is InvalidCastException or ArgumentNullException or InvalidOperationException or NotSupportedException)
+            catch (Exception e) when (e is InvalidCastException or ArgumentException or InvalidOperationException or NotSupportedException)
             {
                 return null;
             }
