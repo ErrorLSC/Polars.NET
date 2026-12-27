@@ -963,6 +963,8 @@ module internal SparkExpressions =
             mapLookup cx span (bind cx target) key.Span (bind cx key)
 
         | SqlExprKind.MapLiteral _ -> fail cx span "MAP {...} is not Spark SQL" (Some "Write map(key, value, ...).")
+        | SqlExprKind.Row _
+        | SqlExprKind.AllColumns
         | SqlExprKind.ArrayLiteral _
         | SqlExprKind.Series _
         | SqlExprKind.Lambda _

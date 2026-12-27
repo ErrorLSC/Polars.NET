@@ -60,6 +60,7 @@ public sealed class SqlFunctionTests : IClassFixture<SqlFunctionTests.SqlData>
     [MemberData(nameof(SqlCases.Kernels), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.Bits), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.PairsAndEnds), MemberType = typeof(SqlCases))]
+    [MemberData(nameof(SqlCases.Forms), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.TimesAndIntervals), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.TextsByRow), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.Maps), MemberType = typeof(SqlCases))]
@@ -81,6 +82,62 @@ public sealed class SqlFunctionTests : IClassFixture<SqlFunctionTests.SqlData>
         string? difference = SqlOracle.Difference(expected, actual);
         Assert.True(difference is null, $"{difference}; {expected.Count} rows expected, {actual.Count} given");
     }
+
+    /// <summary>
+    /// Rows of values are compared item by item, a NULL leaving open what the other items do not decide (ISO SQL): as DuckDB has the same written out for
+    /// each item. (Its own rows are structs, compared whole, a NULL equal to a NULL.)
+    /// </summary>
+    [Theory]
+    [InlineData("SELECT g, o, (k, o) IN (SELECT k AS a, o AS b FROM t WHERE g < 3) AS r, (k, o) NOT IN (SELECT k AS a, o AS b FROM t WHERE g < 3) AS n FROM t ORDER BY 1, 2",
+        "SELECT g, o, CASE COALESCE((SELECT max(CASE WHEN q.a = t.k AND q.b = t.o THEN 2 WHEN (q.a = t.k AND q.b = t.o) IS NULL THEN 1 ELSE 0 END) FROM (SELECT k AS a, o AS b FROM t WHERE g < 3) q), 0) WHEN 2 THEN true WHEN 1 THEN NULL ELSE false END AS r, NOT (CASE COALESCE((SELECT max(CASE WHEN q.a = t.k AND q.b = t.o THEN 2 WHEN (q.a = t.k AND q.b = t.o) IS NULL THEN 1 ELSE 0 END) FROM (SELECT k AS a, o AS b FROM t WHERE g < 3) q), 0) WHEN 2 THEN true WHEN 1 THEN NULL ELSE false END) AS n FROM t ORDER BY 1, 2")]
+    [InlineData("SELECT g, o FROM t WHERE (k, o) IN (SELECT k AS a, o AS b FROM t WHERE g < 3) ORDER BY 1, 2",
+        "SELECT g, o FROM t WHERE CASE COALESCE((SELECT max(CASE WHEN q.a = t.k AND q.b = t.o THEN 2 WHEN (q.a = t.k AND q.b = t.o) IS NULL THEN 1 ELSE 0 END) FROM (SELECT k AS a, o AS b FROM t WHERE g < 3) q), 0) WHEN 2 THEN true WHEN 1 THEN NULL ELSE false END ORDER BY 1, 2")]
+    [InlineData("SELECT g, o FROM t WHERE (k, o) NOT IN (SELECT k AS a, o AS b FROM t WHERE g < 3) ORDER BY 1, 2",
+        "SELECT g, o FROM t WHERE NOT (CASE COALESCE((SELECT max(CASE WHEN q.a = t.k AND q.b = t.o THEN 2 WHEN (q.a = t.k AND q.b = t.o) IS NULL THEN 1 ELSE 0 END) FROM (SELECT k AS a, o AS b FROM t WHERE g < 3) q), 0) WHEN 2 THEN true WHEN 1 THEN NULL ELSE false END) ORDER BY 1, 2")]
+    [InlineData("SELECT g, o FROM t WHERE o = 3 OR NOT ((k, o) IN (SELECT k AS a, o AS b FROM t WHERE g < 3)) ORDER BY 1, 2",
+        "SELECT g, o FROM t WHERE o = 3 OR NOT (CASE COALESCE((SELECT max(CASE WHEN q.a = t.k AND q.b = t.o THEN 2 WHEN (q.a = t.k AND q.b = t.o) IS NULL THEN 1 ELSE 0 END) FROM (SELECT k AS a, o AS b FROM t WHERE g < 3) q), 0) WHEN 2 THEN true WHEN 1 THEN NULL ELSE false END) ORDER BY 1, 2")]
+    [InlineData("SELECT g, o, (k, g) IN (SELECT k AS a, k AS b FROM u) AS r, (k, g) NOT IN (SELECT k AS a, k AS b FROM u) AS n FROM t ORDER BY 1, 2",
+        "SELECT g, o, CASE COALESCE((SELECT max(CASE WHEN q.a = t.k AND q.b = t.g THEN 2 WHEN (q.a = t.k AND q.b = t.g) IS NULL THEN 1 ELSE 0 END) FROM (SELECT k AS a, k AS b FROM u) q), 0) WHEN 2 THEN true WHEN 1 THEN NULL ELSE false END AS r, NOT (CASE COALESCE((SELECT max(CASE WHEN q.a = t.k AND q.b = t.g THEN 2 WHEN (q.a = t.k AND q.b = t.g) IS NULL THEN 1 ELSE 0 END) FROM (SELECT k AS a, k AS b FROM u) q), 0) WHEN 2 THEN true WHEN 1 THEN NULL ELSE false END) AS n FROM t ORDER BY 1, 2")]
+    [InlineData("SELECT g, o FROM t WHERE (k, g) NOT IN (SELECT k AS a, k AS b FROM u) ORDER BY 1, 2",
+        "SELECT g, o FROM t WHERE NOT (CASE COALESCE((SELECT max(CASE WHEN q.a = t.k AND q.b = t.g THEN 2 WHEN (q.a = t.k AND q.b = t.g) IS NULL THEN 1 ELSE 0 END) FROM (SELECT k AS a, k AS b FROM u) q), 0) WHEN 2 THEN true WHEN 1 THEN NULL ELSE false END) ORDER BY 1, 2")]
+    [InlineData("SELECT g, o FROM t WHERE (k, x) IN (SELECT g AS a, x AS b FROM t) ORDER BY 1, 2",
+        "SELECT g, o FROM t WHERE CASE COALESCE((SELECT max(CASE WHEN q.a = t.k AND q.b = t.x THEN 2 WHEN (q.a = t.k AND q.b = t.x) IS NULL THEN 1 ELSE 0 END) FROM (SELECT g AS a, x AS b FROM t) q), 0) WHEN 2 THEN true WHEN 1 THEN NULL ELSE false END ORDER BY 1, 2")]
+    [InlineData("SELECT g, o FROM t WHERE (k, x) NOT IN (SELECT g AS a, x AS b FROM t) ORDER BY 1, 2",
+        "SELECT g, o FROM t WHERE NOT (CASE COALESCE((SELECT max(CASE WHEN q.a = t.k AND q.b = t.x THEN 2 WHEN (q.a = t.k AND q.b = t.x) IS NULL THEN 1 ELSE 0 END) FROM (SELECT g AS a, x AS b FROM t) q), 0) WHEN 2 THEN true WHEN 1 THEN NULL ELSE false END) ORDER BY 1, 2")]
+    [InlineData("SELECT g, o FROM t WHERE o = 3 OR NOT ((k, x) IN (SELECT g AS a, x AS b FROM t)) ORDER BY 1, 2",
+        "SELECT g, o FROM t WHERE o = 3 OR NOT (CASE COALESCE((SELECT max(CASE WHEN q.a = t.k AND q.b = t.x THEN 2 WHEN (q.a = t.k AND q.b = t.x) IS NULL THEN 1 ELSE 0 END) FROM (SELECT g AS a, x AS b FROM t) q), 0) WHEN 2 THEN true WHEN 1 THEN NULL ELSE false END) ORDER BY 1, 2")]
+    [InlineData("SELECT g, o FROM t WHERE (g, o) NOT IN (SELECT k AS a, k AS b FROM u WHERE k IS NOT NULL) ORDER BY 1, 2",
+        "SELECT g, o FROM t WHERE NOT (CASE COALESCE((SELECT max(CASE WHEN q.a = t.g AND q.b = t.o THEN 2 WHEN (q.a = t.g AND q.b = t.o) IS NULL THEN 1 ELSE 0 END) FROM (SELECT k AS a, k AS b FROM u WHERE k IS NOT NULL) q), 0) WHEN 2 THEN true WHEN 1 THEN NULL ELSE false END) ORDER BY 1, 2")]
+    [InlineData("SELECT g, o, (k, NULL::INTEGER) IN (SELECT o AS a, g AS b FROM t) AS r, (k, NULL::INTEGER) NOT IN (SELECT o AS a, g AS b FROM t) AS n FROM t ORDER BY 1, 2",
+        "SELECT g, o, CASE COALESCE((SELECT max(CASE WHEN q.a = t.k AND q.b = NULL::INTEGER THEN 2 WHEN (q.a = t.k AND q.b = NULL::INTEGER) IS NULL THEN 1 ELSE 0 END) FROM (SELECT o AS a, g AS b FROM t) q), 0) WHEN 2 THEN true WHEN 1 THEN NULL ELSE false END AS r, NOT (CASE COALESCE((SELECT max(CASE WHEN q.a = t.k AND q.b = NULL::INTEGER THEN 2 WHEN (q.a = t.k AND q.b = NULL::INTEGER) IS NULL THEN 1 ELSE 0 END) FROM (SELECT o AS a, g AS b FROM t) q), 0) WHEN 2 THEN true WHEN 1 THEN NULL ELSE false END) AS n FROM t ORDER BY 1, 2")]
+    [InlineData("SELECT g, o FROM t WHERE (k, NULL::INTEGER) IN (SELECT o AS a, g AS b FROM t) ORDER BY 1, 2",
+        "SELECT g, o FROM t WHERE CASE COALESCE((SELECT max(CASE WHEN q.a = t.k AND q.b = NULL::INTEGER THEN 2 WHEN (q.a = t.k AND q.b = NULL::INTEGER) IS NULL THEN 1 ELSE 0 END) FROM (SELECT o AS a, g AS b FROM t) q), 0) WHEN 2 THEN true WHEN 1 THEN NULL ELSE false END ORDER BY 1, 2")]
+    [InlineData("SELECT g, o FROM t WHERE (k, NULL::INTEGER) NOT IN (SELECT o AS a, g AS b FROM t) ORDER BY 1, 2",
+        "SELECT g, o FROM t WHERE NOT (CASE COALESCE((SELECT max(CASE WHEN q.a = t.k AND q.b = NULL::INTEGER THEN 2 WHEN (q.a = t.k AND q.b = NULL::INTEGER) IS NULL THEN 1 ELSE 0 END) FROM (SELECT o AS a, g AS b FROM t) q), 0) WHEN 2 THEN true WHEN 1 THEN NULL ELSE false END) ORDER BY 1, 2")]
+    [InlineData("SELECT g, o, (k, 1) IN (SELECT k AS a, o AS b FROM t) AS r, (k, 1) NOT IN (SELECT k AS a, o AS b FROM t) AS n FROM t ORDER BY 1, 2",
+        "SELECT g, o, CASE COALESCE((SELECT max(CASE WHEN q.a = t.k AND q.b = 1 THEN 2 WHEN (q.a = t.k AND q.b = 1) IS NULL THEN 1 ELSE 0 END) FROM (SELECT k AS a, o AS b FROM t) q), 0) WHEN 2 THEN true WHEN 1 THEN NULL ELSE false END AS r, NOT (CASE COALESCE((SELECT max(CASE WHEN q.a = t.k AND q.b = 1 THEN 2 WHEN (q.a = t.k AND q.b = 1) IS NULL THEN 1 ELSE 0 END) FROM (SELECT k AS a, o AS b FROM t) q), 0) WHEN 2 THEN true WHEN 1 THEN NULL ELSE false END) AS n FROM t ORDER BY 1, 2")]
+    [InlineData("SELECT g, o FROM t WHERE (k, 1) NOT IN (SELECT k AS a, o AS b FROM t) ORDER BY 1, 2",
+        "SELECT g, o FROM t WHERE NOT (CASE COALESCE((SELECT max(CASE WHEN q.a = t.k AND q.b = 1 THEN 2 WHEN (q.a = t.k AND q.b = 1) IS NULL THEN 1 ELSE 0 END) FROM (SELECT k AS a, o AS b FROM t) q), 0) WHEN 2 THEN true WHEN 1 THEN NULL ELSE false END) ORDER BY 1, 2")]
+    [InlineData("SELECT (k, o) = (1, 1) AS a, (k, o) <> (1, 1) AS b, (k, o) < (2, 2) AS c, (o, k) >= (2, 2) AS d, (k, o) IN ((2, 2), (NULL, 3)) AS e, (k, o) NOT IN ((2, 2), (NULL, 3)) AS f, (k, x) IS DISTINCT FROM (NULL, 1.0) AS h FROM t ORDER BY g, o",
+        "SELECT k = 1 AND o = 1, k <> 1 OR o <> 1, k < 2 OR (k = 2 AND o < 2), o > 2 OR (o = 2 AND k >= 2), (k = 2 AND o = 2) OR (k = NULL AND o = 3), NOT ((k = 2 AND o = 2) OR (k = NULL AND o = 3)), k IS DISTINCT FROM NULL OR x IS DISTINCT FROM 1.0 FROM t ORDER BY g, o")]
+    [InlineData("SELECT (NULL, 1) = (1, 2) AS a, (NULL, 1) = (1, 1) AS b, (NULL, 1) = (NULL, 1) AS c",
+        "SELECT false, NULL, NULL")]
+    [InlineData("SELECT g, o FROM t a WHERE (a.g, a.o) IN (SELECT b.g, b.o FROM t b WHERE b.o >= a.g) ORDER BY 1, 2",
+        "SELECT g, o FROM t WHERE o >= g ORDER BY 1, 2")]
+    [InlineData("SELECT g, o FROM t a WHERE (a.g, a.k) NOT IN (SELECT b.g, b.k FROM t b WHERE b.o <> a.o) ORDER BY 1, 2",
+        "SELECT g, o FROM t a WHERE NOT EXISTS (SELECT 1 FROM t b WHERE b.o <> a.o AND b.g = a.g AND coalesce(b.k = a.k, true)) ORDER BY 1, 2")]
+    [InlineData("SELECT count(*) AS n FROM range(100000) r(x) WHERE (x, x % 7) NOT IN (SELECT y, 3 FROM range(60000) s(y))",
+        "SELECT count(*) FROM range(100000) r(x) WHERE NOT (x < 60000 AND x % 7 = 3)")]
+    public void ARowOfValues_IsComparedItemByItem(string sql, string writtenOut)
+    {
+        string? difference = SqlOracle.Difference(SqlOracle.DuckDbRows(_tables.Directory, writtenOut), Rows(sql));
+        Assert.True(difference is null, difference);
+    }
+
+    /// <summary>The name an item gives itself is read as its value: a struct's field too, which DuckDB does not find.</summary>
+    [Fact]
+    public void AnAlias_IsReadByItsFields() =>
+        Assert.Equal([(1, 3), (2, 3), (1, 4)], Rows("SELECT {'x': g, 'y': o} AS st, st.y AS y, st.x + 1 AS z FROM t WHERE st.x > 1 ORDER BY z, y").Select(static r => (Convert.ToInt32(r[1]), Convert.ToInt32(r[2]))));
 
     /// <summary>A shift that loses bits, of a negative number to the left or by a count beyond the width fails on the rows that reach it, in DuckDB too (which gives 0 to the right).</summary>
     [Theory]

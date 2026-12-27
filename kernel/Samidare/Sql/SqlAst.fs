@@ -138,7 +138,7 @@ and [<RequireQualifiedAccess>] internal SqlExprKind =
     /// `x op ANY (query)`, `x op SOME (query)` (`all` false) or `x op ALL (query)`, op a comparison.
     | Quantified of SqlExpr * SqlBinaryOp * all: bool * SqlQuery
     | Like of SqlExpr * pattern: SqlExpr * escape: SqlExpr option * negated: bool
-    /// `x [NOT] ILIKE pattern`: LIKE ignoring case (SparkExpression only).
+    /// `x [NOT] ILIKE pattern`: LIKE ignoring case.
     | ILike of SqlExpr * pattern: SqlExpr * escape: SqlExpr option * negated: bool
     /// `x [NOT] RLIKE pattern` or `x [NOT] REGEXP pattern`: a regular expression found in x (SparkExpression only).
     | RLike of SqlExpr * pattern: SqlExpr * negated: bool
@@ -172,6 +172,10 @@ and [<RequireQualifiedAccess>] internal SqlExprKind =
     /// `x -> body`, `(x, i) -> body` or `lambda x: body`: what a function works out for each item of a list, named x in the
     /// body (an argument of list_transform and list_filter alone; not in SparkExpression).
     | Lambda of parameters: SqlIdentifier list * body: SqlExpr
+    /// `(a, b)`: a row of values, compared item by item with another or looked up by IN (not in SparkExpression).
+    | Row of SqlExpr list
+    /// The ALL of `ORDER BY ALL`: every column of the result, in order.
+    | AllColumns
 
 /// A function call: `f(a, b)`, `count(DISTINCT x)`, `count(*)`, with OVER for a window function.
 and internal SqlFunctionCall =
@@ -268,11 +272,18 @@ and internal SqlSelect =
 and [<RequireQualifiedAccess>] internal SqlSelectItem =
     | Expr of SqlExpr * alias: SqlIdentifier option
     /// `*` (no qualifier), `t.*`, or a struct's fields `s.*`.
-    | Wildcard of qualifier: SqlName option * span: SqlSpan
+    | Wildcard of qualifier: SqlName option * changes: SqlStarChanges * span: SqlSpan
+
+/// What is written behind a star: `* EXCLUDE (a, b)` leaves columns out, `* REPLACE (a + 1 AS a)` gives others in their places.
+and internal SqlStarChanges =
+    { Exclude: SqlIdentifier list
+      Replace: (SqlExpr * SqlIdentifier) list }
 
 /// A GROUP BY element.
 and [<RequireQualifiedAccess>] internal SqlGroupingItem =
     | Expr of SqlExpr
+    /// `GROUP BY ALL`: every SELECT item without an aggregate (alone in its GROUP BY).
+    | All of span: SqlSpan
     /// A parenthesized list of expressions, possibly empty: `(a, b)`, `()`.
     | Set of SqlExpr list * span: SqlSpan
     | Rollup of SqlGroupingItem list * span: SqlSpan
@@ -289,6 +300,10 @@ and [<RequireQualifiedAccess>] internal SqlJoinKind =
     | Right
     | Full
     | Cross
+    /// `SEMI JOIN`: the left's rows that have a row on the right, each once, without the right's columns.
+    | Semi
+    /// `ANTI JOIN`: the left's rows that have none.
+    | Anti
 
 and [<RequireQualifiedAccess>] internal SqlJoinCondition =
     | On of SqlExpr

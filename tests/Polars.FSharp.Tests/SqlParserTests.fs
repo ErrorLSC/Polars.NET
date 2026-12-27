@@ -184,8 +184,8 @@ module SqlParserTests =
     [<Fact>]
     let ``Stars, DISTINCT aggregates, casts and windows`` () =
         match (selectOf (query "SELECT *, t.*, count(*), count(DISTINCT x) FROM t")).Items with
-        | [ SqlSelectItem.Wildcard(None, _)
-            SqlSelectItem.Wildcard(Some [ { Text = "t" } ], _)
+        | [ SqlSelectItem.Wildcard(None, _, _)
+            SqlSelectItem.Wildcard(Some [ { Text = "t" } ], _, _)
             SqlSelectItem.Expr({ Kind = SqlExprKind.Function { Star = true; Arguments = [] } }, None)
             SqlSelectItem.Expr({ Kind = SqlExprKind.Function { Distinct = true; Arguments = [ _ ] } }, None) ] -> ()
         | other -> failwithf "unexpected %A" other
@@ -272,8 +272,16 @@ module SqlParserTests =
 
     [<Fact>]
     let ``Unsupported forms are refused by name`` () =
-        Assert.StartsWith("Row values are not supported", (fails "SELECT (a, b) FROM t").Message)
         Assert.StartsWith("Table functions are not supported", (fails "SELECT * FROM read_parquet('x')").Message)
+
+    [<Fact>]
+    let ``Rows, stars with changes, ALL and semi joins are read, and printed as they are read`` () =
+        Assert.Equal("SELECT ((a, b) IN ((1, 2), (3, 4))) FROM t", formatted "SELECT (a, b) IN ((1, 2), (3, 4)) FROM t")
+        Assert.Equal("SELECT * EXCLUDE (a, b) REPLACE ((c + 1) AS c), t.* EXCLUDE (d) FROM t", formatted "SELECT * exclude (a, b) replace (c + 1 AS c), t.* EXCLUDE d FROM t")
+        Assert.Equal("SELECT a FROM t GROUP BY ALL ORDER BY ALL DESC NULLS LAST", formatted "SELECT a FROM t GROUP BY all ORDER BY all DESC NULLS LAST")
+        Assert.Equal("SELECT a FROM ((t SEMI JOIN u ON (a = b)) ANTI JOIN v USING (a))", formatted "SELECT a FROM t semi join u ON a = b ANTI JOIN v USING (a)")
+        // The words alone are names.
+        Assert.Equal("SELECT semi.a FROM t AS semi", formatted "SELECT semi.a FROM t semi")
 
     [<Fact>]
     let ``Series in FROM are read, and printed as they are read`` () =

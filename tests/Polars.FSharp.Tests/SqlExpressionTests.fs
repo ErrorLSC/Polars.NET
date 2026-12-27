@@ -196,7 +196,10 @@ module SqlExpressionTests =
         Assert.StartsWith("Unknown function uper()", e.Message)
         Assert.Contains("Did you mean upper?", e.Message)
         Assert.StartsWith("round() takes 1 or 2 argument(s), not 3", (fails plainScope "round(ratio, 1, 2)").Message)
-        Assert.StartsWith("round() to tens, hundreds and so on is not supported", (fails plainScope "round(ratio, -2)").Message)
+        // To hundreds: the hundreds rounded, a hundred each.
+        match (bound "round(ratio, -2)").Expr with
+        | ScalarExpr.Cast(ScalarExpr.Binary(BinaryOp.Multiply, ScalarExpr.Function(ScalarFunction.Round _, _, _), ScalarExpr.Literal(LiteralValue.Float64 100.0)), _, _) -> ()
+        | other -> failwithf "unexpected %A" other
 
     // ----------------------------------------------------------------------------------------------------------
     // Aggregates and windows

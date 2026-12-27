@@ -97,6 +97,8 @@ module internal SqlFormat =
             let escape = escape |> Option.map (fun e -> " ESCAPE " + expression e) |> Option.defaultValue ""
             $"({expression operand} {not' negated}ILIKE {expression pattern}{escape})"
         | SqlExprKind.RLike(operand, pattern, negated) -> $"({expression operand} {not' negated}RLIKE {expression pattern})"
+        | SqlExprKind.Row items -> "(" + (items |> List.map expression |> join ", ") + ")"
+        | SqlExprKind.AllColumns -> "ALL"
         | SqlExprKind.Exists q -> $"(EXISTS ({query q}))"
         | SqlExprKind.ScalarSubquery q -> $"({query q})"
         | SqlExprKind.Case(operand, whens, otherwise) ->
@@ -211,6 +213,8 @@ module internal SqlFormat =
                 | SqlJoinKind.Right -> "RIGHT JOIN"
                 | SqlJoinKind.Full -> "FULL JOIN"
                 | SqlJoinKind.Cross -> "CROSS JOIN"
+                | SqlJoinKind.Semi -> "SEMI JOIN"
+                | SqlJoinKind.Anti -> "ANTI JOIN"
             let kindText = if condition = SqlJoinCondition.Natural then "NATURAL " + kindText else kindText
             let conditionText =
                 match condition with
@@ -224,6 +228,7 @@ module internal SqlFormat =
         let items (gs: SqlGroupingItem list) = gs |> List.map groupingItem |> join ", "
         match g with
         | SqlGroupingItem.Expr e -> expression e
+        | SqlGroupingItem.All _ -> "ALL"
         | SqlGroupingItem.Set(exprs, _) -> "(" + (exprs |> List.map expression |> join ", ") + ")"
         | SqlGroupingItem.Rollup(gs, _) -> "ROLLUP (" + items gs + ")"
         | SqlGroupingItem.Cube(gs, _) -> "CUBE (" + items gs + ")"
@@ -232,8 +237,11 @@ module internal SqlFormat =
     and private select (s: SqlSelect) =
         let item (i: SqlSelectItem) =
             match i with
-            | SqlSelectItem.Wildcard(None, _) -> "*"
-            | SqlSelectItem.Wildcard(Some q, _) -> qualified q + ".*"
+            | SqlSelectItem.Wildcard(qualifier, changes, _) ->
+                let star = match qualifier with Some q -> qualified q + ".*" | None -> "*"
+                let excluded = if changes.Exclude.IsEmpty then "" else " EXCLUDE (" + (changes.Exclude |> List.map name |> join ", ") + ")"
+                let replaced = if changes.Replace.IsEmpty then "" else " REPLACE (" + (changes.Replace |> List.map (fun (e, n) -> expression e + " AS " + name n) |> join ", ") + ")"
+                star + excluded + replaced
             | SqlSelectItem.Expr(e, None) -> expression e
             | SqlSelectItem.Expr(e, Some a) -> expression e + " AS " + name a
         [ yield "SELECT " + (if s.Distinct then "DISTINCT " else "") + (if s.DistinctOn.IsEmpty then "" else "ON (" + (s.DistinctOn |> List.map expression |> join ", ") + ") ") + (s.Items |> List.map item |> join ", ")

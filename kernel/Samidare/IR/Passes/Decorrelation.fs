@@ -1316,15 +1316,16 @@ module internal Decorrelation =
                     let correlation = classify scope a.Correlation
                     // An uncorrelated Exists (no key, no theta) is attached instead; so is a negated one with a
                     // condition on the outer row alone (`!Any(y => p && q(x))` keeps the rows where q(x) is not true).
-                    if (correlation.Keys.IsEmpty && correlation.Theta.IsEmpty) || (negated && not correlation.OuterOnly.IsEmpty) then
+                    // (Beside theta conditions it is one more of them: of the pairs it leaves no row matches.)
+                    if (correlation.Keys.IsEmpty && correlation.Theta.IsEmpty) || (negated && not correlation.OuterOnly.IsEmpty && correlation.Theta.IsEmpty) then
                         None
                     elif not correlation.Theta.IsEmpty then
                         // Theta conditions: the outer rows (indexed) that some row matches, by a semi or anti join on
                         // the index.
                         let outer =
                             match conjoin correlation.OuterOnly with
-                            | Some condition -> LogicalPlan.Filter(outer, condition)
-                            | None -> outer
+                            | Some condition when not negated -> LogicalPlan.Filter(outer, condition)
+                            | _ -> outer
                         let readColumns =
                             Set.unionMany [
                                 yield! correlation.Keys |> List.map (fun (i, _, _) -> ScalarExprOps.collectColumns i)
@@ -1349,7 +1350,7 @@ module internal Decorrelation =
                                 let keyNames = keys |> List.map (fun _ -> opts.Fresh "key")
                                 let keyed = LogicalPlan.WithColumns(rows, List.zip keyNames (keys |> List.map (fun (i, _, _) -> i)))
                                 LogicalPlan.Join(indexed, keyed, keys |> List.map (fun (_, o, _) -> o), keyNames |> List.map ScalarExpr.Column, JoinKind.Inner, None, JoinKeyCoalescing.Default, nullsEqual, true)
-                        let theta = correlation.Theta |> List.map (rename >> outerAsColumns scope)
+                        let theta = (if negated then correlation.OuterOnly else []) @ correlation.Theta |> List.map (rename >> outerAsColumns scope)
                         let matched =
                             LogicalPlan.Distinct(LogicalPlan.Project(LogicalPlan.Filter(pairs, (conjoin theta).Value), [ (rid, ScalarExpr.Column rid) ]), None, DistinctKeep.Any, false)
                         let joined =

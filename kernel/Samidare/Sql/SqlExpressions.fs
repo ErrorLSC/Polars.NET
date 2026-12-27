@@ -144,7 +144,7 @@ module internal SqlExpressions =
               "year"; "quarter"; "month"; "day"; "dayofmonth"; "dayofweek"; "dayofyear"; "hour"; "minute"; "second"; "isodow"
               "strftime"; "strptime"; "try_strptime"; "make_date"; "make_timestamp"
               "week"; "weekofyear"; "isoyear"; "yearweek"; "decade"; "century"; "millennium"; "millisecond"; "microsecond"; "epoch"; "epoch_ms"
-              "dayname"; "monthname"; "lcase"; "ucase"; "prefix"; "suffix"; "bit_length"; "cot"; "isinf"; "isfinite"
+              "if"; "dayname"; "monthname"; "lcase"; "ucase"; "prefix"; "suffix"; "bit_length"; "cot"; "isinf"; "isfinite"
               "array_length"; "len"; "list_contains"; "array_contains"; "list_has"; "list_slice"; "array_slice"; "list_reverse"; "array_reverse"
               "list_sort"; "array_sort"; "list_reverse_sort"; "array_reverse_sort"; "list_distinct"; "array_distinct"
               "list_min"; "list_max"; "list_sum"; "list_avg"; "array_to_string"; "list_concat"; "array_concat"; "list_cat"; "array_cat"
@@ -194,8 +194,10 @@ module internal SqlExpressions =
         match e.Kind with
         | SqlExprKind.Literal _
         | SqlExprKind.Column _
+        | SqlExprKind.AllColumns
         | SqlExprKind.Exists _
         | SqlExprKind.ScalarSubquery _ -> []
+        | SqlExprKind.Row items -> items
         | SqlExprKind.Unary(_, a)
         | SqlExprKind.IsNull(a, _)
         | SqlExprKind.Field(a, _)
@@ -838,7 +840,48 @@ module internal SqlExpressions =
 
     and private bindNode (binder: SqlBinder) (e: SqlExpr) : SqlValue =
         let span = e.Span
+        let row (e: SqlExpr) = match e.Kind with SqlExprKind.Row items -> Some items | _ -> None
+        /// The items of two rows that are compared, side by side.
+        let paired (left: SqlExpr) (right: SqlExpr) =
+            match row left, row right with
+            | Some a, Some b when a.Length = b.Length -> List.zip a b
+            | Some a, Some b -> fail binder span $"A row of {a.Length} values is compared with one of {b.Length}" None
+            | _, other ->
+                let single = if other.IsNone then right else left
+                fail binder single.Span "A row of values is compared with a row of as many" (Some "Write (a, b) = (1, 2), or (a, b) IN ((1, 2), (3, 4)).")
+        let node (kind: SqlExprKind) = { Kind = kind; Span = span }
+        let binary (op: SqlBinaryOp) (a: SqlExpr) (b: SqlExpr) = node (SqlExprKind.Binary(op, a, b))
         match e.Kind with
+        // Rows of values, item by item as ISO SQL has it: equal where all are, less by the first that differs; NULL where a NULL leaves it open.
+        | SqlExprKind.Binary((SqlBinaryOp.Eq | SqlBinaryOp.NotEq | SqlBinaryOp.Lt | SqlBinaryOp.LtEq | SqlBinaryOp.Gt | SqlBinaryOp.GtEq) as op, left, right) when (row left).IsSome || (row right).IsSome ->
+            let pairs = paired left right
+            let compared =
+                match op with
+                | SqlBinaryOp.Eq -> pairs |> List.map (fun (a, b) -> binary op a b) |> List.reduce (binary SqlBinaryOp.And)
+                | SqlBinaryOp.NotEq -> pairs |> List.map (fun (a, b) -> binary op a b) |> List.reduce (binary SqlBinaryOp.Or)
+                | _ ->
+                    let strict = if op = SqlBinaryOp.Lt || op = SqlBinaryOp.LtEq then SqlBinaryOp.Lt else SqlBinaryOp.Gt
+                    let rec from (pairs: (SqlExpr * SqlExpr) list) =
+                        match pairs with
+                        | [ (a, b) ] -> binary op a b
+                        | (a, b) :: rest -> binary SqlBinaryOp.Or (binary strict a b) (binary SqlBinaryOp.And (binary SqlBinaryOp.Eq a b) (from rest))
+                        | [] -> invalidOp "row"
+                    from pairs
+            bind binder compared
+        | SqlExprKind.IsDistinctFrom(left, right, negated) when (row left).IsSome || (row right).IsSome ->
+            paired left right
+            |> List.map (fun (a, b) -> node (SqlExprKind.IsDistinctFrom(a, b, negated)))
+            |> List.reduce (binary (if negated then SqlBinaryOp.And else SqlBinaryOp.Or))
+            |> bind binder
+        | SqlExprKind.Between(operand, low, high, negated) when (row operand).IsSome ->
+            let between = binary SqlBinaryOp.And (binary SqlBinaryOp.GtEq operand low) (binary SqlBinaryOp.LtEq operand high)
+            bind binder (if negated then node (SqlExprKind.Unary(SqlUnaryOp.Not, between)) else between)
+        | SqlExprKind.InList(operand, items, negated) when (row operand).IsSome ->
+            let found = items |> List.map (fun item -> { Kind = SqlExprKind.Binary(SqlBinaryOp.Eq, operand, item); Span = item.Span }) |> List.reduce (binary SqlBinaryOp.Or)
+            bind binder (if negated then node (SqlExprKind.Unary(SqlUnaryOp.Not, found)) else found)
+        | SqlExprKind.InSubquery({ Kind = SqlExprKind.Row items }, query, negated) -> rowInSubquery binder span items query negated
+        | SqlExprKind.Row _ -> fail binder span "A row of values is compared with another or looked up by IN; it is no value of its own" (Some "For a struct of them write {'a': ..., 'b': ...}, for a list [..., ...].")
+        | SqlExprKind.AllColumns -> fail binder span "ALL stands alone in ORDER BY" None
         | SqlExprKind.Literal literal ->
             match literal with
             | SqlLiteral.Integer _
@@ -1000,9 +1043,9 @@ module internal SqlExpressions =
             | [ (_, t) ] -> value (ScalarExpr.Subquery(sub.Scope, sub.Plan, SubqueryKind.Scalar)) t
             | columns -> fail binder query.Span $"A subquery used as a value must give one column, not {columns.Length}" None
 
-        | SqlExprKind.Like(operand, pattern, escape, negated) -> like binder span operand pattern escape negated
-        | SqlExprKind.ILike _
-        | SqlExprKind.RLike _ -> fail binder span "ILIKE and RLIKE are Spark's, not SQL's" None
+        | SqlExprKind.Like(operand, pattern, escape, negated) -> like binder span operand pattern escape negated false
+        | SqlExprKind.ILike(operand, pattern, escape, negated) -> like binder span operand pattern escape negated true
+        | SqlExprKind.RLike _ -> fail binder span "RLIKE is Spark's, not SQL's" None
 
         | SqlExprKind.Case(operand, whens, otherwise) ->
             let tests =
@@ -1356,6 +1399,46 @@ module internal SqlExpressions =
             // cast cannot fail: strict, it says so, and a non-null value stays non-null.
             value (if operandType.Display = result.Display then computed else ScalarExpr.Cast(computed, result, true)) result
 
+    /// `round(x, -places)`: to tens, hundreds and so on, halves away from 0.
+    and private roundedToTens (binder: SqlBinder) (span: SqlSpan) (x: SqlValue) (places: int) : SqlValue =
+        let zero (t: LogicalType) =
+            let none = ScalarExpr.Unary(UnaryOp.IsNull, x.Expr)
+            value (ScalarExpr.Cast(ScalarExpr.Conditional(none, lit (LiteralValue.Null LogicalTypes.Int32), lit (LiteralValue.Int32 0)), t, false)) t
+        /// By whole numbers of the type `wide`: what is over the last multiple of the step is taken off, and a step put on where it is half of one or more.
+        let whole (wide: LogicalType) (number: decimal -> ScalarExpr) =
+            let bin (op: BinaryOp) (a: ScalarExpr) (b: ScalarExpr) = ScalarExpr.Binary(op, a, b)
+            let step = Seq.fold (fun n _ -> n * 10m) 1m (seq { 1 .. places })
+            let v = ScalarExpr.Cast(x.Expr, wide, false)
+            let over = bin BinaryOp.Modulo v (number step)
+            let up = ScalarExpr.Conditional(bin BinaryOp.GtEq over (number (step / 2m)), number step, ScalarExpr.Conditional(bin BinaryOp.LtEq over (number (-step / 2m)), number -step, number 0m))
+            bin BinaryOp.Add (bin BinaryOp.Subtract v over) up
+        match SqlTypes.classify x.Type with
+        | SqlTypeClass.Null -> nullOf x.Type
+        // (Half of 10^20 is beyond every BIGINT, half of 10^11 beyond every INTEGER.)
+        | SqlTypeClass.Integer(bits, _) when places > (if bits = 64 then 19 else 10) -> zero x.Type
+        | SqlTypeClass.Integer(bits, _) ->
+            let wide, number =
+                if bits < 64 then LogicalTypes.Int64, (fun (n: decimal) -> lit (LiteralValue.Int64(int64 n)))
+                else
+                    let t = SqlTypes.decimal (SqlTypes.maxPrecision, 0)
+                    t, (fun n -> ScalarExpr.Cast(lit (LiteralValue.Decimal n), t, false))
+            value (ScalarExprOps.checkedNarrow x.Type ScalarExprOps.unguarded (whole wide number)) x.Type
+        | SqlTypeClass.Decimal(p, s) ->
+            let rounded = SqlTypes.decimal (min SqlTypes.maxPrecision (p - s + 1), 0)
+            if places > p - s then zero rounded
+            elif places + 1 + s > SqlTypes.maxPrecision || places > 28 then
+                fail binder span $"round() of a {SqlTypes.display x.Type} to {places} places before the point needs more than {SqlTypes.maxPrecision} digits" (Some "Cast it to a DECIMAL of fewer digits, or to DOUBLE.")
+            else
+                let wide = SqlTypes.decimal (SqlTypes.maxPrecision, s)
+                value (ScalarExpr.Cast(whole wide (fun n -> ScalarExpr.Cast(lit (LiteralValue.Decimal n), wide, false)), rounded, false)) rounded
+        // (No double is as large as half of 10^309.)
+        | _ when places > 308 -> zero x.Type
+        | _ ->
+            let step = lit (LiteralValue.Float64(Double.Parse($"1e{places}", CultureInfo.InvariantCulture)))
+            let steps = ScalarExpr.Binary(BinaryOp.Divide, ScalarExpr.Cast(x.Expr, LogicalTypes.Float64, false), step)
+            let rounded = ScalarExpr.Function(ScalarFunction.Round RoundMode.HalfAwayFromZero, [ steps; lit (LiteralValue.Int32 0) ], LogicalTypes.Float64)
+            value (ScalarExpr.Cast(ScalarExpr.Binary(BinaryOp.Multiply, rounded, step), x.Type, false)) x.Type
+
     /// `x op ANY (query)` and `x op ALL (query)` (other than `= ANY`, which is IN, and `<> ALL`, NOT IN), by SQL's
     /// three-valued rules over the subquery's values: ANY is false over no rows, ALL true; else null for a null x;
     /// else decided by the values that are not null (ANY true when x compares true with one, ALL false when with one
@@ -1424,8 +1507,50 @@ module internal SqlExpressions =
                         ScalarExpr.Conditional(ScalarExpr.Binary(BinaryOp.Gt, count, values), unknown, bool all))))
         value test LogicalTypes.Boolean
 
-    and private like (binder: SqlBinder) (span: SqlSpan) (operand: SqlExpr) (pattern: SqlExpr) (escape: SqlExpr option) (negated: bool) : SqlValue =
+    /// `(a, b) IN (query)`, by ISO SQL's rule: true where a row of the query equals it item by item; else NULL where one would but for a
+    /// NULL on either side; else false. Each part is an EXISTS that reads the items as its outer row's (`rowInFound` reads the shape in a condition).
+    and private rowInSubquery (binder: SqlBinder) (span: SqlSpan) (items: SqlExpr list) (query: SqlQuery) (negated: bool) : SqlValue =
+        let values = items |> List.map (bind binder)
+        let sub = subqueryOf binder query
+        if sub.Columns.Length <> values.Length then
+            fail binder query.Span $"The subquery of IN must give {values.Length} columns, as many as the row has values, not {sub.Columns.Length}" None
+        if values |> List.exists (fun v -> ScalarExprOps.containsSubquery v.Expr) then
+            fail binder span "A subquery among the values of a row before IN is not supported" (Some "Work it out in a query around, as a column.")
+        let pairs =
+            List.map3
+                (fun (v: SqlValue) (item: SqlExpr) (column, t) ->
+                    match SqlTypes.common v.Type t with
+                    | Some common -> (convert binder item.Span v common).Expr, (column, (if t.Display = common.Display then ScalarExpr.Column column else widen t common (ScalarExpr.Column column)))
+                    | None -> fail binder item.Span $"Cannot compare {SqlTypes.display v.Type} with the subquery's {SqlTypes.display t}" (SqlTypes.nestedAdvice v.Type t))
+                values
+                items
+                sub.Columns
+        let rows = LogicalPlan.Project(sub.Plan, pairs |> List.map snd)
+        let isNull (e: ScalarExpr) = ScalarExpr.Unary(UnaryOp.IsNull, e)
+        let all (op: BinaryOp) = List.reduce (fun a b -> ScalarExpr.Binary(op, a, b))
+        /// Whether some row passes a test of the pairs, each the item as the outer row has it and the query's column.
+        let exists (test: (ScalarExpr * ScalarExpr) list -> ScalarExpr) =
+            let scope = binder.NextScope()
+            let ofOuter = ScalarExprOps.substitute (fun c -> Some(ScalarExpr.OuterColumn(scope, c, LogicalType.Unknown)))
+            let plan = LogicalPlanOps.mapOuterColumns sub.Scope (fun name t -> ScalarExpr.OuterColumn(scope, name, t)) rows
+            ScalarExpr.Subquery(scope, LogicalPlan.Filter(plan, test (pairs |> List.map (fun (x, (column, _)) -> ofOuter x, ScalarExpr.Column column))), SubqueryKind.Exists)
+        let equal (x: ScalarExpr, y: ScalarExpr) = ScalarExpr.Binary(BinaryOp.Eq, y, x)
+        let found = exists (List.map equal >> all BinaryOp.And)
+        /// A row that differs in no item, with a NULL among those `nulls` names.
+        let open' (nulls: (ScalarExpr * ScalarExpr) list -> ScalarExpr list) =
+            exists (fun pairs ->
+                ScalarExpr.Binary(BinaryOp.And, nulls pairs |> List.map isNull |> all BinaryOp.Or, pairs |> List.map (fun p -> ScalarExpr.Coalesce [ equal p; lit (LiteralValue.Bool true) ]) |> all BinaryOp.And))
+        let mayBeNull (e: ScalarExpr) = match e with ScalarExpr.Literal(LiteralValue.Null _) -> true | ScalarExpr.Literal _ -> false | _ -> true
+        let undecided = open' (List.map snd)
+        let undecided =
+            if pairs |> List.exists (fst >> mayBeNull) then ScalarExpr.Binary(BinaryOp.Or, undecided, open' (List.map fst >> List.filter mayBeNull)) else undecided
+        let test = ScalarExpr.Conditional(found, lit (LiteralValue.Bool true), ScalarExpr.Conditional(undecided, lit (LiteralValue.Null LogicalTypes.Boolean), lit (LiteralValue.Bool false)))
+        value (if negated then ScalarExpr.Unary(UnaryOp.Not, test) else test) LogicalTypes.Boolean
+
+    /// LIKE, and ILIKE (`ignoresCase`): that of the text and the pattern in lower case.
+    and private like (binder: SqlBinder) (span: SqlSpan) (operand: SqlExpr) (pattern: SqlExpr) (escape: SqlExpr option) (negated: bool) (ignoresCase: bool) : SqlValue =
         let subject = asText binder operand (bind binder operand)
+        let subject = if ignoresCase then { subject with Expr = ScalarExpr.Function(ScalarFunction.ToLower, [ subject.Expr ], LogicalTypes.String) } else subject
         let patternText =
             match pattern.Kind with
             | SqlExprKind.Literal(SqlLiteral.String p) -> p
@@ -1440,7 +1565,7 @@ module internal SqlExpressions =
         let text = StringBuilder()
         let flush () =
             if text.Length > 0 then
-                pieces.Add(Choice1Of3(text.ToString()))
+                pieces.Add(Choice1Of3(if ignoresCase then text.ToString().ToLowerInvariant() else text.ToString()))
                 text.Clear() |> ignore
         let mutable i = 0
         while i < patternText.Length do
@@ -1542,6 +1667,10 @@ module internal SqlExpressions =
                 if ScalarExprOps.readsElement made.Expr then fail binder span $"Aggregate functions are not allowed for each item of a list: {name}() reads the item" (Some "A list's own functions (list_sum, list_max, ...) read its items.")
                 grouping.Aggregate made
         | None when rankNames.Contains name || navigationNames.Contains name || distributionNames.Contains name -> fail binder span $"{name}() needs OVER (...)" (Some $"Write {name}() OVER (ORDER BY ...).")
+        | None when name = "if" ->
+            match call.Arguments with
+            | [ condition; whenTrue; otherwise ] when not call.Distinct -> bindNode binder { Kind = SqlExprKind.Case(None, [ condition, whenTrue ], Some otherwise); Span = span }
+            | args -> fail binder span $"if() takes a condition and two values, not {args.Length} argument(s)" (Some "Write if(condition, value, other value).")
         | None -> scalarFunction binder span name call
 
     /// An aggregate over its (input) arguments: its IR expression and SQL type.
@@ -2835,7 +2964,8 @@ module internal SqlExpressions =
             arity [ 1; 2 ]
             expectNumeric binder span "round()" args.[0]
             let digits = if args.Length = 2 then integerLiteral 1 else 0
-            if digits < 0 then fail binder call.Arguments.[1].Span "round() to tens, hundreds and so on is not supported" (Some "Divide by the power of ten first, and multiply the rounded value by it.")
+            if digits < 0 then roundedToTens binder call.Arguments.[0].Span args.[0] -digits
+            else
             let rounded = SchemaInference.roundedType (int64 digits) args.[0].Type
             value (ScalarExpr.Function(ScalarFunction.Round RoundMode.HalfAwayFromZero, [ args.[0].Expr; lit (LiteralValue.Int32 digits) ], rounded)) rounded
         | "upper"

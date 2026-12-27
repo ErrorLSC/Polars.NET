@@ -164,10 +164,13 @@ module internal SqlParser =
                 parts.Add(this.Identifier where)
             List.ofSeq parts
 
+        /// Whether SEMI JOIN or ANTI JOIN comes next (the words alone are names).
+        member this.AtSemiJoin() = (this.IsWord "SEMI" || this.IsWord "ANTI") && this.IsWord("JOIN", 1)
+
         /// `[AS] alias [(columns)]`; without AS only a non-reserved word or a quoted name.
         member this.Alias(where: string) : SqlTableAlias option =
             let explicitAs = this.AcceptWord "AS"
-            if explicitAs || this.AtName() then
+            if explicitAs || this.AtName() && not (this.AtSemiJoin()) then
                 let aliasPosition = this.Position
                 let name = this.Identifier where
                 if not explicitAs && not name.Quoted then lastImplicitAlias <- aliasPosition
@@ -238,7 +241,10 @@ module internal SqlParser =
             let orderBy =
                 if this.AcceptWord "ORDER" then
                     this.ExpectWord("BY", "after ORDER")
-                    this.CommaList(fun () -> this.OrderItem())
+                    if this.IsWord "ALL" then
+                        let all = this.Advance().Span.Start
+                        [ this.OrderItemOf(this.Node(SqlExprKind.AllColumns, all), all) ]
+                    else this.CommaList(fun () -> this.OrderItem())
                 else []
             let mutable limit = None
             let mutable offset = None
@@ -328,7 +334,8 @@ module internal SqlParser =
             let groupBy =
                 if this.AcceptWord "GROUP" then
                     this.ExpectWord("BY", "after GROUP")
-                    this.CommaList(fun () -> this.GroupingItem())
+                    if this.IsWord "ALL" then [ SqlGroupingItem.All(this.Advance().Span) ]
+                    else this.CommaList(fun () -> this.GroupingItem())
                 else []
             let having = if this.AcceptWord "HAVING" then Some(this.Expression()) else None
             let windows =
@@ -347,7 +354,8 @@ module internal SqlParser =
             let start = this.Peek.Span.Start
             if this.IsSymbol "*" then
                 this.Advance() |> ignore
-                SqlSelectItem.Wildcard(None, this.SpanFrom start)
+                let changes = this.StarChanges()
+                SqlSelectItem.Wildcard(None, changes, this.SpanFrom start)
             else
                 // `t.*`, `s.t.*`: names, each followed by a dot, then a star.
                 let mutable k = 0
@@ -357,7 +365,8 @@ module internal SqlParser =
                     let qualifier = this.Name "before .*"
                     this.ExpectSymbol(".", "")
                     this.ExpectSymbol("*", "")
-                    SqlSelectItem.Wildcard(Some qualifier, this.SpanFrom start)
+                    let changes = this.StarChanges()
+                    SqlSelectItem.Wildcard(Some qualifier, changes, this.SpanFrom start)
                 else
                     let expr = this.Expression()
                     let alias =
@@ -367,6 +376,29 @@ module internal SqlParser =
                             Some(this.Identifier "")
                         else None
                     SqlSelectItem.Expr(expr, alias)
+
+        /// `EXCLUDE (a, b)`, `EXCLUDE a` and `REPLACE (e AS a)` behind a star, either or both, in this order.
+        member this.StarChanges() : SqlStarChanges =
+            let excluded =
+                if this.AcceptWord "EXCLUDE" then
+                    let column () = this.Identifier "of a column after EXCLUDE"
+                    if this.IsSymbol "(" then this.Parenthesized(fun () -> this.CommaList column) else [ column () ]
+                else []
+            let replaced =
+                if this.AcceptWord "REPLACE" then
+                    if not (this.IsSymbol "(") then this.Expected("'(' and the values with their columns' names", "after REPLACE")
+                    this.Parenthesized(fun () ->
+                        this.CommaList(fun () ->
+                            let value = this.Expression()
+                            this.ExpectWord("AS", "and the name of the column the value takes the place of")
+                            value, this.Identifier "of a column in REPLACE"))
+                else []
+            let names = excluded @ List.map snd replaced
+            names
+            |> List.iteri (fun i name ->
+                if names |> List.take i |> List.exists (fun before -> String.Equals(before.Text, name.Text, StringComparison.OrdinalIgnoreCase)) then
+                    this.Fail($"The column {name.Text} is named twice behind the star", name.Span, "A column is left out by EXCLUDE or given another value by REPLACE, once."))
+            { Exclude = excluded; Replace = replaced }
 
         member this.GroupingItem() : SqlGroupingItem =
             let start = this.Peek.Span.Start
@@ -450,10 +482,12 @@ module internal SqlParser =
                         this.AcceptWord "OUTER" |> ignore
                         this.ExpectWord("JOIN", $"after {side}")
                         Some(match side with "LEFT" -> SqlJoinKind.Left | "RIGHT" -> SqlJoinKind.Right | _ -> SqlJoinKind.Full)
+                    elif this.AtSemiJoin() then Some(this.SemiJoin())
                     elif this.IsWord "NATURAL" then
                         this.Advance() |> ignore
                         natural <- true
                         if this.AcceptWord "JOIN" then Some SqlJoinKind.Inner
+                        elif this.AtSemiJoin() then Some(this.SemiJoin())
                         elif this.AcceptWord "INNER" then
                             this.ExpectWord("JOIN", "after NATURAL INNER")
                             Some SqlJoinKind.Inner
@@ -480,6 +514,11 @@ module internal SqlParser =
             left
 
         /// `(query) [AS] alias` after LATERAL or APPLY.
+        member this.SemiJoin() : SqlJoinKind =
+            let kind = if this.Advance().Text.Equals("SEMI", StringComparison.OrdinalIgnoreCase) then SqlJoinKind.Semi else SqlJoinKind.Anti
+            this.Advance() |> ignore
+            kind
+
         member this.LateralQuery(start: int, where: string) : SqlTableRef =
             if not (this.IsSymbol "(" && this.StartsQuery 1) then this.Expected("a query in parentheses", where)
             let query = this.Parenthesized(fun () -> this.Query())
@@ -525,10 +564,11 @@ module internal SqlParser =
 
         member this.Node(kind: SqlExprKind, start: int) : SqlExpr = { Kind = kind; Span = this.SpanFrom start }
 
-        /// Whether the token `ahead` is a pattern-matching word: LIKE, and Spark's ILIKE, RLIKE and REGEXP.
+        /// Whether the token `ahead` is a pattern-matching word: LIKE and ILIKE, and Spark's RLIKE and REGEXP.
         member this.AtPatternWord(ahead: int) =
             this.IsWord("LIKE", ahead)
-            || (dialect.IsSpark && (this.IsWord("ILIKE", ahead) || this.IsWord("RLIKE", ahead) || this.IsWord("REGEXP", ahead)))
+            || this.IsWord("ILIKE", ahead)
+            || (dialect.IsSpark && (this.IsWord("RLIKE", ahead) || this.IsWord("REGEXP", ahead)))
 
         /// Whether the next tokens are NOT followed by IN, BETWEEN or a pattern-matching word.
         member this.AtNegatedPredicate() =
@@ -740,13 +780,15 @@ module internal SqlParser =
                     let query = this.Parenthesized(fun () -> this.Query())
                     this.Node(SqlExprKind.ScalarSubquery query, start)
                 else
-                    let inner =
+                    let items =
                         this.Parenthesized(fun () ->
-                            let inner = this.Expression()
-                            if this.IsSymbol "," then this.Fail("Row values are not supported", this.Peek.Span)
-                            inner)
+                            let first = this.Expression()
+                            if this.IsSymbol "," && dialect.IsSpark then this.Fail("Row values are not supported", this.Peek.Span)
+                            if this.AcceptSymbol "," then first :: this.CommaList(fun () -> this.Expression()) else [ first ])
+                    match items with
                     // The parentheses are kept in the span only.
-                    { inner with Span = this.SpanFrom start }
+                    | [ inner ] -> { inner with Span = this.SpanFrom start }
+                    | _ -> this.Node(SqlExprKind.Row items, start)
             | SqlTokenKind.Word when this.IsWord "NULL" -> literal SqlLiteral.Null
             | SqlTokenKind.Word when this.IsWord "TRUE" -> literal (SqlLiteral.Boolean true)
             | SqlTokenKind.Word when this.IsWord "FALSE" -> literal (SqlLiteral.Boolean false)
@@ -1145,7 +1187,10 @@ module internal SqlParser =
 
         member this.OrderItem() : SqlOrderItem =
             let start = this.Peek.Span.Start
-            let expr = this.Expression()
+            this.OrderItemOf(this.Expression(), start)
+
+        /// The direction and the place of nulls behind what is ordered by.
+        member this.OrderItemOf(expr: SqlExpr, start: int) : SqlOrderItem =
             let direction =
                 if this.AcceptWord "ASC" then SqlSortDirection.Ascending
                 elif this.AcceptWord "DESC" then SqlSortDirection.Descending

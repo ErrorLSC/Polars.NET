@@ -138,17 +138,34 @@ module internal SqlQueries =
     /// does, so `x IN (subquery)` there is `x IS NOT NULL AND x IN (subquery)` with nulls matching nulls, which the
     /// Decorrelation pass attaches under OR (it joins null-aware IN only as a whole conjunct).
     let private twoValuedInUnderOr (condition: ScalarExpr) =
+        let isExists (e: ScalarExpr) = match e with ScalarExpr.Subquery(_, _, SubqueryKind.Exists) -> true | _ -> false
+        /// `(a, b) IN (query)` as it is bound: whether a row equals it, and the tests of whether a NULL leaves it open.
+        let rowIn (e: ScalarExpr) =
+            match e with
+            | ScalarExpr.Conditional(found, ScalarExpr.Literal(LiteralValue.Bool true), ScalarExpr.Conditional(undecided, ScalarExpr.Literal(LiteralValue.Null _), ScalarExpr.Literal(LiteralValue.Bool false))) when
+                isExists found && FilterShapes.disjuncts undecided |> List.forall isExists
+                ->
+                Some(found, FilterShapes.disjuncts undecided)
+            | _ -> None
+        /// Of rows too, where a condition is as good as false when it is NULL: IN is that a row equals it, NOT IN that none does and none is left open.
+        let ofRow (e: ScalarExpr) =
+            match e with
+            | ScalarExpr.Unary(UnaryOp.Not, inner) ->
+                match rowIn inner with
+                | Some(found, undecided) -> found :: undecided |> List.map (fun test -> ScalarExpr.Unary(UnaryOp.Not, test)) |> List.reduce (fun a b -> ScalarExpr.Binary(BinaryOp.And, a, b))
+                | None -> e
+            | _ -> match rowIn e with Some(found, _) -> found | None -> e
         let rec underOr (e: ScalarExpr) =
             match e with
             | ScalarExpr.Binary((BinaryOp.Or | BinaryOp.And) as op, a, b) -> ScalarExpr.Binary(op, underOr a, underOr b)
             | ScalarExpr.Subquery(scope, plan, SubqueryKind.In(target, false)) ->
                 ScalarExpr.Binary(BinaryOp.And, ScalarExpr.Unary(UnaryOp.IsNotNull, target), ScalarExpr.Subquery(scope, plan, SubqueryKind.In(target, true)))
-            | other -> other
+            | other -> ofRow other
         let rec top (e: ScalarExpr) =
             match e with
             | ScalarExpr.Binary(BinaryOp.And, a, b) -> ScalarExpr.Binary(BinaryOp.And, top a, top b)
             | ScalarExpr.Binary(BinaryOp.Or, _, _) -> underOr e
-            | other -> other
+            | other -> ofRow other
         top condition
 
     /// The conjuncts of a condition with what every disjunct of an OR holds taken out of it:
@@ -162,6 +179,10 @@ module internal SqlQueries =
     let private join left right (keys: (ScalarExpr * ScalarExpr) list) kind =
         LogicalPlan.Join(left, right, keys |> List.map fst, keys |> List.map snd, kind, None, JoinKeyCoalescing.KeepBoth, false, true)
 
+    /// The left's rows that have (that have not) a row on the right equal in the keys, a NULL equal to none.
+    let private semiJoin (kind: SqlJoinKind) left right (keys: (ScalarExpr * ScalarExpr) list) =
+        LogicalPlan.Join(left, right, keys |> List.map fst, keys |> List.map snd, (if kind = SqlJoinKind.Semi then JoinKind.Semi else JoinKind.Anti), None, JoinKeyCoalescing.Default, false, true)
+
     /// Rewrites the column names and the windows an expression holds (not inside subqueries): SELECT aliases in ORDER
     /// BY, the windows of a WINDOW clause.
     let rec private rewrite (f: SqlName -> SqlExpr option) (window: SqlWindow -> SqlWindow) (e: SqlExpr) : SqlExpr =
@@ -173,8 +194,10 @@ module internal SqlQueries =
                 | Some replacement -> replacement.Kind
                 | None -> e.Kind
             | SqlExprKind.Literal _
+            | SqlExprKind.AllColumns
             | SqlExprKind.Exists _
             | SqlExprKind.ScalarSubquery _ -> e.Kind
+            | SqlExprKind.Row items -> SqlExprKind.Row(List.map s items)
             | SqlExprKind.Unary(op, a) -> SqlExprKind.Unary(op, s a)
             | SqlExprKind.Binary(op, a, b) -> SqlExprKind.Binary(op, s a, s b)
             | SqlExprKind.IsNull(a, n) -> SqlExprKind.IsNull(s a, n)
@@ -218,6 +241,18 @@ module internal SqlQueries =
 
     let private substitute (f: SqlName -> SqlExpr option) (e: SqlExpr) : SqlExpr = rewrite f id e
 
+    /// A SELECT item with its expressions by `f`.
+    let private ofItem (f: SqlExpr -> SqlExpr) (item: SqlSelectItem) : SqlSelectItem =
+        match item with
+        | SqlSelectItem.Expr(e, alias) -> SqlSelectItem.Expr(f e, alias)
+        | SqlSelectItem.Wildcard(qualifier, changes, span) -> SqlSelectItem.Wildcard(qualifier, { changes with Replace = changes.Replace |> List.map (fun (e, name) -> f e, name) }, span)
+
+    /// ORDER BY ALL as an ORDER BY of every column's number.
+    let private orderedByAll (columns: int) (orderBy: SqlOrderItem list) : SqlOrderItem list =
+        match orderBy with
+        | [ { Expr = { Kind = SqlExprKind.AllColumns } as all } as item ] -> [ for n in 1 .. columns -> { item with Expr = { all with Kind = SqlExprKind.Literal(SqlLiteral.Integer(string n)) } } ]
+        | _ -> orderBy
+
     /// A query's WINDOW clause written into the windows that name it: `OVER w` is w, `OVER (w ORDER BY x)` w with an
     /// order of its own (w has none) and a frame of its own. A window of the clause may build on those before it.
     let private namedWindows (t: SqlTranslation) (s: SqlSelect) (orderBy: SqlOrderItem list) : SqlSelect * SqlOrderItem list =
@@ -252,7 +287,7 @@ module internal SqlQueries =
             let written = rewrite (fun _ -> None) (resolve defined)
             { s with
                 DistinctOn = List.map written s.DistinctOn
-                Items = s.Items |> List.map (function SqlSelectItem.Expr(e, alias) -> SqlSelectItem.Expr(written e, alias) | wildcard -> wildcard)
+                Items = s.Items |> List.map (ofItem written)
                 Qualify = Option.map written s.Qualify
                 Windows = [] },
             orderBy |> List.map (fun o -> { o with Expr = written o.Expr })
@@ -304,6 +339,7 @@ module internal SqlQueries =
         match node with
         | FromNode.Leaf(_, rs) -> rs
         | FromNode.Group(items, _) -> items |> List.collect relationsOf
+        | FromNode.Outer((SqlJoinKind.Semi | SqlJoinKind.Anti), l, _, _, _) -> relationsOf l
         | FromNode.Outer(_, l, r, _, _) -> relationsOf l @ relationsOf r
         | FromNode.Lateral(left, _, _, rs, _) -> relationsOf left @ rs
         | FromNode.Unnest(left, _, relation) -> relationsOf left @ [ relation ]
@@ -571,7 +607,17 @@ module internal SqlQueries =
                     let keys = outputs |> List.map (fun o -> col o.Internal, col o.Internal)
                     let kind = if op = SqlSetOp.Intersect then JoinKind.Semi else JoinKind.Anti
                     LogicalPlan.Join(distinct l lp, distinct r rp, keys |> List.map fst, keys |> List.map snd, kind, None, JoinKeyCoalescing.Default, true, true)
-                | _ -> fail t span $"{SqlFormat.setOperation op} ALL is not supported" None
+                | _ ->
+                    // Each row as often as in the side that has it less often (INTERSECT), or as is left of the left's when the right's
+                    // are taken away (EXCEPT): the rows alike are numbered on each side, and compared with their numbers.
+                    let number = t.Fresh "number"
+                    let names = outputs |> List.map (fun o -> col o.Internal)
+                    let place = ScalarExpr.Window(ScalarExpr.Function(ScalarFunction.Rank(RankMethod.Ordinal, None), [], LogicalType.Unknown), names, [], WindowFrame.Partition)
+                    let numbered (plan: LogicalPlan) = LogicalPlan.WithColumns(plan, [ number, place ])
+                    let keys = names @ [ col number ]
+                    let kind = if op = SqlSetOp.Intersect then JoinKind.Semi else JoinKind.Anti
+                    let kept = LogicalPlan.Join(numbered lp, numbered rp, keys, keys, kind, None, JoinKeyCoalescing.Default, true, true)
+                    LogicalPlan.Project(kept, outputs |> List.map (fun o -> o.Internal, col o.Internal))
             { Plan = plan; Columns = outputs }
 
     /// `VALUES` rows: each row one projection of one row, all of them a UNION ALL, every column in the type its values
@@ -622,7 +668,7 @@ module internal SqlQueries =
                   NextScope = t.NextScope
                   WindowRefusal = t.WindowRefusal }
             let orders =
-                orderBy
+                orderedByAll bound.Columns.Length orderBy
                 |> List.map (fun item ->
                     match integerLiteral item.Expr with
                     | Some n ->
@@ -808,10 +854,12 @@ module internal SqlQueries =
                                       | None -> c) } ])
                     plan, lr @ rr
                 | SqlJoinKind.Left -> join lp rp keys JoinKind.Left, lr @ rr
+                | SqlJoinKind.Semi
+                | SqlJoinKind.Anti -> semiJoin kind lp rp keys, lr
                 | _ -> join lp rp keys JoinKind.Inner, lr @ rr
             | _, SqlJoinCondition.On on ->
                 let conjuncts = bindCondition t env relations "in a JOIN condition" on |> FilterShapes.conjuncts
-                onJoin t kind (lp, lr) (rp, rr) conjuncts on.Span, relations
+                onJoin t kind (lp, lr) (rp, rr) conjuncts on.Span, (if kind = SqlJoinKind.Semi || kind = SqlJoinKind.Anti then lr else relations)
             | _, SqlJoinCondition.None -> fail t span "This join needs ON or USING" None
 
     /// range or generate_series after the items to its left. Over constants alone a table whose rows the backend makes; else each row's numbers behind an
@@ -950,8 +998,9 @@ module internal SqlQueries =
         | _ -> fail t e.Span $"A condition is needed {where}, not a value of type {SqlTypes.display v.Type}" None
 
     /// A join on an ON condition's conjuncts: equalities between the two sides are its keys. An inner join filters by
-    /// the rest; an outer join's other conditions may only restrict the side whose rows may go unmatched (they filter it
-    /// before the join); a full join takes equalities only.
+    /// the rest; an outer join's other conditions restrict either the side whose rows may go unmatched (they filter it before the join) or
+    /// the kept side alone (its key is NULL where they do not hold, and meets no row); a full join takes equalities only. A
+    /// semi or anti join takes any condition.
     and private onJoin (t: SqlTranslation) (kind: SqlJoinKind) (lp: LogicalPlan, lr: SqlRelation list) (rp: LogicalPlan, rr: SqlRelation list) (conjuncts: ScalarExpr list) (span: SqlSpan) : LogicalPlan =
         let lCols, rCols = relationColumns lr, relationColumns rr
         let classified = conjuncts |> List.map (fun c -> c, equiKey lCols rCols c)
@@ -966,14 +1015,28 @@ module internal SqlQueries =
         | SqlJoinKind.Left
         | SqlJoinKind.Right ->
             let innerPlan = if kind = SqlJoinKind.Left then rp else lp
-            let innerCols = if kind = SqlJoinKind.Left then rCols else lCols
+            let innerCols, keptCols = if kind = SqlJoinKind.Left then rCols, lCols else lCols, rCols
             if keys.IsEmpty then fail t span "An outer join needs an equality between its two sides" None
-            match rest |> List.tryFind (fun c -> not (readsOnly innerCols c)) with
-            | Some _ -> fail t span "This outer join condition is not supported: besides equalities, it may only test the joined table's own columns" None
-            | None ->
-                let innerPlan = if rest.IsEmpty then innerPlan else LogicalPlan.Filter(innerPlan, conjoin rest)
-                if kind = SqlJoinKind.Left then join lp innerPlan keys JoinKind.Left
-                else join rp innerPlan (keys |> List.map (fun (a, b) -> b, a)) JoinKind.Left
+            let ofInner, others = rest |> List.partition (readsOnly innerCols)
+            if others |> List.exists (readsOnly keptCols >> not) then
+                fail t span "This outer join condition is not supported: besides equalities, each part of it may test the columns of one side only" None
+            let innerPlan = if ofInner.IsEmpty then innerPlan else LogicalPlan.Filter(innerPlan, conjoin ofInner)
+            let keys = if kind = SqlJoinKind.Left then keys else keys |> List.map (fun (a, b) -> b, a)
+            let keys =
+                match keys with
+                | (kept, inner) :: more when not others.IsEmpty -> (ScalarExpr.Conditional(conjoin others, kept, ScalarExpr.Literal(LiteralValue.Null LogicalTypes.Null)), inner) :: more
+                | _ -> keys
+            join (if kind = SqlJoinKind.Left then lp else rp) innerPlan keys JoinKind.Left
+        | SqlJoinKind.Semi
+        | SqlJoinKind.Anti ->
+            let ofRight, others = rest |> List.partition (readsOnly rCols)
+            if not keys.IsEmpty && others.IsEmpty then semiJoin kind lp (if ofRight.IsEmpty then rp else LogicalPlan.Filter(rp, conjoin ofRight)) keys
+            else
+                // By any other condition: EXISTS over the right's rows, which reads the left's as its outer row.
+                let scope = t.NextScope()
+                let test = readingLeft (FromNode.Leaf(lp, lr)) scope (conjoin conjuncts)
+                let exists = ScalarExpr.Subquery(scope, LogicalPlan.Filter(rp, test), SubqueryKind.Exists)
+                LogicalPlan.Filter(lp, (if kind = SqlJoinKind.Semi then exists else ScalarExpr.Unary(UnaryOp.Not, exists)))
         | SqlJoinKind.Full ->
             if keys.IsEmpty || not rest.IsEmpty then fail t span "A FULL JOIN condition must be equalities between its two sides" None
             join lp rp keys JoinKind.Full
@@ -1014,6 +1077,8 @@ module internal SqlQueries =
             [ perRow t env (FromNode.Group(extend t env (items, conditions) left)) right true ], []
         | SqlTableRef.Join(_, PerRow what, SqlJoinKind.Left, SqlJoinCondition.On e, _) ->
             fail t e.Span $"A LEFT JOIN with {what} takes the condition ON TRUE" (Some "Filter the items in WHERE, or in a query around.")
+        | SqlTableRef.Join(_, (PerRow _ | SqlTableRef.Lateral _ as right), (SqlJoinKind.Semi | SqlJoinKind.Anti), _, _) ->
+            fail t right.Span "A SEMI or ANTI JOIN cannot take rows made for each row of the left side (UNNEST, a series, a LATERAL query)" (Some "Write the condition in WHERE: EXISTS (SELECT ...), or list_contains(list, x).")
         | SqlTableRef.Join(_, (PerRow what as right), ((SqlJoinKind.Right | SqlJoinKind.Full) as kind), _, _) ->
             let word = if kind = SqlJoinKind.Right then "RIGHT" else "FULL"
             fail t right.Span $"A {word} JOIN cannot take {what}: its rows exist only for a row of the left side" (Some $"Use CROSS JOIN {what}(...) or LEFT JOIN {what}(...) ON TRUE.")
@@ -1182,7 +1247,7 @@ module internal SqlQueries =
             let plan, left = joinGreedy t built pending
             (if left.IsEmpty then plan else LogicalPlan.Filter(plan, conjoin left)), rest
         | FromNode.Outer(kind, l, r, on, span) ->
-            let preserved = match kind with SqlJoinKind.Left -> Some l | SqlJoinKind.Right -> Some r | _ -> None
+            let preserved = match kind with SqlJoinKind.Left | SqlJoinKind.Semi | SqlJoinKind.Anti -> Some l | SqlJoinKind.Right -> Some r | _ -> None
             let mine, rest =
                 match preserved with
                 | Some side -> outside |> List.partition (within (relationColumns (relationsOf side)))
@@ -1269,6 +1334,30 @@ module internal SqlQueries =
         |> List.tryFind (fun (_, ns) -> ns.Length > 1)
         |> Option.iter (fun (_, ns) -> fail t ns.[1].Span $"The name {ns.[1].Text} is given to two tables in this FROM" (Some "Give one of them another alias."))
         let scope = { Relations = relations; Outer = env.Outer }
+        // The name an item gives itself is read by the items behind it, WHERE and HAVING (the last of two alike), where no column has it.
+        let s =
+            let mutable named: (SqlIdentifier * SqlExpr) list = []
+            let read (e: SqlExpr) =
+                let given (name: SqlName) =
+                    match SqlNames.resolve scope name with
+                    | SqlResolution.NotFound _
+                    | SqlResolution.NoRelation _ ->
+                        named
+                        |> List.tryFind (fun (alias, _) -> SqlNames.matches name.Head alias.Text)
+                        |> Option.map (fun (_, e) -> name.Tail |> List.fold (fun (whole: SqlExpr) field -> { whole with Kind = SqlExprKind.Field(whole, field) }) e)
+                    | _ -> None
+                if named.IsEmpty then e else substitute given e
+            let items =
+                s.Items
+                |> List.map (fun item ->
+                    match ofItem read item, item with
+                    // (An item that is such a name alone keeps it.)
+                    | SqlSelectItem.Expr(e, None), SqlSelectItem.Expr(({ Kind = SqlExprKind.Column name } as written), None) when e <> written -> SqlSelectItem.Expr(e, Some(List.last name))
+                    | (SqlSelectItem.Expr(e, Some alias) as item), _ ->
+                        named <- (alias, e) :: named
+                        item
+                    | item, _ -> item)
+            { s with Items = items; Where = Option.map read s.Where; Having = Option.map read s.Having }
         // The lists UNNEST takes apart in SELECT and ORDER BY, each with the column of its items: one list is taken apart once.
         let unnests = ResizeArray<ScalarExpr * SqlValue>()
         let itemOf (list: SqlValue) =
@@ -1313,12 +1402,25 @@ module internal SqlQueries =
 
         // The value each SELECT item names, bound by `bindItem`, and the plan the items are evaluated over.
         let outputsOf (bindItem: SqlExpr -> SqlValue) =
+            /// The columns of a star but for those EXCLUDE names, those REPLACE names with their new values.
+            let changed (star: string) (changes: SqlStarChanges) (span: SqlSpan) (columns: (string * SqlValue * SqlExpr option) list) =
+                for name, clause in (changes.Exclude |> List.map (fun n -> n, "EXCLUDE")) @ (changes.Replace |> List.map (fun (_, n) -> n, "REPLACE")) do
+                    if columns |> List.forall (fun (column, _, _) -> not (SqlNames.matches name column)) then
+                        let hint = SqlNames.suggest name.Text (columns |> List.map (fun (column, _, _) -> column)) |> Option.map (fun n -> $"Did you mean {n}?")
+                        fail t name.Span $"{clause} names {name.Text}, which is no column of {star}" hint
+                let kept = columns |> List.filter (fun (column, _, _) -> changes.Exclude |> List.forall (fun name -> not (SqlNames.matches name column)))
+                if kept.IsEmpty then fail t span $"EXCLUDE leaves no column of {star}" None
+                kept
+                |> List.map (fun (column, v, e) ->
+                    match changes.Replace |> List.tryFind (fun (_, name) -> SqlNames.matches name column) with
+                    | Some(replacement, _) -> column, bindItem replacement, Some replacement
+                    | None -> column, v, e)
             s.Items
             |> List.collect (fun item ->
                 match item with
                 | SqlSelectItem.Expr(e, alias) -> [ displayName t e alias, bindItem e, Some e ]
                 // `s.*`, `t.s.*`: the fields of a struct, where no table has the name.
-                | SqlSelectItem.Wildcard(Some name, span) when
+                | SqlSelectItem.Wildcard(Some name, changes, span) when
                     not (name.Tail.IsEmpty && relations |> List.exists (fun r -> r.Name |> Option.exists (fun n -> SqlNames.matches name.Head n.Text)))
                     && (name.Length > 1 || not (SqlNames.resolve scope name).IsNotFound)
                     ->
@@ -1328,10 +1430,11 @@ module internal SqlQueries =
                         [ for field, _ in fields do
                               let read = { whole with Kind = SqlExprKind.Field(whole, { Text = field; Quoted = true; Span = span }) }
                               field, bindItem read, Some read ]
+                        |> changed ((name |> List.map _.Text |> String.concat ".") + ".*") changes span
                     | _ ->
                         let shown = name |> List.map (fun n -> n.Text) |> String.concat "."
                         fail t span $"{shown}.* reads the fields of a struct, and {shown} is {SqlTypes.display (bindItem whole).Type}" None
-                | SqlSelectItem.Wildcard(qualifier, span) ->
+                | SqlSelectItem.Wildcard(qualifier, changes, span) ->
                     if aggregating then fail t span "SELECT * cannot be used with GROUP BY or aggregates" (Some "Name the columns.")
                     let reached =
                         match qualifier with
@@ -1344,7 +1447,8 @@ module internal SqlQueries =
                     if reached.IsEmpty then fail t span "SELECT * needs a FROM" None
                     [ for r in reached do
                           for c in r.Columns do
-                              if c.Unqualified || qualifier.IsSome then c.Name, { Expr = col c.Internal; Type = c.Type }, None ])
+                              if c.Unqualified || qualifier.IsSome then c.Name, { Expr = col c.Internal; Type = c.Type }, None ]
+                    |> changed (match qualifier with Some q -> (q |> List.map _.Text |> String.concat ".") + ".*" | None -> "*") changes span)
 
         let mutable grouped: (LogicalPlan -> LogicalPlan) option = None
         /// Without GROUP BY keys: the aggregates written into an expression in place of their columns.
@@ -1382,6 +1486,17 @@ module internal SqlQueries =
                 let rec setsOf (item: SqlGroupingItem) : int list list =
                     match item with
                     | SqlGroupingItem.Expr e -> [ [ bindKey e ] ]
+                    // (An item of literals alone is one value whatever the groups are; with no other item all rows are one group.)
+                    | SqlGroupingItem.All _ ->
+                        let rec readsRow (e: SqlExpr) =
+                            match e.Kind with
+                            | SqlExprKind.Column _
+                            | SqlExprKind.Exists _
+                            | SqlExprKind.ScalarSubquery _
+                            | SqlExprKind.InSubquery _
+                            | SqlExprKind.Quantified _ -> true
+                            | _ -> SqlExpressions.children e |> List.exists readsRow
+                        [ selectExprs |> List.filter (fun (e, _) -> readsRow e && not (SqlExpressions.containsAggregate e)) |> List.map (fun (e, _) -> keyIndex (SqlExpressions.bind keyBinder e)) ]
                     | SqlGroupingItem.Set(es, _) -> [ es |> List.map bindKey ]
                     | SqlGroupingItem.Rollup(items, _) ->
                         let parts = items |> List.map (fun i -> List.concat (setsOf i))
@@ -1499,7 +1614,7 @@ module internal SqlQueries =
                     let name = t.Fresh "sort"
                     hidden.Add((name, v))
                     Choice2Of2 name
-        let orders = orderBy |> List.map (fun item -> placed "ORDER BY" item.Expr, item)
+        let orders = orderedByAll outputs.Length orderBy |> List.map (fun item -> placed "ORDER BY" item.Expr, item)
         let distinctOn = s.DistinctOn |> List.map (placed "DISTINCT ON")
 
         // QUALIFY: a condition over the rows as selected, a hidden item the rows are filtered by (SELECT aliases in it
@@ -1532,7 +1647,8 @@ module internal SqlQueries =
             let inlined =
                 match keylessInline with
                 // A window reads the row the aggregates give, and so may what is worked out for each item of a list.
-                | Some writeIn when unnests.Count = 0 && having.IsNone && qualify.IsNone && not (items |> List.exists (fun (_, e) -> ScalarExprOps.containsWindow e || not (ScalarExprOps.elementsReadOfRow e).IsEmpty)) ->
+                // (So does a subquery that reads one of them as its outer row's: `(sum(x), 1) IN (SELECT ...)`.)
+                | Some writeIn when unnests.Count = 0 && having.IsNone && qualify.IsNone && not (items |> List.exists (fun (_, e) -> ScalarExprOps.containsWindow e || ScalarExprOps.subqueries e |> List.exists (fun (scope, plan, _) -> not (LogicalPlanOps.outerColumns scope plan).IsEmpty) || not (ScalarExprOps.elementsReadOfRow e).IsEmpty)) ->
                     let items = items |> List.map (fun (n, e) -> n, writeIn e)
                     if items |> List.forall (snd >> ScalarExprOps.aggregatesRows) then Some(LogicalPlan.Project(input, items)) else None
                 | _ -> None
