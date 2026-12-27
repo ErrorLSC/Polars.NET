@@ -280,7 +280,8 @@ does, as it was compared: a zero without its sign and one NaN, inside the value 
 
 Two values are compared only where they are of one type: lists of the same items, structs of the same fields in the
 same order, maps of the same keys and values. In SQL a comparison of two others is refused, naming both types (two
-structs with their fields in another order too: they are not paired by name), and not answered with false.
+structs with their fields in another order too: they are not paired by name), and not answered with false. Lists whose
+items meet in one type (`INTEGER` and `DECIMAL`) meet in the list of it: the frontend converts their items (`ListEval`).
 
 **Structs made and read.** `AsStruct` makes a struct of its arguments, a field each, named by its alias (a column: by
 its name): it is never null, whatever its fields are. A field read (`StructFieldByName`, `StructFieldByIndex` counted
@@ -311,6 +312,16 @@ without an item that is not null joins to the empty string.
 
 **`ListOf`** makes a list of its arguments, an item each, in their order: never null, a null argument a null item.
 An argument that is a list is an item too, whole: its items are not taken out of it.
+Its items are of one type: decimals of several scales, inside lists too, are widened to the largest (checked, see
+Decimals); a null and a list without items take the type of the others.
+
+**Lists of a fixed size.** That each list has `n` items is said by the type (Arrow's `FixedSizeList`, SQL's `FLOAT[3]`), not
+by the values, which are lists as others. What only moves values keeps it: a filter, a sort, a key, an aggregate that gives
+one of the values, a `Conditional` or a `Coalesce` of two of the same size. Every function of lists takes them as lists of
+any number of items, and what it makes is one of those, `ListReverse` and `ListSort` too. Of two sizes, or beside lists
+of any, they meet as lists of any: in a `Conditional`, a `Coalesce`, a `Union`, and a comparison, in which lists of two sizes
+are not equal. A cast to lists of any changes nothing; one to a fixed size looks at each list: a checked cast fails where a
+list that is reached has another number of items (`QueryErrorKind.Overflow`), a cast that is not strict gives null there.
 
 **Lists made of a list's items.** Of a null list each is null.
 

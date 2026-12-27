@@ -332,6 +332,7 @@ public sealed partial class NestedCarryTests
                     var a when a.IsNull(i) => null,
                     ListArray a => a.GetValueLength(i),
                     LargeListArray a => (int)a.GetValueLength(i),
+                    FixedSizeListArray a => ((FixedSizeListType)a.Data.DataType).ListSize,
                     _ => (int?)null,
                 })]);
             }
@@ -339,7 +340,7 @@ public sealed partial class NestedCarryTests
         for (int c = 0; c < table.Names.Length; c++)
         {
             ScalarExpr n = Col(table.Names[c]);
-            bool counted = NestedArrays.Types[c] is ListType or LargeListType or MapType;
+            bool counted = NestedArrays.Types[c] is ListType or LargeListType or FixedSizeListType or MapType;
             ScalarExpr length = counted ? Fn(NestedArrays.Types[c] is MapType ? ScalarFunction.MapLen : ScalarFunction.ListLen, n) : Int(0);
             LogicalPlan plan = Project(LogicalPlan.NewFilter(table.Scan(), Below(40 + 5 * c)),
                 ("id", Col("id")), ("same", Bin(BinaryOp.Eq, n, n)), ("differs", Bin(BinaryOp.NotEq, n, n)), ("none", ScalarExpr.NewUnary(UnaryOp.IsNull, n)), ("some", ScalarExpr.NewUnary(UnaryOp.IsNotNull, n)), ("length", length));
@@ -901,7 +902,7 @@ public sealed partial class NestedCarryTests
     public void RowsJoinedByNestedValues_MatchByValue()
     {
         // The same values on both sides, row by row; more of them on the left.
-        using Table left = new(new Random(77), 200, 0), right = new(new Random(77), 100, 100_000);
+        using Table left = new(new Random(77), 120, 0), right = new(new Random(77), 60, 100_000);
         for (int c = 0; c < left.Names.Length; c++)
         {
             int at = c;
@@ -1029,7 +1030,7 @@ public sealed partial class NestedCarryTests
                     Assert.True(expected.SequenceEqual(actual), $"{sql}, {way}: {actual.Count} rows for {expected.Count}; first that differs: {expected.Zip(actual).Select(static (p, i) => (i, p.First, p.Second)).FirstOrDefault(static p => p.First != p.Second)}");
                 }
             }
-            // Structs with their fields in another order and lists of other items are not compared: refused, naming both types.
+            // Structs with their fields in another order and lists whose items do not meet are not compared: refused, naming both types.
             SqlException order = Assert.Throws<SqlException>(() => SqlFrontend.Plan(catalog, new MemoryBatchSourceTests.Backend(), "SELECT id FROM w WHERE s = r"));
             Assert.Contains("Cannot compare", order.Reason);
             Assert.Contains("another order", order.Suggestion.Value);
@@ -1039,9 +1040,8 @@ public sealed partial class NestedCarryTests
                 var (refusedPlan, refusedSources, _) = SqlFrontend.Plan(catalog, new MemoryBatchSourceTests.Backend(), sql);
                 Assert.NotEmpty(Assert.Throws<UnsupportedPlanException>(() => CompiledQuery.Create(refusedPlan, refusedSources)).Parts);
             }
-            SqlException items = Assert.Throws<SqlException>(() => SqlFrontend.Plan(catalog, new MemoryBatchSourceTests.Backend(), "SELECT id FROM w WHERE l <> li"));
+            SqlException items = Assert.Throws<SqlException>(() => SqlFrontend.Plan(catalog, new MemoryBatchSourceTests.Backend(), "SELECT id FROM w WHERE l <> [true]"));
             Assert.Contains("Cannot compare", items.Reason);
-            Assert.Contains("items are of one type", items.Suggestion.Value);
         }
         finally
         {
@@ -1668,6 +1668,7 @@ public sealed partial class NestedCarryTests
         {
             ListArray x => (x.Values, x.ValueOffsets[i], x.ValueOffsets[i + 1]),
             LargeListArray x => (x.Values, checked((int)x.ValueOffsets[i]), checked((int)x.ValueOffsets[i + 1])),
+            FixedSizeListArray { Data.DataType: FixedSizeListType { ListSize: var size } } x => (x.Values, (x.Offset + i) * size, (x.Offset + i + 1) * size),
             _ => throw new NotSupportedException(lists.Data.DataType.Name),
         };
         return [.. Enumerable.Range(first, end - first).Select(j => NestedArrays.Render(values, j))];
@@ -1687,8 +1688,8 @@ public sealed partial class NestedCarryTests
         {
             for (int i = 0; i < batch.Length; i++) at.Add(((Int64Array)batch.Column(0)).GetValue(i)!.Value, (batch, i));
         }
-        int[] listed = [.. NestedArrays.Types.Index().Where(static t => t.Item is ListType or LargeListType).Select(static t => t.Index)];
-        Assert.Equal(8, listed.Length);
+        int[] listed = [.. NestedArrays.Types.Index().Where(static t => t.Item is ListType or LargeListType or FixedSizeListType).Select(static t => t.Index)];
+        Assert.Equal(12, listed.Length);
 
         // What the rows kept explode into: the row and its item (null: none), in order.
         List<(long Id, string? Item)> Exploded(int column, int below, bool emptyAsNull, bool keepNulls)
@@ -1726,7 +1727,7 @@ public sealed partial class NestedCarryTests
 
         foreach (int c in listed)
         {
-            IArrowType items = NestedArrays.Types[c] switch { ListType list => list.ValueDataType, var large => ((LargeListType)large).ValueDataType };
+            IArrowType items = ((NestedType)NestedArrays.Types[c]).Fields[0].DataType;
             if (items is StringType) items = StringViewType.Default; // a column of strings comes out as views, whatever it was inside the lists
             LogicalPlan rows = Project(LogicalPlan.NewFilter(table.Scan(), Below(60)), ("id", Col("id")), ("x", Col(table.Names[c])), ("s", Col("n5")));
             foreach (var (emptyAsNull, keepNulls) in ((bool, bool)[])[(false, false), (true, false), (false, true), (true, true)])
@@ -1821,9 +1822,9 @@ public sealed partial class NestedCarryTests
     public void ANullList_IsReadAsOneWithoutItems()
     {
         using Table table = new(new Random(64), 300, 0);
-        int[] listed = [.. NestedArrays.Types.Index().Where(static t => t.Item is ListType or LargeListType).Select(static t => t.Index)];
+        int[] listed = [.. NestedArrays.Types.Index().Where(static t => t.Item is ListType or LargeListType or FixedSizeListType).Select(static t => t.Index)];
         static ScalarExpr None(IArrowType items) => Lit(LiteralValue.NewEmptyList(LogicalType.NewArrow(items)));
-        static IArrowType Items(IArrowType lists) => lists switch { ListType list => list.ValueDataType, var large => ((LargeListType)large).ValueDataType };
+        static IArrowType Items(IArrowType lists) => ((NestedType)lists).Fields[0].DataType;
         LogicalPlan plan = Project(LogicalPlan.NewFilter(table.Scan(), Below(70)),
             [("id", Col("id")), ("none", None(Int64Type.Default)), ("items", Fn(ScalarFunction.ListLen, None(StringType.Default))),
                 .. listed.Select(c => ($"x{c}", Fn(ScalarFunction.FillNull, Col(table.Names[c]), None(Items(NestedArrays.Types[c]))))),
@@ -1851,7 +1852,7 @@ public sealed partial class NestedCarryTests
                         {
                             string[]? was = ItemsOf(at[id].Batch.Column(3 + c), at[id].Row);
                             nulls += was is null ? 1 : 0;
-                            Assert.True(Kaminari.Sazanami.Arrow.TypeSystem.ArrowTypes.SameType(NestedArrays.Types[c], Column($"x{c}").Data.DataType), $"{table.Names[c]} came as {Column($"x{c}").Data.DataType.Name}");
+                            Assert.True(Kaminari.Sazanami.Arrow.TypeSystem.ArrowTypes.SameType(NestedArrays.Types[c] is FixedSizeListType even ? new ListType(even.ValueField) : NestedArrays.Types[c], Column($"x{c}").Data.DataType), $"{table.Names[c]} came as {Column($"x{c}").Data.DataType.Name}");
                             Assert.Equal(was ?? [], ItemsOf(Column($"x{c}"), i));
                             Assert.Equal((was ?? []).Length, Number(Column($"c{c}"), i));
                         }

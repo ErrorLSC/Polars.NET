@@ -308,7 +308,8 @@ internal sealed partial class ExpressionBinder(List<string> unsupported)
         IArrowType type = _registers[operand].Type;
         if (type is NullType && StorageTypes.Carried(target) is not null) return Literal(LiteralValue.NewNull(cast.targetType), e);
         if (type is Decimal128Type) return None; // a cast that looks at each value (Checked), or one to a type no block holds
-        return Common(type, target) is not null ? operand : None;
+        // (Lists of a fixed size are cast where they become others: Nested.)
+        return Common(type, target) is { } both && Sizes(both) == Sizes(type) && Sizes(both) == Sizes(target) ? operand : None;
     }
 
     private int Conditional(ScalarExpr.Conditional e, string node)
@@ -361,9 +362,9 @@ internal sealed partial class ExpressionBinder(List<string> unsupported)
         {
             int from = Bind(lists, node);
             if (from == None) return None;
-            if (TypeOf(from) is ListType or LargeListType)
+            if (ItemOf(TypeOf(from)) is not null)
             {
-                return Made(e, TypeOf(from), [from], made => new ListOrEmptyStep(made, from));
+                return Made(e, OfAnySize(TypeOf(from)), [from], made => new ListOrEmptyStep(made, from));
             }
         }
         int[] values = [.. e.exprs.Select(x => Bind(x, node))];

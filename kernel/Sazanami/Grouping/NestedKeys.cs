@@ -437,6 +437,7 @@ internal static unsafe class NestedKeys
                 MapType map => (StorageType.List, (Shape[])[new(map.KeyValueType)]),
                 ListType list => (StorageType.List, [new(list.ValueDataType)]),
                 LargeListType list => (StorageType.List, [new(list.ValueDataType)]),
+                FixedSizeListType list => (StorageType.List, [new(list.ValueDataType)]),
                 StructType fields => (StorageType.Struct, [.. fields.Fields.Select(static f => new Shape(f.DataType))]),
                 _ when ValueTypes.IsBytes(type) => (StorageType.Views, []),
                 _ => (StorageTypes.Of(type), []),

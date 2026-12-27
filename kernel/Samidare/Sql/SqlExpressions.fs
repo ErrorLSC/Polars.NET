@@ -218,9 +218,38 @@ module internal SqlExpressions =
         | SqlTypeClass.Floating 32, _, Some m -> Some(lit (LiteralValue.Float32(float32 m)))
         | _ -> None
 
+    /// Lists of one type as lists of another: their items by `item`, where they are of two types, and lists a type says no
+    /// size of as ones of a fixed size by `sized`.
+    let private listsAs (item: ScalarExpr -> ScalarExpr) (sized: ScalarExpr -> ScalarExpr) (from: LogicalType, fromItem: LogicalType) (target: LogicalType, targetItem: LogicalType) (e: ScalarExpr) =
+        match e, SqlTypes.fixedSize target with
+        | ScalarExpr.Literal(LiteralValue.EmptyList _), None -> lit (LiteralValue.EmptyList targetItem)
+        | _, size ->
+            let any = LogicalType.ListOf targetItem
+            let same = fromItem.Display = targetItem.Display || SqlTypes.sameList fromItem targetItem
+            let items = if same then e else ScalarExpr.Function(ScalarFunction.ListEval, [ e; item (ScalarExpr.Column "") ], any)
+            match (if same then SqlTypes.fixedSize from else None), size with
+            | has, wanted when has = wanted -> items
+            | Some _, None -> ScalarExpr.Cast(items, any, true)
+            | _ -> sized items
+
+    /// A value of type `from` as the type `target` it meets another in, where a cast does it (numeric widening, of the
+    /// items of lists too).
+    let rec widen (from: LogicalType) (target: LogicalType) (e: ScalarExpr) : ScalarExpr =
+        if from.Display = target.Display || SqlTypes.sameList from target then e
+        else
+            match SqlTypes.classify from, SqlTypes.classify target with
+            | SqlTypeClass.List x, SqlTypeClass.List y -> listsAs (widen x y) (fun lists -> ScalarExpr.Cast(lists, target, true)) (from, x) (target, y) e
+            | _ -> ScalarExpr.Cast(e, target, false)
+
+    /// Lists of a fixed size as lists of any, which the functions of lists take and give; another value as it is.
+    let private ofAnySize (v: SqlValue) : SqlValue =
+        match SqlTypes.fixedSize v.Type, SqlTypes.classify v.Type with
+        | Some _, SqlTypeClass.List item -> value (ScalarExpr.Cast(v.Expr, LogicalType.ListOf item, true)) (LogicalType.ListOf item)
+        | _ -> v
+
     /// A value as type `target`, for an implicit conversion: a NULL literal typed, a numeric literal widened, a string
     /// literal read as a date, otherwise a cast (numeric widening, which cannot fail).
-    let convert (binder: SqlBinder) (span: SqlSpan) (v: SqlValue) (target: LogicalType) : SqlValue =
+    let rec convert (binder: SqlBinder) (span: SqlSpan) (v: SqlValue) (target: LogicalType) : SqlValue =
         if v.Type.Display = target.Display || SqlTypes.sameList v.Type target then v
         else
             match v.Expr, SqlTypes.classify target with
@@ -230,6 +259,9 @@ module internal SqlExpressions =
                 value (lit (parseTemporal binder span text target)) target
             | _, (SqlTypeClass.Date | SqlTypeClass.Timestamp) when SqlTypes.classify v.Type = SqlTypeClass.String ->
                 value (ScalarExprOps.checkedCast target ScalarExprOps.unguarded (trimmed v.Expr)) target
+            | _, SqlTypeClass.List y when (match SqlTypes.classify v.Type with SqlTypeClass.List _ -> true | _ -> false) ->
+                let x = match SqlTypes.classify v.Type with SqlTypeClass.List x -> x | _ -> y
+                value (listsAs (fun item -> (convert binder span (value item x) y).Expr) (fun lists -> ScalarExpr.Cast(lists, target, true)) (v.Type, x) (target, y) v.Expr) target
             | _ -> value (ScalarExpr.Cast(v.Expr, target, false)) target
 
     /// Two values in the type they meet in, or a failure naming both types.
@@ -592,7 +624,7 @@ module internal SqlExpressions =
             value (ScalarExpr.Binary(irOp, l.Expr, r.Expr)) LogicalTypes.Boolean
 
         | SqlExprKind.Binary(SqlBinaryOp.Concat, left, right) ->
-            let lv, rv = bind binder left, bind binder right
+            let lv, rv = match bindTogether binder "concatenate" [ left; right ] with [ l; r ] -> l, r | _ -> invalidOp "||"
             match SqlTypes.classify lv.Type, SqlTypes.classify rv.Type with
             // Of lists: the items of the first and behind them those of the second; NULL when either is.
             | SqlTypeClass.List _, _
@@ -642,7 +674,7 @@ module internal SqlExpressions =
                 let x = convert binder operand.Span x common
                 let plan =
                     if t.Display = common.Display then sub.Plan
-                    else LogicalPlan.Project(sub.Plan, [ column, ScalarExpr.Cast(ScalarExpr.Column column, common, false) ])
+                    else LogicalPlan.Project(sub.Plan, [ column, widen t common (ScalarExpr.Column column) ])
                 let test = ScalarExpr.Subquery(sub.Scope, plan, SubqueryKind.In(x.Expr, false))
                 value (if negated then ScalarExpr.Unary(UnaryOp.Not, test) else test) LogicalTypes.Boolean
             | columns -> fail binder query.Span $"The subquery of IN must give one column, not {columns.Length}" None
@@ -676,7 +708,8 @@ module internal SqlExpressions =
                         value (ScalarExpr.Binary(BinaryOp.Eq, l.Expr, r.Expr)) LogicalTypes.Boolean)
                 | None -> whens |> List.map (fun (w, _) -> expectBoolean binder w.Span "A WHEN condition" (bind binder w))
             let resultSpans = (whens |> List.map (fun (_, v) -> v.Span)) @ (otherwise |> Option.map (fun o -> [ o.Span ]) |> Option.defaultValue [ span ])
-            let resultValues = (whens |> List.map (fun (_, v) -> bind binder v)) @ [ otherwise |> Option.map (bind binder) |> Option.defaultValue (nullOf LogicalTypes.Null) ]
+            let resultValues = bindTogether binder "combine CASE results of" ((whens |> List.map snd) @ Option.toList otherwise)
+            let resultValues = if otherwise.IsNone then resultValues @ [ nullOf LogicalTypes.Null ] else resultValues
             let results, t = unifyAll binder resultSpans "combine CASE results of" resultValues
             let rec chain (tests: SqlValue list) (results: SqlValue list) =
                 match tests, results with
@@ -688,61 +721,23 @@ module internal SqlExpressions =
         // A list written out, cast to a list type: each item cast to the item type (an empty one gets its type so).
         | SqlExprKind.Cast({ Kind = SqlExprKind.ArrayLiteral items }, ({ Name = "ARRAY"; Arguments = [ itemTypeName ] } as typeName), isTry) ->
             match SqlTypes.ofTypeName typeName with
-            | Some(LogicalType.ListOf itemType) ->
+            | Some listType ->
+                let itemType = (LogicalTypes.tryItem listType).Value
                 let cast (item: SqlExpr) = (bind binder { Kind = SqlExprKind.Cast(item, itemTypeName, isTry); Span = item.Span }).Expr
-                listValue (items |> List.map cast) itemType
-            | _ -> fail binder typeName.Span $"Unknown type {itemTypeName.Name}" (Some "Types: BOOLEAN, SMALLINT, INTEGER, BIGINT, DECIMAL(p, s), REAL, DOUBLE, VARCHAR, DATE, TIMESTAMP, MAP(key, value), and lists of them (INTEGER[]).")
+                match SqlTypes.fixedSize listType with
+                | Some size when size <> items.Length && isTry -> nullOf listType
+                | Some size when size <> items.Length ->
+                    fail binder span $"A list of {items.Length} items is no {SqlTypes.display listType}, whose lists have {size}" (Some "TRY_CAST gives NULL there.")
+                | Some _ -> value (ScalarExpr.Cast((listValue (items |> List.map cast) itemType).Expr, listType, true)) listType
+                | None -> listValue (items |> List.map cast) itemType
+            | None -> fail binder typeName.Span $"Unknown type {itemTypeName.Name}" (Some "Types: BOOLEAN, SMALLINT, INTEGER, BIGINT, DECIMAL(p, s), REAL, DOUBLE, VARCHAR, DATE, TIMESTAMP, MAP(key, value), and lists of them (INTEGER[]).")
 
         | SqlExprKind.Cast(operand, typeName, isTry) ->
             let target =
                 match SqlTypes.ofTypeName typeName with
                 | Some t -> t
-                | None -> fail binder typeName.Span $"Unknown type {typeName.Name}" (Some "Types: BOOLEAN, SMALLINT, INTEGER, BIGINT, DECIMAL(p, s), REAL, DOUBLE, VARCHAR, DATE, TIMESTAMP, MAP(key, value).")
-            let v = bind binder operand
-            // A conversion that cannot fail is a strict Cast; one that may is checked (CheckedNarrow, CheckedRescale,
-            // CheckedCast: it fails only on rows the expression reaches), or null where TRY_CAST does not convert.
-            let exact = value (ScalarExpr.Cast(v.Expr, target, true)) target
-            let lenient (e: ScalarExpr) = value (ScalarExpr.Cast(e, target, false)) target
-            let narrowed (whole: ScalarExpr) =
-                if isTry then value (ScalarExpr.Function(ScalarFunction.NarrowOrNull, [ whole ], target)) target
-                else value (ScalarExprOps.checkedNarrow target ScalarExprOps.unguarded whole) target
-            let converted (e: ScalarExpr) = if isTry then lenient e else value (ScalarExprOps.checkedCast target ScalarExprOps.unguarded e) target
-            match v.Expr, SqlTypes.classify v.Type, SqlTypes.classify target with
-            | ScalarExpr.Literal(LiteralValue.String text), _, (SqlTypeClass.Date | SqlTypeClass.Timestamp) when isTry ->
-                value (lit (tryParseTemporal text target |> Option.defaultValue (LiteralValue.Null target))) target
-            | ScalarExpr.Literal(LiteralValue.String text), _, (SqlTypeClass.Date | SqlTypeClass.Timestamp) ->
-                value (lit (parseTemporal binder operand.Span text target)) target
-            | _ when v.Type.Display = target.Display || SqlTypes.sameList v.Type target -> v
-            | _, SqlTypeClass.Null, _ -> exact
-            // A map casts to a map (keys and values converted; TRY_CAST: null where a value does not convert).
-            | _, SqlTypeClass.Map _, SqlTypeClass.Map _ -> if isTry then lenient v.Expr else exact
-            | _, SqlTypeClass.Map _, _
-            | _, _, SqlTypeClass.Map _ ->
-                fail binder span $"Cannot cast {SqlTypes.display v.Type} to {SqlTypes.display target}: a map casts only to a map" None
-            | _, SqlTypeClass.List _, _
-            | _, _, SqlTypeClass.List _ ->
-                fail binder span $"Cannot cast {SqlTypes.display v.Type} to {SqlTypes.display target}" (Some "A list written out casts to a list type, item by item: CAST([1, 2] AS BIGINT[]).")
-            // SQL rounds to the nearest integer, halves away from zero (the IR's cast truncates); beyond the type fails.
-            | _, SqlTypeClass.Floating _, SqlTypeClass.Integer _ ->
-                narrowed (ScalarExpr.Function(ScalarFunction.Round RoundMode.HalfAwayFromZero, [ v.Expr; lit (LiteralValue.Int32 0) ], v.Type))
-            | _, SqlTypeClass.Decimal(p, s), SqlTypeClass.Integer _ ->
-                // Rounded as a decimal one digit wider (the rounding may carry), then narrowed.
-                let whole = if s = 0 then v.Expr else ScalarExprOps.checkedRescale (SqlTypes.decimal (min SqlTypes.maxPrecision (p - s + 1), 0)) ScalarExprOps.unguarded v.Expr
-                narrowed whole
-            | _, SqlTypeClass.Integer(fromBits, fromSigned), SqlTypeClass.Integer(bits, signed) ->
-                if holds (bits, signed) (fromBits, fromSigned) then exact else narrowed v.Expr
-            | _, (SqlTypeClass.Integer _ | SqlTypeClass.Decimal _), SqlTypeClass.Decimal(p, s) ->
-                let p1, s1 = (SqlTypes.asDecimal v.Type).Value
-                if p1 - s1 <= p - s && s1 <= s then exact
-                elif isTry then lenient v.Expr
-                else value (ScalarExprOps.checkedRescale target ScalarExprOps.unguarded (ScalarExpr.Cast(v.Expr, SqlTypes.decimal (p1, s1), true))) target
-            | _, SqlTypeClass.String, _ -> converted (trimmed v.Expr)
-            | _, _, SqlTypeClass.String
-            | _, (SqlTypeClass.Integer _ | SqlTypeClass.Decimal _ | SqlTypeClass.Floating _ | SqlTypeClass.Boolean), SqlTypeClass.Floating _
-            | _, (SqlTypeClass.Integer _ | SqlTypeClass.Floating _), SqlTypeClass.Boolean
-            | _, SqlTypeClass.Boolean, (SqlTypeClass.Integer _ | SqlTypeClass.Decimal _)
-            | _, (SqlTypeClass.Date | SqlTypeClass.Timestamp), (SqlTypeClass.Date | SqlTypeClass.Timestamp) -> exact
-            | _ -> converted v.Expr
+                | None -> fail binder typeName.Span $"Unknown type {typeName.Name}" (Some "Types: BOOLEAN, SMALLINT, INTEGER, BIGINT, DECIMAL(p, s), REAL, DOUBLE, VARCHAR, DATE, TIMESTAMP, MAP(key, value), and lists of them (INTEGER[], of 3 items each INTEGER[3]).")
+            castTo binder span operand.Span (bind binder operand) target isTry
 
         | SqlExprKind.Extract(field, operand) ->
             let v = bind binder operand
@@ -755,7 +750,7 @@ module internal SqlExpressions =
             slice binder span (bind binder target) (bound low) (bound high)
         | SqlExprKind.ArrayLiteral [] -> fail binder span "An empty list has no item type" (Some "Give it one: CAST([] AS INTEGER[]).")
         | SqlExprKind.ArrayLiteral items ->
-            let values, itemType = unifyAll binder (items |> List.map (fun i -> i.Span)) "combine list items of" (items |> List.map (bind binder))
+            let values, itemType = unifyAll binder (items |> List.map (fun i -> i.Span)) "combine list items of" (bindTogether binder "combine list items of" items)
             if SqlTypes.isNull itemType then fail binder span "A list of NULLs has no item type" (Some "Give it one: CAST([NULL] AS INTEGER[]).")
             listValue (values |> List.map (fun v -> v.Expr)) itemType
         | SqlExprKind.Lambda _ ->
@@ -904,7 +899,7 @@ module internal SqlExpressions =
         let x = (convert binder operand.Span x common).Expr
         let rows =
             if t.Display = common.Display then sub.Plan
-            else LogicalPlan.Project(sub.Plan, [ column, ScalarExpr.Cast(ScalarExpr.Column column, common, false) ])
+            else LogicalPlan.Project(sub.Plan, [ column, widen t common (ScalarExpr.Column column) ])
         let over (aggregate: ScalarExpr) =
             let scope = binder.NextScope()
             let plan = LogicalPlanOps.mapOuterColumns sub.Scope (fun name ty -> ScalarExpr.OuterColumn(scope, name, ty)) rows
@@ -1498,9 +1493,89 @@ module internal SqlExpressions =
         | SqlTypeClass.Null -> nullOf LogicalTypes.Null
         | _ -> fail binder span $"A subscript or element_at() reads a map's value or a list's item; {SqlTypes.display m.Type} is neither" None
 
+    /// `CAST(v AS target)`, `TRY_CAST(v AS target)`.
+    and private castTo (binder: SqlBinder) (span: SqlSpan) (operandSpan: SqlSpan) (v: SqlValue) (target: LogicalType) (isTry: bool) : SqlValue =
+        // A conversion that cannot fail is a strict Cast; one that may is checked (CheckedNarrow, CheckedRescale,
+        // CheckedCast: it fails only on rows the expression reaches), or null where TRY_CAST does not convert.
+        let exact = value (ScalarExpr.Cast(v.Expr, target, true)) target
+        let lenient (e: ScalarExpr) = value (ScalarExpr.Cast(e, target, false)) target
+        let narrowed (whole: ScalarExpr) =
+            if isTry then value (ScalarExpr.Function(ScalarFunction.NarrowOrNull, [ whole ], target)) target
+            else value (ScalarExprOps.checkedNarrow target ScalarExprOps.unguarded whole) target
+        let converted (e: ScalarExpr) = if isTry then lenient e else value (ScalarExprOps.checkedCast target ScalarExprOps.unguarded e) target
+        match v.Expr, SqlTypes.classify v.Type, SqlTypes.classify target with
+        | ScalarExpr.Literal(LiteralValue.String text), _, (SqlTypeClass.Date | SqlTypeClass.Timestamp) when isTry ->
+            value (lit (tryParseTemporal text target |> Option.defaultValue (LiteralValue.Null target))) target
+        | ScalarExpr.Literal(LiteralValue.String text), _, (SqlTypeClass.Date | SqlTypeClass.Timestamp) ->
+            value (lit (parseTemporal binder operandSpan text target)) target
+        | _ when v.Type.Display = target.Display || SqlTypes.sameList v.Type target -> v
+        | _, SqlTypeClass.Null, _ -> exact
+        // A map casts to a map (keys and values converted; TRY_CAST: null where a value does not convert).
+        | _, SqlTypeClass.Map _, SqlTypeClass.Map _ -> if isTry then lenient v.Expr else exact
+        | _, SqlTypeClass.Map _, _
+        | _, _, SqlTypeClass.Map _ ->
+            fail binder span $"Cannot cast {SqlTypes.display v.Type} to {SqlTypes.display target}: a map casts only to a map" None
+        // A list casts to a list, item by item; to one of a fixed size it fails where it has another number of items (TRY_CAST: NULL).
+        | _, SqlTypeClass.List x, SqlTypeClass.List y ->
+            let sized (lists: ScalarExpr) = if isTry then ScalarExpr.Cast(lists, target, false) else ScalarExprOps.checkedCast target ScalarExprOps.unguarded lists
+            value (listsAs (fun item -> (castTo binder span operandSpan (value item x) y isTry).Expr) sized (v.Type, x) (target, y) v.Expr) target
+        | _, SqlTypeClass.List _, _
+        | _, _, SqlTypeClass.List _ ->
+            fail binder span $"Cannot cast {SqlTypes.display v.Type} to {SqlTypes.display target}: a list casts only to a list" None
+        // SQL rounds to the nearest integer, halves away from zero (the IR's cast truncates); beyond the type fails.
+        | _, SqlTypeClass.Floating _, SqlTypeClass.Integer _ ->
+            narrowed (ScalarExpr.Function(ScalarFunction.Round RoundMode.HalfAwayFromZero, [ v.Expr; lit (LiteralValue.Int32 0) ], v.Type))
+        | _, SqlTypeClass.Decimal(p, s), SqlTypeClass.Integer _ ->
+            // Rounded as a decimal one digit wider (the rounding may carry), then narrowed.
+            let whole = if s = 0 then v.Expr else ScalarExprOps.checkedRescale (SqlTypes.decimal (min SqlTypes.maxPrecision (p - s + 1), 0)) ScalarExprOps.unguarded v.Expr
+            narrowed whole
+        | _, SqlTypeClass.Integer(fromBits, fromSigned), SqlTypeClass.Integer(bits, signed) ->
+            if holds (bits, signed) (fromBits, fromSigned) then exact else narrowed v.Expr
+        | _, (SqlTypeClass.Integer _ | SqlTypeClass.Decimal _), SqlTypeClass.Decimal(p, s) ->
+            let p1, s1 = (SqlTypes.asDecimal v.Type).Value
+            if p1 - s1 <= p - s && s1 <= s then exact
+            elif isTry then lenient v.Expr
+            else value (ScalarExprOps.checkedRescale target ScalarExprOps.unguarded (ScalarExpr.Cast(v.Expr, SqlTypes.decimal (p1, s1), true))) target
+        | _, SqlTypeClass.String, _ -> converted (trimmed v.Expr)
+        | _, _, SqlTypeClass.String
+        | _, (SqlTypeClass.Integer _ | SqlTypeClass.Decimal _ | SqlTypeClass.Floating _ | SqlTypeClass.Boolean), SqlTypeClass.Floating _
+        | _, (SqlTypeClass.Integer _ | SqlTypeClass.Floating _), SqlTypeClass.Boolean
+        | _, SqlTypeClass.Boolean, (SqlTypeClass.Integer _ | SqlTypeClass.Decimal _)
+        | _, (SqlTypeClass.Date | SqlTypeClass.Timestamp), (SqlTypeClass.Date | SqlTypeClass.Timestamp) -> exact
+        | _ -> converted v.Expr
+
+    /// Values that meet in one type: a list written without a value of a type (`[]`, `[NULL]`) is of the type the others say.
+    and private bindTogether (binder: SqlBinder) (what: string) (values: SqlExpr list) : SqlValue list =
+        let rec isUntyped (e: SqlExpr) =
+            match e.Kind with
+            | SqlExprKind.ArrayLiteral items -> items |> List.forall (fun i -> (match i.Kind with SqlExprKind.Literal SqlLiteral.Null -> true | _ -> isUntyped i))
+            | _ -> false
+        let rec typedAs (t: LogicalType) (e: SqlExpr) : SqlValue =
+            match e.Kind, SqlTypes.classify t with
+            | SqlExprKind.ArrayLiteral items, SqlTypeClass.List item -> listValue (items |> List.map (fun i -> (typedAs item i).Expr)) item
+            | SqlExprKind.ArrayLiteral _, _ -> fail binder e.Span $"Cannot {what} a list and {SqlTypes.display t}" None
+            | _ -> nullOf t
+        // (Of no size: one without items is none of a fixed size.)
+        let rec ofNoSize (t: LogicalType) =
+            match SqlTypes.classify t with
+            | SqlTypeClass.List item -> LogicalType.ListOf(ofNoSize item)
+            | _ -> t
+        let bound = values |> List.map (fun e -> if isUntyped e then None else Some(bind binder e))
+        let said =
+            bound
+            |> List.choose id
+            |> List.map (fun v -> v.Type)
+            |> List.filter (SqlTypes.isNull >> not)
+            |> function [] -> None | types -> types |> List.reduce (fun a b -> SqlTypes.common a b |> Option.defaultValue a) |> Some
+        List.map2 (fun e v ->
+            match v, said with
+            | Some v, _ -> v
+            | None, Some t -> typedAs (ofNoSize t) e
+            | None, None -> bind binder e) values bound
+
     /// Lists of one type one behind another (`a || b`, list_concat): NULL when one of them is.
     and private listsConcatenated (binder: SqlBinder) (span: SqlSpan) (lists: (SqlSpan * SqlValue) list) : SqlValue =
-        let values, t = unifyAll binder (lists |> List.map fst) "concatenate" (lists |> List.map snd)
+        let values, t = unifyAll binder (lists |> List.map fst) "concatenate" (lists |> List.map (snd >> ofAnySize))
         match SqlTypes.classify t with
         | SqlTypeClass.List _ -> value (values |> List.map (fun v -> v.Expr) |> List.reduce (fun a b -> ScalarExpr.Function(ScalarFunction.ListConcat, [ a; b ], t))) t
         | SqlTypeClass.Null -> nullOf LogicalTypes.Null
@@ -1588,7 +1663,7 @@ module internal SqlExpressions =
             | [ _; other ] -> fail binder other.Span $"{name}() takes a list and what is worked out for each item of it" (Some $"Write {name}(list, x -> ...).")
             | arguments -> fail binder span $"{name}() takes 2 argument(s), not {arguments.Length}" (Some $"Write {name}(list, x -> ...).")
         let filters = name.EndsWith "filter"
-        let l = bind binder list
+        let l = ofAnySize (bind binder list)
         match SqlTypes.classify l.Type with
         | SqlTypeClass.Null -> nullOf LogicalTypes.Null
         | SqlTypeClass.List itemType ->
@@ -1625,7 +1700,13 @@ module internal SqlExpressions =
         if call.Distinct then fail binder span $"DISTINCT is for aggregates, not {name}()" None
         if call.Star then fail binder span $"{name}(*) is not a function call; only count(*) is" None
         if itemNames.Contains name then ofItems binder span name call else
-        let args = call.Arguments |> List.map (bind binder)
+        // (Values that only meet, or are asked for by a key or a number, keep their type; one without items takes the others'.)
+        let args =
+            match name with
+            | "coalesce" | "ifnull" -> bindTogether binder $"combine {name}() arguments of" call.Arguments
+            | "list_concat" | "array_concat" | "list_cat" | "array_cat" -> bindTogether binder "concatenate" call.Arguments
+            | "nullif" | "map" -> call.Arguments |> List.map (bind binder)
+            | _ -> call.Arguments |> List.map (bind binder >> ofAnySize)
         let arity (counts: int list) =
             if not (counts |> List.contains args.Length) then
                 let expected = String.Join(" or ", counts)

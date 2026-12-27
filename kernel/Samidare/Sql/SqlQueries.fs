@@ -504,7 +504,7 @@ module internal SqlQueries =
                     b.Plan,
                     List.map2
                         (fun (o: SqlOutput) (c: SqlOutput) ->
-                            o.Internal, (if o.Type.Display = c.Type.Display then col c.Internal else ScalarExpr.Cast(col c.Internal, o.Type, false)))
+                            o.Internal, (if o.Type.Display = c.Type.Display then col c.Internal else SqlExpressions.widen c.Type o.Type (col c.Internal)))
                         outputs
                         b.Columns)
             let lp, rp = side l, side r
@@ -556,7 +556,7 @@ module internal SqlQueries =
         let rowPlan (row: SqlValue list) =
             LogicalPlan.Project(
                 oneRow,
-                List.map2 (fun (c: SqlOutput) (v: SqlValue) -> c.Internal, (if v.Type.Display = c.Type.Display then v.Expr else ScalarExpr.Cast(v.Expr, c.Type, false))) columns row)
+                List.map2 (fun (c: SqlOutput) (v: SqlValue) -> c.Internal, (if v.Type.Display = c.Type.Display then v.Expr else SqlExpressions.widen v.Type c.Type v.Expr)) columns row)
         let plan = bound |> List.map rowPlan |> List.reduce (fun acc row -> LogicalPlan.Union(acc, row, true))
         { Plan = plan; Columns = columns }
 
@@ -722,7 +722,7 @@ module internal SqlQueries =
                     |> List.map (fun (a, b) ->
                         match SqlTypes.common a.Type b.Type with
                         | Some c ->
-                            let cast (x: SqlColumn) = if x.Type.Display = c.Display then col x.Internal else ScalarExpr.Cast(col x.Internal, c, false)
+                            let cast (x: SqlColumn) = if x.Type.Display = c.Display then col x.Internal else SqlExpressions.widen x.Type c (col x.Internal)
                             (cast a, cast b), c
                         | None -> fail t span $"USING compares {a.Name} of types {SqlTypes.display a.Type} and {SqlTypes.display b.Type}" None)
                 let keys = typed |> List.map fst

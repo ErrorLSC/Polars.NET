@@ -297,13 +297,15 @@ internal static class StorageTypes
     /// How blocks hold the values of <paramref name="type"/>, those that are only carried too: what <see cref="TryOf"/>
     /// says, a <see cref="StorageType.List"/> for lists and maps and a <see cref="StorageType.Struct"/> for structs whose
     /// items and fields blocks hold in turn (no dictionary inside them, no struct without fields); null for the rest
-    /// (fixed-size lists, unions). A large list's offsets are read as 32-bit ones: a batch of them holds no more items.
+    /// (unions). A large list's offsets are read as 32-bit ones: a batch of them holds no more items. How many items the
+    /// lists of a fixed size have is said by the type alone: in blocks they are lists as others.
     /// </summary>
     public static StorageType? Carried(IArrowType type) => type is DictionaryType ? TryOf(type) : type switch
     {
         MapType map => Inside(map.KeyValueType) ? StorageType.List : null,
         ListType list => Inside(list.ValueDataType) ? StorageType.List : null,
         LargeListType list => Inside(list.ValueDataType) ? StorageType.List : null,
+        FixedSizeListType list => Inside(list.ValueDataType) ? StorageType.List : null,
         StructType fields => fields.Fields.Count > 0 && fields.Fields.All(static f => Inside(f.DataType)) ? StorageType.Struct : null,
         var other => TryOf(other),
     };

@@ -163,6 +163,7 @@ internal static class Tables
         StringArray a => a.GetString(i),
         // A list: its items; a map: its entries, each a pair.
         ListArray a => (object?[])[.. Enumerable.Range(a.ValueOffsets[i], a.GetValueLength(i)).Select(j => Value(a.Values, j))],
+        FixedSizeListArray { Data.DataType: Apache.Arrow.Types.FixedSizeListType { ListSize: var size } } a => (object?[])[.. Enumerable.Range((a.Offset + i) * size, size).Select(j => Value(a.Values, j))],
         StructArray a => (object?[])[.. a.Fields.Select(f => Value(f, i))],
         _ => throw new NotSupportedException(array.Data.DataType.Name),
     };

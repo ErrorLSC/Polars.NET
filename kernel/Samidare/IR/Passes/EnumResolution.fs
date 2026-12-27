@@ -334,6 +334,22 @@ module internal EnumResolution =
         if integerDigits false typeOf 8 value + scale <= 38 then ScalarExpr.Cast(value, target, true)
         else ScalarExprOps.checkedRescale target ScalarExprOps.unguarded value
 
+    /// How many of the arguments of a function, from the first, are lists whose items it reads.
+    let private listsTakenBy (fn: ScalarFunction) : int =
+        match fn with
+        | ScalarFunction.ListConcat | ScalarFunction.ListIntersection | ScalarFunction.ListUnion | ScalarFunction.ListDifference -> 2
+        | ScalarFunction.ListLen | ScalarFunction.ListSum | ScalarFunction.ListMean | ScalarFunction.ListMin | ScalarFunction.ListMax
+        | ScalarFunction.ListContains _ | ScalarFunction.ListJoin _ | ScalarFunction.ListGet | ScalarFunction.ListHead | ScalarFunction.ListTail
+        | ScalarFunction.ListSlice | ScalarFunction.ListReverse | ScalarFunction.ListSort | ScalarFunction.ListUnique | ScalarFunction.ListElements
+        | ScalarFunction.ListEval | ScalarFunction.ListFilter | ScalarFunction.ListAny | ScalarFunction.ListAll -> 1
+        | _ -> 0
+
+    /// Lists of a fixed size as lists of any number of items; another value as it is.
+    let private listOfAnySize (typeOf: ScalarExpr -> LogicalType) (list: ScalarExpr) : ScalarExpr =
+        match typeOf list with
+        | LogicalType.Arrow(:? Apache.Arrow.Types.FixedSizeListType as even) -> ScalarExpr.Cast(list, LogicalType.ListOf(LogicalType.Arrow even.ValueDataType), true)
+        | _ -> list
+
     /// The scale of the decimals of a type: its own, or those of the lists it is of, at whatever depth.
     let rec private scaleWithin (t: LogicalType) : int option =
         match LogicalTypes.tryItem t with
@@ -675,7 +691,21 @@ module internal EnumResolution =
             ScalarExpr.Binary(BinaryOp.Divide, widened digitsOf (quotientScale digitsOf dividend') dividend', divisor')
         // A checked sum resolved before (a plan resolved again under a scalar terminal).
         | ScalarExpr.Function(ScalarFunction.AssertCount check, _, _) when check.TooMany = overflow -> expr
-        | ScalarExpr.Function(fn, args, t) -> ScalarExpr.Function(fn, args |> List.map resolve, t)
+        // What is worked out for each item of a list reads it by a type of its own.
+        | ScalarExpr.Function(fn, list :: bodies, t) when ScalarExprOps.hasElementLambda fn && (LogicalTypes.tryItem (typeWithin typeOf list) |> Option.exists ((<>) LogicalType.Unknown)) ->
+            let item = (LogicalTypes.tryItem (typeWithin typeOf list)).Value
+            let around = schema.Fields |> List.map (fun f -> match f.Name with ScalarExprOps.Element out -> { f with Name = ScalarExprOps.elementName (out + 1) } | _ -> f)
+            let within = { schema with Fields = { Name = ScalarExprOps.elementName 0; DataType = item; Nullable = true } :: around }
+            let typeOf' = SchemaInference.inferScalarTypeKnown (ref null) within
+            let digitsOf' (e: ScalarExpr) = if ScalarExprOps.readsElement e then typeOf' e else digitsOf e
+            let resolveBody = resolveShared (System.Collections.Generic.Dictionary<ScalarExpr, ScalarExpr>(HashIdentity.Reference)) typeOf' digitsOf' within
+            ScalarExpr.Function(fn, listOfAnySize typeOf (resolve list) :: List.map resolveBody bodies, t)
+        // The functions of lists take lists of any number of items: those of a fixed size are cast to them (a cast that
+        // moves nothing), and what is made of them is of any size too.
+        | ScalarExpr.Function(fn, args, t) ->
+            let lists = listsTakenBy fn
+            let args' = args |> List.map resolve
+            ScalarExpr.Function(fn, (if lists = 0 then args' else args' |> List.mapi (fun i arg -> if i < lists then listOfAnySize typeOf arg else arg)), t)
         // .NET sums and averages floats in a double, made a float at the end; the engine adds them as floats.
         | ScalarExpr.Aggregation((AggKind.Sum | AggKind.SumOrNull | AggKind.Mean) as kind, Some inner, distinct) when
             (match typeOf inner with

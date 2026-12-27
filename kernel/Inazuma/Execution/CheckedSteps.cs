@@ -244,6 +244,25 @@ internal sealed unsafe class MidnightStep(int target, int dates, TimeUnit unit, 
     protected override string Failure(Worker worker, int row) => $"The date {Text(worker, dates, 0, row)} days from 1970-01-01 has no time in {unit}s that 64 bits hold";
 }
 
+/// <summary>Lists as ones of <paramref name="size"/> items each, which they lie as already: only how many each has is looked at.</summary>
+internal sealed unsafe class ListOfSizeStep(int target, int lists, int size, ActiveRows? active, ScalarExpr shown) : CheckedStep(target, active, shown)
+{
+    protected override int[] Inputs => [lists];
+
+    protected override ColumnBlock Compute(Worker worker, out ulong* failed)
+    {
+        ColumnBlock block = worker.Registers[lists];
+        failed = ListBlocks.OfOtherSize(block, size, worker.Scratch);
+        return block;
+    }
+
+    protected override string Failure(Worker worker, int row)
+    {
+        int* offsets = (int*)worker.Registers[lists].Values;
+        return $"A list of {offsets[row + 1] - offsets[row]} items is none of the {size} a list of the type has";
+    }
+}
+
 /// <summary>The dates of times of <paramref name="type"/>.</summary>
 internal sealed unsafe class DateStep(int target, int times, TimestampType type, ActiveRows? active, ScalarExpr shown) : CheckedStep(target, active, shown)
 {

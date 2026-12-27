@@ -281,8 +281,10 @@ module SqlParserTests =
         Assert.Equal(expr "CAST(a AS INTEGER[])", expr "a::integer[]")
         Assert.Equal(expr "CAST(a AS INTEGER[])", expr "CAST(a AS ARRAY<INTEGER>)")
         Assert.Equal(expr "CAST(a AS DECIMAL(7, 2)[][])", expr "CAST(a AS ARRAY(ARRAY(DECIMAL(7, 2))))")
-        // A subscript after a cast reads the cast's value; brackets with nothing between them make the type a list's.
-        Assert.Equal(expr "(CAST(a AS INTEGER[]))[1]", expr "a::integer[][1]")
+        // Brackets after a type are the type's, with a number between them too (lists of a fixed size), as DuckDB reads them: a subscript of the cast's value stands behind parentheses.
+        Assert.Equal(expr "CAST(a AS INTEGER[][1])", expr "a::integer[][1]")
+        Assert.Equal("(CAST(a AS INTEGER[])[1])", expr "(a::integer[])[1]")
+        Assert.Equal("CAST(a AS DOUBLE[2][3])", expr "a::double[2][3]")
         Assert.Equal(expr "CAST(m['k'] AS BIGINT)", expr "m['k']::bigint")
         Assert.Equal(expr "(a[1:2])[1]", expr "a[1:2][1]")
         // Printed as they are read: a slice with both bounds, one, none; an empty list.

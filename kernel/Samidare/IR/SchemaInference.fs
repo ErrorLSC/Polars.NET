@@ -92,6 +92,8 @@ module internal SchemaInference =
         | LogicalType.Arrow x, LogicalType.Arrow y -> LogicalType.Arrow(widerArrow x y)
         | LogicalType.ListOf x, LogicalType.ListOf y -> LogicalType.ListOf(wider x y)
         | LogicalType.ListOf x, LogicalType.Arrow(:? Apache.Arrow.Types.ListType as y) -> LogicalType.ListOf(wider x (LogicalType.Arrow y.ValueDataType))
+        | LogicalType.ListOf x, LogicalType.Arrow(:? Apache.Arrow.Types.FixedSizeListType as y) -> LogicalType.ListOf(wider x (LogicalType.Arrow y.ValueDataType))
+        | LogicalType.Arrow(:? Apache.Arrow.Types.FixedSizeListType as x), LogicalType.ListOf y -> LogicalType.ListOf(wider (LogicalType.Arrow x.ValueDataType) y)
         | LogicalType.StructOf xs, LogicalType.StructOf ys when List.map fst xs = List.map fst ys ->
             LogicalType.StructOf(List.map2 (fun (name, x) (_, y) -> name, wider x y) xs ys)
         | LogicalType.StructOf xs, LogicalType.Arrow(:? Apache.Arrow.Types.StructType as y) when
@@ -127,6 +129,18 @@ module internal SchemaInference =
             let element = widerArrow x.ValueDataType y.ValueDataType
             if obj.ReferenceEquals(element, x.ValueDataType) then a
             else Apache.Arrow.Types.LargeListType(Apache.Arrow.Field(x.ValueField.Name, element, x.ValueField.IsNullable))
+        // Lists of one fixed size keep it; of two sizes, or beside lists of any, they are lists of any.
+        | (:? Apache.Arrow.Types.FixedSizeListType as x), (:? Apache.Arrow.Types.FixedSizeListType as y) when x.ListSize = y.ListSize ->
+            let element = widerArrow x.ValueDataType y.ValueDataType
+            if obj.ReferenceEquals(element, x.ValueDataType) then a
+            else Apache.Arrow.Types.FixedSizeListType(Apache.Arrow.Field(x.ValueField.Name, element, x.ValueField.IsNullable), x.ListSize)
+        | (:? Apache.Arrow.Types.FixedSizeListType | :? Apache.Arrow.Types.ListType | :? Apache.Arrow.Types.LargeListType),
+          (:? Apache.Arrow.Types.FixedSizeListType | :? Apache.Arrow.Types.ListType | :? Apache.Arrow.Types.LargeListType) when
+            (a :? Apache.Arrow.Types.FixedSizeListType || b :? Apache.Arrow.Types.FixedSizeListType)
+            ->
+            let itemOf (t: Apache.Arrow.Types.IArrowType) = (t :?> Apache.Arrow.Types.NestedType).Fields.[0]
+            let element = Apache.Arrow.Field((itemOf a).Name, widerArrow (itemOf a).DataType (itemOf b).DataType, true)
+            if a :? Apache.Arrow.Types.LargeListType then Apache.Arrow.Types.LargeListType element else Apache.Arrow.Types.ListType element
         | (:? Apache.Arrow.Types.StructType as x), (:? Apache.Arrow.Types.StructType as y) when
             x.Fields.Count = y.Fields.Count && Seq.forall2 (fun (f: Apache.Arrow.Field) (g: Apache.Arrow.Field) -> f.Name = g.Name) x.Fields y.Fields
             ->

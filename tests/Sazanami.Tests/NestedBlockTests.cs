@@ -318,10 +318,31 @@ public unsafe class NestedBlockTests
     [Fact]
     public void TypesNoBlockHolds_AreNamed()
     {
-        Assert.Null(StorageTypes.Carried(new FixedSizeListType(Int32Type.Default, 2)));
+        Assert.Null(StorageTypes.Carried(new FixedSizeListType(LargeStringType.Default, 2)));
         Assert.Null(StorageTypes.Carried(new ListType(new DictionaryType(Int32Type.Default, StringType.Default, false))));
         Assert.Null(StorageTypes.Carried(new ListType(LargeStringType.Default)));
         Assert.Equal(StorageType.Views, StorageTypes.Carried(new DictionaryType(Int32Type.Default, StringViewType.Default, false)));
-        Assert.Throws<ArgumentException>(() => new BlockAppender(new Schema([new Field("v", new FixedSizeListType(Int32Type.Default, 2), true)], null)));
+        Assert.Throws<ArgumentException>(() => new BlockAppender(new Schema([new Field("v", new FixedSizeListType(LargeStringType.Default, 2), true)], null)));
+    }
+
+    /// <summary>Lists of any number of items go into a column of lists of a fixed size where each has that many, whatever lies under the null ones; else the append fails.</summary>
+    [Fact]
+    public void ListsOfAnotherSize_DoNotGoIntoAColumnOfAFixedOne()
+    {
+        Int32Array items = new Int32Array.Builder().AppendRange([1, 2, 3, 4, 5]).Build();
+        ListArray Lists(params int[] offsets) => new(new ListType(Int32Type.Default), 3, new ArrowBuffer.Builder<int>().AppendRange(offsets).Build(), items, new ArrowBuffer(new byte[] { 0b101 }), 1);
+        using var scratch = new BlockScratch();
+        using var blocks = new ArrowBlocks();
+        using var appender = new BlockAppender(new Schema([new Field("v", new FixedSizeListType(Int32Type.Default, 2), true)], null));
+        // The null list in the middle has one item, or none.
+        foreach (ListArray lists in (ListArray[])[Lists(0, 2, 3, 5), Lists(1, 3, 3, 5)])
+        {
+            blocks.Open([lists], views: true);
+            appender.Append([blocks.Block(0, 0, 3, scratch)], 3, scratch);
+        }
+        using (RecordBatch batch = appender.Take()) Assert.Equal(["[1,2]", "null", "[4,5]", "[2,3]", "null", "[4,5]"], Rows(batch.Column(0)));
+        blocks.Open([Lists(0, 2, 2, 5)], views: true);
+        Assert.Contains("A list of 3 items in a column of lists of 2", Assert.Throws<InvalidOperationException>(() => appender.Append([blocks.Block(0, 0, 3, scratch)], 3, scratch)).Message);
+        blocks.Close();
     }
 }

@@ -167,6 +167,20 @@ public static class SqlCases
         // Lists whose items are lists: written out (a NULL and an empty one among them), of a column's, one behind another, made of a group's.
         "SELECT id, [a, [id], NULL] AS a, [s, ['z']] AS b, [[a], [[7], a]] AS c, [d, d[1:1]][2] AS e, [a, [i]][1] AS f, len([a, a, a]) AS h FROM arrays ORDER BY id",
         "SELECT id, [a] || [[id], NULL] AS a, list_concat([s], [['z'], s]) AS b, [a] || CAST([] AS INTEGER[][]) AS c, CAST([[1, 2], [], NULL] AS BIGINT[][]) AS e, CAST([[1.5], [2.5]] AS DECIMAL(7, 2)[][]) || [d] AS f FROM arrays WHERE id <> 3 ORDER BY id",
+        // Lists of items of two types meet where their items do; one written without a value is of the type beside it.
+        "SELECT id, [d, [1.23456], NULL] AS a, [[[id * 0.5]], [[0.125]]] AS b, [d] || [[0.0625]] AS c, [a, d] AS e, a || [2.5] AS f, coalesce(a, [0.5]) AS h, CASE WHEN id > 2 THEN d ELSE a END AS j FROM arrays ORDER BY id",
+        "SELECT id, [[1], []] AS a, [[], [id], [NULL]] AS b, [a, []] AS c, a || [] AS e, [] || s AS f, list_concat(coalesce(d, []), [], [1]) AS h, coalesce(a, []) AS j, CASE WHEN id > 2 THEN a ELSE [] END AS k FROM arrays ORDER BY id",
+        "SELECT id, len([[[1], []], [[]], []]) AS a, [[[1], []], [[]], []][2] AS b, CASE WHEN id = 1 THEN [] WHEN id = 2 THEN [NULL] WHEN id = 3 THEN [0.5] ELSE a END AS c FROM arrays ORDER BY id",
+        "SELECT id, a = [1, 2] AS a, a <> [1.0, 2.0] AS b, [a, [1]] = [[1], [1]] AS c, s = ['x', 'y'] AS e FROM arrays ORDER BY id",
+        "SELECT id, a FROM (SELECT id, a FROM arrays UNION ALL SELECT id, d FROM arrays UNION ALL SELECT 9, [0.5]) x ORDER BY id, len(a), a[1]",
+        // Lists cast, item by item.
+        "SELECT id, CAST(a AS BIGINT[]) AS a, CAST(d AS DOUBLE[]) AS b, CAST(a AS VARCHAR[]) AS c, CAST(d AS INTEGER[]) AS e, TRY_CAST(s AS INTEGER[]) AS f, CAST([a, [i]] AS DECIMAL(9, 1)[][]) AS h FROM arrays ORDER BY id",
+        // Lists of a fixed size: written out, from lists that have it, read as lists.
+        "SELECT id, CAST([id, i] AS INTEGER[2]) AS a, CAST([1.5, 0.25, 2] AS DOUBLE[3]) AS b, TRY_CAST(a AS INTEGER[2]) AS c, TRY_CAST(a AS BIGINT[3]) AS e, CAST(CAST([id, 1] AS INTEGER[2]) AS INTEGER[]) AS h FROM arrays ORDER BY id",
+        "SELECT id, len(v) AS a, v[2] AS b, list_transform(v, x -> x + 1) AS c, list_filter(v, x -> x > 2) AS e, list_reverse(v) AS f, list_sum(v) AS h, list_contains(v, 3) AS j, v || [7] AS k, v[1:1] AS l, list_max(v) AS m FROM (SELECT id, CAST([id, i] AS INTEGER[2]) AS v FROM arrays) x ORDER BY id",
+        "SELECT id, CAST([[id, 1], [i, 2], NULL] AS INTEGER[2][3]) AS a, CAST([[id, 1], [i, 2], NULL] AS INTEGER[2][3])[2] AS b, [CAST([id] AS INTEGER[1]), CAST([i] AS INTEGER[1])] AS c FROM arrays ORDER BY id",
+        "SELECT v[1] AS a, count(*) AS n FROM (SELECT CAST([o, 1] AS INTEGER[2]) AS v FROM t) x GROUP BY v ORDER BY a",
+        "SELECT x.v AS a, y.id AS b FROM (SELECT CAST([id, 1] AS INTEGER[2]) AS v FROM arrays) x JOIN (SELECT id, CAST([id, 1] AS INTEGER[2]) AS v FROM arrays) y ON x.v = y.v ORDER BY b",
         "SELECT id, list_transform([a, [i]], x -> len(x)) AS a, list_filter([a, [i], [id]], x -> x[1] > 1) AS b, list_transform(a, x -> [x, id]) AS c FROM arrays ORDER BY id",
         "SELECT g, [array_agg(o ORDER BY o), [g]] AS a, len(array_agg([o, k])) AS b FROM t GROUP BY g ORDER BY g",
         // Texts joined: a list's (NULL items left out, with their separators), a group's (no text that is not NULL: NULL).

@@ -180,6 +180,9 @@ internal sealed unsafe class NativeFixedSizeListBuilder(FixedSizeListType type, 
         else MarkMask(mask[..count]);
     }
 
+    /// <summary>Marks one slot per slot of <paramref name="valid"/>, the items appended by the caller.</summary>
+    public void AppendSlots(Kernels.SlotMask valid) => MarkMask(valid);
+
     public override void AppendNull()
     {
         for (int i = 0; i < ListSize; i++) Values.AppendNull();

@@ -17,7 +17,7 @@ type internal SqlTypeClass =
     | Timestamp
     /// A map of these key and value types.
     | Map of key: LogicalType * value: LogicalType
-    /// A list of items of this type.
+    /// A list of items of this type, of any number of them or of a fixed one (SqlTypes.fixedSize).
     | List of item: LogicalType
     | Other
 
@@ -56,6 +56,7 @@ module internal SqlTypes =
             | :? MapType as m -> SqlTypeClass.Map(LogicalType.Arrow m.KeyField.DataType, LogicalType.Arrow m.ValueField.DataType)
             | :? ListType as l -> SqlTypeClass.List(LogicalType.Arrow l.ValueDataType)
             | :? LargeListType as l -> SqlTypeClass.List(LogicalType.Arrow l.ValueDataType)
+            | :? FixedSizeListType as l -> SqlTypeClass.List(LogicalType.Arrow l.ValueDataType)
             | _ -> SqlTypeClass.Other
         | LogicalType.ListOf item -> SqlTypeClass.List item
         | _ -> SqlTypeClass.Other
@@ -73,6 +74,18 @@ module internal SqlTypes =
         | _ -> false
 
     let isNull (t: LogicalType) = classify t = SqlTypeClass.Null
+
+    /// How many items each list of a type has, where the type says so (`FLOAT[3]`).
+    let fixedSize (t: LogicalType) : int option =
+        match t with
+        | LogicalType.Arrow(:? FixedSizeListType as l) -> Some l.ListSize
+        | _ -> None
+
+    /// The type of lists of so many items each; of any number where the items have no Arrow type (an Enum).
+    let listOfSize (item: LogicalType) (size: int) : LogicalType =
+        match LogicalTypes.tryArrow item with
+        | Some t -> LogicalType.Arrow(FixedSizeListType(Apache.Arrow.Field("item", t, true), size))
+        | None -> LogicalType.ListOf item
 
     /// The SQL name of a type, for messages.
     let rec display (t: LogicalType) =
@@ -92,7 +105,10 @@ module internal SqlTypes =
         | SqlTypeClass.Date -> "DATE"
         | SqlTypeClass.Timestamp -> "TIMESTAMP"
         | SqlTypeClass.Map(key, value) -> $"MAP({display key}, {display value})"
-        | SqlTypeClass.List item -> $"{display item}[]"
+        | SqlTypeClass.List item ->
+            match fixedSize t with
+            | Some size -> $"{display item}[{size}]"
+            | None -> $"{display item}[]"
         | SqlTypeClass.Other -> t.Display
 
     /// The map type of these key and value types (keys never null).
@@ -158,13 +174,13 @@ module internal SqlTypes =
         | LogicalType.Arrow(:? ListType | :? LargeListType | :? StructType) -> true
         | _ -> false
 
-    /// Whether two types are lists of the same items, however an engine lays a list out (offsets of 32 or 64 bits).
+    /// Whether two types are lists of the same items, of any number or of the same fixed one, however an engine lays a list out (offsets of 32 or 64 bits).
     let rec sameList (a: LogicalType) (b: LogicalType) : bool =
         match classify a, classify b with
-        | SqlTypeClass.List x, SqlTypeClass.List y -> x = y || sameList x y
+        | SqlTypeClass.List x, SqlTypeClass.List y -> fixedSize a = fixedSize b && (x = y || sameList x y)
         | _ -> false
 
-    /// What to do about two types that do not meet, where both are lists or both are structs; None for other types.
+    /// What to do about two types that do not meet, where both are structs; None for other types.
     let nestedAdvice (a: LogicalType) (b: LogicalType) : string option =
         match a, b with
         | LogicalType.Arrow(:? StructType as x), LogicalType.Arrow(:? StructType as y) ->
@@ -173,13 +189,11 @@ module internal SqlTypes =
                 Some "Two structs are compared field by field in the order of their fields, and these have them in another order: compare the fields one by one (a.x = b.x AND a.y = b.y)."
             else
                 Some "Two structs are compared only where they have the same fields, of the same types, in the same order: compare the fields one by one."
-        | LogicalType.Arrow(:? ListType | :? LargeListType), LogicalType.Arrow(:? ListType | :? LargeListType) ->
-            Some "Two lists are compared only where their items are of one type."
         | _ -> None
 
     /// The type two values compare, combine (CASE, COALESCE, UNION) or are tested for equality in: equal families,
     /// numeric promotion, a string meeting a date or timestamp as that (its text read as one), NULL meeting anything.
-    let common (a: LogicalType) (b: LogicalType) : LogicalType option =
+    let rec common (a: LogicalType) (b: LogicalType) : LogicalType option =
         match classify a, classify b with
         | SqlTypeClass.Null, _ -> Some b
         | _, SqlTypeClass.Null -> Some a
@@ -193,8 +207,15 @@ module internal SqlTypes =
         | (SqlTypeClass.Date | SqlTypeClass.Timestamp), SqlTypeClass.String -> Some a
         // Maps meet only maps of the same types (compared entry by entry, in entry order).
         | SqlTypeClass.Map _, SqlTypeClass.Map _ -> if display a = display b then Some a else None
-        // Lists and structs meet only their own type: the same items, the same fields in the same order.
+        // Lists meet where their items do: of one fixed size they keep it, else they are lists of any number of items.
         | SqlTypeClass.List _, SqlTypeClass.List _ when sameList a b -> Some a
+        | SqlTypeClass.List x, SqlTypeClass.List y ->
+            common x y
+            |> Option.map (fun item ->
+                match fixedSize a with
+                | Some size when fixedSize b = Some size -> listOfSize item size
+                | _ -> LogicalType.ListOf item)
+        // Structs meet only their own type: the same fields in the same order.
         | SqlTypeClass.Other, SqlTypeClass.Other when isListOrStruct a && a = b -> Some a
         | _ -> commonNumeric a b
 
@@ -221,9 +242,10 @@ module internal SqlTypes =
             match t.Arguments |> List.map ofTypeName with
             | [ Some key; Some value ] -> mapOf key value
             | _ -> None
-        | "ARRAY", [] ->
-            match t.Arguments |> List.map ofTypeName with
-            | [ Some item ] -> Some(LogicalType.ListOf item)
+        | "ARRAY", ([] | [ _ ]) ->
+            match t.Arguments |> List.map ofTypeName, t.Parameters with
+            | [ Some item ], [] -> Some(LogicalType.ListOf item)
+            | [ Some item ], [ size ] when size > 0 -> Some(listOfSize item size)
             | _ -> None
         | ("BOOLEAN" | "BOOL"), [] -> Some LogicalTypes.Boolean
         | "TINYINT", [] -> Some LogicalTypes.Int8

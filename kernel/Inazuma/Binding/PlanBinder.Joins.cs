@@ -220,14 +220,15 @@ internal sealed partial class PlanBinder
             return one == ExpressionBinder.None || other == ExpressionBinder.None ? null : (one, other);
         }
 
-        static bool Keeps(IArrowType from, IArrowType to) => FilterShapes.castKeepsValuesOf(LogicalType.NewArrow(from), LogicalType.NewArrow(to));
+        static bool Keeps(IArrowType from, IArrowType to) => ExpressionBinder.Holds(to, from) || FilterShapes.castKeepsValuesOf(LogicalType.NewArrow(from), LogicalType.NewArrow(to));
 
         static int As(Bound side, ScalarExpr key, IArrowType has, IArrowType wanted) => side.Expressions.Bind(
             ValueTypes.Same(has, wanted) ? key : ScalarExpr.NewCast(key, LogicalType.NewArrow(wanted), Keeps(has, wanted)), side.Scope, "Join");
 
-        // A type that holds the numbers of both, where they are integers or decimals.
+        // A type that holds the numbers of both, where they are integers or decimals; of nested values, the one they both are of as they lie.
         static IArrowType? Common(IArrowType a, IArrowType b)
         {
+            if (a is NestedType && b is NestedType) return ExpressionBinder.Together(a, b);
             if (a is IntegerType && b is IntegerType)
                 return ((IArrowType[])[a, b, Int16Type.Default, Int32Type.Default, Int64Type.Default]).FirstOrDefault(t => Keeps(a, t) && Keeps(b, t)) ?? new Decimal128Type(20, 0);
             int? ofA = Places(a), ofB = Places(b);

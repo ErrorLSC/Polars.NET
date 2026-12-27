@@ -179,6 +179,7 @@ internal sealed unsafe class BlockAppender : ISelectingBlockSink, IDisposable
             NativeFixedSizeBinaryBuilder binary => new Bytes<NativeFixedSizeBinaryBuilder>(binary, static (b, value) => b.Append(value)),
             NativeListBuilder lists => new Lists(lists.Values, lists.AppendLists, lists.AppendNull, () => lists.ItemCount, itemBytes),
             NativeLargeListBuilder lists => new Lists(lists.Values, lists.AppendLists, lists.AppendNull, () => lists.ItemCount, itemBytes),
+            NativeFixedSizeListBuilder lists => new EvenLists(lists, itemBytes),
             NativeStructBuilder structs => new Structs(structs, itemBytes),
             _ => ValueTypes.Visit<FixedFactory, Column>(builder.Type, new(builder)),
         };
@@ -267,13 +268,7 @@ internal sealed unsafe class BlockAppender : ISelectingBlockSink, IDisposable
             return (itemCount() + items.Length) * Math.Max(1, _items.Width) <= itemBytes && _items.HasRoom(items);
         }
 
-        // The items of a batch's lists are counted here against what a buffer holds.
-        private void Count(long more)
-        {
-            long items = itemCount() + more;
-            if (items * Math.Max(1, _items.Width) > itemBytes)
-                throw new NotSupportedException($"A query that holds {items} items of lists at once, of {_items.Width} bytes each (in a sort, a join's build side, rows read more than once, or one batch of the result): a column of them would pass 2 GB.");
-        }
+        private void Count(long more) => CountItems(itemCount() + more, _items.Width, itemBytes);
 
         public override void Append(in ColumnBlock block, BlockScratch scratch, bool share)
         {
@@ -303,6 +298,80 @@ internal sealed unsafe class BlockAppender : ISelectingBlockSink, IDisposable
             _items.AppendAllKept(block.Items, new ReadOnlySpan<ulong>(itemsKept, Masks.Words(items)), taken, scratch, share);
             appendLists(lengths, Mask(block, keep, kept, scratch));
             return true;
+        }
+    }
+
+    // The items of a batch's lists are counted here against what a buffer holds.
+    private static void CountItems(long items, int width, long itemBytes)
+    {
+        if (items * Math.Max(1, width) > itemBytes)
+            throw new NotSupportedException($"A query that holds {items} items of lists at once, of {width} bytes each (in a sort, a join's build side, rows read more than once, or one batch of the result): a column of them would pass 2 GB.");
+    }
+
+    /// <summary>Lists of one number of items, which a null row has too (null ones, where the block has none there).</summary>
+    private sealed class EvenLists(NativeFixedSizeListBuilder builder, long itemBytes) : Column(StorageType.List)
+    {
+        private readonly Column _items = For(builder.Values, itemBytes);
+
+        public override int Width => (int)Math.Min(int.MaxValue, (long)builder.ListSize * Math.Max(1, _items.Width));
+
+        public override bool HoldsLists => true;
+
+        // (Rows of nulls have items here too.)
+        public override bool HasRoom(in ColumnBlock block) =>
+            (builder.Length + block.Length) * Width <= itemBytes && (block.Storage != StorageType.List || _items.HasRoom(block.Items));
+
+        private void Count(int rows) => CountItems((builder.Length + rows) * builder.ListSize, _items.Width, itemBytes);
+
+        public override void Append(in ColumnBlock block, BlockScratch scratch, bool share)
+        {
+            Count(block.Length);
+            if (block.Storage == StorageType.Null)
+            {
+                for (int i = 0; i < block.Length; i++) builder.AppendNull();
+                return;
+            }
+            _items.AppendAll(IsEven(block) ? block.Items : Filled(block, scratch), scratch, share);
+            if (block.Valid == null) builder.AppendSlots(block.Length);
+            else builder.AppendSlots(Mask(block));
+        }
+
+        public override bool AppendKept(in ColumnBlock block, ReadOnlySpan<ulong> keep, int kept, BlockScratch scratch, bool share)
+        {
+            if (!IsEven(block)) return false;
+            Count(kept);
+            int taken = BlockKernels.KeptItems((int*)block.Values, block.Length, keep, scratch.RentPointer<int>(kept + 1), out ulong* itemsKept, scratch);
+            ColumnBlock items = block.Items;
+            _items.AppendAllKept(items, new ReadOnlySpan<ulong>(itemsKept, Masks.Words(items.Length)), taken, scratch, share);
+            SlotMask valid = Mask(block, keep, kept, scratch);
+            if (valid.IsEmpty) builder.AppendSlots(kept);
+            else builder.AppendSlots(valid);
+            return true;
+        }
+
+        // Whether each row, null or not, has as many items as the lists here.
+        private bool IsEven(in ColumnBlock block)
+        {
+            int* offsets = (int*)block.Values;
+            int size = builder.ListSize, uneven = 0;
+            for (int i = 0; i < block.Length; i++) uneven |= offsets[i + 1] - offsets[i] ^ size;
+            return uneven == 0;
+        }
+
+        // The items with null ones for the null rows, whatever lies under those.
+        private ColumnBlock Filled(in ColumnBlock block, BlockScratch scratch)
+        {
+            int* offsets = (int*)block.Values;
+            int size = builder.ListSize, count = checked(block.Length * size);
+            int* rows = scratch.RentPointer<int>(count);
+            for (int i = 0, at = 0; i < block.Length; i++, at += size)
+            {
+                bool valid = NestedBlocks.IsValid(block, i);
+                int first = offsets[i] - offsets[0], items = offsets[i + 1] - offsets[i];
+                if (valid && items != size) throw new InvalidOperationException($"A list of {items} items in a column of lists of {size}.");
+                for (int k = 0; k < size; k++) rows[at + k] = valid ? first + k : -1;
+            }
+            return BlockKernels.Take(block.Items, rows, count, nullRows: true, scratch);
         }
     }
 

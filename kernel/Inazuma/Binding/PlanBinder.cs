@@ -547,7 +547,7 @@ internal sealed partial class PlanBinder
             ofLeft.Add(l);
             ofRight.Add(r);
             // Both sides' digits: as many as either has.
-            columns.Add((field.Name, both.Read(both.Expressions.Column(left.Expressions, l, right.Expressions, r, ValueTypes.ValueType(((LogicalType.Arrow)field.DataType).arrowType))), null));
+            columns.Add((field.Name, both.Read(both.Expressions.Column(left.Expressions, l, right.Expressions, r, ValueTypes.ValueType(LogicalTypes.tryArrow(field.DataType).Value))), null));
         }
         (left.Draft.Given, right.Draft.Given) = ([.. ofLeft], [.. ofRight]);
         return new(both, new(columns));
@@ -555,12 +555,12 @@ internal sealed partial class PlanBinder
         int As(Bound side, string name, LogicalType type)
         {
             int register = side.Scope.Find(name);
-            if (register == ExpressionBinder.None || type is not LogicalType.Arrow { arrowType: var wanted }) return register;
+            if (register == ExpressionBinder.None || LogicalTypes.tryArrow(type) is not { Value: var wanted }) return register;
             IArrowType has = side.Expressions.TypeOf(register);
             if (ValueTypes.Same(ValueTypes.AsViews(has), ValueTypes.AsViews(ValueTypes.ValueType(wanted)))) return register;
             // A strict cast between integers, or between decimals, fails for a value it would change; others are not to be trusted.
             bool checks = has is IntegerType && wanted is IntegerType || has is Decimal128Type && wanted is Decimal128Type;
-            if (!checks && has is not NullType && !FilterShapes.castKeepsValuesOf(LogicalType.NewArrow(has), type))
+            if (!checks && has is not NullType && !ExpressionBinder.Holds(wanted, has) && !FilterShapes.castKeepsValuesOf(LogicalType.NewArrow(has), type))
             {
                 _unsupported.Add($"Union: column '{name}' of {has.Name} beside one of {wanted.Name}");
                 return ExpressionBinder.None;

@@ -1012,14 +1012,23 @@ module internal SqlParser =
             if not (this.AcceptSymbol "]") then this.Expected("']'", "to close the list")
             this.Node(SqlExprKind.ArrayLiteral items, start)
 
-        /// A type in CAST, and the lists of it: `INTEGER[]`, `INTEGER[][]`.
+        /// A type in CAST, and the lists of it: `INTEGER[]`, `INTEGER[][]`, of a fixed size `FLOAT[3]` (`INTEGER[2][3]`: 3 lists of 2).
         member this.TypeName() : SqlTypeName =
             let start = this.Peek.Span.Start
             let mutable t = this.ItemTypeName()
-            while not dialect.IsSpark && this.IsSymbol "[" && this.IsSymbol("]", 1) do
+            let sized () = this.PeekAt(1).Kind = SqlTokenKind.Integer && this.IsSymbol("]", 2)
+            while not dialect.IsSpark && this.IsSymbol "[" && (this.IsSymbol("]", 1) || sized ()) do
                 this.Advance() |> ignore
+                let size =
+                    if this.IsSymbol "]" then []
+                    else
+                        let written = this.Advance()
+                        match Int32.TryParse written.Text with
+                        | true, 0 -> this.Fail("Lists of a fixed size have 1 item or more", written.Span)
+                        | true, n -> [ n ]
+                        | _ -> this.Fail($"Lists of {written.Text} items are too large", written.Span)
                 this.Advance() |> ignore
-                t <- { Name = "ARRAY"; Parameters = []; Arguments = [ t ]; Span = this.SpanFrom start }
+                t <- { Name = "ARRAY"; Parameters = size; Arguments = [ t ]; Span = this.SpanFrom start }
             t
 
         /// A type in CAST: words (`DOUBLE PRECISION`, `TIMESTAMP WITH TIME ZONE`) and integer parameters.

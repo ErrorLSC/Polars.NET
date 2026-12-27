@@ -44,6 +44,7 @@ internal sealed unsafe class ArrowBlocks : IRowBlocks
         public Column* Children; // a list's items, a struct's fields
         public int ChildCount;
         public bool Wide; // a list's offsets are of 64 bits
+        public bool Even; // each list has Width items, and there are no offsets
     }
 
     private static long s_dictionaries;
@@ -127,6 +128,12 @@ internal sealed unsafe class ArrowBlocks : IRowBlocks
             case StorageType.List:
             {
                 Children();
+                if (data.DataType is FixedSizeListType even)
+                {
+                    (column.Even, column.Width) = (true, even.ListSize);
+                    if (column.Children[0].Length < end * even.ListSize) throw new ArgumentException($"A {data.DataType.Name} array of {data.Length} rows from {data.Offset}, of {even.ListSize} items each, that has {column.Children[0].Length}.");
+                    break;
+                }
                 // An array without rows may come without offsets. The offsets are checked once, here: every mover trusts them.
                 if (data.Length == 0) break;
                 column.Wide = data.DataType is LargeListType;
@@ -221,8 +228,9 @@ internal sealed unsafe class ArrowBlocks : IRowBlocks
     {
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual((uint)column, (uint)_count, nameof(column));
         Column lists = _columns[column];
-        if (lists.Storage != StorageType.List || lists.Values == null) return 0;
+        if (lists.Storage != StorageType.List || lists.Values == null && !lists.Even) return 0;
         if ((uint)start > (uint)lists.Length || (uint)length > (uint)(lists.Length - start)) throw new ArgumentOutOfRangeException(nameof(length), "Rows outside the batch.");
+        if (lists.Even) return (long)length * lists.Width;
         long first = lists.Offset + start;
         return lists.Wide ? ((long*)lists.Values)[first + length] - ((long*)lists.Values)[first] : ((int*)lists.Values)[first + length] - ((int*)lists.Values)[first];
     }
@@ -292,7 +300,14 @@ internal sealed unsafe class ArrowBlocks : IRowBlocks
             {
                 // The items from the first row's first on: no more of them than the rows have (their validity is read for these alone).
                 int* offsets;
-                if (column.Values == null) *(offsets = scratch.RentPointer<int>(1)) = 0;
+                if (column.Even)
+                {
+                    block.Width = 0;
+                    offsets = scratch.RentPointer<int>(length + 1);
+                    int items = checked((int)(first * column.Width));
+                    for (int i = 0; i <= length; i++) offsets[i] = items + i * column.Width;
+                }
+                else if (column.Values == null) *(offsets = scratch.RentPointer<int>(1)) = 0;
                 else if (!column.Wide) offsets = (int*)column.Values + first;
                 else
                 {

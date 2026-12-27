@@ -26,6 +26,30 @@ public class SqlFunctionTests
         Assert.True(difference is null, $"{difference}; {expected.Count} rows expected, {actual.Count} given");
     }
 
+    /// Lists of decimals of 2 and 10 places in one list are of what holds both, as numbers beside one another are; a value of 29 digits stays whole.
+    [Theory]
+    [InlineData("[[v], [CAST(1 AS DECIMAL(38, 10))]][1][1]")]
+    [InlineData("([v] || [CAST(1 AS DECIMAL(38, 10))])[1]")]
+    [InlineData("(CASE WHEN v > 0 THEN [v] ELSE [CAST(1 AS DECIMAL(38, 10))] END)[1]")]
+    public void Lists_of_large_decimals_keep_their_values(string value)
+    {
+        var rows = TpcdsSqlResultTests.Run(SqlEndToEndTests.Data.Value.Catalog, $"SELECT {value} AS a FROM (SELECT CAST('79228162514264337593543950335' AS DECIMAL(38, 2)) AS v) x");
+        Assert.Equal(decimal.MaxValue, Assert.Single(rows)[0]);
+    }
+
+    /// Lists of two fixed sizes meet as lists of any (DuckDB fails), so that none of them are equal; one of another size than it is cast to fails, where it is reached.
+    [Fact]
+    public void Lists_of_fixed_sizes()
+    {
+        static List<object?[]> Run(string sql) => TpcdsSqlResultTests.Run(SqlEndToEndTests.Data.Value.Catalog, sql);
+        var row = Assert.Single(Run("SELECT x = y AS a, len(CASE WHEN x[1] = 1 THEN y ELSE x END) AS b, len([x, y][2]) AS c, len(coalesce(x, y)) AS d FROM (SELECT CAST([1, 2] AS INTEGER[2]) AS x, CAST([1, 2, 3] AS INTEGER[3]) AS y) t"));
+        Assert.Equal([false, 3L, 3L, 2L], row);
+        Assert.Equal([1L, 0L, 2L], Assert.Single(Run("SELECT len(z[2]) AS a, len(z[2][1]) AS b, len(z[1][1]) AS c FROM (SELECT [[CAST([1, 2] AS INTEGER[2])], [[]]] AS z) t")));
+        Assert.ThrowsAny<Exception>(() => Run("SELECT CAST(a AS INTEGER[2]) AS a FROM arrays"));
+        Assert.All(Run("SELECT len(a) AS n, len(CASE WHEN len(a) = 2 THEN CAST(a AS BIGINT[2]) END) AS m FROM arrays"), static r => Assert.Equal(r[0] is 2L ? 2L : null, r[1]));
+        Assert.Equal([[1], [2], [3], [4]], Run("SELECT x FROM (SELECT CAST([1, 2] AS INTEGER[2]) AS v UNION ALL SELECT CAST([3, 4] AS INTEGER[2])) t, UNNEST(v) u(x) ORDER BY x"));
+    }
+
     private enum Color { Red, Green }
 
     private sealed record Painted(int Id, Color E);

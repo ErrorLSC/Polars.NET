@@ -52,7 +52,7 @@ module internal SqlFormat =
         | SqlSetOp.Except -> "EXCEPT"
 
     let rec private typeName (t: SqlTypeName) =
-        if t.Name = "ARRAY" && t.Arguments.Length = 1 then typeName t.Arguments.Head + "[]"
+        if t.Name = "ARRAY" && t.Arguments.Length = 1 then typeName t.Arguments.Head + "[" + (t.Parameters |> List.map string |> String.concat "") + "]"
         elif not t.Arguments.IsEmpty then t.Name + "(" + (t.Arguments |> List.map typeName |> String.concat ", ") + ")"
         elif t.Parameters.IsEmpty then t.Name
         else t.Name + "(" + (t.Parameters |> List.map string |> String.concat ", ") + ")"

@@ -155,4 +155,33 @@ public class LinqListLiteralTests
         Native(q => q.Select(x => new[] { new[] { x.S }, new[] { x.S, "z" } }[1]));
         Native(q => q.Select(x => new[] { new[] { new[] { x.A } }, new[] { new[] { x.B }, new[] { x.A } } }[1].Length));
     }
+
+    public record LlVector(int Id, int[]? V, decimal[] D);
+
+    /// <summary>A column of lists of a fixed size (the engine's Array) is read as lists are, and a decimal item converts as a decimal does.</summary>
+    [Fact]
+    public void Lists_Of_A_Fixed_Size_Are_Read_As_Lists()
+    {
+        LlVector[] vectors = [new(1, [3, 1], [1.5m, 0.1m]), new(2, [4, 4], [2.25m, 7m]), new(3, null, [0m, 1m])];
+        using var lists = DataFrame.From(vectors);
+        using var frame = lists.WithColumns(Polars.Col("V").Cast(DataType.Array(DataType.Int32, 2)));
+        Assert.Equal(DataTypeKind.Array, frame.Schema["V"].Kind);
+        void Same<T>(Func<IQueryable<LlVector>, IQueryable<T>> query)
+        {
+            var q = query(frame.AsQueryable<LlVector>());
+            Assert.Contains("100% Native Pushdown", q.Explain());
+            Assert.Equal(Text(query(vectors.AsQueryable())), Text(q.ToList()));
+        }
+        Same(q => q.Where(x => x.V != null).Select(x => x.V!));
+        Same(q => q.Where(x => x.V != null).Select(x => x.V!.Length));
+        Same(q => q.Where(x => x.V != null).Select(x => x.V!.Sum()));
+        Same(q => q.Where(x => x.V != null).Select(x => x.V!.Max()));
+        Same(q => q.Where(x => x.V != null).Select(x => x.V![1]));
+        Same(q => q.Where(x => x.V != null).Select(x => x.V!.Where(v => v > 1).ToArray()));
+        Same(q => q.Where(x => x.V != null).Select(x => x.V!.Select(v => v * x.Id).ToArray()));
+        Same(q => q.Where(x => x.V != null && x.V.Contains(4)).Select(x => x.Id));
+        Same(q => q.Where(x => x.V != null && x.V.Any(v => v == 1)).Select(x => x.Id));
+        Same(q => q.Where(x => x.V != null).SelectMany(x => x.V!));
+        Same(q => q.Select(x => x.D.Select(v => (double)v).ToArray()));
+    }
 }

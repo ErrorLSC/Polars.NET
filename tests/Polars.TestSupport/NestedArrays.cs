@@ -22,6 +22,11 @@ public static class NestedArrays
         new StructType([new Field("m", new MapType(Int64Type.Default, Point), true), new Field("n", NullType.Default, true)]),
         new LargeListType(Int32Type.Default),
         new LargeListType(new StructType([new Field("t", StringType.Default, true), new Field("more", new LargeListType(BooleanType.Default), true)])),
+        new FixedSizeListType(Int16Type.Default, 2),
+        new FixedSizeListType(StringType.Default, 2),
+        new ListType(new FixedSizeListType(DoubleType.Default, 2)),
+        new FixedSizeListType(Point, 1),
+        new StructType([new Field("grid", new FixedSizeListType(new FixedSizeListType(BooleanType.Default, 2), 2), true), new Field("one", new FixedSizeListType(BooleanType.Default, 1), true)]),
     ];
 
     private static ArrowBuffer Validity(Random random, int length, out int nulls)
@@ -100,6 +105,11 @@ public static class NestedArrays
                 ArrayData items = Make(random, large.ValueDataType, (int)offsets[length]).Data;
                 return ArrowArrayFactory.BuildArray(new ArrayData(type, length, missing, 0, [validity, new ArrowBuffer(MemoryMarshal.AsBytes(offsets.AsSpan()).ToArray())], [items]));
             }
+            case FixedSizeListType even:
+            {
+                ArrowBuffer validity = nulls ? Validity(random, length, out int missing) : Validity(new Random(0), 0, out missing);
+                return ArrowArrayFactory.BuildArray(new ArrayData(type, length, missing, 0, [validity], [Make(random, even.ValueDataType, length * even.ListSize).Data]));
+            }
             case MapType or ListType:
             {
                 var offsets = new int[length + 1];
@@ -133,6 +143,7 @@ public static class NestedArrays
             MapArray m => "{" + string.Join(",", Enumerable.Range(m.ValueOffsets[i], m.GetValueLength(i)).Select(j => $"{Render(m.Keys, j)}:{Render(m.Values, j)}")) + "}",
             ListArray l => "[" + string.Join(",", Enumerable.Range(l.ValueOffsets[i], l.GetValueLength(i)).Select(j => Render(l.Values, j))) + "]",
             LargeListArray l => "[" + string.Join(",", Enumerable.Range((int)l.ValueOffsets[i], (int)l.GetValueLength(i)).Select(j => Render(l.Values, j))) + "]",
+            FixedSizeListArray l => "[" + string.Join(",", Places(l, i).Select(j => Render(l.Values, j))) + "]",
             BooleanArray b => b.GetValue(i).ToString()!,
             DoubleArray d => d.GetValue(i)!.Value.ToString("R"),
             StringArray t => t.GetString(i),
@@ -141,11 +152,18 @@ public static class NestedArrays
             Int32Array x => x.GetValue(i).ToString()!,
             Int64Array x => x.GetValue(i).ToString()!,
             Int8Array x => x.GetValue(i).ToString()!,
+            UInt32Array x => x.GetValue(i).ToString()!,
             UInt64Array x => x.GetValue(i).ToString()!,
             FloatArray d => d.GetValue(i)!.Value.ToString("R"),
             Decimal128Array x => x.GetValue(i).ToString()!,
             _ => throw new NotSupportedException(array.GetType().Name),
         };
+    }
+
+    private static IEnumerable<int> Places(FixedSizeListArray lists, int i)
+    {
+        int size = ((FixedSizeListType)lists.Data.DataType).ListSize;
+        return Enumerable.Range((lists.Offset + i) * size, size);
     }
 
     /// <summary>A row of an array as plain objects: a list or a struct is an object?[] of its items or fields, a map the list of its entries (key, value), a string its bytes.</summary>
@@ -158,6 +176,7 @@ public static class NestedArrays
             MapArray m => (object?[])[.. Enumerable.Range(m.ValueOffsets[i], m.GetValueLength(i)).Select(j => (object?)(object?[])[Model(m.Keys, j), Model(m.Values, j)])],
             ListArray l => (object?[])[.. Enumerable.Range(l.ValueOffsets[i], l.GetValueLength(i)).Select(j => Model(l.Values, j))],
             LargeListArray l => (object?[])[.. Enumerable.Range((int)l.ValueOffsets[i], (int)l.GetValueLength(i)).Select(j => Model(l.Values, j))],
+            FixedSizeListArray l => (object?[])[.. Places(l, i).Select(j => Model(l.Values, j))],
             BooleanArray b => b.GetValue(i),
             DoubleArray d => d.GetValue(i),
             FloatArray d => d.GetValue(i),

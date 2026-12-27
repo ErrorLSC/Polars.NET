@@ -67,28 +67,28 @@ public sealed partial class NestedCarryTests
                 static n => Of(n[4], static m => m.Select(static e => (object?)(object?[])[((object?[])e!)[0], ((object?[])e)[1] is int v ? Encoding.UTF8.GetBytes(v.ToString(System.Globalization.CultureInfo.InvariantCulture)) : null]))),
             ("small values", ScalarExpr.NewCast(Col("n4"), LogicalType.NewArrow(new MapType(StringType.Default, UInt8Type.Default)), false),
                 static n => Of(n[4], static m => m.Select(static e => (object?)(object?[])[((object?[])e!)[0], ((object?[])e)[1] is int v ? unchecked((byte)v) : null]))),
-            // Values of the row beside the item (n[11]: k, n[12]: sel, n[13]: id), a text, whole expressions of the row, and in a body inside the body; a list of the row's read there.
-            ("beside sel", OfItems(ScalarFunction.ListEval, Col("n9"), Bin(BinaryOp.Add, Item, Bin(BinaryOp.Multiply, Col("sel"), Int(3)))), static n => Of(n[9], l => l.Select(v => (object?)((int?)v + (int)n[12]! * 3)))),
-            ("under k", OfItems(ScalarFunction.ListFilter, Col("n9"), Bin(BinaryOp.Lt, Item, Col("k"))), static n => Of(n[9], l => l.Where(v => (int?)v < (int?)n[11]))),
-            ("any over sel", OfItems(ScalarFunction.ListAny, Col("n9"), Bin(BinaryOp.Gt, Item, Col("sel"))), static n => Said(n[9], l => l.Any(v => (int?)v > (int)n[12]!))),
-            ("k alone", OfItems(ScalarFunction.ListEval, Col("n9"), Col("k")), static n => Of(n[9], l => l.Select(_ => n[11]))),
-            ("all where sel", OfItems(ScalarFunction.ListAll, Col("n9"), Bin(BinaryOp.Lt, Col("sel"), Int(50))), static n => Said(n[9], l => l.All(_ => (int)n[12]! < 50))),
+            // Values of the row beside the item (n[^3]: k, n[^2]: sel, n[^1]: id), a text, whole expressions of the row, and in a body inside the body; a list of the row's read there.
+            ("beside sel", OfItems(ScalarFunction.ListEval, Col("n9"), Bin(BinaryOp.Add, Item, Bin(BinaryOp.Multiply, Col("sel"), Int(3)))), static n => Of(n[9], l => l.Select(v => (object?)((int?)v + (int)n[^2]! * 3)))),
+            ("under k", OfItems(ScalarFunction.ListFilter, Col("n9"), Bin(BinaryOp.Lt, Item, Col("k"))), static n => Of(n[9], l => l.Where(v => (int?)v < (int?)n[^3]))),
+            ("any over sel", OfItems(ScalarFunction.ListAny, Col("n9"), Bin(BinaryOp.Gt, Item, Col("sel"))), static n => Said(n[9], l => l.Any(v => (int?)v > (int)n[^2]!))),
+            ("k alone", OfItems(ScalarFunction.ListEval, Col("n9"), Col("k")), static n => Of(n[9], l => l.Select(_ => n[^3]))),
+            ("all where sel", OfItems(ScalarFunction.ListAll, Col("n9"), Bin(BinaryOp.Lt, Col("sel"), Int(50))), static n => Said(n[9], l => l.All(_ => (int)n[^2]! < 50))),
             ("texts with sel", OfItems(ScalarFunction.ListEval, Col("n1"), Bin(BinaryOp.StringConcat, Item, ScalarExpr.NewCast(Col("sel"), LogicalTypes.String, false))),
-                static n => Of(n[1], l => l.Select(v => (object?)Encoding.UTF8.GetBytes((v is byte[] text ? Encoding.UTF8.GetString(text) : "") + n[12])))),
+                static n => Of(n[1], l => l.Select(v => (object?)Encoding.UTF8.GetBytes((v is byte[] text ? Encoding.UTF8.GetString(text) : "") + n[^2])))),
             ("texts not of sel's length", OfItems(ScalarFunction.ListEval, Col("n7"), OfItems(ScalarFunction.ListFilter, Item, Bin(BinaryOp.NotEq, Item, ScalarExpr.NewCast(Col("sel"), LogicalTypes.String, false)))),
-                static n => Of(n[7], l => l.Select(v => Of(v, inner => inner.Where(t => t is byte[] text && Encoding.UTF8.GetString(text) != $"{n[12]}"))))),
+                static n => Of(n[7], l => l.Select(v => Of(v, inner => inner.Where(t => t is byte[] text && Encoding.UTF8.GetString(text) != $"{n[^2]}"))))),
             ("some of the row's list", OfItems(ScalarFunction.ListFilter, Col("n9"), Bin(BinaryOp.And, small, OfItems(ScalarFunction.ListAny, Col("n0"), Bin(BinaryOp.Eq, Bin(BinaryOp.Modulo, Item, Long(3)), Bin(BinaryOp.Modulo, Col("id"), Long(3)))))),
-                static n => Of(n[9], l => l.Where(v => IsSmall(v) && n[0] is object?[] others && others.Any(o => Even(o) % 3 == (long)n[13]! % 3)))),
+                static n => Of(n[9], l => l.Where(v => IsSmall(v) && n[0] is object?[] others && others.Any(o => Even(o) % 3 == (long)n[^1]! % 3)))),
             // (A cast that is checked is left in the body: the list itself goes there, for each item.)
             ("the row's list for each", OfItems(ScalarFunction.ListEval, Col("n9"), Bin(BinaryOp.Add, ScalarExpr.NewCast(Item, LogicalTypes.Int64, true), Fn(ScalarFunction.ListSum, OfItems(ScalarFunction.ListEval, Col("n9"), ScalarExpr.NewCast(Bin(BinaryOp.Add, Item, Col("sel")), LogicalTypes.Int64, true))))),
-                static n => Of(n[9], l => l.Select(v => (object?)((int?)v + l.Sum(w => (long?)((int?)w + (int)n[12]!) ?? 0))))),
+                static n => Of(n[9], l => l.Select(v => (object?)((int?)v + l.Sum(w => (long?)((int?)w + (int)n[^2]!) ?? 0))))),
             // The item of the list around, one and two lists out, beside the row's values.
             ("less than each", OfItems(ScalarFunction.ListEval, Col("n9"), Fn(ScalarFunction.ListLen, OfItems(ScalarFunction.ListFilter, Col("n9"), Bin(BinaryOp.Lt, Item, Around(1))))),
                 static n => Of(n[9], l => l.Select(v => (object?)(uint)l.Count(w => (int?)w < (int?)v)))),
             ("texts of each list there are in it", OfItems(ScalarFunction.ListEval, Col("n7"), OfItems(ScalarFunction.ListFilter, Col("n1"), Fn(ScalarFunction.NewListContains(false), Around(1), Item))),
                 static n => Of(n[7], l => l.Select(v => v is not object?[] inner ? n[1] is null ? null : (object?[])[] : Of(n[1], own => own.Where(t => t is byte[] one && inner.Any(i => i is byte[] two && one.AsSpan().SequenceEqual(two))))))),
             ("any of three", OfItems(ScalarFunction.ListAny, Col("n9"), OfItems(ScalarFunction.ListAny, Col("n9"), OfItems(ScalarFunction.ListAll, Col("n9"), Bin(BinaryOp.Lt, Bin(BinaryOp.Add, Around(2), Item), Bin(BinaryOp.Add, Around(1), Col("sel")))))),
-                static n => Said(n[9], l => l.Any(a => l.Any(b => l.All(c => (int?)a + (int?)c < (int?)b + (int)n[12]!))))),
+                static n => Said(n[9], l => l.Any(a => l.Any(b => l.All(c => (int?)a + (int?)c < (int?)b + (int)n[^2]!))))),
             // How many: the sum of ones, as the front end counts.
             ("small ones", Fn(ScalarFunction.ListSum, OfItems(ScalarFunction.ListEval, Col("n9"), ScalarExpr.NewCast(ScalarExpr.NewCoalesce(ListModule.OfArray([small, Lit(LiteralValue.NewBool(false))])), LogicalTypes.Int32, false))),
                 static n => n[9] is object?[] l ? l.Count(IsSmall) : null),
@@ -125,6 +125,76 @@ public sealed partial class NestedCarryTests
         static object? Of(object? list, Func<IEnumerable<object?>, IEnumerable<object?>> made) => list is object?[] items ? (object?[])[.. made(items)] : null;
         static object? Said(object? list, Func<IEnumerable<object?>, bool> asked) => list is object?[] items ? asked(items) : null;
         static string Text(object? value) => value switch { null => "null", object?[] items => $"[{string.Join(", ", items.Select(Text))}]", byte[] text => Encoding.UTF8.GetString(text), _ => value.ToString()! };
+    }
+
+    /// <summary>
+    /// Lists of a fixed size under every function of lists: the values lists of any size give, of lists of any size; moved or chosen among they keep it,
+    /// beside others they are lists of any. Equal to those by their items, in a join and in a union too.
+    /// </summary>
+    [Fact]
+    public void ListsOfAFixedSize_AreReadAsLists_AndKeptAsTheyAre()
+    {
+        using Table table = new(new Random(98), 400, 0);
+        IArrowType even = NestedArrays.Types[11], any = new ListType(Int16Type.Default);
+        Assert.True(even is FixedSizeListType { ListSize: 2, ValueDataType: Int16Type });
+        ScalarExpr n = Col("n11"), back = Fn(ScalarFunction.ListReverse, n), none = Lit(LiteralValue.NewEmptyList(LogicalTypes.Int16));
+        (string Name, ScalarExpr Value, IArrowType Type, Func<object?[]?, int, object?> Expected)[] results =
+        [
+            ("itself", OfItems(ScalarFunction.ListEval, n, Item), any, static (l, _) => l),
+            ("there are", OfItems(ScalarFunction.ListFilter, n, ScalarExpr.NewUnary(UnaryOp.IsNotNull, Item)), any, static (l, _) => l?.Where(static v => v is not null).ToArray()),
+            ("reversed", back, any, static (l, _) => l?.Reverse().ToArray()),
+            ("sorted", Fn(ScalarFunction.ListSort, n, Lit(LiteralValue.NewBool(false))), any, static (l, _) => l?.Order(Comparer<object?>.Create(NestedArrays.Compare)).ToArray()),
+            ("first", Fn(ScalarFunction.ListHead, n, Int(1)), any, static (l, _) => l?.Take(1).ToArray()),
+            ("both", Fn(ScalarFunction.ListConcat, n, n), any, static (l, _) => l is null ? null : (object?[])[.. l, .. l]),
+            ("or none", ScalarExpr.NewCoalesce(ListModule.OfArray([n, none])), any, static (l, _) => l ?? []),
+            ("cast", ScalarExpr.NewCast(n, LogicalType.NewArrow(any), true), any, static (l, _) => l),
+            ("length", Fn(ScalarFunction.ListLen, n), UInt32Type.Default, static (l, _) => l is null ? null : 2u),
+            ("second", Fn(ScalarFunction.ListGet, n, Int(1)), Int16Type.Default, static (l, _) => l?[1]),
+            ("chosen", ScalarExpr.NewConditional(Below(50), n, ScalarExpr.NewCoalesce(ListModule.OfArray([n, n]))), even, static (l, _) => l),
+            ("some", ScalarExpr.NewConditional(Below(50), n, Lit(LiteralValue.NewNull(LogicalType.NewArrow(even)))), even, static (l, sel) => sel < 50 ? l : null),
+            ("chosen beside others", ScalarExpr.NewConditional(Below(50), n, back), any, static (l, sel) => sel < 50 ? l : l?.Reverse().ToArray()),
+            ("in a list", Fn(ScalarFunction.ListOf, n, n), new ListType(even), static (l, _) => (object?[])[l, l]),
+            ("equal", Bin(BinaryOp.Eq, n, back), BooleanType.Default, static (l, _) => l is null ? null : NestedArrays.Compare(l[0], l[1]) == 0),
+            ("equal to longer ones", Bin(BinaryOp.Eq, n, Fn(ScalarFunction.ListConcat, n, n)), BooleanType.Default, static (l, _) => l is null ? null : false),
+        ];
+        foreach (EngineOptions way in Ways)
+        {
+            CompiledQuery query = CompiledQuery.Create(Project(LogicalPlan.NewFilter(table.Scan(), Below(80)), [("id", Col("id")), ("sel", Col("sel")), .. results.Select(static r => (r.Name, r.Value))]), [SourceBinding.NewTable(table.Source)], way);
+            for (int r = 0; r < results.Length; r++) Assert.True(Kaminari.Sazanami.Arrow.TypeSystem.ArrowTypes.SameType(results[r].Type, query.Schema.FieldsList[2 + r].DataType), $"{results[r].Name}: {query.Schema.FieldsList[2 + r].DataType}");
+            int rows = 0;
+            using IBatchStream stream = query.Execute();
+            while (stream.ReadNextRecordBatch() is { } batch)
+            {
+                using (batch)
+                {
+                    for (int i = 0; i < batch.Length; i++, rows++)
+                    {
+                        var list = (object?[]?)table.Models[((Int64Array)batch.Column(0)).GetValue(i)!.Value][11];
+                        int sel = ((Int32Array)batch.Column(1)).GetValue(i)!.Value;
+                        for (int r = 0; r < results.Length; r++)
+                            Assert.True(NestedArrays.Compare(results[r].Expected(list, sel), NestedArrays.Model(batch.Column(2 + r), i)) == 0, $"{way}, row {i}, {results[r].Name}: {NestedArrays.Render(batch.Column(2 + r), i)} of {NestedArrays.Render(batch.Column(12), i)}");
+                    }
+                }
+            }
+            Assert.Equal(table.Rows.Count(static r => r.Sel < 80), rows);
+        }
+
+        // Beside lists of any size: rows of both one behind another, and matched.
+        LogicalPlan fixedOnes = Project(table.Scan(), ("id", Col("id")), ("l", n)), others = Project(table.Scan(), ("id", Col("id")), ("l", ScalarExpr.NewCast(n, LogicalType.NewArrow(any), true)));
+        int valued = table.Rows.Count(r => table.Models[r.Id][11] is not null);
+        Assert.InRange(valued, 1, 399);
+        foreach (var (left, right) in ((LogicalPlan, LogicalPlan)[])[(fixedOnes, others), (others, fixedOnes)])
+        {
+            CompiledQuery both = CompiledQuery.Create(LogicalPlan.NewUnion(left, right, true), [SourceBinding.NewTable(table.Source)]);
+            Assert.True(both.Schema.FieldsList[1].DataType is ListType);
+            using IBatchStream united = both.Execute();
+            Assert.Equal(800, Tables.Rows(united).Count);
+            using IBatchStream distinct = CompiledQuery.Create(LogicalPlan.NewUnion(left, right, false), [SourceBinding.NewTable(table.Source)]).Execute();
+            Assert.Equal(400, Tables.Rows(distinct).Count);
+            LogicalPlan joined = LogicalPlan.NewJoin(left, right, ListModule.OfArray([Col("l"), Col("id")]), ListModule.OfArray([Col("l"), Col("id")]), JoinKind.Semi, Microsoft.FSharp.Core.FSharpOption<string>.None, JoinKeyCoalescing.KeepBoth, false, true);
+            using IBatchStream matched = CompiledQuery.Create(joined, [SourceBinding.NewTable(table.Source)]).Execute();
+            Assert.Equal(valued, Tables.Rows(matched).Count);
+        }
     }
 
     /// <summary>

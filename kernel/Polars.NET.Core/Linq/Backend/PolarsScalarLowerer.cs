@@ -258,6 +258,9 @@ internal static class PolarsScalarLowerer
                     using var entriesType = PolarsVocabulary.ToDataTypeHandle(LogicalType.NewArrow(entries));
                     inner = PolarsWrapper.ExprCast(inner, PolarsWrapper.DataTypeExprFromDataType(entriesType), strict: c.isStrict, wrapNumerical: false);
                 }
+                // Lists as ones of a fixed size: the engine fails for one of another number of items, whether the cast is strict or not.
+                if (c is { isStrict: false, targetType: LogicalType.Arrow { arrowType: FixedSizeListType { ListSize: var size } }, expr: not ScalarExpr.Literal })
+                    inner = PolarsWrapper.IfElse(PolarsWrapper.Eq(PolarsWrapper.ListLen(Lower(c.expr)), PolarsWrapper.Lit(size)), inner, PolarsWrapper.LitNull());
                 using var dt = PolarsVocabulary.ToDataTypeHandle(c.targetType);
                 var dtExpr = PolarsWrapper.DataTypeExprFromDataType(dt);
                 // A non-strict numeric cast wraps on overflow, as .NET's unchecked conversion (the engine would give null).
@@ -346,6 +349,8 @@ internal static class PolarsScalarLowerer
             case ScalarExpr.Function { func.IsCheckedCast: true, args: [var value, var guard] } f:
             {
                 using var target = PolarsVocabulary.ToDataTypeHandle(f.returnType);
+                if (f.returnType is LogicalType.Arrow { arrowType: FixedSizeListType })
+                    return PolarsWrapper.ExprCast(Guarded(Lower(value), guard, ReadsNoRow(value)), PolarsWrapper.DataTypeExprFromDataType(target), strict: true, wrapNumerical: false);
                 return PolarsWrapper.CheckedCast(Guarded(Lower(value), guard, ReadsNoRow(value)), target);
             }
             case ScalarExpr.Function { func.IsNarrowOrNull: true, args: [var value] } f:
