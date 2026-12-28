@@ -1169,18 +1169,22 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
             }
             case "managed engine, a sorted file sorted the other way round":
             {
-                // Read from its end by the reader's helpers, the rows of equal keys turned back by the engine's, a batch each: whoever waits for a batch turns it where none is free.
-                string path = At("turned.parquet");
-                Written("turned.parquet", path =>
+                // Three files whose footers are read to tell that they follow each other; read from the end by the reader's helpers, the rows of equal keys turned back by the engine's, a batch each: whoever waits for a batch turns it where none is free.
+                string path = At("turned");
+                Directory.CreateDirectory(path);
+                for (int f = 0; f < 3; f++)
                 {
-                    using RecordBatch ids = SortedIds(40_000);
-                    ParquetWriter.Write(path, ids.Schema, [ids], new ParquetWriteOptions { RowGroupRows = 5_000, SortingColumns = [new ParquetSortingColumn("id")] });
-                });
+                    Written(Path.Combine("turned", $"rows{f}.parquet"), path =>
+                    {
+                        using RecordBatch ids = SortedIds(15_000, i => f * 15_000 + i);
+                        ParquetWriter.Write(path, ids.Schema, [ids], new ParquetWriteOptions { RowGroupRows = 5_000, SortingColumns = [new ParquetSortingColumn("id")] });
+                    });
+                }
                 return () =>
                 {
                     Kaminari.Inazuma.Files.ParquetBatchSource file = Kaminari.Inazuma.Files.ParquetBatchSource.Open(path);
                     LogicalPlan sorted = LogicalPlan.NewSort(LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), file.Schema), Microsoft.FSharp.Collections.ListModule.OfArray([new SortOrder(ScalarExpr.NewColumn("id"), true, true)]));
-                    foreach (var (plan, rows) in ((LogicalPlan, long)[])[(sorted, 40_000), (LogicalPlan.NewLimit(sorted, 0, 7000), 7000)])
+                    foreach (var (plan, rows) in ((LogicalPlan, long)[])[(sorted, 45_000), (LogicalPlan.NewLimit(sorted, 0, 7000), 7000)])
                     {
                         CompiledQuery query = CompiledQuery.Create(plan, [SourceBinding.NewTable(file)], new EngineOptions(BatchRows: 1000, Threads: 4, MorselRows: 2048));
                         Assert.Equal([0], query.LeansOn);

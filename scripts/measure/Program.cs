@@ -309,6 +309,65 @@ else if (args[1] is "ord")
     foreach (var (what, column, below) in ((string, string, long)[])[("every row", "l_orderkey", long.MaxValue), ("the first half", "l_orderkey", 3_000_000), ("half, here and there", "l_partkey", 100_000)])
         Timed($"ord memory: rows where {what}, 4 columns", silent, Of(LogicalPlan.NewFilter(scan, ScalarExpr.NewBinary(BinaryOp.Lt, C(column), ScalarExpr.NewLiteral(LiteralValue.NewInt64(below)))), four), false);
 }
+else if (args[1] is "parts")
+{
+    // Several files in one order: lineitem-sorted (`time ord` writes it) cut into PARTS files, each saying its order, a folder part=NN each. Every run opens
+    // the table anew, as a query of its own does. FOOTERS=1: the footers of all files read before the query is planned.
+    string sorted = Path.Combine(data, "lineitem-sorted.parquet");
+    bool ask = Environment.GetEnvironmentVariable("FOOTERS") is not null;
+    foreach (string f in (Environment.GetEnvironmentVariable("PARTS") ?? "1,16,64").Split(','))
+    foreach (string size in (Environment.GetEnvironmentVariable("FILEROWS") ?? "0,2000").Split(',')) // rows a file (0: the whole table shared out)
+    {
+        int files = int.Parse(f); long each = long.Parse(size);
+        string folder = Path.Combine(data, $"lineitem-parts-{files}-{each}");
+        if (!Directory.Exists(folder))
+        {
+            using ParquetFile whole = ParquetFile.Open(sorted);
+            long share = each > 0 ? each : (whole.Metadata.RowCount + files - 1) / files;
+            for (int part = 0; part < files; part++)
+            {
+                using ParquetReader reader = whole.OpenReader(new ParquetReadOptions { Rows = Kaminari.Sazanami.Rows.RowRanges.Of([(part * share, Math.Min(share, whole.Metadata.RowCount - part * share))]) });
+                List<RecordBatch> held = [.. reader.ReadBatches()];
+                string to = Path.Combine(folder + ".new", $"part={part:D2}");
+                Directory.CreateDirectory(to);
+                ParquetWriter.Write(Path.Combine(to, "rows.parquet"), held[0].Schema, held, new ParquetWriteOptions { SortingColumns = [new ParquetSortingColumn("l_orderkey"), new ParquetSortingColumn("l_linenumber")], VerifySortingColumns = true });
+                held.ForEach(static b => b.Dispose());
+            }
+            Directory.Move(folder + ".new", folder);
+        }
+        Kaminari.Inazuma.Files.ParquetBatchSource Table() => Kaminari.Inazuma.Files.ParquetBatchSource.Open(folder);
+        var scan = LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), Table().Schema);
+        string[] four = ["l_orderkey", "l_partkey", "l_extendedprice", "l_shipdate"];
+        LogicalPlan Of(LogicalPlan p) => P(p, [.. four.Select(c => (c, C(c)))]);
+        LogicalPlan Counted(LogicalPlan p) => G(p, [C("l_orderkey")], ("n", A(AggKind.Len, null)), ("most", A(AggKind.Max, C("l_partkey"))));
+        LogicalPlan onePart = LogicalPlan.NewFilter(scan, B(BinaryOp.Eq, C("part"), L(LiteralValue.NewInt64(files - 1))));
+        LogicalPlan ByKey(LogicalPlan p, bool descending) => LogicalPlan.NewSort(p, ListModule.OfArray([new SortOrder(C("l_orderkey"), descending, !descending)]));
+        foreach (var (name, plan) in ((string, LogicalPlan)[])[
+            ("opened, not read", null), ("first 10", LogicalPlan.NewLimit(Of(scan), 0, 10)), ("one part grouped by key", Counted(onePart)), ("one part by key, first 10", LogicalPlan.NewLimit(ByKey(Of(onePart), false), 0, 10)),
+            ("first 10 groups by key", LogicalPlan.NewLimit(Counted(scan), 0, 10)), ("first 10 by key", LogicalPlan.NewLimit(ByKey(Of(scan), false), 0, 10)), ("first 10 by key desc", LogicalPlan.NewLimit(ByKey(Of(scan), true), 0, 10)),
+            ("grouped by key", Counted(scan)), ("every row by key", ByKey(Of(scan), false)), ("every row by key desc", ByKey(Of(scan), true))])
+        {
+            if (args.Length > 2 && !name.Contains(args[2])) continue;
+            foreach (string o in (Environment.GetEnvironmentVariable("T") ?? "1,16").Split(','))
+            {
+                void Once()
+                {
+                    var table = Table();
+                    if (ask) GC.KeepAlive(table.EstimatedRows);
+                    if (plan is null) return;
+                    SourceBinding[] sources = [SourceBinding.NewTable(table)];
+                    var (optimized, leaned) = LogicalOptimizer.optimizeCompleteInOrder(false, false, sources, plan);
+                    Run(CompiledQuery.Create(optimized, sources, new(Threads: int.Parse(o)), [.. leaned]));
+                }
+                Once(); Once();
+                List<double> ts = []; var w = Stopwatch.StartNew(); while (w.Elapsed.TotalSeconds < seconds || ts.Count < 5) { long t = Stopwatch.GetTimestamp(); Once(); ts.Add(Stopwatch.GetElapsedTime(t).TotalMilliseconds); }
+                ts.Sort();
+                Kaminari.Sazanami.Buffers.NativeMemoryLedger.ResetPeak(); long before = Kaminari.Sazanami.Buffers.NativeMemoryLedger.Bytes; Once(); long peak = Kaminari.Sazanami.Buffers.NativeMemoryLedger.Peak - before;
+                Console.WriteLine($"{files,3} files of {(each > 0 ? each : 6001215 / files),7} rows: {name,-26} T{o,-3} {ts[ts.Count / 2],9:F3} ms  peak {peak / 1048576.0,7:F1} MB");
+            }
+        }
+    }
+}
 else if (args[1] is "end")
 {
     // The end of a file read (lineitem in the order of its key, as `time ord` writes it): what the engine does today, and by hand what a

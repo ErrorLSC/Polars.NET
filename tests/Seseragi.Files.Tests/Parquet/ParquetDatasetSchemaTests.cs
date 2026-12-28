@@ -604,7 +604,7 @@ public sealed class ParquetDatasetSchemaTests
     // ---- helpers --------------------------------------------------------------------------------------------------
 
     /// <summary>A store counting the files opened.</summary>
-    private sealed class CountingStore(IFileStore inner) : IFileStore
+    internal sealed class CountingStore(IFileStore inner) : IFileStore
     {
         private int _opened;
 

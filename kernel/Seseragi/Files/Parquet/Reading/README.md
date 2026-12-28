@@ -87,7 +87,9 @@ before the first of them is given.
 What such a read proves of a whole dataset's rows is `ParquetDataset.CheckedOrder` (internal, for an engine that
 leaves a sort out by it): of one file whose columns are its own, the keys of the footer's proven order
 (`ParquetMetadata.FileOrder`) that are columns themselves and that the check reads in every row group, up to one that
-a partition column of its name stands in for. Several files have no order among themselves. Such a read checks those
+a partition column of its name stands in for. Of several files (up to 64: every footer is read for it), the leading keys
+that is so of in each, where the files, as they are listed, follow each other by their statistics on the first key as row
+groups do (`SortOrders.Between`; where two tie, that key alone); files are not listed anew for it. Such a read checks those
 keys alone (`SortingKeysVerified`), not what a file declares behind them.
 
 ## The files

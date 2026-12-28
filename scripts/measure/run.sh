@@ -10,6 +10,9 @@
 #                                  groups of that size and read; FILE=<path>: another Parquet file read (the cases of rows alone)
 #   run.sh time end [name]         the last rows of the file of `time ord` (run that first), its rows turned round, and its order asked for the other
 #                                  way round: the engine, beside a reader told by hand to read from the end; with the ledger's peak
+#   run.sh time parts [name]       the file of `time ord` (run that first) cut into several, each saying its order, the table opened anew by every run:
+#                                  small queries, and what its order is of use to; PARTS=1,16,64 files, FILEROWS=0,2000 rows each (0: all rows shared
+#                                  out); FOOTERS=1: the footers of all files read before the query is planned
 #   run.sh time mj [name]          lineitem joined with orders by the order key, both files saying that order: hashed and merged
 #                                  (one plan; EngineOptions.Merge alone differs), from the files and from memory, with the ledger's peak
 #   run.sh time mjs [shape]        two tables of ROWS rows held in memory in the order of their key, joined by it: hashed and merged, in turn in one

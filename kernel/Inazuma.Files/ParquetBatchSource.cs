@@ -14,7 +14,7 @@ namespace Kaminari.Inazuma.Files;
 /// </summary>
 /// <param name="name">The table's name.</param>
 /// <param name="dataset">The files; the caller's.</param>
-/// <param name="declaredOrder">What is made of the order one file declares of its rows: trusted, as readers of such declarations do, unless said otherwise.</param>
+/// <param name="declaredOrder">What is made of the order the files declare of their rows: trusted, as readers of such declarations do, unless said otherwise.</param>
 internal sealed class ParquetBatchSource(string name, ParquetDataset dataset, DeclaredOrder declaredOrder = DeclaredOrder.Trust) : IBatchSource, ISourceStatistics, IColumnStatisticsSource, ISourceOrdering
 {
     private readonly ParquetDatasetStatistics _statistics = new(dataset);
@@ -35,10 +35,10 @@ internal sealed class ParquetBatchSource(string name, ParquetDataset dataset, De
     public FSharpOption<Tuple<LiteralValue, LiteralValue>>? TryGetColumnRange(string column) => _statistics.TryGetColumnRange(column);
 
     /// <summary>
-    /// The order one file's rows come in, where it declares one that its footer proves of the whole file and a read can check
-    /// (<see cref="ParquetDataset.CheckedOrder"/>): the keys that are columns of the table. The declaration is trusted, or a read the plan leans on it
+    /// The order the rows come in, where every file declares one that its footer proves of the whole file and a read can check, and the files follow
+    /// each other in it (<see cref="ParquetDataset.CheckedOrder"/>): the keys that are columns of the table. The declaration is trusted, or a read the plan leans on it
     /// for checks them (<see cref="DeclaredOrder.Check"/>), or it is ignored and no order said.
-    /// A key the footer counts no null of is in order with the nulls at either end, and said to be.
+    /// A key the footers count no null of is in order with the nulls at either end, and said to be.
     /// </summary>
     public FSharpList<Kaminari.Samidare.IR.ColumnOrder> RowOrder => field ??= ListModule.OfSeq((declaredOrder == DeclaredOrder.Ignore ? [] : dataset.CheckedOrder)
         .TakeWhile(key => _schema.GetFieldIndex(key.Path[0]) >= 0)
@@ -90,10 +90,10 @@ internal sealed class ParquetBatchSource(string name, ParquetDataset dataset, De
             SkipRows = read.SkipRows,
             FromEnd = read.FromEnd,
             MayEnd = read.MayEnd,
-            // A row group's rows are checked whole before the first of them is given; the footer's statistics order the row groups.
-            // Only the keys said: what the file declares behind them no plan leans on.
+            // A row group's rows are checked whole before the first of them is given; the footers' statistics order the row groups, and the files.
+            // Only the keys said: what the file declares behind them no plan leans on. (Asked where it is checked alone: the order of many files costs their footers.)
             VerifySortingColumns = checks,
-            SortingKeysVerified = RowOrder.Length,
+            SortingKeysVerified = checks ? RowOrder.Length : null,
             SortingBreakAdvice = $"a sort was left out of the query for it, a join merges its sides by it, or groups are made as its rows come. Open the table '{name}' with DeclaredOrder.Ignore to have the query run without it.",
         });
         // The reader gives them in the files' order, and with them the file's path and the rows' numbers where it has those.

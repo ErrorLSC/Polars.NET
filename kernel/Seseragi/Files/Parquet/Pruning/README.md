@@ -17,6 +17,7 @@ file metrics share it). Also here: the row orders a footer declares and proves. 
 | The rows of a row group its pages' column indexes keep | `PagePruning.Keep` |
 | The order a row group declares, by leaf path | `SortOrders.Declared` |
 | The order the footer proves for the whole file | `SortOrders.Proven` (`ParquetMetadata.FileOrder`) |
+| Whether one file's rows come behind another's on a key | `SortOrders.Between` |
 
 ## Statistics rules
 

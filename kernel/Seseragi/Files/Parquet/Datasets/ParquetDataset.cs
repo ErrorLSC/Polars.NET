@@ -5,6 +5,7 @@ using Apache.Arrow;
 using Kaminari.Sazanami.Arrow.Compute;
 using Apache.Arrow.Types;
 using Kaminari.Seseragi.Files.IO;
+using Kaminari.Seseragi.Files.Parquet.Metadata;
 using Kaminari.Seseragi.Files.Parquet.Schema;
 using static Kaminari.Sazanami.Concurrency.DualMode;
 using Kaminari.Sazanami.Arrow.TypeSystem;
@@ -180,36 +181,89 @@ public sealed class ParquetDataset : IDisposable, IAsyncDisposable
 
     /// <summary>
     /// The order all the dataset's rows come in, as a read that checks declared orders
-    /// (<see cref="ParquetReadOptions.VerifySortingColumns"/>) proves it: of a dataset of one file whose columns are that
-    /// file's own (none given, none matched by field id or without case), the leading keys of the file's proven order
+    /// (<see cref="ParquetReadOptions.VerifySortingColumns"/>) proves it. Of one file: the leading keys of its proven order
     /// (<see cref="ParquetMetadata.FileOrder"/>: the row groups follow each other by their statistics) that are columns
     /// themselves and that the check reads in every row group (it fails the read where a row group's rows do not
     /// follow them), up to the first that a partition column of its name stands in for (the dataset's column is then no
-    /// column of the file). Empty for every other dataset: files have no order among themselves.
+    /// column of the file). Of several: the leading keys that is so of in each (files without rows aside), held in the dataset's
+    /// type, where each file's rows come behind those of the file before it by their statistics on the first key; where
+    /// two files tie there, that key alone. Empty where columns are given, or matched by field id or without case (they are
+    /// not the files' own), of files not listed in that order, and of more than <see cref="ParquetDatasetStatistics.MostFooters"/>.
     /// </summary>
-    internal IReadOnlyList<ParquetSortingColumn> CheckedOrder => field ??= Checked();
+    /// <remarks>
+    /// Asked for the first time it reads the footers that are not at hand: the first two files' before the others', for most
+    /// datasets without an order show it there. A footer that cannot be read says no order: whoever reads that file is told.
+    /// </remarks>
+    internal IReadOnlyList<ParquetSortingColumn> CheckedOrder => (_order ??= Checked()).Keys;
 
-    private ParquetSortingColumn[] Checked()
+    /// <summary>Whether the footers prove that a key of <see cref="CheckedOrder"/> is null in no row: every row group that has rows counts its nulls, and counts none.</summary>
+    internal bool HoldsNoNull(ParquetSortingColumn key) => (_order ??= Checked()).WithoutNulls.Contains(key);
+
+    private ProvenOrder? _order;
+
+    private sealed record ProvenOrder(ParquetSortingColumn[] Keys, ParquetSortingColumn[] WithoutNulls)
     {
-        if (Files.Count != 1 || Options.Schema is not null || Projection is not null || Footer(0) is not { Thrift: { } meta } footer) return [];
-        IReadOnlyList<ParquetSortingColumn> proven = footer.FileOrder;
-        if (proven.Count == 0) return [];
-        try
-        {
-            ColumnMapping[] all = (meta.Shape ?? SchemaShape.Of(meta)).Mapping(DefaultRead).Columns;
-            return [.. proven.Take(Reading.SortingChecks.CheckedColumns(meta, all, proven.Count)).TakeWhile(key => Partitions?.IndexOf(key.Path[0]) is not >= 0)];
-        }
-        catch (ParquetFormatException)
-        {
-            return []; // a schema no read gets past
-        }
+        public static readonly ProvenOrder None = new([], []);
     }
 
-    /// <summary>
-    /// Whether the footer proves that a key of <see cref="CheckedOrder"/> is null in no row of the file: every row group that has rows counts its nulls, and counts none.
-    /// </summary>
-    internal bool HoldsNoNull(ParquetSortingColumn key) => Footer(0) is { } footer
-        && footer.RowGroups.All(g => g.RowCount == 0 || g.Columns.FirstOrDefault(c => c.Path.SequenceEqual(key.Path)) is { Statistics.NullCount: 0 });
+    private ProvenOrder Checked()
+    {
+        int count = Files.Count;
+        if (count > ParquetDatasetStatistics.MostFooters || Options.Schema is not null || Projection is not null) return ProvenOrder.None;
+        ParquetSortingColumn[]? keys = null;
+        HashSet<ParquetSortingColumn> nullable = [];
+        ParquetMetadata? before = null;
+        var footers = new ParquetMetadata?[count];
+        try
+        {
+            for (int from = 0, to = 1; from < count; (from, to) = (to, from == 0 ? Math.Min(2, count) : count))
+            {
+                for (int i = from; i < to; i++) footers[i] = Footer(i);
+                DualMode.Sync(ReadFootersAsync(Store, [.. Files], footers, Footers, Interner, Options.Decryption, useAsync: false, default, [.. Enumerable.Range(from, to - from)], Options.FooterCache));
+                for (int i = from; i < to; i++)
+                {
+                    ParquetMetadata footer = footers[i]!;
+                    if (footer.Thrift is null) return ProvenOrder.None;
+                    if (footer.RowGroups.All(static g => g.RowCount == 0)) continue;
+                    ParquetSortingColumn[] own = OrderOf(footer);
+                    keys = keys is null ? own : [.. keys.Zip(own).TakeWhile(static k => k.First.Equals(k.Second)).Select(static k => k.First)];
+                    if (keys.Length > 0 && before is not null)
+                    {
+                        keys = Pruning.SortOrders.Between(before.Thrift!, footer.Thrift, keys[0]) switch
+                        {
+                            < 0 => keys,
+                            0 => keys[..1],
+                            _ => [],
+                        };
+                    }
+                    if (keys.Length == 0) return ProvenOrder.None;
+                    nullable.UnionWith(keys.Where(key => !HoldsNoNull(footer, key)));
+                    before = footer;
+                }
+            }
+        }
+        catch (Exception)
+        {
+            return ProvenOrder.None; // the read that comes to the file fails, naming it; one that does not is not kept from its rows
+        }
+        return keys is null ? ProvenOrder.None : new(keys, [.. keys.Where(key => !nullable.Contains(key))]);
+
+        static bool HoldsNoNull(ParquetMetadata footer, ParquetSortingColumn key) =>
+            footer.RowGroups.All(g => g.RowCount == 0 || g.Columns.FirstOrDefault(c => c.Path.SequenceEqual(key.Path)) is { Statistics.NullCount: 0 });
+    }
+
+    // The keys one file's rows come sorted by, as far as a read checks them and they are the dataset's columns as the file holds them.
+    private ParquetSortingColumn[] OrderOf(ParquetMetadata footer)
+    {
+        IReadOnlyList<ParquetSortingColumn> proven = footer.FileOrder;
+        if (proven.Count == 0) return [];
+        FileMetaData meta = footer.Thrift!;
+        ColumnMapping[] all = (meta.Shape ?? SchemaShape.Of(meta)).Mapping(DefaultRead).Columns;
+        return [.. proven.Take(Reading.SortingChecks.CheckedColumns(meta, all, proven.Count)).TakeWhile(key => Partitions?.IndexOf(key.Path[0]) is not >= 0 && AsHeld(key.Path[0]))];
+
+        // (Of several files one may hold a column in another type than the dataset has it in.)
+        bool AsHeld(string name) => Files.Count == 1 || FileSchema.GetFieldByName(name) is { } field && ArrowTypes.SameType(field.DataType, all.First(c => c.Field.Name == name).Field.DataType);
+    }
 
     /// <summary>The footers kept between reads.</summary>
     internal KeptFooters Footers { get; }

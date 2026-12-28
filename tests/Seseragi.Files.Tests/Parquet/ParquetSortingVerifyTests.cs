@@ -5,6 +5,7 @@ using Kaminari.Samidare.IR;
 using Kaminari.Sazanami.Arrow.Builders;
 using Kaminari.Sazanami.Arrow.TypeSystem;
 using Kaminari.Sazanami.Rows;
+using Kaminari.Seseragi.Files;
 using Kaminari.Seseragi.Files.IO;
 using Kaminari.Seseragi.Files.Parquet;
 using Kaminari.Seseragi.Files.Parquet.Metadata;
@@ -544,8 +545,7 @@ public sealed class ParquetSortingVerifyTests
         Assert.Equal("a ASC NULLS LAST", Order(null, AbFile(keys, ([1, 2], ["y", "x"]), ([2, 4], ["b", "a"]))));
         Assert.Equal("", Order(null, AbFile(keys, ([3, 4], ["y", "x"]), ([1, 2], ["b", "a"]))));
         Assert.Equal("", Order(null, AbFile([], ([1, 2], ["y", "x"]))));
-        // Files have no order among themselves; columns given from outside, or matched without case, are not the file's own.
-        Assert.Equal("", Order(null, whole, whole));
+        // Columns given from outside, or matched without case, are not the file's own.
         Assert.Equal("", Order(new ParquetDatasetOptions { Schema = AB }, whole));
         Assert.Equal("", Order(new ParquetDatasetOptions { CaseInsensitiveNames = true }, whole));
         // Given columns with the footer at hand all the same (a file listed with its metadata).
@@ -575,6 +575,93 @@ public sealed class ParquetSortingVerifyTests
         // A struct's field is no column of the dataset.
         Assert.Equal("", Order(null, StructFile([1, 2, 9], [true, true, true])));
         using (var parquet = ParquetFile.Open(StructFile([1, 2, 9], [true, true, true]))) Assert.Equal("s.x ASC NULLS LAST", string.Join(", ", parquet.Metadata.FileOrder));
+    }
+
+    /// <summary>
+    /// The order of several files' rows: the keys every file proves of its own, where each file's rows come behind those of the one before
+    /// it by the footers. Behind it, the keys null in no row of any file.
+    /// </summary>
+    [Fact]
+    public void ADatasetOfSeveralFiles_HasTheirOrder_WhereTheyFollowEachOther()
+    {
+        static string Order(ParquetDatasetOptions? options, params byte[][] files)
+        {
+            var store = new MemoryFileStore();
+            foreach (var (i, file) in files.Index()) store.Add($"d/{i:000}.parquet", file);
+            using var dataset = ParquetDataset.Open("d/*.parquet", (options ?? new ParquetDatasetOptions()) with { Store = store });
+            return $"{string.Join(", ", dataset.CheckedOrder)}; {string.Join(", ", dataset.CheckedOrder.Where(dataset.HoldsNoNull).Select(static k => k.Path[0]))}";
+        }
+
+        const string Both = "a ASC NULLS LAST, b ASC NULLS LAST; a, b", First = "a ASC NULLS LAST; a", None = "; ";
+        ParquetSortingColumn[] keys = [Asc("a"), Asc("b")];
+        byte[] low = AbFile(keys, ([1, 2], ["x", "y"]), ([3, 4], ["x", "y"])), high = AbFile(keys, ([5, 9], ["a", "b"]));
+        Assert.Equal(Both, Order(null, low, high));
+        Assert.Equal(Both, Order(null, low, high, AbFile(keys, ([10, 10], ["a", "b"]))));
+        // Two files that tie on the first key are ordered by it alone; files not listed in the order have none, wherever among them it breaks.
+        Assert.Equal(First, Order(null, low, AbFile(keys, ([4, 5], ["a", "b"]))));
+        Assert.Equal(None, Order(null, high, low));
+        Assert.Equal(None, Order(null, low, high, AbFile(keys, ([8, 10], ["a", "b"]))));
+        Assert.Equal(None, Order(null, low, low));
+        // The other way round, and the end the nulls are at: only the last files may hold them there, and the first ones here.
+        Assert.Equal("a DESC NULLS LAST; a", Order(null, AbFile([Desc("a")], G(9, 8)), AbFile([Desc("a")], G(7, 5))));
+        Assert.Equal(None, Order(null, AbFile([Desc("a")], G(7, 5)), AbFile([Desc("a")], G(9, 8))));
+        Assert.Equal("a ASC NULLS LAST; ", Order(null, AbFile([Asc("a")], G(1, 2)), AbFile([Asc("a")], G(3, null)), AbFile([Asc("a")], G(null, null))));
+        Assert.Equal(None, Order(null, AbFile([Asc("a")], G(1, null)), AbFile([Asc("a")], G(3, 4))));
+        Assert.Equal("a ASC NULLS FIRST; ", Order(null, AbFile([Asc("a", nullsFirst: true)], G(null, 2)), AbFile([Asc("a", nullsFirst: true)], G(3, 4))));
+        // A null of a later file's alone.
+        Assert.Equal("a ASC NULLS LAST, b ASC NULLS LAST; a", Order(null, low, AbFile(keys, ([5, 9], ["a", null]))));
+        // The keys all of them declare; none where one declares none, or another first.
+        Assert.Equal(First, Order(null, low, AbFile([Asc("a")], ([5, 9], ["b", "a"]))));
+        Assert.Equal(First, Order(null, low, AbFile([Asc("a"), Desc("b")], ([5, 9], ["b", "a"]))));
+        Assert.Equal(None, Order(null, low, AbFile([], ([5, 9], ["a", "b"]))));
+        Assert.Equal(None, Order(null, low, AbFile([Asc("b")], ([5, 9], ["y", "z"]))));
+        // Statistics missing prove nothing, though one row group alone needs none.
+        Assert.Equal(None, Order(null, low, Write(AB, keys, [[Longs(5, 9), Strings("a", "b")]], new ParquetWriteOptions { Statistics = false })));
+        // Files without rows say nothing either way, wherever they stand.
+        byte[] empty = Write(AB, [], []);
+        Assert.Equal(Both, Order(null, empty, low, empty, high, empty));
+        Assert.Equal(None, Order(null, empty, empty));
+        // The columns lie elsewhere in a file: by their names. Or have another type there: the values are the dataset's then, not as the file holds them.
+        byte[] turned = Write(new([AB.FieldsList[1], AB.FieldsList[0]], null), keys, [[Strings("a", "b"), Longs(5, 9)]]);
+        Assert.Equal(Both, Order(null, low, turned));
+        var narrow = new Int32Array.Builder().Append(5).Append(9).Build(PooledArrowAllocator.Instance);
+        byte[] other = Write(new([new Field("a", Int32Type.Default, true), AB.FieldsList[1]], null), keys, [[narrow, Strings("a", "b")]]);
+        Assert.Equal(None, Order(null, low, other));
+        Assert.Equal(None, Order(new ParquetDatasetOptions { SchemaMode = DatasetSchemaMode.UnionByName }, low, other));
+        Assert.Equal(Both, Order(new ParquetDatasetOptions { SchemaMode = DatasetSchemaMode.UnionByName }, low, turned));
+        // A later key of another type ends the order before it.
+        var wide = new Int64Array.Builder().Append(1).Append(2).Build(PooledArrowAllocator.Instance);
+        var small = new Int32Array.Builder().Append(3).Append(4).Build(PooledArrowAllocator.Instance);
+        byte[] Pair(IArrowArray b, params long?[] a) => Write(new([AB.FieldsList[0], new Field("b", b.Data.DataType, true)], null), keys, [[Longs(a), b]]);
+        Assert.Equal(First, Order(null, Pair(wide, 1, 2), Pair(small, 5, 9)));
+        Assert.Equal(None, Order(new ParquetDatasetOptions { Schema = AB }, low, high));
+        // As many files as footers are read for it, and one more.
+        byte[][] many = [.. Enumerable.Range(0, 65).Select(static i => AbFile([Asc("a")], G(2 * i, 2 * i + 1)))];
+        Assert.Equal(First, Order(null, many[..64]));
+        Assert.Equal(None, Order(null, many));
+    }
+
+    /// <summary>What is read to tell the order of many files: no footer more where the first file says none, the second's where those two do not follow each other; one that cannot be read says none.</summary>
+    [Fact]
+    public void TheOrderOfFiles_ReadsNoMoreFootersThanItNeeds()
+    {
+        static (string Order, int Opened) Asked(params byte[][] files)
+        {
+            var held = new MemoryFileStore();
+            foreach (var (i, file) in files.Index()) held.Add($"d/{i:000}.parquet", file);
+            var store = new ParquetDatasetSchemaTests.CountingStore(held);
+            using var dataset = ParquetDataset.Open("d/*.parquet", new ParquetDatasetOptions { Store = store });
+            int before = store.Opened;
+            string order = string.Join(", ", dataset.CheckedOrder);
+            Assert.Equal(order, string.Join(", ", dataset.CheckedOrder));
+            return (order, store.Opened - before);
+        }
+
+        byte[][] files = [.. Enumerable.Range(0, 5).Select(static i => AbFile([Asc("a")], G(2 * i, 2 * i + 1)))];
+        Assert.Equal(("a ASC NULLS LAST", 4), Asked(files));
+        Assert.Equal(("", 0), Asked([AbFile([], G(0, 1)), .. files[1..]]));
+        Assert.Equal(("", 1), Asked([files[2], files[1], files[3], files[4]]));
+        Assert.Equal("", Asked([files[0], files[1], [1, 2, 3], files[3]]).Order);
     }
 
     private static long Count(ParquetDataset dataset, ParquetReadOptions options)

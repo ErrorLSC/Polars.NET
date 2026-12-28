@@ -19,7 +19,7 @@ public sealed class TurnedRowsTests
     private static readonly EngineOptions s_sorted = new(Merge: false, Group: false);
 
     /// <summary>How many sorts of a plan are such reads.</summary>
-    private static int Turned(LogicalPlan plan, IBatchSource[] sources)
+    internal static int Turned(LogicalPlan plan, IBatchSource[] sources)
     {
         return Count(PlanBinder.Bind(plan, [.. sources.Select(SourceBinding.NewTable)], null, null, true, true, out _, out _, out _, threads: true).Stages);
 

@@ -6,6 +6,7 @@ using Kaminari.Inazuma.Files;
 using Kaminari.Samidare;
 using Kaminari.Samidare.IR;
 using Kaminari.Sazanami.Data.Building;
+using Kaminari.Seseragi.Files.IO;
 using Kaminari.Seseragi.Files.Parquet;
 using Microsoft.FSharp.Collections;
 using Seseragi.Files.Tests;
@@ -612,9 +613,9 @@ public sealed class ParquetSourceTests : IDisposable
 
     private static string Lines(List<object?[]> rows) => string.Join("\n", rows.Select(static r => string.Join("|", r.Select(static v => v ?? "null"))));
 
-    /// <summary>One file says the keys it declares that its footer proves of all its rows and a read can check; several files, or columns given from outside, say none.</summary>
+    /// <summary>Files say the keys they declare that their footers prove of all the rows and a read can check; columns given from outside say none.</summary>
     [Fact]
-    public void OneFile_SaysTheOrderItsFooterProves()
+    public void Files_SayTheOrderTheirFootersProve()
     {
         Row[] rows = [.. Enumerable.Range(0, 2000).Select(static i => Tables.Random(new Random(i), 0) with { I = i, L = -i })];
         Row[] tied = [.. rows.Select(static r => r with { I = r.I / 3 })];
@@ -626,8 +627,11 @@ public sealed class ParquetSourceTests : IDisposable
             // Row groups that tie at a boundary follow each other by the first key alone.
             Assert.Equal("I asc no nulls", Said(Write("tied", tiedBatches, 1, Sorted(keys))));
             Assert.Equal("", Said(Write("undeclared", batches, 1)));
-            // Files have no order among themselves.
-            Assert.Equal("", Said(Write("several", batches, 3, Sorted(keys))));
+            // Files that follow each other are as one; not listed in the order, they have none.
+            Assert.Equal("I asc no nulls, L desc no nulls", Said(Write("several", batches, 3, Sorted(keys))));
+            batches.Reverse();
+            Assert.Equal("", Said(Write("backwards", batches, 3, Sorted(keys))));
+            batches.Reverse();
             // Columns given from outside are not the file's own: what is read under a name is then the dataset's to say.
             Write("given", batches, 1, Sorted(keys));
             using ParquetDataset given = ParquetDataset.Open(Path.Combine(_directory, "given"), new ParquetDatasetOptions { Schema = batches[0].Schema });
@@ -758,6 +762,100 @@ public sealed class ParquetSourceTests : IDisposable
         finally
         {
             foreach (RecordBatch batch in batches) batch.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// Files that follow each other in the order they declare are of use for all an order is: a sort by it left out, one the other way round read from the
+    /// end (a run of equal keys may lie in two files), a grouping done as the rows come, a join merged. The rows are those of the same table without an order.
+    /// </summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(4)]
+    public void FilesThatFollowEachOther_ServeSortsGroupingsAndJoins(int threads)
+    {
+        Random random = new(6);
+        Row[] rows = [.. Enumerable.Range(0, 3500).Select(i => Tables.Random(random, 0.2) with { I = i / 3, L = i })];
+        List<RecordBatch> batches = Batches(rows), fewer = Batches([.. rows.Where(static r => r.I % 4 == 1)]);
+        try
+        {
+            IBatchSource[] memory = [new MemoryBatchSource("rows", batches[0].Schema, batches), new MemoryBatchSource("few", batches[0].Schema, fewer)];
+            IBatchSource[] files = [Write($"many{threads}", batches, 4, Sorted(new ParquetSortingColumn("I"))), Write($"few{threads}", fewer, 2, Sorted(new ParquetSortingColumn("I")))];
+            Assert.All(files, static f => Assert.Equal("I asc no nulls", Said((ISourceOrdering)f)));
+            LogicalPlan some = LogicalPlan.NewFilter(Scan(), Bin(BinaryOp.Gt, Col("L"), Int(900)));
+            LogicalPlan counted = LogicalPlan.NewGroupBy(Scan(), ListModule.OfArray([Col("I")]),
+                ListModule.OfArray([Tuple.Create("n", ScalarExpr.NewAggregation(AggKind.Len, null, false)), Tuple.Create("most", ScalarExpr.NewAggregation(AggKind.Max, Col("L"), false))]), null, true);
+            (string What, LogicalPlan Plan, int Turned, int Grouped, int Merged)[] plans =
+            [
+                ("a sort", Sort(Scan(), ("I", false, true)), 0, 0, 0),
+                ("the first rows of one", LogicalPlan.NewLimit(Sort(some, ("I", false, true)), 1100, 900), 0, 0, 0),
+                ("a sort the other way round", Sort(Scan(), ("I", true, true)), 1, 0, 0),
+                ("the first rows of one the other way round", LogicalPlan.NewLimit(Sort(some, ("I", true, true)), 0, 1500), 1, 0, 0),
+                ("a grouping", counted, 0, 1, 0),
+                ("a join", LogicalPlan.NewJoin(Scan(), Scan(1), ListModule.OfArray([Col("I")]), ListModule.OfArray([Col("I")]), JoinKind.Left, null, JoinKeyCoalescing.KeepBoth, false, true), 0, 0, 1),
+            ];
+            foreach (var (what, plan, turned, grouped, merged) in plans)
+            {
+                IBatchSource[] read = merged > 0 ? files : [files[0]];
+                Assert.True(turned == TurnedRowsTests.Turned(plan, read), what);
+                CompiledQuery query = CompiledQuery.Create(plan, [.. read.Select(SourceBinding.NewTable)], new(BlockRows: 256, MorselRows: 1024, Threads: threads));
+                Assert.Equal((what, grouped, merged), (what, query.Grouped, query.Merged));
+                Assert.Equal(merged > 0 ? [0, 1] : [0], query.LeansOn);
+                using IBatchStream stream = query.Execute();
+                Assert.Equal(Lines(Run(plan, memory, threads)), Lines(Tables.Rows(stream)));
+            }
+        }
+        finally
+        {
+            foreach (RecordBatch batch in batches.Concat(fewer)) batch.Dispose();
+        }
+    }
+
+    /// <summary>The order of many files costs their footers: a plan that has no use for one does not ask for it.</summary>
+    [Fact]
+    public void APlanWithoutUseForAnOrder_DoesNotReadTheFootersForIt()
+    {
+        List<RecordBatch> batches = Batches([.. Enumerable.Range(0, 28_000).Select(static i => Tables.Random(new Random(i), 0) with { I = i })]);
+        try
+        {
+            Write("unasked", batches, 40, Sorted(new ParquetSortingColumn("I")));
+            foreach (var (plan, asks) in ((LogicalPlan, bool)[])[(LogicalPlan.NewLimit(Scan(), 0, 10), false), (LogicalPlan.NewLimit(Sort(Scan(), ("I", false, true)), 0, 10), true)])
+            {
+                OpenedStore store = new();
+                using ParquetDataset dataset = ParquetDataset.Open(Path.Combine(_directory, "unasked", "*.parquet"), new ParquetDatasetOptions { Store = store, MaxFilesInFlight = 2 }); // (else a store that is not local has files opened far ahead)
+                Assert.Equal(10, Run(plan, [new ParquetBatchSource("unasked", dataset)], 1).Count);
+                Assert.Equal(asks, store.Opened.Keys.Any(static path => path.EndsWith("039.parquet")));
+            }
+        }
+        finally
+        {
+            foreach (RecordBatch batch in batches) batch.Dispose();
+        }
+    }
+
+    /// <summary>The local files, with the paths of those opened.</summary>
+    private sealed class OpenedStore : IFileStore
+    {
+        private readonly LocalFileStore _files = new();
+
+        public System.Collections.Concurrent.ConcurrentDictionary<string, bool> Opened { get; } = [];
+
+        public bool CanList => true;
+
+        public IAsyncEnumerable<StoredFile> ListAsync(string prefix, bool recursive, CancellationToken cancellationToken = default) => _files.ListAsync(prefix, recursive, cancellationToken);
+
+        public ValueTask<StoredFile?> StatAsync(string path, CancellationToken cancellationToken = default) => _files.StatAsync(path, cancellationToken);
+
+        public ValueTask<IRandomAccess> OpenAsync(StoredFile file, CancellationToken cancellationToken = default)
+        {
+            Opened[file.Path] = true;
+            return _files.OpenAsync(file, cancellationToken);
+        }
+
+        public ValueTask<IRandomAccess?> OpenAsync(string path, CancellationToken cancellationToken = default)
+        {
+            Opened[path] = true;
+            return _files.OpenAsync(path, cancellationToken);
         }
     }
 

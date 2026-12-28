@@ -1,3 +1,4 @@
+using Kaminari.Sazanami.Arrow.TypeSystem;
 using Kaminari.Seseragi.Files.Parquet.Metadata;
 using Kaminari.Seseragi.Files.Parquet.Schema;
 using Kaminari.Seseragi.Files.Pruning;
@@ -6,7 +7,7 @@ namespace Kaminari.Seseragi.Files.Parquet.Pruning;
 
 /// <summary>
 /// The sort orders of a footer: what each row group declares (<c>sorting_columns</c>, an order of the rows within
-/// that row group) and what the footer proves of the whole file.
+/// that row group), what the footer proves of the whole file, and how one file's rows come behind another's.
 /// </summary>
 internal static class SortOrders
 {
@@ -87,6 +88,29 @@ internal static class SortOrders
             if (order == 0) proven = 1;
         }
         return proven == declared.Length ? declared : declared[..proven];
+    }
+
+    /// <summary>
+    /// How the last row of a file compares with the first one of the file read behind it on a key both are sorted by (first in
+    /// <see cref="Proven"/>'s order of each), as <see cref="Boundary"/> says it of row groups: by the statistics of the last row
+    /// group of the one and the first of the other that hold rows. Null, too, where the files hold the key in types that differ, or have no rows.
+    /// </summary>
+    /// <exception cref="ParquetFormatException">A schema or the key's type does not map.</exception>
+    public static int? Between(FileMetaData before, FileMetaData next, ParquetSortingColumn key)
+    {
+        if (Edge(before, key, last: true) is not (var domain, var a) || Edge(next, key, last: false) is not (var other, var b)) return null;
+        if (domain.Column.Stored != other.Column.Stored || !ArrowTypes.SameType(domain.Column.Type, other.Column.Type)) return null;
+        return Boundary(domain, new SortingColumn(0, key.Descending, key.NullsFirst), a, b);
+    }
+
+    // What the first or last row group with rows says of a column, with the rules its bounds follow; null where it says nothing.
+    private static (LeafDomain Domain, LeafStatistics Statistics)? Edge(FileMetaData meta, ParquetSortingColumn key, bool last)
+    {
+        RowGroup? group = last ? meta.RowGroups.LastOrDefault(static g => g.NumRows > 0) : meta.RowGroups.FirstOrDefault(static g => g.NumRows > 0);
+        ParquetSchemaTree tree = SchemaShape.Of(meta).Tree;
+        return group is not null && tree.Leaves.FirstOrDefault(l => l.Path.SequenceEqual(key.Path)) is { } leaf
+            && ParquetPruneColumns.Column(leaf, Defaults) is { } column && LeafDomain.Create(leaf.LeafIndex, column) is { } domain
+            && new RowGroupStatistics(group, FooterBounds.Of(meta, tree)).TryGet(leaf.LeafIndex, domain, out LeafStatistics statistics) ? (domain, statistics) : null;
     }
 
     private static readonly ParquetReadOptions Defaults = new();

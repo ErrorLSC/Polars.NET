@@ -21,7 +21,7 @@ it through its facade, `api/Kaminari`.
   numbers rounded to places, booleans as numbers, checked casts and checked counts under a guard, absolute values.
 * **Types:** every fixed-width Arrow type of up to 128 bits, strings, binaries and dictionaries of them.
 * **Files:** `kernel/Inazuma.Files` has Parquet files as a table (`ParquetBatchSource` over `Seseragi.Files`' datasets), with what their
-  footers say of rows and values for the optimizer, and of one file the order of its rows that the footer proves and a read can check.
+  footers say of rows and values for the optimizer, and the order of the rows, of one file or of several that follow each other, that the footers prove and a read can check.
 * **Everything else is refused before the first row is read**, by an `UnsupportedPlanException` that names every part of
   the plan the engine does not run. What it runs gives what the IR's semantics say (`kernel/Samidare/IR/SEMANTICS.md`).
 
@@ -300,8 +300,8 @@ batches (`IBatchStream`), read by awaiting or by waiting.
   Over the values of rows (`range(t.n)`) a series is an `Explode` of lists of indices that are never made: the pipeline ends in how many
   each row has (`ExplodeEnd.Counts`), and the next one takes them a block at a time. As a value it is a list, of which a block holds 2^27 numbers.
   A series of dates is one of whole numbers with a projection on it (SEMANTICS.md, `ListIndices`).
-* **A source may say the order of its rows** (Samidare's `ISourceOrdering`: `ParquetBatchSource` of one file, `MemoryBatchSource` where its
-  caller says one), of a key without a null (as the file's footer or the batches count them) in order with the nulls at either end. The optimizer takes a Sort out by it (`SqlFrontend.Plan`, for a backend that
+* **A source may say the order of its rows** (Samidare's `ISourceOrdering`: `ParquetBatchSource` whose files declare one and follow each other in it, `MemoryBatchSource` where its
+  caller says one), of a key without a null (as the files' footers or the batches count them) in order with the nulls at either end. The optimizer takes a Sort out by it (`SqlFrontend.Plan`, for a backend that
   `ChecksSourceOrder`) and gives, with the plan, the slots of the sources it leaned on; `CompiledQuery.Create` takes them, and every run
   opens those sources with `SourceRead.InOrder`. What a table makes of a declared order is its `DeclaredOrder`: `Trust` it without a
   check (the default, as readers of such declarations do: a wrong one then gives wrong rows without a word), `Check` it, or `Ignore` it
