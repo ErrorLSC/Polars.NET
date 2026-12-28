@@ -313,12 +313,12 @@ public sealed class QueryTests
         Watched<Order> rows = new(Rows.Orders);
         Query<Order> orders = rows.AsQuery();
 
-        string engine = Refused(() => orders.Select(static x => int.Parse(x.Region)).ToList()).Message;
+        string engine = Refused(() => orders.Select(static x => decimal.Parse(x.Region)).ToList()).Message;
         Assert.Contains("the engine does not run this part of its plan yet", engine);
-        Assert.Contains("str_to_integer(col(\"Region\")", engine);
+        Assert.Contains("str_to_decimal(col(\"Region\")", engine);
         Assert.Contains("AsEnumerable()", engine);
 
-        string two = Refused(() => orders.Where(static x => int.Parse(x.Item!) > 0).Select(static x => int.Parse(x.Region)).ToList()).Message;
+        string two = Refused(() => orders.Where(static x => decimal.Parse(x.Item!) > 0).Select(static x => decimal.Parse(x.Region)).ToList()).Message;
         Assert.Contains("these 2 parts", two);
         Assert.Contains("col(\"Item\")", two);
         Assert.Contains("col(\"Region\")", two);
@@ -459,7 +459,7 @@ public sealed class QueryTests
         Assert.Equal(Rows.Orders.Count(static x => x.Customer is > 10 and < 40), query.ToList().Count);
         Assert.Equal((1, 1), (customers.Enumerations, customers.Disposals));
         // Refused, and nothing read of it.
-        Refused(() => Rows.Orders.AsQuery().Join(old, static x => x.Customer, static y => y.Id, static (x, y) => int.Parse(x.Region)).ToList());
+        Refused(() => Rows.Orders.AsQuery().Join(old, static x => x.Customer, static y => y.Id, static (x, y) => decimal.Parse(x.Region)).ToList());
         Assert.Equal(1, customers.Enumerations);
     }
 }

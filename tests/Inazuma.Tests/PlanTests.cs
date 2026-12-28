@@ -128,6 +128,9 @@ public sealed partial class PlanTests
                 {
                     // Counted from the end: of fewer rows, those before the first are counted and not there.
                     int first = model.Rows.Count - ++offset;
+                    // (Or turned round, or without the last ones.)
+                    if (count % 3 == 0) return (LogicalPlan.NewReverse(plan), model with { Rows = [.. Enumerable.Reverse(model.Rows)] });
+                    if (count % 3 == 1) return (LogicalPlan.NewSkipLast(plan, (uint)offset), model with { Rows = [.. model.Rows.SkipLast(offset)] });
                     return (LogicalPlan.NewLimit(plan, -offset, (uint)count), model with { Rows = [.. model.Rows.Skip(first).Take(count + Math.Min(first, 0))] });
                 }
                 return (LogicalPlan.NewLimit(plan, offset, (uint)count), model with { Rows = [.. model.Rows.Skip(offset).Take(count)] });
@@ -406,9 +409,10 @@ public sealed partial class PlanTests
     {
         ScalarExpr upper = ScalarExpr.NewFunction(ScalarFunction.ToTitlecase, ListModule.OfArray([Col("T")]), LogicalTypes.String);
         ScalarExpr middle = ScalarExpr.NewAggregation(AggKind.NewQuantile(0.5, QuantileMethod.Nearest), Col("L"), false);
-        LogicalPlan plan = LogicalPlan.NewReverse(
+        LogicalPlan plan = LogicalPlan.NewUnpivot(
             WithColumns(LogicalPlan.NewFilter(Scan(), Bin(BinaryOp.Eq, upper, Lit(LiteralValue.NewString("A")))),
-                ("middle", middle), ("ok", Col("I")), ("mixed", Bin(BinaryOp.Add, Col("I"), Col("L"))), ("none", Col("nothing"))));
+                ("middle", middle), ("ok", Col("I")), ("mixed", Bin(BinaryOp.Add, Col("I"), Col("L"))), ("none", Col("nothing"))),
+            ListModule.OfArray(["I"]), ListModule.OfArray(["L"]), "variable", "value");
         var refused = Assert.Throws<UnsupportedPlanException>(() => CompiledQuery.Create(plan, [SourceBinding.NewTable(NoRows)]));
         Assert.Equal(5, refused.Parts.Count);
         Assert.Contains("to_titlecase", refused.Parts[0]);
@@ -417,8 +421,8 @@ public sealed partial class PlanTests
         Assert.StartsWith("WithColumns: Quantile", refused.Parts[1]);
         Assert.Contains("(over Int32, Int64)", refused.Parts[2]);
         Assert.Contains("there is no column 'nothing'", refused.Parts[3]);
-        Assert.Equal("Reverse: the operator", refused.Parts[4]);
-        Assert.Contains("- Reverse", refused.Message);
+        Assert.Equal("Unpivot: the operator", refused.Parts[4]);
+        Assert.Contains("- Unpivot", refused.Message);
     }
 
     [Fact]

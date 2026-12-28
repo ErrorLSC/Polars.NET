@@ -9,14 +9,14 @@ namespace Kaminari.Inazuma.Execution;
 /// <summary>A column of the rows a stage keeps: its register, and its type in the batch they are gathered in.</summary>
 internal readonly record struct KeptColumn(int Register, IArrowType Type);
 
-/// <summary>All rows as they come, in order: for several stages to read, or for one that numbers them.</summary>
-internal sealed class KeepSink(KeptColumn[] columns, IReadOnlySet<int>? read = null) : StageSink
+/// <summary>All rows as they come, in order: for several stages to read, or for one that numbers them; or, <paramref name="turned"/>, from the last to the first.</summary>
+internal sealed class KeepSink(KeptColumn[] columns, bool turned = false, IReadOnlySet<int>? read = null) : StageSink
 {
     private readonly KeptColumn[] _inputs = [.. columns.Where((_, c) => read?.Contains(c) != false).DistinctBy(static c => c.Register)];
 
     public override int[] Inputs => field ??= KeptColumns.Registers(_inputs);
 
-    public override StageSink Pruned(IReadOnlySet<int> read) => new KeepSink(columns, read);
+    public override StageSink Pruned(IReadOnlySet<int> read) => new KeepSink(columns, turned, read);
 
     public override IGathering Start() => new Gathering(this);
 
@@ -26,11 +26,13 @@ internal sealed class KeepSink(KeptColumn[] columns, IReadOnlySet<int>? read = n
     {
         public override IRowBlocks Finish(int threads, StopFlag stop)
         {
-            IRowBlocks rows = KeptPieces.Of(Rows.TakePieces(), sink.Positions(), threads);
+            IRowBlocks rows = KeptPieces.Of(Rows.TakePieces(), sink.Positions(), threads, sink.Turned);
             Dispose();
             return rows;
         }
     }
+
+    private bool Turned => turned;
 
     /// <summary>For each column its place among the inputs; -1 where it is not read.</summary>
     private int[] Positions() => KeptColumns.Places(columns, Inputs, read);

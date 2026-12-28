@@ -5,7 +5,6 @@ Count by a user method	Method	Filter: UDF:Twice(col("Quantity")) (over Int32)
 First of groups themselves	Elements	groups of rows (IGrouping)
 MaxBy a user method	Method	Sort: UDF:Twice(col("Quantity")) (over Int32)
 aggregate by	Elements	pairs of a key and what its rows fold to (AggregateBy)
-append	Engine	Project: Scan column 'value' of type Unknown
 chunk	Elements	chunks of rows (arrays)
 group join groups	ClientEvaluation	Failed projection bindings
 groups themselves	Elements	groups of rows (IGrouping)
@@ -13,12 +12,6 @@ list Except	ClientEvaluation	a step of it is not one the engine has, or reads wh
 list FirstOrDefault() of texts	Method	Project: UDF:FirstOrDefault(col("Names")) (over LargeList<StringView>)
 list Intersect	ClientEvaluation	a step of it is not one the engine has, or reads what an earlier such step made. The steps that are not the engine's
 list Union	ClientEvaluation	a step of it is not one the engine has, or reads what an earlier such step made. The steps that are not the engine's
-prepend	Engine	Project: Scan column 'value' of type Unknown
-reverse	Engine	Reverse: the operator
 select a user method	Method	Project: UDF:Twice(col("Quantity")) (over Int32)
-select int.Parse	Engine	Project: str_to_integer(CAST(col("Id") AS StringView), 10) (over Int32)
-skip last	Engine	SkipLast: the operator
-take range from the end	Engine	SkipLast: the operator
 where a user method	Method	Filter: UDF:Twice(col("Quantity")) (over Int32)
 where string.Compare	Method	Filter: UDF:Compare(col("Region")) (over StringView)
-zip	Engine	HorizontalConcat: the operator

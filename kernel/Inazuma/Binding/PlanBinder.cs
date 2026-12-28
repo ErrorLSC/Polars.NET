@@ -431,6 +431,25 @@ internal sealed partial class PlanBinder
                 return input with { Scope = new([.. input.Scope.Columns.Select(c => c with { Name = names.GetValueOrDefault(c.Name, c.Name) })]) };
             }
 
+            case LogicalPlan.SkipLast shorter:
+                return Node(shorter.input) is { } longer ? Behind(longer, new EndSink(Columns(longer), long.MaxValue, long.MaxValue, shorter.count)) : null;
+
+            case LogicalPlan.Reverse { input: LogicalPlan.Reverse twice }:
+                return Node(twice.input);
+
+            case LogicalPlan.Reverse turned:
+                return Node(turned.input) is { } forth ? Behind(forth, new KeepSink(Columns(forth), turned: true)) : null;
+
+            // The first rows of those turned round are the last ones, turned round: no more are held. And the last are the first.
+            case LogicalPlan.Limit { input: LogicalPlan.Reverse of, offset: >= 0, count: > 0 } firsts when firsts.offset <= int.MaxValue:
+                return Node(LogicalPlan.NewReverse(LogicalPlan.NewLimit(of.input, -(firsts.offset + firsts.count), firsts.count)));
+
+            case LogicalPlan.Limit { input: LogicalPlan.Reverse of, offset: < 0 } lasts when lasts.count >= -lasts.offset:
+                return Node(LogicalPlan.NewReverse(LogicalPlan.NewLimit(of.input, 0, (uint)-lasts.offset)));
+
+            case LogicalPlan.HorizontalConcat side:
+                return Node(BesideEachOther([.. side.inputs]));
+
             case LogicalPlan.Limit limit:
             {
                 if (Node(limit.input) is not { } input) return null;
@@ -547,6 +566,22 @@ internal sealed partial class PlanBinder
         if (rows is not null) rows.Draft.OwnsWindows = false; // others will read what it does
         _shared.Add(id, rows is null ? null : (rows, [.. rows.Draft.Columns]));
         return rows;
+    }
+
+    /// <summary>The rows of several plans side by side, the first ones, the second ones and so on, the shorter filled up with nulls: joined by their numbers, all of both sides.</summary>
+    private static LogicalPlan BesideEachOther(LogicalPlan[] inputs)
+    {
+        LogicalPlan all = inputs[0];
+        foreach (LogicalPlan next in inputs.AsSpan(1))
+        {
+            // (No column of a plan's has such a name.)
+            const string Left = "\0left row", Right = "\0right row";
+            LogicalPlan pairs = LogicalPlan.NewJoin(
+                LogicalPlan.NewWithRowIndex(all, Left, null), LogicalPlan.NewWithRowIndex(next, Right, null),
+                ListModule.OfArray([ScalarExpr.NewColumn(Left)]), ListModule.OfArray([ScalarExpr.NewColumn(Right)]), JoinKind.Full, null, JoinKeyCoalescing.Default, false, true);
+            all = LogicalPlan.NewProject(pairs, ListModule.OfSeq(SchemaInference.inferPlanSchema(all).Fields.Concat(SchemaInference.inferPlanSchema(next).Fields).Select(static f => Tuple.Create(f.Name, ScalarExpr.NewColumn(f.Name)))));
+        }
+        return all;
     }
 
     /// <summary>The rows of <paramref name="left"/>, then those of <paramref name="right"/>, as columns of <paramref name="schema"/>.</summary>
@@ -760,9 +795,6 @@ internal sealed partial class PlanBinder
         LogicalPlan.JoinAsOf => "JoinAsOf",
         LogicalPlan.Lateral => "Lateral",
         LogicalPlan.Unpivot => "Unpivot",
-        LogicalPlan.Reverse => "Reverse",
-        LogicalPlan.SkipLast => "SkipLast",
-        LogicalPlan.HorizontalConcat => "HorizontalConcat",
         _ => "An unknown node",
     };
 }

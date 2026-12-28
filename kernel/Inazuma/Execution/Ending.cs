@@ -5,24 +5,24 @@ using Kaminari.Sazanami.Blocks;
 namespace Kaminari.Inazuma.Execution;
 
 /// <summary>
-/// Rows counted from the end, in order: of the last <paramref name="last"/> rows the first <paramref name="count"/>. Where there are fewer,
+/// Rows counted from the end, in order: of the last <paramref name="last"/> rows the first <paramref name="count"/>, but none of the last <paramref name="without"/>. Where there are fewer,
 /// those that would lie before the first row are counted too and not there (the third from the end of two rows is none). No more than
 /// the last rows are held, and up to some pieces before them (<see cref="Gathering"/>).
 /// </summary>
-internal sealed class EndSink(KeptColumn[] columns, long last, long count, IReadOnlySet<int>? read = null) : StageSink
+internal sealed class EndSink(KeptColumn[] columns, long last, long count, long without = 0, IReadOnlySet<int>? read = null) : StageSink
 {
     private readonly KeptColumn[] _inputs = [.. columns.Where((_, c) => read?.Contains(c) != false).DistinctBy(static c => c.Register)];
 
     public override int[] Inputs => field ??= KeptColumns.Registers(_inputs);
 
-    public override StageSink Pruned(IReadOnlySet<int> read) => new EndSink(columns, last, count, read);
+    public override StageSink Pruned(IReadOnlySet<int> read) => new EndSink(columns, last, count, without, read);
 
-    public override IGathering Start() => new Gathering(this, last, count);
+    public override IGathering Start() => new Gathering(this, last, count, without);
 
     public override bool Merges => false;
 
     /// <summary>The rows from the end that are still among them, by the pieces they came in: a piece goes once enough rows came behind it.</summary>
-    private sealed class Gathering(EndSink sink, long last, long count) : IGathering, IOrderedSink
+    private sealed class Gathering(EndSink sink, long last, long count, long without) : IGathering, IOrderedSink
     {
         private readonly RowGatherer _rows = new(sink._inputs, KeptPieces.MostRows, inPieces: true);
 
@@ -48,8 +48,8 @@ internal sealed class EndSink(KeptColumn[] columns, long last, long count, IRead
 
         public IRowBlocks Finish(int threads, StopFlag stop)
         {
-            long held = _rows.Count, first = held - last; // (rows were let go of only where more than the last ones are held: before the first row there is then none)
-            IRowBlocks rows = KeptPieces.Of(Cut(_rows.TakePieces(), Math.Clamp(first, 0, held), Math.Clamp(first + Math.Min(count, last), 0, held)), sink.Positions(), threads);
+            long held = _rows.Count, first = last == long.MaxValue ? 0 : held - last; // (rows were let go of only where more than the last ones are held: before the first row there is then none)
+            IRowBlocks rows = KeptPieces.Of(Cut(_rows.TakePieces(), Math.Clamp(first, 0, held), Math.Clamp(Math.Min(first + Math.Min(count, last), held - without), 0, held)), sink.Positions(), threads);
             Dispose();
             return rows;
         }

@@ -52,6 +52,18 @@ let ``Limit takes count rows after offset`` () =
     Conformance.rowsInOrder t (ids (LogicalPlan.Limit(t.Scan left, 1L, 2u))) [ [ 2L ]; [ 3L ] ]
 
 [<Fact>]
+let ``Rows turned round are the last first, whichever a limit takes of them`` () =
+    let t = Tables()
+    let turned = LogicalPlan.Reverse(t.Scan left)
+    let all: obj list list = [ [ 5L ]; [ 4L ]; [ 3L ]; [ 2L ]; [ 1L ] ]
+    Conformance.rowsInOrder t (ids turned) all
+    for offset in 0 .. 5 do
+        for taken in 1 .. 6 do
+            Conformance.rowsInOrder t (ids (LogicalPlan.Limit(turned, int64 offset, uint32 taken))) (all |> List.skip offset |> List.truncate taken)
+    for last in 1 .. 6 do
+        Conformance.rowsInOrder t (ids (LogicalPlan.Limit(turned, -(int64 last), uint32 last))) (all |> List.skip (max 0 (5 - last)))
+
+[<Fact>]
 let ``Limit from the end counts the rows missing before the first`` () =
     let t = Tables()
     let ofTwo (offset: int64) (count: uint32) = ids (LogicalPlan.Limit(LogicalPlan.Limit(t.Scan left, 0L, 2u), offset, count))

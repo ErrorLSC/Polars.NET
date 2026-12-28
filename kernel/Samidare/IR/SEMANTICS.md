@@ -268,7 +268,8 @@ The flag is always explicit. A backend never chooses it.
 - an index out of range (`ListGet`, `SeriesGet`);
 - a key a map lacks (`MapGet`), and every map function of a null map (`MapGet`, `MapContainsKey`, `MapLen`, `MapKeys`,
   `MapValues`);
-- a failed parse (`StrToDate`, `StrToInteger`).
+- a failed parse (`StrToDate`, `StrToInteger`: digits behind a sign or none, of the base it is given, without white space;
+  a number beyond the type fails too).
 
 **Maps.** A map value holds entries in order; a key is never null and a null key is never found: `MapGet` of a null
 key is null, `MapContainsKey` of one is false (null for a null map). `MapGet` finds a
@@ -497,6 +498,9 @@ skipped.
 **Order is kept unless a node says otherwise.**
 
 - `Filter`, `Project`, `WithColumns`, `Rename`, `WithRowIndex` and `Explode` keep input order.
+- `Reverse` gives the rows from the last to the first, `SkipLast` all but the last `count` (none, where there are no more).
+- `HorizontalConcat` puts the first rows of its inputs side by side, then the second ones and so on; the columns of an
+  input that has ended are null. No two of its inputs have a column of the same name.
 - `Sort` is stable. `NullsLast` places nulls. With `AllowUnstableOrdering`, the order of tied rows is unspecified, so the order of a sort's input is not
   observed and the optimizer may reorder the joins and groupings beneath it.
 - `Union` lists the left rows, then the right. Its inputs have the same column names, which a backend matches by

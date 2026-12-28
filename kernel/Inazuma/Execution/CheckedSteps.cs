@@ -141,6 +141,16 @@ internal sealed unsafe class TextCastStep(int target, int source, IArrowType typ
     }
 }
 
+/// <summary>The strings of a register read as whole numbers written in digits (<see cref="TextBlocks.ReadDigits"/>), null where one is none.</summary>
+internal sealed unsafe class DigitsStep(int target, int source, IntegerType type) : MappingStep(target, source)
+{
+    protected override ColumnBlock Map(in ColumnBlock block, BlockScratch scratch)
+    {
+        ColumnBlock numbers = TextBlocks.ReadDigits(block, type, scratch, out ulong* failed);
+        return failed == null ? numbers : DecimalBlocks.Without(numbers, failed, scratch);
+    }
+}
+
 /// <summary>
 /// The values of a register, given on: one that is null on a row of <paramref name="active"/> where none of <paramref name="shown"/> is fails the query with
 /// <paramref name="message"/>, each "{}" in it the next one of those.

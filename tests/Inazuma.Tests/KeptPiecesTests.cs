@@ -23,7 +23,10 @@ public sealed class KeptPiecesTests
     [InlineData(new[] { 10, 12, 10 }, new[] { 10, 12, 10 })] // many rows each: as they are
     [InlineData(new[] { 3, 4, 9, 9, 9, 2 }, new[] { 16, 20 })] // few each: as many together as go into one of 20
     [InlineData(new[] { 3, 4, 30, 1, 2, 10, 9 }, new[] { 7, 30, 3, 10, 9 })] // those of few rows beside one another alone
-    public void PiecesOfFewRowsAreOne_TheOthersAreAsTheyWere(int[] lengths, int[] pieces)
+    [InlineData(new[] { 3, 4, 30, 1, 2, 10, 9 }, new[] { 9, 10, 3, 30, 7 }, true)] // from the last row to the first
+    [InlineData(new[] { 5 }, new[] { 5 }, true)]
+    [InlineData(new[] { 0 }, new[] { 0 }, true)]
+    public void PiecesOfFewRowsAreOne_TheOthersAreAsTheyWere(int[] lengths, int[] pieces, bool turned = false)
     {
         long before = NativeMemoryLedger.Bytes;
         int count = lengths.Sum();
@@ -34,7 +37,7 @@ public sealed class KeptPiecesTests
             List<RecordBatch> batches = [];
             foreach (int length in lengths) batches.Add(ArrowBatches.SliceShared(all.Schema, [.. all.Arrays], batches.Sum(static b => b.Length), length));
             int place = all.Schema.GetFieldIndex("I"), number = all.Schema.GetFieldIndex("L");
-            using IRowBlocks rows = KeptPieces.Of(batches, [number, place], threads: 4, leastRows: 10, mostRows: 20);
+            using IRowBlocks rows = KeptPieces.Of(batches, [number, place], threads: 4, turned, leastRows: 10, mostRows: 20);
             Assert.Equal(count, rows.Rows);
             using BlockScratch scratch = new();
             List<int> found = [];
@@ -46,8 +49,10 @@ public sealed class KeptPiecesTests
                 for (int row = start; row < end; row++)
                 {
                     Assert.Equal(end, Math.Min(count, rows.EndOfPiece(row)));
-                    Assert.Equal(row, rows.Block(1, row, 1, scratch).As<int>()[0]);
-                    Assert.Equal(3L * row, rows.Block(0, row, end - row, scratch).As<long>()[0]);
+                    int given = turned ? count - 1 - row : row;
+                    Assert.Equal(given, rows.Block(1, row, 1, scratch).As<int>()[0]);
+                    Assert.Equal(3L * given, rows.Block(0, row, end - row, scratch).As<long>()[0]);
+                    Assert.Equal(3L * (turned ? count - end : end - 1), rows.Block(0, row, end - row, scratch).As<long>()[end - row - 1]);
                 }
                 start = end;
             }

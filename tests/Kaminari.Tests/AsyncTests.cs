@@ -224,7 +224,7 @@ public sealed class AsyncTests
     public async Task WhatIsRefused_FailsTheTask()
     {
         Query<Order> orders = Rows.Orders.AsQuery();
-        await Assert.ThrowsAnyAsync<NotSupportedException>(() => orders.CountAsync(static x => int.Parse(x.Region) > 0));
+        await Assert.ThrowsAnyAsync<NotSupportedException>(() => orders.CountAsync(static x => decimal.Parse(x.Region) > 0));
         await Assert.ThrowsAnyAsync<NotSupportedException>(() => orders.GroupBy(static x => x.Region).ToListAsync());
         Assert.Contains("Start it with AsQuery()", (await Assert.ThrowsAsync<InvalidOperationException>(() => Rows.Orders.AsQueryable().CountAsync())).Message);
         await Assert.ThrowsAsync<ArgumentNullException>(() => orders.CountAsync(null!));

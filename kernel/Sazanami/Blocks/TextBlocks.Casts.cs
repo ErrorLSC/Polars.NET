@@ -237,6 +237,22 @@ internal static unsafe partial class TextBlocks
         _ => throw new ArgumentException($"{type.Name} values are not read from text."),
     };
 
+    /// <summary>
+    /// The strings of <paramref name="texts"/> as whole numbers of <paramref name="type"/> written in digits alone, behind a sign or none (no point, no
+    /// exponent, no space): <paramref name="failed"/> has the rows of those that are none, or beyond the type.
+    /// </summary>
+    public static ColumnBlock ReadDigits(in ColumnBlock texts, IntegerType type, BlockScratch scratch, out ulong* failed) => type switch
+    {
+        Int8Type => ReadOf<sbyte, DigitsRead<sbyte>>(texts, default, scratch, out failed),
+        UInt8Type => ReadOf<byte, DigitsRead<byte>>(texts, default, scratch, out failed),
+        Int16Type => ReadOf<short, DigitsRead<short>>(texts, default, scratch, out failed),
+        UInt16Type => ReadOf<ushort, DigitsRead<ushort>>(texts, default, scratch, out failed),
+        Int32Type => ReadOf<int, DigitsRead<int>>(texts, default, scratch, out failed),
+        UInt32Type => ReadOf<uint, DigitsRead<uint>>(texts, default, scratch, out failed),
+        Int64Type => ReadOf<long, DigitsRead<long>>(texts, default, scratch, out failed),
+        _ => ReadOf<ulong, DigitsRead<ulong>>(texts, default, scratch, out failed),
+    };
+
     /// <summary>A value read from text.</summary>
     private interface IRead<T> where T : unmanaged
     {
@@ -252,6 +268,15 @@ internal static unsafe partial class TextBlocks
 
     /// <summary>Whether <paramref name="text"/> is a number whose value is whole (<c>12</c>, <c>1e3</c>, <c>1.0</c>), whatever the range of a type.</summary>
     public static bool IsWhole(ReadOnlySpan<byte> text) => IsDigits(text) || DecimalText.TryParse(text, 38, 0, out _);
+
+    private readonly struct DigitsRead<T> : IRead<T> where T : unmanaged, IBinaryInteger<T>
+    {
+        public bool TryRead(ReadOnlySpan<byte> text, out T value)
+        {
+            value = default;
+            return IsDigits(text) && T.TryParse(text, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out value);
+        }
+    }
 
     private readonly struct WholeRead<T> : IRead<T> where T : unmanaged, IBinaryInteger<T>
     {

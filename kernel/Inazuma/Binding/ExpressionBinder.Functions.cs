@@ -140,6 +140,8 @@ internal sealed partial class ExpressionBinder
                 return Read(e, Trimmed(text), read, strict: false, node);
             case ScalarExpr.Function { func.IsCheckedCast: true, args: [var text, var guard], returnType: LogicalType.Arrow { arrowType: var read } } when IsTrue(guard) && IsText(text) && TextBlocks.Reads(read):
                 return Read(e, text, read, strict: true, node);
+            case ScalarExpr.Function { func.IsStrToInteger: true, args: [var text, ScalarExpr.Literal ten], returnType: LogicalType.Arrow { arrowType: IntegerType whole } } when IsText(text) && Whole(ten) is 10:
+                return Mapped(e, text, whole, node, (target, input) => new DigitsStep(target, input, whole));
             case ScalarExpr.Function { func: { IsToUpper: true } or { IsToLower: true } } f when f.args is [var text] && IsText(text):
                 return Mapped(e, text, TypeOf(text)!, node, (target, input) => new CaseStep(target, input, f.func.IsToLower ? TextCase.Lower : TextCase.Upper));
             case ScalarExpr.Function { func: { IsStrip: true } or { IsStripStart: true } or { IsStripEnd: true }, args: [var text, ScalarExpr.Literal { value: (LiteralValue.String or LiteralValue.Null) and var set }] } f when IsText(text):

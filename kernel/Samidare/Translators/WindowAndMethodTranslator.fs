@@ -438,6 +438,10 @@ module internal WindowAndMethodTranslator =
         (args: Expression list)
         : ScalarExpr option =
         let targetType = m.DeclaringType
+        // .NET's number styles take white space around the digits, and this of it alone.
+        let wholeNumber (text: ScalarExpr) (dtype: LogicalType) =
+            let trimmed = ScalarExpr.Function(ScalarFunction.Strip, [ text; ScalarExpr.Literal(LiteralValue.String "\t\n\011\012\r ") ], LogicalTypes.String)
+            ScalarExpr.Function(ScalarFunction.StrToInteger dtype, [ trimmed; ScalarExpr.Literal(LiteralValue.Int32 10) ], dtype)
 
         if isNull target && (m.Name = "Parse" || m.Name = "TryParse") then
             match args with
@@ -447,7 +451,7 @@ module internal WindowAndMethodTranslator =
                     if isIntegerType targetType then
                         match (LogicalTypes.tryOfClrType targetType) with
                         | Some dtype ->
-                            Some(ScalarExpr.Function(ScalarFunction.StrToInteger dtype, [ strS; ScalarExpr.Literal(LiteralValue.Int32 10) ], dtype))
+                            Some(wholeNumber strS dtype)
                         | None -> None
                     elif targetType = typeof<decimal> then
                         Some(ScalarExpr.Function(ScalarFunction.StrToDecimal, [ strS; ScalarExpr.Literal(LiteralValue.Int32 4) ], LogicalTypes.Decimal))
@@ -497,7 +501,7 @@ module internal WindowAndMethodTranslator =
 
                 match eval ctx strExpr, (LogicalTypes.tryOfClrType intType) with
                 | Some strS, Some dtype ->
-                    Some(ScalarExpr.Function(ScalarFunction.StrToInteger dtype, [ strS; ScalarExpr.Literal(LiteralValue.Int32 10) ], dtype))
+                    Some(wholeNumber strS dtype)
                 | _ -> None
 
             | "ToInt32" | "ToInt64" as convName, [ strExpr; baseExpr ] when strExpr.Type = typeof<string> ->

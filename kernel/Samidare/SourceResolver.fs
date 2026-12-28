@@ -123,14 +123,17 @@ module internal SourceResolver =
             | elemType -> Some(inMemoryPlan sources (snapshot values elemType) elemType)
         | _ -> None
 
-    /// Builds a 1-row InMemory scan from a single element (Append / Prepend).
+    /// Builds a scan of the one row of a single element (Append / Prepend): a table of the backend's where it binds
+    /// collections as such, else an InMemory one. None for a null.
     let singleRowPlan (sources: SourceRegistry) (elem: obj) (elemType: Type) : LogicalPlan option =
         if isNull elem then
             None
         else
             let rows = Array.CreateInstance(elemType, 1)
             rows.SetValue(elem, 0)
-            Some(inMemoryPlan sources rows elemType)
+            match CompilationScope.Current.Backend.TryBindExternalSource rows with
+            | Some table -> Some(tablePlan sources table)
+            | None -> Some(inMemoryPlan sources rows elemType)
 
     /// Resolves a sequence expression into a LogicalPlan:
     /// 1. Compiled queryables with a pure plan are grafted as IR subtrees (their sources join the registry).
