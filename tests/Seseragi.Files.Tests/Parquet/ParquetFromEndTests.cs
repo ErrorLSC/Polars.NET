@@ -151,6 +151,22 @@ public sealed class ParquetFromEndTests
         Assert.Equal(3, written);
     }
 
+    /// <summary>A long page is taken some thousand rows at a time: the rows are those of batches shorter than that, forward too.</summary>
+    [Theory]
+    [InlineData(ParquetPageVersion.V1, true)]
+    [InlineData(ParquetPageVersion.V2, false)]
+    public async Task LongPages_AreTakenInRuns(ParquetPageVersion version, bool dictionary)
+    {
+        using RecordBatch batch = ParquetWriteData.Wide(11, 9_000);
+        byte[] bytes = Write(batch, new ParquetWriteOptions { DataPageVersion = version, Dictionary = dictionary });
+        List<string> expected = Read(bytes, new() { BatchSize = 1_000 }).Rows;
+        Assert.Equal(expected, Read(bytes, new()).Rows);
+        // Rows a filter leaves out, picked from each run by the run's own bits.
+        ParquetReadOptions some = new() { Filter = ScalarExpr.NewUnary(UnaryOp.IsNotNull, ScalarExpr.NewColumn("i64")), FilterRows = true };
+        Assert.Equal(Read(bytes, some with { BatchSize = 1_000 }).Rows, Read(bytes, some).Rows);
+        await TurnedRound(bytes, new());
+    }
+
     /// <summary>A damaged file fails from the end where it fails forward, else gives the same rows: nothing is left unwritten.</summary>
     [Fact]
     public void DamagedFiles_FailAsTheyDoForward()

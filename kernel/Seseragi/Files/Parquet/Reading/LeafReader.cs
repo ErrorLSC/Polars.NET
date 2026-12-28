@@ -180,8 +180,16 @@ internal abstract class LeafReader : IDisposable
     /// <summary>Whether the kind writes its runs of rows last to first when asked (<see cref="FromEnd"/>).</summary>
     protected virtual bool LaysFromEnd => false;
 
-    /// <summary>The rows of a run from the end: what is not written past the caches is turned at its place, in the first-level cache still.</summary>
-    private const int RowsFromEnd = 2048;
+    /// <summary>
+    /// The rows of a flat column's page taken at a time: what lies between the page and the column (levels, indices, starts and
+    /// lengths) stays in the caches, however long the page. Measured at 16 threads against whole pages: files of DuckDB's and Polars',
+    /// their pages long, 0.71-0.83 of the time; ours and pyarrow's of numbers and dictionaries the same; at one thread all within 0.02. Anything from 2048 to
+    /// 16384 does as well, but for dictionaries at one thread (2048: 1.06).
+    /// </summary>
+    private const int RowsOfRun = 8192;
+
+    /// <summary>The same for byte arrays not of a dictionary, and for rows laid down from the end: what is not written past the caches is turned at its place, in the first-level cache still.</summary>
+    private const int RowsOfShortRun = 2048;
 
     /// <summary>The definition levels of the entries read into the current batch.</summary>
     public ReadOnlySpan<byte> BatchDefinitions => _batchDef.AsSpan(0, _batchCount);
@@ -450,10 +458,14 @@ internal abstract class LeafReader : IDisposable
     {
         int n = b - a;
         if (n == 0) return;
-        if (FromEnd && n > RowsFromEnd)
+        if (n > RowsOfShortRun && _maxRepetition == 0 && !_keepLevels)
         {
-            for (; a < b; a += RowsFromEnd) Consume(a, Math.Min(a + RowsFromEnd, b));
-            return;
+            int run = FromEnd || TakesByteArrays && !_fromDictionary ? RowsOfShortRun : RowsOfRun;
+            if (n > run)
+            {
+                for (; a < b; a += run) Consume(a, Math.Min(a + run, b));
+                return;
+            }
         }
         if (_keep is not null && ConsumeKept(a, n)) return;
         if (_bitLevels)
