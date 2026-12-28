@@ -366,6 +366,7 @@ internal sealed class BytePattern
         if (!pattern.AsSpan(at).StartsWith(Begins)) return null;
         int end = pattern.IndexOf(Ends, at, StringComparison.Ordinal), from = 0;
         if (end < 0) return null;
+        if (pattern[end - 1] == '-') return null; // (a range up to the first of a pair)
         string own = pattern[(at + 3)..end] + "]";
         bool[]? of = own == "[^]" ? [.. Enumerable.Repeat(true, 256)] : ClassAt(own, ref from);
         if (of is null || own != "[^]" && from != own.Length) return null;

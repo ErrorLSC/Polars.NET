@@ -73,6 +73,7 @@ public sealed class BytePatternTests
     [InlineData("(?<name>a)b")]
     [InlineData("")]
     [InlineData("^")]
+    [InlineData(@"(?:[^x-\uD800-\uDFFF]|[\uD800-\uDBFF][\uDC00-\uDFFF])+")]
     [InlineData("a**")]
     [InlineData("[a")]
     [InlineData("(a")]
