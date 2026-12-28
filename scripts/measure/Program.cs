@@ -909,6 +909,44 @@ else if (args[1] is "linq")
     Time("facade   count where", () => Kaminari.Linq.QueryExtensions.AsQuery(sales).Count(static s => s.Key % 16 == 0));
     Time("objects  count where", () => sales.Count(static s => s.Key % 16 == 0));
 }
+else if (args[1] is "scan")
+{
+    // Query.Scan<Format> over ROWS rows in four files of each format (written once, as this library writes them), every thread, the files in the page cache:
+    // opened anew by every run, as a user's program does.
+    int n = int.Parse(Environment.GetEnvironmentVariable("ROWS") ?? "2000000");
+    string root = Path.Combine(data, $"scan-{n}");
+    foreach (string format in (string[])["parquet", "ipc", "orc", "avro", "csv", "json"])
+    {
+        string folder = Path.Combine(root, format);
+        if (!Directory.Exists(folder))
+        {
+            string made = folder + ".part"; Directory.CreateDirectory(made);
+            for (int f = 0; f < 4; f++) SaleFiles.Write(format, Path.Combine(made, $"{f}.{format}"), [.. Enumerable.Range(f * (n / 4), n / 4).Select(static i => new Sale(i, i % 1000, i * 7919L % 10007 * 0.25, $"r{i % 7}"))]);
+            Directory.Move(made, folder);
+        }
+        Kaminari.Linq.Query<Sale> Scan() => format switch
+        {
+            "parquet" => Kaminari.Linq.Query.ScanParquet<Sale>(folder), "ipc" => Kaminari.Linq.Query.ScanIpc<Sale>(folder), "orc" => Kaminari.Linq.Query.ScanOrc<Sale>(folder),
+            "avro" => Kaminari.Linq.Query.ScanAvro<Sale>(folder), "csv" => Kaminari.Linq.Query.ScanCsv<Sale>(folder), _ => Kaminari.Linq.Query.ScanJson<Sale>(folder),
+        };
+        void Time(string name, Func<int> run)
+        {
+            name = $"{format,-8} {name}";
+            if (args.Length > 2 && !name.Contains(args[2])) return;
+            int rows = 0; var w = Stopwatch.StartNew(); while (w.Elapsed.TotalSeconds < 1.2) rows = run();
+            List<double> ts = []; w.Restart(); while (w.Elapsed.TotalSeconds < seconds || ts.Count < 5) { long t = Stopwatch.GetTimestamp(); run(); ts.Add(Stopwatch.GetElapsedTime(t).TotalMilliseconds); }
+            ts.Sort(); double m = ts[ts.Count / 2]; Console.WriteLine($"{name,-52} {m,9:F3} ms {m * 1e6 / n,7:F2} ns/row  ({rows} rows out)");
+        }
+        Time("opened", () => Scan().Expression is null ? 0 : 1);
+        Time("the first ten", () => Scan().Take(10).ToList().Count);
+        Time("the last by the file's order", () => Scan().Last().Id * 0 + 1);
+        Time("count", () => Scan().Count() * 0 + 1);
+        Time("filter 1 of 16, two columns", () => Scan().Where(static s => s.Key % 16 == 0).Select(static s => new KeyPrice(s.Key, s.Price)).ToList().Count);
+        Time("filter 1 of 1000, all columns", () => Scan().Where(static s => s.Key == 7).ToList().Count);
+        Time("1000 groups, a count and a sum", () => Scan().GroupBy(static s => s.Key).Select(static g => new KeySum(g.Key, g.Count(), g.Sum(static s => s.Price))).ToList().Count);
+        Time("joined with 1000 of its rows", () => Scan().Join(Scan().Where(static s => s.Id < 1000), static s => s.Id, static s => s.Id, static (a, b) => new { a.Id, b.Price }).ToList().Count);
+    }
+}
 #endif
 else if (args[1] is "nest") Nest.Run(data, args);
 else if (args[1] is "li")
@@ -1197,4 +1235,26 @@ sealed class Made(string name, long rows, int each) : IBatchSource, ISourceStati
 public sealed record Sale(int Id, int Key, double Price, string Region);
 public sealed record KeyPrice(int Key, double Price);
 public sealed record KeySum(int Key, int Count, double Sum);
+
+internal static class SaleFiles
+{
+    public static void Write(string format, string path, Sale[] rows)
+    {
+        switch (format)
+        {
+            case "parquet": { using var w = ParquetWriter<Sale>.Create(path); w.WriteRows(rows); break; }
+            case "csv": { using var w = Kaminari.Seseragi.Files.Csv.CsvWriter<Sale>.Create(path); w.WriteRows(rows); break; }
+            case "json": { using var w = Kaminari.Seseragi.Files.Json.JsonWriter<Sale>.Create(path); w.WriteRows(rows); break; }
+            case "ipc": { using var w = Kaminari.Seseragi.Files.Ipc.IpcWriter<Sale>.Create(path); w.WriteRows(rows); break; }
+            case "avro": { using var w = Kaminari.Seseragi.Files.Avro.AvroWriter<Sale>.Create(path); w.WriteRows(rows); break; }
+            default:
+            {
+                using Kaminari.Sazanami.Data.Building.ArrowRowBuilder<Sale> builder = new(); builder.AppendRange(rows);
+                using RecordBatch batch = builder.ExportBatch(); using FileStream file = File.Create(path);
+                using var w = Kaminari.Seseragi.Files.Orc.OrcWriter.Create(file, batch.Schema); w.Write(batch); w.Complete();
+                break;
+            }
+        }
+    }
+}
 #endif

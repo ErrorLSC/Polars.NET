@@ -18,6 +18,21 @@ record Order(int Id, string Region, decimal Amount, bool Paid);
 record Total(string Region, decimal Amount);
 ```
 
+Over files, of which a query reads the columns and rows it needs:
+
+```csharp
+using Kaminari.Linq;
+
+List<Total> totals = Query.ScanParquet<Sale>("sales/**/*.parquet")
+    .Where(s => s.Paid && s.Day >= new DateOnly(2024, 1, 1))
+    .GroupBy(s => s.Region)
+    .Select(g => new Total(g.Key, g.Sum(s => s.Amount)))
+    .ToList();
+
+record Sale(string Region, decimal Amount, DateOnly Day, bool Paid);
+record Total(string Region, decimal Amount);
+```
+
 ## Rules
 
 * **A query runs in the engine as a whole, or not at all.** What the engine cannot run is refused with a
@@ -33,6 +48,13 @@ record Total(string Region, decimal Amount);
   changed during a run fails it, as its enumerator would. The same of a collection a query joins or concatenates, and of a
   queryable of another provider (`list.AsQueryable()`), which is an enumerable here. A collection whose values the plan
   holds (`ids.Contains(x.Id)`), or one read inside a lambda, is read when the query is compiled.
+* **Files**: `Query.ScanParquet<T>`, `ScanCsv<T>`, `ScanJson<T>`, `ScanIpc<T>`, `ScanOrc<T>` and `ScanAvro<T>` (each with an `Async` form) take a file, a
+  directory or a glob, and the options of the format's dataset (`Seseragi.Files`). A member of `T` is the column of its name, in any case, or of the name its
+  `[JsonPropertyName]` gives; columns without a member are not read. No files, a member without a column, or a column whose values its member
+  cannot hold (`double` for an `int`) fails the `Scan` call; a number that widens (`int` for a `long`, a `decimal` or a `double`) is widened, and the query computes in the
+  members' types. Of CSV and JSON the values are read as the members' types, none guessed, and one that is not of its type fails the query; a JSON record may lack a field, which is
+  null. Times are in microseconds, those of a time zone in UTC for a `DateTime`. The keys of `key=value` directories are columns too. The list of files is that of the call; nothing is held
+  open, and there is nothing to dispose. An order a Parquet file declares of its rows is trusted. Rows in memory and files, of any formats, go together in one query.
 * **Columns** are the public readable properties of the row type, by `Sazanami/Data`'s rules (`ArrowRowBuilder<T>` in,
   `ArrowRowMapper<T>` out); a type that is a value (a number, a string) is one column named `value`.
 * **Semantics** are the IR's (`kernel/Samidare/IR/SEMANTICS.md`): the rows LINQ to Objects gives of the same rows, in
@@ -60,6 +82,7 @@ record Total(string Region, decimal Amount);
 | File | What it holds |
 |---|---|
 | `Linq/QueryExtensions.cs` | `AsQuery()`: the entry |
+| `Linq/Query.Scan.cs` | `Query.Scan...`: the entries over files (the tables: `kernel/Inazuma.Files`) |
 | `Linq/Query.cs` | `Query<T>` (an `IQueryable<T>`: compiles, refuses, binds, reads the rows) and its provider |
 | `Linq/GroupsQuery.cs`, `Linq/ChunksQuery.cs` | Queries whose elements are groups, or chunks: made of the engine's rows as they are read |
 | `Linq/Terminals.cs` | The queries that end in one value |
@@ -74,4 +97,4 @@ record Total(string Region, decimal Amount);
 `tests/Kaminari.Tests` (no Polars in it): `Shapes.cs` is a list of LINQ queries as users write them, each run by the
 facade and by LINQ to Objects; one that is refused is listed with its reasons in `refused.tsv`, which so says what is
 refused, no more and no less. `QueryTests.cs` has what the shapes cannot tell (when rows are enumerated and let go,
-failures, what a refusal says).
+failures, what a refusal says). `ScanShapeTests.cs` runs every shape again from files of each format; `ScanTests.cs` has the rules of columns, types, partitions and options.

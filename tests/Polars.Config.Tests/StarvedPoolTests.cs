@@ -84,6 +84,7 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
         "managed engine, a sorted file read with its order checked", "managed engine, a file read from its end", "managed engine, a sorted file sorted the other way round", "managed engine, sorted files merged by their keys", "managed engine, a sorted file grouped as its rows come",
         "managed engine, a sorted file grouped as its rows come, a group over many batches",
         "managed engine, sorted files merged by their keys, hardly a byte held ahead", "managed engine, files sorted in opposite orders merged by their keys",
+        "managed engine, a LINQ query scans parquet files", "managed engine, a LINQ query scans csv files", "managed engine, a LINQ query scans json files", "managed engine, a LINQ query scans ipc files", "managed engine, a LINQ query scans orc files", "managed engine, a LINQ query scans avro files",
     ];
 
     // Where the call runs: a worker of the pool can run work it queued itself (its own queue); a thread of its own
@@ -723,6 +724,31 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
 
     private sealed record Queried(int Id, string Part);
 
+    private sealed record WidelyQueried(long Id, string Part);
+
+    private static void Scanned(string format, string path, Queried[] rows)
+    {
+        switch (format)
+        {
+            case "parquet": { using var w = ParquetWriter<Queried>.Create(path, new ParquetWriteOptions { RowGroupRows = 5_000 }); w.WriteRows(rows); break; }
+            case "csv": { using var w = Kaminari.Seseragi.Files.Csv.CsvWriter<Queried>.Create(path); w.WriteRows(rows); break; }
+            case "json": { using var w = Kaminari.Seseragi.Files.Json.JsonWriter<Queried>.Create(path); w.WriteRows(rows); break; }
+            case "ipc": { using var w = Kaminari.Seseragi.Files.Ipc.IpcWriter<Queried>.Create(path); w.WriteRows(rows); break; }
+            case "avro": { using var w = Kaminari.Seseragi.Files.Avro.AvroWriter<Queried>.Create(path); w.WriteRows(rows); break; }
+            default:
+            {
+                using Kaminari.Sazanami.Data.Building.ArrowRowBuilder<Queried> builder = new();
+                builder.AppendRange(rows);
+                using RecordBatch batch = builder.ExportBatch();
+                using FileStream file = File.Create(path);
+                using Kaminari.Seseragi.Files.Orc.OrcWriter w = Kaminari.Seseragi.Files.Orc.OrcWriter.Create(file, batch.Schema);
+                w.Write(batch);
+                w.Complete();
+                break;
+            }
+        }
+    }
+
     /// <summary>A LINQ query of the facade, its rows asked for: the rows it is over are enumerated and its batches read on the threads that run it.</summary>
     private static void Facade(string call)
     {
@@ -1087,6 +1113,28 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
                 return () => Engine(call);
             case "managed engine, a LINQ query over rows" or "managed engine, a LINQ query over rows left early" or "managed engine, a LINQ query of groups sorted" or "managed engine, a LINQ query of rows joined" or "managed engine, a LINQ query of the last row" or "managed engine, a LINQ query over a list held":
                 return () => Facade(call);
+            case { } scan when scan.StartsWith("managed engine, a LINQ query scans ", StringComparison.Ordinal):
+            {
+                // The files listed, opened and matched with the members (a column widened, so that the reader converts it), then read ahead by the reader's helpers.
+                string format = scan.Split(' ')[^2], folder = At("scanned");
+                Directory.CreateDirectory(folder);
+                for (int f = 0; f < 3; f++) Scanned(format, Path.Combine(folder, $"{f}.{format}"), [.. Enumerable.Range(f * 20_000, 20_000).Select(static i => new Queried(i, $"p{i % 1000}"))]);
+                return () =>
+                {
+                    Kaminari.Linq.Query<WidelyQueried> query = format switch
+                    {
+                        "parquet" => Kaminari.Linq.Query.ScanParquet<WidelyQueried>(folder),
+                        "csv" => Kaminari.Linq.Query.ScanCsv<WidelyQueried>(folder),
+                        "json" => Kaminari.Linq.Query.ScanJson<WidelyQueried>(folder),
+                        "ipc" => Kaminari.Linq.Query.ScanIpc<WidelyQueried>(folder),
+                        "orc" => Kaminari.Linq.Query.ScanOrc<WidelyQueried>(folder),
+                        _ => Kaminari.Linq.Query.ScanAvro<WidelyQueried>(folder),
+                    };
+                    Assert.Equal(30_000, query.Where(static r => r.Id % 2 == 0).ToList().Count);
+                    Assert.Equal(20_000, query.Count(static r => r.Id >= 40_000));
+                    Assert.Equal(1000, query.GroupBy(static r => r.Part).Select(static g => g.Count()).ToList().Count);
+                };
+            }
             case "managed engine, files joined by their keys" or "managed engine, files joined by their keys beside a filter":
             {
                 // Beside a filter of the plan on another column, the reader decodes the keys after the filter, for the rows it keeps,

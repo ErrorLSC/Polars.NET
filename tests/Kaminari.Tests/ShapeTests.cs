@@ -48,6 +48,18 @@ public sealed class ShapeTests
         }
     }
 
+    /// <summary>A shape over other tables of the same rows (files): it gives the same, and what is refused is what the list says.</summary>
+    internal static void Check(string name, Func<EngineOptions?, IQueryable<Order>> orders, Func<EngineOptions?, IQueryable<Customer>> customers, Func<EngineOptions?, IQueryable<Basket>>? baskets)
+    {
+        if (Ones.SingleOrDefault(s => s.Name == name) is { } shape)
+            Check(name, shape.Ordered, () => shape.Query(Rows.Orders.AsQueryable(), Rows.Customers.AsQueryable()), (options, _) => shape.Query(orders(options), customers(options)));
+        else if (baskets is not null)
+        {
+            ListShape lists = Shapes.Lists.Single(s => s.Name == name);
+            Check(name, lists.Ordered, () => lists.Query(Rows.Baskets.AsQueryable()), (options, _) => lists.Query(baskets(options)));
+        }
+    }
+
     private static void Check(string name, bool ordered, Func<object?> objects, Func<EngineOptions?, int, object?> engine)
     {
         List<string> expected = Formatted(objects(), ordered);
@@ -68,7 +80,7 @@ public sealed class ShapeTests
                     lock (Writing) File.AppendAllLines(Out, [line]);
                 }
                 else if (!Listed.TryGetValue(name, out string? listed)) Assert.Fail($"Refused and not listed in refused.tsv:\n{line}\n\n{refused.Message}");
-                else Assert.Equal(listed, line);
+                else Assert.Equal(listed, line.Replace("(over String)", "(over StringView)")); // (a file's texts are at times of the other layout)
                 return;
             }
             if (Out is null && Listed.ContainsKey(name)) Assert.Fail($"'{name}' runs and is listed as refused: take it off refused.tsv.");
