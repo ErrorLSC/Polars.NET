@@ -118,6 +118,22 @@ public static partial class Shapes
         Rows("take range from the end", static (o, _) => o.Take(^20..^5), true),
         Rows("take last of none", static (o, _) => o.Where(static x => x.Id < 0).TakeLast(3), true),
 
+        // The rows as another type than they are
+        Rows("cast to object then steps", static (o, _) => o.Cast<object>().Skip(3).Take(5)),
+        Rows("numbers as objects", static (o, _) => o.Select(static x => (object)x.Id)),
+        Rows("rows as interfaces then where", static (o, _) => o.Select(static x => (IEquatable<Order>)x).Where(static x => x != null)),
+        Rows("where over objects by a member", static (o, _) => ((IQueryable<object>)o).Where(static x => ((Order)x).Paid)),
+        Rows("select over objects", static (o, _) => ((IQueryable<object>)o).Select(static x => ((Order)x).Id)),
+        Rows("rows handed on as objects", static (o, _) => (IQueryable<object>)o),
+        Rows("rows of their type", static (o, _) => o.Cast<object>().OfType<Order>()),
+        Value("Count of objects", static (o, _) => o.Cast<object>().Count()),
+        Value("Count of objects predicate", static (o, _) => o.Cast<object>().Count(static x => ((Order)x).Paid)),
+        Value("Any of objects", static (o, _) => o.Cast<object>().Any()),
+        Value("First of objects", static (o, _) => o.Cast<object>().First()),
+        Value("First of numbers as objects", static (o, _) => o.Select(static x => (object)x.Id).First()),
+        Value("FirstOrDefault of numbers as objects, none", static (o, _) => o.Where(static x => x.Id < 0).Select(static x => (object)x.Id).FirstOrDefault()),
+        Value("Last of rows handed on as objects", static (o, _) => ((IQueryable<object>)o).Last()),
+
         // Refused: the caller's functions and comparers
         Value("Count by a user method", static (o, _) => o.Count(static x => Twice(x.Quantity) > 9)),
         Value("Contains by a comparer", static (o, _) => o.Select(static x => x.Region).Contains("WEST", StringComparer.OrdinalIgnoreCase)),

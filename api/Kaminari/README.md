@@ -40,7 +40,12 @@ record Total(string Region, decimal Amount);
   `First`, `Last`, `ElementAt`, `Sum`, `Average`, `Min`, `MaxBy`, `Contains`, `SequenceEqual`, ...), which the engine works out;
   one known early (`Any`, `First`) ends the enumeration there. What has no value fails as LINQ to Objects does.
   `SequenceEqual` compares the elements of both by their `Equals`, as they come. `Aggregate` is refused: it folds by a
-  function of the caller's. So are elements asked for as another type (`Cast<object>()`).
+  function of the caller's. Elements asked for as a supertype of the rows (`Cast<object>()`, an interface) are the rows, read
+  as the type they are.
+* **Awaited**: each has its form with `Async` (`ToListAsync`, `CountAsync`, `ToDictionaryAsync`, ...), a `Task` with a token to cancel it, and
+  `AsAsyncEnumerable()` gives the rows to `await foreach`. The thread is given back where the engine waits for a source to be
+  read; it computes on the thread that asked. `Query<T>` is no `IAsyncEnumerable<T>`: .NET's own `Where` over those would then
+  be as good a match for a query as the engine's, and neither would compile.
 
 ## Structure
 
@@ -49,6 +54,7 @@ record Total(string Region, decimal Amount);
 | `Linq/QueryExtensions.cs` | `AsQuery()`: the entry |
 | `Linq/Query.cs` | `Query<T>` (an `IQueryable<T>`: compiles, refuses, binds, reads the rows) and its provider |
 | `Linq/Terminals.cs` | The queries that end in one value |
+| `Linq/AsyncQueryExtensions.cs` | The awaited forms |
 | `Linq/PlanRun.cs` | A plan bound for the engine, and what it gives read as rows or as one value |
 | `Linq/EngineBackend.cs` | The engine as the compiler sees it: its capabilities, and collections in memory as tables |
 | `Linq/RowsSource.cs` | An enumerable as a table the engine reads (`IBatchSource`), a batch at a time |

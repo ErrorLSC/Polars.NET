@@ -1,9 +1,11 @@
 using System.Collections;
 using System.Linq.Expressions;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using Kaminari.Inazuma;
 using Kaminari.Samidare;
 using Kaminari.Samidare.IR;
+using Kaminari.Sazanami.Concurrency;
 using Kaminari.Sazanami.Data.Mapping;
 using Kaminari.Sazanami.Marshalling;
 using Microsoft.FSharp.Core;
@@ -22,11 +24,19 @@ public sealed class Query<T> : IOrderedQueryable<T>, IRootQuery, IInternalQueryE
     private readonly QueryProvider _provider;
     private readonly bool _isRoot;
 
+    // Where the query upcasts its elements (to object, an interface, a base class): the query of the rows as the type they are, which
+    // runs in its place, and whose elements are then handed on as T.
+    private readonly Lazy<IBoundQuery?> _rowsUpcast;
+
     internal Query(QueryProvider provider, Expression? expression)
     {
         _provider = provider;
         _isRoot = expression is null;
         Expression = expression ?? Expression.Constant(this, typeof(IQueryable<T>));
+        _rowsUpcast = new(() =>
+            !_isRoot && ElementUpcast.TryStrip(Expression) is { } rows && ClrTypeHelper.TryGetEnumerableElementType(rows.Type) is { } row && typeof(T).IsAssignableFrom(row)
+                ? (IBoundQuery)_provider.CreateQuery(rows)
+                : null);
     }
 
     /// <inheritdoc/>
@@ -40,11 +50,7 @@ public sealed class Query<T> : IOrderedQueryable<T>, IRootQuery, IInternalQueryE
 
     /// <summary>Runs the query: it is compiled and refused here, and its rows are read as they are asked for.</summary>
     /// <exception cref="NotSupportedException">The query cannot run in the engine as a whole.</exception>
-    public IEnumerator<T> GetEnumerator()
-    {
-        var (query, folding) = Bind();
-        return PlanRun.Rows<T>(query, folding).GetEnumerator();
-    }
+    public IEnumerator<T> GetEnumerator() => ((IBoundQuery)this).Elements<T>();
 
     IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
 
@@ -68,9 +74,9 @@ public sealed class Query<T> : IOrderedQueryable<T>, IRootQuery, IInternalQueryE
         };
     }
 
-    // The elements as another type than the rows are: a cast to a base class or an interface at the end, or elements that are
-    // no rows at all (object, an interface: of a query handed on as one of those). Read as what they are asked for, they would be
-    // other objects than the rows.
+    // Elements asked for as another type than the rows are, beyond what `_rowsUpcast` tells apart (a cast to a type the rows are
+    // not known to be of, a step over objects it does not see through): read as what they are asked for, they would be other
+    // objects than the rows.
     private QueryRefusedException? Upcast()
     {
         if (Expression is MethodCallExpression { Method.Name: nameof(Queryable.Cast) or nameof(Queryable.OfType), Arguments: [var source] } call
@@ -94,7 +100,7 @@ public sealed class Query<T> : IOrderedQueryable<T>, IRootQuery, IInternalQueryE
             };
 
     /// <summary>The query bound for the engine, or its refusal: nothing is read here.</summary>
-    private (CompiledQuery Query, NullFolding Folding) Bind()
+    private (CompiledQuery Query, RowReading Reading) Bind()
     {
         if (Upcast() is { } upcast) throw upcast;
         CompiledPipeline pipeline = Compile(false);
@@ -109,13 +115,49 @@ public sealed class Query<T> : IOrderedQueryable<T>, IRootQuery, IInternalQueryE
                 throw Refusals.Client(
                     $"{Reason(pipeline)} The steps that are not the engine's: {string.Join("; ", ops.Ops.Select(static op => op.Lambda.ToString()))}.");
         }
-        return (PlanRun.Bind(compiled.Plan, compiled.Sources, _provider.Options), PlanRun.Folding(compiled.RowsMayBeMissing));
+        return (PlanRun.Bind(compiled.Plan, compiled.Sources, _provider.Options), RowReading.Of(compiled.RowsMayBeMissing, (string member, out string read, out Type type) => QueryCompiler.TryFindMissingMemberRead(pipeline.Stages, member, out read, out type)));
 
         static string Reason(CompiledPipeline pipeline) =>
             pipeline.FallbackDiagnostic?.Value is { } reason ? reason : "a step of it is not one the engine has, or reads what an earlier such step made.";
     }
 
-    void IBoundQuery.EnsureRuns() => Bind();
+    void IBoundQuery.EnsureRuns()
+    {
+        if (_rowsUpcast.Value is { } rows) rows.EnsureRuns();
+        else Bind();
+    }
+
+    async ValueTask<IEnumerable> IBoundQuery.ElementsAsync(bool async, CancellationToken cancellationToken) =>
+        await ((IBoundQuery)this).ListAsync<T>(async, cancellationToken).ConfigureAwait(false);
+
+    IEnumerator<TAs> IBoundQuery.Elements<TAs>()
+    {
+        if (_rowsUpcast.Value is { } upcast) return upcast.Elements<TAs>();
+        var (query, reading) = Bind();
+        IEnumerable<T> rows = PlanRun.Rows<T>(query, reading);
+        return (rows as IEnumerable<TAs> ?? rows.Cast<TAs>()).GetEnumerator();
+    }
+
+    async IAsyncEnumerable<TAs> IBoundQuery.ElementsAsync<TAs>([EnumeratorCancellation] CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (_rowsUpcast.Value is { } upcast)
+        {
+            await foreach (TAs row in upcast.ElementsAsync<TAs>(cancellationToken).ConfigureAwait(false)) yield return row;
+            yield break;
+        }
+        var (query, reading) = Bind();
+        await foreach (T row in PlanRun.RowsAsync<T>(query, reading, cancellationToken).ConfigureAwait(false)) yield return (TAs)(object?)row!;
+    }
+
+    async ValueTask<List<TAs>> IBoundQuery.ListAsync<TAs>(bool async, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (_rowsUpcast.Value is { } upcast) return await upcast.ListAsync<TAs>(async, cancellationToken).ConfigureAwait(false);
+        var (query, reading) = Bind();
+        List<T> rows = await PlanRun.ListAsync<T>(query, reading, int.MaxValue, async, cancellationToken).ConfigureAwait(false);
+        return rows as List<TAs> ?? [.. rows.Cast<TAs>()];
+    }
 
     /// <summary>The plan the compiler makes of the query, as text.</summary>
     internal string Plan => IrOps.Format(Compile(false).Compiled.Plan);
@@ -143,6 +185,8 @@ public sealed class Query<T> : IOrderedQueryable<T>, IRootQuery, IInternalQueryE
 
     Tuple<CompiledLogicalQuery, bool, FSharpOption<Tuple<Type, Func<object, object>>>> IInternalPlanSource.GetLogicalPlanInfo()
     {
+        // (Whatever type the elements are asked for as, the rows are the same, and so is how many there are.)
+        if (_rowsUpcast.Value is { } rows) return ((IInternalPlanSource)rows).GetLogicalPlanInfo();
         if (Upcast() is { } upcast) throw upcast;
         CompiledPipeline pipeline = Compile(false);
         return Tuple.Create(pipeline.Compiled, MadeInMemory(pipeline) is not null || !ClientResidualOps.isNative(pipeline.Compiled.Residual), (FSharpOption<Tuple<Type, Func<object, object>>>)null!);
@@ -169,14 +213,28 @@ internal sealed class QueryProvider(ILogicalTableSource root, EngineOptions? opt
     public IQueryable<TElement> CreateQuery<TElement>(Expression expression) => new Query<TElement>(this, expression);
 
     public object? Execute(Expression expression) =>
-        ExecuteOf.MakeGenericMethod(expression.Type).Invoke(this, BindingFlags.DoNotWrapExceptions, null, [expression], null);
+        DualMode.Sync(ExecuteAsync(expression, async: false, CancellationToken.None));
+
+    private ValueTask<object?> ExecuteAsync(Expression expression, bool async, CancellationToken cancellationToken) =>
+        (ValueTask<object?>)BoxedOf.MakeGenericMethod(expression.Type).Invoke(this, BindingFlags.DoNotWrapExceptions, null, [expression, async, cancellationToken], null)!;
+
+    private async ValueTask<object?> BoxedAsync<TResult>(Expression expression, bool async, CancellationToken cancellationToken) =>
+        await ExecuteAsync<TResult>(expression, async, cancellationToken).ConfigureAwait(false);
 
     /// <summary>The value a query ends in.</summary>
     /// <exception cref="NotSupportedException">The query cannot run in the engine as a whole.</exception>
-    public TResult Execute<TResult>(Expression expression) =>
-        expression is MethodCallExpression call && call.Method.DeclaringType == typeof(Queryable) && QueryCompiler.IsScalarReductionMethod(call.Method)
-            ? Terminals.Execute<TResult>(this, call)
-            : throw Refusals.Terminal(expression is MethodCallExpression { Method.Name: var name } ? name : expression.NodeType.ToString());
+    public TResult Execute<TResult>(Expression expression) => DualMode.Sync(ExecuteAsync<TResult>(expression, async: false, CancellationToken.None));
 
-    private static readonly MethodInfo ExecuteOf = typeof(QueryProvider).GetMethod(nameof(Execute), 1, [typeof(Expression)])!;
+    /// <summary>The same, awaited where the engine waits for a source; without <paramref name="async"/> the task is done when it returns.</summary>
+    public async ValueTask<TResult> ExecuteAsync<TResult>(Expression expression, bool async, CancellationToken cancellationToken)
+    {
+        // One element of rows asked for as another type than they are: the element as the type it is, handed on. (None of a value type is null.)
+        if (ElementUpcast.TryStripTerminal(expression) is { } narrowed)
+            return await ExecuteAsync(narrowed, async, cancellationToken).ConfigureAwait(false) is { } element ? (TResult)element : default!;
+        return expression is MethodCallExpression call && call.Method.DeclaringType == typeof(Queryable) && QueryCompiler.IsScalarReductionMethod(call.Method)
+            ? await Terminals.ExecuteAsync<TResult>(this, call, async, cancellationToken).ConfigureAwait(false)
+            : throw Refusals.Terminal(expression is MethodCallExpression { Method.Name: var name } ? name : expression.NodeType.ToString());
+    }
+
+    private static readonly MethodInfo BoxedOf = typeof(QueryProvider).GetMethod(nameof(BoxedAsync), BindingFlags.Instance | BindingFlags.NonPublic)!;
 }

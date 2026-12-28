@@ -6,8 +6,6 @@ First of groups themselves	Elements	groups of rows (IGrouping)
 MaxBy a user method	Method	Sort: UDF:Twice(col("Quantity")) (over Int32)
 aggregate by	Elements	pairs of a key and what its rows fold to (AggregateBy)
 append	Engine	Project: Scan column 'value' of type Unknown
-cast to an interface	Elements	elements as IEquatable`1
-cast to object	Elements	elements as Object
 chunk	Elements	chunks of rows (arrays)
 group join groups	ClientEvaluation	Failed projection bindings
 groups themselves	Elements	groups of rows (IGrouping)
@@ -22,6 +20,5 @@ select int.Parse	Engine	Project: str_to_integer(CAST(col("Id") AS StringView), 1
 skip last	Engine	SkipLast: the operator
 take range from the end	Engine	SkipLast: the operator
 where a user method	Method	Filter: UDF:Twice(col("Quantity")) (over Int32)
-where over objects	Elements	elements as Object
 where string.Compare	Method	Filter: UDF:Compare(col("Region")) (over StringView)
 zip	Engine	HorizontalConcat: the operator

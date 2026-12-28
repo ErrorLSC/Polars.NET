@@ -1,6 +1,8 @@
+using System.Runtime.CompilerServices;
 using Apache.Arrow;
 using Kaminari.Inazuma;
 using Kaminari.Samidare.IR;
+using Kaminari.Sazanami.Concurrency;
 using Kaminari.Sazanami.Data.Mapping;
 
 namespace Kaminari.Linq;
@@ -23,25 +25,34 @@ internal static class PlanRun
         }
     }
 
-    /// <summary>How rows are read some of which may stand for a missing element, or none.</summary>
-    public static NullFolding Folding(bool rowsMayBeMissing) => rowsMayBeMissing ? NullFolding.All : NullFolding.Nested;
-
     /// <summary>The rows of a run, read as they are asked for; given up before the end, the run ends there.</summary>
-    public static IEnumerable<T> Rows<T>(CompiledQuery query, NullFolding folding)
+    public static IEnumerable<T> Rows<T>(CompiledQuery query, RowReading reading)
     {
-        using IBatchStream stream = query.Execute();
-        while (stream.ReadNextRecordBatch() is { } batch)
-        {
-            using ArrowBatchCursor<T> rows = Cursor<T>(batch, folding);
-            for (int row = 0; row < rows.Length; row++) yield return rows.ReadRow(row);
-        }
+        using RowReader<T> rows = new(query, reading);
+        while (DualMode.Sync(rows.ReadAsync(async: false, CancellationToken.None))) yield return rows.Current;
+    }
+
+    /// <summary>The same, awaited where the engine waits for a source.</summary>
+    public static async IAsyncEnumerable<T> RowsAsync<T>(CompiledQuery query, RowReading reading, [EnumeratorCancellation] CancellationToken cancellationToken)
+    {
+        using RowReader<T> rows = new(query, reading);
+        while (await rows.ReadAsync(async: true, cancellationToken).ConfigureAwait(false)) yield return rows.Current;
+    }
+
+    /// <summary>The rows of a run in a list, <paramref name="most"/> of them at most: no more is read than they need.</summary>
+    public static async ValueTask<List<T>> ListAsync<T>(CompiledQuery query, RowReading reading, int most, bool async, CancellationToken cancellationToken)
+    {
+        using RowReader<T> rows = new(query, reading);
+        List<T> list = [];
+        while (list.Count < most && await rows.ReadAsync(async, cancellationToken).ConfigureAwait(false)) list.Add(rows.Current);
+        return list;
     }
 
     /// <summary>Whether a run gives a row: no more is read than up to the first.</summary>
-    public static bool HasRows(CompiledQuery query)
+    public static async ValueTask<bool> HasRowsAsync(CompiledQuery query, bool async, CancellationToken cancellationToken)
     {
         using IBatchStream stream = query.Execute();
-        while (stream.ReadNextRecordBatch() is { } batch)
+        while (await stream.ReadAsync(async, cancellationToken).ConfigureAwait(false) is { } batch)
         {
             using (batch)
             {
@@ -51,29 +62,98 @@ internal static class PlanRun
         return false;
     }
 
-    /// <summary>The value of the one column of the one row a run gives; false where it is null, or there is no row.</summary>
-    public static bool TryValue<T>(CompiledQuery query, out T value)
+    /// <summary>The value of the one column of the one row a run gives, and whether there is one: no row has none, nor has a null.</summary>
+    public static async ValueTask<(bool Has, T Value)> ValueAsync<T>(CompiledQuery query, bool async, CancellationToken cancellationToken)
     {
-        value = default!;
         using IBatchStream stream = query.Execute();
-        while (stream.ReadNextRecordBatch() is { } batch)
+        while (await stream.ReadAsync(async, cancellationToken).ConfigureAwait(false) is { } batch)
         {
-            if (batch.Length == 0 || batch.Column(0).IsNull(0))
+            if (batch.Length == 0)
             {
-                bool isNull = batch.Length > 0;
                 batch.Dispose();
-                if (isNull) return false;
                 continue;
             }
-            using ArrowBatchCursor<T> row = Cursor<T>(batch, NullFolding.Nested);
-            value = row.ReadRow(0);
-            return true;
+            if (batch.Column(0).IsNull(0))
+            {
+                batch.Dispose();
+                break;
+            }
+            using ArrowBatchCursor<T> row = RowReader<T>.Open(batch, NullFolding.Nested);
+            return (true, row.ReadRow(0));
         }
-        return false;
+        return (false, default!);
     }
 
-    // (The batch is the cursor's from here on, also where there is none.)
-    private static ArrowBatchCursor<T> Cursor<T>(RecordBatch batch, NullFolding folding)
+    /// <summary>Whether two runs give equal rows (by their own <c>Equals</c>), as many and in the same order: read side by side, up to the first that differ.</summary>
+    public static async ValueTask<bool> SameRowsAsync<T>(CompiledQuery left, CompiledQuery right, RowReading reading, bool async, CancellationToken cancellationToken)
+    {
+        using RowReader<T> ofLeft = new(left, reading), ofRight = new(right, reading);
+        while (true)
+        {
+            bool more = await ofLeft.ReadAsync(async, cancellationToken).ConfigureAwait(false);
+            if (more != await ofRight.ReadAsync(async, cancellationToken).ConfigureAwait(false)) return false;
+            if (!more) return true;
+            if (!EqualityComparer<T>.Default.Equals(ofLeft.Current, ofRight.Current)) return false;
+        }
+    }
+}
+
+/// <summary>How the rows of a run are read.</summary>
+/// <param name="Folding">Which objects of nulls alone are missing ones.</param>
+/// <param name="Missing">What tells of a null no member can hold where it was read; null: the failure is as the mapper says it.</param>
+internal readonly record struct RowReading(NullFolding Folding, MissingMemberRead? Missing = null)
+{
+    /// <summary>Of rows some of which may stand for a missing element, or none.</summary>
+    public static RowReading Of(bool rowsMayBeMissing, MissingMemberRead? missing = null) => new(rowsMayBeMissing ? NullFolding.All : NullFolding.Nested, missing);
+}
+
+/// <summary>The rows of a run one after another; the run ends where this is disposed.</summary>
+internal sealed class RowReader<T>(CompiledQuery query, RowReading reading) : IDisposable
+{
+    private readonly IBatchStream _stream = query.Execute();
+    private ArrowBatchCursor<T>? _rows;
+    private int _next;
+    private long _before; // the rows of the batches before
+
+    /// <summary>The row read last.</summary>
+    public T Current { get; private set; } = default!;
+
+    /// <summary>Reads the next row; false at the end. Without <paramref name="async"/> the task is done when it returns.</summary>
+    public ValueTask<bool> ReadAsync(bool async, CancellationToken cancellationToken)
+    {
+        if (_rows is not { } rows || _next == rows.Length) return ReadFurtherAsync(async, cancellationToken);
+        Current = Row(rows);
+        return new(true);
+    }
+
+    private async ValueTask<bool> ReadFurtherAsync(bool async, CancellationToken cancellationToken)
+    {
+        while (_rows is not { } rows || _next == rows.Length)
+        {
+            _before += _next;
+            _rows?.Dispose();
+            (_rows, _next) = (null, 0);
+            if (await _stream.ReadAsync(async, cancellationToken).ConfigureAwait(false) is not { } batch) return false;
+            _rows = Open(batch, reading.Folding);
+        }
+        Current = Row(_rows);
+        return true;
+    }
+
+    private T Row(ArrowBatchCursor<T> rows)
+    {
+        try
+        {
+            return rows.ReadRow(_next++);
+        }
+        catch (InvalidOperationException e) when (RowNull.At(e, _before) is { } failure)
+        {
+            throw reading.Missing is { } find && MissingElementErrors.Explained(failure, find) is { } explained ? explained : failure;
+        }
+    }
+
+    /// <summary>The rows of <paramref name="batch"/>, which is theirs from here on, also where this fails.</summary>
+    public static ArrowBatchCursor<T> Open(RecordBatch batch, NullFolding folding)
     {
         try
         {
@@ -83,6 +163,19 @@ internal static class PlanRun
         {
             batch.Dispose();
             throw;
+        }
+    }
+
+    public void Dispose()
+    {
+        try
+        {
+            _rows?.Dispose();
+        }
+        finally
+        {
+            _rows = null;
+            _stream.Dispose();
         }
     }
 }

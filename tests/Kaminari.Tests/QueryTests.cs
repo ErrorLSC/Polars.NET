@@ -328,7 +328,6 @@ public sealed class QueryTests
         Assert.Contains("AsEnumerable().Aggregate(...)", fold);
         Assert.Contains("it calls a method the engine has no operator for (Twice)", Refused(() => orders.Count(static x => Twice(x.Quantity) > 3)).Message);
         Assert.Contains("Contains reads the rows by a function or a comparer", Refused(() => orders.Select(static x => x.Region).Contains("NORTH", StringComparer.OrdinalIgnoreCase)).Message);
-        Assert.Contains("asked for as Object", Refused(() => orders.Cast<object>().Count()).Message);
         Assert.Contains("groups of rows (IGrouping)", Refused(() => orders.GroupBy(static x => x.Region).First()).Message);
 
         string groups = Refused(() => orders.GroupBy(static x => x.Region).ToList()).Message;
@@ -340,15 +339,26 @@ public sealed class QueryTests
         Assert.Contains("it calls a method the engine has no operator for (Twice)", function.Message);
         Assert.Contains("never called on the rows unasked", function.Message);
 
-        string cast = Refused(() => orders.Cast<object>().ToList()).Message;
-        Assert.Contains("asked for as Object, not as the Order the rows are", cast);
+        string cast = Refused(() => orders.Cast<object>().Cast<Customer>().ToList()).Message;
+        Assert.Contains("asked for as Customer, not as the", cast);
         Assert.Contains("AsEnumerable() before the cast", cast);
-        Assert.Contains("asked for as Object, which is no type of rows", Refused(() => ((IQueryable<object>)orders).Where(static x => x != null).ToList()).Message);
 
         Assert.Equal((0, 0), (rows.Enumerations, rows.Read));
         // What the refusals tell to do runs.
         Assert.Equal(Rows.Orders.Count(static x => x.Paid), orders.Where(static x => x.Paid).AsEnumerable().Count());
         Assert.Equal(Rows.Orders.Select(static x => x.At.Hour), orders.AsEnumerable().Select(static x => x.At.Hour));
+    }
+
+    /// <summary>A null no member can hold is told by the row it is at, counted over all batches, and where an outer join left the element missing, by what reads it.</summary>
+    [Fact]
+    public void ANullNoMemberHolds_IsToldByItsRow_AndByWhatReadsIt()
+    {
+        IQueryable<Order> orders = Rows.Orders.AsQuery(OneThread, 64);
+        int missing = Rows.Orders.Index().First(static r => Rows.Customers.All(y => y.Id != r.Item.Customer)).Index;
+        string read = Assert.Throws<InvalidOperationException>(() =>
+            orders.LeftJoin(Rows.Customers.AsQuery(), static x => x.Customer, static y => y.Id, static (x, y) => new { x.Id, Other = y!.Id }).ToList()).Message;
+        Assert.Contains($"`y.Id` has no value at row {missing}", read);
+        Assert.Contains("missing where nothing on its side matches", read);
     }
 
     private static int Twice(int value) => value * 2;
