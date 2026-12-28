@@ -185,6 +185,11 @@ public sealed record ParquetReadOptions
     internal bool FromEnd { get; init; }
 
     /// <summary>
+    /// Whether long strings and binaries read as views may stay in the pages they were decompressed to, which the batches then share (on by default; off to compare against, in tests).
+    /// </summary>
+    internal bool SharePages { get; init; } = true;
+
+    /// <summary>
     /// A dataset's: the rows passed over, that many of the first it would deliver (<see cref="FromEnd"/>: the last ones of the files), before <see cref="MaxRows"/>
     /// are counted. Of the files they fill the footers alone are read. Not beside a filter or tests of rows, numbers across the files, or files that leave rows out
     /// by their keys.

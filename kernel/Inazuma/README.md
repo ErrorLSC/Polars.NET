@@ -269,8 +269,9 @@ batches (`IBatchStream`), read by awaiting or by waiting.
     not read as a block begins but when its rows are appended or compacted (`Worker`): of a morsel kept whole they never are.
   * Aggregates are gathered by each thread in a table of its own, no larger than its cache (`EngineOptions.RowsApart`). A
     full one is put in order of partitions, by the hash of the keys, and set aside, and another one begun; at the end the
-    threads merge them a range of partitions each, and lay the results side by side. Few groups in all are merged two and two.
-  * What is set aside is merged before the end too, once there is much of it (`EngineOptions.MostApart`): memory follows the
+    threads merge them a range of partitions each, and what they made is read piece by piece (laid side by side only where the groups must come in order). Few groups in all are merged two and two.
+  * What is set aside is merged before the end too, once there is much of it (`EngineOptions.MostApart`) and a few of its partitions show
+    that at least half of it would go (else it is looked at again when it has doubled): memory follows the
     groups, not the rows.
   * Where a full table is hardly smaller than its rows were, the next ones are not grouped but only partitioned
     (`PartitionedRows`); after a while a table is tried again. One thread sets aside only then: a table that shrinks its

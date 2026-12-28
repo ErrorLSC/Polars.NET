@@ -1,12 +1,16 @@
 using System.Buffers.Binary;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 using System.Text.Unicode;
 using Kaminari.Sazanami.Encodings;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Builders;
 using Kaminari.Sazanami.Arrow.Compute;
+using Kaminari.Sazanami.Arrow.Interop;
 using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Kernels;
+using Kaminari.Sazanami.Text;
 using Kaminari.Seseragi.Files.Parquet.Encodings;
 using Kaminari.Seseragi.Files.Parquet.Metadata;
 using Kaminari.Seseragi.Files.Parquet.Schema;
@@ -86,6 +90,71 @@ internal static class LeafReaders
         }
         position = at;
         return (total, longBytes);
+    }
+
+    /// <summary>
+    /// The views of <paramref name="views"/>.Length PLAIN BYTE_ARRAY values from <paramref name="position"/>, the long ones pointing into data buffer <paramref name="buffer"/>, where
+    /// <paramref name="values"/> begin at <paramref name="start"/>; with <paramref name="utf8"/> each checked to be UTF-8. One pass over the bytes: a value lies in its page as a view
+    /// has it, its length and then its bytes.
+    /// </summary>
+    /// <exception cref="ParquetFormatException">A value runs past the page, or is not UTF-8.</exception>
+    public static unsafe void PlainViews(ReadOnlySpan<byte> values, ref int position, Span<Int128> views, int buffer, int start, bool utf8)
+    {
+        fixed (byte* bytes = values)
+        fixed (Int128* to = views)
+        {
+            int at = position, end = values.Length;
+            Vector256<ulong> tops = Vector256.Create(0x8080_8080_8080_8080); // set in the bytes that are not ASCII
+            for (int j = 0; j < views.Length; j++)
+            {
+                if (end - at < 4) throw new ParquetFormatException("a BYTE_ARRAY value runs past the page.");
+                byte* value = bytes + at + 4;
+                int length = *(int*)(bytes + at);
+                if ((uint)length > (uint)(end - at - 4)) throw new ParquetFormatException($"a BYTE_ARRAY value of {length} bytes runs past the page.");
+                if (length <= NativeBinaryViewBuilder.MaxInline)
+                {
+                    ulong first, rest;
+                    if (end - at >= 16)
+                    {
+                        // The length and up to twelve bytes behind it, less those of the next value.
+                        (first, rest) = (*(ulong*)value, *(uint*)(value + 8));
+                        if (length < 8) (first, rest) = (first & ((1UL << 8 * length) - 1), 0);
+                        else rest &= (1UL << 8 * (length - 8)) - 1;
+                    }
+                    else
+                    {
+                        (first, rest) = (0, 0);
+                        for (int b = 0; b < length; b++)
+                        {
+                            if (b < 8) first |= (ulong)value[b] << 8 * b;
+                            else rest |= (ulong)value[b] << 8 * (b - 8);
+                        }
+                    }
+                    to[j] = new Int128(first >> 32 | rest << 32, (uint)length | first << 32);
+                    if (utf8 && ((first | rest) & 0x8080_8080_8080_8080) != 0 && !Utf8.IsValid(new ReadOnlySpan<byte>(value, length))) throw InvalidUtf8();
+                }
+                else
+                {
+                    to[j] = new Int128((uint)buffer | (ulong)(uint)(start + at + 4) << 32, *(ulong*)(bytes + at));
+                    if (utf8)
+                    {
+                        Vector256<ulong> seen; // the bits of all its bytes
+                        if (length >= 32)
+                        {
+                            byte* last = value + length - 32;
+                            seen = Vector256.Load((ulong*)last);
+                            for (byte* b = value; b < last; b += 32) seen |= Vector256.Load((ulong*)b);
+                        }
+                        else if (length >= 16) seen = Vector256.Create(Vector128.Load((ulong*)value), Vector128.Load((ulong*)(value + length - 16)));
+                        else seen = Vector256.CreateScalar(*(ulong*)value | *(ulong*)(value + length - 8));
+                        // (Its length lies in front of it: bytes that may be read.)
+                        if ((seen & tops) != default && !Utf8Check.IsValid(value, length)) throw InvalidUtf8();
+                    }
+                }
+                at += 4 + length;
+            }
+            position = at;
+        }
     }
 
     /// <summary>The total length of byte arrays, and that of the ones longer than <paramref name="inline"/>.</summary>
@@ -408,12 +477,31 @@ internal sealed class BinaryViewLeafReader(PageReader pages, SchemaNode leaf, Le
     protected override void OnBatchExported() => _batchBuffer = -1;
 
     // Dictionary pages copy no values; PLAIN ones about the chunk's bytes per value.
-    protected override long DataBytes(long slots) => DictionaryCount > 0 ? 0 : ChunkBytesPerValue(slots);
+    protected override long DataBytes(long slots) => DictionaryCount > 0 || SharesPages ? 0 : ChunkBytesPerValue(slots);
+
+    protected override bool KeepsValuesInPages => true;
 
     private NativeScratch<int> _starts, _lengths;
 
+    // Values of a page the batch shares: their views in one pass over them, their bytes where they lie.
+    private unsafe void AppendShared(SharedBlock block, int rows, SlotMask mask, int valid, ReadOnlySpan<byte> values, ref int position)
+    {
+        long at = (byte*)Unsafe.AsPointer(ref MemoryMarshal.GetReference(values)) - block.Pointer;
+        if (at < 0 || at + values.Length > block.Capacity) throw new InvalidOperationException("The page's values lie outside its block.");
+        int buffer = _builder.AddShared(block, at + values.Length);
+        Span<Int128> slots = mask.IsEmpty ? _builder.AppendViewSlots(rows) : _builder.AppendUninitializedViewSlots(mask);
+        LeafReaders.PlainViews(values, ref position, slots[..valid], buffer, (int)at, _utf8);
+        if (!mask.IsEmpty) MaskExpand.InPlace(slots, valid, mask);
+        if (FromEnd) slots.Reverse();
+    }
+
     protected override void AppendPlain(int rows, SlotMask mask, int valid, ReadOnlySpan<byte> values, ref int position)
     {
+        if (PageBlock is { } block && valid > 0)
+        {
+            AppendShared(block, rows, mask, valid, values, ref position);
+            return;
+        }
         PlainScratch.Ensure(ref _starts, ref _lengths, valid);
         int from = position;
         var (_, longBytes) = LeafReaders.ParsePlain(values, ref position, _starts.AsSpan(0, valid), _lengths.AsSpan(0, valid), NativeBinaryViewBuilder.MaxInline);

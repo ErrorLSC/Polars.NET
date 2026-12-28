@@ -1402,6 +1402,9 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
     private static bool DictionaryEncoded(ColumnMetaData meta) =>
         meta.DictionaryPageOffset is > 0 || meta.Encodings.Any(static e => e is ParquetEncoding.PlainDictionary or ParquetEncoding.RleDictionary);
 
+    /// <summary>Whether a chunk's pages are decompressed: into memory of ours.</summary>
+    private static bool Compressed(ColumnMetaData meta) => meta.Codec != CompressionCodec.Uncompressed;
+
     /// <summary>Whether a leaf's values are decimals of 128 bits.</summary>
     private static bool IsDecimal(LeafType type) => type.Kind is ValueKind.DecimalFromInt32 or ValueKind.DecimalFromInt64 or ValueKind.DecimalFromBytes && type.ArrowType is Decimal128Type;
 
@@ -1836,6 +1839,7 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
                 if (dictionaries?[l] == true && readers[l].Builder is NativeDictionaryBuilder && IsDecimal(leaf.LeafType!)) Interlocked.Increment(ref _decimalDictionaries);
                 readers[l].UncompressedBytes = meta.TotalUncompressedSize;
                 readers[l].LevelsAsBits = _options.LevelsAsBits;
+                readers[l].SharesPages = _options.SharePages && ranges is null && keeping is null && Compressed(meta);
                 byNode[leaf] = readers[l];
             }
             foreach (ColumnMapping column in set.Columns) ConfigureLeaves(column.Read, byNode, keepLevels: !column.IsFlat, fixedSizeList: null);
@@ -2227,6 +2231,7 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
                     readers[l] = reader;
                     reader.UncompressedBytes = meta.TotalUncompressedSize;
                     reader.LevelsAsBits = _options.LevelsAsBits;
+                    reader.SharesPages = _options.SharePages && Compressed(meta);
                     if (k >= 0) reader.ReadsSlice(values, dictionaries[l], dictionaryFirst: k == 0);
                     byNode[leaf] = reader;
                 }

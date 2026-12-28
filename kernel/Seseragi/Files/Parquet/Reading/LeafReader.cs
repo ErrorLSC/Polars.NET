@@ -408,6 +408,19 @@ internal abstract class LeafReader : IDisposable
     /// <summary>The data pages read and decompressed (for tests and measurements).</summary>
     public int DataPagesRead => _pages.DataPagesRead;
 
+    /// <summary>Whether long values may stay in the pages they are read from, decompressed, which the batches then hold: where most rows of them are read.</summary>
+    public bool SharesPages
+    {
+        get => _pages.SharesPages;
+        set => _pages.SharesPages = value && KeepsValuesInPages;
+    }
+
+    /// <summary>Whether the kind has values that can stay in their page.</summary>
+    protected virtual bool KeepsValuesInPages => false;
+
+    /// <summary>The block of the page at hand, where it has one of its own.</summary>
+    protected Sazanami.Arrow.Interop.SharedBlock? PageBlock => _pages.PageBlock;
+
     /// <summary>Pages read ahead (see <see cref="PageReader.UseReadAhead"/>).</summary>
     public int PagesReadAhead => _pages.PagesReadAhead;
 

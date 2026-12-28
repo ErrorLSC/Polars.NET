@@ -2,6 +2,8 @@ using System.Buffers.Binary;
 using System.IO.Hashing;
 using System.Numerics;
 using System.Runtime.ExceptionServices;
+using System.Runtime.InteropServices;
+using Kaminari.Sazanami.Arrow.Interop;
 using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Concurrency;
 using Kaminari.Seseragi.Files.IO;
@@ -623,6 +625,7 @@ internal sealed class PageReader : IDisposable, IPageMemory
     /// <exception cref="ParquetFormatException">A header or size is damaged, a CRC does not match, or decompression fails.</exception>
     public bool TryNext(out Page page)
     {
+        LetGo(ref _block);
         if (_ahead is not null && _peeked is null)
         {
             Recycle();
@@ -694,8 +697,37 @@ internal sealed class PageReader : IDisposable, IPageMemory
     public bool? SliceContinued { get; private set; }
 
     /// <summary>The scratch buffer; while fuzzing, a block ending at a guard page.</summary>
-    Memory<byte> IPageMemory.Take(int bytes) =>
-        GuardedMemory.Enabled ? Guard(ref _guardedBody, new GuardedMemory.Block(bytes)).Memory : Scratch(bytes).Memory[..bytes];
+    Memory<byte> IPageMemory.Take(int bytes) => GuardedMemory.Enabled ? Guard(ref _guardedBody, new GuardedMemory.Block(bytes)).Memory
+        : Shares(bytes) ? BlockOf(ref _block, bytes) : Scratch(bytes).Memory[..bytes];
+
+    /// <summary>
+    /// Whether pages are decompressed into blocks of their own, which batches may share (<see cref="PageBlock"/>): for a reader whose values can stay where they lie.
+    /// </summary>
+    public bool SharesPages { get; set; }
+
+    /// <summary>The bytes of a page from which on it gets a block of its own: a batch of smaller ones would be made of too many.</summary>
+    internal const int LeastShared = 64 << 10;
+
+    private SharedBlock? _block;
+
+    /// <summary>The block that holds the body of the page read last, decompressed; null where it lies elsewhere. The reader's hold on it ends with the next page.</summary>
+    public SharedBlock? PageBlock => _current is { } ahead ? ahead.Block : _block;
+
+    private bool Shares(int bytes) => SharesPages && bytes >= LeastShared;
+
+    private static unsafe Memory<byte> BlockOf(ref SharedBlock? block, int bytes)
+    {
+        block?.Release();
+        block = null; // (nothing is held where there is no memory for the next)
+        block = new(bytes);
+        return MemoryMarshal.AsMemory(PointerMemory.Of(block.Pointer, bytes));
+    }
+
+    private static void LetGo(ref SharedBlock? block)
+    {
+        block?.Release();
+        block = null;
+    }
 
     /// <summary>A page's body as decoders take it (decompressed, a v2 page's levels first) from its stored bytes.</summary>
     private static ReadOnlyMemory<byte> BodyOf(PageHeader header, ReadOnlyMemory<byte> stored, CompressionCodec codec, IPageMemory memory) => header.Type switch
@@ -753,6 +785,7 @@ internal sealed class PageReader : IDisposable, IPageMemory
     private void Recycle()
     {
         if (_current is null) return;
+        _current.LetGoOfBlock();
         _spareAhead.Push(_current);
         _current = null;
     }
@@ -863,7 +896,14 @@ internal sealed class PageReader : IDisposable, IPageMemory
             Body = BodyOf(Header, stored, reader._codec, this);
         }
 
-        Memory<byte> IPageMemory.Take(int bytes) => (_output = Buffer(_output, bytes)).Memory[..bytes];
+        private SharedBlock? _block;
+
+        /// <summary>As <see cref="PageReader.PageBlock"/>.</summary>
+        public SharedBlock? Block => _block;
+
+        public void LetGoOfBlock() => LetGo(ref _block);
+
+        Memory<byte> IPageMemory.Take(int bytes) => reader.Shares(bytes) ? BlockOf(ref _block, bytes) : (_output = Buffer(_output, bytes)).Memory[..bytes];
 
         private NativeByteBuffer Buffer(NativeByteBuffer? buffer, int bytes)
         {
@@ -876,6 +916,7 @@ internal sealed class PageReader : IDisposable, IPageMemory
         public void Release()
         {
             Drop();
+            LetGoOfBlock();
             reader.Return(ref _input);
             reader.Return(ref _plain);
             reader.Return(ref _output);
@@ -895,6 +936,7 @@ internal sealed class PageReader : IDisposable, IPageMemory
         _current?.Release();
         _current = null;
         while (_spareAhead.TryPop(out Ahead? spare)) spare.Release();
+        LetGo(ref _block);
         Return(ref _scratch);
         Return(ref _window);
         Return(ref _plainHeader);

@@ -101,6 +101,8 @@ A read is planned when its enumeration starts, then decoded row group by row gro
   values beyond their Arrow type are errors, never truncated. `VariantFields` takes values out of VARIANT columns at a
   path (Spark's syntax), reading only the leaves the path needs. `VerifyChecksums` checks page CRCs;
   `VerifySortingColumns` checks each row group's declared order as it is read.
+  A long string read as a view stays in the page it was decompressed to (pages of 64 KB or more, columns read whole), which the batches hold: views, bounds
+  and UTF-8 in one pass over the page.
 * **Datasets** drive readers unit by unit on threads and buffers they share (`ReadBudget`): a reader plans its units,
   tells their sizes and rows, and decodes one when asked, its requests to a store admitted in file order.
 
