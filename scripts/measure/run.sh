@@ -50,7 +50,8 @@
 #                                  and with what joins tell the files' readers of their keys (the medians of both)
 #                                  ANEW=1 (with FILES=1; time sql too): not run, but planned over files opened anew, the footers and samples of the
 #                                  optimizer with it; with plan: the plans, to compare
-#                                  ORC=1 (time sql too): the folder's ORC files instead, always from the files
+#                                  FORMAT=orc|ipc|avro|csv|json (time sql too; ORC=1: orc): the folder's files of that format instead, always from the
+#                                  files; all but ORC's are written beside the Parquet files on the first run
 #   run.sh time sql [text]         the queries of the file QUERIES, one a line (those that contain [text]), over the Parquet files of the folder TABLES, each a
 #                                  table of its name, held in memory (FILES=1: from the files); T, SECS and plan as for tpch
 #   run.sh time snappy [pages]    the Snappy decoder alone over the pages three writers stored (ours, DuckDB, Polars; made on the
