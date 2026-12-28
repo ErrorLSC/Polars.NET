@@ -23,6 +23,7 @@ writing an unzip, a bit packer or an optional-type check of your own.
 | How an enum maps to an engine Enum: categories, metadata, member by name | `EnumCategories` (`UsesEnumDataType`, `GetCategories`, `TryGetArrowFieldMetadata`, `TryGetMember`, `GetCategory`) |
 | The categories of an Enum's field metadata (written by the engine or by `TryGetArrowFieldMetadata`) | `EnumCategories.DecodeCategories` (keys `EnumMetadataKey`, `LegacyEnumMetadataKey`) |
 | Enum members found from UTF-8 text by name, any case or number (typed row readers) | `EnumNameLookup` (internal; `Members`, `Find`, `Name`) |
+| A LINQ query that asks for its elements as object, an interface or a base class, rewritten over the type they are | `ElementUpcast` (internal; `TryStrip`, `TryStripTerminal`) |
 | Columns of a container of sequences (one property per column) | `SoAColumnExtractor<T, TColumn>.GetFactories()` with an `IColumnSink<TColumn>` |
 | Columns of row dictionaries, their types inferred | `DictSchemaTransposer.Transpose` with an `IColumnSink<TColumn>` |
 

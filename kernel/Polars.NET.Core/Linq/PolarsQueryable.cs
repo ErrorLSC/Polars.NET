@@ -8,6 +8,7 @@ using System.Linq.Expressions;
 using System.Reflection;
 using Kaminari.Samidare;
 using Kaminari.Samidare.IR;
+using Kaminari.Sazanami.Data.Mapping;
 using Kaminari.Sazanami.Marshalling;
 using Microsoft.FSharp.Collections;
 using Microsoft.FSharp.Core;
@@ -294,7 +295,7 @@ public sealed class PolarsQuery<T>
         var (nativeLf, residual, stages, materializer) = GetCompiledPlan();
         return residual.IsLinqToObjects
             ? InMemoryExecution.Execute<T>(_provider, EffectiveExpression())
-            : MissingElementErrors.Explain(() => RowMaterialization.Materialize<T>(materializer, stages, residual, TryCollectShuffled() ?? EngineErrors.Collect(nativeLf)), stages);
+            : MissingElementErrors.Explain(() => RowMaterialization.Materialize<T>(materializer, stages, residual, TryCollectShuffled() ?? EngineErrors.Collect(nativeLf)), (string member, out string read, out Type type) => QueryCompiler.TryFindMissingMemberRead(stages, member, out read, out type));
     }
 
     private static void EnsureRows(FSharpList<LinqStage> stages)

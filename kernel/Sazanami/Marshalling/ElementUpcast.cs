@@ -4,9 +4,8 @@
 
 using System.Collections.Frozen;
 using System.Linq.Expressions;
-using Kaminari.Sazanami.Marshalling;
 
-namespace Polars.NET.Core.Linq.Execution;
+namespace Kaminari.Sazanami.Marshalling;
 
 /// <summary>
 /// Upcasts of a query's elements: <c>Select(x => (object)x)</c>, <c>Select(x => (IFoo)x)</c>, <c>Cast&lt;object&gt;()</c>.
@@ -64,6 +63,13 @@ internal static class ElementUpcast
         "SkipWhile", "Distinct", "Reverse",
     ]);
 
+    /// <summary>
+    /// The source of an operator over elements of <paramref name="declared"/> as a source of a narrower type: its upcasts removed, or itself
+    /// where it is handed to the operator as a sequence of a supertype of its elements (an <c>IQueryable&lt;Order&gt;</c> as an <c>IQueryable&lt;object&gt;</c>).
+    /// </summary>
+    private static Expression? Narrowed(Expression source, Type declared) =>
+        TryStrip(source) ?? (ElementTypeOf(source) is { } actual && IsUpcast(actual, declared) ? source : null);
+
     /// <summary>The query rewritten over a narrower element type than it declares, or null when it is not an upcast one.</summary>
     public static Expression? TryStrip(Expression expr)
     {
@@ -75,7 +81,7 @@ internal static class ElementUpcast
         {
             var source = args[0];
             // The source narrowed first, then the selector's own upcast removed.
-            var (narrowedSource, narrowedSelector) = TryStrip(source) is { } narrowed
+            var (narrowedSource, narrowedSelector) = Narrowed(source, selector.Parameters[0].Type) is { } narrowed
                 ? (narrowed, OverNarrowerElement(selector, ElementTypeOf(narrowed)!))
                 : (source, selector);
             var body = StripBodyUpcast(narrowedSelector.Body);
@@ -90,14 +96,17 @@ internal static class ElementUpcast
         if (m.Name == "OfType" && args.Count == 1)
         {
             var target = m.GetGenericArguments()[0];
-            if (ElementTypeOf(TryStrip(args[0]) ?? args[0]) is not { } sourceType || !IsUpcast(sourceType, target)) return null;
+            var stripped = TryStrip(args[0]);
+            // (Back to the type they have, after an upcast.)
+            if (ElementTypeOf(stripped ?? args[0]) is not { } sourceType || !(IsUpcast(sourceType, target) || stripped is not null && sourceType == target)) return null;
             var present = Nullable.GetUnderlyingType(sourceType) ?? sourceType;
-            return Expression.Call(m.GetGenericMethodDefinition().MakeGenericMethod(present), TryStrip(args[0]) ?? args[0]);
+            return Expression.Call(m.GetGenericMethodDefinition().MakeGenericMethod(present), stripped ?? args[0]);
         }
 
         if (m.Name == "Cast" && args.Count == 1)
         {
             var target = m.GetGenericArguments()[0];
+            if (TryStrip(args[0]) is { } back && ElementTypeOf(back) == target) return back;
             return ElementTypeOf(args[0]) is { } sourceType && (IsUpcast(sourceType, target) || sourceType == target)
                 ? TryStrip(args[0]) ?? args[0]
                 : null;
@@ -106,7 +115,7 @@ internal static class ElementUpcast
         if (ElementWise.Contains(m.Name) && m.IsGenericMethod && args.Count >= 1
             && args.Skip(1).All(a => a.Type == typeof(int) || CleanLambda(a) is { Parameters.Count: 1 }))
         {
-            if (TryStrip(args[0]) is not { } narrowed) return null;
+            if (Narrowed(args[0], m.GetGenericArguments()[0]) is not { } narrowed) return null;
             var narrow = ElementTypeOf(narrowed)!;
             Expression[] rewritten = [.. args.Skip(1).Select(a => CleanLambda(a) is { } l ? Expression.Quote(OverNarrowerElement(l, narrow)) : a)];
             Type[] typeArgs = [.. m.GetGenericArguments().Select((t, i) => i == 0 ? narrow : t)];
@@ -132,7 +141,7 @@ internal static class ElementUpcast
             || !call.Arguments.Skip(1).All(a => a.Type == typeof(int) || a.Type == typeof(Index)))
             return null;
         var m = call.Method;
-        if (TryStrip(call.Arguments[0]) is not { } inner || ElementTypeOf(inner) is not { } rowType || !m.ReturnType.IsAssignableFrom(rowType)) return null;
+        if (Narrowed(call.Arguments[0], m.GetGenericArguments()[0]) is not { } inner || ElementTypeOf(inner) is not { } rowType || !m.ReturnType.IsAssignableFrom(rowType)) return null;
         var (source, sourceRowType) = (inner, rowType);
         if (m.Name.EndsWith("OrDefault", StringComparison.Ordinal) && rowType.IsValueType && Nullable.GetUnderlyingType(rowType) is null)
         {

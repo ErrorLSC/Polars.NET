@@ -28,7 +28,8 @@ without boxing. Look here before writing a row hydrator, a column reader or an A
   (`InvalidOperationException`) rather than read as a default.
 * **Nulls**: `Nullable<T>`, F# options and value options read a null as null / `None`. A null in a non-nullable value
   type member, or in an F# record field that takes none (not an option, a list, an array, or declared `| null`), is
-  refused with an `InvalidOperationException` naming the member, the column and the row.
+  refused with an `InvalidOperationException` naming the member, the column and the row. `MissingElementErrors` explains one
+  that a query's outer join left there by what the query reads (`k.Id`).
 * **`foldNulls`** (`GetOrCreate`, `CreateCursor`): an object whose mapped columns are all null is read as null (a
   query's outer join leaves a missing side); without it, as an object of nulls (data read as rows). Under
   `NullFolding.All`, rows with a `RowPresence.Column` are missing exactly where it is null (an object whose members

@@ -1,8 +1,10 @@
-using Kaminari.Samidare;
-using Kaminari.Sazanami.Data.Mapping;
-using Microsoft.FSharp.Collections;
+namespace Kaminari.Sazanami.Data.Mapping;
 
-namespace Polars.NET.Core.Linq.Execution;
+/// <summary>
+/// What a query's last selection reads first as <paramref name="member"/> of an element an outer join may leave missing
+/// (<c>k.Id</c>), and its type; false where it reads none. The query compiler knows (<c>QueryCompiler.TryFindMissingMemberRead</c>).
+/// </summary>
+internal delegate bool MissingMemberRead(string member, out string read, out Type type);
 
 /// <summary>
 /// A null that a member of the query's elements cannot hold, explained where the last selection reads it of an element an
@@ -12,14 +14,14 @@ namespace Polars.NET.Core.Linq.Execution;
 internal static class MissingElementErrors
 {
     /// <summary>The elements <paramref name="rows"/> gives, such a failure explained by what the query reads.</summary>
-    public static IEnumerable<T> Explain<T>(Func<IEnumerable<T>> rows, FSharpList<LinqStage> stages)
+    public static IEnumerable<T> Explain<T>(Func<IEnumerable<T>> rows, MissingMemberRead find)
     {
         IEnumerator<T> elements;
         try
         {
             elements = rows().GetEnumerator();
         }
-        catch (InvalidOperationException e) when (Explained(e, stages) is { } explained)
+        catch (InvalidOperationException e) when (Explained(e, find) is { } explained)
         {
             throw explained;
         }
@@ -32,7 +34,7 @@ internal static class MissingElementErrors
                 {
                     more = elements.MoveNext();
                 }
-                catch (InvalidOperationException e) when (Explained(e, stages) is { } explained)
+                catch (InvalidOperationException e) when (Explained(e, find) is { } explained)
                 {
                     throw explained;
                 }
@@ -43,9 +45,10 @@ internal static class MissingElementErrors
         }
     }
 
-    private static InvalidOperationException? Explained(InvalidOperationException e, FSharpList<LinqStage> stages)
+    /// <summary>The failure <paramref name="e"/> explained so; null where it is another.</summary>
+    public static InvalidOperationException? Explained(InvalidOperationException e, MissingMemberRead find)
     {
-        if (!RowNull.TryRead(e, out string member, out long row) || !QueryCompiler.TryFindMissingMemberRead(stages, member, out string read, out Type type))
+        if (!RowNull.TryRead(e, out string member, out long row) || !find(member, out string read, out Type type))
             return null;
         string owner = read[..read.IndexOf('.')];
         return new InvalidOperationException(
