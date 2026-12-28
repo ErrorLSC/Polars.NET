@@ -339,6 +339,18 @@ public sealed class ParquetDataset : IDisposable, IAsyncDisposable
         return await reader.ReadListAsync(cancellationToken).ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// The dataset over the same files whose columns from files are <paramref name="columns"/>, as if they had been given
+    /// (<see cref="DatasetOptions.Schema"/>): nothing is listed or read again. What the files' columns united by name may lack stays allowed.
+    /// </summary>
+    internal ParquetDataset Retyped(Apache.Arrow.Schema columns) =>
+        new(Store, Options with
+        {
+            Schema = columns,
+            SchemaMode = DatasetSchemaMode.FirstFile,
+            AllowMissingColumns = Options.AllowMissingColumns || Options.SchemaMode == DatasetSchemaMode.UnionByName,
+        }, [.. Files], Footers, Interner, _first, Layout(columns, views: true), Partitions);
+
     /// <summary>Nothing is held open between reads; kept for stores that will hold connections.</summary>
     public void Dispose() { }
 

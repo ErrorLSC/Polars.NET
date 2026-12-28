@@ -77,7 +77,7 @@ internal static class DatasetFiles
             return Partitions.FromValues(files, given);
         }
         return hiveStart is int start && options.Partitioning != HivePartitioning.Off
-            ? Partitions.FromHive([.. files.Select(f => f.Path)], start, options.PartitionSchema, fileSchema, options.ParseHiveDates, options.CaseInsensitiveNames)
+            ? Partitions.FromHive([.. files.Select(f => f.Path)], start, options.PartitionSchema, fileSchema, options.ParseHiveDates, options.CaseInsensitiveNames, options.MemberTypes)
             : null;
     }
 

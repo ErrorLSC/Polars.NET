@@ -48,7 +48,7 @@ namespace Kaminari.Seseragi.Files.Orc;
 /// </list>
 /// Errors in a file name it.
 /// </remarks>
-public sealed class OrcDatasetReader : IDisposable, IAsyncDisposable
+public sealed class OrcDatasetReader : IDisposable, IAsyncDisposable, IDatasetBatchReader
 {
     /// <summary>The stripe bytes in flight per unit ahead (as <see cref="OrcReader.UnitBytes"/> counts a stripe; one larger still starts when taken next).</summary>
     internal const long BytesPerUnitAhead = 16L << 20;

@@ -156,6 +156,18 @@ public sealed class AvroDataset : IDisposable, IAsyncDisposable
     /// <exception cref="ArgumentException">The file path or file row index column has the name of a column before it.</exception>
     private List<Field> Columns() => DatasetFiles.Columns(FileSchema, Partitions, p => PartitionField(p, views: true), Options);
 
+    /// <summary>
+    /// The dataset over the same files whose columns from files are <paramref name="columns"/>, as if they had been given
+    /// (<see cref="DatasetOptions.Schema"/>): nothing is listed or read again. What the files' columns united by name may lack stays allowed.
+    /// </summary>
+    internal AvroDataset Retyped(Schema columns) =>
+        new(Store, Options with
+        {
+            Schema = columns,
+            SchemaMode = DatasetSchemaMode.FirstFile,
+            AllowMissingColumns = Options.AllowMissingColumns || Options.SchemaMode == DatasetSchemaMode.UnionByName,
+        }, [.. Files], Versions, DatasetFiles.Nullable(columns), Partitions);
+
     /// <summary>Nothing is held open between reads; kept for stores that will hold connections.</summary>
     public void Dispose() { }
 

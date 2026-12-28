@@ -110,6 +110,18 @@ public sealed class OrcDataset : IDisposable, IAsyncDisposable
     /// <exception cref="ArgumentException">The options name columns the dataset lacks, or are out of range.</exception>
     public OrcDatasetReader OpenReader(OrcReadOptions? options = null) => new(this, options ?? new OrcReadOptions());
 
+    /// <summary>
+    /// The dataset over the same files whose columns from files are <paramref name="columns"/>, as if they had been given
+    /// (<see cref="DatasetOptions.Schema"/>): nothing is listed or read again. What the files' columns united by name may lack stays allowed.
+    /// </summary>
+    internal OrcDataset Retyped(Schema columns) =>
+        new(Store, Options with
+        {
+            Schema = columns,
+            SchemaMode = DatasetSchemaMode.FirstFile,
+            AllowMissingColumns = Options.AllowMissingColumns || Options.SchemaMode == DatasetSchemaMode.UnionByName,
+        }, [.. Files], Versions, DatasetFiles.Nullable(columns), Partitions);
+
     /// <summary>Nothing is held open between reads; kept for stores that will hold connections.</summary>
     public void Dispose() { }
 

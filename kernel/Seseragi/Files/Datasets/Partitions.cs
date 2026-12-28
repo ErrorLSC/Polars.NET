@@ -55,12 +55,13 @@ internal sealed class Partitions
     /// value (CSV rules);
     /// temporal types are strings unless <paramref name="parseDates"/>. Null when the first path has no key. With
     /// <paramref name="ignoreCase"/>, a key equal to a column of the files ignoring case is that column (its spelling
-    /// and type), as an equal one is.
+    /// and type), as an equal one is. A type of <paramref name="members"/> (<see cref="DatasetOptions.MemberTypes"/>) comes before the files' column's
+    /// and the inferred one.
     /// </summary>
     /// <exception cref="InvalidOperationException">The paths disagree on their keys, or a key is missing from <paramref name="given"/>.</exception>
     /// <exception cref="InvalidDataException">A value is not of its key's type.</exception>
     public static Partitions? FromHive(IReadOnlyList<string> paths, int start, Apache.Arrow.Schema? given, Apache.Arrow.Schema files, bool parseDates,
-        bool ignoreCase = false)
+        bool ignoreCase = false, Apache.Arrow.Schema? members = null)
     {
         var parts = new List<(string Key, string Value)>[paths.Count];
         for (int i = 0; i < paths.Count; i++) parts[i] = Keys(paths[i], start);
@@ -96,6 +97,8 @@ internal sealed class Partitions
                     ?? throw new InvalidOperationException($"The partition key '{key}' (in '{paths[0]}') is not in the partition schema given.");
                 type = Temporal(field.DataType) && !parseDates ? StringType.Default : field.DataType;
             }
+            else if (Member(name) is { } member)
+                type = Temporal(member) && !parseDates || member is StringViewType ? StringType.Default : member;
             // A column of nulls in the files (a JSON file of the null partition's rows) says nothing of the type.
             else if (files.GetFieldByName(name) is { DataType: not NullType } column)
                 // Strings as plain strings: the batches give them in the reader's layout.
@@ -106,6 +109,11 @@ internal sealed class Partitions
             columns[k] = Build(type, values, (i, value) => $"The partition value '{value}' of '{key}' in '{paths[i]}' is not {Describe(type)}.");
         }
         return new Partitions(fields, columns);
+
+        IArrowType? Member(string name) =>
+            (members?.GetFieldByName(name) ?? members?.FieldsList.FirstOrDefault(f => string.Equals(f.Name, name, StringComparison.OrdinalIgnoreCase))) is { } field && Supported(field.DataType)
+                ? field.DataType
+                : null;
     }
 
     /// <summary>
