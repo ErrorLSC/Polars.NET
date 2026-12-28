@@ -24,6 +24,7 @@ type known only at run time (UDF results, database cells) into a column. The lay
 * The append code is compiled once per type and calls each member's writer directly, without boxing; for a type marked
   `[FrameRow]` it was generated at compile time instead. Both lay rows out by the node factories of `RowLayout`: a new
   kind of value is added there, once, and to the generator (`RowTypes`, `RowEmitter`).
+* `OfColumns(columns)` (internal) builds some of the columns alone: the other members are not read.
 * `Reserve(rows)` grows the top-level buffers once; `Count` is the rows appended since the last export.
 * **`ExportBatch()`** gives those rows as a `RecordBatch` over native memory, freed when the batch is disposed; the
   builder starts the next batch empty. Dispose the builder when done.

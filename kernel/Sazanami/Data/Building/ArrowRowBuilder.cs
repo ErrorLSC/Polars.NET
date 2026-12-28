@@ -1,6 +1,8 @@
+using System.Collections.Concurrent;
 using System.Collections.Frozen;
 using System.Diagnostics.CodeAnalysis;
 using System.Numerics;
+using System.Runtime.CompilerServices;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Builders;
@@ -33,6 +35,7 @@ namespace Kaminari.Sazanami.Data.Building;
 public sealed class ArrowRowBuilder<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T> : IDisposable
 {
     private static readonly Lazy<RowPlan> Plan = new(RowPlan.Create);
+    private static readonly ConcurrentDictionary<string, RowPlan?> Parts = new(StringComparer.Ordinal);
 
     private readonly NativeStructBuilder _root;
     private readonly RowPlan _plan;
@@ -53,6 +56,26 @@ public sealed class ArrowRowBuilder<[RowType, DynamicallyAccessedMembers(Dynamic
         _append = plan.Append;
         _rowsAreRecords = plan.RowsAreRecords;
     }
+
+    /// <summary>
+    /// A builder of <paramref name="columns"/> alone (places in <see cref="Schema"/>, one at least), in this order: the other members are not
+    /// read. Null where the code for it cannot be made (without dynamic code the generated one is there, which writes them all).
+    /// </summary>
+    internal static ArrowRowBuilder<T>? OfColumns(IReadOnlyList<int> columns)
+    {
+        RowPlan whole = Plan.Value;
+        if (columns.SequenceEqual(Enumerable.Range(0, whole.Columns.Length))) return new(whole);
+        return Parts.GetOrAdd(string.Join(',', columns), static (_, of) => RowPlan.Part(of.Whole, of.Columns), (Whole: whole, Columns: columns)) is { } part ? new(part) : null;
+    }
+
+    /// <summary>Refuses a null row where rows are records: the one <paramref name="at"/> of the batch.</summary>
+    /// <exception cref="ArgumentException">It is null.</exception>
+    internal static void ThrowIfMissing(T row, int at)
+    {
+        if (row is null && Plan.Value.RowsAreRecords) throw Missing(at);
+    }
+
+    private static ArgumentException Missing(int at) => new($"A null {typeof(T).Name} row cannot be appended (row {at} of the batch).", "row");
 
     /// <summary>The schema of the batches: the columns of <typeparamref name="T"/>.</summary>
     public static Schema Schema => Plan.Value.Schema;
@@ -84,7 +107,7 @@ public sealed class ArrowRowBuilder<[RowType, DynamicallyAccessedMembers(Dynamic
     public void Append(T row)
     {
         ThrowIfFaulted();
-        if (_rowsAreRecords && row is null) throw new ArgumentException($"A null {typeof(T).Name} row cannot be appended (row {Count} of the batch).", nameof(row));
+        if (_rowsAreRecords && row is null) throw Missing(Count);
         try
         {
             _append(row, _writers);
@@ -101,7 +124,24 @@ public sealed class ArrowRowBuilder<[RowType, DynamicallyAccessedMembers(Dynamic
     /// <inheritdoc cref="Append(T)"/>
     public void AppendRange(ReadOnlySpan<T> rows)
     {
-        foreach (T row in rows) Append(row);
+        ThrowIfFaulted();
+        int appended = 0;
+        try
+        {
+            foreach (T row in rows)
+            {
+                if (_rowsAreRecords && row is null) break;
+                _append(row, _writers);
+                appended++;
+            }
+        }
+        catch
+        {
+            _faulted = true;
+            throw;
+        }
+        _root.EndStructs(appended);
+        if (appended < rows.Length) throw Missing(Count);
     }
 
     /// <summary>
@@ -149,6 +189,16 @@ public sealed class ArrowRowBuilder<[RowType, DynamicallyAccessedMembers(Dynamic
         /// <summary>The plan of the code generated for a type marked <see cref="FrameRowAttribute"/>; null for any other.</summary>
         public static RowPlan? Generated() =>
             FrameRows.Find(typeof(T)) is Registration<T> { Model: var model } ? OfRecords(model.LayOut(), model.Write) : null;
+
+        /// <summary>The plan of some of the columns of <paramref name="whole"/>, its code compiled here; null where none can be, or where the members are not found as the columns are.</summary>
+        public static RowPlan? Part(RowPlan whole, IReadOnlyList<int> columns)
+        {
+            if (!RuntimeFeature.IsDynamicCodeSupported || !whole.RowsAreRecords || RowLayout.Members(typeof(T)) is not { } members
+                || !members.Select(static m => m.Name).SequenceEqual(whole.Schema.FieldsList.Select(static f => f.Name)))
+                return null;
+            var (part, append) = RowLayout.CompileMembers<T>([.. columns.Select(c => members[c])]);
+            return new(new Schema([.. columns.Select(whole.Schema.GetFieldByIndex)], null), [.. part.Select(static c => c.Node)], append, rowsAreRecords: true);
+        }
 
         /// <summary>The plan found by reflection, its code compiled here.</summary>
         public static RowPlan Reflected()

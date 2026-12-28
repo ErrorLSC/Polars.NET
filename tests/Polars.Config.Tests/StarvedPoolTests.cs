@@ -72,7 +72,7 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
         "request gate, a place freed by another thread", "csv typed reader", "json typed reader",
         "database read (prefetched batches)", "ordered maps, stopped early",
         "managed engine, a filter", "managed engine, a filter left early", "managed engine, groups sorted", "managed engine, rows joined", "managed engine, rows windowed", "managed engine, groups leveled",
-        "managed engine, a LINQ query over rows", "managed engine, a LINQ query over rows left early", "managed engine, a LINQ query of groups sorted", "managed engine, a LINQ query of rows joined", "managed engine, a LINQ query of the last row",
+        "managed engine, a LINQ query over rows", "managed engine, a LINQ query over rows left early", "managed engine, a LINQ query of groups sorted", "managed engine, a LINQ query of rows joined", "managed engine, a LINQ query of the last row", "managed engine, a LINQ query over a list held",
         "iceberg compaction, groups side by side", "delta optimize, bins side by side",
         "excel writer", "excel reader", "excel reader, stream that cannot seek",
         "excel reader, ods", "excel reader, xls", "excel workbook sheets, ods", "excel workbook sheets, xls",
@@ -725,12 +725,17 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
     private static void Facade(string call)
     {
         IEnumerable<Queried> rows = Enumerable.Range(0, 80_000).Select(static i => new Queried(i, $"p{i % 1000}"));
+        if (call.EndsWith("held")) rows = rows.ToList(); // several threads make its rows batches
         Kaminari.Linq.Query<Queried> query = Kaminari.Linq.QueryExtensions.AsQuery(rows, new EngineOptions(BatchRows: 1000, Threads: 4, MorselRows: 2048), 1000);
         if (call.EndsWith("sorted"))
         {
             var groups = query.Where(static r => r.Id >= 0).GroupBy(static r => r.Part).Select(static g => new { g.Key, N = g.Count() }).OrderBy(static r => r.Key).ToList();
             Assert.Equal(1000, groups.Count);
             Assert.All(groups, static g => Assert.Equal(80, g.N));
+        }
+        else if (call.EndsWith("held"))
+        {
+            Assert.Equal(40_000, query.Count(static r => r.Id % 2 == 0));
         }
         else if (call.EndsWith("last row"))
         {
@@ -1078,7 +1083,7 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
                 };
             case "managed engine, a filter" or "managed engine, a filter left early" or "managed engine, groups sorted" or "managed engine, rows joined" or "managed engine, rows windowed" or "managed engine, groups leveled":
                 return () => Engine(call);
-            case "managed engine, a LINQ query over rows" or "managed engine, a LINQ query over rows left early" or "managed engine, a LINQ query of groups sorted" or "managed engine, a LINQ query of rows joined" or "managed engine, a LINQ query of the last row":
+            case "managed engine, a LINQ query over rows" or "managed engine, a LINQ query over rows left early" or "managed engine, a LINQ query of groups sorted" or "managed engine, a LINQ query of rows joined" or "managed engine, a LINQ query of the last row" or "managed engine, a LINQ query over a list held":
                 return () => Facade(call);
             case "managed engine, files joined by their keys" or "managed engine, files joined by their keys beside a filter":
             {

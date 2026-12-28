@@ -28,7 +28,9 @@ record Total(string Region, decimal Amount);
 * **The rows are not held.** `AsQuery()` enumerates nothing. Each run enumerates the rows once for each time the query
   reads them (twice where it joins them with themselves, perhaps at the same time), on the engine's threads, a batch of
   rows as the engine asks for one; the enumerator is disposed when the run ends, also where it ends early. What the
-  enumeration throws is the run's failure, as it is. The same of a collection a query joins or concatenates, and of a
+  enumeration throws is the run's failure, as it is. The rows of an array or a `List<T>` are read by several threads at
+  once: the getters of a row type are to be free of effects, as they are only called for the members a query needs. A list
+  changed during a run fails it, as its enumerator would. The same of a collection a query joins or concatenates, and of a
   queryable of another provider (`list.AsQueryable()`), which is an enumerable here. A collection whose values the plan
   holds (`ids.Contains(x.Id)`), or one read inside a lambda, is read when the query is compiled.
 * **Columns** are the public readable properties of the row type, by `Sazanami/Data`'s rules (`ArrowRowBuilder<T>` in,

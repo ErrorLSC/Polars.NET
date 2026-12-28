@@ -349,6 +349,71 @@ public sealed class QueryTests
         Assert.Equal(Rows.Orders.Select(static x => x.At.Hour), orders.AsEnumerable().Select(static x => x.At.Hour));
     }
 
+    private sealed class Costly(int id)
+    {
+        public static int Names;
+
+        public int Id => id;
+
+        public string Name
+        {
+            get
+            {
+                Interlocked.Increment(ref Names);
+                return $"n{id}";
+            }
+        }
+
+        public decimal Failing => throw new InvalidTimeZoneException("this member is read");
+    }
+
+    /// <summary>Of a row the members alone that a query needs are read, held in a list or enumerated.</summary>
+    [Fact]
+    public void MembersAQueryDoesNotNeed_AreNotRead()
+    {
+        Costly[] rows = [.. Enumerable.Range(0, 1000).Select(static i => new Costly(i))];
+        foreach (IEnumerable<Costly> given in (IEnumerable<Costly>[])[rows, new List<Costly>(rows), rows.Where(static _ => true)])
+        {
+            Costly.Names = 0;
+            Query<Costly> query = given.AsQuery(null, 64);
+            Assert.Equal(1000, query.Count());
+            Assert.Equal(500, query.Count(static x => x.Id >= 500));
+            Assert.Equal(999, query.Max(static x => x.Id));
+            Assert.Equal(0, Costly.Names);
+            Assert.Equal(["n7"], query.Where(static x => x.Id == 7).Select(static x => x.Name));
+            Assert.InRange(Costly.Names, 1, 1000);
+            Assert.Throws<InvalidTimeZoneException>(() => query.Sum(static x => x.Failing));
+        }
+    }
+
+    /// <summary>The rows of a list are read by several threads: in order, no more than some batches ahead, a failure in its place.</summary>
+    [Fact]
+    public void AListsRows_AreReadSideBySide_InOrder()
+    {
+        List<Customer> rows = [.. Enumerable.Range(0, 5000).Select(static i => new Customer(i, $"n{i}", null, null))];
+        EngineOptions some = new(Threads: 4);
+        Assert.Equal(rows, rows.AsQuery(some, 64));
+        Assert.Equal(5000, rows.AsQuery(some, 64).Count());
+
+        // A null after what a query needs is not met; one among it fails the run, also where no member is read.
+        rows[3000] = null!;
+        Assert.Equal(rows.Take(100), rows.AsQuery(some, 64).Take(100));
+        Assert.Contains("A null Customer row", Assert.Throws<ArgumentException>(() => rows.AsQuery(some, 64).ToList()).Message);
+        Assert.Contains("(row 56 of the batch)", Assert.Throws<ArgumentException>(() => rows.AsQuery(some, 64).Count()).Message);
+
+        // Changed as it is read, it fails as an enumeration of it does.
+        List<int> numbers = [.. Enumerable.Range(0, 1_000_000)];
+        using IEnumerator<int> run = numbers.AsQuery(OneThread, 65536).GetEnumerator();
+        Assert.True(run.MoveNext());
+        numbers.Add(5);
+        Assert.Throws<InvalidOperationException>(() =>
+        {
+            while (run.MoveNext())
+            {
+            }
+        });
+    }
+
     /// <summary>A null no member can hold is told by the row it is at, counted over all batches, and where an outer join left the element missing, by what reads it.</summary>
     [Fact]
     public void ANullNoMemberHolds_IsToldByItsRow_AndByWhatReadsIt()
