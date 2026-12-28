@@ -16,7 +16,21 @@ public static class QueryExtensions
     /// </para>
     /// </summary>
     /// <exception cref="NotSupportedException">The type of the rows has no columns (one that contains itself).</exception>
-    public static Query<T> AsQuery<T>(this IEnumerable<T> rows) => rows.AsQuery(null);
+    public static Query<T> AsQuery<T>(this IEnumerable<T> rows) => rows.AsQuery((EngineOptions?)null);
+
+    /// <summary>
+    /// The same over rows that come in an order, said as the query that would sort them so: <c>readings.AsQuery(rows => rows.OrderBy(r => r.Time))</c>. A query then need not sort
+    /// them by it, joins by it and groups by it as the rows come. It is believed without a look: where the rows do not come so, results are wrong.
+    /// </summary>
+    /// <exception cref="ArgumentException">What is said is more than an order by members of the rows, or the rows are a query's.</exception>
+    /// <exception cref="NotSupportedException">The type of the rows has no columns (one that contains itself).</exception>
+    public static Query<T> AsQuery<T>(this IEnumerable<T> rows, Func<IQueryable<T>, IOrderedQueryable<T>> sortedBy)
+    {
+        ArgumentNullException.ThrowIfNull(rows);
+        ArgumentNullException.ThrowIfNull(sortedBy);
+        if (rows is Query<T>) throw new ArgumentException("The rows are a query's, which gives them in the order its steps make: sort them with OrderBy.", nameof(rows));
+        return new(new QueryProvider(StoredOrder.Of(new RowsSource<T>(rows), sortedBy), null), null);
+    }
 
     /// <summary>The same with the engine's options, and with batches of <paramref name="batchRows"/> rows made of the enumerable.</summary>
     internal static Query<T> AsQuery<T>(this IEnumerable<T> rows, EngineOptions? options, int batchRows = RowsSource.BatchRows)

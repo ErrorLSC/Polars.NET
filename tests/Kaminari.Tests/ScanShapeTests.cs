@@ -42,14 +42,14 @@ public sealed class ScannedRows : IDisposable
 
     internal static Query<T> With<T>(Query<T> query, EngineOptions? options) => new(new QueryProvider(((QueryProvider)query.Provider).Root, options), null);
 
-    internal static Query<T> Scan<T>(string format, string path) => format switch
+    internal static Query<T> Scan<T>(string format, string path, Func<IQueryable<T>, IOrderedQueryable<T>>? sortedBy = null) => format switch
     {
-        "parquet" => Query.ScanParquet<T>(path),
-        "csv" => Query.ScanCsv<T>(path),
-        "json" => Query.ScanJson<T>(path),
-        "ipc" => Query.ScanIpc<T>(path),
-        "orc" => Query.ScanOrc<T>(path),
-        "avro" => Query.ScanAvro<T>(path),
+        "parquet" => Query.ScanParquet<T>(path, sortedBy: sortedBy),
+        "csv" => Query.ScanCsv<T>(path, sortedBy: sortedBy),
+        "json" => Query.ScanJson<T>(path, sortedBy: sortedBy),
+        "ipc" => Query.ScanIpc<T>(path, sortedBy: sortedBy),
+        "orc" => Query.ScanOrc<T>(path, sortedBy: sortedBy),
+        "avro" => Query.ScanAvro<T>(path, sortedBy: sortedBy),
         _ => throw new ArgumentOutOfRangeException(nameof(format), format, null),
     };
 

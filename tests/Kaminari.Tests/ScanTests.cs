@@ -72,6 +72,66 @@ public sealed class ScanTests : IDisposable
         Assert.Equal(rows.Where(static x => x.id % 3 == 0).Skip(1000).Take(5), query.Where(static x => x.id % 3 == 0).Skip(1000).Take(5).ToList());
     }
 
+    public sealed record Entry(DateOnly Day, int? Shard, string Text, int Id);
+
+    private static readonly Func<IQueryable<Entry>, IOrderedQueryable<Entry>> s_stored = static rows => rows.OrderBy(static r => r.Day).ThenByDescending(static r => r.Shard);
+
+    /// <summary>An order said of the rows is what a sort by it would give, or its first keys, whole or turned round, also behind filters; of files and of rows in memory.</summary>
+    [Theory]
+    [MemberData(nameof(Formats))]
+    [InlineData("memory")]
+    public void RowsInAnOrderSaid_AreThoseOfTheSort(string format)
+    {
+        Entry[] rows = [.. Enumerable.Range(0, 5000).Select(static i => new Entry(new DateOnly(2024, 1, 1).AddDays(i / 90), i % 90 >= 80 ? null : 9 - i % 90 / 8, $"t{i % 13}", i))];
+        Query<Entry> query;
+        if (format == "memory") query = rows.AsQuery(s_stored);
+        else
+        {
+            string folder = Directory.CreateDirectory(Path.Combine(_directory, $"sorted-{format}")).FullName;
+            foreach (var (f, some) in rows.Chunk(1900).Index()) ScannedRows.Write(format, Path.Combine(folder, $"{f}.{format}"), some);
+            query = ScannedRows.Scan(format, folder, s_stored);
+        }
+        Func<IQueryable<Entry>, IQueryable<Entry>>[] sorts =
+        [
+            static q => q.OrderBy(static x => x.Day).ThenByDescending(static x => x.Shard),
+            static q => q.OrderBy(static x => x.Day),
+            static q => q.OrderByDescending(static x => x.Day),
+            static q => q.OrderByDescending(static x => x.Day).ThenBy(static x => x.Shard),
+            static q => q.OrderByDescending(static x => x.Day).ThenByDescending(static x => x.Shard).Take(100),
+            static q => q.OrderBy(static x => x.Day).ThenBy(static x => x.Shard),
+            static q => q.Where(static x => x.Id % 7 == 3).OrderByDescending(static x => x.Day).Take(9),
+            static q => q.Where(static x => x.Text == "t5").OrderBy(static x => x.Day),
+        ];
+        foreach (var (at, sort) in sorts.Index()) Assert.True(sort(rows.AsQueryable()).SequenceEqual(sort(query).ToList()), $"sort {at}");
+        Assert.Equal(rows.GroupBy(static x => x.Day).Select(static g => (g.Key, g.Sum(static x => x.Id))), query.GroupBy(static x => x.Day).Select(static g => new { g.Key, Sum = g.Sum(static x => x.Id) }).OrderBy(static g => g.Key).AsEnumerable().Select(static g => (g.Key, g.Sum)));
+        Assert.Equal(rows[^1].Day, query.OrderByDescending(static x => x.Day).First().Day);
+        Assert.Equal(rows.Join(rows.Where(static x => x.Id % 90 == 0), static x => x.Day, static y => y.Day, static (x, _) => x.Id).Order(), query.Join(query.Where(static x => x.Id % 90 == 0), static x => x.Day, static y => y.Day, static (x, _) => x.Id).ToList().Order());
+    }
+
+    /// <summary>It is believed: rows said to be in an order are given as they lie, though they are in no such order. The files' own word (Parquet's) is not asked.</summary>
+    [Theory]
+    [MemberData(nameof(Formats))]
+    public void AnOrderSaid_IsBelieved(string format)
+    {
+        Written[] rows = [new(3, "c", 1, 0), new(1, "a", 2, 0), new(2, "b", 3, 0)];
+        string path = Write(format, rows);
+        Assert.Equal(rows, ScannedRows.Scan<Written>(format, path, static r => r.OrderBy(static x => x.id)).OrderBy(static x => x.id).ToList());
+        Assert.Equal(rows, rows.AsQuery(static r => r.OrderBy(static x => x.id)).OrderBy(static x => x.id).ToList());
+        Assert.Equal([1, 2, 3], ScannedRows.Scan<Written>(format, path, static r => r.OrderBy(static x => x.id)).OrderBy(static x => x.Name).Select(static x => x.id).ToList());
+    }
+
+    [Fact]
+    public void AnOrderSaid_IsOfMembersAlone()
+    {
+        string path = Write("csv", new Written(1, "a", 2, 0));
+        foreach (Func<IQueryable<Written>, IOrderedQueryable<Written>> sortedBy in (Func<IQueryable<Written>, IOrderedQueryable<Written>>[])
+            [static r => r.OrderBy(static x => x.id % 2), static r => r.Where(static x => x.id > 0).OrderBy(static x => x.id), static r => r.OrderBy(static x => x.id).ThenBy(static x => x.Name.Length)])
+        {
+            Assert.Contains("rows => rows.OrderBy(r => r.Day)", Assert.Throws<ArgumentException>(() => Query.ScanCsv(path, sortedBy: sortedBy)).Message);
+        }
+        Assert.Throws<ArgumentException>(() => ((IEnumerable<Written>)Query.ScanCsv<Written>(path)).AsQuery(static r => r.OrderBy(static x => x.id)));
+    }
+
     public sealed record Narrow(int A, float F, int Whole, DateOnly Day);
 
     public sealed record Wide(long A, double F, decimal Whole, DateTime Day);

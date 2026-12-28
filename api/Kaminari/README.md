@@ -54,7 +54,9 @@ record Total(string Region, decimal Amount);
   cannot hold (`double` for an `int`) fails the `Scan` call; a number that widens (`int` for a `long`, a `decimal` or a `double`) is widened, a whole number is read into a narrower member (`long` into an
   `int`: one beyond its range fails the query that reads it), and the query computes in the members' types. Of CSV and JSON the values are read as the members' types, none guessed, and one that is not of its type fails the query; a JSON record may lack a field, which is
   null. Times are in microseconds, those of a time zone in UTC for a `DateTime`. The keys of `key=value` directories are columns too. The list of files is that of the call; nothing is held
-  open, and there is nothing to dispose. An order a Parquet file declares of its rows is trusted. Rows in memory and files, of any formats, go together in one query.
+  open, and there is nothing to dispose. An order a Parquet file declares of its rows is trusted. Of any format, and of rows in memory, the caller may say the order they are
+  stored in, as the query that would sort them so (`Query.ScanCsv<Entry>("logs/*.csv", sortedBy: rows => rows.OrderBy(r => r.Time))`): a query then sorts no more by it, reads the last rows from the end where the format
+  has one, and groups and joins by it as the rows come. It is believed without a look: where the rows do not come so, results are wrong. Rows in memory and files, of any formats, go together in one query.
 * **Columns** are the public readable properties of the row type, by `Sazanami/Data`'s rules (`ArrowRowBuilder<T>` in,
   `ArrowRowMapper<T>` out); a type that is a value (a number, a string) is one column named `value`.
 * **Semantics** are the IR's (`kernel/Samidare/IR/SEMANTICS.md`): the rows LINQ to Objects gives of the same rows, in
@@ -89,6 +91,7 @@ record Total(string Region, decimal Amount);
 | `Linq/AsyncQueryExtensions.cs` | The awaited forms |
 | `Linq/PlanRun.cs` | A plan bound for the engine, and what it gives read as rows or as one value |
 | `Linq/EngineBackend.cs` | The engine as the compiler sees it: its capabilities, and collections in memory as tables |
+| `Linq/StoredOrder.cs` | The order a caller says the rows are stored in, compiled from the query that says it |
 | `Linq/RowsSource.cs` | An enumerable as a table the engine reads (`IBatchSource`), a batch at a time |
 | `Linq/Refusals.cs` | The refusals: their kinds and what they say |
 
