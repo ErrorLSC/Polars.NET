@@ -77,11 +77,12 @@ public sealed record CsvReadOptions : ICsvFormat
     /// <summary>Whether inference takes dates, times and datetimes (false: they are strings).</summary>
     public bool TryParseDates { get; init; } = true;
 
-    /// <summary>The input's encoding; null is UTF-8 (a byte order mark tells UTF-8 or UTF-16 apart).</summary>
-    public System.Text.Encoding? Encoding { get; init; }
-
-    /// <summary>What a byte sequence the encoding does not define is: an error (the default) or U+FFFD.</summary>
-    public CsvInvalidText InvalidText { get; init; } = CsvInvalidText.Error;
+    /// <summary>
+    /// The input's encoding, UTF-8 by default: a code page (<c>932</c>), a name (<c>"shift_jis"</c>), one of
+    /// <see cref="CsvEncoding"/>'s own (<see cref="CsvEncoding.ShiftJis"/>). Text it does not define is an error, or U+FFFD
+    /// with <see cref="CsvEncoding.Lossy"/>. A byte order mark tells UTF-8 or UTF-16 apart.
+    /// </summary>
+    public CsvEncoding Encoding { get; init; }
 
     /// <summary>
     /// The columns and their types: nothing is inferred. With a header the columns are matched by name (the output in
@@ -178,19 +179,6 @@ public sealed record CsvReadOptions : ICsvFormat
         CsvReadOptions chosen = this with { Columns = columns, MaxRows = plan.MaxRows };
         return plan.FilterRows ? chosen with { Filter = plan.Filter, FilterRows = true } : chosen;
     }
-}
-
-/// <summary>
-/// What text an encoding does not define becomes: read, a byte sequence the input's encoding does not define; written,
-/// a character the output's encoding cannot write.
-/// </summary>
-public enum CsvInvalidText
-{
-    /// <summary>An error naming its row (and line, or column).</summary>
-    Error,
-
-    /// <summary>The replacement character: U+FFFD read, '?' written.</summary>
-    Replace,
 }
 
 /// <summary>Whether a local file is read through a memory mapping.</summary>

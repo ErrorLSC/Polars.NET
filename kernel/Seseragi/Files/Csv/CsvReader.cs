@@ -118,7 +118,7 @@ public sealed class CsvReader : IDisposable, IAsyncDisposable
             throw new CsvFormatException($"The text holds an unpaired surrogate at character {invalid}.");
         var source = new MemoryRandomAccess(buffer.Memory[..length]);
         // The text is UTF-8 now, whatever encoding the options name.
-        CsvReadOptions utf8 = options with { Encoding = null, InvalidText = CsvInvalidText.Error };
+        CsvReadOptions utf8 = options with { Encoding = default };
         return DualMode.Sync(OpenSourceAsync(source, buffer, utf8, mappable: false, useAsync: false, default));
     }
 
@@ -204,7 +204,6 @@ public sealed class CsvReader : IDisposable, IAsyncDisposable
             if (t.Length == 0 || t.Any(char.IsAsciiDigit)) throw new ArgumentException("The thousands separator is one or more characters, no digits.", nameof(options));
             if (t == (options.DecimalComma ? "," : ".")) throw new ArgumentException($"The thousands separator '{t}' is the decimal point too.", nameof(options));
         }
-        if (!Enum.IsDefined(options.InvalidText)) throw new ArgumentOutOfRangeException(nameof(options), $"Unknown InvalidText {options.InvalidText}.");
         if (options.SkipLines < 0 || options.SkipRows < 0 || options.SkipRowsAfterHeader < 0)
             throw new ArgumentOutOfRangeException(nameof(options), "SkipLines, SkipRows and SkipRowsAfterHeader cannot be negative.");
         if (options.SkipLines > 0 && options.SkipRows > 0)

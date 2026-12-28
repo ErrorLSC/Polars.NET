@@ -166,7 +166,7 @@ public sealed class CsvDatasetWriterTests : IDisposable
             var writer = new CsvWriteOptions
             {
                 Compression = compression, PieceBytes = 16 << 10, IncludeBom = codePage is 1200,
-                Encoding = codePage is int page ? Kaminari.Sazanami.Text.TextEncodings.Resolve(page) : null,
+                Encoding = codePage ?? CsvEncoding.UTF8,
             };
             DatasetWriteResult<DatasetWrittenFile> result = CsvDatasetWriter.Write(At("g"), batches[0].Schema, batches,
                 new CsvDatasetWriteOptions { PartitionBy = ["k"], Writer = writer, MaxDegreeOfParallelism = 4 });

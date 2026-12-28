@@ -68,10 +68,7 @@ public sealed record CsvDatasetOptions : DatasetOptions, ICsvFormat
     public bool TryParseDates { get; init; } = true;
 
     /// <inheritdoc cref="CsvReadOptions.Encoding"/>
-    public System.Text.Encoding? Encoding { get; init; }
-
-    /// <inheritdoc cref="CsvReadOptions.InvalidText"/>
-    public CsvInvalidText InvalidText { get; init; } = CsvInvalidText.Error;
+    public CsvEncoding Encoding { get; init; }
 
     /// <inheritdoc cref="CsvReadOptions.ViewTypes"/>
     public bool ViewTypes { get; init; } = true;
@@ -126,7 +123,6 @@ public sealed record CsvDatasetOptions : DatasetOptions, ICsvFormat
         FalseValues = FalseValues,
         TryParseDates = TryParseDates,
         Encoding = Encoding,
-        InvalidText = InvalidText,
         SchemaOverrides = SchemaOverrides,
         InferSchemaLength = InferSchemaLength,
         IgnoreErrors = IgnoreErrors,

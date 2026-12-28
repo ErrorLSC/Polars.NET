@@ -135,37 +135,11 @@ public static class ManagedCsv
 
     /// <summary>The encoding of a code page (932, 1252, 65001 …), legacy code pages included (no provider registered).</summary>
     /// <exception cref="ArgumentException">.NET knows no encoding of that code page.</exception>
-    internal static System.Text.Encoding EncodingOf(int codePage)
-    {
-        // 0 is the machine's ANSI code page on Windows: a file's encoding never depends on where it is read.
-        if (codePage <= 0)
-            throw new ArgumentOutOfRangeException(nameof(codePage), codePage, "A code page names one encoding (932 for Shift_JIS, 1252 for Windows-1252 …): 0 and below name none.");
-        try
-        {
-            return Kaminari.Sazanami.Text.TextEncodings.Resolve(codePage);
-        }
-        catch (Exception e) when (e is NotSupportedException or ArgumentException)
-        {
-            throw new ArgumentException(
-                $"Code page {codePage} is no text encoding .NET knows: give another code page (932 for Shift_JIS, 1252 for Windows-1252 …) or a name.", nameof(codePage), e);
-        }
-    }
+    internal static System.Text.Encoding EncodingOf(int codePage) => CsvEncoding.FromCodePage(codePage).Encoding;
 
     /// <summary>The encoding of a name ("shift_jis", "gbk", "windows-1252" …; case does not matter).</summary>
     /// <exception cref="ArgumentException">.NET knows no encoding of that name.</exception>
-    internal static System.Text.Encoding EncodingOf(string name)
-    {
-        ArgumentException.ThrowIfNullOrWhiteSpace(name);
-        try
-        {
-            return Kaminari.Sazanami.Text.TextEncodings.Resolve(name);
-        }
-        catch (Exception e) when (e is NotSupportedException or ArgumentException)
-        {
-            throw new ArgumentException(
-                $"'{name}' names no text encoding .NET knows: give a name such as \"shift_jis\", \"gbk\" or \"windows-1252\", or a code page.", nameof(name), e);
-        }
-    }
+    internal static System.Text.Encoding EncodingOf(string name) => CsvEncoding.FromName(name).Encoding;
 
     // ================================================================= options
 
@@ -192,8 +166,7 @@ public static class ManagedCsv
         TrueValues = a.TrueValues,
         FalseValues = a.FalseValues,
         TryParseDates = a.TryParseDates,
-        Encoding = a.Encoding,
-        InvalidText = a.LossyEncoding ? CsvInvalidText.Replace : CsvInvalidText.Error,
+        Encoding = CsvEncoding.Of(a.Encoding, a.LossyEncoding),
         SchemaOverrides = overrides,
         InferSchemaLength = a.InferSchemaLength switch { null => null, > WholeInputFrom => null, var n => (int)n.Value },
         RaiseIfEmpty = a.RaiseIfEmpty,
@@ -597,8 +570,7 @@ public static class ManagedCsv
         TimeFormat = w.TimeFormat,
         DatetimeFormat = w.DatetimeFormat,
         ThousandsSeparator = w.ThousandsSeparator,
-        Encoding = w.Encoding,
-        InvalidText = w.LossyEncoding ? CsvInvalidText.Replace : CsvInvalidText.Error,
+        Encoding = CsvEncoding.Of(w.Encoding, w.LossyEncoding),
         Compression = w.Compression switch
         {
             PlExternalCompression.Uncompressed => CsvCompression.None,

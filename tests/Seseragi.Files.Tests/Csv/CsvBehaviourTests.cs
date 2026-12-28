@@ -285,7 +285,7 @@ public class CsvBehaviourTests
                 "infer_schema_length" => options with { InferSchemaLength = v.ValueKind == JsonValueKind.Null ? null : v.GetInt32() },
                 "row_index_name" => options with { RowIndexColumn = v.GetString() },
                 "row_index_offset" => options with { RowIndexOffset = v.GetInt64() },
-                "encoding" => options with { InvalidText = v.GetString() == "utf8-lossy" ? CsvInvalidText.Replace : CsvInvalidText.Error },
+                "encoding" => options with { Encoding = v.GetString() == "utf8-lossy" ? CsvEncoding.LossyUTF8 : default },
                 "null_values" => options with { NullValues = [.. v.EnumerateArray().Select(x => x.GetString()!)] },
                 "missing_is_null" => options with { MissingIsNull = v.GetBoolean() },
                 "comment_prefix" => options with { CommentPrefix = v.GetString() },

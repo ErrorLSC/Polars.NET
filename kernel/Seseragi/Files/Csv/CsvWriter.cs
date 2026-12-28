@@ -37,11 +37,11 @@ public sealed class CsvWriter : IDisposable, IAsyncDisposable, IRowEncoder<CsvCe
         var syntax = new CsvSyntax(options);
         CheckFormats(schema, syntax);
         _syntax = syntax;
-        if (options.Encoding is { } encoding)
+        if (options.Encoding.Given is { } encoding)
         {
-            if (sink.IsText && encoding.CodePage != 65001)
+            if (sink.IsText)
                 throw new ArgumentException("Text is written as characters, in no encoding (write bytes to encode them).", nameof(options));
-            _encoder = TextEncoder.For(encoding, options.InvalidText == CsvInvalidText.Replace);
+            _encoder = TextEncoder.For(encoding, options.Encoding.IsLossy);
             _encodingName = $"{encoding.WebName} ({encoding.CodePage})";
             CheckEncoding(options, encoding);
         }
@@ -67,7 +67,7 @@ public sealed class CsvWriter : IDisposable, IAsyncDisposable, IRowEncoder<CsvCe
         }
         WriteUtf8Head(utf8, schema, options, syntax);
         using var output = new NativeBufferWriter(utf8.WrittenCount * 2 + 8);
-        output.Write(options.IncludeBom ? TextEncoder.ByteOrderMark(options.Encoding!.CodePage) : []);
+        output.Write(options.IncludeBom ? TextEncoder.ByteOrderMark(options.Encoding.Encoding.CodePage) : []);
         if (!_encoder.TryEncode(utf8.WrittenSpan, output, out _)) throw UnwritableName(schema);
         _rows.Prepend(output.WrittenSpan);
     }
@@ -78,7 +78,7 @@ public sealed class CsvWriter : IDisposable, IAsyncDisposable, IRowEncoder<CsvCe
         foreach (Field field in schema.FieldsList)
             if (UnwritableCharacter(field.Name) is { } character)
                 return new ArgumentException($"The header: column '{field.Name}' has {character}, which {_encodingName} cannot write: "
-                    + "rename the column, set InvalidText to Replace (it becomes '?'), or write UTF-8.", nameof(schema));
+                    + "rename the column, give the encoding with .Lossy() (it becomes '?'), or write UTF-8.", nameof(schema));
         return new ArgumentException($"The header cannot be written in {_encodingName}.", nameof(schema));
     }
 
@@ -564,7 +564,7 @@ public sealed class CsvWriter : IDisposable, IAsyncDisposable, IRowEncoder<CsvCe
                 if (!System.Text.Unicode.Utf8.IsValid(field.WrittenSpan))
                     return new CsvWriteException($"Row {r}: Column '{name}': a string that is not UTF-8 (Arrow strings must be).", name, r);
                 return new CsvWriteException($"Row {r}: Column '{name}': {Character(field.WrittenSpan, at)} cannot be written in {_encodingName}: "
-                    + "set InvalidText to Replace (it becomes '?'), or write UTF-8.", name, r);
+                    + "give the encoding with .Lossy() (it becomes '?'), or write UTF-8.", name, r);
             }
         return null;
     }

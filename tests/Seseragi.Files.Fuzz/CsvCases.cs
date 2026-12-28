@@ -191,13 +191,13 @@ internal sealed class CsvCases(IReadOnlyList<string> corpus) : IFuzzCases
             bytes = File.ReadAllBytes(source);
             options = OptionsOf(Path.GetFileName(source));
         }
-        traits?.Add(source == "generated" ? "generated" : options.Encoding is null ? "corpus" : "corpus-legacy");
+        traits?.Add(source == "generated" ? "generated" : options.Encoding.Given is null ? "corpus" : "corpus-legacy");
         if (random.Next(4) != 0)
         {
             bytes = Mutate(random, bytes);
             traits?.Add("mutated");
         }
-        if (random.Next(3) == 0 && options.Encoding is null && CsvGenerator.Encode(random, bytes, options) is { } encoded)
+        if (random.Next(3) == 0 && options.Encoding.Given is null && CsvGenerator.Encode(random, bytes, options) is { } encoded)
         {
             (bytes, options) = (encoded.Bytes, encoded.Options);
             traits?.Add("encoded");
@@ -216,8 +216,8 @@ internal sealed class CsvCases(IReadOnlyList<string> corpus) : IFuzzCases
         var options = new CsvReadOptions();
         if (name.Contains(".semicolon.", StringComparison.Ordinal)) options = options with { Separator = ';' };
         if (name.Contains(".tab.", StringComparison.Ordinal)) options = options with { Separator = '\t' };
-        if (name.Contains(".cp932.", StringComparison.Ordinal)) options = options with { Encoding = Kaminari.Sazanami.Text.TextEncodings.Resolve(932) };
-        if (name.Contains(".cp1252.", StringComparison.Ordinal)) options = options with { Encoding = Kaminari.Sazanami.Text.TextEncodings.Resolve(1252) };
+        if (name.Contains(".cp932.", StringComparison.Ordinal)) options = options with { Encoding = 932 };
+        if (name.Contains(".cp1252.", StringComparison.Ordinal)) options = options with { Encoding = 1252 };
         if (name.Contains(".skip2.", StringComparison.Ordinal)) options = options with { SkipRows = 2 };
         return options;
     }

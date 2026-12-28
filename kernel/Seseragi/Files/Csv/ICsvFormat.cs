@@ -58,10 +58,7 @@ internal interface ICsvFormat
     bool TryParseDates { get; }
 
     /// <inheritdoc cref="CsvReadOptions.Encoding"/>
-    System.Text.Encoding? Encoding { get; }
-
-    /// <inheritdoc cref="CsvReadOptions.InvalidText"/>
-    CsvInvalidText InvalidText { get; }
+    CsvEncoding Encoding { get; }
 
     /// <inheritdoc cref="CsvReadOptions.SchemaOverrides"/>
     IReadOnlyDictionary<string, IArrowType>? SchemaOverrides { get; }

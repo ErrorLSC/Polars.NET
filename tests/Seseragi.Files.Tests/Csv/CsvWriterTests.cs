@@ -48,8 +48,7 @@ public class CsvWriterTests
                     InFlightBytes = random.Next(2) == 0 ? random.Next(1, 4000) : 256L << 20,
                     BatchOwnership = random.Next(2) == 0 ? BatchOwnership.Caller : BatchOwnership.Writer,
                     LeaveOpen = true,
-                    Encoding = random.Next(3) == 0 ? Kaminari.Sazanami.Text.TextEncodings.Resolve(((int[])[932, 1200, 54936, 1252])[random.Next(4)]) : null,
-                    InvalidText = CsvInvalidText.Replace,
+                    Encoding = random.Next(3) == 0 ? CsvEncoding.FromCodePage(((int[])[932, 1200, 54936, 1252])[random.Next(4)]).Lossy() : CsvEncoding.LossyUTF8,
                 };
                 using var output = new MemoryStream();
                 using (CsvWriter writer = CsvWriter.Create(output, schema, options))
@@ -58,7 +57,7 @@ public class CsvWriterTests
                         writer.Write(options.BatchOwnership == BatchOwnership.Writer ? Owned(part) : part);
                         if (random.Next(5) == 0) writer.Flush();
                     }
-                byte[] encoded = options.Encoding is { } e ? Kaminari.Sazanami.Text.TextEncoder.Clone(e, replace: true).GetBytes(Encoding.UTF8.GetString(expected)) : expected;
+                byte[] encoded = options.Encoding.Given is { } e ? Kaminari.Sazanami.Text.TextEncoder.Clone(e, replace: true).GetBytes(Encoding.UTF8.GetString(expected)) : expected;
                 Assert.Equal(Convert.ToHexString(encoded), Convert.ToHexString(output.ToArray()));
             }
             finally { batches.ForEach(b => b.Dispose()); }
@@ -596,7 +595,7 @@ public class CsvWriterTests
         using var output = new HeldStream();
         var writer = CsvWriter.Create(output, schema, new CsvWriteOptions
         {
-            Encoding = System.Text.CodePagesEncodingProvider.Instance.GetEncoding(1252), IncludeHeader = false,
+            Encoding = 1252, IncludeHeader = false,
             BatchOwnership = BatchOwnership.Writer, MaxDegreeOfParallelism = 4, PieceBytes = 100,
         });
         writer.Write(Rows(2000, 1500)); // owned: its pieces are encoded and written behind
@@ -628,7 +627,7 @@ public class CsvWriterTests
         {
             var e = Assert.Throws<CsvWriteException>(() => CsvWriter.Write(new MemoryStream(), schema, [batch], new CsvWriteOptions
             {
-                Encoding = System.Text.CodePagesEncodingProvider.Instance.GetEncoding(1252), PieceBytes = pieceBytes, MaxDegreeOfParallelism = 1,
+                Encoding = 1252, PieceBytes = pieceBytes, MaxDegreeOfParallelism = 1,
             }));
             Assert.Equal((1L, "s"), (e.Row, e.Column));
         }
@@ -794,7 +793,7 @@ public class CsvWriterTests
             using var output = new MemoryStream();
             var writer = CsvWriter.Create(output, schema, new CsvWriteOptions
             {
-                PieceBytes = 1, MaxDegreeOfParallelism = 1 + i % 4, Encoding = encoding, InvalidText = replace ? CsvInvalidText.Replace : CsvInvalidText.Error,
+                PieceBytes = 1, MaxDegreeOfParallelism = 1 + i % 4, Encoding = CsvEncoding.Of(encoding, replace),
             });
             var e = Assert.Throws<CsvWriteException>(() => writer.Write(batch));
             Assert.Equal("Row 2: Column 's': a string that is not UTF-8 (Arrow strings must be).", e.Message);

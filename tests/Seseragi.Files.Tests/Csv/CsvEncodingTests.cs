@@ -133,7 +133,7 @@ public class CsvEncodingTests
         byte[] head = encoding.GetBytes("a,b\n1,\"x\ny\"\n2,ok\n3,");
         byte[] tail = encoding.GetBytes("\n4,z\n");
         byte[] bytes = [.. head, .. invalid, .. tail];
-        string expected = $"Row 3 (line 5): the text is not valid {name} (check the encoding, or read it lossily: InvalidText = Replace, or the encoding with .Lossy())";
+        string expected = $"Row 3 (line 5): the text is not valid {name} (check the encoding, or read it lossily: the encoding with .Lossy())";
         foreach (int path in (int[])[0, 1, 2])
             foreach (int unit in (int[])[1 << 20, 3])
             {
@@ -141,7 +141,7 @@ public class CsvEncodingTests
                 var e = Assert.Throws<CsvFormatException>(() => Read(bytes, options));
                 Assert.Equal(expected, e.Message);
                 // Lossy: a replacement character, the rest read.
-                string lossy = Read(bytes, options with { InvalidText = CsvInvalidText.Replace });
+                string lossy = Read(bytes, options with { Encoding = options.Encoding.Lossy() });
                 Assert.Contains("3,\"�", lossy);
                 Assert.EndsWith("4,\"z\"", lossy);
             }
@@ -178,12 +178,11 @@ public class CsvEncodingTests
             byte[] bytes = [.. marked ? encoding.GetPreamble() : (byte[])[], .. encoding.GetBytes(text), .. odd ? (byte[])[0x41] : []];
             var options = new CsvReadOptions
             {
-                Encoding = marked && r.Next(2) == 0 ? null : encoding,
+                Encoding = CsvEncoding.Of(marked && r.Next(2) == 0 ? null : encoding, lossy: r.Next(2) == 0),
                 CommentPrefix = comments ? "#" : null,
                 LineEnd = custom ? '|' : null,
                 SkipLines = r.Next(5) == 0 ? r.Next(0, 40) : 0,
                 RaiseIfEmpty = r.Next(2) == 0,
-                InvalidText = r.Next(2) == 0 ? CsvInvalidText.Replace : CsvInvalidText.Error,
                 UnitBytes = units[r.Next(units.Length)],
                 MaxDegreeOfParallelism = r.Next(2) == 0 ? 1 : 4,
             };
@@ -212,7 +211,7 @@ public class CsvEncodingTests
     {
         // 0x81 then a newline: U+FFFD for 0x81, the newline still ends the record.
         byte[] bytes = [.. "a\nx"u8, 0x81, .. "\ny\n"u8];
-        var options = new CsvReadOptions { Encoding = TextEncodings.Resolve(932), InvalidText = CsvInvalidText.Replace };
+        var options = new CsvReadOptions { Encoding = CsvEncoding.ShiftJis.Lossy() };
         Assert.Equal("a:str | \"x�\" | \"y\"", Read(bytes, options));
         Assert.Equal("a:str | \"x�\" | \"y\"", Read(bytes, options with { ForceTranscode = true }));
     }
@@ -221,7 +220,7 @@ public class CsvEncodingTests
     public void LossyUtf8_RepairsInvalidSequences_ValidUnitsAsTheyAre()
     {
         byte[] bytes = [.. "a,b\n1,Jos"u8, 0xE9, .. "\n2,ok\n"u8];
-        Assert.Equal("a:i64,b:str | 1,\"Jos�\" | 2,\"ok\"", Read(bytes, new CsvReadOptions { InvalidText = CsvInvalidText.Replace }));
+        Assert.Equal("a:i64,b:str | 1,\"Jos�\" | 2,\"ok\"", Read(bytes, new CsvReadOptions { Encoding = CsvEncoding.LossyUTF8 }));
         var e = Assert.Throws<CsvFormatException>(() => Read(bytes, new CsvReadOptions()));
         Assert.Equal("Row 1 (line 2): the text is not UTF-8 (give the input's encoding)", e.Message);
     }
@@ -279,7 +278,7 @@ public class CsvEncodingTests
         byte[] Bytes(string before, byte[] invalid, string after) => [.. cp932.GetBytes(head + before[4..]), .. invalid, .. cp932.GetBytes(after)];
         var schema = new Schema([new Field("a", Int64Type.Default, true), new Field("b", StringType.Default, true)], null);
         var options = new CsvReadOptions { Encoding = TextEncodings.Resolve(932), Schema = schema };
-        const string Invalid = "the text is not valid shift_jis (check the encoding, or read it lossily: InvalidText = Replace, or the encoding with .Lossy())";
+        const string Invalid = "the text is not valid shift_jis (check the encoding, or read it lossily: the encoding with .Lossy())";
         foreach (int unit in (int[])[1 << 20, 5])
         {
             var o = options with { UnitBytes = unit };
@@ -328,7 +327,7 @@ public class CsvEncodingTests
             var options = new CsvReadOptions { Encoding = TextEncodings.Resolve(page), ForceTranscode = force };
             var e = Assert.Throws<CsvFormatException>(() => Read(bytes, options));
             Assert.StartsWith("Row 2 (line 3): the text is not valid", e.Message);
-            Assert.Equal("a:str | \"ok\" | \"x�\" | \"y\"", Read(bytes, options with { InvalidText = CsvInvalidText.Replace }));
+            Assert.Equal("a:str | \"ok\" | \"x�\" | \"y\"", Read(bytes, options with { Encoding = options.Encoding.Lossy() }));
         }
     }
 }

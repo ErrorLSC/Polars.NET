@@ -32,7 +32,7 @@ The public types live in `Kaminari.Seseragi.Files.Csv`; the machinery behind the
   the table code pages) is cut and tokenized on its own bytes, and only fields holding other bytes are decoded, so
   values, nulls and inference see the text a UTF-8 file would hold. UTF-16 in memory or a local file is cut on its own
   code units and decoded unit by unit. Other text (UTF-16 streams, stateful or EBCDIC pages) is decoded into UTF-8 first:
-  in blocks side by side when characters can be found from any boundary, else in order. `InvalidText` makes text the
+  in blocks side by side when characters can be found from any boundary, else in order. `CsvEncoding.Lossy` makes text the
   encoding does not define an error (its row and line) or U+FFFD.
 * **Records.** `Separator`, `Quote` (or none), `LineEnd` (LF, CRLF or a CR alone by default, or one chosen byte). A
   quoted field doubles its quotes and may hold separators and line ends. A blank line is a row of nulls. A record with
@@ -87,7 +87,7 @@ The public types live in `Kaminari.Seseragi.Files.Csv`; the machinery behind the
   number when the thousands separator holds a byte that needs quotes.
 * **Columns CSV cannot hold** (binary, nested, a time zone not known) are refused when the writer is made.
 * **Encodings.** UTF-8 by default (with a byte order mark: `IncludeBom`), or any .NET encoding without shift states. A
-  character the encoding cannot write is an error naming its row and column, or '?' (`InvalidText`), never a look-alike.
+  character the encoding cannot write is an error naming its row and column, or '?' (`CsvEncoding.Lossy`), never a look-alike.
 * **Compression.** gzip or Zstandard (`Compression`, `CompressionLevel`): each piece of rows a member or frame of its
   own, one valid file that every reader decompresses whole.
 * **Pieces side by side.** Rows are cut into pieces encoded (and compressed) on several threads into native memory and

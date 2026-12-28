@@ -432,11 +432,10 @@ public sealed class CsvDatasetTests : IDisposable
                 char => ';',
                 long => 7L,
                 int => 7,
-                CsvInvalidText => CsvInvalidText.Replace,
+                CsvEncoding => CsvEncoding.ShiftJis.Lossy(),
                 null when p.PropertyType == typeof(char?) => ';',
                 null when p.PropertyType == typeof(string) => "x",
                 null when p.PropertyType == typeof(IReadOnlyList<string>) => (string[])["x"],
-                null when p.PropertyType == typeof(Encoding) => Encoding.Latin1,
                 null when p.PropertyType == typeof(IReadOnlyDictionary<string, IArrowType>) => new Dictionary<string, IArrowType>(),
                 var value => throw new InvalidOperationException($"{p.Name}: another value than {value}?"),
             };

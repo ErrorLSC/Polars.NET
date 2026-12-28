@@ -104,7 +104,7 @@ public partial class CsvSkipTests
         {
             SkipLines = 2,
             CommentPrefix = prefix,
-            Encoding = kind == "cp932" ? encoding : null,
+            Encoding = kind == "cp932" ? encoding : CsvEncoding.UTF8,
             MaxDegreeOfParallelism = 4,
         };
         const string expected = "名前:str,値:i64 | \"あ\",1 | \"い\",2";

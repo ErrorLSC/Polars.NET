@@ -68,7 +68,7 @@ public class CsvUnitInvarianceTests
             }
         if (!planted)
         {
-            string asUtf8 = Outcome(() => CsvBehaviourTests.Read(Encoding.UTF8.GetBytes(text), options with { Encoding = null, InvalidText = CsvInvalidText.Error, ForceTranscode = false }, CsvBehaviourTests.CsvSource.Memory));
+            string asUtf8 = Outcome(() => CsvBehaviourTests.Read(Encoding.UTF8.GetBytes(text), options with { Encoding = default, ForceTranscode = false }, CsvBehaviourTests.CsvSource.Memory));
             if (asUtf8 != whole) Assert.Fail($"seed {seed}, page {page}: in UTF-8\n{Cut(asUtf8)}\nin the page\n{Cut(whole)}");
         }
 

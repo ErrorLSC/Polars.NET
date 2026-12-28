@@ -259,13 +259,13 @@ internal static class CsvInput
     /// </summary>
     private static (CsvCharset Charset, TextDecoder? Transcoder, int Mark) Choose(CsvReadOptions options, ReadOnlySpan<byte> start)
     {
-        if (!TextEncodings.TryChoose(options.Encoding, start, out Encoding encoding, out int mark))
+        if (!TextEncodings.TryChoose(options.Encoding.Given, start, out Encoding encoding, out int mark))
         {
             Encoding marked = TextEncodings.DetectBom(start, out _)!;
-            throw new CsvFormatException($"The input starts with a {marked.WebName} byte order mark, but the encoding given is {options.Encoding!.WebName} " +
+            throw new CsvFormatException($"The input starts with a {marked.WebName} byte order mark, but the encoding given is {options.Encoding.Encoding.WebName} " +
                 "(give the encoding the file is in, or none to follow the mark).");
         }
-        bool replace = options.InvalidText == CsvInvalidText.Replace;
+        bool replace = options.Encoding.IsLossy;
         TextDecoder decoder = TextEncodings.Decoder(encoding, replace);
         bool utf8 = encoding.CodePage == 65001;
         if (!options.ForceTranscode && OnItsBytes(decoder, options))

@@ -70,7 +70,7 @@ internal sealed class CsvWriteCases(IReadOnlyList<string> seeds) : IFuzzCases
                 MaxDegreeOfParallelism = 1, BatchOwnership = BatchOwnership.Caller, PieceBytes = 1 << 26, WindowPieces = 1,
             }, Output.Stream, async: false, null, null);
 
-            bool text = (options.Encoding is null || options.Encoding.CodePage == 65001) && options.Compression == CsvCompression.None;
+            bool text = options.Encoding.Given is null && options.Compression == CsvCompression.None;
             var output = (Output)random.Next(text ? 5 : 3);
             bool useAsync = random.Next(3) == 0;
             int threads = random.Next(1, 9);
@@ -85,7 +85,7 @@ internal sealed class CsvWriteCases(IReadOnlyList<string> seeds) : IFuzzCases
             };
             List<RecordBatch> split = Resplit(random, batches);
             traits.AddRange([$"output:{output}", $"threads:{threads}", $"own:{candidateOptions.BatchOwnership}", useAsync ? "async" : "sync",
-                $"enc:{options.Encoding?.CodePage.ToString() ?? "utf8"}", $"comp:{options.Compression}", $"style:{options.QuoteStyle}"]);
+                $"enc:{options.Encoding}", $"comp:{options.Compression}", $"style:{options.QuoteStyle}"]);
             var candidate = Write(schema, split, candidateOptions, output, useAsync, random.Next(4) == 0 ? new Random(random.Next()) : null, random);
             string described = $"output {output}, threads {threads}, ownership {candidateOptions.BatchOwnership}, pieces {candidateOptions.PieceBytes}, "
                 + $"window {candidateOptions.WindowPieces}/{candidateOptions.WindowBytes}, in flight {candidateOptions.InFlightBytes}, async {useAsync}, "
@@ -359,7 +359,7 @@ internal sealed class CsvWriteCases(IReadOnlyList<string> seeds) : IFuzzCases
         if (random.Next(4) == 0)
         {
             int page = Pick(random, CodePages);
-            options = options with { Encoding = TextEncodings.Resolve(page), InvalidText = random.Next(2) == 0 ? CsvInvalidText.Replace : CsvInvalidText.Error };
+            options = options with { Encoding = CsvEncoding.Of(TextEncodings.Resolve(page), lossy: random.Next(2) == 0) };
         }
         if (options.DateFormat is not null || options.TimeFormat is not null || options.DatetimeFormat is not null) traits.Add("formats");
         if (options.FloatPrecision is not null || options.FloatScientific is not null) traits.Add("floats");

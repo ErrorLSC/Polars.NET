@@ -46,8 +46,7 @@ internal static class CsvGenerator
         }
         options = options with
         {
-            Encoding = marked && random.Next(2) == 0 ? null : TextEncodings.Resolve(page),
-            InvalidText = random.Next(3) == 0 ? CsvInvalidText.Replace : CsvInvalidText.Error,
+            Encoding = CsvEncoding.Of(marked && random.Next(2) == 0 ? null : TextEncodings.Resolve(page), lossy: random.Next(3) == 0),
             ForceTranscode = random.Next(4) == 0,
             TranscodeWhole = random.Next(4) == 0,
         };

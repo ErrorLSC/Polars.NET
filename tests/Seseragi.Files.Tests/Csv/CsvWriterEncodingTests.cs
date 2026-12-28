@@ -49,7 +49,7 @@ public class CsvWriterEncodingTests
                 using var output = new MemoryStream();
                 CsvWriter.Write(output, schema, batches, new CsvWriteOptions
                 {
-                    Encoding = encoding, InvalidText = CsvInvalidText.Replace, IncludeBom = bom, PieceBytes = 300, MaxDegreeOfParallelism = 3,
+                    Encoding = CsvEncoding.Of(encoding, lossy: true), IncludeBom = bom, PieceBytes = 300, MaxDegreeOfParallelism = 3,
                 });
                 byte[] expected = [.. bom ? TextEncoder.ByteOrderMark(codePage).ToArray() : [], .. TextEncoder.Clone(encoding, replace: true).GetBytes(text)];
                 Assert.Equal(Convert.ToHexString(expected), Convert.ToHexString(output.ToArray()));
@@ -74,7 +74,7 @@ public class CsvWriterEncodingTests
     {
         var schema = new Schema([F("a", StringType.Default)], null);
         string?[] values = [.. Enumerable.Range(0, 300).Select(i => i == 150 ? "café" : i == 151 ? "naïve" : $"行 {i}")];
-        const string Expected = "Row 150: Column 'a': 'é' (U+00E9) cannot be written in shift_jis (932): set InvalidText to Replace (it becomes '?'), or write UTF-8.";
+        const string Expected = "Row 150: Column 'a': 'é' (U+00E9) cannot be written in shift_jis (932): give the encoding with .Lossy() (it becomes '?'), or write UTF-8.";
         for (int i = 0; i < 60; i++)
         {
             var options = new CsvWriteOptions
@@ -108,11 +108,11 @@ public class CsvWriterEncodingTests
         Assert.Contains("null value", Assert.Throws<ArgumentException>(() => CsvWriter.Create(new MemoryStream(), plain, new CsvWriteOptions { Encoding = sjis, NullValue = "∅" })).Message);
         Assert.Contains("line terminator", Assert.Throws<ArgumentException>(() => CsvWriter.Create(new MemoryStream(), plain, new CsvWriteOptions { Encoding = sjis, LineTerminator = "é\n" })).Message);
         Assert.Contains("byte order mark", Assert.Throws<ArgumentException>(() => CsvWriter.Create(new MemoryStream(), plain, new CsvWriteOptions { Encoding = sjis, IncludeBom = true })).Message);
-        Assert.Throws<ArgumentException>(() => CsvWriter.Create(new MemoryStream(), plain, new CsvWriteOptions { Encoding = sjis, InvalidText = CsvInvalidText.Replace, Separator = '?' }));
+        Assert.Throws<ArgumentException>(() => CsvWriter.Create(new MemoryStream(), plain, new CsvWriteOptions { Encoding = CsvEncoding.Of(sjis, lossy: true), Separator = '?' }));
         Assert.Throws<ArgumentException>(() => CsvWriter.Create(new StringWriter(), plain, new CsvWriteOptions { Encoding = sjis }));
         Assert.Throws<NotSupportedException>(() => CsvWriter.Create(new MemoryStream(), plain, new CsvWriteOptions { Encoding = TextEncodings.Resolve(50220) }));
         // Replaced: a header name the encoding cannot write is '?'.
-        Assert.Equal("pr?nom\n", sjis.GetString(Bytes(new Schema([F("prénom", StringType.Default)], null), [], new CsvWriteOptions { Encoding = sjis, InvalidText = CsvInvalidText.Replace })));
+        Assert.Equal("pr?nom\n", sjis.GetString(Bytes(new Schema([F("prénom", StringType.Default)], null), [], new CsvWriteOptions { Encoding = CsvEncoding.Of(sjis, lossy: true) })));
         // UTF-8 named as an encoding: as without one, text outputs too.
         Assert.Equal("a\n", CsvWriter.WriteString(plain, [], new CsvWriteOptions { Encoding = Encoding.UTF8 }));
     }
@@ -136,7 +136,7 @@ public class CsvWriterEncodingTests
         var b = new StringArray.Builder().Append("1").Append("2").Build();
         using var batch = new RecordBatch(schema, [a, b], 2);
         Encoding latin = TextEncodings.Resolve(1252);
-        byte[] written = Bytes(schema, [batch], new CsvWriteOptions { Encoding = latin, InvalidText = CsvInvalidText.Replace });
+        byte[] written = Bytes(schema, [batch], new CsvWriteOptions { Encoding = CsvEncoding.Of(latin, lossy: true) });
         Assert.Equal("a,b\nx?y,1\n?q?,2\n", latin.GetString(written));
         using CsvReader reader = CsvReader.Open(new MemoryStream(written), new CsvReadOptions { Encoding = latin, Schema = schema });
         List<RecordBatch> back = [.. reader.ReadBatches()];

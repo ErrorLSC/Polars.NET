@@ -460,6 +460,21 @@ public sealed class ScanTests : IDisposable
         Assert.Equal([new Tail("007", 1)], Query.ScanCsv<Tail>(path, new() { Separator = ';' }).ToList());
     }
 
+    public sealed record 売上(int 番号, string 顧客名, decimal 金額);
+
+    [Fact]
+    public void ACsvInAnotherEncoding_IsReadByItsCodePageOrName()
+    {
+        string path = Path.Combine(_directory, "sjis.csv");
+        // (The second bytes of ソ and 表 are backslashes.)
+        File.WriteAllBytes(path, CsvEncoding.ShiftJis.Encoding.GetBytes("番号,顧客名,金額\n1,髙橋商店,1200.50\n2,ソニー表示,80\n"));
+        foreach (CsvEncoding encoding in (CsvEncoding[])[932, "shift_jis", CsvEncoding.ShiftJis])
+            Assert.Equal([new(2, "ソニー表示", 80m)], Query.ScanCsv<売上>(path, new() { Encoding = encoding }).Where(static x => x.顧客名.StartsWith("ソ")).ToList());
+        File.WriteAllBytes(path, [.. "番号,顧客名,金額\n1,"u8, 0xFF, .. ",5\n"u8]);
+        Assert.Contains("UTF-8", Assert.ThrowsAny<Exception>(() => Query.ScanCsv<売上>(path).ToList()).Message);
+        Assert.Equal([new(1, "\uFFFD", 5m)], Query.ScanCsv<売上>(path, new() { Encoding = CsvEncoding.LossyUTF8 }).ToList());
+    }
+
     public sealed record Doubt(int Id, int? Amount, string Name);
 
     [Theory]
