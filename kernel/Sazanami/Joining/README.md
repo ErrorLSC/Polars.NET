@@ -53,8 +53,8 @@ own; to number the distinct keys themselves (a grouping, a partitioned write) us
 * **The keys of a batch are read by many threads at once** (compared, their runs' ends found): nothing of them is written
   after they are made.
 * **Keys are compared by `Ordering/ArrowOrder`** (the columns made once per batch, which read rows by the addresses of their
-  buffers: `MergeKeys` takes the `Pins` that hold memory that is not native in place), and tie as they sort. One ascending
-  key of 32 or 64 bit whole numbers without nulls is compared as plain numbers, runs of several right rows too: up to a
+  buffers: `MergeKeys` takes the `Pins` that hold memory that is not native in place), and tie as they sort. One key of 32 or 64 bit whole
+  numbers without nulls is compared as plain numbers, in a loop of its own for each direction, runs of several right rows too: up to a
   run that may go on behind the window, or that has more rows than the buffers have room for.
 * **With nulls not equal** a left row with a null at any key has no match, whatever it ties with, and only the left row
   moves on: a null of a later key lies inside its group, not at an end of the side.

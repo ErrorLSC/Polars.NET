@@ -367,7 +367,7 @@ public class MergePairsTests
             double nulls = random.Next(3) == 0 ? 0 : random.Next(2) == 0 ? 0.1 : 0.4;
             using Side left = Table(random, kinds, order, random.Next(41), few, nulls, sorted: true);
             using Side right = Table(random, kinds, order, random.Next(41), few, nulls, sorted: true);
-            if (kinds.Length == 1 && IsPlain(kinds[0]) && nulls == 0 && !order[0].Descending && left.Rows > 0 && right.Rows > 0) plainRounds++;
+            if (kinds.Length == 1 && IsPlain(kinds[0]) && nulls == 0 && left.Rows > 0 && right.Rows > 0) plainRounds++;
             foreach (MergeKind kind in AllKinds)
             {
                 string expected = Text(Reference(left, right, kind, nullsEqual));
@@ -473,16 +473,18 @@ public class MergePairsTests
     }
 
     [Theory]
-    [InlineData("int64")]
-    [InlineData("int32")]
-    [InlineData("date32")]
-    [InlineData("timestamp")]
-    public void PlainNumbers_AreReadPlainly_AndGiveThePairsOfTheGeneralLoop(string kind)
+    [InlineData("int64", false)]
+    [InlineData("int32", false)]
+    [InlineData("date32", false)]
+    [InlineData("timestamp", false)]
+    [InlineData("int64", true)]
+    [InlineData("int32", true)]
+    public void PlainNumbers_AreReadPlainly_AndGiveThePairsOfTheGeneralLoop(string kind, bool descending)
     {
         // Larger sides: mostly one row a key, some runs, buffers that hold many pairs.
         var random = new Random(kind.Length);
-        SortKey[] order = [new SortKey()];
-        object?[] Sorted(int rows, int range) => [.. Enumerable.Range(0, rows).Select(_ => random.Next(range)).Order().Select(v => kind is "int64" or "timestamp" ? (object)(long)v : v)];
+        SortKey[] order = [new SortKey(descending)];
+        object?[] Sorted(int rows, int range) => [.. Enumerable.Range(0, rows).Select(_ => random.Next(range)).OrderBy(v => descending ? -v : v).Select(v => kind is "int64" or "timestamp" ? (object)(long)v : v)];
         using var left = new Side([kind], [Sorted(3000, 2500)], [0, 1, 700, 700, 1900, 3000]);
         using var right = new Side([kind], [Sorted(2000, 2500)], [0, 900, 901, 2000]);
         MergeKeys leftKeys = left.Batch(1, plain: true), general = left.Batch(1, plain: false);

@@ -433,7 +433,6 @@ internal sealed class MergePairs
     private readonly SortKey[] _order;
     private readonly MergeKind _kind;
     private readonly bool _nullsEqual;
-    private readonly bool _ascending; // one key, ascending: plain numbers may be compared as such
 
     /// <param name="order">Each key's direction and place of nulls, as both sides are sorted.</param>
     /// <param name="kind">What the join gives.</param>
@@ -444,7 +443,6 @@ internal sealed class MergePairs
         _order = [.. order];
         _kind = kind;
         _nullsEqual = nullsEqual;
-        _ascending = order.Length == 1 && !order[0].Descending;
     }
 
     /// <summary>What the join gives.</summary>
@@ -495,7 +493,7 @@ internal sealed class MergePairs
         if ((uint)l > (uint)leftRows || (uint)r > (uint)rightRows || (uint)end > (uint)rightRows || (end != 0 && end <= r) || (uint)paired > (uint)(rightRows - r))
             throw new ArgumentException("The state is not of this left batch and right window (NextLeft, NextRight).", nameof(state));
         bool nullRule = !_nullsEqual && left.MayBeNull;
-        bool plain = !wholeRun && _ascending && left.Width != 0 && left.Width == right.Width;
+        bool plain = !wholeRun && _order.Length == 1 && left.Width != 0 && left.Width == right.Width;
         // (Taken once a call: a batch's values are found through its array each time they are asked for.)
         ReadOnlySpan<int> left4 = plain && left.Width == 4 ? left.Numbers<int>() : default, right4 = plain && left.Width == 4 ? right.Numbers<int>() : default;
         ReadOnlySpan<long> left8 = plain && left.Width == 8 ? left.Numbers<long>() : default, right8 = plain && left.Width == 8 ? right.Numbers<long>() : default;
@@ -505,8 +503,13 @@ internal sealed class MergePairs
             // Plain numbers go on by themselves, up to a run that may go on behind the window or has no room in the buffers; the step below takes that.
             if (plain && end == 0 && paired == 0)
             {
-                if (left.Width == 4) Plain(left4, right4, _kind, moreRight, ref l, ref r, lefts, rights, ref n, runPairs);
-                else Plain(left8, right8, _kind, moreRight, ref l, ref r, lefts, rights, ref n, runPairs);
+                switch (left.Width, _order[0].Descending)
+                {
+                    case (4, false): Plain<int, Ascending>(left4, right4, _kind, moreRight, ref l, ref r, lefts, rights, ref n, runPairs); break;
+                    case (4, true): Plain<int, Descending>(left4, right4, _kind, moreRight, ref l, ref r, lefts, rights, ref n, runPairs); break;
+                    case (_, false): Plain<long, Ascending>(left8, right8, _kind, moreRight, ref l, ref r, lefts, rights, ref n, runPairs); break;
+                    default: Plain<long, Descending>(left8, right8, _kind, moreRight, ref l, ref r, lefts, rights, ref n, runPairs); break;
+                }
             }
             if (l == leftRows)
             {
@@ -675,15 +678,16 @@ internal sealed class MergePairs
     }
 
     /// <summary>
-    /// The merge over one ascending key of plain numbers without nulls, as long as each left row's pairs have room: it
+    /// The merge over one key of plain numbers without nulls (a loop of its own for each direction), as long as each left row's pairs have room: it
     /// stops in front of a run at the window's end that may go on, of one whose rows are more than the buffers have room
     /// for, of one whose pairs may be many enough not to be written (<paramref name="runPairs"/>: the left row that many pairs
     /// further on has the key too; the step that reports them looks closer), and at the end of a side or of the buffers. A loop of
     /// branches on purpose: measured faster than one without.
     /// </summary>
-    private static void Plain<T>(ReadOnlySpan<T> leftKeys, ReadOnlySpan<T> rightKeys, MergeKind kind, bool moreRight, ref int left, ref int right,
+    private static void Plain<T, TWay>(ReadOnlySpan<T> leftKeys, ReadOnlySpan<T> rightKeys, MergeKind kind, bool moreRight, ref int left, ref int right,
         Span<int> lefts, Span<int> rights, ref int count, int runPairs)
         where T : unmanaged, IComparisonOperators<T, T, bool>
+        where TWay : struct, IWay
     {
         int l = left, r = right, n = count;
         if (kind is MergeKind.Inner or MergeKind.Left)
@@ -693,7 +697,7 @@ internal sealed class MergePairs
             while (l < leftKeys.Length && r < rightKeys.Length && n < lefts.Length)
             {
                 T a = leftKeys[l], b = rightKeys[r];
-                if (a < b)
+                if (TWay.Before(a, b))
                 {
                     if (unmatched)
                     {
@@ -703,7 +707,7 @@ internal sealed class MergePairs
                     }
                     l++;
                 }
-                else if (a > b) r++;
+                else if (TWay.Before(b, a)) r++;
                 else
                 {
                     int next = r + 1;
@@ -757,7 +761,7 @@ internal sealed class MergePairs
             while (l < leftKeys.Length && r < rightKeys.Length && n < lefts.Length)
             {
                 T a = leftKeys[l], b = rightKeys[r];
-                if (a > b) r++;
+                if (TWay.Before(b, a)) r++;
                 else
                 {
                     if (a == b == matched) lefts[n++] = l;
@@ -768,5 +772,21 @@ internal sealed class MergePairs
         left = l;
         right = r;
         count = n;
+    }
+
+    /// <summary>Which of two numbers comes first.</summary>
+    private interface IWay
+    {
+        static abstract bool Before<T>(T a, T b) where T : unmanaged, IComparisonOperators<T, T, bool>;
+    }
+
+    private readonly struct Ascending : IWay
+    {
+        public static bool Before<T>(T a, T b) where T : unmanaged, IComparisonOperators<T, T, bool> => a < b;
+    }
+
+    private readonly struct Descending : IWay
+    {
+        public static bool Before<T>(T a, T b) where T : unmanaged, IComparisonOperators<T, T, bool> => a > b;
     }
 }
