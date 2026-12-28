@@ -8,6 +8,8 @@
 #                                  CONSUME=keep|sum|sizes: the result's batches held to the end, a column of each added up, or their
 #                                  sizes printed (unset: dropped as they come); ROW_GROUPS=<rows>: the table written again in row
 #                                  groups of that size and read; FILE=<path>: another Parquet file read (the cases of rows alone)
+#   run.sh time end [name]         the last rows of the file of `time ord` (run that first), its rows turned round, and its order asked for the other
+#                                  way round: the engine, beside a reader told by hand to read from the end; with the ledger's peak
 #   run.sh time mj [name]          lineitem joined with orders by the order key, both files saying that order: hashed and merged
 #                                  (one plan; EngineOptions.Merge alone differs), from the files and from memory, with the ledger's peak
 #   run.sh time mjs [shape]        two tables of ROWS rows held in memory in the order of their key, joined by it: hashed and merged, in turn in one

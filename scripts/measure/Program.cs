@@ -309,6 +309,97 @@ else if (args[1] is "ord")
     foreach (var (what, column, below) in ((string, string, long)[])[("every row", "l_orderkey", long.MaxValue), ("the first half", "l_orderkey", 3_000_000), ("half, here and there", "l_partkey", 100_000)])
         Timed($"ord memory: rows where {what}, 4 columns", silent, Of(LogicalPlan.NewFilter(scan, ScalarExpr.NewBinary(BinaryOp.Lt, C(column), ScalarExpr.NewLiteral(LiteralValue.NewInt64(below)))), four), false);
 }
+else if (args[1] is "end")
+{
+    // The end of a file read (lineitem in the order of its key, as `time ord` writes it): what the engine does today, and by hand what a
+    // read from the end would cost: the row groups last to first, each batch turned round, or the last rows alone.
+    string path = Path.Combine(data, "lineitem-sorted.parquet");
+    var source = Kaminari.Inazuma.Files.ParquetBatchSource.Open(path);
+    using ParquetFile file = ParquetFile.Open(path);
+    long n = file.Metadata.RowCount; int groupsOf = file.Metadata.RowGroups.Count; int[] backwards = [.. Enumerable.Range(0, groupsOf).Reverse()];
+    string[] four = ["l_orderkey", "l_partkey", "l_extendedprice", "l_shipdate"];
+    var scan = LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), source.Schema);
+    LogicalPlan rows = P(scan, [.. four.Select(c => (c, C(c)))]);
+    ScalarExpr few = B(BinaryOp.Lt, C("l_partkey"), L(LiteralValue.NewInt64(2000))); // a row in a hundred
+    LogicalPlan fewRows = P(LogicalPlan.NewFilter(scan, few), [.. four.Select(c => (c, C(c)))]);
+    LogicalPlan Descending(LogicalPlan p) => LogicalPlan.NewSort(p, ListModule.OfArray([new SortOrder(C("l_orderkey"), true, true)]));
+    void Measure(string name, string o, Func<(long Rows, long Key)> run)
+    {
+        if (args.Length > 2 && !name.Contains(args[2])) return;
+        var said = run(); run();
+        List<double> ts = []; var w = Stopwatch.StartNew(); while (w.Elapsed.TotalSeconds < seconds || ts.Count < 5) { long t = Stopwatch.GetTimestamp(); run(); ts.Add(Stopwatch.GetElapsedTime(t).TotalMilliseconds); }
+        ts.Sort();
+        Kaminari.Sazanami.Buffers.NativeMemoryLedger.ResetPeak(); long before = Kaminari.Sazanami.Buffers.NativeMemoryLedger.Bytes; run(); long peak = Kaminari.Sazanami.Buffers.NativeMemoryLedger.Peak - before;
+        Console.WriteLine($"{name,-58} T{o,-3} {ts[ts.Count / 2],9:F2} ms  peak {peak / 1048576.0,7:F1} MB  {said.Rows} rows, first key {said.Key}");
+    }
+    static long Key(RecordBatch b) => b.Length == 0 ? -1 : ((Int64Array)b.Column(0)).GetValue(0).Value;
+    foreach (string o in (Environment.GetEnvironmentVariable("T") ?? "1,16").Split(','))
+    {
+        int threads = int.Parse(o);
+        void Engine(string name, LogicalPlan plan)
+        {
+            SourceBinding[] sources = [SourceBinding.NewTable(source)];
+            var q = CompiledQuery.Create(LogicalOptimizer.optimizeComplete(false, false, sources, plan), sources, new(Threads: threads));
+            Measure("today   " + name, o, () =>
+            {
+                using var s = q.Execute(); long count = 0, key = -1;
+                while (s.ReadNextRecordBatch() is { } b) using (b) { if (count == 0) key = Key(b); count += b.Length; }
+                return (count, key);
+            });
+        }
+        // By hand; most: the rows after which the read is closed (0: none).
+        void Hand(string name, ParquetReadOptions options, bool turn = false, long most = 0) => Measure("by hand " + name, o, () =>
+        {
+            using ParquetReader reader = file.OpenReader(options with { Columns = four, MaxDegreeOfParallelism = options.MaxDegreeOfParallelism == 1 ? 1 : threads });
+            long count = 0, key = -1; Queue<Task<RecordBatch>> turning = [];
+            RecordBatch Turned(RecordBatch b) { using (b) { int[] back = new int[b.Length]; for (int i = 0; i < back.Length; i++) back[i] = back.Length - 1 - i; return Kaminari.Sazanami.Arrow.Compute.ArrowTake.Take(b, back); } }
+            void Seen(RecordBatch b) { using (b) { if (count == 0) key = Key(b); count += b.Length; } }
+            foreach (RecordBatch b in reader.ReadBatches())
+            {
+                if (!turn) Seen(b);
+                else if (threads == 1 || most > 0) Seen(Turned(b));
+                else { turning.Enqueue(Task.Run(() => Turned(b))); if (turning.Count >= threads) Seen(turning.Dequeue().Result); }
+                if (most > 0 && count >= most) break;
+            }
+            while (turning.TryDequeue(out var left)) Seen(left.Result);
+            return (count, key);
+        });
+        ParquetReadOptions one = new() { MaxDegreeOfParallelism = 1 }, all = new();
+        Engine("every row", rows);
+        Engine("first 10", LogicalPlan.NewLimit(rows, 0, 10));
+        Hand("first 10: MaxRows", all with { MaxRows = 10 });
+        Engine("last 10", LogicalPlan.NewLimit(rows, -10, 10));
+        Hand("last 10: a range of rows", all with { Rows = Kaminari.Sazanami.Rows.RowRanges.Of([(n - 10, 10)]) });
+        Hand("last 10: the last row group whole", all with { RowGroups = [groupsOf - 1] });
+        Engine("first 10 where 1 %", LogicalPlan.NewLimit(fewRows, 0, 10));
+        Engine("last 10 where 1 %", LogicalPlan.NewLimit(fewRows, -10, 10));
+        Hand("last 10 where 1 %: groups backwards, closed", all with { RowGroups = backwards, Filter = few, FilterRows = true }, true, 10);
+        Hand("last 10 where 1 %: the same, no read-ahead", one with { RowGroups = backwards, Filter = few, FilterRows = true }, true, 10);
+        Engine("first 10 by key", LogicalPlan.NewLimit(LogicalPlan.NewSort(rows, ListModule.OfArray([new SortOrder(C("l_orderkey"), false, true)])), 0, 10));
+        Engine("first 10 by key desc", LogicalPlan.NewLimit(Descending(rows), 0, 10));
+        Hand("first 10 by key desc: groups backwards, closed", all with { RowGroups = backwards }, true, 10);
+        Hand("first 10 by key desc: the same, no read-ahead", one with { RowGroups = backwards }, true, 10);
+        Engine("every row by key desc", Descending(rows));
+        Hand("every row by key desc: groups backwards, turned", all with { RowGroups = backwards }, true);
+        Hand("every row: groups backwards, not turned", all with { RowGroups = backwards });
+        Engine("every row reversed", LogicalPlan.NewReverse(rows));
+    }
+    if (args.Length > 2) return;
+    // The turning alone, a batch of 65536 rows after another, on one thread.
+    using ParquetReader held = file.OpenReader(new ParquetReadOptions { Columns = four });
+    List<RecordBatch> batches = [.. held.ReadBatches()];
+    for (int c = 0; c < 4; c++)
+    {
+        List<double> ts = [];
+        for (int r = 0; r < 7; r++)
+        {
+            long t = Stopwatch.GetTimestamp();
+            foreach (RecordBatch b in batches) { int[] back = new int[b.Length]; for (int i = 0; i < back.Length; i++) back[i] = back.Length - 1 - i; Kaminari.Sazanami.Arrow.Compute.ArrowTake.Take(b.Column(c), back).Dispose(); }
+            ts.Add(Stopwatch.GetElapsedTime(t).TotalNanoseconds / n);
+        }
+        ts.Sort(); Console.WriteLine($"turning {four[c]} ({batches[0].Column(c).Data.DataType.Name}): {ts[3]:F2} ns a row");
+    }
+}
 else if (args[1] is "mj")
 {
     // A join of two tables whose files say the order of their rows by the join's key: lineitem and orders as TPCH_DATA has them (both by
