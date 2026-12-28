@@ -1,5 +1,6 @@
 using System.Numerics;
 using System.Numerics.Tensors;
+using Kaminari.Sazanami.Expressions;
 using Kaminari.Sazanami.Filters;
 using Kaminari.Sazanami.Kernels;
 
@@ -172,6 +173,17 @@ internal static unsafe partial class BlockKernels
         T* target = scratch.RentPointer<T>(block.Length);
         ulong* bits = (ulong*)flat.Values;
         for (int row = 0; row < block.Length; row++) target[row] = T.CreateTruncating(bits[row >> 6] >> (row & 63) & 1);
+        return ColumnBlock.Flat(StorageTypes.Of<T>(), target, flat.Valid, block.Length);
+    }
+
+    /// <summary>The whole numbers at or below the quotients of 64-bit or 32-bit integers by one <paramref name="divisor"/> above 1.</summary>
+    public static ColumnBlock FloorDivide<T>(in ColumnBlock block, long divisor, BlockScratch scratch) where T : unmanaged, IBinaryInteger<T>
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(divisor, 2);
+        ColumnBlock flat = Flatten(block, StorageTypes.Of<T>(), scratch);
+        T* values = (T*)flat.Values, target = scratch.RentPointer<T>(block.Length); // every row is written, the null ones too
+        ConstantDivisor by = new(divisor);
+        for (int row = 0; row < block.Length; row++) target[row] = T.CreateTruncating(by.Floor(long.CreateTruncating(values[row])));
         return ColumnBlock.Flat(StorageTypes.Of<T>(), target, flat.Valid, block.Length);
     }
 

@@ -111,6 +111,9 @@ internal sealed partial class ExpressionBinder
                 Steps.Add(new PresentStep(target, value, shown, message, Active(node)));
                 return target;
             }
+            case ScalarExpr.Binary { op.IsFloorDivide: true, right: ScalarExpr.Literal divisor } divided when Whole(divisor) is { } by and > 1 && TypeOf(divided.left) is (Int64Type or Int32Type) and { } whole
+                && TypeOf(divisor) is { } same && ValueTypes.Same(whole, same):
+                return Mapped(e, divided.left, whole, node, (target, input) => new FloorDivideStep(target, input, by, whole is Int64Type));
             // The whole number at or below a quotient of integers: the quotient towards zero, one less where something is left over and the signs differ.
             case ScalarExpr.Binary { op.IsFloorDivide: true } divided when TypeOf(divided.left) is IntegerType whole && TypeOf(divided.right) is { } by && ValueTypes.Same(whole, by):
             {

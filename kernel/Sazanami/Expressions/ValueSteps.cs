@@ -277,6 +277,12 @@ internal sealed class ArithmeticStep<T>(ArithmeticOp op, ValueStep<T> left, Valu
             if (op == ArithmeticOp.Divide) TensorPrimitives.Multiply(x, s_minusOne, result);
             else result.Clear();
         }
+        else if (scalar != T.One && (typeof(T) == typeof(long) || typeof(T) == typeof(int)))
+        {
+            ConstantDivisor by = new(long.CreateTruncating(scalar));
+            if (typeof(T) == typeof(long)) Divided(MemoryMarshal.Cast<T, long>(x), by, MemoryMarshal.Cast<T, long>(result));
+            else Divided(MemoryMarshal.Cast<T, int>(x), by, MemoryMarshal.Cast<T, int>(result));
+        }
         else if (op == ArithmeticOp.Divide)
         {
             for (int i = 0; i < length; i++) result[i] = x[i] / scalar;
@@ -285,6 +291,18 @@ internal sealed class ArithmeticStep<T>(ArithmeticOp op, ValueStep<T> left, Valu
         {
             for (int i = 0; i < length; i++) result[i] = x[i] % scalar;
         }
+    }
+
+    private void Divided(ReadOnlySpan<long> x, ConstantDivisor by, Span<long> result)
+    {
+        if (op == ArithmeticOp.Divide) for (int i = 0; i < x.Length; i++) result[i] = by.Divide(x[i]);
+        else for (int i = 0; i < x.Length; i++) result[i] = by.Remainder(x[i]);
+    }
+
+    private void Divided(ReadOnlySpan<int> x, ConstantDivisor by, Span<int> result)
+    {
+        if (op == ArithmeticOp.Divide) for (int i = 0; i < x.Length; i++) result[i] = (int)by.Divide(x[i]);
+        else for (int i = 0; i < x.Length; i++) result[i] = (int)by.Remainder(x[i]);
     }
 
     /// <summary>The operation bit by bit, which no width of the values changes.</summary>

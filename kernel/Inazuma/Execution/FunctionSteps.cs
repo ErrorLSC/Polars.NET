@@ -23,6 +23,13 @@ internal sealed class YearStep(int target, int input, IArrowType type) : Mapping
     protected override ColumnBlock Map(in ColumnBlock block, BlockScratch scratch) => TemporalBlocks.Years(block, type, scratch);
 }
 
+/// <summary>The whole numbers at or below the quotients of integers, of 64 bits or 32, by a constant above 1.</summary>
+internal sealed class FloorDivideStep(int target, int input, long divisor, bool isLong) : MappingStep(target, input)
+{
+    protected override ColumnBlock Map(in ColumnBlock block, BlockScratch scratch) =>
+        isLong ? BlockKernels.FloorDivide<long>(block, divisor, scratch) : BlockKernels.FloorDivide<int>(block, divisor, scratch);
+}
+
 /// <summary>A part of dates or times of <paramref name="type"/>, as integers of <paramref name="storage"/>.</summary>
 internal sealed class DatePartStep(int target, int input, IArrowType type, DatePart part, StorageType storage) : MappingStep(target, input)
 {

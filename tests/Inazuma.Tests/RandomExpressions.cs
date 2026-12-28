@@ -10,6 +10,10 @@ internal sealed class RandomExpressions(Random random)
     private static readonly LogicalType[] Floats = [LogicalTypes.Float32, LogicalTypes.Float64];
     private static readonly BinaryOp[] Comparisons = [BinaryOp.Eq, BinaryOp.NotEq, BinaryOp.Lt, BinaryOp.LtEq, BinaryOp.Gt, BinaryOp.GtEq, BinaryOp.EqMissing, BinaryOp.NotEqMissing];
 
+    private static readonly long[] s_divisors = [2, 3, 7, 64, 1000, 86_400_000_000];
+
+    private readonly Random _constants = new(3);
+
     private T Any<T>(IReadOnlyList<T> values) => values[random.Next(values.Count)];
 
     private static ScalarExpr Lit(LiteralValue value) => ScalarExpr.NewLiteral(value);
@@ -103,13 +107,18 @@ internal sealed class RandomExpressions(Random random)
         }
         if (random.Next(8) == 0 && (floating || Integers.Contains(type) || type is LogicalType.Arrow { arrowType: Apache.Arrow.Types.Decimal128Type })) return Rounded(Sub(type));
         if (!floating && !Integers.Contains(type)) return Leaf(type, columns);
+        // Half of them a constant, which has a step of its own; told by numbers of its own, so that the other expressions stay what they are.
+        ScalarExpr Divisor(ScalarExpr any) => _constants.Next(2) == 0 ? any
+            : type.Equals(LogicalTypes.Int64) ? Lit(LiteralValue.NewInt64(s_divisors[_constants.Next(s_divisors.Length)]))
+            : type.Equals(LogicalTypes.Int32) ? Lit(LiteralValue.NewInt32((int)s_divisors[_constants.Next(s_divisors.Length - 1)])) : any;
         return random.Next(7) switch
         {
             6 => ScalarExpr.NewUnary(UnaryOp.Abs, Sub(type)),
             0 when !type.Equals(LogicalTypes.UInt32) => ScalarExpr.NewUnary(UnaryOp.Negate, Sub(type)),
             1 => ScalarExpr.NewCast(Sub(random.Next(2) == 0 ? Any(Floats) : Any(Integers)), type, false),
             2 => ScalarExpr.NewBinary(BinaryOp.Modulo, Sub(type), Sub(type)),
-            3 => ScalarExpr.NewBinary(floating ? BinaryOp.Divide : random.Next(2) == 0 ? BinaryOp.TruncatedDivide : BinaryOp.FloorDivide, Sub(type), Sub(type)),
+            3 when floating || random.Next(2) == 0 => ScalarExpr.NewBinary(floating ? BinaryOp.Divide : BinaryOp.TruncatedDivide, Sub(type), Sub(type)),
+            3 => ScalarExpr.NewBinary(BinaryOp.FloorDivide, Sub(type), Divisor(Sub(type))),
             _ => ScalarExpr.NewBinary(Any<BinaryOp>([BinaryOp.Add, BinaryOp.Subtract, BinaryOp.Multiply]), Sub(type), Sub(type)),
         };
     }
