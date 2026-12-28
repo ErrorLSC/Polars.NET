@@ -229,6 +229,9 @@ internal sealed record Pipeline(
     /// <summary>Whether the plan leans on the order the source says its rows come in: the source is opened to check it (<see cref="SourceRead.InOrder"/>).</summary>
     public bool InOrder { get; init; }
 
+    /// <summary>Whether it reads its source from the last row to the first (<see cref="SourceRead.FromEnd"/>).</summary>
+    public bool FromEnd { get; init; }
+
     /// <summary>What its rows come from where that is stages of its own, run as the rows are asked for: a join that merges two inputs in the order of its keys (<see cref="MergeJoin"/>), a grouping of rows that come group after group (<see cref="GroupedInput"/>); else null.</summary>
     public StageEntry? Entry { get; init; }
 

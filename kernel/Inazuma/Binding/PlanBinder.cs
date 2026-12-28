@@ -41,6 +41,9 @@ internal sealed partial class PlanBinder
         /// <summary>Whether the plan leans on the order the source says its rows come in: known once every join is bound.</summary>
         public bool InOrder { get; set; }
 
+        /// <summary>Whether its source is read from the last row to the first.</summary>
+        public bool FromEnd { get; init; }
+
         /// <summary>The join whose rows it reads, where that merges two inputs; they enter the stage here.</summary>
         public MergeDraft? Merge { get; init; }
 
@@ -93,7 +96,7 @@ internal sealed partial class PlanBinder
         /// <param name="probe">The join it ends in.</param>
         /// <param name="explode">The lists it ends in.</param>
         public Pipeline Pipeline(int[] output, int reads, JoinProbe? probe, ExplodeEnd? explode) => Execution.Pipeline.Pruned(new(Source, reads, Inputs.Length == 0, -1, [.. Columns], [.. Expressions.Steps], output,
-            [.. Expressions.Literals], Expressions.Registers, Expressions.Predicates, [.. Limits], Joins, Part, probe) { Filter = Filter, InOrder = InOrder, Explode = explode }, Expressions.StorageOf, Sink is not null);
+            [.. Expressions.Literals], Expressions.Registers, Expressions.Predicates, [.. Limits], Joins, Part, probe) { Filter = Filter, InOrder = InOrder, FromEnd = FromEnd, Explode = explode }, Expressions.StorageOf, Sink is not null);
     }
 
     /// <summary>The rows of a plan node: the pipeline that gives them, and their columns there.</summary>
@@ -303,6 +306,7 @@ internal sealed partial class PlanBinder
     /// <summary>The rows of a node, its steps added after its input's; null below a node that is not supported.</summary>
     private Bound? Node(LogicalPlan plan)
     {
+        if (ReadFromEnd(plan, out Bound? turned)) return turned;
         switch (plan)
         {
             case LogicalPlan.Scan scan:
@@ -437,8 +441,8 @@ internal sealed partial class PlanBinder
             case LogicalPlan.Reverse { input: LogicalPlan.Reverse twice }:
                 return Node(twice.input);
 
-            case LogicalPlan.Reverse turned:
-                return Node(turned.input) is { } forth ? Behind(forth, new KeepSink(Columns(forth), turned: true)) : null;
+            case LogicalPlan.Reverse back:
+                return Node(back.input) is { } forth ? Behind(forth, new KeepSink(Columns(forth), turned: true)) : null;
 
             // The first rows of those turned round are the last ones, turned round: no more are held. And the last are the first.
             case LogicalPlan.Limit { input: LogicalPlan.Reverse of, offset: >= 0, count: > 0 } firsts when firsts.offset <= int.MaxValue:
@@ -771,7 +775,7 @@ internal sealed partial class PlanBinder
             _unsupported.Add($"Scan: {(_sources[index] is SourceBinding.Table { source: var other } ? $"the source '{other.Name}'" : "an in-memory collection")} (it gives no Arrow batches)");
             return null;
         }
-        Draft draft = new(_unsupported) { Source = source, Slot = index };
+        Draft draft = new(_unsupported) { Source = source, Slot = index, FromEnd = _fromEnd };
         _scans.Add(draft);
         Dictionary<string, int> ordinals = source.Schema.Fields.Select(static (f, i) => (f.Name, i)).ToDictionary();
         return new(draft, new([.. schema.Fields.Select(f => !ordinals.ContainsKey(f.Name)

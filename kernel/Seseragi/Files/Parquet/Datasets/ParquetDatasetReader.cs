@@ -94,6 +94,8 @@ public sealed class ParquetDatasetReader : IDisposable, IAsyncDisposable, IDatas
             throw new ArgumentException("Row groups are numbered per file: a dataset reads them all (select rows per file with ParquetDatasetFile.Rows).", nameof(options));
         if (options.Rows is not null)
             throw new ArgumentException("Rows are numbered per file: select them with ParquetDatasetFile.Rows.", nameof(options));
+        if (options is { FromEnd: true, RowIndexColumn: not null })
+            throw new ArgumentException("Rows read from the end are not numbered across the files: that takes the rows of all files before.", nameof(options));
         if (options.Filter is { } given) options = options with { Filter = FilterShapes.normalize(given) };
         _dataset = dataset;
         _options = options;
@@ -106,6 +108,9 @@ public sealed class ParquetDatasetReader : IDisposable, IAsyncDisposable, IDatas
         Schema = _shape.Output;
         FiltersExactly = _shape.FiltersExactly;
     }
+
+    /// <summary>The place a file is read at, and the file read at a place: the files in order, or the last one first.</summary>
+    private int Place(int file) => _options.FromEnd ? _dataset.Files.Count - 1 - file : file;
 
     /// <summary>How many units are decoded at once ahead of the consumer.</summary>
     private int UnitsAhead => DatasetLimits.UnitsAhead(_options.MaxDegreeOfParallelism, Remote);
@@ -219,8 +224,9 @@ public sealed class ParquetDatasetReader : IDisposable, IAsyncDisposable, IDatas
         // One thread, local files or memory: file after file on the calling thread, the next files opened ahead.
         using var ahead = new Ahead(this, FilesInFlight, NewRequestGate(), useAsync, ct); // the file taken counts among them
         long before = 0;
-        for (int i = 0; i < _dataset.Files.Count && remaining != 0; i++)
+        for (int place = 0; place < _dataset.Files.Count && remaining != 0; place++)
         {
+            int i = Place(place);
             if (!_read[i] && _options.RowIndexColumn is null) continue;
             ParquetFile file = await ahead.TakeAsync(i).ConfigureAwait(false);
             try
@@ -541,7 +547,7 @@ public sealed class ParquetDatasetReader : IDisposable, IAsyncDisposable, IDatas
                 MaxRows = remaining,
                 Filter = filter,
                 RowTests = shape.Tests,
-            }, shared, Volatile.Read(ref shape.Selections[variant])) { RequestOrder = index };
+            }, shared, Volatile.Read(ref shape.Selections[variant])) { RequestOrder = Place(index) };
             Volatile.Write(ref shape.Selections[variant], reader.ColumnSelection); // the same for every file of the shape
             return reader;
         }
@@ -641,7 +647,7 @@ public sealed class ParquetDatasetReader : IDisposable, IAsyncDisposable, IDatas
         private readonly bool _async;
         private Ahead? _ahead;                               // asynchronously: made by the first plan, with the window's token
         private Task<long> _before = Task.FromResult(0L);   // asynchronously: the rows of the files before the next one planned
-        private int _nextFile;
+        private int _nextFile;                               // its place
 
         // Blocking: each file's open and the rows up to its end (the files before it and its own) as items any thread
         // that needs them may run, forked as the window asks for the file (in order); a plan takes its file's.
@@ -681,8 +687,9 @@ public sealed class ParquetDatasetReader : IDisposable, IAsyncDisposable, IDatas
             ParquetDatasetReader owner = _owner;
             for (; _nextFile < owner._dataset.Files.Count; _nextFile++)
             {
-                if (!owner._read[_nextFile] && owner._options.RowIndexColumn is null) continue;
-                int index = _nextFile++;
+                int index = owner.Place(_nextFile);
+                if (!owner._read[index] && owner._options.RowIndexColumn is null) continue;
+                _nextFile++;
                 if (!_async) Fork(index);
                 return index;
             }
@@ -780,7 +787,7 @@ public sealed class ParquetDatasetReader : IDisposable, IAsyncDisposable, IDatas
                     // only while it runs (not while waiting for the previous file above, which may wait in turn
                     // for a place).
                     RequestGate? gate = owner._options.Filter is null ? null : Budget.Requests;
-                    using RequestGate.Lease lease = gate is null ? default : await gate.EnterAsync(index, async, token).ConfigureAwait(false);
+                    using RequestGate.Lease lease = gate is null ? default : await gate.EnterAsync(owner.Place(index), async, token).ConfigureAwait(false);
                     units = await plan.Reader.PlanUnitsAsync(async, token).ConfigureAwait(false);
                 }
                 catch (Exception e) when (ParquetDataset.Named(e, owner.PathOf(index)) is { } named)
@@ -874,7 +881,7 @@ public sealed class ParquetDatasetReader : IDisposable, IAsyncDisposable, IDatas
     /// <summary>Blocking: opens a file on this thread, through <paramref name="gate"/> when there is one (by its place).</summary>
     private ParquetFile Open(int index, RequestGate? gate, CancellationToken token)
     {
-        using RequestGate.Lease lease = gate?.Enter(index, token) ?? default;
+        using RequestGate.Lease lease = gate?.Enter(Place(index), token) ?? default;
         return DualMode.Sync(OpenAsync(index, useAsync: false, token));
     }
 
@@ -903,19 +910,19 @@ public sealed class ParquetDatasetReader : IDisposable, IAsyncDisposable, IDatas
         /// </summary>
         public ValueTask<ParquetFile> TakeAsync(int index)
         {
-            StartAhead(index);
+            StartAhead(owner.Place(index));
             if (async) return new ValueTask<ParquetFile>(_started.Remove(index, out Task<ParquetFile>? task) ? task : Start(index, Token));
             return ValueTask.FromResult(_forked.Remove(index, out Work<ParquetFile>? open) ? _opens.Join(open, help: false) : owner.Open(index, gate, Token));
         }
 
-        private void StartAhead(int index)
+        private void StartAhead(int place)
         {
             int files = owner._dataset.Files.Count;
-            _next = Math.Max(_next, index);
+            _next = Math.Max(_next, place);
             for (; _next < files && _started.Count + _forked.Count < count; _next++)
             {
-                if (!Needed(_next)) continue;
-                int file = _next;
+                int file = owner.Place(_next);
+                if (!Needed(file)) continue;
                 CancellationToken token = Token;
                 if (async) _started[file] = Start(file, token);
                 else _forked[file] = _opens.Fork(() => owner.Open(file, gate, token));
@@ -930,7 +937,7 @@ public sealed class ParquetDatasetReader : IDisposable, IAsyncDisposable, IDatas
         private Task<ParquetFile> Start(int file, CancellationToken token)
         {
             if (gate is null) return Task.Run(() => owner.OpenAsync(file, useAsync: true, token).AsTask(), token);
-            ValueTask<RequestGate.Lease> entering = gate.EnterAsync(file, token);
+            ValueTask<RequestGate.Lease> entering = gate.EnterAsync(owner.Place(file), token);
             return Task.Run(async () =>
             {
                 using RequestGate.Lease lease = await entering.ConfigureAwait(false);

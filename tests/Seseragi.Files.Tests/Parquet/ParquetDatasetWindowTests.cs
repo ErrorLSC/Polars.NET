@@ -2,6 +2,7 @@ using Kaminari.Seseragi.Files;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Samidare.IR;
+using Kaminari.Sazanami.Rows;
 using Kaminari.Seseragi.Files.IO;
 using Kaminari.Seseragi.Files.Parquet;
 
@@ -112,7 +113,41 @@ public sealed class ParquetDatasetWindowTests
                 Assert.Equal(expected, Rows(reader.ReadBatches()));
                 Assert.Equal(expected, await RowsAsync(reader.ReadBatchesAsync()));
             }
+            // From the end: the rows of the whole read turned round, the most of them counted from there.
+            read = read with { RowIndexColumn = null };
+            using (var reader = dataset.OpenReader(read with { MaxRows = null })) expected = [.. Enumerable.Reverse(Rows(reader.ReadBatches())).Take((int)(read.MaxRows ?? int.MaxValue))];
+            foreach (int threads in (int[])[1, 2, 8])
+            {
+                using var reader = dataset.OpenReader(read with { MaxDegreeOfParallelism = threads, FromEnd = true });
+                Assert.Equal(expected, Rows(reader.ReadBatches()));
+                Assert.Equal(expected, await RowsAsync(reader.ReadBatchesAsync()));
+            }
         }
+    }
+
+    /// <summary>From the end of files of which some rows are left out (as by deletions), numbered in each file: the last rows are there, with their numbers, and no page before them is read.</summary>
+    [Fact]
+    public void TheLastRows_OfFilesReadInPart_AreReadFromTheEnd()
+    {
+        var store = new MemoryFileStore();
+        for (int f = 0; f < 3; f++) store.Add($"d/f{f}.parquet", File(f * 2000, 2000, 500, false, true));
+        RowRanges scattered = RowRanges.FromIndices([.. Enumerable.Range(0, 2000).Where(static i => i % 3 != 1).Select(static i => (long)i)]);
+        using var dataset = ParquetDataset.Open([new ParquetDatasetFile("d/f0.parquet"), new ParquetDatasetFile("d/f1.parquet", Rows: scattered), new ParquetDatasetFile("d/f2.parquet", Rows: RowRanges.Of([(0, 3), (900, 4), (1999, 1)]))],
+            new ParquetDatasetOptions { Store = store, FileRowIndexColumn = "at" });
+        List<string> all;
+        using (var reader = dataset.OpenReader(new ParquetReadOptions())) all = Rows(reader.ReadBatches());
+        Assert.Equal(2000 + 1333 + 8, all.Count);
+        all.Reverse();
+        foreach (int threads in (int[])[1, 8])
+        {
+            foreach (int most in (int[])[1, 5, 8, 9, 700, 5000])
+            {
+                using var reader = dataset.OpenReader(new ParquetReadOptions { MaxDegreeOfParallelism = threads, MaxRows = most, FromEnd = true });
+                Assert.Equal(all.Take(most), Rows(reader.ReadBatches()));
+            }
+        }
+        // Numbers across the files take the rows of those before.
+        Assert.Throws<ArgumentException>(() => dataset.OpenReader(new ParquetReadOptions { RowIndexColumn = "n", FromEnd = true }));
     }
 
     [Fact]
@@ -200,6 +235,13 @@ public sealed class ParquetDatasetWindowTests
             Assert.Equal([.. Enumerable.Range(0, 100).Select(i => i.ToString())], Rows(reader.ReadBatches()));
             Assert.InRange(counting.Peak, 1, files);
             if (threads > 1) Assert.InRange(reader.PeakInFlight.Files, 1, files);
+            // From the end it is the files before that are opened ahead (by a store that is read on one thread as a disk is, too).
+            var local = new LocalPeakStore(store);
+            using var disk = ParquetDataset.Open("d/", new ParquetDatasetOptions { Store = local, MaxFilesInFlight = files });
+            local.Reset();
+            using var back = disk.OpenReader(new ParquetReadOptions { MaxDegreeOfParallelism = threads, Columns = ["id"], FromEnd = true });
+            Assert.Equal([.. Enumerable.Range(0, 100).Reverse().Select(i => i.ToString())], Rows(back.ReadBatches()));
+            Assert.InRange(local.Peak, 1, files);
         }
         Assert.Throws<ArgumentOutOfRangeException>(() => ParquetDataset.Open("d/", new ParquetDatasetOptions { Store = store, MaxFilesInFlight = 0 }));
     }
@@ -336,8 +378,11 @@ public sealed class ParquetDatasetWindowTests
         }
     }
 
+    /// <summary>The same, read as a disk is.</summary>
+    private sealed class LocalPeakStore(IFileStore inner) : PeakStore(inner), ILocalFileStore;
+
     /// <summary>A store counting the files open at once (opened, not yet disposed).</summary>
-    private sealed class PeakStore(IFileStore inner) : IFileStore
+    private class PeakStore(IFileStore inner) : IFileStore
     {
         private int _open, _peak;
 

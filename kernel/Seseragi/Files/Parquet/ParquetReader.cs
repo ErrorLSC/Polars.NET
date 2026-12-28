@@ -149,7 +149,7 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
         if (tests.Length > 0 && _columns.All(c => c.IsFlat && (Filtered(c.Field.Name) || tests.Any(t => t.Columns.Contains(c.Field.Name)))))
             tests = _columns.All(c => Filtered(c.Field.Name)) ? [] : [.. tests.Where(t => t.Columns.All(Filtered))];
         if (program is not null || tests.Length > 0 && rowGroups.Length > 0) _late = new LateFilter(program, tests, all, _columns);
-        _candidates = rowGroups;
+        _candidates = options.FromEnd ? [.. rowGroups.AsEnumerable().Reverse()] : rowGroups;
         long total = file.Thrift.RowGroups.Sum(g => Math.Max(0, g.NumRows));
         if (options.Rows is { } rows && rows.End > total)
             throw new ArgumentOutOfRangeException(nameof(options), $"The rows selected reach row {rows.End - 1}; the file has {total} rows.");
@@ -586,7 +586,8 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
             long count = read?.RowCount ?? n;
             if (count > budget)
             {
-                read = new GroupRows((read?.Rows ?? RowRanges.All(n)).Take(budget));
+                RowRanges some = read?.Rows ?? RowRanges.All(n);
+                read = new GroupRows(_options.FromEnd ? some.TakeLast(budget) : some.Take(budget));
                 count = budget;
             }
             budget -= count;
@@ -804,6 +805,35 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
 
     /// <summary>Reads and decodes a whole row group (the unit parallel reading schedules), its columns side by side when asked.</summary>
     private async Task<RecordBatch[]> DecodeRowGroupAsync(ReadUnit unit, bool useAsync, bool parallel, CancellationToken cancellationToken)
+    {
+        RecordBatch[] batches = await DecodeAsFiledAsync(unit, useAsync, parallel, cancellationToken).ConfigureAwait(false);
+        return _options.FromEnd ? Turned(batches) : batches;
+    }
+
+    /// <summary>The rows of <paramref name="batches"/>, which are its own from now on, last to first.</summary>
+    private static RecordBatch[] Turned(RecordBatch[] batches)
+    {
+        batches.AsSpan().Reverse();
+        int b = 0;
+        try
+        {
+            for (; b < batches.Length; b++)
+            {
+                RecordBatch turned = ArrowReverse.Reverse(batches[b]);
+                batches[b].Dispose();
+                batches[b] = turned;
+            }
+            return batches;
+        }
+        catch
+        {
+            foreach (RecordBatch batch in batches) batch.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>The batches of a row group, its rows in the file's order.</summary>
+    private async Task<RecordBatch[]> DecodeAsFiledAsync(ReadUnit unit, bool useAsync, bool parallel, CancellationToken cancellationToken)
     {
         using RowGroupOrderCheck? check = _orders?.GetValueOrDefault(unit.Group) is { } order ? new RowGroupOrderCheck(order, unit.Group, _options.SortingBreakAdvice) : null;
         // Tests that no longer ask leave a filter without a program nothing to do: the row group is read as one without a filter is.

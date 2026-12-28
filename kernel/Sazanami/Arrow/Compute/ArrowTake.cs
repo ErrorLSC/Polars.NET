@@ -140,7 +140,7 @@ internal static unsafe class ArrowTake
     /// <param name="safe">The same indices without null rows (taking row 0 instead).</param>
     /// <param name="nullRows">Whether the indices hold null rows.</param>
     /// <param name="shareViewData">As <c>Take</c>'s.</param>
-    private static NativeCArray* Build(NativeBatchExport export, ArrayData data, ReadOnlySpan<int> rows, ReadOnlySpan<int> safe, bool nullRows, bool? shareViewData)
+    internal static NativeCArray* Build(NativeBatchExport export, ArrayData data, ReadOnlySpan<int> rows, ReadOnlySpan<int> safe, bool nullRows, bool? shareViewData)
     {
         int count = rows.Length, length = data.Length;
         if (data.DataType is NullType) return export.NewArray(count, count, [], []);

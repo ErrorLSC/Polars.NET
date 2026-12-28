@@ -374,6 +374,17 @@ public sealed class RowRanges : IReadOnlyList<(long Start, long Count)>, IEquata
         return starts.Count == 0 ? Empty : new([.. starts], [.. ends]);
     }
 
+    /// <summary>The last <paramref name="rows"/> rows of the set (all of them when it holds fewer).</summary>
+    internal RowRanges TakeLast(long rows)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(rows);
+        if (rows >= RowCount) return this;
+        if (rows == 0) return Empty;
+        int i = Count - 1;
+        for (; rows > _ends[i] - _starts[i]; i--) rows -= _ends[i] - _starts[i];
+        return new([_ends[i] - rows, .. _starts.AsSpan(i + 1)], [.. _ends.AsSpan(i)]);
+    }
+
     /// <summary>The ranges, in order.</summary>
     public IEnumerator<(long Start, long Count)> GetEnumerator()
     {

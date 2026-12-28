@@ -323,6 +323,9 @@ else if (args[1] is "end")
     ScalarExpr few = B(BinaryOp.Lt, C("l_partkey"), L(LiteralValue.NewInt64(2000))); // a row in a hundred
     LogicalPlan fewRows = P(LogicalPlan.NewFilter(scan, few), [.. four.Select(c => (c, C(c)))]);
     LogicalPlan Descending(LogicalPlan p) => LogicalPlan.NewSort(p, ListModule.OfArray([new SortOrder(C("l_orderkey"), true, true)]));
+    List<RecordBatch> inMemory;
+    using (ParquetReader reader = file.OpenReader()) inMemory = [.. reader.ReadBatches()];
+    MemoryBatchSource memory = new("lineitem", inMemory[0].Schema, inMemory);
     void Measure(string name, string o, Func<(long Rows, long Key)> run)
     {
         if (args.Length > 2 && !name.Contains(args[2])) return;
@@ -336,9 +339,9 @@ else if (args[1] is "end")
     foreach (string o in (Environment.GetEnvironmentVariable("T") ?? "1,16").Split(','))
     {
         int threads = int.Parse(o);
-        void Engine(string name, LogicalPlan plan)
+        void Engine(string name, LogicalPlan plan, IBatchSource from = null)
         {
-            SourceBinding[] sources = [SourceBinding.NewTable(source)];
+            SourceBinding[] sources = [SourceBinding.NewTable(from ?? source)];
             var q = CompiledQuery.Create(LogicalOptimizer.optimizeComplete(false, false, sources, plan), sources, new(Threads: threads));
             Measure("today   " + name, o, () =>
             {
@@ -383,6 +386,10 @@ else if (args[1] is "end")
         Hand("every row by key desc: groups backwards, turned", all with { RowGroups = backwards }, true);
         Hand("every row: groups backwards, not turned", all with { RowGroups = backwards });
         Engine("every row reversed", LogicalPlan.NewReverse(rows));
+        // Of a table in memory: every row, and the last ones.
+        Engine("every row reversed, from memory", LogicalPlan.NewReverse(rows), memory);
+        Engine("last 10, from memory", LogicalPlan.NewLimit(rows, -10, 10), memory);
+        Engine("last 3000000", LogicalPlan.NewLimit(rows, -3_000_000, 3_000_000));
     }
     if (args.Length > 2) return;
     // The turning alone, a batch of 65536 rows after another, on one thread.

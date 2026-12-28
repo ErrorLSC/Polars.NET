@@ -30,6 +30,12 @@ internal interface IBatchSource : ILogicalTableSource
     bool ReadsFields => false;
 
     /// <summary>
+    /// Whether <see cref="Open(SourceRead)"/> gives the rows from the last to the first where a read asks for them so (<see cref="SourceRead.FromEnd"/>),
+    /// at about the cost of the rows it then gives.
+    /// </summary>
+    bool ReadsFromEnd => false;
+
+    /// <summary>
     /// Whether the order it says is to be checked by whoever leans on it (<see cref="DeclaredOrder.Check"/>): a join that merges its rows by
     /// that order, or a grouping done as its rows come, then checks them too, as it reads them. A source that is trusted is never checked.
     /// </summary>
@@ -85,4 +91,11 @@ internal sealed record SourceRead(IReadOnlyList<int> Columns, ScalarExpr? Filter
     /// knows it need not read ahead for others; one that gives more is not wrong. Null: all of them are asked for.
     /// </summary>
     public long? MostRows { get; init; }
+
+    /// <summary>
+    /// Whether the rows are asked for from the last to the first, of all batches and in each: <see cref="MostRows"/> are then the last ones.
+    /// Asked only of a source that says it can (<see cref="IBatchSource.ReadsFromEnd"/>). An order checked (<see cref="InOrder"/>) is the
+    /// one the source says, though the rows come the other way round.
+    /// </summary>
+    public bool FromEnd { get; init; }
 }

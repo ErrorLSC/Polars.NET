@@ -120,6 +120,10 @@ public class RowRangesTests
             AssertCanonical(first);
             int[] chosen = [.. Enumerable.Range(0, Universe).Where(i => ma[i]).Take(take)];
             Assert.Equal(Enumerable.Range(0, Universe).Select(chosen.Contains), Model(first));
+            RowRanges last = a.TakeLast(take);
+            AssertCanonical(last);
+            chosen = [.. Enumerable.Range(0, Universe).Where(i => ma[i]).TakeLast(take)];
+            Assert.Equal(Enumerable.Range(0, Universe).Select(chosen.Contains), Model(last));
         }
     }
 

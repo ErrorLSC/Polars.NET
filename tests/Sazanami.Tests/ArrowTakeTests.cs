@@ -115,6 +115,8 @@ public class ArrowTakeTests
             using IArrowArray taken = ArrowTake.Take(array, rows, share);
             string where = $"round {round}: {kind} length {length} offset {offset} rows {rows.Length}";
             AssertTaken(taken, rows, i => values[offset + i], j => ReadAny(kind, taken, j), where);
+            using (IArrowArray turned = ArrowReverse.Reverse(array))
+                AssertTaken(turned, [.. Enumerable.Range(0, length).Reverse()], i => values[offset + i], j => ReadAny(kind, turned, j), $"{where} turned round");
             // A null view of a copy points nowhere (the input's may point into buffers the copy lacks).
             if (taken is BinaryViewArray && share == false)
             {
@@ -275,6 +277,8 @@ public class ArrowTakeTests
                 using IArrowArray taken = ArrowTake.Take(array, rows);
                 string[] expected = [.. rows.Select(r => r == Null ? "null" : Render(array, r))];
                 Assert.Equal(expected, Enumerable.Range(0, taken.Length).Select(i => Render(taken, i)));
+                using (IArrowArray turned = ArrowReverse.Reverse(array))
+                    Assert.Equal(Enumerable.Range(0, array.Length).Reverse().Select(r => Render(array, r)), Enumerable.Range(0, turned.Length).Select(i => Render(turned, i)));
                 // The children of null rows are null too.
                 var s = (StructArray)taken;
                 for (int j = 0; j < rows.Length; j++)

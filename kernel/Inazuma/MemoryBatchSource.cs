@@ -115,10 +115,47 @@ internal sealed class MemoryBatchSource(string name, Schema schema, IReadOnlyLis
             LazyInitializer.EnsureInitialized(ref _outOfOrder, () => new(OutOfOrder));
             if (_outOfOrder.Value is { } wrong) throw new InvalidDataException(wrong);
         }
-        return Open(read.Columns);
+        return read.FromEnd ? new Backwards(Read(read.Columns), read.Columns, batches, read.MostRows ?? long.MaxValue) : Open(read.Columns);
     }
 
-    public IBatchStream Open(IReadOnlyList<int> columns) => new Batches(new Schema([.. columns.Select(c => schema.FieldsList[c])], null), columns, batches);
+    public IBatchStream Open(IReadOnlyList<int> columns) => new Batches(Read(columns), columns, batches);
+
+    public bool ReadsFromEnd => true;
+
+    private Schema Read(IReadOnlyList<int> columns) => new([.. columns.Select(c => schema.FieldsList[c])], null);
+
+    /// <summary>The rows from the last to the first, turned round piece by piece as they are asked for, no more of them than <paramref name="most"/>.</summary>
+    private sealed class Backwards(Schema schema, IReadOnlyList<int> columns, IReadOnlyList<RecordBatch> batches, long most) : IBatchStream
+    {
+        private const int PieceRows = 65_536;
+
+        private int _batch = batches.Count, _end; // the batch at hand, and its rows that are left
+        private long _left = most;
+
+        public Schema Schema => schema;
+
+        public ValueTask<RecordBatch?> ReadNextRecordBatchAsync(CancellationToken cancellationToken = default) => new(ReadNextRecordBatch(cancellationToken));
+
+        public RecordBatch? ReadNextRecordBatch(CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            while (_end == 0)
+            {
+                if (_batch == 0) return null;
+                _end = batches[--_batch].Length;
+            }
+            int rows = (int)Math.Min(Math.Min(PieceRows, _end), _left);
+            if (rows == 0) return null;
+            _end -= rows;
+            _left -= rows;
+            using RecordBatch piece = ArrowBatches.SliceShared(schema, [.. columns.Select(batches[_batch].Column)], _end, rows);
+            return ArrowReverse.Reverse(piece);
+        }
+
+        public void Dispose()
+        {
+        }
+    }
 
     private sealed class Batches(Schema schema, IReadOnlyList<int> columns, IReadOnlyList<RecordBatch> batches) : IBatchStream
     {

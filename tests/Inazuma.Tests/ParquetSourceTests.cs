@@ -274,7 +274,7 @@ public sealed class ParquetSourceTests : IDisposable
                          (LogicalPlan.NewLimit(LogicalPlan.NewFilter(Scan(), year), 0, 10), null),
                          (LogicalPlan.NewLimit(LogicalPlan.NewFilter(LogicalPlan.NewLimit(Scan(), 0, 800), year), 0, 10), 800),
                          (LogicalPlan.NewLimit(Sort(Scan(), ("L", false, true)), 0, 10), null),
-                         (LogicalPlan.NewLimit(Scan(), -10, 10), null),
+                         (LogicalPlan.NewLimit(Scan(), -10, 10), 10),
                      ])
             {
                 Counted told = new(files);
@@ -290,6 +290,103 @@ public sealed class ParquetSourceTests : IDisposable
         finally
         {
             foreach (RecordBatch batch in batches) batch.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// The last rows, and rows turned round: a source is read from its end through what looks at each row by itself, told how many of
+    /// its last rows anybody looks at, and not where something between needs the rows as they come. The rows are those of the same plan
+    /// over a source that is only read from its start.
+    /// </summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(6)]
+    public void RowsFromTheEnd_AreReadFromThere(int threads)
+    {
+        List<RecordBatch> batches = Batches([.. Enumerable.Range(0, 6000).Select(static i => Tables.Random(new Random(i), 0.1) with { I = i })]);
+        try
+        {
+            MemoryBatchSource memory = new("rows", batches[0].Schema, batches);
+            ParquetBatchSource files = Write($"last{threads}", batches, 3);
+            ScalarExpr early = Bin(BinaryOp.Lt, Col("I"), Int(4100)), year = Bin(BinaryOp.Gt, ScalarExpr.NewFunction(ScalarFunction.DtYear, ListModule.OfArray([Col("Day")]), LogicalTypes.Int32), Int(1969));
+            LogicalPlan made = LogicalPlan.NewWithColumns(Scan(), ListModule.OfArray([Tuple.Create("I", Bin(BinaryOp.Add, Col("I"), Int(1)))]));
+            LogicalPlan renamed = LogicalPlan.NewFilter(LogicalPlan.NewRename(made, ListModule.OfArray(["I"]), ListModule.OfArray(["i2"])), Bin(BinaryOp.Lt, Col("i2"), Int(3000)));
+            LogicalPlan summed = LogicalPlan.NewWithColumns(Scan(), ListModule.OfArray([Tuple.Create("all", ScalarExpr.NewAggregation(AggKind.Sum, Microsoft.FSharp.Core.FSharpOption<ScalarExpr>.Some(Col("I")), false))]));
+            LogicalPlan Last(LogicalPlan plan, int from, uint count) => LogicalPlan.NewLimit(plan, -from, count);
+            LogicalPlan Turned(LogicalPlan plan) => LogicalPlan.NewReverse(plan);
+            foreach (var (plan, fromEnd, most) in ((LogicalPlan, bool, long?)[])
+                     [
+                         (Last(Scan(), 1, 1), true, 1),
+                         (Last(Scan(), 1300, 5), true, 1300),
+                         (Last(Scan(), 700, 9000), true, 700),
+                         (Last(Scan(), 6005, 10), true, 6005), // five of them lie before the first row
+                         (Last(LogicalPlan.NewFilter(Scan(), early), 900, 850), true, 900),
+                         (Last(LogicalPlan.NewFilter(Scan(), year), 30, 30), true, null),
+                         (Last(renamed, 40, 40), true, null),
+                         (Turned(Scan()), true, null),
+                         (Turned(renamed), true, null),
+                         (Turned(Last(Scan(), 800, 300)), true, 800),
+                         (Last(Turned(Scan()), 20, 20), false, 20), // the first ones, turned round
+                         (LogicalPlan.NewLimit(Turned(LogicalPlan.NewFilter(Scan(), early)), 100, 750), true, 850),
+                         (Last(LogicalPlan.NewFilter(Last(Scan(), 900, 900), year), 20, 20), true, 900),
+                         (Turned(LogicalPlan.NewFilter(Turned(LogicalPlan.NewLimit(Scan(), 3, 40)), early)), false, 43),
+                         (LogicalPlan.NewWithRowIndex(Turned(Scan()), "at", null), true, null),
+                         // What needs the rows as they come, or more of them.
+                         (Turned(LogicalPlan.NewWithRowIndex(Scan(), "at", null)), false, null),
+                         (Last(summed, 10, 10), false, null),
+                         (Last(LogicalPlan.NewLimit(Scan(), 0, 500), 10, 10), false, 500),
+                         (Last(Sort(Scan(), ("L", false, true)), 10, 10), false, null),
+                         (LogicalPlan.NewSkipLast(Scan(), 5000), false, null),
+                     ])
+            {
+                foreach (IBatchSource source in (IBatchSource[])[files, memory])
+                {
+                    Counted told = new(source), forward = new(source, fromEnd: false);
+                    Assert.Equal(Lines(Run(plan, [forward], threads)), Lines(Run(plan, [told], threads)));
+                    Assert.False(Assert.Single(forward.Reads).FromEnd);
+                    SourceRead read = Assert.Single(told.Reads);
+                    // (The table in memory filters nothing: a limit behind a filter is not told to it.)
+                    Assert.True(fromEnd == read.FromEnd && (read.MostRows == most || read.MostRows is null && source == memory), $"{read.FromEnd}, {read.MostRows}: {IrOps.Format(plan)}");
+                    if (fromEnd && read.MostRows is { } rows) Assert.InRange(told.Rows, 1, rows);
+                }
+            }
+        }
+        finally
+        {
+            foreach (RecordBatch batch in batches) batch.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// The last rows by the order a file says: the sort is left out and the file read from its end, equal keys as a stable sort leaves them;
+    /// where the order is checked, a row out of order in what is read fails the plan, wherever in its row group it lies.
+    /// </summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(4)]
+    public void TheLastRowsBySaidOrder_AreReadFromTheEnd(int threads)
+    {
+        Row[] rows = [.. Enumerable.Range(0, 3000).Select(static i => Tables.Random(new Random(i), 0) with { I = i / 7, L = i })];
+        List<RecordBatch> batches = Batches(rows);
+        (rows[2600], rows[2650]) = (rows[2650], rows[2600]);
+        List<RecordBatch> wrong = Batches(rows);
+        try
+        {
+            MemoryBatchSource memory = new("rows", batches[0].Schema, batches);
+            ParquetBatchSource files = Write($"ends{threads}", batches, 1, Sorted(new ParquetSortingColumn("I"))), lying = Write($"lyingEnds{threads}", wrong, 1, Sorted(new ParquetSortingColumn("I")));
+            foreach (LogicalPlan plan in (LogicalPlan[])[LogicalPlan.NewLimit(Sort(Scan(), ("I", false, true)), -10, 10), LogicalPlan.NewReverse(Sort(Scan(), ("I", false, true)))])
+            {
+                List<object?[]> expected = Run(plan, [new Counted(memory, fromEnd: false)], threads);
+                Assert.Equal(Lines(expected), Lines(Run(plan, [files], threads)));
+                CompiledQuery query = CompiledQuery.Create(plan, [SourceBinding.NewTable(files)], new(Threads: threads));
+                Assert.Equal([0], query.LeansOn);
+                ParquetFormatException refused = Assert.Throws<ParquetFormatException>(() => Run(plan, [lying], threads));
+                Assert.Contains("of row group 5 sorts before the row read before it by 'I'", refused.Message);
+            }
+        }
+        finally
+        {
+            foreach (RecordBatch batch in batches.Concat(wrong)) batch.Dispose();
         }
     }
 

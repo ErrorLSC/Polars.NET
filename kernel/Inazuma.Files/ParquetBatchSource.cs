@@ -60,6 +60,8 @@ internal sealed class ParquetBatchSource(string name, ParquetDataset dataset, De
 
     public bool ReadsFields => true;
 
+    public bool ReadsFromEnd => true;
+
     public IBatchStream Open(IReadOnlyList<int> columns) => Open(new SourceRead(columns));
 
     public bool ChecksOrder => declaredOrder == DeclaredOrder.Check && !RowOrder.IsEmpty;
@@ -79,6 +81,7 @@ internal sealed class ParquetBatchSource(string name, ParquetDataset dataset, De
             MaxDegreeOfParallelism = read.Threads,
             // (Where the order is checked the row groups are read whole: a row behind the first ones may belong before them.)
             MaxRows = checks ? null : read.MostRows,
+            FromEnd = read.FromEnd,
             // A row group's rows are checked whole before the first of them is given; the footer's statistics order the row groups.
             // Only the keys said: what the file declares behind them no plan leans on.
             VerifySortingColumns = checks,

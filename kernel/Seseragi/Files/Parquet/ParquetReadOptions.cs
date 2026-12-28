@@ -174,6 +174,13 @@ public sealed record ParquetReadOptions
     /// </summary>
     internal string? SortingBreakAdvice { get; init; }
 
+    /// <summary>
+    /// Whether the rows are read from the last to the first: the row groups backwards (a dataset's files too), the rows of each turned round
+    /// by whoever decodes it, <see cref="MaxRows"/> counted from the end. The numbers and paths of rows are those they have. An order
+    /// verified is still the file's, looked at before the rows are turned. A dataset does not number its rows so (<see cref="RowIndexColumn"/>).
+    /// </summary>
+    internal bool FromEnd { get; init; }
+
     /// <summary>Added to the numbers in <see cref="RowIndexColumn"/> (a dataset numbers rows across its files).</summary>
     internal long RowIndexOffset { get; init; }
 
