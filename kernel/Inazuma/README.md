@@ -162,7 +162,7 @@ batches (`IBatchStream`), read by awaiting or by waiting.
 * **What a few joined rows hold:** long strings of the built side are copied until an eighth of its rows were taken.
 * **Sorts** keep their rows as they came and find out the order (`Sazanami/Ordering`'s `RowSort`); whoever reads the result takes
   the rows by number, on its own thread. Many rows of several columns are first laid out side by side (`Sazanami/Blocks`' `InterleavedRows`), straight from the
-  pieces the threads put together, of which only the keys become one batch: a value taken from a column costs a cache line, a whole row then little more. Rows that come in order are found to be so, and stay. Under a limit of few rows (`TopGathering`) each thread keeps the first of its own alone, and
+  pieces the threads put together, of which only the keys become one batch: a value taken from a column costs a cache line, a whole row then little more. Rows that come in order are found to be so, and stay. Under a limit of few rows, the first or the last (`TopGathering`), each thread keeps the first of its own alone, and
   drops what is behind the last of them before it is kept; where the first key is a number, behind the last of those all threads saw.
 * **Windows** end a stage (`WindowSink`), which keeps its rows as they came and gives them with a column more for each function; what
   is around the functions is computed behind it. A window that reads another one's values comes a stage later; all others share one. Functions with the same partitions and order

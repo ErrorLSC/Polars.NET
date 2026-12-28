@@ -353,6 +353,45 @@ public sealed partial class PlanTests
         });
     }
 
+    /// <summary>The last few rows of a sort are chosen as they come, like the first: tied rows, nulls and all, whichever thread saw them; of more, or of what is no longer the sort's rows, all are sorted.</summary>
+    [Fact]
+    public void TheLastRowsOfASort_AreChosenAsTheyCome()
+    {
+        Assert.Equal((true, 1), Chosen(LogicalPlan.NewLimit(Sort(Scan(), (Col("I"), false, false)), -5, 5)));
+        Assert.Equal((true, 2), Chosen(LogicalPlan.NewLimit(Sort(Scan(), (Col("I"), false, false)), -5, 1)));
+        Assert.Equal((false, 2), Chosen(LogicalPlan.NewLimit(Sort(Scan(), (Col("I"), false, false)), -100_000, 100_000)));
+        Assert.Equal((false, 2), Chosen(LogicalPlan.NewLimit(LogicalPlan.NewFilter(Sort(Scan(), (Col("I"), false, false)), Bin(BinaryOp.Gt, Col("I"), Int(3))), -5, 5)));
+
+        Row[] rows = [.. Enumerable.Range(0, 20_000).Select(static i => new Row(i, i % 11 == 0 ? null : i * 7919 % 13, null, null, null, null, null, i % 17 == 0 ? null : $"t{i % 5}", null, null, null, null))];
+        WithRows(new Random(12), rows, source =>
+        {
+            foreach (string key in (string[])["L", "V"])
+            {
+                foreach (bool descending in (bool[])[false, true])
+                {
+                    foreach (bool nullsLast in (bool[])[false, true])
+                    {
+                        LogicalPlan sorted = Project(Sort(Scan(), (Col(key), descending, nullsLast)), ("I", Col("I")));
+                        foreach (EngineOptions options in (EngineOptions[])[EngineOptions.Default with { Threads = 1 }, SideBySide])
+                        {
+                            List<object?[]> all = Tables.Run(sorted, source, options);
+                            Assert.Equal(all.TakeLast(300), Tables.Run(LogicalPlan.NewLimit(sorted, -300, 300), source, options));
+                            Assert.Equal(all.TakeLast(7).Take(2), Tables.Run(LogicalPlan.NewLimit(sorted, -7, 2), source, options));
+                        }
+                    }
+                }
+            }
+            return 0;
+        });
+
+        // Whether the sort keeps few rows, and the stages before the last.
+        static (bool, int) Chosen(LogicalPlan plan)
+        {
+            var stages = Kaminari.Inazuma.Binding.PlanBinder.Bind(plan, [SourceBinding.NewTable(NoRows)]).Stages;
+            return (stages.Select(static s => s.Sink).OfType<SortSink>().Single().Merges, stages.Count(static s => s.Sink is not null));
+        }
+    }
+
     /// <summary>A few rows joined with a large side do not hold its memory; a failure or an early end lets go of the table (the leak check looks).</summary>
     [Fact]
     public void FewRowsOfAJoin_DoNotHoldTheBuildSide()

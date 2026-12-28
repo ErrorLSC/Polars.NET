@@ -693,6 +693,12 @@ else if (args[1] is "linq")
     Time("objects  1000 groups, a count and a sum", () => sales.GroupBy(static s => s.Key).Select(static g => new KeySum(g.Key, g.Count(), g.Sum(static s => s.Price))).ToList().Count);
     Time("facade   sorted by a string, then a number", () => Kaminari.Linq.QueryExtensions.AsQuery(sales).OrderBy(static s => s.Region).ThenByDescending(static s => s.Id).Select(static s => s.Id).ToList().Count);
     Time("objects  sorted by a string, then a number", () => sales.OrderBy(static s => s.Region, StringComparer.Ordinal).ThenByDescending(static s => s.Id).Select(static s => s.Id).ToList().Count);
+    Time("facade   the first by a number", () => Kaminari.Linq.QueryExtensions.AsQuery(sales).OrderBy(static s => s.Price).First().Id * 0 + 1);
+    Time("facade   the last by a number", () => Kaminari.Linq.QueryExtensions.AsQuery(sales).OrderBy(static s => s.Price).Last().Id * 0 + 1);
+    Time("objects  the last by a number", () => sales.OrderBy(static s => s.Price).Last().Id * 0 + 1);
+    Time("facade   the last as they come", () => Kaminari.Linq.QueryExtensions.AsQuery(sales).Last().Id * 0 + 1);
+    Time("facade   count where", () => Kaminari.Linq.QueryExtensions.AsQuery(sales).Count(static s => s.Key % 16 == 0));
+    Time("objects  count where", () => sales.Count(static s => s.Key % 16 == 0));
 }
 #endif
 else if (args[1] is "nest") Nest.Run(data, args);

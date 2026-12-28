@@ -43,17 +43,23 @@ internal readonly struct SortColumns : IDisposable
     public void Dispose() => _made?.ForEach(static m => m.Dispose());
 }
 
-/// <summary>The rows in the order of <paramref name="keys"/>, those tied in the order they came: all, or the first <paramref name="most"/>.</summary>
-internal sealed class SortSink(KeptColumn[] columns, (KeptColumn Column, SortKey Order)[] keys, long most = long.MaxValue, IReadOnlySet<int>? read = null) : StageSink
+/// <summary>The rows in the order of <paramref name="keys"/>, those tied in the order they came: all, or the first <paramref name="most"/>, or, <paramref name="ofEnd"/>, the last (few of them: see <see cref="Trailing"/>).</summary>
+internal sealed class SortSink(KeptColumn[] columns, (KeptColumn Column, SortKey Order)[] keys, long most = long.MaxValue, IReadOnlySet<int>? read = null, bool ofEnd = false) : StageSink
 {
     private readonly KeptColumn[] _inputs = [.. columns.Where((_, c) => read?.Contains(c) != false).Concat(keys.Select(static k => k.Column)).DistinctBy(static c => c.Register)];
 
     public override int[] Inputs => field ??= KeptColumns.Registers(_inputs);
 
-    public override StageSink Pruned(IReadOnlySet<int> read) => new SortSink(columns, keys, most, read);
+    public override StageSink Pruned(IReadOnlySet<int> read) => new SortSink(columns, keys, most, read, ofEnd);
 
     /// <summary>The same, of which only the first <paramref name="rows"/> are asked for.</summary>
     public SortSink Leading(long rows) => new(columns, keys, Math.Min(most, rows), read);
+
+    /// <summary>The same, of which only the last <paramref name="rows"/> are asked for; null where they are too many to be told from the others as they come, or some are asked for already.</summary>
+    public SortSink? Trailing(long rows) => rows <= FewRows && most == long.MaxValue ? new(columns, keys, rows, read, ofEnd: true) : null;
+
+    /// <summary>Whether it is the last rows that are asked for, not the first.</summary>
+    public bool OfEnd => ofEnd;
 
     /// <summary>The rows up to which each thread keeps the first of its own (<see cref="TopGathering"/>); of more all are kept and sorted.</summary>
     private const int FewRows = 16384;
@@ -62,7 +68,7 @@ internal sealed class SortSink(KeptColumn[] columns, (KeptColumn Column, SortKey
     public FirstImages? First { get; private init; }
 
     public override StageSink ForRun() => Merges && most > 0 && !NestedKeys.Are(keys[0].Column.Type) && OrderedPrefix.HasValue(StorageTypes.InBlocks(keys[0].Column.Type))
-        ? new SortSink(columns, keys, most, read) { First = new((int)most) } : this;
+        ? new SortSink(columns, keys, most, read, ofEnd) { First = new((int)most) } : this;
 
     public override void Dispose() => First?.Dispose();
 

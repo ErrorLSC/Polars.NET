@@ -14,6 +14,7 @@ namespace Kaminari.Inazuma.Execution;
 /// as many as asked for, then all but the first are dropped. The last one left is a bound: a row whose first key is behind
 /// its own is not kept at all. Where that key is a number the threads share what they know (<see cref="FirstImages"/>): the bound
 /// is that of the rows all of them saw. Each row has its place among all with it, by which tied ones are told apart.
+/// Of a sort that asks for the last rows they are the first by every key turned round, the places too.
 /// </summary>
 internal sealed unsafe class TopGathering : IPartialGathering
 {
@@ -40,6 +41,7 @@ internal sealed unsafe class TopGathering : IPartialGathering
         _columns = [.. sort.Kept, new(-1, Int64Type.Default), new(-2, Int64Type.Default)];
         _keys = [.. sort.KeysAt, _columns.Length - 2, _columns.Length - 1];
         _orders = [.. sort.Orders, default, default];
+        if (sort.OfEnd) _orders = [.. _orders.Select(static o => new SortKey(!o.Descending, !o.NullsFirst))];
         _rows = new(_columns);
         _first = sort.First;
     }
@@ -152,7 +154,14 @@ internal sealed unsafe class TopGathering : IPartialGathering
 
     public IRowBlocks Finish(int threads, StopFlag stop)
     {
-        IRowBlocks rows = _sort.Sorted(_rows.TakePieces(), _keys, _orders, threads);
+        SortKey[] orders = _orders;
+        if (_sort.OfEnd)
+        {
+            // The rows are chosen by the order turned round, then given in the sort's own.
+            if (_count > _most) Cut();
+            orders = [.. _sort.Orders, default, default];
+        }
+        IRowBlocks rows = _sort.Sorted(_rows.TakePieces(), _keys, orders, threads);
         Dispose();
         return rows;
     }

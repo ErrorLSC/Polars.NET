@@ -436,7 +436,16 @@ internal sealed partial class PlanBinder
                 if (Node(limit.input) is not { } input) return null;
                 // Of no rows, nothing beneath needs to run.
                 if (limit.count == 0) return Moved(input, new Draft(_unsupported), read: false);
-                if (limit.offset < 0) return Behind(input, new EndSink(Columns(input), -limit.offset, limit.count));
+                if (limit.offset < 0)
+                {
+                    // Of rows sorted for this limit alone the last few are chosen as they come: all of those a limit asks for that goes to the end.
+                    if (IsSorted(limit.input) && input.Draft.Reads is { Sink: SortSink all } ordered && all.Trailing(-limit.offset) is { } last)
+                    {
+                        ordered.Sink = last;
+                        if (limit.count >= -limit.offset) return input;
+                    }
+                    return Behind(input, new EndSink(Columns(input), -limit.offset, limit.count));
+                }
                 // Of rows sorted for this limit alone no more need be put in order.
                 if (IsSorted(limit.input) && input.Draft.Reads is { Sink: SortSink sort } sorted) sorted.Sink = sort.Leading(limit.offset > long.MaxValue - limit.count ? long.MaxValue : limit.offset + limit.count);
                 return Limited(input, limit.offset, limit.count);
