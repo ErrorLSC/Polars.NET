@@ -76,7 +76,8 @@ A read is planned when its enumeration starts, then decoded row group by row gro
   was decoded ahead, and disposing the reader ends a read at its next batch.
 * **Row filters** (`Filter` in Samidare's IR, with `FilterRows`): late materialization. The filter is lowered into a
   Sazanami `FilterProgram` over the columns as read; its columns are decoded first (string columns as dictionaries
-  where their chunks are), the program evaluated batch by batch, then the other selected columns are read for the
+  where their chunks are), the program evaluated batch by batch (parts that compare decimals behind the rest, their
+  columns read for the rows the rest keeps, where the file is at hand and not fetched), then the other selected columns are read for the
   rows kept only: masked (their readers append only the rows kept) when nearly every page holds a kept row, else by
   row ranges, passing over the pages without one. A selected column the filter read is not read again: the others
   are then read in the filter's batches, either way, and lie beside it. Row groups keeping no row deliver

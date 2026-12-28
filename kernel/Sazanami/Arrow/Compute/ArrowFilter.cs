@@ -98,6 +98,9 @@ internal static unsafe class ArrowFilter
                 GatherBits(data.Buffers[1].Span, data.Offset, selected, length, bits);
                 return export.NewArray(count, nulls, [validity, (nint)bits], []);
             }
+            // (Decimals are among these.)
+            case FixedSizeBinaryType { ByteWidth: 1 or 2 or 4 or 8 or 16 or 32 } f:
+                return export.NewArray(count, nulls, [validity, GatherFixed(export, data.Buffers[1].Span, data.Offset, f.ByteWidth, selected, length, count)], []);
             case FixedSizeBinaryType f:
             {
                 int width = f.ByteWidth;

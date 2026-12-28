@@ -103,7 +103,8 @@ internal static class MaskExpand
     /// Lays bits out over slots: the bits from <paramref name="sourceBit"/> of <paramref name="source"/> (one per valid
     /// slot, LSB first) go to the valid slots of <paramref name="mask"/>, the null slots get 0. Slot i is bit i of
     /// <paramref name="destination"/> (at least <paramref name="mask"/>.Length / 64 words, rounded up; bits past the
-    /// mask's slots are 0). A mixed word is deposited four slots at a time through a table.
+    /// mask's slots are 0). A mixed word is deposited four slots at a time through a table, its
+    /// bytes independently of each other (where a byte's bits begin is the count of the valid slots before it, had for all eight at once).
     /// </summary>
     public static void Bits(ReadOnlySpan<byte> source, long sourceBit, Span<ulong> destination, SlotMask mask)
     {
@@ -120,12 +121,16 @@ internal static class MaskExpand
             ulong bits = word == 0 ? 0 : Kernels.Bits.Word(source, bit);
             if (word != ulong.MaxValue)
             {
+                // The valid slots of each byte, then of the bytes before each (56 at most).
+                ulong pairs = word - (word >> 1 & 0x5555555555555555), nibbles = (pairs & 0x3333333333333333) + (pairs >> 2 & 0x3333333333333333);
+                ulong before = ((nibbles + (nibbles >> 4)) & 0x0F0F0F0F0F0F0F0F) * 0x0101010101010101 << 8;
                 ulong deposited = 0;
-                for (int k = 0; k < 64; k += 4)
+                for (int k = 0; k < 64; k += 8)
                 {
-                    int m = (int)(word >> k) & 15;
-                    deposited |= (ulong)Unsafe.Add(ref table, m << 4 | (int)(bits & 15)) << k;
-                    bits >>= BitOperations.PopCount((uint)m);
+                    uint own = (uint)(bits >> (int)(before >> k & 63));
+                    uint low = (uint)(word >> k) & 15, high = (uint)(word >> (k + 4)) & 15;
+                    uint placed = Unsafe.Add(ref table, low << 4 | own & 15) | (uint)Unsafe.Add(ref table, high << 4 | own >> (int)(nibbles >> k & 15) & 15) << 4;
+                    deposited |= (ulong)placed << k;
                 }
                 bits = deposited;
             }

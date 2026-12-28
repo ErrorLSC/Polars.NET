@@ -148,6 +148,9 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
         // none of those is asked. The tests of the filter's columns alone are asked with it then, where a column is left to read after.
         if (tests.Length > 0 && _columns.All(c => c.IsFlat && (Filtered(c.Field.Name) || tests.Any(t => t.Columns.Contains(c.Field.Name)))))
             tests = _columns.All(c => Filtered(c.Field.Name)) ? [] : [.. tests.Where(t => t.Columns.All(Filtered))];
+        // The comparisons of decimals (16 bytes a value, decoded and compared) behind the filter's other parts, for the rows those keep.
+        // Not where chunks are fetched: a pass of reads more is a round trip more.
+        if (program is not null && !_fetch && Split(options.Filter!, all) is (var first, var decimals)) (program, tests) = (first, [decimals, .. tests]);
         if (program is not null || tests.Length > 0 && rowGroups.Length > 0) _late = new LateFilter(program, tests, all, _columns);
         _candidates = options.FromEnd ? [.. rowGroups.AsEnumerable().Reverse()] : rowGroups;
         long total = file.Thrift.RowGroups.Sum(g => Math.Max(0, g.NumRows));
@@ -167,6 +170,41 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
         {
             Span<ulong> mask = stackalloc ulong[1];
             return program.Evaluate([], 1, mask) == 1;
+        }
+    }
+
+    /// <summary>
+    /// A filter in two: the parts that read no decimal, and those that do, of flat columns alone; null where either is none (a part
+    /// that is not lowered is in neither, as it is not in the whole).
+    /// </summary>
+    private static (FilterProgram First, ProgramTest Decimals)? Split(ScalarExpr filter, ColumnMapping[] all)
+    {
+        ILookup<bool, ScalarExpr> parts = FilterShapes.conjuncts(filter).ToLookup(part =>
+        {
+            ColumnMapping[] read = [.. ScalarExprOps.collectColumns(part).Select(name => System.Array.Find(all, a => a.Field.Name == name)).OfType<ColumnMapping>()];
+            return read.All(static c => c.IsFlat) && read.Any(static c => c.Field.DataType is Decimal128Type);
+        });
+        // (The decimals first: most filters have none, and the rest may list many values, not to be lowered again for nothing.)
+        return Lowered(parts[true]) is { } decimals && Lowered(parts[false]) is { } first ? (first, new ProgramTest(decimals)) : null;
+
+        FilterProgram? Lowered(IEnumerable<ScalarExpr> parts) =>
+            parts.Any() && FilterLowering.lower(new Apache.Arrow.Schema([.. all.Select(c => c.Field)], null),
+                parts.Aggregate(static (a, b) => ScalarExpr.NewBinary(BinaryOp.And, a, b))).Program?.Value is { Columns.Count: > 0 } program ? program : null;
+    }
+
+    /// <summary>A part of the filter asked as a test of rows is, behind the rest of it; unlike a test it must be asked, of every row the rest keeps.</summary>
+    private sealed class ProgramTest(FilterProgram program) : IRowTest
+    {
+        public IReadOnlyList<string> Columns { get; } = [.. program.Columns.Select(static c => c.Path[0])];
+        public IReadOnlyList<IArrowType> Types { get; } = [.. program.Columns.Select(static c => c.Type)];
+        public bool Asks => true;
+
+        public void Keep(ReadOnlySpan<IArrowArray> columns, int length, Span<ulong> keep)
+        {
+            using var words = new NativeArray<ulong>(Math.Max(1, Masks.Words(length)));
+            Span<ulong> holds = words.AsSpan(0, Masks.Words(length));
+            program.Evaluate(columns, length, holds);
+            Masks.And(keep[..holds.Length], holds);
         }
     }
 
@@ -308,7 +346,7 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
             Late = [.. Enumerable.Range(0, tests.Length).Where(t => !Early(tests[t]))];
             First = [.. Enumerable.Range(0, tests.Length).Except(Late)];
             Tested = new ColumnSet([.. all.Where(a => Late.Any(t => tests[t].Columns.Contains(a.Field.Name)) && !programColumns.Any(c => c.Path[0] == a.Field.Name))]);
-            if (Late.Length > 0) Plain = new LateFilter(program, [.. First.Select(t => tests[t])], all, projected);
+            if (Late.Any(t => tests[t] is not ProgramTest)) Plain = new LateFilter(program, [.. tests.Where((test, t) => test is ProgramTest || First.Contains(t))], all, projected);
             // The columns read: whole when the program reads a top-level column, else pruned to its fields; file order.
             List<ColumnMapping> read = [];
             foreach (ColumnMapping column in all)
@@ -371,21 +409,21 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
         /// <summary>The tests asked after the program, of the rows it keeps: those that read a column the program does not.</summary>
         public int[] Late { get; }
 
-        /// <summary>Whether a test asked after the program still asks.</summary>
+        /// <summary>Whether a test asked after the program still asks, one that may be left out (<see cref="Plain"/>).</summary>
         public bool LateAsks
         {
             get
             {
                 foreach (int t in Late)
                 {
-                    if (Tests[t].Asks) return true;
+                    if (Tests[t] is not ProgramTest && Tests[t].Asks) return true;
                 }
                 return false;
             }
         }
 
         /// <summary>
-        /// This filter without its <see cref="Late"/> tests (none: null): how a row group is read once they no longer ask, and how one
+        /// This filter without its <see cref="Late"/> tests but for a <see cref="ProgramTest"/> (no other: null): how a row group is read once they no longer ask, and how one
         /// goes on after the program where they are not asked of it. Its <see cref="Predicates"/>, <see cref="Arguments"/> and
         /// <see cref="Reuse"/> are this one's: what was decoded for the one is read by the other (a column read here as values and
         /// there as a dictionary is delivered as either is).
@@ -1190,7 +1228,7 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
         if (total == 0) return [];
 
         LateMaterialization mode = late.Nested ? LateMaterialization.Sparse
-            : Way(late.Remaining, _options.LateMaterialization, late.Tests.Any(static t => t.Asks));
+            : Way(late.Remaining, _options.LateMaterialization, late.Tests.Any(static t => t is not ProgramTest && t.Asks));
         if (mode == LateMaterialization.Sparse)
         {
             Interlocked.Increment(ref _sparseUnits);

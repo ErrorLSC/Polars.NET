@@ -381,6 +381,94 @@ public sealed class ParquetRowTestsTests : IDisposable
         }
     }
 
+    /// <summary>
+    /// The comparisons of decimals are asked behind the filter's other parts, of the rows those keep: always, whatever other tests do
+    /// (which fall away beside a filter that keeps few rows), in every way of reading, and whichever columns are selected.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void DecimalsAreComparedBehindTheRestOfTheFilter(bool pageIndex)
+    {
+        static Int128? D(long id) => id % 11 == 0 ? null : id * 31 % 5000; // hundredths
+        Schema schema = new([.. s_schema.FieldsList, new Field("d", new Decimal128Type(15, 2), true)], null);
+        string path = Path.Combine(_directory, $"decimals-{pageIndex}.parquet");
+        using (ParquetWriter writer = ParquetWriter.Create(path, schema, new ParquetWriteOptions { RowGroupRows = 2000, DataPageRows = 300, PageIndex = pageIndex }))
+        {
+            using RecordBatch plain = Batch(0, Rows);
+            var decimals = new Decimal128Array.Builder(new Decimal128Type(15, 2));
+            foreach (long id in Ids())
+            {
+                if (D(id) is { } value) decimals.Append((decimal)value / 100); else decimals.AppendNull();
+            }
+            using RecordBatch batch = new(schema, [.. plain.Arrays, decimals.Build()], Rows);
+            writer.Write(batch);
+            writer.Complete();
+        }
+        static ScalarExpr Compare(BinaryOp op, string column, LiteralValue value) => ScalarExpr.NewBinary(op, ScalarExpr.NewColumn(column), ScalarExpr.NewLiteral(value));
+        static ScalarExpr And(params ScalarExpr[] parts) => parts.Aggregate(static (a, b) => ScalarExpr.NewBinary(BinaryOp.And, a, b));
+        // As SQL writes it, the literal cast to the column's type.
+        ScalarExpr below = ScalarExpr.NewBinary(BinaryOp.Lt, ScalarExpr.NewColumn("d"),
+            ScalarExpr.NewCast(ScalarExpr.NewLiteral(LiteralValue.NewDecimal(24m)), LogicalType.NewArrow(new Decimal128Type(15, 2)), true));
+        ScalarExpr few = Compare(BinaryOp.Eq, "g", LiteralValue.NewInt32(3)), many = Compare(BinaryOp.NotEq, "g", LiteralValue.NewInt32(3)), odd = Compare(BinaryOp.GtEq, "d", LiteralValue.NewDecimal(1.5m));
+        // (A part of a decimal and of another column, which the first part reads or not.)
+        ScalarExpr either = ScalarExpr.NewBinary(BinaryOp.Or, below, Compare(BinaryOp.Lt, "k", LiteralValue.NewInt64(500))), eitherG = ScalarExpr.NewBinary(BinaryOp.Or, below, Compare(BinaryOp.Lt, "g", LiteralValue.NewInt32(5)));
+        (string Name, ScalarExpr Filter, Func<long, bool> Keeps, bool Staged)[] filters =
+        [
+            ("few", And(below, few), static id => D(id) < 2400 && id % 10 == 3, true),
+            ("many", And(many, below, odd), static id => id % 10 != 3 && D(id) < 2400 && D(id) >= 150, true),
+            ("either", And(many, either), static id => id % 10 != 3 && (D(id) < 2400 || KeyOf(id) < 500), true),
+            ("eitherG", And(many, eitherG), static id => id % 10 != 3 && (D(id) < 2400 || id % 10 < 5), true),
+            ("none", And(many, Compare(BinaryOp.Lt, "d", LiteralValue.NewDecimal(-1m))), static _ => false, false), // (no row group is left)
+            ("alone", below, static id => D(id) < 2400, false),
+        ];
+        foreach (LateMaterialization mode in Enum.GetValues<LateMaterialization>())
+        {
+            foreach (int threads in (int[])[1, 4])
+            {
+                foreach (string[]? columns in (string[]?[])[null, ["id"], ["id", "d"], ["d", "g", "s"], ["d"]])
+                {
+                    foreach (var (name, filter, keeps, staged) in filters)
+                    {
+                        foreach (bool tested in (bool[])[false, true])
+                        {
+                            foreach (bool fromEnd in (bool[])[false, true])
+                            {
+                                string where = $"{name}, {mode}, {threads} threads, columns {(columns is null ? "all" : string.Join(",", columns))}, tested {tested}, from the end {fromEnd}";
+                                Chosen even = new(["k"], [Int64Type.Default], static k => k[0] % 2 == 0);
+                                using ParquetFile file = ParquetFile.Open(path);
+                                using ParquetReader reader = file.OpenReader(new ParquetReadOptions { Filter = filter, FilterRows = true, LateMaterialization = mode, Columns = columns, RowIndexColumn = "number",
+                                    MaxDegreeOfParallelism = threads, BatchSize = 700, FromEnd = fromEnd, RowTests = tested ? [even] : [] });
+                                List<long> numbers = [];
+                                foreach (RecordBatch batch in reader.ReadBatches())
+                                {
+                                    using (batch)
+                                    {
+                                        var number = (Int64Array)batch.Column("number");
+                                        for (int i = 0; i < batch.Length; i++)
+                                        {
+                                            long id = number.GetValue(i)!.Value;
+                                            numbers.Add(id);
+                                            if (batch.Schema.GetFieldIndex("d") >= 0) Assert.Equal(D(id) is { } d ? (decimal)d / 100 : null, ((Decimal128Array)batch.Column("d")).GetValue(i));
+                                            if (batch.Schema.GetFieldIndex("id") >= 0) Assert.Equal(id, ((Int64Array)batch.Column("id")).GetValue(i));
+                                            if (batch.Schema.GetFieldIndex("s") >= 0) Assert.Equal(id % 7 == 0, batch.Column("s").IsNull(i));
+                                        }
+                                    }
+                                }
+                                Assert.True(reader.FiltersExactly, where);
+                                if (fromEnd) numbers.Reverse();
+                                // The test leaves out what it would, or, not asked, nothing; the filter is whole either way.
+                                List<long> whole = [.. Ids().Where(keeps)];
+                                Assert.True(whole.SequenceEqual(numbers) || tested && whole.Where(static id => KeyOf(id) is { } k && k % 2 == 0).SequenceEqual(numbers), $"{where}: {numbers.Count} rows of {whole.Count}");
+                                if (staged && !tested) Assert.True(reader.TestedUnits > 0, $"{where}: the decimals were read with the rest");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// <summary>A test that fails while it is asked beside a filter fails the read with its own error; the file reads as ever after.</summary>
     [Theory]
     [InlineData("Dense", false)]

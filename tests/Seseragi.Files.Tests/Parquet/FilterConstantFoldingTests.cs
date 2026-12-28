@@ -50,6 +50,32 @@ public class FilterConstantFoldingTests
         }
     }
 
+    /// <summary>A comparison's decimal cast to a type that holds it is the decimal, for readers; a cast that changes it, fails, or is no comparison's, stays.</summary>
+    [Fact]
+    public void DecimalsCastToWhatHoldsThem_AreBareInComparisons()
+    {
+        static ScalarExpr Cast(decimal value, int precision, int scale) =>
+            ScalarExpr.NewCast(Lit(LiteralValue.NewDecimal(value)), LogicalType.NewArrow(new Apache.Arrow.Types.Decimal128Type(precision, scale)), true);
+        ScalarExpr d = ScalarExpr.NewColumn("d");
+        foreach (var (value, precision, scale, bare) in ((decimal, int, int, bool)[])[(24m, 15, 2, true), (0.05m, 15, 2, true), (-0.05m, 2, 2, true), (99.99m, 4, 2, true), (-99.99m, 4, 2, true),
+            (100m, 4, 2, false), (-100m, 4, 2, false), (0.055m, 15, 2, false), (1m, 2, 2, false), (0m, 2, 2, true), (decimal.MaxValue, 38, 0, true), (decimal.MaxValue, 29, 0, true),
+            (decimal.MaxValue, 28, 0, false), (9999999999999999999999999999m, 28, 0, true), (0.0000000000000000000000000001m, 38, 28, true), (1m, 38, 30, true), (1.10m, 3, 1, true)])
+        {
+            foreach (BinaryOp op in (BinaryOp[])[BinaryOp.Eq, BinaryOp.NotEq, BinaryOp.Lt, BinaryOp.LtEq, BinaryOp.Gt, BinaryOp.GtEq, BinaryOp.EqMissing, BinaryOp.NotEqMissing])
+            {
+                ScalarExpr cast = Cast(value, precision, scale), expected = bare ? Lit(LiteralValue.NewDecimal(value)) : cast;
+                Assert.Equal(Cmp(op, d, expected), FilterShapes.normalize(Cmp(op, d, cast)));
+                Assert.Equal(Cmp(op, expected, d), FilterShapes.normalize(Cmp(op, cast, d)));
+                Assert.Equal(ScalarExpr.NewUnary(UnaryOp.Not, Cmp(BinaryOp.Or, Column, Cmp(op, d, expected))), FilterShapes.normalize(ScalarExpr.NewUnary(UnaryOp.Not, Cmp(BinaryOp.Or, Column, Cmp(op, d, cast)))));
+                // Every backend's plans go through foldConstants: the type stays there (but where it is the literal's own).
+                if (precision < 38) Assert.Equal(Cmp(op, d, cast), FilterShapes.foldConstants(Cmp(op, d, cast)));
+            }
+        }
+        // Beside no comparison the type may matter.
+        ScalarExpr sum = Cmp(BinaryOp.Gt, Cmp(BinaryOp.Add, d, Cast(24m, 15, 2)), d);
+        Assert.Equal(sum, FilterShapes.normalize(sum));
+    }
+
     [Fact]
     public void BooleanConstants_FoldInKleeneLogic()
     {

@@ -404,8 +404,30 @@ module FilterShapes =
             | None -> expr
         | _ -> expr
 
+    /// Whether a decimal type holds a value as it is: no digit of it past the type's scale, and none before those it has room for.
+    let private holdsDecimal (t: Decimal128Type) (value: decimal) : bool =
+        // (System.Decimal has 28 places at most, so a wider scale holds every fraction.)
+        (t.Scale >= 28 || t.Scale >= 0 && Math.Round(value, t.Scale) = value)
+        && (t.Precision - t.Scale >= 29 || abs (Math.Truncate value) < pown 10m (max 0 (t.Precision - t.Scale)))
+
+    /// A comparison's literal cast to a decimal type that holds it, as the literal: SQL writes `quantity < 24` so, and comparisons are of values, whatever their
+    /// types' digits. For readers alone: elsewhere the type of the literal may be asked for.
+    let rec private bareDecimals (expr: ScalarExpr) : ScalarExpr =
+        let bare operand =
+            match operand with
+            | ScalarExpr.Cast(ScalarExpr.Literal(LiteralValue.Decimal value), LogicalType.Arrow(:? Decimal128Type as t), _) when holdsDecimal t value ->
+                ScalarExpr.Literal(LiteralValue.Decimal value)
+            | _ -> operand
+        match expr with
+        | ScalarExpr.Binary((BinaryOp.And | BinaryOp.Or) as op, left, right) -> ScalarExpr.Binary(op, bareDecimals left, bareDecimals right)
+        | ScalarExpr.Binary((BinaryOp.Eq | BinaryOp.NotEq | BinaryOp.EqMissing | BinaryOp.NotEqMissing | BinaryOp.Lt | BinaryOp.LtEq | BinaryOp.Gt | BinaryOp.GtEq) as op, left, right) ->
+            ScalarExpr.Binary(op, bare left, bare right)
+        | ScalarExpr.Unary(UnaryOp.Not, operand) -> ScalarExpr.Unary(UnaryOp.Not, bareDecimals operand)
+        | ScalarExpr.Coalesce operands -> ScalarExpr.Coalesce(operands |> List.map bareDecimals)
+        | _ -> expr
+
     /// <summary>
-    /// A filter as the readers take it: <c>canonical</c> shapes, then <c>foldConstants</c>. The semantics are
-    /// unchanged.
+    /// A filter as the readers take it: <c>canonical</c> shapes, the decimals of comparisons without the casts that leave them as they
+    /// are, then <c>foldConstants</c>. The semantics are unchanged.
     /// </summary>
-    let normalize (expr: ScalarExpr) : ScalarExpr = foldConstants (canonical expr)
+    let normalize (expr: ScalarExpr) : ScalarExpr = foldConstants (bareDecimals (canonical expr))
