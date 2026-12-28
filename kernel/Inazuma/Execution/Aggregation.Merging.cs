@@ -150,14 +150,37 @@ internal sealed unsafe partial class AggregateTable
     public IGathering? Combine(IReadOnlyList<IPartialGathering> parts, int threads, StopFlag stop)
     {
         if (Merged(_sink, parts, threads, stop, partitioned: false) is not { } tables) return null;
+        if (tables.Length == 0) return new AggregateTable(_sink);
+        // In any order they are read as they lie: laid behind one another every key and state would be written once more, into new memory.
+        if (!_sink.InOrder)
+        {
+            Check(_sink, tables.Sum(static t => (long)t._count));
+            return new Parts(tables);
+        }
         try
         {
-            return tables.Length == 0 ? new AggregateTable(_sink) : Concatenated(_sink, tables, threads);
+            return Concatenated(_sink, tables, threads);
         }
         finally
         {
             foreach (AggregateTable table in tables) table.Dispose();
         }
+    }
+
+    public double ShareLeft(IReadOnlyList<IPartialGathering> parts, StopFlag stop) => ShareLeft(_sink, parts, stop);
+
+    /// <summary>As <see cref="IPartialGathering.ShareLeft"/>, for parts of either kind. They stay as they are.</summary>
+    public static double ShareLeft(AggregateSink sink, IReadOnlyList<IPartialGathering> parts, StopFlag stop)
+    {
+        const int Looked = KeyGroups.Partitions / 64;
+        using AggregateTable table = new(sink);
+        foreach (IPartialGathering part in parts)
+        {
+            if (stop.IsSet) break;
+            if (part is PartitionedRows rows) rows.AppendTo(table, 0, Looked);
+            else if (part is AggregateTable groups) table.Merge(groups, groups._starts![0], groups._starts[Looked]);
+        }
+        return table.Held / Math.Max(1.0, parts.Sum(static p => (double)p.Held) * Looked / KeyGroups.Partitions);
     }
 
     public IReadOnlyList<IPartialGathering>? Condense(IReadOnlyList<IPartialGathering> parts, int threads, StopFlag stop) => Merged(_sink, parts, threads, stop, partitioned: true);
@@ -196,6 +219,53 @@ internal sealed unsafe partial class AggregateTable
         }
         foreach (IPartialGathering part in parts) part.Dispose();
         return [.. merged.OfType<AggregateTable>().Where(static t => t._count > 0)];
+    }
+
+    /// <summary>The groups of tables without a key in common, each table a piece of the rows.</summary>
+    private sealed class Parts(AggregateTable[] tables) : IGathering, IRowBlocks
+    {
+        private readonly int[] _starts = Starts(tables);
+
+        private static int[] Starts(AggregateTable[] tables)
+        {
+            int[] starts = new int[tables.Length];
+            for (int t = 1; t < tables.Length; t++) starts[t] = starts[t - 1] + tables[t - 1]._count;
+            return starts;
+        }
+
+        public int Rows { get; } = tables.Sum(static t => t._count);
+
+        public IRowBlocks? Finish(int threads, StopFlag stop)
+        {
+            WorkGroup.For(0, tables.Length, threads, t =>
+            {
+                if (stop.IsSet) return;
+                tables[t].Settle(threads: 1);
+                tables[t]._groups!.Settle();
+            });
+            return stop.IsSet ? null : this;
+        }
+
+        public int EndOfPiece(int start) => KeptPieces.PieceOf(_starts, start) + 1 is var next && next < _starts.Length ? _starts[next] : Rows;
+
+        public long Items(int column, int start, int length)
+        {
+            int piece = KeptPieces.PieceOf(_starts, start);
+            return tables[piece].Items(column, start - _starts[piece], length);
+        }
+
+        public ColumnBlock Block(int column, int start, int length, BlockScratch scratch)
+        {
+            int piece = KeptPieces.PieceOf(_starts, start);
+            return tables[piece].Block(column, start - _starts[piece], length, scratch);
+        }
+
+        public void Append(ReadOnlySpan<ColumnBlock> columns, int length, BlockScratch scratch, bool share = true) => throw new NotSupportedException();
+
+        public void Dispose()
+        {
+            foreach (AggregateTable table in tables) table.Dispose();
+        }
     }
 
     /// <summary>The groups of tables without a key in common, one behind another. No more rows are added to it.</summary>

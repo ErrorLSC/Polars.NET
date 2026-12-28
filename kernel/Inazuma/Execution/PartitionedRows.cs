@@ -138,6 +138,8 @@ internal sealed unsafe class PartitionedRows : IPartialGathering
         return none.Combine(parts, threads, stop);
     }
 
+    public double ShareLeft(IReadOnlyList<IPartialGathering> parts, StopFlag stop) => AggregateTable.ShareLeft(_sink, parts, stop);
+
     public IReadOnlyList<IPartialGathering>? Condense(IReadOnlyList<IPartialGathering> parts, int threads, StopFlag stop)
     {
         using AggregateTable none = new(_sink);

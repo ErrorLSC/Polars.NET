@@ -218,6 +218,18 @@ internal sealed partial class KeyGroups
         if (order.Length != Count) throw new ArgumentException($"{order.Length} numbers for {Count} groups.", nameof(order));
         foreach (StoredKeys stored in _stored) stored.Reorder(order);
         if (_groupHashes.Capacity > 0) _groupHashes.Reorder(order);
+        LetGo();
+    }
+
+    /// <summary>Lets go of what keys are found and merged by: from then on they are only read (<see cref="Keys"/>).</summary>
+    public void Settle()
+    {
+        LetGo();
+        _groupHashes.Dispose();
+    }
+
+    private void LetGo()
+    {
         _codes?.Dispose();
         _slots.Dispose();
         _localOf.Dispose();

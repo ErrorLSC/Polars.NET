@@ -107,6 +107,9 @@ internal interface IPartialGathering : IGathering
     /// </summary>
     IGathering? Combine(IReadOnlyList<IPartialGathering> parts, int threads, StopFlag stop) => throw new NotSupportedException();
 
+    /// <summary>What share of <paramref name="parts"/>, partitioned all, is left once those of the same groups are one, by a few of the partitions: above 1 where they are held as less than they become.</summary>
+    double ShareLeft(IReadOnlyList<IPartialGathering> parts, StopFlag stop) => 0;
+
     /// <summary>As <see cref="Combine"/>, but to be combined with others again: partitioned gatherings that have no row in common.</summary>
     IReadOnlyList<IPartialGathering>? Condense(IReadOnlyList<IPartialGathering> parts, int threads, StopFlag stop) => throw new NotSupportedException();
 

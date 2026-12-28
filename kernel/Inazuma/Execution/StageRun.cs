@@ -478,6 +478,9 @@ internal sealed class StageRun : IDisposable
         if (Interlocked.Add(ref _held, held) > Volatile.Read(ref _mostHeld)) Condense();
     }
 
+    // The share left of what is set aside from which on it is not worth merging before the end.
+    private const double MostLeft = 0.5;
+
     // Much is set aside: what of it is of the same groups becomes one, so that memory follows the groups and not the rows. The other
     // threads go on meanwhile, until they are far ahead.
     private void Condense()
@@ -494,6 +497,13 @@ internal sealed class StageRun : IDisposable
             while (_full.TryTake(out IPartialGathering? part)) parts.Add(part);
             if (parts.Count == 0) return;
             long before = parts.Sum(static p => p.Held);
+            // Where that would leave most of it the rows are merged at the end alone; looked at again when as much again has come, for there may be no end of new groups' rows
+            // and one of the groups.
+            if (parts[0].ShareLeft(parts, _stop) > MostLeft)
+            {
+                Volatile.Write(ref _mostHeld, 2 * before);
+                return;
+            }
             if (parts[0].Condense(parts, _options.Workers, _stop) is not { } condensed) return; // no one wants them
             parts = [.. condensed];
             long after = parts.Sum(static p => p.Held);
