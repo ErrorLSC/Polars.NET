@@ -81,7 +81,7 @@ module internal FilterLowering =
             | _ -> None
         match expr with
         | ScalarExpr.Cast(inner, LogicalType.Arrow target, _) ->
-            direct inner |> Option.filter (fun l -> FilterShapes.castKeepsValues l.Values target)
+            direct inner |> Option.filter (fun l -> FilterShapes.castComparesAlike l.Values target)
         | _ -> direct expr
 
     // Nodes as FilterNode (F# does not upcast the nested record types by itself).
@@ -262,6 +262,9 @@ module internal FilterLowering =
     /// Whether an operation is of integers alone.
     let private isOfBits (op: BinaryOp) = op = BinaryOp.BitAnd || op = BinaryOp.BitOr || op = BinaryOp.Xor
 
+    /// Whether a cast gives the same strings, or binaries, in another layout: they are read in either.
+    let private isLayout (source: IArrowType) (target: IArrowType) = ValueTypes.IsBytes source && FilterShapes.castComparesAlike source target
+
     /// Whether a cast from `source` to `target` lowers: one type to itself (a decimal to no less precision: beyond a
     /// smaller one the value is null, or fails the query), integers and Float32 / Float64 among
     /// themselves but floating to integer (a non-strict cast wraps or rounds as .NET's unchecked conversion; a strict
@@ -270,7 +273,7 @@ module internal FilterLowering =
     let private castLowers (source: IArrowType) (target: IArrowType) (strict: bool) : bool =
         (match source, target with
          | (:? Decimal128Type), (:? Decimal128Type) -> FilterShapes.castKeepsValues source target
-         | _ -> ValueTypes.Same(source, target))
+         | _ -> ValueTypes.Same(source, target) || isLayout source target)
         || ValueTypes.IsArithmetic source
            && ValueTypes.IsArithmetic target
            && not (ValueTypes.IsFloating source && not (ValueTypes.IsFloating target))
@@ -385,7 +388,7 @@ module internal FilterLowering =
             match typing schema operand with
             | Typing.Of source when castLowers source target strict ->
                 lowerValue columns schema source operand
-                |> Option.map (fun v -> if ValueTypes.Same(source, target) then v else ValueNode.Cast(v, valueType target) :> ValueNode)
+                |> Option.map (fun v -> if ValueTypes.Same(source, target) || isLayout source target then v else ValueNode.Cast(v, valueType target) :> ValueNode)
             | _ -> None
         | _ -> None
 

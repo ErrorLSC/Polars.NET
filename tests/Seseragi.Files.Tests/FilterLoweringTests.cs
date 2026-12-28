@@ -240,6 +240,7 @@ public class FilterLoweringTests
                 Int8Type or Int32Type => Int64Type.Default,
                 FloatType => DoubleType.Default,
                 UInt16Type => UInt32Type.Default,
+                StringType => StringViewType.Default, // (another layout: compared by the same bytes)
                 _ => null,
             };
             if (wider is not null) column = ScalarExpr.NewCast(column, Kaminari.Samidare.IR.LogicalType.NewArrow(wider), false);

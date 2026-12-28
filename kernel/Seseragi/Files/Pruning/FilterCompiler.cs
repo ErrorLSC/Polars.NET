@@ -316,7 +316,7 @@ internal sealed class FilterCompiler(PruneColumns columns)
 
     /// <summary>
     /// The leaf an expression reads, seeing through casts that keep the order of every value (to the same type, to
-    /// <see cref="FilterShapes.castKeepsValues"/>); null when it is no testable leaf.
+    /// <see cref="FilterShapes.castComparesAlike"/>); null when it is no testable leaf.
     /// </summary>
     private LeafDomain? Resolve(ScalarExpr expr)
     {
@@ -325,7 +325,7 @@ internal sealed class FilterCompiler(PruneColumns columns)
             case ScalarExpr.Cast cast:
             {
                 if (Node(cast.expr) is not { IsLeaf: true } leaf || Domain(leaf.Leaf) is not LeafDomain domain) return null;
-                return cast.targetType is Samidare.IR.LogicalType.Arrow target && FilterShapes.castKeepsValues(domain.Type, target.arrowType) ? domain : null;
+                return cast.targetType is Samidare.IR.LogicalType.Arrow target && FilterShapes.castComparesAlike(domain.Type, target.arrowType) ? domain : null;
             }
             default:
                 return Node(expr) is { IsLeaf: true } node ? Domain(node.Leaf) : null;

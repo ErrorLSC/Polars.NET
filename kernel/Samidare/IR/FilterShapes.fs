@@ -94,6 +94,15 @@ module FilterShapes =
                     if fromSigned = toSigned then toBits >= fromBits else not fromSigned && toSigned && toBits > fromBits
                 | _ -> false
 
+    /// Whether a comparison of the cast's result is that of its operand: `castKeepsValues`, or a cast between the layouts of strings, or of binaries, which are
+    /// compared by their bytes in any.
+    let castComparesAlike (source: IArrowType) (target: IArrowType) : bool =
+        castKeepsValues source target
+        || match source, target with
+           | (:? StringType | :? StringViewType), (:? StringType | :? StringViewType)
+           | (:? BinaryType | :? BinaryViewType), (:? BinaryType | :? BinaryViewType) -> true
+           | _ -> false
+
     /// As castKeepsValues, for IR types (false when either is not an Arrow type).
     let castKeepsValuesOf (source: LogicalType) (target: LogicalType) : bool =
         match source, target with
