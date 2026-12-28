@@ -57,6 +57,12 @@ internal static class DatasetLimits
         : Math.Max(1, parallelism) * UnitsAheadPerThread;
 
     /// <summary>
+    /// Whether the rows a read stops at may lie in its first unit or two: units are then started one, two, four ahead, not all at once. (Of 2 million rows in
+    /// CSV and JSON files the first ten took 7 and 11 ms with 16 units ahead, 3 so.) A read of many rows would only lose by it.
+    /// </summary>
+    public static bool IsFew(long? maxRows) => maxRows < 65_536;
+
+    /// <summary>
     /// How many files are open at once (read, planned, or opened ahead): as the options say; else, from local files
     /// and memory, enough to feed the units ahead (a small file is one unit), and from other stores
     /// <see cref="RemoteFilesHeld"/> (their requests bounded apart, see <see cref="RequestsInFlight"/>).

@@ -129,7 +129,7 @@ public sealed class CsvDatasetReader : IDisposable, IAsyncDisposable, IDatasetBa
         // Blocking work items only over a store whose reads complete on the thread that makes them (local files, memory):
         // over a remote one a blocked item would hold a worker of the pool while its request's continuation waits for one.
         var window = new OrderedUnits<FileSlot, Output>(new Units(this, gate),
-            new OrderedUnitsLimits(ahead, bytes, DatasetLimits.FilesInFlight(_dataset.Options, Remote, ahead)), async: useAsync || Remote, ct);
+            new OrderedUnitsLimits(ahead, bytes, DatasetLimits.FilesInFlight(_dataset.Options, Remote, ahead), Grows: DatasetLimits.IsFew(_options.MaxRows)), async: useAsync || Remote, ct);
         try
         {
             long? left = _options.MaxRows;

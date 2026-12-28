@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Builders;
@@ -158,11 +159,23 @@ internal abstract class OrcColumn(int column, string path)
     }
 
     /// <summary>
-    /// The slots of rows <paramref name="start"/> to <paramref name="start"/> + <paramref name="count"/> appended to
-    /// <paramref name="builder"/> (uninitialized under nulls), and the number of them with a value.
+    /// Whether <see cref="Read"/> appends the rows alone that its decoding picks (<see cref="OrcDecoding.Pick"/>), where it does: at the top level, a leaf whose values
+    /// are laid out a block at a time.
     /// </summary>
-    protected static Span<T> AppendBlock<T>(NativeFixedWidthBuilder<T> builder, ReadOnlySpan<byte> mask, int start, int count, out int valid) where T : unmanaged
+    public virtual bool Picks => false;
+
+    /// <summary>
+    /// The slots of rows <paramref name="start"/> to <paramref name="start"/> + <paramref name="count"/> appended to
+    /// <paramref name="builder"/> (uninitialized under nulls), and the number of them with a value; where rows are picked, slots of scratch, of which
+    /// <see cref="SpreadBlock"/> appends the rows picked.
+    /// </summary>
+    protected Span<T> AppendBlock<T>(OrcDecoding decoding, NativeFixedWidthBuilder<T> builder, ReadOnlySpan<byte> mask, int start, int count, out int valid) where T : unmanaged
     {
+        if (decoding.Picking)
+        {
+            valid = mask.IsEmpty ? count : count - mask.Slice(start, count).Count((byte)0);
+            return MemoryMarshal.Cast<byte, T>(decoding.Bytes(this, 8, count * Unsafe.SizeOf<T>()));
+        }
         if (mask.IsEmpty)
         {
             valid = count;
@@ -173,10 +186,28 @@ internal abstract class OrcColumn(int column, string path)
         return valid == count ? builder.AppendSlots(count) : builder.AppendUninitializedSlots(SlotMask.FromBytes(block));
     }
 
-    /// <summary>Spreads a block's <paramref name="valid"/> values (dense at its start) over its slots, by the mask of rows from <paramref name="start"/>.</summary>
-    protected static void SpreadBlock<T>(Span<T> slots, int valid, ReadOnlySpan<byte> mask, int start) where T : unmanaged
+    /// <summary>
+    /// Spreads a block's <paramref name="valid"/> values (dense at its start) over its slots, by the mask of rows from <paramref name="start"/>; where rows are
+    /// picked, those of the block are then appended to <paramref name="builder"/>.
+    /// </summary>
+    protected void SpreadBlock<T>(OrcDecoding decoding, NativeFixedWidthBuilder<T> builder, Span<T> slots, int valid, ReadOnlySpan<byte> mask, int start) where T : unmanaged
     {
-        if (valid != slots.Length) MaskExpand.InPlace(slots, valid, SlotMask.FromBytes(mask.Slice(start, slots.Length)));
+        int count = slots.Length;
+        ReadOnlySpan<int> picked = decoding.Picking ? decoding.Picked(start, count) : default;
+        if (decoding.Picking && picked.IsEmpty) return;
+        if (valid != count) MaskExpand.InPlace(slots, valid, SlotMask.FromBytes(mask.Slice(start, count)));
+        if (!decoding.Picking) return;
+        int first = decoding.RunStart + start;
+        Span<T> taken = valid == count ? builder.AppendSlots(picked.Length) : builder.AppendUninitializedSlots(SlotMask.FromBytes(PickedMask(decoding, mask.Slice(start, count), picked, first)));
+        for (int i = 0; i < taken.Length; i++) taken[i] = slots[picked[i] - first];
+    }
+
+    /// <summary>The bytes of a block's <paramref name="mask"/> at the rows <paramref name="picked"/>, the block's first row being <paramref name="first"/>.</summary>
+    protected ReadOnlySpan<byte> PickedMask(OrcDecoding decoding, ReadOnlySpan<byte> mask, ReadOnlySpan<int> picked, int first)
+    {
+        Span<byte> taken = decoding.Bytes(this, 9, picked.Length);
+        for (int i = 0; i < taken.Length; i++) taken[i] = mask[picked[i] - first];
+        return taken;
     }
 
     /// <summary>Decodes a byte run-length stream into <paramref name="values"/>.</summary>
@@ -219,6 +250,8 @@ internal sealed class OrcDecoding : IDisposable
     private readonly List<OrcDecoding> _columns = [];
     private int _run;
     private int _group, _next = -1;
+    private NativeArray<int>? _picks; // the rows picked, numbered in the stripe, ascending
+    private int _pickedFrom, _pickedTo; // those of the run
 
     public OrcStripe Stripe { get; private set; } = null!;
 
@@ -229,6 +262,39 @@ internal sealed class OrcDecoding : IDisposable
         _run++;
         _group = 0;
         _next = -1;
+        _picks = null;
+    }
+
+    /// <summary>Whether of the run read a column appends some rows alone (<see cref="Pick"/>).</summary>
+    public bool Picking => _picks is not null;
+
+    /// <summary>The rows picked of the run.</summary>
+    public int PickedRows => _pickedTo - _pickedFrom;
+
+    /// <summary>Where rows are picked: the run's first row in the stripe.</summary>
+    public int RunStart { get; private set; }
+
+    /// <summary>
+    /// Has the column read next (<see cref="OrcColumn.Picks"/>) append of <paramref name="run"/> the rows alone that <paramref name="rows"/> (<paramref name="count"/> of the
+    /// stripe's rows, ascending) hold of it.
+    /// </summary>
+    public void Pick(NativeArray<int> rows, int count, OrcRun run)
+    {
+        ReadOnlySpan<int> all = rows.AsSpan(0, count);
+        _picks = rows;
+        _pickedFrom = From(all, (int)run.Start);
+        _pickedTo = From(all, (int)run.End);
+        RunStart = (int)run.Start;
+
+        static int From(ReadOnlySpan<int> rows, int row) => rows.BinarySearch(row) is var at && at < 0 ? ~at : at;
+    }
+
+    /// <summary>The rows picked of <paramref name="count"/> rows from the run's row <paramref name="start"/> on, by their numbers in the stripe.</summary>
+    public ReadOnlySpan<int> Picked(int start, int count)
+    {
+        ReadOnlySpan<int> rows = _picks!.AsSpan(_pickedFrom, PickedRows);
+        int from = rows.BinarySearch(RunStart + start), to = rows.BinarySearch(RunStart + start + count);
+        return rows[(from < 0 ? ~from : from)..(to < 0 ? ~to : to)];
     }
 
     /// <summary>
@@ -374,18 +440,20 @@ internal sealed class ByteColumn(int column, string path) : OrcColumn(column, pa
 /// <summary>SHORT, INT, LONG and DATE: signed integers of the column's width (DATE: days since 1970-01-01).</summary>
 internal sealed class IntegerColumn<T>(int column, string path) : OrcColumn(column, path) where T : unmanaged, System.Numerics.IBinaryInteger<T>, System.Numerics.IMinMaxValue<T>
 {
+    public override bool Picks => true;
+
     public override void Read(OrcDecoding decoding, int rows, ReadOnlySpan<byte> parent, NativeColumnBuilder builder)
     {
         ReadOnlySpan<byte> mask = Mask(decoding, rows, parent, out int valid);
         var values = (NativeFixedWidthBuilder<T>)builder;
-        values.Reserve(rows);
+        values.Reserve(decoding.Picking ? decoding.PickedRows : rows);
         IntegerRuns runs = Runs(decoding, OrcStreamKind.Data, valid, signed: true, stackalloc long[IntegerRuns.MaxRun]);
         // Longs straight into their slots; narrower integers decoded as longs, checked and narrowed a block at a time.
         Span<long> wide = typeof(T) == typeof(long) ? default : decoding.Longs(this, 0, Math.Min(valid, BlockRows));
         long min = long.CreateTruncating(T.MinValue), max = long.CreateTruncating(T.MaxValue);
         for (int start = 0; start < rows; start += BlockRows)
         {
-            Span<T> slots = AppendBlock(values, mask, start, Math.Min(BlockRows, rows - start), out int count);
+            Span<T> slots = AppendBlock(decoding, values, mask, start, Math.Min(BlockRows, rows - start), out int count);
             if (typeof(T) == typeof(long)) Next(ref runs, OrcStreamKind.Data, MemoryMarshal.Cast<T, long>(slots)[..count]);
             else
             {
@@ -398,7 +466,7 @@ internal sealed class IntegerColumn<T>(int column, string path) : OrcColumn(colu
                     slots[i] = T.CreateTruncating(v);
                 }
             }
-            SpreadBlock(slots, count, mask, start);
+            SpreadBlock(decoding, values, slots, count, mask, start);
         }
     }
 }
@@ -406,25 +474,27 @@ internal sealed class IntegerColumn<T>(int column, string path) : OrcColumn(colu
 /// <summary>LONG read as microseconds of the day (Iceberg's time): each value within a day, else refused.</summary>
 internal sealed class TimeColumn(int column, string path) : OrcColumn(column, path)
 {
+    public override bool Picks => true;
+
     private const long MicrosPerDay = 86_400_000_000;
 
     public override void Read(OrcDecoding decoding, int rows, ReadOnlySpan<byte> parent, NativeColumnBuilder builder)
     {
         ReadOnlySpan<byte> mask = Mask(decoding, rows, parent, out int valid);
         var values = (NativeFixedWidthBuilder<long>)builder;
-        values.Reserve(rows);
+        values.Reserve(decoding.Picking ? decoding.PickedRows : rows);
         IntegerRuns runs = Runs(decoding, OrcStreamKind.Data, valid, signed: true, stackalloc long[IntegerRuns.MaxRun]);
         int done = 0;
         for (int start = 0; start < rows; start += BlockRows)
         {
-            Span<long> slots = AppendBlock(values, mask, start, Math.Min(BlockRows, rows - start), out int count);
+            Span<long> slots = AppendBlock(decoding, values, mask, start, Math.Min(BlockRows, rows - start), out int count);
             Next(ref runs, OrcStreamKind.Data, slots[..count]);
             for (int i = 0; i < count; i++)
             {
                 if ((ulong)slots[i] >= MicrosPerDay)
                     throw Invalid(decoding, $"value {done + i} ({slots[i]}) is not a time of day in microseconds (0 to 86399999999)");
             }
-            SpreadBlock(slots, count, mask, start);
+            SpreadBlock(decoding, values, slots, count, mask, start);
             done += count;
         }
     }
@@ -433,6 +503,8 @@ internal sealed class TimeColumn(int column, string path) : OrcColumn(column, pa
 /// <summary>FLOAT and DOUBLE: IEEE 754 values, little-endian, one per value.</summary>
 internal sealed class FloatColumn<T>(int column, string path) : OrcColumn(column, path) where T : unmanaged
 {
+    public override bool Picks => true;
+
     public override unsafe void Read(OrcDecoding decoding, int rows, ReadOnlySpan<byte> parent, NativeColumnBuilder builder)
     {
         ReadOnlySpan<byte> mask = Mask(decoding, rows, parent, out int valid);
@@ -441,10 +513,10 @@ internal sealed class FloatColumn<T>(int column, string path) : OrcColumn(column
         OrcStreamWindow data = decoding.Window(Column, OrcStreamKind.Data);
         if (data.Left is int known && known < (long)valid * sizeof(T)) throw Invalid(decoding, $"its DATA stream holds {known} bytes for {valid} values");
         // A block at a time: the values decompressed, copied and spread over their slots while in the caches.
-        values.Reserve(rows);
+        values.Reserve(decoding.Picking ? decoding.PickedRows : rows);
         for (int start = 0; start < rows; start += BlockRows)
         {
-            Span<T> slots = AppendBlock(values, mask, start, Math.Min(BlockRows, rows - start), out int count);
+            Span<T> slots = AppendBlock(decoding, values, mask, start, Math.Min(BlockRows, rows - start), out int count);
             ReadOnlySpan<byte> bytes;
             try
             {
@@ -455,7 +527,7 @@ internal sealed class FloatColumn<T>(int column, string path) : OrcColumn(column
                 throw Invalid(decoding, $"its DATA stream ends before its {valid} values ({e.Message})");
             }
             bytes.CopyTo(MemoryMarshal.AsBytes(slots));
-            SpreadBlock(slots, count, mask, start);
+            SpreadBlock(decoding, values, slots, count, mask, start);
         }
     }
 }
@@ -470,6 +542,8 @@ internal sealed class FloatColumn<T>(int column, string path) : OrcColumn(column
 /// </summary>
 internal sealed class BytesColumn(int column, string path, int width = 0, bool views = false) : OrcColumn(column, path)
 {
+    public override bool Picks => true;
+
     public override void Read(OrcDecoding decoding, int rows, ReadOnlySpan<byte> parent, NativeColumnBuilder builder)
     {
         ReadOnlySpan<byte> mask = Mask(decoding, rows, parent, out int valid);
@@ -493,7 +567,8 @@ internal sealed class BytesColumn(int column, string path, int width = 0, bool v
             data.Ahead(1);
             stored = Math.Min(data.Left ?? data.LengthAtMost(), Array.MaxLength);
         }
-        builder.Reserve(rows, !views ? stored : stored > inline ? stored : 0);
+        if (decoding.Picking) builder.Reserve(decoding.PickedRows);
+        else builder.Reserve(rows, !views ? stored : stored > inline ? stored : 0);
         int done = 0;
         long total = 0;
         for (int start = 0; start < rows; start += BlockRows)
@@ -513,8 +588,20 @@ internal sealed class BytesColumn(int column, string path, int width = 0, bool v
             {
                 throw Invalid(decoding, $"values {done} to {done + count - 1} run past the end of its DATA stream ({e.Message})");
             }
-            total += laid;
-            Append(decoding, n, count == n ? default : block, blob, starts[..count], lengths[..count], done, longBytes, total, laid, builder);
+            if (count == n) block = default;
+            int values = count, bytes = laid;
+            if (decoding.Picking)
+            {
+                values = Compact(decoding, start, ref n, ref block, starts, lengths);
+                (longBytes, bytes) = (0, 0);
+                foreach (int length in lengths[..values])
+                {
+                    bytes += length;
+                    if (length > NativeBinaryViewBuilder.MaxInline) longBytes += length;
+                }
+            }
+            total += bytes;
+            if (n > 0) Append(decoding, n, block, blob, starts[..values], lengths[..values], done, longBytes, total, bytes, builder);
             done += count;
         }
     }
@@ -541,14 +628,14 @@ internal sealed class BytesColumn(int column, string path, int width = 0, bool v
             if (dictionary.Block is { } block && viewBuilder.AddShared(block, blob.Length) is not 0 and var buffer)
                 throw new InvalidOperationException($"ORC column '{Path}': its dictionary's bytes are data buffer {buffer} of a batch, not its first.");
             entries = dictionary.Views;
-            viewBuilder.Reserve(rows);
+            viewBuilder.Reserve(decoding.Picking ? decoding.PickedRows : rows);
         }
         Span<int> starts = default, lengths = default;
         if (viewBuilder is null)
         {
             starts = Ints(decoding, 2, most);
             lengths = Ints(decoding, 3, most);
-            builder.Reserve(rows);
+            builder.Reserve(decoding.Picking ? decoding.PickedRows : rows);
         }
         int done = 0;
         long total = 0;
@@ -564,6 +651,13 @@ internal sealed class BytesColumn(int column, string path, int width = 0, bool v
                 long index = wideIndices[i];
                 if ((ulong)index >= (ulong)size) throw Invalid(decoding, $"value {done + i} refers to dictionary entry {index} of {size}");
                 indices[i] = (int)index;
+            }
+            int read = count;
+            if (decoding.Picking) count = Compact(decoding, start, ref n, ref block, indices, default);
+            if (n == 0)
+            {
+                done += read;
+                continue;
             }
             if (viewBuilder is not null)
             {
@@ -583,8 +677,38 @@ internal sealed class BytesColumn(int column, string path, int width = 0, bool v
                 }
                 Append(decoding, n, block, blob, starts[..count], lengths[..count], done, longBytes, total, total - before, builder);
             }
-            done += count;
+            done += read;
         }
+    }
+
+    /// <summary>
+    /// Leaves of a block of <paramref name="rows"/> rows from the run's row <paramref name="start"/> on those picked: of <paramref name="values"/> (and
+    /// <paramref name="others"/>, when given), dense by <paramref name="mask"/>, the values of these rows, whose number is returned; the rows and their mask are then theirs.
+    /// </summary>
+    private int Compact(OrcDecoding decoding, int start, ref int rows, ref ReadOnlySpan<byte> mask, Span<int> values, Span<int> others)
+    {
+        ReadOnlySpan<int> picked = decoding.Picked(start, rows);
+        int first = decoding.RunStart + start, kept = 0;
+        rows = picked.Length;
+        if (mask.IsEmpty)
+        {
+            for (int i = 0; i < picked.Length; i++) values[i] = values[picked[i] - first];
+            if (!others.IsEmpty) for (int i = 0; i < picked.Length; i++) others[i] = others[picked[i] - first];
+            return picked.Length;
+        }
+        for (int i = 0, row = 0, at = 0; i < picked.Length; i++)
+        {
+            int next = picked[i] - first;
+            at += next - row - mask[row..next].Count((byte)0); // the values before the row
+            row = next;
+            if (mask[row] == 0) continue;
+            values[kept] = values[at];
+            if (!others.IsEmpty) others[kept] = others[at];
+            kept++;
+        }
+        mask = PickedMask(decoding, mask, picked, first);
+        if (kept == rows) mask = default;
+        return kept;
     }
 
     protected override bool OwnDictionary(OrcStripe stripe) => stripe.Encoding(Column) is OrcEncodingKind.Dictionary or OrcEncodingKind.DictionaryV2;
@@ -790,6 +914,8 @@ internal sealed class OrcDictionary : IDisposable
 /// </summary>
 internal sealed class TimestampColumn(int column, string path, bool instant, TimestampType type) : OrcColumn(column, path)
 {
+    public override bool Picks => true;
+
     private const long Base2015 = 1_420_070_400;
 
     public override void Read(OrcDecoding decoding, int rows, ReadOnlySpan<byte> parent, NativeColumnBuilder builder)
@@ -800,7 +926,7 @@ internal sealed class TimestampColumn(int column, string path, bool instant, Tim
         TimeZoneOffsets? offsets = zone is null or "UTC" or "GMT" or "Etc/UTC" or "Etc/GMT" or "Z" ? null
             : TimeZoneOffsets.For(zone) ?? throw Invalid(decoding, $"its writer's time zone '{zone}' is unknown to this system");
         long epoch = Base2015 - (offsets?.OffsetAt(Base2015) ?? 0);
-        values.Reserve(rows);
+        values.Reserve(decoding.Picking ? decoding.PickedRows : rows);
         IntegerRuns secondRuns = Runs(decoding, OrcStreamKind.Data, valid, signed: true, stackalloc long[IntegerRuns.MaxRun]);
         IntegerRuns nanoRuns = Runs(decoding, OrcStreamKind.Secondary, valid, signed: false, stackalloc long[IntegerRuns.MaxRun]);
         Span<long> nanos = decoding.Longs(this, 0, Math.Min(valid, BlockRows));
@@ -808,7 +934,7 @@ internal sealed class TimestampColumn(int column, string path, bool instant, Tim
         for (int start = 0; start < rows; start += BlockRows)
         {
             // The seconds decoded into their slots, then each value converted there.
-            Span<long> slots = AppendBlock(values, mask, start, Math.Min(BlockRows, rows - start), out int count);
+            Span<long> slots = AppendBlock(decoding, values, mask, start, Math.Min(BlockRows, rows - start), out int count);
             Span<long> seconds = slots[..count], block = nanos[..count];
             Next(ref secondRuns, OrcStreamKind.Data, seconds);
             Next(ref nanoRuns, OrcStreamKind.Secondary, block);
@@ -819,7 +945,7 @@ internal sealed class TimestampColumn(int column, string path, bool instant, Tim
                 case TimeUnit.Microsecond: Convert<Microseconds>(decoding, seconds, block, done, epoch, offsets); break;
                 default: Convert<Nanoseconds>(decoding, seconds, block, done, epoch, offsets); break;
             }
-            SpreadBlock(slots, count, mask, start);
+            SpreadBlock(decoding, values, slots, count, mask, start);
             done += count;
         }
     }
@@ -894,6 +1020,8 @@ internal sealed class TimestampColumn(int column, string path, bool instant, Tim
 /// <summary>DECIMAL: unscaled values as unbounded zigzag varints, and each value's scale (SECONDARY), brought to the column's scale exactly.</summary>
 internal sealed class DecimalColumn(int column, string path, Decimal128Type type) : OrcColumn(column, path)
 {
+    public override bool Picks => true;
+
     /// <summary>The most bytes a value's varint takes (128 bits, 7 a byte).</summary>
     private const int MaxVarint = 19;
 
@@ -904,7 +1032,7 @@ internal sealed class DecimalColumn(int column, string path, Decimal128Type type
     {
         ReadOnlySpan<byte> mask = Mask(decoding, rows, parent, out int valid);
         var values = (NativeFixedWidthBuilder<Int128>)builder;
-        values.Reserve(rows);
+        values.Reserve(decoding.Picking ? decoding.PickedRows : rows);
         OrcStreamWindow window = decoding.Window(Column, OrcStreamKind.Data);
         ReadOnlySpan<byte> data = window.Ahead(DataAhead);
         IntegerRuns scaleRuns = Runs(decoding, OrcStreamKind.Secondary, valid, signed: true, stackalloc long[IntegerRuns.MaxRun]);
@@ -917,7 +1045,7 @@ internal sealed class DecimalColumn(int column, string path, Decimal128Type type
         int pos = 0, done = 0;
         for (int start = 0; start < rows; start += BlockRows)
         {
-            Span<Int128> slots = AppendBlock(values, mask, start, Math.Min(BlockRows, rows - start), out int count);
+            Span<Int128> slots = AppendBlock(decoding, values, mask, start, Math.Min(BlockRows, rows - start), out int count);
             Span<long> blockScales = scales[..count];
             Next(ref scaleRuns, OrcStreamKind.Secondary, blockScales);
             for (int i = 0; i < blockScales.Length; i++)
@@ -964,7 +1092,7 @@ internal sealed class DecimalColumn(int column, string path, Decimal128Type type
                 if (value >= limit || value <= -limit) throw Unfit(decoding, done + i, value, type.Scale);
                 slots[i] = value;
             }
-            SpreadBlock(slots, count, mask, start);
+            SpreadBlock(decoding, values, slots, count, mask, start);
             done += count;
         }
     }

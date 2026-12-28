@@ -47,6 +47,8 @@ writing).
   only when a group is left. The groups left are decoded as runs from their positions in the streams, reading only
   their bytes (nearby pieces coalesced into one read); positions in doubt decode the stripe front to back. With
   `FilterRows` the rows are filtered as they decode; `FiltersExactly` tells whether every conjunct was evaluated.
+  They are filtered in stages (`OrcReader.Stages.cs`): the columns of the filter that cost least to decode first (numbers and
+  dates, then decimals, then strings), each further column for the rows left alone, the row groups without one passed over by their positions.
 * **Row numbers.** `RowIndexColumn` numbers rows in file order before any filter (a row keeps its number).
 * **Datasets** read a file's selected rows by number (stripes holding none not read, row groups holding none left out as
   the filter's are: the groups holding them decoded as runs from their positions), decode stripes of several files
@@ -73,7 +75,7 @@ keys here, and the masked copy is not the data; the other columns read.
 | File | What it holds |
 |---|---|
 | `OrcFile.cs` | `OrcFile`: opening (any source), the tail checked, the facts, statistics, the stripes' byte ranges for the columns read |
-| `OrcReader.cs`, `OrcReadOptions.cs` | `OrcReader` (a stripe at a time: pruning, row groups, runs, filters, row numbers; `DualMode` sync and async) and its options; the stripe read and decoded apart for datasets |
+| `OrcReader.cs`, `OrcReader.Stages.cs`, `OrcReadOptions.cs` | `OrcReader` (a stripe at a time: pruning, row groups, runs, filters, row numbers; `DualMode` sync and async) and its options; the stripe read and decoded apart for datasets |
 | `OrcProto.cs` | The protobuf messages of the tail, stripe footers, row indexes and Bloom filters (Sazanami's `ProtobufReader`; unknown fields skipped); `OrcCompression` and the format's enums |
 | `OrcSchema.cs` | The type tree (column ids in preorder) to an Arrow schema, attributes as field metadata; versions read and refused |
 | `OrcStripe.cs` | A stripe's streams by column and kind, checked against the stripe; encodings checked; runs of row groups (`OrcRun`) |

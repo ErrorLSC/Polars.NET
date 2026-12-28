@@ -29,7 +29,7 @@ namespace Kaminari.Seseragi.Files.Orc;
 /// column encryption) are refused: this reader holds no keys, and the masked copy the file keeps for readers without
 /// one is not the data; leave them out of <see cref="OrcReadOptions.Columns"/> to read the others.
 /// </remarks>
-public sealed class OrcReader : IDisposable
+public sealed partial class OrcReader : IDisposable
 {
     private readonly OrcFile _file;
     private readonly OrcReadOptions _options;
@@ -107,6 +107,7 @@ public sealed class OrcReader : IDisposable
             _batch = selectedWithIndex;
         }
         Schema = _filter?.Selected ?? _batch;
+        if (options.FilterRows) _batch = Staged(_batch, withIndex);
         // The decoders of the decoded columns, and the column ids their subtrees span.
         _needed = new bool[schema.Types.Length];
         List<OrcColumn> decoders = [];
@@ -186,8 +187,15 @@ public sealed class OrcReader : IDisposable
     /// <summary>The stripes with row groups ruled out read front to back instead, their positions doubtful (for tests).</summary>
     internal int StripesNotSeekable => Volatile.Read(ref _stripesNotSeekable);
 
-    /// <summary>The rows of a slice at most, in whole row groups (see <see cref="OrcReadOptions.SliceRows"/>).</summary>
-    private long SliceGroups => Math.Max(1, _options.SliceRows / _file.RowIndexStride);
+    /// <summary>
+    /// The row groups of a slice at most (see <see cref="OrcReadOptions.SliceRows"/>). A stripe filtered in stages has a slice for each of the read's threads, shared
+    /// among the file's stripes, where these are not too small: its threads wait for each other between the stages, and the tests of its rows are a slice's work each. Smaller ones cost more than they share out: a chunk that
+    /// two slices reach into is decompressed for both. Measured (TPC-H's tables in stripes of 64 MB, 16 threads): the tables of one stripe up to a third faster, those of three as fast.
+    /// </summary>
+    private long SliceGroups(long stripeRows) =>
+        Math.Max(1, (_stages is null ? _options.SliceRows : Math.Min(_options.SliceRows, Math.Max(FewestSliceRows, stripeRows / Math.Max(1, _options.Threads / Math.Max(1, _file.StripeCount))))) / _file.RowIndexStride);
+
+    private const long FewestSliceRows = 65_536;
 
     /// <summary>
     /// Rules out, once, the stripes whose statistics show that no row passes the filter: by the file's statistics
@@ -263,7 +271,9 @@ public sealed class OrcReader : IDisposable
     {
         OrcStripeFooter footer = await _file.ReadStripeFooterAsync(index, useAsync, ct, gate, order).ConfigureAwait(false);
         if (!fromPositions) Interlocked.Increment(ref _stripesReadAgain);
-        bool slicing = slices && fromPositions && Sliceable(index); // (a stripe read again whole never in slices)
+        bool sliceable = slices && fromPositions && Sliceable(index); // (a stripe read again whole never in slices)
+        // Read in stages the groups' positions are wanted too: those without a row kept are passed over by them.
+        bool slicing = sliceable || _stages is not null && fromPositions && _options.SeekRowGroups && _file.RowIndexStride > 0 && _file.StripeRows(index) > _file.RowIndexStride;
         RowRanges? selectedGroups = fromPositions ? SelectedGroups(index) : null;
         var (groups, seek, asRuns) = _indexed is null && selectedGroups is null ? (null, null, false)
             : await KeptGroupsAsync(index, footer, selectedGroups, fromPositions, slicing, useAsync, ct, gate, order).ConfigureAwait(false);
@@ -301,7 +311,7 @@ public sealed class OrcReader : IDisposable
                         .ConfigureAwait(false);
                     if (OrcSeekIndex.Read(read, _neededColumns, Groups(_file.StripeRows(index)), _file.OrcSchema.Types, _fullChunks, out _) is { } positions)
                         read.Position(positions);
-                    else read.NotSliced = true;
+                    else read.NotSliced = sliceable;
                     return read;
                 }
             }
@@ -313,7 +323,7 @@ public sealed class OrcReader : IDisposable
         }
         var range = groups is { IsEmpty: true } ? null : OrcStripe.Range(index, _file.Footer.Stripes[index], footer, _needed.Length, c => _needed[c]);
         OrcStripe whole = await _file.ReadStreamsAsync(index, footer, range, groups, useAsync, ct, gate, order).ConfigureAwait(false);
-        whole.NotSliced = slicing && groups is not { IsEmpty: true };
+        whole.NotSliced = sliceable && groups is not { IsEmpty: true };
         return whole;
 
         // The pieces of index streams first, then the data streams of the columns decoded, whole.
@@ -477,6 +487,11 @@ public sealed class OrcReader : IDisposable
     internal RecordBatch? Deliver(OrcStripe stripe, long wanted, OrcDecoding decoding, DecodeThreads? threads, bool parallel, long order, ref int sideBySide)
     {
         long first = _starts[stripe.Index], stripeRows = _file.StripeRows(stripe.Index);
+        if (_stages is not null)
+        {
+            long end = Math.Min(_options.Rows?.Bounds(first, stripeRows).End ?? stripeRows, stripe.Groups?.End ?? stripeRows);
+            return end == 0 ? null : DeliverStaged(stripe, [stripe.Runs ?? [new OrcRun(0, 0, end, -1)]], decoding, threads, parallel, order, ref sideBySide)[0];
+        }
         // Rows selected (by OrcReadOptions.Rows, in the groups left) and not cut by the rows still wanted: decoded up to
         // where they end, then kept by a mask made from the file's selection, neither copied.
         if (stripeRows > 0 && (_options.Rows is not null || stripe.Groups is not null)
@@ -723,7 +738,7 @@ public sealed class OrcReader : IDisposable
         if (_options.SliceRows <= 0 || _file.RowIndexStride <= 0 || _columns.Length == 0) return false;
         long stripeRows = _file.StripeRows(index);
         var (from, to) = _options.Rows is { } rows ? GroupsHolding(rows.Bounds(_starts[index], stripeRows)) : (0, Groups(stripeRows));
-        return to - from >= 2 * SliceGroups;
+        return to - from >= 2 * SliceGroups(stripeRows);
     }
 
     /// <summary>The row groups of <paramref name="rows"/> rows.</summary>
@@ -747,9 +762,9 @@ public sealed class OrcReader : IDisposable
     /// </summary>
     internal OrcRun[]? Slices(OrcStripe stripe)
     {
-        if (stripe.Seek is null || _columns.Length == 0) return null;
-        if (stripe.Runs is { } runs) return RunSlices(runs);
-        long stride = _file.RowIndexStride, stripeRows = _file.StripeRows(stripe.Index), per = SliceGroups;
+        if (stripe.Seek is null || _columns.Length == 0 || _options.SliceRows <= 0) return null;
+        if (stripe.Runs is { } runs) return RunSlices(runs, SliceGroups(stripe.Rows));
+        long stride = _file.RowIndexStride, stripeRows = _file.StripeRows(stripe.Index), per = SliceGroups(stripeRows);
         // Where the rows selected begin and end: without groups left out, from the file's selection, not copied.
         int from, to;
         long end;
@@ -778,10 +793,10 @@ public sealed class OrcReader : IDisposable
     }
 
     /// <summary>The slices of a stripe read as <paramref name="runs"/>: each run cut as <see cref="Slices"/> cuts a stripe's groups (null: fewer than two in all).</summary>
-    private OrcRun[]? RunSlices(OrcRun[] runs)
+    private OrcRun[]? RunSlices(OrcRun[] runs, long per)
     {
         if (_options.SliceRows <= 0) return null;
-        long stride = _file.RowIndexStride, per = SliceGroups;
+        long stride = _file.RowIndexStride;
         List<OrcRun> slices = [];
         foreach (OrcRun run in runs)
         {
@@ -808,6 +823,7 @@ public sealed class OrcReader : IDisposable
     /// </summary>
     internal RecordBatch?[] DeliverSlices(OrcStripe stripe, OrcRun[] slices, OrcDecoding decoding, DecodeThreads threads, long order, ref int sideBySide)
     {
+        if (_stages is not null) return DeliverStaged(stripe, [.. slices.Select(static s => (OrcRun[])[s])], decoding, threads, parallel: true, order, ref sideBySide);
         long first = _starts[stripe.Index];
         decoding.Begin(stripe);
         Schema schema = _batch;

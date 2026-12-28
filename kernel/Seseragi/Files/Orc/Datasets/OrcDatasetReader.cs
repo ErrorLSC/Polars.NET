@@ -5,6 +5,7 @@ using Apache.Arrow.Types;
 using Kaminari.Samidare.IR;
 using Kaminari.Sazanami.Arrow.TypeSystem;
 using Kaminari.Sazanami.Concurrency;
+using Kaminari.Sazanami.Filters;
 using Kaminari.Sazanami.Network;
 using Kaminari.Sazanami.Rows;
 using Kaminari.Seseragi.Files.IO;
@@ -64,7 +65,7 @@ public sealed class OrcDatasetReader : IDisposable, IAsyncDisposable, IDatasetBa
     internal OrcDatasetReader(OrcDataset dataset, OrcReadOptions options)
     {
         options.Validate();
-        DatasetFiles.CheckSkipped(options.SkipRows, options.Filter is not null, options.RowIndexColumn is not null, dataset.Files);
+        DatasetFiles.CheckSkipped(options.SkipRows, options.Filter is not null || options.RowTests.Count > 0, options.RowIndexColumn is not null, dataset.Files);
         _parallelism = options.MaxDegreeOfParallelism == -1 ? Environment.ProcessorCount : options.MaxDegreeOfParallelism;
         if (options.Filter is { } given) options = options with { Filter = FilterShapes.normalize(given) };
         _dataset = dataset;
@@ -210,7 +211,7 @@ public sealed class OrcDatasetReader : IDisposable, IAsyncDisposable, IDatasetBa
         // One budget for the window's items and the columns decoded side by side: a thread that reads a stripe holds its
         // slot from the read to the batch, the columns it decodes meanwhile not counted again.
         var window = new OrderedUnits<FileSlot, Output>(new Units(this, gate, threads),
-            new OrderedUnitsLimits(ahead, ahead * BytesPerUnitAhead, DatasetLimits.FilesInFlight(_dataset.Options, Remote, ahead)),
+            new OrderedUnitsLimits(ahead, ahead * BytesPerUnitAhead, DatasetLimits.FilesInFlight(_dataset.Options, Remote, ahead), Grows: DatasetLimits.IsFew(_options.MaxRows)),
             async: useAsync || Remote, ct, helpers: threads.Work);
         try
         {
@@ -306,7 +307,7 @@ public sealed class OrcDatasetReader : IDisposable, IAsyncDisposable, IDatasetBa
             positionsSelected = exact;
         }
         // Without a filter the first rows are those wanted: no more are read of it.
-        if (_options.Filter is null && !_shape.Excludes(index)) keep = DatasetFiles.Wanted(keep, file.RowCount, index == _start.File ? _start.Rows : 0, _options.MaxRows);
+        if (_options.Filter is null && _options.RowTests.Count == 0 && !_shape.Excludes(index)) keep = DatasetFiles.Wanted(keep, file.RowCount, index == _start.File ? _start.Rows : 0, _options.MaxRows);
         DatasetShape.FileColumns columns = _shape.ColumnsOf(has, path, index);
         var (fileFilter, complete) = _shape.FileFilter(index, columns.Missing, columns.Dropped, has, positionsSelected);
         // Files leaving rows out by key are filtered after converting, their keys read with them.
@@ -331,9 +332,15 @@ public sealed class OrcDatasetReader : IDisposable, IAsyncDisposable, IDatasetBa
             throw;
         }
 
+        // A file's reader asks a test of its own columns by name: only where each of them is the dataset's column of that name, as it is read; not a value of the path (a
+        // file may hold a column of that name too), a number made here, nor one that is converted.
+        bool Answers(IRowTest test) => test.Columns.Zip(test.Types).All(c => has.ContainsKey(c.First) && _dataset.FileSchema.GetFieldIndex(c.First) is >= 0 and var at
+            && !(_dataset.PartitionSchema?.GetFieldIndex(c.First) >= 0) && ArrowTypes.SameType(_dataset.FileSchema.FieldsList[at].DataType, c.Second));
+
         OrcReader Open(bool after)
         {
-            bool filtering = _options.FilterRows && fileFilter is not null;
+            IRowTest[] tests = _options.FilterRows ? [.. _options.RowTests.Where(Answers)] : [];
+            bool filtering = _options.FilterRows && fileFilter is not null || tests.Length > 0;
             try
             {
                 return file.OpenReader(new OrcReadOptions
@@ -345,10 +352,12 @@ public sealed class OrcDatasetReader : IDisposable, IAsyncDisposable, IDatasetBa
                     RowIndexColumn = _shape.NumbersColumn,
                     Filter = fileFilter, // stripes ruled out by their statistics, filtering or not
                     FilterRows = filtering,
+                    RowTests = tests,
                     PruneRowGroups = _options.PruneRowGroups,
                     SeekRowGroups = _options.SeekRowGroups,
                     FetchGap = _options.FetchGap,
                     SliceRows = _options.SliceRows,
+                    Threads = Math.Max(1, _parallelism / _dataset.Files.Count),
                     KeepGroups = _options.KeepGroups,
                 });
             }
@@ -553,7 +562,7 @@ public sealed class OrcDatasetReader : IDisposable, IAsyncDisposable, IDatasetBa
                 {
                     try
                     {
-                        if (plan.Reader.Slices(stripe) is { } slices)
+                        if (parallel && plan.Reader.Slices(stripe) is { } slices)
                         {
                             sliced = plan.Reader.DeliverSlices(stripe, slices, decoding, threads, order, ref owner._stripesSideBySide);
                             Interlocked.Increment(ref owner._stripesSliced);

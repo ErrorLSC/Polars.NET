@@ -73,6 +73,12 @@ public sealed record OrcReadOptions
     internal Apache.Arrow.Schema? Names { get; init; }
 
     /// <summary>
+    /// With <see cref="FilterRows"/>, tests of rows beside the filter, by whoever knows more of the rows needed: rows they leave out are not delivered, nor their other
+    /// columns decoded. A test of a column the file does not hold as the test reads it is not asked.
+    /// </summary>
+    internal IReadOnlyList<Sazanami.Filters.IRowTest> RowTests { get; init; } = [];
+
+    /// <summary>
     /// The rows to read, by their numbers in the file (a dataset's selection of a file's rows); null reads every row.
     /// Stripes holding none of them are not read.
     /// </summary>
@@ -95,6 +101,9 @@ public sealed record OrcReadOptions
     /// only their bytes (on by default; off decodes it front to back, as tests compare against).
     /// </summary>
     internal bool SeekRowGroups { get; init; } = true;
+
+    /// <summary>The threads a dataset's read has for the file, for how it slices a stripe whose rows are filtered as they are decoded.</summary>
+    internal int Threads { get; init; } = 1;
 
     /// <summary>The pieces of a stripe's streams closer than this are fetched in one read (tests: 0, each run's own).</summary>
     internal long FetchGap { get; init; } = IO.CoalescedReads.Gap;
