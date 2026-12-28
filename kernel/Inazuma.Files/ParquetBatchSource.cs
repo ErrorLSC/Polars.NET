@@ -67,6 +67,7 @@ internal sealed class ParquetBatchSource(string name, ParquetDataset dataset, De
     public IBatchStream Open(SourceRead read)
     {
         string[] names = [.. read.Columns.Select(c => _schema.FieldsList[c].Name)];
+        bool checks = read.InOrder && declaredOrder == DeclaredOrder.Check;
         ParquetDatasetReader reader = dataset.OpenReader(new ParquetReadOptions
         {
             // (A column of which some fields are read is named by their paths alone.)
@@ -76,9 +77,11 @@ internal sealed class ParquetBatchSource(string name, ParquetDataset dataset, De
             FilterRows = read.Filter is not null || read.Tests.Count > 0,
             RowTests = read.Tests,
             MaxDegreeOfParallelism = read.Threads,
+            // (Where the order is checked the row groups are read whole: a row behind the first ones may belong before them.)
+            MaxRows = checks ? null : read.MostRows,
             // A row group's rows are checked whole before the first of them is given; the footer's statistics order the row groups.
             // Only the keys said: what the file declares behind them no plan leans on.
-            VerifySortingColumns = read.InOrder && declaredOrder == DeclaredOrder.Check,
+            VerifySortingColumns = checks,
             SortingKeysVerified = RowOrder.Length,
             SortingBreakAdvice = $"a sort was left out of the query for it, a join merges its sides by it, or groups are made as its rows come. Open the table '{name}' with DeclaredOrder.Ignore to have the query run without it.",
         });

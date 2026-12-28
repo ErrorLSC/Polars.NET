@@ -180,7 +180,11 @@ internal interface IUnitSource<TGroup, TResult> where TGroup : UnitGroup where T
 /// <param name="Groups">The most groups planning, planned or joined with units not taken.</param>
 /// <param name="RowsToPlan">Once the units joined hold this many rows (those that know theirs), no group is planned (null: no bound).</param>
 /// <param name="FewUnits">Units started while no group is left and fewer than this many are left to start are told so (0: never).</param>
-internal readonly record struct OrderedUnitsLimits(int Ahead, long Bytes, int Groups, long? RowsToPlan = null, int FewUnits = 0);
+/// <param name="Grows">
+/// Whether the consumer may stop after a few units, no one knows how many: the window begins with the one taken next alone, and each unit
+/// taken doubles it, up to <paramref name="Ahead"/> (the groups planned ahead likewise).
+/// </param>
+internal readonly record struct OrderedUnitsLimits(int Ahead, long Bytes, int Groups, long? RowsToPlan = null, int FewUnits = 0, bool Grows = false);
 
 /// <summary>
 /// Runs the units of groups (the record batches or row groups of a dataset's files, say) ahead of a consumer that takes
@@ -329,6 +333,9 @@ internal sealed class OrderedUnits<TGroup, TResult> : IDisposable, IAsyncDisposa
         return result;
     }
 
+    /// <summary>Under the lock: the most units started and not taken now (<see cref="OrderedUnitsLimits.Grows"/>).</summary>
+    private int Ahead => _limits.Grows && _head < 30 ? Math.Min(_limits.Ahead, 1 << _head) : _limits.Ahead;
+
     /// <summary>
     /// Under the lock: joins the tail's units found and the plans completed in order, starts the units the window allows,
     /// plans more groups while the units known ahead run short.
@@ -354,7 +361,7 @@ internal sealed class OrderedUnits<TGroup, TResult> : IDisposable, IAsyncDisposa
             _live.Add(group);
             Extend(group);
         }
-        while (_started < _units.Count && (_started == _head || _started - _head < _limits.Ahead && _inFlight + _units[_started]!.Bytes <= _limits.Bytes))
+        while (_started < _units.Count && (_started == _head || _started - _head < Ahead && _inFlight + _units[_started]!.Bytes <= _limits.Bytes))
         {
             Unit unit = _units[_started++]!;
             if (unit.Started) continue; // a placeholder, or a failure
@@ -366,7 +373,7 @@ internal sealed class OrderedUnits<TGroup, TResult> : IDisposable, IAsyncDisposa
             Peak = Peak with { Bytes = Math.Max(Peak.Bytes, _inFlight), Units = Math.Max(Peak.Units, _started - _head) };
         }
         // Groups at once: those planning or planned and not joined, and those joined with units not taken.
-        while (_plans.Count - _integrated + _live.Count < _limits.Groups && _units.Count - _head < _limits.Ahead && !(_plannedRows >= _limits.RowsToPlan)
+        while (_plans.Count - _integrated + _live.Count < (_limits.Grows ? Math.Min(_limits.Groups, Ahead) : _limits.Groups) && _units.Count - _head < Ahead && !(_plannedRows >= _limits.RowsToPlan)
                && _source.NextGroup() is int next)
         {
             _plans.Add(Plan(next));
@@ -455,7 +462,7 @@ internal sealed class OrderedUnits<TGroup, TResult> : IDisposable, IAsyncDisposa
     {
         var (found, over) = group.Progress;
         if (_disposed || over || group.Finding is { Running: true } or { Failed: not null }) return;
-        int units = found + _limits.Ahead;
+        int units = found + Ahead;
         CancellationToken token = _cancel.Token;
         if (_async)
         {

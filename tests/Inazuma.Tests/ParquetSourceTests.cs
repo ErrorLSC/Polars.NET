@@ -244,6 +244,55 @@ public sealed class ParquetSourceTests : IDisposable
         }
     }
 
+    /// <summary>
+    /// A source is told of a limit that takes the first of the rows it gives, and of no other: not of one behind a filter the engine
+    /// applies, a join or a sort, nor behind one that takes them for itself. The rows are those of the table in memory.
+    /// </summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(6)]
+    public void ALimitOfTheRowsRead_IsToldToTheSource(int threads)
+    {
+        List<RecordBatch> batches = Batches([.. Enumerable.Range(0, 6000).Select(static i => Tables.Random(new Random(i), 0) with { I = i })]);
+        try
+        {
+            MemoryBatchSource memory = new("rows", batches[0].Schema, batches);
+            ParquetBatchSource files = Write($"first{threads}", batches, 3);
+            ScalarExpr late = Bin(BinaryOp.Gt, Col("I"), Int(2600)), year = Bin(BinaryOp.Gt, ScalarExpr.NewFunction(ScalarFunction.DtYear, ListModule.OfArray([Col("Day")]), LogicalTypes.Int32), Int(1969));
+            LogicalPlan numbered = LogicalPlan.NewWithRowIndex(Scan(), "at", null);
+            foreach (var (plan, most) in ((LogicalPlan, long?)[])
+                     [
+                         (Scan(), null),
+                         (LogicalPlan.NewLimit(Scan(), 0, 10), 10),
+                         (LogicalPlan.NewLimit(Scan(), 700, 1200), 1900),
+                         (LogicalPlan.NewLimit(Scan(), 5990, 100), 6090),
+                         (LogicalPlan.NewLimit(Scan(), long.MaxValue, 5), null),
+                         (LogicalPlan.NewLimit(LogicalPlan.NewLimit(Scan(), 5, 900), 100, 30), 905),
+                         (LogicalPlan.NewLimit(numbered, 3, 600), 603),
+                         (LogicalPlan.NewLimit(LogicalPlan.NewFilter(Scan(), late), 0, 700), 700),
+                         (LogicalPlan.NewFilter(LogicalPlan.NewLimit(Scan(), 0, 3000), late), 3000),
+                         (LogicalPlan.NewLimit(LogicalPlan.NewFilter(Scan(), year), 0, 10), null),
+                         (LogicalPlan.NewLimit(LogicalPlan.NewFilter(LogicalPlan.NewLimit(Scan(), 0, 800), year), 0, 10), 800),
+                         (LogicalPlan.NewLimit(Sort(Scan(), ("L", false, true)), 0, 10), null),
+                         (LogicalPlan.NewLimit(Scan(), -10, 10), null),
+                     ])
+            {
+                Counted told = new(files);
+                Assert.Equal(Lines(Run(plan, [memory], threads)), Lines(Run(plan, [told], threads)));
+                Assert.Equal(most, Assert.Single(told.Reads).MostRows);
+            }
+            // The two halves of a union: each is read for the limit of its own alone.
+            Counted one = new(files), other = new(files);
+            LogicalPlan both = LogicalPlan.NewLimit(LogicalPlan.NewUnion(LogicalPlan.NewLimit(Scan(), 0, 20), Scan(1), true), 0, 600);
+            Assert.Equal(Lines(Run(both, [memory, memory], threads)), Lines(Run(both, [one, other], threads)));
+            Assert.Equal([20L, null], [Assert.Single(one.Reads).MostRows, Assert.Single(other.Reads).MostRows]);
+        }
+        finally
+        {
+            foreach (RecordBatch batch in batches) batch.Dispose();
+        }
+    }
+
     /// <summary>A few row groups stand for the others where values are spread, not where they come in order.</summary>
     [Fact]
     public void ASample_IsTakenOfColumnsSpreadOverTheFiles()

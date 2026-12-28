@@ -79,4 +79,10 @@ internal sealed record SourceRead(IReadOnlyList<int> Columns, ScalarExpr? Filter
     /// <see cref="IBatchSource.Open(SourceRead)"/>.
     /// </summary>
     public bool InOrder { get; init; }
+
+    /// <summary>
+    /// The most rows, of those the filter keeps, that anybody looks at: a limit takes the first of them and the read is closed. A source that
+    /// knows it need not read ahead for others; one that gives more is not wrong. Null: all of them are asked for.
+    /// </summary>
+    public long? MostRows { get; init; }
 }

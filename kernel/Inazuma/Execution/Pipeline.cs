@@ -256,6 +256,9 @@ internal sealed record Pipeline(
         return [.. Output.Select(register => given.IndexOf(register))];
     }
 
+    /// <summary>The most rows it takes of what enters it: a limit stands before any other step that leaves rows out; null: no limit says so.</summary>
+    public long? MostRows => Steps.FirstOrDefault(static s => s is SelectingStep) is LimitStep { Start: var (skip, take) } ? skip > long.MaxValue - take ? null : skip + take : null;
+
     /// <summary>Whether it leaves some rows out.</summary>
     public bool Selects => Probe is not null || Explode is not null || Part != BuildRows.All || Steps.Any(static s => s is SelectingStep);
 

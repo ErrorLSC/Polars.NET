@@ -158,6 +158,32 @@ public sealed class ParquetDatasetWindowTests
         Assert.True(bounded.PeakInFlight.Bytes <= 40_000 || bounded.PeakInFlight.Units == 1, $"{bounded.PeakInFlight}");
     }
 
+    /// <summary>
+    /// The first rows a filter keeps: how many row groups hold them no one knows, and the read begins with one, not with as many as there
+    /// are threads, whether the row groups are of one file or of files of their own. The rows are the first of the whole read's.
+    /// </summary>
+    [Theory]
+    [InlineData(1, 32)]
+    [InlineData(32, 1)]
+    public void TheFirstRowsAFilterKeeps_AreReadAheadOfByFewRowGroups(int files, int groups)
+    {
+        var store = new MemoryFileStore();
+        for (int f = 0; f < files; f++) store.Add($"d/f{f:D2}.parquet", File(f * groups * 500, groups * 500, 500, false, true));
+        using var dataset = ParquetDataset.Open("d/", new ParquetDatasetOptions { Store = store });
+        ParquetReadOptions options = new() { MaxDegreeOfParallelism = 8, Filter = ScalarExpr.NewBinary(BinaryOp.Lt, ScalarExpr.NewColumn("x"), ScalarExpr.NewLiteral(LiteralValue.NewInt64(500))), FilterRows = true };
+        using var whole = dataset.OpenReader(options);
+        List<string> all = Rows(whole.ReadBatches());
+        Assert.Equal(8_000, all.Count);
+        // Of the first row group; of the first two; more than there are.
+        foreach (var (most, ahead) in ((int, int)[])[(10, 2), (400, 4), (9_000, 8)])
+        {
+            using var first = dataset.OpenReader(options with { MaxRows = most });
+            Assert.Equal(all.Take(most), Rows(first.ReadBatches()));
+            Assert.InRange(first.PeakInFlight.Units, 1, ahead);
+            Assert.InRange(first.PeakInFlight.Files, 1, ahead);
+        }
+    }
+
     [Theory]
     [InlineData(1)]
     [InlineData(3)]

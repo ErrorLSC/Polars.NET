@@ -149,6 +149,7 @@ first belongs in a `WorkGroup` (Parquet and ORC page compression).
   * groups are planned ahead and join in order;
   * a group may find its units as it is read (`UnitGroup.FindAsync`);
   * failures come in order, and a group is freed once its last unit is taken;
+  * a window that `Grows` begins with one unit and doubles with each one taken, for a consumer that may stop early;
   * the source is an `IUnitSource`, and it is dual-mode as the window is.
 * **`OrderedQueue<T>`** is for a consumer that makes the items itself, between one result and the next:
   * it forks while `HasRoom`, then takes the oldest item's result with `TakeAsync(async)`, awaited or waited for as it

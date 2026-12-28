@@ -322,6 +322,7 @@ internal sealed class StageInput(Stage stage, SharedRows?[] gathered, EngineOpti
             {
                 Tests = tests,
                 InOrder = pipeline.InOrder,
+                MostRows = pipeline.MostRows,
                 Fields = _given.Any(static c => c.Fields is not null) ? [.. _given.Select(static c => c.Fields)] : null,
             });
         }

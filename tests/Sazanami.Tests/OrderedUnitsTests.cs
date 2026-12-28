@@ -243,6 +243,32 @@ public class OrderedUnitsTests
         }
     }
 
+    /// <summary>A window that grows starts one unit, then two, then four, and plans no more groups than that: a consumer that stops early leaves little undone.</summary>
+    [Theory]
+    [MemberData(nameof(Modes))]
+    public async Task AWindowThatGrows_BeginsWithOneUnit(string mode)
+    {
+        // Units of one group; groups of a unit each, some of none; groups that find their units as they go.
+        foreach ((int, int, int, int)[] groups in ((int, int, int, int)[][])[[(40, 0, -1, -1)], [.. Enumerable.Range(0, 40).Select(static g => (g % 5 == 3 ? 0 : 1, 0, -1, -1))], [(9, 2, -1, -1), (0, 1, -1, -1), (20, 3, -1, -1)]])
+        {
+            foreach (int stop in (int[])[1, 2, 3, int.MaxValue])
+            {
+                var probe = new Probe(groups);
+                var window = Window(probe, Limits with { Ahead = 8, Groups = 16, Grows = true }, mode);
+                var (taken, error) = await Drain(window, mode, stop);
+                await window.DisposeAsync();
+                Assert.Null(error);
+                string[] all = [.. groups.Index().SelectMany(static g => g.Item.Item1 == 0 ? [$"{g.Index}.-1"] : Units(g.Index, g.Item.Item1))];
+                Assert.Equal(all.Take(stop), taken);
+                int most = stop > 3 ? 8 : 1 << stop;
+                Assert.InRange(window.Peak.Units, 1, most);
+                Assert.InRange(window.Peak.Groups, 1, most);
+                Assert.All(probe.Planned.Values, static g => Assert.Equal(1, g.Freed));
+                Assert.Equal(probe.Made.Count, probe.ResultsDisposed);
+            }
+        }
+    }
+
     [Theory]
     [MemberData(nameof(Modes))]
     public async Task TheBytes_LimitTheUnitsAhead_ButTheNextAlwaysStarts(string mode)
