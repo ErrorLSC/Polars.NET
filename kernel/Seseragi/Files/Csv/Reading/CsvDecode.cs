@@ -1,6 +1,7 @@
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Builders;
+using Kaminari.Sazanami.Arrow.TypeSystem;
 using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Filters;
 using Kaminari.Sazanami.Text;
@@ -70,8 +71,8 @@ internal sealed class CsvUnit : IDisposable
 /// </summary>
 internal sealed class CsvDecodeSettings
 {
-    private readonly StructType? _type, _tests;
-    private readonly Schema? _testSchema;
+    private readonly StructType? _type, _tests, _keys;
+    private readonly Schema? _testSchema, _keySchema;
 
     /// <param name="decoded">The columns decoded, in output order.</param>
     /// <param name="fileColumns">The fields a record has.</param>
@@ -79,7 +80,8 @@ internal sealed class CsvDecodeSettings
     /// <param name="rules">The value rules.</param>
     /// <param name="batchSize">Rows per batch.</param>
     /// <param name="filter">The row filter (with a program) over <paramref name="decoded"/>, or null.</param>
-    public CsvDecodeSettings(Schema decoded, int fileColumns, int[] slots, CsvValueRules rules, int batchSize, RowFilter? filter = null)
+    /// <param name="rowTests">Tests of rows beside it: those of columns not delivered as the test reads them are left out, and all where no other column is delivered.</param>
+    public CsvDecodeSettings(Schema decoded, int fileColumns, int[] slots, CsvValueRules rules, int batchSize, RowFilter? filter = null, IReadOnlyList<IRowTest>? rowTests = null)
     {
         Decoded = decoded;
         FileColumns = fileColumns;
@@ -96,6 +98,15 @@ internal sealed class CsvDecodeSettings
         _type = Schema.FieldsList.Count == 0 ? null : new StructType(Schema.FieldsList);
         _tests = Tests.Length == 0 ? null : new StructType([.. Tests.Select((d, i) => new Field($"{i}", decoded.FieldsList[d].DataType, true))]);
         _testSchema = _tests is null ? null : new Schema(_tests.Fields, null);
+
+        IRowTest[] asked = [.. (rowTests ?? []).Where(t => t.Columns.Zip(t.Types).All(c => Schema.GetFieldIndex(c.First) is >= 0 and var at && ArrowTypes.SameType(Schema.FieldsList[at].DataType, c.Second)))];
+        KeyColumns = [.. asked.SelectMany(static t => t.Columns).Select(c => Schema.GetFieldIndex(c)).Distinct().Order()];
+        // (A test saves the decoding of the other columns: without one it saves nothing.)
+        if (Enumerable.Range(0, Output.Length).All(c => KeyColumns.Contains(c) || TakenFrom[c] >= 0)) (asked, KeyColumns) = ([], []);
+        RowTests = [.. asked.Select(t => (t, t.Columns.Select(c => System.Array.IndexOf(KeyColumns, Schema.GetFieldIndex(c))).ToArray()))];
+        KeyOf = [.. Enumerable.Range(0, Output.Length).Select(c => System.Array.IndexOf(KeyColumns, c))];
+        _keys = KeyColumns.Length == 0 ? null : new StructType([.. KeyColumns.Select((c, i) => new Field($"{i}", Schema.FieldsList[c].DataType, true))]);
+        _keySchema = _keys is null ? null : new Schema(_keys.Fields, null);
     }
 
     /// <summary>The columns tokenized and decoded, in output order (the table's columns).</summary>
@@ -121,6 +132,21 @@ internal sealed class CsvDecodeSettings
     /// values are taken from the tested array when its builder can, not decoded again), or -1.
     /// </summary>
     public int[] TakenFrom { get; }
+
+    /// <summary>
+    /// The tests of rows asked after the filter, of the rows it keeps, each with the places of its columns in <see cref="KeyColumns"/>: rows they leave
+    /// out are not delivered, nor their other columns decoded.
+    /// </summary>
+    public (IRowTest Test, int[] Keys)[] RowTests { get; }
+
+    /// <summary>The columns the row tests read, as indices of those delivered.</summary>
+    public int[] KeyColumns { get; }
+
+    /// <summary>Per column delivered, its index in <see cref="KeyColumns"/>, or -1.</summary>
+    public int[] KeyOf { get; }
+
+    /// <summary>Whether a row test may still leave rows out.</summary>
+    public bool Asks => System.Array.Exists(RowTests, static t => t.Test.Asks);
 
     /// <summary>The schema of the batches delivered with a row index (its column first), or null.</summary>
     public Schema? Indexed { get; init; }
@@ -159,6 +185,12 @@ internal sealed class CsvDecodeSettings
     /// <summary>The decoders of the tested columns over <paramref name="builder"/>'s children.</summary>
     public CsvColumn[] TestColumns(NativeStructBuilder? builder, TemporalPattern?[] groups) => Columns(builder, Tests, groups);
 
+    /// <summary>The builder of the columns the row tests read (null without row tests).</summary>
+    public NativeStructBuilder? KeyBuilder() => _keys is null ? null : (NativeStructBuilder)NativeColumnBuilder.Create(_keys);
+
+    /// <summary>The decoders of the columns the row tests read, over <paramref name="builder"/>'s children.</summary>
+    public CsvColumn[] KeyDecoders(NativeStructBuilder? builder, TemporalPattern?[] groups) => Columns(builder, [.. KeyColumns.Select(c => Output[c])], groups);
+
     private CsvColumn[] Columns(NativeStructBuilder? builder, int[] which, TemporalPattern?[] groups)
     {
         if (builder is null) return [];
@@ -185,6 +217,9 @@ internal sealed class CsvDecodeSettings
 
     /// <summary>The batch of a chunk's tested columns (null when the filter reads none).</summary>
     public RecordBatch? ExportTests(NativeStructBuilder? builder) => builder?.ExportBatch(_testSchema!);
+
+    /// <summary>The batch of a chunk's columns the row tests read.</summary>
+    public RecordBatch ExportKeys(NativeStructBuilder builder) => builder.ExportBatch(_keySchema!);
 }
 
 /// <summary>Decodes a unit of whole records into record batches.</summary>
@@ -197,7 +232,7 @@ internal static class CsvDecode
     /// </summary>
     public static CsvUnit Decode(ReadOnlySpan<byte> bytes, int from, CsvDecodeSettings settings, TemporalPattern?[] groups, long maxRows, bool countLines)
     {
-        if (settings.Filter is not null) return DecodeFiltered(bytes, from, settings, groups, maxRows, countLines);
+        if (settings.Filter is not null || settings.Asks) return DecodeFiltered(bytes, from, settings, groups, maxRows, countLines);
         var unit = new CsvUnit();
         CsvTokenizer tokenizer = settings.Rules.Tokenizer;
         CsvCharset charset = settings.Rules.Charset;
@@ -314,6 +349,8 @@ internal static class CsvDecode
     /// <see cref="Decode"/> under a row filter, in two phases per chunk of records: the columns the filter reads are
     /// decoded for every record and the program run on them; the delivered columns are decoded for the records it keeps
     /// only (a value a dropped record holds in them is never read). <paramref name="maxRows"/> counts the rows kept.
+    /// Between the two, with row tests: the columns those read are decoded for the records the filter keeps (every record
+    /// without one), and the records they leave out are dropped too.
     /// Failures in record order: an input error, then a value refused in a tested column (any record) or in a delivered
     /// column (a kept record); in one record a tested column's comes first.
     /// </summary>
@@ -322,40 +359,47 @@ internal static class CsvDecode
         var unit = new CsvUnit();
         CsvTokenizer tokenizer = settings.Rules.Tokenizer;
         CsvCharset charset = settings.Rules.Charset;
-        FilterProgram program = settings.Filter!.Program!;
+        FilterProgram? program = settings.Filter?.Program;
         bool clean = charset.Clean(bytes[from..]);
         // The unit is checked whole for invalid text: not every field is decoded.
         int invalid = clean && charset.FieldDecoder is not null ? -1 : charset.FirstInvalid(bytes[from..]);
         if (invalid >= 0) invalid = InRecords(bytes, from, invalid + from, tokenizer, charset);
         int[] output = settings.Output;
         int decoded = settings.Decoded.FieldsList.Count, delivered = output.Length, capacity = settings.ChunkRows, batchSize = settings.BatchSize;
-        NativeStructBuilder? builder = settings.Builder(), testBuilder = settings.TestBuilder();
+        NativeStructBuilder? builder = settings.Builder(), testBuilder = settings.TestBuilder(), keyBuilder = settings.KeyBuilder();
         NativeFixedWidthBuilder<long>? numbers = settings.Indexed is null ? null : new NativeFixedWidthBuilder<long>(Int64Type.Default);
-        CsvColumn[] columns = [], tests = [];
+        CsvColumn[] columns = [], tests = [], keys = [];
         var table = new NativeArray<CsvField>(Math.Max(1, capacity * decoded));
         var compact = new NativeArray<CsvField>(Math.Max(1, capacity * delivered));
         var starts = new NativeArray<int>(capacity);
         var kept = new NativeArray<int>(capacity);
+        var keyed = new NativeArray<int>(keyBuilder is null ? 1 : capacity);
         Span<ulong> mask = stackalloc ulong[Masks.Words(capacity)];
-        IArrowArray[] arguments = new IArrowArray[program.Columns.Count];
-        RecordBatch? testBatch = null;
+        IArrowArray[] arguments = new IArrowArray[program?.Columns.Count ?? 0];
+        RecordBatch? testBatch = null, keyBatch = null;
         try
         {
             columns = settings.Columns(builder, groups);
             tests = settings.TestColumns(testBuilder, groups);
+            keys = settings.KeyDecoders(keyBuilder, groups);
+            // (The format of a temporal column is found over records kept or not: until the file's is known, no test is asked.)
+            bool asks = keys.Length > 0 && !System.Array.Exists(keys, static k => k is TemporalColumnBase { Group: null });
             foreach (CsvColumn column in columns) column.Clean = clean;
             foreach (CsvColumn column in tests) column.Clean = clean;
+            foreach (CsvColumn column in keys) column.Clean = clean;
             Span<CsvField> fields = table.AsSpan(0, capacity * decoded);
             Span<CsvField> chosen = compact.AsSpan(0, capacity * delivered);
             Span<int> recordStarts = starts.AsSpan(0, capacity);
             Span<int> rowsKept = kept.AsSpan(0, capacity);
+            Span<int> keysKept = keyed.AsSpan(0, keyBuilder is null ? 1 : capacity);
             int pos = from, inBatch = 0;
             long delivered0 = 0; // rows delivered by the unit (kept, within maxRows)
             bool reserved = false, full = false;
             while (pos < bytes.Length && !full && delivered0 < maxRows)
             {
                 testBatch?.Dispose();
-                testBatch = null;
+                keyBatch?.Dispose();
+                testBatch = keyBatch = null;
                 int cap = Math.Min(capacity, batchSize - inBatch);
                 int chunkStart = pos;
                 int n = tokenizer.Records(bytes, ref pos, settings.FileColumns, settings.Slots, fields, recordStarts, cap, out FieldEnd end, out int failedColumn);
@@ -402,7 +446,12 @@ internal static class CsvDecode
                     testBatch = settings.ExportTests(testBuilder);
                     foreach (CsvColumn test in tests) test.EndBatch();
                     for (int a = 0; a < arguments.Length; a++) arguments[a] = testBatch!.Column(a);
-                    count = program.Evaluate(arguments, tested, mask);
+                    if (program is not null) count = program.Evaluate(arguments, tested, mask);
+                    else
+                    {
+                        Masks.Fill(mask[..Masks.Words(tested)], tested, true);
+                        count = tested;
+                    }
                     System.Array.Clear(arguments);
                     if (limit < tested)
                     {
@@ -423,6 +472,57 @@ internal static class CsvDecode
                     testBuilder.EndStructs(tested);
                     settings.ExportTests(testBuilder)?.Dispose();
                     foreach (CsvColumn test in tests) test.EndBatch();
+                }
+                bool keysAll = false; // the rows the tests were asked of are all kept
+                if (count > 0 && asks && settings.Asks)
+                {
+                    // The columns the row tests read, for the rows kept so far; a refused value ends them before its record.
+                    int given = count;
+                    for (int k = 0; k < keys.Length && count > 0; k++)
+                    {
+                        int c = settings.KeyColumns[k];
+                        if (settings.TakenFrom[c] is int t and >= 0 && testBatch is not null
+                            && keys[k].Builder.AppendRows(testBatch.Column(t).Data, all ? default : rowsKept[..count], count)) continue;
+                        ReadOnlySpan<CsvField> source = fields.Slice(output[c] * cap, n);
+                        if (!all)
+                        {
+                            Span<CsvField> to = chosen.Slice(c * capacity, count);
+                            for (int i = 0; i < to.Length; i++) to[i] = source[rowsKept[i]];
+                            source = to;
+                        }
+                        keys[k].Reserve(count, source[..Math.Min(count, 64)]);
+                        int refused = keys[k].Decode(bytes, source[..count], count, out CsvValueError? value);
+                        if (refused < 0 || refused >= count) continue;
+                        int row = all ? refused : rowsKept[refused];
+                        error = new CsvUnitError(unit.Rows + row, tokenizer.CountLines(bytes[..recordStarts[row]]), value!.Message, value);
+                        count = refused;
+                    }
+                    foreach (NativeColumnBuilder child in keyBuilder!.Children)
+                        while (child.Length < given) child.AppendNull();
+                    keyBuilder.EndStructs(given);
+                    keyBatch = settings.ExportKeys(keyBuilder);
+                    foreach (CsvColumn key in keys) key.EndBatch();
+                    Span<ulong> wanted = mask[..Masks.Words(count)];
+                    Masks.Fill(wanted, count, true);
+                    foreach (var (test, places) in settings.RowTests)
+                    {
+                        if (count > 0 && test.Asks) test.Keep([.. places.Select(keyBatch.Column)], count, wanted);
+                    }
+                    int left = Masks.Count(wanted);
+                    keysAll = left == count;
+                    if (!keysAll)
+                    {
+                        int at = 0;
+                        for (int w = 0; w < wanted.Length; w++)
+                        {
+                            for (ulong word = wanted[w]; word != 0; word &= word - 1)
+                            {
+                                int i = keysKept[at] = 64 * w + System.Numerics.BitOperations.TrailingZeroCount(word);
+                                rowsKept[at++] = all ? i : rowsKept[i];
+                            }
+                        }
+                        (count, all) = (left, false);
+                    }
                 }
                 // MaxRows: once the rows asked are kept, nothing after the last of them is read (nor fails).
                 if (delivered0 + count >= maxRows)
@@ -454,6 +554,9 @@ internal static class CsvDecode
                     ReadOnlySpan<CsvField> fieldsKept = all ? fields.Slice(output[c] * cap, limitKept) : chosen.Slice(c * capacity, limitKept);
                     int refused;
                     CsvValueError? value;
+                    // A column a row test read, for the rows it was asked of: those of them that are kept.
+                    if (limitKept > 0 && settings.KeyOf[c] is int k and >= 0 && keyBatch is not null
+                        && columns[c].Builder.AppendRows(keyBatch.Column(k).Data, keysAll ? default : keysKept[..limitKept], limitKept)) continue;
                     // A column the filter read: its kept values (checked for every record before the limit) taken as
                     // they are, when its builder can.
                     if (limitKept > 0 && settings.TakenFrom[c] is int t and >= 0 && testBatch is not null
@@ -527,15 +630,19 @@ internal static class CsvDecode
         finally
         {
             testBatch?.Dispose();
+            keyBatch?.Dispose();
             foreach (CsvColumn column in columns) column.Dispose();
             foreach (CsvColumn column in tests) column.Dispose();
+            foreach (CsvColumn column in keys) column.Dispose();
             builder?.Dispose();
             testBuilder?.Dispose();
+            keyBuilder?.Dispose();
             numbers?.Dispose();
             table.Dispose();
             compact.Dispose();
             starts.Dispose();
             kept.Dispose();
+            keyed.Dispose();
         }
 
         // The rows built as a batch, numbered first when asked (by record in the unit, shifted as delivered).

@@ -772,7 +772,9 @@ public sealed class CsvReader : IDisposable, IAsyncDisposable
             for (int k = 0; k < byDecoded.Length; k++) slots[byDecoded[k]] = k;
             // Types inferred from the first rows (not the whole input): values past them may not fit, the errors say so.
             int sample = _options.Dataset?.InferredFrom ?? (_inference is not null && _options.InferSchemaLength is int rows ? rows : 0);
-            var settings = new CsvDecodeSettings(schema, n, slots, _values, _options.BatchSize, filter)
+            var settings = new CsvDecodeSettings(schema, n, slots, _values, _options.BatchSize, filter,
+                // (Rows numbered are counted: every one of them is decoded, or the filter's.)
+                _options.FilterRows && _options.RowIndexColumn is null ? _options.RowTests : null)
             {
                 Indexed = Indexed(selected, _options.RowIndexColumn),
                 InferredFrom = [.. byDecoded.Select(c => _given[c] is null || _options.Dataset is not null ? sample : 0)],

@@ -136,6 +136,12 @@ public sealed record CsvReadOptions : ICsvFormat
     /// <summary>Whether only the rows where <see cref="Filter"/> is true are delivered.</summary>
     public bool FilterRows { get; init; }
 
+    /// <summary>
+    /// With <see cref="FilterRows"/>, tests of rows beside the filter, by whoever knows more of the rows needed: rows they leave out are not delivered, nor their other
+    /// columns decoded (a value there that is not of its column's type is no error then). A test of a column not read, or not as the test reads it, is not asked, nor is any beside <see cref="RowIndexColumn"/>.
+    /// </summary>
+    internal IReadOnlyList<Sazanami.Filters.IRowTest> RowTests { get; init; } = [];
+
     /// <summary>Whether a local file opened by its path is read through a memory mapping.</summary>
     public CsvMemoryMap MemoryMap { get; init; } = CsvMemoryMap.Auto;
 

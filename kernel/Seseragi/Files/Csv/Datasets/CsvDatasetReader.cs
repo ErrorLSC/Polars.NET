@@ -221,6 +221,7 @@ public sealed class CsvDatasetReader : IDisposable, IAsyncDisposable, IDatasetBa
         Columns = null,
         Filter = null,
         FilterRows = _options.FilterRows && !state.CountOnly,
+        RowTests = _options.RowTests, // (asked of columns the file is read by: never one of the path's values)
         MaxRows = null,
         RowIndexColumn = state.CountOnly ? null : _shape.NumbersColumn,
         RowIndexOffset = 0,

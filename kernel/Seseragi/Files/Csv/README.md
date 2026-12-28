@@ -68,6 +68,11 @@ The public types live in `Kaminari.Seseragi.Files.Csv`; the machinery behind the
   engine's own reader decodes it and fails);
   values in the columns the filter reads, and input errors, fail whatever it keeps. `MaxRows` counts the rows kept; row
   numbers stay the records'. Conjuncts the reader cannot evaluate keep their rows (`FiltersExactly` is false).
+* **Tests of rows** (`RowTests`, internal: Sazanami's `IRowTest`) are asked beside the filter, of the rows it keeps, by whoever
+  knows rows that no one needs (a join, of its keys): their columns are decoded after the filter's, for the records it keeps,
+  and the others for the records left. A value of the wrong type is refused in a column a test reads, and not where only a
+  record left out holds it. None is asked where every column delivered is the filter's or a test's (nothing is saved), of a
+  column not delivered, beside a row index, or by a chunk that does not know the format of a tested date or time yet.
 * **Errors.** `CsvFormatException` for the input, `CsvValueException` for a value (its column, row, line and text, with
   the fix when there is one). The first failure in file order is raised, the same whatever the unit size.
 
