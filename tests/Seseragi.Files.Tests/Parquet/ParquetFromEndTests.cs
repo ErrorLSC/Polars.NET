@@ -1,6 +1,8 @@
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Samidare.IR;
+using Kaminari.Sazanami.Filters;
+using Kaminari.Sazanami.Rows;
 using Kaminari.Seseragi.Files;
 using Kaminari.Seseragi.Files.Parquet;
 
@@ -9,7 +11,7 @@ namespace Seseragi.Files.Tests.Parquet;
 /// <summary>
 /// Rows read from the last to the first (<see cref="ParquetReadOptions.FromEnd"/>): those of the whole read, turned round. The
 /// columns of a whole row group are written so by their decode where their kind can be, once, and the others turned
-/// batch by batch; rows looked at in the file's order (a filter, an order checked, some of them left out) are turned afterwards.
+/// batch by batch; so are columns masked after their decode. An order verified is looked at backwards.
 /// </summary>
 public sealed class ParquetFromEndTests
 {
@@ -93,7 +95,7 @@ public sealed class ParquetFromEndTests
         using RecordBatch batch = ParquetWriteData.Wide(8, 100);
         byte[] bytes = Write(batch, new ParquetWriteOptions());
         string[] turned = [.. batch.Schema.FieldsList.Select(static f => f.Name).Where(name => Read(bytes, new() { Columns = [name], FromEnd = true }).Written == 0)];
-        Assert.Equal(["b", "fsb", "dict_str", "nul"], turned);
+        Assert.Equal(["b", "dict_str", "nul"], turned);
     }
 
     [Theory]
@@ -127,28 +129,123 @@ public sealed class ParquetFromEndTests
         await TurnedRound(bytes, new());
     }
 
-    /// <summary>Rows a filter or a number of rows leaves out, and those whose numbers are asked for, are turned after they were looked at in the file's order.</summary>
-    [Fact]
-    public async Task RowsLookedAt_InTheFilesOrder_AreTurnedAfterwards()
+    private static ScalarExpr Below(string column, int value) => ScalarExpr.NewBinary(BinaryOp.Lt, ScalarExpr.NewColumn(column), ScalarExpr.NewLiteral(LiteralValue.NewInt64(value)));
+
+    /// <summary>Keeps the rows whose number (an Int64 column) is no multiple of three.</summary>
+    private sealed class NoThirds(string column) : IRowTest
     {
-        using RecordBatch batch = ParquetWriteData.Wide(9, 1_000);
-        byte[] bytes = Write(batch, new ParquetWriteOptions { RowGroupRows = 400, DataPageRows = 150 });
-        ScalarExpr filter = ScalarExpr.NewUnary(UnaryOp.IsNotNull, ScalarExpr.NewColumn("i64"));
-        ParquetReadOptions some = new() { Columns = ["i32", "str", "req_i64"] };
-        Assert.Equal(0, (await TurnedRound(bytes, some with { Filter = filter, FilterRows = true })).Written);
-        Assert.Equal(0, (await TurnedRound(bytes, some with { RowIndexColumn = "n" })).Written);
-        // An order checked is the file's: one that holds gives the rows turned, one that does not fails.
-        byte[] Sorted(bool holds) => Write(new RecordBatch(new Schema([new Field("id", Int64Type.Default, false)], null),
-            [new Int64Array.Builder().AppendRange(Enumerable.Range(0, 1_000).Select(i => (long)(holds || i != 700 ? i : 0))).Build()], 1_000),
-            new ParquetWriteOptions { RowGroupRows = 400, SortingColumns = [new ParquetSortingColumn("id")] });
-        Assert.Equal(0, (await TurnedRound(Sorted(true), new() { VerifySortingColumns = true })).Written);
-        Assert.Throws<ParquetFormatException>(() => Read(Sorted(false), new() { VerifySortingColumns = true, FromEnd = true }));
-        // The last rows: a row group whole, written from the end, and the end of the one before it.
-        List<string> all = Read(bytes, some).Rows;
-        all.Reverse();
-        var (last, written, _) = Read(bytes, some with { FromEnd = true, MaxRows = 250 });
-        Assert.Equal(all.Take(250), last);
-        Assert.Equal(3, written);
+        public IReadOnlyList<string> Columns => [column];
+
+        public IReadOnlyList<IArrowType> Types => [Int64Type.Default];
+
+        public bool Asks => true;
+
+        public void Keep(ReadOnlySpan<IArrowArray> columns, int length, Span<ulong> keep)
+        {
+            var numbers = (Int64Array)columns[0];
+            for (int i = 0; i < length; i++)
+            {
+                if (numbers.GetValue(i) % 3 == 0) keep[i >> 6] &= ~(1UL << (i & 63));
+            }
+        }
+    }
+
+    /// <summary>
+    /// Rows left out by a filter that keeps nearly all, some, few or runs of them, by a test of rows, and by the rows asked for, the other columns read
+    /// each way there is, with their numbers: columns that hold the rows kept alone are written from the end, those masked first are turned.
+    /// </summary>
+    [Theory]
+    [InlineData(300, 60_000)]
+    [InlineData(20_000, 900)]
+    public async Task RowsLeftOut(int pageRows, int batchSize)
+    {
+        const int rows = 6_000;
+        using RecordBatch wide = ParquetWriteData.Wide(9, rows);
+        var random = new Random(3);
+        string[] few = ["i32", "f64", "dec15", "vstr", "str", "fsb", "b", "dict_str"];
+        var schema = new Schema([new Field("sel", Int64Type.Default, false), new Field("run", Int64Type.Default, false), new Field("id", Int64Type.Default, false), .. few.Select(wide.Schema.GetFieldByName)], null);
+        IArrowArray Numbers(Func<int, long> of) => new Int64Array.Builder().AppendRange(Enumerable.Range(0, rows).Select(of)).Build();
+        byte[] bytes = Write(new RecordBatch(schema, [Numbers(_ => random.Next(1_000)), Numbers(static i => i / 70 % 10), Numbers(static i => i), .. few.Select(n => wide.Column(n))], rows),
+            new ParquetWriteOptions { DataPageRows = pageRows, RowGroupRows = 5_000 });
+        ParquetReadOptions all = new() { BatchSize = batchSize, FilterRows = true, Columns = ["id", .. few] };
+        int written = 0;
+        foreach (LateMaterialization mode in Enum.GetValues<LateMaterialization>())
+        {
+            foreach (ScalarExpr filter in (ScalarExpr[])[Below("sel", 960), Below("sel", 400), Below("sel", 5), Below("run", 4), Below("id", 5_300), Below("i32", 0), ScalarExpr.NewUnary(UnaryOp.IsNull, ScalarExpr.NewColumn("str"))])
+                written += (await TurnedRound(bytes, all with { LateMaterialization = mode, Filter = filter })).Written;
+            ParquetReadOptions tested = all with { LateMaterialization = mode, Filter = Below("sel", 700), RowTests = [new NoThirds("id")], RowIndexColumn = "n" };
+            await TurnedRound(bytes, tested);
+            await TurnedRound(bytes, tested with { Filter = null });
+            await TurnedRound(bytes, tested with { Rows = RowRanges.FromIndices([.. Enumerable.Range(0, rows).Where(static i => i % 5 != 1).Select(static i => (long)i)]) });
+            await TurnedRound(bytes, tested with { Rows = RowRanges.Of([(3, 40), (900, 1_100), (4_990, 300)]) });
+        }
+        Assert.True(written > 0);
+        // Without a filter: some rows, and all with their numbers, are written from the end too.
+        foreach (RowRanges? some in (RowRanges?[])[null, RowRanges.Of([(3, 40), (900, 1_100), (4_990, 300)]), RowRanges.FromIndices([.. Enumerable.Range(0, rows).Where(static i => i % 5 != 1).Select(static i => (long)i)])])
+            Assert.True((await TurnedRound(bytes, all with { Rows = some, RowIndexColumn = "n" })).Written > 0);
+        List<string> last = Read(bytes, all).Rows;
+        last.Reverse();
+        Assert.Equal(last.Take(1_250), Read(bytes, all with { FromEnd = true, MaxRows = 1_250 }).Rows);
+    }
+
+    /// <summary>A filter that keeps most rows: the columns it does not read are written from the end, one decode each.</summary>
+    [Fact]
+    public void ColumnsReadBehindAFilter_AreWrittenFromTheEnd()
+    {
+        using RecordBatch batch = ParquetWriteData.Wide(12, 1_000);
+        byte[] bytes = Write(batch, new ParquetWriteOptions());
+        ParquetReadOptions options = new() { Columns = ["i64", "f64", "str"], Filter = ScalarExpr.NewUnary(UnaryOp.IsNotNull, ScalarExpr.NewColumn("i64")), FilterRows = true, FromEnd = true };
+        Assert.Equal(2, Read(bytes, options with { LateMaterialization = LateMaterialization.Masked }).Written);
+        Assert.Equal(2, Read(bytes, options with { LateMaterialization = LateMaterialization.Sparse }).Written);
+        Assert.Equal(0, Read(bytes, options with { LateMaterialization = LateMaterialization.Dense }).Written);
+    }
+
+    /// <summary>
+    /// An order verified is the file's, whichever way its rows come: one that holds gives them, by one key or two, up or down, with nulls and ties; one row
+    /// out of place, within a batch or first of one, fails the read with the words a forward read has.
+    /// </summary>
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task TheOrderVerified_IsTheFiles(bool descending, bool nullsFirst)
+    {
+        const int rows = 1_000;
+        long?[] keys = [.. Enumerable.Range(0, rows).Select(i => i is < 20 or >= 980 && i < 20 == nullsFirst ? null : (long?)(descending ? 1_000 - (i + 2) / 4 : (i + 2) / 4))]; // the rows put out of place below tie with those before them
+        byte[] Sorted(int at, long? key, long second)
+        {
+            var first = new Int64Array.Builder();
+            for (int i = 0; i < rows; i++)
+            {
+                if ((i == at ? key : keys[i]) is long k) first.Append(k);
+                else first.AppendNull();
+            }
+            return Write(new RecordBatch(new Schema([new Field("a", Int64Type.Default, true), new Field("b", Int64Type.Default, false)], null),
+                [first.Build(), new Int64Array.Builder().AppendRange(Enumerable.Range(0, rows).Select(i => i == at ? second : i)).Build()], rows),
+                new ParquetWriteOptions { RowGroupRows = 700, SortingColumns = [new ParquetSortingColumn("a", descending, nullsFirst), new ParquetSortingColumn("b")] });
+        }
+        foreach (ParquetReadOptions options in (ParquetReadOptions[])[new(), new() { BatchSize = 100 }, new() { BatchSize = 100, Columns = ["b"] }])
+        {
+            ParquetReadOptions verified = options with { VerifySortingColumns = true };
+            byte[] holds = Sorted(-1, null, 0);
+            Assert.True((await TurnedRound(holds, verified)).Written > 0);
+            await TurnedRound(holds, verified with { Filter = ScalarExpr.NewUnary(UnaryOp.IsNotNull, ScalarExpr.NewColumn("a")), FilterRows = true });
+            await TurnedRound(holds, verified with { Rows = RowRanges.FromIndices([.. Enumerable.Range(0, rows).Where(static i => i % 3 != 1).Select(static i => (long)i)]) });
+            // (Row 700 is the first of its row group; 300 the first of a batch, 301 the second.)
+            foreach (int at in (int[])[299, 300, 301, 555, 800])
+            {
+                foreach (byte[] broken in (byte[][])[Sorted(at, keys[at], -1), Sorted(at, descending ? 5_000 : -5_000, at)])
+                {
+                    foreach (ParquetReadOptions read in (ParquetReadOptions[])[verified, verified with { Filter = Below("b", 950), FilterRows = true }])
+                    {
+                        string forward = Assert.Throws<ParquetFormatException>(() => Read(broken, read)).Message;
+                        Assert.Contains($"Row {at % 700} of row group", forward);
+                        Assert.Equal(forward, Assert.Throws<ParquetFormatException>(() => Read(broken, read with { FromEnd = true })).Message);
+                    }
+                }
+            }
+        }
     }
 
     /// <summary>A long page is taken some thousand rows at a time: the rows are those of batches shorter than that, forward too.</summary>

@@ -130,6 +130,22 @@ internal static unsafe class ArrowReverse
         return ArrowTake.Build(export, data, rows, rows, nullRows: false, shareViewData: true);
     }
 
+    /// <summary>Turns slots of <paramref name="width"/> bytes round where they lie.</summary>
+    public static void InPlace(Span<byte> slots, int width)
+    {
+        switch (width)
+        {
+            case 1: slots.Reverse(); return;
+            case 2: slots.CastTo<ushort>().Reverse(); return;
+            case 4: slots.CastTo<uint>().Reverse(); return;
+            case 8: slots.CastTo<ulong>().Reverse(); return;
+            case 16: slots.CastTo<Int128>().Reverse(); return;
+        }
+        // Every byte of all slots, then those of each slot back.
+        slots.Reverse();
+        for (; !slots.IsEmpty; slots = slots[width..]) slots[..width].Reverse();
+    }
+
     /// <summary>The values of <paramref name="source"/> last to first: four or two at a time where a vector's lanes can be told so, else one by one.</summary>
     private static void Turn<T>(ReadOnlySpan<T> source, T* target) where T : unmanaged
     {

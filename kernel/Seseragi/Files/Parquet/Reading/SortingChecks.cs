@@ -151,34 +151,50 @@ internal static class SortingChecks
 
 /// <summary>
 /// Checks that the rows read of one row group follow its declared order (<see cref="ParquetReadOptions.VerifySortingColumns"/>),
-/// batch after batch, each row against the one read before it.
+/// batch after batch, each row against the one read before it; or from the end, the last batch first and each batch's rows last to first,
+/// which follow the order turned round exactly where the file's follow its own.
 /// </summary>
 /// <param name="order">The keys checked.</param>
 /// <param name="group">The row group's number in the file, for messages.</param>
+/// <param name="fromEnd">Whether the rows come from the last to the first.</param>
 /// <param name="advice">What the reader is told to do about a row out of order; null: to read without the check.</param>
-internal sealed class RowGroupOrderCheck(RowGroupOrder order, int group, string? advice = null) : IDisposable
+internal sealed class RowGroupOrderCheck(RowGroupOrder order, int group, bool fromEnd, string? advice = null) : IDisposable
 {
-    private readonly OrderCheck _check = new(order.Order);
+    private readonly OrderCheck _check = new(fromEnd ? [.. order.Order.Select(static k => new SortKey(!k.Descending, !k.NullsFirst))] : order.Order);
     private readonly OrderColumn[] _keys = new OrderColumn[order.Keys.Length];
+    private long _firstRow; // from the end: the row group's number of the first row of the batch checked last
 
     /// <summary>
     /// Checks a batch's rows after those checked before. The batch's columns are those read from
     /// <paramref name="first"/> on (the selected ones, then the hidden ones); its rows are <paramref name="runs"/>'
-    /// (numbered in the row group), or of those the ones <paramref name="mask"/> keeps.
+    /// (numbered in the row group, in its order from the end too), or of those the ones <paramref name="mask"/> keeps.
     /// </summary>
     /// <exception cref="ParquetFormatException">A row sorts before the row read before it.</exception>
     public void Check(IReadOnlyList<IArrowArray> columns, int first, int length, (long Start, int Count)[] runs, ulong[]? mask)
     {
         for (int k = 0; k < _keys.Length; k++) _keys[k] = new OrderColumn(columns[first + order.Keys[k].Column], order.Keys[k].Fields);
         long before = _check.Rows;
-        if (_check.Check(_keys, 0, length, out OrderBreak broken)) return;
-        long row = RowOf(runs, mask, (int)(broken.Row - before));
+        if (_check.Check(_keys, 0, length, out OrderBreak broken))
+        {
+            if (fromEnd && length > 0) _firstRow = RowOf(runs, mask, 0);
+            return;
+        }
+        int at = (int)(broken.Row - before);
+        var (previous, value) = (broken.Previous, broken.Value);
+        long row;
+        if (!fromEnd) row = RowOf(runs, mask, at);
+        else
+        {
+            // The file's later row of the two is the one that came first here.
+            row = at == 0 ? _firstRow : RowOf(runs, mask, length - at);
+            (previous, value) = (value, previous);
+        }
         SortKey key = order.Order[broken.Key];
         string name = order.Names[broken.Key];
         string direction = $"{(key.Descending ? "descending" : "ascending")}, nulls {(key.NullsFirst ? "first" : "last")}";
         string tied = broken.Key == 0 ? "" : $" (the keys before it tie: {string.Join(", ", order.Names[..broken.Key].Select(n => $"'{n}'"))})";
-        throw new ParquetFormatException($"Row {row} of row group {group} sorts before the row read before it by '{name}'{tied}: {broken.Value} after "
-                                         + $"{broken.Previous}, while the row group declares its rows sorted by '{name}' {direction} (sorting_columns). "
+        throw new ParquetFormatException($"Row {row} of row group {group} sorts before the row read before it by '{name}'{tied}: {value} after "
+                                         + $"{previous}, while the row group declares its rows sorted by '{name}' {direction} (sorting_columns). "
                                          + "The file's declared order is wrong: " + (advice ?? "read it without ParquetReadOptions.VerifySortingColumns to take "
                                          + "the rows as they are, and do not rely on the declaration."));
     }

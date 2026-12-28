@@ -4,6 +4,7 @@ using System.Text.Unicode;
 using Kaminari.Sazanami.Encodings;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Builders;
+using Kaminari.Sazanami.Arrow.Compute;
 using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Kernels;
 using Kaminari.Seseragi.Files.Parquet.Encodings;
@@ -629,6 +630,7 @@ internal sealed class FixedBinaryLeafReader(PageReader pages, SchemaNode leaf, L
     private DictionaryValues<byte>? _dictionary; // the entries, _width bytes each
 
     public override NativeColumnBuilder Builder => _builder;
+    protected override bool LaysFromEnd => true;
 
     protected override DictionaryEntries LoadDictionary(ReadOnlySpan<byte> plain, int count)
     {
@@ -648,6 +650,7 @@ internal sealed class FixedBinaryLeafReader(PageReader pages, SchemaNode leaf, L
         values.Slice(position, bytes).CopyTo(slots);
         position += bytes;
         SpreadBytes(slots, valid, present);
+        if (FromEnd) ArrowReverse.InPlace(slots, _width);
     }
 
     protected override void SkipPlain(int valid, ReadOnlySpan<byte> values, ref int position) => position += PlainBytes(valid, _width, values.Length - position);
@@ -659,6 +662,7 @@ internal sealed class FixedBinaryLeafReader(PageReader pages, SchemaNode leaf, L
         ReadOnlySpan<byte> dictionary = _dictionary!.Values;
         for (int i = 0; i < indices.Length; i++) dictionary.Slice(indices[i] * _width, _width).CopyTo(slots[(i * _width)..]);
         SpreadBytes(slots, indices.Length, present);
+        if (FromEnd) ArrowReverse.InPlace(slots, _width);
     }
 
     private void SpreadBytes(Span<byte> slots, int valid, ReadOnlySpan<byte> mask)

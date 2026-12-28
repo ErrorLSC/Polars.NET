@@ -207,7 +207,9 @@ internal sealed unsafe class NativeFixedSizeBinaryBuilder(FixedSizeBinaryType ty
 
     public int ByteWidth { get; } = type.ByteWidth;
 
-    protected override void ReserveValues(long slots, long dataBytes) => _data.EnsureAdditional(slots * ByteWidth);
+    protected override bool FillsFromEnd => true;
+
+    protected override void ReserveValues(long slots, long dataBytes) => ReserveSlots(ref _data, slots, ByteWidth);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void Append(ReadOnlySpan<byte> value)
@@ -229,7 +231,7 @@ internal sealed unsafe class NativeFixedSizeBinaryBuilder(FixedSizeBinaryType ty
     public Span<byte> AppendSlots(int count, ReadOnlySpan<byte> mask = default)
     {
         long bytes = (long)count * ByteWidth;
-        byte* at = _data.Reserve(bytes);
+        byte* at = Slots(ref _data, count, ByteWidth);
         var slots = new Span<byte>(at, checked((int)bytes));
         slots.Clear();
         if (mask.IsEmpty) MarkValid(count);
@@ -246,7 +248,7 @@ internal sealed unsafe class NativeFixedSizeBinaryBuilder(FixedSizeBinaryType ty
     public override NativeCArray* Export(NativeBatchExport export)
     {
         long nulls = NullCount;
-        nint validity = Validity.Detach(export);
+        nint validity = DetachValidity(export, _data, ByteWidth);
         var a = export.NewArray(Length, nulls, [validity, export.Ptr(ref _data)], []);
         Length = 0;
         return a;

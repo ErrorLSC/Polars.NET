@@ -64,16 +64,18 @@ internal static class RowNumbers
 
     /// <summary>
     /// The numbers of the rows of runs of consecutive rows (<c>Start</c> from <paramref name="first"/>), in order,
-    /// <paramref name="length"/> of them.
+    /// <paramref name="length"/> of them (all their rows); <paramref name="turned"/>: the last row's first.
     /// </summary>
-    public static IArrowArray Runs(ReadOnlySpan<(long Start, int Count)> runs, long first, int length)
+    public static IArrowArray Runs(ReadOnlySpan<(long Start, int Count)> runs, long first, int length, bool turned = false)
     {
         using var builder = new NativeFixedWidthBuilder<long>(Int64Type.Default);
         Span<long> numbers = builder.AppendSlots(length);
         int at = 0;
         foreach (var (start, count) in runs)
         {
-            for (int i = 0; i < count; i++) numbers[at++] = first + start + i;
+            if (turned) Series.Fill(numbers.Slice(length - at - count, count), first + start + count - 1, -1);
+            else Series.Fill(numbers.Slice(at, count), first + start, 1);
+            at += count;
         }
         return builder.ExportArray();
     }
