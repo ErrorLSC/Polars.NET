@@ -46,6 +46,13 @@ This is the project's highest rule. It applies to new code, to code you touch, a
   points on a pool with no worker to spare; a new one gets a case there.
 - Lock with `System.Threading.Lock` (.NET 9+); never `lock (new object())`-style lock objects. Exception: the libraries target net8.0, where `Lock` does not exist, so they lock on a `private readonly object _lock = new();` field; projects targeting .NET 9+ (tests, benchmarks) use `Lock`.
 
+### Arrow types
+
+- Every Arrow decimal type (`Decimal32Type` to `Decimal256Type`) derives from `FixedSizeBinaryType`, and its array from
+  `FixedSizeBinaryArray`. Never ask `is FixedSizeBinaryType` to mean a binary: use `ArrowTypes.IsFixedBinary(type)`, or
+  handle all four decimals in an earlier branch. Where the width alone matters (copying, slicing), matching the class is
+  right; say so in a comment. A branch for decimals names all four widths, or refuses the others by name.
+
 ### Where code lives
 
 - Reusable infrastructure (buffers, builders, codecs, encodings, kernels that more than one module can use) goes in Sazanami, not in the module that first needs it.

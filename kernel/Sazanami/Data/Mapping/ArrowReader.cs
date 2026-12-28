@@ -250,6 +250,7 @@ public static class ArrowReader
         if (type == typeof(decimal))
         {
             if (array is Decimal128Array decArr) return idx => decArr.GetValue(idx); // Fast path
+            if (array is Decimal32Array or Decimal64Array or Decimal256Array) return idx => array.GetDecimalValue(idx);
             if (array is DoubleArray dArr) return idx => (decimal?)dArr.GetValue(idx);
             return _ => null;
         }
@@ -895,7 +896,7 @@ internal static class FastAccessorBuilder
             decimal? decGetter(int idx)
             {
                 if (array.IsNull(idx)) return null;
-                if (array is Decimal128Array decArr) return decArr.GetValue(idx);
+                if (array is Decimal32Array or Decimal64Array or Decimal128Array or Decimal256Array) return array.GetDecimalValue(idx);
                 if (array is DoubleArray dArr) return (decimal?)dArr.GetValue(idx);
                 return null;
             }

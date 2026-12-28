@@ -317,6 +317,8 @@ public sealed class VariantShreddingTests
         { "is not a type Variant values are shredded as", new FixedSizeBinaryType(8) },
         { "is not a type Variant values are shredded as", UInt32Type.Default },
         { "has more digits than a Variant decimal", new Decimal256Type(40, 2) },
+        { "decimal32(9, 2) is not taken: declare it as decimal128(9, 2)", new Decimal32Type(9, 2) },
+        { "decimal64(18, 3) is not taken: declare it as decimal128(18, 3)", new Decimal64Type(18, 3) },
         { "is not a type Variant values are shredded as", HalfFloatType.Default },
     };
 

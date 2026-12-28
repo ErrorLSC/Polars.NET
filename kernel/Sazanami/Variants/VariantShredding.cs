@@ -4,6 +4,7 @@ using System.Text;
 using Apache.Arrow;
 using Apache.Arrow.Arrays;
 using Apache.Arrow.Types;
+using Kaminari.Sazanami.Arrow.TypeSystem;
 using Kaminari.Sazanami.Arrow.Builders;
 
 namespace Kaminari.Sazanami.Variants;
@@ -233,6 +234,8 @@ public static class VariantShredding
                     Decimal128Type { Precision: <= 9 } => Primitive.Decimal4,
                     Decimal128Type { Precision: <= 18 } => Primitive.Decimal8,
                     Decimal128Type { Precision: <= 38 } => Primitive.Decimal16,
+                    Decimal32Type or Decimal64Type when ArrowTypes.DecimalParameters(type) is var (precision, scale) =>
+                        throw Bad(path, $"{ArrowTypes.Describe(type)} is not taken: declare it as decimal128({precision}, {scale}), whose values are stored in as few bytes"),
                     Decimal128Type or Decimal256Type => throw Bad(path, $"{Describe(type)} has more digits than a Variant decimal"),
                     Date32Type => Primitive.Date,
                     Time64Type { Unit: TimeUnit.Microsecond } => Primitive.Time,

@@ -5,6 +5,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Apache.Arrow;
 using Apache.Arrow.Types;
+using Kaminari.Sazanami.Arrow.TypeSystem;
 using Kaminari.Sazanami.Marshalling;
 using Kaminari.Sazanami.Data.Building;
 
@@ -118,6 +119,8 @@ internal sealed unsafe class DecimalAccessor : TypedColumnAccessor<decimal>,
     private Decimal128Array? _array128;
     private Decimal256Array? _array256;
     private Int128* _ptr128;
+    private int* _ptr32;
+    private long* _ptr64;
     private int _scale;
     private int _precision;
 
@@ -127,7 +130,18 @@ internal sealed unsafe class DecimalAccessor : TypedColumnAccessor<decimal>,
 
     public override void SetBatch(IArrowArray array)
     {
-        if (array is Decimal128Array d128)
+        _ptr32 = null;
+        _ptr64 = null;
+        if (array is Decimal32Array or Decimal64Array)
+        {
+            _array128 = null;
+            _array256 = null;
+            _ptr128 = null;
+            (_precision, _scale) = ArrowTypes.DecimalParameters(array.Data.DataType);
+            if (array is Decimal32Array) _ptr32 = BindPrimitiveBuffer<int>(array);
+            else _ptr64 = BindPrimitiveBuffer<long>(array);
+        }
+        else if (array is Decimal128Array d128)
         {
             _array128 = d128;
             _array256 = null;
@@ -149,7 +163,7 @@ internal sealed unsafe class DecimalAccessor : TypedColumnAccessor<decimal>,
         }
         else
         {
-            throw new InvalidCastException($"Expected Decimal128Array or Decimal256Array, got {array?.GetType()}");
+            throw new InvalidCastException($"Expected an array of decimals, got {array?.GetType()}");
         }
     }
 
@@ -180,6 +194,8 @@ internal sealed unsafe class DecimalAccessor : TypedColumnAccessor<decimal>,
         {
             return _array128.GetValue(index)!.Value;
         }
+
+        if (_ptr32 != null || _ptr64 != null) return ArrowExtensions.Unscaled(_ptr32 != null ? _ptr32[index] : _ptr64[index], _scale);
 
         return _array256!.GetValue(index)!.Value;
     }

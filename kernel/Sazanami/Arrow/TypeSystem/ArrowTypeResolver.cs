@@ -274,8 +274,7 @@ public static class ArrowTypeResolver
             FloatType => typeof(float),
             DoubleType => typeof(double),
             BooleanType => typeof(bool),
-            Decimal128Type => typeof(decimal),
-            Decimal256Type => typeof(decimal),
+            Decimal32Type or Decimal64Type or Decimal128Type or Decimal256Type => typeof(decimal),
             StringType => typeof(string),
             LargeStringType => typeof(string),
             StringViewType => typeof(string),
@@ -287,7 +286,8 @@ public static class ArrowTypeResolver
             BinaryType => typeof(byte[]),
             LargeBinaryType => typeof(byte[]),
             BinaryViewType => typeof(byte[]),
-            FixedSizeBinaryType => typeof(Guid),
+            FixedSizeBinaryType { ByteWidth: 16 } => typeof(Guid), // (the decimals are above)
+            FixedSizeBinaryType => typeof(byte[]),
             _ => typeof(object)
         };
     }

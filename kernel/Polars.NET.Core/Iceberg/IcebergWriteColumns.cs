@@ -371,7 +371,7 @@ internal static class IcebergWriteColumns
             };
             Dictionary<string, string>? metadata = field.HasMetadata ? new(field.Metadata) : null;
             // A uuid's 16 bytes are written as Parquet's UUID (as Spark writes them).
-            if (type is IcebergPrimitive { Kind: PrimitiveKind.Uuid } && arrow is Apache.Arrow.Types.FixedSizeBinaryType { ByteWidth: 16 })
+            if (type is IcebergPrimitive { Kind: PrimitiveKind.Uuid } && arrow is Apache.Arrow.Types.FixedSizeBinaryType { ByteWidth: 16 } && Kaminari.Sazanami.Arrow.TypeSystem.ArrowTypes.IsFixedBinary(arrow))
                 (metadata ??= [])["ARROW:extension:name"] = "arrow.uuid";
             // Variants and geospatial values as the table's type says (whatever the rows' extension said): VARIANT,
             // GEOMETRY or GEOGRAPHY with the table's CRS and edges.

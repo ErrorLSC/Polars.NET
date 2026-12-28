@@ -96,6 +96,11 @@ internal static class ArrowTypes
         _ => "ns",
     };
 
+    /// <summary>
+    /// Whether a type is a fixed-size binary. Asked of the class (<c>is FixedSizeBinaryType</c>), every decimal is one: Arrow's types of them derive from it.
+    /// </summary>
+    public static bool IsFixedBinary(IArrowType type) => type.TypeId == ArrowTypeId.FixedSizedBinary;
+
     /// <summary>The precision and scale of a decimal type.</summary>
     public static (int Precision, int Scale) DecimalParameters(IArrowType type) => type switch
     {

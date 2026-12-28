@@ -182,7 +182,7 @@ internal static class MemberColumns
     private static IArrowType? ReadAs(Field column, RowMember member, ArrowConversionRules rules)
     {
         IArrowType type = column.DataType, values = ValueTypes.ValueType(type);
-        if (member.Node.IsGuid && values is FixedSizeBinaryType { ByteWidth: 16 }) return type;
+        if (member.Node.IsGuid && values is FixedSizeBinaryType { ByteWidth: 16 } && ArrowTypes.IsFixedBinary(values)) return type;
         // An enum is read from its names, or from its numbers.
         if (member.Node.EnumType is not null && values is IntegerType) return type;
         if (IsNarrowed(type, member)) return type; // the table converts them, for the readers' filters, statistics and orders to be the files'

@@ -239,8 +239,7 @@ internal static class ArrowRowMapperHelpers
                 // Decimals among them.
                 case Apache.Arrow.Types.FixedSizeBinaryType binary:
                     signature.Append(binary.ByteWidth);
-                    if (binary is Apache.Arrow.Types.Decimal128Type d128) signature.Append(' ').Append(d128.Precision).Append(' ').Append(d128.Scale);
-                    if (binary is Apache.Arrow.Types.Decimal256Type d256) signature.Append(' ').Append(d256.Precision).Append(' ').Append(d256.Scale);
+                    if (!ArrowTypes.IsFixedBinary(binary) && ArrowTypes.DecimalParameters(binary) is var (precision, scale)) signature.Append(' ').Append(precision).Append(' ').Append(scale);
                     break;
                 case Apache.Arrow.Types.DictionaryType dictionary:
                     AppendType(dictionary.IndexType);

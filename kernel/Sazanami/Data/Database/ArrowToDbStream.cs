@@ -363,15 +363,11 @@ public sealed class ArrowToDbStream : DbDataReader
             row["ColumnOrdinal"] = i;
             row["DataType"] = GetFieldType(i);
             row["ColumnSize"] = field.DataType is FixedSizeBinaryType fsb ? fsb.ByteWidth : -1;
-            if (field.DataType is Decimal128Type d128)
+            if (field.DataType is Decimal32Type or Decimal64Type or Decimal128Type or Decimal256Type)
             {
-                row["NumericPrecision"] = (short)d128.Precision;
-                row["NumericScale"] = (short)d128.Scale;
-            }
-            else if (field.DataType is Decimal256Type d256)
-            {
-                row["NumericPrecision"] = (short)d256.Precision;
-                row["NumericScale"] = (short)d256.Scale;
+                var (precision, scale) = ArrowTypes.DecimalParameters(field.DataType);
+                row["NumericPrecision"] = (short)precision;
+                row["NumericScale"] = (short)scale;
             }
             row["AllowDBNull"] = field.IsNullable;
             row["IsReadOnly"] = true;

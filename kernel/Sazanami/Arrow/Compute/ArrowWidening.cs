@@ -213,9 +213,9 @@ internal static class ArrowWidening
             // the entries convert by field name like any struct.
             case (MapType f, ListType or LargeListType or ListViewType or LargeListViewType) when ListElement(to) is StructType:
                 return Compile(f.KeyValueType, ListElement(to), rules, path + "{}", defaults, ref error) is { } entries ? new ListConversion(to, entries) : null;
-            case (BinaryType or LargeBinaryType or BinaryViewType, FixedSizeBinaryType t) when rules.FixedBytes:
+            case (BinaryType or LargeBinaryType or BinaryViewType, FixedSizeBinaryType t) when rules.FixedBytes && ArrowTypes.IsFixedBinary(t):
                 return new FixedBytesConversion(t, uuid: t.ByteWidth == 16 && rules.UuidPaths?.Contains(path) == true, text: false, path);
-            case (StringType or LargeStringType or StringViewType, FixedSizeBinaryType { ByteWidth: 16 } t) when rules.FixedBytes && rules.UuidPaths?.Contains(path) == true:
+            case (StringType or LargeStringType or StringViewType, FixedSizeBinaryType { ByteWidth: 16 } t) when rules.FixedBytes && ArrowTypes.IsFixedBinary(t) && rules.UuidPaths?.Contains(path) == true:
                 return new FixedBytesConversion(t, uuid: true, text: true, path);
             default:
                 return Refuse(ArrowConversionProblem.Incompatible, ref error);

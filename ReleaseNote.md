@@ -24,6 +24,7 @@
 
 ### Fixed
 
+* Arrow columns of decimal32 and decimal64 are read as decimals by the typed readers and by `ArrowToDbStream`: they were taken for binaries, or read as nulls. A fixed-size binary column of another width than 16 bytes is given as `byte[]`; it was taken for a `Guid`, and reading it failed.
 * `[Geometry]` without a CRS on a member of a row type threw a `NullReferenceException`.
 * Typed CSV and JSON readers and writers threw a `TypeInitializationException` for a row type that cannot be laid out (one that contains itself); they throw the `NotSupportedException` that names the reason.
 

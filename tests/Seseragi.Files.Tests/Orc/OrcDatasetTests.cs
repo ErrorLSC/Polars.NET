@@ -1,6 +1,8 @@
 using Apache.Arrow;
 using Apache.Arrow.Arrays;
 using Apache.Arrow.Types;
+using Kaminari.Sazanami.Arrow.Builders;
+using Kaminari.Sazanami.Arrow.Interop;
 using Kaminari.Samidare.IR;
 using Kaminari.Sazanami.Arrow.TypeSystem;
 using Kaminari.Sazanami.Rows;
@@ -66,6 +68,43 @@ public sealed class OrcDatasetTests : IDisposable
         // Timestamps in microseconds decode straight into them: years 1 and 9999 read (microseconds from 1970).
         Assert.Contains(expected, r => r.Contains(" | -62135596800000000 | "));
         Assert.Contains(expected, r => r.Contains(" | 253402300799999999 | "));
+    }
+
+    /// <summary>A binary column is read as binaries of a given width, never as decimals, which are such binaries by their class in Arrow alone.</summary>
+    [Fact]
+    public void Binary_columns_are_not_read_as_decimals()
+    {
+        string path = Path.Combine(Directory.CreateTempSubdirectory("orc-binary-").FullName, "b.orc");
+        try
+        {
+            var values = new BinaryArray.Builder();
+            values.Append(((byte[])[.. Enumerable.Range(1, 16).Select(static b => (byte)b)]).AsSpan());
+            Schema schema = new([new Field("b", BinaryType.Default, true)], null);
+            using (FileStream file = new(path, FileMode.CreateNew))
+            using (OrcWriter writer = OrcWriter.Create(file, schema))
+            {
+                writer.Write(new RecordBatch(schema, [values.Build(PooledArrowAllocator.Instance)], 1));
+                writer.Complete();
+            }
+            foreach (IArrowType type in (IArrowType[])[new Decimal32Type(9, 2), new Decimal64Type(18, 2), new Decimal128Type(38, 2), new Decimal256Type(40, 2)])
+            {
+                Exception refused = Assert.ThrowsAny<Exception>(() =>
+                {
+                    using OrcDataset dataset = OrcDataset.Open(path, new OrcDatasetOptions { Schema = new Schema([new Field("b", type, true)], null) });
+                    using OrcDatasetReader reader = dataset.OpenReader();
+                    Rows(reader);
+                });
+                Assert.Contains("cannot be read as " + ArrowTypes.Describe(type), refused.Message);
+                // The file's own reader leaves the column as it is.
+                using OrcFile file = OrcFile.Open(path);
+                using OrcReader own = file.OpenReader(new OrcReadOptions { Types = new Dictionary<string, IArrowType> { ["b"] = type } });
+                Assert.IsType<BinaryType>(own.Schema.FieldsList[0].DataType);
+            }
+        }
+        finally
+        {
+            Directory.Delete(Path.GetDirectoryName(path)!, recursive: true);
+        }
     }
 
     [Fact]

@@ -1,5 +1,7 @@
+using System.Runtime.InteropServices;
 using Apache.Arrow;
 using Apache.Arrow.Types;
+using Kaminari.Sazanami.Arrow.TypeSystem;
 using Kaminari.Sazanami.Text;
 
 namespace Kaminari.Sazanami.Data.Mapping;
@@ -36,6 +38,7 @@ public static partial class ArrowExtensions
             HalfFloatArray arr => arr.GetValue(index).ToString()!,
             FloatArray arr => arr.GetValue(index).ToString()!,
             DoubleArray arr => arr.GetValue(index).ToString()!,
+            Decimal32Array or Decimal64Array => array.GetDecimalValue(index).ToString()!,
             Decimal128Array arr => arr.GetValue(index).ToString()!,
             Decimal256Array arr => arr.GetValue(index).ToString()!,
             DictionaryArray dictArr => $"\"{dictArr.GetStringValue(index)}\"",
@@ -146,7 +149,7 @@ public static partial class ArrowExtensions
     }
     /// <summary>
     /// Get Decimal value.
-    /// Arrow Decimal128 is converted to C# decimal.
+    /// Arrow decimals of every width are converted to C# decimal.
     /// Use with caution if precision > 28.
     /// </summary>
     public static decimal? GetDecimalValue(this IArrowArray array, int index)
@@ -155,8 +158,11 @@ public static partial class ArrowExtensions
 
         return array switch
         {
-            // Native Decimal (128-bit)
+            // Native decimals
+            Decimal32Array d32 => Unscaled(MemoryMarshal.Read<int>(d32.ValueBuffer.Span[((d32.Offset + index) * sizeof(int))..]), ArrowTypes.DecimalParameters(d32.Data.DataType).Scale),
+            Decimal64Array d64 => Unscaled(MemoryMarshal.Read<long>(d64.ValueBuffer.Span[((d64.Offset + index) * sizeof(long))..]), ArrowTypes.DecimalParameters(d64.Data.DataType).Scale),
             Decimal128Array d128 => d128.GetValue(index),
+            Decimal256Array d256 => d256.GetValue(index),
 
             // Fallback: Cast other numerics to decimal
             DoubleArray d => (decimal)d.GetValue(index)!,
@@ -167,6 +173,12 @@ public static partial class ArrowExtensions
             _ => null
         };
     }
+
+    /// <summary>The decimal of an unscaled value of 32 or 64 bits.</summary>
+    internal static decimal Unscaled(long unscaled, int scale) => scale is >= 0 and <= 28
+        ? new decimal((int)(ulong)Int128.Abs(unscaled), (int)((ulong)Int128.Abs(unscaled) >> 32), 0, unscaled < 0, (byte)scale)
+        : throw new OverflowException($"A decimal of scale {scale} is beyond .NET's, which have 0 to 28 places.");
+
     private static string? UnpackDictionary(DictionaryArray dictArr, int index)
     {
         // Get Key (Index)

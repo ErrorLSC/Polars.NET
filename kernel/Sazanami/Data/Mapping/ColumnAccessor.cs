@@ -311,7 +311,7 @@ public static class ColumnAccessorFactory
             Date64Type => new Date64Accessor(),
 
             // 5. Decimal
-            Decimal128Type or Decimal256Type => new DecimalAccessor(),
+            Decimal32Type or Decimal64Type or Decimal128Type or Decimal256Type => new DecimalAccessor(),
             FixedSizeBinaryType => effectiveType switch
             {
                 { } t when t == typeof(Guid) => new FixedSizeBinaryToGuidAccessor(),

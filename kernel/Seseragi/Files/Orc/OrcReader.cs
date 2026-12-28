@@ -2,6 +2,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
 using Apache.Arrow;
 using Apache.Arrow.Types;
+using Kaminari.Sazanami.Arrow.TypeSystem;
 using Kaminari.Sazanami.Arrow.Builders;
 using Kaminari.Sazanami.Arrow.Compute;
 using Kaminari.Sazanami.Buffers;
@@ -1028,7 +1029,7 @@ public sealed partial class OrcReader : IDisposable
             (OrcTypeKind.Timestamp or OrcTypeKind.TimestampInstant, TimestampType o, TimestampType w) when string.IsNullOrEmpty(o.Timezone) == string.IsNullOrEmpty(w.Timezone) =>
                 new TimestampType(w.Unit, string.IsNullOrEmpty(o.Timezone) ? null : w.Timezone),
             (OrcTypeKind.Decimal, Decimal128Type o, Decimal128Type w) when orc.Precision is null or 0 || w.Scale >= o.Scale && w.Precision - w.Scale >= o.Precision - o.Scale => w,
-            (OrcTypeKind.Binary, BinaryType, FixedSizeBinaryType w) => w,
+            (OrcTypeKind.Binary, BinaryType, FixedSizeBinaryType w) when ArrowTypes.IsFixedBinary(w) => w, // (no decimal)
             (OrcTypeKind.String or OrcTypeKind.Varchar or OrcTypeKind.Char, StringType, StringViewType w) => w,
             (OrcTypeKind.Binary, BinaryType, BinaryViewType w) => w,
             (OrcTypeKind.Long, Int64Type, Time64Type { Unit: TimeUnit.Microsecond } w) => w,
