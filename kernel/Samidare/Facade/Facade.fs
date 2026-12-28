@@ -525,6 +525,25 @@ type internal RowOrders(sources: SourceBinding array) =
                     true
         | _ -> false
 
+    /// How many leading keys of the known order of the rows a Sort reads are to be turned round for the Sort's own
+    /// (KnownOrder.turnedPrefix of `Of` its input): the caller then reads the rows from the last to the first, turns each
+    /// run of rows equal in the Sort's first so many keys back, and has the rows the Sort gives. 0: they are not in such an
+    /// order. With it the slot of the source whose said order that leans on, as `Sorted` gives it.
+    member this.Turned(sort: LogicalPlan, [<Runtime.InteropServices.Out>] slot: byref<int>) : int =
+        slot <- -1
+        match sort with
+        | LogicalPlan.Sort(input, orderings) ->
+            match KnownOrder.turnedPrefix (this.Of input) orderings with
+            | 0 -> 0
+            | keys when KnownOrder.turnedPrefix (KnownOrder.ofPlan alone input) orderings = keys -> keys
+            | keys ->
+                match this.Source input with
+                | -1 -> 0
+                | leaned ->
+                    slot <- leaned
+                    keys
+        | _ -> 0
+
 /// How many rows the nodes of a query's plan give, estimated from what its sources say of themselves (part of Samidare's
 /// facade; see IrOps). For choices that change no result.
 [<Sealed>]

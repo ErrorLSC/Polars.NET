@@ -4,6 +4,7 @@ using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 using Apache.Arrow;
 using Apache.Arrow.Types;
+using Kaminari.Sazanami.Arrow.Compute;
 using Kaminari.Sazanami.Arrow.Interop;
 using Kaminari.Sazanami.Ordering;
 
@@ -132,7 +133,7 @@ internal sealed class MergeKeys
             if (!ArrowOrder.CanOrder(type))
                 throw new NotSupportedException($"Values of type {type.Name} have no order here: key {k} cannot be merged. Join on it by hashing.");
             if (keys[k].Length != keys[0].Length) throw new ArgumentException($"Key {k} has {keys[k].Length} rows, key 0 has {keys[0].Length}.", nameof(keys));
-            MayBeNull |= keys[k].NullCount != 0;
+            MayBeNull |= ArrowNulls.MayHold(keys[k]);
             columns[k] = new OrderColumn(keys[k]);
         }
         _columns = ArrowOrder.Columns(columns, pins);
@@ -323,6 +324,32 @@ internal sealed class MergeKeys
         }
         // A pair that is not there does not tie: no start past the last row.
         if ((n & 63) != 0) starts[^1] &= (1UL << (n & 63)) - 1;
+    }
+
+    /// <summary>
+    /// The first row of the run of equal keys the batch ends in, looked for from <paramref name="from"/> on: that row where the run begins
+    /// there or before it. Rows tie as in <see cref="RunEnd"/>; from the last row back, so a short run costs little.
+    /// </summary>
+    public int LastRun(int from)
+    {
+        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual((uint)from, (uint)Length, nameof(from));
+        int row = Length - 1;
+        for (int soon = 0; soon < RunEndSoon; soon++, row--)
+        {
+            if (row == from || !Ties(row, this, row - 1)) return row;
+        }
+        Span<ulong> starts = stackalloc ulong[StartsAtOnce / 64];
+        // (The row at hand ties with the one below it; whether it starts the run is asked with those above it.)
+        while (row > from)
+        {
+            int first = Math.Max(from + 1, row + 1 - StartsAtOnce), rows = row + 1 - first;
+            Span<ulong> of = starts[..((rows + 63) >> 6)];
+            RunStarts(first, rows, of);
+            int word = of.LastIndexOfAnyExcept(0UL);
+            if (word >= 0) return first + (word << 6) + BitOperations.Log2(of[word]);
+            row = first - 1;
+        }
+        return from;
     }
 
     // The pairs of rows (r - 1, r), r from `first` on, that tie at every key: bit r - first.

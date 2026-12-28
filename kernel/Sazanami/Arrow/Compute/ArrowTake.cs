@@ -50,9 +50,10 @@ internal static unsafe class ArrowTake
     /// <summary>
     /// Every column of <paramref name="batch"/> taken by the same <paramref name="rows"/> (see
     /// <see cref="Take(IArrowArray, ReadOnlySpan{int}, bool?)"/>). With <paramref name="maxDegreeOfParallelism"/> above
-    /// 1 the columns are taken side by side, each into memory of its own; else all into one batch's memory.
+    /// 1 the columns are taken side by side, each into memory of its own; else all into one batch's memory, values of 4, 8 and 16 bytes
+    /// past the caches with <paramref name="pastCaches"/> (<see cref="NonTemporal"/>: for more than the caches hold, that no one reads right away).
     /// </summary>
-    public static RecordBatch Take(RecordBatch batch, ReadOnlySpan<int> rows, bool? shareViewData = null, int maxDegreeOfParallelism = 1)
+    public static RecordBatch Take(RecordBatch batch, ReadOnlySpan<int> rows, bool? shareViewData = null, int maxDegreeOfParallelism = 1, bool pastCaches = false)
     {
         ArgumentNullException.ThrowIfNull(batch);
         ArgumentOutOfRangeException.ThrowIfLessThan(maxDegreeOfParallelism, 1);
@@ -66,7 +67,7 @@ internal static unsafe class ArrowTake
             try
             {
                 var children = new nint[columns];
-                for (int c = 0; c < columns; c++) children[c] = (nint)Build(export, batch.Column(c).Data, rows, safe, nullRows, shareViewData);
+                for (int c = 0; c < columns; c++) children[c] = (nint)Build(export, batch.Column(c).Data, rows, safe, nullRows, shareViewData, pastCaches);
                 return export.Import(export.NewArray(rows.Length, 0, [], children), batch.Schema);
             }
             catch
@@ -140,7 +141,8 @@ internal static unsafe class ArrowTake
     /// <param name="safe">The same indices without null rows (taking row 0 instead).</param>
     /// <param name="nullRows">Whether the indices hold null rows.</param>
     /// <param name="shareViewData">As <c>Take</c>'s.</param>
-    internal static NativeCArray* Build(NativeBatchExport export, ArrayData data, ReadOnlySpan<int> rows, ReadOnlySpan<int> safe, bool nullRows, bool? shareViewData)
+    /// <param name="pastCaches">As <c>Take</c>'s.</param>
+    internal static NativeCArray* Build(NativeBatchExport export, ArrayData data, ReadOnlySpan<int> rows, ReadOnlySpan<int> safe, bool nullRows, bool? shareViewData, bool pastCaches = false)
     {
         int count = rows.Length, length = data.Length;
         if (data.DataType is NullType) return export.NewArray(count, count, [], []);
@@ -163,7 +165,7 @@ internal static unsafe class ArrowTake
             case DictionaryType d:
             {
                 if (d.IndexType is not IntegerType index) throw new NotSupportedException($"Dictionary indices of type {d.IndexType.Name}.");
-                nint indices = GatherFixed(export, data.Buffers[1].Span, data.Offset, length, index.BitWidth / 8, safe);
+                nint indices = GatherFixed(export, data.Buffers[1].Span, data.Offset, length, index.BitWidth / 8, safe, pastCaches);
                 return export.NewArray(count, nulls, [validity, indices], [], ArrowFilter.Dictionary(export, data.Dictionary!));
             }
             case BooleanType:
@@ -175,16 +177,16 @@ internal static unsafe class ArrowTake
             case FixedSizeBinaryType f when f.ByteWidth is not (1 or 2 or 4 or 8 or 16 or 32):
                 return export.NewArray(count, nulls, [validity, GatherBytes(export, data.Buffers[1].Span, data.Offset, length, f.ByteWidth, safe)], []);
             case FixedSizeBinaryType f:
-                return export.NewArray(count, nulls, [validity, GatherFixed(export, data.Buffers[1].Span, data.Offset, length, f.ByteWidth, safe)], []);
+                return export.NewArray(count, nulls, [validity, GatherFixed(export, data.Buffers[1].Span, data.Offset, length, f.ByteWidth, safe, pastCaches)], []);
             case FixedWidthType f:
-                return export.NewArray(count, nulls, [validity, GatherFixed(export, data.Buffers[1].Span, data.Offset, length, f.BitWidth / 8, safe)], []);
+                return export.NewArray(count, nulls, [validity, GatherFixed(export, data.Buffers[1].Span, data.Offset, length, f.BitWidth / 8, safe, pastCaches)], []);
             case StringType or BinaryType:
                 return Offsets<int>(export, data, rows, validity, nulls);
             case LargeStringType or LargeBinaryType:
                 return Offsets<long>(export, data, rows, validity, nulls);
             case StringViewType or BinaryViewType:
             {
-                var views = (Int128*)GatherFixed(export, data.Buffers[1].Span, data.Offset, length, 16, safe);
+                var views = (Int128*)GatherFixed(export, data.Buffers[1].Span, data.Offset, length, 16, safe, pastCaches);
                 bool share = shareViewData ?? count >= length * ArrowFilter.ShareViewDataFrom;
                 return ArrowFilter.ViewData(export, data, views, count, validity, nulls, share);
             }
@@ -370,11 +372,14 @@ internal static unsafe class ArrowTake
     }
 
     /// <summary>Values <paramref name="width"/> bytes wide (rows offset .. offset + length of the buffer) at <paramref name="rows"/>.</summary>
-    private static nint GatherFixed(NativeBatchExport export, ReadOnlySpan<byte> buffer, int offset, int length, int width, ReadOnlySpan<int> rows)
+    private static nint GatherFixed(NativeBatchExport export, ReadOnlySpan<byte> buffer, int offset, int length, int width, ReadOnlySpan<int> rows, bool pastCaches)
     {
         void* values = export.AllocateUninitialized((long)rows.Length * width);
         switch (width)
         {
+            case 4 when pastCaches: NonTemporal.Gather(buffer.CastTo<uint>().Slice(offset, length), rows, new Span<uint>(values, rows.Length)); break;
+            case 8 when pastCaches: NonTemporal.Gather(buffer.CastTo<ulong>().Slice(offset, length), rows, new Span<ulong>(values, rows.Length)); break;
+            case 16 when pastCaches: NonTemporal.Gather(buffer.CastTo<Int128>().Slice(offset, length), rows, new Span<Int128>(values, rows.Length)); break;
             case 1: Gather(buffer.CastTo<byte>().Slice(offset, length), rows, (byte*)values); break;
             case 2: Gather(buffer.CastTo<ushort>().Slice(offset, length), rows, (ushort*)values); break;
             case 4: Gather(buffer.CastTo<uint>().Slice(offset, length), rows, (uint*)values); break;

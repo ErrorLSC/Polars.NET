@@ -232,7 +232,7 @@ internal sealed record Pipeline(
     /// <summary>Whether it reads its source from the last row to the first (<see cref="SourceRead.FromEnd"/>).</summary>
     public bool FromEnd { get; init; }
 
-    /// <summary>What its rows come from where that is stages of its own, run as the rows are asked for: a join that merges two inputs in the order of its keys (<see cref="MergeJoin"/>), a grouping of rows that come group after group (<see cref="GroupedInput"/>), what is up to a limit with more behind it (<see cref="LimitedInput"/>); else null.</summary>
+    /// <summary>What its rows come from where that is stages of its own, run as the rows are asked for: a join that merges two inputs in the order of its keys (<see cref="MergeJoin"/>), a grouping of rows that come group after group (<see cref="GroupedInput"/>), what is up to a limit with more behind it (<see cref="LimitedInput"/>), rows read from the end whose ties are turned back (<see cref="TurnedInput"/>); else null.</summary>
     public StageEntry? Entry { get; init; }
 
     /// <summary>The lists it ends in, each row going on once for each item of its own; null: the rows go on as they are, or by a join (<see cref="Probe"/>).</summary>
@@ -248,6 +248,9 @@ internal sealed record Pipeline(
         Probe?.Keys.Contains(register) != true && Explode?.Lists != register
         && Steps.All(step => !step.Reads.Contains(register) || step.TakesReferred(register) || (step is SameStorageStep or ListOfSizeStep) && TakesReferred(step.Writes))
         && Output.Index().All(o => o.Item != register || o.Index < Referred.Length && Referred[o.Index]);
+
+    /// <summary>Whether the rows that enter come as batches of Arrow arrays: a source's, or an entry's that gives such.</summary>
+    public bool GivesBatches => Source is not null || Entry is BatchEntry;
 
     /// <summary>The columns a source gives, in the order it is asked for them: the numbers of its rows are none of them.</summary>
     public IEnumerable<SourceColumn> Given => Columns.Where(static c => c.Ordinal != SourceColumn.RowNumber);

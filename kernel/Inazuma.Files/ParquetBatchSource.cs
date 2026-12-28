@@ -38,10 +38,11 @@ internal sealed class ParquetBatchSource(string name, ParquetDataset dataset, De
     /// The order one file's rows come in, where it declares one that its footer proves of the whole file and a read can check
     /// (<see cref="ParquetDataset.CheckedOrder"/>): the keys that are columns of the table. The declaration is trusted, or a read the plan leans on it
     /// for checks them (<see cref="DeclaredOrder.Check"/>), or it is ignored and no order said.
+    /// A key the footer counts no null of is in order with the nulls at either end, and said to be.
     /// </summary>
     public FSharpList<Kaminari.Samidare.IR.ColumnOrder> RowOrder => field ??= ListModule.OfSeq((declaredOrder == DeclaredOrder.Ignore ? [] : dataset.CheckedOrder)
         .TakeWhile(key => _schema.GetFieldIndex(key.Path[0]) >= 0)
-        .Select(static key => new Kaminari.Samidare.IR.ColumnOrder(key.Path[0], key.Descending, FSharpValueOption<bool>.Some(!key.NullsFirst))));
+        .Select(key => new Kaminari.Samidare.IR.ColumnOrder(key.Path[0], key.Descending, dataset.HoldsNoNull(key) ? FSharpValueOption<bool>.None : FSharpValueOption<bool>.Some(!key.NullsFirst))));
 
     // Partition columns come with the others.
     private static Schema SchemaOf(ParquetDataset dataset)

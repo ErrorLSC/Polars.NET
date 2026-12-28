@@ -175,7 +175,7 @@ public class MemoryBatchSourceTests
         {
             (string, SortKey)[] order = [("I", new SortKey()), ("T", new SortKey(Descending: false, NullsFirst: true))];
             MemoryBatchSource source = new("rows", batches[0].Schema, batches, order, DeclaredOrder.Check);
-            Assert.Equal([("I", false, true), ("T", false, false)], source.RowOrder.Select(static o => (o.Column, o.Descending, o.NullsLast.Value)));
+            Assert.Equal([("I", false, true), ("T", false, true)], source.RowOrder.Select(static o => (o.Column, o.Descending, o.NullsLast.IsNone))); // no key is null in any row: either end is in order
             LogicalPlan sorted = LogicalPlan.NewSort(PlanTests.Scan(), ListModule.OfArray([new SortOrder(PlanTests.Col("I"), false, true), new SortOrder(PlanTests.Col("T"), false, false)]));
             var (plan, leaned) = LogicalOptimizer.optimizeCompleteInOrder(false, false, [SourceBinding.NewTable(source)], sorted);
             Assert.DoesNotContain("Sort", IrOps.Format(plan));

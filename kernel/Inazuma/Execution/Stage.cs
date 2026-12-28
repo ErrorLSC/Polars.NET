@@ -12,7 +12,7 @@ namespace Kaminari.Inazuma.Execution;
 internal sealed record Stage(Pipeline[] Pipelines, StageSink? Sink)
 {
     /// <summary>
-    /// Whether its rows are a source's as they come, in columns of the source alone: nothing is computed, left out or numbered by the
+    /// Whether its rows are a source's (or an entry's that gives batches: <see cref="BatchEntry"/>) as they come, in columns of the source alone: nothing is computed, left out or numbered by the
     /// engine, and they are the result. (Rows the source leaves out itself are none of the engine's.) A batch of the source may then
     /// be handed on by pieces that share its memory (<see cref="SharedRows.Passed"/> says of each whether it can).
     /// </summary>
@@ -27,7 +27,7 @@ internal sealed record Stage(Pipeline[] Pipelines, StageSink? Sink)
 
     // Whether the result is columns of one source alone, whatever steps its rows go through on the way.
     private bool GivesSourceColumns => Sink is null
-        && Pipelines is [{ Source: not null, Reads: < 0, Enters: true, Next: < 0, Probe: null, Part: BuildRows.All, Counts: false } only]
+        && Pipelines is [{ GivesBatches: true, Reads: < 0, Enters: true, Next: < 0, Probe: null, Part: BuildRows.All, Counts: false } only]
         && only.Output.All(register => only.Columns.Any(c => c.Register == register && c.Ordinal != SourceColumn.RowNumber));
 
     /// <summary>The stages whose rows it reads, or whose tables it probes: each as often as it does.</summary>

@@ -74,6 +74,9 @@ internal sealed class HeldBatch
     /// <summary>The bytes of its rows, about, where they are counted.</summary>
     public long Bytes { get; }
 
+    /// <summary>The rows themselves, this one's as long as it is held.</summary>
+    public RecordBatch Batch => _batch;
+
     public ArrowBlocks Blocks { get; } = new();
 
     /// <summary>Compared by several threads at once (<see cref="MergeKeys.Compare"/>, <see cref="MergeKeys.Ties"/>, the runs' ends): nothing that writes to them.</summary>

@@ -40,15 +40,18 @@ internal static unsafe class ArrowReverse
         }
     }
 
-    /// <summary>The rows of <paramref name="batch"/>, last to first, all into one batch's memory.</summary>
-    public static RecordBatch Reverse(RecordBatch batch)
+    /// <summary>
+    /// The rows of <paramref name="batch"/>, last to first, all into one batch's memory; values of 4, 8 and 16 bytes past the caches with
+    /// <paramref name="pastCaches"/> (<see cref="NonTemporal"/>: for more than the caches hold, that no one reads right away).
+    /// </summary>
+    public static RecordBatch Reverse(RecordBatch batch, bool pastCaches = false)
     {
         var export = new NativeBatchExport();
         try
         {
             using NativeArray<int> scratch = new();
             var children = new nint[batch.ColumnCount];
-            for (int c = 0; c < children.Length; c++) children[c] = (nint)Build(export, batch.Column(c).Data, scratch);
+            for (int c = 0; c < children.Length; c++) children[c] = (nint)Build(export, batch.Column(c).Data, scratch, pastCaches);
             return export.Import(export.NewArray(batch.Length, 0, [], children), batch.Schema);
         }
         catch
@@ -58,10 +61,44 @@ internal static unsafe class ArrowReverse
         }
     }
 
+    /// <summary>
+    /// The first <paramref name="most"/> rows of <paramref name="batch"/> with each run of rows turned round where it lies: a run begins at every row
+    /// whose bit of <paramref name="starts"/> is set, and at the first one.
+    /// </summary>
+    /// <param name="batch">The rows; left as they are.</param>
+    /// <param name="starts">A bit for each of them, those past the last one clear.</param>
+    /// <param name="most">The most rows given.</param>
+    /// <param name="shareViewData">As <see cref="ArrowTake"/>'s.</param>
+    /// <param name="pastCaches">As <see cref="Reverse(RecordBatch, bool)"/>'s.</param>
+    public static RecordBatch ReverseRuns(RecordBatch batch, ReadOnlySpan<ulong> starts, int most, bool? shareViewData = null, bool pastCaches = false)
+    {
+        int length = batch.Length, begin = 0;
+        using NativeArray<int> scratch = new(length);
+        Span<int> rows = scratch.AsSpan(0, length);
+        for (int w = 0; w < starts.Length; w++)
+        {
+            for (ulong bits = starts[w]; bits != 0; bits &= bits - 1)
+            {
+                int next = (w << 6) + BitOperations.TrailingZeroCount(bits);
+                Down(rows[begin..next], next);
+                begin = next;
+            }
+        }
+        Down(rows[begin..], length);
+        return ArrowTake.Take(batch, rows[..Math.Min(most, length)], shareViewData, pastCaches: pastCaches);
+
+        // The rows before `end`, the last first.
+        static void Down(Span<int> rows, int end)
+        {
+            for (int i = 0; i < rows.Length; i++) rows[i] = end - 1 - i;
+        }
+    }
+
     /// <param name="export">The export that owns the arrays built.</param>
     /// <param name="data">The array turned.</param>
     /// <param name="scratch">Descending indices, made by the first array that needs them.</param>
-    private static NativeCArray* Build(NativeBatchExport export, ArrayData data, NativeArray<int> scratch)
+    /// <param name="pastCaches">As <c>Reverse</c>'s.</param>
+    private static NativeCArray* Build(NativeBatchExport export, ArrayData data, NativeArray<int> scratch, bool pastCaches = false)
     {
         int length = data.Length;
         int width = data.DataType switch
@@ -102,6 +139,9 @@ internal static unsafe class ArrowReverse
         ReadOnlySpan<byte> source = data.Buffers[1].Span.Slice(checked(data.Offset * width), checked(length * width));
         switch (width)
         {
+            case 4 when pastCaches: NonTemporal.CopyTurned(source, new Span<uint>(values, length)); break;
+            case 8 when pastCaches: NonTemporal.CopyTurned(source, new Span<ulong>(values, length)); break;
+            case 16 when pastCaches: NonTemporal.CopyTurned(source, new Span<Int128>(values, length)); break;
             case 1: Turn(source, (byte*)values); break;
             case 2: Turn(source.CastTo<ushort>(), (ushort*)values); break;
             case 4: Turn(source.CastTo<uint>(), (uint*)values); break;

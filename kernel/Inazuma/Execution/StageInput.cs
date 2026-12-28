@@ -128,15 +128,25 @@ internal sealed class BatchReaders : IDisposable
 
 /// <summary>
 /// Where the rows a pipeline reads are made of other stages' rows as they are asked for, those stages run for it alone (the inputs of
-/// a join merged, of a grouping done as the rows come; the rows up to a limit). Immutable; <see cref="Start"/> begins a run.
+/// a join merged, of a grouping done as the rows come; the rows up to a limit, or read from the end with their ties turned back). Immutable.
 /// </summary>
-internal abstract record StageEntry
+internal abstract record StageEntry;
+
+/// <summary>An entry whose rows are made as the blocks of them are read.</summary>
+internal abstract record RowsEntry : StageEntry
 {
     /// <summary>One run of it, with <paramref name="options"/> for the stages it runs.</summary>
     public abstract IStageEntry Start(EngineOptions options);
 }
 
-/// <summary>One run of a <see cref="StageEntry"/>. One thread's at a time.</summary>
+/// <summary>An entry that gives batches of the columns the reading pipeline has (<see cref="Pipeline.Given"/>), in its order: they are read, and pieces of them handed on, as a source's are.</summary>
+internal abstract record BatchEntry : StageEntry
+{
+    /// <summary>One run of it, with <paramref name="options"/> for the stages it runs.</summary>
+    public abstract IBatchStream Open(EngineOptions options);
+}
+
+/// <summary>One run of a <see cref="RowsEntry"/>. One thread's at a time.</summary>
 internal interface IStageEntry : IDisposable
 {
     /// <summary>The next rows, to read by blocks, held for the caller (<see cref="SharedRows.Release"/>); null at the end, and ever after.</summary>
@@ -168,7 +178,7 @@ internal sealed class StageInput(Stage stage, SharedRows?[] gathered, EngineOpti
     private IStageEntry? _entry; // where the rows read are an entry's: a merged join's, a grouping's
     private int[] _lists = []; // the columns of the rows at hand whose lists the steps look into
     private int _at = -1; // the pipeline whose rows are read
-    private IBatchStream? _source;
+    private IBatchStream? _source; // where they come as batches: a source's, or an entry's
     private SharedRows? _rows;
     private int _next;
     private long _number;
@@ -326,9 +336,10 @@ internal sealed class StageInput(Stage stage, SharedRows?[] gathered, EngineOpti
         }
         else
         {
-            _entry = pipeline.Entry?.Start(options);
-            if (pipeline.Source is null) return;
             _given = [.. pipeline.Given];
+            _entry = (pipeline.Entry as RowsEntry)?.Start(options);
+            _source = (pipeline.Entry as BatchEntry)?.Open(options);
+            if (pipeline.Source is null) return;
             var (asked, tests) = SourceAsk.Of(stage, pipeline, gathered, options);
             // The rows a window leaves out first are not read, where the source can pass over them and none of them is to be looked at.
             long skipped = _skip > 0 && asked is null && tests.Count == 0 && !(pipeline.InOrder && pipeline.Source.ChecksOrder) ? pipeline.Source.Skips(_skip, pipeline.FromEnd) : 0;
@@ -338,7 +349,7 @@ internal sealed class StageInput(Stage stage, SharedRows?[] gathered, EngineOpti
                 InOrder = pipeline.InOrder,
                 SkipRows = skipped,
                 MostRows = pipeline.MostRows - skipped,
-                MayEnd = stage.Route(_at).Any(p => stage.Pipelines[p].Counts),
+                MayEnd = options.MayEnd || stage.Route(_at).Any(p => stage.Pipelines[p].Counts),
                 FromEnd = pipeline.FromEnd,
                 Fields = _given.Any(static c => c.Fields is not null) ? [.. _given.Select(static c => c.Fields)] : null,
             });

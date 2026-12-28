@@ -81,7 +81,7 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
         "parquet footers, tails read", "parquet footers, sizes listed",
         "linq method over groups, a batch in parts",
         "managed engine, files joined by their keys", "managed engine, files joined by their keys beside a filter",
-        "managed engine, a sorted file read with its order checked", "managed engine, a file read from its end", "managed engine, sorted files merged by their keys", "managed engine, a sorted file grouped as its rows come",
+        "managed engine, a sorted file read with its order checked", "managed engine, a file read from its end", "managed engine, a sorted file sorted the other way round", "managed engine, sorted files merged by their keys", "managed engine, a sorted file grouped as its rows come",
         "managed engine, a sorted file grouped as its rows come, a group over many batches",
         "managed engine, sorted files merged by their keys, hardly a byte held ahead",
     ];
@@ -1165,6 +1165,33 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
                         using (batch) count += batch.Length;
                     }
                     Assert.Equal(160_000, count);
+                };
+            }
+            case "managed engine, a sorted file sorted the other way round":
+            {
+                // Read from its end by the reader's helpers, the rows of equal keys turned back by the engine's, a batch each: whoever waits for a batch turns it where none is free.
+                string path = At("turned.parquet");
+                Written("turned.parquet", path =>
+                {
+                    using RecordBatch ids = SortedIds(40_000);
+                    ParquetWriter.Write(path, ids.Schema, [ids], new ParquetWriteOptions { RowGroupRows = 5_000, SortingColumns = [new ParquetSortingColumn("id")] });
+                });
+                return () =>
+                {
+                    Kaminari.Inazuma.Files.ParquetBatchSource file = Kaminari.Inazuma.Files.ParquetBatchSource.Open(path);
+                    LogicalPlan sorted = LogicalPlan.NewSort(LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), file.Schema), Microsoft.FSharp.Collections.ListModule.OfArray([new SortOrder(ScalarExpr.NewColumn("id"), true, true)]));
+                    foreach (var (plan, rows) in ((LogicalPlan, long)[])[(sorted, 40_000), (LogicalPlan.NewLimit(sorted, 0, 7000), 7000)])
+                    {
+                        CompiledQuery query = CompiledQuery.Create(plan, [SourceBinding.NewTable(file)], new EngineOptions(BatchRows: 1000, Threads: 4, MorselRows: 2048));
+                        Assert.Equal([0], query.LeansOn);
+                        using IBatchStream stream = query.Execute();
+                        long count = 0;
+                        while (stream.ReadNextRecordBatch() is { } batch)
+                        {
+                            using (batch) count += batch.Length;
+                        }
+                        Assert.Equal(rows, count);
+                    }
                 };
             }
             case "managed engine, a file read from its end":

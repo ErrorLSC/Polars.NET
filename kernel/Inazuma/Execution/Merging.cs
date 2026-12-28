@@ -29,7 +29,7 @@ namespace Kaminari.Inazuma.Execution;
 /// <param name="ChecksLeft">The table whose said order the left side's leans on, where it has that checked (<see cref="IBatchSource.ChecksOrder"/>): the keys are then checked as they are read. Null: they are trusted.</param>
 /// <param name="ChecksRight">The same of the right side.</param>
 internal sealed record MergeJoin(Stage[] Left, Schema LeftSchema, Stage[] Right, Schema RightSchema, int[] LeftKeys, int[] RightKeys, (string Left, string Right)[] Names, SortKey[] Order, MergeKind Kind, bool NullsEqual,
-    (bool Right, int Column)[] Columns, string? ChecksLeft, string? ChecksRight) : StageEntry
+    (bool Right, int Column)[] Columns, string? ChecksLeft, string? ChecksRight) : RowsEntry
 {
     public override IStageEntry Start(EngineOptions options) => new MergedRows(this, options);
 }

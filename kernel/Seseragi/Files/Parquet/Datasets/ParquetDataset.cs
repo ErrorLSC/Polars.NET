@@ -205,6 +205,12 @@ public sealed class ParquetDataset : IDisposable, IAsyncDisposable
         }
     }
 
+    /// <summary>
+    /// Whether the footer proves that a key of <see cref="CheckedOrder"/> is null in no row of the file: every row group that has rows counts its nulls, and counts none.
+    /// </summary>
+    internal bool HoldsNoNull(ParquetSortingColumn key) => Footer(0) is { } footer
+        && footer.RowGroups.All(g => g.RowCount == 0 || g.Columns.FirstOrDefault(c => c.Path.SequenceEqual(key.Path)) is { Statistics.NullCount: 0 });
+
     /// <summary>The footers kept between reads.</summary>
     internal KeptFooters Footers { get; }
 

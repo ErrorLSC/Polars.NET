@@ -50,6 +50,9 @@ internal sealed partial class PlanBinder
         /// <summary>The grouping whose groups it reads, where that is done as its rows come; they enter the stage here.</summary>
         public GroupDraft? Grouped { get; set; }
 
+        /// <summary>The rows it reads, where those come from the end with rows of equal keys to be turned back; they enter the stage here.</summary>
+        public TurnDraft? Turned { get; set; }
+
         /// <summary>What it was up to a limit, where that is stages of its own whose rows enter the stage here (<see cref="CutBehind"/>).</summary>
         public Draft? Limited { get; set; }
 
@@ -102,12 +105,12 @@ internal sealed partial class PlanBinder
             Draft first = new(unsupported)
             {
                 Expressions = Expressions.TakeFirst(limit + 1), Columns = Columns, Source = Source, Filter = Filter, Slot = Slot, InOrder = InOrder, FromEnd = FromEnd,
-                Merge = Merge, Grouped = Grouped, Limited = Limited, Reads = Reads, Inputs = Inputs, Part = Part, Joins = Joins,
+                Merge = Merge, Grouped = Grouped, Turned = Turned, Limited = Limited, Reads = Reads, Inputs = Inputs, Part = Part, Joins = Joins,
             };
             first.Limits.AddRange(Limits);
             first.Kept.AddRange(Kept.Where(k => first.Expressions.Steps.Contains(k.Step)));
             Kept.RemoveAll(first.Kept.Contains);
-            (Source, Filter, Slot, InOrder, FromEnd, Merge, Grouped, Limited, Reads, Inputs, Part) = (null, null, -1, false, false, null, null, first, null, [], BuildRows.All);
+            (Source, Filter, Slot, InOrder, FromEnd, Merge, Grouped, Turned, Limited, Reads, Inputs, Part) = (null, null, -1, false, false, null, null, null, first, null, [], BuildRows.All);
             Columns = [];
             foreach (int register in first.Columns.Select(static c => c.Register).Concat(first.Expressions.Steps.Select(static s => s.Writes)).Where(static r => r >= 0).Distinct()) Read(register);
         }
@@ -151,6 +154,12 @@ internal sealed partial class PlanBinder
     /// sorted, and the table that says so where the rows are checked to come so.
     /// </summary>
     private sealed record GroupDraft(Draft Input, AggregateSink Sink, int[] Keys, string[] Names, SortKey[] Order, string? Checks);
+
+    /// <summary>
+    /// Rows bound to be read from the last to the first, each run of them equal in some keys then turned back: the end of the pipelines that
+    /// give them so, what they give the one that reads them (its columns), and the registers of the keys.
+    /// </summary>
+    private sealed record TurnDraft(Draft Input, int[] Given, int[] Keys);
 
     /// <summary>
     /// A join bound as a merge of its inputs: the ends of the two sides, what each gives the pipeline that reads the join (its columns,
@@ -260,6 +269,7 @@ internal sealed partial class PlanBinder
             Pipeline pipeline = draft.Pipeline(output, draft.Reads is null ? -1 : ends.IndexOf(draft.Reads), probe, explode) with { Referred = referred };
             if (draft.Merge is { } merge) pipeline = pipeline with { Entry = Merged(merge, pipeline) };
             if (draft.Grouped is { } grouped) pipeline = pipeline with { Entry = Grouped(grouped, pipeline) };
+            if (draft.Turned is { } turned) pipeline = pipeline with { Entry = Turned(turned, pipeline) };
             if (draft.Limited is { } limited)
             {
                 int[] given = [.. pipeline.Given.Select(static c => c.Register)];
@@ -312,6 +322,14 @@ internal sealed partial class PlanBinder
             AggregateSink sink = (AggregateSink)group.Sink.Pruned(taken.Where(static o => o != SourceColumn.RowNumber).ToHashSet());
             int[] inputs = sink.Inputs;
             return new(Stages(group.Input, inputs), SchemaOf(group.Input, inputs), sink, taken, [.. group.Keys.Select(k => inputs.IndexOf(k))], group.Names, group.Order, group.Checks);
+        }
+
+        // The rows read from the end, as stages of their own that give the columns read of them and the keys whose ties are turned back.
+        TurnedInput Turned(TurnDraft turned, Pipeline reader)
+        {
+            int[] taken = [.. reader.Given.Select(static c => c.Ordinal)];
+            int[] given = [.. taken.Select(o => turned.Given[o]).Concat(turned.Keys).Distinct()];
+            return new(Stages(turned.Input, given), SchemaOf(turned.Input, given), [.. turned.Keys.Select(k => given.IndexOf(k))], [.. taken.Select(o => given.IndexOf(turned.Given[o]))], reader.MostRows, reader.MostRows is not null || reader.Counts);
         }
 
         // The columns a pipeline reads, by their number in what it reads.

@@ -25,7 +25,7 @@ namespace Kaminari.Inazuma.Execution;
 /// <param name="Names">The columns those keys are, as the plan names them.</param>
 /// <param name="Order">How each is sorted.</param>
 /// <param name="Checks">The table whose said order the rows' leans on, where it has that checked (<see cref="IBatchSource.ChecksOrder"/>): the keys are then checked as they are read. Null: they are trusted.</param>
-internal sealed record GroupedInput(Stage[] Input, Schema InputSchema, AggregateSink Sink, int[] Columns, int[] Keys, string[] Names, SortKey[] Order, string? Checks) : StageEntry
+internal sealed record GroupedInput(Stage[] Input, Schema InputSchema, AggregateSink Sink, int[] Columns, int[] Keys, string[] Names, SortKey[] Order, string? Checks) : RowsEntry
 {
     public override IStageEntry Start(EngineOptions options) => new GroupedRows(this, options);
 }

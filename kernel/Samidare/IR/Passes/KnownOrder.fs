@@ -235,6 +235,19 @@ module internal KnownOrder =
             | _ -> count
         loop 0 orderings known
 
+    /// How many leading keys of a known order are to be turned round for the rows to come in a Sort's: p where the Sort's
+    /// first p orderings are the first p known columns the other way round (the direction, and the end the nulls are at) and
+    /// the orderings behind them the known ones as they are; 0 where there is no such p. The rows read from the last to
+    /// the first, each run of rows equal in those p columns then turned back, are what the (stable) Sort gives.
+    let turnedPrefix (known: ColumnOrder list) (orderings: SortOrder list) : int =
+        let turned (order: ColumnOrder) = { order with Descending = not order.Descending; NullsLast = order.NullsLast |> ValueOption.map not }
+        let rec loop (count: int) (orderings: SortOrder list) (known: ColumnOrder list) =
+            match orderings, known with
+            | order :: orders, first :: rest when satisfies order (turned first) -> loop (count + 1) orders rest
+            | _ when count > 0 && knownPrefix known orderings = orderings.Length -> count
+            | _ -> 0
+        loop 0 orderings known
+
     /// Whether the plan is a Sort of rows already in its order: it gives its input's rows as they come.
     let isRedundantSort (facts: OrderFacts) (plan: LogicalPlan) : bool =
         match plan with

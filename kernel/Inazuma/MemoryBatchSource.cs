@@ -46,7 +46,9 @@ internal sealed class MemoryBatchSource(string name, Schema schema, IReadOnlyLis
         return [.. order.Select(key => (schema.GetFieldIndex(key.Column), key.Column, key.Order))];
     }
 
-    public FSharpList<ColumnOrder> RowOrder => field ??= ListModule.OfSeq(_order.Select(static key => new ColumnOrder(key.Name, key.Order.Descending, FSharpValueOption<bool>.Some(!key.Order.NullsFirst))));
+    // (A key without a null in any row is in order with the nulls at either end.)
+    public FSharpList<ColumnOrder> RowOrder => field ??= ListModule.OfSeq(_order.Select(key => new ColumnOrder(key.Name, key.Order.Descending,
+        batches.Any(b => ArrowNulls.MayHold(b.Column(key.Column))) ? FSharpValueOption<bool>.Some(!key.Order.NullsFirst) : FSharpValueOption<bool>.None)));
 
     // The first row that sorts before the one above it, as the read's error says it; null where the rows come as said.
     private string? OutOfOrder()
@@ -169,7 +171,9 @@ internal sealed class MemoryBatchSource(string name, Schema schema, IReadOnlyLis
             if (rows == 0) return null;
             _end -= rows;
             _left -= rows;
-            using RecordBatch piece = ArrowBatches.SliceShared(schema, [.. columns.Select(batches[_batch].Column)], _end, rows);
+            // (By the types the batch's own columns have: strings lie there as views, with offsets or as a dictionary, whatever the table says.)
+            IArrowArray[] read = [.. columns.Select(batches[_batch].Column)];
+            using RecordBatch piece = ArrowBatches.SliceShared(new Schema([.. read.Select((column, c) => new Field(schema.FieldsList[c].Name, column.Data.DataType, true))], null), read, _end, rows);
             return ArrowReverse.Reverse(piece);
         }
 

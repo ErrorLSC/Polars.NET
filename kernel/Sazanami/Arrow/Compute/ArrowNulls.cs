@@ -7,6 +7,9 @@ namespace Kaminari.Sazanami.Arrow.Compute;
 /// <summary>Nulls of nested values as their parents imply them.</summary>
 internal static unsafe class ArrowNulls
 {
+    /// <summary>Whether some value of <paramref name="array"/> may be null: one is, or it is a dictionary's one of whose entries is (which an index that is there may name).</summary>
+    public static bool MayHold(IArrowArray array) => array.NullCount != 0 || array is DictionaryArray dictionary && MayHold(dictionary.Dictionary);
+
     /// <summary>
     /// <paramref name="value"/> (a field below structs) with a null wherever one of its <paramref name="ancestors"/> is
     /// null: a null struct implies null fields (as Iceberg's spec rules for keys below structs). Each ancestor and the

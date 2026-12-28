@@ -59,8 +59,8 @@ namespace Kaminari.Inazuma;
 /// held; the threads pair the rows of a left batch each, with the right batches they can have a match in (<see cref="MergeAhead"/>),
 /// and one alone where those hold too much. Null or true: wherever a join can be, whatever the rows of its tables (few or many, of
 /// any keys: a join that would be faster hashed is merged all the same, for what it does not hold); false: never, every join is
-/// hashed. Unless it and <paramref name="Group"/> are both false, a sort of rows that then come in its order is left out (the source
-/// that order rests on is leaned on). It changes the rows only where a source's declared order is wrong and trusted (as a table's is
+/// hashed. Unless it and <paramref name="Group"/> are both false, a sort of rows that then come in its order is left out, and one of rows stored
+/// in it the other way round is a read from their end (the source that order rests on is leaned on). It changes the rows only where a source's declared order is wrong and trusted (as a table's is
 /// unless it says otherwise: <see cref="DeclaredOrder"/>); where such a source has its order checked (<see cref="DeclaredOrder.Check"/>),
 /// the query fails instead, and one given to be ignored (<see cref="DeclaredOrder.Ignore"/>) says no order to merge by.
 /// </param>
@@ -141,6 +141,9 @@ internal sealed record EngineOptions(int BlockRows = 2048, double CompactBelow =
 
     /// <summary>The items in the lists of a piece from which on it is handed on as it is, however few its rows are (<see cref="PassRows"/>): so many are no less to copy.</summary>
     public int PassItems => Math.Max(1, MorselItems / 4);
+
+    /// <summary>Whether whoever reads the rows of the stages run with these may stop long before their end (<see cref="SourceRead.MayEnd"/>): a limit counts them further on, in the stages those are the input of.</summary>
+    public bool MayEnd { get; init; }
 
     /// <summary><see cref="Threads"/>, counted.</summary>
     public int Workers => Threads == 0 ? Environment.ProcessorCount : Threads;

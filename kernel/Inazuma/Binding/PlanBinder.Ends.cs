@@ -1,5 +1,8 @@
+using Apache.Arrow.Types;
 using Kaminari.Inazuma.Execution;
+using Kaminari.Samidare;
 using Kaminari.Samidare.IR;
+using Kaminari.Sazanami.Ordering;
 
 namespace Kaminari.Inazuma.Binding;
 
@@ -7,6 +10,7 @@ namespace Kaminari.Inazuma.Binding;
 /// Rows wanted from the end: a source that can (<see cref="IBatchSource.ReadsFromEnd"/>) is read from its last row, through whatever looks at each row by
 /// itself, and what is asked of the rows turned round is asked of their first ones. The last n rows are then the first n read, turned
 /// round again, and nothing before them is read; the rows turned round are held by no one.
+/// A sort by the order the rows are stored in the other way round is such a read too, rows equal in its keys turned back (<see cref="TurnedInput"/>).
 /// Where it is known how many rows there are (<see cref="IBatchSource.ExactRows"/>) the last n are those behind the others: read forward, passing over these, and held by no one.
 /// </summary>
 internal sealed partial class PlanBinder
@@ -55,8 +59,20 @@ internal sealed partial class PlanBinder
                 rows = FromEnd(last.input) is { } ends && Last(ends, last) is var few ? Behind(few, new KeepSink(Columns(few), turned: true)) : null;
                 return true;
 
+            // Rows stored in the order asked for the other way round: a sort would hold them all.
+            case LogicalPlan.Sort sort when !_fromEnd && TurnedKeys(sort, out int leaned) is { Length: > 0 } keys:
+                rows = FromEnd(sort.input) is { } stored ? TiesTurned(stored, keys, leaned) : null;
+                return true;
+
             default:
                 return false;
+        }
+
+        // The rows read from the end, those equal in the keys as they are stored.
+        Bound TiesTurned(Bound stored, string[] keys, int leaned)
+        {
+            if (leaned >= 0) _inOrder.Add(leaned);
+            return Moved(stored, new(_unsupported) { Turned = new(stored.Draft, Carried(stored), [.. keys.Select(stored.Scope.FindOnly)]) });
         }
 
         Bound? FromEnd(LogicalPlan input)
@@ -79,6 +95,19 @@ internal sealed partial class PlanBinder
 
         // Of the last n rows the first few: of the first n read those that come last.
         static Bound Last(Bound turned, LogicalPlan.Limit last) => Limited(turned, Math.Max(0, -last.offset - last.count), Math.Min(-last.offset, last.count));
+    }
+
+    /// <summary>
+    /// The columns whose ties are to be turned back for the rows <paramref name="sort"/> reads, taken from the last to the first, to be those it gives: the
+    /// first of the order they are stored in, which it asks for the other way round (<see cref="RowOrders.Turned"/>); none: they are sorted.
+    /// </summary>
+    private string[] TurnedKeys(LogicalPlan.Sort sort, out int leaned)
+    {
+        leaned = -1;
+        if (!(_merge || _group) || !Turns(sort.input)) return [];
+        string[] keys = [.. sort.orderings.Take(_orders.Turned(sort, out leaned)).Select(static o => ((ScalarExpr.Column)o.Expr).name)];
+        LogicalField[] fields = [.. IrOps.InferSchema(sort.input).Fields];
+        return keys.All(key => fields.Where(f => f.Name == key).ToArray() is [{ DataType: LogicalType.Arrow { arrowType: var type } }] && type is not NullType && ArrowOrder.CanOrder(type)) ? keys : [];
     }
 
     /// <summary>Whether <paramref name="plan"/>'s rows can be had from the last to the first by reading its source so.</summary>

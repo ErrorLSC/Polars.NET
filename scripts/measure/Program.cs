@@ -326,6 +326,22 @@ else if (args[1] is "end")
     List<RecordBatch> inMemory;
     using (ParquetReader reader = file.OpenReader()) inMemory = [.. reader.ReadBatches()];
     MemoryBatchSource memory = new("lineitem", inMemory[0].Schema, inMemory);
+    LogicalPlan SortedBy(LogicalPlan p, string column, bool descending = true) => LogicalPlan.NewSort(p, ListModule.OfArray([new SortOrder(C(column), descending, descending)]));
+    IBatchSource byDay = Written("day", SortedBy(rows, "l_shipdate", false), "l_shipdate"), byOne = Written("one", P(scan, [.. four.Select(c => (c, C(c))), ("one", L(LiteralValue.NewInt64(1)))]), "one");
+    // The rows of a plan as a file that says they come sorted by a column: made once.
+    IBatchSource Written(string name, LogicalPlan plan, string key)
+    {
+        string to = Path.Combine(data, $"lineitem-by-{name}.parquet");
+        if (!File.Exists(to))
+        {
+            using var s = CompiledQuery.Create(plan, [SourceBinding.NewTable(source)], new(Threads: 8)).Execute();
+            List<RecordBatch> made = [];
+            while (s.ReadNextRecordBatch() is { } b) made.Add(b);
+            ParquetWriter.Write(to, made[0].Schema, made, new ParquetWriteOptions { SortingColumns = [new ParquetSortingColumn(key)], VerifySortingColumns = true });
+            made.ForEach(static b => b.Dispose());
+        }
+        return Kaminari.Inazuma.Files.ParquetBatchSource.Open(to);
+    }
     void Measure(string name, string o, Func<(long Rows, long Key)> run)
     {
         if (args.Length > 2 && !name.Contains(args[2])) return;
@@ -385,6 +401,11 @@ else if (args[1] is "end")
         Engine("every row by key desc", Descending(rows));
         Hand("every row by key desc: groups backwards, turned", all with { RowGroups = backwards }, true);
         Hand("every row: groups backwards, not turned", all with { RowGroups = backwards });
+        // Rows of equal keys: some thousand each (by the day), and all of them (one key).
+        Engine("every row by day desc", SortedBy(P(LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), byDay.Schema), [.. four.Select(c => (c, C(c)))]), "l_shipdate"), byDay);
+        Engine("first 10 by day desc", LogicalPlan.NewLimit(SortedBy(P(LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), byDay.Schema), [.. four.Select(c => (c, C(c)))]), "l_shipdate"), 0, 10), byDay);
+        Engine("every row by one key desc", SortedBy(LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), byOne.Schema), "one"), byOne);
+        Engine("first 10 by one key desc", LogicalPlan.NewLimit(SortedBy(LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), byOne.Schema), "one"), 0, 10), byOne);
         Engine("every row reversed", LogicalPlan.NewReverse(rows));
         // Of a table in memory: every row, and the last ones.
         Engine("every row reversed, from memory", LogicalPlan.NewReverse(rows), memory);

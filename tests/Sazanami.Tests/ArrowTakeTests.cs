@@ -117,6 +117,24 @@ public class ArrowTakeTests
             AssertTaken(taken, rows, i => values[offset + i], j => ReadAny(kind, taken, j), where);
             using (IArrowArray turned = ArrowReverse.Reverse(array))
                 AssertTaken(turned, [.. Enumerable.Range(0, length).Reverse()], i => values[offset + i], j => ReadAny(kind, turned, j), $"{where} turned round");
+            // Of a batch, each run of rows turned round where it lies, all rows as one too, some of them first; written past the caches at times.
+            bool pastCaches = random.Next(2) == 0;
+            RecordBatch batch = new(new Schema([new Field("a", array.Data.DataType, true)], null), [array], length);
+            ulong[] starts = new ulong[Kaminari.Sazanami.Filters.Masks.Words(length)];
+            List<int> runs = [];
+            for (int at = 0, chance = random.Next(1, 40); at < length;)
+            {
+                int end = at + 1;
+                while (end < length && random.Next(chance) != 0) end++;
+                if (at > 0 || random.Next(2) == 0) starts[at >> 6] |= 1UL << (at & 63);
+                for (int r = end - 1; r >= at; r--) runs.Add(r);
+                at = end;
+            }
+            int most = random.Next(3) == 0 ? random.Next(length + 1) : int.MaxValue;
+            using (RecordBatch back = ArrowReverse.ReverseRuns(batch, starts, most, share, pastCaches))
+                AssertTaken(back.Column(0), [.. runs.Take(most)], i => values[offset + i], j => ReadAny(kind, back.Column(0), j), $"{where} with its runs turned round");
+            using (RecordBatch turned = ArrowReverse.Reverse(batch, pastCaches))
+                AssertTaken(turned.Column(0), [.. Enumerable.Range(0, length).Reverse()], i => values[offset + i], j => ReadAny(kind, turned.Column(0), j), $"{where} turned round as a batch");
             // A null view of a copy points nowhere (the input's may point into buffers the copy lacks).
             if (taken is BinaryViewArray && share == false)
             {

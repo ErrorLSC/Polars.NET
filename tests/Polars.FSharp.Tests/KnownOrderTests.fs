@@ -210,6 +210,34 @@ module KnownOrderTests =
         Assert.Equal(2, KnownOrder.knownPrefix (order t) [ by "a"; by "b"; by "v" ])
         Assert.False(KnownOrder.isRedundantSort facts t)
 
+    [<Fact>]
+    let ``A sort by the leading keys the other way round, and the next as they are, is had from the end`` () =
+        let turned orderings = KnownOrder.turnedPrefix (order t) orderings
+        let down name = { by name with Descending = true; NullsLast = true }
+        Assert.Equal(1, turned [ down "a" ])
+        Assert.Equal(1, turned [ down "a"; by "b" ])
+        Assert.Equal(1, turned [ down "a"; by "b"; by "c" ])
+        Assert.Equal(2, turned [ down "a"; down "b"; by "c" ])
+        Assert.Equal(3, turned [ down "a"; down "b"; down "c" ])
+        // The source has no nulls: either place is in order.
+        Assert.Equal(1, turned [ { down "a" with NullsLast = false } ])
+        // In order as they are, a key left out, one turned behind one that is not, one nothing is known of, one twice, an expression.
+        for orderings in
+            [ []
+              [ by "a" ]
+              [ down "b" ]
+              [ down "a"; by "c" ]
+              [ by "a"; down "b" ]
+              [ down "a"; by "b"; down "c" ]
+              [ down "a"; by "b"; by "c"; by "v" ]
+              [ down "a"; down "a" ]
+              [ { down "a" with Expr = plus "a" } ] ] do
+            Assert.Equal(0, turned orderings)
+        // Of rows with their nulls first the last are the greatest, and the nulls come at the end.
+        let nullsFirst = order (LogicalPlan.Sort(other, [ by "k" ]))
+        Assert.Equal(1, KnownOrder.turnedPrefix nullsFirst [ down "k" ])
+        Assert.Equal(0, KnownOrder.turnedPrefix nullsFirst [ { down "k" with NullsLast = false } ])
+
     let rec private sorts (plan: LogicalPlan) : SortOrder list list =
         (match plan with
          | LogicalPlan.Sort(_, orderings) -> [ orderings ]

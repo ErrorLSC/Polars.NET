@@ -470,6 +470,46 @@ public sealed class ParquetSourceTests : IDisposable
         }
     }
 
+    /// <summary>
+    /// The order a file says asked for the other way round: the file is read from its end and nothing sorted, the nulls at whichever end where its footer counts
+    /// none. Where the order is checked, a row out of order fails the plan; where it is ignored, the rows are sorted.
+    /// </summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(4)]
+    public void ASortBySaidOrderTurnedRound_IsReadFromTheEnd(int threads)
+    {
+        Row[] rows = [.. Enumerable.Range(0, 3000).Select(static i => Tables.Random(new Random(i), 0.1) with { I = i / 5, S = (short)(i % 5 / 3) })];
+        List<RecordBatch> batches = Batches(rows);
+        (rows[2600], rows[2650]) = (rows[2650], rows[2600]);
+        List<RecordBatch> wrong = Batches(rows);
+        try
+        {
+            MemoryBatchSource memory = new("rows", batches[0].Schema, batches), lies = new("rows", wrong[0].Schema, wrong);
+            ParquetWriteOptions order = Sorted(new ParquetSortingColumn("I"), new ParquetSortingColumn("S"));
+            ParquetBatchSource files = Write($"turned{threads}", batches, 1, order), lying = Write($"lyingTurned{threads}", wrong, 1, order);
+            foreach (bool nullsLast in (bool[])[false, true])
+            {
+                foreach ((string, bool, bool)[] by in ((string, bool, bool)[][])[[("I", true, nullsLast)], [("I", true, nullsLast), ("S", false, nullsLast)], [("I", true, nullsLast), ("S", true, nullsLast)]])
+                {
+                    foreach (LogicalPlan plan in (LogicalPlan[])[Sort(Scan(), by), LogicalPlan.NewLimit(Sort(Scan(), by), 5, 10)])
+                    {
+                        Assert.Equal(Lines(Run(plan, [memory], threads)), Lines(Run(plan, [files], threads)));
+                        Assert.Equal([0], CompiledQuery.Create(plan, [SourceBinding.NewTable(files)], new(Threads: threads)).LeansOn);
+                        ParquetFormatException refused = Assert.Throws<ParquetFormatException>(() => Run(plan, [lying], threads));
+                        Assert.Contains("of row group 5 sorts before the row read before it by 'I'", refused.Message);
+                        ParquetBatchSource ignored = ParquetBatchSource.Open(Path.Combine(_directory, $"lyingTurned{threads}"), declaredOrder: DeclaredOrder.Ignore);
+                        Assert.Equal(Lines(Run(plan, [lies], threads)), Lines(Run(plan, [ignored], threads)));
+                    }
+                }
+            }
+        }
+        finally
+        {
+            foreach (RecordBatch batch in batches.Concat(wrong)) batch.Dispose();
+        }
+    }
+
     /// <summary>A few row groups stand for the others where values are spread, not where they come in order.</summary>
     [Fact]
     public void ASample_IsTakenOfColumnsSpreadOverTheFiles()
@@ -554,7 +594,7 @@ public sealed class ParquetSourceTests : IDisposable
     private static ParquetWriteOptions Sorted(params ParquetSortingColumn[] keys) => new() { RowGroupRows = 500, SortingColumns = keys };
 
     private static string Said(ISourceOrdering source) =>
-        string.Join(", ", source.RowOrder.Select(static o => $"{o.Column} {(o.Descending ? "desc" : "asc")} nulls {(o.NullsLast.Value ? "last" : "first")}"));
+        string.Join(", ", source.RowOrder.Select(static o => $"{o.Column} {(o.Descending ? "desc" : "asc")} {(o.NullsLast is { IsSome: true, Value: var last } ? last ? "nulls last" : "nulls first" : "no nulls")}"));
 
     // The optimizer's plan with what the sources say of their order, and the slots it leans on.
     private static (LogicalPlan Plan, int[] InOrder) Optimized(LogicalPlan plan, params IBatchSource[] sources)
@@ -582,9 +622,9 @@ public sealed class ParquetSourceTests : IDisposable
         try
         {
             ParquetSortingColumn[] keys = [new("I"), new("L", descending: true, nullsFirst: true)];
-            Assert.Equal("I asc nulls last, L desc nulls first", Said(Write("whole", batches, 1, Sorted(keys))));
+            Assert.Equal("I asc no nulls, L desc no nulls", Said(Write("whole", batches, 1, Sorted(keys))));
             // Row groups that tie at a boundary follow each other by the first key alone.
-            Assert.Equal("I asc nulls last", Said(Write("tied", tiedBatches, 1, Sorted(keys))));
+            Assert.Equal("I asc no nulls", Said(Write("tied", tiedBatches, 1, Sorted(keys))));
             Assert.Equal("", Said(Write("undeclared", batches, 1)));
             // Files have no order among themselves.
             Assert.Equal("", Said(Write("several", batches, 3, Sorted(keys))));
@@ -614,7 +654,7 @@ public sealed class ParquetSourceTests : IDisposable
         {
             MemoryBatchSource memory = new("rows", batches[0].Schema, batches);
             ParquetBatchSource files = Write($"sorted{threads}", batches, 1, Sorted(new("I"), new("S", descending: true)));
-            Assert.Equal("I asc nulls last", Said(files)); // 500 rows a row group, three rows a value: a boundary ties
+            Assert.Equal("I asc no nulls", Said(files)); // 500 rows a row group, three rows a value: a boundary ties
             ScalarExpr some = Bin(BinaryOp.Gt, Col("L"), Int(-3));
             (string What, LogicalPlan Plan, bool Leans)[] plans =
             [
@@ -623,7 +663,7 @@ public sealed class ParquetSourceTests : IDisposable
                 ("the first rows", LogicalPlan.NewLimit(Sort(LogicalPlan.NewFilter(Scan(), some), ("I", false, true)), 10, 700), true),
                 ("a column that is not the key", LogicalPlan.NewProject(Sort(Scan(), ("I", false, true)), ListModule.OfArray([Tuple.Create("T", Col("T"))])), true),
                 ("the other direction", Sort(Scan(), ("I", true, true)), false),
-                ("nulls at the other end", Sort(Scan(), ("I", false, false)), false),
+                ("nulls at the other end, of a key without any", Sort(Scan(), ("I", false, false)), true),
                 ("a second key the footer does not prove", Sort(Scan(), ("I", false, true), ("S", true, true)), false),
             ];
             foreach (var (what, plan, leans) in plans)
@@ -663,7 +703,7 @@ public sealed class ParquetSourceTests : IDisposable
         {
             MemoryBatchSource memory = new("rows", batches[0].Schema, batches);
             ParquetBatchSource files = Write($"lying{threads}", batches, 1, Sorted(new ParquetSortingColumn("I")));
-            Assert.Equal("I asc nulls last", Said(files));
+            Assert.Equal("I asc no nulls", Said(files));
             // No Sort to leave out: the rows as they are.
             LogicalPlan plain = LogicalPlan.NewFilter(Scan(), Bin(BinaryOp.Gt, Col("I"), Int(600)));
             var (asIs, none) = Optimized(plain, files);
@@ -699,7 +739,7 @@ public sealed class ParquetSourceTests : IDisposable
             // Trusted, as a table is unless said otherwise, it is leaned on and nothing checks it: the rows as the file has them, which is
             // not what the query asked for.
             ParquetBatchSource trusting = ParquetBatchSource.Open(folder);
-            Assert.Equal("I asc nulls last", Said(trusting));
+            Assert.Equal("I asc no nulls", Said(trusting));
             var (unsorted, trusted) = Optimized(sorted, trusting);
             Assert.Equal([0], trusted);
             Assert.Equal(Lines(Run(Scan(), [memory], threads)), Lines(RunInOrder(unsorted, trusted, trusting, threads)));
@@ -734,7 +774,7 @@ public sealed class ParquetSourceTests : IDisposable
         {
             MemoryBatchSource memory = new("rows", batches[0].Schema, batches);
             ParquetBatchSource files = Write($"behind{threads}", batches, 1, Sorted(new("I"), new("S", descending: true)));
-            Assert.Equal("I asc nulls last", Said(files));
+            Assert.Equal("I asc no nulls", Said(files));
             LogicalPlan sorted = Sort(Scan(), ("I", false, true));
             var (optimized, inOrder) = Optimized(sorted, files);
             Assert.Equal([0], inOrder);
@@ -755,7 +795,7 @@ public sealed class ParquetSourceTests : IDisposable
         try
         {
             // The file by itself is in order of I, then L.
-            Assert.Equal("I asc nulls last, L asc nulls first", Said(Write(Path.Combine("parted", "I=5"), batches, 1, Sorted(new("I"), new ParquetSortingColumn("L", nullsFirst: true)))));
+            Assert.Equal("I asc no nulls, L asc no nulls", Said(Write(Path.Combine("parted", "I=5"), batches, 1, Sorted(new("I"), new ParquetSortingColumn("L", nullsFirst: true)))));
             ParquetBatchSource table = ParquetBatchSource.Open(Path.Combine(_directory, "parted"));
             Assert.Equal("", Said(table));
             // Every row's I is the folder's, and the rows are sorted by L for the query that asks so.

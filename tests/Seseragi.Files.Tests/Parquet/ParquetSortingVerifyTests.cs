@@ -529,6 +529,17 @@ public sealed class ParquetSortingVerifyTests
         ParquetSortingColumn[] keys = [Asc("a"), Desc("b", nullsFirst: true)];
         byte[] whole = AbFile(keys, ([1, 2], ["y", "x"]), ([3, 4], ["b", "a"]));
         Assert.Equal("a ASC NULLS LAST, b DESC NULLS FIRST", Order(null, whole));
+        // Whether a key is null in no row the footer counts, or does not.
+        static string NoNull(params (long?[] A, string?[] B)[] groups)
+        {
+            var store = new MemoryFileStore();
+            store.Add("d/0.parquet", AbFile([Asc("a"), Asc("b")], groups));
+            using var dataset = ParquetDataset.Open("d/*.parquet", new ParquetDatasetOptions { Store = store });
+            return string.Join(", ", dataset.CheckedOrder.Where(dataset.HoldsNoNull).Select(static k => k.Path[0]));
+        }
+        Assert.Equal("a, b", NoNull(([1, 2], ["x", "y"]), ([3, 4], ["a", "b"])));
+        Assert.Equal("a", NoNull(([1, 2], ["x", "y"]), ([3, 4], ["a", null])));
+        Assert.Equal("b", NoNull(([1, 2], ["x", "y"]), ([3, null], ["a", "b"])));
         // As the footer proves it: a boundary that ties leaves the first key; row groups out of order, or no declaration, nothing.
         Assert.Equal("a ASC NULLS LAST", Order(null, AbFile(keys, ([1, 2], ["y", "x"]), ([2, 4], ["b", "a"]))));
         Assert.Equal("", Order(null, AbFile(keys, ([3, 4], ["y", "x"]), ([1, 2], ["b", "a"]))));

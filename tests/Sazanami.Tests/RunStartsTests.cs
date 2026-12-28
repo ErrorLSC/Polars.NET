@@ -87,6 +87,12 @@ public sealed class RunStartsTests
             if (got != expected) Assert.Fail($"{where}, rows {from} +{n}: row {row} starts a run: {got}, the model {expected}");
             if (row > 0 && keys.Ties(row, keys, row - 1) == expected) Assert.Fail($"{where}: row {row} ties with the one above as it starts a run");
         }
+        if (from < keys.Length)
+        {
+            int last = keys.Length - 1;
+            while (last > from && Tie(columns, offset + last, offset + last - 1)) last--;
+            Assert.True(last == keys.LastRun(from), $"{where}: the last run from row {from} on starts at {last}, not {keys.LastRun(from)}");
+        }
         if ((n & 63) != 0) Assert.True(starts[words - 1] >> (n & 63) == 0, $"{where}, rows {from} +{n}: bits past the last row are set");
         Assert.Equal([Garbage, Garbage], starts[words..]);
     }

@@ -33,7 +33,7 @@ batches (`IBatchStream`), read by awaiting or by waiting.
 | Folder | What it holds |
 |---|---|
 | `Binding` | The plan into stages: `PlanBinder` (operators, names into registers), `ExpressionBinder` (expressions into programs), `Scope` |
-| `Execution` | The `Stage`s, each some pipelines of steps and what gathers their rows (`Aggregation`, `GroupingSets`, `Sorting`, `Top`, `Distinct`, `Joining`, `Keeping`, `Windows`), the join that merges two streams of rows (`Merging`) and the grouping of a stream of rows as they come (`Grouping`) and the rows up to a limit (`Limiting`), which are entries of a stage (`StageEntry`), the `StageInput` it reads, the `Workers` that run it on one thread (a `Worker` per pipeline), the `StageRun` that puts the threads to work, the `ResultStream` that runs the stages and gives batches |
+| `Execution` | The `Stage`s, each some pipelines of steps and what gathers their rows (`Aggregation`, `GroupingSets`, `Sorting`, `Top`, `Distinct`, `Joining`, `Keeping`, `Windows`), the join that merges two streams of rows (`Merging`) and the grouping of a stream of rows as they come (`Grouping`) and the rows up to a limit (`Limiting`) or read from the end with their ties turned back (`Turning`), which are entries of a stage (`StageEntry`), the `StageInput` it reads, the `Workers` that run it on one thread (a `Worker` per pipeline), the `StageRun` that puts the threads to work, the `ResultStream` that runs the stages and gives batches |
 
 * **Stages.** An aggregation, a sort or a distinct must see all its rows: it ends a stage. What it gathered (`IRowBlocks`)
   is read by later stages by blocks, as a batch is, and freed when the last of them has. The stages run one after
@@ -283,6 +283,11 @@ batches (`IBatchStream`), read by awaiting or by waiting.
   that a few rows never hold a whole batch, wherever in it they lie; a morsel kept whole is no few rows.
 * **Blocks are small** because every value computed takes memory of its own: what a thread touches for a block must stay
   in its share of the cache, or threads wait for memory.
+* **A sort by the order a table is stored in, the other way round** (`ORDER BY t DESC` of rows by `t`) reads the table from its end
+  (`PlanBinder.TurnedKeys`, `TurnedInput`), also where only the first keys are asked for turned round and the next as they are. Rows equal
+  in the turned keys must come as they are stored, so each run of them is turned back: the runs whole in a batch by any thread, a batch
+  each; one that goes on over batches once its end is read. What is held is the rows ahead of the reader and one run, and no more of a run than
+  a limit asks for; a run as long as the table is held whole (or read whole, up to a limit). Not where the rows are a join's, a grouping's, or read by others too.
 * **Sources** are `IBatchSource`s: batches of the columns asked for, opened once per run, and not read past a limit. A source may
   filter its rows itself (`Filters` says which parts of a filter it applies to the row): the engine then has no step for them. As it is
   opened it is also told the keys that joins on the way of its rows look for, a few of them or their range.
@@ -296,7 +301,7 @@ batches (`IBatchStream`), read by awaiting or by waiting.
   each row has (`ExplodeEnd.Counts`), and the next one takes them a block at a time. As a value it is a list, of which a block holds 2^27 numbers.
   A series of dates is one of whole numbers with a projection on it (SEMANTICS.md, `ListIndices`).
 * **A source may say the order of its rows** (Samidare's `ISourceOrdering`: `ParquetBatchSource` of one file, `MemoryBatchSource` where its
-  caller says one). The optimizer takes a Sort out by it (`SqlFrontend.Plan`, for a backend that
+  caller says one), of a key without a null (as the file's footer or the batches count them) in order with the nulls at either end. The optimizer takes a Sort out by it (`SqlFrontend.Plan`, for a backend that
   `ChecksSourceOrder`) and gives, with the plan, the slots of the sources it leaned on; `CompiledQuery.Create` takes them, and every run
   opens those sources with `SourceRead.InOrder`. What a table makes of a declared order is its `DeclaredOrder`: `Trust` it without a
   check (the default, as readers of such declarations do: a wrong one then gives wrong rows without a word), `Check` it, or `Ignore` it
