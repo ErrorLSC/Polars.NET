@@ -76,6 +76,10 @@ The public types live in `Kaminari.Seseragi.Files.Ipc`, those of the datasets to
   `ArrowFilter`); batches keeping no row are passed over, `MaxRows` counts the rows delivered. `FiltersExactly` tells
   whether every conjunct was evaluated. When a conjunct is evaluated, list-view, union and run-end encoded columns
   cannot be selected (refused on open); a filter only such columns reach evaluates nothing.
+* **Tests of rows** (`RowTests`, internal: Sazanami's `IRowTest`) are asked beside the filter, of the rows it keeps, by whoever
+  knows rows that no one needs (a join, of its keys): their columns are decoded after the filter's, and the others only when
+  a row of the batch is left. None is asked where every selected column is the filter's or a test's, of a column not
+  selected, or where a selected column cannot be filtered.
 * **Row index** (`RowIndexColumn`): an Int64 column put first, numbering every row in the order of the data before any
   filter (a batch read alone numbered after the batches before it).
 
@@ -150,7 +154,7 @@ Sazanami's `ArrowRowMapper<T>` / `ArrowRowBuilder<T>`, as Parquet's typed API do
 | `IpcStreamScan.cs` | The scan of stream-format data read at offsets: messages found as readers need them (record batches with their rows and the dictionary batches before each), published as found; a whole scan kept as bytes |
 | `IpcIO.cs` | Messages and bodies read at offsets (the needed ranges into native memory, or the mapping), dictionary batches applied, buffer plans, row counts and custom metadata; what both stream readers refuse; errors as `IpcFormatException` |
 | `IpcReader.cs` | `IpcReader`: batches read in order, at random, or side by side ahead of the consumer; a file's dictionaries, a stream's applied batch by batch with snapshots; the row index; the split into requests and decoding that datasets use |
-| `IpcDecoding.cs` | What a reader decodes from each batch: the selection, the row filter (its columns first, the others when it keeps a row), the dictionaries reached, the row index put first; shared by both readers, immutable |
+| `IpcDecoding.cs` | What a reader decodes from each batch: the selection, the row filter and the row tests (their columns first, the others when a row is left), the dictionaries reached, the row index put first; shared by both readers, immutable |
 | `IpcStreamReader.cs` | `IpcStreamReader`: the stream format read forward from a `Stream`; above one thread, the read ahead on a thread of its own and the decodes as work items |
 | `IpcReadOptions.cs` | `IpcReadOptions` and `IpcMemoryMap` |
 | `IpcReaderOfT.cs`, `IpcStreamReaderOfT.cs` | `IpcReader<T>` and `IpcStreamReader<T>`: typed rows over `TypedRows` |

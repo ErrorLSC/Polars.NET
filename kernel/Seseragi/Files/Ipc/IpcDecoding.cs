@@ -20,7 +20,8 @@ internal sealed record IpcDecoded(RecordBatch Batch, long Rows, ulong[]? Kept) :
 
 /// <summary>
 /// What a reader decodes from each record batch: the selected columns, and (with <see cref="IpcReadOptions.FilterRows"/>)
-/// the columns a row filter reads, decoded and evaluated first, the other columns decoded only when it keeps a row.
+/// the columns a row filter reads, decoded and evaluated first, then those of the row tests (<see cref="IpcReadOptions.RowTests"/>),
+/// asked of the rows it keeps, the other columns decoded only when a row is left.
 /// Immutable: batches are decoded with it on several threads at once.
 /// </summary>
 internal sealed class IpcDecoding
@@ -31,7 +32,7 @@ internal sealed class IpcDecoding
     private readonly int _parallelism;
     private readonly long _parallelFrom;
     private readonly RowFilter? _filter;
-    private readonly bool[]? _rest; // with a filter: the selected fields it does not read (decoded when it keeps a row)
+    private readonly (IRowTest Test, int[] Fields)[] _tests = []; // the row tests that can be asked, each with the fields it reads (selected ones)
 
     public IpcDecoding(IpcSchema schema, IpcReadOptions options)
     {
@@ -54,9 +55,16 @@ internal sealed class IpcDecoding
                     throw new NotSupportedException($"Rows of column '{field.Name}' ({ArrowTypes.Describe(field.DataType)}) cannot be filtered: "
                         + "list views, unions and run-end encoded arrays are read whole only (leave FilterRows off, or the column out).");
                 read = Union(_selected, _filter.Reads, schema.Fields.Length);
-                bool[] reads = _filter.Reads;
-                _rest = [.. Enumerable.Range(0, schema.Fields.Length).Select(i => (_selected is null || _selected[i]) && !reads[i])];
             }
+        }
+        if (options.FilterRows && options.RowTests.Count > 0 && Schema.FieldsList.All(static f => Filterable(f.DataType)))
+        {
+            // (Asked of columns that are read anyway, as the test reads them.)
+            _tests = [.. options.RowTests.Where(t => t.Columns.Zip(t.Types).All(c => schema.Schema.GetFieldIndex(c.First) is >= 0 and var at && Selected(at)
+                    && ArrowTypes.SameType(schema.Schema.FieldsList[at].DataType, c.Second)))
+                .Select(t => (t, t.Columns.Select(c => schema.Schema.GetFieldIndex(c)).ToArray()))];
+            // A test saves what is done for the other columns: without one it saves nothing.
+            if (Enumerable.Range(0, schema.Fields.Length).All(i => !Selected(i) || _filter?.Reads[i] == true || _tests.Any(t => t.Fields.Contains(i)))) _tests = [];
         }
         Read = read;
         DictionaryIds = IpcFraming.DictionaryIds(schema.Fields, read);
@@ -70,6 +78,11 @@ internal sealed class IpcDecoding
     }
 
     private readonly string? _rowIndex;
+
+    private bool Selected(int field) => _selected is null || _selected[field];
+
+    // Whether a row test may still leave rows out.
+    private bool Asks => System.Array.Exists(_tests, static t => t.Test.Asks);
 
     /// <summary>The schema of the columns decoded (the selected columns).</summary>
     public Schema Schema { get; }
@@ -97,7 +110,7 @@ internal sealed class IpcDecoding
     public bool FiltersExactly { get; }
 
     /// <summary>Whether rows are filtered (batches may then come empty: readers pass over them).</summary>
-    public bool Filters => _filter is not null;
+    public bool Filters => _filter is not null || _tests.Length > 0;
 
     /// <summary>Whether a batch delivered is passed over (disposed here): rows are filtered and it holds none.</summary>
     public bool PassOver(RecordBatch batch)
@@ -127,7 +140,7 @@ internal sealed class IpcDecoding
         IpcMetadataVersion version = message.Version;
         try
         {
-            if (_filter is null)
+            if (_filter is null && !Asks)
             {
                 body.Prepare(header, Plan(message), _parallelism, _parallelFrom);
                 IpcArray?[] arrays = IpcBatchDecoder.Decode(_schema.Fields, _selected, header, version, body, dictionaries, _validateUtf8);
@@ -147,7 +160,6 @@ internal sealed class IpcDecoding
 
     private IpcDecoded Filtered(IpcMessage message, IpcBody body, IpcDictionaries dictionaries, long most)
     {
-        RowFilter filter = _filter!;
         IpcRecordBatch header = message.RecordBatch!;
         IpcMetadataVersion version = message.Version;
         int length = (int)header.Length;
@@ -155,27 +167,38 @@ internal sealed class IpcDecoding
         var columns = new IArrowArray?[fields];
         try
         {
-            // The filter's columns first.
-            body.Prepare(header, IpcIO.Plan(_schema.Fields, filter.Reads, message, version), _parallelism, _parallelFrom);
-            Arrays(IpcBatchDecoder.Decode(_schema.Fields, filter.Reads, header, version, body, dictionaries, _validateUtf8));
             ulong[] mask = new ulong[Masks.Words(length)];
-            IArrowArray[] arguments = [.. filter.Arguments.Select(a => ArrowProjection.Below(columns[a.Column]!, a.Fields))];
-            int kept = filter.Program.Evaluate(arguments, length, mask);
+            int kept = length;
+            if (_filter is { } filter)
+            {
+                // The filter's columns first.
+                Fields(filter.Reads);
+                IArrowArray[] arguments = [.. filter.Arguments.Select(a => ArrowProjection.Below(columns[a.Column]!, a.Fields))];
+                kept = filter.Program.Evaluate(arguments, length, mask);
+            }
+            else Masks.Fill(mask, length, true);
+            foreach (var (test, reads) in _tests)
+            {
+                // Then those of the row tests, each asked of the rows left.
+                if (kept == 0) break;
+                if (!test.Asks) continue;
+                if (reads.Any(i => columns[i] is null)) Fields([.. Enumerable.Range(0, fields).Select(i => columns[i] is null && reads.Contains(i))]);
+                test.Keep([.. reads.Select(i => columns[i]!)], length, mask);
+                kept = Masks.Count(mask);
+            }
             if (kept > most) kept = Masks.KeepFirst(mask, (int)most);
             ulong[]? keptRows = _rowIndex is null ? null : mask; // the rows' numbers, for the row index
             if (kept == 0) return new IpcDecoded(Empty(), length, keptRows);
 
             // Then the other selected columns.
-            bool[] rest = _rest!;
-            body.Prepare(header, IpcIO.Plan(_schema.Fields, rest, message, version), _parallelism, _parallelFrom);
-            Arrays(IpcBatchDecoder.Decode(_schema.Fields, rest, header, version, body, dictionaries, _validateUtf8));
+            Fields([.. Enumerable.Range(0, fields).Select(i => columns[i] is null && Selected(i))]);
 
             List<IArrowArray> output = new(Schema.FieldsList.Count);
             try
             {
                 for (int i = 0; i < fields; i++)
                 {
-                    if (_selected is not null && !_selected[i]) continue;
+                    if (!Selected(i)) continue;
                     output.Add(kept == length ? Take(i) : ArrowFilter.Filter(columns[i]!, mask));
                 }
             }
@@ -191,8 +214,10 @@ internal sealed class IpcDecoding
             foreach (IArrowArray? column in columns) column?.Dispose();
         }
 
-        void Arrays(IpcArray?[] decoded)
+        void Fields(bool[] which)
         {
+            body.Prepare(header, IpcIO.Plan(_schema.Fields, which, message, version), _parallelism, _parallelFrom);
+            IpcArray?[] decoded = IpcBatchDecoder.Decode(_schema.Fields, which, header, version, body, dictionaries, _validateUtf8);
             for (int i = 0; i < decoded.Length; i++)
             {
                 if (decoded[i] is { } array) columns[i] = ArrowArrayFactory.BuildArray(IpcBatchDecoder.Prefix(array, length).ToArrayData());

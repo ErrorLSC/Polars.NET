@@ -48,6 +48,12 @@ public sealed record IpcReadOptions
     public bool FilterRows { get; init; }
 
     /// <summary>
+    /// With <see cref="FilterRows"/>, tests of rows beside the filter, by whoever knows more of the rows needed: rows they leave out are not delivered, and a batch of
+    /// which none is left has its other columns not decoded. A test of a column not read, or not as the test reads it, is not asked, nor is any where a column read cannot be filtered.
+    /// </summary>
+    internal IReadOnlyList<Sazanami.Filters.IRowTest> RowTests { get; init; } = [];
+
+    /// <summary>
     /// The name of an Int64 column put first in the batches, numbering each row from 0 in the order of the data (before
     /// any filter: a row keeps its number); null adds none. A dataset numbers rows across its files.
     /// </summary>

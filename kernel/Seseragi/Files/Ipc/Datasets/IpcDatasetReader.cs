@@ -57,7 +57,7 @@ public sealed class IpcDatasetReader : IDisposable, IAsyncDisposable, IDatasetBa
     internal IpcDatasetReader(IpcDataset dataset, IpcReadOptions options)
     {
         options.Validate();
-        DatasetFiles.CheckSkipped(options.SkipRows, options.Filter is not null, options.RowIndexColumn is not null, dataset.Files);
+        DatasetFiles.CheckSkipped(options.SkipRows, options.Filter is not null || options.RowTests.Count > 0, options.RowIndexColumn is not null, dataset.Files);
         if (options.Filter is { } given) options = options with { Filter = FilterShapes.normalize(given) };
         _dataset = dataset;
         _options = options;
@@ -293,6 +293,7 @@ public sealed class IpcDatasetReader : IDisposable, IAsyncDisposable, IDatasetBa
             {
                 Columns = columns.Lists[after ? 1 : 0].Columns,
                 Filter = filter,
+                // (RowTests as they are: asked of columns the file is read by, never one of the path's values.)
                 MaxRows = null,
                 RowIndexColumn = _shape.NumbersColumn,
             });
