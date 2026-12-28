@@ -184,8 +184,8 @@ internal static class AvroGivenSchema
             AvroType.Bytes when p.Logical == AvroLogicalKind.Decimal =>
                 IsDecimal(t) ? Decimal(t, p, path, -1) : IsBinary(t) ? Binary(t) : throw Mismatch(path, t, p),
             AvroType.Bytes => IsBinary(t) || IsString(t) ? Binary(t)
+                : IsDecimal(t) ? Decimal(t, AvroSchema.DecimalBytes(DecimalOf(t).Precision, DecimalOf(t).Scale), path, -1) // (a fixed-size binary to Arrow: before those)
                 : t is FixedSizeBinaryType fb ? new FixedAsBytesEncoder(fb.ByteWidth)
-                : IsDecimal(t) ? Decimal(t, AvroSchema.DecimalBytes(DecimalOf(t).Precision, DecimalOf(t).Scale), path, -1)
                 : throw Mismatch(path, t, p),
             AvroType.String => IsString(t) ? Binary(t) : IsBinary(t) ? new Utf8CheckedEncoder(Binary(t), path) : throw Mismatch(path, t, p),
             _ => throw Mismatch(path, t, p),

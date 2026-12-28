@@ -187,7 +187,8 @@ internal sealed class OrcWriteSchema
         DoubleType => OrcTypeKind.Double,
         StringType or LargeStringType or StringViewType => OrcTypeKind.String,
         DictionaryType { ValueType: StringType or LargeStringType or StringViewType } => OrcTypeKind.String,
-        BinaryType or LargeBinaryType or BinaryViewType or FixedSizeBinaryType => OrcTypeKind.Binary,
+        // (Arrow's decimals are fixed-size binaries: those but Decimal128, which has a case of its own above, are refused below.)
+        BinaryType or LargeBinaryType or BinaryViewType or FixedSizeBinaryType and not (Decimal32Type or Decimal64Type or Decimal256Type) => OrcTypeKind.Binary,
         DictionaryType { ValueType: BinaryType or LargeBinaryType or BinaryViewType } => OrcTypeKind.Binary,
         Date32Type => OrcTypeKind.Date,
         TimestampType { Timezone: null or "" } => OrcTypeKind.Timestamp,

@@ -226,6 +226,22 @@ public class AvroGivenSchemaTests
         Assert.True(Assert.Single((await RoundTrip(batch, schema)).Rows) == expected, what);
     }
 
+    /// <summary>A decimal into bytes that are said to be no decimal: Avro's bytes of it (two's complement, the highest first), not Arrow's.</summary>
+    [Fact]
+    public async Task Decimals_into_plain_bytes_are_written_highest_byte_first()
+    {
+        var (_, rows) = await RoundTrip(Batch(("v", Decimals(new Decimal128Type(9, 2), 2.58m, -0.01m), false)), S.Record("r", [Required("v", S.Bytes)]));
+        var (_, expected) = await RoundTrip(Batch(("v", Binaries([1, 2], [0xFF]), false)), S.Record("r", [Required("v", S.Bytes)]));
+        Assert.Equal(expected, rows);
+
+        static BinaryArray Binaries(params byte[][] values)
+        {
+            var b = new BinaryArray.Builder();
+            foreach (byte[] value in values) b.Append(value.AsSpan());
+            return b.Build(PooledArrowAllocator.Instance);
+        }
+    }
+
     public static TheoryData<string, IArrowType, AvroSchema, bool> Meanings => new()
     {
         { "zoned → timestamp-micros", new TimestampType(TimeUnit.Microsecond, "UTC"), S.TimestampMicros(), true },

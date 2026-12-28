@@ -508,6 +508,12 @@ public class OrcWriterTests
         RecordBatch nested = Batch(("st", Struct(new StructType([new Field("h", HalfFloatType.Default, true)]), [Fixed<Half>(HalfFloatType.Default, [(Half)1])], [true]), true));
         e = Assert.Throws<NotSupportedException>(() => OrcWriter.Create(new MemoryStream(), nested.Schema));
         Assert.Contains("'st.h'", e.Message);
+        // Decimals of other widths are fixed-size binaries to Arrow: never written as their bytes.
+        foreach (IArrowType type in (IArrowType[])[new Decimal32Type(9, 2), new Decimal64Type(18, 2), new Decimal256Type(40, 2)])
+        {
+            e = Assert.Throws<NotSupportedException>(() => OrcWriter.Create(new MemoryStream(), new Schema([new Field("d", type, true)], null)));
+            Assert.Contains("'d'", e.Message);
+        }
         e = Assert.Throws<NotSupportedException>(() => OrcWriter.Create(new MemoryStream(), Batch(("i", Longs(1), true)).Schema, new OrcWriteOptions { Compression = OrcCompression.Lzo }));
         Assert.Contains("LZO", e.Message);
     }

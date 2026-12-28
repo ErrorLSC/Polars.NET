@@ -33,6 +33,11 @@
 
 * `DisposeEach()` on a sequence of record batches (`IEnumerable`, `IAsyncEnumerable`) disposes each one when the next is asked for: `ParquetWriter.Write(path, csv.Schema, csv.ReadBatches().DisposeEach())` converts a file while holding a batch or so. Without it the batches read stay in memory until the garbage collector finds them: the one-call writes leave the batches to their caller, as before.
 
+### Fixed
+
+* `OrcWriter` wrote columns of Arrow's decimal32, decimal64 and decimal256 types as binary columns holding their raw bytes. It refuses them by name now, as it does other types that ORC files do not hold; cast them to decimal128, which is written as a decimal.
+* `AvroWriter` with a given schema (`WriterSchema`) that has a decimal column as plain `bytes` wrote the value's bytes lowest first. It writes them highest first, as Avro's decimals are.
+
 ## CSV and JSON
 
 ### Changed
