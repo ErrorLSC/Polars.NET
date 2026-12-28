@@ -27,6 +27,8 @@ module internal ArrowTypeKey =
         | :? DurationType as d -> $"Duration({unitKey d.Unit})"
         | :? Decimal128Type as d -> $"Decimal128({d.Precision}, {d.Scale})"
         | :? Decimal256Type as d -> $"Decimal256({d.Precision}, {d.Scale})"
+        | :? Decimal32Type as d -> $"Decimal32({d.Precision}, {d.Scale})"
+        | :? Decimal64Type as d -> $"Decimal64({d.Precision}, {d.Scale})"
         | :? FixedSizeBinaryType as f -> $"FixedSizeBinary({f.ByteWidth})"
         | :? MapType as m -> $"Map<{ofArrow m.KeyField.DataType}, {ofArrow m.ValueField.DataType}>"
         | :? ListType as l -> $"List<{ofArrow l.ValueDataType}>"
@@ -49,6 +51,8 @@ module internal ArrowTypeKey =
               | (:? Time32Type as x), (:? Time32Type as y) -> x.Unit = y.Unit
               | (:? Time64Type as x), (:? Time64Type as y) -> x.Unit = y.Unit
               | (:? DurationType as x), (:? DurationType as y) -> x.Unit = y.Unit
+              | (:? Decimal32Type as x), (:? Decimal32Type as y) -> x.Precision = y.Precision && x.Scale = y.Scale
+              | (:? Decimal64Type as x), (:? Decimal64Type as y) -> x.Precision = y.Precision && x.Scale = y.Scale
               | (:? Decimal128Type as x), (:? Decimal128Type as y) -> x.Precision = y.Precision && x.Scale = y.Scale
               | (:? Decimal256Type as x), (:? Decimal256Type as y) -> x.Precision = y.Precision && x.Scale = y.Scale
               | (:? FixedSizeBinaryType as x), (:? FixedSizeBinaryType as y) -> x.ByteWidth = y.ByteWidth

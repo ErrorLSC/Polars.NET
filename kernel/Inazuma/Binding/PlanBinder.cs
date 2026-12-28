@@ -1,5 +1,6 @@
 using Apache.Arrow;
 using Apache.Arrow.Types;
+using Kaminari.Sazanami.Arrow.TypeSystem;
 using Kaminari.Inazuma.Execution;
 using Kaminari.Samidare;
 using Kaminari.Samidare.IR;
@@ -823,8 +824,9 @@ internal sealed partial class PlanBinder
         }))]));
     }
 
+    // (Decimals of 32 and 64 bits a source gives in 128.)
     private static (string, int, string?) Column(LogicalField field, string node, Func<string, IArrowType, int> register) =>
-        field.DataType is LogicalType.Arrow { arrowType: var type } && StorageTypes.Carried(type) is not null
+        field.DataType is LogicalType.Arrow { arrowType: var type } && StorageTypes.Carried(type) is not null && ReferenceEquals(ArrowTypes.WithWideDecimals(type), type)
             ? (field.Name, register(field.Name, ValueTypes.ValueType(type)), null)
             : (field.Name, ExpressionBinder.None, $"{node} column '{field.Name}' of type {field.DataType.Display}");
 

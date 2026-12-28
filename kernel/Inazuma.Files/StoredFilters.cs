@@ -20,6 +20,9 @@ internal enum StoredKind
 
     /// <summary>Whole numbers, given as narrower ones: the same values.</summary>
     Integers,
+
+    /// <summary>Decimals of 32 or 64 bits, or values that hold some, given in 128 bits: the readers' filters do not compare them.</summary>
+    Decimals,
 }
 
 /// <summary>The values of the files behind a column that a table gives in another type.</summary>
@@ -53,7 +56,7 @@ internal static class StoredFilters
                 return Compared(column, b.op, literal.value, stored[column.name]);
             case ScalarExpr.Binary { left: ScalarExpr.Literal literal, right: ScalarExpr.Column column } b:
                 return Mirror(b.op) is { } op ? Compared(column, op, literal.value, stored[column.name]) : null;
-            case ScalarExpr.InList { expr: ScalarExpr.Column column } list when stored[column.name] is { IsFiner: false, Kind: not StoredKind.Spans } values:
+            case ScalarExpr.InList { expr: ScalarExpr.Column column } list when stored[column.name] is { IsFiner: false, Kind: not (StoredKind.Spans or StoredKind.Decimals) } values:
                 return values.Kind == StoredKind.Integers ? filter : Listed(list.source, values) is { } source ? ScalarExpr.NewInList(column, source, list.negated, list.nullsEqual) : null;
             default:
                 return Computed(filter, stored, holdsAll);
@@ -76,7 +79,7 @@ internal static class StoredFilters
     private static ScalarExpr? Compared(ScalarExpr column, BinaryOp op, LiteralValue value, StoredValues stored)
     {
         if (stored.Kind == StoredKind.Integers) return IsInteger(value) && Mirror(op) is not null ? ScalarExpr.NewBinary(op, column, ScalarExpr.NewLiteral(value)) : null;
-        if (stored.Kind == StoredKind.Spans || TicksOf(value) is not { } ticks || Mirror(op) is null) return null;
+        if (stored.Kind is StoredKind.Spans or StoredKind.Decimals || TicksOf(value) is not { } ticks || Mirror(op) is null) return null;
         if (!stored.IsFiner) return Beside(op, ticks);
         // A value is in the microsecond of `ticks`, or after it, where it is not before its start and before the next one's.
         if (ticks % TimeSpan.TicksPerMicrosecond != 0 || ticks > DateTime.MaxValue.Ticks - TimeSpan.TicksPerMicrosecond) return null;

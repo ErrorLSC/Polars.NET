@@ -99,7 +99,7 @@ internal sealed partial class ExpressionBinder
                 }
                 else
                 {
-                    if (!ListBlocks.HasExtreme(items) || ValueTypes.IsNarrowDecimal(item)) return null;
+                    if (!ListBlocks.HasExtreme(items)) return null;
                     return Made(e, item, [lists], target => new ListExtremeStep(target, lists, f.func.IsListMax), OwnDigits(item));
                 }
             }

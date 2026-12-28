@@ -107,6 +107,27 @@ internal static class ArrowTypes
     };
 
     /// <summary>
+    /// The type with its decimals of 32 and 64 bits, those inside lists, maps and structs too, as decimals of 128 bits of the same digits
+    /// (a dictionary of them as its values): the same object where it has none.
+    /// </summary>
+    public static IArrowType WithWideDecimals(IArrowType type)
+    {
+        return type switch
+        {
+            Decimal32Type or Decimal64Type when DecimalParameters(type) is var (precision, scale) => new Decimal128Type(precision, scale),
+            DictionaryType d => WithWideDecimals(d.ValueType) is var values && ReferenceEquals(values, d.ValueType) ? type : values,
+            ListType l => Wide(l.ValueField) is var item && ReferenceEquals(item, l.ValueField) ? type : new ListType(item),
+            LargeListType l => Wide(l.ValueField) is var item && ReferenceEquals(item, l.ValueField) ? type : new LargeListType(item),
+            FixedSizeListType l => Wide(l.ValueField) is var item && ReferenceEquals(item, l.ValueField) ? type : new FixedSizeListType(item, l.ListSize),
+            MapType m => (Wide(m.KeyField), Wide(m.ValueField)) is var (key, value) && ReferenceEquals(key, m.KeyField) && ReferenceEquals(value, m.ValueField) ? type : new MapType(key, value, m.KeySorted),
+            StructType s => (Field[])[.. s.Fields.Select(Wide)] is var fields && fields.Zip(s.Fields).All(static f => ReferenceEquals(f.First, f.Second)) ? type : new StructType(fields),
+            _ => type,
+        };
+
+        static Field Wide(Field field) => WithWideDecimals(field.DataType) is var wide && ReferenceEquals(wide, field.DataType) ? field : new(field.Name, wide, field.IsNullable, field.Metadata);
+    }
+
+    /// <summary>
     /// The item field of a list of any layout (list, large list, list view, large list view, fixed-size list); null for
     /// any other type, maps included.
     /// </summary>

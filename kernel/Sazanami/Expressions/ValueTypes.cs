@@ -19,15 +19,9 @@ internal static class ValueTypes
 
     public static bool IsFloating(IArrowType type) => type is HalfFloatType or FloatType or DoubleType;
 
-    /// <summary>Strings and binaries (all their layouts but the large ones), compared by their bytes.</summary>
+    /// <summary>Strings and binaries (all their layouts but the large ones), compared by their bytes. Decimals are none, though Arrow's types of them are fixed-size binaries.</summary>
     public static bool IsBytes(IArrowType type) =>
-        type is StringType or BinaryType or StringViewType or BinaryViewType or FixedSizeBinaryType and not (Decimal128Type or Decimal256Type);
-
-    /// <summary>
-    /// Decimals of 32 and 64 bits: fixed-size binaries to Arrow, and carried as such (<see cref="IsBytes"/>). Equal by their bytes where they are of one
-    /// scale; their order is not that of their bytes, and nothing that asks for it takes them.
-    /// </summary>
-    public static bool IsNarrowDecimal(IArrowType type) => type is Decimal32Type or Decimal64Type;
+        type is StringType or BinaryType or StringViewType or BinaryViewType or FixedSizeBinaryType and not (Decimal32Type or Decimal64Type or Decimal128Type or Decimal256Type);
 
     /// <summary><paramref name="type"/> as a batch of rows that were blocks keeps its values: strings and binaries as views, whatever layout they came in.</summary>
     public static IArrowType AsViews(IArrowType type) => type switch

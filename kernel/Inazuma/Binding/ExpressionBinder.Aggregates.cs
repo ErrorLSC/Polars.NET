@@ -151,7 +151,7 @@ internal sealed partial class ExpressionBinder
             return fraction is >= 0 and <= 1 && (method.IsLinear ? type is DoubleType : method.IsEquiprobable && (isNumber || type is Decimal128Type));
         if (kind.IsSum || kind.IsSumOrNull) return isNumber || type is BooleanType or Decimal128Type or DurationType;
         if (PlanBinder.IsOfBits(kind)) return type is IntegerType;
-        return PlanBinder.IsExtreme(kind) && StorageTypes.TryOf(type) is not (null or StorageType.Null) && !ValueTypes.IsNarrowDecimal(type);
+        return PlanBinder.IsExtreme(kind) && StorageTypes.TryOf(type) is not (null or StorageType.Null);
     }
 
     /// <summary>A register for what an aggregate of the stage before gives.</summary>

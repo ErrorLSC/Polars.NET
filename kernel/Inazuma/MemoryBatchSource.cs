@@ -1,8 +1,10 @@
 using System.Collections.Concurrent;
 using Apache.Arrow;
+using Apache.Arrow.Types;
 using Kaminari.Samidare;
 using Kaminari.Samidare.IR;
 using Kaminari.Sazanami.Arrow.Compute;
+using Kaminari.Sazanami.Arrow.TypeSystem;
 using Kaminari.Sazanami.Ordering;
 using Kaminari.Sazanami.Statistics;
 using Microsoft.FSharp.Collections;
@@ -106,7 +108,8 @@ internal sealed class MemoryBatchSource(string name, Schema schema, IReadOnlyLis
 
     public string Name => name;
 
-    public LogicalSchema Schema { get; } = new(ListModule.OfSeq(schema.FieldsList.Select(static f => new LogicalField(f.Name, LogicalType.NewArrow(f.DataType), f.IsNullable))));
+    // (The engine computes with decimals of 128 bits alone: narrower ones are given so.)
+    public LogicalSchema Schema { get; } = new(ListModule.OfSeq(schema.FieldsList.Select(static f => new LogicalField(f.Name, LogicalType.NewArrow(ArrowTypes.WithWideDecimals(f.DataType)), f.IsNullable))));
 
     public bool ChecksOrder => _order.Length > 0 && declaredOrder == DeclaredOrder.Check;
 
@@ -117,10 +120,10 @@ internal sealed class MemoryBatchSource(string name, Schema schema, IReadOnlyLis
             LazyInitializer.EnsureInitialized(ref _outOfOrder, () => new(OutOfOrder));
             if (_outOfOrder.Value is { } wrong) throw new InvalidDataException(wrong);
         }
-        return read.FromEnd ? new Backwards(Read(read.Columns), read.Columns, batches, read.SkipRows, read.MostRows ?? long.MaxValue) : new Batches(Read(read.Columns), read.Columns, batches, read.SkipRows);
+        return Wide(read.FromEnd ? new Backwards(Read(read.Columns), read.Columns, batches, read.SkipRows, read.MostRows ?? long.MaxValue) : new Batches(Read(read.Columns), read.Columns, batches, read.SkipRows));
     }
 
-    public IBatchStream Open(IReadOnlyList<int> columns) => new Batches(Read(columns), columns, batches, 0);
+    public IBatchStream Open(IReadOnlyList<int> columns) => Wide(new Batches(Read(columns), columns, batches, 0));
 
     public bool ReadsFromEnd => true;
 
@@ -140,6 +143,52 @@ internal sealed class MemoryBatchSource(string name, Schema schema, IReadOnlyLis
     public long? ExactRows => batches.Sum(static b => (long)b.Length);
 
     private Schema Read(IReadOnlyList<int> columns) => new([.. columns.Select(c => schema.FieldsList[c])], null);
+
+    private static IBatchStream Wide(IBatchStream rows) =>
+        rows.Schema.FieldsList.Any(static f => !ReferenceEquals(ArrowTypes.WithWideDecimals(f.DataType), f.DataType)) ? new WideDecimals(rows) : rows;
+
+    /// <summary>The batches of <paramref name="rows"/> with their decimals of 32 and 64 bits in 128.</summary>
+    private sealed class WideDecimals(IBatchStream rows) : IBatchStream
+    {
+        public Schema Schema { get; } = new([.. rows.Schema.FieldsList.Select(static f => new Field(f.Name, ArrowTypes.WithWideDecimals(f.DataType), f.IsNullable, f.Metadata))], null);
+
+        public ValueTask<RecordBatch?> ReadNextRecordBatchAsync(CancellationToken cancellationToken = default) => new(ReadNextRecordBatch(cancellationToken));
+
+        public RecordBatch? ReadNextRecordBatch(CancellationToken cancellationToken = default)
+        {
+            if (rows.ReadNextRecordBatch(cancellationToken) is not { } batch) return null;
+            var columns = new IArrowArray[batch.ColumnCount];
+            int made = 0;
+            try
+            {
+                for (; made < columns.Length; made++)
+                {
+                    // (By the type the batch's own column has, whatever the table says. What is converted is memory of its own; the rest is the batch's.)
+                    IArrowArray own = batch.Column(made);
+                    IArrowType wide = ArrowTypes.WithWideDecimals(own.Data.DataType);
+                    if (ReferenceEquals(wide, own.Data.DataType)) columns[made] = own;
+                    else if (ArrowWidening.TryCompile(own.Data.DataType, wide, default, Schema.FieldsList[made].Name, out ArrowConversion? conversion, out ArrowConversionError? error)) columns[made] = conversion.Convert(own);
+                    else throw new NotSupportedException(error.Message);
+                }
+            }
+            catch
+            {
+                for (int c = 0; c < made; c++)
+                {
+                    if (!ReferenceEquals(columns[c], batch.Column(c))) columns[c].Dispose();
+                }
+                batch.Dispose();
+                throw;
+            }
+            for (int c = 0; c < columns.Length; c++)
+            {
+                if (!ReferenceEquals(columns[c], batch.Column(c))) batch.Column(c).Dispose();
+            }
+            return new(Schema, columns, batch.Length);
+        }
+
+        public void Dispose() => rows.Dispose();
+    }
 
     /// <summary>The rows from the last to the first, turned round piece by piece as they are asked for, but for the last <paramref name="skip"/>, and no more of them than <paramref name="most"/>.</summary>
     private sealed class Backwards(Schema schema, IReadOnlyList<int> columns, IReadOnlyList<RecordBatch> batches, long skip, long most) : IBatchStream

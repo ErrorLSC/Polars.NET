@@ -218,6 +218,8 @@ batches (`IBatchStream`), read by awaiting or by waiting.
   query depends on the rows an expression is computed for. The kernels name the rows without a value; the step looks at
   them only then: a row filtered out before, or of a branch its conditional does not take, does not count. What is
   computed for a branch alone is not known outside of it (`Guard` in `ExpressionBinder.Decimals`).
+* **Decimals are of 128 bits.** A table gives its decimals of 32 and 64 bits, those inside lists, maps and structs too, in 128
+  (`ArrowTypes.WithWideDecimals`); a scan of a source that does not is refused, as one of Decimal256 is.
 * **Digits are proved when the plan is bound** where they can be: each decimal register knows how many digits its values
   have at most. A cast that changes no value is left out, so a product widened to the places of both operands is the
   product of the unscaled values, and a step that cannot fail needs no guard.

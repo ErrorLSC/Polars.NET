@@ -18,7 +18,7 @@ namespace Kaminari.Inazuma.Files;
 /// <param name="Column">The dataset's column it is.</param>
 /// <param name="Given">
 /// The type the table gives it in, where that is not the dataset's: times and lengths of time in microseconds, instants as the times they are in UTC where it has no zone,
-/// whole numbers as narrower ones, of which a value beyond the range fails the read.
+/// whole numbers as narrower ones, of which a value beyond the range fails the read. (Decimals of 32 and 64 bits are given in 128 without being asked for so.)
 /// </param>
 internal readonly record struct TableColumn(string Name, string Column, IArrowType? Given = null);
 
@@ -52,6 +52,11 @@ internal abstract class DatasetBatchSource : IBatchSource
     {
         Name = name;
         _columns = columns is null ? [.. dataset.FieldsList.Select(static f => new TableColumn(f.Name, f.Name))] : [.. columns];
+        // The engine computes with decimals of 128 bits alone.
+        foreach (ref TableColumn c in _columns.AsSpan())
+        {
+            if (c.Given is null && dataset.GetFieldByName(c.Column).DataType is var own && ArrowTypes.WithWideDecimals(own) is var wide && !ReferenceEquals(own, wide)) c = c with { Given = wide };
+        }
         _fields = [.. _columns.Select(c => dataset.GetFieldByName(c.Column) is var f && f.Name == c.Name && c.Given is null ? f : new Field(c.Name, c.Given ?? f.DataType, f.IsNullable, f.Metadata))];
         _renamed = _columns.All(static c => c.Name == c.Column) ? null : _columns.ToDictionary(static c => c.Name, static c => c.Column, StringComparer.Ordinal);
         _held = [.. _columns.Select(c => dataset.GetFieldByName(c.Column).DataType)];
@@ -120,7 +125,17 @@ internal abstract class DatasetBatchSource : IBatchSource
         Field[] fields = [.. places.Select((at, c) => read.Fields?[c] is null ? _fields[read.Columns[c]] : Named(reader.Schema.FieldsList[at], _fields[read.Columns[c]].Name))];
         // (Rows are counted, for messages, where the read gives all of them from its start on.)
         long? first = read.Filter is null && read.Tests.Count == 0 && !read.FromEnd ? read.SkipRows : null;
-        return new Batches(new Schema(fields, null), reader, places, [.. read.Columns.Select(c => _conversions[c])], [.. read.Columns.Select(c => _held[c])], Name, first);
+        var conversions = new ArrowConversion?[fields.Length];
+        for (int c = 0; c < fields.Length; c++)
+        {
+            conversions[c] = _conversions[read.Columns[c]];
+            // A struct read by some of its fields is converted as what is read of it.
+            if (read.Fields?[c] is null || conversions[c] is null) continue;
+            IArrowType wide = ArrowTypes.WithWideDecimals(fields[c].DataType);
+            conversions[c] = ReferenceEquals(wide, fields[c].DataType) ? null : ConversionOf(fields[c].DataType, wide, fields[c].Name);
+            fields[c] = new(fields[c].Name, wide, fields[c].IsNullable, fields[c].Metadata);
+        }
+        return new Batches(new Schema(fields, null), reader, places, conversions, [.. read.Columns.Select(c => _held[c])], Name, first);
     }
 
     // The test as the reader asks it: of the dataset's columns, as the files hold them.
@@ -152,6 +167,7 @@ internal abstract class DatasetBatchSource : IBatchSource
         TimestampType t => new(string.IsNullOrEmpty(t.Timezone) ? StoredKind.Times : StoredKind.Instants, t.Unit == TimeUnit.Nanosecond),
         DurationType d => new(StoredKind.Spans, d.Unit == TimeUnit.Nanosecond),
         IntegerType => new(StoredKind.Integers),
+        var other when !ReferenceEquals(ArrowTypes.WithWideDecimals(other), other) => new(StoredKind.Decimals),
         _ => throw new ArgumentException($"{type.Name} values are given as they are."),
     };
 
