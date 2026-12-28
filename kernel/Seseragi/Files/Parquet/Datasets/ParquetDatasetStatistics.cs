@@ -76,17 +76,18 @@ internal sealed class ParquetDatasetStatistics(ParquetDataset dataset) : ISource
         try
         {
             int read = Math.Min(groups.Length, MostSampled);
-            for (int s = 0; s < read; s++)
+            (int File, int Group)[] taken = [.. Enumerable.Range(0, read).Select(s => groups[(int)((2L * s + 1) * groups.Length / (2 * read))])];
+            // Row groups whose values lie apart, as numbers given out in turn do, need not be read to know that a sample would not stand for the others.
+            if (read < groups.Length && ColumnSample.LieApart([.. taken.Select(t => SpanOf(footers.Files[t.File], t.Group, column)).OfType<(double, double)>()])) return null;
+            foreach (var (f, g) in taken)
             {
-                var (f, g) = groups[(int)((2L * s + 1) * groups.Length / (2 * read))];
                 using ParquetFile file = DualMode.Sync(ParquetDataset.OpenFileAsync(dataset.Store, dataset.Files[f], footers.Files[f], dataset.Options.Decryption, useAsync: false, default));
                 if (file.Schema.GetFieldByName(column) is not { } own || !ColumnSample.Reads(own.DataType)) return null; // nulls alone, or values of another kind
                 using ParquetReader reader = file.OpenReader(new ParquetReadOptions { Columns = [column], RowGroups = [g], MaxDegreeOfParallelism = 1 });
                 batches.AddRange(reader.ReadBatches());
             }
             if (batches.Count == 0) return null;
-            ColumnSample sample = ColumnSample.Of([.. batches.Select(static b => b.Column(0))], Math.Max(footers.Rows, batches.Sum(static b => (long)b.Length)), out bool clustered);
-            return read < groups.Length && clustered ? null : sample;
+            return ColumnSample.OfPieces([.. batches.Select(static b => b.Column(0))], Math.Max(footers.Rows, batches.Sum(static b => (long)b.Length)), whole: read == groups.Length);
         }
         finally
         {
@@ -119,12 +120,37 @@ internal sealed class ParquetDatasetStatistics(ParquetDataset dataset) : ISource
         return new(read, (long)(rows * share), false);
     }
 
+    private static double Real(BoundOrder order, byte[] bound) => order.Stored == StoredBounds.Float ? BinaryPrimitives.ReadSingleLittleEndian(bound) : BinaryPrimitives.ReadDoubleLittleEndian(bound);
+
+    private static Int128 Whole(BoundOrder order, byte[] bound) => (order.Stored, order.Unsigned) switch
+    {
+        (StoredBounds.Int32, false) => BinaryPrimitives.ReadInt32LittleEndian(bound),
+        (StoredBounds.Int32, true) => BinaryPrimitives.ReadUInt32LittleEndian(bound),
+        (_, false) => BinaryPrimitives.ReadInt64LittleEndian(bound),
+        _ => BinaryPrimitives.ReadUInt64LittleEndian(bound),
+    };
+
+    // From the least to the greatest number of a column in a row group, where its footer says them.
+    private static (double Least, double Greatest)? SpanOf(ParquetMetadata footer, int group, string column)
+    {
+        if (footer.Schema.FirstOrDefault(e => e.Name == column) is not { } leaf || BoundOrder.Of(leaf) is not { } order
+            || footer.RowGroups[group].Columns.FirstOrDefault(c => c.Path.Count == 1 && c.Path[0] == column)?.Statistics is not { Min: { } min, Max: { } max } || !order.Usable(min) || !order.Usable(max)) return null;
+        (double Least, double Greatest)? span = order.Stored switch
+        {
+            StoredBounds.Float or StoredBounds.Double => (Real(order, min), Real(order, max)),
+            StoredBounds.Int32 or StoredBounds.Int64 => ((double)Whole(order, min), (double)Whole(order, max)),
+            _ => null,
+        };
+        return span is var (least, greatest) && double.IsFinite(least) && double.IsFinite(greatest) ? span : null;
+    }
+
     private Bounds? BoundsOf(string column) => _bounds.GetOrAdd(column, Fold);
 
     // The bounds of a column over every row group; null where the files do not tell.
     private Bounds? Fold(string column)
     {
-        if (!_footers.Value.All || dataset.Schema.GetFieldByName(column) is not { } field) return null;
+        // (A partition column's values are the paths': its lack in the footers does not say that they are null.)
+        if (!_footers.Value.All || dataset.PartitionSchema?.GetFieldIndex(column) >= 0 || dataset.Schema.GetFieldByName(column) is not { } field) return null;
         bool floating = field.DataType is FloatType or DoubleType;
         if (!floating && field.DataType is not (IntegerType or Date32Type)) return null;
         Int128? low = null, high = null;
@@ -169,16 +195,6 @@ internal sealed class ParquetDatasetStatistics(ParquetDataset dataset) : ISource
         return low is { } l && high is { } h ? new(Literal(l), Literal(h), share)
             : least is { } x && greatest is { } y ? new(LiteralValue.NewFloat64(x), LiteralValue.NewFloat64(y), share)
             : new(null, null, share);
-
-        static double Real(BoundOrder order, byte[] bound) => order.Stored == StoredBounds.Float ? BinaryPrimitives.ReadSingleLittleEndian(bound) : BinaryPrimitives.ReadDoubleLittleEndian(bound);
-
-        static Int128 Whole(BoundOrder order, byte[] bound) => (order.Stored, order.Unsigned) switch
-        {
-            (StoredBounds.Int32, false) => BinaryPrimitives.ReadInt32LittleEndian(bound),
-            (StoredBounds.Int32, true) => BinaryPrimitives.ReadUInt32LittleEndian(bound),
-            (_, false) => BinaryPrimitives.ReadInt64LittleEndian(bound),
-            _ => BinaryPrimitives.ReadUInt64LittleEndian(bound),
-        };
 
         static LiteralValue Literal(Int128 value) => value > long.MaxValue ? LiteralValue.NewUInt64((ulong)value) : LiteralValue.NewInt64((long)value);
     }

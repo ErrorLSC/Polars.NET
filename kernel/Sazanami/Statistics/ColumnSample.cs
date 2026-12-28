@@ -39,6 +39,43 @@ internal sealed record ColumnSample(double NullFraction, double Distinct, double
     /// </summary>
     public static ColumnSample Of(IReadOnlyList<IArrowArray> pieces, long rows) => Of(pieces, rows, out _);
 
+    /// <summary>
+    /// The sample of a column of <paramref name="rows"/> rows out of <paramref name="pieces"/> taken from places apart, or of the <paramref name="whole"/> of it; null where
+    /// they do not stand for the rows between them, their values coming in stretches (<see cref="Of(IReadOnlyList{IArrowArray}, long, out bool)"/>).
+    /// </summary>
+    public static ColumnSample? OfPieces(IReadOnlyList<IArrowArray> pieces, long rows, bool whole)
+    {
+        if (!whole && LieApart(pieces)) return null;
+        ColumnSample sample = Of(pieces, rows, out bool clustered);
+        return !whole && clustered ? null : sample;
+    }
+
+    /// <summary>
+    /// Whether numbers of pieces of a column, each from a least to a greatest one, come in stretches: drawn alike each piece spans about what all of them do.
+    /// </summary>
+    public static bool LieApart(ReadOnlySpan<(double Least, double Greatest)> pieces)
+    {
+        if (pieces.Length < 2) return false;
+        double least = double.PositiveInfinity, greatest = double.NegativeInfinity, spans = 0;
+        foreach (var (low, high) in pieces) (least, greatest, spans) = (Math.Min(least, low), Math.Max(greatest, high), spans + (high - low));
+        return greatest > least && spans < (greatest - least) * pieces.Length / 2;
+    }
+
+    // The same by a few numbers of each piece, before all are looked at: a column in stretches is told at a small part of the cost.
+    private static bool LieApart(IReadOnlyList<IArrowArray> pieces)
+    {
+        const int Few = 64;
+        Span<int> places = stackalloc int[Few];
+        List<(double, double)> spans = [];
+        foreach (IArrowArray piece in pieces)
+        {
+            int count = Math.Min(Few, piece.Length);
+            for (int i = 0; i < count; i++) places[i] = (int)((2L * i + 1) * piece.Length / (2 * count));
+            if (Look(piece, places[..count], 0, null) is { Least: var least, Greatest: var greatest } && least <= greatest) spans.Add((least, greatest));
+        }
+        return LieApart(CollectionsMarshal.AsSpan(spans));
+    }
+
     /// <summary>The same, and whether the pieces, taken from places apart, have hardly any values in common.</summary>
     /// <param name="pieces">The pieces.</param>
     /// <param name="rows">The rows of the whole column.</param>
@@ -100,9 +137,7 @@ internal sealed record ColumnSample(double NullFraction, double Distinct, double
         if (pieces.Length < 2) return true;
         if (pieces.All(p => spans[p].Least <= spans[p].Greatest))
         {
-            // Drawn alike each spans about what all of them do.
-            double all = pieces.Max(p => spans[p].Greatest) - pieces.Min(p => spans[p].Least);
-            return all > 0 && pieces.Sum(p => spans[p].Greatest - spans[p].Least) < all * pieces.Length / 2;
+            return LieApart([.. pieces.Select(p => (spans[p].Least, spans[p].Greatest))]);
         }
         // Texts: frequent ones are met again.
         ulong anywhere = 0;
@@ -117,8 +152,8 @@ internal sealed record ColumnSample(double NullFraction, double Distinct, double
     /// <summary>What was met in a piece: how many values, and of the finite numbers among them the least and the greatest (the wrong way round where there is none).</summary>
     private readonly record struct Range(int Values, double Least = double.PositiveInfinity, double Greatest = double.NegativeInfinity);
 
-    // The values of a piece at some places.
-    private static Range Look(IArrowArray piece, ReadOnlySpan<int> places, int number, Seen seen)
+    // The values of a piece at some places; of numbers their span alone without `seen`.
+    private static Range Look(IArrowArray piece, ReadOnlySpan<int> places, int number, Seen? seen)
     {
         return piece switch
         {
@@ -134,11 +169,11 @@ internal sealed record ColumnSample(double NullFraction, double Distinct, double
             FloatArray a => Numbers(a, a.Values, places, number, seen),
             DoubleArray a => Numbers(a, a.Values, places, number, seen),
             _ when piece.Data.DataType is Decimal128Type d => Numbers(piece, MemoryMarshal.Cast<byte, Int128>(piece.Data.Buffers[1].Span)[piece.Data.Offset..], places, number, seen, Math.Pow(10, d.Scale)),
-            StringArray or StringViewArray => Texts(piece, places, number, seen),
+            StringArray or StringViewArray when seen is not null => Texts(piece, places, number, seen),
             _ => default,
         };
 
-        static Range Numbers<T>(IArrowArray piece, ReadOnlySpan<T> values, ReadOnlySpan<int> places, int number, Seen seen, double unit = 1) where T : unmanaged, INumberBase<T>
+        static Range Numbers<T>(IArrowArray piece, ReadOnlySpan<T> values, ReadOnlySpan<int> places, int number, Seen? seen, double unit = 1) where T : unmanaged, INumberBase<T>
         {
             int met = 0;
             double least = double.PositiveInfinity, greatest = double.NegativeInfinity;
@@ -149,7 +184,7 @@ internal sealed record ColumnSample(double NullFraction, double Distinct, double
                 double value = double.CreateTruncating(values[row]) / unit;
                 if (double.IsFinite(value)) (least, greatest) = (Math.Min(least, value), Math.Max(greatest, value));
                 // (Zeros of either sign are one value, and so is every NaN.)
-                seen.Add(BitConverter.DoubleToUInt64Bits(value == 0 ? 0 : double.IsNaN(value) ? double.NaN : value), number, row);
+                seen?.Add(BitConverter.DoubleToUInt64Bits(value == 0 ? 0 : double.IsNaN(value) ? double.NaN : value), number, row);
             }
             return new(met, least, greatest);
         }
