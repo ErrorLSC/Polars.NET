@@ -23,6 +23,12 @@ internal static class ValueTypes
     public static bool IsBytes(IArrowType type) =>
         type is StringType or BinaryType or StringViewType or BinaryViewType or FixedSizeBinaryType and not (Decimal128Type or Decimal256Type);
 
+    /// <summary>
+    /// Decimals of 32 and 64 bits: fixed-size binaries to Arrow, and carried as such (<see cref="IsBytes"/>). Equal by their bytes where they are of one
+    /// scale; their order is not that of their bytes, and nothing that asks for it takes them.
+    /// </summary>
+    public static bool IsNarrowDecimal(IArrowType type) => type is Decimal32Type or Decimal64Type;
+
     /// <summary><paramref name="type"/> as a batch of rows that were blocks keeps its values: strings and binaries as views, whatever layout they came in.</summary>
     public static IArrowType AsViews(IArrowType type) => type switch
     {
@@ -46,6 +52,11 @@ internal static class ValueTypes
         (Time64Type x, Time64Type y) => x.Unit == y.Unit,
         (DurationType x, DurationType y) => x.Unit == y.Unit,
         (Decimal128Type x, Decimal128Type y) => x.Scale == y.Scale,
+        (Decimal32Type x, Decimal32Type y) => x.Scale == y.Scale,
+        (Decimal64Type x, Decimal64Type y) => x.Scale == y.Scale,
+        (Decimal256Type x, Decimal256Type y) => x.Scale == y.Scale,
+        // (A decimal and a binary of its width are not one type.)
+        (FixedSizeBinaryType x, FixedSizeBinaryType y) when x.TypeId != y.TypeId => false,
         (FixedSizeBinaryType x, FixedSizeBinaryType y) => x.ByteWidth == y.ByteWidth,
         // Lists, maps and structs by what they are made of, all the way down.
         (NestedType x, NestedType y) => Arrow.TypeSystem.ArrowTypes.SameType(x, y),

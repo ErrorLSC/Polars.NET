@@ -282,7 +282,7 @@ internal sealed partial class PlanBinder
                 ScalarExpr ofItems = ScalarExpr.NewAggregation(kind, FSharpOption<ScalarExpr>.Some(ScalarExpr.NewColumn("")), false);
                 return Of(ScalarFunction.ListGet, ScalarExpr.NewFunction(ScalarFunction.ListEval, ListModule.OfArray([Values(), ofItems]), LogicalTypes.ListOfUnknown), ScalarExpr.NewLiteral(LiteralValue.NewInt64(0)));
             }
-            if (!IsExtreme(kind) || StorageTypes.TryOf(type) is null or StorageType.Null) return null;
+            if (!IsExtreme(kind) || StorageTypes.TryOf(type) is null or StorageType.Null || ValueTypes.IsNarrowDecimal(type)) return null;
             bool greatest = Extrema.IsGreatest(kind);
             // Among numbers a list's extreme takes a NaN only where it has nothing else.
             if (!ValueTypes.IsFloating(type) || kind.IsMax || kind.IsMinNanLargest) return Of(greatest ? ScalarFunction.ListMax : ScalarFunction.ListMin, Values());

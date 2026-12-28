@@ -402,11 +402,13 @@ module internal FilterLowering =
               Int64Type.Default; UInt64Type.Default; FloatType.Default; DoubleType.Default ]
             |> List.tryFind (fun c -> FilterShapes.castKeepsValues a c && FilterShapes.castKeepsValues b c)
 
-    /// Whether two byte types compare by their bytes: strings with strings, binaries with binaries (any layout).
-    let private bytesAlike (a: IArrowType) (b: IArrowType) : bool =
+    /// Whether two byte types compare by their bytes: strings with strings, binaries with binaries (any layout). Decimals of 32 and 64 bits, which
+    /// Arrow has as binaries, are equal by them where they are of one scale; their order is not that of their bytes.
+    let private bytesAlike (c: CompareOp) (a: IArrowType) (b: IArrowType) : bool =
         let stringy (t: IArrowType) = t :? StringType || t :? StringViewType
         let binary (t: IArrowType) = t :? BinaryType || t :? BinaryViewType || (t :? FixedSizeBinaryType && ValueTypes.IsBytes t)
-        stringy a && stringy b || binary a && binary b
+        if ValueTypes.IsNarrowDecimal a || ValueTypes.IsNarrowDecimal b then (c = CompareOp.Eq || c = CompareOp.NotEq) && ValueTypes.Same(a, b)
+        else stringy a && stringy b || binary a && binary b
 
     /// `left op right` over computed values (CompareOp; `nullsEqual` with Eq), or None.
     let private compareValues (columns: Columns) (schema: Schema) (c: CompareOp) (nullsEqual: bool) (left: ScalarExpr) (right: ScalarExpr) : FilterNode option =
@@ -414,7 +416,7 @@ module internal FilterLowering =
         match typing schema left, typing schema right with
         | Typing.Of a, Typing.Of b when (a :? BooleanType && b :? BooleanType) || ValueTypes.IsBytes a && ValueTypes.IsBytes b ->
             // Booleans and bytes: column with column.
-            if (a :? BooleanType) || bytesAlike a b then
+            if (a :? BooleanType) || bytesAlike c a b then
                 match lowerValue columns schema a left, lowerValue columns schema b right with
                 | Some(:? ValueNode.Column as l), Some(:? ValueNode.Column as r) -> Some(node l r)
                 | _ -> None
