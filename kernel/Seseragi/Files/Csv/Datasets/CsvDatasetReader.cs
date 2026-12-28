@@ -20,7 +20,7 @@ namespace Kaminari.Seseragi.Files.Csv;
 /// <item>The dataset's options decide how the files are written and the columns: the read options'
 /// <see cref="CsvReadOptions.Schema"/> and <see cref="CsvReadOptions.SchemaOverrides"/> must be null; what describes the
 /// files (separator, quote, header, skips, null values, encoding, inference …) is the dataset's
-/// <see cref="CsvDatasetOptions.Format"/>, the read options' is not used.</item>
+/// (<see cref="CsvDatasetOptions"/>), the read options' is not used but <see cref="CsvReadOptions.IgnoreErrors"/>, which either may say.</item>
 /// <item><see cref="CsvReadOptions.Columns"/> names the dataset's columns (all of them when null): columns from files
 /// and partition columns. Batches hold the columns from files in the dataset's order (a partition column of the same
 /// name in its place, holding the path's value), then the other partition columns, then the file path.</item>
@@ -212,10 +212,10 @@ public sealed class CsvDatasetReader : IDisposable, IAsyncDisposable, IDatasetBa
     /// The options file <paramref name="index"/> is read with: the dataset's way of writing it, this read's batches and
     /// threads; its columns and filter decided by its names (<see cref="Resolve"/>).
     /// </summary>
-    private CsvReadOptions FileOptions(int index, FileState state, bool forceAfter) => _dataset.Options.Format with
+    private CsvReadOptions FileOptions(int index, FileState state, bool forceAfter) => _dataset.Options.FileOptions() with
     {
         // Ignoring case, a header name takes the dataset's column it matches (exactly first).
-        MembersByName = _dataset.Options.Format.MembersByName || _dataset.Options.CaseInsensitiveNames,
+        MembersByName = _dataset.Options.MembersByName || _dataset.Options.CaseInsensitiveNames,
         Schema = null,
         SchemaOverrides = null,
         Columns = null,
@@ -224,13 +224,13 @@ public sealed class CsvDatasetReader : IDisposable, IAsyncDisposable, IDatasetBa
         MaxRows = null,
         RowIndexColumn = state.CountOnly ? null : _shape.NumbersColumn,
         RowIndexOffset = 0,
-        IgnoreErrors = _options.IgnoreErrors,
+        IgnoreErrors = _options.IgnoreErrors || _dataset.Options.IgnoreErrors,
         BatchSize = _options.BatchSize,
         MaxDegreeOfParallelism = _options.MaxDegreeOfParallelism,
         MemoryMap = _options.MemoryMap,
         UnitBytes = _options.UnitBytes,
         Dataset = new CsvDatasetColumns(_dataset.FileSchema, _dataset.Options.IgnoreExtraColumns, _dataset.InferredFrom,
-            names => Resolve(index, names, state, forceAfter), ByPosition: !_dataset.Options.Format.HasHeader && _dataset.Options.Schema is not null),
+            names => Resolve(index, names, state, forceAfter), ByPosition: !_dataset.Options.HasHeader && _dataset.Options.Schema is not null),
     };
 
     /// <summary>

@@ -1,5 +1,6 @@
 using System.IO.Compression;
 using System.Text;
+using System.Reflection;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Samidare.IR;
@@ -193,7 +194,7 @@ public sealed class CsvDatasetTests : IDisposable
     public void Overrides_TypeInferredColumns()
     {
         AB();
-        var options = new CsvDatasetOptions { Format = new CsvReadOptions { SchemaOverrides = new Dictionary<string, IArrowType> { ["x"] = DoubleType.Default } } };
+        var options = new CsvDatasetOptions { SchemaOverrides = new Dictionary<string, IArrowType> { ["x"] = DoubleType.Default } };
         Assert.Equal(("x:f64,y:str | 1 | \"a\" | 2 | \"b\" | 3 | \"c\" | 4 | \"d\""), (Show("d/*.csv", options)));
     }
 
@@ -210,7 +211,7 @@ public sealed class CsvDatasetTests : IDisposable
     {
         Write("h/a.csv", "1,a\n");
         Write("h/b.csv", "2,b\n");
-        var options = new CsvDatasetOptions { Format = new CsvReadOptions { HasHeader = false } };
+        var options = new CsvDatasetOptions { HasHeader = false };
         Assert.Equal(("column_1:i64,column_2:str | 1 | \"a\" | 2 | \"b\""), (Show("h/*.csv", options)));
         Write("h2/a.csv", "1,a\n");
         Write("h2/b.csv", "2\n");
@@ -225,14 +226,14 @@ public sealed class CsvDatasetTests : IDisposable
         Write("hp/b.csv", "2,b\n");
         var schema = new Schema([new Field("id", Int32Type.Default, true), new Field("name", StringType.Default, true)], null);
         Assert.Equal("id:i32,name:str | 1 | \"a\" | 2 | \"b\"",
-            Show("hp/*.csv", new CsvDatasetOptions { Schema = schema, Format = new CsvReadOptions { HasHeader = false } }));
+            Show("hp/*.csv", new CsvDatasetOptions { Schema = schema, HasHeader = false }));
     }
 
     [Fact]
     public void OverridesOfColumnsTheFilesLack_ArePassedOver_AsOneFilesReaderDoes()
     {
         AB();
-        var options = new CsvDatasetOptions { Format = new CsvReadOptions { SchemaOverrides = new Dictionary<string, IArrowType> { ["nope"] = DoubleType.Default } } };
+        var options = new CsvDatasetOptions { SchemaOverrides = new Dictionary<string, IArrowType> { ["nope"] = DoubleType.Default } };
         Assert.StartsWith("x:i64,y:str", Show("d/*.csv", options));
     }
 
@@ -292,7 +293,7 @@ public sealed class CsvDatasetTests : IDisposable
     public void InferenceOff_ReadsStrings()
     {
         AB();
-        Assert.StartsWith("x:str,y:str", Show("d/*.csv", new CsvDatasetOptions { Format = new CsvReadOptions { InferSchemaLength = 0 } }));
+        Assert.StartsWith("x:str,y:str", Show("d/*.csv", new CsvDatasetOptions { InferSchemaLength = 0 }));
     }
 
     // ---------------------------------------------------------------- per file, across files
@@ -302,11 +303,11 @@ public sealed class CsvDatasetTests : IDisposable
     {
         Write("sk/a.csv", "junk\nx,y\nskip,me\n1,a\n");
         Write("sk/b.csv", "junk\nx,y\nskip,me\n3,c\n");
-        var options = new CsvDatasetOptions { Format = new CsvReadOptions { SkipRows = 1, SkipRowsAfterHeader = 1 } };
+        var options = new CsvDatasetOptions { SkipRows = 1, SkipRowsAfterHeader = 1 };
         Assert.Equal(("x:i64,y:str | 1 | \"a\" | 3 | \"c\""), (Show("sk/*.csv", options)));
         Write("c/a.csv", "#c\nx,y\n1,a\n");
         Write("c/b.csv", "x,y\n#c\n3,c\n");
-        Assert.Equal(("x:i64,y:str | 1 | \"a\" | 3 | \"c\""), (Show("c/*.csv", new CsvDatasetOptions { Format = new CsvReadOptions { CommentPrefix = "#" } })));
+        Assert.Equal(("x:i64,y:str | 1 | \"a\" | 3 | \"c\""), (Show("c/*.csv", new CsvDatasetOptions { CommentPrefix = "#" })));
     }
 
     [Fact]
@@ -413,5 +414,44 @@ public sealed class CsvDatasetTests : IDisposable
         foreach (int threads in (int[])[2, 8])
             foreach (int unit in (int[])[1, 64, 4096])
                 Assert.Equal(whole, Show(dataset, new CsvReadOptions { MaxDegreeOfParallelism = threads, UnitBytes = unit, BatchSize = 37 }));
+    }
+
+    /// <summary>What files and one file say of how they are written has the same defaults, and all of it reaches the reader of each file.</summary>
+    [Fact]
+    public void TheFormatOfFiles_IsThatOfOne()
+    {
+        CsvReadOptions one = new();
+        CsvDatasetOptions many = new();
+        PropertyInfo[] format = typeof(ICsvFormat).GetProperties();
+        Assert.All(format, p => Assert.Equal(p.GetValue(one), p.GetValue(many)));
+        foreach (PropertyInfo p in format)
+        {
+            object other = p.GetValue(one) switch
+            {
+                bool b => !b,
+                char => ';',
+                long => 7L,
+                int => 7,
+                CsvInvalidText => CsvInvalidText.Replace,
+                null when p.PropertyType == typeof(char?) => ';',
+                null when p.PropertyType == typeof(string) => "x",
+                null when p.PropertyType == typeof(IReadOnlyList<string>) => (string[])["x"],
+                null when p.PropertyType == typeof(Encoding) => Encoding.Latin1,
+                null when p.PropertyType == typeof(IReadOnlyDictionary<string, IArrowType>) => new Dictionary<string, IArrowType>(),
+                var value => throw new InvalidOperationException($"{p.Name}: another value than {value}?"),
+            };
+            CsvDatasetOptions changed = new();
+            typeof(CsvDatasetOptions).GetProperty(p.Name)!.SetValue(changed, other);
+            Assert.Equal(other, p.GetValue(changed.FileOptions()));
+        }
+    }
+
+    [Fact]
+    public void AValueOfAnotherType_IsNullWhereTheOptionsSaySo()
+    {
+        Write("bad/a.csv", "x,y\n1,a\nq,b\n");
+        var schema = new Schema([new Field("x", Int64Type.Default, true), new Field("y", StringType.Default, true)], null);
+        Assert.Throws<CsvValueException>(() => Show("bad/*.csv", new CsvDatasetOptions { Schema = schema }));
+        Assert.Equal("x:i64,y:str | 1 | \"a\" | null | \"b\"", Show("bad/*.csv", new CsvDatasetOptions { Schema = schema, IgnoreErrors = true }));
     }
 }

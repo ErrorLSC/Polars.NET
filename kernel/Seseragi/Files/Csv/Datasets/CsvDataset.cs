@@ -14,7 +14,7 @@ namespace Kaminari.Seseragi.Files.Csv;
 /// Delimited text files (CSV, TSV, …) read as one table: files named, directories (every file below them), globs
 /// (<c>*</c>, <c>?</c>, <c>[...]</c>, <c>**</c> as a whole segment), or a list of files known beforehand, from the local
 /// file system or a store (<see cref="DatasetOptions.Store"/>); gzip, zlib and zstd files are decompressed as they are
-/// read. Every file is written alike (<see cref="CsvDatasetOptions.Format"/>: its header, skips and comments are its
+/// read. Every file is written alike (<see cref="CsvDatasetOptions"/>: its header, skips and comments are its
 /// own). The columns are given, or inferred from the first records of the first files, united by name
 /// (<see cref="CsvDatasetOptions"/>). Partition columns come from <c>key=value</c> directories
 /// (<see cref="DatasetOptions.Partitioning"/>).
@@ -166,7 +166,7 @@ public sealed class CsvDataset : IDisposable, IAsyncDisposable
         {
             IgnoreExtraColumns = true,
             AllowMissingColumns = allowMissingColumns ?? Options.AllowMissingColumns,
-            Format = Options.Format with { MembersByName = true },
+            MembersByName = true,
         };
         return new CsvDataset(Store, options, [.. Files], Versions, schema, inferredFrom: 0, Partitions);
     }
@@ -218,7 +218,7 @@ public sealed class CsvDataset : IDisposable, IAsyncDisposable
             {
                 foreach (CsvHead head in heads) head.Dispose();
             }
-            inferredFrom = options.Format.InferSchemaLength ?? int.MaxValue;
+            inferredFrom = options.InferSchemaLength ?? int.MaxValue;
         }
         Partitions? partitions = DatasetFiles.PartitionsOf(files, options, hiveStart, schema);
         DatasetShape.CheckDefaults(options, partitions, schema, files);
@@ -271,7 +271,7 @@ public sealed class CsvDataset : IDisposable, IAsyncDisposable
         IRandomAccess source = await DatasetFiles.OpenAsync(store, file, versions, index, ct).ConfigureAwait(false);
         try
         {
-            return await CsvReader.HeadAsync(source, options.Format, mappable: true, useAsync, ct).ConfigureAwait(false);
+            return await CsvReader.HeadAsync(source, options.FileOptions(), mappable: true, useAsync, ct).ConfigureAwait(false);
         }
         catch (Exception e) when (Named(file.Path, e) is { } named)
         {
@@ -336,24 +336,23 @@ public sealed class CsvDataset : IDisposable, IAsyncDisposable
             }
             root.AbsorbRecords(inference);
         }
-        CsvReadOptions format = options.Format;
         if (names.Count == 0)
         {
             // Empty files read as an empty frame when asked (as one file reads), else refused.
-            if (!format.RaiseIfEmpty) return new Schema([], null);
+            if (!options.RaiseIfEmpty) return new Schema([], null);
             throw new CsvFormatException("The dataset's files hold no columns to infer (give a schema, or RaiseIfEmpty = false to read them as an empty frame).");
         }
-        IArrowType text = format.ViewTypes ? StringViewType.Default : StringType.Default;
+        IArrowType text = options.ViewTypes ? StringViewType.Default : StringType.Default;
         Dictionary<string, Field> inferred = new(StringComparer.Ordinal);
         if (root is not null)
         {
             string[] rootNames = new string[root.Columns];
             foreach ((string name, int c) in rootColumn) rootNames[c] = name;
-            foreach (Field field in root.Finish(rootNames, format.ViewTypes).Fields) inferred[field.Name] = field;
+            foreach (Field field in root.Finish(rootNames, options.ViewTypes).Fields) inferred[field.Name] = field;
         }
         Field[] fields = [.. names.Select(n => inferred.TryGetValue(n, out Field? f) ? f : new Field(n, text, true))];
         // Overrides of names the files do not have are passed over, as one file's reader passes them over.
-        if (format.SchemaOverrides is { } overrides)
+        if (options.SchemaOverrides is { } overrides)
             fields = [.. fields.Select(f => overrides.TryGetValue(f.Name, out IArrowType? t) ? new Field(f.Name, t, true) : f)];
         return new Schema(fields, null);
 

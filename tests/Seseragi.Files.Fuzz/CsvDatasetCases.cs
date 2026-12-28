@@ -93,9 +93,8 @@ internal sealed class CsvDatasetCases : IFuzzCases
             if (partitioned) traits.Add("partitioned");
 
             // The dataset's options.
-            var datasetOptions = new CsvDatasetOptions
+            var datasetOptions = Written(options) with
             {
-                Format = options with { Schema = null, Columns = null, Filter = null, FilterRows = false, MaxRows = null, RowIndexColumn = null, RowIndexOffset = 0 },
                 Schema = options.Schema,
                 AllowMissingColumns = random.Next(3) == 0,
                 IgnoreExtraColumns = random.Next(3) == 0,
@@ -139,7 +138,7 @@ internal sealed class CsvDatasetCases : IFuzzCases
             var actual = Read(candidate, datasetOptions, candidateRead, subset);
             if (subset is not null) traits.Add("subset");
             if (Environment.GetEnvironmentVariable("CSV_DATASET_DUMP") is { Length: > 0 } dumped)
-                File.WriteAllText(Path.Combine(dumped, "options.txt"), $"{datasetOptions}\n{datasetOptions.Format}\n{candidateRead}\n{string.Join(",", candidate.ListAsync("d", true).ToBlockingEnumerable().Select(f => f.Path))}");
+                File.WriteAllText(Path.Combine(dumped, "options.txt"), $"{datasetOptions}\n{candidateRead}\n{string.Join(",", candidate.ListAsync("d", true).ToBlockingEnumerable().Select(f => f.Path))}");
             string described = $"{files} files{(partitioned ? " partitioned" : "")}, threads {candidateRead.MaxDegreeOfParallelism}, unit {candidateRead.UnitBytes}, " +
                 $"batch {candidateRead.BatchSize}, max {read.MaxRows}, index {read.RowIndexColumn is not null}, filter {read.Filter is not null}, " +
                 $"columns {(subset is null ? "all" : string.Join(";", subset))}, missing {datasetOptions.AllowMissingColumns}, extra {datasetOptions.IgnoreExtraColumns}, inferred {datasetOptions.InferSchemaFiles}";
@@ -201,6 +200,14 @@ internal sealed class CsvDatasetCases : IFuzzCases
 
     // The dataset read: the schema's names and the rows, or the refusal (anything else escapes as a finding). With
     // `pick`, a random subset of the columns is read (given back, for the other read).
+    /// <summary>The options of files written as <paramref name="options"/> say.</summary>
+    private static CsvDatasetOptions Written(CsvReadOptions options)
+    {
+        CsvDatasetOptions written = new();
+        foreach (System.Reflection.PropertyInfo said in typeof(ICsvFormat).GetProperties()) typeof(CsvDatasetOptions).GetProperty(said.Name)!.SetValue(written, said.GetValue(options));
+        return written;
+    }
+
     private static (string[]? Schema, List<string>? Rows, Exception? Error) Read(IFileStore store, CsvDatasetOptions options, CsvReadOptions read, bool pick, out string[]? subset)
     {
         subset = null;

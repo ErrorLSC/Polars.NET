@@ -6,7 +6,7 @@ using Kaminari.Seseragi.Files.IO;
 namespace Kaminari.Seseragi.Files.Csv;
 
 /// <summary>How <see cref="CsvReader"/> reads delimited text.</summary>
-public sealed record CsvReadOptions
+public sealed record CsvReadOptions : ICsvFormat
 {
     /// <summary>The default rows per record batch.</summary>
     public const int DefaultBatchSize = 65_536;

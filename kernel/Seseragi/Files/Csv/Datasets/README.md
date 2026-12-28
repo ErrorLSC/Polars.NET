@@ -18,8 +18,9 @@ batches against the dataset's, dataset writing) is the package's `Datasets` fold
 
 ## Opening
 
-* **Every file is written alike**: `CsvDatasetOptions.Format` (a `CsvReadOptions`) says how, header, skips and comments
-  being each file's own. Its `Schema` must be null: the dataset's columns are `DatasetOptions.Schema`.
+* **Every file is written alike**: `CsvDatasetOptions` says how (separator, quote, null values, …: the names and defaults of
+  `CsvReadOptions`, kept together by `ICsvFormat`), header, skips and comments being each file's own. With `IgnoreErrors` a value
+  its column cannot hold is a null.
 * **Columns.** Given, or inferred from the first records of the first `InferSchemaFiles` files (every file with
   `UnionByName`), their heads read side by side and united as if the files were one: integers with floats are floats,
   dates with datetimes datetimes, other mixes strings; `SchemaOverrides` then apply. A file's columns are matched by name
@@ -38,7 +39,7 @@ batches against the dataset's, dataset writing) is the package's `Datasets` fold
   `MaxFilesInFlight`), requests to a remote store bounded apart (`MaxRequestsInFlight`, those of the files read first let
   in first). A compressed file is read in order, its units found as it is read.
 * **What the read options decide**: the columns (the dataset's, partition columns included), the filter, the rows, the
-  row index, batches and threads. What describes the files is the dataset's `Format`; the read options' `Schema` and
+  row index, batches and threads. What describes the files is the dataset's options; the read options' `Schema` and
   `SchemaOverrides` must be null.
 * **Filters.** Conjuncts over partition columns decide which files are read (the others are not opened); with
   `FilterRows` the rest filter each file's rows as they are decoded, partition columns replaced by the file's values.

@@ -169,8 +169,12 @@ public static class ManagedCsv
 
     // ================================================================= options
 
-    /// <summary>How the files are written and read (the given types put in by the dataset or the reader).</summary>
-    private static CsvReadOptions Format(CsvScanArgs a, IReadOnlyDictionary<string, Apache.Arrow.Types.IArrowType>? overrides) => new()
+    /// <summary>How one input is written and read (the given types put in by the reader): as a dataset's files are.</summary>
+    private static CsvReadOptions Format(CsvScanArgs a, IReadOnlyDictionary<string, Apache.Arrow.Types.IArrowType>? overrides) =>
+        FilesOptions(a, overrides).FileOptions() with { MaxDegreeOfParallelism = Threads(a), LeaveOpen = true };
+
+    /// <summary>How files are written and read.</summary>
+    private static CsvDatasetOptions FilesOptions(CsvScanArgs a, IReadOnlyDictionary<string, Apache.Arrow.Types.IArrowType>? overrides) => new()
     {
         Separator = a.Separator,
         Quote = a.QuoteChar is null or '\0' ? null : a.QuoteChar,
@@ -194,8 +198,6 @@ public static class ManagedCsv
         InferSchemaLength = a.InferSchemaLength switch { null => null, > WholeInputFrom => null, var n => (int)n.Value },
         RaiseIfEmpty = a.RaiseIfEmpty,
         IgnoreErrors = a.IgnoreErrors,
-        MaxDegreeOfParallelism = Threads(a),
-        LeaveOpen = true,
         Names = PublicNames,
     };
 
@@ -212,10 +214,9 @@ public static class ManagedCsv
         offset <= uint.MaxValue ? (uint)offset : throw new ArgumentOutOfRangeException(nameof(offset), offset, "The row index starts past what UInt32 holds.");
 
     /// <summary>A dataset's options: the files' format, the types given, inference over the first files, extra columns.</summary>
-    private static CsvDatasetOptions DatasetOptions(CsvScanArgs a, GivenTypes given, IFileStore? store) => new()
+    private static CsvDatasetOptions DatasetOptions(CsvScanArgs a, GivenTypes given, IFileStore? store) => FilesOptions(a, given.Overrides) with
     {
         Store = store,
-        Format = Format(a, given.Overrides),
         Schema = given.Schema,
         InferSchemaFiles = a.InferSchemaFiles switch { null or ulong.MaxValue => 10, 0 => 0, var n => (int)Math.Min(n.Value, int.MaxValue) },
         AllowMissingColumns = a.AllowMissingColumns,
@@ -292,7 +293,7 @@ public static class ManagedCsv
         {
             given = new GivenTypes(args.Schema, args.DtypeOverride, args.IgnoreErrors);
             CsvDatasetOptions options = DatasetOptions(args, given, owner);
-            return new CsvSource(given, options.Format, Open: null, CsvDataset.Open(path, options), owner);
+            return new CsvSource(given, Format(args, given.Overrides), Open: null, CsvDataset.Open(path, options), owner);
         }
         catch
         {

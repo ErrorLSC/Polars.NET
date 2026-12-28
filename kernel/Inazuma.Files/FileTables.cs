@@ -67,12 +67,12 @@ internal static class FileTables
         string?[] found = MemberColumns.Find(typeof(T), members, dataset.Schema, path);
         if (!options.AllowMissingColumns && members.Where((m, i) => found[i] is null && m.IsNeeded).Select(static m => m.Name).ToArray() is { Length: > 0 } lacking)
         {
-            throw MemberColumns.Missing(typeof(T), lacking, dataset.Schema, path, options.Format.HasHeader
+            throw MemberColumns.Missing(typeof(T), lacking, dataset.Schema, path, options.HasHeader
                 ? $" ({nameof(CsvDatasetOptions)}.AllowMissingColumns reads a member without a column as nulls.)"
                 : $" (The files are read as having no header: {nameof(CsvDatasetOptions)}.Schema names their columns.)");
         }
         // Without a header a given schema names the columns by their places: all of them stay.
-        bool byPlace = !options.Format.HasHeader && options.Schema is not null;
+        bool byPlace = !options.HasHeader && options.Schema is not null;
         var (columns, fields) = Typed(members, found, types);
         Schema read = byPlace
             ? new([.. dataset.FileSchema.FieldsList.Select(f => fields.FirstOrDefault(t => t.Name == f.Name) ?? f), .. fields.Where(t => dataset.FileSchema.GetFieldIndex(t.Name) < 0)], null)

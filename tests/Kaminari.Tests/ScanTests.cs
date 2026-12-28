@@ -445,8 +445,8 @@ public sealed class ScanTests : IDisposable
             2,y,lima
             """);
         Schema schema = new([new("id", Int64Type.Default, true), new("tag", StringType.Default, true), new("city", StringType.Default, true)], null);
-        Assert.Equal([new Tail("oslo", 1), new Tail("lima", 2)], Query.ScanCsv<Tail>(path, new() { Format = new CsvReadOptions { HasHeader = false }, Schema = schema }).ToList());
-        Assert.Contains("no header", Assert.Throws<ArgumentException>(() => Query.ScanCsv<Tail>(path, new() { Format = new CsvReadOptions { HasHeader = false } })).Message);
+        Assert.Equal([new Tail("oslo", 1), new Tail("lima", 2)], Query.ScanCsv<Tail>(path, new() { HasHeader = false, Schema = schema }).ToList());
+        Assert.Contains("no header", Assert.Throws<ArgumentException>(() => Query.ScanCsv<Tail>(path, new() { HasHeader = false })).Message);
     }
 
     [Fact]
@@ -457,7 +457,32 @@ public sealed class ScanTests : IDisposable
             Id;City
             1;007
             """);
-        Assert.Equal([new Tail("007", 1)], Query.ScanCsv<Tail>(path, new() { Format = new CsvReadOptions { Separator = ';' } }).ToList());
+        Assert.Equal([new Tail("007", 1)], Query.ScanCsv<Tail>(path, new() { Separator = ';' }).ToList());
+    }
+
+    public sealed record Doubt(int Id, int? Amount, string Name);
+
+    [Theory]
+    [InlineData("csv")]
+    [InlineData("json")]
+    public void AValueThatIsNoneOfItsMembers_FailsTheQuery_OrIsNullWhereTheOptionsSaySo(string format)
+    {
+        string path = Path.Combine(_directory, $"doubt.{format}");
+        File.WriteAllText(path, format == "csv"
+            ? """
+              Id,Amount,Name
+              1,10,a
+              2,ten,b
+              """
+            : """
+              {"Id":1,"Amount":10,"Name":"a"}
+              {"Id":2,"Amount":"ten","Name":"b"}
+              """);
+        Assert.Contains("Amount", Assert.ThrowsAny<Exception>(() => ScannedRows.Scan<Doubt>(format, path).ToList()).Message);
+        Query<Doubt> query = format == "csv" ? Query.ScanCsv<Doubt>(path, new() { IgnoreErrors = true }) : Query.ScanJson<Doubt>(path, new() { IgnoreErrors = true });
+        Assert.Equal([new(1, 10, "a"), new(2, null, "b")], query.ToList());
+        Assert.Equal([new(2, null, "b")], query.Where(static x => x.Amount == null).ToList());
+        Assert.Equal(10, query.Sum(static x => x.Amount));
     }
 
     public sealed record Sourced(int Id, string File, long Row);

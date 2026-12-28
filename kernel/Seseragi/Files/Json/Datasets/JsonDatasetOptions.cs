@@ -9,7 +9,7 @@ namespace Kaminari.Seseragi.Files.Json;
 /// dataframe engines infer them) or of every file, united by the rules that unite records' types
 /// (<see cref="DatasetSchemaMode.UnionByName"/>). Every file's values are decoded into the dataset's types (no
 /// conversion): a field a record lacks is null, a value its column's type cannot hold is an error (or a null with
-/// <see cref="JsonReadOptions.IgnoreErrors"/>). <see cref="DatasetOptions.AllowLossyCasts"/> and
+/// <see cref="IgnoreErrors"/>). <see cref="DatasetOptions.AllowLossyCasts"/> and
 /// <see cref="DatasetOptions.UnifyDictionaries"/> do not apply.
 /// </summary>
 public sealed record JsonDatasetOptions : DatasetOptions
@@ -25,6 +25,12 @@ public sealed record JsonDatasetOptions : DatasetOptions
 
     /// <summary>Inferred strings as Utf8View (true, the default) or Utf8.</summary>
     public bool ViewTypes { get; init; } = true;
+
+    /// <summary>
+    /// Whether a value that does not fit its column's type is a null instead of an error, and a document's fields the inference did not see are passed
+    /// over (off by default; input that is no JSON still is an error). A read's own options may ask for it too (<see cref="JsonReadOptions.IgnoreErrors"/>).
+    /// </summary>
+    public bool IgnoreErrors { get; init; }
 
     internal override void Validate()
     {

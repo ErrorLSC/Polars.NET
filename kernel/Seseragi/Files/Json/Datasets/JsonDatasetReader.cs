@@ -52,6 +52,7 @@ public sealed class JsonDatasetReader : IDisposable, IAsyncDisposable, IDatasetB
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.BatchSize);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.MaxDegreeOfParallelism);
         if (options.MaxRows is < 0) throw new ArgumentOutOfRangeException(nameof(options), "MaxRows cannot be negative.");
+        if (dataset.Options.IgnoreErrors) options = options with { IgnoreErrors = true };
         if (options.Filter is { } given) options = options with { Filter = FilterShapes.normalize(given) };
         _dataset = dataset;
         _options = options;

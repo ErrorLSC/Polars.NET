@@ -41,7 +41,7 @@ public static class Query
     public static async Task<Query<T>> ScanParquetAsync<T>(string path, ParquetDatasetOptions? options = null, CancellationToken cancellationToken = default) =>
         Of<T>(await FileTables.ParquetAsync<T>(path, options, async: true, cancellationToken).ConfigureAwait(false));
 
-    /// <summary>A query over the records of delimited text files (CSV, TSV), whose values are read as the members' types: none is guessed. <see cref="CsvDatasetOptions.Format"/> says how they are written (<c>new() { Format = new() { Separator = ';' } }</c>; header, null values, ...); files without a header have the columns <c>column_1</c>, <c>column_2</c>, ..., or those of a <c>Schema</c> given.</summary>
+    /// <summary>A query over the records of delimited text files (CSV, TSV), whose values are read as the members' types: none is guessed. The options say how they are written (<c>new() { Separator = ';' }</c>; header, null values, ...), and whether a value that is none of its member's type fails the query, as it does by default, or reads null (<see cref="CsvDatasetOptions.IgnoreErrors"/>); files without a header have the columns <c>column_1</c>, <c>column_2</c>, ..., or those of a <c>Schema</c> given.</summary>
     /// <typeparam name="T">The type of the rows: a record, class or struct with a member for each column wanted.</typeparam>
     /// <param name="path">A file, a directory or a glob.</param>
     /// <param name="options">How the files are found and their columns read; null for the defaults.</param>
@@ -54,7 +54,7 @@ public static class Query
     public static async Task<Query<T>> ScanCsvAsync<T>(string path, CsvDatasetOptions? options = null, CancellationToken cancellationToken = default) =>
         Of<T>(await FileTables.CsvAsync<T>(path, options, async: true, cancellationToken).ConfigureAwait(false));
 
-    /// <summary>A query over the records of JSON files, an object a line or, with <see cref="JsonDatasetOptions.Format"/>, a document each. The values are read as the members' types. A field a record lacks is null; only where not one member is a field of the first records is that told here.</summary>
+    /// <summary>A query over the records of JSON files, an object a line or, with <see cref="JsonDatasetOptions.Format"/>, a document each. The values are read as the members' types; one that is none of its member's fails the query, or reads null (<see cref="JsonDatasetOptions.IgnoreErrors"/>). A field a record lacks is null; only where not one member is a field of the first records is that told here.</summary>
     /// <typeparam name="T">The type of the rows: a record, class or struct with a member for each column wanted.</typeparam>
     /// <param name="path">A file, a directory or a glob.</param>
     /// <param name="options">How the files are found and their columns read; null for the defaults.</param>
