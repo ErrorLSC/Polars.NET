@@ -51,6 +51,7 @@ internal sealed class TextPattern
         _needed = Encoding.UTF8.GetBytes(NeededBy(pattern));
         Runs = CharacterRuns.Of(pattern, out bool grouped);
         _isGrouped = grouped;
+        if (Runs is null) Bytes = BytePattern.Of(pattern);
     }
 
     private Regex Test() => new(_pattern, Options | RegexOptions.NonBacktracking);
@@ -63,6 +64,9 @@ internal sealed class TextPattern
 
     /// <summary>What it is over bytes, where it is one class of characters; null: .NET matches it.</summary>
     public CharacterRuns? Runs { get; }
+
+    /// <summary>What it is over bytes, where it is one of the plainer patterns; null: .NET matches it.</summary>
+    public BytePattern? Bytes { get; }
 
     /// <summary>Whether what a group captures is the whole match.</summary>
     public bool IsWhole(int group) => group == 0 || Runs is not null && _isGrouped;
@@ -205,7 +209,21 @@ internal sealed class TextPattern
         private bool _isAscii;
         private (int Unit, int Byte) _known;
 
+        private readonly int[] _taken = new int[2 * (pattern.Groups + 1)];
+
         public TextPattern Pattern => pattern;
+
+        /// <summary>
+        /// Of a pattern matched over bytes (<see cref="Bytes"/>) the next match from <paramref name="at"/> on, which moves behind it: where it and each group begin and end, by two
+        /// numbers each (below 0: the group took no part), until the next one is looked for.
+        /// </summary>
+        public bool Next(ReadOnlySpan<byte> text, ref int at, out ReadOnlySpan<int> places)
+        {
+            places = _taken;
+            if (!pattern.Bytes!.Next(text, at, _taken)) return false;
+            at = _taken[1];
+            return true;
+        }
 
         /// <summary>What finds the matches in a text, one after another.</summary>
         public Regex Places => _places;
@@ -282,7 +300,7 @@ internal sealed class TextPattern
             _reader = reader;
             _runs = reader.Pattern.Runs;
             _text = text;
-            if (_runs is not null) return;
+            if (_runs is not null || reader.Pattern.Bytes is not null) return;
             if (!reader.MayMatch(text))
             {
                 _at = -1;
@@ -301,6 +319,12 @@ internal sealed class TextPattern
                 return found;
             }
             (from, end) = (0, 0);
+            if (_reader.Pattern.Bytes is not null)
+            {
+                if (!_reader.Next(_text, ref _at, out ReadOnlySpan<int> places)) return false;
+                (from, end) = (places[0], places[1]);
+                return true;
+            }
             if (_at < 0 || !_matches.MoveNext()) return false;
             ValueMatch match = _matches.Current;
             from = _reader.ByteOf(_units, match.Index);

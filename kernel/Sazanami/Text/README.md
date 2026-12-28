@@ -30,6 +30,7 @@ a decoder or a record splitter of your own.
 | Temporal values in the engine's CSV patterns | `TemporalPatterns` (inferred per column group, then parsed) |
 | A regular expression known when a query is compiled, over UTF-8: a text it needs looked for first, then its units read by .NET | `TextPattern` (`Reader`) |
 | A regular expression that is one class of characters, repeated or not (`[^0-9]`, `[aeiou]{3}`), over bytes | `CharacterRuns` (`TextPattern.Runs`) |
+| The plainer regular expressions over bytes, with their groups: texts, classes repeated without a choice, groups that may be missing | `BytePattern` (`TextPattern.Bytes`) |
 | LIKE over bytes, with any one character in it | `LikePattern` |
 | A date / time format compiled once (a .NET format, or chrono's with '%') | `TemporalFormat` |
 | UTC offsets of a time zone at any instant; the instant a wall-clock time stands for | `TimeZoneOffsets` (`For`, `OffsetAt`, `TryUtcOf`) |

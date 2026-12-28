@@ -40,7 +40,7 @@ internal static unsafe partial class TextBlocks
             if (!IsValid(flat, row) || !NestedBlocks.Has(wanted, row)) continue;
             ReadOnlySpan<byte> text = flat.Bytes(row);
             int at = 0;
-            bool does = reader.Pattern.Runs is { } runs ? runs.Next(text, ref at, out _) : reader.MayMatch(text) && reader.IsMatch(reader.Read(text));
+            bool does = reader.Pattern.Runs is { } runs ? runs.Next(text, ref at, out _) : reader.Pattern.Bytes is not null ? reader.Next(text, ref at, out _) : reader.MayMatch(text) && reader.IsMatch(reader.Read(text));
             if (does) holds[row >> 6] |= 1UL << (row & 63);
         }
         return ColumnBlock.Flat(StorageType.Bit, holds, flat.Valid, flat.Length);
@@ -76,6 +76,12 @@ internal static unsafe partial class TextBlocks
             if (reader.Pattern.IsWhole(group))
             {
                 if (!reader.Find(text).Next(out from, out end)) continue;
+            }
+            else if (reader.Pattern.Bytes is not null)
+            {
+                int at = 0;
+                if (!reader.Next(text, ref at, out ReadOnlySpan<int> places) || places[2 * group] < 0) continue;
+                (from, end) = (places[2 * group], places[2 * group + 1]);
             }
             else
             {
@@ -122,6 +128,19 @@ internal static unsafe partial class TextBlocks
                     made.Write(text[done..from]);
                     made.Write(put);
                     done = end;
+                }
+            }
+            else if (pieces is not null && reader.Pattern.Bytes is not null)
+            {
+                for (int at = 0; left > 0 && reader.Next(text, ref at, out ReadOnlySpan<int> places); left--)
+                {
+                    made.Write(text[done..places[0]]);
+                    foreach (var (plain, group) in pieces)
+                    {
+                        made.Write(plain);
+                        if (group >= 0 && places[2 * group] >= 0) made.Write(text[places[2 * group]..places[2 * group + 1]]);
+                    }
+                    done = places[1];
                 }
             }
             else
@@ -216,6 +235,11 @@ internal static unsafe partial class TextBlocks
             {
                 TextPattern.Matches matches = reader.Find(text);
                 while (matches.Next(out int from, out int end)) lists.Add(from, end - from);
+                continue;
+            }
+            if (reader.Pattern.Bytes is not null)
+            {
+                for (int at = 0; reader.Next(text, ref at, out ReadOnlySpan<int> places);) lists.Add(Math.Max(0, places[2 * group]), places[2 * group] < 0 ? -1 : places[2 * group + 1] - places[2 * group]);
                 continue;
             }
             if (!reader.MayMatch(text)) continue;
