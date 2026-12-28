@@ -79,6 +79,12 @@ public sealed record OrcReadOptions
     internal Sazanami.Rows.RowRanges? Rows { get; init; }
 
     /// <summary>
+    /// The rows a dataset's read passes over, those it would give first, before <see cref="MaxRows"/> are counted: found by the files' footers, the stripes and row groups before them not read.
+    /// Not beside a filter, a row index across the files, or files that leave rows out by key.
+    /// </summary>
+    internal long SkipRows { get; init; }
+
+    /// <summary>
     /// Whether, with a <see cref="Filter"/>, the row groups of a stripe its row index and Bloom filters rule out are left
     /// out (on by default; off only to compare against, in tests).
     /// </summary>

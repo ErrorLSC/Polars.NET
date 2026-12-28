@@ -64,6 +64,7 @@ public sealed class OrcDatasetReader : IDisposable, IAsyncDisposable, IDatasetBa
     internal OrcDatasetReader(OrcDataset dataset, OrcReadOptions options)
     {
         options.Validate();
+        DatasetFiles.CheckSkipped(options.SkipRows, options.Filter is not null, options.RowIndexColumn is not null, dataset.Files);
         _parallelism = options.MaxDegreeOfParallelism == -1 ? Environment.ProcessorCount : options.MaxDegreeOfParallelism;
         if (options.Filter is { } given) options = options with { Filter = FilterShapes.normalize(given) };
         _dataset = dataset;
@@ -167,6 +168,30 @@ public sealed class OrcDatasetReader : IDisposable, IAsyncDisposable, IDatasetBa
     /// <summary>Whether file <paramref name="index"/> is read: its rows delivered, or (a row index asked) its rows counted.</summary>
     private bool Needed(int index) => _read[index] || _indexed;
 
+    // The first file read, and how many of its rows are passed over (OrcReadOptions.SkipRows): every read finds the same.
+    private (int File, long Rows) _start;
+
+    private async ValueTask<(int File, long Rows)> StartAsync(bool useAsync, CancellationToken ct)
+    {
+        int files = _dataset.Files.Count;
+        long left = _options.SkipRows;
+        bool async = useAsync || Remote;
+        var rows = new long[files];
+        // One footer first, then more at once: the rows passed over may be a part of the first file's.
+        for (int from = 0, window = 1; from < files; from += window, window = Math.Min(2 * window, OrcDataset.FootersAtOnce))
+        {
+            int first = from, count = Math.Min(window, files - from);
+            await WorkGroup.ForAsync(count, count, async (i, token) => rows[first + i] = _dataset.Files[first + i].Rows?.RowCount
+                ?? await OrcDataset.OfFileAsync(_dataset.Store, _dataset.Files[first + i], _dataset.Versions, first + i, static orc => orc.RowCount, async, token).ConfigureAwait(false), async, ct).ConfigureAwait(false);
+            for (int i = first; i < first + count; i++)
+            {
+                if (left < rows[i]) return (i, left);
+                left -= rows[i];
+            }
+        }
+        return (files, 0);
+    }
+
     private async IAsyncEnumerable<RecordBatch> ReadCoreAsync(bool useAsync, [EnumeratorCancellation] CancellationToken ct)
     {
         Volatile.Write(ref _stripesRead, 0);
@@ -176,6 +201,7 @@ public sealed class OrcDatasetReader : IDisposable, IAsyncDisposable, IDatasetBa
         Volatile.Write(ref _stripesSliced, 0);
         Interlocked.Exchange(ref _slicesDecoded, 0);
         Volatile.Write(ref _stripesNotSliced, 0);
+        if (_options.SkipRows > 0) _start = await StartAsync(useAsync, ct).ConfigureAwait(false);
         RequestGate? gate = DatasetLimits.RequestsInFlight(_dataset.Options, Remote) is int requests ? new RequestGate(requests) : null;
         int ahead = DatasetLimits.UnitsAhead(_parallelism, Remote);
         var threads = new DecodeThreads(_parallelism);
@@ -279,6 +305,8 @@ public sealed class OrcDatasetReader : IDisposable, IAsyncDisposable, IDatasetBa
             keep = keep is null ? positions : keep.Intersect(positions);
             positionsSelected = exact;
         }
+        // Without a filter the first rows are those wanted: no more are read of it.
+        if (_options.Filter is null && !_shape.Excludes(index)) keep = DatasetFiles.Wanted(keep, file.RowCount, index == _start.File ? _start.Rows : 0, _options.MaxRows);
         DatasetShape.FileColumns columns = _shape.ColumnsOf(has, path, index);
         var (fileFilter, complete) = _shape.FileFilter(index, columns.Missing, columns.Dropped, has, positionsSelected);
         // Files leaving rows out by key are filtered after converting, their keys read with them.
@@ -411,7 +439,7 @@ public sealed class OrcDatasetReader : IDisposable, IAsyncDisposable, IDatasetBa
     /// </summary>
     private sealed class Units(OrcDatasetReader owner, RequestGate? gate, DecodeThreads threads) : IUnitSource<FileSlot, Output>
     {
-        private int _nextFile;
+        private int _nextFile = owner._start.File;
 
         public bool GroupsLeft
         {

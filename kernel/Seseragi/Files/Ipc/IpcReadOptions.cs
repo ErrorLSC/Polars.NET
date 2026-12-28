@@ -61,6 +61,12 @@ public sealed record IpcReadOptions
     /// </summary>
     public int MaxDegreeOfParallelism { get; init; } = Environment.ProcessorCount;
 
+    /// <summary>
+    /// The rows a dataset's read passes over, those it would give first, before <see cref="MaxRows"/> are counted: found by the batches' messages, the bodies before them not read.
+    /// Not beside a filter, a row index across the files, or files that leave rows out by key.
+    /// </summary>
+    internal long SkipRows { get; init; }
+
     /// <summary>Batches are started ahead of the consumer while their body sizes stay within this (at least one is).</summary>
     internal long InFlightBytes { get; init; } = 512L << 20;
 

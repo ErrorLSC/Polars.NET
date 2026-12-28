@@ -136,15 +136,17 @@ public sealed class IpcFile : IDisposable, IAsyncDisposable
         return IpcIO.Metadata(DualMode.Sync(IpcIO.MessageAsync(Source, BatchBlock(index), false, default)).Metadata);
     }
 
+    /// <summary>The rows of record batch <paramref name="index"/>, which exists (<see cref="HasBatchAsync"/>): its message is read (of a stream, its scan has them).</summary>
+    internal async ValueTask<long> BatchRowsAsync(int index, bool useAsync, CancellationToken ct) => Stream is { } stream
+        ? stream.BatchAt(index).Rows
+        : IpcIO.RecordBatchRows(await IpcIO.MessageAsync(Source, Footer.RecordBatches[index], useAsync, ct).ConfigureAwait(false), index);
+
     /// <summary>The rows of the file's record batches (their messages read: a request each on a store; a stream's from its whole scan).</summary>
     internal async ValueTask<long> RowCountAsync(bool useAsync, CancellationToken ct)
     {
         if (Stream is { } stream) return await stream.RowCountAsync(useAsync, ct).ConfigureAwait(false);
         long rows = 0;
-        for (int i = 0; i < BatchCount; i++)
-        {
-            rows += IpcIO.RecordBatchRows(await IpcIO.MessageAsync(Source, Footer.RecordBatches[i], useAsync, ct).ConfigureAwait(false), i);
-        }
+        for (int i = 0; i < BatchCount; i++) rows += await BatchRowsAsync(i, useAsync, ct).ConfigureAwait(false);
         return rows;
     }
 

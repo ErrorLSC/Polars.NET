@@ -176,14 +176,22 @@ public sealed class OrcDataset : IDisposable, IAsyncDisposable
     }
 
     /// <summary>A file's columns as its footer gives them (Arrow fields, ids kept).</summary>
-    private static async ValueTask<Schema> FileSchemaAsync(IFileStore store, OrcDatasetFile file, FileVersions versions, int index, bool useAsync, CancellationToken ct)
+    private static ValueTask<Schema> FileSchemaAsync(IFileStore store, OrcDatasetFile file, FileVersions versions, int index, bool useAsync, CancellationToken ct) =>
+        OfFileAsync(store, file, versions, index, static orc => orc.Schema, useAsync, ct);
+
+    /// <summary>What <paramref name="told"/> takes from an open file's footer.</summary>
+    internal static ValueTask<T> OfFileAsync<T>(IFileStore store, OrcDatasetFile file, FileVersions versions, int index, Func<OrcFile, T> told, bool useAsync, CancellationToken ct) =>
+        OfFileAsync(store, file, versions, index, orc => new ValueTask<T>(told(orc)), useAsync, ct);
+
+    /// <inheritdoc cref="OfFileAsync{T}(IFileStore, OrcDatasetFile, FileVersions, int, Func{OrcFile, T}, bool, CancellationToken)"/>
+    internal static async ValueTask<T> OfFileAsync<T>(IFileStore store, OrcDatasetFile file, FileVersions versions, int index, Func<OrcFile, ValueTask<T>> told, bool useAsync, CancellationToken ct)
     {
         IRandomAccess source = await DatasetFiles.OpenAsync(store, file, versions, index, ct).ConfigureAwait(false);
         try
         {
             using OrcFile orc = await Named(file.Path, OrcFile.OpenAsync(source, useAsync, ct)).ConfigureAwait(false);
             versions.Note(index, source);
-            return orc.Schema;
+            return await Named(file.Path, told(orc)).ConfigureAwait(false);
         }
         finally
         {

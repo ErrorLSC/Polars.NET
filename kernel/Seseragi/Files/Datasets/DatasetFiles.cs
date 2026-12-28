@@ -2,6 +2,7 @@ using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Compute;
 using Kaminari.Sazanami.Arrow.TypeSystem;
+using Kaminari.Sazanami.Rows;
 using Kaminari.Sazanami.Text;
 using Kaminari.Seseragi.Files.IO;
 
@@ -161,6 +162,27 @@ internal static class DatasetFiles
         {
             throw InFile(file.Path, e);
         }
+    }
+
+    /// <summary>Checks that a read can pass over its first <paramref name="skip"/> rows by the files' own counts of them.</summary>
+    /// <exception cref="ArgumentException">Which rows are the first ones, or their numbers, only reading them would tell.</exception>
+    internal static void CheckSkipped(long skip, bool filtered, bool indexed, IEnumerable<DatasetFile> files)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(skip);
+        if (skip > 0 && (filtered || indexed || files.Any(static f => f.Exclude is not null)))
+            throw new ArgumentException("Rows are passed over by the files' row counts: not beside a filter, numbers across the files, or files that leave rows out by key.", nameof(skip));
+    }
+
+    /// <summary>
+    /// The rows read of a file of <paramref name="rows"/> rows, of those <paramref name="selected"/> (null: all), where the first <paramref name="skip"/> are passed over
+    /// and nobody looks at more than <paramref name="most"/>; null: all of them.
+    /// </summary>
+    internal static RowRanges? Wanted(RowRanges? selected, long rows, long skip, long? most)
+    {
+        long left = (selected?.RowCount ?? rows) - skip;
+        if (skip == 0 && !(most < left)) return selected;
+        RowRanges wanted = (selected ?? RowRanges.All(rows)).TakeLast(Math.Max(0, left));
+        return most is { } first ? wanted.Take(first) : wanted;
     }
 
     /// <summary>

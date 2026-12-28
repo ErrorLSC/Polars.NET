@@ -76,6 +76,12 @@ public sealed record AvroReadOptions
     /// </summary>
     public string? RowIndexColumn { get; init; }
 
+    /// <summary>
+    /// The rows a dataset's read passes over, those it would give first, before <see cref="MaxRows"/> are counted: found by the blocks' headers, the blocks before them neither decompressed nor decoded.
+    /// Not beside a filter, a row index across the files, or files that leave rows out by key.
+    /// </summary>
+    internal long SkipRows { get; init; }
+
     /// <summary>The bytes of a dataset reader's units of whole blocks (a larger block is a unit of its own); small for tests.</summary>
     internal int UnitBytes { get; init; } = 1 << 20;
 

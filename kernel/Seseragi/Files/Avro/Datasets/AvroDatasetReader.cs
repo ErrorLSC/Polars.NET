@@ -68,6 +68,8 @@ public sealed class AvroDatasetReader : IDisposable, IAsyncDisposable, IDatasetB
             throw new ArgumentException("Specify Columns or ColumnIndices, not both.", nameof(options));
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.BatchSize);
         if (options.MaxRows is < 0) throw new ArgumentOutOfRangeException(nameof(options), "MaxRows cannot be negative.");
+        DatasetFiles.CheckSkipped(options.SkipRows, options.Filter is not null, options.RowIndexColumn is not null, dataset.Files);
+        if (options.SkipRows > 0 && dataset.Files.Any(static f => f.Rows is not null)) throw new ArgumentException("Rows are not passed over of files of which some rows are selected.", nameof(options));
         _parallelism = options.MaxDegreeOfParallelism switch
         {
             -1 => Environment.ProcessorCount,
@@ -143,8 +145,34 @@ public sealed class AvroDatasetReader : IDisposable, IAsyncDisposable, IDatasetB
     /// <summary>Whether file <paramref name="index"/> is read: its rows delivered, or (a row index asked) its records counted.</summary>
     private bool Needed(int index) => _read[index] || _indexed;
 
+    // The first file read, and how many of its rows are passed over (AvroReadOptions.SkipRows): every read finds the same.
+    private (int File, long Rows) _start;
+
+    private async ValueTask<(int File, long Rows)> StartAsync(bool useAsync, CancellationToken ct)
+    {
+        long left = _options.SkipRows;
+        for (int i = 0; i < _dataset.Files.Count; i++)
+        {
+            IRandomAccess source = await DatasetFiles.OpenAsync(_dataset.Store, _dataset.Files[i], _dataset.Versions, i, ct).ConfigureAwait(false);
+            try
+            {
+                AvroFileHead head = await AvroDataset.Named(PathOf(i), AvroFileHead.ReadAsync(source, useAsync, ct)).ConfigureAwait(false);
+                var units = new AvroBlockUnits(source, head, _options.UnitBytes);
+                left = await AvroDataset.Named(PathOf(i), units.PassAsync(left, long.MaxValue, useAsync, ct)).ConfigureAwait(false);
+                _dataset.Versions.Note(i, source);
+                if (!units.Over) return (i, units.Rows + left);
+            }
+            finally
+            {
+                await DatasetFiles.CloseAsync(source, useAsync).ConfigureAwait(false);
+            }
+        }
+        return (_dataset.Files.Count, 0);
+    }
+
     private async IAsyncEnumerable<RecordBatch> ReadCoreAsync(bool useAsync, [EnumeratorCancellation] CancellationToken ct)
     {
+        if (_options.SkipRows > 0) _start = await StartAsync(useAsync, ct).ConfigureAwait(false);
         RequestGate? gate = DatasetLimits.RequestsInFlight(_dataset.Options, Remote) is int requests ? new RequestGate(requests) : null;
         int ahead = DatasetLimits.UnitsAhead(_parallelism, Remote);
         long bytes = 2L * ahead * _options.UnitBytes;
@@ -219,6 +247,9 @@ public sealed class AvroDatasetReader : IDisposable, IAsyncDisposable, IDatasetB
 
         public bool Numbered => numbered;
 
+        /// <summary>Whether the rows are only counted: nothing is read of them, neither delivered nor by a filter.</summary>
+        public bool Counts { get; } = !numbered && !filterAfter && filter is null && prepared.Schema.FieldsList.Count == 0;
+
         public AvroBlockDecoder Rent() => _decoders.TryTake(out AvroBlockDecoder? decoder) ? decoder : new AvroBlockDecoder(prepared, codec);
 
         public void Return(AvroBlockDecoder decoder) => _decoders.Add(decoder);
@@ -281,6 +312,8 @@ public sealed class AvroDatasetReader : IDisposable, IAsyncDisposable, IDatasetB
             keep = keep is null ? positions : keep.Intersect(positions);
             positionsSelected = exact;
         }
+        // Without a filter the first rows are those wanted: no more are read of it.
+        if (_options.Filter is null && !_shape.Excludes(index)) keep = DatasetFiles.Wanted(keep, long.MaxValue, index == _start.File ? _start.Rows : 0, _options.MaxRows);
         DatasetShape.FileColumns columns = _shape.ColumnsOf(has, path, index);
         var (fileFilter, complete) = _shape.FileFilter(index, columns.Missing, columns.Dropped, has, positionsSelected);
         bool own = _dataset.Files[index].Defaults is not null && _shape.OwnDefaultsApply(index, has);
@@ -444,9 +477,11 @@ public sealed class AvroDatasetReader : IDisposable, IAsyncDisposable, IDatasetB
                 {
                     lock (_lock)
                     {
+                        // (Behind the last row kept nothing is read; where rows are numbered across the files, the file's are counted to its end.)
+                        if (!_over && keep is not null && !owner._indexed && units!.Rows >= keep.End) _over = true;
                         if (_over || _foundCount >= wanted) return;
                     }
-                    AvroUnit? unit = await AvroDataset.Named(owner.PathOf(Index), units!.NextAsync(async, cancellationToken)).ConfigureAwait(false);
+                    AvroUnit? unit = await AvroDataset.Named(owner.PathOf(Index), plan!.Counts && units!.Hops ? units.NextCountAsync(async, cancellationToken) : units!.NextAsync(async, cancellationToken)).ConfigureAwait(false);
                     lock (_lock)
                     {
                         if (unit is null) _over = true;
@@ -492,7 +527,7 @@ public sealed class AvroDatasetReader : IDisposable, IAsyncDisposable, IDatasetB
     /// </summary>
     private sealed class Units(AvroDatasetReader owner, RequestGate? gate) : IUnitSource<FileSlot, Output>
     {
-        private int _nextFile;
+        private int _nextFile = owner._start.File;
 
         public bool GroupsLeft
         {
@@ -546,6 +581,16 @@ public sealed class AvroDatasetReader : IDisposable, IAsyncDisposable, IDatasetB
                     return new FileSlot(owner, index, null, null, null, false, null, rows, gate);
                 }
                 var (plan, keep, own) = owner.Plan(head, index);
+                try
+                {
+                    // The blocks before the first row kept.
+                    if (keep is [var (first, _), ..] && first > 0 && units.Hops) await AvroDataset.Named(file.Path, units.PassAsync(first, long.MaxValue, async, token)).ConfigureAwait(false);
+                }
+                catch
+                {
+                    if (own) plan.Dispose();
+                    throw;
+                }
                 return new FileSlot(owner, index, source, units, plan, own, keep, 0, gate);
             }
             catch
@@ -562,6 +607,19 @@ public sealed class AvroDatasetReader : IDisposable, IAsyncDisposable, IDatasetB
 
         public bool Keeps(Output output) => false;
 
+        // The batches of a unit whose rows are only counted: they have their lengths, and the columns that are the file's own.
+        private void Count(FileSlot slot, AvroUnit unit, List<RecordBatch?> batches)
+        {
+            FilePlan plan = slot.Plan!;
+            for (long left = slot.Keep?.CountWithin(unit.FirstRow, unit.Rows) ?? unit.Rows; left > 0; left -= Math.Min(left, MostCounted))
+            {
+                batches.Add(owner._shape.Convert(new RecordBatch(plan.Delivered, [], (int)Math.Min(left, MostCounted)), plan.Converted, filterAfter: false, slot.Index));
+            }
+        }
+
+        /// <summary>The most rows of a batch of rows only counted.</summary>
+        private const int MostCounted = 1 << 20;
+
         /// <summary>Decodes a unit found into the dataset's batches; its errors name the file (and come as the unit's failure).</summary>
         private Output Read(FileSlot slot, int index)
         {
@@ -575,7 +633,8 @@ public sealed class AvroDatasetReader : IDisposable, IAsyncDisposable, IDatasetB
             int next = 0; // the decoded batches before it are handed on (delivered, converted, or let go by them)
             try
             {
-                decoded = AvroUnitDecoding.Decode(unit, decoder, slot.Keep, plan.Numbered, owner._options.BatchSize);
+                if (plan.Counts && unit.Length == 0) Count(slot, unit, batches);
+                else decoded = AvroUnitDecoding.Decode(unit, decoder, slot.Keep, plan.Numbered, owner._options.BatchSize);
                 for (; next < decoded.Count; next++)
                 {
                     var (raw, numbers) = decoded[next];

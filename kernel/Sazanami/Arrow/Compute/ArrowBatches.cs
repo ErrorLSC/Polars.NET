@@ -24,6 +24,15 @@ public static class ArrowBatches
         return rows >= batch.Length ? batch : new RecordBatch(batch.Schema, [.. batch.Arrays.Select(a => ArrowArrayFactory.Slice(a, 0, rows))], rows);
     }
 
+    /// <summary>The rows of <paramref name="batch"/> behind its first <paramref name="rows"/>, over its memory, which the cut takes over as <see cref="Head"/> does.</summary>
+    internal static RecordBatch Behind(RecordBatch batch, int rows)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(rows);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(rows, batch.Length);
+        int left = batch.Length - rows;
+        return rows == 0 ? batch : new RecordBatch(batch.Schema, [.. batch.Arrays.Select(a => ArrowArrayFactory.Slice(a, rows, left))], left);
+    }
+
     /// <summary>
     /// The <paramref name="length"/> rows of <paramref name="columns"/> from <paramref name="start"/> as a batch of its own over their
     /// memory (no copy): each buffer counts a reference more, so the batch is disposed on its own, before or after the arrays it was

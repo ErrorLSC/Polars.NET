@@ -153,11 +153,11 @@ internal readonly record struct AvroBlock(int Offset, int Length, long Records);
 
 /// <summary>
 /// A run of whole blocks of a file read together: their bytes (owned, in native memory), the blocks, and the number in
-/// the file of the unit's first record.
+/// the file of the unit's first record. Without bytes: blocks whose records are counted alone.
 /// </summary>
-internal sealed class AvroUnit(NativeByteBuffer bytes, int length, AvroBlock[] blocks, long firstRow) : IDisposable
+internal sealed class AvroUnit(NativeByteBuffer? bytes, int length, AvroBlock[] blocks, long firstRow) : IDisposable
 {
-    public ReadOnlySpan<byte> Span => bytes.Span[..length];
+    public ReadOnlySpan<byte> Span => bytes is null ? [] : bytes.Span[..length];
 
     public int Length => length;
 
@@ -168,7 +168,7 @@ internal sealed class AvroUnit(NativeByteBuffer bytes, int length, AvroBlock[] b
     /// <summary>The records of the unit's blocks.</summary>
     public long Rows { get; } = blocks.Sum(b => b.Records);
 
-    public void Dispose() => bytes.Release();
+    public void Dispose() => bytes?.Release();
 }
 
 /// <summary>
@@ -240,11 +240,62 @@ internal sealed class AvroBlockUnits(IRandomAccess source, AvroFileHead head, in
         }
     }
 
+    /// <summary>The records of the blocks found or passed over so far: the number of the next one's first record.</summary>
+    public long Rows => _rows;
+
+    /// <summary>Where the next block starts.</summary>
+    public long Position => _position;
+
+    /// <summary>Whether blocks are passed over by their headers alone at less cost than reading them: not where each is a request.</summary>
+    public bool Hops => source is ILocalSource;
+
     /// <summary>Counts the file's remaining records without keeping their bytes.</summary>
     public async ValueTask<long> CountAsync(bool useAsync, CancellationToken ct)
     {
-        while (await NextAsync(useAsync, ct).ConfigureAwait(false) is { } unit) unit.Dispose();
+        if (Hops) await PassAsync(long.MaxValue, long.MaxValue, useAsync, ct).ConfigureAwait(false);
+        else while (await NextAsync(useAsync, ct).ConfigureAwait(false) is { } unit) unit.Dispose();
         return _rows;
+    }
+
+    /// <summary>The records of the next blocks, of about a unit's bytes in all, counted by their headers: a unit without bytes; null at the end of the file.</summary>
+    /// <inheritdoc cref="NextAsync"/>
+    public async ValueTask<AvroUnit?> NextCountAsync(bool useAsync, CancellationToken ct)
+    {
+        if (Over) return null;
+        long first = _rows;
+        await PassAsync(long.MaxValue, unitBytes, useAsync, ct).ConfigureAwait(false);
+        return new AvroUnit(null, 0, [new AvroBlock(0, 0, _rows - first)], first);
+    }
+
+    /// <summary>
+    /// Passes over the next blocks, reading their headers and the sync markers behind them alone, while their records are no more than <paramref name="rows"/> in all, until
+    /// <paramref name="bytes"/> are passed over (or a little more); gives how many of those records are left.
+    /// </summary>
+    /// <exception cref="AvroFormatException">A block is damaged (its sync marker, a count or size out of range, the file ending within it).</exception>
+    public async ValueTask<long> PassAsync(long rows, long bytes, bool useAsync, CancellationToken ct)
+    {
+        if (Over) return rows;
+        using var scratch = new NativeByteBuffer(SyncSize + LongestHeader, pooled: true);
+        long start = _position;
+        int read = await ReadAsync(scratch, 0, (int)Math.Min(LongestHeader, source.Length - _position), useAsync, ct).ConfigureAwait(false);
+        int at = 0; // of the next block's header in what was read
+        while (!Over && _position - start < bytes)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (!TryHeader(scratch.Span[at..read], out long count, out long size, out int header)) throw new AvroFormatException("The Avro file ends within a block header.");
+            AvroContainer.CheckBlock(count, size, header);
+            if (count > rows) break;
+            long end = _position + header + size; // of the block's records: its marker follows, and the next header
+            if (end + SyncSize > source.Length) throw new AvroFormatException("The Avro file ends within a block.");
+            int want = (int)Math.Min(SyncSize + LongestHeader, source.Length - end);
+            read = await RandomAccessReads.ReadAsync(source, end, scratch.Memory[..want], useAsync, ct).ConfigureAwait(false);
+            if (read < want) throw AvroFileHead.Truncated(end + read, source.Length);
+            if (!scratch.Span[..SyncSize].SequenceEqual(head.Sync)) throw AvroContainer.SyncMismatch();
+            (_position, at) = (end + SyncSize, SyncSize);
+            _rows += count;
+            rows -= count;
+        }
+        return rows;
     }
 
     /// <summary>A block header (two varints) at the start of <paramref name="data"/>; false when it is cut off.</summary>

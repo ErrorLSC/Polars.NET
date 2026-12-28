@@ -57,6 +57,7 @@ public sealed class IpcDatasetReader : IDisposable, IAsyncDisposable, IDatasetBa
     internal IpcDatasetReader(IpcDataset dataset, IpcReadOptions options)
     {
         options.Validate();
+        DatasetFiles.CheckSkipped(options.SkipRows, options.Filter is not null, options.RowIndexColumn is not null, dataset.Files);
         if (options.Filter is { } given) options = options with { Filter = FilterShapes.normalize(given) };
         _dataset = dataset;
         _options = options;
@@ -124,8 +125,31 @@ public sealed class IpcDatasetReader : IDisposable, IAsyncDisposable, IDatasetBa
 
     private RequestGate? NewRequestGate() => DatasetLimits.RequestsInFlight(_dataset.Options, Remote) is int requests ? new RequestGate(requests) : null;
 
+    // Where a read starts that passes over rows (IpcReadOptions.SkipRows): the file, its batch, the rows of that batch passed over and those of
+    // the file's batches before it. Every read finds the same.
+    private (int File, int Batch, int Rows, long Before) _start;
+
+    private async ValueTask<(int File, int Batch, int Rows, long Before)> StartAsync(bool useAsync, CancellationToken ct)
+    {
+        long left = _options.SkipRows;
+        for (int i = 0; i < _dataset.Files.Count; i++)
+        {
+            using IpcFile file = await IpcDataset.OpenFileAsync(_dataset.Store, _dataset.Files[i], _dataset.Footers, i, Mapped, useAsync, ct, _dataset.Options.FooterCache).ConfigureAwait(false);
+            long before = 0;
+            for (int b = 0; await Named(i, file.HasBatchAsync(b, useAsync, ct)).ConfigureAwait(false); b++)
+            {
+                long rows = await Named(i, file.BatchRowsAsync(b, useAsync, ct)).ConfigureAwait(false);
+                if (left < rows) return (i, b, (int)left, before);
+                left -= rows;
+                before += rows;
+            }
+        }
+        return (_dataset.Files.Count, 0, 0, 0);
+    }
+
     private async IAsyncEnumerable<RecordBatch> ReadCoreAsync(bool useAsync, [EnumeratorCancellation] CancellationToken ct)
     {
+        if (_options.SkipRows > 0) _start = await StartAsync(useAsync, ct).ConfigureAwait(false);
         if (_options.MaxDegreeOfParallelism > 1 || Remote)
         {
             RequestGate? gate = NewRequestGate();
@@ -146,8 +170,11 @@ public sealed class IpcDatasetReader : IDisposable, IAsyncDisposable, IDatasetBa
                     try
                     {
                         if (taken.File != file) (file, fileStart) = (taken.File, next);
-                        Output output = taken.Failure is null ? taken : await RedoAsync(taken, left, useAsync, ct).ConfigureAwait(false);
-                        RecordBatch? delivered = Deliver(output, ref next, left, fileStart);
+                        int passed = (taken.File, taken.Unit) == (_start.File, _start.Batch) ? _start.Rows : 0;
+                        long? wanted = left + passed;
+                        Output output = taken.Failure is null ? taken : await RedoAsync(taken, wanted, useAsync, ct).ConfigureAwait(false);
+                        RecordBatch? delivered = Deliver(output, ref next, wanted, fileStart);
+                        if (passed > 0 && delivered is not null) delivered = ArrowBatches.Behind(delivered, passed);
                         // A stream's dictionaries no later batch of the file needs are let go (units come in order).
                         if (taken.Unit >= 0) taken.Plan!.Reader.TrimDictionaries(taken.Unit);
                         if (delivered is { } batch) yield return _shape.Cut(batch, ref left, windowed);
@@ -170,7 +197,7 @@ public sealed class IpcDatasetReader : IDisposable, IAsyncDisposable, IDatasetBa
         long? remaining = _options.MaxRows;
         using DictionaryUnifier? unifier = _shape.NewUnifier(); // per reading: values numbered as they come
         long row = 0;
-        for (int i = 0; i < _dataset.Files.Count && remaining != 0; i++)
+        for (int i = _start.File; i < _dataset.Files.Count && remaining != 0; i++)
         {
             if (!_read[i] && !_indexed) continue;
             IpcFile file = await IpcDataset.OpenFileAsync(_dataset.Store, _dataset.Files[i], _dataset.Footers, i, Mapped, useAsync, ct, _dataset.Options.FooterCache).ConfigureAwait(false);
@@ -184,11 +211,16 @@ public sealed class IpcDatasetReader : IDisposable, IAsyncDisposable, IDatasetBa
                 long fileStart = row;
                 using FilePlan plan = Plan(file, i);
                 await Named(i, plan.Reader.PrepareAsync(useAsync, ct)).ConfigureAwait(false);
-                for (int b = 0; remaining != 0 && await Named(i, file.HasBatchAsync(b, useAsync, ct)).ConfigureAwait(false); b++)
+                int first = 0;
+                if (i == _start.File) (first, row) = (_start.Batch, row + _start.Before);
+                for (int b = first; remaining != 0 && await Named(i, file.HasBatchAsync(b, useAsync, ct)).ConfigureAwait(false); b++)
                 {
                     var (message, body) = await Named(i, plan.Reader.FetchAsync(b, useAsync, ct)).ConfigureAwait(false);
-                    IpcDecoded decoded = Decode(plan, i, b, message, body, plan.FilterAfter ? long.MaxValue : remaining ?? long.MaxValue);
-                    RecordBatch? delivered = Deliver(new Output(plan, i, decoded, null, 0), ref row, remaining, fileStart);
+                    int passed = (i, b) == (_start.File, _start.Batch) ? _start.Rows : 0;
+                    long? wanted = remaining + passed;
+                    IpcDecoded decoded = Decode(plan, i, b, message, body, plan.FilterAfter ? long.MaxValue : wanted ?? long.MaxValue);
+                    RecordBatch? delivered = Deliver(new Output(plan, i, decoded, null, 0), ref row, wanted, fileStart);
+                    if (passed > 0 && delivered is not null) delivered = ArrowBatches.Behind(delivered, passed);
                     plan.Reader.TrimDictionaries(b);
                     if (delivered is { } batch) yield return _shape.Cut(batch, ref remaining, unifier);
                 }
@@ -444,7 +476,7 @@ public sealed class IpcDatasetReader : IDisposable, IAsyncDisposable, IDatasetBa
     /// </summary>
     private sealed class Units(IpcDatasetReader owner, RequestGate? gate) : IUnitSource<FileSlot, Output>
     {
-        private int _nextFile;
+        private int _nextFile = owner._start.File;
 
         public bool GroupsLeft => _nextFile < owner._dataset.Files.Count;
 
@@ -512,6 +544,8 @@ public sealed class IpcDatasetReader : IDisposable, IAsyncDisposable, IDatasetBa
         private async ValueTask<Output> ReadAsync(FileSlot slot, int unit, bool async, CancellationToken token)
         {
             FilePlan plan = slot.Plan!;
+            // A batch passed over: its rows are counted, for the numbers of those behind it (all of them by the first one).
+            if (slot.Index == owner._start.File && unit < owner._start.Batch) return new(plan, slot.Index, null, null, unit == 0 ? owner._start.Before : 0, unit);
             (IpcMessage Message, IpcBody Body) fetched;
             using (RequestGate.Lease lease = gate is null ? default : await gate.EnterAsync(slot.Index, async, token).ConfigureAwait(false))
                 fetched = await owner.Named(slot.Index, plan.Reader.FetchAsync(unit, async, token)).ConfigureAwait(false);
