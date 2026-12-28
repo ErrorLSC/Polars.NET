@@ -63,6 +63,92 @@ internal static unsafe class NonTemporal
     }
 
     /// <summary>
+    /// Copies the values <paramref name="source"/> holds the bytes of to <paramref name="destination"/> (as many; the two must not
+    /// overlap), last to first; those of 4, 8 and 16 bytes past the caches.
+    /// </summary>
+    public static void CopyTurned<T>(ReadOnlySpan<byte> source, Span<T> destination) where T : unmanaged
+    {
+        if (source.Length != (long)destination.Length * sizeof(T)) throw new ArgumentException("The destination is not as long as the source.", nameof(destination));
+        nint n = destination.Length;
+        fixed (byte* bytes = source)
+        fixed (T* d = destination)
+        {
+            var s = (T*)bytes; // (aligned to nothing: read as x64 and arm64 read)
+            nint i = 0;
+            if (IsSupported && n * sizeof(T) >= 256 && sizeof(T) is 4 or 8 or 16 && ((nuint)d & (nuint)(sizeof(T) - 1)) == 0)
+            {
+                nint width = Vector256.IsHardwareAccelerated ? 32 : 16, lanes = width / sizeof(T);
+                for (; ((nuint)(d + i) & (nuint)(width - 1)) != 0; i++) d[i] = Unsafe.ReadUnaligned<T>(s + (n - 1 - i));
+                if (Vector256.IsHardwareAccelerated)
+                {
+                    for (; i + lanes <= n; i += lanes)
+                    {
+                        Vector256<byte> v = Vector256.Load((byte*)(s + (n - i - lanes)));
+                        Vector256<byte> turned = sizeof(T) switch
+                        {
+                            4 => Vector256.Shuffle(v.AsUInt32(), Vector256.Create(7u, 6, 5, 4, 3, 2, 1, 0)).AsByte(),
+                            8 => Vector256.Shuffle(v.AsUInt64(), Vector256.Create(3ul, 2, 1, 0)).AsByte(),
+                            _ => Vector256.Shuffle(v.AsUInt64(), Vector256.Create(2ul, 3, 0, 1)).AsByte(),
+                        };
+                        turned.StoreAlignedNonTemporal((byte*)(d + i));
+                    }
+                }
+                else
+                {
+                    for (; i + lanes <= n; i += lanes)
+                    {
+                        Vector128<byte> v = Vector128.Load((byte*)(s + (n - i - lanes)));
+                        Vector128<byte> turned = sizeof(T) switch
+                        {
+                            4 => Vector128.Shuffle(v.AsUInt32(), Vector128.Create(3u, 2, 1, 0)).AsByte(),
+                            8 => Vector128.Shuffle(v.AsUInt64(), Vector128.Create(1ul, 0)).AsByte(),
+                            _ => v,
+                        };
+                        turned.StoreAlignedNonTemporal((byte*)(d + i));
+                    }
+                }
+            }
+            for (; i < n; i++) d[i] = Unsafe.ReadUnaligned<T>(s + (n - 1 - i));
+            if (IsSupported) Interlocked.MemoryBarrier();
+        }
+    }
+
+    /// <summary>
+    /// Writes <c>dictionary[indices[i]]</c>, the last of the indices first, to <paramref name="destination"/> (as many); values of 4, 8 and
+    /// 16 bytes past the caches. The indices must already be checked against the dictionary.
+    /// </summary>
+    public static void GatherTurned<T>(ReadOnlySpan<T> dictionary, ReadOnlySpan<int> indices, Span<T> destination) where T : unmanaged
+    {
+        if (destination.Length != indices.Length) throw new ArgumentException("The destination is not as long as the indices.", nameof(destination));
+        nint n = indices.Length;
+        fixed (T* values = dictionary)
+        fixed (int* first = indices)
+        fixed (T* d = destination)
+        {
+            int* last = first + (n - 1); // the index of the value at i is last[-i]
+            nint i = 0;
+            if (IsSupported && n * sizeof(T) >= 256 && sizeof(T) is 4 or 8 or 16 && ((nuint)d & (nuint)(sizeof(T) - 1)) == 0)
+            {
+                for (; ((nuint)(d + i) & 15) != 0; i++) d[i] = values[last[-i]];
+                nint per = 16 / sizeof(T);
+                for (; i + per <= n; i += per)
+                {
+                    int* x = last - i;
+                    Vector128<byte> v = sizeof(T) switch
+                    {
+                        16 => Vector128.Load((byte*)(values + x[0])),
+                        8 => Vector128.Create(((ulong*)values)[x[0]], ((ulong*)values)[x[-1]]).AsByte(),
+                        _ => Vector128.Create(((uint*)values)[x[0]], ((uint*)values)[x[-1]], ((uint*)values)[x[-2]], ((uint*)values)[x[-3]]).AsByte(),
+                    };
+                    v.StoreAlignedNonTemporal((byte*)(d + i));
+                }
+            }
+            for (; i < n; i++) d[i] = values[last[-i]];
+            if (IsSupported) Interlocked.MemoryBarrier();
+        }
+    }
+
+    /// <summary>
     /// Writes <c>dictionary[indices[i]]</c> to <c>destination[i]</c> for 4-, 8- or 16-byte values; the indices must
     /// already be checked against the dictionary.
     /// </summary>

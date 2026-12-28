@@ -2,7 +2,9 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Apache.Arrow;
 using Apache.Arrow.Types;
+using Kaminari.Sazanami.Arrow.Compute;
 using Kaminari.Sazanami.Arrow.Interop;
+using Kaminari.Sazanami.Filters;
 
 namespace Kaminari.Sazanami.Arrow.Builders;
 
@@ -92,6 +94,18 @@ internal struct LazyValidity
         return (nint)export.Own(_bits.Detach(out long bytes), bytes);
     }
 
+    /// <summary>As <see cref="Detach"/>, the <paramref name="length"/> slots last to first.</summary>
+    public unsafe nint DetachTurned(NativeBatchExport export, int length)
+    {
+        _reserved = 0;
+        if (!_materialized) return 0;
+        // (The memory stays this bitmap's until the turned one is there: freed with it if there is no room for that.)
+        var turned = (ulong*)export.AllocateUninitialized(Masks.Words(length) * 8L);
+        ArrowReverse.TurnBits(_bits.Bytes, 0, length, turned);
+        Free();
+        return (nint)turned;
+    }
+
     public void Free()
     {
         _bits.Free();
@@ -110,6 +124,53 @@ internal abstract unsafe class NativeColumnBuilder(IArrowType type) : IDisposabl
     public IArrowType Type { get; } = type;
     public long Length { get; protected set; }
     public long NullCount => Validity.NullCount;
+
+    /// <summary>
+    /// Whether a batch's slots are laid down from its end: each run appended goes before those appended until then, its own slots in
+    /// the order they are written there. Whoever writes each run last to first has the whole batch so, written once. The slots of a batch are said before
+    /// its first (<see cref="Reserve"/>, once) and all of them appended; set while the builder is empty, and only on a builder that says it can.
+    /// </summary>
+    /// <exception cref="NotSupportedException">This builder appends at the end alone.</exception>
+    public bool FromEnd
+    {
+        get;
+        set
+        {
+            if (value && !FillsFromEnd) throw new NotSupportedException($"A {Type.Name} column is not filled from its end.");
+            if (Length != 0) throw new InvalidOperationException("The column has slots already.");
+            field = value;
+        }
+    }
+
+    /// <summary>Whether <see cref="FromEnd"/> can be set. Then its values lie in slots of one width, had by <see cref="Slots"/>.</summary>
+    protected virtual bool FillsFromEnd => false;
+
+    /// <summary>
+    /// The place in <paramref name="values"/> of the next <paramref name="count"/> slots of <paramref name="width"/> bytes, not marked yet: behind the
+    /// others or, <see cref="FromEnd"/>, before them (the room is that of the whole batch from its <see cref="Reserve"/> on).
+    /// </summary>
+    protected byte* Slots(ref NativeGrowBuffer values, long count, int width)
+    {
+        if (!FromEnd) return values.Reserve(count * width);
+        long at = values.Length - (Length + count) * width;
+        return at >= 0 ? values.Pointer + at : throw new InvalidOperationException($"{Length + count} slots in a column of {values.Length / width} filled from its end.");
+    }
+
+    /// <summary>Makes room for <paramref name="slots"/> more slots of <paramref name="width"/> bytes: all the batch has, where it is filled from its end.</summary>
+    protected void ReserveSlots(ref NativeGrowBuffer values, long slots, int width)
+    {
+        if (!FromEnd) values.EnsureAdditional(slots * width);
+        else if (values.Length == 0) values.Reserve(slots * width);
+        else throw new InvalidOperationException("The slots of a column filled from its end are said once a batch.");
+    }
+
+    /// <summary>The validity of the batch, handed over; the slots of <paramref name="values"/> are all filled.</summary>
+    protected nint DetachValidity(NativeBatchExport export, in NativeGrowBuffer values, int width)
+    {
+        if (!FromEnd) return Validity.Detach(export);
+        if (values.Length != Length * width) throw new InvalidOperationException($"{Length} slots in a column of {values.Length / width} filled from its end.");
+        return Validity.DetachTurned(export, checked((int)Length));
+    }
 
     /// <summary>Appends a null slot.</summary>
     public abstract void AppendNull();

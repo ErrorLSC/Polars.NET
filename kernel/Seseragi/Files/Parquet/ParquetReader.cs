@@ -437,7 +437,7 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
     /// <summary>The rows read of each row group read (null: all of them), in its own numbering (for tests).</summary>
     internal IReadOnlyList<RowRanges?> RowsRead => [.. Units().Select(u => u.Rows)];
 
-    private int _pagesSkipped, _pagesRead, _pagesReadAhead, _chunksReadingAhead, _decodesStarted, _decodesPastCaches, _slicesDecoded, _slicesReadingAhead, _pagesCounted;
+    private int _pagesSkipped, _pagesRead, _pagesReadAhead, _chunksReadingAhead, _decodesStarted, _decodesPastCaches, _decodesFromEnd, _slicesDecoded, _slicesReadingAhead, _pagesCounted;
     private int _dictionariesLoaded, _slicesTakingDictionary;
 
     /// <summary>The dictionary pages loaded into entries: one per chunk, its slices' shared (for tests and measurements).</summary>
@@ -457,6 +457,9 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
 
     /// <summary>The column decodes started, and those whose string builders were set to write past the caches (for tests).</summary>
     internal (int Started, int PastCaches) Decodes => (Volatile.Read(ref _decodesStarted), Volatile.Read(ref _decodesPastCaches));
+
+    /// <summary>The column decodes that wrote their rows last to first (<see cref="ParquetReadOptions.FromEnd"/>; for tests).</summary>
+    internal int DecodesFromEnd => Volatile.Read(ref _decodesFromEnd);
 
     /// <summary>The column chunks set to read their pages ahead (for tests).</summary>
     internal int ChunksReadingAhead => Volatile.Read(ref _chunksReadingAhead);
@@ -806,8 +809,22 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
     /// <summary>Reads and decodes a whole row group (the unit parallel reading schedules), its columns side by side when asked.</summary>
     private async Task<RecordBatch[]> DecodeRowGroupAsync(ReadUnit unit, bool useAsync, bool parallel, CancellationToken cancellationToken)
     {
-        RecordBatch[] batches = await DecodeAsFiledAsync(unit, useAsync, parallel, cancellationToken).ConfigureAwait(false);
-        return _options.FromEnd ? Turned(batches) : batches;
+        using RowGroupOrderCheck? check = _orders?.GetValueOrDefault(unit.Group) is { } order ? new RowGroupOrderCheck(order, unit.Group, _options.SortingBreakAdvice) : null;
+        // Tests that no longer ask leave a filter without a program nothing to do: the row group is read as one without a filter is.
+        // Asked once for the row group: how its columns are read goes by it.
+        LateFilter? late = _late switch
+        {
+            { Asks: true, LateAsks: true } => _late,
+            { Asks: true } => _late.Plain ?? _late,
+            _ => null,
+        };
+        // From the end, the rows of a whole row group that nothing looks at in the file's order are written last to first as they are decoded.
+        bool turned = _options.FromEnd && late is null && check is null && unit.Rows is null && _options.RowIndexColumn is null;
+        RecordBatch[] batches = late is not null
+            ? await DecodeFilteredAsync(late, unit, check, useAsync, parallel, cancellationToken).ConfigureAwait(false)
+            : await DecodeRowsAsync(unit, unit.Rows, check, useAsync, parallel, cancellationToken, turned).ConfigureAwait(false);
+        if (turned) batches.AsSpan().Reverse();
+        return _options.FromEnd && !turned ? Turned(batches) : batches;
     }
 
     /// <summary>The rows of <paramref name="batches"/>, which are its own from now on, last to first.</summary>
@@ -832,23 +849,12 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
         }
     }
 
-    /// <summary>The batches of a row group, its rows in the file's order.</summary>
-    private async Task<RecordBatch[]> DecodeAsFiledAsync(ReadUnit unit, bool useAsync, bool parallel, CancellationToken cancellationToken)
-    {
-        using RowGroupOrderCheck? check = _orders?.GetValueOrDefault(unit.Group) is { } order ? new RowGroupOrderCheck(order, unit.Group, _options.SortingBreakAdvice) : null;
-        // Tests that no longer ask leave a filter without a program nothing to do: the row group is read as one without a filter is.
-        // Asked once for the row group: how its columns are read goes by it.
-        if (_late is { Asks: true } late)
-            return await DecodeFilteredAsync(late.LateAsks ? late : late.Plain ?? late, unit, check, useAsync, parallel, cancellationToken).ConfigureAwait(false);
-        return await DecodeRowsAsync(unit, unit.Rows, check, useAsync, parallel, cancellationToken).ConfigureAwait(false);
-    }
-
     /// <summary>
     /// The selected columns of a unit's row group over <paramref name="rows"/> (null: all), read by steps or, rows
-    /// scattered, as runs and masks.
+    /// scattered, as runs and masks; <paramref name="turned"/> (of all rows): each batch's rows last to first.
     /// </summary>
     private async Task<RecordBatch[]> DecodeRowsAsync(ReadUnit unit, RowRanges? rows, RowGroupOrderCheck? check, bool useAsync, bool parallel,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, bool turned = false)
     {
         if (Scattered(rows) is { } scattered)
         {
@@ -856,7 +862,7 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
                 plan: scattered.Plan, nestedRows: rows).ConfigureAwait(false);
             return Assemble(masked, unit.FirstRow, check, scattered.Keeping);
         }
-        using Decoded decoded = await DecodeSetAsync(_read, unit.Group, rows, useAsync, parallel, cancellationToken).ConfigureAwait(false);
+        using Decoded decoded = await DecodeSetAsync(_read, unit.Group, rows, useAsync, parallel, cancellationToken, turned: turned).ConfigureAwait(false);
         return Assemble(decoded, unit.FirstRow, check);
     }
 
@@ -869,11 +875,12 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
     /// (null: all rows), appending only the rows <paramref name="keeping"/> keeps where a column can; with a
     /// <paramref name="plan"/>, the ranges are the rows it reads, and the columns with lists are read over
     /// <paramref name="nestedRows"/> or by <paramref name="nestedPlan"/> when given (then they hold only those rows:
-    /// <paramref name="keeping"/> is their masks over the rows the plan reads; both plans end the same batches).
+    /// <paramref name="keeping"/> is their masks over the rows the plan reads; both plans end the same batches). Of all rows, each
+    /// batch's can be had last to first (<paramref name="turned"/>).
     /// </summary>
     private async Task<Decoded> DecodeSetAsync(ColumnSet set, int g, IReadOnlyList<(long Start, long Count)>? ranges, bool useAsync, bool parallel,
         CancellationToken cancellationToken, Keeping? keeping = null, bool[]? dictionaries = null, Step[]? plan = null,
-        IReadOnlyList<(long Start, long Count)>? nestedRows = null, Step[]? nestedPlan = null)
+        IReadOnlyList<(long Start, long Count)>? nestedRows = null, Step[]? nestedPlan = null, bool turned = false)
     {
         using RowGroupChunks? chunks = _fetch && set.Leaves.Length > 0 ? await Fetch(set, g, ranges, useAsync, cancellationToken).ConfigureAwait(false) : null;
         // A fetch that waited resumes on the thread pool: decode back on the scheduler, within the threads the options
@@ -881,11 +888,11 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
         if (chunks is not null && useAsync && TaskScheduler.Current != _schedulers.ConcurrentScheduler)
         {
             return await Task.Factory.StartNew(() => DecodeColumnsAsync(set, g, chunks, ranges, parallel, cancellationToken, keeping, dictionaries,
-                steps: plan, nestedRows: nestedRows, nestedSteps: nestedPlan), cancellationToken,
+                steps: plan, nestedRows: nestedRows, nestedSteps: nestedPlan, turned: turned), cancellationToken,
                 TaskCreationOptions.DenyChildAttach, _schedulers.ConcurrentScheduler).Unwrap().ConfigureAwait(false);
         }
         return await DecodeColumnsAsync(set, g, chunks, ranges, parallel, cancellationToken, keeping, dictionaries, blocking: !useAsync,
-            steps: plan, nestedRows: nestedRows, nestedSteps: nestedPlan).ConfigureAwait(false);
+            steps: plan, nestedRows: nestedRows, nestedSteps: nestedPlan, turned: turned).ConfigureAwait(false);
     }
 
     /// <summary>The rows a filter kept, batch by batch: a mask over each batch's rows, and how many it keeps.</summary>
@@ -1725,7 +1732,7 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
     /// </summary>
     private async Task<Decoded> DecodeColumnsAsync(ColumnSet set, int g, RowGroupChunks? chunks, IReadOnlyList<(long Start, long Count)>? ranges,
         bool parallel, CancellationToken cancellationToken, Keeping? keeping = null, bool[]? dictionaries = null, bool blocking = false,
-        Step[]? steps = null, IReadOnlyList<(long Start, long Count)>? nestedRows = null, Step[]? nestedSteps = null)
+        Step[]? steps = null, IReadOnlyList<(long Start, long Count)>? nestedRows = null, Step[]? nestedSteps = null, bool turned = false)
     {
         RowGroup group = _file.Thrift.RowGroups[g];
         long rows = group.NumRows;
@@ -1763,7 +1770,7 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
             // A whole row group of many rows, its columns side by side on several threads: its columns decode in slices.
             if (ranges is null && keeping is null && dictionaries is null && parallel && _work.Max > 1
                 && await SlicesAsync(set, g, OpenLeaf, useAsync: !blocking, cancellationToken).ConfigureAwait(false) is { } slices)
-                return await DecodeSlicedAsync(set, g, slices, OpenLeaf, heaviest, blocking, cancellationToken).ConfigureAwait(false);
+                return await DecodeSlicedAsync(set, g, slices, OpenLeaf, heaviest, blocking, turned, cancellationToken).ConfigureAwait(false);
 
             for (int l = 0; l < set.Leaves.Length; l++)
             {
@@ -1803,7 +1810,7 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
                     PastCaches(set, readers, column);
                     try
                     {
-                        return DecodeColumn(set, column, readers, builders[column], byNode, PlanOf(column), rows, ranges is null,
+                        return DecodeColumn(set, column, readers, builders[column], byNode, PlanOf(column), rows, ranges is null, turned,
                             filtered[column] && set.Columns[column].IsFlat ? keeping : null, cancellationToken);
                     }
                     finally
@@ -1822,7 +1829,7 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
                     for (int c = 0; c < set.Columns.Length; c++)
                     {
                         PastCaches(set, readers, c);
-                        arrays[c] = DecodeColumn(set, c, readers, builders[c], byNode, PlanOf(c), rows, ranges is null, filtered[c] && set.Columns[c].IsFlat ? keeping : null,
+                        arrays[c] = DecodeColumn(set, c, readers, builders[c], byNode, PlanOf(c), rows, ranges is null, turned, filtered[c] && set.Columns[c].IsFlat ? keeping : null,
                             cancellationToken);
                     }
                 }
@@ -2051,7 +2058,7 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
     /// one's error is reported.
     /// </summary>
     private async Task<Decoded> DecodeSlicedAsync(ColumnSet set, int g, ChunkPages?[] slices, Func<int, PageReader> open, long heaviest, bool blocking,
-        CancellationToken cancellationToken)
+        bool turned, CancellationToken cancellationToken)
     {
         RowGroup group = _file.Thrift.RowGroups[g];
         long rows = group.NumRows, sliceRows = SliceRows;
@@ -2191,7 +2198,7 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
                 }
                 PastCaches(set, readers, c);
                 if (k >= 0) Interlocked.Increment(ref _slicesDecoded);
-                IArrowArray[] decoded = DecodeColumn(set, c, readers, builder, byNode, Plan(end - start, null), rows, finish: k < 0 || end == rows, null, cancellationToken);
+                IArrowArray[] decoded = DecodeColumn(set, c, readers, builder, byNode, Plan(end - start, null), rows, finish: k < 0 || end == rows, turned, null, cancellationToken);
                 foreach (PageReader? pages in pageReaders)
                 {
                     if (k >= 0 && pages is { ReadsAhead: true }) Interlocked.Increment(ref _slicesReadingAhead);
@@ -2312,15 +2319,18 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
     /// <summary>
     /// Decodes one column of a row group (its leaves side by side, record by record) through the whole
     /// <paramref name="plan"/>: an array per batch, each over memory of its own; with <paramref name="keeping"/>, of
-    /// the rows it keeps only.
+    /// the rows it keeps only; <paramref name="turned"/>, each batch's rows last to first: written so where the column's kind
+    /// can, else turned once the batch is there.
     /// </summary>
-    private static IArrowArray[] DecodeColumn(ColumnSet set, int c, LeafReader[] readers, NativeColumnBuilder builder, Dictionary<ReadNode, LeafReader> byNode,
-        IEnumerable<Step> plan, long rows, bool finish, Keeping? keeping, CancellationToken cancellationToken)
+    private IArrowArray[] DecodeColumn(ColumnSet set, int c, LeafReader[] readers, NativeColumnBuilder builder, Dictionary<ReadNode, LeafReader> byNode,
+        IEnumerable<Step> plan, long rows, bool finish, bool turned, Keeping? keeping, CancellationToken cancellationToken)
     {
         ColumnMapping column = set.Columns[c];
         var (first, count) = set.ColumnLeaves[c];
         ReadOnlySpan<LeafReader> leaves = readers.AsSpan(first, count);
         List<IArrowArray> arrays = [];
+        bool written = turned && column.IsFlat && leaves is [var leaf] && leaf.TryFromEnd();
+        if (written) Interlocked.Increment(ref _decodesFromEnd);
         try
         {
             int n = 0, batch = 0; // rows read into the batch, and its number
@@ -2366,6 +2376,11 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
                         exported.Dispose();
                         throw;
                     }
+                }
+                if (turned && !written)
+                {
+                    using IArrowArray filed = exported;
+                    exported = ArrowReverse.Reverse(filed);
                 }
                 arrays.Add(exported);
                 foreach (LeafReader r in leaves) r.BatchExported();

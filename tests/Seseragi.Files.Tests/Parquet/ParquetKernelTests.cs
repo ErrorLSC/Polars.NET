@@ -502,6 +502,7 @@ public class ParquetKernelTests
             Check<long>(n, random);
             Check<Int128>(n, random);
             Check<Triple>(n, random); // 12 bytes: plain writes
+            Check<Half>(n, random);
         }
 
         static void Check<T>(int n, Random random) where T : unmanaged, IEquatable<T>
@@ -520,6 +521,21 @@ public class ParquetKernelTests
                 }
             }
             if (n > 0) Assert.Throws<ArgumentException>(() => NonTemporal.Gather<T>(dictionary, indices, new T[n - 1]));
+
+            // The same, last to first.
+            T[] turned = [.. indices.Reverse().Select(i => dictionary[i])];
+            byte[] raw = [0, .. System.Runtime.InteropServices.MemoryMarshal.AsBytes<T>([.. indices.Select(i => dictionary[i])])]; // read from no alignment
+            for (int offset = 0; offset < 33; offset++)
+            {
+                T[] before = Random<T>(n + 40, random), gathered = [.. before], copied = [.. before];
+                NonTemporal.GatherTurned<T>(dictionary, indices, gathered.AsSpan(offset, n));
+                NonTemporal.CopyTurned(raw.AsSpan(1), copied.AsSpan(offset, n));
+                T[] expected = [.. before.AsSpan(0, offset), .. turned, .. before.AsSpan(offset + n)];
+                Assert.True(expected.AsSpan().SequenceEqual(gathered), $"{typeof(T).Name}: {n} gathered at {offset}");
+                Assert.True(expected.AsSpan().SequenceEqual(copied), $"{typeof(T).Name}: {n} copied at {offset}");
+            }
+            Assert.Throws<ArgumentException>(() => NonTemporal.GatherTurned<T>(dictionary, indices, new T[n + 1]));
+            Assert.Throws<ArgumentException>(() => NonTemporal.CopyTurned<T>(raw.AsSpan(1), new T[n + 1]));
         }
 
         static T[] Random<T>(int count, Random random) where T : unmanaged

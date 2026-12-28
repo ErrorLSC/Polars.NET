@@ -358,15 +358,19 @@ internal sealed unsafe class NativeBinaryViewBuilder(IArrowType type) : NativeCo
 
     public void Append(ReadOnlySpan<byte> value)
     {
-        Int128* view = (Int128*)_views.Reserve(sizeof(Int128));
-        if (value.Length <= MaxInline) *view = View(value, 0, 0);
-        else
-        {
-            if (_dataIndex < 0 || _data.Length + value.Length > int.MaxValue) NewDataBuffer();
-            *view = View(value, _dataIndex, (int)_data.Length);
-            _data.Append(value);
-        }
+        *(Int128*)_views.Reserve(sizeof(Int128)) = Stored(value);
         MarkValid();
+    }
+
+    /// <summary>The view of a value, its bytes appended to the data where the view does not hold them.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private Int128 Stored(ReadOnlySpan<byte> value)
+    {
+        if (value.Length <= MaxInline) return View(value, 0, 0);
+        if (_dataIndex < 0 || _data.Length + value.Length > int.MaxValue) NewDataBuffer();
+        Int128 view = View(value, _dataIndex, (int)_data.Length);
+        _data.Append(value);
+        return view;
     }
 
     /// <summary>Appends text, encoded as UTF-8 straight into the view or the data buffer (lone surrogates become U+FFFD).</summary>
@@ -447,11 +451,12 @@ internal sealed unsafe class NativeBinaryViewBuilder(IArrowType type) : NativeCo
     /// Appends one slot per row: the values are <paramref name="source"/>[<paramref name="starts"/>[j] ..
     /// +<paramref name="lengths"/>[j]] in order, one per byte of <paramref name="mask"/> that is not zero (nulls where it
     /// is zero; every row a value when <paramref name="mask"/> is empty). <paramref name="longBytes"/> is the total
-    /// length of the values longer than <see cref="MaxInline"/>.
+    /// length of the values longer than <see cref="MaxInline"/>. Where the column is filled from its end, the rows are laid down last to first.
     /// </summary>
     public void AppendValues(ReadOnlySpan<byte> source, ReadOnlySpan<int> starts, ReadOnlySpan<int> lengths, Kernels.SlotMask mask, long longBytes)
     {
         int rows = mask.IsEmpty ? starts.Length : mask.Length;
+        var views = (Int128*)Slots(ref _views, rows, sizeof(Int128));
         if (longBytes > 0 && (_dataIndex < 0 || _data.Length + longBytes > int.MaxValue))
         {
             if (_dataIndex >= 0 || longBytes > int.MaxValue)
@@ -459,24 +464,24 @@ internal sealed unsafe class NativeBinaryViewBuilder(IArrowType type) : NativeCo
                 // The values would pass 2 GB in this buffer: one by one, each starting a new buffer when needed.
                 for (int i = 0, j = 0; i < rows; i++)
                 {
-                    if (!mask.IsEmpty && !mask.IsValid(i)) AppendNull();
+                    if (!mask.IsEmpty && !mask.IsValid(i)) views[i] = default;
                     else
                     {
-                        Append(source.Slice(starts[j], lengths[j]));
+                        views[i] = Stored(source.Slice(starts[j], lengths[j]));
                         j++;
                     }
                 }
+                if (FromEnd) new Span<Int128>(views, rows).Reverse();
+                MarkRows(rows, mask);
                 return;
             }
             NewDataBuffer();
         }
         _data.EnsureAdditional(longBytes);
-        var views = (Int128*)_views.Reserve((long)rows * sizeof(Int128));
         if (WritesPastCaches && Buffers.NonTemporal.IsSupported)
         {
             AppendValuesStaged(source, starts, lengths, mask, views, rows);
-            if (mask.IsEmpty) MarkValid(rows);
-            else MarkMask(mask);
+            MarkRows(rows, mask);
             return;
         }
         fixed (byte* from = source)
@@ -508,6 +513,12 @@ internal sealed unsafe class NativeBinaryViewBuilder(IArrowType type) : NativeCo
                 }
             }
         }
+        if (FromEnd) new Span<Int128>(views, rows).Reverse();
+        MarkRows(rows, mask);
+    }
+
+    private void MarkRows(int rows, Kernels.SlotMask mask)
+    {
         if (mask.IsEmpty) MarkValid(rows);
         else MarkMask(mask);
     }
@@ -566,14 +577,21 @@ internal sealed unsafe class NativeBinaryViewBuilder(IArrowType type) : NativeCo
                 stagedViews[k++] = view;
                 if (k == ViewBlock)
                 {
-                    Buffers.NonTemporal.Copy(new ReadOnlySpan<byte>(stagedViews, k * sizeof(Int128)), new Span<byte>(views + first, k * sizeof(Int128)));
+                    FlushViews(stagedViews, k, FromEnd ? views + (rows - first - k) : views + first);
                     first += k;
                     k = 0;
                 }
             }
-            if (k > 0) Buffers.NonTemporal.Copy(new ReadOnlySpan<byte>(stagedViews, k * sizeof(Int128)), new Span<byte>(views + first, k * sizeof(Int128)));
+            if (k > 0) FlushViews(stagedViews, k, FromEnd ? views + (rows - first - k) : views + first);
             FlushData(stagedData, ref staged, ref dataBase);
         }
+    }
+
+    private void FlushViews(Int128* staged, int count, Int128* to)
+    {
+        var views = new Span<Int128>(staged, count);
+        if (FromEnd) views.Reverse(); // in the cache still
+        Buffers.NonTemporal.Copy(MemoryMarshal.AsBytes(views), new Span<byte>(to, count * sizeof(Int128)));
     }
 
     private void FlushData(byte* stagedData, ref int staged, ref long dataBase)
@@ -703,7 +721,7 @@ internal sealed unsafe class NativeBinaryViewBuilder(IArrowType type) : NativeCo
     /// <summary>Appends <paramref name="count"/> valid slots and returns their views for the caller to fill.</summary>
     public Span<Int128> AppendViewSlots(int count)
     {
-        var slots = new Span<Int128>(_views.Reserve((long)count * sizeof(Int128)), count);
+        var slots = new Span<Int128>(Slots(ref _views, count, sizeof(Int128)), count);
         MarkValid(count);
         return slots;
     }
@@ -714,7 +732,7 @@ internal sealed unsafe class NativeBinaryViewBuilder(IArrowType type) : NativeCo
     /// </summary>
     public Span<Int128> AppendUninitializedViewSlots(Kernels.SlotMask mask)
     {
-        var slots = new Span<Int128>(_views.Reserve((long)mask.Length * sizeof(Int128)), mask.Length);
+        var slots = new Span<Int128>(Slots(ref _views, mask.Length, sizeof(Int128)), mask.Length);
         MarkMask(mask);
         return slots;
     }
@@ -731,16 +749,18 @@ internal sealed unsafe class NativeBinaryViewBuilder(IArrowType type) : NativeCo
         MarkValid();
     }
 
+    protected override bool FillsFromEnd => true;
+
     protected override void ReserveValues(long slots, long dataBytes)
     {
-        _views.EnsureAdditional(slots * sizeof(Int128));
+        ReserveSlots(ref _views, slots, sizeof(Int128));
         if (dataBytes > 0) _data.EnsureAdditional(Math.Min(dataBytes, int.MaxValue));
     }
 
     public override NativeCArray* Export(NativeBatchExport export)
     {
         long nulls = NullCount;
-        nint validity = Validity.Detach(export);
+        nint validity = DetachValidity(export, _views, sizeof(Int128));
         if (_dataIndex >= 0) _buffers[_dataIndex] = ((nint)_data.Detach(out long length), length, null);
         var buffers = new nint[2 + _buffers.Count];
         buffers[0] = validity;

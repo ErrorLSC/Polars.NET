@@ -154,7 +154,7 @@ internal static unsafe class ArrowReverse
     }
 
     /// <summary>The <paramref name="length"/> bits from <paramref name="firstBit"/>, last to first, the bits past them clear; returns how many are set.</summary>
-    private static int TurnBits(ReadOnlySpan<byte> bitmap, long firstBit, int length, ulong* target)
+    internal static int TurnBits(ReadOnlySpan<byte> bitmap, long firstBit, int length, ulong* target)
     {
         if ((firstBit + length + 7) >> 3 > bitmap.Length) throw new ArgumentException($"A bitmap of {bitmap.Length} bytes for {length} rows from bit {firstBit}.");
         int set = 0;

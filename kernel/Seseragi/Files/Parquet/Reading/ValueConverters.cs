@@ -56,6 +56,8 @@ internal readonly struct IntegerDecimal : IValueConverter<Int128>
 {
     public static int Width(LeafType type) => type.Kind == ValueKind.DecimalFromInt32 ? 4 : 8;
 
+    // Not inlined: the JIT took the loop into its caller in some runs and not in others, and there it is slower (measured: 6 million values, 3 to 7 ms of 66).
+    [MethodImpl(MethodImplOptions.NoInlining)]
     public static void Convert(ReadOnlySpan<byte> plain, Span<Int128> destination, LeafType type)
     {
         Decimals.LongBound bound = new(type);

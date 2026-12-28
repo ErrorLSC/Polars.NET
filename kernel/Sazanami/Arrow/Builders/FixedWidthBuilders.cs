@@ -94,12 +94,14 @@ internal sealed unsafe class NativeFixedWidthBuilder<T>(IArrowType type) : Nativ
         MarkValid();
     }
 
-    protected override void ReserveValues(long slots, long dataBytes) => _values.EnsureAdditional(slots * sizeof(T));
+    protected override bool FillsFromEnd => true;
+
+    protected override void ReserveValues(long slots, long dataBytes) => ReserveSlots(ref _values, slots, sizeof(T));
 
     /// <summary>Appends <paramref name="count"/> valid slots and returns them for the caller to fill.</summary>
     public Span<T> AppendSlots(int count)
     {
-        byte* at = _values.Reserve((long)count * sizeof(T));
+        byte* at = Slots(ref _values, count, sizeof(T));
         MarkValid(count);
         return new Span<T>(at, count);
     }
@@ -121,7 +123,7 @@ internal sealed unsafe class NativeFixedWidthBuilder<T>(IArrowType type) : Nativ
     /// </summary>
     public Span<T> AppendUninitializedSlots(Kernels.SlotMask mask)
     {
-        byte* at = _values.Reserve((long)mask.Length * sizeof(T));
+        byte* at = Slots(ref _values, mask.Length, sizeof(T));
         MarkMask(mask);
         return new Span<T>(at, mask.Length);
     }
@@ -190,7 +192,7 @@ internal sealed unsafe class NativeFixedWidthBuilder<T>(IArrowType type) : Nativ
     public override NativeCArray* Export(NativeBatchExport export)
     {
         long nulls = NullCount;
-        nint validity = Validity.Detach(export);
+        nint validity = DetachValidity(export, _values, sizeof(T));
         var a = export.NewArray(Length, nulls, [validity, export.Ptr(ref _values)], []);
         Length = 0;
         return a;

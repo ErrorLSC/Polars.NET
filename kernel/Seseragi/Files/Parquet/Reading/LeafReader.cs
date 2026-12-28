@@ -162,6 +162,27 @@ internal abstract class LeafReader : IDisposable
         _keepAt = at;
     }
 
+    /// <summary>
+    /// Has the rows of each batch laid down last to first (<see cref="NativeColumnBuilder.FromEnd"/>), written so once: turned
+    /// afterwards they would go through memory again, being written past the caches. False (nothing changed) for a kind or a column that
+    /// cannot. Once configured, before the first read; every batch reserved whole.
+    /// </summary>
+    public bool TryFromEnd()
+    {
+        if (!LaysFromEnd || _maxRepetition != 0 || _maxDefinition > 1 || _keepLevels || _slotDef != 0 || _fixedSlotDef >= 0 || _rejectNulls) return false;
+        Builder.FromEnd = FromEnd = true;
+        return true;
+    }
+
+    /// <summary>Whether each run of rows appended is written last to first.</summary>
+    protected bool FromEnd { get; private set; }
+
+    /// <summary>Whether the kind writes its runs of rows last to first when asked (<see cref="FromEnd"/>).</summary>
+    protected virtual bool LaysFromEnd => false;
+
+    /// <summary>The rows of a run from the end: what is not written past the caches is turned at its place, in the first-level cache still.</summary>
+    private const int RowsFromEnd = 2048;
+
     /// <summary>The definition levels of the entries read into the current batch.</summary>
     public ReadOnlySpan<byte> BatchDefinitions => _batchDef.AsSpan(0, _batchCount);
 
@@ -429,6 +450,11 @@ internal abstract class LeafReader : IDisposable
     {
         int n = b - a;
         if (n == 0) return;
+        if (FromEnd && n > RowsFromEnd)
+        {
+            for (; a < b; a += RowsFromEnd) Consume(a, Math.Min(a + RowsFromEnd, b));
+            return;
+        }
         if (_keep is not null && ConsumeKept(a, n)) return;
         if (_bitLevels)
         {

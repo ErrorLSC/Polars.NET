@@ -143,6 +143,7 @@ internal sealed class FixedLeafReader<T, TConvert>(PageReader pages, SchemaNode 
 
     public override NativeColumnBuilder Builder => _builder;
     private ReadOnlySpan<T> Dictionary => _dictionary!.Values;
+    protected override bool LaysFromEnd => true;
 
     protected override DictionaryEntries LoadDictionary(ReadOnlySpan<byte> plain, int count)
     {
@@ -167,19 +168,24 @@ internal sealed class FixedLeafReader<T, TConvert>(PageReader pages, SchemaNode 
     {
         int bytes = PlainBytes(valid, TConvert.Width(Type), values.Length - position);
         ReadOnlySpan<byte> plain = values.Slice(position, bytes);
-        if (mask.IsEmpty)
+        bool same = typeof(TConvert) == typeof(SameBits<T>);
+        if (mask.IsEmpty && same)
         {
             // Output buffers outgrow the caches: written past them (non-temporal), they cost no read before the write.
-            if (typeof(TConvert) == typeof(SameBits<T>)) NonTemporal.Copy(plain, MemoryMarshal.AsBytes(_builder.AppendSlots(rows)));
-            else TConvert.Convert(plain, _builder.AppendSlots(rows), Type);
+            Span<T> slots = _builder.AppendSlots(rows);
+            if (FromEnd) NonTemporal.CopyTurned(plain, slots);
+            else NonTemporal.Copy(plain, MemoryMarshal.AsBytes(slots));
         }
-        else if (typeof(TConvert) == typeof(SameBits<T>))
-            MaskExpand.Scatter(MemoryMarshal.Cast<byte, T>(plain), _builder.AppendUninitializedSlots(mask), mask);
         else
         {
-            Span<T> slots = _builder.AppendUninitializedSlots(mask);
-            TConvert.Convert(plain, slots[..valid], Type);
-            MaskExpand.InPlace(slots, valid, mask);
+            Span<T> slots = mask.IsEmpty ? _builder.AppendSlots(rows) : _builder.AppendUninitializedSlots(mask);
+            if (same) MaskExpand.Scatter(MemoryMarshal.Cast<byte, T>(plain), slots, mask);
+            else
+            {
+                TConvert.Convert(plain, slots[..valid], Type);
+                if (!mask.IsEmpty) MaskExpand.InPlace(slots, valid, mask);
+            }
+            if (FromEnd) slots.Reverse();
         }
         position += bytes;
     }
@@ -192,10 +198,12 @@ internal sealed class FixedLeafReader<T, TConvert>(PageReader pages, SchemaNode 
         // The indices were checked against the dictionary as they were decoded (LeafReader.ReadIndices).
         if (!mask.IsEmpty)
         {
-            MaskExpand.Gather(Dictionary, indices, _builder.AppendUninitializedSlots(mask), mask);
-            return;
+            Span<T> slots = _builder.AppendUninitializedSlots(mask);
+            MaskExpand.Gather(Dictionary, indices, slots, mask);
+            if (FromEnd) slots.Reverse();
         }
-        NonTemporal.Gather(Dictionary, indices, _builder.AppendSlots(rows));
+        else if (FromEnd) NonTemporal.GatherTurned(Dictionary, indices, _builder.AppendSlots(rows));
+        else NonTemporal.Gather(Dictionary, indices, _builder.AppendSlots(rows));
     }
 }
 
@@ -381,6 +389,7 @@ internal sealed class BinaryViewLeafReader(PageReader pages, SchemaNode leaf, Le
 
     public override NativeColumnBuilder Builder => _builder;
     private ReadOnlySpan<Int128> Views => _dictionary!.Views;
+    protected override bool LaysFromEnd => true;
 
     protected override DictionaryEntries LoadDictionary(ReadOnlySpan<byte> plain, int count) => new ViewEntries(plain, count, _utf8);
 
@@ -429,12 +438,14 @@ internal sealed class BinaryViewLeafReader(PageReader pages, SchemaNode leaf, Le
         if (mask.IsEmpty)
         {
             slots = _builder.AppendViewSlots(rows);
-            NonTemporal.Gather(Views, indices, slots);
+            if (FromEnd) NonTemporal.GatherTurned(Views, indices, slots);
+            else NonTemporal.Gather(Views, indices, slots);
         }
         else
         {
             slots = _builder.AppendUninitializedViewSlots(mask);
             MaskExpand.Gather(Views, indices, slots, mask);
+            if (FromEnd) slots.Reverse();
         }
         if (_batchBuffer > 0)
         {

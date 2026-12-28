@@ -122,6 +122,9 @@ internal unsafe struct NativeBitmap
     public long Length { readonly get; private set; }
     public long UnsetCount { readonly get; private set; }
 
+    /// <summary>The bytes of the bits so far.</summary>
+    public readonly ReadOnlySpan<byte> Bytes => new(_bytes.Pointer, checked((int)_bytes.Length));
+
     /// <summary>Makes room for <paramref name="bits"/> more bits at once.</summary>
     public void EnsureAdditional(long bits) => _bytes.EnsureAdditional((bits + 8) >> 3);
 
