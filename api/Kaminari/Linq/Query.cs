@@ -28,6 +28,9 @@ public sealed class Query<T> : IOrderedQueryable<T>, IRootQuery, IInternalQueryE
     // runs in its place, and whose elements are then handed on as T.
     private readonly Lazy<IBoundQuery?> _rowsUpcast;
 
+    // Where the elements are made of the rows, groups or chunks: the query that gives the rows, and hands on what it makes of them.
+    private readonly Lazy<IBoundQuery?> _made;
+
     internal Query(QueryProvider provider, Expression? expression)
     {
         _provider = provider;
@@ -37,6 +40,7 @@ public sealed class Query<T> : IOrderedQueryable<T>, IRootQuery, IInternalQueryE
             !_isRoot && ElementUpcast.TryStrip(Expression) is { } rows && ClrTypeHelper.TryGetEnumerableElementType(rows.Type) is { } row && typeof(T).IsAssignableFrom(row)
                 ? (IBoundQuery)_provider.CreateQuery(rows)
                 : null);
+        _made = new(() => _isRoot ? null : ChunksQuery.TryCreate(_provider, Compiled) ?? GroupsQuery.TryCreate(_provider, Expression, typeof(T)));
     }
 
     /// <inheritdoc/>
@@ -55,6 +59,9 @@ public sealed class Query<T> : IOrderedQueryable<T>, IRootQuery, IInternalQueryE
     IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
 
     ILogicalTableSource? IRootQuery.Root => _isRoot ? _provider.Root : null;
+
+    // The query that runs in place of this one, whose elements are handed on as T.
+    private IBoundQuery? InPlace => _rowsUpcast.Value ?? _made.Value;
 
     private Expression Compiled => QueryCompiler.SelectGroupsLast(Expression);
 
@@ -84,8 +91,8 @@ public sealed class Query<T> : IOrderedQueryable<T>, IRootQuery, IInternalQueryE
             && ClrTypeHelper.TryGetEnumerableElementType(source.Type) is { } rows
             && rows != typeof(T))
             return Refusals.Upcast(typeof(T), rows);
-        // (Groups are elements of their own, refused as such.)
-        return !QueryCompiler.IsGroupingType(typeof(T)) && (typeof(T) == typeof(object) || typeof(T).IsInterface || typeof(T).IsAbstract) ? Refusals.Upcast(typeof(T), null) : null;
+        // (Groups are elements of their own; a sequence for each row, the matches of a GroupJoin, is read as a list of its rows.)
+        return !QueryCompiler.IsGroupingType(typeof(T)) && !(typeof(T).IsGenericType && typeof(T).GetGenericTypeDefinition() == typeof(IEnumerable<>)) && (typeof(T) == typeof(object) || typeof(T).IsInterface || typeof(T).IsAbstract) ? Refusals.Upcast(typeof(T), null) : null;
     }
 
     // The entities of joins still spread over the plan's columns, packed as the members of the element they are.
@@ -123,7 +130,7 @@ public sealed class Query<T> : IOrderedQueryable<T>, IRootQuery, IInternalQueryE
 
     void IBoundQuery.EnsureRuns()
     {
-        if (_rowsUpcast.Value is { } rows) rows.EnsureRuns();
+        if (InPlace is { } other) other.EnsureRuns();
         else Bind();
     }
 
@@ -132,7 +139,7 @@ public sealed class Query<T> : IOrderedQueryable<T>, IRootQuery, IInternalQueryE
 
     IEnumerator<TAs> IBoundQuery.Elements<TAs>()
     {
-        if (_rowsUpcast.Value is { } upcast) return upcast.Elements<TAs>();
+        if (InPlace is { } other) return other.Elements<TAs>();
         var (query, reading) = Bind();
         IEnumerable<T> rows = PlanRun.Rows<T>(query, reading);
         return (rows as IEnumerable<TAs> ?? rows.Cast<TAs>()).GetEnumerator();
@@ -141,9 +148,9 @@ public sealed class Query<T> : IOrderedQueryable<T>, IRootQuery, IInternalQueryE
     async IAsyncEnumerable<TAs> IBoundQuery.ElementsAsync<TAs>([EnumeratorCancellation] CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        if (_rowsUpcast.Value is { } upcast)
+        if (InPlace is { } other)
         {
-            await foreach (TAs row in upcast.ElementsAsync<TAs>(cancellationToken).ConfigureAwait(false)) yield return row;
+            await foreach (TAs row in other.ElementsAsync<TAs>(cancellationToken).ConfigureAwait(false)) yield return row;
             yield break;
         }
         var (query, reading) = Bind();
@@ -153,7 +160,7 @@ public sealed class Query<T> : IOrderedQueryable<T>, IRootQuery, IInternalQueryE
     async ValueTask<List<TAs>> IBoundQuery.ListAsync<TAs>(bool async, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        if (_rowsUpcast.Value is { } upcast) return await upcast.ListAsync<TAs>(async, cancellationToken).ConfigureAwait(false);
+        if (InPlace is { } other) return await other.ListAsync<TAs>(async, cancellationToken).ConfigureAwait(false);
         var (query, reading) = Bind();
         List<T> rows = await PlanRun.ListAsync<T>(query, reading, int.MaxValue, async, cancellationToken).ConfigureAwait(false);
         return rows as List<TAs> ?? [.. rows.Cast<TAs>()];

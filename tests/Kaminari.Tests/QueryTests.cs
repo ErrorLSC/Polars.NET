@@ -328,11 +328,11 @@ public sealed class QueryTests
         Assert.Contains("AsEnumerable().Aggregate(...)", fold);
         Assert.Contains("it calls a method the engine has no operator for (Twice)", Refused(() => orders.Count(static x => Twice(x.Quantity) > 3)).Message);
         Assert.Contains("Contains reads the rows by a function or a comparer", Refused(() => orders.Select(static x => x.Region).Contains("NORTH", StringComparer.OrdinalIgnoreCase)).Message);
-        Assert.Contains("groups of rows (IGrouping)", Refused(() => orders.GroupBy(static x => x.Region).First()).Message);
+        Assert.Contains("(Twice)", Refused(() => orders.GroupBy(static x => Twice(x.Quantity)).First()).Message);
 
-        string groups = Refused(() => orders.GroupBy(static x => x.Region).ToList()).Message;
-        Assert.Contains("groups of rows (IGrouping)", groups);
-        Assert.Contains("its key, its aggregates", groups);
+        string folded = Refused(() => orders.AggregateBy(static x => x.Region, 0, static (sum, x) => sum + x.Quantity).ToList()).Message;
+        Assert.Contains("(AggregateBy)", folded);
+        Assert.Contains("its key, its aggregates", folded);
 
         NotSupportedException function = Refused(() => orders.Select(static x => Twice(x.Quantity)).ToList());
         Assert.Equal(RefusalKind.Method, ((QueryRefusedException)function).Kind);

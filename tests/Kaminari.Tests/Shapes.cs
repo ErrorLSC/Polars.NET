@@ -16,6 +16,8 @@ public sealed record ListShape(string Name, Func<IQueryable<Basket>, IQueryable>
 
 public static partial class Shapes
 {
+    private sealed record Orderer(string Name, IEnumerable<decimal> Amounts);
+
     private static readonly int[] SomeCustomers = [3, 7, 11, 19, 42];
     private static readonly string[] SomeRegions = ["north", "west"];
     private static readonly DateOnly SomeDay = new(2024, 6, 1);
@@ -212,6 +214,14 @@ public static partial class Shapes
         Rows("cast", static (o, _) => o.Select(static x => x.Id).Cast<int>()),
         Rows("of type", static (o, _) => o.OfType<Order>()),
         Rows("zip", static (o, _) => o.Select(static x => x.Id).Zip(o.Select(static x => x.Region))),
+        Rows("chunks of rows", static (o, _) => o.Where(static x => x.Paid).Chunk(7)),
+        Rows("chunks of parts, ordered", static (o, _) => o.OrderByDescending(static x => x.Price).ThenBy(static x => x.Id).Select(static x => new { x.Id, x.Item }).Chunk(50)),
+        Rows("chunks as many as rows", static (o, _) => o.Take(20).Chunk(20)),
+        Rows("chunks of one", static (o, _) => o.Take(3).Chunk(1)),
+        Rows("chunks of none", static (o, _) => o.Where(static x => x.Id < 0).Chunk(5)),
+        Rows("chunks, some of them", static (o, _) => o.Select(static x => x.Id).Chunk(30).Skip(1).Take(3)),
+        Rows("chunks then a step", static (o, _) => o.Select(static x => x.Id).Chunk(100).Select(static c => c.Length)),
+        Rows("chunks of groups", static (o, _) => o.GroupBy(static x => x.Customer).Chunk(8)),
         Rows("chunk", static (o, _) => o.Select(static x => x.Id).Chunk(100)),
 
         // Groups
@@ -297,6 +307,19 @@ public static partial class Shapes
         Rows("lists of each customer's orders", static (o, c) => c.Select(x => new { x.Id, Ids = o.Where(y => y.Customer == x.Id).Select(static y => y.Id).ToList() })),
         Rows("group string.Join", static (o, _) => o.GroupBy(static x => x.Paid).Select(static g => new { g.Key, All = string.Join(",", g.Select(static x => x.Region).Distinct()) })),
         Rows("groups themselves", static (o, _) => o.GroupBy(static x => x.Region)),
+        Rows("groups by a pair", static (o, _) => o.GroupBy(static x => new { x.Region, x.Paid })),
+        Rows("groups by a nullable key", static (o, _) => o.GroupBy(static x => x.Item)),
+        Rows("groups by an expression", static (o, _) => o.GroupBy(static x => x.Units / 100)),
+        Rows("groups of members", static (o, _) => o.GroupBy(static x => x.Region, static x => x.Units)),
+        Rows("groups of objects made", static (o, _) => o.GroupBy(static x => x.Region, static x => new { x.Id, x.Item })),
+        Rows("groups of a filter", static (o, _) => o.Where(static x => x.Paid && x.Price > 50).GroupBy(static x => x.Customer)),
+        Rows("groups having", static (o, _) => o.GroupBy(static x => x.Customer).Where(static g => g.Count() > 11)),
+        Rows("groups ordered by key", static (o, _) => o.GroupBy(static x => x.Region).OrderBy(static g => g.Key)),
+        Rows("groups ordered by an aggregate", static (o, _) => o.GroupBy(static x => x.Customer).OrderByDescending(static g => g.Sum(static x => x.Amount)).Take(5)),
+        Rows("groups skipped", static (o, _) => o.GroupBy(static x => x.Region).Skip(1).Take(2)),
+        Rows("groups of ordered rows", static (o, _) => o.OrderByDescending(static x => x.Price).ThenBy(static x => x.Id).GroupBy(static x => x.Region)),
+        Rows("groups of a join's rows", static (o, c) => o.Join(c, static x => x.Customer, static y => y.Id, static (x, y) => new { x, y }).GroupBy(static r => r.y.City)),
+        Rows("groups of a row's members", static (_, c) => c.Select(static y => new { y.City, y.Age }).GroupBy(static y => y.City)),
         Rows("group select many", static (o, _) => o.GroupBy(static x => x.Region).SelectMany(static g => g.Where(static x => x.Quantity == 9))),
         Rows("count by", static (o, _) => o.CountBy(static x => x.Region)),
         Rows("aggregate by", static (o, _) => o.AggregateBy(static x => x.Region, 0, static (sum, x) => sum + x.Quantity)),
@@ -324,6 +347,20 @@ public static partial class Shapes
         Rows("right join", static (o, c) => o.RightJoin(c, static x => x.Customer, static y => y.Id, static (x, y) => new { Id = x == null ? (int?)null : x.Id, y.Name })),
         Rows("group join count", static (o, c) => c.GroupJoin(o, static y => y.Id, static x => x.Customer, static (y, xs) => new { y.Name, N = xs.Count() })),
         Rows("group join sum", static (o, c) => c.GroupJoin(o, static y => y.Id, static x => x.Customer, static (y, xs) => new { y.Name, S = xs.Sum(static x => x.Amount) })),
+        Rows("group join rows", static (o, c) => c.GroupJoin(o, static y => y.Id, static x => x.Customer, static (y, xs) => new { y, xs })),
+        Rows("lists of each customer's orders whole", static (o, c) => c.Select(y => new { y.Id, Orders = o.Where(x => x.Customer == y.Id).ToList() })),
+        Rows("lists of parts of each customer's orders", static (o, c) => c.Select(y => new { y.Id, Orders = o.Where(x => x.Customer == y.Id).Select(static x => new { x.Id, x.Item }).ToArray() })),
+        Rows("group join rows alone", static (o, c) => c.GroupJoin(o, static y => y.Id, static x => x.Customer, static (_, xs) => xs)),
+        Rows("group join rows then steps", static (o, c) => c.GroupJoin(o, static y => y.Id, static x => x.Customer, static (y, xs) => new { y, xs }).Where(static r => r.y.Age > 30 && r.xs.Any()).OrderByDescending(static r => r.xs.Count()).ThenBy(static r => r.y.Id).Take(7)),
+        Rows("group join rows in a tuple", static (o, c) => c.GroupJoin(o, static y => y.Id, static x => x.Customer, static (y, xs) => new ValueTuple<string, IEnumerable<Order>>(y.Name, xs))),
+        Rows("group join rows in a record", static (o, c) => c.GroupJoin(o, static y => y.Id, static x => x.Customer, static (y, xs) => new Orderer(y.Name, xs.Where(static x => x.Paid).Select(static x => x.Amount)))),
+        Rows("group join rows, some and ordered", static (o, c) => c.GroupJoin(o, static y => y.Id, static x => x.Customer, static (y, xs) => new { y.Name, N = xs.Count(), Dear = xs.OrderByDescending(static x => x.Price).ThenBy(static x => x.Id).Take(2).Select(static x => new { x.Id, x.Price }) })),
+        Rows("group join into (query syntax)", static (o, c) => from y in c join x in o on y.Id equals x.Customer into xs where y.City != null select new { y.City, Items = xs.Select(static x => x.Item) }),
+        Rows("select a group's rows unlisted, whole and ordered", static (o, _) => o.GroupBy(static x => x.Region).Select(static g => new { g.Key, Dear = g.OrderByDescending(static x => x.Price).ThenBy(static x => x.Id).Take(3), N = g.Count() })),
+        Rows("select a group's rows unlisted then steps", static (o, _) => o.GroupBy(static x => x.Customer).Select(static g => new { g.Key, Ids = g.Where(static x => x.Paid).Select(static x => x.Id) }).Where(static r => r.Key > 10).OrderByDescending(static r => r.Key).Take(5)),
+        Rows("group by a key and rows", static (o, _) => o.GroupBy(static x => x.Region, static (region, rows) => new { region, rows })),
+        Rows("group by a key, elements and rows", static (o, _) => o.GroupBy(static x => x.Region, static x => x.Units, static (region, units) => new { region, units })),
+        Rows("select a group's rows unlisted", static (o, _) => o.GroupBy(static x => x.Region).Select(static g => new { g.Key, Ids = g.Select(static x => x.Id) })),
         Rows("group join groups", static (o, c) => c.GroupJoin(o, static y => y.Id, static x => x.Customer, static (y, xs) => new { y.Name, Ids = xs.Select(static x => x.Id) })),
         Rows("select many correlated", static (o, c) => c.SelectMany(y => o.Where(x => x.Customer == y.Id), static (y, x) => new { y.Name, x.Id })),
         Rows("select many cross", static (_, c) => c.Take(3).SelectMany(_ => c.Take(2), static (a, b) => new { A = a.Id, B = b.Id })),

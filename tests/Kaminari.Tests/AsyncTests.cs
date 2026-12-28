@@ -54,6 +54,8 @@ public sealed class AsyncTests
     {
         ["ToList"] = (static async o => await o.Where(static x => x.Paid).ToListAsync(), static o => o.Where(static x => x.Paid).ToList()),
         ["ToArray"] = (static async o => await o.OrderBy(static x => x.Price).ToArrayAsync(), static o => o.OrderBy(static x => x.Price).ToArray()),
+        ["chunks"] = (static async o => await o.Select(static x => x.Id).Chunk(30).ToListAsync(), static o => o.Select(static x => x.Id).Chunk(30).ToList()),
+        ["groups themselves"] = (static async o => (await o.GroupBy(static x => x.Region).ToListAsync()).Select(static g => new { g.Key, N = g.Count() }).ToList(), static o => o.GroupBy(static x => x.Region).Select(static g => new { g.Key, N = g.Count() }).ToList()),
         ["groups"] = (static async o => await o.GroupBy(static x => x.Region).Select(static g => new { g.Key, N = g.Count() }).ToListAsync(), static o => o.GroupBy(static x => x.Region).Select(static g => new { g.Key, N = g.Count() }).ToList()),
         ["a join"] = (static async o => await o.Join(o, static x => x.Id, static y => y.Customer, static (x, y) => new { x.Id, Other = y.Id }).ToListAsync(), static o => o.Join(o, static x => x.Id, static y => y.Customer, static (x, y) => new { x.Id, Other = y.Id }).ToList()),
         ["Any"] = (static async o => await o.AnyAsync(), static o => o.Any()),
@@ -225,7 +227,7 @@ public sealed class AsyncTests
     {
         Query<Order> orders = Rows.Orders.AsQuery();
         await Assert.ThrowsAnyAsync<NotSupportedException>(() => orders.CountAsync(static x => decimal.Parse(x.Region) > 0));
-        await Assert.ThrowsAnyAsync<NotSupportedException>(() => orders.GroupBy(static x => x.Region).ToListAsync());
+        await Assert.ThrowsAnyAsync<NotSupportedException>(() => orders.AggregateBy(static x => x.Region, 0, static (sum, x) => sum + x.Quantity).ToListAsync());
         Assert.Contains("Start it with AsQuery()", (await Assert.ThrowsAsync<InvalidOperationException>(() => Rows.Orders.AsQueryable().CountAsync())).Message);
         await Assert.ThrowsAsync<ArgumentNullException>(() => orders.CountAsync(null!));
     }

@@ -163,6 +163,29 @@ module internal GroupSteps =
             let written = if moved && (sliced || holdsGroups) then rewritten else query
             (if holdsGroups then overReadPartsWithin written else written), holdsGroups
 
+    /// A query whose elements hold rows of a group no ToList lists (`groups.Select(g => new { g.Key, Ids = g.Select(x => x.Id) })`,
+    /// `GroupBy(key, (k, rows) => new { k, rows })`), with these listed: its elements then hold no group. None where they
+    /// hold no such sequence.
+    let rec tryListRows (query: Expression) : Expression option =
+        match query with
+        | :? MethodCallExpression as call when isQueryable call ->
+            let arguments = List.ofSeq call.Arguments
+            let ofLast (selector: LambdaExpression) =
+                RowStages.tryListSequences selector
+                |> Option.map (fun listed ->
+                    let made = Expression.Lambda(selector.Type, listed.Body, listed.Parameters)
+                    Expression.Call(call.Method, List.updateAt (arguments.Length - 1) (Expression.Quote made :> Expression) arguments) :> Expression)
+            match call.Method.Name, List.tail arguments with
+            | "Select", [ CleanLambda selector ] when selector.Parameters.Count = 1 && holdsGroupingType selector.Parameters.[0].Type -> ofLast selector
+            | "GroupBy", CleanLambda _ :: rest when not rest.IsEmpty ->
+                match List.last rest with
+                | CleanLambda selector when selector.Parameters.Count = 2 -> ofLast selector
+                | _ -> None
+            | ("Where" | "OrderBy" | "OrderByDescending" | "ThenBy" | "ThenByDescending" | "Take" | "Skip" | "TakeLast" | "SkipLast" | "Reverse"), rest ->
+                tryListRows arguments.Head |> Option.map (fun source -> Expression.Call(call.Method, source :: rest) :> Expression)
+            | _ -> None
+        | _ -> None
+
     /// The stages up to the last one that makes groups, with it, and the steps over its groups. None when no stage makes
     /// the groups.
     let split (stages: LinqStage list) : (LinqStage list * LinqStage list) option =

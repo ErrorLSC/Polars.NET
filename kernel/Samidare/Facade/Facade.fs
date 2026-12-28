@@ -126,6 +126,15 @@ type QueryCompiler =
     static member Compile
         (backend: IQueryBackend, root: ILogicalTableSource, targetType: Type, effectiveExpr: Expression, mergeDiagnostics: bool)
         : CompiledPipeline =
+        // Rows of a group that the elements hold and nothing lists, as lists, where the engine then runs the whole query.
+        let listed = if mergeDiagnostics then None else GroupSteps.tryListRows effectiveExpr
+        match listed |> Option.map (fun listed -> QueryCompiler.CompileAsWritten(backend, root, targetType, listed, false)) with
+        | Some pipeline when pipeline.Compiled.Residual = ClientResidual.None && not pipeline.StepsOverGroups && pipeline.Udfs.IsEmpty -> pipeline
+        | _ -> QueryCompiler.CompileAsWritten(backend, root, targetType, effectiveExpr, mergeDiagnostics)
+
+    static member private CompileAsWritten
+        (backend: IQueryBackend, root: ILogicalTableSource, targetType: Type, effectiveExpr: Expression, mergeDiagnostics: bool)
+        : CompiledPipeline =
         let effectiveExpr, isGrouping = QueryCompiler.InlineComposedRoot effectiveExpr |> QueryCompiler.InlineComposedConstants |> sliceUnderChunks |> GroupSteps.selectLast
         let effectiveExpr = ParameterNames.apart effectiveExpr
         use _schemas = PlanSchemaCache.Enter()

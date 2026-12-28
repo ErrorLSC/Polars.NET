@@ -2,12 +2,10 @@ Aggregate	Terminal	Aggregate
 Aggregate seeded	Terminal	Aggregate
 Contains by a comparer	ClientEvaluation	Contains reads the rows by a function or a comparer the engine does not have
 Count by a user method	Method	Filter: UDF:Twice(col("Quantity")) (over Int32)
-First of groups themselves	Elements	groups of rows (IGrouping)
+Last of chunks	ClientEvaluation	The steps after 'Chunk' run over the elements it makes, which are .NET objects.
 MaxBy a user method	Method	Sort: UDF:Twice(col("Quantity")) (over Int32)
 aggregate by	Elements	pairs of a key and what its rows fold to (AggregateBy)
-chunk	Elements	chunks of rows (arrays)
-group join groups	ClientEvaluation	Failed projection bindings
-groups themselves	Elements	groups of rows (IGrouping)
+chunks then a step	ClientEvaluation	The steps after 'Chunk' run over the elements it makes, which are .NET objects.
 select a user method	Method	Project: UDF:Twice(col("Quantity")) (over Int32)
 where a user method	Method	Filter: UDF:Twice(col("Quantity")) (over Int32)
 where string.Compare	Method	Filter: UDF:Compare(col("Region")) (over StringView)

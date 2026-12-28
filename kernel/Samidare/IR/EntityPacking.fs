@@ -660,7 +660,14 @@ module internal EntityPacking =
 
             let members =
                 rowMembers rowType
-                |> Array.map (fun name -> name, translate ctx schema nullExtended (memberNamed row name))
+                |> Array.map (fun name ->
+                    let member' = memberNamed row name
+                    // A list of objects is no scalar the translator resolves: it is the column the row holds it in.
+                    let listed () =
+                        let item = ClrTypeHelper.TryGetEnumerableElementType member'.Type
+                        if isCollectionType member'.Type && not (isNull item) && not (ClrTypeHelper.IsScalarType item) then rowShape.TryResolve(RowScope.Path [], name) |> Option.map (fun column -> ScalarExpr.Column column, false)
+                        else None
+                    name, translate ctx schema nullExtended member' |> Option.orElseWith listed)
 
             // Scope resolution falls back to the member's own name, which need not be a column of the plan.
             let available = set cols

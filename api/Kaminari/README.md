@@ -23,8 +23,8 @@ record Total(string Region, decimal Amount);
 * **A query runs in the engine as a whole, or not at all.** What the engine cannot run is refused with a
   `NotSupportedException` that names every part and the way out, before a row is read. There is no other engine behind
   it, and no step of a query is ever run over the rows in memory unasked: not a filter or a projection the compiler
-  cannot write for the engine, not a function of the caller's, not the making of groups. Whoever wants a step run in
-  memory ends the query before it with `AsEnumerable()`.
+  cannot write for the engine, not a function of the caller's. Whoever wants a step run in memory ends the query before
+  it with `AsEnumerable()`.
 * **The rows are not held.** `AsQuery()` enumerates nothing. Each run enumerates the rows once for each time the query
   reads them (twice where it joins them with themselves, perhaps at the same time), on the engine's threads, a batch of
   rows as the engine asks for one; the enumerator is disposed when the run ends, also where it ends early. What the
@@ -44,6 +44,12 @@ record Total(string Region, decimal Amount);
   `SequenceEqual` compares the elements of both by their `Equals`, as they come. `Aggregate` is refused: it folds by a
   function of the caller's. Elements asked for as a supertype of the rows (`Cast<object>()`, an interface) are the rows, read
   as the type they are.
+* **Groups and chunks**: the elements of a query may be groups (`GroupBy(..).ToList()`): the engine gives each key with a
+  list of its rows, which is handed on as an `IGrouping`. All the rows are then in memory, as with LINQ to Objects; whoever
+  needs their number or a sum selects that in the query. Rows a result holds without a `ToList` (`os` of a `join .. into os`,
+  `g.Select(x => x.Id)`) are such lists too. `Chunk(n)` as the last step puts each `n` rows in an array as they are read,
+  no more than a chunk at a time; a step after it is refused, but one that takes chunks by their place (`Skip`, `Take`,
+  `First`, `ElementAt`).
 * **Awaited**: each has its form with `Async` (`ToListAsync`, `CountAsync`, `ToDictionaryAsync`, ...), a `Task` with a token to cancel it, and
   `AsAsyncEnumerable()` gives the rows to `await foreach`. The thread is given back where the engine waits for a source to be
   read; it computes on the thread that asked. `Query<T>` is no `IAsyncEnumerable<T>`: .NET's own `Where` over those would then
@@ -55,6 +61,7 @@ record Total(string Region, decimal Amount);
 |---|---|
 | `Linq/QueryExtensions.cs` | `AsQuery()`: the entry |
 | `Linq/Query.cs` | `Query<T>` (an `IQueryable<T>`: compiles, refuses, binds, reads the rows) and its provider |
+| `Linq/GroupsQuery.cs`, `Linq/ChunksQuery.cs` | Queries whose elements are groups, or chunks: made of the engine's rows as they are read |
 | `Linq/Terminals.cs` | The queries that end in one value |
 | `Linq/AsyncQueryExtensions.cs` | The awaited forms |
 | `Linq/PlanRun.cs` | A plan bound for the engine, and what it gives read as rows or as one value |

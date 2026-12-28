@@ -572,6 +572,8 @@ sales.GroupBy(s => s.Region)
 g.Where(s => s.Price > 0).OrderBy(s => s.Date).Take(3).Select(s => new { s.Id, s.Price }).ToList()
 ```
 
+A result that holds the elements without a `ToList` (`new { g.Key, Ids = g.Select(s => s.Id) }`, or the matches `os` of a `join .. into os`) gets a list of them, read with the row.
+
 ### One row of each group
 
 ```csharp

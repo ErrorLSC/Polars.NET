@@ -81,7 +81,11 @@ public sealed class ShapeTests
     // What a query gives, each element as text; in the order they come, or sorted where the query says none.
     private static List<string> Formatted(object? result, bool ordered)
     {
-        List<string> rows = result is IEnumerable elements and not string ? [.. elements.Cast<object?>().Select(Format)] : [Format(result)];
+        // (The key of a group that is an element or the value; a sequence inside an element may be one in LINQ to Objects, for all its type says.)
+        bool groups = result is not IQueryable { ElementType: var element } || element.IsGenericType && element.GetGenericTypeDefinition() == typeof(IGrouping<,>);
+        List<string> rows = result is IEnumerable elements and not string && (result is IQueryable || Key(result) == "")
+            ? [.. elements.Cast<object?>().Select(e => (groups && e is not null ? Key(e) : "") + Format(e))]
+            : [(result is null ? "" : Key(result)) + Format(result)];
         if (!ordered) rows.Sort(StringComparer.Ordinal);
         return rows;
     }
@@ -99,7 +103,7 @@ public sealed class ShapeTests
         IFormattable formattable => formattable.ToString(null, CultureInfo.InvariantCulture),
         bool flag => flag ? "true" : "false",
         ITuple tuple => $"({string.Join(", ", Enumerable.Range(0, tuple.Length).Select(i => Format(tuple[i])))})",
-        IEnumerable elements => $"{Key(value)}[{string.Join(", ", elements.Cast<object?>().Select(Format))}]",
+        IEnumerable elements => $"[{string.Join(", ", elements.Cast<object?>().Select(Format))}]",
         _ => $"{{{string.Join(", ", value.GetType().GetProperties(BindingFlags.Public | BindingFlags.Instance).Where(static p => p.GetIndexParameters().Length == 0 && p.Name != "EqualityContract").Select(p => $"{p.Name} = {Format(p.GetValue(value))}"))}}}",
     };
 

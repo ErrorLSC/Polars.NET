@@ -395,6 +395,21 @@ module internal ScalarPlanner =
                     match PartialEvaluator.tryEvaluate index with
                     | Some(:? int as i) when i >= 0 -> Some(evaluateOverFewRows m (source |> chosen "Skip" i |> chosen "Take" 1) [ Expression.Constant 0 ])
                     | _ -> None
+                // By a predicate: of the groups it holds for.
+                | ("First" | "FirstOrDefault" | "Single" | "SingleOrDefault" | "Last" | "LastOrDefault"), [ CleanLambda predicate ] when isGroupingType group ->
+                    let kept = Expression.Call(typeof<Queryable>, "Where", [| group |], source, Expression.Quote predicate)
+                    Some { Terminal = ScalarTerminal.Replanned(Expression.Call(typeof<Queryable>, m.Name, [| group |], kept), false); Finish = castFinish<'TResult> }
+                // The group of the least or greatest key is the first of them sorted by it, those of a null key last.
+                | ("MinBy" | "MaxBy"), [ CleanLambda key ] when isGroupingType group && ClrTypeHelper.IsScalarType key.ReturnType ->
+                    let sorted (name: string) (key: LambdaExpression) (groups: Expression) : Expression =
+                        Expression.Call(typeof<Queryable>, name, [| group; key.ReturnType |], groups, Expression.Quote key)
+                    let ordered =
+                        if m.Name = "MaxBy" then sorted "OrderByDescending" key source
+                        elif not (NullSemantics.isNullableClrType key.ReturnType) then sorted "OrderBy" key source
+                        else
+                            let isNull = Expression.Lambda(Expression.Equal(key.Body, Expression.Constant(null, key.ReturnType)), key.Parameters)
+                            source |> sorted "OrderBy" isNull |> sorted "ThenBy" key
+                    Some { Terminal = ScalarTerminal.Replanned(Expression.Call(typeof<Queryable>, "FirstOrDefault", [| group |], ordered), false); Finish = castFinish<'TResult> }
                 | _ -> None
             elif not src.HasRowScopes || src.RequiresClientEvaluation then
                 None

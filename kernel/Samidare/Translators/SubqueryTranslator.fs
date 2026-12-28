@@ -170,6 +170,39 @@ module internal SubqueryTranslator =
         | Some sel -> overElement eval ctx scopeId plan sel
         | None -> singleColumn plan |> Option.map ScalarExpr.Column
 
+    /// The element of a sequence whole, an object of type `t`: its members, the plan's columns, as one struct.
+    let private wholeElement (plan: LogicalPlan) (sequence: Expression) (t: Type) : ScalarExpr option =
+        if ClrTypeHelper.IsScalarType t then
+            None
+        else
+            let columns = columnsOf plan
+            ColumnResolver.tryWholeRowStruct t columns
+            |> Option.map (fun packed ->
+                // Elements an outer join may leave missing (`.Select(t => t.d)` after it) are rows of nulls
+                // there: the struct is null where the entity's presence probe is (rows that carry a marker
+                // are guarded by it already).
+                if columns |> List.exists ColumnResolver.isPresenceColumn || not (CompilationScope.Current.MayMissElementsOf sequence) then
+                    packed
+                else
+                    let members = ClrTypeHelper.GetModelProperties t |> Array.map _.Name |> List.ofArray
+                    match ColumnResolver.presenceProbe t (fun m -> if List.contains m columns then Some m else None) members with
+                    | Some probe ->
+                        ScalarExpr.Conditional(ScalarExpr.Unary(UnaryOp.IsNull, probe), ScalarExpr.Literal(LiteralValue.Null LogicalTypes.Null), packed)
+                    | None -> packed)
+
+    /// `ToList()` / `ToArray()` of a sequence of objects: a list of their structs.
+    let private tryListOfObjects (eval: ScalarExprEvaluator) (ctx: TranslationContext) (expr: Expression) : ScalarExpr option =
+        match ExpressionPatterns.unwrap expr with
+        | MethodCall(m, null, [ sequence ])
+        | MethodCall(m, sequence, []) when (m.Name = "ToList" || m.Name = "ToArray") && not (isNull sequence) ->
+            let scopeId = CompilationScope.Current.NextId()
+            rowsOf eval ctx scopeId sequence None
+            |> Option.bind (fun plan ->
+                wholeElement plan sequence (elementType sequence)
+                |> Option.map (fun value ->
+                    ScalarExpr.Subquery(scopeId, LogicalPlan.Project(plan, [ ("value", ScalarExpr.Aggregation(AggKind.List, Some value, false)) ]), SubqueryKind.Scalar)))
+        | _ -> None
+
     /// The default of a value type as a literal, member by member for a struct of several; None when a member has none.
     let rec private defaultValueOf (t: Type) : ScalarExpr option =
         let nullOf (t: Type) = LogicalTypes.tryOfClrType t |> Option.map (fun lt -> ScalarExpr.Literal(LiteralValue.Null lt))
@@ -245,22 +278,7 @@ module internal SubqueryTranslator =
                     let defaultElement = if isDefaulted then defaultValueOf mc.Type else None
                     valueOf eval ctx scopeId plan selector
                     |> Option.orElseWith (fun () ->
-                        if path.IsEmpty && not (ClrTypeHelper.IsScalarType mc.Type) then
-                            let columns = columnsOf plan
-                            ColumnResolver.tryWholeRowStruct mc.Type columns
-                            |> Option.map (fun packed ->
-                                // Elements an outer join may leave missing (`.Select(t => t.d)` after it) are rows of nulls
-                                // there: the struct is null where the entity's presence probe is (rows that carry a marker
-                                // are guarded by it already).
-                                if columns |> List.exists ColumnResolver.isPresenceColumn || not (CompilationScope.Current.MayMissElementsOf s) then
-                                    packed
-                                else
-                                    let members = ClrTypeHelper.GetModelProperties mc.Type |> Array.map _.Name |> List.ofArray
-                                    match ColumnResolver.presenceProbe mc.Type (fun m -> if List.contains m columns then Some m else None) members with
-                                    | Some probe ->
-                                        ScalarExpr.Conditional(ScalarExpr.Unary(UnaryOp.IsNull, probe), ScalarExpr.Literal(LiteralValue.Null LogicalTypes.Null), packed)
-                                    | None -> packed)
-                        else None)
+                        if path.IsEmpty then wholeElement plan s mc.Type else None)
                     |> Option.filter (fun _ -> not isDefaulted || defaultElement.IsSome)
                     |> Option.map (fun value ->
                         let column = "value"
@@ -368,4 +386,5 @@ module internal SubqueryTranslator =
                             | "ToList" | "ToArray" -> over AggKind.List
                             | _ -> None
                         aggregate |> Option.map (fun a -> ScalarExpr.Subquery(scopeId, LogicalPlan.Project(plan, [ ("value", a) ]), SubqueryKind.Scalar)))
+                    |> Option.orElseWith (fun () -> tryListOfObjects eval ctx expr)
                 | None -> None

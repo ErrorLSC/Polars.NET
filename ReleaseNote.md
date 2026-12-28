@@ -57,6 +57,7 @@
 * An index below 0 into a list column (`x.Items[i]` with a negative `i`) gives null, as an index past the list does. It counted from the end.
 * `string.Join(separator, g.Select(...))` over a group is computed by the engine. The query read every group into memory first and joined the texts there.
 * `Union`, `Intersect` and `Except` of a list column and a collection the query captures (`x.Tags.Intersect(wanted)`), and `FirstOrDefault`, `LastOrDefault` and `ElementAtOrDefault` of a list column, are computed by the engine. They ran on the client.
+* Rows of a group or of a `GroupJoin` that a result holds without a `ToList` (`new { c.Name, Orders = os }`, `new { g.Key, Ids = g.Select(x => x.Id) }`), and lists of whole objects in a correlated subquery (`orders.Where(o => o.CustomerId == c.Id).ToList()`), are computed by the engine. They were made on the client.
 
 ### Fixed
 

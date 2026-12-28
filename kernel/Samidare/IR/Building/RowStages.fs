@@ -173,13 +173,59 @@ module internal RowStages =
                 let row = Expression.Parameter(rowType, "row")
                 clientMap shape (Expression.Lambda(Expression.Field(row, "Item1"), row)) { state with Plan = plan })
 
+    /// A selector with the sequences its rows hold listed: a member of type `IEnumerable<T>` (the matches of a GroupJoin, a query of
+    /// each row's), or the row itself, is what LINQ to Objects makes as it is read, and an engine's row holds a list of. None where
+    /// it holds none. (An `IQueryable<T>` is no list; a constructor's parameter says which of them a member is.)
+    let tryListSequences (lam: LambdaExpression) : LambdaExpression option =
+        let isSequence (t: Type) = t.IsGenericType && t.GetGenericTypeDefinition() = typedefof<System.Collections.Generic.IEnumerable<_>>
+        let mutable listed = false
+        let isList (value: Expression) = let t = (ExpressionPatterns.unwrap value).Type in t.IsArray || t.IsClass
+        let rec listedAs (t: Type) (value: Expression) : Expression =
+            if isSequence t && not (isList value) then
+                listed <- true
+                Expression.Call(typeof<System.Linq.Enumerable>, "ToArray", t.GetGenericArguments(), value)
+            else
+                match value with
+                | :? NewExpression as made when made.Arguments.Count > 0 && not (isNull made.Constructor) && not (isValueConstruction made) ->
+                    let arguments = Seq.map2 (fun (p: Reflection.ParameterInfo) argument -> listedAs p.ParameterType argument) (made.Constructor.GetParameters()) made.Arguments
+                    made.Update arguments
+                | :? MemberInitExpression as made ->
+                    let bindings =
+                        made.Bindings
+                        |> Seq.map (function
+                            | :? MemberAssignment as assigned ->
+                                let t = match assigned.Member with :? Reflection.PropertyInfo as p -> p.PropertyType | m -> (m :?> Reflection.FieldInfo).FieldType
+                                assigned.Update(listedAs t assigned.Expression) :> MemberBinding
+                            | other -> other)
+                    made.Update(made.NewExpression, bindings)
+                | _ -> value
+        let body = listedAs lam.ReturnType lam.Body
+        if listed then Some(Expression.Lambda(body, lam.Parameters)) else None
+
+    /// Whether the elements of a query are those that `stages`, its last ones, are given: steps that choose or order rows.
+    let keepElements (stages: LinqStage list) : bool =
+        stages
+        |> List.forall (function
+            | LinqStage.Filter _ | LinqStage.Sort _ | LinqStage.Take _ | LinqStage.Skip _ | LinqStage.TakeLast _ | LinqStage.SkipLast _ | LinqStage.Reverse -> true
+            | _ -> false)
+
     /// Select: a native projection, an entity reshaping, or a client projection.
     let project (env: StageEnv) (continueWith: StageContinuation) (state: CompiledLogicalQuery) (rowShape: RowShape) (tail: LinqStage list) (lam: LambdaExpression) : CompiledLogicalQuery =
         match tryProject state rowShape (SchemaInference.inferPlanSchema state.Plan).ColumnNames lam with
         | Some(plan, shape) -> continueWith { state with Plan = plan } shape tail
         | None ->
-            let held = tryElementFromRow state rowShape (SchemaInference.inferPlanSchema state.Plan).ColumnNames lam
-            continueWith (held |> Option.defaultWith (fun () -> clientMap rowShape lam state)) RowShape.Empty tail
+            let columns = (SchemaInference.inferPlanSchema state.Plan).ColumnNames
+            let scope = CompilationScope.Current
+            let reason = scope.FallbackReason
+            // (Not before a step that makes other elements: it may take the sequence for the rows it is, as a left join does.)
+            match (if keepElements tail then tryListSequences lam |> Option.bind (tryProject state rowShape columns) else None) with
+            | Some(plan, shape) ->
+                scope.FallbackReason <- None
+                continueWith { state with Plan = plan } shape tail
+            | None ->
+                scope.FallbackReason <- reason
+                let held = tryElementFromRow state rowShape columns lam
+                continueWith (held |> Option.defaultWith (fun () -> clientMap rowShape lam state)) RowShape.Empty tail
 
     /// Select, Where, TakeWhile or SkipWhile by a lambda over the row and its position: the position is a column of the
     /// rows while the lambda runs. A lambda that does not translate so, or holds a subquery, runs as the plain operator over
