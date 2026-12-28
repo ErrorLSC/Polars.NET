@@ -40,6 +40,9 @@ public sealed record JsonReadOptions
     /// <summary>At most this many rows (the first ones).</summary>
     public long? MaxRows { get; init; }
 
+    /// <summary>Whether whoever reads may stop long before the end, no one knows when: a dataset begins with one chunk of records and reads ahead by more as they are taken, as it does for a small <see cref="MaxRows"/>.</summary>
+    internal bool MayEnd { get; init; }
+
     /// <summary>Rows per record batch (a batch may be shorter: batches never span the input's chunks).</summary>
     public int BatchSize { get; init; } = DefaultBatchSize;
 

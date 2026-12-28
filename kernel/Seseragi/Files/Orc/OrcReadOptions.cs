@@ -19,6 +19,9 @@ public sealed record OrcReadOptions
     /// </summary>
     public long? MaxRows { get; init; }
 
+    /// <summary>Whether whoever reads may stop long before the end, no one knows when: a dataset begins with one stripe and reads ahead by more as they are taken, as it does for a small <see cref="MaxRows"/>.</summary>
+    internal bool MayEnd { get; init; }
+
     /// <summary>
     /// A row filter in the query compiler's IR: stripes whose statistics show that no row can pass it are not read, nor
     /// the row groups of a stripe whose row index (its groups' statistics) or Bloom filters show it (a stripe's index

@@ -106,6 +106,9 @@ public sealed record CsvReadOptions : ICsvFormat
     /// <summary>At most this many rows (the first ones).</summary>
     public long? MaxRows { get; init; }
 
+    /// <summary>Whether whoever reads may stop long before the end, no one knows when: a dataset begins with one chunk of records and reads ahead by more as they are taken, as it does for a small <see cref="MaxRows"/>.</summary>
+    internal bool MayEnd { get; init; }
+
     /// <summary>
     /// The name of an Int64 column put first in the batches, numbering each record from <see cref="RowIndexOffset"/> in
     /// the order of the input; null adds none.

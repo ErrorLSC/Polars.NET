@@ -15,6 +15,9 @@ public sealed record IpcReadOptions
     /// <summary>The most rows to read, in order (with <see cref="FilterRows"/>, the rows delivered after filtering); null reads them all.</summary>
     public long? MaxRows { get; init; }
 
+    /// <summary>Whether whoever reads may stop long before the end, no one knows when: a dataset begins with one batch and reads ahead by more as they are taken, as it does for a small <see cref="MaxRows"/>.</summary>
+    internal bool MayEnd { get; init; }
+
     /// <summary>
     /// Whether a local file is read through a memory mapping (<see cref="IpcMemoryMap.Auto"/> by default). Only files
     /// opened by path are mapped: other sources (streams, even file streams, memory, stores) ignore it.

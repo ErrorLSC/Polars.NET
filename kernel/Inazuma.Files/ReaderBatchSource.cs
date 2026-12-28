@@ -50,6 +50,7 @@ internal sealed class ReaderBatchSource(string name, Schema dataset, IReadOnlyLi
         FilterRows = read.Filter is not null || read.Tests.Count > 0,
         RowTests = read.Tests,
         MaxRows = read.Read.MostRows,
+        MayEnd = read.Read.MayEnd,
         MaxDegreeOfParallelism = read.Read.Threads,
     }));
 
@@ -66,6 +67,7 @@ internal sealed class ReaderBatchSource(string name, Schema dataset, IReadOnlyLi
             FilterRows = read.Filter is not null,
             FromEnd = read.Read.FromEnd,
             MaxRows = read.Read.MostRows,
+            MayEnd = read.Read.MayEnd,
             MaxDegreeOfParallelism = read.Read.Threads,
             // (Columns that are members' take the keys that name them in any case, as JsonReader<T> reads a file.)
             KeysIgnoreCase = columns is not null,
@@ -82,6 +84,7 @@ internal sealed class ReaderBatchSource(string name, Schema dataset, IReadOnlyLi
         FilterRows = read.Filter is not null || read.Tests.Count > 0,
         RowTests = read.Tests,
         MaxRows = read.Read.MostRows,
+        MayEnd = read.Read.MayEnd,
         MaxDegreeOfParallelism = read.Read.Threads,
     }), () => dataset.Options.FileRowIndexColumn is null);
 
@@ -95,6 +98,7 @@ internal sealed class ReaderBatchSource(string name, Schema dataset, IReadOnlyLi
         FilterRows = read.Filter is not null || read.Tests.Count > 0,
         RowTests = read.Tests,
         MaxRows = read.Read.MostRows,
+        MayEnd = read.Read.MayEnd,
         MaxDegreeOfParallelism = read.Read.Threads,
     }), static () => true);
 
@@ -106,6 +110,7 @@ internal sealed class ReaderBatchSource(string name, Schema dataset, IReadOnlyLi
         Filter = read.Filter,
         FilterRows = read.Filter is not null,
         MaxRows = read.Read.MostRows,
+        MayEnd = read.Read.MayEnd,
         MaxDegreeOfParallelism = read.Read.Threads,
     }));
 }

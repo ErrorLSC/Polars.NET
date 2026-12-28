@@ -54,6 +54,9 @@ public sealed record AvroReadOptions
     /// <summary>Stop after this many rows.</summary>
     public long? MaxRows { get; init; }
 
+    /// <summary>Whether whoever reads may stop long before the end, no one knows when: a dataset begins with one run of blocks and reads ahead by more as they are taken, as it does for a small <see cref="MaxRows"/>.</summary>
+    internal bool MayEnd { get; init; }
+
     /// <summary>
     /// A row filter in the query compiler's IR, evaluated with <see cref="FilterRows"/> (Avro data has no statistics to
     /// skip blocks by, so without it the filter does nothing). Columns are the top-level names, struct fields are reached

@@ -215,7 +215,7 @@ public sealed class OrcDatasetReader : IDisposable, IAsyncDisposable, IDatasetBa
         // One budget for the window's items and the columns decoded side by side: a thread that reads a stripe holds its
         // slot from the read to the batch, the columns it decodes meanwhile not counted again.
         var window = new OrderedUnits<FileSlot, Output>(new Units(this, gate, threads),
-            new OrderedUnitsLimits(ahead, ahead * BytesPerUnitAhead, DatasetLimits.FilesInFlight(_dataset.Options, Remote, ahead), Grows: DatasetLimits.IsFew(_options.MaxRows)),
+            new OrderedUnitsLimits(ahead, ahead * BytesPerUnitAhead, DatasetLimits.FilesInFlight(_dataset.Options, Remote, ahead), Grows: _options.MayEnd || DatasetLimits.IsFew(_options.MaxRows)),
             async: useAsync || Remote, ct, helpers: threads.Work);
         try
         {
