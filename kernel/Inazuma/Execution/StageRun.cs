@@ -16,6 +16,8 @@ namespace Kaminari.Inazuma.Execution;
 /// no thread works on them: the consumer hands pieces of the source's batches on, which share their memory (but where strings with
 /// offsets become views over the same bytes: the threads make those). Where steps only leave
 /// some of them out (<see cref="Stage.PassesKept"/>), a morsel of which none is left out is such a piece too (<see cref="KeptMorsel"/>).
+/// Where a limit is the last step to leave rows out and the rows go on in order, the threads work ahead of it as well, each until what
+/// it made alone would fill it: the consumer counts what it takes of their pieces (<see cref="Within"/>).
 /// </summary>
 internal sealed class StageRun : IDisposable
 {
@@ -42,6 +44,9 @@ internal sealed class StageRun : IDisposable
     private readonly bool _passesKept; // the rows are a source's, some left out: a morsel kept whole is handed on as it lies
     private Morsel? _passed; // rows to hand on as they are, once those the threads are at work on, which come before, are
     private readonly ByteBudget? _side; // counts what the threads hold ahead of an entry these rows are an input of
+    private readonly bool _counts; // the rows the threads make are counted here: those left out first, and those then taken
+    private long _skip, _take;
+    private bool _enough; // no more are wanted
     private double _pieceBytes; // the bytes of a morsel's pieces for each of its rows, as the last one done had them
 
     private readonly List<Morsel> _group = []; // morsels of few rows read and not yet given to a thread: one item of work together
@@ -58,8 +63,8 @@ internal sealed class StageRun : IDisposable
     // hundredth of it), and the next would take as long.
     private static readonly TimeSpan GroupRead = TimeSpan.FromMicroseconds(100);
 
-    /// <summary>What a thread made of the morsels it was given: its batches where they are handed on in order (null: gathered apart), which of them are a morsel as it lies in the source's memory (null: none), and the bytes they are counted as while they wait.</summary>
-    private readonly record struct Pieces(List<RecordBatch>? Batches, List<bool>? Passed, long Bytes);
+    /// <summary>What a thread made of the morsels it was given: its batches where they are handed on in order (null: gathered apart), which of them are a morsel as it lies in the source's memory (null: none), the bytes they are counted as while they wait, and what failed behind them, where it matters only if they are not enough.</summary>
+    private readonly record struct Pieces(List<RecordBatch>? Batches, List<bool>? Passed, long Bytes, ExceptionDispatchInfo? Failure = null);
 
     /// <param name="stage">The stage.</param>
     /// <param name="gathered">What the stages before gathered, by number: those it reads are there.</param>
@@ -79,10 +84,12 @@ internal sealed class StageRun : IDisposable
         _passes = stage.Passes;
         _passesKept = stage.PassesKept;
         (_stage, _options, _gathered, _input) = (stage, options, gathered, new(stage, gathered, options, _passes || _passesKept ? result.Schema : null, _passesKept ? options.PassRows : Math.Min(options.PassRows, options.BatchRows / 2)));
-        // A limit counts rows in order, and a few rows, and what joins make of them, are not worth a thread.
-        bool alone = options.Workers == 1 || stage.Sink is { OneThread: true } || stage.Pipelines.Any(static p => p.Limits.Length > 0)
+        var counted = Counted(stage);
+        // A limit counts rows in order: where not behind the threads, it is one's to run. And a few rows, and what joins make of them, are not worth a thread.
+        bool alone = options.Workers == 1 || stage.Sink is { OneThread: true } || counted is null && stage.Pipelines.Any(static p => p.Counts)
             || stage.Pipelines.All(static p => p.Source is null && p.Entry is null) && stage.Pipelines.Index().Where(static p => p.Item.Reads >= 0).Sum(p => gathered[p.Item.Reads]!.Count * _input.FanOut(p.Index)) <= options.BlockRows
                 && stage.Pipelines.Index().Where(static p => p.Item.Reads >= 0).Sum(p => _input.ItemsRead(p.Index)) <= (long)options.BlockRows * options.MorselItems / options.MorselRows;
+        if (!alone && counted is var (threads, start)) (_stage, _counts, (_skip, _take)) = (threads, true, start);
         if (alone || stage.Sink is { Merges: false }) _gathering = stage.Sink?.Start();
         _ordered = stage.Sink is null ? result : _gathering as IOrderedSink;
         if (alone) (_gathering as IPartialGathering)?.Begin(0);
@@ -93,7 +100,31 @@ internal sealed class StageRun : IDisposable
             _workers = new(stage, gathered, options, _passesKept ? Kept(_ordered!) : (IBlockSink?)_gathering ?? _ordered!, _stop);
             if (_gathering is IPartialGathering { Partitions: true }) _workers.Appended = Look;
         }
-        else _ahead = new(feeds ? options.Workers : 2 * options.Workers, options.Workers, help: !feeds, opened: stage.Sink is not null, dropped: Drop);
+        else _ahead = new(feeds ? options.Workers : 2 * options.Workers, options.Workers, help: !feeds, opened: stage.Sink is not null && !_counts, dropped: Drop);
+    }
+
+    // Where one limit is all that counts rows, no row is left out behind it, and the stage's rows go on in their order: the stage with a limit
+    // that each thread counts for itself, up to as many rows as are wanted of all; and what is skipped and taken of them together.
+    private static (Stage Stage, (long Skip, long Take) Start)? Counted(Stage stage)
+    {
+        if (stage.Sink is { Merges: true } or { OneThread: true } || stage.Pipelines[..^1].Any(static p => p.Counts) || stage.Pipelines[^1] is not { Next: < 0, Probe: null, Explode: null } last) return null;
+        LimitStep[] limits = [.. last.Steps.OfType<LimitStep>()];
+        if (limits is not [var limit] || last.Steps.Last(static s => s is SelectingStep) != limit) return null;
+        var (skip, take) = limit.Start;
+        (long, long)[] each = [.. last.Limits];
+        each[limit.Number] = (0, skip > long.MaxValue - take ? long.MaxValue : skip + take);
+        return (stage with { Pipelines = [.. stage.Pipelines[..^1], last with { Limits = each }] }, (skip, take));
+    }
+
+    // Of the rows of a piece, which is this method's from now on, those wanted; null: none.
+    private RecordBatch? Within(RecordBatch piece)
+    {
+        if (!_counts) return piece;
+        int skipped = (int)Math.Min(_skip, piece.Length), taken = (int)Math.Min(_take, piece.Length - skipped);
+        _skip -= skipped;
+        _take -= taken;
+        if (taken == piece.Length && taken > 0) return piece;
+        using (piece) return taken == 0 ? null : ArrowBatches.SliceShared(piece.Schema, [.. piece.Arrays], skipped, taken);
     }
 
     /// <summary>Works on through the rows; false when there are none left, or no more are needed.</summary>
@@ -108,7 +139,7 @@ internal sealed class StageRun : IDisposable
         bool more;
         using (_stop.On(cancellationToken)) more = await StepOnAsync(async, cancellationToken).ConfigureAwait(false);
         // Cancelled after the last look at it: this read may have all its rows, but those at work on the next ones have stopped.
-        if (_stop.IsSet) throw new OperationCanceledException(cancellationToken);
+        if (_stop.IsSet && (!_enough || cancellationToken.IsCancellationRequested)) throw new OperationCanceledException(cancellationToken);
         return more;
     }
 
@@ -142,7 +173,7 @@ internal sealed class StageRun : IDisposable
     {
         KeptMorsel? kept = workers.Kept;
         kept?.Begin(morsel);
-        for (int done = 0; done < morsel.Length && !_stop.IsSet; done += _options.BlockRows)
+        for (int done = 0; done < morsel.Length && !_stop.IsSet && !workers.IsFinished(morsel.Pipeline); done += _options.BlockRows)
         {
             int rows = Math.Min(_options.BlockRows, morsel.Length - done);
             kept?.Block(morsel.Start + done, rows);
@@ -176,6 +207,7 @@ internal sealed class StageRun : IDisposable
 
     private async ValueTask<bool> StepAheadAsync(bool async, CancellationToken cancellationToken)
     {
+        if (_enough) return false;
         // (Whatever is held, the morsel the reader waits for is begun: with none at work the loop's end is the rows' end.)
         while (_more && _ahead!.HasRoom && _passed is null && (_side is null || _ahead.Count == 0 || _side.HasRoom))
         {
@@ -252,8 +284,9 @@ internal sealed class StageRun : IDisposable
             {
                 try
                 {
-                    if (made.Passed?[p] == true) _ordered!.AppendPassed(pieces[p]);
-                    else _ordered!.Append(pieces[p]);
+                    if (Within(pieces[p]) is not { } piece) continue;
+                    if (made.Passed?[p] == true) _ordered!.AppendPassed(piece);
+                    else _ordered!.Append(piece);
                 }
                 catch
                 {
@@ -262,6 +295,14 @@ internal sealed class StageRun : IDisposable
                 }
             }
         }
+        if (_counts && _take == 0)
+        {
+            // Whatever the threads are at beyond is wanted by no one, nor what it fails with.
+            _enough = true;
+            _stop.Set();
+            _ahead.Dispose();
+        }
+        else made.Failure?.Throw();
         return true;
     }
 
@@ -317,6 +358,7 @@ internal sealed class StageRun : IDisposable
                     continue;
                 }
                 if (lane is null && !_lanes.TryTake(out lane)) lane = Lane();
+                if (_counts && lane.IsFinished(morsel.Pipeline)) break; // what this thread made, all of it before these rows, is enough
                 lane.Morsel = first + m;
                 lane.Apart?.Begin(first + m);
                 if (Kept(lane, morsel)) Whole(morsel);
@@ -335,8 +377,9 @@ internal sealed class StageRun : IDisposable
             if (lane is not null) _lanes.Add(lane);
             return new(pieces, passed, bytes);
         }
-        catch
+        catch (Exception e)
         {
+            if (_counts && lane is not null && e is not OperationCanceledException && Reached(e) is { } reached) return reached;
             pieces?.ForEach(static p => p.Dispose()); // no one takes them
             if (lane is not null) Free(lane); // it holds a part of these rows
             throw;
@@ -345,6 +388,22 @@ internal sealed class StageRun : IDisposable
         {
             if (!counted) _side?.Give(expected);
             foreach (Morsel morsel in morsels) morsel.Rows.Release();
+        }
+
+        // The rows before the one that failed: where they are enough, nobody asks for that one. As one thread has it, which works no
+        // further than the limit. Null: they cannot be had.
+        Pieces? Reached(Exception e)
+        {
+            try
+            {
+                Gathered();
+            }
+            catch
+            {
+                return null;
+            }
+            Free(lane!);
+            return new(pieces, passed, 0, ExceptionDispatchInfo.Capture(e));
         }
 
         // What the lane gathered of the morsels so far, as pieces of their own.
@@ -377,7 +436,11 @@ internal sealed class StageRun : IDisposable
     }
 
     // The threads' rows on their way to what gathers them all: refused as soon as there are too many, not once they are there.
-    private void Made(long rows) => RowGatherer.Check(Interlocked.Add(ref _made, rows), _ordered!.MostRows);
+    // (Not where a limit takes some of them only.)
+    private void Made(long rows)
+    {
+        if (!_counts) RowGatherer.Check(Interlocked.Add(ref _made, rows), _ordered!.MostRows);
+    }
 
     private IBlockSink Apart()
     {
@@ -465,14 +528,15 @@ internal sealed class StageRun : IDisposable
     /// <summary>What the stage gathered, once <see cref="StepAsync"/> found its end.</summary>
     public IRowBlocks Finish(CancellationToken cancellationToken)
     {
-        using CancellationTokenRegistration stopping = _stop.On(cancellationToken);
+        StopFlag stop = _enough ? new() : _stop; // (that the threads were stopped is no word on what they gathered)
+        using CancellationTokenRegistration stopping = stop.On(cancellationToken);
         if (_workers is null && _ordered is null)
         {
             if (!Combined(cancellationToken, [.. _lanes.Select(static l => l.Apart!)])) MergeLanes();
         }
         else if (!_full.IsEmpty) Combined(cancellationToken, [(IPartialGathering)_gathering!]);
         _gathering ??= _stage.Sink!.Start(); // there was no row
-        IRowBlocks rows = _gathering.Finish(_options.Workers, _stop) ?? throw new OperationCanceledException(cancellationToken);
+        IRowBlocks rows = _gathering.Finish(_options.Workers, stop) ?? throw new OperationCanceledException(cancellationToken);
         _gathering = null;
         return rows;
     }

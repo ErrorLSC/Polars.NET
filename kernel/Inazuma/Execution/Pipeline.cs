@@ -259,11 +259,20 @@ internal sealed record Pipeline(
         return [.. Output.Select(register => given.IndexOf(register))];
     }
 
+    /// <summary>
+    /// Which of the rows that would enter do, counted as they come: a limit that stood before any other step that leaves rows out. Whoever
+    /// cuts the rows into runs for the threads leaves the others out, and no step counts. Null: all.
+    /// </summary>
+    public (long Skip, long Take)? Window { get; init; }
+
     /// <summary>The most rows it takes of what enters it: a limit stands before any other step that leaves rows out; null: no limit says so.</summary>
-    public long? MostRows => Steps.FirstOrDefault(static s => s is SelectingStep) is LimitStep { Start: var (skip, take) } ? skip > long.MaxValue - take ? null : skip + take : null;
+    public long? MostRows => (Window ?? (Steps.FirstOrDefault(static s => s is SelectingStep) as LimitStep)?.Start) is var (skip, take) && skip <= long.MaxValue - take ? skip + take : null;
+
+    /// <summary>Whether a step counts rows, those of all threads in their order.</summary>
+    public bool Counts => Steps.Any(static s => s is LimitStep);
 
     /// <summary>Whether it leaves some rows out.</summary>
-    public bool Selects => Probe is not null || Explode is not null || Part != BuildRows.All || Steps.Any(static s => s is SelectingStep);
+    public bool Selects => Window is not null || Probe is not null || Explode is not null || Part != BuildRows.All || Steps.Any(static s => s is SelectingStep);
 
     /// <summary>Whether it reads the one row of an aggregation and checks a count there: that is done whenever the plan runs, also when no one gets to see the row.</summary>
     public bool ChecksOneRow { get; init; }
@@ -281,6 +290,7 @@ internal sealed record Pipeline(
     /// </summary>
     public static Pipeline Pruned(Pipeline whole, Func<int, StorageType> storageOf, bool gathers)
     {
+        whole = Entered(whole);
         HashSet<int> live = [.. whole.Output, .. whole.Probe?.Keys ?? [], .. whole.Explode is { } exploded ? (int[])[exploded.Lists] : []];
         List<Step> steps = [];
         NextUse next = NextUse.Result;
@@ -313,6 +323,23 @@ internal sealed record Pipeline(
         }
         steps.Reverse();
         return StructFieldsRead.Narrowed(whole with { Steps = [.. steps], Columns = [.. whole.Columns.Where(c => live.Contains(c.Register))] });
+
+        // The limits before all other steps that leave rows out become the window of the rows that enter. (One that skips rows stays
+        // where something is computed before it: that may fail, for the rows skipped too.)
+        static Pipeline Entered(Pipeline all)
+        {
+            while (all.Enters && all.Part == BuildRows.All && System.Array.FindIndex(all.Steps, static s => s is SelectingStep) is >= 0 and var at
+                   && all.Steps[at] is LimitStep { Start: var (skip, take) } && (skip == 0 || at == 0))
+            {
+                var (skipped, left) = all.Window ?? (0, long.MaxValue);
+                all = all with
+                {
+                    Steps = [.. all.Steps.Where((_, s) => s != at)],
+                    Window = (skip > long.MaxValue - skipped ? long.MaxValue : skipped + skip, Math.Min(Math.Max(0, left - skip), take)),
+                };
+            }
+            return all;
+        }
 
         double Copies(IEnumerable<int> registers) => registers.Sum(r => storageOf(r) is StorageType.Int128 or StorageType.Views ? 2.0 : 1);
     }

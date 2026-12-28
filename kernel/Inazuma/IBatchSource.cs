@@ -92,6 +92,9 @@ internal sealed record SourceRead(IReadOnlyList<int> Columns, ScalarExpr? Filter
     /// </summary>
     public long? MostRows { get; init; }
 
+    /// <summary>Whether the read may be closed long before its end, no one knows when: a limit counts what is left of the rows further on. Little is then best read ahead at first.</summary>
+    public bool MayEnd { get; init; }
+
     /// <summary>
     /// Whether the rows are asked for from the last to the first, of all batches and in each: <see cref="MostRows"/> are then the last ones.
     /// Asked only of a source that says it can (<see cref="IBatchSource.ReadsFromEnd"/>). An order checked (<see cref="InOrder"/>) is the

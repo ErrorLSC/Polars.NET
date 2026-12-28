@@ -212,6 +212,9 @@ internal sealed class LimitStep(long offset, long count, int number) : Selecting
     /// <summary>What is left to skip and to keep when a query starts.</summary>
     public (long Skip, long Take) Start => (offset, count);
 
+    /// <summary>Its number among the pipeline's limits.</summary>
+    public int Number => number;
+
     public override void Run(Worker worker)
     {
         ref var left = ref worker.Limits[number];

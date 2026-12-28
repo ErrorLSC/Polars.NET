@@ -27,7 +27,7 @@ internal sealed record Stage(Pipeline[] Pipelines, StageSink? Sink)
 
     // Whether the result is columns of one source alone, whatever steps its rows go through on the way.
     private bool GivesSourceColumns => Sink is null
-        && Pipelines is [{ Source: not null, Reads: < 0, Enters: true, Next: < 0, Probe: null, Part: BuildRows.All, Limits.Length: 0 } only]
+        && Pipelines is [{ Source: not null, Reads: < 0, Enters: true, Next: < 0, Probe: null, Part: BuildRows.All, Counts: false } only]
         && only.Output.All(register => only.Columns.Any(c => c.Register == register && c.Ordinal != SourceColumn.RowNumber));
 
     /// <summary>The stages whose rows it reads, or whose tables it probes: each as often as it does.</summary>

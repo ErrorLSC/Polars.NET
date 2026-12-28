@@ -174,6 +174,9 @@ public sealed record ParquetReadOptions
     /// </summary>
     internal string? SortingBreakAdvice { get; init; }
 
+    /// <summary>Whether whoever reads may stop long before the end: a dataset begins with one row group and reads ahead by more as they are taken, as it does for <see cref="MaxRows"/> behind a filter.</summary>
+    internal bool MayEnd { get; init; }
+
     /// <summary>
     /// Whether the rows are read from the last to the first: the row groups backwards (a dataset's files too), the rows of each turned round
     /// by whoever decodes it, <see cref="MaxRows"/> counted from the end. The numbers and paths of rows are those they have. An order

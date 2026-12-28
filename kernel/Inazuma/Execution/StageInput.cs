@@ -172,6 +172,7 @@ internal sealed class StageInput(Stage stage, SharedRows?[] gathered, EngineOpti
     private SharedRows? _rows;
     private int _next;
     private long _number;
+    private long _skip, _take; // of the rows that would enter at the pipeline at hand, those left out first and those that then may (Pipeline.Window)
 
     /// <summary>The rows, counted as joins make them, that are worth a thread of their own where there are few of them in all.</summary>
     private const int ShareRows = 8192;
@@ -200,9 +201,9 @@ internal sealed class StageInput(Stage stage, SharedRows?[] gathered, EngineOpti
         Waits = false;
         while (true)
         {
-            if (_at >= 0 && workers?.IsFinished(_at) != true)
+            if (_at >= 0 && _take > 0 && workers?.IsFinished(_at) != true)
             {
-                if (_rows is not null && _next < _rows.Count) break;
+                if (_rows is not null && Skipped(_rows.Count) < _rows.Count) break;
                 CloseRows();
                 if (_entry is not null && await _entry.NextAsync(async, cancellationToken).ConfigureAwait(false) is { } pairs)
                 {
@@ -234,7 +235,7 @@ internal sealed class StageInput(Stage stage, SharedRows?[] gathered, EngineOpti
             most = (int)Math.Min(most, Math.Max(1, (_rows.Count + parts - 1) / parts));
         }
         Most = most;
-        int length = Math.Min(most, Math.Min(_rows.Count, _rows.Blocks.EndOfPiece(_next)) - _next);
+        int length = (int)Math.Min(_take, Math.Min(most, Math.Min(_rows.Count, _rows.Blocks.EndOfPiece(_next)) - _next));
         long items = Items(_rows.Blocks, _lists, _next, length);
         if (items > options.MorselItems)
         {
@@ -252,8 +253,18 @@ internal sealed class StageInput(Stage stage, SharedRows?[] gathered, EngineOpti
         Morsel morsel = new(_rows, _next, length, _at, _number, (int)Math.Clamp(items * options.MorselRows / options.MorselItems, length, Math.Max(length, options.MorselRows)));
         _next += morsel.Length;
         _number += morsel.Length;
+        _take -= morsel.Length;
         _rows.Hold();
         return morsel;
+    }
+
+    // The next of `count` rows at hand, past those left out before any enters.
+    private int Skipped(int count)
+    {
+        int skipped = (int)Math.Min(_skip, count - _next);
+        _skip -= skipped;
+        _number += skipped;
+        return _next += skipped;
     }
 
     private static long Items(IRowBlocks rows, int[] lists, int start, int length)
@@ -304,6 +315,7 @@ internal sealed class StageInput(Stage stage, SharedRows?[] gathered, EngineOpti
         _at = next;
         Pipeline pipeline = stage.Pipelines[_at];
         _number = 0;
+        (_skip, _take) = pipeline.Window ?? (0, long.MaxValue);
         _lists = Lists(next);
         _fanOut = (int)Math.Min(int.MaxValue, FanOut(_at));
         if (pipeline.Reads >= 0)
@@ -323,6 +335,7 @@ internal sealed class StageInput(Stage stage, SharedRows?[] gathered, EngineOpti
                 Tests = tests,
                 InOrder = pipeline.InOrder,
                 MostRows = pipeline.MostRows,
+                MayEnd = stage.Route(_at).Any(p => stage.Pipelines[p].Counts),
                 FromEnd = pipeline.FromEnd,
                 Fields = _given.Any(static c => c.Fields is not null) ? [.. _given.Select(static c => c.Fields)] : null,
             });

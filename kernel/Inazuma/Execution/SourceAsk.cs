@@ -23,7 +23,8 @@ internal static class SourceAsk
         List<IRowTest> tests = [];
         // Down the way of its rows, as far as one left out here is not missed: which of the registers there are columns of the source.
         Dictionary<int, SourceColumn> known = pipeline.Columns.ToDictionary(static c => c.Register);
-        if (!pipeline.Columns.Any(static c => c.Ordinal == SourceColumn.RowNumber)) Walk();
+        // (Nor where the first rows are counted: which those are the rows left out would change.)
+        if (pipeline.Window is null && !pipeline.Columns.Any(static c => c.Ordinal == SourceColumn.RowNumber)) Walk();
         // A source of few rows is read in fewer pieces with a test than without one. Beside a filter of the plan, or keys asked for one by
         // one, the tests are handed in too: a source reads their columns after those of its filter, for the rows that keeps.
         // (The rows are asked for only where there is a test: a source may have to read for them.)

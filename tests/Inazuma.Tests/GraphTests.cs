@@ -226,6 +226,88 @@ public sealed partial class PlanTests
         });
     }
 
+    /// <summary>
+    /// Limits before, between and behind steps that leave rows out, over one source and several, in stages of every kind of end: by several threads
+    /// the rows are those one thread gives, and the threads have a part in it where no step counts behind them.
+    /// </summary>
+    [Fact]
+    public void LimitsAreRunByTheThreads_WithTheRowsOneThreadGives()
+    {
+        Row[] rows = [.. Enumerable.Range(0, 30_000).Select(static i => OfNumber(i) with { L = i * 7919L % 10_007, T = i % 5 == 0 ? null : $"a text too long for a view {i % 300}" })];
+        WithRows(new Random(12), rows, source =>
+        {
+            LogicalPlan some = LogicalPlan.NewFilter(Scan(), Bin(BinaryOp.Lt, Col("L"), Int(3000))), rare = LogicalPlan.NewFilter(Scan(), Bin(BinaryOp.Lt, Col("L"), Int(4)));
+            LogicalPlan made = Project(some, ("x", Bin(BinaryOp.Add, Col("L"), Col("L"))), ("T", Col("T")), ("I", Col("I")));
+            LogicalPlan keys = Project(LogicalPlan.NewFilter(Scan(), Bin(BinaryOp.Lt, Col("I"), Int(900))), ("k", Col("L")));
+            LogicalPlan joined = Join(Scan(), keys, Col("L"), Col("k"), JoinKind.Inner);
+            LogicalPlan Limit(LogicalPlan plan, long offset, uint count) => LogicalPlan.NewLimit(plan, offset, count);
+            foreach (var (name, plan, shared) in ((string, LogicalPlan, bool?)[])
+                     [
+                         ("rows as they come", Limit(Scan(), 1500, 20_000), null), // pieces of the source, where they are large and need no other layout: nothing for a thread to do
+                         ("computed", Limit(Project(Scan(), ("x", Bin(BinaryOp.Add, Col("L"), Col("L")))), 0, 20_000), true),
+                         ("computed, some skipped", Limit(Project(Scan(), ("x", Bin(BinaryOp.Add, Col("L"), Col("L")))), 2100, 20_000), true),
+                         ("behind a filter", Limit(some, 700, 7000), true),
+                         ("behind a filter, few", Limit(some, 0, 10), true),
+                         ("behind a filter, more than there are", Limit(rare, 3, 5000), true),
+                         ("behind a filter, all skipped", Limit(rare, 5000, 10), true),
+                         ("computed behind a filter and the limit", Project(Limit(made, 30, 6000), ("y", Bin(BinaryOp.Add, Col("x"), Col("x"))), ("T", Col("T"))), true),
+                         ("behind a join", Limit(joined, 400, 1500), true),
+                         ("before a filter", LogicalPlan.NewFilter(Limit(Scan(), 100, 25_000), Bin(BinaryOp.Lt, Col("L"), Int(3000))), true),
+                         ("before a filter and behind it", Limit(LogicalPlan.NewFilter(Limit(Scan(), 100, 25_000), Bin(BinaryOp.Lt, Col("L"), Int(3000))), 50, 4000), true),
+                         ("behind, and a filter behind that", LogicalPlan.NewFilter(Limit(some, 10, 6000), Bin(BinaryOp.Lt, Col("L"), Int(500))), false),
+                         ("grouped", GroupBy(Limit(Scan(), 11, 25_000), [("T", Col("T"))], [("n", Agg(AggKind.Len, null)), ("s", Agg(AggKind.Sum, Col("L")))], inOrder: true), true),
+                         ("grouped behind a filter", GroupBy(Limit(some, 11, 6000), [("T", Col("T"))], [("n", Agg(AggKind.Len, null)), ("s", Agg(AggKind.Sum, Col("L")))], inOrder: true), false),
+                         ("sorted behind a filter", Sort(Limit(some, 11, 6000), (Col("L"), false, true)), true),
+                         ("turned round", LogicalPlan.NewReverse(Limit(some, 11, 6000)), true),
+                         ("the last of the first", Limit(Limit(some, 11, 6000), -40, 30), true),
+                         ("of a union", Limit(LogicalPlan.NewUnion(some, rare, true), 8000, 2000), true),
+                         ("of each half", LogicalPlan.NewUnion(Limit(Scan(), 5, 15_000), Limit(Project(Scan(), [.. Tables.Schema.Fields.Select(static f => (f.Name, Col(f.Name)))]), 9000, 15_000), true), true),
+                         ("numbered", Limit(LogicalPlan.NewWithRowIndex(Scan(), "at", null), 5000, 20_000), true),
+                     ])
+            {
+                string expected = Lines(Tables.Run(plan, source, new(Threads: 1)));
+                foreach (int morsel in (int[])[2048, 65_536])
+                {
+                    WorkWatch watch = new();
+                    Assert.True(expected == Lines(Tables.Run(plan, source, new(BlockRows: 256, Threads: 6, MorselRows: morsel, BatchRows: 1000) { Work = watch })), $"{name}, morsels of {morsel}");
+                    if (name == "numbered") Assert.StartsWith("5000|5000|", expected); // the rows skipped have their numbers
+                    if (morsel == 2048) Assert.True(shared is null || watch.Items > 0 == shared, $"{name}: {watch.Items} items of work");
+                }
+            }
+            return 0;
+        });
+
+        static string Lines(List<object?[]> rows) => string.Join("\n", rows.Select(static r => string.Join("|", r.Select(static v => v ?? "null"))));
+    }
+
+    /// <summary>A row that fails its query fails it where it comes before a limit's last row, however many threads there are, and else is no one's concern.</summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(6)]
+    public void ARowBeyondALimit_FailsNothing(int threads)
+    {
+        // The rows from the 40 000th on do not fit.
+        Row[] rows = [.. Enumerable.Range(0, 60_000).Select(static i => OfNumber(i % 40_000 == 39_999 ? 39_999 : i % 1000))];
+        WithRows(new Random(13), rows, source =>
+        {
+            LogicalPlan narrow = Project(LogicalPlan.NewFilter(Scan(), Bin(BinaryOp.GtEq, Col("I"), Int(500))), ("s", ScalarExpr.NewCast(Col("I"), LogicalTypes.Int16, true)));
+            for (int round = 0; round < 5; round++)
+            {
+                foreach (uint count in (uint[])[1, 700, 19_000])
+                    Assert.Equal((int)count, Tables.Run(LogicalPlan.NewLimit(narrow, 0, count), source, new(BlockRows: 256, Threads: threads, MorselRows: 1024)).Count);
+                Assert.Throws<OverflowException>(() => Tables.Run(LogicalPlan.NewLimit(narrow, 0, 21_000), source, new(BlockRows: 256, Threads: threads, MorselRows: 1024)));
+                Assert.Throws<OverflowException>(() => Tables.Run(LogicalPlan.NewLimit(narrow, 20_500, 5), source, new(BlockRows: 256, Threads: threads, MorselRows: 1024)));
+                // Of the rows a thread works through together some are enough, and one behind them fails.
+                Assert.Equal(19_700, Tables.Run(LogicalPlan.NewLimit(narrow, 0, 19_700), source, new(BlockRows: 256, Threads: threads, MorselRows: 61_440)).Count);
+                // A value of a row skipped is worked out where it is made before the limit.
+                LogicalPlan all = Project(Scan(), ("s", ScalarExpr.NewCast(Col("I"), LogicalTypes.Int16, true)));
+                Assert.Throws<OverflowException>(() => Tables.Run(LogicalPlan.NewLimit(all, 45_000, 5), source, new(BlockRows: 256, Threads: threads, MorselRows: 1024)));
+                Assert.Equal(5, Tables.Run(Project(LogicalPlan.NewLimit(Scan(), 45_000, 5), ("s", ScalarExpr.NewCast(Col("I"), LogicalTypes.Int16, true))), source, new(BlockRows: 256, Threads: threads, MorselRows: 1024)).Count);
+            }
+            return 0;
+        });
+    }
+
     [Fact]
     public void AUnionWidensNumbers_AndMatchesSingleColumnsByPlace()
     {
