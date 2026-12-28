@@ -23,9 +23,9 @@ namespace Kaminari.Inazuma.Files;
 internal readonly record struct RowMember(string Name, string Written, Field Field, RowNode Node, bool IsNeeded, bool IsRow = false);
 
 /// <summary>
-/// The columns of files that the members of a row type are read from: found by the members' names, then ignoring case, and read in the files' own type
-/// where it holds what the member's does (texts and decimals in the files' layout; times are then given in microseconds, <see cref="TableColumn.Given"/>), else in the member's where every value
-/// widens to it. A plan then computes in the types the members have, as the same query over rows in memory does.
+/// The columns of files that the members of a row type are read from: found by the members' names, then ignoring case, then underscores too, and read in the files' own type
+/// where it holds what the member's does (texts and decimals in the files' layout; times are then given in microseconds, <see cref="TableColumn.Given"/>), or where the member's is a narrower
+/// whole number (given as that, each value checked), else in the member's where every value widens to it. A plan then computes in the types the members have, as the same query over rows in memory does.
 /// </summary>
 internal static class MemberColumns
 {
@@ -47,7 +47,7 @@ internal static class MemberColumns
 
     /// <summary>
     /// The column of each member, null for one that has none: the one of its name, of its written name, or, where no other member takes it, the one of
-    /// either ignoring case.
+    /// either ignoring case; at last the only one left that is either but for case and underscores (<c>sale_id</c> for <c>SaleId</c>).
     /// </summary>
     /// <exception cref="ArgumentException">The rows are one value each, and there is not one column.</exception>
     public static string?[] Find(Type rows, RowMember[] members, Schema dataset, string path)
@@ -70,19 +70,25 @@ internal static class MemberColumns
             found[i] ??= left.FirstOrDefault(c => string.Equals(c, members[i].Name, StringComparison.OrdinalIgnoreCase) || string.Equals(c, members[i].Written, StringComparison.OrdinalIgnoreCase));
             if (found[i] is { } column) left.Remove(column);
         }
+        // (Which of several is meant, or for which of several members one is, nobody can tell: neither is then found.)
+        string?[] alike = [.. members.Select((m, i) => found[i] is null && left.Where(c => IsAlike(m, c)).Take(2).ToArray() is [var only] ? only : null)];
+        for (int i = 0; i < members.Length; i++)
+        {
+            if (alike[i] is { } column && alike.Count(c => c == column) == 1) found[i] = column;
+        }
         return found;
+
+        static bool IsAlike(RowMember member, string column) => ArrowNames.AreAlike(member.Name, column) || ArrowNames.AreAlike(member.Written, column);
     }
 
     /// <summary>The refusal of a type whose members <paramref name="lacking"/> have no column.</summary>
     public static ArgumentException Missing(Type rows, string[] lacking, Schema dataset, string path, string hint = "")
     {
-        // One that differs in its underscores alone is most likely the one meant; else any serves as the example.
-        var (member, column) = lacking.SelectMany(m => dataset.FieldsList.Where(f => string.Equals(Bare(f.Name), Bare(m), StringComparison.OrdinalIgnoreCase)).Select(f => (m, f.Name)))
+        // One of several that differ in their underscores alone is most likely the one meant; else any serves as the example.
+        var (member, column) = lacking.SelectMany(m => dataset.FieldsList.Where(f => ArrowNames.AreAlike(f.Name, m)).Select(f => (m, f.Name)))
             .FirstOrDefault((lacking[0], dataset.FieldsList is [var first, ..] ? first.Name : "name"));
         return new($"The files at '{path}' have no column for {string.Join(", ", lacking.Select(static m => $"'{m}'"))} of {rows.Name} (their columns: {string.Join(", ", dataset.FieldsList.Select(static f => f.Name))}). "
-            + $"Name a member as its column, in any case, or say the column's name: [property: JsonPropertyName(\"{column}\")] before the parameter {member} of a record, [JsonPropertyName(\"{column}\")] on a property.{hint}");
-
-        static string Bare(string name) => name.Replace("_", "");
+            + $"Name a member as its column, in any case and with or without its underscores, or say the column's name: [property: JsonPropertyName(\"{column}\")] before the parameter {member} of a record, [JsonPropertyName(\"{column}\")] on a property.{hint}");
     }
 
     /// <summary>
@@ -118,7 +124,7 @@ internal static class MemberColumns
                 continue;
             }
             Field field = dataset.GetFieldByName(column);
-            IArrowType? read = ReadAs(field, member, new ArrowConversionRules(options.AllowLossyCasts, mayLack));
+            IArrowType? read = ReadAs(field, member, new ArrowConversionRules(options.AllowLossyCasts, mayLack, Narrow: true));
             int place = partitions?.GetFieldIndex(column) >= 0 ? -1 : files.GetFieldIndex(column);
             // (The path of a file, the numbers of its rows and the values of its path come in the types they have.)
             if (read is null || place < 0 && !ReferenceEquals(read, field.DataType))
@@ -126,8 +132,9 @@ internal static class MemberColumns
                 unfit.Add(Unfit(member, field, options));
                 continue;
             }
-            // A plan takes the times of members for ones in microseconds, as rows in memory hold them.
-            columns.Add(new(member.Name, column, read is TimestampType or DurationType && !ArrowTypes.SameType(read, member.Field.DataType) ? member.Field.DataType : null));
+            // A plan takes the times of members for ones in microseconds, as rows in memory hold them, and computes in the members' whole numbers.
+            bool given = read is TimestampType or DurationType && !ArrowTypes.SameType(read, member.Field.DataType) || ReferenceEquals(read, field.DataType) && IsNarrowed(read, member);
+            columns.Add(new(member.Name, column, given ? member.Field.DataType : null));
             if (ReferenceEquals(read, field.DataType)) continue;
             fields[place] = ArrowFields.Retyped(fields[place], read);
             retyped = true;
@@ -139,11 +146,16 @@ internal static class MemberColumns
     private static string Unfit(RowMember member, Field column, DatasetOptions options)
     {
         bool approximately = !options.AllowLossyCasts && ArrowWidening.CanConvert(column.DataType, member.Field.DataType, new ArrowConversionRules(Lossy: true));
-        string type = NameOf(ArrowTypeResolver.GetNetTypeFromArrowType(column.DataType));
+        string type = NameOf(column.DataType);
         return $"'{column.Name}' is {ArrowTypes.Describe(column.DataType)} and '{member.Name}' reads {ArrowTypes.Describe(member.Field.DataType)}, declare the member as {type} (or {type}?)"
             + (approximately ? $" or allow approximate values with {options.Name}.AllowLossyCasts" : "");
+    }
 
-        static string NameOf(Type type) => Type.GetTypeCode(type) switch
+    /// <summary>The C# name of the type a column's values are read as.</summary>
+    public static string NameOf(IArrowType column)
+    {
+        Type type = ArrowTypeResolver.GetNetTypeFromArrowType(ValueTypes.ValueType(column));
+        return Type.GetTypeCode(type) switch
         {
             TypeCode.SByte => "sbyte",
             TypeCode.Byte => "byte",
@@ -162,6 +174,10 @@ internal static class MemberColumns
         };
     }
 
+    // Whether a member is a whole number that does not hold every value of the column's.
+    private static bool IsNarrowed(IArrowType column, RowMember member) =>
+        member.Node.EnumType is null && (ValueTypes.ValueType(column), member.Field.DataType) is (IntegerType values, IntegerType to) && !ArrowTypes.SameType(values, to) && !ArrowWidening.CanConvert(values, to, default);
+
     // The type a column is read in for a member: its own (the same object) where that serves, else one it widens to; null where the member cannot hold its values.
     private static IArrowType? ReadAs(Field column, RowMember member, ArrowConversionRules rules)
     {
@@ -169,6 +185,7 @@ internal static class MemberColumns
         if (member.Node.IsGuid && values is FixedSizeBinaryType { ByteWidth: 16 }) return type;
         // An enum is read from its names, or from its numbers.
         if (member.Node.EnumType is not null && values is IntegerType) return type;
+        if (IsNarrowed(type, member)) return type; // the table converts them, for the readers' filters, statistics and orders to be the files'
         return Of(type, member.Field.DataType);
 
         IArrowType? Of(IArrowType from, IArrowType to)

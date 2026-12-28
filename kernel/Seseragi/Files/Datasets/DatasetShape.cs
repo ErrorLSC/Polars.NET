@@ -35,6 +35,7 @@ internal sealed class DatasetShape
     private readonly bool _allowMissing;
     private readonly ArrowConversionRules _rules;
     private readonly Column[] _layout;
+    private readonly ArrowConversion?[]? _given;          // of the layout's columns, those handed on in another type (DatasetOptions.Given)
     private readonly ScalarExpr? _fileFilter;
     private readonly ScalarExpr[] _mixed;
     private readonly Dictionary<string, IArrowType> _types;     // the dataset's column types, by name (what the filter means)
@@ -100,7 +101,7 @@ internal sealed class DatasetShape
         _rowIndex = rowIndexColumn;
         _fileRowIndex = dataset.FileRowIndexColumn;
         _allowMissing = dataset.AllowMissingColumns || dataset.Schema is null && dataset.SchemaMode == DatasetSchemaMode.UnionByName;
-        _rules = new ArrowConversionRules(dataset.AllowLossyCasts, _allowMissing);
+        _rules = new ArrowConversionRules(dataset.AllowLossyCasts, _allowMissing, Narrow: dataset.MemberTypes is not null);
         bool IsPartition(string name) => partitions?.IndexOf(name) >= 0;
         // A value per file: a partition column, or the file path column (when it names no partition column).
         bool PerFile(string name) => IsPartition(name) || name == dataset.FilePathColumn;
@@ -240,6 +241,7 @@ internal sealed class DatasetShape
             layout.Add(new Column(Targets[t].Field, t, -1));
         }
         _layout = [.. layout];
+        _given = dataset.Given is { Count: > 0 } given && layout.Any(c => given.ContainsKey(c.Field.Name)) ? [.. layout.Select(c => given.GetValueOrDefault(c.Field.Name))] : null;
         List<Field> output = [.. _layout.Select(c => c.Field)];
         if (dataset.FilePathColumn is { } file)
         {
@@ -747,6 +749,24 @@ internal sealed class DatasetShape
                     }
                     length = kept;
                 }
+            }
+
+            for (int c = 0; c < _given?.Length && length > 0; c++)
+            {
+                if (_given[c] is not { } to) continue;
+                IArrowArray own = columns[skip + c];
+                try
+                {
+                    columns[skip + c] = to.Retype(own);
+                }
+                catch (IntegerRangeException e)
+                {
+                    throw _error($"{_pathOf(index)}: {e.Message}", e);
+                }
+                // Those the filter read are disposed below: not where the same memory is handed on.
+                int filtered = System.Array.IndexOf(filterArrays, own);
+                if (to.IsIdentity && filtered >= 0) filterArrays[filtered] = columns[skip + c];
+                else if (!to.IsIdentity && filtered < 0) own.Dispose();
             }
         }
         catch

@@ -20,7 +20,7 @@ internal static class FileTables
     public static async ValueTask<IBatchSource> ParquetAsync<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string path, ParquetDatasetOptions? options, bool async, CancellationToken cancellationToken)
     {
         RowMember[] members = MemberColumns.Of<T>();
-        options = (options ?? new()) with { MemberTypes = MemberColumns.Types(members) };
+        options = (options ?? new()) with { MemberTypes = MemberColumns.Types(members), Given = [] };
         ParquetDataset dataset = async ? await ParquetDataset.OpenAsync(path, options, cancellationToken).ConfigureAwait(false) : ParquetDataset.Open(path, options);
         var (columns, retyped) = MemberColumns.Match(typeof(T), members, dataset.Schema, dataset.FileSchema, dataset.PartitionSchema, options, path);
         return new ParquetBatchSource(NameOf(path), retyped is null ? dataset : dataset.Retyped(retyped), columns: columns);
@@ -29,7 +29,7 @@ internal static class FileTables
     public static async ValueTask<IBatchSource> IpcAsync<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string path, IpcDatasetOptions? options, bool async, CancellationToken cancellationToken)
     {
         RowMember[] members = MemberColumns.Of<T>();
-        options = (options ?? new()) with { MemberTypes = MemberColumns.Types(members) };
+        options = (options ?? new()) with { MemberTypes = MemberColumns.Types(members), Given = [] };
         IpcDataset dataset = async ? await IpcDataset.OpenAsync(path, options, cancellationToken).ConfigureAwait(false) : IpcDataset.Open(path, options);
         var (columns, retyped) = MemberColumns.Match(typeof(T), members, dataset.Schema, dataset.FileSchema, dataset.PartitionSchema, options, path);
         return ReaderBatchSource.Of(NameOf(path), retyped is null ? dataset : dataset.Retyped(retyped), columns);
@@ -38,7 +38,7 @@ internal static class FileTables
     public static async ValueTask<IBatchSource> OrcAsync<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string path, OrcDatasetOptions? options, bool async, CancellationToken cancellationToken)
     {
         RowMember[] members = MemberColumns.Of<T>();
-        options = (options ?? new()) with { MemberTypes = MemberColumns.Types(members) };
+        options = (options ?? new()) with { MemberTypes = MemberColumns.Types(members), Given = [] };
         OrcDataset dataset = async ? await OrcDataset.OpenAsync(path, options, cancellationToken).ConfigureAwait(false) : OrcDataset.Open(path, options);
         var (columns, retyped) = MemberColumns.Match(typeof(T), members, dataset.Schema, dataset.FileSchema, dataset.PartitionSchema, options, path);
         return ReaderBatchSource.Of(NameOf(path), retyped is null ? dataset : dataset.Retyped(retyped), columns);
@@ -47,7 +47,7 @@ internal static class FileTables
     public static async ValueTask<IBatchSource> AvroAsync<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string path, AvroDatasetOptions? options, bool async, CancellationToken cancellationToken)
     {
         RowMember[] members = MemberColumns.Of<T>();
-        options = (options ?? new()) with { MemberTypes = MemberColumns.Types(members) };
+        options = (options ?? new()) with { MemberTypes = MemberColumns.Types(members), Given = [] };
         AvroDataset dataset = async ? await AvroDataset.OpenAsync(path, options, cancellationToken).ConfigureAwait(false) : AvroDataset.Open(path, options);
         var (columns, retyped) = MemberColumns.Match(typeof(T), members, dataset.Schema, dataset.FileSchema, dataset.PartitionSchema, options, path);
         return ReaderBatchSource.Of(NameOf(path), retyped is null ? dataset : dataset.Retyped(retyped), columns);
@@ -60,7 +60,7 @@ internal static class FileTables
     {
         RowMember[] members = MemberColumns.Of<T>();
         Schema types = CsvRowSchema<T>.Read;
-        options = (options ?? new()) with { MemberTypes = MemberColumns.Types(members) };
+        options = (options ?? new()) with { MemberTypes = MemberColumns.Types(members), Given = [] };
         // (Columns no member reads may differ from file to file.)
         CsvDatasetOptions opened = options with { IgnoreExtraColumns = true, AllowMissingColumns = true };
         CsvDataset dataset = async ? await CsvDataset.OpenAsync(path, opened, cancellationToken).ConfigureAwait(false) : CsvDataset.Open(path, opened);
@@ -88,7 +88,7 @@ internal static class FileTables
     {
         RowMember[] members = MemberColumns.Of<T>();
         Schema types = JsonRowSchema<T>.Read;
-        options = (options ?? new()) with { MemberTypes = MemberColumns.Types(members) };
+        options = (options ?? new()) with { MemberTypes = MemberColumns.Types(members), Given = [] };
         JsonDataset dataset = async ? await JsonDataset.OpenAsync(path, options, cancellationToken).ConfigureAwait(false) : JsonDataset.Open(path, options);
         string?[] found = MemberColumns.Find(typeof(T), members, dataset.Schema, path);
         if (found.All(static c => c is null)) throw MemberColumns.Missing(typeof(T), [.. members.Select(static m => m.Name)], dataset.Schema, path);

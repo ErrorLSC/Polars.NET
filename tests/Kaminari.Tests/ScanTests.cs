@@ -5,6 +5,7 @@ using Apache.Arrow.Types;
 using Kaminari.Inazuma;
 using Kaminari.Linq;
 using Kaminari.Samidare.IR;
+using Kaminari.Sazanami.Filters;
 using Kaminari.Seseragi.Files.Csv;
 using Kaminari.Seseragi.Files.Json;
 using Kaminari.Seseragi.Files.Parquet;
@@ -69,11 +70,164 @@ public sealed class ScanTests : IDisposable
         Assert.Equal(wide.Max(static x => x.Day.AddHours(1)), query.Max(static x => x.Day.AddHours(1)));
     }
 
+    public sealed record Snakes(int sale_id, string FULL_NAME, int a_b, int ab, int x_y, int xy);
+
+    public sealed record Camels(int SaleId, string FullName);
+
+    public sealed record Twofold(int Ab, int XY);
+
+    public sealed record Doubtful(int X_Y_);
+
+    [Theory]
+    [MemberData(nameof(Formats))]
+    public void Underscores_AreIgnored_WhereOneColumnIsMeant(string format)
+    {
+        string path = Write(format, new Snakes(1, "a", 2, 3, 4, 5), new Snakes(6, "b", 7, 8, 9, 10));
+        Query<Camels> query = ScannedRows.Scan<Camels>(format, path);
+        Assert.Equal([new(1, "a"), new(6, "b")], query.ToList());
+        Assert.Equal("b", query.Single(static x => x.SaleId > 1).FullName);
+        // A column of the name itself comes first.
+        Assert.Equal([new(3, 5), new(8, 10)], ScannedRows.Scan<Twofold>(format, path).ToList());
+        // (A JSON record need not have a field: not one found is what is told.)
+        string message = Assert.Throws<ArgumentException>(() => ScannedRows.Scan<Doubtful>(format, path)).Message;
+        Assert.Contains("'X_Y_' of Doubtful", message);
+        Assert.Contains("[property: JsonPropertyName(\"x_y\")] before the parameter X_Y_", message);
+    }
+
+    public sealed record Counted(long Id, long Big, long? Some, long Few, FarPlace Home, long[] Zips);
+
+    public sealed record FarPlace(string City, long Zip);
+
+    public sealed record Ints(int Id, uint Big, short? Some, byte Few, Place Home, int[] Zips);
+
+    public sealed record Half(int Id, short? Some);
+
+    [Theory]
+    [MemberData(nameof(Typed))]
+    public void WholeNumbers_AreReadIntoNarrowerOnes(string format)
+    {
+        Counted[] rows = [.. Enumerable.Range(0, 600).Select(static i => new Counted(2_147_483_000 + i, 4_000_000_000 + i, i % 5 == 0 ? null : i - 300, i % 250, new($"c{i % 7}", i), [i, -i]))];
+        Ints[] ints = [.. rows.Select(static r => new Ints((int)r.Id, (uint)r.Big, (short?)r.Some, (byte)r.Few, new(r.Home.City, (int)r.Home.Zip), [.. r.Zips.Select(static z => (int)z)]))];
+        string path = Write(format, rows);
+        Assert.Equivalent(ints, ScannedRows.Scan<Ints>(format, path).ToList(), strict: true);
+        Assert.Equal(ints.Where(static x => x.Home.Zip % 9 == 0).Select(static x => x.Home.Zip), ScannedRows.Scan<Ints>(format, path).Where(static x => x.Home.Zip % 9 == 0).Select(static x => x.Home.Zip).ToList());
+        Query<Half> query = ScannedRows.Scan<Half>(format, path);
+        Half[] halves = [.. ints.Select(static x => new Half(x.Id, x.Some))];
+        short?[] some = [5, null, -7];
+        Assert.Equal(halves.Where(static x => x.Id >= 2_147_483_500 && x.Some < 250), query.Where(static x => x.Id >= 2_147_483_500 && x.Some < 250).ToList());
+        Assert.Equal(halves.Where(static x => x.Some != 5), query.Where(static x => x.Some != 5).ToList());
+        Assert.Equal(halves.Where(x => some.Contains(x.Some)), query.Where(x => some.Contains(x.Some)).ToList());
+        // Computed as the member's type computes: around the end of an int.
+        Assert.Equal(halves.Where(static x => x.Id + 400 < 0).Select(static x => x.Id + 400), query.Where(static x => x.Id + 400 < 0).Select(static x => x.Id + 400).ToList());
+        Assert.Equal(halves.Join(halves.Where(static x => x.Some > 290), static x => x.Id, static y => y.Id, static (x, y) => y), query.Join(query.Where(static x => x.Some > 290), static x => x.Id, static y => y.Id, static (x, y) => y).ToList());
+        IBatchSource table = (IBatchSource)((QueryProvider)query.Provider).Root;
+        Assert.True(table.Filters(ScalarExpr.NewBinary(BinaryOp.Gt, ScalarExpr.NewColumn("Id"), ScalarExpr.NewLiteral(LiteralValue.NewInt32(5)))));
+        // The reader computes with numbers only where their files say that the member holds them all.
+        ScalarExpr even = ScalarExpr.NewBinary(BinaryOp.Eq, ScalarExpr.NewBinary(BinaryOp.Modulo, ScalarExpr.NewColumn("Id"), ScalarExpr.NewLiteral(LiteralValue.NewInt32(2))), ScalarExpr.NewLiteral(LiteralValue.NewInt32(0)));
+        Assert.Equal(format == "parquet", table.Filters(even));
+        Assert.False(((IBatchSource)((QueryProvider)ScannedRows.Scan<Near>(format, Write(format, new Far(3_000_000_000, ""))).Provider).Root).Filters(even));
+    }
+
+    public sealed record Far(long Id, string Name);
+
+    public sealed record Near(int Id, string Name);
+
+    public sealed record FarHome(int Id, FarPlace Home);
+
+    public sealed record NearHome(int Id, Place Home);
+
+    [Theory]
+    [MemberData(nameof(Typed))]
+    public void AWholeNumberBeyondItsMember_FailsTheQueryThatReadsIt_NamingTheRow(string format)
+    {
+        Far[] rows = [.. Enumerable.Range(0, 500).Select(static i => new Far(i == 321 ? 3_000_000_000 : i, $"n{i}"))];
+        string path = Write(format, rows);
+        Query<Near> query = ScannedRows.Scan<Near>(format, path);
+        string message = Assert.Throws<OverflowException>(() => query.ToList()).Message;
+        Assert.Contains("The column 'Id'", message);
+        Assert.Contains("holds 3000000000 in row 321", message);
+        Assert.Contains("declare the member as long", message);
+        Assert.Contains("holds 3000000000", Assert.Throws<OverflowException>(() => query.Where(static x => x.Id > 100).ToList()).Message);
+        // Not one that is not read.
+        Assert.Equal(100, query.Count(static x => x.Id < 100));
+        Assert.Equal(500, query.Select(static x => x.Name).ToList().Count);
+        Near[] few = [new(5, "n5"), new(321, "n321"), new(1_000_000, "")];
+        Assert.Contains("holds 3000000000", Assert.Throws<OverflowException>(() => query.Join(few.AsQuery(), static x => x.Name, static y => y.Name, static (x, y) => x.Id).ToList()).Message);
+
+        string homes = Write(format, new FarHome(1, new("a", 5)), new FarHome(2, new("b", -3_000_000_000)));
+        Exception nested = Assert.ThrowsAny<Exception>(() => ScannedRows.Scan<NearHome>(format, homes).ToList());
+        Assert.Contains("'Home.Zip' holds -3000000000", nested.Message);
+        Assert.Contains(homes, nested.Message);
+    }
+
+    public sealed record Stored(long Id, DateTimeOffset At, string Name);
+
+    public sealed record Asked(int Id, DateTime At, string Name);
+
+    /// <summary>Keeps rows by an int and a time in microseconds, and says what it was given.</summary>
+    private sealed class EvenDays : IRowTest
+    {
+        private int _calls;
+
+        public int Calls => _calls;
+
+        public IReadOnlyList<string> Columns => ["Id", "At"];
+
+        public IReadOnlyList<IArrowType> Types => [Int32Type.Default, new TimestampType(TimeUnit.Microsecond, (string?)null)];
+
+        public bool Asks => true;
+
+        public void Keep(ReadOnlySpan<IArrowArray> columns, int length, Span<ulong> keep)
+        {
+            Interlocked.Increment(ref _calls);
+            var ids = (Int32Array)columns[0];
+            var times = (TimestampArray)columns[1];
+            Assert.True(string.IsNullOrEmpty(((TimestampType)times.Data.DataType).Timezone));
+            for (int i = 0; i < length; i++)
+            {
+                if (ids.GetValue(i) % 2 != 0 || times.GetTimestamp(i)!.Value.Day != 1) keep[i / 64] &= ~(1UL << (i % 64));
+            }
+        }
+    }
+
+    [Fact]
+    public void ATestOfRows_IsAskedInTheTypesOfTheMembers()
+    {
+        DateTimeOffset from = new(2024, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        Stored[] rows = [.. Enumerable.Range(0, 60).Select(i => new Stored(i, from.AddHours(i), $"n{i}"))];
+        EvenDays test = new();
+        List<string> names = Read(rows);
+        Assert.Equal(rows.Where(static r => r.Id % 2 == 0 && r.At.Day == 1).Select(static r => r.Name), names);
+        Assert.True(test.Calls > 0);
+        // A number the member does not hold leaves no row out.
+        int asked = test.Calls;
+        Assert.Equal(60, Read([.. rows.Select(static r => r with { Id = r.Id == 7 ? long.MaxValue : r.Id })]).Count);
+        Assert.Equal(asked, test.Calls);
+
+        List<string> Read(Stored[] stored)
+        {
+            var table = (IBatchSource)((QueryProvider)Query.ScanParquet<Asked>(Write("parquet", stored)).Provider).Root;
+            using IBatchStream stream = table.Open(new SourceRead([2]) { Tests = [test] });
+            List<string> read = [];
+            while (stream.ReadNextRecordBatch() is { } batch)
+            {
+                using (batch) read.AddRange(Enumerable.Range(0, batch.Length).Select(i => ((StringViewArray)batch.Column(0)).GetString(i)!));
+            }
+            return read;
+        }
+    }
+
+    [Fact]
+    public void AnOrderDeclaredOfWiderNumbers_IsTheirMembers()
+    {
+        string path = Path.Combine(_directory, "wide.parquet");
+        using (ParquetWriter<Far> writer = ParquetWriter<Far>.Create(path, new ParquetWriteOptions { SortingColumns = [new("Id")] })) writer.WriteRows([.. Enumerable.Range(0, 100).Select(static i => new Far(i, ""))]);
+        Assert.Equal("Id", Assert.Single(((ISourceOrdering)((QueryProvider)Query.ScanParquet<Near>(path).Provider).Root).RowOrder).Column);
+    }
+
     public sealed record Lacking(string Name, int Id, int Weight, string Colour);
 
-    public sealed record Unfit(short Id, int unit_price);
-
-    public sealed record Snake(int UnitPrice);
+    public sealed record Unfit(float Id, int UnitPrice);
 
     [Theory]
     [MemberData(nameof(Formats))]
@@ -96,7 +250,6 @@ public sealed class ScanTests : IDisposable
         message = Assert.Throws<ArgumentException>(() => ScannedRows.Scan<Unfit>(format, path)).Message;
         Assert.Contains("'id' is int32", message);
         Assert.Contains("'unit_price' is double", message);
-        Assert.Contains("[property: JsonPropertyName(\"unit_price\")] before the parameter UnitPrice", Assert.Throws<ArgumentException>(() => ScannedRows.Scan<Snake>(format, path)).Message);
         Assert.Contains("declare the member as double (or double?)", message);
     }
 
@@ -278,7 +431,7 @@ public sealed class ScanTests : IDisposable
     {
         string path = Write("parquet", new Aged(3), new Aged(5));
         Assert.Equal(8, Query.ScanParquet<int>(path).Sum());
-        Assert.Contains("'Age'", Assert.Throws<ArgumentException>(() => Query.ScanParquet<short>(path)).Message);
+        Assert.Contains("'Age'", Assert.Throws<ArgumentException>(() => Query.ScanParquet<string>(path)).Message);
     }
 
     public sealed record Tail(string City, int Id);

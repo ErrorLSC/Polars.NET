@@ -50,9 +50,9 @@ record Total(string Region, decimal Amount);
   holds (`ids.Contains(x.Id)`), or one read inside a lambda, is read when the query is compiled.
 * **Files**: `Query.ScanParquet<T>`, `ScanCsv<T>`, `ScanJson<T>`, `ScanIpc<T>`, `ScanOrc<T>` and `ScanAvro<T>` (each with an `Async` form) take a file, a
   directory or a glob, and the options of the format's dataset (`Seseragi.Files`). A member of `T` is the column of its name, in any case, or of the name its
-  `[JsonPropertyName]` gives; columns without a member are not read. No files, a member without a column, or a column whose values its member
-  cannot hold (`double` for an `int`) fails the `Scan` call; a number that widens (`int` for a `long`, a `decimal` or a `double`) is widened, and the query computes in the
-  members' types. Of CSV and JSON the values are read as the members' types, none guessed, and one that is not of its type fails the query; a JSON record may lack a field, which is
+  `[JsonPropertyName]` gives, or the one column that is either but for underscores (`sale_id` for `SaleId`); columns without a member are not read. No files, a member without a column, or a column whose values its member
+  cannot hold (`double` for an `int`) fails the `Scan` call; a number that widens (`int` for a `long`, a `decimal` or a `double`) is widened, a whole number is read into a narrower member (`long` into an
+  `int`: one beyond its range fails the query that reads it), and the query computes in the members' types. Of CSV and JSON the values are read as the members' types, none guessed, and one that is not of its type fails the query; a JSON record may lack a field, which is
   null. Times are in microseconds, those of a time zone in UTC for a `DateTime`. The keys of `key=value` directories are columns too. The list of files is that of the call; nothing is held
   open, and there is nothing to dispose. An order a Parquet file declares of its rows is trusted. Rows in memory and files, of any formats, go together in one query.
 * **Columns** are the public readable properties of the row type, by `Sazanami/Data`'s rules (`ArrowRowBuilder<T>` in,

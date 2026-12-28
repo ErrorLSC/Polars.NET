@@ -111,7 +111,8 @@ internal sealed class Partitions
         return new Partitions(fields, columns);
 
         IArrowType? Member(string name) =>
-            (members?.GetFieldByName(name) ?? members?.FieldsList.FirstOrDefault(f => string.Equals(f.Name, name, StringComparison.OrdinalIgnoreCase))) is { } field && Supported(field.DataType)
+            (members?.GetFieldByName(name) ?? members?.FieldsList.FirstOrDefault(f => string.Equals(f.Name, name, StringComparison.OrdinalIgnoreCase))
+                ?? members?.FieldsList.FirstOrDefault(f => ArrowNames.AreAlike(f.Name, name))) is { } field && Supported(field.DataType)
                 ? field.DataType
                 : null;
     }

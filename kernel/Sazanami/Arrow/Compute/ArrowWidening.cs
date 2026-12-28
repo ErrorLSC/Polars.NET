@@ -22,8 +22,12 @@ namespace Kaminari.Sazanami.Arrow.Compute;
 /// 8-4-4-4-12 hexadecimal digits of either case), written big-endian as RFC 9562 lays a UUID out; anything else fails
 /// when converted. With <see cref="FixedBytes"/>.
 /// </param>
+/// <param name="Narrow">
+/// Also integers into integers that do not hold every value of theirs: one beyond the target's range fails when converted
+/// (<see cref="IntegerRangeException"/>).
+/// </param>
 internal readonly record struct ArrowConversionRules(bool Lossy = false, bool InsertMissingFields = false, bool FixedBytes = false,
-    IReadOnlySet<string>? UuidPaths = null);
+    IReadOnlySet<string>? UuidPaths = null, bool Narrow = false);
 
 /// <summary>Why a conversion was refused.</summary>
 internal enum ArrowConversionProblem
@@ -158,6 +162,7 @@ internal static class ArrowWidening
                 return new RelayoutConversion(to);
             case (IntegerType f, IntegerType t):
                 if (IntegerWidens(f, t)) return NumericConversion.Create(from, to);
+                if (rules.Narrow) return CheckedConversion.Create(from, to, path);
                 return Refuse(ArrowConversionProblem.Incompatible, ref error);
             case (IntegerType f, FloatingPointType t):
                 if (MagnitudeBits(f) <= MantissaBits(t)) return NumericConversion.Create(from, to);
@@ -378,6 +383,11 @@ internal static class ArrowWidening
 
     private static bool IntegerWidens(IntegerType from, IntegerType to) =>
         to.BitWidth > from.BitWidth && (to.IsSigned || !from.IsSigned);
+
+    /// <summary>The least and the greatest value of an integer type.</summary>
+    internal static (Int128 Least, Int128 Greatest) Range(IntegerType type) => type.IsSigned
+        ? (-(Int128.One << (type.BitWidth - 1)), (Int128.One << (type.BitWidth - 1)) - 1)
+        : (Int128.Zero, (Int128.One << type.BitWidth) - 1);
 
     /// <summary>The bits of an integer's magnitude: every value is at most 2^bits in absolute value.</summary>
     private static int MagnitudeBits(IntegerType type) => type.IsSigned ? type.BitWidth - 1 : type.BitWidth;

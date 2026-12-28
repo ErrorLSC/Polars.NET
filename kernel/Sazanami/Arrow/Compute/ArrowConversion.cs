@@ -44,6 +44,14 @@ internal abstract unsafe class ArrowConversion(IArrowType target)
         }
     }
 
+    /// <summary>
+    /// The array in the target type, <paramref name="source"/> staying the caller's: where nothing is converted (<see cref="IsIdentity"/>: at most
+    /// what the type is called) the same memory, which the one or the other is then to let go of; else memory of its own.
+    /// </summary>
+    public IArrowArray Retype(IArrowArray source) => IsIdentity
+        ? ArrowArrayFactory.BuildArray(new ArrayData(Target, source.Length, source.NullCount, source.Offset, source.Data.Buffers))
+        : Convert(source);
+
     /// <summary>The converted array of <paramref name="source"/> (its offset and length) in the export's memory.</summary>
     internal abstract NativeCArray* Build(NativeBatchExport export, ArrayData source);
 
@@ -171,6 +179,69 @@ internal sealed unsafe class NumericConversion<TFrom, TTo>(IArrowType target) : 
         var values = (TTo*)export.AllocateUninitialized((long)source.Length * sizeof(TTo));
         NumericKernels.Convert(Values<TFrom>(source), new Span<TTo>(values, source.Length));
         return export.NewArray(source.Length, nulls, [validity, (nint)values], []);
+    }
+}
+
+/// <summary>An integer beyond the range of the type it is converted into.</summary>
+/// <param name="value">The value, as text.</param>
+/// <param name="target">The type.</param>
+/// <param name="path">Where it is, from the root (<c>s.b</c>, <c>l[]</c>).</param>
+/// <param name="index">Its place in the array converted.</param>
+internal sealed class IntegerRangeException(string value, IArrowType target, string path, int index)
+    : OverflowException($"'{path}' holds {value}, beyond the range of {ArrowTypes.Describe(target)}.")
+{
+    /// <summary>The value, as text.</summary>
+    public string Value => value;
+
+    /// <summary>Where it is, from the root (<c>s.b</c>, <c>l[]</c>).</summary>
+    public string Path => path;
+
+    /// <summary>Its place in the array converted.</summary>
+    public int Index => index;
+}
+
+/// <summary>Integers into integers that may not hold them: a value beyond the target's range fails the conversion, null slots aside.</summary>
+internal static class CheckedConversion
+{
+    public static ArrowConversion Create(IArrowType from, IArrowType to, string path) => from switch
+    {
+        Int8Type => new CheckedConversion<sbyte>(from, (IntegerType)to, path),
+        UInt8Type => new CheckedConversion<byte>(from, (IntegerType)to, path),
+        Int16Type => new CheckedConversion<short>(from, (IntegerType)to, path),
+        UInt16Type => new CheckedConversion<ushort>(from, (IntegerType)to, path),
+        Int32Type => new CheckedConversion<int>(from, (IntegerType)to, path),
+        UInt32Type => new CheckedConversion<uint>(from, (IntegerType)to, path),
+        Int64Type => new CheckedConversion<long>(from, (IntegerType)to, path),
+        UInt64Type => new CheckedConversion<ulong>(from, (IntegerType)to, path),
+        _ => throw new NotSupportedException(from.Name),
+    };
+}
+
+/// <summary>The bounds of all slots first; only where one is outside the range is a value looked for that is (what null slots hold is none).</summary>
+internal sealed unsafe class CheckedConversion<TFrom>(IArrowType from, IntegerType target, string path) : ArrowConversion(target)
+    where TFrom : unmanaged, IBinaryInteger<TFrom>
+{
+    // The part of the target's range that the source has.
+    private readonly TFrom _least = TFrom.CreateSaturating(ArrowWidening.Range(target).Least);
+    private readonly TFrom _greatest = TFrom.CreateSaturating(ArrowWidening.Range(target).Greatest);
+    private readonly ArrowConversion _values = NumericConversion.Create(from, target);
+
+    internal override NativeCArray* Build(NativeBatchExport export, ArrayData source)
+    {
+        if (source.Length > 0)
+        {
+            ReadOnlySpan<TFrom> values = Values<TFrom>(source);
+            MinMax.Integers(values, out TFrom min, out TFrom max);
+            if (min < _least || max > _greatest)
+            {
+                for (int i = 0; i < values.Length; i++)
+                {
+                    if ((values[i] < _least || values[i] > _greatest) && IsValid(source, i))
+                        throw new IntegerRangeException(values[i].ToString(null, System.Globalization.CultureInfo.InvariantCulture), Target, path, i);
+                }
+            }
+        }
+        return _values.Build(export, source);
     }
 }
 
@@ -817,6 +888,8 @@ internal static class NumericKernels
                 done = Int32ToDouble(Cast<TFrom, int>(source), Cast<TTo, double>(target));
             else if (typeof(TFrom) == typeof(long) && typeof(TTo) == typeof(double))
                 done = Int64ToDouble(Cast<TFrom, long>(source), Cast<TTo, double>(target));
+            else if (typeof(TFrom) == typeof(long) && typeof(TTo) == typeof(int))
+                done = NarrowInt64(Cast<TFrom, long>(source), Cast<TTo, int>(target));
             else if (typeof(TFrom) == typeof(double) && typeof(TTo) == typeof(float))
                 done = NarrowDouble(Cast<TFrom, double>(source), Cast<TTo, float>(target));
         }
@@ -904,6 +977,16 @@ internal static class NumericKernels
         ref double t = ref MemoryMarshal.GetReference(target);
         for (; i + Vector128<long>.Count <= source.Length; i += Vector128<long>.Count)
             Vector128.ConvertToDouble(Vector128.LoadUnsafe(ref s, (nuint)i)).StoreUnsafe(ref t, (nuint)i);
+        return i;
+    }
+
+    private static int NarrowInt64(ReadOnlySpan<long> source, Span<int> target)
+    {
+        int i = 0;
+        ref long s = ref MemoryMarshal.GetReference(source);
+        ref int t = ref MemoryMarshal.GetReference(target);
+        for (; i + 2 * Vector128<long>.Count <= source.Length; i += 2 * Vector128<long>.Count)
+            Vector128.Narrow(Vector128.LoadUnsafe(ref s, (nuint)i), Vector128.LoadUnsafe(ref s, (nuint)(i + 2))).StoreUnsafe(ref t, (nuint)i);
         return i;
     }
 

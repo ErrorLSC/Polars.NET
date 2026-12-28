@@ -16,7 +16,7 @@ namespace Kaminari.Inazuma.Files;
 /// <param name="declaredOrder">What is made of the order the files declare of their rows: trusted, as readers of such declarations do, unless said otherwise.</param>
 /// <param name="columns">The columns of them that are the table's, under its names; null for all as they are.</param>
 internal sealed class ParquetBatchSource(string name, ParquetDataset dataset, DeclaredOrder declaredOrder = DeclaredOrder.Trust, IReadOnlyList<TableColumn>? columns = null)
-    : DatasetBatchSource(name, dataset.Schema, columns, dataset.Options.FileRowIndexColumn), ISourceStatistics, IColumnStatisticsSource, ISourceOrdering
+    : DatasetBatchSource(name, dataset.Schema, columns, dataset.Options), ISourceStatistics, IColumnStatisticsSource, ISourceOrdering
 {
     private readonly ParquetDatasetStatistics _statistics = new(dataset);
 
@@ -51,6 +51,13 @@ internal sealed class ParquetBatchSource(string name, ParquetDataset dataset, De
     public override long? ExactRows => _statistics.ExactRows;
 
     public override bool ChecksOrder => declaredOrder == DeclaredOrder.Check && !RowOrder.IsEmpty;
+
+    protected override (Int128 Least, Int128 Greatest)? RangeOf(string name)
+    {
+        return TryGetColumnRange(name)?.Value is var (least, greatest) && Whole(least) is { } low && Whole(greatest) is { } high ? (low, high) : null;
+
+        static Int128? Whole(LiteralValue value) => value switch { LiteralValue.Int64 v => v.Item, LiteralValue.UInt64 v => v.Item, _ => null };
+    }
 
     protected override IDatasetBatchReader OpenReader(DatasetRead asked)
     {

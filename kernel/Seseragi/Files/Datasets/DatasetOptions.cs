@@ -59,10 +59,17 @@ public abstract record DatasetOptions
     public Apache.Arrow.Schema? PartitionSchema { get; init; }
 
     /// <summary>
-    /// The types of the members rows are read into, by their names (matched ignoring case where none is equal): a partition column that
+    /// The types of the members rows are read into, by their names (matched ignoring case where none is equal, then underscores too): a partition column that
     /// <see cref="PartitionSchema"/> does not type takes its member's, not one inferred from the values of the paths ("01" stays a text for a text).
+    /// Whole numbers of the files are then read into narrower ones too: a value beyond the type's range fails the read.
     /// </summary>
     internal Apache.Arrow.Schema? MemberTypes { get; init; }
+
+    /// <summary>
+    /// The columns whoever reads the dataset wants in another type than its own, by name, filled in before the first read: the batches then hold
+    /// them so, converted by the threads that decode. The reader's schema, and filters, tests of rows and orders remain over the dataset's types.
+    /// </summary>
+    internal Dictionary<string, Kaminari.Sazanami.Arrow.Compute.ArrowConversion>? Given { get; init; }
 
     /// <summary>Whether partition values are read as dates and timestamps when they are written so (on by default).</summary>
     public bool ParseHiveDates { get; init; } = true;

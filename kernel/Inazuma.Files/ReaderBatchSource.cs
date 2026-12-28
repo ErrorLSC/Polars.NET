@@ -18,7 +18,7 @@ namespace Kaminari.Inazuma.Files;
 /// <param name="options">How the dataset was opened.</param>
 /// <param name="open">Opens a reader for a read.</param>
 internal sealed class ReaderBatchSource(string name, Schema dataset, IReadOnlyList<TableColumn>? columns, DatasetOptions options, Func<DatasetRead, IDatasetBatchReader> open)
-    : DatasetBatchSource(name, dataset, columns, options.FileRowIndexColumn)
+    : DatasetBatchSource(name, dataset, columns, options)
 {
     protected override IDatasetBatchReader OpenReader(DatasetRead read) => open(read);
 

@@ -914,14 +914,20 @@ else if (args[1] is "scan")
     // Query.Scan<Format> over ROWS rows in four files of each format (written once, as this library writes them), every thread, the files in the page cache:
     // opened anew by every run, as a user's program does.
     int n = int.Parse(Environment.GetEnvironmentVariable("ROWS") ?? "2000000");
-    string root = Path.Combine(data, $"scan-{n}");
+    bool wide = Environment.GetEnvironmentVariable("WIDE") == "1"; // the files' whole numbers are longs, the members ints
+    string root = Path.Combine(data, $"scan-{n}{(wide ? "-wide" : "")}");
     foreach (string format in (string[])["parquet", "ipc", "orc", "avro", "csv", "json"])
     {
         string folder = Path.Combine(root, format);
         if (!Directory.Exists(folder))
         {
             string made = folder + ".part"; Directory.CreateDirectory(made);
-            for (int f = 0; f < 4; f++) SaleFiles.Write(format, Path.Combine(made, $"{f}.{format}"), [.. Enumerable.Range(f * (n / 4), n / 4).Select(static i => new Sale(i, i % 1000, i * 7919L % 10007 * 0.25, $"r{i % 7}"))]);
+            for (int f = 0; f < 4; f++)
+            {
+                string file = Path.Combine(made, $"{f}.{format}"); Sale[] sales = [.. Enumerable.Range(f * (n / 4), n / 4).Select(static i => new Sale(i, i % 1000, i * 7919L % 10007 * 0.25, $"r{i % 7}"))];
+                if (wide) SaleFiles.Write(format, file, [.. sales.Select(static s => new WideSale(s.Id, s.Key, s.Price, s.Region))]);
+                else SaleFiles.Write(format, file, sales);
+            }
             Directory.Move(made, folder);
         }
         Kaminari.Linq.Query<Sale> Scan() => format switch
@@ -1233,23 +1239,24 @@ sealed class Made(string name, long rows, int each) : IBatchSource, ISourceStati
 
 #if FACADE
 public sealed record Sale(int Id, int Key, double Price, string Region);
+public sealed record WideSale(long Id, long Key, double Price, string Region);
 public sealed record KeyPrice(int Key, double Price);
 public sealed record KeySum(int Key, int Count, double Sum);
 
 internal static class SaleFiles
 {
-    public static void Write(string format, string path, Sale[] rows)
+    public static void Write<T>(string format, string path, T[] rows)
     {
         switch (format)
         {
-            case "parquet": { using var w = ParquetWriter<Sale>.Create(path); w.WriteRows(rows); break; }
-            case "csv": { using var w = Kaminari.Seseragi.Files.Csv.CsvWriter<Sale>.Create(path); w.WriteRows(rows); break; }
-            case "json": { using var w = Kaminari.Seseragi.Files.Json.JsonWriter<Sale>.Create(path); w.WriteRows(rows); break; }
-            case "ipc": { using var w = Kaminari.Seseragi.Files.Ipc.IpcWriter<Sale>.Create(path); w.WriteRows(rows); break; }
-            case "avro": { using var w = Kaminari.Seseragi.Files.Avro.AvroWriter<Sale>.Create(path); w.WriteRows(rows); break; }
+            case "parquet": { using var w = ParquetWriter<T>.Create(path); w.WriteRows(rows); break; }
+            case "csv": { using var w = Kaminari.Seseragi.Files.Csv.CsvWriter<T>.Create(path); w.WriteRows(rows); break; }
+            case "json": { using var w = Kaminari.Seseragi.Files.Json.JsonWriter<T>.Create(path); w.WriteRows(rows); break; }
+            case "ipc": { using var w = Kaminari.Seseragi.Files.Ipc.IpcWriter<T>.Create(path); w.WriteRows(rows); break; }
+            case "avro": { using var w = Kaminari.Seseragi.Files.Avro.AvroWriter<T>.Create(path); w.WriteRows(rows); break; }
             default:
             {
-                using Kaminari.Sazanami.Data.Building.ArrowRowBuilder<Sale> builder = new(); builder.AppendRange(rows);
+                using Kaminari.Sazanami.Data.Building.ArrowRowBuilder<T> builder = new(); builder.AppendRange(rows);
                 using RecordBatch batch = builder.ExportBatch(); using FileStream file = File.Create(path);
                 using var w = Kaminari.Seseragi.Files.Orc.OrcWriter.Create(file, batch.Schema); w.Write(batch); w.Complete();
                 break;

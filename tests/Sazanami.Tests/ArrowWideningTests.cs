@@ -225,6 +225,56 @@ public class ArrowWideningTests
         Assert.Equal([9.223372036854775807E18, 9007199254740992.0], ((DoubleArray)lossy.Convert(big)).Values.ToArray());
     }
 
+    [Fact]
+    public void Integers_IntoNarrowerOnes_AreCheckedValueByValue()
+    {
+        ArrowConversionRules narrow = new(Narrow: true);
+        var random = new Random(2026_12_28);
+        foreach (IArrowType from in Integers)
+        {
+            foreach (IArrowType to in Integers)
+            {
+                if (ArrowWidening.CanConvert(from, to, Lossless)) continue;
+                Assert.True(ArrowWidening.TryCompile(from, to, narrow, "x", out ArrowConversion? conversion, out _));
+                var (least, greatest) = Range(from);
+                var (low, high) = Range(to);
+                (least, greatest) = (Int128.Max(least, low), Int128.Min(greatest, high));
+                foreach (int length in (int[])[1, 4, 5, 33])
+                {
+                    // What a null slot holds is not looked at.
+                    Int128?[] values = [null, .. Enumerable.Range(0, length).Select(i => (i % 4) switch { 0 => least, 1 => greatest, 2 => (Int128?)null, _ => random.Next(100) })];
+                    using IArrowArray source = Whole(from, values, Range(from).Greatest);
+                    using IArrowArray converted = conversion.Convert(source);
+                    Assert.Equal(values, Enumerable.Range(0, values.Length).Select(i => converted.IsNull(i) ? null : (Int128?)Kaminari.Sazanami.Arrow.Compute.Decimals.Read(to, converted.Data, i)));
+                }
+                foreach (Int128 beyond in (Int128[])[low - 1, high + 1])
+                {
+                    if (beyond < Range(from).Least || beyond > Range(from).Greatest) continue;
+                    using IArrowArray source = Whole(from, [null, 1, 2, 3, 4, 5, beyond, 7], beyond);
+                    IntegerRangeException error = Assert.Throws<IntegerRangeException>(() => conversion.Convert(source));
+                    Assert.Equal((6, beyond.ToString()), (error.Index, error.Value));
+                }
+            }
+        }
+
+        static (Int128 Least, Int128 Greatest) Range(IArrowType type) => (IntegerType)type is { IsSigned: true, BitWidth: var bits }
+            ? (-(Int128.One << (bits - 1)), (Int128.One << (bits - 1)) - 1) : (0, (Int128.One << ((IntegerType)type).BitWidth) - 1);
+
+        static IArrowArray Whole(IArrowType type, Int128?[] values, Int128 underNulls)
+        {
+            int width = ((IntegerType)type).BitWidth / 8;
+            byte[] bytes = new byte[values.Length * width], valid = new byte[values.Length / 8 + 1];
+            Span<byte> all = stackalloc byte[16];
+            for (int i = 0; i < values.Length; i++)
+            {
+                if (values[i] is not null) valid[i / 8] |= (byte)(1 << (i % 8));
+                System.Buffers.Binary.BinaryPrimitives.WriteInt128LittleEndian(all, values[i] ?? underNulls);
+                all[..width].CopyTo(bytes.AsSpan(i * width));
+            }
+            return ArrowArrayFactory.BuildArray(new ArrayData(type, values.Length, values.Count(static v => v is null), 0, [new ArrowBuffer(valid), new ArrowBuffer(bytes)]));
+        }
+    }
+
     // ---- decimals -------------------------------------------------------------------------------------------------
 
     /// <summary>Rounded once, to the type itself: through a double, the first is a tie that goes to 1.</summary>

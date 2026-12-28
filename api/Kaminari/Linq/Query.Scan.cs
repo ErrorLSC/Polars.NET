@@ -17,10 +17,11 @@ namespace Kaminari.Linq;
 /// </summary>
 /// <remarks>
 /// <para>
-/// The columns are found by the names of the row type's members (its public properties), ignoring case where none is equal; <c>[JsonPropertyName]</c> gives
-/// a member another name: <c>record Sale([property: JsonPropertyName("sale_id")] long Id, double Price)</c>. The directory <c>year=2024</c> is a column too, for a member <c>int Year</c>. Those no member names are not read, and of the others a query reads the ones it needs.
+/// The columns are found by the names of the row type's members (its public properties), ignoring case where none is equal, and underscores where
+/// that finds none either and one column is meant (<c>sale_id</c> for <c>SaleId</c>); <c>[JsonPropertyName]</c> gives a member another name: <c>record Sale([property: JsonPropertyName("sale_id")] long Id, double Price)</c>. The directory <c>year=2024</c> is a column too, for a member <c>int Year</c>. Those no member names are not read, and of the others a query reads the ones it needs.
 /// A <c>Scan</c> method lists the files and reads what tells their columns, no rows: that a path has no files, a member no
-/// column, or one whose values it cannot hold (a column of <c>double</c> for a member of <c>int</c>) is told there. A null for a member that holds none fails the query that reads it.
+/// column, or one whose values it cannot hold (a column of <c>double</c> for a member of <c>int</c>) is told there. Whole numbers are read into any
+/// member of whole numbers, a column of <c>long</c> into an <c>int</c>: a number beyond its range fails the query that reads it (<see cref="OverflowException"/>), and so does a null for a member that holds none.
 /// </para>
 /// <para>
 /// The files are those there were when the query was made; their rows are read each time it runs. There is nothing to dispose.

@@ -27,6 +27,19 @@ internal static class ArrowNames
         return folded;
     }
 
+    /// <summary>Whether two names are the same but for case and underscores: <c>SaleId</c> and <c>sale_id</c>.</summary>
+    public static bool AreAlike(string a, string b)
+    {
+        int i = 0, j = 0;
+        while (true)
+        {
+            while (i < a.Length && a[i] == '_') i++;
+            while (j < b.Length && b[j] == '_') j++;
+            if (i == a.Length || j == b.Length) return i == a.Length && j == b.Length;
+            if (char.ToUpperInvariant(a[i++]) != char.ToUpperInvariant(b[j++])) return false;
+        }
+    }
+
     /// <summary>
     /// For each source name, the target it matches (-1: none): the target of the same name; else the only target equal
     /// to it ignoring case that no source names exactly (none when two targets are).
