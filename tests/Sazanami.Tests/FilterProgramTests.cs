@@ -463,23 +463,66 @@ public class FilterProgramTests
         static byte[] MemoryMarshalBytes(int[] values) => [.. values.SelectMany(BitConverter.GetBytes)];
     }
 
+    /// <summary>The bits of a small dictionary's entries for its rows, with shuffles and without: every size of dictionary, rows past whole words, an index past the entries anywhere.</summary>
     [Fact]
-    public void Dictionary_AFewEntriesOfOneOutcome_AreFoundByTheirIndices()
+    public void EntryBits_AreThoseOfTheRowsEntries()
+    {
+        var random = new Random(5);
+        foreach (int entries in (int[])[1, 2, 8, 9, 31, 63, 64, 65, 127, 128])
+        {
+            foreach (int length in (int[])[64, 65, 127, 128, 1000, 4096])
+            {
+                ulong[] bits = [(ulong)random.NextInt64() ^ (ulong)random.NextInt64() << 1, (ulong)random.NextInt64() ^ (ulong)random.NextInt64() << 1];
+                int[] indices = [.. Enumerable.Range(0, length).Select(i => i < entries ? i : random.Next(entries))];
+                ulong[] expected = new ulong[Masks.Words(length)];
+                for (int i = 0; i < length; i++) expected[i >> 6] |= (bits[indices[i] >> 6] >> (indices[i] & 63) & 1) << (i & 63);
+                foreach (bool shuffles in (bool[])[true, false])
+                {
+                    string where = $"{entries} entries, {length} rows, shuffles {shuffles}";
+                    ulong[] rows = new ulong[expected.Length];
+                    rows.AsSpan().Fill(0xCCCC_CCCC_CCCC_CCCC);
+                    bool took = EntryBits.TryLookup(indices, bits.AsSpan(0, Masks.Words(entries)), entries, rows, shuffles);
+                    Assert.True(took == (shuffles || entries <= 64), where);
+                    if (!took) continue;
+                    Assert.True(expected.AsSpan().SequenceEqual(rows), where);
+                    foreach (int at in (int[])[0, 17, 63, length - 1])
+                    {
+                        foreach (int past in (int[])[entries, entries + 256, -1, int.MinValue])
+                        {
+                            int own = indices[at];
+                            indices[at] = past;
+                            Assert.False(EntryBits.TryLookup(indices, bits.AsSpan(0, Masks.Words(entries)), entries, rows, shuffles), $"{where}: {past} at {at}");
+                            indices[at] = own;
+                        }
+                    }
+                }
+            }
+        }
+        Assert.False(EntryBits.TryLookup(new int[64], [], 0, new ulong[1], true));
+        Assert.False(EntryBits.TryLookup(new int[64], new ulong[3], 129, new ulong[1], true));
+        Assert.False(EntryBits.TryLookup(new int[63], new ulong[1], 1, new ulong[1], true));
+    }
+
+    // (200: more than EntryBits takes.)
+    [Theory]
+    [InlineData(8)]
+    [InlineData(200)]
+    public void Dictionary_AFewEntriesOfOneOutcome_AreFoundByTheirIndices(int size)
     {
         ColumnKind kind = Kind("utf8");
-        byte[][] words = [.. Enumerable.Range(0, 8).Select(i => Encoding.UTF8.GetBytes($"w{i}"))];
+        byte[][] words = [.. Enumerable.Range(0, size).Select(i => Encoding.UTF8.GetBytes($"w{i}"))];
         IArrowArray dictionary = Build(new Random(5), kind, [.. words]);
         var random = new Random(8);
         for (int round = 0; round < 60; round++)
         {
             int length = random.Next(64, 260);
-            int[] indices = [.. Enumerable.Range(0, length).Select(_ => random.Next(8))];
+            int[] indices = [.. Enumerable.Range(0, length).Select(_ => random.Next(size))];
             byte[] raw = [.. indices.SelectMany(BitConverter.GetBytes)];
             IArrowArray array = ArrowArrayFactory.BuildArray(new ArrayData(new DictionaryType(Int32Type.Default, StringType.Default, false), length, 0, 0,
                 [ArrowBuffer.Empty, new ArrowBuffer(raw)], [], dictionary.Data));
             // 1 to 3 entries listed (true rare), or all but 1 to 3 (false rare), negated or not.
             int listed = random.Next(1, 4);
-            int[] members = [.. Enumerable.Range(0, 8).OrderBy(_ => random.Next()).Take(random.Next(2) == 0 ? listed : 8 - listed)];
+            int[] members = [.. Enumerable.Range(0, size).OrderBy(_ => random.Next()).Take(random.Next(2) == 0 ? listed : size - listed)];
             FilterNode node = new FilterNode.InList(0, [.. members.Select(m => StoredScalar.Bytes(words[m]))]);
             bool negate = random.Next(2) == 0;
             if (negate) node = new FilterNode.Not(node);

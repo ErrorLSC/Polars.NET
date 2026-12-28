@@ -14,13 +14,13 @@ internal sealed unsafe class NativeDictionaryBuilder : NativeColumnBuilder
 {
     private NativeGrowBuffer _indices;
     private byte[][] _symbols = [];
-    private readonly NativeBinaryBuilder? _entries;
+    private readonly NativeColumnBuilder? _entries;
 
     public NativeDictionaryBuilder(DictionaryType type) : base(type)
     {
-        if (type.IndexType is not (Int32Type or UInt32Type) || type.ValueType is not (StringType or BinaryType or StringViewType or BinaryViewType))
-            throw new NotSupportedException("Native dictionary builders produce Int32 or UInt32 indices over Utf8, Binary or view values.");
-        if (type.ValueType is StringType or BinaryType) _entries = new NativeBinaryBuilder(type.ValueType);
+        if (type.IndexType is not (Int32Type or UInt32Type) || type.ValueType is not (StringType or BinaryType or StringViewType or BinaryViewType or Decimal128Type))
+            throw new NotSupportedException("Native dictionary builders produce Int32 or UInt32 indices over Utf8, Binary, view or Decimal128 values.");
+        if (type.ValueType is StringType or BinaryType or Decimal128Type) _entries = Create(type.ValueType);
     }
 
     public IReadOnlyList<string> Symbols
@@ -29,7 +29,10 @@ internal sealed unsafe class NativeDictionaryBuilder : NativeColumnBuilder
     }
 
     /// <summary>The dictionary of the current batch, when no <see cref="Symbols"/> are set (Utf8 or Binary values).</summary>
-    public NativeBinaryBuilder Entries => _entries ?? throw new NotSupportedException("A dictionary of view values takes fixed symbols only.");
+    public NativeBinaryBuilder Entries => _entries as NativeBinaryBuilder ?? throw new NotSupportedException("A dictionary of view values takes fixed symbols only.");
+
+    /// <summary>The dictionary of the current batch, of Decimal128 values.</summary>
+    public NativeFixedWidthBuilder<Int128> Decimals => _entries as NativeFixedWidthBuilder<Int128> ?? throw new NotSupportedException("The dictionary's values are no decimals.");
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void Append(int index)

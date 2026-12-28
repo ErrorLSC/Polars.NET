@@ -33,13 +33,13 @@ internal sealed unsafe class FilterProgram
     public IReadOnlyList<FilterColumn> Columns { get; }
 
     /// <summary>
-    /// Whether column <paramref name="column"/> (strings or binaries) may come as a dictionary whose values are in
+    /// Whether column <paramref name="column"/> (strings, binaries or decimals) may come as a dictionary whose values are in
     /// another layout of the same kind (plain offsets for views): only tests of its own values read it (each tested
     /// once per entry), no expression and no predicate over several columns.
     /// </summary>
     public bool TakesDictionaries(int column)
     {
-        if ((uint)column >= (uint)Columns.Count || !IsBytes(ValueType(Columns[column].Type))) return false;
+        if ((uint)column >= (uint)Columns.Count || ValueType(Columns[column].Type) is not Decimal128Type and var type && !IsBytes(type)) return false;
         return Plain(_root);
 
         bool Plain(Step step) => step switch
@@ -47,6 +47,7 @@ internal sealed unsafe class FilterProgram
             Leaf leaf => leaf.Column != column || leaf.Test is not ExpressionTest,
             Computed computed => !Reads(computed.Predicate),
             All all => all.Operands.All(Plain),
+            OfColumn tests => Plain(tests.All),
             Any any => any.Operands.All(Plain),
             First first => first.Operands.All(Plain),
             Negate negate => Plain(negate.Operand),
@@ -76,6 +77,7 @@ internal sealed unsafe class FilterProgram
                 Leaf leaf => leaf.Test.Cost,
                 Computed computed => computed.Predicate.Cost,
                 All all => all.Operands.Sum(Of),
+                OfColumn tests => Of(tests.All),
                 Any any => any.Operands.Sum(Of),
                 First first => first.Operands.Sum(Of),
                 Negate negate => Of(negate.Operand),
@@ -197,6 +199,14 @@ internal sealed unsafe class FilterProgram
         public Step[] Operands { get; } = operands;
     }
 
+    /// <summary>Several tests of one column that must all hold: over a dictionary they are put together on its entries, and each row looked up once.</summary>
+    private sealed class OfColumn(Leaf[] tests) : Step
+    {
+        public Leaf[] Tests { get; } = tests;
+
+        public All All { get; } = new(tests);
+    }
+
     private sealed class Any(Step[] operands) : Step
     {
         public Step[] Operands { get; } = operands;
@@ -217,7 +227,7 @@ internal sealed unsafe class FilterProgram
         return node switch
         {
             FilterNode.Constant c => new Const(c.Value),
-            FilterNode.And a => new All([.. Operands(a.Operands).Select(o => Compile(o, columns))]),
+            FilterNode.And a => Together([.. Operands(a.Operands).Select(o => Compile(o, columns))]),
             FilterNode.Or o => new Any([.. Operands(o.Operands).Select(x => Compile(x, columns))]),
             FilterNode.Not n => new Negate(Compile(n.Operand ?? throw new ArgumentException("NOT needs an operand."), columns)),
             FilterNode.Coalesce c => new First([.. Operands(c.Operands).Select(o => Compile(o, columns))]),
@@ -235,6 +245,14 @@ internal sealed unsafe class FilterProgram
             FilterNode.ValueIsNull n => Values(ValuePredicate.IsNull(n, [.. columns.Select(x => x.Type)])),
             _ => throw new ArgumentException($"Unknown filter node {node}."),
         };
+
+        // The tests of one column side by side, where the first of them is.
+        static Step Together(Step[] operands)
+        {
+            Step[] steps = [.. operands.GroupBy(static object (o) => o is Leaf { Test.NullIsTrue: false } leaf ? leaf.Column : o)
+                .Select(static g => g.Count() == 1 ? g.First() : new OfColumn([.. g.Cast<Leaf>()]))];
+            return steps is [OfColumn alone] ? alone : new All(steps);
+        }
 
         // A predicate of one column is a leaf of it (a dictionary's entries tested once each); one of several is
         // evaluated on the batch (dictionaries looked up per row). Null-safe ones decide null rows themselves.
@@ -406,7 +424,12 @@ internal sealed unsafe class FilterProgram
                 return;
 
             case Leaf leaf:
-                EvalLeaf(leaf, context.Column(leaf.Column), scratch, state, t, f);
+                EvalLeaf([leaf], context.Column(leaf.Column), scratch, state, t, f);
+                return;
+
+            case OfColumn tests:
+                if (context.Column(tests.Tests[0].Column) is { Encoding: BlockEncoding.Dictionary, Storage: not StorageType.Null } block) EvalLeaf(tests.Tests, block, scratch, state, t, f);
+                else Eval(tests.All, context, state, t, f);
                 return;
 
             case Computed computed:
@@ -473,9 +496,10 @@ internal sealed unsafe class FilterProgram
         }
     }
 
-    /// <summary>A leaf on a column: on its values; once on a constant's; or once per dictionary entry and then per row by index.</summary>
-    private static void EvalLeaf(Leaf leaf, in ColumnBlock block, BlockScratch scratch, State? state, Span<ulong> t, Span<ulong> f)
+    /// <summary>A leaf on a column: on its values; once on a constant's; or once per dictionary entry and then per row by index. Several (that all must hold): of a dictionary alone.</summary>
+    private static void EvalLeaf(ReadOnlySpan<Leaf> leaves, in ColumnBlock block, BlockScratch scratch, State? state, Span<ulong> t, Span<ulong> f)
     {
+        Leaf leaf = leaves[0];
         LeafTest test = leaf.Test;
         int length = block.Length;
         if (block.Encoding == BlockEncoding.Flat || block.Storage == StorageType.Null)
@@ -511,9 +535,20 @@ internal sealed unsafe class FilterProgram
         if (!known)
         {
             EvalValues(test, dictionary, scratch, dt, df);
+            if (leaves.Length > 1)
+            {
+                Span<ulong> t2 = scratch.RentMask(entries), f2 = scratch.RentMask(entries);
+                foreach (Leaf more in leaves[1..])
+                {
+                    EvalValues(more.Test, dictionary, scratch, t2, f2);
+                    Masks.And(dt, t2);
+                    Masks.Or(df, f2);
+                }
+            }
             if (kept is not null) kept.Id = block.EntriesId;
         }
         // Rows: by their entry's outcomes; a null row as the test is on nulls.
+        if (SmallDictionary(indices, dt, df, entries, block.ValidWords, test.NullIsTrue, t, f)) return;
         if (block.Valid == null)
         {
             if (FewEntries(indices, dt, df, entries, t, f)) return;
@@ -579,6 +614,29 @@ internal sealed unsafe class FilterProgram
                 ulong last = Masks.LastWord(length);
                 t[full] &= last;
                 f[full] &= last;
+            }
+            return true;
+        }
+
+        // Rows over few entries: the entries' bits looked up many rows at a time. False, with nothing kept, where EntryBits does not.
+        static bool SmallDictionary(ReadOnlySpan<int> indices, ReadOnlySpan<ulong> dt, ReadOnlySpan<ulong> df, int entries, ReadOnlySpan<ulong> valid, bool nullIsTrue, Span<ulong> t, Span<ulong> f)
+        {
+            if (!EntryBits.TryLookup(indices, dt, entries, t)) return false;
+            int length = indices.Length, words = Masks.Words(entries);
+            bool nulls = false;
+            for (int w = 0; w < words; w++) nulls |= (dt[w] | df[w]) != Masks.LastWord(w == words - 1 ? entries - (w << 6) : 64);
+            if (nulls) EntryBits.TryLookup(indices, df, entries, f);
+            else
+            {
+                t.CopyTo(f);
+                Masks.Not(f, length);
+            }
+            if (valid.IsEmpty) return true;
+            for (int w = 0; w < t.Length; w++)
+            {
+                ulong rows = w == t.Length - 1 ? Masks.LastWord(length) : ulong.MaxValue;
+                t[w] = t[w] & valid[w] | (nullIsTrue ? ~valid[w] & rows : 0);
+                f[w] &= valid[w];
             }
             return true;
         }
