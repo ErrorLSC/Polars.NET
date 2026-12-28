@@ -393,7 +393,7 @@ public sealed class ParquetRowTestsTests : IDisposable
         static Int128? D(long id) => id % 11 == 0 ? null : id * 31 % 5000; // hundredths
         Schema schema = new([.. s_schema.FieldsList, new Field("d", new Decimal128Type(15, 2), true)], null);
         string path = Path.Combine(_directory, $"decimals-{pageIndex}.parquet");
-        using (ParquetWriter writer = ParquetWriter.Create(path, schema, new ParquetWriteOptions { RowGroupRows = 2000, DataPageRows = 300, PageIndex = pageIndex }))
+        using (ParquetWriter writer = ParquetWriter.Create(path, schema, new ParquetWriteOptions { RowGroupRows = 2000, DataPageRows = 300, PageIndex = pageIndex, Dictionary = false }))
         {
             using RecordBatch plain = Batch(0, Rows);
             var decimals = new Decimal128Array.Builder(new Decimal128Type(15, 2));
@@ -466,6 +466,116 @@ public sealed class ParquetRowTestsTests : IDisposable
                     }
                 }
             }
+        }
+    }
+
+    /// <summary>
+    /// Decimals of a small dictionary are tested once an entry, in the filter's first pass, and delivered as the decimals they are: of every physical type,
+    /// with nulls and without, in chunks that go on without the dictionary after some pages, in batches that begin anywhere in a page.
+    /// </summary>
+    [Theory]
+    [InlineData(9, false)] // INT32
+    [InlineData(15, false)] // INT64
+    [InlineData(38, false)] // fixed bytes
+    [InlineData(15, true)]
+    [InlineData(38, true)]
+    public void DecimalsOfASmallDictionaryAreTestedOnceAnEntry(int precision, bool mixed)
+    {
+        // Hundredths. Mixed: few values, then ones of their own, for which the dictionary has no room.
+        static long Value(long id, bool mixed) => mixed && id % 2000 >= 900 ? id - 5000 : id * 7 % 50 - 10;
+        Decimal128Type type = new(precision, 2);
+        Schema schema = new([new Field("id", Int64Type.Default, false), new Field("d", type, true), new Field("e", type, false), new Field("s", StringType.Default, false)], null);
+        string path = Path.Combine(_directory, $"entries-{precision}-{mixed}.parquet");
+        using (ParquetWriter writer = ParquetWriter.Create(path, schema, new ParquetWriteOptions { RowGroupRows = 2000, DataPageRows = 300, DictionaryPageBytes = mixed ? 1024 : 1 << 20 }))
+        {
+            var ids = new Int64Array.Builder();
+            var strings = new StringArray.Builder();
+            Decimal128Array.Builder d = new(type), e = new(type);
+            foreach (long id in Ids())
+            {
+                ids.Append(id);
+                strings.Append($"row {id}");
+                if (id % 11 == 0) d.AppendNull(); else d.Append(Value(id, mixed) / 100m);
+                e.Append(Value(id + 1, mixed && id % 2000 != 1999) / 100m);
+            }
+            using RecordBatch batch = new(schema, [ids.Build(), d.Build(), e.Build(), strings.Build()], Rows);
+            writer.Write(batch);
+            writer.Complete();
+        }
+        decimal? D(long id) => id % 11 == 0 ? null : Value(id, mixed) / 100m;
+        decimal E(long id) => Value(id + 1, mixed && id % 2000 != 1999) / 100m;
+        static ScalarExpr Compare(BinaryOp op, string column, LiteralValue value) => ScalarExpr.NewBinary(op, ScalarExpr.NewColumn(column), ScalarExpr.NewLiteral(value));
+        static ScalarExpr Dec(BinaryOp op, string column, decimal value) => Compare(op, column, LiteralValue.NewDecimal(value));
+        static ScalarExpr Both(BinaryOp op, ScalarExpr a, ScalarExpr b) => ScalarExpr.NewBinary(op, a, b);
+        ScalarExpr between = Both(BinaryOp.And, Dec(BinaryOp.GtEq, "d", 0.05m), Dec(BinaryOp.LtEq, "d", 0.2m));
+        (string Name, ScalarExpr Filter, Func<long, bool> Keeps)[] filters =
+        [
+            ("d", Dec(BinaryOp.Lt, "d", 0.1m), id => D(id) < 0.1m),
+            ("between", between, id => D(id) is >= 0.05m and <= 0.2m),
+            ("not between", ScalarExpr.NewUnary(UnaryOp.Not, between), id => D(id) is < 0.05m or > 0.2m),
+            ("two", Both(BinaryOp.And, between, Dec(BinaryOp.NotEq, "e", 0.12m)), id => D(id) is >= 0.05m and <= 0.2m && E(id) != 0.12m),
+            ("beside a number", Both(BinaryOp.And, Compare(BinaryOp.Lt, "id", LiteralValue.NewInt64(7777)), Dec(BinaryOp.Gt, "e", 0.3m)), id => id < 7777 && E(id) > 0.3m),
+            ("either null", Both(BinaryOp.Or, ScalarExpr.NewUnary(UnaryOp.IsNull, ScalarExpr.NewColumn("d")), Dec(BinaryOp.Eq, "d", -0.1m)), id => D(id) is null or -0.1m),
+        ];
+        foreach (LateMaterialization mode in Enum.GetValues<LateMaterialization>())
+        {
+            foreach (int threads in (int[])[1, 4])
+            {
+                foreach (string[]? columns in (string[]?[])[null, ["d"], ["e", "s"], ["id"]])
+                {
+                    foreach (var (name, filter, keeps) in filters)
+                    {
+                        string where = $"{name}, {mode}, {threads} threads, columns {(columns is null ? "all" : string.Join(",", columns))}";
+                        using ParquetFile file = ParquetFile.Open(path);
+                        using ParquetReader reader = file.OpenReader(new ParquetReadOptions { Filter = filter, FilterRows = true, LateMaterialization = mode, Columns = columns, RowIndexColumn = "number", MaxDegreeOfParallelism = threads, BatchSize = 700 });
+                        List<long> numbers = [];
+                        foreach (RecordBatch batch in reader.ReadBatches())
+                        {
+                            using (batch)
+                            {
+                                var number = (Int64Array)batch.Column("number");
+                                for (int i = 0; i < batch.Length; i++)
+                                {
+                                    long id = number.GetValue(i)!.Value;
+                                    numbers.Add(id);
+                                    if (batch.Schema.GetFieldIndex("d") >= 0) Assert.Equal(D(id), ((Decimal128Array)batch.Column("d")).GetValue(i));
+                                    if (batch.Schema.GetFieldIndex("e") >= 0) Assert.Equal(E(id), ((Decimal128Array)batch.Column("e")).GetValue(i));
+                                    if (batch.Schema.GetFieldIndex("s") >= 0) Assert.Equal($"row {id}", ((StringViewArray)batch.Column("s")).GetString(i));
+                                }
+                            }
+                        }
+                        Assert.True(Ids().Where(keeps).SequenceEqual(numbers), $"{where}: {numbers.Count} rows");
+                        Assert.True(reader.DecimalDictionaries > 0 && reader.TestedUnits == 0, where);
+                    }
+                }
+            }
+        }
+        // A test of rows of the column is given its values.
+        Seen seen = new("d", precision);
+        using (ParquetFile file = ParquetFile.Open(path))
+        using (ParquetReader reader = file.OpenReader(new ParquetReadOptions { Filter = between, FilterRows = true, Columns = ["d", "s"], RowTests = [seen] }))
+        {
+            foreach (RecordBatch batch in reader.ReadBatches()) batch.Dispose();
+            Assert.Equal(0, reader.DecimalDictionaries);
+            Assert.True(seen.Asked);
+        }
+    }
+
+    /// <summary>Keeps every row; fails where its column of decimals comes as anything else.</summary>
+    private sealed class Seen(string column, int precision) : IRowTest
+    {
+        public bool Asked;
+
+        public IReadOnlyList<string> Columns => [column];
+
+        public IReadOnlyList<IArrowType> Types => [new Decimal128Type(precision, 2)];
+
+        public bool Asks => true;
+
+        public void Keep(ReadOnlySpan<IArrowArray> arrays, int length, Span<ulong> keep)
+        {
+            Assert.IsType<Decimal128Array>(arrays[0]);
+            Asked = true;
         }
     }
 

@@ -150,7 +150,7 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
             tests = _columns.All(c => Filtered(c.Field.Name)) ? [] : [.. tests.Where(t => t.Columns.All(Filtered))];
         // The comparisons of decimals (16 bytes a value, decoded and compared) behind the filter's other parts, for the rows those keep.
         // Not where chunks are fetched: a pass of reads more is a round trip more.
-        if (program is not null && !_fetch && Split(options.Filter!, all) is (var first, var decimals)) (program, tests) = (first, [decimals, .. tests]);
+        if (program is not null && !_fetch && Split(options.Filter!, all, HasEntries) is (var first, var decimals)) (program, tests) = (first, [decimals, .. tests]);
         if (program is not null || tests.Length > 0 && rowGroups.Length > 0) _late = new LateFilter(program, tests, all, _columns);
         _candidates = options.FromEnd ? [.. rowGroups.AsEnumerable().Reverse()] : rowGroups;
         long total = file.Thrift.RowGroups.Sum(g => Math.Max(0, g.NumRows));
@@ -161,6 +161,9 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
         // Per row group in flight: its fetched chunks (a few), and per leaf a decompression scratch and a read window.
         int inFlight = options.MaxDegreeOfParallelism > 1 ? Math.Min(options.MaxDegreeOfParallelism, _candidates.Length) + 1 : 1;
         Buffers = shared?.Buffers ?? new NativeBufferPool((2 * (_leaves.Length + (_late?.Predicates.Leaves.Length ?? 0) + (_late?.Tested.Leaves.Length ?? 0)) + 4) * inFlight);
+
+        // Whether the decimals of a column are few in every row group read: tested once an entry, they cost the filter's first pass little.
+        bool HasEntries(ColumnMapping column) => column.Read.Leaf is { } leaf && rowGroups.All(g => file.Thrift.RowGroups[g].Columns[leaf.LeafIndex].MetaData is { } meta && HasSmallDictionary(leaf, meta));
 
         // Whether the filter reads the column, whole.
         bool Filtered(string name) => program is not null && program.Columns.Any(p => p.Path.Length == 1 && p.Path[0] == name);
@@ -174,15 +177,15 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
     }
 
     /// <summary>
-    /// A filter in two: the parts that read no decimal, and those that do, of flat columns alone; null where either is none (a part
-    /// that is not lowered is in neither, as it is not in the whole).
+    /// A filter in two: the parts that read no decimal, and those that do, of flat columns alone, but for decimals that
+    /// <paramref name="hasEntries"/> says are few; null where either is none (a part that is not lowered is in neither, as it is not in the whole).
     /// </summary>
-    private static (FilterProgram First, ProgramTest Decimals)? Split(ScalarExpr filter, ColumnMapping[] all)
+    private static (FilterProgram First, ProgramTest Decimals)? Split(ScalarExpr filter, ColumnMapping[] all, Func<ColumnMapping, bool> hasEntries)
     {
         ILookup<bool, ScalarExpr> parts = FilterShapes.conjuncts(filter).ToLookup(part =>
         {
             ColumnMapping[] read = [.. ScalarExprOps.collectColumns(part).Select(name => System.Array.Find(all, a => a.Field.Name == name)).OfType<ColumnMapping>()];
-            return read.All(static c => c.IsFlat) && read.Any(static c => c.Field.DataType is Decimal128Type);
+            return read.All(static c => c.IsFlat) && read.Any(c => c.Field.DataType is Decimal128Type && !hasEntries(c));
         });
         // (The decimals first: most filters have none, and the rest may list many values, not to be lowered again for nothing.)
         return Lowered(parts[true]) is { } decimals && Lowered(parts[false]) is { } first ? (first, new ProgramTest(decimals)) : null;
@@ -374,14 +377,13 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
             for (int c = 0, r = 0; c < projected.Length; c++) RemainingIndex[c] = Reuse[c] < 0 && ReuseTested[c] < 0 ? r++ : -1;
             Nested = projected.Any(p => !p.IsFlat);
             Reuses = Reuse.Any(static r => r >= 0) || ReuseTested.Any(static r => r >= 0);
-            // A flat string or binary column the program only tests (no struct field below it, no expression): its
+            // A flat string, binary or decimal column the program only tests (no struct field below it, no expression): its
             // dictionary-encoded chunks are decoded as dictionaries, the program testing each entry once.
             DictionaryLeaves = new bool[Predicates.Leaves.Length];
             for (int r = 0; r < read.Count; r++)
             {
                 if (!read[r].IsFlat || Predicates.Leaves[Predicates.ColumnLeaves[r].First].LeafType is not { Dictionary: false } type
-                    || type.Kind is not (ValueKind.Utf8 or ValueKind.Binary)
-                    || type.ArrowType is not (StringType or BinaryType or StringViewType or BinaryViewType)) continue;
+                    || !(type.Kind is ValueKind.Utf8 or ValueKind.Binary && type.ArrowType is StringType or BinaryType or StringViewType or BinaryViewType || IsDecimal(type))) continue;
                 int column = r;
                 int[] uses = [.. Enumerable.Range(0, Arguments.Length).Where(a => Arguments[a].Column == column)];
                 DictionaryLeaves[Predicates.ColumnLeaves[r].First] = uses.Length > 0 && !TestArguments.Any(t => t.Contains(column))
@@ -476,7 +478,10 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
     internal IReadOnlyList<RowRanges?> RowsRead => [.. Units().Select(u => u.Rows)];
 
     private int _pagesSkipped, _pagesRead, _pagesReadAhead, _chunksReadingAhead, _decodesStarted, _decodesPastCaches, _decodesFromEnd, _slicesDecoded, _slicesReadingAhead, _pagesCounted;
-    private int _dictionariesLoaded, _slicesTakingDictionary;
+    private int _dictionariesLoaded, _slicesTakingDictionary, _decimalDictionaries;
+
+    /// <summary>The chunks of decimals decoded as dictionaries for the filter to test each entry once (for tests).</summary>
+    internal int DecimalDictionaries => Volatile.Read(ref _decimalDictionaries);
 
     /// <summary>The dictionary pages loaded into entries: one per chunk, its slices' shared (for tests and measurements).</summary>
     internal int DictionariesLoaded => Volatile.Read(ref _dictionariesLoaded);
@@ -1397,10 +1402,22 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
     private static bool DictionaryEncoded(ColumnMetaData meta) =>
         meta.DictionaryPageOffset is > 0 || meta.Encodings.Any(static e => e is ParquetEncoding.PlainDictionary or ParquetEncoding.RleDictionary);
 
-    /// <summary>A string or binary leaf decoded as a dictionary: Int32 indices over its values in plain offsets.</summary>
+    /// <summary>Whether a leaf's values are decimals of 128 bits.</summary>
+    private static bool IsDecimal(LeafType type) => type.Kind is ValueKind.DecimalFromInt32 or ValueKind.DecimalFromInt64 or ValueKind.DecimalFromBytes && type.ArrowType is Decimal128Type;
+
+    /// <summary>
+    /// Whether a chunk of decimals has a dictionary page of few entries, as its bytes in the file tell: every batch takes them all. (Values of
+    /// variable length are left as they are.)
+    /// </summary>
+    private static bool HasSmallDictionary(SchemaNode leaf, ColumnMetaData meta) => leaf.Element.Type != ParquetType.ByteArray
+        && meta.DictionaryPageOffset is > 0 and var at && meta.DataPageOffset - at is > 0 and <= SmallDictionaryBytes;
+
+    private const int SmallDictionaryBytes = 32 << 10;
+
+    /// <summary>A string, binary or decimal leaf decoded as a dictionary: Int32 indices over its values, strings and binaries in plain offsets.</summary>
     private static LeafType AsDictionary(LeafType type) => type with
     {
-        ArrowType = new DictionaryType(Int32Type.Default, type.Kind == ValueKind.Utf8 ? StringType.Default : BinaryType.Default, false),
+        ArrowType = new DictionaryType(Int32Type.Default, IsDecimal(type) ? type.ArrowType : type.Kind == ValueKind.Utf8 ? StringType.Default : BinaryType.Default, false),
         Dictionary = true,
     };
 
@@ -1417,7 +1434,7 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
             // view per row for views, the long values' bytes shared.
             // (A wrapper over the array's own dictionary, never disposed here: the array owns its buffers.)
             IArrowArray dictionary = ArrowArrayFactory.BuildArray(array.Data.Dictionary);
-            using IArrowArray? converted = type is StringType or BinaryType ? null : new RelayoutConversion(type).Convert(dictionary);
+            using IArrowArray? converted = type is StringType or BinaryType or Decimal128Type ? null : new RelayoutConversion(type).Convert(dictionary);
             IArrowArray entries = converted ?? dictionary;
             using var rows = new NativeArray<int>(Math.Max(1, array.Length));
             ReadOnlySpan<int> indices = array.Data.Buffers[1].Span.CastTo<int>().Slice(array.Data.Offset, array.Length);
@@ -1813,9 +1830,10 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
                     encrypted = true;
                 }
                 if (ranges is null) ReadAhead(pages, meta, heaviest, encrypted, blocking);
-                readers[l] = dictionaries?[l] == true && DictionaryEncoded(meta)
-                    ? new DictionaryOutputLeafReader(pages, leaf.Leaf, AsDictionary(leaf.LeafType!), meta.NumValues, deduplicate: false)
+                readers[l] = dictionaries?[l] == true && (IsDecimal(leaf.LeafType!) ? HasSmallDictionary(leaf.Leaf, meta) : DictionaryEncoded(meta))
+                    ? IsDecimal(leaf.LeafType!) ? LeafReaders.Create(pages, leaf.Leaf, AsDictionary(leaf.LeafType!), meta.NumValues) : new DictionaryOutputLeafReader(pages, leaf.Leaf, AsDictionary(leaf.LeafType!), meta.NumValues, deduplicate: false)
                     : LeafReaders.Create(pages, leaf.Leaf, leaf.LeafType!, meta.NumValues);
+                if (dictionaries?[l] == true && readers[l].Builder is NativeDictionaryBuilder && IsDecimal(leaf.LeafType!)) Interlocked.Increment(ref _decimalDictionaries);
                 readers[l].UncompressedBytes = meta.TotalUncompressedSize;
                 readers[l].LevelsAsBits = _options.LevelsAsBits;
                 byNode[leaf] = readers[l];

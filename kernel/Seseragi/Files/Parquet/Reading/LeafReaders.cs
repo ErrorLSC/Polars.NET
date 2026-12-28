@@ -31,6 +31,8 @@ internal static class LeafReaders
         ValueKind.Float => new FixedLeafReader<float, SameBits<float>>(pages, leaf, type, valueCount),
         ValueKind.Double => new FixedLeafReader<double, SameBits<double>>(pages, leaf, type, valueCount),
         ValueKind.Float16 => new FixedLeafReader<Half, SameBits<Half>>(pages, leaf, type, valueCount),
+        ValueKind.DecimalFromInt32 or ValueKind.DecimalFromInt64 when type.Dictionary => new DecimalDictionaryLeafReader<IntegerDecimal>(pages, leaf, type, valueCount),
+        ValueKind.DecimalFromBytes when type.Dictionary => new DecimalDictionaryLeafReader<FixedBytesDecimal128>(pages, leaf, type, valueCount),
         ValueKind.DecimalFromInt32 or ValueKind.DecimalFromInt64 => new FixedLeafReader<Int128, IntegerDecimal>(pages, leaf, type, valueCount),
         ValueKind.DecimalFromBytes when leaf.Element.Type == ParquetType.ByteArray => type.ArrowType is Decimal128Type
             ? new ByteArrayDecimalLeafReader<Int128>(pages, leaf, type, valueCount, Decimals.ToInt128)
@@ -146,14 +148,17 @@ internal sealed class FixedLeafReader<T, TConvert>(PageReader pages, SchemaNode 
     private ReadOnlySpan<T> Dictionary => _dictionary!.Values;
     protected override bool LaysFromEnd => true;
 
-    protected override DictionaryEntries LoadDictionary(ReadOnlySpan<byte> plain, int count)
+    protected override DictionaryEntries LoadDictionary(ReadOnlySpan<byte> plain, int count) => Load(plain, count, Type);
+
+    /// <summary>The entries of a dictionary page of such values.</summary>
+    internal static DictionaryEntries Load(ReadOnlySpan<byte> plain, int count, LeafType type)
     {
-        int width = TConvert.Width(Type);
+        int width = TConvert.Width(type);
         if (count > plain.Length / width) throw new ParquetFormatException($"a dictionary page of {plain.Length} bytes cannot hold {count} values of {width} bytes.");
         var entries = new DictionaryValues<T>(count, count);
         try
         {
-            TConvert.Convert(plain, entries.Values, Type);
+            TConvert.Convert(plain, entries.Values, type);
             return entries;
         }
         catch
@@ -618,6 +623,75 @@ internal sealed class DictionaryOutputLeafReader(PageReader pages, SchemaNode le
             _onesSet = _ones.Capacity;
         }
         return _ones.AsSpan(0, rows);
+    }
+}
+
+/// <summary>
+/// Decimals of a chunk with a small dictionary, output dictionary-encoded for a filter, which tests each entry once: a batch's dictionary is the
+/// chunk's whole, and behind it an entry per value of a page that is not dictionary-encoded.
+/// </summary>
+internal sealed class DecimalDictionaryLeafReader<TConvert>(PageReader pages, SchemaNode leaf, LeafType type, long valueCount)
+    : LeafReader(pages, leaf, type, valueCount) where TConvert : IValueConverter<Int128>
+{
+    private readonly NativeDictionaryBuilder _builder = new((DictionaryType)type.ArrowType);
+    private DictionaryValues<Int128>? _dictionary;
+    private int _entries;      // in the batch's dictionary
+    private int _wholeAt = -1; // where the chunk's dictionary begins in it, once it is there
+
+    public override NativeColumnBuilder Builder => _builder;
+
+    protected override DictionaryEntries LoadDictionary(ReadOnlySpan<byte> plain, int count) => FixedLeafReader<Int128, TConvert>.Load(plain, count, Type);
+
+    protected override void UseDictionary(DictionaryEntries? entries) => _dictionary = (DictionaryValues<Int128>)entries!;
+
+    protected override void OnBatchExported() => (_entries, _wholeAt) = (0, -1);
+
+    protected override void AppendPlain(int rows, SlotMask mask, int valid, ReadOnlySpan<byte> values, ref int position)
+    {
+        int bytes = PlainBytes(valid, TConvert.Width(Type), values.Length - position);
+        TConvert.Convert(values.Slice(position, bytes), _builder.Decimals.AppendSlots(valid), Type);
+        position += bytes;
+        _own.Reserve(valid);
+        Span<int> own = _own.AsSpan(0, valid);
+        for (int i = 0; i < own.Length; i++) own[i] = i;
+        AppendIndices(mask, own, _entries);
+        _entries += valid;
+    }
+
+    private NativeScratch<int> _own; // 0, 1, 2, ... for the values of a page of their own
+
+    protected override void SkipPlain(int valid, ReadOnlySpan<byte> values, ref int position) => position += PlainBytes(valid, TConvert.Width(Type), values.Length - position);
+
+    protected override void AppendFromDictionary(int rows, SlotMask mask, ReadOnlySpan<int> indices)
+    {
+        if (_wholeAt < 0)
+        {
+            _wholeAt = _entries;
+            _dictionary!.Values.CopyTo(_builder.Decimals.AppendSlots(DictionaryCount));
+            _entries += DictionaryCount;
+        }
+        AppendIndices(mask, indices, _wholeAt);
+    }
+
+    private void AppendIndices(SlotMask mask, ReadOnlySpan<int> indices, int at)
+    {
+        if (mask.IsEmpty)
+        {
+            _builder.AppendIndices(indices, at);
+            return;
+        }
+        ReadOnlySpan<byte> present = MaskBytes(mask);
+        Span<int> slots = _builder.AppendSlots(present);
+        for (int i = 0, j = 0; i < slots.Length; i++)
+        {
+            if (present[i] != 0) slots[i] = indices[j++] + at;
+        }
+    }
+
+    public override void Dispose()
+    {
+        _own.Dispose();
+        base.Dispose();
     }
 }
 
