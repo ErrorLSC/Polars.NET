@@ -176,7 +176,7 @@ internal sealed partial class PlanBinder
     /// <param name="sources">The sources its scans read, by slot.</param>
     /// <param name="build">The side every join builds, to try both; null: the one estimated smaller.</param>
     /// <param name="inOrder">The slots of the sources whose said order the plan leans on (the optimizer left a Sort out for it): they are read with it checked.</param>
-    /// <param name="merge">Whether joins of inputs in the order of their keys merge them (<see cref="EngineOptions.Merge"/>, unless refused): every one that can, whatever the rows of its sides; no estimate is asked.</param>
+    /// <param name="merge">Whether joins of inputs in the order of their keys merge them (<see cref="EngineOptions.Merge"/>, unless refused): every one that can, whatever the rows of its sides; an estimate is asked only for which of two sides in opposite orders is read from its end.</param>
     /// <param name="group">Whether groupings of rows that come group after group are done as the rows come (<see cref="EngineOptions.Group"/>, unless refused): every one that can be.</param>
     /// <param name="leaned">The slots of the sources read in the order they say: the caller's, and those the merged joins, the groupings done as their rows come and the sorts left out lean on.</param>
     /// <param name="merged">How many joins merge.</param>
@@ -523,10 +523,7 @@ internal sealed partial class PlanBinder
             }
 
             case LogicalPlan.Join join:
-            {
-                var (left, right) = (Node(join.left), Node(join.right));
-                return left is null || right is null ? null : Join(join, left, right);
-            }
+                return Join(join);
 
             default:
                 // What is beneath it is looked at too, for its own parts.

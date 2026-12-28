@@ -110,6 +110,29 @@ module KnownOrderTests =
         Assert.Empty(order (LogicalPlan.Project(t, [ "a", ScalarExpr.Aggregation(AggKind.Min, Some(col "a"), false) ])))
 
     [<Fact>]
+    let ``The order a side is to face the other one in is that one's, by its own names`` () =
+        let at column descending nullsLast : ColumnOrder = { Column = column; Descending = descending; NullsLast = nullsLast }
+        let wanted column descending nullsLast : SortOrder = { Expr = col column; Descending = descending; NullsLast = nullsLast }
+        let up column = at column false (ValueSome true)
+        let down column = at column true (ValueSome false)
+        let same (expected: SortOrder list) (actual: SortOrder list) =
+            Assert.Equal<(string * bool * bool) list>(
+                expected |> List.map (fun o -> o.Expr.ToString(), o.Descending, o.NullsLast),
+                actual |> List.map (fun o -> o.Expr.ToString(), o.Descending, o.NullsLast))
+        same [ wanted "x" false true ] (KnownOrder.facing [ "a" ] [ "x" ] [ up "a"; up "b" ] [ down "x" ])
+        // In the order of the other side, whichever way the keys are written.
+        same [ wanted "x" false true; wanted "y" true false ] (KnownOrder.facing [ "b"; "a" ] [ "y"; "x" ] [ up "a"; down "b" ] [ down "x"; down "y" ])
+        // No null of the key there: they stay where they are here, turned round with the key; none here either: at the end.
+        same [ wanted "x" false true ] (KnownOrder.facing [ "a" ] [ "x" ] [ at "a" false ValueNone ] [ at "x" true (ValueSome false) ])
+        same [ wanted "x" false false ] (KnownOrder.facing [ "a" ] [ "x" ] [ at "a" false ValueNone ] [ at "x" true (ValueSome true) ])
+        same [ wanted "x" true true ] (KnownOrder.facing [ "a" ] [ "x" ] [ at "a" true ValueNone ] [ at "x" true (ValueSome true) ])
+        same [ wanted "x" false true ] (KnownOrder.facing [ "a" ] [ "x" ] [ at "a" false ValueNone ] [ at "x" true ValueNone ])
+        // The keys lead neither order, or one has two partners.
+        same [] (KnownOrder.facing [ "b" ] [ "x" ] [ up "a"; up "b" ] [ down "x" ])
+        same [] (KnownOrder.facing [ "a" ] [ "y" ] [ up "a" ] [ down "x"; down "y" ])
+        same [] (KnownOrder.facing [ "a"; "a" ] [ "x"; "y" ] [ up "a"; up "b" ] [ down "x"; down "y" ])
+
+    [<Fact>]
     let ``A rename carries the order, all names at once`` () =
         Assert.Equal<string list>([ "b"; "a"; "c" ], columns (LogicalPlan.Rename(t, [ "a"; "b" ], [ "b"; "a" ])))
         Assert.Equal<string list>([ "a"; "y"; "c" ], columns (LogicalPlan.Rename(t, [ "b" ], [ "y" ])))

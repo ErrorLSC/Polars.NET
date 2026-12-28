@@ -60,7 +60,7 @@ batches (`IBatchStream`), read by awaiting or by waiting.
 * **A build side without rows** spares the other one, where the join drops what it does not match.
 * **Keys** of two integer or decimal types are cast to one that holds both; others are the plan's to cast.
 * **A join whose two sides come in the order of its keys is merged** instead (unless `EngineOptions.Merge` refuses it). Every such
-  join, whatever the rows of its tables: no estimate is asked and nothing is weighed, for a merged join holds neither side, and
+  join, whatever the rows of its tables: no estimate is asked (but for which of two sides in opposite orders to turn) and nothing is weighed, for a merged join holds neither side, and
   where it is the slower way that is the merge's to be made faster. Neither side is held then: each is stages of its own, run as a stream while the merge needs its rows (`MergedRows`), so
   what a side is made of (filters, sorts, joins, another merge) runs as ever, a bare scan hands on the source's batches, and so does
   a filter the morsels it keeps whole. What a side's thread made of a morsel is a batch of the side as it is from
@@ -102,6 +102,11 @@ batches (`IBatchStream`), read by awaiting or by waiting.
     value, so the key is in the column's order. Any other cast (to fewer values, to a decimal as an unsigned 64-bit key beside a
     signed one needs, of decimals to another scale, of floats) may make a null among the rows or is not known to keep the order: such
     a join, one with a side that holds a subplan others read too, a full or a cross join are hashed. That is a choice, never a refusal.
+  * **Sides in opposite orders** (`a` by `k`, `b` by `k` descending, the nulls at the other end too) are merged as well: one is read
+    from its end, as for a sort by its order the other way round (`PlanBinder.Facing`, `RowOrders.Facing`, `TurnedInput`), also where only the
+    first keys are opposite. It is the side of fewer rows, for turning copies them; but a left side whose rows must stay in order (all of
+    LINQ's joins) is never turned: the right one is then, however many rows it has. With the left side turned nothing is told of the order the rows
+    come in.
   * **The rows come as the plan's order says** whether it asks for it or not: left rows in their order, the matches of each in the right
     side's. The binder tells Samidare so (`RowOrders.Keeps`, once the join is certain to be merged), and the joins above follow: a
     merge over a merge needs no order stated between them.

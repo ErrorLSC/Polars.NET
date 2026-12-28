@@ -504,6 +504,25 @@ module internal KnownOrder =
                 [ for l, r in places ->
                     { Left = l.Column; Right = r.Column; Descending = l.Descending; NullsLast = (if l.NullsLast.IsSome then l.NullsLast else r.NullsLast) } ]
 
+    /// The order one side of a join is to come in to be merged with the other as that one comes: the other's leading columns
+    /// (`known`), one for each pair of keys, each under the name of its partner on this side. Where a key's nulls are is
+    /// what the other side says; one it holds no null of leaves them at the end they have here (`own`), turned round with
+    /// the key. Empty where the keys do not lead both orders, or a column has two partners.
+    let facing (keys: string list) (ownKeys: string list) (known: ColumnOrder list) (own: ColumnOrder list) : SortOrder list =
+        let pairs = List.zip keys ownKeys |> List.distinct
+        if not (leadsWith (Set.ofList keys) known && leadsWith (Set.ofList ownKeys) own) then []
+        else
+            let wanted =
+                List.truncate pairs.Length known
+                |> List.choose (fun order ->
+                    match pairs |> List.filter (fun (key, _) -> key = order.Column) with
+                    | [ _, partner ] ->
+                        let ownNulls = own |> List.tryFind (fun o -> o.Column = partner) |> Option.map (fun o -> o.NullsLast |> ValueOption.map (fun last -> last = (o.Descending = order.Descending)))
+                        let nullsLast = order.NullsLast |> ValueOption.orElse (defaultArg ownNulls ValueNone) |> ValueOption.defaultValue true
+                        Some { Expr = ScalarExpr.Column partner; Descending = order.Descending; NullsLast = nullsLast }
+                    | _ -> None)
+            if wanted.Length = pairs.Length then wanted else []
+
     let rec private windowsOf (expr: ScalarExpr) : (ScalarExpr list * SortOrder list) list =
         let inner = ScalarExprOps.children expr |> List.collect windowsOf
         match expr with

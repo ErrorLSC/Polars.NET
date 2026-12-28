@@ -15,6 +15,7 @@
 #                                  out); FOOTERS=1: the footers of all files read before the query is planned
 #   run.sh time mj [name]          lineitem joined with orders by the order key, both files saying that order: hashed and merged
 #                                  (one plan; EngineOptions.Merge alone differs), from the files and from memory, with the ledger's peak
+#                                  OPPOSITE=1 (here and for mjs): the right table stored in the descending order of the key
 #   run.sh time mjs [shape]        two tables of ROWS rows held in memory in the order of their key, joined by it: hashed and merged, in turn in one
 #                                  process, the median of five; shape: fk (two left rows a key, a right one), rev (the other way round), sparse (a left
 #                                  row for every 16th right key), hot (keys of 3000 rows on both sides: ROWS=60000), str (fk, the key a string), filter

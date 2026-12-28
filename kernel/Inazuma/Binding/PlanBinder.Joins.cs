@@ -16,6 +16,53 @@ namespace Kaminari.Inazuma.Binding;
 internal sealed partial class PlanBinder
 {
     /// <summary>
+    /// The rows of a join. Where one side is stored in the order of the keys the other way round than the other comes, it is read from its end
+    /// (<see cref="TurnedKeys"/>), and the two are merged.
+    /// </summary>
+    private Bound? Join(LogicalPlan.Join join)
+    {
+        bool merges = _merge && (join.how.IsInner || join.how.IsLeft || join.how.IsSemi || join.how.IsAnti);
+        bool leftMay = merges && !join.maintainOrder && Turns(join.left), rightMay = merges && Turns(join.right);
+        // A side that is not to be turned is bound first: how a join or a grouping beneath it is done says what order it comes in. (The order of one that may be is its table's.)
+        Bound? left = leftMay ? null : Node(join.left), right = leftMay && !rightMay ? Node(join.right) : null;
+        LogicalPlan.Join facing = Facing(join, leftMay, rightMay) ?? join;
+        if (leftMay) left = Node(facing.left);
+        if (!leftMay || rightMay) right = Node(facing.right);
+        if (left is null || right is null) return null;
+        int merged = _merged;
+        Bound? rows = Join(facing, left, right);
+        // With the right side turned the rows are in the left one's order still, which is told of the node the plan has. With the left one turned they are not.
+        if (_merged > merged && facing != join && ReferenceEquals(facing.left, join.left)) _orders.Keeps(join);
+        return rows;
+    }
+
+    /// <summary>
+    /// The join with one of its sides sorted as the other one comes, where that sort is a read of the side from its end and the join then merges; null: it
+    /// merges as it is, or not that way either. The side of fewer rows is turned where either may be: turning copies its rows. One whose rows must stay in order
+    /// is not, and the other is then turned however many rows it has.
+    /// </summary>
+    private LogicalPlan.Join? Facing(LogicalPlan.Join join, bool leftMay, bool rightMay)
+    {
+        if (!leftMay && !rightMay || HoldsShared(join.left) || HoldsShared(join.right) || _orders.Merge(join, out _, out _).Length > 0) return null;
+        LogicalPlan.Join? right = rightMay ? Turned(true) : null, left = leftMay ? Turned(false) : null;
+        return left is null || right is null ? left ?? right : _estimates.Rows(join.left) < _estimates.Rows(join.right) ? left : right;
+
+        LogicalPlan.Join? Turned(bool ofRight)
+        {
+            if (_orders.Facing(join, ofRight) is not { IsEmpty: false } order || !join.leftOn.Zip(join.rightOn).All(k => AreCompared(k.First, k.Second))) return null;
+            var sorted = (LogicalPlan.Sort)LogicalPlan.NewSort(ofRight ? join.right : join.left, order);
+            if (TurnedKeys(sorted, out _).Length == 0) return null;
+            var turned = (LogicalPlan.Join)LogicalPlan.NewJoin(ofRight ? join.left : sorted, ofRight ? sorted : join.right, join.leftOn, join.rightOn, join.how, join.suffix, join.coalesce, join.nullsEqual, join.maintainOrder);
+            return _orders.Merge(turned, out _, out _).Length > 0 ? turned : null;
+        }
+
+        // Whether two keys are merged as the types they have, or as an integer that holds both: else the join is hashed, and nothing is to be turned for it.
+        bool AreCompared(ScalarExpr l, ScalarExpr r) =>
+            IrOps.InferType(IrOps.InferSchema(join.left), l) is LogicalType.Arrow { arrowType: var a } && IrOps.InferType(IrOps.InferSchema(join.right), r) is LogicalType.Arrow { arrowType: var b }
+            && (ValueTypes.Same(ValueTypes.AsViews(a), ValueTypes.AsViews(b)) || a is IntegerType && b is IntegerType && Common(a, b) is IntegerType);
+    }
+
+    /// <summary>
     /// The rows of <paramref name="left"/> with those of <paramref name="right"/> that have their keys. One side ends a stage,
     /// which builds its table; the other one's pipeline probes it, and goes on into the next with the rows found. That
     /// side's rows stay in order, those of the other among the rows of a key. Rows of the built side that must come out
@@ -220,28 +267,29 @@ internal sealed partial class PlanBinder
             return one == ExpressionBinder.None || other == ExpressionBinder.None ? null : (one, other);
         }
 
-        static bool Keeps(IArrowType from, IArrowType to) => ExpressionBinder.Holds(to, from) || FilterShapes.castKeepsValuesOf(LogicalType.NewArrow(from), LogicalType.NewArrow(to));
-
         static int As(Bound side, ScalarExpr key, IArrowType has, IArrowType wanted) => side.Expressions.Bind(
             ValueTypes.Same(has, wanted) ? key : ScalarExpr.NewCast(key, LogicalType.NewArrow(wanted), Keeps(has, wanted)), side.Scope, "Join");
 
-        // A type that holds the numbers of both, where they are integers or decimals; of nested values, the one they both are of as they lie.
-        static IArrowType? Common(IArrowType a, IArrowType b)
-        {
-            if (a is NestedType && b is NestedType) return ExpressionBinder.Together(a, b);
-            if (a is IntegerType && b is IntegerType)
-                return ((IArrowType[])[a, b, Int16Type.Default, Int32Type.Default, Int64Type.Default]).FirstOrDefault(t => Keeps(a, t) && Keeps(b, t)) ?? new Decimal128Type(20, 0);
-            int? ofA = Places(a), ofB = Places(b);
-            return ofA is { } x && ofB is { } y ? new Decimal128Type(38, Math.Max(x, y)) : null;
-        }
-
-        static int? Places(IArrowType type) => type switch
-        {
-            IntegerType => 0,
-            Decimal128Type d => d.Scale,
-            _ => null,
-        };
     }
+
+    private static bool Keeps(IArrowType from, IArrowType to) => ExpressionBinder.Holds(to, from) || FilterShapes.castKeepsValuesOf(LogicalType.NewArrow(from), LogicalType.NewArrow(to));
+
+    // A type that holds the numbers of both, where they are integers or decimals; of nested values, the one they both are of as they lie.
+    private static IArrowType? Common(IArrowType a, IArrowType b)
+    {
+        if (a is NestedType && b is NestedType) return ExpressionBinder.Together(a, b);
+        if (a is IntegerType && b is IntegerType)
+            return ((IArrowType[])[a, b, Int16Type.Default, Int32Type.Default, Int64Type.Default]).FirstOrDefault(t => Keeps(a, t) && Keeps(b, t)) ?? new Decimal128Type(20, 0);
+        int? ofA = Places(a), ofB = Places(b);
+        return ofA is { } x && ofB is { } y ? new Decimal128Type(38, Math.Max(x, y)) : null;
+    }
+
+    private static int? Places(IArrowType type) => type switch
+    {
+        IntegerType => 0,
+        Decimal128Type d => d.Scale,
+        _ => null,
+    };
 
     /// <summary>Whether a subplan that several nodes read is among the nodes of <paramref name="plan"/>: its stage is not one to run for one reader alone.</summary>
     private bool HoldsShared(LogicalPlan plan) => plan is LogicalPlan.Shared shared && _uses[shared.id] > 1 || LogicalPlanOps.getInputs(plan).Any(HoldsShared);

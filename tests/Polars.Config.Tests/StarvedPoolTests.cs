@@ -83,7 +83,7 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
         "managed engine, files joined by their keys", "managed engine, files joined by their keys beside a filter",
         "managed engine, a sorted file read with its order checked", "managed engine, a file read from its end", "managed engine, a sorted file sorted the other way round", "managed engine, sorted files merged by their keys", "managed engine, a sorted file grouped as its rows come",
         "managed engine, a sorted file grouped as its rows come, a group over many batches",
-        "managed engine, sorted files merged by their keys, hardly a byte held ahead",
+        "managed engine, sorted files merged by their keys, hardly a byte held ahead", "managed engine, files sorted in opposite orders merged by their keys",
     ];
 
     // Where the call runs: a worker of the pool can run work it queued itself (its own queue); a thread of its own
@@ -1274,6 +1274,34 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
                     // pair alone, and went on so: the batches of both files end at the same numbers, so that it stands at the end of a
                     // right batch, with the row of the last number copied, whenever a left batch ends.
                     Assert.True(alone ? watch.Alone >= 1 && watch.Items <= 2 : watch.Items >= 20 && watch.Alone == 0, $"{watch.Items} items, {watch.Alone} times alone");
+                };
+            }
+            case "managed engine, files sorted in opposite orders merged by their keys":
+            {
+                // The smaller file is read from its end: its rows turned round by the reader's helpers, those of equal keys back by the engine's, for
+                // the merge that reads both sides; whoever waits does the work where none is free.
+                foreach (var (side, rows) in ((string, int)[])[("upwards", 160_000), ("downwards", 80_000)])
+                {
+                    Written($"{side}.parquet", path =>
+                    {
+                        using RecordBatch ids = side == "upwards" ? SortedIds(rows) : SortedIds(rows, i => rows - 1 - i);
+                        ParquetWriter.Write(path, ids.Schema, [ids], new ParquetWriteOptions { RowGroupRows = 20_000, SortingColumns = [new ParquetSortingColumn("id", descending: side == "downwards")] });
+                    });
+                }
+                return () =>
+                {
+                    Kaminari.Inazuma.Files.ParquetBatchSource[] files = [.. ((string[])["upwards", "downwards"]).Select(side => Kaminari.Inazuma.Files.ParquetBatchSource.Open(At($"{side}.parquet"), declaredOrder: DeclaredOrder.Check))];
+                    LogicalPlan Side(int slot) => LogicalPlan.NewScan(LogicalPlanSource.NewSlot(slot), files[slot].Schema);
+                    LogicalPlan plan = LogicalPlan.NewJoin(Side(0), Side(1), ListModule.OfSeq([ScalarExpr.NewColumn("id")]), ListModule.OfSeq([ScalarExpr.NewColumn("id")]), JoinKind.Inner, Microsoft.FSharp.Core.FSharpOption<string>.Some("_r"), JoinKeyCoalescing.KeepBoth, false, false);
+                    CompiledQuery query = CompiledQuery.Create(plan, [.. files.Select(SourceBinding.NewTable)], new EngineOptions(BatchRows: 1000, Threads: 4, MorselRows: 2048));
+                    Assert.Equal(1, query.Merged);
+                    using IBatchStream stream = query.Execute();
+                    long count = 0;
+                    while (stream.ReadNextRecordBatch() is { } batch)
+                    {
+                        using (batch) count += batch.Length;
+                    }
+                    Assert.Equal(80_000, count);
                 };
             }
             case "managed engine, a sorted file grouped as its rows come":

@@ -526,11 +526,27 @@ else if (args[1] is "mj")
         return all;
     }
     string lineitem = Sorted("lineitem", "l_orderkey", "l_linenumber"), orders = Sorted("orders", "o_orderkey");
+    // OPPOSITE=1: orders stored in the descending order of its key.
+    bool opposite = Environment.GetEnvironmentVariable("OPPOSITE") == "1";
+    if (opposite)
+    {
+        string to = Path.Combine(data, "orders-descending.parquet");
+        if (!File.Exists(to))
+        {
+            var stored = Kaminari.Inazuma.Files.ParquetBatchSource.Open(orders);
+            using var s = CompiledQuery.Create(LogicalPlan.NewReverse(LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), stored.Schema)), [SourceBinding.NewTable(stored)], new(Threads: 8)).Execute();
+            List<RecordBatch> all = [];
+            while (s.ReadNextRecordBatch() is { } b) all.Add(b);
+            ParquetWriter.Write(to, all[0].Schema, all, new ParquetWriteOptions { SortingColumns = [new ParquetSortingColumn("o_orderkey", descending: true)], VerifySortingColumns = true });
+            all.ForEach(static b => b.Dispose());
+        }
+        orders = to;
+    }
     IBatchSource Files(string path, DeclaredOrder declared) => Kaminari.Inazuma.Files.ParquetBatchSource.Open(path, declaredOrder: declared);
     IBatchSource lf = Files(lineitem, DeclaredOrder.Trust), of = Files(orders, DeclaredOrder.Trust);
-    Kaminari.Sazanami.Ordering.SortKey asFile = new(false, !((Kaminari.Samidare.IR.ISourceOrdering)lf).RowOrder.Head.NullsLast.Value);
+    Kaminari.Sazanami.Ordering.SortKey asFile = new(false, false);
     List<RecordBatch> lrows = Rows(lf, "l_orderkey", "l_partkey"), orows = Rows(of, "o_orderkey", "o_custkey");
-    IBatchSource Memory(string name, List<RecordBatch> rows, string key, DeclaredOrder declared) => new MemoryBatchSource(name, rows[0].Schema, rows, [(key, asFile)], declared);
+    IBatchSource Memory(string name, List<RecordBatch> rows, string key, DeclaredOrder declared) => new MemoryBatchSource(name, rows[0].Schema, rows, [(key, opposite && key == "o_orderkey" ? new(true, false) : asFile)], declared);
     long n = lrows.Sum(static b => (long)b.Length);
     void Time(string name, string o, CompiledQuery q)
     {
@@ -582,8 +598,11 @@ else if (args[1] is "mjs")
     // (two), two numbers the second of which is null in every sixteenth row (i64n2); else one number.
     string kind = shape is "str" or "strlong" or "two" or "i64n2" ? shape : shape == "hotw" || Environment.GetEnvironmentVariable("WIDE") == "1" ? "wide" : "";
     long keyRows = long.Parse(Environment.GetEnvironmentVariable("KEYROWS") ?? "3000");
-    List<RecordBatch> Table(string key, string value, long n, Func<long, long> of)
+    // OPPOSITE=1: the right table stored in the descending order of its key.
+    bool opposite = Environment.GetEnvironmentVariable("OPPOSITE") == "1";
+    List<RecordBatch> Table(string key, string value, long n, Func<long, long> stored)
     {
+        Func<long, long> of = opposite && key == "rk" ? r => stored(n - 1 - r) : stored;
         var int64 = Apache.Arrow.Types.Int64Type.Default; Apache.Arrow.Types.IArrowType str = Environment.GetEnvironmentVariable("VIEWS") == "1" ? Apache.Arrow.Types.StringViewType.Default : Apache.Arrow.Types.StringType.Default;
         Field[] fields = kind switch
         {
@@ -631,7 +650,8 @@ else if (args[1] is "mjs")
     };
     bool twoKeys = kind is "two" or "i64n2";
     DeclaredOrder declared = shape == "check" ? DeclaredOrder.Check : DeclaredOrder.Trust;
-    (string, Kaminari.Sazanami.Ordering.SortKey)[] Order(string key) => twoKeys ? [(key, new()), (key + "2", new())] : [(key, new())];
+    (string, Kaminari.Sazanami.Ordering.SortKey)[] Order(string key) => twoKeys ? [(key, Way(key)), (key + "2", Way(key))] : [(key, Way(key))];
+    Kaminari.Sazanami.Ordering.SortKey Way(string key) => new(opposite && key == "rk");
     IBatchSource left = new MemoryBatchSource("left", lrows[0].Schema, lrows, Order("k"), declared);
     IBatchSource right = new MemoryBatchSource("right", rrows[0].Schema, rrows, Order("rk"), declared);
     SourceBinding[] sources = [SourceBinding.NewTable(left), SourceBinding.NewTable(right)];

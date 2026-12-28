@@ -476,6 +476,20 @@ type internal RowOrders(sources: SourceBinding array) =
             | _ -> [||]
         | _ -> [||]
 
+    /// The order one input of `join` is to come in to be merged with the other one as that comes (KnownOrder.facing): what a
+    /// Sort of it would have to say, which may be had by reading it from its end (`Turned`). `right` says which input. Empty
+    /// for a node that is no Join `Merge` looks at, or whose inputs are not both known to come in an order of its keys.
+    member this.Facing(join: LogicalPlan, right: bool) : SortOrder list =
+        match join with
+        | LogicalPlan.Join(leftInput, rightInput, leftOn, rightOn, (JoinKind.Inner | JoinKind.Left | JoinKind.Semi | JoinKind.Anti), _, _, _, _) when not leftOn.IsEmpty ->
+            match KnownOrder.keyColumns (SchemaInference.inferPlanSchema leftInput) leftOn, KnownOrder.keyColumns (SchemaInference.inferPlanSchema rightInput) rightOn with
+            | Some leftKeys, Some rightKeys ->
+                let named (side: LogicalPlan) (sideKeys: string list) = KnownOrder.inTermsOf sideKeys (KnownOrder.equalColumns side) (this.Of side)
+                let leftKnown, rightKnown = named leftInput leftKeys, named rightInput rightKeys
+                if right then KnownOrder.facing leftKeys rightKeys leftKnown rightKnown else KnownOrder.facing rightKeys leftKeys rightKnown leftKnown
+            | _ -> []
+        | _ -> []
+
     /// The columns the rows a GroupBy reads are known to come sorted by, where that puts the rows of each group
     /// together: its keys, in the order of the rows (not the one they are written in), with the direction and the
     /// nulls' end of each. Empty when the node is not one to group as its rows come: it is when it is a GroupBy whose
