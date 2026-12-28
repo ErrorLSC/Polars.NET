@@ -2,6 +2,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Apache.Arrow;
 using Apache.Arrow.Types;
+using Kaminari.Sazanami.Expressions;
 using Kaminari.Sazanami.Arrow.Builders;
 using Kaminari.Sazanami.Arrow.Compute;
 using Kaminari.Sazanami.Arrow.TypeSystem;
@@ -146,11 +147,16 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
         // A test saves what is read after it, and else only does here the search that whoever handed it in does for the rows he gets.
         // Where every selected column is read for the filter or for a test, nothing is read after the tests of columns of their own:
         // none of those is asked. The tests of the filter's columns alone are asked with it then, where a column is left to read after.
-        if (tests.Length > 0 && _columns.All(c => c.IsFlat && (Filtered(c.Field.Name) || tests.Any(t => t.Columns.Contains(c.Field.Name)))))
+        // (But one that leaves out nearly all of them, by which most of the filter's columns need not be read either.)
+        IRowTest? ahead = tests.FirstOrDefault(static t => t.ComesFirst);
+        if (tests.Length > 0 && ahead is null && _columns.All(c => c.IsFlat && (Filtered(c.Field.Name) || tests.Any(t => t.Columns.Contains(c.Field.Name)))))
             tests = _columns.All(c => Filtered(c.Field.Name)) ? [] : [.. tests.Where(t => t.Columns.All(Filtered))];
         // The comparisons of decimals (16 bytes a value, decoded and compared) behind the filter's other parts, for the rows those keep.
         // Not where chunks are fetched: a pass of reads more is a round trip more.
         if (program is not null && !_fetch && Split(options.Filter!, all, HasEntries) is (var first, var decimals)) (program, tests) = (first, [decimals, .. tests]);
+        // The filter's strings behind a test of a column that costs less and leaves out nearly every row.
+        if (program is not null && !_fetch && ahead is not null && !ahead.Columns.Any(Filtered) && program.Columns.Any(static c => ValueTypes.IsBytes(c.Type)) && program.Columns.All(p => p.Path.Length == 1 && all.Any(a => a.IsFlat && a.Field.Name == p.Path[0])))
+            (program, tests) = (Everything(ahead), [ahead, new ProgramTest(program), .. tests.Where(t => t != ahead)]);
         if (program is not null || tests.Length > 0 && rowGroups.Length > 0) _late = new LateFilter(program, tests, all, _columns);
         _candidates = options.FromEnd ? [.. rowGroups.AsEnumerable().Reverse()] : rowGroups;
         long total = file.Thrift.RowGroups.Sum(g => Math.Max(0, g.NumRows));
@@ -167,6 +173,10 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
 
         // Whether the filter reads the column, whole.
         bool Filtered(string name) => program is not null && program.Columns.Any(p => p.Path.Length == 1 && p.Path[0] == name);
+
+        // A program that reads a test's columns and keeps every row.
+        static FilterProgram Everything(IRowTest test) =>
+            FilterProgram.Create([.. test.Columns.Zip(test.Types, static (n, t) => new FilterColumn([n], t))], new FilterNode.Or([.. test.Columns.SelectMany(static (_, c) => (FilterNode[])[new FilterNode.IsNull(c), new FilterNode.Not(new FilterNode.IsNull(c))])]));
 
         // A program reading no column is true, false or null on every row.
         static bool Constant(FilterProgram program)

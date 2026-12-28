@@ -302,6 +302,8 @@ batches (`IBatchStream`), read by awaiting or by waiting.
 * **Sources** are `IBatchSource`s: batches of the columns asked for, opened once per run, and not read past a limit. A source may
   filter its rows itself (`Filters` says which parts of a filter it applies to the row): the engine then has no step for them. As it is
   opened it is also told the keys that joins on the way of its rows look for, a few of them or their range.
+* **The first rows by a column of a source** (`ORDER BY t LIMIT 10`): the source is handed a test of its rows (`FirstRowsTest`), by the last of as many first ones as the threads have seen
+  together. The Parquet reader asks it before a filter of strings: where no row of a row group is left, nothing else of it is read. It stops where nearly every row passes.
 * **Of structs the fields a query reads are read alone**, where the source can (`ReadsFields`: Parquet), and of lists of structs, however deep
   they lie, the fields read of their items (`UNNEST(o.items)`, `list_transform(items, x -> x.price)`, `items[1].price`; `len(items)` and
   `x IS NULL`: one narrow field). `StructFieldsRead` finds what the scan's own steps read; Samidare's pass `FieldReads`, run over the finished

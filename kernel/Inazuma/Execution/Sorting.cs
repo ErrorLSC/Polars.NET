@@ -70,6 +70,9 @@ internal sealed class SortSink(KeptColumn[] columns, (KeptColumn Column, SortKey
     public override StageSink ForRun() => Merges && most > 0 && !NestedKeys.Are(keys[0].Column.Type) && OrderedPrefix.HasValue(StorageTypes.InBlocks(keys[0].Column.Type))
         ? new SortSink(columns, keys, most, read, ofEnd) { First = new((int)most) } : this;
 
+    /// <summary>The first key's register and order, by which <see cref="First"/> tells the first rows: turned round where the last ones are asked for.</summary>
+    public (int Register, SortKey Order) FirstKey => (keys[0].Column.Register, ofEnd ? new(!keys[0].Order.Descending, !keys[0].Order.NullsFirst) : keys[0].Order);
+
     public override void Dispose() => First?.Dispose();
 
     public override IGathering Start() => Merges ? new TopGathering(this, (int)most) : new Gathering(this);

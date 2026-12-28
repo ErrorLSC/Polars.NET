@@ -34,6 +34,7 @@ internal sealed unsafe class FirstImages(int most) : IDisposable
         }
     }
 
+    /// <summary>The numbers held go; what is known of the last of them stays, for whoever still asks.</summary>
     public void Dispose()
     {
         _least.Dispose();

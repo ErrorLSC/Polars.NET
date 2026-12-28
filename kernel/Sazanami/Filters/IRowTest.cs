@@ -16,6 +16,11 @@ internal interface IRowTest
     /// <summary>The type of each: a column read as another type is not tested.</summary>
     IReadOnlyList<IArrowType> Types { get; }
 
+    /// <summary>
+    /// Whether it leaves out nearly every row, once it knows some, by a column that costs little: a reader does best to ask it before a filter of dearer columns.
+    /// </summary>
+    bool ComesFirst => false;
+
     /// <summary>Whether it may still leave rows out. Once it does not, it never does again: a reader need not ask it, nor read columns for it alone.</summary>
     bool Asks { get; }
 

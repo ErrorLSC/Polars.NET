@@ -48,7 +48,12 @@ internal static class SourceAsk
                     if (!probe.KeepsUnmatched) Add(probe.Table, probe.Keys);
                     if (probe.Marks) return; // a row that finds something tells of the build side's
                 }
-                if (at.Next < 0) return;
+                if (at.Next < 0)
+                {
+                    // Of all rows the first ones alone are asked for, by a column of the source.
+                    if (stage.Sink is SortSink { First: { } first } sort && sort.FirstKey is var (register, order) && known.TryGetValue(register, out SourceColumn? key)) tests.Add(new FirstRowsTest(first, key.Name, key.Type, order));
+                    return;
+                }
                 Pipeline next = stage.Pipelines[at.Next];
                 known = next.Columns.Where(c => c.Ordinal >= 0 && c.Ordinal < at.Output.Length && known.ContainsKey(at.Output[c.Ordinal])).ToDictionary(static c => c.Register, c => known[at.Output[c.Ordinal]]);
                 at = next;
