@@ -310,7 +310,10 @@ internal sealed partial class PlanBinder
         switch (plan)
         {
             case LogicalPlan.Scan scan:
-                return Scan(scan.source, scan.schema);
+            {
+                Bound? table = Scan(scan.source, scan.schema);
+                return table is not null && _window is var (skip, take) ? Limited(table, skip, take) : table;
+            }
 
             case LogicalPlan.Empty empty:
             {

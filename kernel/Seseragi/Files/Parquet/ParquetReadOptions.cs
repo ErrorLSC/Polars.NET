@@ -184,6 +184,13 @@ public sealed record ParquetReadOptions
     /// </summary>
     internal bool FromEnd { get; init; }
 
+    /// <summary>
+    /// A dataset's: the rows passed over, that many of the first it would deliver (<see cref="FromEnd"/>: the last ones of the files), before <see cref="MaxRows"/>
+    /// are counted. Of the files they fill the footers alone are read. Not beside a filter or tests of rows, numbers across the files, or files that leave rows out
+    /// by their keys.
+    /// </summary>
+    internal long SkipRows { get; init; }
+
     /// <summary>Added to the numbers in <see cref="RowIndexColumn"/> (a dataset numbers rows across its files).</summary>
     internal long RowIndexOffset { get; init; }
 
@@ -225,6 +232,7 @@ public sealed record ParquetReadOptions
     {
         if (BatchSize <= 0) throw new ArgumentOutOfRangeException(nameof(BatchSize), BatchSize, "The batch size must be positive.");
         if (MaxRows < 0) throw new ArgumentOutOfRangeException(nameof(MaxRows), MaxRows, "The most rows to read cannot be negative.");
+        if (SkipRows < 0) throw new ArgumentOutOfRangeException(nameof(SkipRows), SkipRows, "The rows passed over cannot be negative.");
         if (RowIndexColumn is "") throw new ArgumentException("The row index column needs a name.", nameof(RowIndexColumn));
         if (MaxDegreeOfParallelism <= 0)
             throw new ArgumentOutOfRangeException(nameof(MaxDegreeOfParallelism), MaxDegreeOfParallelism, "The degree of parallelism must be positive.");

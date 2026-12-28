@@ -36,6 +36,18 @@ internal interface IBatchSource : ILogicalTableSource
     bool ReadsFromEnd => false;
 
     /// <summary>
+    /// How many of the first <paramref name="rows"/> rows a read gives, from the source's end or its start, it can pass over instead at less cost
+    /// (<see cref="SourceRead.SkipRows"/>): none, all of them, or as many as it has in whole batches.
+    /// </summary>
+    long Skips(long rows, bool fromEnd) => 0;
+
+    /// <summary>
+    /// How many rows a read without a filter gives, to the row, where that is known without reading for it (an estimate is
+    /// <see cref="ISourceStatistics.EstimatedRows"/>'s to give); else null.
+    /// </summary>
+    long? ExactRows => null;
+
+    /// <summary>
     /// Whether the order it says is to be checked by whoever leans on it (<see cref="DeclaredOrder.Check"/>): a join that merges its rows by
     /// that order, or a grouping done as its rows come, then checks them too, as it reads them. A source that is trusted is never checked.
     /// </summary>
@@ -85,6 +97,13 @@ internal sealed record SourceRead(IReadOnlyList<int> Columns, ScalarExpr? Filter
     /// <see cref="IBatchSource.Open(SourceRead)"/>.
     /// </summary>
     public bool InOrder { get; init; }
+
+    /// <summary>
+    /// Rows passed over: that many of the first the read would give, before <see cref="MostRows"/> are counted. As many as the source says it
+    /// can (<see cref="IBatchSource.Skips"/>), without a filter and tests, and not where it is to check the order it says: which rows are the first ones all of
+    /// them then tell.
+    /// </summary>
+    public long SkipRows { get; init; }
 
     /// <summary>
     /// The most rows, of those the filter keeps, that anybody looks at: a limit takes the first of them and the read is closed. A source that

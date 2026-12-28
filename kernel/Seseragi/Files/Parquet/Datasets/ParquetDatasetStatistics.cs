@@ -38,6 +38,21 @@ internal sealed class ParquetDatasetStatistics(ParquetDataset dataset) : ISource
 
     public FSharpOption<long>? EstimatedRows => FSharpOption<long>.Some(_footers.Value.Rows);
 
+    /// <summary>
+    /// How many rows a read without a filter gives: by the footers, where all of them are at hand (none is read for it); null: they are not,
+    /// or files leave rows out by their keys.
+    /// </summary>
+    public long? ExactRows
+    {
+        get
+        {
+            IReadOnlyList<ParquetDatasetFile> files = dataset.Files;
+            if (files.Count > MostFooters || files.Any(static f => f.Exclude is not null)) return null;
+            if (!_footers.IsValueCreated && Enumerable.Range(0, files.Count).Any(i => dataset.Footer(i) is null)) return null;
+            return files.Zip(_footers.Value.Files, static (file, footer) => file.Rows?.RowCount ?? ParquetDatasetReader.RowCount(footer)).Sum();
+        }
+    }
+
     public FSharpOption<ColumnStatistics>? TryGetColumnStatistics(string column) => _statistics.GetOrAdd(column, StatisticsOf);
 
     private FSharpOption<ColumnStatistics>? StatisticsOf(string column)

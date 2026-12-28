@@ -330,15 +330,19 @@ internal sealed class StageInput(Stage stage, SharedRows?[] gathered, EngineOpti
             if (pipeline.Source is null) return;
             _given = [.. pipeline.Given];
             var (asked, tests) = SourceAsk.Of(stage, pipeline, gathered, options);
+            // The rows a window leaves out first are not read, where the source can pass over them and none of them is to be looked at.
+            long skipped = _skip > 0 && asked is null && tests.Count == 0 && !(pipeline.InOrder && pipeline.Source.ChecksOrder) ? pipeline.Source.Skips(_skip, pipeline.FromEnd) : 0;
             _source = pipeline.Source.Open(new SourceRead([.. _given.Select(static c => c.Ordinal)], asked, options.Workers) 
             {
                 Tests = tests,
                 InOrder = pipeline.InOrder,
-                MostRows = pipeline.MostRows,
+                SkipRows = skipped,
+                MostRows = pipeline.MostRows - skipped,
                 MayEnd = stage.Route(_at).Any(p => stage.Pipelines[p].Counts),
                 FromEnd = pipeline.FromEnd,
                 Fields = _given.Any(static c => c.Fields is not null) ? [.. _given.Select(static c => c.Fields)] : null,
             });
+            (_skip, _number) = (_skip - skipped, skipped); // the rows passed over have their numbers
         }
     }
 

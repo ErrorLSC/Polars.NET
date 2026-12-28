@@ -358,6 +358,74 @@ public sealed class ParquetSourceTests : IDisposable
     }
 
     /// <summary>
+    /// Rows a limit skips are passed over by the source, none of them given; and where it knows how many rows it has, the last ones are read so,
+    /// forward, through what looks at each row by itself. The rows are those of the same plan over a source that does neither.
+    /// </summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(6)]
+    public void RowsSkipped_AreNotReadFromTheSource(int threads)
+    {
+        List<RecordBatch> batches = Batches([.. Enumerable.Range(0, 6000).Select(static i => Tables.Random(new Random(i), 0.1) with { I = i })]);
+        try
+        {
+            MemoryBatchSource memory = new("rows", batches[0].Schema, batches);
+            ParquetBatchSource files = Write($"skipped{threads}", batches, 3);
+            Assert.Null(files.ExactRows); // the footers of two files are not at hand, and are not read for it
+            Assert.Equal(6000, files.EstimatedRows!.Value);
+            Assert.Equal(6000, files.ExactRows);
+            ScalarExpr early = Bin(BinaryOp.Lt, Col("I"), Int(5500));
+            LogicalPlan made = LogicalPlan.NewRename(LogicalPlan.NewWithColumns(Scan(), ListModule.OfArray([Tuple.Create("I", Bin(BinaryOp.Add, Col("I"), Int(1)))])), ListModule.OfArray(["I"]), ListModule.OfArray(["i2"]));
+            LogicalPlan Last(LogicalPlan plan, int from, uint count) => LogicalPlan.NewLimit(plan, -from, count);
+            foreach (var (plan, skip, most, fromEnd) in ((LogicalPlan, long, long?, bool)[])
+                     [
+                         (LogicalPlan.NewLimit(Scan(), 700, 1200), 700, 1200, false),
+                         (LogicalPlan.NewLimit(Scan(), 5990, 100), 5990, 100, false),
+                         (LogicalPlan.NewLimit(Scan(), 6000, 5), 6000, 5, false),
+                         (LogicalPlan.NewLimit(Scan(), long.MaxValue, 5), long.MaxValue, 0, false), // no table has so many
+                         (LogicalPlan.NewLimit(LogicalPlan.NewLimit(Scan(), 5, 900), 100, 30), 105, 30, false),
+                         // The rows passed over have their numbers.
+                         (LogicalPlan.NewLimit(LogicalPlan.NewWithRowIndex(Scan(), "at", null), 2103, 600), 2103, 600, false),
+                         (LogicalPlan.NewFilter(LogicalPlan.NewLimit(Scan(), 3000, 2700), early), 3000, 2700, false),
+                         (LogicalPlan.NewLimit(LogicalPlan.NewReverse(Scan()), 1450, 700), 1450, 700, true),
+                         // Which rows a filter leaves none knows before it is asked.
+                         (LogicalPlan.NewLimit(LogicalPlan.NewFilter(Scan(), Bin(BinaryOp.GtEq, Col("I"), Int(100))), 700, 1200), 0, null, false),
+                         (Last(Scan(), 1, 1), 5999, 1, false),
+                         (Last(Scan(), 1300, 5), 4700, 5, false),
+                         (Last(Scan(), 700, 9000), 5300, 9000, false),
+                         (Last(Scan(), 6000, 6000), 0, 6000, false),
+                         (Last(Scan(), 6005, 10), 0, 5, false), // five of them lie before the first row
+                         (Last(Scan(), 6005, 5), 0, 0, false),
+                         (Last(made, 40, 40), 5960, 40, false),
+                         (LogicalPlan.NewFilter(Last(made, 900, 850), Bin(BinaryOp.Gt, Col("i2"), Int(5300))), 5100, 850, false),
+                         (LogicalPlan.NewReverse(Last(Scan(), 800, 300)), 500, 300, true),
+                         (LogicalPlan.NewSkipLast(made, 5000), 0, 1000, false),
+                         (LogicalPlan.NewSkipLast(Scan(), 7000), 0, 0, false),
+                         (Last(LogicalPlan.NewFilter(Scan(), early), 900, 850), 50, null, true),
+                     ])
+            {
+                foreach (IBatchSource source in (IBatchSource[])[files, memory])
+                {
+                    Counted told = new(source, skips: true), forward = new(source, fromEnd: false);
+                    Assert.Equal(Lines(Run(plan, [forward], threads)), Lines(Run(plan, [told], threads)));
+                    Assert.All(forward.Reads, static r => Assert.Equal(0, r.SkipRows));
+                    SourceRead read = Assert.Single(told.Reads);
+                    // (The table in memory passes over whole batches, 700 rows each, and the engine over the rest; it filters nothing.)
+                    long passed = most is null ? 0 : source == files || fromEnd ? skip : skip < 6000 ? skip / 700 * 700 : 6000;
+                    Assert.True(read.FromEnd == fromEnd && read.SkipRows == passed, $"{read.FromEnd}, {read.SkipRows}, {read.MostRows}: {IrOps.Format(plan)}");
+                    if (most is null) continue; // what is behind a filter
+                    Assert.Equal(skip - passed + most, read.MostRows);
+                    if (source == files) Assert.InRange(told.Rows, 0, most.Value);
+                }
+            }
+        }
+        finally
+        {
+            foreach (RecordBatch batch in batches) batch.Dispose();
+        }
+    }
+
+    /// <summary>
     /// The last rows by the order a file says: the sort is left out and the file read from its end, equal keys as a stable sort leaves them;
     /// where the order is checked, a row out of order in what is read fails the plan, wherever in its row group it lies.
     /// </summary>
@@ -382,6 +450,18 @@ public sealed class ParquetSourceTests : IDisposable
                 Assert.Equal([0], query.LeansOn);
                 ParquetFormatException refused = Assert.Throws<ParquetFormatException>(() => Run(plan, [lying], threads));
                 Assert.Contains("of row group 5 sorts before the row read before it by 'I'", refused.Message);
+            }
+            // Which rows are the first ones the order tells: those skipped are looked at too where it is checked, and not where it is trusted.
+            LogicalPlan behind = LogicalPlan.NewLimit(Sort(Scan(), ("I", false, true)), 2990, 5);
+            Assert.Equal(Lines(Run(behind, [memory], threads)), Lines(Run(behind, [files], threads)));
+            Assert.Throws<ParquetFormatException>(() => Run(behind, [lying], threads));
+            ParquetBatchSource trusted = ParquetBatchSource.Open(Path.Combine(_directory, $"ends{threads}"));
+            Assert.Equal(3000, trusted.ExactRows); // of one file the footer is at hand
+            foreach (LogicalPlan plan in (LogicalPlan[])[behind, LogicalPlan.NewLimit(Sort(Scan(), ("I", false, true)), -10, 5)])
+            {
+                CompiledQuery query = CompiledQuery.Create(plan, [SourceBinding.NewTable(trusted)], new(Threads: threads));
+                Assert.Equal([0], query.LeansOn);
+                Assert.Equal(Lines(Run(plan, [memory], threads)), Lines(Run(plan, [trusted], threads)));
             }
         }
         finally

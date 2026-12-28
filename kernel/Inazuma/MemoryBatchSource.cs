@@ -115,22 +115,37 @@ internal sealed class MemoryBatchSource(string name, Schema schema, IReadOnlyLis
             LazyInitializer.EnsureInitialized(ref _outOfOrder, () => new(OutOfOrder));
             if (_outOfOrder.Value is { } wrong) throw new InvalidDataException(wrong);
         }
-        return read.FromEnd ? new Backwards(Read(read.Columns), read.Columns, batches, read.MostRows ?? long.MaxValue) : Open(read.Columns);
+        return read.FromEnd ? new Backwards(Read(read.Columns), read.Columns, batches, read.SkipRows, read.MostRows ?? long.MaxValue) : new Batches(Read(read.Columns), read.Columns, batches, read.SkipRows);
     }
 
-    public IBatchStream Open(IReadOnlyList<int> columns) => new Batches(Read(columns), columns, batches);
+    public IBatchStream Open(IReadOnlyList<int> columns) => new Batches(Read(columns), columns, batches, 0);
 
     public bool ReadsFromEnd => true;
 
+    // Whole batches from the start: a part of one is the engine's to pass over, which tells by the batch how much memory the rows it takes would hold.
+    public long Skips(long rows, bool fromEnd)
+    {
+        if (fromEnd) return rows;
+        long whole = 0;
+        foreach (RecordBatch batch in batches)
+        {
+            if (batch.Length > rows - whole) break;
+            whole += batch.Length;
+        }
+        return whole;
+    }
+
+    public long? ExactRows => batches.Sum(static b => (long)b.Length);
+
     private Schema Read(IReadOnlyList<int> columns) => new([.. columns.Select(c => schema.FieldsList[c])], null);
 
-    /// <summary>The rows from the last to the first, turned round piece by piece as they are asked for, no more of them than <paramref name="most"/>.</summary>
-    private sealed class Backwards(Schema schema, IReadOnlyList<int> columns, IReadOnlyList<RecordBatch> batches, long most) : IBatchStream
+    /// <summary>The rows from the last to the first, turned round piece by piece as they are asked for, but for the last <paramref name="skip"/>, and no more of them than <paramref name="most"/>.</summary>
+    private sealed class Backwards(Schema schema, IReadOnlyList<int> columns, IReadOnlyList<RecordBatch> batches, long skip, long most) : IBatchStream
     {
         private const int PieceRows = 65_536;
 
         private int _batch = batches.Count, _end; // the batch at hand, and its rows that are left
-        private long _left = most;
+        private long _skip = skip, _left = most;
 
         public Schema Schema => schema;
 
@@ -139,10 +154,16 @@ internal sealed class MemoryBatchSource(string name, Schema schema, IReadOnlyLis
         public RecordBatch? ReadNextRecordBatch(CancellationToken cancellationToken = default)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            while (_end == 0)
+            while (_end == 0 || _skip > 0)
             {
-                if (_batch == 0) return null;
-                _end = batches[--_batch].Length;
+                if (_end == 0)
+                {
+                    if (_batch == 0) return null;
+                    _end = batches[--_batch].Length;
+                }
+                int over = (int)Math.Min(_skip, _end);
+                _end -= over;
+                _skip -= over;
             }
             int rows = (int)Math.Min(Math.Min(PieceRows, _end), _left);
             if (rows == 0) return null;
@@ -157,9 +178,11 @@ internal sealed class MemoryBatchSource(string name, Schema schema, IReadOnlyLis
         }
     }
 
-    private sealed class Batches(Schema schema, IReadOnlyList<int> columns, IReadOnlyList<RecordBatch> batches) : IBatchStream
+    /// <summary>The batches as they are, but for the first ones, which hold <paramref name="skip"/> rows together.</summary>
+    private sealed class Batches(Schema schema, IReadOnlyList<int> columns, IReadOnlyList<RecordBatch> batches, long skip) : IBatchStream
     {
         private int _next;
+        private long _skip = skip;
 
         public Schema Schema => schema;
 
@@ -167,6 +190,7 @@ internal sealed class MemoryBatchSource(string name, Schema schema, IReadOnlyLis
 
         public RecordBatch? ReadNextRecordBatch(CancellationToken cancellationToken = default)
         {
+            for (; _skip > 0 && _next < batches.Count; _next++) _skip -= batches[_next].Length;
             if (_next >= batches.Count) return null;
             RecordBatch batch = batches[_next++];
             // Shared slices hold the memory: the reader disposes them, the batch keeps its own.

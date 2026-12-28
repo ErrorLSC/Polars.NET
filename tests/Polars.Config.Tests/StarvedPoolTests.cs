@@ -1168,7 +1168,8 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
             case "managed engine, a file read from its end":
             {
                 // The row groups of files read backwards, each turned round where it is decoded, by the reader's helpers or by who waits for it;
-                // the last rows a filter keeps too, for which the read begins with one row group and goes on with more.
+                // the last rows a filter keeps too, for which the read begins with one row group and goes on with more; and rows behind others that are
+                // passed over by the files' footers.
                 string folder = At("ends");
                 Directory.CreateDirectory(folder);
                 for (int f = 0; f < 3; f++)
@@ -1185,7 +1186,7 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
                     Kaminari.Inazuma.Files.ParquetBatchSource files = new("rows", dataset);
                     LogicalPlan scan = LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), files.Schema);
                     LogicalPlan early = LogicalPlan.NewFilter(scan, ScalarExpr.NewBinary(BinaryOp.Lt, ScalarExpr.NewColumn("id"), ScalarExpr.NewLiteral(LiteralValue.NewInt64(1000))));
-                    foreach (var (plan, rows) in ((LogicalPlan, long)[])[(LogicalPlan.NewReverse(scan), 120_000), (LogicalPlan.NewLimit(early, -1500, 1500), 1500)])
+                    foreach (var (plan, rows) in ((LogicalPlan, long)[])[(LogicalPlan.NewReverse(scan), 120_000), (LogicalPlan.NewLimit(early, -1500, 1500), 1500), (LogicalPlan.NewLimit(scan, 85_000, 50_000), 35_000)])
                     {
                         using IBatchStream stream = CompiledQuery.Create(plan, [SourceBinding.NewTable(files)], new EngineOptions(BatchRows: 1000, Threads: 4, MorselRows: 2048)).Execute();
                         long count = 0;

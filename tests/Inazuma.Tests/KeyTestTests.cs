@@ -155,8 +155,8 @@ internal sealed class Tested(IBatchSource source, Random? random = null, bool fi
     }
 }
 
-/// <summary>A source as it is (with <paramref name="fromEnd"/> false, one that is not read from its end), counting the rows it gives and keeping what it was asked.</summary>
-internal sealed class Counted(IBatchSource source, bool fromEnd = true) : IBatchSource, ISourceStatistics, IColumnStatisticsSource
+/// <summary>A source as it is (with <paramref name="fromEnd"/> false, one that is not read from its end; with <paramref name="skips"/>, one that passes over rows and knows how many it has, where it can), counting the rows it gives and keeping what it was asked.</summary>
+internal sealed class Counted(IBatchSource source, bool fromEnd = true, bool skips = false) : IBatchSource, ISourceStatistics, IColumnStatisticsSource
 {
     private readonly Lock _lock = new();
 
@@ -189,6 +189,12 @@ internal sealed class Counted(IBatchSource source, bool fromEnd = true) : IBatch
     public bool ReadsFields => source.ReadsFields;
 
     public bool ReadsFromEnd => fromEnd && source.ReadsFromEnd;
+
+    public long Skips(long rows, bool fromEnd) => skips ? source.Skips(rows, fromEnd) : 0;
+
+    public long? ExactRows => skips ? source.ExactRows : null;
+
+    public bool ChecksOrder => skips && source.ChecksOrder;
 
     public IBatchStream Open(IReadOnlyList<int> columns) => Open(new SourceRead(columns));
 

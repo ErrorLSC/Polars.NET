@@ -150,6 +150,50 @@ public sealed class ParquetDatasetWindowTests
         Assert.Throws<ArgumentException>(() => dataset.OpenReader(new ParquetReadOptions { RowIndexColumn = "n", FromEnd = true }));
     }
 
+    /// <summary>Rows passed over at the front, or from the end at the back, counted over files read in part, of partitions, and without rows: the others are there, and of the files passed over whole no data is read.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task RowsPassedOver_AreCountedByTheFooters(bool local)
+    {
+        var store = new MemoryFileStore();
+        for (int f = 0; f < 6; f++) store.Add($"d/k={f / 3}/f{f}.parquet", File(f * 2000, f == 2 ? 0 : 2000, 500, false, true));
+        RowRanges scattered = RowRanges.FromIndices([.. Enumerable.Range(0, 2000).Where(static i => i % 3 != 1).Select(static i => (long)i)]);
+        PeakStore counting = local ? new LocalPeakStore(store) : new PeakStore(store);
+        using var dataset = ParquetDataset.Open([new ParquetDatasetFile("d/k=0/f0.parquet"), new ParquetDatasetFile("d/k=0/f1.parquet", Rows: scattered), new ParquetDatasetFile("d/k=0/f2.parquet"),
+                new ParquetDatasetFile("d/k=1/f3.parquet", Rows: RowRanges.Of([(0, 3), (900, 4), (1999, 1)])), new ParquetDatasetFile("d/k=1/f4.parquet", Rows: RowRanges.Empty), new ParquetDatasetFile("d/k=1/f5.parquet")],
+            new ParquetDatasetOptions { Store = counting, FileRowIndexColumn = "at" });
+        List<string> all;
+        using (var reader = dataset.OpenReader(new ParquetReadOptions())) all = Rows(reader.ReadBatches());
+        Assert.Equal(2000 + 1333 + 8 + 2000, all.Count);
+        foreach (bool fromEnd in (bool[])[false, true])
+        {
+            foreach (int threads in (int[])[1, 8])
+            {
+                foreach (int skip in (int[])[1, 700, 1999, 2000, 2001, 3333, 3336, 3341, 5340, 5341, 9000])
+                {
+                    foreach (int? most in (int?[])[null, 1, 1500])
+                    {
+                        ParquetReadOptions read = new() { MaxDegreeOfParallelism = threads, SkipRows = skip, MaxRows = most, FromEnd = fromEnd };
+                        List<string> expected = [.. (fromEnd ? Enumerable.Reverse(all) : all).Skip(skip).Take(most ?? int.MaxValue)];
+                        using var reader = dataset.OpenReader(read);
+                        Assert.Equal(expected, Rows(reader.ReadBatches()));
+                        Assert.Equal(expected, await RowsAsync(reader.ReadBatchesAsync()));
+                        Assert.Equal(expected.Count, reader.CountRows());
+                    }
+                }
+            }
+        }
+        // The last file alone is opened to read its rows: the others for their footers, once each.
+        counting.Opened.Clear();
+        using (var reader = dataset.OpenReader(new ParquetReadOptions { MaxDegreeOfParallelism = 1, SkipRows = 5000 })) Assert.Equal(341, Rows(reader.ReadBatches()).Count);
+        Assert.All(counting.Opened.GroupBy(static p => p), static p => Assert.InRange(p.Count(), 1, p.Key.EndsWith("f5.parquet", StringComparison.Ordinal) ? 2 : 1));
+
+        Assert.Throws<ArgumentException>(() => dataset.OpenReader(new ParquetReadOptions { SkipRows = 1, RowIndexColumn = "n" }));
+        Assert.Throws<ArgumentException>(() => dataset.OpenReader(new ParquetReadOptions { SkipRows = 1, Filter = Compare(BinaryOp.Gt, "x", LiteralValue.NewInt64(5)) }));
+        Assert.Throws<ArgumentOutOfRangeException>(() => dataset.OpenReader(new ParquetReadOptions { SkipRows = -1 }));
+    }
+
     [Fact]
     public void AFailingFile_SurfacesAfterTheRowsBeforeIt()
     {
@@ -386,6 +430,9 @@ public sealed class ParquetDatasetWindowTests
     {
         private int _open, _peak;
 
+        /// <summary>The paths opened, each as often as it was.</summary>
+        public System.Collections.Concurrent.ConcurrentQueue<string> Opened { get; } = [];
+
         public int Peak => Volatile.Read(ref _peak);
 
         public void Reset() => Volatile.Write(ref _peak, Volatile.Read(ref _open));
@@ -398,13 +445,14 @@ public sealed class ParquetDatasetWindowTests
         public ValueTask<StoredFile?> StatAsync(string path, CancellationToken cancellationToken = default) => inner.StatAsync(path, cancellationToken);
 
         public async ValueTask<IRandomAccess> OpenAsync(StoredFile file, CancellationToken cancellationToken = default) =>
-            Track(await inner.OpenAsync(file, cancellationToken));
+            Track(await inner.OpenAsync(file, cancellationToken), file.Path);
 
         public async ValueTask<IRandomAccess?> OpenAsync(string path, CancellationToken cancellationToken = default) =>
-            await inner.OpenAsync(path, cancellationToken) is { } source ? Track(source) : null;
+            await inner.OpenAsync(path, cancellationToken) is { } source ? Track(source, path) : null;
 
-        private Tracked Track(IRandomAccess source)
+        private Tracked Track(IRandomAccess source, string path)
         {
+            Opened.Enqueue(path);
             int open = Interlocked.Increment(ref _open);
             int peak;
             while (open > (peak = Volatile.Read(ref _peak)) && Interlocked.CompareExchange(ref _peak, open, peak) != peak) { }

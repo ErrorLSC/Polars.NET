@@ -7,10 +7,12 @@ namespace Kaminari.Inazuma.Binding;
 /// Rows wanted from the end: a source that can (<see cref="IBatchSource.ReadsFromEnd"/>) is read from its last row, through whatever looks at each row by
 /// itself, and what is asked of the rows turned round is asked of their first ones. The last n rows are then the first n read, turned
 /// round again, and nothing before them is read; the rows turned round are held by no one.
+/// Where it is known how many rows there are (<see cref="IBatchSource.ExactRows"/>) the last n are those behind the others: read forward, passing over these, and held by no one.
 /// </summary>
 internal sealed partial class PlanBinder
 {
     private bool _fromEnd; // the node bound is to give its rows from the last to the first: one that Turns
+    private (long Skip, long Take)? _window; // of the rows of the scan beneath the node bound, those that are read: beneath one whose RowsOf are known
 
     /// <summary>
     /// Binds <paramref name="plan"/> where it wants rows from the end of a source that is read from there, or is on the way to one;
@@ -40,6 +42,15 @@ internal sealed partial class PlanBinder
                 rows = FromEnd(of.input) is { } back ? Limited(back, first.offset, first.count) : null;
                 return true;
 
+            // Of the last n rows the first few: those that would lie before the first row are none.
+            case LogicalPlan.Limit { offset: < 0, count: > 0 } last when RowsOf(last.input) is { } all:
+                rows = Within(last.input, all + last.offset, all + last.offset + last.count);
+                return true;
+
+            case LogicalPlan.SkipLast shorter when !_fromEnd && RowsOf(shorter.input) is { } all:
+                rows = Within(shorter.input, 0, all - shorter.count);
+                return true;
+
             case LogicalPlan.Limit { offset: < 0, count: > 0 } last when Turns(last.input):
                 rows = FromEnd(last.input) is { } ends && Last(ends, last) is var few ? Behind(few, new KeepSink(Columns(few), turned: true)) : null;
                 return true;
@@ -54,6 +65,16 @@ internal sealed partial class PlanBinder
             Bound? turned = Node(input);
             _fromEnd = false;
             return turned;
+        }
+
+        // The rows from one number up to another, of those there are.
+        Bound? Within(LogicalPlan input, long from, long to)
+        {
+            from = Math.Max(0, from);
+            _window = (from, Math.Max(0, to - from));
+            Bound? some = Node(input);
+            _window = null;
+            return some;
         }
 
         // Of the last n rows the first few: of the first n read those that come last.
@@ -74,6 +95,21 @@ internal sealed partial class PlanBinder
         // One that is left out: the rows come in its order, equal ones as they lie, and turned round so do they.
         LogicalPlan.Sort sort => (_merge || _group) && _orders.Sorted(sort, out _) && Turns(sort.input),
         _ => false,
+    };
+
+    /// <summary>
+    /// How many rows <paramref name="plan"/> has, where they are those of a source that knows how many it has, each looked at by itself; else null.
+    /// (A source that checks its order looks at the rows it reads: it is not to pass over any.)
+    /// </summary>
+    private long? RowsOf(LogicalPlan plan) => plan switch
+    {
+        LogicalPlan.Scan { source: LogicalPlanSource.Slot slot } => (uint)slot.index < (uint)_sources.Count && _sources[slot.index] is SourceBinding.Table { source: IBatchSource { ChecksOrder: false } source } ? source.ExactRows : null,
+        LogicalPlan.Shared shared when _uses[shared.id] == 1 => RowsOf(shared.input),
+        LogicalPlan.Project project when project.projections.All(static p => IsOfItsRow(p.Item2)) => RowsOf(project.input),
+        LogicalPlan.WithColumns with when with.columns.All(static c => IsOfItsRow(c.Item2)) => RowsOf(with.input),
+        LogicalPlan.Rename rename => RowsOf(rename.input),
+        LogicalPlan.Sort sort when (_merge || _group) && _orders.Sorted(sort, out _) => RowsOf(sort.input),
+        _ => null,
     };
 
     /// <summary>Whether an expression's value for a row is made of that row alone.</summary>

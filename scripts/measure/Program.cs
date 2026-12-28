@@ -389,7 +389,14 @@ else if (args[1] is "end")
         // Of a table in memory: every row, and the last ones.
         Engine("every row reversed, from memory", LogicalPlan.NewReverse(rows), memory);
         Engine("last 10, from memory", LogicalPlan.NewLimit(rows, -10, 10), memory);
-        Engine("last 3000000", LogicalPlan.NewLimit(rows, -3_000_000, 3_000_000));
+        foreach (int last in (int[])[100_000, 3_000_000, 5_900_000])
+        {
+            Engine($"last {last}", LogicalPlan.NewLimit(rows, -last, (uint)last));
+            Hand($"last {last}: a range of rows", all with { Rows = Kaminari.Sazanami.Rows.RowRanges.Of([(n - last, last)]) });
+        }
+        Engine("last 5900000, from memory", LogicalPlan.NewLimit(rows, -5_900_000, 5_900_000), memory);
+        Engine("10 behind all others", LogicalPlan.NewLimit(rows, n - 10, 10));
+        Engine("3000000 behind as many", LogicalPlan.NewLimit(rows, 3_000_000, 3_000_000));
     }
     if (args.Length > 2) return;
     // The turning alone, a batch of 65536 rows after another, on one thread.

@@ -96,6 +96,8 @@ public sealed class ParquetDatasetReader : IDisposable, IAsyncDisposable, IDatas
             throw new ArgumentException("Rows are numbered per file: select them with ParquetDatasetFile.Rows.", nameof(options));
         if (options is { FromEnd: true, RowIndexColumn: not null })
             throw new ArgumentException("Rows read from the end are not numbered across the files: that takes the rows of all files before.", nameof(options));
+        if (options is { SkipRows: > 0 } and not { Filter: null, RowTests.Count: 0, RowIndexColumn: null } || options.SkipRows > 0 && dataset.Files.Any(static f => f.Exclude is not null))
+            throw new ArgumentException("Rows are passed over by the files' row counts: not beside a filter or tests, numbers across the files, or files that leave rows out by key.", nameof(options));
         if (options.Filter is { } given) options = options with { Filter = FilterShapes.normalize(given) };
         _dataset = dataset;
         _options = options;
@@ -183,6 +185,7 @@ public sealed class ParquetDatasetReader : IDisposable, IAsyncDisposable, IDatas
     private async IAsyncEnumerable<RecordBatch> ReadCoreAsync(bool useAsync, [EnumeratorCancellation] CancellationToken ct)
     {
         long? remaining = _options.MaxRows;
+        if (_options.SkipRows > 0) _start = await StartAsync(useAsync, ct).ConfigureAwait(false);
         using DictionaryUnifier? unifier = _shape.NewUnifier(); // per reading: values numbered as they come
         if (_options.MaxDegreeOfParallelism > 1 || Remote)
         {
@@ -224,7 +227,7 @@ public sealed class ParquetDatasetReader : IDisposable, IAsyncDisposable, IDatas
         // One thread, local files or memory: file after file on the calling thread, the next files opened ahead.
         using var ahead = new Ahead(this, FilesInFlight, NewRequestGate(), useAsync, ct); // the file taken counts among them
         long before = 0;
-        for (int place = 0; place < _dataset.Files.Count && remaining != 0; place++)
+        for (int place = _start.Place; place < _dataset.Files.Count && remaining != 0; place++)
         {
             int i = Place(place);
             if (!_read[i] && _options.RowIndexColumn is null) continue;
@@ -251,6 +254,50 @@ public sealed class ParquetDatasetReader : IDisposable, IAsyncDisposable, IDatas
                 else file.Dispose();
             }
         }
+    }
+
+    // The place of the first file read, and how many of its rows are passed over, those it would give first (ParquetReadOptions.SkipRows): every read finds the same.
+    private (int Place, long Rows) _start;
+
+    private async ValueTask<(int Place, long Rows)> StartAsync(bool useAsync, CancellationToken ct)
+    {
+        int files = _dataset.Files.Count;
+        long left = _options.SkipRows;
+        var footers = new ParquetMetadata?[files];
+        // One footer first, then more at once: the rows passed over may be a part of the first file's.
+        for (int from = 0, window = 1; from < files; from += window, window = Math.Min(2 * window, ParquetDataset.FootersAtOnce))
+        {
+            int[] places = [.. Enumerable.Range(from, Math.Min(window, files - from))];
+            await FootersAsync(footers, [.. places.Select(Place)], useAsync, ct).ConfigureAwait(false);
+            foreach (int place in places)
+            {
+                int file = Place(place);
+                if (!_read[file]) continue;
+                long rows = RowsRead(file, footers[file]!);
+                if (left < rows) return (place, left);
+                left -= rows;
+            }
+        }
+        return (files, 0);
+    }
+
+    /// <summary>Puts the footers of those of <paramref name="files"/> that are read into <paramref name="footers"/>: kept ones, else read, as many at once as may be.</summary>
+    private async ValueTask FootersAsync(ParquetMetadata?[] footers, int[] files, bool useAsync, CancellationToken ct)
+    {
+        int[] needed = [.. files.Where(i => _read[i] && (footers[i] = _dataset.Footer(i)) is null)];
+        if (needed.Length == 0) return;
+        await ParquetDataset.ReadFootersAsync(_dataset.Store, [.. _dataset.Files], footers, _dataset.Footers, _dataset.Interner, _dataset.Options.Decryption,
+            useAsync, ct, needed, _dataset.Options.FooterCache).ConfigureAwait(false);
+    }
+
+    /// <summary>The rows read of a file without a filter: all of them, or those selected with it.</summary>
+    private long RowsRead(int file, ParquetMetadata footer)
+    {
+        long total = RowCount(footer);
+        if (_dataset.Files[file].Rows is not { } selected) return total;
+        if (selected.End > total)
+            throw new ArgumentOutOfRangeException("options", $"{PathOf(file)}: the rows selected reach row {selected.End - 1}; the file has {total} rows.");
+        return selected.RowCount;
     }
 
     /// <summary>A windowed read is over: its threads and opens let go, its peaks kept (for tests).</summary>
@@ -286,38 +333,21 @@ public sealed class ParquetDatasetReader : IDisposable, IAsyncDisposable, IDatas
             return await CountReadAsync(filter, useAsync, cancellationToken).ConfigureAwait(false);
         if (_shape.HasExclusions) return await CountReadAsync(null, useAsync, cancellationToken).ConfigureAwait(false);
         IReadOnlyList<ParquetDatasetFile> files = _dataset.Files;
-        ParquetDatasetFile[] all = [.. files];
         var footers = new ParquetMetadata?[files.Count];
         long rows = 0;
         // Without a limit, every footer at once (FootersAtOnce in flight); with one, in file order a window at a time:
         // a limit reached reads no footer of the files after it.
         int window = _options.MaxRows is null ? Math.Max(1, files.Count) : ParquetDataset.FootersAtOnce;
-        for (int start = 0; start < files.Count && !(rows >= _options.MaxRows); start += window)
+        for (int start = 0; start < files.Count && !(rows - _options.SkipRows >= _options.MaxRows); start += window)
         {
             int end = Math.Min(files.Count, start + window);
-            List<int> needed = [];
+            await FootersAsync(footers, [.. Enumerable.Range(start, end - start)], useAsync, cancellationToken).ConfigureAwait(false);
             for (int i = start; i < end; i++)
             {
-                if (_read[i] && (footers[i] = _dataset.Footer(i)) is null) needed.Add(i);
-            }
-            if (needed.Count > 0)
-            {
-                await ParquetDataset.ReadFootersAsync(_dataset.Store, all, footers, _dataset.Footers, _dataset.Interner, _dataset.Options.Decryption,
-                    useAsync, cancellationToken, [.. needed], _dataset.Options.FooterCache).ConfigureAwait(false);
-            }
-            for (int i = start; i < end; i++)
-            {
-                if (!_read[i]) continue;
-                long total = RowCount(footers[i]!);
-                if (files[i].Rows is { } selected)
-                {
-                    if (selected.End > total)
-                        throw new ArgumentOutOfRangeException("options", $"{PathOf(i)}: the rows selected reach row {selected.End - 1}; the file has {total} rows.");
-                    total = selected.RowCount;
-                }
-                rows += total;
+                if (_read[i]) rows += RowsRead(i, footers[i]!);
             }
         }
+        rows = Math.Max(0, rows - _options.SkipRows);
         return _options.MaxRows is long most ? Math.Min(rows, most) : rows;
     }
 
@@ -401,6 +431,12 @@ public sealed class ParquetDatasetReader : IDisposable, IAsyncDisposable, IDatas
         {
             rows = rows is null ? positions : rows.Intersect(positions);
             positionsSelected = exact;
+        }
+        if (_start.Rows > 0 && Place(index) == _start.Place)
+        {
+            rows ??= RowRanges.All(RowCount(file.Metadata));
+            long left = rows.RowCount - _start.Rows;
+            rows = _options.FromEnd ? rows.Take(left) : rows.TakeLast(left);
         }
         var (fileFilter, complete) = _shape.FileFilter(index, shape.Missing, shape.Dropped, shape.Has, positionsSelected);
 
@@ -545,6 +581,7 @@ public sealed class ParquetDatasetReader : IDisposable, IAsyncDisposable, IDatas
                 RowIndexColumn = _shape.NumbersColumn,
                 RowIndexOffset = before,
                 MaxRows = remaining,
+                SkipRows = 0,
                 Filter = filter,
                 RowTests = shape.Tests,
             }, shared, Volatile.Read(ref shape.Selections[variant])) { RequestOrder = Place(index) };
@@ -585,7 +622,7 @@ public sealed class ParquetDatasetReader : IDisposable, IAsyncDisposable, IDatas
     }
 
     /// <summary>A file's row count as its reader numbers rows (its row groups' counts).</summary>
-    private static long RowCount(ParquetMetadata footer) =>
+    internal static long RowCount(ParquetMetadata footer) =>
         footer.Thrift is { } thrift ? thrift.RowGroups.Sum(g => Math.Max(0, g.NumRows)) : footer.RowGroups.Sum(g => Math.Max(0, g.RowCount));
 
     private async ValueTask<RecordBatch?> NextAsync(IAsyncEnumerator<RecordBatch> batches, int index)
@@ -647,7 +684,7 @@ public sealed class ParquetDatasetReader : IDisposable, IAsyncDisposable, IDatas
         private readonly bool _async;
         private Ahead? _ahead;                               // asynchronously: made by the first plan, with the window's token
         private Task<long> _before = Task.FromResult(0L);   // asynchronously: the rows of the files before the next one planned
-        private int _nextFile;                               // its place
+        private int _nextFile;                               // its place, from that of the first file with rows to give on
 
         // Blocking: each file's open and the rows up to its end (the files before it and its own) as items any thread
         // that needs them may run, forked as the window asks for the file (in order); a plan takes its file's.
@@ -661,6 +698,7 @@ public sealed class ParquetDatasetReader : IDisposable, IAsyncDisposable, IDatas
         {
             _owner = owner;
             _async = async;
+            _nextFile = owner._start.Place;
             int threads = Math.Max(1, owner._options.MaxDegreeOfParallelism);
             int leaves = Math.Max(1, owner._shape.Leaves);
             Budget = new ReadBudget(threads, owner._options.InFlightBytes, (2 * leaves + 4) * owner.UnitsAhead, owner.NewRequestGate());

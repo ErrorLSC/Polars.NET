@@ -62,6 +62,11 @@ internal sealed class ParquetBatchSource(string name, ParquetDataset dataset, De
 
     public bool ReadsFromEnd => true;
 
+    // (Which rows a file leaves out by their keys only reading them tells.)
+    public long Skips(long rows, bool fromEnd) => dataset.Files.Any(static f => f.Exclude is not null) ? 0 : rows;
+
+    public long? ExactRows => _statistics.ExactRows;
+
     public IBatchStream Open(IReadOnlyList<int> columns) => Open(new SourceRead(columns));
 
     public bool ChecksOrder => declaredOrder == DeclaredOrder.Check && !RowOrder.IsEmpty;
@@ -81,6 +86,7 @@ internal sealed class ParquetBatchSource(string name, ParquetDataset dataset, De
             MaxDegreeOfParallelism = read.Threads,
             // (Where the order is checked the row groups are read whole: a row behind the first ones may belong before them.)
             MaxRows = checks ? null : read.MostRows,
+            SkipRows = read.SkipRows,
             FromEnd = read.FromEnd,
             MayEnd = read.MayEnd,
             // A row group's rows are checked whole before the first of them is given; the footer's statistics order the row groups.
