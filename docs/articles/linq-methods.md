@@ -386,7 +386,7 @@ See [Enums](/articles/linq#enums) in Query Semantics.
 
 | Group | Members |
 | :--- | :--- |
-| One element | `list[i]`, `First()`, `Last()`, `ElementAt(i)` |
+| One element | `list[i]`, `First()`, `Last()`, `ElementAt(i)`, `ElementAtOrDefault(i)`, `FirstOrDefault()` and `LastOrDefault()` (also with a predicate or a default value) |
 | Size | `Length`, `Count`, `Count()`, `Count(pred)`, `Where(pred).Count()` |
 | Tests | `Contains(x)`, `Any()`, `Any(pred)`, `All(pred)` |
 | Aggregates | `Sum`, `Average`, `Min`, `Max`, also of a selector |
@@ -396,7 +396,7 @@ See [Enums](/articles/linq#enums) in Query Semantics.
 | Text | `string.Join(sep, list)` |
 | Vectors (`float[]`, `double[]`) | `TensorPrimitives.Distance(x.V, q)`, `CosineSimilarity(x.V, q)`, `Dot(x.V, q)` |
 
-* `Union`, `Intersect` and `Except` are native between two list columns. With an in-memory operand they run on the client.
+* `Union`, `Intersect` and `Except` take two list columns, or a list column and a collection the query captures (an array, a list, a set).
 * `TensorPrimitives` is that of `System.Numerics.Tensors`; `q` is another list column or an array the query captures. Two vectors of different lengths fail the query, as they throw in .NET. The last digits may differ from .NET's.
 * A predicate that reads the row beside the element (`x.Tags.Count(t => t == x.Name)`) runs in .NET.
 

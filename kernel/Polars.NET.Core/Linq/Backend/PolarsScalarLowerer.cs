@@ -1029,7 +1029,8 @@ internal static class PolarsScalarLowerer
             case ({ IsListUnion: true }, [var a, var b]): return PolarsWrapper.ListSetUnion(L(a), L(b));
             // (The engine's list of lists is their items one behind another, null where one of them is null.)
             case ({ IsListConcat: true }, [var a, var b]): return PolarsWrapper.ConcatList([L(a), L(b)]);
-            case ({ IsListDifference: true }, [var a, var b]): return PolarsWrapper.ListSetDifference(L(a), L(b));
+            // The engine's difference puts the last item in the place of one taken out; its intersection keeps the first list's order.
+            case ({ IsListDifference: true }, [var a, var b]): return PolarsWrapper.ListSetIntersection(L(a), PolarsWrapper.ListSetDifference(L(a), L(b)));
             case ({ IsListAny: true }, [var t, var condition]):
                 return PolarsWrapper.ListGet(PolarsWrapper.ListEval(L(t), PolarsWrapper.Any(OfItem(condition), ignoreNulls: false)), PolarsWrapper.Lit(0), nullOnOob: true);
             case ({ IsListAll: true }, [var t, var condition]):

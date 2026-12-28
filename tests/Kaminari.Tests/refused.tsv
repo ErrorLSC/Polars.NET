@@ -8,10 +8,6 @@ aggregate by	Elements	pairs of a key and what its rows fold to (AggregateBy)
 chunk	Elements	chunks of rows (arrays)
 group join groups	ClientEvaluation	Failed projection bindings
 groups themselves	Elements	groups of rows (IGrouping)
-list Except	ClientEvaluation	a step of it is not one the engine has, or reads what an earlier such step made. The steps that are not the engine's
-list FirstOrDefault() of texts	Method	Project: UDF:FirstOrDefault(col("Names")) (over LargeList<StringView>)
-list Intersect	ClientEvaluation	a step of it is not one the engine has, or reads what an earlier such step made. The steps that are not the engine's
-list Union	ClientEvaluation	a step of it is not one the engine has, or reads what an earlier such step made. The steps that are not the engine's
 select a user method	Method	Project: UDF:Twice(col("Quantity")) (over Int32)
 where a user method	Method	Filter: UDF:Twice(col("Quantity")) (over Int32)
 where string.Compare	Method	Filter: UDF:Compare(col("Region")) (over StringView)

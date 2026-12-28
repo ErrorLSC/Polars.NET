@@ -56,8 +56,10 @@
 * `Sum()` of an `int[]` or `long[]` member (a list column) throws `OverflowException` where the total leaves its type, as .NET's `Sum` does and as a group's `Sum` did already. It wrapped around.
 * An index below 0 into a list column (`x.Items[i]` with a negative `i`) gives null, as an index past the list does. It counted from the end.
 * `string.Join(separator, g.Select(...))` over a group is computed by the engine. The query read every group into memory first and joined the texts there.
+* `Union`, `Intersect` and `Except` of a list column and a collection the query captures (`x.Tags.Intersect(wanted)`), and `FirstOrDefault`, `LastOrDefault` and `ElementAtOrDefault` of a list column, are computed by the engine. They ran on the client.
 
 ### Fixed
 
+* `Except` of two list columns could give the items left in another order than the first list has them. They keep it, as in LINQ to Objects.
 * `OrderDescending()` of a list column with null items put the nulls first. They come last, as in LINQ to Objects.
 * Two sorts in a row (`OrderBy(a).OrderBy(b)`) by conditions on long lists (`list.Contains(x.Id)`) that are the same in their first 100 values lost one of the two keys: rows equal in the other came back in the wrong order.

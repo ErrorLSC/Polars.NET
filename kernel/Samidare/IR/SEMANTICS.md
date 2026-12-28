@@ -379,6 +379,7 @@ list that is reached has another number of items (`QueryErrorKind.Overflow`), a 
   once, in the order of its first place. Null where either list is null.
 - `ListConcat` gives the items of the first list and behind them those of the second, every one as often as it stands
   there. Null where either list is null.
+  Of these four, lists of decimals of two scales are widened to the larger, as the items of a `ListOf` are.
 - `ListZip` puts lists side by side: a struct of their first items, one of their second ones and so on, the fields named by
   the arguments' aliases. As many as the longest list has, with nulls for what another lacks, or (`shortest`) as the
   shortest. A null list beside another is one without items; where every one is null the result is.

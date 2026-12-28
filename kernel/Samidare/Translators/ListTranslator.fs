@@ -8,6 +8,13 @@ open Kaminari.Sazanami.Marshalling
 [<AutoOpen>]
 module internal ListTranslator =
 
+    /// Which item of a list is meant.
+    [<RequireQualifiedAccess>]
+    type internal ListPlace =
+        | First
+        | Last
+        | At of index: Expression
+
     /// Represents extracted components of list/array member access or method invocations
     type internal ListInvocation =
         | ListLen of target: Expression
@@ -15,6 +22,9 @@ module internal ListTranslator =
         | ListGet of target: Expression * indexExpr: Expression
         | ListFirst of target: Expression
         | ListLast of target: Expression
+        /// `FirstOrDefault()`, `LastOrDefault()`, `ElementAtOrDefault(i)`: the item, or where the list has none there the value
+        /// given (None: the default of the items' type).
+        | ListItemOr of target: Expression * place: ListPlace * otherwise: Expression option
         | ListSum of target: Expression
         | ListMean of target: Expression
         | ListMin of target: Expression
@@ -401,6 +411,8 @@ module internal ListTranslator =
             | "Count", [] -> Some(ListLen target)
             | "First", [] -> Some(ListFirst target)
             | "Last", [] -> Some(ListLast target)
+            | "FirstOrDefault", [] -> Some(ListItemOr(target, ListPlace.First, None))
+            | "LastOrDefault", [] -> Some(ListItemOr(target, ListPlace.Last, None))
             | "Sum", [] -> Some(ListSum target)
             | "Average", [] -> Some(ListMean target)
             | "Min", [] -> Some(ListMin target)
@@ -414,6 +426,16 @@ module internal ListTranslator =
             // 2-arg value/collection operations
             | "Contains", [ itemExpr ] -> Some(ListContains(target, itemExpr))
             | "ElementAt", [ indexExpr ] -> Some(ListGet(target, indexExpr))
+            | "ElementAtOrDefault", [ indexExpr ] when indexExpr.Type = typeof<int> -> Some(ListItemOr(target, ListPlace.At indexExpr, None))
+            // The first (or last) the predicate holds for, or the value given where there is none.
+            | ("FirstOrDefault" | "LastOrDefault"), first :: rest when rest.Length < 2 ->
+                let place = if m.Name = "FirstOrDefault" then ListPlace.First else ListPlace.Last
+                match first, rest with
+                | AsLambda lam, _ when lam.Parameters.Count = 1 && lam.ReturnType = typeof<bool> && m.GetParameters().[1].ParameterType <> m.ReturnType ->
+                    let kept = Expression.Call(typeof<System.Linq.Enumerable>, "Where", [| m.ReturnType |], target, lam)
+                    Some(ListItemOr(kept, place, List.tryHead rest))
+                | otherwise, [] -> Some(ListItemOr(target, place, Some otherwise))
+                | _ -> None
             | "Take", [ RangeValue range ] ->
                 RangeValue.tryFromStart range
                 |> Option.map (fun (first, count) ->
@@ -497,9 +519,35 @@ module internal ListTranslator =
         let elementsOf (target: Expression) = t1 target |> Option.map (asElements (unwrapSpanOrArray target).Type)
         let elementsAnd (target: Expression) (other: Expression) = t2 target other |> Option.map (fun (t, o) -> asElements (unwrapSpanOrArray target).Type t, o)
 
+        // A collection the query has captured (an array, a list, a set; no query, whose rows are of now only): its items.
+        let captured (list: Expression) =
+            let list = unwrapSpanOrArray list
+            match ClrTypeHelper.TryGetEnumerableElementType list.Type with
+            | null -> None
+            | element when ClrTypeHelper.IsScalarType element ->
+                match PartialEvaluator.tryEvaluate list with
+                | Some(:? System.Linq.IQueryable) -> None
+                | Some(:? System.Collections.IEnumerable as items) -> Some(element, items)
+                | _ -> None
+            | _ -> None
+        // A list of the row's; one the query has captured is written out of its items.
+        let listOrWritten (list: Expression) =
+            match captured list with
+            | Some(element, items) -> eval ctx (Expression.NewArrayInit(element, [ for item in items -> Expression.Constant(item, element) :> Expression ]))
+            | None -> elementsOf list
+        let listsAnd (target: Expression) (other: Expression) = Option.map2 (fun t o -> t, o) (listOrWritten target) (listOrWritten other)
+        // The items of a list that a captured collection holds (or does not hold), each once: they are looked up in the
+        // collection, of which no list is made for each row.
+        let lookedUp (target: Expression) (isHeld: bool) (element: Type) (items: System.Collections.IEnumerable) =
+            let item = Expression.Parameter(element, "item")
+            let held = Expression.Call(typeof<System.Linq.Enumerable>, "Contains", [| element |], Expression.Constant(items, typedefof<System.Collections.Generic.IEnumerable<_>>.MakeGenericType element), item)
+            let test = Expression.Lambda((if isHeld then held :> Expression else Expression.Not held), item)
+            let kept = Expression.Call(typeof<System.Linq.Enumerable>, "Where", [| element |], unwrapSpanOrArray target, test)
+            eval ctx (Expression.Call(typeof<System.Linq.Enumerable>, "Distinct", [| element |], kept))
+
         let targetOf =
             function
-            | ListLen t | ListContains(t, _) | ListGet(t, _) | ListFirst t | ListLast t | ListSum t | ListMean t | ListMin t
+            | ListLen t | ListContains(t, _) | ListGet(t, _) | ListItemOr(t, _, _) | ListFirst t | ListLast t | ListSum t | ListMean t | ListMin t
             | ListMax t | ListJoin(t, _) | ListHead(t, _) | ListTail(t, _) | ListSlice(t, _, _) | ListUnique t | ListReverse t
             | ListSort(t, _) | ListSetIntersection(t, _) | ListSetUnion(t, _) | ListSetDifference(t, _) | ListAny(t, _)
             | ListAll(t, _) | ListCount(t, _) | ListSelect(t, _) | ListWhere(t, _) | ListSequenceEqual(t, _) -> t
@@ -569,6 +617,34 @@ module internal ListTranslator =
                 // The item at the list's length less one: an index is counted from 0, and one below 0 names no item.
                 let last = ScalarExpr.Binary(BinaryOp.Subtract, ScalarExpr.Cast(ScalarExpr.Function(ScalarFunction.ListLen, [ t ], LogicalTypes.UInt32), LogicalTypes.Int64, false), ScalarExpr.Literal(LiteralValue.Int64 1L))
                 ScalarExpr.Function(ScalarFunction.ListGet, [ t; last ], LogicalType.Unknown))
+        | ListItemOr(target, place, otherwise) ->
+            option {
+                let! element = Option.ofObj (ClrTypeHelper.TryGetEnumerableElementType (unwrapSpanOrArray target).Type)
+                let! list = elementsOf target
+                let number (n: int64) = ScalarExpr.Literal(LiteralValue.Int64 n)
+                let length = ScalarExpr.Cast(ScalarExpr.Function(ScalarFunction.ListLen, [ list ], LogicalTypes.UInt32), LogicalTypes.Int64, false)
+                let! index, isMissing =
+                    match place with
+                    | ListPlace.First -> Some(number 0L, ScalarExpr.Binary(BinaryOp.Eq, length, number 0L))
+                    | ListPlace.Last -> Some(ScalarExpr.Binary(BinaryOp.Subtract, length, number 1L), ScalarExpr.Binary(BinaryOp.Eq, length, number 0L))
+                    | ListPlace.At index ->
+                        t1 index
+                        |> Option.map (fun i ->
+                            i, ScalarExpr.Binary(BinaryOp.Or, ScalarExpr.Binary(BinaryOp.Lt, i, number 0L), ScalarExpr.Binary(BinaryOp.GtEq, i, length)))
+                let item = ScalarExpr.Function(ScalarFunction.ListGet, [ list; index ], LogicalType.Unknown)
+                let struct (_, optional) = ClrTypeHelper.GetOptionalInfo element
+                match otherwise with
+                // (An item that is not there is null.)
+                | None when NullSemantics.isNullableClrType element || optional <> OptionalKind.None -> return item
+                // No list at all is no empty one: its item is null, as `First()` of it is.
+                | None when ClrTypeHelper.IsScalarType element && not element.IsEnum ->
+                    let! value = eval ctx (Expression.Constant(Activator.CreateInstance element, element))
+                    return ScalarExpr.Conditional(isMissing, value, item)
+                | None -> return! None
+                | Some given ->
+                    let! value = t1 given
+                    return ScalarExpr.Conditional(isMissing, value, item)
+            }
         // .NET's Sum of int and long items is checked: the items are summed in a type that holds every such sum (Int64 for
         // int, DECIMAL(38,0) for long) and the total narrowed back by CheckedNarrow, as a group's Sum is (SEMANTICS.md,
         // Checked sums).
@@ -652,9 +728,11 @@ module internal ListTranslator =
             elementsOf target
             |> Option.map (fun t -> ScalarExpr.Function(ScalarFunction.ListSort, [ t; ScalarExpr.Literal(LiteralValue.Bool descending) ], LogicalTypes.ListOfUnknown))
 
-        | ListSetIntersection(target, otherExpr) -> elementsAnd target otherExpr |> Option.map (fun (t, o) -> ScalarExpr.Function(ScalarFunction.ListIntersection, [ t; o ], LogicalTypes.ListOfUnknown))
-        | ListSetUnion(target, otherExpr) -> elementsAnd target otherExpr |> Option.map (fun (t, o) -> ScalarExpr.Function(ScalarFunction.ListUnion, [ t; o ], LogicalTypes.ListOfUnknown))
-        | ListSetDifference(target, otherExpr) -> elementsAnd target otherExpr |> Option.map (fun (t, o) -> ScalarExpr.Function(ScalarFunction.ListDifference, [ t; o ], LogicalTypes.ListOfUnknown))
+        | ListSetIntersection(target, otherExpr) when (captured target).IsNone && (captured otherExpr).IsSome -> (captured otherExpr).Value ||> lookedUp target true
+        | ListSetDifference(target, otherExpr) when (captured target).IsNone && (captured otherExpr).IsSome -> (captured otherExpr).Value ||> lookedUp target false
+        | ListSetIntersection(target, otherExpr) -> listsAnd target otherExpr |> Option.map (fun (t, o) -> ScalarExpr.Function(ScalarFunction.ListIntersection, [ t; o ], LogicalTypes.ListOfUnknown))
+        | ListSetUnion(target, otherExpr) -> listsAnd target otherExpr |> Option.map (fun (t, o) -> ScalarExpr.Function(ScalarFunction.ListUnion, [ t; o ], LogicalTypes.ListOfUnknown))
+        | ListSetDifference(target, otherExpr) -> listsAnd target otherExpr |> Option.map (fun (t, o) -> ScalarExpr.Function(ScalarFunction.ListDifference, [ t; o ], LogicalTypes.ListOfUnknown))
 
         | ListAny(target, None) ->
             elementsOf target
@@ -724,5 +802,6 @@ module internal ListTranslator =
             match (unwrapSpanOrArray target).Type = typeof<byte[]>, PartialEvaluator.tryEvaluate otherExpr with
             | true, Some(:? (byte[]) as constant) ->
                 t1 target |> Option.map (fun t -> ScalarExpr.Binary(BinaryOp.Eq, hex t, ScalarExpr.Literal(LiteralValue.String((Convert.ToHexString constant).ToLowerInvariant()))))
-            | _ -> t2 target otherExpr |> Option.map (fun (t, o) -> ScalarExpr.Binary(BinaryOp.Eq, t, o))
+            | true, _ -> t2 target otherExpr |> Option.map (fun (t, o) -> ScalarExpr.Binary(BinaryOp.Eq, t, o))
+            | _ -> listsAnd target otherExpr |> Option.map (fun (t, o) -> ScalarExpr.Binary(BinaryOp.Eq, t, o))
 

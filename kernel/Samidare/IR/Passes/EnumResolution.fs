@@ -680,6 +680,15 @@ module internal EnumResolution =
                     | _, Some s when s = scale -> item
                     | _ -> widenedWithin digitsOf scale (typeWithin typeOf item) item
                 ScalarExpr.Function(ScalarFunction.ListOf, List.map2 widen items' held, t)
+        // Two lists put together whose decimals are of two scales: those of fewer places widened to the others', as above.
+        | ScalarExpr.Function((ScalarFunction.ListIntersection | ScalarFunction.ListUnion | ScalarFunction.ListDifference | ScalarFunction.ListConcat) as fn, [ one; other ], t) when
+            (match scaleWithin (typeWithin typeOf (resolve one)), scaleWithin (typeWithin typeOf (resolve other)) with
+             | Some a, Some b -> a <> b
+             | _ -> false)
+            ->
+            let lists = [ one; other ] |> List.map (fun list -> let list = listOfAnySize typeOf (resolve list) in list, typeWithin typeOf list)
+            let scale = lists |> List.choose (snd >> scaleWithin) |> List.max
+            ScalarExpr.Function(fn, [ for list, held in lists -> if scaleWithin held = Some scale then list else widenedWithin digitsOf scale held list ], t)
         | ScalarExpr.Function(ScalarFunction.DecimalQuotient, [ dividend; divisor ], _) ->
             let dividend' = resolve dividend
             // The null that stands for a zero divisor has the divisor's type: one of more places would widen it (and fail

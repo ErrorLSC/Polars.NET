@@ -3,6 +3,10 @@ namespace Kaminari.Tests;
 public static partial class Shapes
 {
     private static readonly int[] SomeCounts = [3, -7, 11];
+    private static readonly HashSet<int> CountSet = [3, -7, 11, 0, 5];
+    private static readonly int[] NoCounts = [];
+    private static readonly string?[] SomeNames = ["dates", null, "zebra", "bread", "dates"];
+    private static readonly decimal[] SomeAmounts = [1.5m, 20m];
 
     private static ListShape OfLists(string name, Func<IQueryable<Basket>, IQueryable> query, bool ordered = true) => new(name, query, ordered);
 
@@ -21,6 +25,16 @@ public static partial class Shapes
         OfLists("list First()", static b => b.Where(static x => x.Counts.Length > 0).Select(static x => x.Counts.First())),
         OfLists("list Last()", static b => b.Where(static x => x.Counts.Length > 0).Select(static x => x.Counts.Last())),
         OfLists("list FirstOrDefault() of texts", static b => b.Select(static x => x.Names.FirstOrDefault())),
+        OfLists("list FirstOrDefault() of numbers", static b => b.Select(static x => x.Counts.FirstOrDefault())),
+        OfLists("list FirstOrDefault() of decimals", static b => b.Select(static x => x.Amounts.FirstOrDefault())),
+        OfLists("list FirstOrDefault() of nullables", static b => b.Where(static x => x.Scores != null).Select(static x => x.Scores!.FirstOrDefault())),
+        OfLists("list FirstOrDefault() where", static b => b.Where(static x => x.Counts.FirstOrDefault() == 0 || x.Names.FirstOrDefault() == null).Select(static x => x.Id)),
+        OfLists("list FirstOrDefault a value given", static b => b.Select(static x => new { N = x.Counts.FirstOrDefault(-1), S = x.Names.FirstOrDefault("none"), I = x.Units.FirstOrDefault(x.Id) })),
+        OfLists("list FirstOrDefault predicate", static b => b.Select(static x => new { N = x.Counts.FirstOrDefault(static v => v > 5), S = x.Names.FirstOrDefault(static v => v != null) })),
+        OfLists("list FirstOrDefault predicate, a value given", static b => b.Select(static x => x.Counts.FirstOrDefault(v => v > x.Id % 9, -1))),
+        OfLists("list LastOrDefault()", static b => b.Select(static x => new { N = x.Counts.LastOrDefault(), S = x.Names.LastOrDefault() })),
+        OfLists("list LastOrDefault predicate", static b => b.Select(static x => new { N = x.Counts.LastOrDefault(static v => v > 5), M = x.Counts.LastOrDefault(static v => v > 5, 99) })),
+        OfLists("list ElementAtOrDefault", static b => b.Select(static x => new { N = x.Counts.ElementAtOrDefault(2), S = x.Names.ElementAtOrDefault(x.Id % 5), Before = x.Units.ElementAtOrDefault(x.Id % 3 - 1) })),
         OfLists("list Sum int", static b => b.Select(static x => x.Counts.Sum())),
         OfLists("list Sum long", static b => b.Select(static x => x.Units.Sum())),
         OfLists("list Sum decimal", static b => b.Select(static x => x.Amounts.Sum())),
@@ -63,6 +77,20 @@ public static partial class Shapes
         OfLists("list Intersect", static b => b.Select(static x => x.Counts.Intersect(SomeCounts).ToArray())),
         OfLists("list Union", static b => b.Select(static x => x.Counts.Union(SomeCounts).ToArray())),
         OfLists("list Except", static b => b.Select(static x => x.Counts.Except(SomeCounts).ToArray())),
+        OfLists("list Union columns", static b => b.Select(static x => x.Counts.Union(x.Counts.Select(static v => v + 1)).ToArray())),
+        OfLists("list Union captured first", static b => b.Select(static x => SomeCounts.Union(x.Counts).ToArray())),
+        OfLists("list Union an empty one", static b => b.Select(static x => x.Counts.Union(NoCounts).ToArray())),
+        OfLists("list Union texts", static b => b.Select(static x => x.Names.Union(SomeNames).ToArray())),
+        OfLists("list Union decimals", static b => b.Select(static x => x.Amounts.Union(SomeAmounts).ToArray())),
+        OfLists("list Intersect captured first", static b => b.Select(static x => SomeCounts.Intersect(x.Counts).ToArray())),
+        OfLists("list Intersect a set", static b => b.Select(static x => x.Counts.Intersect(CountSet).Count())),
+        OfLists("list Intersect texts", static b => b.Select(static x => x.Names.Intersect(SomeNames).ToArray())),
+        OfLists("list Intersect an empty one", static b => b.Select(static x => x.Counts.Intersect(NoCounts).ToArray())),
+        OfLists("list Except texts", static b => b.Select(static x => x.Names.Except(SomeNames).ToArray())),
+        OfLists("list Except captured first", static b => b.Select(static x => SomeCounts.Except(x.Counts).ToArray())),
+        OfLists("list Except an empty one", static b => b.Select(static x => x.Counts.Except(NoCounts).ToArray())),
+        OfLists("list where Intersect Any", static b => b.Where(static x => x.Counts.Intersect(SomeCounts).Any()).Select(static x => x.Id)),
+        OfLists("list SequenceEqual captured", static b => b.Where(static x => !x.Counts.SequenceEqual(NoCounts) || x.Names.SequenceEqual(SomeNames)).Select(static x => x.Id)),
         OfLists("list SequenceEqual", static b => b.Where(static x => x.Counts.SequenceEqual(x.Counts)).Select(static x => x.Id)),
         // Step 6: rows made of the items, and lists made of the rows of a group.
         OfLists("list SelectMany", static b => b.SelectMany(static x => x.Counts)),
