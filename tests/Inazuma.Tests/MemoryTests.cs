@@ -114,6 +114,25 @@ public sealed class MemoryTests
         });
     }
 
+    /// <summary>The rows up to a limit with more behind it are read as they are made: the threads hold a bounded part of them ahead of the reader, however many they are.</summary>
+    [Fact]
+    public void RowsUpToALimit_AreNotHeldForWhatIsBehindIt()
+    {
+        Random random = new(23);
+        Row[] rows = [.. Enumerable.Range(0, 12_000).Select(i => Tables.Random(random, 0.05) with { I = i % 10, L = i })];
+        WithRows(random, rows, source =>
+        {
+            LogicalPlan some = LogicalPlan.NewLimit(LogicalPlan.NewFilter(Scan(), Bin(BinaryOp.GtEq, Col("L"), Int(100))), 1000, 1_700_000);
+            EngineOptions options = new(Threads: 4, BlockRows: 512, MorselRows: 2048, BatchRows: 8192, AheadBytes: 4 << 20);
+            NativeMemoryLedger.ResetPeak();
+            long before = NativeMemoryLedger.Bytes;
+            List<object?[]> groups = Tables.Run(GroupBy(some, [("I", Col("I"))], [("n", Agg(AggKind.Len, null)), ("t", Agg(AggKind.Max, Col("T"))), ("v", Agg(AggKind.Max, Col("V"))), ("m", Agg(AggKind.Sum, Col("M")))], inOrder: false), new Counting(source, 150), options);
+            Assert.Equal(1_700_000, groups.Sum(static g => Convert.ToInt64(g[1])));
+            Assert.InRange(NativeMemoryLedger.Peak - before, 0, 25_000_000); // the columns read take 90 MB in all
+            return 0;
+        });
+    }
+
     /// <summary>Of many rows only a few are held where the first ones are asked for.</summary>
     [Theory]
     [InlineData(1)]

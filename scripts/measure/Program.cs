@@ -395,6 +395,10 @@ else if (args[1] is "end")
             Hand($"last {last}: a range of rows", all with { Rows = Kaminari.Sazanami.Rows.RowRanges.Of([(n - last, last)]) });
         }
         Engine("last 5900000, from memory", LogicalPlan.NewLimit(rows, -5_900_000, 5_900_000), memory);
+        // What comes behind a limit that is behind a filter the engine applies itself (that of a table in memory).
+        LogicalPlan limited = LogicalPlan.NewLimit(LogicalPlan.NewFilter(rows, B(BinaryOp.Lt, C("l_partkey"), L(LiteralValue.NewInt64(100_000)))), 0, 2_500_000);
+        Engine("2500000 behind a filter, from memory", limited, memory);
+        Engine("2500000 behind a filter, filtered again, from memory", LogicalPlan.NewFilter(limited, B(BinaryOp.Lt, C("l_partkey"), L(LiteralValue.NewInt64(50_000)))), memory);
         Engine("10 behind all others", LogicalPlan.NewLimit(rows, n - 10, 10));
         Engine("3000000 behind as many", LogicalPlan.NewLimit(rows, 3_000_000, 3_000_000));
     }

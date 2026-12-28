@@ -23,47 +23,50 @@ internal sealed partial class PlanBinder
     /// <summary>A pipeline as it is bound.</summary>
     private sealed class Draft(List<string> unsupported)
     {
-        public ExpressionBinder Expressions { get; } = new(unsupported);
+        public ExpressionBinder Expressions { get; private init; } = new(unsupported);
 
-        public List<SourceColumn> Columns { get; } = [];
+        public List<SourceColumn> Columns { get; private set; } = [];
 
         public List<(long Skip, long Take)> Limits { get; } = [];
 
         /// <summary>Where its rows come from, if from a source.</summary>
-        public IBatchSource? Source { get; init; }
+        public IBatchSource? Source { get; set; }
 
         /// <summary>What the source filters its rows by itself.</summary>
         public ScalarExpr? Filter { get; set; }
 
         /// <summary>The slot of that source.</summary>
-        public int Slot { get; init; } = -1;
+        public int Slot { get; set; } = -1;
 
         /// <summary>Whether the plan leans on the order the source says its rows come in: known once every join is bound.</summary>
         public bool InOrder { get; set; }
 
         /// <summary>Whether its source is read from the last row to the first.</summary>
-        public bool FromEnd { get; init; }
+        public bool FromEnd { get; set; }
 
         /// <summary>The join whose rows it reads, where that merges two inputs; they enter the stage here.</summary>
-        public MergeDraft? Merge { get; init; }
+        public MergeDraft? Merge { get; set; }
 
         /// <summary>The grouping whose groups it reads, where that is done as its rows come; they enter the stage here.</summary>
-        public GroupDraft? Grouped { get; init; }
+        public GroupDraft? Grouped { get; set; }
+
+        /// <summary>What it was up to a limit, where that is stages of its own whose rows enter the stage here (<see cref="CutBehind"/>).</summary>
+        public Draft? Limited { get; set; }
 
         /// <summary>The last pipeline of the stage whose rows it reads, if it reads one's.</summary>
-        public Draft? Reads { get; init; }
+        public Draft? Reads { get; set; }
 
         /// <summary>Whether that stage is of windows, and no one else reads it.</summary>
         public bool OwnsWindows { get; set; }
 
         /// <summary>The pipelines whose rows it takes, one after another (none: rows enter the stage at it).</summary>
-        public Draft[] Inputs { get; init; } = [];
+        public Draft[] Inputs { get; set; } = [];
 
         /// <summary>When another takes its rows: the registers it reads as its columns.</summary>
         public int[] Given { get; set; } = [];
 
         /// <summary>Which rows of the stage it reads, where that is a join's build side.</summary>
-        public BuildRows Part { get; init; }
+        public BuildRows Part { get; set; }
 
         /// <summary>The join it ends in, if it does: the end of the build side's stage, and the rest of it but for the numbers known later.</summary>
         public (Draft Build, JoinProbe Join)? Probe { get; set; }
@@ -88,6 +91,25 @@ internal sealed partial class PlanBinder
         {
             Columns.Add(new(Columns.Count, "", Expressions.TypeOf(register), register));
             return register;
+        }
+
+        /// <summary>
+        /// Makes what it is up to the step at <paramref name="limit"/>, a limit, a draft of its own (<see cref="Limited"/>), whose rows this one, still what others
+        /// know it as, then reads: the registers stay what they are, and every one there was up to there is a column (those no one reads go with <see cref="Execution.Pipeline.Pruned"/>).
+        /// </summary>
+        public void CutBehind(int limit)
+        {
+            Draft first = new(unsupported)
+            {
+                Expressions = Expressions.TakeFirst(limit + 1), Columns = Columns, Source = Source, Filter = Filter, Slot = Slot, InOrder = InOrder, FromEnd = FromEnd,
+                Merge = Merge, Grouped = Grouped, Limited = Limited, Reads = Reads, Inputs = Inputs, Part = Part, Joins = Joins,
+            };
+            first.Limits.AddRange(Limits);
+            first.Kept.AddRange(Kept.Where(k => first.Expressions.Steps.Contains(k.Step)));
+            Kept.RemoveAll(first.Kept.Contains);
+            (Source, Filter, Slot, InOrder, FromEnd, Merge, Grouped, Limited, Reads, Inputs, Part) = (null, null, -1, false, false, null, null, first, null, [], BuildRows.All);
+            Columns = [];
+            foreach (int register in first.Columns.Select(static c => c.Register).Concat(first.Expressions.Steps.Select(static s => s.Writes)).Where(static r => r >= 0).Distinct()) Read(register);
         }
 
         /// <summary>Its pipeline when its rows are given as the registers <paramref name="output"/>.</summary>
@@ -115,13 +137,13 @@ internal sealed partial class PlanBinder
     private readonly HashSet<int> _inOrder; // the slots of the sources whose said order the plan leans on: the caller's, and those of the joins that merge, the groupings done as the rows come and the sorts left out
     private readonly List<Draft> _scans = [];
     private readonly RowOrders _orders;
-    private readonly bool _merge, _group;
+    private readonly bool _merge, _group, _threads;
     private int _merged, _grouped;
     private readonly Dictionary<LogicalPlan, int> _sharedInputs = new(ReferenceEqualityComparer.Instance); // the nodes that are the input of a Shared subplan, with its id
     private readonly HashSet<LogicalPlan> _leftOut = new(ReferenceEqualityComparer.Instance); // the sorts of rows that come in their order as it is
 
-    private PlanBinder(IReadOnlyList<SourceBinding> sources, JoinSide? build, IReadOnlyCollection<int> inOrder, bool merge, bool group) =>
-        (_sources, _estimates, _orders, _build, _inOrder, _merge, _group) = (sources, new([.. sources]), new([.. sources]), build, [.. inOrder], merge, group);
+    private PlanBinder(IReadOnlyList<SourceBinding> sources, JoinSide? build, IReadOnlyCollection<int> inOrder, bool merge, bool group, bool threads) =>
+        (_sources, _estimates, _orders, _build, _inOrder, _merge, _group, _threads) = (sources, new([.. sources]), new([.. sources]), build, [.. inOrder], merge, group, threads);
 
     /// <summary>
     /// A grouping bound to be done as its rows come: the end of the pipelines that give them, what its groups are made of, and the
@@ -137,7 +159,7 @@ internal sealed partial class PlanBinder
     private sealed record MergeDraft(Draft Left, Draft Right, int[] LeftGiven, int[] RightGiven, int[] LeftKeys, int[] RightKeys, (string Left, string Right)[] Names, SortKey[] Order, MergeKind Kind, bool NullsEqual, string? ChecksLeft, string? ChecksRight);
 
     /// <summary>The stages of <paramref name="plan"/> and its columns, no join merging its inputs, no grouping done as its rows come and no sort left out.</summary>
-    /// <inheritdoc cref="Bind(LogicalPlan, IReadOnlyList{SourceBinding}, JoinSide?, IReadOnlyCollection{int}?, bool, bool, out int[], out int, out int)"/>
+    /// <inheritdoc cref="Bind(LogicalPlan, IReadOnlyList{SourceBinding}, JoinSide?, IReadOnlyCollection{int}?, bool, bool, out int[], out int, out int, bool)"/>
     public static (Stage[] Stages, Schema Schema) Bind(LogicalPlan plan, IReadOnlyList<SourceBinding> sources, JoinSide? build = null, IReadOnlyCollection<int>? inOrder = null) =>
         Bind(plan, sources, build, inOrder, merge: false, group: false, out _, out _, out _);
 
@@ -150,9 +172,10 @@ internal sealed partial class PlanBinder
     /// <param name="leaned">The slots of the sources read in the order they say: the caller's, and those the merged joins, the groupings done as their rows come and the sorts left out lean on.</param>
     /// <param name="merged">How many joins merge.</param>
     /// <param name="grouped">How many groupings are done as their rows come.</param>
+    /// <param name="threads">Whether several threads will run it: what comes behind a limit is then cut off from it where it would keep them from the work (<see cref="CutLimits"/>).</param>
     /// <exception cref="UnsupportedPlanException">Parts of the plan the engine does not run, all of them named.</exception>
     /// <exception cref="ArgumentException">A source to be read in the order it says is none of the plan's, or says no order.</exception>
-    public static (Stage[] Stages, Schema Schema) Bind(LogicalPlan plan, IReadOnlyList<SourceBinding> sources, JoinSide? build, IReadOnlyCollection<int>? inOrder, bool merge, bool group, out int[] leaned, out int merged, out int grouped)
+    public static (Stage[] Stages, Schema Schema) Bind(LogicalPlan plan, IReadOnlyList<SourceBinding> sources, JoinSide? build, IReadOnlyCollection<int>? inOrder, bool merge, bool group, out int[] leaned, out int merged, out int grouped, bool threads = false)
     {
         inOrder ??= [];
         foreach (int slot in inOrder)
@@ -165,7 +188,7 @@ internal sealed partial class PlanBinder
                 throw new ArgumentException($"The plan leans on the order the rows of '{table.Name}' come in, but that source says none: the plan was made for another source.", nameof(inOrder));
         }
         plan = FieldReads.apply(plan);
-        PlanBinder binder = new(sources, build, inOrder, merge, group);
+        PlanBinder binder = new(sources, build, inOrder, merge, group, threads);
         binder.CountShared(plan);
         Bound? result = binder.Node(plan);
         foreach (var (name, _, why) in result?.Scope.Columns ?? [])
@@ -195,9 +218,8 @@ internal sealed partial class PlanBinder
     private Stage[] Stages(Draft last, int[] result)
     {
         // Each after those it gets rows from or probes; what nobody reads (beneath a limit of no rows, say) is not among them.
-        List<Draft> drafts = [];
-        HashSet<Draft> seen = [];
-        Visit(last);
+        if (_threads) CutLimits(last);
+        List<Draft> drafts = Reached(last);
         Draft[] ends = [.. drafts.Where(d => d.Sink is not null || d == last)];
         // From the last back: each computes what those behind it read.
         Dictionary<Draft, HashSet<int>> read = ends.ToDictionary(static d => d, static _ => (HashSet<int>)[]);
@@ -238,6 +260,11 @@ internal sealed partial class PlanBinder
             Pipeline pipeline = draft.Pipeline(output, draft.Reads is null ? -1 : ends.IndexOf(draft.Reads), probe, explode) with { Referred = referred };
             if (draft.Merge is { } merge) pipeline = pipeline with { Entry = Merged(merge, pipeline) };
             if (draft.Grouped is { } grouped) pipeline = pipeline with { Entry = Grouped(grouped, pipeline) };
+            if (draft.Limited is { } limited)
+            {
+                int[] given = [.. pipeline.Given.Select(static c => c.Register)];
+                pipeline = pipeline with { Entry = new LimitedInput(Stages(limited, given), SchemaOf(limited, given)) };
+            }
             if (draft.Reads is not null) read[draft.Reads].UnionWith(pipeline.Columns.Select(static c => c.Ordinal).Where(static o => o != SourceColumn.RowNumber));
             foreach (Draft input in draft.Inputs) next.Add(input, draft);
             pipelines.Add(draft, pipeline);
@@ -291,16 +318,6 @@ internal sealed partial class PlanBinder
         static int[] Ordinals(Pipeline pipeline) => [.. pipeline.Columns.Select(static c => c.Ordinal)];
 
         static Schema SchemaOf(Draft side, int[] registers) => new([.. registers.Select((r, i) => new Field($"c{i}", ValueTypes.AsViews(side.Expressions.TypeOf(r)), true))], null);
-
-        void Visit(Draft draft)
-        {
-            if (!seen.Add(draft)) return;
-            if (draft.Reads is not null) Visit(draft.Reads);
-            foreach (Draft input in draft.Inputs) Visit(input);
-            if (draft.Probe is var (probed, _)) Visit(probed);
-            foreach (var (_, build) in draft.Kept) Visit(build);
-            drafts.Add(draft);
-        }
     }
 
     /// <summary>The rows of a node, its steps added after its input's; null below a node that is not supported.</summary>

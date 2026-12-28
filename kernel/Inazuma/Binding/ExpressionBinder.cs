@@ -50,6 +50,20 @@ internal sealed partial class ExpressionBinder(List<string> unsupported)
 
     public IArrowType TypeOf(int register) => _registers[register].Type;
 
+    /// <summary>Whether a register holds a value to be read for every row, not for those of a branch alone.</summary>
+    public bool HoldsEveryRow(int register) => _registers[register].Under is null;
+
+    /// <summary>Another binder of the same registers that has the first <paramref name="steps"/> steps, which this one then has no more.</summary>
+    public ExpressionBinder TakeFirst(int steps)
+    {
+        ExpressionBinder first = new(unsupported) { _predicates = _predicates };
+        first._registers.AddRange(_registers);
+        first.Literals.AddRange(Literals);
+        first.Steps.AddRange(Steps[..steps]);
+        Steps.RemoveRange(0, steps);
+        return first;
+    }
+
     /// <summary>How a register's blocks store its values.</summary>
     public StorageType StorageOf(int register) => _registers[register].Storage;
 

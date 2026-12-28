@@ -33,7 +33,7 @@ batches (`IBatchStream`), read by awaiting or by waiting.
 | Folder | What it holds |
 |---|---|
 | `Binding` | The plan into stages: `PlanBinder` (operators, names into registers), `ExpressionBinder` (expressions into programs), `Scope` |
-| `Execution` | The `Stage`s, each some pipelines of steps and what gathers their rows (`Aggregation`, `GroupingSets`, `Sorting`, `Top`, `Distinct`, `Joining`, `Keeping`, `Windows`), the join that merges two streams of rows (`Merging`) and the grouping of a stream of rows as they come (`Grouping`), which are entries of a stage (`StageEntry`), the `StageInput` it reads, the `Workers` that run it on one thread (a `Worker` per pipeline), the `StageRun` that puts the threads to work, the `ResultStream` that runs the stages and gives batches |
+| `Execution` | The `Stage`s, each some pipelines of steps and what gathers their rows (`Aggregation`, `GroupingSets`, `Sorting`, `Top`, `Distinct`, `Joining`, `Keeping`, `Windows`), the join that merges two streams of rows (`Merging`) and the grouping of a stream of rows as they come (`Grouping`) and the rows up to a limit (`Limiting`), which are entries of a stage (`StageEntry`), the `StageInput` it reads, the `Workers` that run it on one thread (a `Worker` per pipeline), the `StageRun` that puts the threads to work, the `ResultStream` that runs the stages and gives batches |
 
 * **Stages.** An aggregation, a sort or a distinct must see all its rows: it ends a stage. What it gathered (`IRowBlocks`)
   is read by later stages by blocks, as a batch is, and freed when the last of them has. The stages run one after
@@ -267,8 +267,12 @@ batches (`IBatchStream`), read by awaiting or by waiting.
     rows goes on growing.
   * Groups that must come in order of first appearance are put in it at the end: each thread knows the place of the first row of its
     groups, and a merge keeps the lesser. Rows only partitioned keep their places too.
-  * One thread runs a stage with a limit (it counts rows in order), a distinct that keeps the first of equal rows, and a
-    stage over a few rows.
+  * One thread runs a distinct that keeps the first of equal rows, and a stage over a few rows.
+  * **A limit counts rows in order**, and the threads work ahead of it: before any step that leaves rows out it is the window of the
+    rows that are given out at all (`Pipeline.Window`); as the last such step, before rows that go on in order, each thread stops at
+    as many as are wanted of all, and the reader counts their pieces. With more behind it (a filter, a join, the items of lists,
+    another limit, groups) what is up to it is cut off as stages of its own (`PlanBinder.CutLimits`), whose rows enter the stage
+    (`LimitedInput`), no more than `EngineOptions.AheadBytes` of them ahead. Not where others read what is before the limit too: one thread then runs it.
   * The failure of the rows that come first is the query's, whichever thread failed first. Rows of the item of work a failure lies in
     (a morsel, or some of few rows) are not given before it where an item is taken at a time (by the threads; by one thread where pieces of the source are handed on).
   * It is `Sazanami/Concurrency`'s `OrderedQueue`: the pool's threads are help, never waited for, in either mode.

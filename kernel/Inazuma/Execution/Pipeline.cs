@@ -232,7 +232,7 @@ internal sealed record Pipeline(
     /// <summary>Whether it reads its source from the last row to the first (<see cref="SourceRead.FromEnd"/>).</summary>
     public bool FromEnd { get; init; }
 
-    /// <summary>What its rows come from where that is stages of its own, run as the rows are asked for: a join that merges two inputs in the order of its keys (<see cref="MergeJoin"/>), a grouping of rows that come group after group (<see cref="GroupedInput"/>); else null.</summary>
+    /// <summary>What its rows come from where that is stages of its own, run as the rows are asked for: a join that merges two inputs in the order of its keys (<see cref="MergeJoin"/>), a grouping of rows that come group after group (<see cref="GroupedInput"/>), what is up to a limit with more behind it (<see cref="LimitedInput"/>); else null.</summary>
     public StageEntry? Entry { get; init; }
 
     /// <summary>The lists it ends in, each row going on once for each item of its own; null: the rows go on as they are, or by a join (<see cref="Probe"/>).</summary>

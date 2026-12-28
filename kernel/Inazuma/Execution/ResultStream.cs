@@ -8,7 +8,8 @@ namespace Kaminari.Inazuma.Execution;
 /// <summary>
 /// One run of a query, pulled batch by batch: the rows in plan order; the first read runs every stage but the last. The
 /// caller disposes the batches it is given. A read that failed or was cancelled ends the run: the rows it was at are
-/// lost, so every later read fails as it did.
+/// lost, so every later read fails as it did. (Where the rows feed an entry, those before the one that failed are given first: its reader
+/// may need no more, and then nothing failed.)
 /// </summary>
 /// <param name="stages">The stages, each after those it reads.</param>
 /// <param name="schema">The columns of the last one's rows.</param>
@@ -45,6 +46,7 @@ internal sealed class ResultStream(Stage[] stages, Schema schema, EngineOptions 
     private async ValueTask<RecordBatch?> ReadAsync(bool async, CancellationToken cancellationToken)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        if (Before() is { } made) return made;
         _failure?.Throw();
         try
         {
@@ -76,8 +78,12 @@ internal sealed class ResultStream(Stage[] stages, Schema schema, EngineOptions 
         {
             _failure = ExceptionDispatchInfo.Capture(e);
             Close();
+            if (Before() is { } before) return before;
             throw;
         }
+
+        // The rows before the one that failed, for an entry; null: none are left, nothing failed, or no one wants them.
+        RecordBatch? Before() => feeds && _failure is { SourceException: not OperationCanceledException } ? _result.Take() : null;
     }
 
     private void CloseRun()

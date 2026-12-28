@@ -128,7 +128,7 @@ internal sealed class BatchReaders : IDisposable
 
 /// <summary>
 /// Where the rows a pipeline reads are made of other stages' rows as they are asked for, those stages run for it alone (the inputs of
-/// a join merged, of a grouping done as the rows come). Immutable; <see cref="Start"/> begins a run.
+/// a join merged, of a grouping done as the rows come; the rows up to a limit). Immutable; <see cref="Start"/> begins a run.
 /// </summary>
 internal abstract record StageEntry
 {
