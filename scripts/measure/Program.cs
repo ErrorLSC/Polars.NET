@@ -965,6 +965,18 @@ else if (args[1] is "scan")
         Time("filter 1 of 1000, all columns", () => Scan().Where(static s => s.Key == 7).ToList().Count);
         Time("1000 groups, a count and a sum", () => Scan().GroupBy(static s => s.Key).Select(static g => new KeySum(g.Key, g.Count(), g.Sum(static s => s.Price))).ToList().Count);
         Time("joined with 1000 of its rows", () => Scan().Join(Scan().Where(static s => s.Id < 1000), static s => s.Id, static s => s.Id, static (a, b) => new { a.Id, b.Price }).ToList().Count);
+        Time("1000 of its rows joined with all", () => Scan().Where(static s => s.Id < 1000).Join(Scan(), static s => s.Id, static s => s.Id, static (a, b) => new { a.Id, b.Price }).ToList().Count);
+        string small = Path.Combine(root, $"small.{format}");
+        if (!File.Exists(small)) SaleFiles.Write(format, small, [.. Enumerable.Range(0, 1000).Select(static i => new Sale(i * 1999, i, i, "s"))]);
+        Kaminari.Linq.Query<Sale> Small() => format switch
+        {
+            "parquet" => Kaminari.Linq.Query.ScanParquet<Sale>(small), "ipc" => Kaminari.Linq.Query.ScanIpc<Sale>(small), "orc" => Kaminari.Linq.Query.ScanOrc<Sale>(small),
+            "avro" => Kaminari.Linq.Query.ScanAvro<Sale>(small), "csv" => Kaminari.Linq.Query.ScanCsv<Sale>(small), _ => Kaminari.Linq.Query.ScanJson<Sale>(small),
+        };
+        Time("all joined with a file of 1000", () => Scan().Join(Small(), static s => s.Id, static s => s.Id, static (a, b) => new { a.Id, b.Price }).ToList().Count);
+        Time("a file of 1000 joined with all", () => Small().Join(Scan(), static s => s.Id, static s => s.Id, static (a, b) => new { a.Id, b.Price }).ToList().Count);
+        Time("1000 rows past three quarters", () => Scan().Skip(n / 4 * 3 + 100).Take(1000).ToList().Count);
+        Time("the last 1000", () => Scan().TakeLast(1000).ToList().Count);
     }
 }
 #endif

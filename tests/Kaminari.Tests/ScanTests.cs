@@ -52,6 +52,26 @@ public sealed class ScanTests : IDisposable
         Assert.Equal(named.Where(static x => x.Id % 50 == 3), query.Join(query.Where(static x => x.Id % 50 == 3), static x => x.Id, static y => y.Id, static (x, _) => x).ToList());
     }
 
+    /// <summary>Rows passed over by the files' own counts, where the format has them, and the last ones, which are those behind all others.</summary>
+    [Theory]
+    [MemberData(nameof(Formats))]
+    public void RowsAreTakenFromAnywhere(string format)
+    {
+        Written[] rows = [.. Enumerable.Range(0, 5000).Select(static i => new Written(i, $"n{i % 7}", i * 0.25, -i))];
+        string folder = Directory.CreateDirectory(Path.Combine(_directory, $"parts-{format}")).FullName;
+        foreach (var (f, some) in rows.Chunk(1900).Index()) ScannedRows.Write(format, Path.Combine(folder, $"{f}.{format}"), some);
+        Query<Written> query = ScannedRows.Scan<Written>(format, folder);
+        Assert.Equal(rows[1850..1950], query.Skip(1850).Take(100).ToList());
+        Assert.Equal(rows[3790..], query.Skip(3790).ToList());
+        Assert.Equal(rows[^1950..], query.TakeLast(1950).ToList());
+        Assert.Equal(rows[^1], query.Last());
+        Assert.Equal(rows[3800], query.ElementAt(3800));
+        Assert.Empty(query.Skip(5000).ToList());
+        Assert.Equal(1200, query.Skip(3800).Count());
+        // Behind a filter only reading tells which rows are the first.
+        Assert.Equal(rows.Where(static x => x.id % 3 == 0).Skip(1000).Take(5), query.Where(static x => x.id % 3 == 0).Skip(1000).Take(5).ToList());
+    }
+
     public sealed record Narrow(int A, float F, int Whole, DateOnly Day);
 
     public sealed record Wide(long A, double F, decimal Whole, DateTime Day);
@@ -124,7 +144,7 @@ public sealed class ScanTests : IDisposable
         Assert.True(table.Filters(ScalarExpr.NewBinary(BinaryOp.Gt, ScalarExpr.NewColumn("Id"), ScalarExpr.NewLiteral(LiteralValue.NewInt32(5)))));
         // The reader computes with numbers only where their files say that the member holds them all.
         ScalarExpr even = ScalarExpr.NewBinary(BinaryOp.Eq, ScalarExpr.NewBinary(BinaryOp.Modulo, ScalarExpr.NewColumn("Id"), ScalarExpr.NewLiteral(LiteralValue.NewInt32(2))), ScalarExpr.NewLiteral(LiteralValue.NewInt32(0)));
-        Assert.Equal(format == "parquet", table.Filters(even));
+        Assert.Equal(format is "parquet" or "orc", table.Filters(even));
         Assert.False(((IBatchSource)((QueryProvider)ScannedRows.Scan<Near>(format, Write(format, new Far(3_000_000_000, ""))).Provider).Root).Filters(even));
     }
 

@@ -22,8 +22,9 @@ it through its facade, `api/Kaminari`.
 * **Types:** every fixed-width Arrow type of up to 128 bits, strings, binaries and dictionaries of them.
 * **Files:** `kernel/Inazuma.Files` has Parquet files as a table (`ParquetBatchSource` over `Seseragi.Files`' datasets), with what their
   footers say of rows and values for the optimizer, and the order of the rows, of one file or of several that follow each other, that the footers prove and a read can check.
-  CSV, JSON, Arrow IPC, ORC and Avro files are tables too (`ReaderBatchSource`), of which nothing is said beforehand: their readers read the columns asked for, filter
-  the rows and stop at a limit. `FileTables` makes the table of a row type's members (`MemberColumns`: which column each is, in which type it is read).
+  CSV, JSON, Arrow IPC, ORC and Avro files are tables too (`ReaderBatchSource`): their readers read the columns asked for, filter the rows and stop at a limit. What they
+  say beforehand (`DatasetStatistics`): ORC, Arrow IPC and Avro how many rows they hold, by which rows are passed over; ORC the bounds of its columns; ORC and Arrow IPC
+  give samples; of CSV and JSON the rows are estimated by the first records and the files' sizes. `FileTables` makes the table of a row type's members (`MemberColumns`: which column each is, in which type it is read).
 * **Everything else is refused before the first row is read**, by an `UnsupportedPlanException` that names every part of
   the plan the engine does not run. What it runs gives what the IR's semantics say (`kernel/Samidare/IR/SEMANTICS.md`).
 
