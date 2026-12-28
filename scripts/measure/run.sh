@@ -65,6 +65,9 @@
 #                                  against the default for lists and maps, a b b a), items (l.Count(p), l.Any(p), l.Where(p) whole on the engine, by the rows of a block: BLOCKS=2048,256,64; ITEMS; MITEMS: EngineOptions.MorselItems, several in turn; SORT=<column>: the rows out of a sort by it; JOIN=1: out of a merged join), sum (sum(list_sum(l)); ITEMS), key (GROUP BY m: the map as bytes that keep its order, grouped,
 #                                  beside a string of those bytes; ENTRIES=64, KEYB: the rows encoded at once); ARM: the arms named so alone; ROUNDS
 #                                  vectors (the nearest of ROWS (100000) vectors of DIMS (768) floats to one written out, in SQL, beside .NET's kernel alone; made here; ONLY: the queries whose name contains it)
+#   run.sh click-data <hits.parquet> [rows]    ClickBench's table from its file (https://datasets.clickhouse.com/hits_compatible/hits.parquet), the first rows of it (20000000; 0: all),
+#                                  under $INAZUMA_BENCH/data/click-<rows>, and its 43 queries, fetched; then ROWS=<rows> run.sh click duck|polars|engine [qNN]: their times
+#                                  (engine: `time sql` over the files, with its variables)
 #   run.sh nest-data               makes those tables with DuckDB (once; 700 MB)
 #   run.sh duck-nest               what `time nest` times, on Python DuckDB (T: one number of threads)
 #   run.sh prof <li|syn|tpch|grp|mjs> <name>    where the time goes (perf, with JIT names; AOT=1: of the Native AOT build)
@@ -109,7 +112,7 @@ case "$command" in
                 "${ours[@]}" "duckdb=$TPCH_DATA/lineitem.parquet" "polars=$work/data/lineitem-polars.parquet"
             mv "$work/data/snappy.new" "$work/data/snappy"
         fi
-        limited timeout 10m "${pin[@]}" "${run[@]}" "$work/data" "$@" ;;
+        limited timeout "${LIMIT:-10m}" "${pin[@]}" "${run[@]}" "$work/data" "$@" ;;
     prof)
         run=(dotnet "$work/bin/Inazuma.Tests.dll"); [ -n "${AOT:-}" ] && run=("$work/$aot/Inazuma.Tests")
         # grp, mjs: the samples from when its tables are held on (the harness says when), not after a time that fits no table
@@ -122,6 +125,18 @@ case "$command" in
         for map in /tmp/perf-*.map /tmp/jit-*.dump; do pid=${map##*-}; pid=${pid%%.*}; [ -e "$map" ] && [ ! -d "/proc/$pid" ] && rm -f "$map"; done ;;
     polars) limited timeout 10m "$python" -I "$here/polars_bench.py" "$work/data" "$@" ;;
     polars-sql) limited timeout 10m "$python" -I "$here/polars_sql.py" "$TPCH_DATA" "$work/tpch-sql" "$@" ;;
+    click-data)
+        folder="$work/data/click-${2:-20000000}"; mkdir -p "$folder"; duck="${DUCK_PYTHON:-$HOME/.cache/seseragi/engines-venv/bin/python}"
+        for engine in duckdb-parquet polars; do curl -sSfL "https://raw.githubusercontent.com/ClickHouse/ClickBench/main/$engine/queries.sql" -o "$folder/$engine.sql"; done
+        limited timeout 20m "$duck" -I "$here/click.py" queries "$folder/duckdb-parquet.sql" "$folder/polars.sql" "$folder"
+        limited timeout 20m "$duck" -I "$here/click.py" data "$1" "$folder" "${2:-20000000}" ;;
+    click)
+        folder="$work/data/click-${ROWS:-20000000}"
+        case "$1" in
+            duck) limited timeout 30m "${DUCK_PYTHON:-$HOME/.cache/seseragi/engines-venv/bin/python}" -I "$here/click.py" duck "$folder" "${SECS:-1}" ;;
+            polars) limited timeout 30m "$python" -I "$here/click.py" polars "$folder" "${SECS:-1}" ;;
+            engine) shift; LIMIT=30m QUERIES="$folder/click.sql" TABLES="$folder" FILES=1 T="${T:-16}" timeout 30m "$0" time sql "$@" ;;
+        esac ;;
     nest-data) limited timeout 5m "${DUCK_PYTHON:-$HOME/.cache/seseragi/engines-venv/bin/python}" -I "$here/nest_gen.py" "$work/data" ;;
     duck-nest) limited timeout 8m "${DUCK_PYTHON:-$HOME/.cache/seseragi/engines-venv/bin/python}" -I "$here/nest_duck.py" "$work/data" "${T:-$(nproc)}" ;;
     duck) limited timeout 10m "${DUCK_PYTHON:-$HOME/.cache/seseragi/engines-venv/bin/python}" -I "$here/duckdb_bench.py" "$work/data" "${T:-$(nproc)}" ;;

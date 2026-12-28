@@ -231,11 +231,11 @@ if (args[1] is "tpch" or "sql")
         catalog.Register(Path.GetFileNameWithoutExtension(f), new MemoryBatchSource(Path.GetFileNameWithoutExtension(f), batches[0].Schema, batches));
     }
     double sum = 0, logs = 0; int ran = 0;
-    IEnumerable<(string Name, string Text)> queries = own ? File.ReadLines(Environment.GetEnvironmentVariable("QUERIES")).Where(static l => l.Trim().Length > 0).Select(static l => (l, l))
+    IEnumerable<(string Name, string Text)> queries = own ? File.ReadLines(Environment.GetEnvironmentVariable("QUERIES")).Where(static l => l.Trim().Length > 0).Select(static (l, i) => ($"q{i + 1:00} {(l.Length > 110 ? l[..110] + ".." : l)}", l))
         : Directory.GetFiles(texts, "q*.sql").Order(StringComparer.Ordinal).Select(static f => (Path.GetFileNameWithoutExtension(f), File.ReadAllText(f)));
     foreach (var (q, text) in queries)
     {
-        if (args.Length > 2 && args[2] != "plan" && (own ? !q.Contains(args[2]) : q != args[2])) continue;
+        if (args.Length > 2 && args[2] != "plan" && (own ? !q.Contains(args[2]) && !text.Contains(args[2]) : q != args[2])) continue;
         try
         {
             long c = Stopwatch.GetTimestamp();
@@ -260,7 +260,7 @@ if (args[1] is "tpch" or "sql")
             foreach (string o in (Environment.GetEnvironmentVariable("T") ?? "1,16").Split(','))
             {
                 var query = CompiledQuery.Create(plan, sources, new(Threads: int.Parse(o)), inOrder);
-                if (outTo is not null) { Directory.CreateDirectory(outTo); File.WriteAllLines(Path.Combine(outTo, q + ".tsv"), Lines(query)); continue; }
+                if (outTo is not null) { Directory.CreateDirectory(outTo); File.WriteAllLines(Path.Combine(outTo, q.Split(' ')[0] + ".tsv"), Lines(query)); continue; }
                 long rows = Count(query);
                 if (Environment.GetEnvironmentVariable("AB") is { } ab)
                 {
@@ -1016,6 +1016,20 @@ else if (args[1] is "scan")
         Time("the first ten of 1 of 1000", () => Scan().Where(static s => s.Key == 7).Take(10).ToList().Count);
         Time("the last ten of 1 of 1000", () => Scan().Where(static s => s.Key == 7).TakeLast(10).ToList().Count);
         Time("every row, turned round", () => Scan().Reverse().Select(static s => s.Key).ToList().Count);
+        // The rows' order said by the caller, beside the same queries that sort them.
+        static IOrderedQueryable<Sale> ById(IQueryable<Sale> rows) => rows.OrderBy(static s => s.Id);
+        Kaminari.Linq.Query<Sale> Said() => format switch
+        {
+            "parquet" => Kaminari.Linq.Query.ScanParquet<Sale>(folder, sortedBy: ById), "ipc" => Kaminari.Linq.Query.ScanIpc<Sale>(folder, sortedBy: ById), "orc" => Kaminari.Linq.Query.ScanOrc<Sale>(folder, sortedBy: ById),
+            "avro" => Kaminari.Linq.Query.ScanAvro<Sale>(folder, sortedBy: ById), "csv" => Kaminari.Linq.Query.ScanCsv<Sale>(folder, sortedBy: ById), _ => Kaminari.Linq.Query.ScanJson<Sale>(folder, sortedBy: ById),
+        };
+        foreach (var (how, rows) in ((string, Func<Kaminari.Linq.Query<Sale>>)[])[("sorted", Scan), ("order said", Said)])
+        {
+            Time($"{how}: the ten last by id", () => rows().OrderByDescending(static s => s.Id).Take(10).ToList().Count);
+            Time($"{how}: every price by id", () => rows().OrderBy(static s => s.Id).Select(static s => s.Price).ToList().Count);
+            Time($"{how}: a group an id", () => rows().GroupBy(static s => s.Id).Select(static g => new KeySum(g.Key, g.Count(), g.Sum(static s => s.Price))).Count(static g => g.Sum > 100));
+            Time($"{how}: joined with itself by id", () => rows().Join(rows(), static s => s.Id, static s => s.Id, static (a, b) => new { a.Id, b.Price }).Count(static x => x.Price > 100));
+        }
     }
 }
 #endif
