@@ -182,7 +182,7 @@ internal abstract class LeafReader : IDisposable
 
     /// <summary>
     /// The rows of a flat column's page taken at a time: what lies between the page and the column (levels, indices, starts and
-    /// lengths) stays in the caches, however long the page. Measured at 16 threads against whole pages: files of DuckDB's and Polars',
+    /// lengths) stays in the caches, however long the page. Measured at 16 threads against whole pages: files of two other writers,
     /// their pages long, 0.71-0.83 of the time; ours and pyarrow's of numbers and dictionaries the same; at one thread all within 0.02. Anything from 2048 to
     /// 16384 does as well, but for dictionaries at one thread (2048: 1.06).
     /// </summary>
