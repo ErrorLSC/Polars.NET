@@ -259,7 +259,10 @@ if (args[1] is "tpch" or "sql")
             List<string> line = [];
             foreach (string o in (Environment.GetEnvironmentVariable("T") ?? "1,16").Split(','))
             {
-                var query = CompiledQuery.Create(plan, sources, new(Threads: int.Parse(o)), inOrder);
+                EngineOptions knobs = new(Threads: int.Parse(o));
+                if (Environment.GetEnvironmentVariable("A") is { } apart) knobs = knobs with { RowsApart = int.Parse(apart) };
+                if (Environment.GetEnvironmentVariable("MOSTAPART") is { } mostApart) knobs = knobs with { MostApart = int.Parse(mostApart) };
+                var query = CompiledQuery.Create(plan, sources, knobs, inOrder);
                 if (outTo is not null) { Directory.CreateDirectory(outTo); File.WriteAllLines(Path.Combine(outTo, q.Split(' ')[0] + ".tsv"), Lines(query)); continue; }
                 long rows = Count(query);
                 if (Environment.GetEnvironmentVariable("AB") is { } ab)
@@ -1265,6 +1268,7 @@ sealed class Backend : IQueryBackend
     public bool SupportsAssertions => true;
     public bool RunsWindowFrames => true;
     public bool ChecksSourceOrder => true;
+    public bool CountsDistinctByGrouping => true;
     public bool IsRegexPatternSupported(string pattern) => true;
     public bool IsDateTextSupported(string format, string culture) => true;
     public bool SharesRepeatedSubplanItself(LogicalPlan subplan) => false;

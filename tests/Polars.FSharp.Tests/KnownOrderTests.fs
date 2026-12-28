@@ -591,6 +591,7 @@ module KnownOrderTests =
               member _.SupportsAssertions = true
               member _.RunsWindowFrames = true
               member _.ChecksSourceOrder = checks
+              member _.CountsDistinctByGrouping = false
               member _.SharesRepeatedSubplanItself _ = false
               member _.IsEngineAssembly _ = false
           interface ISourceBinder with

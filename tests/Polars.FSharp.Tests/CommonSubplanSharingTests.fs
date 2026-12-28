@@ -26,6 +26,7 @@ module CommonSubplanSharingTests =
             member _.SupportsAssertions = true
             member _.RunsWindowFrames = true
             member _.ChecksSourceOrder = false
+            member _.CountsDistinctByGrouping = false
             member _.SharesRepeatedSubplanItself subplan = sharesItself subplan
             member _.IsEngineAssembly _ = false }
 

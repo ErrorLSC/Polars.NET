@@ -23,6 +23,9 @@ type IBackendCapabilities =
     /// source check that order as it reads. Only for such a backend is a Sort taken out by what a source says: the
     /// plan then comes with the slots of the sources to check.
     abstract ChecksSourceOrder: bool
+    /// Whether the backend counts the distinct values of all rows, or of groups by numbers, best as the rows of a grouping by them, whose groups its
+    /// threads make apart. Only for such a backend are they written so (GroupingRewrites.distinctsByGrouping).
+    abstract CountsDistinctByGrouping: bool
     /// Whether the assembly is part of the backend's own library, whose methods are never user-defined functions.
     abstract IsEngineAssembly: assembly: System.Reflection.Assembly -> bool
 

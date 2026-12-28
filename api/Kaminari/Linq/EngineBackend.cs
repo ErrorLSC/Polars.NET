@@ -19,6 +19,8 @@ internal sealed class EngineBackend : IQueryBackend
 
     public bool ChecksSourceOrder => true;
 
+    public bool CountsDistinctByGrouping => true;
+
     public bool IsRegexPatternSupported(string pattern) => true;
 
     public bool IsDateTextSupported(string format, string culture) => true;

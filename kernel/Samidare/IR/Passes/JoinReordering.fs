@@ -437,6 +437,10 @@ module internal JoinReordering =
             Known = noneKnown ()
         }
 
+    /// How many distinct values a column of the plan has at most, by what its source says of the column it is read from.
+    let distinctCount (sources: SourceEstimates) (plan: LogicalPlan) (column: string) : float option =
+        sourceColumn plan column |> Option.bind (fun (slot, name) -> sources.Column slot name) |> Option.bind (fun statistics -> statistics.DistinctCount)
+
     /// The estimates of `sourceEstimates` without column statistics, so that the fixed selectivities decide.
     let tableEstimates (sources: SourceBinding array) : SourceEstimates =
         { sourceEstimates sources with Column = (fun _ _ -> None); KeyRange = (fun _ _ -> None); Observed = (fun _ -> None) }

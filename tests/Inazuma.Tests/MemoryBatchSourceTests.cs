@@ -46,6 +46,7 @@ public class MemoryBatchSourceTests
         public bool SupportsAssertions => true;
         public bool RunsWindowFrames => true;
         public bool ChecksSourceOrder => true;
+        public bool CountsDistinctByGrouping => true;
         public bool IsRegexPatternSupported(string pattern) => true;
         public bool IsDateTextSupported(string format, string culture) => true;
         public bool SharesRepeatedSubplanItself(LogicalPlan subplan) => false;

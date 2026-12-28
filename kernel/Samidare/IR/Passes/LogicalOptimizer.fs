@@ -68,6 +68,7 @@ module internal LogicalOptimizer =
         let relaxed, unorderedJoins =
             plan
             |> optimize
+            |> OptimizerProbe.watched "KeysReduced" GroupingRewrites.reduceKeys
             |> OptimizerProbe.watched "EagerAggregation" (EagerAggregation.apply sources)
             |> OptimizerProbe.watched "UnionAggregateFlattening" UnionAggregateFlattening.apply
             |> OptimizerProbe.watched "GroupingSetsCascade" GroupingSetsCascade.apply

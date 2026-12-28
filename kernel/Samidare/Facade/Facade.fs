@@ -200,12 +200,14 @@ type QueryCompiler =
                                         resolved
                                     else
                                         resolved
+                                        |> OptimizerProbe.watched "SumsShared" GroupingRewrites.shareSums
                                         |> CommonSubexpressions.apply
                                         |> OptimizerProbe.watchedBy "CommonSubplanSharing" OptimizerProbe.sharesMore (CommonSubplanSharing.apply scope.Backend compiled.Sources)
                                         |> LogicalOptimizer.optimizeComplete
                                             Kaminari.Samidare.Config.SamidareConfig.AllowUnstableOrdering
                                             Kaminari.Samidare.Config.SamidareConfig.CollectColumnStatistics
                                             compiled.Sources
+                                        |> (if scope.Backend.CountsDistinctByGrouping then OptimizerProbe.watched "DistinctsByGrouping" (GroupingRewrites.distinctsByGrouping compiled.Sources) else id)
                                         |> OptimizerProbe.tellCompleted compiled.Sources
                             }
                         // Groups chosen in the engine: the plan's rows are those to group, as without the steps that chose them.
@@ -597,6 +599,8 @@ type SqlFrontend =
         let prepared =
             EnumResolution.resolvePlan sql.Plan
             |> RaisingGuards.ofPlan
+            // (Before what the sums' arguments have in common is made a column.)
+            |> OptimizerProbe.watched "SumsShared" GroupingRewrites.shareSums
             |> CommonSubexpressions.apply
             |> FilterNullSimplification.apply
             |> PredicatePushdown.apply
@@ -608,6 +612,7 @@ type SqlFrontend =
         let optimized, inOrder =
             if backend.ChecksSourceOrder then LogicalOptimizer.optimizeCompleteInOrder unstable statistics sql.Sources prepared
             else LogicalOptimizer.optimizeComplete unstable statistics sql.Sources prepared, []
+        let optimized = if backend.CountsDistinctByGrouping then OptimizerProbe.watched "DistinctsByGrouping" (GroupingRewrites.distinctsByGrouping sql.Sources) optimized else optimized
         struct (OptimizerProbe.tellCompleted sql.Sources optimized, sql.Sources, Array.ofList inOrder)
 
     /// A Spark SQL expression as Delta stores it (a CHECK constraint, a generated column, a column default) bound over

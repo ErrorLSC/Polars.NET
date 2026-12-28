@@ -48,7 +48,7 @@ module internal EagerAggregation =
     /// How many times more rows than the dimension the fact table must have.
     let private minReduction = 4.0
 
-    exception private NotDecomposable
+    exception NotDecomposable
 
     type private Step =
         | JoinStep of right: LogicalPlan * leftKey: string * rightKey: string * suffix: string option * coalescing: JoinKeyCoalescing
@@ -291,7 +291,8 @@ module internal EagerAggregation =
     /// A sum guarded by a test on dimension columns is summed unguarded, and the test applied to the partial sums after
     /// the join: `SUM(CASE WHEN d.day = 'Sun' THEN f.v END)` needs the test once per partial sum rather than once per fact
     /// row. A tested column that is present beneath the aggregation is added to `testColumns`, to group on as well.
-    let private decompose (input: LogicalPlan) (factColumns: Set<string>) (partials: ResizeArray<string * ScalarExpr>) (testColumns: HashSet<string>) (guarded: bool ref) (expr: ScalarExpr) : ScalarExpr =
+    /// `own` answers first, for whoever splits aggregates of its own kind.
+    let decomposeWith (own: ScalarExpr -> ScalarExpr option) (input: LogicalPlan) (factColumns: Set<string>) (partials: ResizeArray<string * ScalarExpr>) (testColumns: HashSet<string>) (guarded: bool ref) (expr: ScalarExpr) : ScalarExpr =
         let schema = SchemaInference.inferPlanSchema input
         let columns = Set.ofList schema.ColumnNames
         let partialOf (aggregate: ScalarExpr) =
@@ -309,6 +310,10 @@ module internal EagerAggregation =
         let totalCount (aggregate: ScalarExpr) =
             ScalarExpr.Aggregation(AggKind.Sum, Some(ScalarExpr.Cast(ScalarExpr.Column(partialOf aggregate), LogicalTypes.Int64, true)), false)
         let rec final (node: ScalarExpr) =
+            match own node with
+            | Some split -> split
+            | None -> finalOf node
+        and finalOf (node: ScalarExpr) =
             match node with
             | ScalarExpr.Literal _ -> node
             | ScalarExpr.Alias(inner, alias) -> ScalarExpr.Alias(final inner, alias)
@@ -361,6 +366,8 @@ module internal EagerAggregation =
             | ScalarExpr.Aggregation(AggKind.Count, Some argument, false) when readable argument -> ScalarExpr.Cast(totalCount node, LogicalTypes.UInt32, true)
             | _ -> raise NotDecomposable
         final expr
+
+    let private decompose = decomposeWith (fun _ -> None)
 
     let apply (sources: SourceBinding array) (plan: LogicalPlan) : LogicalPlan =
         let estimate = JoinReordering.estimate (JoinReordering.tableEstimates sources)
