@@ -66,4 +66,43 @@ public sealed class ColumnSampleTests
         Assert.InRange(sample.Distinct, 50_000, 100_000);
         Assert.False(ColumnSample.Reads(BooleanType.Default));
     }
+
+    [Fact]
+    public void ValuesInStretches_AreToldFromValuesSpread()
+    {
+        Random random = new(7);
+        Assert.True(IsClustered(static (p, i) => Longs([p * 1000 + i])));
+        Assert.False(IsClustered((_, _) => Longs([random.Next(100_000)])));
+        Assert.True(IsClustered(static (p, _) => Texts([$"day {p}"])));
+        Assert.False(IsClustered((_, _) => Texts([$"text {random.Next(9)}"])));
+        // One piece alone with values: nothing to tell it by. No text met twice: no more to say of them than that.
+        Assert.True(IsClustered(static (p, i) => Longs([p == 1 ? i : null])));
+        Assert.False(IsClustered(static (p, i) => Texts([$"{p}.{i}"])));
+
+        static StringArray Texts(string[] values) => new StringArray.Builder().AppendRange(values).Build();
+
+        static bool IsClustered(Func<int, int, IArrowArray> value)
+        {
+            // (More pieces than bits, too.)
+            bool[] said = [.. ((int[])[4, 100]).Select(pieces =>
+            {
+                IArrowArray[] all = [.. Enumerable.Range(0, pieces).Select(p => ArrowArrayConcatenator.Concatenate([.. Enumerable.Range(0, 300).Select(i => value(p, i))]))];
+                ColumnSample.Of(all, 1_000_000, out bool clustered);
+                foreach (IArrowArray piece in all) piece.Dispose();
+                return clustered;
+            })];
+            Assert.Equal(said[0], said[1]);
+            return said[0];
+        }
+    }
+
+    [Fact]
+    public void OfNumbers_ZerosAreOneValue_AndNaNsAreAnother()
+    {
+        using DoubleArray column = new DoubleArray.Builder().AppendRange([0.0, -0.0, double.NaN, double.NaN, double.PositiveInfinity, 3]).Build();
+        ColumnSample sample = ColumnSample.Of([column], 6);
+        Assert.Equal(4, sample.Distinct);
+        Assert.Equal([0.0, double.NaN, double.PositiveInfinity, 3.0], sample.Frequent.Select(static f => f.Value));
+        Assert.Equal((0.0, 3.0), (sample.Numbers[0], sample.Numbers[^1]));
+    }
 }

@@ -206,6 +206,20 @@ if (args[1] is "tpch" or "sql")
             var (plan, sources, inOrder) = SqlFrontend.Plan(catalog, Backend.Instance, text);
             double planned = Stopwatch.GetElapsedTime(c).TotalMilliseconds;
             if (args.Contains("plan")) Console.WriteLine(IrOps.Format(plan));
+            if (Environment.GetEnvironmentVariable("ANEW") is not null)
+            {
+                // What it takes to plan the query over files opened anew, as a program does that runs it once: footers read, columns sampled.
+                List<double> anew = [];
+                for (int i = 0; i < 9; i++)
+                {
+                    SqlCatalog opened = new();
+                    foreach (string f in Directory.GetFiles(tables, "*.parquet").Order()) opened.Register(Path.GetFileNameWithoutExtension(f), Kaminari.Inazuma.Files.ParquetBatchSource.Open(f));
+                    long t = Stopwatch.GetTimestamp(); SqlFrontend.Plan(opened, Backend.Instance, text); anew.Add(Stopwatch.GetElapsedTime(t).TotalMilliseconds);
+                }
+                anew.Sort(); sum += anew[4]; logs += Math.Log(anew[4]); ran++;
+                Console.WriteLine($"{q}  planned anew in {anew[4],8:F1} ms");
+                continue;
+            }
             List<string> line = [];
             foreach (string o in (Environment.GetEnvironmentVariable("T") ?? "1,16").Split(','))
             {

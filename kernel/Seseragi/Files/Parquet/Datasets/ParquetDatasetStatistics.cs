@@ -84,29 +84,14 @@ internal sealed class ParquetDatasetStatistics(ParquetDataset dataset) : ISource
                 using ParquetReader reader = file.OpenReader(new ParquetReadOptions { Columns = [column], RowGroups = [g], MaxDegreeOfParallelism = 1 });
                 batches.AddRange(reader.ReadBatches());
             }
-            if (batches.Count == 0 || read < groups.Length && IsClustered([.. batches.Select(static b => b.Column(0))])) return null;
-            return ColumnSample.Of([.. batches.Select(static b => b.Column(0))], Math.Max(footers.Rows, batches.Sum(static b => (long)b.Length)));
+            if (batches.Count == 0) return null;
+            ColumnSample sample = ColumnSample.Of([.. batches.Select(static b => b.Column(0))], Math.Max(footers.Rows, batches.Sum(static b => (long)b.Length)), out bool clustered);
+            return read < groups.Length && clustered ? null : sample;
         }
         finally
         {
             foreach (RecordBatch batch in batches) batch.Dispose();
         }
-    }
-
-    // Whether the values come in stretches, as dates and numbers given out in turn do: the pieces then have hardly any in common, and the ones
-    // between them have others.
-    private static bool IsClustered(IArrowArray[] pieces)
-    {
-        ColumnSample[] each = [.. pieces.Select(static p => ColumnSample.Of([p], p.Length)).Where(static s => s.NullFraction < 1)];
-        if (each.Length < 2) return true; // nothing to tell it by
-        if (each.All(static s => s.Numbers.Length > 0))
-        {
-            // Drawn alike each spans about what all of them do.
-            double all = each.Max(static s => s.Numbers[^1]) - each.Min(static s => s.Numbers[0]);
-            return all > 0 && each.Sum(static s => s.Numbers[^1] - s.Numbers[0]) < all * each.Length / 2;
-        }
-        // Texts: frequent ones are met again.
-        return each.Any(static s => s.Frequent.Length > 0) && !each[0].Frequent.Any(f => each.Skip(1).Any(s => s.Frequent.Any(g => g.Value.Equals(f.Value))));
     }
 
     private static FSharpOption<ColumnStatistics> OfFooters(Bounds bounds) => FSharpOption<ColumnStatistics>.Some(new ColumnStatistics(
