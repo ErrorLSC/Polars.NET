@@ -89,8 +89,9 @@ public sealed partial class OrcReader
             return places;
         }
 
-        // What a column costs to decode, beside others: numbers and dates; decimals, a varint each; strings and whatever is nested.
-        int Cost(string column) => full.GetFieldByName(column).DataType switch
+        // What a column costs to decode, beside others: numbers and dates; decimals, a varint each; strings and whatever is nested. (One the file
+        // does not hold is of a part of the filter that is not lowered.)
+        int Cost(string column) => full.GetFieldByName(column)?.DataType switch
         {
             Decimal128Type => 1,
             FixedWidthType and not FixedSizeBinaryType => 0,

@@ -66,6 +66,7 @@ public sealed class OrcDatasetReader : IDisposable, IAsyncDisposable, IDatasetBa
     {
         options.Validate();
         DatasetFiles.CheckSkipped(options.SkipRows, options.Filter is not null || options.RowTests.Count > 0, options.RowIndexColumn is not null, dataset.Files);
+        DatasetFiles.CheckFromEnd(options.FromEnd, options.SkipRows, options.RowIndexColumn);
         _parallelism = options.MaxDegreeOfParallelism == -1 ? Environment.ProcessorCount : options.MaxDegreeOfParallelism;
         if (options.Filter is { } given) options = options with { Filter = FilterShapes.normalize(given) };
         _dataset = dataset;
@@ -165,6 +166,9 @@ public sealed class OrcDatasetReader : IDisposable, IAsyncDisposable, IDatasetBa
     private string PathOf(int file) => _dataset.Files[file].Path;
 
     private bool Remote => DatasetLimits.Remote(_dataset.Store);
+
+    /// <summary>The place a file is read at, and the file read at a place: the files in order, or the last one first.</summary>
+    private int Place(int file) => _options.FromEnd ? _dataset.Files.Count - 1 - file : file;
 
     /// <summary>Whether file <paramref name="index"/> is read: its rows delivered, or (a row index asked) its rows counted.</summary>
     private bool Needed(int index) => _read[index] || _indexed;
@@ -307,7 +311,11 @@ public sealed class OrcDatasetReader : IDisposable, IAsyncDisposable, IDatasetBa
             positionsSelected = exact;
         }
         // Without a filter the first rows are those wanted: no more are read of it.
-        if (_options.Filter is null && _options.RowTests.Count == 0 && !_shape.Excludes(index)) keep = DatasetFiles.Wanted(keep, file.RowCount, index == _start.File ? _start.Rows : 0, _options.MaxRows);
+        if (_options.Filter is null && _options.RowTests.Count == 0 && !_shape.Excludes(index))
+        {
+            keep = !_options.FromEnd ? DatasetFiles.Wanted(keep, file.RowCount, index == _start.File ? _start.Rows : 0, _options.MaxRows)
+                : _options.MaxRows is { } last ? (keep ?? RowRanges.All(file.RowCount)).TakeLast(last) : keep;
+        }
         DatasetShape.FileColumns columns = _shape.ColumnsOf(has, path, index);
         var (fileFilter, complete) = _shape.FileFilter(index, columns.Missing, columns.Dropped, has, positionsSelected);
         // Files leaving rows out by key are filtered after converting, their keys read with them.
@@ -448,13 +456,13 @@ public sealed class OrcDatasetReader : IDisposable, IAsyncDisposable, IDatasetBa
     /// </summary>
     private sealed class Units(OrcDatasetReader owner, RequestGate? gate, DecodeThreads threads) : IUnitSource<FileSlot, Output>
     {
-        private int _nextFile = owner._start.File;
+        private int _nextFile = owner._start.File; // its place
 
         public bool GroupsLeft
         {
             get
             {
-                while (_nextFile < owner._dataset.Files.Count && !owner.Needed(_nextFile)) _nextFile++;
+                while (_nextFile < owner._dataset.Files.Count && !owner.Needed(owner.Place(_nextFile))) _nextFile++;
                 return _nextFile < owner._dataset.Files.Count;
             }
         }
@@ -464,7 +472,7 @@ public sealed class OrcDatasetReader : IDisposable, IAsyncDisposable, IDatasetBa
         {
             for (; _nextFile < owner._dataset.Files.Count; _nextFile++)
             {
-                if (owner.Needed(_nextFile)) return _nextFile++;
+                if (owner.Needed(owner.Place(_nextFile))) return owner.Place(_nextFile++);
             }
             return null;
         }
@@ -473,8 +481,8 @@ public sealed class OrcDatasetReader : IDisposable, IAsyncDisposable, IDatasetBa
         {
             // Blocking, the open's place is asked for as it runs; asynchronously here, in file order (the gate lets
             // waiting requests in by order).
-            if (!async) return OpenAsync(index, gate?.EnterAsync(index, async: false, token) ?? default, async: false, token);
-            ValueTask<RequestGate.Lease> entering = gate is null ? default : gate.EnterAsync(index, token);
+            if (!async) return OpenAsync(index, gate?.EnterAsync(owner.Place(index), async: false, token) ?? default, async: false, token);
+            ValueTask<RequestGate.Lease> entering = gate is null ? default : gate.EnterAsync(owner.Place(index), token);
             return new ValueTask<FileSlot>(Task.Run(() => OpenAsync(index, entering, async: true, token).AsTask(), CancellationToken.None));
         }
 
@@ -502,7 +510,7 @@ public sealed class OrcDatasetReader : IDisposable, IAsyncDisposable, IDatasetBa
                 FilePlan plan = owner.Plan(file, index);
                 try
                 {
-                    using RequestGate.Lease lease = owner._options.Filter is null || gate is null ? default : await gate.EnterAsync(index, async, token).ConfigureAwait(false);
+                    using RequestGate.Lease lease = owner._options.Filter is null || gate is null ? default : await gate.EnterAsync(owner.Place(index), async, token).ConfigureAwait(false);
                     await OrcDataset.Named(listed.Path, plan.Reader.PruneAsync(async, token)).ConfigureAwait(false);
                 }
                 catch
@@ -511,6 +519,7 @@ public sealed class OrcDatasetReader : IDisposable, IAsyncDisposable, IDatasetBa
                     throw;
                 }
                 int[] stripes = [.. Enumerable.Range(0, file.StripeCount).Where(plan.Reader.Reads)];
+                if (owner._options.FromEnd) stripes.AsSpan().Reverse();
                 return new FileSlot(owner, index, source, file, plan, stripes, file.RowCount);
             }
             catch
@@ -543,8 +552,8 @@ public sealed class OrcDatasetReader : IDisposable, IAsyncDisposable, IDatasetBa
                 // to share, a stripe of many rows decodes in slices side by side (its row index read with its streams).
                 bool parallel = threads.Threads > 1;
                 // The order of its decodes in the read's queue: the unit's (file, stripe read), the consumer's next first.
-                long order = (long)slot.Index << 32 | (uint)unit;
-                OrcStripe stripe = await OrcDataset.Named(path, plan.Reader.FetchStripeAsync(slot.Stripes[unit], async, token, gate: gate, order: slot.Index, slices: parallel))
+                long order = (long)owner.Place(slot.Index) << 32 | (uint)unit;
+                OrcStripe stripe = await OrcDataset.Named(path, plan.Reader.FetchStripeAsync(slot.Stripes[unit], async, token, gate: gate, order: owner.Place(slot.Index), slices: parallel))
                     .ConfigureAwait(false);
                 Interlocked.Increment(ref owner._stripesRead);
                 if (stripe.Groups is { } groups) Interlocked.Add(ref owner._rowsInGroupsRuledOut, stripe.Rows - groups.RowCount);
@@ -581,7 +590,7 @@ public sealed class OrcDatasetReader : IDisposable, IAsyncDisposable, IDatasetBa
                 if (again)
                 {
                     Interlocked.Increment(ref owner._stripesReadAgain);
-                    stripe = await OrcDataset.Named(path, plan.Reader.FetchStripeAsync(slot.Stripes[unit], async, token, fromPositions: false, gate, slot.Index)).ConfigureAwait(false);
+                    stripe = await OrcDataset.Named(path, plan.Reader.FetchStripeAsync(slot.Stripes[unit], async, token, fromPositions: false, gate, owner.Place(slot.Index))).ConfigureAwait(false);
                     using (stripe) delivered = plan.Reader.Deliver(stripe, long.MaxValue, decoding, threads, parallel, order, ref owner._stripesSideBySide);
                 }
                 plan.Return(decoding);
@@ -597,6 +606,16 @@ public sealed class OrcDatasetReader : IDisposable, IAsyncDisposable, IDatasetBa
                     }
                 }
                 else if (delivered is not null && owner._shape.Convert(delivered, plan.Converted, plan.FilterAfter, slot.Index) is { } converted) batches.Add(converted);
+                if (owner._options.FromEnd)
+                {
+                    batches.Reverse();
+                    for (int i = 0; i < batches.Count; i++)
+                    {
+                        RecordBatch lying = batches[i]!;
+                        batches[i] = null;
+                        batches[i] = DatasetFiles.Turned(lying, owner._options.MaxRows);
+                    }
+                }
                 return new Output(slot.Index, plan, batches, slot.Rows);
             }
             catch (Exception e)

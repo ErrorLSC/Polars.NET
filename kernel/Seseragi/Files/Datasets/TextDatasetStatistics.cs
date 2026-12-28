@@ -21,6 +21,43 @@ internal sealed class TextDatasetStatistics(IFileStore store, IReadOnlyList<Data
 
     protected override bool CountsRows => false;
 
+    private readonly Lazy<bool> _plain = new(() => Plain(store, files, versions));
+
+    /// <summary>
+    /// Whether no file is compressed, by its first bytes: its records can then be looked for from its end. Every file is asked, and those of a remote store only where they are
+    /// few (<see cref="DatasetStatistics.MostRemoteFiles"/>), else it is not known (false).
+    /// </summary>
+    public bool ArePlain => _plain.Value;
+
+    private static bool Plain(IFileStore store, IReadOnlyList<DatasetFile> files, FileVersions versions)
+    {
+        if (DatasetLimits.Remote(store) && files.Count > MostRemoteFiles) return false;
+        int compressed = 0;
+        try
+        {
+            DualMode.Sync(WorkGroup.ForAsync(files.Count, Math.Min(files.Count, Environment.ProcessorCount), async (i, token) =>
+            {
+                if (Volatile.Read(ref compressed) > 0) return;
+                IRandomAccess source = await DatasetFiles.OpenAsync(store, files[i], versions, i, token).ConfigureAwait(false);
+                try
+                {
+                    byte[] head = await StreamInput.HeadAsync(new RandomAccessStream(source, 0), useAsync: false, token).ConfigureAwait(false);
+                    StreamInput.Decompressed(new RandomAccessStream(source, 0), head, out bool found).Dispose();
+                    if (found) Interlocked.Increment(ref compressed);
+                }
+                finally
+                {
+                    DatasetFiles.Close(source);
+                }
+            }, async: false, default));
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or NotSupportedException)
+        {
+            return false; // who reads the file says what is wrong with it
+        }
+        return compressed == 0;
+    }
+
     protected override FileRows Rows(int index, bool exactly)
     {
         IRandomAccess source = DualMode.Sync(DatasetFiles.OpenAsync(_store, _files[index], versions, index, default));

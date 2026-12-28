@@ -73,6 +73,12 @@ public sealed record IpcReadOptions
     /// </summary>
     internal long SkipRows { get; init; }
 
+    /// <summary>
+    /// A dataset's: whether the rows are read from the last to the first, the files and the batches of each backwards, the rows turned round by whoever decodes them, <see cref="MaxRows"/>
+    /// counted from the end. Not beside numbers of the rows, nor rows passed over.
+    /// </summary>
+    internal bool FromEnd { get; init; }
+
     /// <summary>Batches are started ahead of the consumer while their body sizes stay within this (at least one is).</summary>
     internal long InFlightBytes { get; init; } = 512L << 20;
 

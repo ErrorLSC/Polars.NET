@@ -92,6 +92,12 @@ public sealed record JsonReadOptions
     /// <summary>Leave the stream open when the reader is disposed.</summary>
     public bool LeaveOpen { get; init; }
 
+    /// <summary>
+    /// A dataset's: whether the rows are read from the last to the first, the files and the chunks of lines of each backwards, the rows turned round by whoever decodes them, <see cref="MaxRows"/>
+    /// counted from the end. Not beside numbers of the rows, and of uncompressed lines alone.
+    /// </summary>
+    internal bool FromEnd { get; init; }
+
     /// <summary>The bytes of a unit of work (tests cut the input finely with it).</summary>
     internal int UnitBytes { get; init; } = TextUnits.DefaultUnitBytes;
 

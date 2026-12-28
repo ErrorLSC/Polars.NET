@@ -91,6 +91,12 @@ public sealed record OrcReadOptions
     internal long SkipRows { get; init; }
 
     /// <summary>
+    /// A dataset's: whether the rows are read from the last to the first, the files and the stripes of each backwards, the rows turned round by whoever decodes them, <see cref="MaxRows"/>
+    /// counted from the end. Not beside a row index across the files (a file's own numbers its rows keep), nor rows passed over.
+    /// </summary>
+    internal bool FromEnd { get; init; }
+
+    /// <summary>
     /// Whether, with a <see cref="Filter"/>, the row groups of a stripe its row index and Bloom filters rule out are left
     /// out (on by default; off only to compare against, in tests).
     /// </summary>

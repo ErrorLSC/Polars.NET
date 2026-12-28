@@ -1013,6 +1013,9 @@ else if (args[1] is "scan")
         Time("a file of 1000 joined with all", () => Small().Join(Scan(), static s => s.Id, static s => s.Id, static (a, b) => new { a.Id, b.Price }).ToList().Count);
         Time("1000 rows past three quarters", () => Scan().Skip(n / 4 * 3 + 100).Take(1000).ToList().Count);
         Time("the last 1000", () => Scan().TakeLast(1000).ToList().Count);
+        Time("the first ten of 1 of 1000", () => Scan().Where(static s => s.Key == 7).Take(10).ToList().Count);
+        Time("the last ten of 1 of 1000", () => Scan().Where(static s => s.Key == 7).TakeLast(10).ToList().Count);
+        Time("every row, turned round", () => Scan().Reverse().Select(static s => s.Key).ToList().Count);
     }
 }
 #endif

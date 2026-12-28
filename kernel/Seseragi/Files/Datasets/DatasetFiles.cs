@@ -173,6 +173,39 @@ internal static class DatasetFiles
             throw new ArgumentException("Rows are passed over by the files' row counts: not beside a filter, numbers across the files, or files that leave rows out by key.", nameof(skip));
     }
 
+    /// <summary>Checks that a read from the end neither passes over rows nor numbers them where only the rows before them would tell their numbers.</summary>
+    /// <exception cref="ArgumentException">It does.</exception>
+    internal static void CheckFromEnd(bool fromEnd, long skip, string? numbers)
+    {
+        if (fromEnd && skip > 0) throw new ArgumentException("Rows read from the end are not passed over: that takes the rows of the files' ends.", nameof(skip));
+        if (fromEnd && numbers is not null) throw new ArgumentException($"Rows read from the end are not numbered ('{numbers}'): that takes the rows before them.", nameof(numbers));
+    }
+
+    /// <summary>
+    /// The rows of <paramref name="batch"/>, which is no one else's, from the last to the first, and no more than <paramref name="most"/> of them (null: all): what
+    /// a unit read from the end gives.
+    /// </summary>
+    internal static RecordBatch Turned(RecordBatch batch, long? most)
+    {
+        if (most < batch.Length) batch = ArrowBatches.Behind(batch, (int)(batch.Length - most.Value));
+        using (batch)
+        {
+            // Each column as what it is: one converted for its reader (DatasetOptions.Given) is of another type than the batch's schema says.
+            var turned = new IArrowArray[batch.ColumnCount];
+            int made = 0;
+            try
+            {
+                for (; made < turned.Length; made++) turned[made] = ArrowReverse.Reverse(batch.Column(made));
+            }
+            catch
+            {
+                foreach (IArrowArray column in turned.AsSpan(0, made)) column.Dispose();
+                throw;
+            }
+            return new(batch.Schema, turned, batch.Length);
+        }
+    }
+
     /// <summary>
     /// The rows read of a file of <paramref name="rows"/> rows, of those <paramref name="selected"/> (null: all), where the first <paramref name="skip"/> are passed over
     /// and nobody looks at more than <paramref name="most"/>; null: all of them.

@@ -58,6 +58,7 @@ public sealed class IpcDatasetReader : IDisposable, IAsyncDisposable, IDatasetBa
     {
         options.Validate();
         DatasetFiles.CheckSkipped(options.SkipRows, options.Filter is not null || options.RowTests.Count > 0, options.RowIndexColumn is not null, dataset.Files);
+        DatasetFiles.CheckFromEnd(options.FromEnd, options.SkipRows, options.RowIndexColumn ?? dataset.Options.FileRowIndexColumn);
         if (options.Filter is { } given) options = options with { Filter = FilterShapes.normalize(given) };
         _dataset = dataset;
         _options = options;
@@ -118,6 +119,9 @@ public sealed class IpcDatasetReader : IDisposable, IAsyncDisposable, IDatasetBa
 
     private bool Remote => DatasetLimits.Remote(_dataset.Store);
 
+    /// <summary>The place a file is read at, and the file read at a place: the files in order, or the last one first.</summary>
+    private int Place(int file) => _options.FromEnd ? _dataset.Files.Count - 1 - file : file;
+
     private int UnitsAhead => DatasetLimits.UnitsAhead(_options.MaxDegreeOfParallelism, Remote);
 
     /// <summary>Whether local stream files are scanned through their mapping (not when the options turn mapping off).</summary>
@@ -150,7 +154,7 @@ public sealed class IpcDatasetReader : IDisposable, IAsyncDisposable, IDatasetBa
     private async IAsyncEnumerable<RecordBatch> ReadCoreAsync(bool useAsync, [EnumeratorCancellation] CancellationToken ct)
     {
         if (_options.SkipRows > 0) _start = await StartAsync(useAsync, ct).ConfigureAwait(false);
-        if (_options.MaxDegreeOfParallelism > 1 || Remote)
+        if (_options.MaxDegreeOfParallelism > 1 || Remote || _options.FromEnd)
         {
             RequestGate? gate = NewRequestGate();
             int ahead = UnitsAhead;
@@ -176,7 +180,7 @@ public sealed class IpcDatasetReader : IDisposable, IAsyncDisposable, IDatasetBa
                         RecordBatch? delivered = Deliver(output, ref next, wanted, fileStart);
                         if (passed > 0 && delivered is not null) delivered = ArrowBatches.Behind(delivered, passed);
                         // A stream's dictionaries no later batch of the file needs are let go (units come in order).
-                        if (taken.Unit >= 0) taken.Plan!.Reader.TrimDictionaries(taken.Unit);
+                        if (taken.Unit >= 0 && !_options.FromEnd) taken.Plan!.Reader.TrimDictionaries(taken.Unit);
                         if (delivered is { } batch) yield return _shape.Cut(batch, ref left, windowed);
                     }
                     finally
@@ -374,7 +378,7 @@ public sealed class IpcDatasetReader : IDisposable, IAsyncDisposable, IDatasetBa
     private async ValueTask<Output> RedoAsync(Output failed, long? left, bool useAsync, CancellationToken ct)
     {
         FilePlan plan = failed.Plan!;
-        if (left is long rows && !plan.FilterAfter)
+        if (left is long rows && !plan.FilterAfter && !_options.FromEnd)
         {
             var (message, body) = await Named(failed.File, plan.Reader.FetchAsync(failed.Unit, useAsync, ct)).ConfigureAwait(false);
             return new Output(plan, failed.File, Decode(plan, failed.File, failed.Unit, message, body, rows), null, 0);
@@ -396,7 +400,9 @@ public sealed class IpcDatasetReader : IDisposable, IAsyncDisposable, IDatasetBa
         if (plan.Reader.PassOver(batch)) return new Output(plan, file, null, null, 0, unit);
         try
         {
-            return new Output(plan, file, null, _shape.Convert(batch, plan.Converted, plan.FilterAfter, file), 0, unit);
+            RecordBatch? converted = _shape.Convert(batch, plan.Converted, plan.FilterAfter, file);
+            if (_options.FromEnd && converted is not null) converted = DatasetFiles.Turned(converted, _options.MaxRows);
+            return new Output(plan, file, null, converted, 0, unit);
         }
         catch (IpcFormatException e)
         {
@@ -446,14 +452,17 @@ public sealed class IpcDatasetReader : IDisposable, IAsyncDisposable, IDatasetBa
 
         public override Exception? Failure => file?.Stream?.Failure is { } failure ? IpcDataset.InFile(owner.PathOf(Index), failure) : null;
 
-        public override long UnitBytes(int unit) => plan!.Reader.BodyBytes(unit);
+        public override long UnitBytes(int unit) => plan!.Reader.BodyBytes(BatchOf(unit));
+
+        /// <summary>The batch of a unit: the file's, in order or (all of them found) the last one first.</summary>
+        public int BatchOf(int unit) => owner._options.FromEnd ? Progress.Found - 1 - unit : unit;
 
         /// <summary>The stream scanned on (through the gate, by its file's place).</summary>
         public override ValueTask FindAsync(int units, bool async, CancellationToken cancellationToken)
         {
             IpcStreamScan stream = file!.Stream!;
-            if (!async) return ScanAsync(gate?.EnterAsync(Index, async: false, cancellationToken) ?? default, async: false);
-            ValueTask<RequestGate.Lease> entering = gate is null ? default : gate.EnterAsync(Index, cancellationToken); // in order, under the window's lock
+            if (!async) return ScanAsync(gate?.EnterAsync(owner.Place(Index), async: false, cancellationToken) ?? default, async: false);
+            ValueTask<RequestGate.Lease> entering = gate is null ? default : gate.EnterAsync(owner.Place(Index), cancellationToken); // in order, under the window's lock
             return new ValueTask(Task.Run(() => ScanAsync(entering, async: true).AsTask(), CancellationToken.None));
 
             async ValueTask ScanAsync(ValueTask<RequestGate.Lease> entering, bool async)
@@ -477,7 +486,7 @@ public sealed class IpcDatasetReader : IDisposable, IAsyncDisposable, IDatasetBa
     /// </summary>
     private sealed class Units(IpcDatasetReader owner, RequestGate? gate) : IUnitSource<FileSlot, Output>
     {
-        private int _nextFile = owner._start.File;
+        private int _nextFile = owner._start.File; // its place
 
         public bool GroupsLeft => _nextFile < owner._dataset.Files.Count;
 
@@ -486,7 +495,7 @@ public sealed class IpcDatasetReader : IDisposable, IAsyncDisposable, IDatasetBa
         {
             for (; _nextFile < owner._dataset.Files.Count; _nextFile++)
             {
-                if (owner._read[_nextFile] || owner._indexed) return _nextFile++;
+                if (owner._read[owner.Place(_nextFile)] || owner._indexed) return owner.Place(_nextFile++);
             }
             return null;
         }
@@ -496,8 +505,8 @@ public sealed class IpcDatasetReader : IDisposable, IAsyncDisposable, IDatasetBa
             // Blocking, the open's place is asked for as it runs. Asynchronously here, in file order (the window plans
             // files in order), not on the thread pool: the gate lets waiting requests in by order, so the file the
             // consumer waits for opens first.
-            if (!async) return OpenAsync(index, gate?.EnterAsync(index, async: false, token) ?? default, async: false, token);
-            ValueTask<RequestGate.Lease> entering = gate is null ? default : gate.EnterAsync(index, token);
+            if (!async) return OpenAsync(index, gate?.EnterAsync(owner.Place(index), async: false, token) ?? default, async: false, token);
+            ValueTask<RequestGate.Lease> entering = gate is null ? default : gate.EnterAsync(owner.Place(index), token);
             // Started without the token: a planning cancelled before it ran would leave nothing to await.
             return new ValueTask<FileSlot>(Task.Run(() => OpenAsync(index, entering, async: true, token).AsTask(), CancellationToken.None));
         }
@@ -515,14 +524,18 @@ public sealed class IpcDatasetReader : IDisposable, IAsyncDisposable, IDatasetBa
                 if (!owner._read[index])
                 {
                     long rows;
-                    using (RequestGate.Lease lease = gate is null ? default : await gate.EnterAsync(index, async, token).ConfigureAwait(false))
+                    using (RequestGate.Lease lease = gate is null ? default : await gate.EnterAsync(owner.Place(index), async, token).ConfigureAwait(false))
                         rows = await owner.Named(index, file.RowCountAsync(async, token)).ConfigureAwait(false);
                     file.Dispose();
                     return new FileSlot(owner, index, null, null, rows, gate);
                 }
                 plan = owner.Plan(file, index);
-                using (RequestGate.Lease lease = gate is null ? default : await gate.EnterAsync(index, async, token).ConfigureAwait(false))
+                using (RequestGate.Lease lease = gate is null ? default : await gate.EnterAsync(owner.Place(index), async, token).ConfigureAwait(false))
+                {
                     await owner.Named(index, plan.Reader.PrepareAsync(async, token)).ConfigureAwait(false);
+                    // Which batch of a stream is the last one only its messages tell, all of them (its bodies are not read for it).
+                    if (owner._options.FromEnd && file.Stream is { } stream) await owner.Named(index, stream.CountAsync(async, token)).ConfigureAwait(false);
+                }
                 return new FileSlot(owner, index, file, plan, 0, gate);
             }
             catch
@@ -548,7 +561,8 @@ public sealed class IpcDatasetReader : IDisposable, IAsyncDisposable, IDatasetBa
             // A batch passed over: its rows are counted, for the numbers of those behind it (all of them by the first one).
             if (slot.Index == owner._start.File && unit < owner._start.Batch) return new(plan, slot.Index, null, null, unit == 0 ? owner._start.Before : 0, unit);
             (IpcMessage Message, IpcBody Body) fetched;
-            using (RequestGate.Lease lease = gate is null ? default : await gate.EnterAsync(slot.Index, async, token).ConfigureAwait(false))
+            unit = slot.BatchOf(unit);
+            using (RequestGate.Lease lease = gate is null ? default : await gate.EnterAsync(owner.Place(slot.Index), async, token).ConfigureAwait(false))
                 fetched = await owner.Named(slot.Index, plan.Reader.FetchAsync(unit, async, token)).ConfigureAwait(false);
             IpcDecoded decoded = owner.Decode(plan, slot.Index, unit, fetched.Message, fetched.Body, long.MaxValue);
             Output output = owner.Finish(plan, slot.Index, unit, decoded);

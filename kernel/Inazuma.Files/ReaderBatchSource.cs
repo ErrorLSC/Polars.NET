@@ -20,7 +20,8 @@ namespace Kaminari.Inazuma.Files;
 /// <param name="options">How the dataset was opened.</param>
 /// <param name="statistics">What the files say of the dataset.</param>
 /// <param name="open">Opens a reader for a read.</param>
-internal sealed class ReaderBatchSource(string name, Schema dataset, IReadOnlyList<TableColumn>? columns, DatasetOptions options, DatasetStatistics statistics, Func<DatasetRead, IDatasetBatchReader> open)
+/// <param name="fromEnd">Whether that reader reads from the end; null: it never does.</param>
+internal sealed class ReaderBatchSource(string name, Schema dataset, IReadOnlyList<TableColumn>? columns, DatasetOptions options, DatasetStatistics statistics, Func<DatasetRead, IDatasetBatchReader> open, Func<bool>? fromEnd = null)
     : DatasetBatchSource(name, dataset, columns, options), ISourceStatistics, IColumnStatisticsSource
 {
     public FSharpOption<long>? EstimatedRows => statistics.EstimatedRows is { } rows ? FSharpOption<long>.Some(rows) : null;
@@ -31,6 +32,8 @@ internal sealed class ReaderBatchSource(string name, Schema dataset, IReadOnlyLi
         statistics.RangeOf(ColumnOf(column)) is var (least, greatest) ? FSharpOption<Tuple<LiteralValue, LiteralValue>>.Some(Tuple.Create(least, greatest)) : null;
 
     public override long? ExactRows => statistics.ExactRows;
+
+    public override bool ReadsFromEnd => fromEnd?.Invoke() == true;
 
     public override long Skips(long rows, bool fromEnd) => !fromEnd && statistics.Skips ? rows : 0;
 
@@ -50,41 +53,50 @@ internal sealed class ReaderBatchSource(string name, Schema dataset, IReadOnlyLi
         MaxDegreeOfParallelism = read.Read.Threads,
     }));
 
-    public static ReaderBatchSource Of(string name, JsonDataset dataset, IReadOnlyList<TableColumn>? columns = null) => new(name, dataset.Schema, columns, dataset.Options, new TextDatasetStatistics(dataset.Store, dataset.Files, dataset.Versions, (text, whole) => dataset.Options.Format == JsonFormat.Document ? TextDatasetStatistics.Elements(text) : TextDatasetStatistics.Lines(text, null, whole)),
-        read => dataset.OpenReader(new JsonReadOptions
+    public static ReaderBatchSource Of(string name, JsonDataset dataset, IReadOnlyList<TableColumn>? columns = null)
     {
-        Columns = read.Columns,
-        Filter = read.Filter,
-        FilterRows = read.Filter is not null,
-        MaxRows = read.Read.MostRows,
-        MaxDegreeOfParallelism = read.Read.Threads,
-        // (Columns that are members' take the keys that name them in any case, as JsonReader<T> reads a file.)
-        KeysIgnoreCase = columns is not null,
-    }));
+        TextDatasetStatistics statistics = new(dataset.Store, dataset.Files, dataset.Versions, (text, whole) => dataset.Options.Format == JsonFormat.Document ? TextDatasetStatistics.Elements(text) : TextDatasetStatistics.Lines(text, null, whole));
+        // (A line's end is one wherever it stands; of a document, or of compressed text, only what is before a place tells what is there.)
+        return new(name, dataset.Schema, columns, dataset.Options, statistics, Open, () => dataset.Options is { Format: JsonFormat.Lines, FileRowIndexColumn: null } && statistics.ArePlain);
+
+        JsonDatasetReader Open(DatasetRead read) => dataset.OpenReader(new JsonReadOptions
+        {
+            Columns = read.Columns,
+            Filter = read.Filter,
+            FilterRows = read.Filter is not null,
+            FromEnd = read.Read.FromEnd,
+            MaxRows = read.Read.MostRows,
+            MaxDegreeOfParallelism = read.Read.Threads,
+            // (Columns that are members' take the keys that name them in any case, as JsonReader<T> reads a file.)
+            KeysIgnoreCase = columns is not null,
+        });
+    }
 
     public static ReaderBatchSource Of(string name, IpcDataset dataset, IReadOnlyList<TableColumn>? columns = null) => new(name, dataset.Schema, columns, dataset.Options, new IpcDatasetStatistics(dataset),
         read => dataset.OpenReader(new IpcReadOptions
     {
         SkipRows = read.Read.SkipRows,
+        FromEnd = read.Read.FromEnd,
         Columns = read.Columns,
         Filter = read.Filter,
         FilterRows = read.Filter is not null || read.Tests.Count > 0,
         RowTests = read.Tests,
         MaxRows = read.Read.MostRows,
         MaxDegreeOfParallelism = read.Read.Threads,
-    }));
+    }), () => dataset.Options.FileRowIndexColumn is null);
 
     public static ReaderBatchSource Of(string name, OrcDataset dataset, IReadOnlyList<TableColumn>? columns = null) => new(name, dataset.Schema, columns, dataset.Options, new OrcDatasetStatistics(dataset),
         read => dataset.OpenReader(new OrcReadOptions
     {
         SkipRows = read.Read.SkipRows,
+        FromEnd = read.Read.FromEnd,
         Columns = read.Columns,
         Filter = read.Filter,
         FilterRows = read.Filter is not null || read.Tests.Count > 0,
         RowTests = read.Tests,
         MaxRows = read.Read.MostRows,
         MaxDegreeOfParallelism = read.Read.Threads,
-    }));
+    }), static () => true);
 
     public static ReaderBatchSource Of(string name, AvroDataset dataset, IReadOnlyList<TableColumn>? columns = null) => new(name, dataset.Schema, columns, dataset.Options, new AvroDatasetStatistics(dataset),
         read => dataset.OpenReader(new AvroReadOptions

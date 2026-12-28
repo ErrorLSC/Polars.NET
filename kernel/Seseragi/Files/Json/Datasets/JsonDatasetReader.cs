@@ -52,6 +52,8 @@ public sealed class JsonDatasetReader : IDisposable, IAsyncDisposable, IDatasetB
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.BatchSize);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.MaxDegreeOfParallelism);
         if (options.MaxRows is < 0) throw new ArgumentOutOfRangeException(nameof(options), "MaxRows cannot be negative.");
+        DatasetFiles.CheckFromEnd(options.FromEnd, 0, options.RowIndexColumn ?? dataset.Options.FileRowIndexColumn);
+        if (options.FromEnd && dataset.Options.Format == JsonFormat.Document) throw new ArgumentException("A JSON document is read from its start: lines alone are found from the end.", nameof(options));
         if (dataset.Options.IgnoreErrors) options = options with { IgnoreErrors = true };
         if (options.Filter is { } given) options = options with { Filter = FilterShapes.normalize(given) };
         _dataset = dataset;
@@ -112,6 +114,9 @@ public sealed class JsonDatasetReader : IDisposable, IAsyncDisposable, IDatasetB
 
     private bool Remote => DatasetLimits.Remote(_dataset.Store);
 
+    /// <summary>The place a file is read at, and the file read at a place: the files in order, or the last one first.</summary>
+    private int Place(int file) => _options.FromEnd ? _dataset.Files.Count - 1 - file : file;
+
     private async IAsyncEnumerable<RecordBatch> ReadCoreAsync(bool useAsync, [EnumeratorCancellation] CancellationToken ct)
     {
         RequestGate? gate = DatasetLimits.RequestsInFlight(_dataset.Options, Remote) is int requests ? new RequestGate(requests) : null;
@@ -139,6 +144,8 @@ public sealed class JsonDatasetReader : IDisposable, IAsyncDisposable, IDatasetB
                     if (taken.Unit is not { } unit) continue;
                     if (unit.Error is { } error)
                     {
+                        // (From the end, which line it is the ones before it are read to tell.)
+                        if (_options.FromEnd) throw InFile(file, await PlacedAsync(taken, error, useAsync, ct).ConfigureAwait(false));
                         // Past the rows still wanted the error is never met (as one file reads it): the unit read again up to
                         // them. A file only counted delivers no rows: its error stands.
                         if (left is long wanted && taken.Plan!.Filter is null && !taken.Plan.CountOnly && taken.Bytes is { } again)
@@ -176,6 +183,26 @@ public sealed class JsonDatasetReader : IDisposable, IAsyncDisposable, IDatasetB
         }
     }
 
+    /// <summary>
+    /// The error of a unit read from the end, at its line in the file: the records before it are looked at, without their columns, to count
+    /// the lines. One of those that is no record is the file's first error, and the one given.
+    /// </summary>
+    private async ValueTask<Exception> PlacedAsync(Output failed, UnitError error, bool useAsync, CancellationToken ct)
+    {
+        long lines = 0;
+        for (int unit = 0; unit < failed.Index; unit++)
+        {
+            if (await failed.Input!.GetAsync(unit, useAsync, ct).ConfigureAwait(false) is not { } bytes) break;
+            using (bytes)
+            using (JsonUnit counted = Decode(Volatile.Read(ref _counting) ?? Counting(PathOf(failed.File)), bytes, long.MaxValue))
+            {
+                if (counted.Error is { } first) return first.At(lines);
+                lines += counted.Lines;
+            }
+        }
+        return error.At(lines);
+    }
+
     // ---- one file -------------------------------------------------------------------------------------------------
 
     /// <summary>
@@ -207,7 +234,7 @@ public sealed class JsonDatasetReader : IDisposable, IAsyncDisposable, IDatasetB
     private FilePlan Plan(int index)
     {
         string path = PathOf(index);
-        if (!_read[index]) return Volatile.Read(ref _counting) ?? Counting();
+        if (!_read[index]) return Volatile.Read(ref _counting) ?? Counting(path);
         if (Volatile.Read(ref _fileColumns) is not { } fileColumns) Volatile.Write(ref _fileColumns, fileColumns = Columns());
         var (has, columns) = fileColumns;
         var (fileFilter, complete) = _shape.FileFilter(index, columns.Missing, columns.Dropped, has);
@@ -244,21 +271,21 @@ public sealed class JsonDatasetReader : IDisposable, IAsyncDisposable, IDatasetB
             return made;
         }
 
-        // Records decoded without columns (their syntax checked), counted.
-        FilePlan Counting()
-        {
-            var (settings, _, _) = Prepare(new DatasetShape.FileColumns([], [], [([], null), ([], null)]), null, false, path, rowIndex: false);
-            var made = new FilePlan(settings, null, new DatasetShape.Converted([], []), false, CountOnly: true);
-            Interlocked.CompareExchange(ref _counting, made, null);
-            return _counting!;
-        }
-
         FileColumnsOfAll Columns()
         {
             Dictionary<string, Field> has = new(StringComparer.Ordinal);
             foreach (Field field in _dataset.FileSchema.FieldsList) has.TryAdd(field.Name, field);
             return new(has, _shape.ColumnsOf(has, path, index: 0));
         }
+    }
+
+    /// <summary>The plan of records decoded without columns (their syntax checked), counted.</summary>
+    private FilePlan Counting(string path)
+    {
+        var (settings, _, _) = Prepare(new DatasetShape.FileColumns([], [], [([], null), ([], null)]), null, false, path, rowIndex: false);
+        var made = new FilePlan(settings, null, new DatasetShape.Converted([], []), false, CountOnly: true);
+        Interlocked.CompareExchange(ref _counting, made, null);
+        return _counting!;
     }
 
     private (JsonDecodeSettings Settings, RowFilter? Filter, bool Exact) Prepare(DatasetShape.FileColumns columns, ScalarExpr? filter, bool after, string path,
@@ -299,6 +326,11 @@ public sealed class JsonDatasetReader : IDisposable, IAsyncDisposable, IDatasetB
         public FilePlan? Plan => plan;
 
         public JsonUnit? Unit { get; private set; } = unit;
+
+        /// <summary>The unit's place in its file, and the file's input, kept when the unit failed (null otherwise).</summary>
+        public int Index => index;
+
+        public TextUnits? Input => slot?.Input;
 
         /// <summary>The unit's bytes, kept when it failed (null otherwise).</summary>
         public TextUnitBytes? Bytes => bytes;
@@ -345,6 +377,9 @@ public sealed class JsonDatasetReader : IDisposable, IAsyncDisposable, IDatasetB
 
         public FilePlan Plan => plan;
 
+        /// <summary>The place in the file of a unit read: in order, or (all known) the last one first.</summary>
+        public int PlaceOf(int unit) => owner._options.FromEnd ? input.Count - 1 - unit : unit;
+
         public override (int Found, bool Over) Progress
         {
             get
@@ -377,10 +412,10 @@ public sealed class JsonDatasetReader : IDisposable, IAsyncDisposable, IDatasetB
             lock (_lock) from = _foundCount;
             if (!async)
             {
-                Find(from, units, gate?.Enter(Index, cancellationToken) ?? default, cancellationToken);
+                Find(from, units, gate?.Enter(owner.Place(Index), cancellationToken) ?? default, cancellationToken);
                 return ValueTask.CompletedTask;
             }
-            ValueTask<RequestGate.Lease> entering = gate is null ? default : gate.EnterAsync(Index, cancellationToken); // in order, under the window's lock
+            ValueTask<RequestGate.Lease> entering = gate is null ? default : gate.EnterAsync(owner.Place(Index), cancellationToken); // in order, under the window's lock
             return new ValueTask(Task.Run(async () =>
             {
                 try
@@ -497,13 +532,13 @@ public sealed class JsonDatasetReader : IDisposable, IAsyncDisposable, IDatasetB
     /// </summary>
     private sealed class Units(JsonDatasetReader owner, RequestGate? gate) : IUnitSource<FileSlot, Output>
     {
-        private int _nextFile;
+        private int _nextFile; // its place
 
         public bool GroupsLeft
         {
             get
             {
-                while (_nextFile < owner._dataset.Files.Count && !owner.Needed(_nextFile)) _nextFile++;
+                while (_nextFile < owner._dataset.Files.Count && !owner.Needed(owner.Place(_nextFile))) _nextFile++;
                 return _nextFile < owner._dataset.Files.Count;
             }
         }
@@ -513,7 +548,7 @@ public sealed class JsonDatasetReader : IDisposable, IAsyncDisposable, IDatasetB
         {
             for (; _nextFile < owner._dataset.Files.Count; _nextFile++)
             {
-                if (owner.Needed(_nextFile)) return _nextFile++;
+                if (owner.Needed(owner.Place(_nextFile))) return owner.Place(_nextFile++);
             }
             return null;
         }
@@ -522,8 +557,8 @@ public sealed class JsonDatasetReader : IDisposable, IAsyncDisposable, IDatasetB
         {
             // Blocking, the open's place is asked for as it runs; asynchronously here, in file order (the gate lets
             // waiting requests in by order).
-            if (!async) return OpenAsync(index, gate?.EnterAsync(index, async: false, token) ?? default, async: false, token);
-            ValueTask<RequestGate.Lease> entering = gate is null ? default : gate.EnterAsync(index, token);
+            if (!async) return OpenAsync(index, gate?.EnterAsync(owner.Place(index), async: false, token) ?? default, async: false, token);
+            ValueTask<RequestGate.Lease> entering = gate is null ? default : gate.EnterAsync(owner.Place(index), token);
             return new ValueTask<FileSlot>(Task.Run(() => OpenAsync(index, entering, async: true, token).AsTask(), CancellationToken.None));
         }
 
@@ -541,6 +576,7 @@ public sealed class JsonDatasetReader : IDisposable, IAsyncDisposable, IDatasetB
                     input = await JsonReader.InputAsync(source, owner._dataset.Options.Format, owner._options.MemoryMap == JsonMemoryMap.Auto,
                         owner._options.UnitBytes, owner._options.MaxDegreeOfParallelism, async, token).ConfigureAwait(false);
                 }
+                if (owner._options.FromEnd && input.Count < 0) throw new NotSupportedException("A compressed file is read from its start: lines are not found from its end.");
                 return new FileSlot(owner, index, source, input, plan, gate);
             }
             catch (Exception e)
@@ -563,10 +599,11 @@ public sealed class JsonDatasetReader : IDisposable, IAsyncDisposable, IDatasetB
         /// <summary>Reads (unless found already) and decodes a unit, its batches made the dataset's; errors name the file.</summary>
         private async ValueTask<Output> ReadAsync(FileSlot slot, int unit, bool async, CancellationToken token)
         {
+            unit = slot.PlaceOf(unit);
             TextUnitBytes? bytes = slot.Take(unit);
             if (bytes is null)
             {
-                using RequestGate.Lease lease = gate is null ? default : await gate.EnterAsync(slot.Index, async, token).ConfigureAwait(false);
+                using RequestGate.Lease lease = gate is null ? default : await gate.EnterAsync(owner.Place(slot.Index), async, token).ConfigureAwait(false);
                 try
                 {
                     bytes = await slot.Input.GetAsync(unit, async, token).ConfigureAwait(false);
@@ -593,8 +630,10 @@ public sealed class JsonDatasetReader : IDisposable, IAsyncDisposable, IDatasetB
                 {
                     RecordBatch batch = decoded.Batches[k]!;
                     decoded.Batches[k] = null;
-                    decoded.Batches[k] = owner._shape.Convert(batch, plan.Converted, plan.FilterAfter, slot.Index);
+                    RecordBatch? converted = owner._shape.Convert(batch, plan.Converted, plan.FilterAfter, slot.Index);
+                    decoded.Batches[k] = converted is not null && owner._options.FromEnd ? DatasetFiles.Turned(converted, owner._options.MaxRows) : converted;
                 }
+                if (owner._options.FromEnd) decoded.Batches.Reverse();
             }
             catch
             {

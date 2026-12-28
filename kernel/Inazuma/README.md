@@ -6,7 +6,7 @@ it through its facade, `api/Kaminari`.
 
 ## What it runs
 
-* **Operators:** Scan, Filter, Project, WithColumns, Rename, Limit (rows skipped are passed over by a source that can, a file by its footer; also counted from the end: the last rows alone are held, and none where the source knows how many rows it has), SkipLast and Reverse (all rows held; the first rows of a Reverse are the last ones, held alone), HorizontalConcat (a full join by the rows' numbers), Empty, Shared (computed once), GroupBy with its having, GroupingSets (any
+* **Operators:** Scan, Filter, Project, WithColumns, Rename, Limit (rows skipped are passed over by a source that can, a file by its footer; also counted from the end: the last rows alone are held, and none where the source knows how many rows it has or is read from its end, as memory, Parquet, ORC and IPC files and uncompressed lines of JSON are), SkipLast and Reverse (all rows held; the first rows of a Reverse are the last ones, held alone), HorizontalConcat (a full join by the rows' numbers), Empty, Shared (computed once), GroupBy with its having, GroupingSets (any
   sets of up to 128 keys, with every aggregate a GroupBy has), a Project of aggregates (one row), windows in projections, filters, sort and group keys and the arguments of aggregates over all rows, Sort, Union, WithRowIndex, Distinct (keeping the first or any of equal rows), Join
   of every kind on any number of keys.
 * **Aggregates:** Len, Count (also of distinct values), Sum and SumOrNull of numbers, booleans, decimals (exact, a total checked against 38
