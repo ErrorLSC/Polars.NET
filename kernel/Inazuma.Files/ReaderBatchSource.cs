@@ -78,7 +78,8 @@ internal sealed class ReaderBatchSource(string name, Schema dataset, IReadOnlyLi
         SkipRows = read.Read.SkipRows,
         Columns = read.Columns,
         Filter = read.Filter,
-        FilterRows = read.Filter is not null,
+        FilterRows = read.Filter is not null || read.Tests.Count > 0,
+        RowTests = read.Tests,
         MaxRows = read.Read.MostRows,
         MaxDegreeOfParallelism = read.Read.Threads,
     }));

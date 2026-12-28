@@ -184,11 +184,15 @@ if (args[1] is "tpch" or "sql")
     // sql: the queries of the file QUERIES, one a line, over the tables of the folder TABLES.
     bool own = args[1] is "sql";
     string tables = Environment.GetEnvironmentVariable(own ? "TABLES" : "TPCH_DATA"), texts = Path.Combine(data, "..", "tpch-sql"), outTo = Environment.GetEnvironmentVariable("TPCH_OUT");
+    // ORC=1: the folder's ORC files, always read from the files.
+    bool orcs = Environment.GetEnvironmentVariable("ORC") is not null;
+    string pattern = orcs ? "*.orc" : "*.parquet";
+    IBatchSource Opened(string f) => orcs ? Kaminari.Inazuma.Files.ReaderBatchSource.Of(Path.GetFileNameWithoutExtension(f), Kaminari.Seseragi.Files.Orc.OrcDataset.Open(f)) : Kaminari.Inazuma.Files.ParquetBatchSource.Open(f);
     SqlCatalog catalog = new();
-    foreach (string f in Directory.GetFiles(tables, "*.parquet").Order())
+    foreach (string f in Directory.GetFiles(tables, pattern).Order())
     {
         // FILES=1: read from the files by each run, their pages in the system's cache.
-        if (Environment.GetEnvironmentVariable("FILES") is not null) { catalog.Register(Path.GetFileNameWithoutExtension(f), Kaminari.Inazuma.Files.ParquetBatchSource.Open(f)); continue; }
+        if (orcs || Environment.GetEnvironmentVariable("FILES") is not null) { catalog.Register(Path.GetFileNameWithoutExtension(f), Opened(f)); continue; }
         using ParquetFile file = ParquetFile.Open(f);
         using ParquetReader reader = file.OpenReader();
         List<RecordBatch> batches = [.. reader.ReadBatches()];
@@ -213,7 +217,7 @@ if (args[1] is "tpch" or "sql")
                 for (int i = 0; i < 9; i++)
                 {
                     SqlCatalog opened = new();
-                    foreach (string f in Directory.GetFiles(tables, "*.parquet").Order()) opened.Register(Path.GetFileNameWithoutExtension(f), Kaminari.Inazuma.Files.ParquetBatchSource.Open(f));
+                    foreach (string f in Directory.GetFiles(tables, pattern).Order()) opened.Register(Path.GetFileNameWithoutExtension(f), Opened(f));
                     long t = Stopwatch.GetTimestamp(); SqlFrontend.Plan(opened, Backend.Instance, text); anew.Add(Stopwatch.GetElapsedTime(t).TotalMilliseconds);
                 }
                 anew.Sort(); sum += anew[4]; logs += Math.Log(anew[4]); ran++;
