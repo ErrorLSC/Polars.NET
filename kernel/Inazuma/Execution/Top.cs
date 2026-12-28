@@ -14,6 +14,7 @@ namespace Kaminari.Inazuma.Execution;
 /// as many as asked for, then all but the first are dropped. The last one left is a bound: a row whose first key is behind
 /// its own is not kept at all. Where that key is a number the threads share what they know (<see cref="FirstImages"/>): the bound
 /// is that of the rows all of them saw. Each row has its place among all with it, by which tied ones are told apart.
+/// By one key alone a thread that has as many rows as asked for needs no other that ties with the last of them: its rows come in their order, so that one is behind.
 /// Of a sort that asks for the last rows they are the first by every key turned round, the places too.
 /// </summary>
 internal sealed unsafe class TopGathering : IPartialGathering
@@ -32,6 +33,7 @@ internal sealed unsafe class TopGathering : IPartialGathering
     private FilterProgram? _bound; // of the first key: what may still be among the first rows
     private ulong _boundImage = ulong.MaxValue; // what it was made of, where the threads share theirs
     private readonly FirstImages? _first; // theirs
+    private ulong? _last; // of this thread's rows the last one asked for, where a row that ties with it is behind it
     private readonly NativeArray<ulong> _images = new(); // of rows kept, not told to the others yet
     private int _untold;
 
@@ -62,7 +64,7 @@ internal sealed unsafe class TopGathering : IPartialGathering
         _row += length;
         int kept = length;
         Span<ulong> isTrue = default;
-        if (_first is not null && _first.Bound is var least && least != _boundImage) (_boundImage, _bound) = (least, Bound(least));
+        if (_first is not null && _first.Bound is var least && least != _boundImage && !(_last <= least)) (_boundImage, _bound) = (least, Bound(least));
         if (_bound is not null)
         {
             isTrue = scratch.RentMask(length);
@@ -100,12 +102,13 @@ internal sealed unsafe class TopGathering : IPartialGathering
     private FilterProgram Bound(ulong image)
     {
         IArrowType type = _columns[_keys[0]].Type;
-        return Bound(type, OrderedPrefix.Value(image, StorageTypes.Of(type), _orders[0].Descending), _orders[0]);
+        return Bound(type, OrderedPrefix.Value(image, StorageTypes.Of(type), _orders[0].Descending), _orders[0], alone: false);
     }
 
-    private static FilterProgram Bound(IArrowType type, StoredScalar value, SortKey order)
+    // (With alone, not one equal to it.)
+    private static FilterProgram Bound(IArrowType type, StoredScalar value, SortKey order, bool alone)
     {
-        FilterNode node = new FilterNode.Compare(0, order.Descending ? CompareOp.GtEq : CompareOp.LtEq, value);
+        FilterNode node = new FilterNode.Compare(0, (order.Descending, alone) switch { (true, true) => CompareOp.Gt, (true, false) => CompareOp.GtEq, (false, true) => CompareOp.Lt, _ => CompareOp.LtEq }, value);
         if (order.NullsFirst) node = new FilterNode.Or([new FilterNode.IsNull(0), node]);
         return FilterProgram.Create([new FilterColumn(["key"], type)], node);
     }
@@ -122,7 +125,7 @@ internal sealed unsafe class TopGathering : IPartialGathering
         {
             // Long strings are copied: a few rows do not hold those dropped.
             for (int c = 0; c < first.Length; c++) first[c] = ArrowTake.Take(batch.Column(c), order.AsSpan(0, rows), shareViewData: false);
-            if (rows == _most && _first is null) _bound = Bound(first[_keys[0]], rows - 1, _orders[0]);
+            if (rows == _most) Bind(first[_keys[0]], rows - 1);
         }
         catch
         {
@@ -133,11 +136,31 @@ internal sealed unsafe class TopGathering : IPartialGathering
         _count = rows;
     }
 
+    // What the last of the rows asked for tells of those to come.
+    private void Bind(IArrowArray key, int row)
+    {
+        bool alone = _keys.Length == 3 && !_sort.OfEnd;
+        if (_first is null)
+        {
+            _bound = Bound(key, row, _orders[0], alone);
+            return;
+        }
+        IArrowType type = _columns[_keys[0]].Type;
+        StorageType storage = StorageTypes.Of(type);
+        if (!alone || key.IsNull(row) || !OrderedPrefix.HasValue(storage)) return; // (a number of 128 bits may be another than its image says)
+        using BlockScratch scratch = new();
+        using ArrowBlocks last = new();
+        last.Open([key]);
+        Span<ulong> image = stackalloc ulong[1];
+        OrderedPrefix.Write(BlockKernels.Flatten(last.Block(0, row, 1, scratch), storage, scratch), _orders[0], image);
+        if (image[0] <= _first.Bound) (_last, _bound) = (image[0], Bound(type, OrderedPrefix.Value(image[0], storage, _orders[0].Descending), _orders[0], alone));
+    }
+
     /// <summary>The rows whose string is not behind that of <paramref name="row"/>; null where every row may be before it, or for values not worth a bound (two booleans).</summary>
-    private static FilterProgram? Bound(IArrowArray key, int row, SortKey order)
+    private static FilterProgram? Bound(IArrowArray key, int row, SortKey order, bool alone)
     {
         if (key is not (BinaryViewArray or BinaryArray)) return null;
-        if (!key.IsNull(row)) return Bound(key.Data.DataType, StoredScalar.Bytes(ArrowBytes.Of(key, row).ToArray()), order);
+        if (!key.IsNull(row)) return Bound(key.Data.DataType, StoredScalar.Bytes(ArrowBytes.Of(key, row).ToArray()), order, alone);
         // Nulls last: anything is before it.
         return order.NullsFirst ? FilterProgram.Create([new FilterColumn(["key"], key.Data.DataType)], new FilterNode.IsNull(0)) : null;
     }
