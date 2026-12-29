@@ -4,6 +4,7 @@ using System.Numerics;
 using Apache.Arrow.Types;
 using Kaminari.Inazuma.Binding;
 using Kaminari.Samidare.IR;
+using Kaminari.Sazanami.Arrow.TypeSystem;
 using Kaminari.Sazanami.Blocks;
 using Kaminari.Sazanami.Expressions;
 using Kaminari.Sazanami.Filters;
@@ -139,6 +140,7 @@ internal sealed unsafe class TextCastStep(int target, int source, IArrowType typ
             BooleanType => $"{text} is no {name}: true / false, t / f, yes / no, y / n and 1 / 0 convert ({OrNull})",
             TimeType => $"{text} is no time of day: HH:mm, and :ss with a fraction of up to seven digits behind it, converts, as 13:45 or 13:45:56.789 ({OrNull})",
             Date32Type or TimestampType => $"{text} is no {name}: ISO 8601 text converts, as 2024-02-29 or 2024-02-29 13:45:56.789 ({OrNull})",
+            _ when ArrowTypes.IsUuid(type) => $"{text} is no UUID: 32 hexadecimal digits convert, as 47183823-2574-4bfd-b411-99ed177d3e43 ({OrNull})",
             _ => $"{text} is no number ({OrNull})",
         };
     }

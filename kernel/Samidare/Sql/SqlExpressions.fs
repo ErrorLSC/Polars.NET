@@ -7,6 +7,10 @@ open System.Text.RegularExpressions
 open Kaminari.Samidare.IR
 open Kaminari.Sazanami.Text
 
+/// The calls of functions that give another value each time, counted: each written is a function of its own.
+module internal SqlRandom =
+    let mutable places = 0L
+
 /// A bound expression: the IR expression and its SQL type.
 type internal SqlValue = { Expr: ScalarExpr; Type: LogicalType }
 
@@ -146,7 +150,7 @@ module internal SqlExpressions =
               "sin"; "cos"; "tan"; "asin"; "acos"; "atan"; "atan2"; "sinh"; "cosh"; "tanh"
               "date_trunc"; "date_part"; "datepart"; "date_diff"; "datediff"; "last_day"
               "year"; "quarter"; "month"; "day"; "dayofmonth"; "dayofweek"; "dayofyear"; "hour"; "minute"; "second"; "isodow"
-              "strftime"; "strptime"; "try_strptime"; "make_date"; "make_time"; "make_timestamp"
+              "gen_random_uuid"; "uuid"; "strftime"; "strptime"; "try_strptime"; "make_date"; "make_time"; "make_timestamp"
               "week"; "weekofyear"; "isoyear"; "yearweek"; "decade"; "century"; "millennium"; "millisecond"; "microsecond"; "epoch"; "epoch_ms"
               "if"; "dayname"; "monthname"; "lcase"; "ucase"; "prefix"; "suffix"; "bit_length"; "cot"; "isinf"; "isfinite"
               "array_length"; "len"; "list_contains"; "array_contains"; "list_has"; "list_slice"; "array_slice"; "list_reverse"; "array_reverse"
@@ -258,11 +262,15 @@ module internal SqlExpressions =
     /// A string literal read as a date or a timestamp, for an implicit cast (`d_date > '2000-01-01'`).
     /// A date or a timestamp literal read by the ISO 8601 forms, as a cast of text reads it (ScalarFunction.StrIsoTemporal):
     /// a date, or a date and a time after `T` or a space, seconds and their fraction optional; a date is the date of
-    /// such text. A time of day is one alone. None when the text is neither.
+    /// such text. A time of day is one alone. So is a UUID read, as a cast of text reads it. None when the text is neither.
     let private tryParseTemporal (text: string) (target: LogicalType) : LiteralValue option =
         // (By the reader of the engine's casts, so that a text written in the query and one of a row say the same.)
         let bytes = Encoding.UTF8.GetBytes(text.Trim())
-        if SqlTypes.classify target = SqlTypeClass.Time then
+        if SqlTypes.classify target = SqlTypeClass.Uuid then
+            match Kaminari.Sazanami.Blocks.TextBlocks.TryReadUuid(ReadOnlySpan bytes) with
+            | true, uuid -> Some(LiteralValue.Uuid uuid)
+            | _ -> None
+        elif SqlTypes.classify target = SqlTypeClass.Time then
             match IsoTemporal.TryReadClock(ReadOnlySpan bytes) with
             | true, nanos -> Some(LiteralValue.TimeOnly(TimeOnly(nanos / TimeSpan.NanosecondsPerTick)))
             | _ -> None
@@ -279,6 +287,7 @@ module internal SqlExpressions =
         | Some value, _ -> value
         | None, SqlTypeClass.Date -> fail binder span $"'{text}' is not a date" (Some "Write dates as 'YYYY-MM-DD' (a time after it is dropped).")
         | None, SqlTypeClass.Time -> fail binder span $"'{text}' is not a time of day" (Some "Write times as 'HH:MM' or 'HH:MM:SS.ffffff', from 00:00 to before 24:00.")
+        | None, SqlTypeClass.Uuid -> fail binder span $"'{text}' is not a UUID" (Some "A UUID is 32 hexadecimal digits, as '47183823-2574-4bfd-b411-99ed177d3e43'.")
         | None, _ -> fail binder span $"'{text}' is not a timestamp" (Some "Write timestamps as 'YYYY-MM-DD HH:MM:SS'.")
 
     /// Text without its leading and trailing white space, as SQL reads a number or a date from it.
@@ -430,9 +439,9 @@ module internal SqlExpressions =
             match v.Expr, SqlTypes.classify target with
             | ScalarExpr.Literal(LiteralValue.Null _), _ -> nullOf target
             | literal, _ when (widenLiteral literal target).IsSome -> value (widenLiteral literal target).Value target
-            | ScalarExpr.Literal(LiteralValue.String text), (SqlTypeClass.Date | SqlTypeClass.Time | SqlTypeClass.Timestamp) ->
+            | ScalarExpr.Literal(LiteralValue.String text), (SqlTypeClass.Date | SqlTypeClass.Time | SqlTypeClass.Timestamp | SqlTypeClass.Uuid) ->
                 value (lit (parseTemporal binder span text target)) target
-            | _, (SqlTypeClass.Date | SqlTypeClass.Time | SqlTypeClass.Timestamp) when SqlTypes.classify v.Type = SqlTypeClass.String ->
+            | _, (SqlTypeClass.Date | SqlTypeClass.Time | SqlTypeClass.Timestamp | SqlTypeClass.Uuid) when SqlTypes.classify v.Type = SqlTypeClass.String ->
                 value (ScalarExprOps.checkedCast target ScalarExprOps.unguarded (trimmed v.Expr)) target
             | _, SqlTypeClass.List y when (match SqlTypes.classify v.Type with SqlTypeClass.List _ -> true | _ -> false) ->
                 let x = match SqlTypes.classify v.Type with SqlTypeClass.List x -> x | _ -> y
@@ -981,6 +990,7 @@ module internal SqlExpressions =
             | SqlLiteral.Boolean b -> boolLit b
             | SqlLiteral.Null -> nullOf LogicalTypes.Null
             | SqlLiteral.Typed("DATE", text) -> value (lit (parseTemporal binder span text LogicalTypes.Date)) LogicalTypes.Date
+            | SqlLiteral.Typed("UUID", text) -> value (lit (parseTemporal binder span text LogicalTypes.Uuid)) LogicalTypes.Uuid
             | SqlLiteral.Typed("TIME", text) -> value (lit (parseTemporal binder span text LogicalTypes.Time)) LogicalTypes.Time
             | SqlLiteral.Typed("TIMESTAMP", text) -> value (lit (parseTemporal binder span text LogicalTypes.Datetime)) LogicalTypes.Datetime
             | SqlLiteral.Typed(typeName, _) -> fail binder span $"{typeName} literals are not supported" None
@@ -2515,9 +2525,9 @@ module internal SqlExpressions =
             else value (ScalarExprOps.checkedNarrow target ScalarExprOps.unguarded whole) target
         let converted (e: ScalarExpr) = if isTry then lenient e else value (ScalarExprOps.checkedCast target ScalarExprOps.unguarded e) target
         match v.Expr, SqlTypes.classify v.Type, SqlTypes.classify target with
-        | ScalarExpr.Literal(LiteralValue.String text), _, (SqlTypeClass.Date | SqlTypeClass.Time | SqlTypeClass.Timestamp) when isTry ->
+        | ScalarExpr.Literal(LiteralValue.String text), _, (SqlTypeClass.Date | SqlTypeClass.Time | SqlTypeClass.Timestamp | SqlTypeClass.Uuid) when isTry ->
             value (lit (tryParseTemporal text target |> Option.defaultValue (LiteralValue.Null target))) target
-        | ScalarExpr.Literal(LiteralValue.String text), _, (SqlTypeClass.Date | SqlTypeClass.Time | SqlTypeClass.Timestamp) ->
+        | ScalarExpr.Literal(LiteralValue.String text), _, (SqlTypeClass.Date | SqlTypeClass.Time | SqlTypeClass.Timestamp | SqlTypeClass.Uuid) ->
             value (lit (parseTemporal binder operandSpan text target)) target
         | _ when v.Type.Display = target.Display || SqlTypes.sameNested v.Type target -> v
         | ScalarExpr.Literal _, SqlTypeClass.Null, SqlTypeClass.Struct _ -> nullOf target
@@ -2569,6 +2579,8 @@ module internal SqlExpressions =
         | _, SqlTypeClass.Time, SqlTypeClass.Time -> exact
         | _, SqlTypeClass.Time, _ when SqlTypes.classify target <> SqlTypeClass.String ->
             fail binder span $"Cannot cast TIME to {SqlTypes.display target}" (Some "Its seconds since midnight are EXTRACT(EPOCH FROM t); a date and a time of day are a timestamp: d + t.")
+        | _, SqlTypeClass.Uuid, _ when SqlTypes.classify target <> SqlTypeClass.String -> fail binder span $"Cannot cast UUID to {SqlTypes.display target}" (Some "It is cast to VARCHAR.")
+        | _, _, SqlTypeClass.Uuid -> fail binder span $"Cannot cast {SqlTypes.display v.Type} to UUID" (Some "Texts are cast to one; gen_random_uuid() makes one.")
         | _, _, SqlTypeClass.Time ->
             fail binder span $"Cannot cast {SqlTypes.display v.Type} to TIME" (Some "Texts ('10:30:00') and timestamps are cast to a time of day; make_time(h, m, s) makes one of numbers.")
         | _, _, SqlTypeClass.String
@@ -3273,6 +3285,11 @@ module internal SqlExpressions =
             let parts = List.init 3 (fun i -> whole binder call.Arguments.[i].Span $"Argument {i + 1} of make_date()" args.[i])
             let date = fn ScalarFunction.DtFromParts (parts |> List.map (fun p -> fn ScalarFunction.NarrowOrNull [ p ] LogicalTypes.Int32)) LogicalTypes.Date
             value (fn (ScalarFunction.RequirePresent "make_date({}, {}, {}): there is no such date from year 1 to 9999") (date :: parts @ [ ScalarExprOps.unguarded ]) LogicalTypes.Date) LogicalTypes.Date
+        | "gen_random_uuid"
+        | "uuid" ->
+            // Another one for each row, and for each place it is written at.
+            arity [ 0 ]
+            value (fn (ScalarFunction.RandomUuid(Threading.Interlocked.Increment(&SqlRandom.places))) [] LogicalTypes.Uuid) LogicalTypes.Uuid
         | "make_time"
         | "make_timestamp" ->
             // The time of an hour, a minute and the seconds, whole or not; the timestamp of a year, a month and a day before them.

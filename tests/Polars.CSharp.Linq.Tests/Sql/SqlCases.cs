@@ -792,6 +792,32 @@ public static class SqlCases
         "SELECT id FROM clock WHERE c > (SELECT min(c) FROM clock) AND c IN (SELECT s::TIME FROM clock WHERE id < 6) ORDER BY id",
     ];
 
+    /// <summary>UUIDs (Inazuma's alone): read from files and texts, compared, joined, grouped, sorted and put together.</summary>
+    public static TheoryData<string> Uuids =>
+    [
+        "SELECT UUID '47183823-2574-4bfd-b411-99ed177d3e43' AS a, '4718382325744BFDB41199ED177D3E43'::UUID AS b, TRY_CAST('x' AS UUID) AS c, CAST(NULL AS UUID) AS d, UUID '{47183823-2574-4bfd-b411-99ed177d3e43}'::VARCHAR AS e",
+        "SELECT id, u, u::VARCHAR AS a, TRY_CAST(s AS UUID) AS b, TRY_CAST(s AS UUID) = u AS c, u IS NULL AS d FROM uuids ORDER BY id",
+        "SELECT id FROM uuids WHERE u = '47183823-2574-4bfd-b411-99ed177d3e43' ORDER BY id",
+        "SELECT id FROM uuids WHERE u <> UUID '47183823-2574-4bfd-b411-99ed177d3e43' ORDER BY id",
+        "SELECT id FROM uuids WHERE u > '47183823-2574-4bfd-b411-99ed177d3e42' ORDER BY id",
+        "SELECT id FROM uuids WHERE u BETWEEN '23381847-7425-fd4b-b411-99ed177d3e43' AND UUID '47183823-2574-4bfd-b411-99ed177d3e42' ORDER BY id",
+        "SELECT id FROM uuids WHERE u IN ('00000000-0000-0000-0000-000000000001', UUID '47183823-2574-4bfd-b411-99ed177d3e43') ORDER BY id",
+        "SELECT id FROM uuids WHERE u NOT IN ('00000000-0000-0000-0000-000000000001', '47183823-2574-4bfd-b411-99ed177d3e43') ORDER BY id",
+        "SELECT id FROM uuids WHERE u IS DISTINCT FROM '47183823-2574-4bfd-b411-99ed177d3e43' ORDER BY id",
+        "SELECT u, count(*) AS n, max(id) AS m FROM uuids GROUP BY u ORDER BY u",
+        "SELECT id, u FROM uuids ORDER BY u DESC NULLS LAST, id",
+        "SELECT min(u) AS a, max(u) AS b, count(DISTINCT u) AS c, arg_max(id, u) AS d, min(u) FILTER (WHERE id > 100) AS e FROM uuids",
+        "SELECT id % 2 AS k, min(u) AS a, max(u) AS b, list(u ORDER BY id) FILTER (WHERE u IS NOT NULL) AS c FROM uuids GROUP BY 1 ORDER BY 1",
+        "SELECT a.id, b.id AS other FROM uuids a JOIN uuids b ON a.u = b.u ORDER BY 1, 2",
+        "SELECT a.id, b.id AS other FROM uuids a LEFT JOIN (SELECT * FROM uuids WHERE id > 4) b ON a.u = b.u ORDER BY 1, 2",
+        "SELECT id, coalesce(u, '00000000-0000-0000-0000-000000000009') AS a, CASE WHEN id > 3 THEN u ELSE UUID '10000000-0000-0000-0000-000000000009' END AS b, nullif(u, '47183823-2574-4bfd-b411-99ed177d3e43') AS c, greatest(u, UUID '30000000-0000-0000-0000-000000000009') AS d FROM uuids ORDER BY id",
+        "SELECT u FROM uuids UNION SELECT TRY_CAST(s AS UUID) FROM uuids ORDER BY 1",
+        "SELECT id, lag(u) OVER (ORDER BY id) AS a, max(u) OVER (ORDER BY id) AS b, row_number() OVER (PARTITION BY u ORDER BY id) AS c, dense_rank() OVER (ORDER BY u) AS d FROM uuids ORDER BY id",
+        "SELECT id FROM uuids WHERE u IN (SELECT TRY_CAST(s AS UUID) FROM uuids WHERE s <> 'none') ORDER BY id",
+        "SELECT DISTINCT u, u = '00000000-0000-0000-0000-000000000001' AS a FROM uuids ORDER BY u",
+        "SELECT id, [u, '47183823-2574-4bfd-b411-99ed177d3e43'::UUID][2] AS a, list_contains([u], UUID '47183823-2574-4bfd-b411-99ed177d3e43') AS b FROM uuids ORDER BY id",
+    ];
+
     /// <summary>The bits of integers (Inazuma's alone): put together, turned round, moved, counted, over the rows of a group and of a window; what binds before what.</summary>
     public static TheoryData<string> Bits =>
     [

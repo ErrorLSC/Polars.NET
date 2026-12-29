@@ -997,7 +997,7 @@ module internal SqlParser =
             | SqlTokenKind.Word when this.IsWord "NULL" -> literal SqlLiteral.Null
             | SqlTokenKind.Word when this.IsWord "TRUE" -> literal (SqlLiteral.Boolean true)
             | SqlTokenKind.Word when this.IsWord "FALSE" -> literal (SqlLiteral.Boolean false)
-            | SqlTokenKind.Word when (this.IsWord "DATE" || this.IsWord "TIME" || this.IsWord "TIMESTAMP"
+            | SqlTokenKind.Word when (this.IsWord "DATE" || this.IsWord "TIME" || this.IsWord "TIMESTAMP" || (this.IsWord "UUID" && not dialect.IsSpark)
                                       || (dialect.IsSpark && (this.IsWord "TIMESTAMP_NTZ" || this.IsWord "TIMESTAMP_LTZ")))
                                      && this.PeekAt(1).Kind = SqlTokenKind.String ->
                 let typeName = this.Advance().Text.ToUpperInvariant()

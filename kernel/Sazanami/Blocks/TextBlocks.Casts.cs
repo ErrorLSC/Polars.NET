@@ -11,18 +11,19 @@ namespace Kaminari.Sazanami.Blocks;
 // Values as text and text as values: what a cast to and from strings does (SEMANTICS.md, Casts).
 internal static unsafe partial class TextBlocks
 {
-    /// <summary>Whether <see cref="Shown"/> writes values of <paramref name="type"/>: booleans, numbers, dates, times of day and times without a zone.</summary>
+    /// <summary>Whether <see cref="Shown"/> writes values of <paramref name="type"/>: booleans, numbers, dates, times of day, times without a zone and UUIDs.</summary>
     public static bool Shows(IArrowType type) =>
-        type is BooleanType or IntegerType or HalfFloatType or FloatType or DoubleType or Decimal128Type { Scale: >= 0 } or Date32Type or TimeType or TimestampType { Timezone: null or "" };
+        type is BooleanType or IntegerType or HalfFloatType or FloatType or DoubleType or Decimal128Type { Scale: >= 0 } or Date32Type or TimeType or TimestampType { Timezone: null or "" }
+        || ArrowTypes.IsUuid(type);
 
-    /// <summary>Whether <see cref="Read"/> reads values of <paramref name="type"/>: booleans, numbers but half floats, dates, times of day and times without a zone.</summary>
+    /// <summary>Whether <see cref="Read"/> reads values of <paramref name="type"/>: booleans, numbers but half floats, dates, times of day, times without a zone and UUIDs.</summary>
     public static bool Reads(IArrowType type) => type is not HalfFloatType && Shows(type);
 
     /// <summary>
     /// Each value of <paramref name="type"/> as text: <c>true</c> and <c>false</c>; an integer as its digits behind a <c>-</c>; a decimal with
     /// all the places of its scale; a floating number as its shortest digits that read back as it (<see cref="FloatText.Shortest{T}"/>;
     /// <c>NaN</c>, <c>inf</c>, <c>-inf</c>); a date as <c>yyyy-MM-dd</c>; a time as its date, a space and <c>HH:mm:ss</c>, then the
-    /// fraction of the second without zeros at its end, where it has one; a time of day as such a time without its date. With <paramref name="room"/> long ones lie there, else in the scratch.
+    /// fraction of the second without zeros at its end, where it has one; a time of day as such a time without its date; a UUID as 32 hexadecimal digits in lower case, 8-4-4-4-12. With <paramref name="room"/> long ones lie there, else in the scratch.
     /// </summary>
     public static ColumnBlock Shown(in ColumnBlock values, IArrowType type, BlockScratch scratch, TextRoom? room = null) => type switch
     {
@@ -43,6 +44,7 @@ internal static unsafe partial class TextBlocks
         Time32Type time => EachShown<int, Clock<int>>(values, new(ArrowTypes.UnitsPerSecond(time.Unit)), scratch, room),
         Time64Type time => EachShown<long, Clock<long>>(values, new(ArrowTypes.UnitsPerSecond(time.Unit)), scratch, room),
         TimestampType { Timezone: null or "" } time => EachShown<long, Moment>(values, new(ArrowTypes.UnitsPerSecond(time.Unit)), scratch, room),
+        _ when ArrowTypes.IsUuid(type) => UuidsShown(values, 'D', scratch, room),
         _ => throw new ArgumentException($"{type.Name} values are not written as text."),
     };
 
@@ -233,7 +235,7 @@ internal static unsafe partial class TextBlocks
     /// a floating number as <see cref="FastDouble"/> reads it, to the nearest value (<c>inf</c>, <c>infinity</c>,
     /// <c>nan</c> in any case); a boolean <c>true</c> / <c>false</c>, <c>t</c> / <c>f</c>, <c>yes</c> / <c>no</c>, <c>y</c> / <c>n</c>, <c>1</c> / <c>0</c> in any case; a time
     /// <c>yyyy-MM-dd</c> alone, or with <c>T</c> or a space and <c>HH:mm[:ss[.f]]</c> (seven digits of a fraction at most, those finer than
-    /// the unit dropped) and no offset; a date the date of such a time; a time of day <c>HH:mm[:ss[.f]]</c>, its fraction as that one's. In <paramref name="failed"/> the rows whose string is not null and
+    /// the unit dropped) and no offset; a date the date of such a time; a time of day <c>HH:mm[:ss[.f]]</c>, its fraction as that one's; a UUID 32 hexadecimal digits in any case, 8-4-4-4-12 or without a hyphen, in braces or none. In <paramref name="failed"/> the rows whose string is not null and
     /// is no such value (they hold a zero), or null when there is none.
     /// </summary>
     public static ColumnBlock Read(in ColumnBlock texts, IArrowType type, BlockScratch scratch, out ulong* failed) => type switch
@@ -254,6 +256,7 @@ internal static unsafe partial class TextBlocks
         Time32Type time => ReadOf<int, ClockRead<int>>(texts, new(1_000_000_000 / ArrowTypes.UnitsPerSecond(time.Unit)), scratch, out failed),
         Time64Type time => ReadOf<long, ClockRead<long>>(texts, new(1_000_000_000 / ArrowTypes.UnitsPerSecond(time.Unit)), scratch, out failed),
         TimestampType { Timezone: null or "" } time => ReadOf<long, MomentRead>(texts, new(1_000_000_000 / ArrowTypes.UnitsPerSecond(time.Unit)), scratch, out failed),
+        _ when ArrowTypes.IsUuid(type) => ReadUuids(texts, scratch, out failed),
         _ => throw new ArgumentException($"{type.Name} values are not read from text."),
     };
 

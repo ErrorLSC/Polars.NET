@@ -174,6 +174,7 @@ internal static class Tables
         ListArray a => (object?[])[.. Enumerable.Range(a.ValueOffsets[i], a.GetValueLength(i)).Select(j => Value(a.Values, j))],
         FixedSizeListArray { Data.DataType: Apache.Arrow.Types.FixedSizeListType { ListSize: var size } } a => (object?[])[.. Enumerable.Range((a.Offset + i) * size, size).Select(j => Value(a.Values, j))],
         StructArray a => (object?[])[.. a.Fields.Select(f => Value(f, i))],
+        Apache.Arrow.Arrays.FixedSizeBinaryArray a => new Guid(a.GetBytes(i), bigEndian: true),
         _ => throw new NotSupportedException(array.Data.DataType.Name),
     };
 }

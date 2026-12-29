@@ -1,6 +1,7 @@
 using Apache.Arrow.Types;
 using Kaminari.Inazuma.Execution;
 using Kaminari.Samidare.IR;
+using Kaminari.Sazanami.Arrow.TypeSystem;
 using Kaminari.Sazanami.Blocks;
 using Kaminari.Sazanami.Expressions;
 using Kaminari.Sazanami.Kernels;
@@ -96,7 +97,8 @@ internal sealed partial class ExpressionBinder
     }
 
     /// <summary>Whether values of a type are looked up among listed ones (<see cref="Placed"/>): those equal are stored alike. (Of booleans there are two: tested as they are.)</summary>
-    private static bool IsPlaced(IArrowType type) => type is IntegerType or StringType or StringViewType or Date32Type or Date64Type or TimestampType or Time32Type or Time64Type or Decimal128Type;
+    private static bool IsPlaced(IArrowType type) => type is IntegerType or StringType or StringViewType or Date32Type or Date64Type or TimestampType or Time32Type or Time64Type or Decimal128Type
+        || ArrowTypes.IsUuid(type);
 
     /// <summary>
     /// A register with the number of the values the expressions <paramref name="of"/> have on a row, among the <paramref name="tuples"/> (a value for each expression,

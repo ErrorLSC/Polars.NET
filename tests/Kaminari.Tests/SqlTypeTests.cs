@@ -1,10 +1,14 @@
+using Apache.Arrow;
+using Apache.Arrow.Types;
 using Kaminari.Linq;
 using Kaminari.Samidare.Sql;
+using Kaminari.Sazanami.Arrow.Builders;
+using Kaminari.Seseragi.Files.Parquet;
 using SqlCatalog = Kaminari.Sql.SqlCatalog;
 
 namespace Kaminari.Tests;
 
-/// <summary>Times of day in SQL, over rows and parameters of .NET's types. (What DuckDB says of them: <c>SqlCases</c>.)</summary>
+/// <summary>Times of day and UUIDs in SQL, over rows and parameters of .NET's types. (What DuckDB says of them: <c>SqlCases</c>.)</summary>
 public sealed class SqlTypeTests
 {
     public sealed record Shift(int Id, TimeOnly Start, TimeOnly? End, DateTime At, string? Text);
@@ -86,5 +90,153 @@ public sealed class SqlTypeTests
         Assert.Contains("The text '5:30' is no time of day", Assert.Throws<InvalidCastException>(() => Ids("substr(text, 2) = start")).Message);
         Assert.Contains("make_time(24, 0, 1.5): there is no such time of day", Assert.Throws<InvalidOperationException>(() => Ids("make_time(24, id, 1.5) = start")).Message);
         Assert.Empty(Ids("TRY_CAST(substr(text, 2) AS TIME) = start"));
+    }
+
+    public sealed record Visit(int Id, Guid User, Guid? Parent, string? Text, List<Guid> Others);
+
+    // Guids whose order by .NET's own bytes is another than theirs.
+    private static readonly Visit[] Visits =
+    [
+        .. Enumerable.Range(0, 60).Select(static i => new Visit(i, Uuid(i % 20), i % 5 == 0 ? null : Uuid(i % 7), i % 4 == 0 ? null : Uuid(i % 20).ToString(i % 2 == 0 ? "D" : "N").ToUpperInvariant(), [Uuid(i)])),
+    ];
+
+    private static Guid Uuid(int i) => new(i * 0x01020304 ^ (i << 28), (short)(i * 259), (short)(i * 517), [(byte)(i * 37), 2, 3, 4, 5, 6, 7, (byte)i]);
+
+    private static SqlCatalog Visited()
+    {
+        SqlCatalog catalog = new();
+        catalog.Add("visits", Visits.AsQuery());
+        catalog.Add("some", Visits.AsQuery().Where(static v => v.Id < 30).Select(static v => new { v.Id, v.User }));
+        return catalog;
+    }
+
+    private static List<int> VisitsWhere(string condition, params ReadOnlySpan<(string, object?)> parameters) => Visited().Query("SELECT id FROM visits WHERE " + condition + " ORDER BY id", parameters).ToList<int>();
+
+    private static IEnumerable<int> VisitsOf(Func<Visit, bool> condition) => Visits.Where(condition).Select(static v => v.Id);
+
+    [Fact]
+    public void AGuid_IsAUuid()
+    {
+        Guid some = Uuid(3);
+        Assert.Equal(VisitsOf(v => v.User == some), VisitsWhere("\"User\" = @u", ("u", some)));
+        Assert.Equal(VisitsOf(v => v.User == some), VisitsWhere($"\"User\" = '{some}'"));
+        Assert.Equal(VisitsOf(v => v.User == some), VisitsWhere($"UUID '{some:B}' = \"User\""));
+        Assert.Equal(VisitsOf(v => v.User != some), VisitsWhere($"\"User\" <> '{some:N}'::UUID"));
+        Assert.Equal(VisitsOf(v => v.User.CompareTo(some) < 0), VisitsWhere("\"User\" < @u", ("u", some)));
+        Assert.Equal(VisitsOf(static v => v.Parent == v.User), VisitsWhere("parent = \"User\""));
+        Assert.Equal(VisitsOf(static v => v.Parent is { } p && p.CompareTo(v.User) > 0), VisitsWhere("parent > \"User\""));
+        Assert.Equal(VisitsOf(static v => v.Text is not null), VisitsWhere("text = \"User\"")); // a text is read as a UUID
+        Assert.Equal(VisitsOf(v => v.User == some || v.User == Uuid(5)), VisitsWhere("\"User\" IN (@a, @b)", ("a", some), ("b", Uuid(5).ToString())));
+        Assert.Equal(VisitsOf(v => v.Parent is { } p && p != some), VisitsWhere("parent NOT IN @u", ("u", (Guid?[])[some])));
+        Assert.Equal(VisitsOf(static v => v.Parent is null), VisitsWhere("parent IS NULL"));
+        SqlCatalog catalog = Visited();
+        Assert.Equal(Visits.Select(static v => (v.User, v.User.ToString(), v.Parent)).ToList(), catalog.Query("SELECT \"User\", \"User\"::VARCHAR, parent FROM visits ORDER BY id").ToList<(Guid, string, Guid?)>());
+        Assert.Equal(Visits.OrderBy(static v => v.User).ThenBy(static v => v.Id).Select(static v => v.Id), catalog.Query("SELECT id FROM visits ORDER BY \"User\", id").ToList<int>());
+        Assert.Equal([(Visits.Min(static v => v.User), Visits.Max(static v => v.Parent), 7L)], catalog.Query("SELECT min(\"User\"), max(parent), count(DISTINCT parent) FROM visits").ToList<(Guid, Guid?, long)>());
+        Assert.Equal(Visits.GroupBy(static v => v.User).OrderBy(static g => g.Key).Select(static g => (g.Key, (long)g.Count())), catalog.Query("SELECT \"User\", count(*) FROM visits GROUP BY 1 ORDER BY 1").ToList<(Guid, long)>());
+        Assert.Equal(from a in Visits join b in Visits on a.Parent equals b.User where b.Id < 30 orderby a.Id, b.Id select (a.Id, b.Id),
+            catalog.Query("SELECT a.id, b.id FROM visits a JOIN some b ON a.parent = b.\"User\" ORDER BY 1, 2").ToList<(int, int)>());
+        Assert.Equal(Visits.Select(v => (v.Parent ?? some, v.Id < 9 ? v.User : some)).ToList(), catalog.Query("SELECT coalesce(parent, @u), CASE WHEN id < 9 THEN \"User\" ELSE @u END FROM visits ORDER BY id", ("u", some)).ToList<(Guid, Guid)>());
+        // The rows come back as they were, and go on in LINQ.
+        Assert.Equal(Visits.Select(static v => (v.Id, v.User, v.Parent, v.Others[0])), catalog.Query("SELECT * FROM visits ORDER BY id").ToList<Visit>().Select(static v => (v.Id, v.User, v.Parent, v.Others[0])));
+        Assert.Equal(VisitsOf(v => v.User == some), catalog.Query("SELECT * FROM visits").As<Visit>().Where(v => v.User == some).OrderBy(static v => v.Id).Select(static v => v.Id).ToList());
+        Assert.Equal(VisitsOf(static v => v.Id % 20 is 1 or 2), catalog.Query("SELECT id FROM visits WHERE \"User\" IN (SELECT \"User\" FROM some WHERE id IN (1, 2)) ORDER BY id").ToList<int>());
+    }
+
+    public sealed record Stored(int Id, Guid User, Guid? Parent);
+
+    /// <summary>UUIDs as other writers have them in files, their bytes big end first: read as the Guids they are, compared by the reader too, in LINQ and in SQL.</summary>
+    [Fact]
+    public void UuidsOfFiles_AreGuids()
+    {
+        string folder = Directory.CreateTempSubdirectory("kaminari-uuids").FullName;
+        try
+        {
+            string path = Path.Combine(folder, "stored.parquet");
+            FixedSizeBinaryType uuid = new(16);
+            Dictionary<string, string> isUuid = new() { ["ARROW:extension:name"] = "arrow.uuid" };
+            Schema schema = new([new Field("id", Int32Type.Default, false), new Field("user", uuid, false, isUuid), new Field("parent", uuid, true, isUuid)], null);
+            using (NativeColumnBuilder ids = NativeColumnBuilder.Create(Int32Type.Default), users = NativeColumnBuilder.Create(uuid), parents = NativeColumnBuilder.Create(uuid))
+            {
+                foreach (Visit visit in Visits)
+                {
+                    ((NativeFixedWidthBuilder<int>)ids).Append(visit.Id);
+                    ((NativeFixedSizeBinaryBuilder)users).Append(visit.User.ToByteArray(bigEndian: true));
+                    if (visit.Parent is { } parent) ((NativeFixedSizeBinaryBuilder)parents).Append(parent.ToByteArray(bigEndian: true));
+                    else parents.AppendNull();
+                }
+                using RecordBatch batch = new(schema, [ids.ExportArray(), users.ExportArray(), parents.ExportArray()], Visits.Length);
+                using ParquetWriter writer = ParquetWriter.Create(path, schema, new ParquetWriteOptions { RowGroupRows = 20 });
+                writer.Write(batch);
+            }
+            Guid some = Uuid(3);
+            Guid[] several = [Uuid(4), Uuid(6), Uuid(1000)];
+            Query<Stored> query = Query.ScanParquet<Stored>(path);
+            Assert.Equal(Visits.Select(static v => new Stored(v.Id, v.User, v.Parent)), query.ToList());
+            Assert.Equal(VisitsOf(v => v.User == some), query.Where(v => v.User == some).Select(static v => v.Id).ToList());
+            Assert.Equal(VisitsOf(v => v.Parent != some), query.Where(v => v.Parent != some).Select(static v => v.Id).ToList());
+            Assert.Equal(VisitsOf(v => several.Contains(v.User)), query.Where(v => several.Contains(v.User)).Select(static v => v.Id).ToList());
+            Assert.Equal(VisitsOf(static v => v.User == v.Parent), query.Where(static v => v.User == v.Parent).Select(static v => v.Id).ToList());
+            Assert.Equal(VisitsOf(v => v.User.CompareTo(some) < 0), query.Where(v => v.User.CompareTo(some) < 0).Select(static v => v.Id).ToList());
+            Assert.Equal(Visits.OrderBy(static v => v.User).ThenBy(static v => v.Id).Select(static v => (v.Id, v.User.ToString("B"))).ToList(),
+                query.OrderBy(static v => v.User).ThenBy(static v => v.Id).Select(static v => new { v.Id, Text = v.User.ToString("B") }).AsEnumerable().Select(static v => (v.Id, v.Text)).ToList());
+            Assert.Equal(Visits.Max(static v => v.User), query.Max(static v => v.User));
+            SqlCatalog catalog = new();
+            catalog.Add("files", Query.ScanParquet(path));
+            catalog.Add("typed", query);
+            foreach (string table in (string[])["files", "typed"])
+            {
+                Assert.Equal(Visits.Select(static v => new Stored(v.Id, v.User, v.Parent)), catalog.Query("SELECT * FROM " + table + " ORDER BY id").ToList<Stored>());
+                Assert.Equal(VisitsOf(v => v.User == some), catalog.Query("SELECT id FROM " + table + " t WHERE t.User = @u ORDER BY id", ("u", some)).ToList<int>());
+                Assert.Equal(VisitsOf(v => several.Contains(v.User)), catalog.Query("SELECT id FROM " + table + " t WHERE t.User IN @u ORDER BY id", ("u", several)).ToList<int>());
+            }
+            Assert.Equal(VisitsOf(static v => v.Parent is not null).Count() * 3L, catalog.Query("SELECT count(*) FROM files f JOIN typed t ON f.parent = t.User").ToList<long>()[0]);
+        }
+        finally
+        {
+            Directory.Delete(folder, recursive: true);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AList_OfGuids(bool many)
+    {
+        Guid[] listed = [.. many ? Enumerable.Range(1000, Many).Select(Uuid) : [], Uuid(4), Uuid(6)];
+        Assert.Equal(VisitsOf(static v => v.Id % 20 is 4 or 6), VisitsWhere("\"User\" IN @u", ("u", listed)));
+        Assert.Equal(VisitsOf(static v => v.Parent is { } p && p != Uuid(4) && p != Uuid(6)), VisitsWhere("parent NOT IN @u", ("u", listed.Select(static g => (Guid?)g))));
+        Assert.Equal(many, Visited().Query("SELECT id FROM visits WHERE \"User\" IN @u", ("u", listed)).As<int>().Plan.Contains("Join"));
+    }
+
+    [Fact]
+    public void ARandomUuid_IsAnotherOneForEachRowAndCall()
+    {
+        SqlCatalog catalog = Visited();
+        List<(Guid, Guid)> rows = catalog.Query("SELECT gen_random_uuid(), gen_random_uuid() FROM range(10000)").ToList<(Guid, Guid)>();
+        Assert.Equal(20000, rows.SelectMany(static r => (Guid[])[r.Item1, r.Item2]).Distinct().Count());
+        Assert.All(rows, static r => Assert.True(r.Item1.Version == 4 && r.Item1.Variant is >= 8 and <= 11));
+        // One value of a row stays one, wherever it is read.
+        Assert.Equal([10000L], catalog.Query("SELECT count(*) FROM (SELECT gen_random_uuid() AS u FROM range(10000)) WHERE u = u AND u::VARCHAR = u").ToList<long>());
+        Assert.Equal([10000L], catalog.Query("WITH a AS (SELECT gen_random_uuid() AS u FROM range(10000)) SELECT count(*) FROM a x JOIN a y ON x.u = y.u").ToList<long>());
+        List<(Guid, string)> half = catalog.Query("SELECT u, u::VARCHAR FROM (SELECT gen_random_uuid() AS u FROM range(10000)) WHERE u < '80000000-0000-0000-0000-000000000000'").ToList<(Guid, string)>();
+        Assert.InRange(half.Count, 4000, 6000);
+        Assert.All(half, static r => Assert.True(r.Item1.ToString() == r.Item2 && r.Item2[0] < '8'));
+        Assert.Single(catalog.Query("SELECT uuid()").ToList<Guid>());
+    }
+
+    [Theory]
+    [InlineData("\"User\" = 'abc'", "'abc' is not a UUID")]
+    [InlineData("\"User\" = 1", "Cannot compare UUID and INTEGER")]
+    [InlineData("\"User\"::BIGINT = 1", "Cannot cast UUID to BIGINT")]
+    [InlineData("id::UUID = \"User\"", "Cannot cast INTEGER to UUID")]
+    public void WhatAUuidIsNot_IsRefused(string condition, string message) => Assert.Contains(message, Assert.Throws<SqlException>(() => VisitsWhere(condition)).Message);
+
+    [Fact]
+    public void ATextThatIsNoUuid_FailsOnItsRow()
+    {
+        Assert.Contains("is no UUID: 32 hexadecimal digits", Assert.Throws<InvalidCastException>(() => VisitsWhere("substr(text, 3) = \"User\"")).Message);
+        Assert.Empty(VisitsWhere("TRY_CAST(substr(text, 3) AS UUID) = \"User\""));
+        Assert.Equal([1.5], Visited().Query("SELECT @h * 1.0::DOUBLE", ("h", (Half)1.5)).ToList<double>());
     }
 }

@@ -390,7 +390,10 @@ module internal SchemaInference =
                 | ScalarFunction.ConcatString -> LogicalTypes.String
                 | ScalarFunction.ListPosition
                 | ScalarFunction.FloatOrderKey -> LogicalTypes.Int64
-                | ScalarFunction.GuidOrderKey -> LogicalTypes.Binary
+                | ScalarFunction.GuidOrderKey
+                | ScalarFunction.GuidOfUuid -> LogicalTypes.Binary
+                | ScalarFunction.UuidOfGuid
+                | ScalarFunction.RandomUuid _ -> LogicalTypes.Uuid
                 | ScalarFunction.GuidText _ -> LogicalTypes.String
                 | ScalarFunction.IntegerHex _ -> LogicalTypes.String
                 | ScalarFunction.FixedText _ | ScalarFunction.FloatScientific _ | ScalarFunction.PercentText _ | ScalarFunction.CustomNumberText _ -> LogicalTypes.String

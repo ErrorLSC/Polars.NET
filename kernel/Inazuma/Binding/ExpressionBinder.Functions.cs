@@ -23,6 +23,13 @@ internal sealed partial class ExpressionBinder
             case ScalarExpr.Function { func: var f, args: [var time] } when PartOf(f) is { } part && TypeOf(time) is { } type && TemporalBlocks.HasPart(type, part)
                 && TypeOf(e) is (Int8Type or Int16Type or Int32Type) and var counted && !(part == DatePart.OrdinalDay && counted is Int8Type):
                 return Mapped(e, time, counted, node, (target, input) => new DatePartStep(target, input, type, part, StorageTypes.Of(counted)));
+            // Guids and UUIDs: the same bytes in two orders.
+            case ScalarExpr.Function { func: { IsUuidOfGuid: true } or { IsGuidOfUuid: true } or { IsGuidOrderKey: true }, args: [var guid] } f when TypeOf(guid) is { } own && (own is BinaryType or BinaryViewType || ArrowTypes.IsUuid(own)):
+                return Mapped(e, guid, f.func.IsUuidOfGuid ? UuidType : BinaryViewType.Default, node, static (target, input) => new GuidTurnStep(target, input));
+            case ScalarExpr.Function { func: ScalarFunction.GuidText { format: var written }, args: [var guid] } when TypeOf(guid) is BinaryType or BinaryViewType:
+                return Mapped(e, ScalarExprOps.uuidOfGuid(guid), StringViewType.Default, node, (target, input) => new UuidTextStep(target, input, written));
+            case ScalarExpr.Function { func.IsRandomUuid: true }:
+                return Made(e, UuidType, [], static target => new RandomUuidStep(target));
             case ScalarExpr.Function { func.IsDtTime: true, args: [var time] } when TypeOf(time) is TimestampType type && TemporalBlocks.HasYears(type) && TypeOf(e) is Time64Type { Unit: TimeUnit.Nanosecond } ofDay:
                 return Mapped(e, time, ofDay, node, (target, input) => new TimeOfDayStep(target, input, type));
             // A time of day in another unit: its count, multiplied or divided (none is below 0, and a day of nanoseconds fits).
@@ -465,6 +472,8 @@ internal sealed partial class ExpressionBinder
 
         static bool IsLookedUp(IArrowType type) => type is IntegerType or StringType or StringViewType;
     }
+
+    private static IArrowType UuidType => ((LogicalType.Arrow)LogicalTypes.Uuid).arrowType;
 
     /// <summary>Lists of strings.</summary>
     private static readonly ListType s_texts = new(new Apache.Arrow.Field("item", StringViewType.Default, true));

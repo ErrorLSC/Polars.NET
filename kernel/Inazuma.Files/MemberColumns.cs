@@ -135,7 +135,7 @@ internal static class MemberColumns
                 continue;
             }
             // A plan takes the times of members for ones in microseconds, as rows in memory hold them, and computes in the members' whole numbers.
-            bool given = read is TimestampType or DurationType && !ArrowTypes.SameType(read, member.Field.DataType) || ReferenceEquals(read, field.DataType) && IsNarrowed(read, member);
+            bool given = IsTurned(read, member) || read is TimestampType or DurationType && !ArrowTypes.SameType(read, member.Field.DataType) || ReferenceEquals(read, field.DataType) && IsNarrowed(read, member);
             columns.Add(new(member.Name, column, given ? member.Field.DataType : null));
             if (ReferenceEquals(read, field.DataType)) continue;
             fields[place] = ArrowFields.Retyped(fields[place], read);
@@ -172,6 +172,7 @@ internal static class MemberColumns
             // (A null and nothing else, SELECT NULL, is one of any type.)
             IArrowType? read = field.DataType is NullType ? member.Field.DataType : ReadAs(field, member, new ArrowConversionRules(Narrow: true));
             if (read is null) unfit.Add(Unfit(member, field, null));
+            else if (IsTurned(read, member)) columns.Add(Tuple.Create(member.Name, ScalarExprOps.guidOfUuid(column)));
             else if (ReferenceEquals(read, field.DataType) && IsNarrowed(read, member)) columns.Add(Tuple.Create(member.Name, ScalarExprOps.checkedNarrow(LogicalType.NewArrow(member.Field.DataType), ScalarExpr.NewLiteral(LiteralValue.NewBool(true)), column)));
             else
             {
@@ -189,6 +190,9 @@ internal static class MemberColumns
         return $"'{column.Name}' is {ArrowTypes.Describe(column.DataType)} and '{member.Name}' reads {ArrowTypes.Describe(member.Field.DataType)}, declare the member as {type} (or {type}?)"
             + (approximately ? $" or allow approximate values with {options!.Name}.AllowLossyCasts" : "");
     }
+
+    // Whether a member is a Guid read from UUIDs, whose bytes lie big end first.
+    private static bool IsTurned(IArrowType read, RowMember member) => member.Node.IsGuid && ArrowTypes.IsUuid(ValueTypes.ValueType(read));
 
     /// <summary>The C# name of the type a column's values are read as.</summary>
     public static string NameOf(IArrowType column)
@@ -221,7 +225,7 @@ internal static class MemberColumns
     private static IArrowType? ReadAs(Field column, RowMember member, ArrowConversionRules rules)
     {
         IArrowType type = column.DataType, values = ValueTypes.ValueType(type);
-        if (member.Node.IsGuid && values is FixedSizeBinaryType { ByteWidth: 16 } && ArrowTypes.IsFixedBinary(values)) return type;
+        if (member.Node.IsGuid && ArrowTypes.IsUuid(values)) return type; // the table turns its bytes round
         // An enum is read from its names, or from its numbers.
         if (member.Node.EnumType is not null && values is IntegerType) return type;
         if (IsNarrowed(type, member)) return type; // the table converts them, for the readers' filters, statistics and orders to be the files'

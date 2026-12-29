@@ -27,7 +27,10 @@ type LiteralValue =
     | DateTimeOffset of DateTimeOffset
     | TimeSpan of TimeSpan
     | TimeOnly of TimeOnly
+    /// The 16 bytes .NET keeps, as a column of Guids has them.
     | Guid of Guid
+    /// The 16 bytes big end first: a value of `LogicalTypes.Uuid`.
+    | Uuid of Guid
     /// An empty list whose elements have the given type (the value of a list aggregate over no rows).
     | EmptyList of element: LogicalType
     with
@@ -56,6 +59,7 @@ type LiteralValue =
             | TimeSpan _ -> LogicalTypes.Duration
             | TimeOnly _ -> LogicalTypes.Time
             | Guid _ -> LogicalTypes.Binary
+            | Uuid _ -> LogicalTypes.Uuid
             | EmptyList element -> LogicalType.ListOf element
 
         /// Extracts the boxed object representation on demand for FFI boundaries.
@@ -81,7 +85,8 @@ type LiteralValue =
             | DateTimeOffset dto -> box dto
             | TimeSpan ts -> box ts
             | TimeOnly to' -> box to'
-            | Guid g -> box g
+            | Guid g
+            | Uuid g -> box g
             | EmptyList _ -> box ([||]: obj array)
 
         /// Converts a dynamic runtime object into a strongly-typed LiteralValue.
@@ -786,6 +791,13 @@ type ScalarFunction =
     /// `[value]` over Guids: .NET's text of each, `value.ToString(format)`, `format` one of 'D', 'N', 'B', 'P' (hex digits in
     /// lower case). Null for null.
     | GuidText of format: char
+    /// `[value]` over Guids as .NET keeps them: each as a UUID, its bytes big end first (`LogicalTypes.Uuid`). Null for null.
+    | UuidOfGuid
+    /// `[value]` over UUIDs: each as a column of Guids holds it. Null for null.
+    | GuidOfUuid
+    /// `[]`: a random UUID (version 4) for each row, another one at each evaluation. `place` tells the calls written in a query apart, which are
+    /// not one value.
+    | RandomUuid of place: int64
     /// `[value]` over .NET chars (stored as text of one character): the UTF-16 code of each, an Int32. Null for null.
     | CharCode
     /// `[code]` over integers from 0 to 65535: the char of each, as text (a surrogate alone is U+FFFD, as .NET writes it to
@@ -1094,6 +1106,9 @@ type ScalarFunction =
         | ScalarFunction.FloatOrderKey -> "float_order_key"
         | ScalarFunction.GuidOrderKey -> "guid_order_key"
         | ScalarFunction.GuidText _ -> "guid_text"
+        | ScalarFunction.UuidOfGuid -> "uuid_of_guid"
+        | ScalarFunction.GuidOfUuid -> "guid_of_uuid"
+        | ScalarFunction.RandomUuid _ -> "random_uuid"
         | ScalarFunction.CharCode -> "char_code"
         | ScalarFunction.CharOfCode -> "char_of_code"
         | ScalarFunction.IntegerHex _ -> "integer_hex"

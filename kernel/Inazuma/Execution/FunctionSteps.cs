@@ -199,6 +199,28 @@ internal sealed class TextOfStep(int target, int input, IArrowType type) : Rewri
     protected override ColumnBlock Rewrite(in ColumnBlock block, BlockScratch scratch, TextRoom room) => TextBlocks.Shown(block, type, scratch, room);
 }
 
+/// <summary>Guids as UUIDs, and UUIDs as Guids (<see cref="TextBlocks.GuidsTurned"/>).</summary>
+internal sealed class GuidTurnStep(int target, int input) : RewriteStep(target, input)
+{
+    protected override ColumnBlock Rewrite(in ColumnBlock block, BlockScratch scratch, TextRoom room) => TextBlocks.GuidsTurned(block, scratch, room);
+}
+
+/// <summary>UUIDs as text, in one of .NET's formats of a Guid.</summary>
+internal sealed class UuidTextStep(int target, int input, char format) : RewriteStep(target, input)
+{
+    protected override ColumnBlock Rewrite(in ColumnBlock block, BlockScratch scratch, TextRoom room) => TextBlocks.UuidsShown(block, format, scratch, room);
+}
+
+/// <summary>A random UUID for each row.</summary>
+internal sealed class RandomUuidStep(int target) : Step
+{
+    public override IEnumerable<int> Reads => [];
+
+    public override int Writes => target;
+
+    public override void Run(Worker worker) => worker.Registers[target] = TextBlocks.RandomUuids(worker.Length, worker.Scratch, worker.State(this, static () => new TextRoom()));
+}
+
 /// <summary>Times of <paramref name="unit"/> as text, by a format.</summary>
 internal sealed class TimeTextStep(int target, int input, TimeUnit unit, TemporalFormat format) : RewriteStep(target, input)
 {

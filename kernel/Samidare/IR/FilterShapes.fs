@@ -115,7 +115,7 @@ module FilterShapes =
     /// A filter with the shapes the LINQ translator gives rewritten as the readers' skip predicates and filter
     /// lowering read them: a starts-with or ends-with call as the binary operator (a contains call stays a call:
     /// BinaryOp.Contains is a pattern for the engine), an IN over a collection of values as an IN over
-    /// their literals (kept as it is when a value has no plain literal). The other nodes are left as they are; the
+    /// their literals (kept as it is when a value has no plain literal), and what a Guid as a UUID is equal to as the Guid that is. The other nodes are left as they are; the
     /// semantics are unchanged.
     /// </summary>
     let rec canonical (expr: ScalarExpr) : ScalarExpr =
@@ -139,7 +139,14 @@ module FilterShapes =
                 if literals |> List.forall Option.isSome then InListSource.Literals(literals |> List.map Option.get)
                 else InListSource.Collection(values, elementType)
             ScalarExpr.InList(canonical target, source, negated, nullsEqual)
+        | ScalarExpr.InList(ScalarExpr.Function(ScalarFunction.UuidOfGuid, [ guid ], _), InListSource.Literals values, negated, nullsEqual) when
+            values |> List.forall (function LiteralValue.Uuid _ | LiteralValue.Null _ -> true | _ -> false) ->
+            let guids = values |> List.map (function LiteralValue.Uuid g -> LiteralValue.Guid g | _ -> LiteralValue.Null LogicalTypes.Binary)
+            ScalarExpr.InList(canonical guid, InListSource.Literals guids, negated, nullsEqual)
         | ScalarExpr.InList(target, source, negated, nullsEqual) -> ScalarExpr.InList(canonical target, source, negated, nullsEqual)
+        | ScalarExpr.Binary((BinaryOp.Eq | BinaryOp.NotEq | BinaryOp.EqMissing | BinaryOp.NotEqMissing) as op, ScalarExpr.Function(ScalarFunction.UuidOfGuid, [ guid ], _), ScalarExpr.Literal(LiteralValue.Uuid g))
+        | ScalarExpr.Binary((BinaryOp.Eq | BinaryOp.NotEq | BinaryOp.EqMissing | BinaryOp.NotEqMissing) as op, ScalarExpr.Literal(LiteralValue.Uuid g), ScalarExpr.Function(ScalarFunction.UuidOfGuid, [ guid ], _)) ->
+            ScalarExpr.Binary(op, canonical guid, ScalarExpr.Literal(LiteralValue.Guid g))
         | ScalarExpr.Binary(op, left, right) -> ScalarExpr.Binary(op, canonical left, canonical right)
         | ScalarExpr.Unary(op, operand) -> ScalarExpr.Unary(op, canonical operand)
         | ScalarExpr.Cast(operand, target, strict) -> ScalarExpr.Cast(canonical operand, target, strict)
@@ -164,6 +171,7 @@ module FilterShapes =
         | LiteralValue.Decimal x, LiteralValue.Decimal y -> Some(compare x y)
         | LiteralValue.Date x, LiteralValue.Date y -> Some(compare x y)
         | LiteralValue.TimeOnly x, LiteralValue.TimeOnly y -> Some(compare x y)
+        | LiteralValue.Uuid x, LiteralValue.Uuid y -> Some(compare x y)
         | LiteralValue.String x, LiteralValue.String y when equalityOnly -> Some(if String.Equals(x, y, StringComparison.Ordinal) then 0 else 1)
         | _ -> None
 

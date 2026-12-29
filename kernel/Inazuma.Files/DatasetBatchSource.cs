@@ -18,7 +18,7 @@ namespace Kaminari.Inazuma.Files;
 /// <param name="Column">The dataset's column it is.</param>
 /// <param name="Given">
 /// The type the table gives it in, where that is not the dataset's: times and lengths of time in microseconds, instants as the times they are in UTC where it has no zone,
-/// whole numbers as narrower ones, of which a value beyond the range fails the read. (Decimals of 32 and 64 bits are given in 128 without being asked for so.)
+/// UUIDs as Guids, whole numbers as narrower ones, of which a value beyond the range fails the read. (Decimals of 32 and 64 bits are given in 128 without being asked for so.)
 /// </param>
 internal readonly record struct TableColumn(string Name, string Column, IArrowType? Given = null);
 
@@ -167,12 +167,13 @@ internal abstract class DatasetBatchSource : IBatchSource
         TimestampType t => new(string.IsNullOrEmpty(t.Timezone) ? StoredKind.Times : StoredKind.Instants, t.Unit == TimeUnit.Nanosecond),
         DurationType d => new(StoredKind.Spans, d.Unit == TimeUnit.Nanosecond),
         IntegerType => new(StoredKind.Integers),
+        var uuid when ArrowTypes.IsUuid(uuid) => new(StoredKind.Uuids),
         var other when !ReferenceEquals(ArrowTypes.WithWideDecimals(other), other) => new(StoredKind.Decimals),
         _ => throw new ArgumentException($"{type.Name} values are given as they are."),
     };
 
     // (The counts of instants from the epoch are those of the times they are in UTC: the unit alone is converted.)
-    private static ArrowConversion ConversionOf(IArrowType files, IArrowType given, string name) =>
+    private static ArrowConversion ConversionOf(IArrowType files, IArrowType given, string name) => ArrowTypes.IsUuid(ValueTypes.ValueType(files)) ? new GuidConversion(given) :
         ArrowWidening.TryCompile(files is TimestampType t ? new TimestampType(t.Unit, ((TimestampType)given).Timezone) : files, given, new(Lossy: true, Narrow: true), name, out ArrowConversion? conversion, out ArrowConversionError? error)
             ? conversion
             : throw new ArgumentException(error.Message);

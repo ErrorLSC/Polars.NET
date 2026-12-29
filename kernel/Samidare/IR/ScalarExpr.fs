@@ -213,6 +213,17 @@ module ScalarExprOps =
         | ScalarExpr.Function(ScalarFunction.GuidOrderKey, [ guid ], _) -> guid
         | _ -> ScalarExpr.Function(ScalarFunction.GuidOrderKey, [ value ], LogicalTypes.Binary)
 
+    /// Guids of .NET's bytes as UUIDs, and UUIDs as such Guids.
+    let uuidOfGuid (value: ScalarExpr) : ScalarExpr =
+        match value with
+        | ScalarExpr.Function(ScalarFunction.GuidOfUuid, [ uuid ], _) -> uuid
+        | _ -> ScalarExpr.Function(ScalarFunction.UuidOfGuid, [ value ], LogicalTypes.Uuid)
+
+    let guidOfUuid (value: ScalarExpr) : ScalarExpr =
+        match value with
+        | ScalarExpr.Function(ScalarFunction.UuidOfGuid, [ guid ], _) -> guid
+        | _ -> ScalarExpr.Function(ScalarFunction.GuidOfUuid, [ value ], LogicalTypes.Binary)
+
     /// Whether a missing value of type `t` is the least there is, not one Min and MinBy pass over: F#'s ValueNone, a value
     /// type's value, where a None is a null reference.
     let missingIsLeast (t: Type) = let struct (_, kind) = ClrTypeHelper.GetOptionalInfo t in kind = OptionalKind.FSharpValueOption
@@ -445,9 +456,9 @@ module ScalarExprOps =
         | ScalarExpr.SortBy(inner, _) -> aggregatesRows inner
         | _ -> children expr |> List.exists aggregatesRows
 
-    /// Whether an expression calls back into .NET. Each place it is written in is a call of its own.
+    /// Whether an expression calls back into .NET, or makes a random value. Each place it is written in is a call of its own.
     let rec containsCallback (expr: ScalarExpr) : bool =
-        (match expr with ScalarExpr.Udf _ -> true | _ -> false) || children expr |> List.exists containsCallback
+        (match expr with ScalarExpr.Udf _ | ScalarExpr.Function(ScalarFunction.RandomUuid _, _, _) -> true | _ -> false) || children expr |> List.exists containsCallback
 
     /// Rebuilds an expression with each immediate sub-expression (those `children` lists) mapped; a subquery's plan is
     /// kept.

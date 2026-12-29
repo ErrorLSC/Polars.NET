@@ -1,6 +1,8 @@
 using System.ComponentModel;
+using System.Diagnostics.CodeAnalysis;
 using Kaminari.Samidare;
 using Kaminari.Samidare.IR;
+using Kaminari.Sazanami.Data.Generated;
 using Kaminari.Sazanami.Marshalling;
 using Kernel = Kaminari.Samidare.Sql;
 
@@ -38,11 +40,11 @@ public sealed class SqlCatalog
     /// <param name="query">Its rows.</param>
     /// <exception cref="ArgumentException">There is a table of this name, or the query is another provider's (<c>list.AsQueryable()</c>).</exception>
     /// <exception cref="NotSupportedException">The query is not the engine's as a whole.</exception>
-    public void Add<T>(string name, IQueryable<T> query)
+    public void Add<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string name, IQueryable<T> query)
     {
         ArgumentNullException.ThrowIfNull(query);
         if (query is not Query<T> own) throw new ArgumentException($"The query is a {ClrTypeHelper.NameOf(query.GetType())}, which the engine cannot take in: read its rows, and give them with Query.ScanRows(rows).", nameof(query));
-        Add(name, own.AsTable());
+        Add(name, Uuids.Of<T>(own.AsTable()));
     }
 
     /// <summary>Not to be called: a table is a query, <c>Query.ScanParquet(path)</c> for files.</summary>
@@ -71,7 +73,7 @@ public sealed class SqlCatalog
     /// </summary>
     /// <param name="sql">One query (<c>SELECT</c>, <c>WITH</c>), without statements that change anything.</param>
     /// <param name="parameters">
-    /// The values of the <c>@name</c>s in the text: <c>("from", day)</c>. Numbers, texts, booleans, dates, times, lengths of time and nulls, and lists of them
+    /// The values of the <c>@name</c>s in the text: <c>("from", day)</c>. Numbers, texts, booleans, dates, times, lengths of time, Guids and nulls, and lists of them
     /// (<c>id IN @ids</c>), which are copied here. An empty list holds nothing: <c>IN</c> is false and <c>NOT IN</c> true. Of a list with a null in it <c>NOT IN</c> gives no row, as SQL has it.
     /// (<c>&lt;@</c> with a name right behind it is less than a parameter; the operator that asks whether a list holds another has a space behind it.)
     /// </param>
@@ -112,6 +114,7 @@ public sealed class SqlCatalog
         new(SqlFrontend.Table(_tables, EngineBackend.Instance, text, holes, parameters.ToArray()!, ListTable));
 
     // The table of a list's values. (Each type by name: code for one is made at compile time, which Native AOT needs.)
+    [UnconditionalSuppressMessage("AOT", "IL3050", Justification = "Of the members a type of rows keeps, those of a Guid name an enum of its own, whose values nothing asks for.")]
     private static ILogicalTableSource? ListTable(Array values) => values switch
     {
         string?[] texts => new RowsSource<string?>(texts),
@@ -121,6 +124,8 @@ public sealed class SqlCatalog
         long?[] numbers => new RowsSource<long?>(numbers),
         DateOnly[] days => new RowsSource<DateOnly>(days),
         DateOnly?[] days => new RowsSource<DateOnly?>(days),
+        Guid[] uuids => Uuids.Of(new RowsSource<Guid>(uuids), static _ => true),
+        Guid?[] uuids => Uuids.Of(new RowsSource<Guid?>(uuids), static _ => true),
         _ => null,
     };
 }

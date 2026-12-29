@@ -17,7 +17,7 @@ module internal SqlParameters =
     [<Literal>]
     let LongList = 2000
 
-    let private kinds = "a number, a text, a boolean, a date, a time of day, a timestamp or a length of time"
+    let private kinds = "a number, a text, a boolean, a date, a time of day, a timestamp, a length of time or a Guid"
 
     /// The literal of a value, or what is wrong with it.
     let private literalOf (name: string) (value: obj) : SqlLiteral =
@@ -26,8 +26,9 @@ module internal SqlParameters =
         | :? DBNull -> SqlLiteral.Null
         | :? string as s -> SqlLiteral.String s
         | :? bool as b -> SqlLiteral.Boolean b
-        | :? Guid
-        | :? Half
+        | :? Guid as g -> SqlLiteral.Parameter(name, LiteralValue.Uuid g)
+        // (As the REAL it is: SQL has no literal of 16 bits.)
+        | :? Half as h -> SqlLiteral.Parameter(name, LiteralValue.Float32(float32 h))
         | :? Enum -> invalidArg "parameters" $"The parameter {name} is a {value.GetType().Name}, which SQL has no value of: give the number or the text it is stored as."
         | _ ->
             match LiteralValue.TryOfObject value with
@@ -55,7 +56,9 @@ module internal SqlParameters =
           valuesOf<DateTimeOffset>
           valuesOf<TimeSpan>
           valuesOf<bool>
+          valuesOf<Guid>
           valuesOf<float32>
+          valuesOf<Half>
           valuesOf<int16>
           valuesOf<sbyte>
           valuesOf<uint16>
@@ -72,7 +75,12 @@ module internal SqlParameters =
             invalidArg "parameters" $"The parameter {name} is a query, which is a table and no list. Add it to the catalog: catalog.Add(\"ids\", query), then x IN (SELECT column FROM ids)."
         | :? System.Collections.IEnumerable ->
             match copies |> List.tryPick (fun copy -> copy value) with
-            | Some(rows, itemType) -> SqlExprKind.ListParameter(SqlListParameter(name, rows, (LogicalTypes.tryOfClrType itemType).Value, literalOf name))
+            | Some(rows, itemType) ->
+                let sqlType =
+                    if itemType = typeof<Guid> then LogicalTypes.Uuid
+                    elif itemType = typeof<Half> then LogicalTypes.Float32
+                    else (LogicalTypes.tryOfClrType itemType).Value
+                SqlExprKind.ListParameter(SqlListParameter(name, rows, sqlType, literalOf name))
             | None -> invalidArg "parameters" $"The parameter {name} is a sequence of values SQL does not know ({value.GetType().Name}): a list is of one type, {kinds}."
         | _ -> SqlExprKind.Literal(literalOf name value)
 

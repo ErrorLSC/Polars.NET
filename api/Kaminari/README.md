@@ -89,6 +89,7 @@ record CityTotal(string City, decimal Total);
 * **SQL**: `SqlCatalog` names the tables: files without a row type (`Query.ScanParquet(path)`), LINQ queries and SQL queries, those with steps as views. Names are found in any
   case, those of columns at last but for underscores too (`shop_id` for the member `ShopId`; not quoted ones), and a table's name is taken once. `catalog.Query(text)` reads the text, resolves its names and types over the tables there are then, and tells what is wrong with it at its place (`SqlException`); what
   the engine cannot run is refused as the rows or the `Schema` are asked for. A view and the query that reads it are planned as one; the order of its rows counts for its own limit alone.
+  A `TimeOnly` is a `TIME`, a `Guid` a `UUID` (inside lists and records its bytes, which nothing compares), and so are 16 fixed bytes of a file.
   A list `b` that holds `a` is asked for as `a <@ b`, with the space: `x <@low` is less than a parameter.
 * **Recursive queries**: `WITH RECURSIVE t(id, depth) AS (SELECT id, 0 FROM staff WHERE boss IS NULL UNION ALL SELECT s.id, depth + 1 FROM t JOIN staff s ON s.boss = t.id) SELECT * FROM t` starts from the rows
   of the first part and makes more of those found last, round after round, until a round finds none. `UNION` leaves out rows found before, so it ends also where they go round in a circle.
@@ -101,7 +102,7 @@ record CityTotal(string City, decimal Total);
 * **SQL parameters** are values, never SQL, and constants to the plan, which skips files and row groups by them. By name, `catalog.Query("... WHERE day >= @day AND id IN @ids", ("day", day), ("ids", ids))`, or
   as an interpolated text, `catalog.Query($"... WHERE day >= {day} AND id IN {ids}")`; both ways go together in one text.
   **In F# the interpolated form is `catalog.QueryInterpolated($"...")`**: F# takes `$"..."` for a plain text where a method has a form for one, so `Query($"...")` there writes the values into the SQL.
-  * A list is any sequence of numbers, texts, booleans, dates, times or lengths of time, copied as the query is made. `IN @ids`, `IN (@ids)` and `IN (@ids, 5)` are its values, `PIVOT t ON month IN (@months)`
+  * A list is any sequence of numbers, texts, booleans, dates, times (`TimeOnly` is a `TIME`), lengths of time or Guids, copied as the query is made. `IN @ids`, `IN (@ids)` and `IN (@ids, 5)` are its values, `PIVOT t ON month IN (@months)`
     makes a column of each; elsewhere it is a list of SQL's (`list_contains(@ids, id)`). A long one is read as a table, by itself: a million values take milliseconds. Of an empty list `IN` is false and `NOT IN` true;
     **a null in the list makes `NOT IN` give no row**, as SQL has it.
   * A hole where a table's or a column's name would stand, inside quotes, or alone in `ORDER BY` or `GROUP BY` is refused. `SELECT {name}` cannot be told: it is a column of that text.

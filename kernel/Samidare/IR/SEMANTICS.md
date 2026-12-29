@@ -234,6 +234,12 @@ evaluation policy (see Untranslated operators). Code points above U+FFFF sort af
 Guids, so the frontend orders (`Sort`, `<`, `Min` / `Max`, `MinBy` / `MaxBy`) by `GuidOrderKey`, and takes the key of the
 least or greatest key to have the Guid back. A backend compares binary values bytewise.
 
+**UUIDs.** A UUID (`LogicalTypes.Uuid`, SQL's `UUID`) is 16 fixed bytes, big end first, as Parquet, Iceberg and Arrow's extension store it: bytewise
+order is the order of its text and of .NET's Guids. A column of 16 fixed bytes is taken for one. `UuidOfGuid` and `GuidOfUuid` turn a column of
+Guids into one and back: a table of .NET rows gives SQL its Guids so (those inside lists and records stay bytes). Text is a UUID as 32 hexadecimal
+digits in any case, 8-4-4-4-12 or without a hyphen, in braces or not; a UUID as text is 8-4-4-4-12 in lower case. `RandomUuid` gives another
+one for each row and for each place it is written at; like a callback, no pass writes it at a second place.
+
 **Text counts code points.** Lengths, positions and counts of characters (`Length`, `IndexOf`, `Substring`, `Remove`,
 padding, indexers) are in code points, neither UTF-8 bytes nor .NET's UTF-16 units: a character beyond U+FFFF
 counts once, where .NET counts it twice. Callbacks and client steps see .NET strings, and count as .NET does.

@@ -1012,6 +1012,31 @@ internal sealed class ArrowValueException(string path, string message) : FormatE
 }
 
 /// <summary>
+/// UUIDs, 16 bytes big end first, as columns of Guids hold them (<see cref="Kernels.GuidOrder"/>).
+/// </summary>
+internal sealed unsafe class GuidConversion(IArrowType target) : ArrowConversion(target)
+{
+    internal override NativeCArray* Build(NativeBatchExport export, ArrayData source)
+    {
+        IArrowArray values = ArrowArrayFactory.BuildArray(source);
+        using NativeBinaryViewBuilder builder = new((BinaryViewType)Target);
+        builder.Reserve(source.Length, source.Length * 16L);
+        Span<byte> guid = stackalloc byte[16];
+        for (int i = 0; i < source.Length; i++)
+        {
+            if (values.IsNull(i))
+            {
+                builder.AppendNull();
+                continue;
+            }
+            Kernels.GuidOrder.Swap(ArrowBytes.Of(values, i), guid);
+            builder.Append(guid);
+        }
+        return builder.Export(export);
+    }
+}
+
+/// <summary>
 /// Binaries into fixed-size binaries of their width; into UUIDs (<paramref name="uuid"/>), binaries as their 16 bytes or
 /// their text, and (<paramref name="text"/>) text as its text: the canonical form, written big-endian (see
 /// <see cref="ArrowConversionRules.UuidPaths"/>). A value that does not fit fails the conversion.

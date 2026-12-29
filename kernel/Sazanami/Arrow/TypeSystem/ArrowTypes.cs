@@ -101,6 +101,9 @@ internal static class ArrowTypes
     /// </summary>
     public static bool IsFixedBinary(IArrowType type) => type.TypeId == ArrowTypeId.FixedSizedBinary;
 
+    /// <summary>Whether a type is one of 16 fixed bytes, which are taken for UUIDs, big end first, as Arrow's extension and every file format store them.</summary>
+    public static bool IsUuid(IArrowType type) => IsFixedBinary(type) && ((FixedSizeBinaryType)type).ByteWidth == 16;
+
     /// <summary>The precision and scale of a decimal type.</summary>
     public static (int Precision, int Scale) DecimalParameters(IArrowType type) => type switch
     {

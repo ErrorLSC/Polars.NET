@@ -1866,6 +1866,7 @@ module internal SqlQueries =
                     match SqlTypes.classify v.Type, SqlTypes.classify list.ItemType with
                     | SqlTypeClass.String, SqlTypeClass.String
                     | SqlTypeClass.Date, SqlTypeClass.Date
+                    | SqlTypeClass.Uuid, SqlTypeClass.Uuid
                     | SqlTypeClass.Integer(_, true), SqlTypeClass.Integer(_, true) -> true
                     | _ -> false
                 match (if isKey then t.ListTable list else None) with

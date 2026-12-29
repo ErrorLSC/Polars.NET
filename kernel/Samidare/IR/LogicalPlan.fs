@@ -542,6 +542,7 @@ module internal LogicalPlanOps =
             | LiteralValue.TimeSpan ts -> $"timespan(\"{ts}\")"
             | LiteralValue.TimeOnly to' -> "time(" + quoted (to'.ToString "o") + ")"
             | LiteralValue.Guid g -> $"guid(\"{g}\")"
+            | LiteralValue.Uuid g -> $"uuid(\"{g}\")"
             | LiteralValue.EmptyList element -> $"[]<{element.Display}>"
 
         | ScalarExpr.Binary(op, left, right) ->

@@ -18,6 +18,9 @@ internal enum StoredKind
     /// <summary>Lengths of time, given in microseconds: the readers' filters do not compare them.</summary>
     Spans,
 
+    /// <summary>UUIDs, given as the Guids of .NET.</summary>
+    Uuids,
+
     /// <summary>Whole numbers, given as narrower ones: the same values.</summary>
     Integers,
 
@@ -79,6 +82,8 @@ internal static class StoredFilters
     private static ScalarExpr? Compared(ScalarExpr column, BinaryOp op, LiteralValue value, StoredValues stored)
     {
         if (stored.Kind == StoredKind.Integers) return IsInteger(value) && Mirror(op) is not null ? ScalarExpr.NewBinary(op, column, ScalarExpr.NewLiteral(value)) : null;
+        // (Guids are ordered by other values than their bytes: what orders them is no comparison of the column.)
+        if (stored.Kind == StoredKind.Uuids) return value is LiteralValue.Guid && (op.IsEq || op.IsNotEq || op.IsEqMissing || op.IsNotEqMissing) ? ScalarExpr.NewBinary(op, column, ScalarExpr.NewLiteral(UuidOf(value))) : null;
         if (stored.Kind is StoredKind.Spans or StoredKind.Decimals || TicksOf(value) is not { } ticks || Mirror(op) is null) return null;
         if (!stored.IsFiner) return Beside(op, ticks);
         // A value is in the microsecond of `ticks`, or after it, where it is not before its start and before the next one's.
@@ -122,9 +127,18 @@ internal static class StoredFilters
     private static LiteralValue Stored(long ticks, StoredValues stored) =>
         stored.Kind == StoredKind.Instants ? LiteralValue.NewDateTimeOffset(new(ticks, TimeSpan.Zero)) : LiteralValue.NewDateTime(new(ticks));
 
+    private static LiteralValue UuidOf(LiteralValue guid) => LiteralValue.NewUuid(((LiteralValue.Guid)guid).Item);
+
     private static InListSource? Listed(InListSource source, StoredValues stored)
     {
         List<LiteralValue> values = [];
+        if (stored.Kind == StoredKind.Uuids)
+        {
+            LiteralValue?[] uuids = source is InListSource.Literals given
+                ? [.. given.Item.Select(static value => value is LiteralValue.Guid ? UuidOf(value) : value.IsNull ? LiteralValue.NewNull(LogicalTypes.Uuid) : null)]
+                : [.. ((IEnumerable)((InListSource.Collection)source).values).Cast<object?>().Select(static value => value is Guid guid ? LiteralValue.NewUuid(guid) : value is null ? LiteralValue.NewNull(LogicalTypes.Uuid) : null)];
+            return uuids.Contains(null) ? null : InListSource.NewLiterals(ListModule.OfSeq(uuids!));
+        }
         switch (source)
         {
             case InListSource.Literals literals:

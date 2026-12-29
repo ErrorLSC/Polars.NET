@@ -195,6 +195,9 @@ module LogicalTypes =
     let Decimal = decimalOf 38 18
     let String = LogicalType.Arrow StringViewType.Default
     let Binary = LogicalType.Arrow BinaryViewType.Default
+    /// A UUID as formats store it: 16 bytes, big end first (Arrow's uuid, Parquet's, Iceberg's), whose order is that of its text and of .NET's Guids. (A Guid of rows
+    /// in memory is `Binary`, the bytes .NET keeps.)
+    let Uuid = LogicalType.Arrow(FixedSizeBinaryType 16)
     let Date = LogicalType.Arrow Date32Type.Default
     /// Naive (time-zone-less) microsecond timestamp: System.DateTime.
     let Datetime = LogicalType.Arrow(TimestampType(TimeUnit.Microsecond, (null: string)))

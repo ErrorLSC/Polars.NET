@@ -81,6 +81,9 @@ static void SqlParameters()
     Listed<double>("value * 0.5e0", 1, static i => i + 10.25);
     Listed<DateOnly>("DATE '2024-01-01' + value", new(2024, 1, 3), static i => new DateOnly(1990, 1, 1).AddDays(i));
     Listed<DateTime>("TIMESTAMP '2024-01-01 00:00:00' + value * INTERVAL 1 HOUR", new(2024, 1, 1, 2, 0, 0), static i => new DateTime(1990, 1, 1).AddDays(i));
+    Listed<TimeOnly>("TIME '10:00' + value * INTERVAL 1 HOUR", new(12, 0), static i => new TimeOnly(1, 0).Add(TimeSpan.FromSeconds(i)));
+    Listed<Guid>("('00000000-0000-0000-0000-00000000000' || value::VARCHAR)::UUID", new("00000000-0000-0000-0000-000000000002"), static i => new Guid(i + 1, 2, 3, [4, 5, 6, 7, 8, 9, 10, 11]));
+    Listed<Half>("value * 0.5e0", (Half)1, static i => (Half)(i % 1000 + 10));
     string[] texts = ["2", .. Enumerable.Range(10, 3000).Select(static i => $"{i}")];
     Same(1L, catalog.Query($"SELECT count(*) FROM (SELECT CAST(value AS VARCHAR) AS v FROM t) WHERE v IN {texts}").ToList<long>()[0]);
     Same(1L, catalog.QueryInterpolated($"SELECT count(*) FROM t WHERE value = {3} AND {"a"} = 'a'").ToList<long>()[0]);

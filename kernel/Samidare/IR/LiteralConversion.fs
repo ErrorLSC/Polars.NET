@@ -32,6 +32,10 @@ type ValueDomain =
     | Floating
     /// UTF-8 strings.
     | String
+    /// UUIDs, 16 bytes big end first.
+    | Uuid
+    /// Bytes, those of .NET's Guids among them.
+    | Binary
 
 /// A literal in a domain's stored representation.
 [<RequireQualifiedAccess>]
@@ -185,6 +189,8 @@ module LiteralConversion =
             | ValueDomain.TimestampUtc unit, LiteralValue.DateTimeOffset t -> Some(fromTicks unit (t.UtcTicks - epochTicks))
             | ValueDomain.Duration unit, LiteralValue.TimeSpan t -> Some(fromTicks unit t.Ticks)
             | ValueDomain.Floating, _ -> tryFloating literal
+            | ValueDomain.Uuid, LiteralValue.Uuid g -> Some(StoredLiteral.Bytes(g.ToByteArray(bigEndian = true)))
+            | ValueDomain.Binary, LiteralValue.Guid g -> Some(StoredLiteral.Bytes(g.ToByteArray()))
             | ValueDomain.String, LiteralValue.String s -> Some(StoredLiteral.Bytes(Encoding.UTF8.GetBytes s))
             | _ -> None
         with :? OverflowException ->
@@ -216,4 +222,7 @@ module LiteralConversion =
         | :? DoubleType -> Some ValueDomain.Floating
         | :? StringType
         | :? StringViewType -> Some ValueDomain.String
+        | :? BinaryType
+        | :? BinaryViewType -> Some ValueDomain.Binary
+        | :? FixedSizeBinaryType as t when Kaminari.Sazanami.Arrow.TypeSystem.ArrowTypes.IsUuid t -> Some ValueDomain.Uuid
         | _ -> None
