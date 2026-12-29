@@ -1,4 +1,6 @@
+using System.Data.Common;
 using Kaminari.Linq;
+using Kaminari.Samidare.Sql;
 using SqlCatalog = Kaminari.Sql.SqlCatalog;
 
 namespace Kaminari.Tests;
@@ -49,5 +51,28 @@ public sealed class PivotTests
         // The table's own name, and the names of both sides of a join.
         Assert.Equal([(2024, 7), (2025, 5)],
             catalog.Query("SELECT Year, a + coalesce(b, 0) AS n FROM (t x JOIN t y ON x.Year = y.Year AND x.Rate = y.Rate) PIVOT (sum(x.Amount) FOR y.City IN ('a', 'b') GROUP BY x.Year) p(Year, a, b) WHERE a > 0 UNION ALL SELECT Year, b FROM t s PIVOT (sum(s.Amount) FOR s.City IN ('b') GROUP BY s.Year) WHERE b > 0 ORDER BY 1").ToList<(int, int)>());
+    }
+
+    [Fact]
+    public void Single_IsTheOneValue_AndFailsOnSeveral_NamingTheGroup()
+    {
+        SqlCatalog catalog = Catalog<Reading>(new("a", "x", 1, 5), new("a", "y", 2, 5), new("b", "x", 3, 5), new("b", "z", 4, 6), new("b", "z", 4, 7));
+        Assert.Equal([("a", 1.0, 2.0), ("b", 3.0, null)], catalog.Query("PIVOT t ON Metric IN ('x', 'y') USING single(North) GROUP BY Slot ORDER BY Slot").ToList<(string, double?, double?)>());
+        // The same value twice is two, but for DISTINCT; a NULL is none.
+        Assert.Equal([5.0], catalog.Query("SELECT single(DISTINCT South) FROM t WHERE Slot = 'a'").ToList<double>());
+        Assert.Equal([1.0], catalog.Query("SELECT single(CASE WHEN Metric = 'x' THEN North END) FROM t WHERE Slot = 'a'").ToList<double>());
+        Assert.Equal([null], catalog.Query("SELECT single(North) FROM t WHERE Slot = 'c'").ToList<double?>());
+        Assert.Equal("single(North) finds 2 values for 'z' in the group (b), where there may be one: any_value() takes any of them", Failure("PIVOT t ON Metric IN ('x', 'z') USING single(North) GROUP BY Slot"));
+        Assert.Equal("single(South) finds 5 values, where there may be one: any_value() takes any of them", Failure("SELECT single(South) FROM t"));
+        Assert.StartsWith("single(North) finds 2 values in the group (NULL, 6)", Failure("SELECT single(North) FROM (SELECT North, NULL::VARCHAR AS k, 6 AS n FROM t WHERE Slot = 'a') GROUP BY k, n HAVING single(North) > 0"));
+        Assert.StartsWith("single() over a window is not supported", Assert.Throws<SqlException>(() => catalog.Query("SELECT single(North) OVER (PARTITION BY Slot) FROM t")).Message);
+
+        string Failure(string sql) => Assert.Throws<InvalidOperationException>(() => Read(catalog.Query(sql))).Message;
+
+        static void Read(Query query)
+        {
+            using DbDataReader reader = query.ToDataReader();
+            while (reader.Read()) { }
+        }
     }
 }

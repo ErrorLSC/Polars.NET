@@ -86,7 +86,8 @@ record CityTotal(string City, decimal Total);
 * **SQL turns tables round** as DuckDB does: `UNPIVOT t ON jan, feb INTO NAME month VALUE amount` (or `FROM t UNPIVOT (amount FOR month IN (jan, feb AS 'February'))`) gives a row for each
   of the columns that is not NULL (`UNPIVOT INCLUDE NULLS (...)`: for each), and `PIVOT t ON month IN ('jan', 'feb') USING sum(amount) GROUP BY shop` (or
   `FROM t PIVOT (sum(amount) FOR month IN (...) GROUP BY shop)`) a column for each of the values. The values are listed: which columns a query has is known before a row is read. **Without GROUP BY every
-  column that is not named in the PIVOT is a key**: one too many, and the rows of a group stay apart.
+  column that is not named in the PIVOT is a key**: one too many, and the rows of a group stay apart. Where there
+  should be one row for each value, `single(x)` takes it, and fails, naming the group, where there are several; `any_value(x)` takes any of them without a word.
 * **Queries without a row type** (`Query`): `As<T>()` gives the rows as objects, to go on in LINQ, planned as one with what they come from. The members find their columns as those of files do; a type that is one
   value takes the only column, a tuple all of them by their places. `ToList<T>()` is that, run; `ToDataReader()` gives the rows to whatever reads a database. Of CSV and JSON the types are
   then inferred from the first records: `ScanCsv<T>` guesses none. The stored order is said as SQL says it (`sortedBy: "day, id DESC"`).

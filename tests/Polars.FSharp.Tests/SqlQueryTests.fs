@@ -425,7 +425,7 @@ module SqlQueryTests =
             starts "PIVOT needs the values that get columns: which columns a query has is known before a row is read" text
         Assert.Contains("SELECT DISTINCT s_name FROM the table", (fails "PIVOT store ON s_name USING count(*)").Message)
         starts "PIVOT puts the rows of a group together by an aggregate" "PIVOT store ON s_id IN (1) USING s_name"
-        Assert.Contains("any_value(s_name) gives its value", (fails "PIVOT store ON s_id IN (1) USING s_name").Message)
+        Assert.Contains("single(s_name) gives its value", (fails "PIVOT store ON s_id IN (1) USING s_name").Message)
         starts "PIVOT makes two columns named 1" "PIVOT store ON s_id IN (1, 1) USING max(s_name)"
         starts "PIVOT makes a column named s_name, as one of its keys" "PIVOT store ON s_id IN (1 AS s_name) USING count(*) GROUP BY s_name"
         starts "The GROUP BY of PIVOT names s_nam, which is no column of its table" "PIVOT store ON s_id IN (1) USING count(*) GROUP BY s_nam"

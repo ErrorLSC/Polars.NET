@@ -1139,7 +1139,7 @@ module internal SqlQueries =
             | several -> several |> List.map (fun (e, alias) -> over e, "_" + (match alias with Some a -> a.Text | None -> written e))
         for e, _ in aggregates do
             if not (SqlExpressions.containsAggregate e) then
-                fail t e.Span "PIVOT puts the rows of a group together by an aggregate" (Some $"Where there is one row for each value, any_value({written e}) gives its value.")
+                fail t e.Span "PIVOT puts the rows of a group together by an aggregate" (Some $"Where there is one row for each value, single({written e}) gives its value, and fails where there are several.")
         let keys =
             match pivot.GroupBy with
             | Some names ->

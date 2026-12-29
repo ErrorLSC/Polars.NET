@@ -117,7 +117,7 @@ module internal SqlExpressions =
 
     let private aggregateNames =
         set [ "count"; "sum"; "avg"; "min"; "max"; "stddev"; "stddev_samp"; "stddev_pop"; "variance"; "var_samp"; "var_pop"
-              "median"; "quantile_cont"; "quantile_disc"; "bool_and"; "bool_or"; "every"; "any_value"; "count_if"; "bit_and"; "bit_or"; "bit_xor"; "approx_count_distinct"; "array_agg"; "list"; "string_agg"; "listagg"; "group_concat"
+              "median"; "quantile_cont"; "quantile_disc"; "bool_and"; "bool_or"; "every"; "any_value"; "single"; "count_if"; "bit_and"; "bit_or"; "bit_xor"; "approx_count_distinct"; "array_agg"; "list"; "string_agg"; "listagg"; "group_concat"
               "arg_min"; "arg_max"; "min_by"; "max_by"; "mode"; "first"; "last"
               "corr"; "covar_pop"; "covar_samp"; "regr_count"; "regr_slope"; "regr_intercept"; "regr_r2"; "regr_avgx"; "regr_avgy"; "regr_sxx"; "regr_syy"; "regr_sxy" ]
     /// Aggregates that are a list of the group's values, or made of one: FILTER, DISTINCT and ORDER BY inside the call say which rows it is of and in which order.
@@ -1769,6 +1769,7 @@ module internal SqlExpressions =
                 | _ -> fail binder span $"Aggregate functions are not allowed {where}" None
             | SqlAggregates.Grouped grouping ->
                 let inner = { binder with Aggregates = SqlAggregates.Refused "inside another aggregate"; WindowsRefused = Some "inside an aggregate" }
+                if name = "single" then onlyValue binder inner grouping span call else
                 let made = aggregate inner span name call
                 if ScalarExprOps.readsElement made.Expr then fail binder span $"Aggregate functions are not allowed for each item of a list: {name}() reads the item" (Some "A list's own functions (list_sum, list_max, ...) read its items.")
                 grouping.Aggregate made
@@ -1778,6 +1779,36 @@ module internal SqlExpressions =
             | [ condition; whenTrue; otherwise ] when not call.Distinct -> bindNode binder { Kind = SqlExprKind.Case(None, [ condition, whenTrue ], Some otherwise); Span = span }
             | args -> fail binder span $"if() takes a condition and two values, not {args.Length} argument(s)" (Some "Write if(condition, value, other value).")
         | None -> scalarFunction binder span name call
+
+    /// `single(x)`: the one value of the group that is not NULL, NULL where there is none. More than one fails the query, and says of which group. (No
+    /// function of standard SQL's: Calcite has it as SINGLE_VALUE, .NET as Single().)
+    and private onlyValue (binder: SqlBinder) (inner: SqlBinder) (grouping: SqlGrouping) (span: SqlSpan) (call: SqlFunctionCall) : SqlValue =
+        let argument =
+            match call.Arguments with
+            | [ a ] when not call.Star -> a
+            | args -> fail binder span $"single() takes one argument, not {args.Length}" None
+        let held name = grouping.Aggregate(aggregate inner span name call)
+        let taken, counted = held "any_value", held "count"
+        let isMany = ScalarExpr.Binary(BinaryOp.Gt, counted.Expr, lit (LiteralValue.Int64 1L))
+        // (Where a value shown is NULL there is nothing to tell: the group has one value, or none.)
+        let tooMany = ScalarExpr.Conditional(isMany, counted.Expr, lit (LiteralValue.Null LogicalTypes.Int64))
+        // The keys as texts, but for those that have none (lists, structs).
+        let keys =
+            grouping.Keys
+            |> List.map (fun (_, key) ->
+                match SqlTypes.classify key.Type with
+                | SqlTypeClass.List _ | SqlTypeClass.Map _ | SqlTypeClass.Struct _ -> lit (LiteralValue.String "...")
+                | SqlTypeClass.String -> ScalarExpr.Coalesce [ key.Expr; lit (LiteralValue.String "NULL") ]
+                | _ -> ScalarExpr.Coalesce [ ScalarExpr.Cast(key.Expr, LogicalTypes.String, true); lit (LiteralValue.String "NULL") ])
+        let written (e: SqlExpr) = binder.Text.Substring(e.Span.Start, e.Span.Length).Replace("{}", "{ }")
+        // (A FILTER is written into the argument by now, which then stands where its value does.)
+        let rows =
+            match argument.Kind with
+            | SqlExprKind.Case(None, [ condition, x ], None) when x.Span = argument.Span -> $" for {written condition}"
+            | _ -> ""
+        let group = if keys.IsEmpty then "" else " in the group (" + String.Join(", ", keys |> List.map (fun _ -> "{}")) + ")"
+        let message = $"single({written argument}) finds {{}} values{rows}{group}, where there may be one: any_value() takes any of them"
+        value (ScalarExpr.Function(ScalarFunction.RequirePresent message, [ ScalarExpr.Conditional(isMany, lit (LiteralValue.Null taken.Type), taken.Expr); tooMany ] @ keys @ [ ScalarExprOps.unguarded ], taken.Type)) taken.Type
 
     /// An aggregate over its (input) arguments: its IR expression and SQL type.
     and private aggregate (binder: SqlBinder) (span: SqlSpan) (name: string) (call: SqlFunctionCall) : SqlValue =
@@ -1964,7 +1995,7 @@ module internal SqlExpressions =
         | "any_value" ->
             // A value of the group that is not null: its first, in the order written inside the call where there is one.
             let v = single ()
-            if orders.IsEmpty then value (agg AggKind.FirstNonNull v.Expr) v.Type
+            if orders.IsEmpty then value (ScalarExpr.Aggregation(AggKind.FirstNonNull, Some v.Expr, false)) v.Type // (of the values each once the first is the same)
             else
                 if distinct then fail binder span "any_value(DISTINCT ...) with ORDER BY is not supported" (Some "Leave DISTINCT out: one value is taken.")
                 value (ScalarExpr.Aggregation(AggKind.FirstNonNull, Some(ScalarExpr.SortBy(v.Expr, orders |> List.map (fun ((order, _), _) -> order))), false)) v.Type
@@ -2275,6 +2306,7 @@ module internal SqlExpressions =
                 let rows = if call.IgnoreNulls then ScalarExpr.Aggregation(AggKind.Count, Some x.Expr, false) else ScalarExpr.Aggregation(AggKind.Len, None, false)
                 let count = windowed sorts frame (ScalarExpr.Cast(rows, LogicalTypes.Int64, false))
                 value (ScalarExpr.Conditional(ScalarExpr.Binary(BinaryOp.GtEq, count, lit (LiteralValue.Int64 n)), first, missing)) x.Type
+        elif name = "single" then fail binder span "single() over a window is not supported" (Some "Group the rows in a query of its own: SELECT k, single(x) AS x FROM t GROUP BY k, and join it.")
         elif aggregateNames.Contains name then
             // An aggregate with OVER computes over its window; its arguments bind where the window is, so over groups
             // in an aggregating query (`avg(sum(x)) OVER ()` averages the groups' sums).
