@@ -95,12 +95,14 @@ module FilterShapes =
                 | _ -> false
 
     /// Whether a comparison of the cast's result is that of its operand: `castKeepsValues`, or a cast between the layouts of strings, or of binaries, which are
-    /// compared by their bytes in any.
+    /// compared by their bytes in any, or of times of day to a finer unit, which holds each of them (a literal beside one is in the operand's unit then).
+    /// Not for a comparison of two columns, whose values are stored apart.
     let castComparesAlike (source: IArrowType) (target: IArrowType) : bool =
         castKeepsValues source target
         || match source, target with
            | (:? StringType | :? StringViewType), (:? StringType | :? StringViewType)
            | (:? BinaryType | :? BinaryViewType), (:? BinaryType | :? BinaryViewType) -> true
+           | (:? TimeType as s), (:? TimeType as t) -> t.Unit >= s.Unit // seconds are the least
            | _ -> false
 
     /// As castKeepsValues, for IR types (false when either is not an Arrow type).

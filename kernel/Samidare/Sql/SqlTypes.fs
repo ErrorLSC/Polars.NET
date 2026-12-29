@@ -14,6 +14,8 @@ type internal SqlTypeClass =
     | Floating of bits: int
     | String
     | Date
+    /// A time of day.
+    | Time
     | Timestamp
     /// A length of time (what lies between two timestamps, `INTERVAL '2 hours'`): no calendar's months.
     | Interval
@@ -56,6 +58,8 @@ module internal SqlTypes =
             | :? LargeStringType -> SqlTypeClass.String
             | :? Date32Type
             | :? Date64Type -> SqlTypeClass.Date
+            | :? Time32Type
+            | :? Time64Type -> SqlTypeClass.Time
             | :? TimestampType -> SqlTypeClass.Timestamp
             | :? DurationType -> SqlTypeClass.Interval
             | :? MapType as m -> SqlTypeClass.Map(LogicalType.Arrow m.KeyField.DataType, LogicalType.Arrow m.ValueField.DataType)
@@ -118,6 +122,7 @@ module internal SqlTypes =
         | SqlTypeClass.Floating _ -> "DOUBLE"
         | SqlTypeClass.String -> "VARCHAR"
         | SqlTypeClass.Date -> "DATE"
+        | SqlTypeClass.Time -> "TIME"
         | SqlTypeClass.Timestamp -> "TIMESTAMP"
         | SqlTypeClass.Interval -> "INTERVAL"
         | SqlTypeClass.Map(key, value) -> $"MAP({display key}, {display value})"
@@ -213,7 +218,7 @@ module internal SqlTypes =
         | _ -> false
 
     /// The names of the types a cast takes, for messages.
-    let names = "BOOLEAN, TINYINT, SMALLINT, INTEGER, BIGINT, the same without a sign (UTINYINT, USMALLINT, UINTEGER, UBIGINT), DECIMAL(p, s), REAL, DOUBLE, VARCHAR, DATE, TIMESTAMP, MAP(key, value), STRUCT(name type, ...)"
+    let names = "BOOLEAN, TINYINT, SMALLINT, INTEGER, BIGINT, the same without a sign (UTINYINT, USMALLINT, UINTEGER, UBIGINT), DECIMAL(p, s), REAL, DOUBLE, VARCHAR, DATE, TIME, TIMESTAMP, MAP(key, value), STRUCT(name type, ...)"
 
     /// Whether a type is a struct or holds one, whose values have an order to sort by and none that `<` tells.
     let rec holdsStruct (t: LogicalType) : bool =
@@ -244,8 +249,16 @@ module internal SqlTypes =
             else Some $"Structs meet only where they have the same fields in the same order. CAST(... AS {display a}) pairs the fields by name: one the struct lacks is NULL, one the type lacks is dropped."
         | _ -> None
 
+    /// Of two types of times of day the one of the finer unit, which holds the values of both.
+    let private finerTime (a: LogicalType) (b: LogicalType) : LogicalType =
+        let perSecond (t: LogicalType) =
+            match t with
+            | LogicalType.Arrow(:? TimeType as time) -> Kaminari.Sazanami.Arrow.TypeSystem.ArrowTypes.UnitsPerSecond time.Unit
+            | _ -> 0L
+        if perSecond b > perSecond a then b else a
+
     /// The type two values compare, combine (CASE, COALESCE, UNION) or are tested for equality in: equal families,
-    /// numeric promotion, a string meeting a date or timestamp as that (its text read as one), NULL meeting anything.
+    /// numeric promotion, a string meeting a date, a time or a timestamp as that (its text read as one), NULL meeting anything.
     let rec common (a: LogicalType) (b: LogicalType) : LogicalType option =
         match classify a, classify b with
         | SqlTypeClass.Null, _ -> Some b
@@ -253,12 +266,16 @@ module internal SqlTypes =
         | SqlTypeClass.Boolean, SqlTypeClass.Boolean -> Some a
         | SqlTypeClass.String, SqlTypeClass.String -> Some LogicalTypes.String
         | SqlTypeClass.Date, SqlTypeClass.Date -> Some a
+        | SqlTypeClass.Time, SqlTypeClass.Time -> Some(finerTime a b)
         | SqlTypeClass.Timestamp, SqlTypeClass.Timestamp
         | SqlTypeClass.Interval, SqlTypeClass.Interval -> Some a
         | SqlTypeClass.Date, SqlTypeClass.Timestamp
         | SqlTypeClass.Timestamp, SqlTypeClass.Date -> Some LogicalTypes.Datetime
         | SqlTypeClass.String, (SqlTypeClass.Date | SqlTypeClass.Timestamp) -> Some b
         | (SqlTypeClass.Date | SqlTypeClass.Timestamp), SqlTypeClass.String -> Some a
+        // (Of the type TIME names, whatever the column's unit: the text may be finer.)
+        | SqlTypeClass.String, SqlTypeClass.Time
+        | SqlTypeClass.Time, SqlTypeClass.String -> Some LogicalTypes.Time
         // Maps meet only maps of the same types (compared entry by entry, in entry order).
         | SqlTypeClass.Map _, SqlTypeClass.Map _ -> if display a = display b then Some a else None
         // Lists meet where their items do: of one fixed size they keep it, else they are lists of any number of items.
@@ -328,6 +345,7 @@ module internal SqlTypes =
         | ("DOUBLE" | "DOUBLE PRECISION" | "FLOAT8"), [] -> Some LogicalTypes.Float64
         | ("VARCHAR" | "CHAR" | "CHARACTER" | "CHARACTER VARYING" | "TEXT" | "STRING"), ([] | [ _ ]) -> Some LogicalTypes.String
         | "DATE", [] -> Some LogicalTypes.Date
+        | ("TIME" | "TIME WITHOUT TIME ZONE"), [] -> Some LogicalTypes.Time
         | ("TIMESTAMP" | "TIMESTAMP WITHOUT TIME ZONE"), [] -> Some LogicalTypes.Datetime
         | _ -> None
 

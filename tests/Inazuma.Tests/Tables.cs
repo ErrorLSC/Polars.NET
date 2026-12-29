@@ -6,6 +6,7 @@ using Kaminari.Samidare;
 using Kaminari.Samidare.IR;
 using Kaminari.Sazanami.Arrow.Compute;
 using Kaminari.Sazanami.Data.Building;
+using Kaminari.Sazanami.Data.Mapping;
 
 namespace Inazuma.Tests;
 
@@ -151,6 +152,7 @@ internal static class Tables
         DoubleArray a => a.GetValue(i),
         Decimal128Array a => a.GetValue(i),
         Date32Array a => a.GetDateOnly(i),
+        Time32Array or Time64Array => array.GetTimeOnly(i),
         // In ticks (100 ns): what is finer is cut off.
         DurationArray a => TimeSpan.FromTicks(((Apache.Arrow.Types.DurationType)a.Data.DataType).Unit switch
         {

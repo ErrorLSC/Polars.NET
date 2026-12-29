@@ -60,6 +60,10 @@ public static class SqlOracle
                 FROM (VALUES (1, 3), (2, 16), (3, 17), (5, 40), (6, 1), (8, 5), (9, 3), (10, 3), (11, 33)) v(id, len)) TO '{{dir}}/vectors.parquet' (FORMAT parquet);
             COPY (SELECT ts::TIMESTAMP_S AS s, ts::TIMESTAMP_MS AS ms, ts AS us FROM days) TO '{{dir}}/units.parquet' (FORMAT parquet);
             COPY (SELECT * FROM (VALUES
+                (1, TIME '10:30:00', '10:30', 90), (2, TIME '00:00:00', '00:00:00', -90), (3, TIME '23:59:59.999999', '23:59:59.999999', 3000), (4, NULL, NULL, NULL),
+                (5, TIME '10:30:00.5', '10:30:00.5', 0), (6, TIME '09:05:07.25', ' 09:05:07.25 ', -100000), (7, TIME '10:30:00', '10:30:00.000', 1440)
+            ) w(id, c, s, m)) TO '{{dir}}/clock.parquet' (FORMAT parquet);
+            COPY (SELECT * FROM (VALUES
                 (1, MAP {'a': 1, 'b': 2}, MAP {1: 'one', 2: 'two'}),
                 (2, MAP {'b': 2, 'a': 1}, MAP {2: 'deux'}),
                 (3, NULL, NULL),

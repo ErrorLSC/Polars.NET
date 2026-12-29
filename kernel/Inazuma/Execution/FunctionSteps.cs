@@ -36,6 +36,12 @@ internal sealed class DatePartStep(int target, int input, IArrowType type, DateP
     protected override ColumnBlock Map(in ColumnBlock block, BlockScratch scratch) => TemporalBlocks.Parts(block, type, part, storage, scratch);
 }
 
+/// <summary>The times of day, in nanoseconds, of times of <paramref name="type"/>.</summary>
+internal sealed class TimeOfDayStep(int target, int input, TimestampType type) : MappingStep(target, input)
+{
+    protected override ColumnBlock Map(in ColumnBlock block, BlockScratch scratch) => TemporalBlocks.TimesOfDay(block, type, scratch);
+}
+
 /// <summary>Dates so many months later.</summary>
 internal sealed class OffsetMonthsStep(int target, int dates, int months) : Step
 {

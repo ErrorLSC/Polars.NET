@@ -11,18 +11,18 @@ namespace Kaminari.Sazanami.Blocks;
 // Values as text and text as values: what a cast to and from strings does (SEMANTICS.md, Casts).
 internal static unsafe partial class TextBlocks
 {
-    /// <summary>Whether <see cref="Shown"/> writes values of <paramref name="type"/>: booleans, numbers, dates and times without a zone.</summary>
+    /// <summary>Whether <see cref="Shown"/> writes values of <paramref name="type"/>: booleans, numbers, dates, times of day and times without a zone.</summary>
     public static bool Shows(IArrowType type) =>
-        type is BooleanType or IntegerType or HalfFloatType or FloatType or DoubleType or Decimal128Type { Scale: >= 0 } or Date32Type or TimestampType { Timezone: null or "" };
+        type is BooleanType or IntegerType or HalfFloatType or FloatType or DoubleType or Decimal128Type { Scale: >= 0 } or Date32Type or TimeType or TimestampType { Timezone: null or "" };
 
-    /// <summary>Whether <see cref="Read"/> reads values of <paramref name="type"/>: booleans, numbers but half floats, dates and times without a zone.</summary>
+    /// <summary>Whether <see cref="Read"/> reads values of <paramref name="type"/>: booleans, numbers but half floats, dates, times of day and times without a zone.</summary>
     public static bool Reads(IArrowType type) => type is not HalfFloatType && Shows(type);
 
     /// <summary>
     /// Each value of <paramref name="type"/> as text: <c>true</c> and <c>false</c>; an integer as its digits behind a <c>-</c>; a decimal with
     /// all the places of its scale; a floating number as its shortest digits that read back as it (<see cref="FloatText.Shortest{T}"/>;
     /// <c>NaN</c>, <c>inf</c>, <c>-inf</c>); a date as <c>yyyy-MM-dd</c>; a time as its date, a space and <c>HH:mm:ss</c>, then the
-    /// fraction of the second without zeros at its end, where it has one. With <paramref name="room"/> long ones lie there, else in the scratch.
+    /// fraction of the second without zeros at its end, where it has one; a time of day as such a time without its date. With <paramref name="room"/> long ones lie there, else in the scratch.
     /// </summary>
     public static ColumnBlock Shown(in ColumnBlock values, IArrowType type, BlockScratch scratch, TextRoom? room = null) => type switch
     {
@@ -40,6 +40,8 @@ internal static unsafe partial class TextBlocks
         DoubleType => EachShown<double, Floating<double>>(values, default, scratch, room),
         Decimal128Type { Scale: >= 0 } decimals => EachShown<Int128, Places>(values, new(decimals.Scale), scratch, room),
         Date32Type => EachShown<int, Day>(values, default, scratch, room),
+        Time32Type time => EachShown<int, Clock<int>>(values, new(ArrowTypes.UnitsPerSecond(time.Unit)), scratch, room),
+        Time64Type time => EachShown<long, Clock<long>>(values, new(ArrowTypes.UnitsPerSecond(time.Unit)), scratch, room),
         TimestampType { Timezone: null or "" } time => EachShown<long, Moment>(values, new(ArrowTypes.UnitsPerSecond(time.Unit)), scratch, room),
         _ => throw new ArgumentException($"{type.Name} values are not written as text."),
     };
@@ -132,15 +134,31 @@ internal static unsafe partial class TextBlocks
             long seconds = IsoTemporal.FloorSeconds(value, perSecond, out long rest);
             int at = IsoTemporal.FormatDate(IsoTemporal.FloorDays(seconds, out int ofDay), to);
             to[at++] = (byte)' ';
-            at += IsoTemporal.FormatClock(ofDay, to[at..]);
-            if (rest == 0) return at;
-            to[at++] = (byte)'.';
-            int nanos = (int)(rest * (1_000_000_000 / perSecond));
-            IsoTemporal.FormatDigits(nanos, 9, to[at..]);
-            int digits = 9;
-            while (to[at + digits - 1] == (byte)'0') digits--;
-            return at + digits;
+            return at + WriteClock(ofDay, (int)(rest * (1_000_000_000 / perSecond)), to[at..]);
         }
+    }
+
+    private readonly struct Clock<T>(long perSecond) : IShow<T> where T : unmanaged, IBinaryInteger<T>
+    {
+        public int Most => 18;
+
+        public int Write(T value, Span<byte> to)
+        {
+            (long seconds, long rest) = Math.DivRem(long.CreateTruncating(value), perSecond);
+            return WriteClock((int)seconds, (int)(rest * (1_000_000_000 / perSecond)), to);
+        }
+    }
+
+    // A second of the day as HH:mm:ss, and the fraction behind it without zeros at its end, where it has one: the bytes written.
+    private static int WriteClock(int ofDay, int nanos, Span<byte> to)
+    {
+        int at = IsoTemporal.FormatClock(ofDay, to);
+        if (nanos == 0) return at;
+        to[at++] = (byte)'.';
+        IsoTemporal.FormatDigits(nanos, 9, to[at..]);
+        int digits = 9;
+        while (to[at + digits - 1] == (byte)'0') digits--;
+        return at + digits;
     }
 
     /// <summary>Each value shown: a constant once, the entries of a dictionary with fewer entries than rows once each.</summary>
@@ -215,7 +233,7 @@ internal static unsafe partial class TextBlocks
     /// a floating number as <see cref="FastDouble"/> reads it, to the nearest value (<c>inf</c>, <c>infinity</c>,
     /// <c>nan</c> in any case); a boolean <c>true</c> / <c>false</c>, <c>t</c> / <c>f</c>, <c>yes</c> / <c>no</c>, <c>y</c> / <c>n</c>, <c>1</c> / <c>0</c> in any case; a time
     /// <c>yyyy-MM-dd</c> alone, or with <c>T</c> or a space and <c>HH:mm[:ss[.f]]</c> (seven digits of a fraction at most, those finer than
-    /// the unit dropped) and no offset; a date the date of such a time. In <paramref name="failed"/> the rows whose string is not null and
+    /// the unit dropped) and no offset; a date the date of such a time; a time of day <c>HH:mm[:ss[.f]]</c>, its fraction as that one's. In <paramref name="failed"/> the rows whose string is not null and
     /// is no such value (they hold a zero), or null when there is none.
     /// </summary>
     public static ColumnBlock Read(in ColumnBlock texts, IArrowType type, BlockScratch scratch, out ulong* failed) => type switch
@@ -233,6 +251,8 @@ internal static unsafe partial class TextBlocks
         DoubleType => ReadOf<double, DoubleRead>(texts, default, scratch, out failed),
         Decimal128Type { Scale: >= 0 } decimals => ReadOf<Int128, PlacesRead>(texts, new(decimals.Precision, decimals.Scale), scratch, out failed),
         Date32Type => ReadOf<int, DayRead>(texts, default, scratch, out failed),
+        Time32Type time => ReadOf<int, ClockRead<int>>(texts, new(1_000_000_000 / ArrowTypes.UnitsPerSecond(time.Unit)), scratch, out failed),
+        Time64Type time => ReadOf<long, ClockRead<long>>(texts, new(1_000_000_000 / ArrowTypes.UnitsPerSecond(time.Unit)), scratch, out failed),
         TimestampType { Timezone: null or "" } time => ReadOf<long, MomentRead>(texts, new(1_000_000_000 / ArrowTypes.UnitsPerSecond(time.Unit)), scratch, out failed),
         _ => throw new ArgumentException($"{type.Name} values are not read from text."),
     };
@@ -307,12 +327,14 @@ internal static unsafe partial class TextBlocks
         public bool TryRead(ReadOnlySpan<byte> text, out Int128 value) => DecimalText.TryParse(text, precision, scale, out value);
     }
 
-    /// <summary>The nanoseconds since 1970 of a date, or of a date and a time without an offset, whose fraction has seven digits at most.</summary>
-    private static bool TryReadMoment(ReadOnlySpan<byte> text, out Int128 nanos)
+    private readonly struct ClockRead<T>(long nanosPerUnit) : IRead<T> where T : unmanaged, IBinaryInteger<T>
     {
-        if (!IsoTemporal.TryParseDatetime(text, out nanos, out bool zoned) || zoned) return false;
-        int point = text.LastIndexOf((byte)'.');
-        return point < 0 || text.Length - point - 1 <= 7;
+        public bool TryRead(ReadOnlySpan<byte> text, out T value)
+        {
+            bool isTime = IsoTemporal.TryReadClock(text, out long nanos);
+            value = isTime ? T.CreateTruncating(nanos / nanosPerUnit) : T.Zero;
+            return isTime;
+        }
     }
 
     private readonly struct DayRead : IRead<int>
@@ -320,7 +342,7 @@ internal static unsafe partial class TextBlocks
         public bool TryRead(ReadOnlySpan<byte> text, out int value)
         {
             value = 0;
-            if (!TryReadMoment(text, out Int128 nanos)) return false;
+            if (!IsoTemporal.TryReadMoment(text, out Int128 nanos)) return false;
             // The day a time lies in, also before 1970.
             Int128 days = (nanos - (nanos < 0 ? NanosPerDay - 1 : 0)) / NanosPerDay;
             value = (int)days;
@@ -333,7 +355,7 @@ internal static unsafe partial class TextBlocks
         public bool TryRead(ReadOnlySpan<byte> text, out long value)
         {
             value = 0;
-            if (!TryReadMoment(text, out Int128 nanos)) return false;
+            if (!IsoTemporal.TryReadMoment(text, out Int128 nanos)) return false;
             // The count at or before the time, also before 1970.
             Int128 count = (nanos - (nanos < 0 ? nanosPerUnit - 1 : 0)) / nanosPerUnit;
             value = (long)count;

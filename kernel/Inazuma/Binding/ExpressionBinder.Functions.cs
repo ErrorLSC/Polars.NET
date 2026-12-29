@@ -1,6 +1,7 @@
 using Apache.Arrow.Types;
 using Kaminari.Inazuma.Execution;
 using Kaminari.Samidare.IR;
+using Kaminari.Sazanami.Arrow.TypeSystem;
 using Kaminari.Sazanami.Blocks;
 using Kaminari.Sazanami.Expressions;
 using Kaminari.Sazanami.Kernels;
@@ -19,9 +20,22 @@ internal sealed partial class ExpressionBinder
         {
             case ScalarExpr.Function { func.IsDtYear: true, args: [var time], returnType: LogicalType.Arrow { arrowType: Int32Type } } when TypeOf(time) is { } type && TemporalBlocks.HasYears(type):
                 return Mapped(e, time, Int32Type.Default, node, (target, input) => new YearStep(target, input, type));
-            case ScalarExpr.Function { func: var f, args: [var time] } when PartOf(f) is { } part && TypeOf(time) is { } type && TemporalBlocks.HasYears(type)
+            case ScalarExpr.Function { func: var f, args: [var time] } when PartOf(f) is { } part && TypeOf(time) is { } type && TemporalBlocks.HasPart(type, part)
                 && TypeOf(e) is (Int8Type or Int16Type or Int32Type) and var counted && !(part == DatePart.OrdinalDay && counted is Int8Type):
                 return Mapped(e, time, counted, node, (target, input) => new DatePartStep(target, input, type, part, StorageTypes.Of(counted)));
+            case ScalarExpr.Function { func.IsDtTime: true, args: [var time] } when TypeOf(time) is TimestampType type && TemporalBlocks.HasYears(type) && TypeOf(e) is Time64Type { Unit: TimeUnit.Nanosecond } ofDay:
+                return Mapped(e, time, ofDay, node, (target, input) => new TimeOfDayStep(target, input, type));
+            // A time of day in another unit: its count, multiplied or divided (none is below 0, and a day of nanoseconds fits).
+            case ScalarExpr.Cast { targetType: LogicalType.Arrow { arrowType: TimeType to } } c when TypeOf(c.expr) is TimeType from && from.Unit != to.Unit:
+            {
+                long before = ArrowTypes.UnitsPerSecond(from.Unit), after = ArrowTypes.UnitsPerSecond(to.Unit);
+                ScalarExpr count = ScalarExpr.NewCast(ScalarExpr.NewCast(c.expr, CountOf(from), false), LogicalTypes.Int64, false);
+                ScalarExpr by = ScalarExpr.NewLiteral(LiteralValue.NewInt64(Math.Max(before, after) / Math.Min(before, after)));
+                ScalarExpr counted = ScalarExpr.NewBinary(after > before ? BinaryOp.Multiply : BinaryOp.TruncatedDivide, count, by);
+                return Bind(ScalarExpr.NewCast(ScalarExpr.NewCast(counted, CountOf(to), false), LogicalType.NewArrow(to), false), node);
+
+                static LogicalType CountOf(TimeType type) => type is Time32Type ? LogicalTypes.Int32 : LogicalTypes.Int64;
+            }
             case ScalarExpr.Function { func.IsDtDate: true, args: [var time] } when TypeOf(time) is TimestampType type && TemporalBlocks.HasYears(type) && TypeOf(e) is Date32Type:
                 return Dated(time, type, strict: false);
             case ScalarExpr.Cast { targetType: LogicalType.Arrow { arrowType: Date32Type } } c when TypeOf(c.expr) is TimestampType type && TemporalBlocks.HasYears(type):
@@ -42,7 +56,8 @@ internal sealed partial class ExpressionBinder
             }
             // A date is stored as its days, a time as its count: the same values under another type.
             case ScalarExpr.Cast { targetType: LogicalType.Arrow { arrowType: var to } } c when TypeOf(c.expr) is { } from
-                && (from, to) is (Date32Type, Int32Type) or (Int32Type, Date32Type) or (TimestampType or DurationType, Int64Type) or (Int64Type, TimestampType or DurationType):
+                && (from, to) is (Date32Type, Int32Type) or (Int32Type, Date32Type) or (Time32Type, Int32Type) or (Int32Type, Time32Type)
+                    or (Time64Type or TimestampType or DurationType, Int64Type) or (Int64Type, Time64Type or TimestampType or DurationType):
                 return Mapped(e, c.expr, to, node, static (target, input) => new SameStorageStep(target, input));
             case ScalarExpr.Function { func.IsDtOffsetMonths: true, args: [var date, var months] } when TypeOf(date) is Date32Type && TypeOf(months) is Int32Type && TypeOf(e) is Date32Type:
             {
@@ -138,8 +153,8 @@ internal sealed partial class ExpressionBinder
                 return Mapped(e, c.expr, StringViewType.Default, node, (target, input) => new TextOfStep(target, input, shown));
             // (A date or a time is read from text without the space around it, also where no pass made the cast a function.)
             case ScalarExpr.Cast { isStrict: false, targetType: LogicalType.Arrow { arrowType: var read } } c when IsText(c.expr) && TextBlocks.Reads(read):
-                return Read(e, read is Date32Type or TimestampType ? Trimmed(c.expr) : c.expr, read, strict: false, node);
-            case ScalarExpr.Function { func.IsStrIsoTemporal: true, args: [var text], returnType: LogicalType.Arrow { arrowType: (Date32Type or TimestampType) and var read } } when IsText(text) && TextBlocks.Reads(read):
+                return Read(e, read is Date32Type or TimeType or TimestampType ? Trimmed(c.expr) : c.expr, read, strict: false, node);
+            case ScalarExpr.Function { func.IsStrIsoTemporal: true, args: [var text], returnType: LogicalType.Arrow { arrowType: (Date32Type or TimeType or TimestampType) and var read } } when IsText(text) && TextBlocks.Reads(read):
                 return Read(e, Trimmed(text), read, strict: false, node);
             case ScalarExpr.Function { func.IsCheckedCast: true, args: [var text, var guard], returnType: LogicalType.Arrow { arrowType: var read } } when IsTrue(guard) && IsText(text) && TextBlocks.Reads(read):
                 return Read(e, text, read, strict: true, node);

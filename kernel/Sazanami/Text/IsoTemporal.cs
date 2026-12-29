@@ -78,6 +78,21 @@ internal static partial class IsoTemporal
     }
 
     /// <summary>
+    /// What a cast of text takes for a time without a zone (SEMANTICS.md, Casts), as nanoseconds since 1970: a date, or a date and a time without an offset,
+    /// whose fraction has .NET's seven digits at most.
+    /// </summary>
+    public static bool TryReadMoment(ReadOnlySpan<byte> text, out Int128 nanos) => TryParseDatetime(text, out nanos, out bool zoned) && !zoned && HasTicks(text);
+
+    /// <summary>What a cast of text takes for a time of day, as nanoseconds since midnight: a fraction of seven digits at most.</summary>
+    public static bool TryReadClock(ReadOnlySpan<byte> text, out long nanos) => TryParseTime(text, out nanos) && HasTicks(text);
+
+    private static bool HasTicks(ReadOnlySpan<byte> time)
+    {
+        int point = time.LastIndexOf((byte)'.');
+        return point < 0 || time.Length - point - 1 <= 7;
+    }
+
+    /// <summary>
     /// A duration as .NET writes a <see cref="TimeSpan"/> (its "c" format, <c>[-][d.]hh:mm:ss[.fffffff]</c>: a ':' at
     /// least), as nanoseconds; the readers take it beside ISO 8601 (<see cref="TryParseDuration"/>).
     /// </summary>

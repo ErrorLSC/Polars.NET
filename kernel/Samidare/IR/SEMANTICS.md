@@ -166,7 +166,8 @@ guard]`): on a guarded row a value that does not convert (text that is no number
 range) fails the query with `QueryErrorKind.InvalidCast`, its message naming the value; elsewhere it is null (see
 Guards). Text converts to a temporal type by the ISO 8601 forms of that type, after trimming it: a timestamp is a
 date, or a date and a time after `T` or a space (seconds and their fraction optional); a date is the date of such
-text (`'2001-02-03 04:05'` is 2001-02-03); a time of day is `HH:mm`, seconds and their fraction optional. Other text
+text (`'2001-02-03 04:05'` is 2001-02-03); a time of day is `HH:mm`, seconds and their fraction optional. A fraction has seven
+digits at most, .NET's. Other text
 does not convert (a non-strict `Cast` gives null; the pass that knows the types makes it `StrIsoTemporal`, which a
 backend reads as it can). Text converts to a number where it is exactly a value of the type,
 and is never rounded: an integer and a decimal are digits with an optional sign, point and exponent (`12`, `-1.50`,
@@ -177,7 +178,7 @@ space around it trims it first (SQL does). A value cast to text is: an integer's
 all the places of its scale; a floating value's shortest digits that read back as it, with a point or an exponent
 (`2.0`, `0.00001`, `1e+16`, `1.5e-7`; `NaN`, `inf`, `-inf`); `true` / `false`; a date as `yyyy-MM-dd`; a time without
 a zone as its date, a space and `HH:mm:ss`, then the fraction of its second without zeros at its end, where it has
-one. A non-strict `Cast` between numeric types other than decimals (see Decimals) wraps on overflow, as .NET's unchecked conversion does:
+one; a time of day as that without the date. A non-strict `Cast` between numeric types other than decimals (see Decimals) wraps on overflow, as .NET's unchecked conversion does:
 `(byte)300` is 44, where the engine would give null. A floating value converted to an integer truncates and
 saturates to the target's range for every integer type, as .NET 11 does: NaN is 0, and values beyond the
 range give MinValue / MaxValue, so `(byte)-2.7` is 0 and `(byte)300.5` is 255. On .NET 10 and earlier,
@@ -201,7 +202,8 @@ of names. A number that names no member fails the query (`RequireListed`), where
 **Date and time.** A `DateTimeOffset` is stored as a UTC instant, so its members read the UTC value: `Offset`
 is zero, and `Hour`, `DateTime` and `Ticks` are the UTC hour, time and ticks. `DtOffsetMonths` moves a date or time by calendar
 months, keeping the day unless the month is shorter (then its last day: 2000-01-31 plus one month is 2000-02-29).
-`DtOffsetBy` moves it by a duration. The frontends move a date by whole days alone.
+`DtOffsetBy` moves it by a duration. A time of day (`Time`) is a count since midnight, less than a day's: SQL moves it by a
+duration round at midnight, whole days and months leave it as it is, and two of them are a duration apart. The frontends move a date by whole days alone.
 `DtInZone` reads an instant (a date-time with a time zone) as the wall clock of a time zone: 2021-03-05 04:00 UTC in
 `America/Los_Angeles` is 2021-03-04 20:00, a date-time without a zone, whose date and parts are those of that zone.
 

@@ -21,7 +21,7 @@ internal enum DatePart : byte
     /// <summary>1 for a Monday to 7 for a Sunday.</summary>
     Weekday,
 
-    /// <summary>0 to 23; of a date, 0.</summary>
+    /// <summary>0 to 23; of a date, 0. This and the two behind it a time of day has too.</summary>
     Hour,
     Minute,
 
@@ -34,6 +34,9 @@ internal static unsafe class TemporalBlocks
 {
     /// <summary>Whether <see cref="Years"/> takes values of <paramref name="type"/>: dates and times without a time zone, or in UTC.</summary>
     public static bool HasYears(IArrowType type) => type is Date32Type or TimestampType { Timezone: null or "" or "UTC" };
+
+    /// <summary>Whether <see cref="Parts"/> takes the <paramref name="part"/> of values of <paramref name="type"/>: what <see cref="HasYears"/> takes has all of them, a time of day those of its clock.</summary>
+    public static bool HasPart(IArrowType type, DatePart part) => HasYears(type) || type is TimeType && part >= DatePart.Hour;
 
     /// <summary>The year (proleptic Gregorian, 0 before 1) of each value of <paramref name="type"/>, as <see cref="int"/>.</summary>
     public static ColumnBlock Years(in ColumnBlock block, IArrowType type, BlockScratch scratch)
@@ -87,7 +90,7 @@ internal static unsafe class TemporalBlocks
     private const long SecondsPerDay = 86_400;
 
     /// <summary>
-    /// A part of each value of <paramref name="type"/> (one that <see cref="HasYears"/> takes), as integers of
+    /// A part of each value of <paramref name="type"/> (one that has it: <see cref="HasPart"/>), as integers of
     /// <paramref name="storage"/> (Int8, Int16 or Int32: every part fits the smallest but the day of the year).
     /// </summary>
     public static ColumnBlock Parts(in ColumnBlock block, IArrowType type, DatePart part, StorageType storage, BlockScratch scratch)
@@ -104,6 +107,12 @@ internal static unsafe class TemporalBlocks
             else if (part == DatePart.OrdinalDay) EachDay<OrdinalDayPart>(days, parts, length);
             else EachDay<WeekdayPart>(days, parts, length);
         }
+        else if (type is TimeType { Unit: var counted })
+        {
+            long perSecond = ArrowTypes.UnitsPerSecond(counted);
+            bool isShort = type is Time32Type;
+            for (int i = 0; i < length; i++) parts[i] = OfClock((int)((isShort ? ((int*)flat.Values)[i] : ((long*)flat.Values)[i]) / perSecond), part);
+        }
         else
         {
             long* values = (long*)flat.Values;
@@ -116,12 +125,7 @@ internal static unsafe class TemporalBlocks
             else for (int i = 0; i < length; i++)
             {
                 _ = Days(values[i], perSecond, out int second);
-                parts[i] = part switch
-                {
-                    DatePart.Hour => second / 3600,
-                    DatePart.Minute => second % 3600 / 60,
-                    _ => second % 60,
-                };
+                parts[i] = OfClock(second, part);
             }
         }
         switch (storage)
@@ -143,6 +147,31 @@ internal static unsafe class TemporalBlocks
 
     /// <summary>The day (counted from 1970-01-01) a time is in, and the second of that day.</summary>
     private static long Days(long value, long perSecond, out int second) => IsoTemporal.FloorDays(IsoTemporal.FloorSeconds(value, perSecond, out _), out second);
+
+    // The hour, the minute or the second of a second of the day.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int OfClock(int second, DatePart part) => part switch
+    {
+        DatePart.Hour => second / 3600,
+        DatePart.Minute => second % 3600 / 60,
+        _ => second % 60,
+    };
+
+    /// <summary>The times of day of times of <paramref name="type"/> (one that <see cref="HasYears"/> takes), in nanoseconds since midnight.</summary>
+    public static ColumnBlock TimesOfDay(in ColumnBlock block, TimestampType type, BlockScratch scratch)
+    {
+        ColumnBlock flat = BlockKernels.Flatten(block, StorageType.Int64, scratch);
+        int length = flat.Length;
+        long* times = scratch.RentPointer<long>(length); // every row is written
+        long* values = (long*)flat.Values;
+        long perSecond = ArrowTypes.UnitsPerSecond(type.Unit), perDay = perSecond * SecondsPerDay, nanos = 1_000_000_000 / perSecond;
+        for (int i = 0; i < length; i++)
+        {
+            long ofDay = values[i] % perDay;
+            times[i] = (ofDay < 0 ? ofDay + perDay : ofDay) * nanos;
+        }
+        return ColumnBlock.Flat(StorageType.Int64, times, flat.Valid, length);
+    }
 
     // Of a day that CivilDay does not hold.
     private static int OfDay(long day, DatePart part)

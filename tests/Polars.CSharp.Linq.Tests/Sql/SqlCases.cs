@@ -759,6 +759,39 @@ public static class SqlCases
         "SELECT ts, sum(1) OVER (ORDER BY ts RANGE BETWEEN INTERVAL '12 hours 30 minutes' PRECEDING AND CURRENT ROW) AS a FROM days ORDER BY 1",
     ];
 
+    /// <summary>Times of day (Inazuma's alone): written, cast, compared, joined, put together, their parts, and moved, round at midnight.</summary>
+    public static TheoryData<string> TimesOfDay =>
+    [
+        "SELECT TIME '10:30' AS a, TIME '10:30:01.500' AS b, '10:30'::TIME AS c, TRY_CAST('x' AS TIME) AS d, TRY_CAST('25:00' AS TIME) AS e, CAST(NULL AS TIME) AS f, TIME '10:30:01.500'::VARCHAR AS g",
+        "SELECT id, c, c::VARCHAR AS a, s::TIME AS b, s::TIME = c AS d, c::TIME AS e FROM clock ORDER BY id",
+        "SELECT s, TRY_CAST(s AS TIME) AS a FROM casts WHERE s NOT LIKE '____-__-__%' OR s IS NULL ORDER BY s",
+        "SELECT ts, ts::TIME AS a, CAST(ts AS TIME) < TIME '12:00' AS b FROM days ORDER BY ts",
+        "SELECT s::TIME AS a, ms::TIME AS b, us::TIME AS c FROM units ORDER BY us",
+        "SELECT id FROM clock WHERE c = TIME '10:30' ORDER BY id",
+        "SELECT id FROM clock WHERE c > '10:30' ORDER BY id",
+        "SELECT id FROM clock WHERE c <> '10:30:00' ORDER BY id",
+        "SELECT id FROM clock WHERE c BETWEEN TIME '09:00' AND '10:30:00.1' ORDER BY id",
+        "SELECT id FROM clock WHERE c IN ('10:30', TIME '00:00', NULL) ORDER BY id",
+        "SELECT id FROM clock WHERE c IS DISTINCT FROM TIME '10:30' ORDER BY id",
+        "SELECT a.id, b.id AS other FROM clock a JOIN clock b ON a.c = b.c ORDER BY 1, 2",
+        "SELECT a.id, b.id AS other FROM clock a LEFT JOIN clock b ON a.c = b.s::TIME AND b.id < 6 ORDER BY 1, 2",
+        "SELECT a.id, count(*) AS n FROM clock a JOIN clock b ON a.c < b.c GROUP BY a.id ORDER BY 1",
+        "SELECT min(c) AS a, max(c) AS b, count(DISTINCT c) AS n, min(c) FILTER (WHERE id > 100) AS d FROM clock",
+        "SELECT hour(c) AS h, min(c) AS a, max(c) AS b, count(*) AS n FROM clock GROUP BY 1 ORDER BY 1",
+        "SELECT c, count(*) AS n FROM clock GROUP BY c ORDER BY c DESC NULLS LAST",
+        "SELECT id, coalesce(c, TIME '12:00') AS a, coalesce(c, '12:00') AS b, CASE WHEN id > 3 THEN c ELSE TIME '01:02:03' END AS d, nullif(c, TIME '10:30') AS e, greatest(c, TIME '10:00') AS f, least(c, '10:00') AS g FROM clock ORDER BY id",
+        "SELECT c FROM clock UNION SELECT TIME '10:30' UNION SELECT ts::TIME FROM days ORDER BY 1",
+        "SELECT id, hour(c) AS a, minute(c) AS b, second(c) AS d, millisecond(c) AS e, microsecond(c) AS f, epoch(c) AS g, extract(hour FROM c) AS h, date_part('epoch', c) AS i, epoch_ms(c) AS j FROM clock ORDER BY id",
+        "SELECT id, c + INTERVAL '1 hour' AS a, c - INTERVAL '11 hours' AS b, INTERVAL '90 minutes' + c AS d, c + INTERVAL '3 days' AS e, c + INTERVAL '1 month' AS f, c - INTERVAL '25 hours' AS g FROM clock ORDER BY id",
+        "SELECT id, c + m * INTERVAL '1 minute' AS a, c - m * INTERVAL '1 minute' AS b FROM clock ORDER BY id",
+        "SELECT id, DATE '2024-02-29' + c AS a, c + DATE '1969-12-31' AS b FROM clock ORDER BY id",
+        "SELECT id, date_diff('hour', TIME '09:30', c) AS a, date_diff('minute', c, TIME '10:00') AS b, date_diff('second', TIME '00:00', c) AS d FROM clock ORDER BY id",
+        "SELECT make_time(10, 30, 1.5) AS a, make_time(0, 0, 0) AS b, make_time(23, 59, 59.999999) AS c, make_time(NULL, 1, 1) AS d",
+        "SELECT id, lag(c) OVER (ORDER BY id) AS a, max(c) OVER (ORDER BY id) AS b, row_number() OVER (PARTITION BY c ORDER BY id) AS d, rank() OVER (ORDER BY c) AS e FROM clock ORDER BY id",
+        "SELECT hour(c) AS h, list(c ORDER BY id) AS l, arg_max(c, id) AS a FROM clock WHERE c IS NOT NULL GROUP BY 1 ORDER BY 1",
+        "SELECT id FROM clock WHERE c > (SELECT min(c) FROM clock) AND c IN (SELECT s::TIME FROM clock WHERE id < 6) ORDER BY id",
+    ];
+
     /// <summary>The bits of integers (Inazuma's alone): put together, turned round, moved, counted, over the rows of a group and of a window; what binds before what.</summary>
     public static TheoryData<string> Bits =>
     [

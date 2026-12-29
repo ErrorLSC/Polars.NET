@@ -17,7 +17,7 @@ module internal SqlParameters =
     [<Literal>]
     let LongList = 2000
 
-    let private kinds = "a number, a text, a boolean, a date, a time or a length of time"
+    let private kinds = "a number, a text, a boolean, a date, a time of day, a timestamp or a length of time"
 
     /// The literal of a value, or what is wrong with it.
     let private literalOf (name: string) (value: obj) : SqlLiteral =
@@ -27,7 +27,6 @@ module internal SqlParameters =
         | :? string as s -> SqlLiteral.String s
         | :? bool as b -> SqlLiteral.Boolean b
         | :? Guid
-        | :? TimeOnly
         | :? Half
         | :? Enum -> invalidArg "parameters" $"The parameter {name} is a {value.GetType().Name}, which SQL has no value of: give the number or the text it is stored as."
         | _ ->
@@ -51,6 +50,7 @@ module internal SqlParameters =
           valuesOf<decimal>
           valuesOf<double>
           valuesOf<DateOnly>
+          valuesOf<TimeOnly>
           valuesOf<DateTime>
           valuesOf<DateTimeOffset>
           valuesOf<TimeSpan>
@@ -117,6 +117,7 @@ module internal SqlParameters =
         let invariant = Globalization.CultureInfo.InvariantCulture
         match value with
         | LiteralValue.Date d -> d.ToString("yyyy-MM-dd", invariant)
+        | LiteralValue.TimeOnly t -> t.ToString("HH:mm:ss.FFFFFFF", invariant)
         | LiteralValue.DateTime t -> t.ToString("yyyy-MM-dd HH:mm:ss.FFFFFFF", invariant)
         | LiteralValue.DateTimeOffset t -> t.ToString("yyyy-MM-dd HH:mm:ss.FFFFFFFzzz", invariant)
         | other -> Convert.ToString(other.BoxedValue, invariant)
