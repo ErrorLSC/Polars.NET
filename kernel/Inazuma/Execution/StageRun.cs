@@ -215,7 +215,8 @@ internal sealed class StageRun : IDisposable
             long asked = Stopwatch.GetTimestamp();
             try
             {
-                next = await _input.NextAsync(_options.MorselRows, 1, null, idle: _ahead.Count == 0 && _group.Count == 0, async, _ordered is null ? 2 * _options.Workers : 0, cancellationToken).ConfigureAwait(false);
+                // (Of few rows a stage before gathered every thread is given some, but where they are the result: this thread would copy small pieces into its batches.)
+                next = await _input.NextAsync(_options.MorselRows, 1, null, idle: _ahead.Count == 0 && _group.Count == 0, async, _stage.Sink is null ? 0 : 2 * _options.Workers, cancellationToken).ConfigureAwait(false);
             }
             catch (Exception e) when (!cancellationToken.IsCancellationRequested)
             {

@@ -240,7 +240,8 @@ batches (`IBatchStream`), read by awaiting or by waiting.
   batch they share (`SharedRows`: the last one done frees it) and work through it ahead of the reader:
   * Rows that must stay in order (the result, a sort's) come as a batch per morsel, taken in the order of the rows.
   * What a stage before gathered is cut by how many rows there are, those the joins on the way make of them counted: into two runs a thread,
-    of 8192 rows at least (`StageInput.ShareRows`), where the stage gathers its rows apart. A hundred thousand rows are otherwise two threads' work.
+    of 8192 rows at least (`StageInput.ShareRows`), but for the result's stage, whose small pieces its reader would copy together. A hundred
+    thousand rows are otherwise two threads' work.
   * Morsels of few rows (a source whose batches are small) are one item of work together, up to the rows of a morsel
     (`StageRun.Fork`): a thread is given some thousands of rows at least, whatever the batches, and what it copies of them is one
     piece. Only a source's morsels are (what a stage gathered or an entry makes comes cut as it is to be worked on), and only those of

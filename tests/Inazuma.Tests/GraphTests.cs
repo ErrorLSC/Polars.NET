@@ -854,4 +854,28 @@ public sealed partial class PlanTests
     }
 
     internal static Schema SchemaOfRows => new([.. Tables.Schema.Fields.Select(static f => new Field(f.Name, ((LogicalType.Arrow)f.DataType).arrowType, true))], null);
+
+    /// <summary>
+    /// Rows a stage kept, fewer than a morsel's: the next one's threads each get some of them, also where it gathers its own in their order (a join's build side); the
+    /// result's stage gets them at once, for its reader would copy small pieces into one.
+    /// </summary>
+    [Fact]
+    public void FewRowsOfAStage_AreSeveralThreadsWork_AlsoWhereTheyStayInOrder()
+    {
+        Row[] rows = [.. Enumerable.Range(0, 40_000).Select(static i => new Row(i, i, null, null, null, null, $"row {i}", null, null, null, null, null))];
+        LogicalPlan kept = LogicalPlan.NewShared(1, LogicalPlan.NewFilter(Scan(), Bin(BinaryOp.GtEq, Col("I"), Int(0))));
+        LogicalPlan plan = Join(kept, Project(kept, ("J", Col("I")), ("U", Col("T"))), Col("I"), Col("J"), JoinKind.Inner);
+        using Kaminari.Sazanami.Data.Building.ArrowRowBuilder<Row> builder = new();
+        builder.AppendRange(rows);
+        using RecordBatch whole = builder.ExportBatch();
+        WorkWatch keeping = new(), joining = new();
+        MemoryBatchSource source = new("rows", whole.Schema, [whole]);
+        EngineOptions options = new(Threads: 8);
+        Assert.Equal(rows.Length, Tables.Run(Project(kept, ("I", Col("I"))), source, options with { Work = keeping }).Count);
+        List<object?[]> joined = Tables.Run(plan, source, options with { Work = joining });
+        Assert.Equal(Enumerable.Range(0, rows.Length).Select(static i => (object?)i), joined.Select(static r => r[0]));
+        Assert.All(joined, static r => Assert.Equal(r[6], r[^1]));
+        // Kept by one, built by four of 10,000 rows each, and the result by one.
+        Assert.True(joining.Items == 6 && keeping.Items == 1, $"{joining.Items} items of work, {keeping.Items} without the join");
+    }
 }
