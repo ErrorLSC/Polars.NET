@@ -240,7 +240,7 @@ internal sealed unsafe partial class AggregateTable
             WorkGroup.For(0, tables.Length, threads, t =>
             {
                 if (stop.IsSet) return;
-                tables[t].Settle(threads: 1);
+                tables[t].Settle(threads); // (one with a group of many values asks for help itself)
                 tables[t]._groups!.Settle();
             });
             return stop.IsSet ? null : this;
@@ -279,7 +279,7 @@ internal sealed unsafe partial class AggregateTable
             all.Reserve(parts, (int)count);
             int[] starts = new int[parts.Length];
             for (int p = 1; p < parts.Length; p++) starts[p] = starts[p - 1] + parts[p - 1]._count;
-            WorkGroup.For(0, parts.Length, threads, p => all.Put(parts[p], p, starts[p]));
+            WorkGroup.For(0, parts.Length, threads, p => all.Put(parts[p], p, starts[p], threads));
             return all;
         }
         catch
@@ -312,7 +312,7 @@ internal sealed unsafe partial class AggregateTable
 
     // The states of a part, by its number, as those of the groups from `at` on; side by side with others. Of the places only those the groups
     // are put in order by are needed still.
-    private void Put(AggregateTable part, int number, int at)
+    private void Put(AggregateTable part, int number, int at, int threads)
     {
         int count = part._count;
         part._rows.AsSpan(0, count).CopyTo(_rows.AsSpan(at));
@@ -329,7 +329,7 @@ internal sealed unsafe partial class AggregateTable
         _regressions.Put(part._regressions, count, at);
         for (int i = 0; i < _extremes.Count; i++) _extremes[i].Put(part._extremes[i], number, count, at);
         for (int i = 0; i < _distincts.Count; i++) _distincts[i].Put(part._distincts[i], count, at);
-        for (int i = 0; i < _collected.Count; i++) _collected[i].Put(part._collected[i], number, count, at);
+        for (int i = 0; i < _collected.Count; i++) _collected[i].Put(part._collected[i], number, count, at, threads);
         if (_sink.InOrder) _picked[0].Places.Put(part._picked[0].Places, count, at);
         for (int i = 0; i < _values.Count; i++) _values[i].Put(part._values[i], number, count, at);
     }

@@ -114,6 +114,9 @@ internal sealed class QuantileRule(double fraction, bool between)
 
     public bool Between => between;
 
+    /// <summary>The place, counted from 0, it is at among <paramref name="count"/> values in order, and how far on the way to the next one it lies (0: at it; the next is not needed).</summary>
+    public (int Place, double Part) At(int count) => between ? AggregateKernels.PlaceBetween(fraction, count) : (AggregateKernels.PlaceOf(_share, count), 0);
+
     /// <summary>What lies there between two of <paramref name="values"/>, one at least, in order (<see cref="AggregateKernels.Order"/>).</summary>
     public double Double<T>(ReadOnlySpan<T> values, int nans) where T : unmanaged, INumber<T> => AggregateKernels.Between(values, nans, fraction);
 
@@ -337,14 +340,27 @@ internal static unsafe class AggregateKernels
     /// </summary>
     public static double Between<T>(ReadOnlySpan<T> values, int nans, double fraction) where T : unmanaged, INumber<T>
     {
-        int count = values.Length;
+        var (place, part) = PlaceBetween(fraction, values.Length);
+        T at = Placed(values, nans, place);
+        return Between(at, part > 0 ? Placed(values, nans, place + 1) : at, part);
+    }
+
+    /// <summary>The place at or before the one a <paramref name="fraction"/> of the way through <paramref name="count"/> values, and what is left to it: above 0 only where a next one is.</summary>
+    public static (int Place, double Part) PlaceBetween(double fraction, int count)
+    {
         double place = fraction * (count - 1);
         int low = Math.Min(count - 1, (int)Math.Floor(place));
-        double part = place - low, least = double.CreateSaturating(Placed(values, nans, low));
-        if (part > 0 && low + 1 < count)
+        return (low, low + 1 < count ? place - low : 0);
+    }
+
+    /// <summary>What lies <paramref name="part"/> (0 to 1) of the way from a value to the next one; between equal ones that value itself.</summary>
+    public static double Between<T>(T at, T next, double part) where T : unmanaged, INumber<T>
+    {
+        double least = double.CreateSaturating(at);
+        if (part > 0)
         {
-            double next = double.CreateSaturating(Placed(values, nans, low + 1));
-            if (least != next) least = least * (1 - part) + next * part;
+            double more = double.CreateSaturating(next);
+            if (least != more) least = least * (1 - part) + more * part;
         }
         return least;
     }

@@ -311,7 +311,7 @@ internal sealed unsafe partial class AggregateTable
             _sealed = true;
         }
 
-        public override void Pick(int count)
+        public override void Pick(int count, int threads)
         {
             if (IsMade)
             {
@@ -479,10 +479,10 @@ internal sealed unsafe partial class AggregateTable
 
         public override void Reserve(int count, int parts) => _parts = [];
 
-        public override void Put(Collected part, int number, int count, int at)
+        public override void Put(Collected part, int number, int count, int at, int threads)
         {
             var from = (Listed)part;
-            from.Pick(count);
+            from.Pick(count, threads);
             RecordBatch lists = from._lists!;
             from._lists = null;
             lock (_gate) _parts!.Add((at, lists));

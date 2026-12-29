@@ -618,6 +618,64 @@ public sealed partial class PlanTests
         Assert.Equal([null, null, null], Picked([Of(null, null), Of(null, null)], One(0.5, "I"), Between(0.5), Agg(AggKind.Median, Col("I"))).Single());
     }
 
+    /// <summary>
+    /// Groups of so many values that merged tables share them and the places are looked for without an order: alone, over keys of few and many values, beside groups
+    /// of few, by several threads and sets of keys at once; each pick is that of the group's values in order.
+    /// </summary>
+    [Theory]
+    [InlineData(1, 16384)]
+    [InlineData(4, 16384)]
+    [InlineData(4, 700)]
+    [InlineData(8, 3000)]
+    public void MediansOfManyValues_AreThoseOfTheValuesInOrder(int threads, int apart)
+    {
+        Random random = new(threads + apart);
+        // Groups 0 to 2 have most of the rows, the others few.
+        Row[] rows = [.. Enumerable.Range(0, 90_000).Select(i => new Row(random.Next(4) > 0 ? random.Next(3) : random.Next(3000), random.Next(9) == 0 ? null : random.Next(-50_000, 50_000), (short)random.Next(2), null, null,
+            random.Next(50) switch { 0 => null, 1 => double.NaN, 2 => -0.0, 3 => 0.0, _ => random.NextDouble() - 0.5 }, null, null, null, null, null, random.Next(1000) / 100m))];
+        (string Name, ScalarExpr)[] picks = [("m", Agg(AggKind.Median, Col("L"))), ("d", Agg(AggKind.NewQuantile(0.95, QuantileMethod.Linear), Col("D"))), ("one", Agg(AggKind.NewQuantile(0.07, QuantileMethod.Equiprobable), Col("D"))),
+            ("dec", Agg(AggKind.NewQuantile(0.5, QuantileMethod.Equiprobable), Col("M"))), ("n", Agg(AggKind.Len, null))];
+        EngineOptions options = new(Threads: threads, RowsApart: apart, MostApart: 4 * apart, MorselRows: 4096);
+        WithRows(random, rows, source =>
+        {
+            Check(Tables.Run(Project(Scan(), picks), source, options), 0, static _ => "");
+            foreach (bool inOrder in (bool[])[false, true]) Check(Tables.Run(GroupBy(Scan(), [("k", Col("I"))], picks, null, inOrder), source, options), 1, static r => $"{r.I}");
+            Check(Tables.Run(GroupBy(Scan(), [("k", Col("S"))], picks, null, false), source, options), 1, static r => $"{r.S}");
+            // The groups by both keys, those by each of them and all rows: the coarser ones from the finer ones' values, side by side.
+            List<object?[]> levels = Tables.Run(GroupingSets(Scan(), [("i", Col("I")), ("s", Col("S"))], picks, [PlanTests.Level(0, 0, 1), PlanTests.Level(1, 0), PlanTests.Level(2, 1), PlanTests.Level(3)], false), source, options);
+            Check([.. levels.Where(static l => l[^1] is 0)], 2, static r => $"{r.I} {r.S}");
+            Check([.. levels.Where(static l => l[^1] is 1)], 2, static r => $"{r.I} ");
+            Check([.. levels.Where(static l => l[^1] is 2)], 2, static r => $" {r.S}");
+            Check([.. levels.Where(static l => l[^1] is 3)], 2, static r => " ");
+            return 0;
+        });
+
+        void Check(List<object?[]> actual, int keys, Func<Row, string> key)
+        {
+            var groups = rows.GroupBy(key).ToDictionary(static g => g.Key, static g => g.ToArray());
+            Assert.Equal(groups.Count, actual.Count);
+            foreach (object?[] row in actual)
+            {
+                Row[] group = groups[string.Join(' ', row[..keys])];
+                double[] longs = [.. group.Where(static r => r.L is not null).Select(static r => (double)r.L!).Order()];
+                double[] doubles = [.. group.Where(static r => r.D is not null).Select(static r => r.D!.Value).OrderBy(static d => double.IsNaN(d)).ThenBy(static d => d).ThenBy(static d => !double.IsNegative(d))];
+                decimal[] decimals = [.. group.Select(static r => r.M!.Value).Order()];
+                object?[] expected = [Between(longs, 0.5), Between(doubles, 0.95), doubles.Length == 0 ? null : doubles[(int)Math.Clamp(decimal.Ceiling(0.07m * doubles.Length) - 1, 0, doubles.Length - 1)],
+                    decimals[(int)decimal.Ceiling(0.5m * decimals.Length) - 1], (uint)group.Length];
+                Assert.Equal(expected, row[keys..(keys + picks.Length)]);
+            }
+        }
+
+        static object? Between(double[] values, double fraction)
+        {
+            if (values.Length == 0) return null;
+            double place = fraction * (values.Length - 1);
+            int low = (int)Math.Floor(place);
+            double part = place - low;
+            return part == 0 || low + 1 == values.Length || values[low] == values[low + 1] ? values[low] : values[low] * (1 - part) + values[low + 1] * part;
+        }
+    }
+
     [Fact]
     public void WhatIsNotAggregated_IsNamed()
     {

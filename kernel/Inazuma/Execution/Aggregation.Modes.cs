@@ -134,7 +134,7 @@ internal sealed unsafe partial class AggregateTable
             groups.AsSpan(0, pairs).CopyTo(_groupOf.Span);
         }
 
-        public override void Pick(int count)
+        public override void Pick(int count, int threads)
         {
             if (_picked) return;
             _picked = true;
@@ -174,10 +174,10 @@ internal sealed unsafe partial class AggregateTable
             _picked = true;
         }
 
-        public override void Put(Collected part, int number, int count, int at)
+        public override void Put(Collected part, int number, int count, int at, int threads)
         {
             var from = (Modes)part;
-            from.Pick(count);
+            from.Pick(count, threads);
             for (int p = 0; p < _picks.Count; p++) _picks[p].Values.Put(from._picks[p].Values, number, count, at);
         }
 

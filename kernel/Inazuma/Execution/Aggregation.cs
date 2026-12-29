@@ -548,7 +548,7 @@ internal sealed unsafe partial class AggregateTable : IPartialGathering, IRowBlo
     public void Settle(int threads)
     {
         // The medians and quantiles are picked first: it is they that are put in order then, not the values they come from.
-        foreach (Collected collected in _collected) collected.Pick(_count);
+        foreach (Collected collected in _collected) collected.Pick(_count, threads);
         // Those of one thread, or of few rows, are in order already.
         using NativeArray<int>? order = _sink.InOrder && !_picked[0].Places.InOrder(_count) ? new(Math.Max(1, _count)) : null;
         Span<int> groups = order is null ? default : order.AsSpan(0, _count);

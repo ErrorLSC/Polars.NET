@@ -20,9 +20,10 @@ internal sealed unsafe partial class AggregateTable
 {
     /// <summary>
     /// Every value of an input in each group, nulls left out, as often as it comes: what a median and the quantiles of the input are
-    /// picked from once a group has all its rows. They are put in order then, by group and by value (NaN the largest, -0 before 0), and
-    /// each pick is the value at a place among those of its group, or lies between two of them. Until then they only grow: none is
-    /// written anywhere else, and where the process's data pass what it may hold meanwhile (<see cref="HeldValues"/>) the query fails.
+    /// picked from once a group has all its rows: the value at a place among those of its group, were they in order (NaN the largest, -0 before 0), or
+    /// what lies between two of them. The few of a small group are put in order; of many the place alone is looked for (<see cref="PlaceSelect"/>). Until then they only
+    /// grow: none is written anywhere else, and where the process's data pass what it may hold meanwhile (<see cref="HeldValues"/>) the query fails.
+    /// Tables are merged without moving many values of a group: they stay where the first table put them, which several share from then on (<see cref="ValueStore{T}"/>).
     /// </summary>
     private abstract class Collected(int input) : IDisposable
     {
@@ -49,14 +50,14 @@ internal sealed unsafe partial class AggregateTable
         /// <summary>The values in the order their groups are about to get. No more are added.</summary>
         public abstract void Seal(ReadOnlySpan<int> order);
 
-        /// <summary>Makes the picks of <paramref name="count"/> groups, which have all their values. No more are added.</summary>
-        public abstract void Pick(int count);
+        /// <summary>Makes the picks of <paramref name="count"/> groups, by up to <paramref name="threads"/> threads, which have all their values. No more are added.</summary>
+        public abstract void Pick(int count, int threads);
 
         /// <summary>Room for the picks of <paramref name="count"/> groups, those of <paramref name="parts"/> parts, to be put there: it holds no values.</summary>
         public abstract void Reserve(int count, int parts);
 
         /// <summary>The picks of the <paramref name="count"/> groups of a part, the <paramref name="number"/>-th, made here, as those of the groups from <paramref name="at"/> on.</summary>
-        public abstract void Put(Collected part, int number, int count, int at);
+        public abstract void Put(Collected part, int number, int count, int at, int threads);
 
         /// <summary>The picks in another order; before they are made, the values were put in it (<see cref="Seal"/>).</summary>
         public abstract void Reorder(ReadOnlySpan<int> order);
@@ -92,14 +93,51 @@ internal sealed unsafe partial class AggregateTable
         }
     }
 
+    /// <summary>Values that the table that took them holds, and those that took it in: let go of by the last.</summary>
+    private sealed class ValueStore<T> where T : unmanaged
+    {
+        private int _holders = 1;
+
+        public NativeArray<T> Values { get; } = new();
+
+        /// <summary>Whether another table reads them too.</summary>
+        public bool IsShared => Volatile.Read(ref _holders) > 1;
+
+        public ValueStore<T> Hold()
+        {
+            Interlocked.Increment(ref _holders);
+            return this;
+        }
+
+        public void Release()
+        {
+            if (Interlocked.Decrement(ref _holders) == 0) Values.Dispose();
+        }
+    }
+
     private sealed class Collected<T>(int input, bool floating, bool keyed, ScalarExpr shown) : Collected(input) where T : unmanaged, INumber<T>
     {
+        /// <summary>From so many values of a group on they stay where they are when tables are merged.</summary>
+        private const int Long = 256;
+
+        /// <summary>From so many values on, where there are no keys, the next ones go to new memory: none is moved for them.</summary>
+        private const int Chunk = 1 << 17;
+
+        /// <summary>From so many values on several threads pick.</summary>
+        private const int Shared = 1 << 16;
+
         private readonly List<Quantile> _picks = [];
-        private NativeArray<T> _values = new();
-        private NativeArray<int> _groupOf = new(); // of each value, where there are keys: else all are of the one group
-        private int _length;
+        private readonly NativeArray<int> _groupOf = new(); // of each value of the store, where there are keys: else all are of the one group; let go of once they are sealed
+        private readonly NativeArray<int> _starts = new(); // of values that lie group after group: where those of each group start, and at last where they end
+        private readonly List<Piece> _pieces = []; // values of one group each, in stores that other tables have or had; by group once sealed
+        private ValueStore<T> _store = new(); // its own
+        private int _length; // the values in the store
+        private long _apart; // those in the pieces
         private bool _sealed; // the values lie group after group
         private bool _picked;
+
+        /// <summary>Some values of a group.</summary>
+        private readonly record struct Piece(ValueStore<T> Store, int Start, int Length, int Group);
 
         /// <summary>A median or a quantile of each group.</summary>
         private sealed class Quantile(QuantileRule rule) : IDisposable
@@ -126,6 +164,15 @@ internal sealed unsafe partial class AggregateTable
                 else Values.At(group) = rule.One(values, nans);
             }
 
+            /// <summary>The pick of a group from its many values, which stay as they are.</summary>
+            public void Set(int group, ReadOnlySpan<ValueRun<T>> runs, int count, int threads)
+            {
+                var (place, part) = rule.At(count);
+                var (at, next) = PlaceSelect.Find(runs, place, part > 0, threads);
+                if (Between) Doubles.At(group) = AggregateKernels.Between(at, next, part);
+                else Values.At(group) = at;
+            }
+
             public void Dispose()
             {
                 Doubles.Dispose();
@@ -133,7 +180,7 @@ internal sealed unsafe partial class AggregateTable
             }
         }
 
-        public override int Count => _length;
+        public override int Count => (int)(_length + _apart);
 
         public override bool IsSealed => _sealed;
 
@@ -153,7 +200,7 @@ internal sealed unsafe partial class AggregateTable
             ulong* valid = flat.Valid;
             T* values = (T*)flat.Values;
             Room(rows);
-            T* target = _values.Pointer + _length;
+            T* target = _store.Values.Pointer + _length;
             int* groupOf = keyed ? _groupOf.Pointer + _length : null;
             if (valid == null)
             {
@@ -181,25 +228,106 @@ internal sealed unsafe partial class AggregateTable
             _length += count;
         }
 
-        // Room for so many values more.
-        private void Room(int more) => Room(_values, keyed ? _groupOf : null, _length, more, shown);
+        // Room for so many values more in the store.
+        private void Room(int more)
+        {
+            Held(more);
+            if (!keyed && _length > 0 && (_store.IsShared || _length + more > _store.Values.Capacity && _length >= Chunk / 2)) SetApart();
+            Room(_store.Values, keyed ? _groupOf : null, _length, !keyed && _length + more > Chunk / 2 ? Math.Max(more, Chunk - _length) : more, shown);
+        }
+
+        // Whether so many more can be held.
+        private void Held(long more)
+        {
+            if (_length + _apart + more is var needed && needed > System.Array.MaxLength) throw new NotSupportedException($"{needed} values at once are more than a query holds: {ExactExpressions.Text(shown)}");
+        }
+
+        // Without keys: the values of the store become a piece, and another store is begun.
+        private void SetApart()
+        {
+            _pieces.Add(new(_store, 0, _length, 0));
+            _apart += _length;
+            (_store, _length) = (new(), 0);
+        }
 
         public override void Merge(Collected other, ReadOnlySpan<int> groups, int first)
         {
             var from = (Collected<T>)other;
-            var (start, end) = from.IsKeyed && from._sealed ? (from.FirstOf(first), from.FirstOf(first + groups.Length)) : (0, from._length);
-            int count = end - start;
-            if (count == 0) return;
-            Room(count);
-            from._values.AsSpan(start, count).CopyTo(_values.AsSpan(_length));
-            if (keyed) Renumber(_groupOf.AsSpan(_length, count), from.IsKeyed ? from._groupOf.AsSpan(start, count) : default, groups, first);
-            _length += count;
+            if (from.IsKeyed && from._sealed) MergeSealed(from, groups, first);
+            else if (!from.IsKeyed && from._length >= Long) from.SetApart();
+            if (from._length > 0 && !(from.IsKeyed && from._sealed))
+            {
+                Room(from._length);
+                from._store.Values.AsSpan(0, from._length).CopyTo(_store.Values.AsSpan(_length));
+                if (keyed) Renumber(_groupOf.AsSpan(_length, from._length), from.IsKeyed ? from._groupOf.AsSpan(0, from._length) : default, groups, first);
+                _length += from._length;
+            }
+            if (from._pieces.Count == 0) return;
+            for (int p = from._sealed ? from.PieceOf(first) : 0; p < from._pieces.Count; p++)
+            {
+                Piece piece = from._pieces[p];
+                if (piece.Group >= first + groups.Length)
+                {
+                    if (from._sealed) break;
+                    continue;
+                }
+                Take(piece.Store, piece.Start, piece.Length, groups[piece.Group - first]);
+            }
+        }
+
+        // The values of the store of a table that has them group after group: many of a group stay there, few are copied.
+        private void MergeSealed(Collected<T> from, ReadOnlySpan<int> groups, int first)
+        {
+            if (from._length == 0) return;
+            ReadOnlySpan<int> starts = from._starts.AsSpan(first, groups.Length + 1);
+            for (int g = 0; g < groups.Length;)
+            {
+                int start = starts[g], length = starts[g + 1] - start;
+                if (length >= Long)
+                {
+                    Take(from._store, start, length, groups[g++]);
+                    continue;
+                }
+                // Groups of few values one behind another at once.
+                int end = g + 1;
+                while (end < groups.Length && starts[end + 1] - starts[end] < Long) end++;
+                int count = starts[end] - start;
+                if (count > 0)
+                {
+                    Room(count);
+                    from._store.Values.AsSpan(start, count).CopyTo(_store.Values.AsSpan(_length));
+                    if (keyed)
+                    {
+                        int* target = _groupOf.Pointer + _length;
+                        for (int few = g; few < end; few++) new Span<int>(target + starts[few] - start, starts[few + 1] - starts[few]).Fill(groups[few]);
+                    }
+                    _length += count;
+                }
+                g = end;
+            }
+        }
+
+        private void Take(ValueStore<T> store, int start, int length, int group)
+        {
+            Held(length);
+            _pieces.Add(new(store.Hold(), start, length, group));
+            _apart += length;
         }
 
         private bool IsKeyed => keyed;
 
-        // The first value of a group or of one behind it, of values that lie group after group.
-        private int FirstOf(int group) => CountingSort.FirstOf(_groupOf.AsSpan(0, _length), group);
+        // The first piece of a group or of one behind it, of pieces by group.
+        private int PieceOf(int group)
+        {
+            int low = 0, high = _pieces.Count;
+            while (low < high)
+            {
+                int middle = (low + high) >>> 1;
+                if (_pieces[middle].Group < group) low = middle + 1;
+                else high = middle;
+            }
+            return low;
+        }
 
         public override void Seal(ReadOnlySpan<int> order)
         {
@@ -210,65 +338,79 @@ internal sealed unsafe partial class AggregateTable
         // The values group after group, each group's as they came: the groups in `order`, or, without one, as they are numbered.
         private void Arrange(ReadOnlySpan<int> order, int count)
         {
-            if (_length == 0) return;
-            using NativeArray<int> starts = new(count + 1), renumbered = new(Math.Max(1, count));
-            Span<int> next = starts.AsSpan(0, count + 1), now = renumbered.AsSpan(0, count);
-            next.Clear(); // counted up
+            using NativeArray<int> renumbered = new(Math.Max(1, count));
+            Span<int> now = renumbered.AsSpan(0, count);
             for (int g = 0; g < count; g++) now[order.IsEmpty ? g : order[g]] = g;
-            ReadOnlySpan<int> groupOf = _groupOf.AsSpan(0, _length);
-            foreach (int group in groupOf) next[now[group] + 1]++;
-            for (int g = 0; g < count; g++) next[g + 1] += next[g];
-            NativeArray<T> values = new(_length);
-            NativeArray<int> groups;
-            try
+            if (!order.IsEmpty)
             {
-                groups = new(_length);
+                for (int p = 0; p < _pieces.Count; p++) _pieces[p] = _pieces[p] with { Group = now[_pieces[p].Group] };
             }
-            catch
+            _pieces.Sort(static (a, b) => a.Group.CompareTo(b.Group));
+            if (_length > 0)
             {
-                values.Dispose();
-                throw;
+                _starts.Reserve(count + 1);
+                Span<int> next = _starts.AsSpan(0, count + 1);
+                next.Clear(); // counted up
+                ReadOnlySpan<int> groupOf = _groupOf.AsSpan(0, _length);
+                foreach (int group in groupOf) next[now[group] + 1]++;
+                for (int g = 0; g < count; g++) next[g + 1] += next[g];
+                ValueStore<T> arranged = new();
+                try
+                {
+                    arranged.Values.Reserve(_length);
+                }
+                catch
+                {
+                    arranged.Release();
+                    throw;
+                }
+                T* from = _store.Values.Pointer, to = arranged.Values.Pointer;
+                for (int v = 0; v < groupOf.Length; v++) to[next[now[groupOf[v]]]++] = from[v];
+                // Each start went on to the next one's: back by one.
+                next[..count].CopyTo(next[1..]);
+                next[0] = 0;
+                _store.Release();
+                _store = arranged;
             }
-            for (int v = 0; v < groupOf.Length; v++)
-            {
-                int group = now[groupOf[v]], at = next[group]++;
-                (values.At(at), groups.At(at)) = (_values.At(v), group);
-            }
-            _values.Dispose();
             _groupOf.Dispose();
-            (_values, _groupOf) = (values, groups);
         }
 
-        public override void Pick(int count)
+        public override void Pick(int count, int threads)
         {
             if (_picked) return;
             foreach (Quantile pick in _picks) pick.Reserve(count);
             _picked = true;
-            if (keyed && !_sealed && !InOrder()) Arrange([], count);
+            if (keyed && !_sealed) Arrange([], count);
             _sealed = true;
-            for (int start = 0; start < _length;)
-            {
-                int group = 0, end = _length;
-                if (keyed)
-                {
-                    group = _groupOf.At(start);
-                    end = start + 1;
-                    while (end < _length && _groupOf.At(end) == group) end++;
-                }
-                Span<T> values = _values.AsSpan(start, end - start);
-                int nans = AggregateKernels.Order(values, floating);
-                foreach (Quantile pick in _picks) pick.Set(group, values, nans);
-                start = end;
-            }
+            if (Count == 0) return;
+            int shares = Count < Shared ? 1 : Math.Min(count, 4 * threads);
+            WorkGroup.For(0, shares, threads, s => PickGroups((int)((long)s * count / shares), (int)((s + 1L) * count / shares), threads));
+        }
 
-            bool InOrder()
+        private void PickGroups(int first, int end, int threads)
+        {
+            List<ValueRun<T>> runs = [];
+            for (int group = first, p = PieceOf(first); group < end; group++)
             {
-                ReadOnlySpan<int> groups = _groupOf.AsSpan(0, _length);
-                for (int v = 1; v < groups.Length; v++)
+                var (start, own) = _length == 0 ? (0, 0) : keyed ? (_starts.At(group), _starts.At(group + 1) - _starts.At(group)) : (0, _length);
+                long many = own;
+                runs.Clear();
+                for (; p < _pieces.Count && _pieces[p].Group == group; p++)
                 {
-                    if (groups[v] < groups[v - 1]) return false;
+                    runs.Add(new(_pieces[p].Store.Values.Pointer + _pieces[p].Start, _pieces[p].Length));
+                    many += _pieces[p].Length;
                 }
-                return true;
+                if (many == 0) continue;
+                // Those no other table reads: few of a group are never shared.
+                if (runs.Count == 0 && own < Long)
+                {
+                    Span<T> values = _store.Values.AsSpan(start, own);
+                    int nans = AggregateKernels.Order(values, floating);
+                    foreach (Quantile pick in _picks) pick.Set(group, values, nans);
+                    continue;
+                }
+                if (own > 0) runs.Add(new(_store.Values.Pointer + start, own));
+                foreach (Quantile pick in _picks) pick.Set(group, System.Runtime.InteropServices.CollectionsMarshal.AsSpan(runs), (int)many, threads);
             }
         }
 
@@ -278,10 +420,10 @@ internal sealed unsafe partial class AggregateTable
             _picked = true;
         }
 
-        public override void Put(Collected part, int number, int count, int at)
+        public override void Put(Collected part, int number, int count, int at, int threads)
         {
             var from = (Collected<T>)part;
-            from.Pick(count);
+            from.Pick(count, threads);
             for (int p = 0; p < _picks.Count; p++)
             {
                 if (_picks[p].Between) from._picks[p].Doubles.AsSpan(0, count).CopyTo(_picks[p].Doubles.AsSpan(at));
@@ -306,13 +448,33 @@ internal sealed unsafe partial class AggregateTable
                 : ColumnBlock.Flat(StorageTypes.Of<T>(), _picks[pick].Values.Pointer + start, null, length);
         }
 
-        public override void Clear() => (_length, _sealed, _picked) = (0, false, false);
+        public override void Clear()
+        {
+            Release();
+            // Its memory is kept for the next values, unless another table reads it.
+            if (_store.IsShared)
+            {
+                _store.Release();
+                _store = new();
+            }
+            (_length, _sealed, _picked) = (0, false, false);
+        }
 
         public override void Settle()
         {
-            _values.Dispose();
+            Release();
+            _store.Release();
+            _store = new();
             _groupOf.Dispose();
+            _starts.Dispose();
             _length = 0;
+        }
+
+        private void Release()
+        {
+            foreach (Piece piece in _pieces) piece.Store.Release();
+            _pieces.Clear();
+            _apart = 0;
         }
 
         public override void Dispose()

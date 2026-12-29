@@ -190,9 +190,10 @@ batches (`IBatchStream`), read by awaiting or by waiting.
   in 128 bits, 64 bits and doubles, extremes, and for variances how many values, their mean and the squares of their distances from it (for covariances, correlations and regressions the same of pairs). A count is rows less nulls, a mean a sum by that count, and no values are
   told by it too. A count of distinct values keeps every pair of a group and a value once, null as a value. A median and the
   quantiles of an input keep every value of it with its group (`Collected`), nulls left out, until a group has all its rows:
-  then the values are put in order, by group and by value, and each is the value at a place among its group's or lies between
-  two. Tables merge them by appending; a table put aside has them group after group, so that a range of its groups is a range
-  of them. Nothing is spilled: they are held until the groups are done (a grouping done as the rows come lets go of them lot
+  each is the value at a place among its group's, were they in order, or lies between two. The few of a small group are sorted; among
+  many the place alone is looked for, by several threads (`Sazanami/Blocks`' `PlaceSelect`). A table put aside has them group after
+  group, and tables that are merged share the many of a group (`ValueStore`), which stay where they were written; few are copied.
+  Nothing is spilled: they are held until the groups are done (a grouping done as the rows come lets go of them lot
   by lot), and where the process's data pass half of the memory it may have meanwhile (`HeldValues`) the query fails, naming
   the aggregate.
 * **Groupings by several sets of keys** (`GroupingSetsSink`): the rows are grouped once for each set that is no part of

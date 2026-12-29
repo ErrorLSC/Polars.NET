@@ -22,6 +22,7 @@ kernel that must handle offsets, dictionaries and constants itself.
 | Decimal arithmetic, rescaling, rounding to places, and casts between decimals, integers and floating values, the rows without room for their value named | `DecimalBlocks` |
 | Numbers added up or their extremes picked, over a block or by the group of each row; nulls counted | `AggregateKernels` (`Values`, `Sum`, `Add`, `AddCarrying`, `Pick`, `CountNulls`) |
 | Strings tested by a pattern, its matches counted, taken out, replaced, or what lies between them as lists; strings taken apart at a text | `TextBlocks` (`Matched`, `CountMatches`, `Extracted`, `AllExtracted`, `Replaced`, `Split`, `Parts`, `Like`) |
+| The value at a place among many, were they in order: medians and quantiles without a sort, by several threads | `PlaceSelect`; the places: `QuantileRule` |
 | Variances: of a block or by the group of each row, and of pieces put together | `Deviation`, `AggregateKernels.Deviate` |
 | Covariances, correlations and lines through pairs of numbers, alike | `Regression`, `AggregateKernels.Relate`; the pairs from structs: `NestedBlocks.Pairs` |
 | Values of some rows kept by number (one of each group, say) and replaced; the least or greatest string of each | `ValueSlots`, `TextSlots`; of lists, maps and structs `ListSlots`, `StructSlots` |
