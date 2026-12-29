@@ -131,44 +131,4 @@ public sealed class GroupingRewriteTests : IDisposable
         Same(Project(Scan(), ("a", distinct), ("b", Agg(AggKind.Median, Col("L")))), Rewrite, false);
         Same(Project(Scan(), ("a", distinct), ("b", Agg(AggKind.Sum, Col("D")))), Rewrite, false); // (its value depends on the order it is added in)
     }
-
-    [Fact]
-    public void AggregatesOfOneValueEach_AreOfAGroupingByTheValuesToo()
-    {
-        LogicalPlan Rewrite(LogicalPlan plan) => GroupingRewrites.spreadTests([SourceBinding.NewTable(_table)], plan);
-        static ScalarExpr When(ScalarExpr test, ScalarExpr value, LogicalType type) => ScalarExpr.NewConditional(test, value, Lit(LiteralValue.NewNull(type)));
-        static ScalarExpr Is(string column, int value) => Bin(BinaryOp.Eq, Wide(Col(column), LogicalTypes.Int32), Int(value));
-        // Some values are in no row, some in some; rows of values that are not listed are in every group.
-        (string, ScalarExpr)[] Of(int tests, Func<int, ScalarExpr> test) =>
-        [
-            .. Enumerable.Range(0, tests).SelectMany(i => ((string, ScalarExpr)[])
-            [
-                ($"s{i}", Agg(AggKind.SumOrNull, Wide(When(test(i), Col("S"), LogicalTypes.Int16)))), ($"z{i}", Agg(AggKind.Sum, When(test(i), Wide(Col("S")), LogicalTypes.Int64))),
-                ($"c{i}", Bin(BinaryOp.Add, Wide(Agg(AggKind.Count, When(test(i), Int(1), LogicalTypes.Int32))), Lit(LiteralValue.NewInt64(i)))), ($"v{i}", Agg(AggKind.Max, When(test(i), Col("V"), LogicalTypes.String))),
-                ($"f{i}", Agg(AggKind.FirstNonNull, When(test(i), Col("L"), LogicalTypes.Int64))), ($"m{i}", Agg(AggKind.Median, When(test(i), Col("L"), LogicalTypes.Int64))),
-            ]),
-        ];
-        (string, ScalarExpr)[] many = Of(24, static i => Is("I", i - 2)), beside = [.. many, ("n", Agg(AggKind.Len, null)), ("all", Agg(AggKind.Sum, Wide(Col("S"))))];
-        foreach (LogicalPlan input in (LogicalPlan[])[Scan(), LogicalPlan.NewFilter(Scan(), Bin(BinaryOp.Gt, Wide(Col("S"), LogicalTypes.Int32), Int(1000)))])
-        {
-            Same(Group(input, [As("b", Wide(Col("B"), LogicalTypes.Int32))], many), Rewrite, true);
-            Same(Group(input, [As("b", Wide(Col("B"), LogicalTypes.Int32))], beside), Rewrite, true);
-            Same(Chosen(Group(input, [As("b", Wide(Col("B"), LogicalTypes.Int32))], many), Bin(BinaryOp.Gt, Wide(Agg(AggKind.Count, When(Is("I", 1), Int(1), LogicalTypes.Int32))), Lit(LiteralValue.NewInt64(1)))), Rewrite, true);
-            // Of two columns' values at once.
-            Same(Group(input, [As("b", Wide(Col("B"), LogicalTypes.Int32))], Of(24, static i => Bin(BinaryOp.And, Is("I", i / 2), Is("S", i % 2)))), Rewrite, true);
-        }
-        Same(Project(Scan(), beside), Rewrite, true);
-        // By a column whose values are known to be few: each has a group, listed or not. And as many as there are rows: not worth a grouping more.
-        Same(Group(Scan(), [Col("T")], Of(5, static i => Bin(BinaryOp.Eq, Col("I"), Int(i)))), Rewrite, true);
-        Same(Group(Scan(), [Col("T")], Of(12, static i => Bin(BinaryOp.Eq, Col("I"), Int(i - 1)))), Rewrite, true);
-        Same(Group(Scan(), [Col("L")], many), Rewrite, false);
-        ScalarExpr[] key = [As("b", Wide(Col("B"), LogicalTypes.Int32))];
-        // Too few to pay; of tests of different columns; one that is no equality; an aggregate of the two groupings that is none of one's.
-        Same(Group(Scan(), key, Of(3, static i => Is("I", i))), Rewrite, false);
-        Same(Group(Scan(), key, Of(24, static i => i % 2 == 0 ? Is("I", i) : Is("S", i))), Rewrite, false);
-        Same(Group(Scan(), key, Of(24, static i => Bin(BinaryOp.Gt, Wide(Col("I"), LogicalTypes.Int32), Int(i)))), Rewrite, false);
-        // (Counted with null as a value, which the rows of others have.)
-        Same(Group(Scan(), key, [.. many, ("u", Agg(AggKind.Count, When(Is("I", 1), Col("T"), LogicalTypes.String), true))]), Rewrite, false);
-        Same(Group(Scan(), key, [.. many, ("all", Agg(AggKind.Median, Col("L")))]), Rewrite, false);
-    }
 }

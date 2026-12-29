@@ -95,6 +95,48 @@ internal sealed partial class ExpressionBinder
         }
     }
 
+    /// <summary>Whether values of a type are looked up among listed ones (<see cref="Placed"/>): those equal are stored alike. (Of booleans there are two: tested as they are.)</summary>
+    private static bool IsPlaced(IArrowType type) => type is IntegerType or StringType or StringViewType or Date32Type or Date64Type or TimestampType or Time32Type or Time64Type or Decimal128Type;
+
+    /// <summary>
+    /// A register with the number of the values the expressions <paramref name="of"/> have on a row, among the <paramref name="tuples"/> (a value for each expression,
+    /// compared as <c>=</c> does); the count of those on a row that has none of them. <see cref="None"/>, nothing noted, where they are not looked up.
+    /// </summary>
+    public int Placed(ScalarExpr[] of, IReadOnlyList<LiteralValue[]> tuples, Scope scope, string node)
+    {
+        // (Every row's are looked up, not those of a branch alone.)
+        if (of.Any(e => TypeOf(e, scope, node) is not { } type || !IsPlaced(type) || MayFail(e, scope, node))) return None;
+        var listed = new ValuePlaces[of.Length];
+        var places = new int[tuples.Count];
+        long all = 1;
+        for (int e = 0; e < of.Length; e++)
+        {
+            IArrowType type = TypeOf(of[e], scope, node)!;
+            LiteralValue[] values = [.. tuples.Select(t => t[e]).Distinct()];
+            byte[]?[] stored = [.. values.Select(v => Stored(v, type))];
+            if (stored.Contains(null)) return None; // (a value the column cannot have, or no exact one)
+            listed[e] = new(StorageTypes.InBlocks(type), stored!);
+            all *= values.Length + 1;
+            if (all > MostPlaces) return None;
+            for (int t = 0; t < places.Length; t++) places[t] = places[t] * (values.Length + 1) + values.IndexOf(tuples[t][e]);
+        }
+        int[] registers = [.. of.Select(e => Bind(e, scope, node))];
+        if (registers.Contains(None)) return None;
+        int[]? numbers = null;
+        if (of.Length > 1)
+        {
+            numbers = new int[all];
+            numbers.AsSpan().Fill(tuples.Count);
+            for (int t = places.Length - 1; t >= 0; t--) numbers[places[t]] = t;
+        }
+        int target = Add(Int32Type.Default, ScalarExpr.NewLiteral(LiteralValue.NewNull(LogicalTypes.Int32)), Under(registers));
+        Steps.Add(new PlaceStep(target, registers, listed, numbers, tuples.Count));
+        return target;
+    }
+
+    /// <summary>The places the values of several expressions may have together: an array of numbers has one for each.</summary>
+    private const int MostPlaces = 1 << 20;
+
     /// <summary>
     /// Whether computing an expression over the columns of <paramref name="scope"/> may fail the query on a row: what raises, and
     /// a checked conversion to a type that does not hold every value of its source's (text holds any; a wider integer those of a

@@ -283,6 +283,11 @@ batches (`IBatchStream`), read by awaiting or by waiting.
   * Where a full table is hardly smaller than its rows were, the next ones are not grouped but only partitioned
     (`PartitionedRows`); after a while a table is tried again. One thread sets aside only then: a table that shrinks its
     rows goes on growing.
+  * **Aggregates of the rows of one value each** (a PIVOT, `SUM(x) FILTER (WHERE m = 1), SUM(x) FILTER (WHERE m = 2)`, the same by
+    `CASE` or by a LINQ `Where`; several equalities joined by AND) are not tested for on every row: `m` is numbered once (`PlaceStep`),
+    and a row finds its one state, that of its group and number (`Aggregation.Cells`). From two values of the same expressions on
+    (`PlanBinder.CellTests`), for all aggregates but lists. A group has a cell for each value and one for all other rows; a table is full by its cells.
+    What may fail on a row of another value (a checked cast) is left to the test.
   * Groups that must come in order of first appearance are put in it at the end: each thread knows the place of the first row of its
     groups, and a merge keeps the lesser. Rows only partitioned keep their places too.
   * One thread runs a distinct that keeps the first of equal rows, and a stage over a few rows.

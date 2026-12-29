@@ -38,8 +38,10 @@ internal sealed partial class PlanBinder
         ExpressionBinder before = input.Expressions;
         int[] keyRegisters = [.. keys.Select(k => before.BindKey(k.Value, input.Scope, node))];
         List<Aggregate> aggregates = [];
-        ScalarExpr?[] over = [.. results.Select(r => OverAggregates(r.Value, input, aggregates, node))];
-        ScalarExpr? kept = having is null ? null : OverAggregates(having, input, aggregates, node);
+        CellTests cells = new(input, node, _unsupported, [.. results.Select(static r => r.Value), .. having is null ? (ReadOnlySpan<ScalarExpr>)[] : [having]]);
+        ScalarExpr?[] over = [.. results.Select(r => OverAggregates(r.Value, input, aggregates, node, cells))];
+        ScalarExpr? kept = having is null ? null : OverAggregates(having, input, aggregates, node, cells);
+        _numbered += cells.Numbered;
         if (sets is not null && keyRegisters.Contains(ExpressionBinder.None)) return null; // noted
         GroupKey[] groups = [.. keyRegisters.Where(static r => r != ExpressionBinder.None).Select(r => new GroupKey(r, before.TypeOf(r), before.StorageOf(r)))];
         Draft after = sets is not null ? Follow(input.Draft, new GroupingSetsSink(groups, [.. aggregates], inOrder, sets.Value.Levels))
@@ -151,9 +153,9 @@ internal sealed partial class PlanBinder
 
     /// <summary>
     /// An expression with its aggregates bound (equal ones once, into <paramref name="aggregates"/>) and read as columns;
-    /// null when one of them, or what is beside them, is not supported (noted).
+    /// null when one of them, or what is beside them, is not supported (noted). Those of the rows of one value each are <paramref name="cells"/>' to bind.
     /// </summary>
-    private ScalarExpr? OverAggregates(ScalarExpr expression, Bound input, List<Aggregate> aggregates, string node)
+    private ScalarExpr? OverAggregates(ScalarExpr expression, Bound input, List<Aggregate> aggregates, string node, CellTests? cells = null)
     {
         bool supported = true;
         ScalarExpr over = Map(expression);
@@ -163,6 +165,10 @@ internal sealed partial class PlanBinder
         {
             switch (e)
             {
+                case var _ when cells?.Aggregate(e) is { } ofCell:
+                    return Known(ofCell);
+                case var _ when cells?.Distinct(e, Map) is { } distinct:
+                    return distinct;
                 // The least and the greatest of a group's distinct values are those of all its values.
                 case var _ when ExtremeOfDistinct(e) is { } ofAll:
                     return Map(ofAll);

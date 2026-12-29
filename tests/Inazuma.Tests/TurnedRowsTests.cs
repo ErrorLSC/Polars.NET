@@ -21,7 +21,7 @@ public sealed class TurnedRowsTests
     /// <summary>How many sorts of a plan are such reads.</summary>
     internal static int Turned(LogicalPlan plan, IBatchSource[] sources)
     {
-        return Count(PlanBinder.Bind(plan, [.. sources.Select(SourceBinding.NewTable)], null, null, true, true, out _, out _, out _, threads: true).Stages);
+        return Count(PlanBinder.Bind(plan, [.. sources.Select(SourceBinding.NewTable)], null, null, true, true, out _, out _, out _, out _, threads: true).Stages);
 
         static int Count(Stage[] stages) => stages.SelectMany(static s => s.Pipelines).Sum(static p => p.Entry switch
         {

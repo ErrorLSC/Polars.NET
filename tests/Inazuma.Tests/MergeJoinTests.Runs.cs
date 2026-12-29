@@ -457,7 +457,7 @@ public sealed class MergeJoinRunTests
         var (left, right) = Sides(made, keys);
         LogicalPlan summed = LogicalPlan.NewWithColumns(Join(Scan(0), Scan(1), ["I"], JoinKind.Inner), ListModule.OfArray([Tuple.Create("x", ScalarExpr.NewBinary(BinaryOp.Add, Col("L"), Col("L_r")))]));
         LogicalPlan plan = PlanTests.GroupBy(summed, [("S", Col("S"))], [("n", PlanTests.Agg(AggKind.Len, null)), ("x", PlanTests.Agg(AggKind.Sum, Col("x")))], inOrder: false);
-        var (stages, schema) = PlanBinder.Bind(plan, [SourceBinding.NewTable(left), SourceBinding.NewTable(right)], null, null, merge: true, group: false, out _, out int merged, out _);
+        var (stages, schema) = PlanBinder.Bind(plan, [SourceBinding.NewTable(left), SourceBinding.NewTable(right)], null, null, merge: true, group: false, out _, out int merged, out _, out _);
         Assert.Equal(1, merged);
         Ran seen = new();
         ConcurrentDictionary<int, int> ran = seen.Threads;

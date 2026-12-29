@@ -17,7 +17,7 @@ public partial class MergeJoinTests
     /// <summary>Which sides of a plan's one merged join are read from their end; "hashed": it is none.</summary>
     private static string TurnedSides(LogicalPlan plan, params IBatchSource[] sources)
     {
-        Stage[] stages = PlanBinder.Bind(plan, [.. sources.Select(SourceBinding.NewTable)], null, null, true, true, out _, out _, out _, threads: true).Stages;
+        Stage[] stages = PlanBinder.Bind(plan, [.. sources.Select(SourceBinding.NewTable)], null, null, true, true, out _, out _, out _, out _, threads: true).Stages;
         MergeJoin[] merges = [.. stages.SelectMany(static s => s.Pipelines).Select(static p => p.Entry).OfType<MergeJoin>()];
         if (merges.Length == 0) return stages.SelectMany(static s => s.Pipelines).Any(static p => p.Entry is TurnedInput) ? "hashed, a side turned" : "hashed";
         return string.Join(", ", merges.SelectMany(static m => (string[])[.. Is(m.Left) ? (string[])["left"] : [], .. Is(m.Right) ? (string[])["right"] : []])) is { Length: > 0 } sides ? sides : "none";

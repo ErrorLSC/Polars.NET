@@ -106,3 +106,62 @@ public unsafe class ValueMapTests
         Assert.Equal(0UL, listed[0]);
     }
 }
+
+/// <summary><see cref="ValuePlaces"/>: whichever way values are found (compared, by an array, by their hash), of every type.</summary>
+public unsafe class ValuePlacesTests
+{
+    [Fact]
+    public void Numbers_AreFound_HoweverFarApart()
+    {
+        Check<sbyte>([sbyte.MinValue, -1, 0, sbyte.MaxValue]);
+        Check<byte>([.. Enumerable.Range(0, 200).Select(static i => (byte)(255 - i))]);
+        Check<short>([short.MinValue, 5, short.MaxValue]);
+        Check<ushort>([.. Enumerable.Range(0, 40).Select(static i => (ushort)(i * 1600))]);
+        Check<int>([7, -1, 7, int.MaxValue, int.MinValue]);
+        Check<int>([.. Enumerable.Range(0, 100).Select(static i => i * 3 - 50)]);
+        Check<uint>([.. Enumerable.Range(0, 100).Select(static i => uint.MaxValue - (uint)i * 40_000_000)]);
+        Check<long>([.. Enumerable.Range(0, 1000).Select(static i => (long)i << 32), long.MinValue, long.MaxValue]);
+        Check<ulong>([.. Enumerable.Range(0, 20).Select(static i => ulong.MaxValue - (ulong)i)]);
+        Check<Int128>([1, 5, -7]);
+        Check<Int128>([.. Enumerable.Range(0, 50).Select(static i => (Int128)i << 64), Int128.MinValue, Int128.MaxValue]);
+
+        static void Check<T>(T[] keys) where T : unmanaged, System.Numerics.IBinaryInteger<T>, System.Numerics.IMinMaxValue<T>
+        {
+            using BlockScratch scratch = new();
+            ValuePlaces places = new(StorageTypes.Of<T>(), [.. keys.Select(static k => MemoryMarshal.AsBytes([k]).ToArray())]);
+            Assert.Equal(keys.Length, places.Count);
+            T[] rows = [.. keys, .. keys.Select(static k => unchecked(k + T.One)), .. keys.Select(static k => unchecked(k - T.One)), T.MinValue, T.MaxValue, T.Zero];
+            T* values = scratch.RentPointer<T>(rows.Length);
+            rows.CopyTo(new Span<T>(values, rows.Length));
+            ulong* valid = scratch.RentPointer<ulong>(Masks.Words(rows.Length));
+            for (int w = 0; w < Masks.Words(rows.Length); w++) valid[w] = 0xDDDD_DDDD_DDDD_DDDD;
+            foreach (bool nulls in (bool[])[false, true])
+            {
+                int* found = places.Find(ColumnBlock.Flat(StorageTypes.Of<T>(), values, nulls ? valid : null, rows.Length), scratch);
+                for (int i = 0; i < rows.Length; i++)
+                    Assert.Equal(nulls && i % 4 == 1 ? keys.Length : keys.IndexOf(rows[i]) is >= 0 and var at ? at : keys.Length, found[i]);
+            }
+            Assert.All(Enumerable.Range(0, 5), i => Assert.Equal(keys.Length, places.Find(ColumnBlock.Nulls(5), scratch)[i]));
+        }
+    }
+
+    [Fact]
+    public void ManyTexts_AreFoundByTheirHash()
+    {
+        string[] keys = [.. Enumerable.Range(0, 300).Select(static i => $"2024-01-{i:D4} and more"), "", "a", "a"];
+        using BlockScratch scratch = new();
+        ValuePlaces places = new(StorageType.Views, [.. keys.Select(Encoding.UTF8.GetBytes)]);
+        string[] rows = [.. keys, "2024-01-0300 and more", "b", "2024-01-0001"];
+        byte[] all = [.. rows.SelectMany(Encoding.UTF8.GetBytes)];
+        byte* bytes = scratch.RentPointer<byte>(all.Length);
+        all.CopyTo(new Span<byte>(bytes, all.Length));
+        Int128* views = scratch.RentPointer<Int128>(rows.Length);
+        for (int i = 0, at = 0; i < rows.Length; at += Encoding.UTF8.GetByteCount(rows[i]), i++) views[i] = NativeBinaryViewBuilder.View(Encoding.UTF8.GetBytes(rows[i]), 0, at);
+        ColumnBlock block = ColumnBlock.Flat(StorageType.Views, views, null, rows.Length);
+        block.Buffers = scratch.RentPointer<BytesBuffer>(1);
+        *block.Buffers = new(bytes, all.Length);
+        block.BufferCount = 1;
+        int* found = places.Find(block, scratch);
+        for (int i = 0; i < rows.Length; i++) Assert.Equal(keys.IndexOf(rows[i]) is >= 0 and var at ? at : keys.Length, found[i]);
+    }
+}

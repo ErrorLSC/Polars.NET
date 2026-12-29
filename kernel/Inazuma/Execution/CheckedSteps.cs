@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Numerics;
 using Apache.Arrow.Types;
@@ -372,6 +373,38 @@ internal sealed class LookupOrStep(int target, int source, int otherwise, Lookup
         Span<ulong> listed = worker.Scratch.RentMask(worker.Length);
         ColumnBlock found = worker.State(this, lookup.Open).Map(worker.Registers[source], listed, worker.Scratch);
         worker.Registers[target] = BlockKernels.Choose(listed, found, worker.Registers[otherwise], lookup.To, worker.Scratch);
+    }
+}
+
+/// <summary>
+/// The number of each row's values among those listed: of one register the place of its value in <paramref name="listed"/>, of several what
+/// <paramref name="numbers"/> has for their places together (the first one's counting for the most). The values of no number, nulls among them, have <paramref name="others"/>.
+/// </summary>
+internal sealed unsafe class PlaceStep(int target, int[] values, ValuePlaces[] listed, int[]? numbers, int others) : Step
+{
+    public override IEnumerable<int> Reads => values;
+
+    public override int Writes => target;
+
+    public override void Run(Worker worker)
+    {
+        int length = worker.Length;
+        int* places = listed[0].Find(worker.Registers[values[0]], worker.Scratch);
+        for (int v = 1; v < values.Length; v++)
+        {
+            int* next = listed[v].Find(worker.Registers[values[v]], worker.Scratch);
+            int width = listed[v].Count + 1;
+            for (int row = 0; row < length; row++) places[row] = places[row] * width + next[row];
+        }
+        if (numbers is not null)
+        {
+            fixed (int* number = numbers)
+            {
+                for (int row = 0; row < length; row++) places[row] = number[places[row]];
+            }
+        }
+        Debug.Assert(new ReadOnlySpan<int>(places, length).IndexOfAnyExceptInRange(0, others) < 0);
+        worker.Registers[target] = ColumnBlock.Flat(StorageType.Int32, places, null, length);
     }
 }
 

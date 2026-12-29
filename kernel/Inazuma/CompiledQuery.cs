@@ -14,7 +14,7 @@ internal sealed class CompiledQuery
     private readonly Stage[] _stages;
     private readonly EngineOptions _options;
 
-    private CompiledQuery(Stage[] stages, Schema schema, EngineOptions options, int[] leansOn, int merged, int grouped) => (_stages, Schema, _options, LeansOn, Merged, Grouped) = (stages, schema, options, leansOn, merged, grouped);
+    private CompiledQuery(Stage[] stages, Schema schema, EngineOptions options, int[] leansOn, int merged, int grouped, int numbered) => (_stages, Schema, _options, LeansOn, Merged, Grouped, Numbered) = (stages, schema, options, leansOn, merged, grouped, numbered);
 
     /// <summary>
     /// The slots of the sources each run reads in the order they say, ascending: those given with the plan, and those whose order a join
@@ -28,6 +28,9 @@ internal sealed class CompiledQuery
 
     /// <summary>How many groupings are done as their rows come: every one that can be, unless <see cref="EngineOptions.Group"/> refuses it.</summary>
     public int Grouped { get; }
+
+    /// <summary>How many numberings of values there are by which aggregates of the rows of one value each find their states (a PIVOT's): one for all that test the same expressions.</summary>
+    public int Numbered { get; }
 
     /// <summary>The result's columns (strings as views).</summary>
     public Schema Schema { get; }
@@ -54,8 +57,8 @@ internal sealed class CompiledQuery
         ArgumentOutOfRangeException.ThrowIfNegative(options.MergeAhead, nameof(options));
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.AheadBytes, nameof(options));
         ArgumentOutOfRangeException.ThrowIfNegative(options.RunPairs, nameof(options));
-        var (stages, schema) = PlanBinder.Bind(plan, sources, options.Build, inOrder, options.Merge != false, options.Group != false, out int[] leaned, out int merged, out int grouped, threads: options.Workers > 1);
-        return new(stages, schema, options, leaned, merged, grouped);
+        var (stages, schema) = PlanBinder.Bind(plan, sources, options.Build, inOrder, options.Merge != false, options.Group != false, out int[] leaned, out int merged, out int grouped, out int numbered, threads: options.Workers > 1);
+        return new(stages, schema, options, leaned, merged, grouped, numbered);
     }
 
     /// <summary>Runs the query: its rows as a stream of batches, which the caller disposes, as the stream.</summary>

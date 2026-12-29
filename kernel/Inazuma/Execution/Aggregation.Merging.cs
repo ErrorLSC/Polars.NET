@@ -78,6 +78,7 @@ internal sealed unsafe partial class AggregateTable
                 foreach (var (_, values) in _picked[p].Values) _values[values].Set(other._values[values], from, slots, taken);
             }
         }
+        MergeCells(other, first, groups);
         _newest = Math.Max(_newest, other._newest);
 
         static void Add(NativeArray<long> counts, NativeArray<long> others, ReadOnlySpan<int> groups, int first)
@@ -87,7 +88,7 @@ internal sealed unsafe partial class AggregateTable
     }
 
     /// <summary>Whether some of its groups may be merged without the others.</summary>
-    public bool Splits => _distincts.All(static d => d.IsSealed) && _collected.All(static c => c.IsSealed);
+    public bool Splits => _distincts.All(static d => d.IsSealed) && _collected.All(static c => c.IsSealed) && _cells.All(static c => c.Splits);
 
     /// <summary>
     /// Takes in <paramref name="count"/> groups of <paramref name="finer"/> from <paramref name="first"/> on, a table of the same aggregates
@@ -126,9 +127,16 @@ internal sealed unsafe partial class AggregateTable
         Span<int> groups = order.AsSpan(0, _count);
         _starts = new int[KeyGroups.Partitions + 1];
         _groups!.Partition(groups, _starts);
-        foreach (Distincts distincts in _distincts) distincts.Seal(groups);
-        foreach (Collected collected in _collected) collected.Seal(groups);
-        Renumber(groups, places: true, threads: 1);
+        PutInOrder(groups);
+        ReorderCells(groups);
+    }
+
+    // The states in the order of partitions, to be merged into others.
+    private void PutInOrder(ReadOnlySpan<int> order)
+    {
+        foreach (Distincts distincts in _distincts) distincts.Seal(order);
+        foreach (Collected collected in _collected) collected.Seal(order);
+        Renumber(order, places: true, threads: 1);
     }
 
     /// <summary>The groups a table takes in at a time where that can be chosen: what stays in a thread's cache.</summary>
@@ -308,6 +316,7 @@ internal sealed unsafe partial class AggregateTable
         foreach (Collected collected in _collected) collected.Reserve(count, parts.Length);
         if (_sink.InOrder) _picked[0].Places.Reserve(count);
         foreach (ValueSlots values in _values) values.Reserve(count, parts.Length);
+        for (int s = 0; s < _cells.Length; s++) _cells[s].Reserve([.. parts.Select(p => p._cells[s])], count * _sink.Cells.Sets[s].Width);
     }
 
     // The states of a part, by its number, as those of the groups from `at` on; side by side with others. Of the places only those the groups
@@ -332,13 +341,14 @@ internal sealed unsafe partial class AggregateTable
         for (int i = 0; i < _collected.Count; i++) _collected[i].Put(part._collected[i], number, count, at, threads);
         if (_sink.InOrder) _picked[0].Places.Put(part._picked[0].Places, count, at);
         for (int i = 0; i < _values.Count; i++) _values[i].Put(part._values[i], number, count, at);
+        for (int s = 0; s < _cells.Length; s++) _cells[s].Put(part._cells[s], number, at * _sink.Cells.Sets[s].Width, threads);
     }
 
     // The groups in another order. No more rows are added; with `places`, they are merged into others.
     private void Renumber(ReadOnlySpan<int> order, bool places, int threads)
     {
         // Side by side: each looks through all of its memory.
-        List<Action<ReadOnlySpan<int>>> states = [_groups!.Seal, By(_rows), _wide.Reorder, _longs.Reorder, _doubles.Reorder, _deviations.Reorder, _regressions.Reorder];
+        List<Action<ReadOnlySpan<int>>> states = [.. _groups is null ? (ReadOnlySpan<Action<ReadOnlySpan<int>>>)[] : [_groups.Seal], By(_rows), _wide.Reorder, _longs.Reorder, _doubles.Reorder, _deviations.Reorder, _regressions.Reorder];
         states.AddRange(_nulls.OfType<NativeArray<long>>().Select(By));
         states.AddRange(_extremes.Select(static e => (Action<ReadOnlySpan<int>>)e.Reorder));
         states.AddRange(_distincts.Select(static d => (Action<ReadOnlySpan<int>>)d.Reorder));

@@ -142,7 +142,7 @@ internal sealed partial class PlanBinder
     private readonly List<Draft> _scans = [];
     private readonly RowOrders _orders;
     private readonly bool _merge, _group, _threads;
-    private int _merged, _grouped;
+    private int _merged, _grouped, _numbered;
     private readonly Dictionary<LogicalPlan, int> _sharedInputs = new(ReferenceEqualityComparer.Instance); // the nodes that are the input of a Shared subplan, with its id
     private readonly HashSet<LogicalPlan> _leftOut = new(ReferenceEqualityComparer.Instance); // the sorts of rows that come in their order as it is
 
@@ -169,9 +169,9 @@ internal sealed partial class PlanBinder
     private sealed record MergeDraft(Draft Left, Draft Right, int[] LeftGiven, int[] RightGiven, int[] LeftKeys, int[] RightKeys, (string Left, string Right)[] Names, SortKey[] Order, MergeKind Kind, bool NullsEqual, string? ChecksLeft, string? ChecksRight);
 
     /// <summary>The stages of <paramref name="plan"/> and its columns, no join merging its inputs, no grouping done as its rows come and no sort left out.</summary>
-    /// <inheritdoc cref="Bind(LogicalPlan, IReadOnlyList{SourceBinding}, JoinSide?, IReadOnlyCollection{int}?, bool, bool, out int[], out int, out int, bool)"/>
+    /// <inheritdoc cref="Bind(LogicalPlan, IReadOnlyList{SourceBinding}, JoinSide?, IReadOnlyCollection{int}?, bool, bool, out int[], out int, out int, out int, bool)"/>
     public static (Stage[] Stages, Schema Schema) Bind(LogicalPlan plan, IReadOnlyList<SourceBinding> sources, JoinSide? build = null, IReadOnlyCollection<int>? inOrder = null) =>
-        Bind(plan, sources, build, inOrder, merge: false, group: false, out _, out _, out _);
+        Bind(plan, sources, build, inOrder, merge: false, group: false, out _, out _, out _, out _);
 
     /// <param name="plan">The plan.</param>
     /// <param name="sources">The sources its scans read, by slot.</param>
@@ -182,10 +182,11 @@ internal sealed partial class PlanBinder
     /// <param name="leaned">The slots of the sources read in the order they say: the caller's, and those the merged joins, the groupings done as their rows come and the sorts left out lean on.</param>
     /// <param name="merged">How many joins merge.</param>
     /// <param name="grouped">How many groupings are done as their rows come.</param>
+    /// <param name="numbered">How many numberings aggregates of the rows of one value each find their states by (<see cref="CompiledQuery.Numbered"/>).</param>
     /// <param name="threads">Whether several threads will run it: what comes behind a limit is then cut off from it where it would keep them from the work (<see cref="CutLimits"/>).</param>
     /// <exception cref="UnsupportedPlanException">Parts of the plan the engine does not run, all of them named.</exception>
     /// <exception cref="ArgumentException">A source to be read in the order it says is none of the plan's, or says no order.</exception>
-    public static (Stage[] Stages, Schema Schema) Bind(LogicalPlan plan, IReadOnlyList<SourceBinding> sources, JoinSide? build, IReadOnlyCollection<int>? inOrder, bool merge, bool group, out int[] leaned, out int merged, out int grouped, bool threads = false)
+    public static (Stage[] Stages, Schema Schema) Bind(LogicalPlan plan, IReadOnlyList<SourceBinding> sources, JoinSide? build, IReadOnlyCollection<int>? inOrder, bool merge, bool group, out int[] leaned, out int merged, out int grouped, out int numbered, bool threads = false)
     {
         inOrder ??= [];
         foreach (int slot in inOrder)
@@ -207,7 +208,7 @@ internal sealed partial class PlanBinder
         }
         if (binder._unsupported.Count > 0 || result is null) throw new UnsupportedPlanException(binder._unsupported);
         foreach (Draft scan in binder._scans) scan.InOrder = binder._inOrder.Contains(scan.Slot);
-        (leaned, merged, grouped) = ([.. binder._inOrder.Order()], binder._merged, binder._grouped);
+        (leaned, merged, grouped, numbered) = ([.. binder._inOrder.Order()], binder._merged, binder._grouped, binder._numbered);
         Stage[] stages = binder.Stages(result.Draft, [.. result.Scope.Columns.Select(static c => c.Register)]);
         return (stages, new Schema([.. result.Scope.Columns.Select(c => new Field(c.Name, ValueTypes.AsViews(result.Expressions.TypeOf(c.Register)), true))], null));
     }

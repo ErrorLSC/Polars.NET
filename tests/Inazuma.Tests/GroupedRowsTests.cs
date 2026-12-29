@@ -262,12 +262,12 @@ public sealed class GroupedRowsTests
             EngineOptions options = s_small with { Threads = threads, GroupRows = 8, Merge = merged > 0 };
             Assert.NotEmpty(Same(made_.Plan, sources, options, grouped, ordered, made_.LeansOn, merged));
         }
-        var (stages, _) = Kaminari.Inazuma.Binding.PlanBinder.Bind(made_.Plan, [.. sources.Select(SourceBinding.NewTable)], null, null, merge: merged > 0, group: true, out _, out _, out _);
+        var (stages, _) = Kaminari.Inazuma.Binding.PlanBinder.Bind(made_.Plan, [.. sources.Select(SourceBinding.NewTable)], null, null, merge: merged > 0, group: true, out _, out _, out _, out _);
         Assert.Equal(made_.Sorts, stages.Count(static s => s.Sink is SortSink));
         if (what == "a table sorted by the order it says")
         {
             // Left out as well where joins alone are to be merged, the table leaned on.
-            var (merging, _) = Kaminari.Inazuma.Binding.PlanBinder.Bind(made_.Plan, [.. sources.Select(SourceBinding.NewTable)], null, null, merge: true, group: false, out int[] leaned, out _, out _);
+            var (merging, _) = Kaminari.Inazuma.Binding.PlanBinder.Bind(made_.Plan, [.. sources.Select(SourceBinding.NewTable)], null, null, merge: true, group: false, out int[] leaned, out _, out _, out _);
             Assert.DoesNotContain(merging, static s => s.Sink is SortSink);
             Assert.Equal([0], leaned);
         }
@@ -601,7 +601,7 @@ public sealed class GroupedRowsTests
             Assert.Equal(300, Same(sorted, [source], options, 0, ordered: true, []).Count);
             Assert.Equal(11, Same(groups, [source], options, 0, ordered: false, []).Count);
         }
-        var (stages, _) = Kaminari.Inazuma.Binding.PlanBinder.Bind(sorted, [SourceBinding.NewTable(source)], null, null, merge: true, group: true, out _, out _, out _);
+        var (stages, _) = Kaminari.Inazuma.Binding.PlanBinder.Bind(sorted, [SourceBinding.NewTable(source)], null, null, merge: true, group: true, out _, out _, out _, out _);
         Assert.Contains(stages, static s => s.Sink is SortSink);
     }
 
@@ -624,7 +624,7 @@ public sealed class GroupedRowsTests
             // The five least keys are those of the limit, whichever way the groups came.
             Assert.Equal(5, rows.Count(static row => row.Split('|')[2] != "~"));
         }
-        var (stages, _) = Kaminari.Inazuma.Binding.PlanBinder.Bind(plan, [SourceBinding.NewTable(source)], null, null, merge: false, group: true, out _, out _, out _);
+        var (stages, _) = Kaminari.Inazuma.Binding.PlanBinder.Bind(plan, [SourceBinding.NewTable(source)], null, null, merge: false, group: true, out _, out _, out _, out _);
         Assert.Contains(stages, static s => s.Sink is SortSink);
     }
 
@@ -642,10 +642,10 @@ public sealed class GroupedRowsTests
         SourceBinding[] sources = [SourceBinding.NewTable(left), SourceBinding.NewTable(right)];
         foreach (LogicalPlan input in (LogicalPlan[])[sorted, Scan(0)])
         {
-            var (grouping, _) = Kaminari.Inazuma.Binding.PlanBinder.Bind(Groups(input), sources, null, null, merge: false, group: true, out int[] leaned, out _, out int grouped);
+            var (grouping, _) = Kaminari.Inazuma.Binding.PlanBinder.Bind(Groups(input), sources, null, null, merge: false, group: true, out int[] leaned, out _, out int grouped, out _);
             Assert.Equal((1, "rows"), (grouped, grouping.SelectMany(static s => s.Pipelines).Select(static p => p.Entry).OfType<GroupedInput>().Single().Checks));
             Assert.Equal([0], leaned);
-            var (merging, _) = Kaminari.Inazuma.Binding.PlanBinder.Bind(Join(input, Scan(1), ["I"], JoinKind.Inner), sources, null, null, merge: true, group: false, out leaned, out int merged, out _);
+            var (merging, _) = Kaminari.Inazuma.Binding.PlanBinder.Bind(Join(input, Scan(1), ["I"], JoinKind.Inner), sources, null, null, merge: true, group: false, out leaned, out int merged, out _, out _);
             MergeJoin join = merging.SelectMany(static s => s.Pipelines).Select(static p => p.Entry).OfType<MergeJoin>().Single();
             Assert.Equal((1, "rows", "rows"), (merged, join.ChecksLeft, join.ChecksRight));
             Assert.Equal([0, 1], leaned);

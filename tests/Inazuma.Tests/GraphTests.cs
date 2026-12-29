@@ -320,8 +320,8 @@ public sealed partial class PlanTests
                          (LogicalPlan.NewUnion(Below(Limit(Below(shared, 7000), 5, 4000), 3000), shared, true), 0), // others read what is before it
                      ])
             {
-                Assert.Equal(cut, Cut(PlanBinder.Bind(plan, [SourceBinding.NewTable(source)], null, null, true, true, out _, out _, out _, threads: true).Stages));
-                Assert.Equal(0, Cut(PlanBinder.Bind(plan, [SourceBinding.NewTable(source)], null, null, true, true, out _, out _, out _).Stages));
+                Assert.Equal(cut, Cut(PlanBinder.Bind(plan, [SourceBinding.NewTable(source)], null, null, true, true, out _, out _, out _, out _, threads: true).Stages));
+                Assert.Equal(0, Cut(PlanBinder.Bind(plan, [SourceBinding.NewTable(source)], null, null, true, true, out _, out _, out _, out _).Stages));
                 Counted read = new(source);
                 Assert.NotEmpty(Tables.Run(plan, read, new(BlockRows: 256, Threads: 4, MorselRows: 1024)));
                 Assert.Single(read.Reads);

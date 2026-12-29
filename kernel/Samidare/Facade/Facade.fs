@@ -108,7 +108,6 @@ module internal SqlPlans =
             if leans && backend.ChecksSourceOrder then LogicalOptimizer.optimizeCompleteInOrder unstable statistics sources prepared
             else LogicalOptimizer.optimizeComplete unstable statistics sources prepared, []
         let optimized = if backend.CountsDistinctByGrouping then OptimizerProbe.watched "DistinctsByGrouping" (GroupingRewrites.distinctsByGrouping sources) optimized else optimized
-        let optimized = if backend.CountsDistinctByGrouping then OptimizerProbe.watched "SpreadTests" (GroupingRewrites.spreadTests sources) optimized else optimized
         let optimized = if backend.GroupsFasterByNumbers then OptimizerProbe.watched "NumberedStrings" (NumberedStrings.apply sources) optimized else optimized
         // Behind all others: what is still the same then is what every reader wants.
         let optimized = if backend.RepeatsSubplans then OptimizerProbe.watched "RepeatedSubplans" RepeatedSubplans.apply optimized else optimized
@@ -257,7 +256,7 @@ type QueryCompiler =
                                             Kaminari.Samidare.Config.SamidareConfig.AllowUnstableOrdering
                                             Kaminari.Samidare.Config.SamidareConfig.CollectColumnStatistics
                                             compiled.Sources
-                                        |> (if scope.Backend.CountsDistinctByGrouping then OptimizerProbe.watched "DistinctsByGrouping" (GroupingRewrites.distinctsByGrouping compiled.Sources >> GroupingRewrites.spreadTests compiled.Sources) else id)
+                                        |> (if scope.Backend.CountsDistinctByGrouping then OptimizerProbe.watched "DistinctsByGrouping" (GroupingRewrites.distinctsByGrouping compiled.Sources) else id)
                                         |> OptimizerProbe.tellCompleted compiled.Sources
                             }
                         // Groups chosen in the engine: the plan's rows are those to group, as without the steps that chose them.

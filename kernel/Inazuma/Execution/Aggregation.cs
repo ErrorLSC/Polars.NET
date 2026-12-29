@@ -94,8 +94,11 @@ internal sealed record Aggregate(AggKind Kind, int Input, IArrowType InputType, 
     /// </summary>
     public RowStep[] Steps { get; init; } = [];
 
+    /// <summary>The one value whose rows alone it is of; null: every row. (Of kinds that pass over nulls, or count distinct values; not of lists.)</summary>
+    public Cell? Cell { get; init; }
+
     /// <summary>Whether another is the same aggregate of the same rows: one state is both's.</summary>
-    public bool IsSameAs(Aggregate other) => Input == other.Input && Kind.Equals(other.Kind) && Distinct == other.Distinct && Keep == other.Keep && RowStep.AreSame(Steps, other.Steps);
+    public bool IsSameAs(Aggregate other) => Cell == other.Cell && Input == other.Input && Kind.Equals(other.Kind) && Distinct == other.Distinct && Keep == other.Keep && RowStep.AreSame(Steps, other.Steps);
 
     /// <summary>
     /// Whether only a grouping computes it: each value counted once, all of a group's kept until the group has its rows, or those of the rows of a condition or in an
@@ -172,7 +175,7 @@ internal sealed class AggregateSink(GroupKey[] keys, Aggregate[] aggregates, boo
     private readonly bool _byRows = aggregates.Where((a, i) => (a.Picks || a.Lists) && read?.Contains(keys.Length + i) != false).Any();
 
     public override int[] Inputs => _inputs ??=
-        [.. keys.Select(static k => k.Register).Concat(aggregates.Where((a, i) => a.Input >= 0 && Reads(i)).SelectMany(static a => (int[])[a.Input, .. a.Keep >= 0 ? [a.Keep] : (ReadOnlySpan<int>)[], .. a.Steps.SelectMany(static s => s.Columns).Select(static k => k.Register)])).Distinct()];
+        [.. keys.Select(static k => k.Register).Concat(aggregates.Where((a, i) => a.Input >= 0 && Reads(i)).SelectMany(static a => (int[])[a.Input, .. a.Keep >= 0 ? [a.Keep] : (ReadOnlySpan<int>)[], .. a.Cell is { } cell ? [cell.Register] : (ReadOnlySpan<int>)[], .. a.Steps.SelectMany(static s => s.Columns).Select(static k => k.Register)])).Distinct()];
 
     private int[]? _inputs;
 
@@ -181,6 +184,35 @@ internal sealed class AggregateSink(GroupKey[] keys, Aggregate[] aggregates, boo
     /// <summary>The same for groups made from this one's by some of its keys: a state of either is one of the other's.</summary>
     public AggregateSink OfLevel(int[] of) => new([.. of.Select(k => keys[k])], aggregates, inOrder,
         read is null ? null : read.Where(c => c >= keys.Length).Select(c => c - keys.Length + of.Length).ToHashSet()) { IsLevel = true, _inputs = Inputs };
+
+    /// <summary>The aggregates of the rows of one value each, by what numbers the values; for each aggregate which set it is of and which aggregate of a cell (-1: none).</summary>
+    public SinkCells Cells => _cells ??= CellsOf();
+
+    private SinkCells? _cells; // (made by whichever thread asks first, or by several)
+
+    private SinkCells CellsOf()
+    {
+        var of = new (int, int)[aggregates.Length];
+        of.AsSpan().Fill((-1, -1));
+        List<CellSet> sets = [];
+        foreach (var asked in aggregates.Index().Where(a => a.Item.Cell is not null && Reads(a.Index)).GroupBy(static a => a.Item.Cell!.Value.Register))
+        {
+            List<Aggregate> own = [];
+            foreach (var (number, aggregate) in asked)
+            {
+                Aggregate ofCell = aggregate with { Cell = null };
+                int known = own.FindIndex(ofCell.IsSameAs);
+                if (known < 0)
+                {
+                    known = own.Count;
+                    own.Add(ofCell);
+                }
+                of[number] = (sets.Count, known);
+            }
+            sets.Add(new(Inputs.IndexOf(asked.Key), asked.First().Item.Cell!.Value.Places, new([], [.. own], false) { _inputs = Inputs }));
+        }
+        return new([.. sets], of);
+    }
 
     public override IGathering Start() => new AggregateTable(this);
 
@@ -222,24 +254,28 @@ internal sealed unsafe partial class AggregateTable : IPartialGathering, IRowBlo
     private readonly int[] _states; // where each aggregate's state is among those of its kind
     private readonly int[] _conditions; // the columns of the conditions whose rows alone some states take, each once
     private int _count; // the groups whose states are there
+    private readonly bool _isOne; // whether all rows are one group
 
     public AggregateTable(AggregateSink sink) : this(sink, sink.Keys.Length > 0 ? new(sink.Keys.Length) { Lead = sink.Lead } : null)
     {
     }
 
-    private AggregateTable(AggregateSink sink, KeyGroups? groups)
+    // (`isCells`: without keys, but of as many groups as its owner says.)
+    private AggregateTable(AggregateSink sink, KeyGroups? groups, bool isCells = false)
     {
         _sink = sink;
+        _isOne = groups is null && !isCells;
         _keyInputs = [.. sink.Keys.Select(k => sink.Inputs.IndexOf(k.Register))];
         _keyTypes = [.. sink.Keys.Select(static k => k.Type)];
-        _inputs = [.. sink.Aggregates.Select((a, i) => a.Input >= 0 && sink.Reads(i) ? sink.Inputs.IndexOf(a.Input) : -1)];
+        _inputs = [.. sink.Aggregates.Select((a, i) => a.Input >= 0 && a.Cell is null && sink.Reads(i) ? sink.Inputs.IndexOf(a.Input) : -1)];
         _nulls = new NativeArray<long>?[sink.Inputs.Length];
         _countsNulls = [.. sink.Inputs.Select((_, input) => sink.Aggregates.Where((a, i) => _inputs[i] == input && !a.Picks && !a.Distinct && !a.Spreads && !a.Relates && !a.Lists).Any())];
         if (sink.InOrder) _ = PickedBy(false, -1, -1, []);
         _states = [.. sink.Aggregates.Select((a, i) => _inputs[i] < 0 ? -1 : StateOf(a, _inputs[i], a.Keep < 0 ? -1 : sink.Inputs.IndexOf(a.Keep), [.. a.Steps.Select(s => s.Over(r => sink.Inputs.IndexOf(r)))]))];
         _conditions = [.. _picked.Select(static p => p.Keep).Concat(_distincts.Select(static d => d.Keep)).Concat(_collected.OfType<Listed>().Select(static l => l.Keep)).Where(static k => k >= 0).Distinct()];
         _groups = groups;
-        if (_groups is null) Grow(1);
+        _cells = [.. Enumerable.Range(0, sink.Cells.Sets.Length).Select(CellsOf)];
+        if (_isOne) Grow(1);
     }
 
     private int StateOf(Aggregate aggregate, int input, int keep, RowStep[] steps)
@@ -257,9 +293,9 @@ internal sealed unsafe partial class AggregateTable : IPartialGathering, IRowBlo
             Collected? values = _collected.Find(c => c.Input == input && c is Listed == aggregate.Lists && c is Modes == kind.IsMode && (c is not Listed listed || listed.Keep == keep && RowStep.AreSame(listed.Steps, steps)));
             if (values is null)
             {
-                _collected.Add(values = aggregate.Lists ? new Listed(input, keep, steps, ((ListType)aggregate.Type).ValueDataType, _sink.Keys.Length > 0, aggregate.Shown)
-                    : kind.IsMode ? new Modes(input, aggregate.InputType, _sink.Keys.Length > 0)
-                    : ValueTypes.Visit<CollectedOf, Collected>(aggregate.InputType, new(input, _sink.Keys.Length > 0, aggregate.Shown)));
+                _collected.Add(values = aggregate.Lists ? new Listed(input, keep, steps, ((ListType)aggregate.Type).ValueDataType, !_isOne, aggregate.Shown)
+                    : kind.IsMode ? new Modes(input, aggregate.InputType, !_isOne)
+                    : ValueTypes.Visit<CollectedOf, Collected>(aggregate.InputType, new(input, !_isOne, aggregate.Shown)));
             }
             _quantiles.Add((values, values.Of(kind)));
             return _quantiles.Count - 1;
@@ -424,8 +460,9 @@ internal sealed unsafe partial class AggregateTable : IPartialGathering, IRowBlo
     public void Expect(int groups)
     {
         // (More than a query holds: left to the groups that come to say so.)
-        if (_count > 0 || groups <= 0 || (long)groups * Math.Max(1, _sink.Aggregates.Length) > System.Array.MaxLength) return;
+        if (_count > 0 || groups <= 0 || StatesOf(_sink, groups) > System.Array.MaxLength) return;
         _groups?.Reserve(groups);
+        for (int s = 0; s < _cells.Length; s++) _cells[s].Expect(groups * _sink.Cells.Sets[s].Width);
         _rows.Reserve(groups);
         _wide.Reserve(groups);
         _longs.Reserve(groups);
@@ -439,9 +476,9 @@ internal sealed unsafe partial class AggregateTable : IPartialGathering, IRowBlo
         foreach (Picked picked in _picked) picked.Places.Reserve(groups);
     }
 
-    // The rows of a block into the states of their groups: of `groups`, or all of `only`.
+    // The rows of a block into the states of their groups: of `groups`, or all of `only`. With `listed` the states that keep the values of rows take those of these rows alone.
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private void Add(ReadOnlySpan<ColumnBlock> columns, int length, int* groups, int only, int known, Int128* places, BlockScratch scratch)
+    private void Add(ReadOnlySpan<ColumnBlock> columns, int length, int* groups, int only, int known, Int128* places, BlockScratch scratch, ulong* listed = null)
     {
         if (groups == null) _rows.At(only) += length;
         else AggregateKernels.Count(groups, length, Pointer(_rows));
@@ -460,13 +497,14 @@ internal sealed unsafe partial class AggregateTable : IPartialGathering, IRowBlo
         {
             for (int c = 0; c < _conditions.Length; c++) BlockKernels.LoadTrue(columns[_conditions[c]], new(conditions + (long)c * words, words), scratch);
         }
-        foreach (Distincts distincts in _distincts) distincts.Add(columns[distincts.Input], True(distincts.Keep), groups, only, length, scratch);
+        foreach (Distincts distincts in _distincts) distincts.Add(columns[distincts.Input], listed != null ? listed : True(distincts.Keep), groups, only, length, scratch);
         foreach (Collected collected in _collected)
         {
-            if (collected is Listed listed) listed.Add(columns, True(listed.Keep), groups, only, length, _row, places, scratch);
-            else collected.Add(columns[collected.Input], groups, only, length, _row, places, scratch);
+            if (collected is Listed lists) lists.Add(columns, True(lists.Keep), groups, only, length, _row, places, scratch);
+            else collected.Add(listed == null ? columns[collected.Input] : Among(columns[collected.Input], listed, scratch), groups, only, length, _row, places, scratch);
         }
         foreach (Picked picked in _picked) Pick(picked, columns, True(picked.Keep), groups, only, length, known, places, scratch);
+        if (_cells.Length > 0) AddCells(columns, length, groups, only, known, places, scratch);
         _row += length;
 
         // Those of the condition in a column, for the states to read; null: there is none (or no row).
@@ -482,8 +520,9 @@ internal sealed unsafe partial class AggregateTable : IPartialGathering, IRowBlo
         foreach (Collected collected in _collected) collected.Clear();
         foreach (Extremes extremes in _extremes) extremes.Clear();
         foreach (ValueSlots values in _values) values.Clear();
+        foreach (AggregateTable cells in _cells) cells.Clear();
         (_count, _newest) = (0, -1);
-        if (_groups is null) Grow(1);
+        if (_isOne) Grow(1);
     }
 
     // The nulls of an input by group, counted from now on.
@@ -519,12 +558,21 @@ internal sealed unsafe partial class AggregateTable : IPartialGathering, IRowBlo
         foreach (Distincts distincts in _distincts) distincts.Grow(_count, count);
         foreach (Picked picked in _picked) picked.Grow(_count, count);
         foreach (ValueSlots values in _values) values.Grow(_count, count);
+        for (int s = 0; s < _cells.Length; s++) _cells[s].Grow(count * _sink.Cells.Sets[s].Width);
         _count = count;
     }
 
     private static void Check(AggregateSink sink, long groups)
     {
-        if (groups * Math.Max(1, sink.Aggregates.Length) > System.Array.MaxLength) throw new NotSupportedException($"{groups} groups of {sink.Aggregates.Length} aggregates are more than a query holds.");
+        if (StatesOf(sink, groups) > System.Array.MaxLength) throw new NotSupportedException($"{groups} groups of {sink.Aggregates.Length} aggregates are more than a query holds.");
+    }
+
+    // The states of so many groups, at most: cells hold more than are read.
+    private static long StatesOf(AggregateSink sink, long groups)
+    {
+        long states = groups * Math.Max(1, sink.Aggregates.Length);
+        foreach (CellSet set in sink.Cells.Sets) states = Math.Max(states, groups * set.Width * set.Sink.Aggregates.Length);
+        return states;
     }
 
     /// <summary>What is thrown for a sum of decimals that none holds.</summary>
@@ -550,16 +598,23 @@ internal sealed unsafe partial class AggregateTable : IPartialGathering, IRowBlo
     /// <summary>Puts the groups in order where that is asked for, and lets go of what only more rows would need.</summary>
     public void Settle(int threads)
     {
-        // The medians and quantiles are picked first: it is they that are put in order then, not the values they come from.
-        foreach (Collected collected in _collected) collected.Pick(_count, threads);
         // Those of one thread, or of few rows, are in order already.
         using NativeArray<int>? order = _sink.InOrder && !_picked[0].Places.InOrder(_count) ? new(Math.Max(1, _count)) : null;
         Span<int> groups = order is null ? default : order.AsSpan(0, _count);
         if (order is not null) _picked[0].Places.Sort(groups, threads);
+        SettleStates(groups, order is not null, threads);
+        SettleCells(groups, threads);
+    }
+
+    // The states put in `order`, which may leave groups out, where they are not in it.
+    private void SettleStates(ReadOnlySpan<int> order, bool reorders, int threads)
+    {
+        // The medians and quantiles are picked first: it is they that are put in order then, not the values they come from.
+        foreach (Collected collected in _collected) collected.Pick(_count, threads);
         // Let go before the states are put in order, which takes memory of its own.
         foreach (Picked picked in _picked) picked.Dispose();
         // The states are put in order, not what is made of them: that is worked out for the groups someone reads.
-        if (order is not null) Renumber(groups, places: false, threads);
+        if (reorders) Renumber(order, places: false, threads);
         foreach (Distincts distincts in _distincts) distincts.Settle();
         foreach (Collected collected in _collected) collected.Settle();
     }
@@ -570,9 +625,9 @@ internal sealed unsafe partial class AggregateTable : IPartialGathering, IRowBlo
     {
         get
         {
-            int rows = _count;
-            foreach (Distincts distincts in _distincts) rows = Math.Max(rows, distincts.Pairs);
-            foreach (Collected collected in _collected) rows = Math.Max(rows, collected.Count);
+            int rows = Math.Max(_count, CellRows);
+            rows = Math.Max(rows, Kept);
+            foreach (AggregateTable cells in _cells) rows = Math.Max(rows, cells.Kept);
             return rows;
         }
     }
@@ -582,11 +637,35 @@ internal sealed unsafe partial class AggregateTable : IPartialGathering, IRowBlo
         get
         {
             long bytes = _groups?.TextBytes ?? 0;
+            bytes += TextBytes;
+            foreach (AggregateTable cells in _cells) bytes += cells.TextBytes;
+            return Math.Max(((IPartialGathering)this).Rows, bytes / IPartialGathering.BytesOfARow);
+        }
+    }
+
+    // The most values that one of its states keeps.
+    private int Kept
+    {
+        get
+        {
+            int kept = 0;
+            foreach (Distincts distincts in _distincts) kept = Math.Max(kept, distincts.Pairs);
+            foreach (Collected collected in _collected) kept = Math.Max(kept, collected.Count);
+            return kept;
+        }
+    }
+
+    // The bytes of the strings among the states.
+    private long TextBytes
+    {
+        get
+        {
+            long bytes = 0;
             foreach (ValueSlots values in _values) bytes += values.BytesUsed;
             foreach (Extremes extremes in _extremes) bytes += extremes.BytesUsed;
             foreach (Distincts distincts in _distincts) bytes += distincts.BytesUsed;
             foreach (Collected collected in _collected) bytes += collected.BytesUsed;
-            return Math.Max(((IPartialGathering)this).Rows, bytes / IPartialGathering.BytesOfARow);
+            return bytes;
         }
     }
 
@@ -600,6 +679,7 @@ internal sealed unsafe partial class AggregateTable : IPartialGathering, IRowBlo
         if (column < _sink.Keys.Length) return _groups!.Keys(column, start, length, _sink.Keys[column].Storage, scratch);
         int number = column - _sink.Keys.Length;
         Aggregate aggregate = _sink.Aggregates[number];
+        if (aggregate.Cell is { } cell && _sink.Cells.Of[number] is var (set, own)) return _cells[set].Block(own, cell.Place * _count + start, length, scratch);
         AggKind kind = aggregate.Kind;
         ReadOnlySpan<long> rows = _rows.AsSpan(start, length), nulls = _inputs[number] >= 0 && _nulls[_inputs[number]] is { } counts ? counts.AsSpan(start, length) : default;
         if (kind.IsLen || kind.IsCount)
@@ -666,5 +746,6 @@ internal sealed unsafe partial class AggregateTable : IPartialGathering, IRowBlo
         foreach (Collected collected in _collected) collected.Dispose();
         foreach (Picked picked in _picked) picked.Dispose();
         foreach (ValueSlots values in _values) values.Dispose();
+        foreach (AggregateTable cells in _cells) cells.Dispose();
     }
 }

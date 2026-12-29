@@ -43,9 +43,10 @@ internal sealed unsafe class PartitionedRows : IPartialGathering
         (_sink, _before) = (sink, before);
         _rows = new([.. sink.Inputs.Select(r => new KeptColumn(r, TypeOf(r)))]);
 
-        // (What is neither a key, a value nor a column of a step over a list's rows is a condition.)
+        // (What is neither a key, a value, the number of one (Cell) nor a column of a step over a list's rows is a condition.)
         IArrowType TypeOf(int register) => ValueTypes.AsViews(sink.Keys.Where(k => k.Register == register).Select(static k => k.Type).FirstOrDefault()
             ?? sink.Aggregates.FirstOrDefault(a => a.Input == register)?.InputType
+            ?? (sink.Aggregates.Any(a => a.Cell?.Register == register) ? Int32Type.Default : null)
             ?? sink.Aggregates.SelectMany(static a => a.Steps).SelectMany(static s => s.Columns).Where(k => k.Register == register).Select(static k => k.Type).FirstOrDefault() ?? BooleanType.Default);
     }
 
