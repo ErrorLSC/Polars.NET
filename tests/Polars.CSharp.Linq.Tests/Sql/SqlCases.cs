@@ -402,6 +402,8 @@ public static class SqlCases
         "SELECT g, sum(CASE WHEN o = 1 THEN k ELSE 0 END) AS a, sum(CASE WHEN o = 2 THEN k ELSE 0 END) AS b, sum(CASE o WHEN 3 THEN 1 ELSE 0 END) AS c, max(CASE WHEN o = 1 THEN 1 ELSE 0 END) AS d, min(CASE WHEN o = 2 THEN s ELSE 'm' END) AS e, count(CASE WHEN o = 3 THEN k ELSE 0 END) AS f FROM t GROUP BY g ORDER BY g",
         "SELECT x, sum(CASE WHEN m = 1 THEN v ELSE 0 END) AS a, sum(CASE WHEN m = 2 THEN v ELSE 0 END) AS b, max(CASE WHEN m = 1 THEN v ELSE 0 END) AS c, avg(CASE WHEN m = 2 THEN CAST(v AS DECIMAL(9, 2)) ELSE 0 END) AS d FROM (VALUES (1, 1, NULL), (1, 1, NULL), (2, 1, NULL), (2, 2, 5), (3, NULL, 7), (4, 1, -3), (5, 2, NULL), (5, NULL, NULL)) y(x, m, v) GROUP BY x ORDER BY x",
         "SELECT sum(CASE WHEN o = 1 THEN k ELSE 0 END) AS a, sum(CASE WHEN o = 2 THEN k ELSE 0 END) AS b, max(CASE WHEN o = 2 THEN k ELSE 0 END) AS c FROM t WHERE k > 1000000",
+        // Of a product of decimals, which is checked.
+        "SELECT g, sum(CASE WHEN o = 1 THEN CAST(k AS DECIMAL(9, 2)) * (1 - CAST(o AS DECIMAL(3, 2))) ELSE 0 END) AS a, sum(CASE WHEN o = 2 THEN CAST(k AS DECIMAL(9, 2)) * (1 - CAST(o AS DECIMAL(3, 2))) ELSE 0 END) AS b FROM t GROUP BY g ORDER BY g",
         // Behind a table: names, the names of its columns, another behind it, UNPIVOT before and after it.
         $"SELECT * FROM {Long} PIVOT (sum(pop) FOR y IN (2000, 2010) GROUP BY city) ORDER BY city",
         $"SELECT * FROM {Long} PIVOT (sum(pop) AS total, max(pop) AS most FOR y IN (2000 AS a, 2010 AS b) q IN (1, 2) GROUP BY city) ORDER BY city",

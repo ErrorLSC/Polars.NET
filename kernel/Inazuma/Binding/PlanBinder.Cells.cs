@@ -19,12 +19,22 @@ internal sealed partial class PlanBinder
     {
         private const int FewestValues = 2;
 
+        /// <summary>The runs of numbers a row is tested for before a value of its that may fail counts; of more the aggregates are tested each.</summary>
+        private const int MostRuns = 8;
+
+        // What a value's test calls the number of a row.
+        private const string Place = "number of the cell", Value = "value of the cell";
+
         /// <summary>The expressions tested together and the values asked for, each with its number; the register that numbers them, once it is made.</summary>
         private sealed class Tests(ScalarExpr[] of)
         {
             public ScalarExpr[] Of => of;
             public List<LiteralValue[]> Values { get; } = [];
             public Dictionary<FSharpList<LiteralValue>, int> Numbers { get; } = [];
+
+            /// <summary>The numbers each value is asked for by.</summary>
+            public Dictionary<ScalarExpr, SortedSet<int>> AskedBy { get; } = new(ExactExpressions.Instance);
+
             public int? Register { get; set; }
             public bool IsUsed { get; set; }
         }
@@ -46,7 +56,12 @@ internal sealed partial class PlanBinder
 
         private void Collect(ScalarExpr e)
         {
-            if (OfOneValue(DistinctWhere(e) is var (value, test) ? DistinctOf(value, test) : OrElse(e)?.OfCell ?? e) is var (_, _, _, tests)) Find(tests, add: true);
+            if (OfOneValue(DistinctWhere(e) is var (value, test) ? DistinctOf(value, test) : OrElse(e)?.OfCell ?? e) is var (_, _, of, equal))
+            {
+                if (Find(equal, add: true) is not var (tests, number)) return;
+                if (!tests.AskedBy.TryGetValue(of, out SortedSet<int>? numbers)) tests.AskedBy.Add(of, numbers = []);
+                numbers.Add(number);
+            }
             else if (e is not (ScalarExpr.Window or ScalarExpr.Subquery))
             {
                 foreach (ScalarExpr part in ScalarExprOps.children(e)) Collect(part);
@@ -60,17 +75,38 @@ internal sealed partial class PlanBinder
         public Aggregate? Aggregate(ScalarExpr e)
         {
             if (_tests.Count == 0 || OfOneValue(e) is not var (kind, distinct, value, equal) || Find(equal, add: false) is not var (tests, number) || tests.Values.Count < FewestValues) return null;
-            // The value is computed for every row: one that may fail on a row of another value is left to the test.
-            if (_input.Expressions.MayFail(value, _input.Scope, _node)) return null;
             int noted = _unsupported.Count;
             if ((tests.Register ??= _input.Expressions.Placed(tests.Of, tests.Values, _input.Scope, _node)) is var register and not ExpressionBinder.None
-                && _input.Expressions.Aggregate((ScalarExpr.Aggregation)ScalarExpr.NewAggregation(kind, FSharpOption<ScalarExpr>.Some(value), distinct), _input.Scope, _node) is { } ofAll)
+                && Read() is var (read, scope)
+                && _input.Expressions.Aggregate((ScalarExpr.Aggregation)ScalarExpr.NewAggregation(kind, FSharpOption<ScalarExpr>.Some(read), distinct), scope, _node) is { } ofAll)
             {
                 tests.IsUsed = true;
                 return ofAll with { Cell = new(register, number, tests.Values.Count) };
             }
             _unsupported.RemoveRange(noted, _unsupported.Count - noted); // (what is wrong with it is told as it is written)
             return null;
+
+            // The value is computed for every row. One that may fail (a product of decimals, a checked cast) may do so on the rows of the cells that ask for it alone, as it would behind their tests.
+            (ScalarExpr, Scope)? Read()
+            {
+                if (!_input.Expressions.MayFail(value, _input.Scope, _node)) return (value, _input.Scope);
+                if (!tests.AskedBy.TryGetValue(value, out SortedSet<int>? numbers)) return null;
+                List<(int First, int Last)> runs = [];
+                foreach (int n in numbers)
+                {
+                    if (runs is [.., var (first, last)] && last == n - 1) runs[^1] = (first, n);
+                    else runs.Add((n, n));
+                }
+                if (runs.Count > MostRuns) return null;
+                ScalarExpr place = ScalarExpr.NewColumn(Place);
+                ScalarExpr asked = runs.Select(r => ScalarExpr.NewBinary(BinaryOp.And, Compared(BinaryOp.GtEq, r.First), Compared(BinaryOp.LtEq, r.Last))).Aggregate(static (one, other) => ScalarExpr.NewBinary(BinaryOp.Or, one, other));
+                Scope placed = new([.. _input.Scope.Columns, (Place, tests.Register!.Value, null)]);
+                // Numbers added up or counted go to the others' cells whatever they are: nobody reads those. (To make them null costs as much as adding them.) Any other aggregate has nulls there.
+                if (!(kind.IsSum || kind.IsSumOrNull || kind.IsCount && !distinct) || _input.Expressions.TypeOf(value, _input.Scope, _node) is not (IntegerType or FloatType or DoubleType or Decimal128Type)) return (WhereHolds(asked, value), placed);
+                return _input.Expressions.BindWhere(value, asked, placed, _node) is var register and not ExpressionBinder.None ? (ScalarExpr.NewColumn(Value), new([(Value, register, null)])) : null;
+
+                ScalarExpr Compared(BinaryOp op, int with) => ScalarExpr.NewBinary(op, place, ScalarExpr.NewLiteral(LiteralValue.NewInt32(with)));
+            }
         }
 
         /// <summary>

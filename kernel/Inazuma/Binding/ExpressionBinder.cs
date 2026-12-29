@@ -73,6 +73,13 @@ internal sealed partial class ExpressionBinder(List<string> unsupported)
     /// <summary>The register of <paramref name="expression"/>, whose columns are those of <paramref name="scope"/>; <see cref="None"/> when it is not supported.</summary>
     public int Bind(ScalarExpr expression, Scope scope, string node) => InRegisters(expression, scope, node) is { } e ? Bind(e, node) : None;
 
+    /// <summary>
+    /// The same for the rows <paramref name="where"/> holds for: what may fail in it fails on those alone. What the register has on any other row is no value of the expression's (whatever number
+    /// was there, a null or none): only who reads none of those takes it.
+    /// </summary>
+    public int BindWhere(ScalarExpr expression, ScalarExpr where, Scope scope, string node) =>
+        InRegisters(expression, scope, node) is { } e && InRegisters(where, scope, node) is { } test ? InBranch(test, true, () => Bind(e, node)) : None;
+
     /// <summary>As <see cref="Bind(ScalarExpr, Scope, string)"/>, for a key (of a sort, a grouping, a join, a window).</summary>
     public int BindKey(ScalarExpr expression, Scope scope, string node) => Bind(expression, scope, node) is var register and not None && CanBeKey(register, node) ? register : None;
 

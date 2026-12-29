@@ -48,6 +48,8 @@ public sealed class CellTests
     [
         static t => Agg(AggKind.Count, When(t, Lit(LiteralValue.NewInt32(1)))), static t => Agg(AggKind.Count, When(t, Col("V"))),
         static t => Agg(AggKind.SumOrNull, Wide(When(t, Col("S")))), static t => Agg(AggKind.Sum, When(t, Wide(Col("S")))), static t => Agg(AggKind.SumOrNull, When(t, Col("M"))),
+        // (A cast that may fail, and does on no row.)
+        static t => Agg(AggKind.SumOrNull, When(t, ScalarExpr.NewCast(Col("S"), LogicalTypes.Int8, true))), static t => Agg(AggKind.SumOrNull, Else(t, ScalarExpr.NewCast(Col("S"), LogicalTypes.Int8, true), LiteralValue.NewInt8(0))),
         static t => Agg(AggKind.Mean, When(t, Col("S"))), static t => Agg(AggKind.NewVar(1), When(t, Col("S"))),
         static t => Agg(AggKind.Min, When(t, Col("V"))), static t => Agg(AggKind.Max, When(t, Col("L"))), static t => Agg(AggKind.Max, When(t, Col("B"))), static t => Agg(AggKind.MinNanLargest, When(t, Col("F"))),
         static t => Agg(AggKind.FirstNonNull, When(t, Col("V"))), static t => Agg(AggKind.LastNonNull, When(t, Col("L"))),
@@ -209,10 +211,23 @@ public sealed class CellTests
         WithTable(source =>
         {
             // The number of 40 bits is of a row of the value 9.
-            (string, ScalarExpr)[] casts = [.. Enumerable.Range(1, 2).Select(v => ($"v{v}", Agg(AggKind.SumOrNull, When(Is(Col("I"), LiteralValue.NewInt32(v)), narrow))))];
-            var (rows, query) = Run(Project(Scan(), casts), source, new(Threads: 1));
-            Assert.Equal(0, query.Numbered);
-            Assert.Equal([[3L, 4L]], rows.Select(static r => r.Select(static v => (object)Convert.ToInt64(v)).ToArray()));
+            (string, ScalarExpr) Cast(int v) => ($"v{v}", Agg(AggKind.SumOrNull, When(Is(Col("I"), LiteralValue.NewInt32(v)), narrow)));
+            (string, ScalarExpr) Count(int v) => ($"n{v}", Agg(AggKind.Count, When(Is(Col("I"), LiteralValue.NewInt32(v)), Col("L"))));
+            // Nor where the 9 is asked for another value, whatever its number is.
+            foreach (var (aggregates, expected) in (((string, ScalarExpr)[], long[])[])[([Cast(1), Cast(2)], [3, 4]), ([Cast(1), Cast(2), Count(9)], [3, 4, 40]), ([Cast(1), Count(9), Cast(2)], [3, 40, 4]), ([Count(9), Cast(2), Cast(1)], [40, 4, 3])])
+            {
+                var (rows, query) = Run(Project(Scan(), aggregates), source, new(Threads: 1));
+                Assert.Equal(1, query.Numbered);
+                Assert.Equal([expected], rows.Select(static r => r.Select(static v => Convert.ToInt64(v)).ToArray()));
+            }
+            // Asked for by the 9 it fails, as it does alone.
+            Assert.Throws<OverflowException>(() => Run(Project(Scan(), [Cast(1), Cast(2), Cast(9)]), source, new(Threads: 1)));
+            Assert.Throws<OverflowException>(() => Run(Project(Scan(), [Cast(9)]), source, new(Threads: 1)));
+            // Of numbers in too many runs each is tested.
+            (string, ScalarExpr)[] apart = [.. Enumerable.Range(10, 20).Select(v => v % 2 == 0 ? Count(v) : Cast(v)), Cast(1)];
+            var (one, tested) = Run(Project(Scan(), apart), source, new(Threads: 1));
+            Assert.Equal(1, tested.Numbered);
+            Assert.Equal(3L, Convert.ToInt64(one.Single()[^1]));
             // A total beyond 38 digits: of the value 9 no one reads it, asked for it fails.
             ScalarExpr large = ScalarExpr.NewCast(Col("M"), LogicalType.NewArrow(new Apache.Arrow.Types.Decimal128Type(38, 27)), true);
             (string, ScalarExpr)[] Totals(params int[] values) => [.. values.Select(v => ($"v{v}", Agg(AggKind.SumOrNull, When(Is(Col("I"), LiteralValue.NewInt32(v)), large))))];
