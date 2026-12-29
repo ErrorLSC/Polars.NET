@@ -85,9 +85,9 @@ internal static class SourceAsk
             // it (those without one are, by the join alone), and there is nothing to say, nor a test to hand in.
             bool whole = table.Distinct == greatest - least + 1;
             if (inRange && whole) return true;
-            // Beside a filter of the plan the key column would be decoded for every row, not for those the filter leaves: only worth it for
-            // whole parts of the file left out.
-            if (pipeline.Filter is { } own && !ScalarExprOps.collectColumns(own).Contains(column.Name) && 4 * (greatest - least) > values) return false;
+            // Beside a filter of the plan, or keys another join has told, the key column would be decoded for every row, not for those the
+            // filter leaves: only worth it for whole parts of the file left out.
+            if (asked is { } own && !ScalarExprOps.collectColumns(own).Contains(column.Name) && 4 * (greatest - least) > values) return false;
             // (Each key told is worth many rows read: of a source of few rows, all of them are read sooner.)
             bool pays = pipeline.Source is not ISourceStatistics { EstimatedRows: { } rows } || !OptionModule.IsSome(rows) || rows.Value >= (long)options.KeyRows * table.Distinct;
             if (pays && 2 * (Int128)table.Distinct < values && table.FewKeys(MostKeys) is { } few && few.Select(k => Literal(k, column.Type)?.value).ToArray() is var list && !list.Contains(null))

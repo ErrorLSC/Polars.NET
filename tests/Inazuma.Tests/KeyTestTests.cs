@@ -395,6 +395,13 @@ public sealed class KeyTestTests
             Run(Join(Join(Scan(0), Scan(2), JoinKind.Inner, ["L"]), Scan(1), JoinKind.Semi, ["T"]), [unlisted, small, Table("gaps2", Enumerable.Range(0, 6000).Select(static i => Of(i, 2000 + i * 2L)), made)], Options());
             Assert.Equal(2, unlisted.Handed.Count);
 
+            // Two joins by numbers, each with few keys all over the source's: the first one's are told one by one, the second's would be read for every
+            // row beside them, and are a test's instead.
+            Filtering numbers = new(big);
+            Assert.Equal(34, Run(Join(Join(Scan(0), Scan(1), JoinKind.Inner, ["L"]), Scan(2), JoinKind.Semi, ["I"]), [numbers, small, Table("spread", Enumerable.Range(0, 100).Select(static i => Of(i * 150, i)), made)], Options()).Count);
+            Assert.DoesNotContain("\"I\"", Assert.Single(numbers.Asked));
+            Assert.Equal(["I"], Assert.Single(numbers.Handed).Columns);
+
             // Beside a filter of the plan that the source applies, as well: a test's columns are read for the rows that keeps.
             Filtering filtered = new(big);
             LogicalPlan beside = Join(LogicalPlan.NewFilter(Scan(0), ScalarExpr.NewBinary(BinaryOp.GtEq, Col("I"), ScalarExpr.NewLiteral(LiteralValue.NewInt32(0)))), Scan(1), JoinKind.Inner, ["T"], ["T"]);

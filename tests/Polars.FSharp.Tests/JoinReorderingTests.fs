@@ -2,6 +2,7 @@ namespace Polars.FSharp.Tests
 
 open Xunit
 open Kaminari.Samidare.IR
+open Kaminari.Samidare.IR.Passes
 
 /// Join reordering over hand-built plans, through the complete optimizer (it reorders only what the order analysis frees).
 module JoinReorderingTests =
@@ -100,6 +101,18 @@ module JoinReorderingTests =
         let plan = join (join (join fact a "a_key" "a") (LogicalPlan.Filter(b, eq "b_v" 1)) "b_key" "b") c "c_key" "c"
         let result = LogicalOptimizer.optimizeComplete false false (measuredSources (Some 1000.0)) (total "v" plan)
         Assert.Equal<int list>([ 0; 2; 1; 3 ], slots result)
+
+    [<Fact>]
+    let ``The rows of a join count only what of a dimension the fact table's keys can reach`` () =
+        let rows (high: float option) plan = fst (JoinReordering.estimate (JoinReordering.sourceEstimates (measuredSources high)) plan)
+        let filtered = LogicalPlan.Filter(a, eq "a_v" 1) // 10 rows of 10 000
+        Assert.Equal(5_000.0, rows None (join fact filtered "a_key" "a"), 3)
+        // The fact table's keys span a hundredth of the dimension's: of 100 dimension rows it can meet, 10 are kept.
+        Assert.Equal(500_000.0, rows (Some 1000.0) (join fact filtered "a_key" "a"), 3)
+        Assert.Equal(500_000.0, rows (Some 1000.0) (join filtered fact "a" "a_key"), 3)
+        // Also above another join, and never more rows than the fact table has.
+        Assert.Equal(500_000.0, rows (Some 1000.0) (join (join fact c "c_key" "c") filtered "a_key" "a"), 3)
+        Assert.Equal(5_000_000.0, rows (Some 1000.0) (join fact a "a_key" "a"), 3)
 
     [<Fact>]
     let ``Without statistics the filters still decide`` () =

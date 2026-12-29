@@ -261,6 +261,12 @@ module internal JoinReordering =
     /// of some keys: it does not hold most keys of a table it is joined to, as a dimension does.
     let private listedShare = 0.01
 
+    /// The range of the values a join's key can have, by the table its column is read from, down any inner joins.
+    let rec private keyRangeOf (sources: SourceEstimates) (plan: LogicalPlan) (key: ScalarExpr) : (float * float) option =
+        match plan with
+        | LogicalPlan.Join(left, right, _, _, JoinKind.Inner, _, _, _, _) -> keyRangeOf sources left key |> Option.orElseWith (fun () -> keyRangeOf sources right key)
+        | _ -> columnOf key |> Option.bind (sourceColumn plan) |> Option.bind (fun (slot, column) -> sources.KeyRange slot column)
+
     /// (estimated rows, rows of the table beneath before its filters).
     let rec estimate (sources: SourceEstimates) (plan: LogicalPlan) : float * float =
         match sources.Known.TryGetValue plan with
@@ -316,7 +322,7 @@ module internal JoinReordering =
         | LogicalPlan.GroupingSets(input, _) ->
             let rows, tableRows = recurse input
             max 1.0 (rows * 0.1), tableRows
-        | LogicalPlan.Join(left, right, _, _, how, _, _, _, joinOrdered) ->
+        | LogicalPlan.Join(left, right, leftOn, rightOn, how, _, _, _, _) ->
             let leftRows, leftTable = recurse left
             let rightRows, rightTable = recurse right
             match how with
@@ -324,6 +330,20 @@ module internal JoinReordering =
             | JoinKind.Anti -> max 1.0 (leftRows * 0.5), leftTable
             | JoinKind.Left -> leftRows, leftTable
             | JoinKind.Cross -> leftRows * rightRows, leftTable
+            | JoinKind.Inner ->
+                // A dimension can span far more values than the fact table uses (200 years of dates for 5 years of sales): of the smaller
+                // table only the rows count whose key the other one can have, where the sources tell both ranges.
+                let share =
+                    match leftOn, rightOn with
+                    | [ leftKey ], [ rightKey ] ->
+                        let ofLeft, ofRight = keyRangeOf sources left leftKey, keyRangeOf sources right rightKey
+                        match (if leftTable < rightTable then ofLeft, ofRight else ofRight, ofLeft) with
+                        | Some(low, high), Some(least, greatest) when high > low -> max 1e-6 (min 1.0 ((min high greatest - max low least) / (high - low)))
+                        | _ -> 1.0
+                    | _ -> 1.0
+                let keys = max 1.0 (min leftTable rightTable * share)
+                let smaller, larger = if leftTable < rightTable then leftRows, rightRows else rightRows, leftRows
+                max 1.0 (larger * (if share < 1.0 then min smaller keys else smaller) / keys), max leftTable rightTable
             | _ -> max 1.0 (leftRows * rightRows / max 1.0 (min leftTable rightTable)), max leftTable rightTable
         | LogicalPlan.Union(left, right, _) ->
             let leftRows, leftTable = recurse left
@@ -436,6 +456,16 @@ module internal JoinReordering =
                         statistics
             Known = noneKnown ()
         }
+
+    /// Whether every table beneath `plan` says how many rows it has: else a guess is among what they are estimated by.
+    let rec knowsRows (sources: SourceBinding array) (plan: LogicalPlan) : bool =
+        match plan with
+        | LogicalPlan.Scan(LogicalPlanSource.Slot slot, _) when slot >= 0 && slot < sources.Length ->
+            match sources.[slot] with
+            | SourceBinding.Table table -> (QueryStatistics.RowCount table).IsSome
+            | SourceBinding.InMemory _ -> true
+        | LogicalPlan.Scan _ -> false
+        | plan -> LogicalPlanOps.getInputs plan |> List.forall (knowsRows sources)
 
     /// How many distinct values a column of the plan has at most, by what its source says of the column it is read from.
     let distinctCount (sources: SourceEstimates) (plan: LogicalPlan) (column: string) : float option =
