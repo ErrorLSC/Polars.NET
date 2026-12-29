@@ -223,6 +223,10 @@ module internal SqlQueries =
     let private join left right (keys: (ScalarExpr * ScalarExpr) list) kind =
         LogicalPlan.Join(left, right, keys |> List.map fst, keys |> List.map snd, kind, None, JoinKeyCoalescing.KeepBoth, false, true)
 
+    /// A key that is NULL, and meets no row, where the conditions do not hold.
+    let private onlyWhere (conditions: ScalarExpr list) (key: ScalarExpr) =
+        if conditions.IsEmpty then key else ScalarExpr.Conditional(conjoin conditions, key, ScalarExpr.Literal(LiteralValue.Null LogicalTypes.Null))
+
     /// The left's rows that have (that have not) a row on the right equal in the keys, a NULL equal to none.
     let private semiJoin (kind: SqlJoinKind) left right (keys: (ScalarExpr * ScalarExpr) list) =
         LogicalPlan.Join(left, right, keys |> List.map fst, keys |> List.map snd, (if kind = SqlJoinKind.Semi then JoinKind.Semi else JoinKind.Anti), None, JoinKeyCoalescing.Default, false, true)
@@ -1290,8 +1294,9 @@ module internal SqlQueries =
 
     /// A join on an ON condition's conjuncts: equalities between the two sides are its keys. An inner join filters by
     /// the rest; an outer join's other conditions restrict either the side whose rows may go unmatched (they filter it before the join) or
-    /// the kept side alone (its key is NULL where they do not hold, and meets no row); a full join takes equalities only. A
-    /// semi or anti join takes any condition.
+    /// the kept side alone (its key is NULL where they do not hold, and meets no row); so do a full join's of one side each. By any other
+    /// condition, or without an equality, the pairs that meet are found by an inner join of the rows with their numbers (see `metByNumber`).
+    /// A semi or anti join takes any condition.
     and private onJoin (t: SqlTranslation) (kind: SqlJoinKind) (lp: LogicalPlan, lr: SqlRelation list) (rp: LogicalPlan, rr: SqlRelation list) (conjuncts: ScalarExpr list) (span: SqlSpan) : LogicalPlan =
         let lCols, rCols = relationColumns lr, relationColumns rr
         let classified = conjuncts |> List.map (fun c -> c, equiKey lCols rCols c)
@@ -1307,15 +1312,16 @@ module internal SqlQueries =
         | SqlJoinKind.Right ->
             let innerPlan = if kind = SqlJoinKind.Left then rp else lp
             let innerCols, keptCols = if kind = SqlJoinKind.Left then rCols, lCols else lCols, rCols
-            if keys.IsEmpty then fail t span "An outer join needs an equality between its two sides" None
             let ofInner, others = rest |> List.partition (readsOnly innerCols)
-            if others |> List.exists (readsOnly keptCols >> not) then
-                fail t span "This outer join condition is not supported: besides equalities, each part of it may test the columns of one side only" None
+            if keys.IsEmpty || others |> List.exists (readsOnly keptCols >> not) then
+                let kept = if kind = SqlJoinKind.Left then lp else rp
+                metByNumber t false kept (if ofInner.IsEmpty then innerPlan else LogicalPlan.Filter(innerPlan, conjoin ofInner)) (if kind = SqlJoinKind.Left then keys else keys |> List.map (fun (a, b) -> b, a)) others
+            else
             let innerPlan = if ofInner.IsEmpty then innerPlan else LogicalPlan.Filter(innerPlan, conjoin ofInner)
             let keys = if kind = SqlJoinKind.Left then keys else keys |> List.map (fun (a, b) -> b, a)
             let keys =
                 match keys with
-                | (kept, inner) :: more when not others.IsEmpty -> (ScalarExpr.Conditional(conjoin others, kept, ScalarExpr.Literal(LiteralValue.Null LogicalTypes.Null)), inner) :: more
+                | (kept, inner) :: more -> (onlyWhere others kept, inner) :: more
                 | _ -> keys
             join (if kind = SqlJoinKind.Left then lp else rp) innerPlan keys JoinKind.Left
         | SqlJoinKind.Semi
@@ -1329,8 +1335,34 @@ module internal SqlQueries =
                 let exists = ScalarExpr.Subquery(scope, LogicalPlan.Filter(rp, test), SubqueryKind.Exists)
                 LogicalPlan.Filter(lp, (if kind = SqlJoinKind.Semi then exists else ScalarExpr.Unary(UnaryOp.Not, exists)))
         | SqlJoinKind.Full ->
-            if keys.IsEmpty || not rest.IsEmpty then fail t span "A FULL JOIN condition must be equalities between its two sides" None
-            join lp rp keys JoinKind.Full
+            let ofLeft, others = rest |> List.partition (readsOnly lCols)
+            let ofRight, others = others |> List.partition (readsOnly rCols)
+            match keys with
+            | (l, r) :: more when others.IsEmpty -> join lp rp ((onlyWhere ofLeft l, onlyWhere ofRight r) :: more) JoinKind.Full
+            | _ -> metByNumber t true lp rp keys rest
+
+    /// An outer join by any condition: the rows of the kept side are numbered, those that meet are found by an inner join and a filter, and are joined back to
+    /// the kept rows by the number. With `full` the other side's are too, and those that met none follow, NULLs for the kept side's columns.
+    and private metByNumber (t: SqlTranslation) (full: bool) (kept: LogicalPlan) (other: LogicalPlan) (keys: (ScalarExpr * ScalarExpr) list) (conditions: ScalarExpr list) : LogicalPlan =
+        let columnsOf plan = (SchemaInference.inferPlanSchema plan).Fields |> List.map (fun f -> f.Name, f.DataType)
+        let keptColumns, otherColumns = columnsOf kept, columnsOf other
+        let same columns = columns |> List.map (fun (c, _) -> c, col c)
+        let numbered plan =
+            let number = t.Fresh "row"
+            LogicalPlan.Shared(t.NextShared(), LogicalPlan.WithRowIndex(plan, number, Some 0u)), number
+        let keptRows, keptNumber = numbered kept
+        let otherRows, otherNumber = if full then numbered other else other, ""
+        let pairs = if keys.IsEmpty then LogicalPlan.Join(keptRows, otherRows, [], [], JoinKind.Cross, None, JoinKeyCoalescing.KeepBoth, false, true) else join keptRows otherRows keys JoinKind.Inner
+        let pairs = if conditions.IsEmpty then pairs else LogicalPlan.Filter(pairs, conjoin conditions)
+        let metNumber, metOther = t.Fresh "met", t.Fresh "met"
+        let met = LogicalPlan.Project(pairs, (metNumber, col keptNumber) :: (if full then [ metOther, col otherNumber ] else []) @ same otherColumns)
+        let met = if full then LogicalPlan.Shared(t.NextShared(), met) else met
+        let ofKept = LogicalPlan.Project(join keptRows met [ col keptNumber, col metNumber ] JoinKind.Left, same keptColumns @ same otherColumns)
+        if not full then ofKept
+        else
+            let alone = semiJoin SqlJoinKind.Anti otherRows met [ col otherNumber, col metOther ]
+            let nulls = keptColumns |> List.map (fun (c, ty) -> c, ScalarExpr.Cast(ScalarExpr.Literal(LiteralValue.Null ty), ty, false))
+            LogicalPlan.Union(ofKept, LogicalPlan.Project(alone, nulls @ same otherColumns), true)
 
     /// A FROM item planned apart from those around it.
     and private bindAlone (t: SqlTranslation) (env: SqlEnvironment) (ref: SqlTableRef) : LogicalPlan * SqlRelation list =

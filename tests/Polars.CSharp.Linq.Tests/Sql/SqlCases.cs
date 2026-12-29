@@ -759,6 +759,34 @@ public static class SqlCases
         "SELECT ts, sum(1) OVER (ORDER BY ts RANGE BETWEEN INTERVAL '12 hours 30 minutes' PRECEDING AND CURRENT ROW) AS a FROM days ORDER BY 1",
     ];
 
+    /// <summary>Outer joins by any condition (Inazuma's alone): one that reads both sides beside equalities, none of equalities, full joins too.</summary>
+    public static TheoryData<string> OuterJoins =>
+    [
+        "SELECT t.g, t.o, u.label FROM t LEFT JOIN u ON t.k = u.k AND t.o < length(u.label) ORDER BY 1, 2, 3",
+        "SELECT t.g, t.o, u.label FROM t LEFT JOIN u ON t.k = u.k AND t.o < length(u.label) AND t.g > 0 AND u.label <> 'two' ORDER BY 1, 2, 3",
+        "SELECT t.g, t.o, u.label FROM u RIGHT JOIN t ON t.k = u.k AND t.o + u.k > 3 ORDER BY 1, 2, 3",
+        "SELECT t.g, t.o, u.label FROM t LEFT JOIN u ON t.k < u.k ORDER BY 1, 2, 3",
+        "SELECT t.g, t.o, u.label FROM t RIGHT JOIN u ON t.k < u.k AND t.o > 1 ORDER BY 1, 2, 3",
+        "SELECT t.g, t.o, u.label FROM t LEFT JOIN u ON t.k = u.k OR t.o = u.k ORDER BY 1, 2, 3",
+        "SELECT t.g, t.o, u.label FROM t LEFT JOIN u ON true ORDER BY 1, 2, 3",
+        "SELECT t.g, t.o, u.label FROM t LEFT JOIN u ON false ORDER BY 1, 2, 3",
+        "SELECT t.g, t.o, u.label FROM t LEFT JOIN u ON t.g = 1 ORDER BY 1, 2, 3",
+        "SELECT t.g, t.o, u.label FROM t LEFT JOIN u ON u.k = 2 ORDER BY 1, 2, 3",
+        "SELECT t.g, t.o, u.label FROM t LEFT JOIN (SELECT * FROM u WHERE k > 100) u ON t.k < u.k ORDER BY 1, 2, 3",
+        "SELECT t.g, t.o, u.label FROM t LEFT JOIN u ON t.k = u.k AND t.o < length(u.label) WHERE u.label IS NULL ORDER BY 1, 2, 3",
+        "SELECT t.g, t.o, u.label FROM t LEFT JOIN u ON t.k = u.k AND t.o < length(u.label) WHERE t.g = 1 ORDER BY 1, 2, 3",
+        "SELECT t.g, t.o, u.k, u.label FROM t FULL JOIN u ON t.k = u.k AND t.g = 1 ORDER BY 1, 2, 3, 4",
+        "SELECT t.g, t.o, u.k, u.label FROM t FULL JOIN u ON t.k = u.k AND u.label <> 'two' ORDER BY 1, 2, 3, 4",
+        "SELECT t.g, t.o, u.k, u.label FROM t FULL JOIN u ON t.k = u.k AND t.g = 2 AND u.label <> 'two' AND t.o < 3 ORDER BY 1, 2, 3, 4",
+        "SELECT t.g, t.o, u.k, u.label FROM t FULL JOIN u ON t.k = u.k AND t.o < length(u.label) - 1 ORDER BY 1, 2, 3, 4",
+        "SELECT t.g, t.o, u.k, u.label FROM t FULL JOIN u ON t.k < u.k ORDER BY 1, 2, 3, 4",
+        "SELECT t.g, t.o, u.k, u.label FROM t FULL JOIN u ON t.k + u.k = 100 ORDER BY 1, 2, 3, 4",
+        "SELECT a.g, a.o, b.g AS h, b.o AS p, c.label FROM t a LEFT JOIN t b ON a.g = b.g AND a.o < b.o LEFT JOIN u c ON b.k = c.k AND a.o <= length(c.label) ORDER BY 1, 2, 3, 4, 5",
+        "SELECT a.g, count(b.o) AS n, max(b.o) AS m FROM t a LEFT JOIN t b ON a.g = b.g AND a.o > b.o GROUP BY a.g ORDER BY 1",
+        "SELECT count(*) AS n, count(b.x) AS m, sum(b.x) AS s FROM range(3000) a(x) LEFT JOIN range(4000) b(x) ON a.x % 50 = b.x % 50 AND b.x * 10 < a.x",
+        "SELECT count(*) AS n, count(a.x) AS m, sum(b.x) AS s FROM range(3000) a(x) FULL JOIN range(4000) b(x) ON a.x % 50 = b.x % 50 AND b.x * 10 < a.x",
+    ];
+
     /// <summary>Times of day (Inazuma's alone): written, cast, compared, joined, put together, their parts, and moved, round at midnight.</summary>
     public static TheoryData<string> TimesOfDay =>
     [

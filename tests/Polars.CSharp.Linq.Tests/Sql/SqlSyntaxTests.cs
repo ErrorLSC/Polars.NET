@@ -184,7 +184,6 @@ public class SqlSyntaxTests
     [InlineData("SELECT if(o > 1, 1) FROM t", "if() takes a condition and two values, not 2 argument(s)")]
     [InlineData("SELECT * FROM arrays SEMI JOIN UNNEST(a) v(x) ON x = id", "A SEMI or ANTI JOIN cannot take rows made for each row of the left side")]
     [InlineData("SELECT u.label FROM t SEMI JOIN u ON t.k = u.k", "No table or alias named u")]
-    [InlineData("SELECT t.g FROM t LEFT JOIN u ON t.k = u.k AND t.o < length(u.label)", "This outer join condition is not supported")]
     [InlineData("SELECT first(DISTINCT o ORDER BY k) FROM t", "first(DISTINCT ...) is not supported")]
     [InlineData("SELECT last(o) FILTER (WHERE o > 1) OVER (ORDER BY o) FROM t", "FILTER of last() over the rows up to each row, or over a frame, is not supported")]
     [InlineData("SELECT corr(o) FROM t", "corr() takes two arguments (y and x), not 1")]

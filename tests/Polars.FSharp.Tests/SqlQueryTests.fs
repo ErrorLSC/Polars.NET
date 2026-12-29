@@ -73,9 +73,10 @@ module SqlQueryTests =
         match joinsOf (translate "SELECT s_name FROM sales LEFT JOIN store ON ss_store = s_id AND ss_qty > 1").Plan with
         | [ (_, _, [ ScalarExpr.Conditional(test, _, ScalarExpr.Literal(LiteralValue.Null _)) ], _, JoinKind.Left, _) ] -> Assert.True(readsColumn "ss_qty" test)
         | other -> failwithf "unexpected %A" other
-        Assert.StartsWith(
-            "This outer join condition is not supported",
-            (fails "SELECT s_name FROM sales LEFT JOIN store ON ss_store = s_id AND ss_qty > length(s_name)").Message)
+        // One that reads both sides is a filter of the pairs, which are joined back to the numbered rows of the kept table.
+        match joinsOf (translate "SELECT s_name FROM sales LEFT JOIN store ON ss_store = s_id AND ss_qty > length(s_name)").Plan |> List.map (fun (_, _, _, _, kind, _) -> kind) with
+        | [ JoinKind.Left; JoinKind.Inner ] -> ()
+        | other -> failwithf "unexpected %A" other
         // RIGHT JOIN is a LEFT JOIN from the other side.
         match joinsOf (translate "SELECT s_name FROM sales RIGHT JOIN store ON ss_store = s_id").Plan with
         | [ (_, _, [ leftKey ], _, JoinKind.Left, _) ] -> Assert.True(readsColumn "s_id" leftKey)

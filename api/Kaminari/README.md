@@ -93,6 +93,7 @@ record CityTotal(string City, decimal Total);
   A `DateTimeOffset`, and an instant of a file, is a `TIMESTAMPTZ`. Its days, hours and text are those of the catalog's time zone, `new SqlCatalog { TimeZone = "Asia/Tokyo" }`: UTC unless said, **never the machine's**; a `TIMESTAMP` beside one is what
   those clocks show. `ts AT TIME ZONE 'America/New_York'` reads one in another zone, or makes one of a `TIMESTAMP`. `now()` and `current_date` are of the run, not of when the query was made.
   A list `b` that holds `a` is asked for as `a <@ b`, with the space: `x <@low` is less than a parameter.
+* **Joins by any condition**: `LEFT`, `RIGHT` and `FULL JOIN` too (`ON b.id = a.id AND b.day < a.day`, `ON a.x BETWEEN b.low AND b.high`). One without an equality compares every pair of rows.
 * **Recursive queries**: `WITH RECURSIVE t(id, depth) AS (SELECT id, 0 FROM staff WHERE boss IS NULL UNION ALL SELECT s.id, depth + 1 FROM t JOIN staff s ON s.boss = t.id) SELECT * FROM t` starts from the rows
   of the first part and makes more of those found last, round after round, until a round finds none. `UNION` leaves out rows found before, so it ends also where they go round in a circle.
   * The name stands for the rows of the last round, and may stand anywhere in the step: twice, in a subquery, an outer join, a group, a window. There may be several first parts and several steps, all with the same `UNION`.

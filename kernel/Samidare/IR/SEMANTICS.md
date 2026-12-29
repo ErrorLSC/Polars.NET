@@ -921,6 +921,10 @@ of a join with that suffix.
   `OUTER APPLY (query)`, which are `CROSS JOIN LATERAL` and `LEFT JOIN LATERAL .. ON TRUE`. A left join's condition is a
   filter of `right`: it chooses among the rows, and a left row it leaves none is kept. A query in FROM that reads the
   items to its left without the word is refused.
+- SQL's outer joins take any condition. A row of the kept side is there once for each row of the other it meets, and once
+  with nulls where it meets none: a condition that is NULL is not met. Equalities are the join's keys, and a condition on
+  one side alone filters the side that may go unmatched or makes the kept side's key null. Any other is a filter behind an
+  inner join of the numbered kept rows, which are joined back by the number (`metByNumber` in `Sql/SqlQueries.fs`).
 
 `Passes/Decorrelation` replaces it as it does a subquery, by a join of the left rows with the right rows for all of them;
 no optimizer pass or backend sees one.
