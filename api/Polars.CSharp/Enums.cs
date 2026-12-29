@@ -14,7 +14,13 @@ public enum JoinType : byte
 /// </summary>
 public enum PivotAgg : byte
 {
-    First, Sum, Min, Max, Mean, Median, Count, Len, Last
+    First, Sum, Min, Max, Mean, Median, Count, Len, Last,
+
+    /// <summary>
+    /// The one value of a cell (null where there is none): several, a null among them too, are an error.
+    /// <see cref="First"/>, the default, takes the first of them without a word.
+    /// </summary>
+    Single
 }
 
 public enum PivotColumnNaming : byte
@@ -741,6 +747,7 @@ internal static class EnumExtensions
         PivotAgg.Count => CoreEnums.PlPivotAgg.Count,
         PivotAgg.Len => CoreEnums.PlPivotAgg.Len,
         PivotAgg.Last => CoreEnums.PlPivotAgg.Last,
+        PivotAgg.Single => CoreEnums.PlPivotAgg.Single,
         _ => CoreEnums.PlPivotAgg.First
     };
 

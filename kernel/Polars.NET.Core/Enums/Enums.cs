@@ -56,7 +56,8 @@ public enum PlPivotAgg: byte
     Median = 5,
     Count = 6,
     Len = 7,
-    Last = 8
+    Last = 8,
+    Single = 9
 }
 
 public enum PlPivotColumnNaming: byte

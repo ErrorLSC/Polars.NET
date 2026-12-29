@@ -28,6 +28,12 @@
 * `[Geometry]` without a CRS on a member of a row type threw a `NullReferenceException`.
 * Typed CSV and JSON readers and writers threw a `TypeInitializationException` for a row type that cannot be laid out (one that contains itself); they throw the `NotSupportedException` that names the reason.
 
+## DataFrame and LazyFrame
+
+### New
+
+* `PivotAgg.Single` (C# and F#): `Pivot` takes the one value of each cell, null where there is none, and fails where there are several, as Polars does without an aggregate. The default stays `First`, which takes the first of several without a word.
+
 ## Seseragi.Files
 
 ### New

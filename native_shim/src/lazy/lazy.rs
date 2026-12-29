@@ -806,6 +806,7 @@ pub extern "C" fn pl_lazyframe_pivot(
                 6 => polars::prelude::len(), // Count
                 7 => polars::prelude::len(), // Count
                 8 => el.last(),
+                9 => el.item(true), // the only one: an error where there are several
                 _ => el.first(),
             }
         };

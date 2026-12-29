@@ -468,6 +468,25 @@ public class DataFrameTests
     // ==========================================
     [Fact]
     [Trait("DataFrame","Pivot")]
+    public void Pivot_Single_Takes_The_One_Value_And_Fails_On_Several()
+    {
+        using var once = DataFrame.From<Reading>([new("a", "x", 1.5), new("a", "y", null), new("b", "x", 2.5)]);
+        using var turned = once.Pivot(on: ["Metric"], index: ["Slot"], values: ["Value"], aggregateFunction: PivotAgg.Single).Sort("Slot");
+        Assert.Equal([1.5, 2.5], turned["x"].ToArray<double?>());
+        Assert.Equal([null, null], turned["y"].ToArray<double?>());
+
+        using var twice = DataFrame.From<Reading>([new("a", "x", 1.5), new("a", "x", 1.5)]);
+        Assert.ThrowsAny<Exception>(() => twice.Pivot(on: ["Metric"], index: ["Slot"], values: ["Value"], aggregateFunction: PivotAgg.Single));
+        using var first = twice.Pivot(on: ["Metric"], index: ["Slot"], values: ["Value"]);
+        Assert.Equal([1.5], first["x"].ToArray<double?>());
+        using var lazy = twice.Lazy().Pivot(on: ["Metric"], onColumns: new[] { "x" }, index: ["Slot"], values: ["Value"], aggregateFunction: PivotAgg.Single);
+        Assert.ThrowsAny<Exception>(() => lazy.Collect());
+    }
+
+    private sealed record Reading(string Slot, string Metric, double? Value);
+
+    [Fact]
+    [Trait("DataFrame","Pivot")]
     public void Test_Pivot_Unpivot_With_CustomExpr()
     {
         using var df = DataFrame.FromColumns(new

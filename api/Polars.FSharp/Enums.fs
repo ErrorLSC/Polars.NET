@@ -164,6 +164,9 @@ type PivotAgg =
     | Median
     | Count
     | Last
+    /// The one value of a cell (null where there is none): several, a null among them too, are an error. First, the default, takes the first of
+    /// them without a word.
+    | Single
 
     member internal this.ToNative() =
         match this with
@@ -175,6 +178,7 @@ type PivotAgg =
         | Median -> PlPivotAgg.Median
         | Count -> PlPivotAgg.Count
         | Last -> PlPivotAgg.Last
+        | Single -> PlPivotAgg.Single
 
 /// <summary>
 /// Specifies the type of concat operations.
