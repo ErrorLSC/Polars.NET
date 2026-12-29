@@ -60,6 +60,7 @@
     <Compile Include="ScanFilterHintsTests.fs" />
     <Compile Include="AntiJoinRecognitionTests.fs" />
     <Compile Include="RedundantDistinctsTests.fs" />
+    <Compile Include="SharedReadsTests.fs" />
     <Compile Include="OuterJoinSimplificationTests.fs" />
     <Compile Include="MissingSideGuardsTests.fs" />
     <Compile Include="StructFieldFoldingTests.fs" />

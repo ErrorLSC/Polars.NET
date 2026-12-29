@@ -22,6 +22,14 @@ module internal SharedConsumerFilters =
     let private conjoin (predicates: ScalarExpr list) =
         predicates |> List.reduce (fun a b -> ScalarExpr.Binary(BinaryOp.And, a, b))
 
+    /// Whether a plan does no more than read a table: that several read it says nothing yet of whether it is read for all of them at once (SharedReads).
+    let rec private isRead (plan: LogicalPlan) =
+        match plan with
+        | LogicalPlan.Scan _ -> true
+        | LogicalPlan.Project(input, columns) -> columns |> List.forall (fun (_, e) -> e.IsColumn) && isRead input
+        | LogicalPlan.Rename(input, _, _) -> isRead input
+        | _ -> false
+
     let apply (plan: LogicalPlan) : LogicalPlan =
         let consumers = Dictionary<int, ResizeArray<ScalarExpr list>>()
         let bodies = Dictionary<int, LogicalPlan>()
@@ -49,7 +57,7 @@ module internal SharedConsumerFilters =
         let rewritten = Dictionary<int, LogicalPlan>()
         let rec rewrite (p: LogicalPlan) =
             match p with
-            | LogicalPlan.Shared(id, _) when consumers.[id].Count = 1 -> bodyOf id
+            | LogicalPlan.Shared(id, _) when consumers.[id].Count = 1 || isRead bodies.[id] -> bodyOf id
             | LogicalPlan.Shared(id, _) -> LogicalPlan.Shared(id, bodyOf id)
             | other -> LogicalPlanOps.mapInputs rewrite other
         and bodyOf id =
@@ -59,7 +67,7 @@ module internal SharedConsumerFilters =
                 let inner = rewrite bodies.[id]
                 let filters = consumers.[id]
                 let body =
-                    if filters.Count >= 2 && filters |> Seq.forall (List.isEmpty >> not) then
+                    if filters.Count >= 2 && not (isRead bodies.[id]) && filters |> Seq.forall (List.isEmpty >> not) then
                         LogicalPlan.Filter(inner, filters |> Seq.map conjoin |> Seq.distinct |> List.ofSeq |> disjoin)
                     else
                         inner

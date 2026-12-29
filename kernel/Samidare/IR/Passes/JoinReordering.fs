@@ -267,6 +267,11 @@ module internal JoinReordering =
         | LogicalPlan.Join(left, right, _, _, JoinKind.Inner, _, _, _, _) -> keyRangeOf sources left key |> Option.orElseWith (fun () -> keyRangeOf sources right key)
         | _ -> columnOf key |> Option.bind (sourceColumn plan) |> Option.bind (fun (slot, column) -> sources.KeyRange slot column)
 
+    /// Whether `ofAll` is a disjunction, one of whose parts `predicates` hold.
+    let private isOneOf (ofAll: ScalarExpr) (predicates: ScalarExpr list) =
+        let held = predicates |> List.collect FilterShapes.conjuncts
+        FilterShapes.disjuncts ofAll |> List.exists (FilterShapes.conjuncts >> List.forall (fun conjunct -> held |> List.contains conjunct))
+
     /// (estimated rows, rows of the table beneath before its filters).
     let rec estimate (sources: SourceEstimates) (plan: LogicalPlan) : float * float =
         match sources.Known.TryGetValue plan with
@@ -292,6 +297,8 @@ module internal JoinReordering =
             let rec gather (node: LogicalPlan) (predicates: ScalarExpr list) =
                 match node with
                 | LogicalPlan.Filter(input, predicate) -> gather input (predicate :: predicates)
+                // Of rows shared by readers with a filter each, the ones that any of them wants: this one's are as many of the table's as its filters leave.
+                | LogicalPlan.Shared(_, LogicalPlan.Filter(input, ofAll)) when isOneOf ofAll predicates -> gather input predicates
                 | other -> other, predicates
             let input, predicates = gather plan []
             let rows, tableRows = recurse input

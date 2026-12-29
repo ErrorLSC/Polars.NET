@@ -1754,6 +1754,10 @@ type internal ISourceOrdering =
     /// none is known. The same for every read of the source: of some of its columns or rows too.
     abstract member RowOrder: ColumnOrder list
 
+/// A table source whose values are made as they are read (decoded from a file), each time they are: read twice, it is worked for twice. One that has
+/// them in memory is not such a source.
+type ISourceDecoding = interface end
+
 /// Statistics a table source may offer the optimizer. They steer plan choices only, never results.
 type ISourceStatistics =
     /// The source's row count, or None when it is not known cheaply.

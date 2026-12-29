@@ -34,7 +34,7 @@ internal sealed record DatasetRead(IReadOnlyList<string> Columns, IReadOnlyList<
 /// The files of a dataset as a table, whatever their format: a run reads the columns it needs, and of the rows those that pass the filters
 /// the format's reader applies itself. What a format's files say of themselves its own source adds.
 /// </summary>
-internal abstract class DatasetBatchSource : IBatchSource
+internal abstract class DatasetBatchSource : IBatchSource, ISourceDecoding
 {
     private readonly Field[] _fields; // the table's columns, under its names
     private readonly TableColumn[] _columns;

@@ -18,7 +18,7 @@ module internal RepeatedSubplans =
     let private placeholder = LogicalPlanOps.placeholder
 
     /// Whether an expression gives the same values each time it is evaluated over the same rows, and may as well be evaluated once.
-    let rec private isRepeatable (expr: ScalarExpr) : bool =
+    let rec isRepeatable (expr: ScalarExpr) : bool =
         match expr with
         | ScalarExpr.Udf _
         | ScalarExpr.Subquery _

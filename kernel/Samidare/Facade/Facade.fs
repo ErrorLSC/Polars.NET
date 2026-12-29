@@ -117,6 +117,7 @@ module internal QueryPlans =
             LogicalOptimizer.complete rowsAlone unstable statistics backend.ChecksSourceOrder sources prepared
         let optimized = if backend.CountsDistinctByGrouping then OptimizerProbe.watched "DistinctsByGrouping" (GroupingRewrites.distinctsByGrouping sources) optimized else optimized
         let optimized = if backend.GroupsFasterByNumbers then OptimizerProbe.watched "NumberedStrings" (NumberedStrings.apply sources) optimized else optimized
+        let optimized = if backend.RepeatsSubplans then OptimizerProbe.watched "SharedReads" (SharedReads.apply sources) optimized else optimized
         // Behind all others: what is still the same then is what every reader wants.
         let optimized = if backend.RepeatsSubplans then OptimizerProbe.watched "RepeatedSubplans" RepeatedSubplans.apply optimized else optimized
         struct (OptimizerProbe.tellCompleted sources optimized, Array.ofList inOrder)
