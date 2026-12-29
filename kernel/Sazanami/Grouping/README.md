@@ -15,6 +15,7 @@ hash table of composite keys, or serializing keys per row to group them, of your
 | The keys of groups someone else found (rows that come group after group: the row each group starts at), listed and read back, never looked up | `KeyGroups.Append(keys, types, rows, scratch)` / `KeyGroups.Keys` |
 | The keys of two tables put together (each filled by a thread), or a range of one's groups | `KeyGroups.Merge` |
 | Groups, or rows that are not grouped yet, by partitions of their keys' hashes; a table put in that order | `KeyGroups.Partition`, `KeyGroups.Seal` |
+| Partitions told by some of the keys' columns, so that groups by those columns (and others with them) lie in one each | `KeyLead`, given to the tables as `KeyGroups.Lead` |
 | Tables without a key in common laid side by side | `KeyGroups.Concatenate` |
 | The number of distinct keys seen; forgetting them | `Count` / `Clear()` |
 

@@ -451,4 +451,51 @@ public sealed class KeyGroupsBlockTests
         listed.Append(keys, types, [2, 2], scratch);
         Assert.Equal([3, 3], listed.Keys(0, 0, 2, StorageType.Int32, scratch).As<int>().ToArray());
     }
+
+    /// <summary>
+    /// Where some columns tell the partition (<see cref="KeyLead"/>), keys equal in those are in one, whatever the others and whichever table they are in, rows not grouped yet too; the groups
+    /// are the same as without.
+    /// </summary>
+    [Fact]
+    public unsafe void KeysOfOneLead_AreInOnePartition()
+    {
+        const int Rows = 6000;
+        Random random = new(9);
+        using BlockScratch scratch = new();
+        IArrowType[] types = [Int32Type.Default, Int64Type.Default, Int32Type.Default];
+        int* a = scratch.RentPointer<int>(Rows), c = scratch.RentPointer<int>(Rows);
+        long* b = scratch.RentPointer<long>(Rows);
+        for (int i = 0; i < Rows; i++) (a[i], b[i], c[i]) = (random.Next(40), random.Next(30), random.Next(9));
+        ColumnBlock[] keys = [ColumnBlock.Flat(StorageType.Int32, a, null, Rows), ColumnBlock.Flat(StorageType.Int64, b, null, Rows), ColumnBlock.Flat(StorageType.Int32, c, null, Rows)];
+        KeyLead lead = new();
+        int asked = 0;
+        lead.Decide(() => { asked++; return [2, 0]; });
+        lead.Decide(() => { asked++; return [1]; });
+        Assert.Equal((1, true), (asked, lead.IsDecided));
+        using KeyGroups plain = new(3), led = new(3) { Lead = lead }, merged = new(3) { Lead = lead }, hashing = new(3) { Lead = lead };
+        int[] groups = new int[Rows], same = new int[Rows], order = new int[Rows], starts = new int[KeyGroups.Partitions + 1];
+        plain.Assign(keys, types, groups, scratch);
+        led.Assign(keys, types, same, scratch);
+        Assert.Equal(groups, same);
+        merged.Merge(led, new int[led.Count]);
+
+        Dictionary<(int, int), int> partitions = [];
+        merged.Partition(order.AsSpan(0, merged.Count), starts);
+        int[] firsts = [.. Enumerable.Range(0, merged.Count).Select(g => System.Array.IndexOf(same, g))];
+        Check([.. order.AsSpan(0, merged.Count).ToArray().Select(g => firsts[g])]);
+        Assert.True(partitions.Count == 360 && partitions.Values.Distinct().Count() > 200, $"{partitions.Count} leads in {partitions.Values.Distinct().Count()} partitions");
+        hashing.Partition(keys, types, order, starts, scratch);
+        Check(order);
+
+        void Check(int[] rows)
+        {
+            for (int p = 0; p < KeyGroups.Partitions; p++)
+            {
+                for (int at = starts[p]; at < starts[p + 1]; at++)
+                {
+                    if (!partitions.TryAdd((a[rows[at]], c[rows[at]]), p)) Assert.Equal(p, partitions[(a[rows[at]], c[rows[at]])]);
+                }
+            }
+        }
+    }
 }

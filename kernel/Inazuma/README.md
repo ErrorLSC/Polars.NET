@@ -199,7 +199,9 @@ batches (`IBatchStream`), read by awaiting or by waiting.
   the aggregate.
 * **Groupings by several sets of keys** (`GroupingSetsSink`): the rows are grouped once for each set that is no part of
   another; at the end every other level is made of the groups of a finer one, that with the fewest, by merging their states
-  (`AggregateTable.MergeFiner`), never what is made of them: so a mean and a distinct count can be too. Each thread puts groups
+  (`AggregateTable.MergeFiner`), never what is made of them: so a mean and a distinct count can be too. Where a coarser level has many groups and none of
+  them large, told by a run's first rows, its keys alone tell the partitions (`Sazanami/Grouping`'s `KeyLead`): of the levels that have those keys one thread makes all of a partition's, and
+  nothing is merged again. Of the others each thread puts groups
   together in tables of its own, merged by partitions as those of the rows are. The levels are read one behind another as they lie,
   in pieces no block spans (`IRowBlocks.EndOfPiece`); a key a level does not group by is a block of nulls. How the IR says levels
   may be merged (`LevelMerges`) is for backends without states.

@@ -40,7 +40,7 @@ internal sealed partial class KeyGroups
             for (int row = 0; row < rows; row++)
             {
                 // Rows often come with those of their key.
-                ulong hash = Final(_hashes.At(row));
+                ulong hash = HashOf(row);
                 groups[row] = hash == before && row > 0 && Matches(groups[row - 1], row) ? groups[row - 1] : GroupOf(hash, row);
                 before = hash;
             }
@@ -172,6 +172,16 @@ internal sealed partial class KeyGroups
 
     public const int Partitions = 1 << PartitionBits;
 
+    private const ulong PartitionMask = ulong.MaxValue << (64 - PartitionBits);
+
+    /// <summary>The hash of a row hashed (<see cref="HashRows"/>), the bits of its partition from the columns that tell it.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private ulong HashOf(int row)
+    {
+        ulong hash = Final(_hashes.At(row));
+        return _led ? hash & ~PartitionMask | _leads.At(row) : hash;
+    }
+
     /// <summary>
     /// The groups by partition, the top bits of their keys' hashes, in <paramref name="order"/> (as many as groups), and where each
     /// partition starts there (<paramref name="starts"/>, one more than <see cref="Partitions"/>). A key is in the same one in every table.
@@ -190,7 +200,8 @@ internal sealed partial class KeyGroups
         try
         {
             for (int c = 0; c < keys.Length; c++) Prepare(c, BlockKernels.Flatten(keys[c], keys[c].Storage, scratch), types[c]);
-            foreach (ref ulong hash in HashRows(rows)) hash = Final(hash);
+            Span<ulong> hashes = HashRows(rows);
+            for (int row = 0; row < rows; row++) hashes[row] = HashOf(row);
         }
         finally
         {
@@ -234,6 +245,7 @@ internal sealed partial class KeyGroups
         _slots.Dispose();
         _localOf.Dispose();
         _hashes.Dispose();
+        _leads.Dispose();
         foreach (NativeArray<int> at in _at) at.Dispose();
         foreach (NativeArray<UInt128> images in _images) images.Dispose();
     }

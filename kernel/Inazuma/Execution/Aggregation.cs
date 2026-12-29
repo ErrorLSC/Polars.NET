@@ -156,6 +156,9 @@ internal sealed class AggregateSink(GroupKey[] keys, Aggregate[] aggregates, boo
     /// <summary>Whether it is of groups made from others, of more keys.</summary>
     private bool IsLevel { get; init; }
 
+    /// <summary>What tells the partition of a group, for all tables of one run; null: all its keys.</summary>
+    public KeyLead? Lead { get; init; }
+
     /// <summary>Whether anyone reads an aggregate.</summary>
     public bool Reads(int aggregate) => read?.Contains(keys.Length + aggregate) != false;
 
@@ -220,7 +223,7 @@ internal sealed unsafe partial class AggregateTable : IPartialGathering, IRowBlo
     private readonly int[] _conditions; // the columns of the conditions whose rows alone some states take, each once
     private int _count; // the groups whose states are there
 
-    public AggregateTable(AggregateSink sink) : this(sink, sink.Keys.Length > 0 ? new(sink.Keys.Length) : null)
+    public AggregateTable(AggregateSink sink) : this(sink, sink.Keys.Length > 0 ? new(sink.Keys.Length) { Lead = sink.Lead } : null)
     {
     }
 

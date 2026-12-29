@@ -61,6 +61,47 @@ public sealed partial class PlanTests
         });
     }
 
+    /// <summary>
+    /// Roll-ups of so many groups that threads put their tables aside by partitions, where a coarser level has many groups too (its keys then tell the partitions, and the levels down to it
+    /// are made in each), has few or a large one (they do not), and with levels that lack its keys, and a second grouping beside: each level is the grouping by its keys alone.
+    /// </summary>
+    [Theory]
+    [InlineData(1, 150)]
+    [InlineData(4, 150)]
+    [InlineData(8, 700)]
+    public void LevelsMadeInPartitions_AreThoseOfGroupingsAlone(int threads, int apart)
+    {
+        Random random = new(threads);
+        EngineOptions options = new(Threads: threads, RowsApart: apart, MostApart: 8 * apart, MorselRows: 4096);
+        foreach (int groups in (int[])[900, 12])
+        {
+            Row[] rows = [.. Enumerable.Range(0, 6000).Select(i => new Row(random.Next(groups) is var g && g % 50 == 7 ? null : g, random.Next(4), (short)random.Next(3), null, null, random.Next(5) == 0 ? null : random.Next(100) / 4.0,
+                $"a longer name of {g} by its number", random.Next(6) == 0 ? null : $"v{random.Next(7)}", null, null, null, random.Next(1000)))];
+            (string Name, ScalarExpr)[] keys = [("i", Col("I")), ("t", Col("T")), ("l", Col("L")), ("v", Col("V")), ("s", Col("S"))];
+            (string, ScalarExpr)[] all = [("n", Agg(AggKind.Len, null)), ("sum", Agg(AggKind.SumOrNull, Col("M"))), ("a", Agg(AggKind.Mean, ScalarExpr.NewCast(Col("L"), LogicalTypes.Float64, false))), ("least", Agg(AggKind.Min, Col("V"))), ("first", Agg(AggKind.First, Col("M"))),
+                ("mid", Agg(AggKind.Median, Col("D"))), ("d", Agg(AggKind.Count, Col("D"), true))];
+            WithRows(random, rows, source =>
+            {
+                foreach (int[][] sets in (int[][][])[[[0, 1, 2, 3, 4], [0, 1, 2, 3], [0, 1, 2], [0, 1], [0], []], [[4, 3, 2, 1, 0], [1, 0], [2, 1, 0], [2, 3], [4], [1, 0, 4]], [[0, 1, 2, 3], [0, 1, 4], [0, 1], [1], [3]]])
+                foreach (var aggregates in ((string, ScalarExpr)[][])[all, all[..4]])
+                foreach (bool inOrder in (bool[])[false, true])
+                {
+                    List<object?[]> actual = Tables.Run(GroupingSets(Scan(), keys, aggregates, [.. sets.Select(static (set, l) => Level(l, set))], inOrder), source, options);
+                    int at = 0;
+                    foreach (var (l, set) in sets.Index())
+                    {
+                        List<object?[]> alone = Tables.Run(set.Length == 0 ? Project(Scan(), aggregates) : GroupBy(Scan(), [.. set.Select(k => keys[k])], aggregates, null, inOrder), source, new(Threads: 1));
+                        List<object?[]> expected = [.. alone.Select(r => (object?[])[.. Enumerable.Range(0, keys.Length).Select(k => set.IndexOf(k) is >= 0 and var own ? r[own] : null), .. r.AsSpan(set.Length), l])];
+                        Assert.Null(Difference(new([], expected) { InOrder = inOrder }, actual[at..(at + expected.Count)]));
+                        at += expected.Count;
+                    }
+                    Assert.Equal(at, actual.Count);
+                }
+                return 0;
+            });
+        }
+    }
+
     [Fact]
     public void LevelsOverNoRows_AndLevelsOfNoKeys()
     {

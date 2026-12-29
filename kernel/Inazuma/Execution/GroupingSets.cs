@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using Kaminari.Sazanami.Blocks;
 using Kaminari.Sazanami.Concurrency;
+using Kaminari.Sazanami.Grouping;
 using static Kaminari.Inazuma.Execution.GroupingSetsSink;
 
 namespace Kaminari.Inazuma.Execution;
@@ -13,7 +14,7 @@ internal sealed record GroupingLevel(int[] Keys, Literal[] Values);
 /// for those a level does not group by), the aggregates, then the levels' own values; one level's groups come behind another's.
 /// The rows are grouped by each set that is no part of another, and the levels between are made of those groups.
 /// </summary>
-internal sealed class GroupingSetsSink(GroupKey[] keys, Aggregate[] aggregates, bool inOrder, GroupingLevel[] levels, IReadOnlySet<int>? read = null) : StageSink
+internal sealed class GroupingSetsSink(GroupKey[] keys, Aggregate[] aggregates, bool inOrder, GroupingLevel[] levels, IReadOnlySet<int>? read = null, bool ofRun = false) : StageSink
 {
     /// <summary>The most keys there can be: a bit for each.</summary>
     public const int MostKeys = 128;
@@ -31,12 +32,46 @@ internal sealed class GroupingSetsSink(GroupKey[] keys, Aggregate[] aggregates, 
     public (int[] Keys, AggregateSink Sink)[] Groupings { get; } =
     [
         .. levels.Select(static l => l.Keys).DistinctBy(MaskOf).Where(k => !levels.Any(l => MaskOf(l.Keys) is var other && other != MaskOf(k) && (other & MaskOf(k)) == MaskOf(k)))
-            .Select(of => (of, new AggregateSink([.. of.Select(k => keys[k])], aggregates, inOrder, read?.Where(c => c >= keys.Length).Select(c => c - keys.Length + of.Length).ToHashSet()))),
+            .Select(of => (of, new AggregateSink([.. of.Select(k => keys[k])], aggregates, inOrder, read?.Where(c => c >= keys.Length).Select(c => c - keys.Length + of.Length).ToHashSet()) { Lead = ofRun ? new() : null })),
     ];
 
     public override int[] Inputs => field ??= [.. Groupings.SelectMany(static g => g.Sink.Inputs).Distinct()];
 
     public override StageSink Pruned(IReadOnlySet<int> read) => new GroupingSetsSink(keys, aggregates, inOrder, levels, read);
+
+    public override StageSink ForRun() => new GroupingSetsSink(keys, aggregates, inOrder, levels, read, ofRun: true);
+
+    /// <summary>The rows a block has at least for the lead of the keys to be told by it.</summary>
+    private const int LeadRows = 256;
+
+    /// <summary>
+    /// Chooses by the first rows, where no one did yet, the keys that tell the partitions of each grouping: those of the coarsest level whose groups are many and none of them
+    /// large. That level, and all between it and the grouping, are then made in each partition by itself (<see cref="GroupingLevels"/>). <paramref name="columns"/> are the grouping's inputs.
+    /// </summary>
+    private void Lead(int grouping, ReadOnlySpan<ColumnBlock> columns, int length, BlockScratch scratch)
+    {
+        var (of, sink) = Groupings[grouping];
+        if (sink.Lead is not { IsDecided: false } lead) return;
+        ColumnBlock[] own = [.. columns];
+        lead.Decide(() =>
+        {
+            if (length < LeadRows) return null;
+            UInt128 all = MaskOf(of);
+            foreach (int[] level in levels.Select(static l => l.Keys).Where(k => k.Length > 0 && k.Length < of.Length && (MaskOf(k) & ~all) == 0).DistinctBy(MaskOf).OrderBy(static k => k.Length))
+            {
+                int[] at = [.. level.Select(k => of.IndexOf(k))];
+                using KeyGroups groups = new(at.Length);
+                Span<int> group = scratch.Rent<int>(length), rows = scratch.Rent<int>(length);
+                groups.Assign([.. at.Select(k => own[sink.Inputs.IndexOf(sink.Keys[k].Register)])], [.. at.Select(k => sink.Keys[k].Type)], group, scratch);
+                if (groups.Count < length / 4) continue;
+                rows.Clear();
+                int most = 0;
+                foreach (int g in group) most = Math.Max(most, ++rows[g]);
+                if (most <= length / 32) return at;
+            }
+            return null;
+        });
+    }
 
     public override IGathering Start() => new Gathering(this, [.. Groupings.Select(static g => (IPartialGathering)g.Sink.Start())]);
 
@@ -85,6 +120,7 @@ internal sealed class GroupingSetsSink(GroupKey[] keys, Aggregate[] aggregates, 
             {
                 Span<ColumnBlock> own = scratch.Rent<ColumnBlock>(_inputs[p].Length);
                 for (int c = 0; c < own.Length; c++) own[c] = columns[_inputs[p][c]];
+                sink.Lead(p, own, length, scratch);
                 parts[p]!.Append(own, length, scratch, share);
             }
         }
@@ -178,6 +214,10 @@ internal sealed class GroupingLevels(GroupingSetsSink sink, AggregateTable[][] t
         bool done = false;
         try
         {
+            for (int g = 0; g < tables.Length; g++)
+            {
+                if (!InPartitions(g, made, threads, stop)) return null;
+            }
             // Those of as many keys side by side: none is made from another.
             foreach (var alike in sink.Levels.Select(static l => l.Keys).DistinctBy(MaskOf).Where(k => !made.Exists(m => m.Mask == MaskOf(k))).GroupBy(static k => k.Length).OrderByDescending(static g => g.Key).ToList())
             {
@@ -223,6 +263,40 @@ internal sealed class GroupingLevels(GroupingSetsSink sink, AggregateTable[][] t
                 foreach (AggregateTable table in made.Skip(tables.Length).SelectMany(static l => l.Tables).Concat(finished.Values.SelectMany(static t => t))) table.Dispose();
             }
         }
+    }
+
+    // The levels of a grouping whose keys tell the partitions of its tables, others with them: no two tables have a group of theirs in common. Each table's are made of it, one after another,
+    // by one thread, and no groups are merged again. False once no one wants them.
+    private bool InPartitions(int grouping, List<Level> made, int threads, StopFlag stop)
+    {
+        Level finest = made[grouping];
+        if (finest.Sink.Lead?.Columns is not { } lead || finest.Tables.Length < 2) return true;
+        UInt128 least = MaskOf(lead.Select(k => finest.Keys[k]));
+        int[][] wanted = [.. sink.Levels.Select(static l => l.Keys).DistinctBy(MaskOf).Where(k => MaskOf(k) is var mask && (mask & least) == least && (mask & ~finest.Mask) == 0 && !made.Exists(m => m.Mask == mask))
+            .OrderByDescending(static k => k.Length)];
+        AggregateSink[] sinks = [.. wanted.Select(keys => finest.Sink.OfLevel([.. keys.Select(k => finest.Keys.IndexOf(k))]))];
+        var tables = new AggregateTable?[wanted.Length, finest.Tables.Length];
+        try
+        {
+            WorkGroup.For(0, finest.Tables.Length, threads, t =>
+            {
+                List<(int[] Keys, UInt128 Mask, AggregateTable Table)> own = [(finest.Keys, finest.Mask, finest.Tables[t])];
+                for (int l = 0; l < wanted.Length && !stop.IsSet; l++)
+                {
+                    UInt128 mask = MaskOf(wanted[l]);
+                    var (keys, _, finer) = own.Where(f => (f.Mask & mask) == mask).MinBy(static f => f.Table.Groups);
+                    AggregateTable table = tables[l, t] = new(sinks[l]);
+                    table.MergeFiner(finer, [.. wanted[l].Select(k => keys.IndexOf(k))], 0, finer.Groups);
+                    own.Add((wanted[l], mask, table));
+                }
+            });
+        }
+        finally
+        {
+            for (int l = 0; l < wanted.Length; l++)
+                made.Add(new(sinks[l], wanted[l], MaskOf(wanted[l]), [.. Enumerable.Range(0, finest.Tables.Length).Select(t => tables[l, t]).OfType<AggregateTable>()]));
+        }
+        return !stop.IsSet;
     }
 
     // The groups of a finer level put together by some of its keys; null once no one wants them.

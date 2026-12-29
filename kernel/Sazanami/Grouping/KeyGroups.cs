@@ -45,6 +45,8 @@ internal sealed partial class KeyGroups : IDisposable
     private readonly NativeArray<ulong> _groupHashes = new();
     private readonly NativeArray<int> _localOf = new(); // per global group: its batch group + 1 in the batch being grouped, else 0
     private readonly NativeArray<ulong> _hashes = new();
+    private readonly NativeArray<ulong> _leads = new(); // of each row, where some columns tell the partition (Lead): its bits
+    private bool _led; // whether they are there
     // Per key column, of the batch being grouped: each row's value (-1: null) and image, read once by the hash pass.
     private readonly NativeArray<int>[] _at;
     private readonly NativeArray<UInt128>[] _images;
@@ -65,6 +67,9 @@ internal sealed partial class KeyGroups : IDisposable
         _batch = new BatchKey[keyCount];
         EmptyTable(1024);
     }
+
+    /// <summary>The columns that tell a key's partition, of keys given as blocks; null: all.</summary>
+    public KeyLead? Lead { get; init; }
 
     /// <summary>The key columns.</summary>
     public int KeyCount => _stored.Length;
@@ -250,6 +255,7 @@ internal sealed partial class KeyGroups : IDisposable
         _groupHashes.Dispose();
         _localOf.Dispose();
         _hashes.Dispose();
+        _leads.Dispose();
     }
 
     /// <summary>Points the batch column at a key array, checking its kind against the column's first batch.</summary>
@@ -271,13 +277,29 @@ internal sealed partial class KeyGroups : IDisposable
         _hashes.Reserve(rows);
         Span<ulong> hashes = _hashes.AsSpan(0, rows);
         hashes.Fill(Seed);
-        for (int c = 0; c < _batch.Length; c++)
+        _led = false;
+        if (Lead?.Columns is { } lead)
+        {
+            // Those first: the hash so far has the bits of the partition.
+            foreach (int c in lead) Column(c, hashes);
+            _leads.Reserve(rows);
+            for (int row = 0; row < rows; row++) _leads.At(row) = Final(hashes[row]) & PartitionMask;
+            for (int c = 0; c < _batch.Length; c++)
+            {
+                if (!lead.Contains(c)) Column(c, hashes);
+            }
+            _led = true;
+            return hashes;
+        }
+        for (int c = 0; c < _batch.Length; c++) Column(c, hashes);
+        return hashes;
+
+        void Column(int c, Span<ulong> hashes)
         {
             _at[c].Reserve(rows);
             _images[c].Reserve(rows);
             Hash(in _batch[c], hashes, _at[c].AsSpan(0, rows), _images[c].AsSpan(0, rows));
         }
-        return hashes;
     }
 
     /// <summary>
