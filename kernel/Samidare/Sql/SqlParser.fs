@@ -140,6 +140,7 @@ module internal SqlParser =
             if not (this.AcceptSymbol symbol) then this.Expected($"'{symbol}'", where)
 
         member this.Enter(span: SqlSpan) =
+            Kaminari.Samidare.IR.Depth.check ()
             depth <- depth + 1
             if depth > maxDepth then this.Fail($"The text nests deeper than {maxDepth} levels", span)
 

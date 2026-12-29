@@ -39,7 +39,7 @@ module internal ProjectionPruning =
             let repeatsForElements () =
                 let read = outerProjs |> List.map (snd >> ScalarExprOps.elementsReadOfRow) |> Set.unionMany
                 not read.IsEmpty && innerProjs |> List.exists (fun (name, e) -> read.Contains name && (match e with ScalarExpr.Column _ | ScalarExpr.Literal _ -> false | _ -> true))
-            if overAggregates || repeatsCallback () || repeatsForElements () || innerProjs |> List.exists (fun (_, e) -> ScalarExprOps.containsWindow e) then
+            if overAggregates || repeatsCallback () || repeatsForElements () || ScalarExprOps.growsTooLarge (Map.ofList innerProjs) (List.map snd outerProjs) || innerProjs |> List.exists (fun (_, e) -> ScalarExprOps.containsWindow e) then
                 LogicalPlan.Project(prune (LogicalPlan.Project(innerInput, innerProjs)), outerProjs)
             else
                 let prunedInput = prune innerInput

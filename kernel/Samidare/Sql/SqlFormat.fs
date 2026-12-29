@@ -72,6 +72,7 @@ module internal SqlFormat =
     let private not' (negated: bool) = if negated then "NOT " else ""
 
     let rec expression (e: SqlExpr) : string =
+        Kaminari.Samidare.IR.Depth.check ()
         match e.Kind with
         | SqlExprKind.Literal value -> literal value
         | SqlExprKind.Column parts -> qualified parts
@@ -276,6 +277,7 @@ module internal SqlFormat =
         |> join " "
 
     and private body (b: SqlQueryBody) =
+        Kaminari.Samidare.IR.Depth.check ()
         match b with
         | SqlQueryBody.Select s -> select s
         | SqlQueryBody.Nested q -> "(" + query q + ")"

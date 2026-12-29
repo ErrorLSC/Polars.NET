@@ -117,6 +117,19 @@ type LiteralValue =
             | :? Guid as g -> Some(LiteralValue.Guid g)
             | _ -> None
 
+/// How deep a plan or an expression may be: as deep as the stack of the thread that works on it is.
+module Depth =
+
+    /// Called by what goes down a tree by calling itself: fails while there is stack left for it (InsufficientExecutionStackException), where a deeper call would end the process.
+    let inline check () = System.Runtime.CompilerServices.RuntimeHelpers.EnsureSufficientExecutionStack()
+
+    /// `run`, a tree too deep for the stack told as that.
+    let guarded (run: unit -> 'T) : 'T =
+        try
+            run ()
+        with :? InsufficientExecutionStackException ->
+            raise (NotSupportedException "The query is too deep: a great many of its parts hang on one another (conditions joined by AND or OR, sums, set operations, queries within queries). Split it, or give many values as a list or a table (x IN @values).")
+
 /// Binary operations supported in ScalarExpr
 [<RequireQualifiedAccess>]
 type BinaryOp =

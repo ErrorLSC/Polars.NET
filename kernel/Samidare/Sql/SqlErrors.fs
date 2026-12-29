@@ -37,17 +37,25 @@ type SqlException(reason: string, text: string, span: SqlSpan, suggestion: strin
                 lineStart <- i + 1
         line, offset - lineStart + 1
 
+    /// The characters shown on each side of the place in a long line.
+    static member private Around = 100
+
     static member private Format(reason: string, text: string, span: SqlSpan, suggestion: string option) =
         let line, column = SqlException.Position(text, span.Start)
         let start = min (max span.Start 0) text.Length
         let lineStart = if start = 0 then 0 else text.LastIndexOf('\n', start - 1) + 1
         let lineEnd = match text.IndexOf('\n', start) with -1 -> text.Length | i -> i
-        let source = text.Substring(lineStart, lineEnd - lineStart).TrimEnd('\r').Replace('\t', ' ')
+        let around = SqlException.Around
+        // (Of a long line what is around the place: a text of one line may be a megabyte.)
+        let from = if start - lineStart > 2 * around then start - around else lineStart
+        let upTo = if lineEnd - start > 2 * around then start + around else lineEnd
+        let before, behind = (if from > lineStart then "..." else ""), (if upTo < lineEnd then "..." else "")
+        let source = before + text.Substring(from, upTo - from).TrimEnd('\r').Replace('\t', ' ') + behind
         let gutter = string line
-        let width = max 1 (min span.Length (lineEnd - start))
+        let width = max 1 (min span.Length (upTo - start))
         let builder = StringBuilder()
         builder.Append($"{reason} (line {line}, column {column})").AppendLine() |> ignore
         builder.Append($"  {gutter} | {source}").AppendLine() |> ignore
-        builder.Append($"  {String(' ', gutter.Length)} | {String(' ', start - lineStart)}{String('^', width)}") |> ignore
+        builder.Append($"  {String(' ', gutter.Length)} | {String(' ', before.Length + start - from)}{String('^', width)}") |> ignore
         suggestion |> Option.iter (fun s -> builder.AppendLine().Append(s) |> ignore)
         builder.ToString()

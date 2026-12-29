@@ -1,5 +1,6 @@
 using Kaminari.Sazanami.Arrow.Compute;
 using Kaminari.Sazanami.Blocks;
+using Kaminari.Sazanami.Buffers;
 
 namespace Kaminari.Inazuma.Execution;
 
@@ -50,7 +51,18 @@ internal sealed class Workers(Stage stage, SharedRows?[] gathered, EngineOptions
     public JoinRows Built(int number) => (JoinRows)gathered[number]!.Blocks;
 
     /// <summary>Whether rows on their way to pipeline <paramref name="next"/> are needed no more: a join may give many for one.</summary>
-    public bool IsOver(int next) => stop.IsSet || IsFinished(next);
+    /// <exception cref="Kaminari.Sazanami.Buffers.MemoryLimitException">What they made so far holds more than it may (<see cref="EngineOptions.MostHeld"/>).</exception>
+    public bool IsOver(int next)
+    {
+        if (options.MostHeld > 0) CheckHeld();
+        return stop.IsSet || IsFinished(next);
+    }
+
+    private void CheckHeld()
+    {
+        long held = NativeMemoryLedger.Bytes;
+        if (held > options.MostHeld) throw new MemoryLimitException(held, options.MostHeld);
+    }
 
     /// <summary>Whether a pipeline that the rows entering at <paramref name="entry"/> go through needs no more of them.</summary>
     public bool IsFinished(int entry)
@@ -75,7 +87,22 @@ internal sealed class Workers(Stage stage, SharedRows?[] gathered, EngineOptions
         _selected = _selects[morsel.Pipeline];
         if (morsel.Rows != _of || start < _read) _kept = 0;
         (_of, _from, _read) = (morsel.Rows, morsel.Rows.Blocks, start + length);
-        this[morsel.Pipeline].Run(_from, start, length, morsel.Number + done);
+        if (options.MostHeld == 0)
+        {
+            this[morsel.Pipeline].Run(_from, start, length, morsel.Number + done);
+            return;
+        }
+        CheckHeld();
+        long before = NativeMemoryLedger.ThreadLimit;
+        NativeMemoryLedger.ThreadLimit = options.MostHeld;
+        try
+        {
+            this[morsel.Pipeline].Run(_from, start, length, morsel.Number + done);
+        }
+        finally
+        {
+            NativeMemoryLedger.ThreadLimit = before;
+        }
     }
 
     /// <summary>

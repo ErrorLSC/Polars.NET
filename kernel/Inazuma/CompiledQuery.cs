@@ -2,6 +2,7 @@ using Apache.Arrow;
 using Kaminari.Inazuma.Binding;
 using Kaminari.Inazuma.Execution;
 using Kaminari.Samidare.IR;
+using Microsoft.FSharp.Core;
 
 namespace Kaminari.Inazuma;
 
@@ -43,9 +44,10 @@ internal sealed class CompiledQuery
     /// The slots of the sources whose said order (<see cref="ISourceOrdering"/>) the plan leans on, as the optimizer gives them with it
     /// (<c>SqlFrontend.Plan</c>, for these very sources): each run reads them with that order checked (<see cref="SourceRead.InOrder"/>), and fails where it does not hold.
     /// </param>
+    /// <param name="round">The source that has other rows each time the plan is run (<see cref="Execute(EngineOptions, LastingStages)"/>); null: none.</param>
     /// <exception cref="UnsupportedPlanException">Parts of the plan the engine does not run, all of them named.</exception>
     /// <exception cref="ArgumentException">A source of <paramref name="inOrder"/> is none of the plan's tables, or says no order.</exception>
-    public static CompiledQuery Create(LogicalPlan plan, IReadOnlyList<SourceBinding> sources, EngineOptions? options = null, IReadOnlyCollection<int>? inOrder = null)
+    public static CompiledQuery Create(LogicalPlan plan, IReadOnlyList<SourceBinding> sources, EngineOptions? options = null, IReadOnlyCollection<int>? inOrder = null, IBatchSource? round = null)
     {
         options ??= EngineOptions.Default;
         if (options.BlockRows <= 0 || options.BlockRows % 64 != 0) throw new ArgumentException("A block has a multiple of 64 rows.", nameof(options));
@@ -57,10 +59,25 @@ internal sealed class CompiledQuery
         ArgumentOutOfRangeException.ThrowIfNegative(options.MergeAhead, nameof(options));
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.AheadBytes, nameof(options));
         ArgumentOutOfRangeException.ThrowIfNegative(options.RunPairs, nameof(options));
-        var (stages, schema) = PlanBinder.Bind(plan, sources, options.Build, inOrder, options.Merge != false, options.Group != false, out int[] leaned, out int merged, out int grouped, out int numbered, threads: options.Workers > 1);
-        return new(stages, schema, options, leaned, merged, grouped, numbered);
+        return Depth.guarded(FuncConvert.FromFunc(Bound));
+
+        CompiledQuery Bound()
+        {
+            Depth.check();
+            // (A recursion runs plans of its own, with the same options.)
+            if (sources.Any(static s => s is SourceBinding.Table { source: RecursiveTable }))
+                sources = [.. sources.Select(s => s is SourceBinding.Table { source: RecursiveTable recursion } ? SourceBinding.NewTable(new RecursiveBatchSource(recursion, options)) : s)];
+            var (stages, schema) = PlanBinder.Bind(plan, sources, options.Build, inOrder, options.Merge != false, options.Group != false, out int[] leaned, out int merged, out int grouped, out int numbered, threads: options.Workers > 1, round);
+            return new(stages, schema, options, leaned, merged, grouped, numbered);
+        }
     }
 
     /// <summary>Runs the query: its rows as a stream of batches, which the caller disposes, as the stream.</summary>
     public IBatchStream Execute() => new ResultStream(_stages, Schema, _options);
+
+    /// <summary>One of several runs, one after another, of a plan that reads a round: what does not hang on it is worked out by the first and kept in <paramref name="lasting"/>; null: this is the only one.</summary>
+    public IBatchStream Execute(EngineOptions options, LastingStages? lasting = null) => new ResultStream(_stages, Schema, options, lasting: lasting);
+
+    /// <summary>What such runs keep, with nothing in it yet.</summary>
+    public LastingStages Lasting(IBatchSource round) => new(_stages, round);
 }

@@ -26,6 +26,7 @@ internal static class EngineQueries
         "SELECT Id FROM sales WHERE Note IN ('note 3', 'a note that is longer than twelve bytes 12') AND Lots NOT IN (1, 2)",
         "SELECT Id, Lots > 10 AS Many, 'constant text beyond a view' AS Text FROM sales LIMIT 5 OFFSET 2990",
         "SELECT 1 AS One FROM sales LIMIT 3",
+        "WITH RECURSIVE t(Id, Notes) AS (SELECT Id, Note FROM sales WHERE Id = 1 UNION SELECT s.Id, t.Notes || s.Note FROM t JOIN sales s ON s.Id = t.Id * 3 WHERE s.Note IS NOT NULL) SELECT * FROM t ORDER BY Id",
         "SELECT Id FROM sales WHERE Id < 0",
         "SELECT Id, Fee * 0.07 AS Tax, (1 - Fee) * (1 + Fee) AS Charge, Fee / 3 AS Third, CASE WHEN Id > 7 THEN Fee * Lots ELSE 0 END AS Total FROM sales WHERE Fee BETWEEN 0.06 - 0.01 AND 0.06 + 2.5",
         "SELECT sum(Lots) FROM sales",

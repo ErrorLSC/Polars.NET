@@ -306,14 +306,27 @@ internal sealed partial class PlanBinder
     /// </summary>
     private bool BuildsLeft(LogicalPlan.Join join) =>
         !join.how.IsFull && (!join.maintainOrder || join.how.IsSemi || join.how.IsAnti)
-        && (_build is { } side ? side == JoinSide.Left : _estimates.Rows(join.left) < _estimates.Rows(join.right));
+        && (_build is { } side ? side == JoinSide.Left : Lasts(join) ?? _estimates.Rows(join.left) < _estimates.Rows(join.right));
+
+    /// <summary>Whether the left side is the one that has the same rows in each run of a plan that is run round after round, its table then made once; null: both are such, or none.</summary>
+    private bool? Lasts(LogicalPlan.Join join) => _round is null || ReadsRound(join.left) is var left && left == ReadsRound(join.right) ? null : !left;
+
+    private bool ReadsRound(LogicalPlan plan)
+    {
+        if (_readsRound.TryGetValue(plan, out bool known)) return known;
+        bool reads = plan is LogicalPlan.Scan { source: LogicalPlanSource.Slot slot } && _sources[slot.index] is SourceBinding.Table { source: var source } && source == _round
+            || LogicalPlanOps.getInputs(plan).Any(ReadsRound);
+        return _readsRound[plan] = reads;
+    }
+
+    private readonly Dictionary<LogicalPlan, bool> _readsRound = new(ReferenceEqualityComparer.Instance);
 
     /// <summary>
     /// Whether the left side is read first although the right one is built: its rows must stay in order, but it has so few
     /// that most right ones match none of them. Those are left out before the table is made.
     /// </summary>
     private bool ReadsLeftFirst(LogicalPlan.Join join) =>
-        join.maintainOrder && (join.how.IsInner || join.how.IsLeft)
+        _round is null && join.maintainOrder && (join.how.IsInner || join.how.IsLeft)
         && (_build is { } side ? side == JoinSide.Left : _estimates.Rows(join.left) is var rows && rows <= MostHeld && FewerBy * rows < _estimates.Rows(join.right) && _estimates.Knows(join.left));
 
     /// <summary>How many times fewer: the left side is held, and the right one searches a table before it is one.</summary>

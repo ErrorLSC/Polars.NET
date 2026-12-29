@@ -328,6 +328,10 @@ batches (`IBatchStream`), read by awaiting or by waiting.
   Over the values of rows (`range(t.n)`) a series is an `Explode` of lists of indices that are never made: the pipeline ends in how many
   each row has (`ExplodeEnd.Counts`), and the next one takes them a block at a time. As a value it is a list, of which a block holds 2^27 numbers.
   A series of dates is one of whole numbers with a projection on it (SEMANTICS.md, `ListIndices`).
+* **A recursive query** (Samidare's `RecursiveTable`: SQL's `WITH RECURSIVE`) is a source too, `RecursiveBatchSource`: its seed and its step are plans of their own, compiled with it, and no pass looks into them from
+  outside. The step reads the last round's rows as a source that has others each time it is run; the stages that do not hang on that one (`LastingStages`: a table read, a join's build side) are run by the first round and kept, and
+  a join builds the side that lasts. A round of few rows is one thread's. `UNION` keeps the keys of all rows given (`KeyGroups`). Rows are handed on as they are found, few at first, so that a limit ends the rounds.
+  While it runs, the data in memory may take half of what the process may have (`EngineOptions.MostHeld`, looked at between blocks of rows and before each piece of a megabyte or more); past it the query fails, saying how far it got.
 * **A source may say the order of its rows** (Samidare's `ISourceOrdering`: `ParquetBatchSource` whose files declare one and follow each other in it, `MemoryBatchSource` where its
   caller says one), of a key without a null (as the files' footers or the batches count them) in order with the nulls at either end. The optimizer takes a Sort out by it (`SqlFrontend.Plan`, for a backend that
   `ChecksSourceOrder`) and gives, with the plan, the slots of the sources it leaned on; `CompiledQuery.Create` takes them, and every run

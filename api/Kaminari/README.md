@@ -90,6 +90,14 @@ record CityTotal(string City, decimal Total);
   case, those of columns at last but for underscores too (`shop_id` for the member `ShopId`; not quoted ones), and a table's name is taken once. `catalog.Query(text)` reads the text, resolves its names and types over the tables there are then, and tells what is wrong with it at its place (`SqlException`); what
   the engine cannot run is refused as the rows or the `Schema` are asked for. A view and the query that reads it are planned as one; the order of its rows counts for its own limit alone.
   A list `b` that holds `a` is asked for as `a <@ b`, with the space: `x <@low` is less than a parameter.
+* **Recursive queries**: `WITH RECURSIVE t(id, depth) AS (SELECT id, 0 FROM staff WHERE boss IS NULL UNION ALL SELECT s.id, depth + 1 FROM t JOIN staff s ON s.boss = t.id) SELECT * FROM t` starts from the rows
+  of the first part and makes more of those found last, round after round, until a round finds none. `UNION` leaves out rows found before, so it ends also where they go round in a circle.
+  * The name stands for the rows of the last round, and may stand anywhere in the step: twice, in a subquery, an outer join, a group, a window. There may be several first parts and several steps, all with the same `UNION`.
+  * The rows are found as they are read: `SELECT ... FROM t LIMIT 10` ends a recursion that has no end. There is no most number of rounds, and one that is neither limited nor cancelled runs on while it holds little;
+    **one that would hold more than half of the memory fails**, saying how far it got. A `WHERE` behind it filters what it finds, and is not taken into it.
+  * What the step reads beside those rows (`staff`) is read once, and held while the recursion runs.
+  * The columns have the types both parts meet in (`INTEGER` and `BIGINT`). A step that gives more places than the first part has is refused, not rounded: say the type in the first part, `CAST(0 AS DECIMAL(10, 2))`.
+  * Refused: `ORDER BY` and `LIMIT` of the recursive query itself (they go where it is read), queries that read each other, and one that reads a row of the query around it.
 * **SQL parameters** are values, never SQL, and constants to the plan, which skips files and row groups by them. By name, `catalog.Query("... WHERE day >= @day AND id IN @ids", ("day", day), ("ids", ids))`, or
   as an interpolated text, `catalog.Query($"... WHERE day >= {day} AND id IN {ids}")`; both ways go together in one text.
   **In F# the interpolated form is `catalog.QueryInterpolated($"...")`**: F# takes `$"..."` for a plain text where a method has a form for one, so `Query($"...")` there writes the values into the SQL.

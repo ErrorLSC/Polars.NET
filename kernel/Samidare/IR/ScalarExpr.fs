@@ -377,6 +377,7 @@ module ScalarExprOps =
 
     /// The immediate sub-expressions of an expression (a subquery's In target; never a subquery's plan).
     let children (expr: ScalarExpr) : ScalarExpr list =
+        Depth.check ()
         match expr with
         | ScalarExpr.Column _
         | ScalarExpr.Literal _
@@ -401,6 +402,38 @@ module ScalarExprOps =
             | SubqueryKind.Scalar
             | SubqueryKind.Exists -> []
 
+    let private sizes = System.Runtime.CompilerServices.ConditionalWeakTable<ScalarExpr, System.Runtime.CompilerServices.StrongBox<int64>>()
+
+    /// The nodes of an expression as every pass meets them, an operand that stands at two places twice; each is counted once, however often it is asked. (Subqueries' plans are not looked into.)
+    let rec sizeOf (expr: ScalarExpr) : int64 =
+        match expr with
+        | ScalarExpr.Column _
+        | ScalarExpr.Literal _ -> 1L
+        | _ ->
+            match sizes.TryGetValue expr with
+            | true, known -> known.Value
+            | _ ->
+                let size = 1L + (children expr |> List.sumBy sizeOf)
+                sizes.AddOrUpdate(expr, System.Runtime.CompilerServices.StrongBox size)
+                size
+
+    /// Whether `exprs` with the columns of `definitions` written into them are so many times as large as both apart that they are better left as they are: queries within
+    /// queries that each read a column twice are twice as large a level when put into one. (Never of a few thousand nodes.)
+    let growsTooLarge (definitions: Map<string, ScalarExpr>) (exprs: ScalarExpr list) : bool =
+        let own = exprs |> List.sumBy sizeOf
+        let defined = definitions |> Map.toList |> List.map (fun (name, e) -> name, sizeOf e)
+        let apart = own + List.sumBy snd defined
+        let greatest = defined |> List.fold (fun most (_, size) -> max most size) 0L
+        if own * greatest <= 5_000L then false
+        else
+            let sizes = Map.ofList defined
+            let rec written (e: ScalarExpr) : int64 =
+                match e with
+                | ScalarExpr.Column c -> sizes |> Map.tryFind c |> Option.defaultValue 1L
+                | _ -> 1L + (children e |> List.sumBy written)
+            let together = exprs |> List.sumBy written
+            together > 5_000L && together > 3L * apart
+
     /// Whether an expression aggregates the rows of its node: it holds an aggregate, not one of a window, which gives each
     /// row a value over the window's rows, nor one of a subquery.
     let rec aggregatesRows (expr: ScalarExpr) : bool =
@@ -419,6 +452,7 @@ module ScalarExprOps =
     /// Rebuilds an expression with each immediate sub-expression (those `children` lists) mapped; a subquery's plan is
     /// kept.
     let mapChildren (f: ScalarExpr -> ScalarExpr) (expr: ScalarExpr) : ScalarExpr =
+        Depth.check ()
         let orders (os: SortOrder list) = os |> List.map (fun o -> { o with Expr = f o.Expr })
         match expr with
         | ScalarExpr.Column _

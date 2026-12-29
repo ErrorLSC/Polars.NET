@@ -652,6 +652,7 @@ internal static class PolarsPhysicalLowerer
                             SourceBinding.Table { source: PolarsTableSource pts } => PolarsWrapper.LazyClone(pts.Handle),
                             SourceBinding.Table { source: DeltaKernelSource delta } => delta.Open(),
                             SourceBinding.Table { source: SeriesSource series } => LowerSeries(series),
+                            SourceBinding.Table { source: RecursiveTable recursion } => throw new NotSupportedException($"The recursive query {recursion.Name} (WITH RECURSIVE) does not run on Polars, which has no operator that repeats a plan."),
                             SourceBinding.Table other => throw new InvalidOperationException($"Unsupported table source in PolarsPhysicalLowerer: {other.source.Name}"),
                             SourceBinding.InMemory inMemory => MaterializeInMemory(inMemory.rows, inMemory.elementType, scan.schema),
                             _ => throw new ArgumentOutOfRangeException(nameof(plan)),

@@ -149,6 +149,15 @@ internal sealed unsafe class JoinRows : IRowBlocks
         if (part == BuildRows.Unmatched) Masks.Not(rows, Rows);
     }
 
+    /// <summary>As if no row had been looked for: for a table probed by one run after another.</summary>
+    public void StartOver()
+    {
+        if (_marks is null) return;
+        new Span<byte>(_marks, Rows).Clear();
+        NativeMemoryPool.Free(_part);
+        _part = null;
+    }
+
     /// <summary>Which of the <paramref name="length"/> rows from <paramref name="start"/> on were chosen.</summary>
     public ulong* Chosen(int start, int length, BlockScratch scratch)
     {

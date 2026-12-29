@@ -18,6 +18,7 @@ internal sealed record Constant(IArrowType Type, Int128? Value)
     /// </summary>
     public static Constant? Of(ScalarExpr e)
     {
+        Depth.check();
         switch (e)
         {
             case ScalarExpr.Literal { value: var literal }:

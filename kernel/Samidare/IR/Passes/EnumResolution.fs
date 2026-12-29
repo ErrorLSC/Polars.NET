@@ -451,6 +451,7 @@ module internal EnumResolution =
         (schema: LogicalSchema)
         (expr: ScalarExpr)
         : ScalarExpr =
+        Depth.check ()
         let resolve = resolveShared resolved typeOf digitsOf schema
 
         /// Resolves an enum literal next to an already resolved sibling: an Enum literal beside an Enum, a name beside

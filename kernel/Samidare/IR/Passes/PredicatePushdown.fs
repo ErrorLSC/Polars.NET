@@ -105,7 +105,7 @@ module internal PredicatePushdown =
                     let canSubstitute =
                         refCols |> Set.forall (fun col -> projMap.ContainsKey col)
 
-                    if canSubstitute then
+                    if canSubstitute && not (ScalarExprOps.growsTooLarge projMap [ pred ]) then
                         let substPred =
                             ScalarExprOps.substitute (fun col -> projMap.TryFind col) pred
                         // If substituted predicate contains aggregations, window functions, or subqueries, cannot push below Project!

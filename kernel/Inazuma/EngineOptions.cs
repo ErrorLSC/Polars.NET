@@ -142,6 +142,12 @@ internal sealed record EngineOptions(int BlockRows = 2048, double CompactBelow =
     /// <summary>The items in the lists of a piece from which on it is handed on as it is, however few its rows are (<see cref="PassRows"/>): so many are no less to copy.</summary>
     public int PassItems => Math.Max(1, MorselItems / 4);
 
+    /// <summary>
+    /// The most bytes the process's data (<see cref="Kaminari.Sazanami.Buffers.NativeMemoryLedger"/>) may hold while threads work on rows with these: a block of rows looks at it, and so does each
+    /// larger piece of memory asked for, which then fails with a <see cref="Kaminari.Sazanami.Buffers.MemoryLimitException"/>. 0: no one looks.
+    /// </summary>
+    public long MostHeld { get; init; }
+
     /// <summary>Whether whoever reads the rows of the stages run with these may stop long before their end (<see cref="SourceRead.MayEnd"/>): a limit counts them further on, in the stages those are the input of.</summary>
     public bool MayEnd { get; init; }
 

@@ -200,6 +200,7 @@ module internal SqlExpressions =
 
     /// The expressions directly under one (not inside subqueries).
     and children (e: SqlExpr) : SqlExpr list =
+        Depth.check ()
         match e.Kind with
         | SqlExprKind.Literal _
         | SqlExprKind.ListParameter _
@@ -769,7 +770,27 @@ module internal SqlExpressions =
         | ScalarExpr.Function(ScalarFunction.DtOffsetMonths, [ from; ScalarExpr.Literal(LiteralValue.Int32 by) ], _) -> moved from _.AddMonths(by)
         | _ -> None
 
+    /// Several operands under one operator that may be put in parentheses anyhow: a tree as shallow as they allow.
+    let rec private balanced (op: BinaryOp) (operands: ScalarExpr list) : ScalarExpr =
+        match operands with
+        | [ one ] -> one
+        | _ ->
+            let left, right = List.splitAt (operands.Length / 2) operands
+            ScalarExpr.Binary(op, balanced op left, balanced op right)
+
+    /// The most nodes an expression may have. Some forms write an operand twice (nullif(x, y) is NULL where x is y, else x): of thirty within one another a text of
+    /// a line is a billion nodes.
+    [<Literal>]
+    let private MostNodes = 250_000L
+
     let rec bind (binder: SqlBinder) (e: SqlExpr) : SqlValue =
+        let bound = bindAsWritten binder e
+        if ScalarExprOps.sizeOf bound.Expr > MostNodes then
+            fail binder e.Span "This expression is too large: written out, its operands stand in it many times over" (Some "Name a part of it in a query in FROM, and use that column: SELECT ... FROM (SELECT ... AS part FROM t).")
+        bound
+
+    and private bindAsWritten (binder: SqlBinder) (e: SqlExpr) : SqlValue =
+        Depth.check ()
         let reached = match e.Kind with SqlExprKind.Column name -> Some(name, SqlNames.reach binder.Scope name) | _ -> None
         match reached with
         | Some(name, SqlResolution.Found(column, subqueries, (_ :: _ as fields))) -> fieldsOfColumn binder e name column subqueries fields
@@ -983,6 +1004,23 @@ module internal SqlExpressions =
             value (ScalarExpr.Binary(irOp, l.Expr, r.Expr)) LogicalTypes.Boolean
 
         | SqlExprKind.Binary(SqlBinaryOp.Concat, left, right) ->
+            // (a || b || c is one concatenation of three: each is looked at for NULL once.)
+            let rec operands (e: SqlExpr) (behind: SqlExpr list) =
+                Depth.check ()
+                match e.Kind with
+                | SqlExprKind.Binary(SqlBinaryOp.Concat, a, b) -> operands a (operands b behind)
+                | _ -> e :: behind
+            let written = operands e []
+            let values = if written.Length > 2 then written |> List.map (fun o -> match o.Kind with SqlExprKind.ArrayLiteral _ -> None | _ -> Some(bind binder o)) else []
+            let isText (v: SqlValue option) = match v with Some v -> (match SqlTypes.classify v.Type with SqlTypeClass.String | SqlTypeClass.Null -> true | _ -> false) | None -> false
+            if not values.IsEmpty && values |> List.forall isText then
+                let texts = List.map2 (fun o (v: SqlValue option) -> (asText binder o v.Value).Expr) written values
+                let mayBeNull = texts |> List.filter (function ScalarExpr.Literal(LiteralValue.String _) -> false | _ -> true) |> List.map (fun x -> ScalarExpr.Unary(UnaryOp.IsNull, x))
+                let joined = texts |> balanced BinaryOp.StringConcat
+                match mayBeNull with
+                | [] -> value joined LogicalTypes.String
+                | tests -> value (ScalarExpr.Conditional(balanced BinaryOp.Or tests, lit (LiteralValue.Null LogicalTypes.String), joined)) LogicalTypes.String
+            else
             let lv, rv = match bindTogether binder "concatenate" [ left; right ] with [ l; r ] -> l, r | _ -> invalidOp "||"
             match SqlTypes.classify lv.Type, SqlTypes.classify rv.Type with
             // Of lists: the items of the first and behind them those of the second; NULL when either is.
@@ -1097,6 +1135,7 @@ module internal SqlExpressions =
             let resultValues = if otherwise.IsNone then resultValues @ [ nullOf LogicalTypes.Null ] else resultValues
             let results, t = unifyAll binder resultSpans "combine CASE results of" resultValues
             let rec chain (tests: SqlValue list) (results: SqlValue list) =
+                Depth.check ()
                 match tests, results with
                 | [], [ last ] -> last.Expr
                 | test :: tests, result :: results -> ScalarExpr.Conditional(test.Expr, result.Expr, chain tests results)

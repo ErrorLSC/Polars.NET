@@ -109,6 +109,7 @@ internal static unsafe class NativeMemoryPool
     /// <summary>A block of at least <paramref name="bytes"/> bytes, 64-byte aligned, contents undefined.</summary>
     public static byte* Alloc(long bytes)
     {
+        NativeMemoryLedger.Ask(bytes);
         byte* p = AllocBlock(bytes);
         long usable = UsableSize(p);
         if (Poison) NativeMemory.Fill(p, (nuint)usable, 0xCC);

@@ -132,6 +132,7 @@ internal sealed partial class PlanBinder
     }
 
     private readonly IReadOnlyList<SourceBinding> _sources;
+    private IBatchSource? _round; // the source with other rows each time the plan is run, if one is
     private readonly List<string> _unsupported = [];
     private readonly Dictionary<int, int> _uses = []; // of each Shared subplan, by id
     private readonly Dictionary<int, (Bound Rows, SourceColumn[] Columns)?> _shared = []; // those bound: as the first of its readers has them (null: not supported)
@@ -169,7 +170,7 @@ internal sealed partial class PlanBinder
     private sealed record MergeDraft(Draft Left, Draft Right, int[] LeftGiven, int[] RightGiven, int[] LeftKeys, int[] RightKeys, (string Left, string Right)[] Names, SortKey[] Order, MergeKind Kind, bool NullsEqual, string? ChecksLeft, string? ChecksRight);
 
     /// <summary>The stages of <paramref name="plan"/> and its columns, no join merging its inputs, no grouping done as its rows come and no sort left out.</summary>
-    /// <inheritdoc cref="Bind(LogicalPlan, IReadOnlyList{SourceBinding}, JoinSide?, IReadOnlyCollection{int}?, bool, bool, out int[], out int, out int, out int, bool)"/>
+    /// <inheritdoc cref="Bind(LogicalPlan, IReadOnlyList{SourceBinding}, JoinSide?, IReadOnlyCollection{int}?, bool, bool, out int[], out int, out int, out int, bool, IBatchSource)"/>
     public static (Stage[] Stages, Schema Schema) Bind(LogicalPlan plan, IReadOnlyList<SourceBinding> sources, JoinSide? build = null, IReadOnlyCollection<int>? inOrder = null) =>
         Bind(plan, sources, build, inOrder, merge: false, group: false, out _, out _, out _, out _);
 
@@ -184,9 +185,10 @@ internal sealed partial class PlanBinder
     /// <param name="grouped">How many groupings are done as their rows come.</param>
     /// <param name="numbered">How many numberings aggregates of the rows of one value each find their states by (<see cref="CompiledQuery.Numbered"/>).</param>
     /// <param name="threads">Whether several threads will run it: what comes behind a limit is then cut off from it where it would keep them from the work (<see cref="CutLimits"/>).</param>
+    /// <param name="round">The source with other rows each time the plan is run (<see cref="LastingStages"/>): a join builds the side that does not read it, where it may; null: none is.</param>
     /// <exception cref="UnsupportedPlanException">Parts of the plan the engine does not run, all of them named.</exception>
     /// <exception cref="ArgumentException">A source to be read in the order it says is none of the plan's, or says no order.</exception>
-    public static (Stage[] Stages, Schema Schema) Bind(LogicalPlan plan, IReadOnlyList<SourceBinding> sources, JoinSide? build, IReadOnlyCollection<int>? inOrder, bool merge, bool group, out int[] leaned, out int merged, out int grouped, out int numbered, bool threads = false)
+    public static (Stage[] Stages, Schema Schema) Bind(LogicalPlan plan, IReadOnlyList<SourceBinding> sources, JoinSide? build, IReadOnlyCollection<int>? inOrder, bool merge, bool group, out int[] leaned, out int merged, out int grouped, out int numbered, bool threads = false, IBatchSource? round = null)
     {
         inOrder ??= [];
         foreach (int slot in inOrder)
@@ -199,7 +201,7 @@ internal sealed partial class PlanBinder
                 throw new ArgumentException($"The plan leans on the order the rows of '{table.Name}' come in, but that source says none: the plan was made for another source.", nameof(inOrder));
         }
         plan = FieldReads.apply(plan);
-        PlanBinder binder = new(sources, build, inOrder, merge, group, threads);
+        PlanBinder binder = new(sources, build, inOrder, merge, group, threads) { _round = round };
         binder.CountShared(plan);
         Bound? result = binder.Node(plan);
         foreach (var (name, _, why) in result?.Scope.Columns ?? [])
@@ -343,6 +345,7 @@ internal sealed partial class PlanBinder
     /// <summary>The rows of a node, its steps added after its input's; null below a node that is not supported.</summary>
     private Bound? Node(LogicalPlan plan)
     {
+        Depth.check();
         if (ReadFromEnd(plan, out Bound? turned)) return turned;
         switch (plan)
         {

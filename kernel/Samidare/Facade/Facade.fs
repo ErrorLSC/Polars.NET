@@ -113,6 +113,11 @@ module internal SqlPlans =
         let optimized = if backend.RepeatsSubplans then OptimizerProbe.watched "RepeatedSubplans" RepeatedSubplans.apply optimized else optimized
         struct (OptimizerProbe.tellCompleted sources optimized, Array.ofList inOrder)
 
+    /// `optimize` of a plan whose rows are asked for in any order: its joins may build whichever side.
+    let optimizeRows (backend: IQueryBackend) (sources: SourceBinding array) (plan: LogicalPlan) : struct (LogicalPlan * int array) =
+        let struct (optimized, inOrder) = optimize true backend sources (GroupOrderRelaxation.applyToRowsAlone plan)
+        struct (GroupOrderRelaxation.applyToRowsAlone optimized, inOrder)
+
 /// The LINQ frontend for C# backends: compiling a query's expression into an optimized pipeline, translating a lone
 /// expression (part of Samidare's facade; see IrOps).
 [<AbstractClass; Sealed>]
@@ -637,9 +642,12 @@ type SqlFrontend =
     static member Plan(catalog: Kaminari.Samidare.Sql.ISqlCatalog, backend: IQueryBackend, text: string) : struct (LogicalPlan * SourceBinding array * int array) =
         // Each pass infers schemas of the nodes it meets: once per node for the whole translation, as a LINQ compile does.
         use _schemas = PlanSchemaCache.Enter()
-        let sql = Kaminari.Samidare.Sql.SqlQueries.translate catalog backend.SupportsAssertions backend.RunsWindowFrames text
+        Depth.guarded (fun () ->
+        let sql =
+            Kaminari.Samidare.Sql.SqlParser.parseQuery Kaminari.Samidare.Sql.SqlDialect.Standard text
+            |> Kaminari.Samidare.Sql.SqlQueries.translateParsed catalog backend.SupportsAssertions backend.RunsWindowFrames "" (fun _ -> None) (SqlPlans.optimizeRows backend) text
         let struct (optimized, inOrder) = SqlPlans.optimize true backend sql.Sources sql.Plan
-        struct (optimized, sql.Sources, inOrder)
+        struct (optimized, sql.Sources, inOrder))
 
     /// A SQL query over the catalog's tables as a table of its rows: read, its names and types resolved, not optimized. Its `@name`s are `parameters`,
     /// found ignoring case, and `holes` the places of an interpolated text with the values they stand for. `listTable` makes a table of one column of many
@@ -657,10 +665,11 @@ type SqlFrontend =
                 match listTable.Invoke list.Values with
                 | table when isNull (box table) -> None
                 | table -> Some table
+        Depth.guarded (fun () ->
         let sql =
             Kaminari.Samidare.Sql.SqlParameters.parse text holes parameters
-            |> Kaminari.Samidare.Sql.SqlQueries.translateParsed catalog backend.SupportsAssertions backend.RunsWindowFrames marker tableOf text
-        PlannedTables.table "query" { Fields = sql.Columns |> List.map (fun (name, t) -> { Name = name; DataType = t; Nullable = true }) } sql.Plan sql.Sources
+            |> Kaminari.Samidare.Sql.SqlQueries.translateParsed catalog backend.SupportsAssertions backend.RunsWindowFrames marker tableOf (SqlPlans.optimizeRows backend) text
+        PlannedTables.table "query" { Fields = sql.Columns |> List.map (fun (name, t) -> { Name = name; DataType = t; Nullable = true }) } sql.Plan sql.Sources)
 
     /// The order a text says as an ORDER BY's items, each a column of `schema` alone.
     /// Fails with SqlException where it is not that.
@@ -685,7 +694,7 @@ type SqlFrontend =
     /// A planned table's plan optimized for `backend`, as `Plan` optimizes a query's, and the slots of its sources whose said order it leans on.
     static member Optimize(table: PlannedTable, backend: IQueryBackend) : struct (LogicalPlan * int array) =
         use _schemas = PlanSchemaCache.Enter()
-        SqlPlans.optimize true backend table.Sources table.Plan
+        Depth.guarded (fun () -> SqlPlans.optimize true backend table.Sources table.Plan)
 
     /// A Spark SQL expression as Delta stores it (a CHECK constraint, a generated column, a column default) bound over
     /// the table's columns with Spark 4's ANSI semantics. TIMESTAMP values are read on the wall clock of

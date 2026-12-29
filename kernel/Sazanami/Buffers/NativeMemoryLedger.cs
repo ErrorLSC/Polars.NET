@@ -35,6 +35,29 @@ internal static class NativeMemoryLedger
     /// <summary>The bytes the listener last said it accounts for (for tests).</summary>
     internal static long Heard => Volatile.Read(ref _heard);
 
+    [ThreadStatic]
+    private static long t_limit; // 0: none
+
+    /// <summary>
+    /// The most bytes the process's data may hold as this thread asks for more: a block that would pass it is not handed out (<see cref="MemoryLimitException"/>), before
+    /// the system ends the process for it. 0: no limit. Whoever sets it sets it back.
+    /// </summary>
+    public static long ThreadLimit
+    {
+        get => t_limit;
+        set => t_limit = value;
+    }
+
+    /// <summary>The smallest block a thread's limit is looked at for: what smaller ones come to is told between blocks of rows.</summary>
+    private const long Watched = 1L << 20;
+
+    /// <summary>Looked at before a block of <paramref name="bytes"/> is made.</summary>
+    /// <exception cref="MemoryLimitException">The data would hold more than this thread's limit.</exception>
+    internal static void Ask(long bytes)
+    {
+        if (bytes >= Watched && t_limit is > 0 and var limit && Bytes > limit - bytes) throw new MemoryLimitException(Bytes + bytes, limit);
+    }
+
     /// <summary>A block of <paramref name="bytes"/> was handed out.</summary>
     internal static void Allocated(long bytes)
     {
@@ -65,6 +88,16 @@ internal static class NativeMemoryLedger
         long now = Bytes;
         if (now - Volatile.Read(ref _heard) >= Granularity) Volatile.Write(ref _heard, listener.Rose(now));
     }
+}
+
+/// <summary>Data that would hold more memory than whoever works on them allowed.</summary>
+internal sealed class MemoryLimitException(long held, long most) : NotSupportedException($"The data in memory would take {held >> 20} MiB, more than the {most >> 20} MiB they may.")
+{
+    /// <summary>The bytes they would hold, the most first allowed.</summary>
+    public long Held { get; } = held;
+
+    /// <summary>The bytes they may hold.</summary>
+    public long Most { get; } = most;
 }
 
 /// <summary>Hears how much native memory the process's data holds (<see cref="NativeMemoryLedger"/>).</summary>

@@ -15,8 +15,9 @@ namespace Kaminari.Inazuma.Execution;
 /// <param name="schema">The columns of the last one's rows.</param>
 /// <param name="options">How to work.</param>
 /// <param name="feeds">Whether the rows are an input of a stage's entry (<see cref="StageEntry"/>: a join that merges them, a grouping done as they come).</param>
+/// <param name="lasting">What runs of the same stages one after another keep between them (<see cref="LastingStages"/>); null: this is the only one.</param>
 /// <param name="ahead">Counts what the last stage's threads hold ahead of such an entry, and bounds it (<see cref="Ahead"/>); null: no one does.</param>
-internal sealed class ResultStream(Stage[] stages, Schema schema, EngineOptions options, bool feeds = false, ByteBudget? ahead = null) : IBatchStream
+internal sealed class ResultStream(Stage[] stages, Schema schema, EngineOptions options, bool feeds = false, ByteBudget? ahead = null, LastingStages? lasting = null) : IBatchStream
 {
     /// <summary>The part of the bytes an entry may hold ahead (<see cref="EngineOptions.AheadBytes"/>) that the stream of each of its inputs may hold besides.</summary>
     private const int AheadShare = 4;
@@ -52,6 +53,11 @@ internal sealed class ResultStream(Stage[] stages, Schema schema, EngineOptions 
         {
             while (!_finished && !_result.IsReady)
             {
+                if (_run is null && lasting?.Has(_stage, _gathered) == true)
+                {
+                    _stage++; // as a run before left it
+                    continue;
+                }
                 _run ??= new(stages[_stage], _gathered, _result, options, feeds && _stage == stages.Length - 1, _stage == stages.Length - 1 ? ahead : null);
                 if (await _run.StepAsync(async, cancellationToken).ConfigureAwait(false)) continue;
                 // The stage is at its end: what no later one reads goes, what it gathered is there for those that do.
@@ -60,11 +66,12 @@ internal sealed class ResultStream(Stage[] stages, Schema schema, EngineOptions 
                 {
                     IRowBlocks rows = _run.Finish(cancellationToken);
                     _gathered[_stage] = new(rows, rows.Rows);
+                    lasting?.Keep(_stage, _gathered[_stage]!);
                 }
                 CloseRun();
                 foreach (int probed in stages[_stage].Probes)
                 {
-                    if (--_probers[probed] == 0) (_gathered[probed]?.Blocks as JoinRows)?.CloseTable();
+                    if (--_probers[probed] == 0 && lasting?.IsKept(probed) != true) (_gathered[probed]?.Blocks as JoinRows)?.CloseTable();
                 }
                 foreach (int read in stages[_stage].Reads)
                 {

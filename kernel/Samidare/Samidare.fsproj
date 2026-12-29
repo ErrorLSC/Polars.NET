@@ -28,6 +28,7 @@
     <Compile Include="IR/RowShape.fs" />
     <Compile Include="IR/LogicalIR.fs" />
     <Compile Include="IR/SeriesSource.fs" />
+    <Compile Include="IR/RecursiveTable.fs" />
     <Compile Include="IR/ScalarExpr.fs" />
     <Compile Include="IR/TextShapes.fs" />
     <Compile Include="IR/PatternShapes.fs" />

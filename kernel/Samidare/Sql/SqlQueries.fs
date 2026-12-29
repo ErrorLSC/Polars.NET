@@ -30,7 +30,7 @@ type internal SqlJoinCore =
       Filters: ScalarExpr list }
 
 /// One translation's state: the text (for errors), the catalog, the sources read, fresh names, subquery scopes.
-type internal SqlTranslation(text: string, catalog: ISqlCatalog, supportsAssertions: bool, runsWindowFrames: bool, marker: string, listTable: SqlListParameter -> ILogicalTableSource option) =
+type internal SqlTranslation(text: string, catalog: ISqlCatalog, supportsAssertions: bool, runsWindowFrames: bool, marker: string, listTable: SqlListParameter -> ILogicalTableSource option, optimize: SourceBinding array -> LogicalPlan -> struct (LogicalPlan * int array)) =
     let sources = ResizeArray<SourceBinding>()
     let slots = Dictionary<ILogicalTableSource, int>(HashIdentity.Reference)
     let series = Dictionary<struct (string * int64 * int64 * int64 * string), SeriesSource>()
@@ -38,8 +38,24 @@ type internal SqlTranslation(text: string, catalog: ISqlCatalog, supportsAsserti
     let mutable names = 0
     let mutable scopes = 0
     let mutable shared = 0
+    let mutable rebound = 0
+    let mutable explained = 0
     member _.Text = text
     member _.SupportsAssertions = supportsAssertions
+
+    /// Whether an error may be looked into by binding the query it is of once more, for a better word on it: a few times in all, as each query around it would do so again.
+    member _.Explains() =
+        explained <- explained + 1
+        explained <= 8
+
+    /// A plan of its own optimized, for a source that runs it itself: its rows alone matter, not their order.
+    member _.Optimize(sources: SourceBinding array, plan: LogicalPlan) = optimize sources plan
+
+    /// Whether the steps of a recursion may be bound once more, in the types they gave the first time. Recursions within recursions are bound again with those
+    /// around them, twice as often a level: how often in all is bounded, whatever the text.
+    member _.BindsAgain() =
+        rebound <- rebound + 1
+        rebound <= 64
 
     /// Why the engine does not run a window (see SqlBinder.WindowRefusal): one without frames, what has no other form.
     member _.WindowRefusal(window: ScalarExpr) = if runsWindowFrames then None else Passes.WindowFrames.refusal window
@@ -119,7 +135,13 @@ type internal SqlTranslation(text: string, catalog: ISqlCatalog, supportsAsserti
 /// What a query is bound in: the common table expressions in reach and the query around it (for correlation).
 type internal SqlEnvironment =
     { Ctes: (SqlIdentifier * SqlBound * int) list
-      Outer: (SqlScope * int) option }
+      Outer: (SqlScope * int) option
+      /// Names no table may be read by here, though one has them, with why and what to write: those of a recursion in reach where it may not be read.
+      Barred: (SqlIdentifier * string * string) list
+      /// The recursion of a WITH being defined and the common table expressions behind it, which it may not read. (What is told of one is made when it is.)
+      Later: (SqlIdentifier * SqlCommonTable list) list
+      /// The common table expression being defined, where it is not a recursive one.
+      Defining: SqlIdentifier option }
 
 /// Builds the IR plan of a query (sql-frontend design, S3): FROM (comma lists joined on the WHERE's equalities), WHERE,
 /// GROUP BY (and grouping sets), HAVING, SELECT, DISTINCT, ORDER BY, LIMIT, set operations, common table expressions
@@ -204,6 +226,7 @@ module internal SqlQueries =
     /// Rewrites the column names and the windows an expression holds (not inside subqueries): SELECT aliases in ORDER
     /// BY, the windows of a WINDOW clause.
     let rec private rewriteCalls (f: SqlName -> SqlExpr option) (window: SqlWindow -> SqlWindow) (ofCall: SqlFunctionCall -> SqlFunctionCall) (e: SqlExpr) : SqlExpr =
+        Depth.check ()
         let s = rewriteCalls f window ofCall
         let kind =
             match e.Kind with
@@ -551,15 +574,53 @@ module internal SqlQueries =
                     | _ -> t.JoinCores.[key] <- ResizeArray [ core ]
         | _ -> ()
 
+    /// `env` with a common table expression in reach, which hides others of its name.
+    let private withTable (name: SqlIdentifier) (bound: SqlBound) (id: int) (env: SqlEnvironment) : SqlEnvironment =
+        { env with
+            Ctes = (name, bound, id) :: env.Ctes
+            Barred = env.Barred |> List.filter (fun (barred, _, _) -> not (SqlNames.matches barred name.Text || SqlNames.matches name barred.Text)) }
+
+    /// Whether the text of `span` has the word `name` in it: without it nothing there reads a table of that name.
+    let private mentions (t: SqlTranslation) (span: SqlSpan) (name: string) =
+        t.Text.AsSpan(span.Start, span.Length).IndexOf(name.Replace("\"", "\"\"").AsSpan(), StringComparison.OrdinalIgnoreCase) >= 0
+
+    /// The rows of all of `plans`, one after another: a tree as shallow as they allow.
+    let rec private unionOf (plans: LogicalPlan list) : LogicalPlan =
+        match plans with
+        | [ plan ] -> plan
+        | _ ->
+            let left, right = List.splitAt (plans.Length / 2) plans
+            LogicalPlan.Union(unionOf left, unionOf right, true)
+
+    /// From so many parts on a chain of UNIONs is put together as unionOf does.
+    [<Literal>]
+    let private ManyParts = 8
+
+    /// The parts between the UNIONs (with ALL or without) that `body` ends in, before those `behind`; the first may be another set operation.
+    let rec private unionParts (all: bool) (body: SqlQueryBody) (behind: SqlQueryBody list) : SqlQueryBody list =
+        match body with
+        | SqlQueryBody.SetOperation(SqlSetOp.Union, every, left, right, _) when every = all -> unionParts all left (right :: behind)
+        | first -> first :: behind
+
+    let private spanOf (body: SqlQueryBody) =
+        match body with
+        | SqlQueryBody.Select select -> select.Span
+        | SqlQueryBody.Nested q -> q.Span
+        | SqlQueryBody.Values(_, span)
+        | SqlQueryBody.SetOperation(_, _, _, _, span) -> span
+
     let rec bindQuery (t: SqlTranslation) (env: SqlEnvironment) (q: SqlQuery) : SqlBound =
-        if q.Recursive then fail t q.Span "WITH RECURSIVE is not supported" None
         let env =
             q.With
             |> List.fold
-                (fun (env: SqlEnvironment) cte ->
+                (fun (env: SqlEnvironment, behind: SqlCommonTable list) cte ->
+                    let behind = behind.Tail
                     if env.Ctes |> List.exists (fun (name, _, _) -> SqlNames.matches cte.Name name.Text && SqlNames.matches name cte.Name.Text) then
                         fail t cte.Name.Span $"The common table expression {cte.Name.Text} is defined twice" None
-                    let bound = bindQuery t env cte.Query
+                    let bound =
+                        if not q.Recursive then bindQuery t { env with Defining = Some cte.Name } cte.Query
+                        else
+                            bindRecursive t (if behind.IsEmpty then env else { env with Later = (cte.Name, behind) :: env.Later }) cte
                     let bound =
                         if cte.Columns.IsEmpty then bound
                         elif cte.Columns.Length <> bound.Columns.Length then
@@ -573,13 +634,150 @@ module internal SqlQueries =
                             match Passes.Decorrelation.tryPlan options bound.Plan with
                             | Ok plan -> { bound with Plan = plan }
                             | Error _ -> bound
-                    { env with Ctes = (cte.Name, bound, t.NextShared()) :: env.Ctes })
-                env
+                    withTable cte.Name bound (t.NextShared()) env, behind)
+                (env, q.With)
+            |> fst
         let bound =
             match q.Body with
             | SqlQueryBody.Select select -> bindSelect t env select q.OrderBy
             | body -> sortByOutputs t env (bindBody t env body) q.OrderBy
         limit t q bound
+
+    /// A query of WITH RECURSIVE that may read itself: where it does, its rows are a RecursiveTable's. (sql: `seed UNION [ALL] step [UNION [ALL] step ...]`)
+    and private bindRecursive (t: SqlTranslation) (env: SqlEnvironment) (cte: SqlCommonTable) : SqlBound =
+        let name = cte.Name
+        let q = cte.Query
+        if not (mentions t q.Span name.Text) then bindQuery t env q
+        else
+        let barred why hint (env: SqlEnvironment) = { env with Barred = (name, why, hint) :: env.Barred }
+        let shape = $"Write WITH RECURSIVE {name.Text} AS (SELECT ... UNION ALL SELECT ... FROM {name.Text} ...): the rows to start from, then what is made of the rows found last."
+        match q.Body with
+        | SqlQueryBody.SetOperation(SqlSetOp.Union, all, _, _, _) when q.With.IsEmpty ->
+            // The parts between UNIONs of the one kind, the first perhaps other set operations.
+            let parts = unionParts all q.Body []
+            let mark = t.NextScope()
+            // A part's rows as a plan no subquery is left in, which reads no row of a query around.
+            let finished (body: SqlQueryBody) (bound: SqlBound) =
+                if LogicalPlanOps.readsOuter (fun scope -> scope <= mark) bound.Plan then
+                    fail t (spanOf body) $"The recursive query {name.Text} reads a column of the query around it, which is not supported" (Some "Carry that column along as one of its own, and join by it.")
+                bound
+            let widthOf (first: SqlBound) (body: SqlQueryBody) (bound: SqlBound) =
+                if bound.Columns.Length <> first.Columns.Length then
+                    fail t (spanOf body) $"This part of {name.Text} gives {bound.Columns.Length} columns, the first {first.Columns.Length}" None
+            let first =
+                let env =
+                    match parts.Head with
+                    | SqlQueryBody.SetOperation(SqlSetOp.Union, _, _, _, _) ->
+                        let other = if all then "UNION" else "UNION ALL"
+                        barred $"The recursive query {name.Text} has both UNION and UNION ALL" $"""Which rows go on is said once: write {(if all then "UNION ALL" else "UNION")} in place of {other}, or put the parts in parentheses.""" env
+                    | _ -> barred $"The first part of the recursive query {name.Text} reads itself" shape env
+                finished parts.Head (bindBody t env parts.Head)
+            if not cte.Columns.IsEmpty && cte.Columns.Length <> first.Columns.Length then
+                fail t cte.Span $"{name.Text} names {cte.Columns.Length} columns, but its query gives {first.Columns.Length}" None
+            let names = if cte.Columns.IsEmpty then first.Columns |> List.map _.Name else cte.Columns |> List.map _.Text
+            // The columns as the tables of the rounds have them, each name once.
+            let fields =
+                let given = HashSet<string>()
+                names |> List.mapi (fun i n -> if given.Add n then n else $"{n}#{i}")
+            let schemaOf (types: LogicalType list) =
+                { Fields = List.map2 (fun n t -> { Name = n; DataType = LogicalTypes.tryArrow t |> Option.map LogicalType.Arrow |> Option.defaultValue t; Nullable = true }) fields types }
+            let rowsOf (types: LogicalType list) (source: ILogicalTableSource) : SqlBound =
+                let columns = List.map2 (fun n ty -> { Name = n; Internal = t.Fresh n; Type = ty }) names types
+                let scan = LogicalPlan.Scan(LogicalPlanSource.Slot(t.Slot source), source.Schema)
+                { Plan = LogicalPlan.Project(scan, List.map2 (fun (c: SqlOutput) field -> c.Internal, col field) columns fields); Columns = columns }
+            let reads (round: ILogicalTableSource) (bound: SqlBound) =
+                let slot = t.Slot round
+                let mutable found = false
+                bound.Plan
+                |> LogicalPlanOps.rewriteNested (fun node ->
+                    (match node with
+                     | LogicalPlan.Scan(LogicalPlanSource.Slot read, _) when read = slot -> found <- true
+                     | _ -> ())
+                    None)
+                |> ignore
+                found
+            /// The types of the rows, those of a part taken in: what they meet in, or with `keeps` the type there is where the part's has but more digits
+            /// before the point (a sum has one more each round: a number beyond the type fails there).
+            let meeting (keeps: bool) (types: LogicalType list) (body: SqlQueryBody) (bound: SqlBound) =
+                List.map3
+                    (fun field ty (c: SqlOutput) ->
+                        match SqlTypes.common ty c.Type with
+                        | None -> fail t (spanOf body) $"Column {field} of {name.Text} is {SqlTypes.display ty} in one part and {SqlTypes.display c.Type} in this one" (SqlTypes.nestedAdvice ty c.Type)
+                        | Some met when not keeps || met.Display = ty.Display -> met
+                        | Some met ->
+                            match SqlTypes.classify ty, SqlTypes.asDecimal ty, SqlTypes.asDecimal c.Type with
+                            | SqlTypeClass.Decimal _, Some(_, scale), Some(_, given) when given <= scale -> ty
+                            | _, Some(_, scale), Some(digits, given) when given > scale ->
+                                let wide = SqlTypes.display (SqlTypes.decimal (SqlTypes.fitDecimal (digits + 6) given))
+                                fail t (spanOf body) $"Column {field} of {name.Text} is {SqlTypes.display ty} in the rows it starts from, and this part gives {SqlTypes.display c.Type}, which has more places"
+                                    (Some $"Say the type in the first part, CAST(... AS {wide}), or DOUBLE; or round here: CAST(... AS {SqlTypes.display ty}).")
+                            | _ -> met)
+                    names types bound.Columns
+            let roundOf types = RecursionRound(name.Text, schemaOf types)
+            let bindStep (round: RecursionRound) types body =
+                let bound = finished body (bindBody t (withTable name (rowsOf types round) (t.NextShared()) env) body)
+                widthOf first body bound
+                bound
+            // The parts in turn: one that does not read the rows found before is one more to start from.
+            let round = roundOf (first.Columns |> List.map _.Type)
+            let starts, steps =
+                parts.Tail
+                |> List.map (fun body -> body, bindStep round (first.Columns |> List.map _.Type) body)
+                |> List.partition (fun (_, bound) -> not (reads round bound))
+            let starting = (parts.Head, first) :: starts
+            let types = starts |> List.fold (fun types (body, bound) -> meeting false types body bound) (first.Columns |> List.map _.Type)
+            /// Until the parts give the types they read, whichever are the wider.
+            let rec settled (round: RecursionRound) (read: LogicalType list) (types: LogicalType list) (steps: (SqlQueryBody * SqlBound) list) =
+                let met = steps |> List.fold (fun types (body, bound) -> meeting true types body bound) types
+                // (A column that is NULL in every part is one of integers, as DuckDB has it.)
+                let met = met |> List.map (fun ty -> if SqlTypes.isNull ty then LogicalTypes.Int32 else ty)
+                if List.forall2 (fun (a: LogicalType) (b: LogicalType) -> a.Display = b.Display) met read then round, met, steps
+                elif not (t.BindsAgain()) then
+                    fail t cte.Span $"The types of the columns of {name.Text} are not found: each part gives wider ones than it reads" (Some "Say them in the first part: CAST(... AS type).")
+                else
+                    let round = roundOf met
+                    settled round met met (steps |> List.map (fun (body, _) -> body, bindStep round met body))
+            /// The rows of several parts under the names and in the types of the rounds.
+            let together (types: LogicalType list) (parts: (SqlQueryBody * SqlBound) list) =
+                parts
+                |> List.map (fun (_, bound) ->
+                    let cast (ty: LogicalType) (c: SqlOutput) =
+                        if ty.Display = c.Type.Display then col c.Internal
+                        else
+                            match SqlTypes.common ty c.Type with
+                            | Some met when met.Display = ty.Display -> SqlExpressions.widen c.Type ty (col c.Internal)
+                            | _ -> ScalarExprOps.checkedRescale ty ScalarExprOps.unguarded (ScalarExpr.Cast(col c.Internal, SqlTypes.decimal (SqlTypes.asDecimal c.Type).Value, true))
+                    LogicalPlan.Project(bound.Plan, List.map3 (fun field ty c -> field, cast ty c) fields types bound.Columns))
+                |> unionOf
+            if steps.IsEmpty then
+                // Nothing reads itself: a query like any other.
+                let columns = List.map2 (fun n ty -> { Name = n; Internal = t.Fresh n; Type = ty }) names types
+                let rows = together types starting
+                let rows = if all then rows else LogicalPlan.Distinct(rows, None, DistinctKeep.Any, false)
+                sortByOutputs t env { Plan = LogicalPlan.Project(rows, List.map2 (fun (c: SqlOutput) field -> c.Internal, col field) columns fields); Columns = columns } q.OrderBy
+                |> limit t q
+            else
+                match q.OrderBy, q.Limit |> Option.orElse q.Offset with
+                | item :: _, _ -> fail t item.Span $"ORDER BY of the recursive query {name.Text} itself is not supported: its rows are found in rounds" (Some $"Order the rows where they are read: SELECT ... FROM {name.Text} ORDER BY ...")
+                | [], Some e -> fail t e.Span $"LIMIT of the recursive query {name.Text} itself is not supported" (Some $"Write it where the rows are read, which ends the recursion too: SELECT ... FROM {name.Text} LIMIT ...")
+                | [], None -> ()
+                let round, types, steps = settled round (first.Columns |> List.map _.Type) types steps
+                let part (parts: (SqlQueryBody * SqlBound) list) =
+                    let options: Passes.Decorrelation.Options = { Fresh = t.Fresh; SupportsAssertions = t.SupportsAssertions; CanonicalSlot = Passes.Decorrelation.slotsAlike (fun () -> t.Sources) }
+                    match Passes.Decorrelation.tryPlan options (unshareSelectingBranches (together types parts)) with
+                    | Error reason -> fail t cte.Span $"This subquery is not supported: {reason}" None
+                    | Ok plan ->
+                        let plan, sources = PlannedTables.own true (unshareSingle plan) t.Sources
+                        // A round is there while its own recursion runs.
+                        if sources |> Array.exists (function SourceBinding.Table(:? RecursionRound as other) -> not (obj.ReferenceEquals(other, round)) | _ -> false) then
+                            fail t cte.Span $"The recursive query {name.Text} reads the rows of the one around it, which is not supported" (Some "Make one recursion of the two, a column telling their rows apart.")
+                        let plan = unshareSingle plan
+                        lazy
+                            (use _schemas = PlanSchemaCache.Enter()
+                             let struct (plan, inOrder) = t.Optimize(sources, plan)
+                             { Plan = plan; Sources = sources; InOrder = inOrder })
+                rowsOf types (RecursiveTable(name.Text, schemaOf types, part starting, part steps, round, not all))
+        | _ -> bindQuery t (barred $"The recursive query {name.Text} has no part to start from" shape env) q
 
     and private limit (t: SqlTranslation) (q: SqlQuery) (bound: SqlBound) : SqlBound =
         let count (e: SqlExpr) what =
@@ -598,10 +796,38 @@ module internal SqlQueries =
             { bound with Plan = LogicalPlan.Limit(bound.Plan, skip, uint32 (min n (int64 UInt32.MaxValue))) }
 
     and private bindBody (t: SqlTranslation) (env: SqlEnvironment) (body: SqlQueryBody) : SqlBound =
+        Depth.check ()
         match body with
         | SqlQueryBody.Select select -> bindSelect t env select []
         | SqlQueryBody.Nested q -> bindQuery t env q
         | SqlQueryBody.Values(rows, span) -> bindValues t env rows span
+        | SqlQueryBody.SetOperation(SqlSetOp.Union, all, _, _, _) when (unionParts all body []).Length > ManyParts ->
+            // (Many parts are put together side by side, not one on another: a tree as deep as they are many would be dear to every pass, and too deep for the stack.)
+            let parts = unionParts all body [] |> List.map (fun part -> part, bindBody t env part)
+            let first = (snd parts.Head).Columns
+            let outputs =
+                parts.Tail
+                |> List.fold
+                    (fun (outputs: SqlOutput list) (part, bound: SqlBound) ->
+                        if bound.Columns.Length <> first.Length then
+                            fail t (spanOf part) $"The two sides of UNION give {first.Length} and {bound.Columns.Length} columns" None
+                        List.map2
+                            (fun (a: SqlOutput) (b: SqlOutput) ->
+                                match SqlTypes.common a.Type b.Type with
+                                | Some common -> { a with Type = common }
+                                | None -> fail t (spanOf part) $"Column {a.Name} is {SqlTypes.display a.Type} on one side and {SqlTypes.display b.Type} on the other" (SqlTypes.nestedAdvice a.Type b.Type))
+                            outputs
+                            bound.Columns)
+                    (first |> List.map (fun c -> { c with Internal = t.Fresh c.Name }))
+            let rows =
+                parts
+                |> List.map (fun (_, bound) ->
+                    LogicalPlan.Project(
+                        bound.Plan,
+                        List.map2 (fun (o: SqlOutput) (c: SqlOutput) -> o.Internal, (if o.Type.Display = c.Type.Display then col c.Internal else SqlExpressions.widen c.Type o.Type (col c.Internal))) outputs bound.Columns
+                    ))
+                |> unionOf
+            { Plan = (match rows with LogicalPlan.Union(a, b, _) -> LogicalPlan.Union(a, b, all) | one -> one); Columns = outputs }
         | SqlQueryBody.SetOperation(op, all, left, right, span) ->
             let l, r = bindBody t env left, bindBody t env right
             if l.Columns.Length <> r.Columns.Length then
@@ -764,6 +990,14 @@ module internal SqlQueries =
                 columns
                 |> List.mapi (fun i (n, internalName, ty) ->
                     { Name = (if i < renames.Length then renames.[i].Text else n); Internal = internalName; Type = ty; Field = None; Unqualified = true })
+            match env.Barred |> List.tryFind (fun (barred, _, _) -> SqlNames.matches part barred.Text) with
+            | Some(_, why, hint) -> fail t part.Span why (Some hint)
+            | None -> ()
+            match env.Later |> List.tryPick (fun (reader, behind) -> behind |> List.tryFind (fun cte -> SqlNames.matches part cte.Name.Text) |> Option.map (fun cte -> reader, cte)) with
+            | Some(reader, cte) when not (env.Ctes |> List.exists (fun (name, _, _) -> SqlNames.matches part name.Text)) ->
+                fail t part.Span $"{reader.Text} reads {cte.Name.Text}, which is defined after it"
+                    (Some "Define what is read first. Two queries that read each other are not supported: make one of them, a column telling its rows apart.")
+            | _ -> ()
             match env.Ctes |> List.tryFind (fun (cte, _, _) -> SqlNames.matches part cte.Text) with
             | Some(_, bound, id) ->
                 // A reference of its own: the CTE's plan, shared by every reference (see `unshareSelectingBranches` and
@@ -780,6 +1014,8 @@ module internal SqlQueries =
                     let scan = LogicalPlan.Scan(LogicalPlanSource.Slot(t.Slot source), source.Schema)
                     let plan = LogicalPlan.Project(scan, List.map2 (fun (_, fresh, _) (f: LogicalField) -> fresh, col f.Name) renamed fields)
                     plan, [ { Name = Some relationName; Columns = named renamed; IsItem = false } ]
+                | [] when env.Defining |> Option.exists (fun name -> SqlNames.matches part name.Text) ->
+                    fail t part.Span $"The common table expression {part.Text} reads itself" (Some "A query that does is written WITH RECURSIVE.")
                 | [] ->
                     let hint = SqlNames.suggest part.Text t.Catalog.TableNames |> Option.map (fun n -> $"Did you mean {n}?")
                     fail t part.Span $"Unknown table {part.Text}" hint
@@ -1331,7 +1567,7 @@ module internal SqlQueries =
             let rows =
                 try
                     bindTable t env ref
-                with :? SqlException ->
+                with :? SqlException when t.Explains() ->
                     let readsBefore =
                         try
                             perRow t env before ref false |> ignore
@@ -1403,7 +1639,7 @@ module internal SqlQueries =
         | SqlTableRef.Derived(query, alias, span) ->
             try
                 FromNode.Leaf(bindTable t env ref)
-            with :? SqlException as unbound when not (relationsOf before).IsEmpty ->
+            with :? SqlException as unbound when not (relationsOf before).IsEmpty && t.Explains() ->
                 let readsBefore =
                     try
                         let scope, plan, _ = bindLateral t env before query alias span
@@ -1608,6 +1844,7 @@ module internal SqlQueries =
         // `x IN @ids` of many values, a condition of its own: a table of them is joined, not each row tested against a list the plan holds. (The rows
         // are the same: IN means the same of a query's rows.)
         let rec listsAsTables (e: SqlExpr) : SqlExpr =
+            Depth.check ()
             match e.Kind with
             | SqlExprKind.Binary(SqlBinaryOp.And, a, b) -> { e with Kind = SqlExprKind.Binary(SqlBinaryOp.And, listsAsTables a, listsAsTables b) }
             | SqlExprKind.InList({ Kind = SqlExprKind.Column _ } as x, [ { Kind = SqlExprKind.ListParameter list } as item ], negated) ->
@@ -2018,13 +2255,14 @@ module internal SqlQueries =
     /// takes `_1`, `_2` suffixes), its subqueries replaced by joins. For an engine that does not run window
     /// frames, a window that has no other form is refused.
     let rec translate (catalog: ISqlCatalog) (supportsAssertions: bool) (runsWindowFrames: bool) (text: string) : SqlPlan =
-        translateParsed catalog supportsAssertions runsWindowFrames "" (fun _ -> None) text (SqlParser.parseQuery SqlDialect.Standard text)
+        translateParsed catalog supportsAssertions runsWindowFrames "" (fun _ -> None) (fun _ plan -> struct (plan, [||])) text (SqlParser.parseQuery SqlDialect.Standard text)
 
     /// `translate` of a text already parsed, the names of its columns marked with `marker` (see SqlTranslation.Fresh); `listTable` makes the table of a
     /// list worth one.
-    and translateParsed (catalog: ISqlCatalog) (supportsAssertions: bool) (runsWindowFrames: bool) (marker: string) (listTable: SqlListParameter -> ILogicalTableSource option) (text: string) (query: SqlQuery) : SqlPlan =
-        let t = SqlTranslation(text, catalog, supportsAssertions, runsWindowFrames, marker, listTable)
-        let bound = bindQuery t { Ctes = []; Outer = None } query
+    and translateParsed (catalog: ISqlCatalog) (supportsAssertions: bool) (runsWindowFrames: bool) (marker: string) (listTable: SqlListParameter -> ILogicalTableSource option)
+        (optimize: SourceBinding array -> LogicalPlan -> struct (LogicalPlan * int array)) (text: string) (query: SqlQuery) : SqlPlan =
+        let t = SqlTranslation(text, catalog, supportsAssertions, runsWindowFrames, marker, listTable, optimize)
+        let bound = bindQuery t { Ctes = []; Outer = None; Barred = []; Later = []; Defining = None } query
         let seen = Dictionary<string, int>(StringComparer.OrdinalIgnoreCase)
         let names =
             bound.Columns

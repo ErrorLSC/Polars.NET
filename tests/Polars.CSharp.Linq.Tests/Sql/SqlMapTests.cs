@@ -89,4 +89,11 @@ public class SqlMapTests : IClassFixture<SqlMapTests.Tables>
         var error = Assert.Throws<SqlException>(() => Run(sql));
         Assert.Contains(message, error.Message);
     }
+
+    [Fact]
+    public void A_recursive_query_is_refused_by_name()
+    {
+        var error = Assert.Throws<NotSupportedException>(() => Run("WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 5) SELECT * FROM r"));
+        Assert.Contains("The recursive query r (WITH RECURSIVE) does not run on Polars", error.Message);
+    }
 }

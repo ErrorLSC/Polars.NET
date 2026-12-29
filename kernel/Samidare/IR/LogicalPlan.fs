@@ -12,6 +12,7 @@ module internal LogicalPlanOps =
 
     /// Extracts the immediate child inputs of a logical plan node.
     let getInputs (plan: LogicalPlan) : LogicalPlan list =
+        Depth.check ()
         match plan with
         | LogicalPlan.Scan _
         | LogicalPlan.Empty _ -> []
@@ -48,6 +49,7 @@ module internal LogicalPlanOps =
     /// unchanged (the same objects) is returned itself, so passes that change nothing keep the plan's node
     /// identities (and their memoized schemas) and do not reallocate the tree.
     let mapInputs (f: LogicalPlan -> LogicalPlan) (plan: LogicalPlan) : LogicalPlan =
+        Depth.check ()
         let inline same (a: LogicalPlan) (b: LogicalPlan) = obj.ReferenceEquals(a, b)
         match plan with
         | LogicalPlan.Scan _
@@ -248,6 +250,17 @@ module internal LogicalPlanOps =
             Set.unionMany (own :: (ScalarExprOps.children e |> List.map ofExpr))
         and ofPlan (p: LogicalPlan) : Set<string> =
             Set.unionMany ((expressionsOf p |> List.map ofExpr) @ (perRowPlans p |> List.map (snd >> ofPlan)) @ (getInputs p |> List.map ofPlan))
+        ofPlan plan
+
+    /// Whether an OuterColumn anywhere in the plan, nested subquery plans included, is one `outside` says yes to, by its scope.
+    let readsOuter (outside: int -> bool) (plan: LogicalPlan) : bool =
+        let rec ofExpr (e: ScalarExpr) =
+            match e with
+            | ScalarExpr.OuterColumn(scope, _, _) when outside scope -> true
+            | ScalarExpr.Subquery(_, inner, _) when ofPlan inner -> true
+            | _ -> ScalarExprOps.children e |> List.exists ofExpr
+        and ofPlan (p: LogicalPlan) =
+            expressionsOf p |> List.exists ofExpr || perRowPlans p |> List.exists (snd >> ofPlan) || getInputs p |> List.exists ofPlan
         ofPlan plan
 
     /// Whether a subquery in what is worked out for each element of a list reads the element: it is another for each.

@@ -183,6 +183,7 @@ internal sealed partial class ExpressionBinder(List<string> unsupported)
 
     private int Bind(ScalarExpr e, string node)
     {
+        Depth.check();
         if (e is ScalarExpr.Column c) return Number(c.name);
         foreach (int known in _known.GetValueOrDefault(e) ?? [])
         {
