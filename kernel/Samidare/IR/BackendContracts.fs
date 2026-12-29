@@ -24,7 +24,8 @@ type IBackendCapabilities =
     /// plan then comes with the slots of the sources to check.
     abstract ChecksSourceOrder: bool
     /// Whether the backend counts the distinct values of all rows, or of groups by numbers, best as the rows of a grouping by them, whose groups its
-    /// threads make apart. Only for such a backend are they written so (GroupingRewrites.distinctsByGrouping).
+    /// threads make apart. Only for such a backend are they written so (GroupingRewrites.distinctsByGrouping), and aggregates of the rows of one value
+    /// each (GroupingRewrites.spreadTests).
     abstract CountsDistinctByGrouping: bool
     /// Whether the backend computes a subplan that the optimized plan holds twice, the columns named differently, twice: such plans are then written
     /// with it shared (RepeatedSubplans).

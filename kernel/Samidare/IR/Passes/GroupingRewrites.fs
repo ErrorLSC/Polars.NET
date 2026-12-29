@@ -15,6 +15,9 @@ open Kaminari.Samidare.IR
 ///   of a grouping by the keys and `u`, whose groups any thread can make: `SELECT k, COUNT(*) FROM (SELECT k, u FROM t GROUP
 ///   BY k, u) GROUP BY k`. Counted by the aggregate itself the values of one group end in one table, by one thread. The other
 ///   aggregates are split over both groupings (`EagerAggregation.decompose`), or the plan stays.
+/// - **Aggregates of the rows of one value each** (`spreadTests`, a PIVOT): `SUM(x) FILTER (WHERE m = 1), SUM(x) FILTER (WHERE m = 2), ...` test
+///   every row as often as there are aggregates. By a grouping of the keys and `m` first each row finds its one group, and the tests are of those:
+///   `SELECT k, ANY_VALUE(s) FILTER (WHERE m = 1), ... FROM (SELECT k, m, SUM(x) AS s FROM t GROUP BY k, m) GROUP BY k`.
 module internal GroupingRewrites =
 
     let private col = ScalarExpr.Column
@@ -253,4 +256,151 @@ module internal GroupingRewrites =
                 columns |> List.forall (snd >> ScalarExprOps.containsAggregation) && not (columns |> List.exists (snd >> ScalarExprOps.containsWindow))
                 ->
                 split input [] columns false |> Option.map (fun (pairs, finals) -> LogicalPlan.Project(pairs, finals))
+            | _ -> None)
+
+    // ---- aggregates of the rows of one value each ---------------------------------------------------------------------------
+
+    /// The fewest values that pay for a grouping more: with 4 both ways took as long, over 5,000 groups and over 200,000.
+    let private fewestTests = 4
+
+    /// And those from which on it is taken to pay where nobody knows how many groups there are: fifty times faster over few groups, up to a few times
+    /// slower over ones of some rows each.
+    let private manyTests = 20
+
+    /// The rows for each group of the first grouping at least: with fewer they are too many to be made and gone through again.
+    let private rowsOfCell = 16.0
+
+    /// `a = 1 AND b = 'x'`: what is compared, with the values.
+    let rec private equalities (test: ScalarExpr) : (ScalarExpr * LiteralValue) list option =
+        match test with
+        | ScalarExpr.Binary(BinaryOp.And, left, right) -> Option.map2 (@) (equalities left) (equalities right)
+        | ScalarExpr.Binary(BinaryOp.Eq, ScalarExpr.Literal _, ScalarExpr.Literal _)
+        | ScalarExpr.Binary(BinaryOp.Eq, _, ScalarExpr.Literal(LiteralValue.Null _))
+        | ScalarExpr.Binary(BinaryOp.Eq, ScalarExpr.Literal(LiteralValue.Null _), _) -> None
+        | ScalarExpr.Binary(BinaryOp.Eq, on, ScalarExpr.Literal value)
+        | ScalarExpr.Binary(BinaryOp.Eq, ScalarExpr.Literal value, on) -> Some [ on, value ]
+        | _ -> None
+
+    /// An aggregate of the rows of one value (of one of each of several expressions): the aggregate, its test, what it is of on those rows.
+    let private (|OfOneValue|_|) (expr: ScalarExpr) =
+        // (Those of no value are null where a group has no such row, but for a count and a sum, which are 0. Distinct values are counted with null as one
+        // of them: the rows of other values are one more.)
+        let isPassingOverNulls =
+            function
+            | AggKind.First | AggKind.Last | AggKind.List | AggKind.Len | AggKind.Regression _ -> false
+            | _ -> true
+        match expr with
+        | ScalarExpr.Aggregation(kind, Some argument, false) when isPassingOverNulls kind ->
+            match argument with
+            | ScalarExpr.Conditional(test, value, ScalarExpr.Literal(LiteralValue.Null _)) -> Some(value, test)
+            | ScalarExpr.Cast(ScalarExpr.Conditional(test, value, ScalarExpr.Literal(LiteralValue.Null _)), target, strict) -> Some(ScalarExpr.Cast(value, target, strict), test)
+            | _ -> None
+            |> Option.bind (fun (value, test) -> equalities test |> Option.map (fun tests -> struct (kind, value, test, tests)))
+        | _ -> None
+
+    /// The expressions the tests of the aggregates are of, each with its values, and how many tests there are; None where they are not all of the same.
+    let private testsOf (exprs: ScalarExpr list) =
+        let found = ResizeArray()
+        let rec look (expr: ScalarExpr) =
+            match expr with
+            | OfOneValue(struct (_, value, test, tests)) -> found.Add(value, test, tests)
+            | other -> ScalarExprOps.children other |> List.iter look
+        exprs |> List.iter look
+        if found.Count = 0 then None
+        else
+            let _, _, first = found.[0]
+            let ons = first |> List.map fst |> List.distinct
+            let isPlainValue (value: ScalarExpr) = isPlain value && not (ScalarExprOps.raises value || ScalarExprOps.dependsOnOtherRows value)
+            if ons.Length <> first.Length || found |> Seq.exists (fun (value, _, tests) -> not (isPlainValue value) || tests.Length <> ons.Length || not (ons |> List.forall (fun on -> tests |> List.exists (fst >> (=) on)))) || not (ons |> List.forall isPlainValue) then
+                None
+            else
+                let valuesOf on = found |> Seq.collect (fun (_, _, tests) -> tests |> Seq.filter (fst >> (=) on) |> Seq.map snd) |> Seq.distinct |> List.ofSeq
+                Some(ons |> List.map (fun on -> on, valuesOf on), found |> Seq.map (fun (_, test, _) -> test) |> Seq.distinct |> Seq.length)
+
+    /// `areFew`: whether an expression has not many more values than those listed, so that all of them may have groups.
+    let private spread (areFew: ScalarExpr -> int -> bool) (input: LogicalPlan) (keys: (string * ScalarExpr) list) (aggs: (string * ScalarExpr) list) (ons: (ScalarExpr * LiteralValue list) list) maintainOrder =
+        let schema = SchemaInference.inferPlanSchema input
+        let typeOf = SchemaInference.inferScalarType schema
+        if ons |> List.exists (fst >> typeOf >> function LogicalType.Arrow(:? Decimal128Type) -> false | t -> not (isExact t)) then
+            None
+        else
+            let isListed = ons |> List.map (fun (on, values) -> ScalarExpr.InList(on, InListSource.Literals values, false, false)) |> List.reduce (fun a b -> ScalarExpr.Binary(BinaryOp.And, a, b))
+            let whereListed (value: ScalarExpr) = ScalarExpr.Conditional(isListed, value, ScalarExpr.Literal(LiteralValue.Null(typeOf value)))
+            // The rows of no value listed are one group more, whose aggregates nobody reads, of nulls; or groups of their own where that is not many.
+            // (A total of decimals may have more digits than there are, which must not fail for a group nobody asked for.)
+            let hasOwnGroups = ons |> List.forall (fun (on, values) -> areFew on values.Length)
+            let onListed (value: ScalarExpr) = if hasOwnGroups then value else whereListed value
+            let ofListed (kind: AggKind) (value: ScalarExpr) =
+                match kind, typeOf value with
+                | (AggKind.Sum | AggKind.SumOrNull), LogicalType.Arrow(:? Decimal128Type) -> whereListed value
+                | _ -> onListed value
+            let places = ons |> List.mapi (fun i (on, _) -> $"__on{i}", on)
+            let partials = ResizeArray()
+            let partialOf (aggregate: ScalarExpr) =
+                match partials |> Seq.tryFind (fun (_, known) -> known = aggregate) with
+                | Some(name, _) -> name
+                | None ->
+                    let name = $"__of{partials.Count}"
+                    partials.Add(name, aggregate)
+                    name
+            let own (expr: ScalarExpr) =
+                match expr with
+                | OfOneValue(struct (kind, value, _, tests)) ->
+                    let partial = col (partialOf (ScalarExpr.Aggregation(kind, Some(ofListed kind value), false)))
+                    let asked = typeOf expr
+                    let test =
+                        tests
+                        |> List.map (fun (on, value) -> ScalarExpr.Binary(BinaryOp.Eq, col (places |> List.find (snd >> (=) on) |> fst), ScalarExpr.Literal value))
+                        |> List.reduce (fun a b -> ScalarExpr.Binary(BinaryOp.And, a, b))
+                    let picked = ScalarExpr.Aggregation(AggKind.FirstNonNull, Some(ScalarExpr.Conditional(test, partial, ScalarExpr.Literal(LiteralValue.Null asked))), false)
+                    match kind with
+                    | AggKind.Count
+                    | AggKind.Sum -> Some(ScalarExpr.Coalesce [ picked; ScalarExpr.Cast(ScalarExpr.Literal(LiteralValue.Int32 0), asked, true) ])
+                    | _ -> Some picked
+                | _ -> None
+            try
+                let others = ResizeArray()
+                let finals = aggs |> List.map (fun (name, expr) -> name, EagerAggregation.decomposeWith own input (Set.ofList schema.ColumnNames) others (System.Collections.Generic.HashSet()) (ref false) expr)
+                let first = List.ofSeq partials @ List.ofSeq others
+                let names = (keys |> List.map fst) @ (places |> List.map fst) @ (first |> List.map fst)
+                if names |> List.distinct |> List.length < names.Length then None
+                else
+                    let cells = LogicalPlan.GroupBy(input, (keys |> List.map (fun (name, key) -> named name key)) @ (places |> List.map (fun (name, on) -> named name (onListed on))), first, None, maintainOrder)
+                    Some(cells, finals)
+            with EagerAggregation.NotDecomposable ->
+                None
+
+    /// For a backend that groups by partitions, as `distinctsByGrouping`: aggregates of the rows of one value each by a grouping of the keys and that value.
+    let spreadTests (sources: SourceBinding array) (plan: LogicalPlan) : LogicalPlan =
+        let estimates = JoinReordering.sourceEstimates sources
+        let distinctOf (input: LogicalPlan) (expr: ScalarExpr) =
+            match expr with
+            | ScalarExpr.Column name -> JoinReordering.distinctCount estimates input name
+            | _ -> None
+        let areFew (input: LogicalPlan) (on: ScalarExpr) (listed: int) = distinctOf input on |> Option.exists (fun count -> count <= 2.0 * float listed)
+        let pays (input: LogicalPlan) (keys: ScalarExpr list) (tests: int) =
+            tests >= fewestTests
+            && (let distincts = keys |> List.map (distinctOf input)
+                if distincts |> List.forall Option.isSome && JoinReordering.knowsRows sources input then
+                    let cells = distincts |> List.fold (fun all d -> all * Option.get d) (float tests)
+                    cells * rowsOfCell <= fst (JoinReordering.estimate estimates input)
+                else tests >= manyTests)
+        plan
+        |> LogicalPlanOps.rewrite (function
+            | LogicalPlan.GroupBy(input, keys, aggs, having, maintainOrder) when keys |> List.forall (outputName >> Option.isSome) ->
+                let all = aggs @ (having |> Option.map (fun chosen -> "", chosen) |> Option.toList)
+                match testsOf (all |> List.map snd) with
+                | Some(ons, tests) when pays input (keys |> List.map stripAlias) tests ->
+                    let keys = keys |> List.map (fun key -> (outputName key).Value, stripAlias key)
+                    spread (areFew input) input keys all ons maintainOrder
+                    |> Option.map (fun (cells, finals) ->
+                        let finals, chosen = List.splitAt aggs.Length finals
+                        LogicalPlan.GroupBy(cells, keys |> List.map (fst >> col), finals, chosen |> List.tryHead |> Option.map snd, maintainOrder))
+                | _ -> None
+            | LogicalPlan.Project(input, columns) when
+                columns |> List.forall (snd >> ScalarExprOps.containsAggregation) && not (columns |> List.exists (snd >> ScalarExprOps.containsWindow))
+                ->
+                match testsOf (columns |> List.map snd) with
+                | Some(ons, tests) when pays input [] tests -> spread (areFew input) input [] columns ons false |> Option.map (fun (cells, finals) -> LogicalPlan.Project(cells, finals))
+                | _ -> None
             | _ -> None)
