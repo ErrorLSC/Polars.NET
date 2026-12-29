@@ -7,6 +7,7 @@ using System.Runtime.InteropServices;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.TypeSystem;
+using Kaminari.Sazanami.Concurrency;
 using Kaminari.Sazanami.Data.Mapping;
 
 namespace Kaminari.Sazanami.Data.Database;
@@ -30,7 +31,10 @@ namespace Kaminari.Sazanami.Data.Database;
 /// </remarks>
 public sealed class ArrowToDbStream : DbDataReader
 {
-    private readonly IEnumerator<RecordBatch> _batchEnumerator;
+    private readonly Func<bool, CancellationToken, ValueTask<RecordBatch?>> _next;
+    private readonly IDisposable _batches;
+    private bool _hasRows;
+    private bool _ended; // no row is left, though the reader is not closed
     private Schema? _schema;
     private RecordBatch? _currentBatch;
     private int _currentRowIndex;
@@ -48,9 +52,21 @@ public sealed class ArrowToDbStream : DbDataReader
     public ArrowToDbStream(IEnumerable<RecordBatch> stream, Dictionary<string, Type>? typeOverrides = null)
     {
         ArgumentNullException.ThrowIfNull(stream);
-        _batchEnumerator = stream.GetEnumerator();
+        IEnumerator<RecordBatch> batches = stream.GetEnumerator();
+        _batches = batches;
+        _next = (_, _) => new(batches.MoveNext() ? batches.Current : null);
         _currentRowIndex = -1;
         _typeOverrides = typeOverrides ?? new Dictionary<string, Type>(StringComparer.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// Creates a reader over batches whose columns are known before the first (or without any), read by <paramref name="next"/>: awaited, or
+    /// with false waited for, the task then done when it returns. The reader disposes the batches as it reads, and at its end what they come from.
+    /// </summary>
+    internal ArrowToDbStream(Schema schema, Func<bool, CancellationToken, ValueTask<RecordBatch?>> next, IDisposable batches)
+    {
+        (_schema, _next, _batches, _currentRowIndex) = (schema, next, batches, -1);
+        InitializeAccessors();
     }
 
     // ==================================================================================
@@ -65,32 +81,38 @@ public sealed class ArrowToDbStream : DbDataReader
         return false;
     }
 
-    private bool LoadNextBatch()
+    private bool LoadNextBatch() => DualMode.Sync(LoadNextBatchAsync(async: false, CancellationToken.None));
+
+    private async ValueTask<bool> LoadNextBatchAsync(bool async, CancellationToken cancellationToken)
     {
-        if (_batchEnumerator.MoveNext())
+        while (!_isClosed && await _next(async, cancellationToken).ConfigureAwait(false) is { } batch)
         {
             _currentBatch?.Dispose();
-            _currentBatch = _batchEnumerator.Current;
+            _currentBatch = batch;
 
-            if (_schema == null || _schema != _currentBatch.Schema)
+            if (_schema == null || _schema != batch.Schema)
             {
-                _schema = _currentBatch.Schema;
+                _schema = batch.Schema;
                 InitializeAccessors();
             }
 
             UpdateAccessorData();
             _currentRowIndex = -1;
-
-            if (_currentBatch.Length == 0)
-            {
-                return LoadNextBatch();
-            }
+            if (batch.Length == 0) continue;
+            _hasRows = true;
             return true;
         }
         DisposeAccessors();
         _currentBatch?.Dispose();
         _currentBatch = null;
         return false;
+    }
+
+    /// <summary>Reads up to the first row, so that a failure of the query is told where it is run, not where it is read.</summary>
+    internal async ValueTask<ArrowToDbStream> StartAsync(bool async, CancellationToken cancellationToken)
+    {
+        if (!await LoadNextBatchAsync(async, cancellationToken).ConfigureAwait(false)) _ended = true;
+        return this;
     }
 
     private void DisposeAccessors()
@@ -143,36 +165,24 @@ public sealed class ArrowToDbStream : DbDataReader
         }
     }
 
-    public override bool Read()
+    public override bool Read() => _currentBatch is { } batch && _currentRowIndex + 1 < batch.Length ? Advance() : DualMode.Sync(ReadFurtherAsync(async: false, CancellationToken.None));
+
+    /// <summary>The same, awaited where the next batch is waited for.</summary>
+    public override Task<bool> ReadAsync(CancellationToken cancellationToken) =>
+        cancellationToken.IsCancellationRequested ? Task.FromCanceled<bool>(cancellationToken)
+        : _currentBatch is { } batch && _currentRowIndex + 1 < batch.Length ? Task.FromResult(Advance())
+        : ReadFurtherAsync(async: true, cancellationToken).AsTask();
+
+    private bool Advance()
     {
-        if (_isClosed)
-        {
-            return false;
-        }
-
-        if (_currentBatch == null)
-        {
-            if (!LoadNextBatch())
-            {
-                _isClosed = true;
-                return false;
-            }
-        }
-
         _currentRowIndex++;
+        return true;
+    }
 
-        if (_currentBatch != null && _currentRowIndex < _currentBatch.Length)
-        {
-            return true;
-        }
-
-        if (LoadNextBatch())
-        {
-            _currentRowIndex++;
-            return true;
-        }
-
-        _currentBatch = null!;
+    private async ValueTask<bool> ReadFurtherAsync(bool async, CancellationToken cancellationToken)
+    {
+        if (_isClosed) return false;
+        if (!_ended && await LoadNextBatchAsync(async, cancellationToken).ConfigureAwait(false)) return Advance();
         _isClosed = true;
         return false;
     }
@@ -312,7 +322,7 @@ public sealed class ArrowToDbStream : DbDataReader
 
     public override object this[int ordinal] => GetValue(ordinal);
     public override object this[string name] => GetValue(GetOrdinal(name));
-    public override bool HasRows => EnsureSchema();
+    public override bool HasRows => _hasRows || !_ended && !_isClosed && LoadNextBatch();
     public override bool NextResult() => false;
     public override int Depth => 0;
     public override int RecordsAffected => -1;
@@ -323,7 +333,7 @@ public sealed class ArrowToDbStream : DbDataReader
     {
         _isClosed = true;
         DisposeAccessors();
-        _batchEnumerator.Dispose();
+        _batches.Dispose();
         _currentBatch?.Dispose();
         _currentBatch = null;
     }
