@@ -1654,8 +1654,6 @@ module internal SqlQueries =
             |> List.map (fun list ->
                 let v = SqlExpressions.ofAnySize (SqlExpressions.bind binder list)
                 let itemType = SqlExpressions.unnestedItem binder list.Span v
-                if not (ScalarExprOps.subqueries v.Expr).IsEmpty then
-                    fail t list.Span "UNNEST of a list made by a subquery is not supported" (Some "Make the list in a query in FROM, and unnest its column.")
                 v.Expr, itemType)
         let given =
             (match lists with

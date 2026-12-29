@@ -759,6 +759,24 @@ public static class SqlCases
         "SELECT ts, sum(1) OVER (ORDER BY ts RANGE BETWEEN INTERVAL '12 hours 30 minutes' PRECEDING AND CURRENT ROW) AS a FROM days ORDER BY 1",
     ];
 
+    /// <summary>Lists with one item more, intervals of months and of days or times at once, lists a subquery makes taken apart (Inazuma's alone).</summary>
+    public static TheoryData<string> SmallThings =>
+    [
+        "SELECT id, list_append(a, i) AS a, list_prepend(i, a) AS b, array_append(s, 'z') AS c, array_push_front(a, 7) AS d, list_append(d, 1.255) AS e, list_append(a, NULL) AS f FROM arrays ORDER BY id",
+        "SELECT list_append([1, 2], 3.5) AS a, list_append(NULL, 3) AS b, list_prepend(NULL, [1, 2]) AS c, list_append([]::INTEGER[], 1) AS d, list_append([[1], []], [2]) AS e",
+        "SELECT d, d + INTERVAL '1 month 2 days' AS a, d - INTERVAL '1 month 2 days' AS b, d + INTERVAL '1 year -2 days' AS c, INTERVAL '1 month 3 hours' + d AS e, -INTERVAL '2 months 1 day' + d AS f FROM days ORDER BY d",
+        "SELECT ts, ts + INTERVAL '1 month 2 days 3 hours' AS a, ts - INTERVAL '1 month 2 days 3 hours' AS b, ts - INTERVAL '1 quarter 90 minutes' AS c FROM days ORDER BY ts",
+        "SELECT id, c + INTERVAL '1 month 2 hours' AS a, c - INTERVAL '1 year 2 hours' AS b FROM clock ORDER BY id",
+        "SELECT id, tz + INTERVAL '1 month 2 hours' AS a, tz - INTERVAL '1 month 2 days' AS b FROM instants ORDER BY id",
+        "SELECT x FROM UNNEST((SELECT list(o ORDER BY o) FROM t WHERE g = 1)) v(x) ORDER BY 1",
+        "SELECT x, i FROM UNNEST((SELECT a FROM arrays WHERE id = 5)) WITH ORDINALITY v(x, i) ORDER BY 2",
+        "SELECT g, o, item FROM t, UNNEST((SELECT list(k ORDER BY k) FROM u WHERE k IS NOT NULL)) v(item) ORDER BY 1, 2, 3",
+        "SELECT g, o, item FROM t, UNNEST((SELECT list(u.label) FROM u WHERE u.k = t.k)) v(item) ORDER BY 1, 2, 3",
+        "SELECT g, o, item FROM t LEFT JOIN UNNEST((SELECT list(u.label) FROM u WHERE u.k = t.k)) v(item) ON true ORDER BY 1, 2, 3",
+        "SELECT x FROM UNNEST((SELECT a FROM arrays WHERE id = 100)) v(x)",
+        "SELECT o, unnest((SELECT list(k ORDER BY k) FROM u WHERE k IS NOT NULL)) AS x FROM t WHERE g = 1 ORDER BY 1, 2",
+    ];
+
     /// <summary>Outer joins by any condition (Inazuma's alone): one that reads both sides beside equalities, none of equalities, full joins too.</summary>
     public static TheoryData<string> OuterJoins =>
     [

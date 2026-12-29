@@ -406,7 +406,6 @@ module SqlQueryTests =
         Assert.Equal<string list>([ "Date32"; "Date32" ], sql.Columns |> List.map (snd >> fun t -> t.Display))
         Assert.StartsWith("An interval of months or years is only added to or subtracted from a date", (fails "SELECT ss_qty + INTERVAL '1' MONTH AS a FROM sales").Message)
         Assert.StartsWith("INTERVAL ... FORTNIGHT is not supported", (fails "SELECT DATE '2000-01-31' + INTERVAL '1' FORTNIGHT AS a").Message)
-        Assert.StartsWith("An interval of months and of days or times at once is not supported", (fails "SELECT DATE '2000-01-31' + INTERVAL '1 month 2 days' AS a").Message)
         Assert.StartsWith("'1:30h' is no interval", (fails "SELECT DATE '2000-01-31' + INTERVAL '1:30h' AS a").Message)
         Assert.StartsWith("The length of left() is a whole number", (fails "SELECT left(s_name, '1') AS a FROM store").Message)
         Assert.StartsWith("isnan() takes a number", (fails "SELECT isnan(s_name) AS a FROM store").Message)

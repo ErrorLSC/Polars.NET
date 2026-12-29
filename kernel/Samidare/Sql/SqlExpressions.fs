@@ -158,7 +158,7 @@ module internal SqlExpressions =
               "if"; "dayname"; "monthname"; "lcase"; "ucase"; "prefix"; "suffix"; "bit_length"; "cot"; "isinf"; "isfinite"
               "array_length"; "len"; "list_contains"; "array_contains"; "list_has"; "list_slice"; "array_slice"; "list_reverse"; "array_reverse"
               "list_sort"; "array_sort"; "list_reverse_sort"; "array_reverse_sort"; "list_distinct"; "array_distinct"
-              "list_min"; "list_max"; "list_sum"; "list_avg"; "array_to_string"; "list_concat"; "array_concat"; "list_cat"; "array_cat"
+              "list_min"; "list_max"; "list_sum"; "list_avg"; "array_to_string"; "list_concat"; "array_concat"; "list_cat"; "array_cat"; "list_append"; "array_append"; "array_push_back"; "list_prepend"; "array_prepend"; "array_push_front"
               "list_transform"; "array_transform"; "list_apply"; "array_apply"; "list_filter"; "array_filter"; "list_zip"; "array_zip"; "unnest"; "flatten"; "list_mode"; "array_mode"
               "list_position"; "list_indexof"; "array_position"; "array_indexof"; "list_intersect"; "array_intersect"; "list_has_any"; "array_has_any"; "list_has_all"; "array_has_all" ]
 
@@ -861,9 +861,20 @@ module internal SqlExpressions =
     /// The type an interval of months stands as until it is added to a date (it is never a value of its own).
     let private monthsType = LogicalTypes.Duration
 
+    /// An interval of calendar months, and of a length of time behind them where it has one (`1 month 2 days`).
+    let private calendarInterval (months: int) (time: TimeSpan) : SqlValue =
+        let time = if time = TimeSpan.Zero then [] else [ lit (LiteralValue.TimeSpan time) ]
+        value (ScalarExpr.Function(ScalarFunction.DtOffsetMonths, lit (LiteralValue.Int32 months) :: time, monthsType)) monthsType
+
+    let private (|CalendarInterval|_|) (e: ScalarExpr) : (int * TimeSpan) option =
+        match e with
+        | ScalarExpr.Function(ScalarFunction.DtOffsetMonths, [ ScalarExpr.Literal(LiteralValue.Int32 months) ], _) -> Some(months, TimeSpan.Zero)
+        | ScalarExpr.Function(ScalarFunction.DtOffsetMonths, [ ScalarExpr.Literal(LiteralValue.Int32 months); ScalarExpr.Literal(LiteralValue.TimeSpan time) ], t) when t = monthsType -> Some(months, time)
+        | _ -> None
+
     /// The date (or NULL) that a date and intervals written out come to; None for another value, and for one outside the calendar.
-    /// The number of units an interval is written with (`5 DAY`, `1 day 2 hours`): a length of time, or a whole number of calendar months, added to a date or a
-    /// timestamp only (see `arithmetic`).
+    /// The number of units an interval is written with (`5 DAY`, `1 day 2 hours`): a length of time, or a whole number of calendar months and perhaps a length of
+    /// time behind them, added to a date or a timestamp only (see `arithmetic`).
     let private intervalOf (binder: SqlBinder) (span: SqlSpan) (text: string) (unit: string) : SqlValue =
         let isPartOfNumber (c: char) = Char.IsAsciiDigit c || c = '.' || c = '-' || c = '+'
         let rec parts (from: int) (found: (string * string) list) =
@@ -908,11 +919,11 @@ module internal SqlExpressions =
                 | "QUARTER" -> ofMonths 3L
                 | "YEAR" -> ofMonths 12L
                 | _ -> fail binder span $"INTERVAL ... {unit} is not supported" (Some "Units: YEAR, QUARTER, MONTH, WEEK, DAY, HOUR, MINUTE, SECOND, MILLISECOND, MICROSECOND."))
-        match months, time with
-        | 0L, _ when given |> List.exists (fun (_, unit) -> unit.StartsWith "MONTH" || unit.StartsWith "QUARTER" || unit.StartsWith "YEAR") |> not ->
-            value (lit (LiteralValue.TimeSpan(TimeSpan.FromTicks(int64 (Decimal.Round time) * TimeSpan.TicksPerMicrosecond)))) LogicalTypes.Duration
-        | _, 0m -> value (ScalarExpr.Function(ScalarFunction.DtOffsetMonths, [ lit (LiteralValue.Int32(int months)) ], monthsType)) monthsType
-        | _ -> fail binder span "An interval of months and of days or times at once is not supported" (Some "Add them one after the other: d + INTERVAL '1 month' + INTERVAL '2 days'.")
+        let time = TimeSpan.FromTicks(int64 (Decimal.Round time) * TimeSpan.TicksPerMicrosecond)
+        if given |> List.exists (fun (_, unit) -> unit.StartsWith "MONTH" || unit.StartsWith "QUARTER" || unit.StartsWith "YEAR") then
+            if abs months > 120_000_000L then fail binder span $"An interval of {text} is longer than the calendar" None
+            calendarInterval (int months) time
+        else value (lit (LiteralValue.TimeSpan time)) LogicalTypes.Duration
 
     let rec private constantDate (e: ScalarExpr) : LiteralValue option =
         let moved (from: ScalarExpr) (by: DateTime -> DateTime) =
@@ -1115,7 +1126,7 @@ module internal SqlExpressions =
             let v = bind binder operand
             match v.Expr with
             | ScalarExpr.Literal(LiteralValue.TimeSpan by) -> value (lit (LiteralValue.TimeSpan(-by))) v.Type
-            | ScalarExpr.Function(ScalarFunction.DtOffsetMonths, [ ScalarExpr.Literal(LiteralValue.Int32 n) ], t) -> value (ScalarExpr.Function(ScalarFunction.DtOffsetMonths, [ lit (LiteralValue.Int32 -n) ], t)) t
+            | CalendarInterval(months, time) -> calendarInterval -months (-time)
             | _ ->
             expectNumeric binder operand.Span "Negation" v
             match v.Expr with
@@ -1464,10 +1475,9 @@ module internal SqlExpressions =
             match offset with
             | ScalarExpr.Literal(LiteralValue.TimeSpan t) -> lit (LiteralValue.TimeSpan(-t))
             | other -> other
-        let months (interval: SqlValue) = match interval.Expr with ScalarExpr.Function(ScalarFunction.DtOffsetMonths, [ n ], _) -> Some n | _ -> None
-        let byMonths (date: SqlValue) (n: ScalarExpr) (negated: bool) =
-            let n = match n with ScalarExpr.Literal(LiteralValue.Int32 m) when negated -> lit (LiteralValue.Int32 -m) | other -> other
-            value (ScalarExpr.Function(ScalarFunction.DtOffsetMonths, [ date.Expr; n ], date.Type)) date.Type
+        let months (interval: SqlValue) = match interval.Expr with CalendarInterval interval -> Some interval | _ -> None
+        let byMonths (date: SqlValue) (n: int, _: TimeSpan) (negated: bool) =
+            value (ScalarExpr.Function(ScalarFunction.DtOffsetMonths, [ date.Expr; lit (LiteralValue.Int32(if negated then -n else n)) ], date.Type)) date.Type
         let count (e: ScalarExpr) =
             match e with
             | ScalarExpr.Literal(LiteralValue.TimeSpan t) -> lit (LiteralValue.Int64(t.Ticks / TimeSpan.TicksPerMicrosecond))
@@ -1495,6 +1505,7 @@ module internal SqlExpressions =
             | _ -> fail binder bySpan "A timestamp is moved by an interval, not by a number" (Some "Say of what: ts + n * INTERVAL '1 day'.")
         /// A time of day moved by a length of time, round at midnight (a length of whole days leaves it).
         let turned (time: SqlValue) (by: SqlValue) (isBack: bool) =
+            if by.Expr = lit (LiteralValue.TimeSpan TimeSpan.Zero) then time else
             let ofDay = ScalarExpr.Binary(BinaryOp.Multiply, ScalarExpr.Binary(BinaryOp.Modulo, count by.Expr, lit (LiteralValue.Int64(NanosPerDay / 1_000L))), lit (LiteralValue.Int64 1_000L))
             let moved = ScalarExpr.Binary((if isBack then BinaryOp.Subtract else BinaryOp.Add), nanosOfDay time.Expr, ofDay)
             let day = lit (LiteralValue.Int64 NanosPerDay)
@@ -1502,15 +1513,20 @@ module internal SqlExpressions =
         /// An instant so much later, or earlier.
         let later (at: SqlValue) (by: SqlValue) (isBack: bool) =
             match by.Expr with
+            | ScalarExpr.Literal(LiteralValue.TimeSpan t) when t = TimeSpan.Zero -> at
             | ScalarExpr.Literal(LiteralValue.TimeSpan _) ->
                 let instant = if at.Type = SqlTypes.inUtc at.Type then at else value (ScalarExpr.Cast(at.Expr, SqlTypes.inUtc at.Type, false)) (SqlTypes.inUtc at.Type)
                 let made = ScalarExpr.Function(ScalarFunction.DtOffsetBy, [ instant.Expr; (if isBack then negate by.Expr else by.Expr) ], instant.Type)
                 value (KnownTimes.tryFold made |> Option.defaultValue made) instant.Type
             | _ -> value (ScalarExpr.Cast(ScalarExpr.Binary((if isBack then BinaryOp.Subtract else BinaryOp.Add), micros at, count by.Expr), LogicalTypes.DatetimeUtc, false)) LogicalTypes.DatetimeUtc
+        /// The length of time an interval of months has behind them, after which a date moved by the months is moved by it: `1 month 2 days`.
+        let timeOf (interval: SqlValue) = value (lit (LiteralValue.TimeSpan(snd (months interval).Value))) LogicalTypes.Duration
+        let behind (at: SqlValue) (time: SqlValue) (isBack: bool) =
+            if time.Expr = lit (LiteralValue.TimeSpan TimeSpan.Zero) then at else moved at lSpan time rSpan isBack
         match SqlTypes.classify l.Type, SqlTypes.classify r.Type, op with
         // A time of day goes round: months leave it as whole days do. Two of them are a length of time apart; a date has one to be a timestamp.
-        | SqlTypeClass.Time, _, (SqlBinaryOp.Add | SqlBinaryOp.Subtract) when (months r).IsSome -> l
-        | _, SqlTypeClass.Time, SqlBinaryOp.Add when (months l).IsSome -> r
+        | SqlTypeClass.Time, _, (SqlBinaryOp.Add | SqlBinaryOp.Subtract) when (months r).IsSome -> turned l (timeOf r) (op = SqlBinaryOp.Subtract)
+        | _, SqlTypeClass.Time, SqlBinaryOp.Add when (months l).IsSome -> turned r (timeOf l) false
         | SqlTypeClass.Time, SqlTypeClass.Interval, (SqlBinaryOp.Add | SqlBinaryOp.Subtract) -> turned l r (op = SqlBinaryOp.Subtract)
         | SqlTypeClass.Interval, SqlTypeClass.Time, SqlBinaryOp.Add -> turned r l false
         | SqlTypeClass.Time, SqlTypeClass.Time, SqlBinaryOp.Subtract -> lengthOf (ScalarExpr.Binary(BinaryOp.Subtract, microsOfDay l.Expr, microsOfDay r.Expr))
@@ -1522,10 +1538,11 @@ module internal SqlExpressions =
         | SqlTypeClass.Null, SqlTypeClass.Time, (SqlBinaryOp.Add | SqlBinaryOp.Subtract) -> nullOf r.Type
         // Instants: moved by calendar months as the query's clocks show them, by a length of time (a day is 24 hours) as they are; the time between two.
         | SqlTypeClass.Instant, _, (SqlBinaryOp.Add | SqlBinaryOp.Subtract) when (months r).IsSome ->
-            let moved = byMonths (local binder l) (months r).Value (op = SqlBinaryOp.Subtract)
-            value (fromZone binder.Zone LogicalTypes.Datetime moved.Expr) LogicalTypes.DatetimeUtc
+            let isBack = op = SqlBinaryOp.Subtract
+            let moved = byMonths (local binder l) (months r).Value isBack
+            later (value (fromZone binder.Zone LogicalTypes.Datetime moved.Expr) LogicalTypes.DatetimeUtc) (timeOf r) isBack
         | _, SqlTypeClass.Instant, SqlBinaryOp.Add when (months l).IsSome ->
-            value (fromZone binder.Zone LogicalTypes.Datetime (byMonths (local binder r) (months l).Value false).Expr) LogicalTypes.DatetimeUtc
+            later (value (fromZone binder.Zone LogicalTypes.Datetime (byMonths (local binder r) (months l).Value false).Expr) LogicalTypes.DatetimeUtc) (timeOf l) false
         | SqlTypeClass.Instant, SqlTypeClass.Interval, (SqlBinaryOp.Add | SqlBinaryOp.Subtract) -> later l r (op = SqlBinaryOp.Subtract)
         | SqlTypeClass.Interval, SqlTypeClass.Instant, SqlBinaryOp.Add -> later r l false
         | SqlTypeClass.Instant, (SqlTypeClass.Instant | SqlTypeClass.Timestamp | SqlTypeClass.Date), SqlBinaryOp.Subtract
@@ -1534,8 +1551,8 @@ module internal SqlExpressions =
         | SqlTypeClass.Null, SqlTypeClass.Instant, (SqlBinaryOp.Add | SqlBinaryOp.Subtract) -> nullOf r.Type
         // date ± INTERVAL 'n' MONTH (or YEAR): a date (ISO), the day clamped to the month's last.
         | (SqlTypeClass.Date | SqlTypeClass.Timestamp), _, (SqlBinaryOp.Add | SqlBinaryOp.Subtract) when (months r).IsSome ->
-            byMonths l (months r).Value (op = SqlBinaryOp.Subtract)
-        | _, (SqlTypeClass.Date | SqlTypeClass.Timestamp), SqlBinaryOp.Add when (months l).IsSome -> byMonths r (months l).Value false
+            behind (byMonths l (months r).Value (op = SqlBinaryOp.Subtract)) (timeOf r) (op = SqlBinaryOp.Subtract)
+        | _, (SqlTypeClass.Date | SqlTypeClass.Timestamp), SqlBinaryOp.Add when (months l).IsSome -> behind (byMonths r (months l).Value false) (timeOf l) false
         | _, _, _ when (months l).IsSome || (months r).IsSome ->
             fail binder span "An interval of months or years is only added to or subtracted from a date or a timestamp" None
         | (SqlTypeClass.Date | SqlTypeClass.Timestamp | SqlTypeClass.Interval), SqlTypeClass.Null, (SqlBinaryOp.Add | SqlBinaryOp.Subtract) -> nullOf l.Type
@@ -3807,6 +3824,33 @@ module internal SqlExpressions =
                 | SqlTypeClass.Floating _ -> ScalarExpr.Unary(UnaryOp.IsNull, fn ScalarFunction.ListMean [ args.[0].Expr ] LogicalTypes.Float64)
                 | _ -> ScalarExpr.Unary(UnaryOp.IsNull, fn ScalarFunction.ListMax [ args.[0].Expr ] itemType)
             value (ScalarExpr.Conditional(none, lit (LiteralValue.Null wide), sum)) wide
+        | "list_append"
+        | "array_append"
+        | "array_push_back"
+        | "list_prepend"
+        | "array_prepend"
+        | "array_push_front" ->
+            // A list with one item more, behind or before its own, NULL too; one item alone where there is no list (NULL).
+            arity [ 2 ]
+            // (array_push_front takes the list first, as DuckDB has it.)
+            let listAt = if name = "list_prepend" || name = "array_prepend" then 1 else 0
+            let list, item = args.[listAt], args.[1 - listAt]
+            let listSpan, itemSpan = call.Arguments.[listAt].Span, call.Arguments.[1 - listAt].Span
+            let itemType =
+                match SqlTypes.classify list.Type with
+                | SqlTypeClass.List own ->
+                    match SqlTypes.common own item.Type with
+                    | Some t -> t
+                    | None -> fail binder itemSpan $"A list of {SqlTypes.display own} has no item of type {SqlTypes.display item.Type}" (SqlTypes.nestedAdvice own item.Type)
+                | SqlTypeClass.Null when not (SqlTypes.isNull item.Type) -> item.Type
+                | SqlTypeClass.Null -> fail binder itemSpan "A list of NULLs has no item type" (Some "Give it one: CAST(NULL AS INTEGER).")
+                | _ -> fail binder listSpan $"{name}() takes a list, not {SqlTypes.display list.Type}" None
+            let t = LogicalType.ListOf itemType
+            let one = listValue [ (convert binder itemSpan item itemType).Expr ] itemType
+            if SqlTypes.isNull list.Type then one
+            else
+                let own = ScalarExpr.Coalesce [ (convert binder listSpan list t).Expr; lit (LiteralValue.EmptyList itemType) ]
+                value (fn ScalarFunction.ListConcat (if name.EndsWith "prepend" || name.EndsWith "front" then [ one.Expr; own ] else [ own; one.Expr ]) t) t
         | "list_concat"
         | "array_concat"
         | "list_cat"

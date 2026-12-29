@@ -202,6 +202,7 @@ of names. A number that names no member fails the query (`RequireListed`), where
 **Date and time.** A `DateTimeOffset` is stored as a UTC instant, so its members read the UTC value: `Offset`
 is zero, and `Hour`, `DateTime` and `Ticks` are the UTC hour, time and ticks. `DtOffsetMonths` moves a date or time by calendar
 months, keeping the day unless the month is shorter (then its last day: 2000-01-31 plus one month is 2000-02-29).
+SQL's interval of months and of days or times at once (`1 month 2 days`) moves by the months first, then by the rest.
 `DtOffsetBy` moves it by a duration. A time of day (`Time`) is a count since midnight, less than a day's: SQL moves it by a
 duration round at midnight, whole days and months leave it as it is, and two of them are a duration apart. The frontends move a date by whole days alone.
 `DtInZone` reads an instant (a date-time with a time zone) as the wall clock of a time zone: 2021-03-05 04:00 UTC in
@@ -423,6 +424,7 @@ list that is reached has another number of items (`QueryErrorKind.Overflow`), a 
 
 SQL's `list_has_any` is whether the `ListIntersection` has an item, `list_has_all(a, b)` whether the `ListDifference` of `b`
 and `a` has none: a null item is an item, equal to a null one, in both as in `list_intersect` and `list_distinct`.
+`list_append` and `list_prepend` are a `ListConcat` with a list of the one item, null too; of a null list the item alone.
 
 The Polars backend refuses `ListZip`, `ListNumbers`, `ListIndices`, `SeriesCount`, `ListPosition` and `MapOfEntries`.
 
