@@ -1120,7 +1120,11 @@ module internal SqlExpressions =
             datePartOf binder span operand.Span "EXTRACT" field v
 
         | SqlExprKind.Function call -> bindCall binder span call
-        | SqlExprKind.Subscript(target, key) -> mapLookup binder span (bind binder target) key.Span (bind binder key)
+        | SqlExprKind.Subscript(target, key) ->
+            let read = bind binder target
+            match SqlTypes.classify read.Type with
+            | SqlTypeClass.String -> character binder read key.Span (bind binder key)
+            | _ -> mapLookup binder span read key.Span (bind binder key)
         | SqlExprKind.Field(target, field) -> fieldRead binder span (bind binder target) field
         | SqlExprKind.StructLiteral fields -> structValue (fields |> List.map (fun (name, v) -> name.Text, bind binder v))
         | SqlExprKind.StructInsert(target, fields) ->
@@ -2349,7 +2353,7 @@ module internal SqlExpressions =
                 | _ -> nullOf LogicalTypes.Null
             | _ -> fail binder keySpan "A struct's field is read by its name or its place, written as a literal: s['a'], s[1]" None
         | SqlTypeClass.Null -> nullOf LogicalTypes.Null
-        | _ -> fail binder span $"A subscript or element_at() reads a map's value or a list's item; {SqlTypes.display m.Type} is neither" None
+        | _ -> fail binder span $"A subscript reads a map's value, a list's item or a text's character, element_at() the first two; {SqlTypes.display m.Type} is none of them" None
 
     and private noFieldInCommon (binder: SqlBinder) (span: SqlSpan) (from: string list) (target: string list) : unit =
         let shown (names: string list) = String.Join(", ", names)
@@ -2484,7 +2488,68 @@ module internal SqlExpressions =
         // (Each item as the item type: a literal's own type may not be settled in the engine.)
         | _ -> value (ScalarExpr.Function(ScalarFunction.ListOf, items |> List.map (fun e -> ScalarExpr.Cast(e, itemType, true)), t)) t
 
-    /// `x[low:high]`, `list_slice(x, low, high)`: the items numbered low to high, both in, numbered from 1. A bound left
+    /// The place of a text's character, numbered from 1, or below 0 from the last one, as a slice's offset: from 0, or below 0
+    /// from the end. 0 is before the first.
+    and private placeInText (number: ScalarExpr) : ScalarExpr =
+        match number with
+        | ScalarExpr.Literal(LiteralValue.Int64 n) -> lit (LiteralValue.Int64(if n > 0L then n - 1L else n))
+        | _ -> ScalarExpr.Conditional(ScalarExpr.Binary(BinaryOp.Gt, number, lit (LiteralValue.Int64 0L)), less number 1L, number)
+
+    /// `s[n]`: a text's character by its number, from 1, or below 0 from the last one, as DuckDB has it; the empty text where it has none there.
+    and private character (binder: SqlBinder) (text: SqlValue) (span: SqlSpan) (number: SqlValue) : SqlValue =
+        let long (v: int64) = lit (LiteralValue.Int64 v)
+        match whole binder span "A text's subscript" number with
+        | ScalarExpr.Literal(LiteralValue.Null _) -> nullOf LogicalTypes.String
+        | n ->
+            let count =
+                match n with
+                | ScalarExpr.Literal(LiteralValue.Int64 n) -> long (if n = 0L then 0L else 1L)
+                | _ -> ScalarExpr.Conditional(ScalarExpr.Binary(BinaryOp.Eq, n, long 0L), long 0L, long 1L)
+            value (ScalarExpr.Function(ScalarFunction.Slice, [ text.Expr; placeInText n; count ], LogicalTypes.String)) LogicalTypes.String
+
+    /// `s[low:high]`: a text's characters numbered low to high, both in, as DuckDB has it: numbered from 1, or below 0 from the
+    /// last one (`s[-3:]`: the last three); a bound left out is the text's end on its side, and what lies outside the text is cut off.
+    and private textSlice (binder: SqlBinder) (text: SqlValue) (low: (SqlSpan * SqlValue) option) (high: (SqlSpan * SqlValue) option) : SqlValue =
+        let long (v: int64) = lit (LiteralValue.Int64 v)
+        let bound (span: SqlSpan, v: SqlValue) =
+            match whole binder span "A slice's bound" v with
+            // (No text is as long: what is worked out of a bound stays in its type.)
+            | ScalarExpr.Literal(LiteralValue.Int64 n) -> long (Math.Clamp(n, -(1L <<< 40), 1L <<< 40))
+            | e -> e
+        let below (e: ScalarExpr) = ScalarExpr.Binary(BinaryOp.Lt, e, long 0L)
+        let atLeast0 (e: ScalarExpr) =
+            match e with
+            | ScalarExpr.Literal(LiteralValue.Int64 n) -> long (max n 0L)
+            | _ -> ScalarExpr.Conditional(below e, long 0L, e)
+        let part (offset: ScalarExpr) (count: ScalarExpr) = value (ScalarExpr.Function(ScalarFunction.Slice, [ text.Expr; offset; count ], LogicalTypes.String)) LogicalTypes.String
+        match low |> Option.map bound |> Option.defaultValue (long 1L), high |> Option.map bound with
+        | ScalarExpr.Literal(LiteralValue.Null _), _
+        | _, Some(ScalarExpr.Literal(LiteralValue.Null _)) -> nullOf LogicalTypes.String
+        | low, None -> part (placeInText low) (lit (LiteralValue.Null LogicalTypes.Int64))
+        // Both counted from the last character: the text's length is not asked for.
+        | ScalarExpr.Literal(LiteralValue.Int64 first), Some(ScalarExpr.Literal(LiteralValue.Int64 last)) when first < 0L && last < 0L -> part (long first) (long (max 0L (last - first + 1L)))
+        | low, Some high ->
+            let characters = ScalarExpr.Cast(ScalarExpr.Function(ScalarFunction.LenChars, [ text.Expr ], LogicalTypes.UInt32), LogicalTypes.Int64, false)
+            let fromEnd (e: ScalarExpr) = ScalarExpr.Binary(BinaryOp.Add, characters, e)
+            // How many characters lie before the slice, and before its end.
+            let start =
+                match low with
+                | ScalarExpr.Literal(LiteralValue.Int64 n) when n >= 0L -> long (max (n - 1L) 0L)
+                | ScalarExpr.Literal _ -> atLeast0 (fromEnd low)
+                | _ -> atLeast0 (ScalarExpr.Conditional(below low, fromEnd low, less low 1L))
+            let stop =
+                match high with
+                | ScalarExpr.Literal(LiteralValue.Int64 n) when n >= 0L -> high
+                | ScalarExpr.Literal(LiteralValue.Int64 n) -> fromEnd (long (n + 1L))
+                | _ -> ScalarExpr.Conditional(below high, fromEnd (ScalarExpr.Binary(BinaryOp.Add, high, long 1L)), high)
+            let count =
+                match stop, start with
+                | ScalarExpr.Literal(LiteralValue.Int64 stop), ScalarExpr.Literal(LiteralValue.Int64 start) -> long (stop - start)
+                | _, ScalarExpr.Literal(LiteralValue.Int64 0L) -> stop
+                | _ -> ScalarExpr.Binary(BinaryOp.Subtract, stop, start)
+            part start (atLeast0 count)
+
+    /// `x[low:high]`, `list_slice(x, low, high)`, of a list; of a text `textSlice`: the items numbered low to high, both in, numbered from 1. A bound left
     /// out is the list's end on its side; a low bound below 1 is 1 (numbers below 1 name no item), a high bound past
     /// the list is its last item; no item between them: the empty list. NULL for a NULL list or bound. A bound written
     /// as a number below 0 is refused: some engines count it from the list's end, and the items would silently be others.
@@ -2508,8 +2573,9 @@ module internal SqlExpressions =
                 | Some(ScalarExpr.Literal(LiteralValue.Int64 last)), ScalarExpr.Literal(LiteralValue.Int64 first) -> lit (LiteralValue.Int64(max 0L (last - first + 1L)))
                 | Some last, _ -> ScalarExpr.Binary(BinaryOp.Add, ScalarExpr.Binary(BinaryOp.Subtract, last, start), one)
             value (ScalarExpr.Function(ScalarFunction.ListSlice, [ list.Expr; less start 1L; length ], list.Type)) list.Type
+        | SqlTypeClass.String -> textSlice binder list low high
         | SqlTypeClass.Null -> nullOf LogicalTypes.Null
-        | _ -> fail binder span $"A slice reads a list's items; {SqlTypes.display list.Type} is no list" None
+        | _ -> fail binder span $"A slice reads a list's items or a text's characters; {SqlTypes.display list.Type} is neither" None
 
     /// A key converted to a map's key type, or a refusal.
     and private mapKey (binder: SqlBinder) (span: SqlSpan) (keyType: LogicalType) (key: SqlValue) : SqlValue =
@@ -3155,6 +3221,8 @@ module internal SqlExpressions =
                 | _, length -> ScalarExpr.Conditional(is BinaryOp.Gt, less start 1L, start), length |> Option.map (fun n -> ScalarExpr.Conditional(is BinaryOp.Eq, less n 1L, n))
             let part = ScalarExpr.Function(ScalarFunction.Slice, [ s.Expr; offset; length |> Option.defaultValue (lit (LiteralValue.Null LogicalTypes.Int64)) ], LogicalTypes.String)
             match args with
+            // (A slice without a length goes to the end; one of a NULL length is NULL.)
+            | [ _; _; { Expr = ScalarExpr.Literal(LiteralValue.Null _) } ] -> nullOf LogicalTypes.String
             | [ _; _; { Expr = ScalarExpr.Literal _ } ]
             | [ _; _ ] -> value part LogicalTypes.String
             | _ ->
@@ -3179,7 +3247,9 @@ module internal SqlExpressions =
                 | _, ScalarExpr.Literal(LiteralValue.Int64 0L) -> slice (long 0L) n
                 | _, ScalarExpr.Literal(LiteralValue.Int64 k) when k <> Int64.MinValue -> slice (long -k) toEnd
                 | _ -> slice (ScalarExpr.Unary(UnaryOp.Negate, n)) (ScalarExpr.Conditional(is BinaryOp.Eq, n, long Int64.MaxValue))
-            value part LogicalTypes.String
+            match n with
+            | ScalarExpr.Literal(LiteralValue.Null _) -> nullOf LogicalTypes.String
+            | _ -> value part LogicalTypes.String
         | "isnan" ->
             arity [ 1 ]
             let x = args.[0]

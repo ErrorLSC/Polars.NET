@@ -26,6 +26,9 @@ public static class SqlCases
     /// </summary>
     public static TheoryData<string> Functions =>
     [
+        // Slices of a text and a character of it: from 1, below 0 from its end, 0 before the first.
+        "SELECT s, s[2:] AS a, s[:3] AS b, s[:] AS c, s[0:2] AS d, s[0:0] AS e, s[-3:] AS f, s[-3:-2] AS g, s[:-2] AS h, s[5:2] AS i, s[20:30] AS j, s[-100:3] AS k, s[-100:-3] AS l, s[2:-2] AS m, s[-4:5] AS n FROM txt ORDER BY s",
+        "SELECT s, s[1] AS a, s[3] AS b, s[0] AS c, s[-1] AS d, s[-2] AS e, s[50] AS f, s[-50] AS g, s[2:5][2:3] AS h, s[2:5][1] AS i, 'héllo'[2:3] AS j, array_slice(s, 2, 3) AS k, list_slice(s, -3, -1) AS l FROM txt ORDER BY s",
         // Text: spaces or the given characters trimmed; every occurrence replaced (no pattern characters); positions counted
         // in characters from 1, 0 where absent; padding to a length, a longer text cut; parts between separators.
         $"SELECT s, trim(s) AS a, ltrim(s) AS b, rtrim(s) AS c, trim(s, 'x') AS d, ltrim(s, 'x ') AS e, rtrim(s, 'xc') AS f FROM {Texts} ORDER BY s",
@@ -708,6 +711,11 @@ public static class SqlCases
     [
         "SELECT s, left(s, 2) AS a, right(s, 2) AS b, left(s, -2) AS c, right(s, -2) AS d, left(s, 0) AS e, right(s, 0) AS f, right(s, 99) AS g FROM txt ORDER BY s",
         "SELECT id, x, left(x, i) AS a, right(x, i) AS b, left(x, -i) AS c, right(x, -i) AS d, left(x, id - 3) AS e, right(x, id - 3) AS f FROM (SELECT id, i, unnest(s) AS x FROM arrays) q ORDER BY id, x",
+        "SELECT s, substr(s, 1, CAST(NULL AS INTEGER)) AS a, substr(s, CAST(NULL AS INTEGER)) AS b, left(s, CAST(NULL AS INTEGER)) AS c, right(s, CAST(NULL AS INTEGER)) AS d, substr(s, 2, NULL) AS e, left(s, NULL) AS f, right(s, NULL) AS g, substr(s, NULL, 2) AS h FROM txt ORDER BY s",
+        // (Slices of texts with bounds that are NULL, past any text, and a row's own; written ones: Functions.)
+        "SELECT s, s[NULL:3] AS a, s[1:NULL] AS b, s[NULL] AS c, s[1:CAST(NULL AS INTEGER)] AS d, s[CAST(NULL AS BIGINT):] AS e, s[1:3000000000] AS f, s[-9223372036854775807:2] AS g, s[-9223372036854775807:-1] AS h, s[9223372036854775807:9223372036854775807] AS i FROM txt ORDER BY s",
+        "SELECT s, n, s[n:] AS a, s[:n] AS b, s[n:n + 2] AS c, s[n:3] AS d, s[2:n] AS e, s[n] AS f, s[-3:n] AS g, s[n:-2] AS h, s[NULLIF(n, 1):4] AS i, s[1:NULLIF(n, 1)] AS j FROM txt, (VALUES (-99), (-3), (-1), (0), (1), (2), (4), (99), (NULL)) w(n) ORDER BY s, n",
+        "SELECT s FROM txt WHERE s[2:3] = 'xa' OR s[-1] = s[1] ORDER BY s",
         "SELECT id, x, substr(x, i) AS a, substr(x, id - 3) AS b, substr(x, id - 3, i) AS c, substr(x, -3) AS d, substr(x, 0) AS e, substr(x, 0, 2) AS f, substr(x, -10, 12) AS g, substring(x FROM id FOR 2) AS h FROM (SELECT id, i, unnest(s) AS x FROM arrays) q ORDER BY id, x",
         "SELECT a.s, b.s AS z, contains(a.s, b.s) AS c, strpos(a.s, b.s) AS d, instr(a.s, substr(b.s, 2, 1)) AS e, starts_with(a.s, left(b.s, 1)) AS f, ends_with(a.s, right(b.s, 1)) AS g, replace(a.s, substr(b.s, 2, 1), '<' || b.s || '>') AS h, position(b.s IN a.s || b.s) AS i FROM txt a, txt b ORDER BY 1, 2",
         "SELECT s, strpos(s, NULL) AS a, contains(s, NULL) AS b, replace(s, 'a', NULL) AS c, replace(s, NULL, 'a') AS d, replace(s, 'a', s) AS e, replace(s, '', 'x') AS f FROM txt ORDER BY s",
