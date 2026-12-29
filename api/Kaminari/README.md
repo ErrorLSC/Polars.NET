@@ -79,7 +79,7 @@ record CityTotal(string City, decimal Total);
   stored in, as the query that would sort them so (`Query.ScanCsv<Entry>("logs/*.csv", sortedBy: rows => rows.OrderBy(r => r.Time))`): a query then sorts no more by it, reads the last rows from the end where the format
   has one, and groups and joins by it as the rows come. It is believed without a look: where the rows do not come so, results are wrong. Rows in memory and files, of any formats, go together in one query.
 * **SQL**: `SqlCatalog` names the tables: files without a row type (`Query.ScanParquet(path)`), LINQ queries and SQL queries, those with steps as views. Names are found in any
-  case, and a name is taken once. `catalog.Query(text)` reads the text, resolves its names and types over the tables there are then, and tells what is wrong with it at its place (`SqlException`); what
+  case, those of columns at last but for underscores too (`shop_id` for the member `ShopId`; not quoted ones), and a table's name is taken once. `catalog.Query(text)` reads the text, resolves its names and types over the tables there are then, and tells what is wrong with it at its place (`SqlException`); what
   the engine cannot run is refused as the rows or the `Schema` are asked for. A view and the query that reads it are planned as one; the order of its rows counts for its own limit alone.
   `@name` in the text is a value given beside it, a constant to the plan; many values are a table (`catalog.Add("ids", ids.AsQuery())`).
   A list `b` that holds `a` is asked for as `a <@ b`, with the space: `x <@low` is less than a parameter.

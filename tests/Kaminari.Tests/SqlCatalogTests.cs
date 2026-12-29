@@ -222,6 +222,24 @@ public sealed class SqlCatalogTests : IDisposable
         Assert.Equal([1], catalog.Query("SELECT * FROM sized").As<Sized>().Where(static s => s.Size == Size.Large).Select(static s => s.Id).ToList());
     }
 
+    public sealed record Shop(int ShopId, string ShopName);
+
+    /// <summary>The columns of a LINQ query are its members: SQL finds them with underscores, behind every name that is written so.</summary>
+    [Fact]
+    public void Names_AreFoundButForUnderscores_AtLast()
+    {
+        SqlCatalog catalog = Catalog();
+        catalog.Add("shops", ((Shop[])[new(1, "a"), new(2, "b"), new(3, "a")]).AsQuery().Where(static s => s.ShopId < 9));
+        Assert.Equal([("a", 2L), ("b", 1L)], catalog.Query("SELECT shop_name, count(shop_id) FROM shops s WHERE s.shop_id > 0 GROUP BY shop_name ORDER BY shop_name").ToList<(string, long)>());
+        Assert.Equal([2], catalog.Query("SELECT shop_id FROM shops JOIN (SELECT 2 AS shop_id) t USING (shop_id)").ToList<int>());
+        // A SELECT item of the very name comes first, and so does a column of a query around.
+        Assert.Equal([0, 1], catalog.Query("SELECT shop_id % 2 AS shop_id FROM shops GROUP BY shop_id ORDER BY shop_id").ToList<int>());
+        Assert.Equal([7], catalog.Query("SELECT x FROM (SELECT 7 AS x, 7 AS shop_id) o WHERE EXISTS (SELECT 1 FROM shops WHERE shop_id = 7)").ToList<int>());
+        // Quoted it is exact, and of two that are alike neither is meant.
+        Assert.Throws<SqlException>(() => catalog.Query("SELECT \"shop_id\" FROM shops"));
+        Assert.Contains("Unknown column", Assert.Throws<SqlException>(() => catalog.Query("SELECT shop_id FROM (SELECT 1 AS shopid, 2 AS shopid_)")).Message);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

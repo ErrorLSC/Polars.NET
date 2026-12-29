@@ -90,12 +90,17 @@ module internal SqlNames =
         | SqlTypeClass.Struct fields -> fields |> List.filter (fst >> matches written)
         | _ -> []
 
-    let rec private resolveIn (scope: SqlScope) (name: SqlName) (outer: int list) : SqlResolution =
+    /// Whether an unquoted name is a defined one but for case and underscores: `shop_id` for the member ShopId of a LINQ query's rows.
+    let private isAlike (written: SqlIdentifier) (defined: string) =
+        not written.Quoted && Kaminari.Sazanami.Arrow.TypeSystem.ArrowNames.AreAlike(written.Text, defined)
+
+    /// A name's column, columns told by `names`.
+    let rec private resolveIn (names: SqlIdentifier -> string -> bool) (scope: SqlScope) (name: SqlName) (outer: int list) : SqlResolution =
         let ofColumn (column: SqlIdentifier) (fields: SqlIdentifier list) =
             let hits =
                 [ for relation in scope.Relations do
                       for c in relation.Columns do
-                          if c.Unqualified && matches column c.Name then relation, c ]
+                          if c.Unqualified && names column c.Name then relation, c ]
             match hits with
             | [ _, c ] -> SqlResolution.Found(c, outer, fields)
             | [] ->
@@ -109,7 +114,7 @@ module internal SqlNames =
             match relations with
             | [] -> SqlResolution.NoRelation qualifier.Text
             | [ relation ] ->
-                match relation.Columns |> List.filter (fun c -> matches column c.Name) with
+                match relation.Columns |> List.filter (fun c -> names column c.Name) with
                 | [ c ] -> SqlResolution.Found(c, outer, fields)
                 | [] -> SqlResolution.NotFound(relation.Columns |> List.map (fun c -> c.Name))
                 | many -> SqlResolution.Ambiguous(many |> List.map (qualified relation))
@@ -135,14 +140,25 @@ module internal SqlNames =
                     | field -> field
         match local, scope.Outer with
         | (SqlResolution.NotFound _ | SqlResolution.NoRelation _ | SqlResolution.NoField _), Some(parent, subquery) ->
-            match resolveIn parent name (outer @ [ subquery ]) with
+            match resolveIn names parent name (outer @ [ subquery ]) with
             | SqlResolution.Found _ as found -> found
             | SqlResolution.Ambiguous _ as ambiguous -> ambiguous
             | _ -> local
         | _ -> local
 
     /// Resolves a column name in a scope, then in the scopes around it.
-    let resolve (scope: SqlScope) (name: SqlName) = resolveIn scope name []
+    let resolve (scope: SqlScope) (name: SqlName) = resolveIn matches scope name []
+
+    /// `resolve`, and for a name that finds nothing so, in no scope, the one column it is but for underscores. A SELECT item of the very name comes
+    /// before such a column: whoever looks for one asks `resolve` first.
+    let reach (scope: SqlScope) (name: SqlName) =
+        match resolve scope name with
+        | SqlResolution.Found _
+        | SqlResolution.Ambiguous _ as known -> known
+        | unknown ->
+            match resolveIn isAlike scope name [] with
+            | SqlResolution.Found _ as found -> found
+            | _ -> unknown
 
     /// The edit distance of two names, ignoring case.
     let distance (a: string) (b: string) =

@@ -763,7 +763,7 @@ module internal SqlExpressions =
         | _ -> None
 
     let rec bind (binder: SqlBinder) (e: SqlExpr) : SqlValue =
-        let reached = match e.Kind with SqlExprKind.Column name -> Some(name, SqlNames.resolve binder.Scope name) | _ -> None
+        let reached = match e.Kind with SqlExprKind.Column name -> Some(name, SqlNames.reach binder.Scope name) | _ -> None
         match reached with
         | Some(name, SqlResolution.Found(column, subqueries, (_ :: _ as fields))) -> fieldsOfColumn binder e name column subqueries fields
         | _ ->
@@ -810,13 +810,13 @@ module internal SqlExpressions =
 
     /// Whether a column name reaches a column of a query around this one (constant over this query's groups).
     and private isOuter (binder: SqlBinder) (name: SqlName) =
-        match SqlNames.resolve binder.Scope name with
+        match SqlNames.reach binder.Scope name with
         | SqlResolution.Found(_, _ :: _, _) -> true
         | _ -> false
 
     /// Whether a column name is that of the item a function of a list's items is worked out for.
     and private isItem (binder: SqlBinder) (name: SqlName) =
-        match SqlNames.resolve binder.Scope name with
+        match SqlNames.reach binder.Scope name with
         | SqlResolution.Found({ Internal = ScalarExprOps.Element _ }, [], _) -> true
         | _ -> false
 
@@ -1183,7 +1183,7 @@ module internal SqlExpressions =
 
     and private bindColumn (binder: SqlBinder) (span: SqlSpan) (name: SqlName) : SqlValue =
         let shown = name |> List.map (fun p -> p.Text) |> String.concat "."
-        match SqlNames.resolve binder.Scope name with
+        match SqlNames.reach binder.Scope name with
         | SqlResolution.Found(column, subqueries, _) -> columnValue column subqueries
         | SqlResolution.Ambiguous candidates ->
             let choices = String.Join(" or ", candidates)

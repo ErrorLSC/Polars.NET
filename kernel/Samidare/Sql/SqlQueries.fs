@@ -823,7 +823,7 @@ module internal SqlQueries =
                         | shared -> shared |> List.map (fun n -> { Text = n; Quoted = false; Span = span })
                 let scope (rs: SqlRelation list) = { Relations = rs; Outer = None }
                 let find (rs: SqlRelation list) (n: SqlIdentifier) side =
-                    match SqlNames.resolve (scope rs) [ n ] with
+                    match SqlNames.reach (scope rs) [ n ] with
                     | SqlResolution.Found(c, _, _) -> c
                     | _ -> fail t n.Span $"USING names {n.Text}, which is not a single column of the {side} side" None
                 let pairs = names |> List.map (fun n -> find lr n "left", find rr n "right")
