@@ -285,6 +285,23 @@ internal sealed unsafe class DecimalCastStep(int target, DecimalOperand source, 
         : $"The decimal {Failure(worker, row)}, the type the query gives it ({type.Precision - type.Scale} integer digits and {type.Scale} places), where System.Decimal holds up to 7.9e28: the engine's decimals are fixed-point. Compute it as a double, or scale the values down first.";
 }
 
+/// <summary>
+/// Floating values as decimals: as .NET has them, or as SQL's cast, rounded <paramref name="once"/>
+/// (<see cref="DecimalBlocks.FromFloating{T}"/>). A NaN, and a value of too many digits, has none.
+/// </summary>
+internal sealed unsafe class FloatingToDecimalStep(int target, int source, bool isSingle, Decimal128Type type, bool once, ActiveRows? active, ScalarExpr shown) : CheckedStep(target, active, shown)
+{
+    protected override int[] Inputs => [source];
+
+    protected override ColumnBlock Compute(Worker worker, out ulong* failed) => isSingle
+        ? DecimalBlocks.FromFloating<float>(worker.Registers[source], type.Precision, type.Scale, once, worker.Scratch, out failed)
+        : DecimalBlocks.FromFloating<double>(worker.Registers[source], type.Precision, type.Scale, once, worker.Scratch, out failed);
+
+    protected override Exception Error(string message) => new InvalidCastException(message);
+
+    protected override string Failure(Worker worker, int row) => $"{Text(worker, source, 0, row)} does not fit Decimal({type.Precision}, {type.Scale}) (TRY_CAST gives null instead)";
+}
+
 /// <summary>The midnights of dates as times in <paramref name="unit"/>.</summary>
 internal sealed unsafe class MidnightStep(int target, int dates, TimeUnit unit, ActiveRows? active, ScalarExpr shown) : CheckedStep(target, active, shown)
 {

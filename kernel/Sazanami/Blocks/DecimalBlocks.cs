@@ -505,6 +505,28 @@ internal static unsafe class DecimalBlocks
         bool Holds(TFrom value) => TFrom.Truncate(value) is var whole && whole >= least && whole < beyond;
     }
 
+    /// <summary>
+    /// Floating values as decimals of <paramref name="scale"/> places: as .NET has them (<see cref="DecimalMath.TryOfDouble"/>), or
+    /// rounded <paramref name="once"/>, half away from zero (<see cref="DecimalMath.TryRoundDouble"/>); NaNs and those of more than <paramref name="digits"/> digits failed.
+    /// </summary>
+    public static ColumnBlock FromFloating<T>(in ColumnBlock numbers, int digits, int scale, bool once, BlockScratch scratch, out ulong* failed) where T : unmanaged, IBinaryFloatingPointIeee754<T>
+    {
+        failed = null;
+        ColumnBlock a = numbers;
+        if (!Load(ref a, scratch)) return ColumnBlock.Nulls(a.Length);
+        ColumnBlock result = Like<Int128>(a, scratch);
+        ReadOnlySpan<T> values = a.As<T>();
+        var target = (Int128*)result.Values;
+        for (int i = 0; i < values.Length; i++)
+        {
+            double value = double.CreateTruncating(values[i]); // a float's, exactly
+            bool fits = once ? DecimalMath.TryRoundDouble(value, digits, scale, out target[i]) : DecimalMath.TryOfDouble(value, digits, scale, out target[i]);
+            if (!fits && IsValid(result.Valid, i)) Fail(ref failed, i, values.Length, scratch);
+        }
+        Spread(a, ref failed, scratch);
+        return result;
+    }
+
     /// <summary>Decimals of <paramref name="scale"/> places as the nearest <typeparamref name="T"/> (float or double), rounded once.</summary>
     public static ColumnBlock ToFloating<T>(ref ColumnBlock a, int scale, BlockScratch scratch) where T : unmanaged, IBinaryFloatingPointIeee754<T>
     {

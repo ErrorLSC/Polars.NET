@@ -27,6 +27,68 @@ public unsafe class DecimalMathTests
 
     private static BigInteger Of(in Int256Bits v) => (BigInteger)v.P3 << 192 | (BigInteger)v.P2 << 128 | (BigInteger)v.P1 << 64 | v.P0;
 
+    /// <summary>A finite double of any size, those a decimal holds the most; many with a half at some place.</summary>
+    private static double AnyDouble(Random random) => random.Next(6) switch
+    {
+        0 => BitConverter.Int64BitsToDouble(random.NextInt64()) is var any && double.IsFinite(any) ? any : 0.5,
+        1 => (random.NextInt64(1L << 53) + 0.5) * Math.ScaleB(1, -random.Next(60)),
+        2 => random.Next(-1000, 1000) / 8.0,
+        3 => random.NextInt64(1L << 40) / Math.Pow(10, random.Next(20)),
+        4 => Math.ScaleB(1, random.Next(-80, 97)) * (random.Next(3) == 0 ? 1 : 1 - Math.ScaleB(1, -53)),
+        _ => (random.NextDouble() - 0.5) * Math.Pow(10, random.Next(-22, 31)),
+    };
+
+    // |value| × 10^scale = numerator / denominator.
+    private static (BigInteger Numerator, BigInteger Denominator) Scaled(double value, int scale)
+    {
+        long bits = BitConverter.DoubleToInt64Bits(Math.Abs(value));
+        int biased = (int)(bits >> 52);
+        BigInteger mantissa = biased == 0 ? bits : bits & (1L << 52) - 1 | 1L << 52;
+        int exponent = Math.Max(biased, 1) - 1075;
+        return exponent >= 0 ? ((mantissa << exponent) * Pow(scale), 1) : (mantissa * Pow(scale), BigInteger.One << -exponent);
+    }
+
+    [Fact]
+    public void ADoubleAsADecimal_IsNets_AtEveryScale()
+    {
+        // (The tests run on .NET 11, whose conversion this is.)
+        Random random = new(29);
+        for (int round = 0; round < 1_000_000; round++)
+        {
+            double value = AnyDouble(random);
+            int scale = random.Next(4) == 0 ? random.Next(29) : 18, digits = random.Next(3) == 0 ? random.Next(Math.Max(scale, 1), 39) : 38;
+            BigInteger? expected = null;
+            if (Math.Abs(value) < Math.ScaleB(1, 96))
+            {
+                decimal rounded = Math.Round((decimal)value, scale);
+                expected = (BigInteger)new Int128((ulong)(uint)decimal.GetBits(rounded)[2], (ulong)(uint)decimal.GetBits(rounded)[1] << 32 | (uint)decimal.GetBits(rounded)[0]) * Pow(scale - rounded.Scale) * (rounded < 0 ? -1 : 1);
+                if (BigInteger.Abs(expected.Value) >= Pow(digits)) expected = null;
+            }
+            bool fits = DecimalMath.TryOfDouble(value, digits, scale, out Int128 result);
+            if (fits != expected.HasValue || (BigInteger)result != (expected ?? 0)) Assert.Fail($"{value:R} at {scale} places of {digits} digits: {(fits ? result : "none")}, not {expected?.ToString() ?? "none"}");
+        }
+        foreach (double none in (double[])[double.NaN, double.PositiveInfinity, double.NegativeInfinity, Math.ScaleB(1, 96)]) Assert.False(DecimalMath.TryOfDouble(none, 38, 0, out _));
+        // Rounded where System.Decimal ends, and there again: one rounding gives ..645.
+        Assert.True(DecimalMath.TryOfDouble(945001529.969741, 38, 18, out Int128 twice));
+        Assert.Equal(Int128.Parse("945001529969740986824035644"), twice);
+    }
+
+    [Fact]
+    public void ADoubleRoundedToADecimal_IsItsExactValueRoundedOnce()
+    {
+        Random random = new(31);
+        for (int round = 0; round < 1_000_000; round++)
+        {
+            double value = AnyDouble(random);
+            int scale = random.Next(39), digits = random.Next(Math.Max(scale, 1), 39);
+            (BigInteger numerator, BigInteger denominator) = Scaled(value, scale);
+            BigInteger expected = (2 * numerator + denominator) / (2 * denominator) * (value < 0 ? -1 : 1);
+            bool fits = DecimalMath.TryRoundDouble(value, digits, scale, out Int128 result), expectedFits = BigInteger.Abs(expected) < Pow(digits);
+            if (fits != expectedFits || (BigInteger)result != (expectedFits ? expected : 0)) Assert.Fail($"{value:R} at {scale} places of {digits} digits: {(fits ? result : "none")}, not {(expectedFits ? expected : "none")}");
+        }
+        foreach (double none in (double[])[double.NaN, double.PositiveInfinity, double.NegativeInfinity, double.MaxValue]) Assert.False(DecimalMath.TryRoundDouble(none, 38, 0, out _));
+    }
+
     [Fact]
     public void Remainder_IsBigIntegers_WhateverTheDigits()
     {
