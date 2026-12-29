@@ -1,5 +1,7 @@
+using Apache.Arrow.Types;
 using Kaminari.Inazuma.Execution;
 using Kaminari.Samidare.IR;
+using Kaminari.Sazanami.Expressions;
 using Microsoft.FSharp.Collections;
 using Microsoft.FSharp.Core;
 
@@ -9,8 +11,8 @@ namespace Kaminari.Inazuma.Binding;
 internal sealed partial class PlanBinder
 {
     /// <summary>
-    /// The aggregates of one grouping that are of the rows of one value each: <c>SUM(x) FILTER (WHERE m = 1)</c>, <c>SUM(CASE WHEN m = 2 AND q = 'a' THEN x END)</c>,
-    /// a PIVOT. Those that test the same expressions (<c>m</c>; <c>m</c> and <c>q</c>) are of cells (<see cref="Cell"/>) where there are two values or more:
+    /// The aggregates of one grouping that are of the rows of one value each: <c>SUM(x) FILTER (WHERE m = 1)</c>, <c>SUM(CASE WHEN m = 2 AND q = 'a' THEN x END)</c>, the same with
+    /// <c>ELSE 0</c>, a PIVOT. Those that test the same expressions (<c>m</c>; <c>m</c> and <c>q</c>) are of cells (<see cref="Cell"/>) where there are two values or more:
     /// a row then finds its one state, instead of being tested for each. (Of one value alone the test is as fast, over many groups faster.)
     /// </summary>
     private sealed class CellTests
@@ -44,7 +46,7 @@ internal sealed partial class PlanBinder
 
         private void Collect(ScalarExpr e)
         {
-            if (OfOneValue(DistinctWhere(e) is var (value, test) ? DistinctOf(value, test) : e) is var (_, _, _, tests)) Find(tests, add: true);
+            if (OfOneValue(DistinctWhere(e) is var (value, test) ? DistinctOf(value, test) : OrElse(e)?.OfCell ?? e) is var (_, _, _, tests)) Find(tests, add: true);
             else if (e is not (ScalarExpr.Window or ScalarExpr.Subquery))
             {
                 foreach (ScalarExpr part in ScalarExprOps.children(e)) Collect(part);
@@ -79,12 +81,60 @@ internal sealed partial class PlanBinder
         {
             if (DistinctWhere(e) is not var (value, test) || Aggregate(DistinctOf(value, test)) is null) return null;
             // Those of the cell, and one more where only other rows are null.
-            ScalarExpr values = bound(CountOf(WhereHolds(test, value))), rows = bound(CountOf(WhereHolds(test, s_one))), all = bound(ScalarExpr.NewAggregation(AggKind.Len, FSharpOption<ScalarExpr>.None, false));
+            ScalarExpr values = bound(CountOf(WhereHolds(test, value))), rows = bound(CountOf(WhereHolds(test, s_one))), all = bound(s_all);
             ScalarExpr more = ScalarExpr.NewBinary(BinaryOp.And, ScalarExpr.NewBinary(BinaryOp.Eq, values, rows), ScalarExpr.NewBinary(BinaryOp.Lt, values, all));
             return ScalarExpr.NewBinary(BinaryOp.Add, bound(DistinctOf(value, test)), ScalarExpr.NewConditional(more, ScalarExpr.NewLiteral(LiteralValue.NewUInt32(1)), ScalarExpr.NewLiteral(LiteralValue.NewUInt32(0))));
-
-            static ScalarExpr CountOf(ScalarExpr of) => ScalarExpr.NewAggregation(AggKind.Count, FSharpOption<ScalarExpr>.Some(of), false);
         }
+
+        /// <summary>
+        /// An aggregate of <c>CASE WHEN test THEN value ELSE constant END</c>, which every other row of the group adds one constant to: as an expression over aggregates of a cell and
+        /// the number of the group's rows, each bound by <paramref name="bound"/>. (How a PIVOT is written by hand: <c>SUM(CASE WHEN m = 1 THEN x ELSE 0 END)</c>.) Null, nothing noted: it is none of a cell.
+        /// </summary>
+        public ScalarExpr? WithOthers(ScalarExpr e, Func<ScalarExpr, ScalarExpr> bound)
+        {
+            if (OrElse(e) is not var (ofCell, test, constant) || Aggregate(ofCell) is not { } cell) return null;
+            AggKind kind = ofCell.kind;
+            ScalarExpr own = bound(ofCell);
+            if (kind.IsSum) return own; // (0 over no values)
+            ScalarExpr rows = bound(CountOf(WhereHolds(test, s_one))), all = bound(s_all);
+            if (kind.IsCount) return ScalarExpr.NewBinary(BinaryOp.Add, own, ScalarExpr.NewBinary(BinaryOp.Subtract, all, rows));
+            // Without other rows it is the cell's, null where that has no value.
+            ScalarExpr other = ScalarExpr.NewCast(constant, LogicalType.NewArrow(cell.Type), false), isNone = ScalarExpr.NewUnary(UnaryOp.IsNull, own);
+            ScalarExpr isOther = kind.IsSumOrNull ? isNone : ScalarExpr.NewBinary(BinaryOp.Or, isNone, ScalarExpr.NewBinary(kind.IsMin || kind.IsMinNanLargest ? BinaryOp.Gt : BinaryOp.Lt, own, other));
+            return ScalarExpr.NewConditional(ScalarExpr.NewBinary(BinaryOp.And, ScalarExpr.NewBinary(BinaryOp.Lt, rows, all), isOther), other, own);
+        }
+
+        // Such an aggregate as that of the rows the condition holds for alone, the condition, and what the others have: 0 for a sum, any constant for a count, for the least and the greatest one whose order is `<`'s.
+        private (ScalarExpr.Aggregation OfCell, ScalarExpr Test, ScalarExpr Constant)? OrElse(ScalarExpr e)
+        {
+            if (e is not ScalarExpr.Aggregation { isDistinct: false, expr.Value: var of } aggregation) return null;
+            AggKind kind = aggregation.kind;
+            ScalarExpr.Cast? cast = of as ScalarExpr.Cast;
+            if ((cast?.expr ?? of) is not ScalarExpr.Conditional { test: var test, ifTrue: var value, ifFalse: var constant } written) return null;
+            bool isTaken = kind.IsSum || kind.IsSumOrNull ? IsZero(constant) : (kind.IsCount || IsExtreme(kind)) && (IsZero(constant) || constant is ScalarExpr.Literal { value: not LiteralValue.Null });
+            // (The value alone is then of another type than beside a wider constant: such a one is left as it is.)
+            if (!isTaken || _input.Expressions.TypeOf(value, _input.Scope, _node) is not { } type || _input.Expressions.TypeOf(written, _input.Scope, _node) is not { } whole || !ValueTypes.Same(type, whole)) return null;
+            if (IsExtreme(kind) && type is not (IntegerType or Decimal128Type or StringType or StringViewType or Date32Type)) return null;
+            ScalarExpr own = WhereHolds(test, value);
+            return ((ScalarExpr.Aggregation)ScalarExpr.NewAggregation(kind, FSharpOption<ScalarExpr>.Some(cast is null ? own : ScalarExpr.NewCast(own, cast.targetType, cast.isStrict)), false), test, constant);
+        }
+
+        private static bool IsZero(ScalarExpr e) => e switch
+        {
+            ScalarExpr.Cast { expr: var of } => IsZero(of),
+            ScalarExpr.Literal { value: var value } => value switch
+            {
+                LiteralValue.Int8 { Item: 0 } or LiteralValue.Int16 { Item: 0 } or LiteralValue.Int32 { Item: 0 } or LiteralValue.Int64 { Item: 0 } => true,
+                LiteralValue.UInt8 { Item: 0 } or LiteralValue.UInt16 { Item: 0 } or LiteralValue.UInt32 { Item: 0 } or LiteralValue.UInt64 { Item: 0 } => true,
+                LiteralValue.Float32 { Item: 0 } or LiteralValue.Float64 { Item: 0 } or LiteralValue.Decimal { Item: 0 } => true,
+                _ => false,
+            },
+            _ => false,
+        };
+
+        private static ScalarExpr CountOf(ScalarExpr of) => ScalarExpr.NewAggregation(AggKind.Count, FSharpOption<ScalarExpr>.Some(of), false);
+
+        private static readonly ScalarExpr s_all = ScalarExpr.NewAggregation(AggKind.Len, FSharpOption<ScalarExpr>.None, false);
 
         private static (ScalarExpr Value, ScalarExpr Test)? DistinctWhere(ScalarExpr e) =>
             e is ScalarExpr.Aggregation { kind.IsCount: true, isDistinct: true, expr.Value: ScalarExpr.Conditional { test: var test, ifTrue: var value, ifFalse: ScalarExpr.Literal { value: LiteralValue.Null } } } ? (value, test) : null;

@@ -24,6 +24,12 @@ public sealed class CellTests
     /// <summary><c>CASE WHEN test THEN value END</c>.</summary>
     private static ScalarExpr When(ScalarExpr test, ScalarExpr value) => ScalarExpr.NewConditional(test, value, Lit(LiteralValue.NewNull(LogicalTypes.Null)));
 
+    /// <summary><c>CASE WHEN test THEN value ELSE other END</c>.</summary>
+    private static ScalarExpr Else(ScalarExpr test, ScalarExpr value, LiteralValue other) => ScalarExpr.NewConditional(test, value, Lit(other));
+
+    /// <summary>Doubles whose sum is the same in whatever order they are added.</summary>
+    private static ScalarExpr Halves() => ScalarExpr.NewCast(Col("S"), LogicalTypes.Float64, true);
+
     private static ScalarExpr Wide(ScalarExpr e) => ScalarExpr.NewCast(e, LogicalTypes.Int64, true);
 
     /// <summary>Values each column of the tables has, some at the ends of its type, and one it has not.</summary>
@@ -51,6 +57,13 @@ public sealed class CellTests
         static t => Agg(AggKind.Count, When(t, Col("V")), true), static t => Agg(AggKind.Count, When(t, Col("S")), true),
         static t => Agg(AggKind.Count, ScalarExpr.NewFunction(ScalarFunction.Filter, ListModule.OfArray([Col("V"), t]), LogicalType.Unknown), true),
         static t => Agg(AggKind.Count, ScalarExpr.NewFunction(ScalarFunction.Filter, ListModule.OfArray([Col("L"), t]), LogicalType.Unknown), true),
+        // The other rows with a constant: 0 for a sum, for a count, the least and the greatest whatever it is.
+        static t => Agg(AggKind.SumOrNull, Wide(Else(t, Col("S"), LiteralValue.NewInt16(0)))), static t => Agg(AggKind.Sum, Else(t, Wide(Col("S")), LiteralValue.NewInt64(0))),
+        static t => Agg(AggKind.SumOrNull, Else(t, Lit(LiteralValue.NewInt32(1)), LiteralValue.NewInt32(0))), static t => Agg(AggKind.SumOrNull, Else(t, Col("M"), LiteralValue.NewDecimal(0))),
+        static t => Agg(AggKind.SumOrNull, Else(t, Halves(), LiteralValue.NewFloat64(0))), static t => Agg(AggKind.Count, Else(t, Col("V"), LiteralValue.NewString("x"))),
+        static t => Agg(AggKind.Count, Else(t, Col("S"), LiteralValue.NewInt16(0))),
+        static t => Agg(AggKind.Max, Else(t, Lit(LiteralValue.NewInt32(1)), LiteralValue.NewInt32(0))), static t => Agg(AggKind.Min, Else(t, Col("S"), LiteralValue.NewInt16(2))),
+        static t => Agg(AggKind.Max, Else(t, Col("L"), LiteralValue.NewInt64(-3))), static t => Agg(AggKind.Max, Else(t, Col("V"), LiteralValue.NewString("ab"))),
         // As LINQ writes them (`g.Where(p).Count()`, `g.Where(p).Sum(v)`).
         static t => Agg(AggKind.Len, ScalarExpr.NewFunction(ScalarFunction.Filter, ListModule.OfArray([Col("S"), t]), LogicalType.Unknown)),
         static t => Agg(AggKind.Sum, ScalarExpr.NewFunction(ScalarFunction.Filter, ListModule.OfArray([Col("S"), t]), LogicalType.Unknown)),
@@ -156,6 +169,11 @@ public sealed class CellTests
             Check(1, One(1), One(2));
             Check(1, One(1), One(2), Agg(AggKind.Count, When(Is(Col("I"), LiteralValue.NewInt32(3)), Col("S"))), Agg(AggKind.Len, null), Agg(AggKind.Median, Col("S")));
             Check(2, One(1), One(2), One(1, "S"), One(2, "S"));
+            // Other rows with 0 share it with those that have none; with another number in a sum, or in a mean, they are as they are.
+            ScalarExpr Other(int value, short other, AggKind kind) => Agg(kind, Else(Is(Col("I"), LiteralValue.NewInt32(value)), Col("S"), LiteralValue.NewInt16(other)));
+            Check(1, One(1), Other(2, 0, AggKind.SumOrNull));
+            Check(0, Other(1, 1, AggKind.SumOrNull), Other(2, 1, AggKind.SumOrNull));
+            Check(0, Other(1, 0, AggKind.Mean), Other(2, 0, AggKind.Mean));
             // Of other tests than equalities, of two values at once and lists: as they are.
             Check(0, [.. Enumerable.Range(0, 3).Select(static i => Agg(AggKind.Sum, When(ScalarExpr.NewBinary(BinaryOp.Gt, Col("I"), Lit(LiteralValue.NewInt32(i))), Col("S"))))]);
             Check(0, [.. Enumerable.Range(0, 3).Select(static i => Agg(AggKind.Sum, When(And(Is(Col("I"), LiteralValue.NewInt32(i)), Is(Col("I"), LiteralValue.NewInt32(1))), Col("S"))))]);

@@ -288,6 +288,8 @@ batches (`IBatchStream`), read by awaiting or by waiting.
     and a row finds its one state, that of its group and number (`Aggregation.Cells`). From two values of the same expressions on
     (`PlanBinder.CellTests`), for all aggregates but lists. A group has a cell for each value and one for all other rows; a table is full by its cells.
     What may fail on a row of another value (a checked cast) is left to the test.
+    With a constant for the other rows (`SUM(CASE WHEN m = 1 THEN x ELSE 0 END)`, `MAX(CASE .. THEN 1 ELSE 0 END)`, `COUNT` too) it is the same, the constant put in at the end
+    where the group has more rows than the cell; not for means, for sums of another constant than 0, nor for the extremes of floating values.
   * Groups that must come in order of first appearance are put in it at the end: each thread knows the place of the first row of its
     groups, and a merge keeps the lesser. Rows only partitioned keep their places too.
   * One thread runs a distinct that keeps the first of equal rows, and a stage over a few rows.

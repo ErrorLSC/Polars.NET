@@ -169,6 +169,8 @@ internal sealed partial class PlanBinder
                     return Known(ofCell);
                 case var _ when cells?.Distinct(e, Map) is { } distinct:
                     return distinct;
+                case var _ when cells?.WithOthers(e, Map) is { } withOthers:
+                    return withOthers;
                 // The least and the greatest of a group's distinct values are those of all its values.
                 case var _ when ExtremeOfDistinct(e) is { } ofAll:
                     return Map(ofAll);
