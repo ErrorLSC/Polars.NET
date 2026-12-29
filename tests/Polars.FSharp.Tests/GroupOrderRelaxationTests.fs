@@ -151,3 +151,44 @@ module GroupOrderRelaxationTests =
         // A join a relaxation freed keeps its order again where a later plan observes it.
         let freed = LogicalPlan.Join(scan, rightScan, [ col "k" ], [ col "rk" ], JoinKind.Inner, None, JoinKeyCoalescing.Default, false, false)
         Assert.Equal<bool list>([ true ], joinFlags (GroupOrderRelaxation.apply freed))
+
+    /// Behind each left row come its matches in the right's order: of groups by the join's key there is one at most.
+    [<Fact>]
+    let ``The right side of a join keeps an order only among the matches of a row`` () =
+        let join kind left right key = LogicalPlan.Join(left, right, [ col "k" ], [ col key ], kind, Some "_right", JoinKeyCoalescing.Default, false, true)
+        let groups = groupBy scan [ "s", sum ]
+        let flags plan = groupFlags (GroupOrderRelaxation.apply plan)
+        for kind in [ JoinKind.Inner; JoinKind.Left ] do
+            Assert.Equal<bool list>([ false ], flags (join kind scan groups "k"))
+            // Several groups may have one sum.
+            Assert.Equal<bool list>([ true ], flags (join kind scan groups "s"))
+            // The left's order is that of the rows.
+            Assert.Equal<bool list>([ true; false ], flags (join kind groups groups "k"))
+            // Sorted by the left's key, which no two rows of the join have both: nothing is left to tie.
+            Assert.Equal<bool list>([ false; false ], flags (LogicalPlan.Sort(join kind groups groups "k", [ asc "k" ])))
+            Assert.Equal<bool list>([ true; false ], flags (LogicalPlan.Sort(join kind groups groups "k", [ asc "s" ])))
+            // The right's column of that name is not the left's.
+            Assert.Equal<bool list>([ true; false ], flags (LogicalPlan.Sort(join kind groups groups "k", [ asc "k_right" ])))
+        // The rows of a full join that met none come in the right's order.
+        Assert.Equal<bool list>([ true ], flags (join JoinKind.Full scan groups "k"))
+
+    [<Fact>]
+    let ``Distinct rows matched by all their columns keep no order`` () =
+        let distinct columns = LogicalPlan.Distinct(LogicalPlan.Project(scan, columns |> List.map (fun c -> c, col c)), None, DistinctKeep.First, true)
+        let keeps right =
+            match GroupOrderRelaxation.apply (LogicalPlan.Join(scan, right, [ col "k" ], [ col "k" ], JoinKind.Inner, Some "_right", JoinKeyCoalescing.Default, false, true)) with
+            | LogicalPlan.Join(_, LogicalPlan.Distinct(_, _, _, maintain), _, _, _, _, _, _, _) -> maintain
+            | _ -> failwith "no distinct rows"
+        Assert.False(keeps (distinct [ "k" ]))
+        Assert.True(keeps (distinct [ "k"; "v" ]))
+
+    /// What the readers of a shared subplan observe is what one of them does.
+    [<Fact>]
+    let ``Shared groups keep the order that one of their readers observes`` () =
+        let shared = LogicalPlan.Shared(1, groupBy scan [ "s", sum ])
+        let join left = LogicalPlan.Join(left, shared, [ col "k" ], [ col "k" ], JoinKind.Inner, Some "_right", JoinKeyCoalescing.Default, false, true)
+        let flags plan = groupFlags (GroupOrderRelaxation.apply plan)
+        Assert.Equal<bool list>([ false; false ], flags (join (join scan)))
+        Assert.Equal<bool list>([ true; true ], flags (join shared))
+        // By the key, and by the key and the sum: groups of either are one at most.
+        Assert.Equal<bool list>([ false; false ], flags (join (LogicalPlan.Project(LogicalPlan.Sort(shared, [ asc "s"; asc "k" ]), [ "k", col "k" ]))))

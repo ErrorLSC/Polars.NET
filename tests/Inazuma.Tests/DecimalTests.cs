@@ -598,6 +598,51 @@ public sealed class DecimalTests
         Assert.Equal([(BigInteger)150, (BigInteger)300], given[1]);
     }
 
+    /// <summary>
+    /// .NET's decimals are of 18 places, whatever the column has: what is computed with fewer (its values, sums, doubles) is what those give, and fails where those have no room.
+    /// </summary>
+    [Fact]
+    public void NumbersGivenMorePlacesThanTheyNeed_AreWhatTheyAreWithThem()
+    {
+        (string, IArrowType)[] columns = [("q", Int64Type.Default), ("p", new Decimal128Type(7, 2)), ("t", new Decimal128Type(15, 2)), ("b", BooleanType.Default)];
+        static ScalarExpr Wide(ScalarExpr e) => Cast(e, Type(38, 18), true);
+        static ScalarExpr Sum(ScalarExpr e, AggKind? kind = null) => ScalarExpr.NewAggregation(kind ?? AggKind.Sum, Microsoft.FSharp.Core.FSharpOption<ScalarExpr>.Some(e), false);
+        static ScalarExpr Double(ScalarExpr e) => ScalarExpr.NewFunction(ScalarFunction.DecimalToFloating, ListModule.OfArray([e]), LogicalTypes.Float64);
+        ScalarExpr q = Wide(Col("q")), p = Wide(Col("p")), t = Wide(Col("t")), one = Dec(1.000m);
+        ScalarExpr times = Bin(BinaryOp.Multiply, q, p), less = Bin(BinaryOp.Multiply, p, Bin(BinaryOp.Subtract, Wide(one), p)), taxed = Bin(BinaryOp.Multiply, less, Bin(BinaryOp.Add, Wide(one), t));
+        ScalarExpr some = ScalarExpr.NewConditional(Col("b"), less, Wide(Dec(0m)));
+        BigInteger unit = BigInteger.Pow(10, 18);
+        for (int round = 0; round < 40; round++)
+        {
+            Random random = new(round);
+            object?[][] rows = [.. Enumerable.Range(0, random.Next(1, 200)).Select(_ => (object?[])
+            [
+                random.Next(9) == 0 ? null : (BigInteger)random.NextInt64(-100_000, 100_000),
+                random.Next(9) == 0 ? null : (BigInteger)random.Next(-9_999_999, 9_999_999),
+                random.Next(9) == 0 ? null : (BigInteger)random.NextInt64(-1000, round % 2 == 0 ? 1000 : 99_999_999),
+                random.Next(9) == 0 ? null : random.Next(2) == 0,
+            ])];
+            // The oracle: with 18 places all the way.
+            static BigInteger? Q(object?[] r) => r[0] is BigInteger v ? v * BigInteger.Pow(10, 18) : null;
+            static BigInteger? Cents(object? v) => v is BigInteger n ? n * BigInteger.Pow(10, 16) : null;
+            BigInteger? Times(object?[] r) => Q(r) * Cents(r[1]) / unit;
+            BigInteger? Less(object?[] r) => Cents(r[1]) * (unit - Cents(r[1])) / unit;
+            BigInteger? Taxed(object?[] r) => Less(r) * (unit + Cents(r[2])) / unit;
+            BigInteger Total(Func<object?[], BigInteger?> value) => rows.Aggregate(BigInteger.Zero, (sum, r) => sum + (value(r) ?? 0));
+            List<object?[]> values = OnRows(columns, rows, scan => Project(scan, ("a", times), ("b", less), ("c", taxed)));
+            Assert.Equal(rows.Select(r => (Times(r), Less(r), Taxed(r))), values.Select(static r => ((BigInteger?)r[0], (BigInteger?)r[1], (BigInteger?)r[2])));
+            object?[] sums = OnRows(columns, rows, scan => Project(scan, ("a", Sum(times)), ("b", Sum(less)), ("c", Sum(taxed)), ("d", Sum(some)), ("e", Sum(times, AggKind.SumOrNull)), ("f", Sum(q)))).Single();
+            Assert.Equal([Total(Times), Total(Less), Total(Taxed), Total(r => r[3] is true ? Less(r) : 0), rows.Any(r => Times(r) is not null) ? Total(Times) : null, Total(Q)], sums);
+        }
+        // Room for 38 digits with the 18 places: 10^20 has none.
+        object?[][] edge = [[BigInteger.Pow(10, 17), (BigInteger)99_999, null, true]], beyond = [[BigInteger.Pow(10, 17), (BigInteger)100_000, null, true]];
+        Assert.Equal(BigInteger.Pow(10, 33) * 99_999, OnRows(columns, edge, scan => Project(scan, ("a", Sum(times)))).Single()[0]);
+        foreach (ScalarExpr e in (ScalarExpr[])[times, Sum(times), Double(times), Bin(BinaryOp.Gt, times, Dec(0m))])
+            Assert.StartsWith("100000000000000000 * 1000.00 has more than the 38 digits a decimal holds at 18 decimal places", Assert.Throws<OverflowException>(() => OnRows(columns, beyond, scan => Project(scan, ("a", e)))).Message);
+        // Two that have it, whose sum has not.
+        Assert.Throws<OverflowException>(() => OnRows(columns, [edge[0], edge[0]], scan => Project(scan, ("a", Sum(times)))));
+    }
+
     [Fact]
     public void WhatIsRefused_IsNamedOnce_AllOfIt()
     {

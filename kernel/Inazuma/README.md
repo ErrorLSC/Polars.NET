@@ -229,6 +229,8 @@ batches (`IBatchStream`), read by awaiting or by waiting.
 * **Digits are proved when the plan is bound** where they can be: each decimal register knows how many digits its values
   have at most. A cast that changes no value is left out, so a product widened to the places of both operands is the
   product of the unscaled values, and a step that cannot fail needs no guard.
+* **Decimals are computed with the places they need**, not with those the plan gives them (18 for .NET's): sums, differences and products of
+  numbers with fewer, the sums of a group too, are the same numbers with the zeros left out, and fail where those would have had no room.
 * **A count that is checked** (`CountCheckStep`) fails with the check's own error. That of a subquery's one row is checked
   whenever the plan runs: its pipeline is not spared where a join on its way has no rows to match (`Pipeline.ChecksOneRow`).
 * **Constants** (`0.06 - 0.01`, a cast literal, a date moved by an interval) are computed when the plan is bound

@@ -243,6 +243,13 @@ internal sealed partial class PlanBinder
                     return Listed(rows, e);
                 case ScalarExpr.Aggregation { kind.IsList: true, isDistinct: false, expr.Value: var written } when BySteps(written) is { } rows:
                     return Listed(rows, e);
+                // A sum of numbers with fewer places than the plan gives them, given those behind it.
+                case ScalarExpr.Aggregation { kind: { IsSum: true } or { IsSumOrNull: true }, isDistinct: false, expr.Value: var added } sum
+                    when input.Expressions.WithFewerPlaces(added, input.Scope, node) is { } fewer && input.Expressions.TypeOf(sum, input.Scope, node) is { } wanted:
+                {
+                    var read = (ScalarExpr.Aggregation)ScalarExpr.NewAggregation(sum.kind, FSharpOption<ScalarExpr>.Some(fewer), false);
+                    return input.Expressions.Aggregate(read, input.Scope, node, sum) is { } narrow ? ScalarExpr.NewCast(Known(narrow), LogicalType.NewArrow(wanted), true) : Failed(e);
+                }
                 case ScalarExpr.Aggregation a:
                     return input.Expressions.Aggregate(a, input.Scope, node) is { } aggregate ? Known(aggregate) : Failed(e);
                 // (A list over steps that are not built, or in an order that is not: by keys after rows were left out by their number.)

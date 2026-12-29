@@ -9,6 +9,7 @@ using Polars.Tpcds;
 //   rows  [Q1,Q2]    the rows of both against DuckDB's
 //   time  [Q1,Q2]    both timed, in turn, planned anew by every run (SECS a query, 3)
 //   plan  [Q1,Q2]    both plans written to OUT, a file each
+// ONLY=linq|sql: `time` runs that one alone (to profile it).
 // TPCDS_DATA: the folder of the tables; TPCDS_TEXTS that of the texts.
 
 string mode = args.Length > 0 ? args[0] : "time";
@@ -17,6 +18,7 @@ string texts = Environment.GetEnvironmentVariable("TPCDS_TEXTS")!;
 double seconds = double.Parse(Environment.GetEnvironmentVariable("SECS") ?? "3", CultureInfo.InvariantCulture);
 SqlCatalog catalog = new();
 foreach (string path in Directory.GetFiles(TpcdsData.DataDir, "*.parquet")) catalog.Add(Path.GetFileNameWithoutExtension(path), Query.ScanParquet(path));
+string? only = Environment.GetEnvironmentVariable("ONLY");
 double logs = 0;
 double linqTotal = 0, sqlTotal = 0;
 int timed = 0;
@@ -48,8 +50,8 @@ foreach (TpcdsCase query in cases)
                 Stopwatch all = Stopwatch.StartNew();
                 while (all.Elapsed.TotalSeconds < seconds || linq.Count < 5)
                 {
-                    linq.Add(Timed(() => query.Drain()));
-                    sql.Add(Timed(() => Drain(catalog.Query(text))));
+                    linq.Add(only == "sql" ? 1 : Timed(() => query.Drain()));
+                    sql.Add(only == "linq" ? 1 : Timed(() => Drain(catalog.Query(text))));
                 }
                 (double l, double s) = (Best(linq), Best(sql));
                 Console.WriteLine($"{query.Name,-5} linq {l,8:F1} ms   sql {s,8:F1} ms   {l / s:F2}");

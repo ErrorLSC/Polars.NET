@@ -44,6 +44,9 @@ internal sealed partial class ExpressionBinder
         public DecimalOperand Bound => new(Register, Scale);
     }
 
+    /// <summary>Sums, differences and products as operands, bound once each for the rows of a branch: a chain of thousands is asked for again at each of its steps.</summary>
+    private readonly Dictionary<ScalarExpr, List<Operand>> _operands = [];
+
     /// <summary>The digits an integer type's values may have, or 0 for another type.</summary>
     private static int IntegerDigits(IArrowType type) => type is IntegerType integer ? ArrowWidening.Digits(integer) : 0;
 
@@ -134,11 +137,12 @@ internal sealed partial class ExpressionBinder
         }
     }
 
-    private int Arithmetic(ScalarExpr e, DecimalOp op, ScalarExpr left, ScalarExpr right, Decimal128Type type, string node)
+    private int Arithmetic(ScalarExpr e, DecimalOp op, ScalarExpr left, ScalarExpr right, Decimal128Type type, string node) =>
+        Operands(op, left, right, node) is var (l, r) ? Arithmetic(e, op, l, r, type, node) : None;
+
+    // (`written`: the places the plan gives the result, where those of the type are fewer.)
+    private int Arithmetic(ScalarExpr e, DecimalOp op, Operand l, Operand r, Decimal128Type type, string node, int written = 0)
     {
-        // Both, so that what either refuses is named.
-        Operand? first = AsOperand(left, node), second = AsOperand(right, node);
-        if (first is not { } l || second is not { } r) return None;
         int moved = type.Scale - l.Scale - r.Scale;
         // What is left of a division has at least the places of both operands (which may have fewer than their types say).
         if (op == DecimalOp.Remainder && type.Scale < Math.Max(l.Scale, r.Scale)) return None;
@@ -149,8 +153,68 @@ internal sealed partial class ExpressionBinder
             DecimalOp.Divide => l.Digits + type.Scale + r.Scale - l.Scale, // at most the dividend: the divisor is 1 or more
             _ => Math.Max(l.Digits + type.Scale - l.Scale, r.Digits + type.Scale - r.Scale) + 1,
         };
-        return Failing(e, type, [l.Register, r.Register], true, digits > DecimalMath.MaxDigits, digits, node,
-            (target, active, shown) => new DecimalStep(target, op, l.Bound, r.Bound, type.Scale, active!, shown));
+        written = Math.Max(written, type.Scale);
+        return Failing(e, type, [l.Register, r.Register], true, digits + written - type.Scale > DecimalMath.MaxDigits, digits, node,
+            (target, active, shown) => new DecimalStep(target, op, l.Bound, r.Bound, type.Scale, written, active!, shown));
+    }
+
+    /// <summary>What an operation takes; null when it does not have both. A constant is without the zeros it ends in: beside the places a sum has anyway they are no gain.</summary>
+    private (Operand Left, Operand Right)? Operands(DecimalOp op, ScalarExpr left, ScalarExpr right, string node)
+    {
+        bool trims = op is DecimalOp.Add or DecimalOp.Subtract or DecimalOp.Multiply;
+        bool isFirstConstant = trims && Constant.Of(left) is not null;
+        // Both, so that what either refuses is named.
+        Operand? first = isFirstConstant ? null : AsOperand(left, node);
+        Operand? second = AsOperand(trims ? Trimmed(right, op == DecimalOp.Multiply ? 0 : first?.Scale ?? DecimalMath.MaxDigits) : right, node);
+        if (isFirstConstant) first = AsOperand(Trimmed(left, op == DecimalOp.Multiply ? 0 : second?.Scale ?? DecimalMath.MaxDigits), node);
+        return first is { } l && second is { } r ? (l, r) : null;
+    }
+
+    /// <summary>A constant without the zeros it ends in, with <paramref name="least"/> places at least; any other expression as it is.</summary>
+    private static ScalarExpr Trimmed(ScalarExpr e, int least)
+    {
+        if (Constant.Of(e) is not { Type: Decimal128Type { Scale: > 0 } type, Value: { } value }) return e;
+        int places = Math.Max(Math.Min(least, type.Scale), PlacesOf(value, type.Scale));
+        return places == type.Scale ? e : ScalarExpr.NewCast(e, LogicalType.NewArrow(new Decimal128Type(Math.Max(1, DecimalMath.Digits(value / PowersOfTen.Int128s[type.Scale - places])), places)), true);
+    }
+
+    /// <summary>The places an unscaled value of <paramref name="scale"/> places needs: those before the zeros it ends in.</summary>
+    private static int PlacesOf(Int128 value, int scale)
+    {
+        if (value == 0) return 0;
+        for (; scale > 0 && value % 10 == 0; scale--) value /= 10;
+        return scale;
+    }
+
+    /// <summary>The places the values of a decimal or an integer are known to need: often fewer than its type has. Null for another type.</summary>
+    private int? Places(ScalarExpr e)
+    {
+        Depth.check();
+        if (Constant.Of(e) is { Type: Decimal128Type { Scale: >= 0 and var given }, Value: var known }) return PlacesOf(known ?? 0, given);
+        if (TypeOf(e) is not { } type || !IsExact(type)) return null;
+        if (type is not Decimal128Type { Scale: var scale }) return 0;
+        int? needed = e switch
+        {
+            ScalarExpr.Cast c => Places(c.expr),
+            ScalarExpr.Unary { op: { IsNegate: true } or { IsAbs: true } } u => Places(u.expr),
+            ScalarExpr.Binary b when b.op.IsAdd || b.op.IsSubtract => Places(b.left) is { } l && Places(b.right) is { } r ? Math.Max(l, r) : null,
+            ScalarExpr.Binary { op.IsMultiply: true } b => Places(b.left) + Places(b.right),
+            ScalarExpr.Conditional c => Places(c.ifTrue) is { } l && Places(c.ifFalse) is { } r ? Math.Max(l, r) : null,
+            _ => null,
+        };
+        return Math.Min(scale, needed ?? scale);
+    }
+
+    /// <summary>
+    /// What a sum adds up instead of <paramref name="value"/>: the same numbers with the places they need, where the plan gives them more
+    /// (.NET's decimals are of 18). Null where it does not.
+    /// </summary>
+    public ScalarExpr? WithFewerPlaces(ScalarExpr value, Scope scope, string node)
+    {
+        if (InRegisters(value, scope, node) is not { } e || TypeOf(e) is not Decimal128Type { Scale: >= 0 } type || Places(e) is not { } places || places >= type.Scale) return null;
+        return With(value, LogicalType.NewArrow(new Decimal128Type(DecimalMath.MaxDigits, places)));
+
+        static ScalarExpr With(ScalarExpr e, LogicalType type) => e is ScalarExpr.Conditional c ? ScalarExpr.NewConditional(c.test, With(c.ifTrue, type), With(c.ifFalse, type)) : ScalarExpr.NewCast(e, type, false);
     }
 
     /// <summary>
@@ -166,6 +230,24 @@ internal sealed partial class ExpressionBinder
             {
                 if (AsOperand(cast.expr, node) is not { } inner) return null;
                 if (type.Scale >= inner.Scale && inner.Digits + type.Scale - inner.Scale <= type.Precision) return inner;
+            }
+            // Arithmetic with more places than its operands have: with theirs alone, the same number.
+            else if (e is ScalarExpr.Binary { op: var o } b && (o.IsAdd || o.IsSubtract || o.IsMultiply) && TypeOf(e) is Decimal128Type { Scale: > 0 } wide && IsExact(TypeOf(b.left)) && IsExact(TypeOf(b.right)))
+            {
+                foreach (Operand held in _operands.GetValueOrDefault(e) ?? [])
+                {
+                    if (_registers[held.Register].Under is not { } under || under.Covers(_guard)) return held;
+                }
+                DecimalOp op = o.IsAdd ? DecimalOp.Add : o.IsSubtract ? DecimalOp.Subtract : DecimalOp.Multiply;
+                if (Operands(op, b.left, b.right, node) is not var (l, r)) return null;
+                int places = op == DecimalOp.Multiply ? l.Scale + r.Scale : Math.Max(l.Scale, r.Scale);
+                bool isNarrower = places < wide.Scale;
+                int made = isNarrower ? Arithmetic(e, op, l, r, new(DecimalMath.MaxDigits, places), node, wide.Scale) : Bind(e, node);
+                if (made == None) return null;
+                Operand operand = new(made, isNarrower ? places : wide.Scale, _registers[made].Digits);
+                if (_operands.TryGetValue(e, out List<Operand>? others)) others.Add(operand);
+                else _operands.Add(e, [operand]);
+                return operand;
             }
             else if (TypeOf(e) is { } integer && IntegerDigits(integer) is > 0 and var digits)
             {

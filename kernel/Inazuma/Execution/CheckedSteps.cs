@@ -8,6 +8,7 @@ using Kaminari.Sazanami.Arrow.TypeSystem;
 using Kaminari.Sazanami.Blocks;
 using Kaminari.Sazanami.Expressions;
 using Kaminari.Sazanami.Filters;
+using Kaminari.Sazanami.Kernels;
 using Kaminari.Sazanami.Marshalling;
 using Kaminari.Sazanami.Text;
 
@@ -244,21 +245,29 @@ internal enum DecimalOp
 /// <summary>An operand of decimal arithmetic: a register of decimals of <paramref name="Scale"/> places.</summary>
 internal readonly record struct DecimalOperand(int Register, int Scale);
 
-/// <summary>Decimal arithmetic with a result of <paramref name="scale"/> places and 38 digits.</summary>
-internal sealed unsafe class DecimalStep(int target, DecimalOp op, DecimalOperand left, DecimalOperand right, int scale, ActiveRows active, ScalarExpr shown) : CheckedStep(target, active, shown)
+/// <summary>
+/// Decimal arithmetic with a result of <paramref name="scale"/> places and 38 digits; one of fewer places than the <paramref name="written"/> ones (the digits
+/// left out are zeros) fails where it had more than 38 with those.
+/// </summary>
+internal sealed unsafe class DecimalStep(int target, DecimalOp op, DecimalOperand left, DecimalOperand right, int scale, int written, ActiveRows active, ScalarExpr shown) : CheckedStep(target, active, shown)
 {
     protected override int[] Inputs => [left.Register, right.Register];
 
     protected override ColumnBlock Compute(Worker worker, out ulong* failed)
     {
         ref ColumnBlock a = ref worker.Registers[left.Register], b = ref worker.Registers[right.Register];
-        return op switch
+        ColumnBlock made = op switch
         {
             DecimalOp.Multiply => DecimalBlocks.Multiply(ref a, ref b, scale - left.Scale - right.Scale, worker.Scratch, out failed),
             DecimalOp.Divide => DecimalBlocks.Divide(ref a, ref b, scale + right.Scale - left.Scale, worker.Scratch, out failed),
             DecimalOp.Remainder => Remainder(ref a, ref b, worker.Scratch, out failed),
             _ => DecimalBlocks.Add(ref a, scale - left.Scale, ref b, scale - right.Scale, op == DecimalOp.Subtract, worker.Scratch, out failed),
         };
+        if (written == scale) return made;
+        ColumnBlock result = DecimalBlocks.Rescale(ref made, 0, DecimalMath.MaxDigits - (written - scale), worker.Scratch, out ulong* beyond);
+        if (failed == null) failed = beyond;
+        else if (beyond != null) Masks.Or(new(failed, Masks.Words(worker.Length)), new(beyond, Masks.Words(worker.Length)));
+        return result;
     }
 
     // No row fails: what is left has no more digits than the operands. Computed at the places of the operand with more of them, then brought to the result's.
@@ -272,7 +281,7 @@ internal sealed unsafe class DecimalStep(int target, DecimalOp op, DecimalOperan
     protected override string Failure(Worker worker, int row)
     {
         string sign = op switch { DecimalOp.Add => "+", DecimalOp.Subtract => "-", DecimalOp.Multiply => "*", DecimalOp.Remainder => "%", _ => "/" };
-        return $"{Text(worker, left.Register, left.Scale, row)} {sign} {Text(worker, right.Register, right.Scale, row)} has more than the 38 digits a decimal holds at {scale} decimal places";
+        return $"{Text(worker, left.Register, left.Scale, row)} {sign} {Text(worker, right.Register, right.Scale, row)} has more than the 38 digits a decimal holds at {written} decimal places";
     }
 }
 

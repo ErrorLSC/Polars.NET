@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Numerics;
 using System.Text;
+using Kaminari.Sazanami.Kernels;
 using Kaminari.Sazanami.Text;
 
 namespace Sazanami.Tests;
@@ -33,6 +34,31 @@ public class FastDoubleTests
         "+1.5", "-.5", "5.", "1.e5", "00.5", "007", "1E5", "1.5e+3", "1.5E-3", "1e0001", "0.0000000000000000000000000000000001e40",
         "4.35", "4.35e10", "92233720368547758079223372036854775807", "2.718281828459045235360287471352662497757",
     ];
+
+    [Fact]
+    public void Decimals_AreRoundedAsTheirTexts()
+    {
+        Random random = new(11);
+        int undecided = 0;
+        for (int round = 0; round < 200_000; round++)
+        {
+            // Some of any size, some halfway between two doubles (or floats), or one off it, and times a power of ten.
+            Int128 value = random.Next(4) switch
+            {
+                0 => new Int128((ulong)random.NextInt64(), (ulong)random.NextInt64(long.MinValue, long.MaxValue)) >> random.Next(127),
+                1 => (Int128)((1L << 53) + random.Next(9)) << random.Next(70),
+                2 => (Int128)((1L << 24) + random.Next(9)) << random.Next(100),
+                _ => (Int128)random.NextInt64(1L << random.Next(1, 63)) * PowersOfTen.Int128s[random.Next(18)],
+            } + random.Next(-1, 2);
+            if (random.Next(2) == 0) value = -value;
+            int scale = random.Next(3) == 0 ? 0 : random.Next(39);
+            string text = $"{value}E-{scale}";
+            if (FastDouble.TryOfDecimal(value, scale, out double wide)) Assert.Equal(BitConverter.DoubleToInt64Bits(double.Parse(text, CultureInfo.InvariantCulture)), BitConverter.DoubleToInt64Bits(wide));
+            else undecided++;
+            if (FastDouble.TryOfDecimal(value, scale, out float narrow)) Assert.Equal(BitConverter.SingleToInt32Bits(float.Parse(text, CultureInfo.InvariantCulture)), BitConverter.SingleToInt32Bits(narrow));
+        }
+        Assert.InRange(undecided, 1, 40_000);
+    }
 
     [Fact]
     public void HardCases_AreTheRuntimesBitForBit()

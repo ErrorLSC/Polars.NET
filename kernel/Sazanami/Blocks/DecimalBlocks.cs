@@ -545,25 +545,34 @@ internal static unsafe class DecimalBlocks
         Exact(values, scale, target);
         return result;
 
-        // As text, whose parsing rounds once whatever the digits.
-        [SkipLocalsInit] // only the bytes written are read
         static void Exact(ReadOnlySpan<Int128> values, int scale, T* target)
         {
-            Span<byte> text = stackalloc byte[DecimalText.MaxFormatBytes];
             for (int i = 0; i < values.Length; i++)
             {
-                ReadOnlySpan<byte> digits = text[..DecimalText.Format(values[i], scale, false, text)];
                 if (typeof(T) == typeof(double))
                 {
-                    FastDouble.TryParse(digits, out double value);
-                    target[i] = T.CreateTruncating(value);
+                    target[i] = FastDouble.TryOfDecimal(values[i], scale, out double value) ? T.CreateTruncating(value) : OfText(values[i], scale);
                 }
                 else
                 {
-                    FastDouble.TryParse(digits, out float value);
-                    target[i] = T.CreateTruncating(value);
+                    target[i] = FastDouble.TryOfDecimal(values[i], scale, out float value) ? T.CreateTruncating(value) : OfText(values[i], scale);
                 }
             }
+        }
+
+        // As text, whose parsing rounds once whatever the digits.
+        [MethodImpl(MethodImplOptions.NoInlining), SkipLocalsInit] // only the bytes written are read
+        static T OfText(Int128 value, int scale)
+        {
+            Span<byte> text = stackalloc byte[DecimalText.MaxFormatBytes];
+            ReadOnlySpan<byte> digits = text[..DecimalText.Format(value, scale, false, text)];
+            if (typeof(T) == typeof(double))
+            {
+                FastDouble.TryParse(digits, out double wide);
+                return T.CreateTruncating(wide);
+            }
+            FastDouble.TryParse(digits, out float narrow);
+            return T.CreateTruncating(narrow);
         }
     }
 

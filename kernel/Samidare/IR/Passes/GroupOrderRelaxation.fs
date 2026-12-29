@@ -16,8 +16,10 @@ open Kaminari.Samidare.IR
 ///   keys leaves its groups' order unobserved. A window of order-free aggregations or of a rank that gives ties one
 ///   rank reads no order at all.
 /// - The inputs of a join, union or order-free grouping-sets node whose own order is not observed.
-/// - A shared subplan none of whose consumers observes its order.
+/// - A shared subplan, as far as none of its consumers observes its order.
 /// - With unstable sorts allowed (the query's optimization option), the input of any sort.
+/// - The right side of an inner or left join whose rows are unique on the join's keys (groups by them, distinct ones):
+///   its order is observed only among the matches of one left row, of which there is one at most.
 /// - The right side of a semi or anti join (an EXISTS / IN subquery): only which keys it holds is observed.
 /// - A Distinct whose order is not observed. Its input is freed too when the kept row cannot depend on order
 ///   (whole-row distinct, or keep Any / None).
@@ -32,7 +34,7 @@ module internal GroupOrderRelaxation =
         | Ordered
         /// Only the rows themselves are observed, not their order.
         | Unordered
-        /// The rows are sorted by these columns: their order is not observed when the rows are unique on them.
+        /// Their order is observed only among rows equal on these columns (by which they are sorted, or matched): not at all when the rows are unique on them.
         | SortedBy of columns: Set<string>
 
     /// The output column of a group key, when it is a plain or aliased column.
@@ -149,6 +151,22 @@ module internal GroupOrderRelaxation =
         else
             traced
 
+    /// What two consumers of the same rows observe together: two that sort, the order among rows equal on the columns both sort by.
+    let private bothNeeds (one: OrderNeed) (other: OrderNeed) =
+        match one, other with
+        | OrderNeed.Unordered, need
+        | need, OrderNeed.Unordered -> need
+        | OrderNeed.SortedBy a, OrderNeed.SortedBy b -> OrderNeed.SortedBy(Set.intersect a b)
+        | _ -> OrderNeed.Ordered
+
+    /// Whether nothing observes the order of a Distinct's rows: no two are equal on columns that hold those it goes by.
+    let private isUnobservedDistinct (need: OrderNeed) (input: LogicalPlan) (subset: string list option) =
+        match need with
+        | OrderNeed.Ordered -> false
+        | OrderNeed.Unordered -> true
+        | OrderNeed.SortedBy columns ->
+            subset |> Option.defaultWith (fun () -> (SchemaInference.inferPlanSchema input).ColumnNames) |> List.forall columns.Contains
+
     /// What one run over a plan knows and collects.
     type private RelaxRun =
         {
@@ -158,10 +176,10 @@ module internal GroupOrderRelaxation =
             /// A grouping on constants has one group, so its order is not observed. Only with column statistics: it
             /// frees the join order beneath, and with fixed selectivities reordering such a query can make it slower.
             RelaxConstantGroups: bool
-            /// Shared subplans known to have no consumer observing their order.
-            FreeShared: Set<int>
-            /// For each Shared id met, whether every occurrence so far left its order unobserved.
-            SharedUnobserved: Dictionary<int, bool>
+            /// What the consumers of each Shared subplan observe together, as the run before found it; of one missing, its order.
+            SharedNeeds: Map<int, OrderNeed>
+            /// What the occurrences of each Shared id met so far observe together.
+            FoundNeeds: Dictionary<int, OrderNeed>
             /// The Shared subplans relaxed, by id.
             Relaxed: Dictionary<int, LogicalPlan>
         }
@@ -260,16 +278,15 @@ module internal GroupOrderRelaxation =
                     OrderNeed.Ordered
             LogicalPlan.GroupingSets(relax inputNeed input, { spec with MaintainOrder = keepsOrder })
 
-        // Every occurrence gets the same need, so all stay equal: free only when no consumer observes the order.
+        // Every occurrence gets the same need, that of all its consumers, so all stay equal.
         | LogicalPlan.Shared(id, input) ->
-            let unobserved = need = OrderNeed.Unordered
-            match run.SharedUnobserved.TryGetValue id with
-            | true, soFar -> run.SharedUnobserved.[id] <- soFar && unobserved
-            | _ -> run.SharedUnobserved.[id] <- unobserved
+            match run.FoundNeeds.TryGetValue id with
+            | true, soFar -> run.FoundNeeds.[id] <- bothNeeds soFar need
+            | _ -> run.FoundNeeds.[id] <- need
             match run.Relaxed.TryGetValue id with
             | true, relaxed -> relaxed
             | _ ->
-                let relaxed = LogicalPlan.Shared(id, relax (if run.FreeShared.Contains id then OrderNeed.Unordered else OrderNeed.Ordered) input)
+                let relaxed = LogicalPlan.Shared(id, relax (run.SharedNeeds.TryFind id |> Option.defaultValue OrderNeed.Ordered) input)
                 run.Relaxed.[id] <- relaxed
                 relaxed
 
@@ -280,7 +297,7 @@ module internal GroupOrderRelaxation =
             run.UnorderedJoins.Add join |> ignore
             join
 
-        | LogicalPlan.Distinct(input, subset, keep, maintainOrder) when need = OrderNeed.Unordered ->
+        | LogicalPlan.Distinct(input, subset, keep, _) when isUnobservedDistinct need input subset ->
             let keptRowIgnoresOrder =
                 subset.IsNone
                 || (match keep with
@@ -291,6 +308,18 @@ module internal GroupOrderRelaxation =
             let inputNeed = if keptRowIgnoresOrder then OrderNeed.Unordered else OrderNeed.Ordered
             LogicalPlan.Distinct(relax inputNeed input, subset, keep, false)
 
+        // The left rows in their order, and behind each its matches in the right's: that order is observed only among the right rows of one key.
+        // (Rows equal on a consumer's columns are of left rows equal on those that are the left's.)
+        | LogicalPlan.Join(left, right, leftOn, rightOn, (JoinKind.Inner | JoinKind.Left as how), suffix, coalescing, nullsEqual, _) when not rightOn.IsEmpty ->
+            let keys = rightOn |> List.choose (function ScalarExpr.Column name -> Some name | _ -> None) |> Set.ofList
+            let leftNeed =
+                match need with
+                | OrderNeed.SortedBy columns ->
+                    let own = (SchemaInference.inferPlanSchema left).ColumnNames |> Set.ofList
+                    OrderNeed.SortedBy(Set.intersect columns own)
+                | _ -> OrderNeed.Ordered
+            LogicalPlan.Join(relax leftNeed left, relax (OrderNeed.SortedBy keys) right, leftOn, rightOn, how, suffix, coalescing, nullsEqual, true)
+
         // The join's order is observed: it keeps it (a pass may have cleared it on a plan where it was not).
         | LogicalPlan.Join(left, right, leftOn, rightOn, how, suffix, coalescing, nullsEqual, _) ->
             LogicalPlan.Join(relax OrderNeed.Ordered left, relax OrderNeed.Ordered right, leftOn, rightOn, how, suffix, coalescing, nullsEqual, true)
@@ -299,23 +328,22 @@ module internal GroupOrderRelaxation =
 
     /// Relaxes the order guarantees that the plan's consumers cannot observe. The plan's own rows are observed
     /// in order (a single row of order-free aggregates aside).
-    /// Runs until the shared subplans known to be free stop growing: freeing one can free another nested in it.
+    /// Runs until what is known of the shared subplans' consumers stays as it is: freeing one can free another nested in it.
     let private relaxToFixpoint (allowUnstableSort: bool) (relaxConstantGroups: bool) (rootNeed: OrderNeed) (plan: LogicalPlan) =
-        let rec loop (free: Set<int>) =
+        let rec loop (needs: Map<int, OrderNeed>) =
             let run =
                 {
                     UnorderedJoins = HashSet<LogicalPlan>(HashIdentity.Reference)
                     AllowUnstableSort = allowUnstableSort
                     RelaxConstantGroups = relaxConstantGroups
-                    FreeShared = free
-                    SharedUnobserved = Dictionary<int, bool>()
+                    SharedNeeds = needs
+                    FoundNeeds = Dictionary<int, OrderNeed>()
                     Relaxed = Dictionary<int, LogicalPlan>()
                 }
             let result = relax run rootNeed plan
-            let nowFree =
-                run.SharedUnobserved |> Seq.filter (fun kv -> kv.Value) |> Seq.map (fun kv -> kv.Key) |> Set.ofSeq
-            if nowFree = free then result, run.UnorderedJoins else loop nowFree
-        loop Set.empty
+            let found = run.FoundNeeds |> Seq.filter (fun kv -> kv.Value <> OrderNeed.Ordered) |> Seq.map (fun kv -> kv.Key, kv.Value) |> Map.ofSeq
+            if found = needs then result, run.UnorderedJoins else loop found
+        loop Map.empty
 
     let apply (plan: LogicalPlan) : LogicalPlan = relaxToFixpoint false false OrderNeed.Ordered plan |> fst
 

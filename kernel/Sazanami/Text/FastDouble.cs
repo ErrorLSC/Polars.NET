@@ -99,6 +99,58 @@ internal static class FastDouble
         return true;
     }
 
+    /// <summary>
+    /// <paramref name="unscaled"/> / 10^<paramref name="scale"/> (0…38) as the nearest double, what parsing its text gives; false for the rare value of more
+    /// than 64 bits whose lowest ones decide the rounding.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static bool TryOfDecimal(Int128 unscaled, int scale, out double value)
+    {
+        bool isNegative = Magnitude(unscaled, out ulong bits, out int cut, out bool isCut);
+        if (cut == 0 && bits <= 1UL << 53 && scale <= 22)
+        {
+            double exact = (long)bits / DoublePowers[scale];
+            value = isNegative ? -exact : exact;
+            return true;
+        }
+        int power2 = EiselLemire(-scale, bits, 52, -1023, 0x7FF, -342, 308, -4, 23, out ulong mantissa);
+        bool isKnown = !isCut || bits != ulong.MaxValue && power2 == EiselLemire(-scale, bits + 1, 52, -1023, 0x7FF, -342, 308, -4, 23, out ulong above) && mantissa == above;
+        // (Of 128 bits and 38 places at most: never near a double's ends, so the bits cut off only move the exponent.)
+        value = BitConverter.UInt64BitsToDouble(mantissa | (ulong)(power2 + cut) << 52 | (isNegative ? 1UL << 63 : 0));
+        return isKnown;
+    }
+
+    /// <summary>As the double's, rounded once to the nearest float.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static bool TryOfDecimal(Int128 unscaled, int scale, out float value)
+    {
+        bool isNegative = Magnitude(unscaled, out ulong bits, out int cut, out bool isCut);
+        if (cut == 0 && bits <= 1UL << 24 && scale <= 10)
+        {
+            float exact = (long)bits / SinglePowers[scale];
+            value = isNegative ? -exact : exact;
+            return true;
+        }
+        int power2 = EiselLemire(-scale, bits, 23, -127, 0xFF, -64, 38, -17, 10, out ulong mantissa);
+        // (Of 38 places a value of 64 bits or fewer may be too small for a float to hold in full; one cut has 64 bits, and is not.)
+        bool isKnown = !isCut || bits != ulong.MaxValue && power2 == EiselLemire(-scale, bits + 1, 23, -127, 0xFF, -64, 38, -17, 10, out ulong above) && mantissa == above;
+        value = BitConverter.UInt32BitsToSingle((uint)mantissa | (uint)(power2 + cut) << 23 | (isNegative ? 1u << 31 : 0));
+        return isKnown;
+    }
+
+    /// <summary>The highest 64 bits of a number's magnitude, how many are below them, and whether one of those is set; true for a number below 0.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool Magnitude(Int128 number, out ulong bits, out int cut, out bool isCut)
+    {
+        bool isNegative = number < 0;
+        UInt128 magnitude = isNegative ? (UInt128)(-number) : (UInt128)number;
+        ulong high = (ulong)(magnitude >> 64);
+        cut = high == 0 ? 0 : 64 - BitOperations.LeadingZeroCount(high);
+        bits = (ulong)(magnitude >> cut);
+        isCut = cut != 0 && (UInt128)bits << cut != magnitude;
+        return isNegative;
+    }
+
     /// <summary>Splits the text into sign, at most 19 significant digits and a power of ten (or a special value).</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static Kind Scan(ReadOnlySpan<byte> text, out Parsed d)

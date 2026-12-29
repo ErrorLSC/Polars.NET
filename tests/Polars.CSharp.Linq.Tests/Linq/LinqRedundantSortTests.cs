@@ -31,11 +31,12 @@ public class LinqRedundantSortTests
         Assert.Equal(2, Sorts((q, r) => q.OrderBy(x => x.Key).Take(5).OrderBy(x => x.Key).ThenBy(x => x.V)));
         // Through a join that keeps its left rows' order, and a distinct that keeps its rows'.
         Assert.Equal(1, Sorts((q, r) => q.OrderBy(x => x.Key).ThenBy(x => x.Id).Take(6).Join(r, x => x.Name, y => y.Name, (x, y) => new { x.Key, x.Id, Other = y.Id }).OrderBy(x => x.Key)));
-        Assert.Equal(1, Sorts((q, r) => q.OrderBy(x => x.Key).ThenBy(x => x.Id).Take(6).Select(x => x.Key).Distinct().OrderBy(k => k)));
+        Assert.Equal(1, Sorts((q, r) => q.OrderBy(x => x.Key).ThenBy(x => x.Id).Take(6).Select(x => new { x.Key, x.Name }).Distinct().OrderBy(x => x.Key)));
         // Groups come in the order of their keys' first rows: by Key, the leading one, when the rows are. (Sorted by all
-        // its keys a grouping keeps no order at all, and the sort stays: it is what orders the groups.)
+        // its keys a grouping keeps no order at all, nor do distinct rows by all their columns, and the sort stays: it is what orders them.)
         Assert.Equal(1, Sorts((q, r) => q.OrderBy(x => x.Key).ThenBy(x => x.Id).Take(6).GroupBy(x => new { x.Key, x.Name }).Select(g => new { g.Key.Key, g.Key.Name, N = g.Count() }).OrderBy(x => x.Key)));
         Assert.Equal(2, Sorts((q, r) => q.OrderBy(x => x.Key).ThenBy(x => x.Id).Take(6).GroupBy(x => x.Key).Select(g => new { g.Key, N = g.Count() }).OrderBy(x => x.Key)));
+        Assert.Equal(2, Sorts((q, r) => q.OrderBy(x => x.Key).ThenBy(x => x.Id).Take(6).Select(x => x.Key).Distinct().OrderBy(k => k)));
         // The key is computed after the first sort: nothing is known of it.
         Assert.Equal(2, Sorts((q, r) => q.OrderBy(x => x.Key).Take(5).Select(x => new { K = x.Key * -1, x.Id }).OrderBy(x => x.K)));
     }
@@ -56,6 +57,7 @@ public class LinqRedundantSortTests
         AssertSame((q, r) => q.OrderBy(x => x.Key).ThenBy(x => x.Id).Take(6).Join(r, x => x.Name, y => y.Name, (x, y) => new { x.Key, x.Id, Other = y.Id }).OrderBy(x => x.Key));
         AssertSame((q, _) => q.OrderBy(x => x.Key).ThenBy(x => x.Id).Take(6).GroupBy(x => x.Key).Select(g => new { g.Key, N = g.Count(), First = g.First().Id }).OrderBy(x => x.Key));
         AssertSame((q, _) => q.OrderBy(x => x.Key).ThenBy(x => x.Id).Take(6).Select(x => x.Key).Distinct().OrderBy(k => k));
+        AssertSame((q, _) => q.OrderBy(x => x.Key).ThenBy(x => x.Id).Take(6).Select(x => new { x.Key, x.Name }).Distinct().OrderBy(x => x.Key));
         AssertSame((q, _) => q.OrderBy(x => x.Key).ThenBy(x => x.Id).Take(6).GroupBy(x => new { x.Key, x.Name }).Select(g => new { g.Key.Key, g.Key.Name, N = g.Count() }).OrderBy(x => x.Key));
     }
 

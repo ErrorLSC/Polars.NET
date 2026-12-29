@@ -67,6 +67,7 @@
 #                                  vectors (the nearest of ROWS (100000) vectors of DIMS (768) floats to one written out, in SQL, beside .NET's kernel alone; made here; ONLY: the queries whose name contains it)
 #   run.sh tpcds <rows|time|plan> [Q1,Q2]    TPC-DS in LINQ (the queries of the tests) beside DuckDB's texts of it in SQL, both on this engine over the same files (TPCDS_DATA, the
 #                                  tests' by default): rows: LINQ's against DuckDB's; time: in turn, planned anew by every run (SECS a query); plan: the plans written to OUT.
+#                                  ONLY=linq|sql: `time` runs that one alone; PROF=1: with perf, its report behind the times
 #                                  BUILD=1 builds it first; REPO, WORK: another working tree, and a folder of its own to build it in; the JIT alone
 #   run.sh click-data <hits.parquet> [rows]    ClickBench's table from its file (https://datasets.clickhouse.com/hits_compatible/hits.parquet), the first rows of it (20000000; 0: all),
 #                                  under $INAZUMA_BENCH/data/click-<rows>, and its 43 queries, fetched; then ROWS=<rows> run.sh click duck|polars|engine [qNN]: their times
@@ -132,7 +133,9 @@ case "$command" in
             mkdir -p "$folder/src"; cp "$here"/tpcds/* "$folder/src/"
             limited timeout 10m dotnet build "$folder/src/tpcds.csproj" -c Release -o "$folder/bin" -p:Repo="${REPO:-$repo}" -v q -nologo || { rm -f "$folder/bin/Kaminari.Tests.dll"; exit 1; }
         fi
-        TPCDS_DATA="${TPCDS_DATA:-$repo/tests/Polars.Tpcds.Tests/Data}" TPCDS_TEXTS="$repo/tests/Polars.CSharp.Linq.Tests/Sql/Tpcds" limited timeout "${LIMIT:-20m}" "${pin[@]}" dotnet "$folder/bin/Kaminari.Tests.dll" "$@" ;;
+        prof=(); [ -n "${PROF:-}" ] && prof=(env TMPDIR=/tmp DOTNET_PerfMapEnabled=1 DOTNET_EnableWriteXorExecute=0 perf record -q -F 500 -D 5000 -o "$work/perf.data")
+        TPCDS_DATA="${TPCDS_DATA:-$repo/tests/Polars.Tpcds.Tests/Data}" TPCDS_TEXTS="$repo/tests/Polars.CSharp.Linq.Tests/Sql/Tpcds" limited timeout "${LIMIT:-20m}" "${pin[@]}" "${prof[@]}" dotnet "$folder/bin/Kaminari.Tests.dll" "$@"
+        [ -z "${PROF:-}" ] || { perf report -i "$work/perf.data" --no-children --percent-limit 0.7 2>/dev/null | sed '/^#/d;/^$/d' | cut -c1-220; rm -f "/tmp/perf-"*.map; } ;;
     polars) limited timeout 10m "$python" -I "$here/polars_bench.py" "$work/data" "$@" ;;
     polars-sql) limited timeout 10m "$python" -I "$here/polars_sql.py" "$TPCH_DATA" "$work/tpch-sql" "$@" ;;
     click-data)
