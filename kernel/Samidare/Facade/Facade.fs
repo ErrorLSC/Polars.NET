@@ -116,6 +116,7 @@ module internal SqlPlans =
 
     /// `optimize` of a plan whose rows are asked for in any order: its joins may build whichever side.
     let optimizeRows (backend: IQueryBackend) (sources: SourceBinding array) (plan: LogicalPlan) : struct (LogicalPlan * int array) =
+        LogicalPlanOps.expectDepth plan
         let struct (optimized, inOrder) = optimize true backend sources (GroupOrderRelaxation.applyToRowsAlone plan)
         struct (GroupOrderRelaxation.applyToRowsAlone optimized, inOrder)
 

@@ -779,10 +779,11 @@ module internal SqlQueries =
                         if sources |> Array.exists (function SourceBinding.Table(:? RecursionRound as other) -> not (obj.ReferenceEquals(other, round)) | _ -> false) then
                             fail t cte.Span $"The recursive query {name.Text} reads the rows of the one around it, which is not supported" (Some "Make one recursion of the two, a column telling their rows apart.")
                         let plan = unshareSingle plan
-                        lazy
-                            (use _schemas = PlanSchemaCache.Enter()
-                             let struct (plan, inOrder) = t.Optimize(sources, plan)
-                             { Plan = plan; Sources = sources; InOrder = inOrder })
+                        // (Not `lazy`, which keeps what it failed with: a plan too deep for one stack is optimized again on a larger one, Depth.guarded.)
+                        Lazy<RecursionPart>((fun () ->
+                            use _schemas = PlanSchemaCache.Enter()
+                            let struct (plan, inOrder) = t.Optimize(sources, plan)
+                            { Plan = plan; Sources = sources; InOrder = inOrder }), Threading.LazyThreadSafetyMode.PublicationOnly)
                 rowsOf types (RecursiveTable(name.Text, schemaOf types, part starting, part steps, round, not all))
         | _ -> bindQuery t (barred $"The recursive query {name.Text} has no part to start from" shape env) q
 

@@ -262,6 +262,20 @@ public sealed class RunawayRecursionTests(SqlFunctionTests.SqlData tables) : ICl
         Assert.Contains("deep", told.Message);
     }
 
+    /// <summary>What a large stack holds runs, whatever the caller's: the parts of a recursion are planned as the query is compiled.</summary>
+    [Fact]
+    public void WhatALargeStackHolds_Runs()
+    {
+        string sql = $"WITH RECURSIVE t(n) AS (SELECT 1{string.Concat(Enumerable.Range(2, 400).Select(static i => $" EXCEPT SELECT {i}"))} UNION ALL SELECT n + 1 FROM t WHERE n < 3) SELECT count(*) FROM t";
+        List<object?[]>? rows = null;
+        Exception? told = null;
+        Thread small = new(() => told = Record.Exception(() => rows = RecursiveQueryTests.Rows(tables.Catalog, sql, 2)), maxStackSize: 512 << 10);
+        small.Start();
+        small.Join();
+        Assert.Null(told);
+        Assert.Equal(3L, Convert.ToInt64(Assert.Single(rows!)[0]));
+    }
+
     /// <summary>
     /// Texts made to be dear to read: what is told of them, or their rows, comes in time that grows with the text and no faster. (A recursion in the step of another is bound again with it: twice as often a
     /// level, were it not bounded.)
