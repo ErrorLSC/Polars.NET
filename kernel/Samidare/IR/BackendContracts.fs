@@ -26,6 +26,9 @@ type IBackendCapabilities =
     /// Whether the backend counts the distinct values of all rows, or of groups by numbers, best as the rows of a grouping by them, whose groups its
     /// threads make apart. Only for such a backend are they written so (GroupingRewrites.distinctsByGrouping).
     abstract CountsDistinctByGrouping: bool
+    /// Whether the backend computes a subplan that the optimized plan holds twice, the columns named differently, twice: such plans are then written
+    /// with it shared (RepeatedSubplans).
+    abstract RepeatsSubplans: bool
     /// Whether the assembly is part of the backend's own library, whose methods are never user-defined functions.
     abstract IsEngineAssembly: assembly: System.Reflection.Assembly -> bool
 

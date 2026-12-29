@@ -40,6 +40,7 @@ internal sealed class PolarsQueryBackend : IQueryBackend
     // filters do the work. Polars finds this repeat itself and still pushes the filters into the scans, which it does
     // not do beneath an explicit cache.
     public bool SharesRepeatedSubplanItself(LogicalPlan subplan) => subplan is LogicalPlan.WithRowIndex;
+    public bool RepeatsSubplans => false;
 
     public bool IsEngineAssembly(Assembly assembly) =>
         assembly == typeof(PolarsPushdownException).Assembly

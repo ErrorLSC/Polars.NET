@@ -28,6 +28,7 @@ module CommonSubplanSharingTests =
             member _.ChecksSourceOrder = false
             member _.CountsDistinctByGrouping = false
             member _.SharesRepeatedSubplanItself subplan = sharesItself subplan
+            member _.RepeatsSubplans = false
             member _.IsEngineAssembly _ = false }
 
     let private backend = backendSharing (fun _ -> false)

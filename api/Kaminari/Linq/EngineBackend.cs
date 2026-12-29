@@ -26,6 +26,7 @@ internal sealed class EngineBackend : IQueryBackend
     public bool IsDateTextSupported(string format, string culture) => true;
 
     public bool SharesRepeatedSubplanItself(LogicalPlan subplan) => false;
+    public bool RepeatsSubplans => true;
 
     public bool IsEngineAssembly(Assembly assembly) => assembly == typeof(EngineBackend).Assembly;
 

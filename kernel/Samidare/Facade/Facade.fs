@@ -613,6 +613,8 @@ type SqlFrontend =
             if backend.ChecksSourceOrder then LogicalOptimizer.optimizeCompleteInOrder unstable statistics sql.Sources prepared
             else LogicalOptimizer.optimizeComplete unstable statistics sql.Sources prepared, []
         let optimized = if backend.CountsDistinctByGrouping then OptimizerProbe.watched "DistinctsByGrouping" (GroupingRewrites.distinctsByGrouping sql.Sources) optimized else optimized
+        // Behind all others: what is still the same then is what every reader wants.
+        let optimized = if backend.RepeatsSubplans then OptimizerProbe.watched "RepeatedSubplans" RepeatedSubplans.apply optimized else optimized
         struct (OptimizerProbe.tellCompleted sql.Sources optimized, sql.Sources, Array.ofList inOrder)
 
     /// A Spark SQL expression as Delta stores it (a CHECK constraint, a generated column, a column default) bound over

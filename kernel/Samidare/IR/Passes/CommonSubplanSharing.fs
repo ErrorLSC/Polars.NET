@@ -59,7 +59,7 @@ module internal CommonSubplanSharing =
         member val IsBeneathShared = false with get, set
 
     /// Whether computing the subplan is worth sharing: it does more than read, filter and reshape a table.
-    let rec private isWorthSharing (plan: LogicalPlan) =
+    let rec isWorthSharing (plan: LogicalPlan) =
         match plan with
         | LogicalPlan.Join _
         | LogicalPlan.JoinAsOf _

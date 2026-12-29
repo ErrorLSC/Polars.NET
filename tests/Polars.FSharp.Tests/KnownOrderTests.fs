@@ -593,6 +593,7 @@ module KnownOrderTests =
               member _.ChecksSourceOrder = checks
               member _.CountsDistinctByGrouping = false
               member _.SharesRepeatedSubplanItself _ = false
+              member _.RepeatsSubplans = false
               member _.IsEngineAssembly _ = false
           interface ISourceBinder with
               member _.TryBindExternalSource _ = None }
