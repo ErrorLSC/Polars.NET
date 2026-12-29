@@ -180,6 +180,17 @@ public sealed class Query<T> : IOrderedQueryable<T>, IRootQuery, IInternalQueryE
         return ClientResidualOps.isNative(compiled.Residual) ? FSharpOption<Tuple<LogicalPlan, SourceBinding[]>>.Some(Tuple.Create(compiled.Plan, compiled.Sources)) : null;
     }
 
+    /// <summary>The query as a table for SQL: the table it reads, where it has no step, else its plan.</summary>
+    /// <exception cref="NotSupportedException">It is not the engine's as a whole.</exception>
+    internal ILogicalTableSource AsTable()
+    {
+        if (_isRoot) return _provider.Root;
+        if (_rowsUpcast.Value is Query<T> rows) return rows.AsTable();
+        if (((IInternalQueryExplainable)this).TryGetPureLogicalPlan()?.Value is var (plan, sources) && Upcast() is null) return SqlFrontend.Table(typeof(T).Name, plan, sources);
+        ((IBoundQuery)this).EnsureRuns();
+        throw Refusals.Elements(typeof(T).Name);
+    }
+
     bool IInternalQueryExplainable.IsNativelyExecutable()
     {
         CompiledPipeline pipeline = Compile(false);

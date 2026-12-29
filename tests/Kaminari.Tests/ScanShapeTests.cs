@@ -1,6 +1,7 @@
 using Apache.Arrow;
 using Kaminari.Inazuma;
 using Kaminari.Linq;
+using Kaminari.Sql;
 using Kaminari.Sazanami.Data.Building;
 using Kaminari.Seseragi.Files.Avro;
 using Kaminari.Seseragi.Files.Csv;
@@ -50,8 +51,19 @@ public sealed class ScannedRows : IDisposable
         "ipc" => Query.ScanIpc<T>(path, sortedBy: sortedBy),
         "orc" => Query.ScanOrc<T>(path, sortedBy: sortedBy),
         "avro" => Query.ScanAvro<T>(path, sortedBy: sortedBy),
+        "sql" => OfSql<T>(path),
         _ => throw new ArgumentOutOfRangeException(nameof(format), format, null),
     };
+
+    // Parquet files as a table without a row type, a view over it that names its columns otherwise, and a query over that: three plans, one within the other.
+    private static Query<T> OfSql<T>(string path)
+    {
+        SqlCatalog catalog = new();
+        catalog.Add("files", Query.ScanParquet(path));
+        string[] names = [.. typeof(T).GetProperties().Select(static p => p.Name)];
+        catalog.Add("renamed", catalog.Query($"SELECT {string.Join(", ", names.Select(static n => $"\"{n}\" AS \"c_{n}\""))} FROM files"));
+        return catalog.Query($"SELECT {string.Join(", ", names.Select(static n => $"r.\"c_{n}\" AS \"{n}\""))} FROM renamed AS r").As<T>();
+    }
 
     private void WriteTable<T>(string format, string table, T[] rows)
     {
@@ -63,7 +75,7 @@ public sealed class ScannedRows : IDisposable
     {
         switch (format)
         {
-            case "parquet":
+            case "parquet" or "sql":
             {
                 using ParquetWriter<T> writer = ParquetWriter<T>.Create(path, new ParquetWriteOptions { RowGroupRows = 100 });
                 writer.WriteRows(rows);
@@ -145,3 +157,6 @@ public sealed class IpcScanShapes(ScannedRows rows) : ScanShapes(rows, "ipc");
 public sealed class OrcScanShapes(ScannedRows rows) : ScanShapes(rows, "orc");
 
 public sealed class AvroScanShapes(ScannedRows rows) : ScanShapes(rows, "avro");
+
+/// <summary>Over SQL queries as rows of a type: what follows them in LINQ is planned with them, and gives what it gives over the files.</summary>
+public sealed class SqlShapes(ScannedRows rows) : ScanShapes(rows, "sql");

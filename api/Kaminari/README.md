@@ -1,6 +1,6 @@
 # Kaminari
 
-The facade of the managed engine: LINQ queries compiled by the query compiler (`Samidare`) and run by the engine
+The facade of the managed engine: LINQ and SQL queries compiled by the query compiler (`Samidare`) and run by the engine
 (`Inazuma`), in .NET alone. In development: not packed, used by tests alone.
 
 ```csharp
@@ -33,6 +33,27 @@ record Sale(string Region, decimal Amount, DateOnly Day, bool Paid);
 record Total(string Region, decimal Amount);
 ```
 
+In SQL, over a catalog of files, rows in memory and other queries, and on in LINQ where that is handier:
+
+```csharp
+using Kaminari.Linq;
+using Kaminari.Sql;
+
+SqlCatalog catalog = new();
+catalog.Add("sales", Query.ScanParquet("sales/**/*.parquet"));
+catalog.Add("shops", shops.AsQuery());
+
+Query totals = catalog.Query("""
+    SELECT s.city, sum(amount) AS total FROM sales JOIN shops s ON s.id = shop_id
+    WHERE day >= @from GROUP BY s.city ORDER BY total DESC
+    """, ("from", new DateOnly(2024, 1, 1)));
+
+List<CityTotal> rows = totals.ToList<CityTotal>();
+List<string> large = totals.As<CityTotal>().Where(t => t.Total > 1000).Select(t => t.City).ToList();
+
+record CityTotal(string City, decimal Total);
+```
+
 ## Rules
 
 * **A query runs in the engine as a whole, or not at all.** What the engine cannot run is refused with a
@@ -57,6 +78,14 @@ record Total(string Region, decimal Amount);
   open, and there is nothing to dispose. An order a Parquet file declares of its rows is trusted. Of any format, and of rows in memory, the caller may say the order they are
   stored in, as the query that would sort them so (`Query.ScanCsv<Entry>("logs/*.csv", sortedBy: rows => rows.OrderBy(r => r.Time))`): a query then sorts no more by it, reads the last rows from the end where the format
   has one, and groups and joins by it as the rows come. It is believed without a look: where the rows do not come so, results are wrong. Rows in memory and files, of any formats, go together in one query.
+* **SQL**: `SqlCatalog` names the tables: files without a row type (`Query.ScanParquet(path)`), LINQ queries and SQL queries, those with steps as views. Names are found in any
+  case, and a name is taken once. `catalog.Query(text)` reads the text, resolves its names and types over the tables there are then, and tells what is wrong with it at its place (`SqlException`); what
+  the engine cannot run is refused as the rows or the `Schema` are asked for. A view and the query that reads it are planned as one; the order of its rows counts for its own limit alone.
+  `@name` in the text is a value given beside it, a constant to the plan; many values are a table (`catalog.Add("ids", ids.AsQuery())`).
+  A list `b` that holds `a` is asked for as `a <@ b`, with the space: `x <@low` is less than a parameter.
+* **Queries without a row type** (`Query`): `As<T>()` gives the rows as objects, to go on in LINQ, planned as one with what they come from. The members find their columns as those of files do; a type that is one
+  value takes the only column, a tuple all of them by their places. `ToList<T>()` is that, run; `ToDataReader()` gives the rows to whatever reads a database. Of CSV and JSON the types are
+  then inferred from the first records: `ScanCsv<T>` guesses none. The stored order is said as SQL says it (`sortedBy: "day, id DESC"`).
 * **Columns** are the public readable properties of the row type, by `Sazanami/Data`'s rules (`ArrowRowBuilder<T>` in,
   `ArrowRowMapper<T>` out); a type that is a value (a number, a string) is one column named `value`.
 * **Semantics** are the IR's (`kernel/Samidare/IR/SEMANTICS.md`): the rows LINQ to Objects gives of the same rows, in
@@ -85,6 +114,8 @@ record Total(string Region, decimal Amount);
 |---|---|
 | `Linq/QueryExtensions.cs` | `AsQuery()`: the entry |
 | `Linq/Query.Scan.cs` | `Query.Scan...`: the entries over files (the tables: `kernel/Inazuma.Files`) |
+| `Linq/Query.Untyped.cs` | `Query`: a query whose columns are known when it is made (files without a row type, SQL), and the ways its rows are read |
+| `Sql/SqlCatalog.cs` | `SqlCatalog`: the tables of SQL queries by name |
 | `Linq/Query.cs` | `Query<T>` (an `IQueryable<T>`: compiles, refuses, binds, reads the rows) and its provider |
 | `Linq/GroupsQuery.cs`, `Linq/ChunksQuery.cs` | Queries whose elements are groups, or chunks: made of the engine's rows as they are read |
 | `Linq/Terminals.cs` | The queries that end in one value |
@@ -100,4 +131,5 @@ record Total(string Region, decimal Amount);
 `tests/Kaminari.Tests` (no Polars in it): `Shapes.cs` is a list of LINQ queries as users write them, each run by the
 facade and by LINQ to Objects; one that is refused is listed with its reasons in `refused.tsv`, which so says what is
 refused, no more and no less. `QueryTests.cs` has what the shapes cannot tell (when rows are enumerated and let go,
-failures, what a refusal says). `ScanShapeTests.cs` runs every shape again from files of each format; `ScanTests.cs` has the rules of columns, types, partitions and options.
+failures, what a refusal says). `ScanShapeTests.cs` runs every shape again from files of each format; `ScanTests.cs` has the rules of columns, types, partitions and options. Every shape
+runs over a SQL query over a view too, as rows of a type. `SqlCatalogTests.cs` has the rules of catalogs, parameters, `As<T>` and data readers.

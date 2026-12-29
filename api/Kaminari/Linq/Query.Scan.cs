@@ -1,5 +1,7 @@
 using Kaminari.Inazuma;
 using Kaminari.Inazuma.Files;
+using Kaminari.Samidare;
+using Kaminari.Samidare.IR;
 using Kaminari.Sazanami.Concurrency;
 using Kaminari.Seseragi.Files.Avro;
 using Kaminari.Seseragi.Files.Csv;
@@ -17,6 +19,10 @@ namespace Kaminari.Linq;
 /// </summary>
 /// <remarks>
 /// <para>
+/// Without a row type (<c>Query.ScanParquet("sales/*.parquet")</c>), and from SQL (<see cref="Kaminari.Sql.SqlCatalog"/>), a query is an instance of this class: its columns are known when it is made
+/// (<see cref="Schema"/>), not when the program is compiled. <see cref="As{T}"/> goes on in LINQ.
+/// </para>
+/// <para>
 /// The columns are found by the names of the row type's members (its public properties), ignoring case where none is equal, and underscores where
 /// that finds none either and one column is meant (<c>sale_id</c> for <c>SaleId</c>); <c>[JsonPropertyName]</c> gives a member another name: <c>record Sale([property: JsonPropertyName("sale_id")] long Id, double Price)</c>. The directory <c>year=2024</c> is a column too, for a member <c>int Year</c>. Those no member names are not read, and of the others a query reads the ones it needs.
 /// A <c>Scan</c> method lists the files and reads what tells their columns, no rows: that a path has no files, a member no
@@ -32,7 +38,7 @@ namespace Kaminari.Linq;
 /// look, in place of an order the files declare: where the rows do not come so, results are wrong.
 /// </para>
 /// </remarks>
-public static class Query
+public sealed partial class Query
 {
     /// <summary>A query over the rows of Parquet files. An order the files declare of their rows is trusted.</summary>
     /// <typeparam name="T">The type of the rows: a record, class or struct with a member for each column wanted.</typeparam>
@@ -112,6 +118,83 @@ public static class Query
     /// <inheritdoc cref="ScanAvro{T}(string, AvroDatasetOptions, Func{IQueryable{T}, IOrderedQueryable{T}})"/>
     public static async Task<Query<T>> ScanAvroAsync<T>(string path, AvroDatasetOptions? options = null, Func<IQueryable<T>, IOrderedQueryable<T>>? sortedBy = null, CancellationToken cancellationToken = default) =>
         Of(await FileTables.AvroAsync<T>(path, options, async: true, cancellationToken).ConfigureAwait(false), sortedBy);
+
+    // Without a row type: every column of the files, under its name and in its type.
+
+    /// <summary>A query over the rows of Parquet files. An order the files declare of their rows is trusted.</summary>
+    /// <param name="path">A file, a directory or a glob.</param>
+    /// <param name="options">How the files are found and their columns read; null for the defaults.</param>
+    /// <param name="sortedBy">The order the rows are stored in, as an <c>ORDER BY</c> of SQL says it, by columns alone: <c>"day, id DESC"</c>. It is believed without a look; see <see cref="Query"/>.</param>
+    /// <exception cref="FileNotFoundException">No file is found.</exception>
+    /// <exception cref="Kaminari.Samidare.Sql.SqlException"><paramref name="sortedBy"/> is no order by columns of the files.</exception>
+    public static Query ScanParquet(string path, ParquetDatasetOptions? options = null, string? sortedBy = null) => Of(DualMode.Sync(FileTables.ParquetAsync(path, options, async: false, default)), sortedBy);
+
+    /// <inheritdoc cref="ScanParquet(string, ParquetDatasetOptions, string)"/>
+    public static async Task<Query> ScanParquetAsync(string path, ParquetDatasetOptions? options = null, string? sortedBy = null, CancellationToken cancellationToken = default) =>
+        Of(await FileTables.ParquetAsync(path, options, async: true, cancellationToken).ConfigureAwait(false), sortedBy);
+
+    /// <summary>A query over the records of delimited text files (CSV, TSV). The types of the columns are inferred from the first records, unless the options say them (<see cref="CsvDatasetOptions"/>); <see cref="ScanCsv{T}"/> reads the values as the members' types, and guesses none.</summary>
+    /// <param name="path">A file, a directory or a glob.</param>
+    /// <param name="options">How the files are found and their columns read; null for the defaults.</param>
+    /// <param name="sortedBy">The order the rows are stored in, as an <c>ORDER BY</c> of SQL says it, by columns alone: <c>"day, id DESC"</c>. It is believed without a look; see <see cref="Query"/>.</param>
+    /// <exception cref="FileNotFoundException">No file is found.</exception>
+    /// <exception cref="Kaminari.Samidare.Sql.SqlException"><paramref name="sortedBy"/> is no order by columns of the files.</exception>
+    public static Query ScanCsv(string path, CsvDatasetOptions? options = null, string? sortedBy = null) => Of(DualMode.Sync(FileTables.CsvAsync(path, options, async: false, default)), sortedBy);
+
+    /// <inheritdoc cref="ScanCsv(string, CsvDatasetOptions, string)"/>
+    public static async Task<Query> ScanCsvAsync(string path, CsvDatasetOptions? options = null, string? sortedBy = null, CancellationToken cancellationToken = default) =>
+        Of(await FileTables.CsvAsync(path, options, async: true, cancellationToken).ConfigureAwait(false), sortedBy);
+
+    /// <summary>A query over the records of JSON files. The columns and their types are inferred from the first records, unless the options say them (<see cref="JsonDatasetOptions"/>); <see cref="ScanJson{T}"/> reads the values as the members' types, and guesses none.</summary>
+    /// <param name="path">A file, a directory or a glob.</param>
+    /// <param name="options">How the files are found and their columns read; null for the defaults.</param>
+    /// <param name="sortedBy">The order the rows are stored in, as an <c>ORDER BY</c> of SQL says it, by columns alone: <c>"day, id DESC"</c>. It is believed without a look; see <see cref="Query"/>.</param>
+    /// <exception cref="FileNotFoundException">No file is found.</exception>
+    /// <exception cref="Kaminari.Samidare.Sql.SqlException"><paramref name="sortedBy"/> is no order by columns of the files.</exception>
+    public static Query ScanJson(string path, JsonDatasetOptions? options = null, string? sortedBy = null) => Of(DualMode.Sync(FileTables.JsonAsync(path, options, async: false, default)), sortedBy);
+
+    /// <inheritdoc cref="ScanJson(string, JsonDatasetOptions, string)"/>
+    public static async Task<Query> ScanJsonAsync(string path, JsonDatasetOptions? options = null, string? sortedBy = null, CancellationToken cancellationToken = default) =>
+        Of(await FileTables.JsonAsync(path, options, async: true, cancellationToken).ConfigureAwait(false), sortedBy);
+
+    /// <summary>A query over the rows of Arrow IPC (Feather) files.</summary>
+    /// <param name="path">A file, a directory or a glob.</param>
+    /// <param name="options">How the files are found and their columns read; null for the defaults.</param>
+    /// <param name="sortedBy">The order the rows are stored in, as an <c>ORDER BY</c> of SQL says it, by columns alone: <c>"day, id DESC"</c>. It is believed without a look; see <see cref="Query"/>.</param>
+    /// <exception cref="FileNotFoundException">No file is found.</exception>
+    /// <exception cref="Kaminari.Samidare.Sql.SqlException"><paramref name="sortedBy"/> is no order by columns of the files.</exception>
+    public static Query ScanIpc(string path, IpcDatasetOptions? options = null, string? sortedBy = null) => Of(DualMode.Sync(FileTables.IpcAsync(path, options, async: false, default)), sortedBy);
+
+    /// <inheritdoc cref="ScanIpc(string, IpcDatasetOptions, string)"/>
+    public static async Task<Query> ScanIpcAsync(string path, IpcDatasetOptions? options = null, string? sortedBy = null, CancellationToken cancellationToken = default) =>
+        Of(await FileTables.IpcAsync(path, options, async: true, cancellationToken).ConfigureAwait(false), sortedBy);
+
+    /// <summary>A query over the rows of ORC files.</summary>
+    /// <param name="path">A file, a directory or a glob.</param>
+    /// <param name="options">How the files are found and their columns read; null for the defaults.</param>
+    /// <param name="sortedBy">The order the rows are stored in, as an <c>ORDER BY</c> of SQL says it, by columns alone: <c>"day, id DESC"</c>. It is believed without a look; see <see cref="Query"/>.</param>
+    /// <exception cref="FileNotFoundException">No file is found.</exception>
+    /// <exception cref="Kaminari.Samidare.Sql.SqlException"><paramref name="sortedBy"/> is no order by columns of the files.</exception>
+    public static Query ScanOrc(string path, OrcDatasetOptions? options = null, string? sortedBy = null) => Of(DualMode.Sync(FileTables.OrcAsync(path, options, async: false, default)), sortedBy);
+
+    /// <inheritdoc cref="ScanOrc(string, OrcDatasetOptions, string)"/>
+    public static async Task<Query> ScanOrcAsync(string path, OrcDatasetOptions? options = null, string? sortedBy = null, CancellationToken cancellationToken = default) =>
+        Of(await FileTables.OrcAsync(path, options, async: true, cancellationToken).ConfigureAwait(false), sortedBy);
+
+    /// <summary>A query over the records of Avro files.</summary>
+    /// <param name="path">A file, a directory or a glob.</param>
+    /// <param name="options">How the files are found and their columns read; null for the defaults.</param>
+    /// <param name="sortedBy">The order the rows are stored in, as an <c>ORDER BY</c> of SQL says it, by columns alone: <c>"day, id DESC"</c>. It is believed without a look; see <see cref="Query"/>.</param>
+    /// <exception cref="FileNotFoundException">No file is found.</exception>
+    /// <exception cref="Kaminari.Samidare.Sql.SqlException"><paramref name="sortedBy"/> is no order by columns of the files.</exception>
+    public static Query ScanAvro(string path, AvroDatasetOptions? options = null, string? sortedBy = null) => Of(DualMode.Sync(FileTables.AvroAsync(path, options, async: false, default)), sortedBy);
+
+    /// <inheritdoc cref="ScanAvro(string, AvroDatasetOptions, string)"/>
+    public static async Task<Query> ScanAvroAsync(string path, AvroDatasetOptions? options = null, string? sortedBy = null, CancellationToken cancellationToken = default) =>
+        Of(await FileTables.AvroAsync(path, options, async: true, cancellationToken).ConfigureAwait(false), sortedBy);
+
+    private static Query Of(IBatchSource table, string? sortedBy) =>
+        new(SqlFrontend.Table(table.Name, LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), table.Schema), [SourceBinding.NewTable(sortedBy is null ? table : new OrderedBatchSource(table, SqlFrontend.Order(table.Schema, sortedBy)))]));
 
     private static Query<T> Of<T>(IBatchSource table, Func<IQueryable<T>, IOrderedQueryable<T>>? sortedBy) => new(new QueryProvider(StoredOrder.Of(table, sortedBy), null), null);
 }

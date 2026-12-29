@@ -14,16 +14,20 @@ internal static class PlanRun
     /// <exception cref="QueryRefusedException">The engine does not run a part of it.</exception>
     public static CompiledQuery Bind(LogicalPlan plan, IEnumerable<SourceBinding> sources, EngineOptions? options)
     {
-        SourceBinding[] tables = [.. sources.Select(static source => source is SourceBinding.InMemory rows ? SourceBinding.NewTable(RowsSource.Of(rows.rows, rows.elementType)) : source)];
         try
         {
-            return CompiledQuery.Create(plan, tables, options);
+            return Create(plan, sources, options);
         }
         catch (UnsupportedPlanException refused)
         {
             throw Refusals.Engine(refused.Parts);
         }
     }
+
+    /// <summary>The same, of a plan that leans on the order the sources of <paramref name="inOrder"/> say.</summary>
+    /// <exception cref="UnsupportedPlanException">The engine does not run a part of it.</exception>
+    public static CompiledQuery Create(LogicalPlan plan, IEnumerable<SourceBinding> sources, EngineOptions? options, int[]? inOrder = null) =>
+        CompiledQuery.Create(plan, [.. sources.Select(static source => source is SourceBinding.InMemory rows ? SourceBinding.NewTable(RowsSource.Of(rows.rows, rows.elementType)) : source)], options, inOrder);
 
     /// <summary>The rows of a run, read as they are asked for; given up before the end, the run ends there.</summary>
     public static IEnumerable<T> Rows<T>(CompiledQuery query, RowReading reading)

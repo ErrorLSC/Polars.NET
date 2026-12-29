@@ -1,5 +1,6 @@
 using System.Diagnostics.CodeAnalysis;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Compute;
@@ -9,6 +10,7 @@ using Kaminari.Sazanami.Data.Generated;
 using Kaminari.Sazanami.Data.Mapping;
 using Kaminari.Sazanami.Expressions;
 using Kaminari.Sazanami.Marshalling;
+using Kaminari.Samidare.IR;
 using Kaminari.Seseragi.Files;
 
 namespace Kaminari.Inazuma.Files;
@@ -50,13 +52,13 @@ internal static class MemberColumns
     /// either ignoring case; at last the only one left that is either but for case and underscores (<c>sale_id</c> for <c>SaleId</c>).
     /// </summary>
     /// <exception cref="ArgumentException">The rows are one value each, and there is not one column.</exception>
-    public static string?[] Find(Type rows, RowMember[] members, Schema dataset, string path)
+    public static string?[] Find(Type rows, RowMember[] members, Schema dataset, string source)
     {
         if (members is [{ IsRow: true }])
         {
             return dataset.FieldsList is [var only]
                 ? [only.Name]
-                : throw new ArgumentException($"{rows.Name} is one value, and the files at '{path}' have {dataset.FieldsList.Count} columns ({string.Join(", ", dataset.FieldsList.Select(static f => f.Name))}). Read them as a record with a member for each column needed.");
+                : throw new ArgumentException($"{rows.Name} is one value, and the {source} have {dataset.FieldsList.Count} columns ({string.Join(", ", dataset.FieldsList.Select(static f => f.Name))}). Read them as a record with a member for each column needed.");
         }
         HashSet<string> left = new(dataset.FieldsList.Select(static f => f.Name), StringComparer.Ordinal);
         var found = new string?[members.Length];
@@ -82,12 +84,12 @@ internal static class MemberColumns
     }
 
     /// <summary>The refusal of a type whose members <paramref name="lacking"/> have no column.</summary>
-    public static ArgumentException Missing(Type rows, string[] lacking, Schema dataset, string path, string hint = "")
+    public static ArgumentException Missing(Type rows, string[] lacking, Schema dataset, string source, string hint = "")
     {
         // One of several that differ in their underscores alone is most likely the one meant; else any serves as the example.
         var (member, column) = lacking.SelectMany(m => dataset.FieldsList.Where(f => ArrowNames.AreAlike(f.Name, m)).Select(f => (m, f.Name)))
             .FirstOrDefault((lacking[0], dataset.FieldsList is [var first, ..] ? first.Name : "name"));
-        return new($"The files at '{path}' have no column for {string.Join(", ", lacking.Select(static m => $"'{m}'"))} of {rows.Name} (their columns: {string.Join(", ", dataset.FieldsList.Select(static f => f.Name))}). "
+        return new($"The {source} have no column for {string.Join(", ", lacking.Select(static m => $"'{m}'"))} of {rows.Name} (their columns: {string.Join(", ", dataset.FieldsList.Select(static f => f.Name))}). "
             + $"Name a member as its column, in any case and with or without its underscores, or say the column's name: [property: JsonPropertyName(\"{column}\")] before the parameter {member} of a record, [JsonPropertyName(\"{column}\")] on a property.{hint}");
     }
 
@@ -105,9 +107,9 @@ internal static class MemberColumns
     public static (TableColumn[] Columns, Schema? Retyped) Match(Type rows, RowMember[] members, Schema dataset, Schema files, Schema? partitions, DatasetOptions options, string path)
     {
         bool mayLack = options.AllowMissingColumns || options.Schema is null && options.SchemaMode == DatasetSchemaMode.UnionByName;
-        string?[] found = Find(rows, members, dataset, path);
+        string?[] found = Find(rows, members, dataset, FilesAt(path));
         if (!options.AllowMissingColumns && members.Where((m, i) => found[i] is null && m.IsNeeded).Select(static m => m.Name).ToArray() is { Length: > 0 } lacking)
-            throw Missing(rows, lacking, dataset, path, $" ({options.Name}.AllowMissingColumns reads a member without a column as nulls.)");
+            throw Missing(rows, lacking, dataset, FilesAt(path), $" ({options.Name}.AllowMissingColumns reads a member without a column as nulls.)");
         List<TableColumn> columns = [];
         Field[] fields = [.. files.FieldsList];
         List<Field> added = [];
@@ -143,12 +145,49 @@ internal static class MemberColumns
         return ([.. columns], retyped || added.Count > 0 ? new Schema([.. fields, .. added], files.Metadata) : null);
     }
 
-    private static string Unfit(RowMember member, Field column, DatasetOptions options)
+    /// <summary>Files, as messages name what a type's columns are looked for in.</summary>
+    public static string FilesAt(string path) => $"files at '{path}'";
+
+    /// <summary>
+    /// The columns of a query's rows as those of <paramref name="rows"/>, by the same rules: a projection for each member, of its column as it is, as the member's type where that holds
+    /// all of its values, or, of whole numbers, checked one by one.
+    /// </summary>
+    /// <exception cref="ArgumentException">A member has no column, or one whose values it cannot hold.</exception>
+    public static IEnumerable<Tuple<string, ScalarExpr>> Project(Type rows, RowMember[] members, Schema query)
     {
-        bool approximately = !options.AllowLossyCasts && ArrowWidening.CanConvert(column.DataType, member.Field.DataType, new ArrowConversionRules(Lossy: true));
+        const string source = "rows of the query";
+        // (The items of a tuple have no names of their own: they are the columns by their places.)
+        bool byPlace = rows.IsAssignableTo(typeof(ITuple));
+        if (byPlace && members.Length != query.FieldsList.Count)
+            throw new ArgumentException($"The tuple has {members.Length} items, which take the columns by their places, and the {source} have {query.FieldsList.Count} ({string.Join(", ", query.FieldsList.Select(static f => f.Name))}).");
+        string?[] found = byPlace ? [.. query.FieldsList.Select(static f => f.Name)] : Find(rows, members, query, source);
+        if (members.Where((m, i) => found[i] is null && m.IsNeeded).Select(static m => m.Name).ToArray() is { Length: > 0 } lacking) throw Missing(rows, lacking, query, source);
+        List<Tuple<string, ScalarExpr>> columns = [];
+        List<string> unfit = [];
+        foreach (var (member, name) in members.Zip(found))
+        {
+            if (name is null) continue;
+            Field field = query.GetFieldByName(name);
+            ScalarExpr column = ScalarExpr.NewColumn(name);
+            // (A null and nothing else, SELECT NULL, is one of any type.)
+            IArrowType? read = field.DataType is NullType ? member.Field.DataType : ReadAs(field, member, new ArrowConversionRules(Narrow: true));
+            if (read is null) unfit.Add(Unfit(member, field, null));
+            else if (ReferenceEquals(read, field.DataType) && IsNarrowed(read, member)) columns.Add(Tuple.Create(member.Name, ScalarExprOps.checkedNarrow(LogicalType.NewArrow(member.Field.DataType), ScalarExpr.NewLiteral(LiteralValue.NewBool(true)), column)));
+            else
+            {
+                IArrowType given = read is TimestampType or DurationType ? member.Field.DataType : read;
+                columns.Add(Tuple.Create(member.Name, ArrowTypes.SameType(given, field.DataType) ? column : ScalarExpr.NewCast(column, LogicalType.NewArrow(given), true)));
+            }
+        }
+        return unfit.Count == 0 ? columns : throw new ArgumentException($"Columns of the {source} have values that the members of {rows.Name} read from them cannot all hold: {string.Join("; ", unfit)}.");
+    }
+
+    private static string Unfit(RowMember member, Field column, DatasetOptions? options)
+    {
+        bool approximately = options is { AllowLossyCasts: false } && ArrowWidening.CanConvert(column.DataType, member.Field.DataType, new ArrowConversionRules(Lossy: true));
         string type = NameOf(column.DataType);
         return $"'{column.Name}' is {ArrowTypes.Describe(column.DataType)} and '{member.Name}' reads {ArrowTypes.Describe(member.Field.DataType)}, declare the member as {type} (or {type}?)"
-            + (approximately ? $" or allow approximate values with {options.Name}.AllowLossyCasts" : "");
+            + (approximately ? $" or allow approximate values with {options!.Name}.AllowLossyCasts" : "");
     }
 
     /// <summary>The C# name of the type a column's values are read as.</summary>

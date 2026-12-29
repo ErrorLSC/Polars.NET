@@ -64,10 +64,10 @@ internal static class FileTables
         // (Columns no member reads may differ from file to file.)
         CsvDatasetOptions opened = options with { IgnoreExtraColumns = true, AllowMissingColumns = true };
         CsvDataset dataset = async ? await CsvDataset.OpenAsync(path, opened, cancellationToken).ConfigureAwait(false) : CsvDataset.Open(path, opened);
-        string?[] found = MemberColumns.Find(typeof(T), members, dataset.Schema, path);
+        string?[] found = MemberColumns.Find(typeof(T), members, dataset.Schema, MemberColumns.FilesAt(path));
         if (!options.AllowMissingColumns && members.Where((m, i) => found[i] is null && m.IsNeeded).Select(static m => m.Name).ToArray() is { Length: > 0 } lacking)
         {
-            throw MemberColumns.Missing(typeof(T), lacking, dataset.Schema, path, options.HasHeader
+            throw MemberColumns.Missing(typeof(T), lacking, dataset.Schema, MemberColumns.FilesAt(path), options.HasHeader
                 ? $" ({nameof(CsvDatasetOptions)}.AllowMissingColumns reads a member without a column as nulls.)"
                 : $" (The files are read as having no header: {nameof(CsvDatasetOptions)}.Schema names their columns.)");
         }
@@ -90,10 +90,54 @@ internal static class FileTables
         Schema types = JsonRowSchema<T>.Read;
         options = (options ?? new()) with { MemberTypes = MemberColumns.Types(members), Given = [] };
         JsonDataset dataset = async ? await JsonDataset.OpenAsync(path, options, cancellationToken).ConfigureAwait(false) : JsonDataset.Open(path, options);
-        string?[] found = MemberColumns.Find(typeof(T), members, dataset.Schema, path);
-        if (found.All(static c => c is null)) throw MemberColumns.Missing(typeof(T), [.. members.Select(static m => m.Name)], dataset.Schema, path);
+        string?[] found = MemberColumns.Find(typeof(T), members, dataset.Schema, MemberColumns.FilesAt(path));
+        if (found.All(static c => c is null)) throw MemberColumns.Missing(typeof(T), [.. members.Select(static m => m.Name)], dataset.Schema, MemberColumns.FilesAt(path));
         var (columns, fields) = Typed(members, found, types);
         return ReaderBatchSource.Of(NameOf(path), dataset.Typed(new Schema(fields, null)), columns);
+    }
+
+    // The same files as a table of all their columns, as they are.
+
+    public static async ValueTask<IBatchSource> ParquetAsync(string path, ParquetDatasetOptions? options, bool async, CancellationToken cancellationToken)
+    {
+        options = (options ?? new()) with { Given = [] };
+        ParquetDataset dataset = async ? await ParquetDataset.OpenAsync(path, options, cancellationToken).ConfigureAwait(false) : ParquetDataset.Open(path, options);
+        return new ParquetBatchSource(NameOf(path), dataset);
+    }
+
+    public static async ValueTask<IBatchSource> CsvAsync(string path, CsvDatasetOptions? options, bool async, CancellationToken cancellationToken)
+    {
+        options = (options ?? new()) with { Given = [] };
+        CsvDataset dataset = async ? await CsvDataset.OpenAsync(path, options, cancellationToken).ConfigureAwait(false) : CsvDataset.Open(path, options);
+        return ReaderBatchSource.Of(NameOf(path), dataset);
+    }
+
+    public static async ValueTask<IBatchSource> JsonAsync(string path, JsonDatasetOptions? options, bool async, CancellationToken cancellationToken)
+    {
+        options = (options ?? new()) with { Given = [] };
+        JsonDataset dataset = async ? await JsonDataset.OpenAsync(path, options, cancellationToken).ConfigureAwait(false) : JsonDataset.Open(path, options);
+        return ReaderBatchSource.Of(NameOf(path), dataset);
+    }
+
+    public static async ValueTask<IBatchSource> IpcAsync(string path, IpcDatasetOptions? options, bool async, CancellationToken cancellationToken)
+    {
+        options = (options ?? new()) with { Given = [] };
+        IpcDataset dataset = async ? await IpcDataset.OpenAsync(path, options, cancellationToken).ConfigureAwait(false) : IpcDataset.Open(path, options);
+        return ReaderBatchSource.Of(NameOf(path), dataset);
+    }
+
+    public static async ValueTask<IBatchSource> OrcAsync(string path, OrcDatasetOptions? options, bool async, CancellationToken cancellationToken)
+    {
+        options = (options ?? new()) with { Given = [] };
+        OrcDataset dataset = async ? await OrcDataset.OpenAsync(path, options, cancellationToken).ConfigureAwait(false) : OrcDataset.Open(path, options);
+        return ReaderBatchSource.Of(NameOf(path), dataset);
+    }
+
+    public static async ValueTask<IBatchSource> AvroAsync(string path, AvroDatasetOptions? options, bool async, CancellationToken cancellationToken)
+    {
+        options = (options ?? new()) with { Given = [] };
+        AvroDataset dataset = async ? await AvroDataset.OpenAsync(path, options, cancellationToken).ConfigureAwait(false) : AvroDataset.Open(path, options);
+        return ReaderBatchSource.Of(NameOf(path), dataset);
     }
 
     // The members' columns, and those in the types text is read in for them, also of a member without one, which reads nulls, unless rows are made without it.

@@ -51,6 +51,13 @@ internal static class Refusals
                 parts);
     }
 
+    /// <summary>What the engine refuses of a query without a row type: there is no step to be run in memory.</summary>
+    public static QueryRefusedException Untyped(IReadOnlyList<string> parts) =>
+        new(RefusalKind.Engine,
+            $"The query cannot run: the engine does not run {(parts.Count == 1 ? "this part" : $"these {parts.Count} parts")} of its plan yet (each named by its operator, "
+            + $"then the expression and the types it is over):\n- {string.Join("\n- ", parts)}\nNothing was read.",
+            parts);
+
     private static QueryRefusedException Unrun(IReadOnlyList<string> parts) =>
         new(RefusalKind.Engine,
             $"The query cannot run: the engine does not run {(parts.Count == 1 ? "this part" : $"these {parts.Count} parts")} of its plan yet (each named by its operator, "

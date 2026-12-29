@@ -85,6 +85,7 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
         "managed engine, a sorted file grouped as its rows come, a group over many batches",
         "managed engine, sorted files merged by their keys, hardly a byte held ahead", "managed engine, files sorted in opposite orders merged by their keys",
         "managed engine, a LINQ query scans parquet files", "managed engine, a LINQ query scans csv files", "managed engine, a LINQ query scans json files", "managed engine, a LINQ query scans ipc files", "managed engine, a LINQ query scans orc files", "managed engine, a LINQ query scans avro files",
+        "managed engine, a SQL query read as objects", "managed engine, a SQL query read by a data reader",
     ];
 
     // Where the call runs: a worker of the pool can run work it queued itself (its own queue); a thread of its own
@@ -1113,6 +1114,27 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
                 return () => Engine(call);
             case "managed engine, a LINQ query over rows" or "managed engine, a LINQ query over rows left early" or "managed engine, a LINQ query of groups sorted" or "managed engine, a LINQ query of rows joined" or "managed engine, a LINQ query of the last row" or "managed engine, a LINQ query over a list held":
                 return () => Facade(call);
+            case "managed engine, a SQL query read as objects" or "managed engine, a SQL query read by a data reader":
+            {
+                string folder = At("asked");
+                Directory.CreateDirectory(folder);
+                for (int f = 0; f < 3; f++) Scanned("parquet", Path.Combine(folder, $"{f}.parquet"), [.. Enumerable.Range(f * 20_000, 20_000).Select(static i => new Queried(i, $"p{i % 1000}"))]);
+                return () =>
+                {
+                    Kaminari.Sql.SqlCatalog catalog = new();
+                    catalog.Add("files", Kaminari.Linq.Query.ScanParquet(folder));
+                    Kaminari.Linq.Query query = catalog.Query("SELECT a.* FROM files a JOIN files b USING (Id) WHERE a.Id >= @least ORDER BY a.Id DESC", ("least", 1000));
+                    if (call.EndsWith("objects", StringComparison.Ordinal))
+                    {
+                        Assert.Equal(59_000, query.ToList<Queried>().Count);
+                        return;
+                    }
+                    using System.Data.Common.DbDataReader rows = query.ToDataReader();
+                    int read = 0;
+                    while (rows.Read()) read++;
+                    Assert.Equal(59_000, read);
+                };
+            }
             case { } scan when scan.StartsWith("managed engine, a LINQ query scans ", StringComparison.Ordinal):
             {
                 // The files listed, opened and matched with the members (a column widened, so that the reader converts it), then read ahead by the reader's helpers.

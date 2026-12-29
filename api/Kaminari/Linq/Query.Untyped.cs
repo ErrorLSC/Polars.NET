@@ -1,0 +1,98 @@
+using System.Data.Common;
+using Apache.Arrow;
+using Kaminari.Inazuma;
+using Kaminari.Inazuma.Files;
+using Kaminari.Samidare;
+using Kaminari.Samidare.IR;
+using Kaminari.Sazanami.Concurrency;
+using Kaminari.Sazanami.Data.Database;
+using Microsoft.FSharp.Collections;
+
+namespace Kaminari.Linq;
+
+public sealed partial class Query
+{
+    private readonly PlannedTable _table;
+    private readonly Lazy<CompiledQuery> _compiled;
+
+    internal Query(PlannedTable table)
+    {
+        _table = table;
+        _compiled = new(Compile);
+    }
+
+    /// <summary>The query as a table of its plan, for the queries that read it.</summary>
+    internal PlannedTable Table => _table;
+
+    /// <summary>The columns of the rows: their names and types, as the engine gives them (texts as views). Nothing is read for it but what plans the query.</summary>
+    /// <exception cref="NotSupportedException">The engine does not run the query as a whole.</exception>
+    public Schema Schema => _compiled.Value.Schema;
+
+    /// <summary>
+    /// The same rows as objects of <typeparamref name="T"/>, to go on in LINQ: the steps that follow and the query are planned as one, so that a filter still reaches the files.
+    /// Its members find their columns as those of <c>Scan...&lt;T&gt;</c> do (<see cref="Query"/>): by name, in any case and with or without underscores, a <c>long</c> into an <c>int</c> with
+    /// each value checked; columns no member names are left out. A type that is one value (<c>long</c>, <c>string</c>) takes the only column,
+    /// and a tuple (<c>(string Shop, decimal Total)</c>) all of them by their places.
+    /// </summary>
+    /// <typeparam name="T">The type of the rows: a record, class or struct with a member for each column wanted.</typeparam>
+    /// <exception cref="ArgumentException">A member has no column, or one whose values it cannot hold.</exception>
+    public Query<T> As<T>()
+    {
+        Schema columns = new([.. _table.Schema.Fields.Select(static f => new Field(f.Name, ArrowOf(f), f.Nullable))], null);
+        LogicalPlan plan = LogicalPlan.NewProject(
+            LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), _table.Schema), ListModule.OfSeq(MemberColumns.Project(typeof(T), MemberColumns.Of<T>(), columns)));
+        return new(new QueryProvider(SqlFrontend.Table(typeof(T).Name, plan, [SourceBinding.NewTable(_table)]), null), null);
+
+        static Apache.Arrow.Types.IArrowType ArrowOf(LogicalField field) =>
+            LogicalTypes.tryArrow(field.DataType)?.Value ?? throw new NotSupportedException($"The column '{field.Name}' is of the type {field.DataType.Display}, which no member reads: CAST it in the query.");
+    }
+
+    /// <summary>Runs the query: its rows as objects, whose members find their columns as <see cref="As{T}"/> says.</summary>
+    /// <typeparam name="T">The type of the rows: a record, class or struct with a member for each column wanted, or one value where there is one column.</typeparam>
+    /// <exception cref="ArgumentException">A member has no column, or one whose values it cannot hold.</exception>
+    /// <exception cref="NotSupportedException">The engine does not run the query as a whole.</exception>
+    public List<T> ToList<T>() => DualMode.Sync(((IBoundQuery)As<T>()).ListAsync<T>(async: false, CancellationToken.None));
+
+    /// <inheritdoc cref="ToList{T}"/>
+    public async Task<List<T>> ToListAsync<T>(CancellationToken cancellationToken = default) => await ((IBoundQuery)As<T>()).ListAsync<T>(async: true, cancellationToken).ConfigureAwait(false);
+
+    /// <summary>
+    /// Runs the query: its rows one after another, read by the names and the places of their columns, by whatever reads a database (Dapper, <c>SqlBulkCopy</c>, <c>DataTable.Load</c>).
+    /// The caller disposes the reader, and the run ends there.
+    /// </summary>
+    /// <exception cref="NotSupportedException">The engine does not run the query as a whole.</exception>
+    public DbDataReader ToDataReader() => DualMode.Sync(ReaderAsync(async: false, CancellationToken.None));
+
+    /// <inheritdoc cref="ToDataReader"/>
+    public async Task<DbDataReader> ToDataReaderAsync(CancellationToken cancellationToken = default) => await ReaderAsync(async: true, cancellationToken).ConfigureAwait(false);
+
+    private async ValueTask<DbDataReader> ReaderAsync(bool async, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        CompiledQuery query = _compiled.Value;
+        IBatchStream rows = query.Execute();
+        ArrowToDbStream reader = new(query.Schema, rows.ReadAsync, rows);
+        try
+        {
+            return await reader.StartAsync(async, cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            await reader.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
+    }
+
+    private CompiledQuery Compile()
+    {
+        var (plan, inOrder) = SqlFrontend.Optimize(_table, EngineBackend.Instance);
+        try
+        {
+            return PlanRun.Create(plan, _table.Sources, null, inOrder);
+        }
+        catch (UnsupportedPlanException refused)
+        {
+            throw Refusals.Untyped(refused.Parts);
+        }
+    }
+}
