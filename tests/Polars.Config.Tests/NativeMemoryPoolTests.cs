@@ -238,16 +238,13 @@ public sealed unsafe class NativeMemoryPoolTests : IDisposable
     [InlineData("512MiB", 512L << 20)]
     [InlineData(" 2 GiB ", 2L << 30)]
     [InlineData("0", 0L)]
-    [InlineData(null, 1L << 30)]
-    [InlineData(" ", 1L << 30)]
-    [InlineData("lots", 1L << 30)]
-    [InlineData("150%", 1L << 30)]
-    public void TheRetainSetting_IsASize_ElseTheDefault(string? setting, long limit) =>
-        Assert.Equal(limit, NativeMemoryPool.DefaultRetainLimit(setting));
-
-    [Fact]
-    public void TheRetainSetting_MayBeAShareOfTheMemoryTheProcessMayUse() =>
-        Assert.Equal((long)(GC.GetGCMemoryInfo().TotalAvailableMemoryBytes * 10.0 / 100), NativeMemoryPool.DefaultRetainLimit("10%"));
+    [InlineData("12.5%", 1L << 30)]
+    [InlineData(null, 2L << 30)]
+    [InlineData(" ", 2L << 30)]
+    [InlineData("lots", 2L << 30)]
+    [InlineData("150%", 2L << 30)]
+    public void TheRetainSetting_IsASizeOrAShare_ElseAQuarterOfTheMemory(string? setting, long limit) =>
+        Assert.Equal(limit, NativeMemoryPool.DefaultRetainLimit(setting, available: 8L << 30));
 
     [Fact]
     public void BlocksUnusedForAWholeTick_AreReleased()

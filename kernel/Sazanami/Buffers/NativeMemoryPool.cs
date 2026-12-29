@@ -49,21 +49,19 @@ internal static unsafe class NativeMemoryPool
 
     /// <summary>
     /// The most bytes ever kept in unused blocks, whatever the bytes in use: <see cref="RetainVariable"/> when set, else
-    /// 1 GiB. A block freed beyond <see cref="RetainCap"/> goes back to the system.
+    /// a quarter of the memory the process may use. A block freed beyond <see cref="RetainCap"/> goes back to the system.
     /// </summary>
-    internal static long RetainLimit { get; set; } = DefaultRetainLimit(Environment.GetEnvironmentVariable(RetainVariable));
+    internal static long RetainLimit { get; set; } = DefaultRetainLimit(Environment.GetEnvironmentVariable(RetainVariable), GC.GetGCMemoryInfo().TotalAvailableMemoryBytes);
 
     /// <summary>The bytes that may be kept however few are in use (64 MiB), within <see cref="RetainLimit"/>.</summary>
     internal static long RetainFloor { get; set; } = 64L << 20;
 
     /// <summary>
-    /// The <see cref="RetainLimit"/> a <see cref="RetainVariable"/> <paramref name="setting"/> gives (null, blank or
-    /// unreadable: 1 GiB — the pool must not fail over a setting).
+    /// The <see cref="RetainLimit"/> a <see cref="RetainVariable"/> <paramref name="setting"/> gives a process that may use
+    /// <paramref name="available"/> bytes (null, blank or unreadable: a quarter of them — the pool must not fail over a setting).
     /// </summary>
-    internal static long DefaultRetainLimit(string? setting) =>
-        !string.IsNullOrWhiteSpace(setting) && ByteSizes.TryParseSizeOrShare(setting, GC.GetGCMemoryInfo().TotalAvailableMemoryBytes, out long bytes)
-            ? bytes
-            : 1L << 30;
+    internal static long DefaultRetainLimit(string? setting, long available) =>
+        !string.IsNullOrWhiteSpace(setting) && ByteSizes.TryParseSizeOrShare(setting, available, out long bytes) ? bytes : available / 4;
 
     /// <summary>
     /// Whether blocks are handed out filled with 0xCC instead of whatever they held (fresh pages hold zeros): tests turn

@@ -58,7 +58,7 @@ the system allocator, which maps fresh pages (each faulting on first touch) for 
   beyond `RetainLimit`). A timer, running only while blocks are kept, frees the blocks that stayed unused through a
   whole tick. `Trim()` gives every kept block back at once.
 * **`POLARS_NET_POOL_RETAIN`** (`RetainVariable`) sets `RetainLimit`: a size (`512MiB`, `2GiB`, `0` to keep nothing)
-  or a share of the memory the process may use (`10%`). A setting that cannot be read leaves the default.
+  or a share of the memory the process may use (`10%`). By default, and where a setting cannot be read, it is a quarter of that memory.
 * Safe from any thread, finalizers included.
 * Test hooks: `Poison` hands blocks out filled with 0xCC (code reading memory it never wrote fails instead of passing by
   luck); `TimerEnabled` off and `Tick()` drive the release by hand; `RetainedBytes` and `LiveBytes`.
