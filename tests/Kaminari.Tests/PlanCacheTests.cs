@@ -59,6 +59,29 @@ public sealed class PlanCacheTests
         Assert.Equal(11, both.Count());
     }
 
+    /// <summary>How many rows a query has is planned without their order; its rows then are not, nor the other way round.</summary>
+    [Fact]
+    public void ACount_IsNotPlannedAsTheRows()
+    {
+        Query<Reading> table = Query.ScanRows(Shuffled);
+        IQueryable<double> sorted = table.Where(static r => r.Value > 3).OrderBy(static r => r.Value).Select(static r => r.Value);
+        double[] expected = [.. Shuffled.Where(static r => r.Value > 3).Select(static r => r.Value).Order()];
+        for (int run = 0; run < 3; run++)
+        {
+            Assert.Equal(expected.Length, sorted.Count());
+            Assert.Equal(expected, sorted);
+            Assert.Equal(expected.Sum(), sorted.Sum(), 6);
+            Assert.Equal(expected[0], sorted.First());
+        }
+        Expression query = sorted.Expression;
+        ILogicalTableSource root = ((IRootQuery)table).Root!;
+        for (int run = 0; run < 3; run++)
+        {
+            Assert.DoesNotContain("Sort", IrOps.Format(QueryCompiler.Compile(EngineBackend.Instance, root, typeof(double), query, false, true).Compiled.Plan));
+            Assert.Contains("Sort", IrOps.Format(QueryCompiler.Compile(EngineBackend.Instance, root, typeof(double), query, false, false).Compiled.Plan));
+        }
+    }
+
     /// <summary>Another engine's plan of the same query is another plan: what one runs is not given to the other.</summary>
     [Fact]
     public void ABackend_HasItsOwnPlans()
@@ -70,7 +93,7 @@ public sealed class PlanCacheTests
         for (int run = 0; run < 3; run++) Assert.Contains("Sort", Planned(new Unordered()));
         Assert.DoesNotContain("Sort", Planned(EngineBackend.Instance));
 
-        string Planned(IQueryBackend backend) => IrOps.Format(QueryCompiler.Compile(backend, root, typeof(Reading), query, false).Compiled.Plan);
+        string Planned(IQueryBackend backend) => IrOps.Format(QueryCompiler.Compile(backend, root, typeof(Reading), query, false, false).Compiled.Plan);
     }
 
     /// <summary>The engine's backend, but that it has no source check its order.</summary>

@@ -316,6 +316,15 @@ module internal ScalarPlanner =
         : ScalarQuery<'TResult> =
         let targetType = typeof<'TResult>
 
+        // What the terminal makes of the rows is the same in any order (those it reads in .NET are asked for anew, in theirs).
+        let rowsAlone =
+            match expression with
+            | :? MethodCallExpression as call ->
+                (match call.Method.Name with
+                 | "Count" | "LongCount" | "Any" | "All" | "Contains" | "Sum" | "Average" | "Min" | "Max" -> true
+                 | _ -> false)
+            | _ -> false
+
         let resolveSource (src: Expression) : ScalarSource =
             match sourceCache.TryGetValue src with
             | true, cached -> cached
@@ -323,7 +332,7 @@ module internal ScalarPlanner =
                 let resolved =
                     match provider.CreateQuery src with
                     | :? IInternalPlanSource as ps ->
-                        let compiled, requiresClientEvaluation, clientProjOpt = ps.GetLogicalPlanInfo()
+                        let compiled, requiresClientEvaluation, clientProjOpt = ps.GetLogicalPlanInfo rowsAlone
                         {
                             Plan = sources.Adopt(compiled.Plan, compiled.Sources, compiled.InOrder)
                             RequiresClientEvaluation = requiresClientEvaluation

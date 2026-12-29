@@ -350,7 +350,10 @@ module internal GroupOrderRelaxation =
     /// `apply` for a plan of which only the rows are observed, not their order: whether it has any.
     let applyToRowsAlone (plan: LogicalPlan) : LogicalPlan = relaxToFixpoint false false OrderNeed.Unordered plan |> fst
 
-    /// `apply`, and the join nodes of its result whose output order nothing observes. With `allowUnstableSort` the
+    /// `apply`, or with `rowsAlone` `applyToRowsAlone`, and the join nodes of its result whose output order nothing observes. With `allowUnstableSort` the
     /// plan's sorts leave ties unspecified, so their inputs' order is not observed.
+    let applyCollecting (rowsAlone: bool) (allowUnstableSort: bool) (relaxConstantGroups: bool) (plan: LogicalPlan) : LogicalPlan * HashSet<LogicalPlan> =
+        relaxToFixpoint allowUnstableSort relaxConstantGroups (if rowsAlone then OrderNeed.Unordered else OrderNeed.Ordered) plan
+
     let applyCollectingUnorderedJoins (allowUnstableSort: bool) (relaxConstantGroups: bool) (plan: LogicalPlan) : LogicalPlan * HashSet<LogicalPlan> =
-        relaxToFixpoint allowUnstableSort relaxConstantGroups OrderNeed.Ordered plan
+        applyCollecting false allowUnstableSort relaxConstantGroups plan

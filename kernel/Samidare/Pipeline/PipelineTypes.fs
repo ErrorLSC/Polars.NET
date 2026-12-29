@@ -15,8 +15,9 @@ type internal RowFetchKind =
 
 /// Internal interface allowing direct zero-reflection plan querying between Provider and Query instances.
 /// Returns the compiled, optimized query, whether client-side predicates / fallback apply, and the client projection.
+/// With `rowsAlone` whoever asks reads the rows in any order (how many there are, their sum): the query is optimized as one that has none.
 type IInternalPlanSource =
-    abstract member GetLogicalPlanInfo: unit -> CompiledLogicalQuery * bool * (Type * Func<obj, obj>) option
+    abstract member GetLogicalPlanInfo: rowsAlone: bool -> CompiledLogicalQuery * bool * (Type * Func<obj, obj>) option
 
 /// Internal normalized context capturing all GroupBy variants (C# 4-args, F# pipeline, Having, Sorts)
 type internal GroupFoldContext =

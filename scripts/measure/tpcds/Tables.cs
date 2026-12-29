@@ -90,6 +90,18 @@ namespace Polars.Tpcds
             Name = name, Sql = sql, Run = () => [reduce(query())], Drain = () => reduce(query()), Plan = () => Kaminari.Samidare.IR.LogicalPlanOps.formatPlan(((Kaminari.Samidare.IR.IInternalQueryExplainable)query()).CompileLogicalQuery().Plan),
         };
 
-        public static TpcdsCase Count<T>(string name, Func<IQueryable<T>> query, Func<string> sql) => Scalar(name, query, static source => source.LongCount(), sql);
+        public static TpcdsCase Count<T>(string name, Func<IQueryable<T>> query, Func<string> sql) => new()
+        {
+            Name = name, Sql = sql, Run = () => [query().LongCount()], Drain = () => query().LongCount(), Plan = () => Counted(query()),
+        };
+
+        // The plan of the count itself, as it is run.
+        private static string Counted<T>(IQueryable<T> rows)
+        {
+            var count = System.Linq.Expressions.Expression.Call(typeof(Queryable), nameof(Queryable.LongCount), [typeof(T)], rows.Expression);
+            var planned = Kaminari.Samidare.QueryCompiler.PlanScalar<long>(EngineBackend.Instance, rows.Provider, count);
+            return planned.Query.Terminal is Kaminari.Samidare.ScalarTerminal.RowCount { plan: var plan }
+                ? Kaminari.Samidare.IR.LogicalPlanOps.formatPlan(Kaminari.Samidare.PlanOptimizer.PrepareScalarPlan(EngineBackend.Instance, planned.Sources, plan)) : planned.Query.Terminal.ToString()!;
+        }
     }
 }

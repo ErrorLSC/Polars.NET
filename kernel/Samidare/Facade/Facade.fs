@@ -89,8 +89,8 @@ module internal QueryPlans =
 
     /// `plan` optimized, and the slots of the sources whose said order it leans on, where the backend has them check it.
     /// With `repeats` a subplan the plan holds more than once is one shared by its readers: LINQ writes a query out wherever it is used, where a text says
-    /// what it names (WITH).
-    let optimize (repeats: bool) (backend: IQueryBackend) (sources: SourceBinding array) (plan: LogicalPlan) : struct (LogicalPlan * int array) =
+    /// what it names (WITH). With `rowsAlone` its rows are asked for in any order: its joins may build whichever side.
+    let private optimizeWith (rowsAlone: bool) (repeats: bool) (backend: IQueryBackend) (sources: SourceBinding array) (plan: LogicalPlan) : struct (LogicalPlan * int array) =
         LogicalPlanOps.expectDepth plan
         // The SQL frontend shares a common table expression's plan among its references; their filters move down to it
         // first (a shared plan is a barrier to pushdown), constant ones drop the branches of unions they empty, and the
@@ -114,18 +114,21 @@ module internal QueryPlans =
         let unstable = Kaminari.Samidare.Config.SamidareConfig.AllowUnstableOrdering
         let statistics = Kaminari.Samidare.Config.SamidareConfig.CollectColumnStatistics
         let optimized, inOrder =
-            if backend.ChecksSourceOrder then LogicalOptimizer.optimizeCompleteInOrder unstable statistics sources prepared
-            else LogicalOptimizer.optimizeComplete unstable statistics sources prepared, []
+            LogicalOptimizer.complete rowsAlone unstable statistics backend.ChecksSourceOrder sources prepared
         let optimized = if backend.CountsDistinctByGrouping then OptimizerProbe.watched "DistinctsByGrouping" (GroupingRewrites.distinctsByGrouping sources) optimized else optimized
         let optimized = if backend.GroupsFasterByNumbers then OptimizerProbe.watched "NumberedStrings" (NumberedStrings.apply sources) optimized else optimized
         // Behind all others: what is still the same then is what every reader wants.
         let optimized = if backend.RepeatsSubplans then OptimizerProbe.watched "RepeatedSubplans" RepeatedSubplans.apply optimized else optimized
         struct (OptimizerProbe.tellCompleted sources optimized, Array.ofList inOrder)
 
-    /// `optimize` of a plan whose rows are asked for in any order: its joins may build whichever side.
-    let optimizeRows (backend: IQueryBackend) (sources: SourceBinding array) (plan: LogicalPlan) : struct (LogicalPlan * int array) =
+    /// `optimizeWith`, the plan's rows in their order.
+    let optimize (repeats: bool) (backend: IQueryBackend) (sources: SourceBinding array) (plan: LogicalPlan) : struct (LogicalPlan * int array) =
+        optimizeWith false repeats backend sources plan
+
+    /// `optimizeWith`, the plan's rows in any order.
+    let optimizeRows (repeats: bool) (backend: IQueryBackend) (sources: SourceBinding array) (plan: LogicalPlan) : struct (LogicalPlan * int array) =
         LogicalPlanOps.expectDepth plan
-        let struct (optimized, inOrder) = optimize false backend sources (GroupOrderRelaxation.applyToRowsAlone plan)
+        let struct (optimized, inOrder) = optimizeWith true repeats backend sources (GroupOrderRelaxation.applyToRowsAlone plan)
         struct (GroupOrderRelaxation.applyToRowsAlone optimized, inOrder)
 
 /// The LINQ frontend for C# backends: compiling a query's expression into an optimized pipeline, translating a lone
@@ -175,18 +178,18 @@ type QueryCompiler =
     /// (same expression shape, parameter values, root tables' schemas and configuration) when one exists, bound to this
     /// query's own roots. `effectiveExpr` is the query's expression after any language-specific rewrite; `targetType` is
     /// the query's element type. The pipeline carries its own fallback and UDF diagnostics. With `mergeDiagnostics`
-    /// (this query is grafted into an outer one being compiled), the outer compilation also takes them.
+    /// (this query is grafted into an outer one being compiled), the outer compilation also takes them. With `rowsAlone` nobody reads the order of its rows.
     static member Compile
-        (backend: IQueryBackend, root: ILogicalTableSource, targetType: Type, effectiveExpr: Expression, mergeDiagnostics: bool)
+        (backend: IQueryBackend, root: ILogicalTableSource, targetType: Type, effectiveExpr: Expression, mergeDiagnostics: bool, rowsAlone: bool)
         : CompiledPipeline =
         // Rows of a group that the elements hold and nothing lists, as lists, where the engine then runs the whole query.
         let listed = if mergeDiagnostics then None else GroupSteps.tryListRows effectiveExpr
-        match listed |> Option.map (fun listed -> QueryCompiler.CompileAsWritten(backend, root, targetType, listed, false)) with
+        match listed |> Option.map (fun listed -> QueryCompiler.CompileAsWritten(backend, root, targetType, listed, false, rowsAlone)) with
         | Some pipeline when pipeline.Compiled.Residual = ClientResidual.None && not pipeline.StepsOverGroups && pipeline.Udfs.IsEmpty -> pipeline
-        | _ -> QueryCompiler.CompileAsWritten(backend, root, targetType, effectiveExpr, mergeDiagnostics)
+        | _ -> QueryCompiler.CompileAsWritten(backend, root, targetType, effectiveExpr, mergeDiagnostics, rowsAlone)
 
     static member private CompileAsWritten
-        (backend: IQueryBackend, root: ILogicalTableSource, targetType: Type, effectiveExpr: Expression, mergeDiagnostics: bool)
+        (backend: IQueryBackend, root: ILogicalTableSource, targetType: Type, effectiveExpr: Expression, mergeDiagnostics: bool, rowsAlone: bool)
         : CompiledPipeline =
         let effectiveExpr, isGrouping = QueryCompiler.InlineComposedRoot effectiveExpr |> QueryCompiler.InlineComposedConstants |> sliceUnderChunks |> GroupSteps.selectLast
         let effectiveExpr = ParameterNames.apart effectiveExpr
@@ -211,7 +214,7 @@ type QueryCompiler =
             keyed
             |> Option.filter (fun _ -> not readsOuterRows)
             |> Option.bind (fun (_, keyExtraction) ->
-                QueryPlanCache.TryCreateProbe(backend, targetType, keyExtraction.NormalizedExpression, keyExtraction.Parameters, mergeDiagnostics))
+                QueryPlanCache.TryCreateProbe(backend, targetType, keyExtraction.NormalizedExpression, keyExtraction.Parameters, mergeDiagnostics, rowsAlone))
 
         let pipeline =
             match probe |> Option.bind QueryPlanCache.TryGetBound with
@@ -252,7 +255,7 @@ type QueryCompiler =
                     // no longer equal another reference to the same query in that query.
                     // (Short-circuit evaluation for the nodes that may fail the query comes before anything is reordered: SEMANTICS.md, Guards.)
                     if mergeDiagnostics then struct (EnumResolution.resolvePlan compiled.Plan |> RaisingGuards.ofPlan, [||])
-                    else Depth.guarded (fun () -> QueryPlans.optimize true scope.Backend compiled.Sources compiled.Plan)
+                    else Depth.guarded (fun () -> (if rowsAlone then QueryPlans.optimizeRows else QueryPlans.optimize) true scope.Backend compiled.Sources compiled.Plan)
                 let pipeline =
                     {
                         Compiled =
@@ -640,7 +643,7 @@ type SqlFrontend =
         use _schemas = PlanSchemaCache.Enter()
         let sql =
             Kaminari.Samidare.Sql.SqlParser.parseQuery Kaminari.Samidare.Sql.SqlDialect.Standard text
-            |> Kaminari.Samidare.Sql.SqlQueries.translateParsed catalog backend.SupportsAssertions backend.RunsWindowFrames "" (fun _ -> None) (QueryPlans.optimizeRows backend) text
+            |> Kaminari.Samidare.Sql.SqlQueries.translateParsed catalog backend.SupportsAssertions backend.RunsWindowFrames "" (fun _ -> None) (QueryPlans.optimizeRows false backend) text
         let struct (optimized, inOrder) = QueryPlans.optimize false backend sql.Sources sql.Plan
         struct (optimized, sql.Sources, inOrder))
 
@@ -663,7 +666,7 @@ type SqlFrontend =
         use _schemas = PlanSchemaCache.Enter()
         let sql =
             Kaminari.Samidare.Sql.SqlParameters.parse text holes parameters
-            |> Kaminari.Samidare.Sql.SqlQueries.translateParsed catalog backend.SupportsAssertions backend.RunsWindowFrames marker tableOf (QueryPlans.optimizeRows backend) text
+            |> Kaminari.Samidare.Sql.SqlQueries.translateParsed catalog backend.SupportsAssertions backend.RunsWindowFrames marker tableOf (QueryPlans.optimizeRows false backend) text
         PlannedTables.table "query" { Fields = sql.Columns |> List.map (fun (name, t) -> { Name = name; DataType = t; Nullable = true }) } sql.Plan sql.Sources)
 
     /// The order a text says as an ORDER BY's items, each a column of `schema` alone.

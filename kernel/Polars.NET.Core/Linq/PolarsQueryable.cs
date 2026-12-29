@@ -185,8 +185,8 @@ public sealed class PolarsQuery<T>
         QueryCompiler.SelectGroupsLast(_provider.Language == QueryLanguage.FSharp ? QueryCompiler.RewriteFSharpQuery(_expression) : _expression);
 
     /// <summary>Compiles the pipeline to optimized IR (see QueryCompiler.Compile).</summary>
-    private CompiledPipeline CompilePipeline(bool mergeDiagnostics) =>
-        QueryCompiler.Compile(PolarsQueryBackend.Instance, _provider.RootSource, _targetType, EffectiveExpression(), mergeDiagnostics);
+    private CompiledPipeline CompilePipeline(bool mergeDiagnostics, bool rowsAlone = false) =>
+        QueryCompiler.Compile(PolarsQueryBackend.Instance, _provider.RootSource, _targetType, EffectiveExpression(), mergeDiagnostics, rowsAlone);
 
     /// <summary>The compiled pipeline with its join scopes packed for materializing this query's elements.</summary>
     private (CompiledPipeline Pipeline, CompiledLogicalQuery Compiled) CompileForMaterialization()
@@ -341,11 +341,11 @@ public sealed class PolarsQuery<T>
             : DataFrameBuilder.FromRows(ExecuteQuery());
     }
 
-    Tuple<CompiledLogicalQuery, bool, FSharpOption<Tuple<Type, Func<object, object>>>> IInternalPlanSource.GetLogicalPlanInfo()
+    Tuple<CompiledLogicalQuery, bool, FSharpOption<Tuple<Type, Func<object, object>>>> IInternalPlanSource.GetLogicalPlanInfo(bool rowsAlone)
     {
         // No policy check here: sources needing client evaluation are enumerated by the scalar planner, and enumeration
         // (GetCompiledPlan) enforces the pipeline policy; for pure native sources it is a no-op.
-        var pipeline = CompilePipeline(false);
+        var pipeline = CompilePipeline(false, rowsAlone);
         var compiled = pipeline.Compiled;
         // The plan gives the rows its last step makes the elements of.
         if (pipeline.Stages.LastOrDefault() is { } last && QueryCompiler.IsPostCollect(last))

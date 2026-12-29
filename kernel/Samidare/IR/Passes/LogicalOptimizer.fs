@@ -63,16 +63,18 @@ module internal LogicalOptimizer =
     /// another is left to `optimize`: join order is chosen once the whole query is known. With `allowUnstableSort`
     /// ties of the plan's sorts are unspecified, which frees the order beneath them. `columnStatistics` says that the
     /// sources may have column statistics. With `sourceOrders`, what the sources say of their rows' order is leaned on
-    /// too: the slots of those a Sort was taken out by come with the plan, for the backend to have them check it.
-    let private complete (allowUnstableSort: bool) (columnStatistics: bool) (sourceOrders: bool) (sources: SourceBinding array) (plan: LogicalPlan) : LogicalPlan * int list =
+    /// too: the slots of those a Sort was taken out by come with the plan, for the backend to have them check it. With
+    /// `rowsAlone` nobody reads the order of the plan's own rows.
+    let complete (rowsAlone: bool) (allowUnstableSort: bool) (columnStatistics: bool) (sourceOrders: bool) (sources: SourceBinding array) (plan: LogicalPlan) : LogicalPlan * int list =
         let relaxed, unorderedJoins =
             plan
             |> optimize
+            |> OptimizerProbe.watched "RedundantDistincts" RedundantDistincts.apply
             |> OptimizerProbe.watched "KeysReduced" GroupingRewrites.reduceKeys
             |> OptimizerProbe.watched "EagerAggregation" (EagerAggregation.apply sources)
             |> OptimizerProbe.watched "UnionAggregateFlattening" UnionAggregateFlattening.apply
             |> OptimizerProbe.watched "GroupingSetsCascade" GroupingSetsCascade.apply
-            |> GroupOrderRelaxation.applyCollectingUnorderedJoins allowUnstableSort columnStatistics
+            |> GroupOrderRelaxation.applyCollecting rowsAlone allowUnstableSort columnStatistics
         let mutable leaned = []
         let sourceOrder = if sourceOrders then KnownOrder.saidBy sources else (fun _ -> [])
         let withoutRedundantSorts (plan: LogicalPlan) =
@@ -92,9 +94,9 @@ module internal LogicalOptimizer =
     /// `complete` by what the plan alone tells of its rows' order: for a backend that cannot have a source check the
     /// order it says, and for plans kept to be run over other sources of the same columns (the LINQ plan cache).
     let optimizeComplete (allowUnstableSort: bool) (columnStatistics: bool) (sources: SourceBinding array) (plan: LogicalPlan) : LogicalPlan =
-        fst (complete allowUnstableSort columnStatistics false sources plan)
+        fst (complete false allowUnstableSort columnStatistics false sources plan)
 
     /// `complete` leaning on the order the sources say their rows come in: the plan, and the slots of the sources to be
     /// read with that order checked.
     let optimizeCompleteInOrder (allowUnstableSort: bool) (columnStatistics: bool) (sources: SourceBinding array) (plan: LogicalPlan) : LogicalPlan * int list =
-        complete allowUnstableSort columnStatistics true sources plan
+        complete false allowUnstableSort columnStatistics true sources plan

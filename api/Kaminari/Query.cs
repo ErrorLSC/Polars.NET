@@ -66,8 +66,8 @@ public sealed class Query<T> : IOrderedQueryable<T>, IRootQuery, IInternalQueryE
 
     private Expression Compiled => QueryCompiler.SelectGroupsLast(Expression);
 
-    private CompiledPipeline Compile(bool mergeDiagnostics) =>
-        QueryCompiler.Compile(EngineBackend.Instance, _provider.Root, typeof(T), Compiled, mergeDiagnostics);
+    private CompiledPipeline Compile(bool mergeDiagnostics, bool rowsAlone = false) =>
+        QueryCompiler.Compile(EngineBackend.Instance, _provider.Root, typeof(T), Compiled, mergeDiagnostics, rowsAlone);
 
     // Whether the elements are made of the plan's rows in memory, not read as they are.
     private static string? MadeInMemory(CompiledPipeline pipeline)
@@ -201,12 +201,12 @@ public sealed class Query<T> : IOrderedQueryable<T>, IRootQuery, IInternalQueryE
 
     Expression IInternalQueryExplainable.CompiledExpression => Compiled;
 
-    Tuple<CompiledLogicalQuery, bool, FSharpOption<Tuple<Type, Func<object, object>>>> IInternalPlanSource.GetLogicalPlanInfo()
+    Tuple<CompiledLogicalQuery, bool, FSharpOption<Tuple<Type, Func<object, object>>>> IInternalPlanSource.GetLogicalPlanInfo(bool rowsAlone)
     {
         // (Whatever type the elements are asked for as, the rows are the same, and so is how many there are.)
-        if (_rowsUpcast.Value is { } rows) return ((IInternalPlanSource)rows).GetLogicalPlanInfo();
+        if (_rowsUpcast.Value is { } rows) return ((IInternalPlanSource)rows).GetLogicalPlanInfo(rowsAlone);
         if (Upcast() is { } upcast) throw upcast;
-        CompiledPipeline pipeline = Compile(false);
+        CompiledPipeline pipeline = Compile(false, rowsAlone);
         return Tuple.Create(pipeline.Compiled, MadeInMemory(pipeline) is not null || !ClientResidualOps.isNative(pipeline.Compiled.Residual), (FSharpOption<Tuple<Type, Func<object, object>>>)null!);
     }
 }

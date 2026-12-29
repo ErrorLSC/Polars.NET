@@ -67,6 +67,8 @@ type internal CompiledQueryKey =
         Culture: string
         /// Whether the pipeline is for grafting into another query, which leaves its plan unoptimized.
         ForGraft: bool
+        /// Whether the plan's rows come in any order.
+        RowsAlone: bool
     }
 
 [<NoEquality; NoComparison>]
@@ -378,6 +380,7 @@ type QueryPlanCache private () =
                         Culture = System.Globalization.CultureInfo.CurrentCulture.Name
                         StatisticsGeneration = Kaminari.Samidare.IR.QueryStatistics.Generation
                         ForGraft = false
+                        RowsAlone = false
                     }
             else
                 None
@@ -391,7 +394,8 @@ type QueryPlanCache private () =
             sourceType: Type,
             normalizedExpression: Expression,
             parameters: IReadOnlyDictionary<string, ExtractedParameter>,
-            forGraft: bool
+            forGraft: bool,
+            rowsAlone: bool
         ) : QueryCacheProbe option =
         if not QueryPlanCache.Enabled then
             None
@@ -409,7 +413,7 @@ type QueryPlanCache private () =
                 let rootTables = tables |> List.map Option.get |> Array.ofList
 
                 QueryPlanCache.TryCreateKey(backend, sourceType, normalizedExpression, parameters, rootTables)
-                |> Option.map (fun key -> { Key = { key with ForGraft = forGraft }; RootTables = rootTables; RootsInLambdas = rootsInLambdas })
+                |> Option.map (fun key -> { Key = { key with ForGraft = forGraft; RowsAlone = rowsAlone }; RootTables = rootTables; RootsInLambdas = rootsInLambdas })
             else
                 None
 
