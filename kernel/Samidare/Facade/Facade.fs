@@ -75,6 +75,41 @@ type PlanOptimizer =
         else
             GroupOrderRelaxation.apply resolved
 
+/// What the SQL frontend makes of a plan, for a LINQ query over a planned table too.
+module internal SqlPlans =
+
+    /// How many texts were translated, to mark the columns of each.
+    let mutable translations = 0
+
+    /// `plan` optimized, and the slots of the sources whose said order it leans on.
+    /// Without `leans` it leans on none: for a caller who does not hand them to the engine.
+    let optimize (leans: bool) (backend: IQueryBackend) (sources: SourceBinding array) (plan: LogicalPlan) : struct (LogicalPlan * int array) =
+        // The frontend shares a common table expression's plan among its references; their filters move down to it
+        // first (a shared plan is a barrier to pushdown), constant ones drop the branches of unions they empty, and the
+        // shared plan is filtered by what its references read. What decorrelation wrote twice, to join it by row
+        // number, is shared then, its filters in place. The rest of the optimization comes after.
+        let prepared =
+            EnumResolution.resolvePlan plan
+            |> RaisingGuards.ofPlan
+            // (Before what the sums' arguments have in common is made a column.)
+            |> OptimizerProbe.watched "SumsShared" GroupingRewrites.shareSums
+            |> CommonSubexpressions.apply
+            |> FilterNullSimplification.apply
+            |> PredicatePushdown.apply
+            |> ConstantFilterFolding.apply
+            |> CommonSubplanSharing.applyToNumbered backend sources
+            |> SharedConsumerFilters.apply
+        let unstable = Kaminari.Samidare.Config.SamidareConfig.AllowUnstableOrdering
+        let statistics = Kaminari.Samidare.Config.SamidareConfig.CollectColumnStatistics
+        let optimized, inOrder =
+            if leans && backend.ChecksSourceOrder then LogicalOptimizer.optimizeCompleteInOrder unstable statistics sources prepared
+            else LogicalOptimizer.optimizeComplete unstable statistics sources prepared, []
+        let optimized = if backend.CountsDistinctByGrouping then OptimizerProbe.watched "DistinctsByGrouping" (GroupingRewrites.distinctsByGrouping sources) optimized else optimized
+        let optimized = if backend.GroupsFasterByNumbers then OptimizerProbe.watched "NumberedStrings" (NumberedStrings.apply sources) optimized else optimized
+        // Behind all others: what is still the same then is what every reader wants.
+        let optimized = if backend.RepeatsSubplans then OptimizerProbe.watched "RepeatedSubplans" RepeatedSubplans.apply optimized else optimized
+        struct (OptimizerProbe.tellCompleted sources optimized, Array.ofList inOrder)
+
 /// The LINQ frontend for C# backends: compiling a query's expression into an optimized pipeline, translating a lone
 /// expression (part of Samidare's facade; see IrOps).
 [<AbstractClass; Sealed>]
@@ -172,6 +207,14 @@ type QueryCompiler =
                 let stages = flattenStages bound []
                 use scope = CompilationScope.Enter backend
                 let compiled = TreeBuilder.buildCompiledQuery rootBinding root.Schema isGrouping stages
+                // A table that is a plan is that plan from here on. (A plan for grafting keeps no Shared nodes.)
+                let isPlanned = PlannedTables.holds compiled.Sources
+                let compiled =
+                    if isPlanned then
+                        let plan, sources = PlannedTables.expand (not mergeDiagnostics) compiled.Plan compiled.Sources
+                        { compiled with Plan = plan; Sources = sources }
+                    else
+                        compiled
                 if (isGrouping || scope.StepsOverGroups) && compiled.Residual = ClientResidual.LinqToObjects then
                     match GroupSteps.tryFindQueryPerGroup bound with
                     | Some query ->
@@ -198,6 +241,9 @@ type QueryCompiler =
                                     // no longer equal another reference to the same query in that query.
                                     if mergeDiagnostics then
                                         resolved
+                                    elif isPlanned then
+                                        let struct (optimized, _) = SqlPlans.optimize false scope.Backend compiled.Sources compiled.Plan
+                                        optimized
                                     else
                                         resolved
                                         |> OptimizerProbe.watched "SumsShared" GroupingRewrites.shareSums
@@ -583,31 +629,46 @@ type SqlFrontend =
         // Each pass infers schemas of the nodes it meets: once per node for the whole translation, as a LINQ compile does.
         use _schemas = PlanSchemaCache.Enter()
         let sql = Kaminari.Samidare.Sql.SqlQueries.translate catalog backend.SupportsAssertions backend.RunsWindowFrames text
-        // The frontend shares a common table expression's plan among its references; their filters move down to it
-        // first (a shared plan is a barrier to pushdown), constant ones drop the branches of unions they empty, and the
-        // shared plan is filtered by what its references read. What decorrelation wrote twice, to join it by row
-        // number, is shared then, its filters in place. The rest of the optimization comes after.
-        let prepared =
-            EnumResolution.resolvePlan sql.Plan
-            |> RaisingGuards.ofPlan
-            // (Before what the sums' arguments have in common is made a column.)
-            |> OptimizerProbe.watched "SumsShared" GroupingRewrites.shareSums
-            |> CommonSubexpressions.apply
-            |> FilterNullSimplification.apply
-            |> PredicatePushdown.apply
-            |> ConstantFilterFolding.apply
-            |> CommonSubplanSharing.applyToNumbered backend sql.Sources
-            |> SharedConsumerFilters.apply
-        let unstable = Kaminari.Samidare.Config.SamidareConfig.AllowUnstableOrdering
-        let statistics = Kaminari.Samidare.Config.SamidareConfig.CollectColumnStatistics
-        let optimized, inOrder =
-            if backend.ChecksSourceOrder then LogicalOptimizer.optimizeCompleteInOrder unstable statistics sql.Sources prepared
-            else LogicalOptimizer.optimizeComplete unstable statistics sql.Sources prepared, []
-        let optimized = if backend.CountsDistinctByGrouping then OptimizerProbe.watched "DistinctsByGrouping" (GroupingRewrites.distinctsByGrouping sql.Sources) optimized else optimized
-        let optimized = if backend.GroupsFasterByNumbers then OptimizerProbe.watched "NumberedStrings" (NumberedStrings.apply sql.Sources) optimized else optimized
-        // Behind all others: what is still the same then is what every reader wants.
-        let optimized = if backend.RepeatsSubplans then OptimizerProbe.watched "RepeatedSubplans" RepeatedSubplans.apply optimized else optimized
-        struct (OptimizerProbe.tellCompleted sql.Sources optimized, sql.Sources, Array.ofList inOrder)
+        let struct (optimized, inOrder) = SqlPlans.optimize true backend sql.Sources sql.Plan
+        struct (optimized, sql.Sources, inOrder)
+
+    /// A SQL query over the catalog's tables as a table of its rows: read, its names and types resolved, not optimized. Its `@name`s are `parameters`,
+    /// found ignoring case.
+    /// Fails with SqlException where the text is not a query over these tables, or names a parameter not given, and with ArgumentException for a
+    /// parameter the text does not name, one given twice, or a value of a type SQL has none for.
+    static member Table
+        (catalog: Kaminari.Samidare.Sql.ISqlCatalog, backend: IQueryBackend, text: string, parameters: System.Collections.Generic.IReadOnlyList<struct (string * obj)>) : PlannedTable =
+        use _schemas = PlanSchemaCache.Enter()
+        let marker = $"{System.Threading.Interlocked.Increment(&SqlPlans.translations)}."
+        let sql =
+            Kaminari.Samidare.Sql.SqlParameters.parse text parameters
+            |> Kaminari.Samidare.Sql.SqlQueries.translateParsed catalog backend.SupportsAssertions backend.RunsWindowFrames marker text
+        PlannedTables.table "query" { Fields = sql.Columns |> List.map (fun (name, t) -> { Name = name; DataType = t; Nullable = true }) } sql.Plan sql.Sources
+
+    /// The order a text says as an ORDER BY's items, each a column of `schema` alone.
+    /// Fails with SqlException where it is not that.
+    static member internal Order(schema: LogicalSchema, text: string) : ColumnOrder list =
+        Kaminari.Samidare.Sql.SqlParser.parseOrder text
+        |> List.map (fun item ->
+            let fail reason hint = raise (Kaminari.Samidare.Sql.SqlException(reason, text, item.Span, hint))
+            match item.Expr.Kind with
+            | Kaminari.Samidare.Sql.SqlExprKind.Column [ name ] ->
+                match schema.Fields |> List.filter (fun f -> Kaminari.Samidare.Sql.SqlNames.matches name f.Name) with
+                | [ field ] ->
+                    let order = Kaminari.Samidare.Sql.SqlQueries.sortOrder item (ScalarExpr.Column field.Name)
+                    { Column = field.Name; Descending = order.Descending; NullsLast = ValueSome order.NullsLast }
+                | [] -> fail $"Unknown column {name.Text}" (Kaminari.Samidare.Sql.SqlNames.suggest name.Text schema.ColumnNames |> Option.map (fun n -> $"Did you mean {n}?"))
+                | _ -> fail $"The column name {name.Text} is ambiguous" (Some "Quote it to match one exactly.")
+            | _ -> fail "The order rows are stored in is said by columns alone" (Some "Write their names: day, id DESC."))
+
+    /// The rows of `plan` over `sources` as a table.
+    static member Table(name: string, plan: LogicalPlan, sources: SourceBinding array) : PlannedTable =
+        PlannedTables.table name (SchemaInference.inferPlanSchema plan) plan sources
+
+    /// A planned table's plan optimized for `backend`, as `Plan` optimizes a query's, and the slots of its sources whose said order it leans on.
+    static member Optimize(table: PlannedTable, backend: IQueryBackend) : struct (LogicalPlan * int array) =
+        use _schemas = PlanSchemaCache.Enter()
+        SqlPlans.optimize true backend table.Sources table.Plan
 
     /// A Spark SQL expression as Delta stores it (a CHECK constraint, a generated column, a column default) bound over
     /// the table's columns with Spark 4's ANSI semantics. TIMESTAMP values are read on the wall clock of

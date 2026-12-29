@@ -392,7 +392,8 @@ type QueryPlanCache private () =
                     | :? IInternalQueryExplainable as q -> Some q.RootTable
                     | _ -> None)
 
-            if tables |> List.forall Option.isSome then
+            // (The schema of a planned table does not tell its plan, which is written into the query's.)
+            if tables |> List.forall (function Some(:? PlannedTable) | None -> false | Some _ -> true) then
                 let rootTables = tables |> List.map Option.get |> Array.ofList
 
                 QueryPlanCache.TryCreateKey(sourceType, normalizedExpression, parameters, rootTables)

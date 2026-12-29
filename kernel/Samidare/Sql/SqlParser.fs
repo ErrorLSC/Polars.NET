@@ -46,7 +46,7 @@ module internal SqlParser =
     /// Deeper nesting than this is refused (a deeper text is not a query a person wrote).
     let private maxDepth = 200
 
-    type private Parser(dialect: SqlDialect, text: string, tokens: SqlToken array) =
+    type private Parser(dialect: SqlDialect, text: string, tokens: SqlToken array, parameter: SqlToken -> SqlLiteral) =
         let mutable pos = 0
         let mutable lastEnd = 0
         let mutable depth = 0
@@ -792,6 +792,7 @@ module internal SqlParser =
                     builder.Append(this.Advance().Text) |> ignore
                 this.Node(SqlExprKind.Literal(SqlLiteral.String(builder.ToString())), start)
             | SqlTokenKind.String -> literal (SqlLiteral.String t.Text)
+            | SqlTokenKind.Parameter -> literal (parameter t)
             | SqlTokenKind.Symbol when t.Text = "(" ->
                 if this.StartsQuery 1 then
                     let query = this.Parenthesized(fun () -> this.Query())
@@ -1304,9 +1305,12 @@ module internal SqlParser =
             this.AcceptSymbol ";" |> ignore
             if this.Peek.Kind <> SqlTokenKind.End then this.Expected("the end of the text", $"after the {what}")
 
-    let private parser dialect (text: string) =
+    let private parserWith dialect (text: string) parameter =
         if isNull text then nullArg "text"
-        Parser(dialect, text, SqlLexer.tokenize dialect text)
+        Parser(dialect, text, SqlLexer.tokenize dialect text, parameter)
+
+    let private parser dialect (text: string) =
+        parserWith dialect text (fun t -> raise (SqlException($"No value is given for the parameter @{t.Text}", text, t.Span, None)))
 
     /// Reads a query (one SELECT statement, possibly with WITH, set operations, ORDER BY and LIMIT). Fails with
     /// SqlException where the text is not one.
@@ -1315,6 +1319,20 @@ module internal SqlParser =
         let query = p.Query()
         p.Finish "query"
         query
+
+    /// Reads a query whose `@name`s stand for the literals `parameter` gives for them.
+    let parseQueryWith (parameter: SqlToken -> SqlLiteral) (text: string) : SqlQuery =
+        let p = parserWith SqlDialect.Standard text parameter
+        let query = p.Query()
+        p.Finish "query"
+        query
+
+    /// Reads the items of an ORDER BY alone.
+    let parseOrder (text: string) : SqlOrderItem list =
+        let p = parser SqlDialect.Standard text
+        let items = p.CommaList(fun () -> p.OrderItem())
+        p.Finish "order"
+        items
 
     /// Reads one scalar expression (a Delta CHECK constraint, a generated column's expression).
     let parseExpression (dialect: SqlDialect) (text: string) : SqlExpr =

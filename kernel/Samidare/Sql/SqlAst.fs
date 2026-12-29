@@ -56,6 +56,8 @@ type internal SqlLiteral =
     | Typed of typeName: string * value: string
     /// `INTERVAL '5' DAY`: the quoted value and the unit (upper case).
     | Interval of value: string * unit: string
+    /// `@name`: a value given beside the text (a text, a boolean or a null given so is the literal of it).
+    | Parameter of name: string * value: Kaminari.Samidare.IR.LiteralValue
 
 /// A type as written in CAST: its words upper case (`DOUBLE PRECISION`), its parameters (`DECIMAL(7, 2)`) and its type
 /// arguments (`MAP(VARCHAR, BIGINT)`, `MAP<STRING, BIGINT>`), named by `Fields` for a struct's (`STRUCT(a INTEGER, b VARCHAR)`).

@@ -157,7 +157,7 @@ module SqlQueryTests =
         match nodes (translate "SELECT s_id FROM store LIMIT 5 OFFSET 2").Plan |> List.pick (function LogicalPlan.Limit(_, o, c) -> Some(o, c) | _ -> None) with
         | 2L, 5u -> ()
         | other -> failwithf "unexpected %A" other
-        Assert.StartsWith("LIMIT must be a whole number written as a literal", (fails "SELECT s_id FROM store LIMIT s_id").Message)
+        Assert.StartsWith("LIMIT must be a whole number, none below 0, written as a literal or given as a parameter", (fails "SELECT s_id FROM store LIMIT s_id").Message)
 
     [<Fact>]
     let ``Output names are aliases, column names or the expression's text, made unique`` () =

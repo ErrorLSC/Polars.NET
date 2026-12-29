@@ -37,6 +37,7 @@
     <Compile Include="IR/LogicalPlan.fs" />
     <Compile Include="IR/CardinalityFeedback.fs" />
     <Compile Include="IR/SourceRegistry.fs" />
+    <Compile Include="IR/PlannedTable.fs" />
     <Compile Include="IR/SchemaInference.fs" />
     <Compile Include="IR/RaisingGuards.fs" />
     <Compile Include="IR/Passes/WindowFrames.fs" />
@@ -45,6 +46,7 @@
     <Compile Include="Sql/SqlAst.fs" />
     <Compile Include="Sql/SqlLexer.fs" />
     <Compile Include="Sql/SqlParser.fs" />
+    <Compile Include="Sql/SqlParameters.fs" />
     <Compile Include="Sql/SqlFormat.fs" />
     <Compile Include="Sql/SqlTypes.fs" />
     <Compile Include="Sql/SqlScope.fs" />

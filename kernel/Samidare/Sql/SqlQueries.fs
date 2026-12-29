@@ -30,7 +30,7 @@ type internal SqlJoinCore =
       Filters: ScalarExpr list }
 
 /// One translation's state: the text (for errors), the catalog, the sources read, fresh names, subquery scopes.
-type internal SqlTranslation(text: string, catalog: ISqlCatalog, supportsAssertions: bool, runsWindowFrames: bool) =
+type internal SqlTranslation(text: string, catalog: ISqlCatalog, supportsAssertions: bool, runsWindowFrames: bool, marker: string) =
     let sources = ResizeArray<SourceBinding>()
     let slots = Dictionary<ILogicalTableSource, int>(HashIdentity.Reference)
     let series = Dictionary<struct (string * int64 * int64 * int64 * string), SeriesSource>()
@@ -58,10 +58,11 @@ type internal SqlTranslation(text: string, catalog: ISqlCatalog, supportsAsserti
     member _.Catalog = catalog
     member _.Sources = sources.ToArray()
 
-    /// A column name no other column of the translation has: `name#n`.
+    /// A column name no other column of the translation has: `name#n`, or behind the `#` its marker first, which tells it from the
+    /// columns of other translations its plan may be written into.
     member _.Fresh(name: string) =
         names <- names + 1
-        $"{name}#{names}"
+        $"{name}#{marker}{names}"
 
     member _.NextScope() =
         scopes <- scopes + 1
@@ -555,7 +556,11 @@ module internal SqlQueries =
         let count (e: SqlExpr) what =
             match integerLiteral e with
             | Some v when v >= 0L -> v
-            | _ -> fail t e.Span $"{what} must be a whole number written as a literal" None
+            | _ ->
+                match e.Kind with
+                | SqlExprKind.Literal(SqlLiteral.Parameter(_, LiteralValue.Int32 n)) when n >= 0 -> int64 n
+                | SqlExprKind.Literal(SqlLiteral.Parameter(_, LiteralValue.Int64 n)) when n >= 0L -> n
+                | _ -> fail t e.Span $"{what} must be a whole number, none below 0, written as a literal or given as a parameter" None
         match q.Limit, q.Offset with
         | None, None -> bound
         | limit, offset ->
@@ -685,7 +690,7 @@ module internal SqlQueries =
                     | None -> sortOrder item (SqlExpressions.bind binder item.Expr).Expr)
             { bound with Plan = LogicalPlan.Sort(bound.Plan, orders) }
 
-    and private sortOrder (item: SqlOrderItem) (expr: ScalarExpr) : SortOrder =
+    and sortOrder (item: SqlOrderItem) (expr: ScalarExpr) : SortOrder =
         let descending = item.Direction = SqlSortDirection.Descending
         let nullsLast =
             match item.Nulls with
@@ -1772,9 +1777,12 @@ module internal SqlQueries =
     /// Translates a query to an IR plan: parsed, bound, its columns named as the query names them (a name given twice
     /// takes `_1`, `_2` suffixes), its subqueries replaced by joins. For an engine that does not run window
     /// frames, a window that has no other form is refused.
-    let translate (catalog: ISqlCatalog) (supportsAssertions: bool) (runsWindowFrames: bool) (text: string) : SqlPlan =
-        let query = SqlParser.parseQuery SqlDialect.Standard text
-        let t = SqlTranslation(text, catalog, supportsAssertions, runsWindowFrames)
+    let rec translate (catalog: ISqlCatalog) (supportsAssertions: bool) (runsWindowFrames: bool) (text: string) : SqlPlan =
+        translateParsed catalog supportsAssertions runsWindowFrames "" text (SqlParser.parseQuery SqlDialect.Standard text)
+
+    /// `translate` of a text already parsed, the names of its columns marked with `marker` (see SqlTranslation.Fresh).
+    and translateParsed (catalog: ISqlCatalog) (supportsAssertions: bool) (runsWindowFrames: bool) (marker: string) (text: string) (query: SqlQuery) : SqlPlan =
+        let t = SqlTranslation(text, catalog, supportsAssertions, runsWindowFrames, marker)
         let bound = bindQuery t { Ctes = []; Outer = None } query
         let seen = Dictionary<string, int>(StringComparer.OrdinalIgnoreCase)
         let names =
@@ -1790,5 +1798,7 @@ module internal SqlQueries =
         let plan = LogicalPlan.Project(bound.Plan, List.map2 (fun name (c: SqlOutput) -> name, col c.Internal) names bound.Columns)
         let options: Passes.Decorrelation.Options = { Fresh = t.Fresh; SupportsAssertions = supportsAssertions; CanonicalSlot = Passes.Decorrelation.slotsAlike (fun () -> t.Sources) }
         match Passes.Decorrelation.tryPlan options (unshareSelectingBranches (shareJoinCores t plan)) with
-        | Ok plan -> { Plan = unshareSingle plan; Sources = t.Sources; Columns = List.map2 (fun name (c: SqlOutput) -> name, c.Type) names bound.Columns }
+        | Ok plan ->
+            let plan, sources = PlannedTables.expand true (unshareSingle plan) t.Sources
+            { Plan = unshareSingle plan; Sources = sources; Columns = List.map2 (fun name (c: SqlOutput) -> name, c.Type) names bound.Columns }
         | Error reason -> raise (SqlException($"This subquery is not supported: {reason}", text, query.Span, None))

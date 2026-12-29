@@ -833,6 +833,7 @@ module internal SparkExpressions =
             | SqlLiteral.Null -> nullOf LogicalTypes.Null
             | SqlLiteral.Typed(typeName, text) -> typedLiteral cx span typeName text
             | SqlLiteral.Interval _ -> fail cx span "Intervals are not supported" None
+            | SqlLiteral.Parameter _ -> fail cx span "Parameters are not supported" None
 
         | SqlExprKind.Column name -> column cx span name
 

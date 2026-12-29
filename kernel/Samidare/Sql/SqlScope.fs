@@ -22,6 +22,9 @@ type SqlCatalog() =
         | -1 -> tables.Add((name, source))
         | i -> tables.[i] <- (name, source)
 
+    /// Removes the tables of a name, ignoring case; whether there was one.
+    member _.Unregister(name: string) : bool = tables.RemoveAll(fun (n, _) -> String.Equals(n, name, StringComparison.OrdinalIgnoreCase)) > 0
+
     interface ISqlCatalog with
         member _.TableNames = tables |> Seq.map fst |> List.ofSeq
 

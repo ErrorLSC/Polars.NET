@@ -16,6 +16,8 @@ type internal SqlTokenKind =
     | String
     /// A number with Spark's type suffix (`10L`, `1.5D`, `2BD`): its text as written.
     | SuffixedNumber
+    /// `@name`: a value given beside the text; the name in `Text`.
+    | Parameter
     /// Punctuation or an operator, its text in `Text`.
     | Symbol
     | End
@@ -64,7 +66,8 @@ module internal SqlLexer =
             | '|', '|' -> "||"
             | '&', '&' when not dialect.IsSpark -> "&&"
             | '@', '>' when not dialect.IsSpark -> "@>"
-            | '<', '@' when not dialect.IsSpark -> "<@"
+            // (`x <@low` compares with a parameter; the operator before a name has a space behind it.)
+            | '<', '@' when not dialect.IsSpark && not (i + 2 < text.Length && isWordStart text.[i + 2]) -> "<@"
             | ':', ':' when not dialect.IsSpark -> "::"
             | ':', '=' when not dialect.IsSpark -> ":="
             | '-', '>' when not dialect.IsSpark -> "->"
@@ -194,6 +197,12 @@ module internal SqlLexer =
                 while i < text.Length && isWordPart text.[i] do
                     i <- i + 1
                 add SqlTokenKind.Word (text.Substring(start, i - start)) start i
+            elif c = '@' && not dialect.IsSpark && i + 1 < text.Length && isWordStart text.[i + 1] then
+                let start = i
+                i <- i + 2
+                while i < text.Length && isWordPart text.[i] do
+                    i <- i + 1
+                add SqlTokenKind.Parameter (text.Substring(start + 1, i - start - 1)) start i
             elif dialect.IsSpark && (c = '\'' || c = '"') then
                 let value, stop = sparkString i c
                 add SqlTokenKind.String value i stop

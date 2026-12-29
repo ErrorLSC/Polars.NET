@@ -899,6 +899,12 @@ module internal SqlExpressions =
             // Spark's own syntax (SparkExpression texts are bound by SparkExpressions).
             | SqlLiteral.Suffixed _ -> fail binder span "Typed number suffixes are Spark's, not SQL's" None
             | SqlLiteral.Interval(text, unit) -> intervalOf binder span text unit
+            | SqlLiteral.Parameter(_, LiteralValue.Decimal m) ->
+                // (As the same number written in the text.)
+                let digits = Decimal.Truncate(abs m).ToString(CultureInfo.InvariantCulture).TrimStart('0').Length
+                let t = SqlTypes.decimal (max 1 (digits + int m.Scale), int m.Scale)
+                value (ScalarExpr.Cast(lit (LiteralValue.Decimal m), t, false)) t
+            | SqlLiteral.Parameter(_, given) -> value (lit given) given.DataType
 
         | SqlExprKind.Column name -> bindColumn binder span name
 
