@@ -21,7 +21,7 @@ module internal SqlParameters =
             match LiteralValue.TryOfObject value with
             | Some literal -> SqlLiteral.Parameter(name, literal)
             | None when (value :? System.Collections.IEnumerable) ->
-                invalidArg "parameters" $"The parameter @{name} is a sequence, and a parameter is one value. Add the values to the catalog as a table: catalog.Add(\"{name}\", values.AsQuery()), then x IN (SELECT value FROM {name})."
+                invalidArg "parameters" $"The parameter @{name} is a sequence, and a parameter is one value. Add the values to the catalog as a table: catalog.Add(\"{name}\", Query.ScanRows(values)), then x IN (SELECT value FROM {name})."
             | None -> invalidArg "parameters" $"The parameter @{name} is a {value.GetType().Name}: a parameter is a number, a text, a boolean, a date, a time or a length of time."
 
     /// The query of a text, its parameters found ignoring case.

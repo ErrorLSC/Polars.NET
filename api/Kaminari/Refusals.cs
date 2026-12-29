@@ -1,4 +1,4 @@
-namespace Kaminari.Linq;
+namespace Kaminari;
 
 /// <summary>Why a query is refused.</summary>
 internal enum RefusalKind

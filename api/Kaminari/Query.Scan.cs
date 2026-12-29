@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using Kaminari.Inazuma;
 using Kaminari.Inazuma.Files;
 using Kaminari.Samidare;
@@ -10,12 +11,12 @@ using Kaminari.Seseragi.Files.Json;
 using Kaminari.Seseragi.Files.Orc;
 using Kaminari.Seseragi.Files.Parquet;
 
-namespace Kaminari.Linq;
+namespace Kaminari;
 
 /// <summary>
-/// Queries over files, run by the managed engine: <c>Query.ScanParquet&lt;Sale&gt;("sales/*.parquet").Where(s => s.Amount > 100).ToList()</c>.
+/// Queries over files and rows in memory, run by the managed engine: <c>Query.ScanParquet&lt;Sale&gt;("sales/*.parquet").Where(s => s.Amount > 100).ToList()</c>.
 /// A path names a file, a directory (every file below it; its <c>key=value</c> directories are columns) or a glob (<c>*</c>, <c>?</c>,
-/// <c>[...]</c>, <c>**</c>), local or a URL; the options say the rest, another store among it.
+/// <c>[...]</c>, <c>**</c>), local or a URL; the options say the rest, another store among it. <see cref="ScanRows{T}"/> is over rows in memory.
 /// </summary>
 /// <remarks>
 /// <para>
@@ -40,6 +41,34 @@ namespace Kaminari.Linq;
 /// </remarks>
 public sealed partial class Query
 {
+    /// <summary>
+    /// A query over rows in memory, whose steps (<c>Where</c>, <c>Select</c>, <c>GroupBy</c>, <c>Join</c>, ...) or SQL (<see cref="Kaminari.Sql.SqlCatalog"/>) the managed engine runs when the
+    /// query's rows are asked for. A record, class or struct gives one column for each of its public readable properties; any other type one column named <c>value</c>.
+    /// <c>rows.AsQuery()</c> of <c>Kaminari.Linq</c> is the same.
+    /// <para>
+    /// The rows are not enumerated here, and not held: each run of a query enumerates them once for each time the query
+    /// reads them (a query that joins them with themselves enumerates twice, perhaps at the same time), on threads of the
+    /// engine's, and what the enumeration throws is the run's failure.
+    /// </para>
+    /// </summary>
+    /// <param name="rows">The rows; a query is given back as it is.</param>
+    /// <param name="sortedBy">The order the rows come in, as the query that would sort them so: <c>rows => rows.OrderBy(r => r.Day)</c>. It is believed without a look; see <see cref="Query"/>.</param>
+    /// <exception cref="ArgumentException"><paramref name="sortedBy"/> is more than an order by members of the rows, or the rows are a query's.</exception>
+    /// <exception cref="NotSupportedException">The type of the rows has no columns (one that contains itself).</exception>
+    public static Query<T> ScanRows<T>(IEnumerable<T> rows, Func<IQueryable<T>, IOrderedQueryable<T>>? sortedBy = null)
+    {
+        ArgumentNullException.ThrowIfNull(rows);
+        if (rows is not Query<T> query) return Of(new RowsSource<T>(rows), sortedBy);
+        return sortedBy is null ? query : throw new ArgumentException("The rows are a query's, which gives them in the order its steps make: sort them with OrderBy.", nameof(rows));
+    }
+
+    // A text is a sequence of characters, and would be taken as rows: the compiler tells who meant a path.
+    internal const string TextIsNoRows = "A text is no rows. Files are read by their format: Query.ScanParquet(path), ScanCsv(path), ScanJson(path), ... Where its characters are the rows, name their type: <char>.";
+
+    /// <summary>Not to be called: files are read by <see cref="ScanParquet(string, ParquetDatasetOptions, string)"/> and its like.</summary>
+    [Obsolete(TextIsNoRows, error: true), EditorBrowsable(EditorBrowsableState.Never)]
+    public static Query ScanRows(string path, string? sortedBy = null) => throw new NotSupportedException(TextIsNoRows);
+
     /// <summary>A query over the rows of Parquet files. An order the files declare of their rows is trusted.</summary>
     /// <typeparam name="T">The type of the rows: a record, class or struct with a member for each column wanted.</typeparam>
     /// <param name="path">A file, a directory or a glob.</param>

@@ -755,7 +755,7 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
     {
         IEnumerable<Queried> rows = Enumerable.Range(0, 80_000).Select(static i => new Queried(i, $"p{i % 1000}"));
         if (call.EndsWith("held")) rows = rows.ToList(); // several threads make its rows batches
-        Kaminari.Linq.Query<Queried> query = Kaminari.Linq.QueryExtensions.AsQuery(rows, new EngineOptions(BatchRows: 1000, Threads: 4, MorselRows: 2048), 1000);
+        Kaminari.Query<Queried> query = Kaminari.Linq.QueryExtensions.AsQuery(rows, new EngineOptions(BatchRows: 1000, Threads: 4, MorselRows: 2048), 1000);
         if (call.EndsWith("sorted"))
         {
             var groups = query.Where(static r => r.Id >= 0).GroupBy(static r => r.Part).Select(static g => new { g.Key, N = g.Count() }).OrderBy(static r => r.Key).ToList();
@@ -1122,8 +1122,8 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
                 return () =>
                 {
                     Kaminari.Sql.SqlCatalog catalog = new();
-                    catalog.Add("files", Kaminari.Linq.Query.ScanParquet(folder));
-                    Kaminari.Linq.Query query = catalog.Query("SELECT a.* FROM files a JOIN files b USING (Id) WHERE a.Id >= @least ORDER BY a.Id DESC", ("least", 1000));
+                    catalog.Add("files", Kaminari.Query.ScanParquet(folder));
+                    Kaminari.Query query = catalog.Query("SELECT a.* FROM files a JOIN files b USING (Id) WHERE a.Id >= @least ORDER BY a.Id DESC", ("least", 1000));
                     if (call.EndsWith("objects", StringComparison.Ordinal))
                     {
                         Assert.Equal(59_000, query.ToList<Queried>().Count);
@@ -1143,14 +1143,14 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
                 for (int f = 0; f < 3; f++) Scanned(format, Path.Combine(folder, $"{f}.{format}"), [.. Enumerable.Range(f * 20_000, 20_000).Select(static i => new Queried(i, $"p{i % 1000}"))]);
                 return () =>
                 {
-                    Kaminari.Linq.Query<WidelyQueried> query = format switch
+                    Kaminari.Query<WidelyQueried> query = format switch
                     {
-                        "parquet" => Kaminari.Linq.Query.ScanParquet<WidelyQueried>(folder),
-                        "csv" => Kaminari.Linq.Query.ScanCsv<WidelyQueried>(folder),
-                        "json" => Kaminari.Linq.Query.ScanJson<WidelyQueried>(folder),
-                        "ipc" => Kaminari.Linq.Query.ScanIpc<WidelyQueried>(folder),
-                        "orc" => Kaminari.Linq.Query.ScanOrc<WidelyQueried>(folder),
-                        _ => Kaminari.Linq.Query.ScanAvro<WidelyQueried>(folder),
+                        "parquet" => Kaminari.Query.ScanParquet<WidelyQueried>(folder),
+                        "csv" => Kaminari.Query.ScanCsv<WidelyQueried>(folder),
+                        "json" => Kaminari.Query.ScanJson<WidelyQueried>(folder),
+                        "ipc" => Kaminari.Query.ScanIpc<WidelyQueried>(folder),
+                        "orc" => Kaminari.Query.ScanOrc<WidelyQueried>(folder),
+                        _ => Kaminari.Query.ScanAvro<WidelyQueried>(folder),
                     };
                     Assert.Equal(30_000, query.Where(static r => r.Id % 2 == 0).ToList().Count);
                     Assert.Equal(20_000, query.Count(static r => r.Id >= 40_000));

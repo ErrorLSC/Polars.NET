@@ -4,6 +4,7 @@ using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using Apache.Arrow;
 using Kaminari.Inazuma;
+using Kaminari.Linq;
 using Kaminari.Samidare.IR;
 using Kaminari.Sazanami.Arrow.Compute;
 using Kaminari.Sazanami.Concurrency;
@@ -12,7 +13,7 @@ using Kaminari.Sazanami.Marshalling;
 using Microsoft.FSharp.Collections;
 using Microsoft.FSharp.Core;
 
-namespace Kaminari.Linq;
+namespace Kaminari;
 
 /// <summary>
 /// The rows of an enumerable as a table the engine reads. Nothing is enumerated before a run reads: each read of the table

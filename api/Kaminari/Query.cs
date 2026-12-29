@@ -4,6 +4,7 @@ using System.Linq.Expressions;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using Kaminari.Inazuma;
+using Kaminari.Linq;
 using Kaminari.Samidare;
 using Kaminari.Samidare.IR;
 using Kaminari.Sazanami.Concurrency;
@@ -11,14 +12,14 @@ using Kaminari.Sazanami.Data.Mapping;
 using Kaminari.Sazanami.Marshalling;
 using Microsoft.FSharp.Core;
 
-namespace Kaminari.Linq;
+namespace Kaminari;
 
 /// <summary>
 /// A query over rows, built with LINQ and run by the managed engine when its rows are asked for (<c>ToList</c>,
 /// <c>foreach</c>): the whole of it, or none. A query the engine cannot run as a whole is refused with a
 /// <see cref="NotSupportedException"/> that names the parts, before a row is read; no step of it is ever run over the rows
 /// in memory instead. One that ends in one value (<c>Count</c>, <c>First</c>, <c>Sum</c>, ...) runs there and then, by the same rule.
-/// Made by <see cref="QueryExtensions.AsQuery{T}(IEnumerable{T})"/>.
+/// Made by the <c>Scan</c> methods of <see cref="Query"/>, over files and rows in memory, and by <see cref="QueryExtensions.AsQuery{T}(IEnumerable{T})"/>.
 /// </summary>
 public sealed class Query<T> : IOrderedQueryable<T>, IRootQuery, IInternalQueryExplainable, IInternalPlanSource, IBoundQuery
 {

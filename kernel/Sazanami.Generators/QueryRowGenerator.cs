@@ -15,7 +15,7 @@ namespace Kaminari.Sazanami.Generators;
 [Generator(LanguageNames.CSharp)]
 public sealed class QueryRowGenerator : IIncrementalGenerator
 {
-    private const string Query = "Kaminari.Linq.Query`1", Queries = "global::Kaminari.Generated.QueryTypes", Rows = "global::Kaminari.Sazanami.Data.Generated.FrameRows";
+    private const string Query = "Kaminari.Query`1", Queries = "global::Kaminari.Generated.QueryTypes", Rows = "global::Kaminari.Sazanami.Data.Generated.FrameRows";
 
     public void Initialize(IncrementalGeneratorInitializationContext context)
     {
@@ -60,7 +60,7 @@ public sealed class QueryRowGenerator : IIncrementalGenerator
         else if (model.GetSymbolInfo(node, stop).Symbol is IMethodSymbol { IsGenericMethod: true } method)
         {
             bool ofQueryable = RowTypes.FullName(method.ContainingType) is "System.Linq.Queryable" or "Kaminari.Linq.AsyncQueryExtensions";
-            if (!ofQueryable && method.ContainingType.ContainingNamespace?.ToDisplayString() != "Kaminari.Linq") return ImmutableArray<GeneratedType>.Empty;
+            if (!ofQueryable && method.ContainingType.ContainingNamespace?.ToDisplayString() is not ("Kaminari" or "Kaminari.Linq")) return ImmutableArray<GeneratedType>.Empty;
             if (ofQueryable)
             {
                 foreach (ITypeSymbol type in method.TypeArguments) found.Element(type);

@@ -3,7 +3,7 @@ using Kaminari.Samidare;
 using Kaminari.Samidare.IR;
 using Microsoft.FSharp.Collections;
 
-namespace Kaminari.Linq;
+namespace Kaminari;
 
 /// <summary>The order a caller says the rows of a table are stored in, said as the query that would sort them so.</summary>
 internal static class StoredOrder

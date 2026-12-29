@@ -983,10 +983,10 @@ else if (args[1] is "scan")
             }
             Directory.Move(made, folder);
         }
-        Kaminari.Linq.Query<Sale> Scan() => format switch
+        Kaminari.Query<Sale> Scan() => format switch
         {
-            "parquet" => Kaminari.Linq.Query.ScanParquet<Sale>(folder), "ipc" => Kaminari.Linq.Query.ScanIpc<Sale>(folder), "orc" => Kaminari.Linq.Query.ScanOrc<Sale>(folder),
-            "avro" => Kaminari.Linq.Query.ScanAvro<Sale>(folder), "csv" => Kaminari.Linq.Query.ScanCsv<Sale>(folder), _ => Kaminari.Linq.Query.ScanJson<Sale>(folder),
+            "parquet" => Kaminari.Query.ScanParquet<Sale>(folder), "ipc" => Kaminari.Query.ScanIpc<Sale>(folder), "orc" => Kaminari.Query.ScanOrc<Sale>(folder),
+            "avro" => Kaminari.Query.ScanAvro<Sale>(folder), "csv" => Kaminari.Query.ScanCsv<Sale>(folder), _ => Kaminari.Query.ScanJson<Sale>(folder),
         };
         void Time(string name, Func<int> run)
         {
@@ -1007,10 +1007,10 @@ else if (args[1] is "scan")
         Time("1000 of its rows joined with all", () => Scan().Where(static s => s.Id < 1000).Join(Scan(), static s => s.Id, static s => s.Id, static (a, b) => new { a.Id, b.Price }).ToList().Count);
         string small = Path.Combine(root, $"small.{format}");
         if (!File.Exists(small)) SaleFiles.Write(format, small, [.. Enumerable.Range(0, 1000).Select(static i => new Sale(i * 1999, i, i, "s"))]);
-        Kaminari.Linq.Query<Sale> Small() => format switch
+        Kaminari.Query<Sale> Small() => format switch
         {
-            "parquet" => Kaminari.Linq.Query.ScanParquet<Sale>(small), "ipc" => Kaminari.Linq.Query.ScanIpc<Sale>(small), "orc" => Kaminari.Linq.Query.ScanOrc<Sale>(small),
-            "avro" => Kaminari.Linq.Query.ScanAvro<Sale>(small), "csv" => Kaminari.Linq.Query.ScanCsv<Sale>(small), _ => Kaminari.Linq.Query.ScanJson<Sale>(small),
+            "parquet" => Kaminari.Query.ScanParquet<Sale>(small), "ipc" => Kaminari.Query.ScanIpc<Sale>(small), "orc" => Kaminari.Query.ScanOrc<Sale>(small),
+            "avro" => Kaminari.Query.ScanAvro<Sale>(small), "csv" => Kaminari.Query.ScanCsv<Sale>(small), _ => Kaminari.Query.ScanJson<Sale>(small),
         };
         Time("all joined with a file of 1000", () => Scan().Join(Small(), static s => s.Id, static s => s.Id, static (a, b) => new { a.Id, b.Price }).ToList().Count);
         Time("a file of 1000 joined with all", () => Small().Join(Scan(), static s => s.Id, static s => s.Id, static (a, b) => new { a.Id, b.Price }).ToList().Count);
@@ -1021,12 +1021,12 @@ else if (args[1] is "scan")
         Time("every row, turned round", () => Scan().Reverse().Select(static s => s.Key).ToList().Count);
         // The rows' order said by the caller, beside the same queries that sort them.
         static IOrderedQueryable<Sale> ById(IQueryable<Sale> rows) => rows.OrderBy(static s => s.Id);
-        Kaminari.Linq.Query<Sale> Said() => format switch
+        Kaminari.Query<Sale> Said() => format switch
         {
-            "parquet" => Kaminari.Linq.Query.ScanParquet<Sale>(folder, sortedBy: ById), "ipc" => Kaminari.Linq.Query.ScanIpc<Sale>(folder, sortedBy: ById), "orc" => Kaminari.Linq.Query.ScanOrc<Sale>(folder, sortedBy: ById),
-            "avro" => Kaminari.Linq.Query.ScanAvro<Sale>(folder, sortedBy: ById), "csv" => Kaminari.Linq.Query.ScanCsv<Sale>(folder, sortedBy: ById), _ => Kaminari.Linq.Query.ScanJson<Sale>(folder, sortedBy: ById),
+            "parquet" => Kaminari.Query.ScanParquet<Sale>(folder, sortedBy: ById), "ipc" => Kaminari.Query.ScanIpc<Sale>(folder, sortedBy: ById), "orc" => Kaminari.Query.ScanOrc<Sale>(folder, sortedBy: ById),
+            "avro" => Kaminari.Query.ScanAvro<Sale>(folder, sortedBy: ById), "csv" => Kaminari.Query.ScanCsv<Sale>(folder, sortedBy: ById), _ => Kaminari.Query.ScanJson<Sale>(folder, sortedBy: ById),
         };
-        foreach (var (how, rows) in ((string, Func<Kaminari.Linq.Query<Sale>>)[])[("sorted", Scan), ("order said", Said)])
+        foreach (var (how, rows) in ((string, Func<Kaminari.Query<Sale>>)[])[("sorted", Scan), ("order said", Said)])
         {
             Time($"{how}: the ten last by id", () => rows().OrderByDescending(static s => s.Id).Take(10).ToList().Count);
             Time($"{how}: every price by id", () => rows().OrderBy(static s => s.Id).Select(static s => s.Price).ToList().Count);

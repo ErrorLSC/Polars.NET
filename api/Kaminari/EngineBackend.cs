@@ -3,7 +3,7 @@ using System.Reflection;
 using Kaminari.Samidare.IR;
 using Microsoft.FSharp.Core;
 
-namespace Kaminari.Linq;
+namespace Kaminari;
 
 /// <summary>
 /// The managed engine as the query compiler sees it. What the engine does not run is still written into the plan as what

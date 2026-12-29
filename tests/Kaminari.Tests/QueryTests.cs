@@ -279,6 +279,7 @@ public sealed class QueryTests
     {
         Query<Order> query = Rows.Orders.AsQuery();
         Assert.Same(query, query.AsQuery());
+        Assert.Same(query, Query.ScanRows(query));
         Assert.Throws<ArgumentNullException>(static () => ((IEnumerable<Order>)null!).AsQuery());
         Assert.Equal(typeof(Order), query.ElementType);
     }

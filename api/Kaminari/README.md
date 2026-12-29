@@ -21,7 +21,7 @@ record Total(string Region, decimal Amount);
 Over files, of which a query reads the columns and rows it needs:
 
 ```csharp
-using Kaminari.Linq;
+using Kaminari;
 
 List<Total> totals = Query.ScanParquet<Sale>("sales/**/*.parquet")
     .Where(s => s.Paid && s.Day >= new DateOnly(2024, 1, 1))
@@ -36,12 +36,12 @@ record Total(string Region, decimal Amount);
 In SQL, over a catalog of files, rows in memory and other queries, and on in LINQ where that is handier:
 
 ```csharp
-using Kaminari.Linq;
+using Kaminari;
 using Kaminari.Sql;
 
 SqlCatalog catalog = new();
 catalog.Add("sales", Query.ScanParquet("sales/**/*.parquet"));
-catalog.Add("shops", shops.AsQuery());
+catalog.Add("shops", Query.ScanRows(shops));
 
 Query totals = catalog.Query("""
     SELECT s.city, sum(amount) AS total FROM sales JOIN shops s ON s.id = shop_id
@@ -54,6 +54,14 @@ List<string> large = totals.As<CityTotal>().Where(t => t.Total > 1000).Select(t 
 record CityTotal(string City, decimal Total);
 ```
 
+## Namespaces
+
+| Namespace | What it is for |
+|---|---|
+| `Kaminari` | What a query is: `Query` and `Query<T>`, and the ways in: `Query.ScanParquet(path)` and its like over files, `Query.ScanRows(rows)` over rows in memory. LINQ's own steps (`System.Linq`) need no more |
+| `Kaminari.Linq` | `rows.AsQuery()`, the same as `Query.ScanRows(rows)`, and the awaited forms (`ToListAsync`, ...): extensions of any `IEnumerable<T>` and `IQueryable<T>`, seen only where they are asked for |
+| `Kaminari.Sql` | `SqlCatalog`: SQL over tables by name |
+
 ## Rules
 
 * **A query runs in the engine as a whole, or not at all.** What the engine cannot run is refused with a
@@ -61,7 +69,7 @@ record CityTotal(string City, decimal Total);
   it, and no step of a query is ever run over the rows in memory unasked: not a filter or a projection the compiler
   cannot write for the engine, not a function of the caller's. Whoever wants a step run in memory ends the query before
   it with `AsEnumerable()`.
-* **The rows are not held.** `AsQuery()` enumerates nothing. Each run enumerates the rows once for each time the query
+* **The rows are not held.** `Query.ScanRows(rows)` and `AsQuery()` enumerate nothing. Each run enumerates the rows once for each time the query
   reads them (twice where it joins them with themselves, perhaps at the same time), on the engine's threads, a batch of
   rows as the engine asks for one; the enumerator is disposed when the run ends, also where it ends early. What the
   enumeration throws is the run's failure, as it is. The rows of an array or a `List<T>` are read by several threads at
@@ -81,7 +89,7 @@ record CityTotal(string City, decimal Total);
 * **SQL**: `SqlCatalog` names the tables: files without a row type (`Query.ScanParquet(path)`), LINQ queries and SQL queries, those with steps as views. Names are found in any
   case, those of columns at last but for underscores too (`shop_id` for the member `ShopId`; not quoted ones), and a table's name is taken once. `catalog.Query(text)` reads the text, resolves its names and types over the tables there are then, and tells what is wrong with it at its place (`SqlException`); what
   the engine cannot run is refused as the rows or the `Schema` are asked for. A view and the query that reads it are planned as one; the order of its rows counts for its own limit alone.
-  `@name` in the text is a value given beside it, a constant to the plan; many values are a table (`catalog.Add("ids", ids.AsQuery())`).
+  `@name` in the text is a value given beside it, a constant to the plan; many values are a table (`catalog.Add("ids", Query.ScanRows(ids))`).
   A list `b` that holds `a` is asked for as `a <@ b`, with the space: `x <@low` is less than a parameter.
 * **SQL turns tables round** as DuckDB does: `UNPIVOT t ON jan, feb INTO NAME month VALUE amount` (or `FROM t UNPIVOT (amount FOR month IN (jan, feb AS 'February'))`) gives a row for each
   of the columns that is not NULL (`UNPIVOT INCLUDE NULLS (...)`: for each), and `PIVOT t ON month IN ('jan', 'feb') USING sum(amount) GROUP BY shop` (or
@@ -121,21 +129,21 @@ record CityTotal(string City, decimal Total);
 
 | File | What it holds |
 |---|---|
-| `Linq/QueryExtensions.cs` | `AsQuery()`: the entry |
-| `Linq/Query.Scan.cs` | `Query.Scan...`: the entries over files (the tables: `kernel/Inazuma.Files`) |
-| `Linq/Query.Untyped.cs` | `Query`: a query whose columns are known when it is made (files without a row type, SQL), and the ways its rows are read |
+| `Query.Scan.cs` | `Query.Scan...`: the entries over rows in memory and files (the tables: `RowsSource.cs`, `kernel/Inazuma.Files`) |
+| `Query.Untyped.cs` | `Query`: a query whose columns are known when it is made (files without a row type, SQL), and the ways its rows are read |
 | `Sql/SqlCatalog.cs` | `SqlCatalog`: the tables of SQL queries by name |
-| `Linq/Query.cs` | `Query<T>` (an `IQueryable<T>`: compiles, refuses, binds, reads the rows) and its provider |
+| `Query.cs` | `Query<T>` (an `IQueryable<T>`: compiles, refuses, binds, reads the rows) and its provider |
+| `Linq/QueryExtensions.cs` | `AsQuery()` |
 | `Linq/GroupsQuery.cs`, `Linq/ChunksQuery.cs` | Queries whose elements are groups, or chunks: made of the engine's rows as they are read |
 | `Linq/Terminals.cs` | The queries that end in one value |
 | `Linq/AsyncQueryExtensions.cs` | The awaited forms |
 | `Linq/ElementCode.cs` | What is made for a type of elements or groups known only as a query runs |
 | `Generated/QueryTypes.cs` | What generated code tells of these types, for an app without dynamic code |
-| `Linq/PlanRun.cs` | A plan bound for the engine, and what it gives read as rows or as one value |
-| `Linq/EngineBackend.cs` | The engine as the compiler sees it: its capabilities, and collections in memory as tables |
-| `Linq/StoredOrder.cs` | The order a caller says the rows are stored in, compiled from the query that says it |
-| `Linq/RowsSource.cs` | An enumerable as a table the engine reads (`IBatchSource`), a batch at a time |
-| `Linq/Refusals.cs` | The refusals: their kinds and what they say |
+| `PlanRun.cs` | A plan bound for the engine, and what it gives read as rows or as one value |
+| `EngineBackend.cs` | The engine as the compiler sees it: its capabilities, and collections in memory as tables |
+| `StoredOrder.cs` | The order a caller says the rows are stored in, compiled from the query that says it |
+| `RowsSource.cs` | An enumerable as a table the engine reads (`IBatchSource`), a batch at a time |
+| `Refusals.cs` | The refusals: their kinds and what they say |
 
 ## Tests
 

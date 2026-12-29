@@ -5,7 +5,7 @@ using Kaminari.Samidare.IR;
 using Kaminari.Sazanami.Concurrency;
 using Kaminari.Sazanami.Data.Mapping;
 
-namespace Kaminari.Linq;
+namespace Kaminari;
 
 /// <summary>A plan given to the engine, and what it gives read back as rows or as one value.</summary>
 internal static class PlanRun

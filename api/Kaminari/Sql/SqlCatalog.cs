@@ -1,4 +1,4 @@
-using Kaminari.Linq;
+using System.ComponentModel;
 using Kaminari.Samidare;
 using Kaminari.Samidare.IR;
 using Kernel = Kaminari.Samidare.Sql;
@@ -32,17 +32,23 @@ public sealed class SqlCatalog
         Add(name, query.Table);
     }
 
-    /// <summary>Adds a LINQ query as a table: files read as a type (<c>Query.ScanCsv&lt;Sale&gt;(path)</c>), rows in memory (<c>list.AsQuery()</c>), either with steps. Its columns are the members of <typeparamref name="T"/>; of a type that is one value, one named <c>value</c>.</summary>
+    /// <summary>Adds rows of a type as a table: files (<c>Query.ScanCsv&lt;Sale&gt;(path)</c>), rows in memory (<c>Query.ScanRows(list)</c>), either with the steps of a LINQ query. Its columns are the members of <typeparamref name="T"/>; of a type that is one value, one named <c>value</c>.</summary>
     /// <param name="name">The table's name, found in any case.</param>
     /// <param name="query">Its rows.</param>
-    /// <exception cref="ArgumentException">There is a table of this name, or the query is not one of <c>Kaminari.Linq</c>.</exception>
+    /// <exception cref="ArgumentException">There is a table of this name, or the query is another provider's (<c>list.AsQueryable()</c>).</exception>
     /// <exception cref="NotSupportedException">The query is not the engine's as a whole.</exception>
     public void Add<T>(string name, IQueryable<T> query)
     {
         ArgumentNullException.ThrowIfNull(query);
-        if (query is not Query<T> own) throw new ArgumentException($"The query is a {query.GetType().Name}, which the engine cannot take in: read its rows, and give them with AsQuery().", nameof(query));
+        if (query is not Query<T> own) throw new ArgumentException($"The query is a {query.GetType().Name}, which the engine cannot take in: read its rows, and give them with Query.ScanRows(rows).", nameof(query));
         Add(name, own.AsTable());
     }
+
+    /// <summary>Not to be called: a table is a query, <c>Query.ScanParquet(path)</c> for files.</summary>
+    [Obsolete(TextIsNoTable, error: true), EditorBrowsable(EditorBrowsableState.Never)]
+    public void Add(string name, string path) => throw new NotSupportedException(TextIsNoTable);
+
+    private const string TextIsNoTable = "A text is no table. Files are read by their format: catalog.Add(name, Query.ScanParquet(path)), ScanCsv(path), ScanJson(path), ... A view is a query of the catalog: catalog.Add(name, catalog.Query(sql)).";
 
     private void Add(string name, ILogicalTableSource table)
     {
@@ -65,7 +71,7 @@ public sealed class SqlCatalog
     /// <param name="sql">One query (<c>SELECT</c>, <c>WITH</c>), without statements that change anything.</param>
     /// <param name="parameters">
     /// The values of the <c>@name</c>s in the text: <c>("from", day)</c>. Numbers, texts, booleans, dates, times, lengths of time and nulls; many values are a table
-    /// (<c>catalog.Add("ids", ids.AsQuery())</c>, then <c>id IN (SELECT value FROM ids)</c>). (<c>&lt;@</c> with a name right behind it is less than a parameter; the operator that asks whether a list holds another has a space behind it.)
+    /// (<c>catalog.Add("ids", Query.ScanRows(ids))</c>, then <c>id IN (SELECT value FROM ids)</c>). (<c>&lt;@</c> with a name right behind it is less than a parameter; the operator that asks whether a list holds another has a space behind it.)
     /// </param>
     /// <exception cref="Kaminari.Samidare.Sql.SqlException">The text is not a query over these tables, or names a parameter not given: the message shows the place.</exception>
     /// <exception cref="ArgumentException">A parameter is not in the text, given twice, or of a type SQL has no value of.</exception>

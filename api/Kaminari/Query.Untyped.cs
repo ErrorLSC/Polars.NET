@@ -2,13 +2,14 @@ using System.Data.Common;
 using Apache.Arrow;
 using Kaminari.Inazuma;
 using Kaminari.Inazuma.Files;
+using Kaminari.Linq;
 using Kaminari.Samidare;
 using Kaminari.Samidare.IR;
 using Kaminari.Sazanami.Concurrency;
 using Kaminari.Sazanami.Data.Database;
 using Microsoft.FSharp.Collections;
 
-namespace Kaminari.Linq;
+namespace Kaminari;
 
 public sealed partial class Query
 {

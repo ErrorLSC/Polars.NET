@@ -12,7 +12,7 @@ namespace Sazanami.Tests;
 public sealed class QueryRowGeneratorTests
 {
     private const string Kaminari = """
-        namespace Kaminari.Linq
+        namespace Kaminari
         {
             public abstract class Query<T> : IQueryable<T>
             {
@@ -23,6 +23,15 @@ public sealed class QueryRowGeneratorTests
                 System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
             }
 
+            public abstract class Query
+            {
+                public static Query<T> ScanRows<T>(IEnumerable<T> rows) => null!;
+                public abstract Query<T> As<T>();
+            }
+        }
+
+        namespace Kaminari.Linq
+        {
             public static class QueryExtensions
             {
                 public static Query<T> AsQuery<T>(this IEnumerable<T> rows) => null!;
@@ -62,6 +71,8 @@ public sealed class QueryRowGeneratorTests
     [InlineData("R().Select(r => new { r.Id }).First()", "row { Id: int }")]
     [InlineData("from r in R() where r.Id > 1 select new { r.Name }", "row { Name: string }")]
     [InlineData("R().Select(r => r.Id).Chunk(3)", "element int")]
+    [InlineData("Kaminari.Query.ScanRows(new[] { new { A = 1 } })", "row { A: int }")]
+    [InlineData("((Kaminari.Query)null!).As<(int, string)>()", "row (int, string)")]
     public void ATypeAQueryGives_IsRegistered(string query, string key) => Assert.Contains($"// {key}", Run($"{Rows} static object X() => {query}; }}"));
 
     /// <summary>What generated code cannot name, and what is known only to the caller, is left to reflection, without a word.</summary>
