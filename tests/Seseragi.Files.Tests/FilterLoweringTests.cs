@@ -605,6 +605,44 @@ public class FilterLoweringTests
         }
     }
 
+    /// <summary>Any of several ranges of a column: those that overlap or touch become one, beside tests of other columns, under NOT and with nulls.</summary>
+    [Fact]
+    public void RangesOfAColumn_ThatOverlapOrTouch_AreOne()
+    {
+        Random random = new(8);
+        Spec[] ranged = [.. Specs.Where(static s => s.Name is "i8" or "u8" or "i32" or "i64" or "u64" or "dec" or "date32")];
+        Table table = RandomTable(random, 400);
+        for (int round = 0; round < 1500; round++)
+        {
+            Spec one = ranged[random.Next(ranged.Length)];
+            ScalarExpr Bound(BinaryOp op, Spec spec) => Bin(op, Col(spec.Name), ScalarExpr.NewLiteral(Lit(spec.Literals[random.Next(spec.Literals.Length)])));
+            ScalarExpr Range()
+            {
+                Spec spec = random.Next(5) == 0 ? ranged[random.Next(ranged.Length)] : one;
+                ScalarExpr low = Bound(random.Next(2) == 0 ? BinaryOp.GtEq : BinaryOp.Gt, spec), high = Bound(random.Next(2) == 0 ? BinaryOp.LtEq : BinaryOp.Lt, spec);
+                return random.Next(8) switch { 0 => low, 1 => high, 2 => Bound(BinaryOp.Eq, spec), _ => Bin(BinaryOp.And, low, high) };
+            }
+            ScalarExpr any = Enumerable.Range(0, random.Next(2, 5)).Select(_ => Range()).Aggregate(static (a, b) => Bin(BinaryOp.Or, a, b));
+            ScalarExpr filter = random.Next(3) == 0 ? Not(any) : any;
+            LoweredFilter lowered = FilterLowering.lower(table.Schema, filter);
+            Assert.True(lowered.Exact, Show(filter));
+            int[] truth = Truth(table, filter), got = Selected(table, lowered);
+            Assert.True(truth.SequenceEqual(got), $"{Show(filter)}\nlost {string.Join(", ", truth.Except(got).Take(5).Select(Values))}\nadded {string.Join(", ", got.Except(truth).Take(5).Select(Values))}");
+
+            string Values(int row) => string.Join(" ", ScalarExprOps.collectColumns(filter).Select(name => $"{name} {table.Model[name][row] ?? "null"}"));
+        }
+
+        // TPC-DS Q48's prices, and ranges that only touch: two comparisons. A gap, a single value: as they were written.
+        ScalarExpr Between(object low, object high) => Bin(BinaryOp.And, Bin(BinaryOp.GtEq, Col("dec"), ScalarExpr.NewLiteral(Lit(low))), Bin(BinaryOp.LtEq, Col("dec"), ScalarExpr.NewLiteral(Lit(high))));
+        // (What a program costs a row is the sum of its tests.)
+        double Cost(params ScalarExpr[] parts) => Lower(parts.Aggregate(static (a, b) => Bin(BinaryOp.Or, a, b))).Lowered.Program.Value.Cost;
+        double single = Cost(Between(50m, 200m));
+        Assert.Equal(single, Cost(Between(100m, 150m), Between(50m, 100m), Between(150m, 200m)));
+        Assert.Equal(single, Cost(Between(1m, 2m), Between(2.01m, 3m)));
+        Assert.Equal(2 * single, Cost(Between(1m, 2m), Between(2.02m, 3m)));
+        Assert.Equal(1.5 * single, Cost(Between(1m, 2m), Bin(BinaryOp.Eq, Col("dec"), ScalarExpr.NewLiteral(Lit(1.5m)))));
+    }
+
     [Fact]
     public void DroppedConjuncts_TakeTheirColumnsAlong()
     {

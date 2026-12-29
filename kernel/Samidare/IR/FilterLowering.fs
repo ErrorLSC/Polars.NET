@@ -92,7 +92,6 @@ module internal FilterLowering =
     let private booleanNode (column: int) = FilterNode.BooleanColumn column :> FilterNode
     let private constantNode (value: Nullable<bool>) = FilterNode.Constant value :> FilterNode
     let private andNode (operands: FilterNode[]) = FilterNode.And operands :> FilterNode
-    let private orNode (operands: FilterNode[]) = FilterNode.Or operands :> FilterNode
     let private notNode (operand: FilterNode) = FilterNode.Not operand :> FilterNode
     let private coalesceNode (operands: FilterNode[]) = FilterNode.Coalesce operands :> FilterNode
 
@@ -104,9 +103,73 @@ module internal FilterLowering =
 
     /// True on every value, null on nulls (a comparison every value satisfies).
     let private always (column: int) : FilterNode =
-        orNode [| notNode (isNullNode column); nullConstant () |]
+        FilterNode.Or [| notNode (isNullNode column); nullConstant () |] :> FilterNode
 
     let private i128 (v: int64) : Int128 = Int128.op_Implicit v
+
+    /// The values of a column of integers that a test keeps, from Low to High (the least and the greatest where it has no such end; none
+    /// where High is below Low), with the comparisons that say so: their values are ones the column's type holds, which a bound worked out may not be.
+    [<Struct; NoComparison; NoEquality>]
+    type private Range = { Column: int; Low: Int128; High: Int128; From: FilterNode voption; To: FilterNode voption }
+
+    /// The range a test is, or none for a test of another shape (equal to a value is one: what looks for single values is to see them).
+    let rec private rangeOf (node: FilterNode) : Range voption =
+        match node with
+        | :? FilterNode.Compare as test when test.Value.Kind = StoredScalarKind.Integer && test.Value.IntegerValue > Int128.MinValue && test.Value.IntegerValue < Int128.MaxValue ->
+            let value = test.Value.IntegerValue
+            let upTo high = ValueSome { Column = test.Column; Low = Int128.MinValue; High = high; From = ValueNone; To = ValueSome node }
+            let from low = ValueSome { Column = test.Column; Low = low; High = Int128.MaxValue; From = ValueSome node; To = ValueNone }
+            match test.Op with
+            | CompareOp.Lt -> upTo (value - Int128.One)
+            | CompareOp.LtEq -> upTo value
+            | CompareOp.Gt -> from (value + Int128.One)
+            | CompareOp.GtEq -> from value
+            | _ -> ValueNone
+        | :? FilterNode.And as all when all.Operands.Length > 0 ->
+            all.Operands
+            |> Array.map rangeOf
+            |> Array.reduce (fun a b ->
+                match a, b with
+                | ValueSome x, ValueSome y when x.Column = y.Column ->
+                    let struct (low, from) = if x.Low >= y.Low then struct (x.Low, x.From) else struct (y.Low, y.From)
+                    let struct (high, upTo) = if x.High <= y.High then struct (x.High, x.To) else struct (y.High, y.To)
+                    ValueSome { Column = x.Column; Low = low; High = high; From = from; To = upTo }
+                | _ -> ValueNone)
+        | _ -> ValueNone
+
+    /// Any of the tests. Ranges of one column that overlap or touch are one range: `x BETWEEN 100 AND 150 OR x BETWEEN 50 AND 100` is
+    /// `x BETWEEN 50 AND 150`, two comparisons a row and not four (what a disjunction over several tables leaves for one of them: TPC-DS Q13, Q48).
+    let private orNode (operands: FilterNode[]) : FilterNode =
+        let ranges = operands |> Array.map rangeOf
+        let test (range: Range) =
+            match range.From, range.To with
+            | ValueNone, ValueNone -> always range.Column
+            | ValueSome one, ValueNone
+            | ValueNone, ValueSome one -> one
+            | ValueSome from, ValueSome upTo -> andNode [| from; upTo |]
+        let joined =
+            ranges
+            |> Array.choose (function ValueSome range -> Some range | ValueNone -> None)
+            |> Array.groupBy _.Column
+            |> Array.collect (fun (column, own) ->
+                // By where they begin; the ones no value is in go, unless they are all there is.
+                let filled = own |> Array.filter (fun r -> r.Low <= r.High) |> Array.sortBy _.Low
+                if filled.Length = 0 then
+                    [| never column |]
+                else
+                    let apart = ResizeArray [ filled[0] ]
+                    for next in filled do
+                        let last = apart[apart.Count - 1]
+                        if last.High = Int128.MaxValue || next.Low <= last.High + Int128.One then
+                            if next.High > last.High then apart[apart.Count - 1] <- { last with High = next.High; To = next.To }
+                        else
+                            apart.Add next
+                    [| for range in apart -> test range |])
+        let others = Array.zip operands ranges |> Array.filter (fun (_, range) -> range.IsNone) |> Array.map fst
+        // (As they were written where that makes none of them fewer.)
+        if joined.Length + others.Length = operands.Length then FilterNode.Or operands :> FilterNode
+        elif joined.Length = 1 && others.Length = 0 then joined[0]
+        else FilterNode.Or(Array.append joined others) :> FilterNode
 
     /// The stored values of an integer-like column.
     let private integerRange (t: IArrowType) : (Int128 * Int128) option =
