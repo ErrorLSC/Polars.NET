@@ -52,6 +52,7 @@ public class MemoryBatchSourceTests
         public bool SharesRepeatedSubplanItself(LogicalPlan subplan) => false;
         public bool RepeatsSubplans => true;
         public bool GroupsFasterByNumbers => true;
+        public bool HasEnumType => false;
         public bool IsEngineAssembly(System.Reflection.Assembly assembly) => false;
         public Microsoft.FSharp.Core.FSharpOption<ILogicalTableSource>? TryBindExternalSource(object value) => null;
         public Exception CreatePushdownFailure(string stage, string expressionText, string unsupportedFeature) => new NotSupportedException(unsupportedFeature);

@@ -20,6 +20,8 @@ open Kaminari.Sazanami.Marshalling
 /// - FromValue gives an Enum: a literal becomes its category, any other expression maps values to categories.
 ///   An enum literal compared with, or chosen alongside, an expression of names becomes its member name, alongside a
 ///   value expression it stays its underlying value.
+///   For a backend without an Enum type (IBackendCapabilities.HasEnumType) it gives a member's name instead, which
+///   further steps read as any column of names.
 /// - ToName of an Enum is its string form, of names the canonical name of an alias; of a value it maps values to
 ///   names, keeping an undefined value's number.
 /// - A comparison of a member's value with a constant compares the names: equality with the constant's names, an
@@ -99,7 +101,18 @@ module internal EnumResolution =
     let private categoryLiterals (mapping: EnumMapping) =
         mapping.Categories |> List.map LiteralValue.String
 
-    let private enumType (mapping: EnumMapping) = LogicalType.Enum mapping.Categories
+    /// Whether an enum the query makes is its member's name: the backend compiled for has no type for enums.
+    let private enumsAreNames () = CompilationScope.TryCurrent |> Option.exists (fun scope -> not scope.Backend.HasEnumType)
+
+    /// `t` with a text for every enum in it.
+    let rec private named (t: LogicalType) : LogicalType =
+        match t with
+        | LogicalType.Enum _ -> LogicalTypes.String
+        | LogicalType.ListOf item -> LogicalType.ListOf(named item)
+        | LogicalType.StructOf fields -> LogicalType.StructOf [ for name, field in fields -> name, named field ]
+        | other -> other
+
+    let private enumType (mapping: EnumMapping) = if enumsAreNames () then LogicalTypes.String else LogicalType.Enum mapping.Categories
 
     /// The value, failing the query on an undefined member with the message ingestion raises
     /// (EnumCategories), rather than the engine's unmapped-value error.
@@ -119,7 +132,8 @@ module internal EnumResolution =
         | ScalarExpr.Literal(LiteralValue.Null _) -> ScalarExpr.Literal(LiteralValue.Null(enumType mapping))
         | ScalarExpr.Literal literal when List.contains literal mapping.Values ->
             let category = mapping.Categories.[List.findIndex ((=) literal) mapping.Values]
-            ScalarExpr.Cast(ScalarExpr.Literal(LiteralValue.String category), enumType mapping, true)
+            let name = ScalarExpr.Literal(LiteralValue.String category)
+            if enumsAreNames () then name else ScalarExpr.Cast(name, enumType mapping, true)
         | _ ->
             ScalarExpr.Function(
                 ScalarFunction.ReplaceStrict(mapping.Values, categoryLiterals mapping),
@@ -618,6 +632,9 @@ module internal EnumResolution =
                 | other -> other
             ScalarExpr.InList(inner', source', negated, nullsEqual)
 
+        // A null of an enum, or of what holds one.
+        | ScalarExpr.Literal(LiteralValue.Null t) when enumsAreNames () -> ScalarExpr.Literal(LiteralValue.Null(named t))
+        | ScalarExpr.Literal(LiteralValue.EmptyList t) when enumsAreNames () -> ScalarExpr.Literal(LiteralValue.EmptyList(named t))
         | ScalarExpr.Column _
         | ScalarExpr.Literal _ -> expr
         // A member's value is null where the member is, whatever its layout.

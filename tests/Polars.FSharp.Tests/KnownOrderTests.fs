@@ -595,6 +595,7 @@ module KnownOrderTests =
               member _.SharesRepeatedSubplanItself _ = false
               member _.RepeatsSubplans = false
               member _.GroupsFasterByNumbers = false
+              member _.HasEnumType = true
               member _.IsEngineAssembly _ = false
           interface ISourceBinder with
               member _.TryBindExternalSource _ = None }

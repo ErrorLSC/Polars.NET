@@ -302,6 +302,79 @@ internal sealed unsafe class FloatingToDecimalStep(int target, int source, bool 
     protected override string Failure(Worker worker, int row) => $"{Text(worker, source, 0, row)} does not fit Decimal({type.Precision}, {type.Scale}) (TRY_CAST gives null instead)";
 }
 
+/// <summary>
+/// The values of a register, given on: one whose <paramref name="isListed"/> (a boolean register) is not true fails the query on a row of
+/// <paramref name="active"/>, with <paramref name="message"/>, the first "{}" in it the value.
+/// </summary>
+internal sealed class ListedStep(int target, int value, int isListed, string message, ActiveRows active) : Step
+{
+    public override IEnumerable<int> Reads => [value, isListed, .. active.Tests.Select(static t => t.Test)];
+
+    public override int Writes => target;
+
+    public override bool Computes => false;
+
+    public override bool MayFail => true;
+
+    public override void Run(Worker worker)
+    {
+        ref readonly ColumnBlock values = ref worker.Registers[value];
+        worker.Registers[target] = values;
+        Span<ulong> failed = worker.Scratch.RentMask(worker.Length), listed = worker.Scratch.RentMask(worker.Length);
+        if (values.LoadValid(failed)) Masks.Fill(failed, worker.Length, true);
+        BlockKernels.LoadTrue(worker.Registers[isListed], listed, worker.Scratch);
+        Masks.AndNot(failed, listed);
+        if (Masks.IsZero(failed)) return;
+        int at = message.IndexOf("{}", StringComparison.Ordinal);
+        active.Check(worker, failed, row => new InvalidOperationException(at < 0 ? message : $"{message[..at]}{CheckedStep.Text(worker, value, 0, row)}{message[(at + 2)..]}"));
+    }
+}
+
+/// <summary>What values are looked up in, and what stands there for each: as blocks store them (<see cref="ValueMap"/>).</summary>
+internal sealed record Lookup(StorageType From, byte[][] Keys, StorageType To, byte[][] Values)
+{
+    public ValueMap Open() => new(From, Keys, To, Values);
+}
+
+/// <summary>What stands for each value of a register in <paramref name="lookup"/>: one that is not there fails the query on the rows of <paramref name="active"/>.</summary>
+internal sealed unsafe class LookupStep(int target, int source, Lookup lookup, ActiveRows active, ScalarExpr shown) : CheckedStep(target, active, shown)
+{
+    protected override int[] Inputs => [source];
+
+    protected override ColumnBlock Compute(Worker worker, out ulong* failed)
+    {
+        failed = null;
+        int words = Masks.Words(worker.Length);
+        ulong* missing = worker.Scratch.RentPointer<ulong>(words);
+        Span<ulong> rows = new(missing, words), listed = worker.Scratch.RentMask(worker.Length);
+        ref readonly ColumnBlock values = ref worker.Registers[source];
+        ColumnBlock result = worker.State(this, lookup.Open).Map(values, listed, worker.Scratch);
+        if (values.LoadValid(rows)) Masks.Fill(rows, worker.Length, true);
+        Masks.AndNot(rows, listed);
+        if (!Masks.IsZero(rows)) failed = missing;
+        return result;
+    }
+
+    protected override Exception Error(string message) => new InvalidCastException(message);
+
+    protected override string Failure(Worker worker, int row) => $"'{Text(worker, source, 0, row)}' is none of the values listed";
+}
+
+/// <summary>What stands for each value of a register in <paramref name="lookup"/>, and for one that is not there (a null too) the row's value of another register.</summary>
+internal sealed class LookupOrStep(int target, int source, int otherwise, Lookup lookup) : Step
+{
+    public override IEnumerable<int> Reads => [source, otherwise];
+
+    public override int Writes => target;
+
+    public override void Run(Worker worker)
+    {
+        Span<ulong> listed = worker.Scratch.RentMask(worker.Length);
+        ColumnBlock found = worker.State(this, lookup.Open).Map(worker.Registers[source], listed, worker.Scratch);
+        worker.Registers[target] = BlockKernels.Choose(listed, found, worker.Registers[otherwise], lookup.To, worker.Scratch);
+    }
+}
+
 /// <summary>The midnights of dates as times in <paramref name="unit"/>.</summary>
 internal sealed unsafe class MidnightStep(int target, int dates, TimeUnit unit, ActiveRows? active, ScalarExpr shown) : CheckedStep(target, active, shown)
 {

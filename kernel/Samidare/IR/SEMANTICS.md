@@ -192,6 +192,11 @@ cast to a coarser unit is the count at or before it (towards the past, also befo
 is in. Where the target has no value for one (a date whose midnight a count of nanoseconds does not reach, a time in
 seconds on a day no date counts), a strict `Cast` fails the query and another gives null: such a value never wraps.
 
+**Enums.** `EnumConvert` is resolved by how the enum is stored (`EnumResolution`): an `Enum`, the names of its members, or
+its numbers. An enum the query makes (a constant, a number converted) is an `Enum` where the backend has such a type
+(`IBackendCapabilities.HasEnumType`), else its member's name, ordered and compared by the member's value like every column
+of names. A number that names no member fails the query (`RequireListed`), where .NET would keep the number.
+
 **Date and time.** A `DateTimeOffset` is stored as a UTC instant, so its members read the UTC value: `Offset`
 is zero, and `Hour`, `DateTime` and `Ticks` are the UTC hour, time and ticks. `DtOffsetMonths` moves a date or time by calendar
 months, keeping the day unless the month is shorter (then its last day: 2000-01-31 plus one month is 2000-02-29).

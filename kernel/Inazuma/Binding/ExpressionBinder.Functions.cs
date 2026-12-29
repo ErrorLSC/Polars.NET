@@ -288,8 +288,29 @@ internal sealed partial class ExpressionBinder
             case ScalarExpr.Function { func: { IsBitwiseCountOnes: true } or { IsBitwiseLeadingZeros: true } or { IsBitwiseTrailingZeros: true }, args: [var bits] } f when TypeOf(bits) is IntegerType of && TypeOf(e) is UInt32Type:
                 return Mapped(e, bits, UInt32Type.Default, node, (target, input) => new BitCountStep(target, input, StorageTypes.Of(of),
                     f.func.IsBitwiseCountOnes ? BitCount.Ones : f.func.IsBitwiseLeadingZeros ? BitCount.LeadingZeros : BitCount.TrailingZeros));
+            // The members of an enum: values that must be some of a list, and what stands for each of them.
+            case ScalarExpr.Function { func: ScalarFunction.RequireListed { values: var listed, message: var message }, args: [var value, var guard] } when IsTrue(guard) && TypeOf(value) is IntegerType:
+            {
+                int values = Bind(value, node), test = Bind(ScalarExpr.NewInList(value, InListSource.NewLiterals(listed), false, false), node);
+                if (values == None || test == None) return None;
+                int target = Add(_registers[values].Type, e, _guard ?? Under(values));
+                Steps.Add(new ListedStep(target, values, test, message, Active(node)));
+                return target;
+            }
+            case ScalarExpr.Function { func: ScalarFunction.ReplaceStrict { oldValues: var old, newValues: var given }, args: { IsEmpty: false } args } f
+                when TypeOf(args.Head) is { } from && Written(f.returnType) is { } to && LookupOf(old, from, given, to) is { } lookup:
+            {
+                // (Without a value for those not listed, one fails the query.)
+                bool isStrict = args.Tail.IsEmpty;
+                int values = Bind(args.Head, node), otherwise = isStrict ? None : Bind(args.Tail.Head, node);
+                if (values == None || !isStrict && (otherwise == None || Common(TypeOf(otherwise), to) is null)) return None;
+                IArrowType type = ValueTypes.IsBytes(to) ? StringViewType.Default : to;
+                return isStrict
+                    ? Failing(e, type, [values], true, true, 0, node, (target, active, shown) => new LookupStep(target, values, lookup, active!, shown))
+                    : Made(e, type, [values, otherwise], target => new LookupOrStep(target, values, otherwise, lookup));
+            }
             // Where a guard is not true there is null, and no failure.
-            case ScalarExpr.Function { func: var f, args: [var value, var guard], returnType: var type } when (f.IsCheckedRescale || f.IsCheckedNarrow || f.IsCheckedCast) && !IsTrue(guard):
+            case ScalarExpr.Function { func: var f, args: [var value, var guard], returnType: var type } when (f.IsCheckedRescale || f.IsCheckedNarrow || f.IsCheckedCast || f.IsRequireListed) && !IsTrue(guard):
                 return Guarded(guard, type, always => ScalarExpr.NewFunction(f, Microsoft.FSharp.Collections.ListModule.OfArray([value, always]), type));
             case ScalarExpr.Function { func: { IsRequirePresent: true } required, args: var given } when !IsTrue(given.Last()) && TypeOf(given.Head) is { } present:
                 return Guarded(given.Last(), LogicalType.NewArrow(present), always => ScalarExpr.NewFunction(required, ListModule.OfArray([.. given.SkipLast(1), always]), LogicalType.NewArrow(present)));
@@ -419,10 +440,21 @@ internal sealed partial class ExpressionBinder
         return Failing(e, type, [input], strict, true, OwnDigits(type), node, (target, active, shown) => new TextCastStep(target, input, type, active, shown));
     }
 
-    /// <summary>Whether an expression over registers gives strings.</summary>
+    /// <summary>Texts and integers as a table to look values up in; null for values of other types, or one its type does not hold. (A key the column's type does not hold is in no row.)</summary>
+    private static Lookup? LookupOf(IEnumerable<LiteralValue> keys, IArrowType from, IEnumerable<LiteralValue> values, IArrowType to)
+    {
+        if (!IsLookedUp(from) || !IsLookedUp(to)) return null;
+        (byte[]? Key, byte[]? Value)[] pairs = [.. keys.Zip(values, (key, value) => (Stored(key, from), Stored(value, to))).Where(static pair => pair.Item1 is not null)];
+        return pairs.Any(static pair => pair.Value is null) ? null
+            : new(StorageTypes.InBlocks(from), [.. pairs.Select(static pair => pair.Key!)], StorageTypes.InBlocks(to), [.. pairs.Select(static pair => pair.Value!)]);
+
+        static bool IsLookedUp(IArrowType type) => type is IntegerType or StringType or StringViewType;
+    }
+
     /// <summary>Lists of strings.</summary>
     private static readonly ListType s_texts = new(new Apache.Arrow.Field("item", StringViewType.Default, true));
 
+    /// <summary>Whether an expression over registers gives strings.</summary>
     private bool IsText(ScalarExpr text) => TypeOf(text) is StringType or StringViewType;
 
     /// <summary>Whether a guard is the literal true: every row is taken.</summary>

@@ -49,6 +49,9 @@ internal sealed unsafe class ArrowBlocks : IRowBlocks
 
     private static long s_dictionaries;
 
+    /// <summary>A number no other dictionary has (<see cref="ColumnBlock.EntriesId"/>).</summary>
+    internal static long NextDictionary() => Interlocked.Increment(ref s_dictionaries);
+
     /// <summary>Reads the columns of <paramref name="arrays"/>, each of a type <see cref="StorageTypes.Carried"/> knows (or a dictionary of one <see cref="StorageTypes.TryOf"/> knows).</summary>
     /// <param name="arrays">The columns.</param>
     /// <param name="views">Whether strings and binaries of every layout are given as views (<see cref="StorageType.Views"/>); otherwise as they are.</param>
@@ -102,7 +105,7 @@ internal sealed unsafe class ArrowBlocks : IRowBlocks
             Column entries = Read(dictionary);
             column.Entries = _batch.RentPointer<ColumnBlock>(1);
             *column.Entries = Cut(entries, 0, dictionary.Length, _batch, _views);
-            column.EntriesId = Interlocked.Increment(ref s_dictionaries);
+            column.EntriesId = NextDictionary();
             column.Storage = column.Entries->Storage;
             return column;
         }

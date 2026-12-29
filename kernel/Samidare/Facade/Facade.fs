@@ -88,9 +88,12 @@ module internal SqlPlans =
         // first (a shared plan is a barrier to pushdown), constant ones drop the branches of unions they empty, and the
         // shared plan is filtered by what its references read. What decorrelation wrote twice, to join it by row
         // number, is shared then, its filters in place. The rest of the optimization comes after.
-        let prepared =
+        let resolved =
+            // (By what the backend has, also where no compilation is under way.)
+            use _scope = if CompilationScope.TryCurrent.IsNone then CompilationScope.Enter backend else null
             EnumResolution.resolvePlan plan
-            |> RaisingGuards.ofPlan
+        let prepared =
+            RaisingGuards.ofPlan resolved
             // (Before what the sums' arguments have in common is made a column.)
             |> OptimizerProbe.watched "SumsShared" GroupingRewrites.shareSums
             |> CommonSubexpressions.apply

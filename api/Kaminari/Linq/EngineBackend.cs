@@ -29,6 +29,8 @@ internal sealed class EngineBackend : IQueryBackend
     public bool RepeatsSubplans => true;
     public bool GroupsFasterByNumbers => true;
 
+    public bool HasEnumType => false;
+
     public bool IsEngineAssembly(Assembly assembly) => assembly == typeof(EngineBackend).Assembly;
 
     /// <summary>
