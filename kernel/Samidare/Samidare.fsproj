@@ -57,6 +57,7 @@
     <Compile Include="Sql/SparkExpressions.fs" />
     <Compile Include="Sql/SqlQueries.fs" />
     <Compile Include="QueryCache/QueryCacheKey.fs" />
+    <Compile Include="IR/GroupRow.fs" />
     <Compile Include="ExpressionPatterns.fs" />
     <Compile Include="TextOrder.fs" />
     <Compile Include="LinqReflectionCache.fs" />

@@ -52,14 +52,16 @@ public sealed class ArrowRowBuilder<[RowType, DynamicallyAccessedMembers(Dynamic
     {
         _plan = plan;
         _root = (NativeStructBuilder)NativeColumnBuilder.Create(new StructType(plan.Schema.FieldsList));
-        _writers = new RowWriter([.. plan.Columns.Select((c, i) => c.CreateWriter(_root.Children[i]))]);
+        var writers = new ArrowValueWriter?[plan.Places is null ? plan.Columns.Length : plan.Written];
+        for (int i = 0; i < plan.Columns.Length; i++) writers[plan.Places?[i] ?? i] = plan.Columns[i].CreateWriter(_root.Children[i]);
+        _writers = new RowWriter(writers);
         _append = plan.Append;
         _rowsAreRecords = plan.RowsAreRecords;
     }
 
     /// <summary>
     /// A builder of <paramref name="columns"/> alone (places in <see cref="Schema"/>, one at least), in this order: the other members are not
-    /// read. Null where the code for it cannot be made (without dynamic code the generated one is there, which writes them all).
+    /// read. Null where the code for it cannot be made (without dynamic code, for a type without generated code).
     /// </summary>
     internal static ArrowRowBuilder<T>? OfColumns(IReadOnlyList<int> columns)
     {
@@ -169,6 +171,12 @@ public sealed class ArrowRowBuilder<[RowType, DynamicallyAccessedMembers(Dynamic
         public Action<T, RowWriter> Append { get; } = append;
         public bool RowsAreRecords { get; } = rowsAreRecords;
 
+        /// <summary>Which of the columns <see cref="Append"/> writes each of <see cref="Columns"/> is, where they are not all: generated code passes over the others.</summary>
+        public int[]? Places { get; init; }
+
+        /// <summary>How many columns <see cref="Append"/> writes of a whole row, where <see cref="Places"/> says which.</summary>
+        public int Written { get; init; }
+
         public IReadOnlySet<string> MapColumns { get; } =
             columns.SelectMany((c, i) => RowLayout.MapPaths(c, schema.FieldsList[i].Name)).ToFrozenSet();
 
@@ -193,6 +201,14 @@ public sealed class ArrowRowBuilder<[RowType, DynamicallyAccessedMembers(Dynamic
         /// <summary>The plan of some of the columns of <paramref name="whole"/>, its code compiled here; null where none can be, or where the members are not found as the columns are.</summary>
         public static RowPlan? Part(RowPlan whole, IReadOnlyList<int> columns)
         {
+            if (FrameRows.Find(typeof(T)) is Registration<T>)
+            {
+                return new(new Schema([.. columns.Select(whole.Schema.GetFieldByIndex)], null), [.. columns.Select(c => whole.Columns[c])], whole.Append, rowsAreRecords: true)
+                {
+                    Places = [.. columns],
+                    Written = whole.Columns.Length,
+                };
+            }
             if (!RuntimeFeature.IsDynamicCodeSupported || !whole.RowsAreRecords || RowLayout.Members(typeof(T)) is not { } members
                 || !members.Select(static m => m.Name).SequenceEqual(whole.Schema.FieldsList.Select(static f => f.Name)))
                 return null;

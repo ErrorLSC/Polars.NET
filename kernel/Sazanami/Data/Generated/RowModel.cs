@@ -90,7 +90,7 @@ public sealed class RowModel<T>
     /// <summary>The members written, in the order of the columns.</summary>
     public required RowMember[] Columns { get; init; }
 
-    /// <summary>Writes a row: each of <see cref="Columns"/> once, in order.</summary>
+    /// <summary>Writes a row: each of <see cref="Columns"/> once, in order, but those the writer has none of (<see cref="RowWriter.Has"/>).</summary>
     public required Action<T, RowWriter> Write { get; init; }
 
     /// <summary>The members read: the parameters of the constructor called, else the properties and fields that can be set.</summary>
@@ -104,6 +104,9 @@ public sealed class RowModel<T>
     /// <see cref="Members"/> may lack a private setter or a larger private constructor.
     /// </summary>
     public bool External { get; init; }
+
+    /// <summary>Whether a row is made of all of <see cref="Members"/> alone: where one has no column, the rows are read by reflection, which knows other ways to them.</summary>
+    public bool Whole { get; init; }
 
     internal RowColumn[] LayOut() =>
         [.. Columns.Select(static c => new RowColumn(c.Name, c.Value.Node,
@@ -136,6 +139,7 @@ public sealed class RowModel<T>
             columns[i] = column;
             found.Add(i);
         }
+        int members = found.Count;
         if (presence >= 0)
         {
             Field field = schema.GetFieldByIndex(presence);
@@ -143,8 +147,9 @@ public sealed class RowModel<T>
             columns[^1] = presence;
             found = [open.Length - 1];
         }
-        if (found.Count == 0 && schema.FieldsList.Count > 0 && ArrowRowMapperHelpers.MappedMembers(typeof(T)) is { Count: > 0 } members)
-            throw ArrowRowMapperHelpers.NoMemberHasColumn(typeof(T), members, schema);
+        if (Whole && members < Members.Length) return ArrowRowMapper<T>.Reflected(schema, folding);
+        if (found.Count == 0 && schema.FieldsList.Count > 0 && ArrowRowMapperHelpers.MappedMembers(typeof(T)) is { Count: > 0 } mapped)
+            throw ArrowRowMapperHelpers.NoMemberHasColumn(typeof(T), mapped, schema);
 
         Func<RowReader, T> read = Read;
         if (folding != NullFolding.All || typeof(T).IsValueType || found.Count == 0)
@@ -165,9 +170,13 @@ public sealed class RowModel<T>
 [EditorBrowsable(EditorBrowsableState.Never)]
 public readonly struct RowWriter
 {
-    internal readonly ArrowValueWriter[] Columns;
+    internal readonly ArrowValueWriter?[] Columns;
 
-    internal RowWriter(ArrowValueWriter[] columns) => Columns = columns;
+    internal RowWriter(ArrowValueWriter?[] columns) => Columns = columns;
+
+    /// <summary>Whether the column is written: of rows of which some columns are needed, the others are not read either.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public bool Has(int column) => Columns[column] is not null;
 
     /// <summary>Writes the value of the column <paramref name="column"/>, whose <see cref="RowValue{T}"/> is of <typeparamref name="TValue"/>.</summary>
     /// <remarks>
@@ -178,7 +187,7 @@ public readonly struct RowWriter
     public void Write<TValue>(int column, TValue value)
     {
         Debug.Assert(Columns[column] is ArrowValueWriter<TValue>);
-        Unsafe.As<ArrowValueWriter<TValue>>(Columns[column]).Write(value);
+        Unsafe.As<ArrowValueWriter<TValue>>(Columns[column]!).Write(value);
     }
 }
 
@@ -206,6 +215,10 @@ public readonly struct RowReader
         Debug.Assert(column is TypedColumnAccessor<TValue>);
         return Unsafe.As<TypedColumnAccessor<TValue>>(column).GetTypedValue(_row);
     }
+
+    /// <summary>The same of a type code has no name for: that of <paramref name="value"/>.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public TValue Get<TValue>(int member, RowValue<TValue> value) => Get<TValue>(member);
 
     /// <summary>The value of a member of type <c>TValue?</c>, null for a null and for a member without a column.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

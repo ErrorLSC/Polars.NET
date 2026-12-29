@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.ComponentModel;
+using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using Apache.Arrow;
 using Apache.Arrow.Types;
@@ -20,7 +21,30 @@ public static class FrameRows
     private static readonly ConcurrentDictionary<Type, Registration> Registrations = new();
 
     /// <summary>Registers the generated code of <typeparamref name="T"/>; <paramref name="model"/> runs when the type is first used.</summary>
-    public static void Register<T>(Func<RowModel<T>> model) => Registrations[typeof(T)] = new Registration<T>(model);
+    public static void Register<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicMethods | DynamicallyAccessedMemberTypes.PublicProperties | DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.PublicConstructors)] T>(Func<RowModel<T>> model) => Registrations[typeof(T)] = new Registration<T>(model);
+
+    /// <summary>Registers how rows that are one value each are read, of a type that takes a null (a collection).</summary>
+    public static void RegisterValue<T>(RowValue<T> value) => ScalarRows.Add(new OneValue<T>(value, static reader => reader.Get<T>(0)));
+
+    /// <summary>The same of a value type (an enum), and of it or null.</summary>
+    public static void RegisterValueOrNull<T>(RowValue<T> value) where T : struct
+    {
+        ScalarRows.Add(new OneValue<T>(value, static reader => reader.Get<T>(0)));
+        ScalarRows.Add(new OneValue<T?>(Nullable(value), static reader => reader.GetNullable<T>(0)));
+    }
+
+    /// <summary>The model of a type code has no name for (an anonymous one), which <paramref name="sample"/> is of and never called for; every member must have its column, else a row is read by reflection.</summary>
+    public static RowModel<T> Model<T>(Func<T> sample, RowMember[] members, Action<T, RowWriter> write, Func<RowReader, T> read) =>
+        new() { Columns = members, Write = write, Members = members, Read = read, Whole = true };
+
+    /// <summary>A collection whose type code has no name for, as that of a <paramref name="sample"/>.</summary>
+    public static RowValue<TList> ListLike<TList, TItem>(Func<TList> sample, RowValue<TItem> item) => List<TList, TItem>(item);
+
+    /// <summary>A list of a type code has no name for, as a sample: never called.</summary>
+    public static List<T> ListOf<T>(T item) => [item];
+
+    /// <summary>A sequence of one, as a sample: never called.</summary>
+    public static IEnumerable<T> SequenceOf<T>(T item) => [item];
 
     /// <summary>A value with a layout of its own: a number, a text, a date, a <see cref="Guid"/>, ...</summary>
     /// <exception cref="ArgumentException"><typeparamref name="T"/> has none.</exception>

@@ -555,6 +555,7 @@ public static class ArrowRowMapper<[RowType, DynamicallyAccessedMembers(Dynamica
     private static CompiledArrowRowMapper<T> BuildMapper(Schema schema, NullFolding folding)
     {
         if (FrameRows.Find(typeof(T)) is Registration<T> { Model: var model }) return model.BuildMapper(schema, folding);
+        if (ScalarRows.TryBuild<T>(schema, folding) is { } one) return one;
         try
         {
             return Reflected(schema, folding);

@@ -21,7 +21,10 @@ internal sealed class RowEmitter
     private int _accessorCount;
     private bool _incomplete;
 
-    private RowEmitter(INamedTypeSymbol root, Compilation compilation, CancellationToken stop) => (_root, _compilation, _stop) = (root, compilation, stop);
+    // Of the types queries give, which nobody marked: anonymous ones, tuples and closed generic ones too, and what cannot be is left to reflection without a word.
+    private readonly bool _ofQuery;
+
+    private RowEmitter(INamedTypeSymbol root, Compilation compilation, CancellationToken stop, bool ofQuery = false) => (_root, _compilation, _stop, _ofQuery) = (root, compilation, stop, ofQuery);
 
     /// <summary>A member written or read: a property, a field, or a constructor's parameter.</summary>
     private readonly record struct Member(ISymbol Symbol, ITypeSymbol Type);
@@ -33,6 +36,55 @@ internal sealed class RowEmitter
         return new(type.ToDisplayString().Replace("@", ""), // a file name: no escaped keywords
             emitter._refusals.Count > 0 || emitter._incomplete ? "" : source, emitter._refusals.ToImmutableArray());
     }
+
+    /// <summary>The statements that register the rows of a type a query gives, and the accessors they need; null where they are read by reflection.</summary>
+    public static (string Statements, string Accessors)? OfQueryRows(INamedTypeSymbol type, Compilation compilation, CancellationToken stop)
+    {
+        RowEmitter emitter = new(type, compilation, stop, ofQuery: true);
+        if (!type.IsAnonymousType && !IsPlainTuple(type) && emitter.Refusal(type) is not null) return null;
+        emitter._open.Add(type);
+        string model = emitter.Model(type, "        ");
+        return emitter.IsGivenUp ? null : ($$"""
+                    {{Api}}.FrameRows.Register(static () =>
+                    {
+            {{emitter._locals}}            return {{model}};
+                    });
+
+            """, emitter._accessors.ToString());
+    }
+
+    /// <summary>The same with how one value of a type is read and written: <paramref name="use"/> says it of the names of those of <paramref name="types"/>.</summary>
+    public static (string Statements, string Accessors)? OfQueryValues(ITypeSymbol[] types, Compilation compilation, CancellationToken stop, Func<string[], string> use)
+    {
+        RowEmitter emitter = new(compilation.GetSpecialType(SpecialType.System_Object), compilation, stop, ofQuery: true);
+        string[] values = [.. types.Select(t => emitter.Value(t, new Member(t, t)))];
+        return emitter.IsGivenUp ? null : ($"        {{\n{emitter._locals}            {use(values)}\n        }}\n", emitter._accessors.ToString());
+    }
+
+    private bool IsGivenUp => _incomplete;
+
+    /// <summary>A tuple whose items are its fields (one of more than seven holds the others in another).</summary>
+    private static bool IsPlainTuple(ITypeSymbol type) => type is INamedTypeSymbol { IsTupleType: true, TupleElements.Length: > 1 and < 8 };
+
+    /// <summary>Whether code can write the name of a type: not where an anonymous one is in it.</summary>
+    public static bool HasName(ITypeSymbol type) => type switch
+    {
+        { IsAnonymousType: true } => false,
+        IArrayTypeSymbol array => HasName(array.ElementType),
+        INamedTypeSymbol named => named.TypeArguments.All(HasName) && (named.ContainingType is null || HasName(named.ContainingType)),
+        _ => true,
+    };
+
+    /// <summary>An expression of a type, never run: what the compiler takes a type without a name from.</summary>
+    private string Sample(ITypeSymbol type, Member member) => type switch
+    {
+        _ when HasName(type) => $"default({Name(type)})",
+        { IsAnonymousType: true } => $"new {{ {string.Join(", ", Columns(type).Select(m => $"{Identifier(m.Symbol.Name)} = {Sample(m.Type, m)}"))} }}",
+        IArrayTypeSymbol { Rank: 1 } array => $"new[] {{ {Sample(array.ElementType, member)} }}",
+        INamedTypeSymbol { TypeArguments: [var item] } when RowTypes.FullName(type) == "System.Collections.Generic.List`1" => $"{Api}.FrameRows.ListOf({Sample(item, member)})",
+        INamedTypeSymbol { TypeArguments: [var item] } when RowTypes.FullName(type) == "System.Collections.Generic.IEnumerable`1" => $"{Api}.FrameRows.SequenceOf({Sample(item, member)})",
+        _ => Refuse(member.Symbol, type, "a type without a name is in it."),
+    };
 
     private string File()
     {
@@ -69,7 +121,7 @@ internal sealed class RowEmitter
     /// <summary>Why the marked type cannot be one, and what to do; null when it can.</summary>
     private string? Refusal(INamedTypeSymbol type) => type switch
     {
-        _ when RowTypes.IsGeneric(type) => "it is generic, and its code is generated for one type. Mark a type without type parameters, or remove [FrameRow]: an unmarked type is read and written by reflection.",
+        _ when !_ofQuery && RowTypes.IsGeneric(type) => "it is generic, and its code is generated for one type. Mark a type without type parameters, or remove [FrameRow]: an unmarked type is read and written by reflection.",
         { IsStatic: true } or { IsRefLikeType: true } => "it has no instances that can be kept in a list of rows. Mark a record, class or struct.",
         { IsAbstract: true } => "it is abstract. Mark the types derived from it.",
         _ when !IsReachable(type) => "generated code cannot reach it. Make it (and the types it is nested in) internal or public.",
@@ -81,6 +133,7 @@ internal sealed class RowEmitter
     /// <summary>The members written, as RowLayout.Members finds them: the readable public properties, the type's own before its bases', else the public fields.</summary>
     private List<Member> Columns(ITypeSymbol type)
     {
+        if (IsPlainTuple(type)) return [.. ((INamedTypeSymbol)type).TupleElements.Select(static f => new Member(f.CorrespondingTupleField ?? f, f.Type))];
         List<Member> members = [];
         Dictionary<string, IPropertySymbol> seen = [];
         foreach (IPropertySymbol property in RowTypes.Hierarchy(type).SelectMany(static t => t.GetMembers()).OfType<IPropertySymbol>())
@@ -131,9 +184,10 @@ internal sealed class RowEmitter
     private string Model(INamedTypeSymbol type, string indent)
     {
         List<Member> columns = Columns(type);
+        if (type.IsAnonymousType || IsPlainTuple(type)) return Unnamed(type, columns, indent);
         IMethodSymbol? constructor = PrimaryConstructor(type);
         List<Member> members = constructor is null ? Settable(type) : [.. constructor.Parameters.Select(static p => new Member(p, p.Type))];
-        string writes = string.Concat(columns.Select((c, i) => $"{indent}        writer.Write<{Name(c.Type)}>({i}, {Read(c)});\n"));
+        string writes = string.Concat(columns.Select((c, i) => $"{indent}        if (writer.Has({i})) writer.Write<{Name(c.Type)}>({i}, {Read(c)});\n"));
         string external = RowTypes.Hierarchy(type).Any(t => !SymbolEqualityComparer.Default.Equals(t.ContainingAssembly, _compilation.Assembly)) ? $"{indent}    External = true,\n" : "";
         return $$"""
             new {{Api}}.RowModel<{{Name(type)}}>
@@ -153,6 +207,29 @@ internal sealed class RowEmitter
             {{external}}{{indent}}}
             """;
     }
+
+    /// <summary>The model of an anonymous type, whose lambdas take it from a sample, or of a tuple: made of all of its members.</summary>
+    private string Unnamed(INamedTypeSymbol type, List<Member> members, string indent)
+    {
+        string facts = Facts(members, indent);
+        string writes = string.Concat(members.Select((m, i) => $"{indent}        if (writer.Has({i})) writer.Write({i}, row.{Identifier(m.Symbol.Name)});\n"));
+        string[] reads = [.. members.Select((m, i) => HasName(m.Type) ? Get(m, i) : $"reader.Get({i}, {Value(m)})")];
+        string row = type.IsAnonymousType ? $"new {{ {string.Join(", ", members.Zip(reads, static (m, read) => $"{Identifier(m.Symbol.Name)} = {read}"))} }}" : $"new {Constructed(type)}({string.Join(", ", reads)})";
+        string sample = type.IsAnonymousType ? Sample(type, new Member(type, type)) : $"default({Constructed(type)})";
+        return $$"""
+            {{Api}}.FrameRows.Model(
+            {{indent}}    () => {{sample}},
+            {{indent}}    [
+            {{facts}}{{indent}}    ],
+            {{indent}}    (row, writer) =>
+            {{indent}}    {
+            {{writes}}{{indent}}    },
+            {{indent}}    reader => {{row}})
+            """;
+    }
+
+    /// <summary>A tuple by the name of its type, without those of its items: <c>ValueTuple&lt;int, string&gt;</c>.</summary>
+    private static string Constructed(INamedTypeSymbol tuple) => $"global::System.ValueTuple<{string.Join(", ", tuple.TupleElements.Select(static e => Name(e.Type)))}>";
 
     private string Facts(List<Member> members, string indent) =>
         string.Concat(members.Select(m => $"{indent}        new({Literal(m.Symbol.Name)}, {Value(m)}){Initializer(m)},\n"));
@@ -252,7 +329,7 @@ internal sealed class RowEmitter
         if (!IsReachable(type)) return Refuse(member.Symbol, member.Type, $"generated code cannot reach '{Show(type)}'. Make it (and the types it is nested in) internal or public.");
         if (type is INamedTypeSymbol { EnumUnderlyingType: { } underlying }) return $"Enum<{name}, {Name(underlying)}>()";
         if (RowTypes.IsFSharp(type)) return Refuse(member.Symbol, member.Type, "F# types are read and written by reflection alone. Use the C# type (T? for an option, List<T> for a list), or remove [FrameRow].");
-        if (RowTypes.IsTuple(type)) return Refuse(member.Symbol, member.Type, "tuples are read and written by reflection alone. Use a record with named members.");
+        if (RowTypes.IsTuple(type) && !(_ofQuery && IsPlainTuple(type) && HasName(type))) return Refuse(member.Symbol, member.Type, "tuples are read and written by reflection alone. Use a record with named members.");
 
         if (RowTypes.IsScalar(type)) return $"Scalar<{name}>()";
         if (type is INamedTypeSymbol { OriginalDefinition.SpecialType: SpecialType.System_Nullable_T, TypeArguments: [var core] })
@@ -260,7 +337,8 @@ internal sealed class RowEmitter
 
         if (type is IArrayTypeSymbol array)
         {
-            return array.Rank == 1
+            return array.Rank == 1 && !HasName(type) ? Like(array.ElementType)
+                : array.Rank == 1
                 ? $"List<{name}, {Name(array.ElementType)}>({Value(array.ElementType, member)})"
                 : Refuse(member.Symbol, member.Type, "an array of several dimensions has no column type. Use an array of arrays.");
         }
@@ -270,17 +348,20 @@ internal sealed class RowEmitter
             case [{ TypeArguments: [var item] }]:
                 if (item is INamedTypeSymbol { TypeArguments: [var key, var value] } && RowTypes.FullName(item) == "System.Collections.Generic.KeyValuePair`2" && RowTypes.IsDictionary(type))
                     return $"Map<{name}, {Name(key)}, {Name(value)}>({Value(key, member)}, {Value(value, member)})";
-                return $"List<{name}, {Name(item)}>({Value(item, member)})";
+                return HasName(type) ? $"List<{name}, {Name(item)}>({Value(item, member)})" : Like(item);
             case { Length: > 1 }:
                 return Refuse(member.Symbol, member.Type, "it is a collection of more than one type of item. Use a collection of one.");
         }
 
         if (type is { SpecialType: SpecialType.System_Object } or { TypeKind: TypeKind.Interface or TypeKind.Dynamic } or { IsAbstract: true } || Columns(type).Count == 0)
             return $"Text<{name}>()";
+        if (type is INamedTypeSymbol { IsAnonymousType: false } named && !IsPlainTuple(type) && !HasName(named)) return Refuse(member.Symbol, member.Type, "a type without a name is in it.");
         if (!_open.Add(type)) return Refuse(member.Symbol, member.Type, $"'{Show(type)}' contains itself, and a column has a fixed depth. Leave the member out, or remove [FrameRow].");
         string model = Model((INamedTypeSymbol)type, "        ");
         _open.Remove(type);
-        return $"Row<{name}>({model})";
+        return HasName(type) ? $"Row<{name}>({model})" : $"Row({model})";
+
+        string Like(ITypeSymbol item) => $"ListLike(() => {Sample(type, member)}, {Value(item, member)})";
     }
 
     /// <summary>The facts of a member beside its name and type.</summary>
@@ -347,6 +428,11 @@ internal sealed class RowEmitter
     /// <returns>An empty expression: the file is not used.</returns>
     private string Refuse(ISymbol member, ITypeSymbol type, string reason)
     {
+        if (_ofQuery)
+        {
+            _incomplete = true;
+            return "";
+        }
         DiagnosticInfo refusal = DiagnosticInfo.Create(true, Here(member), $"{Show(member.ContainingType)}.{member.Name}", Show(type), reason);
         // Once for a positional property and its parameter.
         if (!_refusals.Any(r => (r.Subject, r.Reason) == (refusal.Subject, refusal.Reason))) _refusals.Add(refusal);

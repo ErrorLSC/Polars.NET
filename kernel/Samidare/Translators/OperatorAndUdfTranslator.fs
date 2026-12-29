@@ -363,6 +363,7 @@ module internal OperatorAndUdfTranslator =
         (targetType: Type)
         : ScalarExpr option =
         match op with
+        | ExpressionType.Convert when GroupRow.isRead operand targetType -> eval ctx operand
         | ExpressionType.Convert
         | ExpressionType.ConvertChecked when targetType = operand.Type || Nullable.GetUnderlyingType targetType = operand.Type ->
             eval ctx operand

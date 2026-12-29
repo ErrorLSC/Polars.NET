@@ -12,9 +12,6 @@ open Kaminari.Sazanami.Marshalling
 /// the key written as the object of these where the steps after the grouping read it.
 module internal EntityKeys =
 
-    [<Literal>]
-    let private MaxParts = 16
-
     let private acceptsNull (t: Type) = not t.IsValueType || not (isNull (Nullable.GetUnderlyingType t))
 
     /// The values a key is made of, as the members of one object, and the key as made of such an object. An entity that may
@@ -25,7 +22,7 @@ module internal EntityKeys =
         let parts = List<Expression>()
         // The places of the values that are null only where the entity around them is missing.
         let neverNull = HashSet<int>()
-        let place (made: Expression) (i: int) = Expression.Property(made, $"Part{i + 1}") :> Expression
+        let place (made: Expression) (i: int) = GroupRow.read made i parts.[i].Type
         /// Adds the values `e` is made of, and tells how it is made of them again.
         let rec take (isOptional: bool) (e: Expression) : (Expression -> Expression) option =
             if isValue e then
@@ -93,10 +90,9 @@ module internal EntityKeys =
             None
         else
             match take false key.Body with
-            | Some rebuild when parts.Count <= MaxParts ->
-                let types = [| for i in 0 .. MaxParts - 1 -> if i < parts.Count then parts.[i].Type else typeof<bool> |]
-                let row = typedefof<GroupRow<_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _>>.MakeGenericType types
-                let bindings = parts |> Seq.mapi (fun i part -> Expression.Bind(row.GetProperty($"Part{i + 1}", BindingFlags.Instance ||| BindingFlags.Public ||| BindingFlags.NonPublic), part) :> MemberBinding)
+            | Some rebuild when parts.Count <= GroupRow.MaxParts ->
+                let row = GroupRow.typeOf (parts |> Seq.map _.Type)
+                let bindings = parts |> Seq.mapi (GroupRow.bind row)
                 Some(Expression.Lambda(Expression.MemberInit(Expression.New row, bindings), key.Parameters), rebuild)
             | _ -> None
 

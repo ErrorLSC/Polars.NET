@@ -13,34 +13,10 @@ open Kaminari.Samidare.IR.StageContext
 open Kaminari.Sazanami.Data.Building
 open Kaminari.Sazanami.Marshalling
 
-/// The row that stands for a group while steps over groups run in the engine: the values the steps read of it, each in a
-/// column. Only lambdas are written over it; no row is ever made.
-[<AllowNullLiteral>]
-type internal GroupRow<'T1, 'T2, 'T3, 'T4, 'T5, 'T6, 'T7, 'T8, 'T9, 'T10, 'T11, 'T12, 'T13, 'T14, 'T15, 'T16>() =
-    member val Part1 = Unchecked.defaultof<'T1> with get, set
-    member val Part2 = Unchecked.defaultof<'T2> with get, set
-    member val Part3 = Unchecked.defaultof<'T3> with get, set
-    member val Part4 = Unchecked.defaultof<'T4> with get, set
-    member val Part5 = Unchecked.defaultof<'T5> with get, set
-    member val Part6 = Unchecked.defaultof<'T6> with get, set
-    member val Part7 = Unchecked.defaultof<'T7> with get, set
-    member val Part8 = Unchecked.defaultof<'T8> with get, set
-    member val Part9 = Unchecked.defaultof<'T9> with get, set
-    member val Part10 = Unchecked.defaultof<'T10> with get, set
-    member val Part11 = Unchecked.defaultof<'T11> with get, set
-    member val Part12 = Unchecked.defaultof<'T12> with get, set
-    member val Part13 = Unchecked.defaultof<'T13> with get, set
-    member val Part14 = Unchecked.defaultof<'T14> with get, set
-    member val Part15 = Unchecked.defaultof<'T15> with get, set
-    member val Part16 = Unchecked.defaultof<'T16> with get, set
-
 /// Steps over the groups of a GroupBy (`groups.OrderByDescending(g => g.Count()).Take(10)`) over one row for each group
 /// instead, which holds what the steps read: parts of the key and aggregates. The steps run in their order, as over any
 /// rows; then a selection makes the result of these rows, or the rows of the groups chosen are fetched.
 module internal GroupRows =
-
-    [<Literal>]
-    let private MaxParts = 16
 
     /// A sequence evaluated as it is read, which no column holds.
     let private isLazySequence (t: Type) =
@@ -133,8 +109,7 @@ module internal GroupRows =
         /// The lambda over the row, once every lambda is collected and the row's type known.
         member this.Lift(l: LambdaExpression) : LambdaExpression =
             if isNull row then
-                let types = [| for i in 0 .. MaxParts - 1 -> if i < parts.Count then parts.[i].Type else typeof<bool> |]
-                row <- Expression.Parameter(typedefof<GroupRow<_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _>>.MakeGenericType types, "__groupRow")
+                row <- Expression.Parameter(GroupRow.typeOf (parts |> Seq.map _.Type), "__groupRow")
             Expression.Lambda(this.Write(l, true), Seq.append [ row ] (Seq.skip 1 l.Parameters))
 
         member _.RowType = row.Type
@@ -145,7 +120,7 @@ module internal GroupRows =
                     override _.VisitParameter p = if obj.ReferenceEquals(p, l.Parameters.[0]) then group else p }.Visit l.Body
             let part (e: Expression) =
                 let place = this.PartOf e
-                if replace then Expression.Property(row, $"Part{place + 1}") :> Expression else e
+                if replace then GroupRow.read row place e.Type else e
             // The other rows and values these lambdas range over (a join's other side, a position, a subquery's rows): an
             // aggregate that reads one is no value of the group alone. A row of a query around this one is the same for all.
             let others = HashSet<string>()
@@ -626,15 +601,14 @@ module internal GroupRows =
             keyParts key group |> Option.iter (List.head >> lifter.PartOf >> ignore)
         if lifter.Failure.IsSome then
             Error lifter.Failure.Value
-        elif lifter.Parts.Count = 0 || lifter.Parts.Count > MaxParts then
-            Error $"The steps over the groups read more than {MaxParts} values of a group. Select what is needed first: .Select(g => new {{ g.Key, Count = g.Count() }})."
+        elif lifter.Parts.Count = 0 || lifter.Parts.Count > GroupRow.MaxParts then
+            Error $"The steps over the groups read more than {GroupRow.MaxParts} values of a group. Select what is needed first: .Select(g => new {{ g.Key, Count = g.Count() }})."
         else
             let lifted = stages |> List.map (mapLambda lifter.Lift)
             // Without a lambda (`Take(3)` alone) no row type is made yet.
             let rowType = (lifter.Lift(Expression.Lambda(Expression.Constant 0, group)) |> ignore; lifter.RowType)
-            let memberOf (i: int) = rowType.GetProperty($"Part{i + 1}", BindingFlags.Instance ||| BindingFlags.Public ||| BindingFlags.NonPublic)
             let planOf (parts: (int * Expression) list) =
-                let row = Expression.MemberInit(Expression.New rowType, parts |> List.map (fun (i, part) -> Expression.Bind(memberOf i, part) :> MemberBinding))
+                let row = Expression.MemberInit(Expression.New rowType, parts |> List.map (fun (i, part) -> GroupRow.bind rowType i part))
                 let fold: GroupFoldContext = { KeyLambda = key; ElemLambdaOpt = element; HavingPreds = []; SortStages = []; EarlierSorts = []; PreFilterLets = [] }
                 buildUnifiedGroupByPlan false state.Plan fold row group.Name (ExpressionPatterns.unwrap >> isKeyOf group) rowShape
             let parts = lifter.Parts |> Seq.indexed |> List.ofSeq
