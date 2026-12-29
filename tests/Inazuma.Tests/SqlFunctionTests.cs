@@ -58,6 +58,7 @@ public sealed class SqlFunctionTests : IClassFixture<SqlFunctionTests.SqlData>
     [MemberData(nameof(SqlCases.Functions), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.Syntax), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.Unpivots), MemberType = typeof(SqlCases))]
+    [MemberData(nameof(SqlCases.Pivots), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.Kernels), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.Bits), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.PairsAndEnds), MemberType = typeof(SqlCases))]

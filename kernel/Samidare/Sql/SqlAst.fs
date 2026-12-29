@@ -337,6 +337,20 @@ and internal SqlUnpivot =
       Value: SqlIdentifier
       IncludesNulls: bool }
 
+/// `y IN (2000, 2010 AS 'last')`: a value whose rows PIVOT tells apart, and those that get columns, each with the name written for it.
+and internal SqlPivotColumn =
+    { Column: SqlExpr
+      Values: (SqlExpr * string option) list }
+
+/// `PIVOT (aggregates FOR on ... GROUP BY keys)`: a row for each group, with the aggregates of the group's rows of each value (of each
+/// combination of values) in columns of their own.
+and internal SqlPivot =
+    { /// None: how many rows there are.
+      Aggregates: (SqlExpr * SqlIdentifier option) list
+      On: SqlPivotColumn list
+      /// None: every column that neither `On` nor the aggregates read.
+      GroupBy: SqlName list option }
+
 and [<RequireQualifiedAccess>] internal SqlTableRef =
     | Table of name: SqlName * alias: SqlTableAlias option * span: SqlSpan
     /// `(query) [AS] alias`; the alias may be left out (an extension).
@@ -354,6 +368,8 @@ and [<RequireQualifiedAccess>] internal SqlTableRef =
     | Join of left: SqlTableRef * right: SqlTableRef * kind: SqlJoinKind * condition: SqlJoinCondition * span: SqlSpan
     /// `table UNPIVOT (...) [AS] alias`; the statement `UNPIVOT table ON items INTO NAME name VALUE value` is SELECT * FROM one.
     | Unpivot of source: SqlTableRef * unpivot: SqlUnpivot * alias: SqlTableAlias option * span: SqlSpan
+    /// `table PIVOT (...) [AS] alias`; the statement `PIVOT table ON y IN (...) USING aggregates GROUP BY keys` is SELECT * FROM one.
+    | Pivot of source: SqlTableRef * pivot: SqlPivot * alias: SqlTableAlias option * span: SqlSpan
 
     member this.Span =
         match this with
@@ -362,5 +378,6 @@ and [<RequireQualifiedAccess>] internal SqlTableRef =
         | Lateral(_, _, span)
         | Unnest(_, _, _, span)
         | Unpivot(_, _, _, span)
+        | Pivot(_, _, _, span)
         | Series(_, _, span)
         | Join(_, _, _, _, span) -> span

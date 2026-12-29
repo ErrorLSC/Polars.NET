@@ -16,6 +16,7 @@ public class SqlFunctionTests
     [Theory]
     [MemberData(nameof(SqlCases.Functions), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.Unpivots), MemberType = typeof(SqlCases))]
+    [MemberData(nameof(SqlCases.Pivots), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.Arrays), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.PartitionLists), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.Series), MemberType = typeof(SqlCases))]

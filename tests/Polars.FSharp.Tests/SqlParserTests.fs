@@ -241,6 +241,15 @@ module SqlParserTests =
             formatted("SELECT * FROM (t JOIN u ON t.a = u.a) UNPIVOT INCLUDE NULLS (v FOR n IN (a AS 'it''s')) w(x)").Replace("\n", " "))
 
     [<Fact>]
+    let ``PIVOT is written out behind its table`` () =
+        Assert.Equal(
+            "SELECT * FROM t PIVOT (sum(x) AS s, count(*) FOR y IN (1, 2 AS 'b') (q || 'z') IN ('c') GROUP BY k, t.l)",
+            formatted("PIVOT t ON y IN (1, 2 AS b), q || 'z' IN ('c') USING sum(x) AS s, count(*) GROUP BY k, t.l").Replace("\n", " "))
+        Assert.Equal(
+            "SELECT * FROM t PIVOT (max(x) FOR y IN (1)) AS p UNPIVOT (v FOR n IN (a))",
+            formatted("SELECT * FROM t PIVOT (max(x) FOR y IN (1)) p UNPIVOT (v FOR n IN (a))").Replace("\n", " "))
+
+    [<Fact>]
     let ``A misspelt keyword is named`` () =
         let e = fails "SELECT a\nFORM t"
         Assert.Equal(

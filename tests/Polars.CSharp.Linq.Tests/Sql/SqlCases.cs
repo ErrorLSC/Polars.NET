@@ -370,6 +370,40 @@ public static class SqlCases
         $"SELECT * FROM (SELECT id, jan, feb FROM {Wide}) UNPIVOT (v FOR k IN (jan, feb)) UNION ALL SELECT 9, 'x', 9",
     ];
 
+    private const string Long = "(VALUES (2000, 'A', 1, 10, 1.50, DATE '2020-01-01', true), (2000, 'B', 1, 5, 2.25, DATE '2020-01-02', false), (2010, 'A', 2, 7, 1.50, DATE '2020-01-01', NULL), "
+        + "(2010, 'A', 1, 3, 4.00, DATE '2020-01-03', true), (2010, NULL, 1, 9, NULL, NULL, true), (NULL, 'B', 2, NULL, 1.00, DATE '2020-01-02', false)) p(y, city, q, pop, d, dt, b)";
+
+    /// <summary>PIVOT: the statement, and behind a table (the values that get columns are listed).</summary>
+    public static TheoryData<string> Pivots =>
+    [
+        $"PIVOT (SELECT * FROM {Long}) ON y IN (2000, 2010, 2020) USING sum(pop) GROUP BY city ORDER BY city",
+        $"PIVOT (SELECT city, y, pop FROM {Long}) ON y IN (2000, 2010) USING sum(pop) ORDER BY city",
+        $"PIVOT (SELECT city, y, q, pop FROM {Long}) ON y IN (2000, 2010) USING sum(pop) ORDER BY city, q",
+        $"PIVOT (SELECT city, y FROM {Long}) ON y IN (2000, 2010) ORDER BY city",
+        $"PIVOT (SELECT * FROM {Long}) ON y IN (2000, 2010) USING sum(pop) AS s, count(*) AS n GROUP BY city ORDER BY city",
+        $"PIVOT (SELECT * FROM {Long}) ON y IN (2000 AS a, 2010 AS b), q IN (1, 2) USING max(pop) GROUP BY city ORDER BY city",
+        $"PIVOT (SELECT * FROM {Long}) ON y IN (2010) USING sum(pop) + 1 AS more, min(d) AS least GROUP BY city, q ORDER BY city, q LIMIT 3",
+        $"PIVOT (SELECT * FROM {Long}) ON city IN ('A', NULL) USING sum(pop) GROUP BY y ORDER BY y",
+        $"PIVOT (SELECT * FROM {Long}) ON dt IN (DATE '2020-01-01', DATE '2020-01-02') USING count(*) GROUP BY y ORDER BY y",
+        $"PIVOT (SELECT * FROM {Long}) ON b IN (true, false) USING sum(pop) GROUP BY y ORDER BY y",
+        $"PIVOT (SELECT * FROM {Long}) ON y % 100 IN (0, 10) USING sum(pop) GROUP BY city ORDER BY city",
+        $"PIVOT (SELECT * FROM {Long}) ON city || '_' || q::VARCHAR IN ('A_1', 'B_1') USING sum(pop) GROUP BY y ORDER BY y",
+        $"PIVOT (SELECT * FROM {Long}) ON y IN (2000, 2010) USING array_agg(pop ORDER BY pop) GROUP BY q ORDER BY q",
+        // One row where nothing is left to group by, of no rows too.
+        $"PIVOT (SELECT y, pop FROM {Long}) ON y IN (2000, 2010) USING sum(pop)",
+        $"PIVOT (SELECT y, pop FROM {Long} WHERE q > 5) ON y IN (2000, 2010) USING count(pop)",
+        // Behind a table: names, the names of its columns, another behind it, UNPIVOT before and after it.
+        $"SELECT * FROM {Long} PIVOT (sum(pop) FOR y IN (2000, 2010) GROUP BY city) ORDER BY city",
+        $"SELECT * FROM {Long} PIVOT (sum(pop) AS total, max(pop) AS most FOR y IN (2000 AS a, 2010 AS b) q IN (1, 2) GROUP BY city) ORDER BY city",
+        $"SELECT z.c, a2 + 1 AS n FROM {Long} PIVOT (sum(pop) FOR y IN (2000, 2010) GROUP BY city) AS z(c, a1, a2) WHERE a2 > 0 OR a1 > 0 ORDER BY 1",
+        $"SELECT z.\"2000\" AS a FROM {Long} PIVOT (sum(pop) FOR y IN (2000, 2010) GROUP BY city) AS z ORDER BY 1",
+        $"SELECT * FROM (SELECT * FROM {Wide}) UNPIVOT (v FOR month IN (jan, feb, mar)) PIVOT (any_value(v) FOR id IN (1 AS one, 2 AS two, 3 AS three) GROUP BY month) ORDER BY month",
+        $"SELECT * FROM {Long} PIVOT (sum(pop) FOR y IN (2000, 2010) GROUP BY city) UNPIVOT (v FOR y IN (\"2000\", \"2010\")) ORDER BY city, y",
+        $"WITH w AS (PIVOT (SELECT * FROM {Long}) ON y IN (2000, 2010) USING sum(pop) AS s, count(*) AS n GROUP BY city) SELECT city, \"2000_s\", \"2010_n\" FROM w ORDER BY city",
+        "SELECT * FROM (t JOIN u ON t.k = u.k) PIVOT (count(*) FOR label IN ('one', 'two', 'deux') GROUP BY g) ORDER BY g",
+        "SELECT a.g, a.\"1\", b.label FROM (PIVOT t ON o IN (1, 2) USING max(s) GROUP BY g) a LEFT JOIN u b ON a.g = b.k ORDER BY 1, 3",
+    ];
+
     /// <summary>Integers without a sign: cast, compared, met with others, computed with, added up, as keys and items.</summary>
     public static TheoryData<string> Unsigned =>
     [

@@ -206,6 +206,12 @@ module internal SqlFormat =
         | SqlTableRef.Unnest(e, ordinality, a, _) -> "UNNEST(" + (e |> List.map expression |> join ", ") + ")" + (if ordinality then " WITH ORDINALITY" else "") + alias a
         | SqlTableRef.Series(s, a, _) ->
             series s + (if s.Ordinality then " WITH ORDINALITY" else "") + alias a
+        | SqlTableRef.Pivot(source, pivot, a, _) ->
+            let aggregate (e, named: SqlIdentifier option) = expression e + (match named with Some n -> " AS " + name n | None -> "")
+            let value (e, label: string option) = expression e + (match label with Some l -> " AS " + quote l | None -> "")
+            let on (c: SqlPivotColumn) = expression c.Column + " IN (" + (c.Values |> List.map value |> join ", ") + ")"
+            let keys = match pivot.GroupBy with Some keys -> " GROUP BY " + (keys |> List.map qualified |> join ", ") | None -> ""
+            tableRef source + " PIVOT (" + (pivot.Aggregates |> List.map aggregate |> join ", ") + " FOR " + (pivot.On |> List.map on |> join " ") + keys + ")" + alias a
         | SqlTableRef.Unpivot(source, unpivot, a, _) ->
             let item =
                 function

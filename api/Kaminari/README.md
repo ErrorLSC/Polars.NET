@@ -83,6 +83,10 @@ record CityTotal(string City, decimal Total);
   the engine cannot run is refused as the rows or the `Schema` are asked for. A view and the query that reads it are planned as one; the order of its rows counts for its own limit alone.
   `@name` in the text is a value given beside it, a constant to the plan; many values are a table (`catalog.Add("ids", ids.AsQuery())`).
   A list `b` that holds `a` is asked for as `a <@ b`, with the space: `x <@low` is less than a parameter.
+* **SQL turns tables round** as DuckDB does: `UNPIVOT t ON jan, feb INTO NAME month VALUE amount` (or `FROM t UNPIVOT (amount FOR month IN (jan, feb AS 'February'))`) gives a row for each
+  of the columns that is not NULL (`UNPIVOT INCLUDE NULLS (...)`: for each), and `PIVOT t ON month IN ('jan', 'feb') USING sum(amount) GROUP BY shop` (or
+  `FROM t PIVOT (sum(amount) FOR month IN (...) GROUP BY shop)`) a column for each of the values. The values are listed: which columns a query has is known before a row is read. **Without GROUP BY every
+  column that is not named in the PIVOT is a key**: one too many, and the rows of a group stay apart.
 * **Queries without a row type** (`Query`): `As<T>()` gives the rows as objects, to go on in LINQ, planned as one with what they come from. The members find their columns as those of files do; a type that is one
   value takes the only column, a tuple all of them by their places. `ToList<T>()` is that, run; `ToDataReader()` gives the rows to whatever reads a database. Of CSV and JSON the types are
   then inferred from the first records: `ScanCsv<T>` guesses none. The stored order is said as SQL says it (`sortedBy: "day, id DESC"`).

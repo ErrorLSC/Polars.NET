@@ -186,8 +186,8 @@ module internal SqlQueries =
 
     /// Rewrites the column names and the windows an expression holds (not inside subqueries): SELECT aliases in ORDER
     /// BY, the windows of a WINDOW clause.
-    let rec private rewrite (f: SqlName -> SqlExpr option) (window: SqlWindow -> SqlWindow) (e: SqlExpr) : SqlExpr =
-        let s = rewrite f window
+    let rec private rewriteCalls (f: SqlName -> SqlExpr option) (window: SqlWindow -> SqlWindow) (ofCall: SqlFunctionCall -> SqlFunctionCall) (e: SqlExpr) : SqlExpr =
+        let s = rewriteCalls f window ofCall
         let kind =
             match e.Kind with
             | SqlExprKind.Column name ->
@@ -224,13 +224,13 @@ module internal SqlQueries =
             // (The item's name is the item's in the body, whatever else has it.)
             | SqlExprKind.Lambda(parameters, body) ->
                 let isItem (written: SqlName) = parameters |> List.exists (fun p -> SqlNames.matches written.Head p.Text)
-                SqlExprKind.Lambda(parameters, rewrite (fun written -> if isItem written then None else f written) window body)
+                SqlExprKind.Lambda(parameters, rewriteCalls (fun written -> if isItem written then None else f written) window ofCall body)
             | SqlExprKind.Function call ->
                 SqlExprKind.Function
-                    { call with
+                    { ofCall call with
                         Arguments = List.map s call.Arguments
                         OrderBy = call.OrderBy |> List.map (fun o -> { o with Expr = s o.Expr })
-                        Filter = Option.map s call.Filter
+                        Filter = Option.map s (ofCall call).Filter
                         Over =
                             call.Over
                             |> Option.map (fun w ->
@@ -240,7 +240,15 @@ module internal SqlQueries =
                                     OrderBy = w.OrderBy |> List.map (fun o -> { o with Expr = s o.Expr }) }) }
         { e with Kind = kind }
 
-    let private substitute (f: SqlName -> SqlExpr option) (e: SqlExpr) : SqlExpr = rewrite f id e
+    let private substitute (f: SqlName -> SqlExpr option) (e: SqlExpr) : SqlExpr = rewriteCalls f id id e
+
+    /// The aggregates of an expression over the rows of a condition alone, beside their own FILTER.
+    let private filtered (condition: SqlExpr) (e: SqlExpr) : SqlExpr =
+        let over (call: SqlFunctionCall) =
+            if SqlExpressions.isAggregateCall call then
+                { call with Filter = Some(match call.Filter with Some own -> { own with Kind = SqlExprKind.Binary(SqlBinaryOp.And, condition, own) } | None -> condition) }
+            else call
+        rewriteCalls (fun _ -> None) id over e
 
     /// A SELECT item with its expressions by `f`.
     let private ofItem (f: SqlExpr -> SqlExpr) (item: SqlSelectItem) : SqlSelectItem =
@@ -285,7 +293,7 @@ module internal SqlQueries =
                             fail t name.Span $"The window {name.Text} is defined twice" None
                         defined @ [ name, resolve defined w ])
                     []
-            let written = rewrite (fun _ -> None) (resolve defined)
+            let written = rewriteCalls (fun _ -> None) (resolve defined) id
             { s with
                 DistinctOn = List.map written s.DistinctOn
                 Items = s.Items |> List.map (ofItem written)
@@ -364,6 +372,7 @@ module internal SqlQueries =
         | SqlTableRef.Unnest _
         // (A LATERAL query within its table is that table's own.)
         | SqlTableRef.Unpivot _
+        | SqlTableRef.Pivot _
         | SqlTableRef.Derived _ -> false
 
     /// The columns a conjunct reads of this row, the outer columns of its subqueries included.
@@ -787,6 +796,9 @@ module internal SqlQueries =
                         t.DerivedTables.[key] <- (bound, id)
                         { bound with Plan = LogicalPlan.Shared(id, bound.Plan) }
             bound.Plan, [ relationOf t bound alias span ]
+        | SqlTableRef.Pivot(source, pivot, alias, span) ->
+            let bound = bindPivot t env source pivot span
+            bound.Plan, [ relationOf t bound alias span ]
         | SqlTableRef.Unpivot(source, unpivot, alias, span) ->
             let plan, relation = bindUnpivot t env source unpivot alias span
             plan, [ relation ]
@@ -1061,6 +1073,102 @@ module internal SqlQueries =
             (if left.IsEmpty then plan else LogicalPlan.Filter(plan, conjoin left)), relationsOf node
         else
             bindTable t env ref
+
+    /// `table PIVOT (aggregates FOR on IN (values) GROUP BY keys)`: the query
+    /// SELECT keys, aggregate FILTER (WHERE on = value) AS value, ... FROM the table GROUP BY keys.
+    and private bindPivot (t: SqlTranslation) (env: SqlEnvironment) (source: SqlTableRef) (pivot: SqlPivot) (span: SqlSpan) : SqlBound =
+        let plan, relations = bindAlone t env source
+        let columns = relations |> List.collect (fun r -> r.Columns) |> List.filter (fun c -> c.Unqualified)
+        // The table as a common table expression that no text can name, its columns by their names, those of a name two have by one of their own.
+        let isAlone (c: SqlColumn) = columns |> List.filter (fun other -> String.Equals(other.Name, c.Name, StringComparison.OrdinalIgnoreCase)) |> List.length = 1
+        let given = columns |> List.map (fun c -> c, { Text = (if isAlone c then c.Name else t.Fresh c.Name); Quoted = true; Span = span })
+        let table = { Text = t.Fresh "pivoted"; Quoted = true; Span = span }
+        let named (c: SqlColumn, name: SqlIdentifier) =
+            let read =
+                match c.Field with
+                | None -> col c.Internal
+                | Some field -> ScalarExpr.Function(ScalarFunction.StructFieldByName, [ col c.Internal; ScalarExpr.Literal(LiteralValue.String field) ], c.Type)
+            { Name = name.Text; Internal = t.Fresh c.Name; Type = c.Type }, read
+        let outputs = given |> List.map named
+        let rows = { Plan = LogicalPlan.Project(plan, outputs |> List.map (fun (o, read) -> o.Internal, read)); Columns = List.map fst outputs }
+        let env = { env with Ctes = (table, rows, t.NextShared()) :: env.Ctes }
+        let scope = { Relations = relations; Outer = env.Outer }
+        let read = HashSet<string>()
+        let find (name: SqlName) =
+            match SqlNames.resolve scope name with
+            | SqlResolution.Found(c, [], fields) -> given |> List.tryFind (fun (other, _) -> other = c) |> Option.map (fun (_, own) -> own, fields)
+            | _ -> None
+        /// An expression over the table's columns as they are named here. (A name that is none of them is told where it is bound.)
+        let over (e: SqlExpr) =
+            e
+            |> substitute (fun name ->
+                find name
+                |> Option.map (fun (own, fields) ->
+                    read.Add own.Text |> ignore
+                    fields |> List.fold (fun whole field -> { whole with Kind = SqlExprKind.Field(whole, field) }) { e with Kind = SqlExprKind.Column [ own ] }))
+        let written (e: SqlExpr) = t.Text.Substring(e.Span.Start, e.Span.Length)
+        let nameOf (e: SqlExpr, label: string option) =
+            match label, e.Kind with
+            | Some label, _ -> label
+            | None, SqlExprKind.Literal(SqlLiteral.String text | SqlLiteral.Typed(_, text)) -> text
+            | None, SqlExprKind.Literal(SqlLiteral.Boolean value) -> if value then "true" else "false"
+            | None, SqlExprKind.Literal SqlLiteral.Null -> "NULL"
+            | _ -> written e
+        let node (at: SqlExpr) kind = { at with Kind = kind }
+        // The condition and the name of each combination of values, the last column's changing first.
+        let combinations =
+            (pivot.On, [ [], [] ])
+            ||> List.foldBack (fun on behind ->
+                let column = over on.Column
+                [ for value in on.Values do
+                    for conditions, names in behind do
+                        let e = fst value
+                        let isValue =
+                            match e.Kind with
+                            | SqlExprKind.Literal SqlLiteral.Null -> node e (SqlExprKind.IsNull(column, false))
+                            | _ -> node e (SqlExprKind.Binary(SqlBinaryOp.Eq, column, over e))
+                        isValue :: conditions, nameOf value :: names ])
+            |> List.map (fun (conditions, names) -> conditions |> List.reduce (fun a b -> node a (SqlExprKind.Binary(SqlBinaryOp.And, a, b))), String.Join("_", names))
+        let count: SqlExpr =
+            { Kind = SqlExprKind.Function { Name = [ { Text = "count"; Quoted = false; Span = span } ]; Distinct = false; Star = true; Arguments = []; OrderBy = []; IgnoreNulls = false; Filter = None; Over = None }
+              Span = span }
+        let aggregates =
+            match pivot.Aggregates with
+            | [] -> [ count, "" ]
+            | [ e, None ] -> [ over e, "" ]
+            | several -> several |> List.map (fun (e, alias) -> over e, "_" + (match alias with Some a -> a.Text | None -> written e))
+        for e, _ in aggregates do
+            if not (SqlExpressions.containsAggregate e) then
+                fail t e.Span "PIVOT puts the rows of a group together by an aggregate" (Some $"Where there is one row for each value, any_value({written e}) gives its value.")
+        let keys =
+            match pivot.GroupBy with
+            | Some names ->
+                names
+                |> List.map (fun name ->
+                    match find name with
+                    | Some(own, []) -> given |> List.find (fun (_, other) -> other = own)
+                    | _ ->
+                        let last = List.last name
+                        let hint = SqlNames.suggest last.Text (columns |> List.map (fun c -> c.Name)) |> Option.map (fun n -> $"Did you mean {n}?")
+                        fail t last.Span $"The GROUP BY of PIVOT names {last.Text}, which is no column of its table" hint)
+            | None -> given |> List.filter (fun (_, own) -> not (read.Contains own.Text))
+        let columnOf (own: SqlIdentifier) : SqlExpr = { Kind = SqlExprKind.Column [ own ]; Span = own.Span }
+        let quoted text : SqlIdentifier = { Text = text; Quoted = true; Span = span }
+        let made = [ for condition, name in combinations do for e, suffix in aggregates -> filtered condition e, name + suffix ]
+        match made |> List.countBy snd |> List.tryFind (fun (_, n) -> n > 1) with
+        | Some(name, _) -> fail t span $"PIVOT makes two columns named {name}" (Some "Is a value listed twice? Name one of them otherwise: IN (1 AS a, 2 AS b).")
+        | None -> ()
+        match keys |> List.tryFind (fun (c, _) -> made |> List.exists (fun (_, name) -> name = c.Name)) with
+        | Some(c, _) -> fail t span $"PIVOT makes a column named {c.Name}, as one of its keys" (Some "Name the value otherwise: IN (1 AS a, 2 AS b).")
+        | None -> ()
+        let items = [ for c, own in keys -> SqlSelectItem.Expr(columnOf own, Some(quoted c.Name)) ] @ [ for e, name in made -> SqlSelectItem.Expr(e, Some(quoted name)) ]
+        let relation = match relations with [ { Name = Some name } ] -> Some { Name = { name with Quoted = true }; Columns = [] } | _ -> None
+        bindSelect
+            t
+            env
+            { Distinct = false; DistinctOn = []; Items = items; From = [ SqlTableRef.Table([ table ], relation, span) ]; Where = None
+              GroupBy = keys |> List.map (snd >> columnOf >> SqlGroupingItem.Expr); Having = None; Windows = []; Qualify = None; Span = span }
+            []
 
     /// `table UNPIVOT (value FOR name IN (items))`: each row once for each item, with the columns no item reads, the item's name and its value.
     and private bindUnpivot (t: SqlTranslation) (env: SqlEnvironment) (source: SqlTableRef) (unpivot: SqlUnpivot) (alias: SqlTableAlias option) (span: SqlSpan) : LogicalPlan * SqlRelation =
