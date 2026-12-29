@@ -19,6 +19,11 @@ internal static class Diagnostics
     /// <summary>Rows of a type without the mark, in a project built for Native AOT: {0} the type, {1} what to do.</summary>
     public static readonly DiagnosticDescriptor Unmarked = new("KFR003", "Rows of a type not marked [FrameRow] under Native AOT",
         "Rows of '{0}' are read and written by reflection, which can fail under Native AOT. {1}.", Category, DiagnosticSeverity.Warning, isEnabledByDefault: true);
+
+    /// <summary>An interpolated text that reaches a query of SQL as plain text: {0} the first of its holes.</summary>
+    public static readonly DiagnosticDescriptor TextOfValues = new("KSQ001", "The values of an interpolated SQL text are written into it",
+        "The value {{{0}}} is written into the SQL as text, not given as a parameter: an interpolated text is one only where all of it is ($\"...\" or $\"...\" + $\"...\"). Put a $ before each part, or give the value by name: Query(\"... @name\", (\"name\", value)).",
+        "Kaminari.Sql", DiagnosticSeverity.Error, isEnabledByDefault: true);
 }
 
 /// <summary>A diagnostic as values alone, which compare equal from one run of the generator to the next.</summary>
