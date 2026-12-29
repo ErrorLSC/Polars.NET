@@ -86,6 +86,71 @@ public class IsoTemporalTests
     [InlineData("03")]
     public void NotTimes_AreRefused(string text) => Assert.False(IsoTemporal.TryParseTime(U(text), out _));
 
+    /// <summary>A cast reads months, days, hours, minutes and seconds of one digit as those of two; the parsers of files do not (above).</summary>
+    [Theory]
+    [InlineData("2026-6-3", "2026-06-03")]
+    [InlineData("2026-06-3", "2026-06-03")]
+    [InlineData("2026-6-13", "2026-06-13")]
+    [InlineData("2026-6-3 9:05", "2026-06-03 09:05")]
+    [InlineData("2026-06-3 9:05", "2026-06-03 09:05")]
+    [InlineData("2026-06-3T19:05", "2026-06-03T19:05")]
+    [InlineData("2026-06-03 9:05:07.1234567", "2026-06-03 09:05:07.1234567")]
+    [InlineData("2026-12-3t9:05:07", "2026-12-03t09:05:07")]
+    [InlineData("2026-6-3 9:5", "2026-06-03 09:05")]
+    [InlineData("2026-6-3 9:5:7.5", "2026-06-03 09:05:07.5")]
+    [InlineData("2026-06-03 09:05:7", "2026-06-03 09:05:07")]
+    public void ACast_ReadsOneDigitAsTwo(string text, string padded)
+    {
+        Assert.True(IsoTemporal.TryParseDatetime(U(padded), out Int128 expected, out _));
+        Assert.True(IsoTemporal.TryReadMoment(U(text), out Int128 nanos));
+        Assert.Equal(expected, nanos);
+        Assert.True(IsoTemporal.TryReadInstant(U(text), TimeZoneOffsets.For("UTC")!, out nanos));
+        Assert.Equal(expected, nanos);
+        if (text.Contains(':'))
+        {
+            Assert.True(IsoTemporal.TryReadInstant(U(text + "-05:30"), TimeZoneOffsets.For("UTC")!, out nanos));
+            Assert.Equal(expected + 19_800_000_000_000L, nanos);
+        }
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("2026/6/3")]
+    [InlineData("3-6-2026")]
+    [InlineData("26-6-3")]
+    [InlineData("2026-6")]
+    [InlineData("2026-6-")]
+    [InlineData("2026--6-3")]
+    [InlineData("2026-6-31")]
+    [InlineData("2026-13-3")]
+    [InlineData("2026-0-3")]
+    [InlineData("2026-006-3")]
+    [InlineData("2026-6-3 ")]
+    [InlineData("2026-6-3 9")]
+    [InlineData("2026-6-3 24:00")]
+    [InlineData("2026-6-3 9:05:")]
+    [InlineData("2026-6-3 9:05:07+2")]
+    [InlineData("2026-6-3 9:05:07+02:3")]
+    [InlineData("2026-6-3 9:05:07.12345678")]
+    [InlineData("2026-6-3 9:05:07.1234567890123456789012345678901234567890")]
+    public void WhatHasNoOneReading_ACastRefuses(string text)
+    {
+        Assert.False(IsoTemporal.TryReadMoment(U(text), out _));
+        Assert.False(IsoTemporal.TryReadInstant(U(text), TimeZoneOffsets.For("UTC")!, out _));
+    }
+
+    [Fact]
+    public void ACast_ReadsATimeOfOneDigitEach()
+    {
+        foreach (string text in (string[])["9:05:07.5", "9:5:7.5", "09:05:7.5", "09:5:07.5"])
+        {
+            Assert.True(IsoTemporal.TryReadClock(U(text), out long nanos), text);
+            Assert.Equal(new TimeOnly(9, 5, 7, 500).Ticks * 100, nanos);
+        }
+        foreach (string text in (string[])["", "9", "9:", ":05", "9:5.5", "9:05:", "9::5", "9:60", "24:00", "009:05", "9:05:07.12345678", "x:05"])
+            Assert.False(IsoTemporal.TryReadClock(U(text), out _), text);
+    }
+
     [Theory]
     [InlineData("PT1.000005S", 1_000_005_000L)]
     [InlineData("-PT1S", -1_000_000_000L)]

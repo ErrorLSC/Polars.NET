@@ -1,4 +1,5 @@
 using System.Buffers.Text;
+using System.Runtime.CompilerServices;
 
 namespace Kaminari.Sazanami.Text;
 
@@ -79,26 +80,65 @@ internal static partial class IsoTemporal
 
     /// <summary>
     /// What a cast of text takes for a time without a zone (SEMANTICS.md, Casts), as nanoseconds since 1970: a date, or a date and a time without an offset,
-    /// whose fraction has .NET's seven digits at most.
+    /// whose fraction has .NET's seven digits at most. All but its year may have one digit (<c>2026-6-3 9:05</c>).
     /// </summary>
-    public static bool TryReadMoment(ReadOnlySpan<byte> text, out Int128 nanos) => TryParseDatetime(text, out nanos, out bool zoned) && !zoned && HasTicks(text);
+    public static bool TryReadMoment(ReadOnlySpan<byte> text, out Int128 nanos) => TryReadDatetime(text, out nanos, out bool zoned) && !zoned && HasTicks(text);
 
-    /// <summary>What a cast of text takes for a time of day, as nanoseconds since midnight: a fraction of seven digits at most.</summary>
-    public static bool TryReadClock(ReadOnlySpan<byte> text, out long nanos) => TryParseTime(text, out nanos) && HasTicks(text);
+    /// <summary>What a cast of text takes for a time of day, as nanoseconds since midnight: hours, minutes and seconds of one digit or two, a fraction of seven at most.</summary>
+    [SkipLocalsInit]
+    public static bool TryReadClock(ReadOnlySpan<byte> text, out long nanos) =>
+        (TryParseTime(text, out nanos) || TryParseTime(WithTwoDigits(text, 0, stackalloc byte[LongestWidened + MostWidened]), out nanos)) && HasTicks(text);
 
     /// <summary>
     /// What a cast of text takes for an instant, as nanoseconds since 1970-01-01T00:00Z: a date, or a date and a time whose fraction has seven digits at most, and an
     /// offset (<c>Z</c>, <c>±hh</c>, <c>±hhmm</c>, <c>±hh:mm</c>); without one it is what the clocks of <paramref name="zone"/> show.
+    /// All but its year and its offset may have one digit.
     /// </summary>
     public static bool TryReadInstant(ReadOnlySpan<byte> text, TimeZoneOffsets zone, out Int128 nanos)
     {
-        if (!TryParseDatetime(text, out nanos, out bool zoned)) return false;
+        if (!TryReadDatetime(text, out nanos, out bool zoned)) return false;
         int point = text.IndexOf((byte)'.');
         if (point >= 0 && text[(point + 1)..].IndexOfAnyExceptInRange((byte)'0', (byte)'9') is var digits && (digits < 0 ? text.Length - point - 1 : digits) > 7) return false;
         if (zoned) return true;
         long seconds = (long)((nanos - (nanos < 0 ? NanosPerSecond - 1 : 0)) / NanosPerSecond);
         nanos += (Int128)(zone.UtcOf(seconds) - seconds) * NanosPerSecond;
         return true;
+    }
+
+    // As most are written, else with its digits made two.
+    [SkipLocalsInit]
+    private static bool TryReadDatetime(ReadOnlySpan<byte> text, out Int128 nanos, out bool zoned) =>
+        TryParseDatetime(text, out nanos, out zoned) || TryParseDatetime(WithTwoDigits(text, YearLength, stackalloc byte[LongestWidened + MostWidened]), out nanos, out zoned);
+
+    // More than the longest text of a date, a time and an offset; and the month, day, hour, minute and second that may get a digit.
+    private const int LongestWidened = 40, MostWidened = 5;
+
+    // "yyyy-"
+    private const int YearLength = 5;
+
+    // A date, or a date and a time (behind `year` bytes), or a time of day (`year` is 0), with a 0 before each month, day, hour, minute and second of one digit.
+    // Whether it is one the parser says.
+    private static ReadOnlySpan<byte> WithTwoDigits(ReadOnlySpan<byte> text, int year, Span<byte> room)
+    {
+        if (text.Length <= year || text.Length > LongestWidened) return text;
+        text[..year].CopyTo(room);
+        int length = year;
+        ReadOnlySpan<byte> rest = text[year..];
+        bool more = true;
+        for (int part = year == 0 ? 2 : 0; more && part < MostWidened && !rest.IsEmpty; part++)
+        {
+            int digits = rest.IndexOfAnyExceptInRange((byte)'0', (byte)'9');
+            if (digits < 0) digits = rest.Length;
+            if (digits == 1) room[length++] = (byte)'0';
+            // (Behind a time's last part are its fraction and its offset, which stay as they are.)
+            more = part < 2 || digits < rest.Length && rest[digits] == ':';
+            int taken = Math.Min(digits + 1, rest.Length); // and what parts it from the next
+            rest[..taken].CopyTo(room[length..]);
+            length += taken;
+            rest = rest[taken..];
+        }
+        rest.CopyTo(room[length..]);
+        return room[..(length + rest.Length)];
     }
 
     private static bool HasTicks(ReadOnlySpan<byte> time)

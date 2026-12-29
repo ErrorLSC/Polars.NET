@@ -295,13 +295,13 @@ module internal SqlExpressions =
     let private parseTemporal (binder: SqlBinder) (span: SqlSpan) (text: string) (target: LogicalType) : LiteralValue =
         match tryParseTemporal binder.Zone text target, SqlTypes.classify target with
         | Some value, _ -> value
-        | None, SqlTypeClass.Date -> fail binder span $"'{text}' is not a date" (Some "Write dates as 'YYYY-MM-DD' (a time after it is dropped).")
+        | None, SqlTypeClass.Date -> fail binder span $"'{text}' is not a date" (Some "Write dates as 'YYYY-MM-DD' (a time after it is dropped); strptime(text, format) reads other forms.")
         | None, SqlTypeClass.Time -> fail binder span $"'{text}' is not a time of day" (Some "Write times as 'HH:MM' or 'HH:MM:SS.ffffff', from 00:00 to before 24:00.")
         | None, SqlTypeClass.Uuid -> fail binder span $"'{text}' is not a UUID" (Some "A UUID is 32 hexadecimal digits, as '47183823-2574-4bfd-b411-99ed177d3e43'.")
         | None, SqlTypeClass.Instant -> fail binder span $"'{text}' is not an instant" (Some "Write them as 'YYYY-MM-DD HH:MM:SS+HH:MM'; without an offset they are in the time zone of the query.")
         | None, _ when (tryParseTemporal binder.Zone text LogicalTypes.DatetimeUtc).IsSome ->
             fail binder span $"'{text}' has an offset, and a TIMESTAMP has no time zone" (Some $"Write TIMESTAMPTZ '{text}' for the instant.")
-        | None, _ -> fail binder span $"'{text}' is not a timestamp" (Some "Write timestamps as 'YYYY-MM-DD HH:MM:SS'.")
+        | None, _ -> fail binder span $"'{text}' is not a timestamp" (Some "Write timestamps as 'YYYY-MM-DD HH:MM:SS'; strptime(text, format) reads other forms.")
 
     /// Text without its leading and trailing white space, as SQL reads a number or a date from it.
     let private trimmed (text: ScalarExpr) =

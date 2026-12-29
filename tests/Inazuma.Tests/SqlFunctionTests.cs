@@ -926,7 +926,10 @@ public sealed class SqlFunctionTests : IClassFixture<SqlFunctionTests.SqlData>
     [InlineData("BOOLEAN", "T", true)]
     [InlineData("DOUBLE", "0x10", null)]
     [InlineData("DOUBLE", "1,5", null)]
-    [InlineData("DATE", "2024-1-1", null)]
+    [InlineData("DATE", "2024/1/1", null)]
+    [InlineData("DATE", "1-1-2024", null)]
+    [InlineData("DATE", "24-1-1", null)]
+    [InlineData("TIMESTAMP", "2024-1-1 9", null)]
     [InlineData("DATE", "20240229", null)]
     [InlineData("DATE", "2024-02-29 13:45:56+02:00", null)]
     [InlineData("TIMESTAMP", "2024-02-29 13:45:56Z", null)]
@@ -959,6 +962,15 @@ public sealed class SqlFunctionTests : IClassFixture<SqlFunctionTests.SqlData>
         // The date of a time before 1970 is the day it lies in (CAST reads the date itself, TRY_CAST the date of the time read).
         Assert.Equal((object?[][])[[new DateOnly(1969, 12, 31)], [new DateOnly(1600, 2, 29)], [new DateOnly(1970, 1, 1)]],
             Rows("SELECT CAST(s AS DATE) FROM (VALUES ('1969-12-31 23:59:59.5'), ('1600-02-29 00:00:01'), ('1970-01-01 00:00')) w(s)"));
+    }
+
+    /// <summary>Months, days, hours, minutes and seconds of one digit are read as those of two, in a literal and in a column.</summary>
+    [Fact]
+    public void MonthsDaysAndHoursOfOneDigit_AreRead()
+    {
+        object?[] expected = [new DateOnly(2026, 6, 3), new DateTime(2026, 6, 3, 9, 5, 0), new TimeOnly(9, 5, 7)];
+        Assert.Equal([expected], Rows("SELECT DATE '2026-6-3', TIMESTAMP '2026-6-3 9:5', TIME '9:5:7'"));
+        Assert.Equal([expected, expected], Rows("SELECT CAST(d AS DATE), CAST(t AS TIMESTAMP), CAST(c AS TIME) FROM (VALUES ('2026-6-3', '2026-6-3 9:5', '9:5:7'), ('2026-06-03', '2026-06-03 09:05', '09:05:07')) w(d, t, c)"));
     }
 
     /// <summary>A CAST of text that is no value fails the query on the rows that reach it alone, saying the text, the type, what converts and what to write instead.</summary>

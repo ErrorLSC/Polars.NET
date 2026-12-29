@@ -74,7 +74,7 @@ public sealed class SqlTypeTests
 
     [Theory]
     [InlineData("start = '24:00'", "'24:00' is not a time of day")]
-    [InlineData("start = TIME '9:00'", "Write times as 'HH:MM'")]
+    [InlineData("start = TIME '9.5'", "Write times as 'HH:MM'")]
     [InlineData("start::INTEGER = 1", "Cannot cast TIME to INTEGER")]
     [InlineData("id::TIME = start", "make_time(h, m, s)")]
     [InlineData("start = at", "Cannot compare TIME and TIMESTAMP")]
@@ -87,9 +87,9 @@ public sealed class SqlTypeTests
     [Fact]
     public void ATextThatIsNoTime_FailsOnItsRow()
     {
-        Assert.Contains("The text '5:30' is no time of day", Assert.Throws<InvalidCastException>(() => Ids("substr(text, 2) = start")).Message);
+        Assert.Contains("The text ':30' is no time of day", Assert.Throws<InvalidCastException>(() => Ids("substr(text, 3) = start")).Message);
         Assert.Contains("make_time(24, 0, 1.5): there is no such time of day", Assert.Throws<InvalidOperationException>(() => Ids("make_time(24, id, 1.5) = start")).Message);
-        Assert.Empty(Ids("TRY_CAST(substr(text, 2) AS TIME) = start"));
+        Assert.Empty(Ids("TRY_CAST(substr(text, 3) AS TIME) = start"));
     }
 
     public sealed record Visit(int Id, Guid User, Guid? Parent, string? Text, List<Guid> Others);

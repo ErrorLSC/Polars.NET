@@ -166,7 +166,9 @@ guard]`): on a guarded row a value that does not convert (text that is no number
 range) fails the query with `QueryErrorKind.InvalidCast`, its message naming the value; elsewhere it is null (see
 Guards). Text converts to a temporal type by the ISO 8601 forms of that type, after trimming it: a timestamp is a
 date, or a date and a time after `T` or a space (seconds and their fraction optional); a date is the date of such
-text (`'2001-02-03 04:05'` is 2001-02-03); a time of day is `HH:mm`, seconds and their fraction optional. A fraction has seven
+text (`'2001-02-03 04:05'` is 2001-02-03); a time of day is `HH:mm`, seconds and their fraction optional. Months, days, hours,
+minutes and seconds may have one digit (`2026-6-3 9:05`), as there is one way to read them; an offset's have two, and a year four. A date in another order or with
+other separators (`2026/6/3`, `3-6-2026`) is read by a format alone (`StrPTime`). A fraction has seven
 digits at most, .NET's. Other text
 does not convert (a non-strict `Cast` gives null; the pass that knows the types makes it `StrIsoTemporal`, which a
 backend reads as it can). Text converts to a number where it is exactly a value of the type,

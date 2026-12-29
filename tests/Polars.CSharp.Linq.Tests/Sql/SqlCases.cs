@@ -744,6 +744,7 @@ public static class SqlCases
         "SELECT s, strftime(s, '%c') AS a, strftime(ms, '%H:%M:%S.%g') AS b, strftime(us, '%f') AS c FROM units ORDER BY s",
         // (DuckDB reads -Infinity by any format, as 1900-01-01.)
         "SELECT s, try_strptime(s, '%Y-%m-%d') AS a, try_strptime(s, '%Y-%m-%d %H:%M') AS b, try_strptime(s, ['%d.%m.%Y', '%Y-%m-%d', '%Y-%m-%dT%H:%M:%S.%g']) AS c FROM casts WHERE s IS NULL OR s <> '-Infinity' ORDER BY s",
+        "SELECT DATE '2026-6-3' AS a, TIMESTAMP '2026-6-3 9:05' AS b, d::DATE AS c, d::TIMESTAMP AS e, TRY_CAST(d AS DATE) AS f FROM (VALUES ('2026-6-3'), ('2026-12-3 9:5:07'), ('2026-06-13')) w(d) ORDER BY c",
         "SELECT strptime('9 feb 2024', '%d %b %Y') AS a, strptime('Fri 9 February 2024 03:04 PM', '%a %d %B %Y %I:%M %p') AS b, strptime('12:04 am', '%I:%M %p') AS c, strptime(' 2024-2-9 ', '%Y-%m-%d') AS d, strptime('2024 040', '%Y %j') AS e, strptime('69', '%y') AS f, strptime('68', '%y') AS g, strptime('20240209', '%Y%m%d') AS i, strptime('100%', '%y0%%') AS j",
         "SELECT strptime('2024-02-09 03:04:05.5', '%Y-%m-%d %H:%M:%S.%f') AS a, strptime('2024-02-09 03:04:05', '%c') AS b, strptime('2024-02-09', '%x') AS c, strptime('03:04:05', '%T') AS d, strptime('pm 5', '%p %-I') AS e, strptime('2024  01', '%Y %m') AS f, strptime('12:04 pm', '%I:%M %p') AS g, strptime('x224', 'x%Y') AS h, strptime(NULL, '%Y') AS i",
         "SELECT try_strptime(x, '%Y-%m-%d') AS a, try_strptime(x, '%I:%M') AS b, try_strptime(x, '%H %p') AS c, try_strptime(x, '%b %d') AS d, try_strptime(x, '%S.%g') AS e, x FROM (VALUES ('2024-001-02'), ('12024-01-02'), ('2024- 01-02'), ('2024-01-02x'), ('2024-02-30'), ('0:04'), ('13:04'), ('12:04'), ('15 pm'), ('Sept 1'), ('SEP 1'), ('1.1234'), ('60.1'), ('')) v(x) ORDER BY x",
@@ -808,6 +809,7 @@ public static class SqlCases
     /// <summary>Times of day (Inazuma's alone): written, cast, compared, joined, put together, their parts, and moved, round at midnight.</summary>
     public static TheoryData<string> TimesOfDay =>
     [
+        "SELECT TIME '9:5' AS a, s::TIME AS b FROM (VALUES ('9:5:7'), ('0:30'), ('19:00')) w(s) ORDER BY b",
         "SELECT TIME '10:30' AS a, TIME '10:30:01.500' AS b, '10:30'::TIME AS c, TRY_CAST('x' AS TIME) AS d, TRY_CAST('25:00' AS TIME) AS e, CAST(NULL AS TIME) AS f, TIME '10:30:01.500'::VARCHAR AS g",
         "SELECT id, c, c::VARCHAR AS a, s::TIME AS b, s::TIME = c AS d, c::TIME AS e FROM clock ORDER BY id",
         "SELECT s, TRY_CAST(s AS TIME) AS a FROM casts WHERE s NOT LIKE '____-__-__%' OR s IS NULL ORDER BY s",
