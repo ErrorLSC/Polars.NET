@@ -267,6 +267,8 @@ Records, anonymous types and values compare by value.
 - When true, a null matches a null element, as in .NET `Contains`.
 - When false, a null value gives null, as in SQL `IN`. A null among an `InList`'s literals then is SQL's too: a value
   not found is null. A null in an in-memory collection matches nothing: a value not found is false.
+- SQL's `IN` of an empty list (a parameter's; the grammar has none written out) is false, and `NOT IN` true, of a null value too:
+  as of a subquery without rows. The frontend writes the constant.
 
 The flag is always explicit. A backend never chooses it.
 

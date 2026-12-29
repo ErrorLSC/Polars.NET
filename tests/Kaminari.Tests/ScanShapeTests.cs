@@ -61,8 +61,11 @@ public sealed class ScannedRows : IDisposable
         SqlCatalog catalog = new();
         catalog.Add("files", Query.ScanParquet(path));
         string[] names = [.. typeof(T).GetProperties().Select(static p => p.Name)];
-        catalog.Add("renamed", catalog.Query($"SELECT {string.Join(", ", names.Select(static n => $"\"{n}\" AS \"c_{n}\""))} FROM files"));
-        return catalog.Query($"SELECT {string.Join(", ", names.Select(static n => $"r.\"c_{n}\" AS \"{n}\""))} FROM renamed AS r").As<T>();
+        // (Names are text, not values: put together before they are a query's.)
+        string renamed = $"SELECT {string.Join(", ", names.Select(static n => $"\"{n}\" AS \"c_{n}\""))} FROM files";
+        string back = $"SELECT {string.Join(", ", names.Select(static n => $"r.\"c_{n}\" AS \"{n}\""))} FROM renamed AS r";
+        catalog.Add("renamed", catalog.Query(renamed));
+        return catalog.Query(back).As<T>();
     }
 
     private void WriteTable<T>(string format, string table, T[] rows)

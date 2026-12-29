@@ -23,7 +23,7 @@ public sealed class SqlCatalog
     private readonly Kernel.SqlCatalog _tables = new();
     private readonly HashSet<string> _names = new(StringComparer.OrdinalIgnoreCase);
 
-    /// <summary>Adds files (<c>Query.ScanParquet(path)</c>) or a SQL query (<see cref="Query"/>) as a table.</summary>
+    /// <summary>Adds files (<c>Query.ScanParquet(path)</c>) or a SQL query (<c>catalog.Query(sql)</c>) as a table.</summary>
     /// <param name="name">The table's name, found in any case.</param>
     /// <param name="query">Its rows.</param>
     /// <exception cref="ArgumentException">There is a table of this name.</exception>
@@ -71,14 +71,56 @@ public sealed class SqlCatalog
     /// </summary>
     /// <param name="sql">One query (<c>SELECT</c>, <c>WITH</c>), without statements that change anything.</param>
     /// <param name="parameters">
-    /// The values of the <c>@name</c>s in the text: <c>("from", day)</c>. Numbers, texts, booleans, dates, times, lengths of time and nulls; many values are a table
-    /// (<c>catalog.Add("ids", Query.ScanRows(ids))</c>, then <c>id IN (SELECT value FROM ids)</c>). (<c>&lt;@</c> with a name right behind it is less than a parameter; the operator that asks whether a list holds another has a space behind it.)
+    /// The values of the <c>@name</c>s in the text: <c>("from", day)</c>. Numbers, texts, booleans, dates, times, lengths of time and nulls, and lists of them
+    /// (<c>id IN @ids</c>), which are copied here. An empty list holds nothing: <c>IN</c> is false and <c>NOT IN</c> true. Of a list with a null in it <c>NOT IN</c> gives no row, as SQL has it.
+    /// (<c>&lt;@</c> with a name right behind it is less than a parameter; the operator that asks whether a list holds another has a space behind it.)
     /// </param>
     /// <exception cref="Kaminari.Samidare.Sql.SqlException">The text is not a query over these tables, or names a parameter not given: the message shows the place.</exception>
     /// <exception cref="ArgumentException">A parameter is not in the text, given twice, or of a type SQL has no value of.</exception>
     public Query Query(string sql, params ReadOnlySpan<(string Name, object? Value)> parameters)
     {
         ArgumentNullException.ThrowIfNull(sql);
-        return new(SqlFrontend.Table(_tables, EngineBackend.Instance, sql, parameters.ToArray()!));
+        return Query(sql, (Kernel.SqlHole[])[], parameters);
     }
+
+    /// <summary>
+    /// A query written as an interpolated text, whose values are parameters: <c>catalog.Query($"SELECT * FROM sales WHERE day >= {day} AND shop IN {shops}")</c>. None of them is ever read as SQL, so a value stands
+    /// where a value may: not for the name of a table or a column, nor inside quotes. A text kept in a <see cref="string"/> first is a text like any other, its values put into it.
+    /// </summary>
+    /// <param name="sql">One query (<c>SELECT</c>, <c>WITH</c>), its values in the holes: what a parameter may be.</param>
+    /// <param name="parameters">The values of <c>@name</c>s, where the text has some too.</param>
+    /// <exception cref="Kaminari.Samidare.Sql.SqlException">The text is not a query over these tables, or a value stands where none may: the message shows the place.</exception>
+    /// <exception cref="ArgumentException">A value is of a type SQL has no value of.</exception>
+    public Query Query(SqlInterpolatedStringHandler sql, params ReadOnlySpan<(string Name, object? Value)> parameters) => Query(sql.Text, sql.Holes, parameters);
+
+    /// <summary>
+    /// The interpolated form for F#, whose <c>$"..."</c> is a plain text wherever a method takes one, the values put into it as SQL: <c>catalog.QueryInterpolated($"SELECT * FROM sales WHERE day >= {day}")</c>.
+    /// C# makes parameters of the values for <see cref="Query(SqlInterpolatedStringHandler, ReadOnlySpan{ValueTuple{string, object}})"/> by itself.
+    /// </summary>
+    /// <param name="sql">One query (<c>SELECT</c>, <c>WITH</c>), its values in the holes: what a parameter may be.</param>
+    /// <exception cref="Kaminari.Samidare.Sql.SqlException">The text is not a query over these tables, or a value stands where none may: the message shows the place.</exception>
+    /// <exception cref="ArgumentException">A value is of a type SQL has no value of.</exception>
+    /// <exception cref="FormatException">A value is written with a width or a format.</exception>
+    public Query QueryInterpolated(FormattableString sql)
+    {
+        ArgumentNullException.ThrowIfNull(sql);
+        SqlInterpolatedStringHandler read = SqlInterpolatedStringHandler.Of(sql);
+        return Query(read.Text, read.Holes, []);
+    }
+
+    private Query Query(string text, Kernel.SqlHole[] holes, ReadOnlySpan<(string Name, object? Value)> parameters) =>
+        new(SqlFrontend.Table(_tables, EngineBackend.Instance, text, holes, parameters.ToArray()!, ListTable));
+
+    // The table of a list's values. (Each type by name: code for one is made at compile time, which Native AOT needs.)
+    private static ILogicalTableSource? ListTable(Array values) => values switch
+    {
+        string?[] texts => new RowsSource<string?>(texts),
+        int[] numbers => new RowsSource<int>(numbers),
+        int?[] numbers => new RowsSource<int?>(numbers),
+        long[] numbers => new RowsSource<long>(numbers),
+        long?[] numbers => new RowsSource<long?>(numbers),
+        DateOnly[] days => new RowsSource<DateOnly>(days),
+        DateOnly?[] days => new RowsSource<DateOnly?>(days),
+        _ => null,
+    };
 }

@@ -16,7 +16,7 @@ type internal SqlTokenKind =
     | String
     /// A number with Spark's type suffix (`10L`, `1.5D`, `2BD`): its text as written.
     | SuffixedNumber
-    /// `@name`: a value given beside the text; the name in `Text`.
+    /// `@name`: a value given beside the text, the name in `Text`; or a hole of an interpolated text (`{day}`), as written.
     | Parameter
     /// Punctuation or an operator, its text in `Text`.
     | Symbol
@@ -79,7 +79,8 @@ module internal SqlLexer =
 
     let private isOctal (c: char) = c >= '0' && c <= '7'
 
-    let tokenize (dialect: SqlDialect) (text: string) : SqlToken array =
+    /// The tokens of a text. `holes` are the places of an interpolated text where a value stands, in order: each is a parameter whatever is written there.
+    let tokenizeWith (holes: SqlSpan array) (dialect: SqlDialect) (text: string) : SqlToken array =
         let tokens = ResizeArray<SqlToken>(text.Length / 4 + 1)
         let fail (reason: string) (start: int) (length: int) (suggestion: string option) =
             raise (SqlException(reason, text, { Start = start; Length = length }, suggestion))
@@ -164,12 +165,32 @@ module internal SqlLexer =
             | -1 -> fail $"Unterminated string: no closing {quote}" (quoteAt - 1) 2 None
             | close -> text.Substring(quoteAt + 1, close - quoteAt - 1), close + 1
         let mutable i = 0
+        let mutable hole = 0
+        /// Whether a text up to `stop` runs over the next hole.
+        let holds (stop: int) = hole < holes.Length && holes.[hole].Start < stop
+        let noHole (stop: int) (reason: string) (suggestion: string -> string) =
+            if holds stop then
+                let at = holes.[hole]
+                let written = text.Substring(at.Start, at.Length)
+                fail $"The value {written} stands {reason}" at.Start at.Length (Some(suggestion written))
         while i < text.Length do
             let c = text.[i]
-            if Char.IsWhiteSpace c then
+            if holds (i + 1) then
+                let at = holes.[hole]
+                let written = text.Substring(at.Start, at.Length)
+                if i > 0 && isWordPart text.[i - 1] && (hole = 0 || holes.[hole - 1].End < i) || at.End < text.Length && isWordPart text.[at.End] then
+                    fail $"The value {written} runs into a name or a number" at.Start at.Length
+                        (Some "A value is no part of a name: put the text together without the $ where a name is to be made, and give the values by @name.")
+                add SqlTokenKind.Parameter written at.Start at.End
+                i <- at.End
+                hole <- hole + 1
+            elif Char.IsWhiteSpace c then
                 i <- i + 1
             elif c = '-' && i + 1 < text.Length && text.[i + 1] = '-' then
+                // (A value in a comment is not read; what its hole is written as may hold no line's end.)
                 i <- match text.IndexOf('\n', i) with -1 -> text.Length | n -> n + 1
+                while holds i do
+                    hole <- hole + 1
             elif c = '/' && i + 1 < text.Length && text.[i + 1] = '*' then
                 // Bracketed comments nest (ISO SQL).
                 let start = i
@@ -187,6 +208,8 @@ module internal SqlLexer =
                             depth <- depth + 1
                             i <- j + 2
                         else i <- j + 1
+                while holds i do
+                    hole <- hole + 1
             elif dialect.IsSpark && (c = 'r' || c = 'R') && i + 1 < text.Length && (text.[i + 1] = '\'' || text.[i + 1] = '"') then
                 let value, stop = rawString (i + 1)
                 add SqlTokenKind.String value i stop
@@ -209,11 +232,13 @@ module internal SqlLexer =
                 i <- stop
             elif c = '"' || (c = '`' && dialect.IsSpark) then
                 let value, stop = quoted i c "quoted name"
+                noHole stop "inside a quoted name" (fun _ -> "A value is never a name: put the text together without the $ where a name is to be made, and give the values by @name.")
                 if value.Length = 0 then fail "A quoted name cannot be empty" i (stop - i) None
                 add SqlTokenKind.QuotedIdentifier value i stop
                 i <- stop
             elif c = '\'' then
                 let value, stop = quoted i '\'' "string"
+                noHole stop "inside a string, where it would be its own name" (fun written -> $"Write it without quotes: {written}. A pattern around it is LIKE '%%' || {written} || '%%'.")
                 add SqlTokenKind.String value i stop
                 i <- stop
             elif Char.IsAsciiDigit c || (c = '.' && i + 1 < text.Length && Char.IsAsciiDigit text.[i + 1]) then
@@ -268,3 +293,5 @@ module internal SqlLexer =
                     i <- i + pair.Length
         tokens.Add { Kind = SqlTokenKind.End; Text = ""; Span = { Start = text.Length; Length = 0 } }
         tokens.ToArray()
+
+    let tokenize (dialect: SqlDialect) (text: string) : SqlToken array = tokenizeWith [||] dialect text

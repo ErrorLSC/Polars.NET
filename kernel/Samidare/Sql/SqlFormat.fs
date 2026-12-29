@@ -25,7 +25,7 @@ module internal SqlFormat =
         | SqlLiteral.Boolean false -> "FALSE"
         | SqlLiteral.Null -> "NULL"
         | SqlLiteral.Typed(typeName, value) -> typeName + " " + quote value
-        | SqlLiteral.Parameter(name, _) -> "@" + name
+        | SqlLiteral.Parameter(name, _) -> name
         | SqlLiteral.Interval(value, "") -> "INTERVAL " + quote value
         | SqlLiteral.Interval(value, unit) -> "INTERVAL " + quote value + " " + unit
 
@@ -118,6 +118,7 @@ module internal SqlFormat =
         | SqlExprKind.StructInsert(target, fields) ->
             let inserted = fields |> List.map (fun (f, v) -> $"{name f} := {expression v}") |> join ", "
             $"struct_insert({expression target}, {inserted})"
+        | SqlExprKind.ListParameter list -> list.Name
         | SqlExprKind.ArrayLiteral items -> "[" + (items |> List.map expression |> join ", ") + "]"
         | SqlExprKind.Slice(target, low, high) ->
             let bound (e: SqlExpr option) = e |> Option.map expression |> Option.defaultValue ""

@@ -46,7 +46,7 @@ module internal SqlParser =
     /// Deeper nesting than this is refused (a deeper text is not a query a person wrote).
     let private maxDepth = 200
 
-    type private Parser(dialect: SqlDialect, text: string, tokens: SqlToken array, parameter: SqlToken -> SqlLiteral) =
+    type private Parser(dialect: SqlDialect, text: string, tokens: SqlToken array, parameter: SqlToken -> SqlExprKind) =
         let mutable pos = 0
         let mutable lastEnd = 0
         let mutable depth = 0
@@ -79,7 +79,21 @@ module internal SqlParser =
             | SqlTokenKind.End -> "the end of the text"
             | SqlTokenKind.String -> $"the string '{t.Text}'"
             | SqlTokenKind.QuotedIdentifier -> $"the name \"{t.Text}\""
+            | SqlTokenKind.Parameter -> $"the value {this.Written t}"
             | _ -> $"'{t.Text}'"
+
+        /// A token as it stands in the text: `@day`, `{day}`.
+        member _.Written(t: SqlToken) = text.Substring(t.Span.Start, t.Span.Length)
+
+        /// Refuses one value where IN stands before a list's name.
+        member this.NotAList<'T>(value: SqlExpr) : 'T =
+            let written = text.Substring(value.Span.Start, value.Span.Length)
+            this.Fail($"IN needs a list, and {written} is one value", value.Span, $"Give it a list (an empty one for no values), or write IN ({written}).")
+
+        /// Refuses an item of `clause` (read from the token at `from` on) that is a value given beside the text: the same for every row, it orders and groups nothing.
+        member this.NotByValue(from: int, clause: string) =
+            if tokens.[from].Kind = SqlTokenKind.Parameter && pos = from + 1 then
+                this.Fail($"{clause} the value {this.Written tokens.[from]}, which is the same for every row", tokens.[from].Span, "A value is never a column's name: write the name in the text, for one of several by CASE.")
 
         /// Fails at the next token: expected `what` `where`, with a keyword the token may misspell.
         member this.Expected<'T>(what: string, where: string) : 'T =
@@ -92,6 +106,8 @@ module internal SqlParser =
                     let alias = tokens.[lastImplicitAlias]
                     nearKeyword alias.Text |> Option.map (fun k -> k, alias)
                 else None
+            if t.Kind = SqlTokenKind.Parameter then
+                this.Fail($"Expected {what}{where}, found {this.Describe t}", t.Span, "What is given beside the text is a value, never a name or a part of SQL: write those in the text.")
             match afterAlias with
             | Some(keyword, alias) ->
                 this.Fail(
@@ -384,15 +400,23 @@ module internal SqlParser =
                 this.Fail("PIVOT needs the values that get columns: which columns a query has is known before a row is read", span, $"List them: {written} IN (value, value AS name, ...). SELECT DISTINCT {written} FROM the table tells which there are.")
             if column.Kind.IsRow then this.Fail("PIVOT on several columns at once is not supported", column.Span, "Write each with values of its own (every combination gets a column), or put them together: a || '_' || b IN ('x_1', 'y_2').")
             if not (this.AcceptWord "IN") then unlisted column.Span
-            if not (this.IsSymbol "(") || this.StartsQuery 1 || (this.IsWord("ANY", 1) && (this.IsSymbol(")", 2) || this.IsWord("ORDER", 2))) then unlisted this.Peek.Span
+            let bare = this.Peek.Kind = SqlTokenKind.Parameter
+            if not bare && not (this.IsSymbol "(") || this.StartsQuery 1 || (this.IsWord("ANY", 1) && (this.IsSymbol(")", 2) || this.IsWord("ORDER", 2))) then unlisted this.Peek.Span
             let value () =
                 let value = this.Expression()
+                if value.Kind.IsListParameter && this.IsWord "AS" then
+                    this.Fail("A list makes a column of each of its values, and AS names one", this.Peek.Span, "Leave the name out: each column is named by its value.")
                 let label =
                     if not (this.AcceptWord "AS") then None
                     elif this.Peek.Kind = SqlTokenKind.String then Some(this.Advance().Text)
                     else Some((this.Identifier "or a text after AS").Text)
                 value, label
-            { Column = column; Values = this.Parenthesized(fun () -> this.CommaList value) }
+            // `y IN @years`
+            if bare then
+                let list = this.Primary()
+                if not list.Kind.IsListParameter then this.NotAList list
+                { Column = column; Values = [ list, None ] }
+            else { Column = column; Values = this.Parenthesized(fun () -> this.CommaList value) }
 
         member this.SeveralValues() : unit =
             this.Fail("UNPIVOT into several columns of values is not supported", this.Peek.Span, "Take one set of columns apart, or write a SELECT for each row's part and UNION ALL between them.")
@@ -544,8 +568,10 @@ module internal SqlParser =
 
         member this.GroupingItem() : SqlGroupingItem =
             let start = this.Peek.Span.Start
+            let from = this.Position
             this.Enter this.Peek.Span
             let item = this.GroupingItemBody start
+            this.NotByValue(from, "GROUP BY names")
             this.Leave()
             item
 
@@ -839,6 +865,11 @@ module internal SqlParser =
                     elif this.IsSymbol "(" then
                         let items = this.Parenthesized(fun () -> this.CommaList(fun () -> this.Expression()))
                         this.Node(SqlExprKind.InList(left, items, negated), start)
+                    elif this.Peek.Kind = SqlTokenKind.Parameter then
+                        let list = this.Primary()
+                        match list.Kind with
+                        | SqlExprKind.ListParameter _ -> this.Node(SqlExprKind.InList(left, [ list ], negated), start)
+                        | _ -> this.NotAList list
                     else this.Expected("'(' with a list or a query", "after IN")
                 elif this.AcceptWord "BETWEEN" then
                     let low = operand ()
@@ -872,6 +903,13 @@ module internal SqlParser =
                         let all = this.Advance().Text.Equals("ALL", StringComparison.OrdinalIgnoreCase)
                         let query = this.Parenthesized(fun () -> this.Query())
                         this.Node(SqlExprKind.Quantified(left, op, all, query), start)
+                    elif (this.IsWord "ANY" || this.IsWord "SOME" || this.IsWord "ALL") && this.IsSymbol("(", 1) && this.PeekAt(2).Kind = SqlTokenKind.Parameter then
+                        let quantifier, list = this.Peek, this.PeekAt 2
+                        let hint =
+                            if op = SqlBinaryOp.Eq && not (this.IsWord "ALL") then $"Write IN {this.Written list}."
+                            elif op = SqlBinaryOp.NotEq && this.IsWord "ALL" then $"Write NOT IN {this.Written list}."
+                            else "Compare with the least or the greatest of its values."
+                        this.Fail($"{quantifier.Text.ToUpperInvariant()} takes a query, not a list", { quantifier.Span with Length = list.Span.End - quantifier.Span.Start }, hint)
                     else
                         let right = operand ()
                         this.Node(SqlExprKind.Binary(op, left, right), start)
@@ -938,7 +976,9 @@ module internal SqlParser =
                     builder.Append(this.Advance().Text) |> ignore
                 this.Node(SqlExprKind.Literal(SqlLiteral.String(builder.ToString())), start)
             | SqlTokenKind.String -> literal (SqlLiteral.String t.Text)
-            | SqlTokenKind.Parameter -> literal (parameter t)
+            | SqlTokenKind.Parameter ->
+                this.Advance() |> ignore
+                this.Node(parameter t, start)
             | SqlTokenKind.Symbol when t.Text = "(" ->
                 if this.StartsQuery 1 then
                     let query = this.Parenthesized(fun () -> this.Query())
@@ -1351,7 +1391,10 @@ module internal SqlParser =
 
         member this.OrderItem() : SqlOrderItem =
             let start = this.Peek.Span.Start
-            this.OrderItemOf(this.Expression(), start)
+            let from = this.Position
+            let expr = this.Expression()
+            this.NotByValue(from, "ORDER BY names")
+            this.OrderItemOf(expr, start)
 
         /// The direction and the place of nulls behind what is ordered by.
         member this.OrderItemOf(expr: SqlExpr, start: int) : SqlOrderItem =
@@ -1451,12 +1494,12 @@ module internal SqlParser =
             this.AcceptSymbol ";" |> ignore
             if this.Peek.Kind <> SqlTokenKind.End then this.Expected("the end of the text", $"after the {what}")
 
-    let private parserWith dialect (text: string) parameter =
+    let private parserWith holes dialect (text: string) parameter =
         if isNull text then nullArg "text"
-        Parser(dialect, text, SqlLexer.tokenize dialect text, parameter)
+        Parser(dialect, text, SqlLexer.tokenizeWith holes dialect text, parameter)
 
     let private parser dialect (text: string) =
-        parserWith dialect text (fun t -> raise (SqlException($"No value is given for the parameter @{t.Text}", text, t.Span, None)))
+        parserWith [||] dialect text (fun t -> raise (SqlException($"No value is given for the parameter @{t.Text}", text, t.Span, None)))
 
     /// Reads a query (one SELECT statement, possibly with WITH, set operations, ORDER BY and LIMIT). Fails with
     /// SqlException where the text is not one.
@@ -1466,9 +1509,9 @@ module internal SqlParser =
         p.Finish "query"
         query
 
-    /// Reads a query whose `@name`s stand for the literals `parameter` gives for them.
-    let parseQueryWith (parameter: SqlToken -> SqlLiteral) (text: string) : SqlQuery =
-        let p = parserWith SqlDialect.Standard text parameter
+    /// Reads a query whose `@name`s and `holes` stand for the literals and the lists `parameter` gives for them.
+    let parseQueryWith (holes: SqlSpan array) (parameter: SqlToken -> SqlExprKind) (text: string) : SqlQuery =
+        let p = parserWith holes SqlDialect.Standard text parameter
         let query = p.Query()
         p.Finish "query"
         query

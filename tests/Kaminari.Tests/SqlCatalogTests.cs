@@ -184,7 +184,6 @@ public sealed class SqlCatalogTests : IDisposable
         Assert.Contains("@high", Assert.Throws<SqlException>(() => catalog.Query("SELECT id FROM orders WHERE id > @low", ("high", 1))).Message);
         Assert.Contains("@high", Assert.Throws<ArgumentException>(() => catalog.Query("SELECT id FROM orders", ("high", 1))).Message);
         Assert.Contains("twice", Assert.Throws<ArgumentException>(() => catalog.Query("SELECT @a", ("a", 1), ("A", 1))).Message);
-        Assert.Contains("catalog.Add(\"a\", Query.ScanRows(values))", Assert.Throws<ArgumentException>(() => catalog.Query("SELECT @a", ("a", (int[])[1, 2]))).Message);
         Assert.Contains("customers", Assert.Throws<SqlException>(() => catalog.Query("SELECT * FROM customer")).Message);
         Assert.Throws<SqlException>(() => catalog.Query("SELECT id FROM orders LIMIT @n", ("n", -1)));
         Assert.Throws<ArgumentException>(() => catalog.Add("Orders", Rows.Orders.AsQuery()));

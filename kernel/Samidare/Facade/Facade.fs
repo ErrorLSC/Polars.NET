@@ -642,16 +642,24 @@ type SqlFrontend =
         struct (optimized, sql.Sources, inOrder)
 
     /// A SQL query over the catalog's tables as a table of its rows: read, its names and types resolved, not optimized. Its `@name`s are `parameters`,
-    /// found ignoring case.
+    /// found ignoring case, and `holes` the places of an interpolated text with the values they stand for. `listTable` makes a table of one column of many
+    /// values given as a list (an array of string, int, int64 or DateOnly, or of their nullable forms), or null where it makes none.
     /// Fails with SqlException where the text is not a query over these tables, or names a parameter not given, and with ArgumentException for a
     /// parameter the text does not name, one given twice, or a value of a type SQL has none for.
     static member Table
-        (catalog: Kaminari.Samidare.Sql.ISqlCatalog, backend: IQueryBackend, text: string, parameters: System.Collections.Generic.IReadOnlyList<struct (string * obj)>) : PlannedTable =
+        (catalog: Kaminari.Samidare.Sql.ISqlCatalog, backend: IQueryBackend, text: string, holes: Kaminari.Samidare.Sql.SqlHole array,
+         parameters: System.Collections.Generic.IReadOnlyList<struct (string * obj)>, listTable: System.Func<System.Array, ILogicalTableSource>) : PlannedTable =
         use _schemas = PlanSchemaCache.Enter()
         let marker = $"{System.Threading.Interlocked.Increment(&SqlPlans.translations)}."
+        let tableOf (list: Kaminari.Samidare.Sql.SqlListParameter) =
+            if list.Values.Length < Kaminari.Samidare.Sql.SqlParameters.LongList then None
+            else
+                match listTable.Invoke list.Values with
+                | table when isNull (box table) -> None
+                | table -> Some table
         let sql =
-            Kaminari.Samidare.Sql.SqlParameters.parse text parameters
-            |> Kaminari.Samidare.Sql.SqlQueries.translateParsed catalog backend.SupportsAssertions backend.RunsWindowFrames marker text
+            Kaminari.Samidare.Sql.SqlParameters.parse text holes parameters
+            |> Kaminari.Samidare.Sql.SqlQueries.translateParsed catalog backend.SupportsAssertions backend.RunsWindowFrames marker tableOf text
         PlannedTables.table "query" { Fields = sql.Columns |> List.map (fun (name, t) -> { Name = name; DataType = t; Nullable = true }) } sql.Plan sql.Sources
 
     /// The order a text says as an ORDER BY's items, each a column of `schema` alone.

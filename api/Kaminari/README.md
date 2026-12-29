@@ -89,8 +89,16 @@ record CityTotal(string City, decimal Total);
 * **SQL**: `SqlCatalog` names the tables: files without a row type (`Query.ScanParquet(path)`), LINQ queries and SQL queries, those with steps as views. Names are found in any
   case, those of columns at last but for underscores too (`shop_id` for the member `ShopId`; not quoted ones), and a table's name is taken once. `catalog.Query(text)` reads the text, resolves its names and types over the tables there are then, and tells what is wrong with it at its place (`SqlException`); what
   the engine cannot run is refused as the rows or the `Schema` are asked for. A view and the query that reads it are planned as one; the order of its rows counts for its own limit alone.
-  `@name` in the text is a value given beside it, a constant to the plan; many values are a table (`catalog.Add("ids", Query.ScanRows(ids))`).
   A list `b` that holds `a` is asked for as `a <@ b`, with the space: `x <@low` is less than a parameter.
+* **SQL parameters** are values, never SQL, and constants to the plan, which skips files and row groups by them. By name, `catalog.Query("... WHERE day >= @day AND id IN @ids", ("day", day), ("ids", ids))`, or
+  as an interpolated text, `catalog.Query($"... WHERE day >= {day} AND id IN {ids}")`; both ways go together in one text.
+  **In F# the interpolated form is `catalog.QueryInterpolated($"...")`**: F# takes `$"..."` for a plain text where a method has a form for one, so `Query($"...")` there writes the values into the SQL.
+  * A list is any sequence of numbers, texts, booleans, dates, times or lengths of time, copied as the query is made. `IN @ids`, `IN (@ids)` and `IN (@ids, 5)` are its values, `PIVOT t ON month IN (@months)`
+    makes a column of each; elsewhere it is a list of SQL's (`list_contains(@ids, id)`). A long one is read as a table, by itself: a million values take milliseconds. Of an empty list `IN` is false and `NOT IN` true;
+    **a null in the list makes `NOT IN` give no row**, as SQL has it.
+  * A hole where a table's or a column's name would stand, inside quotes, or alone in `ORDER BY` or `GROUP BY` is refused. `SELECT {name}` cannot be told: it is a column of that text.
+  * The `$` makes the parameters, so it must be there where `Query` is called: **a text put together in a `string` first has its values in it as SQL**. So has `$"... {x}" + "..."`, one part of which has no `$`,
+    and a text whose holes are all `const`; the analyzer `KSQ001` (in `Kaminari.Sazanami`) makes an error of the first of the two, the second is safe and puts a name kept in a `const` into the text.
 * **SQL turns tables round** as DuckDB does: `UNPIVOT t ON jan, feb INTO NAME month VALUE amount` (or `FROM t UNPIVOT (amount FOR month IN (jan, feb AS 'February'))`) gives a row for each
   of the columns that is not NULL (`UNPIVOT INCLUDE NULLS (...)`: for each), and `PIVOT t ON month IN ('jan', 'feb') USING sum(amount) GROUP BY shop` (or
   `FROM t PIVOT (sum(amount) FOR month IN (...) GROUP BY shop)`) a column for each of the values. The values are listed: which columns a query has is known before a row is read. **Without GROUP BY every
@@ -155,5 +163,5 @@ record CityTotal(string City, decimal Total);
 facade and by LINQ to Objects; one that is refused is listed with its reasons in `refused.tsv`, which so says what is
 refused, no more and no less. `QueryTests.cs` has what the shapes cannot tell (when rows are enumerated and let go,
 failures, what a refusal says). `ScanShapeTests.cs` runs every shape again from files of each format; `ScanTests.cs` has the rules of columns, types, partitions and options. Every shape
-runs over a SQL query over a view too, as rows of a type. `SqlCatalogTests.cs` has the rules of catalogs, parameters, `As<T>` and data readers. `tests/Kaminari.Aot.Tests` publishes the
+runs over a SQL query over a view too, as rows of a type. `SqlCatalogTests.cs` has the rules of catalogs, `As<T>` and data readers, `SqlParameterTests.cs` those of parameters. `tests/Kaminari.Aot.Tests` publishes the
 same shapes with Native AOT and compares what they give with the JIT's rows and with LINQ to Objects.

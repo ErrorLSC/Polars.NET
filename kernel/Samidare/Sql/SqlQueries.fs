@@ -30,10 +30,11 @@ type internal SqlJoinCore =
       Filters: ScalarExpr list }
 
 /// One translation's state: the text (for errors), the catalog, the sources read, fresh names, subquery scopes.
-type internal SqlTranslation(text: string, catalog: ISqlCatalog, supportsAssertions: bool, runsWindowFrames: bool, marker: string) =
+type internal SqlTranslation(text: string, catalog: ISqlCatalog, supportsAssertions: bool, runsWindowFrames: bool, marker: string, listTable: SqlListParameter -> ILogicalTableSource option) =
     let sources = ResizeArray<SourceBinding>()
     let slots = Dictionary<ILogicalTableSource, int>(HashIdentity.Reference)
     let series = Dictionary<struct (string * int64 * int64 * int64 * string), SeriesSource>()
+    let lists = Dictionary<SqlListParameter, struct (string * ILogicalTableSource)>(HashIdentity.Reference)
     let mutable names = 0
     let mutable scopes = 0
     let mutable shared = 0
@@ -56,6 +57,22 @@ type internal SqlTranslation(text: string, catalog: ISqlCatalog, supportsAsserti
     /// in their other conditions share one join.
     member val JoinCores = Dictionary<string, ResizeArray<SqlJoinCore>>()
     member _.Catalog = catalog
+
+    /// The name of a table of a list's values, one no text can write; None for a list read as one.
+    member _.ListTable(list: SqlListParameter) : string option =
+        match lists.TryGetValue list with
+        | true, struct (name, _) -> Some name
+        | _ ->
+            listTable list
+            |> Option.map (fun table ->
+                let name = $"\000{lists.Count}"
+                lists.[list] <- struct (name, table)
+                name)
+
+    /// The tables a name may refer to: the catalog's, and those of the lists.
+    member _.FindTables(name: SqlIdentifier) =
+        if name.Text.StartsWith '\000' then [ for struct (own, table) in lists.Values do if own = name.Text then own, table ]
+        else catalog.FindTables name
     member _.Sources = sources.ToArray()
 
     /// A column name no other column of the translation has: `name#n`, or behind the `#` its marker first, which tells it from the
@@ -195,6 +212,7 @@ module internal SqlQueries =
                 | Some replacement -> replacement.Kind
                 | None -> e.Kind
             | SqlExprKind.Literal _
+            | SqlExprKind.ListParameter _
             | SqlExprKind.AllColumns
             | SqlExprKind.Exists _
             | SqlExprKind.ScalarSubquery _ -> e.Kind
@@ -755,7 +773,7 @@ module internal SqlQueries =
                 let plan = LogicalPlan.Project(body, List.map2 (fun (_, fresh, _) (o: SqlOutput) -> fresh, col o.Internal) renamed bound.Columns)
                 plan, [ { Name = Some relationName; Columns = named renamed; IsItem = false } ]
             | None ->
-                match t.Catalog.FindTables part with
+                match t.FindTables part with
                 | [ (_, source) ] ->
                     let fields = source.Schema.Fields
                     let renamed = fields |> List.map (fun f -> f.Name, t.Fresh f.Name, f.DataType)
@@ -1113,6 +1131,7 @@ module internal SqlQueries =
             | None, SqlExprKind.Literal(SqlLiteral.String text | SqlLiteral.Typed(_, text)) -> text
             | None, SqlExprKind.Literal(SqlLiteral.Boolean value) -> if value then "true" else "false"
             | None, SqlExprKind.Literal SqlLiteral.Null -> "NULL"
+            | None, SqlExprKind.Literal(SqlLiteral.Parameter(_, given)) -> SqlParameters.textOf given
             | _ -> written e
         let node (at: SqlExpr) kind = { at with Kind = kind }
         // The condition and the name of each combination of values, the last column's changing first.
@@ -1120,7 +1139,9 @@ module internal SqlQueries =
             (pivot.On, [ [], [] ])
             ||> List.foldBack (fun on behind ->
                 let column = over on.Column
-                [ for value in on.Values do
+                let values = on.Values |> List.collect (fun (e, label) -> SqlExpressions.itemsOf e |> List.map (fun item -> item, label))
+                if values.IsEmpty then fail t on.Column.Span "PIVOT needs values that get columns, and the list of them is empty" None
+                [ for value in values do
                     for conditions, names in behind do
                         let e = fst value
                         let isValue =
@@ -1584,8 +1605,33 @@ module internal SqlQueries =
               Subquery = subquery t env
               NextScope = t.NextScope
               WindowRefusal = t.WindowRefusal }
+        // `x IN @ids` of many values, a condition of its own: a table of them is joined, not each row tested against a list the plan holds. (The rows
+        // are the same: IN means the same of a query's rows.)
+        let rec listsAsTables (e: SqlExpr) : SqlExpr =
+            match e.Kind with
+            | SqlExprKind.Binary(SqlBinaryOp.And, a, b) -> { e with Kind = SqlExprKind.Binary(SqlBinaryOp.And, listsAsTables a, listsAsTables b) }
+            | SqlExprKind.InList({ Kind = SqlExprKind.Column _ } as x, [ { Kind = SqlExprKind.ListParameter list } as item ], negated) ->
+                let isKey =
+                    let v = SqlExpressions.bind (binderFor (SqlAggregates.Refused "in WHERE") (Some "in WHERE")) x
+                    match SqlTypes.classify v.Type, SqlTypes.classify list.ItemType with
+                    | SqlTypeClass.String, SqlTypeClass.String
+                    | SqlTypeClass.Date, SqlTypeClass.Date
+                    | SqlTypeClass.Integer(_, true), SqlTypeClass.Integer(_, true) -> true
+                    | _ -> false
+                match (if isKey then t.ListTable list else None) with
+                | Some name ->
+                    let query = SqlParser.parseQuery SqlDialect.Standard "SELECT * FROM t"
+                    let query =
+                        match query.Body with
+                        | SqlQueryBody.Select select ->
+                            { query with Body = SqlQueryBody.Select { select with From = [ SqlTableRef.Table([ { Text = name; Quoted = true; Span = item.Span } ], None, item.Span) ] } }
+                        | _ -> query
+                    { e with Kind = SqlExprKind.InSubquery(x, query, negated) }
+                | None -> e
+            | _ -> e
         let where =
             s.Where
+            |> Option.map (if env.Outer.IsNone then listsAsTables else id)
             |> Option.map (fun w ->
                 let v = SqlExpressions.bind (binderFor (SqlAggregates.Refused "in WHERE") (Some "in WHERE")) w
                 match SqlTypes.classify v.Type with
@@ -1972,11 +2018,12 @@ module internal SqlQueries =
     /// takes `_1`, `_2` suffixes), its subqueries replaced by joins. For an engine that does not run window
     /// frames, a window that has no other form is refused.
     let rec translate (catalog: ISqlCatalog) (supportsAssertions: bool) (runsWindowFrames: bool) (text: string) : SqlPlan =
-        translateParsed catalog supportsAssertions runsWindowFrames "" text (SqlParser.parseQuery SqlDialect.Standard text)
+        translateParsed catalog supportsAssertions runsWindowFrames "" (fun _ -> None) text (SqlParser.parseQuery SqlDialect.Standard text)
 
-    /// `translate` of a text already parsed, the names of its columns marked with `marker` (see SqlTranslation.Fresh).
-    and translateParsed (catalog: ISqlCatalog) (supportsAssertions: bool) (runsWindowFrames: bool) (marker: string) (text: string) (query: SqlQuery) : SqlPlan =
-        let t = SqlTranslation(text, catalog, supportsAssertions, runsWindowFrames, marker)
+    /// `translate` of a text already parsed, the names of its columns marked with `marker` (see SqlTranslation.Fresh); `listTable` makes the table of a
+    /// list worth one.
+    and translateParsed (catalog: ISqlCatalog) (supportsAssertions: bool) (runsWindowFrames: bool) (marker: string) (listTable: SqlListParameter -> ILogicalTableSource option) (text: string) (query: SqlQuery) : SqlPlan =
+        let t = SqlTranslation(text, catalog, supportsAssertions, runsWindowFrames, marker, listTable)
         let bound = bindQuery t { Ctes = []; Outer = None } query
         let seen = Dictionary<string, int>(StringComparer.OrdinalIgnoreCase)
         let names =

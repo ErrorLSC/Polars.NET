@@ -1,5 +1,7 @@
 namespace Kaminari.Samidare.Sql
 
+open System
+
 /// The SQL a text is read as. `Standard` is ISO SQL with the documented extensions; `SparkExpression` reads the
 /// scalar expressions Delta stores in its log (CHECK constraints, generated columns, defaults) as Spark writes them.
 ///
@@ -56,8 +58,17 @@ type internal SqlLiteral =
     | Typed of typeName: string * value: string
     /// `INTERVAL '5' DAY`: the quoted value and the unit (upper case).
     | Interval of value: string * unit: string
-    /// `@name`: a value given beside the text (a text, a boolean or a null given so is the literal of it).
+    /// `@name`: a value given beside the text, its name as written: `@day`, `{day}` (a text, a boolean or a null given so is the literal of it).
     | Parameter of name: string * value: Kaminari.Samidare.IR.LiteralValue
+
+/// A list given for a `@name`: its values (an array of their type, nulls among them), copied when the query was made.
+[<Sealed>]
+type internal SqlListParameter(name: string, values: Array, itemType: Kaminari.Samidare.IR.LogicalType, literal: obj -> SqlLiteral) =
+    /// The name as written: `@ids`, `{ids}`.
+    member _.Name = name
+    member _.Values = values
+    member _.ItemType = itemType
+    member _.Literals : SqlLiteral list = [ for value in values -> literal value ]
 
 /// A type as written in CAST: its words upper case (`DOUBLE PRECISION`), its parameters (`DECIMAL(7, 2)`) and its type
 /// arguments (`MAP(VARCHAR, BIGINT)`, `MAP<STRING, BIGINT>`), named by `Fields` for a struct's (`STRUCT(a INTEGER, b VARCHAR)`).
@@ -135,6 +146,7 @@ and [<RequireQualifiedAccess>] internal SqlExprKind =
     /// `x IS [NOT] DISTINCT FROM y`.
     | IsDistinctFrom of SqlExpr * SqlExpr * negated: bool
     | Between of SqlExpr * low: SqlExpr * high: SqlExpr * negated: bool
+    /// `x IN (a, b)`: a list among the items stands for its values.
     | InList of SqlExpr * SqlExpr list * negated: bool
     | InSubquery of SqlExpr * SqlQuery * negated: bool
     /// `x op ANY (query)`, `x op SOME (query)` (`all` false) or `x op ALL (query)`, op a comparison.
@@ -166,6 +178,8 @@ and [<RequireQualifiedAccess>] internal SqlExprKind =
     | MapLiteral of entries: (SqlExpr * SqlExpr) list
     /// `ARRAY[a, b]` or `[a, b]`: a list of the items, in order (not in SparkExpression).
     | ArrayLiteral of items: SqlExpr list
+    /// `@ids`, given a list: a list of its values, and in `x IN @ids`, `x IN (@ids, 5)` and the values of PIVOT each of them.
+    | ListParameter of SqlListParameter
     /// `range(1, 9, 2)` and `generate_series(...)` as a value: the list of the numbers.
     | Series of SqlSeries
     /// `x[low:high]`: a list's items from the one numbered `low` (from 1; the first when left out) to the one numbered

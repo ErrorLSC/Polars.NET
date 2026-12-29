@@ -192,10 +192,17 @@ module internal SqlExpressions =
         | SqlExprKind.Lambda(inner, body) -> containsAggregateBeside (inner @ items) body
         | _ -> children e |> List.exists (containsAggregateBeside items)
 
+    /// An item of a list written out as the items it stands for: those of a list given beside the text, else itself.
+    and itemsOf (item: SqlExpr) : SqlExpr list =
+        match item.Kind with
+        | SqlExprKind.ListParameter list -> list.Literals |> List.map (fun value -> { item with Kind = SqlExprKind.Literal value })
+        | _ -> [ item ]
+
     /// The expressions directly under one (not inside subqueries).
     and children (e: SqlExpr) : SqlExpr list =
         match e.Kind with
         | SqlExprKind.Literal _
+        | SqlExprKind.ListParameter _
         | SqlExprKind.Column _
         | SqlExprKind.AllColumns
         | SqlExprKind.Exists _
@@ -879,6 +886,15 @@ module internal SqlExpressions =
         | SqlExprKind.Between(operand, low, high, negated) when (row operand).IsSome ->
             let between = binary SqlBinaryOp.And (binary SqlBinaryOp.GtEq operand low) (binary SqlBinaryOp.LtEq operand high)
             bind binder (if negated then node (SqlExprKind.Unary(SqlUnaryOp.Not, between)) else between)
+        | SqlExprKind.InList(operand, items, negated) when items |> List.exists (fun i -> i.Kind.IsListParameter) ->
+            match items |> List.collect itemsOf with
+            // (Of no values none is it, whatever it is, a NULL too: as of a query without rows.)
+            | [] ->
+                match operand.Kind with
+                | SqlExprKind.Row parts -> parts |> List.iter (bind binder >> ignore)
+                | _ -> bind binder operand |> ignore
+                boolLit negated
+            | items -> bind binder (node (SqlExprKind.InList(operand, items, negated)))
         | SqlExprKind.InList(operand, items, negated) when (row operand).IsSome ->
             let found = items |> List.map (fun item -> { Kind = SqlExprKind.Binary(SqlBinaryOp.Eq, operand, item); Span = item.Span }) |> List.reduce (binary SqlBinaryOp.Or)
             bind binder (if negated then node (SqlExprKind.Unary(SqlUnaryOp.Not, found)) else found)
@@ -1012,9 +1028,19 @@ module internal SqlExpressions =
             value (if negated then ScalarExpr.Unary(UnaryOp.Not, between) else between) LogicalTypes.Boolean
 
         | SqlExprKind.InList(operand, items, negated) ->
-            let values, _ = unifyAll binder (operand.Span :: (items |> List.map (fun i -> i.Span))) "compare" (bind binder operand :: (items |> List.map (bind binder)))
-            let x, items = values.Head, values.Tail
-            let literals = items |> List.choose (fun v -> match v.Expr with ScalarExpr.Literal l -> Some l | _ -> None)
+            let operandValue = bind binder operand
+            let values, common = unifyAll binder (operand.Span :: (items |> List.map (fun i -> i.Span))) "compare" (operandValue :: (items |> List.map (bind binder)))
+            // (Among decimals a number written out is that number whatever type it has: the values stay as they are, and theirs is none to be cast to.)
+            let isDecimal t = match SqlTypes.classify t with SqlTypeClass.Decimal _ -> true | _ -> false
+            let ofDecimals = isDecimal common
+            let literals =
+                values.Tail
+                |> List.choose (fun v ->
+                    match v.Expr with
+                    | ScalarExpr.Literal l -> Some l
+                    | ScalarExpr.Cast(ScalarExpr.Literal(LiteralValue.Decimal _ as l), _, _) when ofDecimals -> Some l
+                    | _ -> None)
+            let x, items = (if ofDecimals && isDecimal operandValue.Type && literals.Length = values.Tail.Length then operandValue else values.Head), values.Tail
             if literals.Length = items.Length then
                 value (ScalarExpr.InList(x.Expr, InListSource.Literals literals, negated, false)) LogicalTypes.Boolean
             else
@@ -1140,6 +1166,11 @@ module internal SqlExpressions =
         | SqlExprKind.Slice(target, low, high) ->
             let bound (e: SqlExpr option) = e |> Option.map (fun e -> e.Span, bind binder e)
             slice binder span (bind binder target) (bound low) (bound high)
+        | SqlExprKind.ListParameter list ->
+            match itemsOf e with
+            | items when items |> List.forall (fun i -> match i.Kind with SqlExprKind.Literal SqlLiteral.Null -> true | _ -> false) ->
+                listValue (items |> List.map (fun _ -> lit (LiteralValue.Null list.ItemType))) list.ItemType
+            | items -> bind binder (node (SqlExprKind.ArrayLiteral items))
         | SqlExprKind.ArrayLiteral [] -> fail binder span "An empty list has no item type" (Some "Give it one: CAST([] AS INTEGER[]).")
         | SqlExprKind.ArrayLiteral items ->
             let values, itemType = unifyAll binder (items |> List.map (fun i -> i.Span)) "combine list items of" (bindTogether binder "combine list items of" items)
@@ -1661,10 +1692,16 @@ module internal SqlExpressions =
     and private like (binder: SqlBinder) (span: SqlSpan) (operand: SqlExpr) (pattern: SqlExpr) (escape: SqlExpr option) (negated: bool) (ignoresCase: bool) : SqlValue =
         let subject = asText binder operand (bind binder operand)
         let subject = if ignoresCase then { subject with Expr = ScalarExpr.Function(ScalarFunction.ToLower, [ subject.Expr ], LogicalTypes.String) } else subject
+        // (Texts put together are one: '%' || @part || '%'.)
+        let rec written (e: SqlExpr) =
+            match e.Kind with
+            | SqlExprKind.Literal(SqlLiteral.String p) -> Some p
+            | SqlExprKind.Binary(SqlBinaryOp.Concat, a, b) -> Option.map2 (+) (written a) (written b)
+            | _ -> None
         let patternText =
-            match pattern.Kind with
-            | SqlExprKind.Literal(SqlLiteral.String p) -> p
-            | _ -> fail binder pattern.Span "A LIKE pattern must be a string literal" None
+            match written pattern with
+            | Some p -> p
+            | None -> fail binder pattern.Span "A LIKE pattern must be a string literal" None
         let escapeChar =
             match escape with
             | None -> None

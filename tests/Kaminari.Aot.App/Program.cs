@@ -1,4 +1,5 @@
 using System.Runtime.CompilerServices;
+using Kaminari;
 using Kaminari.Sazanami;
 using Kaminari.Sazanami.Data.Building;
 using Kaminari.Sazanami.Data.Mapping;
@@ -7,6 +8,7 @@ using Kaminari.Seseragi.Files.Csv;
 using Kaminari.Seseragi.Files.Ipc;
 using Kaminari.Seseragi.Files.Json;
 using Kaminari.Seseragi.Files.Parquet;
+using Kaminari.Sql;
 
 // "plans <tables> <queries> <output>": the plans of SQL texts, a file each (SqlPlans).
 if (args is ["plans", var tables, var queries, var output])
@@ -63,7 +65,37 @@ Check("unmarked rows written", () => Refused("Unmarked", "written", () => new Ar
 Check("unmarked rows to CSV", () => Refused("Unmarked", "written", () => CsvWriter.WriteRows(Path.Combine(directory, "u.csv"), [new Unmarked(1, null)])));
 Check("unmarked rows to JSON", () => Refused("Unmarked", "written", () => JsonWriter.WriteRows(Path.Combine(directory, "u.json"), [new Unmarked(1, null)])));
 Check("unmarked nested rows read", () => Refused("Unmarked", "read", () => ParquetFile.ReadList<Unmarked>(Path.Combine(directory, "o.parquet"))));
+Check("SQL parameters", SqlParameters);
 return failures;
+
+// A list of each type SQL has values of, short and long enough to be read as a table, and the values of an interpolated text.
+static void SqlParameters()
+{
+    SqlCatalog catalog = new();
+    catalog.Add("t", Query.ScanRows((List<int>)[1, 2, 3]));
+    Listed<int>("value", 2, static i => i + 10);
+    Listed<long>("value", 2, static i => i + 10);
+    Listed<short>("value", 2, static _ => 10);
+    Listed<uint>("value", 2, static i => (uint)i + 10);
+    Listed<decimal>("value * 0.5", 1m, static i => i + 10.25m);
+    Listed<double>("value * 0.5e0", 1, static i => i + 10.25);
+    Listed<DateOnly>("DATE '2024-01-01' + value", new(2024, 1, 3), static i => new DateOnly(1990, 1, 1).AddDays(i));
+    Listed<DateTime>("TIMESTAMP '2024-01-01 00:00:00' + value * INTERVAL 1 HOUR", new(2024, 1, 1, 2, 0, 0), static i => new DateTime(1990, 1, 1).AddDays(i));
+    string[] texts = ["2", .. Enumerable.Range(10, 3000).Select(static i => $"{i}")];
+    Same(1L, catalog.Query($"SELECT count(*) FROM (SELECT CAST(value AS VARCHAR) AS v FROM t) WHERE v IN {texts}").ToList<long>()[0]);
+    Same(1L, catalog.QueryInterpolated($"SELECT count(*) FROM t WHERE value = {3} AND {"a"} = 'a'").ToList<long>()[0]);
+
+    void Listed<T>(string column, T found, Func<int, T> other) where T : struct
+    {
+        foreach (int many in (int[])[1, 3000])
+        {
+            T[] values = [found, .. Enumerable.Range(0, many).Select(other)];
+            string text = $"SELECT count(*) FROM (SELECT {column} AS v FROM t) WHERE v IN @v";
+            Same(1L, catalog.Query(text, ("v", values)).ToList<long>()[0]);
+            Same(1L, catalog.Query(text, ("v", (List<T?>)[null, .. values])).ToList<long>()[0]);
+        }
+    }
+}
 
 void Check(string name, Action check)
 {

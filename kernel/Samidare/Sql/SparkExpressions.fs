@@ -967,6 +967,7 @@ module internal SparkExpressions =
         | SqlExprKind.Row _
         | SqlExprKind.AllColumns
         | SqlExprKind.ArrayLiteral _
+        | SqlExprKind.ListParameter _
         | SqlExprKind.Series _
         | SqlExprKind.Lambda _
         | SqlExprKind.Slice _ -> fail cx span "Lists are not supported in these expressions" None
