@@ -11,13 +11,13 @@ namespace Kaminari;
 /// <summary>A plan given to the engine, and what it gives read back as rows or as one value.</summary>
 internal static class PlanRun
 {
-    /// <summary>The plan bound for the engine, a collection in memory among its sources as a table of its rows. Nothing is read here.</summary>
+    /// <summary>The plan bound for the engine, a collection in memory among its sources as a table of its rows; it leans on the order the sources of <paramref name="inOrder"/> say. Nothing is read here.</summary>
     /// <exception cref="QueryRefusedException">The engine does not run a part of it.</exception>
-    public static CompiledQuery Bind(LogicalPlan plan, IEnumerable<SourceBinding> sources, EngineOptions? options)
+    public static CompiledQuery Bind(LogicalPlan plan, IEnumerable<SourceBinding> sources, EngineOptions? options, int[] inOrder)
     {
         try
         {
-            return Create(plan, sources, options);
+            return Create(plan, sources, options, inOrder);
         }
         catch (UnsupportedPlanException refused)
         {

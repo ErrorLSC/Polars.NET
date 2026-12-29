@@ -17,9 +17,8 @@ open Kaminari.Samidare.IR
 ///    projections reach it.
 ///    A subplan the backend declares it shares itself is also left alone, with everything inside it, unless it lies in a
 ///    subplan that is shared: a backend may not look for repeats in there.
-/// 3. Replaces every occurrence with `Shared(id, subplan)`. When every consumer filters the subplan, the
-///    subplan is filtered by the disjunction of their predicates (each consumer keeps its own), so the shared
-///    computation covers only the rows some consumer reads.
+/// 3. Replaces every occurrence with `Shared(id, subplan)`. SharedConsumerFilters, later, has the shared computation cover only the rows
+///    some consumer reads. (Filtered here too, the plan would be estimated by each filter twice: TPC-DS Q88 joined in a worse order for it.)
 ///
 /// A plan may hold shared subplans already (SQL's common table expressions): they stay as they are, computed once and
 /// counted once, and the new ones get ids of their own.
@@ -69,15 +68,6 @@ module internal CommonSubplanSharing =
         | LogicalPlan.Scan _
         | LogicalPlan.Empty _ -> false
         | other -> LogicalPlanOps.getInputs other |> List.exists isWorthSharing
-
-    /// Whether a consumer's predicate may also filter the shared subplan: it reads only the row it filters.
-    let private isRowLocal (predicate: ScalarExpr) =
-        not (
-            ScalarExprOps.containsAggregation predicate
-            || ScalarExprOps.containsWindow predicate
-            || ScalarExprOps.containsSubquery predicate
-            || ScalarExprOps.dependsOnOtherRows predicate
-        )
 
     let private share (isCandidate: LogicalPlan -> bool) (backend: IBackendCapabilities) (sources: SourceBinding array) (plan: LogicalPlan) : LogicalPlan =
         let slots = canonicalSlots sources
@@ -157,7 +147,7 @@ module internal CommonSubplanSharing =
             occurrence.Dead <- true
             occurrence.Children |> List.iter markDead
 
-        let replacements = Dictionary<LogicalPlan, int * ScalarExpr option>(HashIdentity.Reference)
+        let replacements = Dictionary<LogicalPlan, int>(HashIdentity.Reference)
         let mutable nextId = if sharedAlready.Count = 0 then 0 else Seq.max sharedAlready + 1
 
         for members in candidates do
@@ -167,22 +157,8 @@ module internal CommonSubplanSharing =
             elif live.Length >= 2 then
                 let sharedId = nextId
                 nextId <- nextId + 1
-                // The disjunction of the consumers' predicates, when every live consumer filters the subplan.
-                let filter =
-                    let predicates =
-                        live
-                        |> List.map (fun occurrence ->
-                            match occurrence.Parent with
-                            | Some(LogicalPlan.Filter(_, predicate)) when isRowLocal predicate -> Some predicate
-                            | _ -> None)
-                    if predicates |> List.forall Option.isSome then
-                        match predicates |> List.choose id |> List.distinct with
-                        | [] -> None
-                        | first :: rest -> Some(rest |> List.fold (fun acc p -> ScalarExpr.Binary(BinaryOp.Or, acc, p)) first)
-                    else
-                        None
                 for occurrence in members do
-                    replacements.[occurrence.Node] <- (sharedId, filter)
+                    replacements.[occurrence.Node] <- sharedId
                 live |> List.skip 1 |> List.iter markDead
                 markBeneathShared live.Head
 
@@ -205,12 +181,7 @@ module internal CommonSubplanSharing =
             and replace (node: LogicalPlan) : LogicalPlan =
                 let rewritten = LogicalPlanOps.mapInputs share node
                 match replacements.TryGetValue node with
-                | true, (id, filter) ->
-                    let body =
-                        match filter with
-                        | Some predicate -> LogicalPlan.Filter(rewritten, predicate)
-                        | None -> rewritten
-                    LogicalPlan.Shared(id, body)
+                | true, id -> LogicalPlan.Shared(id, rewritten)
                 | _ -> rewritten
 
             share plan

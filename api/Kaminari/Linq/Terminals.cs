@@ -52,7 +52,7 @@ internal static class Terminals
 
         // (The terminal stands on a finished plan, which it may free of its rows' order.)
         CompiledQuery Bound(LogicalPlan plan) =>
-            PlanRun.Bind(PlanOptimizer.PrepareScalarPlan(EngineBackend.Instance, planned.Sources, plan), planned.Sources, provider.Options);
+            PlanRun.Bind(PlanOptimizer.PrepareScalarPlan(EngineBackend.Instance, planned.Sources, plan), planned.Sources, provider.Options, planned.InOrder);
 
         ValueTask<bool> SequenceEqual(LogicalPlan left, LogicalPlan right)
         {

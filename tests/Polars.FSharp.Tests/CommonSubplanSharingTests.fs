@@ -94,7 +94,7 @@ module CommonSubplanSharingTests =
                 LogicalPlan.Filter(aggregate 0 1, gt "total" 20),
                 true)
 
-        let result = CommonSubplanSharing.apply backend sources plan
+        let result = CommonSubplanSharing.apply backend sources plan |> SharedConsumerFilters.apply
 
         let either = ScalarExpr.Binary(BinaryOp.Or, gt "total" 10, gt "total" 20)
         match result with

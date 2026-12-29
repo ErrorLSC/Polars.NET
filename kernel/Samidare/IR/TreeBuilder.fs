@@ -42,6 +42,7 @@ module internal TreeBuilder =
                 Residual = ClientResidual.None
                 RowShape = RowShape.Empty
                 RowsMayBeMissing = true
+                InOrder = [||]
             }
 
         /// Whether the elements before the stage that `tail` follows may be missing.

@@ -1712,6 +1712,9 @@ type CompiledLogicalQuery =
         /// Whether a row whose columns are all null may stand for a missing element (an outer join's other side), which
         /// is read as null. Where it may not, such a row is an object of nulls (`new { x.Optional }`).
         RowsMayBeMissing: bool
+        /// The slots of the sources whose said order (ISourceOrdering) the plan leans on, for a backend that has sources check it (ChecksSourceOrder):
+        /// a Sort was left out for it. None for another backend, and in a plan that is not optimized yet.
+        InOrder: int array
     }
 
 /// One key of a merge join: a pair of the join's key columns, one of each input, that both inputs are sorted by at

@@ -36,18 +36,23 @@ type internal RootKey =
         Schema: LogicalSchema
         /// Index of the first root reading the same table; its own index when none before it does.
         SameAs: int
-        /// The power of 4 the table's row count reaches, or -1 when it is not known or the query reads one table only.
+        /// The power of 4 the table's row count reaches, or -1 when it is not known or the query reads one table only, unless the backend's plans go by its rows
+        /// then too (GroupsFasterByNumbers).
         /// How many rows each table has decides the order of joins and what is filtered before it is sorted or
         /// grouped: a plan made for a small table is not the one for a large table, while a table that grows a
         /// little keeps its plan.
         RowMagnitude: int
+        /// The order the table says its rows come in, for a backend whose plans lean on it: a Sort is left out where the rows come sorted.
+        Order: ColumnOrder list
     }
 
-/// Identity of a compiled pipeline: the expression shape plus every input the IR compilation depends on.
+/// Identity of a compiled pipeline: the backend, the expression shape plus every input the IR compilation depends on.
 /// Parameter values are part of the key, so a hit reuses a pipeline compiled for exactly these values.
 [<NoComparison>]
 type internal CompiledQueryKey =
     {
+        /// The backend the plan was optimized for (by reference): its capabilities decide passes.
+        Backend: IQueryBackend
         Shape: QueryCacheKey
         /// Normalized (declared type, runtime type, value) of each extracted parameter, ordered by name.
         Values: obj list
@@ -328,6 +333,7 @@ type QueryPlanCache private () =
     /// or a parameter value is not cacheable.
     static member internal TryCreateKey
         (
+            backend: IQueryBackend,
             sourceType: Type,
             normalizedExpression: Expression,
             parameters: IReadOnlyDictionary<string, ExtractedParameter>,
@@ -344,7 +350,11 @@ type QueryPlanCache private () =
                     {
                         Schema = table.Schema
                         SameAs = rootTables |> Array.findIndex (fun t -> obj.ReferenceEquals(t, table))
-                        RowMagnitude = if readsSeveralTables then QueryPlanCache.RowMagnitude table else -1
+                        RowMagnitude = if readsSeveralTables || backend.GroupsFasterByNumbers then QueryPlanCache.RowMagnitude table else -1
+                        Order =
+                            match table with
+                            | :? ISourceOrdering as ordering when backend.ChecksSourceOrder -> ordering.RowOrder
+                            | _ -> []
                     })
                 |> List.ofArray
 
@@ -357,6 +367,7 @@ type QueryPlanCache private () =
             if values |> List.forall Option.isSome then
                 Some
                     {
+                        Backend = backend
                         Shape = QueryCacheKey.Create(sourceType, normalizedExpression)
                         Values = values |> List.map Option.get
                         Roots = roots
@@ -376,6 +387,7 @@ type QueryPlanCache private () =
     /// (an in-memory sequence is snapshotted into the plan's bindings, not read from a table).
     static member internal TryCreateProbe
         (
+            backend: IQueryBackend,
             sourceType: Type,
             normalizedExpression: Expression,
             parameters: IReadOnlyDictionary<string, ExtractedParameter>,
@@ -396,7 +408,7 @@ type QueryPlanCache private () =
             if tables |> List.forall (function Some(:? PlannedTable) | None -> false | Some _ -> true) then
                 let rootTables = tables |> List.map Option.get |> Array.ofList
 
-                QueryPlanCache.TryCreateKey(sourceType, normalizedExpression, parameters, rootTables)
+                QueryPlanCache.TryCreateKey(backend, sourceType, normalizedExpression, parameters, rootTables)
                 |> Option.map (fun key -> { Key = { key with ForGraft = forGraft }; RootTables = rootTables; RootsInLambdas = rootsInLambdas })
             else
                 None

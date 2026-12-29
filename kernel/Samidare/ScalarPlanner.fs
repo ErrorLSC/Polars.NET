@@ -76,6 +76,8 @@ type PlannedScalar<'T> =
         Sources: SourceBinding array
         /// Whether a row the terminal reads may stand for a missing element (CompiledLogicalQuery.RowsMayBeMissing).
         RowsMayBeMissing: bool
+        /// The slots of the sources whose said order the plans lean on (CompiledLogicalQuery.InOrder).
+        InOrder: int array
     }
 
 /// Resolved predicate: native pushdown as a symbolic ScalarExpr, or a composed managed predicate.
@@ -323,7 +325,7 @@ module internal ScalarPlanner =
                     | :? IInternalPlanSource as ps ->
                         let compiled, requiresClientEvaluation, clientProjOpt = ps.GetLogicalPlanInfo()
                         {
-                            Plan = sources.Graft(compiled.Plan, compiled.Sources)
+                            Plan = sources.Adopt(compiled.Plan, compiled.Sources, compiled.InOrder)
                             RequiresClientEvaluation = requiresClientEvaluation
                             ClientProjection = clientProjOpt
                             HasRowScopes = not compiled.RowShape.IsEmpty
@@ -908,4 +910,4 @@ module internal ScalarPlanner =
             // The rows of the other plan are read alike.
             | ScalarTerminal.Rows(_, RowsOp.SequenceEqualPlan _), (:? MethodCallExpression as call) -> MissingRows.mayBeIn call.Arguments.[1]
             | _ -> false
-        { Query = query; Sources = sources.ToArray(); RowsMayBeMissing = mayMiss || read.Values |> Seq.exists _.RowsMayBeMissing }
+        { Query = query; Sources = sources.ToArray(); InOrder = sources.InOrder; RowsMayBeMissing = mayMiss || read.Values |> Seq.exists _.RowsMayBeMissing }

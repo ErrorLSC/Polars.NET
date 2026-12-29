@@ -4,6 +4,7 @@ using Polars.CSharp.Linq;
 using Polars.NET.Core.Config;
 using Polars.NET.Core.Enums;
 using Polars.NET.Core.Linq;
+using Polars.NET.Core.Linq.Backend;
 using Kaminari.Samidare;
 using Kaminari.Samidare.IR;
 
@@ -287,7 +288,7 @@ public class QueryPlanCacheTests
         Expression<Func<int>> shape = () => 0;
         var none = new Dictionary<string, ExtractedParameter>();
         CompiledQueryKey Key(params ILogicalTableSource[] roots) =>
-            QueryPlanCache.TryCreateKey(typeof(int), shape, none, roots)!.Value;
+            QueryPlanCache.TryCreateKey(PolarsQueryBackend.Instance, typeof(int), shape, none, roots)!.Value;
 
         var intTable = new FakeTable(SchemaOf(("Id", LogicalTypes.Int32)));
         var longTable = new FakeTable(SchemaOf(("Id", LogicalTypes.Int64)));
@@ -316,7 +317,7 @@ public class QueryPlanCacheTests
         var schema = SchemaOf(("Id", LogicalTypes.Int32));
         SizedTable Rows(long rows) => new(schema, rows);
         CompiledQueryKey Key(params ILogicalTableSource[] roots) =>
-            QueryPlanCache.TryCreateKey(typeof(int), shape, none, roots)!.Value;
+            QueryPlanCache.TryCreateKey(PolarsQueryBackend.Instance, typeof(int), shape, none, roots)!.Value;
 
         Assert.Equal(Key(Rows(5), Rows(300)), Key(Rows(5), Rows(1000)));
         Assert.NotEqual(Key(Rows(5), Rows(1000)), Key(Rows(5), Rows(1024)));
@@ -519,7 +520,7 @@ public class QueryPlanCacheTests
             {
                 ["@p0"] = new ExtractedParameter("@p0", value.GetType(), value),
             };
-            var key = QueryPlanCache.TryCreateKey(typeof(int), shape, parameters, []);
+            var key = QueryPlanCache.TryCreateKey(PolarsQueryBackend.Instance, typeof(int), shape, parameters, []);
             return key?.Value;
         }
 

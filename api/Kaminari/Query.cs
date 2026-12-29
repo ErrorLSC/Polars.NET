@@ -101,8 +101,8 @@ public sealed class Query<T> : IOrderedQueryable<T>, IRootQuery, IInternalQueryE
             ? compiled
             : QueryCompiler.PackRow(compiled.RowShape, compiled.Plan, typeof(T)) switch
             {
-                RowPacking.Packed packed => new(packed.Item, compiled.Sources, compiled.Residual, RowShape.Empty, compiled.RowsMayBeMissing),
-                { IsUnresolvable: true } => new(compiled.Plan, compiled.Sources, ClientResidual.LinqToObjects, compiled.RowShape, compiled.RowsMayBeMissing),
+                RowPacking.Packed packed => new(packed.Item, compiled.Sources, compiled.Residual, RowShape.Empty, compiled.RowsMayBeMissing, compiled.InOrder),
+                { IsUnresolvable: true } => new(compiled.Plan, compiled.Sources, ClientResidual.LinqToObjects, compiled.RowShape, compiled.RowsMayBeMissing, compiled.InOrder),
                 _ => compiled,
             };
 
@@ -122,7 +122,7 @@ public sealed class Query<T> : IOrderedQueryable<T>, IRootQuery, IInternalQueryE
                 throw Refusals.Client(
                     $"{Reason(pipeline)} The steps that are not the engine's: {string.Join("; ", ops.Ops.Select(static op => op.Lambda.ToString()))}.");
         }
-        return (PlanRun.Bind(compiled.Plan, compiled.Sources, _provider.Options), RowReading.Of(compiled.RowsMayBeMissing, (string member, out string read, out Type type) => QueryCompiler.TryFindMissingMemberRead(pipeline.Stages, member, out read, out type)));
+        return (PlanRun.Bind(compiled.Plan, compiled.Sources, _provider.Options, compiled.InOrder), RowReading.Of(compiled.RowsMayBeMissing, (string member, out string read, out Type type) => QueryCompiler.TryFindMissingMemberRead(pipeline.Stages, member, out read, out type)));
 
         static string Reason(CompiledPipeline pipeline) =>
             pipeline.FallbackDiagnostic?.Value is { } reason ? reason : "a step of it is not one the engine has, or reads what an earlier such step made.";

@@ -5,6 +5,8 @@ namespace Kaminari.Samidare.IR
 [<Sealed>]
 type internal SourceRegistry() =
     let bindings = ResizeArray<SourceBinding>()
+    let inOrder = ResizeArray<int>()
+    let mutable lastShared = 0
 
     /// Renumbers every Scan slot of a plan by the given offset, also in the subqueries and lateral joins it still holds (one
     /// that reads the row of the query it is grafted into).
@@ -34,6 +36,23 @@ type internal SourceRegistry() =
             | LogicalPlan.Shared(_, input) -> Some input
             | _ -> None)
         |> SourceRegistry.OffsetSlots offset
+
+    /// Adopts an optimized plan, which stays as it is but for its slots and the ids of its Shared subplans. `leaned`: the slots of its sources whose said
+    /// order it leans on.
+    member _.Adopt(plan: LogicalPlan, sources: SourceBinding array, leaned: int array) : LogicalPlan =
+        let offset, before = bindings.Count, lastShared
+        bindings.AddRange sources
+        inOrder.AddRange(leaned |> Array.map ((+) offset))
+        plan
+        |> LogicalPlanOps.rewriteNested (function
+            | LogicalPlan.Shared(id, input) ->
+                lastShared <- max lastShared (id + before)
+                if before = 0 then None else Some(LogicalPlan.Shared(id + before, input))
+            | _ -> None)
+        |> SourceRegistry.OffsetSlots offset
+
+    /// The slots of the adopted plans' sources whose said order they lean on.
+    member _.InOrder : int array = inOrder.ToArray()
 
     /// The bindings registered so far, indexed by slot.
     member _.ToArray() : SourceBinding array = bindings.ToArray()
