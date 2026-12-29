@@ -86,6 +86,21 @@ internal static partial class IsoTemporal
     /// <summary>What a cast of text takes for a time of day, as nanoseconds since midnight: a fraction of seven digits at most.</summary>
     public static bool TryReadClock(ReadOnlySpan<byte> text, out long nanos) => TryParseTime(text, out nanos) && HasTicks(text);
 
+    /// <summary>
+    /// What a cast of text takes for an instant, as nanoseconds since 1970-01-01T00:00Z: a date, or a date and a time whose fraction has seven digits at most, and an
+    /// offset (<c>Z</c>, <c>±hh</c>, <c>±hhmm</c>, <c>±hh:mm</c>); without one it is what the clocks of <paramref name="zone"/> show.
+    /// </summary>
+    public static bool TryReadInstant(ReadOnlySpan<byte> text, TimeZoneOffsets zone, out Int128 nanos)
+    {
+        if (!TryParseDatetime(text, out nanos, out bool zoned)) return false;
+        int point = text.IndexOf((byte)'.');
+        if (point >= 0 && text[(point + 1)..].IndexOfAnyExceptInRange((byte)'0', (byte)'9') is var digits && (digits < 0 ? text.Length - point - 1 : digits) > 7) return false;
+        if (zoned) return true;
+        long seconds = (long)((nanos - (nanos < 0 ? NanosPerSecond - 1 : 0)) / NanosPerSecond);
+        nanos += (Int128)(zone.UtcOf(seconds) - seconds) * NanosPerSecond;
+        return true;
+    }
+
     private static bool HasTicks(ReadOnlySpan<byte> time)
     {
         int point = time.LastIndexOf((byte)'.');

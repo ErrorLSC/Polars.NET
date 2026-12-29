@@ -635,6 +635,11 @@ type ScalarFunction =
     /// `[value]` over date-times with a time zone (instants): the wall-clock date-time of the instant in the time zone
     /// `zone` (an IANA name, or `UTC`), as a date-time without a zone. Null stays null.
     | DtInZone of zone: string
+    /// `[value]` over date-times without a time zone: the instant (in UTC, microseconds) at which the clocks of `zone` show it. One they show
+    /// twice is the later instant, the one in standard time; one they skip is as many hours behind the offset before the gap. Null stays null.
+    | DtFromZone of zone: string
+    /// `[]`: the instant a run of the query begins, one for all of its rows (in UTC, microseconds): written into the plan by ClockReads as it is run.
+    | Now
 
     // --- Null & Conditional ---
     | FillNull
@@ -1009,6 +1014,8 @@ type ScalarFunction =
         | ScalarFunction.DtOffsetBy -> "dt_offset_by"
         | ScalarFunction.DtOffsetMonths -> "dt_offset_months"
         | ScalarFunction.DtInZone _ -> "dt_in_zone"
+        | ScalarFunction.DtFromZone _ -> "dt_from_zone"
+        | ScalarFunction.Now -> "now"
         | ScalarFunction.FillNull -> "fill_null"
         | ScalarFunction.Coalesce -> "coalesce"
         | ScalarFunction.StructFieldByIndex -> "struct_field_by_index"

@@ -8,6 +8,9 @@ type ISqlCatalog =
     /// The tables a one-part name may refer to: one, none, or several when only case tells registered names apart
     /// (an unquoted part ignores case, a quoted one matches exactly).
     abstract FindTables: name: SqlIdentifier -> (string * ILogicalTableSource) list
+    /// The time zone of the queries over it (an IANA name, or UTC): the days and hours of instants (TIMESTAMPTZ) are those of its clocks, and a time
+    /// without a zone beside one is what they show.
+    abstract TimeZone: string
     /// The names tables are registered under (for a suggestion when a name finds none).
     abstract TableNames: string list
 
@@ -25,7 +28,11 @@ type SqlCatalog() =
     /// Removes the tables of a name, ignoring case; whether there was one.
     member _.Unregister(name: string) : bool = tables.RemoveAll(fun (n, _) -> String.Equals(n, name, StringComparison.OrdinalIgnoreCase)) > 0
 
+    member val TimeZone = "UTC" with get, set
+
     interface ISqlCatalog with
+        member this.TimeZone = this.TimeZone
+
         member _.TableNames = tables |> Seq.map fst |> List.ofSeq
 
         member _.FindTables(name: SqlIdentifier) =

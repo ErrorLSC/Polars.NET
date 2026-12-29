@@ -11,19 +11,19 @@ namespace Kaminari.Sazanami.Blocks;
 // Values as text and text as values: what a cast to and from strings does (SEMANTICS.md, Casts).
 internal static unsafe partial class TextBlocks
 {
-    /// <summary>Whether <see cref="Shown"/> writes values of <paramref name="type"/>: booleans, numbers, dates, times of day, times without a zone and UUIDs.</summary>
+    /// <summary>Whether <see cref="Shown"/> writes values of <paramref name="type"/>: booleans, numbers, dates, times of day, times without a zone or with one that is known, and UUIDs.</summary>
     public static bool Shows(IArrowType type) =>
         type is BooleanType or IntegerType or HalfFloatType or FloatType or DoubleType or Decimal128Type { Scale: >= 0 } or Date32Type or TimeType or TimestampType { Timezone: null or "" }
-        || ArrowTypes.IsUuid(type);
+        || type is TimestampType { Timezone: { } zone } && TimeZoneOffsets.For(zone) is not null || ArrowTypes.IsUuid(type);
 
-    /// <summary>Whether <see cref="Read"/> reads values of <paramref name="type"/>: booleans, numbers but half floats, dates, times of day, times without a zone and UUIDs.</summary>
+    /// <summary>Whether <see cref="Read"/> reads values of <paramref name="type"/>: booleans, numbers but half floats, dates, times of day, times without a zone or with one that is known, and UUIDs.</summary>
     public static bool Reads(IArrowType type) => type is not HalfFloatType && Shows(type);
 
     /// <summary>
     /// Each value of <paramref name="type"/> as text: <c>true</c> and <c>false</c>; an integer as its digits behind a <c>-</c>; a decimal with
     /// all the places of its scale; a floating number as its shortest digits that read back as it (<see cref="FloatText.Shortest{T}"/>;
     /// <c>NaN</c>, <c>inf</c>, <c>-inf</c>); a date as <c>yyyy-MM-dd</c>; a time as its date, a space and <c>HH:mm:ss</c>, then the
-    /// fraction of the second without zeros at its end, where it has one; a time of day as such a time without its date; a UUID as 32 hexadecimal digits in lower case, 8-4-4-4-12. With <paramref name="room"/> long ones lie there, else in the scratch.
+    /// fraction of the second without zeros at its end, where it has one; a time of day as such a time without its date; an instant as its time in the zone of its type and the offset there (<c>+00</c>, <c>-05</c>, <c>+05:30</c>); a UUID as 32 hexadecimal digits in lower case, 8-4-4-4-12. With <paramref name="room"/> long ones lie there, else in the scratch.
     /// </summary>
     public static ColumnBlock Shown(in ColumnBlock values, IArrowType type, BlockScratch scratch, TextRoom? room = null) => type switch
     {
@@ -44,6 +44,7 @@ internal static unsafe partial class TextBlocks
         Time32Type time => EachShown<int, Clock<int>>(values, new(ArrowTypes.UnitsPerSecond(time.Unit)), scratch, room),
         Time64Type time => EachShown<long, Clock<long>>(values, new(ArrowTypes.UnitsPerSecond(time.Unit)), scratch, room),
         TimestampType { Timezone: null or "" } time => EachShown<long, Moment>(values, new(ArrowTypes.UnitsPerSecond(time.Unit)), scratch, room),
+        TimestampType { Timezone: { } zone } time when TimeZoneOffsets.For(zone) is { } offsets => EachShown<long, Instant>(values, new(offsets, ArrowTypes.UnitsPerSecond(time.Unit)), scratch, room),
         _ when ArrowTypes.IsUuid(type) => UuidsShown(values, 'D', scratch, room),
         _ => throw new ArgumentException($"{type.Name} values are not written as text."),
     };
@@ -137,6 +138,35 @@ internal static unsafe partial class TextBlocks
             int at = IsoTemporal.FormatDate(IsoTemporal.FloorDays(seconds, out int ofDay), to);
             to[at++] = (byte)' ';
             return at + WriteClock(ofDay, (int)(rest * (1_000_000_000 / perSecond)), to[at..]);
+        }
+    }
+
+    private readonly struct Instant(TimeZoneOffsets zone, long perSecond) : IShow<long>
+    {
+        public int Most => 48;
+
+        public int Write(long value, Span<byte> to)
+        {
+            long seconds = IsoTemporal.FloorSeconds(value, perSecond, out long rest);
+            int offset = zone.OffsetAt(seconds);
+            int at = IsoTemporal.FormatDate(IsoTemporal.FloorDays(seconds + offset, out int ofDay), to);
+            to[at++] = (byte)' ';
+            at += WriteClock(ofDay, (int)(rest * (1_000_000_000 / perSecond)), to[at..]);
+            to[at++] = offset < 0 ? (byte)'-' : (byte)'+';
+            offset = Math.Abs(offset);
+            at += IsoTemporal.FormatDigits(offset / 3600, 2, to[at..]);
+            // (Minutes, and the seconds of the offsets of long ago, where there are any.)
+            if (offset % 3600 is > 0 and var rests)
+            {
+                to[at++] = (byte)':';
+                at += IsoTemporal.FormatDigits(rests / 60, 2, to[at..]);
+                if (rests % 60 > 0)
+                {
+                    to[at++] = (byte)':';
+                    at += IsoTemporal.FormatDigits(rests % 60, 2, to[at..]);
+                }
+            }
+            return at;
         }
     }
 
@@ -235,7 +265,7 @@ internal static unsafe partial class TextBlocks
     /// a floating number as <see cref="FastDouble"/> reads it, to the nearest value (<c>inf</c>, <c>infinity</c>,
     /// <c>nan</c> in any case); a boolean <c>true</c> / <c>false</c>, <c>t</c> / <c>f</c>, <c>yes</c> / <c>no</c>, <c>y</c> / <c>n</c>, <c>1</c> / <c>0</c> in any case; a time
     /// <c>yyyy-MM-dd</c> alone, or with <c>T</c> or a space and <c>HH:mm[:ss[.f]]</c> (seven digits of a fraction at most, those finer than
-    /// the unit dropped) and no offset; a date the date of such a time; a time of day <c>HH:mm[:ss[.f]]</c>, its fraction as that one's; a UUID 32 hexadecimal digits in any case, 8-4-4-4-12 or without a hyphen, in braces or none. In <paramref name="failed"/> the rows whose string is not null and
+    /// the unit dropped) and no offset; a date the date of such a time; a time of day <c>HH:mm[:ss[.f]]</c>, its fraction as that one's; an instant as <see cref="IsoTemporal.TryReadInstant"/> has it, in the zone of its type; a UUID 32 hexadecimal digits in any case, 8-4-4-4-12 or without a hyphen, in braces or none. In <paramref name="failed"/> the rows whose string is not null and
     /// is no such value (they hold a zero), or null when there is none.
     /// </summary>
     public static ColumnBlock Read(in ColumnBlock texts, IArrowType type, BlockScratch scratch, out ulong* failed) => type switch
@@ -256,6 +286,8 @@ internal static unsafe partial class TextBlocks
         Time32Type time => ReadOf<int, ClockRead<int>>(texts, new(1_000_000_000 / ArrowTypes.UnitsPerSecond(time.Unit)), scratch, out failed),
         Time64Type time => ReadOf<long, ClockRead<long>>(texts, new(1_000_000_000 / ArrowTypes.UnitsPerSecond(time.Unit)), scratch, out failed),
         TimestampType { Timezone: null or "" } time => ReadOf<long, MomentRead>(texts, new(1_000_000_000 / ArrowTypes.UnitsPerSecond(time.Unit)), scratch, out failed),
+        TimestampType { Timezone: { } zone } time when TimeZoneOffsets.For(zone) is { } offsets =>
+            ReadOf<long, InstantRead>(texts, new(offsets, 1_000_000_000 / ArrowTypes.UnitsPerSecond(time.Unit)), scratch, out failed),
         _ when ArrowTypes.IsUuid(type) => ReadUuids(texts, scratch, out failed),
         _ => throw new ArgumentException($"{type.Name} values are not read from text."),
     };
@@ -360,6 +392,18 @@ internal static unsafe partial class TextBlocks
             value = 0;
             if (!IsoTemporal.TryReadMoment(text, out Int128 nanos)) return false;
             // The count at or before the time, also before 1970.
+            Int128 count = (nanos - (nanos < 0 ? nanosPerUnit - 1 : 0)) / nanosPerUnit;
+            value = (long)count;
+            return count == value;
+        }
+    }
+
+    private readonly struct InstantRead(TimeZoneOffsets zone, long nanosPerUnit) : IRead<long>
+    {
+        public bool TryRead(ReadOnlySpan<byte> text, out long value)
+        {
+            value = 0;
+            if (!IsoTemporal.TryReadInstant(text, zone, out Int128 nanos)) return false;
             Int128 count = (nanos - (nanos < 0 ? nanosPerUnit - 1 : 0)) / nanosPerUnit;
             value = (long)count;
             return count == value;

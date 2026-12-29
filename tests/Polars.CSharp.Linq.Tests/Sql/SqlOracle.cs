@@ -63,6 +63,12 @@ public static class SqlOracle
                 (1, TIME '10:30:00', '10:30', 90), (2, TIME '00:00:00', '00:00:00', -90), (3, TIME '23:59:59.999999', '23:59:59.999999', 3000), (4, NULL, NULL, NULL),
                 (5, TIME '10:30:00.5', '10:30:00.5', 0), (6, TIME '09:05:07.25', ' 09:05:07.25 ', -100000), (7, TIME '10:30:00', '10:30:00.000', 1440)
             ) w(id, c, s, m)) TO '{{dir}}/clock.parquet' (FORMAT parquet);
+            COPY (SELECT id, make_timestamptz(epoch_us(w.tz)) AS tz, w.ts, w.s, w.tz::TIMESTAMP_MS AS ms FROM (VALUES
+                (1, TIMESTAMP '2024-01-01 08:30:00', TIMESTAMP '2024-01-01 08:30:00', '2024-01-01 10:30:00+02'), (2, TIMESTAMP '2024-01-02 04:30:00.5', TIMESTAMP '2024-01-01 23:30:00.5', '2024-01-01 23:30:00.500-05:00'),
+                (3, NULL, NULL, NULL), (4, TIMESTAMP '1969-07-20 20:17:40.25', TIMESTAMP '1969-07-20 16:17:40.25', '1969-07-20 20:17:40.25Z'), (5, TIMESTAMP '2024-03-10 06:59:59', TIMESTAMP '2024-03-10 02:30:00', '2024-03-10T01:59:59-05'),
+                (6, TIMESTAMP '2024-03-10 07:00:00', TIMESTAMP '2024-03-10 03:00:00', '2024-03-10 03:00:00'), (7, TIMESTAMP '2024-11-03 05:30:00', TIMESTAMP '2024-11-03 01:30:00', '2024-11-03'),
+                (8, TIMESTAMP '2024-11-03 06:30:00', TIMESTAMP '2024-11-03 01:30:00', 'none'), (9, TIMESTAMP '2050-07-01 00:00:00', TIMESTAMP '2050-06-30 20:00:00', '2050-07-01 05:45:00+05:45')
+            ) w(id, tz, ts, s)) TO '{{dir}}/instants.parquet' (FORMAT parquet);
             COPY (SELECT id, u::UUID AS u, s FROM (VALUES
                 (1, '47183823-2574-4bfd-b411-99ed177d3e43', '47183823-2574-4BFD-B411-99ED177D3E43'), (2, 'ff183823-2574-4bfd-b411-99ed177d3e43', '{00000000-0000-0000-0000-000000000001}'),
                 (3, '47183823-2574-4bfd-b411-99ed177d3e42', '4718382325744bfdb41199ed177d3e43'), (4, NULL, NULL), (5, '00000000-0000-0000-0000-000000000001', 'none'),
@@ -89,7 +95,7 @@ public static class SqlOracle
     }
 
     /// The query on DuckDB, a view over each Parquet file of the directory, with LINQ's NULL order.
-    internal static List<object?[]> DuckDbRows(string dataDir, string text)
+    internal static List<object?[]> DuckDbRows(string dataDir, string text, string zone = "UTC")
     {
         using var connection = new DuckDBConnection("Data Source=:memory:");
         connection.Open();
@@ -97,7 +103,7 @@ public static class SqlOracle
         {
             var views = Directory.GetFiles(dataDir, "*.parquet")
                 .Select(path => $"CREATE VIEW {Path.GetFileNameWithoutExtension(path)} AS SELECT * FROM read_parquet('{path}');");
-            setup.CommandText = "SET default_null_order = 'nulls_first_on_asc_last_on_desc';" + string.Concat(views);
+            setup.CommandText = $"SET TimeZone = '{zone}'; SET default_null_order = 'nulls_first_on_asc_last_on_desc';" + string.Concat(views);
             setup.ExecuteNonQuery();
         }
         using var command = connection.CreateCommand();

@@ -19,6 +19,12 @@ type IrOps =
     /// The columns (names and types) a plan yields.
     static member InferSchema(plan: LogicalPlan) : LogicalSchema = SchemaInference.inferPlanSchema plan
 
+    /// Whether a plan reads the clock (ScalarFunction.Now).
+    static member ReadsClock(plan: LogicalPlan) : bool = ClockReads.inPlan plan
+
+    /// A plan as it is at an instant, for a backend to run: the instant in the place of each reading of the clock, and what is known by it worked out.
+    static member AtTime(plan: LogicalPlan, now: DateTimeOffset) : LogicalPlan = ClockReads.at now plan
+
     /// The suffix of a join's right column whose name the left side has, when the join gives none.
     static member DefaultRightSuffix : string = LinqConstants.DefaultRightSuffix
 

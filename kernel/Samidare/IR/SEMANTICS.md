@@ -205,7 +205,16 @@ months, keeping the day unless the month is shorter (then its last day: 2000-01-
 `DtOffsetBy` moves it by a duration. A time of day (`Time`) is a count since midnight, less than a day's: SQL moves it by a
 duration round at midnight, whole days and months leave it as it is, and two of them are a duration apart. The frontends move a date by whole days alone.
 `DtInZone` reads an instant (a date-time with a time zone) as the wall clock of a time zone: 2021-03-05 04:00 UTC in
-`America/Los_Angeles` is 2021-03-04 20:00, a date-time without a zone, whose date and parts are those of that zone.
+`America/Los_Angeles` is 2021-03-04 20:00, a date-time without a zone, whose date and parts are those of that zone. `DtFromZone` is the way back: the
+instant the clocks of a zone show a time at, of one they show twice the later one (standard time's), and of one they skip the instant so far behind the
+gap (02:30 where they go from 02:00 to 03:00 is when they show 03:30).
+`Now` is the instant a run of the query begins, one for all its rows; a backend has it written into the plan before it runs it (`IrOps.AtTime`), and so a filter by it is one by a literal.
+
+**Instants in SQL.** A `TIMESTAMPTZ` is an instant, compared, sorted and grouped as one whatever zone its column names. What clocks show of it, its days, hours and text,
+is that of the catalog's time zone (`ISqlCatalog.TimeZone`), UTC unless said, never the machine's; and a `TIMESTAMP`, a `DATE` or a text without an offset that meets one is what
+those clocks show. As text it has its offset there (`2024-01-01 23:30:00-05`). Between two instants lies the time that passed: an interval's day is 24 hours, also where the
+clocks change; months move what the clocks show. `date_trunc` to an hour or less keeps the two hours apart that the clocks show alike. (Text is cast to a timestamp type that names a zone by the clocks of that zone, where it says
+no offset, and such a value to text likewise; a cast between types with and without a zone takes a time without one for UTC's.)
 
 **Text by a format.** `StrFTime` writes a date-time by chrono's specifiers, with English names; `StrPTime` reads one by those of
 `Sazanami/Text/TimeReader`, as DuckDB does: what a format does not say is that of 1900-01-01 00:00, and a text that is not of the format, or names a

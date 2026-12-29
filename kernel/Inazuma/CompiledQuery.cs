@@ -1,6 +1,7 @@
 using Apache.Arrow;
 using Kaminari.Inazuma.Binding;
 using Kaminari.Inazuma.Execution;
+using Kaminari.Samidare;
 using Kaminari.Samidare.IR;
 using Microsoft.FSharp.Core;
 
@@ -32,6 +33,9 @@ internal sealed class CompiledQuery
 
     /// <summary>How many numberings of values there are by which aggregates of the rows of one value each find their states (a PIVOT's): one for all that test the same expressions.</summary>
     public int Numbered { get; }
+
+    /// <summary>Whether the plan reads the clock: it is compiled as of the time it was compiled at, so a run at another time is another query.</summary>
+    public bool ReadsClock { get; private init; }
 
     /// <summary>The result's columns (strings as views).</summary>
     public Schema Schema { get; }
@@ -65,13 +69,23 @@ internal sealed class CompiledQuery
         {
             Depth.check();
             LogicalPlanOps.expectDepth(plan);
+            // The clock is read once, for the plans of a recursion too.
+            bool readsClock = IrOps.ReadsClock(plan) || sources.Any(static s => s is SourceBinding.Table { source: RecursiveTable recursion } && ReadsClock(recursion));
+            if (readsClock)
+            {
+                options = options with { Now = options.Now ?? DateTimeOffset.UtcNow };
+                plan = IrOps.AtTime(plan, options.Now.Value);
+            }
             using IDisposable schemas = Kaminari.Samidare.SqlFrontend.EnterSchemaCache(); // what binds a node asks for the schemas of those beneath it
             // (A recursion runs plans of its own, with the same options.)
             if (sources.Any(static s => s is SourceBinding.Table { source: RecursiveTable }))
                 sources = [.. sources.Select(s => s is SourceBinding.Table { source: RecursiveTable recursion } ? SourceBinding.NewTable(new RecursiveBatchSource(recursion, options)) : s)];
             var (stages, schema) = PlanBinder.Bind(plan, sources, options.Build, inOrder, options.Merge != false, options.Group != false, out int[] leaned, out int merged, out int grouped, out int numbered, threads: options.Workers > 1, round);
-            return new(stages, schema, options, leaned, merged, grouped, numbered);
+            return new(stages, schema, options, leaned, merged, grouped, numbered) { ReadsClock = readsClock };
         }
+
+        static bool ReadsClock(RecursiveTable recursion) => ((RecursionPart[])[recursion.Seed, recursion.Step]).Any(static part =>
+            IrOps.ReadsClock(part.Plan) || part.Sources.Any(static s => s is SourceBinding.Table { source: RecursiveTable inner } && ReadsClock(inner)));
     }
 
     /// <summary>Runs the query: its rows as a stream of batches, which the caller disposes, as the stream.</summary>

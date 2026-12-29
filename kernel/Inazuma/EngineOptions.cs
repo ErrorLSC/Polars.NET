@@ -151,6 +151,9 @@ internal sealed record EngineOptions(int BlockRows = 2048, double CompactBelow =
     /// <summary>Whether whoever reads the rows of the stages run with these may stop long before their end (<see cref="SourceRead.MayEnd"/>): a limit counts them further on, in the stages those are the input of.</summary>
     public bool MayEnd { get; init; }
 
+    /// <summary>The time a plan that reads the clock is compiled as of; null: that of its compiling.</summary>
+    public DateTimeOffset? Now { get; init; }
+
     /// <summary><see cref="Threads"/>, counted.</summary>
     public int Workers => Threads == 0 ? Environment.ProcessorCount : Threads;
 

@@ -42,6 +42,7 @@ type internal SqlTranslation(text: string, catalog: ISqlCatalog, supportsAsserti
     let mutable explained = 0
     let subqueries = SharedOnce<bool>()
     member _.Text = text
+    member _.Zone = catalog.TimeZone
     member _.SupportsAssertions = supportsAssertions
 
     /// Whether an error may be looked into by binding the query it is of once more, for a better word on it: a few times in all, as each query around it would do so again.
@@ -752,7 +753,7 @@ module internal SqlQueries =
                         if ty.Display = c.Type.Display then col c.Internal
                         else
                             match SqlTypes.common ty c.Type with
-                            | Some met when met.Display = ty.Display -> SqlExpressions.widen c.Type ty (col c.Internal)
+                            | Some met when met.Display = ty.Display -> SqlExpressions.widen t.Zone c.Type ty (col c.Internal)
                             | _ -> ScalarExprOps.checkedRescale ty ScalarExprOps.unguarded (ScalarExpr.Cast(col c.Internal, SqlTypes.decimal (SqlTypes.asDecimal c.Type).Value, true))
                     LogicalPlan.Project(bound.Plan, List.map3 (fun field ty c -> field, cast ty c) fields types bound.Columns))
                 |> unionOf
@@ -832,7 +833,7 @@ module internal SqlQueries =
                 |> List.map (fun (_, bound) ->
                     LogicalPlan.Project(
                         bound.Plan,
-                        List.map2 (fun (o: SqlOutput) (c: SqlOutput) -> o.Internal, (if o.Type.Display = c.Type.Display then col c.Internal else SqlExpressions.widen c.Type o.Type (col c.Internal))) outputs bound.Columns
+                        List.map2 (fun (o: SqlOutput) (c: SqlOutput) -> o.Internal, (if o.Type.Display = c.Type.Display then col c.Internal else SqlExpressions.widen t.Zone c.Type o.Type (col c.Internal))) outputs bound.Columns
                     ))
                 |> unionOf
             { Plan = (match rows with LogicalPlan.Union(a, b, _) -> LogicalPlan.Union(a, b, all) | one -> one); Columns = outputs }
@@ -854,7 +855,7 @@ module internal SqlQueries =
                     b.Plan,
                     List.map2
                         (fun (o: SqlOutput) (c: SqlOutput) ->
-                            o.Internal, (if o.Type.Display = c.Type.Display then col c.Internal else SqlExpressions.widen c.Type o.Type (col c.Internal)))
+                            o.Internal, (if o.Type.Display = c.Type.Display then col c.Internal else SqlExpressions.widen t.Zone c.Type o.Type (col c.Internal)))
                         outputs
                         b.Columns)
             let lp, rp = side l, side r
@@ -911,7 +912,8 @@ module internal SqlQueries =
               Unnests = SqlUnnests.Refused "in VALUES"
               Subquery = subquery t env
               NextScope = t.NextScope
-              WindowRefusal = t.WindowRefusal }
+              WindowRefusal = t.WindowRefusal
+              Zone = t.Zone }
         let bound = rows |> List.map (List.map (SqlExpressions.bind binder))
         let types =
             List.init width (fun i ->
@@ -925,7 +927,7 @@ module internal SqlQueries =
         let rowPlan (row: SqlValue list) =
             LogicalPlan.Project(
                 oneRow,
-                List.map2 (fun (c: SqlOutput) (v: SqlValue) -> c.Internal, (if v.Type.Display = c.Type.Display then v.Expr else SqlExpressions.widen v.Type c.Type v.Expr)) columns row)
+                List.map2 (fun (c: SqlOutput) (v: SqlValue) -> c.Internal, (if v.Type.Display = c.Type.Display then v.Expr else SqlExpressions.widen t.Zone v.Type c.Type v.Expr)) columns row)
         let plan = bound |> List.map rowPlan |> List.reduce (fun acc row -> LogicalPlan.Union(acc, row, true))
         { Plan = plan; Columns = columns }
 
@@ -942,7 +944,8 @@ module internal SqlQueries =
                   Unnests = SqlUnnests.Refused "in the ORDER BY of a set operation"
                   Subquery = subquery t env
                   NextScope = t.NextScope
-                  WindowRefusal = t.WindowRefusal }
+                  WindowRefusal = t.WindowRefusal
+                  Zone = t.Zone }
             let orders =
                 orderedByAll bound.Columns.Length orderBy
                 |> List.map (fun item ->
@@ -1106,7 +1109,7 @@ module internal SqlQueries =
                     |> List.map (fun (a, b) ->
                         match SqlTypes.common a.Type b.Type with
                         | Some c ->
-                            let cast (x: SqlColumn) = if x.Type.Display = c.Display then col x.Internal else SqlExpressions.widen x.Type c (col x.Internal)
+                            let cast (x: SqlColumn) = if x.Type.Display = c.Display then col x.Internal else SqlExpressions.widen t.Zone x.Type c (col x.Internal)
                             (cast a, cast b), c
                         | None -> fail t span $"USING compares {a.Name} of types {SqlTypes.display a.Type} and {SqlTypes.display b.Type}" (SqlTypes.nestedAdvice a.Type b.Type))
                 let keys = typed |> List.map fst
@@ -1163,7 +1166,8 @@ module internal SqlQueries =
               Unnests = SqlUnnests.Refused where
               Subquery = subquery t env
               NextScope = t.NextScope
-              WindowRefusal = t.WindowRefusal }
+              WindowRefusal = t.WindowRefusal
+              Zone = t.Zone }
         // What is worked out once for a row, a value that is no literal: the dates, and the numbers made of them.
         let held = ResizeArray<string * ScalarExpr>()
         let hold (into: ResizeArray<string * ScalarExpr>) (what: string) (e: ScalarExpr) =
@@ -1276,7 +1280,8 @@ module internal SqlQueries =
               Unnests = SqlUnnests.Refused where
               Subquery = subquery t env
               NextScope = t.NextScope
-              WindowRefusal = t.WindowRefusal }
+              WindowRefusal = t.WindowRefusal
+              Zone = t.Zone }
         let v = SqlExpressions.bind binder e
         match SqlTypes.classify v.Type with
         | SqlTypeClass.Boolean -> twoValuedInUnderOr v.Expr
@@ -1446,7 +1451,8 @@ module internal SqlQueries =
               Unnests = SqlUnnests.Refused "in UNPIVOT"
               Subquery = subquery t env
               NextScope = t.NextScope
-              WindowRefusal = t.WindowRefusal }
+              WindowRefusal = t.WindowRefusal
+              Zone = t.Zone }
         let valueOf (c: SqlColumn) =
             match c.Field with
             | None -> col c.Internal
@@ -1497,7 +1503,7 @@ module internal SqlQueries =
                     fail t span $"UNPIVOT puts {a} ({SqlTypes.display x}) and {b} ({SqlTypes.display y}) in one column, and no type holds both" (Some hint))
             |> fun (_, _, common) -> common
         let keptColumns = kept |> List.map (fun c -> { c with Internal = (if c.Field.IsNone then c.Internal else t.Fresh c.Name); Field = None }, valueOf c)
-        let values = items |> List.map (fun (label, e, itemType) -> t.Fresh label, (if itemType.Display = valueType.Display then e else SqlExpressions.widen itemType valueType e))
+        let values = items |> List.map (fun (label, e, itemType) -> t.Fresh label, (if itemType.Display = valueType.Display then e else SqlExpressions.widen t.Zone itemType valueType e))
         let name, value = t.Fresh unpivot.Name.Text, t.Fresh unpivot.Value.Text
         let index = keptColumns |> List.map (fun (c, e) -> c.Internal, e) |> List.distinctBy fst
         let rows =
@@ -1609,7 +1615,8 @@ module internal SqlQueries =
               Unnests = SqlUnnests.Refused "in UNNEST"
               Subquery = subquery t env
               NextScope = t.NextScope
-              WindowRefusal = t.WindowRefusal }
+              WindowRefusal = t.WindowRefusal
+              Zone = t.Zone }
         let bound =
             lists
             |> List.map (fun list ->
@@ -1853,7 +1860,8 @@ module internal SqlQueries =
               Unnests = SqlUnnests.Items itemOf
               Subquery = subquery t env
               NextScope = t.NextScope
-              WindowRefusal = t.WindowRefusal }
+              WindowRefusal = t.WindowRefusal
+              Zone = t.Zone }
         // `x IN @ids` of many values, a condition of its own: a table of them is joined, not each row tested against a list the plan holds. (The rows
         // are the same: IN means the same of a query's rows.)
         let rec listsAsTables (e: SqlExpr) : SqlExpr =

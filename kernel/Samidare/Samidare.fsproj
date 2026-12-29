@@ -42,6 +42,7 @@
     <Compile Include="IR/PlannedTable.fs" />
     <Compile Include="IR/SchemaInference.fs" />
     <Compile Include="IR/RaisingGuards.fs" />
+    <Compile Include="IR/ClockReads.fs" />
     <Compile Include="IR/Passes/WindowFrames.fs" />
     <Compile Include="IR/Passes/Decorrelation.fs" />
     <Compile Include="Sql/SqlErrors.fs" />

@@ -12,7 +12,7 @@ internal static class PolarsSql
     {
         // The backend checks no source's order, so the plan leans on none.
         var (plan, sources, _) = SqlFrontend.Plan(catalog, PolarsQueryBackend.Instance, text);
-        return (plan, sources);
+        return (IrOps.AtTime(plan, DateTimeOffset.UtcNow), sources);
     }
 
     /// <summary>A SQL query over the catalog's tables as a LazyFrame.</summary>

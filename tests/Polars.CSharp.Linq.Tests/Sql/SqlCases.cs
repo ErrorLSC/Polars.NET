@@ -818,6 +818,39 @@ public static class SqlCases
         "SELECT id, [u, '47183823-2574-4bfd-b411-99ed177d3e43'::UUID][2] AS a, list_contains([u], UUID '47183823-2574-4bfd-b411-99ed177d3e43') AS b FROM uuids ORDER BY id",
     ];
 
+    /// <summary>Instants (Inazuma's alone), in whatever time zone the query is in: read, shown and compared, beside timestamps without a zone, their parts, moved, and in the clocks of other zones.</summary>
+    public static TheoryData<string> Instants =>
+    [
+        "SELECT TIMESTAMPTZ '2024-01-01 10:30:00+02' AS a, TIMESTAMPTZ '2024-07-01 10:30:00' AS b, TIMESTAMP WITH TIME ZONE '2024-01-01 10:30:00Z' AS c, '2024-01-01 10:30:00.25-05:30'::TIMESTAMPTZ AS d, TRY_CAST('x' AS TIMESTAMPTZ) AS e, CAST(NULL AS TIMESTAMPTZ) AS f",
+        "SELECT id, tz, tz::VARCHAR AS a, tz::TIMESTAMP AS b, tz::DATE AS c, ts::TIMESTAMPTZ AS d, ts::DATE::TIMESTAMPTZ AS e, TRY_CAST(s AS TIMESTAMPTZ) AS f FROM instants ORDER BY id",
+        "SELECT id, s::TIMESTAMPTZ AS a FROM instants WHERE id < 8 ORDER BY id",
+        "SELECT id FROM instants WHERE tz = TIMESTAMPTZ '2024-01-01 10:30:00+02' ORDER BY id",
+        "SELECT id FROM instants WHERE tz >= '2024-03-10 07:00:00Z' ORDER BY id",
+        "SELECT id FROM instants WHERE tz < '2024-03-10' ORDER BY id",
+        "SELECT id FROM instants WHERE tz > TIMESTAMP '2024-01-01 23:00:00' AND tz < DATE '2024-11-03' ORDER BY id",
+        "SELECT id FROM instants WHERE ts >= TIMESTAMPTZ '2024-01-02 04:00:00Z' ORDER BY id",
+        "SELECT id FROM instants WHERE ms >= '2024-01-02 04:30:00.5' ORDER BY id",
+        "SELECT id, tz = ts AS a, tz > ts AS b, tz BETWEEN ts AND ts + INTERVAL '10 hours' AS c FROM instants ORDER BY id",
+        "SELECT a.id, b.id AS other FROM instants a JOIN instants b ON a.tz = b.ts ORDER BY 1, 2",
+        "SELECT id, coalesce(tz, ts, '2024-01-01 00:00:00Z') AS a, CASE WHEN id > 4 THEN tz ELSE ts END AS b, greatest(tz, TIMESTAMPTZ '2024-01-01 12:00:00Z') AS c FROM instants ORDER BY id",
+        "SELECT id, coalesce(ms, '2024-01-01') AS a FROM instants ORDER BY id",
+        "SELECT tz FROM instants UNION SELECT ts FROM instants ORDER BY 1",
+        "SELECT min(tz) AS a, max(tz) AS b, count(DISTINCT tz) AS c, arg_max(id, tz) AS d FROM instants",
+        "SELECT tz::DATE AS d, count(*) AS n, min(tz) AS a FROM instants GROUP BY 1 ORDER BY 1",
+        "SELECT id, year(tz) AS a, month(tz) AS b, day(tz) AS c, hour(tz) AS d, minute(tz) AS e, second(tz) AS f, millisecond(tz) AS g, isodow(tz) AS h, week(tz) AS i, dayofyear(tz) AS j, dayname(tz) AS k, last_day(tz) AS l FROM instants ORDER BY id",
+        "SELECT id, epoch(tz) AS a, epoch_ms(tz) AS b, extract(epoch FROM tz) AS c FROM instants ORDER BY id",
+        "SELECT id, date_trunc('year', tz) AS a, date_trunc('month', tz) AS b, date_trunc('week', tz) AS c, date_trunc('day', tz) AS d FROM instants ORDER BY id",
+        "SELECT id, date_trunc('hour', tz) AS a, date_trunc('minute', tz) AS b, date_trunc('second', tz) AS c FROM instants WHERE id <> 7 ORDER BY id", // (DuckDB begins an hour the clocks show twice the second time)
+        "SELECT id, tz + INTERVAL '90 minutes' AS a, tz - INTERVAL '3 hours' AS b, INTERVAL '1 hour' + tz AS c, tz + INTERVAL '1 month' AS d, tz - INTERVAL '1 year' AS e, tz + id * INTERVAL '1 hour' AS f FROM instants ORDER BY id",
+        "SELECT id, date_diff('day', TIMESTAMPTZ '2024-01-01 12:00:00Z', tz) AS a, date_diff('month', tz, TIMESTAMPTZ '2024-12-31 23:00:00Z') AS b, date_diff('hour', TIMESTAMPTZ '2024-03-01 12:00:00Z', tz) AS c, date_diff('minute', tz, ts) AS d FROM instants WHERE id <> 7 ORDER BY id",
+        "SELECT id, tz AT TIME ZONE 'America/New_York' AS a, tz AT TIME ZONE 'Asia/Kathmandu' AS b, ts AT TIME ZONE 'America/New_York' AS c, ts AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Tokyo' AS d, timezone('Europe/London', tz) AS e FROM instants ORDER BY id",
+        "SELECT id, strftime(tz, '%Y-%m-%d %H:%M:%S.%g %a') AS a FROM instants ORDER BY id",
+        "SELECT to_timestamp(0) AS a, to_timestamp(1284352323) AS b, to_timestamp(-1.5) AS c, to_timestamp(NULL) AS d",
+        "SELECT id, count(*) OVER (ORDER BY tz RANGE BETWEEN INTERVAL '30 hours' PRECEDING AND CURRENT ROW) AS a, lag(tz) OVER (ORDER BY id) AS b FROM instants WHERE tz IS NOT NULL ORDER BY id",
+        "SELECT now() >= TIMESTAMPTZ '2024-01-01 00:00:00Z' AS a, now() - now() = INTERVAL '0 hours' AS b, current_date = now()::DATE AS c, current_timestamp = now() AS d, today() = current_date AS e, localtimestamp = now()::TIMESTAMP AS f, count(*) AS n FROM instants WHERE tz < now() - INTERVAL '1 day'",
+        "SELECT [tz, ts][1] AS a, list_contains([tz], TIMESTAMPTZ '2024-01-01 08:30:00Z') AS b FROM instants ORDER BY id",
+    ];
+
     /// <summary>The bits of integers (Inazuma's alone): put together, turned round, moved, counted, over the rows of a group and of a window; what binds before what.</summary>
     public static TheoryData<string> Bits =>
     [

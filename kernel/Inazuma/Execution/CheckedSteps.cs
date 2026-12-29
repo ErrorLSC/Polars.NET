@@ -139,6 +139,7 @@ internal sealed unsafe class TextCastStep(int target, int source, IArrowType typ
             Decimal128Type decimals => $"{text} is no {name}: a number of up to {decimals.Precision - decimals.Scale} digits before the point and {decimals.Scale} after it converts (to round one with more places, cast it to DOUBLE first; {OrNull})",
             BooleanType => $"{text} is no {name}: true / false, t / f, yes / no, y / n and 1 / 0 convert ({OrNull})",
             TimeType => $"{text} is no time of day: HH:mm, and :ss with a fraction of up to seven digits behind it, converts, as 13:45 or 13:45:56.789 ({OrNull})",
+            TimestampType { Timezone: not (null or "") } => $"{text} is no {name}: ISO 8601 text converts, as 2024-02-29 13:45:56.789+01:00, without an offset in the zone of the query ({OrNull})",
             Date32Type or TimestampType => $"{text} is no {name}: ISO 8601 text converts, as 2024-02-29 or 2024-02-29 13:45:56.789 ({OrNull})",
             _ when ArrowTypes.IsUuid(type) => $"{text} is no UUID: 32 hexadecimal digits convert, as 47183823-2574-4bfd-b411-99ed177d3e43 ({OrNull})",
             _ => $"{text} is no number ({OrNull})",

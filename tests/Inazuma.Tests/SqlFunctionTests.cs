@@ -88,6 +88,52 @@ public sealed class SqlFunctionTests : IClassFixture<SqlFunctionTests.SqlData>
         Assert.True(difference is null, $"{difference}; {expected.Count} rows expected, {actual.Count} given");
     }
 
+    /// <summary>Instants, whose days and hours, texts without an offset and timestamps beside them are those of the catalog's time zone (never the machine's): in each what DuckDB has of a session in it.</summary>
+    [Theory]
+    [MemberData(nameof(SqlCases.Instants), MemberType = typeof(SqlCases))]
+    public void Instants_AreShownByTheClocksOfTheCatalogsZone(string sql)
+    {
+        foreach (string zone in (string[])["UTC", "America/New_York", "Asia/Kolkata", "Asia/Tokyo"])
+        {
+            SqlCatalog catalog = new() { TimeZone = zone };
+            foreach (string path in Directory.GetFiles(_tables.Directory, "*.parquet")) catalog.Register(Path.GetFileNameWithoutExtension(path), ParquetBatchSource.Open(path));
+            string? difference = SqlOracle.Difference(SqlOracle.DuckDbRows(_tables.Directory, sql, zone), Rows(catalog, sql));
+            Assert.True(difference is null, $"{zone}: {difference}");
+        }
+    }
+
+    /// <summary>What is known of the clock when a query is run is worked out before a row is read: a filter by it is one by a literal, which readers skip files by.</summary>
+    [Fact]
+    public void TheClock_IsALiteralAsTheQueryIsRun()
+    {
+        SqlCatalog catalog = new() { TimeZone = "Asia/Tokyo" };
+        catalog.Register("instants", ParquetBatchSource.Open(Path.Combine(_tables.Directory, "instants.parquet")));
+        var (plan, _, _) = SqlFrontend.Plan(catalog, new MemoryBatchSourceTests.Backend(),
+            "SELECT id FROM instants WHERE tz > now() - INTERVAL '7 days' AND ts > localtimestamp - INTERVAL '1 month' AND tz >= current_date AND ts::DATE <> current_date - 1");
+        Assert.True(IrOps.ReadsClock(plan));
+        string run = IrOps.Format(IrOps.AtTime(plan, new DateTimeOffset(2024, 3, 31, 18, 30, 0, TimeSpan.Zero)));
+        Assert.DoesNotContain("now", run);
+        Assert.DoesNotContain("dt_offset", run);
+        Assert.DoesNotContain("zone", run);
+        foreach (string known in (string[])["2024-03-24T18:30", "2024-03-01T03:30", "2024-03-31T15:00", "2024-03-31"]) Assert.Contains(known, run);
+    }
+
+    /// <summary>Where a day of the clocks is not 24 hours: between two instants lies the time that passed (DuckDB counts the clocks' days), and an hour shown twice begins twice.</summary>
+    [Fact]
+    public void Instants_WhereTheClocksChange()
+    {
+        const string Between = "SELECT id, tz - TIMESTAMPTZ '2024-01-01 00:00:00Z' AS a, tz - ts AS b, ts - tz AS c, tz - ts::DATE AS d FROM instants ORDER BY id";
+        Assert.Null(SqlOracle.Difference(SqlOracle.DuckDbRows(_tables.Directory, Between), Rows(Between)));
+        SqlCatalog catalog = new() { TimeZone = "America/New_York" };
+        catalog.Register("instants", ParquetBatchSource.Open(Path.Combine(_tables.Directory, "instants.parquet")));
+        void Gives(object?[] expected, string sql) => Assert.Null(SqlOracle.Difference([expected], Rows(catalog, sql)));
+        Gives([TimeSpan.FromHours(1), 1L, "2024-11-03 01:00:00-04", "2024-11-03 01:00:00-05"],
+            "SELECT b.tz - a.tz, date_diff('hour', a.tz, b.tz), date_trunc('hour', a.tz)::VARCHAR, date_trunc('hour', b.tz)::VARCHAR FROM instants a, instants b WHERE a.id = 7 AND b.id = 8");
+        // A length of time is what passes; months are the clocks'.
+        Gives(["2024-03-10 13:00:00-04", "2024-04-09 12:00:00-04", TimeSpan.FromHours(23)],
+            "SELECT (TIMESTAMPTZ '2024-03-09 12:00:00' + INTERVAL '1 day')::VARCHAR, (TIMESTAMPTZ '2024-03-09 12:00:00' + INTERVAL '1 month')::VARCHAR, TIMESTAMPTZ '2024-03-11' - TIMESTAMPTZ '2024-03-10'");
+    }
+
     /// <summary>
     /// Rows of values are compared item by item, a NULL leaving open what the other items do not decide (ISO SQL): as DuckDB has the same written out for
     /// each item. (Its own rows are structs, compared whole, a NULL equal to a NULL.)
@@ -809,9 +855,11 @@ public sealed class SqlFunctionTests : IClassFixture<SqlFunctionTests.SqlData>
         Assert.Equal([1L, 2, 2, 2, 2], rows.Select(static r => Convert.ToInt64(r[1])));
     }
 
-    private List<object?[]> Rows(string sql)
+    private List<object?[]> Rows(string sql) => Rows(_tables.Catalog, sql);
+
+    private static List<object?[]> Rows(SqlCatalog catalog, string sql)
     {
-        var (plan, sources, inOrder) = SqlFrontend.Plan(_tables.Catalog, new MemoryBatchSourceTests.Backend(), sql);
+        var (plan, sources, inOrder) = SqlFrontend.Plan(catalog, new MemoryBatchSourceTests.Backend(), sql);
         using IBatchStream stream = CompiledQuery.Create(plan, sources, new EngineOptions(Threads: 2), inOrder).Execute();
         return Tables.Rows(stream);
     }

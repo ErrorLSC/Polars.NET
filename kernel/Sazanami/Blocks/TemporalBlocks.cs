@@ -173,6 +173,48 @@ internal static unsafe class TemporalBlocks
         return ColumnBlock.Flat(StorageType.Int64, times, flat.Valid, length);
     }
 
+    /// <summary>
+    /// Instants (microseconds since 1970-01-01T00:00Z) as what the clocks of <paramref name="zone"/> show (<paramref name="toWall"/>), or such times as their
+    /// instants (<see cref="TimeZoneOffsets.UtcOf"/>).
+    /// </summary>
+    public static ColumnBlock InZone(in ColumnBlock block, TimeZoneOffsets zone, bool toWall, BlockScratch scratch)
+    {
+        const long PerSecond = 1_000_000, TwoDays = 2 * SecondsPerDay;
+        ColumnBlock flat = BlockKernels.Flatten(block, StorageType.Int64, scratch);
+        int length = flat.Length;
+        long* times = scratch.RentPointer<long>(length); // every row is written
+        long* values = (long*)flat.Values;
+        // The offset looked up last, and the instants it holds for: most rows lie among those of the row before.
+        long from = 0, until = 0, offset = 0;
+        for (int i = 0; i < length; i++)
+        {
+            if (!IsValid(flat, i))
+            {
+                times[i] = 0;
+                continue;
+            }
+            long seconds = IsoTemporal.FloorSeconds(values[i], PerSecond, out _);
+            if (toWall)
+            {
+                if (seconds < from || seconds >= until) offset = zone.OffsetAt(seconds, out from, out until);
+                times[i] = values[i] + offset * PerSecond;
+                continue;
+            }
+            // (Farther than two days from where the offset changes no other one is near.)
+            long utc = seconds - offset;
+            if (utc < from || utc >= until || utc - from < TwoDays && from != long.MinValue || until - utc < TwoDays && until != long.MaxValue)
+            {
+                utc = zone.UtcOf(seconds);
+                zone.OffsetAt(utc, out from, out until);
+                offset = zone.OffsetAt(utc);
+            }
+            times[i] = values[i] + (utc - seconds) * PerSecond;
+        }
+        return ColumnBlock.Flat(StorageType.Int64, times, flat.Valid, length);
+    }
+
+    private static bool IsValid(in ColumnBlock block, int row) => block.Valid == null || (block.Valid[row >> 6] >> (row & 63) & 1) != 0;
+
     // Of a day that CivilDay does not hold.
     private static int OfDay(long day, DatePart part)
     {

@@ -65,7 +65,8 @@ module internal SparkExpressions =
     // Types
     // ----------------------------------------------------------------------------------------------------------
 
-    let private classify = SqlTypes.classify
+    // (Of a timestamp it asks by itself whether it is an instant: isInstant.)
+    let private classify (t: LogicalType) = match SqlTypes.classify t with SqlTypeClass.Instant -> SqlTypeClass.Timestamp | other -> other
 
     /// Whether a type is an instant (Spark's TIMESTAMP): a timestamp with a time zone.
     let private isInstant (t: LogicalType) =

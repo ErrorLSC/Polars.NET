@@ -24,9 +24,9 @@ module internal SqlFunctions =
     /// A part of a date (its year, month, day ...) as an INTEGER.
     let datePart (f: ScalarFunction) (e: ScalarExpr) = cast (fn f [ e ] LogicalTypes.Int32) LogicalTypes.Int32
 
-    /// A format of DuckDB's strftime as one of chrono's, which ScalarFunction.StrFTime takes; the specifier there is no form for otherwise. (For a timestamp without
-    /// a zone: %z is +00, %Z nothing.)
-    let chronoFormat (format: string) : Result<string, string> =
+    /// A format of DuckDB's strftime as one of chrono's, which ScalarFunction.StrFTime takes; the specifier there is no form for otherwise. `offset` and `zone` are what
+    /// %z and %Z write (of a timestamp without a zone +00 and nothing); None where they are not one for all rows, which refuses them.
+    let chronoFormat (offset: string option) (zone: string option) (format: string) : Result<string, string> =
         let out = System.Text.StringBuilder()
         let rec go (i: int) =
             if i >= format.Length then Ok(out.ToString())
@@ -49,8 +49,8 @@ module internal SqlFunctions =
                 | 'g', false -> put "%3f"
                 | 'f', false -> put "%6f"
                 | 'n', false -> put "%9f"
-                | 'z', false -> put "+00"
-                | 'Z', false -> put ""
+                | 'z', false when offset.IsSome -> put offset.Value
+                | 'Z', false when zone.IsSome -> put zone.Value
                 | _ -> Error(format.Substring(i, min 2 (format.Length - i)))
         go 0
 

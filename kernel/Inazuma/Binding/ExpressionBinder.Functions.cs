@@ -54,13 +54,24 @@ internal sealed partial class ExpressionBinder
                 // A strict cast fails on the rows of its branch; another one gives null.
                 return Failing(e, to, [dates], c.isStrict, true, 0, node, (target, active, shown) => new MidnightStep(target, dates, to.Unit, active, shown));
             }
-            case ScalarExpr.Cast { targetType: LogicalType.Arrow { arrowType: TimestampType to } } c when TypeOf(c.expr) is TimestampType from && from.Unit != to.Unit && TemporalBlocks.HasYears(from) && TemporalBlocks.HasYears(to):
+            case ScalarExpr.Cast { targetType: LogicalType.Arrow { arrowType: TimestampType to } } c when TypeOf(c.expr) is TimestampType from && from.Unit != to.Unit:
             {
                 int times = Bind(c.expr, node);
                 if (times == None) return None;
                 // Only a finer unit may have no count for a time.
                 return Failing(e, to, [times], c.isStrict, to.Unit > from.Unit, 0, node, (target, active, shown) => new TimeUnitStep(target, times, from.Unit, to.Unit, active, shown));
             }
+            // (Instants are counted in UTC whatever zone their type names, and a time without one is taken for UTC's.)
+            case ScalarExpr.Cast { targetType: LogicalType.Arrow { arrowType: TimestampType to } } c when TypeOf(c.expr) is TimestampType from && !ValueTypes.Same(from, to):
+                return Mapped(e, c.expr, to, node, static (target, input) => new SameStorageStep(target, input));
+            case ScalarExpr.Function { func: ScalarFunction.DtInZone { zone: var name }, args: [var instant], returnType: LogicalType.Arrow { arrowType: TimestampType { Unit: TimeUnit.Microsecond, Timezone: null or "" } wall } }
+                when TypeOf(instant) is TimestampType { Timezone: not (null or "") } && TimeZoneOffsets.For(name) is { } zone:
+                return name == "UTC" ? Bind(ScalarExpr.NewCast(instant, LogicalTypes.Datetime, false), node)
+                    : Mapped(e, ScalarExpr.NewCast(instant, LogicalTypes.DatetimeUtc, false), wall, node, (target, input) => new ZoneStep(target, input, zone, toWall: true));
+            case ScalarExpr.Function { func: ScalarFunction.DtFromZone { zone: var name }, args: [var time], returnType: LogicalType.Arrow { arrowType: TimestampType { Unit: TimeUnit.Microsecond, Timezone: "UTC" } utc } }
+                when TypeOf(time) is TimestampType { Timezone: null or "" } && TimeZoneOffsets.For(name) is { } zone:
+                return name == "UTC" ? Bind(ScalarExpr.NewCast(time, LogicalTypes.DatetimeUtc, false), node)
+                    : Mapped(e, ScalarExpr.NewCast(time, LogicalTypes.Datetime, false), utc, node, (target, input) => new ZoneStep(target, input, zone, toWall: false));
             // A date is stored as its days, a time as its count: the same values under another type.
             case ScalarExpr.Cast { targetType: LogicalType.Arrow { arrowType: var to } } c when TypeOf(c.expr) is { } from
                 && (from, to) is (Date32Type, Int32Type) or (Int32Type, Date32Type) or (Time32Type, Int32Type) or (Int32Type, Time32Type)

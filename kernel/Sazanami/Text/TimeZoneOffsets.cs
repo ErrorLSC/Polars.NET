@@ -123,6 +123,41 @@ internal sealed class TimeZoneOffsets
         long Preferred(long a, long b) => IsDaylightAt(a) == IsDaylightAt(b) ? Math.Max(a, b) : IsDaylightAt(a) ? b : a;
     }
 
+    /// <summary>
+    /// The instant of a wall-clock time, one for each: as <see cref="TryUtcOf"/> has it, and a time the clocks skip read by the offset before the gap (02:30, where the
+    /// clocks go from 02:00 to 03:00, is the instant they show 03:30).
+    /// </summary>
+    public long UtcOf(long wallSeconds) => TryUtcOf(wallSeconds, out long utc) ? utc : wallSeconds - OffsetAt(wallSeconds - 86_400);
+
+    /// <summary>
+    /// The offset at an instant, and from when until before when it is known to be the same: between two transitions of the zone's file, for all time where it is a fixed one,
+    /// else within the quarter of an hour (rules change the clocks at whole ones).
+    /// </summary>
+    public int OffsetAt(long utcSeconds, out long from, out long until)
+    {
+        (from, until) = (long.MinValue, long.MaxValue);
+        if (_transitions.Length > 0)
+        {
+            if (utcSeconds < _transitions[0])
+            {
+                until = _transitions[0];
+                return _before;
+            }
+            if (_info is null || utcSeconds < _transitions[^1])
+            {
+                int i = Array.BinarySearch(_transitions, utcSeconds);
+                if (i < 0) i = ~i - 1;
+                from = _transitions[i];
+                if (i + 1 < _transitions.Length) until = _transitions[i + 1];
+                return _offsets[i];
+            }
+        }
+        if (_info is null) return _fixed;
+        from = utcSeconds - (utcSeconds % 900 + 900) % 900;
+        until = from + 900;
+        return OffsetAt(utcSeconds);
+    }
+
     // Whether the zone keeps daylight time at an instant (TZif isdst; TimeZoneInfo past the files).
     private bool IsDaylightAt(long utcSeconds)
     {

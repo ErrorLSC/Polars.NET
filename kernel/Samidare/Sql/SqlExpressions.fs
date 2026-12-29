@@ -46,6 +46,8 @@ type internal SqlUnnests =
 /// What an expression is bound in.
 type internal SqlBinder =
     { Text: string
+      /// The time zone the clocks of the query show (ISqlCatalog.TimeZone).
+      Zone: string
       Scope: SqlScope
       Aggregates: SqlAggregates
       /// Where window functions are refused, the text naming where; None where they are allowed (SELECT, ORDER BY).
@@ -150,7 +152,8 @@ module internal SqlExpressions =
               "sin"; "cos"; "tan"; "asin"; "acos"; "atan"; "atan2"; "sinh"; "cosh"; "tanh"
               "date_trunc"; "date_part"; "datepart"; "date_diff"; "datediff"; "last_day"
               "year"; "quarter"; "month"; "day"; "dayofmonth"; "dayofweek"; "dayofyear"; "hour"; "minute"; "second"; "isodow"
-              "gen_random_uuid"; "uuid"; "strftime"; "strptime"; "try_strptime"; "make_date"; "make_time"; "make_timestamp"
+              "gen_random_uuid"; "uuid"; "timezone"; "now"; "current_timestamp"; "transaction_timestamp"; "today"; "current_date"; "localtimestamp"; "localtime"; "current_time"; "to_timestamp"
+              "strftime"; "strptime"; "try_strptime"; "make_date"; "make_time"; "make_timestamp"
               "week"; "weekofyear"; "isoyear"; "yearweek"; "decade"; "century"; "millennium"; "millisecond"; "microsecond"; "epoch"; "epoch_ms"
               "if"; "dayname"; "monthname"; "lcase"; "ucase"; "prefix"; "suffix"; "bit_length"; "cot"; "isinf"; "isfinite"
               "array_length"; "len"; "list_contains"; "array_contains"; "list_has"; "list_slice"; "array_slice"; "list_reverse"; "array_reverse"
@@ -262,11 +265,18 @@ module internal SqlExpressions =
     /// A string literal read as a date or a timestamp, for an implicit cast (`d_date > '2000-01-01'`).
     /// A date or a timestamp literal read by the ISO 8601 forms, as a cast of text reads it (ScalarFunction.StrIsoTemporal):
     /// a date, or a date and a time after `T` or a space, seconds and their fraction optional; a date is the date of
-    /// such text. A time of day is one alone. So is a UUID read, as a cast of text reads it. None when the text is neither.
-    let private tryParseTemporal (text: string) (target: LogicalType) : LiteralValue option =
+    /// such text. A time of day is one alone. An instant has an offset, or is what the clocks of `zone` show. So is a UUID read, as a cast of text reads it. None when the text is neither.
+    let private tryParseTemporal (zone: string) (text: string) (target: LogicalType) : LiteralValue option =
         // (By the reader of the engine's casts, so that a text written in the query and one of a row say the same.)
         let bytes = Encoding.UTF8.GetBytes(text.Trim())
-        if SqlTypes.classify target = SqlTypeClass.Uuid then
+        if SqlTypes.classify target = SqlTypeClass.Instant then
+            match IsoTemporal.TryReadInstant(ReadOnlySpan bytes, TimeZoneOffsets.For zone) with
+            | true, nanos ->
+                let ticks: int64 = Int128.op_Explicit (nanos / Int128.op_Implicit TimeSpan.NanosecondsPerTick)
+                let ticks = DateTime.UnixEpoch.Ticks + ticks
+                if ticks < 0L || ticks > DateTime.MaxValue.Ticks then None else Some(LiteralValue.DateTimeOffset(DateTimeOffset(ticks, TimeSpan.Zero)))
+            | _ -> None
+        elif SqlTypes.classify target = SqlTypeClass.Uuid then
             match Kaminari.Sazanami.Blocks.TextBlocks.TryReadUuid(ReadOnlySpan bytes) with
             | true, uuid -> Some(LiteralValue.Uuid uuid)
             | _ -> None
@@ -283,11 +293,14 @@ module internal SqlExpressions =
         | _ -> None
 
     let private parseTemporal (binder: SqlBinder) (span: SqlSpan) (text: string) (target: LogicalType) : LiteralValue =
-        match tryParseTemporal text target, SqlTypes.classify target with
+        match tryParseTemporal binder.Zone text target, SqlTypes.classify target with
         | Some value, _ -> value
         | None, SqlTypeClass.Date -> fail binder span $"'{text}' is not a date" (Some "Write dates as 'YYYY-MM-DD' (a time after it is dropped).")
         | None, SqlTypeClass.Time -> fail binder span $"'{text}' is not a time of day" (Some "Write times as 'HH:MM' or 'HH:MM:SS.ffffff', from 00:00 to before 24:00.")
         | None, SqlTypeClass.Uuid -> fail binder span $"'{text}' is not a UUID" (Some "A UUID is 32 hexadecimal digits, as '47183823-2574-4bfd-b411-99ed177d3e43'.")
+        | None, SqlTypeClass.Instant -> fail binder span $"'{text}' is not an instant" (Some "Write them as 'YYYY-MM-DD HH:MM:SS+HH:MM'; without an offset they are in the time zone of the query.")
+        | None, _ when (tryParseTemporal binder.Zone text LogicalTypes.DatetimeUtc).IsSome ->
+            fail binder span $"'{text}' has an offset, and a TIMESTAMP has no time zone" (Some $"Write TIMESTAMPTZ '{text}' for the instant.")
         | None, _ -> fail binder span $"'{text}' is not a timestamp" (Some "Write timestamps as 'YYYY-MM-DD HH:MM:SS'.")
 
     /// Text without its leading and trailing white space, as SQL reads a number or a date from it.
@@ -415,21 +428,54 @@ module internal SqlExpressions =
         let place (name: string) = target |> List.findIndex (fun (n, _) -> n = name)
         structsAs from target (fun read (name, t) -> let _, v = read.[place name] in field v.Type t v.Expr) e
 
+    /// Instants as what the clocks of `zone` show, without a time zone.
+    let private inZone (zone: string) (e: ScalarExpr) : ScalarExpr =
+        let made = ScalarExpr.Function(ScalarFunction.DtInZone zone, [ e ], LogicalTypes.Datetime)
+        KnownTimes.tryFold made |> Option.defaultValue made
+
+    /// Dates and timestamps without a time zone as the instants the clocks of `zone` show them at.
+    let private fromZone (zone: string) (from: LogicalType) (e: ScalarExpr) : ScalarExpr =
+        let time = if from = LogicalTypes.Datetime then e else ScalarExpr.Cast(e, LogicalTypes.Datetime, false)
+        let made = ScalarExpr.Function(ScalarFunction.DtFromZone zone, [ KnownTimes.tryFold time |> Option.defaultValue time ], LogicalTypes.DatetimeUtc)
+        KnownTimes.tryFold made |> Option.defaultValue made
+
+    /// A value as type `target`, that of an instant, where it is a date or a timestamp without a time zone; else a cast.
+    let private castInZone (zone: string) (from: LogicalType) (target: LogicalType) (e: ScalarExpr) : ScalarExpr =
+        match SqlTypes.classify from, SqlTypes.classify target with
+        | (SqlTypeClass.Date | SqlTypeClass.Timestamp), SqlTypeClass.Instant ->
+            let instant = fromZone zone from e
+            if target = LogicalTypes.DatetimeUtc then instant else ScalarExpr.Cast(instant, target, false)
+        | _ -> ScalarExpr.Cast(e, target, false)
+
+    /// An instant as a timestamp of the query's clocks; another value as it is.
+    let private local (binder: SqlBinder) (v: SqlValue) : SqlValue =
+        if SqlTypes.classify v.Type = SqlTypeClass.Instant then value (inZone binder.Zone v.Expr) LogicalTypes.Datetime else v
+
+    /// An instant as a timestamp of UTC's clocks, whose count since 1970 is the instant's; another value as it is.
+    let private utcClock (v: SqlValue) : SqlValue =
+        if SqlTypes.classify v.Type = SqlTypeClass.Instant then value (inZone "UTC" v.Expr) LogicalTypes.Datetime else v
+
     /// A value of type `from` as the type `target` it meets another in, where a cast does it (numeric widening, of the
-    /// items of lists too).
-    let rec widen (from: LogicalType) (target: LogicalType) (e: ScalarExpr) : ScalarExpr =
+    /// items of lists too); times without a zone are read in `zone` where they meet instants.
+    let rec widen (zone: string) (from: LogicalType) (target: LogicalType) (e: ScalarExpr) : ScalarExpr =
         if from.Display = target.Display || SqlTypes.sameNested from target then e
         else
             match SqlTypes.classify from, SqlTypes.classify target with
-            | SqlTypeClass.List x, SqlTypeClass.List y -> listsAs (widen x y) (fun lists -> ScalarExpr.Cast(lists, target, true)) (from, x) (target, y) e
-            | SqlTypeClass.Struct xs, SqlTypeClass.Struct ys -> structsMeeting widen xs ys e
-            | _ -> ScalarExpr.Cast(e, target, false)
+            | SqlTypeClass.List x, SqlTypeClass.List y -> listsAs (widen zone x y) (fun lists -> ScalarExpr.Cast(lists, target, true)) (from, x) (target, y) e
+            | SqlTypeClass.Struct xs, SqlTypeClass.Struct ys -> structsMeeting (widen zone) xs ys e
+            | _ -> castInZone zone from target e
 
     /// Lists of a fixed size as lists of any, which the functions of lists take and give; another value as it is.
     let internal ofAnySize (v: SqlValue) : SqlValue =
         match SqlTypes.fixedSize v.Type, SqlTypes.classify v.Type with
         | Some _, SqlTypeClass.List item -> value (ScalarExpr.Cast(v.Expr, LogicalType.ListOf item, true)) (LogicalType.ListOf item)
         | _ -> v
+
+    /// Texts as instants: with an offset, or what the clocks of the query show. One that is none fails (`checks`), or is NULL.
+    let private instantOfText (binder: SqlBinder) (checks: bool) (text: ScalarExpr) (target: LogicalType) : ScalarExpr =
+        let inZone = LogicalType.Arrow(Apache.Arrow.Types.TimestampType(Apache.Arrow.Types.TimeUnit.Microsecond, binder.Zone))
+        let read = if checks then ScalarExprOps.checkedCast inZone ScalarExprOps.unguarded (trimmed text) else ScalarExpr.Cast(trimmed text, inZone, false)
+        if inZone = target then read else ScalarExpr.Cast(read, target, false)
 
     /// A value as type `target`, for an implicit conversion: a NULL literal typed, a numeric literal widened, a string
     /// literal read as a date, otherwise a cast (numeric widening, which cannot fail).
@@ -439,8 +485,14 @@ module internal SqlExpressions =
             match v.Expr, SqlTypes.classify target with
             | ScalarExpr.Literal(LiteralValue.Null _), _ -> nullOf target
             | literal, _ when (widenLiteral literal target).IsSome -> value (widenLiteral literal target).Value target
-            | ScalarExpr.Literal(LiteralValue.String text), (SqlTypeClass.Date | SqlTypeClass.Time | SqlTypeClass.Timestamp | SqlTypeClass.Uuid) ->
-                value (lit (parseTemporal binder span text target)) target
+            | ScalarExpr.Literal(LiteralValue.String text), (SqlTypeClass.Date | SqlTypeClass.Time | SqlTypeClass.Timestamp | SqlTypeClass.Instant | SqlTypeClass.Uuid) ->
+                let literal = lit (parseTemporal binder span text target)
+                // (The literal of a timestamp counts microseconds.)
+                value (match SqlTypes.classify target with
+                       | SqlTypeClass.Timestamp when target <> LogicalTypes.Datetime -> ScalarExpr.Cast(literal, target, false)
+                       | SqlTypeClass.Instant when target <> LogicalTypes.DatetimeUtc -> ScalarExpr.Cast(literal, target, false)
+                       | _ -> literal) target
+            | _, SqlTypeClass.Instant when SqlTypes.classify v.Type = SqlTypeClass.String -> value (instantOfText binder true v.Expr target) target
             | _, (SqlTypeClass.Date | SqlTypeClass.Time | SqlTypeClass.Timestamp | SqlTypeClass.Uuid) when SqlTypes.classify v.Type = SqlTypeClass.String ->
                 value (ScalarExprOps.checkedCast target ScalarExprOps.unguarded (trimmed v.Expr)) target
             | _, SqlTypeClass.List y when (match SqlTypes.classify v.Type with SqlTypeClass.List _ -> true | _ -> false) ->
@@ -449,7 +501,7 @@ module internal SqlExpressions =
             | _, SqlTypeClass.Struct ys when (match SqlTypes.classify v.Type with SqlTypeClass.Struct _ -> true | _ -> false) ->
                 let xs = match SqlTypes.classify v.Type with SqlTypeClass.Struct xs -> xs | _ -> ys
                 value (structsMeeting (fun x y field -> (convert binder span (value field x) y).Expr) xs ys v.Expr) target
-            | _ -> value (ScalarExpr.Cast(v.Expr, target, false)) target
+            | _ -> value (castInZone binder.Zone v.Type target v.Expr) target
 
     /// Values that meet, the whole numbers written out among them in the type of the unsigned integers beside them where it holds them (`u = 5`
     /// compares UINTEGERs, `CASE ... THEN u ELSE 0 END` is one).
@@ -468,6 +520,12 @@ module internal SqlExpressions =
     /// Two values in the type they meet in, or a failure naming both types.
     let private unify (binder: SqlBinder) (span: SqlSpan) (what: string) (a: SqlValue) (b: SqlValue) =
         let a, b = match literalsBeside [ a; b ] with [ x; y ] -> x, y | _ -> a, b
+        // A known instant beside a column without a time zone, compared: the time UTC's clocks show then, and the column stays as it is, for readers to skip files by.
+        let clocked (x: SqlValue) (beside: SqlValue) =
+            match x.Expr, SqlTypes.classify beside.Type with
+            | ScalarExpr.Literal(LiteralValue.DateTimeOffset _), (SqlTypeClass.Timestamp | SqlTypeClass.Date) when what = "compare" && binder.Zone = "UTC" -> utcClock x
+            | _ -> x
+        let a, b = clocked a b, clocked b a
         match SqlTypes.common a.Type b.Type with
         | Some t -> convert binder span a t, convert binder span b t, t
         | None -> fail binder span $"Cannot {what} {SqlTypes.display a.Type} and {SqlTypes.display b.Type}" (SqlTypes.nestedAdvice a.Type b.Type)
@@ -531,16 +589,6 @@ module internal SqlExpressions =
         if not (SqlTypes.isNumeric v.Type || SqlTypes.isNull v.Type) then
             fail binder span $"{what} needs a number, not a value of type {SqlTypes.display v.Type}" None
 
-    /// date_trunc(), date_diff() and the fields counted from 1970 or from a minute's start read a timestamp's ticks, which are UTC's: a timestamp in another time zone is
-    /// refused, its days and hours being the zone's.
-    let private expectNoZone (binder: SqlBinder) (span: SqlSpan) (what: string) (v: SqlValue) =
-        match v.Type with
-        | LogicalType.Arrow(:? Apache.Arrow.Types.TimestampType as ts) when
-            not (String.IsNullOrEmpty ts.Timezone || ts.Timezone = "UTC" || ts.Timezone = "Etc/UTC" || ts.Timezone = "+00:00")
-            ->
-            fail binder span $"{what} of a timestamp in the time zone {ts.Timezone} is not supported" (Some "Convert it to a timestamp without a time zone first.")
-        | _ -> ()
-
     /// The fields EXTRACT and date_part() read.
     let private dateFields =
         "YEAR, ISOYEAR, QUARTER, MONTH, WEEK, YEARWEEK, DAY, DOY, DOW, ISODOW, HOUR, MINUTE, SECOND, MILLISECOND, MICROSECOND, EPOCH, DECADE, CENTURY, MILLENNIUM"
@@ -585,6 +633,8 @@ module internal SqlExpressions =
     /// its last ones in week 1 of the next; ISOYEAR is the year that week belongs to, YEARWEEK both (202501).
     /// MILLISECOND and MICROSECOND count from the start of the minute, the seconds included (56789 at 13:45:56.789).
     let private datePartOf (binder: SqlBinder) (span: SqlSpan) (operandSpan: SqlSpan) (what: string) (field: string) (v: SqlValue) : SqlValue =
+        // (An instant's days and hours are those the query's clocks show; the seconds since 1970 are the same anywhere.)
+        let v = if field = "EPOCH" then utcClock v else local binder v
         let kind = SqlTypes.classify v.Type
         match kind with
         | SqlTypeClass.Interval when field = "EPOCH" ->
@@ -618,11 +668,6 @@ module internal SqlExpressions =
                 ScalarExpr.Conditional(bin BinaryOp.Gt year (int32 0),
                     bin BinaryOp.TruncatedDivide (bin BinaryOp.Add year (int32 (n - 1))) (int32 n),
                     bin BinaryOp.Subtract (bin BinaryOp.TruncatedDivide year (int32 n)) (int32 1))
-            match field with
-            | "EPOCH"
-            | "MILLISECOND"
-            | "MICROSECOND" -> expectNoZone binder operandSpan $"{what} reading {field}" v
-            | _ -> ()
             match field with
             | "EPOCH" ->
                 let seconds =
@@ -661,6 +706,34 @@ module internal SqlExpressions =
                 if kind = SqlTypeClass.Null then nullOf LogicalTypes.Int32 else value e LogicalTypes.Int32
         | _ -> fail binder operandSpan $"{what} needs a date, a time or a timestamp, not {SqlTypes.display v.Type}" None
 
+    /// The time zone a text names.
+    let private zoneNamed (binder: SqlBinder) (span: SqlSpan) (v: SqlValue) : string =
+        match v.Expr with
+        | ScalarExpr.Literal(LiteralValue.String zone) when not (isNull (TimeZoneOffsets.For zone)) -> zone
+        | ScalarExpr.Literal(LiteralValue.String zone) -> fail binder span $"'{zone}' is no known time zone" (Some "Zones have names of the IANA database, as 'Asia/Tokyo', or are UTC or a fixed offset, as '+09:00'.")
+        | _ -> fail binder span "A time zone is a text written in the query, or a parameter" None
+
+    /// What the clock of the query says as it is run: an instant, or a day, a timestamp or a time of day of the query's time zone.
+    let private clock (binder: SqlBinder) (name: string) : SqlValue =
+        let now = value (ScalarExpr.Function(ScalarFunction.Now, [], LogicalTypes.DatetimeUtc)) LogicalTypes.DatetimeUtc
+        let shown = local binder now
+        match name with
+        | "today"
+        | "current_date" -> value (ScalarExpr.Function(ScalarFunction.DtDate, [ shown.Expr ], LogicalTypes.Date)) LogicalTypes.Date
+        | "localtimestamp" -> shown
+        | "localtime"
+        | "current_time" -> value (ScalarExpr.Function(ScalarFunction.DtTime, [ shown.Expr ], LogicalTypes.Time)) LogicalTypes.Time
+        | _ -> now
+
+    /// Whether a name is one of the clock's that stand without parentheses.
+    let private isClock (name: SqlName) =
+        match name with
+        | [ { Quoted = false; Text = text } ] ->
+            match text.ToLowerInvariant() with
+            | "current_date" | "current_timestamp" | "current_time" | "localtimestamp" | "localtime" -> true
+            | _ -> false
+        | _ -> false
+
     /// The English name of the day of the week or of the month a part counts from 1 (Monday, January).
     let private nameOf (names: string list) (part: ScalarExpr) : ScalarExpr =
         List.foldBack
@@ -684,7 +757,6 @@ module internal SqlExpressions =
     /// `date_trunc('unit', v)`: the start of the unit v lies in. A date stays a date down to DAY and is a timestamp (its
     /// midnight) for the units of a day's time; a timestamp keeps its type.
     let private dateTrunc (binder: SqlBinder) (unitSpan: SqlSpan) (operandSpan: SqlSpan) (unit: string) (v: SqlValue) : SqlValue =
-        expectNoZone binder operandSpan "date_trunc()" v
         let refuseUnit () = fail binder unitSpan $"'{unit}' is not a unit of date_trunc()" (Some "Units: YEAR, QUARTER, MONTH, WEEK, DAY, HOUR, MINUTE, SECOND, MILLISECOND, MICROSECOND.")
         let seconds =
             match unit with
@@ -695,7 +767,17 @@ module internal SqlExpressions =
             | "MILLISECOND" -> Some 1_000L
             | "MICROSECOND" -> Some 1L
             | _ -> None
-        match SqlTypes.classify v.Type, SqlFunctions.truncateDate unit (dateOf v), seconds with
+        match SqlTypes.classify v.Type, SqlFunctions.truncateDate unit (dateOf (local binder v)), seconds with
+        // The start of a day, a month ... is an instant of the clocks' own; a shorter unit's is as far behind the instant as the clocks have gone since: an hour they
+        // show twice begins twice.
+        | SqlTypeClass.Instant, None, None -> refuseUnit ()
+        | SqlTypeClass.Instant, Some truncated, _ -> value (fromZone binder.Zone LogicalTypes.Date truncated) LogicalTypes.DatetimeUtc
+        | SqlTypeClass.Instant, None, Some _ when unit = "DAY" -> value (fromZone binder.Zone LogicalTypes.Date (dateOf (local binder v))) LogicalTypes.DatetimeUtc
+        | SqlTypeClass.Instant, None, Some micros ->
+            let count (v: SqlValue) = ScalarExpr.Cast(v.Expr, LogicalTypes.Int64, false)
+            let shown = count (local binder v)
+            let since = ScalarExpr.Binary(BinaryOp.Subtract, shown, ScalarExpr.Binary(BinaryOp.Multiply, ScalarExpr.Binary(BinaryOp.FloorDivide, shown, lit (LiteralValue.Int64 micros)), lit (LiteralValue.Int64 micros)))
+            if micros = 1L then v else value (ScalarExpr.Cast(ScalarExpr.Binary(BinaryOp.Subtract, count (utcClock v), since), LogicalTypes.DatetimeUtc, false)) LogicalTypes.DatetimeUtc
         | SqlTypeClass.Null, None, None -> refuseUnit ()
         | SqlTypeClass.Null, _, _ -> nullOf LogicalTypes.Date
         | SqlTypeClass.Date, Some truncated, _ -> value truncated LogicalTypes.Date
@@ -716,18 +798,36 @@ module internal SqlExpressions =
     /// `date_diff('unit', a, b)`: the unit's boundaries between a and b (b's count less a's), a BIGINT: the days between
     /// two dates, 1 YEAR from December 31 to January 1. WEEK is the whole weeks of seven days between the two days.
     let private dateDiff (binder: SqlBinder) (unitSpan: SqlSpan) (spans: SqlSpan list) (unit: string) (a: SqlValue) (b: SqlValue) : SqlValue =
+        // Hours and shorter ones between two instants are those that passed, begun where the clocks begin one (at half past, UTC's, in India); days and longer ones are the clocks'.
+        let asked = [ a; b ]
+        let a, b =
+            let isInstant (v: SqlValue) = SqlTypes.classify v.Type = SqlTypeClass.Instant
+            match unit with
+            | "HOUR" | "MINUTE" | "SECOND" when isInstant a || isInstant b ->
+                let known (v: SqlValue) = match SqlTypes.classify v.Type with SqlTypeClass.Date | SqlTypeClass.Timestamp -> value (fromZone binder.Zone v.Type v.Expr) LogicalTypes.DatetimeUtc | _ -> v
+                let passed (v: SqlValue) =
+                    let count (v: SqlValue) = ScalarExpr.Cast(v.Expr, LogicalTypes.Int64, false)
+                    let utc, shown = utcClock v, local binder v
+                    if utc = shown || SqlTypes.isNull v.Type || unit = "SECOND" then utc
+                    else
+                        let perUnit = lit (LiteralValue.Int64(if unit = "HOUR" then 3_600_000_000L else 60_000_000L))
+                        let since = ScalarExpr.Binary(BinaryOp.Modulo, ScalarExpr.Binary(BinaryOp.Subtract, count shown, count utc), perUnit)
+                        value (ScalarExpr.Cast(ScalarExpr.Binary(BinaryOp.Add, count utc, since), LogicalTypes.Datetime, false)) LogicalTypes.Datetime
+                passed (known a), passed (known b)
+            | _ -> local binder a, local binder b
         List.iter2
             (fun (v: SqlValue) (vSpan: SqlSpan) ->
                 match SqlTypes.classify v.Type with
                 | SqlTypeClass.Date
                 | SqlTypeClass.Timestamp
-                | SqlTypeClass.Null -> expectNoZone binder vSpan "date_diff()" v
+                | SqlTypeClass.Instant
+                | SqlTypeClass.Null -> ()
                 | SqlTypeClass.Time when (match unit with "HOUR" | "MINUTE" | "SECOND" -> true | _ -> false) ->
                     let isTime (t: LogicalType) = (match SqlTypes.classify t with SqlTypeClass.Time | SqlTypeClass.Null -> true | _ -> false)
                     if not (isTime a.Type && isTime b.Type) then fail binder vSpan "date_diff() counts between two times of day, or between two dates or timestamps" None
                 | SqlTypeClass.Time -> fail binder unitSpan $"date_diff() counts no {unit} between times of day" (Some "Units: HOUR, MINUTE, SECOND.")
                 | _ -> fail binder vSpan $"date_diff() takes dates or timestamps, not {SqlTypes.display v.Type}" None)
-            [ a; b ]
+            asked
             spans
         let int64 (n: int64) = lit (LiteralValue.Int64 n)
         let wide (e: ScalarExpr) = ScalarExpr.Cast(e, LogicalTypes.Int64, false)
@@ -852,6 +952,7 @@ module internal SqlExpressions =
         Depth.check ()
         let reached = match e.Kind with SqlExprKind.Column name -> Some(name, SqlNames.reach binder.Scope name) | _ -> None
         match reached with
+        | Some(name, SqlResolution.NotFound _) when isClock name -> bindColumn binder e.Span name
         | Some(name, SqlResolution.Found(column, subqueries, (_ :: _ as fields))) -> fieldsOfColumn binder e name column subqueries fields
         | _ ->
         match binder.Aggregates with
@@ -990,6 +1091,7 @@ module internal SqlExpressions =
             | SqlLiteral.Boolean b -> boolLit b
             | SqlLiteral.Null -> nullOf LogicalTypes.Null
             | SqlLiteral.Typed("DATE", text) -> value (lit (parseTemporal binder span text LogicalTypes.Date)) LogicalTypes.Date
+            | SqlLiteral.Typed("TIMESTAMPTZ", text) -> value (lit (parseTemporal binder span text LogicalTypes.DatetimeUtc)) LogicalTypes.DatetimeUtc
             | SqlLiteral.Typed("UUID", text) -> value (lit (parseTemporal binder span text LogicalTypes.Uuid)) LogicalTypes.Uuid
             | SqlLiteral.Typed("TIME", text) -> value (lit (parseTemporal binder span text LogicalTypes.Time)) LogicalTypes.Time
             | SqlLiteral.Typed("TIMESTAMP", text) -> value (lit (parseTemporal binder span text LogicalTypes.Datetime)) LogicalTypes.Datetime
@@ -1158,7 +1260,7 @@ module internal SqlExpressions =
                 let x = convert binder operand.Span x common
                 let plan =
                     if t.Display = common.Display then sub.Plan
-                    else LogicalPlan.Project(sub.Plan, [ column, widen t common (ScalarExpr.Column column) ])
+                    else LogicalPlan.Project(sub.Plan, [ column, widen binder.Zone t common (ScalarExpr.Column column) ])
                 let test = ScalarExpr.Subquery(sub.Scope, plan, SubqueryKind.In(x.Expr, false))
                 value (if negated then ScalarExpr.Unary(UnaryOp.Not, test) else test) LogicalTypes.Boolean
             | columns -> fail binder query.Span $"The subquery of IN must give one column, not {columns.Length}" None
@@ -1331,6 +1433,8 @@ module internal SqlExpressions =
             match SqlTypes.classify column.Type with
             | SqlTypeClass.Struct _ -> fieldRead binder span (columnValue column []) field
             | _ -> fail binder span $"{column.Name} is no table of this query and no struct, but a column of type {SqlTypes.display column.Type}: it has no {field.Text}" None
+        // The clock, whose names stand without parentheses, where no column has one of them.
+        | SqlResolution.NotFound _ when isClock name -> clock binder (name.Head.Text.ToLowerInvariant())
         | SqlResolution.NotFound inReach ->
             let last = (List.last name).Text
             let hint = SqlNames.suggest last inReach |> Option.map (fun n -> $"Did you mean {n}?")
@@ -1369,10 +1473,10 @@ module internal SqlExpressions =
             | ScalarExpr.Literal(LiteralValue.TimeSpan t) -> lit (LiteralValue.Int64(t.Ticks / TimeSpan.TicksPerMicrosecond))
             | _ -> ScalarExpr.Cast(e, LogicalTypes.Int64, false)
         let lengthOf (micros: ScalarExpr) = value (ScalarExpr.Cast(micros, LogicalTypes.Duration, false)) LogicalTypes.Duration
-        /// The microseconds of a timestamp since 1970-01-01.
-        let micros (v: SqlValue) (vSpan: SqlSpan) =
-            expectNoZone binder vSpan $"'{opText}'" v
-            count (ScalarExpr.Cast(v.Expr, LogicalTypes.Datetime, false))
+        /// The microseconds of a timestamp since 1970-01-01, of an instant since that midnight in UTC.
+        let micros (v: SqlValue) = count (ScalarExpr.Cast((utcClock v).Expr, LogicalTypes.Datetime, false))
+        /// A date or a timestamp without a time zone as an instant.
+        let instantOf (v: SqlValue) = if SqlTypes.classify v.Type = SqlTypeClass.Instant then v else value (fromZone binder.Zone v.Type v.Expr) LogicalTypes.DatetimeUtc
         let isOffset (v: SqlValue) = SqlTypes.isInteger v.Type || SqlTypes.classify v.Type = SqlTypeClass.Interval
         /// A date or a timestamp moved by so many days, or by a length of time.
         let moved (at: SqlValue) (atSpan: SqlSpan) (by: SqlValue) (bySpan: SqlSpan) (isBack: bool) =
@@ -1386,7 +1490,7 @@ module internal SqlExpressions =
                 let offset = days by bySpan
                 value (ScalarExpr.Function(ScalarFunction.DtOffsetBy, [ at.Expr; (if isBack then negate offset else offset) ], at.Type)) at.Type
             | _ when SqlTypes.classify by.Type = SqlTypeClass.Interval ->
-                value (ScalarExpr.Cast(ScalarExpr.Binary(op, micros at atSpan, count by.Expr), LogicalTypes.Datetime, false)) LogicalTypes.Datetime
+                value (ScalarExpr.Cast(ScalarExpr.Binary(op, micros at, count by.Expr), LogicalTypes.Datetime, false)) LogicalTypes.Datetime
             | _ when isDate -> value (SqlFunctions.dateOfDays (ScalarExprOps.checkedNarrow LogicalTypes.Int32 ScalarExprOps.unguarded (ScalarExpr.Binary(op, count (SqlFunctions.daysOf at.Expr), whole binder bySpan "The days added to a date" by)))) LogicalTypes.Date
             | _ -> fail binder bySpan "A timestamp is moved by an interval, not by a number" (Some "Say of what: ts + n * INTERVAL '1 day'.")
         /// A time of day moved by a length of time, round at midnight (a length of whole days leaves it).
@@ -1395,6 +1499,14 @@ module internal SqlExpressions =
             let moved = ScalarExpr.Binary((if isBack then BinaryOp.Subtract else BinaryOp.Add), nanosOfDay time.Expr, ofDay)
             let day = lit (LiteralValue.Int64 NanosPerDay)
             value (ScalarExpr.Cast(ScalarExpr.Binary(BinaryOp.Modulo, ScalarExpr.Binary(BinaryOp.Add, moved, day), day), LogicalTypes.Time, false)) LogicalTypes.Time
+        /// An instant so much later, or earlier.
+        let later (at: SqlValue) (by: SqlValue) (isBack: bool) =
+            match by.Expr with
+            | ScalarExpr.Literal(LiteralValue.TimeSpan _) ->
+                let instant = if at.Type = SqlTypes.inUtc at.Type then at else value (ScalarExpr.Cast(at.Expr, SqlTypes.inUtc at.Type, false)) (SqlTypes.inUtc at.Type)
+                let made = ScalarExpr.Function(ScalarFunction.DtOffsetBy, [ instant.Expr; (if isBack then negate by.Expr else by.Expr) ], instant.Type)
+                value (KnownTimes.tryFold made |> Option.defaultValue made) instant.Type
+            | _ -> value (ScalarExpr.Cast(ScalarExpr.Binary((if isBack then BinaryOp.Subtract else BinaryOp.Add), micros at, count by.Expr), LogicalTypes.DatetimeUtc, false)) LogicalTypes.DatetimeUtc
         match SqlTypes.classify l.Type, SqlTypes.classify r.Type, op with
         // A time of day goes round: months leave it as whole days do. Two of them are a length of time apart; a date has one to be a timestamp.
         | SqlTypeClass.Time, _, (SqlBinaryOp.Add | SqlBinaryOp.Subtract) when (months r).IsSome -> l
@@ -1404,10 +1516,22 @@ module internal SqlExpressions =
         | SqlTypeClass.Time, SqlTypeClass.Time, SqlBinaryOp.Subtract -> lengthOf (ScalarExpr.Binary(BinaryOp.Subtract, microsOfDay l.Expr, microsOfDay r.Expr))
         | SqlTypeClass.Date, SqlTypeClass.Time, SqlBinaryOp.Add
         | SqlTypeClass.Time, SqlTypeClass.Date, SqlBinaryOp.Add ->
-            let (date, dateSpan), time = if SqlTypes.classify l.Type = SqlTypeClass.Date then (l, lSpan), r else (r, rSpan), l
-            value (ScalarExpr.Cast(ScalarExpr.Binary(BinaryOp.Add, micros date dateSpan, microsOfDay time.Expr), LogicalTypes.Datetime, false)) LogicalTypes.Datetime
+            let date, time = if SqlTypes.classify l.Type = SqlTypeClass.Date then l, r else r, l
+            value (ScalarExpr.Cast(ScalarExpr.Binary(BinaryOp.Add, micros date, microsOfDay time.Expr), LogicalTypes.Datetime, false)) LogicalTypes.Datetime
         | SqlTypeClass.Time, SqlTypeClass.Null, (SqlBinaryOp.Add | SqlBinaryOp.Subtract) -> nullOf l.Type
         | SqlTypeClass.Null, SqlTypeClass.Time, (SqlBinaryOp.Add | SqlBinaryOp.Subtract) -> nullOf r.Type
+        // Instants: moved by calendar months as the query's clocks show them, by a length of time (a day is 24 hours) as they are; the time between two.
+        | SqlTypeClass.Instant, _, (SqlBinaryOp.Add | SqlBinaryOp.Subtract) when (months r).IsSome ->
+            let moved = byMonths (local binder l) (months r).Value (op = SqlBinaryOp.Subtract)
+            value (fromZone binder.Zone LogicalTypes.Datetime moved.Expr) LogicalTypes.DatetimeUtc
+        | _, SqlTypeClass.Instant, SqlBinaryOp.Add when (months l).IsSome ->
+            value (fromZone binder.Zone LogicalTypes.Datetime (byMonths (local binder r) (months l).Value false).Expr) LogicalTypes.DatetimeUtc
+        | SqlTypeClass.Instant, SqlTypeClass.Interval, (SqlBinaryOp.Add | SqlBinaryOp.Subtract) -> later l r (op = SqlBinaryOp.Subtract)
+        | SqlTypeClass.Interval, SqlTypeClass.Instant, SqlBinaryOp.Add -> later r l false
+        | SqlTypeClass.Instant, (SqlTypeClass.Instant | SqlTypeClass.Timestamp | SqlTypeClass.Date), SqlBinaryOp.Subtract
+        | (SqlTypeClass.Timestamp | SqlTypeClass.Date), SqlTypeClass.Instant, SqlBinaryOp.Subtract -> lengthOf (ScalarExpr.Binary(BinaryOp.Subtract, micros (instantOf l), micros (instantOf r)))
+        | SqlTypeClass.Instant, SqlTypeClass.Null, (SqlBinaryOp.Add | SqlBinaryOp.Subtract) -> nullOf l.Type
+        | SqlTypeClass.Null, SqlTypeClass.Instant, (SqlBinaryOp.Add | SqlBinaryOp.Subtract) -> nullOf r.Type
         // date ± INTERVAL 'n' MONTH (or YEAR): a date (ISO), the day clamped to the month's last.
         | (SqlTypeClass.Date | SqlTypeClass.Timestamp), _, (SqlBinaryOp.Add | SqlBinaryOp.Subtract) when (months r).IsSome ->
             byMonths l (months r).Value (op = SqlBinaryOp.Subtract)
@@ -1420,7 +1544,7 @@ module internal SqlExpressions =
         | SqlTypeClass.Date, SqlTypeClass.Date, SqlBinaryOp.Subtract ->
             let days (d: SqlValue) = count (SqlFunctions.daysOf d.Expr)
             value (ScalarExpr.Binary(BinaryOp.Subtract, days l, days r)) LogicalTypes.Int64
-        | (SqlTypeClass.Date | SqlTypeClass.Timestamp), (SqlTypeClass.Date | SqlTypeClass.Timestamp), SqlBinaryOp.Subtract -> lengthOf (ScalarExpr.Binary(BinaryOp.Subtract, micros l lSpan, micros r rSpan))
+        | (SqlTypeClass.Date | SqlTypeClass.Timestamp), (SqlTypeClass.Date | SqlTypeClass.Timestamp), SqlBinaryOp.Subtract -> lengthOf (ScalarExpr.Binary(BinaryOp.Subtract, micros l, micros r))
         // date ± days (an extension: `d_date + 5`), and ± a length of time: of whole days written out a date still, else a timestamp.
         | (SqlTypeClass.Date | SqlTypeClass.Timestamp), _, (SqlBinaryOp.Add | SqlBinaryOp.Subtract) when isOffset r -> moved l lSpan r rSpan (op = SqlBinaryOp.Subtract)
         | _, (SqlTypeClass.Date | SqlTypeClass.Timestamp), SqlBinaryOp.Add when isOffset l -> moved r rSpan l lSpan false
@@ -1720,7 +1844,7 @@ module internal SqlExpressions =
         let x = (convert binder operand.Span x common).Expr
         let rows =
             if t.Display = common.Display then sub.Plan
-            else LogicalPlan.Project(sub.Plan, [ column, widen t common (ScalarExpr.Column column) ])
+            else LogicalPlan.Project(sub.Plan, [ column, widen binder.Zone t common (ScalarExpr.Column column) ])
         let over (aggregate: ScalarExpr) =
             let scope = binder.NextScope()
             let plan = LogicalPlanOps.mapOuterColumns sub.Scope (fun name ty -> ScalarExpr.OuterColumn(scope, name, ty)) rows
@@ -1779,7 +1903,7 @@ module internal SqlExpressions =
             List.map3
                 (fun (v: SqlValue) (item: SqlExpr) (column, t) ->
                     match SqlTypes.common v.Type t with
-                    | Some common -> (convert binder item.Span v common).Expr, (column, (if t.Display = common.Display then ScalarExpr.Column column else widen t common (ScalarExpr.Column column)))
+                    | Some common -> (convert binder item.Span v common).Expr, (column, (if t.Display = common.Display then ScalarExpr.Column column else widen binder.Zone t common (ScalarExpr.Column column)))
                     | None -> fail binder item.Span $"Cannot compare {SqlTypes.display v.Type} with the subquery's {SqlTypes.display t}" (SqlTypes.nestedAdvice v.Type t))
                 values
                 items
@@ -2284,7 +2408,7 @@ module internal SqlExpressions =
                         let units = Decimal.Parse(text, CultureInfo.InvariantCulture) * pown 10m scale
                         if units <> Decimal.Truncate units then fail binder e.Span $"The offset {text} has more decimals than the ORDER BY key's {scale}" None
                         whole (string (Decimal.Truncate units))
-                    | (SqlTypeClass.Date | SqlTypeClass.Timestamp) as kind, SqlExprKind.Literal(SqlLiteral.Interval(text, unit)) ->
+                    | (SqlTypeClass.Date | SqlTypeClass.Timestamp | SqlTypeClass.Instant) as kind, SqlExprKind.Literal(SqlLiteral.Interval(text, unit)) ->
                         // The interval in the units the key counts in: whole ones, and none below 0.
                         let shown = if unit = "" then text else $"{text} {unit.ToLowerInvariant()}"
                         let perUnit =
@@ -2303,7 +2427,7 @@ module internal SqlExpressions =
                         | ScalarExpr.Literal(LiteralValue.TimeSpan by) when perUnit = 0L && by.Ticks <= Int64.MaxValue / 100L -> by.Ticks * 100L
                         | ScalarExpr.Literal(LiteralValue.TimeSpan by) when perUnit > 0L && by.Ticks % perUnit = 0L -> by.Ticks / perUnit
                         | _ -> fail binder e.Span $"A RANGE offset of {shown} over a {SqlTypes.display key.Type} is not supported" (Some "Days (and for timestamps hours, minutes, seconds) are.")
-                    | (SqlTypeClass.Date | SqlTypeClass.Timestamp), _ ->
+                    | (SqlTypeClass.Date | SqlTypeClass.Timestamp | SqlTypeClass.Instant), _ ->
                         fail binder e.Span "A RANGE offset over a date or a timestamp is an interval: INTERVAL '7' DAY" None
                     | (SqlTypeClass.Integer _ | SqlTypeClass.Decimal _), _ -> fail binder e.Span "A RANGE offset must be a number written as a literal" None
                     | _ -> fail binder frame.Span $"A RANGE frame with an offset needs a number, a date or a timestamp to order by, not {SqlTypes.display key.Type}" None
@@ -2525,9 +2649,9 @@ module internal SqlExpressions =
             else value (ScalarExprOps.checkedNarrow target ScalarExprOps.unguarded whole) target
         let converted (e: ScalarExpr) = if isTry then lenient e else value (ScalarExprOps.checkedCast target ScalarExprOps.unguarded e) target
         match v.Expr, SqlTypes.classify v.Type, SqlTypes.classify target with
-        | ScalarExpr.Literal(LiteralValue.String text), _, (SqlTypeClass.Date | SqlTypeClass.Time | SqlTypeClass.Timestamp | SqlTypeClass.Uuid) when isTry ->
-            value (lit (tryParseTemporal text target |> Option.defaultValue (LiteralValue.Null target))) target
-        | ScalarExpr.Literal(LiteralValue.String text), _, (SqlTypeClass.Date | SqlTypeClass.Time | SqlTypeClass.Timestamp | SqlTypeClass.Uuid) ->
+        | ScalarExpr.Literal(LiteralValue.String text), _, (SqlTypeClass.Date | SqlTypeClass.Time | SqlTypeClass.Timestamp | SqlTypeClass.Instant | SqlTypeClass.Uuid) when isTry ->
+            value (lit (tryParseTemporal binder.Zone text target |> Option.defaultValue (LiteralValue.Null target))) target
+        | ScalarExpr.Literal(LiteralValue.String text), _, (SqlTypeClass.Date | SqlTypeClass.Time | SqlTypeClass.Timestamp | SqlTypeClass.Instant | SqlTypeClass.Uuid) ->
             value (lit (parseTemporal binder operandSpan text target)) target
         | _ when v.Type.Display = target.Display || SqlTypes.sameNested v.Type target -> v
         | ScalarExpr.Literal _, SqlTypeClass.Null, SqlTypeClass.Struct _ -> nullOf target
@@ -2574,7 +2698,18 @@ module internal SqlExpressions =
             elif isTry then value (ScalarExpr.Function(ScalarFunction.RescaleOrNull, [ v.Expr ], target)) target
             else value (ScalarExprOps.checkedRescale target ScalarExprOps.unguarded (ScalarExpr.Cast(v.Expr, SqlTypes.decimal (p1, s1), true))) target
         | _, SqlTypeClass.Floating _, SqlTypeClass.Decimal _ when isTry -> value (ScalarExpr.Function(ScalarFunction.RescaleOrNull, [ v.Expr ], target)) target
+        | _, SqlTypeClass.String, SqlTypeClass.Instant -> value (instantOfText binder (not isTry) v.Expr target) target
         | _, SqlTypeClass.String, _ -> converted (trimmed v.Expr)
+        // Instants are shown, and read, by the query's clocks; as text with the offset they have there.
+        | _, SqlTypeClass.Instant, SqlTypeClass.Instant -> exact
+        | _, SqlTypeClass.Instant, SqlTypeClass.String ->
+            let shown = LogicalType.Arrow(Apache.Arrow.Types.TimestampType(Apache.Arrow.Types.TimeUnit.Microsecond, binder.Zone))
+            value (ScalarExpr.Cast((if shown = v.Type then v.Expr else ScalarExpr.Cast(v.Expr, shown, false)), target, true)) target
+        | _, SqlTypeClass.Instant, (SqlTypeClass.Date | SqlTypeClass.Time | SqlTypeClass.Timestamp) -> castTo binder span operandSpan (local binder v) target isTry
+        | _, (SqlTypeClass.Date | SqlTypeClass.Timestamp), SqlTypeClass.Instant -> value (castInZone binder.Zone v.Type target v.Expr) target
+        | _, SqlTypeClass.Instant, _ ->
+            fail binder span $"Cannot cast TIMESTAMPTZ to {SqlTypes.display target}" (Some "Its seconds since 1970 are EXTRACT(EPOCH FROM ts), its milliseconds epoch_ms(ts).")
+        | _, _, SqlTypeClass.Instant -> fail binder span $"Cannot cast {SqlTypes.display v.Type} to TIMESTAMPTZ" (Some "Seconds since 1970 are made one by to_timestamp(s).")
         | _, SqlTypeClass.Timestamp, SqlTypeClass.Time -> value (ScalarExpr.Function(ScalarFunction.DtTime, [ v.Expr ], LogicalTypes.Time)) LogicalTypes.Time
         | _, SqlTypeClass.Time, SqlTypeClass.Time -> exact
         | _, SqlTypeClass.Time, _ when SqlTypes.classify target <> SqlTypeClass.String ->
@@ -2821,7 +2956,7 @@ module internal SqlExpressions =
     /// or the step an interval. (`hold`: a value that is read more than once, by a name for it, as the column it is worked out in once.)
     and internal seriesNumbers (binder: SqlBinder) (series: SqlSeries) (hold: string -> ScalarExpr -> ScalarExpr) : SqlSeriesNumbers =
         let given = series.Arguments |> List.map (fun argument -> argument, bind binder argument)
-        let isOfDates (v: SqlValue) = match SqlTypes.classify v.Type with SqlTypeClass.Date | SqlTypeClass.Timestamp | SqlTypeClass.Interval -> true | _ -> false
+        let isOfDates (v: SqlValue) = match SqlTypes.classify v.Type with SqlTypeClass.Date | SqlTypeClass.Timestamp | SqlTypeClass.Instant | SqlTypeClass.Interval -> true | _ -> false
         if given |> List.exists (snd >> isOfDates) then seriesDates binder series given hold
         else
             let numberType = seriesType binder series
@@ -2860,6 +2995,7 @@ module internal SqlExpressions =
             match SqlTypes.classify v.Type with
             | SqlTypeClass.Null -> lit (LiteralValue.Null LogicalTypes.Date)
             | SqlTypeClass.Date -> (match constantDate v.Expr with Some known -> lit known | None -> hold what v.Expr)
+            | SqlTypeClass.Instant
             | SqlTypeClass.Timestamp -> fail binder argument.Span $"{name} gives dates or whole numbers, no timestamps" (Some "Cast it: CAST(x AS DATE).")
             | _ -> fail binder argument.Span $"The {what} of {name} is a value of type {SqlTypes.display v.Type}, and beside it is a date or an interval" (Some $"As in {written}.")
         let first, stop = date "start" first, date "stop" stop
@@ -3235,9 +3371,9 @@ module internal SqlExpressions =
             arity [ 1 ]
             match SqlTypes.classify args.[0].Type with
             | SqlTypeClass.Date
+            | SqlTypeClass.Instant
             | SqlTypeClass.Timestamp ->
-                expectNoZone binder call.Arguments.[0].Span "epoch_ms()" args.[0]
-                let micros = ScalarExpr.Cast(ScalarExpr.Cast(args.[0].Expr, LogicalTypes.Datetime, false), LogicalTypes.Int64, false)
+                let micros = ScalarExpr.Cast(ScalarExpr.Cast((utcClock args.[0]).Expr, LogicalTypes.Datetime, false), LogicalTypes.Int64, false)
                 value (ScalarExpr.Binary(BinaryOp.FloorDivide, micros, lit (LiteralValue.Int64 1_000L))) LogicalTypes.Int64
             | SqlTypeClass.Time -> value (ScalarExpr.Binary(BinaryOp.TruncatedDivide, microsOfDay args.[0].Expr, lit (LiteralValue.Int64 1_000L))) LogicalTypes.Int64
             | SqlTypeClass.Null -> nullOf LogicalTypes.Int64
@@ -3250,11 +3386,18 @@ module internal SqlExpressions =
                 match SqlTypes.classify args.[at].Type with
                 | SqlTypeClass.Date
                 | SqlTypeClass.Null -> ScalarExpr.Cast(args.[at].Expr, LogicalTypes.Datetime, false)
-                | SqlTypeClass.Timestamp ->
-                    expectNoZone binder call.Arguments.[at].Span "strftime()" args.[at]
-                    args.[at].Expr
+                | SqlTypeClass.Timestamp -> args.[at].Expr
+                | SqlTypeClass.Instant -> (local binder args.[at]).Expr
                 | _ -> fail binder call.Arguments.[at].Span $"strftime() takes a date or a timestamp, not {SqlTypes.display args.[at].Type}" None
-            match SqlFunctions.chronoFormat format with
+            // (An instant's offset is one for all rows where the zone has but one.)
+            let offset, zone =
+                if SqlTypes.classify args.[at].Type <> SqlTypeClass.Instant then Some "+00", Some ""
+                else
+                    let shown = binder.Zone
+                    (if shown = "UTC" then Some "+00" elif shown.[0] = '+' || shown.[0] = '-' then Some(shown.Replace(":00", "")) else None), Some shown
+            match SqlFunctions.chronoFormat offset zone format with
+            | Error "%z" when offset.IsNone ->
+                fail binder call.Arguments.[1 - at].Span $"strftime() does not write the offset of {binder.Zone}, which changes" (Some "As text an instant has it: CAST(ts AS VARCHAR).")
             | _ when format = "" -> fail binder call.Arguments.[1 - at].Span "The format of strftime() is empty" None
             | Error specifier ->
                 fail binder call.Arguments.[1 - at].Span $"strftime() has no specifier '{specifier}'" (Some "Those there are: %Y %y %m %b %B %d %a %A %j %H %I %p %M %S %g %f %n %u %w %U %W %V %G %c %x %X %T %z %Z %%, and %-d and the like without zeros.")
@@ -3285,6 +3428,35 @@ module internal SqlExpressions =
             let parts = List.init 3 (fun i -> whole binder call.Arguments.[i].Span $"Argument {i + 1} of make_date()" args.[i])
             let date = fn ScalarFunction.DtFromParts (parts |> List.map (fun p -> fn ScalarFunction.NarrowOrNull [ p ] LogicalTypes.Int32)) LogicalTypes.Date
             value (fn (ScalarFunction.RequirePresent "make_date({}, {}, {}): there is no such date from year 1 to 9999") (date :: parts @ [ ScalarExprOps.unguarded ]) LogicalTypes.Date) LogicalTypes.Date
+        | "timezone" ->
+            // An instant as what the clocks of a zone show, a time without a zone as the instant they show it at: `ts AT TIME ZONE 'zone'`.
+            arity [ 2 ]
+            let zone = zoneNamed binder call.Arguments.[0].Span args.[0]
+            match SqlTypes.classify args.[1].Type with
+            | SqlTypeClass.Instant -> value (inZone zone args.[1].Expr) LogicalTypes.Datetime
+            | SqlTypeClass.Date
+            | SqlTypeClass.Timestamp -> value (fromZone zone args.[1].Type args.[1].Expr) LogicalTypes.DatetimeUtc
+            | SqlTypeClass.Null -> nullOf LogicalTypes.DatetimeUtc
+            | _ -> fail binder call.Arguments.[1].Span $"AT TIME ZONE takes a timestamp, not {SqlTypes.display args.[1].Type}" (Some "Cast it: x::TIMESTAMP, or x::TIMESTAMPTZ where it has an offset.")
+        | "now"
+        | "current_timestamp"
+        | "transaction_timestamp"
+        | "today"
+        | "current_date"
+        | "localtimestamp"
+        | "localtime"
+        | "current_time" ->
+            arity [ 0 ]
+            clock binder name
+        | "to_timestamp" ->
+            // The instant so many seconds after 1970-01-01 00:00 UTC, to the microsecond.
+            arity [ 1 ]
+            expectNumeric binder call.Arguments.[0].Span "to_timestamp()" args.[0]
+            let million = lit (LiteralValue.Int64 1_000_000L)
+            let micros =
+                if SqlTypes.isInteger args.[0].Type then ScalarExpr.Binary(BinaryOp.Multiply, whole binder call.Arguments.[0].Span "The seconds" args.[0], million)
+                else ScalarExpr.Cast(fn (ScalarFunction.Round RoundMode.HalfToEven) [ ScalarExpr.Binary(BinaryOp.Multiply, doubleArg 0, lit (LiteralValue.Float64 1_000_000.0)) ] LogicalTypes.Float64, LogicalTypes.Int64, false)
+            value (ScalarExpr.Cast(micros, LogicalTypes.DatetimeUtc, false)) LogicalTypes.DatetimeUtc
         | "gen_random_uuid"
         | "uuid" ->
             // Another one for each row, and for each place it is written at.
@@ -3348,8 +3520,9 @@ module internal SqlExpressions =
             match SqlTypes.classify args.[0].Type with
             | SqlTypeClass.Date
             | SqlTypeClass.Timestamp
+            | SqlTypeClass.Instant
             | SqlTypeClass.Null ->
-                let monthStart = (SqlFunctions.truncateDate "MONTH" (dateOf args.[0])).Value
+                let monthStart = (SqlFunctions.truncateDate "MONTH" (dateOf (local binder args.[0]))).Value
                 let next = fn ScalarFunction.DtOffsetMonths [ monthStart; lit (LiteralValue.Int32 1) ] LogicalTypes.Date
                 value (fn ScalarFunction.DtOffsetBy [ next; lit (LiteralValue.TimeSpan(TimeSpan.FromDays -1.0)) ] LogicalTypes.Date) LogicalTypes.Date
             | _ -> fail binder call.Arguments.[0].Span $"last_day() takes a date or a timestamp, not {SqlTypes.display args.[0].Type}" None

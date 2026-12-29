@@ -932,8 +932,20 @@ module internal SqlParser =
                 this.Node(SqlExprKind.Unary(SqlUnaryOp.BitNot, operand), start)
             else this.Postfix()
 
-        /// A primary expression, its subscripts and its fields: `m['k']`, `m['k']['j']`, `(x).a`, `x[1].a`.
+        /// A primary expression with what stands behind it, and the zones it is read in: `ts AT TIME ZONE 'Asia/Tokyo'` is `timezone('Asia/Tokyo', ts)`. It binds tighter than
+        /// arithmetic, less tight than a cast.
         member this.Postfix() : SqlExpr =
+            let start = this.Peek.Span.Start
+            let mutable e = this.WithParts()
+            while not dialect.IsSpark && this.IsWord "AT" && this.IsWord("TIME", 1) && this.IsWord("ZONE", 2) do
+                let name: SqlName = [ { Text = "timezone"; Quoted = false; Span = this.Peek.Span } ]
+                for _ in 1..3 do this.Advance() |> ignore
+                let zone = this.WithParts()
+                e <- this.Node(SqlExprKind.Function { Name = name; Distinct = false; Star = false; Arguments = [ zone; e ]; OrderBy = []; IgnoreNulls = false; Filter = None; Over = None }, start)
+            e
+
+        /// A primary expression, its subscripts and its fields: `m['k']`, `m['k']['j']`, `(x).a`, `x[1].a`.
+        member this.WithParts() : SqlExpr =
             let start = this.Peek.Span.Start
             let mutable e = this.Primary()
             while this.IsSymbol "[" || this.IsSymbol "::" || (not dialect.IsSpark && this.IsSymbol "." && this.AtName 1) do
@@ -997,12 +1009,17 @@ module internal SqlParser =
             | SqlTokenKind.Word when this.IsWord "NULL" -> literal SqlLiteral.Null
             | SqlTokenKind.Word when this.IsWord "TRUE" -> literal (SqlLiteral.Boolean true)
             | SqlTokenKind.Word when this.IsWord "FALSE" -> literal (SqlLiteral.Boolean false)
-            | SqlTokenKind.Word when (this.IsWord "DATE" || this.IsWord "TIME" || this.IsWord "TIMESTAMP" || (this.IsWord "UUID" && not dialect.IsSpark)
+            | SqlTokenKind.Word when (this.IsWord "DATE" || this.IsWord "TIME" || this.IsWord "TIMESTAMP" || ((this.IsWord "UUID" || this.IsWord "TIMESTAMPTZ") && not dialect.IsSpark)
                                       || (dialect.IsSpark && (this.IsWord "TIMESTAMP_NTZ" || this.IsWord "TIMESTAMP_LTZ")))
                                      && this.PeekAt(1).Kind = SqlTokenKind.String ->
                 let typeName = this.Advance().Text.ToUpperInvariant()
                 let value = this.Advance().Text
                 this.Node(SqlExprKind.Literal(SqlLiteral.Typed(typeName, value)), start)
+            | SqlTokenKind.Word when not dialect.IsSpark && this.IsWord "TIMESTAMP" && (this.IsWord("WITH", 1) || this.IsWord("WITHOUT", 1)) && this.IsWord("TIME", 2) && this.IsWord("ZONE", 3)
+                                     && this.PeekAt(4).Kind = SqlTokenKind.String ->
+                let typeName = if this.IsWord("WITH", 1) then "TIMESTAMPTZ" else "TIMESTAMP"
+                for _ in 1..4 do this.Advance() |> ignore
+                this.Node(SqlExprKind.Literal(SqlLiteral.Typed(typeName, this.Advance().Text)), start)
             | SqlTokenKind.Word when this.IsWord "INTERVAL" && (this.PeekAt(1).Kind = SqlTokenKind.String || this.PeekAt(1).Kind = SqlTokenKind.Integer) ->
                 // `INTERVAL '5' DAY`, or as DuckDB writes it, `INTERVAL 5 DAY`; or with the units in the text, `INTERVAL '1 day 2 hours'`.
                 this.Advance() |> ignore

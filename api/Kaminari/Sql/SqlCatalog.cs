@@ -4,6 +4,7 @@ using Kaminari.Samidare;
 using Kaminari.Samidare.IR;
 using Kaminari.Sazanami.Data.Generated;
 using Kaminari.Sazanami.Marshalling;
+using Kaminari.Sazanami.Text;
 using Kernel = Kaminari.Samidare.Sql;
 
 namespace Kaminari.Sql;
@@ -24,6 +25,23 @@ public sealed class SqlCatalog
 {
     private readonly Kernel.SqlCatalog _tables = new();
     private readonly HashSet<string> _names = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// The time zone of the catalog's queries: an IANA name (<c>Asia/Tokyo</c>), a fixed offset (<c>+09:00</c>) or <c>UTC</c>, which it is unless said: never the machine's. The days and
+    /// hours of a <c>TIMESTAMPTZ</c> (a <see cref="DateTimeOffset"/>, an instant of a file) are those its clocks show, a <c>TIMESTAMP</c> beside one is what they show, and
+    /// <c>current_date</c> is their day.
+    /// </summary>
+    /// <exception cref="ArgumentException">There is no such time zone.</exception>
+    public string TimeZone
+    {
+        get => _tables.TimeZone;
+        init
+        {
+            ArgumentNullException.ThrowIfNull(value);
+            if (TimeZoneOffsets.For(value) is null) throw new ArgumentException($"There is no time zone '{value}': name one of the IANA database, as Asia/Tokyo, UTC, or a fixed offset, as +09:00.", nameof(value));
+            _tables.TimeZone = value;
+        }
+    }
 
     /// <summary>Adds files (<c>Query.ScanParquet(path)</c>) or a SQL query (<c>catalog.Query(sql)</c>) as a table.</summary>
     /// <param name="name">The table's name, found in any case.</param>

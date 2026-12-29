@@ -239,4 +239,96 @@ public sealed class SqlTypeTests
         Assert.Empty(VisitsWhere("TRY_CAST(substr(text, 3) AS UUID) = \"User\""));
         Assert.Equal([1.5], Visited().Query("SELECT @h * 1.0::DOUBLE", ("h", (Half)1.5)).ToList<double>());
     }
+
+    public sealed record Entry(int Id, DateTimeOffset At, DateTimeOffset? Until, DateTime Local, DateOnly Day);
+
+    private static readonly Entry[] Entries =
+    [
+        .. Enumerable.Range(0, 80).Select(static i => new DateTimeOffset(2024, 3, 8, 0, 0, 0, TimeSpan.Zero).AddMinutes(i * 77.25) is var at
+            ? new Entry(i, at.ToOffset(TimeSpan.FromHours(i % 5 - 2)), i % 4 == 0 ? null : at.AddHours(i % 9), at.DateTime.AddHours(i % 3 - 1), DateOnly.FromDateTime(at.UtcDateTime)) : null!),
+    ];
+
+    private static SqlCatalog Logged(string zone = "UTC")
+    {
+        SqlCatalog catalog = new() { TimeZone = zone };
+        catalog.Add("log", Entries.AsQuery());
+        return catalog;
+    }
+
+    private static List<int> Logged(string zone, string condition, params ReadOnlySpan<(string, object?)> parameters) => Logged(zone).Query("SELECT id FROM log WHERE " + condition + " ORDER BY id", parameters).ToList<int>();
+
+    private static IEnumerable<int> EntriesOf(Func<Entry, bool> condition) => Entries.Where(condition).Select(static e => e.Id);
+
+    /// <summary>A DateTimeOffset is an instant, whatever its offset; its day and hours, and a time without a zone beside it, are of the catalog's zone.</summary>
+    [Theory]
+    [InlineData("UTC")]
+    [InlineData("America/New_York")]
+    [InlineData("+05:30")]
+    public void ADateTimeOffset_IsAnInstant(string zone)
+    {
+        TimeZoneInfo clocks = zone == "+05:30" ? TimeZoneInfo.CreateCustomTimeZone(zone, new TimeSpan(5, 30, 0), zone, zone) : TimeZoneInfo.FindSystemTimeZoneById(zone);
+        DateTime Shown(DateTimeOffset at) => TimeZoneInfo.ConvertTime(at, clocks).DateTime;
+        DateTimeOffset some = Entries[30].At;
+        Assert.Equal(EntriesOf(e => e.At >= some), Logged(zone, "at >= @t", ("t", some.ToOffset(TimeSpan.FromHours(7)))));
+        Assert.Equal(EntriesOf(e => e.At == some), Logged(zone, $"at = '{some:yyyy-MM-dd HH:mm:ss.fffzzz}'"));
+        Assert.Equal(EntriesOf(e => e.At == some || e.At == Entries[3].At), Logged(zone, "at IN @t", ("t", (DateTimeOffset[])[some, Entries[3].At.ToUniversalTime()])));
+        Assert.Equal(EntriesOf(static e => e.Until > e.At), Logged(zone, "until > at"));
+        Assert.Equal(EntriesOf(e => Shown(e.At) >= new DateTime(2024, 3, 9, 5, 0, 0)), Logged(zone, "at >= '2024-03-09 05:00:00'"));
+        Assert.Equal(EntriesOf(e => Shown(e.At) >= new DateTime(2024, 3, 9, 5, 0, 0)), Logged(zone, "at >= @t", ("t", new DateTime(2024, 3, 9, 5, 0, 0))));
+        Assert.Equal(EntriesOf(e => Shown(e.At) >= new DateTime(2024, 3, 11)), Logged(zone, "at >= DATE '2024-03-11'"));
+        Assert.Equal(EntriesOf(e => DateOnly.FromDateTime(Shown(e.At)) == e.Day), Logged(zone, "at::DATE = day"));
+        Assert.Equal(EntriesOf(e => TimeZoneInfo.ConvertTimeToUtc(e.Local, clocks) <= some.UtcDateTime || clocks.IsInvalidTime(e.Local)).Where(i => !clocks.IsInvalidTime(Entries[i].Local)),
+            Logged(zone, "local <= @t", ("t", some)).Where(i => !clocks.IsInvalidTime(Entries[i].Local)));
+        SqlCatalog catalog = Logged(zone);
+        Assert.Equal(Entries.Select(e => (Shown(e.At), Shown(e.At).Hour, e.At.UtcDateTime)), catalog.Query("SELECT at::TIMESTAMP, hour(at), at AT TIME ZONE 'UTC' FROM log ORDER BY id").ToList<(DateTime, int, DateTime)>());
+        Assert.Equal(Entries.Select(e => (Shown(e.At), Shown(e.At).ToString("yyyy-MM-dd HH:mm"))), catalog.Query("SELECT at AT TIME ZONE @z, strftime(at, '%Y-%m-%d %H:%M') FROM log ORDER BY id", ("z", zone)).ToList<(DateTime, string)>());
+        // The rows come back as the instants they were.
+        Assert.Equal(Entries.Select(static e => (e.At, e.Until)), catalog.Query("SELECT at, until FROM log ORDER BY id").ToList<(DateTimeOffset, DateTimeOffset?)>());
+        Assert.Equal([(Entries.Min(static e => e.At), Entries.Max(static e => e.Until), 10L)], catalog.Query("SELECT min(at), max(until), 10::BIGINT FROM log").ToList<(DateTimeOffset, DateTimeOffset?, long)>());
+    }
+
+    /// <summary>now() is the time of the run, one for all of it: a query run again, and one that reads a view made before, is at another.</summary>
+    [Fact]
+    public void Now_IsWhenTheQueryRuns()
+    {
+        SqlCatalog catalog = Logged("Asia/Tokyo");
+        catalog.Add("clock", catalog.Query("SELECT now() AS n, id FROM log WHERE at < now()"));
+        Query query = catalog.Query("SELECT n, now(), current_date, localtimestamp, current_time FROM clock");
+        DateTimeOffset before = DateTimeOffset.UtcNow.AddMilliseconds(-1);
+        List<(DateTimeOffset, DateTimeOffset, DateOnly, DateTime, TimeOnly)> rows = query.ToList<(DateTimeOffset, DateTimeOffset, DateOnly, DateTime, TimeOnly)>();
+        DateTimeOffset now = rows[0].Item1;
+        Assert.InRange(now, before, DateTimeOffset.UtcNow);
+        DateTime shown = now.UtcDateTime.AddHours(9);
+        Assert.Equal(Entries.Length, rows.Count);
+        Assert.All(rows, r => Assert.Equal((now, now, DateOnly.FromDateTime(shown), shown, TimeOnly.FromDateTime(shown)), (r.Item1, r.Item2, r.Item3, DateTime.SpecifyKind(r.Item4, DateTimeKind.Unspecified), r.Item5)));
+        Thread.Sleep(5);
+        Assert.True(query.ToList<(DateTimeOffset, DateTimeOffset, DateOnly, DateTime, TimeOnly)>()[0].Item1 > now);
+        object Read()
+        {
+            using System.Data.Common.DbDataReader reader = query.ToDataReader();
+            Assert.True(reader.Read());
+            return reader.GetValue(0);
+        }
+        object first = Read();
+        Thread.Sleep(5);
+        Assert.NotEqual(first, Read());
+        // The parts of a recursion read it once with the rest.
+        Assert.Equal([true], catalog.Query("WITH RECURSIVE t(n, i) AS (SELECT now(), 1 UNION ALL SELECT now(), i + 1 FROM t WHERE i < 4) SELECT count(DISTINCT n) = 1 AND min(n) = now() FROM t").ToList<bool>());
+        // A column of such a name is that column.
+        Assert.Equal([5], catalog.Query("SELECT current_date FROM (SELECT 5 AS current_date)").ToList<int>());
+    }
+
+    [Theory]
+    [InlineData("local = TIMESTAMP '2024-01-01 00:00:00+01'", "has an offset, and a TIMESTAMP has no time zone")]
+    [InlineData("at = 'x'", "'x' is not an instant")]
+    [InlineData("at::BIGINT = 1", "epoch_ms(ts)")]
+    [InlineData("id::TIMESTAMPTZ = at", "to_timestamp(s)")]
+    [InlineData("at AT TIME ZONE 'Mars/Olympus' = local", "'Mars/Olympus' is no known time zone")]
+    [InlineData("at AT TIME ZONE strftime(at, '%a') = local", "a text written in the query, or a parameter")]
+    [InlineData("strftime(at, '%z') = '+00'", "does not write the offset of America/New_York, which changes")]
+    public void WhatAnInstantIsNot_IsRefused(string condition, string message)
+    {
+        Assert.Contains(message, Assert.Throws<SqlException>(() => Logged("America/New_York", condition)).Message);
+        Assert.Contains("There is no time zone 'Tokyo'", Assert.Throws<ArgumentException>(static () => new SqlCatalog { TimeZone = "Tokyo" }).Message);
+    }
 }

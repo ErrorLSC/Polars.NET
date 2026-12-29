@@ -42,6 +42,12 @@ internal sealed class TimeOfDayStep(int target, int input, TimestampType type) :
     protected override ColumnBlock Map(in ColumnBlock block, BlockScratch scratch) => TemporalBlocks.TimesOfDay(block, type, scratch);
 }
 
+/// <summary>Instants as the wall clock of a zone, or its times as instants, both in microseconds.</summary>
+internal sealed class ZoneStep(int target, int input, TimeZoneOffsets zone, bool toWall) : MappingStep(target, input)
+{
+    protected override ColumnBlock Map(in ColumnBlock block, BlockScratch scratch) => TemporalBlocks.InZone(block, zone, toWall, scratch);
+}
+
 /// <summary>Dates so many months later.</summary>
 internal sealed class OffsetMonthsStep(int target, int dates, int months) : Step
 {

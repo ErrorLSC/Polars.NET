@@ -72,7 +72,8 @@ public sealed partial class Query
     private async ValueTask<DbDataReader> ReaderAsync(bool async, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        CompiledQuery query = _compiled.Value;
+        // (now() is the time of the run.)
+        CompiledQuery query = _compiled is { IsValueCreated: true, Value.ReadsClock: true } ? Compile() : _compiled.Value;
         IBatchStream rows = query.Execute();
         ArrowToDbStream reader = new(query.Schema, rows.ReadAsync, rows);
         try
