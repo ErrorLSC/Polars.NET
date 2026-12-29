@@ -29,6 +29,9 @@ type IBackendCapabilities =
     /// Whether the backend computes a subplan that the optimized plan holds twice, the columns named differently, twice: such plans are then written
     /// with it shared (RepeatedSubplans).
     abstract RepeatsSubplans: bool
+    /// Whether the backend groups, joins and partitions rows faster by a number than by strings that numbers can stand for. Only for such a backend are
+    /// strings of small tables numbered (NumberedStrings).
+    abstract GroupsFasterByNumbers: bool
     /// Whether the assembly is part of the backend's own library, whose methods are never user-defined functions.
     abstract IsEngineAssembly: assembly: System.Reflection.Assembly -> bool
 

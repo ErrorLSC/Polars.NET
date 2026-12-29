@@ -570,16 +570,7 @@ type RowEstimates(sources: SourceBinding array) =
     member _.Rows(plan: LogicalPlan) : float = fst (JoinReordering.estimate estimates plan)
 
     /// Whether every table beneath `plan` says how many rows it has: else a guess is among what they are estimated by.
-    member _.Knows(plan: LogicalPlan) : bool =
-        let rec knows (plan: LogicalPlan) =
-            match plan with
-            | LogicalPlan.Scan(LogicalPlanSource.Slot slot, _) when slot >= 0 && slot < sources.Length ->
-                match sources.[slot] with
-                | SourceBinding.Table table -> (QueryStatistics.RowCount table).IsSome
-                | SourceBinding.InMemory _ -> true
-            | LogicalPlan.Scan _ -> false
-            | plan -> LogicalPlanOps.getInputs plan |> List.forall knows
-        knows plan
+    member _.Knows(plan: LogicalPlan) : bool = JoinReordering.knowsRows sources plan
 
 /// The SQL frontend for C# backends (part of Samidare's facade; see IrOps).
 [<AbstractClass; Sealed>]
@@ -613,6 +604,7 @@ type SqlFrontend =
             if backend.ChecksSourceOrder then LogicalOptimizer.optimizeCompleteInOrder unstable statistics sql.Sources prepared
             else LogicalOptimizer.optimizeComplete unstable statistics sql.Sources prepared, []
         let optimized = if backend.CountsDistinctByGrouping then OptimizerProbe.watched "DistinctsByGrouping" (GroupingRewrites.distinctsByGrouping sql.Sources) optimized else optimized
+        let optimized = if backend.GroupsFasterByNumbers then OptimizerProbe.watched "NumberedStrings" (NumberedStrings.apply sql.Sources) optimized else optimized
         // Behind all others: what is still the same then is what every reader wants.
         let optimized = if backend.RepeatsSubplans then OptimizerProbe.watched "RepeatedSubplans" RepeatedSubplans.apply optimized else optimized
         struct (OptimizerProbe.tellCompleted sql.Sources optimized, sql.Sources, Array.ofList inOrder)

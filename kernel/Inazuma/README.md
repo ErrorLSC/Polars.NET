@@ -49,6 +49,8 @@ batches (`IBatchStream`), read by awaiting or by waiting.
 * **A subplan read more than once** (`Shared`) is computed once: by the aggregation or sort it ends in, or by a stage that
   keeps its rows (`KeepSink`). Its readers then see the same rows in the same order, which numbers given to them rely on.
   What a query's text repeats is found once the plan is optimized (Samidare's `RepeatedSubplans`): subplans that are the same but for their columns' names.
+* **Strings of small tables as numbers.** Where many rows are grouped by strings of a small table, and windows or joins behind the grouping go on by them, the plan has
+  a number in their place, and fetches the strings where their values are first needed (Samidare's `NumberedStrings`).
 * **Joins.** One side ends a stage, which keeps its rows and builds a table of them (`Sazanami/Joining`); the other side's
   pipeline probes it. A semi or an anti join is a step that keeps rows, where the right side is built. Other joins end the pipeline: its rows go on into
   the next one, with the built side's columns taken by row number. Where no key has two rows, known once the table is

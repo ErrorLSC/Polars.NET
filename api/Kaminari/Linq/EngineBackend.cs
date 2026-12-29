@@ -27,6 +27,7 @@ internal sealed class EngineBackend : IQueryBackend
 
     public bool SharesRepeatedSubplanItself(LogicalPlan subplan) => false;
     public bool RepeatsSubplans => true;
+    public bool GroupsFasterByNumbers => true;
 
     public bool IsEngineAssembly(Assembly assembly) => assembly == typeof(EngineBackend).Assembly;
 

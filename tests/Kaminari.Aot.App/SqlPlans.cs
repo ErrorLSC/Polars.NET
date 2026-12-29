@@ -88,6 +88,7 @@ internal static class SqlPlans
         public bool IsDateTextSupported(string format, string culture) => true;
         public bool SharesRepeatedSubplanItself(LogicalPlan subplan) => false;
         public bool RepeatsSubplans => true;
+        public bool GroupsFasterByNumbers => true;
         public bool IsEngineAssembly(System.Reflection.Assembly assembly) => false;
         public FSharpOption<ILogicalTableSource>? TryBindExternalSource(object value) => null;
         public Exception CreatePushdownFailure(string stage, string expressionText, string unsupportedFeature) => new NotSupportedException(unsupportedFeature);

@@ -41,6 +41,7 @@ internal sealed class PolarsQueryBackend : IQueryBackend
     // not do beneath an explicit cache.
     public bool SharesRepeatedSubplanItself(LogicalPlan subplan) => subplan is LogicalPlan.WithRowIndex;
     public bool RepeatsSubplans => false;
+    public bool GroupsFasterByNumbers => false;
 
     public bool IsEngineAssembly(Assembly assembly) =>
         assembly == typeof(PolarsPushdownException).Assembly
