@@ -1,4 +1,5 @@
 using Apache.Arrow;
+using Apache.Arrow.Types;
 using Kaminari.Inazuma;
 using Kaminari.Samidare;
 using Kaminari.Samidare.IR;
@@ -261,5 +262,39 @@ public sealed partial class PlanTests
     {
         foreach (EngineOptions options in (EngineOptions[])[new(MorselRows: 0), new(MorselRows: 100), new(BlockRows: 128, MorselRows: 64), new(Threads: -1)])
             Assert.ThrowsAny<ArgumentException>(() => CompiledQuery.Create(Scan(), [SourceBinding.NewTable(NoRows)], options));
+    }
+
+    /// <summary>
+    /// A thread that comes to its rows late, when others have made of rows behind them as many as a limit wants, still gives them: what is counted of the later ones is no word on these.
+    /// (Seen as a row group of a file missing from the first rows, once in some thousand runs on a machine with much else to do.)
+    /// </summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(3)]
+    public void RowsWorkedOnLate_AreAmongTheFirst(long late)
+    {
+        Int64Array numbers = new Int64Array.Builder().AppendRange(Enumerable.Range(0, 64 * 1024).Select(static i => (long)i)).Build();
+        using RecordBatch batch = new(new Schema([new("n", Int64Type.Default, true)], null), [numbers], numbers.Length);
+        MemoryBatchSource table = new("t", batch.Schema, [batch]);
+        LogicalPlan odd = LogicalPlan.NewFilter(LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), table.Schema), PlanTests.Bin(BinaryOp.Gt, PlanTests.Bin(BinaryOp.Modulo, PlanTests.Col("n"), ScalarExpr.NewLiteral(LiteralValue.NewInt64(10))), ScalarExpr.NewLiteral(LiteralValue.NewInt64(8))));
+        long[] expected = [.. Enumerable.Range(0, 64 * 1024).Where(static i => i % 10 > 8).Skip(5).Take(450).Select(static i => (long)i)];
+        for (int run = 0; run < 5; run++)
+        {
+            int begun = 0;
+            WorkWatch watch = new()
+            {
+                Begins = item =>
+                {
+                    Interlocked.Increment(ref begun);
+                    if (item != late) return;
+                    // Until all others that may be ahead of it are done with.
+                    SpinWait.SpinUntil(() => Volatile.Read(ref begun) >= late + 4, TimeSpan.FromMilliseconds(500));
+                    Thread.Sleep(10);
+                },
+            };
+            CompiledQuery query = CompiledQuery.Create(LogicalPlan.NewLimit(odd, 5, 450), [SourceBinding.NewTable(table)], new(BlockRows: 256, MorselRows: 1024, Threads: 4) { Work = watch });
+            using IBatchStream stream = query.Execute();
+            Assert.Equal(expected, Tables.Rows(stream).Select(static r => Convert.ToInt64(r[0])));
+        }
     }
 }

@@ -162,6 +162,9 @@ internal sealed class WorkWatch
 
     /// <summary>The most rows an item had, and the most morsels.</summary>
     public long MostRows, MostMorsels;
+
+    /// <summary>Called as an item is begun, by the thread that works on it, with the number of its first morsel.</summary>
+    public Action<long>? Begins { get; init; }
 }
 
 /// <summary>What groupings done as the rows come did, in all their runs with the options it is of: for tests, which also may look in as an item is begun.</summary>

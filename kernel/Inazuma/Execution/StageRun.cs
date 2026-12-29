@@ -345,6 +345,7 @@ internal sealed class StageRun : IDisposable
         Workers? lane = null;
         List<RecordBatch>? pieces = _ordered is null ? null : [];
         List<bool>? passed = null;
+        _options.Work?.Begins?.Invoke(first);
         try
         {
             long rows = 0;
@@ -359,6 +360,8 @@ internal sealed class StageRun : IDisposable
                     continue;
                 }
                 if (lane is null && !_lanes.TryTake(out lane)) lane = Lane();
+                // (An item may be begun after some that come behind it: what a thread made of those says nothing of these rows.)
+                if (_counts && lane.Morsel > first + m) lane.CountAnew();
                 if (_counts && lane.IsFinished(morsel.Pipeline)) break; // what this thread made, all of it before these rows, is enough
                 lane.Morsel = first + m;
                 lane.Apart?.Begin(first + m);

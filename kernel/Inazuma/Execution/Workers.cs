@@ -62,6 +62,12 @@ internal sealed class Workers(Stage stage, SharedRows?[] gathered, EngineOptions
         return false;
     }
 
+    /// <summary>As if no row had come to a limit yet.</summary>
+    public void CountAnew()
+    {
+        foreach (Worker? worker in _workers) worker?.CountAnew();
+    }
+
     /// <summary>Runs <paramref name="length"/> rows of a morsel, those from its row <paramref name="done"/> on, a block of them.</summary>
     public void Run(in Morsel morsel, int done, int length)
     {

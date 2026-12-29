@@ -87,6 +87,13 @@ internal sealed unsafe class Worker : IDisposable
     /// <summary>The number of the run of rows at hand: those of a greater one come behind them.</summary>
     public long Morsel => _all.Morsel;
 
+    /// <summary>Sets the limits back to where a query starts.</summary>
+    public void CountAnew()
+    {
+        _pipeline.Limits.CopyTo(Limits, 0);
+        Finished = false;
+    }
+
     /// <summary>What <paramref name="step"/> keeps between blocks.</summary>
     public T State<T>(Step step, Func<T> start) where T : class, IDisposable
     {
