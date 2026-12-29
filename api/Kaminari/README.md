@@ -88,6 +88,10 @@ record CityTotal(string City, decimal Total);
   then inferred from the first records: `ScanCsv<T>` guesses none. The stored order is said as SQL says it (`sortedBy: "day, id DESC"`).
 * **Columns** are the public readable properties of the row type, by `Sazanami/Data`'s rules (`ArrowRowBuilder<T>` in,
   `ArrowRowMapper<T>` out); a type that is a value (a number, a string) is one column named `value`.
+* **Native AOT**: plans are made at run time there as elsewhere, so queries put together in pieces work. What must be compiled hangs on the types of the rows: a source generator
+  (`QueryRowGenerator`, in `Kaminari.Sazanami`) finds every type a query of the project gives, anonymous types, tuples and records without a mark among them, and writes how it is read and written.
+  Results of a type it cannot name (a private one) or does not see (that of a type parameter, in a method of the caller's) are read by reflection, the same rows but several times slower; the
+  rows of a table (`Scan...<T>`, `AsQuery`) of such a type are refused, and groups by a value type it does not see fail, saying which code is missing. F# has no generators, and its queries go on by reflection.
 * **Semantics** are the IR's (`kernel/Samidare/IR/SEMANTICS.md`): the rows LINQ to Objects gives of the same rows, in
   its order, is what the tests compare with. Where the IR says otherwise it holds: strings are ordered by their code
   points, not by a culture; a decimal has the 38 digits and 18 places of its column.
@@ -120,6 +124,8 @@ record CityTotal(string City, decimal Total);
 | `Linq/GroupsQuery.cs`, `Linq/ChunksQuery.cs` | Queries whose elements are groups, or chunks: made of the engine's rows as they are read |
 | `Linq/Terminals.cs` | The queries that end in one value |
 | `Linq/AsyncQueryExtensions.cs` | The awaited forms |
+| `Linq/ElementCode.cs` | What is made for a type of elements or groups known only as a query runs |
+| `Generated/QueryTypes.cs` | What generated code tells of these types, for an app without dynamic code |
 | `Linq/PlanRun.cs` | A plan bound for the engine, and what it gives read as rows or as one value |
 | `Linq/EngineBackend.cs` | The engine as the compiler sees it: its capabilities, and collections in memory as tables |
 | `Linq/StoredOrder.cs` | The order a caller says the rows are stored in, compiled from the query that says it |
@@ -132,4 +138,5 @@ record CityTotal(string City, decimal Total);
 facade and by LINQ to Objects; one that is refused is listed with its reasons in `refused.tsv`, which so says what is
 refused, no more and no less. `QueryTests.cs` has what the shapes cannot tell (when rows are enumerated and let go,
 failures, what a refusal says). `ScanShapeTests.cs` runs every shape again from files of each format; `ScanTests.cs` has the rules of columns, types, partitions and options. Every shape
-runs over a SQL query over a view too, as rows of a type. `SqlCatalogTests.cs` has the rules of catalogs, parameters, `As<T>` and data readers.
+runs over a SQL query over a view too, as rows of a type. `SqlCatalogTests.cs` has the rules of catalogs, parameters, `As<T>` and data readers. `tests/Kaminari.Aot.Tests` publishes the
+same shapes with Native AOT and compares what they give with the JIT's rows and with LINQ to Objects.

@@ -65,6 +65,23 @@ public sealed class NativeAotTests(PublishedApp app) : IClassFixture<PublishedAp
         });
     }
 
+    /// <summary>Every LINQ query of Kaminari.Tests gives the rows it gives under the JIT, or is refused as there.</summary>
+    [Fact]
+    public async Task LinqQueries_GiveTheJitsRows()
+    {
+        var (exit, output) = await app.Run("shapes");
+        Assert.True(exit == 0, output);
+        Dictionary<string, string> actual = output.Split('\n').Where(static line => line.Contains('\t')).Select(static line => line.Split('\t', 2)).ToDictionary(static l => l[0], static l => l[1]);
+        (string Name, string Text)[] expected = [.. ShapeRuns.All()];
+        Assert.True(expected.Length > 600);
+        // (With the generated code here as there: that it reads what is there LINQ to Objects tells.)
+        Assert.All(expected.Zip(ShapeRuns.OfObjects()), static both => Assert.True(both.First.Text == "REFUSED" || both.First.Text == both.Second.Text, $"{both.First.Name}: {Short(both.First.Text)}\n    and not: {Short(both.Second.Text)}"));
+        string[] wrong = [.. expected.Where(e => actual.GetValueOrDefault(e.Name) != e.Text).Select(e => $"AOT {e.Name}: {Short(actual.GetValueOrDefault(e.Name))}\n    and not: {Short(e.Text)}")];
+        Assert.True(wrong.Length == 0, $"{wrong.Length} queries differ:\n{string.Join('\n', wrong)}");
+
+        static string Short(string? text) => text is null ? "nothing" : text.Length > 300 ? text[..300] : text;
+    }
+
     /// <summary>SQL over a Parquet file, from the text to the rows on the managed engine, gives what it gives under the JIT.</summary>
     [Fact]
     public async Task SqlOverParquet_OnTheEngine_GivesTheJitsRows()

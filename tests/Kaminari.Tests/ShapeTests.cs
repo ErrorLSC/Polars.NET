@@ -1,7 +1,3 @@
-using System.Collections;
-using System.Globalization;
-using System.Reflection;
-using System.Runtime.CompilerServices;
 using Kaminari.Inazuma;
 using Kaminari.Linq;
 
@@ -62,13 +58,13 @@ public sealed class ShapeTests
 
     private static void Check(string name, bool ordered, Func<object?> objects, Func<EngineOptions?, int, object?> engine)
     {
-        List<string> expected = Formatted(objects(), ordered);
+        List<string> expected = ShapeText.Of(objects(), ordered);
         foreach (var (options, batchRows) in Runs)
         {
             List<string> actual;
             try
             {
-                actual = Formatted(engine(options, batchRows), ordered);
+                actual = ShapeText.Of(engine(options, batchRows), ordered);
             }
             catch (QueryRefusedException refused)
             {
@@ -89,39 +85,4 @@ public sealed class ShapeTests
 
         static string Short(string parts) => parts.ReplaceLineEndings(" ") is var line && line.Length > 300 ? line[..300] + " ..." : line;
     }
-
-    // What a query gives, each element as text; in the order they come, or sorted where the query says none.
-    private static List<string> Formatted(object? result, bool ordered)
-    {
-        // (The key of a group that is an element or the value; a sequence inside an element may be one in LINQ to Objects, for all its type says.)
-        bool groups = result is not IQueryable { ElementType: var element } || element.IsGenericType && element.GetGenericTypeDefinition() == typeof(IGrouping<,>);
-        List<string> rows = result is IEnumerable elements and not string && (result is IQueryable || Key(result) == "")
-            ? [.. elements.Cast<object?>().Select(e => (groups && e is not null ? Key(e) : "") + Format(e))]
-            : [(result is null ? "" : Key(result)) + Format(result)];
-        if (!ordered) rows.Sort(StringComparer.Ordinal);
-        return rows;
-    }
-
-    private static string Format(object? value) => value switch
-    {
-        null => "null",
-        string text => $"\"{text}\"",
-        double number => number.ToString("R", CultureInfo.InvariantCulture),
-        DateTime time => time.ToString("O", CultureInfo.InvariantCulture),
-        DateOnly day => day.ToString("O", CultureInfo.InvariantCulture),
-        // The value, whatever its scale: a decimal comes back with the 18 places of its column (1.50 as 1.500000000000000000), equal to
-        // what went in. What a division gives has those 18 places too, where System.Decimal keeps 28 digits: compared to 15 places.
-        decimal number => Math.Round(number, 15).ToString("0.############################", CultureInfo.InvariantCulture),
-        IFormattable formattable => formattable.ToString(null, CultureInfo.InvariantCulture),
-        bool flag => flag ? "true" : "false",
-        ITuple tuple => $"({string.Join(", ", Enumerable.Range(0, tuple.Length).Select(i => Format(tuple[i])))})",
-        IEnumerable elements => $"[{string.Join(", ", elements.Cast<object?>().Select(Format))}]",
-        _ => $"{{{string.Join(", ", value.GetType().GetProperties(BindingFlags.Public | BindingFlags.Instance).Where(static p => p.GetIndexParameters().Length == 0 && p.Name != "EqualityContract").Select(p => $"{p.Name} = {Format(p.GetValue(value))}"))}}}",
-    };
-
-    // The key of a group, before its rows.
-    private static string Key(object group) =>
-        group.GetType().GetInterfaces().FirstOrDefault(static t => t.IsGenericType && t.GetGenericTypeDefinition() == typeof(IGrouping<,>)) is { } grouping
-            ? Format(grouping.GetProperty("Key")!.GetValue(group)) + ": "
-            : "";
 }

@@ -244,25 +244,8 @@ internal static class RowsSource
 
     /// <summary>The table of rows of a type known only as the query is compiled (a collection a query joins or concatenates).</summary>
     /// <exception cref="NotSupportedException">The type of the rows has no columns.</exception>
-    public static IBatchSource Of(IEnumerable rows, Type rowType)
-    {
-        try
-        {
-            return (IBatchSource)Activator.CreateInstance(typeof(RowsSource<>).MakeGenericType(rowType), [Typed(rows, rowType), BatchRows])!;
-        }
-        catch (TargetInvocationException e) when (e.InnerException is { } inner)
-        {
-            ExceptionDispatchInfo.Capture(inner).Throw();
-            throw;
-        }
-    }
+    public static IBatchSource Of(IEnumerable rows, Type rowType) => ElementCode.Of(rowType).Rows(rows);
 
     /// <summary>The type of the rows of a collection; null for a string, or what is none.</summary>
     public static Type? RowType(object value) => value is string ? null : ClrTypeHelper.TryGetEnumerableElementType(value.GetType());
-
-    // The rows as an enumerable of their type: a collection of another element type (object[], a base class) is read through a cast.
-    private static object Typed(IEnumerable rows, Type rowType) =>
-        typeof(IEnumerable<>).MakeGenericType(rowType).IsInstanceOfType(rows)
-            ? rows
-            : typeof(Enumerable).GetMethod(nameof(Enumerable.Cast))!.MakeGenericMethod(rowType).Invoke(null, [rows])!;
 }

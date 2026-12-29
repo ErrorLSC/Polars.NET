@@ -1,6 +1,5 @@
 using System.Collections;
 using System.Linq.Expressions;
-using System.Reflection;
 using Kaminari.Inazuma;
 using Kaminari.Samidare;
 using Kaminari.Samidare.IR;
@@ -14,8 +13,6 @@ namespace Kaminari.Linq;
 /// </summary>
 internal static class Terminals
 {
-    private static readonly MethodInfo SameRowsOf = typeof(PlanRun).GetMethod(nameof(PlanRun.SameRowsAsync))!;
-
     /// <summary>The value; without <paramref name="async"/> the task is done when it returns.</summary>
     public static async ValueTask<T> ExecuteAsync<T>(QueryProvider provider, MethodCallExpression call, bool async, CancellationToken cancellationToken)
     {
@@ -61,7 +58,7 @@ internal static class Terminals
             Type element = call.Method.GetGenericArguments()[0];
             if (ComparesByReference(element))
                 throw Refusals.Client($"SequenceEqual compares elements of {element.Name} by reference, as {element.Name} does not override Equals: a query's elements are new objects, equal to no others. Select the members to compare, or make {element.Name} a record.");
-            return (ValueTask<bool>)SameRowsOf.MakeGenericMethod(element).Invoke(null, BindingFlags.DoNotWrapExceptions, null, [Bound(left), Bound(right), reading, async, cancellationToken], null)!;
+            return ElementCode.Of(element).SameRowsAsync(Bound(left), Bound(right), reading, async, cancellationToken);
         }
     }
 

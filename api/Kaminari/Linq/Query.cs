@@ -1,4 +1,5 @@
 using System.Collections;
+using System.Diagnostics.CodeAnalysis;
 using System.Linq.Expressions;
 using System.Reflection;
 using System.Runtime.CompilerServices;
@@ -224,20 +225,18 @@ internal sealed class QueryProvider(ILogicalTableSource root, EngineOptions? opt
     {
         Type element = ClrTypeHelper.TryGetEnumerableElementType(expression.Type)
             ?? throw new ArgumentException($"The expression is no sequence: it is of type {expression.Type}.", nameof(expression));
-        return (IQueryable)Activator.CreateInstance(
-            typeof(Query<>).MakeGenericType(element), BindingFlags.Instance | BindingFlags.NonPublic, null, [this, expression], null)!;
+        return ElementCode.Of(element).Query(this, expression);
     }
 
+    // (What only names find, and trimming would take away: the operators a tree over decimals is built with, by the compiler's code in the caller.)
+    [DynamicDependency(DynamicallyAccessedMemberTypes.PublicMethods, typeof(decimal))]
     public IQueryable<TElement> CreateQuery<TElement>(Expression expression) => new Query<TElement>(this, expression);
 
     public object? Execute(Expression expression) =>
         DualMode.Sync(ExecuteAsync(expression, async: false, CancellationToken.None));
 
     private ValueTask<object?> ExecuteAsync(Expression expression, bool async, CancellationToken cancellationToken) =>
-        (ValueTask<object?>)BoxedOf.MakeGenericMethod(expression.Type).Invoke(this, BindingFlags.DoNotWrapExceptions, null, [expression, async, cancellationToken], null)!;
-
-    private async ValueTask<object?> BoxedAsync<TResult>(Expression expression, bool async, CancellationToken cancellationToken) =>
-        await ExecuteAsync<TResult>(expression, async, cancellationToken).ConfigureAwait(false);
+        ElementCode.Of(expression.Type).ExecuteAsync(this, expression, async, cancellationToken);
 
     /// <summary>The value a query ends in.</summary>
     /// <exception cref="NotSupportedException">The query cannot run in the engine as a whole.</exception>
@@ -253,6 +252,4 @@ internal sealed class QueryProvider(ILogicalTableSource root, EngineOptions? opt
             ? await Terminals.ExecuteAsync<TResult>(this, call, async, cancellationToken).ConfigureAwait(false)
             : throw Refusals.Terminal(expression is MethodCallExpression { Method.Name: var name } ? name : expression.NodeType.ToString());
     }
-
-    private static readonly MethodInfo BoxedOf = typeof(QueryProvider).GetMethod(nameof(BoxedAsync), BindingFlags.Instance | BindingFlags.NonPublic)!;
 }

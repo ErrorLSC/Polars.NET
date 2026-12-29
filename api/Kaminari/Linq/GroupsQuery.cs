@@ -1,6 +1,5 @@
 using System.Collections;
 using System.Linq.Expressions;
-using System.Reflection;
 using System.Runtime.CompilerServices;
 using Kaminari.Samidare;
 
@@ -57,6 +56,6 @@ internal static class GroupsQuery
     /// <summary>The query <paramref name="expression"/> of <paramref name="element"/>s run as one of groups; null where they are none.</summary>
     public static IBoundQuery? TryCreate(QueryProvider provider, Expression expression, Type element) =>
         QueryCompiler.IsGroupingType(element)
-            ? (IBoundQuery)Activator.CreateInstance(typeof(GroupsQuery<,>).MakeGenericType(element.GetGenericArguments()), BindingFlags.Instance | BindingFlags.Public | BindingFlags.DoNotWrapExceptions, null, [provider, expression], null)!
+            ? GroupCode.Of(element).Groups(provider, expression)
             : null;
 }

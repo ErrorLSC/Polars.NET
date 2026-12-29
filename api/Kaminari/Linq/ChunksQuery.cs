@@ -1,6 +1,5 @@
 using System.Collections;
 using System.Linq.Expressions;
-using System.Reflection;
 using System.Runtime.CompilerServices;
 using Kaminari.Samidare;
 
@@ -67,7 +66,6 @@ internal static class ChunksQuery
             || PartialEvaluator.tryEvaluate(given)?.Value is not int size)
             return null;
         ArgumentOutOfRangeException.ThrowIfLessThan(size, 1, nameof(size));
-        return (IBoundQuery)Activator.CreateInstance(
-            typeof(ChunksQuery<>).MakeGenericType(method.GetGenericArguments()), BindingFlags.Instance | BindingFlags.Public | BindingFlags.DoNotWrapExceptions, null, [provider.CreateQuery(source), size], null)!;
+        return ElementCode.Of(method.GetGenericArguments()[0]).Chunks((IBoundQuery)provider.CreateQuery(source), size);
     }
 }

@@ -22,6 +22,13 @@ if (args is ["engine", var scratch])
     return 0;
 }
 
+// "shapes": what each LINQ query of Kaminari.Tests gives (ShapeRuns).
+if (args is ["shapes"])
+{
+    foreach (var (name, text) in ShapeRuns.All()) Console.WriteLine($"{name}\t{text}");
+    return 0;
+}
+
 // Prints a line per check, "ok <name>" or "FAILED <name>: <why>"; the exit code is the number of failures.
 string directory = args[0];
 int failures = 0;
