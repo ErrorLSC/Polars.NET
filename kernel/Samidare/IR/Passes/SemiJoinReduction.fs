@@ -232,12 +232,12 @@ module internal SemiJoinReduction =
             | _ -> dimensionShare
 
         let mutable nextSharedId =
-            let rec maxId (node: LogicalPlan) =
+            let maxId (maxId: LogicalPlan -> int) (node: LogicalPlan) =
                 let below = LogicalPlanOps.getInputs node |> List.fold (fun best input -> max best (maxId input)) -1
                 match node with
                 | LogicalPlan.Shared(id, _) -> max id below
                 | _ -> below
-            maxId plan + 1
+            LogicalPlanOps.sharedOnce maxId plan + 1
 
         /// Whether statistics show `filter` to keep no more of the rows of `facts` than `selective` does. Without
         /// statistics the answer is no, which leaves the order and the number of reductions as they were found.
@@ -281,6 +281,8 @@ module internal SemiJoinReduction =
             // computes its own reduced copy, the others keep the shared plan. A key set near a dimension's size keeps
             // most of it, and the copy would compute the shared plan again. Otherwise the shared plan's rows are
             // filtered.
+            // (Never one that is large written out: each level of plans that read the one before twice doubles the copy.)
+            | LogicalPlan.Shared(_, input) when LogicalPlanOps.sizeWrittenOut input > LogicalPlanOps.MostWrittenOut -> if fromLeft then Some(filtered ()) else None
             | LogicalPlan.Shared(_, input) when fromLeft ->
                 let copyWorthIt = ref false
                 let keyRows = fst (estimate selective)
@@ -393,14 +395,7 @@ module internal SemiJoinReduction =
             | _ -> None
 
         /// Whether the row count of every table beneath is known, so that an estimate says how large the plan is.
-        let rec rowsKnown (node: LogicalPlan) =
-            match node with
-            | LogicalPlan.Scan(LogicalPlanSource.Slot slot, _) when slot >= 0 && slot < sources.Length ->
-                match sources.[slot] with
-                | SourceBinding.Table table -> (QueryStatistics.RowCount table).IsSome
-                | SourceBinding.InMemory _ -> true
-            | LogicalPlan.Scan _ -> false
-            | _ -> LogicalPlanOps.getInputs node |> List.forall rowsKnown
+        let rowsKnown = JoinReordering.knowsRows sources
 
         /// Whether a plan is a table to read again rather than to compute once: it costs little, its filters still
         /// reach the scan, and it gives the same rows twice (a user's function may not).
@@ -484,9 +479,9 @@ module internal SemiJoinReduction =
                 | _ -> join
             | other -> other
 
-        let rec rewrite (node: LogicalPlan) : LogicalPlan =
+        let rewrite (rewrite: LogicalPlan -> LogicalPlan) (node: LogicalPlan) : LogicalPlan =
             let node = LogicalPlanOps.mapInputs rewrite node
             let reduced = reduceSelective node
             if obj.ReferenceEquals(reduced, node) then reduceCorrelated node else reduced
 
-        rewrite plan
+        LogicalPlanOps.sharedOnce rewrite plan

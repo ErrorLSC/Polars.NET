@@ -40,6 +40,7 @@ type internal SqlTranslation(text: string, catalog: ISqlCatalog, supportsAsserti
     let mutable shared = 0
     let mutable rebound = 0
     let mutable explained = 0
+    let subqueries = SharedOnce<bool>()
     member _.Text = text
     member _.SupportsAssertions = supportsAssertions
 
@@ -64,6 +65,9 @@ type internal SqlTranslation(text: string, catalog: ISqlCatalog, supportsAsserti
     member _.NextShared() =
         shared <- shared + 1
         shared
+
+    /// Whether a plan holds a subquery (LogicalPlanOps.containsSubqueries), each shared plan looked at once in the whole translation.
+    member _.HoldsSubqueries(plan: LogicalPlan) : bool = LogicalPlanOps.containsSubqueriesKnown subqueries plan
 
     /// Derived tables bound so far, by their text and the common table expressions in scope: a derived table written
     /// again is the same plan, shared as a common table expression is.
@@ -103,15 +107,14 @@ type internal SqlTranslation(text: string, catalog: ISqlCatalog, supportsAsserti
 
     /// The rows a plan reads at most: its largest table's estimate (0 when no table has one).
     member _.EstimatedRows(plan: LogicalPlan) : int64 =
-        let rec scans (p: LogicalPlan) =
+        plan
+        |> LogicalPlanOps.sharedOnce (fun largest p ->
             match p with
-            | LogicalPlan.Scan(LogicalPlanSource.Slot slot, _) when slot < sources.Count -> [ sources.[slot] ]
-            | other -> LogicalPlanOps.getInputs other |> List.collect scans
-        scans plan
-        |> List.choose (function
-            | SourceBinding.Table table -> QueryStatistics.RowCount table
-            | SourceBinding.InMemory(rows, _) -> Some(int64 rows.Length))
-        |> List.fold max 0L
+            | LogicalPlan.Scan(LogicalPlanSource.Slot slot, _) when slot < sources.Count ->
+                match sources.[slot] with
+                | SourceBinding.Table table -> QueryStatistics.RowCount table |> Option.defaultValue 0L
+                | SourceBinding.InMemory(rows, _) -> int64 rows.Length
+            | other -> LogicalPlanOps.getInputs other |> List.fold (fun most input -> max most (largest input)) 0L)
 
     /// The source of a series: one for every place that reads the same, so that they compare as one.
     member _.Series(name: string, first: int64, step: int64, count: int64, numberType: LogicalType) : SeriesSource =
@@ -386,6 +389,7 @@ module internal SqlQueries =
         | Unnest of left: FromNode * explode: (LogicalPlan -> LogicalPlan) * SqlRelation
 
     let rec private relationsOf (node: FromNode) : SqlRelation list =
+        Depth.check ()
         match node with
         | FromNode.Leaf(_, rs) -> rs
         | FromNode.Group(items, _) -> items |> List.collect relationsOf
@@ -404,6 +408,7 @@ module internal SqlQueries =
 
     /// Whether a FROM item is, or joins, a LATERAL query.
     let rec private holdsLateral (ref: SqlTableRef) : bool =
+        Depth.check ()
         match ref with
         | SqlTableRef.Lateral _
         | PerRow _ -> true
@@ -445,6 +450,7 @@ module internal SqlQueries =
         let visited = HashSet<int>()
         /// The output columns a plan gives as a literal in some row source: through projections, filters and unions.
         let rec literalColumns (p: LogicalPlan) : Set<string> =
+            Depth.check ()
             match p with
             | LogicalPlan.Project(input, columns) ->
                 let below = literalColumns input
@@ -469,18 +475,18 @@ module internal SqlQueries =
                         match expr with
                         | ScalarExpr.Column source -> literals.Contains source && read.Contains name
                         | _ -> false)
-                if selects then selectsBranches.Add id |> ignore
+                if selects && LogicalPlanOps.sizeWrittenOut body <= LogicalPlanOps.MostWrittenOut then selectsBranches.Add id |> ignore
                 share id body
             | LogicalPlan.Shared(id, body) -> share id body
             | other -> LogicalPlanOps.getInputs other |> List.iter visit
         and share id body = if visited.Add id then visit body
         visit plan
-        let rec rewrite (p: LogicalPlan) =
+        let rewrite (rewrite: LogicalPlan -> LogicalPlan) (p: LogicalPlan) =
             match p with
             | LogicalPlan.Filter(LogicalPlan.Project(LogicalPlan.Shared(id, body), renames), predicate) when selectsBranches.Contains id ->
                 LogicalPlan.Filter(LogicalPlan.Project(rewrite body, renames), predicate)
             | other -> LogicalPlanOps.mapInputs rewrite other
-        if selectsBranches.Count = 0 then plan else rewrite plan
+        if selectsBranches.Count = 0 then plan else LogicalPlanOps.sharedOnce rewrite plan
 
     /// The plan with a shared plan that only one reference holds made plain: a shared plan is computed once and kept,
     /// which keeps the engine from optimizing across it.
@@ -494,11 +500,11 @@ module internal SqlQueries =
                 if seen = 0 then count input
             | other -> LogicalPlanOps.getInputs other |> List.iter count
         count plan
-        let rec unwrap (p: LogicalPlan) =
+        let unwrap (unwrap: LogicalPlan -> LogicalPlan) (p: LogicalPlan) =
             match p with
             | LogicalPlan.Shared(id, input) when counts.[id] = 1 -> unwrap input
             | other -> LogicalPlanOps.mapInputs unwrap other
-        unwrap plan
+        LogicalPlanOps.sharedOnce unwrap plan
 
     // ----------------------------------------------------------------------------------------------------------
     // Queries
@@ -510,6 +516,7 @@ module internal SqlQueries =
     /// equalities, each column named by its table's position and its own (a table read twice is told apart by position).
     let private recordJoinCore (t: SqlTranslation) (from: FromNode) (conjuncts: ScalarExpr list) (bound: LogicalPlan) =
         let rec flat (node: FromNode) =
+            Depth.check ()
             match node with
             | FromNode.Leaf(plan, rs) -> Some([ plan, rs ], [])
             | FromNode.Group(items, conditions) ->
@@ -628,7 +635,7 @@ module internal SqlQueries =
                         else { bound with Columns = List.map2 (fun (c: SqlIdentifier) (o: SqlOutput) -> { o with Name = c.Text }) cte.Columns bound.Columns }
                     // Its subqueries become joins here, once, so that every reference holds the same plan.
                     let bound =
-                        if not (LogicalPlanOps.containsSubqueries bound.Plan) then bound
+                        if not (t.HoldsSubqueries bound.Plan) then bound
                         else
                             let options: Passes.Decorrelation.Options = { Fresh = t.Fresh; SupportsAssertions = t.SupportsAssertions; CanonicalSlot = Passes.Decorrelation.slotsAlike (fun () -> t.Sources) }
                             match Passes.Decorrelation.tryPlan options bound.Plan with
@@ -1003,7 +1010,7 @@ module internal SqlQueries =
                 // A reference of its own: the CTE's plan, shared by every reference (see `unshareSelectingBranches` and
                 // `unshareSingle`), under fresh names.
                 let renamed = bound.Columns |> List.map (fun o -> o.Name, t.Fresh o.Name, o.Type)
-                let body = if LogicalPlanOps.containsSubqueries bound.Plan then bound.Plan else LogicalPlan.Shared(id, bound.Plan)
+                let body = if t.HoldsSubqueries bound.Plan then bound.Plan else LogicalPlan.Shared(id, bound.Plan)
                 let plan = LogicalPlan.Project(body, List.map2 (fun (_, fresh, _) (o: SqlOutput) -> fresh, col o.Internal) renamed bound.Columns)
                 plan, [ { Name = Some relationName; Columns = named renamed; IsItem = false } ]
             | None ->
@@ -1028,9 +1035,9 @@ module internal SqlQueries =
             // or holds a subquery, as common table expressions.
             let key = String.Join("|", SqlFormat.query query :: (env.Ctes |> List.map (fun (_, _, id) -> string id)))
             let readsOuter (plan: LogicalPlan) =
-                let rec go (p: LogicalPlan) =
-                    LogicalPlanOps.expressionsOf p |> List.exists ScalarExprOps.containsOuterColumn || LogicalPlanOps.getInputs p |> List.exists go
-                go plan
+                plan
+                |> LogicalPlanOps.sharedOnce (fun reads p ->
+                    LogicalPlanOps.expressionsOf p |> List.exists ScalarExprOps.containsOuterColumn || LogicalPlanOps.getInputs p |> List.exists reads)
             let bound =
                 match t.DerivedTables.TryGetValue key with
                 | true, (first, id) ->
@@ -1043,7 +1050,7 @@ module internal SqlQueries =
                     { first with Plan = plan; Columns = fresh }
                 | _ ->
                     let bound = bindQuery t env query
-                    if LogicalPlanOps.containsSubqueries bound.Plan || readsOuter bound.Plan then
+                    if t.HoldsSubqueries bound.Plan || readsOuter bound.Plan then
                         bound
                     else
                         let id = t.NextShared()
@@ -1507,6 +1514,7 @@ module internal SqlQueries =
 
     /// A FROM item as a node of its own.
     and private flatten (t: SqlTranslation) (env: SqlEnvironment) (ref: SqlTableRef) : FromNode =
+        Depth.check ()
         match extend t env ([], []) ref with
         | [ single ], [] -> single
         | items, conditions -> FromNode.Group(items, conditions)
@@ -1515,6 +1523,7 @@ module internal SqlQueries =
     /// merge into the group; USING joins are planned as written. A LATERAL query reads the rows of all the items before it,
     /// and takes them in.
     and private extend (t: SqlTranslation) (env: SqlEnvironment) (items: FromNode list, conditions: ScalarExpr list) (ref: SqlTableRef) : FromNode list * ScalarExpr list =
+        Depth.check ()
         let before = FromNode.Group(items, conditions)
         let onOf (nodes: FromNode list) (e: SqlExpr) = bindCondition t env (nodes |> List.collect relationsOf) "in a JOIN condition" e
         match ref with
@@ -1635,6 +1644,7 @@ module internal SqlQueries =
     /// A FROM item as a node of its own, which comes after `before`: a query that reads the rows of those items without the
     /// word LATERAL is refused with the word, not taken for one (a name mistyped would silently choose other rows).
     and private after (t: SqlTranslation) (env: SqlEnvironment) (before: FromNode) (ref: SqlTableRef) : FromNode =
+        Depth.check ()
         match ref with
         | SqlTableRef.Derived(query, alias, span) ->
             try
@@ -1675,6 +1685,7 @@ module internal SqlQueries =
     /// columns it reads allow); the others are returned. In a group every condition is joined or filtered, its
     /// equalities chosen as join keys item by item. An outer join takes conjuncts on the side whose rows it keeps.
     and private build (t: SqlTranslation) (node: FromNode) (outside: ScalarExpr list) : LogicalPlan * ScalarExpr list =
+        Depth.check ()
         match node with
         | FromNode.Leaf(plan, rs) ->
             let mine, rest = outside |> List.partition (within (relationColumns rs))
@@ -1689,6 +1700,7 @@ module internal SqlQueries =
                 if items.Length < 2 then -1
                 else
                     let rec leaves (n: FromNode) =
+                        Depth.check ()
                         match n with
                         | FromNode.Leaf(plan, _) -> [ plan ]
                         | FromNode.Group(members, _) -> members |> List.collect leaves
@@ -2263,6 +2275,7 @@ module internal SqlQueries =
         (optimize: SourceBinding array -> LogicalPlan -> struct (LogicalPlan * int array)) (text: string) (query: SqlQuery) : SqlPlan =
         let t = SqlTranslation(text, catalog, supportsAssertions, runsWindowFrames, marker, listTable, optimize)
         let bound = bindQuery t { Ctes = []; Outer = None; Barred = []; Later = []; Defining = None } query
+        LogicalPlanOps.expectDepth bound.Plan
         let seen = Dictionary<string, int>(StringComparer.OrdinalIgnoreCase)
         let names =
             bound.Columns

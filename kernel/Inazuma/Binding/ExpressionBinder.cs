@@ -27,17 +27,48 @@ internal sealed partial class ExpressionBinder(List<string> unsupported)
     public const int None = -1;
 
     /// <param name="Type">The type of the values (never a dictionary).</param>
-    /// <param name="Shown">What it holds, in the plan's own columns (for messages).</param>
+    /// <param name="Meaning">What it holds, in the plan's own columns (for messages).</param>
     /// <param name="Under">The branch outside of whose rows it holds no value to be read (null: it holds one for every row).</param>
     /// <param name="Digits">Of decimals: the most digits an unscaled value has, at most its type's.</param>
-    private sealed record Register(IArrowType Type, ScalarExpr Shown, Guard? Under, int Digits)
+    private sealed record Register(IArrowType Type, Meaning Meaning, Guard? Under, int Digits)
     {
+        public ScalarExpr Shown => Meaning.Shown;
+
         /// <summary>How its blocks store the values.</summary>
         public StorageType Storage => StorageTypes.InBlocks(Type);
     }
 
+    /// <summary>
+    /// What a register holds: <paramref name="holds"/>, over the first <paramref name="count"/> of <paramref name="registers"/>. It is put in the plan's own columns where a message asks for it: written out
+    /// for each part of an expression whose parts lie in one another, it would be as long as all of them together.
+    /// </summary>
+    private sealed class Meaning(ScalarExpr holds, List<Register> registers, int count)
+    {
+        private ScalarExpr? _shown;
+
+        /// <summary>One in the plan's own columns already. (Not looked through for registers: what is made of the values of a stage before is made of as many parts as there are ways to its columns.)</summary>
+        public static Meaning Of(ScalarExpr shown) => new(shown, [], 0) { _shown = shown };
+
+        public ScalarExpr Shown
+        {
+            get
+            {
+                if (_shown is { } known) return known;
+                // Those it is over first, the earliest first: none then goes down into another.
+                for (int r = 0; r < count; r++) registers[r].Meaning.Made();
+                return Made();
+            }
+        }
+
+        private ScalarExpr Made() => _shown ??= Over(holds, registers, count);
+    }
+
+    // An expression over registers in the plan's own columns.
+    private static ScalarExpr Over(ScalarExpr e, List<Register> registers, int count) => ScalarExprOps.substitute(
+        FuncConvert.FromFunc<string, FSharpOption<ScalarExpr>>(name => int.TryParse(name, out int r) && r < count ? registers[r].Shown : FSharpOption<ScalarExpr>.None), e);
+
     private readonly List<Register> _registers = [];
-    private readonly Dictionary<ScalarExpr, List<int>> _known = new(ExactExpressions.Instance); // over registers: an expression computed twice is computed once (again for rows of other branches)
+    private readonly Dictionary<ScalarExpr, List<int>> _known = new(new ExactExpressions()); // over registers: an expression computed twice is computed once (again for rows of other branches)
     private int _predicates;
 
     public List<Step> Steps { get; } = [];
@@ -244,10 +275,11 @@ internal sealed partial class ExpressionBinder(List<string> unsupported)
     /// <summary>The whole of <paramref name="e"/> as one program over registers, or null.</summary>
     private Lowered? Lower(ScalarExpr e)
     {
+        if (DepthOf(e) > 2 * MostNested) return null;
         LogicalSchema read = Schema(e);
         var schema = new Schema([.. read.Fields.Select(static f => new Field(f.Name, ((LogicalType.Arrow)f.DataType).arrowType, true))], null);
         // Only a boolean is a predicate: to the lowering of one, nulls of any type are the null outcome.
-        if (IrOps.InferType(read, e).Equals(LogicalTypes.Boolean))
+        if (LogicalTypeOf(e).Equals(LogicalTypes.Boolean))
         {
             if (FilterLowering.tryPredicate(schema, e) is not { } predicate || !Whole(predicate.Columns)) return null;
             int[] inputs = Inputs(predicate.Columns);
@@ -285,8 +317,10 @@ internal sealed partial class ExpressionBinder(List<string> unsupported)
     /// </summary>
     private Lowered? LowerWithin(ref ScalarExpr e, string node)
     {
-        if (Lower(e) is { } whole) return whole;
         int before = unsupported.Count;
+        if (DepthOf(e) > MostNested) e = Shallow(e, node);
+        if (unsupported.Count > before) return null;
+        if (Lower(e) is { } whole) return whole;
         if (SameScale(e, node) is { } aligned && Lower(aligned) is { } compared)
         {
             e = aligned;
@@ -312,6 +346,48 @@ internal sealed partial class ExpressionBinder(List<string> unsupported)
             if (Lower(e) is { } lowered) return lowered;
         }
         return null;
+    }
+
+    /// <summary>How deep the operations of one program lie in one another at most: it goes down them with the stack of whichever thread runs it, a block of values held at each.</summary>
+    private const int MostNested = 100;
+
+    private readonly Dictionary<ScalarExpr, int> _depths = new(ReferenceEqualityComparer.Instance);
+
+    private int DepthOf(ScalarExpr e)
+    {
+        if (e is ScalarExpr.Column or ScalarExpr.Literal) return 1;
+        if (_depths.TryGetValue(e, out int known)) return known;
+        int depth = 0;
+        foreach (ScalarExpr part in ScalarExprOps.children(e)) depth = Math.Max(depth, DepthOf(part));
+        return _depths[e] = depth + 1;
+    }
+
+    /// <summary><paramref name="e"/> no deeper than one program may be, as far as its operators go: what lies deeper is computed into registers first, but for conditions joined by AND or OR, which are paired anew.</summary>
+    private ScalarExpr Shallow(ScalarExpr e, string node)
+    {
+        if (e is ScalarExpr.Binary { op: var op } && (op.IsAnd || op.IsOr))
+        {
+            List<ScalarExpr> joined = [];
+            Stack<ScalarExpr> left = new([e]);
+            while (left.TryPop(out ScalarExpr? part))
+            {
+                if (part is ScalarExpr.Binary b && b.op.Equals(op))
+                {
+                    left.Push(b.right);
+                    left.Push(b.left);
+                }
+                else joined.Add(part);
+            }
+            e = Paired(0, joined.Count);
+
+            ScalarExpr Paired(int start, int count) => count == 1 ? joined[start] : ScalarExpr.NewBinary(op, Paired(start, count / 2), Paired(start + count / 2, count - count / 2));
+        }
+        return DepthOf(e) > MostNested ? Within(e, MostNested) : e;
+
+        ScalarExpr Within(ScalarExpr whole, int room) => whole is not ScalarExpr.Binary ? whole : ScalarExprOps.mapChildren(FuncConvert.FromFunc<ScalarExpr, ScalarExpr>(part =>
+            DepthOf(part) < room ? part
+            : room > 1 && part is ScalarExpr.Binary ? Within(part, room - 1)
+            : Bind(part, node) is var r and not None ? Name(r) : part), whole);
     }
 
     /// <summary><c>l XOR r</c> as <c>(l OR r) AND NOT (l AND r)</c> (null where either is), or null for another expression.</summary>
@@ -482,13 +558,16 @@ internal sealed partial class ExpressionBinder(List<string> unsupported)
 
     private int Add(IArrowType type, ScalarExpr holds, Guard? under, int digits = 0)
     {
-        _registers.Add(new(type, Shown(holds), under, type is Decimal128Type d ? Math.Clamp(digits, 1, d.Precision) : 0));
+        return Add(type, new Meaning(holds, _registers, _registers.Count), under, digits);
+    }
+
+    private int Add(IArrowType type, Meaning meaning, Guard? under, int digits)
+    {
+        _registers.Add(new(type, meaning, under, type is Decimal128Type d ? Math.Clamp(digits, 1, d.Precision) : 0));
         return _registers.Count - 1;
     }
 
-    // An expression over registers in the plan's own columns.
-    private ScalarExpr Shown(ScalarExpr e) => ScalarExprOps.substitute(
-        FuncConvert.FromFunc<string, FSharpOption<ScalarExpr>>(name => int.TryParse(name, out int r) && r < _registers.Count ? _registers[r].Shown : FSharpOption<ScalarExpr>.None), e);
+    private ScalarExpr Shown(ScalarExpr e) => Over(e, _registers, _registers.Count);
 
     private void Refuse(ScalarExpr e, string node)
     {

@@ -30,7 +30,7 @@ internal sealed partial class PlanBinder
         if (!leftMay || rightMay) right = Node(facing.right);
         if (left is null || right is null) return null;
         int merged = _merged;
-        Bound? rows = Join(facing, left, right);
+        Bound? rows = Join(facing, ToGoOn(left), ToGoOn(right));
         // With the right side turned the rows are in the left one's order still, which is told of the node the plan has. With the left one turned they are not.
         if (_merged > merged && facing != join && ReferenceEquals(facing.left, join.left)) _orders.Keeps(join);
         return rows;
@@ -179,7 +179,7 @@ internal sealed partial class PlanBinder
         // Whether it is merged depends on the join and what is beneath it alone: what is told of it (RowOrders.Keeps) holds wherever the node stands.
         Bound? Merging(List<int> ofLeft, List<int> ofRight)
         {
-            if (!_merge || HoldsShared(join.left) || HoldsShared(join.right)) return null;
+            if (!_merge || HoldsShared(join.left) || HoldsShared(join.right) || Within(left.Draft) >= MostWithin || Within(right.Draft) >= MostWithin) return null;
             MergeKey[] keys = _orders.Merge(join, out int leftSlot, out int rightSlot);
             if (keys.Length == 0) return null;
             string?[] leftNames = [.. join.leftOn.Select(k => _orders.KeyColumn(join.left, k))], rightNames = [.. join.rightOn.Select(k => _orders.KeyColumn(join.right, k))];
@@ -292,7 +292,13 @@ internal sealed partial class PlanBinder
     };
 
     /// <summary>Whether a subplan that several nodes read is among the nodes of <paramref name="plan"/>: its stage is not one to run for one reader alone.</summary>
-    private bool HoldsShared(LogicalPlan plan) => plan is LogicalPlan.Shared shared && _uses[shared.id] > 1 || LogicalPlanOps.getInputs(plan).Any(HoldsShared);
+    private bool HoldsShared(LogicalPlan plan)
+    {
+        if (_holdsShared.TryGetValue(plan, out bool known)) return known;
+        return _holdsShared[plan] = plan is LogicalPlan.Shared shared && _uses[shared.id] > 1 || LogicalPlanOps.getInputs(plan).Any(HoldsShared);
+    }
+
+    private readonly Dictionary<LogicalPlan, bool> _holdsShared = new(ReferenceEqualityComparer.Instance);
 
     /// <summary>How rows are sorted by a column an order is said of: its nulls first where the order says they are not last.</summary>
     private static SortKey KeyOf(bool descending, FSharpValueOption<bool> nullsLast) => new(descending, nullsLast.IsSome && !nullsLast.Value);

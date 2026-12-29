@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Inazuma.Execution;
@@ -124,7 +125,7 @@ internal sealed class RecursiveBatchSource : IBatchSource
 
         private async ValueTask<RecordBatch?> ReadAsync(bool async, CancellationToken cancellationToken)
         {
-            Depth.check(); // (one that starts from another reads it from here)
+            if (!RuntimeHelpers.TryEnsureSufficientExecutionStack()) throw Depth.tooDeep(); // (one that starts from another reads it from here)
             try
             {
                 while (true)

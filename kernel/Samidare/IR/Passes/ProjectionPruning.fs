@@ -7,7 +7,7 @@ open Kaminari.Samidare.IR
 module internal ProjectionPruning =
 
     /// Collapses consecutive projections: Project(Project(input, p1), p2) -> Project(input, p2 ∘ p1)
-    let rec prune (plan: LogicalPlan) : LogicalPlan =
+    let private prune (prune: LogicalPlan -> LogicalPlan) (plan: LogicalPlan) : LogicalPlan =
         match plan with
         // 1. Double Project Collapsing
         | LogicalPlan.Project(LogicalPlan.Project(innerInput, innerProjs), outerProjs) ->
@@ -78,5 +78,5 @@ module internal ProjectionPruning =
 
     /// Entry point for Projection Pruning pass.
     let apply (plan: LogicalPlan) : LogicalPlan =
-        prune plan
+        LogicalPlanOps.sharedOnce prune plan
 

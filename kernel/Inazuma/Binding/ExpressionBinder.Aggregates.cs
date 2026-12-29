@@ -197,20 +197,20 @@ internal sealed partial class ExpressionBinder
     }
 
     /// <summary>A register for what an aggregate of the stage before gives.</summary>
-    public int Column(Aggregate aggregate) => Add(aggregate.Type, aggregate.Shown, null,
+    public int Column(Aggregate aggregate) => Add(aggregate.Type, Meaning.Of(aggregate.Shown), null,
         aggregate.Kind.IsSum || aggregate.Kind.IsSumOrNull ? Math.Min(DecimalMath.MaxDigits, aggregate.Digits + SumDigits) : aggregate.Digits);
 
     /// <summary>A register for the values of a register of the stage before.</summary>
     public int Column(ExpressionBinder before, int register)
     {
         Register r = before._registers[register];
-        return Add(r.Type, r.Shown, null, r.Digits);
+        return Add(r.Type, r.Meaning, null, r.Digits);
     }
 
     /// <summary>The same for a column that comes from two pipelines, as <paramref name="type"/>, which holds the values of both.</summary>
     public int Column(ExpressionBinder one, int register, ExpressionBinder other, int second, IArrowType type)
     {
         Register a = one._registers[register], b = other._registers[second];
-        return Add(type, a.Shown, null, Math.Max(a.Digits, b.Digits));
+        return Add(type, a.Meaning, null, Math.Max(a.Digits, b.Digits));
     }
 }

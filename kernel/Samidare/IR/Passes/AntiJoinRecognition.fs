@@ -75,7 +75,7 @@ module internal AntiJoinRecognition =
         else
             recognize (expressions |> List.map ScalarExprOps.collectColumns |> Set.unionMany) input
 
-    let rec private rewrite (node: LogicalPlan) : LogicalPlan =
+    let private rewrite (rewrite: LogicalPlan -> LogicalPlan) (node: LogicalPlan) : LogicalPlan =
         match LogicalPlanOps.mapInputs rewrite node with
         | LogicalPlan.GroupBy(input, keys, aggs, having, maintainOrder) as grouped ->
             let expressions = keys @ List.map snd aggs @ Option.toList having
@@ -89,4 +89,4 @@ module internal AntiJoinRecognition =
         | LogicalPlan.Join _ as join -> sinkFilteringJoin join
         | other -> other
 
-    let apply (plan: LogicalPlan) : LogicalPlan = rewrite plan
+    let apply (plan: LogicalPlan) : LogicalPlan = LogicalPlanOps.sharedOnce rewrite plan

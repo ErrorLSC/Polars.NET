@@ -6,6 +6,7 @@ using Kaminari.Samidare.IR;
 using Kaminari.Sazanami.Arrow.Compute;
 using Kaminari.Sazanami.Expressions;
 using Kaminari.Sazanami.Kernels;
+using Microsoft.FSharp.Core;
 
 namespace Kaminari.Inazuma.Binding;
 
@@ -19,7 +20,7 @@ internal sealed partial class ExpressionBinder
     /// </summary>
     private sealed record Guard(ScalarExpr Test, bool When, Guard? Outer)
     {
-        public bool Equals(Guard? other) => other is not null && When == other.When && ExactExpressions.Instance.Equals(Test, other.Test) && Equals(Outer, other.Outer);
+        public bool Equals(Guard? other) => other is not null && When == other.When && ExactExpressions.AreEqual(Test, other.Test) && Equals(Outer, other.Outer);
 
         public override int GetHashCode() => HashCode.Combine(Test, When, Outer);
 
@@ -53,7 +54,18 @@ internal sealed partial class ExpressionBinder
     private static bool IsExact(IArrowType? type) => type is Decimal128Type { Scale: >= 0 } or IntegerType;
 
     /// <summary>The type of an expression over registers.</summary>
-    private IArrowType? TypeOf(ScalarExpr e) => IrOps.InferType(Schema(e), e) is LogicalType.Arrow { arrowType: var type } ? type : null;
+    private IArrowType? TypeOf(ScalarExpr e) => LogicalTypeOf(e) is LogicalType.Arrow { arrowType: var type } ? type : null;
+
+    /// <summary>The type of an expression over registers, found once for each of its parts: who binds a sum of thousands asks for that of every sum within it, again and again.</summary>
+    private LogicalType LogicalTypeOf(ScalarExpr e)
+    {
+        if (e is ScalarExpr.Column c) return LogicalType.NewArrow(TypeOf(Number(c.name)));
+        if (_types.TryGetValue(e, out LogicalType? known)) return known;
+        return _types[e] = SchemaInference.inferScalarTypeKnown(_arithmetic, Schema(e), e);
+    }
+
+    private readonly Dictionary<ScalarExpr, LogicalType> _types = new(ReferenceEqualityComparer.Instance);
+    private readonly FSharpRef<Dictionary<ScalarExpr, LogicalType>> _arithmetic = new(null!); // of the parts it went through (a register's type is what it is)
 
     /// <summary>The register of a decimal computation or of a cast that checks its values; null for another expression.</summary>
     private int? Checked(ScalarExpr e, string node)

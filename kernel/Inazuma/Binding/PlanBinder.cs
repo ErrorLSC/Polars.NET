@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.TypeSystem;
@@ -64,7 +65,18 @@ internal sealed partial class PlanBinder
         public bool OwnsWindows { get; set; }
 
         /// <summary>The pipelines whose rows it takes, one after another (none: rows enter the stage at it).</summary>
-        public Draft[] Inputs { get; set; } = [];
+        public Draft[] Inputs
+        {
+            get;
+            set
+            {
+                field = value;
+                Behind = value.Length == 0 ? 0 : 1 + value.Max(static d => d.Behind);
+            }
+        } = [];
+
+        /// <summary>How many pipelines lie before it in its stage, one behind another: each runs within the call of the one that gives it its rows.</summary>
+        public int Behind { get; private set; }
 
         /// <summary>When another takes its rows: the registers it reads as its columns.</summary>
         public int[] Given { get; set; } = [];
@@ -144,6 +156,7 @@ internal sealed partial class PlanBinder
     private readonly RowOrders _orders;
     private readonly bool _merge, _group, _threads;
     private int _merged, _grouped, _numbered;
+    private int _limited; // the limits the stages being made lie behind, one within another
     private readonly Dictionary<LogicalPlan, int> _sharedInputs = new(ReferenceEqualityComparer.Instance); // the nodes that are the input of a Shared subplan, with its id
     private readonly HashSet<LogicalPlan> _leftOut = new(ReferenceEqualityComparer.Instance); // the sorts of rows that come in their order as it is
 
@@ -231,9 +244,10 @@ internal sealed partial class PlanBinder
     private Stage[] Stages(Draft last, int[] result)
     {
         // Each after those it gets rows from or probes; what nobody reads (beneath a limit of no rows, say) is not among them.
-        if (_threads) CutLimits(last);
+        if (_threads && _limited < MostWithin) CutLimits(last);
         List<Draft> drafts = Reached(last);
         Draft[] ends = [.. drafts.Where(d => d.Sink is not null || d == last)];
+        Dictionary<Draft, int> stageOf = ends.Index().ToDictionary(static e => e.Item, static e => e.Index);
         // From the last back: each computes what those behind it read.
         Dictionary<Draft, HashSet<int>> read = ends.ToDictionary(static d => d, static _ => (HashSet<int>)[]);
         Dictionary<Draft, StageSink?> sinks = [];
@@ -256,7 +270,7 @@ internal sealed partial class PlanBinder
                 {
                     int[] built = join.Joins ? [.. taken.Where(o => o >= draft.Given.Length).Select(o => o - draft.Given.Length)] : [];
                     read[build].UnionWith(built);
-                    probe = join with { Table = ends.IndexOf(build), Built = built, Referred = Referred([.. built.Select(o => o + draft.Given.Length)]) };
+                    probe = join with { Table = stageOf[build], Built = built, Referred = Referred([.. built.Select(o => o + draft.Given.Length)]) };
                 }
                 // What is made of a row comes behind the row's columns, where it is read.
                 many = draft.Many?.Taken([.. taken.Where(o => o >= draft.Given.Length).Select(o => o - draft.Given.Length)]);
@@ -269,25 +283,28 @@ internal sealed partial class PlanBinder
                 sinks[draft] = draft.Sink?.Pruned(read[draft]);
                 output = sinks[draft]?.Inputs ?? result;
             }
-            foreach (var (step, build) in draft.Kept) step.Table = ends.IndexOf(build);
-            Pipeline pipeline = draft.Pipeline(output, draft.Reads is null ? -1 : ends.IndexOf(draft.Reads), probe, many) with { Referred = referred };
+            foreach (var (step, build) in draft.Kept) step.Table = stageOf[build];
+            Pipeline pipeline = draft.Pipeline(output, draft.Reads is null ? -1 : stageOf[draft.Reads], probe, many) with { Referred = referred };
             if (draft.Merge is { } merge) pipeline = pipeline with { Entry = Merged(merge, pipeline) };
             if (draft.Grouped is { } grouped) pipeline = pipeline with { Entry = Grouped(grouped, pipeline) };
             if (draft.Turned is { } turned) pipeline = pipeline with { Entry = Turned(turned, pipeline) };
             if (draft.Limited is { } limited)
             {
                 int[] given = [.. pipeline.Given.Select(static c => c.Register)];
+                _limited++;
                 pipeline = pipeline with { Entry = new LimitedInput(Stages(limited, given), SchemaOf(limited, given)) };
+                _limited--;
             }
             if (draft.Reads is not null) read[draft.Reads].UnionWith(pipeline.Columns.Select(static c => c.Ordinal).Where(static o => o != SourceColumn.RowNumber));
             foreach (Draft input in draft.Inputs) next.Add(input, draft);
             pipelines.Add(draft, pipeline);
         }
+        ILookup<Draft, Draft> ofEnd = drafts.ToLookup(End);
         return [.. ends.Select(StageOf)];
 
         Stage StageOf(Draft end)
         {
-            Draft[] own = [.. drafts.Where(d => End(d) == end)];
+            Draft[] own = [.. ofEnd[end]];
             return new([.. own.Select(Placed)], sinks[end]);
 
             Pipeline Placed(Draft draft)
@@ -343,6 +360,8 @@ internal sealed partial class PlanBinder
     }
 
     /// <summary>The rows of a node, its steps added after its input's; null below a node that is not supported.</summary>
+    // (Optimized from the first call: unoptimized its frame takes kilobytes, and a plan of a thousand set operations is as many of them deep. Run once a node, it has no use for a profile.)
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private Bound? Node(LogicalPlan plan)
     {
         Depth.check();
@@ -427,7 +446,7 @@ internal sealed partial class PlanBinder
             {
                 var (left, right) = (Node(union.left), Node(union.right));
                 if (left is null || right is null) return null;
-                Bound both = Union(left, right, IrOps.InferSchema(plan));
+                Bound both = Union(ToGoOn(left), ToGoOn(right), IrOps.InferSchema(plan));
                 return union.isAll ? both : Distinct(both, null, DistinctKeep.First, inOrder: true);
             }
 
@@ -592,6 +611,12 @@ internal sealed partial class PlanBinder
     /// <summary>The rows gathered in order, to be read again or numbered.</summary>
     private Bound Kept(Bound rows) => Behind(rows, new KeepSink(Columns(rows)));
 
+    /// <summary>The most pipelines a stage has behind one another (<see cref="Draft.Behind"/>).</summary>
+    private const int MostBehind = 64;
+
+    /// <summary>The rows for another pipeline to take: gathered first where that would lie behind too many already.</summary>
+    private Bound ToGoOn(Bound rows) => rows.Draft.Behind >= MostBehind ? Kept(rows) : rows;
+
     /// <summary>The rows of a subplan several nodes read: computed once, by a stage of its own (a sort's or an aggregation's, when that is the last of it), and read by each.</summary>
     private Bound? Shared(int id, LogicalPlan input)
     {
@@ -692,6 +717,7 @@ internal sealed partial class PlanBinder
             _unsupported.Add($"Explode: of {explode.columns.Length} columns at once");
             return null;
         }
+        input = ToGoOn(input);
         string name = explode.columns.Head;
         int lists = input.Scope.Find(name);
         IArrowType? item = lists == ExpressionBinder.None ? null : input.Expressions.TypeOf(lists) switch
@@ -723,6 +749,7 @@ internal sealed partial class PlanBinder
     /// </summary>
     private Bound? Unpivot(LogicalPlan.Unpivot unpivot, Bound input)
     {
+        input = ToGoOn(input);
         int refused = _unsupported.Count;
         List<(string Name, IArrowType Type, UnpivotCells Cells)> made = [];
         foreach (var (name, values) in unpivot.cells)

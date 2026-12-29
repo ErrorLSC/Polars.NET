@@ -28,7 +28,7 @@ type LogicalPlanOptimizerTests() =
         let innerLimit = LogicalPlan.Limit(dummyScan, 10L, 20u)
         let outerLimit = LogicalPlan.Limit(innerLimit, 5L, 8u)
 
-        let fused = SortSliceFusion.fuseLimit outerLimit
+        let fused = SortSliceFusion.apply outerLimit
 
         match fused with
         | LogicalPlan.Limit(LogicalPlan.Scan _, offset, count) ->
@@ -40,7 +40,7 @@ type LogicalPlanOptimizerTests() =
     [<Fact>]
     member _.``SortSliceFusion eliminates identity slice``() =
         let identityLimit = LogicalPlan.Limit(dummyScan, 0L, UInt32.MaxValue)
-        let fused = SortSliceFusion.fuseLimit identityLimit
+        let fused = SortSliceFusion.apply identityLimit
 
         match fused with
         | LogicalPlan.Scan _ -> ()

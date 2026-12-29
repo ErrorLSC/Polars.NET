@@ -33,7 +33,7 @@ internal sealed partial class PlanBinder
             public Dictionary<FSharpList<LiteralValue>, int> Numbers { get; } = [];
 
             /// <summary>The numbers each value is asked for by.</summary>
-            public Dictionary<ScalarExpr, SortedSet<int>> AskedBy { get; } = new(ExactExpressions.Instance);
+            public Dictionary<ScalarExpr, SortedSet<int>> AskedBy { get; } = new(new ExactExpressions());
 
             public int? Register { get; set; }
             public bool IsUsed { get; set; }

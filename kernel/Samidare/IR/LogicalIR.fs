@@ -117,18 +117,55 @@ type LiteralValue =
             | :? Guid as g -> Some(LiteralValue.Guid g)
             | _ -> None
 
+/// Threads whose stack is large, each for one call: see Depth.guarded.
+[<AbstractClass; Sealed>]
+type internal LargeStacks private () =
+
+    [<ThreadStatic; DefaultValue>]
+    static val mutable private isOnOne: bool
+
+    static member IsOnOne : bool = LargeStacks.isOnOne
+
+    /// `run` on such a thread, waited for; what it throws is thrown here.
+    static member Run(run: unit -> 'T) : 'T =
+        let outcome = [| Unchecked.defaultof<'T> |]
+        let failure: System.Runtime.ExceptionServices.ExceptionDispatchInfo array = [| null |]
+        let body () =
+            LargeStacks.isOnOne <- true
+            try
+                outcome.[0] <- run ()
+            with e ->
+                failure.[0] <- System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture e
+        let thread = System.Threading.Thread(body, LargeStacks.Bytes, IsBackground = true, Name = "deep query")
+        thread.Start()
+        thread.Join()
+        if not (isNull failure.[0]) then failure.[0].Throw()
+        outcome.[0]
+
+    /// Eight times what a program's first thread has, for some twenty thousand queries within queries. (Memory is taken as it is used.)
+    static member private Bytes = 64 <<< 20
+
 /// How deep a plan or an expression may be: as deep as the stack of the thread that works on it is.
 module Depth =
 
     /// Called by what goes down a tree by calling itself: fails while there is stack left for it (InsufficientExecutionStackException), where a deeper call would end the process.
     let inline check () = System.Runtime.CompilerServices.RuntimeHelpers.EnsureSufficientExecutionStack()
 
-    /// `run`, a tree too deep for the stack told as that.
+    /// What is told of a tree too deep for the stack.
+    let tooDeep () : exn =
+        NotSupportedException "The query is too deep: a great many of its parts hang on one another (conditions joined by AND or OR, sums, set operations, queries within queries). Split it, or give many values as a list or a table (x IN @values)."
+
+    /// `run`, once more on a thread with a large stack where that of the caller's does not hold it (a program's first thread has 8 MB on Linux, 1 on Windows; others less), and a tree too deep for that told as such.
+    /// (What `run` changes outside of itself it is to change twice alike, and a cache of the thread's it is to open itself.)
     let guarded (run: unit -> 'T) : 'T =
         try
-            run ()
+            if LargeStacks.IsOnOne then run ()
+            else
+                try
+                    run ()
+                with :? InsufficientExecutionStackException -> LargeStacks.Run run
         with :? InsufficientExecutionStackException ->
-            raise (NotSupportedException "The query is too deep: a great many of its parts hang on one another (conditions joined by AND or OR, sums, set operations, queries within queries). Split it, or give many values as a list or a table (x IN @values).")
+            raise (tooDeep ())
 
 /// Binary operations supported in ScalarExpr
 [<RequireQualifiedAccess>]
@@ -1432,7 +1469,10 @@ and LogicalAsOfJoinSpec =
 /// Pure relational algebra logical plan tree. Every backend implements the semantics stated here and in
 /// IR/SEMANTICS.md; the conformance tests check them on each backend.
 /// Rows are ordered: a node keeps its input's order unless stated otherwise.
-and [<RequireQualifiedAccess>] LogicalPlan =
+///
+/// Two plans are equal when their nodes are, field by field; the same object is equal to itself without a look at it. (Plans hold Shared
+/// subplans that others hold again: compared or hashed at each of its readers, one deep in a query is come upon by any number of ways.)
+and [<RequireQualifiedAccess; CustomEquality; NoComparison>] LogicalPlan =
     | Scan of source: LogicalPlanSource * schema: LogicalSchema
     /// Keeps the rows whose predicate is true; a null predicate drops the row, as false does.
     | Filter of input: LogicalPlan * predicate: ScalarExpr
@@ -1500,6 +1540,67 @@ and [<RequireQualifiedAccess>] LogicalPlan =
     /// equal. Only a complete optimized plan holds Shared nodes; grafting a plan into another unwraps them.
     | Shared of id: int * input: LogicalPlan
     | Empty of schema: LogicalSchema
+
+    member this.Equals(other: LogicalPlan) : bool =
+        obj.ReferenceEquals(this, other)
+        || (Depth.check ()
+            match this with
+            | LogicalPlan.Scan(source, schema) -> (match other with LogicalPlan.Scan(source', schema') -> source = source' && schema = schema' | _ -> false)
+            | LogicalPlan.Filter(input, predicate) -> (match other with LogicalPlan.Filter(input', predicate') -> predicate = predicate' && input.Equals input' | _ -> false)
+            | LogicalPlan.Project(input, projections) -> (match other with LogicalPlan.Project(input', projections') -> projections = projections' && input.Equals input' | _ -> false)
+            | LogicalPlan.WithColumns(input, columns) -> (match other with LogicalPlan.WithColumns(input', columns') -> columns = columns' && input.Equals input' | _ -> false)
+            | LogicalPlan.Join(left, right, leftOn, rightOn, how, suffix, coalesce, nullsEqual, maintainOrder) -> (match other with LogicalPlan.Join(left', right', leftOn', rightOn', how', suffix', coalesce', nullsEqual', maintainOrder') -> leftOn = leftOn' && rightOn = rightOn' && how = how' && suffix = suffix' && coalesce = coalesce' && nullsEqual = nullsEqual' && maintainOrder = maintainOrder' && left.Equals left' && right.Equals right' | _ -> false)
+            | LogicalPlan.JoinAsOf(left, right, spec) -> (match other with LogicalPlan.JoinAsOf(left', right', spec') -> spec = spec' && left.Equals left' && right.Equals right' | _ -> false)
+            | LogicalPlan.Lateral(left, scope, right, keepsUnmatched, suffix) -> (match other with LogicalPlan.Lateral(left', scope', right', keepsUnmatched', suffix') -> scope = scope' && keepsUnmatched = keepsUnmatched' && suffix = suffix' && left.Equals left' && right.Equals right' | _ -> false)
+            | LogicalPlan.GroupBy(input, keys, aggs, having, maintainOrder) -> (match other with LogicalPlan.GroupBy(input', keys', aggs', having', maintainOrder') -> keys = keys' && aggs = aggs' && having = having' && maintainOrder = maintainOrder' && input.Equals input' | _ -> false)
+            | LogicalPlan.GroupingSets(input, spec) -> (match other with LogicalPlan.GroupingSets(input', spec') -> spec = spec' && input.Equals input' | _ -> false)
+            | LogicalPlan.Sort(input, orderings) -> (match other with LogicalPlan.Sort(input', orderings') -> orderings = orderings' && input.Equals input' | _ -> false)
+            | LogicalPlan.Limit(input, offset, count) -> (match other with LogicalPlan.Limit(input', offset', count') -> offset = offset' && count = count' && input.Equals input' | _ -> false)
+            | LogicalPlan.Distinct(input, subset, keep, maintainOrder) -> (match other with LogicalPlan.Distinct(input', subset', keep', maintainOrder') -> subset = subset' && keep = keep' && maintainOrder = maintainOrder' && input.Equals input' | _ -> false)
+            | LogicalPlan.Explode(input, columns, emptyAsNull, keepNulls) -> (match other with LogicalPlan.Explode(input', columns', emptyAsNull', keepNulls') -> columns = columns' && emptyAsNull = emptyAsNull' && keepNulls = keepNulls' && input.Equals input' | _ -> false)
+            | LogicalPlan.Unpivot(input, index, cells) -> (match other with LogicalPlan.Unpivot(input', index', cells') -> index = index' && cells = cells' && input.Equals input' | _ -> false)
+            | LogicalPlan.Union(left, right, isAll) -> (match other with LogicalPlan.Union(left', right', isAll') -> isAll = isAll' && left.Equals left' && right.Equals right' | _ -> false)
+            | LogicalPlan.WithRowIndex(input, name, offset) -> (match other with LogicalPlan.WithRowIndex(input', name', offset') -> name = name' && offset = offset' && input.Equals input' | _ -> false)
+            | LogicalPlan.Rename(input, existingNames, newNames) -> (match other with LogicalPlan.Rename(input', existingNames', newNames') -> existingNames = existingNames' && newNames = newNames' && input.Equals input' | _ -> false)
+            | LogicalPlan.Reverse(input) -> (match other with LogicalPlan.Reverse(input') -> input.Equals input' | _ -> false)
+            | LogicalPlan.SkipLast(input, count) -> (match other with LogicalPlan.SkipLast(input', count') -> count = count' && input.Equals input' | _ -> false)
+            | LogicalPlan.HorizontalConcat(inputs) -> (match other with LogicalPlan.HorizontalConcat(inputs') -> inputs = inputs' | _ -> false)
+            | LogicalPlan.Shared(id, input) -> (match other with LogicalPlan.Shared(id', input') -> id = id' && input.Equals input' | _ -> false)
+            | LogicalPlan.Empty(schema) -> (match other with LogicalPlan.Empty(schema') -> schema = schema' | _ -> false))
+
+    override this.Equals(other: obj) : bool =
+        match other with
+        | :? LogicalPlan as other -> this.Equals other
+        | _ -> false
+
+    override this.GetHashCode() : int =
+        Depth.check ()
+        match this with
+        | LogicalPlan.Scan(source, schema) -> HashCode.Combine(0, hash source, hash schema)
+        | LogicalPlan.Filter(input, predicate) -> HashCode.Combine(1, input.GetHashCode(), hash predicate)
+        | LogicalPlan.Project(input, projections) -> HashCode.Combine(2, input.GetHashCode(), hash projections)
+        | LogicalPlan.WithColumns(input, columns) -> HashCode.Combine(3, input.GetHashCode(), hash columns)
+        | LogicalPlan.Join(left, right, leftOn, rightOn, how, suffix, coalesce, nullsEqual, maintainOrder) -> HashCode.Combine(4, left.GetHashCode(), right.GetHashCode(), hash leftOn, hash rightOn, hash how, hash suffix, HashCode.Combine(hash coalesce, hash nullsEqual, hash maintainOrder))
+        | LogicalPlan.JoinAsOf(left, right, spec) -> HashCode.Combine(5, left.GetHashCode(), right.GetHashCode(), hash spec)
+        | LogicalPlan.Lateral(left, scope, right, keepsUnmatched, suffix) -> HashCode.Combine(6, left.GetHashCode(), hash scope, right.GetHashCode(), hash keepsUnmatched, hash suffix)
+        | LogicalPlan.GroupBy(input, keys, aggs, having, maintainOrder) -> HashCode.Combine(7, input.GetHashCode(), hash keys, hash aggs, hash having, hash maintainOrder)
+        | LogicalPlan.GroupingSets(input, spec) -> HashCode.Combine(8, input.GetHashCode(), hash spec)
+        | LogicalPlan.Sort(input, orderings) -> HashCode.Combine(9, input.GetHashCode(), hash orderings)
+        | LogicalPlan.Limit(input, offset, count) -> HashCode.Combine(10, input.GetHashCode(), hash offset, hash count)
+        | LogicalPlan.Distinct(input, subset, keep, maintainOrder) -> HashCode.Combine(11, input.GetHashCode(), hash subset, hash keep, hash maintainOrder)
+        | LogicalPlan.Explode(input, columns, emptyAsNull, keepNulls) -> HashCode.Combine(12, input.GetHashCode(), hash columns, hash emptyAsNull, hash keepNulls)
+        | LogicalPlan.Unpivot(input, index, cells) -> HashCode.Combine(13, input.GetHashCode(), hash index, hash cells)
+        | LogicalPlan.Union(left, right, isAll) -> HashCode.Combine(14, left.GetHashCode(), right.GetHashCode(), hash isAll)
+        | LogicalPlan.WithRowIndex(input, name, offset) -> HashCode.Combine(15, input.GetHashCode(), hash name, hash offset)
+        | LogicalPlan.Rename(input, existingNames, newNames) -> HashCode.Combine(16, input.GetHashCode(), hash existingNames, hash newNames)
+        | LogicalPlan.Reverse(input) -> HashCode.Combine(17, input.GetHashCode())
+        | LogicalPlan.SkipLast(input, count) -> HashCode.Combine(18, input.GetHashCode(), hash count)
+        | LogicalPlan.HorizontalConcat(inputs) -> HashCode.Combine(19, hash inputs)
+        | LogicalPlan.Shared(id, _) -> HashCode.Combine(20, id)
+        | LogicalPlan.Empty(schema) -> HashCode.Combine(21, hash schema)
+
+    interface IEquatable<LogicalPlan> with
+        member this.Equals other = this.Equals other
 
 /// A table source that can read less when told which rows the query keeps: a table format kernel skips files or
 /// partitions whose statistics rule the rows out. The filter is a hint, never a promise to filter: the plan keeps

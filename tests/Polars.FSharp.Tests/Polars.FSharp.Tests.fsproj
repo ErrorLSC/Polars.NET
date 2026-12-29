@@ -50,6 +50,7 @@
     <Compile Include="GroupOrderRelaxationTests.fs" />
     <Compile Include="KnownOrderTests.fs" />
     <Compile Include="CommonSubplanSharingTests.fs" />
+    <Compile Include="PlanEqualityTests.fs" />
     <Compile Include="PredicatePushdownTests.fs" />
     <Compile Include="JoinReorderingTests.fs" />
     <Compile Include="SemiJoinReductionTests.fs" />

@@ -9,14 +9,34 @@ namespace Kaminari.Inazuma.Binding;
 /// </summary>
 internal sealed class ExactExpressions : IEqualityComparer<ScalarExpr>
 {
-    public static ExactExpressions Instance { get; } = new();
+    private readonly Dictionary<ScalarExpr, int> _hashes = new(ReferenceEqualityComparer.Instance);
+
 
     /// <summary>The parts of an expression that are written out in a message at most.</summary>
     private const int MostParts = 200;
 
-    public bool Equals(ScalarExpr? x, ScalarExpr? y) => ReferenceEquals(x, y) || x is not null && y is not null && x.Equals(y) && SameLiterals(x, y);
+    public bool Equals(ScalarExpr? x, ScalarExpr? y) => AreEqual(x, y);
 
-    public int GetHashCode(ScalarExpr e) => e.GetHashCode();
+    public static bool AreEqual(ScalarExpr? x, ScalarExpr? y) => ReferenceEquals(x, y) || x is not null && y is not null && x.Equals(y) && SameLiterals(x, y);
+
+    /// <summary>A node's own, with those of its parts, each made once: whoever asks for every part of an expression goes through it once, not once for each.</summary>
+    public int GetHashCode(ScalarExpr e)
+    {
+        if (_hashes.TryGetValue(e, out int known)) return known;
+        HashCode hash = new();
+        hash.Add(e.Tag);
+        switch (e)
+        {
+            case ScalarExpr.Column c: hash.Add(c.name); break;
+            case ScalarExpr.Literal l: hash.Add(l.value); break;
+            case ScalarExpr.Binary b: hash.Add(b.op.Tag); break;
+            case ScalarExpr.Unary u: hash.Add(u.op.Tag); break;
+            case ScalarExpr.Function f: hash.Add(f.func); break;
+            case ScalarExpr.Cast cast: hash.Add(cast.targetType); break;
+        }
+        foreach (ScalarExpr part in ScalarExprOps.children(e)) hash.Add(GetHashCode(part));
+        return _hashes[e] = hash.ToHashCode();
+    }
 
     // Of two expressions that are equal but for their literals.
     private static bool SameLiterals(ScalarExpr x, ScalarExpr y)

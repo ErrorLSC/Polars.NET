@@ -458,14 +458,15 @@ module internal JoinReordering =
         }
 
     /// Whether every table beneath `plan` says how many rows it has: else a guess is among what they are estimated by.
-    let rec knowsRows (sources: SourceBinding array) (plan: LogicalPlan) : bool =
-        match plan with
-        | LogicalPlan.Scan(LogicalPlanSource.Slot slot, _) when slot >= 0 && slot < sources.Length ->
-            match sources.[slot] with
-            | SourceBinding.Table table -> (QueryStatistics.RowCount table).IsSome
-            | SourceBinding.InMemory _ -> true
-        | LogicalPlan.Scan _ -> false
-        | plan -> LogicalPlanOps.getInputs plan |> List.forall (knowsRows sources)
+    let knowsRows (sources: SourceBinding array) : LogicalPlan -> bool =
+        LogicalPlanOps.sharedOnce (fun knowsRows plan ->
+            match plan with
+            | LogicalPlan.Scan(LogicalPlanSource.Slot slot, _) when slot >= 0 && slot < sources.Length ->
+                match sources.[slot] with
+                | SourceBinding.Table table -> (QueryStatistics.RowCount table).IsSome
+                | SourceBinding.InMemory _ -> true
+            | LogicalPlan.Scan _ -> false
+            | plan -> LogicalPlanOps.getInputs plan |> List.forall knowsRows)
 
     /// How many distinct values a column of the plan has at most, by what its source says of the column it is read from.
     let distinctCount (sources: SourceEstimates) (plan: LogicalPlan) (column: string) : float option =
@@ -498,13 +499,23 @@ module internal JoinReordering =
             | LogicalPlan.Project(input, projections) when projections |> List.forall (snd >> isPlainColumn) -> reachesJoin input
             | other -> isFlattenableJoin other
 
+        let known = SharedOnce<LogicalPlan>()
         let rec go (node: LogicalPlan) : LogicalPlan =
-            if isFlattenableJoin node then
-                match tryReorder node with
-                | Some reordered -> reordered
-                | None -> LogicalPlanOps.mapInputs go node
-            else
-                LogicalPlanOps.mapInputs go node
+            known.Of(node, fun node ->
+                if isFlattenableJoin node then
+                    match tryReorder node with
+                    | Some reordered -> reordered
+                    | None -> LogicalPlanOps.mapInputs go node
+                else
+                    LogicalPlanOps.mapInputs go node)
+
+        /// The joins `tryReorder` looks at together, left as they are, over their relations.
+        and asWritten (node: LogicalPlan) : LogicalPlan =
+            match node with
+            | LogicalPlan.Join _ when isFlattenableJoin node -> LogicalPlanOps.mapInputs asWritten node
+            | LogicalPlan.Filter _
+            | LogicalPlan.Project _ when reachesJoin node -> LogicalPlanOps.mapInputs asWritten node
+            | relation -> go relation
 
         and tryReorder (root: LogicalPlan) : LogicalPlan option =
             let relations = ResizeArray<LogicalPlan>()
@@ -692,7 +703,13 @@ module internal JoinReordering =
                             ends.[e.B].Add(struct (e.A, matchingDomain e.B e.KeyB e.A e.KeyA, domain, key)))
                         ends
 
-                    /// The estimated rows of joining `current` rows with relation `i` through its edges to `joined`.
+                    /// The same edges by the relation at their other end: (a relation joined to this one, and what `ends` has of it).
+                    let reached =
+                        let reached = Array.init n (fun _ -> ResizeArray<struct (int * float * float * int)>())
+                        ends |> Array.iteri (fun i own -> for struct (other, rows, domain, key) in own do reached.[other].Add(struct (i, rows, domain, key)))
+                        reached
+
+                    /// The estimated rows of joining `current` rows with relation `i` through its edges to `joined`, of which it has some.
                     let joinedRows (current: float) (joined: HashSet<int>) (i: int) =
                         // One key counts once, however many equal columns it meets.
                         let perKey = Dictionary<int, float>()
@@ -704,51 +721,64 @@ module internal JoinReordering =
                                     match perKey.TryGetValue key with
                                     | true, known -> min known domain
                                     | _ -> domain
-                        if perKey.Count = 0 then
-                            None
-                        else
-                            // Several have as many values together as the larger of two tables holds rows, at most, and as any
-                            // one at least.
-                            let mostKeys =
-                                if perKey.Count = 1 then
-                                    infinity
-                                else
-                                    let holders =
-                                        ends.[i]
-                                        |> Seq.filter (fun (struct (other, _, _, _)) -> joined.Contains other)
-                                        |> Seq.groupBy (fun (struct (other, _, _, _)) -> other)
-                                        |> Seq.filter (fun (_, own) -> (own |> Seq.distinctBy (fun (struct (_, _, _, key)) -> key) |> Seq.length) = perKey.Count)
-                                        |> Seq.map (fun (other, _) -> max (tableRows i) (tableRows other))
-                                        |> List.ofSeq
-                                    if holders.IsEmpty then tableRows i else List.min holders
-                            let denominator = max (Seq.max perKey.Values) (min mostKeys (Seq.fold (*) 1.0 perKey.Values))
-                            // Only the rows whose key can match take part: an unfiltered wide dimension does not fan out.
-                            let taking = min (rows i) matching
-                            Some(max 1.0 (current * taking / max 1.0 denominator))
+                        // Several have as many values together as the larger of two tables holds rows, at most, and as any
+                        // one at least.
+                        let mostKeys =
+                            if perKey.Count = 1 then
+                                infinity
+                            else
+                                let holders =
+                                    ends.[i]
+                                    |> Seq.filter (fun (struct (other, _, _, _)) -> joined.Contains other)
+                                    |> Seq.groupBy (fun (struct (other, _, _, _)) -> other)
+                                    |> Seq.filter (fun (_, own) -> (own |> Seq.distinctBy (fun (struct (_, _, _, key)) -> key) |> Seq.length) = perKey.Count)
+                                    |> Seq.map (fun (other, _) -> max (tableRows i) (tableRows other))
+                                    |> List.ofSeq
+                                if holders.IsEmpty then tableRows i else List.min holders
+                        let denominator = max (Seq.max perKey.Values) (min mostKeys (Seq.fold (*) 1.0 perKey.Values))
+                        // Only the rows whose key can match take part: an unfiltered wide dimension does not fan out.
+                        let taking = min (rows i) matching
+                        max 1.0 (current * taking / max 1.0 denominator)
 
                     /// The greedy order from one starting relation with its cost, the sum of its intermediate
                     /// results; None when some relation cannot be reached.
                     let greedyFrom (start: int) =
                         let joined = HashSet<int>([ start ])
+                        // What `joinedRows` finds of each relation where all its edges to the joined ones are of one key (its number; -1: it has none,
+                        // -2: of several), kept as they are joined: read anew for every relation at every step it would be the work of n^4.
+                        let keyOf = Array.create n -1
+                        let matching = Array.create n infinity
+                        let domain = Array.create n infinity
+                        let meet (relation: int) =
+                            for struct (other, rows, values, key) in reached.[relation] do
+                                matching.[other] <- min matching.[other] rows
+                                domain.[other] <- min domain.[other] values
+                                keyOf.[other] <- if keyOf.[other] = -1 || keyOf.[other] = key then key else -2
+                        meet start
                         let order = ResizeArray [ start ]
                         let mutable current = rows start
                         let mutable cost = 0.0
                         let mutable connected = true
                         while connected && joined.Count < n do
-                            let candidates =
-                                [ for i in 0 .. n - 1 do
-                                      if not (joined.Contains i) then
-                                          match joinedRows current joined i with
-                                          | Some result -> yield result, rows i, i
-                                          | None -> () ]
-                            match candidates with
-                            | [] -> connected <- false
-                            | _ ->
-                                let result, _, next = List.min candidates
+                            // The one with the fewest rows then, of those the one with the fewest itself, of those the first.
+                            let mutable next = -1
+                            let mutable fewest = infinity
+                            for i in 0 .. n - 1 do
+                                if keyOf.[i] <> -1 && not (joined.Contains i) then
+                                    let result =
+                                        if keyOf.[i] = -2 then joinedRows current joined i
+                                        else max 1.0 (current * min (rows i) matching.[i] / max 1.0 domain.[i])
+                                    if next < 0 || result < fewest || result = fewest && rows i < rows next then
+                                        next <- i
+                                        fewest <- result
+                            if next < 0 then
+                                connected <- false
+                            else
                                 order.Add next
                                 joined.Add next |> ignore
-                                current <- result
-                                cost <- cost + result
+                                meet next
+                                current <- fewest
+                                cost <- cost + fewest
                         if connected then Some(cost, start, List.ofSeq order) else None
 
                     let best = [ 0 .. n - 1 ] |> List.choose greedyFrom
@@ -764,7 +794,8 @@ module internal JoinReordering =
 
                     match chosen with
                     | None -> None
-                    | Some order when order = [ 0 .. n - 1 ] -> None
+                    // It is written in that order: so are the joins within it, which are not searched again one by one.
+                    | Some order when order = [ 0 .. n - 1 ] -> Some(asWritten root)
                     | Some order ->
                         // A column name used by several relations gets a name of its own, per relation.
                         let usage =

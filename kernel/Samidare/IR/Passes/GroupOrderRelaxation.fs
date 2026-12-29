@@ -162,6 +162,8 @@ module internal GroupOrderRelaxation =
             FreeShared: Set<int>
             /// For each Shared id met, whether every occurrence so far left its order unobserved.
             SharedUnobserved: Dictionary<int, bool>
+            /// The Shared subplans relaxed, by id.
+            Relaxed: Dictionary<int, LogicalPlan>
         }
 
     let rec private relax (run: RelaxRun) (need: OrderNeed) (plan: LogicalPlan) : LogicalPlan =
@@ -264,8 +266,12 @@ module internal GroupOrderRelaxation =
             match run.SharedUnobserved.TryGetValue id with
             | true, soFar -> run.SharedUnobserved.[id] <- soFar && unobserved
             | _ -> run.SharedUnobserved.[id] <- unobserved
-            let bodyNeed = if run.FreeShared.Contains id then OrderNeed.Unordered else OrderNeed.Ordered
-            LogicalPlan.Shared(id, relax bodyNeed input)
+            match run.Relaxed.TryGetValue id with
+            | true, relaxed -> relaxed
+            | _ ->
+                let relaxed = LogicalPlan.Shared(id, relax (if run.FreeShared.Contains id then OrderNeed.Unordered else OrderNeed.Ordered) input)
+                run.Relaxed.[id] <- relaxed
+                relaxed
 
         // Nothing observes the join's order, so neither its inputs' order: the join keeps none.
         | LogicalPlan.Join(left, right, leftOn, rightOn, how, suffix, coalescing, nullsEqual, _) when need = OrderNeed.Unordered ->
@@ -303,6 +309,7 @@ module internal GroupOrderRelaxation =
                     RelaxConstantGroups = relaxConstantGroups
                     FreeShared = free
                     SharedUnobserved = Dictionary<int, bool>()
+                    Relaxed = Dictionary<int, LogicalPlan>()
                 }
             let result = relax run rootNeed plan
             let nowFree =

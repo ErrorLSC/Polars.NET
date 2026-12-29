@@ -168,13 +168,15 @@ module internal Decorrelation =
         (expr :: targets expr) |> List.exists (plain >> ScalarExprOps.dependsOnOtherRows)
 
     /// Whether evaluating the plan may fail the query.
-    let rec private planRaises (plan: LogicalPlan) : bool =
-        LogicalPlanOps.expressionsOf plan |> List.exists (fun e -> ScalarExprOps.raises e || subqueryRaises e)
-        || LogicalPlanOps.perRowPlans plan |> List.exists (snd >> planRaises)
-        || LogicalPlanOps.getInputs plan |> List.exists planRaises
+    let private planRaises (plan: LogicalPlan) : bool =
+        plan
+        |> LogicalPlanOps.sharedOnce (fun planRaises plan ->
+            LogicalPlanOps.expressionsOf plan |> List.exists (fun e -> ScalarExprOps.raises e || ScalarExprOps.subqueries e |> List.exists (fun (_, p, _) -> planRaises p))
+            || LogicalPlanOps.perRowPlans plan |> List.exists (snd >> planRaises)
+            || LogicalPlanOps.getInputs plan |> List.exists planRaises)
 
     /// Whether a subquery of the expression may fail the query: it must then see only the rows the correlation keeps.
-    and private subqueryRaises (expr: ScalarExpr) : bool =
+    let private subqueryRaises (expr: ScalarExpr) : bool =
         ScalarExprOps.subqueries expr |> List.exists (fun (_, p, _) -> planRaises p)
 
     /// The subqueries of the expressions as columns of the plan's rows, and the expressions reading those columns.
@@ -1443,11 +1445,13 @@ module internal Decorrelation =
     /// Replaces every subquery of a plan that reads no enclosing row: each node's after its inputs', and those inside a
     /// subquery's plan once its own correlation is gone (see the module's summary).
     let rec private decorrelatePlan (opts: Options) (plan: LogicalPlan) : LogicalPlan =
-        let plan = LogicalPlanOps.mapInputs (decorrelatePlan opts) plan
-        if not (LogicalPlanOps.perRowPlans plan).IsEmpty || LogicalPlanOps.expressionsOf plan |> List.exists ScalarExprOps.containsSubquery then
-            decorrelateNode opts plan
-        else
-            plan
+        plan
+        |> LogicalPlanOps.sharedOnce (fun decorrelatePlan plan ->
+            let plan = LogicalPlanOps.mapInputs decorrelatePlan plan
+            if not (LogicalPlanOps.perRowPlans plan).IsEmpty || LogicalPlanOps.expressionsOf plan |> List.exists ScalarExprOps.containsSubquery then
+                decorrelateNode opts plan
+            else
+                plan)
 
     and private decorrelateNode (opts: Options) (node: LogicalPlan) : LogicalPlan =
         let nested = decorrelatePlan opts

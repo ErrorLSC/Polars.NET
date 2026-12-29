@@ -7,7 +7,7 @@ open Kaminari.Samidare.IR
 module internal SortSliceFusion =
 
     /// Fuses consecutive Limit nodes and eliminates identity slices.
-    let rec fuseLimit (plan: LogicalPlan) : LogicalPlan =
+    let private fuseLimit (fuseLimit: LogicalPlan -> LogicalPlan) (plan: LogicalPlan) : LogicalPlan =
         match plan with
         // Identity slice: skip 0, take all -> eliminate
         | LogicalPlan.Limit(input, 0L, count) when count = UInt32.MaxValue ->
@@ -49,5 +49,5 @@ module internal SortSliceFusion =
 
     /// Entry point for Sort & Slice fusion pass.
     let apply (plan: LogicalPlan) : LogicalPlan =
-        fuseLimit plan
+        LogicalPlanOps.sharedOnce fuseLimit plan
 

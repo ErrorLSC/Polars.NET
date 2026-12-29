@@ -32,7 +32,7 @@ module CardinalityFeedback =
                     | _ -> None
                 | SourceBinding.InMemory _ -> None
         let mutable identified = true
-        let rec number (node: LogicalPlan) : LogicalPlan =
+        let number (number: LogicalPlan -> LogicalPlan) (node: LogicalPlan) : LogicalPlan =
             match node with
             | LogicalPlan.Scan(LogicalPlanSource.Slot slot, schema) ->
                 match order.TryGetValue slot with
@@ -51,7 +51,7 @@ module CardinalityFeedback =
                 identified <- false
                 node
             | other -> LogicalPlanOps.mapInputs number other
-        let numbered = number plan
+        let numbered = LogicalPlanOps.sharedOnce number plan
         if identified then Some { Plan = numbered; Sources = List.ofSeq identities } else None
 
     /// Tells the registered feedback stores how many rows a subplan produced. For engines that execute the plans.

@@ -33,12 +33,20 @@ internal sealed class ResultStream(Stage[] stages, Schema schema, EngineOptions 
     private int _stage;
     private StageRun? _run; // of the stage at hand
     private readonly SharedRows?[] _gathered = new SharedRows?[stages.Length]; // by the stages before, those still to be read
-    private readonly int[] _readers = [.. stages.Select((_, s) => stages.Sum(other => other.Reads.Count(read => read == s)))]; // to come, of each stage
-    private readonly int[] _probers = [.. stages.Select((_, s) => stages.Sum(other => other.Probes.Count(probed => probed == s)))]; // to come, of each stage's table
+    private readonly int[] _readers = Counted(stages, static s => s.Reads); // to come, of each stage
+    private readonly int[] _probers = Counted(stages, static s => s.Probes); // to come, of each stage's table
     private ExceptionDispatchInfo? _failure;
     private bool _finished, _disposed;
 
     public Schema Schema => schema;
+
+    /// <summary>How often each stage is among <paramref name="named"/> of all of them.</summary>
+    private static int[] Counted(Stage[] stages, Func<Stage, IEnumerable<int>> named)
+    {
+        int[] counts = new int[stages.Length];
+        foreach (int stage in stages.SelectMany(named)) counts[stage]++;
+        return counts;
+    }
 
     public RecordBatch? ReadNextRecordBatch(CancellationToken cancellationToken = default) => DualMode.Sync(ReadAsync(async: false, cancellationToken));
 

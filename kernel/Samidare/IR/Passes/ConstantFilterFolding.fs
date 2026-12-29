@@ -66,7 +66,7 @@ module internal ConstantFilterFolding =
                     field.Name, (if from.DataType = target then read else ScalarExpr.Cast(read, target, false)))
             Some(LogicalPlan.Project(right, columns))
 
-    let rec private rewrite (plan: LogicalPlan) : LogicalPlan =
+    let private rewrite (rewrite: LogicalPlan -> LogicalPlan) (plan: LogicalPlan) : LogicalPlan =
         match LogicalPlanOps.mapInputs rewrite plan with
         | LogicalPlan.Filter(input, predicate) ->
             match FilterShapes.foldConstants predicate with
@@ -79,4 +79,4 @@ module internal ConstantFilterFolding =
             | _ -> union
         | other -> other
 
-    let apply (plan: LogicalPlan) : LogicalPlan = rewrite plan
+    let apply (plan: LogicalPlan) : LogicalPlan = LogicalPlanOps.sharedOnce rewrite plan

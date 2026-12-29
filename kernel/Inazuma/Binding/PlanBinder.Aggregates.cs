@@ -60,7 +60,7 @@ internal sealed partial class PlanBinder
         // are made first. The input then is stages of its own: a subplan others read too cannot be among them.
         GroupDraft? AsRowsCome(LogicalPlan.GroupBy group)
         {
-            if (keyRegisters.Length == 0 || keyRegisters.Contains(ExpressionBinder.None) || HoldsShared(group.input)) return null;
+            if (keyRegisters.Length == 0 || keyRegisters.Contains(ExpressionBinder.None) || HoldsShared(group.input) || Within(input.Draft) >= MostWithin) return null;
             ColumnOrder[] order = _orders.Grouping(group, out int slot);
             if (order.Length == 0) return null;
             List<int> ordered = [];

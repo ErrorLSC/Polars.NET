@@ -115,7 +115,7 @@ module internal JoinKeyPredicateTransfer =
                 let pairs = onKeys |> List.filter (fun (a, b) -> (typeOf from a).IsSome && typeOf from a = typeOf into b)
                 let held = known into |> List.map snd
                 renamed pairs tests |> List.map snd |> List.distinct |> List.filter (fun test -> not (List.contains test held))
-        let rec rewrite (p: LogicalPlan) : LogicalPlan =
+        let rewrite (rewrite: LogicalPlan -> LogicalPlan) (p: LogicalPlan) : LogicalPlan =
             match LogicalPlanOps.mapInputs rewrite p with
             | LogicalPlan.Join(left, right, leftOn, rightOn, (JoinKind.Inner | JoinKind.Left | JoinKind.Semi | JoinKind.Anti as kind), suffix, coalescing, nullsEqual, joinOrdered) as join ->
                 let toRight = moved left leftOn right rightOn
@@ -126,4 +126,4 @@ module internal JoinKeyPredicateTransfer =
                     let push tests side = tests |> List.fold (fun acc test -> PredicatePushdown.pushdownConjunct test acc) side
                     LogicalPlan.Join(push toLeft left, push toRight right, leftOn, rightOn, kind, suffix, coalescing, nullsEqual, joinOrdered)
             | other -> other
-        rewrite plan
+        LogicalPlanOps.sharedOnce rewrite plan

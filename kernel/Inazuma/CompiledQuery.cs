@@ -64,6 +64,8 @@ internal sealed class CompiledQuery
         CompiledQuery Bound()
         {
             Depth.check();
+            LogicalPlanOps.expectDepth(plan);
+            using IDisposable schemas = Kaminari.Samidare.SqlFrontend.EnterSchemaCache(); // what binds a node asks for the schemas of those beneath it
             // (A recursion runs plans of its own, with the same options.)
             if (sources.Any(static s => s is SourceBinding.Table { source: RecursiveTable }))
                 sources = [.. sources.Select(s => s is SourceBinding.Table { source: RecursiveTable recursion } ? SourceBinding.NewTable(new RecursiveBatchSource(recursion, options)) : s)];

@@ -1,7 +1,30 @@
 namespace Kaminari.Samidare.IR
 
 open System
+open System.Collections.Generic
 open System.Text
+
+/// What a walk of a plan made of its Shared subplans: each is walked once, and what came of it holds for all who read it. (Plans that
+/// each read the one before twice have twice as many paths a level: a walk of every path never ends.) For a walk whose answer
+/// hangs on the subplan alone, not on its reader; one of these for each walk.
+[<Sealed>]
+type internal SharedOnce<'T>() =
+    let known = Dictionary<int, 'T>()
+
+    /// `visit plan`, or what it gave for the Shared subplan that `plan` is.
+    member inline this.Of(plan: LogicalPlan, [<InlineIfLambda>] visit: LogicalPlan -> 'T) : 'T =
+        match plan with
+        | LogicalPlan.Shared(id, _) ->
+            match this.TryFind id with
+            | true, found -> found
+            | _ ->
+                let found = visit plan
+                this.Add(id, found)
+                found
+        | _ -> visit plan
+
+    member _.TryFind(id: int, [<System.Runtime.InteropServices.Out>] found: byref<'T>) : bool = known.TryGetValue(id, &found)
+    member _.Add(id: int, found: 'T) : unit = known.[id] <- found
 
 /// Construction helpers, visitors, and graph visualization for LogicalPlan
 module internal LogicalPlanOps =
@@ -44,6 +67,12 @@ module internal LogicalPlanOps =
         match plan with
         | LogicalPlan.Lateral(_, scope, right, _, _) -> [ scope, right ]
         | _ -> []
+
+    /// `visit` of a plan, given itself for the plans beneath, each Shared subplan visited once (SharedOnce).
+    let sharedOnce (visit: (LogicalPlan -> 'T) -> LogicalPlan -> 'T) (plan: LogicalPlan) : 'T =
+        let known = SharedOnce<'T>()
+        let rec go (plan: LogicalPlan) : 'T = known.Of(plan, fun plan -> visit go plan)
+        go plan
 
     /// Transforms immediate child subplans of a logical plan node. A node whose children all come back
     /// unchanged (the same objects) is returned itself, so passes that change nothing keep the plan's node
@@ -90,6 +119,9 @@ module internal LogicalPlanOps =
         | LogicalPlan.HorizontalConcat inputs ->
             let mapped = inputs |> List.map f
             if List.forall2 same mapped inputs then plan else LogicalPlan.HorizontalConcat mapped
+
+    /// Stands for a node's inputs where the node alone is looked at.
+    let placeholder = LogicalPlan.Empty LogicalSchema.Empty
 
     /// Transforms all scalar expressions embedded in the current logical plan node (non-recursively).
     let mapExpressions (f: ScalarExpr -> ScalarExpr) (plan: LogicalPlan) : LogicalPlan =
@@ -158,12 +190,12 @@ module internal LogicalPlanOps =
     // =========================================================================
 
     /// Post-order recursive traversal over the entire logical plan tree.
-    let rec rewrite (rule: LogicalPlan -> LogicalPlan option) (plan: LogicalPlan) : LogicalPlan =
-        let rewrittenChildren = mapInputs (rewrite rule) plan
-
-        match rule rewrittenChildren with
-        | Some newPlan -> newPlan
-        | None -> rewrittenChildren
+    let rewrite (rule: LogicalPlan -> LogicalPlan option) : LogicalPlan -> LogicalPlan =
+        sharedOnce (fun rewrite plan ->
+            let rewrittenChildren = mapInputs rewrite plan
+            match rule rewrittenChildren with
+            | Some newPlan -> newPlan
+            | None -> rewrittenChildren)
 
     /// Collects all column names required by operators at or above this plan node.
     let rec collectReferencedColumns (plan: LogicalPlan) : Set<string> =
@@ -233,14 +265,19 @@ module internal LogicalPlanOps =
         | LogicalPlan.Unpivot(_, _, cells) -> cells |> List.collect snd
         | _ -> []
 
+    /// `containsSubqueries`, `known` holding what was found of the Shared subplans of these very ids before.
+    let rec containsSubqueriesKnown (known: SharedOnce<bool>) (plan: LogicalPlan) : bool =
+        known.Of(plan, fun plan ->
+            not (perRowPlans plan).IsEmpty
+            || expressionsOf plan |> List.exists ScalarExprOps.containsSubquery
+            || getInputs plan |> List.exists (containsSubqueriesKnown known))
+
     /// Whether any node of the plan holds a subquery, or is a lateral join: what the Decorrelation pass replaces.
-    let rec containsSubqueries (plan: LogicalPlan) : bool =
-        not (perRowPlans plan).IsEmpty
-        || expressionsOf plan |> List.exists ScalarExprOps.containsSubquery
-        || getInputs plan |> List.exists containsSubqueries
+    let containsSubqueries (plan: LogicalPlan) : bool = containsSubqueriesKnown (SharedOnce()) plan
 
     /// The names of the OuterColumns of `scope` read anywhere in the plan, nested subquery plans included.
     let outerColumns (scope: int) (plan: LogicalPlan) : Set<string> =
+        let known = SharedOnce<Set<string>>()
         let rec ofExpr (e: ScalarExpr) : Set<string> =
             let own =
                 match e with
@@ -249,18 +286,19 @@ module internal LogicalPlanOps =
                 | _ -> Set.empty
             Set.unionMany (own :: (ScalarExprOps.children e |> List.map ofExpr))
         and ofPlan (p: LogicalPlan) : Set<string> =
-            Set.unionMany ((expressionsOf p |> List.map ofExpr) @ (perRowPlans p |> List.map (snd >> ofPlan)) @ (getInputs p |> List.map ofPlan))
+            known.Of(p, fun p -> Set.unionMany ((expressionsOf p |> List.map ofExpr) @ (perRowPlans p |> List.map (snd >> ofPlan)) @ (getInputs p |> List.map ofPlan)))
         ofPlan plan
 
     /// Whether an OuterColumn anywhere in the plan, nested subquery plans included, is one `outside` says yes to, by its scope.
     let readsOuter (outside: int -> bool) (plan: LogicalPlan) : bool =
+        let known = SharedOnce<bool>()
         let rec ofExpr (e: ScalarExpr) =
             match e with
             | ScalarExpr.OuterColumn(scope, _, _) when outside scope -> true
             | ScalarExpr.Subquery(_, inner, _) when ofPlan inner -> true
             | _ -> ScalarExprOps.children e |> List.exists ofExpr
         and ofPlan (p: LogicalPlan) =
-            expressionsOf p |> List.exists ofExpr || perRowPlans p |> List.exists (snd >> ofPlan) || getInputs p |> List.exists ofPlan
+            known.Of(p, fun p -> expressionsOf p |> List.exists ofExpr || perRowPlans p |> List.exists (snd >> ofPlan) || getInputs p |> List.exists ofPlan)
         ofPlan plan
 
     /// Whether a subquery in what is worked out for each element of a list reads the element: it is another for each.
@@ -271,66 +309,99 @@ module internal LogicalPlanOps =
         | _ -> ScalarExprOps.children body |> List.exists subqueryReadsElement
 
     /// The plan with each OuterColumn of `scope` replaced, nested subquery plans included.
-    let rec mapOuterColumns (scope: int) (replace: string -> LogicalType -> ScalarExpr) (plan: LogicalPlan) : LogicalPlan =
+    let mapOuterColumns (scope: int) (replace: string -> LogicalType -> ScalarExpr) (plan: LogicalPlan) : LogicalPlan =
+        let known = SharedOnce<LogicalPlan>()
         let rec onExpr (e: ScalarExpr) =
             match e with
             | ScalarExpr.OuterColumn(s, name, t) when s = scope -> replace name t
             | ScalarExpr.Subquery(s, inner, _) ->
                 match ScalarExprOps.mapChildren onExpr e with
-                | ScalarExpr.Subquery(_, _, kind) -> ScalarExpr.Subquery(s, mapOuterColumns scope replace inner, kind)
+                | ScalarExpr.Subquery(_, _, kind) -> ScalarExpr.Subquery(s, onPlan inner, kind)
                 | other -> other
             | _ -> ScalarExprOps.mapChildren onExpr e
-        match plan |> mapInputs (mapOuterColumns scope replace) |> mapExpressions onExpr with
-        | LogicalPlan.Lateral(left, s, right, keepsUnmatched, suffix) ->
-            LogicalPlan.Lateral(left, s, mapOuterColumns scope replace right, keepsUnmatched, suffix)
-        | mapped -> mapped
+        and onPlan (plan: LogicalPlan) : LogicalPlan =
+            known.Of(plan, fun plan ->
+                match plan |> mapInputs onPlan |> mapExpressions onExpr with
+                | LogicalPlan.Lateral(left, s, right, keepsUnmatched, suffix) -> LogicalPlan.Lateral(left, s, onPlan right, keepsUnmatched, suffix)
+                | mapped -> mapped)
+        onPlan plan
 
-    /// The scope numbers an expression mentions: its subqueries' and OuterColumns', nested plans included.
-    let rec scopesOf (expr: ScalarExpr) : Set<int> =
+    /// The scopes of the OuterColumns in an expression and in the plans nested in it; `within` makes those of a nested plan, whose own scope it is
+    /// given, those of what holds it.
+    let rec private scopesOfExpr (within: int -> Set<int> -> Set<int>) (known: SharedOnce<Set<int>>) (expr: ScalarExpr) : Set<int> =
         let own =
             match expr with
             | ScalarExpr.OuterColumn(s, _, _) -> Set.singleton s
-            | ScalarExpr.Subquery(s, inner, _) ->
-                Set.add s (planScopes inner)
+            | ScalarExpr.Subquery(s, inner, _) -> within s (scopesOfPlan within known inner)
             | _ -> Set.empty
-        Set.unionMany (own :: (ScalarExprOps.children expr |> List.map scopesOf))
+        ScalarExprOps.children expr |> List.fold (fun all child -> Set.union all (scopesOfExpr within known child)) own
 
-    /// The scope numbers a plan's nodes and expressions mention.
-    and planScopes (plan: LogicalPlan) : Set<int> =
-        Set.unionMany ((expressionsOf plan |> List.map scopesOf) @ (perRowPlans plan |> List.map (fun (s, right) -> Set.add s (planScopes right))) @ (getInputs plan |> List.map planScopes))
+    and private scopesOfPlan (within: int -> Set<int> -> Set<int>) (known: SharedOnce<Set<int>>) (plan: LogicalPlan) : Set<int> =
+        known.Of(plan, fun plan ->
+            Set.unionMany (
+                (expressionsOf plan |> List.map (scopesOfExpr within known))
+                @ (perRowPlans plan |> List.map (fun (s, right) -> within s (scopesOfPlan within known right)))
+                @ (getInputs plan |> List.map (scopesOfPlan within known))
+            ))
+
+    /// The scope numbers a plan's nodes and expressions mention: its subqueries' and OuterColumns', nested plans included.
+    let planScopes (plan: LogicalPlan) : Set<int> = scopesOfPlan Set.add (SharedOnce()) plan
+
+    /// Those an expression mentions.
+    let scopesOf (expr: ScalarExpr) : Set<int> = scopesOfExpr Set.add (SharedOnce()) expr
 
     /// `rewrite` over every plan there is in this one: its nodes, those of the subqueries in its expressions, and those of
     /// the right sides of its lateral joins.
-    let rec rewriteNested (rule: LogicalPlan -> LogicalPlan option) (plan: LogicalPlan) : LogicalPlan =
-        let rec onExpr (e: ScalarExpr) =
-            match ScalarExprOps.mapChildren onExpr e with
-            | ScalarExpr.Subquery(scope, inner, kind) -> ScalarExpr.Subquery(scope, rewriteNested rule inner, kind)
-            | mapped -> mapped
-        let holdsPlans = expressionsOf plan |> List.exists ScalarExprOps.containsSubquery
-        let mapped =
-            match mapInputs (rewriteNested rule) plan with
-            | LogicalPlan.Lateral(left, scope, right, keepsUnmatched, suffix) ->
-                LogicalPlan.Lateral(left, scope, rewriteNested rule right, keepsUnmatched, suffix)
-            | node when holdsPlans -> mapExpressions onExpr node
-            | node -> node
-        rule mapped |> Option.defaultValue mapped
-
-    let rec private readsRowBeyond (held: Set<int>) (e: ScalarExpr) : bool =
-        match e with
-        | ScalarExpr.OuterColumn(s, _, _) -> not (held.Contains s)
-        | ScalarExpr.Subquery(s, inner, _) -> planReadsRowBeyond (held.Add s) inner || ScalarExprOps.children e |> List.exists (readsRowBeyond held)
-        | _ -> ScalarExprOps.children e |> List.exists (readsRowBeyond held)
-
-    and private planReadsRowBeyond (held: Set<int>) (p: LogicalPlan) : bool =
-        expressionsOf p |> List.exists (readsRowBeyond held)
-        || perRowPlans p |> List.exists (fun (s, right) -> planReadsRowBeyond (held.Add s) right)
-        || getInputs p |> List.exists (planReadsRowBeyond held)
+    let rewriteNested (rule: LogicalPlan -> LogicalPlan option) : LogicalPlan -> LogicalPlan =
+        sharedOnce (fun rewriteNested plan ->
+            let rec onExpr (e: ScalarExpr) =
+                match ScalarExprOps.mapChildren onExpr e with
+                | ScalarExpr.Subquery(scope, inner, kind) -> ScalarExpr.Subquery(scope, rewriteNested inner, kind)
+                | mapped -> mapped
+            let holdsPlans = expressionsOf plan |> List.exists ScalarExprOps.containsSubquery
+            let mapped =
+                match mapInputs rewriteNested plan with
+                | LogicalPlan.Lateral(left, scope, right, keepsUnmatched, suffix) ->
+                    LogicalPlan.Lateral(left, scope, rewriteNested right, keepsUnmatched, suffix)
+                | node when holdsPlans -> mapExpressions onExpr node
+                | node -> node
+            rule mapped |> Option.defaultValue mapped)
 
     /// Whether the plan reads the row of a query around it: an OuterColumn whose subquery is not in the plan.
-    let readsEnclosingRow (plan: LogicalPlan) : bool = planReadsRowBeyond Set.empty plan
+    let readsEnclosingRow (plan: LogicalPlan) : bool = not (scopesOfPlan Set.remove (SharedOnce()) plan).IsEmpty
 
     /// The same of an expression: itself, or a subquery in it that reads further out than its own row.
-    let expressionReadsEnclosingRow (expr: ScalarExpr) : bool = readsRowBeyond Set.empty expr
+    let expressionReadsEnclosingRow (expr: ScalarExpr) : bool = not (scopesOfExpr Set.remove (SharedOnce()) expr).IsEmpty
+
+    /// How deep the plan is: the most nodes, and parts of an expression within one another, that lie on one path down.
+    let private depthOf (plan: LogicalPlan) : int =
+        let parts = Dictionary<ScalarExpr, int>(HashIdentity.Reference) // (a value read twice at each of k levels is one object, but 2^k paths)
+        let deepest (depth: 'T -> int) (all: 'T list) = all |> List.fold (fun most one -> max most (depth one)) 0
+        let rec ofExpr (expr: ScalarExpr) : int =
+            match expr with
+            | ScalarExpr.Column _
+            | ScalarExpr.Literal _ -> 1
+            | _ ->
+                match parts.TryGetValue expr with
+                | true, known -> known
+                | _ ->
+                    let depth = 1 + deepest ofExpr (ScalarExprOps.children expr)
+                    parts.[expr] <- depth
+                    depth
+        plan |> sharedOnce (fun ofPlan plan -> 1 + max (deepest ofExpr (expressionsOf plan)) (max (deepest ofPlan (getInputs plan)) (deepest (snd >> ofPlan) (perRowPlans plan))))
+
+    /// Fails (InsufficientExecutionStackException, for `Depth.guarded` to run it again on a large stack or to refuse it) where the plan is deeper than whatever goes down it on this thread should have to:
+    /// not each of those asks for the stack that is left (`Depth.check`), and one that finds none ends the process.
+    let expectDepth (plan: LogicalPlan) : unit =
+        if depthOf plan > (if LargeStacks.IsOnOne then 10_000 else 256) then raise (InsufficientExecutionStackException())
+
+    /// How many nodes the plan has with every Shared subplan written out at each of its readers (at most `Int32.MaxValue`): what a pass that writes them out may make.
+    let sizeWrittenOut (plan: LogicalPlan) : int64 =
+        plan |> sharedOnce (fun size plan -> min (int64 Int32.MaxValue) (1L + (getInputs plan |> List.sumBy size)))
+
+    /// The largest `sizeWrittenOut` of a Shared subplan that a pass writes out for one of its readers.
+    [<Literal>]
+    let MostWrittenOut = 10_000L
 
     // =========================================================================
     // 3. Plan Graph Formatter / Pretty Printer

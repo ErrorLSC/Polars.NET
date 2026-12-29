@@ -201,6 +201,7 @@ module internal SqlFormat =
         | Some a -> " AS " + name a.Name + "(" + (a.Columns |> List.map name |> join ", ") + ")"
 
     and private tableRef (t: SqlTableRef) =
+        Kaminari.Samidare.IR.Depth.check ()
         match t with
         | SqlTableRef.Table(parts, a, _) -> qualified parts + alias a
         | SqlTableRef.Derived(q, a, _) -> "(" + query q + ")" + alias a

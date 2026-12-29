@@ -10,6 +10,28 @@ namespace Kaminari.Inazuma.Binding;
 /// </summary>
 internal sealed partial class PlanBinder
 {
+    /// <summary>
+    /// How many inputs that are read as their rows are needed (those of a merged join, of a grouping done as its rows come, of what is behind a limit) lie in one another at most: each is a run of its own on the
+    /// stack of the thread that reads the one around it. What is over them is done the other way: hashed, or on one thread.
+    /// </summary>
+    private const int MostWithin = 16;
+
+    private readonly Dictionary<Draft, int> _within = new(ReferenceEqualityComparer.Instance);
+
+    /// <summary>How many such inputs lie in one another in what gives the rows of <paramref name="end"/>, itself still being made.</summary>
+    private int Within(Draft end)
+    {
+        int most = 0;
+        foreach (Draft read in ReadBy(end)) most = Math.Max(most, Known(read));
+        foreach (Draft? input in (Draft?[])[end.Merge?.Left, end.Merge?.Right, end.Grouped?.Input, end.Turned?.Input, end.Limited])
+        {
+            if (input is not null) most = Math.Max(most, 1 + Known(input));
+        }
+        return most;
+
+        int Known(Draft made) => _within.TryGetValue(made, out int known) ? known : _within[made] = Within(made);
+    }
+
     /// <summary>Cuts the pipelines that end in <paramref name="last"/> behind their limits, wherever one would keep the work to one thread.</summary>
     private static void CutLimits(Draft last)
     {

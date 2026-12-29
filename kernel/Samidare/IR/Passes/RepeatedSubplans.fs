@@ -1,5 +1,6 @@
 namespace Kaminari.Samidare.IR.Passes
 
+open System
 open System.Collections.Generic
 open Kaminari.Samidare.IR
 
@@ -14,7 +15,7 @@ open Kaminari.Samidare.IR
 /// upwards and downwards.
 module internal RepeatedSubplans =
 
-    let private placeholder = LogicalPlan.Empty LogicalSchema.Empty
+    let private placeholder = LogicalPlanOps.placeholder
 
     /// Whether an expression gives the same values each time it is evaluated over the same rows, and may as well be evaluated once.
     let rec private isRepeatable (expr: ScalarExpr) : bool =
@@ -24,12 +25,24 @@ module internal RepeatedSubplans =
         | ScalarExpr.Function(ScalarFunction.ShuffleRows, _, _) -> false
         | _ -> ScalarExprOps.children expr |> List.forall isRepeatable
 
-    let private namesOf (plan: LogicalPlan) = (SchemaInference.inferPlanSchema plan).ColumnNames |> List.ofSeq
-
     let private withoutAlias (expr: ScalarExpr) =
         match expr with
         | ScalarExpr.Alias(inner, _) -> inner
         | _ -> expr
+
+    /// What expressions that are the same but for the names of the columns they read have in common.
+    let rec private shapeOfValue (expr: ScalarExpr) : int =
+        let own =
+            match expr with
+            | ScalarExpr.Column _ -> 1
+            | ScalarExpr.Literal value -> hash value
+            | ScalarExpr.Binary(op, _, _) -> 2 + hash op
+            | ScalarExpr.Function(fn, _, _) -> 3 + hash fn
+            | ScalarExpr.Aggregation(kind, _, _) -> 4 + hash kind
+            | _ -> 5
+        ScalarExprOps.children (withoutAlias expr) |> List.fold (fun shape child -> shape * 31 + shapeOfValue (withoutAlias child)) own
+
+    let private namesOf (plan: LogicalPlan) = (SchemaInference.inferPlanSchema plan).ColumnNames |> List.ofSeq
 
     /// What a node does to its input, without the names it gives columns.
     let private unnamed (node: LogicalPlan) : LogicalPlan =
@@ -129,12 +142,12 @@ module internal RepeatedSubplans =
                     | LogicalPlan.Shared(id, _) -> 6 + 31 * id
                     | LogicalPlan.Limit(_, offset, count) -> 7 + 31 * hash (offset, count)
                     | _ -> 8
-                let mutable shape, size = kind, 1
+                let mutable shape, size = LogicalPlanOps.expressionsOf node |> List.fold (fun shape e -> shape * 31 + shapeOfValue (withoutAlias e)) kind, 1
                 let mutable repeatable = LogicalPlanOps.expressionsOf node |> List.forall isRepeatable && (LogicalPlanOps.perRowPlans node).IsEmpty
                 for input in LogicalPlanOps.getInputs node do
                     let struct (s, n, r) = shapeOf input
                     shape <- shape * 31 + s
-                    size <- size + n
+                    size <- min (Int32.MaxValue / 2) (size + n)
                     repeatable <- repeatable && r
                 shapes.[node] <- struct (shape, size, repeatable)
                 struct (shape, size, repeatable)

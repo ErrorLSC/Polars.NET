@@ -34,7 +34,7 @@ module internal OuterJoinSimplification =
             tightened column input |> Option.map (fun input -> LogicalPlan.Filter(input, predicate))
         | _ -> None
 
-    let rec private rewrite (node: LogicalPlan) : LogicalPlan =
+    let private rewrite (rewrite: LogicalPlan -> LogicalPlan) (node: LogicalPlan) : LogicalPlan =
         match LogicalPlanOps.mapInputs rewrite node with
         | LogicalPlan.Join(left, right, leftOn, rightOn, JoinKind.Inner, suffix, coalesce, false, joinOrdered) as join ->
             // A null key matches nothing (nulls not equal): each key column that a left join beneath adds rejects its
@@ -53,9 +53,9 @@ module internal OuterJoinSimplification =
                 LogicalPlan.Join(tightenedLeft, right, leftOn, rightOn, JoinKind.Inner, suffix, coalesce, false, joinOrdered)
         | other -> other
 
-    let rec private hasLeftJoin (plan: LogicalPlan) =
+    let private hasLeftJoin (hasLeftJoin: LogicalPlan -> bool) (plan: LogicalPlan) =
         match plan with
         | LogicalPlan.Join(_, _, _, _, JoinKind.Left, _, _, _, _) -> true
         | other -> LogicalPlanOps.getInputs other |> List.exists hasLeftJoin
 
-    let apply (plan: LogicalPlan) : LogicalPlan = if hasLeftJoin plan then rewrite plan else plan
+    let apply (plan: LogicalPlan) : LogicalPlan = if LogicalPlanOps.sharedOnce hasLeftJoin plan then LogicalPlanOps.sharedOnce rewrite plan else plan

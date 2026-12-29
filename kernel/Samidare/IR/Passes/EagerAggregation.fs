@@ -461,7 +461,7 @@ module internal EagerAggregation =
                     let projected = LogicalPlan.Project(joined, names |> List.map (fun name -> name, ScalarExpr.Column(source mapping name)))
                     LogicalPlan.Distinct(projected, None, keep, maintainOrder))
 
-        let rec rewrite (node: LogicalPlan) : LogicalPlan =
+        let rewrite (rewrite: LogicalPlan -> LogicalPlan) (node: LogicalPlan) : LogicalPlan =
             match LogicalPlanOps.mapInputs rewrite node with
             | LogicalPlan.GroupBy(input, keys, aggs, None, maintainOrder) as grouped ->
                 tryGroupBy input keys aggs maintainOrder |> Option.defaultValue grouped
@@ -472,4 +472,4 @@ module internal EagerAggregation =
                 tryGroupingSets input spec |> Option.defaultValue grouping
             | other -> other
 
-        rewrite plan
+        LogicalPlanOps.sharedOnce rewrite plan

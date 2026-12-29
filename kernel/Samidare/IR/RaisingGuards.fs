@@ -149,7 +149,7 @@ module RaisingGuards =
 
     /// Every expression of the plan (subqueries' plans included) with its raising nodes guarded.
     and ofPlan (plan: LogicalPlan) : LogicalPlan =
-        plan |> LogicalPlanOps.mapInputs ofPlan |> LogicalPlanOps.mapExpressions (guard (changesUnder ()) [])
+        plan |> LogicalPlanOps.sharedOnce (fun ofPlan plan -> plan |> LogicalPlanOps.mapInputs ofPlan |> LogicalPlanOps.mapExpressions (guard (changesUnder ()) []))
 
     /// The expression with its raising nodes guarded.
     let ofExpr (expr: ScalarExpr) : ScalarExpr = guard (changesUnder ()) [] expr

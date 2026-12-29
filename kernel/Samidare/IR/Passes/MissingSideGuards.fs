@@ -67,7 +67,7 @@ module internal MissingSideGuards =
             let columns = t.Columns |> Seq.collect namesOf |> Set.ofSeq
             if witnesses.IsEmpty || columns.IsEmpty then None else Some { Witnesses = witnesses; Columns = columns })
 
-    let rec private walk (plan: LogicalPlan) : LogicalPlan * Together list =
+    let private walk (walk: LogicalPlan -> LogicalPlan * Together list) (plan: LogicalPlan) : LogicalPlan * Together list =
         match plan with
         | LogicalPlan.Filter(input, predicate) ->
             let input, together = walk input
@@ -150,7 +150,7 @@ module internal MissingSideGuards =
         | other -> ScalarExprOps.children other |> List.exists isGuard
 
     /// Whether any node guards a column: most plans do not, and pay one walk.
-    let rec private guards (plan: LogicalPlan) =
+    let private guards (guards: LogicalPlan -> bool) (plan: LogicalPlan) =
         LogicalPlanOps.expressionsOf plan |> List.exists isGuard || LogicalPlanOps.getInputs plan |> List.exists guards
 
-    let apply (plan: LogicalPlan) : LogicalPlan = if guards plan then walk plan |> fst else plan
+    let apply (plan: LogicalPlan) : LogicalPlan = if LogicalPlanOps.sharedOnce guards plan then LogicalPlanOps.sharedOnce walk plan |> fst else plan

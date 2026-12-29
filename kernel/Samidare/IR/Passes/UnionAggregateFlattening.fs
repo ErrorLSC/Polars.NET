@@ -221,8 +221,10 @@ module internal UnionAggregateFlattening =
                                     name, ScalarExpr.Cast(final, originalType, true))
                         Some(LogicalPlan.GroupBy(union, keys, finalAggs, None, maintainOrder))
 
-    let rec apply (plan: LogicalPlan) : LogicalPlan =
+    let private flatten (apply: LogicalPlan -> LogicalPlan) (plan: LogicalPlan) : LogicalPlan =
         match LogicalPlanOps.mapInputs apply plan with
         | LogicalPlan.GroupBy((LogicalPlan.Union(_, _, true) as input), keys, aggs, None, maintainOrder) as grouped ->
             tryFlatten input keys aggs maintainOrder |> Option.defaultValue grouped
         | other -> other
+
+    let apply (plan: LogicalPlan) : LogicalPlan = LogicalPlanOps.sharedOnce flatten plan

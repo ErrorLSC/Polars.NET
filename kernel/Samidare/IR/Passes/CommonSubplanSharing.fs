@@ -1,5 +1,6 @@
 namespace Kaminari.Samidare.IR.Passes
 
+open System
 open System.Collections.Generic
 open Kaminari.Samidare.IR
 
@@ -44,8 +45,6 @@ module internal CommonSubplanSharing =
             | _ ->
                 first.[identity] <- i
                 i)
-
-    let private placeholder = LogicalPlan.Empty LogicalSchema.Empty
 
     /// One position of a node in the plan tree. A node object can sit at several positions (a rewrite that
     /// reuses a subplan), so what is counted, and marked dead, is the position.
@@ -101,10 +100,10 @@ module internal CommonSubplanSharing =
             | _ ->
                 let inputs = LogicalPlanOps.getInputs node
                 let childHashes = inputs |> List.map measure
-                let local = hash (LogicalPlanOps.mapInputs (fun _ -> placeholder) node)
+                let local = hash (LogicalPlanOps.mapInputs (fun _ -> LogicalPlanOps.placeholder) node)
                 let h = childHashes |> List.fold (fun acc c -> acc * 31 + c) local
                 hashes.[node] <- h
-                sizes.[node] <- 1 + (inputs |> List.sumBy (fun i -> sizes.[i]))
+                sizes.[node] <- inputs |> List.fold (fun size i -> min (Int32.MaxValue / 2) (size + sizes.[i])) 1
                 h
 
         measure plan |> ignore
@@ -137,7 +136,7 @@ module internal CommonSubplanSharing =
                     let b = ResizeArray()
                     classes.[h] <- b
                     b
-            match buckets |> Seq.tryFind (fun members -> let rep = members.[0].Node in obj.ReferenceEquals(rep, node) || rep = node) with
+            match buckets |> Seq.tryFind (fun members -> let rep = members.[0].Node in rep = node) with
             | Some members -> members.Add occurrence
             | None -> buckets.Add(ResizeArray [ occurrence ])
             occurrence.Children <- LogicalPlanOps.getInputs node |> List.map (collect (Some node))

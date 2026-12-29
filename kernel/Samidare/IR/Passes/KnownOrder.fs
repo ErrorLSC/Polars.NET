@@ -254,7 +254,7 @@ module internal KnownOrder =
         | LogicalPlan.Sort(input, orderings) -> knownPrefix (ofPlan facts input) orderings = orderings.Length
         | _ -> false
 
-    let rec private holdsSort (plan: LogicalPlan) : bool =
+    let private holdsSort (holdsSort: LogicalPlan -> bool) (plan: LogicalPlan) : bool =
         match plan with
         | LogicalPlan.Sort _ -> true
         | other -> LogicalPlanOps.getInputs other |> List.exists holdsSort
@@ -296,7 +296,7 @@ module internal KnownOrder =
     /// plan gives the rows of the one it was only where those sources are read in that order, so whoever runs it has
     /// them check it. A Sort the plan alone shows to be redundant leans on none.
     let dropRedundantSortsLeaning (stableSorts: bool) (sourceOrder: LogicalPlanSource -> ColumnOrder list) (plan: LogicalPlan) : LogicalPlan * int list =
-        if not (holdsSort plan) then plan, []
+        if not (LogicalPlanOps.sharedOnce holdsSort plan) then plan, []
         else
             let alone = { SourceOrder = (fun _ -> none); StableSorts = stableSorts; UnorderedJoinsKeepLeft = false; KeepsOrder = (fun _ -> false); LeftOut = fun _ -> false }
             let said = { alone with SourceOrder = sourceOrder }
@@ -387,13 +387,7 @@ module internal KnownOrder =
     let private carriedClasses (carriedAs: string -> string list) (classes: Set<string> list) : Set<string> list =
         classes |> List.map (fun c -> c |> Seq.collect carriedAs |> Set.ofSeq) |> List.filter (fun c -> c.Count > 1) |> united
 
-    /// The output columns of `plan` known to hold equal values in every row, none of them null, as classes of two
-    /// columns or more: the pairs of key columns (`keyColumn`: equal as numbers where their types differ) of the
-    /// Inner joins beneath that match no null with a null, carried by the nodes that carry an order as it is and
-    /// by Sort and any Distinct; a Left, Semi or Anti join carries its left input's, an Inner one both inputs'.
-    /// Whatever else a node is, nothing is said. A row order by one column of a class is one by any other
-    /// (`inTermsOf`): that is what it is for, whichever way the joins are run.
-    let rec equalColumns (plan: LogicalPlan) : Set<string> list =
+    let private equalColumnsOf (equalColumns: LogicalPlan -> Set<string> list) (plan: LogicalPlan) : Set<string> list =
         match plan with
         | LogicalPlan.Filter(input, _)
         | LogicalPlan.Limit(input, _, _)
@@ -450,6 +444,14 @@ module internal KnownOrder =
             if names then united (equalColumns left @ carriedClasses ofRight (equalColumns right) @ pairs) else []
 
         | _ -> []
+
+    /// The output columns of `plan` known to hold equal values in every row, none of them null, as classes of two
+    /// columns or more: the pairs of key columns (`keyColumn`: equal as numbers where their types differ) of the
+    /// Inner joins beneath that match no null with a null, carried by the nodes that carry an order as it is and
+    /// by Sort and any Distinct; a Left, Semi or Anti join carries its left input's, an Inner one both inputs'.
+    /// Whatever else a node is, nothing is said. A row order by one column of a class is one by any other
+    /// (`inTermsOf`): that is what it is for, whichever way the joins are run.
+    let equalColumns (plan: LogicalPlan) : Set<string> list = LogicalPlanOps.sharedOnce equalColumnsOf plan
 
     /// A known order with its columns named as `keys` name them, where a column that is no key is known to equal one
     /// (`classes`: `equalColumns` of the plan the order is of): rows in the order of a column are in the order of every

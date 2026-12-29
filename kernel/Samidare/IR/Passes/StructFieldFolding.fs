@@ -234,7 +234,7 @@ module internal StructFieldFolding =
         | ScalarExpr.Column name, _ -> ScalarExpr.Alias(folded, name)
         | _ -> folded
 
-    let rec private rewrite (plan: LogicalPlan) : LogicalPlan =
+    let private rewrite (rewrite: LogicalPlan -> LogicalPlan) (plan: LogicalPlan) : LogicalPlan =
         match LogicalPlanOps.mapInputs rewrite plan with
         | LogicalPlan.GroupBy(LogicalPlan.Project(input, columns), keys, aggs, None, maintainOrder) as grouped ->
             match inlined input columns (keys @ List.map snd aggs) with
@@ -256,8 +256,8 @@ module internal StructFieldFolding =
         | other -> other
 
     /// Whether any node packs an element or reads a member of one: most plans (SQL's) do neither, and pay one walk.
-    let rec private packsOrReads (plan: LogicalPlan) =
+    let private packsOrReads (packsOrReads: LogicalPlan -> bool) (plan: LogicalPlan) =
         LogicalPlanOps.expressionsOf plan |> List.exists (fun expr -> builds expr || readsField expr)
         || LogicalPlanOps.getInputs plan |> List.exists packsOrReads
 
-    let apply (plan: LogicalPlan) : LogicalPlan = if packsOrReads plan then rewrite plan else plan
+    let apply (plan: LogicalPlan) : LogicalPlan = if LogicalPlanOps.sharedOnce packsOrReads plan then LogicalPlanOps.sharedOnce rewrite plan else plan

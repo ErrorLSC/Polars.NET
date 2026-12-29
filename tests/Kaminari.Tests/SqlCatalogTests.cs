@@ -43,6 +43,18 @@ public sealed class SqlCatalogTests : IDisposable
         return catalog;
     }
 
+    /// <summary>Each of the queries reads the one before twice: 2^40 ways lead to the table.</summary>
+    [Fact]
+    public void AQueryOfQueriesOfQueries_IsPlannedSoon()
+    {
+        SqlCatalog catalog = Catalog();
+        catalog.Add("q0", catalog.Query("SELECT Id FROM customers"));
+        for (int i = 0; i < 40; i++) catalog.Add($"q{i + 1}", catalog.Query("SELECT a.Id FROM q a JOIN q b ON a.Id = b.Id".Replace("q ", $"q{i} ")));
+        long begun = System.Diagnostics.Stopwatch.GetTimestamp();
+        Assert.Equal(Rows.Customers.Select(static c => c.Id).Order(), catalog.Query("SELECT Id FROM q40 ORDER BY Id").As<Key>().ToList().Select(static k => k.Id));
+        Assert.InRange(System.Diagnostics.Stopwatch.GetElapsedTime(begun).TotalSeconds, 0, 10);
+    }
+
     [Theory]
     [InlineData("parquet")]
     [InlineData("csv")]

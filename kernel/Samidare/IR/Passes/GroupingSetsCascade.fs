@@ -11,7 +11,7 @@ open Kaminari.Samidare.IR
 /// that must keep their order of first appearance do, since a finer level lists its groups in that order.
 module internal GroupingSetsCascade =
 
-    let rec apply (plan: LogicalPlan) : LogicalPlan =
+    let private cascade (apply: LogicalPlan -> LogicalPlan) (plan: LogicalPlan) : LogicalPlan =
         match LogicalPlanOps.mapInputs apply plan with
         | LogicalPlan.GroupingSets(input, spec) as grouping when spec.LevelMerges.IsNone ->
             let schema = SchemaInference.inferPlanSchema input
@@ -32,3 +32,5 @@ module internal GroupingSetsCascade =
             else
                 grouping
         | other -> other
+
+    let apply (plan: LogicalPlan) : LogicalPlan = LogicalPlanOps.sharedOnce cascade plan

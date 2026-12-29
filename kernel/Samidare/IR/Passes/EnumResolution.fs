@@ -867,7 +867,9 @@ module internal EnumResolution =
         | _ -> resolveScalar schema expr
 
     /// Resolves the EnumConvert nodes of every expression in `plan`, each against the schema of the rows it reads.
-    and resolvePlan (plan: LogicalPlan) : LogicalPlan =
+    and resolvePlan (plan: LogicalPlan) : LogicalPlan = LogicalPlanOps.sharedOnce resolveInPlan plan
+
+    and private resolveInPlan (resolvePlan: LogicalPlan -> LogicalPlan) (plan: LogicalPlan) : LogicalPlan =
         let plan' = LogicalPlanOps.mapInputs resolvePlan plan
         let schemaOf = SchemaInference.inferPlanSchema
         let over (input: LogicalPlan) = resolveOver (schemaOf input) (lazy (SchemaInference.inferPlanDigits input))

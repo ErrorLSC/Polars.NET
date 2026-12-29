@@ -34,7 +34,8 @@ module internal FilterNullSimplification =
             ScalarExpr.Conditional(simplifyPredicate test, simplifyPredicate ifTrue, simplifyPredicate ifFalse)
         | other -> other
 
-    let rec apply (plan: LogicalPlan) : LogicalPlan =
-        match plan with
-        | LogicalPlan.Filter(input, pred) -> LogicalPlan.Filter(apply input, simplifyPredicate pred)
-        | other -> LogicalPlanOps.mapInputs apply other
+    let apply: LogicalPlan -> LogicalPlan =
+        LogicalPlanOps.sharedOnce (fun apply plan ->
+            match plan with
+            | LogicalPlan.Filter(input, pred) -> LogicalPlan.Filter(apply input, simplifyPredicate pred)
+            | other -> LogicalPlanOps.mapInputs apply other)
