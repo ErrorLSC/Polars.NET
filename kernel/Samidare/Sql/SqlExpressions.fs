@@ -2379,8 +2379,10 @@ module internal SqlExpressions =
         | _, (SqlTypeClass.Integer _ | SqlTypeClass.Decimal _), SqlTypeClass.Decimal(p, s) ->
             let p1, s1 = (SqlTypes.asDecimal v.Type).Value
             if p1 - s1 <= p - s && s1 <= s then exact
-            elif isTry then lenient v.Expr
+            elif isTry && s1 <= s then lenient v.Expr
+            elif isTry then value (ScalarExpr.Function(ScalarFunction.RescaleOrNull, [ v.Expr ], target)) target
             else value (ScalarExprOps.checkedRescale target ScalarExprOps.unguarded (ScalarExpr.Cast(v.Expr, SqlTypes.decimal (p1, s1), true))) target
+        | _, SqlTypeClass.Floating _, SqlTypeClass.Decimal _ when isTry -> value (ScalarExpr.Function(ScalarFunction.RescaleOrNull, [ v.Expr ], target)) target
         | _, SqlTypeClass.String, _ -> converted (trimmed v.Expr)
         | _, _, SqlTypeClass.String
         | _, (SqlTypeClass.Integer _ | SqlTypeClass.Decimal _ | SqlTypeClass.Floating _ | SqlTypeClass.Boolean), SqlTypeClass.Floating _

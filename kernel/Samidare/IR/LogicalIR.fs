@@ -806,6 +806,9 @@ type ScalarFunction =
     /// leaves the type's precision on a row where the guard is true. Null stays null, and so does every row whose guard
     /// is not true (false or null), which never fails. See SEMANTICS.md, Guards. It has an effect, as AssertCount.
     | CheckedRescale
+    /// `[value]` over decimals or floating values: the value as the function's decimal type, rounded once (of a floating value the
+    /// exact binary value), half away from zero, or null where it leaves the type's precision (or is NaN): SQL's TRY_CAST to DECIMAL. Pure.
+    | RescaleOrNull
     /// `[value; guard]`: the value as the function's type, as a strict Cast converts it, failing the query with
     /// `QueryErrorKind.InvalidCast` on a guarded row whose value does not convert (text that is no number or date, a
     /// value beyond the target's range). Null stays null, and so does every row whose guard is not true. A frontend
@@ -1029,6 +1032,7 @@ type ScalarFunction =
         | ScalarFunction.CheckedNarrow -> "checked_narrow"
         | ScalarFunction.CheckedDivide _ -> "checked_divide"
         | ScalarFunction.CheckedRescale -> "checked_rescale"
+        | ScalarFunction.RescaleOrNull -> "rescale_or_null"
         | ScalarFunction.CheckedCast -> "checked_cast"
         | ScalarFunction.NarrowOrNull -> "narrow_or_null"
         | ScalarFunction.DecimalToFloating -> "decimal_to_floating"

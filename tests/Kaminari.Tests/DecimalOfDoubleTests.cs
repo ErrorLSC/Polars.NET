@@ -45,6 +45,10 @@ public sealed class DecimalOfDoubleTests
     {
         Measure[] rows = [new(1, 0.125, 0.375f, null), new(2, -0.125, -0.375f, null), new(3, 1.005, 2.5f, null)];
         Assert.Equal([0.13m, -0.13m, 1.00m], Sql("SELECT CAST(X AS DECIMAL(10, 2)) FROM t ORDER BY Id", rows));
+        Assert.Equal([0.13m, -0.13m, 1.00m], Sql("SELECT TRY_CAST(X AS DECIMAL(10, 2)) FROM t ORDER BY Id", rows));
+        Assert.Equal([0.13m, -0.13m, 1.01m], Sql("SELECT TRY_CAST(CAST(X AS DECIMAL(10, 3)) AS DECIMAL(10, 2)) FROM t ORDER BY Id", rows));
+        Assert.Equal([3m], Sql("SELECT TRY_CAST(CAST(2.5 AS DECIMAL(3, 1)) AS DECIMAL(3, 0))"));
+        Assert.Equal([null], Sql("SELECT TRY_CAST(CAST(9.5 AS DECIMAL(3, 1)) AS DECIMAL(1, 0))"));
         Assert.Equal([0.38m, -0.38m, 2.50m], Sql("SELECT CAST(F AS DECIMAL(10, 2)) FROM t ORDER BY Id", rows));
         Assert.Equal([1m, 0m, 1m], Sql("SELECT CAST(X > 0 AS DECIMAL(3, 1)) FROM t ORDER BY Id", rows));
     }

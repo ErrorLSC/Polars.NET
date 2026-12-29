@@ -345,6 +345,10 @@ internal static class PolarsScalarLowerer
                 var divisor = PolarsWrapper.ExprCast(PolarsWrapper.Lit(1), PolarsWrapper.DataTypeExprFromDataType(one), strict: true, wrapNumerical: false);
                 return PolarsWrapper.CheckedDiv(Guarded(Lower(value), guard, ReadsNoRow(value)), divisor, PlCheckedDivision.Divide, target.Precision, target.Scale);
             }
+            // Rounded first: what the engine's cast is left to do is to look at the digits.
+            case ScalarExpr.Function { func.IsRescaleOrNull: true, args: [var value], returnType: LogicalType.Arrow { arrowType: Decimal128Type rescaled } } f:
+                return Lower(ScalarExpr.NewCast(
+                    ScalarExpr.NewFunction(ScalarFunction.NewRound(RoundMode.HalfAwayFromZero), ListModule.OfArray([value, ScalarExpr.NewLiteral(LiteralValue.NewInt32(rescaled.Scale))]), LogicalType.Unknown), f.returnType, false));
             // A conversion that may fail: only guarded rows reach the kernel with a value.
             case ScalarExpr.Function { func.IsCheckedCast: true, args: [var value, var guard] } f:
             {

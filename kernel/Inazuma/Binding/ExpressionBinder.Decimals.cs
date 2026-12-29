@@ -74,9 +74,11 @@ internal sealed partial class ExpressionBinder
                 return AsOperand(value, node) is { } number ? Convert(number, floating.arrowType is FloatType ? PlainConversion.ToSingle : PlainConversion.ToDouble, floating.arrowType, e) : None;
             // (.NET's conversion is null where it has no value; SQL's cast fails.)
             case ScalarExpr.Function { func.IsFloatingToDecimal: true, args: [var value], returnType: LogicalType.Arrow { arrowType: Decimal128Type { Scale: >= 0 } made } } when TypeOf(value) is FloatType or DoubleType:
-                return OfFloating(e, value, made, strict: false, node);
+                return OfFloating(e, value, made, strict: false, once: false, node);
             case ScalarExpr.Function { func.IsCheckedCast: true, args: [var value, var guard], returnType: LogicalType.Arrow { arrowType: Decimal128Type { Scale: >= 0 } made } } when IsTrue(guard) && TypeOf(value) is FloatType or DoubleType:
-                return OfFloating(e, value, made, strict: true, node);
+                return OfFloating(e, value, made, strict: true, once: true, node);
+            case ScalarExpr.Function { func.IsRescaleOrNull: true, args: [var value], returnType: LogicalType.Arrow { arrowType: Decimal128Type { Scale: >= 0 } made } } when TypeOf(value) is { } given && (given is FloatType or DoubleType || IsExact(given)):
+                return IsExact(given) ? ToDecimal(e, value, false, true, made, node) : OfFloating(e, value, made, strict: false, once: true, node);
             case ScalarExpr.Cast { targetType: LogicalType.Arrow { arrowType: Decimal128Type { Scale: >= 0 } } } c when TypeOf(c.expr) is BooleanType:
                 return Bind(ScalarExpr.NewCast(ScalarExpr.NewCast(c.expr, LogicalTypes.Int32, true), c.targetType, c.isStrict), node);
             // A number is true where it is not 0, a NaN too.
@@ -187,13 +189,13 @@ internal sealed partial class ExpressionBinder
         return Failing(e, type, [source.Register], strict, mayFail, digits, node, (target, active, shown) => new DecimalCastStep(target, source.Bound, type, awayFromZero, active, shown));
     }
 
-    /// <summary>Floating values as decimals: as .NET has them, null where there is none, or where it is <paramref name="strict"/> as SQL's cast, which fails there.</summary>
-    private int OfFloating(ScalarExpr e, ScalarExpr value, Decimal128Type type, bool strict, string node)
+    /// <summary>Floating values as decimals: as .NET has them, or rounded <paramref name="once"/> as SQL's casts do; where there is none it is null, or fails the query where it is <paramref name="strict"/>.</summary>
+    private int OfFloating(ScalarExpr e, ScalarExpr value, Decimal128Type type, bool strict, bool once, string node)
     {
         int numbers = Bind(value, node);
         if (numbers == None) return None;
         bool isSingle = TypeOf(numbers) is FloatType;
-        return Failing(e, type, [numbers], strict, true, type.Precision, node, (target, active, shown) => new FloatingToDecimalStep(target, numbers, isSingle, type, strict, active, shown));
+        return Failing(e, type, [numbers], strict, true, type.Precision, node, (target, active, shown) => new FloatingToDecimalStep(target, numbers, isSingle, type, once, active, shown));
     }
 
     private int ToInteger(ScalarExpr e, ScalarExpr.Cast cast, IArrowType from, IArrowType type, string node, bool ofNet = false)

@@ -185,7 +185,8 @@ LINQ to Objects reaches a type narrower than `int` through `int` and wraps (`(by
 deliberately follows .NET 11. Integer-to-integer narrowing still wraps. The frontend emits this saturation.
 A floating value converted to a decimal is .NET 11's `(decimal)x` rounded half to even at the scale (`FloatingToDecimal`; a
 non-strict `Cast` is made one), null for NaN and where it does not fit. As a `CheckedCast`, SQL's `CAST`, it is the exact
-binary value rounded once, half away from zero (0.125 to two places is 0.13), and fails where it does not fit. (The Polars
+binary value rounded once, half away from zero (0.125 to two places is 0.13), and fails where it does not fit; SQL's
+`TRY_CAST` (`RescaleOrNull`, of decimals too) rounds alike and gives null there. (The Polars
 backend takes its engine's cast for that one, which multiplies by the power of ten first.)
 A date and its days since 1970-01-01, a time and its count in its unit, are cast to each other as they are. A time
 cast to a coarser unit is the count at or before it (towards the past, also before 1970), and its date is the day it
