@@ -362,6 +362,8 @@ module internal SqlQueries =
         | SqlTableRef.Table _
         | SqlTableRef.Series _
         | SqlTableRef.Unnest _
+        // (A LATERAL query within its table is that table's own.)
+        | SqlTableRef.Unpivot _
         | SqlTableRef.Derived _ -> false
 
     /// The columns a conjunct reads of this row, the outer columns of its subqueries included.
@@ -785,6 +787,9 @@ module internal SqlQueries =
                         t.DerivedTables.[key] <- (bound, id)
                         { bound with Plan = LogicalPlan.Shared(id, bound.Plan) }
             bound.Plan, [ relationOf t bound alias span ]
+        | SqlTableRef.Unpivot(source, unpivot, alias, span) ->
+            let plan, relation = bindUnpivot t env source unpivot alias span
+            plan, [ relation ]
         | SqlTableRef.Lateral _ -> failwith "[Samidare Bug] A LATERAL query bound as a table of its own."
         | SqlTableRef.Unnest _ -> failwith "[Samidare Bug] UNNEST bound as a table of its own."
         | SqlTableRef.Series(series, alias, span) ->
@@ -792,13 +797,7 @@ module internal SqlQueries =
             | FromNode.Leaf(plan, relations) -> plan, relations
             | _ -> failwith "[Samidare Bug] A series that reads no row bound as one that does."
         | SqlTableRef.Join(left, right, kind, condition, span) ->
-            let side (ref: SqlTableRef) =
-                if holdsLateral ref then
-                    let node = flatten t env ref
-                    let plan, left = build t node []
-                    (if left.IsEmpty then plan else LogicalPlan.Filter(plan, conjoin left)), relationsOf node
-                else
-                    bindTable t env ref
+            let side = bindAlone t env
             match right with
             | SqlTableRef.Lateral(_, _, span) -> fail t span "A LATERAL query is not joined with USING" (Some "Write the condition with ON, or in the query's WHERE.")
             | PerRow what -> fail t right.Span $"{what} is not joined with USING" (Some $"Write CROSS JOIN {what}(...), or LEFT JOIN {what}(...) ON TRUE.")
@@ -1053,6 +1052,93 @@ module internal SqlQueries =
         | SqlJoinKind.Full ->
             if keys.IsEmpty || not rest.IsEmpty then fail t span "A FULL JOIN condition must be equalities between its two sides" None
             join lp rp keys JoinKind.Full
+
+    /// A FROM item planned apart from those around it.
+    and private bindAlone (t: SqlTranslation) (env: SqlEnvironment) (ref: SqlTableRef) : LogicalPlan * SqlRelation list =
+        if holdsLateral ref then
+            let node = flatten t env ref
+            let plan, left = build t node []
+            (if left.IsEmpty then plan else LogicalPlan.Filter(plan, conjoin left)), relationsOf node
+        else
+            bindTable t env ref
+
+    /// `table UNPIVOT (value FOR name IN (items))`: each row once for each item, with the columns no item reads, the item's name and its value.
+    and private bindUnpivot (t: SqlTranslation) (env: SqlEnvironment) (source: SqlTableRef) (unpivot: SqlUnpivot) (alias: SqlTableAlias option) (span: SqlSpan) : LogicalPlan * SqlRelation =
+        let plan, relations = bindAlone t env source
+        let binder =
+            { Text = t.Text
+              Scope = { Relations = relations; Outer = env.Outer }
+              Aggregates = SqlAggregates.Refused "in UNPIVOT"
+              WindowsRefused = Some "in UNPIVOT"
+              Unnests = SqlUnnests.Refused "in UNPIVOT"
+              Subquery = subquery t env
+              NextScope = t.NextScope
+              WindowRefusal = t.WindowRefusal }
+        let valueOf (c: SqlColumn) =
+            match c.Field with
+            | None -> col c.Internal
+            | Some field -> ScalarExpr.Function(ScalarFunction.StructFieldByName, [ col c.Internal; ScalarExpr.Literal(LiteralValue.String field) ], c.Type)
+        let columns = relations |> List.collect (fun r -> r.Columns) |> List.filter (fun c -> c.Unqualified)
+        let rec nameOf (e: SqlExpr) =
+            match e.Kind with
+            | SqlExprKind.Column name -> Some (List.last name).Text
+            | SqlExprKind.Cast(inner, _, _) -> nameOf inner
+            | _ -> None
+        // Each item's label, value and type.
+        let items =
+            unpivot.Items
+            |> List.collect (function
+                | SqlUnpivotItem.Expr(e, label) ->
+                    let v = SqlExpressions.bind binder e
+                    let label =
+                        match label |> Option.orElseWith (fun () -> nameOf e) with
+                        | Some label -> label
+                        | None -> fail t e.Span "UNPIVOT needs a name for a value that is no column" (Some $"Write {t.Text.Substring(e.Span.Start, e.Span.Length)} AS 'name'.")
+                    // (A column goes by the name it has, however it is written here.)
+                    let label =
+                        match v.Expr with
+                        | ScalarExpr.Column internalName when (nameOf e) = Some label -> columns |> List.tryFind (fun c -> c.Internal = internalName && c.Field.IsNone) |> Option.map (fun c -> c.Name) |> Option.defaultValue label
+                        | _ -> label
+                    [ label, v.Expr, v.Type ]
+                | SqlUnpivotItem.Star(changes, span) ->
+                    for name in changes.Exclude do
+                        if columns |> List.forall (fun c -> not (SqlNames.matches name c.Name)) then
+                            let hint = SqlNames.suggest name.Text (columns |> List.map (fun c -> c.Name)) |> Option.map (fun n -> $"Did you mean {n}?")
+                            fail t name.Span $"EXCLUDE names {name.Text}, which is no column of the table of UNPIVOT" hint
+                    match columns |> List.filter (fun c -> changes.Exclude |> List.forall (fun name -> not (SqlNames.matches name c.Name))) with
+                    | [] -> fail t span "EXCLUDE leaves no column to take apart" None
+                    | taken -> taken |> List.map (fun c -> c.Name, valueOf c, c.Type))
+        let read = items |> List.map (fun (_, e, _) -> reads e) |> Set.unionMany
+        let kept = columns |> List.filter (fun c -> c.Field.IsSome || not (read.Contains c.Internal))
+        for name, what in [ unpivot.Name, "names"; unpivot.Value, "values" ] do
+            if kept |> List.exists (fun c -> SqlNames.matches name c.Name) then
+                fail t name.Span $"The column of {what} of UNPIVOT is named {name.Text}, as a column of the table that stays" (Some "Name it otherwise: UNPIVOT (amount FOR month IN (...)), UNPIVOT ... ON ... INTO NAME month VALUE amount.")
+        if SqlNames.matches unpivot.Name unpivot.Value.Text then fail t unpivot.Value.Span $"The columns of names and of values of UNPIVOT are both named {unpivot.Name.Text}" None
+        let valueType =
+            items
+            |> List.reduce (fun (a, e, x) (b, _, y) ->
+                match SqlTypes.common x y with
+                | Some both -> a, e, both
+                | None ->
+                    let hint = SqlTypes.nestedAdvice x y |> Option.defaultValue $"Cast one of them: {b}::VARCHAR."
+                    fail t span $"UNPIVOT puts {a} ({SqlTypes.display x}) and {b} ({SqlTypes.display y}) in one column, and no type holds both" (Some hint))
+            |> fun (_, _, common) -> common
+        let keptColumns = kept |> List.map (fun c -> { c with Internal = (if c.Field.IsNone then c.Internal else t.Fresh c.Name); Field = None }, valueOf c)
+        let values = items |> List.map (fun (label, e, itemType) -> t.Fresh label, (if itemType.Display = valueType.Display then e else SqlExpressions.widen itemType valueType e))
+        let name, value = t.Fresh unpivot.Name.Text, t.Fresh unpivot.Value.Text
+        let index = keptColumns |> List.map (fun (c, e) -> c.Internal, e) |> List.distinctBy fst
+        let rows =
+            LogicalPlan.Unpivot(
+                LogicalPlan.Project(plan, index @ values),
+                List.map fst index,
+                [ name, items |> List.map (fun (label, _, _) -> ScalarExpr.Literal(LiteralValue.String label)); value, values |> List.map (fst >> col) ])
+        let rows = if unpivot.IncludesNulls then rows else LogicalPlan.Filter(rows, ScalarExpr.Unary(UnaryOp.IsNotNull, col value))
+        let made (identifier: SqlIdentifier) internalName columnType = { Name = identifier.Text; Internal = internalName; Type = columnType; Field = None; Unqualified = true }
+        let all = (keptColumns |> List.map fst) @ [ made unpivot.Name name LogicalTypes.String; made unpivot.Value value valueType ]
+        let renames = alias |> Option.map (fun a -> a.Columns) |> Option.defaultValue []
+        if renames.Length > all.Length then fail t span $"UNPIVOT gives {all.Length} columns; the alias names {renames.Length}" None
+        let all = all |> List.mapi (fun i c -> if i < renames.Length then { c with Name = renames.[i].Text } else c)
+        rows, { Name = alias |> Option.map (fun a -> a.Name); Columns = all; IsItem = false }
 
     /// A FROM item as a node of its own.
     and private flatten (t: SqlTranslation) (env: SqlEnvironment) (ref: SqlTableRef) : FromNode =

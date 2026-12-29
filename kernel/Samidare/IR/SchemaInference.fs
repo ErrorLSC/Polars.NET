@@ -764,30 +764,11 @@ module internal SchemaInference =
                             { f with DataType = wider f.DataType other.DataType })
                 }
 
-        | LogicalPlan.Unpivot(input, idx, _, varName, valName) ->
-            let inSchema = inferPlanSchema input
-            let idxSet = System.Collections.Generic.HashSet<string>((idx: string list), StringComparer.Ordinal)
-
-            let preservedFields =
-                inSchema.Fields |> List.filter (fun f -> idxSet.Contains f.Name)
-
-            let varField =
-                {
-                    Name = varName
-                    DataType = LogicalTypes.String
-                    Nullable = false
-                }
-
-            let valField =
-                {
-                    Name = valName
-                    DataType = LogicalType.Unknown
-                    Nullable = true
-                }
-
-            {
-                Fields = preservedFields @ [ varField; valField ]
-            }
+        // (The values of a column meet in one type as those of a COALESCE do.)
+        | LogicalPlan.Unpivot(input, index, cells) ->
+            let schema = inferPlanSchema input
+            let kept = index |> List.map (fun name -> schema.TryFindField name |> Option.defaultValue { Name = name; DataType = LogicalType.Unknown; Nullable = true })
+            { Fields = kept @ (cells |> List.map (fun (name, values) -> { Name = name; DataType = inferScalarType schema (ScalarExpr.Coalesce values); Nullable = true })) }
 
         | LogicalPlan.WithRowIndex(input, name, _) ->
             let inSchema = inferPlanSchema input

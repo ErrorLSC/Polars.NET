@@ -1469,12 +1469,10 @@ and [<RequireQualifiedAccess>] LogicalPlan =
     /// GroupBy's keys are.
     | Distinct of input: LogicalPlan * subset: string list option * keep: DistinctKeep * maintainOrder: bool
     | Explode of input: LogicalPlan * columns: string list * emptyAsNull: bool * keepNulls: bool
-    | Unpivot of
-        input: LogicalPlan *
-        index: string list *
-        on: string list option *
-        variableName: string *
-        valueName: string
+    /// Each row as many times as a list of `cells` has items: the columns `index` of the input, then a column for each of `cells` (a name
+    /// and its values, one for each of those times; as many in every list, at least one, of one type), row by row. A value is a column of
+    /// the input or a literal: what is computed is computed beneath.
+    | Unpivot of input: LogicalPlan * index: string list * cells: (string * ScalarExpr list) list
     /// The left rows, then the right rows; without `isAll`, duplicates removed.
     | Union of left: LogicalPlan * right: LogicalPlan * isAll: bool
     | WithRowIndex of input: LogicalPlan * name: string * offset: uint32 option

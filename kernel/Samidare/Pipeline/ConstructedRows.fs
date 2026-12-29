@@ -132,7 +132,7 @@ module internal ConstructedRows =
             function
             | LinqStage.Project l | LinqStage.Positional("Select", l) | LinqStage.GroupByWithResult(_, l) | LinqStage.GroupByWithElementAndResult(_, _, l)
             | LinqStage.Join(_, _, _, _, Some l) | LinqStage.GroupJoin(_, _, _, _, Some l) | LinqStage.CrossJoin(_, Some l) | LinqStage.Lateral(_, _, _, Some l)
-            | LinqStage.Explode(_, Some l) | LinqStage.Zip(_, Some l) | LinqStage.GroupPartitionSlice(_, _, Some l, _, _) -> Some l
+            | LinqStage.Explode(_, Some l) | LinqStage.Unpivot(_, Some l) | LinqStage.Zip(_, Some l) | LinqStage.GroupPartitionSlice(_, _, Some l, _, _) -> Some l
             | _ -> None
         let keepsRows =
             function

@@ -409,10 +409,10 @@ public sealed partial class PlanTests
     {
         ScalarExpr upper = ScalarExpr.NewFunction(ScalarFunction.ToTitlecase, ListModule.OfArray([Col("T")]), LogicalTypes.String);
         ScalarExpr middle = ScalarExpr.NewAggregation(AggKind.NewQuantile(0.5, QuantileMethod.Nearest), Col("L"), false);
-        LogicalPlan plan = LogicalPlan.NewUnpivot(
+        LogicalPlan plan = LogicalPlan.NewExplode(
             WithColumns(LogicalPlan.NewFilter(Scan(), Bin(BinaryOp.Eq, upper, Lit(LiteralValue.NewString("A")))),
                 ("middle", middle), ("ok", Col("I")), ("mixed", Bin(BinaryOp.Add, Col("I"), Col("L"))), ("none", Col("nothing"))),
-            ListModule.OfArray(["I"]), ListModule.OfArray(["L"]), "variable", "value");
+            ListModule.OfArray(["I", "L"]), false, false);
         var refused = Assert.Throws<UnsupportedPlanException>(() => CompiledQuery.Create(plan, [SourceBinding.NewTable(NoRows)]));
         Assert.Equal(5, refused.Parts.Count);
         Assert.Contains("to_titlecase", refused.Parts[0]);
@@ -421,8 +421,8 @@ public sealed partial class PlanTests
         Assert.StartsWith("WithColumns: Quantile", refused.Parts[1]);
         Assert.Contains("(over Int32, Int64)", refused.Parts[2]);
         Assert.Contains("there is no column 'nothing'", refused.Parts[3]);
-        Assert.Equal("Unpivot: the operator", refused.Parts[4]);
-        Assert.Contains("- Unpivot", refused.Message);
+        Assert.Equal("Explode: of 2 columns at once", refused.Parts[4]);
+        Assert.Contains("- Explode", refused.Message);
     }
 
     [Fact]

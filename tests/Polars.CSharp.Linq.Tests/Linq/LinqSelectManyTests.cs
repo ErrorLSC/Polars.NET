@@ -65,6 +65,18 @@ public class LinqSelectManyTests
         Joined((o, r) => from g in o.GroupJoin(r, y => y.Name, x => x.Name) from x in g orderby x.V, x.Id where x.Id > 1 select new { g.Key.Name, N = g.Count(), B = x.Id });
     }
 
+    /// <summary>An array written out (an unpivot): the constants of its items, whatever the columns beside them are called, and computed values, row by row.</summary>
+    [Fact]
+    public void Items_Of_An_Array_Written_Out()
+    {
+        Joined((o, r) => r.SelectMany(x => new[] { new { x.Id, Of = "value", N = (int?)x.V }, new { x.Id, Of = "option", N = x.Opt } }));
+        Joined((o, r) => r.SelectMany(x => new[] { new { Of = "V", N = x.V * 2 }, new { Of = "Id", N = x.Id } }, (x, q) => new { x.Name, q.Of, Next = q.N + 1 }));
+        Joined((o, r) => r.SelectMany(x => new[] { x.V, x.Id, 7 }));
+        Joined((o, r) => from x in r from q in new[] { new { Of = 1, N = x.V, S = x.Name }, new { Of = 2, N = x.Id, S = "own" } } where q.N > 4 orderby x.Id, q.Of select new { x.Name, q.Of, q.N, q.S });
+        Joined((o, r) => o.GroupJoin(r, y => y.Name, x => x.Name, (y, g) => new { y.Id, N = g.Count() }).SelectMany(t => new[] { t.N, t.Id }));
+        Listed(l => l.SelectMany(x => new[] { x.T.Length, x.Id }, (x, n) => new { x.Id, n }));
+    }
+
     /// <summary>Each `let` wraps the row again, the group within.</summary>
     [Fact]
     public void Lets_After_The_Rows_Of_A_Group()

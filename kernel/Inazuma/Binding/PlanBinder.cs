@@ -75,8 +75,8 @@ internal sealed partial class PlanBinder
         /// <summary>The join it ends in, if it does: the end of the build side's stage, and the rest of it but for the numbers known later.</summary>
         public (Draft Build, JoinProbe Join)? Probe { get; set; }
 
-        /// <summary>The lists it ends in, if it does: the next pipeline takes a row for each item.</summary>
-        public ExplodeEnd? Explode { get; set; }
+        /// <summary>The lists or the cells it ends in, if it does: the next pipeline takes a row for each.</summary>
+        public ManyEnd? Many { get; set; }
 
         /// <summary>Its steps that keep rows by a join, with the end of the build side's stage.</summary>
         public List<(JoinStep Step, Draft Build)> Kept { get; } = [];
@@ -120,9 +120,9 @@ internal sealed partial class PlanBinder
         /// <param name="output">The registers.</param>
         /// <param name="reads">The stage it reads, by number, or -1.</param>
         /// <param name="probe">The join it ends in.</param>
-        /// <param name="explode">The lists it ends in.</param>
-        public Pipeline Pipeline(int[] output, int reads, JoinProbe? probe, ExplodeEnd? explode) => Execution.Pipeline.Pruned(new(Source, reads, Inputs.Length == 0, -1, [.. Columns], [.. Expressions.Steps], output,
-            [.. Expressions.Literals], Expressions.Registers, Expressions.Predicates, [.. Limits], Joins, Part, probe) { Filter = Filter, InOrder = InOrder, FromEnd = FromEnd, Explode = explode }, Expressions.StorageOf, Sink is not null);
+        /// <param name="many">The lists or the cells it ends in.</param>
+        public Pipeline Pipeline(int[] output, int reads, JoinProbe? probe, ManyEnd? many) => Execution.Pipeline.Pruned(new(Source, reads, Inputs.Length == 0, -1, [.. Columns], [.. Expressions.Steps], output,
+            [.. Expressions.Literals], Expressions.Registers, Expressions.Predicates, [.. Limits], Joins, Part, probe) { Filter = Filter, InOrder = InOrder, FromEnd = FromEnd, Many = many }, Expressions.StorageOf, Sink is not null);
     }
 
     /// <summary>The rows of a plan node: the pipeline that gives them, and their columns there.</summary>
@@ -240,7 +240,7 @@ internal sealed partial class PlanBinder
         {
             int[] output;
             JoinProbe? probe = null;
-            ExplodeEnd? explode = null;
+            ManyEnd? many = null;
             bool[] referred = [];
             if (next.TryGetValue(draft, out Draft? taker))
             {
@@ -255,8 +255,8 @@ internal sealed partial class PlanBinder
                     read[build].UnionWith(built);
                     probe = join with { Table = ends.IndexOf(build), Built = built, Referred = Referred([.. built.Select(o => o + draft.Given.Length)]) };
                 }
-                // The item of each row comes behind the row's columns, where it is read.
-                if (draft.Explode is { } exploded) explode = exploded with { Items = taken.Contains(draft.Given.Length) };
+                // What is made of a row comes behind the row's columns, where it is read.
+                many = draft.Many?.Taken([.. taken.Where(o => o >= draft.Given.Length).Select(o => o - draft.Given.Length)]);
 
                 // Of the columns the next pipeline takes, those whose lists it reads by their rows alone.
                 bool[] Referred(int[] ordinals) => [.. ordinals.Select(o => pipelines[taker].Columns.Where(c => c.Ordinal == o).All(c => pipelines[taker].TakesReferred(c.Register)))];
@@ -267,7 +267,7 @@ internal sealed partial class PlanBinder
                 output = sinks[draft]?.Inputs ?? result;
             }
             foreach (var (step, build) in draft.Kept) step.Table = ends.IndexOf(build);
-            Pipeline pipeline = draft.Pipeline(output, draft.Reads is null ? -1 : ends.IndexOf(draft.Reads), probe, explode) with { Referred = referred };
+            Pipeline pipeline = draft.Pipeline(output, draft.Reads is null ? -1 : ends.IndexOf(draft.Reads), probe, many) with { Referred = referred };
             if (draft.Merge is { } merge) pipeline = pipeline with { Entry = Merged(merge, pipeline) };
             if (draft.Grouped is { } grouped) pipeline = pipeline with { Entry = Grouped(grouped, pipeline) };
             if (draft.Turned is { } turned) pipeline = pipeline with { Entry = Turned(turned, pipeline) };
@@ -444,6 +444,9 @@ internal sealed partial class PlanBinder
 
             case LogicalPlan.Explode explode:
                 return Node(explode.input) is { } lists ? Explode(explode, lists) : null;
+
+            case LogicalPlan.Unpivot unpivot:
+                return Node(unpivot.input) is { } wide ? Unpivot(unpivot, wide) : null;
 
             case LogicalPlan.Project project:
             {
@@ -702,12 +705,40 @@ internal sealed partial class PlanBinder
         }
         Bound others = input with { Scope = new([.. input.Scope.Columns.Where(c => c.Name != name)]) };
         input.Draft.Given = Carried(others);
-        input.Draft.Explode = new(lists, explode.emptyAsNull, explode.keepNulls, Items: true, ofCounts);
+        input.Draft.Many = new ExplodeEnd(lists, explode.emptyAsNull, explode.keepNulls, Items: true, ofCounts);
         Draft exploded = new(_unsupported) { Inputs = [input.Draft] };
         Bound carried = Moved(others, exploded);
         int items = exploded.Read(exploded.Expressions.Column(name, item));
         Queue<(string Name, int Register, string? WhyNot)> rest = new(carried.Scope.Columns);
         return new(exploded, new([.. input.Scope.Columns.Select(c => c.Name == name ? (name, items, null) : rest.Dequeue())]));
+    }
+
+    /// <summary>
+    /// Each row once for every cell of a column, with the columns of the index and, behind them, those cells: the pipeline ends there, and the
+    /// next one takes the rows, in the order of the rows and of the cells.
+    /// </summary>
+    private Bound? Unpivot(LogicalPlan.Unpivot unpivot, Bound input)
+    {
+        int refused = _unsupported.Count;
+        List<(string Name, IArrowType Type, UnpivotCells Cells)> made = [];
+        foreach (var (name, values) in unpivot.cells)
+        {
+            int[] cells = [.. values.Select(value => BindOrNone(input, value, "Unpivot"))];
+            if (cells.Contains(ExpressionBinder.None)) continue; // noted
+            if (input.Expressions.BroughtTogether(cells, "Unpivot") is not { } type) Note($"Unpivot: the column '{name}' of values of {string.Join(", ", cells.Select(c => input.Expressions.TypeOf(c).Name).Distinct())}");
+            else made.Add((name, type, new(cells, StorageTypes.InBlocks(type))));
+        }
+        Bound others = input with { Scope = new([.. unpivot.index.Select(name => (name, input.Scope.Find(name), input.Scope.WhyNot(name)))]) };
+        foreach (var (name, register, why) in others.Scope.Columns)
+        {
+            if (register == ExpressionBinder.None) Note($"Unpivot: {why ?? $"there is no column '{name}'"}");
+        }
+        if (_unsupported.Count > refused || made.Count < unpivot.cells.Length) return null;
+        input.Draft.Given = Carried(others);
+        input.Draft.Many = new UnpivotEnd(unpivot.cells.Head.Item2.Length, [.. made.Select(static m => m.Cells)]);
+        Draft many = new(_unsupported) { Inputs = [input.Draft] };
+        Bound carried = Moved(others, many);
+        return new(many, new([.. carried.Scope.Columns, .. made.Select(m => (m.Name, many.Read(many.Expressions.Column(m.Name, m.Type)), (string?)null))]));
     }
 
     /// <summary>One row of each group of rows equal in <paramref name="subset"/> (null: in every column).</summary>
@@ -835,7 +866,6 @@ internal sealed partial class PlanBinder
     {
         LogicalPlan.JoinAsOf => "JoinAsOf",
         LogicalPlan.Lateral => "Lateral",
-        LogicalPlan.Unpivot => "Unpivot",
         _ => "An unknown node",
     };
 }

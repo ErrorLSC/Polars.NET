@@ -218,6 +218,10 @@ module internal PredicatePushdown =
                 ->
                 LogicalPlan.Explode(pushdownConjunct pred input, columns, emptyAsNull, keepNulls)
 
+            // 11. Past an unpivot, when it reads the columns every row made of a row has: those stay or go together.
+            | LogicalPlan.Unpivot(input, index, cells) when not refCols.IsEmpty && refCols |> Set.forall (fun c -> List.contains c index) ->
+                LogicalPlan.Unpivot(pushdownConjunct pred input, index, cells)
+
             // Base case: cannot push down further
             | _ ->
                 LogicalPlan.Filter(plan, pred)

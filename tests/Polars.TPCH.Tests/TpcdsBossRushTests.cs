@@ -817,31 +817,10 @@ public class TpcdsBossRushTests
         var results = query.ToList();
         Assert.Equal(6, results.Count);
 
-        // Polars UNPIVOT concatenates unpivoted columns column-by-column:
-        // First all Q1 rows, then all Q2 rows, then all Q3 rows:
-        Assert.Equal("Electronics", results[0].Department);
-        Assert.Equal("Q1", results[0].Quarter);
-        Assert.Equal(100.0, results[0].Sales);
-
-        Assert.Equal("Clothing", results[1].Department);
-        Assert.Equal("Q1", results[1].Quarter);
-        Assert.Equal(50.0, results[1].Sales);
-
-        Assert.Equal("Electronics", results[2].Department);
-        Assert.Equal("Q2", results[2].Quarter);
-        Assert.Equal(120.0, results[2].Sales);
-
-        Assert.Equal("Clothing", results[3].Department);
-        Assert.Equal("Q2", results[3].Quarter);
-        Assert.Equal(60.0, results[3].Sales);
-
-        Assert.Equal("Electronics", results[4].Department);
-        Assert.Equal("Q3", results[4].Quarter);
-        Assert.Equal(140.0, results[4].Sales);
-
-        Assert.Equal("Clothing", results[5].Department);
-        Assert.Equal("Q3", results[5].Quarter);
-        Assert.Equal(70.0, results[5].Sales);
+        // Row by row, as LINQ to Objects: the quarters of the first department, then those of the second.
+        Assert.Equal(
+            [("Electronics", "Q1", 100.0), ("Electronics", "Q2", 120.0), ("Electronics", "Q3", 140.0), ("Clothing", "Q1", 50.0), ("Clothing", "Q2", 60.0), ("Clothing", "Q3", 70.0)],
+            results.Select(r => (r.Department, r.Quarter, r.Sales)));
 
         // =========================================================================
         // Pattern 2: ValueTuple syntax with renaming and downstream Filter + OrderBy

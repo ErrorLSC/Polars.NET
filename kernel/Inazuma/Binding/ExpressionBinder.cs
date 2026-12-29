@@ -385,13 +385,20 @@ internal sealed partial class ExpressionBinder(List<string> unsupported)
         }
         int[] values = [.. e.exprs.Select(x => Bind(x, node))];
         if (values.Length == 0 || values.Contains(None)) return None;
-        IArrowType? type = TypeOf(values[0]);
-        foreach (int v in values.AsSpan(1)) type = type is null ? null : Common(type, TypeOf(v));
-        if (type is null) return None;
-        values = [.. values.Select(v => Aligned(v, type, node))];
+        if (BroughtTogether(values, node) is not { } type) return None;
         int target = Add(type, e, Under(values), values.Max(v => _registers[v].Digits));
         Steps.Add(new CoalesceStep(target, values, _registers[target].Storage));
         return target;
+    }
+
+    /// <summary>The type of a column whose values come from several registers, each of which is that register brought to it; null where they share none.</summary>
+    public IArrowType? BroughtTogether(int[] values, string node)
+    {
+        IArrowType? type = TypeOf(values[0]);
+        foreach (int v in values.AsSpan(1)) type = type is null ? null : Common(type, TypeOf(v));
+        if (type is null) return null;
+        for (int i = 0; i < values.Length; i++) values[i] = Aligned(values[i], type, node);
+        return type;
     }
 
     /// <summary>The type of a column whose values come from columns of two types: the one they share (of decimals, one that has the places and the whole digits of both: see <see cref="Aligned"/>), or null when that takes a conversion.</summary>

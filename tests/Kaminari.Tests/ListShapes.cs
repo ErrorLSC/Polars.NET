@@ -93,6 +93,8 @@ public static partial class Shapes
         OfLists("list SequenceEqual captured", static b => b.Where(static x => !x.Counts.SequenceEqual(NoCounts) || x.Names.SequenceEqual(SomeNames)).Select(static x => x.Id)),
         OfLists("list SequenceEqual", static b => b.Where(static x => x.Counts.SequenceEqual(x.Counts)).Select(static x => x.Id)),
         // Step 6: rows made of the items, and lists made of the rows of a group.
+        OfLists("array of lists SelectMany", static b => b.SelectMany(static x => new[] { new { x.Id, Kind = "counts", N = x.Counts }, new { x.Id, Kind = "again", N = x.Counts } })),
+        OfLists("array SelectMany with lists", static b => b.SelectMany(static x => new[] { x.Counts.Length, x.Names.Length }, static (x, n) => new { x.Id, n, x.Scores })),
         OfLists("list SelectMany", static b => b.SelectMany(static x => x.Counts)),
         OfLists("list SelectMany texts", static b => b.Where(static x => x.Id % 2 == 0).SelectMany(static x => x.Names)),
         OfLists("list SelectMany nullable", static b => b.Where(static x => x.Scores != null).SelectMany(static x => x.Scores!)),

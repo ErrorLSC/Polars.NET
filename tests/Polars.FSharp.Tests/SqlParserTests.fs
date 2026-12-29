@@ -232,6 +232,15 @@ module SqlParserTests =
     // ----------------------------------------------------------------------------------------------------------
 
     [<Fact>]
+    let ``UNPIVOT is written out behind its table`` () =
+        Assert.Equal(
+            "SELECT * FROM t UNPIVOT (v FOR n IN (a, (b * 2) AS 'c', * EXCLUDE (d)))",
+            formatted("UNPIVOT t ON a, b * 2 AS c, * EXCLUDE d INTO NAME n VALUE v").Replace("\n", " "))
+        Assert.Equal(
+            "SELECT * FROM (t JOIN u ON (t.a = u.a)) UNPIVOT INCLUDE NULLS (v FOR n IN (a AS 'it''s')) AS w(x)",
+            formatted("SELECT * FROM (t JOIN u ON t.a = u.a) UNPIVOT INCLUDE NULLS (v FOR n IN (a AS 'it''s')) w(x)").Replace("\n", " "))
+
+    [<Fact>]
     let ``A misspelt keyword is named`` () =
         let e = fails "SELECT a\nFORM t"
         Assert.Equal(

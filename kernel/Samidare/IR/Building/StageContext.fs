@@ -156,6 +156,12 @@ module internal StageContext =
                     match result with
                     | Some result -> paired result rest (Some >> stage)
                     | None -> Some(stage None :: rest))
+            | LinqStage.Unpivot(items, result) :: rest ->
+                over items
+                |> Option.bind (fun items ->
+                    match result with
+                    | Some result -> paired result rest (fun result -> LinqStage.Unpivot(items, Some result))
+                    | None -> Some(LinqStage.Unpivot(items, None) :: rest))
             | _ -> None
         write finish row stages
 

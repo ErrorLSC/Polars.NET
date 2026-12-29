@@ -557,25 +557,24 @@ internal static class PolarsPhysicalLowerer
     }
 
     /// <summary>
-    /// An unpivot in the IR's order: one block per unpivoted column, in the order of the columns, each block in the
-    /// input's order. The streaming engine unpivots morsel by morsel (every column of one morsel before the next
-    /// morsel), so the rows are numbered first and sorted by their column's position, then their number.
+    /// An unpivot row by row, which the engine's own is not (it gives a block of rows for each column): each row with the numbers of its
+    /// cells, a list taken apart, and of each column the value of that number.
     /// </summary>
-    private static LazyFrameHandle LowerUnpivot(LazyFrameHandle input, LogicalPlan.Unpivot u)
+    private static LogicalPlan Exploded(LogicalPlan.Unpivot u)
     {
-        const string row = "__unpivot_row";
-        string[] on = u.on.OrNull() is { IsEmpty: false } columns
-            ? [.. columns]
-            : [.. SchemaOfLazyFrame(input).Fields.Select(f => f.Name).Where(n => !u.index.Contains(n))];
-        var numbered = PolarsWrapper.LazyFrameWithRowIndex(input, row, 0);
-        var unpivoted = PolarsWrapper.LazyUnpivot(numbered, PolarsWrapper.SelectorCols([.. u.index, row]), PolarsWrapper.SelectorCols(on), u.variableName, u.valueName);
-        if (on.Length <= 1) return PolarsWrapper.LazyFrameDrop(unpivoted, PolarsWrapper.SelectorCols([row]));
-        // The position of the row's column: its name compared with each column's, the last one by elimination.
-        var position = PolarsWrapper.Lit(on.Length - 1);
-        for (int i = on.Length - 2; i >= 0; i--)
-            position = PolarsWrapper.IfElse(PolarsWrapper.Eq(PolarsWrapper.Col(u.variableName), PolarsWrapper.Lit(on[i])), PolarsWrapper.Lit(i), position);
-        var ordered = PolarsWrapper.LazyFrameSort(unpivoted, [position, PolarsWrapper.Col(row)], [false, false], [false, false], maintainOrder: false);
-        return PolarsWrapper.LazyFrameDrop(ordered, PolarsWrapper.SelectorCols([row]));
+        const string place = "__unpivot_cell";
+        int count = u.cells.Head.Item2.Length;
+        ScalarExpr Number(int i) => ScalarExpr.NewLiteral(LiteralValue.NewInt32(i));
+        ScalarExpr ValueOf(ScalarExpr[] values)
+        {
+            ScalarExpr value = values[^1];
+            for (int i = values.Length - 2; i >= 0; i--) value = ScalarExpr.NewConditional(ScalarExpr.NewBinary(BinaryOp.Eq, ScalarExpr.NewColumn(place), Number(i)), values[i], value);
+            return value;
+        }
+        ScalarExpr places = ScalarExpr.NewFunction(ScalarFunction.ListOf, ListModule.OfSeq(Enumerable.Range(0, count).Select(Number)), LogicalType.NewListOf(LogicalTypes.Int32));
+        LogicalPlan numbered = LogicalPlan.NewExplode(LogicalPlan.NewWithColumns(u.input, ListModule.OfArray([Tuple.Create(place, places)])), ListModule.OfArray([place]), false, false);
+        return LogicalPlan.NewProject(numbered, ListModule.OfSeq([.. u.index.Select(static name => Tuple.Create(name, ScalarExpr.NewColumn(name))),
+            .. u.cells.Select(cell => Tuple.Create(cell.Item1, ValueOf([.. cell.Item2])))]));
     }
 
     /// <summary>
@@ -833,7 +832,7 @@ internal static class PolarsPhysicalLowerer
                 return PolarsWrapper.LazyExplode(Lower(e.input), PolarsWrapper.SelectorCols([.. e.columns]), e.emptyAsNull, e.keepNulls);
 
             case LogicalPlan.Unpivot u:
-                return LowerUnpivot(Lower(u.input), u);
+                return Lower(Exploded(u));
 
             case LogicalPlan.Union u:
             {

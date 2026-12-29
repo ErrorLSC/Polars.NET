@@ -222,9 +222,10 @@ internal sealed unsafe class Worker : IDisposable
             Join(probe, _all[_pipeline.Next]);
             return;
         }
-        if (_pipeline.Explode is { } explode)
+        if (_pipeline.Many is { } many)
         {
-            Explode(explode, _all[_pipeline.Next]);
+            if (many is ExplodeEnd explode) Explode(explode, _all[_pipeline.Next]);
+            else Unpivot((UnpivotEnd)many, _all[_pipeline.Next]);
             return;
         }
         if (_pipeline.Next >= 0)
@@ -390,6 +391,36 @@ internal sealed unsafe class Worker : IDisposable
             Span<ulong> mask = _pairs!.RentMask(count);
             Masks.Fill(mask, count, true);
             return mask;
+        }
+    }
+
+    // Each row kept several times over, a block of those rows at a time: its columns, then of each column of cells the value of that time.
+    private void Unpivot(UnpivotEnd end, Worker next)
+    {
+        int* rows = Scratch.RentPointer<int>(_options.BlockRows), times = Scratch.RentPointer<int>(_options.BlockRows);
+        ColumnBlock[][] cells = [.. end.Cells.Select(c => (ColumnBlock[])[.. c.Registers.Select(r => BlockKernels.Pickable(Registers[r], c.Storage, Scratch))])];
+        ReadOnlySpan<ulong> wanted = Wanted;
+        for (int row = 0, time = 0; row < Length;)
+        {
+            int count = 0;
+            while (count < _options.BlockRows && row < Length)
+            {
+                if (time == 0 && !wanted.IsEmpty && (wanted[row >> 6] >> (row & 63) & 1) == 0)
+                {
+                    row++;
+                    continue;
+                }
+                (rows[count], times[count]) = (row, time);
+                count++;
+                if (++time < end.Times) continue;
+                time = 0;
+                row++;
+            }
+            if (count == 0) return;
+            Span<ColumnBlock> given = Carried(rows, count, cells.Length);
+            for (int c = 0; c < cells.Length; c++) given[^(cells.Length - c)] = BlockKernels.Pick(cells[c], times, rows, count, end.Cells[c].Storage, _pairs);
+            next.Run(given, count, null, count);
+            if (_all.IsOver(_pipeline.Next)) return;
         }
     }
 

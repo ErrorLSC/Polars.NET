@@ -1,8 +1,8 @@
 /// Contract for the reshaping nodes.
 /// - Explode: one row per list element, rows in input order and elements in list order. An empty list gives a
 ///   null row with `emptyAsNull` (otherwise none); a null list gives a null row with `keepNulls` (otherwise none).
-/// - Unpivot: columns `index..., variable, value`; one block of rows per `on` column, in `on` order, each block
-///   in input row order.
+/// - Unpivot: the columns of the index, then one for each list of cells; every row as many times as a list has cells,
+///   those rows one behind the other, in input row order.
 /// - JoinAsOf: every left row once, in left order, with the right row whose `on` key is nearest by the strategy
 ///   (Backward: greatest key <= the left key; Forward: least >= ; Nearest: closest), among right rows with
 ///   equal `by` keys; `<=` / `>=` become `<` / `>` without AllowEq. No such row gives nulls. Both sides are
@@ -31,12 +31,13 @@ let ``Explode lists elements in order and handles empty and null lists by its fl
 type WIDE = { Id: int64; A: int64; B: int64 }
 
 [<Fact>]
-let ``Unpivot lists one block per on column`` () =
+let ``Unpivot gives the rows made of a row one behind the other`` () =
     let t = Tables()
     let rows: WIDE array = [| { Id = 1L; A = 10L; B = 20L }; { Id = 2L; A = 11L; B = 21L } |]
-    let plan = LogicalPlan.Unpivot(t.Scan rows, [ "Id" ], Some [ "B"; "A" ], "variable", "value")
+    let text s = ScalarExpr.Literal(LiteralValue.String s)
+    let plan = LogicalPlan.Unpivot(t.Scan rows, [ "Id" ], [ "variable", [ text "B"; text "A" ]; "value", [ col "B"; col "A" ] ])
     Conformance.columns t plan [ "Id"; "variable"; "value" ]
-    Conformance.rowsInOrder t plan [ [ 1L; "B"; 20L ]; [ 2L; "B"; 21L ]; [ 1L; "A"; 10L ]; [ 2L; "A"; 11L ] ]
+    Conformance.rowsInOrder t plan [ [ 1L; "B"; 20L ]; [ 1L; "A"; 10L ]; [ 2L; "B"; 21L ]; [ 2L; "A"; 11L ] ]
 
 type LT = { Id: int64; G: int64; T: int64 }
 type RT = { RG: int64; RT: int64; RV: string }

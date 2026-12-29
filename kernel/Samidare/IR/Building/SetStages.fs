@@ -325,63 +325,6 @@ module internal SetStages =
                     Some "The value of DefaultIfEmpty is not known before the query runs, or does not give the members of the element."
                 continueWith (fallback state) rowShape tail
 
-    /// Unpivot (a SelectMany over member values).
-    let unpivot (env: StageEnv) (continueWith: StageContinuation) (state: CompiledLogicalQuery) (rowShape: RowShape) (tail: LinqStage list) (colLam: LambdaExpression) (resLambdaOpt: LambdaExpression option) : CompiledLogicalQuery =
-        let availableCols = (SchemaInference.inferPlanSchema state.Plan).ColumnNames
-        match tryExtractUnpivotPattern colLam resLambdaOpt with
-        | Some pattern ->
-            let explicitIndexCols = pattern.ExplicitIndexCols
-            let onCols = pattern.OnCols
-            let indexCols =
-                if not explicitIndexCols.IsEmpty then explicitIndexCols
-                else availableCols |> List.filter (fun c -> not (Array.contains c onCols))
-
-            if indexCols.IsEmpty then
-                continueWith (fallback state) rowShape tail
-            else
-                let unpivotPlan = LogicalPlan.Unpivot(state.Plan, indexCols, Some (Array.toList onCols), pattern.VariableName, pattern.ValueName)
-                let postUnpivotCols = indexCols @ [ pattern.VariableName; pattern.ValueName ]
-                let leftScope, innerScope =
-                    match resLambdaOpt with
-                    | Some resSel when resSel.Parameters.Count >= 2 -> resSel.Parameters.[0].Name, resSel.Parameters.[1].Name
-                    | _ -> colLam.Parameters.[0].Name, "q"
-                let updatedRowShape =
-                    let outer, inner = RowScope.Named leftScope, RowScope.Named innerScope
-                    let outerMappings = indexCols |> List.map (fun c -> (outer, c), c)
-                    let innerMappings =
-                        [
-                            (inner, pattern.VariableName), pattern.VariableName
-                            (inner, pattern.ValueName), pattern.ValueName
-                            (inner, pattern.VarPropName), pattern.VariableName
-                            (inner, pattern.ValPropName), pattern.ValueName
-                            (inner, "Item1"), pattern.VariableName
-                            (inner, "Item2"), pattern.ValueName
-                        ]
-                    // The current shape's entries win over the unpivot's.
-                    RowShape.OfEntries(outerMappings @ innerMappings).Union rowShape
-
-                match resLambdaOpt with
-                | TransparentOrNoResSelector ->
-                    // The row `new { d, q }` holds both under their members' names.
-                    let rowRowShape =
-                        resLambdaOpt
-                        |> Option.bind (fun resSel -> tryExtractMemberBindings resSel.Body)
-                        |> Option.bind (
-                            EntityPacking.tryReshapeRow updatedRowShape
-                                [ leftScope, EntityPacking.rowSideOf rowShape indexCols
-                                  innerScope, RowSide.Entity(updatedRowShape.Members(RowScope.Named innerScope)) ])
-                        |> Option.defaultValue updatedRowShape
-                    continueWith { state with Plan = unpivotPlan } rowRowShape tail
-                | ConcreteResSelector resSel ->
-                    let resCtx = TranslationContext.ScopedEntity([ leftScope; innerScope ], updatedRowShape, postUnpivotCols)
-                    match extractProjections resCtx unpivotPlan resSel.Body with
-                    | Some projs ->
-                        continueWith { state with Plan = LogicalPlan.Project(unpivotPlan, projs) } RowShape.Empty tail
-                    | None ->
-                        continueWith (clientMap RowShape.Empty resSel { state with Plan = unpivotPlan }) RowShape.Empty tail
-        | None ->
-            continueWith (fallback state) rowShape tail
-
     /// A SelectMany over a list of the row (`x => x.Tags.Where(..)`): a row for each element, in a column of its own, over which
     /// the list's Where and Select run; a list without elements gives no row.
     let explode (env: StageEnv) (continueWith: StageContinuation) (state: CompiledLogicalQuery) (rowShape: RowShape) (tail: LinqStage list) (colLam: LambdaExpression) (resSelOpt: LambdaExpression option) : CompiledLogicalQuery =
@@ -428,3 +371,113 @@ module internal SetStages =
         match exploded with
         | Some(plan, shape) -> continueWith { state with Plan = plan } shape tail
         | None -> continueWith (fallback state) rowShape tail
+
+    /// A SelectMany over an array written out (`x => new[] { new { M = "jan", V = x.Jan }, new { M = "feb", V = x.Feb } }`): each row once for
+    /// each item of it, in their order. The row made with each of the items is a projection; what differs from one to the other are the cells
+    /// of an Unpivot, what does not its index. Where a row is no projection of its own, the array is taken apart as any list is.
+    let unpivot (env: StageEnv) (continueWith: StageContinuation) (state: CompiledLogicalQuery) (rowShape: RowShape) (tail: LinqStage list) (colLam: LambdaExpression) (resSelOpt: LambdaExpression option) : CompiledLogicalQuery =
+        let columns = (SchemaInference.inferPlanSchema state.Plan).ColumnNames
+        let row = colLam.Parameters.[0]
+        // The parameters replaced, and members read of an item written out the values they were given.
+        let resultWith (item: Expression) =
+            match resSelOpt with
+            | None -> Expression.Lambda(item, row)
+            | Some result ->
+                let visitor =
+                    { new ExpressionVisitor() with
+                        override _.VisitParameter p =
+                            if obj.ReferenceEquals(p, result.Parameters.[0]) then row
+                            elif obj.ReferenceEquals(p, result.Parameters.[1]) then item
+                            else p
+                        override this.VisitMember node =
+                            let target = this.Visit node.Expression
+                            let given =
+                                if isNull target then None
+                                else RowExpressions.tryExtractMemberBindings (ExpressionPatterns.unwrap target) |> Option.bind (List.tryFind (fun (name, _) -> name = node.Member.Name))
+                            match given with
+                            | Some(_, value) when value.Type = node.Type -> value
+                            | Some(_, value) -> Expression.Convert(value, node.Type)
+                            | None -> node.Update target }
+                Expression.Lambda(visitor.Visit result.Body, row)
+        /// The columns of a projection of these rows, each as an expression over them.
+        let columnsOf (plan: LogicalPlan) : (string * ScalarExpr) list option =
+            let same (p: LogicalPlan) = obj.ReferenceEquals(p, state.Plan)
+            let beside (computed: (string * ScalarExpr) list) =
+                (columns |> List.filter (fun c -> computed |> List.forall (fun (name, _) -> name <> c)) |> List.map (fun c -> c, ScalarExpr.Column c)) @ computed
+            match plan with
+            | p when same p -> Some(beside [])
+            | LogicalPlan.WithColumns(p, computed) when same p -> Some(beside computed)
+            | LogicalPlan.Project(p, projections) when same p -> Some projections
+            | LogicalPlan.Project(LogicalPlan.WithColumns(p, computed), projections) when same p ->
+                let known = Map.ofList (beside computed)
+                Some(projections |> List.map (fun (name, e) -> name, ScalarExprOps.substitute known.TryFind e))
+            | _ -> None
+        let items =
+            match ExpressionPatterns.unwrap colLam.Body with
+            | :? NewArrayExpression as array -> List.ofSeq array.Expressions
+            | _ -> []
+        let rows =
+            items
+            |> List.map (fun item ->
+                RowStages.tryProject state rowShape columns (resultWith item)
+                |> Option.bind (fun (plan, shape) -> columnsOf plan |> Option.map (fun made -> made, shape)))
+        // The columns of the rows, each with its value for every item, and the shape they have.
+        let made : ((string * ScalarExpr list) list * RowShape) option =
+            if rows.IsEmpty || rows |> List.exists Option.isNone then None
+            else
+                let rows = rows |> List.map Option.get
+                let first, shape = rows.Head
+                if rows |> List.forall (fun (_, s) -> s.IsEmpty) then
+                    let names = first |> List.map fst
+                    if rows |> List.forall (fun (columns, _) -> List.map fst columns = names) then
+                        Some(first |> List.mapi (fun i (name, _) -> name, rows |> List.map (fun (columns, _) -> snd columns.[i])), RowShape.Empty)
+                    else None
+                else
+                    // The columns go by names of their own for each item: a member's are those its shape names.
+                    let keys (s: RowShape) = s.Entries |> List.map fst
+                    if rows |> List.exists (fun (_, s) -> keys s <> keys shape || s.CompositeKeys <> shape.CompositeKeys) then None
+                    else
+                        let known = rows |> List.map (fun (columns, s) -> Map.ofList columns, Map.ofList s.Entries)
+                        let valuesOf key = known |> List.map (fun (columns, entries) -> Map.tryFind (Map.find key entries) columns)
+                        let entries = shape.Entries |> List.map (fun (key, _) -> key, valuesOf key)
+                        if entries |> List.exists (snd >> List.exists Option.isNone) then None
+                        else
+                            let entries = entries |> List.map (fun (key, values) -> key, values |> List.map Option.get)
+                            let named =
+                                entries
+                                |> List.map snd
+                                |> List.distinct
+                                |> List.map (fun values ->
+                                    match values.Head with
+                                    | ScalarExpr.Column c when values |> List.forall ((=) values.Head) -> c, values
+                                    | _ -> CompilationScope.Current.FreshName "cell", values)
+                            let columnOf = Map.ofList entries
+                            let nameOf values = named |> List.find (fun (_, other) -> other = values) |> fst
+                            Some(named, shape.Moved(fun (key, _) -> nameOf columnOf.[key]))
+        match made with
+        | None -> explode env continueWith state rowShape tail colLam resSelOpt
+        | Some(columns, shape) ->
+            let isSame (_, values: ScalarExpr list) = values |> List.forall ((=) values.Head)
+            let index, cells =
+                match columns |> List.partition isSame with
+                // Items all alike: a row for each of them nonetheless.
+                | first :: index, [] -> index, [ first ]
+                | split -> split
+            let beneath = System.Collections.Generic.List<string * ScalarExpr>()
+            for name, values in index do
+                beneath.Add(name, values.Head)
+            let cell (value: ScalarExpr) =
+                match value with
+                | ScalarExpr.Literal _ -> value
+                | _ ->
+                    match beneath |> Seq.tryFind (fun (_, other) -> other = value) with
+                    | Some(name, _) -> ScalarExpr.Column name
+                    | None ->
+                        let name = CompilationScope.Current.FreshName "cell"
+                        beneath.Add(name, value)
+                        ScalarExpr.Column name
+            let cells = cells |> List.map (fun (name, values) -> name, values |> List.map cell)
+            let unpivoted = LogicalPlan.Unpivot(LogicalPlan.Project(state.Plan, List.ofSeq beneath), List.map fst index, cells)
+            let names = columns |> List.map fst
+            let plan = if names = (List.map fst index @ List.map fst cells) then unpivoted else LogicalPlan.Project(unpivoted, names |> List.map (fun n -> n, ScalarExpr.Column n))
+            continueWith { state with Plan = plan } shape tail

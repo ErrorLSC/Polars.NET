@@ -264,6 +264,106 @@ internal static unsafe partial class BlockKernels
         return target;
     }
 
+    /// <summary>A block as <see cref="Pick(ColumnBlock[], int*, int*, int, StorageType, BlockScratch)"/> takes it: of <paramref name="storage"/>, not a dictionary.</summary>
+    public static ColumnBlock Pickable(in ColumnBlock block, StorageType storage, BlockScratch scratch) =>
+        block.Encoding == BlockEncoding.Constant && block.Storage == storage && !StorageTypes.IsNested(storage) ? block : Flatten(block, storage, scratch);
+
+    /// <summary>
+    /// <paramref name="count"/> values, each that of row <c>rows[i]</c> of the block <c>which[i]</c> of <paramref name="blocks"/> (<see cref="Pickable"/>):
+    /// a flat block of <paramref name="storage"/>. Neither is checked.
+    /// </summary>
+    public static ColumnBlock Pick(ColumnBlock[] blocks, int* which, int* rows, int count, StorageType storage, BlockScratch scratch)
+    {
+        if (storage == StorageType.Null) return ColumnBlock.Nulls(count);
+        if (StorageTypes.IsNested(storage)) return PickNested(blocks, which, rows, count, storage, scratch);
+        // Of a constant every row is the first.
+        void** values = (void**)scratch.RentPointer<nint>(blocks.Length);
+        ulong** valid = (ulong**)scratch.RentPointer<nint>(blocks.Length);
+        int* steps = scratch.RentPointer<int>(blocks.Length);
+        bool nulls = false, bound = true;
+        ColumnBlock result = ColumnBlock.Flat(storage, null, null, count);
+        for (int b = 0; b < blocks.Length; b++)
+        {
+            ref readonly ColumnBlock block = ref blocks[b];
+            values[b] = block.Values;
+            valid[b] = block.Valid;
+            steps[b] = block.Encoding == BlockEncoding.Constant ? 0 : 1;
+            nulls |= block.Valid != null;
+            bound &= block.Bound != 0;
+            result.Bound = Math.Max(result.Bound, block.Bound);
+            result.BufferCount += block.BufferCount;
+        }
+        if (!bound) result.Bound = 0;
+        if (nulls)
+        {
+            result.Valid = scratch.RentPointer<ulong>(Masks.Words(count));
+            new Span<ulong>(result.Valid, Masks.Words(count)).Clear();
+            for (int i = 0; i < count; i++)
+            {
+                ulong* of = valid[which[i]];
+                int row = rows[i] * steps[which[i]];
+                result.Valid[i >> 6] |= (of == null ? 1 : of[row >> 6] >> (row & 63) & 1) << (i & 63);
+            }
+        }
+        if (storage == StorageType.Bit)
+        {
+            ulong* bits = scratch.RentPointer<ulong>(Masks.Words(count));
+            new Span<ulong>(bits, Masks.Words(count)).Clear();
+            for (int i = 0; i < count; i++)
+            {
+                int row = rows[i] * steps[which[i]];
+                bits[i >> 6] |= (((ulong*)values[which[i]])[row >> 6] >> (row & 63) & 1) << (i & 63);
+            }
+            result.Values = bits;
+            return result;
+        }
+        result.Values = StorageTypes.Size(storage) switch
+        {
+            1 => Picked<byte>(values, steps, which, rows, count, scratch),
+            2 => Picked<ushort>(values, steps, which, rows, count, scratch),
+            4 => Picked<uint>(values, steps, which, rows, count, scratch),
+            8 => Picked<ulong>(values, steps, which, rows, count, scratch),
+            16 => Picked<Int128>(values, steps, which, rows, count, scratch),
+            _ => throw Unsupported(storage),
+        };
+        if (storage != StorageType.Views || result.BufferCount == 0) return result;
+        // The data buffers of all, one block's behind the other's; the long views renumbered (a null's may hold anything: left alone).
+        result.Buffers = scratch.RentPointer<BytesBuffer>(result.BufferCount);
+        int* first = scratch.RentPointer<int>(blocks.Length);
+        for (int b = 0, at = 0; b < blocks.Length; at += blocks[b++].BufferCount)
+        {
+            first[b] = at;
+            blocks[b].DataBuffers.CopyTo(new Span<BytesBuffer>(result.Buffers + at, blocks[b].BufferCount));
+        }
+        for (int i = 0; i < count; i++)
+        {
+            int* view = (int*)((Int128*)result.Values + i);
+            if (view[0] > BytesTests.MaxInline && (result.Valid == null || (result.Valid[i >> 6] >> (i & 63) & 1) != 0)) view[2] += first[which[i]];
+        }
+        return result;
+    }
+
+    private static T* Picked<T>(void** values, int* steps, int* which, int* rows, int count, BlockScratch scratch) where T : unmanaged
+    {
+        T* target = scratch.RentPointer<T>(count);
+        for (int i = 0; i < count; i++) target[i] = ((T*)values[which[i]])[rows[i] * steps[which[i]]];
+        return target;
+    }
+
+    // Lists and structs: the rows taken of each block, and chosen from one after another.
+    private static ColumnBlock PickNested(ColumnBlock[] blocks, int* which, int* rows, int count, StorageType storage, BlockScratch scratch)
+    {
+        ColumnBlock result = Take(blocks[0], rows, count, false, scratch);
+        for (int b = 1; b < blocks.Length; b++)
+        {
+            Span<ulong> own = scratch.RentMask(count);
+            own.Clear();
+            for (int i = 0; i < count; i++) own[i >> 6] |= (which[i] == b ? 1UL : 0) << (i & 63);
+            result = Choose(own, Take(blocks[b], rows, count, false, scratch), result, storage, scratch);
+        }
+        return result;
+    }
+
     // Views of both blocks over the data buffers of both: those of `a` come after those of `b`, its long views renumbered.
     private static ColumnBlock Views(ReadOnlySpan<ulong> take, in ColumnBlock a, in ColumnBlock b, ColumnBlock result, BlockScratch scratch)
     {

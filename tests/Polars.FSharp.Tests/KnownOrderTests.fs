@@ -209,7 +209,7 @@ module KnownOrderTests =
             [ LogicalPlan.Union(t, t, true)
               LogicalPlan.Reverse t
               LogicalPlan.Explode(t, [ "v" ], false, false)
-              LogicalPlan.Unpivot(t, [ "a" ], Some [ "v" ], "variable", "value")
+              LogicalPlan.Unpivot(t, [ "a" ], [ "value", [ col "v"; col "a" ] ])
               LogicalPlan.HorizontalConcat [ t; other ]
               LogicalPlan.Empty(ints [ "a" ]) ] do
             Assert.Empty(order plan)

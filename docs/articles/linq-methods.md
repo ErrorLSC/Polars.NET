@@ -475,6 +475,12 @@ Over a group or a list column, `Take` takes a range from its start only (`2..5`,
 rows.SelectMany(x => x.Tags.Where(t => t != x.Name), (x, t) => new { x.Id, t });
 ```
 
+Over an array written out, `SelectMany` turns columns into rows (an unpivot): each row gives one for each item, in the items' order. The items may be values or objects, with any number of members:
+
+```csharp
+rows.SelectMany(x => new[] { new { x.Id, Month = "January", Sales = x.Jan }, new { x.Id, Month = "February", Sales = x.Feb * 1.1 } });
+```
+
 Over the elements of a group (`g.SelectMany(x => x.Tags).Sum()`), the engine flattens the lists of the group's rows in their order. A null list holds no element.
 
 * Before it: the group's own `Where`, `OrderBy` and `Take`.

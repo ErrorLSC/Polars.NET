@@ -317,6 +317,7 @@ batches (`IBatchStream`), read by awaiting or by waiting.
   plan, brings to the scan what is read behind joins, sorts, windows and UNION, whether a struct is null among it.
 * **A series of numbers** (Samidare's `SeriesSource`: SQL's `range` and `generate_series` over constants) is a source like any other,
   `SeriesBatchSource`, which makes a batch as it is read: a long one takes no memory, and the optimizer knows its order, its range and its rows.
+  An `Unpivot` ends its pipeline too (`UnpivotEnd`): the next one takes each row as many times as there are cells, a block of them at a time.
   Over the values of rows (`range(t.n)`) a series is an `Explode` of lists of indices that are never made: the pipeline ends in how many
   each row has (`ExplodeEnd.Counts`), and the next one takes them a block at a time. As a value it is a list, of which a block holds 2^27 numbers.
   A series of dates is one of whole numbers with a projection on it (SEMANTICS.md, `ListIndices`).

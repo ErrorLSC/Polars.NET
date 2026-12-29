@@ -90,7 +90,7 @@ module internal JoinStages =
                 | LinqStage.GroupByWithElementAndResult(k, e, r) -> Some [ k; e; r ]
                 | LinqStage.Join(_, _, outerKey, _, Some r) | LinqStage.GroupJoin(_, _, outerKey, _, Some r) -> Some [ outerKey; r ]
                 | LinqStage.CrossJoin(_, Some r) -> Some [ r ]
-                | LinqStage.Explode(c, Some r) -> Some [ c; r ]
+                | LinqStage.Explode(c, Some r) | LinqStage.Unpivot(c, Some r) -> Some [ c; r ]
                 | LinqStage.Lateral(sequence, _, None, Some r) -> Some [ sequence; r ]
                 | LinqStage.Take _ | LinqStage.Skip _ | LinqStage.TakeLast _ | LinqStage.SkipLast _ | LinqStage.Reverse -> Some []
                 | _ -> None

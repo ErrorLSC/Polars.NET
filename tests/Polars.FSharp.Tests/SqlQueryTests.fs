@@ -415,6 +415,27 @@ module SqlQueryTests =
     // ----------------------------------------------------------------------------------------------------------
 
     [<Fact>]
+    let ``UNPIVOT says what it cannot take apart`` () =
+        let starts (expected: string) text = Assert.StartsWith(expected, (fails text).Message)
+        starts "UNPIVOT puts s_id (" "UNPIVOT store ON s_id, s_name"
+        Assert.Contains("Cast one of them: s_name::VARCHAR.", (fails "UNPIVOT store ON s_id, s_name").Message)
+        starts "Unknown column s_nam" "UNPIVOT store ON s_id::VARCHAR, s_nam"
+        starts "EXCLUDE names nothing, which is no column of the table of UNPIVOT" "UNPIVOT store ON * EXCLUDE (nothing)"
+        starts "The column of names of UNPIVOT is named s_id, as a column of the table that stays" "UNPIVOT store ON s_name INTO NAME s_id VALUE v"
+        starts "The columns of names and of values of UNPIVOT are both named v" "UNPIVOT store ON s_name INTO NAME v VALUE v"
+        starts "UNPIVOT needs a name for a value that is no column" "UNPIVOT store ON s_id + 1"
+        starts "UNPIVOT into several columns of values is not supported" "UNPIVOT store ON (s_id, s_name) AS a"
+        starts "UNPIVOT into several columns of values is not supported" "SELECT * FROM store UNPIVOT ((a, b) FOR n IN ((s_id, s_name)))"
+        starts "COLUMNS(...) is not supported in UNPIVOT" "UNPIVOT store ON COLUMNS('s_.*')"
+        starts "INCLUDE NULLS is not written behind the statement's UNPIVOT" "UNPIVOT INCLUDE NULLS store ON s_name"
+        starts "Expected ON and the columns to take apart" "UNPIVOT store INTO NAME a VALUE b"
+        starts "Expected FOR and the name of the column of names" "SELECT * FROM store UNPIVOT (v IN (s_name))"
+        starts "UNPIVOT gives" "SELECT * FROM (SELECT s_name FROM store) UNPIVOT (v FOR n IN (s_name)) AS u(a, b, c)"
+        // The word is a name elsewhere, and the table's name is gone behind it.
+        Assert.Equal<string list>([ "unpivot" ], (translate "SELECT unpivot FROM (SELECT s_id AS unpivot FROM store) unpivot").Columns |> List.map fst)
+        starts "No table or alias named store in this query" "SELECT store.s_id FROM store UNPIVOT (v FOR n IN (s_name))"
+
+    [<Fact>]
     let ``Errors name the table, the alias or the clause`` () =
         let e = fails "SELECT * FROM stor"
         Assert.StartsWith("Unknown table stor (line 1, column 15)", e.Message)

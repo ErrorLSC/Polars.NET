@@ -339,6 +339,37 @@ public static class SqlCases
         "SELECT g, percentile_cont(0.5) WITHIN GROUP (ORDER BY o) AS a, percentile_disc(0.3) WITHIN GROUP (ORDER BY d) AS b, percentile_cont(0.25) WITHIN GROUP (ORDER BY d ASC) AS c FROM t GROUP BY g ORDER BY g",
     ];
 
+    private const string Wide = "(VALUES (1, 'n', 10, NULL, 30, 'x'), (2, 's', NULL, NULL, 5, NULL), (3, 'a text longer than a view holds', 7, 8, NULL, 'another text of many letters')) w(id, r, jan, feb, mar, note)";
+
+    /// <summary>UNPIVOT: the statement, and behind a table. The rows come in the order of the table's, those of one row in that of the columns.</summary>
+    public static TheoryData<string> Unpivots =>
+    [
+        $"UNPIVOT (SELECT * FROM {Wide}) ON jan, feb, mar INTO NAME month VALUE amount",
+        $"UNPIVOT (SELECT * FROM {Wide}) ON jan, feb, mar",
+        $"UNPIVOT (SELECT * FROM {Wide}) ON * EXCLUDE (id, r, note) INTO NAME month VALUE amount ORDER BY amount DESC, id LIMIT 3",
+        $"SELECT * FROM {Wide} UNPIVOT (amount FOR month IN (jan, feb, mar))",
+        $"SELECT * FROM {Wide} UNPIVOT INCLUDE NULLS (amount FOR month IN (jan, feb AS 'February', mar))",
+        $"SELECT * FROM {Wide} UNPIVOT EXCLUDE NULLS (amount FOR month IN (jan, mar))",
+        $"SELECT u.month, u.amount + 1 AS a FROM {Wide} UNPIVOT (amount FOR month IN (jan, feb, mar)) AS u WHERE u.id <> 2",
+        // Texts, short and long, nulls among them; every column taken apart; a column beside others of its rows' types.
+        $"UNPIVOT (SELECT id, r, note FROM {Wide}) ON r, note",
+        $"SELECT * FROM (SELECT r, note FROM {Wide}) UNPIVOT INCLUDE NULLS (v FOR k IN (r, note))",
+        $"UNPIVOT (SELECT id, r, note, jan FROM {Wide}) ON jan::VARCHAR, note, r INTO NAME k VALUE v",
+        // Types that meet: whole numbers of several widths, decimals of several scales, dates and booleans.
+        "UNPIVOT (SELECT g, o::SMALLINT AS a, k::BIGINT AS b, d::DECIMAL(9, 3) AS c FROM t) ON a, b",
+        "UNPIVOT (SELECT g, t.d::DECIMAL(9, 3) AS c, 1.5::DECIMAL(3, 1) AS d, o AS e FROM t) ON c, d, e",
+        "UNPIVOT (SELECT g, o > 2 AS a, g = 1 AS b FROM t) ON a, b",
+        $"SELECT * FROM (SELECT d, d + 1 AS e FROM {Days}) UNPIVOT INCLUDE NULLS (v FOR k IN (d, e))",
+        // Over a join and in one, in a common table expression and a subquery, one behind another; grouped by its names.
+        "SELECT v, name, value FROM (UNPIVOT (SELECT t.g AS v, u.k AS a, t.o AS b FROM t JOIN u ON t.k = u.k) ON a, b) ORDER BY 1, 2, 3",
+        $"SELECT x.id, month, y.r FROM (UNPIVOT (SELECT id, jan, feb FROM {Wide}) ON jan, feb INTO NAME month VALUE a) x JOIN {Wide.Replace(" w(", " y(")} ON x.id = y.id ORDER BY 1, 2",
+        $"WITH q AS (UNPIVOT (SELECT * FROM {Wide}) ON jan, feb, mar INTO NAME month VALUE amount) SELECT month, sum(amount) AS s, count(*) AS n FROM q GROUP BY month ORDER BY month",
+        $"SELECT month, max(amount) AS m FROM {Wide} UNPIVOT (amount FOR month IN (jan, feb, mar)) WHERE id < 3 GROUP BY ALL HAVING count(*) > 0 ORDER BY 1",
+        $"SELECT id FROM {Wide} WHERE id IN (SELECT id FROM (UNPIVOT (SELECT id, jan, feb FROM {Wide}) ON jan, feb) WHERE name = 'feb') ORDER BY id",
+        $"SELECT * FROM (UNPIVOT (SELECT id, jan, feb FROM {Wide}) ON jan, feb INTO NAME a VALUE b) UNPIVOT INCLUDE NULLS (d FOR c IN (id, b))",
+        $"SELECT * FROM (SELECT id, jan, feb FROM {Wide}) UNPIVOT (v FOR k IN (jan, feb)) UNION ALL SELECT 9, 'x', 9",
+    ];
+
     /// <summary>Integers without a sign: cast, compared, met with others, computed with, added up, as keys and items.</summary>
     public static TheoryData<string> Unsigned =>
     [

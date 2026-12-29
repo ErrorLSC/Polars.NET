@@ -24,7 +24,7 @@ module internal LogicalPlanOps =
         | LogicalPlan.Limit(input, _, _)
         | LogicalPlan.Distinct(input, _, _, _)
         | LogicalPlan.Explode(input, _, _, _)
-        | LogicalPlan.Unpivot(input, _, _, _, _)
+        | LogicalPlan.Unpivot(input, _, _)
         | LogicalPlan.WithRowIndex(input, _, _)
         | LogicalPlan.Rename(input, _, _)
         | LogicalPlan.Reverse input
@@ -74,8 +74,8 @@ module internal LogicalPlanOps =
             let i = f input in if same i input then plan else LogicalPlan.Distinct(i, sub, keep, ord)
         | LogicalPlan.Explode(input, cols, emAsNull, kpNulls) ->
             let i = f input in if same i input then plan else LogicalPlan.Explode(i, cols, emAsNull, kpNulls)
-        | LogicalPlan.Unpivot(input, idx, on, varN, valN) ->
-            let i = f input in if same i input then plan else LogicalPlan.Unpivot(i, idx, on, varN, valN)
+        | LogicalPlan.Unpivot(input, index, cells) ->
+            let i = f input in if same i input then plan else LogicalPlan.Unpivot(i, index, cells)
         | LogicalPlan.Union(left, right, isAll) ->
             let l = f left
             let r = f right
@@ -138,11 +138,11 @@ module internal LogicalPlanOps =
                         Expr = f o.Expr
                     })
             )
+        | LogicalPlan.Unpivot(input, index, cells) -> LogicalPlan.Unpivot(input, index, cells |> List.map (fun (name, values) -> name, values |> List.map f))
         | LogicalPlan.Lateral _
         | LogicalPlan.Limit _
         | LogicalPlan.Distinct _
         | LogicalPlan.Explode _
-        | LogicalPlan.Unpivot _
         | LogicalPlan.Union _
         | LogicalPlan.WithRowIndex _
         | LogicalPlan.Rename _
@@ -198,10 +198,8 @@ module internal LogicalPlanOps =
             | LogicalPlan.Distinct(_, subsetOpt, _, _) ->
                 subsetOpt |> Option.map Set.ofList |> Option.defaultValue Set.empty
             | LogicalPlan.Explode(_, cols, _, _) -> Set.ofList cols
-            | LogicalPlan.Unpivot(_, idx, onOpt, _, _) ->
-                let idxCols = Set.ofList idx
-                let onCols = onOpt |> Option.map Set.ofList |> Option.defaultValue Set.empty
-                Set.union idxCols onCols
+            | LogicalPlan.Unpivot(_, index, cells) ->
+                cells |> List.collect (snd >> List.map ScalarExprOps.collectColumns) |> Set.unionMany |> Set.union (Set.ofList index)
             | LogicalPlan.Rename(_, existing, _) -> Set.ofList existing
             | LogicalPlan.Lateral _ -> invalidOp "[Samidare Bug] A lateral join reached the optimizer."
             | LogicalPlan.Limit _
@@ -230,6 +228,7 @@ module internal LogicalPlanOps =
         | LogicalPlan.GroupingSets(_, spec) ->
             (spec.KeyAliases |> List.map snd) @ (spec.Aggs |> List.map snd) @ (spec.Levels |> List.collect (fun (_, m) -> m |> Map.toList |> List.map snd))
         | LogicalPlan.Sort(_, orderings) -> orderings |> List.map (fun o -> o.Expr)
+        | LogicalPlan.Unpivot(_, _, cells) -> cells |> List.collect snd
         | _ -> []
 
     /// Whether any node of the plan holds a subquery, or is a lateral join: what the Decorrelation pass replaces.
@@ -613,7 +612,9 @@ module internal LogicalPlanOps =
                 | LogicalPlan.Limit(_, off, cnt) -> $"Limit: offset={off} count={cnt}"
                 | LogicalPlan.Distinct(_, subOpt, keep, ord) -> $"Distinct: subset={optional nameList subOpt} keep={distinctKeepName keep} maintainOrder={boolText ord}"
                 | LogicalPlan.Explode(_, cols, _, _) -> "Explode: columns=" + nameList cols
-                | LogicalPlan.Unpivot(_, idx, onOpt, varN, valN) -> $"Unpivot: index={nameList idx} on={optional nameList onOpt} var={varN} val={valN}"
+                | LogicalPlan.Unpivot(_, index, cells) ->
+                    let column (name, values: ScalarExpr list) = name + "=[" + String.concat ", " (values |> List.map formatScalar) + "]"
+                    $"Unpivot: index={nameList index} " + String.concat " " (List.map column cells)
                 | LogicalPlan.Union(_, _, isAll) -> "Union: isAll=" + boolText isAll
                 | LogicalPlan.WithRowIndex(_, name, off) -> "WithRowIndex: name=" + name + " offset=" + optional (fun (o: uint32) -> $"{o}u") off
                 | LogicalPlan.Rename(_, existing, newN) -> $"Rename: existing={nameList existing} new={nameList newN}"

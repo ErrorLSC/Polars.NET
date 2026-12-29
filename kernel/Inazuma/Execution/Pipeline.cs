@@ -35,7 +35,37 @@ internal sealed unsafe record Literal(IArrowType Type, StorageType Storage, byte
 /// else none. With <paramref name="Counts"/> the register holds a number for each row, and stands for the list of the numbers from 0 up to it
 /// (<see cref="ScalarFunction.ListIndices"/>), which is never made.
 /// </summary>
-internal sealed record ExplodeEnd(int Lists, bool EmptyAsNull, bool KeepNulls, bool Items, bool Counts = false);
+internal sealed record ExplodeEnd(int Lists, bool EmptyAsNull, bool KeepNulls, bool Items, bool Counts = false) : ManyEnd
+{
+    public override int[] Reads => [Lists];
+
+    // (The item comes behind the row's columns, where it is read.)
+    public override ManyEnd Taken(int[] made) => this with { Items = made.Contains(0) };
+}
+
+/// <summary>
+/// Where a pipeline ends in rows made several times over (<see cref="LogicalPlan.Unpivot"/>): the next one takes each of its rows <paramref name="Times"/>
+/// times, the row's columns and, behind them, those of <paramref name="Cells"/>, each with the value of another register every time.
+/// </summary>
+internal sealed record UnpivotEnd(int Times, UnpivotCells[] Cells) : ManyEnd
+{
+    public override int[] Reads => [.. Cells.SelectMany(static c => c.Registers).Distinct()];
+
+    public override ManyEnd Taken(int[] made) => this with { Cells = [.. made.Select(c => Cells[c])] };
+}
+
+/// <summary>A column that <see cref="UnpivotEnd"/> makes: the register its value is in each time, and how all of them are stored.</summary>
+internal sealed record UnpivotCells(int[] Registers, StorageType Storage);
+
+/// <summary>What makes several rows of one at the end of a pipeline.</summary>
+internal abstract record ManyEnd
+{
+    /// <summary>The registers it reads.</summary>
+    public abstract int[] Reads { get; }
+
+    /// <summary>The same where, of the columns it makes, only <paramref name="made"/> (their numbers, in order) are read.</summary>
+    public abstract ManyEnd Taken(int[] made);
+}
 
 /// <summary>
 /// A column a pipeline reads: its place among those of the source, the stage or the pipelines before it, its type, and the
@@ -95,7 +125,7 @@ internal static class StructFieldsRead
 
     private static Need NeedOf(Pipeline pipeline, int register)
     {
-        Need need = new() { Whole = pipeline.Output.Contains(register) || pipeline.Probe?.Keys.Contains(register) == true || pipeline.Explode?.Lists == register };
+        Need need = new() { Whole = pipeline.Output.Contains(register) || pipeline.Probe?.Keys.Contains(register) == true || pipeline.Many?.Reads.Contains(register) == true };
         foreach (Step step in pipeline.Steps)
         {
             if (need.Whole) break;
@@ -235,8 +265,8 @@ internal sealed record Pipeline(
     /// <summary>What its rows come from where that is stages of its own, run as the rows are asked for: a join that merges two inputs in the order of its keys (<see cref="MergeJoin"/>), a grouping of rows that come group after group (<see cref="GroupedInput"/>), what is up to a limit with more behind it (<see cref="LimitedInput"/>), rows read from the end whose ties are turned back (<see cref="TurnedInput"/>); else null.</summary>
     public StageEntry? Entry { get; init; }
 
-    /// <summary>The lists it ends in, each row going on once for each item of its own; null: the rows go on as they are, or by a join (<see cref="Probe"/>).</summary>
-    public ExplodeEnd? Explode { get; init; }
+    /// <summary>What makes several rows of each at its end: the lists it ends in, each row going on once for each item of its own, or cells; null: the rows go on as they are, or by a join (<see cref="Probe"/>).</summary>
+    public ManyEnd? Many { get; init; }
 
     /// <summary>The registers of <see cref="Output"/> whose lists the next pipeline takes by their rows alone, where a join or an explode ends this one (<see cref="Step.TakesReferred"/>).</summary>
     public bool[] Referred { get; init; } = [];
@@ -245,7 +275,7 @@ internal sealed record Pipeline(
     /// Whether every step that reads the lists of a register takes them named by their rows (<see cref="Step.TakesReferred"/>), and so does the next pipeline where they go on to it.
     /// </summary>
     public bool TakesReferred(int register) =>
-        Probe?.Keys.Contains(register) != true && Explode?.Lists != register
+        Probe?.Keys.Contains(register) != true && Many?.Reads.Contains(register) != true
         && Steps.All(step => !step.Reads.Contains(register) || step.TakesReferred(register) || (step is SameStorageStep or ListOfSizeStep) && TakesReferred(step.Writes))
         && Output.Index().All(o => o.Item != register || o.Index < Referred.Length && Referred[o.Index]);
 
@@ -275,7 +305,7 @@ internal sealed record Pipeline(
     public bool Counts => Steps.Any(static s => s is LimitStep);
 
     /// <summary>Whether it leaves some rows out.</summary>
-    public bool Selects => Window is not null || Probe is not null || Explode is not null || Part != BuildRows.All || Steps.Any(static s => s is SelectingStep);
+    public bool Selects => Window is not null || Probe is not null || Many is not null || Part != BuildRows.All || Steps.Any(static s => s is SelectingStep);
 
     /// <summary>Whether it reads the one row of an aggregation and checks a count there: that is done whenever the plan runs, also when no one gets to see the row.</summary>
     public bool ChecksOneRow { get; init; }
@@ -294,7 +324,7 @@ internal sealed record Pipeline(
     public static Pipeline Pruned(Pipeline whole, Func<int, StorageType> storageOf, bool gathers)
     {
         whole = Entered(whole);
-        HashSet<int> live = [.. whole.Output, .. whole.Probe?.Keys ?? [], .. whole.Explode is { } exploded ? (int[])[exploded.Lists] : []];
+        HashSet<int> live = [.. whole.Output, .. whole.Probe?.Keys ?? [], .. whole.Many?.Reads ?? []];
         List<Step> steps = [];
         NextUse next = NextUse.Result;
         PredicateProgram[] filters = []; // those that come before anything else is computed

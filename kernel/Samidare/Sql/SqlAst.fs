@@ -322,6 +322,21 @@ and internal SqlSeries =
 
     member this.Name = if this.IncludesStop then "generate_series" else "range"
 
+/// A column that UNPIVOT takes apart, with the name its values go by.
+and [<RequireQualifiedAccess>] internal SqlUnpivotItem =
+    /// `jan`, `jan AS 'January'`, `jan::DOUBLE`; without a label the column's name.
+    | Expr of SqlExpr * label: string option
+    /// `*`, `* EXCLUDE (id)`.
+    | Star of SqlStarChanges * span: SqlSpan
+
+/// `UNPIVOT (value FOR name IN (items))`: each row once for each of the items that is not NULL there (or for each, INCLUDE NULLS), with the
+/// columns no item reads, the item's name and its value.
+and internal SqlUnpivot =
+    { Items: SqlUnpivotItem list
+      Name: SqlIdentifier
+      Value: SqlIdentifier
+      IncludesNulls: bool }
+
 and [<RequireQualifiedAccess>] internal SqlTableRef =
     | Table of name: SqlName * alias: SqlTableAlias option * span: SqlSpan
     /// `(query) [AS] alias`; the alias may be left out (an extension).
@@ -337,6 +352,8 @@ and [<RequireQualifiedAccess>] internal SqlTableRef =
     /// `range(...)` and `generate_series(...) [AS] alias(column)`: the numbers as rows. They may be of the values of the FROM items to its left, as UNNEST's list.
     | Series of SqlSeries * alias: SqlTableAlias option * span: SqlSpan
     | Join of left: SqlTableRef * right: SqlTableRef * kind: SqlJoinKind * condition: SqlJoinCondition * span: SqlSpan
+    /// `table UNPIVOT (...) [AS] alias`; the statement `UNPIVOT table ON items INTO NAME name VALUE value` is SELECT * FROM one.
+    | Unpivot of source: SqlTableRef * unpivot: SqlUnpivot * alias: SqlTableAlias option * span: SqlSpan
 
     member this.Span =
         match this with
@@ -344,5 +361,6 @@ and [<RequireQualifiedAccess>] internal SqlTableRef =
         | Derived(_, _, span)
         | Lateral(_, _, span)
         | Unnest(_, _, _, span)
+        | Unpivot(_, _, _, span)
         | Series(_, _, span)
         | Join(_, _, _, _, span) -> span

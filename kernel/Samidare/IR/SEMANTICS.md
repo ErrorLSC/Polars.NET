@@ -718,8 +718,11 @@ which it is true, before anything above the GroupBy runs.
   query fails. The frontend explodes one column at a time.
   - An empty list gives one null row with `emptyAsNull`, otherwise no row.
   - A null list gives one null row with `keepNulls`, otherwise no row.
-- **`Unpivot`** outputs the columns `index..., variable, value`. It produces one block of rows per `on` column,
-  in `on` order, and each block lists rows in input order.
+- **`Unpivot`** gives each row as many times as its `cells` have values: the columns of `index`, then a column for each of
+  `cells`, holding its first value the first time, its second the second, and so on. Rows come in input order, those made
+  of one row one behind the other, as LINQ's `SelectMany` over an array and SQL's `UNPIVOT` give them. The values of a column
+  meet in one type as those of a `Coalesce` do. (Polars' own unpivot gives a block of rows for each column: the backend
+  takes a list of numbers apart instead.)
 - **`JoinAsOf`** keeps every left row once, in left order. Each left row gets the right row whose `on` key is
   nearest by the strategy, among the right rows with equal `by` keys:
   - Backward: the greatest key <= the left key;

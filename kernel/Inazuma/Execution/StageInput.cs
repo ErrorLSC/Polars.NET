@@ -304,8 +304,8 @@ internal sealed class StageInput(Stage stage, SharedRows?[] gathered, EngineOpti
     {
         Pipeline pipeline = stage.Pipelines[entry];
         HashSet<int> read = [.. pipeline.Steps.Where(static s => s.ReadsItems).SelectMany(static s => s.Reads)];
-        if (pipeline.Explode is { } explode) read.Add(explode.Lists);
-        if (stage.Route(entry).Skip(1).Select(p => stage.Pipelines[p]).Any(static p => p.Explode is not null || p.Steps.Any(static s => s.TakesSelection && s.ReadsItems))) read.UnionWith(pipeline.Output);
+        if (pipeline.Many is { } many) read.UnionWith(many.Reads);
+        if (stage.Route(entry).Skip(1).Select(p => stage.Pipelines[p]).Any(static p => p.Many is not null || p.Steps.Any(static s => s.TakesSelection && s.ReadsItems))) read.UnionWith(pipeline.Output);
         return [.. pipeline.Given.Select((column, given) => (Column: column, At: pipeline.Reads >= 0 ? column.Ordinal : given))
             .Where(c => read.Contains(c.Column.Register) && StorageTypes.Carried(c.Column.Type) == StorageType.List).Select(static c => c.At)];
     }

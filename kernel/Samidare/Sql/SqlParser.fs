@@ -170,7 +170,7 @@ module internal SqlParser =
         /// `[AS] alias [(columns)]`; without AS only a non-reserved word or a quoted name.
         member this.Alias(where: string) : SqlTableAlias option =
             let explicitAs = this.AcceptWord "AS"
-            if explicitAs || this.AtName() && not (this.AtSemiJoin()) then
+            if explicitAs || this.AtName() && not (this.AtSemiJoin()) && not (this.AtUnpivot()) then
                 let aliasPosition = this.Position
                 let name = this.Identifier where
                 if not explicitAs && not name.Quoted then lastImplicitAlias <- aliasPosition
@@ -203,7 +203,7 @@ module internal SqlParser =
         /// an expression), decided by reading it.
         member this.StartsQuery(ahead: int) =
             // VALUES is a query only before its first row's parenthesis (otherwise a name).
-            let opens (k: int) = this.IsWord("SELECT", k) || this.IsWord("WITH", k) || (this.IsWord("VALUES", k) && this.IsSymbol("(", k + 1))
+            let opens (k: int) = this.IsWord("SELECT", k) || this.IsWord("WITH", k) || (this.IsWord("VALUES", k) && this.IsSymbol("(", k + 1)) || this.StartsUnpivot k
             if opens ahead then true
             elif this.IsSymbol("(", ahead) then
                 let mutable k = ahead
@@ -313,7 +313,88 @@ module internal SqlParser =
                 let rows = this.CommaList(fun () -> this.Parenthesized(fun () -> this.CommaList(fun () -> this.Expression())))
                 SqlQueryBody.Values(rows, this.SpanFrom start)
             elif this.IsSymbol "(" then SqlQueryBody.Nested(this.Parenthesized(fun () -> this.Query()))
+            elif this.StartsUnpivot 0 then this.UnpivotStatement()
             else this.Expected("SELECT", "to start a query")
+
+        /// Whether UNPIVOT comes `ahead` as the first word of a statement: a table follows (the word alone is a name).
+        member this.StartsUnpivot(ahead: int) = this.IsWord("UNPIVOT", ahead) && (this.AtName(ahead + 1) || this.IsSymbol("(", ahead + 1))
+
+        /// Whether UNPIVOT comes next behind a table: what it takes apart follows, in parentheses.
+        member this.AtUnpivot() =
+            this.IsWord "UNPIVOT" && (this.IsSymbol("(", 1) || (this.IsWord("INCLUDE", 1) || this.IsWord("EXCLUDE", 1)) && this.IsWord("NULLS", 2))
+
+        /// `UNPIVOT table ON items [INTO NAME name VALUE value]`: SELECT * FROM the table UNPIVOT (value FOR name IN (items)).
+        member this.UnpivotStatement() : SqlQueryBody =
+            let start = this.Advance().Span.Start
+            if this.IsWord "INCLUDE" && this.IsWord("NULLS", 1) then
+                this.Fail("INCLUDE NULLS is not written behind the statement's UNPIVOT", this.Peek.Span, "Write SELECT * FROM t UNPIVOT INCLUDE NULLS (value FOR name IN (a, b)).")
+            let source = this.TablePrimary()
+            this.ExpectWord("ON", "and the columns to take apart, after the table of UNPIVOT")
+            let items = this.CommaList(fun () -> this.UnpivotItem())
+            let name, value =
+                let called (text: string) : SqlIdentifier = { Text = text; Quoted = false; Span = this.SpanFrom start }
+                if this.AcceptWord "INTO" then
+                    this.ExpectWord("NAME", "and the name of the column of names, after INTO")
+                    let name = this.Identifier "of the column of names"
+                    this.ExpectWord("VALUE", "and the name of the column of values")
+                    let value = this.Identifier "of the column of values"
+                    if this.IsSymbol "," then this.SeveralValues()
+                    name, value
+                else called "name", called "value"
+            let span = this.SpanFrom start
+            let from = SqlTableRef.Unpivot(source, { Items = items; Name = name; Value = value; IncludesNulls = false }, None, span)
+            SqlQueryBody.Select
+                { Distinct = false; DistinctOn = []; Items = [ SqlSelectItem.Wildcard(None, { Exclude = []; Replace = [] }, span) ]; From = [ from ]; Where = None
+                  GroupBy = []; Having = None; Windows = []; Qualify = None; Span = span }
+
+        member this.SeveralValues() : unit =
+            this.Fail("UNPIVOT into several columns of values is not supported", this.Peek.Span, "Take one set of columns apart, or write a SELECT for each row's part and UNION ALL between them.")
+
+        member this.UnpivotItem() : SqlUnpivotItem =
+            let start = this.Peek.Span.Start
+            if this.IsWord "COLUMNS" && this.IsSymbol("(", 1) then
+                this.Fail("COLUMNS(...) is not supported in UNPIVOT", this.Peek.Span, "Name the columns, or all but some: * EXCLUDE (id, region).")
+            if this.IsSymbol "*" then
+                this.Advance() |> ignore
+                let changes = this.StarChanges()
+                if not changes.Replace.IsEmpty then this.Fail("REPLACE is not supported in UNPIVOT", this.SpanFrom start, "Name the columns, and write the value in place of the column: jan * 2 AS 'jan'.")
+                SqlUnpivotItem.Star(changes, this.SpanFrom start)
+            else
+                // `(a, b)`: values of several columns.
+                if this.IsSymbol "(" then
+                    let mutable k, deep = 1, 1
+                    while deep > 0 && this.PeekAt(k).Kind <> SqlTokenKind.End do
+                        if this.IsSymbol("(", k) then deep <- deep + 1
+                        elif this.IsSymbol(")", k) then deep <- deep - 1
+                        elif deep = 1 && this.IsSymbol(",", k) then this.SeveralValues()
+                        k <- k + 1
+                let e = this.Expression()
+                let label =
+                    if not (this.AcceptWord "AS") then None
+                    elif this.Peek.Kind = SqlTokenKind.String then Some(this.Advance().Text)
+                    else Some((this.Identifier "or a text after AS").Text)
+                SqlUnpivotItem.Expr(e, label)
+
+        /// The tables made of one by the UNPIVOTs behind it: `[INCLUDE NULLS | EXCLUDE NULLS] (value FOR name IN (items)) [AS] alias`.
+        member this.Unpivoted(source: SqlTableRef, start: int) : SqlTableRef =
+            if not (this.AtUnpivot()) then source
+            else
+                this.Advance() |> ignore
+                let includes = this.IsWord "INCLUDE"
+                if not (this.IsSymbol "(") then
+                    this.Advance() |> ignore
+                    this.Advance() |> ignore
+                let unpivot =
+                    this.Parenthesized(fun () ->
+                        if this.IsSymbol "(" then this.SeveralValues()
+                        let value = this.Identifier "of the column of values, in UNPIVOT (value FOR name IN (...))"
+                        this.ExpectWord("FOR", "and the name of the column of names, in UNPIVOT (value FOR name IN (...))")
+                        let name = this.Identifier "of the column of names, after FOR"
+                        this.ExpectWord("IN", "and the columns to take apart, in UNPIVOT (value FOR name IN (...))")
+                        let items = this.Parenthesized(fun () -> this.CommaList(fun () -> this.UnpivotItem()))
+                        { Items = items; Name = name; Value = value; IncludesNulls = includes })
+                let alias = this.Alias "for the rows of UNPIVOT"
+                this.Unpivoted(SqlTableRef.Unpivot(source, unpivot, alias, this.SpanFrom start), start)
 
         member this.Select() : SqlSelect =
             let start = this.Peek.Span.Start
@@ -526,6 +607,10 @@ module internal SqlParser =
             SqlTableRef.Lateral(query, alias, this.SpanFrom start)
 
         member this.TablePrimary() : SqlTableRef =
+            let start = this.Peek.Span.Start
+            this.Unpivoted(this.TableAlone(), start)
+
+        member this.TableAlone() : SqlTableRef =
             let start = this.Peek.Span.Start
             if this.IsSymbol "(" then
                 if this.StartsQuery 1 then

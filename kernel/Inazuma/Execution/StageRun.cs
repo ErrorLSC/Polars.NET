@@ -107,7 +107,7 @@ internal sealed class StageRun : IDisposable
     // that each thread counts for itself, up to as many rows as are wanted of all; and what is skipped and taken of them together.
     private static (Stage Stage, (long Skip, long Take) Start)? Counted(Stage stage)
     {
-        if (stage.Sink is { Merges: true } or { OneThread: true } || stage.Pipelines[..^1].Any(static p => p.Counts) || stage.Pipelines[^1] is not { Next: < 0, Probe: null, Explode: null } last) return null;
+        if (stage.Sink is { Merges: true } or { OneThread: true } || stage.Pipelines[..^1].Any(static p => p.Counts) || stage.Pipelines[^1] is not { Next: < 0, Probe: null, Many: null } last) return null;
         LimitStep[] limits = [.. last.Steps.OfType<LimitStep>()];
         if (limits is not [var limit] || last.Steps.Last(static s => s is SelectingStep) != limit) return null;
         var (skip, take) = limit.Start;

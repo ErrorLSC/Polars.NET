@@ -80,6 +80,12 @@ type RowShape =
 
     member this.IsEmpty = this.Columns.IsEmpty
 
+    /// The same members in other columns: `column` says which, of a member and the one it is in.
+    member this.Moved(column: (RowScope * string) * string -> string) : RowShape =
+        { this with Columns = this.Columns |> Map.map (fun k c -> column ((k.Scope, k.Member), c)) }
+
+    member internal this.CompositeKeys = this.Composites
+
     /// Every (scope, member) -> column entry.
     member this.Entries: ((RowScope * string) * string) list =
         this.Columns |> Map.toList |> List.map (fun (k, c) -> (k.Scope, k.Member), c)

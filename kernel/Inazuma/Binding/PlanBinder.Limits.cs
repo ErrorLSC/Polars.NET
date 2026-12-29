@@ -62,7 +62,7 @@ internal sealed partial class PlanBinder
         if (behind.Any(taken.Contains) || drafts.Any(other => other != draft && !taken.Contains(other) && ReadBy(other).Any(taken.Contains))) return false;
         HashSet<int> made = [.. draft.Columns.Select(static c => c.Register), .. before.Select(static s => s.Writes).Where(static r => r >= 0)];
         return draft.Expressions.Steps[(limit + 1)..].SelectMany(static s => s.Reads).Concat(draft.Given).Concat(draft.Probe is var (_, join) ? join.Keys : [])
-            .Concat(draft.Explode is { } lists ? [lists.Lists] : []).Concat(draft.Sink?.Inputs ?? []).Where(made.Contains).All(draft.Expressions.HoldsEveryRow);
+            .Concat(draft.Many?.Reads ?? []).Concat(draft.Sink?.Inputs ?? []).Where(made.Contains).All(draft.Expressions.HoldsEveryRow);
     }
 
     /// <summary>The drafts whose rows or tables <paramref name="draft"/> reads.</summary>
