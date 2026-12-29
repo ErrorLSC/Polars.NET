@@ -393,7 +393,7 @@ module internal SetStages =
                             let target = this.Visit node.Expression
                             let given =
                                 if isNull target then None
-                                else RowExpressions.tryExtractMemberBindings (ExpressionPatterns.unwrap target) |> Option.bind (List.tryFind (fun (name, _) -> name = node.Member.Name))
+                                else tryExtractMemberBindings (ExpressionPatterns.unwrap target) |> Option.bind (List.tryFind (fun (name, _) -> name = node.Member.Name))
                             match given with
                             | Some(_, value) when value.Type = node.Type -> value
                             | Some(_, value) -> Expression.Convert(value, node.Type)
@@ -454,8 +454,47 @@ module internal SetStages =
                             let columnOf = Map.ofList entries
                             let nameOf values = named |> List.find (fun (_, other) -> other = values) |> fst
                             Some(named, shape.Moved(fun (key, _) -> nameOf columnOf.[key]))
+        /// Items that hold values of other rows (`orders.Count(o => o.Customer == c.Id)`): each such value in a selection of its own beneath,
+        /// beside the row, and the items over the rows with them. A result that holds one is a selection of its own above.
+        let withQueriedFirst () : LinqStage list option =
+            let isQueried (e: Expression) = SubqueryPatterns.containsSubquery e
+            let valuesOf (item: Expression) = tryExtractMemberBindings (ExpressionPatterns.unwrap item) |> Option.map (List.map snd) |> Option.defaultValue [ item ]
+            match items |> List.collect valuesOf |> List.filter isQueried, resSelOpt with
+            | [], Some result when isQueried result.Body ->
+                let outer, item = result.Parameters.[0], result.Parameters.[1]
+                let both = HeldRow.make false [ outer; item ]
+                let row = Expression.Parameter(both.Type, "__with_item")
+                let result = Expression.Lambda(inlineRows [ HeldRow.read row 0 outer.Type; HeldRow.read row 1 item.Type ] result, row)
+                Some [ LinqStage.Unpivot(colLam, Some(Expression.Lambda(both, outer, item))); LinqStage.Project result ]
+            | [], _ -> None
+            | queried, _ ->
+                // A selection for as many as a row has items for, beside the row before it: of its own, for the values are of other queries.
+                let selections, last, places =
+                    ((([], row, (fun (r: Expression) -> r)), Map.empty) , List.indexed queried |> List.chunkBySize (HeldRow.MaxItems - 1))
+                    ||> List.fold (fun ((selections, before: ParameterExpression, own: Expression -> Expression), places: Map<int, Expression -> Expression>) chunk ->
+                        let ofRow (body: Expression) =
+                            { new ExpressionVisitor() with override _.VisitParameter p = if obj.ReferenceEquals(p, row) then own before else p }.Visit body
+                        let made = HeldRow.make false ((before :> Expression) :: (chunk |> List.map (snd >> ofRow)))
+                        let beneath (r: Expression) = HeldRow.read r 0 before.Type
+                        let places = places |> Map.map (fun _ place -> beneath >> place)
+                        let places = (places, List.indexed chunk) ||> List.fold (fun places (at, (i, value)) -> places.Add(i, fun r -> HeldRow.read r (at + 1) value.Type))
+                        (selections @ [ LinqStage.Project(Expression.Lambda(made, before)) ], Expression.Parameter(made.Type, "__with_values"), beneath >> own), places)
+                    |> fun ((selections, last, own), places) -> selections, last, places.Add(-1, own)
+                let own = places.[-1] last
+                let over =
+                    { new ExpressionVisitor() with
+                        override _.Visit node =
+                            match (if isNull node then None else queried |> List.tryFindIndex (fun value -> obj.ReferenceEquals(value, node))) with
+                            | Some i -> places.[i] last
+                            | None -> base.Visit node
+                        override _.VisitParameter p = if obj.ReferenceEquals(p, row) then own else p }.Visit colLam.Body
+                let result = resSelOpt |> Option.map (fun r -> Expression.Lambda(inlineRows [ own; r.Parameters.[1] ] r, last, r.Parameters.[1]))
+                Some(selections @ [ LinqStage.Unpivot(Expression.Lambda(over, last), result) ])
         match made with
-        | None -> explode env continueWith state rowShape tail colLam resSelOpt
+        | None ->
+            match withQueriedFirst () with
+            | Some stages -> continueWith state rowShape (stages @ tail)
+            | None -> explode env continueWith state rowShape tail colLam resSelOpt
         | Some(columns, shape) ->
             let isSame (_, values: ScalarExpr list) = values |> List.forall ((=) values.Head)
             let index, cells =

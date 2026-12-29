@@ -363,7 +363,10 @@ module internal OperatorAndUdfTranslator =
         (targetType: Type)
         : ScalarExpr option =
         match op with
-        | ExpressionType.Convert when GroupRow.isRead operand targetType -> eval ctx operand
+        // (A count is an unsigned number to the engine, whatever it was declared as: read as an object, that is said here.)
+        | ExpressionType.Convert when HeldValue.isRead operand targetType ->
+            let number = ClrTypeHelper.UnwrapCoreType targetType
+            if number = typeof<int> || number = typeof<int64> then eval ctx operand |> Option.bind (tryTranslateCast targetType) else eval ctx operand
         | ExpressionType.Convert
         | ExpressionType.ConvertChecked when targetType = operand.Type || Nullable.GetUnderlyingType targetType = operand.Type ->
             eval ctx operand

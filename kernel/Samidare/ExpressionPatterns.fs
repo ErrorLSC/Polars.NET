@@ -118,7 +118,7 @@ module internal ExpressionPatterns =
     /// a nullable, a base type or an interface, or a boxing, only names it by another type.
     let internal changesValue (conversion: UnaryExpression) : bool =
         let source, target = ClrTypeHelper.UnwrapCoreType conversion.Operand.Type, ClrTypeHelper.UnwrapCoreType conversion.Type
-        source <> target && source.IsValueType && target.IsValueType || Kaminari.Samidare.IR.GroupRow.isRead conversion.Operand conversion.Type
+        source <> target && source.IsValueType && target.IsValueType || Kaminari.Samidare.IR.HeldValue.isRead conversion.Operand conversion.Type
 
     /// The expression without the quotes and the conversions around it that leave its value as it is.
     /// `Some x` of an F# option of a class (a record): at run time the object itself, as None is a null.

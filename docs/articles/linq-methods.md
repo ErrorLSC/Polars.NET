@@ -481,6 +481,8 @@ Over an array written out, `SelectMany` turns columns into rows (an unpivot): ea
 rows.SelectMany(x => new[] { new { x.Id, Month = "January", Sales = x.Jan }, new { x.Id, Month = "February", Sales = x.Feb * 1.1 } });
 ```
 
+The items may be made of a whole group (`rows.GroupBy(x => x.Region).SelectMany(g => new[] { new { g.Key, What = "count", Value = g.Count() }, new { g.Key, What = "most", Value = g.Max(x => x.Qty) } })`), of the matches of a `GroupJoin`, and of subqueries.
+
 Over the elements of a group (`g.SelectMany(x => x.Tags).Sum()`), the engine flattens the lists of the group's rows in their order. A null list holds no element.
 
 * Before it: the group's own `Where`, `OrderBy` and `Take`.

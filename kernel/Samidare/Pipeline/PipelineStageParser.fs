@@ -1926,6 +1926,16 @@ module internal PipelineStageParser =
                         [ Expression.Quote(Expression.Lambda(inlineRows [ row; r.Parameters.[1] ] r, group, r.Parameters.[1])) :> Expression ]
                     | None -> [| group.Type; elementType |], []
                 flattenStages (Expression.Call(typeof<System.Linq.Queryable>, "SelectMany", types, Array.ofList (groups :: Expression.Quote collection :: result))) acc
+            // Items made of each group: the group held in a row, whose values they read are computed first (GroupRows.carries).
+            elif isOverGroups && isArrayOfItems colSel then
+                let group = colSel.Parameters.[0]
+                let holding = HeldRow.make false [ group ]
+                let row = Expression.Parameter(holding.Type, "__group_row")
+                let held = HeldRow.read row 0 group.Type
+                let hold = Expression.Lambda(holding, group)
+                let items = Expression.Lambda(inlineRows [ held ] colSel, row)
+                let result = resSelOpt |> Option.map (fun r -> Expression.Lambda(inlineRows [ held; r.Parameters.[1] ] r, row, r.Parameters.[1]))
+                flattenStages source (LinqStage.Project hold :: LinqStage.Unpivot(items, result) :: acc)
             elif isOverGroups then
                 match source with
                 | MethodCall(gm, null, [ rows; StripQuotes(:? LambdaExpression as key) ]) when gm.Name = "GroupBy" ->

@@ -57,11 +57,59 @@ module internal GroupRow =
         let part = partOf row i
         Expression.Bind(part, (if part.PropertyType = value.Type then value else Expression.Convert(value, part.PropertyType)))
 
-    /// Whether a conversion of `operand` to `target` only gives a part of a row its type back (`read`).
+/// The rows of up to 7 values, whole rows among them, that lambdas are written over: a ValueTuple, read by Item1..ItemN. Without dynamic code
+/// a tuple over a value type exists only where the compiler saw it: there it is a System.Tuple, which holds such values as objects
+/// (as GroupRow does; no row is ever made).
+module internal HeldRow =
+
+    [<Literal>]
+    let MaxItems = 7
+
+    let private isBoxed (t: Type) = t.IsValueType && not RuntimeFeature.IsDynamicCodeSupported
+
+    let private valueTuples =
+        [| typedefof<ValueTuple<_>>; typedefof<ValueTuple<_, _>>; typedefof<ValueTuple<_, _, _>>; typedefof<ValueTuple<_, _, _, _>>
+           typedefof<ValueTuple<_, _, _, _, _>>; typedefof<ValueTuple<_, _, _, _, _, _>>; typedefof<ValueTuple<_, _, _, _, _, _, _>> |]
+
+    // (Written once over a class each: that code serves rows of any.)
+    [<DynamicDependency(DynamicallyAccessedMemberTypes.All, typeof<Tuple<obj>>)>]
+    [<DynamicDependency(DynamicallyAccessedMemberTypes.All, typeof<Tuple<obj, obj>>)>]
+    [<DynamicDependency(DynamicallyAccessedMemberTypes.All, typeof<Tuple<obj, obj, obj>>)>]
+    [<DynamicDependency(DynamicallyAccessedMemberTypes.All, typeof<Tuple<obj, obj, obj, obj>>)>]
+    [<DynamicDependency(DynamicallyAccessedMemberTypes.All, typeof<Tuple<obj, obj, obj, obj, obj>>)>]
+    [<DynamicDependency(DynamicallyAccessedMemberTypes.All, typeof<Tuple<obj, obj, obj, obj, obj, obj>>)>]
+    [<DynamicDependency(DynamicallyAccessedMemberTypes.All, typeof<Tuple<obj, obj, obj, obj, obj, obj, obj>>)>]
+    let private tuples () =
+        [| typeof<Tuple<obj>>; typeof<Tuple<obj, obj>>; typeof<Tuple<obj, obj, obj>>; typeof<Tuple<obj, obj, obj, obj>>
+           typeof<Tuple<obj, obj, obj, obj, obj>>; typeof<Tuple<obj, obj, obj, obj, obj, obj>>; typeof<Tuple<obj, obj, obj, obj, obj, obj, obj>> |]
+
+    /// A row of these values (1 to MaxItems); with `mayBeNull`, one that may be null itself.
+    let make (mayBeNull: bool) (values: Expression list) : Expression =
+        let types = [| for v in values -> if isBoxed v.Type then typeof<obj> else v.Type |]
+        let row =
+            if mayBeNull || not RuntimeFeature.IsDynamicCodeSupported then
+                let known = (tuples ()).[types.Length - 1]
+                if types |> Array.forall ((=) typeof<obj>) then known else known.GetGenericTypeDefinition().MakeGenericType types
+            else valueTuples.[types.Length - 1].MakeGenericType types
+        let held = values |> List.mapi (fun i v -> if v.Type = types.[i] then v else Expression.Convert(v, types.[i]) :> Expression)
+        Expression.New(row.GetConstructor types, held)
+
+    /// The value of a row at a place, of the type it was given with.
+    let read (row: Expression) (i: int) (t: Type) : Expression =
+        let name = $"Item{i + 1}"
+        let item =
+            match row.Type.GetProperty name with
+            | null -> Expression.PropertyOrField(row, name) // a field, or a property that is not public (rows of more items)
+            | property -> Expression.Property(row, property)
+        if item.Type = t then item else Expression.Convert(item, t)
+
+/// Values held as objects in the rows above.
+module internal HeldValue =
+
+    /// Whether a conversion of `operand` to `target` only gives a value of a row its type back (`GroupRow.read`, `HeldRow.read`).
     let isRead (operand: Expression) (target: Type) : bool =
         match operand with
-        | :? MemberExpression as part ->
-            part.Type = typeof<obj> && target.IsValueType
-            && part.Member.DeclaringType.IsGenericType
-            && part.Member.DeclaringType.GetGenericTypeDefinition() = typedefof<GroupRow<_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _>>
+        | :? MemberExpression as part when part.Type = typeof<obj> && target.IsValueType && part.Member.DeclaringType.IsGenericType ->
+            part.Member.DeclaringType.GetGenericTypeDefinition() = typedefof<GroupRow<_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _>>
+            || not RuntimeFeature.IsDynamicCodeSupported && part.Member.DeclaringType.FullName.StartsWith("System.Tuple`", StringComparison.Ordinal)
         | _ -> false

@@ -74,6 +74,10 @@ public class LinqSelectManyTests
         Joined((o, r) => r.SelectMany(x => new[] { x.V, x.Id, 7 }));
         Joined((o, r) => from x in r from q in new[] { new { Of = 1, N = x.V, S = x.Name }, new { Of = 2, N = x.Id, S = "own" } } where q.N > 4 orderby x.Id, q.Of select new { x.Name, q.Of, q.N, q.S });
         Joined((o, r) => o.GroupJoin(r, y => y.Name, x => x.Name, (y, g) => new { y.Id, N = g.Count() }).SelectMany(t => new[] { t.N, t.Id }));
+        Joined((o, r) => o.GroupJoin(r, y => y.Name, x => x.Name, (y, g) => new { y, g }).SelectMany(t => new[] { t.g.Count(), t.y.Id }));
+        Joined((o, r) => from y in o join x in r on y.Name equals x.Name into g from q in new[] { new { Of = "n", N = g.Count() }, new { Of = "v", N = g.Sum(x => x.V) } } orderby y.Id, q.Of, q.N select new { y.Name, q.Of, q.N });
+        Joined((o, r) => r.GroupBy(x => x.Name).SelectMany(g => new[] { new { g.Key, Of = "n", N = g.Count() }, new { g.Key, Of = "v", N = g.Sum(x => x.V) } }).OrderBy(x => x.Key).ThenBy(x => x.Of));
+        Joined((o, r) => o.SelectMany(y => new[] { r.Count(x => x.Name == y.Name), -y.Id }));
         Listed(l => l.SelectMany(x => new[] { x.T.Length, x.Id }, (x, n) => new { x.Id, n }));
     }
 

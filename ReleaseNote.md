@@ -59,7 +59,7 @@
 
 ### Changed
 
-* `SelectMany` over an array of a row's values (`x => new[] { new { M = "Q1", V = x.Q1 }, new { M = "Q2", V = x.Q2 } }`) gives its rows as LINQ to Objects does: those made of one row one behind the other. They came column by column. The items may now be computed (`x.Q1 * 2`), be values alone, and have several members that differ.
+* `SelectMany` over an array of a row's values (`x => new[] { new { M = "Q1", V = x.Q1 }, new { M = "Q2", V = x.Q2 } }`) gives its rows as LINQ to Objects does: those made of one row one behind the other. They came column by column. The items may now be computed (`x.Q1 * 2`), be values alone, have several members that differ, and be made of a whole group (`g => new[] { g.Count(), g.Max(x => x.V) }`), of the matches of a `GroupJoin` and of subqueries.
 * `Sum()` of an `int[]` or `long[]` member (a list column) throws `OverflowException` where the total leaves its type, as .NET's `Sum` does and as a group's `Sum` did already. It wrapped around.
 * An index below 0 into a list column (`x.Items[i]` with a negative `i`) gives null, as an index past the list does. It counted from the end.
 * `string.Join(separator, g.Select(...))` over a group is computed by the engine. The query read every group into memory first and joined the texts there.

@@ -510,14 +510,14 @@ module internal JoinStages =
                 Some(before @ selectMany (Some(Expression.Lambda(ofOuter result, outer, element))) @ tail)
             else
                 // The rows are pairs of the outer row and the element, which the later clauses read.
-                let pairType = typedefof<ValueTuple<_, _>>.MakeGenericType(outerType, elementType)
-                let pair = Expression.Lambda(Expression.New(pairType.GetConstructor [| outerType; elementType |], outer, element), outer, element)
+                let both = HeldRow.make false [ outer; element ]
+                let pair = Expression.Lambda(both, outer, element)
                 let finish (body: Expression) =
                     if keepsGroup body then
                         None
                     else
-                        let row = Expression.Parameter(pairType, "pair")
-                        Some(Expression.Lambda(ofOuter body |> replace outer (Expression.Field(row, "Item1")) |> replace element (Expression.Field(row, "Item2")), row))
+                        let row = Expression.Parameter(both.Type, "pair")
+                        Some(Expression.Lambda(ofOuter body |> replace outer (HeldRow.read row 0 outerType) |> replace element (HeldRow.read row 1 elementType), row))
                 writeOverParts finish result tail |> Option.map (fun tail -> before @ selectMany (Some pair) @ tail)
 
     /// The rows of the groups of F#'s `leftOuterJoin .. into matches` (`for m in matches do`), whose groups have their default
@@ -556,7 +556,7 @@ module internal JoinStages =
                     | _ -> false
                 let clauses = List.takeWhile isClause tail
                 match List.skip clauses.Length tail with
-                | LinqStage.Explode(collection, flattenSel) :: next when not clauses.IsEmpty ->
+                | (LinqStage.Explode(collection, flattenSel) | LinqStage.Unpivot(collection, flattenSel)) :: next when not clauses.IsEmpty ->
                     tryOverOuterRows innerExpr outerKey innerKey resSelOpt clauses collection flattenSel next
                 | _ -> None)
         // A result after `from x in xs.DefaultIfEmpty()` that reads the group itself (`xs.Count()`): a join gives each row its
@@ -575,7 +575,7 @@ module internal JoinStages =
                 reads
             | _ -> false
         match tail with
-        | LinqStage.Explode(collection, flattenSel) :: nextTail when resSelOpt.IsNone || (tryExtractDefaultIfEmpty collection.Body).IsNone || readsGroup ->
+        | (LinqStage.Explode(collection, flattenSel) | LinqStage.Unpivot(collection, flattenSel)) :: nextTail when resSelOpt.IsNone || (tryExtractDefaultIfEmpty collection.Body).IsNone || readsGroup ->
             // Groups as the result are grouped on the client of the rows as they are written: a key or an element that reads the
             // group of the join (`group x by ks.Count()`) has no value there.
             let groupsReadTheGroup (stages: LinqStage list) =

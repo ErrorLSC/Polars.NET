@@ -198,8 +198,8 @@ module internal GroupRows =
         if types.Length > 17 then
             None
         elif types.Length <= 7 then
-            let rowType = Type.GetType($"System.ValueTuple`{types.Length}").MakeGenericType types
-            Some(rowType, Expression.New(rowType.GetConstructor types, held) :> Expression)
+            let row = HeldRow.make false held
+            Some(row.Type, row)
         else
             let rowType = typedefof<GroupTransparentIdentifier<_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _>>.MakeGenericType(Array.append types (Array.create (17 - types.Length) typeof<bool>))
             let flags = BindingFlags.Instance ||| BindingFlags.Public ||| BindingFlags.NonPublic
@@ -210,8 +210,8 @@ module internal GroupRows =
     let private rowOfObjects (held: Expression list) : (Type * Expression) option =
         let types = [| for e in held -> e.Type |]
         if types.Length >= 1 && types.Length <= 7 then
-            let rowType = Type.GetType($"System.Tuple`{types.Length}").MakeGenericType types
-            Some(rowType, Expression.New(rowType.GetConstructor types, held) :> Expression)
+            let row = HeldRow.make true held
+            Some(row.Type, row)
         else
             rowOf held
 
@@ -362,12 +362,12 @@ module internal GroupRows =
             rowOf [ yield! others |> List.map (fun o -> o :> Expression); yield! values.Values ])
         |> Option.bind (fun (rowType, make) ->
             let made = Expression.Parameter(rowType, "__carried")
-            let item (i: int) = memberNamed made $"Item{i + 1}" :> Expression
+            let item (i: int) (t: Type) = HeldRow.read made i t
             let other (p: ParameterExpression) =
                 match others |> List.tryFindIndex (fun o -> obj.ReferenceEquals(o, p)) with
-                | Some i -> item i
+                | Some i -> item i p.Type
                 | None -> p
-            let over (body: Expression) = values.Write (fun i _ -> item (others.Length + i)) other body |> Option.map (fun body -> Expression.Lambda(body, made))
+            let over (body: Expression) = values.Write (fun i e -> item (others.Length + i) e.Type) other body |> Option.map (fun body -> Expression.Lambda(body, made))
             writeOverParts over result.Body rest |> Option.map (fun rest -> Expression.Lambda(make, result.Parameters), rest))
 
     /// A reader of the groups whose result holds the group whole, and the stages after it, as carryResult writes them.
@@ -439,13 +439,13 @@ module internal GroupRows =
                     (if isLeft then rowOfObjects values.Values else rowOf values.Values)
                     |> Option.bind (fun (rowType, make) ->
                         let row = Expression.Parameter(rowType, "__groups")
-                        let item (i: int) = memberNamed row $"Item{i + 1}" :> Expression
+                        let item (i: int) (t: Type) = HeldRow.read row i t
                         let isMissing (isEqual: bool) =
                             let missing = Expression.Equal(row, Expression.Constant(null, rowType)) :> Expression
                             if isEqual then missing else Expression.Not missing :> Expression
                         // An inner join's group is there.
                         let answer = if isLeft then isMissing else fun isEqual -> Expression.Constant(not isEqual) :> Expression
-                        let over (body: Expression) = values.Write (fun i _ -> item i) (fun p -> p :> Expression) (tests answer body)
+                        let over (body: Expression) = values.Write (fun i e -> item i e.Type) (fun p -> p :> Expression) (tests answer body)
                         match over keyBody, over resultBody with
                         | Some key, Some body ->
                             let selector = Expression.Lambda(make, group)

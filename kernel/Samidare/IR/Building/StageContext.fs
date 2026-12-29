@@ -101,20 +101,20 @@ module internal StageContext =
                     finish (Expression.Constant 0)
                     |> Option.bind (fun ofRow ->
                         let made, other = ofRow.Parameters.[0], result.Parameters.[1]
-                        let pairType = typedefof<ValueTuple<_, _>>.MakeGenericType(made.Type, other.Type)
-                        let pair = Expression.Parameter(pairType, "__pair")
+                        let both = HeldRow.make false [ made; other ]
+                        let pair = Expression.Parameter(both.Type, "__pair")
                         let finishPair (body: Expression) =
                             finish body
                             |> Option.map (fun l ->
                                 let body =
                                     { new ExpressionVisitor() with
                                         override _.VisitParameter p =
-                                            if obj.ReferenceEquals(p, l.Parameters.[0]) then Expression.Field(pair, "Item1")
-                                            elif obj.ReferenceEquals(p, other) then Expression.Field(pair, "Item2")
+                                            if obj.ReferenceEquals(p, l.Parameters.[0]) then HeldRow.read pair 0 made.Type
+                                            elif obj.ReferenceEquals(p, other) then HeldRow.read pair 1 other.Type
                                             else p }.Visit l.Body
                                 Expression.Lambda(body, pair))
                         write finishPair (inlineRows [ row; other ] result) rest
-                        |> Option.map (fun rest -> stage (Expression.Lambda(Expression.New(pairType.GetConstructor [| made.Type; other.Type |], made, other), made, other)) :: rest))
+                        |> Option.map (fun rest -> stage (Expression.Lambda(both, made, other)) :: rest))
             match stages with
             | LinqStage.Project l :: rest when l.Parameters.Count = 1 ->
                 match over l with
