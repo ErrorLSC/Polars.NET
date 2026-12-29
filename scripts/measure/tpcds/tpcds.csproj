@@ -1,0 +1,17 @@
+<!-- Built by run.sh tpcds, which passes Repo. Named as the test assembly: the plans of the facade are internal to it. The queries are those of the tests, over tables of this engine. -->
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType><TargetFramework>net11.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable>
+    <AssemblyName>Kaminari.Tests</AssemblyName><LangVersion>preview</LangVersion><NoWarn>$(NoWarn);CS8632</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <Using Include="Polars.CSharp" /><Using Include="Polars.CSharp.Linq" /><Using Include="System.Numerics" />
+    <Compile Include="$(Repo)/tests/Polars.Tpcds.Queries/*.cs" Exclude="$(Repo)/tests/Polars.Tpcds.Queries/TpcdsData.cs" />
+    <Compile Include="$(Repo)/tests/Polars.Tpcds.Cases/*.cs" Exclude="$(Repo)/tests/Polars.Tpcds.Cases/TpcdsCase.cs" />
+    <!-- The functions of the queries that LINQ has not: names the compiler knows. -->
+    <Compile Include="$(Repo)/api/Polars.CSharp/LINQ/LinqExtensions.Window.cs;$(Repo)/api/Polars.CSharp/LINQ/LinqExtensions.GroupingSets.cs;$(Repo)/api/Polars.CSharp/LINQ/GroupingSetsQuery.cs" />
+    <Compile Include="$(Repo)/api/Polars.CSharp/LINQ/GroupAggregationExtensions.cs;$(Repo)/api/Polars.CSharp/LINQ/MarkerExceptionHelper.cs" />
+    <PackageReference Include="DuckDB.NET.Data.Full" Version="1.5.6.1" />
+    <ProjectReference Include="$(Repo)/api/Kaminari/Kaminari.csproj" />
+  </ItemGroup>
+</Project>

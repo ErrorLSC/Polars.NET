@@ -65,6 +65,9 @@
 #                                  against the default for lists and maps, a b b a), items (l.Count(p), l.Any(p), l.Where(p) whole on the engine, by the rows of a block: BLOCKS=2048,256,64; ITEMS; MITEMS: EngineOptions.MorselItems, several in turn; SORT=<column>: the rows out of a sort by it; JOIN=1: out of a merged join), sum (sum(list_sum(l)); ITEMS), key (GROUP BY m: the map as bytes that keep its order, grouped,
 #                                  beside a string of those bytes; ENTRIES=64, KEYB: the rows encoded at once); ARM: the arms named so alone; ROUNDS
 #                                  vectors (the nearest of ROWS (100000) vectors of DIMS (768) floats to one written out, in SQL, beside .NET's kernel alone; made here; ONLY: the queries whose name contains it)
+#   run.sh tpcds <rows|time|plan> [Q1,Q2]    TPC-DS in LINQ (the queries of the tests) beside DuckDB's texts of it in SQL, both on this engine over the same files (TPCDS_DATA, the
+#                                  tests' by default): rows: LINQ's against DuckDB's; time: in turn, planned anew by every run (SECS a query); plan: the plans written to OUT.
+#                                  BUILD=1 builds it first; REPO, WORK: another working tree, and a folder of its own to build it in; the JIT alone
 #   run.sh click-data <hits.parquet> [rows]    ClickBench's table from its file (https://datasets.clickhouse.com/hits_compatible/hits.parquet), the first rows of it (20000000; 0: all),
 #                                  under $INAZUMA_BENCH/data/click-<rows>, and its 43 queries, fetched; then ROWS=<rows> run.sh click duck|polars|engine [qNN]: their times
 #                                  (engine: `time sql` over the files, with its variables)
@@ -123,6 +126,13 @@ case "$command" in
         perf report -i "$work/perf.data" --no-children --percent-limit 1 2>/dev/null | sed '/^#/d;/^$/d' | cut -c1-220
         # (The runtime writes its map for perf to /tmp itself: those of processes that are gone.)
         for map in /tmp/perf-*.map /tmp/jit-*.dump; do pid=${map##*-}; pid=${pid%%.*}; [ -e "$map" ] && [ ! -d "/proc/$pid" ] && rm -f "$map"; done ;;
+    tpcds)
+        folder="${WORK:-$work/tpcds}"
+        if [ -n "${BUILD:-}" ] || [ ! -f "$folder/bin/Kaminari.Tests.dll" ]; then
+            mkdir -p "$folder/src"; cp "$here"/tpcds/* "$folder/src/"
+            limited timeout 10m dotnet build "$folder/src/tpcds.csproj" -c Release -o "$folder/bin" -p:Repo="${REPO:-$repo}" -v q -nologo || { rm -f "$folder/bin/Kaminari.Tests.dll"; exit 1; }
+        fi
+        TPCDS_DATA="${TPCDS_DATA:-$repo/tests/Polars.Tpcds.Tests/Data}" TPCDS_TEXTS="$repo/tests/Polars.CSharp.Linq.Tests/Sql/Tpcds" limited timeout "${LIMIT:-20m}" "${pin[@]}" dotnet "$folder/bin/Kaminari.Tests.dll" "$@" ;;
     polars) limited timeout 10m "$python" -I "$here/polars_bench.py" "$work/data" "$@" ;;
     polars-sql) limited timeout 10m "$python" -I "$here/polars_sql.py" "$TPCH_DATA" "$work/tpch-sql" "$@" ;;
     click-data)
