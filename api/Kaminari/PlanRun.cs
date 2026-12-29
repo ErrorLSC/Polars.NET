@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using Apache.Arrow;
 using Kaminari.Inazuma;
@@ -157,6 +158,7 @@ internal sealed class RowReader<T>(CompiledQuery query, RowReading reading) : ID
     }
 
     /// <summary>The rows of <paramref name="batch"/>, which is theirs from here on, also where this fails.</summary>
+    [UnconditionalSuppressMessage("Trimming", "IL2091", Justification = "LINQ asks for queries over types it annotates in no way. The members of a query's elements are named by the lambda that makes them, and kept by generated code (QueryRowGenerator); those of rows by Query's Scan methods.")]
     public static ArrowBatchCursor<T> Open(RecordBatch batch, NullFolding folding)
     {
         try

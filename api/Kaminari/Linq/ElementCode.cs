@@ -1,16 +1,18 @@
 using System.Collections;
+using System.Diagnostics.CodeAnalysis;
 using System.Linq.Expressions;
 using Kaminari.Generated;
 using Kaminari.Inazuma;
+using Kaminari.Sazanami.Marshalling;
 
 namespace Kaminari.Linq;
 
-/// <summary>What is made for a type of elements known only as a query runs, by code of that type: told by generated code (<see cref="QueryTypes"/>), else made by reflection.</summary>
+/// <summary>What is made for a type of elements known only as a query runs, by code of that type: told by generated code (<see cref="QueryTypes"/>), else made at run time (<see cref="GenericCode"/>).</summary>
 internal abstract class ElementCode
 {
     /// <summary>The code of <paramref name="element"/>.</summary>
     public static ElementCode Of(Type element) =>
-        QueryTypes.OfElement(element) ?? (ElementCode)Activator.CreateInstance(typeof(ElementCode<>).MakeGenericType(element))!;
+        QueryTypes.OfElement(element) ?? GenericCode.New<ElementCode>(typeof(ElementCode<>), element);
 
     public abstract IQueryable Query(QueryProvider provider, Expression expression);
 
@@ -29,6 +31,7 @@ internal sealed class ElementCode<T> : ElementCode
 {
     public override IQueryable Query(QueryProvider provider, Expression expression) => new Query<T>(provider, expression);
 
+    [UnconditionalSuppressMessage("Trimming", "IL2091", Justification = "A collection within a query: the members the query reads of its rows are named by its lambdas, all of them kept by generated code (QueryRowGenerator).")]
     public override IBatchSource Rows(IEnumerable rows) => new RowsSource<T>(rows as IEnumerable<T> ?? rows.Cast<T>());
 
     public override IBoundQuery Chunks(IBoundQuery rows, int size) => new ChunksQuery<T>(rows, size);
@@ -45,7 +48,7 @@ internal abstract class GroupCode
 {
     /// <summary>The code of the groups <paramref name="grouping"/>, an <c>IGrouping</c>.</summary>
     public static GroupCode Of(Type grouping) =>
-        QueryTypes.OfGroups(grouping) ?? (GroupCode)Activator.CreateInstance(typeof(GroupCode<,>).MakeGenericType(grouping.GetGenericArguments()))!;
+        QueryTypes.OfGroups(grouping) ?? GenericCode.New<GroupCode>(typeof(GroupCode<,>), grouping.GetGenericArguments());
 
     public abstract IBoundQuery Groups(QueryProvider provider, Expression groups);
 }

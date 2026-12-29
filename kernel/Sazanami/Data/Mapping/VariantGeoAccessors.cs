@@ -1,4 +1,3 @@
-using System.Diagnostics.CodeAnalysis;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Geo;
@@ -45,7 +44,6 @@ internal sealed class VariantAccessor : TypedColumnAccessor<Variant>
         throw new NotSupportedException($"Column '{field.Name}' of type {field.DataType} is not read as Variant values: a Variant column is a struct of binary 'metadata' and 'value' (shredded variants put together, as the Parquet reader gives them).");
     }
 
-    [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.PublicProperties)]
     public override Type TargetType => typeof(Variant);
 
     public override bool Borrows => true;
@@ -78,7 +76,6 @@ internal sealed class VariantJsonAccessor(Field field) : TypedColumnAccessor<str
     private StructArray? _array;
     private IArrowArray? _metadata, _value;
 
-    [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.PublicProperties)]
     public override Type TargetType => typeof(string);
 
     public override void SetBatch(IArrowArray array)
@@ -109,7 +106,6 @@ internal sealed class WkbAccessor : TypedColumnAccessor<Wkb>
             throw new NotSupportedException($"Column '{field.Name}' of type {field.DataType} is not read as Wkb values: geometries are binary columns of well-known binary.");
     }
 
-    [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.PublicProperties)]
     public override Type TargetType => typeof(Wkb);
 
     public override bool Borrows => true;

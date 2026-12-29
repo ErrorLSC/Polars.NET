@@ -3,6 +3,7 @@ using System.Linq.Expressions;
 using Kaminari.Inazuma;
 using Kaminari.Samidare;
 using Kaminari.Samidare.IR;
+using Kaminari.Sazanami.Marshalling;
 
 namespace Kaminari.Linq;
 
@@ -55,9 +56,12 @@ internal static class Terminals
 
         ValueTask<bool> SequenceEqual(LogicalPlan left, LogicalPlan right)
         {
-            Type element = call.Method.GetGenericArguments()[0];
-            if (ComparesByReference(element))
-                throw Refusals.Client($"SequenceEqual compares elements of {element.Name} by reference, as {element.Name} does not override Equals: a query's elements are new objects, equal to no others. Select the members to compare, or make {element.Name} a record.");
+            Type element = QueryCall.Of(call)!.Value.Types[0];
+            if (ClrTypeHelper.ComparesByReference(element))
+            {
+                string name = ClrTypeHelper.NameOf(element);
+                throw Refusals.Client($"SequenceEqual compares elements of {name} by reference, as {name} does not override Equals: a query's elements are new objects, equal to no others. Select the members to compare, or make {name} a record.");
+            }
             return ElementCode.Of(element).SameRowsAsync(Bound(left), Bound(right), reading, async, cancellationToken);
         }
     }
@@ -73,15 +77,13 @@ internal static class Terminals
 
     private static T Default<T>(object? given) => given is T value ? value : default!;
 
-    private static bool ComparesByReference(Type element) =>
-        !element.IsValueType && element.GetMethod(nameof(Equals), [typeof(object)])!.DeclaringType is var declaring && (declaring == typeof(object) || declaring == typeof(System.Array));
-
     // A value the client would have to work out over all rows: what stands in the way is the source's to say, where it cannot run itself.
     private static QueryRefusedException NotTheEngines(QueryProvider provider, MethodCallExpression call, Expression? source)
     {
-        if (call.Method.Name == nameof(Queryable.Aggregate)) return Refusals.Fold();
+        string name = QueryCall.NameOf(call);
+        if (name == nameof(Queryable.Aggregate)) return Refusals.Fold();
         if (source is not null && provider.CreateQuery(source) is IBoundQuery query) query.EnsureRuns();
-        return Refusals.Client($"{call.Method.Name} reads the rows by a function or a comparer the engine does not have: {string.Join(", ", call.Arguments.Skip(1))}.");
+        return Refusals.Client($"{name} reads the rows by a function or a comparer the engine does not have: {string.Join(", ", call.Arguments.Skip(1))}.");
     }
 }
 

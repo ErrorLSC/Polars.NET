@@ -1,4 +1,3 @@
-using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using Apache.Arrow;
 using Apache.Arrow.Types;
@@ -10,7 +9,6 @@ internal sealed unsafe class Int64ToDateTimeAccessor : TypedColumnAccessor<DateT
     ITypedAccessor<DateTime>, ITypedAccessor<DateTime?>, ITypedAccessor<DateTimeOffset>, ITypedAccessor<DateTimeOffset?>
 {
     private long* _ptr;
-    [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.PublicProperties)]
     public override Type TargetType => typeof(DateTime);
     public override bool UsesFastNullBitmap => true;
     public override void SetBatch(IArrowArray array) => _ptr = BindPrimitiveBuffer<long>((Int64Array)array);
@@ -32,7 +30,6 @@ internal sealed unsafe class Int64ToTimeSpanAccessor : TypedColumnAccessor<TimeS
     ITypedAccessor<TimeSpan>, ITypedAccessor<TimeSpan?>, ITypedAccessor<long>, ITypedAccessor<long?>
 {
     private long* _ptr;
-    [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.PublicProperties)]
     public override Type TargetType => typeof(TimeSpan);
     public override bool UsesFastNullBitmap => true;
     public override void SetBatch(IArrowArray array) => _ptr = BindPrimitiveBuffer<long>((Int64Array)array);
@@ -58,7 +55,6 @@ internal sealed unsafe class TimestampAccessor : TypedColumnAccessor<DateTime>,
     private TimeUnit _unit;
     private bool _hasTimeZone;
     private TimeZoneInfo? _timeZoneInfo;
-    [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.PublicProperties)]
     private readonly Type _targetType;
 
     public TimestampAccessor(Type? targetType = null)
@@ -66,7 +62,6 @@ internal sealed unsafe class TimestampAccessor : TypedColumnAccessor<DateTime>,
         _targetType = targetType == typeof(DateTimeOffset) ? typeof(DateTimeOffset) : typeof(DateTime);
     }
 
-    [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.PublicProperties)]
     public override Type TargetType => _targetType;
     public override bool UsesFastNullBitmap => true;
 
@@ -166,7 +161,6 @@ internal sealed unsafe class Date32ToDateOnlyAccessor : TypedColumnAccessor<Date
     ITypedAccessor<DateOnly?>, ITypedAccessor<DateTime?>, ITypedAccessor<DateTimeOffset?>
 {
     private int* _ptr;
-    [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.PublicProperties)]
     private readonly Type _targetType;
 
     public Date32ToDateOnlyAccessor(Type? targetType = null)
@@ -174,7 +168,6 @@ internal sealed unsafe class Date32ToDateOnlyAccessor : TypedColumnAccessor<Date
         _targetType = targetType == typeof(DateTime) ? typeof(DateTime) : typeof(DateOnly);
     }
 
-    [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.PublicProperties)]
     public override Type TargetType => _targetType;
     public override bool UsesFastNullBitmap => true;
     public override void SetBatch(IArrowArray array) => _ptr = BindPrimitiveBuffer<int>((Date32Array)array);
@@ -210,7 +203,6 @@ internal sealed unsafe class Date64Accessor : TypedColumnAccessor<DateTime>,
     ITypedAccessor<DateTime?>, ITypedAccessor<DateTimeOffset?>, ITypedAccessor<DateOnly?>
 {
     private long* _ptr;
-    [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.PublicProperties)]
     public override Type TargetType => typeof(DateTime);
     public override bool UsesFastNullBitmap => true;
     public override void SetBatch(IArrowArray array) => _ptr = BindPrimitiveBuffer<long>((Date64Array)array);
@@ -237,7 +229,6 @@ internal sealed unsafe class DurationAccessor : TypedColumnAccessor<TimeSpan>,
     private long* _ptr;
     private TimeUnit _unit;
 
-    [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.PublicProperties)]
     public override Type TargetType => typeof(TimeSpan);
     public override bool UsesFastNullBitmap => true;
 
@@ -278,7 +269,6 @@ internal sealed unsafe class Int64ToTimeOnlyAccessor : TypedColumnAccessor<TimeO
     ITypedAccessor<TimeSpan>, ITypedAccessor<TimeSpan?>
 {
     private long* _ptr;
-    [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.PublicProperties)]
     public override Type TargetType => typeof(TimeOnly);
     public override bool UsesFastNullBitmap => true;
     public override void SetBatch(IArrowArray array) => _ptr = BindPrimitiveBuffer<long>((Int64Array)array);
@@ -305,7 +295,6 @@ internal sealed unsafe class Time32Accessor : TypedColumnAccessor<TimeOnly>,
     private int* _ptr;
     private bool _isMillisecond;
 
-    [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.PublicProperties)]
     public override Type TargetType => typeof(TimeOnly);
     public override bool UsesFastNullBitmap => true;
 
@@ -342,7 +331,6 @@ internal sealed unsafe class Time64Accessor : TypedColumnAccessor<TimeOnly>,
     private long* _ptr;
     private bool _isNanosecond;
 
-    [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.PublicProperties)]
     public override Type TargetType => typeof(TimeOnly);
     public override bool UsesFastNullBitmap => true;
 

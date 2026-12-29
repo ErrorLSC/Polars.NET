@@ -123,6 +123,7 @@ public sealed class ArrowToDbStream : DbDataReader
         }
     }
 
+    [UnconditionalSuppressMessage("Trimming", "IL2072", Justification = "A column's values are read as numbers, texts, dates and the like, or arrays of them, none of whose members is looked for.")]
     private void InitializeAccessors()
     {
         DisposeAccessors();
@@ -312,6 +313,7 @@ public sealed class ArrowToDbStream : DbDataReader
         return idx;
     }
     [return: DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.PublicProperties)]
+    [UnconditionalSuppressMessage("Trimming", "IL2073", Justification = "A column's values are numbers, texts, dates and the like, or arrays of them: whoever reads their members has them.")]
     public override Type GetFieldType(int ordinal)
     {
         EnsureSchema();
@@ -340,6 +342,7 @@ public sealed class ArrowToDbStream : DbDataReader
     protected override void Dispose(bool disposing) { if (disposing) Close(); base.Dispose(disposing); }
     public override IEnumerator GetEnumerator() => new DbEnumerator(this, closeReader: false);
 
+    [UnconditionalSuppressMessage("Trimming", "IL2111", Justification = "The columns of the type Type hold types, whose members the table does not read.")]
     public override DataTable GetSchemaTable()
     {
         EnsureSchema();

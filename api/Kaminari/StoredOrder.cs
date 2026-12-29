@@ -1,6 +1,7 @@
 using Kaminari.Inazuma;
 using Kaminari.Samidare;
 using Kaminari.Samidare.IR;
+using Kaminari.Sazanami.Marshalling;
 using Microsoft.FSharp.Collections;
 
 namespace Kaminari;
@@ -18,7 +19,7 @@ internal static class StoredOrder
         CompiledLogicalQuery compiled = QueryCompiler.Compile(EngineBackend.Instance, table, typeof(T), sorted.Expression, false).Compiled;
         if (compiled.Residual.IsLinqToObjects || compiled.Plan is not LogicalPlan.Sort { input: LogicalPlan.Scan } sort || !sort.orderings.All(static o => o.Expr is ScalarExpr.Column))
         {
-            throw new ArgumentException($"The order the rows are stored in is said by members of {typeof(T).Name} alone, each as it is: rows => rows.OrderBy(r => r.Day).ThenByDescending(r => r.Id), not {sorted.Expression}.", nameof(sortedBy));
+            throw new ArgumentException($"The order the rows are stored in is said by members of {ClrTypeHelper.NameOf(typeof(T))} alone, each as it is: rows => rows.OrderBy(r => r.Day).ThenByDescending(r => r.Id), not {sorted.Expression}.", nameof(sortedBy));
         }
         return new OrderedBatchSource(table, ListModule.OfSeq(sort.orderings.Select(static o => new ColumnOrder(((ScalarExpr.Column)o.Expr).name, o.Descending, Microsoft.FSharp.Core.FSharpValueOption<bool>.Some(o.NullsLast)))));
     }

@@ -1,7 +1,3 @@
-// The LINQ provider builds generic code at run time (operators over element types known only then): its public entry
-// points carry RequiresDynamicCode / RequiresUnreferencedCode, so the analyzer's warnings inside it are silenced here.
-#pragma warning disable IL2026, IL2060, IL2067, IL2070, IL2072, IL2075, IL2080, IL2087, IL2090, IL2091, IL3050, IL3051
-
 using System.Collections.Frozen;
 using System.Linq.Expressions;
 

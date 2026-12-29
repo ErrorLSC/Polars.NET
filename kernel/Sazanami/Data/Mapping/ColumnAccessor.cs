@@ -26,7 +26,7 @@ public interface IBinarySpanAccessor
 public abstract unsafe class ColumnAccessor : IDisposable
 {
     private static readonly Type? NativeMemoryManagerType =
-        typeof(IArrowArray).Assembly.GetType("Apache.Arrow.Memory.NativeMemoryManager");
+        Type.GetType("Apache.Arrow.Memory.NativeMemoryManager, Apache.Arrow");
 
     private IArrowArray? _activeArray;
     private MemoryHandle _nullBitmapHandle;
@@ -35,7 +35,6 @@ public abstract unsafe class ColumnAccessor : IDisposable
     protected int _offset;
     protected bool _alwaysNull;
 
-    [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.PublicProperties)]
     public abstract Type TargetType { get; }
     public virtual bool UsesFastNullBitmap => false;
 
@@ -175,7 +174,6 @@ internal sealed class ConvertingAccessor<T>(ColumnAccessor source) : TypedColumn
     /// <summary><paramref name="source"/> as an accessor of <typeparamref name="T"/>: itself when it is one.</summary>
     public static ColumnAccessor Of(ColumnAccessor source) => source as TypedColumnAccessor<T> ?? new ConvertingAccessor<T>(source);
 
-    [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.PublicProperties)]
     public override Type TargetType => source.TargetType;
 
     public override bool Borrows => source.Borrows;

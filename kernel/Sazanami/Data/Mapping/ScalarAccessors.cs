@@ -1,5 +1,4 @@
 using System.Buffers;
-using System.Diagnostics.CodeAnalysis;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -11,9 +10,8 @@ using Kaminari.Sazanami.Data.Building;
 
 namespace Kaminari.Sazanami.Data.Mapping;
 
-internal sealed class NullAccessor<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.PublicProperties)] T> : TypedColumnAccessor<T>, ITypedAccessor<T?>
+internal sealed class NullAccessor<T> : TypedColumnAccessor<T>, ITypedAccessor<T?>
 {
-    [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.PublicProperties)]
     public override Type TargetType => typeof(T);
     public override void SetBatch(IArrowArray array) { }
     public override bool IsNull(int index) => true;
@@ -25,7 +23,6 @@ internal sealed unsafe class BooleanAccessor : TypedColumnAccessor<bool>,
     ITypedAccessor<bool>, ITypedAccessor<bool?>
 {
     private byte* _bits;
-    [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.PublicProperties)]
     public override Type TargetType => typeof(bool);
     public override bool UsesFastNullBitmap => true;
     public override void SetBatch(IArrowArray array) => _bits = BindRawBuffer(array);
@@ -48,7 +45,7 @@ internal sealed unsafe class BooleanAccessor : TypedColumnAccessor<bool>,
 /// <see cref="decimal"/> is checked (NaN / out-of-range throws <see cref="OverflowException"/>).
 /// TSrc is always a value type, so the JIT specializes each instantiation and the conversions inline.
 /// </summary>
-internal sealed unsafe class NumericAccessor<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.PublicProperties)] TSrc> : TypedColumnAccessor<TSrc>,
+internal sealed unsafe class NumericAccessor<TSrc> : TypedColumnAccessor<TSrc>,
     ITypedAccessor<sbyte>, ITypedAccessor<byte>, ITypedAccessor<short>, ITypedAccessor<ushort>, ITypedAccessor<int>,
     ITypedAccessor<uint>, ITypedAccessor<long>, ITypedAccessor<ulong>, ITypedAccessor<Int128>, ITypedAccessor<UInt128>,
     ITypedAccessor<Half>, ITypedAccessor<float>, ITypedAccessor<double>, ITypedAccessor<decimal>, ITypedAccessor<char>,
@@ -59,7 +56,6 @@ internal sealed unsafe class NumericAccessor<[DynamicallyAccessedMembers(Dynamic
     where TSrc : unmanaged, INumberBase<TSrc>
 {
     private TSrc* _ptr;
-    [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.PublicProperties)]
     public override Type TargetType => typeof(TSrc);
     public override bool UsesFastNullBitmap => true;
     public override void SetBatch(IArrowArray array) => _ptr = BindPrimitiveBuffer<TSrc>(array);
@@ -124,7 +120,6 @@ internal sealed unsafe class DecimalAccessor : TypedColumnAccessor<decimal>,
     private int _scale;
     private int _precision;
 
-    [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.PublicProperties)]
     public override Type TargetType => typeof(decimal);
     public override bool UsesFastNullBitmap => true;
 
@@ -221,7 +216,6 @@ internal sealed unsafe class DictionaryAccessor : TypedColumnAccessor<string>,
     private byte* _indicesPtr;
     private delegate*<byte*, int, int> _readKeyFn;
 
-    [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.PublicProperties)]
     public override Type TargetType => typeof(string);
     public override bool UsesFastNullBitmap => true;
 
@@ -310,7 +304,7 @@ internal sealed unsafe class DictionaryAccessor : TypedColumnAccessor<string>,
     }
 }
 
-internal sealed unsafe class EnumAccessor<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.PublicProperties)] TEnum> : TypedColumnAccessor<TEnum>,
+internal sealed unsafe class EnumAccessor<TEnum> : TypedColumnAccessor<TEnum>,
     ITypedAccessor<TEnum>, ITypedAccessor<TEnum?>
     where TEnum : struct, Enum
 {
@@ -339,7 +333,6 @@ internal sealed unsafe class EnumAccessor<[DynamicallyAccessedMembers(Dynamicall
         }
     }
 
-    [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.PublicProperties)]
     public override Type TargetType => typeof(TEnum);
 
     /// <summary>A dictionary's nulls are its own bitmap's; the other columns' are the inner accessor's.</summary>
@@ -368,7 +361,9 @@ internal sealed unsafe class EnumAccessor<[DynamicallyAccessedMembers(Dynamicall
                     else
                     {
                         // Refused only if a row reads it: a dictionary may hold entries no row uses.
-                        (invalid ??= new bool[dictLen])[i] = true;
+                        // (Two statements: the trimming analyzer of the SDK throws over an element of `x ??= new T[n]`.)
+                        invalid ??= new bool[dictLen];
+                        invalid[i] = true;
                     }
                 }
             }
@@ -483,7 +478,6 @@ internal sealed class BigIntegerAccessor(bool unsignedBits) : TypedColumnAccesso
 {
     private Decimal128Array? _array;
 
-    [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.PublicProperties)]
     public override Type TargetType => typeof(BigInteger);
 
     public override void SetBatch(IArrowArray array) => _array = (Decimal128Array)array;
@@ -505,7 +499,6 @@ internal sealed class WideIntegerAccessor<TInteger>(bool unsignedBits) : TypedCo
 {
     private Decimal128Array? _array;
 
-    [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.PublicProperties)]
     public override Type TargetType => typeof(TInteger);
 
     public override void SetBatch(IArrowArray array) => _array = (Decimal128Array)array;

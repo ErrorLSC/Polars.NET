@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using Kaminari.Samidare;
 using Kaminari.Samidare.IR;
+using Kaminari.Sazanami.Marshalling;
 using Kernel = Kaminari.Samidare.Sql;
 
 namespace Kaminari.Sql;
@@ -40,7 +41,7 @@ public sealed class SqlCatalog
     public void Add<T>(string name, IQueryable<T> query)
     {
         ArgumentNullException.ThrowIfNull(query);
-        if (query is not Query<T> own) throw new ArgumentException($"The query is a {query.GetType().Name}, which the engine cannot take in: read its rows, and give them with Query.ScanRows(rows).", nameof(query));
+        if (query is not Query<T> own) throw new ArgumentException($"The query is a {ClrTypeHelper.NameOf(query.GetType())}, which the engine cannot take in: read its rows, and give them with Query.ScanRows(rows).", nameof(query));
         Add(name, own.AsTable());
     }
 

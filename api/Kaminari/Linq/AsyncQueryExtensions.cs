@@ -1,5 +1,5 @@
 using System.Linq.Expressions;
-using System.Reflection;
+using Kaminari.Sazanami.Marshalling;
 
 namespace Kaminari.Linq;
 
@@ -368,20 +368,20 @@ public static class AsyncQueryExtensions
     public static Task<bool> SequenceEqualAsync<T>(this IQueryable<T> source, IEnumerable<T> second, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(second);
-        return Run<T, bool>(source, new Func<IQueryable<T>, IEnumerable<T>, bool>(Queryable.SequenceEqual).Method, [second is IQueryable<T> query ? query.Expression : Expression.Constant(second, typeof(IEnumerable<T>))], cancellationToken);
+        return Run<T, bool>(source, new Func<IQueryable<T>, IEnumerable<T>, bool>(Queryable.SequenceEqual), [second is IQueryable<T> query ? query.Expression : Expression.Constant(second, typeof(IEnumerable<T>))], cancellationToken);
     }
 
     private static Task<TResult> Run<T, TResult>(IQueryable<T> source, Func<IQueryable<T>, TResult> terminal, CancellationToken cancellationToken) =>
-        Run<T, TResult>(source, terminal.Method, [], cancellationToken);
+        Run<T, TResult>(source, terminal, [], cancellationToken);
 
     private static Task<TResult> Run<T, TArgument, TResult>(IQueryable<T> source, Func<IQueryable<T>, TArgument, TResult> terminal, TArgument argument, CancellationToken cancellationToken) =>
-        Run<T, TResult>(source, terminal.Method, [Given(argument)], cancellationToken);
+        Run<T, TResult>(source, terminal, [Given(argument)], cancellationToken);
 
     private static Task<TResult> Run<T, TFirst, TSecond, TResult>(IQueryable<T> source, Func<IQueryable<T>, TFirst, TSecond, TResult> terminal, TFirst first, TSecond second, CancellationToken cancellationToken) =>
-        Run<T, TResult>(source, terminal.Method, [Given(first), Given(second)], cancellationToken);
+        Run<T, TResult>(source, terminal, [Given(first), Given(second)], cancellationToken);
 
-    private static async Task<TResult> Run<T, TResult>(IQueryable<T> source, MethodInfo terminal, Expression[] arguments, CancellationToken cancellationToken) =>
-        await ProviderOf(source).ExecuteAsync<TResult>(Expression.Call(terminal, [source.Expression, .. arguments]), async: true, cancellationToken).ConfigureAwait(false);
+    private static async Task<TResult> Run<T, TResult>(IQueryable<T> source, Delegate terminal, Expression[] arguments, CancellationToken cancellationToken) =>
+        await ProviderOf(source).ExecuteAsync<TResult>(QueryCall.To(terminal, [source.Expression, .. arguments]), async: true, cancellationToken).ConfigureAwait(false);
 
     // A lambda is quoted, as LINQ's own methods do; anything else is the value it is.
     private static Expression Given<TArgument>(TArgument argument)
@@ -398,6 +398,6 @@ public static class AsyncQueryExtensions
     {
         ArgumentNullException.ThrowIfNull(source);
         return source.Provider as QueryProvider
-            ?? throw new InvalidOperationException($"The query is not the managed engine's to await: its provider is {source.Provider.GetType().Name}. Start it with AsQuery().");
+            ?? throw new InvalidOperationException($"The query is not the managed engine's to await: its provider is {ClrTypeHelper.NameOf(source.Provider.GetType())}. Start it with AsQuery().");
     }
 }

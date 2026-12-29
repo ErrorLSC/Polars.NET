@@ -2,6 +2,7 @@ using System.Collections;
 using System.Linq.Expressions;
 using System.Runtime.CompilerServices;
 using Kaminari.Samidare;
+using Kaminari.Sazanami.Marshalling;
 
 namespace Kaminari.Linq;
 
@@ -62,10 +63,10 @@ internal static class ChunksQuery
     /// <exception cref="ArgumentOutOfRangeException">The size of a chunk is below 1.</exception>
     public static IBoundQuery? TryCreate(QueryProvider provider, Expression expression)
     {
-        if (expression is not MethodCallExpression { Method: { Name: nameof(Queryable.Chunk) } method, Arguments: [var source, var given] } || method.DeclaringType != typeof(Queryable)
+        if (QueryCall.Of(expression) is not { Name: nameof(Queryable.Chunk), Types: [var element], Arguments: [var source, var given] }
             || PartialEvaluator.tryEvaluate(given)?.Value is not int size)
             return null;
         ArgumentOutOfRangeException.ThrowIfLessThan(size, 1, nameof(size));
-        return ElementCode.Of(method.GetGenericArguments()[0]).Chunks((IBoundQuery)provider.CreateQuery(source), size);
+        return ElementCode.Of(element).Chunks((IBoundQuery)provider.CreateQuery(source), size);
     }
 }

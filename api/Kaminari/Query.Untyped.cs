@@ -1,4 +1,5 @@
 using System.Data.Common;
+using System.Diagnostics.CodeAnalysis;
 using Apache.Arrow;
 using Kaminari.Inazuma;
 using Kaminari.Inazuma.Files;
@@ -7,6 +8,7 @@ using Kaminari.Samidare;
 using Kaminari.Samidare.IR;
 using Kaminari.Sazanami.Concurrency;
 using Kaminari.Sazanami.Data.Database;
+using Kaminari.Sazanami.Marshalling;
 using Microsoft.FSharp.Collections;
 
 namespace Kaminari;
@@ -37,12 +39,12 @@ public sealed partial class Query
     /// </summary>
     /// <typeparam name="T">The type of the rows: a record, class or struct with a member for each column wanted.</typeparam>
     /// <exception cref="ArgumentException">A member has no column, or one whose values it cannot hold.</exception>
-    public Query<T> As<T>()
+    public Query<T> As<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>()
     {
         Schema columns = new([.. _table.Schema.Fields.Select(static f => new Field(f.Name, ArrowOf(f), f.Nullable))], null);
         LogicalPlan plan = LogicalPlan.NewProject(
             LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), _table.Schema), ListModule.OfSeq(MemberColumns.Project(typeof(T), MemberColumns.Of<T>(), columns)));
-        return new(new QueryProvider(SqlFrontend.Table(typeof(T).Name, plan, [SourceBinding.NewTable(_table)]), null), null);
+        return new(new QueryProvider(SqlFrontend.Table(ClrTypeHelper.NameOf(typeof(T)), plan, [SourceBinding.NewTable(_table)]), null), null);
 
         static Apache.Arrow.Types.IArrowType ArrowOf(LogicalField field) =>
             LogicalTypes.tryArrow(field.DataType)?.Value ?? throw new NotSupportedException($"The column '{field.Name}' is of the type {field.DataType.Display}, which no member reads: CAST it in the query.");
@@ -52,10 +54,10 @@ public sealed partial class Query
     /// <typeparam name="T">The type of the rows: a record, class or struct with a member for each column wanted, or one value where there is one column.</typeparam>
     /// <exception cref="ArgumentException">A member has no column, or one whose values it cannot hold.</exception>
     /// <exception cref="NotSupportedException">The engine does not run the query as a whole.</exception>
-    public List<T> ToList<T>() => DualMode.Sync(((IBoundQuery)As<T>()).ListAsync<T>(async: false, CancellationToken.None));
+    public List<T> ToList<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>() => DualMode.Sync(((IBoundQuery)As<T>()).ListAsync<T>(async: false, CancellationToken.None));
 
     /// <inheritdoc cref="ToList{T}"/>
-    public async Task<List<T>> ToListAsync<T>(CancellationToken cancellationToken = default) => await ((IBoundQuery)As<T>()).ListAsync<T>(async: true, cancellationToken).ConfigureAwait(false);
+    public async Task<List<T>> ToListAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(CancellationToken cancellationToken = default) => await ((IBoundQuery)As<T>()).ListAsync<T>(async: true, cancellationToken).ConfigureAwait(false);
 
     /// <summary>
     /// Runs the query: its rows one after another, read by the names and the places of their columns, by whatever reads a database (Dapper, <c>SqlBulkCopy</c>, <c>DataTable.Load</c>).

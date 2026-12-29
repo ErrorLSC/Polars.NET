@@ -105,6 +105,8 @@ record CityTotal(string City, decimal Total);
   (`QueryRowGenerator`, in `Kaminari.Sazanami`) finds every type a query of the project gives, anonymous types, tuples and records without a mark among them, and writes how it is read and written.
   Results of a type it cannot name (a private one) or does not see (that of a type parameter, in a method of the caller's) are read by reflection, the same rows but several times slower; the
   rows of a table (`Scan...<T>`, `AsQuery`) of such a type are refused, and groups by a value type it does not see fail, saying which code is missing. F# has no generators, and its queries go on by reflection.
+  Publishing warns of none of our assemblies (`Kaminari.Aot.Tests` reads what it writes). This one does no reflection of its own, and may not (`BannedSymbols.Kaminari.txt`): what only a type known at run time tells,
+  or must be made of one, is asked of `Sazanami/Marshalling` (`QueryCall`, `ClrTypeHelper`, `GenericCode`).
 * **Semantics** are the IR's (`kernel/Samidare/IR/SEMANTICS.md`): the rows LINQ to Objects gives of the same rows, in
   its order, is what the tests compare with. Where the IR says otherwise it holds: strings are ordered by their code
   points, not by a culture; a decimal has the 38 digits and 18 places of its column.

@@ -1,5 +1,5 @@
 using System.Collections;
-using System.Reflection;
+using System.Diagnostics.CodeAnalysis;
 using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using Apache.Arrow;
@@ -25,12 +25,12 @@ namespace Kaminari;
 /// </summary>
 /// <param name="rows">The rows.</param>
 /// <param name="batchRows">The rows of a batch.</param>
-internal sealed class RowsSource<T>(IEnumerable<T> rows, int batchRows = RowsSource.BatchRows) : IBatchSource, ISourceStatistics
+internal sealed class RowsSource<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(IEnumerable<T> rows, int batchRows = RowsSource.BatchRows) : IBatchSource, ISourceStatistics
 {
     // The columns of the row type; one that has none is refused here, as the NotSupportedException it is.
     private readonly Schema _columns = ArrowRowBuilder<T>.Schema;
 
-    public string Name => typeof(T).Name;
+    public string Name => ClrTypeHelper.NameOf(typeof(T));
 
     public LogicalSchema Schema => field ??=
         new(ListModule.OfSeq(_columns.FieldsList.Select(static f => new LogicalField(f.Name, LogicalType.NewArrow(f.DataType), f.IsNullable))));

@@ -1,6 +1,6 @@
 using System.Collections;
-using System.Reflection;
 using Kaminari.Samidare.IR;
+using Kaminari.Sazanami.Marshalling;
 using Microsoft.FSharp.Core;
 
 namespace Kaminari;
@@ -31,7 +31,7 @@ internal sealed class EngineBackend : IQueryBackend
 
     public bool HasEnumType => false;
 
-    public bool IsEngineAssembly(Assembly assembly) => assembly == typeof(EngineBackend).Assembly;
+    public bool IsEngineType(Type declaring) => ClrTypeHelper.AreOfOneAssembly(declaring, typeof(EngineBackend));
 
     /// <summary>
     /// A query that is a table as it is (no step yet) is that table, and a collection in memory is a table of its rows, of the

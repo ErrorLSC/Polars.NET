@@ -35,8 +35,8 @@ type IBackendCapabilities =
     /// Whether the backend has a type of its own for enums (LogicalType.Enum), whose values are in the order of its categories. For
     /// one that has not, an enum the query makes is its member's name, as those of a column of names are (EnumResolution).
     abstract HasEnumType: bool
-    /// Whether the assembly is part of the backend's own library, whose methods are never user-defined functions.
-    abstract IsEngineAssembly: assembly: System.Reflection.Assembly -> bool
+    /// Whether the type is of the backend's own library, whose methods are never user-defined functions.
+    abstract IsEngineType: declaring: System.Type -> bool
 
 /// Binds backend-native runtime objects (frames, compiled queryables) as opaque table sources.
 type ISourceBinder =

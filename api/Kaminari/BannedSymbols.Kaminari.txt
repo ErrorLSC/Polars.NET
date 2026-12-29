@@ -1,0 +1,9 @@
+N:System.Reflection;No reflection in the facade: it runs under Native AOT, where members may be trimmed. What a query's expression says is asked of Sazanami's QueryCall and ClrTypeHelper, or of the compiler (Samidare)
+M:System.Type.MakeGenericType(System.Type[]);Native AOT cannot make generic code at run time: ask QueryTypes, which generated code fills, then Sazanami's GenericCode.New
+M:System.Type.MakeArrayType;Native AOT cannot make generic code at run time
+M:System.Type.GetType(System.String);No reflection in the facade
+T:System.Activator;No reflection in the facade: Sazanami's GenericCode.New
+M:System.Linq.Expressions.LambdaExpression.Compile;Interpreted under Native AOT, row by row: a query's lambdas go into the plan, or are refused
+M:System.Linq.Expressions.LambdaExpression.Compile(System.Boolean);Interpreted under Native AOT, row by row: a query's lambdas go into the plan, or are refused
+M:System.Linq.Expressions.Expression`1.Compile;Interpreted under Native AOT, row by row: a query's lambdas go into the plan, or are refused
+M:System.Linq.Expressions.Expression`1.Compile(System.Boolean);Interpreted under Native AOT, row by row: a query's lambdas go into the plan, or are refused

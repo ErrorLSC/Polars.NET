@@ -1,5 +1,4 @@
 using System.Buffers;
-using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -14,7 +13,6 @@ internal sealed class FixedSizeBinaryToGuidAccessor : TypedColumnAccessor<Guid>,
 {
     private FixedSizeBinaryArray? _array;
 
-    [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.PublicProperties)]
     public override Type TargetType => typeof(Guid);
 
     public override void SetBatch(IArrowArray array) => _array = (FixedSizeBinaryArray)array;
@@ -38,7 +36,6 @@ internal sealed class FixedSizeBinaryAccessor : TypedColumnAccessor<byte[]>,
 {
     private FixedSizeBinaryArray? _array;
 
-    [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.PublicProperties)]
     public override Type TargetType => typeof(byte[]);
     public override void SetBatch(IArrowArray array) => _array = (FixedSizeBinaryArray)array;
     public override bool IsNull(int index) => _array!.IsNull(index);
@@ -56,7 +53,6 @@ internal sealed class BinaryToGuidAccessor : TypedColumnAccessor<Guid>,
 {
     private IArrowArray? _array;
 
-    [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.PublicProperties)]
     public override Type TargetType => typeof(Guid);
     public override void SetBatch(IArrowArray array) => _array = array;
     public override bool IsNull(int index) => _array!.IsNull(index);
@@ -114,7 +110,6 @@ internal sealed unsafe class StringViewAccessor : TypedColumnAccessor<string>,
     private int _cacheLookups;
     private int _cacheHits;
 
-    [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.PublicProperties)]
     public override Type TargetType => typeof(string);
     public override bool UsesFastNullBitmap => true;
 
@@ -275,7 +270,6 @@ internal sealed class BinaryAccessor : TypedColumnAccessor<byte[]>, IBinarySpanA
 {
     private IArrowArray? _array;
 
-    [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.PublicProperties)]
     public override Type TargetType => typeof(byte[]);
 
     public override void SetBatch(IArrowArray array) => _array = array;

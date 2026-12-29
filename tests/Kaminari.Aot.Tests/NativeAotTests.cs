@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Reflection;
+using System.Text.RegularExpressions;
 
 namespace Kaminari.Aot.Tests;
 
@@ -10,10 +11,20 @@ public sealed class PublishedApp : IAsyncLifetime
 
     private string Program => Path.Combine(_scratch.FullName, "app", OperatingSystem.IsWindows() ? "Kaminari.Aot.App.exe" : "Kaminari.Aot.App");
 
+    /// <summary>What publishing wrote.</summary>
+    public string Log { get; private set; } = "";
+
     public async Task InitializeAsync()
     {
+        // (Of a program that is up to date the native compiler would not run, and say nothing.)
+        DirectoryInfo made = new(Path.Combine(Path.GetDirectoryName(Metadata("AotApp"))!, "obj", "Release"));
+        if (made.Exists)
+        {
+            foreach (DirectoryInfo native in made.GetDirectories("native", SearchOption.AllDirectories)) native.Delete(recursive: true);
+        }
         var (published, log) = await Run("dotnet", ["publish", Metadata("AotApp"), "-c", "Release", "-o", Path.Combine(_scratch.FullName, "app"), "--nologo", "-nodeReuse:false"]);
         Assert.True(published == 0, log);
+        Log = log;
     }
 
     public Task DisposeAsync()
@@ -39,8 +50,20 @@ public sealed class PublishedApp : IAsyncLifetime
     }
 }
 
-public sealed class NativeAotTests(PublishedApp app) : IClassFixture<PublishedApp>
+public sealed partial class NativeAotTests(PublishedApp app) : IClassFixture<PublishedApp>
 {
+    [GeneratedRegex(@"warning IL\d+: (?:<StartupCode\$)?Kaminari[.-](\w+).*")]
+    private static partial Regex Warnings { get; }
+
+    /// <summary>Who publishes a program is not warned of our assemblies: what their reflection does is tested, by the tests beside this one.</summary>
+    [Fact]
+    public void Publishing_WarnsOfNoneOfOurAssemblies()
+    {
+        ILookup<bool, string> warnings = Warnings.Matches(app.Log).ToLookup(static m => m.Groups[1].Value == "Tests", static m => m.Value.Trim());
+        Assert.NotEmpty(warnings[true]); // (The compiler ran, and spoke of the queries themselves: C# makes an anonymous type in a tree by a method .NET warns of.)
+        Assert.True(!warnings[false].Any(), string.Join('\n', warnings[false].Distinct()));
+    }
+
     [Fact]
     public async Task FrameRowTypes_WorkWithoutDynamicCode()
     {

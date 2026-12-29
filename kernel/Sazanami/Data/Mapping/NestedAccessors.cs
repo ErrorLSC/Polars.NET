@@ -33,7 +33,7 @@ internal sealed unsafe class ListAccessor<[DynamicallyAccessedMembers(Dynamicall
     private long* _largeOffsets;
 
     // openItem makes the accessor of the items' field; without it, it is found by reflection.
-    public ListAccessor([DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.PublicProperties)] Type targetType, IArrowType arrowType, bool foldNulls = false, Func<Field, bool, ColumnAccessor>? openItem = null)
+    public ListAccessor(Type targetType, IArrowType arrowType, bool foldNulls = false, Func<Field, bool, ColumnAccessor>? openItem = null)
     {
         TargetType = targetType;
 
@@ -62,7 +62,6 @@ internal sealed unsafe class ListAccessor<[DynamicallyAccessedMembers(Dynamicall
         _items = (TypedColumnAccessor<TElement>)ConvertingAccessor<TElement>.Of(_childAccessor);
     }
 
-    [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.PublicProperties)]
     public override Type TargetType { get; }
 
     public override void SetBatch(IArrowArray array)
@@ -126,7 +125,6 @@ internal sealed unsafe class ListAccessor<[DynamicallyAccessedMembers(Dynamicall
 
     private sealed class Lists(ListAccessor<TElement> source) : TypedColumnAccessor<List<TElement>>
     {
-        [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.PublicProperties)]
         public override Type TargetType => source.TargetType;
 
         public override bool UsesFastNullBitmap => true;
@@ -208,7 +206,7 @@ internal sealed class StructAccessor<[DynamicallyAccessedMembers(DynamicallyAcce
         _childAccessors = mapper.CreateAccessors();
     }
 
-    public StructAccessor([DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.PublicProperties)] Type targetType, IArrowType arrowType, bool foldNulls = false)
+    public StructAccessor(Type targetType, IArrowType arrowType, bool foldNulls = false)
     {
         TargetType = targetType;
 
@@ -239,7 +237,6 @@ internal sealed class StructAccessor<[DynamicallyAccessedMembers(DynamicallyAcce
         }
     }
 
-    [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.PublicProperties)]
     public override Type TargetType { get; }
 
     public override void SetBatch(IArrowArray array)
@@ -323,7 +320,7 @@ internal sealed class StructToListAccessor<[DynamicallyAccessedMembers(Dynamical
     private readonly ITypedAccessor<TElement>?[] _typedChildAccessors;
 
     // openItem makes the accessor of the items' field; without it, it is found by reflection.
-    public StructToListAccessor([DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.PublicProperties)] Type targetType, IArrowType arrowType, bool foldNulls = false, Func<Field, bool, ColumnAccessor>? openItem = null)
+    public StructToListAccessor(Type targetType, IArrowType arrowType, bool foldNulls = false, Func<Field, bool, ColumnAccessor>? openItem = null)
     {
         TargetType = targetType;
 
@@ -341,7 +338,6 @@ internal sealed class StructToListAccessor<[DynamicallyAccessedMembers(Dynamical
         }
     }
 
-    [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.PublicProperties)]
     public override Type TargetType { get; }
 
     public override void SetBatch(IArrowArray array)
@@ -410,11 +406,10 @@ internal sealed class StructToListAccessor<[DynamicallyAccessedMembers(Dynamical
     }
 }
 
-internal sealed class FSharpOptionAccessor<T>(ColumnAccessor innerAccessor, [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.PublicProperties)] Type targetType) : TypedColumnAccessor<FSharpOption<T>>, ITypedAccessor<FSharpOption<T>>
+internal sealed class FSharpOptionAccessor<T>(ColumnAccessor innerAccessor, Type targetType) : TypedColumnAccessor<FSharpOption<T>>, ITypedAccessor<FSharpOption<T>>
 {
     private readonly ITypedAccessor<T>? _typedInnerAccessor = innerAccessor as ITypedAccessor<T>;
 
-    [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.PublicProperties)]
     public override Type TargetType => targetType;
     public override void SetBatch(IArrowArray array) => innerAccessor.SetBatch(array);
     public override bool IsNull(int index) => innerAccessor.IsNull(index);
@@ -447,11 +442,10 @@ internal sealed class FSharpOptionAccessor<T>(ColumnAccessor innerAccessor, [Dyn
     }
 }
 
-internal sealed class FSharpValueOptionAccessor<T>(ColumnAccessor innerAccessor, [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.PublicProperties)] Type targetType) : TypedColumnAccessor<FSharpValueOption<T>>, ITypedAccessor<FSharpValueOption<T>>
+internal sealed class FSharpValueOptionAccessor<T>(ColumnAccessor innerAccessor, Type targetType) : TypedColumnAccessor<FSharpValueOption<T>>, ITypedAccessor<FSharpValueOption<T>>
 {
     private readonly ITypedAccessor<T>? _typedInnerAccessor = innerAccessor as ITypedAccessor<T>;
 
-    [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.PublicProperties)]
     public override Type TargetType => targetType;
     public override void SetBatch(IArrowArray array) => innerAccessor.SetBatch(array);
     public override bool IsNull(int index) => innerAccessor.IsNull(index);
@@ -486,11 +480,10 @@ internal sealed class FSharpValueOptionAccessor<T>(ColumnAccessor innerAccessor,
     }
 }
 
-internal sealed class JsonFallbackAccessor<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.PublicProperties)] T> : TypedColumnAccessor<T>, ITypedAccessor<T>
+internal sealed class JsonFallbackAccessor<T> : TypedColumnAccessor<T>, ITypedAccessor<T>
 {
     private IArrowArray? _array;
 
-    [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.PublicProperties)]
     public override Type TargetType => typeof(T);
     public override void SetBatch(IArrowArray array) => _array = array;
     public override bool IsNull(int index) => _array!.IsNull(index);
@@ -603,7 +596,7 @@ internal sealed class MapAccessor<TKey, TValue> : TypedColumnAccessor<Dictionary
     private readonly ITypedAccessor<TValue>? _typedValues;
 
     // openKey and openValue make the accessors of the keys' and values' fields; without them, they are found by reflection.
-    public MapAccessor([DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.PublicProperties)] Type targetType, IArrowType arrowType, bool foldNulls = false,
+    public MapAccessor(Type targetType, IArrowType arrowType, bool foldNulls = false,
         Func<Field, bool, ColumnAccessor>? openKey = null, Func<Field, bool, ColumnAccessor>? openValue = null)
     {
         TargetType = targetType;
@@ -629,7 +622,6 @@ internal sealed class MapAccessor<TKey, TValue> : TypedColumnAccessor<Dictionary
         _typedValues = _values as ITypedAccessor<TValue>;
     }
 
-    [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.PublicProperties)]
     public override Type TargetType { get; }
 
     public override void SetBatch(IArrowArray array)

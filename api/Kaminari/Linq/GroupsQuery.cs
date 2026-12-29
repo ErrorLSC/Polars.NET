@@ -1,4 +1,5 @@
 using System.Collections;
+using System.Diagnostics.CodeAnalysis;
 using System.Linq.Expressions;
 using System.Runtime.CompilerServices;
 using Kaminari.Samidare;
@@ -16,6 +17,7 @@ internal sealed class GroupRow<TKey, TElement>
 /// A query whose elements are groups: the engine makes of each group a row of its key and the list of its rows, and each such row is
 /// handed on as the group.
 /// </summary>
+[UnconditionalSuppressMessage("Trimming", "IL2026", Justification = "The members named by the lambda are those of GroupRow, set by generated code too (QueryTypes.Group).")]
 internal sealed class GroupsQuery<TKey, TElement>(QueryProvider provider, Expression groups) : IBoundQuery
 {
     private readonly IBoundQuery _rows = new Query<GroupRow<TKey, TElement>>(provider, Queryable.Select(

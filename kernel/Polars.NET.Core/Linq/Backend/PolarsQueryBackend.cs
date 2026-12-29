@@ -45,9 +45,9 @@ internal sealed class PolarsQueryBackend : IQueryBackend
 
     public bool HasEnumType => true;
 
-    public bool IsEngineAssembly(Assembly assembly) =>
-        assembly == typeof(PolarsPushdownException).Assembly
-        || assembly.GetName().Name is "Polars.CSharp" or "Polars.FSharp";
+    public bool IsEngineType(Type declaring) =>
+        declaring.Assembly == typeof(PolarsPushdownException).Assembly
+        || declaring.Assembly.GetName().Name is "Polars.CSharp" or "Polars.FSharp";
 
     public FSharpOption<ILogicalTableSource>? TryBindExternalSource(object value) =>
         PolarsObjectConverter.TryBindExternalSource(value).ToOption();

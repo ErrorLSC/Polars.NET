@@ -30,3 +30,7 @@ dotnet_diagnostic.IDE0350.severity = warning
 # The libraries never need the caller's SynchronizationContext: a WPF or WinForms caller may block on an async member.
 [{kernel,api}/**.cs]
 dotnet_diagnostic.CA2007.severity = warning
+
+# The attributes of an assembly, which MSBuild writes, are System.Reflection's: banned where reflection is (BannedSymbols.*.txt).
+[**/obj/**.AssemblyInfo.cs]
+dotnet_diagnostic.RS0030.severity = none

@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Diagnostics.CodeAnalysis;
 using Kaminari.Inazuma;
 using Kaminari.Inazuma.Files;
 using Kaminari.Samidare;
@@ -55,7 +56,7 @@ public sealed partial class Query
     /// <param name="sortedBy">The order the rows come in, as the query that would sort them so: <c>rows => rows.OrderBy(r => r.Day)</c>. It is believed without a look; see <see cref="Query"/>.</param>
     /// <exception cref="ArgumentException"><paramref name="sortedBy"/> is more than an order by members of the rows, or the rows are a query's.</exception>
     /// <exception cref="NotSupportedException">The type of the rows has no columns (one that contains itself).</exception>
-    public static Query<T> ScanRows<T>(IEnumerable<T> rows, Func<IQueryable<T>, IOrderedQueryable<T>>? sortedBy = null)
+    public static Query<T> ScanRows<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(IEnumerable<T> rows, Func<IQueryable<T>, IOrderedQueryable<T>>? sortedBy = null)
     {
         ArgumentNullException.ThrowIfNull(rows);
         if (rows is not Query<T> query) return Of(new RowsSource<T>(rows), sortedBy);
@@ -76,10 +77,10 @@ public sealed partial class Query
     /// <param name="sortedBy">The order the rows are stored in, as the query that would sort them so: <c>rows => rows.OrderBy(r => r.Day)</c>. See <see cref="Query"/>.</param>
     /// <exception cref="FileNotFoundException">No file is found.</exception>
     /// <exception cref="ArgumentException">A member of <typeparamref name="T"/> has no column, or one whose values it cannot hold.</exception>
-    public static Query<T> ScanParquet<T>(string path, ParquetDatasetOptions? options = null, Func<IQueryable<T>, IOrderedQueryable<T>>? sortedBy = null) => Of(DualMode.Sync(FileTables.ParquetAsync<T>(path, options, async: false, default)), sortedBy);
+    public static Query<T> ScanParquet<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string path, ParquetDatasetOptions? options = null, Func<IQueryable<T>, IOrderedQueryable<T>>? sortedBy = null) => Of(DualMode.Sync(FileTables.ParquetAsync<T>(path, options, async: false, default)), sortedBy);
 
     /// <inheritdoc cref="ScanParquet{T}(string, ParquetDatasetOptions, Func{IQueryable{T}, IOrderedQueryable{T}})"/>
-    public static async Task<Query<T>> ScanParquetAsync<T>(string path, ParquetDatasetOptions? options = null, Func<IQueryable<T>, IOrderedQueryable<T>>? sortedBy = null, CancellationToken cancellationToken = default) =>
+    public static async Task<Query<T>> ScanParquetAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string path, ParquetDatasetOptions? options = null, Func<IQueryable<T>, IOrderedQueryable<T>>? sortedBy = null, CancellationToken cancellationToken = default) =>
         Of(await FileTables.ParquetAsync<T>(path, options, async: true, cancellationToken).ConfigureAwait(false), sortedBy);
 
     /// <summary>A query over the records of delimited text files (CSV, TSV), whose values are read as the members' types: none is guessed. The options say how they are written (<c>new() { Separator = ';', Encoding = 932 }</c>; header, null values, ...), and whether a value that is none of its member's type fails the query, as it does by default, or reads null (<see cref="CsvDatasetOptions.IgnoreErrors"/>); files without a header have the columns <c>column_1</c>, <c>column_2</c>, ..., or those of a <c>Schema</c> given.</summary>
@@ -90,10 +91,10 @@ public sealed partial class Query
     /// <exception cref="FileNotFoundException">No file is found.</exception>
     /// <exception cref="ArgumentException">A member of <typeparamref name="T"/> has no column.</exception>
     /// <exception cref="NotSupportedException">A member CSV cannot hold (a list, a record).</exception>
-    public static Query<T> ScanCsv<T>(string path, CsvDatasetOptions? options = null, Func<IQueryable<T>, IOrderedQueryable<T>>? sortedBy = null) => Of(DualMode.Sync(FileTables.CsvAsync<T>(path, options, async: false, default)), sortedBy);
+    public static Query<T> ScanCsv<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string path, CsvDatasetOptions? options = null, Func<IQueryable<T>, IOrderedQueryable<T>>? sortedBy = null) => Of(DualMode.Sync(FileTables.CsvAsync<T>(path, options, async: false, default)), sortedBy);
 
     /// <inheritdoc cref="ScanCsv{T}(string, CsvDatasetOptions, Func{IQueryable{T}, IOrderedQueryable{T}})"/>
-    public static async Task<Query<T>> ScanCsvAsync<T>(string path, CsvDatasetOptions? options = null, Func<IQueryable<T>, IOrderedQueryable<T>>? sortedBy = null, CancellationToken cancellationToken = default) =>
+    public static async Task<Query<T>> ScanCsvAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string path, CsvDatasetOptions? options = null, Func<IQueryable<T>, IOrderedQueryable<T>>? sortedBy = null, CancellationToken cancellationToken = default) =>
         Of(await FileTables.CsvAsync<T>(path, options, async: true, cancellationToken).ConfigureAwait(false), sortedBy);
 
     /// <summary>A query over the records of JSON files, an object a line or, with <see cref="JsonDatasetOptions.Format"/>, a document each. The values are read as the members' types; one that is none of its member's fails the query, or reads null (<see cref="JsonDatasetOptions.IgnoreErrors"/>). A field a record lacks is null; only where not one member is a field of the first records is that told here.</summary>
@@ -103,10 +104,10 @@ public sealed partial class Query
     /// <param name="sortedBy">The order the rows are stored in, as the query that would sort them so: <c>rows => rows.OrderBy(r => r.Day)</c>. See <see cref="Query"/>.</param>
     /// <exception cref="FileNotFoundException">No file is found.</exception>
     /// <exception cref="ArgumentException">Not one member of <typeparamref name="T"/> is a field of the files.</exception>
-    public static Query<T> ScanJson<T>(string path, JsonDatasetOptions? options = null, Func<IQueryable<T>, IOrderedQueryable<T>>? sortedBy = null) => Of(DualMode.Sync(FileTables.JsonAsync<T>(path, options, async: false, default)), sortedBy);
+    public static Query<T> ScanJson<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string path, JsonDatasetOptions? options = null, Func<IQueryable<T>, IOrderedQueryable<T>>? sortedBy = null) => Of(DualMode.Sync(FileTables.JsonAsync<T>(path, options, async: false, default)), sortedBy);
 
     /// <inheritdoc cref="ScanJson{T}(string, JsonDatasetOptions, Func{IQueryable{T}, IOrderedQueryable{T}})"/>
-    public static async Task<Query<T>> ScanJsonAsync<T>(string path, JsonDatasetOptions? options = null, Func<IQueryable<T>, IOrderedQueryable<T>>? sortedBy = null, CancellationToken cancellationToken = default) =>
+    public static async Task<Query<T>> ScanJsonAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string path, JsonDatasetOptions? options = null, Func<IQueryable<T>, IOrderedQueryable<T>>? sortedBy = null, CancellationToken cancellationToken = default) =>
         Of(await FileTables.JsonAsync<T>(path, options, async: true, cancellationToken).ConfigureAwait(false), sortedBy);
 
     /// <summary>A query over the rows of Arrow IPC (Feather) files.</summary>
@@ -116,10 +117,10 @@ public sealed partial class Query
     /// <param name="sortedBy">The order the rows are stored in, as the query that would sort them so: <c>rows => rows.OrderBy(r => r.Day)</c>. See <see cref="Query"/>.</param>
     /// <exception cref="FileNotFoundException">No file is found.</exception>
     /// <exception cref="ArgumentException">A member of <typeparamref name="T"/> has no column, or one whose values it cannot hold.</exception>
-    public static Query<T> ScanIpc<T>(string path, IpcDatasetOptions? options = null, Func<IQueryable<T>, IOrderedQueryable<T>>? sortedBy = null) => Of(DualMode.Sync(FileTables.IpcAsync<T>(path, options, async: false, default)), sortedBy);
+    public static Query<T> ScanIpc<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string path, IpcDatasetOptions? options = null, Func<IQueryable<T>, IOrderedQueryable<T>>? sortedBy = null) => Of(DualMode.Sync(FileTables.IpcAsync<T>(path, options, async: false, default)), sortedBy);
 
     /// <inheritdoc cref="ScanIpc{T}(string, IpcDatasetOptions, Func{IQueryable{T}, IOrderedQueryable{T}})"/>
-    public static async Task<Query<T>> ScanIpcAsync<T>(string path, IpcDatasetOptions? options = null, Func<IQueryable<T>, IOrderedQueryable<T>>? sortedBy = null, CancellationToken cancellationToken = default) =>
+    public static async Task<Query<T>> ScanIpcAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string path, IpcDatasetOptions? options = null, Func<IQueryable<T>, IOrderedQueryable<T>>? sortedBy = null, CancellationToken cancellationToken = default) =>
         Of(await FileTables.IpcAsync<T>(path, options, async: true, cancellationToken).ConfigureAwait(false), sortedBy);
 
     /// <summary>A query over the rows of ORC files.</summary>
@@ -129,10 +130,10 @@ public sealed partial class Query
     /// <param name="sortedBy">The order the rows are stored in, as the query that would sort them so: <c>rows => rows.OrderBy(r => r.Day)</c>. See <see cref="Query"/>.</param>
     /// <exception cref="FileNotFoundException">No file is found.</exception>
     /// <exception cref="ArgumentException">A member of <typeparamref name="T"/> has no column, or one whose values it cannot hold.</exception>
-    public static Query<T> ScanOrc<T>(string path, OrcDatasetOptions? options = null, Func<IQueryable<T>, IOrderedQueryable<T>>? sortedBy = null) => Of(DualMode.Sync(FileTables.OrcAsync<T>(path, options, async: false, default)), sortedBy);
+    public static Query<T> ScanOrc<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string path, OrcDatasetOptions? options = null, Func<IQueryable<T>, IOrderedQueryable<T>>? sortedBy = null) => Of(DualMode.Sync(FileTables.OrcAsync<T>(path, options, async: false, default)), sortedBy);
 
     /// <inheritdoc cref="ScanOrc{T}(string, OrcDatasetOptions, Func{IQueryable{T}, IOrderedQueryable{T}})"/>
-    public static async Task<Query<T>> ScanOrcAsync<T>(string path, OrcDatasetOptions? options = null, Func<IQueryable<T>, IOrderedQueryable<T>>? sortedBy = null, CancellationToken cancellationToken = default) =>
+    public static async Task<Query<T>> ScanOrcAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string path, OrcDatasetOptions? options = null, Func<IQueryable<T>, IOrderedQueryable<T>>? sortedBy = null, CancellationToken cancellationToken = default) =>
         Of(await FileTables.OrcAsync<T>(path, options, async: true, cancellationToken).ConfigureAwait(false), sortedBy);
 
     /// <summary>A query over the records of Avro files.</summary>
@@ -142,10 +143,10 @@ public sealed partial class Query
     /// <param name="sortedBy">The order the rows are stored in, as the query that would sort them so: <c>rows => rows.OrderBy(r => r.Day)</c>. See <see cref="Query"/>.</param>
     /// <exception cref="FileNotFoundException">No file is found.</exception>
     /// <exception cref="ArgumentException">A member of <typeparamref name="T"/> has no column, or one whose values it cannot hold.</exception>
-    public static Query<T> ScanAvro<T>(string path, AvroDatasetOptions? options = null, Func<IQueryable<T>, IOrderedQueryable<T>>? sortedBy = null) => Of(DualMode.Sync(FileTables.AvroAsync<T>(path, options, async: false, default)), sortedBy);
+    public static Query<T> ScanAvro<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string path, AvroDatasetOptions? options = null, Func<IQueryable<T>, IOrderedQueryable<T>>? sortedBy = null) => Of(DualMode.Sync(FileTables.AvroAsync<T>(path, options, async: false, default)), sortedBy);
 
     /// <inheritdoc cref="ScanAvro{T}(string, AvroDatasetOptions, Func{IQueryable{T}, IOrderedQueryable{T}})"/>
-    public static async Task<Query<T>> ScanAvroAsync<T>(string path, AvroDatasetOptions? options = null, Func<IQueryable<T>, IOrderedQueryable<T>>? sortedBy = null, CancellationToken cancellationToken = default) =>
+    public static async Task<Query<T>> ScanAvroAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string path, AvroDatasetOptions? options = null, Func<IQueryable<T>, IOrderedQueryable<T>>? sortedBy = null, CancellationToken cancellationToken = default) =>
         Of(await FileTables.AvroAsync<T>(path, options, async: true, cancellationToken).ConfigureAwait(false), sortedBy);
 
     // Without a row type: every column of the files, under its name and in its type.

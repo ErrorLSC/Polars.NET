@@ -45,6 +45,7 @@ public static class ArrowColumnBufferFactory
 
         public void Add(object? value) => _values.Add(ClrTypeHelper.UnwrapOptionalValue(value, _optionalKind));
 
+        [UnconditionalSuppressMessage("Trimming", "IL2072", Justification = "The type under an enum is an integer, of which no member is looked for.")]
         public IArrowArray BuildArray()
         {
             if (EnumCategories.UsesEnumDataType(_enumType))

@@ -368,6 +368,12 @@ type QueryCompiler =
     /// Whether a method is a scalar LINQ terminal the scalar planner plans.
     static member IsScalarReductionMethod(m: Reflection.MethodInfo) : bool = ScalarPlanner.isScalarReductionMethod m
 
+    /// Whether an expression is a call of such a method of Queryable's.
+    static member IsScalarTerminal(expr: Expression) : bool =
+        match expr with
+        | :? MethodCallExpression as call -> call.Method.DeclaringType = typeof<System.Linq.Queryable> && ScalarPlanner.isScalarReductionMethod call.Method
+        | _ -> false
+
     /// The expression with its sorts by text given an ordinal comparer (the engine's order of text), for a step that runs
     /// on the client.
     static member OrderTextOrdinally(expr: Expression) : Expression = TextOrder.makeOrdinal expr

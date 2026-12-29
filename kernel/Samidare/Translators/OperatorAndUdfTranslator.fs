@@ -510,7 +510,7 @@ module internal OperatorAndUdfTranslator =
             asm = typeof<Kaminari.Sazanami.Arrow.TypeSystem.ArrowTypeResolver>.Assembly
             || asm = typeof<TranslationContext>.Assembly
             // A predicate for a file reader is compiled without a query around it.
-            || CompilationScope.TryCurrent |> Option.exists (fun scope -> scope.Backend.IsEngineAssembly asm)
+            || CompilationScope.TryCurrent |> Option.exists (fun scope -> scope.Backend.IsEngineType m.DeclaringType)
 
     /// Whether a method is the user's, or of a library of theirs: it is called, whatever its name. A method is known by its
     /// name (Sum, First, Rank, ...) only where .NET, F# or the engine declares it.

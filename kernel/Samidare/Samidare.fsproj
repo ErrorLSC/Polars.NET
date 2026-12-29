@@ -16,6 +16,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <Compile Include="AotSuppressions.fs" />
     <Compile Include="SamidareConfig.fs" />
     <Compile Include="QueryContracts.fs" />
     <Compile Include="ParameterNames.fs" />

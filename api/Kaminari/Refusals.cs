@@ -1,3 +1,5 @@
+using Kaminari.Sazanami.Marshalling;
+
 namespace Kaminari;
 
 /// <summary>Why a query is refused.</summary>
@@ -77,9 +79,9 @@ internal static class Refusals
 
     public static QueryRefusedException Upcast(Type element, Type? rows) =>
         new(RefusalKind.Elements,
-            $"The query cannot run: its elements are asked for as {element.Name}, {(rows is null ? "which is no type of rows (it has no columns to read)" : $"not as the {rows.Name} the rows are")}, "
+            $"The query cannot run: its elements are asked for as {ClrTypeHelper.NameOf(element)}, {(rows is null ? "which is no type of rows (it has no columns to read)" : $"not as the {ClrTypeHelper.NameOf(rows)} the rows are")}, "
             + "and rows are read as the type they are. End the query with AsEnumerable() before the cast.",
-            [$"elements as {element.Name}"]);
+            [$"elements as {ClrTypeHelper.NameOf(element)}"]);
 
     public static QueryRefusedException Terminal(string method) =>
         new(RefusalKind.Terminal,

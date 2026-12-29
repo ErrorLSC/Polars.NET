@@ -123,8 +123,20 @@ public static class ClrTypeHelper
         return kind != OptionalKind.None;
     }
 
+    /// <summary>Whether equal objects of a type are one object: a class that does not override <see cref="object.Equals(object)"/>, an array.</summary>
+    [UnconditionalSuppressMessage("Trimming", "IL2070", Justification = "Generated code keeps the public methods of the types of rows (FrameRows.Register), Equals among them.")]
+    public static bool ComparesByReference(Type type) =>
+        !type.IsValueType && type.GetMethod(nameof(Equals), [typeof(object)])!.DeclaringType is var declaring && (declaring == typeof(object) || declaring == typeof(Array));
+
+    /// <summary>A type's name, for the assemblies in which reflection is banned (<c>Type.Name</c> is a member of System.Reflection's).</summary>
+    public static string NameOf(Type type) => type.Name;
+
+    /// <summary>Whether two types are of one assembly.</summary>
+    public static bool AreOfOneAssembly(Type one, Type other) => one.Assembly == other.Assembly;
+
     public static Type GetUnderlyingOrSelf(Type type) => Nullable.GetUnderlyingType(type) ?? type;
 
+    [UnconditionalSuppressMessage("AOT", "IL3050", Justification = "The type is only named (the target of a cast in a plan or of a column's buffer): code over it is asked for elsewhere.")]
     public static Type EnsureNullable(Type type)
     {
         if (AcceptsNull(type))
@@ -137,7 +149,9 @@ public static class ClrTypeHelper
             : type;
     }
 
-    public static Type? TryGetEnumerableElementType([DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.Interfaces)] Type type)
+    /// <summary>The type of the elements of an array or a sequence; null for a type that is none.</summary>
+    [UnconditionalSuppressMessage("Trimming", "IL2070", Justification = "A sequence is met as an object or as the type of an expression, and enumerated as the IEnumerable<T> looked for: code that does so keeps the interface.")]
+    public static Type? TryGetEnumerableElementType(Type type)
     {
         if (type.IsArray) return type.GetElementType();
 
@@ -157,6 +171,9 @@ public static class ClrTypeHelper
     /// The payload of a boxed optional value (Nullable, F# option or value option), or null when it is absent.
     /// A value of a non-optional type (<see cref="OptionalKind.None"/>) is returned as is.
     /// </summary>
+    [DynamicDependency(DynamicallyAccessedMemberTypes.PublicProperties, typeof(FSharpOption<>))]
+    [DynamicDependency(DynamicallyAccessedMemberTypes.PublicProperties, typeof(FSharpValueOption<>))]
+    [UnconditionalSuppressMessage("Trimming", "IL2075", Justification = "The object is one of the two options, whose properties are kept above.")]
     public static object? UnwrapOptionalValue(object? boxed, OptionalKind optionalKind)
     {
         if (boxed is null)
@@ -196,8 +213,8 @@ public static class ClrTypeHelper
             case OptionalKind.Nullable:
                 // prop.HasValue ? (Target)prop.Value : default(Target)
                 return Expression.Condition(
-                    Expression.Property(propertyAccess, nameof(Nullable<int>.HasValue)),
-                    Expression.Convert(Expression.Property(propertyAccess, nameof(Nullable<int>.Value)), targetType),
+                    Expression.Property(propertyAccess, propertyType.GetProperty(nameof(Nullable<int>.HasValue))!),
+                    Expression.Convert(Expression.Property(propertyAccess, propertyType.GetProperty(nameof(Nullable<int>.Value))!), targetType),
                     Expression.Default(targetType)
                 );
 
@@ -270,18 +287,6 @@ public static class ClrTypeHelper
     }
 
     /// <summary>
-    /// Returns the zero-value literal object for a given numeric type, or null if not numeric.
-    /// Unwraps Nullable&lt;T&gt;, FSharpOption&lt;T&gt;, and FSharpValueOption&lt;T&gt;.
-    /// </summary>
-    public static object? GetNumericZeroValue(Type? type)
-    {
-        if (type == null) return null;
-        Type core = UnwrapCoreType(type);
-        if (!IsNumeric(core)) return null;
-        return Activator.CreateInstance(core);
-    }
-
-    /// <summary>
     /// Returns the default value for the specified type (Activator.CreateInstance for value types, null for reference types).
     /// </summary>
     public static object? GetDefaultValue([DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicParameterlessConstructor)] Type? type)
@@ -331,6 +336,7 @@ public static class ClrTypeHelper
     /// Checks whether the specified type represents a composite Struct container
     /// (e.g. C# POCO/record struct or F# record) rather than a scalar or an enumerable collection.
     /// </summary>
+    [UnconditionalSuppressMessage("Trimming", "IL2072", Justification = "Whether it is an F# record is told by an attribute of the type, which is kept with it.")]
     public static bool IsStructType(Type type)
     {
         if (type == null) return false;

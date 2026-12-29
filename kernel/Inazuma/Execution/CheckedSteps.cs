@@ -7,6 +7,7 @@ using Kaminari.Samidare.IR;
 using Kaminari.Sazanami.Blocks;
 using Kaminari.Sazanami.Expressions;
 using Kaminari.Sazanami.Filters;
+using Kaminari.Sazanami.Marshalling;
 using Kaminari.Sazanami.Text;
 
 namespace Kaminari.Inazuma.Execution;
@@ -541,7 +542,7 @@ internal sealed class FloatingToIntegerStep(int target, int source, IArrowType f
             : typeof(T) == typeof(uint) ? Of<uint>()
             : typeof(T) == typeof(long) ? Of<long>()
             : typeof(T) == typeof(ulong) ? Of<ulong>()
-            : throw new ArgumentException($"{typeof(T).Name} is no integer type.");
+            : throw new ArgumentException($"{ClrTypeHelper.NameOf(typeof(T))} is no integer type.");
 
         private unsafe Kernel Of<T>() where T : unmanaged, IBinaryInteger<T>, IMinMaxValue<T> => isSingle ? DecimalBlocks.WholeParts<float, T> : DecimalBlocks.WholeParts<double, T>;
     }
@@ -587,7 +588,7 @@ internal sealed unsafe class IntegerCastStep(int target, DecimalOperand source, 
             : typeof(T) == typeof(uint) ? Integers<uint>(type)
             : typeof(T) == typeof(long) ? Integers<long>(type)
             : typeof(T) == typeof(ulong) ? Integers<ulong>(type)
-            : throw new ArgumentException($"{typeof(T).Name} values are not cast to integers.");
+            : throw new ArgumentException($"{ClrTypeHelper.NameOf(typeof(T))} values are not cast to integers.");
     }
 
     private static Kernel Decimals(IArrowType type) => type switch

@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Diagnostics.CodeAnalysis;
 using Kaminari.Inazuma;
 
 namespace Kaminari.Linq;
@@ -11,7 +12,7 @@ public static class QueryExtensions
     /// the managed engine runs when the query's rows are asked for: <see cref="Query.ScanRows{T}"/>, which says how the rows are read, as an extension.
     /// </summary>
     /// <exception cref="NotSupportedException">The type of the rows has no columns (one that contains itself).</exception>
-    public static Query<T> AsQuery<T>(this IEnumerable<T> rows) => Query.ScanRows(rows);
+    public static Query<T> AsQuery<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(this IEnumerable<T> rows) => Query.ScanRows(rows);
 
     /// <summary>
     /// The same over rows that come in an order, said as the query that would sort them so: <c>readings.AsQuery(rows => rows.OrderBy(r => r.Time))</c>. A query then need not sort
@@ -19,7 +20,7 @@ public static class QueryExtensions
     /// </summary>
     /// <exception cref="ArgumentException">What is said is more than an order by members of the rows, or the rows are a query's.</exception>
     /// <exception cref="NotSupportedException">The type of the rows has no columns (one that contains itself).</exception>
-    public static Query<T> AsQuery<T>(this IEnumerable<T> rows, Func<IQueryable<T>, IOrderedQueryable<T>> sortedBy)
+    public static Query<T> AsQuery<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(this IEnumerable<T> rows, Func<IQueryable<T>, IOrderedQueryable<T>> sortedBy)
     {
         ArgumentNullException.ThrowIfNull(sortedBy);
         return Query.ScanRows(rows, sortedBy);
@@ -30,7 +31,7 @@ public static class QueryExtensions
     public static Query AsQuery(this string path) => throw new NotSupportedException(Query.TextIsNoRows);
 
     /// <summary>The same with the engine's options, and with batches of <paramref name="batchRows"/> rows made of the enumerable.</summary>
-    internal static Query<T> AsQuery<T>(this IEnumerable<T> rows, EngineOptions? options, int batchRows = RowsSource.BatchRows)
+    internal static Query<T> AsQuery<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(this IEnumerable<T> rows, EngineOptions? options, int batchRows = RowsSource.BatchRows)
     {
         ArgumentNullException.ThrowIfNull(rows);
         return rows as Query<T> ?? new Query<T>(new QueryProvider(new RowsSource<T>(rows, batchRows), options), null);

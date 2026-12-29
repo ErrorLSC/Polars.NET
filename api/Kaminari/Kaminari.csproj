@@ -8,10 +8,16 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <IsPackable>false</IsPackable>
+    <IsAotCompatible>true</IsAotCompatible>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <AssemblyName>Kaminari</AssemblyName>
     <RootNamespace>Kaminari</RootNamespace>
   </PropertyGroup>
+
+  <ItemGroup>
+    <!-- No reflection of its own, nor lambdas compiled at run time: what must be made of a type known only there, Sazanami makes. -->
+    <AdditionalFiles Include="BannedSymbols.Kaminari.txt" />
+  </ItemGroup>
 
   <ItemGroup>
     <InternalsVisibleTo Include="Kaminari.Tests" />

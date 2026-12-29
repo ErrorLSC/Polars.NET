@@ -1,7 +1,6 @@
 using System.Collections;
 using System.Diagnostics.CodeAnalysis;
 using System.Linq.Expressions;
-using System.Reflection;
 using System.Runtime.CompilerServices;
 using Kaminari.Inazuma;
 using Kaminari.Linq;
@@ -88,8 +87,7 @@ public sealed class Query<T> : IOrderedQueryable<T>, IRootQuery, IInternalQueryE
     // objects than the rows.
     private QueryRefusedException? Upcast()
     {
-        if (Expression is MethodCallExpression { Method.Name: nameof(Queryable.Cast) or nameof(Queryable.OfType), Arguments: [var source] } call
-            && call.Method.DeclaringType == typeof(Queryable)
+        if (QueryCall.Of(Expression) is { Name: nameof(Queryable.Cast) or nameof(Queryable.OfType), Arguments: [var source] }
             && ClrTypeHelper.TryGetEnumerableElementType(source.Type) is { } rows
             && rows != typeof(T))
             return Refusals.Upcast(typeof(T), rows);
@@ -188,9 +186,9 @@ public sealed class Query<T> : IOrderedQueryable<T>, IRootQuery, IInternalQueryE
     {
         if (_isRoot) return _provider.Root;
         if (_rowsUpcast.Value is Query<T> rows) return rows.AsTable();
-        if (((IInternalQueryExplainable)this).TryGetPureLogicalPlan()?.Value is var (plan, sources) && Upcast() is null) return SqlFrontend.Table(typeof(T).Name, plan, sources);
+        if (((IInternalQueryExplainable)this).TryGetPureLogicalPlan()?.Value is var (plan, sources) && Upcast() is null) return SqlFrontend.Table(ClrTypeHelper.NameOf(typeof(T)), plan, sources);
         ((IBoundQuery)this).EnsureRuns();
-        throw Refusals.Elements(typeof(T).Name);
+        throw Refusals.Elements(ClrTypeHelper.NameOf(typeof(T)));
     }
 
     bool IInternalQueryExplainable.IsNativelyExecutable()
@@ -249,8 +247,8 @@ internal sealed class QueryProvider(ILogicalTableSource root, EngineOptions? opt
         // One element of rows asked for as another type than they are: the element as the type it is, handed on. (None of a value type is null.)
         if (ElementUpcast.TryStripTerminal(expression) is { } narrowed)
             return await ExecuteAsync(narrowed, async, cancellationToken).ConfigureAwait(false) is { } element ? (TResult)element : default!;
-        return expression is MethodCallExpression call && call.Method.DeclaringType == typeof(Queryable) && QueryCompiler.IsScalarReductionMethod(call.Method)
-            ? await Terminals.ExecuteAsync<TResult>(this, call, async, cancellationToken).ConfigureAwait(false)
-            : throw Refusals.Terminal(expression is MethodCallExpression { Method.Name: var name } ? name : expression.NodeType.ToString());
+        return QueryCompiler.IsScalarTerminal(expression)
+            ? await Terminals.ExecuteAsync<TResult>(this, (MethodCallExpression)expression, async, cancellationToken).ConfigureAwait(false)
+            : throw Refusals.Terminal(QueryCall.NameOf(expression));
     }
 }
