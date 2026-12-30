@@ -398,7 +398,9 @@ module internal SchemaInference =
                 | ScalarFunction.IntegerHex _ -> LogicalTypes.String
                 | ScalarFunction.FixedText _ | ScalarFunction.FloatScientific _ | ScalarFunction.PercentText _ | ScalarFunction.CustomNumberText _ -> LogicalTypes.String
                 | ScalarFunction.CharCode | ScalarFunction.CompareOrdinal | ScalarFunction.CompareOrdinalIgnoreCase -> LogicalTypes.Int32
-                | ScalarFunction.FoldOrdinal -> LogicalTypes.String
+                | ScalarFunction.FoldOrdinal
+                | ScalarFunction.Normalize _ -> LogicalTypes.String
+                | ScalarFunction.IsNormalized _ -> LogicalTypes.Boolean
                 | ScalarFunction.CharOfCode -> LogicalTypes.String
                 | ScalarFunction.SignBit -> LogicalTypes.Boolean
                 | ScalarFunction.Log10 | ScalarFunction.Log2 | ScalarFunction.Asinh | ScalarFunction.Acosh | ScalarFunction.Atanh

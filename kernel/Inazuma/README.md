@@ -17,7 +17,7 @@ it through its facade, `api/Kaminari`.
 * **Expressions:** columns, literals, arithmetic and numeric casts, decimal arithmetic and casts (exact, checked against
   38 digits), comparisons, three-valued logic, IN over values, prefix, suffix and substring tests, LIKE and regular
   expressions that are pieces with `.*` between them, null and NaN tests, conditionals, coalesce, the year of a date or
-  time, dates and times moved by a duration, a substring counted from the start, strings in upper and lower case and behind each other,
+  time, dates and times moved by a duration, a substring counted from the start, strings in upper and lower case, in Unicode's normalization forms and behind each other,
   numbers rounded to places, booleans as numbers, checked casts and checked counts under a guard, absolute values.
 * **Types:** every fixed-width Arrow type of up to 128 bits, strings, binaries and dictionaries of them.
 * **Files:** `kernel/Inazuma.Files` has Parquet files as a table (`ParquetBatchSource` over `Seseragi.Files`' datasets), with what their

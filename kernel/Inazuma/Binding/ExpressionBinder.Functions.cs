@@ -223,6 +223,14 @@ internal sealed partial class ExpressionBinder
                 return Mapped(e, text, Int32Type.Default, node, static (target, input) => new CodePointStep(target, input, toText: false));
             case ScalarExpr.Function { func.IsTextOfCodePoint: true, args: [var code] } when TypeOf(code) is Int64Type:
                 return Mapped(e, code, StringViewType.Default, node, static (target, input) => new CodePointStep(target, input, toText: true));
+            case ScalarExpr.Function { func: ScalarFunction.Normalize or ScalarFunction.IsNormalized } unnormalized when !TextNormalizer.IsAvailable:
+                // (Without ICU .NET gives every text back as it is, and says it is normalized: wrong rows without a word.)
+                Note($"{node}: {ExactExpressions.Text(Shown(unnormalized))}: .NET cannot normalize text here, for it runs without ICU. Turn InvariantGlobalization off (in the project file, or DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=0) and install ICU (libicu; icu-libs on Alpine)");
+                return None;
+            case ScalarExpr.Function { func: ScalarFunction.Normalize { form: var form }, args: [var text] } when IsText(text):
+                return Mapped(e, text, StringViewType.Default, node, (target, input) => new NormalizeStep(target, input, form));
+            case ScalarExpr.Function { func: ScalarFunction.IsNormalized { form: var form }, args: [var text] } when IsText(text):
+                return Mapped(e, text, BooleanType.Default, node, (target, input) => new IsNormalizedStep(target, input, form));
             case ScalarExpr.Function { func.IsFoldOrdinal: true, args: [var text] } when IsText(text):
                 return Mapped(e, text, TypeOf(text)!, node, static (target, input) => new CaseStep(target, input, TextCase.Folded));
             case ScalarExpr.Function { func: { IsCompareOrdinal: true } or { IsCompareOrdinalIgnoreCase: true }, args: [var first, var second] } f when IsText(first) && IsText(second):

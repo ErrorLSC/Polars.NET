@@ -838,6 +838,14 @@ module internal SqlParser =
             this.Leave()
             left
 
+        /// Whether the next word names a normalization form of Unicode's.
+        member this.AtNormalizationForm() = this.IsWord "NFC" || this.IsWord "NFD" || this.IsWord "NFKC" || this.IsWord "NFKD"
+
+        /// The form's name as a text, as the functions take it.
+        member this.NormalizationForm() : SqlExpr =
+            let form = this.Advance()
+            this.Node(SqlExprKind.Literal(SqlLiteral.String(form.Text.ToUpperInvariant())), form.Span.Start)
+
         /// A comparison-level operator after `left`; operands bind tighter than comparisons.
         member this.Comparison(left: SqlExpr, start: int) : SqlExpr =
             let operand () = this.Binary 5
@@ -855,7 +863,16 @@ module internal SqlParser =
                     this.Advance() |> ignore
                     let value = this.Node(SqlExprKind.Literal(SqlLiteral.Boolean(truth.Text.Equals("TRUE", StringComparison.OrdinalIgnoreCase))), truth.Span.Start)
                     this.Node(SqlExprKind.IsDistinctFrom(left, value, not negated), start)
-                else this.Expected("NULL, TRUE, FALSE, UNKNOWN or DISTINCT FROM", if negated then "after IS NOT" else "after IS")
+                elif not dialect.IsSpark && (this.IsWord "NORMALIZED" || this.AtNormalizationForm() && this.IsWord("NORMALIZED", 1)) then
+                    // `x IS NFKC NORMALIZED` is is_normalized(x, 'NFKC').
+                    let form = if this.IsWord "NORMALIZED" then [] else [ this.NormalizationForm() ]
+                    let word = this.Advance()
+                    let name = [ { Text = "is_normalized"; Quoted = false; Span = word.Span } ]
+                    let test = this.Node(SqlExprKind.Function { Name = name; Distinct = false; Star = false; Arguments = left :: form; OrderBy = []; IgnoreNulls = false; Filter = None; Over = None }, start)
+                    if negated then this.Node(SqlExprKind.Unary(SqlUnaryOp.Not, test), start) else test
+                else
+                    let choices = if dialect.IsSpark then "NULL, TRUE, FALSE, UNKNOWN or DISTINCT FROM" else "NULL, TRUE, FALSE, UNKNOWN, DISTINCT FROM or NORMALIZED"
+                    this.Expected(choices, if negated then "after IS NOT" else "after IS")
             else
                 let negated = this.AcceptWord "NOT"
                 if this.AtRegexTest() then
@@ -1178,6 +1195,14 @@ module internal SqlParser =
                             elif this.AcceptSymbol "," then functionName, first :: this.CommaList(fun () -> this.Expression())
                             else functionName, [ first ])
                 let name = [ { Text = functionName; Quoted = false; Span = word.Span } ]
+                this.Node(SqlExprKind.Function { Name = name; Distinct = false; Star = false; Arguments = arguments; OrderBy = []; IgnoreNulls = false; Filter = None; Over = None }, start)
+            // NORMALIZE(x[, form]), the form a word: NORMALIZE(x, NFKC).
+            | SqlTokenKind.Word when not dialect.IsSpark && this.IsWord "NORMALIZE" && this.IsSymbol("(", 1) ->
+                let word = this.Advance()
+                let arguments =
+                    this.Parenthesized(fun () ->
+                        this.CommaList(fun () -> if this.AtNormalizationForm() && this.IsSymbol(")", 1) then this.NormalizationForm() else this.Expression()))
+                let name = [ { Text = "normalize"; Quoted = false; Span = word.Span } ]
                 this.Node(SqlExprKind.Function { Name = name; Distinct = false; Star = false; Arguments = arguments; OrderBy = []; IgnoreNulls = false; Filter = None; Over = None }, start)
             // POSITION(text IN x): where the text starts in x, counted from 1.
             | SqlTokenKind.Word when not dialect.IsSpark && this.IsWord "POSITION" && this.IsSymbol("(", 1) ->

@@ -1,3 +1,4 @@
+using System.Text;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Blocks;
 using Kaminari.Sazanami.Expressions;
@@ -185,6 +186,36 @@ internal sealed class CompareTextStep(int target, int first, int second, bool ig
     public override int Writes => target;
 
     public override void Run(Worker worker) => worker.Registers[target] = TextBlocks.Compared(worker.Registers[first], worker.Registers[second], ignoresCase, worker.Scratch);
+}
+
+/// <summary>Strings in a normalization form.</summary>
+internal sealed class NormalizeStep(int target, int input, NormalizationForm form) : Step
+{
+    private NormalizationForm Form => form;
+
+    public override IEnumerable<int> Reads => [input];
+
+    public override int Writes => target;
+
+    public override bool TakesSelection => true;
+
+    public override void Run(Worker worker) =>
+        worker.Registers[target] = TextBlocks.Normalized(worker.Registers[input], worker.State(this, static (step, _) => new TextBlocks.NormalizeWork(new TextNormalizer(((NormalizeStep)step).Form))), worker.Wanted, worker.Scratch);
+}
+
+/// <summary>Whether strings are in a normalization form.</summary>
+internal sealed class IsNormalizedStep(int target, int input, NormalizationForm form) : Step
+{
+    private NormalizationForm Form => form;
+
+    public override IEnumerable<int> Reads => [input];
+
+    public override int Writes => target;
+
+    public override bool TakesSelection => true;
+
+    public override void Run(Worker worker) =>
+        worker.Registers[target] = TextBlocks.AreNormalized(worker.Registers[input], worker.State(this, static (step, _) => new TextNormalizer(((IsNormalizedStep)step).Form)), worker.Wanted, worker.Scratch);
 }
 
 /// <summary>Strings with their characters in the opposite order.</summary>

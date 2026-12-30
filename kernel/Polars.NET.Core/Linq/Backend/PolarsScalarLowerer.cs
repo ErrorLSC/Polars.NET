@@ -832,6 +832,8 @@ internal static class PolarsScalarLowerer
             case ({ IsPadEnd: true }, [var t, var w, ScalarExpr.Literal { value: LiteralValue.String pad }]):
                 return PolarsWrapper.StrPadEnd(L(t), L(w), pad.Item);
             case (ScalarFunction.Normalize n, [var t]): return PolarsWrapper.StrNormalize(L(t), n.form);
+            // Polars has no test: a text in the form is equal to itself normalized.
+            case (ScalarFunction.IsNormalized n, [var t]): return PolarsWrapper.Eq(L(t), PolarsWrapper.StrNormalize(L(t), n.form));
             case ({ IsStrContains: true }, [var t, var p, ScalarExpr.Literal { value: LiteralValue.Bool literal }]):
                 return PolarsWrapper.StrContains(L(t), L(p), literal: literal.Item, strict: false);
             case ({ IsStartsWith: true }, [var t, var p]): return PolarsWrapper.StrStartsWith(L(t), L(p));

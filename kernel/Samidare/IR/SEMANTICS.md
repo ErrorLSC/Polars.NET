@@ -235,6 +235,11 @@ The result is never null on account of a null operand.
 becomes one character, whatever the culture or its neighbours, so "ß" has no upper case and "Σ" is "σ" at the end of a
 word too. The Polars backend maps by Unicode's full rules ("ß" to "SS", "ΑΣ" to "ας").
 
+**Normalization forms.** `Normalize` and `IsNormalized` are .NET's `String.Normalize` and `String.IsNormalized`: Unicode's
+forms NFC, NFD, NFKC and NFKD (UAX #15), null for null. `IsNormalized` holds where the text equals itself normalized. Which
+characters there are is the version of Unicode the backend knows. A backend that cannot normalize refuses the plan: .NET without ICU
+(`InvariantGlobalization`) gives every text back as it is, and must not be asked.
+
 **Ordinal string order.** Strings compare and sort ordinally, by code point (the UTF-8 byte order), not by
 culture: `"Banana" < "apple" < "äpfel"`. This holds for `Sort`, comparisons, `Min` / `Max`, F#'s `max` and `min` of two strings
 (null the least, as in F#) and the frontend's `CompareTo` (-1 / 0 / 1). F#'s `compare` of strings stays a callback: it

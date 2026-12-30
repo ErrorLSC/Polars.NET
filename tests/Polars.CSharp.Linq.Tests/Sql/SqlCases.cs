@@ -782,6 +782,9 @@ public static class SqlCases
         "SELECT o, unnest((SELECT list(k ORDER BY k) FROM u WHERE k IS NOT NULL)) AS x FROM t WHERE g = 1 ORDER BY 1, 2",
     ];
 
+    /// <summary>Letters as one character and as two, in texts short and long, and none.</summary>
+    private const string Accents = "(VALUES ('caf\u00E9'), ('cafe\u0301'), ('a longer text, un caf\u00E9'), ('a longer text, un cafe\u0301'), ('\u30AC'), ('\u30AB\u3099'), ('\u1112\u1161\u11AB'), ('plain'), (''), (NULL)) w(s)";
+
     /// <summary>
     /// What DuckDB (2.0.1) gives otherwise, or fails on, beside a text for it that says the same: where its rule is another one, and where it has a fault (1.5 gave these rows).
     /// </summary>
@@ -792,6 +795,11 @@ public static class SqlCases
           $"SELECT city, sum(pop) FILTER (WHERE y % 100 = 0) AS a, sum(pop) FILTER (WHERE y % 100 = 10) AS b FROM {Long} GROUP BY city ORDER BY city" },
         { $"PIVOT (SELECT * FROM {Long}) ON city || '_' || q::VARCHAR IN ('A_1', 'B_1') USING sum(pop) GROUP BY y ORDER BY y",
           $"SELECT y, sum(pop) FILTER (WHERE city = 'A' AND q = 1) AS a, sum(pop) FILTER (WHERE city = 'B' AND q = 1) AS b FROM {Long} GROUP BY y ORDER BY y" },
+        // DuckDB normalizes to NFC alone, by a function of its own.
+        { $"SELECT s, NORMALIZE(s) AS a, normalize(s, NFC) AS b, nfc_normalize(s) AS c, s IS NORMALIZED AS d, s IS NOT nfc NORMALIZED AS e FROM {Accents} ORDER BY s",
+          $"SELECT s, nfc_normalize(s) AS a, nfc_normalize(s) AS b, nfc_normalize(s) AS c, s = nfc_normalize(s) AS d, s <> nfc_normalize(s) AS e FROM {Accents} ORDER BY s" },
+        { $"SELECT NORMALIZE(s) AS n, count(*) AS c FROM {Accents} WHERE s IS NOT NORMALIZED OR s IS NULL GROUP BY 1 ORDER BY 1",
+          $"SELECT nfc_normalize(s) AS n, count(*) AS c FROM {Accents} WHERE s <> nfc_normalize(s) OR s IS NULL GROUP BY 1 ORDER BY 1" },
         // A window's name in other letters is not found in ORDER BY; no milliseconds of a TIMESTAMP_NS; no distance to a NULL within a lambda.
         { "SELECT g, o FROM t WINDOW W AS (ORDER BY g DESC, o DESC) ORDER BY row_number() OVER w", "SELECT g, o FROM t ORDER BY g DESC, o DESC" },
         { "SELECT ts, v, epoch_ms(ts) AS a FROM n ORDER BY ts, v", "SELECT ts, v, epoch_ms(ts::TIMESTAMP) AS a FROM n ORDER BY ts, v" },

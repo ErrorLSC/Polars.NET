@@ -61,6 +61,21 @@ Check("Parquet, filtered", () => SameRows([trades[1]], RoundTrip("t.parquet", tr
 Check("IPC", () => Same(Text(orders), Text(RoundTrip("o.arrow", orders, (p, r) => IpcWriter.WriteRows(p, r), p => IpcFile.ReadList<Order>(p)))));
 Check("Avro", () => Same(Text(orders), Text(RoundTrip("o.avro", orders, (p, r) => AvroWriter.WriteRows(p, r), p => AvroReader.ReadList<Order>(p)))));
 
+// This app runs without ICU (InvariantGlobalization), where .NET gives every text back as it is: refused, not wrong.
+Check("normalization without ICU", () =>
+{
+    IQueryable<string> notes = trades.AsQuery().Select(static t => (t.Note ?? "").Normalize());
+    try
+    {
+        notes.ToList();
+    }
+    catch (NotSupportedException e) when (e.Message.Contains("InvariantGlobalization"))
+    {
+        return;
+    }
+    throw new InvalidDataException("not refused");
+});
+
 // Types without the mark: a refusal that names it, whichever way they come.
 Check("unmarked rows written", () => Refused("Unmarked", "written", () => new ArrowRowBuilder<Unmarked>().Dispose()));
 Check("unmarked rows to CSV", () => Refused("Unmarked", "written", () => CsvWriter.WriteRows(Path.Combine(directory, "u.csv"), [new Unmarked(1, null)])));

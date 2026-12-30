@@ -147,7 +147,7 @@ module internal SqlExpressions =
               "character_length"; "octet_length"; "trim"; "ltrim"; "rtrim"; "replace"; "strpos"; "instr"; "lpad"; "rpad"; "reverse"; "starts_with"; "ends_with"
               "contains"; "concat_ws"; "split_part"; "substring_index"; "string_split"; "str_split"; "split"; "string_to_array"
               "regexp_matches"; "regexp_full_match"; "regexp_replace"; "regexp_extract"; "regexp_extract_all"; "regexp_split_to_array"; "str_split_regex"; "string_split_regex"; "regexp_escape"
-              "ifnull"; "greatest"; "least"; "xor"; "bit_count"; "repeat"; "chr"; "ascii"; "unicode"; "ord"; "translate"; "strlen"
+              "ifnull"; "greatest"; "least"; "xor"; "bit_count"; "repeat"; "chr"; "ascii"; "unicode"; "ord"; "translate"; "strlen"; "normalize"; "is_normalized"; "nfc_normalize"
               "floor"; "ceil"; "ceiling"; "trunc"; "sign"; "mod"; "sqrt"; "cbrt"; "exp"; "ln"; "log"; "log10"; "log2"; "power"; "pow"; "pi"; "degrees"; "radians"
               "sin"; "cos"; "tan"; "asin"; "acos"; "atan"; "atan2"; "sinh"; "cosh"; "tanh"
               "date_trunc"; "time_bucket"; "date_bin"; "date_part"; "datepart"; "date_diff"; "datediff"; "last_day"
@@ -3435,6 +3435,20 @@ module internal SqlExpressions =
             let s = textArg 0
             let none = lit (LiteralValue.Int32(if name = "ascii" then 0 else -1))
             value (ScalarExpr.Conditional(ScalarExpr.Binary(BinaryOp.Eq, s, str ""), none, fn ScalarFunction.CodePoint [ s ] LogicalTypes.Int32)) LogicalTypes.Int32
+        | "normalize"
+        | "is_normalized"
+        | "nfc_normalize" ->
+            // In a normalization form of Unicode's, NFC where none is named: NORMALIZE(x, NFKC), x IS NFKC NORMALIZED.
+            arity (if name = "nfc_normalize" then [ 1 ] else [ 1; 2 ])
+            let form =
+                match (if args.Length = 2 then (stringLiteral 1).ToUpperInvariant() else "NFC") with
+                | "NFC" -> System.Text.NormalizationForm.FormC
+                | "NFD" -> System.Text.NormalizationForm.FormD
+                | "NFKC" -> System.Text.NormalizationForm.FormKC
+                | "NFKD" -> System.Text.NormalizationForm.FormKD
+                | other -> fail binder call.Arguments.[1].Span $"'{other}' is no normalization form" (Some "The forms are NFC, NFD, NFKC and NFKD: NORMALIZE(x, NFKC).")
+            if name = "is_normalized" then value (fn (ScalarFunction.IsNormalized form) [ textArg 0 ] LogicalTypes.Boolean) LogicalTypes.Boolean
+            else text (fn (ScalarFunction.Normalize form) [ textArg 0 ] LogicalTypes.String)
         | "translate" ->
             arity [ 3 ]
             text (fn ScalarFunction.StrTranslate [ textArg 0; str (stringLiteral 1); str (stringLiteral 2) ] LogicalTypes.String)

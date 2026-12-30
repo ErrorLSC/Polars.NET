@@ -42,6 +42,25 @@ public class LinqBclTranslationFixesTests
     }
 
     [Fact]
+    public void Texts_Are_Tested_For_A_Normalization_Form()
+    {
+        BclRow[] rows = [Rows[0] with { Text = "ＡＢＣ" }, Rows[0] with { Text = "e\u0301" }, Rows[0] with { Text = "\u00E9" }, Rows[0]];
+        using var df = DataFrame.FromRows(rows);
+        var query = df.AsQueryable<BclRow>().Select(r => new
+        {
+            C = r.Text.IsNormalized(), D = r.Text.IsNormalized(NormalizationForm.FormD),
+            KC = r.Text.IsNormalized(NormalizationForm.FormKC), Folded = r.Text.Normalize(NormalizationForm.FormKC),
+        });
+
+        Assert.Contains(Native, query.Explain().Split('\n')[0]);
+        Assert.Equal(rows.Select(r => new
+        {
+            C = r.Text.IsNormalized(), D = r.Text.IsNormalized(NormalizationForm.FormD),
+            KC = r.Text.IsNormalized(NormalizationForm.FormKC), Folded = r.Text.Normalize(NormalizationForm.FormKC),
+        }), query.ToList());
+    }
+
+    [Fact]
     public void Split_Returns_Only_The_Pieces()
     {
         using var df = DataFrame.FromRows(Rows);

@@ -97,6 +97,9 @@ record CityTotal(string City, decimal Total);
   open, and there is nothing to dispose. An order a Parquet file declares of its rows is trusted. Of any format, and of rows in memory, the caller may say the order they are
   stored in, as the query that would sort them so (`Query.ScanCsv<Entry>("logs/*.csv", sortedBy: rows => rows.OrderBy(r => r.Time))`): a query then sorts no more by it, reads the last rows from the end where the format
   has one, and groups and joins by it as the rows come. It is believed without a look: where the rows do not come so, results are wrong. Rows in memory and files, of any formats, go together in one query.
+* **Text of full and half width, letters with marks**: `s.Normalize(NormalizationForm.FormKC)` and `s.IsNormalized()` are .NET's own, in SQL `NORMALIZE(s, NFKC)` and
+  `s IS [NOT] [NFC | NFD | NFKC | NFKD] NORMALIZED` (NFC where none is named): `ＡＢＣ` and `ABC`, `ｶﾞ` and `ガ` are one key once both are in NFKC. .NET normalizes by ICU: in a program
+  without it (`InvariantGlobalization`) such a query is refused.
 * **Files written**: `WriteParquet`, `WriteCsv`, `WriteJson`, `WriteIpc`, `WriteAvro` and `WriteExcel` end a query, LINQ's or SQL's, and run it there and then; each takes a path or a stream and the writer's options of
   `Seseragi.Files`, has an `Async` form, and gives how many rows it wrote. What the format has no place for (a list in CSV) and what the engine cannot run is refused before a row is read.
   * **A file is there whole or not at all**: it is written beside its place and renamed into it, so a query may read `a.parquet` and be written to it, and a run that fails or is cancelled leaves what was there. A stream stays open, and holds a part where the run fails.

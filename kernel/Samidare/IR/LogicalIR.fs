@@ -517,7 +517,10 @@ type ScalarFunction =
     | ConcatString
     | PadStart
     | PadEnd
+    /// The text in a normalization form of Unicode's (UAX #15), as String.Normalize gives it; null where it is.
     | Normalize of form: System.Text.NormalizationForm
+    /// Whether the text is in the form already: the text is equal to itself normalized. A Boolean, null where the text is.
+    | IsNormalized of form: System.Text.NormalizationForm
     | StrContains
     | StartsWith
     | EndsWith
@@ -950,6 +953,7 @@ type ScalarFunction =
         | ScalarFunction.PadStart -> "pad_start"
         | ScalarFunction.PadEnd -> "pad_end"
         | ScalarFunction.Normalize _ -> "normalize"
+        | ScalarFunction.IsNormalized _ -> "is_normalized"
         | ScalarFunction.StrContains -> "str_contains"
         | ScalarFunction.StartsWith -> "starts_with"
         | ScalarFunction.EndsWith -> "ends_with"
@@ -1178,6 +1182,7 @@ type ScalarFunction =
         | "pad_start" -> ScalarFunction.PadStart
         | "pad_end" -> ScalarFunction.PadEnd
         | "normalize" -> ScalarFunction.Normalize System.Text.NormalizationForm.FormC
+        | "is_normalized" -> ScalarFunction.IsNormalized System.Text.NormalizationForm.FormC
         | "str_contains" -> ScalarFunction.StrContains
         | "starts_with" -> ScalarFunction.StartsWith
         | "ends_with" -> ScalarFunction.EndsWith

@@ -488,14 +488,16 @@ module internal StringTemporalTranslator =
                 | _ -> None
             | _ -> None
 
-        // --- Normalize ---
-        | "Normalize", [] ->
-            targetS () |> Option.map (fun t -> ScalarExpr.Function(ScalarFunction.Normalize NormalizationForm.FormC, [ t ], LogicalTypes.String))
-
-        | "Normalize", [ formExpr ] ->
-            match targetS (), PartialEvaluator.tryEvaluate formExpr with
+        // --- Normalize / IsNormalized ---
+        | ("Normalize" | "IsNormalized") as opName, forms when forms.Length <= 1 ->
+            let form =
+                match forms with
+                | [ formExpr ] -> PartialEvaluator.tryEvaluate formExpr
+                | _ -> Some(box NormalizationForm.FormC)
+            match targetS (), form with
             | Some t, Some(:? NormalizationForm as form) ->
-                Some(ScalarExpr.Function(ScalarFunction.Normalize form, [ t ], LogicalTypes.String))
+                if opName = "Normalize" then Some(ScalarExpr.Function(ScalarFunction.Normalize form, [ t ], LogicalTypes.String))
+                else Some(ScalarExpr.Function(ScalarFunction.IsNormalized form, [ t ], LogicalTypes.Boolean))
             | _ -> None
 
         // --- Indexer: s[i] (get_Chars) ---
