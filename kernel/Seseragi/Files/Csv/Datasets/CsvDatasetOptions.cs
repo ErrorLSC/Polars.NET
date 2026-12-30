@@ -76,7 +76,7 @@ public sealed record CsvDatasetOptions : DatasetOptions, ICsvFormat
     /// <summary>Types of some inferred columns, by name (names the files lack are passed over). Cannot be combined with <see cref="DatasetOptions.Schema"/>.</summary>
     public IReadOnlyDictionary<string, IArrowType>? SchemaOverrides { get; init; }
 
-    /// <summary>The records of a file the types are inferred from (100 by default); null reads the whole file first; 0 makes every column a string.</summary>
+    /// <summary>The records of a file the types are inferred from (100 by default); null reads the whole file first; 0 makes every column a string. A column with a number written with a leading zero there (<c>0001</c>) is text (<see cref="CsvReadOptions.InferSchemaLength"/>).</summary>
     public int? InferSchemaLength { get; init; } = 100;
 
     /// <summary>
@@ -96,6 +96,9 @@ public sealed record CsvDatasetOptions : DatasetOptions, ICsvFormat
 
     /// <summary>Whether a file's columns the dataset does not have are left out (false, the default: an error naming the file and the column).</summary>
     public bool IgnoreExtraColumns { get; init; }
+
+    /// <summary>Whether inference takes numbers with leading zeros as numbers (<see cref="CsvReadOptions.LeadingZerosAreNumbers"/>).</summary>
+    internal bool LeadingZerosAreNumbers { get; init; }
 
     /// <summary>What errors call the options they suggest (<see cref="CsvReadOptions.Names"/>).</summary>
     internal Reading.CsvOptionNames Names { get; init; } = new(nameof(SchemaOverrides), nameof(InferSchemaLength));
@@ -128,6 +131,7 @@ public sealed record CsvDatasetOptions : DatasetOptions, ICsvFormat
         IgnoreErrors = IgnoreErrors,
         RaiseIfEmpty = RaiseIfEmpty,
         ViewTypes = ViewTypes,
+        LeadingZerosAreNumbers = LeadingZerosAreNumbers,
         Names = Names,
         MembersByName = MembersByName,
     };

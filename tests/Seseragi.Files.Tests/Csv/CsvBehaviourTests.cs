@@ -263,7 +263,7 @@ public class CsvBehaviourTests
     /// <summary>The options of a case (Polars' snake_case names; absent ones take our defaults).</summary>
     internal static CsvReadOptions Options(JsonElement o)
     {
-        var options = new CsvReadOptions();
+        var options = new CsvReadOptions { LeadingZerosAreNumbers = true }; // the cases hold what the engine reads
         foreach (JsonProperty p in o.EnumerateObject())
         {
             JsonElement v = p.Value;

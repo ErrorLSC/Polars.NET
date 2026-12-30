@@ -103,7 +103,8 @@ inference of the columns. Everything here is internal; the public API is in the 
 `CsvInference` takes each record of the sample in file order: the kind of every field's text (`ValueInference`, on the
 text inside the quotes with its quotes still doubled, as the engine infers it: `"""2024-01-01"""` is a string; nulls and
 empty fields left out), the true and false values given as booleans, numbers grouped
-by the thousands separator as numbers. The kinds of a column merge as the engine merges them (`TextValues.Finish`:
+by the thousands separator as numbers, numbers written with a leading zero as strings (`ValueInference.HasLeadingZero`;
+not for Polars.NET's `ReadCsv` and `ScanCsv`, which infer as the engine does: `LeadingZerosAreNumbers`). The kinds of a column merge as the engine merges them (`TextValues.Finish`:
 Int64 with Float64 is Float64, other mixes strings), dates with naive datetimes of the same day-month-year order become
 datetimes, and a datetime needing nanoseconds makes its column datetime[ns]. A dataset unites the inference of several
 files' heads (`Absorb`), as if they were one file.

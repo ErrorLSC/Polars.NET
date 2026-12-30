@@ -22,7 +22,7 @@ internal sealed record CsvOptionNames(string SchemaOverrides, string InferSchema
 
 /// <summary>How fields become values, the same for every column: nulls, booleans and number forms.</summary>
 internal sealed class CsvValueRules(CsvTokenizer tokenizer, bool missingIsNull, bool ignoreErrors, byte[][] nullValues, byte[][] trueValues,
-    byte[][] falseValues, bool decimalComma, byte[]? thousands, CsvCharset charset, CsvOptionNames names)
+    byte[][] falseValues, bool decimalComma, byte[]? thousands, CsvCharset charset, bool leadingZerosAreNumbers, CsvOptionNames names)
 {
     /// <summary>How the unit's bytes become text.</summary>
     public CsvCharset Charset { get; } = charset;
@@ -37,6 +37,9 @@ internal sealed class CsvValueRules(CsvTokenizer tokenizer, bool missingIsNull, 
 
     /// <summary>The thousands separator's UTF-8 bytes, or null.</summary>
     public byte[]? Thousands { get; } = thousands;
+
+    /// <summary>Whether inference takes numbers with leading zeros as numbers, not as text.</summary>
+    public bool LeadingZerosAreNumbers { get; } = leadingZerosAreNumbers;
 
     /// <summary>What errors call the options they suggest.</summary>
     public CsvOptionNames Names { get; } = names;

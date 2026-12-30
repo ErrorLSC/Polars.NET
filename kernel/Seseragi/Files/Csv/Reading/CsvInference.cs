@@ -10,7 +10,7 @@ namespace Kaminari.Seseragi.Files.Csv.Reading;
 /// (<see cref="ValueInference"/>, on the text inside the quotes, not unescaped; nulls, empty and missing fields left
 /// out), the kinds of a column merged (Int64 with Float64 is Float64, with Int128 Int128, dates with naive datetimes
 /// of the same day-month-year order datetimes, other mixes String; none String); a datetime needing nanoseconds makes its column datetime[ns]. The true and false values given are booleans,
-/// numbers grouped by the thousands separator given are numbers. Every temporal column's pattern group is the group of
+/// numbers grouped by the thousands separator given are numbers, and a number written with a leading zero (0001) is a string unless the rules say otherwise. Every temporal column's pattern group is the group of
 /// its first value that reads (file order), so the decoders of every unit read it alike. Records may be taken in apart,
 /// side by side, and united in file order (<see cref="Absorb(CsvInference)"/>).
 /// </summary>
@@ -97,6 +97,7 @@ internal sealed class CsvInference(int columns, CsvValueRules rules, bool parseD
             }
             bool ns = false;
             TextKind kind = rules.Thousands is { } sep && raw.IndexOf(sep) >= 0 ? Grouped(raw) : ValueInference.Infer(raw, parseDates, rules.DecimalComma, out ns);
+            if (!rules.LeadingZerosAreNumbers && kind is TextKind.Int64 or TextKind.Int128 or TextKind.Float64 && ValueInference.HasLeadingZero(raw)) kind = TextKind.String;
             if (kind is TextKind.Datetime or TextKind.DatetimeUtc) column.Nanoseconds |= ns;
             if (kind != column.Last) column.Kinds.Add(kind);
             column.Last = kind;

@@ -163,7 +163,7 @@ public sealed partial class Query
     public static async Task<Query> ScanParquetAsync(string path, ParquetDatasetOptions? options = null, string? sortedBy = null, CancellationToken cancellationToken = default) =>
         Of(await FileTables.ParquetAsync(path, options, async: true, cancellationToken).ConfigureAwait(false), sortedBy);
 
-    /// <summary>A query over the records of delimited text files (CSV, TSV). The types of the columns are inferred from the first records, unless the options say them (<see cref="CsvDatasetOptions"/>); <see cref="ScanCsv{T}"/> reads the values as the members' types, and guesses none.</summary>
+    /// <summary>A query over the records of delimited text files (CSV, TSV). The types of the columns are inferred from the first records, a column with a code such as <c>0001</c> in them as text, unless the options say them (<see cref="CsvDatasetOptions.SchemaOverrides"/>); <see cref="ScanCsv{T}"/> reads the values as the members' types, and guesses none.</summary>
     /// <param name="path">A file, a directory or a glob.</param>
     /// <param name="options">How the files are found and their columns read; null for the defaults.</param>
     /// <param name="sortedBy">The order the rows are stored in, as an <c>ORDER BY</c> of SQL says it, by columns alone: <c>"day, id DESC"</c>. It is believed without a look; see <see cref="Query"/>.</param>

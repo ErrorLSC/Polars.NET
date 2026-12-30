@@ -171,6 +171,7 @@ public static class ManagedCsv
         InferSchemaLength = a.InferSchemaLength switch { null => null, > WholeInputFrom => null, var n => (int)n.Value },
         RaiseIfEmpty = a.RaiseIfEmpty,
         IgnoreErrors = a.IgnoreErrors,
+        LeadingZerosAreNumbers = true, // as the engine infers them
         Names = PublicNames,
     };
 

@@ -94,7 +94,12 @@ public sealed record CsvReadOptions : ICsvFormat
     /// <summary>Types of some columns, by name, the others inferred (names the input lacks are passed over).</summary>
     public IReadOnlyDictionary<string, IArrowType>? SchemaOverrides { get; init; }
 
-    /// <summary>The records the types are inferred from (100 by default); null reads the whole input first; 0 makes every column a string.</summary>
+    /// <summary>
+    /// The records the types are inferred from (100 by default); null reads the whole input first; 0 makes every column a string.
+    /// A column in which one of them holds a number written with a leading zero (<c>0001</c>, <c>01.10</c>; not <c>0</c>,
+    /// <c>0.5</c> or <c>-01</c>) is text, for that is a code; in a column inferred as numbers such a text further on is the
+    /// number it spells. <see cref="SchemaOverrides"/> says the type where it is another.
+    /// </summary>
     public int? InferSchemaLength { get; init; } = 100;
 
     /// <summary>
@@ -168,6 +173,9 @@ public sealed record CsvReadOptions : ICsvFormat
     /// numbered), take the dataset's types by name; the columns read and the filter are decided once the names are known.
     /// </summary>
     internal Reading.CsvDatasetColumns? Dataset { get; init; }
+
+    /// <summary>Whether inference takes numbers with leading zeros as numbers, as the engine does (Polars.NET's ReadCsv and ScanCsv, as they were released).</summary>
+    internal bool LeadingZerosAreNumbers { get; init; }
 
     /// <summary>What errors call the options they suggest (a caller that offers them under other names gives its own).</summary>
     internal Reading.CsvOptionNames Names { get; init; } = new(nameof(SchemaOverrides), nameof(InferSchemaLength));

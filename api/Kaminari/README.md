@@ -149,7 +149,7 @@ record CityTotal(string City, decimal Total);
   should be one row for each value, `single(x)` takes it, and fails, naming the group, where there are several; `any_value(x)` takes any of them without a word.
 * **Queries without a row type** (`Query`): `As<T>()` gives the rows as objects, to go on in LINQ, planned as one with what they come from. The members find their columns as those of files do; a type that is one
   value takes the only column, a tuple all of them by their places. `ToList<T>()` is that, run; `ToDataReader()` gives the rows to whatever reads a database. Of CSV and JSON the types are
-  then inferred from the first records: `ScanCsv<T>` guesses none. The stored order is said as SQL says it (`sortedBy: "day, id DESC"`).
+  then inferred from the first records, codes such as `0001` as text (`SchemaOverrides` says otherwise): `ScanCsv<T>` guesses none. The stored order is said as SQL says it (`sortedBy: "day, id DESC"`).
 * **Columns** are the public readable properties of the row type, by `Sazanami/Data`'s rules (`ArrowRowBuilder<T>` in,
   `ArrowRowMapper<T>` out); a type that is a value (a number, a string) is one column named `value`.
 * **Native AOT**: plans are made at run time there as elsewhere, so queries put together in pieces work. What must be compiled hangs on the types of the rows: a source generator

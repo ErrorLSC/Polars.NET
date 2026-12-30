@@ -67,6 +67,12 @@ internal static class ValueInference
         return Digits(text, ref p) > 0 && p == text.Length;
     }
 
+    /// <summary>
+    /// Whether a number's text begins with a zero and another digit (<c>0001</c>, <c>01.10</c>, <c>00e5</c>): a code more
+    /// likely than a number, whose zeros a number would lose. <c>0</c>, <c>0.5</c> and signed numbers do not.
+    /// </summary>
+    public static bool HasLeadingZero(ReadOnlySpan<byte> number) => number is [(byte)'0', >= (byte)'0' and <= (byte)'9', ..];
+
     /// <summary>The float regex with <paramref name="point"/> as the decimal separator, Unicode digits.</summary>
     public static bool IsFloat(ReadOnlySpan<byte> text, byte point)
     {

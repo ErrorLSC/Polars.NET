@@ -540,6 +540,19 @@ public sealed class ScanTests : IDisposable
         Assert.Equal([new Tail("007", 1)], Query.ScanCsv<Tail>(path, new() { Separator = ';' }).ToList());
     }
 
+    /// <summary>Codes keep their leading zeros where the types are inferred, there and back; the numbers in a partition's name are numbers.</summary>
+    [Fact]
+    public void ACsvsCodes_KeepTheirLeadingZeros()
+    {
+        string path = Path.Combine(_directory, "codes.csv"), copy = Path.Combine(_directory, "copy.csv");
+        File.WriteAllText(path, "store,amount\n0001,5\n0020,7\n");
+        Query stores = Query.ScanCsv(path);
+        Assert.Equal(["store: utf8view", "amount: int64"], stores.Schema.FieldsList.Select(static f => $"{f.Name}: {f.DataType.Name}"));
+        stores.WriteCsv(copy);
+        Assert.Equal(File.ReadAllText(path), File.ReadAllText(copy));
+        Assert.Equal(["int64"], Query.ScanCsv(path, new() { SchemaOverrides = new Dictionary<string, IArrowType> { ["store"] = Int64Type.Default } }).Schema.FieldsList.Take(1).Select(static f => f.DataType.Name));
+    }
+
     public sealed record 売上(int 番号, string 顧客名, decimal 金額);
 
     [Fact]
