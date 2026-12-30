@@ -662,6 +662,12 @@ type RowEstimates(sources: SourceBinding array) =
     /// Whether every table beneath `plan` says how many rows it has: else a guess is among what they are estimated by.
     member _.Knows(plan: LogicalPlan) : bool = JoinReordering.knowsRows sources plan
 
+    /// How many different keys the rows of `plan` have in `columns`, about, by what the sources say of each: not more than there are rows. A column nothing is
+    /// known of (null: no column) counts as one value.
+    member this.Keys(plan: LogicalPlan, columns: string array) : float =
+        let distinct = columns |> Array.sumBy (fun column -> if isNull column then 0.0 else JoinReordering.distinctCount estimates plan column |> Option.map (max 1.0 >> log) |> Option.defaultValue 0.0)
+        min (exp distinct) (this.Rows plan)
+
 /// The SQL frontend for C# backends (part of Samidare's facade; see IrOps).
 [<AbstractClass; Sealed>]
 type SqlFrontend =
