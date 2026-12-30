@@ -36,7 +36,7 @@ batches (`IBatchStream`), read by awaiting or by waiting.
 | Folder | What it holds |
 |---|---|
 | `Binding` | The plan into stages: `PlanBinder` (operators, names into registers), `ExpressionBinder` (expressions into programs), `Scope` |
-| `Execution` | The `Stage`s, each some pipelines of steps and what gathers their rows (`Aggregation`, `GroupingSets`, `Sorting`, `Top`, `Distinct`, `Joining`, `Keeping`, `Windows`), the join that merges two streams of rows (`Merging`) and the grouping of a stream of rows as they come (`Grouping`) and the rows up to a limit (`Limiting`) or read from the end with their ties turned back (`Turning`), which are entries of a stage (`StageEntry`), the `StageInput` it reads, the `Workers` that run it on one thread (a `Worker` per pipeline), the `StageRun` that puts the threads to work, the `ResultStream` that runs the stages and gives batches |
+| `Execution` | The `Stage`s, each some pipelines of steps and what gathers their rows (`Aggregation`, `GroupingSets`, `Sorting`, `Top`, `Joining`, `Keeping`, `Windows`), the join that merges two streams of rows (`Merging`) and the grouping of a stream of rows as they come (`Grouping`) and the rows up to a limit (`Limiting`) or read from the end with their ties turned back (`Turning`), which are entries of a stage (`StageEntry`), the `StageInput` it reads, the `Workers` that run it on one thread (a `Worker` per pipeline), the `StageRun` that puts the threads to work, the `ResultStream` that runs the stages and gives batches |
 
 * **Stages.** An aggregation, a sort or a distinct must see all its rows: it ends a stage. What it gathered (`IRowBlocks`)
   is read by later stages by blocks, as a batch is, and freed when the last of them has. The stages run one after
@@ -200,8 +200,8 @@ batches (`IBatchStream`), read by awaiting or by waiting.
   windows counts rows up to the row's own, nobody else reads them, and nothing between them and the filter looks at every row (a limit, a check that may fail). The threads share the bounds of
   the partitions (`LeadingBounds`): what one saw leaves out rows of the others. A thread that finds another one telling its rows goes on, and tells its own later.
 * **Row numbers** are places: those of a row among the rows that enter a pipeline. Behind a filter the rows are kept
-  first. A row that enters without a number of 32 bits fails the query, also in the block a limit ends in. **A distinct** of every column is a grouping by them all without an aggregate (`PlanBinder.Distinct`), merged by partitions as one is; of some columns,
-  or of floating numbers, it keeps whole rows as they came, not its keys: the row that opens a group (`DistinctSink`).
+  first. A row that enters without a number of 32 bits fails the query, also in the block a limit ends in. **A distinct** is a grouping (`PlanBinder.Distinct`), merged by partitions as one is: by its columns, with the
+  first value of each other column, and of the floating keys, which a grouping gives as they are compared (`0.0` for `-0.0`): the first row of each group as it came.
 * **Memory:** what a stage gathers is one batch, whose columns hold at most 2 GB each; more is refused by name. A thread takes
   fewer rows at a time where a join has many matches for each, on average; the pairs of those it took are held at once.
 * **Aggregates** are taken out of the expressions around them, equal ones once; the expression itself and the having are
@@ -310,7 +310,7 @@ batches (`IBatchStream`), read by awaiting or by waiting.
     where the group has more rows than the cell; not for means, for sums of another constant than 0, nor for the extremes of floating values.
   * Groups that must come in order of first appearance are put in it at the end: each thread knows the place of the first row of its
     groups, and a merge keeps the lesser. Rows only partitioned keep their places too.
-  * One thread runs a distinct that keeps the first of equal rows, and a stage over a few rows.
+  * One thread runs a stage over a few rows. Its groups come in order of first appearance as its one table numbers them: where that order is asked for they are not partitioned.
   * **A limit counts rows in order**, and the threads work ahead of it: before any step that leaves rows out it is the window of the
     rows that are given out at all (`Pipeline.Window`); as the last such step, before rows that go on in order, each thread stops at
     as many as are wanted of all, and the reader counts their pieces. With more behind it (a filter, a join, the items of lists,

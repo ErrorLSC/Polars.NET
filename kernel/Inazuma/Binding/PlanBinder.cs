@@ -805,15 +805,19 @@ internal sealed partial class PlanBinder
             }
             else if (rows.Scope.WhyNot(name) is { } why) _unsupported.Add($"Distinct: {why}");
         }
-        // The first of equal rows is the input's first also where the order they come out in is free; it is any of them when
-        // they are equal to the bit (floating values may not be: 0.0 and -0.0).
-        bool differ = subset is not null || keys.Any(static k => k.Type is HalfFloatType or FloatType or DoubleType);
+        if (keys.Count == 0) return null; // noted
+        // The rows are grouped, by all threads. What equal rows may differ in is that of the first one: the other columns, and floating keys, for 0.0 is -0.0 and a NaN any other
+        // (a grouping gives those as they are compared).
         GroupKey[] groups = [.. keys.DistinctBy(static k => k.Register)];
-        if (differ || groups.Length == 0) return Behind(rows, new DistinctSink(Columns(rows), groups, inOrder || keep.IsFirst && differ));
-        // Rows equal in every column are the groups by all of them, without an aggregate: those the threads find go together by partitions, not one table after another.
         ExpressionBinder before = rows.Expressions;
-        Draft after = Follow(rows.Draft, new AggregateSink(groups, [], inOrder));
-        Dictionary<int, int> now = groups.ToDictionary(static k => k.Register, k => after.Read(after.Expressions.Column(before, k.Register)));
+        int[] same = [.. groups.Where(static k => k.Type is not (HalfFloatType or FloatType or DoubleType)).Select(static k => k.Register)];
+        int[] others = [.. Carried(rows).Except(same)];
+        Draft after = Follow(rows.Draft, new AggregateSink(groups, [.. others.Select(before.FirstOf)], inOrder));
+        // The keys, then the values of the first rows: as the groups have them.
+        int[] ofKeys = [.. groups.Select(k => after.Read(after.Expressions.Column(before, k.Register)))], ofFirst = [.. others.Select(r => after.Read(after.Expressions.Column(before, r)))];
+        Dictionary<int, int> now = [];
+        foreach (var (key, register) in groups.Zip(ofKeys)) now[key.Register] = register;
+        foreach (var (register, first) in others.Zip(ofFirst)) now[register] = first;
         return new(after, new([.. rows.Scope.Columns.Select(c => (c.Name, c.Register == ExpressionBinder.None ? c.Register : now[c.Register], c.WhyNot))]));
     }
 

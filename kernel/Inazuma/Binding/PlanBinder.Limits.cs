@@ -69,7 +69,7 @@ internal sealed partial class PlanBinder
             else computed = true;
         }
         // The last of all, before rows that go on in order: the threads work ahead of it as it is.
-        if (ends && draft.Sink is null or { Merges: false, OneThread: false } && limits.Count > 0 && limits[^1] == lastSelecting) limits.RemoveAt(limits.Count - 1);
+        if (ends && draft.Sink is null or { Merges: false } && limits.Count > 0 && limits[^1] == lastSelecting) limits.RemoveAt(limits.Count - 1);
         return limits.Count > 0 ? limits[^1] : null;
     }
 

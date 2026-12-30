@@ -198,6 +198,9 @@ internal sealed partial class ExpressionBinder
         return PlanBinder.IsExtreme(kind) && StorageTypes.TryOf(type) is not (null or StorageType.Null);
     }
 
+    /// <summary>The value of a register on the first row of each group.</summary>
+    public Aggregate FirstOf(int register) => new(AggKind.First, register, TypeOf(register), _registers[register].Digits, TypeOf(register), Shown(Name(register)));
+
     /// <summary>A register for what an aggregate of the stage before gives.</summary>
     public int Column(Aggregate aggregate) => Add(aggregate.Type, Meaning.Of(aggregate.Shown), null,
         aggregate.Kind.IsSum || aggregate.Kind.IsSumOrNull ? Math.Min(DecimalMath.MaxDigits, aggregate.Digits + SumDigits) : aggregate.Digits);

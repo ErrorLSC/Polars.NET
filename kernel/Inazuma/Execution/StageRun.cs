@@ -86,7 +86,7 @@ internal sealed class StageRun : IDisposable
         (_stage, _options, _gathered, _input) = (stage, options, gathered, new(stage, gathered, options, _passes || _passesKept ? result.Schema : null, _passesKept ? options.PassRows : Math.Min(options.PassRows, options.BatchRows / 2)));
         var counted = Counted(stage);
         // A limit counts rows in order: where not behind the threads, it is one's to run. And a few rows, and what joins make of them, are not worth a thread.
-        bool alone = options.Workers == 1 || stage.Sink is { OneThread: true } || counted is null && stage.Pipelines.Any(static p => p.Counts)
+        bool alone = options.Workers == 1 || counted is null && stage.Pipelines.Any(static p => p.Counts)
             || stage.Pipelines.All(static p => p.Source is null && p.Entry is null) && stage.Pipelines.Index().Where(static p => p.Item.Reads >= 0).Sum(p => gathered[p.Item.Reads]!.Count * _input.FanOut(p.Index)) <= options.BlockRows
                 && stage.Pipelines.Index().Where(static p => p.Item.Reads >= 0).Sum(p => _input.ItemsRead(p.Index)) <= (long)options.BlockRows * options.MorselItems / options.MorselRows;
         if (!alone && counted is var (threads, start)) (_stage, _counts, (_skip, _take)) = (threads, true, start);
@@ -98,7 +98,8 @@ internal sealed class StageRun : IDisposable
         if (alone)
         {
             _workers = new(stage, gathered, options, _passesKept ? Kept(_ordered!) : (IBlockSink?)_gathering ?? _ordered!, _stop);
-            if (_gathering is IPartialGathering { Partitions: true }) _workers.Appended = Look;
+            // (Groups that must come in order of first appearance are in it as one table numbers them: partitioned they would have to be put back.)
+            if (_gathering is IPartialGathering { Partitions: true } && stage.Sink is not AggregateSink { InOrder: true }) _workers.Appended = Look;
         }
         else _ahead = new(feeds ? options.Workers : 2 * options.Workers, options.Workers, help: !feeds, opened: stage.Sink is not null && !_counts, dropped: Drop);
     }
@@ -107,7 +108,7 @@ internal sealed class StageRun : IDisposable
     // that each thread counts for itself, up to as many rows as are wanted of all; and what is skipped and taken of them together.
     private static (Stage Stage, (long Skip, long Take) Start)? Counted(Stage stage)
     {
-        if (stage.Sink is { Merges: true } or { OneThread: true } || stage.Pipelines[..^1].Any(static p => p.Counts) || stage.Pipelines[^1] is not { Next: < 0, Probe: null, Many: null } last) return null;
+        if (stage.Sink is { Merges: true } || stage.Pipelines[..^1].Any(static p => p.Counts) || stage.Pipelines[^1] is not { Next: < 0, Probe: null, Many: null } last) return null;
         LimitStep[] limits = [.. last.Steps.OfType<LimitStep>()];
         if (limits is not [var limit] || last.Steps.Last(static s => s is SelectingStep) != limit) return null;
         var (skip, take) = limit.Start;

@@ -62,9 +62,6 @@ internal abstract class StageSink : IDisposable
 
     /// <summary>Whether what it starts are <see cref="IPartialGathering"/>s; else they are <see cref="IOrderedSink"/>s.</summary>
     public abstract bool Merges { get; }
-
-    /// <summary>Whether the rows must come to one gathering, block by block, in order.</summary>
-    public virtual bool OneThread => false;
 }
 
 /// <summary>The rows of a stage as they come in, a block per input of its <see cref="StageSink"/>.</summary>
