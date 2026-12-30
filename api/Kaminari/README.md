@@ -91,7 +91,8 @@ record CityTotal(string City, decimal Total);
   the engine cannot run is refused as the rows or the `Schema` are asked for. A view and the query that reads it are planned as one; the order of its rows counts for its own limit alone.
   A `TimeOnly` is a `TIME`, a `Guid` a `UUID`, inside lists, records and dictionaries too, and so are 16 fixed bytes of a file.
   A `DateTimeOffset`, and an instant of a file, is a `TIMESTAMPTZ`. Its days, hours and text are those of the catalog's time zone, `new SqlCatalog { TimeZone = "Asia/Tokyo" }`: UTC unless said, **never the machine's**; a `TIMESTAMP` beside one is what
-  those clocks show. `ts AT TIME ZONE 'America/New_York'` reads one in another zone, or makes one of a `TIMESTAMP`. `now()` and `current_date` are of the run, not of when the query was made.
+  those clocks show. `ts AT TIME ZONE 'America/New_York'` reads one in another zone, or makes one of a `TIMESTAMP`. A day or a week written out moves what they show (`ts + INTERVAL '1 day'`: noon stays noon where the clocks change), `INTERVAL '24 hours'`, a `TimeSpan` and the time between two instants pass.
+  `now()` and `current_date` are of the run, not of when the query was made.
   A list `b` that holds `a` is asked for as `a <@ b`, with the space: `x <@low` is less than a parameter.
 * **Joins by any condition**: `LEFT`, `RIGHT` and `FULL JOIN` too (`ON b.id = a.id AND b.day < a.day`, `ON a.x BETWEEN b.low AND b.high`). One without an equality compares every pair of rows.
 * **Recursive queries**: `WITH RECURSIVE t(id, depth) AS (SELECT id, 0 FROM staff WHERE boss IS NULL UNION ALL SELECT s.id, depth + 1 FROM t JOIN staff s ON s.boss = t.id) SELECT * FROM t` starts from the rows

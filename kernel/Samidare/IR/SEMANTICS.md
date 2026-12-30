@@ -215,8 +215,9 @@ gap (02:30 where they go from 02:00 to 03:00 is when they show 03:30).
 
 **Instants in SQL.** A `TIMESTAMPTZ` is an instant, compared, sorted and grouped as one whatever zone its column names. What clocks show of it, its days, hours and text,
 is that of the catalog's time zone (`ISqlCatalog.TimeZone`), UTC unless said, never the machine's; and a `TIMESTAMP`, a `DATE` or a text without an offset that meets one is what
-those clocks show. As text it has its offset there (`2024-01-01 23:30:00-05`). Between two instants lies the time that passed: an interval's day is 24 hours, also where the
-clocks change; months move what the clocks show. `date_trunc` to an hour or less keeps the two hours apart that the clocks show alike. (Text is cast to a timestamp type that names a zone by the clocks of that zone, where it says
+those clocks show. As text it has its offset there (`2024-01-01 23:30:00-05`). Months, and days and weeks written out (`ts + INTERVAL '1 day'`,
+`ts - n * INTERVAL '1 week'`), move what the clocks show: noon stays noon where the clocks change between; hours pass (`INTERVAL '24 hours'`). Between two instants lies the time that passed, and an
+interval that is a value (such a difference, a `TimeSpan`, the offset of a `RANGE` frame) is a length of time, its days of 24 hours. `date_trunc` to an hour or less keeps the two hours apart that the clocks show alike. (Text is cast to a timestamp type that names a zone by the clocks of that zone, where it says
 no offset, and such a value to text likewise; a cast between types with and without a zone takes a time without one for UTC's.)
 
 **Text by a format.** `StrFTime` writes a date-time by chrono's specifiers, with English names; `StrPTime` reads one by those of

@@ -120,7 +120,7 @@ public sealed class SqlFunctionTests : IClassFixture<SqlFunctionTests.SqlData>
         foreach (string known in (string[])["2024-03-24T18:30", "2024-03-01T03:30", "2024-03-31T15:00", "2024-03-31"]) Assert.Contains(known, run);
     }
 
-    /// <summary>Where a day of the clocks is not 24 hours: between two instants lies the time that passed (DuckDB counts the clocks' days), and an hour shown twice begins twice.</summary>
+    /// <summary>Where a day of the clocks is not 24 hours: between two instants lies the time that passed (DuckDB counts the clocks' days), an hour shown twice begins twice, and days move what the clocks show.</summary>
     [Fact]
     public void Instants_WhereTheClocksChange()
     {
@@ -131,9 +131,14 @@ public sealed class SqlFunctionTests : IClassFixture<SqlFunctionTests.SqlData>
         void Gives(object?[] expected, string sql) => Assert.Null(SqlOracle.Difference([expected], Rows(catalog, sql)));
         Gives([TimeSpan.FromHours(1), 1L, "2024-11-03 01:00:00-04", "2024-11-03 01:00:00-05"],
             "SELECT b.tz - a.tz, date_diff('hour', a.tz, b.tz), date_trunc('hour', a.tz)::VARCHAR, date_trunc('hour', b.tz)::VARCHAR FROM instants a, instants b WHERE a.id = 7 AND b.id = 8");
-        // A length of time is what passes; months are the clocks'.
-        Gives(["2024-03-10 13:00:00-04", "2024-04-09 12:00:00-04", TimeSpan.FromHours(23)],
-            "SELECT (TIMESTAMPTZ '2024-03-09 12:00:00' + INTERVAL '1 day')::VARCHAR, (TIMESTAMPTZ '2024-03-09 12:00:00' + INTERVAL '1 month')::VARCHAR, TIMESTAMPTZ '2024-03-11' - TIMESTAMPTZ '2024-03-10'");
+        // Taken back too, the months go first, then the days, then the hours (PostgreSQL's values); an hour skipped is read behind the gap, of one shown twice the second is taken, and by no day nothing moves.
+        Gives(["2024-11-03 01:30:00-05", "2024-03-10 03:30:00-04", "2024-11-03 01:30:00-04", "2024-11-03 01:30:00-04"],
+            "SELECT (TIMESTAMPTZ '2024-11-02 01:30:00' + INTERVAL '1 day')::VARCHAR, (TIMESTAMPTZ '2024-03-09 02:30:00' + INTERVAL '1 day')::VARCHAR, (a.tz + INTERVAL '0 days')::VARCHAR, (a.tz + (a.id - 7) * INTERVAL '1 day')::VARCHAR FROM instants a WHERE a.id = 7");
+        Gives(["2024-03-10 00:59:59-05", "2024-03-10 00:59:59-05"],
+            "SELECT (TIMESTAMPTZ '2024-03-11 04:59:59-04' - INTERVAL '1 day 3 hours')::VARCHAR, (TIMESTAMPTZ '2024-03-11 04:59:59-04' + -1 * INTERVAL '1 day 3 hours')::VARCHAR");
+        // A length of time is what passes; days and months are the clocks'.
+        Gives(["2024-03-10 12:00:00-04", "2024-03-10 13:00:00-04", "2024-03-10 13:00:00-04", "2024-04-09 12:00:00-04", TimeSpan.FromHours(23)],
+            "SELECT (TIMESTAMPTZ '2024-03-09 12:00:00' + INTERVAL '1 day')::VARCHAR, (TIMESTAMPTZ '2024-03-09 12:00:00' + INTERVAL '24 hours')::VARCHAR, (TIMESTAMPTZ '2024-03-09 12:00:00' + (TIMESTAMP '2024-01-02' - TIMESTAMP '2024-01-01'))::VARCHAR, (TIMESTAMPTZ '2024-03-09 12:00:00' + INTERVAL '1 month')::VARCHAR, TIMESTAMPTZ '2024-03-11' - TIMESTAMPTZ '2024-03-10'");
     }
 
     /// <summary>

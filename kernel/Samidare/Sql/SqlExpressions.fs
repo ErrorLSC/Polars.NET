@@ -873,9 +873,19 @@ module internal SqlExpressions =
         | _ -> None
 
     /// The date (or NULL) that a date and intervals written out come to; None for another value, and for one outside the calendar.
-    /// The number of units an interval is written with (`5 DAY`, `1 day 2 hours`): a length of time, or a whole number of calendar months and perhaps a length of
-    /// time behind them, added to a date or a timestamp only (see `arithmetic`).
-    let private intervalOf (binder: SqlBinder) (span: SqlSpan) (text: string) (unit: string) : SqlValue =
+    /// An interval as it is written.
+    [<Struct>]
+    type private WrittenInterval =
+        { Months: int64
+          /// The whole days.
+          Days: int64
+          /// What is left of less than a day, and the hours and what is shorter.
+          Time: TimeSpan
+          /// Whether months, quarters or years are named, be it 0 of them.
+          IsOfMonths: bool }
+
+    /// The number of units an interval is written with: `5 DAY`, `1 month 2 days 3 hours`.
+    let private readInterval (binder: SqlBinder) (span: SqlSpan) (text: string) (unit: string) : WrittenInterval =
         let isPartOfNumber (c: char) = Char.IsAsciiDigit c || c = '.' || c = '-' || c = '+'
         let rec parts (from: int) (found: (string * string) list) =
             let next (from: int) (is: char -> bool) =
@@ -891,39 +901,63 @@ module internal SqlExpressions =
                 if behind = start || stop = word then fail binder span $"'{text}' is no interval" (Some "A number and a unit, once or more: INTERVAL '1 day 2 hours'.")
                 parts stop ((text.Substring(start, behind - start), text.Substring(word, stop - word).ToUpperInvariant()) :: found)
         let given = if unit = "" then parts 0 [] else [ text.Trim(), unit ]
-        let months, time =
-            ((0L, 0m), given)
-            ||> List.fold (fun (months, time) (number, unit) ->
+        let struct (months, days, time) =
+            (struct (0L, 0L, 0m), given)
+            ||> List.fold (fun (struct (months, days, time)) (number, unit) ->
                 let written = $"{number} {unit.ToLowerInvariant()}"
                 let n =
                     match Decimal.TryParse(number, NumberStyles.AllowLeadingSign ||| NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture) with
                     | true, n -> n
                     | _ -> fail binder span $"'{number}' is not a number of {unit.ToLowerInvariant().TrimEnd 's'}s" None
+                // (No date is as far from another as this: the calendar has under four million days.)
+                let checkLength (micros: decimal) = if abs n > 864_000_000_000_000_000m / micros then fail binder span $"An interval of {written} is longer than the calendar" None
                 let ofTime (micros: decimal) =
-                    // (No date is as far from another as this: the calendar has under four million days.)
-                    if abs n > 864_000_000_000_000_000m / micros then fail binder span $"An interval of {written} is longer than the calendar" None
-                    months, time + n * micros
+                    checkLength micros
+                    struct (months, days, time + n * micros)
+                let ofDays (each: decimal) =
+                    checkLength (each * 86_400_000_000m)
+                    let all = n * each
+                    let whole = Decimal.Truncate all
+                    struct (months, days + int64 whole, time + (all - whole) * 86_400_000_000m)
                 let ofMonths (each: int64) =
                     if n <> Decimal.Truncate n then fail binder span $"'{number}' is not a whole number of {unit.ToLowerInvariant().TrimEnd 's'}s" None
                     if abs n > 10_000_000m then fail binder span $"An interval of {written} is longer than the calendar" None
-                    months + int64 n * each, time
+                    struct (months + int64 n * each, days, time)
                 match unit.TrimEnd 'S' with
                 | "MICROSECOND" -> ofTime 1m
                 | "MILLISECOND" -> ofTime 1_000m
                 | "SECOND" -> ofTime 1_000_000m
                 | "MINUTE" -> ofTime 60_000_000m
                 | "HOUR" -> ofTime 3_600_000_000m
-                | "DAY" -> ofTime 86_400_000_000m
-                | "WEEK" -> ofTime 604_800_000_000m
+                | "DAY" -> ofDays 1m
+                | "WEEK" -> ofDays 7m
                 | "MONTH" -> ofMonths 1L
                 | "QUARTER" -> ofMonths 3L
                 | "YEAR" -> ofMonths 12L
                 | _ -> fail binder span $"INTERVAL ... {unit} is not supported" (Some "Units: YEAR, QUARTER, MONTH, WEEK, DAY, HOUR, MINUTE, SECOND, MILLISECOND, MICROSECOND."))
-        let time = TimeSpan.FromTicks(int64 (Decimal.Round time) * TimeSpan.TicksPerMicrosecond)
-        if given |> List.exists (fun (_, unit) -> unit.StartsWith "MONTH" || unit.StartsWith "QUARTER" || unit.StartsWith "YEAR") then
-            if abs months > 120_000_000L then fail binder span $"An interval of {text} is longer than the calendar" None
-            calendarInterval (int months) time
-        else value (lit (LiteralValue.TimeSpan time)) LogicalTypes.Duration
+        if abs months > 120_000_000L then fail binder span $"An interval of {text} is longer than the calendar" None
+        { Months = months
+          Days = days
+          Time = TimeSpan.FromTicks(int64 (Decimal.Round time) * TimeSpan.TicksPerMicrosecond)
+          IsOfMonths = given |> List.exists (fun (_, unit) -> unit.StartsWith "MONTH" || unit.StartsWith "QUARTER" || unit.StartsWith "YEAR") }
+
+    /// An interval as a value: a length of time, its days of 24 hours, or a whole number of calendar months and perhaps a length of time behind them, added to a date
+    /// or a timestamp only (see `arithmetic`).
+    let private intervalOf (binder: SqlBinder) (span: SqlSpan) (text: string) (unit: string) : SqlValue =
+        let written = readInterval binder span text unit
+        let time = TimeSpan.FromTicks(written.Days * TimeSpan.TicksPerDay + written.Time.Ticks)
+        if written.IsOfMonths then calendarInterval (int written.Months) time else value (lit (LiteralValue.TimeSpan time)) LogicalTypes.Duration
+
+    /// The interval an expression writes out, `INTERVAL '1 day'`, and what it is multiplied by where it is (`n * INTERVAL '1 day'`); None for another expression, whose
+    /// value is a length of time and no longer says what of it is days.
+    let rec private writtenInterval (binder: SqlBinder) (e: SqlExpr) : (WrittenInterval * SqlExpr option) option =
+        match e.Kind with
+        | SqlExprKind.Literal(SqlLiteral.Interval(text, unit)) -> Some(readInterval binder e.Span text unit, None)
+        | SqlExprKind.Unary(SqlUnaryOp.Negate, operand) ->
+            writtenInterval binder operand |> Option.map (fun (i, times) -> { i with Months = -i.Months; Days = -i.Days; Time = -i.Time }, times)
+        | SqlExprKind.Binary(SqlBinaryOp.Multiply, times, { Kind = SqlExprKind.Literal(SqlLiteral.Interval(text, unit)); Span = span })
+        | SqlExprKind.Binary(SqlBinaryOp.Multiply, { Kind = SqlExprKind.Literal(SqlLiteral.Interval(text, unit)); Span = span }, times) -> Some(readInterval binder span text unit, Some times)
+        | _ -> None
 
     let rec private constantDate (e: ScalarExpr) : LiteralValue option =
         let moved (from: ScalarExpr) (by: DateTime -> DateTime) =
@@ -1218,7 +1252,21 @@ module internal SqlExpressions =
         | SqlExprKind.Binary((SqlBinaryOp.ShiftLeft | SqlBinaryOp.ShiftRight) as op, left, right) ->
             shifted binder (op = SqlBinaryOp.ShiftLeft) (bind binder left) (bind binder right) left.Span right.Span
 
-        | SqlExprKind.Binary(op, left, right) -> arithmetic binder span op (bind binder left) (bind binder right) left.Span right.Span
+        | SqlExprKind.Binary(op, left, right) ->
+            // (UTC's clocks have no day of another length than 24 hours.)
+            let written (e: SqlExpr) =
+                if binder.Zone = "UTC" then None
+                else writtenInterval binder e |> Option.filter (fun (i, times) -> i.Days <> 0L && (times.IsNone || not i.IsOfMonths))
+            match op, written left, written right with
+            | (SqlBinaryOp.Add | SqlBinaryOp.Subtract), _, Some(interval, times) ->
+                let at = bind binder left
+                if SqlTypes.classify at.Type = SqlTypeClass.Instant then movedByClocks binder at interval times (op = SqlBinaryOp.Subtract)
+                else arithmetic binder span op at (bind binder right) left.Span right.Span
+            | SqlBinaryOp.Add, Some(interval, times), _ ->
+                let at = bind binder right
+                if SqlTypes.classify at.Type = SqlTypeClass.Instant then movedByClocks binder at interval times false
+                else arithmetic binder span op (bind binder left) at left.Span right.Span
+            | _ -> arithmetic binder span op (bind binder left) (bind binder right) left.Span right.Span
 
         | SqlExprKind.IsNull(operand, negated) ->
             let v = bind binder operand
@@ -1458,6 +1506,32 @@ module internal SqlExpressions =
         | SqlTypeClass.Null -> nullOf LogicalTypes.String
         | _ -> fail binder e.Span $"|| and concat take text; convert the {SqlTypes.display v.Type} with CAST(... AS VARCHAR)" None
 
+    /// An instant moved by an interval written out that has days: by its months, then by its days as the query's clocks show them (noon stays noon where the clocks change
+    /// between), at last by its hours and what is shorter, which pass.
+    and private movedByClocks (binder: SqlBinder) (at: SqlValue) (interval: WrittenInterval) (times: SqlExpr option) (isBack: bool) : SqlValue =
+        let sign = if isBack then -1L else 1L
+        let fold (e: ScalarExpr) = KnownTimes.tryFold e |> Option.defaultValue e
+        let by (time: ScalarExpr) (t: LogicalType) (length: TimeSpan) = fold (ScalarExpr.Function(ScalarFunction.DtOffsetBy, [ time; lit (LiteralValue.TimeSpan length) ], t))
+        let shown = (local binder at).Expr
+        let instant (shown: ScalarExpr) = fromZone binder.Zone LogicalTypes.Datetime shown
+        match times with
+        | None ->
+            let months = int (sign * interval.Months)
+            let moved = if months = 0 then shown else fold (ScalarExpr.Function(ScalarFunction.DtOffsetMonths, [ shown; lit (LiteralValue.Int32 months) ], LogicalTypes.Datetime))
+            let moved = instant (by moved LogicalTypes.Datetime (TimeSpan.FromTicks(sign * interval.Days * TimeSpan.TicksPerDay)))
+            value (if interval.Time = TimeSpan.Zero then moved else by moved LogicalTypes.DatetimeUtc (TimeSpan.FromTicks(sign * interval.Time.Ticks))) LogicalTypes.DatetimeUtc
+        | Some times ->
+            let n = whole binder times.Span "What an interval is multiplied by" (bind binder times)
+            // `n` times a length, on the count of microseconds of a time.
+            let later (time: ScalarExpr) (t: LogicalType) (length: int64) =
+                let micros = ScalarExpr.Binary(BinaryOp.Multiply, n, lit (LiteralValue.Int64(sign * length / TimeSpan.TicksPerMicrosecond)))
+                ScalarExpr.Cast(ScalarExpr.Binary(BinaryOp.Add, ScalarExpr.Cast(time, LogicalTypes.Int64, false), micros), t, false)
+            let moved = instant (later shown LogicalTypes.Datetime (interval.Days * TimeSpan.TicksPerDay))
+            let moved = if interval.Time = TimeSpan.Zero then moved else later moved LogicalTypes.DatetimeUtc interval.Time.Ticks
+            // (Moved by no day, one of two hours the clocks show alike stays itself.)
+            let still = ScalarExpr.Binary(BinaryOp.Eq, n, lit (LiteralValue.Int64 0L))
+            value (ScalarExpr.Conditional(still, ScalarExpr.Cast(at.Expr, LogicalTypes.DatetimeUtc, false), moved)) LogicalTypes.DatetimeUtc
+
     and private arithmetic (binder: SqlBinder) (span: SqlSpan) (op: SqlBinaryOp) (l: SqlValue) (r: SqlValue) (lSpan: SqlSpan) (rSpan: SqlSpan) : SqlValue =
         let opText =
             match op with
@@ -1536,7 +1610,7 @@ module internal SqlExpressions =
             value (ScalarExpr.Cast(ScalarExpr.Binary(BinaryOp.Add, micros date, microsOfDay time.Expr), LogicalTypes.Datetime, false)) LogicalTypes.Datetime
         | SqlTypeClass.Time, SqlTypeClass.Null, (SqlBinaryOp.Add | SqlBinaryOp.Subtract) -> nullOf l.Type
         | SqlTypeClass.Null, SqlTypeClass.Time, (SqlBinaryOp.Add | SqlBinaryOp.Subtract) -> nullOf r.Type
-        // Instants: moved by calendar months as the query's clocks show them, by a length of time (a day is 24 hours) as they are; the time between two.
+        // Instants: moved by calendar months as the query's clocks show them, by a length of time as they are (days written out: see `movedByClocks`); the time between two.
         | SqlTypeClass.Instant, _, (SqlBinaryOp.Add | SqlBinaryOp.Subtract) when (months r).IsSome ->
             let isBack = op = SqlBinaryOp.Subtract
             let moved = byMonths (local binder l) (months r).Value isBack
