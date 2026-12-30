@@ -47,7 +47,8 @@ public sealed class DearTextTests(SqlFunctionTests.SqlData tables) : IClassFixtu
             "CASE" => ($"SELECT CASE{Repeated(static i => $" WHEN n = {i} THEN {i + 1}")} END AS c FROM (VALUES (800), (1)) v(n) ORDER BY n", 2, 2),
             _ => ($"WITH t(k) AS (VALUES (1), (3)) SELECT t0.k FROM t t0{Repeated(static i => $" JOIN t t{i + 1} ON t{i}.k = t{i + 1}.k")} ORDER BY 1", 1, 2),
         };
-        Soon(10, () =>
+        // (Of a second or two; a Debug build among all the other tests took up to 9 for the CASE.)
+        Soon(20, () =>
         {
             List<object?[]> found = RecursiveQueryTests.Rows(tables.Catalog, sql, 2);
             Assert.Equal(rows, found.Count);
