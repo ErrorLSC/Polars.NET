@@ -487,7 +487,7 @@ internal static class ValueCompiler
     private readonly struct ScalarFactory(StoredScalar value, IArrowType type) : INumericVisitor<ValueStep>
     {
         public ValueStep Visit<T>(bool floating) where T : unmanaged, INumber<T> =>
-            new ScalarStep<T>(ValueTypes.Exact<T>(value, floating, $"a {type.Name} value"), type);
+            new ScalarStep<T>(ValueTypes.Exact<T>(value, floating, type), type);
     }
 
     private readonly struct ArithmeticFactory(ArithmeticOp op, ValueStep left, ValueStep right, IArrowType type) : INumericVisitor<ValueStep>

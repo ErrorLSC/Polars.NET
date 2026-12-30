@@ -37,18 +37,39 @@ public sealed class RowRanges : IReadOnlyList<(long Start, long Count)>, IEquata
     /// <exception cref="ArgumentOutOfRangeException">A range starts below 0, has a negative count, or ends past <see cref="long.MaxValue"/>.</exception>
     public static RowRanges Of(ReadOnlySpan<(long Start, long Count)> ranges)
     {
-        var sorted = new (long Start, long End)[ranges.Length];
-        int n = 0;
-        bool ordered = true; // given in order already (as readers that select rows make them): no sort
+        // Given in order already (as readers that select rows make them), they are put together where they go: how many there will be is counted first.
+        bool ordered = true;
+        long last = -1, end = -1;
+        int merged = 0;
         foreach (var (start, count) in ranges)
         {
             if (start < 0 || count < 0 || start > long.MaxValue - count)
                 throw new ArgumentOutOfRangeException(nameof(ranges), $"[{start}, +{count}) is not a range of row numbers.");
             if (count == 0) continue;
-            if (n > 0 && start < sorted[n - 1].Start) ordered = false;
-            sorted[n++] = (start, start + count);
+            ordered &= start >= last;
+            if (start > end) merged++;
+            (last, end) = (start, Math.Max(end, start + count));
         }
-        if (!ordered) Array.Sort(sorted, 0, n);
+        if (merged == 0) return Empty;
+        if (ordered)
+        {
+            long[] starts = new long[merged], ends = new long[merged];
+            int at = -1;
+            foreach (var (start, count) in ranges)
+            {
+                if (count == 0) continue;
+                if (at >= 0 && start <= ends[at]) ends[at] = Math.Max(ends[at], start + count);
+                else (starts[++at], ends[at]) = (start, start + count);
+            }
+            return new(starts, ends);
+        }
+        var sorted = new (long Start, long End)[ranges.Length];
+        int n = 0;
+        foreach (var (start, count) in ranges)
+        {
+            if (count > 0) sorted[n++] = (start, start + count);
+        }
+        Array.Sort(sorted, 0, n);
         return Merge(sorted.AsSpan(0, n));
     }
 
@@ -144,6 +165,9 @@ public sealed class RowRanges : IReadOnlyList<(long Start, long Count)>, IEquata
 
     /// <summary>The <paramref name="index"/>th range.</summary>
     public (long Start, long Count) this[int index] => (_starts[index], _ends[index] - _starts[index]);
+
+    /// <summary>The row after the last one of the <paramref name="index"/>th range.</summary>
+    internal long EndOf(int index) => _ends[index];
 
     /// <summary>The row after the last one (0 when empty).</summary>
     public long End => _ends.Length == 0 ? 0 : _ends[^1];

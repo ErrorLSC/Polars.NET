@@ -290,6 +290,12 @@ if (args[1] is "tpch" or "sql")
                 for (var w = Stopwatch.StartNew(); w.Elapsed.TotalSeconds < double.Parse(Environment.GetEnvironmentVariable("SECS") ?? "1") || ts.Count < 5;) { long t = Stopwatch.GetTimestamp(); Run(query); ts.Add(Stopwatch.GetElapsedTime(t).TotalMilliseconds); }
                 double m = ts.Skip(ts.Count / 3).Order().ElementAt((ts.Count - ts.Count / 3) / 2);
                 line.Add($"T{o} {m,8:F1} ms"); if (line.Count == 1) line.Insert(0, $"{rows,6} rows");
+                if (Environment.GetEnvironmentVariable("ALLOC") is "1")
+                {
+                    long before = GC.GetTotalAllocatedBytes(precise: true);
+                    for (int i = 0; i < 4; i++) Run(query);
+                    line.Add($"({(GC.GetTotalAllocatedBytes(precise: true) - before) / 4096.0,8:F0} KB managed)");
+                }
                 if (o == (Environment.GetEnvironmentVariable("T") ?? "1,16").Split(',')[^1]) { sum += m; logs += Math.Log(m); ran++; }
             }
             Console.WriteLine($"{q}  {string.Join("  ", line)}   (planned in {planned:F0} ms)");

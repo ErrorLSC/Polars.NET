@@ -915,8 +915,8 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
     /// <paramref name="turned"/> each batch's rows lie last to first in the columns that hold no others (<see cref="Decoded.Turned"/>).
     /// </summary>
     private async Task<Decoded> DecodeSetAsync(ColumnSet set, int g, IReadOnlyList<(long Start, long Count)>? ranges, bool useAsync, bool parallel,
-        CancellationToken cancellationToken, Keeping? keeping = null, bool[]? dictionaries = null, Step[]? plan = null,
-        IReadOnlyList<(long Start, long Count)>? nestedRows = null, Step[]? nestedPlan = null, bool turned = false)
+        CancellationToken cancellationToken, Keeping? keeping = null, bool[]? dictionaries = null, List<Step>? plan = null,
+        IReadOnlyList<(long Start, long Count)>? nestedRows = null, List<Step>? nestedPlan = null, bool turned = false)
     {
         using RowGroupChunks? chunks = _fetch && set.Leaves.Length > 0 ? await Fetch(set, g, ranges, useAsync, cancellationToken).ConfigureAwait(false) : null;
         // A fetch that waited resumes on the thread pool: decode back on the scheduler, within the threads the options
@@ -940,7 +940,7 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
     /// (<see cref="Keeping"/>). A batch ends where the batch size of rows selected is reached, as reading by steps ends
     /// it: both give the same batches.
     /// </summary>
-    private sealed record ScatteredRows(Step[] Plan, RowRanges Read, Keeping Keeping);
+    private sealed record ScatteredRows(List<Step> Plan, RowRanges Read, Keeping Keeping);
 
     /// <summary>
     /// <paramref name="rows"/> as runs and masks when they make many runs for their number (<see cref="ScatteredRunsFrom"/>:
@@ -952,10 +952,13 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
     {
         if (rows is null || rows.Count < 2 || rows.Count < rows.RowCount * ScatteredRunsFrom) return null;
         int batchSize = _options.BatchSize;
-        List<Step> steps = [];
+        // The gaps skipped: a step for each, and one for the rows read behind it.
+        int skipped = 0;
+        for (int i = 1; i < rows.Count; i++) skipped += rows[i].Start - rows.EndOf(i - 1) >= ReadGapRows ? 1 : 0;
+        List<Step> steps = new(2 * (skipped + (int)Math.Min(rows.RowCount / batchSize, 1024) + 2));
         List<ulong[]> masks = [];
         List<int> kept = [];
-        List<(long Start, long Count)> read = [];
+        List<(long Start, long Count)> read = new(skipped + 1);
         ulong[] mask = new ulong[Masks.Words((int)Math.Min(batchSize, rows.End))]; // grown as gaps are read
         // The rows read into the batch, those selected among them, the rows of the read step gathered, the batch's first
         // read step; the row after the last one passed, the first row of the run read.
@@ -998,7 +1001,7 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
         if (inBatch > 0) EndStep(export: true);
         if (runStart >= 0) read.Add((runStart, at - runStart));
         Interlocked.Increment(ref _scatteredUnits);
-        return new([.. steps], RowRanges.Of(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(read)), new Keeping([.. masks], [.. kept]));
+        return new(steps, RowRanges.Of(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(read)), new Keeping([.. masks], [.. kept]));
 
         void Room(int bits)
         {
@@ -1033,11 +1036,14 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
     /// <see cref="Keeping"/> kept, and those whose arrays have their rows last to first (the batches are in the file's order). Disposing
     /// it disposes the arrays still held.
     /// </summary>
-    private sealed class Decoded(IArrowArray[]?[] columns, int[] lengths, (long Start, int Count)[][] rows, bool[] filtered, bool[] turned) : IDisposable
+    private sealed class Decoded(IArrowArray[]?[] columns, int[] lengths, Func<(long Start, int Count)[][]> rows, bool[] filtered, bool[] turned) : IDisposable
     {
         public IArrowArray?[][] Columns { get; } = [.. columns.Select(c => (IArrowArray?[])c!)];
         public int[] Lengths { get; } = lengths;
-        public (long Start, int Count)[][] Rows { get; } = rows;
+
+        // (Made where they are asked for: of rows picked here and there they are as many as those.)
+        private (long Start, int Count)[][]? _rows;
+        public (long Start, int Count)[][] Rows => _rows ??= rows();
         public bool[] Filtered { get; } = filtered;
         public bool[] Turned { get; } = turned;
         public int Batches => Lengths.Length;
@@ -1488,7 +1494,7 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
     /// decoded by it lie beside the filter's. <see cref="Read"/> are the rows the plan reads; <see cref="Keeping"/> the rows kept
     /// among them, batch by batch, where it reads others too (null: the rows kept alone).
     /// </summary>
-    private sealed record KeptRows(Step[] Plan, RowRanges Read, Keeping? Keeping, int[] Batch);
+    private sealed record KeptRows(List<Step> Plan, RowRanges Read, Keeping? Keeping, int[] Batch);
 
     /// <summary>
     /// The plan of the rows the masks keep of the filter's batches (<paramref name="rows"/>, as <see cref="Decoded.Rows"/>;
@@ -1498,7 +1504,9 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
     /// </summary>
     private static KeptRows Kept((long Start, int Count)[][] rows, ulong[][] masks, int[] kept, bool gaps)
     {
-        List<Step> steps = [];
+        // (A step for each run and one for the gap before it; of gaps read with the runs around them far fewer.)
+        long runs = Runs(rows, masks, long.MaxValue);
+        List<Step> steps = new((int)Math.Min(gaps ? runs / 2 : 2 * (runs + rows.Length), int.MaxValue / 4));
         List<ulong[]> read = [];
         List<int> counts = [];
         List<(long Start, long Count)> ranges = [];
@@ -1563,7 +1571,7 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
             }
         }
         if (runStart >= 0) ranges.Add((runStart, passed - runStart));
-        return new([.. steps], RowRanges.Of(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(ranges)), gaps ? new Keeping([.. read], [.. counts]) : null, batch);
+        return new(steps, RowRanges.Of(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(ranges)), gaps ? new Keeping([.. read], [.. counts]) : null, batch);
     }
 
     /// <summary>
@@ -1572,7 +1580,8 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
     /// </summary>
     internal static RowRanges Selected((long Start, int Count)[][] rows, ulong[][] masks)
     {
-        List<(long Start, long Count)> kept = [];
+        // (As many as there are: a run that goes on in the next batch is two here.)
+        List<(long Start, long Count)> kept = new((int)Math.Min(Runs(rows, masks, long.MaxValue) + rows.Length, int.MaxValue / 2));
         for (int b = 0; b < rows.Length; b++)
         {
             int at = 0; // the batch's slot of the run's first row
@@ -1806,7 +1815,7 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
     /// </summary>
     private async Task<Decoded> DecodeColumnsAsync(ColumnSet set, int g, RowGroupChunks? chunks, IReadOnlyList<(long Start, long Count)>? ranges,
         bool parallel, CancellationToken cancellationToken, Keeping? keeping = null, bool[]? dictionaries = null, bool blocking = false,
-        Step[]? steps = null, IReadOnlyList<(long Start, long Count)>? nestedRows = null, Step[]? nestedSteps = null, bool turned = false)
+        List<Step>? steps = null, IReadOnlyList<(long Start, long Count)>? nestedRows = null, List<Step>? nestedSteps = null, bool turned = false)
     {
         RowGroup group = _file.Thrift.RowGroups[g];
         long rows = group.NumRows;
@@ -1886,7 +1895,7 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
             // Turned: the columns that hold the rows asked for alone (a mask over the others is of the file's order); written so where
             // every batch is reserved whole.
             bool[] turns = [.. filtered.Select(f => turned && (keeping is null || f))];
-            Turning turning = ranges is null || plan is Step[] ? Turning.Written : Turning.Afterwards;
+            Turning turning = ranges is null || plan is IReadOnlyCollection<Step> ? Turning.Written : Turning.Afterwards;
 
             if (parallel && set.Columns.Length > 1)
             {
@@ -1927,25 +1936,15 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
             }
 
             List<int> lengths = [];
-            List<(long Start, int Count)[]> runs = [];
             int length = 0;
-            long row = 0; // the row group's number of the step's first row
-            List<(long Start, int Count)> rowsOfBatch = [];
             foreach (var (read, n, export, _) in plan)
             {
-                if (read)
-                {
-                    rowsOfBatch.Add((row, n));
-                    length += n;
-                }
-                row += n;
+                if (read) length += n;
                 if (!export) continue;
                 lengths.Add(length);
-                runs.Add([.. rowsOfBatch]);
-                rowsOfBatch.Clear();
                 length = 0;
             }
-            return new Decoded(arrays, [.. lengths], [.. runs], filtered, turns);
+            return new Decoded(arrays, [.. lengths], () => RowsRead(plan), filtered, turns);
         }
         catch
         {
@@ -1958,6 +1957,23 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
             // A flat column's builder is its reader's: disposing twice is harmless.
             foreach (NativeColumnBuilder? builder in builders) builder?.Dispose();
             map?.Release();
+        }
+
+        // The runs of rows read into each batch, numbered in the row group.
+        static (long Start, int Count)[][] RowsRead(IEnumerable<Step> plan)
+        {
+            List<(long Start, int Count)[]> runs = [];
+            List<(long Start, int Count)> batch = [];
+            long row = 0;
+            foreach (var (read, n, export, _) in plan)
+            {
+                if (read) batch.Add((row, n));
+                row += n;
+                if (!export) continue;
+                runs.Add([.. batch]);
+                batch.Clear();
+            }
+            return [.. runs];
         }
 
         static void Dispose(IArrowArray[]? arrays)
@@ -2218,7 +2234,7 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
                 lengths.Add(n);
                 runs.Add([(row, n)]);
             }
-            return new Decoded(arrays, [.. lengths], [.. runs], new bool[set.Columns.Length], [.. set.Columns.Select(_ => turned)]);
+            return new Decoded(arrays, [.. lengths], () => [.. runs], new bool[set.Columns.Length], [.. set.Columns.Select(_ => turned)]);
         }
         finally
         {

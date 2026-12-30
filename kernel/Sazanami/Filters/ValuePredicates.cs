@@ -127,7 +127,7 @@ internal abstract class ValuePredicate
     private readonly struct ScalarCompareFactory(ValueStep value, CompareOp op, StoredScalar scalar, bool nullsEqual, IArrowType type) : INumericVisitor<ValuePredicate>
     {
         public ValuePredicate Visit<T>(bool floating) where T : unmanaged, INumber<T> => new NumberTestPredicate<T>((ValueStep<T>)value,
-            NumericTests.Compare(op, ValueTypes.Exact<T>(scalar, floating, $"a {type.Name} value"), floating), nullsEqual);
+            NumericTests.Compare(op, ValueTypes.Exact<T>(scalar, floating, type), floating), nullsEqual);
     }
 
     private readonly struct IsNullFactory(ValueStep value) : INumericVisitor<ValuePredicate>
@@ -140,7 +140,7 @@ internal abstract class ValuePredicate
         public ValuePredicate Visit<T>(bool floating) where T : unmanaged, INumber<T>
         {
             T[] typed = new T[values.Length];
-            for (int i = 0; i < typed.Length; i++) typed[i] = ValueTypes.Exact<T>(values[i], floating, $"a {type.Name} value");
+            for (int i = 0; i < typed.Length; i++) typed[i] = ValueTypes.Exact<T>(values[i], floating, type);
             return new NumberTestPredicate<T>((ValueStep<T>)value, new NumericInListTest<T>(typed), false);
         }
     }

@@ -1,6 +1,7 @@
 using System.Numerics;
 using Apache.Arrow;
 using Apache.Arrow.Types;
+using Kaminari.Sazanami.Filters;
 
 namespace Kaminari.Sazanami.Expressions;
 
@@ -84,26 +85,28 @@ internal static class ValueTypes
         var other => throw new ArgumentException($"{other.Name} values are not numbers."),
     };
 
-    /// <summary>A scalar as <typeparamref name="T"/>, exactly (else an error naming <paramref name="what"/>, the column or value it meets).</summary>
+    /// <summary>A scalar as <typeparamref name="T"/>, as which values of <paramref name="type"/> are stored, exactly; else an error that names the type, or the <paramref name="column"/> of it that the value meets.</summary>
     /// <exception cref="ArgumentException">The scalar is of another kind, or <typeparamref name="T"/> cannot hold it exactly.</exception>
-    public static T Exact<T>(StoredScalar value, bool floating, string what) where T : unmanaged, INumber<T>
+    public static T Exact<T>(StoredScalar value, bool floating, IArrowType type, FilterColumn? column = null) where T : unmanaged, INumber<T>
     {
         if (floating)
         {
-            if (value.Kind != StoredScalarKind.Float) throw new ArgumentException($"Floating {what} compares with a floating value, not {value}.");
+            if (value.Kind != StoredScalarKind.Float) throw new ArgumentException($"Floating {What()} compares with a floating value, not {value}.");
             T v = T.CreateSaturating(value.FloatValue);
             if (double.IsNaN(value.FloatValue) || double.CreateSaturating(v) == value.FloatValue) return v;
-            throw new ArgumentException($"{value} is not exactly a value of {what}.");
+            throw new ArgumentException($"{value} is not exactly a value of {What()}.");
         }
-        if (value.Kind != StoredScalarKind.Integer) throw new ArgumentException($"{what} compares with an integer value, not {value}.");
+        if (value.Kind != StoredScalarKind.Integer) throw new ArgumentException($"{What()} compares with an integer value, not {value}.");
         try
         {
             return T.CreateChecked(value.IntegerValue);
         }
         catch (OverflowException)
         {
-            throw new ArgumentException($"{value} is outside the values of {what}.");
+            throw new ArgumentException($"{value} is outside the values of {What()}.");
         }
+
+        string What() => column is null ? $"a {type.Name} value" : $"column '{column}' ({type.Name})";
     }
 
     /// <summary>Whether an array has null slots to look at (a validity bitmap and a null count).</summary>

@@ -53,7 +53,8 @@
 #                                  FORMAT=orc|ipc|avro|csv|json (time sql too; ORC=1: orc): the folder's files of that format instead, always from the
 #                                  files; all but ORC's are written beside the Parquet files on the first run
 #   run.sh time sql [text]         the queries of the file QUERIES, one a line (those that contain [text]), over the Parquet files of the folder TABLES, each a
-#                                  table of its name, held in memory (FILES=1: from the files), in the order its file says (ORDER=<columns>: in that of those it has); MERGE=0: no join merges its sides; AHEAD, ABYTES: EngineOptions.MergeAhead and AheadBytes; T, SECS and plan as for tpch
+#                                  table of its name, held in memory (FILES=1: from the files), in the order its file says (ORDER=<columns>: in that of those it has); MERGE=0: no join merges its sides; AHEAD, ABYTES: EngineOptions.MergeAhead and AheadBytes; T, SECS and plan as for tpch; ALLOC=1 (tpch too):
+#                                  what a run allocates on the managed heap
 #   run.sh time snappy [pages]    the Snappy decoder alone over the pages three writers stored (ours, DuckDB, Polars; made on the
 #                                  first run, ours from the file of `time ord`: run that first), beside Snappier's and, on the JIT
 #                                  only, any class Snappy* dropped into $INAZUMA_BENCH/src; DEC: the decoders named so; PASSES: so

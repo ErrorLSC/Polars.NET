@@ -360,7 +360,7 @@ internal sealed unsafe class FilterProgram
 
     /// <summary>A value as the column's element type, exactly (else an error).</summary>
     private static T Scalar<T>(FilterColumn column, StoredScalar value, bool floating) where T : unmanaged, INumber<T> =>
-        ValueTypes.Exact<T>(value, floating, $"column '{column}' ({column.Type.Name})");
+        ValueTypes.Exact<T>(value, floating, column.Type, column);
 
     private readonly struct NaNFactory : INumericVisitor<LeafTest>
     {

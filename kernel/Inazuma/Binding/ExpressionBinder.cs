@@ -548,7 +548,7 @@ internal sealed partial class ExpressionBinder(List<string> unsupported)
     {
         public byte[] Visit<T>(bool floating) where T : unmanaged, INumber<T>
         {
-            T stored = ValueTypes.Exact<T>(value, floating, $"a {type.Name} value");
+            T stored = ValueTypes.Exact<T>(value, floating, type);
             return [.. MemoryMarshal.AsBytes(new ReadOnlySpan<T>(in stored))];
         }
     }
