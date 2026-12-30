@@ -207,6 +207,26 @@ public static class ArrowOrder
             new(type, 1, 0, 0, [ArrowBuffer.Empty, new ArrowBuffer((byte[])[0, 0, 0, 0, .. BitConverter.GetBytes(bytes.Length)]), new ArrowBuffer(bytes.ToArray())]);
     }
 
+    /// <summary>An array of two values kept as <see cref="Column.Keep"/> keeps them (null for a null), of a type that is no dictionary: texts and binaries with 32-bit offsets, others in their own type.</summary>
+    internal static IArrowArray OfKept(IArrowType type, byte[]? first, byte[]? second)
+    {
+        int nulls = (first is null ? 1 : 0) + (second is null ? 1 : 0);
+        var validity = new ArrowBuffer((byte[])[(byte)((first is null ? 0 : 1) | (second is null ? 0 : 2))]);
+        byte[] a = first ?? [], b = second ?? [];
+        ArrayData data = type switch
+        {
+            StringType or LargeStringType or StringViewType => Offsets(StringType.Default),
+            BinaryType or LargeBinaryType or BinaryViewType => Offsets(BinaryType.Default),
+            BooleanType => new(type, 2, nulls, 0, [validity, new ArrowBuffer((byte[])[(byte)((a is [1] ? 1 : 0) | (b is [1] ? 2 : 0))])]),
+            _ => new(type, 2, nulls, 0, [validity, new ArrowBuffer((byte[])[.. a, .. first is null ? new byte[b.Length] : [], .. b, .. second is null ? new byte[a.Length] : []])]),
+        };
+        if (nulls == 2 && data.DataType is not (StringType or BinaryType or BooleanType)) data.Buffers[1] = new ArrowBuffer(new byte[2 * 32]); // (no width is wider)
+        return ArrowArrayFactory.BuildArray(data);
+
+        ArrayData Offsets(IArrowType kind) =>
+            new(kind, 2, nulls, 0, [validity, new ArrowBuffer((byte[])[0, 0, 0, 0, .. BitConverter.GetBytes(a.Length), .. BitConverter.GetBytes(a.Length + b.Length)]), new ArrowBuffer((byte[])[.. a, .. b])]);
+    }
+
     /// <summary>
     /// The keys' columns. Each finds the addresses of its buffers once, here, and reads rows by them: those of native memory
     /// (<see cref="INativeMemory"/>) as they are, the others through <paramref name="pins"/> where given (which must then outlive the

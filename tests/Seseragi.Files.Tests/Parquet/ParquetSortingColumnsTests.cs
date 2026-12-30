@@ -575,6 +575,109 @@ public sealed class ParquetSortingColumnsTests
     }
 
     // ------------------------------------------------------------------
+    // What a file says of the order of all its rows
+    // ------------------------------------------------------------------
+
+    private static readonly ParquetSortingColumn[] TwoKeys = [Asc("a", nullsFirst: true), Desc("b")];
+
+    private static byte[] Marked(IArrowArray a, IArrowArray b, bool sorts = true, IReadOnlyDictionary<string, string>? metadata = null) =>
+        Write(SchemaOf(("a", a.Data.DataType), ("b", b.Data.DataType)), new ParquetWriteOptions { SortingColumns = TwoKeys, SortsTheFile = sorts, Metadata = metadata },
+            [.. Enumerable.Range(0, a.Length).Select(i => (IArrowArray[])[ArrowArrayFactory.Slice(a, i, 1), ArrowArrayFactory.Slice(b, i, 1)])]);
+
+    /// <summary>Where row groups meet at equal values of the first key the file's own word alone tells of the second.</summary>
+    [Fact]
+    public void AFileSortedThroughout_SaysSo_ByAllItsKeys()
+    {
+        byte[] plain = Marked(Longs(1, 1, 1), Strings("c", "b", null), sorts: false), marked = Marked(Longs(1, 1, 1), Strings("c", "b", null));
+        Assert.Equal(TwoKeys[..1], ParquetMetadata.FromFile(plain).FileOrder);
+        ParquetMetadata file = ParquetMetadata.FromFile(marked);
+        Assert.Equal(TwoKeys, file.FileOrder);
+        Assert.Equal(("1", "c", "1", null), Edges(file));
+        // Nulls at both ends, and values without a length.
+        Assert.Equal((null, "", null, null), Edges(ParquetMetadata.FromFile(Marked(Longs(null, null), Strings("", null)))));
+        // Rows none of which tell it: no rows, no word.
+        Assert.Empty(ParquetMetadata.FromFile(Marked(Longs(), Strings())).FileOrder);
+
+        static (string?, string?, string?, string?) Edges(ParquetMetadata file)
+        {
+            var (first, last) = file.Thrift!.OrderMark!;
+            return (Of(first!, 0), Of(first!, 1), Of(last!, 0), Of(last!, 1));
+        }
+
+        static string? Of(RecordBatch row, int key) => row.Column(key).IsNull(0) ? null : row.Column(key) is Int64Array numbers ? numbers.GetValue(0).ToString() : ((StringArray)row.Column(key)).GetString(0);
+    }
+
+    /// <summary>A mark carried into another file, as pyarrow carries a file's metadata, says nothing there; nor one that is damaged.</summary>
+    [Fact]
+    public void TheWordOfAnotherFile_IsNotBelieved()
+    {
+        ParquetMetadata file = ParquetMetadata.FromFile(Marked(Longs(1, 1), Strings("b", "a")));
+        KeyValue mark = Assert.Single(file.Thrift!.KeyValueMetadata!, static kv => kv.Key == Kaminari.Seseragi.Files.Parquet.Writing.FileOrderMark.Key);
+        // Given to our writer it is not written.
+        ParquetMetadata copied = ParquetMetadata.FromFile(Marked(Longs(1, 1), Strings("a", "b"), sorts: false, metadata: new Dictionary<string, string> { [mark.Key] = mark.Value!, ["mine"] = "kept" }));
+        Assert.Equal(TwoKeys[..1], copied.FileOrder);
+        Assert.Contains(copied.Thrift!.KeyValueMetadata!, static kv => kv is { Key: "mine", Value: "kept" });
+        Assert.NotNull(With(file.CreatedBy, 2, mark.Value!).OrderMark);
+        Assert.Null(With("parquet-cpp-arrow version 26.0.1", 2, mark.Value!).OrderMark);
+        Assert.Null(With(null, 2, mark.Value!).OrderMark);
+        Assert.Null(With(file.CreatedBy, 3, mark.Value!).OrderMark);
+        Assert.Null(With(file.CreatedBy, 2, mark.Value![..^40]).OrderMark);
+        Assert.Null(With(file.CreatedBy, 2, mark.Value!.Replace("1;2;", "1;2;!")).OrderMark);
+        Assert.Null(With(file.CreatedBy, 2, "2;" + mark.Value![2..]).OrderMark);
+
+        FileMetaData With(string? createdBy, long rows, string value) => new()
+        {
+            Version = 2, Schema = file.Thrift!.Schema, NumRows = rows, RowGroups = file.Thrift.RowGroups, CreatedBy = createdBy, KeyValueMetadata = [new KeyValue(mark.Key, value)],
+        };
+    }
+
+    /// <summary>Files follow each other by all keys of their first and last rows; those that do not leave the dataset without an order.</summary>
+    [Theory]
+    [InlineData("c", "b", 2)] // tied by the first key, in order by the second
+    [InlineData("b", "b", 2)]
+    [InlineData("b", "c", 0)]
+    public void FilesThatMeetAtOneValue_AreComparedByTheNextKey(string last, string first, int keys)
+    {
+        var store = new MemoryFileStore();
+        store.Add("d/0.parquet", Marked(Longs(1, 5), Strings("x", last)));
+        store.Add("d/1.parquet", Marked(Longs(5, 7), Strings(first, "a")));
+        using ParquetDataset dataset = ParquetDataset.Open("d/", new ParquetDatasetOptions { Store = store });
+        Assert.Equal(TwoKeys[..keys], dataset.CheckedOrder);
+    }
+
+    /// <summary>Every type that has an order keeps its first and last values.</summary>
+    [Fact]
+    public void EveryTypeWithAnOrder_TellsItsEdges()
+    {
+        using RecordBatch wide = ParquetWriteData.Wide(5, 40);
+        int told = 0;
+        foreach (Field field in wide.Schema.FieldsList.Where(static f => Kaminari.Sazanami.Ordering.ArrowOrder.CanOrder(f.DataType)))
+        {
+            IArrowArray column = wide.Column(field.Name);
+            for (int row = 0; row + 1 < column.Length; row += 7)
+            {
+                // Two rows in the order they compare.
+                IArrowArray x = ArrowArrayFactory.Slice(column, row, 1), y = ArrowArrayFactory.Slice(column, row + 1, 1);
+                Kaminari.Sazanami.Ordering.SortKey[] order = [new()];
+                int sign = Kaminari.Sazanami.Ordering.ArrowOrder.Compare([new(x)], 0, [new(y)], 0, order, out _);
+                byte[] Of(IArrowArray one) => Write(new([field], null), new ParquetWriteOptions { SortingColumns = [Asc(field.Name)], SortsTheFile = true }, [one]);
+                ParquetSortingColumn[] key = [Asc(field.Name)];
+                try
+                {
+                    var (a, b) = (ParquetMetadata.FromFile(Of(x)).Thrift!.OrderMark, ParquetMetadata.FromFile(Of(y)).Thrift!.OrderMark);
+                    Assert.Equal(Math.Sign(sign), Math.Sign(Kaminari.Seseragi.Files.Parquet.Writing.FileOrderMark.Between(a, b, key)!.Value));
+                    told++;
+                }
+                catch (ArgumentException)
+                {
+                    break; // (a type Parquet has no order for)
+                }
+            }
+        }
+        Assert.True(told > 50, $"{told} compared");
+    }
+
+    // ------------------------------------------------------------------
     // Dataset files
     // ------------------------------------------------------------------
 

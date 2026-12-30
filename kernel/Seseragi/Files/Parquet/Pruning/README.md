@@ -52,6 +52,9 @@ A row group's `sorting_columns` name column chunks by ordinal; a declaration nam
 leaf twice reads as none. The footer proves the whole file sorted by a declared prefix when every row group holding
 rows declares the same keys and, at each boundary between row groups, the first key's bounds (and null counts, where
 the key puts its nulls) are in order: strictly everywhere for the whole declaration, else for the first key alone.
+A file this library wrote sorted throughout says so itself (`Writing/FileOrderMark`) and needs no such proof. The mark
+is believed only in the file it was written for (its `created_by` and its number of rows): pyarrow carries a file's
+metadata into the files written of its rows, in whatever order they are then.
 
 ## The files
 

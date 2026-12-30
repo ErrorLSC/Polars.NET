@@ -91,6 +91,7 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
     private ParquetMetadata? _metadata;
     private readonly SortingKeys? _sorting;       // the order every row group declares
     private readonly OrderCheck? _orderCheck;     // checks the rows follow it (VerifySortingColumns)
+    private readonly RowEdges? _edges;            // the first and the last row's keys, where the whole file is in that order and may tell them
 
     private ParquetWriter(Stream stream, WritePlan plan, bool leaveOpen, BatchOwnership ownership)
     {
@@ -114,6 +115,8 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
             _encryptor = FileEncryptor.Create(encryption, _paths);
             _footer.EnableEncryption();
         }
+        // (A key column of an encrypted file tells no value outside of its own pages.)
+        if (_sorting is not null && options.SortsTheFile && _encryptor is null) _edges = RowEdges.Of(_sorting, Schema);
         (_columns, _shredders) = NewColumns();
         _startOrder = [.. Enumerable.Range(0, _plans.Length)];
         _ticksPerRow = new double[_plans.Length];
@@ -164,7 +167,7 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
             List<KeyValue> keyValues = [];
             if (options.StoreArrowSchema)
                 keyValues.Add(new KeyValue(Parquet.Schema.ArrowMapping.ArrowSchemaKey, Convert.ToBase64String(ArrowSchemaMessage(StoredSchema(schema, options.MapColumns)))));
-            if (options.Metadata is { } metadata) keyValues.AddRange(metadata.Select(kv => new KeyValue(kv.Key, kv.Value)));
+            if (options.Metadata is { } metadata) keyValues.AddRange(metadata.Where(static kv => kv.Key != FileOrderMark.Key).Select(kv => new KeyValue(kv.Key, kv.Value)));
             KeyValues = keyValues.Count > 0 ? [.. keyValues] : null;
         }
 
@@ -233,6 +236,7 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
         FreeBloomFilters();
         _footer.Dispose();
         _orderCheck?.Dispose();
+        _edges?.Dispose();
     }
 
     /// <summary>Frees the bitsets of the Bloom filters taken from the chunks laid out (written, or the file given up).</summary>
@@ -770,6 +774,7 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
     {
         CheckWritable();
         CheckBatch(batch, start, count);
+        _edges?.Add(batch, start, count);
         try
         {
             CheckRun? checking = null;
@@ -1112,6 +1117,7 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
         RecordBatch batch = taken.Batch;
         CheckWritable();
         CheckBatch(batch, 0, batch.Length);
+        _edges?.Add(batch, 0, batch.Length);
         try
         {
             CheckRun? checking = null;
@@ -2007,7 +2013,7 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
             // The footer's bytes go to native memory (the scratch is copied out before any await).
             ThriftCompactWriter thrift = ThriftCompactWriter.ThreadScratch();
             FileEncryptor? encryptor = _encryptor;
-            _footer.WriteFooter(thrift, _elements, _totalRows, _columns.Length, _keyValues, CreatedBy, _sorting?.Thrift,
+            _footer.WriteFooter(thrift, _elements, _totalRows, _columns.Length, _sorting is not null && _options.SortsTheFile && _totalRows > 0 ? [.. _keyValues ?? [], FileOrderMark.Of(_totalRows, _edges)] : _keyValues, CreatedBy, _sorting?.Thrift,
                 encryptor is { PlaintextFooter: true } ? encryptor.Algorithm : null,
                 encryptor is null ? null : (g, c) => encryptor.ForChunk(_paths[c], g, c));
             // An encrypted file's plaintext footer is signed (PAR1), an encrypted one follows its crypto metadata (PARE).
@@ -2038,8 +2044,11 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
         }
     }
 
+    /// <summary>The writer's name in <c>created_by</c>.</summary>
+    internal const string Application = "seseragi";
+
     /// <summary>The writer's name and version, as readers parse it (<c>app version x.y.z</c>).</summary>
-    private static readonly string CreatedBy = $"seseragi version {typeof(ParquetWriter).Assembly.GetName().Version?.ToString(3) ?? "0.0.0"}";
+    private static readonly string CreatedBy = $"{Application} version {typeof(ParquetWriter).Assembly.GetName().Version?.ToString(3) ?? "0.0.0"}";
 
     /// <summary>
     /// The Arrow schema stored with the file: the columns written as MAP groups (<see cref="ParquetWriteOptions.MapColumns"/>,

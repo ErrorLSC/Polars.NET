@@ -18,6 +18,7 @@ rows; everything here is internal.
 | Rows of a nested column as levels and positions of the values present | `Shredder.Shred` (`Validate` refuses nulls in non-nullable nodes first) |
 | At most how much rows add to a chunk, before they are encoded | `ColumnGrowth.Measure`, then `ColumnWriter.GrowthBound` |
 | The order the row groups declare (`sorting_columns`) and the columns that check it | `SortingKeys.Of` |
+| What a file says of the order of all its rows, with its first and last row's keys (written for the engine's sorted queries), and when it is believed | `FileOrderMark`, `RowEdges` |
 | A variant column's layout and rows checked | `VariantColumns.CheckLayout`, `VariantColumns.CheckRows` |
 | A chunk's Bloom filter | `BloomBuilder` (`Add` a value's PLAIN bytes, `Finish`) |
 | String and binary bounds cut short | `BoundTruncation` |
@@ -131,4 +132,5 @@ sealed into `encrypted_column_metadata` with its column's key, or without statis
 | `BloomBuilder.cs` | `BloomBuilder` |
 | `FooterBuilder.cs` | `FooterBuilder` |
 | `SortingKeys.cs` | `SortingKeys` |
+| `FileOrderMark.cs` | `FileOrderMark`, `RowEdges` |
 | `VariantColumns.cs` | `VariantColumns` |

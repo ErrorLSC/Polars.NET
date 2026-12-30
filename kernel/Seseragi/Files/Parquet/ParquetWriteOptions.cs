@@ -174,6 +174,12 @@ public sealed record ParquetWriteOptions
     internal long InFlightBytes { get; init; } = 256L << 20;
 
     /// <summary>
+    /// Whether the rows of the whole file come in the order <see cref="SortingColumns"/> declares of each row group, by whoever writes them (a query sorted by the engine): the file then
+    /// says so, and from which values to which (<see cref="Writing.FileOrderMark"/>).
+    /// </summary>
+    internal bool SortsTheFile { get; init; }
+
+    /// <summary>
     /// Columns that are lists of key/value structs (the shape engines without a map type hold maps
     /// in) to be written as Parquet MAP groups, keys required: their paths as the writer names columns in its
     /// messages (struct fields joined by '.', a list's element as <c>[]</c>, a map's key and value as <c>.key</c> /

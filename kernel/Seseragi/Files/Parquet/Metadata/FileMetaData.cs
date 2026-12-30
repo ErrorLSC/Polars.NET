@@ -18,6 +18,11 @@ internal sealed class FileMetaData
     public required RowGroup[] RowGroups { get; init; }
     public KeyValue[]? KeyValueMetadata { get; init; }
     public string? CreatedBy { get; init; }
+
+    /// <summary>What the file says of the order of all its rows; null where it says nothing, or what it says is another file's.</summary>
+    public Writing.FileOrderMark? OrderMark => (_orderMark ??= Tuple.Create(Writing.FileOrderMark.Read(this))).Item1;
+
+    private Tuple<Writing.FileOrderMark?>? _orderMark;
     public ColumnOrder[]? ColumnOrders { get; init; }
     public EncryptionAlgorithm? EncryptionAlgorithm { get; init; }
     public byte[]? FooterSigningKeyMetadata { get; init; }

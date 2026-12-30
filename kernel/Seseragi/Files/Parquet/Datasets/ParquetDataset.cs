@@ -186,7 +186,8 @@ public sealed class ParquetDataset : IDisposable, IAsyncDisposable
     /// themselves and that the check reads in every row group (it fails the read where a row group's rows do not
     /// follow them), up to the first that a partition column of its name stands in for (the dataset's column is then no
     /// column of the file). Of several: the leading keys that is so of in each (files without rows aside), held in the dataset's
-    /// type, where each file's rows come behind those of the file before it by their statistics on the first key; where
+    /// type, where each file's rows come behind those of the file before it: by the first and last rows the files tell
+    /// (<see cref="Writing.FileOrderMark"/>), else by their statistics on the first key, and where
     /// two files tie there, that key alone. Empty where columns are given, or matched by field id or without case (they are
     /// not the files' own), of files not listed in that order, and of more than <see cref="ParquetDatasetStatistics.MostFooters"/>.
     /// </summary>
@@ -229,7 +230,9 @@ public sealed class ParquetDataset : IDisposable, IAsyncDisposable
                     keys = keys is null ? own : [.. keys.Zip(own).TakeWhile(static k => k.First.Equals(k.Second)).Select(static k => k.First)];
                     if (keys.Length > 0 && before is not null)
                     {
-                        keys = Pruning.SortOrders.Between(before.Thrift!, footer.Thrift, keys[0]) switch
+                        // (Of files that tell their first and last rows all keys are compared.)
+                        int? marked = Writing.FileOrderMark.Between(before.Thrift!.OrderMark, footer.Thrift.OrderMark, keys);
+                        keys = marked is not null ? marked <= 0 ? keys : [] : Pruning.SortOrders.Between(before.Thrift!, footer.Thrift, keys[0]) switch
                         {
                             < 0 => keys,
                             0 => keys[..1],

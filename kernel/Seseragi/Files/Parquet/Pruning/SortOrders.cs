@@ -41,7 +41,7 @@ internal static class SortOrders
     /// other in that order by their statistics: at each boundary the first key's values are ordered (the last row
     /// group's bounds against the next one's, which truncated bounds keep sound), nulls where the key puts them. Where
     /// the first key orders every boundary strictly, the declaration holds whole; where a boundary ties, only the
-    /// first key does. Statistics or null counts missing, a float key whose NaN count is not known to be 0, or a key
+    /// first key does. A file this library wrote in order throughout says so (<see cref="Writing.FileOrderMark"/>), and is asked nothing else. Statistics or null counts missing, a float key whose NaN count is not known to be 0, or a key
     /// type without an order the statistics model prove nothing.
     /// </summary>
     public static ParquetSortingColumn[] Proven(FileMetaData meta)
@@ -64,6 +64,9 @@ internal static class SortOrders
         {
             if (group.SortingColumns is not { } other || !other.AsSpan().SequenceEqual(first)) return [];
         }
+
+        // (A file whose writer sorted all its rows says so.)
+        if (meta.OrderMark is not null) return declared;
 
         SortingColumn key = first[0];
         SchemaNode leaf = tree.Leaves[key.ColumnIndex];
