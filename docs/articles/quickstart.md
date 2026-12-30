@@ -179,7 +179,7 @@ var windowDf = df.AsQueryable(data)
     .Select(r => new {
         r.City,
         r.Temperature,
-        Temp_Diff = r.Temperature - r.Temperature.Over(r.City).Average()
+        Temp_Diff = r.Temperature - r.Temperature.Average().Over(r.City)
     })
     .ToDataFrame();
 ```
