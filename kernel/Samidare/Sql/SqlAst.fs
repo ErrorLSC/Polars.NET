@@ -16,7 +16,8 @@ open System
 /// `struct_pack(a := 1)`, `struct_insert(s, b := 2)`, `STRUCT(a INTEGER)` in a cast, which pairs fields by name; `s[1]`, a
 /// field by its place; `list_zip(a, n := b, ...)`, whose structs' fields are named as the lists are (`:=`, else a column's name,
 /// else `f1`, `f2`, ... by the place); `UNNEST(a, b)` in FROM and `unnest(a), unnest(b)` in SELECT, lists side by side; `range(1, 9, 2)`
-/// and `generate_series(1, 9, 2)` in FROM, BIGINTs or `type := INTEGER`, and of dates by days, months or years (`range(d, e, INTERVAL 1 MONTH)`), DATEs (DuckDB: timestamps), each month worked out from the start; the alias of a series or of UNNEST names its one column too (`SELECT g FROM range(3) g`, as PostgreSQL has it); `DISTINCT ON (a)`; of two
+/// and `generate_series(1, 9, 2)` in FROM, BIGINTs or `type := INTEGER`, and of dates by days, months or years (`range(d, e, INTERVAL 1 MONTH)`), DATEs (DuckDB: timestamps), each month worked out from the start; the alias of a series or of UNNEST names its one column too (`SELECT g FROM range(3) g`, as PostgreSQL has it); `DISTINCT ON (a)`; `x = ANY (list)` and `x > ALL (list)`; `UNION BY NAME`;
+/// `FROM t` without SELECT, or before it; `TABLE t`; `* RENAME (a AS b)`; `1_000`, `0xFF`, `0o17`, `0b101`; `FILTER (condition)`; of two
 /// lists, `a && b` (list_has_any), `a @> b` and `b <@ a` (list_has_all).
 [<RequireQualifiedAccess>]
 type internal SqlDialect =
@@ -246,6 +247,8 @@ and internal SqlQuery =
       OrderBy: SqlOrderItem list
       /// `LIMIT n` or `FETCH FIRST n ROWS ONLY`.
       Limit: SqlExpr option
+      /// `FETCH FIRST n ROWS WITH TIES`: with the rows behind them that the ORDER BY does not tell from the last.
+      Ties: bool
       Offset: SqlExpr option
       Span: SqlSpan }
 
@@ -257,6 +260,8 @@ and internal SqlCommonTable =
 
 and [<RequireQualifiedAccess>] internal SqlSetOp =
     | Union
+    /// `UNION [ALL] BY NAME`: the columns of one name are one, in whatever places; a side without it has NULLs there.
+    | UnionByName
     | Intersect
     | Except
 
@@ -290,10 +295,14 @@ and [<RequireQualifiedAccess>] internal SqlSelectItem =
     /// `*` (no qualifier), `t.*`, or a struct's fields `s.*`.
     | Wildcard of qualifier: SqlName option * changes: SqlStarChanges * span: SqlSpan
 
-/// What is written behind a star: `* EXCLUDE (a, b)` leaves columns out, `* REPLACE (a + 1 AS a)` gives others in their places.
+/// What is written behind a star: `* EXCLUDE (a, b)` leaves columns out, `* REPLACE (a + 1 AS a)` gives others in their places,
+/// `* RENAME (a AS b)` gives them other names.
 and internal SqlStarChanges =
     { Exclude: SqlIdentifier list
-      Replace: (SqlExpr * SqlIdentifier) list }
+      Replace: (SqlExpr * SqlIdentifier) list
+      Rename: (SqlIdentifier * SqlIdentifier) list }
+
+    static member None = { Exclude = []; Replace = []; Rename = [] }
 
 /// A GROUP BY element.
 and [<RequireQualifiedAccess>] internal SqlGroupingItem =

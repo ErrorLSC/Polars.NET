@@ -226,6 +226,7 @@ module internal SqlParser =
         member this.StartsQuery(ahead: int) =
             // VALUES is a query only before its first row's parenthesis (otherwise a name).
             let opens (k: int) = this.IsWord("SELECT", k) || this.IsWord("WITH", k) || (this.IsWord("VALUES", k) && this.IsSymbol("(", k + 1)) || this.StartsUnpivot k || this.StartsPivot k
+                                     || not dialect.IsSpark && (this.IsWord("FROM", k) || this.StartsTable k)
             if opens ahead then true
             elif this.IsSymbol("(", ahead) then
                 let mutable k = ahead
@@ -269,6 +270,7 @@ module internal SqlParser =
                     else this.CommaList(fun () -> this.OrderItem())
                 else []
             let mutable limit = None
+            let mutable ties = false
             let mutable offset = None
             if this.AcceptWord "LIMIT" then
                 limit <- Some(this.Expression())
@@ -281,9 +283,14 @@ module internal SqlParser =
                     if not (this.AcceptWord "FIRST" || this.AcceptWord "NEXT") then this.Expected("FIRST or NEXT", "after FETCH")
                     limit <- Some(if this.IsWord "ROWS" || this.IsWord "ROW" then { Kind = SqlExprKind.Literal(SqlLiteral.Integer "1"); Span = this.Peek.Span } else this.Expression())
                     if not (this.AcceptWord "ROWS" || this.AcceptWord "ROW") then this.Expected("ROWS", "in FETCH FIRST n ROWS ONLY")
-                    this.ExpectWord("ONLY", "in FETCH FIRST n ROWS ONLY")
+                    if this.IsWord "WITH" && this.IsWord("TIES", 1) then
+                        let place = this.Advance().Span
+                        this.Advance() |> ignore
+                        if orderBy.IsEmpty then this.Fail("WITH TIES needs an ORDER BY, which says what rows are tied", place, "Write ORDER BY before FETCH, or ROWS ONLY.")
+                        ties <- true
+                    elif not (this.AcceptWord "ONLY") then this.Expected("ONLY or WITH TIES", "in FETCH FIRST n ROWS ONLY")
             this.Leave()
-            { With = ctes; Recursive = recursive; Body = body; OrderBy = orderBy; Limit = limit; Offset = offset; Span = this.SpanFrom start }
+            { With = ctes; Recursive = recursive; Body = body; OrderBy = orderBy; Limit = limit; Ties = ties; Offset = offset; Span = this.SpanFrom start }
 
         member this.CommonTable() : SqlCommonTable =
             let start = this.Peek.Span.Start
@@ -292,6 +299,11 @@ module internal SqlParser =
                 if this.IsSymbol "(" then this.Parenthesized(fun () -> this.CommaList(fun () -> this.Identifier "in the column list of a common table expression"))
                 else []
             this.ExpectWord("AS", $"after the name of the common table expression {name.Text}")
+            // (How its rows are kept is up to the plan, whatever is written here: they are the same.)
+            if this.IsWord "MATERIALIZED" then this.Advance() |> ignore
+            elif this.IsWord "NOT" && this.IsWord("MATERIALIZED", 1) then
+                this.Advance() |> ignore
+                this.Advance() |> ignore
             let query = this.Parenthesized(fun () -> this.Query())
             { Name = name; Columns = columns; Query = query; Span = this.SpanFrom start }
 
@@ -308,6 +320,12 @@ module internal SqlParser =
                 match op with
                 | Some op ->
                     let all = this.SetQuantifier()
+                    let op =
+                        if op = SqlSetOp.Union && this.IsWord "BY" && this.IsWord("NAME", 1) then
+                            this.Advance() |> ignore
+                            this.Advance() |> ignore
+                            SqlSetOp.UnionByName
+                        else op
                     let right = this.IntersectTerm()
                     left <- SqlQueryBody.SetOperation(op, all, left, right, this.SpanFrom start)
                 | None -> go <- false
@@ -329,7 +347,7 @@ module internal SqlParser =
                 false
 
         member this.QueryPrimary() : SqlQueryBody =
-            if this.IsWord "SELECT" then SqlQueryBody.Select(this.Select())
+            if this.IsWord "SELECT" || (this.IsWord "FROM" && not dialect.IsSpark) then SqlQueryBody.Select(this.Select())
             elif this.IsWord "VALUES" && this.IsSymbol("(", 1) then
                 let start = this.Advance().Span.Start
                 let rows = this.CommaList(fun () -> this.Parenthesized(fun () -> this.CommaList(fun () -> this.Expression())))
@@ -337,7 +355,14 @@ module internal SqlParser =
             elif this.IsSymbol "(" then SqlQueryBody.Nested(this.Parenthesized(fun () -> this.Query()))
             elif this.StartsUnpivot 0 then this.UnpivotStatement()
             elif this.StartsPivot 0 then this.PivotStatement()
+            elif this.StartsTable 0 && not dialect.IsSpark then
+                this.Advance() |> ignore
+                let name = this.Name "of a table after TABLE"
+                this.EveryColumnOf(SqlTableRef.Table(name, None, { name.Head.Span with Length = (List.last name).Span.End - name.Head.Span.Start }))
             else this.Expected("SELECT", "to start a query")
+
+        /// Whether `TABLE t` comes `ahead`: SELECT * FROM t (the word alone is a name).
+        member this.StartsTable(ahead: int) = this.IsWord("TABLE", ahead) && this.AtName(ahead + 1)
 
         /// Whether UNPIVOT comes `ahead` as the first word of a statement: a table follows (the word alone is a name).
         member this.StartsUnpivot(ahead: int) = this.IsWord("UNPIVOT", ahead) && (this.AtName(ahead + 1) || this.IsSymbol("(", ahead + 1))
@@ -369,7 +394,7 @@ module internal SqlParser =
         /// SELECT * FROM a table.
         member this.EveryColumnOf(table: SqlTableRef) : SqlQueryBody =
             SqlQueryBody.Select
-                { Distinct = false; DistinctOn = []; Items = [ SqlSelectItem.Wildcard(None, { Exclude = []; Replace = [] }, table.Span) ]; From = [ table ]; Where = None
+                { Distinct = false; DistinctOn = []; Items = [ SqlSelectItem.Wildcard(None, SqlStarChanges.None, table.Span) ]; From = [ table ]; Where = None
                   GroupBy = []; Having = None; Windows = []; Qualify = None; Span = table.Span }
 
         /// Whether PIVOT comes `ahead` as the first word of a statement: a table follows (the word alone is a name).
@@ -435,6 +460,7 @@ module internal SqlParser =
                 this.Advance() |> ignore
                 let changes = this.StarChanges()
                 if not changes.Replace.IsEmpty then this.Fail("REPLACE is not supported in UNPIVOT", this.SpanFrom start, "Name the columns, and write the value in place of the column: jan * 2 AS 'jan'.")
+                if not changes.Rename.IsEmpty then this.Fail("RENAME is not supported in UNPIVOT", this.SpanFrom start, "Name the columns, each with the name its values go by: jan AS 'January'.")
                 SqlUnpivotItem.Star(changes, this.SpanFrom start)
             else
                 // `(a, b)`: values of several columns.
@@ -487,11 +513,15 @@ module internal SqlParser =
                 let alias = this.Alias "for the rows of UNPIVOT"
                 this.Turned(SqlTableRef.Unpivot(source, unpivot, alias, this.SpanFrom start), start)
 
+        /// `SELECT ... FROM ...`, also `FROM ... SELECT ...`, and `FROM ...` alone, which is SELECT * of it.
         member this.Select() : SqlSelect =
             let start = this.Peek.Span.Start
-            this.ExpectWord("SELECT", "")
+            let leading = if this.AcceptWord "FROM" then this.CommaList(fun () -> this.TableReference()) else []
+            let every = if not leading.IsEmpty && not (this.IsWord "SELECT") then Some(this.SpanFrom start) else None
+            if every.IsNone then this.ExpectWord("SELECT", "")
             let distinct =
-                if this.AcceptWord "DISTINCT" then true
+                if every.IsSome then false
+                elif this.AcceptWord "DISTINCT" then true
                 else
                     this.AcceptWord "ALL" |> ignore
                     false
@@ -500,8 +530,11 @@ module internal SqlParser =
                     this.Advance() |> ignore
                     this.Parenthesized(fun () -> this.CommaList(fun () -> this.Expression()))
                 else []
-            let items = this.CommaList(fun () -> this.SelectItem())
-            let from = if this.AcceptWord "FROM" then this.CommaList(fun () -> this.TableReference()) else []
+            let items =
+                match every with
+                | Some span -> [ SqlSelectItem.Wildcard(None, SqlStarChanges.None, span) ]
+                | None -> this.CommaList(fun () -> this.SelectItem())
+            let from = if leading.IsEmpty && this.AcceptWord "FROM" then this.CommaList(fun () -> this.TableReference()) else leading
             let where = if this.AcceptWord "WHERE" then Some(this.Expression()) else None
             let groupBy =
                 if this.AcceptWord "GROUP" then
@@ -549,7 +582,7 @@ module internal SqlParser =
                         else None
                     SqlSelectItem.Expr(expr, alias)
 
-        /// `EXCLUDE (a, b)`, `EXCLUDE a` and `REPLACE (e AS a)` behind a star, either or both, in this order.
+        /// `EXCLUDE (a, b)`, `EXCLUDE a`, `REPLACE (e AS a)` and `RENAME (a AS b)` behind a star, any of them, in this order.
         member this.StarChanges() : SqlStarChanges =
             let excluded =
                 if this.AcceptWord "EXCLUDE" then
@@ -565,12 +598,20 @@ module internal SqlParser =
                             this.ExpectWord("AS", "and the name of the column the value takes the place of")
                             value, this.Identifier "of a column in REPLACE"))
                 else []
-            let names = excluded @ List.map snd replaced
+            let renamed =
+                if not dialect.IsSpark && this.AcceptWord "RENAME" then
+                    let column () =
+                        let column = this.Identifier "of a column after RENAME"
+                        this.ExpectWord("AS", "and the column's new name")
+                        column, this.Identifier "of the column from here on"
+                    if this.IsSymbol "(" then this.Parenthesized(fun () -> this.CommaList column) else [ column () ]
+                else []
+            let names = excluded @ List.map snd replaced @ List.map fst renamed
             names
             |> List.iteri (fun i name ->
                 if names |> List.take i |> List.exists (fun before -> String.Equals(before.Text, name.Text, StringComparison.OrdinalIgnoreCase)) then
-                    this.Fail($"The column {name.Text} is named twice behind the star", name.Span, "A column is left out by EXCLUDE or given another value by REPLACE, once."))
-            { Exclude = excluded; Replace = replaced }
+                    this.Fail($"The column {name.Text} is named twice behind the star", name.Span, "A column is left out by EXCLUDE or given another value by REPLACE or another name by RENAME, once. For both of these write the column out: * EXCLUDE (a), a + 1 AS b."))
+            { Exclude = excluded; Replace = replaced; Rename = renamed }
 
         member this.GroupingItem() : SqlGroupingItem =
             let start = this.Peek.Span.Start
@@ -932,16 +973,49 @@ module internal SqlParser =
                         let all = this.Advance().Text.Equals("ALL", StringComparison.OrdinalIgnoreCase)
                         let query = this.Parenthesized(fun () -> this.Query())
                         this.Node(SqlExprKind.Quantified(left, op, all, query), start)
-                    elif (this.IsWord "ANY" || this.IsWord "SOME" || this.IsWord "ALL") && this.IsSymbol("(", 1) && this.PeekAt(2).Kind = SqlTokenKind.Parameter then
-                        let quantifier, list = this.Peek, this.PeekAt 2
-                        let hint =
-                            if op = SqlBinaryOp.Eq && not (this.IsWord "ALL") then $"Write IN {this.Written list}."
-                            elif op = SqlBinaryOp.NotEq && this.IsWord "ALL" then $"Write NOT IN {this.Written list}."
-                            else "Compare with the least or the greatest of its values."
-                        this.Fail($"{quantifier.Text.ToUpperInvariant()} takes a query, not a list", { quantifier.Span with Length = list.Span.End - quantifier.Span.Start }, hint)
+                    elif not dialect.IsSpark && (this.IsWord "ANY" || this.IsWord "SOME" || this.IsWord "ALL") && this.IsSymbol("(", 1) then
+                        let quantifier = this.Advance().Text.ToUpperInvariant()
+                        let list = this.Parenthesized(fun () -> this.Expression())
+                        match list.Kind with
+                        | SqlExprKind.Literal _ -> this.Fail($"{quantifier} needs a list or a query, and {text.Substring(list.Span.Start, list.Span.Length)} is one value", list.Span, "Give it a list: [1, 2].")
+                        | _ -> this.OfItems(left, op, (quantifier = "ALL"), list, start)
                     else
                         let right = operand ()
                         this.Node(SqlExprKind.Binary(op, left, right), start)
+
+        /// `x op ANY (list)` and `x op ALL (list)`, as the tests they stand for: IN and NOT IN; of a few items written out a comparison with each; else
+        /// what the items decide that compare true (ANY), or false (ALL), and then those that compare to NULL. A NULL for a list gives NULL.
+        member this.OfItems(x: SqlExpr, op: SqlBinaryOp, all: bool, list: SqlExpr, start: int) : SqlExpr =
+            let node kind = this.Node(kind, start)
+            let compare (item: SqlExpr) = node (SqlExprKind.Binary(op, x, item))
+            let written =
+                match list.Kind with
+                | SqlExprKind.ArrayLiteral items when not items.IsEmpty && items |> List.forall (fun i -> not i.Kind.IsListParameter) -> Some items
+                | _ -> None
+            match op, all, written with
+            | SqlBinaryOp.Eq, false, Some items -> node (SqlExprKind.InList(x, items, false))
+            | SqlBinaryOp.NotEq, true, Some items -> node (SqlExprKind.InList(x, items, true))
+            | SqlBinaryOp.Eq, false, None when list.Kind.IsListParameter -> node (SqlExprKind.InList(x, [ list ], false))
+            | SqlBinaryOp.NotEq, true, None when list.Kind.IsListParameter -> node (SqlExprKind.InList(x, [ list ], true))
+            | _, _, Some items when items.Length <= 16 ->
+                items |> List.map compare |> List.reduce (fun a b -> node (SqlExprKind.Binary((if all then SqlBinaryOp.And else SqlBinaryOp.Or), a, b)))
+            | _ ->
+                let call (name: string) (arguments: SqlExpr list) =
+                    node (SqlExprKind.Function { Name = [ { Text = name; Quoted = false; Span = list.Span } ]; Distinct = false; Star = false; Arguments = arguments; OrderBy = []; IgnoreNulls = false; Filter = None; Over = None })
+                // (A name no text can write, which hides none of x's.)
+                let item: SqlIdentifier = { Text = "\000item"; Quoted = true; Span = list.Span }
+                let compared = compare (node (SqlExprKind.Column [ item ]))
+                let some (test: SqlExpr) =
+                    let found = call "len" [ call "list_filter" [ list; node (SqlExprKind.Lambda([ item ], test)) ] ]
+                    node (SqlExprKind.Binary(SqlBinaryOp.Gt, found, node (SqlExprKind.Literal(SqlLiteral.Integer "0"))))
+                let truth b = node (SqlExprKind.Literal(SqlLiteral.Boolean b))
+                let unknown = node (SqlExprKind.Literal SqlLiteral.Null)
+                let decides = if all then node (SqlExprKind.Unary(SqlUnaryOp.Not, compared)) else compared
+                let whens =
+                    [ node (SqlExprKind.IsNull(list, false)), unknown
+                      some decides, truth (not all)
+                      some (node (SqlExprKind.IsNull(compared, false))), unknown ]
+                node (SqlExprKind.Case(None, whens, Some(truth all)))
 
         member this.Prefix() : SqlExpr =
             let start = this.Peek.Span.Start
@@ -1375,7 +1449,7 @@ module internal SqlParser =
                     this.Advance() |> ignore
                     Some(
                         this.Parenthesized(fun () ->
-                            this.ExpectWord("WHERE", "in FILTER (WHERE condition)")
+                            this.AcceptWord "WHERE" |> ignore
                             this.Expression()))
                 else None
             let over =

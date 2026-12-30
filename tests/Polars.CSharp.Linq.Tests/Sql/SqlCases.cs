@@ -782,6 +782,32 @@ public static class SqlCases
         "SELECT o, unnest((SELECT list(k ORDER BY k) FROM u WHERE k IS NOT NULL)) AS x FROM t WHERE g = 1 ORDER BY 1, 2",
     ];
 
+    /// <summary>What may be left out or written another way: ANY and ALL of lists, UNION BY NAME, FROM first, TABLE, RENAME, numbers with underscores, FILTER without WHERE, MATERIALIZED.</summary>
+    public static TheoryData<string> ShortForms =>
+    [
+        "SELECT g, o, k, k = ANY([1, 2]) AS a, k = ANY([1, NULL]) AS b, k <> ALL([1, NULL]) AS c, k > ALL([1, 2]) AS d, k <= SOME([1, NULL]) AS e, k <> ANY([1, 1]) AS f, k = ALL([2, 2]) AS h FROM t ORDER BY g, o",
+        "SELECT g, o FROM t WHERE o = ANY([1, 3]) AND g <> ALL([2]) ORDER BY g, o",
+        "SELECT id, i, i = ANY(a) AS b, i <> ALL(a) AS c, i > ANY(a) AS d, i >= ALL(a) AS e, i < ANY(a) AS f, i <> ANY(a) AS g, i = ALL(a) AS h FROM arrays WHERE a IS NOT NULL ORDER BY id",
+        "SELECT 1 = ANY([]::INTEGER[]) AS a, 1 > ALL([]::INTEGER[]) AS b, NULL::INTEGER = ANY([]::INTEGER[]) AS c, NULL::INTEGER <> ALL([1]) AS d, 3 > ANY(list_reverse([0, 4])) AS e, 3 > ALL(list_reverse([0, 4])) AS f",
+        "SELECT g, k FROM t UNION ALL BY NAME SELECT label, k FROM u ORDER BY 1, 2, 3",
+        "SELECT g, k FROM t UNION BY NAME SELECT k, g FROM t WHERE o > 1 ORDER BY g, k",
+        "SELECT g FROM t UNION BY NAME SELECT 2.5 AS G UNION BY NAME SELECT 'x' AS s ORDER BY 1, 2",
+        "SELECT 1 AS a UNION ALL BY NAME SELECT 2 AS b UNION ALL BY NAME SELECT 3 AS c, 4 AS a UNION ALL SELECT 5, 6, 7 ORDER BY 1, 2, 3",
+        "FROM t ORDER BY g, o",
+        "FROM t WHERE o > 1 ORDER BY g, o LIMIT 2",
+        "FROM t SELECT g, sum(o) AS n WHERE o > 1 GROUP BY g HAVING count(*) > 0 ORDER BY g",
+        "FROM t JOIN u USING (k) SELECT DISTINCT label ORDER BY label",
+        "SELECT * FROM (FROM t SELECT g, max(o) AS m GROUP BY g) q WHERE EXISTS (FROM u) ORDER BY g",
+        "WITH q AS (FROM u) TABLE q ORDER BY 1, 2",
+        "(TABLE u) UNION ALL FROM u ORDER BY 1, 2",
+        "SELECT * RENAME (g AS grp, o AS k2) FROM t ORDER BY grp, k2",
+        "SELECT * EXCLUDE (s, d) REPLACE (o + 1 AS o) RENAME k AS key FROM t ORDER BY g, o",
+        "SELECT t.* RENAME (g AS z), u.* RENAME (k AS y) FROM t JOIN u ON t.k = u.k ORDER BY z, o, label",
+        "SELECT 1_000_000 AS a, 1_0.2_5 AS b, 1e1_0 AS c",
+        "SELECT g, count(*) FILTER (k IS NOT NULL) AS a, sum(o) FILTER (o > 1) AS b FROM t GROUP BY g ORDER BY g",
+        "WITH q AS MATERIALIZED (SELECT g FROM t), r AS NOT MATERIALIZED (SELECT g FROM q) SELECT count(*) AS n FROM q JOIN r USING (g)",
+    ];
+
     /// <summary>Letters as one character and as two, in texts short and long, and none.</summary>
     private const string Accents = "(VALUES ('caf\u00E9'), ('cafe\u0301'), ('a longer text, un caf\u00E9'), ('a longer text, un cafe\u0301'), ('\u30AC'), ('\u30AB\u3099'), ('\u1112\u1161\u11AB'), ('plain'), (''), (NULL)) w(s)";
 
@@ -790,6 +816,16 @@ public static class SqlCases
     /// </summary>
     public static TheoryData<string, string> WrittenOtherwiseForDuckDB => new()
     {
+        // DuckDB has no WITH TIES, and gives false for ANY of a list that is NULL.
+        { "SELECT g, o FROM t ORDER BY g FETCH FIRST 1 ROW WITH TIES", "SELECT g, o FROM t QUALIFY rank() OVER (ORDER BY g NULLS FIRST) <= 1 ORDER BY g" },
+        { "SELECT g, o AS p FROM t ORDER BY o DESC, k IS NULL FETCH NEXT 3 ROWS WITH TIES", "SELECT g, o AS p FROM t QUALIFY rank() OVER (ORDER BY o DESC NULLS LAST, k IS NULL) <= 3 ORDER BY o DESC, k IS NULL" },
+        { "SELECT g, count(*) AS n FROM t GROUP BY g ORDER BY n DESC FETCH FIRST 1 ROW WITH TIES", "SELECT g, count(*) AS n FROM t GROUP BY g QUALIFY rank() OVER (ORDER BY count(*) DESC) <= 1 ORDER BY n DESC" },
+        { "SELECT DISTINCT o FROM t ORDER BY o OFFSET 1 ROW FETCH FIRST 1 ROW WITH TIES", "SELECT DISTINCT o FROM t ORDER BY o LIMIT 1 OFFSET 1" },
+        { "SELECT DISTINCT ON (g, o) o % 2 AS x FROM t ORDER BY o % 2, g FETCH FIRST 1 ROW WITH TIES", "SELECT o % 2 AS x FROM (SELECT DISTINCT g, o FROM t) q QUALIFY rank() OVER (ORDER BY o % 2, g) <= 1" },
+        { "SELECT g FROM t UNION ALL SELECT g FROM t ORDER BY g OFFSET 1 ROWS FETCH FIRST 1 ROWS WITH TIES", "SELECT g FROM (SELECT g FROM t UNION ALL SELECT g FROM t) q QUALIFY rank() OVER (ORDER BY g) <= 2 AND row_number() OVER (ORDER BY g) > 1" },
+        { "SELECT g FROM t ORDER BY g OFFSET 1 ROW FETCH FIRST 0 ROWS WITH TIES", "SELECT g FROM t LIMIT 0" },
+        { "SELECT id, 1 = ANY(a) AS b, 1 > ALL(a) AS c FROM arrays ORDER BY id", "SELECT id, CASE WHEN a IS NOT NULL THEN 1 = ANY(a) END AS b, CASE WHEN a IS NOT NULL THEN 1 > ALL(a) END AS c FROM arrays ORDER BY id" },
+        { "SELECT 0xFF AS a, 0Xff_ff AS b, 0b101 AS c, 0o17 AS d, 0xFFFFFFFFFF AS e, -0x10 AS f", "SELECT 255 AS a, 65535 AS b, 5 AS c, 15 AS d, 1099511627775 AS e, -16 AS f" },
         // The columns of a PIVOT by an expression came out as one.
         { $"PIVOT (SELECT * FROM {Long}) ON y % 100 IN (0, 10) USING sum(pop) GROUP BY city ORDER BY city",
           $"SELECT city, sum(pop) FILTER (WHERE y % 100 = 0) AS a, sum(pop) FILTER (WHERE y % 100 = 10) AS b FROM {Long} GROUP BY city ORDER BY city" },

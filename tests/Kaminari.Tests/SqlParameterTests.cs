@@ -120,14 +120,30 @@ public sealed class SqlParameterTests
         Assert.DoesNotContain("Join", a.As<int>().Plan);
     }
 
+    /// <summary>ANY and ALL of a list are what they are of its values: of none ANY is false and ALL true, and one beside a null is known only where another decides.</summary>
+    [Fact]
+    public void AListOfAnyAndAll()
+    {
+        SqlCatalog catalog = Catalog();
+        int[] many = [.. Enumerable.Range(3, Many)];
+        Assert.Equal([1, 2], Ids("id = ANY(@n)", ("n", (int[])[1, 2])));
+        Assert.Equal([1, 2], Ids("id <> ALL(@n) AND id < 5 AND id > 0", ("n", many)));
+        Assert.Equal([1, 2], Ids("id < ALL(@n) AND id > 0", ("n", many)));
+        Assert.Equal([1, 2, 3], Ids("id <= ANY(@n) AND id > 0", ("n", (int[])[2, 3])));
+        Assert.Equal([1, 2], Ids("id < ANY(@n) AND id > 0", ("n", (int?[])[3, null])));
+        Assert.Empty(Ids("id < ALL(@n)", ("n", (int?[])[3, null])));
+        Assert.Empty(Ids("id < ANY(@n)", ("n", (int[])[])));
+        Assert.Equal([1, 2], Ids("id < ALL(@n) AND id IN (1, 2)", ("n", (int[])[])));
+        Assert.Contains("Join", catalog.Query("SELECT id FROM items WHERE id = ANY(@n)", ("n", many)).As<int>().Plan);
+    }
+
     [Fact]
     public void WhatIsNoList_IsRefused_NamingWhatToWrite()
     {
         SqlCatalog catalog = Catalog();
         string Told(string condition, object? value) => Assert.ThrowsAny<Exception>(() => catalog.Query("SELECT id FROM items WHERE " + condition, ("x", value))).Message;
         Assert.Contains("IN (@x)", Told("id IN @x", 5));
-        Assert.Contains("IN @x", Told("id = ANY(@x)", (int[])[1]));
-        Assert.Contains("NOT IN @x", Told("id <> ALL(@x)", (int[])[1]));
+        Assert.Contains("ANY needs a list", Told("id = ANY(@x)", 1.5));
         Assert.Contains("Cannot compare", Told("id = @x", (int[])[1]));
         Assert.Contains("Cannot compare", Told("id IN @x", (string[])["a"]));
         Assert.Contains("bytes", Told("id IN @x", (byte[])[1]));

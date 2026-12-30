@@ -79,17 +79,27 @@ module internal SqlLexer =
 
     let private isOctal (c: char) = c >= '0' && c <= '7'
 
+    /// The base a letter behind a number's first 0 says, and its digits.
+    let private radixOf (letter: char) : (Numerics.BigInteger * (char -> bool)) option =
+        match letter with
+        | 'x' | 'X' -> Some(Numerics.BigInteger 16, Char.IsAsciiHexDigit)
+        | 'o' | 'O' -> Some(Numerics.BigInteger 8, isOctal)
+        | 'b' | 'B' -> Some(Numerics.BigInteger 2, (fun c -> c = '0' || c = '1'))
+        | _ -> None
+
     /// The tokens of a text. `holes` are the places of an interpolated text where a value stands, in order: each is a parameter whatever is written there.
     let tokenizeWith (holes: SqlSpan array) (dialect: SqlDialect) (text: string) : SqlToken array =
         let tokens = ResizeArray<SqlToken>(text.Length / 4 + 1)
         let fail (reason: string) (start: int) (length: int) (suggestion: string option) =
             raise (SqlException(reason, text, { Start = start; Length = length }, suggestion))
         let add kind value start stop = tokens.Add { Kind = kind; Text = value; Span = { Start = start; Length = stop - start } }
-        let digitsFrom (i: int) =
+        /// Behind the digits from `i` on, among which an underscore may part two of them (`1_000`).
+        let digitsOf (isDigit: char -> bool) (i: int) =
             let mutable j = i
-            while j < text.Length && Char.IsAsciiDigit text.[j] do
+            while j < text.Length && (isDigit text.[j] || (not dialect.IsSpark && text.[j] = '_' && j > i && j + 1 < text.Length && isDigit text.[j + 1])) do
                 j <- j + 1
             j
+        let digitsFrom = digitsOf Char.IsAsciiDigit
         /// A quoted text from `start` (its opening quote) whose quote doubles inside: its value and its end.
         let quoted (start: int) (quote: char) (what: string) =
             let builder = Text.StringBuilder()
@@ -241,6 +251,17 @@ module internal SqlLexer =
                 noHole stop "inside a string, where it would be its own name" (fun written -> $"Write it without quotes: {written}. A pattern around it is LIKE '%%' || {written} || '%%'.")
                 add SqlTokenKind.String value i stop
                 i <- stop
+            elif c = '0' && not dialect.IsSpark && i + 2 < text.Length && (radixOf text.[i + 1]).IsSome && (snd (radixOf text.[i + 1]).Value) text.[i + 2] then
+                // `0xFF`, `0o17`, `0b101`: a whole number, from here on as if written with ten digits.
+                let start = i
+                let radix, isDigit = (radixOf text.[i + 1]).Value
+                i <- digitsOf isDigit (i + 2)
+                if i < text.Length && isWordPart text.[i] then
+                    fail $"A number cannot run into a name: '{text.Substring(start, i + 1 - start)}'" start (i + 1 - start) (Some "Put a space between them.")
+                let mutable number = Numerics.BigInteger.Zero
+                for digit in text.AsSpan(start + 2, i - start - 2) do
+                    if digit <> '_' then number <- number * radix + Numerics.BigInteger(Convert.ToInt32(string digit, 16))
+                add SqlTokenKind.Integer (number.ToString CultureInfo.InvariantCulture) start i
             elif Char.IsAsciiDigit c || (c = '.' && i + 1 < text.Length && Char.IsAsciiDigit text.[i + 1]) then
                 let start = i
                 let mutable kind = SqlTokenKind.Integer
@@ -271,7 +292,7 @@ module internal SqlLexer =
                 if i < text.Length && isWordStart text.[i] then
                     fail $"A number cannot run into a name: '{text.Substring(start, i + 1 - start)}'" start (i + 1 - start)
                         (Some "Put a space between them.")
-                add kind (text.Substring(start, i - start)) start i
+                add kind (text.Substring(start, i - start).Replace("_", "")) start i
             else
                 match pairAt dialect text i with
                 | null when dialect.IsSpark && c = ':' && i + 1 < text.Length && text.[i + 1] = ':' ->

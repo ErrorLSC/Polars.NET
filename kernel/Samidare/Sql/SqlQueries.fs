@@ -832,6 +832,31 @@ module internal SqlQueries =
                 rowsOf types (RecursiveTable(name.Text, schemaOf types, part starting, part steps, round, not all))
         | _ -> bindQuery t (barred $"The recursive query {name.Text} has no part to start from" shape env) q
 
+    /// The rows of a sorted plan behind the first `skip`, `n` of them, and those behind these that the order does not tell from the last: as many have
+    /// that rank or a lower one.
+    and private withTies (t: SqlTranslation) (n: int64) (skip: int64) (plan: LogicalPlan) : LogicalPlan =
+        let ranked (rows: LogicalPlan) (orders: SortOrder list) =
+            let int64Literal (v: int64) = ScalarExpr.Literal(LiteralValue.Int64 v)
+            let place (method: RankMethod) =
+                let rank = ScalarExpr.Function(ScalarFunction.Rank(method, None), [], LogicalType.Unknown)
+                ScalarExpr.Cast(ScalarExpr.Window(rank, [], orders, WindowFrame.Partition), LogicalTypes.Int64, false)
+            let rank, number = t.Fresh "rank", t.Fresh "number"
+            let last = ScalarExpr.Binary(BinaryOp.LtEq, col rank, int64Literal (if n > Int64.MaxValue - skip then Int64.MaxValue else skip + n))
+            let places, kept =
+                if skip = 0L then [ rank, place RankMethod.Min ], last
+                else
+                    [ rank, place RankMethod.Min; number, place RankMethod.Ordinal ],
+                    ScalarExpr.Binary(BinaryOp.And, last, ScalarExpr.Binary(BinaryOp.Gt, col number, int64Literal skip))
+            LogicalPlan.Sort(LogicalPlan.Filter(LogicalPlan.WithColumns(rows, places), kept), orders)
+        // (The columns of the places are left behind where the query's own are chosen.)
+        let rec tied (plan: LogicalPlan) =
+            match plan with
+            | LogicalPlan.Project(input, columns) -> LogicalPlan.Project(tied input, columns)
+            | LogicalPlan.Sort(input, orders) -> ranked input orders
+            | LogicalPlan.Distinct(LogicalPlan.Sort(_, orders), _, _, _) -> ranked plan orders
+            | _ -> invalidOp "WITH TIES over rows without an order"
+        if n = 0L then LogicalPlan.Limit(plan, 0L, 0u) else tied plan
+
     and private limit (t: SqlTranslation) (q: SqlQuery) (bound: SqlBound) : SqlBound =
         let count (e: SqlExpr) what =
             match integerLiteral e with
@@ -843,10 +868,33 @@ module internal SqlQueries =
                 | _ -> fail t e.Span $"{what} must be a whole number, none below 0, written as a literal or given as a parameter" None
         match q.Limit, q.Offset with
         | None, None -> bound
+        | Some limit, offset when q.Ties ->
+            let n = count limit "FETCH FIRST"
+            let skip = offset |> Option.map (fun o -> count o "OFFSET") |> Option.defaultValue 0L
+            { bound with Plan = withTies t n skip bound.Plan }
         | limit, offset ->
             let n = limit |> Option.map (fun l -> count l "LIMIT") |> Option.defaultValue (int64 UInt32.MaxValue)
             let skip = offset |> Option.map (fun o -> count o "OFFSET") |> Option.defaultValue 0L
             { bound with Plan = LogicalPlan.Limit(bound.Plan, skip, uint32 (min n (int64 UInt32.MaxValue))) }
+
+    /// The two sides of UNION BY NAME, each with the columns of both: the left's, and behind them those the right alone has.
+    and private byName (t: SqlTranslation) (left: SqlQueryBody) (l: SqlBound) (right: SqlQueryBody) (r: SqlBound) : SqlBound * SqlBound =
+        let same (a: SqlOutput) (b: SqlOutput) = String.Equals(a.Name, b.Name, StringComparison.OrdinalIgnoreCase)
+        for body, bound in [ left, l; right, r ] do
+            bound.Columns
+            |> List.iteri (fun i c ->
+                if bound.Columns |> List.take i |> List.exists (same c) then
+                    fail t (spanOf body) $"UNION BY NAME finds two columns named {c.Name} on one side" (Some "Give one of them another name with AS."))
+        let own = r.Columns |> List.filter (fun c -> not (l.Columns |> List.exists (same c)))
+        let whole (bound: SqlBound) =
+            let columns =
+                l.Columns @ own
+                |> List.map (fun c ->
+                    match bound.Columns |> List.tryFind (same c) with
+                    | Some there -> { there with Name = c.Name }, col there.Internal
+                    | None -> { Name = c.Name; Internal = t.Fresh c.Name; Type = LogicalTypes.Null }, ScalarExpr.Literal(LiteralValue.Null LogicalTypes.Null))
+            { Plan = LogicalPlan.Project(bound.Plan, columns |> List.map (fun (c, e) -> c.Internal, e)); Columns = List.map fst columns }
+        whole l, whole r
 
     and private bindBody (t: SqlTranslation) (env: SqlEnvironment) (body: SqlQueryBody) : SqlBound =
         Depth.check ()
@@ -883,6 +931,7 @@ module internal SqlQueries =
             { Plan = (match rows with LogicalPlan.Union(a, b, _) -> LogicalPlan.Union(a, b, all) | one -> one); Columns = outputs }
         | SqlQueryBody.SetOperation(op, all, left, right, span) ->
             let l, r = bindBody t env left, bindBody t env right
+            let op, l, r = if op = SqlSetOp.UnionByName then (let l, r = byName t left l right r in SqlSetOp.Union, l, r) else op, l, r
             if l.Columns.Length <> r.Columns.Length then
                 fail t span $"The two sides of {SqlFormat.setOperation op} give {l.Columns.Length} and {r.Columns.Length} columns" None
             // Matched by position: both sides take the left's names, in the type each pair meets in.
@@ -913,7 +962,7 @@ module internal SqlQueries =
                         | LogicalPlan.Union(x, y, false) -> side { b with Plan = LogicalPlan.Union(x, y, true) }
                         | _ -> side b
                     LogicalPlan.Union(repeated l, repeated r, false)
-                | (SqlSetOp.Intersect | SqlSetOp.Except), false ->
+                | (SqlSetOp.Intersect | SqlSetOp.Except | SqlSetOp.UnionByName), false ->
                     // Distinct rows of the left with (without) an equal row on the right; NULL equals NULL here. The
                     // join only filters the left's rows, so they are made distinct before it, and the right only
                     // answers whether a row exists: each side is a Distinct over its own plan, which eager aggregation
@@ -2048,7 +2097,7 @@ module internal SqlQueries =
         let outputsOf (bindItem: SqlExpr -> SqlValue) =
             /// The columns of a star but for those EXCLUDE names, those REPLACE names with their new values.
             let changed (star: string) (changes: SqlStarChanges) (span: SqlSpan) (columns: (string * SqlValue * SqlExpr option) list) =
-                for name, clause in (changes.Exclude |> List.map (fun n -> n, "EXCLUDE")) @ (changes.Replace |> List.map (fun (_, n) -> n, "REPLACE")) do
+                for name, clause in (changes.Exclude |> List.map (fun n -> n, "EXCLUDE")) @ (changes.Replace |> List.map (fun (_, n) -> n, "REPLACE")) @ (changes.Rename |> List.map (fun (n, _) -> n, "RENAME")) do
                     if columns |> List.forall (fun (column, _, _) -> not (SqlNames.matches name column)) then
                         let hint = SqlNames.suggest name.Text (columns |> List.map (fun (column, _, _) -> column)) |> Option.map (fun n -> $"Did you mean {n}?")
                         fail t name.Span $"{clause} names {name.Text}, which is no column of {star}" hint
@@ -2058,7 +2107,10 @@ module internal SqlQueries =
                 |> List.map (fun (column, v, e) ->
                     match changes.Replace |> List.tryFind (fun (_, name) -> SqlNames.matches name column) with
                     | Some(replacement, _) -> column, bindItem replacement, Some replacement
-                    | None -> column, v, e)
+                    | None ->
+                        match changes.Rename |> List.tryFind (fun (name, _) -> SqlNames.matches name column) with
+                        | Some(_, name) -> name.Text, v, e
+                        | None -> column, v, e)
             s.Items
             |> List.collect (fun item ->
                 match item with

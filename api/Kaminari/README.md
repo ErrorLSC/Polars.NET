@@ -122,6 +122,8 @@ record CityTotal(string City, decimal Total);
   those clocks show. `ts AT TIME ZONE 'America/New_York'` reads one in another zone, or makes one of a `TIMESTAMP`. A day or a week written out moves what they show (`ts + INTERVAL '1 day'`: noon stays noon where the clocks change), `INTERVAL '24 hours'`, a `TimeSpan` and the time between two instants pass.
   `now()` and `current_date` are of the run, not of when the query was made.
   A list `b` that holds `a` is asked for as `a <@ b`, with the space: `x <@low` is less than a parameter.
+  Shorter ways to write a query, as DuckDB has them: `FROM t` alone, or before `SELECT`; `TABLE t`; `SELECT * EXCLUDE (a) REPLACE (b + 1 AS b) RENAME (c AS d)`; `UNION [ALL] BY NAME`, where a side without a column has NULLs in it;
+  `count(*) FILTER (paid)`; `1_000_000`, `0xFF`. `FETCH FIRST 3 ROWS WITH TIES` gives the rows tied with the third too. `x = ANY (list)` is `x IN` its values, and `> ALL (list)` compares with each; of a list that is NULL either is NULL.
 * **Joins by any condition**: `LEFT`, `RIGHT` and `FULL JOIN` too (`ON b.id = a.id AND b.day < a.day`, `ON a.x BETWEEN b.low AND b.high`). One without an equality compares every pair of rows.
 * **The nearest row**: `trades t ASOF JOIN quotes q ON t.symbol = q.symbol AND t.time >= q.time` gives each trade the last quote before it, that one alone. `<=` looks ahead, `<` and `>` leave out an equal time;
   neither table has to be sorted. `USING (symbol, time)` is short for the same, the last column being the one to come nearest by.

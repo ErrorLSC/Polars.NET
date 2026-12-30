@@ -13,6 +13,7 @@ public class SqlSyntaxTests
 {
     [Theory]
     [MemberData(nameof(SqlCases.Syntax), MemberType = typeof(SqlCases))]
+    [MemberData(nameof(SqlCases.ShortForms), MemberType = typeof(SqlCases))]
     public void Gives_DuckDBs_rows(string sql)
     {
         var (dir, catalog) = SqlEndToEndTests.Data.Value;
@@ -36,6 +37,15 @@ public class SqlSyntaxTests
 
     /// What these forms do not take, each said by name.
     [Theory]
+    [InlineData("SELECT o FROM t FETCH FIRST 1 ROW WITH TIES", "WITH TIES needs an ORDER BY")]
+    [InlineData("SELECT o = ANY(5) FROM t", "ANY needs a list or a query, and 5 is one value")]
+    [InlineData("SELECT g, g FROM t UNION BY NAME SELECT g FROM t", "UNION BY NAME finds two columns named g on one side")]
+    [InlineData("SELECT * REPLACE (o + 1 AS o) RENAME (o AS p) FROM t", "The column o is named twice behind the star")]
+    [InlineData("SELECT * RENAME (zz AS y) FROM t", "RENAME names zz, which is no column of *")]
+    [InlineData("SELECT 1_ FROM t", "A number cannot run into a name")]
+    [InlineData("SELECT 1__0 FROM t", "A number cannot run into a name")]
+    [InlineData("SELECT 0x FROM t", "A number cannot run into a name")]
+    [InlineData("SELECT 0b12 FROM t", "A number cannot run into a name")]
     [InlineData("SELECT sum(o) OVER w FROM t", "No window named w in this query")]
     [InlineData("SELECT sum(o) OVER (w ORDER BY o) FROM t WINDOW v AS (PARTITION BY g)", "No window named w in this query")]
     [InlineData("SELECT sum(o) OVER (w PARTITION BY o) FROM t WINDOW w AS (PARTITION BY g)", "A window over w cannot partition again")]

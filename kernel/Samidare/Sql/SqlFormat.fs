@@ -56,7 +56,8 @@ module internal SqlFormat =
 
     let setOperation (op: SqlSetOp) =
         match op with
-        | SqlSetOp.Union -> "UNION"
+        | SqlSetOp.Union
+        | SqlSetOp.UnionByName -> "UNION"
         | SqlSetOp.Intersect -> "INTERSECT"
         | SqlSetOp.Except -> "EXCEPT"
 
@@ -259,7 +260,8 @@ module internal SqlFormat =
                 let star = match qualifier with Some q -> qualified q + ".*" | None -> "*"
                 let excluded = if changes.Exclude.IsEmpty then "" else " EXCLUDE (" + (changes.Exclude |> List.map name |> join ", ") + ")"
                 let replaced = if changes.Replace.IsEmpty then "" else " REPLACE (" + (changes.Replace |> List.map (fun (e, n) -> expression e + " AS " + name n) |> join ", ") + ")"
-                star + excluded + replaced
+                let renamed = if changes.Rename.IsEmpty then "" else " RENAME (" + (changes.Rename |> List.map (fun (a, b) -> name a + " AS " + name b) |> join ", ") + ")"
+                star + excluded + replaced + renamed
             | SqlSelectItem.Expr(e, None) -> expression e
             | SqlSelectItem.Expr(e, Some a) -> expression e + " AS " + name a
         [ yield "SELECT " + (if s.Distinct then "DISTINCT " else "") + (if s.DistinctOn.IsEmpty then "" else "ON (" + (s.DistinctOn |> List.map expression |> join ", ") + ") ") + (s.Items |> List.map item |> join ", ")
@@ -286,7 +288,7 @@ module internal SqlFormat =
         | SqlQueryBody.Values(rows, _) ->
             "VALUES " + (rows |> List.map (fun row -> "(" + (row |> List.map expression |> join ", ") + ")") |> join ", ")
         | SqlQueryBody.SetOperation(op, all, left, right, _) ->
-            $"""({body left}) {setOperation op}{(if all then " ALL" else "")} ({body right})"""
+            $"""({body left}) {setOperation op}{(if all then " ALL" else "")}{(if op = SqlSetOp.UnionByName then " BY NAME" else "")} ({body right})"""
 
     and query (q: SqlQuery) : string =
         [ if not q.With.IsEmpty then
@@ -297,9 +299,12 @@ module internal SqlFormat =
           yield body q.Body
           if not q.OrderBy.IsEmpty then yield "ORDER BY " + (q.OrderBy |> List.map orderItem |> join ", ")
           match q.Limit with
-          | Some l -> yield "LIMIT " + expression l
-          | None -> ()
+          | Some l when not q.Ties -> yield "LIMIT " + expression l
+          | _ -> ()
           match q.Offset with
           | Some o -> yield "OFFSET " + expression o
-          | None -> () ]
+          | None -> ()
+          match q.Limit with
+          | Some l when q.Ties -> yield "FETCH FIRST " + expression l + " ROWS WITH TIES"
+          | _ -> () ]
         |> join " "
