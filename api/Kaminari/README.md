@@ -121,7 +121,7 @@ record CityTotal(string City, decimal Total);
     and a text whose holes are all `const`; the analyzer `KSQ001` (in `Kaminari.Sazanami`) makes an error of the first of the two, the second is safe and puts a name kept in a `const` into the text.
 * **Buckets of time**: `time_bucket(INTERVAL '15 minutes', ts)` is the start of the bucket `ts` lies in (`date_bin` is the same). Days, weeks and shorter ones count from Monday 2000-01-03, months, quarters and years from
   2000-01-01. A third argument moves them: an origin (`TIMESTAMP '2024-01-07 00:00:00'`; of months the first day of one) or an offset (`INTERVAL '6 hours'`). A date stays a `DATE` where all is whole days.
-  * Buckets of a `TIMESTAMPTZ` are those **the catalog's clocks show**, not UTC's as in DuckDB: a day begins at midnight there. In an hour shown twice, buckets of up to an hour are there twice; a longer one is longer by that hour.
+  * Buckets of a `TIMESTAMPTZ` are those **the catalog's clocks show**, as those of `date_trunc` are, not UTC's as in DuckDB and TimescaleDB: a day begins at midnight there (the same where the catalog's zone is UTC, as it is unless said). In an hour shown twice, buckets of up to an hour are there twice; a longer one is longer by that hour.
     `time_bucket(INTERVAL '1 day', tz, 'Asia/Tokyo')` takes the clocks of another zone.
 * **SQL turns tables round** as DuckDB does: `UNPIVOT t ON jan, feb INTO NAME month VALUE amount` (or `FROM t UNPIVOT (amount FOR month IN (jan, feb AS 'February'))`) gives a row for each
   of the columns that is not NULL (`UNPIVOT INCLUDE NULLS (...)`: for each), and `PIVOT t ON month IN ('jan', 'feb') USING sum(amount) GROUP BY shop` (or
