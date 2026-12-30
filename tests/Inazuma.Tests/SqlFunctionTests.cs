@@ -68,6 +68,7 @@ public sealed class SqlFunctionTests : IClassFixture<SqlFunctionTests.SqlData>
     [MemberData(nameof(SqlCases.TimesOfDay), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.Uuids), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.OuterJoins), MemberType = typeof(SqlCases))]
+    [MemberData(nameof(SqlCases.AsOfJoins), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.SmallThings), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.TextsByRow), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.Maps), MemberType = typeof(SqlCases))]

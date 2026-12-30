@@ -184,10 +184,15 @@ module internal SqlParser =
         /// Whether SEMI JOIN or ANTI JOIN comes next (the words alone are names).
         member this.AtSemiJoin() = (this.IsWord "SEMI" || this.IsWord "ANTI") && this.IsWord("JOIN", 1)
 
+        /// Whether an ASOF JOIN of some kind comes next (the word alone is a name).
+        member this.AtAsOfJoin() =
+            this.IsWord "ASOF"
+            && ([ "JOIN"; "INNER"; "LEFT"; "RIGHT"; "FULL"; "NATURAL"; "CROSS" ] |> List.exists (fun k -> this.IsWord(k, 1)) || (this.IsWord("SEMI", 1) || this.IsWord("ANTI", 1)) && this.IsWord("JOIN", 2))
+
         /// `[AS] alias [(columns)]`; without AS only a non-reserved word or a quoted name.
         member this.Alias(where: string) : SqlTableAlias option =
             let explicitAs = this.AcceptWord "AS"
-            if explicitAs || this.AtName() && not (this.AtSemiJoin()) && not (this.AtUnpivot()) && not (this.AtPivot()) then
+            if explicitAs || this.AtName() && not (this.AtSemiJoin()) && not (this.AtAsOfJoin()) && not (this.AtUnpivot()) && not (this.AtPivot()) then
                 let aliasPosition = this.Position
                 let name = this.Identifier where
                 if not explicitAs && not name.Quoted then lastImplicitAlias <- aliasPosition
@@ -636,6 +641,10 @@ module internal SqlParser =
                     left <- SqlTableRef.Join(left, this.LateralQuery(this.Peek.Span.Start, "after APPLY"), kind, condition, this.SpanFrom start)
                 | None ->
                 let mutable natural = false
+                let isAsOf = this.AtAsOfJoin()
+                if isAsOf then
+                    this.Advance() |> ignore
+                    if this.IsWord "CROSS" then this.Fail("An ASOF JOIN is not a CROSS JOIN", this.Peek.Span, "Write ASOF JOIN ... ON t.at >= q.at for the nearest of all rows.")
                 let kind =
                     if this.AcceptWord "JOIN" then Some SqlJoinKind.Inner
                     elif this.IsWord "INNER" then
@@ -655,6 +664,8 @@ module internal SqlParser =
                     elif this.IsWord "NATURAL" then
                         this.Advance() |> ignore
                         natural <- true
+                        if isAsOf || this.AtAsOfJoin() then
+                            this.Fail("An ASOF JOIN is not NATURAL", this.Peek.Span, "Name its columns, the one to come nearest by last: ASOF JOIN ... USING (symbol, at).")
                         if this.AcceptWord "JOIN" then Some SqlJoinKind.Inner
                         elif this.AtSemiJoin() then Some(this.SemiJoin())
                         elif this.AcceptWord "INNER" then
@@ -667,7 +678,7 @@ module internal SqlParser =
                             Some(match side with "LEFT" -> SqlJoinKind.Left | "RIGHT" -> SqlJoinKind.Right | _ -> SqlJoinKind.Full)
                         else this.Expected("JOIN, or LEFT, RIGHT, FULL or INNER JOIN", "after NATURAL")
                     else None
-                match kind with
+                match kind |> Option.map (fun kind -> if isAsOf then SqlJoinKind.AsOf kind else kind) with
                 | Some kind ->
                     let right = this.TablePrimary()
                     let condition =

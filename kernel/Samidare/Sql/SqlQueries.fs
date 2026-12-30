@@ -231,6 +231,46 @@ module internal SqlQueries =
     let private semiJoin (kind: SqlJoinKind) left right (keys: (ScalarExpr * ScalarExpr) list) =
         LogicalPlan.Join(left, right, keys |> List.map fst, keys |> List.map snd, (if kind = SqlJoinKind.Semi then JoinKind.Semi else JoinKind.Anti), None, JoinKeyCoalescing.Default, false, true)
 
+    /// An inequality conjunct between an expression over `left`'s columns and one over `right`'s: the two sides in that order, on which side of the
+    /// left's value the right's lies, and whether they may be equal.
+    let private nearestKey (left: Set<string>) (right: Set<string>) (conjunct: ScalarExpr) =
+        match conjunct with
+        | ScalarExpr.Binary((BinaryOp.Lt | BinaryOp.LtEq | BinaryOp.Gt | BinaryOp.GtEq) as op, a, b) ->
+            let orEqual = (op = BinaryOp.LtEq || op = BinaryOp.GtEq)
+            let below, above = AsofStrategy.Backward, AsofStrategy.Forward
+            let isGreater = (op = BinaryOp.Gt || op = BinaryOp.GtEq)
+            // The sides of an equality of the two are found as a join key's are.
+            match equiKey left right (ScalarExpr.Binary(BinaryOp.Eq, a, b)) with
+            | Some(l, r) -> Some(l, r, (if obj.ReferenceEquals(l, a) = isGreater then below else above), orEqual)
+            | None -> None
+        | _ -> None
+
+    /// The left's rows, each with the one of the right's that is nearest to it by `nearest` among those equal in the keys.
+    let private asOfJoin (kind: SqlJoinKind) left right (keys: (ScalarExpr * ScalarExpr) list) (l: ScalarExpr, r: ScalarExpr, strategy: AsofStrategy, orEqual: bool) =
+        LogicalPlan.JoinAsOf(left, right, {
+            How =
+                match kind with
+                | SqlJoinKind.Left -> AsofKind.Left
+                | SqlJoinKind.Right -> AsofKind.Right
+                | SqlJoinKind.Full -> AsofKind.Full
+                | SqlJoinKind.Semi -> AsofKind.Semi
+                | SqlJoinKind.Anti -> AsofKind.Anti
+                | _ -> AsofKind.Inner
+            LeftOn = l
+            RightOn = r
+            LeftBy = List.map fst keys
+            RightBy = List.map snd keys
+            Strategy = strategy
+            Tolerance = None
+            AllowEq = orEqual
+            InputsInOrder = false
+            MaintainOrder = true
+            Suffix = None
+        })
+
+    /// The join each row of which is a pair of rows, or one of them alone: an ASOF one gives rows as the join of its kind does.
+    let private rowsAsOf (kind: SqlJoinKind) = match kind with SqlJoinKind.AsOf kind -> kind | kind -> kind
+
     /// Rewrites the column names and the windows an expression holds (not inside subqueries): SELECT aliases in ORDER
     /// BY, the windows of a WINDOW clause.
     let rec private rewriteCalls (f: SqlName -> SqlExpr option) (window: SqlWindow -> SqlWindow) (ofCall: SqlFunctionCall -> SqlFunctionCall) (e: SqlExpr) : SqlExpr =
@@ -398,7 +438,7 @@ module internal SqlQueries =
         match node with
         | FromNode.Leaf(_, rs) -> rs
         | FromNode.Group(items, _) -> items |> List.collect relationsOf
-        | FromNode.Outer((SqlJoinKind.Semi | SqlJoinKind.Anti), l, _, _, _) -> relationsOf l
+        | FromNode.Outer(kind, l, _, _, _) when (match rowsAsOf kind with SqlJoinKind.Semi | SqlJoinKind.Anti -> true | _ -> false) -> relationsOf l
         | FromNode.Outer(_, l, r, _, _) -> relationsOf l @ relationsOf r
         | FromNode.Lateral(left, _, _, rs, _) -> relationsOf left @ rs
         | FromNode.Unnest(left, _, relation) -> relationsOf left @ [ relation ]
@@ -1120,6 +1160,13 @@ module internal SqlQueries =
                 // The key is named once unqualified: the right side's copy is reached qualified only.
                 let hidden = pairs |> List.map (fun (_, b) -> b.Internal) |> Set.ofList
                 let rr = rr |> List.map (fun r -> { r with Columns = r.Columns |> List.map (fun c -> if hidden.Contains c.Internal then { c with Unqualified = false } else c) })
+                let isAsOf = kind.IsAsOf
+                let kind = rowsAsOf kind
+                let nearest () =
+                    // The last column named is the one to come nearest by, as in left >= right; the others are equal.
+                    let by, (l, r) = List.take (keys.Length - 1) keys, List.last keys
+                    checkNearest t span (l, lp) (r, rp)
+                    asOfJoin kind lp rp by (l, r, AsofStrategy.Backward, true)
                 match kind with
                 | SqlJoinKind.Right
                 | SqlJoinKind.Full ->
@@ -1127,7 +1174,8 @@ module internal SqlQueries =
                     // key's place (SELECT *). Each side's own key stays reached qualified: each relation of the left is
                     // there twice, under its name for qualified names only and unnamed, the key replaced, for the rest.
                     let joined =
-                        if kind = SqlJoinKind.Full then join lp rp keys JoinKind.Full
+                        if isAsOf then nearest ()
+                        elif kind = SqlJoinKind.Full then join lp rp keys JoinKind.Full
                         else join rp lp (keys |> List.map (fun (a, b) -> b, a)) JoinKind.Left
                     let coalesced = List.map2 (fun (a: SqlColumn, _) (keys, common) -> a.Internal, (t.Fresh a.Name, common, keys)) pairs typed
                     let plan =
@@ -1146,13 +1194,14 @@ module internal SqlQueries =
                                       | Some(name, common) -> { c with Internal = name; Type = common }
                                       | None -> c) } ])
                     plan, lr @ rr
-                | SqlJoinKind.Left -> join lp rp keys JoinKind.Left, lr @ rr
                 | SqlJoinKind.Semi
-                | SqlJoinKind.Anti -> semiJoin kind lp rp keys, lr
+                | SqlJoinKind.Anti -> (if isAsOf then nearest () else semiJoin kind lp rp keys), lr
+                | _ when isAsOf -> nearest (), lr @ rr
+                | SqlJoinKind.Left -> join lp rp keys JoinKind.Left, lr @ rr
                 | _ -> join lp rp keys JoinKind.Inner, lr @ rr
             | _, SqlJoinCondition.On on ->
                 let conjuncts = bindCondition t env relations "in a JOIN condition" on |> FilterShapes.conjuncts
-                onJoin t kind (lp, lr) (rp, rr) conjuncts on.Span, (if kind = SqlJoinKind.Semi || kind = SqlJoinKind.Anti then lr else relations)
+                onJoin t kind (lp, lr) (rp, rr) conjuncts on.Span, (match rowsAsOf kind with SqlJoinKind.Semi | SqlJoinKind.Anti -> lr | _ -> relations)
             | _, SqlJoinCondition.None -> fail t span "This join needs ON or USING" None
 
     /// range or generate_series after the items to its left. Over constants alone a table whose rows the backend makes; else each row's numbers behind an
@@ -1296,7 +1345,8 @@ module internal SqlQueries =
     /// the rest; an outer join's other conditions restrict either the side whose rows may go unmatched (they filter it before the join) or
     /// the kept side alone (its key is NULL where they do not hold, and meets no row); so do a full join's of one side each. By any other
     /// condition, or without an equality, the pairs that meet are found by an inner join of the rows with their numbers (see `metByNumber`).
-    /// A semi or anti join takes any condition.
+    /// A semi or anti join takes any condition. An ASOF join takes, beside its equalities, one inequality between the two sides, and conditions of
+    /// one side alone, which are asked before the nearest row is looked for.
     and private onJoin (t: SqlTranslation) (kind: SqlJoinKind) (lp: LogicalPlan, lr: SqlRelation list) (rp: LogicalPlan, rr: SqlRelation list) (conjuncts: ScalarExpr list) (span: SqlSpan) : LogicalPlan =
         let lCols, rCols = relationColumns lr, relationColumns rr
         let classified = conjuncts |> List.map (fun c -> c, equiKey lCols rCols c)
@@ -1340,6 +1390,49 @@ module internal SqlQueries =
             match keys with
             | (l, r) :: more when others.IsEmpty -> join lp rp ((onlyWhere ofLeft l, onlyWhere ofRight r) :: more) JoinKind.Full
             | _ -> metByNumber t true lp rp keys rest
+        | SqlJoinKind.AsOf how ->
+            let nearest, others = rest |> List.partition (fun c -> (nearestKey lCols rCols c).IsSome)
+            let ofRight, others = others |> List.partition (readsOnly rCols)
+            let ofLeft, others = others |> List.partition (readsOnly lCols)
+            match nearest |> List.choose (nearestKey lCols rCols) with
+            | [] ->
+                fail t span "An ASOF JOIN needs an inequality between its two sides: the row that comes nearest by it is taken" (Some "As in ON t.symbol = q.symbol AND t.at >= q.at, each side of it over one of the tables.")
+            | _ :: _ :: _ as several ->
+                fail t span $"An ASOF JOIN takes one inequality between its two sides, and this condition has {several.Length}" (Some "The nearest row is chosen by one of them. A test of the row chosen goes into WHERE.")
+            | [ _ ] when not others.IsEmpty ->
+                fail t span "A condition of an ASOF JOIN compares its two sides by =, or once by <, <=, > or >=, or reads one side alone; this one has another" (Some "A test of the row chosen goes into WHERE.")
+            | [ (l, r, strategy, orEqual) ] ->
+                checkNearest t span (l, lp) (r, rp)
+                let filtered plan conditions = if List.isEmpty conditions then plan else LogicalPlan.Filter(plan, conjoin conditions)
+                // The rows of a side that come out whether they have a match or not stay, without one where its conditions do not hold.
+                let lp, l =
+                    match how with
+                    | SqlJoinKind.Left
+                    | SqlJoinKind.Full
+                    | SqlJoinKind.Anti -> lp, onlyWhere ofLeft l
+                    | _ -> filtered lp ofLeft, l
+                let rp, r =
+                    match how with
+                    | SqlJoinKind.Right
+                    | SqlJoinKind.Full -> rp, onlyWhere ofRight r
+                    | _ -> filtered rp ofRight, r
+                asOfJoin how lp rp keys (l, r, strategy, orEqual)
+
+    /// Refuses what no row comes nearest by.
+    and private checkNearest (t: SqlTranslation) (span: SqlSpan) (l: ScalarExpr, lp: LogicalPlan) (r: ScalarExpr, rp: LogicalPlan) : unit =
+        for key, plan in [ l, lp; r, rp ] do
+            let keyType = SchemaInference.inferScalarType (SchemaInference.inferPlanSchema plan) key
+            match SqlTypes.classify keyType with
+            | SqlTypeClass.Null
+            | SqlTypeClass.Integer _
+            | SqlTypeClass.Decimal _
+            | SqlTypeClass.Floating _
+            | SqlTypeClass.Date
+            | SqlTypeClass.Time
+            | SqlTypeClass.Timestamp
+            | SqlTypeClass.Instant
+            | SqlTypeClass.Interval -> ()
+            | _ -> fail t span $"An ASOF JOIN finds the nearest row by a number, a date or a time, not by a value of type {SqlTypes.display keyType}" None
 
     /// An outer join by any condition: the rows of the kept side are numbered, those that meet are found by an inner join and a filter, and are joined back to
     /// the kept rows by the number. With `full` the other side's are too, and those that met none follow, NULLs for the kept side's columns.
@@ -1589,6 +1682,8 @@ module internal SqlQueries =
             [ perRow t env (FromNode.Group(extend t env (items, conditions) left)) right true ], []
         | SqlTableRef.Join(_, PerRow what, SqlJoinKind.Left, SqlJoinCondition.On e, _) ->
             fail t e.Span $"A LEFT JOIN with {what} takes the condition ON TRUE" (Some "Filter the items in WHERE, or in a query around.")
+        | SqlTableRef.Join(_, (PerRow _ | SqlTableRef.Lateral _ as right), SqlJoinKind.AsOf _, _, _) ->
+            fail t right.Span "An ASOF JOIN cannot take rows made for each row of the left side (UNNEST, a series, a LATERAL query)" (Some "In a LATERAL query the nearest row is the first by its order: ... ORDER BY at DESC LIMIT 1.")
         | SqlTableRef.Join(_, (PerRow _ | SqlTableRef.Lateral _ as right), (SqlJoinKind.Semi | SqlJoinKind.Anti), _, _) ->
             fail t right.Span "A SEMI or ANTI JOIN cannot take rows made for each row of the left side (UNNEST, a series, a LATERAL query)" (Some "Write the condition in WHERE: EXISTS (SELECT ...), or list_contains(list, x).")
         | SqlTableRef.Join(_, (PerRow what as right), ((SqlJoinKind.Right | SqlJoinKind.Full) as kind), _, _) ->
@@ -1761,7 +1856,14 @@ module internal SqlQueries =
             let plan, left = joinGreedy t built pending
             (if left.IsEmpty then plan else LogicalPlan.Filter(plan, conjoin left)), rest
         | FromNode.Outer(kind, l, r, on, span) ->
-            let preserved = match kind with SqlJoinKind.Left | SqlJoinKind.Semi | SqlJoinKind.Anti -> Some l | SqlJoinKind.Right -> Some r | _ -> None
+            let preserved =
+                match kind with
+                | SqlJoinKind.Left
+                | SqlJoinKind.Semi
+                | SqlJoinKind.Anti
+                | SqlJoinKind.AsOf(SqlJoinKind.Inner | SqlJoinKind.Left | SqlJoinKind.Semi | SqlJoinKind.Anti) -> Some l
+                | SqlJoinKind.Right -> Some r
+                | _ -> None // (of an ASOF JOIN fewer right rows would be other matches)
             let mine, rest =
                 match preserved with
                 | Some side -> outside |> List.partition (within (relationColumns (relationsOf side)))

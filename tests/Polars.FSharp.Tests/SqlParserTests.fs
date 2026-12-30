@@ -300,6 +300,9 @@ module SqlParserTests =
         Assert.Equal("SELECT a FROM ((t SEMI JOIN u ON (a = b)) ANTI JOIN v USING (a))", formatted "SELECT a FROM t semi join u ON a = b ANTI JOIN v USING (a)")
         // The words alone are names.
         Assert.Equal("SELECT semi.a FROM t AS semi", formatted "SELECT semi.a FROM t semi")
+        Assert.Equal("SELECT asof.a FROM (t AS asof JOIN u AS asof USING (a))", formatted "SELECT asof.a FROM t AS asof JOIN u asof USING (a)")
+        Assert.Equal("SELECT a FROM ((t ASOF JOIN u ON (b >= c)) ASOF LEFT JOIN v USING (a, b))", formatted "SELECT a FROM t asof join u ON b >= c ASOF LEFT OUTER JOIN v USING (a, b)")
+        Assert.Equal("SELECT a FROM (t ASOF ANTI JOIN u ON (b >= c))", formatted "SELECT a FROM t ASOF ANTI JOIN u ON b >= c")
 
     [<Fact>]
     let ``Series in FROM are read, and printed as they are read`` () =

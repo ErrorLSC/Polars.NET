@@ -778,6 +778,54 @@ public static class SqlCases
         "SELECT o, unnest((SELECT list(k ORDER BY k) FROM u WHERE k IS NOT NULL)) AS x FROM t WHERE g = 1 ORDER BY 1, 2",
     ];
 
+    // (No two quotes of a symbol at one time: which of them DuckDB takes is open.)
+    private const string Trades =
+        "(VALUES (1, 'A', TIMESTAMP '2024-01-01 10:00:00', 5), (2, 'B', TIMESTAMP '2024-01-01 09:59:59', 7), (3, 'A', TIMESTAMP '2024-01-01 09:00:00', 1), (4, NULL, TIMESTAMP '2024-01-01 10:00:00', 2), "
+        + "(5, 'A', NULL, 3), (6, 'C', TIMESTAMP '2024-01-01 12:00:00', 4), (7, 'A', TIMESTAMP '2024-01-02 00:00:00', 9)) t(id, sym, ts, qty)";
+
+    private const string Quotes =
+        "(VALUES ('A', TIMESTAMP '2024-01-01 10:00:00', 1.5), ('A', TIMESTAMP '2024-01-01 09:30:00', 1.25), ('B', TIMESTAMP '2024-01-01 10:00:00', 7.0), (NULL, TIMESTAMP '2024-01-01 08:00:00', 0.5), "
+        + "('A', TIMESTAMP '2024-01-01 11:00:00', NULL), ('B', TIMESTAMP '2024-01-01 09:00:00', 6.5), ('D', TIMESTAMP '2024-01-01 09:00:00', 4.0)) q(sym, ts, price)";
+
+    /// <summary>As-of joins: of every kind, by each inequality, with and without equalities, by ON and USING, with conditions of one side, over and beneath other joins, in a correlated subquery.</summary>
+    public static TheoryData<string> AsOfJoins =>
+    [
+        $"SELECT t.id, t.ts, q.ts AS seen, q.price FROM {Trades} ASOF JOIN {Quotes} ON t.sym = q.sym AND t.ts >= q.ts ORDER BY t.id",
+        $"SELECT t.id, q.ts, q.price FROM {Trades} ASOF LEFT JOIN {Quotes} ON t.sym = q.sym AND t.ts >= q.ts ORDER BY t.id",
+        $"SELECT t.id, q.ts, q.price FROM {Trades} ASOF LEFT OUTER JOIN {Quotes} ON q.ts < t.ts AND q.sym = t.sym ORDER BY t.id",
+        $"SELECT t.id, q.ts, q.price FROM {Trades} ASOF INNER JOIN {Quotes} ON t.sym = q.sym AND t.ts <= q.ts ORDER BY t.id",
+        $"SELECT t.id, q.ts, q.price FROM {Trades} ASOF LEFT JOIN {Quotes} ON t.sym = q.sym AND q.ts > t.ts ORDER BY t.id",
+        $"SELECT t.id, q.sym, q.price FROM {Trades} ASOF JOIN (SELECT * FROM {Quotes} WHERE ts <> TIMESTAMP '2024-01-01 09:00:00' AND price <> 7) q ON t.ts >= q.ts ORDER BY t.id",
+        $"SELECT * FROM {Trades} ASOF JOIN {Quotes} USING (sym, ts) ORDER BY id",
+        $"SELECT id, sym, ts, q.ts AS seen, price FROM {Trades} ASOF LEFT JOIN {Quotes} USING (sym, ts) ORDER BY id",
+        // Conditions of one side: those of the right leave its rows out before the nearest is looked for, those of the left its matches.
+        $"SELECT t.id, q.ts, q.price FROM {Trades} ASOF LEFT JOIN {Quotes} ON t.sym = q.sym AND t.ts >= q.ts AND q.price < 1.5 ORDER BY t.id",
+        $"SELECT t.id, q.ts, q.price FROM {Trades} ASOF LEFT JOIN {Quotes} ON t.sym = q.sym AND t.ts >= q.ts AND t.qty > 5 ORDER BY t.id",
+        $"SELECT t.id, q.ts, q.price FROM {Trades} ASOF JOIN {Quotes} ON t.sym = q.sym AND t.ts >= q.ts AND t.qty > 4 AND q.price IS NOT NULL ORDER BY t.id",
+        // Conditions behind it: of the rows it gives.
+        $"SELECT t.id, q.ts, q.price FROM {Trades} ASOF JOIN {Quotes} ON t.sym = q.sym AND t.ts >= q.ts WHERE q.price IS NULL OR t.id < 3 ORDER BY t.id",
+        $"SELECT t.id, q.ts, q.price FROM {Trades} ASOF LEFT JOIN {Quotes} ON t.sym = q.sym AND t.ts >= q.ts WHERE t.sym = 'A' AND t.ts < TIMESTAMP '2024-01-01 11:00:00' ORDER BY t.id",
+        $"SELECT t.id, q.ts FROM {Trades} ASOF JOIN {Quotes} ON t.sym = q.sym AND t.ts <= q.ts WHERE t.ts >= TIMESTAMP '2024-01-01 10:00:00' ORDER BY t.id",
+        // Of the two sides' types, and by numbers, dates and what is computed.
+        $"SELECT t.id, d.day, d.n FROM {Trades} ASOF LEFT JOIN (VALUES (DATE '2024-01-01', 1), (DATE '2024-01-02', 2)) d(day, n) ON t.ts >= d.day ORDER BY t.id",
+        "SELECT a.x, b.y, b.n FROM (VALUES (1), (5), (9), (NULL)) a(x) ASOF LEFT JOIN (VALUES (0.5, 'a'), (4.75, 'b'), (9.0, 'c')) b(y, n) ON a.x > b.y ORDER BY 1",
+        "SELECT a.x, b.y FROM (VALUES (1), (5), (9)) a(x) ASOF LEFT JOIN (VALUES (3.0::DOUBLE), (6.5), (-1.0)) b(y) ON a.x >= b.y ORDER BY 1",
+        "SELECT a.x, b.y FROM (VALUES (1), (5), (9)) a(x) ASOF LEFT JOIN (VALUES (3::BIGINT), (6), (-1)) b(y) ON a.x + 1 <= b.y * 2 AND a.x % 2 = b.y % 2 ORDER BY 1",
+        "SELECT a.d, b.d AS e FROM (SELECT d FROM days) a ASOF LEFT JOIN (SELECT d FROM days) b ON a.d > b.d ORDER BY 1",
+        // Among other joins, in a view of its own, beneath a grouping.
+        $"SELECT t.id, q.price, p.price AS later FROM {Trades} ASOF LEFT JOIN {Quotes} ON t.sym = q.sym AND t.ts >= q.ts ASOF LEFT JOIN {Quotes.Replace(") q(", ") p(")} ON t.sym = p.sym AND t.ts < p.ts ORDER BY t.id",
+        $"SELECT t.id, u.label, q.price FROM {Trades} JOIN u ON u.k = t.id ASOF LEFT JOIN {Quotes} ON t.sym = q.sym AND t.ts >= q.ts ORDER BY 1, 2",
+        $"SELECT x.sym, count(*) AS n, sum(x.price) AS s, count(u.label) AS m FROM (SELECT t.id, t.sym, q.price FROM {Trades} ASOF JOIN {Quotes} ON t.sym = q.sym AND t.ts >= q.ts) x LEFT JOIN u ON u.k = x.id GROUP BY x.sym ORDER BY 1",
+        $"SELECT u.k, (SELECT max(q.price) FROM {Trades} ASOF JOIN {Quotes} ON t.sym = q.sym AND t.ts >= q.ts WHERE t.id = u.k) AS p FROM u ORDER BY 1, 2",
+        // The other kinds: the right rows that are no one's match come too, or the left's alone. (No NULL time on the left: RIGHT and FULL of DuckDB 1.5 give one a match, those of 2.0 do not.)
+        $"SELECT t.id, q.sym, q.ts, q.price FROM (SELECT * FROM {Trades} WHERE ts IS NOT NULL) t ASOF RIGHT JOIN {Quotes} ON t.sym = q.sym AND t.ts >= q.ts ORDER BY 1, 2, 3",
+        $"SELECT t.id, q.sym, q.ts, q.price FROM (SELECT * FROM {Trades} WHERE ts IS NOT NULL) t ASOF FULL JOIN {Quotes} ON t.sym = q.sym AND t.ts >= q.ts ORDER BY 1, 2, 3",
+        $"SELECT t.id, q.sym, q.ts, q.price FROM (SELECT * FROM {Trades} WHERE ts IS NOT NULL) t ASOF FULL OUTER JOIN (SELECT * FROM {Quotes} WHERE price IS DISTINCT FROM 7) q ON t.ts < q.ts ORDER BY 1, 2, 3",
+        $"SELECT id, qty FROM {Trades} ASOF SEMI JOIN {Quotes} ON t.sym = q.sym AND t.ts >= q.ts ORDER BY 1",
+        $"SELECT id, qty FROM {Trades} ASOF ANTI JOIN {Quotes} ON t.sym = q.sym AND t.ts >= q.ts ORDER BY 1",
+        $"SELECT * FROM {Trades} ASOF SEMI JOIN {Quotes} USING (sym, ts) WHERE qty < 9 ORDER BY 1",
+    ];
+
     /// <summary>Outer joins by any condition (Inazuma's alone): one that reads both sides beside equalities, none of equalities, full joins too.</summary>
     public static TheoryData<string> OuterJoins =>
     [

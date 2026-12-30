@@ -223,7 +223,7 @@ module internal SqlFormat =
                 | SqlUnpivotItem.Star(changes, _) -> "*" + (if changes.Exclude.IsEmpty then "" else " EXCLUDE (" + (changes.Exclude |> List.map name |> join ", ") + ")")
             tableRef source + " UNPIVOT " + (if unpivot.IncludesNulls then "INCLUDE NULLS " else "") + "(" + name unpivot.Value + " FOR " + name unpivot.Name + " IN (" + (unpivot.Items |> List.map item |> join ", ") + "))" + alias a
         | SqlTableRef.Join(left, right, kind, condition, _) ->
-            let kindText =
+            let rec textOf (kind: SqlJoinKind) =
                 match kind with
                 | SqlJoinKind.Inner -> "JOIN"
                 | SqlJoinKind.Left -> "LEFT JOIN"
@@ -232,7 +232,8 @@ module internal SqlFormat =
                 | SqlJoinKind.Cross -> "CROSS JOIN"
                 | SqlJoinKind.Semi -> "SEMI JOIN"
                 | SqlJoinKind.Anti -> "ANTI JOIN"
-            let kindText = if condition = SqlJoinCondition.Natural then "NATURAL " + kindText else kindText
+                | SqlJoinKind.AsOf kind -> "ASOF " + textOf kind
+            let kindText = if condition = SqlJoinCondition.Natural then "NATURAL " + textOf kind else textOf kind
             let conditionText =
                 match condition with
                 | SqlJoinCondition.Natural -> ""

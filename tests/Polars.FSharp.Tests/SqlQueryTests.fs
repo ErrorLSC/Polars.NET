@@ -45,12 +45,44 @@ module SqlQueryTests =
 
     let private columnsOf text = (translate text).Columns |> List.map fst
 
+    /// The filters of the two inputs of the one as-of join of a query, once optimized, and of what is above it; each as text, without the numbers of its columns.
+    let private filtersAroundAsOf text =
+        let written (plan: LogicalPlan) =
+            nodes plan
+            |> List.collect (function LogicalPlan.Filter(_, p) -> FilterShapes.conjuncts p | _ -> [])
+            |> List.map (fun p -> System.Text.RegularExpressions.Regex.Replace(LogicalPlanOps.formatScalar p, "#[0-9]+", ""))
+            |> List.sort
+        let plan = LogicalOptimizer.optimize (translated text).Plan
+        match nodes plan |> List.choose (function LogicalPlan.JoinAsOf(l, r, _) -> Some(l, r) | _ -> None) with
+        | [ (l, r) ] ->
+            let inside = written l @ written r
+            written l, written r, written plan |> List.filter (fun p -> not (List.contains p inside))
+        | other -> failwithf "%d as-of joins" other.Length
+
     let rec private readsColumn (prefix: string) (e: ScalarExpr) =
         ScalarExprOps.collectColumns e |> Set.exists (fun c -> c.StartsWith(prefix + "#"))
 
     // ----------------------------------------------------------------------------------------------------------
     // FROM and joins
     // ----------------------------------------------------------------------------------------------------------
+
+    /// A condition on the left goes into it, and on to the right by the equal keys and by the side the match lies on; one on the right stays above: beneath, other rows
+    /// would be the nearest.
+    [<Fact>]
+    let ``An ASOF JOIN lets conditions on its left through`` () =
+        let filters join on where = filtersAroundAsOf $"SELECT ss_qty, qty FROM sales {join} stock ON ss_store = s_id AND {on} WHERE {where}"
+        let left, right, above = filters "ASOF JOIN" "ss_item >= qty" "ss_store = 3 AND ss_item < 10 AND ss_item > 2 AND qty > 1"
+        Assert.Equal((3, 2, 1), (left.Length, right.Length, above.Length))
+        Assert.All(right, (fun p -> Assert.True(p.Contains "s_id" || p.Contains "qty" && p.Contains "<" && p.Contains "10", p)))
+        // Looking forward it is the lower bound that holds of the match; of one time both do on their side.
+        let _, right, _ = filters "ASOF LEFT JOIN" "ss_item < qty" "ss_item < 10 AND 2 < ss_item"
+        Assert.Contains("2", Assert.Single right)
+        let _, right, _ = filters "ASOF LEFT JOIN" "ss_item >= qty" "ss_item = 10"
+        Assert.Contains("<=", Assert.Single right)
+        // The right rows without a match come too: nothing goes past the join.
+        for kind in [ "RIGHT"; "FULL" ] do
+            let left, right, above = filters $"ASOF {kind} JOIN" "ss_item >= qty" "ss_store = 3 AND qty > 1"
+            Assert.Equal((0, 0, 2), (left.Length, right.Length, above.Length))
 
     [<Fact>]
     let ``A comma list joins on the WHERE's equalities`` () =

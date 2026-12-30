@@ -320,6 +320,8 @@ and [<RequireQualifiedAccess>] internal SqlJoinKind =
     | Semi
     /// `ANTI JOIN`: the left's rows that have none.
     | Anti
+    /// `ASOF ... JOIN`: of the right's rows that meet a left one by the equalities of its condition the one nearest by its inequality, that one alone; of any kind above but Cross.
+    | AsOf of SqlJoinKind
 
 and [<RequireQualifiedAccess>] internal SqlJoinCondition =
     | On of SqlExpr

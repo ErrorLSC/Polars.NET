@@ -95,6 +95,10 @@ record CityTotal(string City, decimal Total);
   `now()` and `current_date` are of the run, not of when the query was made.
   A list `b` that holds `a` is asked for as `a <@ b`, with the space: `x <@low` is less than a parameter.
 * **Joins by any condition**: `LEFT`, `RIGHT` and `FULL JOIN` too (`ON b.id = a.id AND b.day < a.day`, `ON a.x BETWEEN b.low AND b.high`). One without an equality compares every pair of rows.
+* **The nearest row**: `trades t ASOF JOIN quotes q ON t.symbol = q.symbol AND t.time >= q.time` gives each trade the last quote before it, that one alone. `<=` looks ahead, `<` and `>` leave out an equal time;
+  neither table has to be sorted. `USING (symbol, time)` is short for the same, the last column being the one to come nearest by.
+  * `ASOF LEFT JOIN` keeps the trades without a quote, `RIGHT` and `FULL` the quotes no trade took, `SEMI` and `ANTI` are the trades with and without one.
+  * A condition of one table alone in `ON` is asked before the nearest row is looked for (`AND q.price > 0`: the last quote that has a price), one in `WHERE` of the row found. Of several quotes at one time the last that comes is taken, or the first looking ahead.
 * **Recursive queries**: `WITH RECURSIVE t(id, depth) AS (SELECT id, 0 FROM staff WHERE boss IS NULL UNION ALL SELECT s.id, depth + 1 FROM t JOIN staff s ON s.boss = t.id) SELECT * FROM t` starts from the rows
   of the first part and makes more of those found last, round after round, until a round finds none. `UNION` leaves out rows found before, so it ends also where they go round in a circle.
   * The name stands for the rows of the last round, and may stand anywhere in the step: twice, in a subquery, an outer join, a group, a window. There may be several first parts and several steps, all with the same `UNION`.
