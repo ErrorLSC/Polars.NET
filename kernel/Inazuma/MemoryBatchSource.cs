@@ -5,6 +5,7 @@ using Kaminari.Samidare;
 using Kaminari.Samidare.IR;
 using Kaminari.Sazanami.Arrow.Compute;
 using Kaminari.Sazanami.Arrow.TypeSystem;
+using Kaminari.Sazanami.Expressions;
 using Kaminari.Sazanami.Ordering;
 using Kaminari.Sazanami.Statistics;
 using Microsoft.FSharp.Collections;
@@ -108,8 +109,8 @@ internal sealed class MemoryBatchSource(string name, Schema schema, IReadOnlyLis
 
     public string Name => name;
 
-    // (The engine computes with decimals of 128 bits alone: narrower ones are given so.)
-    public LogicalSchema Schema { get; } = new(ListModule.OfSeq(schema.FieldsList.Select(static f => new LogicalField(f.Name, LogicalType.NewArrow(ArrowTypes.WithWideDecimals(f.DataType)), f.IsNullable))));
+    // (The engine computes with decimals of 128 bits alone: narrower ones are given so. That a column comes as a dictionary is how it is stored: to a query it is of the dictionary's values.)
+    public LogicalSchema Schema { get; } = new(ListModule.OfSeq(schema.FieldsList.Select(static f => new LogicalField(f.Name, LogicalType.NewArrow(ValueTypes.ValueType(ArrowTypes.WithWideDecimals(f.DataType))), f.IsNullable))));
 
     public bool ChecksOrder => _order.Length > 0 && declaredOrder == DeclaredOrder.Check;
 

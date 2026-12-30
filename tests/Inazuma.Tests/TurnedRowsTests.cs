@@ -128,6 +128,9 @@ public sealed class TurnedRowsTests
         Schema schema = new([new Field("k", StringViewType.Default, true), new Field("n", Int32Type.Default, true)], null);
         RecordBatch batch = new(schema, [keys, new Int32Array(new ArrayData(Int32Type.Default, 5, 0, 0, [ArrowBuffer.Empty, numbers]))], 5);
         MemoryBatchSource source = new("rows", schema, [batch], [("k", new(false, true))]);
+        // (A table that says so of its column gives its values all the same.)
+        LogicalField declared = new MemoryBatchSource("rows", new([new Field("k", type, true)], null), []).Schema.Fields.Single();
+        Assert.IsType<StringType>(Assert.IsType<LogicalType.Arrow>(declared.DataType).arrowType);
         LogicalPlan scan = LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), source.Schema), other = LogicalPlan.NewRename(scan, ListModule.OfArray(["k", "n"]), ListModule.OfArray(["k2", "n2"]));
         LogicalPlan join = JoinOn(scan, other, [Col("k")], [Col("k2")], JoinKind.Inner);
         List<string> hashed = GroupedRowsTests.Rows(join, [source], s_sorted, 0, []);
