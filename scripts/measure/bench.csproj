@@ -6,7 +6,7 @@
   </PropertyGroup>
   <!-- run.sh aot. PublishAot must not be passed on the command line: the analyzers' projects would take it for theirs. -->
   <PropertyGroup Condition="'$(Aot)' == 'true'">
-    <PublishAot>true</PublishAot><InvariantGlobalization>true</InvariantGlobalization>
+    <PublishAot>true</PublishAot><InvariantGlobalization>false</InvariantGlobalization> <!-- normalization needs ICU -->
     <SuppressTrimAnalysisWarnings>true</SuppressTrimAnalysisWarnings><SuppressAotAnalysisWarnings>true</SuppressAotAnalysisWarnings>
     <EnableTrimAnalyzer>false</EnableTrimAnalyzer><EnableAotAnalyzer>false</EnableAotAnalyzer>
     <ILLinkTreatWarningsAsErrors>false</ILLinkTreatWarningsAsErrors><IlcTreatWarningsAsErrors>false</IlcTreatWarningsAsErrors>
