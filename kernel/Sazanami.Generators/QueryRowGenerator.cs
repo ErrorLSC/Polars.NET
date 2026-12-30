@@ -61,7 +61,15 @@ public sealed class QueryRowGenerator : IIncrementalGenerator
         {
             bool ofQueryable = RowTypes.FullName(method.ContainingType) is "System.Linq.Queryable" or "Kaminari.Linq.AsyncQueryExtensions";
             if (!ofQueryable && method.ContainingType.ContainingNamespace?.ToDisplayString() is not ("Kaminari" or "Kaminari.Linq")) return ImmutableArray<GeneratedType>.Empty;
-            if (ofQueryable)
+            // Rows in memory given to a step (the inner ones of a join) are written into batches: read as those of AsQuery() are.
+            if (node is InvocationExpressionSyntax { ArgumentList.Arguments: var arguments })
+            {
+                foreach (ArgumentSyntax argument in arguments)
+                    if (argument.NameColon is null && model.GetTypeInfo(argument.Expression, stop) is { Type: { } given, ConvertedType: INamedTypeSymbol { TypeArguments: [var row] } taken }
+                        && RowTypes.FullName(taken) == "System.Collections.Generic.IEnumerable`1" && ElementOf(given) is null)
+                        found.Row(row);
+            }
+            if (ofQueryable || RowTypes.FullName(method.ContainingType) == "Kaminari.Linq.AsOfJoinExtensions")
             {
                 foreach (ITypeSymbol type in method.TypeArguments) found.Element(type);
                 if (method.Name == "Zip" && method.TypeArguments.Length > 1 && ElementOf(method.ReturnType) is INamedTypeSymbol { IsTupleType: true } zipped) found.Zipped(zipped);

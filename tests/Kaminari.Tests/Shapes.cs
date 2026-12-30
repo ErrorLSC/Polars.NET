@@ -335,6 +335,7 @@ public static partial class Shapes
         Rows("join rows kept", static (o, c) => o.Join(c, static x => x.Customer, static y => y.Id, static (x, y) => new { x, y })),
         Rows("join then where", static (o, c) => o.Join(c, static x => x.Customer, static y => y.Id, static (x, y) => new { x.Id, x.Price, y.Age }).Where(static r => r.Age > 40)),
         Rows("join rows kept then select", static (o, c) => o.Join(c, static x => x.Customer, static y => y.Id, static (x, y) => new { x, y }).Where(static r => r.y.Age > 40).Select(static r => new { r.x.Id, r.y.Name })),
+        Rows("join pairs of anonymous", static (o, c) => o.Select(static x => new { x.Id, x.Customer, x.Units }).Join(c.Select(static y => new { y.Id, y.City }), static x => x.Customer, static y => y.Id, null)),
         Rows("join composite key", static (o, c) => o.Join(c, static x => new { A = x.Customer, B = x.Quantity }, static y => new { A = y.Id, B = y.Id % 10 }, static (x, y) => new { x.Id, y.Name })),
         Rows("join nullable key", static (o, c) => o.Join(c, static x => x.Units, static y => (long?)y.Age, static (x, y) => new { x.Id, y.Name })),
         Rows("join string key", static (o, c) => o.Join(c, static x => x.Item, static y => y.City, static (x, y) => new { x.Id, y.Name })),

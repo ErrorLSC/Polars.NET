@@ -80,6 +80,7 @@ internal sealed class RowEmitter
     {
         _ when HasName(type) => $"default({Name(type)})",
         { IsAnonymousType: true } => $"new {{ {string.Join(", ", Columns(type).Select(m => $"{Identifier(m.Symbol.Name)} = {Sample(m.Type, m)}"))} }}",
+        INamedTypeSymbol tuple when IsPlainTuple(type) => $"global::System.ValueTuple.Create({string.Join(", ", tuple.TupleElements.Select(e => Sample(e.Type, member)))})",
         IArrayTypeSymbol { Rank: 1 } array => $"new[] {{ {Sample(array.ElementType, member)} }}",
         INamedTypeSymbol { TypeArguments: [var item] } when RowTypes.FullName(type) == "System.Collections.Generic.List`1" => $"{Api}.FrameRows.ListOf({Sample(item, member)})",
         INamedTypeSymbol { TypeArguments: [var item] } when RowTypes.FullName(type) == "System.Collections.Generic.IEnumerable`1" => $"{Api}.FrameRows.SequenceOf({Sample(item, member)})",
@@ -214,8 +215,9 @@ internal sealed class RowEmitter
         string facts = Facts(members, indent);
         string writes = string.Concat(members.Select((m, i) => $"{indent}        if (writer.Has({i})) writer.Write({i}, row.{Identifier(m.Symbol.Name)});\n"));
         string[] reads = [.. members.Select((m, i) => HasName(m.Type) ? Get(m, i) : $"reader.Get({i}, {Value(m)})")];
-        string row = type.IsAnonymousType ? $"new {{ {string.Join(", ", members.Zip(reads, static (m, read) => $"{Identifier(m.Symbol.Name)} = {read}"))} }}" : $"new {Constructed(type)}({string.Join(", ", reads)})";
-        string sample = type.IsAnonymousType ? Sample(type, new Member(type, type)) : $"default({Constructed(type)})";
+        string row = type.IsAnonymousType ? $"new {{ {string.Join(", ", members.Zip(reads, static (m, read) => $"{Identifier(m.Symbol.Name)} = {read}"))} }}"
+            : $"{(HasName(type) ? $"new {Constructed(type)}" : "global::System.ValueTuple.Create")}({string.Join(", ", reads)})";
+        string sample = type.IsAnonymousType || !HasName(type) ? Sample(type, new Member(type, type)) : $"default({Constructed(type)})";
         return $$"""
             {{Api}}.FrameRows.Model(
             {{indent}}    () => {{sample}},
@@ -329,7 +331,7 @@ internal sealed class RowEmitter
         if (!IsReachable(type)) return Refuse(member.Symbol, member.Type, $"generated code cannot reach '{Show(type)}'. Make it (and the types it is nested in) internal or public.");
         if (type is INamedTypeSymbol { EnumUnderlyingType: { } underlying }) return $"Enum<{name}, {Name(underlying)}>()";
         if (RowTypes.IsFSharp(type)) return Refuse(member.Symbol, member.Type, "F# types are read and written by reflection alone. Use the C# type (T? for an option, List<T> for a list), or remove [FrameRow].");
-        if (RowTypes.IsTuple(type) && !(_ofQuery && IsPlainTuple(type) && HasName(type))) return Refuse(member.Symbol, member.Type, "tuples are read and written by reflection alone. Use a record with named members.");
+        if (RowTypes.IsTuple(type) && !(_ofQuery && IsPlainTuple(type))) return Refuse(member.Symbol, member.Type, "tuples are read and written by reflection alone. Use a record with named members.");
 
         if (RowTypes.IsScalar(type)) return $"Scalar<{name}>()";
         if (type is INamedTypeSymbol { OriginalDefinition.SpecialType: SpecialType.System_Nullable_T, TypeArguments: [var core] })
