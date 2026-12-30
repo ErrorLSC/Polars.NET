@@ -1,5 +1,6 @@
 using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using Apache.Arrow;
 using Kaminari.Inazuma;
 using Kaminari.Samidare.IR;
@@ -34,14 +35,20 @@ internal static class PlanRun
     public static IEnumerable<T> Rows<T>(CompiledQuery query, RowReading reading)
     {
         using RowReader<T> rows = new(query, reading);
-        while (DualMode.Sync(rows.ReadAsync(async: false, CancellationToken.None))) yield return rows.Current;
+        while (DualMode.Sync(rows.MoveToRowsAsync(async: false, CancellationToken.None)))
+        {
+            while (rows.TryNext(out T? row)) yield return row;
+        }
     }
 
     /// <summary>The same, awaited where the engine waits for a source.</summary>
     public static async IAsyncEnumerable<T> RowsAsync<T>(CompiledQuery query, RowReading reading, [EnumeratorCancellation] CancellationToken cancellationToken)
     {
         using RowReader<T> rows = new(query, reading);
-        while (await rows.ReadAsync(async: true, cancellationToken).ConfigureAwait(false)) yield return rows.Current;
+        while (await rows.MoveToRowsAsync(async: true, cancellationToken).ConfigureAwait(false))
+        {
+            while (rows.TryNext(out T? row)) yield return row;
+        }
     }
 
     /// <summary>The rows of a run in a list, <paramref name="most"/> of them at most: no more is read than they need.</summary>
@@ -49,7 +56,7 @@ internal static class PlanRun
     {
         using RowReader<T> rows = new(query, reading);
         List<T> list = [];
-        while (list.Count < most && await rows.ReadAsync(async, cancellationToken).ConfigureAwait(false)) list.Add(rows.Current);
+        while (list.Count < most && await rows.AppendAsync(list, most - list.Count, async, cancellationToken).ConfigureAwait(false)) { }
         return list;
     }
 
@@ -131,7 +138,52 @@ internal sealed class RowReader<T>(CompiledQuery query, RowReading reading) : ID
         return new(true);
     }
 
+    /// <summary>Adds the rows left of the batch at hand, or those of the next one, to <paramref name="list"/>, <paramref name="most"/> of them at most; false at the end.</summary>
+    public async ValueTask<bool> AppendAsync(List<T> list, int most, bool async, CancellationToken cancellationToken)
+    {
+        if (!await MoveToRowsAsync(async, cancellationToken).ConfigureAwait(false)) return false;
+        ArrowBatchCursor<T> rows = _rows!;
+        int end = _next + Math.Min(rows.Length - _next, most);
+        if (rows.Values is { IsEmpty: false } values)
+        {
+            CollectionsMarshal.SetCount(list, list.Count + end - _next);
+            values[_next..end].CopyTo(CollectionsMarshal.AsSpan(list)[^(end - _next)..]);
+            _next = end;
+            return true;
+        }
+        list.EnsureCapacity(list.Count + end - _next);
+        try
+        {
+            while (_next < end) list.Add(rows.ReadRow(_next++));
+        }
+        catch (InvalidOperationException e) when (Failure(e) is { } failure)
+        {
+            throw failure;
+        }
+        return true;
+    }
+
     private async ValueTask<bool> ReadFurtherAsync(bool async, CancellationToken cancellationToken)
+    {
+        if (!await MoveToRowsAsync(async, cancellationToken).ConfigureAwait(false)) return false;
+        Current = Row(_rows!);
+        return true;
+    }
+
+    /// <summary>The next row of the batch at hand; false behind its last.</summary>
+    public bool TryNext([MaybeNullWhen(false)] out T row)
+    {
+        if (_rows is not { } rows || _next == rows.Length)
+        {
+            row = default;
+            return false;
+        }
+        row = Row(rows);
+        return true;
+    }
+
+    /// <summary>To a batch with rows not read yet, the one at hand or a later one; false where there is none.</summary>
+    public async ValueTask<bool> MoveToRowsAsync(bool async, CancellationToken cancellationToken)
     {
         while (_rows is not { } rows || _next == rows.Length)
         {
@@ -141,7 +193,6 @@ internal sealed class RowReader<T>(CompiledQuery query, RowReading reading) : ID
             if (await _stream.ReadAsync(async, cancellationToken).ConfigureAwait(false) is not { } batch) return false;
             _rows = Open(batch, reading.Folding);
         }
-        Current = Row(_rows);
         return true;
     }
 
@@ -151,11 +202,15 @@ internal sealed class RowReader<T>(CompiledQuery query, RowReading reading) : ID
         {
             return rows.ReadRow(_next++);
         }
-        catch (InvalidOperationException e) when (RowNull.At(e, _before) is { } failure)
+        catch (InvalidOperationException e) when (Failure(e) is { } failure)
         {
-            throw reading.Missing is { } find && MissingElementErrors.Explained(failure, find) is { } explained ? explained : failure;
+            throw failure;
         }
     }
+
+    // What to tell of a null that no member can hold; null: another failure.
+    private InvalidOperationException? Failure(Exception e) =>
+        RowNull.At(e, _before) is not { } failure ? null : reading.Missing is { } find && MissingElementErrors.Explained(failure, find) is { } explained ? explained : failure;
 
     /// <summary>The rows of <paramref name="batch"/>, which is theirs from here on, also where this fails.</summary>
     [UnconditionalSuppressMessage("Trimming", "IL2091", Justification = "LINQ asks for queries over types it annotates in no way. The members of a query's elements are named by the lambda that makes them, and kept by generated code (QueryRowGenerator); those of rows by Query's Scan methods.")]

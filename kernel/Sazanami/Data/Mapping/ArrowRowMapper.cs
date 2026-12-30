@@ -3,6 +3,7 @@ using System.Diagnostics.CodeAnalysis;
 using System.Linq.Expressions;
 using System.Reflection;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Text;
 using Apache.Arrow;
 using Microsoft.FSharp.Collections;
@@ -122,6 +123,27 @@ public sealed class ArrowBatchCursor<T> : IDisposable
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public T ReadRow(int index) => _read is { } read ? read(new RowReader(_accessors, index)) : _hydrateRow(_accessors, index);
+
+    /// <summary>The rows as they lie in the batch, where each is the number of its one column and none is null; else none at all.</summary>
+    internal ReadOnlySpan<T> Values
+    {
+        get
+        {
+            if (_batch is not { ColumnCount: 1 } || _batch.Column(0) is not { NullCount: 0 } column || !IsStoredAs(column.Data.DataType)) return default;
+            ReadOnlySpan<byte> bytes = column.Data.Buffers[1].Span.Slice(column.Offset * Unsafe.SizeOf<T>(), column.Length * Unsafe.SizeOf<T>());
+            return MemoryMarshal.CreateReadOnlySpan(ref Unsafe.As<byte, T>(ref MemoryMarshal.GetReference(bytes)), column.Length);
+        }
+    }
+
+    private static bool IsStoredAs(Apache.Arrow.Types.IArrowType type) =>
+        typeof(T) == typeof(int) ? type is Apache.Arrow.Types.Int32Type
+        : typeof(T) == typeof(long) ? type is Apache.Arrow.Types.Int64Type
+        : typeof(T) == typeof(double) ? type is Apache.Arrow.Types.DoubleType
+        : typeof(T) == typeof(float) ? type is Apache.Arrow.Types.FloatType
+        : typeof(T) == typeof(short) ? type is Apache.Arrow.Types.Int16Type
+        : typeof(T) == typeof(byte) ? type is Apache.Arrow.Types.UInt8Type
+        : typeof(T) == typeof(uint) ? type is Apache.Arrow.Types.UInt32Type
+        : typeof(T) == typeof(ulong) && type is Apache.Arrow.Types.UInt64Type;
 
     /// <summary>
     /// Whether rows read point into the batch (members such as <see cref="Kaminari.Sazanami.Variants.Variant"/> or

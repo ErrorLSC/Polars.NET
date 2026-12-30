@@ -298,4 +298,24 @@ public sealed class SqlParameterTests
         Assert.Contains("The $ before the value {id} is one too many", Assert.Throws<SqlException>(() => catalog.Query($"SELECT ${id}")).Message);
         Assert.Contains("inside a string", Assert.Throws<SqlException>(() => catalog.Query($"SELECT $$a {id}$$")).Message);
     }
+
+    /// <summary>Lists of single values, taken from the column at once where they lie there as they are in .NET: over several batches, behind a filter, of each number type, with a null no one can hold.</summary>
+    [Fact]
+    public async Task ListsOfSingleValues()
+    {
+        SqlCatalog catalog = new();
+        int[] expected = [.. Enumerable.Range(0, 300_000)];
+        Assert.Equal(expected, catalog.Query("SELECT x::INTEGER FROM range(300000) r(x) ORDER BY x").ToList<int>());
+        Assert.Equal(expected.Select(static x => (long)x), await catalog.Query("SELECT x FROM range(300000) r(x) ORDER BY x").ToListAsync<long>());
+        Assert.Equal(expected.Where(static x => x % 7 == 3).Select(static x => x / 2.0), catalog.Query("SELECT x / 2.0::DOUBLE FROM range(300000) r(x) WHERE x % 7 = 3 ORDER BY x").ToList<double>());
+        Assert.Equal(expected.Take(200).Select(static x => (byte)x), catalog.Query("SELECT x::UTINYINT FROM range(200) r(x) ORDER BY x").ToList<byte>());
+        Assert.Equal(expected.Take(200).Select(static x => (short)-x), catalog.Query("SELECT (-x)::SMALLINT FROM range(200) r(x) ORDER BY x").ToList<short>());
+        Assert.Equal(expected.Take(200).Select(static x => (ulong)x), catalog.Query("SELECT x::UBIGINT FROM range(200) r(x) ORDER BY x").ToList<ulong>());
+        Assert.Equal(expected.Take(200).Select(static x => x / 4f), catalog.Query("SELECT (x / 4.0::DOUBLE)::REAL FROM range(200) r(x) ORDER BY x").ToList<float>());
+        // As another type than the column's, and with nulls.
+        Assert.Equal(expected.Take(200).Select(static x => (long)x), catalog.Query("SELECT x::INTEGER FROM range(200) r(x) ORDER BY x").ToList<long>());
+        Assert.Equal(expected.Take(200).Select(static x => x == 150 ? (int?)null : x), catalog.Query("SELECT nullif(x, 150)::INTEGER FROM range(200) r(x) ORDER BY x").ToList<int?>());
+        Assert.Contains("at row 150", Assert.Throws<InvalidOperationException>(() => catalog.Query("SELECT nullif(x, 150)::INTEGER FROM range(200) r(x) ORDER BY x").ToList<int>()).Message);
+        Assert.Empty(catalog.Query("SELECT x::INTEGER FROM range(0) r(x)").ToList<int>());
+    }
 }
