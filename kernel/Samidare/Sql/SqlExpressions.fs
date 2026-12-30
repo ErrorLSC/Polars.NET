@@ -150,7 +150,7 @@ module internal SqlExpressions =
               "ifnull"; "greatest"; "least"; "xor"; "bit_count"; "repeat"; "chr"; "ascii"; "unicode"; "ord"; "translate"; "strlen"
               "floor"; "ceil"; "ceiling"; "trunc"; "sign"; "mod"; "sqrt"; "cbrt"; "exp"; "ln"; "log"; "log10"; "log2"; "power"; "pow"; "pi"; "degrees"; "radians"
               "sin"; "cos"; "tan"; "asin"; "acos"; "atan"; "atan2"; "sinh"; "cosh"; "tanh"
-              "date_trunc"; "date_part"; "datepart"; "date_diff"; "datediff"; "last_day"
+              "date_trunc"; "time_bucket"; "date_bin"; "date_part"; "datepart"; "date_diff"; "datediff"; "last_day"
               "year"; "quarter"; "month"; "day"; "dayofmonth"; "dayofweek"; "dayofyear"; "hour"; "minute"; "second"; "isodow"
               "gen_random_uuid"; "uuid"; "timezone"; "now"; "current_timestamp"; "transaction_timestamp"; "today"; "current_date"; "localtimestamp"; "localtime"; "current_time"; "to_timestamp"
               "strftime"; "strptime"; "try_strptime"; "make_date"; "make_time"; "make_timestamp"
@@ -947,6 +947,156 @@ module internal SqlExpressions =
         let written = readInterval binder span text unit
         let time = TimeSpan.FromTicks(written.Days * TimeSpan.TicksPerDay + written.Time.Ticks)
         if written.IsOfMonths then calendarInterval (int written.Months) time else value (lit (LiteralValue.TimeSpan time)) LogicalTypes.Duration
+
+    /// The width of the buckets of `time_bucket`: a length of time in microseconds, or calendar months.
+    [<Struct>]
+    type private BucketWidth =
+        | Micros of micros: int64
+        | Months of months: int
+
+    /// The time a date or a timestamp written out is; None for another expression.
+    let private timeWritten (e: ScalarExpr) : DateTime option =
+        match KnownTimes.tryFold e |> Option.defaultValue e with
+        | ScalarExpr.Literal(LiteralValue.DateTime t)
+        | ScalarExpr.Cast(ScalarExpr.Literal(LiteralValue.DateTime t), _, _) -> Some t
+        | ScalarExpr.Literal(LiteralValue.Date d)
+        | ScalarExpr.Cast(ScalarExpr.Literal(LiteralValue.Date d), _, _) -> Some(d.ToDateTime TimeOnly.MinValue)
+        | _ -> None
+
+    /// `time_bucket(width, at [, origin | offset | zone])`: the start of the bucket `at` lies in, of buckets of one width from an origin on, both ways. Days, weeks and shorter
+    /// ones count from Monday 2000-01-03, months and longer ones from 2000-01-01, as DuckDB's do; an offset moves that origin. A date stays a date where everything is
+    /// whole days. The buckets of an instant are those the clocks of the query's zone show, not UTC's (DuckDB's): a day begins at midnight there. In an hour the clocks show
+    /// twice a bucket of up to an hour is there twice; a longer one is one, and as much longer.
+    let private timeBucket (binder: SqlBinder) (name: string) (spans: SqlSpan list) (args: SqlValue list) : SqlValue =
+        let at, atSpan = args.[1], spans.[1]
+        let micros (t: TimeSpan) = t.Ticks / TimeSpan.TicksPerMicrosecond
+        let perDay = 86_400_000_000L
+        let i64 (n: int64) = lit (LiteralValue.Int64 n)
+        let bin (op: BinaryOp) (a: ScalarExpr) (b: ScalarExpr) = ScalarExpr.Binary(op, a, b)
+        let floorMod (a: int64) (b: int64) = ((a % b) + b) % b
+        let interval (v: SqlValue) (span: SqlSpan) = match v.Expr with ScalarExpr.Literal(LiteralValue.String text) -> intervalOf binder span text "" | _ -> v
+        let width =
+            let given = interval args.[0] spans.[0]
+            let positive (width: BucketWidth) (isPositive: bool) =
+                if isPositive then Some width else fail binder spans.[0] $"The width of the buckets of {name}() is longer than nothing" None
+            match given.Expr with
+            | _ when SqlTypes.isNull given.Type -> None
+            | CalendarInterval(_, time) when time <> TimeSpan.Zero -> fail binder spans.[0] $"Buckets of {name}() are of months or of days, not of both" (Some "A month has no one number of days. An offset may have both: time_bucket(INTERVAL '1 month', ts, INTERVAL '1 month 2 days').")
+            | CalendarInterval(months, _) -> positive (Months months) (months > 0)
+            | ScalarExpr.Literal(LiteralValue.TimeSpan time) -> positive (Micros(micros time)) (micros time > 0L)
+            | _ -> fail binder spans.[0] $"The width of the buckets of {name}() is an interval written in the query, or a parameter" (Some "time_bucket(INTERVAL '15 minutes', ts).")
+        let kind = SqlTypes.classify at.Type
+        match kind with
+        | SqlTypeClass.Date | SqlTypeClass.Timestamp | SqlTypeClass.Instant | SqlTypeClass.Null -> ()
+        | _ -> fail binder atSpan $"{name}() takes a date or a timestamp, not {SqlTypes.display at.Type}" (if kind = SqlTypeClass.String then Some "Cast it: x::TIMESTAMP." else None)
+        // What the buckets begin from: a time the clocks show (known, or worked out for each row), or the months and the length of time the usual origin is moved by.
+        let zone, origin, movedBy, isNull =
+            match List.tryItem 2 args with
+            | None -> binder.Zone, None, (0, TimeSpan.Zero), false
+            | Some third ->
+                match SqlTypes.classify third.Type, third.Expr with
+                | SqlTypeClass.Null, _ -> binder.Zone, None, (0, TimeSpan.Zero), true
+                | _, CalendarInterval moved -> binder.Zone, None, moved, false
+                | _, ScalarExpr.Literal(LiteralValue.TimeSpan time) -> binder.Zone, None, (0, time), false
+                | (SqlTypeClass.Date | SqlTypeClass.Timestamp | SqlTypeClass.Instant), _ -> binder.Zone, Some(local binder third), (0, TimeSpan.Zero), false
+                | SqlTypeClass.String, _ when kind = SqlTypeClass.Instant -> zoneNamed binder spans.[2] third, None, (0, TimeSpan.Zero), false
+                | _ ->
+                    fail binder spans.[2] $"The third argument of {name}() is the origin the buckets begin from, a date or a timestamp, or an offset, an interval written in the query"
+                        (Some "time_bucket(INTERVAL '1 week', ts, TIMESTAMP '2024-01-07 00:00:00'), or time_bucket(INTERVAL '1 day', ts, INTERVAL '6 hours').")
+        let binder = { binder with Zone = zone }
+        let known = origin |> Option.bind (fun o -> timeWritten o.Expr)
+        let staysDate (width: BucketWidth) =
+            kind = SqlTypeClass.Date
+            && (match width with Micros w -> w % perDay = 0L | Months _ -> true)
+            && (match origin with Some o -> SqlTypes.classify o.Type = SqlTypeClass.Date | None -> (snd movedBy).Ticks % TimeSpan.TicksPerDay = 0L)
+        /// The start of the bucket a time of type `t` lies in, and its type: that of the time where that holds it.
+        let start (width: BucketWidth) (time: ScalarExpr) (t: LogicalType) : ScalarExpr * LogicalType =
+            let isDate = SqlTypes.classify t = SqlTypeClass.Date
+            match width with
+            | Micros w ->
+                if fst movedBy <> 0 then fail binder spans.[2] $"Buckets of days or shorter ones are not moved by months" (Some "Say the origin: time_bucket(INTERVAL '1 week', ts, DATE '2024-02-05').")
+                // (Of an origin known, how far behind the start of a bucket of the days since 1970 one begins.)
+                let from =
+                    match origin, known with
+                    | Some o, None -> Choice2Of2 o
+                    | _ -> Choice1Of2(floorMod (micros ((defaultArg known (DateTime(2000, 1, 3) + snd movedBy)) - DateTime.UnixEpoch)) w)
+                let bucket (count: ScalarExpr) (w: ScalarExpr) (from: ScalarExpr option) =
+                    match from with
+                    | None -> bin BinaryOp.Multiply (bin BinaryOp.FloorDivide count w) w
+                    | Some from -> bin BinaryOp.Add (bin BinaryOp.Multiply (bin BinaryOp.FloorDivide (bin BinaryOp.Subtract count from) w) w) from
+                match from, timeWritten time with
+                // Known before a row is read: a filter by it is one by a literal. (Not where the bucket may begin before year 1.)
+                | Choice1Of2 from, Some at when micros (at - DateTime.MinValue) >= w ->
+                    let count = micros (at - DateTime.MinValue) - micros (DateTime.UnixEpoch - DateTime.MinValue)
+                    let made = DateTime.UnixEpoch.AddTicks((count - floorMod (count - from) w) * TimeSpan.TicksPerMicrosecond)
+                    if isDate then lit (LiteralValue.Date(DateOnly.FromDateTime made)), t else lit (LiteralValue.DateTime made), LogicalTypes.Datetime
+                | _ when isDate ->
+                    let days (e: ScalarExpr) = ScalarExpr.Cast(SqlFunctions.daysOf e, LogicalTypes.Int64, false)
+                    let from = match from with Choice1Of2 0L -> None | Choice1Of2 from -> Some(i64 (from / perDay)) | Choice2Of2 o -> Some(days o.Expr)
+                    if w = perDay then time, t
+                    else SqlFunctions.dateOfDays (ScalarExpr.Cast(bucket (days time) (i64 (w / perDay)) from, LogicalTypes.Int32, false)), t
+                | _ ->
+                    // In the units the time is stored in; where those are too coarse for the buckets, in microseconds.
+                    let perSecond = if SqlTypes.classify t = SqlTypeClass.Date then 0L else ticksPerSecond t
+                    let coarser = if perSecond > 0L then 1_000_000L / perSecond else 1L
+                    let holds = perSecond > 0L && (perSecond >= 1_000_000L || w % coarser = 0L && (match from with Choice1Of2 from -> from % coarser = 0L | _ -> false))
+                    let t = if holds then t else LogicalTypes.Datetime
+                    let units (n: int64) = if holds && perSecond > 1_000_000L then n * (perSecond / 1_000_000L) elif holds then n / coarser else n
+                    let count (e: ScalarExpr) = ScalarExpr.Cast(ScalarExpr.Cast(e, t, false), LogicalTypes.Int64, false)
+                    let from = match from with Choice1Of2 0L -> None | Choice1Of2 from -> Some(i64 (units from)) | Choice2Of2 o -> Some(count o.Expr)
+                    ScalarExpr.Cast(bucket (count time) (i64 (units w)) from, t, false), t
+            | Months w ->
+                let monthOf (year: int) (month: int) = (year - 2000) * 12 + month - 1
+                let from, by =
+                    match origin, known with
+                    | None, _ -> fst movedBy, snd movedBy
+                    | Some _, Some o when o.Day = 1 && o.TimeOfDay = TimeSpan.Zero -> monthOf o.Year o.Month, TimeSpan.Zero
+                    | Some _, Some _ -> fail binder spans.[2] $"Buckets of months begin from the first day of one" (Some "To begin them on another day give an offset: time_bucket(INTERVAL '1 month', ts, INTERVAL '14 days').")
+                    | Some _, None -> fail binder spans.[2] $"The origin of buckets of months is a date written in the query, or a parameter" None
+                let from = int (floorMod (int64 from) (int64 w))
+                let moved (e: ScalarExpr) (t: LogicalType) (by: TimeSpan) =
+                    if by = TimeSpan.Zero then e
+                    else
+                        let made = ScalarExpr.Function(ScalarFunction.DtOffsetBy, [ e; lit (LiteralValue.TimeSpan by) ], t)
+                        KnownTimes.tryFold made |> Option.defaultValue made
+                let date = let back = moved time t -by in if isDate then back else ScalarExpr.Function(ScalarFunction.DtDate, [ back ], LogicalTypes.Date)
+                let first =
+                    match timeWritten date, w, from with
+                    | Some d, _, _ when d.Year > 1 + w / 12 ->
+                        let month = monthOf d.Year d.Month
+                        lit (LiteralValue.Date(DateOnly(2000, 1, 1).AddMonths(month - int (floorMod (int64 (month - from)) (int64 w)))))
+                    | _, 1, _ -> (SqlFunctions.truncateDate "MONTH" date).Value
+                    | _, 3, 0 -> (SqlFunctions.truncateDate "QUARTER" date).Value
+                    | _, 12, 0 -> (SqlFunctions.truncateDate "YEAR" date).Value
+                    | _ ->
+                        let i32 (n: int) = lit (LiteralValue.Int32 n)
+                        let year, month = SqlFunctions.datePart ScalarFunction.DtYear date, SqlFunctions.datePart ScalarFunction.DtMonth date
+                        let since = bin BinaryOp.Add (bin BinaryOp.Multiply year (i32 12)) (bin BinaryOp.Subtract month (i32 (2000 * 12 + 1 + from)))
+                        let months = bin BinaryOp.Add (bin BinaryOp.Multiply (bin BinaryOp.FloorDivide since (i32 w)) (i32 w)) (i32 from)
+                        ScalarExpr.Function(ScalarFunction.DtOffsetMonths, [ lit (LiteralValue.Date(DateOnly(2000, 1, 1))); months ], LogicalTypes.Date)
+                moved (if isDate then first else ScalarExpr.Cast(first, t, false)) t by, t
+        match width with
+        | None -> nullOf (if kind = SqlTypeClass.Null then LogicalTypes.Datetime else at.Type)
+        | Some _ when isNull || kind = SqlTypeClass.Null -> nullOf (if kind = SqlTypeClass.Null then LogicalTypes.Datetime else at.Type)
+        | Some width when kind = SqlTypeClass.Instant ->
+            let shown = (local binder at).Expr
+            let first = fst (start width shown LogicalTypes.Datetime)
+            let count (e: ScalarExpr) = ScalarExpr.Cast(e, LogicalTypes.Int64, false)
+            // As far behind the instant as the clocks have gone since.
+            let behind () =
+                value (ScalarExpr.Cast(bin BinaryOp.Subtract (count (utcClock at).Expr) (bin BinaryOp.Subtract (count shown) (count first)), LogicalTypes.DatetimeUtc, false)) LogicalTypes.DatetimeUtc
+            let shownAt = fromZone zone LogicalTypes.Datetime first
+            match width with
+            | _ when zone = "UTC" -> value shownAt LogicalTypes.DatetimeUtc
+            | Micros w when w <= 3_600_000_000L -> behind ()
+            | Micros w when w % perDay <> 0L || (snd movedBy).Ticks % TimeSpan.TicksPerDay <> 0L || origin.IsSome ->
+                // (Begun in an hour shown twice, where the clocks show the start again only behind the instant.)
+                value (ScalarExpr.Conditional(bin BinaryOp.Gt shownAt (ScalarExpr.Cast(at.Expr, LogicalTypes.DatetimeUtc, false)), (behind ()).Expr, shownAt)) LogicalTypes.DatetimeUtc
+            | _ -> value shownAt LogicalTypes.DatetimeUtc
+        | Some width ->
+            let time, t = if kind = SqlTypeClass.Date && not (staysDate width) then ScalarExpr.Cast(at.Expr, LogicalTypes.Datetime, false), LogicalTypes.Datetime else at.Expr, at.Type
+            let first, t = start width time t
+            value first t
 
     /// The interval an expression writes out, `INTERVAL '1 day'`, and what it is multiplied by where it is (`n * INTERVAL '1 day'`); None for another expression, whose
     /// value is a length of time and no longer says what of it is days.
@@ -3448,6 +3598,11 @@ module internal SqlExpressions =
         | "date_trunc" ->
             arity [ 2 ]
             dateTrunc binder call.Arguments.[0].Span call.Arguments.[1].Span ((stringLiteral 0).ToUpperInvariant()) args.[1]
+        | "time_bucket"
+        // (PostgreSQL's name, whose arguments come in the same order.)
+        | "date_bin" ->
+            arity [ 2; 3 ]
+            timeBucket binder name (call.Arguments |> List.map _.Span) args
         | "date_part"
         | "datepart" ->
             arity [ 2 ]

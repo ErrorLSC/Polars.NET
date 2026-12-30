@@ -147,6 +147,44 @@ public sealed class SqlFunctionTests : IClassFixture<SqlFunctionTests.SqlData>
         // A length of time is what passes; days and months are the clocks'.
         Gives(["2024-03-10 12:00:00-04", "2024-03-10 13:00:00-04", "2024-03-10 13:00:00-04", "2024-04-09 12:00:00-04", TimeSpan.FromHours(23)],
             "SELECT (TIMESTAMPTZ '2024-03-09 12:00:00' + INTERVAL '1 day')::VARCHAR, (TIMESTAMPTZ '2024-03-09 12:00:00' + INTERVAL '24 hours')::VARCHAR, (TIMESTAMPTZ '2024-03-09 12:00:00' + (TIMESTAMP '2024-01-02' - TIMESTAMP '2024-01-01'))::VARCHAR, (TIMESTAMPTZ '2024-03-09 12:00:00' + INTERVAL '1 month')::VARCHAR, TIMESTAMPTZ '2024-03-11' - TIMESTAMPTZ '2024-03-10'");
+        // Buckets as the clocks show them: a day begins at midnight there, six hours at 0, 6, 12 and 18, whatever was skipped or shown twice since; of an hour shown twice there are two, and two halves of each.
+        Gives(["2024-03-10 00:00:00-05", "2024-03-11 00:00:00-04", "2024-03-10 00:00:00-05", "2024-03-10 06:00:00-04", "2024-11-03 00:00:00-04", "2024-03-09 00:00:00-05", "2024-03-01 00:00:00-05"],
+            "SELECT time_bucket('1 day', TIMESTAMPTZ '2024-03-10 23:59:59')::VARCHAR, time_bucket('1 day', TIMESTAMPTZ '2024-03-11 00:00:00')::VARCHAR, time_bucket('6 hours', TIMESTAMPTZ '2024-03-10 05:59:00')::VARCHAR, time_bucket('6 hours', TIMESTAMPTZ '2024-03-10 06:00:00')::VARCHAR, time_bucket('6 hours', TIMESTAMPTZ '2024-11-03 05:59:00')::VARCHAR, time_bucket('2 days', TIMESTAMPTZ '2024-03-10 23:00:00')::VARCHAR, time_bucket('1 month', TIMESTAMPTZ '2024-03-31 23:59:00')::VARCHAR");
+        Gives(["2024-11-03 01:00:00-04", "2024-11-03 01:00:00-05", "2024-11-03 01:30:00-04", "2024-11-03 01:30:00-05", "2024-11-03 01:30:00-04", "2024-11-03 01:30:00-05"],
+            "SELECT time_bucket('1 hour', a.tz)::VARCHAR, time_bucket('1 hour', b.tz)::VARCHAR, time_bucket('30 minutes', a.tz)::VARCHAR, time_bucket('30 minutes', b.tz)::VARCHAR, time_bucket('90 minutes', a.tz)::VARCHAR, time_bucket('90 minutes', b.tz)::VARCHAR FROM instants a, instants b WHERE a.id = 7 AND b.id = 8");
+        // In another zone, and from an origin or by an offset, all as clocks show them.
+        Gives(["2024-07-03 11:00:00-04", "2024-07-03 06:00:00-04", "2024-07-03 02:00:00-04", "2024-06-30 00:00:00-04"],
+            "SELECT time_bucket('1 day', t, 'Asia/Tokyo')::VARCHAR, time_bucket('1 day', t, INTERVAL '6 hours')::VARCHAR, time_bucket('1 day', t, TIMESTAMPTZ '2024-07-01 06:00:00Z')::VARCHAR, time_bucket('1 week', t, DATE '2024-01-07')::VARCHAR FROM (SELECT TIMESTAMPTZ '2024-07-04 02:00:00Z' AS t)");
+    }
+
+    /// <summary>Buckets of instants over the days the clocks change on, a row every ten minutes: each lies behind its bucket's start, which is in its own bucket, and those of days are what the clocks show cut down.</summary>
+    [Theory]
+    [InlineData("America/New_York")]
+    [InlineData("Europe/London")]
+    [InlineData("Asia/Kathmandu")]
+    [InlineData("Australia/Lord_Howe")]
+    [InlineData("America/Havana")]
+    [InlineData("UTC")]
+    public void Buckets_WhereTheClocksChange(string zone)
+    {
+        SqlCatalog catalog = new() { TimeZone = zone };
+        catalog.Register("instants", ParquetBatchSource.Open(Path.Combine(_tables.Directory, "instants.parquet")));
+        foreach (string from in (string[])["2024-03-08", "2024-03-29", "2024-04-05", "2024-10-04", "2024-10-25", "2024-11-01"])
+        {
+            string rows = $"(SELECT TIMESTAMPTZ '{from} 00:05:00Z' + h * INTERVAL '10 minutes' AS t FROM range(600) r(h))";
+            foreach (string width in (string[])["10 minutes", "30 minutes", "1 hour", "45 minutes", "90 minutes", "2 hours", "6 hours", "36 hours", "1 day", "2 days", "1 week", "1 month"])
+            {
+                // (Midnight comes twice in Havana, and the second is taken, as date_trunc has it.)
+                if (zone != "America/Havana" || !width.EndsWith("day"))
+                    Assert.Null(SqlOracle.Difference([[0L]], Rows(catalog, $"SELECT count(*) FROM {rows} q WHERE time_bucket('{width}', t) > t")));
+                // (Where a change of the clocks is no whole number of buckets, the one it falls into begins at no time the clocks show a bucket begin at.)
+                if (width is not ("45 minutes" or "90 minutes") && (zone, width) is not ("Australia/Lord_Howe", "1 hour"))
+                    Assert.Null(SqlOracle.Difference([[0L]], Rows(catalog, $"SELECT count(*) FROM {rows} q WHERE time_bucket('{width}', time_bucket('{width}', t)) <> time_bucket('{width}', t)")));
+                if (width.Contains("day") || width.Contains("week") || width.Contains("month"))
+                    Assert.Null(SqlOracle.Difference([[0L]], Rows(catalog, $"SELECT count(*) FROM {rows} q WHERE time_bucket('{width}', t) <> time_bucket('{width}', t::TIMESTAMP)::TIMESTAMPTZ")));
+            }
+            Assert.Null(SqlOracle.Difference([[0L]], Rows(catalog, $"SELECT count(*) FROM {rows} q WHERE time_bucket('1 hour', t) <> date_trunc('hour', t) OR time_bucket('1 week', t) <> date_trunc('week', t) OR time_bucket('3 months', t) <> date_trunc('quarter', t)")));
+        }
     }
 
     /// <summary>
