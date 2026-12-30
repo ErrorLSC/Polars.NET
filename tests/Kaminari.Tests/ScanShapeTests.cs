@@ -26,6 +26,12 @@ public sealed class ScannedRows : IDisposable
         lock (_written)
         {
             if (!_written.Add(format)) return;
+            if (format == "xlsx")
+            {
+                Write(format, PathOf(format, "orders"), Rows.Orders);
+                Write(format, PathOf(format, "customers"), Rows.Customers);
+                return;
+            }
             WriteTable(format, "orders", Rows.Orders);
             WriteTable(format, "customers", Rows.Customers);
             if (format != "csv") WriteTable(format, "baskets", Rows.Baskets); // (a CSV field holds no list)
@@ -38,8 +44,11 @@ public sealed class ScannedRows : IDisposable
     internal Query<T> Scan<T>(string format, string table, EngineOptions? options)
     {
         Written(format);
-        return With(Scan<T>(format, Path.Combine(_directory, format, table)), options);
+        return With(Scan<T>(format, PathOf(format, table)), options);
     }
+
+    // (A query reads one workbook, not a directory of them.)
+    private string PathOf(string format, string table) => format == "xlsx" ? Path.Combine(_directory, $"{table}.xlsx") : Path.Combine(_directory, format, table);
 
     internal static Query<T> With<T>(Query<T> query, EngineOptions? options) => new(new QueryProvider(((QueryProvider)query.Provider).Root, options), null);
 
@@ -51,6 +60,7 @@ public sealed class ScannedRows : IDisposable
         "ipc" => Query.ScanIpc<T>(path, sortedBy: sortedBy),
         "orc" => Query.ScanOrc<T>(path, sortedBy: sortedBy),
         "avro" => Query.ScanAvro<T>(path, sortedBy: sortedBy),
+        "xlsx" => Query.ScanExcel<T>(path, sortedBy: sortedBy),
         "sql" => OfSql<T>(path),
         _ => throw new ArgumentOutOfRangeException(nameof(format), format, null),
     };
@@ -108,6 +118,9 @@ public sealed class ScannedRows : IDisposable
                 writer.WriteRows(rows);
                 break;
             }
+            case "xlsx":
+                rows.AsQuery().WriteExcel(path);
+                break;
             case "orc":
             {
                 using ArrowRowBuilder<T> builder = new();
@@ -138,7 +151,7 @@ public abstract class ScanShapes(ScannedRows rows, string format) : IClassFixtur
             try
             {
                 ShapeTests.Check(name, options => rows.Scan<Order>(format, "orders", options), options => rows.Scan<Customer>(format, "customers", options),
-                    format == "csv" ? null : options => rows.Scan<Basket>(format, "baskets", options));
+                    format is "csv" or "xlsx" ? null : options => rows.Scan<Basket>(format, "baskets", options));
             }
             catch (Exception e)
             {
@@ -160,6 +173,8 @@ public sealed class IpcScanShapes(ScannedRows rows) : ScanShapes(rows, "ipc");
 public sealed class OrcScanShapes(ScannedRows rows) : ScanShapes(rows, "orc");
 
 public sealed class AvroScanShapes(ScannedRows rows) : ScanShapes(rows, "avro");
+
+public sealed class ExcelScanShapes(ScannedRows rows) : ScanShapes(rows, "xlsx");
 
 /// <summary>Over SQL queries as rows of a type: what follows them in LINQ is planned with them, and gives what it gives over the files.</summary>
 public sealed class SqlShapes(ScannedRows rows) : ScanShapes(rows, "sql");

@@ -85,7 +85,7 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
         "managed engine, a sorted file read with its order checked", "managed engine, a file read from its end", "managed engine, a sorted file sorted the other way round", "managed engine, sorted files merged by their keys", "managed engine, a sorted file grouped as its rows come",
         "managed engine, a sorted file grouped as its rows come, a group over many batches",
         "managed engine, sorted files merged by their keys, hardly a byte held ahead", "managed engine, files sorted in opposite orders merged by their keys",
-        "managed engine, a LINQ query scans parquet files", "managed engine, a LINQ query scans csv files", "managed engine, a LINQ query scans json files", "managed engine, a LINQ query scans ipc files", "managed engine, a LINQ query scans orc files", "managed engine, a LINQ query scans avro files",
+        "managed engine, a LINQ query scans parquet files", "managed engine, a LINQ query scans csv files", "managed engine, a LINQ query scans json files", "managed engine, a LINQ query scans ipc files", "managed engine, a LINQ query scans orc files", "managed engine, a LINQ query scans avro files", "managed engine, a LINQ query scans an xlsx file",
         "a LINQ query written to parquet", "a LINQ query written to csv", "a LINQ query written to json", "a LINQ query written to ipc", "a LINQ query written to avro", "a LINQ query written to excel",
         "a LINQ query written as a dataset, partitioned",
         "managed engine, a SQL query read as objects", "managed engine, a SQL query read by a data reader", "managed engine, a SQL query of files its text names, read as objects",
@@ -1173,6 +1173,15 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
                     Assert.Equal(59_000, read);
                 };
             }
+            case "managed engine, a LINQ query scans an xlsx file":
+                Kaminari.Linq.QueryExtensions.AsQuery((Queried[])[.. Enumerable.Range(0, 60_000).Select(static i => new Queried(i, $"p{i % 1000}"))]).WriteExcel(At("scanned.xlsx"));
+                return () =>
+                {
+                    Kaminari.Query<WidelyQueried> query = Kaminari.Query.ScanExcel<WidelyQueried>(At("scanned.xlsx"));
+                    Assert.Equal(30_000, query.Where(static r => r.Id % 2 == 0).ToList().Count);
+                    Assert.Equal(60_000, query.Count());
+                    Assert.Equal(1000, query.GroupBy(static r => r.Part).Select(static g => g.Count()).ToList().Count);
+                };
             case { } scan when scan.StartsWith("managed engine, a LINQ query scans ", StringComparison.Ordinal):
             {
                 // The files listed, opened and matched with the members (a column widened, so that the reader converts it), then read ahead by the reader's helpers.

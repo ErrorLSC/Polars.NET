@@ -47,8 +47,8 @@ internal abstract class DatasetBatchSource : IBatchSource, ISourceDecoding
     /// <param name="name">The table's name.</param>
     /// <param name="dataset">The dataset's columns.</param>
     /// <param name="columns">Those of them that are the table's, under its names; null for all as they are.</param>
-    /// <param name="options">How the dataset was opened.</param>
-    protected DatasetBatchSource(string name, Schema dataset, IReadOnlyList<TableColumn>? columns, DatasetOptions options)
+    /// <param name="options">How the dataset was opened; null where it is one file that is no dataset.</param>
+    protected DatasetBatchSource(string name, Schema dataset, IReadOnlyList<TableColumn>? columns, DatasetOptions? options)
     {
         Name = name;
         _columns = columns is null ? [.. dataset.FieldsList.Select(static f => new TableColumn(f.Name, f.Name))] : [.. columns];
@@ -62,10 +62,10 @@ internal abstract class DatasetBatchSource : IBatchSource, ISourceDecoding
         _held = [.. _columns.Select(c => dataset.GetFieldByName(c.Column).DataType)];
         _conversions = [.. _columns.Select(c => c.Given is { } given ? ConversionOf(dataset.GetFieldByName(c.Column).DataType, given, c.Name) : null)];
         _stored = _columns.All(static c => c.Given is null) ? null : _columns.Where(static c => c.Given is not null).ToDictionary(static c => c.Name, c => StoredAs(dataset.GetFieldByName(c.Column).DataType), StringComparer.Ordinal);
-        _rowNumbers = options.FileRowIndexColumn;
+        _rowNumbers = options?.FileRowIndexColumn;
         foreach (var (column, conversion) in _columns.Zip(_conversions))
         {
-            if (conversion is not null) options.Given?.Add(column.Column, conversion);
+            if (conversion is not null) options?.Given?.Add(column.Column, conversion);
         }
     }
 

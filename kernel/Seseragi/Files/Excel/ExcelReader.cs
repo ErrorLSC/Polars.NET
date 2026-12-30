@@ -60,6 +60,15 @@ public sealed record ExcelReadOptions
     /// <summary>Whether a number is read without the leading zeros its format shows (for a caller whose released behaviour that is).</summary>
     internal bool LeadingZerosAreNumbers { get; init; }
 
+    /// <summary>
+    /// Whether a row is one where any column of the sheet has a value, not only those read (<see cref="Columns"/>): for a query, whose rows
+    /// are the same whichever of their columns it needs.
+    /// </summary>
+    internal bool RowsOfAllColumns { get; init; }
+
+    /// <summary>The columns read for members of a row type, by name, in the members' types (<see cref="SchemaOverrides"/> then does not count for them).</summary>
+    internal IReadOnlyDictionary<string, SheetMember>? Members { get; init; }
+
     /// <summary>Skip rows without values (default). Otherwise empty rows between rows with values read as nulls.</summary>
     public bool DropEmptyRows { get; init; } = true;
 
@@ -105,6 +114,9 @@ public sealed class ExcelReader : IDisposable, IAsyncDisposable
 
     /// <summary>The Arrow schema of the batches.</summary>
     public Schema Schema => _sheet.Schema;
+
+    /// <summary>About how many rows there are, by what opening read of the sheet and what the file says of it; null where that is nothing.</summary>
+    internal long? EstimatedRows => _sheet.EstimatedRows;
 
     /// <summary>The sheet being read.</summary>
     public ExcelSheetInfo Sheet { get; }

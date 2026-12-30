@@ -97,6 +97,8 @@ record CityTotal(string City, decimal Total);
   open, and there is nothing to dispose. An order a Parquet file declares of its rows is trusted. Of any format, and of rows in memory, the caller may say the order they are
   stored in, as the query that would sort them so (`Query.ScanCsv<Entry>("logs/*.csv", sortedBy: rows => rows.OrderBy(r => r.Time))`): a query then sorts no more by it, reads the last rows from the end where the format
   has one, and groups and joins by it as the rows come. It is believed without a look: where the rows do not come so, results are wrong. Rows in memory and files, of any formats, go together in one query.
+  * **Excel**: `Query.ScanExcel<T>("book.xlsx")` reads one sheet of one workbook (`.xlsx`, `.xlsb`, `.xls`, `.ods`), no directory and no glob: the first one, or that of `new() { SheetName = "Sales" }`, or a table of it (`TableName`). The values are read as the members'
+    types, as those of CSV are, and a cell that is none fails the query by its name (`Cell B7`). A row is one where any column has a value. Each run reads the sheet from its start: a filter saves nothing, a `Take` ends the read early.
 * **Text of full and half width, letters with marks**: `s.Normalize(NormalizationForm.FormKC)` and `s.IsNormalized()` are .NET's own, in SQL `NORMALIZE(s, NFKC)` and
   `s IS [NOT] [NFC | NFD | NFKC | NFKD] NORMALIZED` (NFC where none is named): `ＡＢＣ` and `ABC`, `ｶﾞ` and `ガ` are one key once both are in NFKC. .NET normalizes by ICU: in a program
   without it (`InvariantGlobalization`) such a query is refused.
@@ -123,18 +125,19 @@ record CityTotal(string City, decimal Total);
   those clocks show. `ts AT TIME ZONE 'America/New_York'` reads one in another zone, or makes one of a `TIMESTAMP`. A day or a week written out moves what they show (`ts + INTERVAL '1 day'`: noon stays noon where the clocks change), `INTERVAL '24 hours'`, a `TimeSpan` and the time between two instants pass.
   `now()` and `current_date` are of the run, not of when the query was made.
   A list `b` that holds `a` is asked for as `a <@ b`, with the space: `x <@low` is less than a parameter.
+  `7 / 2` and `7 // 2` of integers are both 3, truncated toward zero, and NULL by 0; `//` takes nothing but integers (`trunc(x / y)` is for the others).
   Shorter ways to write a query, as DuckDB has them: `FROM t` alone, or before `SELECT`; `TABLE t`; `SELECT * EXCLUDE (a) REPLACE (b + 1 AS b) RENAME (c AS d)`; `UNION [ALL] BY NAME`, where a side without a column has NULLs in it;
   `count(*) FILTER (paid)`; `1_000_000`, `0xFF`. `FETCH FIRST 3 ROWS WITH TIES` gives the rows tied with the third too. `x = ANY (list)` is `x IN` its values, and `> ALL (list)` compares with each; of a list that is NULL either is NULL.
-  `7 / 2` and `7 // 2` of integers are both 3, truncated toward zero, and NULL by 0; `//` takes nothing but integers (`trunc(x / y)` is for the others).
   A window's frame may leave out rows: `sum(x) OVER (ORDER BY day ROWS BETWEEN 3 PRECEDING AND 3 FOLLOWING EXCLUDE CURRENT ROW)`, `EXCLUDE GROUP` (the row and those tied with it) and `EXCLUDE TIES`.
 * **Files named in SQL**: `SELECT * FROM 'sales/*.parquet'`, `FROM read_csv('sales.csv', delim := ';', types := {'code': 'VARCHAR'})`. **Off unless the program says `new SqlCatalog { AllowFileReads = true }`**: whoever writes the text
   then reads every file the program may read, and no text can switch it on. `COPY` reads by the same rule; that it writes is up to the program, which calls `Execute` for it.
-  * The path is a file, a directory or a glob, in single quotes; its extension says the format (`.parquet`, `.csv`, `.tsv`, `.json`, `.jsonl`, `.arrow`, `.avro`, `.orc`). Without an alias the table goes by the file's name: `SELECT a.id FROM 'a.csv'`.
+  * The path is a file, a directory or a glob, in single quotes; its extension says the format (`.parquet`, `.csv`, `.tsv`, `.json`, `.jsonl`, `.arrow`, `.avro`, `.orc`, `.xlsx`, `.xlsb`, `.xls`, `.ods`). Without an alias the table goes by the file's name: `SELECT a.id FROM 'a.csv'`.
   * `read_parquet`, `read_csv`, `read_json`, `read_arrow`, `read_avro` and `read_orc` take a path, a list of them or a parameter (`read_parquet(@paths)`), and options by DuckDB's names, with `:=` or `=`. All: `filename` and `file_row_number` (true, or a name for
     the column), `hive_partitioning`, `union_by_name`. CSV: `header`, `delim`, `quote`, `nullstr`, `comment`, `skip`, `types`, `all_varchar`, `sample_size`, `decimal_separator`, `thousands`, `encoding`, `ignore_errors`; JSON: `format`, `types`, `sample_size`, `ignore_errors`.
   * Unlike DuckDB a CSV file's separator and header are not guessed: a comma (a tab in `.tsv`) and a header unless said. `ignore_errors` makes a null of a value that does not fit, and keeps its row.
   * The files are listed and what tells their columns is read as the query is made, which `QueryAsync` waits for without a thread; their rows are read as it runs.
-  * Not there: files of a store (`catalog.Add("sales", Query.ScanParquet(path, new() { Store = store }))`), Excel.
+  * `read_xlsx('book.xlsx', sheet := 'Sales')` reads one sheet of one workbook, the first unless said: no glob, no list. Its options are `sheet`, `table` (a table of the workbook, by its name), `header`, `types`, `all_varchar` and `sample_size`.
+  * Not there: files of a store (`catalog.Add("sales", Query.ScanParquet(path, new() { Store = store }))`).
 * **Joins by any condition**: `LEFT`, `RIGHT` and `FULL JOIN` too (`ON b.id = a.id AND b.day < a.day`, `ON a.x BETWEEN b.low AND b.high`). One without an equality compares every pair of rows.
 * **The nearest row**: `trades t ASOF JOIN quotes q ON t.symbol = q.symbol AND t.time >= q.time` gives each trade the last quote before it, that one alone. `<=` looks ahead, `<` and `>` leave out an equal time;
   neither table has to be sorted. `USING (symbol, time)` is short for the same, the last column being the one to come nearest by.

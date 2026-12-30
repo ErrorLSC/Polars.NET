@@ -90,7 +90,7 @@ return failures;
 void QueriesWritten()
 {
     Guid key = new("00112233-4455-6677-8899-aabbccddeeff");
-    foreach (string format in (string[])["parquet", "csv", "json", "ipc", "avro"])
+    foreach (string format in (string[])["parquet", "csv", "json", "ipc", "avro", "xlsx"])
     {
         string path = Path.Combine(directory, $"query.{format}");
         var query = trades.AsQuery().OrderByDescending(static t => t.Id).Select(t => new { t.Id, t.Side, Key = key, t.Fee, Named = new Tagged(t.Note, t.Id) }).Select(static r => new { r.Id, r.Side, r.Key, r.Fee, r.Named.Text });
@@ -100,6 +100,7 @@ void QueriesWritten()
             "csv" => query.WriteCsv(path),
             "json" => query.WriteJson(path),
             "ipc" => query.WriteIpc(path),
+            "xlsx" => query.WriteExcel(path),
             _ => query.WriteAvro(path),
         };
         Same(2L, rows);
@@ -109,6 +110,7 @@ void QueriesWritten()
             "csv" => Query.ScanCsv<Said>(path),
             "json" => Query.ScanJson<Said>(path),
             "ipc" => Query.ScanIpc<Said>(path),
+            "xlsx" => Query.ScanExcel<Said>(path),
             _ => Query.ScanAvro<Said>(path),
         };
         Same($"{new Said(2, Side.Buy, key, 0, null)} {new Said(1, Side.Sell, key, 3.25m, "text")}".Replace("3.25", "3.250000000000000000").Replace("Fee = 0,", "Fee = 0.000000000000000000,"),
@@ -118,7 +120,6 @@ void QueriesWritten()
     trades.AsQuery().Select(static t => new Tagged(t.Note, t.Id)).WriteJson(written);
     Same("{\"text\":\"text\",\"Number\":1}\n{\"text\":null,\"Number\":2}\n", File.ReadAllText(written));
     Same(2, trades.AsQuery().WriteParquetDataset(Path.Combine(directory, "set"), dataset: new() { PartitionBy = ["Side"] }).Files.Count);
-    Same(2L, trades.AsQuery().Select(static t => new { t.Id, t.At }).WriteExcel(Path.Combine(directory, "query.xlsx")));
 }
 
 // The condition of an as-of join is taken apart where it is written, and keys, tests and pairs are made of it.

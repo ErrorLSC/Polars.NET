@@ -126,6 +126,22 @@ public sealed class SqlFileTests : IDisposable
     }
 
     [Fact]
+    public void AWorkbook_IsATable()
+    {
+        Copy("a.xlsx", "(SHEET 'Sales')");
+        Assert.Equal([(2, 20), (4, 4.25)], Read("SELECT id, A.amount FROM '~/a.xlsx' WHERE a.amount > 3 ORDER BY id").ToList<(int, double)>());
+        Assert.Equal(Sales, Read("FROM read_xlsx('~/a.xlsx', sheet := 'sales') ORDER BY id").ToList<Sale>());
+        Assert.Equal(Sales, _catalog.Query("FROM read_excel(@path) ORDER BY id", ("path", At("a.xlsx"))).ToList<Sale>());
+        Assert.Equal([(4L, "20")], Read("SELECT count(*), max(amount) FILTER (id = '2') FROM read_xlsx('~/a.xlsx', all_varchar := true)").ToList<(long, string)>());
+        Assert.Equal([1.5m], Read("SELECT amount FROM read_xlsx('~/a.xlsx', types := {Amount: 'DECIMAL(9, 2)'}, sample_size := -1) WHERE id = 1").ToList<decimal>());
+        Assert.Equal([("Id", 5L)], Read("SELECT first(column_1 ORDER BY column_1 DESC), count(*) FROM read_xlsx('~/a.xlsx', header := false)").ToList<(string, long)>());
+        Assert.Equal([("east", 10.5), ("west", 20.25)], _catalog.Query("SELECT region, amount FROM read_xlsx(@path, table := 'sales') ORDER BY region", ("path", ExcelScanTests.Fixture("workbook_xlsxwriter.xlsx"))).ToList<(string, double)>());
+        Assert.Contains(".xlsx alone", Assert.Throws<SqlException>(() => Copy("a.xls")).Message);
+        Assert.Contains("'//' divides integers", Told("SELECT amount // 2 FROM '~/a.xlsx'"));
+        Assert.Contains("trunc(x / y)", Told("SELECT 7 // 2.5"));
+    }
+
+    [Fact]
     public async Task Queries_WaitForTheirFiles()
     {
         Copy("a.parquet");
@@ -156,7 +172,13 @@ public sealed class SqlFileTests : IDisposable
     [InlineData("FROM '~/a'", "The path does not say the format")]
     [InlineData("FROM ''", "The path is empty")]
     [InlineData("FROM read_csv([])", "read_csv names no file")]
-    [InlineData("FROM '~/a.xlsx'", "Excel files are not read by a query")]
+    [InlineData("FROM read_xlsx(['~/a.xlsx', '~/b.xlsx'])", "one workbook at a time")]
+    [InlineData("FROM '~/*.xlsx'", "is a pattern, and a query reads one workbook")]
+    [InlineData("FROM read_xlsx('~/a.xlsx', sheet := 'Sales')", "no sheet named 'Sales' (sheets: Sheet1)")]
+    [InlineData("FROM read_xlsx('~/a.xlsx', table := 'Sales')", "no table named 'Sales' (it has none)")]
+    [InlineData("FROM read_xlsx('~/a.xlsx', table := 'Sales', header := false)", "header does not go with table")]
+    [InlineData("FROM read_xlsx('~/a.xlsx', types := {'idd': 'BIGINT'})", "does not have: idd (its columns: Id, Shop, Amount)")]
+    [InlineData("FROM read_xlsx('~/a.xlsx', range := 'A1:B2')", "range is no option of reading Excel")]
     [InlineData("FROM 's3://bucket/a.parquet'", "Those of a store are added")]
     [InlineData("FROM read_csv('~/a.csv', hearder := true)", "hearder is no option of reading CSV")]
     [InlineData("FROM read_parquet('~/a.parquet', delim := ';')", "delim is no option of reading Parquet")]
@@ -166,12 +188,13 @@ public sealed class SqlFileTests : IDisposable
     [InlineData("FROM read_csv('~/a.csv', types := {'Id': 'NUMBERS'})", "There is no type 'NUMBERS'")]
     [InlineData("FROM read_csv('~/a.csv', types := {'idd': 'BIGINT'})", "The files have no column idd")]
     [InlineData("FROM read_csv('~/a.csv', types := ['BIGINT'])", "types gives columns their types by name")]
-    [InlineData("FROM read_xlsx('~/a.xlsx')", "Table functions are not supported")]
+    [InlineData("FROM read_xml('~/a.xml')", "Table functions are not supported")]
     [InlineData("FROM \"~/a.csv\"", "write a file's path in single quotes")]
     [InlineData("SELECT a.nope FROM '~/a.csv'", "nope")]
     public void WhatIsWrong_IsToldAtItsPlace(string sql, string message)
     {
         Copy("a.csv");
+        Copy("a.xlsx");
         Assert.Contains(message, Told(sql));
     }
 

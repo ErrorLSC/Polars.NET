@@ -38,8 +38,8 @@ internal static class CsvRowSchema
             new Schema([.. schema.FieldsList.Select((f, i) => Field(f, columns[i], write: false))], schema.Metadata), null);
     }
 
-    // Why a member cannot be a CSV column, or null.
-    private static string? Refusal(Type rows, Field field, RowNode node)
+    /// <summary>Why a member cannot be a column of values without parts (of CSV, of a sheet), or null.</summary>
+    public static string? Refusal(Type rows, Field field, RowNode node, string cell = "a CSV field")
     {
         if (node.IsGuid) return null;
         string? what = field.DataType switch
@@ -52,7 +52,7 @@ internal static class CsvRowSchema
             _ => null,
         };
         return what is null ? null
-            : $"The member '{field.Name}' of {rows.Name} is {what}: a CSV field holds one value. Leave the member out of the rows, "
+            : $"The member '{field.Name}' of {rows.Name} is {what}: {cell} holds one value. Leave the member out of the rows, "
               + "make it a flat value (text, a number, a date...), or write such rows as JSON or Parquet.";
     }
 

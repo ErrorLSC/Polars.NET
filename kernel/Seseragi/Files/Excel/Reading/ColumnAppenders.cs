@@ -4,6 +4,8 @@ using System.Text;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Builders;
 using Kaminari.Sazanami.Arrow.TypeSystem;
+using Kaminari.Sazanami.Identifiers;
+using Kaminari.Sazanami.Marshalling;
 using Kaminari.Sazanami.Text;
 using Kaminari.Sazanami.Text.Xml;
 using Kaminari.Seseragi.Files.Excel.Xml;
@@ -21,8 +23,19 @@ internal sealed class AppendContext(string sheet, bool date1904, bool zeros)
 
     public ExcelValueException Mismatch(int row, in Cell cell, string what, bool inferred = false) =>
         new($"Cell {ExcelCellReference.Format(row, cell.Column)} of sheet '{Sheet}' {what}"
-            + (inferred ? "; the column type was inferred from the first rows: read with a larger InferSchemaLength or a schema override." : "."),
+            + (inferred ? "; the column type was inferred from the first rows: read with a larger InferSchemaLength or a schema override (in SQL sample_size or types)." : "."),
             Sheet, ExcelCellReference.Format(row, cell.Column));
+}
+
+/// <summary>How a column is read for a member of a row type.</summary>
+/// <param name="Type">The type its values come in (<see cref="Of"/>).</param>
+/// <param name="IsGuid">Whether they are GUIDs, 16 bytes each, which a cell holds as text.</param>
+/// <param name="EnumType">The enum whose members' names they are, which a cell holds in any case, or as the member's number.</param>
+internal readonly record struct SheetMember(IArrowType Type, bool IsGuid, Type? EnumType)
+{
+    /// <summary>The reading of a member as rows in memory lay it out.</summary>
+    public static SheetMember Of(IArrowType type, bool isGuid, Type? enumType) =>
+        new(!isGuid && type is DictionaryType or StringType or LargeStringType or StringViewType ? StringType.Default : type, isGuid, enumType);
 }
 
 /// <summary>
@@ -30,7 +43,7 @@ internal sealed class AppendContext(string sheet, bool date1904, bool zeros)
 /// raises <see cref="ExcelValueException"/>. Text into a column of another type is parsed when the type was given
 /// (trimmed; ISO 8601 for temporal types), refused when it was inferred.
 /// </summary>
-internal abstract class ColumnAppender(NativeColumnBuilder builder)
+internal abstract class ColumnAppender(NativeColumnBuilder builder) : IDisposable
 {
     public NativeColumnBuilder Builder { get; } = builder;
 
@@ -39,8 +52,17 @@ internal abstract class ColumnAppender(NativeColumnBuilder builder)
 
     public void AppendNull() => Builder.AppendNull();
 
+    /// <summary>Lets go of what the appender holds itself (the builder is the struct's it is a column of).</summary>
+    public virtual void Dispose() { }
+
     /// <summary>Appends a cell of type Number, String, SharedString, Boolean or Temporal.</summary>
     public abstract void Append(RowBuffer row, in Cell cell, AppendContext context);
+
+    /// <summary>The appender for a member's column, or null when Excel values cannot be read as it.</summary>
+    public static ColumnAppender? Create(SheetMember member) =>
+        member.IsGuid ? new GuidAppender(member.Type) :
+        member.EnumType is { } names ? new EnumAppender(names) :
+        Create(member.Type);
 
     /// <summary>The appender for an Arrow type, or null when Excel values cannot be read as it.</summary>
     public static ColumnAppender? Create(IArrowType type) => type switch
@@ -196,6 +218,40 @@ internal sealed class StringAppender() : ColumnAppender(new NativeBinaryBuilder(
         if (CellText.TryFormat(cell, context.Date1904, context.Zeros, text, out int n)) b.Append(text[..n]);
         else b.AppendNull();
     }
+}
+
+/// <summary>GUIDs as rows in memory hold them, from their text.</summary>
+internal sealed class GuidAppender(IArrowType type) : ColumnAppender(NativeColumnBuilder.Create(type))
+{
+    public override void Append(RowBuffer row, in Cell cell, AppendContext context)
+    {
+        if (cell.Type is not (CellType.String or CellType.SharedString)) throw Fail(context, row, cell, $"{Describe(cell)}, not a GUID");
+        if (!GuidText.TryParse(ParseText(context, row, cell), out Guid value))
+            throw Fail(context, row, cell, $"holds '{Shown(row, cell)}', not a GUID (such as 0f8fad5b-d9cb-469f-a165-70867728950e)");
+        Span<byte> bytes = stackalloc byte[16];
+        value.TryWriteBytes(bytes);
+        ((IBytesBuilder)Builder).Append(bytes);
+    }
+}
+
+/// <summary>The names of an enum's members, from those in any case and from the members' numbers.</summary>
+internal sealed class EnumAppender(Type enumType) : ColumnAppender(new NativeBinaryBuilder(StringType.Default))
+{
+    private EnumNameLookup? _names; // native memory: made with the first cell, let go with the reader
+
+    public override void Append(RowBuffer row, in Cell cell, AppendContext context)
+    {
+        _names ??= new(EnumNameLookup.Members(enumType));
+        Span<byte> buffer = stackalloc byte[CellText.MaxLength];
+        scoped ReadOnlySpan<byte> text = default;
+        if (cell.Type is CellType.String or CellType.SharedString) text = ParseText(context, row, cell);
+        else if (cell.Type == CellType.Number && CellText.TryFormat(cell, context.Date1904, zeros: false, buffer, out int n)) text = buffer[..n];
+        int member = text.IsEmpty ? -1 : _names.Find(text);
+        if (member < 0) throw Fail(context, row, cell, text.IsEmpty ? $"{Describe(cell)}, no member of {enumType.Name}" : $"holds '{Utf8Text.Shown(text)}', no member of {enumType.Name}");
+        ((NativeBinaryBuilder)Builder).Append(_names.Name(member));
+    }
+
+    public override void Dispose() => _names?.Dispose();
 }
 
 /// <summary>Decimal128: numbers through their shortest round-trip text, strings parsed; exact at the scale or refused.</summary>

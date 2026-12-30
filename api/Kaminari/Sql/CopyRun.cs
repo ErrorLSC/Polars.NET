@@ -83,6 +83,7 @@ internal sealed class CopyRun
         return SqlOptions.FormatOf(_statement.Path, out tabs) switch
         {
             "orc" => throw _statement.Error(_statement.PathSpan, "ORC files are read, not written", "The formats are PARQUET, CSV, JSON, ARROW, AVRO and XLSX."),
+            "workbook" => throw _statement.Error(_statement.PathSpan, "Workbooks are written as .xlsx alone", "The formats are PARQUET, CSV, JSON, ARROW, AVRO and XLSX."),
             { } format => format,
             null => throw _statement.Error(_statement.PathSpan, "The path does not say the format of the files", "Name it: COPY ... TO 'path' (FORMAT parquet). The formats are PARQUET, CSV, JSON, ARROW, AVRO and XLSX."),
         };

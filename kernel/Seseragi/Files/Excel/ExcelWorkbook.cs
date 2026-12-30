@@ -190,7 +190,7 @@ public sealed class ExcelWorkbook : IDisposable, IAsyncDisposable
         if (options.TableName is { } tableName)
         {
             var table = Tables.FirstOrDefault(t => string.Equals(t.Name, tableName, StringComparison.OrdinalIgnoreCase))
-                ?? throw new ArgumentException($"The workbook has no table named '{tableName}'.", nameof(options));
+                ?? throw new ArgumentException($"The workbook has no table named '{tableName}' ({(Tables.Count == 0 ? "it has none" : $"tables: {string.Join(", ", Tables.Select(static t => t.Name))}")}).", nameof(options));
             if (!ExcelCellReference.TryParseRange(table.Range, out var first, out var last))
                 throw new ExcelFormatException($"Table '{table.Name}' has an invalid range '{table.Range}'.");
             index = Sheets.First(s => s.Name == table.SheetName).Index;

@@ -7,6 +7,7 @@ using Kaminari.Samidare.IR;
 using Kaminari.Sazanami.Concurrency;
 using Kaminari.Seseragi.Files.Avro;
 using Kaminari.Seseragi.Files.Csv;
+using Kaminari.Seseragi.Files.Excel;
 using Kaminari.Seseragi.Files.Ipc;
 using Kaminari.Seseragi.Files.Json;
 using Kaminari.Seseragi.Files.Orc;
@@ -149,6 +150,24 @@ public sealed partial class Query
     public static async Task<Query<T>> ScanAvroAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string path, AvroDatasetOptions? options = null, Func<IQueryable<T>, IOrderedQueryable<T>>? sortedBy = null, CancellationToken cancellationToken = default) =>
         Of(await FileTables.AvroAsync<T>(path, options, async: true, cancellationToken).ConfigureAwait(false), sortedBy);
 
+    /// <summary>
+    /// A query over the rows of one sheet of an Excel or OpenDocument workbook (<c>.xlsx</c>, <c>.xlsb</c>, <c>.xls</c>, <c>.ods</c>): the first one unless the options name another
+    /// (<see cref="ExcelReadOptions.SheetName"/>) or a table (<see cref="ExcelReadOptions.TableName"/>). The values are read as the members' types: a cell that is none of its member's fails the query that reads it, by the
+    /// cell's name. Each run reads the sheet from its first row, whatever a filter keeps.
+    /// </summary>
+    /// <typeparam name="T">The type of the rows: a record, class or struct with a member for each column wanted.</typeparam>
+    /// <param name="path">A workbook's file on this machine; one, not a directory or a glob.</param>
+    /// <param name="options">Which sheet is read, and how; null for the defaults.</param>
+    /// <param name="sortedBy">The order the rows are stored in, as the query that would sort them so: <c>rows => rows.OrderBy(r => r.Day)</c>. See <see cref="Query"/>.</param>
+    /// <exception cref="FileNotFoundException">There is no such file.</exception>
+    /// <exception cref="ArgumentException">A member of <typeparamref name="T"/> has no column, or the workbook no such sheet or table.</exception>
+    /// <exception cref="NotSupportedException">A member a cell cannot hold (a list, a record).</exception>
+    public static Query<T> ScanExcel<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string path, ExcelReadOptions? options = null, Func<IQueryable<T>, IOrderedQueryable<T>>? sortedBy = null) => Of(DualMode.Sync(FileTables.ExcelAsync<T>(path, options, async: false, default)), sortedBy);
+
+    /// <inheritdoc cref="ScanExcel{T}(string, ExcelReadOptions, Func{IQueryable{T}, IOrderedQueryable{T}})"/>
+    public static async Task<Query<T>> ScanExcelAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string path, ExcelReadOptions? options = null, Func<IQueryable<T>, IOrderedQueryable<T>>? sortedBy = null, CancellationToken cancellationToken = default) =>
+        Of(await FileTables.ExcelAsync<T>(path, options, async: true, cancellationToken).ConfigureAwait(false), sortedBy);
+
     // Without a row type: every column of the files, under its name and in its type.
 
     /// <summary>A query over the rows of Parquet files. An order the files declare of their rows is trusted.</summary>
@@ -222,6 +241,23 @@ public sealed partial class Query
     /// <inheritdoc cref="ScanAvro(string, AvroDatasetOptions, string)"/>
     public static async Task<Query> ScanAvroAsync(string path, AvroDatasetOptions? options = null, string? sortedBy = null, CancellationToken cancellationToken = default) =>
         Of(await FileTables.AvroAsync(path, options, async: true, cancellationToken).ConfigureAwait(false), sortedBy);
+
+    /// <summary>
+    /// A query over the rows of one sheet of an Excel or OpenDocument workbook (<c>.xlsx</c>, <c>.xlsb</c>, <c>.xls</c>, <c>.ods</c>): the first one unless the options name another
+    /// (<see cref="ExcelReadOptions.SheetName"/>) or a table (<see cref="ExcelReadOptions.TableName"/>). The types of the columns are inferred from the first rows, unless the options say them
+    /// (<see cref="ExcelReadOptions.SchemaOverrides"/>); a later cell that does not fit fails the query that reads it. Each run reads the sheet from its first row, whatever a filter keeps.
+    /// </summary>
+    /// <param name="path">A workbook's file on this machine; one, not a directory or a glob.</param>
+    /// <param name="options">Which sheet is read, and how; null for the defaults.</param>
+    /// <param name="sortedBy">The order the rows are stored in, as an <c>ORDER BY</c> of SQL says it, by columns alone: <c>"day, id DESC"</c>. It is believed without a look; see <see cref="Query"/>.</param>
+    /// <exception cref="FileNotFoundException">There is no such file.</exception>
+    /// <exception cref="ArgumentException">The workbook has no such sheet, table or column.</exception>
+    /// <exception cref="Kaminari.Samidare.Sql.SqlException"><paramref name="sortedBy"/> is no order by columns of the sheet.</exception>
+    public static Query ScanExcel(string path, ExcelReadOptions? options = null, string? sortedBy = null) => Of(DualMode.Sync(FileTables.ExcelAsync(path, options, async: false, default)), sortedBy);
+
+    /// <inheritdoc cref="ScanExcel(string, ExcelReadOptions, string)"/>
+    public static async Task<Query> ScanExcelAsync(string path, ExcelReadOptions? options = null, string? sortedBy = null, CancellationToken cancellationToken = default) =>
+        Of(await FileTables.ExcelAsync(path, options, async: true, cancellationToken).ConfigureAwait(false), sortedBy);
 
     private static Query Of(IBatchSource table, string? sortedBy) =>
         new(SqlFrontend.Table(table.Name, LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), table.Schema), [SourceBinding.NewTable(sortedBy is null ? table : new OrderedBatchSource(table, SqlFrontend.Order(table.Schema, sortedBy)))]));

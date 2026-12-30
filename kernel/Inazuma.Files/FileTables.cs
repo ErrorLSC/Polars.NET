@@ -4,6 +4,8 @@ using Kaminari.Sazanami.Data.Generated;
 using Kaminari.Seseragi.Files;
 using Kaminari.Seseragi.Files.Avro;
 using Kaminari.Seseragi.Files.Csv;
+using Kaminari.Seseragi.Files.Excel;
+using Kaminari.Seseragi.Files.Excel.Reading;
 using Kaminari.Seseragi.Files.Ipc;
 using Kaminari.Seseragi.Files.Json;
 using Kaminari.Seseragi.Files.Orc;
@@ -98,7 +100,44 @@ internal static class FileTables
         return ReaderBatchSource.Of(NameOf(path), dataset.Typed(new Schema(fields, null)), columns);
     }
 
+    /// <summary>
+    /// The sheet is opened for its columns' names; the values are read as the members' types, whatever they look like, as those of CSV are.
+    /// </summary>
+    public static async ValueTask<IBatchSource> ExcelAsync<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string path, ExcelReadOptions? options, bool async, CancellationToken cancellationToken)
+    {
+        RowMember[] members = MemberColumns.Of<T>();
+        foreach (RowMember member in members)
+        {
+            if (CsvRowSchema.Refusal(typeof(T), member.Field, member.Node, "a cell of a sheet") is { } refusal) throw new NotSupportedException(refusal);
+        }
+        options ??= new();
+        if (options.SchemaOverrides is not null)
+            throw new ArgumentException($"The values are read as the types of {typeof(T).Name}'s members: declare those as needed, and leave out {nameof(ExcelReadOptions)}.{nameof(ExcelReadOptions.SchemaOverrides)}.", nameof(options));
+        var (sheet, rows) = await SheetAsync(path, options, async, cancellationToken).ConfigureAwait(false);
+        string source = $"sheet of '{path}'";
+        string?[] found = MemberColumns.Find(typeof(T), members, sheet, source);
+        if (members.Where((m, i) => found[i] is null && m.IsNeeded).Select(static m => m.Name).ToArray() is { Length: > 0 } lacking)
+            throw MemberColumns.Missing(typeof(T), lacking, sheet, source, await HeaderAsync(path, options, async, cancellationToken).ConfigureAwait(false));
+        List<TableColumn> columns = [];
+        Dictionary<string, SheetMember> read = [];
+        foreach (var (member, column) in members.Zip(found))
+        {
+            if (column is null) continue;
+            columns.Add(new(member.Name, column));
+            read.Add(column, SheetMember.Of(member.Field.DataType, member.Node.IsGuid, member.Node.EnumType));
+        }
+        Schema typed = new([.. sheet.FieldsList.Select(f => read.TryGetValue(f.Name, out SheetMember member) ? new Field(f.Name, member.Type, true) : f)], null);
+        return new ExcelBatchSource(NameOf(path), path, options with { Members = read }, typed, columns, rows);
+    }
+
     // The same files as a table of all their columns, as they are.
+
+    public static async ValueTask<IBatchSource> ExcelAsync(string path, ExcelReadOptions? options, bool async, CancellationToken cancellationToken)
+    {
+        options ??= new();
+        var (sheet, rows) = await SheetAsync(path, options, async, cancellationToken).ConfigureAwait(false);
+        return new ExcelBatchSource(NameOf(path), path, options, sheet, columns: null, rows);
+    }
 
     public static async ValueTask<IBatchSource> ParquetAsync(FilePaths paths, ParquetDatasetOptions? options, bool async, CancellationToken cancellationToken)
     {
@@ -156,6 +195,28 @@ internal static class FileTables
             fields.Add(new(column, type.DataType, true, type.Metadata));
         }
         return ([.. columns], [.. fields]);
+    }
+
+    // Where the names looked at come from, and what else has some: above a table there is often a title, which is then taken for the header.
+    private static async ValueTask<string> HeaderAsync(string path, ExcelReadOptions options, bool async, CancellationToken cancellationToken)
+    {
+        if (options.TableName is not null) return "";
+        if (!options.HasHeader) return " (The sheet is read as having no header.)";
+        using ExcelWorkbook workbook = async ? await ExcelWorkbook.OpenAsync(path, cancellationToken).ConfigureAwait(false) : ExcelWorkbook.Open(path);
+        string[] tables = [.. workbook.Tables.Select(static t => t.Name)];
+        return " (The header is the first row with a value." + (tables.Length == 0 ? ")" : $" A table of the workbook is read by its name, {nameof(ExcelReadOptions)}.{nameof(ExcelReadOptions.TableName)}: it has {string.Join(", ", tables)}.)");
+    }
+
+    // The columns of a workbook's sheet, and about how many rows it has.
+    private static async ValueTask<(Schema Columns, long? Rows)> SheetAsync(string path, ExcelReadOptions options, bool async, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(path);
+        if (path.Contains("://", StringComparison.Ordinal))
+            throw new ArgumentException($"A workbook is read from a file of this machine, not from '{path}': copy it here first.", nameof(path));
+        if (!File.Exists(path) && (Directory.Exists(path) ? "a directory" : path.AsSpan().ContainsAny("*?[") ? "a pattern" : null) is { } several)
+            throw new ArgumentException($"'{path}' is {several}, and a query reads one workbook: name its file. Queries over several go together with Concat, or UNION ALL in SQL.", nameof(path));
+        using ExcelReader reader = async ? await ExcelReader.OpenAsync(path, options, cancellationToken).ConfigureAwait(false) : ExcelReader.Open(path, options);
+        return (reader.Schema, reader.EstimatedRows);
     }
 
     /// <summary>The name of the table of the files at a path: the file's, or the directory's.</summary>

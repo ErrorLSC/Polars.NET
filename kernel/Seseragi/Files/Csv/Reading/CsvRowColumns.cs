@@ -1,7 +1,7 @@
-using System.Buffers.Text;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Builders;
 using Kaminari.Sazanami.Arrow.TypeSystem;
+using Kaminari.Sazanami.Identifiers;
 using Kaminari.Sazanami.Marshalling;
 using Kaminari.Sazanami.Text;
 
@@ -39,7 +39,7 @@ internal sealed class GuidColumn(NativeColumnBuilder b, string name, CsvValueRul
                 Builder.AppendNull();
                 continue;
             }
-            if (TryParse(Trim(text), out Guid value))
+            if (GuidText.TryParse(Trim(text), out Guid value))
             {
                 value.TryWriteBytes(bytes);
                 _b.Append(bytes);
@@ -47,13 +47,6 @@ internal sealed class GuidColumn(NativeColumnBuilder b, string name, CsvValueRul
             else if (!Refuse(text, "{value} is not a GUID (such as 0f8fad5b-d9cb-469f-a165-70867728950e)", out error, hint: false)) return r;
         }
         return -1;
-    }
-
-    private static bool TryParse(ReadOnlySpan<byte> text, out Guid value)
-    {
-        value = default;
-        char format = text.Length switch { 36 => 'D', 32 => 'N', 38 => text[0] == '{' ? 'B' : 'P', _ => '\0' };
-        return format != '\0' && Utf8Parser.TryParse(text, out value, out int used, format) && used == text.Length;
     }
 
     private static ReadOnlySpan<byte> Trim(ReadOnlySpan<byte> text) => text.Trim(" \t"u8);

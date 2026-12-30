@@ -1,6 +1,6 @@
 # Kaminari.Sazanami.Identifiers
 
-Identifiers made by the kernel. Look here before generating a time-ordered UUID of your own.
+Identifiers made by the kernel, and read from text. Look here before generating a time-ordered UUID of your own.
 
 ## Which one to use
 
@@ -8,6 +8,8 @@ Identifiers made by the kernel. Look here before generating a time-ordered UUID 
 |---|---|
 | A UUID version 7 (RFC 9562 §5.7) for now | `Uuid7.New()` |
 | A UUID version 7 for a given time | `Uuid7.At(time)` |
+| A `Guid` from UTF-8 text in any of its usual forms | `GuidText.TryParse` |
+| The 16 big-endian bytes formats store, from UTF-8 text | `UuidText.TryParse` |
 
 ## Uuid7
 

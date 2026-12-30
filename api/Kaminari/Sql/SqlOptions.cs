@@ -23,6 +23,8 @@ internal static class SqlOptions
             ".avro" => "avro",
             ".orc" => "orc",
             ".xlsx" => "xlsx",
+            // (Read, not written.)
+            ".xlsb" or ".xls" or ".ods" => "workbook",
             _ => null,
         };
     }

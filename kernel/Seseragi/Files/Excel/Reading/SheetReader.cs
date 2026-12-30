@@ -49,6 +49,9 @@ internal sealed class SheetReader : IDisposable
 
     public Schema Schema { get; private set; } = null!;
 
+    /// <summary>About how many rows there are, as opening saw it; null where nothing says so.</summary>
+    public long? EstimatedRows { get; private set; }
+
     public static async ValueTask<SheetReader> OpenAsync(SheetSource source, ExcelReadOptions options, string sheet,
         bool date1904, ReadRange? range, bool useAsync, CancellationToken cancellationToken)
     {
@@ -198,7 +201,7 @@ internal sealed class SheetReader : IDisposable
         {
             var missing = overrides.Keys.Where(k => !names.Contains(k)).ToList();
             if (missing.Count > 0)
-                throw new ArgumentException($"Schema overrides name columns sheet '{_context.Sheet}' does not have: {string.Join(", ", missing)}.");
+                throw new ArgumentException($"Schema overrides name columns sheet '{_context.Sheet}' does not have: {string.Join(", ", missing)} (its columns: {string.Join(", ", names)}).");
         }
         var inference = new ColumnInference[_width];
         if (window > 0)
@@ -245,9 +248,11 @@ internal sealed class SheetReader : IDisposable
         List<ColumnAppender> appenders = [];
         foreach (int i in selected)
         {
-            bool inferred = overrides is null || !overrides.ContainsKey(names[i]);
-            IArrowType type = inferred ? inference[i].Type : overrides![names[i]];
-            var appender = ColumnAppender.Create(type)
+            SheetMember member = default;
+            bool isMember = _options.Members?.TryGetValue(names[i], out member) == true;
+            bool inferred = !isMember && (overrides is null || !overrides.ContainsKey(names[i]));
+            IArrowType type = isMember ? member.Type : inferred ? inference[i].Type : overrides![names[i]];
+            var appender = (isMember ? ColumnAppender.Create(member) : ColumnAppender.Create(type))
                 ?? throw new ArgumentException($"Column '{names[i]}' cannot be read as {ArrowTypes.Describe(type)}.");
             appender.Inferred = inferred;
             _slots[i] = appenders.Count;
@@ -257,6 +262,10 @@ internal sealed class SheetReader : IDisposable
         _appenders = [.. appenders];
         _cellOfSlot = new int[_appenders.Length];
         Schema = new Schema(fields, null);
+        EstimatedRows = _sourceDone ? _held.Count
+            : _range is { } whole ? whole.LastRow - whole.FirstRow + 1 - whole.HeaderRows - whole.TotalsRows
+            : _source.Dimension is { } used ? Math.Max(_held.Count, used.LastRow - (_lastRow >= 0 ? _lastRow : used.FirstRow - 1))
+            : null;
         // A sheet without columns has no batches (an Arrow struct needs at least one field).
         _root = fields.Count == 0 ? null : new NativeStructBuilder(new StructType(fields), [.. _appenders.Select(a => a.Builder)]);
 
@@ -348,6 +357,10 @@ internal sealed class SheetReader : IDisposable
                 _cellOfSlot[slot] = k;
                 if (c.Type is not (CellType.Empty or CellType.Error)) any = true;
             }
+            else if (slot == NotSelected && _options.RowsOfAllColumns)
+            {
+                if (c.Type is not (CellType.Empty or CellType.Error)) any = true;
+            }
             else if (slot == Dropped && !_projected && c.Type is not (CellType.Empty or CellType.Error))
             {
                 throw _context.Mismatch(row.Row, c,
@@ -383,6 +396,7 @@ internal sealed class SheetReader : IDisposable
     {
         _root?.Dispose();
         _root = null;
+        foreach (ColumnAppender appender in _appenders) appender.Dispose();
         _source.Dispose();
         _row.Dispose();
         _header.Dispose();

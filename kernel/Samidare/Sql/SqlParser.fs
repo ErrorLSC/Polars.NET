@@ -24,7 +24,7 @@ module internal SqlParser =
     /// The functions of FROM that read files.
     let private fileFunctions =
         System.Collections.Frozen.FrozenSet.ToFrozenSet(
-            [ "read_parquet"; "parquet_scan"; "read_csv"; "read_csv_auto"; "read_json"; "read_json_auto"; "read_ndjson"; "read_ndjson_auto"; "read_arrow"; "read_ipc"; "read_feather"; "read_avro"; "read_orc" ],
+            [ "read_parquet"; "parquet_scan"; "read_csv"; "read_csv_auto"; "read_json"; "read_json_auto"; "read_ndjson"; "read_ndjson_auto"; "read_arrow"; "read_ipc"; "read_feather"; "read_avro"; "read_orc"; "read_xlsx"; "read_excel" ],
             StringComparer.OrdinalIgnoreCase)
 
     /// The edit distance of two words, ignoring case (insertions, deletions, substitutions, adjacent swaps).
@@ -801,7 +801,7 @@ module internal SqlParser =
             else
                 let name = this.Name "for a table"
                 if this.IsSymbol "(" then
-                    this.Fail("Table functions are not supported", this.Peek.Span, "Besides range(...), generate_series(...), UNNEST(...), and those that read files: read_parquet(...), read_csv(...), read_json(...), read_arrow(...), read_avro(...), read_orc(...).")
+                    this.Fail("Table functions are not supported", this.Peek.Span, "Besides range(...), generate_series(...), UNNEST(...), and those that read files: read_parquet(...), read_csv(...), read_json(...), read_arrow(...), read_avro(...), read_orc(...), read_xlsx(...).")
                 let alias = this.Alias "for a table"
                 SqlTableRef.Table(name, alias, this.SpanFrom start)
 

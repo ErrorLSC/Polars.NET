@@ -7,6 +7,7 @@ using Kaminari.Samidare.Sql;
 using Kaminari.Seseragi.Files;
 using Kaminari.Seseragi.Files.Avro;
 using Kaminari.Seseragi.Files.Csv;
+using Kaminari.Seseragi.Files.Excel;
 using Kaminari.Seseragi.Files.Ipc;
 using Kaminari.Seseragi.Files.Json;
 using Kaminari.Seseragi.Files.Orc;
@@ -25,7 +26,7 @@ internal sealed class FileRead
     private readonly SqlFilesText _files;
     private readonly FilePaths _paths;
     private readonly Dictionary<string, SqlOptionText> _given = [];
-    private readonly DatasetOptions _options;
+    private readonly object _options; // those of the format's dataset, or of a workbook's reader
 
     public FileRead(SqlFilesText files)
     {
@@ -48,11 +49,12 @@ internal sealed class FileRead
         string format = files.Function switch
         {
             null => SqlOptions.FormatOf(files.Paths[0].Text, out tabs)
-                ?? throw files.Error(files.Span, "The path does not say the format of the files", "Name it: read_parquet('path'), read_csv, read_json, read_arrow, read_avro, read_orc. (A table's name stands without quotes, or in double ones.)"),
+                ?? throw files.Error(files.Span, "The path does not say the format of the files", "Name it: read_parquet('path'), read_csv, read_json, read_arrow, read_avro, read_orc, read_xlsx. (A table's name stands without quotes, or in double ones.)"),
             "read_parquet" or "parquet_scan" => "parquet",
             "read_csv" or "read_csv_auto" => "csv",
             "read_avro" => "avro",
             "read_orc" => "orc",
+            "read_xlsx" or "read_excel" => "xlsx",
             "read_arrow" or "read_ipc" or "read_feather" => "arrow",
             _ => "json",
         };
@@ -65,7 +67,7 @@ internal sealed class FileRead
             "arrow" => Common(new IpcDatasetOptions(), "Arrow"),
             "avro" => Common(new AvroDatasetOptions(), "Avro"),
             "orc" => Common(new OrcDatasetOptions(), "ORC"),
-            _ => throw files.Error(files.Span, "Excel files are not read by a query", "COPY writes them. Read a workbook by ExcelReader, or save its sheet as CSV."),
+            _ => Excel(),
         };
     }
 
@@ -79,6 +81,7 @@ internal sealed class FileRead
             JsonDatasetOptions json => JsonAsync(json, async, cancellationToken),
             IpcDatasetOptions arrow => FileTables.IpcAsync(_paths, arrow, async, cancellationToken),
             AvroDatasetOptions avro => FileTables.AvroAsync(_paths, avro, async, cancellationToken),
+            ExcelReadOptions excel => ExcelAsync(excel, async, cancellationToken),
             var orc => FileTables.OrcAsync(_paths, (OrcDatasetOptions)orc, async, cancellationToken),
         }).ConfigureAwait(false);
         // (The reader passes over a type of a column there is not.)
@@ -111,6 +114,20 @@ internal sealed class FileRead
                 // (Neither: what is wrong with the lines is told.)
             }
             throw;
+        }
+    }
+
+    // (What the workbook does not have, a sheet, a table or a column given a type, is told by its reader.)
+    private async ValueTask<IBatchSource> ExcelAsync(ExcelReadOptions options, bool async, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await FileTables.ExcelAsync(_paths.All[0], options, async, cancellationToken).ConfigureAwait(false);
+        }
+        catch (ArgumentException e)
+        {
+            string message = e.ParamName is null ? e.Message : e.Message.Replace($" (Parameter '{e.ParamName}')", "", StringComparison.Ordinal);
+            throw _files.Error(_files.Span, message.TrimEnd('.'), null!);
         }
     }
 
@@ -181,6 +198,29 @@ internal sealed class FileRead
         if (Types() is { } types) options = options with { SchemaOverrides = types };
         if (Sample() is var (rows, isGiven) && isGiven) options = options with { InferSchemaLength = rows };
         if (_given.TryGetValue("ignore_errors", out SqlOptionText? errors)) options = options with { IgnoreErrors = errors.Truth() };
+        return options;
+    }
+
+    private ExcelReadOptions Excel()
+    {
+        if (_files.Paths.Length > 1) throw _files.Error(_files.Paths[1].Span, "Excel is read one workbook at a time", "SELECT * FROM 'a.xlsx' UNION ALL BY NAME SELECT * FROM 'b.xlsx'");
+        string[] own = ["sheet", "table", "header", "all_varchar", "types", "sample_size"];
+        foreach (var (name, option) in _given)
+        {
+            if (!own.Contains(name)) throw _files.Error(option.Span, $"{option.Name} is no option of reading Excel", $"Those are {string.Join(", ", own)}.");
+        }
+        ExcelReadOptions options = new();
+        if (_given.TryGetValue("sheet", out SqlOptionText? sheet)) options = options with { SheetName = sheet.One() };
+        if (_given.TryGetValue("header", out SqlOptionText? header)) options = options with { HasHeader = header.Truth() };
+        if (_given.TryGetValue("table", out SqlOptionText? table))
+        {
+            // (The workbook says where a table is and whether it has a header.)
+            if ((sheet ?? header) is { } beside) throw beside.Wrong("does not go with table", "A table of the workbook is found by its name alone, and says itself whether it has a header.");
+            options = options with { TableName = table.One() };
+        }
+        if (Types() is { } types) options = options with { SchemaOverrides = types };
+        if (Sample() is var (rows, isGiven) && isGiven) options = options with { InferSchemaLength = rows };
+        if (_given.TryGetValue("all_varchar", out SqlOptionText? texts) && texts.Truth()) options = options with { InferSchemaLength = 0 };
         return options;
     }
 
