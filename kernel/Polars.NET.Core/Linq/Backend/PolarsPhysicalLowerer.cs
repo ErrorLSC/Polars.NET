@@ -313,7 +313,6 @@ internal static class PolarsPhysicalLowerer
     {
         const string Position = "__asof_position", Match = "__asof_match";
         var (left, right, spec) = (join.left, join.right, join.spec);
-        if (spec.How.IsRight || spec.How.IsFull) throw new NotSupportedException($"An as-of join that keeps the unmatched rows of its right side ({(spec.How.IsRight ? "RIGHT" : "FULL")}) is not supported by the Polars engine yet.");
         bool numbered = false;
         if (!spec.InputsInOrder)
         {
@@ -336,6 +335,34 @@ internal static class PolarsPhysicalLowerer
         static FSharpList<SortOrder> Ascending(ScalarExpr key) => ListModule.OfArray([new SortOrder(key, false, false)]);
         static bool IsInOrder(LogicalPlan input, ScalarExpr key) => KnownOrder.comesBy(!SamidareConfig.AllowUnstableOrdering, Ascending(key), input);
     }
+
+    /// <summary>
+    /// An as-of join that keeps the right rows that are no one's match, which the engine has not: the same without them, whose matches are told
+    /// by the number of the right row, then the right rows none of these numbers is of.
+    /// </summary>
+    private static LogicalPlan WithUnmatchedRight(LogicalPlan.JoinAsOf join)
+    {
+        const string Row = "__asof_row";
+        var spec = join.spec;
+        ScalarExpr row = ScalarExpr.NewColumn(Row);
+        LogicalPlan right = Once(LogicalPlan.NewWithRowIndex(join.right, Row, 0u));
+        LogicalPlan matched = Once(LogicalPlan.NewJoinAsOf(join.left, right, new LogicalAsOfJoinSpec(
+            spec.How.IsFull ? AsofKind.Left : AsofKind.Inner, spec.LeftOn, spec.RightOn, spec.LeftBy, spec.RightBy, spec.Strategy, spec.Tolerance, spec.AllowEq, spec.InputsInOrder, spec.MaintainOrder, spec.Suffix)));
+        LogicalPlan taken = LogicalPlan.NewProject(LogicalPlan.NewFilter(matched, ScalarExpr.NewUnary(UnaryOp.IsNotNull, row)), ListModule.OfArray([Tuple.Create(Row, row)]));
+        LogicalPlan rest = LogicalPlan.NewJoin(right, taken, ListModule.OfArray([row]), ListModule.OfArray([row]), JoinKind.Anti, null, JoinKeyCoalescing.Default, false, spec.MaintainOrder);
+        LogicalField[] columns = [.. IrOps.InferSchema(join).Fields];
+        string[] ofRight = [.. IrOps.InferSchema(join.right).ColumnNames];
+        int left = columns.Length - ofRight.Length;
+        return LogicalPlan.NewUnion(
+            LogicalPlan.NewProject(matched, ListModule.OfSeq(columns.Select(static c => Tuple.Create(c.Name, ScalarExpr.NewColumn(c.Name))))),
+            LogicalPlan.NewProject(rest, ListModule.OfSeq(columns.Select((c, i) => Tuple.Create(c.Name, i < left ? ScalarExpr.NewLiteral(LiteralValue.NewNull(c.DataType)) : ScalarExpr.NewColumn(ofRight[i - left]))))),
+            true);
+
+        // Two read it. (Its number is no other's of the plan: those count up from zero.)
+        static LogicalPlan Once(LogicalPlan plan) => LogicalPlan.NewShared(Interlocked.Decrement(ref s_lastShared), plan);
+    }
+
+    private static int s_lastShared;
 
     /// <summary>
     /// The inputs of an as-of join with the <c>by</c> keys the engine needs as columns of their own: the computed ones, which it
@@ -751,6 +778,8 @@ internal static class PolarsPhysicalLowerer
                     0UL);
             }
 
+            case LogicalPlan.JoinAsOf { spec: var kept } withRight when kept.How.IsRight || kept.How.IsFull:
+                return Lower(WithUnmatchedRight(withRight));
             case LogicalPlan.JoinAsOf { spec: var asked } unsorted when !asked.InputsInOrder || !asked.How.IsLeft:
                 return Lower(OverSortedInputs(unsorted));
             case LogicalPlan.JoinAsOf a:

@@ -107,6 +107,30 @@ let ``AsOf join gives the rows of its kind`` () =
     Conformance.columns t (join AsofKind.Semi) [ "Id"; "G"; "T" ]
     Conformance.rowsInOrder t (join AsofKind.Semi) [ [ 2L; 2L; 4L ]; [ 3L; 1L; 5L ]; [ 4L; 1L; 10L ] ]
     Conformance.rowsInOrder t (join AsofKind.Anti) [ [ 1L; 1L; 1L ] ]
+    Conformance.columns t (join AsofKind.Right) [ "Id"; "G"; "T"; "RG"; "RT"; "RV" ]
+    Conformance.rowsInOrder t (join AsofKind.Right) matched
+    Conformance.rowsInOrder t (join AsofKind.Full) ([ box 1L; 1L; 1L; null; null; null ] :: matched)
+
+type LT3 = { Id: int64; T: Nullable<int64> }
+type RT3 = { T: Nullable<int64>; RV: string }
+
+/// The right rows that are no left row's match come behind the others, those with a null key too; a name both sides have is the right's with the suffix.
+[<Fact>]
+let ``AsOf join gives the right rows without a match behind the others`` () =
+    let t = Tables()
+    let left: LT3 array = [| { Id = 1L; T = n 9L }; { Id = 2L; T = n 1L }; { Id = 3L; T = nul }; { Id = 4L; T = n 8L } |]
+    let right: RT3 array = [| { T = n 20L; RV = "late" }; { T = n 7L; RV = "seven" }; { T = nul; RV = "none" }; { T = n 3L; RV = "three" }; { T = n 7L; RV = "seven again" } |]
+    let join kind ordered =
+        LogicalPlan.JoinAsOf(t.Scan left, t.Scan right, {
+            How = kind; LeftOn = col "T"; RightOn = col "T"; LeftBy = []; RightBy = []; Strategy = AsofStrategy.Backward; Tolerance = None
+            AllowEq = true; InputsInOrder = false; MaintainOrder = ordered; Suffix = Some "_r" })
+    let alone: obj list list = [ [ null; null; 20L; "late" ]; [ null; null; 7L; "seven" ]; [ null; null; null; "none" ]; [ null; null; 3L; "three" ] ]
+    let first: obj list = [ 1L; 9L; 7L; "seven again" ]
+    let last: obj list = [ 4L; 8L; 7L; "seven again" ]
+    Conformance.columns t (join AsofKind.Full true) [ "Id"; "T"; "T_r"; "RV" ]
+    Conformance.rowsInOrder t (join AsofKind.Right true) ([ first; last ] @ alone)
+    Conformance.rowsInOrder t (join AsofKind.Full true) ([ first; [ 2L; 1L; null; null ]; [ 3L; null; null; null ]; last ] @ alone)
+    Conformance.rowsInAnyOrder t (join AsofKind.Right false) ([ first; last ] @ alone)
 
 /// The sides come in any order, and the left rows leave in theirs.
 [<Fact>]
