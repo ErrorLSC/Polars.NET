@@ -228,6 +228,7 @@ internal sealed partial class KeyGroups : IDisposable
         _listed = false;
         foreach (StoredKeys stored in _stored) stored.Reset();
         _codes?.Clear();
+        _places?.Clear();
     }
 
     /// <summary>The native bytes it holds.</summary>
@@ -238,7 +239,7 @@ internal sealed partial class KeyGroups : IDisposable
             long bytes = 8L * _slots.Capacity + 8L * _groupHashes.Capacity + 4L * _localOf.Capacity + 8L * _hashes.Capacity;
             foreach (StoredKeys stored in _stored) bytes += stored.ScratchBytes;
             for (int c = 0; c < _at.Length; c++) bytes += 4L * _at[c].Capacity + 16L * _images[c].Capacity;
-            bytes += _codes?.ScratchBytes ?? 0;
+            bytes += (_codes?.ScratchBytes ?? 0) + (_places?.ScratchBytes ?? 0);
             foreach (NativeArray<BytesBuffer> buffers in _viewBuffers) bytes += (long)sizeof(BytesBuffer) * buffers.Capacity;
             return bytes;
         }
@@ -246,11 +247,13 @@ internal sealed partial class KeyGroups : IDisposable
 
     public void Dispose()
     {
-        foreach (StoredKeys stored in _stored) stored.Dispose();
+        if (_table is null) foreach (StoredKeys stored in _stored) stored.Dispose();
+        _shared?.Dispose();
         foreach (NativeArray<BytesBuffer> buffers in _viewBuffers) buffers.Dispose();
         foreach (NativeArray<int> at in _at) at.Dispose();
         foreach (NativeArray<UInt128> images in _images) images.Dispose();
         _codes?.Dispose();
+        _places?.Dispose();
         _slots.Dispose();
         _groupHashes.Dispose();
         _localOf.Dispose();
@@ -381,6 +384,7 @@ internal sealed partial class KeyGroups : IDisposable
         _groupHashes.At(group) = hash;
         _localOf.Grow(group + 1, group);
         _localOf.At(group) = 0;
+        if (_places is { } places) _stored[0].Place(places, group);
         _slots.At(slot) = Slot(hash, group);
         Count++;
         if (Count * 2 > _slotCount) Rehash();
@@ -425,5 +429,7 @@ internal sealed partial class KeyGroups : IDisposable
             while (_slots.At(slot) != 0) slot = (slot + 1) & mask;
             _slots.At(slot) = Slot(hash, group);
         }
+        if (_stored is not [{ Kind: KeyKind.Fixed8 or KeyKind.Fixed16 or KeyKind.Fixed32 or KeyKind.Fixed64 } only]) return;
+        only.Place(_places ??= new(), Count, 2 * _slotCount);
     }
 }

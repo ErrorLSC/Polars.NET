@@ -12,6 +12,7 @@ namespace Kaminari.Sazanami.Grouping;
 internal sealed partial class KeyGroups
 {
     private KeyCodes? _codes; // null until the first block; off for good where it does not pay
+    private KeyPlaces? _places; // null until the table grows, and where keys are no single whole numbers
 
     /// <summary>
     /// The global group of each row (<paramref name="groups"/>, as many as rows) by key columns given as blocks of the
@@ -35,15 +36,10 @@ internal sealed partial class KeyGroups
         try
         {
             for (int c = 0; c < flat.Length; c++) Prepare(c, flat[c], types[c]);
+            if (_table is { } shared ? PlacedShared(shared, groups) : _places is { } places && places.TryFind(in _batch[0], groups)) return;
             HashRows(rows);
-            ulong before = 0;
-            for (int row = 0; row < rows; row++)
-            {
-                // Rows often come with those of their key.
-                ulong hash = HashOf(row);
-                groups[row] = hash == before && row > 0 && Matches(groups[row - 1], row) ? groups[row - 1] : GroupOf(hash, row);
-                before = hash;
-            }
+            if (_table is { } table) LookShared(table, groups, scratch);
+            else Look(groups, scratch);
         }
         finally
         {
@@ -242,6 +238,8 @@ internal sealed partial class KeyGroups
     private void LetGo()
     {
         _codes?.Dispose();
+        _places?.Dispose();
+        _places = null;
         _slots.Dispose();
         _localOf.Dispose();
         _hashes.Dispose();
@@ -308,16 +306,77 @@ internal sealed partial class KeyGroups
             throw new ArgumentException($"Key column {c} holds {ArrowTypes.Describe(type)}; its first block held {ArrowTypes.Describe(stored.Family)}.");
     }
 
-    /// <summary>The group of row <paramref name="row"/> of the columns prepared, added when it is new.</summary>
+    /// <summary>
+    /// The group of each row of the columns prepared and hashed. The first slot of every hash is read before any key is compared, and
+    /// all keys before any row is looked at again: neither loop waits for a load or guesses at a branch. The rows whose key is
+    /// not in its first slot, or new, are then looked up one by one, in order.
+    /// </summary>
+    private unsafe void Look(Span<int> groups, BlockScratch scratch)
+    {
+        ulong* hashes = scratch.RentPointer<ulong>(groups.Length);
+        int* open = scratch.RentPointer<int>(groups.Length);
+        fixed (int* found = groups)
+        {
+            int left = First(this, hashes, found, open, groups.Length, scratch);
+            for (int i = 0; i < left; i++) found[open[i]] = GroupOf(this, hashes[open[i]], open[i]);
+        }
+    }
+
+    // The rows whose key is in its first slot of the table, and in `open`, ascending, how many are not.
+    private unsafe int First(KeyGroups table, ulong* hashes, int* groups, int* open, int rows, BlockScratch scratch)
+    {
+        byte* same = scratch.RentPointer<byte>(rows);
+        for (int row = 0; row < rows; row++) hashes[row] = HashOf(row);
+        ulong* slots = table._slots.Pointer;
+        int mask = table._slotCount - 1;
+        for (int row = 0; row < rows; row++)
+        {
+            ulong hash = hashes[row], entry = slots[(int)hash & mask];
+            same[row] = Unsafe.BitCast<bool, byte>(IsOf(entry, hash) & (uint)entry != 0);
+            groups[row] = GroupIn(entry) & -(int)same[row]; // of none: the first group, whose key says nothing then
+        }
+        if (table.Count > 0)
+        {
+            for (int c = 0; c < _batch.Length; c++) table._stored[c].Match(groups, in _batch[c], _at[c].Pointer, _images[c].Pointer, same, rows);
+        }
+        int left = 0;
+        for (int row = 0; row < rows; row++)
+        {
+            open[left] = row;
+            left += same[row] ^ 1;
+        }
+        return left;
+    }
+
+    // The group with the key of a row prepared in `rows`; -1: there is none, and it would be in `slot`.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private int GroupOf(ulong hash, int row)
+    private int Search(KeyGroups rows, ulong hash, int row, out int slot)
     {
         int mask = _slotCount - 1;
-        for (int slot = (int)hash & mask; ; slot = (slot + 1) & mask)
+        for (slot = (int)hash & mask; ; slot = (slot + 1) & mask)
         {
             ulong entry = _slots.At(slot);
-            if (entry == 0) return Add(hash, row, slot);
-            if (IsOf(entry, hash) && Matches(GroupIn(entry), row)) return GroupIn(entry);
+            if (entry == 0) return -1;
+            if (IsOf(entry, hash) && Matches(GroupIn(entry), rows, row, prepared: true)) return GroupIn(entry);
         }
+    }
+
+    // The same, added when it is new.
+    private int GroupOf(KeyGroups rows, ulong hash, int row)
+    {
+        int group = Search(rows, hash, row, out int slot);
+        if (group >= 0) return group;
+        for (int c = 0; c < _stored.Length; c++) _stored[c].Append(Count, in rows._batch[c], rows._at[c].At(row), rows._images[c].At(row));
+        return Added(hash, slot);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private bool Matches(int group, KeyGroups rows, int row, bool prepared)
+    {
+        for (int c = 0; c < _stored.Length; c++)
+        {
+            if (!_stored[c].Matches(group, in rows._batch[c], rows._at[c].At(row), rows._images[c].At(row))) return false;
+        }
+        return true;
     }
 }

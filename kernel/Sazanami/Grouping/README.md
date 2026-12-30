@@ -17,6 +17,7 @@ hash table of composite keys, or serializing keys per row to group them, of your
 | Groups, or rows that are not grouped yet, by partitions of their keys' hashes; a table put in that order | `KeyGroups.Partition`, `KeyGroups.Seal` |
 | Partitions told by some of the keys' columns, so that groups by those columns (and others with them) lie in one each | `KeyLead`, given to the tables as `KeyGroups.Lead` |
 | Tables without a key in common laid side by side | `KeyGroups.Concatenate` |
+| One table that several threads number their rows by at once | `KeyGroups.Shared`, and for each thread a `KeyGroups.Over` of it |
 | The number of distinct keys seen; forgetting them | `Count` / `Clear()` |
 
 | A list, map or struct hashed where it lies in a block, written as bytes that compare as the values do, compared with such bytes, and read back from them | `NestedKeys` (`Hash`, `Encode`, `Matches`, `Decode`) |
@@ -41,7 +42,8 @@ reads and stores keys.
   many rows were found. With `nullsEqual`, a null key value equals a null (as `Assign` groups them); without, a row
   with a null key value finds nothing (SQL equality). The caller always says which.
 * **`Assign(keys, types, groups, scratch)`** takes column blocks and gives each row's global group at once. Keys of a few
-  bytes in all are looked up by a 64-bit code first (`KeyCodes`, which turns itself off for longer or many keys). A
+  bytes in all are looked up by a 64-bit code first (`KeyCodes`, which turns itself off for longer or many keys), a single whole number (or date, or time) by an
+  array over the range of the keys where that takes no more room than the table's slots (`KeyPlaces`). The others are hashed, and a block's rows looked up together: first the slots of all, then the keys. A
   table takes blocks alone or arrays alone. **`Keys`** gives a column of the groups' keys as they were compared.
 * **`Merge(other, groups)`** takes in another table's keys by the hashes it kept, and tells each of its groups' id here.
 * **`Append(keys, types, rows, scratch)`** lists the keys of the given rows as new groups without looking whether a key is there
@@ -53,7 +55,8 @@ reads and stores keys.
   maps and structs are keys of blocks alone (see below); as arrays they are not (`NotSupportedException`).
 * **Memory:** the keys seen live in native memory, column by column; `Clear()` forgets them and keeps the memory,
   `Dispose()` frees it. `ScratchBytes` is what it holds.
-* **Not thread-safe**, `Find` included: a probe shared by threads reading side by side takes a lock.
+* **Not thread-safe**, `Find` included: a probe shared by threads reading side by side takes a lock. The exception is a table made by `Shared`: each
+  thread assigns through its own `Over(table)`, which reads the keys there side by side with others and adds new ones alone.
 
 ## Key equality
 

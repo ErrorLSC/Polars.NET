@@ -289,6 +289,7 @@ internal sealed class StoredKeys : IDisposable
     private readonly NativeArray<int> _offsets = new(); // _offsets[g].._offsets[g + 1]: group g's bytes
     private readonly NativeArray<byte> _arena = new();
     private int _arenaLength;
+    private bool _anyNull; // a key of a group is null: known of those added one by one (Append of rows adds none that is looked up)
 
     /// <summary>The column's kind and family, from the first batch (null before it).</summary>
     public KeyKind Kind { get; private set; }
@@ -308,6 +309,7 @@ internal sealed class StoredKeys : IDisposable
     {
         Family = null;
         _arenaLength = 0;
+        _anyNull = false;
     }
 
     /// <summary>
@@ -326,6 +328,15 @@ internal sealed class StoredKeys : IDisposable
         Append(group, at < 0, image, Kind != KeyKind.Bytes || at < 0 ? default : key.Bytes(at));
     }
 
+    /// <summary>Lays out <paramref name="places"/>, <paramref name="most"/> at most, for the keys of the first <paramref name="groups"/> groups, whole numbers.</summary>
+    public void Place(KeyPlaces places, int groups, int most) => places.Lay(_images.AsSpan(0, groups), _nulls.AsSpan(0, groups), most);
+
+    /// <summary>The key of a new group to its place.</summary>
+    public void Place(KeyPlaces places, int group)
+    {
+        if (_nulls.At(group) == 0) places.Add((ulong)_images.At(group), group);
+    }
+
     /// <summary>Whether the keys are held by their bytes: strings, binaries, and what lists, maps and structs are written as.</summary>
     private bool HasBytes => Kind is KeyKind.Bytes or KeyKind.Nested;
 
@@ -340,6 +351,7 @@ internal sealed class StoredKeys : IDisposable
     {
         _nulls.Grow(group + 1, group);
         _nulls.At(group) = isNull ? (byte)1 : (byte)0;
+        _anyNull |= isNull;
         _images.Grow(group + 1, group);
         _images.At(group) = image;
         if (HasBytes) Keep(group, bytes);
@@ -427,12 +439,32 @@ internal sealed class StoredKeys : IDisposable
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public bool Matches(int group, in BatchKey key, int at, UInt128 image)
     {
-        bool isNull = _nulls.At(group) != 0;
+        bool isNull = _anyNull && _nulls.At(group) != 0;
         if (at < 0 || isNull) return at < 0 && isNull;
         if (_images.At(group) != image) return false;
         if (Kind == KeyKind.Nested) return NestedKeys.Matches(BytesOf(group), key.Block, at);
         if (Kind != KeyKind.Bytes || KeyImage.Whole(image)) return true;
         return BytesOf(group).SequenceEqual(key.Bytes(at));
+    }
+
+    /// <summary>
+    /// As <see cref="Matches(int, in BatchKey, int, UInt128)"/>, for many rows: <paramref name="same"/> of a row stays 1 where the key of its group (of
+    /// <paramref name="groups"/>, all of which there are) is its own.
+    /// </summary>
+    public unsafe void Match(int* groups, in BatchKey key, int* at, UInt128* images, byte* same, int rows)
+    {
+        UInt128* stored = _images.Pointer;
+        for (int row = 0; row < rows; row++) same[row] &= Unsafe.BitCast<bool, byte>(stored[groups[row]] == images[row]);
+        if (_anyNull || !key.Plain || key.Kind == KeyKind.Null)
+        {
+            byte* nulls = _nulls.Pointer;
+            for (int row = 0; row < rows; row++) same[row] &= (byte)(nulls[groups[row]] ^ (at[row] >>> 31) ^ 1);
+        }
+        if (!HasBytes) return;
+        for (int row = 0; row < rows; row++)
+        {
+            if (same[row] != 0 && (Kind == KeyKind.Nested || !KeyImage.Whole(images[row]))) same[row] = Unsafe.BitCast<bool, byte>(Matches(groups[row], in key, at[row], images[row]));
+        }
     }
 
     /// <summary>Whether group <paramref name="group"/>'s key is that of group <paramref name="from"/> of <paramref name="other"/>, of the same kind.</summary>
