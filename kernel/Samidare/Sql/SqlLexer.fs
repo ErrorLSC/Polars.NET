@@ -285,6 +285,10 @@ module internal SqlLexer =
                     let hint =
                         match c with
                         | '`' -> Some "Quote names with double quotes: \"name\"."
+                        | '$' ->
+                            let mutable last = i + 1
+                            while last < text.Length && isWordPart text.[last] do last <- last + 1
+                            Some(if last > i + 1 then $"A parameter is written with an at sign: @{text.Substring(i + 1, last - i - 1)}." else "A parameter is written with an at sign: @name.")
                         | '^' -> Some "It is a power in some dialects and the exclusive or of bits in others: write x ** y or xor(x, y)."
                         | _ -> None
                     fail $"Unexpected character '{c}'" i 1 hint

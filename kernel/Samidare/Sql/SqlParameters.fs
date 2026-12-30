@@ -84,8 +84,8 @@ module internal SqlParameters =
             | None -> invalidArg "parameters" $"The parameter {name} is a sequence of values SQL does not know ({value.GetType().Name}): a list is of one type, {kinds}."
         | _ -> SqlExprKind.Literal(literalOf name value)
 
-    /// The query of a text, its parameters found ignoring case; `holes` in the order of their places.
-    let parse (text: string) (holes: SqlHole array) (parameters: IReadOnlyList<struct (string * obj)>) : SqlQuery =
+    /// What `read` makes of a text, its parameters found ignoring case; `holes` in the order of their places.
+    let private parseBy (read: SqlSpan array -> (SqlToken -> SqlExprKind) -> string -> 'T) (text: string) (holes: SqlHole array) (parameters: IReadOnlyList<struct (string * obj)>) : 'T =
         let given = Dictionary<string, SqlExprKind>(StringComparer.OrdinalIgnoreCase)
         for struct (name, value) in parameters do
             let name = if isNull name then "" else name.TrimStart '@'
@@ -114,11 +114,17 @@ module internal SqlParameters =
                 | _ ->
                     let hint = if given.Count = 0 then $"Give it beside the text: (\"{token.Text}\", value)." else $"Given are {names}."
                     raise (SqlException($"No value is given for the parameter @{token.Text}", text, token.Span, Some hint))
-        let query = SqlParser.parseQueryWith places value text
+        let parsed = read places value text
         if unread.Count > 0 then
             let unread = unread |> Seq.map (fun n -> "@" + n) |> String.concat ", "
             invalidArg "parameters" $"The text does not name the parameter {unread}."
-        query
+        parsed
+
+    /// The query of a text.
+    let parse text holes parameters : SqlQuery = parseBy SqlParser.parseQueryWith text holes parameters
+
+    /// The COPY statement of a text.
+    let parseCopy text holes parameters : SqlCopy = parseBy SqlParser.parseCopyWith text holes parameters
 
     /// A value as the text a column is named by.
     let textOf (value: LiteralValue) : string =

@@ -1544,6 +1544,86 @@ module internal SqlParser =
         // Statements
         // ------------------------------------------------------------------------------------------------------
 
+        /// A text of COPY's own: written out, or a value given beside the statement.
+        member this.CopyValue(what: string) : SqlCopyValue =
+            let token = this.Peek
+            let given (text: string) quoted = { Text = text; IsQuotedName = quoted; Span = this.SpanFrom token.Span.Start }
+            match token.Kind with
+            | SqlTokenKind.String | SqlTokenKind.Integer | SqlTokenKind.Decimal | SqlTokenKind.Float | SqlTokenKind.Word ->
+                this.Advance() |> ignore
+                given token.Text false
+            | SqlTokenKind.QuotedIdentifier ->
+                this.Advance() |> ignore
+                given token.Text true
+            | SqlTokenKind.Symbol when token.Text = "-" && (this.PeekAt 1).Kind = SqlTokenKind.Integer ->
+                this.Advance() |> ignore
+                given ("-" + this.Advance().Text) false
+            | SqlTokenKind.Parameter ->
+                this.Advance() |> ignore
+                match parameter token with
+                | SqlExprKind.Literal(SqlLiteral.String s) -> given s false
+                | SqlExprKind.Literal(SqlLiteral.Boolean b) -> given (if b then "true" else "false") false
+                | SqlExprKind.Literal(SqlLiteral.Parameter(_, value)) -> given (Convert.ToString(value.BoxedValue, Globalization.CultureInfo.InvariantCulture)) false
+                | _ -> this.Fail($"{what} is one value, not a list or a null", token.Span)
+            | _ -> this.Expected("a value", $"for {what}")
+
+        /// `COPY table [(columns)] | (query) TO 'path' [[WITH] (options)]`.
+        member this.Copy() : SqlCopy =
+            if not (this.IsWord "COPY") then this.Fail($"Expected COPY ... TO, found {this.Describe this.Peek}", this.Peek.Span, "Only COPY is run as a statement: a query is read with Query(sql).")
+            this.Advance() |> ignore
+            let refuseFrom () =
+                if this.IsWord "FROM" then
+                    this.Fail("COPY ... FROM loads a file into a table that holds rows, which this catalog has none of", this.Peek.Span, "Add the file as a table: catalog.Add(\"sales\", Query.ScanCsv(path)).")
+            let query =
+                if this.IsSymbol "(" then this.Parenthesized(fun () -> this.Query())
+                else
+                    // A table's name is SELECT * FROM it, and its columns SELECT them: read as that, each name at its own place.
+                    let start = this.Position
+                    this.Name "of a table after COPY" |> ignore
+                    let name = tokens.[start .. this.Position - 1]
+                    refuseFrom ()
+                    let columnsFrom = this.Position + 1
+                    let columns =
+                        if this.IsSymbol "(" then
+                            this.Parenthesized(fun () -> this.CommaList(fun () -> this.Identifier "of a column to copy")) |> ignore
+                            tokens.[columnsFrom .. this.Position - 2]
+                        else [||]
+                    let place = { name.[0].Span with Length = 0 }
+                    let word text = { Kind = SqlTokenKind.Word; Text = text; Span = place }
+                    let written =
+                        [| word "SELECT"
+                           if columns.Length = 0 then { Kind = SqlTokenKind.Symbol; Text = "*"; Span = place } else yield! columns
+                           word "FROM"
+                           yield! name
+                           { Kind = SqlTokenKind.End; Text = ""; Span = { Start = text.Length; Length = 0 } } |]
+                    Parser(dialect, text, written, parameter).Query()
+            refuseFrom ()
+            this.ExpectWord("TO", "and the file's path, after what is copied")
+            if this.Peek.Kind <> SqlTokenKind.String && this.Peek.Kind <> SqlTokenKind.Parameter then this.Expected("a path in single quotes", "after TO")
+            let path = this.CopyValue "The path"
+            let options =
+                if this.AcceptWord "WITH" || this.IsSymbol "(" then
+                    if not (this.IsSymbol "(") then this.Expected("'(' with the options", "after WITH")
+                    this.Parenthesized(fun () ->
+                        this.CommaList(fun () ->
+                            // (Words that are keywords elsewhere name options too: NULL.)
+                            let name = this.Peek
+                            if name.Kind <> SqlTokenKind.Word then this.Expected("an option's name", "in the options of COPY")
+                            this.Advance() |> ignore
+                            let what = name.Text.ToUpperInvariant()
+                            let values =
+                                if this.IsSymbol "," || this.IsSymbol ")" then []
+                                elif this.IsSymbol "(" then this.Parenthesized(fun () -> this.CommaList(fun () -> this.CopyValue what))
+                                else [ this.CopyValue what ]
+                            { Name = { Text = name.Text; Quoted = false; Span = name.Span }; Values = values }))
+                else []
+            { Query = query; Path = path.Text; PathSpan = path.Span; Options = options }
+
+        /// Fails where a query is read and the text is a COPY.
+        member this.RefuseCopy() =
+            if this.IsWord "COPY" then
+                this.Fail("COPY writes files, and only a query is read here", this.Peek.Span, "It is run by a method of its own: catalog.Execute(sql).")
+
         member this.Finish(what: string) =
             this.AcceptSymbol ";" |> ignore
             if this.Peek.Kind <> SqlTokenKind.End then this.Expected("the end of the text", $"after the {what}")
@@ -1566,9 +1646,17 @@ module internal SqlParser =
     /// Reads a query whose `@name`s and `holes` stand for the literals and the lists `parameter` gives for them.
     let parseQueryWith (holes: SqlSpan array) (parameter: SqlToken -> SqlExprKind) (text: string) : SqlQuery =
         let p = parserWith holes SqlDialect.Standard text parameter
+        p.RefuseCopy()
         let query = p.Query()
         p.Finish "query"
         query
+
+    /// Reads a COPY statement, its parameters and holes as those of a query.
+    let parseCopyWith (holes: SqlSpan array) (parameter: SqlToken -> SqlExprKind) (text: string) : SqlCopy =
+        let p = parserWith holes SqlDialect.Standard text parameter
+        let copy = p.Copy()
+        p.Finish "statement"
+        copy
 
     /// Reads the items of an ORDER BY alone.
     let parseOrder (text: string) : SqlOrderItem list =

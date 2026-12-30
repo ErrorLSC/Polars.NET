@@ -2,6 +2,7 @@ using System.ComponentModel;
 using System.Diagnostics.CodeAnalysis;
 using Kaminari.Samidare;
 using Kaminari.Samidare.IR;
+using Kaminari.Sazanami.Concurrency;
 using Kaminari.Sazanami.Data.Generated;
 using Kaminari.Sazanami.Marshalling;
 using Kaminari.Sazanami.Text;
@@ -89,7 +90,7 @@ public sealed class SqlCatalog
     /// <summary>
     /// A query written in SQL over the tables there are now. The text is read and its names and types are resolved here; the rows are read each time it runs (<c>ToList&lt;T&gt;()</c>, <c>ToDataReader()</c>).
     /// </summary>
-    /// <param name="sql">One query (<c>SELECT</c>, <c>WITH</c>), without statements that change anything.</param>
+    /// <param name="sql">One query (<c>SELECT</c>, <c>WITH</c>), without statements that write (<c>COPY</c>: <c>Execute</c>).</param>
     /// <param name="parameters">
     /// The values of the <c>@name</c>s in the text: <c>("from", day)</c>. Numbers, texts, booleans, dates, times, lengths of time, Guids and nulls, and lists of them
     /// (<c>id IN @ids</c>), which are copied here. An empty list holds nothing: <c>IN</c> is false and <c>NOT IN</c> true. Of a list with a null in it <c>NOT IN</c> gives no row, as SQL has it.
@@ -126,6 +127,59 @@ public sealed class SqlCatalog
         ArgumentNullException.ThrowIfNull(sql);
         SqlInterpolatedStringHandler read = SqlInterpolatedStringHandler.Of(sql);
         return Query(read.Text, read.Holes, []);
+    }
+
+    /// <summary>
+    /// Runs a statement that writes files, <c>COPY table | (query) TO 'path' (options)</c>, there and then:
+    /// <c>catalog.Execute("COPY (SELECT * FROM sales WHERE paid) TO 'paid.parquet' (COMPRESSION zstd)")</c>. The format is the path's extension, or <c>FORMAT</c>: PARQUET, CSV, JSON, ARROW, AVRO, XLSX.
+    /// One file is there whole or not at all, as <see cref="Query.WriteParquet(string, Seseragi.Files.Parquet.ParquetWriteOptions)"/> has it; with <c>PARTITION_BY (year, month)</c> files are written under the path, which fails where
+    /// some are there already, unless <c>APPEND</c> is said, which adds to them, or <c>OVERWRITE</c>, which deletes every file under the path once the new ones are written. A text given to <c>Query</c> never writes.
+    /// </summary>
+    /// <param name="sql">The statement.</param>
+    /// <param name="parameters">The values of the <c>@name</c>s in the text, which may be the path and what options are given, too.</param>
+    /// <returns>How many rows were written.</returns>
+    /// <exception cref="Kaminari.Samidare.Sql.SqlException">The text is no such statement over these tables, or an option is none of the format's: the message shows the place. Nothing was read or written.</exception>
+    /// <exception cref="ArgumentException">A parameter is not in the text, given twice, or of a type SQL has no value of.</exception>
+    /// <exception cref="NotSupportedException">A column the format has no place for, or a query the engine does not run as a whole. Nothing was read or written.</exception>
+    /// <exception cref="IOException">Files are there already.</exception>
+    public long Execute(string sql, params ReadOnlySpan<(string Name, object? Value)> parameters) => DualMode.Sync(Copy(sql, [], parameters).RunAsync(async: false, CancellationToken.None));
+
+    /// <summary>The same, written as an interpolated text whose values are parameters: <c>catalog.Execute($"COPY (SELECT * FROM sales WHERE day = {day}) TO {path}")</c>.</summary>
+    /// <inheritdoc cref="Execute(string, ReadOnlySpan{ValueTuple{string, object}})"/>
+    public long Execute(SqlInterpolatedStringHandler sql, params ReadOnlySpan<(string Name, object? Value)> parameters) => DualMode.Sync(Copy(sql.Text, sql.Holes, parameters).RunAsync(async: false, CancellationToken.None));
+
+    /// <inheritdoc cref="Execute(string, ReadOnlySpan{ValueTuple{string, object}})"/>
+    public Task<long> ExecuteAsync(string sql, params ReadOnlySpan<(string Name, object? Value)> parameters) => ExecuteAsync(sql, CancellationToken.None, parameters);
+
+    /// <inheritdoc cref="Execute(string, ReadOnlySpan{ValueTuple{string, object}})"/>
+    public Task<long> ExecuteAsync(string sql, CancellationToken cancellationToken, params ReadOnlySpan<(string Name, object? Value)> parameters) => RunAsync(Copy(sql, [], parameters), cancellationToken);
+
+    /// <inheritdoc cref="Execute(SqlInterpolatedStringHandler, ReadOnlySpan{ValueTuple{string, object}})"/>
+    public Task<long> ExecuteAsync(SqlInterpolatedStringHandler sql, CancellationToken cancellationToken = default) => RunAsync(Copy(sql.Text, sql.Holes, []), cancellationToken);
+
+    /// <summary>The interpolated form for F# (see <see cref="QueryInterpolated"/>): <c>catalog.ExecuteInterpolated($"COPY sales TO {path}")</c>.</summary>
+    /// <inheritdoc cref="Execute(string, ReadOnlySpan{ValueTuple{string, object}})"/>
+    public long ExecuteInterpolated(FormattableString sql)
+    {
+        ArgumentNullException.ThrowIfNull(sql);
+        SqlInterpolatedStringHandler read = SqlInterpolatedStringHandler.Of(sql);
+        return DualMode.Sync(Copy(read.Text, read.Holes, []).RunAsync(async: false, CancellationToken.None));
+    }
+
+    /// <inheritdoc cref="ExecuteInterpolated"/>
+    public Task<long> ExecuteInterpolatedAsync(FormattableString sql, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(sql);
+        SqlInterpolatedStringHandler read = SqlInterpolatedStringHandler.Of(sql);
+        return RunAsync(Copy(read.Text, read.Holes, []), cancellationToken);
+    }
+
+    private static async Task<long> RunAsync(CopyRun copy, CancellationToken cancellationToken) => await copy.RunAsync(async: true, cancellationToken).ConfigureAwait(false);
+
+    private CopyRun Copy(string text, Kernel.SqlHole[] holes, ReadOnlySpan<(string Name, object? Value)> parameters)
+    {
+        ArgumentNullException.ThrowIfNull(text);
+        return new(SqlFrontend.Copy(_tables, EngineBackend.Instance, text, holes, parameters.ToArray()!, ListTable));
     }
 
     private Query Query(string text, Kernel.SqlHole[] holes, ReadOnlySpan<(string Name, object? Value)> parameters) =>

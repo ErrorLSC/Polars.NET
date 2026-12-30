@@ -88,7 +88,7 @@ public sealed partial class Query
     }
 
     /// <summary>The query's plan, for its rows to be handed on as columns.</summary>
-    private PlannedRows Planned()
+    internal PlannedRows Planned()
     {
         var (plan, inOrder) = SqlFrontend.Optimize(_table, EngineBackend.Instance);
         return new(plan, _table.Sources, inOrder, null, null, null);

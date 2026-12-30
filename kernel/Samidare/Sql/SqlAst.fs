@@ -397,3 +397,21 @@ and [<RequireQualifiedAccess>] internal SqlTableRef =
         | Pivot(_, _, _, span)
         | Series(_, _, span)
         | Join(_, _, _, _, span) -> span
+
+/// What an option of COPY is given: a word, a quoted name, a text, a number or a parameter, as its text.
+type internal SqlCopyValue =
+    { Text: string
+      IsQuotedName: bool
+      Span: SqlSpan }
+
+/// `NAME`, `NAME value` or `NAME (value, ...)`.
+type internal SqlCopyOption =
+    { Name: SqlIdentifier
+      Values: SqlCopyValue list }
+
+/// `COPY table [(columns)] | (query) TO 'path' [[WITH] (options)]`: a query's rows written to files. What the options are is for whoever writes.
+type internal SqlCopy =
+    { Query: SqlQuery
+      Path: string
+      PathSpan: SqlSpan
+      Options: SqlCopyOption list }

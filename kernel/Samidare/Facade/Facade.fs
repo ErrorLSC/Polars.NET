@@ -672,6 +672,23 @@ type RowEstimates(sources: SourceBinding array) =
         let distinct = columns |> Array.sumBy (fun column -> if isNull column then 0.0 else JoinReordering.distinctCount estimates plan column |> Option.map (max 1.0 >> log) |> Option.defaultValue 0.0)
         min (exp distinct) (this.Rows plan)
 
+/// An option of a COPY statement: its name upper case and what it is given.
+[<Sealed>]
+type internal SqlCopyOptionText(option: Kaminari.Samidare.Sql.SqlCopyOption) =
+    member _.Name = option.Name.Text.ToUpperInvariant()
+    member _.Span = option.Name.Span
+    member _.Values = Array.ofList option.Values
+
+/// A `COPY ... TO` read (SqlFrontend.Copy): the rows, the path, and the options, whose meaning is the writer's.
+[<Sealed>]
+type internal SqlCopyStatement(rows: PlannedTable, copy: Kaminari.Samidare.Sql.SqlCopy, text: string) =
+    member _.Rows = rows
+    member _.Path = copy.Path
+    member _.PathSpan = copy.PathSpan
+    member _.Options = copy.Options |> List.map SqlCopyOptionText |> Array.ofList
+    /// What is wrong at a place of the text, with a suggestion or null.
+    member _.Error(span: Kaminari.Samidare.Sql.SqlSpan, reason: string, suggestion: string) = Kaminari.Samidare.Sql.SqlException(reason, text, span, Option.ofObj suggestion)
+
 /// The SQL frontend for C# backends (part of Samidare's facade; see IrOps).
 [<AbstractClass; Sealed>]
 type SqlFrontend =
@@ -697,6 +714,17 @@ type SqlFrontend =
     static member Table
         (catalog: Kaminari.Samidare.Sql.ISqlCatalog, backend: IQueryBackend, text: string, holes: Kaminari.Samidare.Sql.SqlHole array,
          parameters: System.Collections.Generic.IReadOnlyList<struct (string * obj)>, listTable: System.Func<System.Array, ILogicalTableSource>) : PlannedTable =
+        SqlFrontend.TableOf(catalog, backend, text, listTable, fun () -> Kaminari.Samidare.Sql.SqlParameters.parse text holes parameters)
+
+    /// A `COPY ... TO` over the catalog's tables: its rows as `Table` has a query's, where they go and the options written. Fails as `Table` does, also for a text that is no COPY.
+    static member internal Copy
+        (catalog: Kaminari.Samidare.Sql.ISqlCatalog, backend: IQueryBackend, text: string, holes: Kaminari.Samidare.Sql.SqlHole array,
+         parameters: System.Collections.Generic.IReadOnlyList<struct (string * obj)>, listTable: System.Func<System.Array, ILogicalTableSource>) : SqlCopyStatement =
+        let copy = Depth.guarded (fun () -> Kaminari.Samidare.Sql.SqlParameters.parseCopy text holes parameters)
+        SqlCopyStatement(SqlFrontend.TableOf(catalog, backend, text, listTable, fun () -> copy.Query), copy, text)
+
+    static member private TableOf
+        (catalog: Kaminari.Samidare.Sql.ISqlCatalog, backend: IQueryBackend, text: string, listTable: System.Func<System.Array, ILogicalTableSource>, parse: unit -> Kaminari.Samidare.Sql.SqlQuery) : PlannedTable =
         let marker = $"{System.Threading.Interlocked.Increment(&QueryPlans.translations)}."
         let tableOf (list: Kaminari.Samidare.Sql.SqlListParameter) =
             if list.Values.Length < Kaminari.Samidare.Sql.SqlParameters.LongList then None
@@ -707,7 +735,7 @@ type SqlFrontend =
         Depth.guarded (fun () ->
         use _schemas = PlanSchemaCache.Enter()
         let sql =
-            Kaminari.Samidare.Sql.SqlParameters.parse text holes parameters
+            parse ()
             |> Kaminari.Samidare.Sql.SqlQueries.translateParsed catalog backend.SupportsAssertions backend.RunsWindowFrames marker tableOf (QueryPlans.optimizeRows false backend) text
         PlannedTables.table "query" { Fields = sql.Columns |> List.map (fun (name, t) -> { Name = name; DataType = t; Nullable = true }) } sql.Plan sql.Sources)
 
