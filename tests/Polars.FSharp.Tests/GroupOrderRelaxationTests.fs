@@ -96,6 +96,24 @@ module GroupOrderRelaxationTests =
         Assert.False(hasSort (GroupOrderRelaxation.apply (running FrameUnit.Groups)))
         Assert.False(hasSort (GroupOrderRelaxation.apply (running FrameUnit.Range)))
 
+    /// Whether a union without its duplicates still states an order, beneath any nodes of one input.
+    let rec private unionKeepsOrder (plan: LogicalPlan) =
+        match plan with
+        | LogicalPlan.Union(_, _, false) -> true
+        | LogicalPlan.Distinct(LogicalPlan.Union(_, _, true), None, DistinctKeep.Any, false) -> false
+        | other -> LogicalPlanOps.getInputs other |> List.exactlyOne |> unionKeepsOrder
+
+    let private union = LogicalPlan.Union(scan, scan, false)
+
+    [<Fact>]
+    let ``A union without duplicates keeps its order only where it is observed`` () =
+        let keeps plan = unionKeepsOrder (GroupOrderRelaxation.apply plan)
+        Assert.True(keeps union)
+        Assert.True(keeps (LogicalPlan.Limit(union, 0L, 1u)))
+        Assert.True(keeps (LogicalPlan.Sort(union, [ asc "k" ])))
+        Assert.False(keeps (LogicalPlan.Sort(union, [ asc "k"; asc "v" ])))
+        Assert.False(keeps (LogicalPlan.Project(union, [ "len", len ])))
+
     [<Fact>]
     let ``Order-dependent aggregates and slices keep the order beneath them`` () =
         let firstOfSorted = LogicalPlan.Project(LogicalPlan.Sort(scan, [ asc "v" ]), [ "first", first ])

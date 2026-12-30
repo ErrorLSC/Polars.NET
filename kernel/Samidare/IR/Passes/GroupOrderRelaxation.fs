@@ -16,6 +16,7 @@ open Kaminari.Samidare.IR
 ///   keys leaves its groups' order unobserved. A window of order-free aggregations or of a rank that gives ties one
 ///   rank reads no order at all.
 /// - The inputs of a join, union or order-free grouping-sets node whose own order is not observed.
+/// - A Union without its duplicates, which keeps the first of equal rows at its place: a Distinct of both sides in no order.
 /// - A shared subplan, as far as none of its consumers observes its order.
 /// - With unstable sorts allowed (the query's optimization option), the input of any sort.
 /// - The right side of an inner or left join whose rows are unique on the join's keys (groups by them, distinct ones):
@@ -259,6 +260,10 @@ module internal GroupOrderRelaxation =
         // is kept unless nothing observes it.
         | LogicalPlan.Join(left, right, leftOn, rightOn, (JoinKind.Semi | JoinKind.Anti as how), suffix, coalescing, nullsEqual, _) ->
             LogicalPlan.Join(relax need left, relax OrderNeed.Unordered right, leftOn, rightOn, how, suffix, coalescing, nullsEqual, need <> OrderNeed.Unordered)
+
+        // One without its duplicates states an order: where none is observed it is the distinct rows of both, in any.
+        | LogicalPlan.Union(left, right, false) when isUnobservedDistinct need plan None ->
+            LogicalPlan.Distinct(LogicalPlan.Union(relax OrderNeed.Unordered left, relax OrderNeed.Unordered right, true), None, DistinctKeep.Any, false)
 
         | LogicalPlan.Union(left, right, isAll) when need = OrderNeed.Unordered ->
             LogicalPlan.Union(relax OrderNeed.Unordered left, relax OrderNeed.Unordered right, isAll)
