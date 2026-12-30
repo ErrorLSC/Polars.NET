@@ -11,7 +11,7 @@
     <!-- The functions of the queries that LINQ has not: names the compiler knows. -->
     <Compile Include="$(Repo)/api/Polars.CSharp/LINQ/LinqExtensions.Window.cs;$(Repo)/api/Polars.CSharp/LINQ/LinqExtensions.GroupingSets.cs;$(Repo)/api/Polars.CSharp/LINQ/GroupingSetsQuery.cs" />
     <Compile Include="$(Repo)/api/Polars.CSharp/LINQ/GroupAggregationExtensions.cs;$(Repo)/api/Polars.CSharp/LINQ/MarkerExceptionHelper.cs" />
-    <PackageReference Include="DuckDB.NET.Data.Full" Version="1.5.6.1" />
+    <PackageReference Include="DuckDB.NET.Data.Full" Version="2.0.1" />
     <ProjectReference Include="$(Repo)/api/Kaminari/Kaminari.csproj" />
   </ItemGroup>
 </Project>

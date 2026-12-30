@@ -6,7 +6,7 @@ namespace Polars.CSharp.Linq.Tests.Sql;
 
 /// <summary>
 /// The SQL parser reads DuckDB's 99 TPC-DS texts as DuckDB does: each query, written back fully parenthesized, is
-/// the same syntax tree for DuckDB (json_serialize_sql, source locations left out) as the original text. A wrong
+/// the same syntax tree for DuckDB (json_serialize_sql, source locations and the case of type names left out) as the original text. A wrong
 /// precedence or a misread clause changes the tree.
 /// </summary>
 [Trait("Category", "Sql")]
@@ -45,8 +45,21 @@ public class TpcdsSqlParseTests
         {
             case JsonObject o:
                 o.Remove("query_location");
+                o.Remove("query_location_length");
+                // The name of a type, as it is written: in any case the same type.
+                if (o["type_expr"] is JsonObject type)
+                {
+                    type.Remove("qualified_name");
+                    type["type_name"] = ((string)type["type_name"]!).ToUpperInvariant();
+                }
                 foreach (var (_, value) in o.ToList())
                     if (value is not null) WithoutLocations(value);
+                // a UNION ALL b UNION ALL c is one node of three, and one of two in parentheses: what stands on the left is taken in, as it is read.
+                if (IsPlainUnion(o) && o["children"] is JsonArray { Count: > 1 } parts && parts[0] is JsonObject first && IsPlainUnion(first) && first["modifiers"] is JsonArray { Count: 0 }
+                    && (bool)first["setop_all"]! == (bool)o["setop_all"]! && first["children"] is JsonArray before)
+                {
+                    o["children"] = new JsonArray([.. before.Concat(parts.Skip(1)).Select(part => part!.DeepClone())]);
+                }
                 break;
             case JsonArray a:
                 foreach (var value in a)
@@ -55,4 +68,7 @@ public class TpcdsSqlParseTests
         }
         return node;
     }
+
+    static bool IsPlainUnion(JsonObject node) =>
+        (string)node["setop_type"] == "UNION" && node["cte_map"]?["map"] is JsonArray { Count: 0 };
 }

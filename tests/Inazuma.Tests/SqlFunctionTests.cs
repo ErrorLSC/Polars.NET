@@ -91,6 +91,13 @@ public sealed class SqlFunctionTests : IClassFixture<SqlFunctionTests.SqlData>
         Assert.True(difference is null, $"{difference}; {expected.Count} rows expected, {actual.Count} given");
     }
 
+    /// <summary>The same where DuckDB needs another text for it.</summary>
+    [Theory]
+    [MemberData(nameof(SqlCases.WrittenOtherwiseForDuckDB), MemberType = typeof(SqlCases))]
+    // The parts of a text without characters.
+    [InlineData("SELECT s, string_split(s, '') AS a, string_split(s, s) AS b FROM txt ORDER BY s", "SELECT s, CASE WHEN s = '' THEN [''] ELSE string_split(s, '') END AS a, CASE WHEN s = '' THEN [''] ELSE string_split(s, s) END AS b FROM txt ORDER BY s")]
+    public void GivesTheRowsOfDuckDBsText(string sql, string forDuckDb) => Assert.Null(SqlOracle.Difference(SqlOracle.DuckDbRows(_tables.Directory, forDuckDb), Rows(sql)));
+
     /// <summary>Instants, whose days and hours, texts without an offset and timestamps beside them are those of the catalog's time zone (never the machine's): in each what DuckDB has of a session in it.</summary>
     [Theory]
     [MemberData(nameof(SqlCases.Instants), MemberType = typeof(SqlCases))]

@@ -155,9 +155,9 @@ public static class TpcdsVerification
     }
 
     private static bool IsExactNumber(object v) =>
-        v is decimal or long or int or short or sbyte or ulong or uint or ushort or byte or BigInteger;
+        v is decimal or long or int or short or sbyte or ulong or uint or ushort or byte or BigInteger or Int128 or UInt128;
 
-    private static decimal ToDecimal(object v) => v is BigInteger b ? (decimal)b : Convert.ToDecimal(v);
+    private static decimal ToDecimal(object v) => v switch { BigInteger b => (decimal)b, Int128 i => (decimal)i, UInt128 u => (decimal)u, _ => Convert.ToDecimal(v) };
 
     private static object Normalize(object v) => v is DateTime dt ? DateOnly.FromDateTime(dt) : v;
 }

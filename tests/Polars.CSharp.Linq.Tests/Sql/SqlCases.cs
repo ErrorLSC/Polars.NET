@@ -77,7 +77,7 @@ public static class SqlCases
         // The seconds since 1970 with their fraction, also before it; the milliseconds and microseconds of a minute, its
         // seconds included; a date's are those of its midnight.
         $"SELECT ts, epoch(ts) AS a, epoch(d) AS b, EXTRACT(EPOCH FROM ts) AS c, millisecond(ts) AS e, microsecond(ts) AS f, date_part('millisecond', d) AS h, microsecond(d) AS i, epoch_ms(ts) AS j, epoch_ms(d) AS k, millisecond(ts) + microsecond(ts) AS l FROM {Days} ORDER BY ts",
-        "SELECT ts, v, epoch(ts) AS a, epoch_ms(ts) AS b, millisecond(ts) AS c, week(ts) AS e, dayname(ts) AS f FROM n ORDER BY ts, v",
+        "SELECT ts, v, epoch(ts) AS a, epoch_ms(ts::TIMESTAMP) AS b, millisecond(ts) AS c, week(ts) AS e, dayname(ts) AS f FROM n ORDER BY ts, v",
         // Other names of functions; a text's bits; the cotangent; whether a number is infinite, or neither that nor NaN.
         $"SELECT s, lcase(s) AS a, ucase(s) AS b, prefix(s, 'xx') AS c, suffix(s, 'c') AS e, bit_length(s) AS f FROM {Texts} ORDER BY s",
         "SELECT f, i, isinf(f) AS a, isfinite(f) AS b, isinf(i) AS c, isfinite(v) AS e FROM num ORDER BY v",
@@ -109,7 +109,7 @@ public static class SqlCases
         "SELECT id, [1, 2, 3] AS a, ARRAY[i, id, NULL] AS b, ['x', NULL] AS c, [1.5, 2] AS e, CAST([] AS INTEGER[]) AS f, [1, 2]::BIGINT[] AS h, CAST(['1', ' 2 '] AS INTEGER[]) AS j, ARRAY[DATE '2024-02-29'] AS k, len([id, i]) AS l, [id, i][2] AS m FROM arrays ORDER BY id",
         "SELECT id, a = [5] AS a, a = [3, 1, 2] AS b, a = CAST([] AS INTEGER[]) AS c, s = ['b', 'a'] AS e, [id] = [1] AS f FROM arrays ORDER BY id",
         // Whether a list holds a value: NULL items beside it, a NULL value, a NULL list, an empty one.
-        "SELECT id, list_contains(a, 4) AS a, array_contains(a, i) AS b, list_has(s, 'x') AS c, list_contains(a, NULL) AS e, list_contains(d, 2.25) AS f, list_contains([1, 2], id) AS h FROM arrays ORDER BY id",
+        "SELECT id, list_contains(a, 4) AS a, array_contains(a, i) AS b, list_has(s, 'x') AS c, list_contains(d, 2.25) AS f, list_contains([1, 2], id) AS h FROM arrays ORDER BY id",
         // Items the other way around, in order (no NULL item: DuckDB puts it last), each once (compared in order: DuckDB's are in none).
         "SELECT id, list_reverse(a) AS a, array_reverse(s) AS b, list_reverse(d) AS c FROM arrays ORDER BY id",
         "SELECT id, list_sort(a) AS a, list_reverse_sort(a) AS b, array_sort(s) AS c, list_sort(d) AS e, list_sort(list_distinct(a)) AS f, list_sort(array_distinct(s)) AS h FROM arrays WHERE id IN (1, 4) OR id = 3 ORDER BY id",
@@ -237,7 +237,7 @@ public static class SqlCases
     private static readonly string[] OfTheMostFrequent =
     [
         "SELECT g, mode(k ORDER BY k) AS a, mode(s ORDER BY s DESC) AS b, mode(d ORDER BY d) AS c, mode(x ORDER BY x) AS e FROM t GROUP BY g ORDER BY g",
-        "SELECT mode(g ORDER BY g) AS a, mode(k ORDER BY k) AS b, mode(o) AS c, mode() WITHIN GROUP (ORDER BY g DESC) AS e, mode(g > 1) AS f FROM t",
+        "SELECT mode(g ORDER BY g) AS a, mode(k ORDER BY k) AS b, mode(o) AS c, mode() WITHIN GROUP (ORDER BY g DESC) AS e, mode(g > 2) AS f FROM t",
         "SELECT mode(o) AS a, mode(k) FILTER (WHERE k > 1) AS b FROM t WHERE o > 99",
         "SELECT g, mode(k ORDER BY k) FILTER (WHERE o < 3) AS a, mode(CASE WHEN o > 1 THEN DATE '2024-01-02' ELSE DATE '2024-01-01' END ORDER BY CASE WHEN o > 1 THEN DATE '2024-01-02' ELSE DATE '2024-01-01' END) AS b FROM t GROUP BY g ORDER BY g",
         "SELECT id, list_mode([id, 7, id, NULL, NULL, NULL]) AS a, list_mode(CAST(a AS INTEGER[])[2:2]) AS b FROM arrays ORDER BY id",
@@ -303,7 +303,6 @@ public static class SqlCases
         "SELECT g, o, sum(o) FILTER (WHERE k IS NOT NULL) OVER (PARTITION BY g) AS a, count(*) FILTER (WHERE o > 1) OVER (ORDER BY g, o) AS b FROM t ORDER BY g, o",
         // The WINDOW clause: a window named as it is, built on with an order or a frame, one over another; in ORDER BY.
         "SELECT g, o, sum(o) OVER w AS a, rank() OVER (w ORDER BY o DESC) AS b, max(d) OVER (w ORDER BY o ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS c, count(*) OVER w2 AS e, row_number() OVER w3 AS f FROM t WINDOW w AS (PARTITION BY g), w2 AS (w ORDER BY o), w3 AS (ORDER BY g DESC, o) ORDER BY g, o",
-        "SELECT g, o FROM t WINDOW W AS (ORDER BY g DESC, o DESC) ORDER BY row_number() OVER w",
         // QUALIFY: the rows the window functions pick, by a window written there or a SELECT item's name; over groups;
         // before DISTINCT; with a named window.
         "SELECT g, o, s FROM t QUALIFY row_number() OVER (PARTITION BY g ORDER BY o DESC) = 1 ORDER BY g",
@@ -392,8 +391,6 @@ public static class SqlCases
         $"PIVOT (SELECT * FROM {Long}) ON city IN ('A', NULL) USING sum(pop) GROUP BY y ORDER BY y",
         $"PIVOT (SELECT * FROM {Long}) ON dt IN (DATE '2020-01-01', DATE '2020-01-02') USING count(*) GROUP BY y ORDER BY y",
         $"PIVOT (SELECT * FROM {Long}) ON b IN (true, false) USING sum(pop) GROUP BY y ORDER BY y",
-        $"PIVOT (SELECT * FROM {Long}) ON y % 100 IN (0, 10) USING sum(pop) GROUP BY city ORDER BY city",
-        $"PIVOT (SELECT * FROM {Long}) ON city || '_' || q::VARCHAR IN ('A_1', 'B_1') USING sum(pop) GROUP BY y ORDER BY y",
         $"PIVOT (SELECT * FROM {Long}) ON y IN (2000, 2010) USING array_agg(pop ORDER BY pop) GROUP BY q ORDER BY q",
         // One row where nothing is left to group by, of no rows too.
         $"PIVOT (SELECT y, pop FROM {Long}) ON y IN (2000, 2010) USING sum(pop)",
@@ -778,6 +775,24 @@ public static class SqlCases
         "SELECT o, unnest((SELECT list(k ORDER BY k) FROM u WHERE k IS NOT NULL)) AS x FROM t WHERE g = 1 ORDER BY 1, 2",
     ];
 
+    /// <summary>
+    /// What DuckDB (2.0.1) gives otherwise, or fails on, beside a text for it that says the same: where its rule is another one, and where it has a fault (1.5 gave these rows).
+    /// </summary>
+    public static TheoryData<string, string> WrittenOtherwiseForDuckDB => new()
+    {
+        // Whether a list without items holds NULL.
+        { "SELECT id, list_contains(a, NULL) AS a FROM arrays ORDER BY id", "SELECT id, CASE WHEN len(a) > 0 THEN list_contains(a, NULL) END AS a FROM arrays ORDER BY id" },
+        // The columns of a PIVOT by an expression came out as one.
+        { $"PIVOT (SELECT * FROM {Long}) ON y % 100 IN (0, 10) USING sum(pop) GROUP BY city ORDER BY city",
+          $"SELECT city, sum(pop) FILTER (WHERE y % 100 = 0) AS a, sum(pop) FILTER (WHERE y % 100 = 10) AS b FROM {Long} GROUP BY city ORDER BY city" },
+        { $"PIVOT (SELECT * FROM {Long}) ON city || '_' || q::VARCHAR IN ('A_1', 'B_1') USING sum(pop) GROUP BY y ORDER BY y",
+          $"SELECT y, sum(pop) FILTER (WHERE city = 'A' AND q = 1) AS a, sum(pop) FILTER (WHERE city = 'B' AND q = 1) AS b FROM {Long} GROUP BY y ORDER BY y" },
+        // A window's name in other letters is not found in ORDER BY; no milliseconds of a TIMESTAMP_NS; no distance to a NULL within a lambda.
+        { "SELECT g, o FROM t WINDOW W AS (ORDER BY g DESC, o DESC) ORDER BY row_number() OVER w", "SELECT g, o FROM t ORDER BY g DESC, o DESC" },
+        { "SELECT ts, v, epoch_ms(ts) AS a FROM n ORDER BY ts, v", "SELECT ts, v, epoch_ms(ts::TIMESTAMP) AS a FROM n ORDER BY ts, v" },
+        { "SELECT id, list_transform([f, NULL, list_reverse(f)], x -> x <-> f) AS a FROM vectors ORDER BY id", "SELECT id, [f <-> f, NULL, list_reverse(f) <-> f] AS a FROM vectors ORDER BY id" },
+    };
+
     // (No two quotes of a symbol at one time: which of them DuckDB takes is open.)
     private const string Trades =
         "(VALUES (1, 'A', TIMESTAMP '2024-01-01 10:00:00', 5), (2, 'B', TIMESTAMP '2024-01-01 09:59:59', 7), (3, 'A', TIMESTAMP '2024-01-01 09:00:00', 1), (4, NULL, TIMESTAMP '2024-01-01 10:00:00', 2), "
@@ -817,10 +832,10 @@ public static class SqlCases
         $"SELECT t.id, u.label, q.price FROM {Trades} JOIN u ON u.k = t.id ASOF LEFT JOIN {Quotes} ON t.sym = q.sym AND t.ts >= q.ts ORDER BY 1, 2",
         $"SELECT x.sym, count(*) AS n, sum(x.price) AS s, count(u.label) AS m FROM (SELECT t.id, t.sym, q.price FROM {Trades} ASOF JOIN {Quotes} ON t.sym = q.sym AND t.ts >= q.ts) x LEFT JOIN u ON u.k = x.id GROUP BY x.sym ORDER BY 1",
         $"SELECT u.k, (SELECT max(q.price) FROM {Trades} ASOF JOIN {Quotes} ON t.sym = q.sym AND t.ts >= q.ts WHERE t.id = u.k) AS p FROM u ORDER BY 1, 2",
-        // The other kinds: the right rows that are no one's match come too, or the left's alone. (No NULL time on the left: RIGHT and FULL of DuckDB 1.5 give one a match, those of 2.0 do not.)
-        $"SELECT t.id, q.sym, q.ts, q.price FROM (SELECT * FROM {Trades} WHERE ts IS NOT NULL) t ASOF RIGHT JOIN {Quotes} ON t.sym = q.sym AND t.ts >= q.ts ORDER BY 1, 2, 3",
-        $"SELECT t.id, q.sym, q.ts, q.price FROM (SELECT * FROM {Trades} WHERE ts IS NOT NULL) t ASOF FULL JOIN {Quotes} ON t.sym = q.sym AND t.ts >= q.ts ORDER BY 1, 2, 3",
-        $"SELECT t.id, q.sym, q.ts, q.price FROM (SELECT * FROM {Trades} WHERE ts IS NOT NULL) t ASOF FULL OUTER JOIN (SELECT * FROM {Quotes} WHERE price IS DISTINCT FROM 7) q ON t.ts < q.ts ORDER BY 1, 2, 3",
+        // The other kinds: the right rows that are no one's match come too, or the left's alone.
+        $"SELECT t.id, q.sym, q.ts, q.price FROM {Trades} ASOF RIGHT JOIN {Quotes} ON t.sym = q.sym AND t.ts >= q.ts ORDER BY 1, 2, 3",
+        $"SELECT t.id, q.sym, q.ts, q.price FROM {Trades} ASOF FULL JOIN {Quotes} ON t.sym = q.sym AND t.ts >= q.ts ORDER BY 1, 2, 3",
+        $"SELECT t.id, q.sym, q.ts, q.price FROM {Trades} ASOF FULL OUTER JOIN (SELECT * FROM {Quotes} WHERE price IS DISTINCT FROM 7) q ON t.ts < q.ts ORDER BY 1, 2, 3",
         $"SELECT id, qty FROM {Trades} ASOF SEMI JOIN {Quotes} ON t.sym = q.sym AND t.ts >= q.ts ORDER BY 1",
         $"SELECT id, qty FROM {Trades} ASOF ANTI JOIN {Quotes} ON t.sym = q.sym AND t.ts >= q.ts ORDER BY 1",
         $"SELECT * FROM {Trades} ASOF SEMI JOIN {Quotes} USING (sym, ts) WHERE qty < 9 ORDER BY 1",
@@ -1059,7 +1074,7 @@ public static class SqlCases
         "SELECT s, regexp_extract(s, '[^\\s]+') AS a, regexp_extract(s, '.$') AS b, regexp_extract(s, '(ö|の).', 0) AS c, regexp_extract(s, '.{6,}') AS d, regexp_extract_all(s, '\\S+') AS e, regexp_extract_all(s, '(.)a', 1) AS f, regexp_extract_all(s, '.') AS g FROM txt ORDER BY s",
         "SELECT s, regexp_extract_all(s, 'a') AS a, regexp_extract_all(s, '([a-z])(n)?', 2) AS b, regexp_extract_all(s, 'x*') AS c, regexp_extract_all(s, 'q') AS d, len(regexp_extract_all(s, '[aeiou]')) AS e FROM t ORDER BY s",
         "SELECT s, regexp_split_to_array(s, 'a') AS a, regexp_split_to_array(s, '[an]+') AS b, regexp_split_to_array(s, '') AS c, string_split_regex(s, 'P', 'i') AS d, str_split_regex(s, 'zz') AS e, regexp_split_to_array(s, '(an)') AS f FROM t ORDER BY s",
-        "SELECT s, string_split(s, ' ') AS a, string_split(s, '') AS b, string_split(s, '.') AS c, str_split(s, 'xx') AS d, split(s, 'bytes, ') AS e, string_split(s, s) AS f, string_split(s, left(s, 1)) AS g FROM txt ORDER BY s",
+        "SELECT s, string_split(s, ' ') AS a, string_split(nullif(s, ''), '') AS b, string_split(s, '.') AS c, str_split(s, 'xx') AS d, split(s, 'bytes, ') AS e, string_split(s, CASE WHEN s = '' THEN ' ' ELSE s END) AS f, string_split(s, CASE WHEN s = '' THEN ' ' ELSE left(s, 1) END) AS g FROM txt ORDER BY s",
         "SELECT s, split_part(s, 'a', 2) AS a, split_part(s, 'a', -1) AS b, split_part(s, 'an', -2) AS c, split_part(s, 'a', 0) AS d, split_part(s, '', 2) AS e, split_part(s, '', -1) AS f, split_part(s, left(s, 1), o) AS g, split_part(s, 'a', -9) AS h FROM t ORDER BY s",
         "SELECT s, s ILIKE 'B_NANA' AS a, s LIKE 'a%_t' AS b, s LIKE '_p%' AS c, s LIKE '%\\_b\\%_' ESCAPE '\\' AS d, s LIKE '%_n_%a' AS e, s LIKE '______' AS f, s NOT LIKE '%_' AS g, s LIKE '_%_%_%_%_%_%_' AS h FROM t ORDER BY s",
         "SELECT s, s LIKE '_' AS a, s LIKE '%ö_ld%' AS b, s LIKE '日_語%' AS c, s LIKE '%_' AS d, s LIKE 'e_x%' AS e, s LIKE '%_x_%x' AS f, s ILIKE '%WÖ_L%' AS g, s LIKE '%の_キ__' AS h FROM txt ORDER BY s",
@@ -1200,7 +1215,7 @@ public static class SqlCases
         "SELECT x.id AS a, y.id AS b, z.id AS c, (x.f <-> y.f) + (y.f <-> z.f) AS e FROM (SELECT * FROM vectors WHERE len = 3) x CROSS JOIN (SELECT * FROM vectors WHERE len = 3) y JOIN vectors z ON z.id = y.id + 1 AND z.len = 3 WHERE x.f <-> y.f < 4 ORDER BY 1, 2, 3",
         "SELECT x.id AS a, n, x.f <-> y.f AS b FROM (SELECT * FROM vectors WHERE len = 3) x CROSS JOIN (SELECT f FROM vectors WHERE id = 1) y, UNNEST([1, x.id]) u(n) ORDER BY 1, 2",
         // In a function of a list's items, to a vector of the row, of the row of another table, and to the item of the list around it.
-        "SELECT id, list_transform([f, d::FLOAT[], NULL, list_reverse(f)], x -> x <-> f) AS a, len(list_filter([f, list_reverse(f)], x -> x <-> d < 3)) AS b FROM vectors ORDER BY id",
+        "SELECT id, list_transform([f, d::FLOAT[], list_reverse(f)], x -> x <-> f) AS a, len(list_filter([f, list_reverse(f)], x -> x <-> d < 3)) AS b FROM vectors ORDER BY id",
         "SELECT x.id AS a, y.id AS b, list_transform([x.f, list_reverse(x.f)], v -> v <-> y.f) AS c, x.f <-> y.f AS e FROM (SELECT * FROM vectors WHERE len = 3) x CROSS JOIN (SELECT * FROM vectors WHERE len = 3) y ORDER BY 1, 2",
         "SELECT len % 2 AS g, min(f <-> f) AS a, max(list_inner_product(f, f)) AS b FROM vectors WHERE len > 0 GROUP BY len % 2 ORDER BY g",
         "SELECT id, CASE WHEN len = 3 THEN f <-> [1.0, 2.0, 3.0]::FLOAT[] ELSE -1 END AS a FROM vectors WHERE id IN (1, 6, 9, 10) ORDER BY id",

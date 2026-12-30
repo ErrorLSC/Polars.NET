@@ -18,6 +18,7 @@ public static class SqlOracle
         connection.Open();
         using var command = connection.CreateCommand();
         command.CommandText = $$"""
+            SET lambda_syntax = 'ENABLE_SINGLE_ARROW';
             CREATE TABLE t AS SELECT * FROM (VALUES
                 (1, 1, 'apple', 1.50::DECIMAL(7,2), 2.0::DOUBLE, 1),
                 (1, NULL, 'banana', NULL, NULL, 2),
@@ -103,7 +104,7 @@ public static class SqlOracle
         {
             var views = Directory.GetFiles(dataDir, "*.parquet")
                 .Select(path => $"CREATE VIEW {Path.GetFileNameWithoutExtension(path)} AS SELECT * FROM read_parquet('{path}');");
-            setup.CommandText = $"SET TimeZone = '{zone}'; SET default_null_order = 'nulls_first_on_asc_last_on_desc';" + string.Concat(views);
+            setup.CommandText = $"SET lambda_syntax = 'ENABLE_SINGLE_ARROW'; SET TimeZone = '{zone}'; SET default_null_order = 'nulls_first_on_asc_last_on_desc';" + string.Concat(views);
             setup.ExecuteNonQuery();
         }
         using var command = connection.CreateCommand();

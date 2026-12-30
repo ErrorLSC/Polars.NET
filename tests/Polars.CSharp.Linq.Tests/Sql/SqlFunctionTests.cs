@@ -34,6 +34,15 @@ public class SqlFunctionTests
         Assert.True(difference is null, $"{difference}; {expected.Count} rows expected, {actual.Count} given");
     }
 
+    /// The same where DuckDB needs another text for it.
+    [Theory]
+    [MemberData(nameof(SqlCases.WrittenOtherwiseForDuckDB), MemberType = typeof(SqlCases))]
+    public void Gives_the_rows_of_DuckDBs_text(string sql, string forDuckDb)
+    {
+        var (dir, catalog) = SqlEndToEndTests.Data.Value;
+        Assert.Null(SqlOracle.Difference(SqlOracle.DuckDbRows(dir, forDuckDb), TpcdsSqlResultTests.Run(catalog, sql)));
+    }
+
     /// Lists of decimals of 2 and 10 places in one list are of what holds both, as numbers beside one another are; a value of 29 digits stays whole.
     [Theory]
     [InlineData("[[v], [CAST(1 AS DECIMAL(38, 10))]][1][1]")]
