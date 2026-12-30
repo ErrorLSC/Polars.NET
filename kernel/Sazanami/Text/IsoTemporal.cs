@@ -85,9 +85,7 @@ internal static partial class IsoTemporal
     public static bool TryReadMoment(ReadOnlySpan<byte> text, out Int128 nanos) => TryReadDatetime(text, out nanos, out bool zoned) && !zoned && HasTicks(text);
 
     /// <summary>What a cast of text takes for a time of day, as nanoseconds since midnight: hours, minutes and seconds of one digit or two, a fraction of seven at most.</summary>
-    [SkipLocalsInit]
-    public static bool TryReadClock(ReadOnlySpan<byte> text, out long nanos) =>
-        (TryParseTime(text, out nanos) || TryParseTime(WithTwoDigits(text, 0, stackalloc byte[LongestWidened + MostWidened]), out nanos)) && HasTicks(text);
+    public static bool TryReadClock(ReadOnlySpan<byte> text, out long nanos) => TryReadTime(text, out nanos) && HasTicks(text);
 
     /// <summary>
     /// What a cast of text takes for an instant, as nanoseconds since 1970-01-01T00:00Z: a date, or a date and a time whose fraction has seven digits at most, and an
@@ -105,9 +103,19 @@ internal static partial class IsoTemporal
         return true;
     }
 
-    // As most are written, else with its digits made two.
+    /// <summary>A date alone as <see cref="TryParseDate"/> reads it, its month and day of one digit or two (<c>2026-6-3</c>).</summary>
     [SkipLocalsInit]
-    private static bool TryReadDatetime(ReadOnlySpan<byte> text, out Int128 nanos, out bool zoned) =>
+    public static bool TryReadDate(ReadOnlySpan<byte> text, out int days) =>
+        TryParseDate(text, out days) || TryParseDate(WithTwoDigits(text, YearLength, stackalloc byte[LongestWidened + MostWidened]), out days);
+
+    /// <summary>A time of day as <see cref="TryParseTime"/> reads it, its hours, minutes and seconds of one digit or two (<c>9:5</c>).</summary>
+    [SkipLocalsInit]
+    public static bool TryReadTime(ReadOnlySpan<byte> text, out long nanos) =>
+        TryParseTime(text, out nanos) || TryParseTime(WithTwoDigits(text, 0, stackalloc byte[LongestWidened + MostWidened]), out nanos);
+
+    /// <summary>A date and a time as <see cref="TryParseDatetime"/> reads it, all but its year and its offset of one digit or two.</summary>
+    [SkipLocalsInit]
+    public static bool TryReadDatetime(ReadOnlySpan<byte> text, out Int128 nanos, out bool zoned) =>
         TryParseDatetime(text, out nanos, out zoned) || TryParseDatetime(WithTwoDigits(text, YearLength, stackalloc byte[LongestWidened + MostWidened]), out nanos, out zoned);
 
     // More than the longest text of a date, a time and an offset; and the month, day, hour, minute and second that may get a digit.

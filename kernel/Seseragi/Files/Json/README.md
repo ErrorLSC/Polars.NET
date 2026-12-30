@@ -47,7 +47,7 @@ The public types live in `Kaminari.Seseragi.Files.Json`; the machinery behind th
 * **Values into types.** Integers of every width (whole numbers in range), floats, Decimal128 (numbers or decimal
   strings, exact at the scale), strings (unescaped; other values as their text, objects and arrays as their source
   text), binaries (base64 strings), dates (`yyyy-MM-dd`), timestamps (ISO 8601; with an offset or `Z` the instant, else
-  the wall clock read as UTC), times of day, durations (ISO 8601 such as `PT1.5S`, or .NET's
+  the wall clock read as UTC), times of day (months, days, hours, minutes and seconds of one digit too: `2026-6-3 9:5`), durations (ISO 8601 such as `PT1.5S`, or .NET's
   `[-][d.]hh:mm:ss[.f]`), lists, fixed-size lists (exact length), structs, maps (objects, string keys) and
   dictionary-encoded strings. A fraction finer than a temporal column's unit is refused, never cut. A column that is
   not nullable takes no null or missing field. `IgnoreErrors` makes a value its type cannot hold a null. In documents,

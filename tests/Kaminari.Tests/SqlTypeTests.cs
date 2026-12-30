@@ -143,6 +143,34 @@ public sealed class SqlTypeTests
         Assert.Equal(VisitsOf(static v => v.Id % 20 is 1 or 2), catalog.Query("SELECT id FROM visits WHERE \"User\" IN (SELECT \"User\" FROM some WHERE id IN (1, 2)) ORDER BY id").ToList<int>());
     }
 
+    public sealed record Written(DateOnly Day, DateTime At, DateTimeOffset Instant, TimeOnly Time);
+
+    /// <summary>JSON's values of a type are read as a cast reads them: with parts of one digit, not in another order or with other separators.</summary>
+    [Fact]
+    public void TimesInJson_MayHaveOneDigit()
+    {
+        string path = Path.GetTempFileName();
+        try
+        {
+            File.WriteAllText(path, """
+                {"Day":"2026-6-3","At":"2026-6-3 9:5","Instant":"2026-6-3T9:5:7+02:00","Time":"9:5"}
+                {"Day":"2026-06-03","At":"2026-06-03 09:05","Instant":"2026-06-03T09:05:07+02:00","Time":"09:05"}
+                """);
+            List<Written> rows = Query.ScanJson<Written>(path).ToList();
+            Assert.Equal(new Written(new(2026, 6, 3), new(2026, 6, 3, 9, 5, 0), new(2026, 6, 3, 7, 5, 7, TimeSpan.Zero), new(9, 5)), rows[0]);
+            Assert.Equal(rows[1], rows[0]);
+            foreach (string refused in (string[])["2026/6/3", "3-6-2026", "26-6-3", "2026-6-31"])
+            {
+                File.WriteAllText(path, $$"""{"Day":"{{refused}}","At":"2026-06-03","Instant":"2026-06-03","Time":"09:05"}""");
+                Assert.Contains("is not a date", Assert.ThrowsAny<Exception>(() => Query.ScanJson<Written>(path).ToList()).Message);
+            }
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
     public sealed record Part(string Name, Guid Key, Guid? Next);
 
     public sealed record Holder(int Id, Guid Own, List<Guid>? Keys, Guid?[] Some, Part? Part, List<Part> Parts, Dictionary<Guid, int> Counts, Dictionary<string, Guid>? Named, List<List<Guid>> Deep);

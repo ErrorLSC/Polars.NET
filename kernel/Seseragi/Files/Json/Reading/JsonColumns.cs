@@ -479,7 +479,7 @@ internal sealed class RequiredColumn(JsonColumn inner) : JsonColumn(inner.Builde
     public override void Dispose() => inner.Dispose();
 }
 
-/// <summary>Dates: <c>yyyy-MM-dd</c> strings.</summary>
+/// <summary>Dates: <c>yyyy-MM-dd</c> strings, the month and the day of one digit too.</summary>
 internal sealed class DateColumn(NativeColumnBuilder b, string path, JsonColumnContext context, bool millis) : JsonColumn(b, path, context)
 {
     public override void Read(ref JsonTokenReader reader)
@@ -491,7 +491,7 @@ internal sealed class DateColumn(NativeColumnBuilder b, string path, JsonColumnC
         }
         if (reader.TokenType == JsonTokenType.String)
         {
-            if (IsoTemporal.TryParseDate(Text(in reader), out int days))
+            if (IsoTemporal.TryReadDate(Text(in reader), out int days))
             {
                 if (millis) ((NativeFixedWidthBuilder<long>)Builder).Append(days * 86_400_000L);
                 else ((NativeFixedWidthBuilder<int>)Builder).Append(days);
@@ -525,7 +525,7 @@ internal sealed class TemporalColumn(NativeColumnBuilder b, string path, JsonCol
             Int128 nanos;
             bool parsed = kind switch
             {
-                TemporalKind.Timestamp => IsoTemporal.TryParseDatetime(text, out nanos, out _),
+                TemporalKind.Timestamp => IsoTemporal.TryReadDatetime(text, out nanos, out _),
                 TemporalKind.Duration => IsoTemporal.TryParseDuration(text, out nanos) || IsoTemporal.TryParseClockDuration(text, out nanos),
                 _ => TryTime(text, out nanos),
             };
@@ -562,7 +562,7 @@ internal sealed class TemporalColumn(NativeColumnBuilder b, string path, JsonCol
         // A time of day (HH:mm[:ss[.f]]) as nanoseconds.
         static bool TryTime(ReadOnlySpan<byte> text, out Int128 nanos)
         {
-            bool ok = IsoTemporal.TryParseTime(text, out long n);
+            bool ok = IsoTemporal.TryReadTime(text, out long n);
             nanos = n;
             return ok;
         }
