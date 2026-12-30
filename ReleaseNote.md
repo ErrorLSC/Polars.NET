@@ -52,6 +52,8 @@
 * The error of a value that does not fit its inferred type, from `ReadCsv` and `ScanCsv`, suggests their own parameters (`dtypeOverride`, `inferSchemaLength`); it named the options of `Kaminari.Seseragi.Files`.
 * Reading CSV under Native AOT is about 8% faster on a file of numbers, dates and text (record batches, `CsvReader.ReadBatches`): the date, time and floating-point parsers are now inlined there, as the JIT's profile already did. Speed under the JIT is unchanged.
 * JSON columns inferred from many records (`ReadJson` with a large `inferSchemaLen`, `ScanNdjson` with a large `inferSchemaLength`, or `null` for the whole input) are inferred on several threads, as CSV's are since 1.2.1. The columns, their order and the errors are the same. Files of about 100 MB inferred from every record open in about a quarter of the time on an 8-core desktop (warm); files whose records keep bringing new fields gain less. It takes about twice the CPU time. The default of 100 records is not affected.
+* The CSV readers of `Kaminari.Seseragi.Files` take a date only with a year of four digits: `26-6-3` and a version, `1.2.3`, were days of the year 3. Inferred they are texts, and in a date column they are refused.
+* The JSON readers of `Kaminari.Seseragi.Files` read dates and times of a declared type with parts of one digit too (`2026-6-3 9:5`).
 
 ### Fixed
 
@@ -71,6 +73,7 @@
 * `string.Join(separator, g.Select(...))` over a group is computed by the engine. The query read every group into memory first and joined the texts there.
 * `Union`, `Intersect` and `Except` of a list column and a collection the query captures (`x.Tags.Intersect(wanted)`), and `FirstOrDefault`, `LastOrDefault` and `ElementAtOrDefault` of a list column, are computed by the engine. They ran on the client.
 * Rows of a group or of a `GroupJoin` that a result holds without a `ToList` (`new { c.Name, Orders = os }`, `new { g.Key, Ids = g.Select(x => x.Id) }`), and lists of whole objects in a correlated subquery (`orders.Where(o => o.CustomerId == c.Id).ToList()`), are computed by the engine. They were made on the client.
+* `Over` with no window function in front of it throws: `x.T.Over(x.City).Average()` was the average of all rows, not of each city. Write `x.T.Average().Over(x.City)`.
 
 ### Fixed
 
@@ -78,3 +81,4 @@
 * `Except` of two list columns could give the items left in another order than the first list has them. They keep it, as in LINQ to Objects.
 * `OrderDescending()` of a list column with null items put the nulls first. They come last, as in LINQ to Objects.
 * Two sorts in a row (`OrderBy(a).OrderBy(b)`) by conditions on long lists (`list.Contains(x.Id)`) that are the same in their first 100 values lost one of the two keys: rows equal in the other came back in the wrong order.
+* The order given to `Over` counts wherever the expression in front of it has a `Shift`, a `Diff` or a running function: `(x.T - x.T.Shift(1)).Over(x.City, x.Day)` took the day for a second key of the partition and gave nulls.
