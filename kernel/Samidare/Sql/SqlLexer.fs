@@ -16,7 +16,8 @@ type internal SqlTokenKind =
     | String
     /// A number with Spark's type suffix (`10L`, `1.5D`, `2BD`): its text as written.
     | SuffixedNumber
-    /// `@name`: a value given beside the text, the name in `Text`; or a hole of an interpolated text (`{day}`), as written.
+    /// A value given beside the text, its name in `Text`: `@name`, `$name`, `$1`, or `?`, whose name is its number among them; or a hole of an interpolated
+    /// text (`{day}`), as written.
     | Parameter
     /// Punctuation or an operator, its text in `Text`.
     | Symbol
@@ -43,6 +44,9 @@ module internal SqlLexer =
 
     let private isWordStart (c: char) = Char.IsLetter c || c = '_'
     let private isWordPart (c: char) = Char.IsLetterOrDigit c || c = '_' || c = '$'
+
+    /// A name behind a `$` has no other one in it, which would end the opening of a string: `$tag$`.
+    let private isTagPart (c: char) = Char.IsLetterOrDigit c || c = '_'
 
     let private singles = "(),.;*+-/%=<>[]{}:"
     let private commentMarks = SearchValues.Create("*/")
@@ -184,6 +188,26 @@ module internal SqlLexer =
                 let at = holes.[hole]
                 let written = text.Substring(at.Start, at.Length)
                 fail $"The value {written} stands {reason}" at.Start at.Length (Some(suggestion written))
+        // Values are given by name or by place, and in one way in a text: what else is written would be counted among them, or not.
+        let mutable parameters: (string * SqlSpan) option = None
+        let mutable places = 0
+        let parameter (way: string) (name: string) (start: int) (stop: int) =
+            match parameters with
+            | Some(other, first) when other <> way ->
+                let written, before = text.Substring(start, stop - start), text.Substring(first.Start, first.Length)
+                fail $"{written} is {way}, and {before} before it is {other}" start (stop - start) (Some "Give all values of a text in one way: by name (@day), by number ($1) or in their order (?).")
+            | Some _ -> ()
+            | None -> parameters <- Some(way, { Start = start; Length = stop - start })
+            add SqlTokenKind.Parameter name start stop
+        /// A string between two tags (`$$...$$`, `$tag$...$tag$`), whose opening is from `start` to `inside`: nothing in it is read, no quote and no backslash.
+        let taggedString (start: int) (inside: int) =
+            let tag = text.Substring(start, inside - start)
+            match text.IndexOf(tag, inside, StringComparison.Ordinal) with
+            | -1 -> fail $"Unterminated string: no closing {tag}" start tag.Length (Some $"Close it with {tag}.")
+            | close ->
+                noHole (close + tag.Length) "inside a string, where it would be its own name" (fun written -> $"Write it outside: ... || {written} || ...")
+                add SqlTokenKind.String (text.Substring(inside, close - inside)) start (close + tag.Length)
+                close + tag.Length
         while i < text.Length do
             let c = text.[i]
             if holds (i + 1) then
@@ -236,7 +260,31 @@ module internal SqlLexer =
                 i <- i + 2
                 while i < text.Length && isWordPart text.[i] do
                     i <- i + 1
-                add SqlTokenKind.Parameter (text.Substring(start + 1, i - start - 1)) start i
+                parameter "a name" (text.Substring(start + 1, i - start - 1)) start i
+            elif (c = '$' || c = '@') && holds (i + 2) then
+                let written = text.Substring(i + 1, holes.[hole].Length)
+                fail $"The {c} before the value {written} is one too many" i 1 (Some $"A value is written {written} alone in an interpolated text.")
+            elif c = '$' && not dialect.IsSpark && i + 1 < text.Length && text.[i + 1] = '$' then i <- taggedString i (i + 2)
+            elif c = '$' && not dialect.IsSpark && i + 1 < text.Length && Char.IsAsciiDigit text.[i + 1] then
+                let start = i
+                i <- i + 1
+                while i < text.Length && Char.IsAsciiDigit text.[i] do i <- i + 1
+                if i < text.Length && isWordPart text.[i] then
+                    fail $"A parameter's number cannot run into a name: '{text.Substring(start, i + 1 - start)}'" start (i + 1 - start) (Some "Put a space between them.")
+                if text.[start + 1] = '0' then fail $"There is no parameter {text.Substring(start, i - start)}" start (i - start) (Some "Parameters are numbered from 1 on: $1.")
+                parameter "a number" (text.Substring(start + 1, i - start - 1)) start i
+            elif c = '$' && not dialect.IsSpark && i + 1 < text.Length && isWordStart text.[i + 1] then
+                let start = i
+                i <- i + 2
+                while i < text.Length && isTagPart text.[i] do i <- i + 1
+                if i < text.Length && text.[i] = '$' then i <- taggedString start (i + 1)
+                else parameter "a name" (text.Substring(start + 1, i - start - 1)) start i
+            elif c = '?' && not dialect.IsSpark then
+                if i + 1 < text.Length && Char.IsAsciiDigit text.[i + 1] then
+                    fail "A ? has no number: it is the next value" i 2 (Some $"By its number a value is ${text.[i + 1]}.")
+                places <- places + 1
+                parameter "in order" (string places) i (i + 1)
+                i <- i + 1
             elif dialect.IsSpark && (c = '\'' || c = '"') then
                 let value, stop = sparkString i c
                 add SqlTokenKind.String value i stop
@@ -307,10 +355,7 @@ module internal SqlLexer =
                     let hint =
                         match c with
                         | '`' -> Some "Quote names with double quotes: \"name\"."
-                        | '$' ->
-                            let mutable last = i + 1
-                            while last < text.Length && isWordPart text.[last] do last <- last + 1
-                            Some(if last > i + 1 then $"A parameter is written with an at sign: @{text.Substring(i + 1, last - i - 1)}." else "A parameter is written with an at sign: @name.")
+                        | '@' | '$' when not dialect.IsSpark -> Some "A value given beside the text is @name or $name, or by its number $1."
                         | '^' -> Some "It is a power in some dialects and the exclusive or of bits in others: write x ** y or xor(x, y)."
                         | _ -> None
                     fail $"Unexpected character '{c}'" i 1 hint

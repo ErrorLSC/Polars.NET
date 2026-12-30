@@ -98,9 +98,10 @@ public sealed class SqlCatalog
     /// </summary>
     /// <param name="sql">One query (<c>SELECT</c>, <c>WITH</c>), without statements that write (<c>COPY</c>: <c>Execute</c>).</param>
     /// <param name="parameters">
-    /// The values of the <c>@name</c>s in the text: <c>("from", day)</c>. Numbers, texts, booleans, dates, times, lengths of time, Guids and nulls, and lists of them
+    /// The values of the <c>@name</c>s in the text: <c>("from", day)</c>. Numbers, texts, booleans, dates, times, lengths of time, Guids, bytes and nulls, and lists of them
     /// (<c>id IN @ids</c>), which are copied here. An empty list holds nothing: <c>IN</c> is false and <c>NOT IN</c> true. Of a list with a null in it <c>NOT IN</c> gives no row, as SQL has it.
     /// (<c>&lt;@</c> with a name right behind it is less than a parameter; the operator that asks whether a list holds another has a space behind it.)
+    /// <c>$name</c> is the same as <c>@name</c>, <c>$1</c> the parameter named "1", and the n-th <c>?</c> the one named "n".
     /// </param>
     /// <exception cref="Kaminari.Samidare.Sql.SqlException">The text is not a query over these tables, or names a parameter not given: the message shows the place.</exception>
     /// <exception cref="ArgumentException">A parameter is not in the text, given twice, or of a type SQL has no value of.</exception>
@@ -127,7 +128,7 @@ public sealed class SqlCatalog
     /// where a value may: not for the name of a table or a column, nor inside quotes. A text kept in a <see cref="string"/> first is a text like any other, its values put into it.
     /// </summary>
     /// <param name="sql">One query (<c>SELECT</c>, <c>WITH</c>), its values in the holes: what a parameter may be.</param>
-    /// <param name="parameters">The values of <c>@name</c>s, where the text has some too.</param>
+    /// <param name="parameters">The values of parameters by name (<c>@name</c>), where the text has some too.</param>
     /// <exception cref="Kaminari.Samidare.Sql.SqlException">The text is not a query over these tables, or a value stands where none may: the message shows the place.</exception>
     /// <exception cref="ArgumentException">A value is of a type SQL has no value of.</exception>
     public Query Query(SqlInterpolatedStringHandler sql, params ReadOnlySpan<(string Name, object? Value)> parameters) => Query(sql.Text, sql.Holes, parameters);

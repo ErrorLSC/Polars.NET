@@ -499,7 +499,7 @@ public static class ArrowRowMapper<[RowType, DynamicallyAccessedMembers(Dynamica
 
     private static bool IsScalarLike(Type t)
     {
-        if (IsScalarOrEnum(t)) return true;
+        if (IsScalarOrEnum(t) || t == typeof(byte[])) return true;
         if (Nullable.GetUnderlyingType(t) is { } u) return IsScalarLike(u);
         if (IsFSharpOption(t) || IsFSharpValueOption(t)) return IsScalarLike(t.GetGenericArguments()[0]);
         return false;
@@ -1064,7 +1064,7 @@ public static class ArrowRowMapper<[RowType, DynamicallyAccessedMembers(Dynamica
 
         // Branch 0: Target is a scalar/enum/option-scalar/collection/bytes read from column 0, or an object that may be missing
         // held whole in one struct column (IsObjectHeldInOneStruct), whose missing value is the column's null.
-        if (IsScalarLike(targetType) || IsCollectionLike(targetType) || targetType == typeof(byte[]) || IsObjectHeldInOneStruct(targetType, schema))
+        if (IsScalarLike(targetType) || IsCollectionLike(targetType) || IsObjectHeldInOneStruct(targetType, schema))
         {
             if (fieldCount > 0)
             {

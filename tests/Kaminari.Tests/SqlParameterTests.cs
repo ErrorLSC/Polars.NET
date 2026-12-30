@@ -146,7 +146,7 @@ public sealed class SqlParameterTests
         Assert.Contains("ANY needs a list", Told("id = ANY(@x)", 1.5));
         Assert.Contains("Cannot compare", Told("id = @x", (int[])[1]));
         Assert.Contains("Cannot compare", Told("id IN @x", (string[])["a"]));
-        Assert.Contains("bytes", Told("id IN @x", (byte[])[1]));
+        Assert.Contains("BLOB", Told("id = @x", (byte[])[1]));
         Assert.Contains("DayOfWeek[]", Told("id IN @x", (DayOfWeek[])[DayOfWeek.Friday]));
         Assert.Contains("one type", Told("id IN @x", (object[])[1, "a"]));
         Assert.Contains("catalog.Add", Told("id IN @x", Items.AsQuery().Select(static i => i.Id)));
@@ -230,5 +230,72 @@ public sealed class SqlParameterTests
         string part = "1";
         Assert.Equal(Where(static i => i.Text is "t1"), catalog.Query($"SELECT id FROM items WHERE text LIKE '%' || {part} || '%' ORDER BY id").ToList<int>());
         Assert.Equal(200, catalog.Query($"SELECT id FROM items ORDER BY CASE {column} WHEN 'id' THEN id ELSE number END").ToList<int>().Count);
+    }
+
+    /// <summary>A value by name behind either sign, by its number, or in order; strings between tags, in which nothing is read.</summary>
+    [Fact]
+    public void Parameters_InTheSignsOthersKnow()
+    {
+        SqlCatalog catalog = Catalog();
+        Assert.Equal([13, 14], Ids("id IN $ids AND id > $low AND $low = @low", ("ids", (int[])[1, 13, 14]), ("$low", 5)));
+        Assert.Equal([13], Ids("id>=$1 AND id<=$2 AND $1=$1 AND id-$1=0", ("1", 13), ("2", 14)));
+        Assert.Equal([13, 14], Ids("id>=? AND id<=? AND paid IN ?", ("1", 13), ("2", 14), ("3", (bool[])[true, false])));
+        Assert.Equal([12L], catalog.Query("SELECT $10::BIGINT + $2 + $10", ("2", 2), ("$10", 5)).ToList<long>());
+        // A ? is a value of its own each time, the same or not.
+        Assert.Equal([(1, 1, 2)], catalog.Query("SELECT a.x, a.y, b.x FROM (SELECT ? AS x, ? AS y) a CROSS JOIN (SELECT ? AS x) b", ("1", 1), ("2", 1), ("3", 2)).ToList<(int, int, int)>());
+        Assert.Equal([1], catalog.Query($"SELECT id FROM items WHERE id = {1} AND id < ?", ("1", 5)).ToList<int>());
+        Assert.Equal([("it's", "a $1 @x ? -- '$' {b}", "", "$$")], catalog.Query("SELECT $$it's$$, $q$a $1 @x ? -- '$' {b}$q$, $$$$, $a_1$$$$a_1$").ToList<(string, string, string, string)>());
+        Assert.Equal(["ab"], catalog.Query("SELECT $$a$$||$b$b$b$").ToList<string>());
+        Assert.Equal([1], catalog.Query("SELECT a$1 FROM (SELECT 1 AS a$1) t").ToList<int>());
+    }
+
+    public sealed record Bag(long Length, string Digits, byte[] Bytes);
+
+    /// <summary>Bytes are a BLOB, copied as the query is made.</summary>
+    [Fact]
+    public void Bytes_AreABlob()
+    {
+        SqlCatalog catalog = Catalog();
+        byte[] bytes = [0, 1, 0xFF];
+        Query query = catalog.Query("SELECT octet_length(@b) AS length, hex(@b) AS digits, @b AS bytes", ("b", bytes));
+        bytes[0] = 7;
+        Bag bag = query.ToList<Bag>().Single();
+        Assert.Equal((3L, "0001FF"), (bag.Length, bag.Digits));
+        Assert.Equal([0, 1, 0xFF], bag.Bytes);
+        Assert.Equal(Where(static i => i.Text is "t1"), Ids("encode(text) = $1", ("1", "t1"u8.ToArray())));
+        Assert.Equal([0, 1, 0xFF], query.ToList<(long Length, string Digits, byte[] Bytes)>().Single().Bytes);
+        Assert.Equal([0L], catalog.Query("SELECT octet_length(?)", ("1", (byte[])[])).ToList<long>());
+    }
+
+    /// <summary>What goes wrong with parameters is told as the text has them.</summary>
+    [Fact]
+    public void Parameters_ThatDoNotFit_AreToldAsWritten()
+    {
+        SqlCatalog catalog = Catalog();
+        string Told(string values, params (string, object?)[] parameters) => Assert.ThrowsAny<Exception>(() => catalog.Query("SELECT " + values, parameters)).Message;
+        Assert.Contains("No value is given for the parameter $day", Told("$day"));
+        Assert.Contains("(\"day\", value)", Told("$day"));
+        Assert.Contains("Given are $low, $high.", Told("$day", ("low", 1), ("@high", 1)));
+        Assert.Contains("Given are @low.", Told("@day", ("low", 1)));
+        Assert.Contains("No value is given for the ? number 2", Told("?, ?", ("1", 1)));
+        Assert.Contains("Given are 1.", Told("?, ?", ("1", 1)));
+        Assert.Contains("No value is given for the parameter $2", Told("$2", ("1", 1)));
+        Assert.Contains("The text has 1 ?, and none is for the parameter 2.", Told("?", ("1", 1), ("2", 1)));
+        Assert.Contains("does not name the parameter $3", Told("$1", ("1", 1), ("3", 1)));
+        Assert.Contains("does not name the parameter $b", Told("$a", ("a", 1), ("b", 1)));
+        Assert.Contains("given twice", Told("$a", ("a", 1), ("$A", 1)));
+        Assert.Contains("The parameter $a is a DayOfWeek", Told("$a", ("a", DayOfWeek.Friday)));
+        Assert.Contains("The parameter ? is a DayOfWeek", Told("?", ("1", DayOfWeek.Friday)));
+        Assert.Contains("? is in order, and $1 before it is a number", Told("$1, ?", ("1", 1)));
+        Assert.Contains("@a is a name, and ? before it is in order", Told("?, @a", ("1", 1), ("a", 1)));
+        Assert.Contains("By its number a value is $1", Told("?1", ("1", 1)));
+        Assert.Contains("cannot run into a name: '$1A'", Told("$1AND true", ("1", 1)));
+        Assert.Contains("numbered from 1 on", Told("$0", ("0", 1)));
+        Assert.Contains("no closing $$", Told("$$abc"));
+        Assert.Contains("no closing $b$", Told("$b$abc$$"));
+        Assert.Contains("@name or $name", Told("$ 1"));
+        int id = 1;
+        Assert.Contains("The $ before the value {id} is one too many", Assert.Throws<SqlException>(() => catalog.Query($"SELECT ${id}")).Message);
+        Assert.Contains("inside a string", Assert.Throws<SqlException>(() => catalog.Query($"SELECT $$a {id}$$")).Message);
     }
 }

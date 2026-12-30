@@ -1348,6 +1348,8 @@ module internal SqlExpressions =
                 let t = SqlTypes.decimal (max 1 (digits + int m.Scale), int m.Scale)
                 value (ScalarExpr.Cast(lit (LiteralValue.Decimal m), t, false)) t
             | SqlLiteral.Parameter(_, given) -> value (lit given) given.DataType
+            // (The plan has no literal of bytes: those its digits say.)
+            | SqlLiteral.Bytes(_, bytes) -> value (ScalarExpr.Function(ScalarFunction.HexDecode, [ lit (LiteralValue.String(Convert.ToHexString bytes)) ], LogicalTypes.Binary)) LogicalTypes.Binary
 
         | SqlExprKind.Column name -> bindColumn binder span name
 

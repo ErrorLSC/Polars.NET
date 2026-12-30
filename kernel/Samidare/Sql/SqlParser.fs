@@ -1797,7 +1797,7 @@ module internal SqlParser =
         Parser(dialect, text, SqlLexer.tokenizeWith holes dialect text, parameter)
 
     let private parser dialect (text: string) =
-        parserWith [||] dialect text (fun t -> raise (SqlException($"No value is given for the parameter @{t.Text}", text, t.Span, None)))
+        parserWith [||] dialect text (fun t -> raise (SqlException($"No value is given for the parameter {text.Substring(t.Span.Start, t.Span.Length)}", text, t.Span, None)))
 
     /// Reads a query (one SELECT statement, possibly with WITH, set operations, ORDER BY and LIMIT). Fails with
     /// SqlException where the text is not one.
@@ -1807,7 +1807,7 @@ module internal SqlParser =
         p.Finish "query"
         query
 
-    /// Reads a query whose `@name`s and `holes` stand for the literals and the lists `parameter` gives for them, and the files it reads.
+    /// Reads a query whose parameters and `holes` stand for the literals and the lists `parameter` gives for them, and the files it reads.
     let parseQueryWith (holes: SqlSpan array) (parameter: SqlToken -> SqlExprKind) (text: string) : SqlQuery * SqlFiles list =
         let p = parserWith holes SqlDialect.Standard text parameter
         p.RefuseCopy()

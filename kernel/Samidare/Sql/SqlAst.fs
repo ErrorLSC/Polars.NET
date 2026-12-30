@@ -61,6 +61,8 @@ type internal SqlLiteral =
     | Interval of value: string * unit: string
     /// `@name`: a value given beside the text, its name as written: `@day`, `{day}` (a text, a boolean or a null given so is the literal of it).
     | Parameter of name: string * value: Kaminari.Samidare.IR.LiteralValue
+    /// The same of bytes, which SQL has no literal of.
+    | Bytes of name: string * value: byte[]
 
 /// A list given for a `@name`: its values (an array of their type, nulls among them), copied when the query was made.
 [<Sealed>]

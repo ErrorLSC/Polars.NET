@@ -25,7 +25,8 @@ module internal SqlFormat =
         | SqlLiteral.Boolean false -> "FALSE"
         | SqlLiteral.Null -> "NULL"
         | SqlLiteral.Typed(typeName, value) -> typeName + " " + quote value
-        | SqlLiteral.Parameter(name, _) -> name
+        | SqlLiteral.Parameter(name, _)
+        | SqlLiteral.Bytes(name, _) -> name
         | SqlLiteral.Interval(value, "") -> "INTERVAL " + quote value
         | SqlLiteral.Interval(value, unit) -> "INTERVAL " + quote value + " " + unit
 

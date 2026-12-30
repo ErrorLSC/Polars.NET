@@ -156,8 +156,9 @@ record CityTotal(string City, decimal Total);
   * Refused: `ORDER BY` and `LIMIT` of the recursive query itself (they go where it is read), queries that read each other, and one that reads a row of the query around it.
 * **SQL parameters** are values, never SQL, and constants to the plan, which skips files and row groups by them. By name, `catalog.Query("... WHERE day >= @day AND id IN @ids", ("day", day), ("ids", ids))`, or
   as an interpolated text, `catalog.Query($"... WHERE day >= {day} AND id IN {ids}")`; both ways go together in one text.
+  Other libraries' texts run as they are: `$day` is `@day`, `$1` is the parameter named `"1"`, and the n-th `?` the one named `"n"` (`("1", day), ("2", ids)`); a text gives its values in one of these ways.
   **In F# the interpolated form is `catalog.QueryInterpolated($"...")`**: F# takes `$"..."` for a plain text where a method has a form for one, so `Query($"...")` there writes the values into the SQL.
-  * A list is any sequence of numbers, texts, booleans, dates, times (`TimeOnly` is a `TIME`), lengths of time or Guids, copied as the query is made. `IN @ids`, `IN (@ids)` and `IN (@ids, 5)` are its values, `PIVOT t ON month IN (@months)`
+  * A list is any sequence of numbers, texts, booleans, dates, times (`TimeOnly` is a `TIME`), lengths of time or Guids, copied as the query is made (a `byte[]` is no list, but one value: a `BLOB`). `IN @ids`, `IN (@ids)` and `IN (@ids, 5)` are its values, `PIVOT t ON month IN (@months)`
     makes a column of each; elsewhere it is a list of SQL's (`list_contains(@ids, id)`). A long one is read as a table, by itself: a million values take milliseconds. Of an empty list `IN` is false and `NOT IN` true;
     **a null in the list makes `NOT IN` give no row**, as SQL has it.
   * A hole where a table's or a column's name would stand, inside quotes, or alone in `ORDER BY` or `GROUP BY` is refused. `SELECT {name}` cannot be told: it is a column of that text.
