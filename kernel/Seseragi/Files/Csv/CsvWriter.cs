@@ -26,6 +26,7 @@ public sealed class CsvWriter : IDisposable, IAsyncDisposable, IRowEncoder<CsvCe
     private readonly RowWriter<CsvCell> _rows;
     private readonly TextEncoder? _encoder;     // null: UTF-8, written as it is
     private readonly string _encodingName = "";
+    private readonly int _codePage;
     private double _utf8RowBytes = 64;          // the UTF-8 bytes of a row, measured (scratch sizes when encoding)
 
     private CsvWriter(ByteSink sink, Schema schema, CsvWriteOptions options, BatchOwnership ownership)
@@ -43,7 +44,8 @@ public sealed class CsvWriter : IDisposable, IAsyncDisposable, IRowEncoder<CsvCe
             if (sink.IsText)
                 throw new ArgumentException("Text is written as characters, in no encoding (write bytes to encode them).", nameof(options));
             _encoder = TextEncoder.For(encoding, options.Encoding.IsLossy);
-            _encodingName = $"{encoding.WebName} ({encoding.CodePage})";
+            _encodingName = $"{TextEncodings.NameOf(encoding)} ({encoding.CodePage})";
+            _codePage = encoding.CodePage;
             CheckEncoding(options, encoding);
         }
         _rows = new RowWriter<CsvCell>(sink, schema, this, (data, field, pins) => CsvCell.For(data, field, pins, syntax), new RowWriterSettings(
@@ -547,16 +549,16 @@ public sealed class CsvWriter : IDisposable, IAsyncDisposable, IRowEncoder<CsvCe
         {
             EncodeUtf8(columns, utf8, start, end, first);
         }
-        catch (CsvWriteException e) when (e.Row > first)
+        catch (CsvWriteException e) when (e.Row - 1 > first)
         {
             // A value refused at a row: a row before it may hold what the encoding cannot write (found when encoding
             // the whole piece, which this row stopped) — the first failure in order is the one reported.
-            throw Unwritable(columns, start, start + (int)(e.Row - first), first) ?? e;
+            throw Unwritable(columns, start, start + (int)(e.Row - 1 - first), first) ?? e;
         }
         Volatile.Write(ref _utf8RowBytes, (double)utf8.WrittenCount / (end - start));
         if (!_encoder.TryEncode(utf8.WrittenSpan, buffer, out _))
             throw Unwritable(columns, start, end, first)
-                ?? new CsvWriteException($"Rows {first}–{first + end - start - 1}: a character cannot be written in {_encodingName}.", "", first);
+                ?? new CsvWriteException($"Rows {first + 1}–{first + end - start}: a character cannot be written in {_encodingName}.", "", first + 1);
     }
 
     // The first field (in order) of rows [start, end) holding a character the encoding cannot write or bytes that are not
@@ -575,15 +577,21 @@ public sealed class CsvWriter : IDisposable, IAsyncDisposable, IRowEncoder<CsvCe
                 else columns[k].Write(ref o, row);
                 o.Commit();
                 if (_encoder!.TryEncode(field.WrittenSpan, discard, out int at)) continue;
-                long r = first + row - start;
+                long r = first + row - start + 1;
                 string name = columns[k].Name;
                 if (!System.Text.Unicode.Utf8.IsValid(field.WrittenSpan))
                     return new CsvWriteException($"Row {r}: Column '{name}': a string that is not UTF-8 (Arrow strings must be).", name, r);
-                return new CsvWriteException($"Row {r}: Column '{name}': {Character(field.WrittenSpan, at)} cannot be written in {_encodingName}: "
+                return new CsvWriteException($"Row {r}: Column '{name}': {Character(field.WrittenSpan, at)} cannot be written in {_encodingName}: {Twin(field.WrittenSpan, at)}"
                     + "give the encoding with .Lossy() (it becomes '?'), or write UTF-8.", name, r);
             }
         return null;
     }
+
+    // What to write instead of a sign Windows' Japanese pages have under another character.
+    private string Twin(ReadOnlySpan<byte> utf8, int at) =>
+        System.Text.Rune.DecodeFromUtf8(utf8[at..], out System.Text.Rune rune, out _) == OperationStatus.Done && rune.IsBmp && TextEncodings.JapaneseTwin(_codePage, (char)rune.Value) is { } twin
+            ? $"the page has '{twin}' (U+{(int)twin:X4}) for this sign: put it in the text's place, or "
+            : "";
 
     private void EncodeUtf8(CsvCell[] columns, NativeBufferWriter buffer, int start, int end, long first)
     {
@@ -611,7 +619,7 @@ public sealed class CsvWriter : IDisposable, IAsyncDisposable, IRowEncoder<CsvCe
         }
         catch (CsvWriteException e) when (e.Row < 0)
         {
-            long at = first + row - start;
+            long at = first + row - start + 1;
             throw new CsvWriteException($"Row {at}: {e.Message}", e.Column, at);
         }
     }

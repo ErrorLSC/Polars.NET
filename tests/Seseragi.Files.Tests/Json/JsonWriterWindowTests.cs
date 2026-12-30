@@ -94,7 +94,7 @@ public class JsonWriterWindowTests
                         writer.Write(ownership == BatchOwnership.Writer ? Maps(schema, rows, bad, Math.Min(rows - 1, bad + 2)) : batch);
                         writer.Complete();
                     });
-                    Assert.Equal($"Row {bad}: Column 's': a map key is null.", e.Message);
+                    Assert.Equal($"Row {bad + 1}: Column 's': a map key is null.", e.Message);
                     writer.Dispose();
                     // What was written is whole rows, all before the failure.
                     string text = Encoding.UTF8.GetString(output.ToArray());

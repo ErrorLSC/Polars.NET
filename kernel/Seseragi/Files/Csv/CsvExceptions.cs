@@ -61,6 +61,6 @@ public sealed class CsvWriteException : Exception
     /// <summary>The column's name.</summary>
     public string Column { get; }
 
-    /// <summary>The row among all written (0 = the first).</summary>
+    /// <summary>The row among all written (1 = the first, as the errors of reading count).</summary>
     public long Row { get; }
 }

@@ -148,6 +148,11 @@ internal sealed class TableTextEncoder(TableTextEncoder.PageTable table, bool re
             int length = replacing.GetBytes(one, bytes);
             if (length is < 1 or > 2 || length == 2 && bytes[0] == 0) return null;
             if (c < 0x80 && (length != 1 || bytes[0] != c)) return null;
+            if (length == 1 && TextEncodings.IsUndefinedByte(codePage, (char)c))
+            {
+                table.Bytes[c] = '?'; // (a byte that is no character of the page: it would not be read back)
+                continue;
+            }
             table.Bytes[c] = (ushort)(length == 2 ? bytes[0] << 8 | bytes[1] : bytes[0]);
             bool readsBack = page.GetChars(bytes[..length], back) == 1 && back[0] == c && (c == '?' || !(length == 1 && bytes[0] == '?'));
             if (readsBack) table.ReadsBack[c >> 6] |= 1UL << c;

@@ -9,8 +9,8 @@ namespace Kaminari.Seseragi.Files.Csv;
 /// static members, a code page (<c>932</c>), a name (<c>"shift_jis"</c>) or a <see cref="System.Text.Encoding"/>.
 /// </summary>
 /// <remarks>
-/// Strict by default: text the encoding does not define is an error naming the row. <see cref="Lossy"/> reads it as
-/// U+FFFD and writes a character the encoding cannot hold as <c>?</c>. A byte order mark at the start of input read is
+/// Strict by default: text the encoding does not define is an error naming the row. <see cref="Lossy"/>, called on an encoding
+/// (<c>CsvEncoding.ShiftJis.Lossy()</c>, <c>CsvEncoding.FromCodePage(850).Lossy()</c>), reads it as U+FFFD and writes a character the encoding cannot hold as <c>?</c>. A byte order mark at the start of input read is
 /// honoured (it names UTF-8 or UTF-16 whatever is given, unless another non-UTF-8 encoding is given: then an error).
 /// </remarks>
 public readonly struct CsvEncoding : IEquatable<CsvEncoding>
@@ -133,6 +133,6 @@ public readonly struct CsvEncoding : IEquatable<CsvEncoding>
     /// <summary>Whether two encodings differ.</summary>
     public static bool operator !=(CsvEncoding left, CsvEncoding right) => !left.Equals(right);
 
-    /// <summary>The encoding's web name ("utf-8", "shift_jis" …), marked when lossy.</summary>
-    public override string ToString() => IsLossy ? $"{Encoding.WebName} (lossy)" : Encoding.WebName;
+    /// <summary>The encoding's name ("utf-8", "shift_jis", "gbk" …), marked when lossy.</summary>
+    public override string ToString() => TextEncodings.NameOf(Encoding) + (IsLossy ? " (lossy)" : "");
 }

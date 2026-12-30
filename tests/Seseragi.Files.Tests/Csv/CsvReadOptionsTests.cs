@@ -103,7 +103,7 @@ public class CsvReadOptionsTests
         foreach (int unit in (int[])[1 << 20, 64, 5])
         {
             var e = Assert.Throws<CsvFormatException>(() => CsvBehaviourTests.Read(bytes, new CsvReadOptions { UnitBytes = unit }, CsvBehaviourTests.CsvSource.Memory));
-            Assert.Equal("Row 301 (line 302): the text is not UTF-8 (give the input's encoding)", e.Message);
+            Assert.Equal("Row 301 (line 302): the text is not UTF-8 (give the input's encoding, by its code page: 932 for Shift_JIS, 936 for GBK, 1252 for Windows-1252)", e.Message);
             Assert.Equal(301, e.Row);
             Assert.Equal(302, e.Line);
         }

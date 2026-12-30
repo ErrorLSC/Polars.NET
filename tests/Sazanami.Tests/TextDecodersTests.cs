@@ -24,7 +24,8 @@ public class TextDecodersTests
 
     /// <summary>
     /// Every allow-listed page: ASCII as itself, and every single byte and pair either decoded exactly as .NET decodes it
-    /// or refused because .NET can only replace it (a replacement character that does not encode back).
+    /// or refused because .NET can only replace it (a replacement character that does not encode back) or tells it undefined
+    /// (a private use character for a single byte).
     /// </summary>
     [Fact]
     public void AllowListedPages_DecodeEveryUnitAsDotNet()
@@ -43,7 +44,7 @@ public class TextDecodersTests
                     string net = e.GetString(x);
                     byte[]? ours = Decode(decoder, x, out _, out _);
                     if (ours is not null) Assert.True(net == Text(ours), $"{codePage} {Convert.ToHexString(x)}: .NET {net}, ours {Text(ours)}");
-                    else Assert.True(net.IndexOfAny(Suspects) >= 0 && !e.GetBytes(net).AsSpan().SequenceEqual(x), $"{codePage} {Convert.ToHexString(x)} refused, .NET decodes {net}");
+                    else Assert.True(net.IndexOfAny(Suspects) >= 0 && !e.GetBytes(net).AsSpan().SequenceEqual(x) || net.Any(c => TextEncodings.IsUndefinedByte(codePage, c)), $"{codePage} {Convert.ToHexString(x)} refused, .NET decodes {net}");
                 }
             for (int b = 0; b < 0x80; b++) Assert.Equal(((char)b).ToString(), e.GetString([(byte)b]));
         }
@@ -126,6 +127,9 @@ public class TextDecodersTests
     [InlineData("5C", "\\")]
     [InlineData("955C", "表")] // a trail byte 0x5C: no backslash inside a character
     [InlineData("82A082A2", "あい")]
+    [InlineData("F040", "\uE000")] // the users' own characters (gaiji), first and last
+    [InlineData("F9FC", "\uE757")]
+    [InlineData("80", "\u0080")]
     public void Cp932(string hex, string text) =>
         Assert.Equal(text, Text(Decode(TextEncodings.Decoder(TextEncodings.Resolve(932), false), Convert.FromHexString(hex), out _, out _)));
 
@@ -137,6 +141,7 @@ public class TextDecodersTests
     [InlineData(1252, "81", "\u0081")]
     [InlineData(1252, "80", "€")]
     [InlineData(936, "80", "€")]
+    [InlineData(10000, "F0", "\uF8FF")] // the logo of Mac OS
     [InlineData(950, "8140", "")]
     public void WindowsMappings_AreValid(int codePage, string hex, string text) =>
         Assert.Equal(text, Text(Decode(TextEncodings.Decoder(TextEncodings.Resolve(codePage), false), Convert.FromHexString(hex), out _, out _)));
@@ -148,20 +153,19 @@ public class TextDecodersTests
     [Theory]
     [InlineData(932, "41810A42", 1, "A�\nB")] // lead + LF: the LF stays
     [InlineData(932, "8122", 0, "�\"")]
-    [InlineData(932, "81FF8140", 0, "\uFFFD\uF8F3\u3000")] // the lead replaced, 0xFF read again (a private use character, as Windows maps it)
-    [InlineData(936, "41FF", 1, "A�")] // 0xFF is no GBK character … but .NET maps it: see below
+    [InlineData(932, "81FF8140", 0, "\uFFFD\uFFFD\u3000")] // the lead replaced, 0xFF read again, which is no character either
+    [InlineData(936, "41FF", 1, "A�")] // .NET maps such a byte to a private use character: refused all the same
+    [InlineData(932, "A0", 0, "�")]
+    [InlineData(932, "41FD42", 1, "A�B")]
+    [InlineData(949, "FF", 0, "�")]
+    [InlineData(950, "FF", 0, "�")]
+    [InlineData(1253, "41AA", 1, "A�")]
     [InlineData(949, "C9", 0, "�")] // a lead byte last
     [InlineData(20127, "41C042", 1, "A�B")] // US-ASCII refuses every byte ≥ 0x80
     public void InvalidUnits(int codePage, string hex, int offset, string lossy)
     {
         Encoding e = TextEncodings.Resolve(codePage);
         byte[] x = Convert.FromHexString(hex);
-        if (codePage == 936)
-        {
-            // .NET decodes 0xFF in CP936 to a private use character (Windows does): valid.
-            Assert.NotNull(Decode(TextEncodings.Decoder(e, false), x, out _, out _));
-            return;
-        }
         Assert.Null(Decode(TextEncodings.Decoder(e, false), x, out OperationStatus status, out int consumed));
         Assert.Equal(OperationStatus.InvalidData, status);
         Assert.Equal(offset, consumed);

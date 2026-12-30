@@ -80,7 +80,7 @@ public sealed record CsvReadOptions : ICsvFormat
     /// <summary>
     /// The input's encoding, UTF-8 by default: a code page (<c>932</c>), a name (<c>"shift_jis"</c>), one of
     /// <see cref="CsvEncoding"/>'s own (<see cref="CsvEncoding.ShiftJis"/>). Text it does not define is an error, or U+FFFD
-    /// with <see cref="CsvEncoding.Lossy"/>. A byte order mark tells UTF-8 or UTF-16 apart.
+    /// where it is lossy (<c>CsvEncoding.ShiftJis.Lossy()</c>). A byte order mark tells UTF-8 or UTF-16 apart.
     /// </summary>
     public CsvEncoding Encoding { get; init; }
 

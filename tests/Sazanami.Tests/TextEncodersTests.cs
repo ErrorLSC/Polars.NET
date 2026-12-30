@@ -32,6 +32,7 @@ public class TextEncodersTests
             output.ResetWrittenCount();
             Assert.True(lossy.TryEncode(utf8[..length], output, out _));
             byte[] expected = replacing.GetBytes([(char)c]);
+            if (expected.Length == 1 && TextEncodings.IsUndefinedByte(codePage, (char)c)) expected = [(byte)'?']; // (.NET's sign for a byte that is no character)
             if (!output.WrittenSpan.SequenceEqual(expected))
                 failures.Add($"U+{c:X4}: .NET {Convert.ToHexString(expected)}, table {Convert.ToHexString(output.WrittenSpan)}");
             output.ResetWrittenCount();

@@ -626,7 +626,7 @@ public class CsvWriterTests
         await Task.Delay(300);
         output.Release();
         var e = await Assert.ThrowsAsync<CsvWriteException>(() => late);
-        Assert.Equal(1500, e.Row);
+        Assert.Equal(1501, e.Row);
         writer.Dispose();
     }
 
@@ -652,7 +652,7 @@ public class CsvWriterTests
             {
                 Encoding = 1252, PieceBytes = pieceBytes, MaxDegreeOfParallelism = 1,
             }));
-            Assert.Equal((1L, "s"), (e.Row, e.Column));
+            Assert.Equal((2L, "s"), (e.Row, e.Column));
         }
     }
 
@@ -670,8 +670,8 @@ public class CsvWriterTests
         }
         using RecordBatch first = Batch([good, good, good]), second = Batch([good, new byte[15]]);
         var e = Assert.Throws<CsvWriteException>(() => CsvWriter.WriteString(schema, [first, second]));
-        Assert.Equal("Row 4: Column 'g': a GUID of 15 bytes (GUIDs have 16).", e.Message);
-        Assert.Equal(("g", 4L), (e.Column, e.Row));
+        Assert.Equal("Row 5: Column 'g': a GUID of 15 bytes (GUIDs have 16).", e.Message);
+        Assert.Equal(("g", 5L), (e.Column, e.Row));
     }
 
     // A stream whose writes wait until released.
@@ -819,8 +819,8 @@ public class CsvWriterTests
                 PieceBytes = 1, MaxDegreeOfParallelism = 1 + i % 4, Encoding = CsvEncoding.Of(encoding, replace),
             });
             var e = Assert.Throws<CsvWriteException>(() => writer.Write(batch));
-            Assert.Equal("Row 2: Column 's': a string that is not UTF-8 (Arrow strings must be).", e.Message);
-            Assert.Equal(("s", 2L), (e.Column, e.Row));
+            Assert.Equal("Row 3: Column 's': a string that is not UTF-8 (Arrow strings must be).", e.Message);
+            Assert.Equal(("s", 3L), (e.Column, e.Row));
             Assert.Throws<InvalidOperationException>(() => writer.Complete());
             writer.Dispose();
         }

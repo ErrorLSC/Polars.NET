@@ -71,7 +71,7 @@ public sealed record CsvWriteOptions
     /// The text's encoding, UTF-8 by default: a code page (<c>932</c>), a name (<c>"shift_jis"</c>), one of <see cref="CsvEncoding"/>'s
     /// own. Any .NET encoding without shift states: legacy code pages (Shift-JIS 932, GBK 936, Big5 950, Windows-1252 …),
     /// UTF-16, GB18030, UTF-32. A character it cannot write is an error naming its row and column, or with
-    /// <see cref="CsvEncoding.Lossy"/> '?' (the encoding's replacement; never a look-alike, which could be a separator or a
+    /// <c>CsvEncoding.ShiftJis.Lossy()</c> and its like '?' (the encoding's replacement; never a look-alike, which could be a separator or a
     /// quote). Text outputs (<see cref="TextWriter"/>, strings) take none.
     /// </summary>
     public CsvEncoding Encoding { get; init; }

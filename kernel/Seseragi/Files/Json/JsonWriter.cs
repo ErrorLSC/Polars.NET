@@ -452,7 +452,7 @@ public sealed class JsonWriter : IDisposable, IAsyncDisposable, IRowEncoder<Json
         }
         catch (JsonValueException v)
         {
-            throw new JsonValueException($"Row {first + row - start}: {v.Message}");
+            throw new JsonValueException($"Row {first + row - start + 1}: {v.Message}");
         }
     }
 

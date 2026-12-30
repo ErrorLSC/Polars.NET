@@ -124,7 +124,10 @@ public class CsvEncodingTests
     /// <summary>Strict reads fail the record holding the first invalid unit, at its row and line, on either path, in any units.</summary>
     [Theory]
     [InlineData(932, new byte[] { 0x81, 0x20 }, "shift_jis")] // a lead byte, then no trail
-    [InlineData(936, new byte[] { 0x81, 0x0A }, "gb2312")]
+    [InlineData(936, new byte[] { 0x81, 0x0A }, "gbk")]
+    [InlineData(936, new byte[] { 0xFF }, "gbk")]
+    [InlineData(932, new byte[] { 0xA0 }, "shift_jis")]
+    [InlineData(932, new byte[] { 0xFF }, "shift_jis")]
     [InlineData(1200, new byte[] { 0x00, 0xD8 }, "utf-16")] // a lone high surrogate
     [InlineData(54936, new byte[] { 0x81, 0x30, 0x0A }, "gb18030")]
     public void StrictErrorsAtTheirRowAndLine(int codePage, byte[] invalid, string name)
@@ -222,7 +225,7 @@ public class CsvEncodingTests
         byte[] bytes = [.. "a,b\n1,Jos"u8, 0xE9, .. "\n2,ok\n"u8];
         Assert.Equal("a:i64,b:str | 1,\"Jos�\" | 2,\"ok\"", Read(bytes, new CsvReadOptions { Encoding = CsvEncoding.LossyUTF8 }));
         var e = Assert.Throws<CsvFormatException>(() => Read(bytes, new CsvReadOptions()));
-        Assert.Equal("Row 1 (line 2): the text is not UTF-8 (give the input's encoding)", e.Message);
+        Assert.Equal("Row 1 (line 2): the text is not UTF-8 (give the input's encoding, by its code page: 932 for Shift_JIS, 936 for GBK, 1252 for Windows-1252)", e.Message);
     }
 
     [Fact]

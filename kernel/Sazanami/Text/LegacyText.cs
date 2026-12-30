@@ -12,7 +12,8 @@ namespace Kaminari.Sazanami.Text;
 /// with vector instructions. Only the code pages of <see cref="AllowList"/> are decoded this way: for them the tables
 /// were proven equal to .NET's decoding (every single and pair, random sequences); every other page goes through .NET's
 /// decoder in order (<see cref="SequentialTextDecoder"/>). A unit is invalid when .NET can only replace it: it decodes
-/// to a replacement character (U+FFFD, '?' or U+30FB, by page) that does not encode back to the same bytes. Strictness
+/// to a replacement character (U+FFFD, '?' or U+30FB, by page) that does not encode back to the same bytes, or a single byte
+/// to a private use character (<see cref="TextEncodings.IsUndefinedByte"/>). Strictness
 /// comes from the caller, never from the encoding's fallback (.NET's exception fallback refuses CP932 rows its default
 /// decoding maps, 87 90 ≒ among them). Invalid units: strict stops there; lossy writes U+FFFD for the lead byte alone,
 /// so the byte after it (a newline, a quote) is read again.
@@ -239,7 +240,7 @@ internal sealed class LegacyText : TextDecoder
                         lead = true;
                     }
                 }
-                t.Single[b] = lead ? Lead : Valid(e, unit[..1], chars, back) is { } s ? Pack(s) : 0;
+                t.Single[b] = lead ? Lead : Valid(e, unit[..1], chars, back) is { } s && !TextEncodings.IsUndefinedByte(codePage, s) ? Pack(s) : 0;
             }
             return t;
         }

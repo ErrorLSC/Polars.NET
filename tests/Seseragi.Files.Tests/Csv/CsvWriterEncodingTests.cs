@@ -74,7 +74,7 @@ public class CsvWriterEncodingTests
     {
         var schema = new Schema([F("a", StringType.Default)], null);
         string?[] values = [.. Enumerable.Range(0, 300).Select(i => i == 150 ? "café" : i == 151 ? "naïve" : $"行 {i}")];
-        const string Expected = "Row 150: Column 'a': 'é' (U+00E9) cannot be written in shift_jis (932): give the encoding with .Lossy() (it becomes '?'), or write UTF-8.";
+        const string Expected = "Row 151: Column 'a': 'é' (U+00E9) cannot be written in shift_jis (932): give the encoding with .Lossy() (it becomes '?'), or write UTF-8.";
         for (int i = 0; i < 60; i++)
         {
             var options = new CsvWriteOptions
@@ -91,9 +91,29 @@ public class CsvWriterEncodingTests
                 writer.Complete();
             });
             Assert.Equal(Expected, e.Message);
-            Assert.Equal(("a", 150L), (e.Column, e.Row));
+            Assert.Equal(("a", 151L), (e.Column, e.Row));
             writer.Dispose();
         }
+    }
+
+    /// <summary>A sign that Windows' Japanese page has under another character is refused with the one to write, never changed unasked; the page's own is written.</summary>
+    [Theory]
+    [InlineData('〜', "'～' (U+FF5E)", "8160")]
+    [InlineData('−', "'－' (U+FF0D)", "817C")]
+    [InlineData('‖', "'∥' (U+2225)", "8161")]
+    [InlineData('—', "'―' (U+2015)", "815C")]
+    [InlineData('¥', "'￥' (U+FFE5)", "818F")]
+    public void SignsOfOtherSystems_AreToldTheirTwinInShiftJis(char sign, string twin, string bytes)
+    {
+        var schema = new Schema([F("a", StringType.Default)], null);
+        var options = new CsvWriteOptions { Encoding = 932, IncludeHeader = false, LineTerminator = "" };
+        var e = Assert.Throws<CsvWriteException>(() => CsvWriter.Write(new MemoryStream(), schema, [Strings(schema, $"10{sign}20")], options));
+        Assert.Equal($"Row 1: Column 'a': '{sign}' (U+{(int)sign:X4}) cannot be written in shift_jis (932): the page has {twin} for this sign: put it in the text's place, or give the encoding with .Lossy() (it becomes '?'), or write UTF-8.", e.Message);
+        using var output = new MemoryStream();
+        CsvWriter.Write(output, schema, [Strings(schema, twin[1].ToString())], options);
+        Assert.Equal(bytes, Convert.ToHexString(output.ToArray()));
+        // Of another page there is no such thing to tell.
+        Assert.DoesNotContain("for this sign", Assert.Throws<CsvWriteException>(() => CsvWriter.Write(new MemoryStream(), schema, [Strings(schema, "〜")], options with { Encoding = 1252 })).Message);
     }
 
     [Fact]

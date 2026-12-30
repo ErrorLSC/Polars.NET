@@ -358,7 +358,7 @@ public class JsonWriterTests
             using var output = new MemoryStream();
             var writer = JsonWriter.Create(output, schema, new JsonWriteOptions { PieceBytes = 1, MaxDegreeOfParallelism = 1 + i % 4 });
             var e = Assert.Throws<JsonValueException>(() => writer.Write(batch));
-            Assert.Equal("Row 2: Column 's': a map key is null.", e.Message);
+            Assert.Equal("Row 3: Column 's': a map key is null.", e.Message);
             Assert.Throws<InvalidOperationException>(() => writer.Complete());
             writer.Dispose();
         }
@@ -378,7 +378,7 @@ public class JsonWriterTests
             var writer = JsonWriter.Create(output, schema, new JsonWriteOptions { Format = format, MaxDegreeOfParallelism = threads });
             writer.Write(batch.Slice(0, 2));
             var e = Assert.Throws<JsonValueException>(() => writer.Write(batch));
-            Assert.Equal("Row 4: Column 's': a map key is null.", e.Message);
+            Assert.Equal("Row 5: Column 's': a map key is null.", e.Message);
             Assert.Throws<InvalidOperationException>(() => writer.Write(batch.Slice(0, 1)));
             Assert.Throws<InvalidOperationException>(() => writer.Complete());
             writer.Dispose();

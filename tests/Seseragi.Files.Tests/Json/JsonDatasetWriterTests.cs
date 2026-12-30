@@ -194,7 +194,7 @@ public sealed class JsonDatasetWriterTests : IDisposable
         using RecordBatch maps = JsonWriterWindowTests.Maps(new Schema([schema.FieldsList[0]], null), 100, 57, -1); // a null map key
         using var batch = new RecordBatch(schema, [maps.Column(0), k.Build(Kaminari.Sazanami.Arrow.Builders.PooledArrowAllocator.Instance)], 100);
         var error = Assert.ThrowsAny<Exception>(() => JsonDatasetWriter.Write(At("f"), schema, [batch], dataset: new() { PartitionBy = ["k"] }));
-        Assert.Contains("Row 14", error.ToString()); // row 57 is partition p1's 15th
+        Assert.Contains("Row 15", error.ToString()); // row 57 is partition p1's 15th
         Assert.Empty(Directory.Exists(At("f")) ? Directory.GetFiles(At("f"), "*", SearchOption.AllDirectories) : []);
     }
 

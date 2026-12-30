@@ -36,7 +36,7 @@ internal sealed class CsvCharset
     public string Invalid { get; }
 
     /// <summary>The failure of text that is not UTF-8 (strict UTF-8, the default).</summary>
-    public const string NotUtf8 = "the text is not UTF-8 (give the input's encoding)";
+    public const string NotUtf8 = "the text is not UTF-8 (give the input's encoding, by its code page: 932 for Shift_JIS, 936 for GBK, 1252 for Windows-1252)";
 
     /// <summary>UTF-8 bytes read strictly (or text transcoded to UTF-8 from <paramref name="encoding"/>, invalid units marked by 0xFF).</summary>
     public static CsvCharset Utf8Text(Encoding? encoding) => new(null, strict: true, utf8Bytes: true, encoding is null || encoding.CodePage == 65001 ? NotUtf8 : NotValid(encoding));
@@ -47,7 +47,7 @@ internal sealed class CsvCharset
             decoder.Replace ? decoder : TextEncodings.Decoder(encoding, replace: true));
 
     private static string NotValid(Encoding encoding) =>
-        $"the text is not valid {encoding.WebName} (check the encoding, or read it lossily: the encoding with .Lossy())";
+        $"the text is not valid {TextEncodings.NameOf(encoding)} (check the encoding, or read it lossily: the encoding with .Lossy())";
 
     /// <summary>Whether a unit's fields are used as they are (no field needs decoding).</summary>
     public bool Clean(ReadOnlySpan<byte> unit) => FieldDecoder is null || Ascii.IsValid(unit) || (Utf8Bytes && Utf8.IsValid(unit));

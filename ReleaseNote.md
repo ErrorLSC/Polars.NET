@@ -61,6 +61,8 @@ The options of the writers were put in order; code that writes files with `Kamin
 
 ### Changed
 
+* The errors of `CsvWriter` and `JsonWriter` (`Kaminari.Seseragi.Files`), and `CsvWriteException.Row`, count rows from 1, as those of the readers do; they counted from 0.
+* A text that is not UTF-8 is refused with the code pages to try; a sign that Shift_JIS has under another character (`〜` U+301C, which is `～` U+FF5E there) is refused with the one to write.
 * The error of a value that does not fit its inferred type, from `ReadCsv` and `ScanCsv`, suggests their own parameters (`dtypeOverride`, `inferSchemaLength`); it named the options of `Kaminari.Seseragi.Files`.
 * Reading CSV under Native AOT is about 8% faster on a file of numbers, dates and text (record batches, `CsvReader.ReadBatches`): the date, time and floating-point parsers are now inlined there, as the JIT's profile already did. Speed under the JIT is unchanged.
 * JSON columns inferred from many records (`ReadJson` with a large `inferSchemaLen`, `ScanNdjson` with a large `inferSchemaLength`, or `null` for the whole input) are inferred on several threads, as CSV's are since 1.2.1. The columns, their order and the errors are the same. Files of about 100 MB inferred from every record open in about a quarter of the time on an 8-core desktop (warm); files whose records keep bringing new fields gain less. It takes about twice the CPU time. The default of 100 records is not affected.
@@ -69,6 +71,7 @@ The options of the writers were put in order; code that writes files with `Kamin
 
 ### Fixed
 
+* Reading CSV in a legacy code page stops at a byte the page does not define, or reads it as U+FFFD where the encoding is lossy: 0xFF of GBK, Big5 and Korean, 0xA0 and 0xFD to 0xFF of Shift_JIS, and those of some single-byte pages. .NET turns such a byte into a private use character, and a damaged file read without a word. Characters of two bytes in the users' own area of Shift_JIS (gaiji) are read and written as before.
 * `CsvWriter.Write` / `WriteAsync` and `JsonWriter.Write` / `WriteAsync` to a path (`Kaminari.Seseragi.Files`) delete the partial file when writing fails, as the other formats do. They left the rows written so far, which read as a complete file.
 
 ## LINQ
