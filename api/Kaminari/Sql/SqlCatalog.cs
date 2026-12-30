@@ -142,8 +142,8 @@ public sealed class SqlCatalog
         long?[] numbers => new RowsSource<long?>(numbers),
         DateOnly[] days => new RowsSource<DateOnly>(days),
         DateOnly?[] days => new RowsSource<DateOnly?>(days),
-        Guid[] uuids => Uuids.Of(new RowsSource<Guid>(uuids), static _ => true),
-        Guid?[] uuids => Uuids.Of(new RowsSource<Guid?>(uuids), static _ => true),
+        Guid[] uuids => Uuids.Of<Guid>(new RowsSource<Guid>(uuids)),
+        Guid?[] uuids => Uuids.Of<Guid?>(new RowsSource<Guid?>(uuids)),
         _ => null,
     };
 }

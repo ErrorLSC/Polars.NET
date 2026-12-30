@@ -143,6 +143,52 @@ public sealed class SqlTypeTests
         Assert.Equal(VisitsOf(static v => v.Id % 20 is 1 or 2), catalog.Query("SELECT id FROM visits WHERE \"User\" IN (SELECT \"User\" FROM some WHERE id IN (1, 2)) ORDER BY id").ToList<int>());
     }
 
+    public sealed record Part(string Name, Guid Key, Guid? Next);
+
+    public sealed record Holder(int Id, Guid Own, List<Guid>? Keys, Guid?[] Some, Part? Part, List<Part> Parts, Dictionary<Guid, int> Counts, Dictionary<string, Guid>? Named, List<List<Guid>> Deep);
+
+    private static readonly Holder[] Holders =
+    [
+        .. Enumerable.Range(0, 40).Select(static i => new Holder(i, Uuid(i), i % 7 == 0 ? null : [.. Enumerable.Range(i, i % 4).Select(Uuid)], [Uuid(i + 1), null],
+            i % 5 == 0 ? null : new Part($"p{i}", Uuid(i + 2), i % 2 == 0 ? null : Uuid(i)), [.. Enumerable.Range(0, i % 3).Select(n => new Part($"q{n}", Uuid(n), Uuid(i)))],
+            Enumerable.Range(0, i % 3).ToDictionary(Uuid, static n => n * 10), i % 6 == 0 ? null : new() { ["a"] = Uuid(i), ["b"] = Uuid(3) }, [[Uuid(i)], []])),
+    ];
+
+    /// <summary>Guids inside lists, records and dictionaries are UUIDs too: compared, looked up, written as text, taken out, and Guids again in the rows read back.</summary>
+    [Fact]
+    public void AGuidInsideAValue_IsAUuid()
+    {
+        SqlCatalog catalog = new();
+        catalog.Add("holders", Holders.AsQuery());
+        Guid some = Uuid(3);
+        List<int> Of(string condition) => catalog.Query("SELECT id FROM holders WHERE " + condition + " ORDER BY id", condition.Contains("@u") ? [("u", some)] : []).ToList<int>();
+        static IEnumerable<int> Where(Func<Holder, bool> condition) => Holders.Where(condition).Select(static h => h.Id);
+        Assert.Equal(Where(static h => h.Keys is { Count: > 0 } keys && keys[0] == h.Own), Of("keys[1] = own"));
+        Assert.Equal(Where(h => h.Keys?.Contains(some) == true), Of("list_contains(keys, @u)"));
+        Assert.Equal(Where(h => h.Some.Contains(some)), Of($"list_contains(some, UUID '{some}')"));
+        Assert.Equal(Where(h => h.Part?.Key == some), Of($"part.key = '{some}'"));
+        Assert.Equal(Where(static h => h.Part is { Next: { } next } && next.CompareTo(h.Part.Key) < 0), Of("part.next < part.key"));
+        Assert.Equal(Where(static h => h.Part is null), Of("part IS NULL"));
+        Assert.Equal(Where(static h => h.Keys is null), Of("keys IS NULL"));
+        Assert.Equal(Where(static h => h.Named is null), Of("named IS NULL"));
+        Assert.Equal(Where(h => h.Parts.Count > 1 && h.Parts[1].Next == some), Of("parts[2].next = @u"));
+        Assert.Equal(Where(static h => h.Counts.ContainsKey(Uuid(1))), Of($"map_contains_key(counts, UUID '{Uuid(1)}')"));
+        Assert.Equal(Where(h => h.Named is { } named && named["a"] == some), Of("named['a'] = @u"));
+        Assert.Equal(Where(static h => h.Deep[0][0] == h.Own), Of("deep[1][1] = own"));
+        Assert.Equal(from h in Holders from key in h.Keys ?? [] orderby h.Id, key select (h.Id, key.ToString()),
+            catalog.Query("SELECT id, k::VARCHAR FROM (SELECT id, UNNEST(keys) AS k FROM holders) q ORDER BY id, k").ToList<(int, string)>());
+        // The rows come back as they were, also through a view, and go on in LINQ; UUIDs that SQL made are Guids there.
+        static string Shown(Holder h) => System.Text.Json.JsonSerializer.Serialize(h);
+        Assert.Equal(Holders.Select(Shown), catalog.Query("SELECT * FROM holders ORDER BY id").ToList<Holder>().Select(Shown));
+        catalog.Add("again", catalog.Query("SELECT * FROM holders").As<Holder>());
+        Assert.Equal(Holders.Select(Shown), catalog.Query("SELECT * FROM again ORDER BY id").ToList<Holder>().Select(Shown));
+        Assert.Equal(Where(h => h.Part != null && h.Part.Key == some), catalog.Query("SELECT * FROM holders").As<Holder>().Where(h => h.Part != null && h.Part.Key == some).Select(static h => h.Id).ToList());
+        Assert.Equal([some, Uuid(4)], Assert.Single(catalog.Query("SELECT [@u, UUID '" + Uuid(4) + "']", ("u", some)).ToList<List<Guid>>()));
+        using System.Data.Common.DbDataReader reader = catalog.Query("SELECT keys FROM holders WHERE id = 1").ToDataReader();
+        Assert.True(reader.Read());
+        Assert.Equal([Uuid(1)], Assert.IsAssignableFrom<System.Collections.IEnumerable>(reader.GetValue(0)).Cast<object>());
+    }
+
     public sealed record Stored(int Id, Guid User, Guid? Parent);
 
     /// <summary>UUIDs as other writers have them in files, their bytes big end first: read as the Guids they are, compared by the reader too, in LINQ and in SQL.</summary>

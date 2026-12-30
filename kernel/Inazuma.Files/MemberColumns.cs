@@ -11,6 +11,7 @@ using Kaminari.Sazanami.Data.Mapping;
 using Kaminari.Sazanami.Expressions;
 using Kaminari.Sazanami.Marshalling;
 using Kaminari.Samidare.IR;
+using Kaminari.Samidare.Sql;
 using Kaminari.Seseragi.Files;
 
 namespace Kaminari.Inazuma.Files;
@@ -167,17 +168,23 @@ internal static class MemberColumns
         foreach (var (member, name) in members.Zip(found))
         {
             if (name is null) continue;
-            Field field = query.GetFieldByName(name);
+            Field given = query.GetFieldByName(name), field = given;
             ScalarExpr column = ScalarExpr.NewColumn(name);
+            // (UUIDs inside lists, records and dictionaries, which are Guids there.)
+            if (!member.Node.IsGuid && SqlUuids.toGuids(member.Node, LogicalType.NewArrow(field.DataType), column) is { IsValueSome: true, Value: var (turned, type) } && LogicalTypes.tryArrow(type) is { Value: var arrow })
+            {
+                column = turned;
+                field = new Field(name, arrow, field.IsNullable);
+            }
             // (A null and nothing else, SELECT NULL, is one of any type.)
             IArrowType? read = field.DataType is NullType ? member.Field.DataType : ReadAs(field, member, new ArrowConversionRules(Narrow: true));
-            if (read is null) unfit.Add(Unfit(member, field, null));
+            if (read is null) unfit.Add(Unfit(member, given, null));
             else if (IsTurned(read, member)) columns.Add(Tuple.Create(member.Name, ScalarExprOps.guidOfUuid(column)));
             else if (ReferenceEquals(read, field.DataType) && IsNarrowed(read, member)) columns.Add(Tuple.Create(member.Name, ScalarExprOps.checkedNarrow(LogicalType.NewArrow(member.Field.DataType), ScalarExpr.NewLiteral(LiteralValue.NewBool(true)), column)));
             else
             {
-                IArrowType given = read is TimestampType or DurationType ? member.Field.DataType : read;
-                columns.Add(Tuple.Create(member.Name, ArrowTypes.SameType(given, field.DataType) ? column : ScalarExpr.NewCast(column, LogicalType.NewArrow(given), true)));
+                IArrowType to = read is TimestampType or DurationType ? member.Field.DataType : read;
+                columns.Add(Tuple.Create(member.Name, ArrowTypes.SameType(to, field.DataType) ? column : ScalarExpr.NewCast(column, LogicalType.NewArrow(to), true)));
             }
         }
         return unfit.Count == 0 ? columns : throw new ArgumentException($"Columns of the {source} have values that the members of {rows.Name} read from them cannot all hold: {string.Join("; ", unfit)}.");

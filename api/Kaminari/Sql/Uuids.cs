@@ -1,7 +1,10 @@
 using System.Diagnostics.CodeAnalysis;
+using Apache.Arrow.Types;
 using Kaminari.Inazuma.Files;
 using Kaminari.Samidare;
 using Kaminari.Samidare.IR;
+using Kaminari.Samidare.Sql;
+using Kaminari.Sazanami.Data.Building;
 using Kaminari.Sazanami.Data.Generated;
 using Microsoft.FSharp.Collections;
 
@@ -11,25 +14,26 @@ namespace Kaminari.Sql;
 internal static class Uuids
 {
     /// <summary>
-    /// <paramref name="table"/>, whose columns are the members of <typeparamref name="T"/>, with those that are Guids as UUIDs; the table itself where none is. (Guids inside lists and
-    /// records stay bytes, which SQL hands on and compares with nothing: a row read back as the same type has them again.)
+    /// <paramref name="table"/>, whose columns are the members of <typeparamref name="T"/>, with their Guids as UUIDs, those inside lists, records and dictionaries too; the table itself
+    /// where there is none.
     /// </summary>
     public static ILogicalTableSource Of<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(ILogicalTableSource table)
     {
         // (Rows asked for as a supertype have no members to tell.)
-        if (typeof(T) == typeof(object) || typeof(T).IsInterface || !table.Schema.Fields.Any(static f => f.DataType.Equals(LogicalTypes.Binary))) return table;
-        HashSet<string> guids = [.. MemberColumns.Of<T>().Where(static m => m.Node.IsGuid).Select(static m => m.Name)];
-        return Of(table, guids.Contains);
-    }
-
-    /// <summary>The same of a table whose columns of bytes are Guids where <paramref name="isGuid"/> says so of their names.</summary>
-    public static ILogicalTableSource Of(ILogicalTableSource table, Func<string, bool> isGuid)
-    {
-        if (!table.Schema.Fields.Any(IsGuid)) return table;
-        IEnumerable<Tuple<string, ScalarExpr>> columns = table.Schema.Fields.Select(f => Tuple.Create(f.Name, IsGuid(f) ? ScalarExprOps.uuidOfGuid(ScalarExpr.NewColumn(f.Name)) : ScalarExpr.NewColumn(f.Name)));
+        if (typeof(T) == typeof(object) || typeof(T).IsInterface || !table.Schema.Fields.Any(static f => f.DataType.Equals(LogicalTypes.Binary) || LogicalTypes.tryArrow(f.DataType)?.Value is NestedType)) return table;
+        Dictionary<string, RowNode> members = MemberColumns.Of<T>().ToDictionary(static m => m.Name, static m => m.Node);
+        bool any = false;
+        Tuple<string, ScalarExpr>[] columns = [.. table.Schema.Fields.Select(f => Tuple.Create(f.Name, Turned(f)))];
+        if (!any) return table;
         LogicalPlan plan = LogicalPlan.NewProject(LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), table.Schema), ListModule.OfSeq(columns));
         return SqlFrontend.Table(table.Name, plan, [SourceBinding.NewTable(table)]);
 
-        bool IsGuid(LogicalField field) => field.DataType.Equals(LogicalTypes.Binary) && isGuid(field.Name);
+        ScalarExpr Turned(LogicalField field)
+        {
+            ScalarExpr column = ScalarExpr.NewColumn(field.Name);
+            if (!members.TryGetValue(field.Name, out RowNode? node) || SqlUuids.ofGuids(node, field.DataType, column) is not { IsValueSome: true, Value.Item1: var turned }) return column;
+            any = true;
+            return turned;
+        }
     }
 }

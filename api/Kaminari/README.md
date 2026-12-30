@@ -89,7 +89,7 @@ record CityTotal(string City, decimal Total);
 * **SQL**: `SqlCatalog` names the tables: files without a row type (`Query.ScanParquet(path)`), LINQ queries and SQL queries, those with steps as views. Names are found in any
   case, those of columns at last but for underscores too (`shop_id` for the member `ShopId`; not quoted ones), and a table's name is taken once. `catalog.Query(text)` reads the text, resolves its names and types over the tables there are then, and tells what is wrong with it at its place (`SqlException`); what
   the engine cannot run is refused as the rows or the `Schema` are asked for. A view and the query that reads it are planned as one; the order of its rows counts for its own limit alone.
-  A `TimeOnly` is a `TIME`, a `Guid` a `UUID` (inside lists and records its bytes, which nothing compares), and so are 16 fixed bytes of a file.
+  A `TimeOnly` is a `TIME`, a `Guid` a `UUID`, inside lists, records and dictionaries too, and so are 16 fixed bytes of a file.
   A `DateTimeOffset`, and an instant of a file, is a `TIMESTAMPTZ`. Its days, hours and text are those of the catalog's time zone, `new SqlCatalog { TimeZone = "Asia/Tokyo" }`: UTC unless said, **never the machine's**; a `TIMESTAMP` beside one is what
   those clocks show. `ts AT TIME ZONE 'America/New_York'` reads one in another zone, or makes one of a `TIMESTAMP`. `now()` and `current_date` are of the run, not of when the query was made.
   A list `b` that holds `a` is asked for as `a <@ b`, with the space: `x <@low` is less than a parameter.
