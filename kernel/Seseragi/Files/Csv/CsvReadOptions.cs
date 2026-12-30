@@ -174,7 +174,7 @@ public sealed record CsvReadOptions : ICsvFormat
     /// </summary>
     internal Reading.CsvDatasetColumns? Dataset { get; init; }
 
-    /// <summary>Whether inference takes numbers with leading zeros as numbers, as the engine does (Polars.NET's ReadCsv and ScanCsv, as they were released).</summary>
+    /// <summary>Whether inference takes numbers with leading zeros as numbers (for a caller whose released behaviour that is).</summary>
     internal bool LeadingZerosAreNumbers { get; init; }
 
     /// <summary>What errors call the options they suggest (a caller that offers them under other names gives its own).</summary>

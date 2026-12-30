@@ -57,7 +57,7 @@ public sealed record ExcelReadOptions
     /// </summary>
     public int? InferSchemaLength { get; init; } = 100;
 
-    /// <summary>Whether a number is read without the leading zeros its format shows (Polars.NET's ReadExcel, as it was released).</summary>
+    /// <summary>Whether a number is read without the leading zeros its format shows (for a caller whose released behaviour that is).</summary>
     internal bool LeadingZerosAreNumbers { get; init; }
 
     /// <summary>Skip rows without values (default). Otherwise empty rows between rows with values read as nulls.</summary>
