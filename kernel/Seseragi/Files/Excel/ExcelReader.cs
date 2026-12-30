@@ -48,13 +48,17 @@ public sealed record ExcelReadOptions
 
     /// <summary>
     /// Rows the column types are inferred from (held back until the schema is known); null reads the whole sheet
-    /// first. Whole numbers give Int64, other numbers Float64, booleans Boolean, text Utf8; by number format, dates
+    /// first. Whole numbers give Int64 (text when their format shows leading zeros, <c>0000</c> or <c>000-0000</c>, with the
+    /// zeros and hyphens shown), other numbers Float64, booleans Boolean, text Utf8; by number format, dates
     /// give Date32, dates with times Timestamp(µs), times of day Time64(µs) (a time format over a whole serial number is a
     /// date-time), elapsed times Duration(µs); any other mix,
     /// or no value at all, gives Utf8. A later value that does not fit raises <see cref="ExcelValueException"/>.
     /// 0 reads every column as Utf8.
     /// </summary>
     public int? InferSchemaLength { get; init; } = 100;
+
+    /// <summary>Whether a number is read without the leading zeros its format shows (Polars.NET's ReadExcel, as it was released).</summary>
+    internal bool LeadingZerosAreNumbers { get; init; }
 
     /// <summary>Skip rows without values (default). Otherwise empty rows between rows with values read as nulls.</summary>
     public bool DropEmptyRows { get; init; } = true;

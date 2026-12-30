@@ -19,13 +19,13 @@ internal sealed class XlsxSheetSource : SheetSource
 
     private readonly Stream _stream;
     private readonly ChunkReader _reader;
-    private readonly ExcelValueKind[] _styles;
+    private readonly CellFormat[] _styles;
     private readonly SharedStringStore? _sharedStrings;
     private byte[] _rowEnd = "</row>"u8.ToArray();
     private int _nextRow;
     private bool _done;
 
-    private XlsxSheetSource(Stream stream, ExcelValueKind[] styles, SharedStringStore? sharedStrings)
+    private XlsxSheetSource(Stream stream, CellFormat[] styles, SharedStringStore? sharedStrings)
     {
         _stream = stream;
         _reader = new ChunkReader(stream);
@@ -33,7 +33,7 @@ internal sealed class XlsxSheetSource : SheetSource
         _sharedStrings = sharedStrings;
     }
 
-    public static async ValueTask<XlsxSheetSource> OpenAsync(Stream stream, ExcelValueKind[] styles,
+    public static async ValueTask<XlsxSheetSource> OpenAsync(Stream stream, CellFormat[] styles,
         SharedStringStore? sharedStrings, bool useAsync, CancellationToken cancellationToken)
     {
         var source = new XlsxSheetSource(stream, styles, sharedStrings);
@@ -205,7 +205,7 @@ internal sealed class XlsxSheetSource : SheetSource
             }
             // r, s and t in one walk over the attributes.
             int column = nextColumn;
-            var kind = ExcelValueKind.Number;
+            CellFormat format = default;
             ReadOnlySpan<byte> type = "n"u8;
             foreach (var a in x.EnumerateAttributes())
             {
@@ -217,7 +217,7 @@ internal sealed class XlsxSheetSource : SheetSource
                             throw new ExcelFormatException($"Invalid cell reference '{Utf8Text.Shown(a.Value)}'.");
                         break;
                     case (byte)'s':
-                        if (ExcelXml.TryParseInt(a.Value, out int style) && (uint)style < (uint)_styles.Length) kind = _styles[style];
+                        if (ExcelXml.TryParseInt(a.Value, out int style) && (uint)style < (uint)_styles.Length) format = _styles[style];
                         break;
                     case (byte)'t':
                         type = a.Value;
@@ -226,12 +226,12 @@ internal sealed class XlsxSheetSource : SheetSource
             }
             nextColumn = column + 1;
             if (x.IsEmptyElement) continue;
-            ParseCell(ref x, row, column, kind, type, _sharedStrings);
+            ParseCell(ref x, row, column, format, type, _sharedStrings);
         }
     }
 
     // Text without characters (a formula's "", an empty shared string) is an empty cell, as calamine reads it.
-    private static void ParseCell(ref XmlSpanScanner<ExcelXml> x, RowBuffer row, int column, ExcelValueKind kind, ReadOnlySpan<byte> type,
+    private static void ParseCell(ref XmlSpanScanner<ExcelXml> x, RowBuffer row, int column, CellFormat format, ReadOnlySpan<byte> type,
         SharedStringStore? sharedStrings)
     {
         ReadOnlySpan<byte> value = default;
@@ -281,7 +281,8 @@ internal sealed class XlsxSheetSource : SheetSource
                 }
                 cell.Type = CellType.Number;
                 cell.Number = number;
-                cell.Kind = kind;
+                cell.Kind = format.Kind;
+                cell.Zeros = format.Zeros?.LayoutOf(number) ?? 0;
                 return;
             case (byte)'s':
                 if (!hasValue) row.RemoveLast();

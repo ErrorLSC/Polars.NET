@@ -28,6 +28,7 @@ public readonly partial struct PolarsWrapper
         DropEmptyColumns = dropEmptyColumns,
         RaiseIfEmpty = raiseIfEmpty,
         LeaveOpen = true,
+        LeadingZerosAreNumbers = true, // as the engine's frames have them
     };
 
     private static Dictionary<string, IArrowType> ArrowTypesOf(SchemaHandle schema)

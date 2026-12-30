@@ -10,12 +10,14 @@ using Kaminari.Seseragi.Files.Excel.Xml;
 
 namespace Kaminari.Seseragi.Files.Excel.Reading;
 
-/// <summary>What the appenders need besides the cell: the date system and where the cell is, for errors.</summary>
-internal sealed class AppendContext(string sheet, bool date1904)
+/// <summary>What the appenders need besides the cell: the date system, whether text keeps the leading zeros numbers are shown with, and where the cell is, for errors.</summary>
+internal sealed class AppendContext(string sheet, bool date1904, bool zeros)
 {
     public string Sheet { get; } = sheet;
 
     public bool Date1904 { get; } = date1904;
+
+    public bool Zeros { get; } = zeros;
 
     public ExcelValueException Mismatch(int row, in Cell cell, string what, bool inferred = false) =>
         new($"Cell {ExcelCellReference.Format(row, cell.Column)} of sheet '{Sheet}' {what}"
@@ -191,7 +193,7 @@ internal sealed class StringAppender() : ColumnAppender(new NativeBinaryBuilder(
             return;
         }
         Span<byte> text = stackalloc byte[CellText.MaxLength];
-        if (CellText.TryFormat(cell, context.Date1904, text, out int n)) b.Append(text[..n]);
+        if (CellText.TryFormat(cell, context.Date1904, context.Zeros, text, out int n)) b.Append(text[..n]);
         else b.AppendNull();
     }
 }

@@ -22,7 +22,7 @@ classes of a workbook and of a sheet's rows, and `SheetReader`, which turns a sh
   a source hands out only rows that have cells. Strings are either in the row's own text buffer (`String`) or an index
   into the workbook's shared strings (`SharedString`, resolved through `ISharedStrings` when read).
 * **Numbers carry the kind their number format gives them** (`ExcelValueKind`: a plain number, a date, a date-time, a
-  time of day, a duration); formats that store temporal values as such (OpenDocument, xlsx `t="d"`) give `Temporal`
+  time of day, a duration) and the layout of the leading zeros it shows them with, if any (`ExcelZeroPadding`); formats that store temporal values as such (OpenDocument, xlsx `t="d"`) give `Temporal`
   cells in microseconds instead. Errors are `Error` cells; empty text adds no cell.
 * **Error and empty cells are nulls** for every type, and never make a row worth keeping.
 * **An inferred column takes no text** unless it is a string column; a column whose type was given parses text into it. A cell

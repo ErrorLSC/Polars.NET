@@ -5,7 +5,8 @@ using Kaminari.Sazanami.Text;
 namespace Kaminari.Seseragi.Files.Excel.Reading;
 
 /// <summary>
-/// Cells as text, for string columns and header names: integral numbers without a fraction, other numbers in their
+/// Cells as text, for string columns and header names: whole numbers without a fraction (with the leading zeros their
+/// format shows, <see cref="ExcelZeroPadding"/>), other numbers in their
 /// shortest round-trip form, booleans as <c>true</c>/<c>false</c>, temporal values in ISO 8601 with a space between
 /// date and time (<c>2024-05-06 07:08:09.123456</c>, fraction only when not zero), durations as <c>[-]h:mm:ss</c>.
 /// Durations read back through <see cref="TryParseDuration"/>.
@@ -18,8 +19,8 @@ internal static class CellText
     /// <summary>The longest text <see cref="TryFormat"/> writes for a non-string cell.</summary>
     public const int MaxLength = 64;
 
-    /// <summary>Writes a non-string cell as UTF-8; false for empty and error cells (no text).</summary>
-    public static bool TryFormat(in Cell cell, bool date1904, Span<byte> destination, out int written)
+    /// <summary>Writes a non-string cell as UTF-8, numbers with the leading zeros they are shown with when <paramref name="zeros"/>; false for empty and error cells (no text).</summary>
+    public static bool TryFormat(in Cell cell, bool date1904, bool zeros, Span<byte> destination, out int written)
     {
         written = 0;
         switch (cell.Type)
@@ -31,6 +32,7 @@ internal static class CellText
                     ? FormatDuration(cell.Micros, destination, out written)
                     : FormatTemporal(cell.Kind, cell.Micros, destination, out written);
             case CellType.Number:
+                if (zeros && cell.Zeros != 0) return ExcelZeroPadding.TryFormat(cell.Number, cell.Zeros, destination, out written);
                 if (cell.Kind is ExcelValueKind.Date or ExcelValueKind.DateTime || (cell.Kind == ExcelValueKind.Time && cell.Number >= 1))
                 {
                     if (ExcelDates.TrySplit(cell.Number, date1904, out long days, out long ofDay))

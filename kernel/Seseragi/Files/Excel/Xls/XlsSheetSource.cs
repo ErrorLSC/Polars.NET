@@ -23,7 +23,7 @@ internal sealed class XlsSheetSource : SheetSource
     private readonly Stream _stream;
     private readonly BiffRecords _records;
     private readonly string _sheet;
-    private readonly ExcelValueKind[] _kinds;
+    private readonly CellFormat[] _formats;
     private readonly SharedStringStore? _sharedStrings;
     private readonly BiffText _text = new();
     private int _row = -1;          // the row whose cells are being collected (or were last)
@@ -34,21 +34,21 @@ internal sealed class XlsSheetSource : SheetSource
     private bool _inString;         // that String record's characters run on into a Continue record
     private bool _done;
 
-    private XlsSheetSource(Stream stream, string sheet, ExcelValueKind[] kinds, SharedStringStore? sharedStrings)
+    private XlsSheetSource(Stream stream, string sheet, CellFormat[] formats, SharedStringStore? sharedStrings)
     {
         _stream = stream;
         _records = new BiffRecords(stream);
         _sheet = sheet;
-        _kinds = kinds;
+        _formats = formats;
         _sharedStrings = sharedStrings;
     }
 
     /// <summary>Opens the sheet substream starting at the stream's position: its BOF, then the records up to the
     /// Dimensions record (or the first cell).</summary>
-    public static async ValueTask<XlsSheetSource> OpenAsync(Stream stream, string sheet, ExcelValueKind[] kinds,
+    public static async ValueTask<XlsSheetSource> OpenAsync(Stream stream, string sheet, CellFormat[] formats,
         SharedStringStore? sharedStrings, bool useAsync, CancellationToken ct)
     {
-        var source = new XlsSheetSource(stream, sheet, kinds, sharedStrings);
+        var source = new XlsSheetSource(stream, sheet, formats, sharedStrings);
         try
         {
             var records = source._records;
@@ -186,7 +186,7 @@ internal sealed class XlsSheetSource : SheetSource
                     for (int i = 0; i < count; i++)
                     {
                         int ixfe = x.U16();
-                        row.AddNumber(first + i, XlsbSheetSource.Rk(x.U32()), Kind(ixfe));
+                        row.AddNumber(first + i, XlsbSheetSource.Rk(x.U32()), Format(ixfe));
                     }
                 }
                 return Step.Next;
@@ -224,17 +224,17 @@ internal sealed class XlsSheetSource : SheetSource
 
     private ExcelFormatException BadColumn(int col) => new($"Sheet '{_sheet}' has a cell in column {col}, past the last column.");
 
-    private ExcelValueKind Kind(int ixfe) => (uint)ixfe < (uint)_kinds.Length ? _kinds[ixfe] : ExcelValueKind.Number;
+    private CellFormat Format(int ixfe) => (uint)ixfe < (uint)_formats.Length ? _formats[ixfe] : default;
 
     private void Cell(RowBuffer row, int type, int col, int ixfe, ref RecordReader x)
     {
         switch (type)
         {
             case Rt.Number:
-                row.AddNumber(col, x.F64(), Kind(ixfe));
+                row.AddNumber(col, x.F64(), Format(ixfe));
                 return;
             case Rt.Rk:
-                row.AddNumber(col, XlsbSheetSource.Rk(x.U32()), Kind(ixfe));
+                row.AddNumber(col, XlsbSheetSource.Rk(x.U32()), Format(ixfe));
                 return;
             case Rt.LabelSst:
                 row.AddSharedString(col, x.U32(), _sharedStrings);
@@ -268,7 +268,7 @@ internal sealed class XlsSheetSource : SheetSource
                 var value = x.Bytes(8);
                 if (value[6] != 0xFF || value[7] != 0xFF)
                 {
-                    row.AddNumber(col, BinaryPrimitives.ReadDoubleLittleEndian(value), Kind(ixfe));
+                    row.AddNumber(col, BinaryPrimitives.ReadDoubleLittleEndian(value), Format(ixfe));
                     return;
                 }
                 switch (value[0])

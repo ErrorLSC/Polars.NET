@@ -15,13 +15,13 @@ internal sealed class XlsbSheetSource : SheetSource
 {
     private readonly Stream _stream;
     private readonly ChunkReader _reader;
-    private readonly ExcelValueKind[] _styles;
+    private readonly CellFormat[] _styles;
     private readonly SharedStringStore? _sharedStrings;
     private int _row = -1;       // the row whose cells are being collected (-1 before the first BrtRowHdr)
     private bool _collecting;    // the RowBuffer holds the cells of _row
     private bool _done;
 
-    private XlsbSheetSource(Stream stream, ExcelValueKind[] styles, SharedStringStore? sharedStrings)
+    private XlsbSheetSource(Stream stream, CellFormat[] styles, SharedStringStore? sharedStrings)
     {
         _stream = stream;
         _reader = new ChunkReader(stream, xml: false);
@@ -29,7 +29,7 @@ internal sealed class XlsbSheetSource : SheetSource
         _sharedStrings = sharedStrings;
     }
 
-    public static async ValueTask<XlsbSheetSource> OpenAsync(Stream stream, ExcelValueKind[] styles,
+    public static async ValueTask<XlsbSheetSource> OpenAsync(Stream stream, CellFormat[] styles,
         SharedStringStore? sharedStrings, bool useAsync, CancellationToken cancellationToken)
     {
         var source = new XlsbSheetSource(stream, styles, sharedStrings);
@@ -184,16 +184,16 @@ internal sealed class XlsbSheetSource : SheetSource
             if (column >= ExcelCellReference.MaxColumns)
                 throw new ExcelFormatException($"Invalid column {column} in a binary worksheet.");
             int style = (int)(styleAndFlags & 0xFFFFFF);
-            var kind = (uint)style < (uint)_styles.Length ? _styles[style] : ExcelValueKind.Number;
+            CellFormat format = (uint)style < (uint)_styles.Length ? _styles[style] : default;
             switch (type)
             {
                 case Brt.CellBlank:
                     return;
                 case Brt.CellRk:
-                    row.AddNumber((int)column, Rk(x.U32()), kind);
+                    row.AddNumber((int)column, Rk(x.U32()), format);
                     return;
                 case Brt.CellReal or Brt.FmlaNum:
-                    row.AddNumber((int)column, x.F64(), kind);
+                    row.AddNumber((int)column, x.F64(), format);
                     return;
                 case Brt.CellBool or Brt.FmlaBool:
                     row.AddBoolean((int)column, x.U8() != 0);

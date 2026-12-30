@@ -44,6 +44,17 @@ public class ExcelTests
         }
     }
 
+    /// <summary>Numbers shown with leading zeros (the format 0000) are read as the numbers they are, as the engine infers 0001 in a CSV file.</summary>
+    [Fact]
+    public void Leading_zeros_are_numbers()
+    {
+        using DataFrame codes = DataFrame.ReadExcel(Path.Combine(AppContext.BaseDirectory, "TestData", "excel", "leading_zeros.xlsx"));
+        Assert.Equal(DataType.Int64, codes.Schema["code"]);
+        Assert.Equal("1", codes.GetValue<string>(1, "mixed"));
+        using DataFrame csv = DataFrame.ReadCsv("code\n0001\n"u8.ToArray());
+        Assert.Equal(DataType.Int64, csv.Schema["code"]);
+    }
+
     [Fact]
     public void Empty_rows_are_dropped_or_kept()
     {

@@ -55,15 +55,21 @@ Opening reads the header and the inference window, so `Schema` is known at once;
 * **Types.** Inferred over the first `InferSchemaLength` rows, held back meanwhile (null: the whole sheet; 0: every
   column Utf8): whole numbers Int64, other numbers Float64, booleans Boolean, text Utf8; by number format, dates
   Date32, dates with a time of day Timestamp(µs), times of day Time64(µs) (a time format over a whole serial number is
-  a date-time), elapsed times Duration(µs); any other mix, or no value at all, Utf8. A later value that does not fit
+  a date-time), elapsed times Duration(µs); numbers whose format shows leading zeros Utf8, as shown (below); any other mix, or no value at all, Utf8. A later value that does not fit
   an inferred type is an `ExcelValueException` naming the sheet and cell.
+* **Leading zeros.** A number format of zeros alone, two at least, with single hyphens between them (`0000`,
+  `000-0000`; by the value where its sections have conditions, as Excel's Japanese postal code) shows codes: a whole
+  number in it is text to inference, and in any string column reads as shown (`0001`, `060-0001`). Negative numbers and
+  fractions are numbers to inference still. An override with a number type reads the numbers. Codes typed as text are
+  text cells, and strings are written as text cells: their zeros are kept both ways. Polars.NET's `ReadExcel` and
+  `ScanExcel` read the numbers, without the zeros.
 * **Overrides.** `SchemaOverrides` types columns by name: numbers into any integer type (whole values in range),
   floating point, Decimal128 (exact at the scale), strings and temporal types (as serial numbers); booleans as
   booleans or strings; text parsed into them, trimmed: numbers in the invariant culture, dates, times and timestamps
   in ISO 8601 (a timestamp with an offset or `Z` is that instant), durations in ISO 8601, as .NET writes a
   `TimeSpan`, or as string columns show them (`[-]h:mm:ss`). A time zone on a timestamp type reads the workbook's clock
   times as that zone's local time (a time the clocks skip is refused, one they show twice read in standard time).
-* **Strings of other cells.** A string column takes any cell as text: whole numbers without a fraction, other numbers
+* **Strings of other cells.** A string column takes any cell as text: whole numbers without a fraction (with the leading zeros shown), other numbers
   in their shortest round-trip form, `true` / `false`, temporal values in ISO 8601 with a space between date and time
   (the fraction only when not zero), durations as `[-]h:mm:ss`.
 * **Empty and error cells.** Error values (`#N/A`, `#DIV/0!`, any code) and empty text (a formula's `""`) are empty
@@ -133,7 +139,8 @@ know Arrow values and Excel's rules, a cell sink knows how xlsx stores a cell.
 | `ExcelReader.cs` | `ExcelReader`, `ExcelReadOptions` |
 | `ExcelWriter.cs` | `ExcelWriter`, `ExcelWriteOptions`: the sheet streamed into its zip entry, the other parts on completion |
 | `ExcelTypes.cs` | `ExcelFormat`, `ExcelSheetVisibility`, `ExcelSheetKind`, `ExcelSheetInfo`, `ExcelTableInfo`, `ExcelFormatException`, `ExcelValueException` |
-| `ExcelNumberFormat.cs` | `ExcelValueKind` and `ExcelNumberFormat`: what a number format makes of a number (built-in ids; format codes by their first section, quotes, escapes, fills and brackets skipped but the elapsed-time ones, `m` as minutes or months by its neighbours) |
+| `ExcelNumberFormat.cs` | `ExcelValueKind` and `ExcelNumberFormat`: what a number format makes of a number (built-in ids; format codes by their first section, quotes, escapes, fills and brackets skipped but the elapsed-time ones, `m` as minutes or months by its neighbours); `CellFormat`, what the reader keeps of a cell's format |
+| `ExcelZeroPadding.cs` | `ExcelZeroPadding`: the formats that show whole numbers with leading zeros, their sections, and numbers written by them |
 | `ExcelDates.cs` | `ExcelDates`: serial numbers to and from Unix days and microseconds (the 1900 system's fictitious leap day, the 1904 system), durations |
 | `ExcelCellReference.cs` | `ExcelCellReference`: A1 references and ranges to and from row and column numbers, the sheet's limits |
 | [Reading](Reading/README.md) | The format-neutral reading half: the cell model and row buffer, the sources' base classes, header, inference, projection and batches, cells into Arrow columns |

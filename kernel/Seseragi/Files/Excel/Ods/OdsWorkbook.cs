@@ -305,6 +305,10 @@ internal sealed class OdsWorkbook : WorkbookSource
                     }
                     if (!x.IsEmptyElement) _depth++;
                 }
+                else if (x.Token == XmlToken.Text)
+                {
+                    if (_table < 0) styles.Observe(ref x);
+                }
                 else if (x.Token == XmlToken.EndElement)
                 {
                     _depth--;

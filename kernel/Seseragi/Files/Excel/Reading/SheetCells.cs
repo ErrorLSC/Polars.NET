@@ -39,6 +39,7 @@ internal struct Cell
     public long Micros;
     public int Offset; // String: start in the row text; SharedString: the index
     public int Length; // String: byte length
+    public uint Zeros; // Number: the layout its format shows it by with leading zeros (ExcelZeroPadding), or 0
 }
 
 /// <summary>The shared string table of a workbook: UTF-8 strings by index.</summary>
@@ -95,14 +96,15 @@ internal sealed class RowBuffer : IDisposable, IXmlTextTarget
     /// <summary>Removes the last added cell (it turned out empty).</summary>
     public void RemoveLast() => Count--;
 
-    /// <summary>A number, with the kind its number format gives it.</summary>
-    public void AddNumber(int column, double value, ExcelValueKind kind)
+    /// <summary>A number, with the kind and the leading zeros its number format gives it.</summary>
+    public void AddNumber(int column, double value, CellFormat format)
     {
         ref Cell cell = ref Add();
         cell.Column = column;
         cell.Type = CellType.Number;
         cell.Number = value;
-        cell.Kind = kind;
+        cell.Kind = format.Kind;
+        cell.Zeros = format.Zeros?.LayoutOf(value) ?? 0;
     }
 
     public void AddBoolean(int column, bool value)

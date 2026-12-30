@@ -23,6 +23,8 @@ them takes a pass over all of it. The workbook finds them as it needs them:
   column when no value has a time of day; a zone suffix is ignored); times, as times of day, or as durations when the
   cell's data style does not wrap at 24 hours (`number:truncate-on-overflow="false"`, found through parent styles and
   the column's and row's default cell styles) or the value lies outside a day; booleans; strings.
+* **Leading zeros**: a cell's `number:number-style` of digits alone (two at least, hyphens as `number:embedded-text`; the
+  styles its `style:map`s name for some values) shows its number with leading zeros, as a format code does in xlsx.
 * **A string** is `office:string-value`, else the cell's paragraphs (`text:p`, `text:h`) joined by line feeds, their
   text kept as written (as LibreOffice reads it, not collapsed), with `text:s`, `text:tab` and `text:line-break` as
   spaces, tabs and line feeds. Spans, links and fields give their text; annotations, notes, ruby annotations and
@@ -48,6 +50,6 @@ them takes a pass over all of it. The workbook finds them as it needs them:
 | File | What it holds |
 |---|---|
 | `OdsWorkbook.cs` | `OdsWorkbook`: detection (media type of a package, root of a flat document), the encryption check, the scan for sheets (its `Cursor`), sheets opened by offset or straight from the scan |
-| `OdsStyles.cs` | `OdsStyles`: hidden table styles, cell styles whose data style shows elapsed time (through parents), the null date |
+| `OdsStyles.cs` | `OdsStyles`: hidden table styles, cell styles whose data style shows elapsed time or leading zeros (through parents), the null date |
 | `OdsValues.cs` | `OdsValues`: xsd dates and date-times to Unix microseconds, xsd durations to microseconds |
 | `OdsSheetSource.cs` | `OdsSheetSource`: a `table:table` to rows (repeats, value types, paragraph text, column and row default styles) |

@@ -51,6 +51,7 @@ internal sealed class OdsSheetSource : SheetSource
     private CellType _cellType;
     private ExcelValueKind _cellKind;
     private double _cellNumber;
+    private uint _cellZeros;
     private long _cellMicros;
     private bool _cellText;     // the value is the cell's paragraph text
     private int _skipDepth = -1; // an element being left out with its content
@@ -58,10 +59,10 @@ internal sealed class OdsSheetSource : SheetSource
     private int _paragraphs;
     private int _textStart;     // where the cell's text starts in the row's text
 
-    // The last cell style looked up for a time value, and what it said (cells of a column share their style).
+    // The last cell style looked up, and what it said (cells of a column share their style).
     private StyleName _lastStyle;
     private int _lastStyleLength = -1;
-    private bool _lastStyleElapsed;
+    private OdsStyles.CellLook _lastLook;
 
     // A repeated row still to hand out.
     private RowBuffer? _repeat;
@@ -306,6 +307,7 @@ internal sealed class OdsSheetSource : SheetSource
         _cellRepeat = Repeat(ref x, "number-columns-repeated"u8);
         _cellType = CellType.Empty;
         _cellKind = ExcelValueKind.Number;
+        _cellZeros = 0;
         _cellText = false;
         _textStart = row.TextLength;
         _paragraphs = 0;
@@ -339,6 +341,7 @@ internal sealed class OdsSheetSource : SheetSource
         {
             if (!ExcelXml.TryParseDouble(value, out _cellNumber)) throw Bad("number", value);
             _cellType = CellType.Number;
+            if (type.SequenceEqual("float"u8)) _cellZeros = Look(style).Zeros?.LayoutOf(_cellNumber) ?? 0;
         }
         else if (type.SequenceEqual("date"u8))
         {
@@ -352,7 +355,7 @@ internal sealed class OdsSheetSource : SheetSource
         {
             if (!OdsValues.TryParseDuration(time, out _cellMicros)) throw Bad("time", time);
             _cellType = CellType.Temporal;
-            bool elapsed = !style.IsEmpty ? Elapsed(style) : _styles.IsElapsed(_rowStyle ?? ColumnStyle(_column));
+            bool elapsed = Look(style).Elapsed;
             _cellKind = elapsed || _cellMicros is < 0 or >= ExcelDates.MicrosPerDay ? ExcelValueKind.Duration : ExcelValueKind.Time;
         }
         else if (type.SequenceEqual("boolean"u8))
@@ -383,19 +386,21 @@ internal sealed class OdsSheetSource : SheetSource
             new($"Sheet '{_sheet}' has an invalid {what} value '{Utf8Text.Shown(raw)}' in cell {Address(_column)}.");
     }
 
-    // Whether a cell style shows time values as elapsed time; the last style asked about is remembered by its bytes.
-    private bool Elapsed(ReadOnlySpan<byte> style)
+    // What the cell's style (its row's or column's when it names none) makes of values; the last style a cell named is
+    // remembered by its bytes.
+    private OdsStyles.CellLook Look(ReadOnlySpan<byte> style)
     {
+        if (style.IsEmpty) return _styles.Look(_rowStyle ?? ColumnStyle(_column));
         Span<byte> last = _lastStyle;
-        if (style.Length == _lastStyleLength && style.SequenceEqual(last[..style.Length])) return _lastStyleElapsed;
-        bool elapsed = _styles.IsElapsed(XmlText.DecodeString<ExcelXml>(style));
+        if (style.Length == _lastStyleLength && style.SequenceEqual(last[..style.Length])) return _lastLook;
+        OdsStyles.CellLook look = _styles.Look(XmlText.DecodeString<ExcelXml>(style));
         if (style.Length <= last.Length)
         {
             style.CopyTo(last);
             _lastStyleLength = style.Length;
-            _lastStyleElapsed = elapsed;
+            _lastLook = look;
         }
-        return elapsed;
+        return look;
     }
 
     [InlineArray(64)]
@@ -495,6 +500,7 @@ internal sealed class OdsSheetSource : SheetSource
             cell.Type = _cellType;
             cell.Kind = _cellKind;
             cell.Number = _cellNumber;
+            cell.Zeros = _cellZeros;
             cell.Micros = _cellMicros;
             cell.Offset = offset;
             cell.Length = length;

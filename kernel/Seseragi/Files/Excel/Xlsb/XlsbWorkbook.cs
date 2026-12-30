@@ -38,15 +38,15 @@ internal sealed class XlsbWorkbook : OpcWorkbook
         if (StylesPart is not null)
         {
             using var styles = package.ReadBinaryPart(StylesPart);
-            StyleKinds = ReadStyles(styles.Span);
+            CellFormats = ReadStyles(styles.Span);
         }
 
         // BrtFmt (number formats) and the BrtXF records between BrtBeginCellXFs and BrtEndCellXFs (cell formats;
         // the cell style XFs before them are not cell formats).
-        static ExcelValueKind[] ReadStyles(ReadOnlySpan<byte> styles)
+        static CellFormat[] ReadStyles(ReadOnlySpan<byte> styles)
         {
-            Dictionary<int, ExcelValueKind> custom = [];
-            List<ExcelValueKind> kinds = [];
+            Dictionary<int, CellFormat> custom = [];
+            List<CellFormat> formats = [];
             bool inCellXfs = false;
             foreach (var r in Biff12.Records(styles))
             {
@@ -56,7 +56,7 @@ internal sealed class XlsbWorkbook : OpcWorkbook
                     {
                         var x = new RecordReader(r.Data, r.Type);
                         int id = x.U16();
-                        custom[id] = ExcelNumberFormat.Classify(x.WideString());
+                        custom[id] = CellFormat.Of(x.WideString());
                         break;
                     }
                     case Brt.BeginCellXfs:
@@ -70,12 +70,12 @@ internal sealed class XlsbWorkbook : OpcWorkbook
                         var x = new RecordReader(r.Data, r.Type);
                         x.Skip(2); // ixfeParent
                         int fmtId = x.U16();
-                        kinds.Add(custom.TryGetValue(fmtId, out var kind) ? kind : ExcelNumberFormat.BuiltIn(fmtId));
+                        formats.Add(custom.TryGetValue(fmtId, out var format) ? format : CellFormat.BuiltIn(fmtId));
                         break;
                     }
                 }
             }
-            return [.. kinds];
+            return [.. formats];
         }
     }
 
@@ -90,7 +90,7 @@ internal sealed class XlsbWorkbook : OpcWorkbook
 
     protected override async ValueTask<SheetSource> OpenSourceAsync(Stream part, SharedStringStore? sharedStrings, bool useAsync,
         CancellationToken cancellationToken) =>
-        await XlsbSheetSource.OpenAsync(part, StyleKinds, sharedStrings, useAsync, cancellationToken).ConfigureAwait(false);
+        await XlsbSheetSource.OpenAsync(part, CellFormats, sharedStrings, useAsync, cancellationToken).ConfigureAwait(false);
 
     // BrtBeginList (2.4.100): rfxList (rwFirst, rwLast, colFirst, colLast), lt, idList, crwHeader, crwTotals, flags,
     // six DXF ids, dwConnID, then stName and stDisplayName (nullable wide strings).

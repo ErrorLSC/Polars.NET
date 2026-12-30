@@ -39,14 +39,14 @@ internal sealed class XlsxWorkbook : OpcWorkbook
         if (StylesPart is not null)
         {
             using var styles = package.ReadPart(StylesPart);
-            StyleKinds = ReadStyles(styles.Span);
+            CellFormats = ReadStyles(styles.Span);
         }
 
         // cellXfs: the number format of each cell format index, classified.
-        static ExcelValueKind[] ReadStyles(ReadOnlySpan<byte> styles)
+        static CellFormat[] ReadStyles(ReadOnlySpan<byte> styles)
         {
-            Dictionary<int, ExcelValueKind> custom = [];
-            List<ExcelValueKind> kinds = [];
+            Dictionary<int, CellFormat> custom = [];
+            List<CellFormat> formats = [];
             var x = new XmlSpanScanner<ExcelXml>(styles);
             bool inCellXfs = false, inNumFmts = false;
             while (x.Read())
@@ -62,7 +62,7 @@ internal sealed class XlsxWorkbook : OpcWorkbook
                 {
                     if (x.TryGetAttribute("numFmtId"u8, out var id) && ExcelXml.TryParseInt(id, out int fmtId)
                         && x.TryGetAttribute("formatCode"u8, out var code))
-                        custom[fmtId] = ExcelNumberFormat.Classify(XmlText.DecodeString<ExcelXml>(code));
+                        custom[fmtId] = CellFormat.Of(XmlText.DecodeString<ExcelXml>(code));
                 }
                 else if (x.Is("cellXfs"u8))
                 {
@@ -71,11 +71,11 @@ internal sealed class XlsxWorkbook : OpcWorkbook
                 else if (inCellXfs && x.Is("xf"u8))
                 {
                     int fmtId = x.TryGetAttribute("numFmtId"u8, out var id) && ExcelXml.TryParseInt(id, out int v) ? v : 0;
-                    kinds.Add(custom.TryGetValue(fmtId, out var kind) ? kind : ExcelNumberFormat.BuiltIn(fmtId));
+                    formats.Add(custom.TryGetValue(fmtId, out var format) ? format : CellFormat.BuiltIn(fmtId));
                     x.SkipElement();
                 }
             }
-            return [.. kinds];
+            return [.. formats];
         }
     }
 
@@ -95,7 +95,7 @@ internal sealed class XlsxWorkbook : OpcWorkbook
 
     protected override async ValueTask<SheetSource> OpenSourceAsync(Stream part, SharedStringStore? sharedStrings, bool useAsync,
         CancellationToken cancellationToken) =>
-        await XlsxSheetSource.OpenAsync(part, StyleKinds, sharedStrings, useAsync, cancellationToken).ConfigureAwait(false);
+        await XlsxSheetSource.OpenAsync(part, CellFormats, sharedStrings, useAsync, cancellationToken).ConfigureAwait(false);
 
     protected override ExcelTableInfo? ReadTable(string part, string sheet)
     {

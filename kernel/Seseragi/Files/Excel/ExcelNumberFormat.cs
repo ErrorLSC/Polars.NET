@@ -19,6 +19,17 @@ internal enum ExcelValueKind : byte
     Duration,
 }
 
+/// <summary>What the reader keeps of a cell's number format: the kind it gives numbers, and the leading zeros it shows them with, if any.</summary>
+internal readonly record struct CellFormat(ExcelValueKind Kind, ExcelZeroPadding? Zeros = null)
+{
+    /// <summary>A format code's.</summary>
+    public static CellFormat Of(ReadOnlySpan<char> code) =>
+        ExcelNumberFormat.Classify(code) is var kind && kind == ExcelValueKind.Number ? new(kind, ExcelZeroPadding.Parse(code)) : new(kind);
+
+    /// <summary>A built-in format's (none shows leading zeros).</summary>
+    public static CellFormat BuiltIn(int id) => new(ExcelNumberFormat.BuiltIn(id));
+}
+
 /// <summary>
 /// Classifies number formats. Only the first section (before an unquoted <c>;</c>) counts. Quoted literals,
 /// <c>\</c> escapes, the character after <c>_</c> (width) and <c>*</c> (fill), and bracketed parts (colours,

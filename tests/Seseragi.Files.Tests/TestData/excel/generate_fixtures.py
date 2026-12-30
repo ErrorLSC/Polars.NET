@@ -116,6 +116,19 @@ def sparse():
     wb.save(HERE / "sparse.xlsx")
 
 
+def leading_zeros():
+    """Codes kept as numbers whose formats show leading zeros: digits, hyphens, sections with conditions."""
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    formats = ["0000", r"000\-0000", r"[<=999]000;[<=9999]000\-00;000\-0000", "0000;[Red]-0000", "000", "00.00", "@"]
+    ws.append(["code", "postal", "jp", "signed", "mixed", "amount", "text"])
+    for row in ((1, 600001, 600001, 7, "A001", 1.5, "0001"), (1234, 1000001, 60, -7, 1, 2, "0002"), (12345, 9999999, 6001, 0, 2, 3, "0003")):
+        ws.append(row)
+        for column, code in enumerate(formats):
+            ws.cell(ws.max_row, column + 1).number_format = code
+    wb.save(HERE / "leading_zeros.xlsx")
+
+
 EDGE_SHEET = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <x:worksheet xmlns:x="http://purl.oclc.org/ooxml/spreadsheetml/main" xmlns:r="http://purl.oclc.org/ooxml/officeDocument/relationships">
 <!-- no dimension; rows and cells without r; prefixed elements (strict namespace) -->
@@ -178,13 +191,14 @@ if __name__ == "__main__":
     chartsheet()
     headers()
     sparse()
+    leading_zeros()
     edge()
     # LibreOffice's copies of the fixtures: .xls (Excel 97-2003, BIFF8), .ods and flat .fods.
     if shutil.which("soffice"):
-        names = ["sparse", "types_openpyxl", "workbook_xlsxwriter", "date1904", "headers", "edge", "chartsheet"]
+        names = ["sparse", "types_openpyxl", "workbook_xlsxwriter", "date1904", "headers", "edge", "chartsheet", "leading_zeros"]
         subprocess.run(["soffice", "--headless", "--convert-to", "xls", "--outdir", str(HERE), *(str(HERE / f"{n}.xlsx") for n in names)],
                        check=True, capture_output=True, timeout=180)
-        for fmt, sources in (("ods", ["sparse", "types_openpyxl", "workbook_xlsxwriter", "date1904", "headers"]),
-                             ("fods", ["sparse", "types_openpyxl"])):
+        for fmt, sources in (("ods", ["sparse", "types_openpyxl", "workbook_xlsxwriter", "date1904", "headers", "leading_zeros"]),
+                             ("fods", ["sparse", "types_openpyxl", "leading_zeros"])):
             subprocess.run(["soffice", "--headless", "--convert-to", fmt, "--outdir", str(HERE), *(str(HERE / f"{n}.xlsx") for n in sources)],
                            check=True, capture_output=True, timeout=180)

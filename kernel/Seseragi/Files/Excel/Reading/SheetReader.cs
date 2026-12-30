@@ -43,7 +43,7 @@ internal sealed class SheetReader : IDisposable
     {
         _source = source;
         _options = options;
-        _context = new(sheet, date1904);
+        _context = new(sheet, date1904, !options.LeadingZerosAreNumbers);
         _range = range;
     }
 
@@ -165,7 +165,7 @@ internal sealed class SheetReader : IDisposable
                 int i = c.Column - _origin;
                 if ((uint)i >= (uint)_width) continue;
                 if (c.Type is CellType.String or CellType.SharedString) names[i] = Encoding.UTF8.GetString(header.GetText(c));
-                else if (CellText.TryFormat(c, _context.Date1904, buffer, out int len)) names[i] = Encoding.UTF8.GetString(buffer[..len]);
+                else if (CellText.TryFormat(c, _context.Date1904, _context.Zeros, buffer, out int len)) names[i] = Encoding.UTF8.GetString(buffer[..len]);
             }
             for (int i = 0; i < _width; i++)
             {
@@ -208,7 +208,7 @@ internal sealed class SheetReader : IDisposable
                 foreach (ref readonly var c in _held.CellsAt(h))
                 {
                     int i = c.Column - _origin;
-                    if ((uint)i < (uint)_width) inference[i].Add(c, _context.Date1904);
+                    if ((uint)i < (uint)_width) inference[i].Add(c, _context.Date1904, _context.Zeros);
                 }
             }
         }
@@ -409,10 +409,12 @@ internal struct ColumnInference
 
     private Seen _seen;
 
-    public void Add(in Cell cell, bool date1904)
+    public void Add(in Cell cell, bool date1904, bool zeros)
     {
         _seen |= cell.Type switch
         {
+            // Shown with leading zeros, a number is a code; a negative one is a number padded.
+            CellType.Number when zeros && cell.Zeros != 0 && cell.Number >= 0 => Seen.Text,
             CellType.Number => cell.Kind switch
             {
                 ExcelValueKind.Number => cell.Number == Math.Floor(cell.Number) && Math.Abs(cell.Number) < 9.2e18 ? Seen.Integer : Seen.Fraction,

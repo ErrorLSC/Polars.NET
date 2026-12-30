@@ -30,8 +30,8 @@ internal abstract class OpcWorkbook : WorkbookSource
     /// <summary>The styles part, when the workbook has one.</summary>
     protected string? StylesPart { get; }
 
-    /// <summary>The kind of number format of each cell format (by its index in the cell formats).</summary>
-    protected ExcelValueKind[] StyleKinds { get; set; } = [];
+    /// <summary>The number format of each cell format (by its index in the cell formats).</summary>
+    protected CellFormat[] CellFormats { get; set; } = [];
 
     public override IReadOnlyList<ExcelSheetInfo> Sheets => _sheets;
 

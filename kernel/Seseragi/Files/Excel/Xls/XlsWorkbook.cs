@@ -15,19 +15,19 @@ internal sealed class XlsWorkbook : WorkbookSource
 {
     private readonly CompoundFile _file;
     private readonly long[] _offsets;      // stream offset of each sheet's BOF
-    private readonly ExcelValueKind[] _kinds; // by XF index (cell and style XFs alike, [MS-XLS] 2.5.168)
+    private readonly CellFormat[] _formats; // by XF index (cell and style XFs alike, [MS-XLS] 2.5.168)
     private readonly long _sstOffset;      // -1 without an SST record
     private readonly string _streamName;
     private SharedStringStore? _sharedStrings;
 
-    private XlsWorkbook(CompoundFile file, string streamName, bool date1904, List<ExcelSheetInfo> sheets, long[] offsets, ExcelValueKind[] kinds, long sstOffset)
+    private XlsWorkbook(CompoundFile file, string streamName, bool date1904, List<ExcelSheetInfo> sheets, long[] offsets, CellFormat[] formats, long sstOffset)
     {
         _file = file;
         _streamName = streamName;
         Date1904 = date1904;
         Sheets = sheets;
         _offsets = offsets;
-        _kinds = kinds;
+        _formats = formats;
         _sstOffset = sstOffset;
     }
 
@@ -52,7 +52,7 @@ internal sealed class XlsWorkbook : WorkbookSource
         CheckBof(records, 0x0005, "workbook globals");
 
         bool date1904 = false;
-        Dictionary<int, ExcelValueKind> formats = [];
+        Dictionary<int, CellFormat> formats = [];
         List<int> xfFormats = [];
         List<(string Name, ExcelSheetVisibility Visibility, int Type, long Offset)> bound = [];
         long sst = -1;
@@ -77,7 +77,7 @@ internal sealed class XlsWorkbook : WorkbookSource
                     // A format whose string does not fit its record (some writers garble the count) stays a
                     // plain number format.
                     int id = x.U16();
-                    if (TryUnicodeString(ref x, wideCount: true, out string? code)) formats[id] = ExcelNumberFormat.Classify(code);
+                    if (TryUnicodeString(ref x, wideCount: true, out string? code)) formats[id] = CellFormat.Of(code);
                     break;
                 }
                 case Rt.Xf:
@@ -100,7 +100,7 @@ internal sealed class XlsWorkbook : WorkbookSource
         }
         if (!ended) throw new ExcelFormatException("The workbook globals end without an EOF record.");
 
-        ExcelValueKind[] kinds = [.. xfFormats.Select(id => formats.TryGetValue(id, out var kind) ? kind : ExcelNumberFormat.BuiltIn(id))];
+        CellFormat[] cellFormats = [.. xfFormats.Select(id => formats.TryGetValue(id, out var format) ? format : CellFormat.BuiltIn(id))];
         List<ExcelSheetInfo> sheets = [];
         foreach (var (name, visibility, type, offset) in bound)
         {
@@ -113,7 +113,7 @@ internal sealed class XlsWorkbook : WorkbookSource
             };
             sheets.Add(new(name, sheets.Count, visibility, kind));
         }
-        return new(file, streamName, date1904, sheets, [.. bound.Select(b => b.Offset)], kinds, sst);
+        return new(file, streamName, date1904, sheets, [.. bound.Select(b => b.Offset)], cellFormats, sst);
 
         async ValueTask<bool> NextAsync(BiffRecords r) => useAsync ? await r.NextAsync(ct).ConfigureAwait(false) : r.Next();
 
@@ -194,7 +194,7 @@ internal sealed class XlsWorkbook : WorkbookSource
         {
             if (_offsets[index] >= stream.Length) throw new ExcelFormatException($"Sheet '{Sheets[index].Name}' starts past the end of the workbook stream.");
             stream.Position = _offsets[index];
-            return await XlsSheetSource.OpenAsync(stream, Sheets[index].Name, _kinds, _sharedStrings, useAsync, cancellationToken).ConfigureAwait(false);
+            return await XlsSheetSource.OpenAsync(stream, Sheets[index].Name, _formats, _sharedStrings, useAsync, cancellationToken).ConfigureAwait(false);
         }
         catch
         {
