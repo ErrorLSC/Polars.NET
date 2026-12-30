@@ -1,4 +1,5 @@
 using System.Text;
+using System.Text.RegularExpressions;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Text;
 
@@ -9,7 +10,7 @@ namespace Sazanami.Tests;
 /// the differential corpus with the engine's answers (TestData/temporal/native.tsv), the lenient chrono forms, the
 /// regex gate, columns keeping their pattern group, and the decided deviations (finer than the unit, out of range, times).
 /// </summary>
-public class TemporalPatternsTests
+public partial class TemporalPatternsTests
 {
     private static readonly DateTime Epoch = DateTime.UnixEpoch;
 
@@ -22,8 +23,8 @@ public class TemporalPatternsTests
     /// <summary>
     /// Every cell of the native table, inferred kinds and values at every unit, equals ours, except the decided deviations,
     /// each of which the sample exercises: a fraction finer than the unit is TooFine (native truncates), an inferred
-    /// datetime needing nanoseconds is datetime[ns] (native: μs), a fraction past nanoseconds infers as a string, and a
-    /// datetime[ns] outside its range is OutOfRange (native wraps).
+    /// datetime needing nanoseconds is datetime[ns] (native: μs), a fraction past nanoseconds infers as a string, a
+    /// datetime[ns] outside its range is OutOfRange (native wraps), and a year of fewer than four digits is none.
     /// </summary>
     [Fact]
     public void NativeTable()
@@ -47,6 +48,7 @@ public class TemporalPatternsTests
                     (1 or 2, _, "str") when expected.StartsWith("datetime") || expected == "time" => "past ns",
                     (_, _, _) when actual == $"TOOFINE:{expected}" => "too fine",
                     (6, _, "RANGE") => "ns range",
+                    (_, _, "str" or "null") when ShortYear().IsMatch(Encoding.UTF8.GetString(value)) => "short year",
                     _ => null,
                 };
                 Assert.True(deviation is not null, $"'{Encoding.UTF8.GetString(value)}' column {i}: native {expected}, ours {actual}");
@@ -54,8 +56,12 @@ public class TemporalPatternsTests
             }
         }
         Assert.True(rows > 2900);
-        Assert.All(["ns unit", "past ns", "too fine", "ns range"], d => Assert.True(deviations.GetValueOrDefault(d) > 0, d));
+        Assert.All(["ns unit", "past ns", "too fine", "ns range", "short year"], d => Assert.True(deviations.GetValueOrDefault(d) > 0, d));
     }
+
+    // A date whose year, first or last, has one to three digits.
+    [GeneratedRegex(@"^\s*([+-]?\d{1,3}([-/.])\s*\d{1,2}\2\s*\d{1,2}|\d{1,2}([-/.])\s*\d{1,2}\3\s*[+-]?\d{1,3})(\D|$)")]
+    private static partial Regex ShortYear();
 
     /// <summary>The cells of a native table row, ours: inferred kind (plain, decimal comma), date, datetime μs / ms / ns, time.</summary>
     private static string[] Ours(byte[] value)
@@ -135,8 +141,12 @@ public class TemporalPatternsTests
     [InlineData("2021- 01-15", nameof(TextKind.Date))]
     [InlineData("2021 -01-15", nameof(TextKind.String))] // a literal does not
     [InlineData("2021-01-15 ", nameof(TextKind.String))]
-    [InlineData("21-01-01", nameof(TextKind.Date))] // 1 to 4 digit years: 0021-01-01
-    [InlineData("1.5.5", nameof(TextKind.Date))]
+    [InlineData("21-01-01", nameof(TextKind.String))] // which century, and which of the three the year is, nobody says
+    [InlineData("01/02/26", nameof(TextKind.String))]
+    [InlineData("026-01-02 10:00", nameof(TextKind.String))]
+    [InlineData("+26-01-02", nameof(TextKind.String))]
+    [InlineData("1.5.5", nameof(TextKind.String))]
+    [InlineData("0021-01-01", nameof(TextKind.Date))]
     [InlineData("99999-01-01", nameof(TextKind.String))]
     [InlineData("+12345-01-01", nameof(TextKind.Date))] // signed years take any count of digits
     [InlineData("2021-02-29", nameof(TextKind.String))]
@@ -314,21 +324,21 @@ public class TemporalPatternsTests
 
     /// <summary>
     /// A column's group is fixed by the first value that reads (pairs.txt, native): later values of another order are
-    /// refused, ambiguous ones read in the column's order, a value that does not read fixes nothing.
+    /// refused, and so are those whose year has two digits, whatever the order; a value that does not read fixes nothing.
     /// </summary>
     [Fact]
     public void Column_KeepsTheGroupOfTheFirstValueThatReads()
     {
         var dates = new TemporalColumn();
         Assert.Equal(TemporalOutcome.Parsed, dates.ReadDate(U("2021-05-06"), out _));
-        Assert.Equal(TemporalOutcome.Parsed, dates.ReadDate(U("01-02-03"), out int days));
-        Assert.Equal(Days(1, 2, 3), days);
+        Assert.Equal(TemporalOutcome.Invalid, dates.ReadDate(U("01-02-03"), out _));
         Assert.Equal(TemporalOutcome.Invalid, dates.ReadDate(U("15-01-2021"), out _));
 
         dates = new TemporalColumn();
         Assert.Equal(TemporalOutcome.Parsed, dates.ReadDate(U("15-01-2021"), out _));
-        Assert.Equal(TemporalOutcome.Parsed, dates.ReadDate(U("01-02-03"), out days));
-        Assert.Equal(Days(3, 2, 1), days);
+        Assert.Equal(TemporalOutcome.Invalid, dates.ReadDate(U("01-02-03"), out _));
+        Assert.Equal(TemporalOutcome.Parsed, dates.ReadDate(U("1-2-2003"), out int days));
+        Assert.Equal(Days(2003, 2, 1), days);
         Assert.Equal(TemporalOutcome.Invalid, dates.ReadDate(U("2021-01-15"), out _));
 
         dates = new TemporalColumn();

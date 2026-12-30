@@ -69,7 +69,7 @@ internal struct TemporalColumn
 /// <summary>
 /// Temporal text read as the reference CSV reader (0.55) reads it: its pattern lists (its time crate's patterns.rs) run through an
 /// interpreter of the chrono 0.4 rules they rely on — numbers skip leading (Unicode) whitespace and take 1 to 2 digits
-/// (years 1 to 4, or any count after a sign), a space in a pattern matches any whitespace or none, <c>%.f</c> takes '.'
+/// (years 4, or more after a sign: chrono's 1 to 3 would make a year 3 of <c>26-6-3</c> and a date of a version, <c>1.2.3</c>), a space in a pattern matches any whitespace or none, <c>%.f</c> takes '.'
 /// and 1 to 9 digits (more are skipped), offsets are Z or ±hh[[:]mm], second 60 is a leap second (+1 s), dates are
 /// proleptic Gregorian within years −262143…262142. <see cref="Infer(ReadOnlySpan{byte})"/> is <c>infer_pattern_single</c>; the parsers
 /// read a value of a column whose group is known: the group's first pattern, else, when the engine's regex gate for the
@@ -481,7 +481,7 @@ internal static class TemporalPatterns
         return p > start && value >= min && value <= max;
     }
 
-    /// <summary>A year item: whitespace, then 1 to 4 digits, or a sign and any count of digits (fitting an i32).</summary>
+    /// <summary>A year item: whitespace, then 4 digits, or a sign and 4 or more (fitting an i32).</summary>
     private static bool Year(ReadOnlySpan<byte> text, ref int p, out int year)
     {
         SkipWhitespace(text, ref p);
@@ -496,7 +496,7 @@ internal static class TemporalPatterns
             value = value * 10 + text[p++] - '0';
             if (value > (long)int.MaxValue + 1) return false; // past i64 or i32: OUT_OF_RANGE either way
         }
-        if (p == start) return false;
+        if (p - start < 4) return false;
         value = negative ? -value : value;
         if (value is < int.MinValue or > int.MaxValue) return false;
         year = (int)value;

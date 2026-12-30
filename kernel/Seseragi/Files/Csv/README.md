@@ -49,7 +49,7 @@ The public types live in `Kaminari.Seseragi.Files.Csv`; the machinery behind the
   inference sample) count the data records after the skips; error lines count every line of the input.
 * **Columns.** Inferred from the first `InferSchemaLength` records in file order, as the engine's CSV reader infers
   them: booleans (and the `TrueValues` / `FalseValues` given), Int64 or Int128, Float64, dates, times, datetimes
-  (nanoseconds when a value needs them; UTC with an offset), else strings (Utf8View with `ViewTypes`). Or given:
+  (nanoseconds when a value needs them; UTC with an offset), else strings (Utf8View with `ViewTypes`). A year has four digits: `26-6-3` and `1.2.3` are strings. Or given:
   `Schema` names the file's columns with a header (the output in the schema's order) and gives them by position
   without one; `SchemaOverrides` types some
   inferred columns by name. Every temporal column reads in the pattern group of its first value that reads, in file

@@ -171,6 +171,33 @@ public sealed class SqlTypeTests
         }
     }
 
+    public sealed record Dated(int Id, DateOnly Day);
+
+    /// <summary>A date of CSV has a year of four digits: another is a text, which a format reads, and no value of a date.</summary>
+    [Fact]
+    public void ADateInCsv_HasAYearOfFourDigits()
+    {
+        string path = Path.GetTempFileName();
+        try
+        {
+            foreach (string text in (string[])["26-6-3", "26/06/03", "03.06.26", "1.2.3"])
+            {
+                File.WriteAllText(path, $"Id,Day\n1,{text}\n");
+                SqlCatalog catalog = new();
+                catalog.Add("days", Query.ScanCsv(path));
+                Assert.Equal([text], catalog.Query("SELECT \"Day\" || '' FROM days").ToList<string>());
+                Assert.Contains($"'{text}'", Assert.ThrowsAny<Exception>(() => Query.ScanCsv<Dated>(path).ToList()).Message);
+                if (text == "26-6-3") Assert.Equal([new DateOnly(2026, 6, 3)], catalog.Query("SELECT strptime(\"Day\", '%y-%m-%d')::DATE FROM days").ToList<DateOnly>());
+            }
+            File.WriteAllText(path, "Id,Day\n1,2026-6-3\n");
+            Assert.Equal([new Dated(1, new(2026, 6, 3))], Query.ScanCsv<Dated>(path).ToList());
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
     public sealed record Part(string Name, Guid Key, Guid? Next);
 
     public sealed record Holder(int Id, Guid Own, List<Guid>? Keys, Guid?[] Some, Part? Part, List<Part> Parts, Dictionary<Guid, int> Counts, Dictionary<string, Guid>? Named, List<List<Guid>> Deep);
