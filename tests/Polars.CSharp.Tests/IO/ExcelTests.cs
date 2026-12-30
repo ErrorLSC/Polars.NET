@@ -187,6 +187,44 @@ public class ExcelTests
         Assert.Contains("Tags", e.Message);
     }
 
+    /// <summary>Rows above the header are passed over as Excel numbers them, empty ones too; the header is then the first with a value.</summary>
+    [Fact]
+    public void Rows_above_the_header_are_skipped()
+    {
+        string path = Path.Combine(AppContext.BaseDirectory, "TestData", "excel", "sparse.xlsx"); // the header k, v is in row 3, rows in 4 and 7
+        foreach (ulong skipped in (ulong[])[0, 2])
+        {
+            using DataFrame all = DataFrame.ReadExcel(path, skipRows: skipped);
+            Assert.Equal(["k", "v"], all.Columns);
+            Assert.Equal(2, all.Height);
+        }
+        using DataFrame below = DataFrame.ReadExcel(path, skipRows: 3);
+        Assert.Equal(["a", "1"], below.Columns);
+        using FileStream file = File.OpenRead(path);
+        using DataFrame headless = DataFrame.ReadExcel(file, hasHeader: false, skipRows: 4);
+        Assert.Equal(2L, headless.GetValue<long>(0, "column_2"));
+        using DataFrame scanned = LazyFrame.ScanExcel(path, skipRows: 3).Collect();
+        Assert.Equal("b", scanned.GetValue<string>(0, "a"));
+        Assert.Contains("TableName", Assert.Throws<ArgumentException>(() => DataFrame.ReadExcel(path, tableName: "T", skipRows: 1)).Message);
+    }
+
+    /// <summary>A value that is none of its column's type is an error, or a null where errors are ignored; its row stays.</summary>
+    [Fact]
+    public void Values_that_do_not_fit_are_nulls_where_errors_are_ignored()
+    {
+        string path = Path.Combine(AppContext.BaseDirectory, "TestData", "excel", "leading_zeros.xlsx"); // the column mixed holds A001, 1, 2
+        IntoSchema Numbers() => PolarsSchema.From<MixedAsNumber>();
+        Assert.Contains("Cell E2", Assert.ThrowsAny<Exception>(() => DataFrame.ReadExcel(path, schema: Numbers())).Message);
+        using FileStream file = File.OpenRead(path);
+        using LazyFrame scan = LazyFrame.ScanExcel(path, schema: Numbers(), ignoreErrors: true);
+        foreach (DataFrame read in (DataFrame[])[DataFrame.ReadExcel(path, schema: Numbers(), ignoreErrors: true), DataFrame.ReadExcel(file, schema: Numbers(), ignoreErrors: true), scan.Collect()])
+        {
+            using (read) Assert.Equal([null, 1, 2], read["mixed"].ToArray<long?>());
+        }
+    }
+
+    private sealed record MixedAsNumber(long mixed);
+
     [Fact]
     public void Binary_workbooks_read_through_the_managed_reader()
     {

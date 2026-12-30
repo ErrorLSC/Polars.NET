@@ -204,7 +204,7 @@ internal static class FileTables
         if (!options.HasHeader) return " (The sheet is read as having no header.)";
         using ExcelWorkbook workbook = async ? await ExcelWorkbook.OpenAsync(path, cancellationToken).ConfigureAwait(false) : ExcelWorkbook.Open(path);
         string[] tables = [.. workbook.Tables.Select(static t => t.Name)];
-        return " (The header is the first row with a value." + (tables.Length == 0 ? ")" : $" A table of the workbook is read by its name, {nameof(ExcelReadOptions)}.{nameof(ExcelReadOptions.TableName)}: it has {string.Join(", ", tables)}.)");
+        return $" (The header is the first row with a value: {nameof(ExcelReadOptions)}.{nameof(ExcelReadOptions.SkipRows)} passes over a title above it." + (tables.Length == 0 ? ")" : $" A table of the workbook is read by its name, {nameof(ExcelReadOptions.TableName)}: it has {string.Join(", ", tables)}.)");
     }
 
     // The columns of a workbook's sheet, and about how many rows it has.

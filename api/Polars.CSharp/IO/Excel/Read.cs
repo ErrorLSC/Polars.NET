@@ -32,6 +32,8 @@ public partial class DataFrame : IDisposable, IEnumerable<Series>
     /// <param name="columns">Columns to read, by name (in sheet order).</param>
     /// <param name="dropEmptyColumns">Leave out columns without a header name and without values in the first rows. Default is true.</param>
     /// <param name="tableName">Read a table (list object) by name instead of a sheet: its range, its header, no totals row. .xlsx and .xlsb only (.xls and .ods workbooks have none).</param>
+    /// <param name="skipRows">Rows of the sheet passed over at its top, before the header, empty ones counted too, as Excel numbers them: 4 where the header is in row 5, below a title. Default is 0. Cannot be combined with <paramref name="tableName"/>.</param>
+    /// <param name="ignoreErrors">A value that does not fit its column's type is a null instead of an error (<c>n/a</c> among numbers); text that says a value of the type is read as that. The types are inferred as ever: a column with text among its first rows is String, unless <paramref name="schema"/> says its type. Default is false.</param>
     /// <returns>A new DataFrame containing the sheet's data.</returns>
     /// <exception cref="FileNotFoundException">Thrown if the file does not exist.</exception>
     public static DataFrame ReadExcel(
@@ -45,16 +47,18 @@ public partial class DataFrame : IDisposable, IEnumerable<Series>
         bool raiseIfEmpty = true,
         string[]? columns = null,
         bool dropEmptyColumns = true,
-        string? tableName = null)
+        string? tableName = null,
+        ulong skipRows = 0,
+        bool ignoreErrors = false)
     {
         var schemaHandle = schema?.Consume().Handle;
         return new DataFrame(PolarsWrapper.ReadExcel(path, sheetName, sheetIndex, schemaHandle, hasHeader, inferSchemaLen,
-            dropEmptyRows, raiseIfEmpty, columns, dropEmptyColumns, tableName));
+            dropEmptyRows, raiseIfEmpty, columns, dropEmptyColumns, tableName, skipRows, ignoreErrors));
     }
 
     /// <summary>
     /// Read a sheet of a workbook in a stream into a DataFrame (the stream is left open; one that cannot seek
-    /// is buffered in native memory first). See <see cref="ReadExcel(string, string, ulong, IntoSchema?, bool, ulong, bool, bool, string[], bool, string)"/>.
+    /// is buffered in native memory first). See <see cref="ReadExcel(string, string, ulong, IntoSchema?, bool, ulong, bool, bool, string[], bool, string, ulong, bool)"/>.
     /// </summary>
     public static DataFrame ReadExcel(
         Stream stream,
@@ -67,11 +71,13 @@ public partial class DataFrame : IDisposable, IEnumerable<Series>
         bool raiseIfEmpty = true,
         string[]? columns = null,
         bool dropEmptyColumns = true,
-        string? tableName = null)
+        string? tableName = null,
+        ulong skipRows = 0,
+        bool ignoreErrors = false)
     {
         var schemaHandle = schema?.Consume().Handle;
         return new DataFrame(PolarsWrapper.ReadExcel(stream, sheetName, sheetIndex, schemaHandle, hasHeader, inferSchemaLen,
-            dropEmptyRows, raiseIfEmpty, columns, dropEmptyColumns, tableName));
+            dropEmptyRows, raiseIfEmpty, columns, dropEmptyColumns, tableName, skipRows, ignoreErrors));
     }
 }
 
@@ -80,7 +86,7 @@ public partial class LazyFrame
     /// <summary>
     /// Lazily scan a sheet of a workbook. The header and the first <paramref name="inferSchemaLen"/> rows are
     /// read now for the schema; the sheet is streamed batch by batch each time the query runs. The parameters are those
-    /// of <see cref="DataFrame.ReadExcel(string, string, ulong, IntoSchema?, bool, ulong, bool, bool, string[], bool, string)"/>.
+    /// of <see cref="DataFrame.ReadExcel(string, string, ulong, IntoSchema?, bool, ulong, bool, bool, string[], bool, string, ulong, bool)"/>.
     /// </summary>
     public static LazyFrame ScanExcel(
         string path,
@@ -93,10 +99,12 @@ public partial class LazyFrame
         bool raiseIfEmpty = true,
         string[]? columns = null,
         bool dropEmptyColumns = true,
-        string? tableName = null)
+        string? tableName = null,
+        ulong skipRows = 0,
+        bool ignoreErrors = false)
     {
         var schemaHandle = schema?.Consume().Handle;
         return new(PolarsWrapper.ScanExcel(path, sheetName, sheetIndex, schemaHandle, hasHeader, inferSchemaLen,
-            dropEmptyRows, raiseIfEmpty, columns, dropEmptyColumns, tableName));
+            dropEmptyRows, raiseIfEmpty, columns, dropEmptyColumns, tableName, skipRows, ignoreErrors));
     }
 }

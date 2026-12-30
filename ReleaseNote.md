@@ -10,6 +10,17 @@
 
 * The new optional parameter changes the signatures of these methods: code compiles as before (a `cancellationToken` passed by position needs its name), assemblies built against 1.2 must be rebuilt.
 
+## Excel
+
+### New
+
+* `ReadExcel` and `ScanExcel` (C# and F#) take `skipRows`: the rows above the header, such as a title, are passed over. `skipRows: 4` reads a header in row 5.
+* They take `ignoreErrors` too: a value that does not fit its column's type (`n/a` among numbers) is a null instead of an error.
+
+### Changed
+
+* The new optional parameters change the signatures of these methods: code compiles as before, assemblies built against 1.2 must be rebuilt.
+
 ## Rows of your types
 
 ### New

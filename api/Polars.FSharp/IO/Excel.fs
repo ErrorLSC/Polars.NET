@@ -35,6 +35,8 @@ module Excel =
         /// <param name="columns">Columns to read, by name (in sheet order).</param>
         /// <param name="dropEmptyColumns">Leave out columns without a header name and without values in the first rows. Default is true.</param>
         /// <param name="tableName">Read a table by name instead of a sheet. .xlsx and .xlsb only (.xls and .ods have none).</param>
+        /// <param name="skipRows">Rows of the sheet passed over at its top, before the header, empty ones counted too, as Excel numbers them: 4 where the header is in row 5, below a title. Default is 0. Cannot be combined with tableName.</param>
+        /// <param name="ignoreErrors">A value that does not fit its column's type is a null instead of an error (<c>n/a</c> among numbers); text that says a value of the type is read as that. The types are inferred as ever: a column with text among its first rows is String, unless the schema says its type. Default is false.</param>
         static member ReadExcel(path: string,
                                 ?sheetName: string,
                                 ?sheetIndex: uint64,
@@ -45,7 +47,9 @@ module Excel =
                                 ?raiseIfEmpty: bool,
                                 ?columns: seq<string>,
                                 ?dropEmptyColumns: bool,
-                                ?tableName: string) : DataFrame =
+                                ?tableName: string,
+                                ?skipRows: uint64,
+                                ?ignoreErrors: bool) : DataFrame =
             new DataFrame(
                 PolarsWrapper.ReadExcel(
                     path,
@@ -58,7 +62,9 @@ module Excel =
                     defaultArg raiseIfEmpty true,
                     toArray columns,
                     defaultArg dropEmptyColumns true,
-                    Option.toObj tableName))
+                    Option.toObj tableName,
+                    defaultArg skipRows 0UL,
+                    defaultArg ignoreErrors false))
 
         /// <summary>
         /// Read a sheet of a workbook in a stream into a DataFrame (the stream is left open). The parameters
@@ -74,7 +80,9 @@ module Excel =
                                 ?raiseIfEmpty: bool,
                                 ?columns: seq<string>,
                                 ?dropEmptyColumns: bool,
-                                ?tableName: string) : DataFrame =
+                                ?tableName: string,
+                                ?skipRows: uint64,
+                                ?ignoreErrors: bool) : DataFrame =
             new DataFrame(
                 PolarsWrapper.ReadExcel(
                     stream,
@@ -87,7 +95,9 @@ module Excel =
                     defaultArg raiseIfEmpty true,
                     toArray columns,
                     defaultArg dropEmptyColumns true,
-                    Option.toObj tableName))
+                    Option.toObj tableName,
+                    defaultArg skipRows 0UL,
+                    defaultArg ignoreErrors false))
 
         /// <summary>
         /// Write the DataFrame as one sheet of an .xlsx workbook (managed streaming writer). Integers and decimals are
@@ -155,7 +165,9 @@ module Excel =
                                 ?raiseIfEmpty: bool,
                                 ?columns: seq<string>,
                                 ?dropEmptyColumns: bool,
-                                ?tableName: string) : LazyFrame =
+                                ?tableName: string,
+                                ?skipRows: uint64,
+                                ?ignoreErrors: bool) : LazyFrame =
             new LazyFrame(
                 PolarsWrapper.ScanExcel(
                     path,
@@ -168,7 +180,9 @@ module Excel =
                     defaultArg raiseIfEmpty true,
                     toArray columns,
                     defaultArg dropEmptyColumns true,
-                    Option.toObj tableName))
+                    Option.toObj tableName,
+                    defaultArg skipRows 0UL,
+                    defaultArg ignoreErrors false))
 
         /// <summary>
         /// Run the query on the streaming engine and write the result as one sheet of an .xlsx workbook into a stream

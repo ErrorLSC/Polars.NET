@@ -91,10 +91,53 @@ public sealed class ExcelScanTests : IDisposable
         Assert.Equal([new("east", 1), new("west", 2)], Query.ScanExcel<Region>(path, new() { TableName = "Sales" }).ToList());
         Assert.Equal([1], Query.ScanExcel<int>(path, new() { SheetName = "hidden" }).ToList());
         Assert.Equal(4, Query.ScanExcel(path).ToList<(long, string, string)>().Count);
-        Assert.Contains("TableName: it has Sales.", Assert.Throws<ArgumentException>(() => Query.ScanExcel<Region>(path, new() { SheetName = "Tables" })).Message); // a title is above the table
+        Assert.Contains("SkipRows passes over a title above it. A table of the workbook is read by its name, TableName: it has Sales.", Assert.Throws<ArgumentException>(() => Query.ScanExcel<Region>(path, new() { SheetName = "Tables" })).Message); // a title is above the table
         Assert.Contains("sheets: Data, Hidden, Tables", Assert.Throws<ArgumentException>(() => Query.ScanExcel(path, new() { SheetName = "Dat" })).Message);
         Assert.Contains("tables: Sales", Assert.Throws<ArgumentException>(() => Query.ScanExcel(path, new() { TableName = "Sale" })).Message);
     }
+
+    /// <summary>A title above the header, and values that are none of their column's type.</summary>
+    [Fact]
+    public void RowsAboveTheHeader_AndValuesThatDoNotFit()
+    {
+        string path = Fixture("workbook_xlsxwriter.xlsx");
+        Assert.Equal([new("east", 1), new("west", 2)], Query.ScanExcel<Region>(path, new() { SheetName = "Tables", SkipRows = 2 }).Take(2).ToList());
+        Assert.Throws<ArgumentException>(() => Query.ScanExcel(path, new() { TableName = "Sales", SkipRows = 2 }));
+        Region[] rows = [new("1", 1), new("n/a", 2), new(" 3 ", 3), new("2.5", 4)];
+        string doubtful = Written(rows);
+        Query<Numbered> query = Query.ScanExcel<Numbered>(doubtful, new() { IgnoreErrors = true });
+        Assert.Equal([new(1, 1), new(null, 2), new(3, 3), new(null, 4)], query.ToList());
+        Assert.Equal(4, query.Count());
+        Assert.Equal([2, 4], query.Where(static r => r.Region == null).Select(static r => r.Units).ToList());
+        SqlCatalog catalog = new() { AllowFileReads = true };
+        Assert.Equal([(6.5, 4L)], catalog.Query("SELECT sum(region), count(*) FROM read_xlsx(@p, types := {region: DOUBLE}, ignore_errors := true)", ("p", doubtful)).ToList<(double, long)>());
+        Assert.Equal([(1L, "west")], catalog.Query("SELECT count(*), min(region) FROM read_xlsx(@p, sheet := 'Tables', skip := 2) WHERE units = 2", ("p", path)).ToList<(long, string)>());
+        Assert.Contains("ignore_errors", Assert.Throws<ExcelValueException>(() => catalog.Query("SELECT * FROM read_xlsx(@p, sample_size := 1, types := {Units: BIGINT})", ("p", Mixed()))
+            .ToList<(long, long)>()).Message);
+        // Inferred from the first row, a text that says a number is one.
+        Assert.Equal([(1L, 1L), (null, 2L), (3L, 3L)], catalog.Query("SELECT * FROM read_xlsx(@p, sample_size := 1, ignore_errors := true)", ("p", Mixed())).ToList<(long?, long)>());
+
+        string Mixed()
+        {
+            string mixed = At("mixed.xlsx");
+            if (!File.Exists(mixed)) Workbook(mixed, "<row><c><v>1</v></c><c><v>1</v></c></row><row><c t=\"inlineStr\"><is><t>n/a</t></is></c><c><v>2</v></c></row><row><c t=\"inlineStr\"><is><t>3</t></is></c><c><v>3</v></c></row>");
+            return mixed;
+        }
+    }
+
+    // A workbook whose columns are of several types, which the writer makes none of.
+    private static void Workbook(string path, string rows)
+    {
+        ((Region[])[new("x", 1)]).AsQuery().WriteExcel(path);
+        using System.IO.Compression.ZipArchive zip = System.IO.Compression.ZipFile.Open(path, System.IO.Compression.ZipArchiveMode.Update);
+        System.IO.Compression.ZipArchiveEntry sheet = zip.Entries.Single(static e => e.FullName.EndsWith("sheet1.xml", StringComparison.Ordinal));
+        string name = sheet.FullName;
+        sheet.Delete();
+        using StreamWriter text = new(zip.CreateEntry(name).Open());
+        text.Write($"""<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row><c t="inlineStr"><is><t>region</t></is></c><c t="inlineStr"><is><t>Units</t></is></c></row>{rows}</sheetData></worksheet>""");
+    }
+
+    public sealed record Numbered(int? Region, int Units);
 
     public sealed record Doubt(int Id, Size Size);
 

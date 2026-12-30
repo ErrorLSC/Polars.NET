@@ -43,7 +43,7 @@ internal sealed class SheetReader : IDisposable
     {
         _source = source;
         _options = options;
-        _context = new(sheet, date1904, !options.LeadingZerosAreNumbers);
+        _context = new(sheet, date1904, !options.LeadingZerosAreNumbers, options.IgnoreErrors);
         _range = range;
     }
 
@@ -90,6 +90,7 @@ internal sealed class SheetReader : IDisposable
                     return false;
                 }
             }
+            else if (_row.Row < _options.SkipRows) continue;
             return true;
         }
     }
@@ -264,7 +265,7 @@ internal sealed class SheetReader : IDisposable
         Schema = new Schema(fields, null);
         EstimatedRows = _sourceDone ? _held.Count
             : _range is { } whole ? whole.LastRow - whole.FirstRow + 1 - whole.HeaderRows - whole.TotalsRows
-            : _source.Dimension is { } used ? Math.Max(_held.Count, used.LastRow - (_lastRow >= 0 ? _lastRow : used.FirstRow - 1))
+            : _source.Dimension is { } used ? Math.Max(_held.Count, used.LastRow - (_lastRow >= 0 ? _lastRow : Math.Max(used.FirstRow, _options.SkipRows) - 1))
             : null;
         // A sheet without columns has no batches (an Arrow struct needs at least one field).
         _root = fields.Count == 0 ? null : new NativeStructBuilder(new StructType(fields), [.. _appenders.Select(a => a.Builder)]);

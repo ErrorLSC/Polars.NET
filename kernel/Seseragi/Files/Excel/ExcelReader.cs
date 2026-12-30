@@ -26,6 +26,12 @@ public sealed record ExcelReadOptions
     public string? TableName { get; init; }
 
     /// <summary>
+    /// Rows of the sheet passed over at its top, before the header, empty ones counted too, as Excel numbers them: 4 where the header is in row 5,
+    /// below a title. Not with <see cref="TableName"/>, a table being where the workbook says.
+    /// </summary>
+    public int SkipRows { get; init; }
+
+    /// <summary>
     /// The first row with a value holds the column names (default). A blank name becomes <c>__UNNAMED__i</c> (i the
     /// column's position); a repeated one gets <c>_1</c>, <c>_2</c>… Without a header, columns are named
     /// <c>column_1</c>, <c>column_2</c>…
@@ -56,6 +62,12 @@ public sealed record ExcelReadOptions
     /// 0 reads every column as Utf8.
     /// </summary>
     public int? InferSchemaLength { get; init; } = 100;
+
+    /// <summary>
+    /// A value that does not fit its column's type is a null instead of an error (<c>n/a</c> among numbers); text that says a value of the type is
+    /// read as that. The types are inferred as ever: a column with text among its first rows is text, unless <see cref="SchemaOverrides"/> says its type.
+    /// </summary>
+    public bool IgnoreErrors { get; init; }
 
     /// <summary>Whether a number is read without the leading zeros its format shows (for a caller whose released behaviour that is).</summary>
     internal bool LeadingZerosAreNumbers { get; init; }
@@ -88,6 +100,8 @@ public sealed record ExcelReadOptions
     {
         if (BatchSize <= 0) throw new ArgumentOutOfRangeException(nameof(BatchSize), "BatchSize must be positive.");
         if (InferSchemaLength < 0) throw new ArgumentOutOfRangeException(nameof(InferSchemaLength), "InferSchemaLength must not be negative.");
+        if (SkipRows < 0) throw new ArgumentOutOfRangeException(nameof(SkipRows), "SkipRows must not be negative.");
+        if (SkipRows > 0 && TableName is not null) throw new ArgumentException("A table is read where the workbook says it is: SkipRows does not go with TableName.");
         if (SheetIndex < 0) throw new ArgumentOutOfRangeException(nameof(SheetIndex), "SheetIndex must not be negative.");
         if (Columns is not null && ColumnIndices is not null)
             throw new ArgumentException("Specify Columns or ColumnIndices, not both.");

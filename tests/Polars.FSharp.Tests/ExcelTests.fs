@@ -113,6 +113,15 @@ type FSharpExcelTests() =
             Assert.Equal(DateTime(2022, 1, 1, 8, 30, 0), back.["JoinDate"].GetValue<DateTime>(0))
 
             df.Lazy().SinkExcel(path, sheetName = "People")
+            use below = DataFrame.ReadExcel(path, hasHeader = false, skipRows = 2UL)
+            Assert.Equal(1L, below.Height)
+            Assert.Equal("Bob", below.["column_2"].GetValue<string>(0))
+            use asNumbers = PolarsSchema.ofList [ ("Name", DataType.Int64) ]
+            use ignored = DataFrame.ReadExcel(path, schema = asNumbers, ignoreErrors = true)
+            Assert.Equal(2L, ignored.["Name"].NullCount)
+            use belowScanned = LazyFrame.ScanExcel(path, hasHeader = false, skipRows = 1UL).Collect()
+            Assert.Equal(2L, belowScanned.Height)
+
             use scanned = LazyFrame.ScanExcel(path, sheetName = "People").Collect()
             Assert.Equal(2L, scanned.Height)
             Assert.Equal("Bob", scanned.["Name"].GetValue<string>(1))

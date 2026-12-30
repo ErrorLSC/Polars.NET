@@ -45,7 +45,7 @@ Opening reads the header and the inference window, so `Schema` is known at once;
 * **Which sheet.** `SheetName` (any case) or `SheetIndex` (tab position, chart, dialog and macro sheets counted;
   reading one of those is an `ArgumentException`). `TableName` reads a table's range, its own header row, its totals
   row left out.
-* **Header and names.** The first row with a value holds the names (a table's first row): a blank name becomes
+* **Header and names.** The first row with a value holds the names (a table's first row), behind the `SkipRows` first rows of the sheet (counted as Excel numbers them, empty ones too; not for a table): a blank name becomes
   `__UNNAMED__i` (i the column's position), a repeated one `name_1`, `name_2`… (the first suffix not taken). Without
   `HasHeader`, columns are `column_1`, `column_2`…
 * **Which columns.** From the leftmost value to the rightmost cell of the header, the window or the sheet's declared
@@ -56,7 +56,7 @@ Opening reads the header and the inference window, so `Schema` is known at once;
   column Utf8): whole numbers Int64, other numbers Float64, booleans Boolean, text Utf8; by number format, dates
   Date32, dates with a time of day Timestamp(µs), times of day Time64(µs) (a time format over a whole serial number is
   a date-time), elapsed times Duration(µs); numbers whose format shows leading zeros Utf8, as shown (below); any other mix, or no value at all, Utf8. A later value that does not fit
-  an inferred type is an `ExcelValueException` naming the sheet and cell.
+  an inferred type is an `ExcelValueException` naming the sheet and cell; with `IgnoreErrors` a value that fits neither an inferred type nor a given one is a null.
 * **Leading zeros.** A number format of zeros alone, two at least, with single hyphens between them (`0000`,
   `000-0000`; by the value where its sections have conditions, as Excel's Japanese postal code) shows codes: a whole
   number in it is text to inference, and in any string column reads as shown (`0001`, `060-0001`). Negative numbers and

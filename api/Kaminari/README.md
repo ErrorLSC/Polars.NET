@@ -97,8 +97,8 @@ record CityTotal(string City, decimal Total);
   open, and there is nothing to dispose. An order a Parquet file declares of its rows is trusted. Of any format, and of rows in memory, the caller may say the order they are
   stored in, as the query that would sort them so (`Query.ScanCsv<Entry>("logs/*.csv", sortedBy: rows => rows.OrderBy(r => r.Time))`): a query then sorts no more by it, reads the last rows from the end where the format
   has one, and groups and joins by it as the rows come. It is believed without a look: where the rows do not come so, results are wrong. Rows in memory and files, of any formats, go together in one query.
-  * **Excel**: `Query.ScanExcel<T>("book.xlsx")` reads one sheet of one workbook (`.xlsx`, `.xlsb`, `.xls`, `.ods`), no directory and no glob: the first one, or that of `new() { SheetName = "Sales" }`, or a table of it (`TableName`). The values are read as the members'
-    types, as those of CSV are, and a cell that is none fails the query by its name (`Cell B7`). A row is one where any column has a value. Each run reads the sheet from its start: a filter saves nothing, a `Take` ends the read early.
+  * **Excel**: `Query.ScanExcel<T>("book.xlsx")` reads one sheet of one workbook (`.xlsx`, `.xlsb`, `.xls`, `.ods`), no directory and no glob: the first one, or that of `new() { SheetName = "Sales" }`, or a table of it (`TableName`). `SkipRows = 4` passes over a title above a header in row 5. The values are read as the members'
+    types, as those of CSV are, and a cell that is none fails the query by its name (`Cell B7`), or is a null with `IgnoreErrors`. A row is one where any column has a value. Each run reads the sheet from its start: a filter saves nothing, a `Take` ends the read early.
 * **Text of full and half width, letters with marks**: `s.Normalize(NormalizationForm.FormKC)` and `s.IsNormalized()` are .NET's own, in SQL `NORMALIZE(s, NFKC)` and
   `s IS [NOT] [NFC | NFD | NFKC | NFKD] NORMALIZED` (NFC where none is named): `ＡＢＣ` and `ABC`, `ｶﾞ` and `ガ` are one key once both are in NFKC. .NET normalizes by ICU: in a program
   without it (`InvariantGlobalization`) such a query is refused.
@@ -136,7 +136,7 @@ record CityTotal(string City, decimal Total);
     the column), `hive_partitioning`, `union_by_name`. CSV: `header`, `delim`, `quote`, `nullstr`, `comment`, `skip`, `types`, `all_varchar`, `sample_size`, `decimal_separator`, `thousands`, `encoding`, `ignore_errors`; JSON: `format`, `types`, `sample_size`, `ignore_errors`.
   * Unlike DuckDB a CSV file's separator and header are not guessed: a comma (a tab in `.tsv`) and a header unless said. `ignore_errors` makes a null of a value that does not fit, and keeps its row.
   * The files are listed and what tells their columns is read as the query is made, which `QueryAsync` waits for without a thread; their rows are read as it runs.
-  * `read_xlsx('book.xlsx', sheet := 'Sales')` reads one sheet of one workbook, the first unless said: no glob, no list. Its options are `sheet`, `table` (a table of the workbook, by its name), `header`, `types`, `all_varchar` and `sample_size`.
+  * `read_xlsx('book.xlsx', sheet := 'Sales')` reads one sheet of one workbook, the first unless said: no glob, no list. Its options are `sheet`, `table` (a table of the workbook, by its name), `header`, `skip` (rows above the header: 4 where it is in row 5), `types`, `all_varchar`, `sample_size` and `ignore_errors`.
   * Not there: files of a store (`catalog.Add("sales", Query.ScanParquet(path, new() { Store = store }))`).
 * **Joins by any condition**: `LEFT`, `RIGHT` and `FULL JOIN` too (`ON b.id = a.id AND b.day < a.day`, `ON a.x BETWEEN b.low AND b.high`). One without an equality compares every pair of rows.
 * **The nearest row**: `trades t ASOF JOIN quotes q ON t.symbol = q.symbol AND t.time >= q.time` gives each trade the last quote before it, that one alone. `<=` looks ahead, `<` and `>` leave out an equal time;

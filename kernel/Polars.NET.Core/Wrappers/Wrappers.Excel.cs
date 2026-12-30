@@ -15,11 +15,13 @@ namespace Polars.NET.Core.Wrappers;
 public readonly partial struct PolarsWrapper
 {
     private static ExcelReadOptions ExcelOptions(string? sheetName, ulong sheetIndex, SchemaHandle? schema, bool hasHeader,
-        ulong inferSchemaLen, bool dropEmptyRows, bool raiseIfEmpty, string[]? columns, bool dropEmptyColumns, string? tableName) => new()
+        ulong inferSchemaLen, bool dropEmptyRows, bool raiseIfEmpty, string[]? columns, bool dropEmptyColumns, string? tableName, ulong skipRows, bool ignoreErrors) => new()
     {
         SheetName = sheetName,
         SheetIndex = sheetIndex <= int.MaxValue ? (int)sheetIndex : throw new ArgumentOutOfRangeException(nameof(sheetIndex)),
         TableName = tableName,
+        SkipRows = skipRows <= int.MaxValue ? (int)skipRows : throw new ArgumentOutOfRangeException(nameof(skipRows)),
+        IgnoreErrors = ignoreErrors,
         HasHeader = hasHeader,
         Columns = columns,
         SchemaOverrides = schema is null ? null : ArrowTypesOf(schema),
@@ -61,10 +63,12 @@ public readonly partial struct PolarsWrapper
         bool raiseIfEmpty,
         string[]? columns = null,
         bool dropEmptyColumns = true,
-        string? tableName = null)
+        string? tableName = null,
+        ulong skipRows = 0,
+        bool ignoreErrors = false)
     {
         if (!File.Exists(path)) throw new FileNotFoundException($"Excel file not found: {path}", path);
-        var options = ExcelOptions(sheetName, sheetIndex, schema, hasHeader, inferSchemaLen, dropEmptyRows, raiseIfEmpty, columns, dropEmptyColumns, tableName);
+        var options = ExcelOptions(sheetName, sheetIndex, schema, hasHeader, inferSchemaLen, dropEmptyRows, raiseIfEmpty, columns, dropEmptyColumns, tableName, skipRows, ignoreErrors);
         using var reader = ExcelReader.Open(path, options);
         return ImportExcel(reader);
     }
@@ -81,10 +85,12 @@ public readonly partial struct PolarsWrapper
         bool raiseIfEmpty,
         string[]? columns = null,
         bool dropEmptyColumns = true,
-        string? tableName = null)
+        string? tableName = null,
+        ulong skipRows = 0,
+        bool ignoreErrors = false)
     {
         ArgumentNullException.ThrowIfNull(stream);
-        var options = ExcelOptions(sheetName, sheetIndex, schema, hasHeader, inferSchemaLen, dropEmptyRows, raiseIfEmpty, columns, dropEmptyColumns, tableName);
+        var options = ExcelOptions(sheetName, sheetIndex, schema, hasHeader, inferSchemaLen, dropEmptyRows, raiseIfEmpty, columns, dropEmptyColumns, tableName, skipRows, ignoreErrors);
         using var reader = ExcelReader.Open(stream, options);
         return ImportExcel(reader);
     }
@@ -104,10 +110,12 @@ public readonly partial struct PolarsWrapper
         bool raiseIfEmpty,
         string[]? columns = null,
         bool dropEmptyColumns = true,
-        string? tableName = null)
+        string? tableName = null,
+        ulong skipRows = 0,
+        bool ignoreErrors = false)
     {
         if (!File.Exists(path)) throw new FileNotFoundException($"Excel file not found: {path}", path);
-        var options = ExcelOptions(sheetName, sheetIndex, schema, hasHeader, inferSchemaLen, dropEmptyRows, raiseIfEmpty, columns, dropEmptyColumns, tableName)
+        var options = ExcelOptions(sheetName, sheetIndex, schema, hasHeader, inferSchemaLen, dropEmptyRows, raiseIfEmpty, columns, dropEmptyColumns, tableName, skipRows, ignoreErrors)
             with { LeaveOpen = false };
         Schema arrowSchema;
         using (var probe = ExcelReader.Open(path, options)) arrowSchema = probe.Schema;

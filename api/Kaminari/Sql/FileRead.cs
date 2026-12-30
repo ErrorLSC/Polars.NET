@@ -204,7 +204,7 @@ internal sealed class FileRead
     private ExcelReadOptions Excel()
     {
         if (_files.Paths.Length > 1) throw _files.Error(_files.Paths[1].Span, "Excel is read one workbook at a time", "SELECT * FROM 'a.xlsx' UNION ALL BY NAME SELECT * FROM 'b.xlsx'");
-        string[] own = ["sheet", "table", "header", "all_varchar", "types", "sample_size"];
+        string[] own = ["sheet", "table", "header", "skip", "all_varchar", "types", "sample_size", "ignore_errors"];
         foreach (var (name, option) in _given)
         {
             if (!own.Contains(name)) throw _files.Error(option.Span, $"{option.Name} is no option of reading Excel", $"Those are {string.Join(", ", own)}.");
@@ -212,10 +212,12 @@ internal sealed class FileRead
         ExcelReadOptions options = new();
         if (_given.TryGetValue("sheet", out SqlOptionText? sheet)) options = options with { SheetName = sheet.One() };
         if (_given.TryGetValue("header", out SqlOptionText? header)) options = options with { HasHeader = header.Truth() };
+        if (_given.TryGetValue("skip", out SqlOptionText? skip)) options = options with { SkipRows = skip.Whole(0, int.MaxValue) };
+        if (_given.TryGetValue("ignore_errors", out SqlOptionText? errors)) options = options with { IgnoreErrors = errors.Truth() };
         if (_given.TryGetValue("table", out SqlOptionText? table))
         {
             // (The workbook says where a table is and whether it has a header.)
-            if ((sheet ?? header) is { } beside) throw beside.Wrong("does not go with table", "A table of the workbook is found by its name alone, and says itself whether it has a header.");
+            if ((sheet ?? header ?? skip) is { } beside) throw beside.Wrong("does not go with table", "A table of the workbook is found by its name alone, and says itself where it is and whether it has a header.");
             options = options with { TableName = table.One() };
         }
         if (Types() is { } types) options = options with { SchemaOverrides = types };
