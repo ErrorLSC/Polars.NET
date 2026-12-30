@@ -10,6 +10,22 @@ type JoinKind =
     | Semi
     | Anti
 
+/// Which rows an as-of join gives. A row "with a match" is a left row that has a nearest right one.
+[<RequireQualifiedAccess>]
+type AsofKind =
+    /// The left rows with a match, beside it
+    | Inner
+    /// Every left row, beside its match or nulls
+    | Left
+    /// The rows of `Inner`, then the right rows that are no left row's match, beside nulls
+    | Right
+    /// The rows of `Left`, then the right rows that are no left row's match, beside nulls
+    | Full
+    /// The left rows with a match, alone
+    | Semi
+    /// The left rows without a match, alone
+    | Anti
+
 /// How equi-join key columns appear in the join output
 [<RequireQualifiedAccess>]
 type JoinKeyCoalescing =

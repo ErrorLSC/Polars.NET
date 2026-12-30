@@ -213,6 +213,9 @@ module internal KnownOrder =
             ->
             ofPlan left
 
+        // (Right and Full: rows of the right alone come behind the left's.)
+        | LogicalPlan.JoinAsOf(left, _, { How = (AsofKind.Inner | AsofKind.Left | AsofKind.Semi | AsofKind.Anti); MaintainOrder = true }) -> ofPlan left
+
         | LogicalPlan.GroupBy(input, keys, aggs, _, maintainOrder) when maintainOrder || facts.KeepsOrder plan ->
             let aggregated = aggs |> List.map fst |> HashSet
             let carriedAs column =
@@ -254,6 +257,11 @@ module internal KnownOrder =
         | LogicalPlan.Sort(input, orderings) -> knownPrefix (ofPlan facts input) orderings = orderings.Length
         | _ -> false
 
+    /// Whether the plan itself shows its rows to come in this order (no source's say is asked): a Sort by it would give them as they are.
+    let comesBy (stableSorts: bool) (orderings: SortOrder list) (plan: LogicalPlan) : bool =
+        let alone = { SourceOrder = (fun _ -> none); StableSorts = stableSorts; UnorderedJoinsKeepLeft = false; KeepsOrder = (fun _ -> false); LeftOut = fun _ -> false }
+        knownPrefix (ofPlan alone plan) orderings = orderings.Length
+
     let private holdsSort (holdsSort: LogicalPlan -> bool) (plan: LogicalPlan) : bool =
         match plan with
         | LogicalPlan.Sort _ -> true
@@ -284,7 +292,8 @@ module internal KnownOrder =
         | LogicalPlan.WithRowIndex(input, _, _)
         | LogicalPlan.Sort(input, _)
         | LogicalPlan.GroupBy(input, _, _, _, _) -> orderSource input
-        | LogicalPlan.Join(left, _, _, _, _, _, _, _, _) -> orderSource left
+        | LogicalPlan.Join(left, _, _, _, _, _, _, _, _)
+        | LogicalPlan.JoinAsOf(left, _, _) -> orderSource left
         | _ -> ValueNone
 
     /// The plan without the Sorts whose rows come in their order already: such a Sort, being stable, gives its
@@ -420,7 +429,8 @@ module internal KnownOrder =
             let once = (SchemaInference.inferPlanSchema plan).ColumnNames |> Seq.countBy id |> Seq.forall (fun (_, count) -> count = 1)
             if once then carriedClasses carriedAs (equalColumns input) else []
 
-        | LogicalPlan.Join(left, _, _, _, (JoinKind.Left | JoinKind.Semi | JoinKind.Anti), _, _, _, _) -> equalColumns left
+        | LogicalPlan.Join(left, _, _, _, (JoinKind.Left | JoinKind.Semi | JoinKind.Anti), _, _, _, _)
+        | LogicalPlan.JoinAsOf(left, _, { How = (AsofKind.Inner | AsofKind.Left | AsofKind.Semi | AsofKind.Anti) }) -> equalColumns left
 
         | LogicalPlan.Join(left, right, leftOn, rightOn, JoinKind.Inner, suffix, coalesce, nullsEqual, _) ->
             let leftSchema, rightSchema = SchemaInference.inferPlanSchema left, SchemaInference.inferPlanSchema right

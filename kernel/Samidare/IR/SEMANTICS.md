@@ -747,14 +747,22 @@ which it is true, before anything above the GroupBy runs.
   of one row one behind the other, as LINQ's `SelectMany` over an array and SQL's `UNPIVOT` give them. The values of a column
   meet in one type as those of a `Coalesce` do. (Polars' own unpivot gives a block of rows for each column: the backend
   takes a list of numbers apart instead.)
-- **`JoinAsOf`** keeps every left row once, in left order. Each left row gets the right row whose `on` key is
-  nearest by the strategy, among the right rows with equal `by` keys:
+- **`JoinAsOf`** gives each left row at most one match: the right row whose `on` key is nearest by the strategy, among
+  the right rows with equal `by` keys:
   - Backward: the greatest key <= the left key;
   - Forward: the least key >=;
   - Nearest: the closest key.
 
-  Without `AllowEq`, `<=` / `>=` become `<` / `>`. When no row qualifies, the right columns are null. A null
-  `on` or `by` key never matches, on either side. Both inputs are sorted by their `on` keys.
+  Without `AllowEq`, `<=` / `>=` become `<` / `>`, and Nearest skips a key equal to the left's. A null `on` or `by` key never
+  matches, on either side. NaN is greater than every number, as in a sort, and equal to NaN.
+  - Of right rows equal in all keys Forward takes the first that came, Backward and Nearest the last. Of two keys at one
+    distance Nearest takes the greater.
+  - `How` says which rows come out. Left: every left row once, the right columns null where it has no match. Inner: the
+    left rows with a match. Semi and Anti: the left rows with a match, or without, and the left columns alone. Full: the
+    rows of Left, then the right rows that are no left row's match, the left columns null. Right: the rows of Inner, then
+    those same right rows. A right row may be the match of many left rows, and is then given with each.
+  - With `MaintainOrder` the left rows come in their order, and the right rows given alone behind them in theirs; without
+    it in any. The inputs may come in any order: `InputsInOrder` is a hint that both ascend by their `on` keys, nulls first.
 - **`GroupingSets`** produces one block per level, in `Levels` order.
   - A level groups by its subset of keys. Groups appear in first-key order where `MaintainOrder` says so, else in
     any, and an empty subset gives one grand-total row. The levels keep their order either way.

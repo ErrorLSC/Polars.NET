@@ -81,4 +81,5 @@
 * `Except` of two list columns could give the items left in another order than the first list has them. They keep it, as in LINQ to Objects.
 * `OrderDescending()` of a list column with null items put the nulls first. They come last, as in LINQ to Objects.
 * Two sorts in a row (`OrderBy(a).OrderBy(b)`) by conditions on long lists (`list.Contains(x.Id)`) that are the same in their first 100 values lost one of the two keys: rows equal in the other came back in the wrong order.
+* `JoinAsOf` with group selectors: a result that read the group of the matched row (`(t, q) => new { t.Id, q.Symbol }`) failed with a column not found.
 * The order given to `Over` counts wherever the expression in front of it has a `Shift`, a `Diff` or a running function: `(x.T - x.T.Shift(1)).Over(x.City, x.Day)` took the day for a second key of the partition and gave nulls.

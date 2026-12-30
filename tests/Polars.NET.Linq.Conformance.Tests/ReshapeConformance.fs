@@ -5,8 +5,7 @@
 ///   those rows one behind the other, in input row order.
 /// - JoinAsOf: every left row once, in left order, with the right row whose `on` key is nearest by the strategy
 ///   (Backward: greatest key <= the left key; Forward: least >= ; Nearest: closest), among right rows with
-///   equal `by` keys; `<=` / `>=` become `<` / `>` without AllowEq. No such row gives nulls. Both sides are
-///   sorted by their `on` keys.
+///   equal `by` keys; `<=` / `>=` become `<` / `>` without AllowEq. No such row gives nulls.
 /// - GroupingSets: one block per level, in Levels order. A level groups by its subset of keys (groups in
 ///   first-key order; an empty subset is one grand-total row); keys outside the subset are null, and the level's
 ///   own literals set their columns.
@@ -47,6 +46,7 @@ let private asOf strategy allowEq (by: bool) (t: Tables) =
     let right: RT array = [| { RG = 1L; RT = 2L; RV = "a" }; { RG = 2L; RT = 4L; RV = "b" }; { RG = 1L; RT = 8L; RV = "c" } |]
     let spec =
         {
+            How = AsofKind.Left
             LeftOn = col "T"
             RightOn = col "RT"
             LeftBy = (if by then [ col "G" ] else [])
@@ -54,9 +54,9 @@ let private asOf strategy allowEq (by: bool) (t: Tables) =
             Strategy = strategy
             Tolerance = None
             AllowEq = allowEq
-            CheckSorted = false
+            InputsInOrder = false
+            MaintainOrder = true
             Suffix = None
-            Coalesce = JoinKeyCoalescing.Default
         }
     project (LogicalPlan.JoinAsOf(t.Scan left, t.Scan right, spec)) [ "Id", col "Id"; "RV", col "RV" ]
 
@@ -89,6 +89,56 @@ let ``AsOf join partitions by computed keys`` () =
     match withBy [ shifted "G" 1L ] [ shifted "RG" 0L ] with
     | LogicalPlan.Project(join, _) -> Conformance.columns t (LogicalPlan.Filter(join, bool true)) [ "Id"; "G"; "T"; "RG"; "RT"; "RV" ]
     | other -> failwithf "unexpected plan %s" (LogicalPlanOps.formatPlan other)
+
+let private withSpec (change: LogicalAsOfJoinSpec -> LogicalAsOfJoinSpec) (plan: LogicalPlan) =
+    match plan with
+    | LogicalPlan.Project(LogicalPlan.JoinAsOf(left, right, spec), _) -> LogicalPlan.JoinAsOf(left, right, change spec)
+    | other -> failwith ("unexpected plan " + LogicalPlanOps.formatPlan other)
+
+/// Which rows come out is the join's kind; every column of both sides is kept, equal keys of one name or two.
+[<Fact>]
+let ``AsOf join gives the rows of its kind`` () =
+    let t = Tables()
+    let join kind = asOf AsofStrategy.Backward true true t |> withSpec (fun spec -> { spec with How = kind })
+    let matched = [ [ box 2L; 2L; 4L; 2L; 4L; "b" ]; [ 3L; 1L; 5L; 1L; 2L; "a" ]; [ 4L; 1L; 10L; 1L; 8L; "c" ] ]
+    Conformance.columns t (join AsofKind.Left) [ "Id"; "G"; "T"; "RG"; "RT"; "RV" ]
+    Conformance.rowsInOrder t (join AsofKind.Left) ([ box 1L; 1L; 1L; null; null; null ] :: matched)
+    Conformance.rowsInOrder t (join AsofKind.Inner) matched
+    Conformance.columns t (join AsofKind.Semi) [ "Id"; "G"; "T" ]
+    Conformance.rowsInOrder t (join AsofKind.Semi) [ [ 2L; 2L; 4L ]; [ 3L; 1L; 5L ]; [ 4L; 1L; 10L ] ]
+    Conformance.rowsInOrder t (join AsofKind.Anti) [ [ 1L; 1L; 1L ] ]
+
+/// The sides come in any order, and the left rows leave in theirs.
+[<Fact>]
+let ``AsOf join asks no order of its inputs`` () =
+    let t = Tables()
+    let left: LT array = [| { Id = 1L; G = 1L; T = 10L }; { Id = 2L; G = 2L; T = 4L }; { Id = 3L; G = 1L; T = 1L }; { Id = 4L; G = 1L; T = 5L } |]
+    let right: RT array = [| { RG = 1L; RT = 8L; RV = "c" }; { RG = 1L; RT = 2L; RV = "a" }; { RG = 2L; RT = 4L; RV = "b" } |]
+    let plan = asOf AsofStrategy.Backward true true t
+    match plan with
+    | LogicalPlan.Project(LogicalPlan.JoinAsOf(_, _, spec), columns) ->
+        let plan = LogicalPlan.Project(LogicalPlan.JoinAsOf(t.Scan left, t.Scan right, spec), columns)
+        Conformance.rowsInOrder t plan [ [ 1L; "c" ]; [ 2L; "b" ]; [ 3L; null ]; [ 4L; "a" ] ]
+        // Without the order of the left asked for: the same rows.
+        Conformance.rowsInAnyOrder t (LogicalPlan.Project(LogicalPlan.JoinAsOf(t.Scan left, t.Scan right, { spec with MaintainOrder = false }), columns)) [ [ 1L; "c" ]; [ 2L; "b" ]; [ 3L; null ]; [ 4L; "a" ] ]
+    | other -> failwith (LogicalPlanOps.formatPlan other)
+
+/// Of right rows equal in all keys Forward takes the first that came, the others the last; of two keys at one distance Nearest takes the greater.
+[<Fact>]
+let ``AsOf join takes of equal right rows the first forward and else the last`` () =
+    let t = Tables()
+    let left: LT array = [| { Id = 1L; G = 1L; T = 5L }; { Id = 2L; G = 1L; T = 7L }; { Id = 3L; G = 1L; T = 2L } |]
+    let right: RT array = [| { RG = 1L; RT = 7L; RV = "7a" }; { RG = 1L; RT = 3L; RV = "3a" }; { RG = 1L; RT = 7L; RV = "7b" }; { RG = 1L; RT = 3L; RV = "3b" }; { RG = 1L; RT = 3L; RV = "3c" } |]
+    let join strategy allowEq =
+        match asOf strategy allowEq true t with
+        | LogicalPlan.Project(LogicalPlan.JoinAsOf(_, _, spec), columns) -> LogicalPlan.Project(LogicalPlan.JoinAsOf(t.Scan left, t.Scan right, spec), columns)
+        | other -> other
+    Conformance.rowsInOrder t (join AsofStrategy.Backward true) [ [ 1L; "3c" ]; [ 2L; "7b" ]; [ 3L; null ] ]
+    Conformance.rowsInOrder t (join AsofStrategy.Backward false) [ [ 1L; "3c" ]; [ 2L; "3c" ]; [ 3L; null ] ]
+    Conformance.rowsInOrder t (join AsofStrategy.Forward true) [ [ 1L; "7a" ]; [ 2L; "7a" ]; [ 3L; "3a" ] ]
+    Conformance.rowsInOrder t (join AsofStrategy.Forward false) [ [ 1L; "7a" ]; [ 2L; null ]; [ 3L; "3a" ] ]
+    Conformance.rowsInOrder t (join AsofStrategy.Nearest true) [ [ 1L; "7b" ]; [ 2L; "7b" ]; [ 3L; "3c" ] ]
+    Conformance.rowsInOrder t (join AsofStrategy.Nearest false) [ [ 1L; "7b" ]; [ 2L; "3c" ]; [ 3L; "3c" ] ]
 
 /// Row counts and numbers at the end of their type (UInt32).
 [<Fact>]
@@ -146,10 +196,10 @@ let ``AsOf join never matches a null on or by key`` () =
     let plan by (t: Tables) =
         let spec =
             {
-                LeftOn = col "T"; RightOn = col "RT"
+                How = AsofKind.Left; LeftOn = col "T"; RightOn = col "RT"
                 LeftBy = (if by then [ col "G" ] else []); RightBy = (if by then [ col "RG" ] else [])
                 Strategy = AsofStrategy.Backward; Tolerance = None
-                AllowEq = true; CheckSorted = false; Suffix = None; Coalesce = JoinKeyCoalescing.Default
+                AllowEq = true; InputsInOrder = false; MaintainOrder = true; Suffix = None
             }
         project (LogicalPlan.JoinAsOf(t.Scan left, t.Scan right, spec)) [ "Id", col "Id"; "RV", col "RV" ]
     let t1 = Tables()

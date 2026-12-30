@@ -111,6 +111,20 @@ public class LinqAsOfOrderTests
         Assert.Equal(expected.Select((m, id) => new { Id = id, Match = m }), rows);
     }
 
+    // The group and the key of the matched row can be read, as its other members can.
+    [Fact]
+    public void The_Matched_Row_Has_Its_Group_And_Key()
+    {
+        AsOfProbe[] items = [new(0, "a", 5), new(1, "b", 5), new(2, "c", 5)];
+        AsOfChange[] changes = [new("b", 4, 40), new("a", 7, 70), new("a", 1, 10)];
+
+        var rows = items.AsPolarsQueryable()
+            .JoinAsOf(changes, i => i.At, c => c.At, i => i.K, c => c.K, (i, c) => new { i.Id, Group = c == null ? "none" : c.K, At = c == null ? -1 : c.At })
+            .ToList();
+
+        Assert.Equal([new { Id = 0, Group = "a", At = 1L }, new { Id = 1, Group = "b", At = 4L }, new { Id = 2, Group = "none", At = -1L }], rows);
+    }
+
     // Of equal inner keys, backward meets the last as they came and forward the first, as over sorted sides before.
     [Theory]
     [InlineData(AsofStrategy.Backward, 2L)]

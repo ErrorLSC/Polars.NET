@@ -256,16 +256,17 @@ module internal WindowFrames =
                             LogicalPlan.JoinAsOf(
                                 left,
                                 right,
-                                { LeftOn = col probe
+                                { How = AsofKind.Left
+                                  LeftOn = col probe
                                   RightOn = col rightIndex
                                   LeftBy = [ col partitionId ]
                                   RightBy = [ col rightId ]
                                   Strategy = AsofStrategy.Backward
                                   Tolerance = None
                                   AllowEq = true
-                                  CheckSorted = false
-                                  Suffix = None
-                                  Coalesce = JoinKeyCoalescing.KeepBoth })
+                                  InputsInOrder = true
+                                  MaintainOrder = true
+                                  Suffix = None })
                         LogicalPlan.Project(joined, keyColumns @ (renamed |> List.map (fun (n, r, counts) -> n, countsZero counts (col r))))
                 let values = LogicalPlan.Project(framed, keyColumns @ [ name, value ])
                 LogicalPlan.Join(

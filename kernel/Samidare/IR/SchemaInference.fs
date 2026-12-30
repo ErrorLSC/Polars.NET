@@ -662,6 +662,8 @@ module internal SchemaInference =
         | LogicalPlan.Lateral(left, _, right, _, suffix) ->
             inferPlanSchema (LogicalPlan.Join(left, right, [], [], JoinKind.Cross, suffix, JoinKeyCoalescing.KeepBoth, false, true))
 
+        | LogicalPlan.JoinAsOf(left, _, { How = AsofKind.Semi | AsofKind.Anti }) -> inferPlanSchema left
+
         | LogicalPlan.JoinAsOf(left, right, spec) ->
             let leftSchema = inferPlanSchema left
             let rightSchema = inferPlanSchema right

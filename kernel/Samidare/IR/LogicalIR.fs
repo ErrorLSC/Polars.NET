@@ -1473,19 +1473,27 @@ and LogicalGroupingSetsSpec =
         LevelMerges: (string * ScalarExpr) list option
     }
 
-/// Specification for Logical AsOf join operations. A null `on` or `by` key never matches (on either side).
+/// Specification for Logical AsOf join operations: each left row has at most one match, the right row nearest by its `on`
+/// key among those with equal `by` keys. A null `on` or `by` key never matches (on either side). Of right rows equal in all
+/// keys Forward takes the first that came, Backward and Nearest the last.
 and LogicalAsOfJoinSpec =
     {
+        How: AsofKind
         LeftOn: ScalarExpr
         RightOn: ScalarExpr
         LeftBy: ScalarExpr list
         RightBy: ScalarExpr list
         Strategy: AsofStrategy
         Tolerance: AsofTolerance option
+        /// Whether a right row whose `on` key equals the left's is one of those to choose from
         AllowEq: bool
-        CheckSorted: bool
+        /// Whether both inputs are known to come ascending by their `on` keys, nulls first: a promise of whoever made the
+        /// plan, which a backend that sorts them otherwise need not check. Nothing in the result depends on it.
+        InputsInOrder: bool
+        /// Whether the rows come in the left's order (those of the right alone behind them, in the right's); else in any
+        MaintainOrder: bool
+        /// For a right column whose name the left has; every column of both sides is kept, the keys too
         Suffix: string option
-        Coalesce: JoinKeyCoalescing
     }
 
 /// Pure relational algebra logical plan tree. Every backend implements the semantics stated here and in

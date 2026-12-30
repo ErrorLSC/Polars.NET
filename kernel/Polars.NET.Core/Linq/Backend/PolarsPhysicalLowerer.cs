@@ -10,6 +10,7 @@ using Kaminari.Samidare;
 using Kaminari.Samidare.Config;
 using Polars.NET.Core.Config;
 using Kaminari.Samidare.IR;
+using Kaminari.Samidare.IR.Passes;
 using Kaminari.Sazanami.Data.Udf;
 using Microsoft.FSharp.Collections;
 using Polars.NET.Core.Enums;
@@ -303,25 +304,59 @@ internal static class PolarsPhysicalLowerer
     }
 
     /// <summary>
-    /// An as-of join whose computed <c>by</c> keys are columns of its inputs, and the left's of these, which its result still
-    /// has (the engine drops the right side's <c>by</c> columns).
+    /// An as-of join as the engine has it: every left row, over inputs in the order of their <c>on</c> keys. The engine searches
+    /// both by it and cannot check it by groups (a wrong match, without a word). They are sorted stably, as ties go by the
+    /// order the right rows came in; the left rows return to theirs after, where it is asked for. The other kinds tell the
+    /// rows with a match by a column of the right side.
     /// </summary>
-    private static (LogicalPlan Join, string[] Added) WithByColumns(LogicalPlan left, LogicalPlan right, LogicalAsOfJoinSpec spec)
+    private static LogicalPlan OverSortedInputs(LogicalPlan.JoinAsOf join)
+    {
+        const string Position = "__asof_position", Match = "__asof_match";
+        var (left, right, spec) = (join.left, join.right, join.spec);
+        if (spec.How.IsRight || spec.How.IsFull) throw new NotSupportedException($"An as-of join that keeps the unmatched rows of its right side ({(spec.How.IsRight ? "RIGHT" : "FULL")}) is not supported by the Polars engine yet.");
+        bool numbered = false;
+        if (!spec.InputsInOrder)
+        {
+            if (!IsInOrder(left, spec.LeftOn))
+            {
+                numbered = spec.MaintainOrder;
+                left = LogicalPlan.NewSort(numbered ? LogicalPlan.NewWithRowIndex(left, Position, 0u) : left, Ascending(spec.LeftOn));
+            }
+            if (!IsInOrder(right, spec.RightOn)) right = LogicalPlan.NewSort(right, Ascending(spec.RightOn));
+        }
+        if (!spec.How.IsLeft) right = LogicalPlan.NewWithColumns(right, ListModule.OfArray([Tuple.Create(Match, ScalarExpr.NewLiteral(LiteralValue.NewBool(true)))]));
+        LogicalPlan plan = LogicalPlan.NewJoinAsOf(left, right, new LogicalAsOfJoinSpec(
+            AsofKind.Left, spec.LeftOn, spec.RightOn, spec.LeftBy, spec.RightBy, spec.Strategy, spec.Tolerance, spec.AllowEq, true, spec.MaintainOrder, spec.Suffix));
+        if (!spec.How.IsLeft) plan = LogicalPlan.NewFilter(plan, ScalarExpr.NewUnary(spec.How.IsAnti ? UnaryOp.IsNull : UnaryOp.IsNotNull, ScalarExpr.NewColumn(Match)));
+        if (numbered) plan = LogicalPlan.NewSort(plan, Ascending(ScalarExpr.NewColumn(Position)));
+        return numbered || !spec.How.IsLeft
+            ? LogicalPlan.NewProject(plan, ListModule.OfSeq(IrOps.InferSchema(join).ColumnNames.Select(static name => Tuple.Create(name, ScalarExpr.NewColumn(name)))))
+            : plan;
+
+        static FSharpList<SortOrder> Ascending(ScalarExpr key) => ListModule.OfArray([new SortOrder(key, false, false)]);
+        static bool IsInOrder(LogicalPlan input, ScalarExpr key) => KnownOrder.comesBy(!SamidareConfig.AllowUnstableOrdering, Ascending(key), input);
+    }
+
+    /// <summary>
+    /// The inputs of an as-of join with the <c>by</c> keys the engine needs as columns of their own: the computed ones, which it
+    /// would read as the columns in them, and all of the right side, whose <c>by</c> columns it drops. And the left's of these, which
+    /// its result still has.
+    /// </summary>
+    private static (LogicalPlan Left, LogicalPlan Right, LogicalAsOfJoinSpec Spec, string[] Added) WithByColumns(LogicalPlan left, LogicalPlan right, LogicalAsOfJoinSpec spec)
     {
         List<string> added = [];
-        var (leftInput, leftBy) = Computed(left, spec.LeftBy, added.Add);
-        var (rightInput, rightBy) = Computed(right, spec.RightBy, static _ => { });
-        var keyed = new LogicalAsOfJoinSpec(
-            spec.LeftOn, spec.RightOn, leftBy, rightBy, spec.Strategy, spec.Tolerance, spec.AllowEq, spec.CheckSorted, spec.Suffix, spec.Coalesce);
-        return (LogicalPlan.NewJoinAsOf(leftInput, rightInput, keyed), [.. added]);
+        var (leftInput, leftBy) = AsColumns(left, spec.LeftBy, static key => key.IsColumn, added.Add);
+        var (rightInput, rightBy) = AsColumns(right, spec.RightBy, static _ => false, static _ => { });
+        return (leftInput, rightInput, new LogicalAsOfJoinSpec(
+            spec.How, spec.LeftOn, spec.RightOn, leftBy, rightBy, spec.Strategy, spec.Tolerance, spec.AllowEq, spec.InputsInOrder, spec.MaintainOrder, spec.Suffix), [.. added]);
 
-        static (LogicalPlan Input, FSharpList<ScalarExpr> By) Computed(LogicalPlan input, FSharpList<ScalarExpr> by, Action<string> add)
+        static (LogicalPlan Input, FSharpList<ScalarExpr> By) AsColumns(LogicalPlan input, FSharpList<ScalarExpr> by, Func<ScalarExpr, bool> stays, Action<string> add)
         {
             List<Tuple<string, ScalarExpr>> columns = [];
             List<ScalarExpr> keys = [];
             foreach (var (key, i) in by.Select(static (key, i) => (key, i)))
             {
-                if (key.IsColumn)
+                if (stays(key))
                 {
                     keys.Add(key);
                     continue;
@@ -716,20 +751,15 @@ internal static class PolarsPhysicalLowerer
                     0UL);
             }
 
+            case LogicalPlan.JoinAsOf { spec: var asked } unsorted when !asked.InputsInOrder || !asked.How.IsLeft:
+                return Lower(OverSortedInputs(unsorted));
             case LogicalPlan.JoinAsOf a:
             {
-                // The engine reads a computed `by` key as the columns in it, uncomputed: it becomes a column of its own first.
-                if (!a.spec.LeftBy.Concat(a.spec.RightBy).All(static key => key.IsColumn))
-                {
-                    var (keyed, added) = WithByColumns(a.left, a.right, a.spec);
-                    var joined = Lower(keyed);
-                    return added.Length == 0 ? joined : PolarsWrapper.LazyFrameDrop(joined, PolarsWrapper.SelectorCols(added));
-                }
-                var spec = a.spec;
+                var (left, right, spec, added) = WithByColumns(a.left, a.right, a.spec);
                 var tolerance = spec.Tolerance.OrNull();
-                return PolarsWrapper.JoinAsOf(
-                    Lower(a.left),
-                    Lower(a.right),
+                var joined = PolarsWrapper.JoinAsOf(
+                    Lower(left),
+                    Lower(right),
                     [PolarsScalarLowerer.Lower(spec.LeftOn)],
                     [PolarsScalarLowerer.Lower(spec.RightOn)],
                     spec.LeftBy.IsEmpty ? null! : LowerAll(spec.LeftBy),
@@ -744,17 +774,17 @@ internal static class PolarsPhysicalLowerer
                     tolerance is AsofTolerance.Integer i ? i.Item : null,
                     tolerance is AsofTolerance.Float fl ? fl.Item : null,
                     spec.AllowEq,
-                    spec.CheckSorted,
+                    false,
                     spec.Suffix.OrNull()!,
                     PlJoinValidation.ManyToMany,
-                    PolarsVocabulary.JoinCoalesce(spec.Coalesce),
-                    // An as-of join keeps every left row once, in left order.
-                    PlJoinMaintainOrder.Left,
+                    PolarsVocabulary.JoinCoalesce(JoinKeyCoalescing.KeepBoth),
+                    spec.MaintainOrder ? PlJoinMaintainOrder.Left : PlJoinMaintainOrder.None,
                     PlJoinSide.None,
                     // Null on / by keys never match (the IR contract; Polars ignores the flag for as-of joins).
                     false,
                     null,
                     0UL);
+                return added.Length == 0 ? joined : PolarsWrapper.LazyFrameDrop(joined, PolarsWrapper.SelectorCols(added));
             }
 
             case LogicalPlan.GroupBy g:

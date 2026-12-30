@@ -78,9 +78,15 @@ module internal EntityPacking =
             | JoinKind.Inner
             | JoinKind.Cross -> Set.union leftExt rightExt
         | LogicalPlan.JoinAsOf(left, right, spec) ->
-            let _, rightNames, leftExt, _ =
+            let leftNames, rightNames, leftExt, rightExt =
                 joined left right (defaultArg spec.Suffix LinqConstants.DefaultRightSuffix)
-            Set.union leftExt rightNames
+            match spec.How with
+            | AsofKind.Semi
+            | AsofKind.Anti -> leftExt
+            | AsofKind.Inner -> Set.union leftExt rightExt
+            | AsofKind.Left -> Set.union leftExt rightNames
+            | AsofKind.Right -> Set.union leftNames rightExt
+            | AsofKind.Full -> Set.union leftNames rightNames
         | LogicalPlan.Lateral(left, _, right, keepsUnmatched, suffixOpt) ->
             let _, rightNames, leftExt, rightExt =
                 joined left right (defaultArg suffixOpt LinqConstants.DefaultRightSuffix)

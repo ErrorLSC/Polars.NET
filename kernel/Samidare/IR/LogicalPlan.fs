@@ -475,6 +475,22 @@ module internal LogicalPlanOps =
         | DistinctKeep.Any -> "Any"
         | DistinctKeep.None -> "None"
 
+    let private asofKindName (how: AsofKind) : string =
+        match how with
+        | AsofKind.Inner -> "Inner"
+        | AsofKind.Left -> "Left"
+        | AsofKind.Right -> "Right"
+        | AsofKind.Full -> "Full"
+        | AsofKind.Semi -> "Semi"
+        | AsofKind.Anti -> "Anti"
+
+    let private asofToleranceText (tolerance: AsofTolerance) : string =
+        match tolerance with
+        | AsofTolerance.Duration span -> span.ToString("c", System.Globalization.CultureInfo.InvariantCulture)
+        | AsofTolerance.Integer value -> value.ToString(System.Globalization.CultureInfo.InvariantCulture)
+        | AsofTolerance.Float value -> value.ToString("R", System.Globalization.CultureInfo.InvariantCulture)
+        | AsofTolerance.BackendText text -> "\"" + text + "\""
+
     let private asofStrategyName (strategy: AsofStrategy) : string =
         match strategy with
         | AsofStrategy.Backward -> "Backward"
@@ -681,7 +697,13 @@ module internal LogicalPlanOps =
                     let orderStr = if joinOrdered then "" else " unordered"
                     $"Join: how={joinKindName how} suffix={optional quoted sfx} leftOn=[{lStr}] rightOn=[{rStr}]{nullsStr}{orderStr}"
                 | LogicalPlan.JoinAsOf(_, _, spec) ->
-                    $"JoinAsOf: strategy={asofStrategyName spec.Strategy} leftOn={formatScalar spec.LeftOn} rightOn={formatScalar spec.RightOn}"
+                    let keys (by: ScalarExpr list) = by |> List.map formatScalar |> String.concat ", "
+                    let byStr = if spec.LeftBy.IsEmpty then "" else $" leftBy=[{keys spec.LeftBy}] rightBy=[{keys spec.RightBy}]"
+                    let strictStr = if spec.AllowEq then "" else " strict"
+                    let toleranceStr = match spec.Tolerance with Some tolerance -> $" tolerance={asofToleranceText tolerance}" | None -> ""
+                    let inputsStr = if spec.InputsInOrder then " inputsInOrder" else ""
+                    let orderStr = if spec.MaintainOrder then "" else " unordered"
+                    $"JoinAsOf: how={asofKindName spec.How} strategy={asofStrategyName spec.Strategy} leftOn={formatScalar spec.LeftOn} rightOn={formatScalar spec.RightOn}{byStr}{strictStr}{toleranceStr}{inputsStr}{orderStr}"
                 | LogicalPlan.Lateral(_, scope, _, keepsUnmatched, sfx) -> $"Lateral: #{scope} keepsUnmatched={boolText keepsUnmatched} suffix={optional quoted sfx}"
                 | LogicalPlan.GroupBy(_, keys, aggs, having, ord) ->
                     let keyStr = keys |> List.map formatScalar |> String.concat ", "

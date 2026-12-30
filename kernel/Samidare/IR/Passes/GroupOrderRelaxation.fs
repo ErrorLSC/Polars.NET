@@ -320,6 +320,20 @@ module internal GroupOrderRelaxation =
                 | _ -> OrderNeed.Ordered
             LogicalPlan.Join(relax leftNeed left, relax (OrderNeed.SortedBy keys) right, leftOn, rightOn, how, suffix, coalescing, nullsEqual, true)
 
+        // As of a join: the left rows in their order (those of the right alone behind them, in the right's). The order of the right rows
+        // decides among those equal in all keys, whatever the join's own is worth.
+        | LogicalPlan.JoinAsOf(left, right, spec) when not spec.InputsInOrder ->
+            let keys = spec.RightOn :: spec.RightBy |> List.choose (function ScalarExpr.Column name -> Some name | _ -> None) |> Set.ofList
+            let givesRightRows = match spec.How with AsofKind.Right | AsofKind.Full -> true | _ -> false
+            let leftNeed =
+                match need with
+                | OrderNeed.SortedBy columns ->
+                    let own = (SchemaInference.inferPlanSchema left).ColumnNames |> Set.ofList
+                    OrderNeed.SortedBy(Set.intersect columns own)
+                | other -> other
+            let rightNeed = if givesRightRows && need <> OrderNeed.Unordered then OrderNeed.Ordered else OrderNeed.SortedBy keys
+            LogicalPlan.JoinAsOf(relax leftNeed left, relax rightNeed right, { spec with MaintainOrder = (need <> OrderNeed.Unordered) })
+
         // The join's order is observed: it keeps it (a pass may have cleared it on a plan where it was not).
         | LogicalPlan.Join(left, right, leftOn, rightOn, how, suffix, coalescing, nullsEqual, _) ->
             LogicalPlan.Join(relax OrderNeed.Ordered left, relax OrderNeed.Ordered right, leftOn, rightOn, how, suffix, coalescing, nullsEqual, true)
