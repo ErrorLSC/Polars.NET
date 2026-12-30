@@ -27,31 +27,31 @@ internal static unsafe partial class TextBlocks
     /// </summary>
     public static ColumnBlock Shown(in ColumnBlock values, IArrowType type, BlockScratch scratch, TextRoom? room = null) => type switch
     {
-        BooleanType => Truths(values, scratch),
-        Int8Type => EachShown<sbyte, Whole<sbyte>>(values, default, scratch, room),
-        UInt8Type => EachShown<byte, Whole<byte>>(values, default, scratch, room),
-        Int16Type => EachShown<short, Whole<short>>(values, default, scratch, room),
-        UInt16Type => EachShown<ushort, Whole<ushort>>(values, default, scratch, room),
-        Int32Type => EachShown<int, Whole<int>>(values, default, scratch, room),
-        UInt32Type => EachShown<uint, Whole<uint>>(values, default, scratch, room),
-        Int64Type => EachShown<long, Whole<long>>(values, default, scratch, room),
-        UInt64Type => EachShown<ulong, Whole<ulong>>(values, default, scratch, room),
-        HalfFloatType => EachShown<Half, Floating<Half>>(values, default, scratch, room),
-        FloatType => EachShown<float, Floating<float>>(values, default, scratch, room),
-        DoubleType => EachShown<double, Floating<double>>(values, default, scratch, room),
-        Decimal128Type { Scale: >= 0 } decimals => EachShown<Int128, Places>(values, new(decimals.Scale), scratch, room),
-        Date32Type => EachShown<int, Day>(values, default, scratch, room),
-        Time32Type time => EachShown<int, Clock<int>>(values, new(ArrowTypes.UnitsPerSecond(time.Unit)), scratch, room),
-        Time64Type time => EachShown<long, Clock<long>>(values, new(ArrowTypes.UnitsPerSecond(time.Unit)), scratch, room),
-        TimestampType { Timezone: null or "" } time => EachShown<long, Moment>(values, new(ArrowTypes.UnitsPerSecond(time.Unit)), scratch, room),
-        TimestampType { Timezone: { } zone } time when TimeZoneOffsets.For(zone) is { } offsets => EachShown<long, Instant>(values, new(offsets, ArrowTypes.UnitsPerSecond(time.Unit)), scratch, room),
+        BooleanType => MapKernel.Run(values, StorageType.Bit, new EachTruth(), scratch, out _),
+        Int8Type => Shown<sbyte, Whole<sbyte>>(values, default, scratch, room),
+        UInt8Type => Shown<byte, Whole<byte>>(values, default, scratch, room),
+        Int16Type => Shown<short, Whole<short>>(values, default, scratch, room),
+        UInt16Type => Shown<ushort, Whole<ushort>>(values, default, scratch, room),
+        Int32Type => Shown<int, Whole<int>>(values, default, scratch, room),
+        UInt32Type => Shown<uint, Whole<uint>>(values, default, scratch, room),
+        Int64Type => Shown<long, Whole<long>>(values, default, scratch, room),
+        UInt64Type => Shown<ulong, Whole<ulong>>(values, default, scratch, room),
+        HalfFloatType => Shown<Half, Floating<Half>>(values, default, scratch, room),
+        FloatType => Shown<float, Floating<float>>(values, default, scratch, room),
+        DoubleType => Shown<double, Floating<double>>(values, default, scratch, room),
+        Decimal128Type { Scale: >= 0 } decimals => Shown<Int128, Places>(values, new(decimals.Scale), scratch, room),
+        Date32Type => Shown<int, Day>(values, default, scratch, room),
+        Time32Type time => Shown<int, Clock<int>>(values, new(ArrowTypes.UnitsPerSecond(time.Unit)), scratch, room),
+        Time64Type time => Shown<long, Clock<long>>(values, new(ArrowTypes.UnitsPerSecond(time.Unit)), scratch, room),
+        TimestampType { Timezone: null or "" } time => Shown<long, Moment>(values, new(ArrowTypes.UnitsPerSecond(time.Unit)), scratch, room),
+        TimestampType { Timezone: { } zone } time when TimeZoneOffsets.For(zone) is { } offsets => Shown<long, Instant>(values, new(offsets, ArrowTypes.UnitsPerSecond(time.Unit)), scratch, room),
         _ when ArrowTypes.IsUuid(type) => UuidsShown(values, 'D', scratch, room),
         _ => throw new ArgumentException($"{type.Name} values are not written as text."),
     };
 
     /// <summary>Times in <paramref name="unit"/> since 1970-01-01, written by <paramref name="format"/> (compiled for times without a zone).</summary>
     public static ColumnBlock TimesShown(in ColumnBlock times, TimeUnit unit, TemporalFormat format, BlockScratch scratch, TextRoom? room = null) =>
-        EachShown<long, Formatted>(times, new(format, ArrowTypes.UnitsPerSecond(unit)), scratch, room);
+        Shown<long, Formatted>(times, new(format, ArrowTypes.UnitsPerSecond(unit)), scratch, room);
 
     private readonly struct Formatted(TemporalFormat format, long perSecond) : IShow<long>
     {
@@ -65,28 +65,11 @@ internal static unsafe partial class TextBlocks
     }
 
     /// <summary>The time each string says by <paramref name="reader"/>, in microseconds since 1970-01-01: null where it says none.</summary>
-    public static ColumnBlock TimesOf(in ColumnBlock texts, TimeReader reader, BlockScratch scratch)
-    {
-        ColumnBlock flat = BlockKernels.Flatten(texts, StorageType.Views, scratch);
-        long* times = scratch.RentPointer<long>(flat.Length); // every row is written
-        ulong* valid = scratch.RentPointer<ulong>(Masks.Words(flat.Length));
-        new Span<ulong>(valid, Masks.Words(flat.Length)).Clear(); // set by OR
-        for (int row = 0; row < flat.Length; row++)
-        {
-            times[row] = 0;
-            if (IsValid(flat, row) && reader.TryRead(flat.Bytes(row), out times[row])) valid[row >> 6] |= 1UL << (row & 63);
-        }
-        return ColumnBlock.Flat(StorageType.Int64, times, valid, flat.Length);
-    }
+    public static ColumnBlock TimesOf(in ColumnBlock texts, TimeReader reader, BlockScratch scratch) => MapKernel.OrNull(texts, StorageType.Views, new EachRead<long, TimeRead>(new(reader)), scratch);
 
-    /// <summary>The text of a value.</summary>
-    private interface IShow<T> where T : unmanaged
+    private readonly struct TimeRead(TimeReader reader) : IRead<long>
     {
-        /// <summary>The most bytes a value takes.</summary>
-        int Most { get; }
-
-        /// <summary>Writes <paramref name="value"/> to the start of <paramref name="to"/> (<see cref="Most"/> bytes at least): the bytes written.</summary>
-        int Write(T value, Span<byte> to);
+        public bool TryRead(ReadOnlySpan<byte> text, out long value) => reader.TryRead(text, out value);
     }
 
     private readonly struct Whole<T> : IShow<T> where T : unmanaged, IBinaryInteger<T>
@@ -193,69 +176,23 @@ internal static unsafe partial class TextBlocks
         return at + digits;
     }
 
-    /// <summary>Each value shown: a constant once, the entries of a dictionary with fewer entries than rows once each.</summary>
-    private static ColumnBlock EachShown<T, TShow>(in ColumnBlock values, TShow show, BlockScratch scratch, TextRoom? room)
-        where T : unmanaged
-        where TShow : struct, IShow<T>
-    {
-        ColumnBlock given = values;
-        if (values.Encoding == BlockEncoding.Constant)
-        {
-            given.Length = 1;
-            return Constant(ShownOf<T, TShow>(given, show, scratch, null), values.Length);
-        }
-        if (values.Encoding != BlockEncoding.Dictionary || values.Entries->Length > values.Length) return ShownOf<T, TShow>(given, show, scratch, room);
-        given.Entries = scratch.RentPointer<ColumnBlock>(1);
-        *given.Entries = ShownOf<T, TShow>(*values.Entries, show, scratch, room);
-        given.Storage = StorageType.Views;
-        return BlockKernels.Flatten(given, StorageType.Views, scratch);
-    }
-
-    private static ColumnBlock ShownOf<T, TShow>(in ColumnBlock values, TShow show, BlockScratch scratch, TextRoom? shared)
-        where T : unmanaged
-        where TShow : struct, IShow<T>
-    {
-        ColumnBlock flat = BlockKernels.Flatten(values, StorageTypes.Of<T>(), scratch);
-        int valid = flat.Valid == null ? flat.Length : Masks.Count(flat.ValidWords);
-        ColumnBlock result = Written(flat.Length, (long)valid * show.Most, scratch, shared, out int used);
-        result.Valid = flat.Valid;
-        int room = (int)result.Buffers->Length;
-        byte* bytes = result.Buffers->Pointer;
-        UInt128* target = (UInt128*)result.Values;
-        T* source = (T*)flat.Values;
-        for (int row = 0; row < flat.Length; row++)
-        {
-            target[row] = default;
-            if (!IsValid(flat, row)) continue;
-            Span<byte> to = new(bytes + used, room - used);
-            int written = show.Write(source[row], to);
-            if (written > BytesTests.MaxInline)
-            {
-                SetLong((int*)(target + row), bytes, ref used, written);
-                continue;
-            }
-            to[..written].CopyTo(new((byte*)(target + row) + 4, written));
-            *(int*)(target + row) = written;
-        }
-        if (shared is not null) *result.Buffers = shared.End(used);
-        return result;
-    }
-
     // true and false, in the views themselves.
-    private static ColumnBlock Truths(in ColumnBlock values, BlockScratch scratch)
+    private readonly struct EachTruth : IBlockMap
     {
-        ColumnBlock flat = BlockKernels.Flatten(values, StorageType.Bit, scratch);
-        UInt128* target = scratch.RentPointer<UInt128>(flat.Length); // every row is written
-        ulong* bits = (ulong*)flat.Values;
-        for (int row = 0; row < flat.Length; row++)
+        public ColumnBlock Of(in ColumnBlock flat, ulong* rows, BlockScratch scratch, TextRoom? room, ref ulong* failed)
         {
-            target[row] = default;
-            if (!IsValid(flat, row)) continue;
-            ReadOnlySpan<byte> named = (bits[row >> 6] >> (row & 63) & 1) != 0 ? "true"u8 : "false"u8;
-            named.CopyTo(new((byte*)(target + row) + 4, named.Length));
-            *(int*)(target + row) = named.Length;
+            UInt128* target = scratch.RentPointer<UInt128>(flat.Length); // every row is written
+            ulong* bits = (ulong*)flat.Values;
+            for (int row = 0; row < flat.Length; row++)
+            {
+                target[row] = default;
+                if (!IsSet(rows, row)) continue;
+                ReadOnlySpan<byte> named = (bits[row >> 6] >> (row & 63) & 1) != 0 ? "true"u8 : "false"u8;
+                named.CopyTo(new((byte*)(target + row) + 4, named.Length));
+                *(int*)(target + row) = named.Length;
+            }
+            return ColumnBlock.Flat(StorageType.Views, target, flat.Valid, flat.Length);
         }
-        return ColumnBlock.Flat(StorageType.Views, target, flat.Valid, flat.Length);
     }
 
     /// <summary>
@@ -270,25 +207,25 @@ internal static unsafe partial class TextBlocks
     /// </summary>
     public static ColumnBlock Read(in ColumnBlock texts, IArrowType type, BlockScratch scratch, out ulong* failed) => type switch
     {
-        BooleanType => ReadTruths(texts, scratch, out failed),
-        Int8Type => ReadOf<sbyte, WholeRead<sbyte>>(texts, default, scratch, out failed),
-        UInt8Type => ReadOf<byte, WholeRead<byte>>(texts, default, scratch, out failed),
-        Int16Type => ReadOf<short, WholeRead<short>>(texts, default, scratch, out failed),
-        UInt16Type => ReadOf<ushort, WholeRead<ushort>>(texts, default, scratch, out failed),
-        Int32Type => ReadOf<int, WholeRead<int>>(texts, default, scratch, out failed),
-        UInt32Type => ReadOf<uint, WholeRead<uint>>(texts, default, scratch, out failed),
-        Int64Type => ReadOf<long, WholeRead<long>>(texts, default, scratch, out failed),
-        UInt64Type => ReadOf<ulong, WholeRead<ulong>>(texts, default, scratch, out failed),
-        FloatType => ReadOf<float, SingleRead>(texts, default, scratch, out failed),
-        DoubleType => ReadOf<double, DoubleRead>(texts, default, scratch, out failed),
-        Decimal128Type { Scale: >= 0 } decimals => ReadOf<Int128, PlacesRead>(texts, new(decimals.Precision, decimals.Scale), scratch, out failed),
-        Date32Type => ReadOf<int, DayRead>(texts, default, scratch, out failed),
-        Time32Type time => ReadOf<int, ClockRead<int>>(texts, new(1_000_000_000 / ArrowTypes.UnitsPerSecond(time.Unit)), scratch, out failed),
-        Time64Type time => ReadOf<long, ClockRead<long>>(texts, new(1_000_000_000 / ArrowTypes.UnitsPerSecond(time.Unit)), scratch, out failed),
-        TimestampType { Timezone: null or "" } time => ReadOf<long, MomentRead>(texts, new(1_000_000_000 / ArrowTypes.UnitsPerSecond(time.Unit)), scratch, out failed),
+        BooleanType => MapKernel.Run(texts, StorageType.Views, new EachTruthRead(), scratch, out failed),
+        Int8Type => Read<sbyte, WholeRead<sbyte>>(texts, default, scratch, out failed),
+        UInt8Type => Read<byte, WholeRead<byte>>(texts, default, scratch, out failed),
+        Int16Type => Read<short, WholeRead<short>>(texts, default, scratch, out failed),
+        UInt16Type => Read<ushort, WholeRead<ushort>>(texts, default, scratch, out failed),
+        Int32Type => Read<int, WholeRead<int>>(texts, default, scratch, out failed),
+        UInt32Type => Read<uint, WholeRead<uint>>(texts, default, scratch, out failed),
+        Int64Type => Read<long, WholeRead<long>>(texts, default, scratch, out failed),
+        UInt64Type => Read<ulong, WholeRead<ulong>>(texts, default, scratch, out failed),
+        FloatType => Read<float, SingleRead>(texts, default, scratch, out failed),
+        DoubleType => Read<double, DoubleRead>(texts, default, scratch, out failed),
+        Decimal128Type { Scale: >= 0 } decimals => Read<Int128, PlacesRead>(texts, new(decimals.Precision, decimals.Scale), scratch, out failed),
+        Date32Type => Read<int, DayRead>(texts, default, scratch, out failed),
+        Time32Type time => Read<int, ClockRead<int>>(texts, new(1_000_000_000 / ArrowTypes.UnitsPerSecond(time.Unit)), scratch, out failed),
+        Time64Type time => Read<long, ClockRead<long>>(texts, new(1_000_000_000 / ArrowTypes.UnitsPerSecond(time.Unit)), scratch, out failed),
+        TimestampType { Timezone: null or "" } time => Read<long, MomentRead>(texts, new(1_000_000_000 / ArrowTypes.UnitsPerSecond(time.Unit)), scratch, out failed),
         TimestampType { Timezone: { } zone } time when TimeZoneOffsets.For(zone) is { } offsets =>
-            ReadOf<long, InstantRead>(texts, new(offsets, 1_000_000_000 / ArrowTypes.UnitsPerSecond(time.Unit)), scratch, out failed),
-        _ when ArrowTypes.IsUuid(type) => ReadUuids(texts, scratch, out failed),
+            Read<long, InstantRead>(texts, new(offsets, 1_000_000_000 / ArrowTypes.UnitsPerSecond(time.Unit)), scratch, out failed),
+        _ when ArrowTypes.IsUuid(type) => MapKernel.Run(texts, StorageType.Views, new EachUuidRead(), scratch, out failed),
         _ => throw new ArgumentException($"{type.Name} values are not read from text."),
     };
 
@@ -298,21 +235,15 @@ internal static unsafe partial class TextBlocks
     /// </summary>
     public static ColumnBlock ReadDigits(in ColumnBlock texts, IntegerType type, BlockScratch scratch, out ulong* failed) => type switch
     {
-        Int8Type => ReadOf<sbyte, DigitsRead<sbyte>>(texts, default, scratch, out failed),
-        UInt8Type => ReadOf<byte, DigitsRead<byte>>(texts, default, scratch, out failed),
-        Int16Type => ReadOf<short, DigitsRead<short>>(texts, default, scratch, out failed),
-        UInt16Type => ReadOf<ushort, DigitsRead<ushort>>(texts, default, scratch, out failed),
-        Int32Type => ReadOf<int, DigitsRead<int>>(texts, default, scratch, out failed),
-        UInt32Type => ReadOf<uint, DigitsRead<uint>>(texts, default, scratch, out failed),
-        Int64Type => ReadOf<long, DigitsRead<long>>(texts, default, scratch, out failed),
-        _ => ReadOf<ulong, DigitsRead<ulong>>(texts, default, scratch, out failed),
+        Int8Type => Read<sbyte, DigitsRead<sbyte>>(texts, default, scratch, out failed),
+        UInt8Type => Read<byte, DigitsRead<byte>>(texts, default, scratch, out failed),
+        Int16Type => Read<short, DigitsRead<short>>(texts, default, scratch, out failed),
+        UInt16Type => Read<ushort, DigitsRead<ushort>>(texts, default, scratch, out failed),
+        Int32Type => Read<int, DigitsRead<int>>(texts, default, scratch, out failed),
+        UInt32Type => Read<uint, DigitsRead<uint>>(texts, default, scratch, out failed),
+        Int64Type => Read<long, DigitsRead<long>>(texts, default, scratch, out failed),
+        _ => Read<ulong, DigitsRead<ulong>>(texts, default, scratch, out failed),
     };
-
-    /// <summary>A value read from text.</summary>
-    private interface IRead<T> where T : unmanaged
-    {
-        bool TryRead(ReadOnlySpan<byte> text, out T value);
-    }
 
     /// <summary>Whether <paramref name="text"/> is digits behind an optional sign.</summary>
     private static bool IsDigits(ReadOnlySpan<byte> text)
@@ -412,21 +343,6 @@ internal static unsafe partial class TextBlocks
 
     private const long NanosPerDay = 86_400 * 1_000_000_000L;
 
-    private static ColumnBlock ReadOf<T, TRead>(in ColumnBlock texts, TRead read, BlockScratch scratch, out ulong* failed)
-        where T : unmanaged
-        where TRead : struct, IRead<T>
-    {
-        ColumnBlock flat = BlockKernels.Flatten(texts, StorageType.Views, scratch);
-        T* target = scratch.RentPointer<T>(flat.Length); // every row is written
-        failed = null;
-        for (int row = 0; row < flat.Length; row++)
-        {
-            target[row] = default;
-            if (IsValid(flat, row) && !read.TryRead(flat.Bytes(row), out target[row])) Fail(ref failed, row, flat.Length, scratch);
-        }
-        return ColumnBlock.Flat(StorageTypes.Of<T>(), target, flat.Valid, flat.Length);
-    }
-
     /// <summary>Whether <paramref name="text"/> names a truth (<c>true</c>, <c>t</c>, <c>yes</c>, <c>y</c>, <c>1</c>) or its opposite (<c>false</c>, <c>f</c>, <c>no</c>, <c>n</c>, <c>0</c>), in any case.</summary>
     public static bool TryReadTruth(ReadOnlySpan<byte> text, out bool value)
     {
@@ -436,29 +352,18 @@ internal static unsafe partial class TextBlocks
         static bool Named(ReadOnlySpan<byte> text, ReadOnlySpan<byte> name) => System.Text.Ascii.EqualsIgnoreCase(text, name);
     }
 
-    private static ColumnBlock ReadTruths(in ColumnBlock texts, BlockScratch scratch, out ulong* failed)
+    private readonly struct EachTruthRead : IBlockMap
     {
-        ColumnBlock flat = BlockKernels.Flatten(texts, StorageType.Views, scratch);
-        ulong* bits = scratch.RentPointer<ulong>(Masks.Words(flat.Length));
-        new Span<ulong>(bits, Masks.Words(flat.Length)).Clear(); // built by OR
-        failed = null;
-        for (int row = 0; row < flat.Length; row++)
+        public ColumnBlock Of(in ColumnBlock flat, ulong* rows, BlockScratch scratch, TextRoom? room, ref ulong* failed)
         {
-            if (!IsValid(flat, row)) continue;
-            if (!TryReadTruth(flat.Bytes(row), out bool value)) Fail(ref failed, row, flat.Length, scratch);
-            else if (value) bits[row >> 6] |= 1UL << (row & 63);
+            ulong* bits = Bits(flat.Length, scratch); // set by OR
+            for (int row = 0; row < flat.Length; row++)
+            {
+                if (!IsSet(rows, row)) continue;
+                if (!TryReadTruth(flat.Bytes(row), out bool value)) MapKernel.Fail(ref failed, row, flat.Length, scratch);
+                else if (value) bits[row >> 6] |= 1UL << (row & 63);
+            }
+            return ColumnBlock.Flat(StorageType.Bit, bits, flat.Valid, flat.Length);
         }
-        return ColumnBlock.Flat(StorageType.Bit, bits, flat.Valid, flat.Length);
-    }
-
-    [MethodImpl(MethodImplOptions.NoInlining)]
-    private static void Fail(ref ulong* failed, int row, int length, BlockScratch scratch)
-    {
-        if (failed == null)
-        {
-            failed = scratch.RentPointer<ulong>(Masks.Words(length));
-            new Span<ulong>(failed, Masks.Words(length)).Clear(); // built by OR
-        }
-        failed[row >> 6] |= 1UL << (row & 63);
     }
 }

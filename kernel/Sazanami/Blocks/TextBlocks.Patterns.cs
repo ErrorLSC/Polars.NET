@@ -31,149 +31,135 @@ internal static unsafe partial class TextBlocks
     }
 
     /// <summary>Whether each string has a match.</summary>
-    public static ColumnBlock Matched(in ColumnBlock texts, TextPattern.Reader reader, ReadOnlySpan<ulong> wanted, BlockScratch scratch)
+    public static ColumnBlock Matched(in ColumnBlock texts, TextPattern.Reader reader, ReadOnlySpan<ulong> wanted, BlockScratch scratch) => Tested(texts, new HasMatch(reader), wanted, scratch);
+
+    private readonly struct HasMatch(TextPattern.Reader reader) : ITest
     {
-        ColumnBlock flat = BlockKernels.Flatten(texts, StorageType.Views, scratch);
-        ulong* holds = Bits(flat.Length, scratch); // set by OR
-        for (int row = 0; row < flat.Length; row++)
+        public bool Is(ReadOnlySpan<byte> text)
         {
-            if (!IsValid(flat, row) || !NestedBlocks.Has(wanted, row)) continue;
-            ReadOnlySpan<byte> text = flat.Bytes(row);
             int at = 0;
-            bool does = reader.Pattern.Runs is { } runs ? runs.Next(text, ref at, out _) : reader.Pattern.Bytes is not null ? reader.Next(text, ref at, out _) : reader.MayMatch(text) && reader.IsMatch(reader.Read(text));
-            if (does) holds[row >> 6] |= 1UL << (row & 63);
+            return reader.Pattern.Runs is { } runs ? runs.Next(text, ref at, out _) : reader.Pattern.Bytes is not null ? reader.Next(text, ref at, out _) : reader.MayMatch(text) && reader.IsMatch(reader.Read(text));
         }
-        return ColumnBlock.Flat(StorageType.Bit, holds, flat.Valid, flat.Length);
     }
 
     /// <summary>How many matches each string has, one behind another, as UInt32.</summary>
-    public static ColumnBlock CountMatches(in ColumnBlock texts, TextPattern.Reader reader, ReadOnlySpan<ulong> wanted, BlockScratch scratch)
+    public static ColumnBlock CountMatches(in ColumnBlock texts, TextPattern.Reader reader, ReadOnlySpan<ulong> wanted, BlockScratch scratch) => Read<uint, MatchCount>(texts, new(reader), scratch, out _, wanted);
+
+    private readonly struct MatchCount(TextPattern.Reader reader) : IRead<uint>
     {
-        ColumnBlock flat = BlockKernels.Flatten(texts, StorageType.Views, scratch);
-        uint* counts = scratch.RentPointer<uint>(flat.Length); // every row is written
-        for (int row = 0; row < flat.Length; row++)
+        public bool TryRead(ReadOnlySpan<byte> text, out uint value)
         {
-            counts[row] = 0;
-            if (!IsValid(flat, row) || !NestedBlocks.Has(wanted, row)) continue;
-            TextPattern.Matches matches = reader.Find(flat.Bytes(row));
-            while (matches.Next(out _, out _)) counts[row]++;
+            value = 0;
+            TextPattern.Matches matches = reader.Find(text);
+            while (matches.Next(out _, out _)) value++;
+            return true;
         }
-        return ColumnBlock.Flat(StorageType.UInt32, counts, flat.Valid, flat.Length);
     }
 
     /// <summary>The first match of each string, or what group <paramref name="group"/> captured of it (0: the whole); null where there is none, or the group took no part. Views of the same buffers.</summary>
-    public static ColumnBlock Extracted(in ColumnBlock texts, TextPattern.Reader reader, int group, ReadOnlySpan<ulong> wanted, BlockScratch scratch)
+    public static ColumnBlock Extracted(in ColumnBlock texts, TextPattern.Reader reader, int group, ReadOnlySpan<ulong> wanted, BlockScratch scratch) => Parts(texts, new FirstMatch(reader, group), scratch, wanted);
+
+    private readonly struct FirstMatch(TextPattern.Reader reader, int group) : IPart
     {
-        ColumnBlock flat = BlockKernels.Flatten(texts, StorageType.Views, scratch), result = flat;
-        UInt128* target = scratch.RentPointer<UInt128>(flat.Length); // every view is written
-        ulong* found = Bits(flat.Length, scratch); // set by OR
-        for (int row = 0; row < flat.Length; row++)
+        public static bool MayLack => true;
+
+        public (int From, int Length) Of(ReadOnlySpan<byte> text, int row)
         {
-            target[row] = default;
-            if (!IsValid(flat, row) || !NestedBlocks.Has(wanted, row)) continue;
-            ReadOnlySpan<byte> text = flat.Bytes(row);
-            int from, end;
-            if (reader.Pattern.IsWhole(group))
-            {
-                if (!reader.Find(text).Next(out from, out end)) continue;
-            }
-            else if (reader.Pattern.Bytes is not null)
+            if (reader.Pattern.IsWhole(group)) return reader.Find(text).Next(out int from, out int end) ? (from, end - from) : (0, -1);
+            if (reader.Pattern.Bytes is not null)
             {
                 int at = 0;
-                if (!reader.Next(text, ref at, out ReadOnlySpan<int> places) || places[2 * group] < 0) continue;
-                (from, end) = (places[2 * group], places[2 * group + 1]);
+                return reader.Next(text, ref at, out ReadOnlySpan<int> places) && places[2 * group] >= 0 ? (places[2 * group], places[2 * group + 1] - places[2 * group]) : (0, -1);
             }
-            else
-            {
-                if (!reader.MayMatch(text)) continue;
-                ReadOnlySpan<char> units = reader.Read(text);
-                Group captured = reader.First(units).Groups[group];
-                if (!captured.Success) continue;
-                (from, end) = (reader.ByteOf(units, captured.Index), reader.ByteOf(units, captured.Index + captured.Length));
-            }
-            SetPart(target + row, flat, row, from, end - from);
-            found[row >> 6] |= 1UL << (row & 63);
+            if (!reader.MayMatch(text)) return (0, -1);
+            ReadOnlySpan<char> units = reader.Read(text);
+            Group captured = reader.First(units).Groups[group];
+            if (!captured.Success) return (0, -1);
+            int start = reader.ByteOf(units, captured.Index);
+            return (start, reader.ByteOf(units, captured.Index + captured.Length) - start);
         }
-        result.Values = target;
-        result.Valid = found;
-        return result;
     }
 
     /// <summary>
     /// Each string with its matches, <paramref name="most"/> of them at most, replaced by <paramref name="replacement"/>: a text, or with
     /// <paramref name="isPlain"/> false one that names groups as .NET's does (<c>$1</c>, <c>${name}</c>, <c>$$</c>).
     /// </summary>
-    public static ColumnBlock Replaced(in ColumnBlock texts, PatternWork work, string replacement, bool isPlain, int most, ReadOnlySpan<ulong> wanted, BlockScratch scratch)
+    public static ColumnBlock Replaced(in ColumnBlock texts, PatternWork work, string replacement, bool isPlain, int most, ReadOnlySpan<ulong> wanted, BlockScratch scratch) =>
+        MapKernel.Run(texts, StorageType.Views, new EachReplaced(work, replacement, isPlain, most), scratch, out _, work.Room, wanted);
+
+    private readonly struct EachReplaced(PatternWork work, string replacement, bool isPlain, int most) : IBlockMap
     {
-        ColumnBlock flat = BlockKernels.Flatten(texts, StorageType.Views, scratch);
-        TextPattern.Reader reader = work.Reader;
-        NativeBufferWriter made = work.Made;
-        made.ResetWrittenCount();
-        byte[] put = isPlain ? Encoding.UTF8.GetBytes(replacement) : [];
-        (byte[] Text, int Group)[]? pieces = isPlain ? null : PiecesOf(replacement, reader.Pattern.Groups);
-        // Those with a match are made one behind another first; where each lies, -1 the ones that stay as they are.
-        int* starts = scratch.RentPointer<int>(flat.Length), lengths = scratch.RentPointer<int>(flat.Length);
-        for (int row = 0; row < flat.Length; row++)
+        public ColumnBlock Of(in ColumnBlock flat, ulong* rows, BlockScratch scratch, TextRoom? room, ref ulong* failed)
         {
-            starts[row] = -1;
-            if (!IsValid(flat, row) || !NestedBlocks.Has(wanted, row)) continue;
-            ReadOnlySpan<byte> text = flat.Bytes(row);
-            int start = made.WrittenCount, done = 0, left = most;
-            if (isPlain)
+            TextPattern.Reader reader = work.Reader;
+            NativeBufferWriter made = work.Made;
+            made.ResetWrittenCount();
+            byte[] put = isPlain ? Encoding.UTF8.GetBytes(replacement) : [];
+            (byte[] Text, int Group)[]? pieces = isPlain ? null : PiecesOf(replacement, reader.Pattern.Groups);
+            // Those with a match are made one behind another first; where each lies, -1 the ones that stay as they are.
+            int* starts = scratch.RentPointer<int>(flat.Length), lengths = scratch.RentPointer<int>(flat.Length);
+            for (int row = 0; row < flat.Length; row++)
             {
-                TextPattern.Matches matches = reader.Find(text);
-                while (left > 0 && matches.Next(out int from, out int end))
+                starts[row] = -1;
+                if (!IsSet(rows, row)) continue;
+                ReadOnlySpan<byte> text = flat.Bytes(row);
+                int start = made.WrittenCount, done = 0, left = most;
+                if (isPlain)
                 {
-                    left--;
-                    made.Write(text[done..from]);
-                    made.Write(put);
-                    done = end;
-                }
-            }
-            else if (pieces is not null && reader.Pattern.Bytes is not null)
-            {
-                for (int at = 0; left > 0 && reader.Next(text, ref at, out ReadOnlySpan<int> places); left--)
-                {
-                    made.Write(text[done..places[0]]);
-                    foreach (var (plain, group) in pieces)
+                    TextPattern.Matches matches = reader.Find(text);
+                    while (left > 0 && matches.Next(out int from, out int end))
                     {
-                        made.Write(plain);
-                        if (group >= 0 && places[2 * group] >= 0) made.Write(text[places[2 * group]..places[2 * group + 1]]);
+                        left--;
+                        made.Write(text[done..from]);
+                        made.Write(put);
+                        done = end;
                     }
-                    done = places[1];
                 }
-            }
-            else
-            {
-                if (!reader.MayMatch(text)) continue;
-                ReadOnlySpan<char> units = reader.Read(text);
-                for (Match match = reader.First(units); match.Success && left > 0; match = match.NextMatch(), left--)
+                else if (pieces is not null && reader.Pattern.Bytes is not null)
                 {
-                    int from = reader.ByteOf(units, match.Index);
-                    made.Write(text[done..from]);
-                    if (pieces is not null)
+                    for (int at = 0; left > 0 && reader.Next(text, ref at, out ReadOnlySpan<int> places); left--)
                     {
+                        made.Write(text[done..places[0]]);
                         foreach (var (plain, group) in pieces)
                         {
                             made.Write(plain);
-                            if (group < 0 || match.Groups[group] is not { Success: true } captured) continue;
-                            int at = reader.ByteOf(units, captured.Index);
-                            made.Write(text[at..reader.ByteOf(units, captured.Index + captured.Length)]);
+                            if (group >= 0 && places[2 * group] >= 0) made.Write(text[places[2 * group]..places[2 * group + 1]]);
                         }
+                        done = places[1];
                     }
-                    else
-                    {
-                        string result = match.Result(replacement);
-                        made.Advance(Encoding.UTF8.GetBytes(result, made.GetSpan(Encoding.UTF8.GetMaxByteCount(result.Length))));
-                    }
-                    done = reader.ByteOf(units, match.Index + match.Length);
                 }
+                else
+                {
+                    if (!reader.MayMatch(text)) continue;
+                    ReadOnlySpan<char> units = reader.Read(text);
+                    for (Match match = reader.First(units); match.Success && left > 0; match = match.NextMatch(), left--)
+                    {
+                        int from = reader.ByteOf(units, match.Index);
+                        made.Write(text[done..from]);
+                        if (pieces is not null)
+                        {
+                            foreach (var (plain, group) in pieces)
+                            {
+                                made.Write(plain);
+                                if (group < 0 || match.Groups[group] is not { Success: true } captured) continue;
+                                int at = reader.ByteOf(units, captured.Index);
+                                made.Write(text[at..reader.ByteOf(units, captured.Index + captured.Length)]);
+                            }
+                        }
+                        else
+                        {
+                            string result = match.Result(replacement);
+                            made.Advance(Encoding.UTF8.GetBytes(result, made.GetSpan(Encoding.UTF8.GetMaxByteCount(result.Length))));
+                        }
+                        done = reader.ByteOf(units, match.Index + match.Length);
+                    }
+                }
+                if (done == 0 && made.WrittenCount == start && left == most) continue;
+                made.Write(text[done..]);
+                (starts[row], lengths[row]) = (start, made.WrittenCount - start);
             }
-            if (done == 0 && made.WrittenCount == start && left == most) continue;
-            made.Write(text[done..]);
-            (starts[row], lengths[row]) = (start, made.WrittenCount - start);
+            return RewrittenByRow(flat, new MadeBefore(made.WrittenSpan, starts, lengths), rows, scratch, room);
         }
-        return Rewritten(flat, new MadeBefore(made.WrittenSpan, starts, lengths), scratch, work.Room);
     }
 
     // A replacement as texts and the group behind each (-1: none), where it names groups by number alone (`$1`, `${1}`, and `$$`); null for any other.
@@ -323,7 +309,7 @@ internal static unsafe partial class TextBlocks
         ColumnBlock flat = Flattened(texts, separators.Length, scratch), between = Flattened(separators, texts.Length, scratch), many = BlockKernels.Flatten(numbers, StorageType.Int64, scratch);
         flat.Valid = BlockKernels.ValidInBoth(flat, between, scratch);
         flat.Valid = BlockKernels.ValidInBoth(flat, many, scratch);
-        return Parts(flat, new NumberedPart(between, (long*)many.Values, upTo), scratch);
+        return PartsByRow(flat, new NumberedPart(between, (long*)many.Values, upTo), scratch);
     }
 
     private readonly struct NumberedPart(ColumnBlock separators, long* numbers, bool upTo) : IPart
@@ -475,15 +461,11 @@ internal static unsafe partial class TextBlocks
     }
 
     /// <summary>Whether each string is of the shape of a LIKE pattern: its bytes, any one character and any text (<see cref="LikePattern"/>).</summary>
-    public static ColumnBlock Like(in ColumnBlock texts, LikePattern pattern, ReadOnlySpan<ulong> wanted, BlockScratch scratch)
+    public static ColumnBlock Like(in ColumnBlock texts, LikePattern pattern, ReadOnlySpan<ulong> wanted, BlockScratch scratch) => Tested(texts, new IsLike(pattern), wanted, scratch);
+
+    private readonly struct IsLike(LikePattern pattern) : ITest
     {
-        ColumnBlock flat = BlockKernels.Flatten(texts, StorageType.Views, scratch);
-        ulong* holds = Bits(flat.Length, scratch); // set by OR
-        for (int row = 0; row < flat.Length; row++)
-        {
-            if (IsValid(flat, row) && NestedBlocks.Has(wanted, row) && pattern.Matches(flat.Bytes(row))) holds[row >> 6] |= 1UL << (row & 63);
-        }
-        return ColumnBlock.Flat(StorageType.Bit, holds, flat.Valid, flat.Length);
+        public bool Is(ReadOnlySpan<byte> text) => pattern.Matches(text);
     }
 
     private static ulong* Bits(int rows, BlockScratch scratch)

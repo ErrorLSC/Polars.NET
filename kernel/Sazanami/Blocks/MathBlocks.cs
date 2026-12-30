@@ -44,40 +44,46 @@ internal enum MathFunction2 : byte
 /// </summary>
 internal static unsafe class MathBlocks
 {
-    public static ColumnBlock Map<T>(in ColumnBlock block, MathFunction function, BlockScratch scratch) where T : unmanaged, IBinaryFloatingPointIeee754<T>
-    {
-        ColumnBlock flat = BlockKernels.Flatten(block, StorageTypes.Of<T>(), scratch);
-        int length = flat.Length;
-        T* target = scratch.RentPointer<T>(length); // every value is written
-        ReadOnlySpan<T> values = flat.As<T>();
-        Span<T> results = new(target, length);
-        switch (function)
-        {
-            case MathFunction.Floor: TensorPrimitives.Floor(values, results); break;
-            case MathFunction.Ceiling: TensorPrimitives.Ceiling(values, results); break;
-            case MathFunction.Truncate: TensorPrimitives.Truncate(values, results); break;
-            case MathFunction.Sqrt: TensorPrimitives.Sqrt(values, results); break;
-            case MathFunction.Cbrt: Each<Cbrt>(values, results); break;
-            case MathFunction.Exp: Each<Exp>(values, results); break;
-            case MathFunction.Log: Each<Log>(values, results); break;
-            case MathFunction.Log2: Each<Log2>(values, results); break;
-            case MathFunction.Log10: Each<Log10>(values, results); break;
-            case MathFunction.Sin: Each<Sin>(values, results); break;
-            case MathFunction.Cos: Each<Cos>(values, results); break;
-            case MathFunction.Tan: Each<Tan>(values, results); break;
-            case MathFunction.Asin: Each<Asin>(values, results); break;
-            case MathFunction.Acos: Each<Acos>(values, results); break;
-            case MathFunction.Atan: Each<Atan>(values, results); break;
-            case MathFunction.Sinh: Each<Sinh>(values, results); break;
-            case MathFunction.Cosh: Each<Cosh>(values, results); break;
-            case MathFunction.Tanh: Each<Tanh>(values, results); break;
-            default: throw new ArgumentOutOfRangeException(nameof(function));
-        }
-        return ColumnBlock.Flat(StorageTypes.Of<T>(), target, flat.Valid, length);
+    public static ColumnBlock Map<T>(in ColumnBlock block, MathFunction function, BlockScratch scratch) where T : unmanaged, IBinaryFloatingPointIeee754<T> =>
+        MapKernel.Run(block, StorageTypes.Of<T>(), new EachOf<T>(function), scratch, out _);
 
-        static void Each<TOp>(ReadOnlySpan<T> values, Span<T> results) where TOp : struct, IOne
+    // (A null's number is computed too: it costs less than to ask.)
+    private readonly struct EachOf<T>(MathFunction function) : IBlockMap where T : unmanaged, IBinaryFloatingPointIeee754<T>
+    {
+        public ColumnBlock Of(in ColumnBlock flat, ulong* rows, BlockScratch scratch, TextRoom? room, ref ulong* failed)
         {
-            for (int i = 0; i < values.Length; i++) results[i] = TOp.Of(values[i]);
+            int length = flat.Length;
+            T* target = scratch.RentPointer<T>(length); // every value is written
+            ReadOnlySpan<T> values = flat.As<T>();
+            Span<T> results = new(target, length);
+            switch (function)
+            {
+                case MathFunction.Floor: TensorPrimitives.Floor(values, results); break;
+                case MathFunction.Ceiling: TensorPrimitives.Ceiling(values, results); break;
+                case MathFunction.Truncate: TensorPrimitives.Truncate(values, results); break;
+                case MathFunction.Sqrt: TensorPrimitives.Sqrt(values, results); break;
+                case MathFunction.Cbrt: Each<Cbrt>(values, results); break;
+                case MathFunction.Exp: Each<Exp>(values, results); break;
+                case MathFunction.Log: Each<Log>(values, results); break;
+                case MathFunction.Log2: Each<Log2>(values, results); break;
+                case MathFunction.Log10: Each<Log10>(values, results); break;
+                case MathFunction.Sin: Each<Sin>(values, results); break;
+                case MathFunction.Cos: Each<Cos>(values, results); break;
+                case MathFunction.Tan: Each<Tan>(values, results); break;
+                case MathFunction.Asin: Each<Asin>(values, results); break;
+                case MathFunction.Acos: Each<Acos>(values, results); break;
+                case MathFunction.Atan: Each<Atan>(values, results); break;
+                case MathFunction.Sinh: Each<Sinh>(values, results); break;
+                case MathFunction.Cosh: Each<Cosh>(values, results); break;
+                case MathFunction.Tanh: Each<Tanh>(values, results); break;
+                default: throw new ArgumentOutOfRangeException(nameof(function));
+            }
+            return ColumnBlock.Flat(StorageTypes.Of<T>(), target, flat.Valid, length);
+
+            static void Each<TOp>(ReadOnlySpan<T> values, Span<T> results) where TOp : struct, IOne
+            {
+                for (int i = 0; i < values.Length; i++) results[i] = TOp.Of(values[i]);
+            }
         }
     }
 

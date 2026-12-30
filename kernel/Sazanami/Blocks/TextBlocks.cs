@@ -65,20 +65,25 @@ internal static unsafe partial class TextBlocks
     /// Where the first <paramref name="search"/> (some bytes) of each string starts, counted in characters (code
     /// points) from 1: 0 where it has none, 1 for no bytes. As Int64.
     /// </summary>
-    public static ColumnBlock Positions(in ColumnBlock texts, ReadOnlyMemory<byte> search, BlockScratch scratch)
+    public static ColumnBlock Positions(in ColumnBlock texts, ReadOnlyMemory<byte> search, BlockScratch scratch) => MapKernel.Run(texts, StorageType.Views, new EachPosition(search), scratch, out _);
+
+    private readonly struct EachPosition(ReadOnlyMemory<byte> search) : IBlockMap
     {
-        ColumnBlock flat = BlockKernels.Flatten(texts, StorageType.Views, scratch);
-        long* places = scratch.RentPointer<long>(flat.Length); // every row is written
-        ReadOnlySpan<byte> wanted = search.Span;
-        for (int row = 0; row < flat.Length; row++)
+        public ColumnBlock Of(in ColumnBlock given, ulong* rows, BlockScratch scratch, TextRoom? room, ref ulong* failed)
         {
-            places[row] = 0;
-            if (!IsValid(flat, row)) continue;
-            ReadOnlySpan<byte> text = flat.Bytes(row);
-            int at = text.IndexOf(wanted);
-            if (at >= 0) places[row] = Utf8Text.CodePoints(text[..at]) + 1;
+            ColumnBlock flat = given;
+            long* places = scratch.RentPointer<long>(flat.Length); // every row is written
+            ReadOnlySpan<byte> wanted = search.Span; // (once: a Memory is asked what it is each time)
+            for (int row = 0; row < flat.Length; row++)
+            {
+                places[row] = 0;
+                if (!IsSet(rows, row)) continue;
+                ReadOnlySpan<byte> text = flat.Bytes(row);
+                int at = text.IndexOf(wanted);
+                if (at >= 0) places[row] = Utf8Text.CodePoints(text[..at]) + 1;
+            }
+            return ColumnBlock.Flat(StorageType.Int64, places, flat.Valid, flat.Length);
         }
-        return ColumnBlock.Flat(StorageType.Int64, places, flat.Valid, flat.Length);
     }
 
     private readonly struct SplitPart(ReadOnlyMemory<byte> separator, long number) : IPart
@@ -95,12 +100,6 @@ internal static unsafe partial class TextBlocks
                 from += end + between.Length;
             }
         }
-    }
-
-    /// <summary>A part of a string: where it starts and how many bytes it has.</summary>
-    private interface IPart
-    {
-        (int From, int Length) Of(ReadOnlySpan<byte> text, int row);
     }
 
     private readonly struct CharacterRange(long start, long count) : IPart
@@ -136,25 +135,6 @@ internal static unsafe partial class TextBlocks
         private bool Has(Rune character) => characters is null ? Rune.IsWhiteSpace(character) : Array.IndexOf(characters, character) >= 0;
     }
 
-    private static ColumnBlock Parts<TPart>(in ColumnBlock texts, TPart part, BlockScratch scratch) where TPart : struct, IPart
-    {
-        ColumnBlock flat = BlockKernels.Flatten(texts, StorageType.Views, scratch);
-        ColumnBlock result = flat;
-        UInt128* target = scratch.RentPointer<UInt128>(flat.Length); // every view is written
-        result.Values = target;
-        for (int row = 0; row < flat.Length; row++)
-        {
-            if (flat.Valid != null && (flat.Valid[row >> 6] >> (row & 63) & 1) == 0)
-            {
-                target[row] = default;
-                continue;
-            }
-            var (from, length) = part.Of(flat.Bytes(row), row);
-            SetPart(target + row, flat, row, from, length);
-        }
-        return result;
-    }
-
     // The view of some bytes of a string among flat ones, over the same buffers.
     private static void SetPart(UInt128* target, in ColumnBlock flat, int row, int from, int length)
     {
@@ -173,23 +153,30 @@ internal static unsafe partial class TextBlocks
     }
 
     /// <summary>The characters (code points) of each string, or its bytes, as UInt32.</summary>
-    public static ColumnBlock Lengths(in ColumnBlock texts, bool bytes, BlockScratch scratch)
+    public static ColumnBlock Lengths(in ColumnBlock texts, bool bytes, BlockScratch scratch) => MapKernel.Run(texts, StorageType.Views, new EachLength(bytes), scratch, out _);
+
+    private readonly struct EachLength(bool bytes) : IBlockMap
     {
-        ColumnBlock flat = BlockKernels.Flatten(texts, StorageType.Views, scratch);
-        uint* lengths = scratch.RentPointer<uint>(flat.Length); // every row is written
-        for (int row = 0; row < flat.Length; row++)
+        public ColumnBlock Of(in ColumnBlock given, ulong* rows, BlockScratch scratch, TextRoom? room, ref ulong* failed)
         {
-            int length = ((int*)flat.Values)[(long)row * 4];
-            if (bytes || length > BytesTests.MaxInline)
+            ColumnBlock flat = given;
+            bool inBytes = bytes;
+            int count = flat.Length;
+            uint* lengths = scratch.RentPointer<uint>(count); // every row is written
+            for (int row = 0; row < count; row++)
             {
-                lengths[row] = !IsValid(flat, row) ? 0 : bytes ? (uint)length : (uint)Utf8Text.CodePoints(flat.Bytes(row));
-                continue;
+                int length = ((int*)flat.Values)[(long)row * 4];
+                if (inBytes || length > BytesTests.MaxInline)
+                {
+                    lengths[row] = !IsSet(rows, row) ? 0 : inBytes ? (uint)length : (uint)Utf8Text.CodePoints(flat.Bytes(row));
+                    continue;
+                }
+                // The bytes of a short one are in its view, zeros behind them: those that continue a character counted at once. (A null's view may be anything: its length is not read.)
+                ulong* view = (ulong*)flat.Values + 2L * row;
+                lengths[row] = (uint)(length - Utf8Text.Continuing(view[0] >> 32) - Utf8Text.Continuing(view[1]));
             }
-            // The bytes of a short one are in its view, zeros behind them: those that continue a character counted at once. (A null's view may be anything: its length is not read.)
-            ulong* view = (ulong*)flat.Values + 2L * row;
-            lengths[row] = (uint)(length - Utf8Text.Continuing(view[0] >> 32) - Utf8Text.Continuing(view[1]));
+            return ColumnBlock.Flat(StorageType.UInt32, lengths, flat.Valid, flat.Length);
         }
-        return ColumnBlock.Flat(StorageType.UInt32, lengths, flat.Valid, flat.Length);
     }
 
     /// <summary>
@@ -199,14 +186,14 @@ internal static unsafe partial class TextBlocks
     public static ColumnBlock Replaced(in ColumnBlock texts, ReadOnlyMemory<byte> search, ReadOnlyMemory<byte> replacement, BlockScratch scratch, TextRoom? room = null)
     {
         if (search.IsEmpty) throw new ArgumentException("Nothing to search for.", nameof(search));
-        return EachRewritten(texts, new Replace(search, replacement), scratch, room);
+        return Rewritten(texts, new Replace(search, replacement), scratch, room);
     }
 
     /// <summary>
     /// Each string with its characters in the opposite order: the characters a reader sees (grapheme clusters, as
     /// <see cref="StringInfo"/> has them: a letter stays with its accents). The units of bytes that are not UTF-8 are turned around as they come.
     /// </summary>
-    public static ColumnBlock Reversed(in ColumnBlock texts, BlockScratch scratch, TextRoom? room = null) => EachRewritten(texts, new Reverse(), scratch, room);
+    public static ColumnBlock Reversed(in ColumnBlock texts, BlockScratch scratch, TextRoom? room = null) => Rewritten(texts, new Reverse(), scratch, room);
 
     /// <summary>
     /// Each string of fewer than <paramref name="length"/> characters (code points) with <paramref name="pad"/> (one
@@ -215,17 +202,7 @@ internal static unsafe partial class TextBlocks
     public static ColumnBlock Padded(in ColumnBlock texts, int length, Rune pad, bool atStart, BlockScratch scratch, TextRoom? room = null)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(length);
-        return EachRewritten(texts, new Pad(length, pad, atStart), scratch, room);
-    }
-
-    /// <summary>A string made of another, that of a row.</summary>
-    private interface IRewrite
-    {
-        /// <summary>The most bytes what <paramref name="text"/> becomes has: no more than it takes, where that is far from the text's own (the room for a block is the sum).</summary>
-        int Most(ReadOnlySpan<byte> text, int row);
-
-        /// <summary>Writes what <paramref name="text"/> becomes to the start of <paramref name="to"/>: the bytes written.</summary>
-        int Write(ReadOnlySpan<byte> text, Span<byte> to, int row);
+        return Rewritten(texts, new Pad(length, pad, atStart), scratch, room);
     }
 
     private readonly struct Replace(ReadOnlyMemory<byte> search, ReadOnlyMemory<byte> replacement) : IRewrite
@@ -339,49 +316,6 @@ internal static unsafe partial class TextBlocks
             }
             return written;
         }
-    }
-
-    /// <summary>Each string rewritten: a constant once, the entries of a dictionary with fewer entries than rows once each.</summary>
-    private static ColumnBlock EachRewritten<TRewrite>(in ColumnBlock texts, TRewrite rewrite, BlockScratch scratch, TextRoom? room) where TRewrite : struct, IRewrite
-    {
-        ColumnBlock given = texts;
-        if (texts.Encoding == BlockEncoding.Constant)
-        {
-            given.Length = 1;
-            return Constant(Rewritten(given, rewrite, scratch, null), texts.Length);
-        }
-        if (texts.Encoding != BlockEncoding.Dictionary || texts.Entries->Length > texts.Length) return Rewritten(given, rewrite, scratch, room);
-        given.Entries = scratch.RentPointer<ColumnBlock>(1);
-        *given.Entries = Rewritten(*texts.Entries, rewrite, scratch, room);
-        return BlockKernels.Flatten(given, StorageType.Views, scratch);
-    }
-
-    private static ColumnBlock Rewritten<TRewrite>(in ColumnBlock texts, TRewrite rewrite, BlockScratch scratch, TextRoom? shared) where TRewrite : struct, IRewrite
-    {
-        ColumnBlock flat = BlockKernels.Flatten(texts, StorageType.Views, scratch);
-        long total = 0;
-        for (int row = 0; row < flat.Length; row++) total += IsValid(flat, row) ? rewrite.Most(flat.Bytes(row), row) : 0;
-        ColumnBlock result = Written(flat.Length, total, scratch, shared, out int used);
-        result.Valid = flat.Valid;
-        int room = (int)result.Buffers->Length;
-        byte* bytes = result.Buffers->Pointer;
-        UInt128* target = (UInt128*)result.Values;
-        for (int row = 0; row < flat.Length; row++)
-        {
-            target[row] = default;
-            if (!IsValid(flat, row)) continue;
-            Span<byte> to = new(bytes + used, room - used);
-            int written = rewrite.Write(flat.Bytes(row), to, row);
-            if (written > BytesTests.MaxInline)
-            {
-                SetLong((int*)(target + row), bytes, ref used, written);
-                continue;
-            }
-            to[..written].CopyTo(new((byte*)(target + row) + 4, written));
-            *(int*)(target + row) = written;
-        }
-        if (shared is not null) *result.Buffers = shared.End(used);
-        return result;
     }
 
     /// <summary>
@@ -645,61 +579,34 @@ internal static unsafe partial class TextBlocks
     public static ColumnBlock Cased(in ColumnBlock texts, bool lower, BlockScratch scratch, TextRoom? room = null) => Cased(texts, lower ? TextCase.Lower : TextCase.Upper, scratch, room);
 
     /// <summary>The same, or each character as .NET's comparison without case takes it (<see cref="TextCase.Folded"/>).</summary>
-    public static ColumnBlock Cased(in ColumnBlock texts, TextCase to, BlockScratch scratch, TextRoom? room = null)
-    {
-        ColumnBlock given = texts;
-        if (texts.Encoding == BlockEncoding.Constant)
-        {
-            given.Length = 1;
-            return Constant(Flat(given, to, scratch, null), texts.Length);
-        }
-        if (texts.Encoding != BlockEncoding.Dictionary || texts.Entries->Length > texts.Length) return Flat(given, to, scratch, room);
-        // Each entry once. The rows are given flat: a dictionary of other entries would want a number of its own for every block.
-        given.Entries = scratch.RentPointer<ColumnBlock>(1);
-        *given.Entries = Flat(*texts.Entries, to, scratch, room);
-        return BlockKernels.Flatten(given, StorageType.Views, scratch);
-    }
+    public static ColumnBlock Cased(in ColumnBlock texts, TextCase to, BlockScratch scratch, TextRoom? room = null) =>
+        MapKernel.Run(texts, StorageType.Views, new EachMade<Casing>(new(to)), scratch, out _, room);
 
-    private static ColumnBlock Flat(in ColumnBlock texts, TextCase wanted, BlockScratch scratch, TextRoom? shared)
+    private readonly struct Casing(TextCase wanted) : IMaker
     {
-        bool lower = wanted == TextCase.Lower;
-        ColumnBlock flat = BlockKernels.Flatten(texts, StorageType.Views, scratch);
-        long total = 0;
-        for (int row = 0; row < flat.Length; row++) total += IsValid(flat, row) ? ((int*)flat.Values)[(long)row * 4] : 0;
-        ColumnBlock result = Written(flat.Length, total + total / 2, scratch, shared, out int used); // of two bytes a character may become one of three
-        result.Valid = flat.Valid;
-        int room = (int)result.Buffers->Length;
-        byte* bytes = result.Buffers->Pointer;
-        UInt128* target = (UInt128*)result.Values;
-        Vector128<byte> first = Vector128.Create(lower ? (byte)'A' : (byte)'a'), last = Vector128.Create((byte)25), bit = Vector128.Create((byte)0x20);
-        for (int row = 0; row < flat.Length; row++)
+        public long Most(in ColumnBlock flat, ulong* rows)
         {
-            target[row] = default;
-            if (!IsValid(flat, row)) continue;
-            int length = ((int*)flat.Values)[(long)row * 4];
-            if (length <= BytesTests.MaxInline)
-            {
-                // The length before them is no letter, nor are the zeros behind them.
-                Vector128<byte> view = Vector128.Load((byte*)((UInt128*)flat.Values + row));
-                if (view.ExtractMostSignificantBits() == 0)
-                {
-                    (view ^ (Vector128.LessThanOrEqual(view - first, last) & bit)).Store((byte*)(target + row));
-                    continue;
-                }
-            }
-            ReadOnlySpan<byte> text = flat.Bytes(row);
-            Span<byte> to = new(bytes + used, room - used);
-            if ((lower ? Ascii.ToLower(text, to, out int written) : Ascii.ToUpper(text, to, out written)) != OperationStatus.Done) written = Characters(text, to, written, wanted);
-            if (written > BytesTests.MaxInline)
-            {
-                SetLong((int*)(target + row), bytes, ref used, written);
-                continue;
-            }
-            to[..written].CopyTo(new((byte*)(target + row) + 4, written));
-            *(int*)(target + row) = written;
+            long total = 0;
+            for (int row = 0; row < flat.Length; row++) total += IsSet(rows, row) ? ((int*)flat.Values)[(long)row * 4] : 0;
+            return total + total / 2; // of two bytes a character may become one of three
         }
-        if (shared is not null) *result.Buffers = shared.End(used);
-        return result;
+
+        // The length before them is no letter, nor are the zeros behind them.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public bool TryShort(in ColumnBlock flat, int row, UInt128* view)
+        {
+            Vector128<byte> text = Vector128.Load((byte*)((UInt128*)flat.Values + row));
+            if (text.AsInt32().ToScalar() > BytesTests.MaxInline || text.ExtractMostSignificantBits() != 0) return false;
+            Vector128<byte> first = Vector128.Create(wanted == TextCase.Lower ? (byte)'A' : (byte)'a');
+            (text ^ (Vector128.LessThanOrEqual(text - first, Vector128.Create((byte)25)) & Vector128.Create((byte)0x20))).Store((byte*)view);
+            return true;
+        }
+
+        public int Write(in ColumnBlock flat, int row, Span<byte> to)
+        {
+            ReadOnlySpan<byte> text = flat.Bytes(row);
+            return (wanted == TextCase.Lower ? Ascii.ToLower(text, to, out int written) : Ascii.ToUpper(text, to, out written)) == OperationStatus.Done ? written : Characters(text, to, written, wanted);
+        }
     }
 
     // The characters from `at` on, up to which there are as many bytes in both.

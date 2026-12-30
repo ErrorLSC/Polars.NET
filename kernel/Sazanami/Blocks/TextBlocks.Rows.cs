@@ -86,7 +86,7 @@ internal static unsafe partial class TextBlocks
             many = BlockKernels.Flatten(*counts, StorageType.Int64, scratch);
             flat.Valid = BlockKernels.ValidInBoth(flat, many, scratch);
         }
-        return Parts(flat, new RowRange((long*)from.Values, counts == null ? null : (long*)many.Values), scratch);
+        return PartsByRow(flat, new RowRange((long*)from.Values, counts == null ? null : (long*)many.Values), scratch);
     }
 
     private readonly struct RowRange(long* starts, long* counts) : IPart
@@ -115,7 +115,7 @@ internal static unsafe partial class TextBlocks
         ColumnBlock flat = Flattened(texts, search.Length, scratch), wanted = Flattened(search, texts.Length, scratch), put = Flattened(replacement, texts.Length, scratch);
         flat.Valid = BlockKernels.ValidInBoth(flat, wanted, scratch);
         flat.Valid = BlockKernels.ValidInBoth(flat, put, scratch);
-        return Rewritten(flat, new ReplaceByRow(wanted, put), scratch, room);
+        return RewrittenByRow(flat, new ReplaceByRow(wanted, put), flat.Valid, scratch, room);
     }
 
     private readonly struct ReplaceByRow(ColumnBlock search, ColumnBlock replacement) : IRewrite
@@ -136,7 +136,7 @@ internal static unsafe partial class TextBlocks
     {
         ColumnBlock flat = Flattened(texts, times.Length, scratch), many = BlockKernels.Flatten(times, StorageType.Int64, scratch);
         flat.Valid = BlockKernels.ValidInBoth(flat, many, scratch);
-        return Rewritten(flat, new Repeat((long*)many.Values), scratch, room);
+        return RewrittenByRow(flat, new Repeat((long*)many.Values), flat.Valid, scratch, room);
     }
 
     private readonly struct Repeat(long* times) : IRewrite
@@ -161,7 +161,7 @@ internal static unsafe partial class TextBlocks
     /// <summary>
     /// Each string with every character (code point) of <paramref name="characters"/> changed to the one that stands for it there, or left out.
     /// </summary>
-    public static ColumnBlock Translated(in ColumnBlock texts, Translation characters, BlockScratch scratch, TextRoom? room = null) => EachRewritten(texts, new Translate(characters), scratch, room);
+    public static ColumnBlock Translated(in ColumnBlock texts, Translation characters, BlockScratch scratch, TextRoom? room = null) => Rewritten(texts, new Translate(characters), scratch, room);
 
     /// <summary>
     /// What <see cref="Translated"/> changes characters to: each of the first string to the one at the same place of the second, or to none where that has fewer; of
@@ -221,41 +221,36 @@ internal static unsafe partial class TextBlocks
     }
 
     /// <summary>The first character (code point) of each string as its number, an Int32: null for an empty string.</summary>
-    public static ColumnBlock CodePoints(in ColumnBlock texts, BlockScratch scratch)
+    public static ColumnBlock CodePoints(in ColumnBlock texts, BlockScratch scratch) => MapKernel.OrNull(texts, StorageType.Views, new EachRead<int, FirstCharacter>(), scratch);
+
+    private readonly struct FirstCharacter : IRead<int>
     {
-        ColumnBlock flat = BlockKernels.Flatten(texts, StorageType.Views, scratch);
-        int rows = flat.Length;
-        int* codes = scratch.RentPointer<int>(rows); // every row is written
-        ulong* valid = scratch.RentPointer<ulong>(Masks.Words(rows));
-        new Span<ulong>(valid, Masks.Words(rows)).Clear(); // set by OR
-        for (int row = 0; row < rows; row++)
+        public bool TryRead(ReadOnlySpan<byte> text, out int value)
         {
-            codes[row] = 0;
-            if (!IsValid(flat, row) || flat.Bytes(row) is not { IsEmpty: false } text) continue;
             Rune.DecodeFromUtf8(text, out Rune first, out _);
-            codes[row] = first.Value;
-            valid[row >> 6] |= 1UL << (row & 63);
+            value = text.IsEmpty ? 0 : first.Value;
+            return !text.IsEmpty;
         }
-        return ColumnBlock.Flat(StorageType.Int32, codes, valid, rows);
     }
 
     /// <summary>The character of each number (Int64) as a string: null where Unicode has none of it (below 0, a surrogate, above 10FFFF).</summary>
-    public static ColumnBlock OfCodePoints(in ColumnBlock codes, BlockScratch scratch)
+    public static ColumnBlock OfCodePoints(in ColumnBlock codes, BlockScratch scratch) => MapKernel.OrNull(codes, StorageType.Int64, new EachCharacter(), scratch);
+
+    private readonly struct EachCharacter : IBlockMap
     {
-        ColumnBlock flat = BlockKernels.Flatten(codes, StorageType.Int64, scratch);
-        int rows = flat.Length;
-        UInt128* views = scratch.RentPointer<UInt128>(rows); // every view is written
-        ulong* valid = scratch.RentPointer<ulong>(Masks.Words(rows));
-        new Span<ulong>(valid, Masks.Words(rows)).Clear(); // set by OR
-        for (int row = 0; row < rows; row++)
+        public ColumnBlock Of(in ColumnBlock flat, ulong* rows, BlockScratch scratch, TextRoom? room, ref ulong* failed)
         {
-            views[row] = default;
-            long code = ((long*)flat.Values)[row];
-            if (!IsValid(flat, row) || code is < 0 or > 0x10FFFF || !Rune.TryCreate((int)code, out Rune character)) continue;
-            *(int*)(views + row) = character.EncodeToUtf8(new((byte*)(views + row) + 4, BytesTests.MaxInline));
-            valid[row >> 6] |= 1UL << (row & 63);
+            UInt128* views = scratch.RentPointer<UInt128>(flat.Length); // every view is written
+            for (int row = 0; row < flat.Length; row++)
+            {
+                views[row] = default;
+                if (!IsSet(rows, row)) continue;
+                long code = ((long*)flat.Values)[row];
+                if (code is < 0 or > 0x10FFFF || !Rune.TryCreate((int)code, out Rune character)) MapKernel.Fail(ref failed, row, flat.Length, scratch);
+                else *(int*)(views + row) = character.EncodeToUtf8(new((byte*)(views + row) + 4, BytesTests.MaxInline));
+            }
+            return ColumnBlock.Flat(StorageType.Views, views, flat.Valid, flat.Length);
         }
-        return ColumnBlock.Flat(StorageType.Views, views, valid, rows);
     }
 
     /// <summary>
@@ -327,5 +322,5 @@ internal static unsafe partial class TextBlocks
     private static ColumnBlock Flattened(in ColumnBlock texts, int rows, BlockScratch scratch) =>
         texts.Length == rows ? BlockKernels.Flatten(texts, StorageType.Views, scratch) : throw new ArgumentException($"Blocks of {texts.Length} and {rows} rows.");
 
-    private static bool IsSet(ulong* mask, int row) => mask == null || (mask[row >> 6] >> (row & 63) & 1) != 0;
+    private static bool IsSet(ulong* mask, int row) => MapKernel.IsSet(mask, row);
 }

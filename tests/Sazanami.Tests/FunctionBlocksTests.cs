@@ -418,7 +418,7 @@ public sealed unsafe class FunctionBlocksTests
         using Made one = new("2024-02-29 13:45");
         ColumnBlock days = TextBlocks.Read(one.Block(40), Date32Type.Default, scratch, out failed);
         Assert.True(failed == null);
-        Assert.Equal(Enumerable.Repeat(19782, 40), days.As<int>().ToArray());
+        Assert.Equal((BlockEncoding.Constant, 40, 19782), (days.Encoding, days.Length, days.As<int>()[0]));
         using Made none = new("maybe");
         TextBlocks.Read(none.Block(70), BooleanType.Default, scratch, out failed);
         Assert.Equal((ulong[])[ulong.MaxValue, 0b111111], new Span<ulong>(failed, 2).ToArray());
