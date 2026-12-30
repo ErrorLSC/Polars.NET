@@ -13,6 +13,8 @@ own; to number the distinct keys themselves (a grouping, a partitioned write) us
 | For each row of a block how many rows of the table have its key, and where | `JoinTable.Find`, with a `JoinTable.Memory` per thread |
 | The rows of the table that some row found, from a byte per key found | `JoinTable.Marked` |
 | Whether no key has two rows, the rows that have a key at all, the distinct keys | `IsUnique`, `Rows`, `Distinct` |
+| The rows of each key that has several, key by key (to put them in an order of your own) | `JoinTable.KeysWithSeveralRows`, by `KeyChunks` |
+| For each row of a block the one row of its key whose value (a time, say) is nearest to its own: an as-of join, with keys or without | `NearestRows`, with a `NearestRule` |
 | The rows found taken from a column | `Blocks/BlockKernels.Take` |
 | The pairs of rows (left, right) of two sides sorted by the keys, a buffer at a time | `MergePairs.Next`, with a `MergeKeys` per batch and one `MergeState` per join |
 | The left rows that are left once the right side has ended | `MergePairs.Rest` |
@@ -37,6 +39,9 @@ own; to number the distinct keys themselves (a grouping, a partitioned write) us
   doubles the table. The rows of a key keep their order.
 * **Searching** goes 256 rows at a time, loading in one loop and choosing in the next: a loop that does both waits for
   each load in turn. A small Bloom filter in front is asked while less than 70 % of a thread's last rows were found.
+* **The nearest row of a key** (`NearestRows`): the rows of each key in the order of their values, which lie beside them as numbers that sort as
+  they do, and a search that halves them, 256 rows at a time without a branch. Rows that ascend within their key as they come are not
+  sorted; without a key there is no table. Where the rows looked for ascend too, each search starts from the place of the one before.
 * **Rows are given by number**, never values: whoever joins takes the columns it needs.
 
 ## How the merge works

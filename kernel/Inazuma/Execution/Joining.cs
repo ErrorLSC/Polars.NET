@@ -11,15 +11,16 @@ namespace Kaminari.Inazuma.Execution;
 /// The rows of a join's build side, kept in order, and the table that finds them by <paramref name="keys"/>. Later stages
 /// probe it: at the end of a pipeline (<see cref="JoinProbe"/>), or in a step that keeps rows (<see cref="JoinStep"/>). The
 /// keys are compared as <paramref name="types"/>, both sides' (a key of nulls alone may have no type of its own). With
-/// <paramref name="marks"/> the probes leave behind which of the rows had a match.
+/// <paramref name="marks"/> the probes leave behind which of the rows had a match. With <paramref name="nearest"/> a row finds one of its
+/// key's at most, the nearest by that column, and there may be no keys.
 /// </summary>
-internal sealed class JoinSink(KeptColumn[] columns, KeptColumn[] keys, IArrowType[] types, bool nullsEqual, bool marks, IReadOnlySet<int>? read = null) : StageSink
+internal sealed class JoinSink(KeptColumn[] columns, KeptColumn[] keys, IArrowType[] types, bool nullsEqual, bool marks, (KeptColumn On, NearestRule Rule)? nearest = null, IReadOnlySet<int>? read = null) : StageSink
 {
-    private readonly KeptColumn[] _inputs = [.. columns.Where((_, c) => read?.Contains(c) == true).Concat(keys).DistinctBy(static c => c.Register)];
+    private readonly KeptColumn[] _inputs = [.. columns.Where((_, c) => read?.Contains(c) == true).Concat(keys).Concat(nearest is var (on, _) ? (KeptColumn[])[on] : []).DistinctBy(static c => c.Register)];
 
     public override int[] Inputs => field ??= KeptColumns.Registers(_inputs);
 
-    public override StageSink Pruned(IReadOnlySet<int> read) => new JoinSink(columns, keys, types, nullsEqual, marks, read);
+    public override StageSink Pruned(IReadOnlySet<int> read) => new JoinSink(columns, keys, types, nullsEqual, marks, nearest, read);
 
     public override IGathering Start() => new Gathering(this);
 
@@ -29,7 +30,8 @@ internal sealed class JoinSink(KeptColumn[] columns, KeptColumn[] keys, IArrowTy
     {
         public override IRowBlocks Finish(int threads, StopFlag stop)
         {
-            JoinRows rows = new(Rows.Take(threads), KeptColumns.Places(sink.Columns, sink.Inputs), KeptColumns.Places(sink.Keys, sink.Inputs), new(sink.Types, sink.NullsEqual), sink.Types, sink.Marks, threads);
+            JoinRows rows = new(Rows.Take(threads), KeptColumns.Places(sink.Columns, sink.Inputs), KeptColumns.Places(sink.Keys, sink.Inputs), sink.Types is [] ? null : new(sink.Types, sink.NullsEqual), sink.Types,
+                sink.Nearest is var (on, rule) ? (KeptColumns.Places([on], sink.Inputs)[0], rule) : null, sink.Marks, threads);
             Dispose();
             return rows;
         }
@@ -44,6 +46,8 @@ internal sealed class JoinSink(KeptColumn[] columns, KeptColumn[] keys, IArrowTy
     private bool NullsEqual => nullsEqual;
 
     private bool Marks => marks;
+
+    private (KeptColumn On, NearestRule Rule)? Nearest => nearest;
 }
 
 /// <summary>The rows of a join's build side with their table.</summary>
@@ -60,11 +64,12 @@ internal sealed unsafe class JoinRows : IRowBlocks
     /// <param name="batch">The rows, this one's from now on.</param>
     /// <param name="at">Where each column lies in the batch; -1: it is not read.</param>
     /// <param name="keysAt">Where each key does.</param>
-    /// <param name="keys">How the keys are compared.</param>
+    /// <param name="keys">How the keys are compared; null: there are none, and a nearest row is looked for among all.</param>
     /// <param name="keyTypes">The types the keys are compared as.</param>
+    /// <param name="nearest">Where the column lies by which one row is the nearest, and which it is; null: every row of a key is found.</param>
     /// <param name="marks">Whether the probes mark the rows they find.</param>
     /// <param name="threads">The threads that build the table.</param>
-    public JoinRows(RecordBatch batch, int[] at, int[] keysAt, JoinKeys keys, IArrowType[] keyTypes, bool marks, int threads)
+    public JoinRows(RecordBatch batch, int[] at, int[] keysAt, JoinKeys? keys, IArrowType[] keyTypes, (int At, NearestRule Rule)? nearest, bool marks, int threads)
     {
         KeyTypes = keyTypes;
         _at = at;
@@ -74,7 +79,15 @@ internal sealed unsafe class JoinRows : IRowBlocks
             ColumnBlock[] all = [.. Enumerable.Range(0, batch.ColumnCount).Select(c => _rows.Block(c, 0, batch.Length, _lasting))];
             _columns = [.. at.Select(c => c < 0 ? ColumnBlock.Nulls(batch.Length) : all[c])];
             _copied = [.. _columns.Select(Unheld)];
-            Table = _table = new(keys, [.. keysAt.Select(c => all[c])], batch.Length, threads);
+            ColumnBlock[] ofKeys = [.. keysAt.Select(c => all[c])];
+            if (nearest is var (on, rule))
+            {
+                _nearest = new(keys, ofKeys, all[on], rule, threads);
+                Table = _table = _nearest.Table;
+            }
+            else Table = _table = new(keys!, ofKeys, batch.Length, threads);
+            RowsToFind = _nearest?.Rows ?? _table!.Rows;
+            FindsOne = _nearest is not null || _table!.IsUnique;
             if (!marks) return;
             _marks = (byte*)NativeMemoryPool.Alloc(Math.Max(1, batch.Length));
             new Span<byte>(_marks, batch.Length).Clear();
@@ -86,9 +99,28 @@ internal sealed unsafe class JoinRows : IRowBlocks
         }
     }
 
+    /// <summary>The rows by their keys, while they are looked for; null: there are no keys (of a nearest row), or that is over.</summary>
     public JoinTable? Table { get; private set; }
 
+    /// <summary>The rows that may be found.</summary>
+    public int RowsToFind { get; }
+
+    /// <summary>Whether no row finds more than one: <see cref="Find"/> then gives rows, not places of them.</summary>
+    public bool FindsOne { get; }
+
+    /// <summary>How many rows one that finds any does, on average.</summary>
+    public double RowsFound => FindsOne || Table is not { Rows: > 0 } table ? 1 : (double)table.Rows / table.Distinct;
+
+    /// <summary>For each row how many rows have its key, and where they are (<see cref="JoinTable.Find"/>); where the nearest is asked for, that one alone, by <paramref name="on"/>.</summary>
+    public void Find(ReadOnlySpan<ColumnBlock> keys, ReadOnlySpan<ColumnBlock> on, int length, ReadOnlySpan<ulong> wanted, ref JoinTable.Memory memory, BlockScratch scratch, int* firsts, int* counts)
+    {
+        if (_nearest is null) Table!.Find(keys, length, wanted, ref memory, scratch, firsts, counts);
+        else _nearest.Find(keys, on[0], length, wanted, ref memory, scratch, firsts, counts);
+    }
+
+    private NearestRows? _nearest; // which then has the table
     private JoinTable? _table; // the same, until the last one lets go of it
+    private bool _closed;
     private int _tableHolders = 1; // the stages that probe it, as one
 
     /// <summary>The types the keys are compared as.</summary>
@@ -125,11 +157,12 @@ internal sealed unsafe class JoinRows : IRowBlocks
     public void ReleaseTable()
     {
         if (Interlocked.Decrement(ref _tableHolders) > 0) return;
-        _table?.Dispose();
-        _table = null;
+        if (_nearest is null) _table?.Dispose();
+        else _nearest.Dispose();
+        (_table, _nearest) = (null, null);
     }
 
-    /// <summary>Marks the keys that rows found (<see cref="JoinTable.Find"/>); from any thread.</summary>
+    /// <summary>Marks the keys that rows found, or the rows where each finds one (<see cref="Find"/>); from any thread.</summary>
     public void Mark(int* firsts, int* counts, int length)
     {
         byte* marks = _marks;
@@ -145,7 +178,8 @@ internal sealed unsafe class JoinRows : IRowBlocks
     {
         _part = (ulong*)NativeMemoryPool.Alloc(Math.Max(1, Masks.Words(Rows)) * sizeof(ulong));
         var rows = new Span<ulong>(_part, Masks.Words(Rows));
-        Table!.Marked(_marks, rows);
+        if (FindsOne) JoinTable.MarkedRows(_marks, Rows, rows);
+        else Table!.Marked(_marks, rows);
         if (part == BuildRows.Unmatched) Masks.Not(rows, Rows);
     }
 
@@ -200,7 +234,8 @@ internal sealed unsafe class JoinRows : IRowBlocks
     /// <summary>Lets go of the table: no more rows are looked for in it. The rows stay.</summary>
     public void CloseTable()
     {
-        if (Table is null) return;
+        if (_closed) return;
+        _closed = true;
         Table = null;
         ReleaseTable(); // a source asking it right now frees it when it is done
     }
@@ -229,7 +264,12 @@ internal sealed unsafe class JoinRows : IRowBlocks
 /// <param name="Number">Its place among the joins of its pipeline.</param>
 /// <param name="Marks">Whether the build side's rows found are marked, for a pipeline that reads some of them after it.</param>
 /// <param name="Joins">Whether rows go on at all; else they only mark.</param>
-internal sealed record JoinProbe(int Table, int[] Keys, bool KeepsUnmatched, int[] Built, bool[] Referred, int Number, bool Marks, bool Joins);
+/// <param name="On">The register by which the nearest row of the key is looked for, that one alone (none: every row of the key).</param>
+internal sealed record JoinProbe(int Table, int[] Keys, bool KeepsUnmatched, int[] Built, bool[] Referred, int Number, bool Marks, bool Joins, int[] On)
+{
+    /// <summary>The registers it reads.</summary>
+    public int[] Reads => field ??= [.. Keys, .. On];
+}
 
 /// <summary>Which rows of a stage a pipeline reads: of a join's build side, once all probes are done, those with a match or those without.</summary>
 internal enum BuildRows
@@ -239,8 +279,8 @@ internal enum BuildRows
     Unmatched,
 }
 
-/// <summary>Keeps the rows that have a match in a join's build side, or those that have none (a semi or an anti join).</summary>
-internal sealed unsafe class JoinStep(int[] keys, bool anti, int number) : SelectingStep
+/// <summary>Keeps the rows that have a match in a join's build side, or those that have none (a semi or an anti join); a match by <paramref name="on"/> as in <see cref="JoinProbe.On"/>.</summary>
+internal sealed unsafe class JoinStep(int[] keys, bool anti, int number, int[] on) : SelectingStep
 {
     /// <summary>The stage that built the table: set once the stages are known.</summary>
     public int Table { get; set; } = -1;
@@ -248,14 +288,14 @@ internal sealed unsafe class JoinStep(int[] keys, bool anti, int number) : Selec
     /// <summary>Whether a row needs a match to be kept.</summary>
     public bool NeedsMatch => !anti;
 
-    public override IEnumerable<int> Reads => keys;
+    public override IEnumerable<int> Reads => [.. keys, .. on];
 
     public int[] Keys => keys;
 
     public override void Run(Worker worker)
     {
         int length = worker.Length;
-        int* counts = worker.Find(Table, keys, number, out _);
+        int* counts = worker.Find(Table, keys, on, number, out _);
         Span<ulong> keep = worker.Scratch.RentMask(length);
         JoinMasks.Matched(counts, length, keep);
         if (anti) Masks.Not(keep, length);

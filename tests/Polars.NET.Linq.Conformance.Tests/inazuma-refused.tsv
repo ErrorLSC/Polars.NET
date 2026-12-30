@@ -40,31 +40,5 @@ Polars.NET.Linq.Conformance.Tests.RaisingRowsConformance.A raising expression ne
 Polars.NET.Linq.Conformance.Tests.RaisingRowsConformance.A raising expression never sees rows a filter or a join beneath it removes	DC95AE8D3E05	Filter: checked_divide(col("V"), col("Z"), true) (over Int64, Int64, Boolean)
 Polars.NET.Linq.Conformance.Tests.RaisingRowsConformance.A raising expression never sees rows a filter or a join beneath it removes	E563550D61E0	Filter: checked_divide(col("V"), col("Z"), COALESCE((col("K") != 2L), true)) (over Int64, Int64)
 Polars.NET.Linq.Conformance.Tests.RaisingRowsConformance.A raising expression never sees rows a filter or a join beneath it removes	F7F8459F0F7C	Filter: checked_divide(col("V"), col("Z"), true) (over Int64, Int64, Boolean)
-Polars.NET.Linq.Conformance.Tests.ReshapeConformance.AsOf join asks no order of its inputs	34D83BB6E470	JoinAsOf: the operator
-Polars.NET.Linq.Conformance.Tests.ReshapeConformance.AsOf join asks no order of its inputs	A2EFB924861D	JoinAsOf: the operator
-Polars.NET.Linq.Conformance.Tests.ReshapeConformance.AsOf join asks no order of its inputs	EDF7907E2DF0	JoinAsOf: the operator
-Polars.NET.Linq.Conformance.Tests.ReshapeConformance.AsOf join gives the rows of its kind	0CFA3BB4298B	JoinAsOf: the operator
-Polars.NET.Linq.Conformance.Tests.ReshapeConformance.AsOf join gives the rows of its kind	1399C6CC5972	JoinAsOf: the operator
-Polars.NET.Linq.Conformance.Tests.ReshapeConformance.AsOf join gives the rows of its kind	13CEB6926FAE	JoinAsOf: the operator
-Polars.NET.Linq.Conformance.Tests.ReshapeConformance.AsOf join gives the rows of its kind	A989F5F9354F	JoinAsOf: the operator
-Polars.NET.Linq.Conformance.Tests.ReshapeConformance.AsOf join gives the rows of its kind	AF1AAC93F754	JoinAsOf: the operator
-Polars.NET.Linq.Conformance.Tests.ReshapeConformance.AsOf join gives the rows of its kind	B7C2FEF7F439	JoinAsOf: the operator
-Polars.NET.Linq.Conformance.Tests.ReshapeConformance.AsOf join matches each left row once, in left order, by its strategy	08C40C1F1CC2	JoinAsOf: the operator
-Polars.NET.Linq.Conformance.Tests.ReshapeConformance.AsOf join matches each left row once, in left order, by its strategy	403BC6AF9E1A	JoinAsOf: the operator
-Polars.NET.Linq.Conformance.Tests.ReshapeConformance.AsOf join matches each left row once, in left order, by its strategy	ED7FA47377B1	JoinAsOf: the operator
-Polars.NET.Linq.Conformance.Tests.ReshapeConformance.AsOf join never matches a null on or by key	927C989DE92C	JoinAsOf: the operator
-Polars.NET.Linq.Conformance.Tests.ReshapeConformance.AsOf join never matches a null on or by key	ED7FA47377B1	JoinAsOf: the operator
-Polars.NET.Linq.Conformance.Tests.ReshapeConformance.AsOf join partitions by computed keys	22FEB9031DE3	JoinAsOf: the operator
-Polars.NET.Linq.Conformance.Tests.ReshapeConformance.AsOf join partitions by computed keys	3E81AE294C91	JoinAsOf: the operator
-Polars.NET.Linq.Conformance.Tests.ReshapeConformance.AsOf join partitions by computed keys	651991FC466F	JoinAsOf: the operator
-Polars.NET.Linq.Conformance.Tests.ReshapeConformance.AsOf join partitions by computed keys	D9C5D9A13258	JoinAsOf: the operator
-Polars.NET.Linq.Conformance.Tests.ReshapeConformance.AsOf join takes of equal right rows the first forward and else the last	5C2A3E815DBE	JoinAsOf: the operator
-Polars.NET.Linq.Conformance.Tests.ReshapeConformance.AsOf join takes of equal right rows the first forward and else the last	A2EFB924861D	JoinAsOf: the operator
-Polars.NET.Linq.Conformance.Tests.ReshapeConformance.AsOf join takes of equal right rows the first forward and else the last	A9C9EFD1C0E4	JoinAsOf: the operator
-Polars.NET.Linq.Conformance.Tests.ReshapeConformance.AsOf join takes of equal right rows the first forward and else the last	B4C4C89EDC8D	JoinAsOf: the operator
-Polars.NET.Linq.Conformance.Tests.ReshapeConformance.AsOf join takes of equal right rows the first forward and else the last	C3BBA25FB40B	JoinAsOf: the operator
-Polars.NET.Linq.Conformance.Tests.ReshapeConformance.AsOf join takes of equal right rows the first forward and else the last	F669F3CA239D	JoinAsOf: the operator
-Polars.NET.Linq.Conformance.Tests.ReshapeConformance.AsOf join without AllowEq skips equal keys and by keys partition the match	3BC28943EB63	JoinAsOf: the operator
-Polars.NET.Linq.Conformance.Tests.ReshapeConformance.AsOf join without AllowEq skips equal keys and by keys partition the match	A2EFB924861D	JoinAsOf: the operator
 Polars.NET.Linq.Conformance.Tests.ReshapeConformance.Explode of several columns pairs elements and fails on unequal lengths	2B7BB8B0B90B	Explode: of 2 columns at once
 Polars.NET.Linq.Conformance.Tests.ReshapeConformance.Explode of several columns pairs elements and fails on unequal lengths	8039BE73C262	Explode: of 2 columns at once

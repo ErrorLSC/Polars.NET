@@ -146,6 +146,33 @@ internal sealed unsafe class JoinTable : IDisposable
     /// <summary>The rows of the keys found, in the order of the build side for each key.</summary>
     public int* RowsOfKeys => _rows;
 
+    /// <summary>The most keys a chunk of <see cref="KeysWithSeveralRows"/> has.</summary>
+    public const int KeysOfChunk = 4096;
+
+    /// <summary>The chunks of <see cref="KeysWithSeveralRows"/>.</summary>
+    public int KeyChunks => IsUnique ? 0 : (int)(((_places?.Range ?? 1L << (64 - _slotShift)) + KeysOfChunk - 1) / KeysOfChunk);
+
+    /// <summary>
+    /// The keys of a chunk that have more than one row: where the rows of each start in <see cref="RowsOfKeys"/>, and how many they are.
+    /// Each such key is in one of the <see cref="KeyChunks"/>, but for the null key where that one matches.
+    /// </summary>
+    /// <param name="chunk">Which chunk.</param>
+    /// <param name="firsts">Room for <see cref="KeysOfChunk"/>.</param>
+    /// <param name="counts">Room for as many.</param>
+    /// <returns>How many keys there are.</returns>
+    public int KeysWithSeveralRows(int chunk, int* firsts, int* counts)
+    {
+        long from = (long)chunk * KeysOfChunk;
+        if (_places is not null) return _places.KeysWithSeveralRows((int)from, (int)Math.Min(_places.Range, from + KeysOfChunk), firsts, counts);
+        int keys = 0;
+        for (Slot* slot = _slots + from, end = _slots + Math.Min(1L << (64 - _slotShift), from + KeysOfChunk); slot < end; slot++)
+        {
+            (firsts[keys], counts[keys]) = (slot->Row, slot->Count);
+            keys += JoinKeys.One(slot->Count > 1);
+        }
+        return keys;
+    }
+
     // ---------------------------------------------------------------------------------------------------------------
     // Building
 
@@ -439,12 +466,12 @@ internal sealed unsafe class JoinTable : IDisposable
     /// </summary>
     public void Marked(byte* marks, Span<ulong> rows)
     {
-        rows.Clear();
         if (IsUnique)
         {
-            for (int row = 0; row < _length; row++) rows[row >> 6] |= (ulong)JoinKeys.One(marks[row] != 0) << (row & 63);
+            MarkedRows(marks, _length, rows);
             return;
         }
+        rows.Clear();
         if (_places is not null)
         {
             _places.Marked(marks, _rows, rows);
@@ -458,6 +485,13 @@ internal sealed unsafe class JoinTable : IDisposable
             if (count == 0 || marks[first] == 0) return;
             for (int k = first; k < first + count; k++) rows[_rows[k] >> 6] |= 1UL << (_rows[k] & 63);
         }
+    }
+
+    /// <summary>The rows whose own byte is set, of <paramref name="length"/>, as a mask.</summary>
+    public static void MarkedRows(byte* marks, int length, Span<ulong> rows)
+    {
+        rows.Clear();
+        for (int row = 0; row < length; row++) rows[row >> 6] |= (ulong)JoinKeys.One(marks[row] != 0) << (row & 63);
     }
 
     // The memory of a search of a few rows.

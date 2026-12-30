@@ -363,7 +363,7 @@ internal sealed class StageInput(Stage stage, SharedRows?[] gathered, EngineOpti
         double fanOut = 1;
         foreach (JoinProbe? probe in stage.Route(entry).Select(p => stage.Pipelines[p].Probe))
         {
-            if (probe is { Joins: true } && Built(probe.Table).Table is { Rows: > 0 } table) fanOut *= Math.Max(1, (double)table.Rows / table.Distinct);
+            if (probe is { Joins: true }) fanOut *= Math.Max(1, Built(probe.Table).RowsFound);
         }
         return fanOut;
     }
@@ -372,7 +372,7 @@ internal sealed class StageInput(Stage stage, SharedRows?[] gathered, EngineOpti
 
     // Whether a join on the way has no rows on its build side, and needs some: then no row gets through. The one row of a subquery is
     // looked at all the same where it is checked (SEMANTICS.md, No short-circuit).
-    private bool MeetsNone(int entry) => !stage.Pipelines[entry].ChecksOneRow && stage.Route(entry).SelectMany(p => stage.Pipelines[p].Needs).Any(s => Built(s).Table!.Rows == 0);
+    private bool MeetsNone(int entry) => !stage.Pipelines[entry].ChecksOneRow && stage.Route(entry).SelectMany(p => stage.Pipelines[p].Needs).Any(s => Built(s).RowsToFind == 0);
 
     /// <exception cref="InvalidDataException">The batch's columns are not those the source declared.</exception>
     private static SharedRows Open(Pipeline pipeline, SourceColumn[] columns, RecordBatch batch, Schema? passed, int[]? passedAt, BatchReaders readers)

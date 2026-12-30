@@ -8,7 +8,7 @@ it through its facade, `api/Kaminari`.
 
 * **Operators:** Scan, Filter, Project, WithColumns, Rename, Limit (rows skipped are passed over by a source that can, a file by its footer; also counted from the end: the last rows alone are held, and none where the source knows how many rows it has or is read from its end, as memory, Parquet, ORC and IPC files and uncompressed lines of JSON are), SkipLast and Reverse (all rows held; the first rows of a Reverse are the last ones, held alone), HorizontalConcat (a full join by the rows' numbers), Empty, Shared (computed once), GroupBy with its having, GroupingSets (any
   sets of up to 128 keys, with every aggregate a GroupBy has), a Project of aggregates (one row), windows in projections, filters, sort and group keys and the arguments of aggregates over all rows, Sort, Union, WithRowIndex, Distinct (keeping the first or any of equal rows), Join
-  of every kind on any number of keys.
+  of every kind on any number of keys, JoinAsOf of every kind.
 * **Aggregates:** Len, Count (also of distinct values), Sum and SumOrNull of numbers, booleans, decimals (exact, a total checked against 38
   digits) and durations, Mean, variance and standard deviation of numbers, covariance, correlation and regression of pairs of them, the four Min and Max of numbers, dates, times, strings and binaries, First and Last (also of the values
   that are not null) of every type, the Median of numbers and Quantiles between two values (of doubles) or as one of them (of numbers and decimals); expressions over them.
@@ -66,6 +66,10 @@ batches (`IBatchStream`), read by awaiting or by waiting.
   semi join, those with one): the probes mark the keys they find, and a pipeline beside theirs reads those rows once all of
   them are done (`BuildRows`).
 * **A build side without rows** spares the other one, where the join drops what it does not match.
+* **An as-of join** (`JoinAsOf`) is such a join in which a row finds one row at most, the nearest of its key by a time or a number (`Sazanami/Joining/NearestRows`):
+  the right side is always built, the left rows stay in their order, and neither has to come sorted. Without `by` keys no table is made. The right rows that are no one's
+  match (Right and Full) are read behind the others; the probes mark the row found, not its key. The `on` keys are whole numbers, floating numbers,
+  decimals, dates and times; others, two types that no type holds all values of, and a tolerance as text are refused.
 * **Keys** of two integer or decimal types are cast to one that holds both; others are the plan's to cast.
 * **A join whose two sides come in the order of its keys is merged** instead (unless `EngineOptions.Merge` refuses it). Every such
   join, whatever the rows of its tables: no estimate is asked (but for which of two sides in opposite orders to turn) and nothing is weighed, for a merged join holds neither side, and

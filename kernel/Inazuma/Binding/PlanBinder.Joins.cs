@@ -3,9 +3,11 @@ using Apache.Arrow.Types;
 using Kaminari.Inazuma.Execution;
 using Kaminari.Samidare;
 using Kaminari.Samidare.IR;
+using Kaminari.Sazanami.Arrow.TypeSystem;
 using Kaminari.Sazanami.Blocks;
 using Kaminari.Sazanami.Expressions;
 using Kaminari.Sazanami.Joining;
+using Kaminari.Sazanami.Kernels;
 using Kaminari.Sazanami.Ordering;
 using Microsoft.FSharp.Collections;
 using Microsoft.FSharp.Core;
@@ -84,7 +86,7 @@ internal sealed partial class PlanBinder
             // The left side, kept with a table of its keys, lets those right rows through that match; then it is the one to probe the few.
             Draft first = left.Draft;
             first.Sink = SinkOf(left, ofLeft, KeyTypes(left, ofLeft, right, ofRight), marks: false);
-            JoinStep matching = new([.. ofRight], anti: false, right.Draft.Joins++);
+            JoinStep matching = new([.. ofRight], anti: false, right.Draft.Joins++, on: []);
             right.Expressions.Steps.Add(matching);
             right.Draft.Kept.Add((matching, first));
             left = Moved(left, new Draft(_unsupported) { Reads = first });
@@ -104,25 +106,16 @@ internal sealed partial class PlanBinder
         build.Draft.Sink = SinkOf(build, buildKeys, KeyTypes(left, ofLeft, right, ofRight), after != BuildRows.All);
         if (onlyLeft && !buildsLeft)
         {
-            JoinStep step = new([.. probeKeys], kind.IsAnti, probe.Draft.Joins++);
+            JoinStep step = new([.. probeKeys], kind.IsAnti, probe.Draft.Joins++, on: []);
             probe.Expressions.Steps.Add(step);
             probe.Draft.Kept.Add((step, build.Draft));
             return probe;
         }
 
         probe.Draft.Given = onlyLeft ? [] : Carried(probe);
-        probe.Draft.Probe = (build.Draft, new(-1, [.. probeKeys], kind.IsFull || kind.IsLeft && !buildsLeft, [], [], probe.Draft.Joins++, after != BuildRows.All, !onlyLeft));
-        Draft[] inputs = [probe.Draft];
-        if (after != BuildRows.All)
-        {
-            Draft rest = new(_unsupported) { Reads = build.Draft, Part = after };
-            int[] own = Carried(Moved(build, rest));
-            int none = probe.Draft.Given.Length == 0 ? -1 : rest.Expressions.Bind(s_none, new([]), "Join");
-            rest.Given = [.. probe.Draft.Given.Select(_ => none), .. own];
-            inputs = [probe.Draft, rest];
-        }
+        probe.Draft.Probe = (build.Draft, new(-1, [.. probeKeys], kind.IsFull || kind.IsLeft && !buildsLeft, [], [], probe.Draft.Joins++, after != BuildRows.All, !onlyLeft, On: []));
         // The next pipeline's columns: those of the side that probes, then those of the one built.
-        Draft joined = new(_unsupported) { Inputs = inputs };
+        Draft joined = new(_unsupported) { Inputs = Probed(probe, build, after) };
         if (onlyLeft) return Moved(build, joined);
         Bound carried = Moved(probe, joined), added = Moved(build, joined);
         var (ofLeftSide, ofRightSide) = buildsLeft ? (added, carried) : (carried, added);
@@ -135,7 +128,6 @@ internal sealed partial class PlanBinder
         {
             string[] merged = IrOps.CoalescedRightKeys(kind, join.coalesce, join.leftOn, join.rightOn);
             List<(string Name, int Register, string? WhyNot)> columns = [.. leftRows.Scope.Columns];
-            HashSet<string> leftNames = [.. columns.Select(static c => c.Name)], names = [.. leftNames];
             if (kind.IsFull && merged.Length > 0)
             {
                 // Rows without a left one have the right one's key, in the type that holds both (the schema's).
@@ -160,18 +152,7 @@ internal sealed partial class PlanBinder
                     columns[at] = (l, into.Expressions.Bind(ScalarExpr.NewCoalesce(ListModule.OfArray([leftKey, rightKey])), both.Scope, "Join"), null);
                 }
             }
-            foreach (var column in rightRows.Scope.Columns)
-            {
-                if (merged.Contains(column.Name)) continue;
-                string name = leftNames.Contains(column.Name) ? column.Name + (join.suffix?.Value ?? IrOps.DefaultRightSuffix) : column.Name;
-                if (!names.Add(name))
-                {
-                    if (!quiet) _unsupported.Add($"Join: two columns named '{name}'");
-                    return null;
-                }
-                columns.Add(column with { Name = name });
-            }
-            return new(into, new(columns));
+            return Beside(into, columns, rightRows, merged, join.suffix, quiet ? null : "Join");
         }
 
         // The join as a merge of its inputs, where their rows come in the order of its keys and merging is not refused (it is the engine's way wherever it can be); null: it is hashed.
@@ -226,51 +207,171 @@ internal sealed partial class PlanBinder
         // The rows of a side with a table of their keys, which are of the types given.
         JoinSink SinkOf(Bound side, List<int> keys, IArrowType[] types, bool marks) => new(Columns(side), [.. keys.Select(r => ColumnOf(side, r))], types, join.nullsEqual, marks);
 
-        // The type of each pair of keys: the left one's, or the right one's beside a left one that is all nulls.
-        static IArrowType[] KeyTypes(Bound left, List<int> ofLeft, Bound right, List<int> ofRight) =>
-            [.. ofLeft.Zip(ofRight, (l, r) => left.Expressions.TypeOf(l) is NullType ? right.Expressions.TypeOf(r) : left.Expressions.TypeOf(l))];
-
-        // The keys of both sides, pair by pair; null: one is not supported (noted).
-        (List<int> Left, List<int> Right)? Keys()
-        {
-            List<int> ofLeft = [], ofRight = [];
-            foreach (var (l, r) in join.leftOn.Zip(join.rightOn))
-            {
-                if (Key(l, r) is not var (one, other)) return null;
-                ofLeft.Add(one);
-                ofRight.Add(other);
-            }
-            return (ofLeft, ofRight);
-        }
-
-        // The keys of a pair as registers of one type.
-        (int, int)? Key(ScalarExpr l, ScalarExpr r)
-        {
-            int one = left.Expressions.BindKey(l, left.Scope, "Join"), other = right.Expressions.BindKey(r, right.Scope, "Join");
-            if (one == ExpressionBinder.None || other == ExpressionBinder.None) return null;
-            IArrowType a = left.Expressions.TypeOf(one), b = right.Expressions.TypeOf(other);
-            if (a is NullType || b is NullType || ValueTypes.Same(ValueTypes.AsViews(a), ValueTypes.AsViews(b))) return (one, other);
-            if (Common(a, b) is not { } common)
-            {
-                _unsupported.Add($"Join: keys of {a.Name} and {b.Name}");
-                return null;
-            }
-            // A value that the common type does not hold equals none of the other side's: as a null, which matches nothing.
-            bool keeps = Keeps(a, common) && Keeps(b, common);
-            if (!keeps && join.nullsEqual)
-            {
-                _unsupported.Add($"Join: keys of {a.Name} and {b.Name} where nulls are equal");
-                return null;
-            }
-            one = As(left, l, a, common);
-            other = As(right, r, b, common);
-            return one == ExpressionBinder.None || other == ExpressionBinder.None ? null : (one, other);
-        }
-
-        static int As(Bound side, ScalarExpr key, IArrowType has, IArrowType wanted) => side.Expressions.Bind(
-            ValueTypes.Same(has, wanted) ? key : ScalarExpr.NewCast(key, LogicalType.NewArrow(wanted), Keeps(has, wanted)), side.Scope, "Join");
-
+        (List<int> Left, List<int> Right)? Keys() => KeysOf(left, join.leftOn, right, join.rightOn, join.nullsEqual, "Join");
     }
+
+    /// <summary>
+    /// The rows of an as-of join: each left one with the right one nearest to it by the <c>on</c> keys among those of its <c>by</c> keys. The right side is
+    /// always the one built (<see cref="NearestRows"/>), whatever order either comes in; the left rows stay in theirs. The right rows that are no
+    /// one's match are read from it once every probe is done.
+    /// </summary>
+    private Bound? Join(LogicalPlan.JoinAsOf join, Bound left, Bound right)
+    {
+        const string Node = "JoinAsOf";
+        var (spec, kind) = (join.spec, join.spec.How);
+        // (An on key the common type does not hold would still have a nearest one.)
+        if (KeysOf(left, spec.LeftBy, right, spec.RightBy, nullsEqual: false, Node) is not var (ofLeft, ofRight)
+            || KeyPair(left, spec.LeftOn, right, spec.RightOn, nullsCount: true, Node, ", which no type holds all of") is not var (leftOn, rightOn)
+            || Rule(KeyType(left, leftOn, right, rightOn)) is not { } rule) return null;
+        BuildRows after = kind.IsRight || kind.IsFull ? BuildRows.Unmatched : BuildRows.All;
+        right.Draft.Sink = new JoinSink(Columns(right), [.. ofRight.Select(r => ColumnOf(right, r))], KeyTypes(left, ofLeft, right, ofRight), nullsEqual: false, marks: after != BuildRows.All, (ColumnOf(right, rightOn), rule));
+        if (kind.IsSemi || kind.IsAnti)
+        {
+            JoinStep step = new([.. ofLeft], kind.IsAnti, left.Draft.Joins++, [leftOn]);
+            left.Expressions.Steps.Add(step);
+            left.Draft.Kept.Add((step, right.Draft));
+            return left;
+        }
+        left.Draft.Given = Carried(left);
+        left.Draft.Probe = (right.Draft, new(-1, [.. ofLeft], kind.IsLeft || kind.IsFull, [], [], left.Draft.Joins++, after != BuildRows.All, Joins: true, [leftOn]));
+        Draft joined = new(_unsupported) { Inputs = Probed(left, right, after) };
+        Bound ofLeftSide = Moved(left, joined);
+        return Beside(joined, [.. ofLeftSide.Scope.Columns], Moved(right, joined), [], spec.Suffix, Node);
+
+        NearestRule? Rule(IArrowType on)
+        {
+            if (on is not (NullType or IntegerType or HalfFloatType or FloatType or DoubleType or Decimal128Type or Date32Type or Date64Type or Time32Type or Time64Type or TimestampType or DurationType))
+            {
+                _unsupported.Add($"{Node}: an on key of {on.Name}");
+                return null;
+            }
+            NearestSide side = spec.Strategy.IsBackward ? NearestSide.Below : spec.Strategy.IsForward ? NearestSide.Above : NearestSide.Either;
+            NearestRule all = new(side, spec.AllowEq);
+            if (spec.Tolerance?.Value is not { } tolerance || on is NullType) return all;
+            // In the units the keys are stored in, a part of one left off: no key is that far away.
+            NearestRule? within = (tolerance, on) switch
+            {
+                (AsofTolerance.Duration { Item: { Ticks: >= 0 and var ticks } }, _) when Units(on) is var (units, inTicks) => all with { Within = (UInt128)ticks * (UInt128)units / (UInt128)inTicks },
+                (AsofTolerance.Integer { Item: >= 0 and var most }, Decimal128Type { Scale: var scale }) => all with { Within = Scaled((ulong)most, scale) },
+                (AsofTolerance.Integer { Item: >= 0 and var most }, HalfFloatType or FloatType or DoubleType) => all with { WithinFloating = most },
+                (AsofTolerance.Integer { Item: >= 0 and var most }, _) => all with { Within = (UInt128)most },
+                (AsofTolerance.Float { Item: >= 0 and var most }, HalfFloatType or FloatType or DoubleType) => all with { WithinFloating = most },
+                _ => null,
+            };
+            if (within is null) _unsupported.Add($"{Node}: a tolerance of {Shown(tolerance)} for an on key of {on.Name}");
+            return within;
+        }
+
+        // How many units of a time's type there are in how many ticks of .NET.
+        static (long Units, long Ticks)? Units(IArrowType type) => type switch
+        {
+            Date32Type => (1, TimeSpan.TicksPerDay),
+            Date64Type => (1000, TimeSpan.TicksPerSecond),
+            TimeBasedType time => (ArrowTypes.UnitsPerSecond(time.Unit), TimeSpan.TicksPerSecond),
+            _ => null,
+        };
+
+        // A whole number as a decimal is stored; one beyond them all is as good as none.
+        static UInt128 Scaled(ulong most, int scale)
+        {
+            UInt128 power = (UInt128)PowersOfTen.Int128s[scale];
+            return most > UInt128.MaxValue / power ? UInt128.MaxValue : most * power;
+        }
+
+        static string Shown(AsofTolerance tolerance) => tolerance switch
+        {
+            AsofTolerance.Duration d => $"the time {d.Item}",
+            AsofTolerance.Integer i => $"{i.Item}",
+            AsofTolerance.Float f => $"{f.Item}",
+            _ => $"the text '{((AsofTolerance.BackendText)tolerance).Item}'",
+        };
+    }
+
+    /// <summary>
+    /// The pipelines whose rows a join's next one takes: the side that probes, its probe set, and with <paramref name="after"/> the rows of the built side read again behind it,
+    /// nulls in place of the other's columns.
+    /// </summary>
+    private Draft[] Probed(Bound probe, Bound build, BuildRows after)
+    {
+        if (after == BuildRows.All) return [probe.Draft];
+        Draft rest = new(_unsupported) { Reads = build.Draft, Part = after };
+        int[] own = Carried(Moved(build, rest));
+        int none = probe.Draft.Given.Length == 0 ? -1 : rest.Expressions.Bind(s_none, new([]), "Join");
+        rest.Given = [.. probe.Draft.Given.Select(_ => none), .. own];
+        return [probe.Draft, rest];
+    }
+
+    /// <summary>The left side's <paramref name="columns"/>, then the right one's but for those named in <paramref name="merged"/>, with the suffix where the left has the name; null: two would have one name (noted for <paramref name="node"/>, if one).</summary>
+    private Bound? Beside(Draft into, List<(string Name, int Register, string? WhyNot)> columns, Bound right, string[] merged, FSharpOption<string>? suffix, string? node)
+    {
+        HashSet<string> leftNames = [.. columns.Select(static c => c.Name)], names = [.. leftNames];
+        foreach (var column in right.Scope.Columns)
+        {
+            if (merged.Contains(column.Name)) continue;
+            string name = leftNames.Contains(column.Name) ? column.Name + (suffix?.Value ?? IrOps.DefaultRightSuffix) : column.Name;
+            if (!names.Add(name))
+            {
+                if (node is not null) _unsupported.Add($"{node}: two columns named '{name}'");
+                return null;
+            }
+            columns.Add(column with { Name = name });
+        }
+        return new(into, new(columns));
+    }
+
+    /// <summary>The keys of both sides of a join, pair by pair, as registers; null: one is not supported (noted for <paramref name="node"/>).</summary>
+    private (List<int> Left, List<int> Right)? KeysOf(Bound left, FSharpList<ScalarExpr> leftOn, Bound right, FSharpList<ScalarExpr> rightOn, bool nullsEqual, string node)
+    {
+        List<int> ofLeft = [], ofRight = [];
+        foreach (var (l, r) in leftOn.Zip(rightOn))
+        {
+            if (KeyPair(left, l, right, r, nullsEqual, node) is not var (one, other)) return null;
+            ofLeft.Add(one);
+            ofRight.Add(other);
+        }
+        return (ofLeft, ofRight);
+    }
+
+    /// <summary>
+    /// The keys of a pair as registers of one type. A value that type does not hold equals none of the other side's, and is a null there, which matches nothing;
+    /// where such a null would say more than that (<paramref name="nullsCount"/>) the pair is refused.
+    /// </summary>
+    private (int, int)? KeyPair(Bound left, ScalarExpr l, Bound right, ScalarExpr r, bool nullsCount, string node, string where = " where nulls are equal")
+    {
+        int one = left.Expressions.BindKey(l, left.Scope, node), other = right.Expressions.BindKey(r, right.Scope, node);
+        if (one == ExpressionBinder.None || other == ExpressionBinder.None) return null;
+        IArrowType a = left.Expressions.TypeOf(one), b = right.Expressions.TypeOf(other);
+        if (a is NullType || b is NullType || ValueTypes.Same(ValueTypes.AsViews(a), ValueTypes.AsViews(b))) return (one, other);
+        if (Common(a, b) is not { } common)
+        {
+            _unsupported.Add($"{node}: keys of {a.Name} and {b.Name}");
+            return null;
+        }
+        if (nullsCount && !(HoldsAll(common, a) && HoldsAll(common, b)))
+        {
+            _unsupported.Add($"{node}: keys of {a.Name} and {b.Name}{where}");
+            return null;
+        }
+        one = As(left, l, a, common);
+        other = As(right, r, b, common);
+        return one == ExpressionBinder.None || other == ExpressionBinder.None ? null : (one, other);
+
+        int As(Bound side, ScalarExpr key, IArrowType has, IArrowType wanted) => side.Expressions.Bind(
+            ValueTypes.Same(has, wanted) ? key : ScalarExpr.NewCast(key, LogicalType.NewArrow(wanted), Keeps(has, wanted)), side.Scope, node);
+    }
+
+    // Whether every number of a type is one of another: beside those that need no look at it (Keeps) those that become a decimal with room for all digits.
+    private static bool HoldsAll(IArrowType to, IArrowType from) => Keeps(from, to) || to is Decimal128Type wide && from switch
+    {
+        IntegerType whole => (whole.BitWidth switch { 8 => 3, 16 => 5, 32 => 10, _ => whole.IsSigned ? 19 : 20 }) <= wide.Precision - wide.Scale,
+        Decimal128Type narrow => narrow.Scale <= wide.Scale && narrow.Precision - narrow.Scale <= wide.Precision - wide.Scale,
+        _ => false,
+    };
+
+    // The type of a pair of keys: the left one's, or the right one's beside a left one that is all nulls.
+    private static IArrowType KeyType(Bound left, int l, Bound right, int r) => left.Expressions.TypeOf(l) is NullType ? right.Expressions.TypeOf(r) : left.Expressions.TypeOf(l);
+
+    private static IArrowType[] KeyTypes(Bound left, List<int> ofLeft, Bound right, List<int> ofRight) => [.. ofLeft.Zip(ofRight, (l, r) => KeyType(left, l, right, r))];
 
     private static bool Keeps(IArrowType from, IArrowType to) => ExpressionBinder.Holds(to, from) || FilterShapes.castKeepsValuesOf(LogicalType.NewArrow(from), LogicalType.NewArrow(to));
 

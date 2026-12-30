@@ -261,13 +261,13 @@ internal sealed unsafe class Worker : IDisposable
         _all.Appended?.Invoke();
     }
 
-    /// <summary>How many rows of a join's build side have the key of each row (of one not kept: 0), and where the first is (<see cref="JoinTable.Find"/>).</summary>
-    public int* Find(int table, int[] keys, int number, out int* firsts)
+    /// <summary>How many rows of a join's build side have the key of each row (of one not kept: 0), and where the first is (<see cref="JoinRows.Find"/>).</summary>
+    public int* Find(int table, int[] keys, int[] on, int number, out int* firsts)
     {
         firsts = Scratch.RentPointer<int>(Length);
         int* counts = Scratch.RentPointer<int>(Length);
         ReadOnlySpan<ulong> wanted = _selection == null ? default : new(_selection, Masks.Words(Length));
-        _all.Built(table).Table!.Find(Gather(keys), Length, wanted, ref _joins[number], Scratch, firsts, counts);
+        _all.Built(table).Find(Gather(keys), Gather(on), Length, wanted, ref _joins[number], Scratch, firsts, counts);
         return counts;
     }
 
@@ -275,10 +275,10 @@ internal sealed unsafe class Worker : IDisposable
     private void Join(JoinProbe probe, Worker next)
     {
         JoinRows build = _all.Built(probe.Table);
-        int* counts = Find(probe.Table, probe.Keys, probe.Number, out int* firsts);
+        int* counts = Find(probe.Table, probe.Keys, probe.On, probe.Number, out int* firsts);
         if (probe.Marks) build.Mark(firsts, counts, Length);
         if (!probe.Joins) return;
-        if (!build.Table!.IsUnique) Pairs(probe, build, next, firsts, counts);
+        if (!build.FindsOne) Pairs(probe, build, next, firsts, counts);
         // At most one each: the rows go on where they are.
         else if (probe.KeepsUnmatched)
         {

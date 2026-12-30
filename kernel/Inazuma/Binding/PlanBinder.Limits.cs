@@ -83,7 +83,7 @@ internal sealed partial class PlanBinder
         IEnumerable<Draft> behind = [.. draft.Probe is var (build, _) ? (Draft[])[build] : [], .. draft.Kept.Where(k => !before.Contains(k.Step)).Select(static k => k.Build)];
         if (behind.Any(taken.Contains) || drafts.Any(other => other != draft && !taken.Contains(other) && ReadBy(other).Any(taken.Contains))) return false;
         HashSet<int> made = [.. draft.Columns.Select(static c => c.Register), .. before.Select(static s => s.Writes).Where(static r => r >= 0)];
-        return draft.Expressions.Steps[(limit + 1)..].SelectMany(static s => s.Reads).Concat(draft.Given).Concat(draft.Probe is var (_, join) ? join.Keys : [])
+        return draft.Expressions.Steps[(limit + 1)..].SelectMany(static s => s.Reads).Concat(draft.Given).Concat(draft.Probe is var (_, join) ? join.Reads : [])
             .Concat(draft.Many?.Reads ?? []).Concat(draft.Sink?.Inputs ?? []).Where(made.Contains).All(draft.Expressions.HoldsEveryRow);
     }
 

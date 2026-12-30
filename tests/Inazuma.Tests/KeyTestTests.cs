@@ -561,7 +561,7 @@ public sealed class KeyTestTests
         RecordBatch built = builder.ExportBatch(); // the rows' from here on
         int key = built.Schema.GetFieldIndex("L");
         Apache.Arrow.Types.IArrowType type = built.Schema.GetFieldByIndex(key).DataType;
-        JoinRows rows = new(built, [.. Enumerable.Range(0, built.ColumnCount)], [key], new Kaminari.Sazanami.Joining.JoinKeys([type], false), [type], false, 1);
+        JoinRows rows = new(built, [.. Enumerable.Range(0, built.ColumnCount)], [key], new Kaminari.Sazanami.Joining.JoinKeys([type], false), [type], null, false, 1);
         SharedRows shared = new(rows, built.Length);
         JoinKeyTest test = new(shared, ["L"], [type]);
         using ArrowRowBuilder<Row> probe = new();

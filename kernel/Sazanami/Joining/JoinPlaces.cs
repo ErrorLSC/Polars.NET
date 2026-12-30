@@ -43,6 +43,9 @@ internal sealed unsafe class JoinPlaces : IDisposable
     /// <summary>The rows with a key.</summary>
     public int Rows { get; }
 
+    /// <summary>The places: one for each number between the least key and the greatest.</summary>
+    public int Range => _range;
+
     /// <summary>The rows of the keys side by side (null: they are unique), the caller's from now on.</summary>
     public int* TakeRows()
     {
@@ -300,6 +303,19 @@ internal sealed unsafe class JoinPlaces : IDisposable
             firsts[i] = start;
             counts[i] = place[1] - start;
         }
+    }
+
+    /// <summary>As <see cref="JoinTable.KeysWithSeveralRows"/>, of the keys at some of the places; they are not unique.</summary>
+    public int KeysWithSeveralRows(int from, int to, int* firsts, int* counts)
+    {
+        int keys = 0;
+        for (int k = from; k < to; k++)
+        {
+            int start = _places[k], count = _places[k + 1] - start;
+            (firsts[keys], counts[keys]) = (start, count);
+            keys += JoinKeys.One(count > 1);
+        }
+        return keys;
     }
 
     /// <summary>As <see cref="JoinTable.Marked"/>, of keys that are not unique.</summary>

@@ -125,7 +125,7 @@ internal static class StructFieldsRead
 
     private static Need NeedOf(Pipeline pipeline, int register)
     {
-        Need need = new() { Whole = pipeline.Output.Contains(register) || pipeline.Probe?.Keys.Contains(register) == true || pipeline.Many?.Reads.Contains(register) == true };
+        Need need = new() { Whole = pipeline.Output.Contains(register) || pipeline.Probe?.Reads.Contains(register) == true || pipeline.Many?.Reads.Contains(register) == true };
         foreach (Step step in pipeline.Steps)
         {
             if (need.Whole) break;
@@ -275,7 +275,7 @@ internal sealed record Pipeline(
     /// Whether every step that reads the lists of a register takes them named by their rows (<see cref="Step.TakesReferred"/>), and so does the next pipeline where they go on to it.
     /// </summary>
     public bool TakesReferred(int register) =>
-        Probe?.Keys.Contains(register) != true && Many?.Reads.Contains(register) != true
+        Probe?.Reads.Contains(register) != true && Many?.Reads.Contains(register) != true
         && Steps.All(step => !step.Reads.Contains(register) || step.TakesReferred(register) || (step is SameStorageStep or ListOfSizeStep) && TakesReferred(step.Writes))
         && Output.Index().All(o => o.Item != register || o.Index < Referred.Length && Referred[o.Index]);
 
@@ -324,7 +324,7 @@ internal sealed record Pipeline(
     public static Pipeline Pruned(Pipeline whole, Func<int, StorageType> storageOf, bool gathers)
     {
         whole = Entered(whole);
-        HashSet<int> live = [.. whole.Output, .. whole.Probe?.Keys ?? [], .. whole.Many?.Reads ?? []];
+        HashSet<int> live = [.. whole.Output, .. whole.Probe?.Reads ?? [], .. whole.Many?.Reads ?? []];
         List<Step> steps = [];
         NextUse next = NextUse.Result;
         PredicateProgram[] filters = []; // those that come before anything else is computed

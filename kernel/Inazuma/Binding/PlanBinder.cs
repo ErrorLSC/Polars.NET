@@ -552,6 +552,12 @@ internal sealed partial class PlanBinder
             case LogicalPlan.Join join:
                 return Join(join);
 
+            case LogicalPlan.JoinAsOf join:
+            {
+                Bound? left = Node(join.left), right = Node(join.right);
+                return left is null || right is null ? null : Join(join, ToGoOn(left), ToGoOn(right));
+            }
+
             default:
                 // What is beneath it is looked at too, for its own parts.
                 foreach (LogicalPlan input in LogicalPlanOps.getInputs(plan)) _ = Node(input);
@@ -895,7 +901,6 @@ internal sealed partial class PlanBinder
     // The nodes the engine does not run, named without their text (a union's own text fails under Native AOT).
     private static string Name(LogicalPlan plan) => plan switch
     {
-        LogicalPlan.JoinAsOf => "JoinAsOf",
         LogicalPlan.Lateral => "Lateral",
         _ => "An unknown node",
     };

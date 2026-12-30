@@ -756,7 +756,11 @@ which it is true, before anything above the GroupBy runs.
   Without `AllowEq`, `<=` / `>=` become `<` / `>`, and Nearest skips a key equal to the left's. A null `on` or `by` key never
   matches, on either side. NaN is greater than every number, as in a sort, and equal to NaN.
   - Of right rows equal in all keys Forward takes the first that came, Backward and Nearest the last. Of two keys at one
-    distance Nearest takes the greater.
+    distance, one on each side of the left's, Nearest takes the greater; of two on one side the one next to it, also where both are
+    infinitely far from an infinity or a NaN.
+  - `Tolerance` is the greatest distance at which a key still matches: a time (`Duration`) for keys that are dates, times or
+    durations, the part of it below the keys' unit left off; a whole number of the keys' own values, or of the units a time is
+    stored in; a floating number for floating keys. A backend refuses by name what it cannot measure so.
   - `How` says which rows come out. Left: every left row once, the right columns null where it has no match. Inner: the
     left rows with a match. Semi and Anti: the left rows with a match, or without, and the left columns alone. Full: the
     rows of Left, then the right rows that are no left row's match, the left columns null. Right: the rows of Inner, then
