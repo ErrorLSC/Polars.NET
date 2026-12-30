@@ -22,6 +22,8 @@ type internal SqlTypeClass =
     /// A length of time (what lies between two timestamps, `INTERVAL '2 hours'`): no calendar's months.
     | Interval
     | Uuid
+    /// Bytes, any number of them.
+    | Blob
     /// A map of these key and value types.
     | Map of key: LogicalType * value: LogicalType
     /// A list of items of this type, of any number of them or of a fixed one (SqlTypes.fixedSize).
@@ -66,6 +68,9 @@ module internal SqlTypes =
             | :? TimestampType as t -> if System.String.IsNullOrEmpty t.Timezone then SqlTypeClass.Timestamp else SqlTypeClass.Instant
             | :? DurationType -> SqlTypeClass.Interval
             | :? FixedSizeBinaryType as t when Kaminari.Sazanami.Arrow.TypeSystem.ArrowTypes.IsUuid t -> SqlTypeClass.Uuid
+            | :? BinaryType
+            | :? BinaryViewType
+            | :? LargeBinaryType -> SqlTypeClass.Blob
             | :? MapType as m -> SqlTypeClass.Map(LogicalType.Arrow m.KeyField.DataType, LogicalType.Arrow m.ValueField.DataType)
             | :? ListType as l -> SqlTypeClass.List(LogicalType.Arrow l.ValueDataType)
             | :? LargeListType as l -> SqlTypeClass.List(LogicalType.Arrow l.ValueDataType)
@@ -131,6 +136,7 @@ module internal SqlTypes =
         | SqlTypeClass.Instant -> "TIMESTAMPTZ"
         | SqlTypeClass.Interval -> "INTERVAL"
         | SqlTypeClass.Uuid -> "UUID"
+        | SqlTypeClass.Blob -> "BLOB"
         | SqlTypeClass.Map(key, value) -> $"MAP({display key}, {display value})"
         | SqlTypeClass.List item ->
             match fixedSize t with
@@ -140,6 +146,20 @@ module internal SqlTypes =
             let shown = fields |> List.map (fun (name, field) -> $"{name} {display field}") |> String.concat ", "
             $"STRUCT({shown})"
         | SqlTypeClass.Other -> t.Display
+
+    /// The name typeof() gives a type, as DuckDB writes it.
+    let rec nameOf (t: LogicalType) : string =
+        match classify t with
+        | SqlTypeClass.Null -> "\"NULL\""
+        | SqlTypeClass.Floating 32 -> "FLOAT"
+        | SqlTypeClass.Decimal(p, s) -> $"DECIMAL({p},{s})"
+        | SqlTypeClass.Instant -> "TIMESTAMP WITH TIME ZONE"
+        | SqlTypeClass.Map(key, value) -> $"MAP({nameOf key}, {nameOf value})"
+        | SqlTypeClass.List item -> $"{nameOf item}[{fixedSize t |> Option.map string |> Option.defaultValue System.String.Empty}]"
+        | SqlTypeClass.Struct fields ->
+            let shown = fields |> List.map (fun (name, field) -> $"{name} {nameOf field}") |> String.concat ", "
+            $"STRUCT({shown})"
+        | _ -> display t
 
     /// The map type of these key and value types (keys never null).
     let mapOf (key: LogicalType) (value: LogicalType) : LogicalType option =
@@ -224,7 +244,7 @@ module internal SqlTypes =
         | _ -> false
 
     /// The names of the types a cast takes, for messages.
-    let names = "BOOLEAN, TINYINT, SMALLINT, INTEGER, BIGINT, the same without a sign (UTINYINT, USMALLINT, UINTEGER, UBIGINT), DECIMAL(p, s), REAL, DOUBLE, VARCHAR, DATE, TIME, TIMESTAMP, TIMESTAMPTZ, UUID, MAP(key, value), STRUCT(name type, ...)"
+    let names = "BOOLEAN, TINYINT, SMALLINT, INTEGER, BIGINT, the same without a sign (UTINYINT, USMALLINT, UINTEGER, UBIGINT), DECIMAL(p, s), REAL, DOUBLE, VARCHAR, DATE, TIME, TIMESTAMP, TIMESTAMPTZ, UUID, BLOB, MAP(key, value), STRUCT(name type, ...)"
 
     /// Whether a type is a struct or holds one, whose values have an order to sort by and none that `<` tells.
     let rec holdsStruct (t: LogicalType) : bool =
@@ -285,7 +305,8 @@ module internal SqlTypes =
         | SqlTypeClass.Instant, SqlTypeClass.Instant -> Some(if a = b then a else finerTime (inUtc a) (inUtc b))
         | SqlTypeClass.Instant, (SqlTypeClass.Timestamp | SqlTypeClass.Date | SqlTypeClass.String) -> Some(finerTime (inUtc a) LogicalTypes.DatetimeUtc)
         | (SqlTypeClass.Timestamp | SqlTypeClass.Date | SqlTypeClass.String), SqlTypeClass.Instant -> Some(finerTime (inUtc b) LogicalTypes.DatetimeUtc)
-        | SqlTypeClass.Interval, SqlTypeClass.Interval -> Some a
+        | SqlTypeClass.Interval, SqlTypeClass.Interval
+        | SqlTypeClass.Blob, SqlTypeClass.Blob -> Some a
         | SqlTypeClass.Date, SqlTypeClass.Timestamp
         | SqlTypeClass.Timestamp, SqlTypeClass.Date -> Some LogicalTypes.Datetime
         | SqlTypeClass.String, SqlTypeClass.Date -> Some b
@@ -368,6 +389,7 @@ module internal SqlTypes =
         | "DATE", [] -> Some LogicalTypes.Date
         | ("TIME" | "TIME WITHOUT TIME ZONE"), [] -> Some LogicalTypes.Time
         | ("UUID" | "GUID"), [] -> Some LogicalTypes.Uuid
+        | ("BLOB" | "BYTEA" | "VARBINARY" | "BINARY"), [] -> Some LogicalTypes.Binary
         | ("TIMESTAMPTZ" | "TIMESTAMP WITH TIME ZONE"), [] -> Some LogicalTypes.DatetimeUtc
         | ("TIMESTAMP" | "TIMESTAMP WITHOUT TIME ZONE"), [] -> Some LogicalTypes.Datetime
         | _ -> None

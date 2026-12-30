@@ -12,6 +12,7 @@ using Kaminari.Sazanami.Kernels;
 using Kaminari.Samidare;
 using Kaminari.Samidare.IR;
 using Kaminari.Sazanami.Arrow.Builders;
+using Kaminari.Sazanami.Blocks;
 using Kaminari.Sazanami.Data.Udf;
 using Kaminari.Sazanami.Marshalling;
 using Microsoft.FSharp.Collections;
@@ -804,7 +805,8 @@ internal static class PolarsScalarLowerer
             // String
             case ({ IsToUpper: true }, [var a]): return PolarsWrapper.StrToUpper(L(a));
             case ({ IsToLower: true }, [var a]): return PolarsWrapper.StrToLower(L(a));
-            case ({ IsToTitlecase: true }, [var a]): return PolarsWrapper.StrToTitlecase(L(a));
+            // (Polars' own to_titlecase makes other words of some: HELLO is Hello there, and 2nd stays.)
+            case ({ IsToTitlecase: true }, [var a]): return PolarsWrapper.Map(L(a), TextFunctions.TitleCased, NativeDataTypeResolver.GetDataTypeHandle(typeof(string)));
             case ({ IsLenChars: true }, [var a]): return PolarsWrapper.StrLenChars(L(a));
             case ({ IsLenBytes: true }, [var a]): return PolarsWrapper.StrLenBytes(L(a));
             case ({ IsReverse: true }, [var a]): return PolarsWrapper.StrReverse(L(a));
@@ -1088,6 +1090,13 @@ internal static class PolarsScalarLowerer
             case ({ IsHexDecode: true }, [var a]): return PolarsWrapper.StrHexDecode(L(a), false);
             case ({ IsBase64Encode: true }, [var a]): return PolarsWrapper.BinBase64Encode(L(a));
             case ({ IsBase64Decode: true }, [var a]): return PolarsWrapper.StrBase64Decode(L(a), false);
+            case (ScalarFunction.Digest digest, [var a]):
+            {
+                DigestKind kind = digest.algorithm.IsMd5 ? DigestKind.Md5 : digest.algorithm.IsSha1 ? DigestKind.Sha1 : DigestKind.Sha256;
+                return PolarsWrapper.Map(L(a), values => TextFunctions.Digested(values, kind), NativeDataTypeResolver.GetDataTypeHandle(typeof(byte[])));
+            }
+            case ({ IsEditDistance: true } or { IsHashValues: true }, _):
+                throw new NotSupportedException("The edit distance of two texts (levenshtein) and the hash of values (hash) are not supported by the Polars engine.");
 
             // Bitwise operations
             case ({ IsBitLeftShift: true }, [var a, ScalarExpr.Literal { value: LiteralValue.Int32 n }]): return PolarsWrapper.BitLeftShift(L(a), n.Item);

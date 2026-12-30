@@ -21,7 +21,7 @@ module internal SqlUuids =
             | ValueNone -> ValueNone
         match SqlTypes.classify t, node.Type with
         | SqlTypeClass.Uuid, _ when node.IsGuid && not toUuids -> ValueSome(struct (ScalarExprOps.guidOfUuid e, LogicalTypes.Binary))
-        | SqlTypeClass.Other, _ when node.IsGuid && toUuids && t.Equals LogicalTypes.Binary -> ValueSome(struct (ScalarExprOps.uuidOfGuid e, LogicalTypes.Uuid))
+        | SqlTypeClass.Blob, _ when node.IsGuid && toUuids && t.Equals LogicalTypes.Binary -> ValueSome(struct (ScalarExprOps.uuidOfGuid e, LogicalTypes.Uuid))
         | SqlTypeClass.List item, _ when node.Children.Length = 1 && not node.IsMap ->
             match items node.Children.[0] item e with
             | ValueSome(struct (list, item)) -> ValueSome(struct (list, listOf item))

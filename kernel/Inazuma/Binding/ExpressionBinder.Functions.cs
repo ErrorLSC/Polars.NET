@@ -182,7 +182,7 @@ internal sealed partial class ExpressionBinder
                 return Mapped(e, text, TypeOf(text)!, node, (target, input) => new CaseStep(target, input, f.func.IsToLower ? TextCase.Lower : TextCase.Upper));
             case ScalarExpr.Function { func: { IsStrip: true } or { IsStripStart: true } or { IsStripEnd: true }, args: [var text, ScalarExpr.Literal { value: (LiteralValue.String or LiteralValue.Null) and var set }] } f when IsText(text):
                 return Mapped(e, text, TypeOf(text)!, node, (target, input) => new StripStep(target, input, (set as LiteralValue.String)?.Item, !f.func.IsStripEnd, !f.func.IsStripStart));
-            case ScalarExpr.Function { func: { IsLenChars: true } or { IsLenBytes: true } } f when f.args is [var text] && IsText(text) && TypeOf(e) is UInt32Type:
+            case ScalarExpr.Function { func: { IsLenChars: true } or { IsLenBytes: true } } f when f.args is [var text] && (IsText(text) || f.func.IsLenBytes && IsBinary(text)) && TypeOf(e) is UInt32Type:
                 return Mapped(e, text, UInt32Type.Default, node, (target, input) => new TextLengthStep(target, input, f.func.IsLenBytes));
             case ScalarExpr.Function { func.IsReverse: true, args: [var text] } when IsText(text):
                 return Mapped(e, text, StringViewType.Default, node, (target, input) => new ReverseStep(target, input));
@@ -219,6 +219,41 @@ internal sealed partial class ExpressionBinder
                 return ByRow([text, times], static (inputs, scratch, room) => TextBlocks.Repeated(inputs[0], inputs[1], scratch, room));
             case ScalarExpr.Function { func.IsStrTranslate: true, args: [var text, ScalarExpr.Literal { value: LiteralValue.String { Item: var from } }, ScalarExpr.Literal { value: LiteralValue.String { Item: var to } }] } when IsText(text):
                 return Mapped(e, text, StringViewType.Default, node, (target, input) => new TranslateStep(target, input, from, to));
+            // Bytes: a text's are its own in UTF-8, stored as they are; a binary is the text it is in UTF-8, or null.
+            case ScalarExpr.Cast { targetType: LogicalType.Arrow { arrowType: BinaryType or BinaryViewType } } c when IsText(c.expr):
+                return Mapped(e, c.expr, BinaryViewType.Default, node, static (target, input) => new SameStorageStep(target, input));
+            case ScalarExpr.Cast { isStrict: false, targetType: LogicalType.Arrow { arrowType: StringType or StringViewType } } c when IsBinary(c.expr):
+                return Mapped(e, c.expr, StringViewType.Default, node, static (target, input) => new TextOfBytesStep(target, input));
+            case ScalarExpr.Function { func: ScalarFunction.Digest { algorithm: var algorithm }, args: [var bytes] } when IsBinary(bytes):
+                return Mapped(e, bytes, BinaryViewType.Default, node, (target, input) => new DigestStep(target, input, algorithm.IsMd5 ? DigestKind.Md5 : algorithm.IsSha1 ? DigestKind.Sha1 : DigestKind.Sha256));
+            case ScalarExpr.Function { func.IsToUpper: true, args: [ScalarExpr.Function { func.IsHexEncode: true, args: [var bytes] }] } when IsBinary(bytes):
+                return Mapped(e, bytes, StringViewType.Default, node, static (target, input) => new BytesTextStep(target, input, BytesText.HexUpper));
+            case ScalarExpr.Function { func: { IsHexEncode: true } or { IsBase64Encode: true }, args: [var bytes] } f when IsBinary(bytes):
+                return Mapped(e, bytes, StringViewType.Default, node, (target, input) => new BytesTextStep(target, input, f.func.IsHexEncode ? BytesText.HexLower : BytesText.Base64));
+            case ScalarExpr.Function { func: { IsHexDecode: true } or { IsBase64Decode: true }, args: [var text] } f when IsText(text):
+                return Mapped(e, text, BinaryViewType.Default, node, (target, input) => new BytesReadStep(target, input, f.func.IsBase64Decode));
+            case ScalarExpr.Function { func: ScalarFunction.IntegerHex { upper: var upper }, args: [var number] } when TypeOf(number) is IntegerType shownHex:
+                return Mapped(e, number, StringViewType.Default, node, (target, input) => new IntegerHexStep(target, input, StorageTypes.Of(shownHex), upper));
+            case ScalarExpr.Function { func.IsToTitlecase: true, args: [var text] } when IsText(text):
+                return Mapped(e, text, StringViewType.Default, node, static (target, input) => new TitleStep(target, input));
+            case ScalarExpr.Function { func.IsEditDistance: true, args: [ScalarExpr.Literal { value: LiteralValue.String { Item: var other } }, var text] } when IsText(text):
+                return Mapped(e, text, Int64Type.Default, node, (target, input) => new DistanceStep(target, input, System.Text.Encoding.UTF8.GetBytes(other)));
+            case ScalarExpr.Function { func.IsEditDistance: true, args: [var text, ScalarExpr.Literal { value: LiteralValue.String { Item: var other } }] } when IsText(text):
+                return Mapped(e, text, Int64Type.Default, node, (target, input) => new DistanceStep(target, input, System.Text.Encoding.UTF8.GetBytes(other)));
+            case ScalarExpr.Function { func.IsEditDistance: true, args: [var first, var second] } when IsText(first) && IsText(second):
+            {
+                int x = Bind(first, node), y = Bind(second, node);
+                return x == None || y == None ? None : Made(e, Int64Type.Default, [x, y], target => new DistanceByRowStep(target, x, y));
+            }
+            case ScalarExpr.Function { func.IsHashValues: true, args: { IsEmpty: false } hashed } when hashed.All(v => TypeOf(v) is { } type && HashBlocks.Takes(StorageOf(type))):
+            {
+                int[] inputs = [.. hashed.Select(v => Bind(v, node))];
+                if (inputs.Contains(None)) return None;
+                // (Of a null it is a number too.)
+                int target = Add(UInt64Type.Default, e, Under(inputs));
+                Steps.Add(new HashStep(target, inputs, [.. hashed.Select(v => StorageOf(TypeOf(v)!))]));
+                return target;
+            }
             case ScalarExpr.Function { func.IsCodePoint: true, args: [var text] } when IsText(text):
                 return Mapped(e, text, Int32Type.Default, node, static (target, input) => new CodePointStep(target, input, toText: false));
             case ScalarExpr.Function { func.IsTextOfCodePoint: true, args: [var code] } when TypeOf(code) is Int64Type:
@@ -499,6 +534,12 @@ internal sealed partial class ExpressionBinder
 
     /// <summary>Whether an expression over registers gives strings.</summary>
     private bool IsText(ScalarExpr text) => TypeOf(text) is StringType or StringViewType;
+
+    /// <summary>Whether an expression over registers gives binaries, of any length each.</summary>
+    private bool IsBinary(ScalarExpr bytes) => TypeOf(bytes) is BinaryType or BinaryViewType;
+
+    /// <summary>How a function takes values of a type: strings and binaries as views.</summary>
+    private static StorageType StorageOf(IArrowType type) => type is NullType ? StorageType.Null : ValueTypes.IsBytes(type) ? StorageType.Views : StorageTypes.Of(type);
 
     /// <summary>Whether a guard is the literal true: every row is taken.</summary>
     private static bool IsTrue(ScalarExpr guard) => guard is ScalarExpr.Literal { value: LiteralValue.Bool { Item: true } };

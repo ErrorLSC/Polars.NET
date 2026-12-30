@@ -686,6 +686,6 @@ public sealed partial class PlanTests
         Assert.StartsWith("GroupBy: Quantile", parts[0]);
         Assert.StartsWith("GroupBy: ", parts[1]);
         // What is above a grouping is looked at too.
-        Assert.Contains(Parts(Project(GroupBy(Scan(), [("k", Col("T"))], [("m", Agg(AggKind.Median, Col("T")))]), ("u", ScalarExpr.NewFunction(ScalarFunction.ToTitlecase, ListModule.OfArray([Col("k")]), LogicalTypes.String)))), static p => p.Contains("to_titlecase"));
+        Assert.Contains(Parts(Project(GroupBy(Scan(), [("k", Col("T"))], [("m", Agg(AggKind.Median, Col("T")))]), ("u", ScalarExpr.NewFunction(ScalarFunction.NewCustom("no_such_function"), ListModule.OfArray([Col("k")]), LogicalTypes.String)))), static p => p.Contains("no_such_function"));
     }
 }

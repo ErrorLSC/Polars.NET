@@ -740,6 +740,22 @@ public static class SqlCases
         "SELECT id, list_transform(s, x -> left(x, id) || right(x, 1)) AS a FROM arrays ORDER BY id",
     ];
 
+    /// <summary>Bytes: digests, hexadecimal digits and Base64, and texts as bytes and back; edit distances (of ASCII, for DuckDB counts bytes); the names of types (Inazuma's alone).</summary>
+    public static TheoryData<string> BytesAndDistances =>
+    [
+        "SELECT s, md5(s) AS a, sha1(s) AS b, sha256(s) AS c, md5(encode(s)) AS d, md5(NULL) AS e FROM txt ORDER BY s",
+        "SELECT s, hex(s) AS a, to_hex(encode(s)) AS b, to_base64(encode(s)) AS c, base64(encode(left(s, 2))) AS d, lower(hex(s)) AS e FROM txt ORDER BY s",
+        "SELECT i, hex(i) AS a, hex(i::TINYINT) AS b, hex(abs(i)::UBIGINT) AS c, hex(i::BIGINT * 4000000000) AS d, hex(NULL::VARCHAR) AS e FROM num ORDER BY i",
+        "SELECT s, decode(encode(s)) AS a, decode(unhex(hex(s))) AS b, decode(from_base64(to_base64(encode(s)))) AS c, octet_length(encode(s)) AS d, hex(unhex('0' || hex(s))) AS e FROM txt ORDER BY s",
+        "SELECT hex(unhex('4a4B')) AS a, hex(unhex('616')) AS b, hex(from_hex('')) AS c, hex(from_base64('')) AS d, hex(from_base64('/+8=')) AS e, unhex(NULL) IS NULL AS f, hex(NULL::BLOB) AS g, octet_length(unhex('00ff00')) AS h",
+        "SELECT s FROM txt WHERE encode(s) = unhex('61') OR encode(s) > unhex('7a') ORDER BY encode(s), s",
+        "SELECT count(DISTINCT encode(s)) AS a, hex(min(encode(s))) AS b, hex(max(encode(s))) AS c FROM txt",
+        "SELECT hex(b) AS a, count(*) AS n FROM (SELECT encode(left(s, 1)) AS b FROM txt) q GROUP BY b ORDER BY b",
+        "SELECT a.x, b.x AS y, levenshtein(a.x, b.x) AS d, editdist3(b.x, a.x) AS e, levenshtein(a.x, 'sitting') AS f, levenshtein('ab', b.x) AS g, levenshtein(a.x, NULL) AS h FROM (VALUES ('kitten'), ('sitting'), (''), ('ab'), ('ba'), (NULL), (repeat('abcdefg', 10)), (repeat('gfedcba', 11))) a(x), (VALUES ('kitten'), ('a'), (''), ('abab'), (repeat('bcdefga', 10)), (repeat('xy', 40)), (NULL)) b(x) ORDER BY 1, 2",
+        "SELECT typeof(1) AS a, typeof('a') AS b, typeof(NULL) AS c, typeof(1.5) AS d, typeof([1]) AS e, typeof(DATE '2024-01-01') AS f, typeof({'a': 1, 'b': 'x'}) AS g, typeof(1.5::FLOAT) AS h, typeof(MAP {'a': 1.25}) AS i, typeof(encode('a')) AS j, typeof(hash(1)) AS k, typeof([1.5::DOUBLE]::DOUBLE[1]) AS l, typeof(levenshtein('a', 'b')) AS m",
+        "SELECT i, typeof(i) AS a, typeof(sum(i) OVER ()) = typeof(sum(i) OVER ()) AS b, if(i > 3, 'x', 'y') AS c FROM num ORDER BY i",
+    ];
+
     /// <summary>Dates and times as text by a format and out of it, made of their parts, and what lies between them (Inazuma's alone).</summary>
     public static TheoryData<string> TimesAndIntervals =>
     [

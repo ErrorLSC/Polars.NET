@@ -407,7 +407,7 @@ public sealed partial class PlanTests
     [Fact]
     public void Everything_NotSupported_IsNamed()
     {
-        ScalarExpr upper = ScalarExpr.NewFunction(ScalarFunction.ToTitlecase, ListModule.OfArray([Col("T")]), LogicalTypes.String);
+        ScalarExpr upper = ScalarExpr.NewFunction(ScalarFunction.NewCustom("no_such_function"), ListModule.OfArray([Col("T")]), LogicalTypes.String);
         ScalarExpr middle = ScalarExpr.NewAggregation(AggKind.NewQuantile(0.5, QuantileMethod.Nearest), Col("L"), false);
         LogicalPlan plan = LogicalPlan.NewExplode(
             WithColumns(LogicalPlan.NewFilter(Scan(), Bin(BinaryOp.Eq, upper, Lit(LiteralValue.NewString("A")))),
@@ -415,7 +415,7 @@ public sealed partial class PlanTests
             ListModule.OfArray(["I", "L"]), false, false);
         var refused = Assert.Throws<UnsupportedPlanException>(() => CompiledQuery.Create(plan, [SourceBinding.NewTable(NoRows)]));
         Assert.Equal(5, refused.Parts.Count);
-        Assert.Contains("to_titlecase", refused.Parts[0]);
+        Assert.Contains("no_such_function", refused.Parts[0]);
         Assert.StartsWith("Filter: ", refused.Parts[0]);
         Assert.Contains("col(\"T\")", refused.Parts[0]);
         Assert.StartsWith("WithColumns: Quantile", refused.Parts[1]);

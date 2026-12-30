@@ -1,5 +1,8 @@
 using System.Collections;
+using System.Globalization;
 using System.Runtime.CompilerServices;
+using System.Security.Cryptography;
+using System.Text;
 using Kaminari.Samidare;
 using Polars.CSharp.Linq;
 
@@ -70,6 +73,16 @@ public class LinqBytesTests
         Native(q => Set(q).OrderBy(x => x.Id).Select(x => Convert.ToBase64String(x.Bytes)));
         Native(q => Set(q).OrderBy(x => x.Id).Select(x => Convert.ToHexString(x.Bytes)));
         Native(q => Set(q).OrderBy(x => x.Id).Select(x => Convert.ToHexStringLower(x.Bytes)));
+    }
+
+    /// <summary>Digests and title case run in .NET's own code, a column at a time; Polars' to_titlecase made Hello of HELLO.</summary>
+    [Fact]
+    public void Digests_and_title_case_are_dotnets()
+    {
+        Native(q => Set(q).OrderBy(x => x.Id).Select(x => Convert.ToHexString(MD5.HashData(x.Bytes))));
+        Native(q => Set(q).OrderBy(x => x.Id).Select(x => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes("é" + x.Id)))));
+        Native(q => Set(q).OrderBy(x => x.Id).Select(x => Convert.ToBase64String(SHA1.HashData(x.Bytes))));
+        Native(q => q.OrderBy(x => x.Id).Select(x => CultureInfo.InvariantCulture.TextInfo.ToTitleCase("hello HELLO o'NEIL 2nd élan " + x.Id)));
     }
 
     [Fact]

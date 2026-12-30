@@ -209,6 +209,102 @@ internal sealed class CodePointStep(int target, int input, bool toText) : MemoSt
     protected override ColumnBlock Map(in ColumnBlock block, BlockScratch scratch, MapMemo? memo) => toText ? TextBlocks.OfCodePoints(block, scratch, memo) : TextBlocks.CodePoints(block, scratch, memo);
 }
 
+/// <summary>The digests of binaries.</summary>
+internal sealed class DigestStep(int target, int input, DigestKind kind) : RewriteStep(target, input)
+{
+    protected override ColumnBlock Rewrite(in ColumnBlock block, BlockScratch scratch, MapMemo memo, ReadOnlySpan<ulong> wanted) => TextBlocks.Digested(block, kind, scratch, memo, wanted);
+}
+
+/// <summary>The bytes of binaries as text.</summary>
+internal sealed class BytesTextStep(int target, int input, BytesText form) : RewriteStep(target, input)
+{
+    protected override ColumnBlock Rewrite(in ColumnBlock block, BlockScratch scratch, MapMemo memo, ReadOnlySpan<ulong> wanted) => TextBlocks.BytesShown(block, form, scratch, memo, wanted);
+}
+
+/// <summary>The bytes strings say in hexadecimal digits or in Base64, null where one says none.</summary>
+internal sealed class BytesReadStep(int target, int input, bool isBase64) : RewriteStep(target, input)
+{
+    protected override ColumnBlock Rewrite(in ColumnBlock block, BlockScratch scratch, MapMemo memo, ReadOnlySpan<ulong> wanted) => TextBlocks.BytesRead(block, isBase64, scratch, memo, wanted);
+}
+
+/// <summary>The texts binaries are in UTF-8, null where one is none.</summary>
+internal sealed class TextOfBytesStep(int target, int input) : MemoStep(target, input)
+{
+    public override bool AsksEntries => false;
+
+    protected override ColumnBlock Map(in ColumnBlock block, BlockScratch scratch, MapMemo? memo) => TextBlocks.TextsOfBytes(block, scratch, memo);
+}
+
+/// <summary>Integers of <paramref name="storage"/> in hexadecimal digits.</summary>
+internal sealed class IntegerHexStep(int target, int input, StorageType storage, bool upper) : RewriteStep(target, input)
+{
+    protected override ColumnBlock Rewrite(in ColumnBlock block, BlockScratch scratch, MapMemo memo, ReadOnlySpan<ulong> wanted) => storage switch
+    {
+        StorageType.Int8 => TextBlocks.HexOf<sbyte>(block, upper, scratch, memo, wanted),
+        StorageType.UInt8 => TextBlocks.HexOf<byte>(block, upper, scratch, memo, wanted),
+        StorageType.Int16 => TextBlocks.HexOf<short>(block, upper, scratch, memo, wanted),
+        StorageType.UInt16 => TextBlocks.HexOf<ushort>(block, upper, scratch, memo, wanted),
+        StorageType.Int32 => TextBlocks.HexOf<int>(block, upper, scratch, memo, wanted),
+        StorageType.UInt32 => TextBlocks.HexOf<uint>(block, upper, scratch, memo, wanted),
+        StorageType.Int64 => TextBlocks.HexOf<long>(block, upper, scratch, memo, wanted),
+        _ => TextBlocks.HexOf<ulong>(block, upper, scratch, memo, wanted),
+    };
+}
+
+/// <summary>Strings in title case.</summary>
+internal sealed class TitleStep(int target, int input) : RewriteStep(target, input)
+{
+    protected override ColumnBlock Rewrite(in ColumnBlock block, BlockScratch scratch, MapMemo memo, ReadOnlySpan<ulong> wanted) => TextBlocks.Titled(block, scratch, memo, wanted);
+}
+
+/// <summary>The edit distances of strings from <paramref name="other"/> (UTF-8).</summary>
+internal sealed class DistanceStep(int target, int input, byte[] other) : RewriteStep(target, input)
+{
+    protected override ColumnBlock Rewrite(in ColumnBlock block, BlockScratch scratch, MapMemo memo, ReadOnlySpan<ulong> wanted) => TextBlocks.Distances(block, other, scratch, memo, wanted);
+}
+
+/// <summary>The edit distances of the strings of two registers.</summary>
+internal sealed class DistanceByRowStep(int target, int first, int second) : Step
+{
+    public override IEnumerable<int> Reads => [first, second];
+
+    public override int Writes => target;
+
+    public override bool TakesSelection => true;
+
+    public override void Run(Worker worker) => worker.Registers[target] = TextBlocks.Distances(worker.Registers[first], worker.Registers[second], worker.Wanted, worker.Scratch);
+}
+
+/// <summary>The hash of the values of some registers together.</summary>
+internal sealed class HashStep(int target, int[] inputs, StorageType[] storages) : Step
+{
+    public override bool TakesEntries => true;
+
+    public override IEnumerable<int> Reads => inputs;
+
+    public override int Writes => target;
+
+    public override void Run(Worker worker)
+    {
+        MapMemo[] memos = worker.State(this, static (step, _) => new Memos(((HashStep)step).Width)).Each;
+        foreach (MapMemo memo in memos) worker.Told(memo);
+        worker.Registers[target] = HashBlocks.Of(worker.Gather(inputs), storages, worker.Length, memos, worker.Scratch);
+    }
+
+    private int Width => inputs.Length;
+
+    /// <summary>What is kept of each register.</summary>
+    private sealed class Memos(int count) : IDisposable
+    {
+        public MapMemo[] Each { get; } = [.. Enumerable.Range(0, count).Select(static _ => new MapMemo())];
+
+        public void Dispose()
+        {
+            foreach (MapMemo memo in Each) memo.Dispose();
+        }
+    }
+}
+
 /// <summary>The strings of two registers compared as .NET compares them by their units.</summary>
 internal sealed class CompareTextStep(int target, int first, int second, bool ignoresCase) : Step
 {

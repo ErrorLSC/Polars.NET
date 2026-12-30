@@ -498,6 +498,8 @@ type ScalarFunction =
     // a backend runs it natively only where its own engine reads it alike (IBackendCapabilities.IsRegexPatternSupported).
     | ToUpper
     | ToLower
+    /// `[text]`: .NET's TextInfo.ToTitleCase of it, of the invariant culture: the first letter of each word a capital, the others small; a word
+    /// all in capitals stays as it is. Null for null.
     | ToTitlecase
     | LenChars
     | LenBytes
@@ -556,10 +558,21 @@ type ScalarFunction =
     | RegexEscape
     | Head
     | Tail
+    /// `[bytes]` over binaries: their hexadecimal digits in lower case. Null for null. (A text's bytes are its Cast to a binary, in UTF-8.)
     | HexEncode
+    /// `[text]`: the bytes its hexadecimal digits of either case say; null where it is none such, and for null.
     | HexDecode
+    /// `[bytes]` over binaries: their Base64. Null for null.
     | Base64Encode
+    /// `[text]`: the bytes it says in Base64; null where it is none, and for null.
     | Base64Decode
+    /// `[bytes]` over binaries: their digest, a binary. Null for null.
+    | Digest of algorithm: DigestAlgorithm
+    /// `[a; b]` over texts: their Levenshtein distance, in characters (code points) put in, left out or changed: an Int64. Null where either is null.
+    | EditDistance
+    /// `[a; b; ...]` over values without items (lists, maps, structs): a UInt64 made of them all, in their order. The same for equal values from run to run;
+    /// integers of any width are hashed alike, a null has a hash of its own: never null.
+    | HashValues
     | StrToInteger of targetType: LogicalType
     | StrToDecimal
 
@@ -978,6 +991,11 @@ type ScalarFunction =
         | ScalarFunction.HexDecode -> "hex_decode"
         | ScalarFunction.Base64Encode -> "base64_encode"
         | ScalarFunction.Base64Decode -> "base64_decode"
+        | ScalarFunction.Digest DigestAlgorithm.Md5 -> "digest_md5"
+        | ScalarFunction.Digest DigestAlgorithm.Sha1 -> "digest_sha1"
+        | ScalarFunction.Digest DigestAlgorithm.Sha256 -> "digest_sha256"
+        | ScalarFunction.EditDistance -> "edit_distance"
+        | ScalarFunction.HashValues -> "hash_values"
         | ScalarFunction.StrToInteger _ -> "str_to_integer"
         | ScalarFunction.StrToDecimal -> "str_to_decimal"
         | ScalarFunction.DtYear -> "dt_year"
@@ -1207,6 +1225,11 @@ type ScalarFunction =
         | "hex_decode" -> ScalarFunction.HexDecode
         | "base64_encode" -> ScalarFunction.Base64Encode
         | "base64_decode" -> ScalarFunction.Base64Decode
+        | "digest_md5" -> ScalarFunction.Digest DigestAlgorithm.Md5
+        | "digest_sha1" -> ScalarFunction.Digest DigestAlgorithm.Sha1
+        | "digest_sha256" -> ScalarFunction.Digest DigestAlgorithm.Sha256
+        | "edit_distance" -> ScalarFunction.EditDistance
+        | "hash_values" -> ScalarFunction.HashValues
         | "str_to_integer" -> ScalarFunction.StrToInteger LogicalTypes.Int64
         | "str_to_decimal" -> ScalarFunction.StrToDecimal
         | "dt_year" -> ScalarFunction.DtYear

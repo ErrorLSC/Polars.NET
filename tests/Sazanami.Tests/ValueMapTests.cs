@@ -17,7 +17,7 @@ public unsafe class ValueMapTests
 
     private static byte[][] Bytes(IEnumerable<int> numbers) => [.. numbers.Select(static n => MemoryMarshal.AsBytes([n]).ToArray())];
 
-    private static ColumnBlock Texts(string?[] rows, BlockScratch scratch)
+    internal static ColumnBlock Texts(string?[] rows, BlockScratch scratch)
     {
         byte[] all = [.. rows.SelectMany(static r => Encoding.UTF8.GetBytes(r ?? ""))];
         byte* bytes = scratch.RentPointer<byte>(all.Length);

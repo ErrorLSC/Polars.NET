@@ -38,6 +38,9 @@ a decoder or a record splitter of your own.
 | A glob over '/'-separated paths | `GlobPattern` |
 | XML in memory without `System.Xml` (workbook parts, object stores' answers): tokens, attributes, entities decoded | [`Xml`](Xml/README.md) (`XmlSpanScanner<TRefusal>`, `XmlText`) |
 | Sizes in bytes as people write them (`512MiB`, `1.5GB`) | `ByteSizes` (`TryParseSpark`: as Spark reads a setting, `128mb` = 128 MiB) |
+| Bytes as hexadecimal digits in UTF-8, and back | `HexText` (`Write`, `TryRead`) |
+| Text in title case, as .NET's `TextInfo.ToTitleCase` | `TitleCase` (`Most`, `Write`) |
+| How many characters two texts are apart (Levenshtein) | `EditDistance` (`Of`) |
 
 ## Encodings
 

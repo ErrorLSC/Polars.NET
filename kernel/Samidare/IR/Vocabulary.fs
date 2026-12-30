@@ -79,6 +79,16 @@ type VectorMetric =
     /// The sum of the products (the dot product).
     | InnerProduct
 
+/// A hash function of cryptography, as ScalarFunction.Digest computes it.
+[<RequireQualifiedAccess>]
+type DigestAlgorithm =
+    /// 16 bytes.
+    | Md5
+    /// 20 bytes.
+    | Sha1
+    /// 32 bytes.
+    | Sha256
+
 /// Tie-breaking method for Rank
 [<RequireQualifiedAccess>]
 type RankMethod =

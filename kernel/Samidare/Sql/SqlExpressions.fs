@@ -148,6 +148,7 @@ module internal SqlExpressions =
               "contains"; "concat_ws"; "split_part"; "substring_index"; "string_split"; "str_split"; "split"; "string_to_array"
               "regexp_matches"; "regexp_full_match"; "regexp_replace"; "regexp_extract"; "regexp_extract_all"; "regexp_split_to_array"; "str_split_regex"; "string_split_regex"; "regexp_escape"
               "ifnull"; "greatest"; "least"; "xor"; "bit_count"; "repeat"; "chr"; "ascii"; "unicode"; "ord"; "translate"; "strlen"; "normalize"; "is_normalized"; "nfc_normalize"
+              "md5"; "sha1"; "sha256"; "hex"; "to_hex"; "unhex"; "from_hex"; "to_base64"; "base64"; "from_base64"; "encode"; "decode"; "levenshtein"; "editdist3"; "hash"; "typeof"; "iif"
               "floor"; "ceil"; "ceiling"; "trunc"; "sign"; "mod"; "sqrt"; "cbrt"; "exp"; "ln"; "log"; "log10"; "log2"; "power"; "pow"; "pi"; "degrees"; "radians"
               "sin"; "cos"; "tan"; "asin"; "acos"; "atan"; "atan2"; "sinh"; "cosh"; "tanh"
               "date_trunc"; "time_bucket"; "date_bin"; "date_part"; "datepart"; "date_diff"; "datediff"; "last_day"
@@ -2308,10 +2309,10 @@ module internal SqlExpressions =
                 if ScalarExprOps.readsElement made.Expr then fail binder span $"Aggregate functions are not allowed for each item of a list: {name}() reads the item" (Some "A list's own functions (list_sum, list_max, ...) read its items.")
                 grouping.Aggregate made
         | None when rankNames.Contains name || navigationNames.Contains name || distributionNames.Contains name -> fail binder span $"{name}() needs OVER (...)" (Some $"Write {name}() OVER (ORDER BY ...).")
-        | None when name = "if" ->
+        | None when name = "if" || name = "iif" ->
             match call.Arguments with
             | [ condition; whenTrue; otherwise ] when not call.Distinct -> bindNode binder { Kind = SqlExprKind.Case(None, [ condition, whenTrue ], Some otherwise); Span = span }
-            | args -> fail binder span $"if() takes a condition and two values, not {args.Length} argument(s)" (Some "Write if(condition, value, other value).")
+            | args -> fail binder span $"{name}() takes a condition and two values, not {args.Length} argument(s)" (Some $"Write {name}(condition, value, other value).")
         | None -> scalarFunction binder span name call
 
     /// `single(x)`: the one value of the group that is not NULL, NULL where there is none. More than one fails the query, and says of which group. (No
@@ -2915,6 +2916,13 @@ module internal SqlExpressions =
         | _, SqlTypeClass.Null, _ -> exact
         // A map casts to a map (keys and values converted; TRY_CAST: null where a value does not convert).
         | _, SqlTypeClass.Map _, SqlTypeClass.Map _ -> if isTry then lenient v.Expr else exact
+        | _, SqlTypeClass.Blob, SqlTypeClass.Blob -> v
+        | _, SqlTypeClass.String, SqlTypeClass.Blob ->
+            fail binder span "Cannot cast VARCHAR to BLOB: a text says bytes in more ways than one" (Some "encode(x) gives the bytes of the text itself, unhex(x) and from_base64(x) those it says.")
+        | _, SqlTypeClass.Blob, SqlTypeClass.String ->
+            fail binder span "Cannot cast BLOB to VARCHAR: there is more than one text of bytes" (Some "decode(x) gives the text they are in UTF-8, hex(x) and to_base64(x) one of any bytes.")
+        | _, SqlTypeClass.Blob, _
+        | _, _, SqlTypeClass.Blob -> fail binder span $"Cannot cast {SqlTypes.display v.Type} to {SqlTypes.display target}" None
         | _, SqlTypeClass.Map _, _
         | _, _, SqlTypeClass.Map _ ->
             fail binder span $"Cannot cast {SqlTypes.display v.Type} to {SqlTypes.display target}: a map casts only to a map" None
@@ -3039,7 +3047,7 @@ module internal SqlExpressions =
         let t = LogicalType.ListOf itemType
         match items, SqlTypes.classify itemType with
         | [], _ -> value (lit (LiteralValue.EmptyList itemType)) t
-        | _, (SqlTypeClass.List _ | SqlTypeClass.Map _ | SqlTypeClass.Struct _ | SqlTypeClass.Other) -> value (ScalarExpr.Function(ScalarFunction.ListOf, items, t)) t
+        | _, (SqlTypeClass.List _ | SqlTypeClass.Map _ | SqlTypeClass.Struct _ | SqlTypeClass.Blob | SqlTypeClass.Other) -> value (ScalarExpr.Function(ScalarFunction.ListOf, items, t)) t
         // (Each item as the item type: a literal's own type may not be settled in the engine.)
         | _ -> value (ScalarExpr.Function(ScalarFunction.ListOf, items |> List.map (fun e -> ScalarExpr.Cast(e, itemType, true)), t)) t
 
@@ -3380,7 +3388,7 @@ module internal SqlExpressions =
             | "coalesce" | "ifnull" -> bindTogether binder $"combine {name}() arguments of" call.Arguments
             | "list_concat" | "array_concat" | "list_cat" | "array_cat" -> bindTogether binder "concatenate" call.Arguments
             | "list_intersect" | "array_intersect" | "list_has_any" | "array_has_any" | "list_has_all" | "array_has_all" -> bindTogether binder "compare the items of" call.Arguments
-            | "nullif" | "map" -> call.Arguments |> List.map (bind binder)
+            | "nullif" | "map" | "typeof" -> call.Arguments |> List.map (bind binder)
             | _ -> call.Arguments |> List.map (bind binder >> ofAnySize)
         let arity (counts: int list) =
             if not (counts |> List.contains args.Length) then
@@ -3411,6 +3419,13 @@ module internal SqlExpressions =
             match SqlTypes.classify args.[i].Type with
             | SqlTypeClass.List itemType -> itemType
             | _ -> fail binder call.Arguments.[i].Span $"Argument {i + 1} of {name}() is a list, not a value of type {SqlTypes.display args.[i].Type}" None
+        /// The bytes of a BLOB, or of a text in UTF-8.
+        let bytesArg (i: int) : ScalarExpr =
+            match SqlTypes.classify args.[i].Type with
+            | SqlTypeClass.Blob -> args.[i].Expr
+            | SqlTypeClass.String
+            | SqlTypeClass.Null -> ScalarExpr.Cast(textArg i, LogicalTypes.Binary, false)
+            | _ -> fail binder call.Arguments.[i].Span $"Argument {i + 1} of {name}() is text or a BLOB, not a value of type {SqlTypes.display args.[i].Type}" (Some "Convert it with CAST(... AS VARCHAR).")
         let str (s: string) = lit (LiteralValue.String s)
         let text (e: ScalarExpr) = value e LogicalTypes.String
         let double (e: ScalarExpr) = value e LogicalTypes.Float64
@@ -3468,6 +3483,69 @@ module internal SqlExpressions =
         | "translate" ->
             arity [ 3 ]
             text (fn ScalarFunction.StrTranslate [ textArg 0; str (stringLiteral 1); str (stringLiteral 2) ] LogicalTypes.String)
+        | "md5"
+        | "sha1"
+        | "sha256" ->
+            // In hexadecimal digits, in lower case.
+            arity [ 1 ]
+            let algorithm = match name with "md5" -> DigestAlgorithm.Md5 | "sha1" -> DigestAlgorithm.Sha1 | _ -> DigestAlgorithm.Sha256
+            text (fn ScalarFunction.HexEncode [ fn (ScalarFunction.Digest algorithm) [ bytesArg 0 ] LogicalTypes.Binary ] LogicalTypes.String)
+        | "hex"
+        | "to_hex" ->
+            // Digits in upper case: of a text's or a BLOB's bytes two each, of a whole number without zeros before them (one below 0 in 64 bits).
+            arity [ 1 ]
+            match SqlTypes.classify args.[0].Type with
+            | SqlTypeClass.Integer(64, false) -> text (fn (ScalarFunction.IntegerHex true) [ args.[0].Expr ] LogicalTypes.String)
+            | SqlTypeClass.Integer _ -> text (fn (ScalarFunction.IntegerHex true) [ ScalarExpr.Cast(args.[0].Expr, LogicalTypes.Int64, true) ] LogicalTypes.String)
+            | _ -> text (fn ScalarFunction.ToUpper [ fn ScalarFunction.HexEncode [ bytesArg 0 ] LogicalTypes.String ] LogicalTypes.String)
+        | "unhex"
+        | "from_hex"
+        | "from_base64" ->
+            arity [ 1 ]
+            let s = textArg 0
+            let read, what =
+                if name = "from_base64" then fn ScalarFunction.Base64Decode [ s ] LogicalTypes.Binary, "no Base64 (four characters for three bytes, filled up with =)"
+                else
+                    // (With a digit too few the first byte has one alone.)
+                    let isOdd = ScalarExpr.Binary(BinaryOp.Eq, ScalarExpr.Binary(BinaryOp.Modulo, ScalarExpr.Cast(fn ScalarFunction.LenBytes [ s ] LogicalTypes.UInt32, LogicalTypes.Int64, false), lit (LiteralValue.Int64 2L)), lit (LiteralValue.Int64 1L))
+                    let digits = ScalarExpr.Conditional(isOdd, ScalarExpr.Binary(BinaryOp.StringConcat, str "0", s), s)
+                    fn ScalarFunction.HexDecode [ digits ] LogicalTypes.Binary, "not made of hexadecimal digits alone"
+            value (fn (ScalarFunction.RequirePresent $"{name}('{{}}'): the text is {what}") [ read; s; ScalarExprOps.unguarded ] LogicalTypes.Binary) LogicalTypes.Binary
+        | "to_base64"
+        | "base64" ->
+            arity [ 1 ]
+            text (fn ScalarFunction.Base64Encode [ bytesArg 0 ] LogicalTypes.String)
+        | "encode" ->
+            // The bytes of a text, in UTF-8, and back.
+            arity [ 1 ]
+            value (ScalarExpr.Cast(textArg 0, LogicalTypes.Binary, false)) LogicalTypes.Binary
+        | "decode" ->
+            arity [ 1 ]
+            match SqlTypes.classify args.[0].Type with
+            | SqlTypeClass.Blob ->
+                let bytes = args.[0].Expr
+                let shown = fn ScalarFunction.ToUpper [ fn ScalarFunction.HexEncode [ bytes ] LogicalTypes.String ] LogicalTypes.String
+                text (fn (ScalarFunction.RequirePresent "decode(): the bytes {} are no text in UTF-8") [ ScalarExpr.Cast(bytes, LogicalTypes.String, false); shown; ScalarExprOps.unguarded ] LogicalTypes.String)
+            | SqlTypeClass.Null -> nullOf LogicalTypes.String
+            | _ -> fail binder call.Arguments.[0].Span $"decode() takes a BLOB, not a value of type {SqlTypes.display args.[0].Type}" (Some "encode(x) makes one of a text, unhex(x) of hexadecimal digits.")
+        | "levenshtein"
+        | "editdist3" ->
+            // Counted in characters (DuckDB counts bytes: levenshtein('é', 'e') is 2 there).
+            arity [ 2 ]
+            value (fn ScalarFunction.EditDistance [ textArg 0; textArg 1 ] LogicalTypes.Int64) LogicalTypes.Int64
+        | "hash" ->
+            // A function of our own: other numbers than DuckDB's.
+            if args.IsEmpty then fail binder span "hash() takes the values to hash, one or more" None
+            let hashed =
+                List.map2 (fun (e: SqlExpr) (v: SqlValue) ->
+                    match SqlTypes.classify v.Type with
+                    | SqlTypeClass.List _ | SqlTypeClass.Map _ | SqlTypeClass.Struct _ | SqlTypeClass.Other ->
+                        fail binder e.Span $"hash() takes no value of type {SqlTypes.display v.Type}" (Some "Hash what it is made of: hash(s.a, s.b).")
+                    | _ -> v.Expr) call.Arguments args
+            value (fn ScalarFunction.HashValues hashed LogicalTypes.UInt64) LogicalTypes.UInt64
+        | "typeof" ->
+            arity [ 1 ]
+            text (str (SqlTypes.nameOf args.[0].Type))
         | "strpos"
         | "instr" ->
             arity [ 2 ]
@@ -3521,7 +3599,8 @@ module internal SqlExpressions =
         | "octet_length"
         | "strlen" ->
             arity [ 1 ]
-            value (ScalarExpr.Cast(fn ScalarFunction.LenBytes [ textArg 0 ] LogicalTypes.UInt32, LogicalTypes.Int64, false)) LogicalTypes.Int64
+            let of' = if name = "octet_length" && SqlTypes.classify args.[0].Type = SqlTypeClass.Blob then args.[0].Expr else textArg 0
+            value (ScalarExpr.Cast(fn ScalarFunction.LenBytes [ of' ] LogicalTypes.UInt32, LogicalTypes.Int64, false)) LogicalTypes.Int64
         | "ifnull" ->
             arity [ 2 ]
             let values, t = unifyAll binder (call.Arguments |> List.map (fun a -> a.Span)) "combine ifnull() arguments of" args
@@ -4156,5 +4235,8 @@ module internal SqlExpressions =
             | SqlAggregates.Refused where -> fail binder span $"grouping() is not allowed {where}" None
         | _ ->
             let known = Set.unionMany [ aggregateNames; rankNames; navigationNames; distributionNames; scalarNames ] |> Set.toList
-            let hint = SqlNames.suggest name known |> Option.map (fun n -> $"Did you mean {n}?")
+            let hint =
+                match name with
+                | "initcap" -> Some "Databases disagree on what a word is, and on one in capitals. The first letter alone: upper(left(x, 1)) || lower(substr(x, 2))."
+                | _ -> SqlNames.suggest name known |> Option.map (fun n -> $"Did you mean {n}?")
             fail binder span $"Unknown function {name}()" hint

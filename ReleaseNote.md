@@ -90,6 +90,7 @@ The options of the writers were put in order; code that writes files with `Kamin
 ### New
 
 * `TensorPrimitives.Distance`, `CosineSimilarity` and `Dot` (`System.Numerics.Tensors`) over `float[]` and `double[]` members are computed by the engine: `docs.OrderBy(x => TensorPrimitives.Distance<float>(x.Embedding, query)).Take(10)`. Two vectors of different lengths, and one with a null item, fail the query with an error that says so.
+* `MD5.HashData`, `SHA1.HashData` and `SHA256.HashData` of a `byte[]`, and `Encoding.UTF8.GetBytes` of a text, are translated: `Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(x.Email)))` stays part of the query.
 
 ### Changed
 
@@ -104,6 +105,7 @@ The options of the writers were put in order; code that writes files with `Kamin
 ### Fixed
 
 * `SelectMany` over an array of objects with a constant member (`Month = "January", Sales = x.Jan`) gives that constant. It gave the name of the column read beside it (`Jan`).
+* `TextInfo.ToTitleCase` gives .NET's text: a word all in capitals stays (`HELLO`; it became `Hello`). A culture with capitals of its own (Turkish, Azerbaijani, Lithuanian, Dutch) runs in .NET.
 * `Except` of two list columns could give the items left in another order than the first list has them. They keep it, as in LINQ to Objects.
 * `OrderDescending()` of a list column with null items put the nulls first. They come last, as in LINQ to Objects.
 * Two sorts in a row (`OrderBy(a).OrderBy(b)`) by conditions on long lists (`list.Contains(x.Id)`) that are the same in their first 100 values lost one of the two keys: rows equal in the other came back in the wrong order.

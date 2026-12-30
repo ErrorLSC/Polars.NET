@@ -272,6 +272,15 @@ clusters around, not code points.
 is no part of it. What is looked for, replaced or repeated, and where a slice starts and ends, may be the row's own; a null among them makes
 the row null. The empty text is found in every text, at its start, and replacing it changes nothing. `CodePoint` and `TextOfCodePoint` are a
 character and its number in Unicode; SQL's `chr` fails for a number that is no character's, and SQL's `substr` for a length below 0.
+`EditDistance` (SQL's `levenshtein`) counts code points too, where DuckDB counts bytes. `ToTitlecase` is .NET's `ToTitleCase` of the invariant culture: a word all in
+capitals stays. SQL has no `initcap`: databases disagree on what a word is.
+
+**Bytes.** A binary (`LogicalTypes.Binary`, SQL's `BLOB`) is bytes, compared and ordered as such. A `Cast` of a text to it is the text's UTF-8 (SQL's `encode`), one back is null
+where the bytes are none (SQL's `decode` fails). SQL casts neither to the other by `CAST`: a text says bytes in more ways than one (`unhex`, `from_base64`). `HexDecode`
+and `Base64Decode` are null for a text that says none, on which SQL's functions fail; `unhex` puts a 0 before an odd number of digits. `Digest` is of a binary, and gives one.
+
+**`HashValues`** (SQL's `hash`) is a function of our own, not DuckDB's: users keep what they make with it, so its numbers do not change. Equal integers of all widths are hashed alike, a
+decimal as its digits without the point, a REAL as the DOUBLE it is, a text as its bytes; a null has a hash of its own.
 
 **Regular expressions** are .NET's, culture-invariant where case is ignored, and what is taken of a text is of its characters. A search for plain
 texts (`abc`, `^abc`, `(a|b)$`, `.*abc.*`) is written as one (`PatternShapes`), over the text in lower case where case is ignored: .NET's `$` stands before a last line feed too. A match

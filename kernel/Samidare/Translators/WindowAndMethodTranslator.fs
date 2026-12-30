@@ -785,6 +785,19 @@ module internal WindowAndMethodTranslator =
         | "IsNone" | "get_IsNone" when isOption -> Some false
         | _ -> None
 
+    /// The digest a class of System.Security.Cryptography computes, where the IR has it.
+    let private digestOf (t: Type) : DigestAlgorithm option =
+        if t = typeof<System.Security.Cryptography.MD5> then Some DigestAlgorithm.Md5
+        elif t = typeof<System.Security.Cryptography.SHA1> then Some DigestAlgorithm.Sha1
+        elif t = typeof<System.Security.Cryptography.SHA256> then Some DigestAlgorithm.Sha256
+        else None
+
+    /// Whether an encoding is UTF-8, as which strings are stored.
+    let private isUtf8 (encoding: Expression) : bool =
+        match PartialEvaluator.tryEvaluate encoding with
+        | Some(:? Encoding as encoding) -> encoding.CodePage = Encoding.UTF8.CodePage
+        | _ -> false
+
     let internal translateMethodCall
         (eval: ScalarExprEvaluator)
         (ctx: TranslationContext)
@@ -929,21 +942,29 @@ module internal WindowAndMethodTranslator =
                 else
                     None
 
-        elif m.Name = "ToTitleCase" && args.Length >= 1 then
-            match args |> List.tryFind (fun a -> a.Type = typeof<string>) with
-            | Some strExpr ->
+        // (Turkish, Azerbaijani and Lithuanian have capitals of their own, and Dutch writes IJ: those run in .NET.)
+        elif m.DeclaringType = typeof<TextInfo> && m.Name = "ToTitleCase" then
+            match PartialEvaluator.tryEvaluate target, args with
+            | Some(:? TextInfo as info), [ strExpr ] when not (List.contains (info.CultureName.Split('-').[0]) [ "tr"; "az"; "lt"; "nl" ]) ->
                 eval ctx strExpr |> Option.map (fun s -> ScalarExpr.Function(ScalarFunction.ToTitlecase, [ s ], LogicalTypes.String))
-            | None -> None
+            | _ -> None
+
+        // MD5.HashData(bytes) and its like, of a byte[]: most often Encoding.UTF8.GetBytes(text).
+        elif isNull target && m.Name = "HashData" && (digestOf m.DeclaringType).IsSome then
+            match args with
+            | [ bytes ] when bytes.Type = typeof<byte[]> ->
+                eval ctx bytes |> Option.map (fun b -> ScalarExpr.Function(ScalarFunction.Digest (digestOf m.DeclaringType).Value, [ b ], LogicalTypes.Binary))
+            | _ -> None
+
+        elif not (isNull m.DeclaringType) && typeof<Encoding>.IsAssignableFrom m.DeclaringType && m.Name = "GetBytes" && isUtf8 target then
+            match args with
+            | [ strExpr ] when strExpr.Type = typeof<string> -> eval ctx strExpr |> Option.map (fun s -> ScalarExpr.Cast(s, LogicalTypes.Binary, false))
+            | _ -> None
 
         elif not (isNull m.DeclaringType) && typeof<Encoding>.IsAssignableFrom m.DeclaringType && m.Name = "GetByteCount" then
             // Strings are stored as UTF-8, so only that encoding has a native byte count; any other runs as a UDF.
-            let isUtf8 =
-                match PartialEvaluator.tryEvaluate target with
-                | Some(:? Encoding as encoding) -> encoding.CodePage = Encoding.UTF8.CodePage
-                | _ -> false
-
             match args with
-            | [ strExpr ] when strExpr.Type = typeof<string> && isUtf8 ->
+            | [ strExpr ] when strExpr.Type = typeof<string> && isUtf8 target ->
                 eval ctx strExpr |> Option.map (fun s -> ScalarExpr.Function(ScalarFunction.LenBytes, [ s ], LogicalTypes.UInt32))
             | _ -> None
 

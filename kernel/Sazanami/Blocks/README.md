@@ -26,6 +26,8 @@ kernel that must handle offsets, dictionaries and constants itself.
 | Decimal arithmetic, rescaling, rounding to places, and casts between decimals, integers and floating values, the rows without room for their value named | `DecimalBlocks` |
 | Numbers added up or their extremes picked, over a block or by the group of each row; nulls counted | `AggregateKernels` (`Values`, `Sum`, `Add`, `AddCarrying`, `Pick`, `CountNulls`) |
 | Strings tested by a pattern, its matches counted, taken out, replaced, or what lies between them as lists; strings taken apart at a text | `TextBlocks` (`Matched`, `CountMatches`, `Extracted`, `AllExtracted`, `Replaced`, `Split`, `Parts`, `Like`) |
+| Digests of strings or binaries, their bytes in hexadecimal digits or Base64 and back, integers in hexadecimal; title case; edit distances | `TextBlocks` (`Digested`, `BytesShown`, `BytesRead`, `TextsOfBytes`, `HexOf`, `Titled`, `Distances`); of whole Arrow arrays `Kernels.TextFunctions` |
+| One number for the values of each row, the same every day (users keep it: not for the engine's own tables) | `HashBlocks` (`Of`) |
 | The value at a place among many, were they in order: medians and quantiles without a sort, by several threads | `PlaceSelect`; the places: `QuantileRule` |
 | Variances: of a block or by the group of each row, and of pieces put together | `Deviation`, `AggregateKernels.Deviate` |
 | Covariances, correlations and lines through pairs of numbers, alike | `Regression`, `AggregateKernels.Relate`; the pairs from structs: `NestedBlocks.Pairs` |

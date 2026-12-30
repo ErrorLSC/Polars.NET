@@ -395,6 +395,10 @@ module internal SchemaInference =
                 | ScalarFunction.UuidOfGuid
                 | ScalarFunction.RandomUuid _ -> LogicalTypes.Uuid
                 | ScalarFunction.GuidText _ -> LogicalTypes.String
+                | ScalarFunction.Digest _ | ScalarFunction.HexDecode | ScalarFunction.Base64Decode -> LogicalTypes.Binary
+                | ScalarFunction.HexEncode | ScalarFunction.Base64Encode -> LogicalTypes.String
+                | ScalarFunction.EditDistance -> LogicalTypes.Int64
+                | ScalarFunction.HashValues -> LogicalTypes.UInt64
                 | ScalarFunction.IntegerHex _ -> LogicalTypes.String
                 | ScalarFunction.FixedText _ | ScalarFunction.FloatScientific _ | ScalarFunction.PercentText _ | ScalarFunction.CustomNumberText _ -> LogicalTypes.String
                 | ScalarFunction.CharCode | ScalarFunction.CompareOrdinal | ScalarFunction.CompareOrdinalIgnoreCase -> LogicalTypes.Int32

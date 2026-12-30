@@ -18,6 +18,9 @@ internal static unsafe partial class TextBlocks
     /// <summary>A string made of another, that of a row.</summary>
     internal interface IRewrite
     {
+        /// <summary>Whether there may be nothing a string becomes, which is then written as a length below 0: the row is null.</summary>
+        static virtual bool MayLack => false;
+
         /// <summary>The most bytes what <paramref name="text"/> becomes has: no more than it takes, where that is far from the text's own (the room for a block is the sum).</summary>
         int Most(ReadOnlySpan<byte> text, int row);
 
@@ -99,12 +102,19 @@ internal static unsafe partial class TextBlocks
             int size = (int)result.Buffers->Length;
             byte* bytes = result.Buffers->Pointer;
             UInt128* target = (UInt128*)result.Values;
+            ulong* found = TMaker.MayLack ? Bits(flat.Length, scratch) : null; // set by OR
+            if (TMaker.MayLack) result.Valid = found;
             for (int row = 0; row < length; row++)
             {
                 target[row] = default;
                 if (!IsSet(rows, row) || own.TryShort(flat, row, target + row)) continue;
                 Span<byte> to = new(bytes + used, size - used);
                 int written = own.Write(flat, row, to);
+                if (TMaker.MayLack)
+                {
+                    if (written < 0) continue;
+                    found[row >> 6] |= 1UL << (row & 63);
+                }
                 if (written > BytesTests.MaxInline)
                 {
                     SetLong((int*)(target + row), bytes, ref used, written);
@@ -121,6 +131,9 @@ internal static unsafe partial class TextBlocks
     /// <summary>What writes a string for a row of a flat block.</summary>
     private interface IMaker
     {
+        /// <summary>Whether a row may have no string, which is then written as a length below 0: the row is null.</summary>
+        static virtual bool MayLack => false;
+
         /// <summary>The most bytes those of <paramref name="rows"/> take together.</summary>
         long Most(in ColumnBlock flat, ulong* rows);
 
@@ -132,6 +145,8 @@ internal static unsafe partial class TextBlocks
 
     private readonly struct Rewriting<TRewrite>(TRewrite rewrite) : IMaker where TRewrite : struct, IRewrite
     {
+        public static bool MayLack => TRewrite.MayLack;
+
         public long Most(in ColumnBlock flat, ulong* rows)
         {
             int length = flat.Length;

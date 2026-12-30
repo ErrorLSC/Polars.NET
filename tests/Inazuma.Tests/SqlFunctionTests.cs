@@ -74,6 +74,7 @@ public sealed class SqlFunctionTests : IClassFixture<SqlFunctionTests.SqlData>
     [MemberData(nameof(SqlCases.ShortForms), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.Exclusions), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.TextsByRow), MemberType = typeof(SqlCases))]
+    [MemberData(nameof(SqlCases.BytesAndDistances), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.Maps), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.MapKeys), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.Arrays), MemberType = typeof(SqlCases))]
@@ -285,6 +286,52 @@ public sealed class SqlFunctionTests : IClassFixture<SqlFunctionTests.SqlData>
     [InlineData("make_timestamp(2024, 2, 29, 24, 0, 3.5)", "make_timestamp(2024, 2, 29, 24, 0, 3.5): there is no such time")]
     public void ADateThatIsNone_Fails(string value, string message) =>
         Assert.StartsWith(message, Assert.Throws<InvalidOperationException>(() => Rows($"SELECT {value} FROM num WHERE i = -3")).Message);
+
+    /// <summary>Texts that say no bytes, and bytes that are no text, fail on the rows that reach them, and say which.</summary>
+    [Theory]
+    [InlineData("unhex('zz')", "unhex('zz'): the text is not made of hexadecimal digits alone")]
+    [InlineData("unhex('6 1')", "unhex('6 1'): the text is not made of hexadecimal digits alone")]
+    [InlineData("from_base64('YWJ')", "from_base64('YWJ'): the text is no Base64")]
+    [InlineData("decode(unhex('61ff'))", "decode(): the bytes 61FF are no text in UTF-8")]
+    public void BytesThatAreNone_Fail(string value, string message)
+    {
+        Assert.StartsWith(message, Assert.Throws<InvalidOperationException>(() => Rows($"SELECT {value} FROM num")).Message);
+        Assert.All(Rows($"SELECT CASE WHEN i > 1000 THEN {value} END FROM num"), static row => Assert.Null(row[0]));
+    }
+
+    /// <summary>An edit distance counts characters, where DuckDB counts bytes.</summary>
+    [Fact]
+    public void AnEditDistance_IsInCharacters() =>
+        Assert.Equal([1L, 1L, 2L, 1L], Rows("SELECT iif(levenshtein('é', 'e') = 1, 1, 0), levenshtein('日本', '日'), levenshtein('日本語', '本'), levenshtein(s, 'a😀c') FROM (VALUES ('a😀b')) t(s)").Single().Select(Convert.ToInt64));
+
+    /// <summary>
+    /// The hash is our own, and users keep what they make with it: these numbers do not change. Equal numbers of all widths have one, a null has one, and the order counts.
+    /// </summary>
+    [Fact]
+    public void AHash_IsTheSameEveryDay()
+    {
+        object?[] row = Rows("SELECT hash(1), hash(1::BIGINT), hash(1::UTINYINT), hash(1::DECIMAL(38, 0)), hash('a'), hash(NULL), hash(1.5::DOUBLE), hash(1.5::FLOAT), hash(true), hash(1, 'a'), hash('a', 1), hash('a', NULL), hash(encode('a')), hash(DATE '1970-01-02')").Single();
+        Assert.All(row, static value => Assert.IsType<ulong>(value));
+        Assert.All((int[])[1, 2, 3, 8, 13], i => Assert.Equal(row[0], row[i]));
+        Assert.Equal(row[6], row[7]);
+        Assert.Equal(row[4], row[12]);
+        Assert.Equal(7, row.Distinct().Count());
+        Assert.Equal([16572613472718614229UL, 16629034431890738719, 7959387129412676716UL, 8667687477201839709UL, 18220930063321483347], ((int[])[0, 4, 5, 6, 9]).Select(i => row[i]));
+        // Of as many buckets as you like each has its share.
+        Assert.All(Rows("SELECT hash(x) % 10 AS b, count(*) AS n FROM range(100000) r(x) GROUP BY b"), static bucket => Assert.InRange(Convert.ToInt64(bucket[1]), 9500, 10500));
+        Assert.Contains("Hash what it is made of", Assert.ThrowsAny<Exception>(() => Rows("SELECT hash([1])")).Message);
+    }
+
+    /// <summary>What a cast to or from bytes leaves open is said by a function; initcap has a rule of its own in each database.</summary>
+    [Theory]
+    [InlineData("s::BLOB", "encode(x)")]
+    [InlineData("encode(s)::VARCHAR", "decode(x)")]
+    [InlineData("encode(s)::INTEGER", "Cannot cast BLOB to INTEGER")]
+    [InlineData("decode(s)", "decode() takes a BLOB")]
+    [InlineData("md5(1)", "md5() is text or a BLOB")]
+    [InlineData("initcap(s)", "upper(left(x, 1))")]
+    [InlineData("iif(true, 1)", "iif(condition, value, other value)")]
+    public void WhatBytesCannotDo_IsSaid(string value, string message) => Assert.Contains(message, Assert.ThrowsAny<Exception>(() => Rows($"SELECT {value} FROM txt")).Message);
 
     /// <summary>What no text comes of fails on the rows that reach it: a number that is no character's, a length below 0 (which DuckDB counts backwards), more than a text holds.</summary>
     [Fact]
