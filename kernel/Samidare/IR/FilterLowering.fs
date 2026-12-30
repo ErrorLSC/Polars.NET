@@ -538,7 +538,8 @@ module internal FilterLowering =
                         piece.Append c |> ignore
                         go (at + 2) before
                     | ValueNone -> None
-                | '\\' | '.' | '*' | '+' | '?' | '|' | '(' | ')' | '[' | ']' | '{' | '}' | '^' | '$' -> None
+                // (A bracket that closes nothing is itself: Regex.Escape leaves it as it is.)
+                | '\\' | '.' | '*' | '+' | '?' | '|' | '(' | ')' | '[' | '{' | '^' | '$' -> None
                 | c ->
                     piece.Append c |> ignore
                     go (at + 1) before
