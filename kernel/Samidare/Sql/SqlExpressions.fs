@@ -149,7 +149,7 @@ module internal SqlExpressions =
               "regexp_matches"; "regexp_full_match"; "regexp_replace"; "regexp_extract"; "regexp_extract_all"; "regexp_split_to_array"; "str_split_regex"; "string_split_regex"; "regexp_escape"
               "ifnull"; "greatest"; "least"; "xor"; "bit_count"; "repeat"; "chr"; "ascii"; "unicode"; "ord"; "translate"; "strlen"; "normalize"; "is_normalized"; "nfc_normalize"
               "md5"; "sha1"; "sha256"; "hex"; "to_hex"; "unhex"; "from_hex"; "to_base64"; "base64"; "from_base64"; "encode"; "decode"; "levenshtein"; "editdist3"; "hash"; "typeof"; "iif"; "format"; "printf"; "random"
-              "json_extract"; "json_extract_path"; "json_extract_string"; "json_extract_path_text"; "json_value"; "json_query"; "json_type"; "json_array_length"; "json_keys"; "json_exists"; "json_valid"
+              "json_extract"; "json_extract_path"; "json_extract_string"; "json_extract_path_text"; "json_value"; "json_query"; "json_type"; "json_array_length"; "json_keys"; "json_exists"; "json_valid"; "from_json"; "json_transform"
               "floor"; "ceil"; "ceiling"; "trunc"; "sign"; "mod"; "sqrt"; "cbrt"; "exp"; "ln"; "log"; "log10"; "log2"; "power"; "pow"; "pi"; "degrees"; "radians"
               "sin"; "cos"; "tan"; "asin"; "acos"; "atan"; "atan2"; "sinh"; "cosh"; "tanh"
               "date_trunc"; "time_bucket"; "date_bin"; "date_part"; "datepart"; "date_diff"; "datediff"; "date_sub"; "datesub"; "last_day"
@@ -3072,7 +3072,67 @@ module internal SqlExpressions =
                 match json with
                 | ScalarExpr.Function(ScalarFunction.JsonRead(JsonReading.Json, before), [ whole; _ ], _) -> whole, before + path.Substring 1
                 | _ -> json, path
-            value (ScalarExpr.Function(ScalarFunction.JsonRead(reading, path), [ json; ScalarExprOps.unguarded ], t)) t
+            let isMany = Kaminari.Sazanami.Json.JsonPath.Parse(path).IsMany
+            match reading with
+            | JsonReading.Json
+            | JsonReading.Text when isMany ->
+                let t = LogicalType.ListOf LogicalTypes.String
+                value (ScalarExpr.Function(ScalarFunction.JsonReadAll(reading, path), [ json; ScalarExprOps.unguarded ], t)) t
+            | JsonReading.Exists -> value (ScalarExpr.Function(ScalarFunction.JsonRead(reading, path), [ json; ScalarExprOps.unguarded ], t)) t
+            | _ when isMany ->
+                let span = match key with Some(span, _) -> span | None -> textSpan
+                fail binder span $"{name} tells of one value, and a path with * leads to many" (Some $"Of each of them: list_transform(j -> '$.a[*]', x -> {name.TrimEnd('(', ')')}(x)). As a list of texts they are j ->> '$.a[*]'.")
+            | _ -> value (ScalarExpr.Function(ScalarFunction.JsonRead(reading, path), [ json; ScalarExprOps.unguarded ], t)) t
+
+    /// The type `from_json` reads values as: one of SQL's by its name, or as DuckDB writes it in JSON: `{"a": "INTEGER", "b": ["VARCHAR"]}`.
+    and private jsonShape (binder: SqlBinder) (span: SqlSpan) (shape: string) : LogicalType =
+        let example = Some "Write STRUCT(id INTEGER, tags VARCHAR[]), or {\"id\": \"INTEGER\", \"tags\": [\"VARCHAR\"]}."
+        let named (name: string) =
+            let read = try SqlParser.parseType name with :? SqlException as e -> fail binder span $"'{name}' is no type: {e.Reason}" example
+            match SqlTypes.ofTypeName read with
+            | Some t -> t
+            | None when name.Trim().Equals("JSON", StringComparison.OrdinalIgnoreCase) -> LogicalTypes.String
+            | None -> fail binder span $"'{name}' is no type" (Some $"Types: {SqlTypes.names}.")
+        let rec ofElement (e: System.Text.Json.JsonElement) : LogicalType =
+            Depth.check ()
+            match e.ValueKind with
+            | System.Text.Json.JsonValueKind.String -> named (e.GetString())
+            | System.Text.Json.JsonValueKind.Array when e.GetArrayLength() = 1 -> LogicalType.ListOf(ofElement e.[0])
+            | System.Text.Json.JsonValueKind.Object when e.EnumerateObject() |> Seq.isEmpty |> not ->
+                let fields = e.EnumerateObject() |> Seq.map (fun p -> p.Name, ofElement p.Value) |> List.ofSeq
+                match fields |> List.countBy (fun (name, _) -> name.ToUpperInvariant()) |> List.tryFind (fun (_, count) -> count > 1) with
+                | Some(name, _) -> fail binder span $"The type has two fields named {name}, case aside" None
+                | None -> SqlTypes.structOf fields
+            | _ -> fail binder span $"{e.GetRawText()} says no type" example
+        match shape.TrimStart() with
+        | s when s.StartsWith '{' || s.StartsWith '[' || s.StartsWith '"' ->
+            use document = try System.Text.Json.JsonDocument.Parse shape with :? System.Text.Json.JsonException as e -> fail binder span $"The type is no JSON: {e.Message}" example
+            ofElement document.RootElement
+        | _ -> named shape
+
+    /// `from_json(j, type)`: the value of a JSON text as `t`: a struct of its members, a list of its items, anything else TRY_CAST of its text. What is not there, or is none of
+    /// its type, is NULL.
+    and private ofJson (binder: SqlBinder) (span: SqlSpan) (json: ScalarExpr) (path: string) (t: LogicalType) : SqlValue =
+        Depth.check ()
+        let read (reading: JsonReading) = ScalarExpr.Function(ScalarFunction.JsonRead(reading, path), [ json; ScalarExprOps.unguarded ], LogicalTypes.String)
+        match SqlTypes.classify t with
+        | SqlTypeClass.Struct fields ->
+            let made = structValue (fields |> List.map (fun (name, t) -> name, ofJson binder span json (path + Kaminari.Sazanami.Json.JsonPath.OfName(name).Substring 1) t))
+            value (ScalarExpr.Conditional(ScalarExpr.Unary(UnaryOp.IsNull, read JsonReading.Text), lit (LiteralValue.Null t), made.Expr)) t
+        | SqlTypeClass.List item ->
+            let isText = match SqlTypes.classify item with SqlTypeClass.String -> true | _ -> false
+            let texts = LogicalType.ListOf LogicalTypes.String
+            let items = ScalarExpr.Function(ScalarFunction.JsonReadAll((if isText then JsonReading.Text else JsonReading.Json), path + "[*]"), [ json; ScalarExprOps.unguarded ], texts)
+            let converted = if isText then items else ScalarExpr.Function(ScalarFunction.ListEval, [ items; (ofJson binder span (ScalarExpr.Column "") "$" item).Expr ], t)
+            let isArray = ScalarExpr.Binary(BinaryOp.Eq, read JsonReading.Type, lit (LiteralValue.String "ARRAY"))
+            value (ScalarExpr.Conditional(isArray, converted, lit (LiteralValue.Null t))) t
+        | SqlTypeClass.Map _ -> fail binder span "from_json() makes no maps" (Some "json_keys(j) are the names, j ->> '$.*' the values.")
+        | SqlTypeClass.Blob
+        | SqlTypeClass.Interval
+        | SqlTypeClass.Null
+        | SqlTypeClass.Other -> fail binder span $"from_json() reads no {SqlTypes.display t}" None
+        | SqlTypeClass.String -> value (read JsonReading.Text) t
+        | _ -> castTo binder span span (value (read JsonReading.Text) LogicalTypes.String) t true
 
     /// `CAST(v AS target)`, `TRY_CAST(v AS target)`.
     and private castTo (binder: SqlBinder) (span: SqlSpan) (operandSpan: SqlSpan) (v: SqlValue) (target: LogicalType) (isTry: bool) : SqlValue =
@@ -3999,6 +4059,11 @@ module internal SqlExpressions =
         | "printf" ->
             if args.IsEmpty then fail binder span $"{name}() takes a format and the values it writes" (Some(if name = "format" then "format('{}: {:.2f}', name, price)" else "printf('%s: %.2f', name, price)"))
             formatted binder span name (call.Arguments |> List.map (fun a -> a.Span)) (stringLiteral 0) args.Tail
+        | "from_json"
+        | "json_transform" ->
+            arity [ 2 ]
+            let t = jsonShape binder call.Arguments.[1].Span (stringLiteral 1)
+            ofJson binder span (textArg 0) "$" t
         | "json_valid" ->
             arity [ 1 ]
             value (fn ScalarFunction.JsonValid [ textArg 0 ] LogicalTypes.Boolean) LogicalTypes.Boolean

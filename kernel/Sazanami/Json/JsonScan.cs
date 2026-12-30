@@ -1,4 +1,7 @@
+using System.Numerics;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 
 namespace Kaminari.Sazanami.Json;
 
@@ -10,10 +13,25 @@ internal static class JsonScan
 {
     /// <summary>The first byte at or behind <paramref name="p"/> that is no white space; the length of <paramref name="text"/> where there is none.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static int White(ReadOnlySpan<byte> text, int p)
+    public static int White(ReadOnlySpan<byte> text, int p) => (uint)p < (uint)text.Length && text[p] <= ' ' ? AnyWhite(text, p) : p;
+
+    // (Most JSON has none.)
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static int AnyWhite(ReadOnlySpan<byte> text, int p)
     {
         while ((uint)p < (uint)text.Length && text[p] is (byte)' ' or (byte)'\n' or (byte)'\r' or (byte)'\t') p++;
         return p;
+    }
+
+    // The byte at or behind p that is no white space, p moved to it; 0 at the end.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static byte Next(ReadOnlySpan<byte> text, ref int p)
+    {
+        if ((uint)p >= (uint)text.Length) return 0;
+        byte c = text[p];
+        if (c > ' ') return c;
+        p = AnyWhite(text, p);
+        return At(text, p);
     }
 
     /// <summary>The byte at <paramref name="p"/>, 0 behind the end.</summary>
@@ -21,7 +39,23 @@ internal static class JsonScan
     public static byte At(ReadOnlySpan<byte> text, int p) => (uint)p < (uint)text.Length ? text[p] : (byte)0;
 
     /// <summary>The place behind the string whose opening quote is at <paramref name="p"/>; -1 where it is none.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static int String(ReadOnlySpan<byte> text, int p, out bool escaped)
+    {
+        escaped = false;
+        if (p + 1 + Vector128<byte>.Count <= text.Length)
+        {
+            // Up to 15 bytes without an escape, at once.
+            var bytes = Vector128.LoadUnsafe(ref MemoryMarshal.GetReference(text), (nuint)(p + 1));
+            var stops = Vector128.LessThan(bytes, Vector128.Create((byte)0x20)) | Vector128.Equals(bytes, Vector128.Create((byte)'"')) | Vector128.Equals(bytes, Vector128.Create((byte)'\\'));
+            uint mask = stops.ExtractMostSignificantBits();
+            int end = p + 1 + BitOperations.TrailingZeroCount(mask);
+            if (mask != 0 && text[end] == '"') return end + 1;
+        }
+        return AnyString(text, p, out escaped);
+    }
+
+    private static int AnyString(ReadOnlySpan<byte> text, int p, out bool escaped)
     {
         escaped = false;
         int i = p + 1;
@@ -91,6 +125,14 @@ internal static class JsonScan
         static bool Digits(ReadOnlySpan<byte> text, ref int p)
         {
             int from = p;
+            // Eight at a time: of those the first that is none (the sum's carry reaches only bytes behind it).
+            while (BitConverter.IsLittleEndian && p + 8 <= text.Length)
+            {
+                ulong digits = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref MemoryMarshal.GetReference(text), p)) ^ 0x3030_3030_3030_3030;
+                ulong others = (digits + 0x7676_7676_7676_7676 | digits) & 0x8080_8080_8080_8080;
+                p += others == 0 ? 8 : BitOperations.TrailingZeroCount(others) >> 3;
+                if (others != 0) return p > from;
+            }
             while ((uint)p < (uint)text.Length && (uint)(text[p] - '0') <= 9) p++;
             return p > from;
         }
@@ -117,52 +159,83 @@ internal static class JsonScan
     {
         // A bit for each level, 1 for an object: written as it is opened.
         Span<ulong> levels = stackalloc ulong[JsonTokenReader.MaxDepth / 64];
-        int level = 0;
+        int level = 0, outer = 0;
         count = 0;
         while (true)
         {
             // An object or an array opens.
             bool isObject = text[p] == '{';
+            byte close = isObject ? (byte)'}' : (byte)']';
             if (depth + level >= JsonTokenReader.MaxDepth) return -1;
             ulong bit = 1UL << (level & 63);
             ref ulong word = ref levels[level >> 6];
             word = isObject ? word | bit : word & ~bit;
             level++;
-            p = White(text, p + 1);
-            bool more = At(text, p) != (isObject ? '}' : ']');
+            p++;
+            byte c = Next(text, ref p);
+            bool closes = c == close;
             while (true)
             {
-                if (more)
+                if (closes)
                 {
-                    if (level == 1) count++;
-                    if (isObject && (p = Name(text, p, out _)) < 0) return -1;
-                    if (At(text, p) is (byte)'{' or (byte)'[') break;
-                    if ((p = Simple(text, p)) < 0) return -1;
+                    // What stands behind it belongs to the one around it.
+                    p++;
+                    if (--level == 0)
+                    {
+                        count = outer;
+                        return p;
+                    }
+                    isObject = (levels[(level - 1) >> 6] >> ((level - 1) & 63) & 1) != 0;
+                    close = isObject ? (byte)'}' : (byte)']';
                 }
                 else
                 {
-                    // It closes: what stands behind it belongs to the one around it.
-                    p++;
-                    if (--level == 0) return p;
-                    isObject = (levels[(level - 1) >> 6] >> ((level - 1) & 63) & 1) != 0;
+                    outer += level == 1 ? 1 : 0;
+                    if (isObject)
+                    {
+                        if (c != '"' || (p = String(text, p, out _)) < 0 || Next(text, ref p) != ':') return -1;
+                        p++;
+                        c = Next(text, ref p);
+                    }
+                    if (c == '"') p = String(text, p, out _);
+                    else if (c is (byte)'{' or (byte)'[') break;
+                    else p = Simple(text, p);
+                    if (p < 0) return -1;
                 }
-                p = White(text, p);
-                byte c = At(text, p);
-                more = c == ',';
-                if (more) p = White(text, p + 1);
-                else if (c != (isObject ? '}' : ']')) return -1;
+                c = Next(text, ref p);
+                closes = c == close;
+                if (closes) continue;
+                if (c != ',') return -1;
+                p++;
+                c = Next(text, ref p);
             }
         }
     }
 
-    /// <summary>The place of the value behind the name whose quote is at <paramref name="p"/>; -1 where there is no name and colon.</summary>
-    public static int Name(ReadOnlySpan<byte> text, int p, out bool escaped)
+    /// <summary>The place of the value behind the name whose quote is at <paramref name="p"/>, and the <paramref name="name"/> as it is written; -1 where there is no name and colon.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static int Name(ReadOnlySpan<byte> text, int p, out ReadOnlySpan<byte> name, out bool escaped)
     {
+        name = default;
         escaped = false;
+        int quote = p;
         if (At(text, p) != '"' || (p = String(text, p, out escaped)) < 0) return -1;
+        name = text[(quote + 1)..(p - 1)];
         p = White(text, p);
         return At(text, p) == ':' ? White(text, p + 1) : -1;
     }
+
+    /// <summary>What a value is that begins with <paramref name="first"/>.</summary>
+    public static JsonKind KindOf(byte first) => first switch
+    {
+        (byte)'{' => JsonKind.Object,
+        (byte)'[' => JsonKind.Array,
+        (byte)'"' => JsonKind.String,
+        (byte)'t' => JsonKind.True,
+        (byte)'f' => JsonKind.False,
+        (byte)'n' => JsonKind.Null,
+        _ => JsonKind.Number,
+    };
 
     /// <summary>Whether <paramref name="text"/> is one JSON value, and nothing but white space around it.</summary>
     public static bool IsValid(ReadOnlySpan<byte> text)

@@ -355,7 +355,8 @@ internal sealed record Pipeline(
             steps.Add(step);
         }
         steps.Reverse();
-        return StructFieldsRead.Narrowed(whole with { Steps = [.. steps], Columns = [.. whole.Columns.Where(c => live.Contains(c.Register))] });
+        Pipeline pruned = StructFieldsRead.Narrowed(whole with { Steps = [.. steps], Columns = [.. whole.Columns.Where(c => live.Contains(c.Register))] });
+        return pruned with { Steps = [.. JsonReadStep.Together(pruned.Steps)] };
 
         // The limits before all other steps that leave rows out become the window of the rows that enter. (One that skips rows stays
         // where something is computed before it: that may fail, for the rows skipped too.)

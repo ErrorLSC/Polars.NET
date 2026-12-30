@@ -748,6 +748,9 @@ type ScalarFunction =
     /// `[text; guard]`: `reading` of the value at `path` (Sazanami's JsonPath: `$.a[0]`) in a text that is JSON: null for null and where the path leads to nothing. A text that is
     /// no JSON fails the query where `guard` is true (RaisingGuards); elsewhere there is null.
     | JsonRead of reading: JsonReading * path: string
+    /// `[text; guard]`: the values a path with wildcards (`$.a[*].b`: every item, `$.*`: every member) leads to in a text that is JSON, as `reading` (Json or Text) tells of
+    /// each: a list of texts, an empty one where it leads to nothing. Null for null; a text that is no JSON fails as JsonRead's does.
+    | JsonReadAll of reading: JsonReading * path: string
     /// `[text]`: whether it is JSON, as strictly as RFC 8259 has it. Null for null.
     | JsonValid
 
@@ -1099,6 +1102,7 @@ type ScalarFunction =
         | ScalarFunction.StructJsonEncode -> "struct_json_encode"
         | ScalarFunction.StrJsonDecode _ -> "str_json_decode"
         | ScalarFunction.JsonRead _ -> "json_read"
+        | ScalarFunction.JsonReadAll _ -> "json_read_all"
         | ScalarFunction.JsonValid -> "json_valid"
         | ScalarFunction.Shift -> "shift"
         | ScalarFunction.ShiftNonNull -> "shift_non_null"

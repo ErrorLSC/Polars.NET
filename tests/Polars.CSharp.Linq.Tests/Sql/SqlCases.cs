@@ -784,6 +784,17 @@ public static class SqlCases
         "SELECT x, json_valid(x) AS a, CASE WHEN json_valid(x) THEN x ->> 'a' END AS b, CASE WHEN json_valid(x) AND x ->> 'a' = '1' THEN 'one' END AS c FROM (VALUES ('{\"a\":1}'), ('{\"a\":'), (''), ('a'), ('null'), (NULL), ('{\"a\":2}')) v(x) ORDER BY x",
         "SELECT '{\"a\":\"5\"}' ->> 'a' || 'x' AS a, 'x' || ('{\"a\":\"5\"}' ->> 'a') AS b, ('{\"a\":\"5\"}' ->> 'a')::INTEGER + 1 AS c, '{\"a\":1}' ->> 'a' = '1' AS d, '[1,2]' -> 5 AS e, NULL::VARCHAR -> 'a' AS f, '{\"a\":1}' -> NULL AS g",
         "SELECT list_transform(['{\"a\":1}', '{\"a\":\"b\"}'], x -> json_extract_string(x, 'a')) AS a, list_transform([1, 2], x -> x + 1) AS b",
+        $"SELECT j, j -> '$.l[*]' AS a, j ->> '$.l[*]' AS b, j -> '$[*].a' AS c, j ->> '$.*' AS d, j -> '$.b.*' AS e FROM {JsonTexts} ORDER BY j",
+        $$$"""SELECT j, from_json(j, '{"a":"VARCHAR","b":{"c":"VARCHAR"}}') AS a, from_json(j, '{"a":"INTEGER"}').a AS b, from_json(j, '["VARCHAR"]') AS c FROM {{{JsonTexts}}} WHERE j IS NULL OR j <> '1.5' ORDER BY j""",
+        """
+        SELECT from_json(j, '{"id":"INTEGER","price":"DECIMAL(7,2)","day":"DATE","tags":["VARCHAR"],"at":{"x":"DOUBLE","ok":"BOOLEAN"},"rows":[{"n":"BIGINT","l":["INTEGER"]}]}') AS r
+        FROM (VALUES ('{"id":1,"price":1.5,"day":"2024-02-29","tags":["a",null,"b\"c"],"at":{"x":1.25,"ok":true},"rows":[{"n":1,"l":[1,2]},{"n":null},{"l":[]}]}'), ('{"id":"x","tags":[],"rows":[]}'), ('{"id":2,"at":null,"tags":null}'), ('null'), (NULL)) v(j) ORDER BY j
+        """,
+        "SELECT x, x LIKE '{%}' AS a, x LIKE '[%]%b' AS b, x LIKE '%a]%{b}%' AS c, x LIKE '{_}' AS d FROM (VALUES ('{a}'), ('[a]b'), ('xa]{b}'), (NULL), ('{')) v(x) WHERE x LIKE '%}' OR x LIKE '[%]%' OR x IS NULL ORDER BY x",
+        // (Read together: before a filter and behind it, under a condition and beside it, of a dictionary's strings.)
+        $"SELECT j ->> 'a' AS a, j -> 'b' AS b, json_type(j, 'a') AS c, json_exists(j, 'b') AS d, json_array_length(j, 'l')::BIGINT AS e, j ->> 'a' AS f, json_extract_string(j, '$.a') AS g FROM {JsonTexts} WHERE j ->> '$.b.c' <> 'x' OR json_type(j, 'a') = 'NULL' ORDER BY j",
+        "SELECT x, CASE WHEN json_valid(x) THEN x ->> 'a' END AS a, CASE WHEN json_valid(x) THEN x ->> 'b' END AS b, CASE WHEN x LIKE '{%}' THEN x -> 'a' END AS c, CASE WHEN x LIKE '{%}' THEN x -> 'b' END AS d FROM (VALUES ('{\"a\":1,\"b\":\"x\"}'), ('{\"a\":'), (''), (NULL)) v(x) ORDER BY x",
+        "SELECT j ->> 'a' AS a, j ->> 'b' AS b, count(*) AS n FROM (SELECT concat('{\"a\":', (i % 3)::VARCHAR, ',\"b\":\"', (i % 2)::VARCHAR, '\"}') AS j FROM range(5000) r(i)) q GROUP BY 1, 2 ORDER BY 1, 2",
         $"SELECT json_extract_string(j, '$.b.c') AS a, json_extract(j, '$.b') AS b, json_extract_path_text(j, 'a') AS c, json_extract_path(j, 'l') AS d FROM {JsonTexts} ORDER BY j",
     ];
 

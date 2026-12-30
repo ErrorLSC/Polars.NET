@@ -71,13 +71,16 @@ internal static unsafe class MapKernel
             return memo is not null && made.Storage == StorageType.Views ? made : BlockKernels.Flatten(made, made.Storage, scratch);
         }
         ColumnBlock flat = BlockKernels.Flatten(block, storage, scratch);
-        ulong* rows = flat.Valid;
-        if (!wanted.IsEmpty)
-        {
-            rows = scratch.RentPointer<ulong>(wanted.Length); // every word is written
-            for (int w = 0; w < wanted.Length; w++) rows[w] = flat.Valid == null ? wanted[w] : wanted[w] & flat.Valid[w];
-        }
-        return map.Of(flat, rows, scratch, memo?.Room, ref failed);
+        return map.Of(flat, Wanted(flat.Valid, wanted, scratch), scratch, memo?.Room, ref failed);
+    }
+
+    /// <summary>The rows there is something to compute for: those of <paramref name="wanted"/> (empty: all) that are <paramref name="valid"/>; null: every row.</summary>
+    public static ulong* Wanted(ulong* valid, ReadOnlySpan<ulong> wanted, BlockScratch scratch)
+    {
+        if (wanted.IsEmpty) return valid;
+        ulong* rows = scratch.RentPointer<ulong>(wanted.Length); // every word is written
+        for (int w = 0; w < wanted.Length; w++) rows[w] = valid == null ? wanted[w] : wanted[w] & valid[w];
+        return rows;
     }
 
     /// <summary>The same with null where the function refuses.</summary>

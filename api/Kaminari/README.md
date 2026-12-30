@@ -169,6 +169,8 @@ record CityTotal(string City, decimal Total);
   * The arrows come before arithmetic, `||` and comparisons, and after `::`: `'x' || j ->> 'a'` needs no parentheses, a cast of the value does: `(j ->> 'amount')::DECIMAL(12, 2)`.
   * **A text that is no JSON fails the query** and is named. Where some may be none: `CASE WHEN json_valid(j) THEN j ->> 'a' END`.
   * What `->` gives is the part of the text as it stands, white space too. Of members of one name the last counts.
+  * `$.items[*].sku` leads to every item and `$.*` to every member: the arrows then give a list, `unnest(j ->> '$.items[*].sku')` rows. `from_json(j, 'STRUCT(id INTEGER, tags VARCHAR[])')` reads a whole object, its type also as
+    DuckDB writes it (`{"id": "INTEGER", "tags": ["VARCHAR"]}`): each value is `TRY_CAST` of its text, and what is not there or does not convert is NULL.
   * In `list_transform(l, x -> x ->> 'a')` the first arrow is that of the function.
 * **Texts by a format**: `format('{:>10}: {:,.2f}', name, total)` as Python has it, `printf('%-10s %8.2f', name, total)` as C has it. The format is written in the text of the query, and what does not fit its values is told before
   a row is read. A `DECIMAL` is rounded by its digits.

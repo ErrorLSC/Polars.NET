@@ -401,7 +401,7 @@ module internal SchemaInference =
                 | ScalarFunction.EditDistance -> LogicalTypes.Int64
                 | ScalarFunction.JsonRead(JsonReading.Length, _) -> LogicalTypes.Int64
                 | ScalarFunction.JsonRead(JsonReading.Exists, _) | ScalarFunction.JsonValid -> LogicalTypes.Boolean
-                | ScalarFunction.JsonRead(JsonReading.Names, _) -> LogicalType.ListOf LogicalTypes.String
+                | ScalarFunction.JsonRead(JsonReading.Names, _) | ScalarFunction.JsonReadAll _ -> LogicalType.ListOf LogicalTypes.String
                 | ScalarFunction.JsonRead _ -> LogicalTypes.String
                 | ScalarFunction.HashValues -> LogicalTypes.UInt64
                 | ScalarFunction.IntegerHex _ -> LogicalTypes.String

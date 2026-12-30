@@ -462,11 +462,9 @@ internal static unsafe partial class TextBlocks
             }
             int length = JsonStrings.Unescape(content, new(_made + _used, content.Length), 0);
             UInt128* item = Next();
-            *item = default;
             if (length <= BytesTests.MaxInline)
             {
-                *(int*)item = length;
-                new ReadOnlySpan<byte>(_made + _used, length).CopyTo(new((byte*)item + 4, length));
+                SetShort(item, new(_made + _used, length));
                 return;
             }
             SetLong((int*)item, _made, ref _used, length);

@@ -192,6 +192,7 @@ public sealed unsafe class JsonPathTests
             }
             found++;
             Assert.Equal(element.ValueKind.ToString(), value.Kind.ToString());
+            Assert.Equal(element.ValueKind == JsonValueKind.Array ? element.GetArrayLength() : 0, value.Items);
             string written = Encoding.UTF8.GetString(text, value.Start, value.Length);
             Assert.Equal(element.GetRawText(), value.Kind == JsonKind.String ? $"\"{written}\"" : written);
         }
@@ -203,8 +204,6 @@ public sealed unsafe class JsonPathTests
     [InlineData("$a", "Character 2 is none")]
     [InlineData("$.", "no name behind the point")]
     [InlineData("$..a", "at any depth")]
-    [InlineData("$.*", "every one there is")]
-    [InlineData("$[*]", "every one there is")]
     [InlineData("$[", "no whole number")]
     [InlineData("$[1", "not closed")]
     [InlineData("$[a]", "'a' between brackets")]
@@ -212,6 +211,76 @@ public sealed unsafe class JsonPathTests
     [InlineData("$.\"a", "no \" at its end")]
     [InlineData("$['a'", "not closed")]
     public void APathThatIsNone_IsRefused(string path, string message) => Assert.Contains(message, Assert.Throws<FormatException>(() => JsonPath.Parse(path)).Message);
+
+    /// <summary>Several paths at once find what each finds alone, and refuse what each refuses: with steps in common, one inside another, from either end, twice the same.</summary>
+    [Fact]
+    public void PathsTogether_FindWhatEachFinds()
+    {
+        Random random = new(31);
+        string[] steps = [".a", ".b", ".\"a.b\"", ".é", "[0]", "[1]", "[-1]", "[-2]"];
+        for (int round = 0; round < 20_000; round++)
+        {
+            StringBuilder made = new();
+            Write(random, made, 0);
+            if (round % 10 == 0 && made.Length > 1) made.Remove(random.Next(made.Length), 1);
+            byte[] text = Encoding.UTF8.GetBytes(made.ToString());
+            JsonPath[] paths = [.. Enumerable.Range(0, random.Next(1, 6)).Select(_ => JsonPath.Parse("$" + string.Concat(Enumerable.Range(0, random.Next(0, 4)).Select(_ => steps[random.Next(steps.Length)]))))];
+            JsonFound[] found = new JsonFound[paths.Length];
+            found.AsSpan().Fill(new(JsonKind.True, 1, 2, true));
+            bool isJson = new JsonPaths(paths).TryFind(text, found);
+            for (int i = 0; i < paths.Length; i++)
+            {
+                Assert.Equal(paths[i].TryFind(text, out JsonFound alone), isJson);
+                if (isJson) Assert.Equal(alone, found[i]);
+            }
+        }
+    }
+
+    private struct Sink() : IJsonSink
+    {
+        public List<JsonFound> Found { get; } = [];
+
+        public readonly int Count => Found.Count;
+
+        public readonly void Add(in JsonFound found) => Found.Add(found);
+
+        public readonly void KeepFirst(int count) => Found.RemoveRange(count, Found.Count - count);
+    }
+
+    /// <summary>Every item and every member, at any step: as walked by hand.</summary>
+    [Fact]
+    public void ManyValues_AreFoundInTheirOrder()
+    {
+        static IEnumerable<JsonElement> Every(JsonElement e, string step) => (step, e.ValueKind) switch
+        {
+            ("[*]", JsonValueKind.Array) => e.EnumerateArray(),
+            (".*", JsonValueKind.Object) => e.EnumerateObject().Select(static p => p.Value),
+            (".a", JsonValueKind.Object) => e.TryGetProperty("a", out JsonElement a) ? [a] : [],
+            ("[0]", JsonValueKind.Array) => e.EnumerateArray().Take(1),
+            ("[-1]", JsonValueKind.Array) => e.EnumerateArray().TakeLast(1),
+            _ => [],
+        };
+        Random random = new(29);
+        int many = 0;
+        for (int round = 0; round < 20_000; round++)
+        {
+            StringBuilder made = new();
+            Write(random, made, 0);
+            byte[] text = Encoding.UTF8.GetBytes(made.ToString());
+            using JsonDocument document = JsonDocument.Parse(text, new() { MaxDepth = 512 });
+            string[] steps = [.. Enumerable.Range(0, random.Next(1, 4)).Select(_ => ((string[])["[*]", ".*", ".a", "[0]", "[-1]"])[random.Next(5)])];
+            IEnumerable<JsonElement> expected = [document.RootElement];
+            foreach (string step in steps) expected = expected.SelectMany(e => Every(e, step));
+            Sink sink = new();
+            JsonPath path = JsonPath.Parse("$" + string.Concat(steps));
+            Assert.Equal(steps.Any(static s => s.Contains('*')), path.IsMany);
+            Assert.True(path.TryFind(text, ref sink));
+            string[] written = [.. sink.Found.Select(f => f.Kind == JsonKind.String ? $"\"{Encoding.UTF8.GetString(text, f.Start, f.Length)}\"" : Encoding.UTF8.GetString(text, f.Start, f.Length))];
+            Assert.Equal(expected.Select(static e => e.GetRawText()), written);
+            if (written.Length > 1) many++;
+        }
+        Assert.InRange(many, 200, 20_000);
+    }
 
     /// <summary>Strings with escapes beside parts of the text itself: short, long, and in a room that goes on from block to block.</summary>
     [Fact]
@@ -229,10 +298,10 @@ public sealed unsafe class JsonPathTests
             {
                 ColumnBlock given = ValueMapTests.Texts(texts, scratch);
                 given.Valid = bits;
-                ColumnBlock read = TextBlocks.JsonValues(given, JsonPath.Parse("$.k"), JsonTaken.Text, scratch, out ulong* failed, memo);
+                ColumnBlock read = TextBlocks.JsonRead(given, JsonPath.Parse("$.k"), JsonAsked.Text, scratch, out ulong* failed, memo);
                 Assert.True(failed == null);
-                ColumnBlock json = TextBlocks.JsonValues(given, JsonPath.Parse("$.k"), JsonTaken.Json, scratch, out _, memo: null);
-                ColumnBlock nulls = TextBlocks.JsonValues(given, JsonPath.Parse("$.n"), JsonTaken.Text, scratch, out _, memo: null);
+                ColumnBlock json = TextBlocks.JsonRead(given, JsonPath.Parse("$.k"), JsonAsked.Json, scratch, out _, memo: null);
+                ColumnBlock nulls = TextBlocks.JsonRead(given, JsonPath.Parse("$.n"), JsonAsked.Text, scratch, out _, memo: null);
                 for (int i = 0; i < 300; i++)
                 {
                     bool isValid = (valid[i >> 6] >> (i & 63) & 1) != 0;
@@ -243,7 +312,7 @@ public sealed unsafe class JsonPathTests
                     Assert.Equal(i % 5 != 0, (nulls.Valid[i >> 6] >> (i & 63) & 1) != 0);
                 }
                 given.Valid = null;
-                TextBlocks.JsonValues(given, JsonPath.Parse("$.k"), JsonTaken.Text, scratch, out failed, memo);
+                TextBlocks.JsonRead(given, JsonPath.Parse("$.k"), JsonAsked.Text, scratch, out failed, memo);
                 for (int i = 0; i < 300; i++) Assert.Equal(i % 11 == 10, (failed[i >> 6] >> (i & 63) & 1) != 0);
             }
             scratch.Reset();

@@ -1097,7 +1097,7 @@ internal static class PolarsScalarLowerer
             }
             case ({ IsEditDistance: true } or { IsHashValues: true }, _):
                 throw new NotSupportedException("The edit distance of two texts (levenshtein) and the hash of values (hash) are not supported by the Polars engine.");
-            case (ScalarFunction.JsonRead, _) or ({ IsJsonValid: true }, _):
+            case (ScalarFunction.JsonRead or ScalarFunction.JsonReadAll, _) or ({ IsJsonValid: true }, _):
                 throw new NotSupportedException("SQL's functions of JSON (->, ->>, json_...) are not supported by the Polars engine.");
             case (ScalarFunction.FormattedText, _):
                 throw new NotSupportedException("A width, places or groups of digits in format() and printf() are not supported by the Polars engine; {} and %s are.");

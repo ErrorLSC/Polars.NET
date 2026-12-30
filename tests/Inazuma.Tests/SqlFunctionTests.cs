@@ -392,6 +392,9 @@ public sealed class SqlFunctionTests : IClassFixture<SqlFunctionTests.SqlData>
         Gives(null, """'{"a":{"b":1},"a":{"c":2}}' ->> '$.a.b'""");
         Gives(false, """json_valid('{"a":1,}')""");
         Gives(false, "json_valid('NaN')");
+        Gives(1, """from_json('{"a":1}', 'STRUCT(a INTEGER, b VARCHAR[])').a""");
+        Gives(true, """json_exists('{"a":[1]}', '$.a[*]') AND NOT json_exists('{"a":[]}', '$.a[*]')""");
+        Gives(1L, """len('{"a":{"x":1,"y":2},"a":{"x":3}}' -> '$.a.*')""");
         // The standard's: a value alone as a text, and the JSON of whatever there is.
         Gives("x", """json_value('{"a":{"b":"x"}}', '$.a.b')""");
         Gives(null, """json_value('{"a":{"b":"x"}}', '$.a')""");
@@ -416,7 +419,13 @@ public sealed class SqlFunctionTests : IClassFixture<SqlFunctionTests.SqlData>
     [InlineData("json_keys('{')", "json_valid(x) tells which are")]
     [InlineData("'{}' -> ''", "The key is empty")]
     [InlineData("'{}' -> '/a/b'", "is a JSON pointer")]
-    [InlineData("'{}' -> '$.a[*]'", "a path names one value")]
+    [InlineData("json_type('{}', '$.a[*]')", "a path with * leads to many")]
+    [InlineData("from_json('{}', 'STRUCT(a NOTYPE)')", "is no type")]
+    [InlineData("from_json('{}', '{\"a\": 1}')", "1 says no type")]
+    [InlineData("from_json('{}', '{\"a\"')", "The type is no JSON")]
+    [InlineData("from_json('{}', '{\"a\": \"INTEGER\", \"A\": \"INTEGER\"}')", "two fields named A")]
+    [InlineData("from_json('{', 'STRUCT(a INTEGER)')", "is no JSON")]
+    [InlineData("from_json('{}', s)", "must be text written as a literal")]
     [InlineData("'{}' -> '$a'", "A name that begins with $ is '$.\"$a\"'")]
     [InlineData("s -> s", "is written as a literal or given as a parameter")]
     [InlineData("'{}' ->> 'a'::INTEGER", "('{}' ->> 'a')::INTEGER")]

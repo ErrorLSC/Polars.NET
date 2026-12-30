@@ -289,6 +289,8 @@ promise. A sample that comes again is `hash(id, 42) % 100 < 10`.
 **JSON** in SQL is text, and has no type of its own. `JsonRead` finds one value in it by a path (`$.a[0]`), and tells of it what is asked: the part of the text as it stands (`->`), a string's text or any other value as it
 stands (`->>`; of a JSON null, null), its type, its length, its names, or whether it is there. Of members of one name the last counts (DuckDB: the first). A text that is no JSON (RFC 8259, nothing left out: `NaN` and a comma too many are
 none) fails the query wherever the path leads, as other raising functions do on the rows that are reached alone; `JsonValid` does not. Two steps in a row (`j -> 'a' -> 'b'`) are one path.
+`JsonReadAll` is the list of all values a path with `*` leads to, empty where there are none. SQL's `from_json` is made of these: a struct of the members (NULL for a missing value or a null), a list of the items (NULL where
+there is no array), and `TRY_CAST` of the text of any other value, so `1.7` is no INTEGER (DuckDB: 2).
 
 **Bytes.** A binary (`LogicalTypes.Binary`, SQL's `BLOB`) is bytes, compared and ordered as such. A `Cast` of a text to it is the text's UTF-8 (SQL's `encode`), one back is null
 where the bytes are none (SQL's `decode` fails). SQL casts neither to the other by `CAST`: a text says bytes in more ways than one (`unhex`, `from_base64`). `HexDecode`

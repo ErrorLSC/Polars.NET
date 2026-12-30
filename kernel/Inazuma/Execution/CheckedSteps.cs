@@ -8,7 +8,6 @@ using Kaminari.Sazanami.Arrow.TypeSystem;
 using Kaminari.Sazanami.Blocks;
 using Kaminari.Sazanami.Expressions;
 using Kaminari.Sazanami.Filters;
-using Kaminari.Sazanami.Json;
 using Kaminari.Sazanami.Kernels;
 using Kaminari.Sazanami.Marshalling;
 using Kaminari.Sazanami.Text;
@@ -86,6 +85,17 @@ internal abstract unsafe class CheckedStep(int target, ActiveRows? active, Scala
         worker.Registers[target] = result;
     }
 
+    /// <summary>Whether it fails on every row <paramref name="other"/> does, of what neither has a value for: that is computed for no rows but some of its own.</summary>
+    protected bool FailsBefore(CheckedStep other) => active is not null && other.Active is { } tests && active.Tests.All(tests.Tests.Contains);
+
+    private ActiveRows? Active => active;
+
+    /// <summary>Fails the query where one of the rows <paramref name="failed"/> is among those it is computed for.</summary>
+    public void Check(Worker worker, ulong* failed)
+    {
+        if (active is not null) Check(worker, new(failed, Masks.Words(worker.Length)), active);
+    }
+
     // (Apart: what makes the message is made where a row has no value alone.)
     private void Check(Worker worker, ReadOnlySpan<ulong> failed, ActiveRows active) =>
         active.Check(worker, failed, row => shown is null ? new OverflowException() : Error(Message(worker, row, shown)));
@@ -152,42 +162,6 @@ internal sealed unsafe class TextCastStep(int target, int source, IArrowType typ
             _ => $"{text} is no number ({OrNull})",
         };
     }
-}
-
-/// <summary>What <paramref name="reading"/> tells of the values at <paramref name="path"/> in the texts of a register: one that is no JSON fails the query.</summary>
-internal sealed unsafe class JsonStep(int target, int source, JsonPath path, JsonReading reading, ActiveRows active, ScalarExpr shown) : CheckedStep(target, active, shown)
-{
-    public override bool TakesEntries => !reading.IsNames;
-
-    protected override int[] Inputs => [source];
-
-    public override bool TakesSelection => true;
-
-    protected override ColumnBlock Compute(Worker worker, out ulong* failed)
-    {
-        ref readonly ColumnBlock texts = ref worker.Registers[source];
-        BlockScratch scratch = worker.Scratch;
-        ReadOnlySpan<ulong> wanted = worker.Wanted;
-        return reading.IsNames ? TextBlocks.JsonNames(texts, path, scratch, out failed, wanted)
-            : reading.IsType ? TextBlocks.JsonTypes(texts, path, scratch, out failed, worker.Memo(this), wanted)
-            : reading.IsLength ? TextBlocks.JsonLengths(texts, path, scratch, out failed, worker.Memo(this), wanted)
-            : reading.IsExists ? TextBlocks.JsonExists(texts, path, scratch, out failed, worker.Memo(this), wanted)
-            : TextBlocks.JsonValues(texts, path, reading.IsJson ? JsonTaken.Json : reading.IsText ? JsonTaken.Text : JsonTaken.Scalar, scratch, out failed, worker.Memo(this), wanted);
-    }
-
-    protected override Exception Error(string message) => new InvalidOperationException(message);
-
-    protected override string Failure(Worker worker, int row)
-    {
-        ReadOnlySpan<byte> text = BlockKernels.Flatten(worker.Registers[source], StorageType.Views, worker.Scratch).Bytes(row);
-        return $"The text '{Utf8Text.Shown(text)}' is no JSON: {JsonScan.Failure(text)} json_valid(x) tells which are";
-    }
-}
-
-/// <summary>Whether strings are JSON.</summary>
-internal sealed class IsJsonStep(int target, int input) : RewriteStep(target, input)
-{
-    protected override ColumnBlock Rewrite(in ColumnBlock block, BlockScratch scratch, MapMemo memo, ReadOnlySpan<ulong> wanted) => TextBlocks.AreJson(block, wanted, scratch, memo);
 }
 
 /// <summary>The strings of a register read as whole numbers written in digits (<see cref="TextBlocks.ReadDigits"/>), null where one is none.</summary>

@@ -522,6 +522,7 @@ module ScalarExprOps =
                               | ScalarFunction.SeriesCount _
                               | ScalarFunction.MapOfEntries
                               | ScalarFunction.JsonRead _
+                              | ScalarFunction.JsonReadAll _
                               | ScalarFunction.AssertCount _),
                               _,
                               _)
