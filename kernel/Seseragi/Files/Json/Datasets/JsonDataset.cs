@@ -204,7 +204,8 @@ public sealed class JsonDataset : IDisposable, IAsyncDisposable
             using JsonShape root = options.SchemaMode == DatasetSchemaMode.UnionByName
                 ? await UnitedAsync(store, options, files, versions, useAsync, ct).ConfigureAwait(false)
                 : await FirstAsync(store, options, files, versions, useAsync, ct).ConfigureAwait(false);
-            if (root.Records == 0 && options.Format == JsonFormat.Lines)
+            // (Whose rows are of a type knows the columns: no records are no rows then.)
+            if (root.Records == 0 && options.Format == JsonFormat.Lines && options.MemberTypes is null)
                 throw new JsonFormatException("The dataset's files hold no records to infer the columns from (give a schema).");
             schema = new Schema(root.Columns(options.ViewTypes), null);
             if (options.SchemaOverrides is { } overrides) schema = JsonReader.Override(schema, overrides);

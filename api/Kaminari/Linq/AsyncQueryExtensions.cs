@@ -392,12 +392,12 @@ public static class AsyncQueryExtensions
     }
 
     // (A query of rows handed on as one of a supertype of theirs is still the query of the rows.)
-    private static IBoundQuery Of<T>(IQueryable<T> source) => source as IBoundQuery ?? (IBoundQuery)ProviderOf(source).CreateQuery(source.Expression);
+    internal static IBoundQuery Of<T>(IQueryable<T> source) => source as IBoundQuery ?? (IBoundQuery)ProviderOf(source).CreateQuery(source.Expression);
 
     private static QueryProvider ProviderOf<T>(IQueryable<T> source)
     {
         ArgumentNullException.ThrowIfNull(source);
         return source.Provider as QueryProvider
-            ?? throw new InvalidOperationException($"The query is not the managed engine's to await: its provider is {ClrTypeHelper.NameOf(source.Provider.GetType())}. Start it with AsQuery().");
+            ?? throw new InvalidOperationException($"The query is not the managed engine's: its provider is {ClrTypeHelper.NameOf(source.Provider.GetType())}. Start it with AsQuery().");
     }
 }

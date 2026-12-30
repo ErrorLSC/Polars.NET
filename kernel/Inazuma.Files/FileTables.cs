@@ -90,8 +90,10 @@ internal static class FileTables
         Schema types = JsonRowSchema<T>.Read;
         options = (options ?? new()) with { MemberTypes = MemberColumns.Types(members), Given = [] };
         JsonDataset dataset = async ? await JsonDataset.OpenAsync(path, options, cancellationToken).ConfigureAwait(false) : JsonDataset.Open(path, options);
-        string?[] found = MemberColumns.Find(typeof(T), members, dataset.Schema, MemberColumns.FilesAt(path));
-        if (found.All(static c => c is null)) throw MemberColumns.Missing(typeof(T), [.. members.Select(static m => m.Name)], dataset.Schema, MemberColumns.FilesAt(path));
+        // (Files without a record, as a query without rows is written, name no column at all: they have no rows.)
+        bool empty = dataset.Schema.FieldsList.Count == 0;
+        string?[] found = empty ? new string?[members.Length] : MemberColumns.Find(typeof(T), members, dataset.Schema, MemberColumns.FilesAt(path));
+        if (!empty && found.All(static c => c is null)) throw MemberColumns.Missing(typeof(T), [.. members.Select(static m => m.Name)], dataset.Schema, MemberColumns.FilesAt(path));
         var (columns, fields) = Typed(members, found, types);
         return ReaderBatchSource.Of(NameOf(path), dataset.Typed(new Schema(fields, null)), columns);
     }

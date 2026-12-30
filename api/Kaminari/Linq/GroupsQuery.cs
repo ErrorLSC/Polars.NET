@@ -27,6 +27,8 @@ internal sealed class GroupsQuery<TKey, TElement>(QueryProvider provider, Expres
 
     public void EnsureRuns() => _rows.EnsureRuns();
 
+    public PlannedRows Planned() => throw Refusals.Elements("groups of rows (IGrouping)");
+
     public async ValueTask<IEnumerable> ElementsAsync(bool async, CancellationToken cancellationToken) =>
         await ListAsync<IGrouping<TKey, TElement>>(async, cancellationToken).ConfigureAwait(false);
 

@@ -93,6 +93,10 @@ internal interface IBoundQuery
     /// <exception cref="QueryRefusedException">It does not.</exception>
     void EnsureRuns();
 
+    /// <summary>What gives its rows, to be handed on as columns and not as objects.</summary>
+    /// <exception cref="QueryRefusedException">The query does not run, or its elements are made of the rows.</exception>
+    PlannedRows Planned();
+
     /// <summary>Its elements in a list of their type; without <paramref name="async"/> the task is done when it returns.</summary>
     ValueTask<IEnumerable> ElementsAsync(bool async, CancellationToken cancellationToken);
 

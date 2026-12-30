@@ -24,6 +24,7 @@
   <ItemGroup>
     <InternalsVisibleTo Include="Seseragi.Files.Tests" />
     <InternalsVisibleTo Include="Kaminari.Inazuma.Files" />
+    <InternalsVisibleTo Include="Kaminari" />
     <InternalsVisibleTo Include="Kaminari.Tests" />
     <InternalsVisibleTo Include="Inazuma.Tests" />
     <InternalsVisibleTo Include="Seseragi.Files.Fuzz" />

@@ -11,6 +11,8 @@ internal sealed class ChunksQuery<TElement>(IBoundQuery rows, int size) : IBound
 {
     public void EnsureRuns() => rows.EnsureRuns();
 
+    public PlannedRows Planned() => throw Refusals.Elements("chunks of rows (arrays)");
+
     public async ValueTask<IEnumerable> ElementsAsync(bool async, CancellationToken cancellationToken) =>
         await ListAsync<TElement[]>(async, cancellationToken).ConfigureAwait(false);
 

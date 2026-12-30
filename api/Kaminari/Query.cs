@@ -109,6 +109,13 @@ public sealed class Query<T> : IOrderedQueryable<T>, IRootQuery, IInternalQueryE
     /// <summary>The query bound for the engine, or its refusal: nothing is read here.</summary>
     private (CompiledQuery Query, RowReading Reading) Bind()
     {
+        var (compiled, reading) = Planned();
+        return (PlanRun.Bind(compiled.Plan, compiled.Sources, _provider.Options, compiled.InOrder), reading);
+    }
+
+    /// <summary>The query's plan, the engine's as a whole, or its refusal.</summary>
+    private (CompiledLogicalQuery Compiled, RowReading Reading) Planned()
+    {
         if (Upcast() is { } upcast) throw upcast;
         CompiledPipeline pipeline = Compile(false);
         if (pipeline.Compiled.Residual.IsLinqToObjects) throw Refusals.Client(Reason(pipeline));
@@ -122,7 +129,7 @@ public sealed class Query<T> : IOrderedQueryable<T>, IRootQuery, IInternalQueryE
                 throw Refusals.Client(
                     $"{Reason(pipeline)} The steps that are not the engine's: {string.Join("; ", ops.Ops.Select(static op => op.Lambda.ToString()))}.");
         }
-        return (PlanRun.Bind(compiled.Plan, compiled.Sources, _provider.Options, compiled.InOrder), RowReading.Of(compiled.RowsMayBeMissing, (string member, out string read, out Type type) => QueryCompiler.TryFindMissingMemberRead(pipeline.Stages, member, out read, out type)));
+        return (compiled, RowReading.Of(compiled.RowsMayBeMissing, (string member, out string read, out Type type) => QueryCompiler.TryFindMissingMemberRead(pipeline.Stages, member, out read, out type)));
 
         static string Reason(CompiledPipeline pipeline) =>
             pipeline.FallbackDiagnostic?.Value is { } reason ? reason : "a step of it is not one the engine has, or reads what an earlier such step made.";
@@ -132,6 +139,13 @@ public sealed class Query<T> : IOrderedQueryable<T>, IRootQuery, IInternalQueryE
     {
         if (InPlace is { } other) other.EnsureRuns();
         else Bind();
+    }
+
+    PlannedRows IBoundQuery.Planned()
+    {
+        if (InPlace is { } other) return other.Planned();
+        CompiledLogicalQuery compiled = Planned().Compiled;
+        return new(compiled.Plan, compiled.Sources, compiled.InOrder, _provider.Options, typeof(T), FileColumns.MembersOf<T>());
     }
 
     async ValueTask<IEnumerable> IBoundQuery.ElementsAsync(bool async, CancellationToken cancellationToken) =>

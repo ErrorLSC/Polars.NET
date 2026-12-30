@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using Apache.Arrow;
 using Kaminari.Inazuma;
+using Kaminari.Linq;
 using Kaminari.Samidare;
 using Kaminari.Samidare.IR;
 using Kaminari.Sazanami.Concurrency;
@@ -85,6 +86,8 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
         "managed engine, a sorted file grouped as its rows come, a group over many batches",
         "managed engine, sorted files merged by their keys, hardly a byte held ahead", "managed engine, files sorted in opposite orders merged by their keys",
         "managed engine, a LINQ query scans parquet files", "managed engine, a LINQ query scans csv files", "managed engine, a LINQ query scans json files", "managed engine, a LINQ query scans ipc files", "managed engine, a LINQ query scans orc files", "managed engine, a LINQ query scans avro files",
+        "a LINQ query written to parquet", "a LINQ query written to csv", "a LINQ query written to json", "a LINQ query written to ipc", "a LINQ query written to avro", "a LINQ query written to excel",
+        "a LINQ query written as a dataset, partitioned",
         "managed engine, a SQL query read as objects", "managed engine, a SQL query read by a data reader",
     ];
 
@@ -208,6 +211,7 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
     [
         "parquet dataset writer", "csv dataset writer", "json dataset writer", "ipc dataset writer", "avro dataset writer",
         "parquet typed dataset writer", "csv typed dataset writer", "json typed dataset writer", "ipc typed dataset writer", "avro typed dataset writer",
+        "a LINQ query written as a parquet dataset",
     ];
 
     public static IEnumerable<object[]> AsynchronousDatasetWrites() => Shard(AsyncDatasetWrites.SelectMany(call => Places.Select(place => (object[])[call, place])));
@@ -233,6 +237,7 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
             "csv typed dataset writer" => () => CsvDatasetWriter.WriteRowsAsync(path, Make(Rows), dataset: new() { PartitionBy = ["Part"] }),
             "json typed dataset writer" => () => JsonDatasetWriter.WriteRowsAsync(path, Make(Rows), dataset: new() { PartitionBy = ["Part"] }),
             "ipc typed dataset writer" => () => IpcDatasetWriter.WriteRowsAsync(path, Make(Rows), dataset: new() { PartitionBy = ["Part"] }),
+            "a LINQ query written as a parquet dataset" => () => Asked().WriteParquetDatasetAsync(path, dataset: new() { PartitionBy = ["Part"] }),
             _ => () => AvroDatasetWriter.WriteRowsAsync(path, Make(Rows), dataset: new() { PartitionBy = ["Part"] }),
         };
         TimeSpan took = Measure(() => write().GetAwaiter().GetResult(), place, spare: 0);
@@ -669,6 +674,9 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
         StringArray name = names.Build();
         return new RecordBatch(new Schema([new Apache.Arrow.Field("id", id.Data.DataType, true), new Apache.Arrow.Field("name", name.Data.DataType, true)], null), [id, name], Rows);
     }
+
+    // A query with something to do before its rows are written.
+    private static IQueryable<Row> Asked() => Kaminari.Linq.QueryExtensions.AsQuery(Make(Rows)).Where(static r => r.Id >= 0).OrderByDescending(static r => r.Id);
 
     private static Row[] Make(int count, int from = 0) =>
         [.. Enumerable.Range(from, count).Select(i => new Row(i, $"p{i % 4}", i * 0.5, $"row {i}"))];
@@ -1114,6 +1122,23 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
                     Assert.Equal(Rows, frame.Height);
                 };
             }
+            case "a LINQ query written to parquet" or "a LINQ query written to csv" or "a LINQ query written to json" or "a LINQ query written to ipc" or "a LINQ query written to avro" or "a LINQ query written to excel":
+                return () =>
+                {
+                    IQueryable<Row> query = Asked();
+                    long written = call[(call.LastIndexOf(' ') + 1)..] switch
+                    {
+                        "parquet" => query.WriteParquet(At("q"), new() { RowGroupRows = 4096 }),
+                        "csv" => query.WriteCsv(At("q")),
+                        "json" => query.WriteJson(At("q")),
+                        "ipc" => query.WriteIpc(At("q"), new() { Compression = Compression.Lz4Frame }),
+                        "avro" => query.WriteAvro(At("q")),
+                        _ => query.WriteExcel(At("q")),
+                    };
+                    Assert.Equal(Rows, written);
+                };
+            case "a LINQ query written as a dataset, partitioned":
+                return () => Assert.Equal(Rows, Asked().WriteParquetDataset(At("d"), dataset: new() { PartitionBy = ["Part"] }).Files.Sum(static f => f.Rows));
             case "linq method over groups, a batch in parts":
                 // A batch of 2,000 groups is called in parts side by side (WorkGroup.For), from the engine's thread.
                 return () =>

@@ -33,6 +33,17 @@ record Sale(string Region, decimal Amount, DateOnly Day, bool Paid);
 record Total(string Region, decimal Amount);
 ```
 
+Rows go from a query to files without an object made of one:
+
+```csharp
+using Kaminari;
+using Kaminari.Linq;
+
+long written = Query.ScanCsv<Sale>("incoming/*.csv").Where(s => s.Paid).OrderBy(s => s.Day).WriteParquet("sales.parquet");
+
+record Sale(string Region, decimal Amount, DateOnly Day, bool Paid);
+```
+
 In SQL, over a catalog of files, rows in memory and other queries, and on in LINQ where that is handier:
 
 ```csharp
@@ -59,7 +70,7 @@ record CityTotal(string City, decimal Total);
 | Namespace | What it is for |
 |---|---|
 | `Kaminari` | What a query is: `Query` and `Query<T>`, and the ways in: `Query.ScanParquet(path)` and its like over files, `Query.ScanRows(rows)` over rows in memory. LINQ's own steps (`System.Linq`) need no more |
-| `Kaminari.Linq` | `rows.AsQuery()`, the same as `Query.ScanRows(rows)`, the joins by the nearest row (`AsOfJoin`, `AsOfLeftJoin`) and the awaited forms (`ToListAsync`, ...): extensions of any `IEnumerable<T>` and `IQueryable<T>`, seen only where they are asked for |
+| `Kaminari.Linq` | `rows.AsQuery()`, the same as `Query.ScanRows(rows)`, the joins by the nearest row (`AsOfJoin`, `AsOfLeftJoin`) the awaited forms (`ToListAsync`, ...) and those that write files (`WriteParquet`, ...): extensions of any `IEnumerable<T>` and `IQueryable<T>`, seen only where they are asked for |
 | `Kaminari.Sql` | `SqlCatalog`: SQL over tables by name |
 
 ## Rules
@@ -86,6 +97,14 @@ record CityTotal(string City, decimal Total);
   open, and there is nothing to dispose. An order a Parquet file declares of its rows is trusted. Of any format, and of rows in memory, the caller may say the order they are
   stored in, as the query that would sort them so (`Query.ScanCsv<Entry>("logs/*.csv", sortedBy: rows => rows.OrderBy(r => r.Time))`): a query then sorts no more by it, reads the last rows from the end where the format
   has one, and groups and joins by it as the rows come. It is believed without a look: where the rows do not come so, results are wrong. Rows in memory and files, of any formats, go together in one query.
+* **Files written**: `WriteParquet`, `WriteCsv`, `WriteJson`, `WriteIpc`, `WriteAvro` and `WriteExcel` end a query, LINQ's or SQL's, and run it there and then; each takes a path or a stream and the writer's options of
+  `Seseragi.Files`, has an `Async` form, and gives how many rows it wrote. What the format has no place for (a list in CSV) and what the engine cannot run is refused before a row is read.
+  * **A file is there whole or not at all**: it is written beside its place and renamed into it, so a query may read `a.parquet` and be written to it, and a run that fails or is cancelled leaves what was there. A stream stays open, and holds a part where the run fails.
+  * The columns are the members of the rows in their order, by their names or those `[JsonPropertyName]` gives, so that the `Scan` of the same type reads them again; rows of one value each have the column `value`. A `Guid` is a UUID, or text in CSV,
+    JSON and Excel (inside a list or a record of the other formats the 16 bytes .NET keeps); an enum is the names of its members; a row that is null is one of nulls.
+  * **A Parquet file says the order of its rows** where the query has one by columns (`OrderBy`, `ORDER BY`, or that of what it reads), for the whole file: a query over it, or over files that follow each other, sorts them no more. The options' `SortingColumns` say another.
+  * `WriteParquetDataset` and its like (not Excel) write files under a directory or into a store: `WriteParquetDataset("sales", dataset: new() { PartitionBy = ["Region"], MaxRowsPerFile = 1_000_000 })`. Files there already fail the write unless `ExistingData` says to
+    add to them or to replace them. The result lists the files.
 * **SQL**: `SqlCatalog` names the tables: files without a row type (`Query.ScanParquet(path)`), LINQ queries and SQL queries, those with steps as views. Names are found in any
   case, those of columns at last but for underscores too (`shop_id` for the member `ShopId`; not quoted ones), and a table's name is taken once. `catalog.Query(text)` reads the text, resolves its names and types over the tables there are then, and tells what is wrong with it at its place (`SqlException`); what
   the engine cannot run is refused as the rows or the `Schema` are asked for. A view and the query that reads it are planned as one; the order of its rows counts for its own limit alone.
@@ -167,6 +186,9 @@ record CityTotal(string City, decimal Total);
 |---|---|
 | `Query.Scan.cs` | `Query.Scan...`: the entries over rows in memory and files (the tables: `RowsSource.cs`, `kernel/Inazuma.Files`) |
 | `Query.Untyped.cs` | `Query`: a query whose columns are known when it is made (files without a row type, SQL), and the ways its rows are read |
+| `Linq/WriteExtensions.cs`, `Query.Write.cs` | The methods that write files, of LINQ's queries and of those without a row type |
+| `Files/FileColumns.cs` | A planned query bound with the columns of a file: names, UUIDs, marks, the order it declares |
+| `Files/FileFormats.cs`, `Files/FileWrites.cs` | The formats' writers as a run drives them; one file whole or not at all, a stream, a dataset |
 | `Sql/SqlCatalog.cs` | `SqlCatalog`: the tables of SQL queries by name |
 | `Query.cs` | `Query<T>` (an `IQueryable<T>`: compiles, refuses, binds, reads the rows) and its provider |
 | `Linq/QueryExtensions.cs` | `AsQuery()` |
@@ -188,5 +210,5 @@ record CityTotal(string City, decimal Total);
 facade and by LINQ to Objects; one that is refused is listed with its reasons in `refused.tsv`, which so says what is
 refused, no more and no less. `QueryTests.cs` has what the shapes cannot tell (when rows are enumerated and let go,
 failures, what a refusal says). `ScanShapeTests.cs` runs every shape again from files of each format; `ScanTests.cs` has the rules of columns, types, partitions and options. Every shape
-runs over a SQL query over a view too, as rows of a type. `SqlCatalogTests.cs` has the rules of catalogs, `As<T>` and data readers, `SqlParameterTests.cs` those of parameters. `tests/Kaminari.Aot.Tests` publishes the
+runs over a SQL query over a view too, as rows of a type. `WriteTests.cs` writes the rows of every shape in each format and reads them again, and has the rules of what is written. `SqlCatalogTests.cs` has the rules of catalogs, `As<T>` and data readers, `SqlParameterTests.cs` those of parameters. `tests/Kaminari.Aot.Tests` publishes the
 same shapes with Native AOT and compares what they give with the JIT's rows and with LINQ to Objects.
