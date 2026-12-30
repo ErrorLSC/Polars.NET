@@ -247,6 +247,10 @@ module internal JoinReordering =
             (SchemaInference.inferPlanSchema left).ColumnNames |> List.contains column
             ->
             sourceColumn left column
+        | LogicalPlan.JoinAsOf(left, _, { How = (AsofKind.Inner | AsofKind.Left | AsofKind.Semi | AsofKind.Anti) }) when
+            (SchemaInference.inferPlanSchema left).ColumnNames |> List.contains column
+            ->
+            sourceColumn left column
         | LogicalPlan.Rename(input, existing, renamed) ->
             match List.zip renamed existing |> List.tryFind (fun (name, _) -> name = column) with
             | Some(_, source) -> sourceColumn input source
@@ -352,6 +356,17 @@ module internal JoinReordering =
                 let smaller, larger = if leftTable < rightTable then leftRows, rightRows else rightRows, leftRows
                 max 1.0 (larger * (if share < 1.0 then min smaller keys else smaller) / keys), max leftTable rightTable
             | _ -> max 1.0 (leftRows * rightRows / max 1.0 (min leftTable rightTable)), max leftTable rightTable
+        // Each left row at most once; the right ones that are no match beside them.
+        | LogicalPlan.JoinAsOf(left, right, spec) ->
+            let leftRows, leftTable = recurse left
+            match spec.How with
+            | AsofKind.Right
+            | AsofKind.Full ->
+                let rightRows, rightTable = recurse right
+                leftRows + rightRows, leftTable + rightTable
+            | AsofKind.Semi
+            | AsofKind.Anti -> max 1.0 (leftRows * 0.5), leftTable
+            | _ -> leftRows, leftTable
         | LogicalPlan.Union(left, right, _) ->
             let leftRows, leftTable = recurse left
             let rightRows, rightTable = recurse right

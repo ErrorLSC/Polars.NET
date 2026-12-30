@@ -15,7 +15,9 @@ open Kaminari.Samidare.IR
 /// the join's null equality.
 ///
 /// The test moves to the right side of inner, left, semi and anti joins (a left row's partner has the same key), and
-/// from the right to the left of inner joins. It goes in only where the other side does not already hold it, by
+/// from the right to the left of inner joins. An as-of join takes the tests of its left side's `by` keys to the right as well,
+/// and the bound its `on` key has on the side the match lies on: a match at or before a time before noon is itself before noon.
+/// A test goes in only where the other side does not already hold it, by
 /// predicate pushdown, as far down as it allows.
 module internal JoinKeyPredicateTransfer =
 
@@ -91,6 +93,7 @@ module internal JoinKeyPredicateTransfer =
                             let leftColumns = Set.ofList (schemaOf left).ColumnNames
                             known left @ (fromRight |> List.filter (fun (column, _) -> not (leftColumns.Contains column)))
                     | LogicalPlan.Join(left, _, _, _, (JoinKind.Left | JoinKind.Semi | JoinKind.Anti), _, _, _, joinOrdered) -> known left
+                    | LogicalPlan.JoinAsOf(left, _, { How = (AsofKind.Inner | AsofKind.Left | AsofKind.Semi | AsofKind.Anti) }) -> known left
                     | LogicalPlan.Distinct(input, _, _, _)
                     | LogicalPlan.Sort(input, _)
                     | LogicalPlan.Limit(input, _, _)
@@ -115,6 +118,32 @@ module internal JoinKeyPredicateTransfer =
                 let pairs = onKeys |> List.filter (fun (a, b) -> (typeOf from a).IsSome && typeOf from a = typeOf into b)
                 let held = known into |> List.map snd
                 renamed pairs tests |> List.map snd |> List.distinct |> List.filter (fun test -> not (List.contains test held))
+        /// What the tests of an as-of join's left `on` key say of its match's.
+        let ofMatch (strategy: AsofStrategy) (left: LogicalPlan) (leftOn: ScalarExpr) (right: LogicalPlan) (rightOn: ScalarExpr) =
+            match leftOn, rightOn with
+            | ScalarExpr.Column l, ScalarExpr.Column r when strategy <> AsofStrategy.Nearest ->
+                let flipped op = match op with BinaryOp.Lt -> BinaryOp.Gt | BinaryOp.LtEq -> BinaryOp.GtEq | BinaryOp.Gt -> BinaryOp.Lt | BinaryOp.GtEq -> BinaryOp.LtEq | op -> op
+                let bound op literal =
+                    match strategy, op with
+                    | AsofStrategy.Backward, (BinaryOp.Lt | BinaryOp.LtEq)
+                    | AsofStrategy.Forward, (BinaryOp.Gt | BinaryOp.GtEq) -> Some(ScalarExpr.Binary(op, ScalarExpr.Column r, literal))
+                    | AsofStrategy.Backward, BinaryOp.Eq -> Some(ScalarExpr.Binary(BinaryOp.LtEq, ScalarExpr.Column r, literal))
+                    | _, BinaryOp.Eq -> Some(ScalarExpr.Binary(BinaryOp.GtEq, ScalarExpr.Column r, literal))
+                    | _ -> None
+                match known left |> List.filter (fun (column, _) -> column = l) with
+                | [] -> []
+                | tests when typeOf left l <> typeOf right r -> []
+                | tests ->
+                    let held = known right |> List.map snd
+                    tests
+                    |> List.choose (fun (_, test) ->
+                        match test with
+                        | ScalarExpr.Binary(op, ScalarExpr.Column _, literal) -> bound op literal
+                        | ScalarExpr.Binary(op, literal, ScalarExpr.Column _) -> bound (flipped op) literal
+                        | _ -> None)
+                    |> List.distinct
+                    |> List.filter (fun test -> not (List.contains test held))
+            | _ -> []
         let rewrite (rewrite: LogicalPlan -> LogicalPlan) (p: LogicalPlan) : LogicalPlan =
             match LogicalPlanOps.mapInputs rewrite p with
             | LogicalPlan.Join(left, right, leftOn, rightOn, (JoinKind.Inner | JoinKind.Left | JoinKind.Semi | JoinKind.Anti as kind), suffix, coalescing, nullsEqual, joinOrdered) as join ->
@@ -125,5 +154,9 @@ module internal JoinKeyPredicateTransfer =
                 else
                     let push tests side = tests |> List.fold (fun acc test -> PredicatePushdown.pushdownConjunct test acc) side
                     LogicalPlan.Join(push toLeft left, push toRight right, leftOn, rightOn, kind, suffix, coalescing, nullsEqual, joinOrdered)
+            | LogicalPlan.JoinAsOf(left, right, ({ How = (AsofKind.Inner | AsofKind.Left | AsofKind.Semi | AsofKind.Anti) } as spec)) as join ->
+                match moved left spec.LeftBy right spec.RightBy @ ofMatch spec.Strategy left spec.LeftOn right spec.RightOn with
+                | [] -> join
+                | tests -> LogicalPlan.JoinAsOf(left, tests |> List.fold (fun acc test -> PredicatePushdown.pushdownConjunct test acc) right, spec)
             | other -> other
         LogicalPlanOps.sharedOnce rewrite plan

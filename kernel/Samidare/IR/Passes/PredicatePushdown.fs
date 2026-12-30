@@ -158,6 +158,12 @@ module internal PredicatePushdown =
                 | _ ->
                     LogicalPlan.Filter(plan, pred)
 
+            // 4b. Into the left side of an as-of join, whose rows each find their match alone. (Fewer right rows would be other matches.)
+            | LogicalPlan.JoinAsOf(left, right, ({ How = (AsofKind.Inner | AsofKind.Left | AsofKind.Semi | AsofKind.Anti) } as spec)) when
+                not refCols.IsEmpty && Set.isSubset refCols (Set.ofList (SchemaInference.inferPlanSchema left).ColumnNames)
+                ->
+                LogicalPlan.JoinAsOf(pushdownConjunct pred left, right, spec)
+
             // 5. Past other filters, unless one reads other rows, and only to go deeper: swapping two
             //    filters at the same depth would flip their order on every run, and subplans that the optimizer
             //    ran over a different number of times would stop being equal. (All that lie on one another at once: thousands of
@@ -271,6 +277,16 @@ module internal PredicatePushdown =
                     let l, r = push into.[0] left, push into.[1] right
                     if obj.ReferenceEquals(l, left) && obj.ReferenceEquals(r, right) then plan
                     else LogicalPlan.Join(l, r, lOn, rOn, how, suffix, coalesce, nullEq, joinOrdered))))
+        | LogicalPlan.JoinAsOf(left, right, ({ How = (AsofKind.Inner | AsofKind.Left | AsofKind.Semi | AsofKind.Anti) } as spec)) ->
+            let leftCols = (SchemaInference.inferPlanSchema left).ColumnNames |> Set.ofList
+            ValueSome(struct (
+                (fun pred ->
+                    let refCols = ScalarExprOps.collectColumns pred
+                    if not refCols.IsEmpty && Set.isSubset refCols leftCols then Way.Into(0, pred) else Way.Above),
+                (fun push into ->
+                    match push into.[0] left with
+                    | pushed when obj.ReferenceEquals(pushed, left) -> plan
+                    | pushed -> LogicalPlan.JoinAsOf(pushed, right, spec))))
         | LogicalPlan.Union(left, right, isAll) ->
             ValueSome(struct (
                 (fun _ -> Way.IntoBoth),

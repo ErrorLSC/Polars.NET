@@ -382,6 +382,13 @@ module internal Decorrelation =
                 | JoinKind.Semi
                 | JoinKind.Anti when not rightReads -> pull opts scope left |> Option.map (fun (l, pulled) -> rejoin l right, pulled)
                 | _ -> None
+            | LogicalPlan.JoinAsOf(left, right, spec) when (LogicalPlanOps.outerColumns scope right).IsEmpty ->
+                match spec.How with
+                | AsofKind.Inner
+                | AsofKind.Left -> pullKept opts scope left |> Option.map (fun (l, pulled) -> LogicalPlan.JoinAsOf(l, right, spec), pulled)
+                | AsofKind.Semi
+                | AsofKind.Anti -> pull opts scope left |> Option.map (fun (l, pulled) -> LogicalPlan.JoinAsOf(l, right, spec), pulled)
+                | _ -> None
             // Its right side may fail the query: it must then see only the rows the correlation keeps.
             | LogicalPlan.Lateral(left, inner, right, keepsUnmatched, suffix) ->
                 if (LogicalPlanOps.outerColumns scope right).IsEmpty && not (planRaises right) then
@@ -630,6 +637,9 @@ module internal Decorrelation =
                     let how, coalesce = match how with JoinKind.Cross -> JoinKind.Inner, JoinKeyCoalescing.KeepBoth | _ -> how, coalesce
                     let joined = join (go left) right' (leftOn @ List.map ScalarExpr.Column names) (rightOn @ (copies |> List.map (snd >> ScalarExpr.Column))) how coalesce true
                     keepOnly joined (columnsOf p @ names)
+            // An as-of join finds the match of each left row apart: only that side is there for each combination.
+            | LogicalPlan.JoinAsOf(left, right, spec) when not (spec.How = AsofKind.Right || spec.How = AsofKind.Full) && not (readsOuterRow right || readsHere (spec.RightOn :: spec.RightBy)) ->
+                LogicalPlan.JoinAsOf(go left, right, { spec with LeftOn = onRow spec.LeftOn; LeftBy = List.map onRow spec.LeftBy })
             // The right side finds the outer values in the left row it is evaluated for.
             | LogicalPlan.Lateral(left, inner, right, keepsUnmatched, suffix) ->
                 let toLeftRow c _ = ScalarExpr.OuterColumn(inner, fst nameOf.[c], snd nameOf.[c])
