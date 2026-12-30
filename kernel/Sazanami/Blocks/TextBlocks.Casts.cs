@@ -23,35 +23,35 @@ internal static unsafe partial class TextBlocks
     /// Each value of <paramref name="type"/> as text: <c>true</c> and <c>false</c>; an integer as its digits behind a <c>-</c>; a decimal with
     /// all the places of its scale; a floating number as its shortest digits that read back as it (<see cref="FloatText.Shortest{T}"/>;
     /// <c>NaN</c>, <c>inf</c>, <c>-inf</c>); a date as <c>yyyy-MM-dd</c>; a time as its date, a space and <c>HH:mm:ss</c>, then the
-    /// fraction of the second without zeros at its end, where it has one; a time of day as such a time without its date; an instant as its time in the zone of its type and the offset there (<c>+00</c>, <c>-05</c>, <c>+05:30</c>); a UUID as 32 hexadecimal digits in lower case, 8-4-4-4-12. With <paramref name="room"/> long ones lie there, else in the scratch.
+    /// fraction of the second without zeros at its end, where it has one; a time of day as such a time without its date; an instant as its time in the zone of its type and the offset there (<c>+00</c>, <c>-05</c>, <c>+05:30</c>); a UUID as 32 hexadecimal digits in lower case, 8-4-4-4-12. With a <paramref name="memo"/> long ones lie there, else in the scratch.
     /// </summary>
-    public static ColumnBlock Shown(in ColumnBlock values, IArrowType type, BlockScratch scratch, TextRoom? room = null) => type switch
+    public static ColumnBlock Shown(in ColumnBlock values, IArrowType type, BlockScratch scratch, MapMemo? memo = null, ReadOnlySpan<ulong> wanted = default) => type switch
     {
-        BooleanType => MapKernel.Run(values, StorageType.Bit, new EachTruth(), scratch, out _),
-        Int8Type => Shown<sbyte, Whole<sbyte>>(values, default, scratch, room),
-        UInt8Type => Shown<byte, Whole<byte>>(values, default, scratch, room),
-        Int16Type => Shown<short, Whole<short>>(values, default, scratch, room),
-        UInt16Type => Shown<ushort, Whole<ushort>>(values, default, scratch, room),
-        Int32Type => Shown<int, Whole<int>>(values, default, scratch, room),
-        UInt32Type => Shown<uint, Whole<uint>>(values, default, scratch, room),
-        Int64Type => Shown<long, Whole<long>>(values, default, scratch, room),
-        UInt64Type => Shown<ulong, Whole<ulong>>(values, default, scratch, room),
-        HalfFloatType => Shown<Half, Floating<Half>>(values, default, scratch, room),
-        FloatType => Shown<float, Floating<float>>(values, default, scratch, room),
-        DoubleType => Shown<double, Floating<double>>(values, default, scratch, room),
-        Decimal128Type { Scale: >= 0 } decimals => Shown<Int128, Places>(values, new(decimals.Scale), scratch, room),
-        Date32Type => Shown<int, Day>(values, default, scratch, room),
-        Time32Type time => Shown<int, Clock<int>>(values, new(ArrowTypes.UnitsPerSecond(time.Unit)), scratch, room),
-        Time64Type time => Shown<long, Clock<long>>(values, new(ArrowTypes.UnitsPerSecond(time.Unit)), scratch, room),
-        TimestampType { Timezone: null or "" } time => Shown<long, Moment>(values, new(ArrowTypes.UnitsPerSecond(time.Unit)), scratch, room),
-        TimestampType { Timezone: { } zone } time when TimeZoneOffsets.For(zone) is { } offsets => Shown<long, Instant>(values, new(offsets, ArrowTypes.UnitsPerSecond(time.Unit)), scratch, room),
-        _ when ArrowTypes.IsUuid(type) => UuidsShown(values, 'D', scratch, room),
+        BooleanType => MapKernel.Run(values, StorageType.Bit, new EachTruth(), scratch, out _, memo, wanted),
+        Int8Type => Shown<sbyte, Whole<sbyte>>(values, default, scratch, memo, wanted),
+        UInt8Type => Shown<byte, Whole<byte>>(values, default, scratch, memo, wanted),
+        Int16Type => Shown<short, Whole<short>>(values, default, scratch, memo, wanted),
+        UInt16Type => Shown<ushort, Whole<ushort>>(values, default, scratch, memo, wanted),
+        Int32Type => Shown<int, Whole<int>>(values, default, scratch, memo, wanted),
+        UInt32Type => Shown<uint, Whole<uint>>(values, default, scratch, memo, wanted),
+        Int64Type => Shown<long, Whole<long>>(values, default, scratch, memo, wanted),
+        UInt64Type => Shown<ulong, Whole<ulong>>(values, default, scratch, memo, wanted),
+        HalfFloatType => Shown<Half, Floating<Half>>(values, default, scratch, memo, wanted),
+        FloatType => Shown<float, Floating<float>>(values, default, scratch, memo, wanted),
+        DoubleType => Shown<double, Floating<double>>(values, default, scratch, memo, wanted),
+        Decimal128Type { Scale: >= 0 } decimals => Shown<Int128, Places>(values, new(decimals.Scale), scratch, memo, wanted),
+        Date32Type => Shown<int, Day>(values, default, scratch, memo, wanted),
+        Time32Type time => Shown<int, Clock<int>>(values, new(ArrowTypes.UnitsPerSecond(time.Unit)), scratch, memo, wanted),
+        Time64Type time => Shown<long, Clock<long>>(values, new(ArrowTypes.UnitsPerSecond(time.Unit)), scratch, memo, wanted),
+        TimestampType { Timezone: null or "" } time => Shown<long, Moment>(values, new(ArrowTypes.UnitsPerSecond(time.Unit)), scratch, memo, wanted),
+        TimestampType { Timezone: { } zone } time when TimeZoneOffsets.For(zone) is { } offsets => Shown<long, Instant>(values, new(offsets, ArrowTypes.UnitsPerSecond(time.Unit)), scratch, memo, wanted),
+        _ when ArrowTypes.IsUuid(type) => UuidsShown(values, 'D', scratch, memo, wanted),
         _ => throw new ArgumentException($"{type.Name} values are not written as text."),
     };
 
     /// <summary>Times in <paramref name="unit"/> since 1970-01-01, written by <paramref name="format"/> (compiled for times without a zone).</summary>
-    public static ColumnBlock TimesShown(in ColumnBlock times, TimeUnit unit, TemporalFormat format, BlockScratch scratch, TextRoom? room = null) =>
-        Shown<long, Formatted>(times, new(format, ArrowTypes.UnitsPerSecond(unit)), scratch, room);
+    public static ColumnBlock TimesShown(in ColumnBlock times, TimeUnit unit, TemporalFormat format, BlockScratch scratch, MapMemo? memo = null, ReadOnlySpan<ulong> wanted = default) =>
+        Shown<long, Formatted>(times, new(format, ArrowTypes.UnitsPerSecond(unit)), scratch, memo, wanted);
 
     private readonly struct Formatted(TemporalFormat format, long perSecond) : IShow<long>
     {
@@ -65,7 +65,8 @@ internal static unsafe partial class TextBlocks
     }
 
     /// <summary>The time each string says by <paramref name="reader"/>, in microseconds since 1970-01-01: null where it says none.</summary>
-    public static ColumnBlock TimesOf(in ColumnBlock texts, TimeReader reader, BlockScratch scratch) => MapKernel.OrNull(texts, StorageType.Views, new EachRead<long, TimeRead>(new(reader)), scratch);
+    public static ColumnBlock TimesOf(in ColumnBlock texts, TimeReader reader, BlockScratch scratch, MapMemo? memo = null, ReadOnlySpan<ulong> wanted = default) =>
+        MapKernel.OrNull(texts, StorageType.Views, new EachRead<long, TimeRead>(new(reader)), scratch, memo, wanted);
 
     private readonly struct TimeRead(TimeReader reader) : IRead<long>
     {
@@ -205,27 +206,27 @@ internal static unsafe partial class TextBlocks
     /// the unit dropped) and no offset; a date the date of such a time; a time of day <c>HH:mm[:ss[.f]]</c>, its fraction as that one's; an instant as <see cref="IsoTemporal.TryReadInstant"/> has it, in the zone of its type; a UUID 32 hexadecimal digits in any case, 8-4-4-4-12 or without a hyphen, in braces or none. In <paramref name="failed"/> the rows whose string is not null and
     /// is no such value (they hold a zero), or null when there is none.
     /// </summary>
-    public static ColumnBlock Read(in ColumnBlock texts, IArrowType type, BlockScratch scratch, out ulong* failed) => type switch
+    public static ColumnBlock Read(in ColumnBlock texts, IArrowType type, BlockScratch scratch, out ulong* failed, MapMemo? memo = null, ReadOnlySpan<ulong> wanted = default) => type switch
     {
-        BooleanType => MapKernel.Run(texts, StorageType.Views, new EachTruthRead(), scratch, out failed),
-        Int8Type => Read<sbyte, WholeRead<sbyte>>(texts, default, scratch, out failed),
-        UInt8Type => Read<byte, WholeRead<byte>>(texts, default, scratch, out failed),
-        Int16Type => Read<short, WholeRead<short>>(texts, default, scratch, out failed),
-        UInt16Type => Read<ushort, WholeRead<ushort>>(texts, default, scratch, out failed),
-        Int32Type => Read<int, WholeRead<int>>(texts, default, scratch, out failed),
-        UInt32Type => Read<uint, WholeRead<uint>>(texts, default, scratch, out failed),
-        Int64Type => Read<long, WholeRead<long>>(texts, default, scratch, out failed),
-        UInt64Type => Read<ulong, WholeRead<ulong>>(texts, default, scratch, out failed),
-        FloatType => Read<float, SingleRead>(texts, default, scratch, out failed),
-        DoubleType => Read<double, DoubleRead>(texts, default, scratch, out failed),
-        Decimal128Type { Scale: >= 0 } decimals => Read<Int128, PlacesRead>(texts, new(decimals.Precision, decimals.Scale), scratch, out failed),
-        Date32Type => Read<int, DayRead>(texts, default, scratch, out failed),
-        Time32Type time => Read<int, ClockRead<int>>(texts, new(1_000_000_000 / ArrowTypes.UnitsPerSecond(time.Unit)), scratch, out failed),
-        Time64Type time => Read<long, ClockRead<long>>(texts, new(1_000_000_000 / ArrowTypes.UnitsPerSecond(time.Unit)), scratch, out failed),
-        TimestampType { Timezone: null or "" } time => Read<long, MomentRead>(texts, new(1_000_000_000 / ArrowTypes.UnitsPerSecond(time.Unit)), scratch, out failed),
+        BooleanType => MapKernel.Run(texts, StorageType.Views, new EachTruthRead(), scratch, out failed, memo, wanted),
+        Int8Type => Read<sbyte, WholeRead<sbyte>>(texts, default, scratch, out failed, memo, wanted),
+        UInt8Type => Read<byte, WholeRead<byte>>(texts, default, scratch, out failed, memo, wanted),
+        Int16Type => Read<short, WholeRead<short>>(texts, default, scratch, out failed, memo, wanted),
+        UInt16Type => Read<ushort, WholeRead<ushort>>(texts, default, scratch, out failed, memo, wanted),
+        Int32Type => Read<int, WholeRead<int>>(texts, default, scratch, out failed, memo, wanted),
+        UInt32Type => Read<uint, WholeRead<uint>>(texts, default, scratch, out failed, memo, wanted),
+        Int64Type => Read<long, WholeRead<long>>(texts, default, scratch, out failed, memo, wanted),
+        UInt64Type => Read<ulong, WholeRead<ulong>>(texts, default, scratch, out failed, memo, wanted),
+        FloatType => Read<float, SingleRead>(texts, default, scratch, out failed, memo, wanted),
+        DoubleType => Read<double, DoubleRead>(texts, default, scratch, out failed, memo, wanted),
+        Decimal128Type { Scale: >= 0 } decimals => Read<Int128, PlacesRead>(texts, new(decimals.Precision, decimals.Scale), scratch, out failed, memo, wanted),
+        Date32Type => Read<int, DayRead>(texts, default, scratch, out failed, memo, wanted),
+        Time32Type time => Read<int, ClockRead<int>>(texts, new(1_000_000_000 / ArrowTypes.UnitsPerSecond(time.Unit)), scratch, out failed, memo, wanted),
+        Time64Type time => Read<long, ClockRead<long>>(texts, new(1_000_000_000 / ArrowTypes.UnitsPerSecond(time.Unit)), scratch, out failed, memo, wanted),
+        TimestampType { Timezone: null or "" } time => Read<long, MomentRead>(texts, new(1_000_000_000 / ArrowTypes.UnitsPerSecond(time.Unit)), scratch, out failed, memo, wanted),
         TimestampType { Timezone: { } zone } time when TimeZoneOffsets.For(zone) is { } offsets =>
-            Read<long, InstantRead>(texts, new(offsets, 1_000_000_000 / ArrowTypes.UnitsPerSecond(time.Unit)), scratch, out failed),
-        _ when ArrowTypes.IsUuid(type) => MapKernel.Run(texts, StorageType.Views, new EachUuidRead(), scratch, out failed),
+            Read<long, InstantRead>(texts, new(offsets, 1_000_000_000 / ArrowTypes.UnitsPerSecond(time.Unit)), scratch, out failed, memo, wanted),
+        _ when ArrowTypes.IsUuid(type) => MapKernel.Run(texts, StorageType.Views, new EachUuidRead(), scratch, out failed, memo, wanted),
         _ => throw new ArgumentException($"{type.Name} values are not read from text."),
     };
 
@@ -233,16 +234,16 @@ internal static unsafe partial class TextBlocks
     /// The strings of <paramref name="texts"/> as whole numbers of <paramref name="type"/> written in digits alone, behind a sign or none (no point, no
     /// exponent, no space): <paramref name="failed"/> has the rows of those that are none, or beyond the type.
     /// </summary>
-    public static ColumnBlock ReadDigits(in ColumnBlock texts, IntegerType type, BlockScratch scratch, out ulong* failed) => type switch
+    public static ColumnBlock ReadDigits(in ColumnBlock texts, IntegerType type, BlockScratch scratch, out ulong* failed, MapMemo? memo = null, ReadOnlySpan<ulong> wanted = default) => type switch
     {
-        Int8Type => Read<sbyte, DigitsRead<sbyte>>(texts, default, scratch, out failed),
-        UInt8Type => Read<byte, DigitsRead<byte>>(texts, default, scratch, out failed),
-        Int16Type => Read<short, DigitsRead<short>>(texts, default, scratch, out failed),
-        UInt16Type => Read<ushort, DigitsRead<ushort>>(texts, default, scratch, out failed),
-        Int32Type => Read<int, DigitsRead<int>>(texts, default, scratch, out failed),
-        UInt32Type => Read<uint, DigitsRead<uint>>(texts, default, scratch, out failed),
-        Int64Type => Read<long, DigitsRead<long>>(texts, default, scratch, out failed),
-        _ => Read<ulong, DigitsRead<ulong>>(texts, default, scratch, out failed),
+        Int8Type => Read<sbyte, DigitsRead<sbyte>>(texts, default, scratch, out failed, memo, wanted),
+        UInt8Type => Read<byte, DigitsRead<byte>>(texts, default, scratch, out failed, memo, wanted),
+        Int16Type => Read<short, DigitsRead<short>>(texts, default, scratch, out failed, memo, wanted),
+        UInt16Type => Read<ushort, DigitsRead<ushort>>(texts, default, scratch, out failed, memo, wanted),
+        Int32Type => Read<int, DigitsRead<int>>(texts, default, scratch, out failed, memo, wanted),
+        UInt32Type => Read<uint, DigitsRead<uint>>(texts, default, scratch, out failed, memo, wanted),
+        Int64Type => Read<long, DigitsRead<long>>(texts, default, scratch, out failed, memo, wanted),
+        _ => Read<ulong, DigitsRead<ulong>>(texts, default, scratch, out failed, memo, wanted),
     };
 
     /// <summary>Whether <paramref name="text"/> is digits behind an optional sign.</summary>

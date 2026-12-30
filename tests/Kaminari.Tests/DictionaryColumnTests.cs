@@ -122,6 +122,48 @@ public sealed class DictionaryColumnTests : IDisposable
         }
     }
 
+    /// <summary>More entries than a block has rows: what functions make of them is kept from block to block, and read by what keeps the rows (a sort, groups, a join).</summary>
+    [Fact]
+    public void OfManyValues_FunctionsGiveWhatTheyGiveOfEachRow()
+    {
+        string?[] values = [.. Enumerable.Range(0, 2500).Select(static i => i % 50 == 7 ? null : i % 3 == 0 ? $"straße {i}" : $"a name too long for a view {i % 1700}")];
+        SqlCatalog marked = new(), plain = new();
+        PooledArrowAllocator memory = PooledArrowAllocator.Instance;
+        DictionaryType text = new(Int32Type.Default, StringType.Default, false);
+        Schema schema = new([new Field("Id", Int32Type.Default, false), new Field("Town", text, true)], null);
+        string path = Path.Combine(_directory, "many.parquet");
+        List<Marked> rows = [];
+        using (ParquetWriter writer = ParquetWriter.Create(path, schema, new ParquetWriteOptions { RowGroupRows = 9000 }))
+        {
+            // (Two row groups: a dictionary each, the second's the other way round.)
+            for (int b = 0; b < 2; b++)
+            {
+                Int32Array.Builder ids = new(), places = new();
+                StringArray.Builder entries = new();
+                string?[] own = b == 0 ? values : [.. values.Reverse()];
+                foreach (string? value in own) _ = value is null ? entries.AppendNull() : entries.Append(value);
+                for (int i = 0; i < 9000; i++)
+                {
+                    int at = (int)(i * 7919L % 2500);
+                    ids.Append(rows.Count);
+                    places.Append(at);
+                    rows.Add(new(rows.Count, own[at], null));
+                }
+                using RecordBatch batch = new(schema, [ids.Build(memory), new DictionaryArray(text, places.Build(memory), entries.Build(memory))], 9000);
+                writer.Write(batch);
+            }
+        }
+        marked.Add("t", Query.ScanParquet(path));
+        plain.Add("t", Query.ScanRows(rows));
+        Same<(int, string?)>("SELECT id, upper(trim(town)) FROM t ORDER BY 2 NULLS FIRST, 1");
+        Same<(string?, long)>("SELECT replace(upper(town), 'NAME', 'Name of old'), count(*) FROM t GROUP BY 1 ORDER BY 1 NULLS FIRST");
+        Same<(int, int?, bool?)>("SELECT id, TRY_CAST(right(town, 4) AS INTEGER), town IS NFD NORMALIZED FROM t ORDER BY id");
+        Same<long>("SELECT count(*) FROM t WHERE id % 3 = 1 AND lower(upper(town)) LIKE '%9_' AND regexp_matches(lpad(town, 40, 'a'), 'a.*1')");
+        Same<(string?, int)>("SELECT DISTINCT reverse(a.town), length(b.town)::INTEGER FROM t a JOIN t b ON lower(a.town) = reverse(reverse(b.town)) WHERE a.id < 3000 AND b.id > 15000 ORDER BY 1, 2");
+
+        void Same<T>(string sql) => Assert.Equal(plain.Query(sql).ToList<T>(), marked.Query(sql).ToList<T>());
+    }
+
     [Fact]
     public void AQueryThatWritesThem_WritesTheirValues()
     {

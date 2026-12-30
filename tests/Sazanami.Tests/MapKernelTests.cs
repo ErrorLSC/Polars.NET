@@ -84,6 +84,82 @@ public sealed unsafe class MapKernelTests
         Assert.InRange(byEntries, 20, 180);
     }
 
+    /// <summary>
+    /// Blocks of several dictionaries, one after another and in turn: an entry is asked for once at most as an entry, after no more rows than there are entries were
+    /// asked for one by one; the rows a function refuses are named in each block anew.
+    /// </summary>
+    [Fact]
+    public void EntriesAreComputedOnce_WhenAsManyRowsWere()
+    {
+        Random random = new(9);
+        using BlockScratch lasting = new(), scratch = new();
+        using MapMemo memo = new();
+        List<long> asked = [];
+        int computed = 0;
+        foreach (int held in (int[])[1, 30, 64, 100, 350, 1000])
+        {
+            long?[] values = [.. Enumerable.Range(0, held).Select(i => i % 11 == 3 ? null : (long?)random.Next(1, 500))];
+            ColumnBlock entries = Made(values, lasting);
+            long id = ArrowBlocks.NextDictionary();
+            int before = 0;
+            asked.Clear();
+            for (int b = 0; b < 8; b++)
+            {
+                scratch.Reset();
+                int[] at = [.. Enumerable.Range(0, 100).Select(_ => random.Next(held))];
+                bool[]? wanted = b % 3 == 1 ? [.. at.Select(_ => random.Next(2) == 0)] : null;
+                int rows = wanted?.Count(static w => w) ?? at.Length, sofar = asked.Count;
+                fixed (int* indices = at)
+                {
+                    ColumnBlock block = ColumnBlock.Flat(StorageType.Int64, indices, null, at.Length);
+                    (block.Encoding, block.EntriesId) = (BlockEncoding.Dictionary, id);
+                    block.Entries = &entries;
+                    ColumnBlock result = MapKernel.Run(block, StorageType.Int64, new Tripled(asked), scratch, out ulong* failed, memo, wanted is null ? default : new(Mask(wanted, scratch), 2));
+                    for (int row = 0; row < at.Length; row++)
+                    {
+                        if (wanted is { } some && !some[row]) continue;
+                        long? value = values[at[row]];
+                        Assert.Equal(value % 7 == 0, failed != null && MapKernel.IsSet(failed, row));
+                        Assert.Equal(value % 5 != 0 ? value * 3 : null, MapKernel.IsSet(result.Valid, row) ? ((long*)result.Values)[row] : (long?)null);
+                    }
+                }
+                if (before >= held) Assert.Equal(sofar, asked.Count); // looked up
+                else if (before + rows >= held) Assert.Equal(sofar + values.Count(static v => v is not null), asked.Count);
+                else Assert.InRange(asked.Count - sofar, 0, rows);
+                before += rows;
+            }
+            if (before >= held) computed++;
+            Assert.Equal(computed, memo.Dictionaries);
+        }
+        Assert.Equal(5, computed); // the last has more entries than rows came
+    }
+
+    /// <summary>The strings made of a dictionary's are one too, with the same number in every block: two functions in a row, and a filter behind them, look each entry up.</summary>
+    [Fact]
+    public void StringsStayADictionary_ThroughSeveralFunctions()
+    {
+        using BlockScratch scratch = new();
+        using MapMemo shown = new(), upper = new();
+        long?[] values = [.. Enumerable.Range(0, 40).Select(static i => i % 9 == 4 ? null : (long?)i * 1_000_000_000_000)];
+        ColumnBlock entries = Made(values, scratch);
+        int* indices = scratch.RentPointer<int>(100);
+        for (int i = 0; i < 100; i++) indices[i] = i * 7 % 40;
+        ColumnBlock block = ColumnBlock.Flat(StorageType.Int64, indices, null, 100);
+        (block.Encoding, block.EntriesId) = (BlockEncoding.Dictionary, ArrowBlocks.NextDictionary());
+        block.Entries = &entries;
+        long id = 0;
+        for (int b = 0; b < 3; b++)
+        {
+            ColumnBlock made = TextBlocks.Cased(TextBlocks.Shown(block, Apache.Arrow.Types.Int64Type.Default, scratch, shown), false, scratch, upper);
+            Assert.Equal(BlockEncoding.Dictionary, made.Encoding);
+            Assert.NotEqual(block.EntriesId, made.EntriesId);
+            Assert.Equal(b == 0 ? made.EntriesId : id, made.EntriesId);
+            id = made.EntriesId;
+            Assert.Equal(Enumerable.Range(0, 100).Select(i => values[i * 7 % 40]?.ToString()), FunctionBlocksTests.Read(BlockKernels.Flatten(made, StorageType.Views, scratch)));
+        }
+        Assert.Equal((1, 1), (shown.Dictionaries, upper.Dictionaries));
+    }
+
     /// <summary>Nulls of no type (a literal's) are nulls of whatever the function gives.</summary>
     [Fact]
     public void NullsAlone_AreNeverAskedFor()

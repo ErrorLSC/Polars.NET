@@ -27,19 +27,19 @@ internal static unsafe partial class TextBlocks
     /// Of each string the <paramref name="count"/> characters (code points) after the first <paramref name="start"/>, or
     /// those there are: views of the same buffers, no byte is copied beside them.
     /// </summary>
-    public static ColumnBlock Substring(in ColumnBlock texts, long start, long count, BlockScratch scratch)
+    public static ColumnBlock Substring(in ColumnBlock texts, long start, long count, BlockScratch scratch, MapMemo? memo = null)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(start);
         ArgumentOutOfRangeException.ThrowIfNegative(count);
-        return Parts(texts, new CharacterRange(start, count), scratch);
+        return Parts(texts, new CharacterRange(start, count), scratch, memo);
     }
 
     /// <summary>
     /// Each string without the characters of <paramref name="characters"/> at its start (<paramref name="atStart"/>),
     /// at its end (<paramref name="atEnd"/>) or both: views of the same buffers.
     /// </summary>
-    public static ColumnBlock Stripped(in ColumnBlock texts, StripSet characters, bool atStart, bool atEnd, BlockScratch scratch) =>
-        characters.Bytes is { } bytes ? Parts(texts, new AsciiStrip(bytes, atStart, atEnd), scratch) : Parts(texts, new Strip(characters.Runes, atStart, atEnd), scratch);
+    public static ColumnBlock Stripped(in ColumnBlock texts, StripSet characters, bool atStart, bool atEnd, BlockScratch scratch, MapMemo? memo = null) =>
+        characters.Bytes is { } bytes ? Parts(texts, new AsciiStrip(bytes, atStart, atEnd), scratch, memo) : Parts(texts, new Strip(characters.Runes, atStart, atEnd), scratch, memo);
 
     /// <summary>The characters <see cref="Stripped"/> takes away: those of <paramref name="characters"/>, or white space as Unicode has it (null).</summary>
     public sealed class StripSet(string? characters)
@@ -54,18 +54,18 @@ internal static unsafe partial class TextBlocks
     /// Of each string the <paramref name="number"/>-th part (from 1) of those that <paramref name="separator"/> (some
     /// bytes, not none) lies between, the empty one where it has fewer: views of the same buffers.
     /// </summary>
-    public static ColumnBlock SplitParts(in ColumnBlock texts, ReadOnlyMemory<byte> separator, long number, BlockScratch scratch)
+    public static ColumnBlock SplitParts(in ColumnBlock texts, ReadOnlyMemory<byte> separator, long number, BlockScratch scratch, MapMemo? memo = null)
     {
         if (separator.IsEmpty) throw new ArgumentException("No separator.", nameof(separator));
         ArgumentOutOfRangeException.ThrowIfLessThan(number, 1);
-        return Parts(texts, new SplitPart(separator, number), scratch);
+        return Parts(texts, new SplitPart(separator, number), scratch, memo);
     }
 
     /// <summary>
     /// Where the first <paramref name="search"/> (some bytes) of each string starts, counted in characters (code
     /// points) from 1: 0 where it has none, 1 for no bytes. As Int64.
     /// </summary>
-    public static ColumnBlock Positions(in ColumnBlock texts, ReadOnlyMemory<byte> search, BlockScratch scratch) => MapKernel.Run(texts, StorageType.Views, new EachPosition(search), scratch, out _);
+    public static ColumnBlock Positions(in ColumnBlock texts, ReadOnlyMemory<byte> search, BlockScratch scratch, MapMemo? memo = null) => MapKernel.Run(texts, StorageType.Views, new EachPosition(search), scratch, out _, memo);
 
     private readonly struct EachPosition(ReadOnlyMemory<byte> search) : IBlockMap
     {
@@ -153,7 +153,7 @@ internal static unsafe partial class TextBlocks
     }
 
     /// <summary>The characters (code points) of each string, or its bytes, as UInt32.</summary>
-    public static ColumnBlock Lengths(in ColumnBlock texts, bool bytes, BlockScratch scratch) => MapKernel.Run(texts, StorageType.Views, new EachLength(bytes), scratch, out _);
+    public static ColumnBlock Lengths(in ColumnBlock texts, bool bytes, BlockScratch scratch, MapMemo? memo = null) => MapKernel.Run(texts, StorageType.Views, new EachLength(bytes), scratch, out _, memo);
 
     private readonly struct EachLength(bool bytes) : IBlockMap
     {
@@ -181,28 +181,28 @@ internal static unsafe partial class TextBlocks
 
     /// <summary>
     /// Each string with every <paramref name="search"/> (some bytes, taken as they are: no pattern) replaced by
-    /// <paramref name="replacement"/>, from its start on. With <paramref name="room"/> long ones lie there, else in the scratch.
+    /// <paramref name="replacement"/>, from its start on. With a <paramref name="memo"/> long ones lie there, else in the scratch.
     /// </summary>
-    public static ColumnBlock Replaced(in ColumnBlock texts, ReadOnlyMemory<byte> search, ReadOnlyMemory<byte> replacement, BlockScratch scratch, TextRoom? room = null)
+    public static ColumnBlock Replaced(in ColumnBlock texts, ReadOnlyMemory<byte> search, ReadOnlyMemory<byte> replacement, BlockScratch scratch, MapMemo? memo = null, ReadOnlySpan<ulong> wanted = default)
     {
         if (search.IsEmpty) throw new ArgumentException("Nothing to search for.", nameof(search));
-        return Rewritten(texts, new Replace(search, replacement), scratch, room);
+        return Rewritten(texts, new Replace(search, replacement), scratch, memo, wanted);
     }
 
     /// <summary>
     /// Each string with its characters in the opposite order: the characters a reader sees (grapheme clusters, as
     /// <see cref="StringInfo"/> has them: a letter stays with its accents). The units of bytes that are not UTF-8 are turned around as they come.
     /// </summary>
-    public static ColumnBlock Reversed(in ColumnBlock texts, BlockScratch scratch, TextRoom? room = null) => Rewritten(texts, new Reverse(), scratch, room);
+    public static ColumnBlock Reversed(in ColumnBlock texts, BlockScratch scratch, MapMemo? memo = null, ReadOnlySpan<ulong> wanted = default) => Rewritten(texts, new Reverse(), scratch, memo, wanted);
 
     /// <summary>
     /// Each string of fewer than <paramref name="length"/> characters (code points) with <paramref name="pad"/> (one
     /// character) before it (<paramref name="atStart"/>) or behind it as often as it takes to have so many; a longer one as it is.
     /// </summary>
-    public static ColumnBlock Padded(in ColumnBlock texts, int length, Rune pad, bool atStart, BlockScratch scratch, TextRoom? room = null)
+    public static ColumnBlock Padded(in ColumnBlock texts, int length, Rune pad, bool atStart, BlockScratch scratch, MapMemo? memo = null, ReadOnlySpan<ulong> wanted = default)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(length);
-        return Rewritten(texts, new Pad(length, pad, atStart), scratch, room);
+        return Rewritten(texts, new Pad(length, pad, atStart), scratch, memo, wanted);
     }
 
     private readonly struct Replace(ReadOnlyMemory<byte> search, ReadOnlyMemory<byte> replacement) : IRewrite
@@ -573,14 +573,14 @@ internal static unsafe partial class TextBlocks
     }
 
     /// <summary>
-    /// Each string in upper case, or in <paramref name="lower"/> case, as .NET's invariant culture has it: a character for a character. Bytes that are not UTF-8 stay. With
-    /// <paramref name="room"/> long ones lie there, else in the scratch.
+    /// Each string in upper case, or in <paramref name="lower"/> case, as .NET's invariant culture has it: a character for a character. Bytes that are not UTF-8 stay. With a
+    /// <paramref name="memo"/> long ones lie there, else in the scratch.
     /// </summary>
-    public static ColumnBlock Cased(in ColumnBlock texts, bool lower, BlockScratch scratch, TextRoom? room = null) => Cased(texts, lower ? TextCase.Lower : TextCase.Upper, scratch, room);
+    public static ColumnBlock Cased(in ColumnBlock texts, bool lower, BlockScratch scratch, MapMemo? memo = null, ReadOnlySpan<ulong> wanted = default) => Cased(texts, lower ? TextCase.Lower : TextCase.Upper, scratch, memo, wanted);
 
     /// <summary>The same, or each character as .NET's comparison without case takes it (<see cref="TextCase.Folded"/>).</summary>
-    public static ColumnBlock Cased(in ColumnBlock texts, TextCase to, BlockScratch scratch, TextRoom? room = null) =>
-        MapKernel.Run(texts, StorageType.Views, new EachMade<Casing>(new(to)), scratch, out _, room);
+    public static ColumnBlock Cased(in ColumnBlock texts, TextCase to, BlockScratch scratch, MapMemo? memo = null, ReadOnlySpan<ulong> wanted = default) =>
+        MapKernel.Run(texts, StorageType.Views, new EachMade<Casing>(new(to)), scratch, out _, memo, wanted);
 
     private readonly struct Casing(TextCase wanted) : IMaker
     {

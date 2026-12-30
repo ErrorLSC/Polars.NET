@@ -20,21 +20,21 @@ internal static unsafe partial class TextBlocks
     {
         public ITextNormalizer Normalizer => normalizer;
 
-        public TextRoom Room { get; } = new();
+        public MapMemo Memo { get; } = new();
 
         public NativeBufferWriter Made { get; } = new();
 
         public void Dispose()
         {
             normalizer.Dispose();
-            Room.Dispose();
+            Memo.Dispose();
             Made.Dispose();
         }
     }
 
     /// <summary>Each string of the rows <paramref name="wanted"/> in the form.</summary>
     public static ColumnBlock Normalized(in ColumnBlock texts, NormalizeWork work, ReadOnlySpan<ulong> wanted, BlockScratch scratch) =>
-        MapKernel.Run(texts, StorageType.Views, new EachNormalized(work), scratch, out _, work.Room, wanted);
+        MapKernel.Run(texts, StorageType.Views, new EachNormalized(work), scratch, out _, work.Memo, wanted);
 
     // (Most columns are in the form: they stay the strings they are.)
     private readonly struct EachNormalized(NormalizeWork work) : IBlockMap
@@ -59,7 +59,7 @@ internal static unsafe partial class TextBlocks
     }
 
     /// <summary>Whether each string of the rows <paramref name="wanted"/> is in the form.</summary>
-    public static ColumnBlock AreNormalized(in ColumnBlock texts, ITextNormalizer normalizer, ReadOnlySpan<ulong> wanted, BlockScratch scratch) => Tested(texts, new InForm(normalizer), wanted, scratch);
+    public static ColumnBlock AreNormalized(in ColumnBlock texts, NormalizeWork work, ReadOnlySpan<ulong> wanted, BlockScratch scratch) => Tested(texts, new InForm(work.Normalizer), wanted, scratch, work.Memo);
 
     private readonly struct InForm(ITextNormalizer normalizer) : ITest
     {

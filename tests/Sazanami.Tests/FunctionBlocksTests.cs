@@ -358,46 +358,46 @@ public sealed unsafe class FunctionBlocksTests
     public void ValuesAsText_OfNullsConstantsAndDictionaries(bool inRoom)
     {
         using BlockScratch scratch = new();
-        using TextRoom? room = inRoom ? new() : null;
+        using MapMemo? memo = inRoom ? new() : null;
         long* values = scratch.RentPointer<long>(5);
         ((ReadOnlySpan<long>)[5, -1234567890123, 77, long.MinValue, 1_700_000_000_123_456]).CopyTo(new(values, 5));
         ulong valid = 0b11011;
         ColumnBlock block = ColumnBlock.Flat(StorageType.Int64, values, &valid, 5);
         string?[] digits = ["5", "-1234567890123", null, "-9223372036854775808", "1700000000123456"];
-        Assert.Equal(digits, Read(TextBlocks.Shown(block, Int64Type.Default, scratch, room)));
+        Assert.Equal(digits, Read(TextBlocks.Shown(block, Int64Type.Default, scratch, memo)));
         // The same counts as times: before 1970, a fraction without the zeros at its end, of every unit.
         Assert.Equal((IEnumerable<string?>)["1970-01-01 00:00:00.000005", "1969-12-17 17:03:52.109877", null, "-290308-12-21 19:59:05.224192", "2023-11-14 22:13:20.123456"],
-            Read(TextBlocks.Shown(block, new TimestampType(TimeUnit.Microsecond, (string?)null), scratch, room)));
+            Read(TextBlocks.Shown(block, new TimestampType(TimeUnit.Microsecond, (string?)null), scratch, memo)));
         Assert.Equal((IEnumerable<string?>)["1970-01-01 00:00:00.000000005", "1969-12-31 23:39:25.432109877", null, "1677-09-21 00:12:43.145224192", "1970-01-20 16:13:20.000123456"],
-            Read(TextBlocks.Shown(block, new TimestampType(TimeUnit.Nanosecond, (string?)null), scratch, room)));
-        Assert.Equal((IEnumerable<string?>)["1970-01-01 00:00:00.005", "1930-11-18 00:28:29.877", null], Read(TextBlocks.Shown(block, new TimestampType(TimeUnit.Millisecond, (string?)null), scratch, room)).Take(3));
-        Assert.Equal((IEnumerable<string?>)["1970-01-01 00:00:05", "-37152-02-06 18:57:57", null], Read(TextBlocks.Shown(block, new TimestampType(TimeUnit.Second, (string?)null), scratch, room)).Take(3));
+            Read(TextBlocks.Shown(block, new TimestampType(TimeUnit.Nanosecond, (string?)null), scratch, memo)));
+        Assert.Equal((IEnumerable<string?>)["1970-01-01 00:00:00.005", "1930-11-18 00:28:29.877", null], Read(TextBlocks.Shown(block, new TimestampType(TimeUnit.Millisecond, (string?)null), scratch, memo)).Take(3));
+        Assert.Equal((IEnumerable<string?>)["1970-01-01 00:00:05", "-37152-02-06 18:57:57", null], Read(TextBlocks.Shown(block, new TimestampType(TimeUnit.Second, (string?)null), scratch, memo)).Take(3));
         // As a dictionary's entries: fewer than the rows, and more.
         foreach (int rows in (int[])[100, 3])
         {
             int* indices = scratch.RentPointer<int>(rows);
             for (int i = 0; i < rows; i++) indices[i] = i * 3 % 5;
             ColumnBlock dictionary = ColumnBlock.Flat(StorageType.Int64, indices, null, rows);
-            (dictionary.Encoding, dictionary.EntriesId) = (BlockEncoding.Dictionary, 1);
+            (dictionary.Encoding, dictionary.EntriesId) = (BlockEncoding.Dictionary, ArrowBlocks.NextDictionary());
             dictionary.Entries = &block;
-            Assert.Equal(Enumerable.Range(0, rows).Select(i => digits[i * 3 % 5]), Read(TextBlocks.Shown(dictionary, Int64Type.Default, scratch, room)));
+            Assert.Equal(Enumerable.Range(0, rows).Select(i => digits[i * 3 % 5]), Read(BlockKernels.Flatten(TextBlocks.Shown(dictionary, Int64Type.Default, scratch, memo), StorageType.Views, scratch)));
         }
         ColumnBlock constant = ColumnBlock.Flat(StorageType.Int64, values + 1, null, 1);
         (constant.Encoding, constant.Length) = (BlockEncoding.Constant, 50);
-        ColumnBlock shown = TextBlocks.Shown(constant, Int64Type.Default, scratch, room);
+        ColumnBlock shown = TextBlocks.Shown(constant, Int64Type.Default, scratch, memo);
         Assert.Equal(BlockEncoding.Constant, shown.Encoding);
         Assert.Equal(Enumerable.Repeat("-1234567890123", 50), Read(shown));
-        Assert.All(Read(TextBlocks.Shown(ColumnBlock.Nulls(7), DoubleType.Default, scratch, room)), Assert.Null);
+        Assert.All(Read(TextBlocks.Shown(ColumnBlock.Nulls(7), DoubleType.Default, scratch, memo)), Assert.Null);
         // Truths, decimals with their places, the floating numbers that are none.
         ulong bits = 0b101;
-        Assert.Equal((IEnumerable<string?>)["true", "false", null], Read(TextBlocks.Shown(ColumnBlock.Flat(StorageType.Bit, &bits, &valid, 3), BooleanType.Default, scratch, room)));
+        Assert.Equal((IEnumerable<string?>)["true", "false", null], Read(TextBlocks.Shown(ColumnBlock.Flat(StorageType.Bit, &bits, &valid, 3), BooleanType.Default, scratch, memo)));
         Int128* decimals = scratch.RentPointer<Int128>(3);
         (decimals[0], decimals[1], decimals[2]) = (-5, Int128.Parse("99999999999999999999999999999999999999"), 0);
-        Assert.Equal((IEnumerable<string?>)["-0.05", "999999999999999999999999999999999999.99", "0.00"], Read(TextBlocks.Shown(ColumnBlock.Flat(StorageType.Int128, decimals, null, 3), new Decimal128Type(38, 2), scratch, room)));
-        Assert.Equal((IEnumerable<string?>)["-0.00000000000000000000000000000000000005"], Read(TextBlocks.Shown(ColumnBlock.Flat(StorageType.Int128, decimals, null, 1), new Decimal128Type(38, 38), scratch, room)));
+        Assert.Equal((IEnumerable<string?>)["-0.05", "999999999999999999999999999999999999.99", "0.00"], Read(TextBlocks.Shown(ColumnBlock.Flat(StorageType.Int128, decimals, null, 3), new Decimal128Type(38, 2), scratch, memo)));
+        Assert.Equal((IEnumerable<string?>)["-0.00000000000000000000000000000000000005"], Read(TextBlocks.Shown(ColumnBlock.Flat(StorageType.Int128, decimals, null, 1), new Decimal128Type(38, 38), scratch, memo)));
         double* floating = scratch.RentPointer<double>(5);
         ((ReadOnlySpan<double>)[double.NaN, double.NegativeInfinity, double.PositiveInfinity, -0.0, 5e-324]).CopyTo(new(floating, 5));
-        Assert.Equal((IEnumerable<string?>)["NaN", "-inf", "inf", "-0.0", "5e-324"], Read(TextBlocks.Shown(ColumnBlock.Flat(StorageType.Float64, floating, null, 5), DoubleType.Default, scratch, room)));
+        Assert.Equal((IEnumerable<string?>)["NaN", "-inf", "inf", "-0.0", "5e-324"], Read(TextBlocks.Shown(ColumnBlock.Flat(StorageType.Float64, floating, null, 5), DoubleType.Default, scratch, memo)));
     }
 
     [Fact]

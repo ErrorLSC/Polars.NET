@@ -124,7 +124,10 @@ internal sealed unsafe class TextCastStep(int target, int source, IArrowType typ
 {
     protected override int[] Inputs => [source];
 
-    protected override ColumnBlock Compute(Worker worker, out ulong* failed) => TextBlocks.Read(worker.Registers[source], type, worker.Scratch, out failed);
+    public override bool TakesSelection => true;
+
+    protected override ColumnBlock Compute(Worker worker, out ulong* failed) =>
+        TextBlocks.Read(worker.Registers[source], type, worker.Scratch, out failed, worker.State(this, static () => new MapMemo()), worker.Wanted);
 
     protected override Exception Error(string message) => new InvalidCastException(message);
 
@@ -149,11 +152,11 @@ internal sealed unsafe class TextCastStep(int target, int source, IArrowType typ
 }
 
 /// <summary>The strings of a register read as whole numbers written in digits (<see cref="TextBlocks.ReadDigits"/>), null where one is none.</summary>
-internal sealed unsafe class DigitsStep(int target, int source, IntegerType type) : MappingStep(target, source)
+internal sealed unsafe class DigitsStep(int target, int source, IntegerType type) : MemoStep(target, source)
 {
-    protected override ColumnBlock Map(in ColumnBlock block, BlockScratch scratch)
+    protected override ColumnBlock Map(in ColumnBlock block, BlockScratch scratch, MapMemo? memo)
     {
-        ColumnBlock numbers = TextBlocks.ReadDigits(block, type, scratch, out ulong* failed);
+        ColumnBlock numbers = TextBlocks.ReadDigits(block, type, scratch, out ulong* failed, memo);
         return failed == null ? numbers : DecimalBlocks.Without(numbers, failed, scratch);
     }
 }

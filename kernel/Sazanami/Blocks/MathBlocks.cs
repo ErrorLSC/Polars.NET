@@ -44,8 +44,8 @@ internal enum MathFunction2 : byte
 /// </summary>
 internal static unsafe class MathBlocks
 {
-    public static ColumnBlock Map<T>(in ColumnBlock block, MathFunction function, BlockScratch scratch) where T : unmanaged, IBinaryFloatingPointIeee754<T> =>
-        MapKernel.Run(block, StorageTypes.Of<T>(), new EachOf<T>(function), scratch, out _);
+    public static ColumnBlock Map<T>(in ColumnBlock block, MathFunction function, BlockScratch scratch, MapMemo? memo = null) where T : unmanaged, IBinaryFloatingPointIeee754<T> =>
+        MapKernel.Run(block, StorageTypes.Of<T>(), new EachOf<T>(function), scratch, out _, memo);
 
     // (A null's number is computed too: it costs less than to ask.)
     private readonly struct EachOf<T>(MathFunction function) : IBlockMap where T : unmanaged, IBinaryFloatingPointIeee754<T>

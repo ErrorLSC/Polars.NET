@@ -25,7 +25,8 @@ public sealed unsafe class TextRoomTests
         for (int round = 0; round < 40; round++)
         {
             using BlockScratch scratch = new();
-            using TextRoom joined = new(), cased = new();
+            using TextRoom joined = new();
+            using MapMemo cased = new();
             using BlockAppender appender = new(new Schema([s_schema.GetFieldByIndex(0), new Field("u", StringViewType.Default, true)], null));
             List<string?> expected = [];
             for (int block = 0; block < 60; block++)
@@ -60,12 +61,57 @@ public sealed unsafe class TextRoomTests
         }
     }
 
+    /// <summary>What was made of a dictionary's entries is held by the rows that have it, whatever dictionaries come after it.</summary>
+    [Fact]
+    public void StringsOfEntries_StayAsTheyWereMade()
+    {
+        Random random = new(7);
+        using BlockScratch scratch = new();
+        using MapMemo memo = new();
+        List<(RecordBatch Batch, string?[] Expected)> made = [];
+        Schema schema = new([new Field("u", StringViewType.Default, true)], null);
+        for (int round = 0; round < 60; round++)
+        {
+            string?[] texts = [.. Enumerable.Range(0, random.Next(1, 300)).Select(i => random.Next(6) == 0 ? null : new string((char)('a' + random.Next(26)), random.Next(40)))];
+            using StringViewArray array = Texts(texts);
+            using ArrowBlocks blocks = new();
+            blocks.Open([array], views: true);
+            using BlockAppender appender = new(schema);
+            List<string?> expected = [];
+            long id = ArrowBlocks.NextDictionary();
+            for (int block = 0; block < 6; block++)
+            {
+                scratch.Reset();
+                ColumnBlock entries = blocks.Block(0, 0, texts.Length, scratch);
+                int[] at = [.. Enumerable.Range(0, 100).Select(_ => random.Next(texts.Length))];
+                fixed (int* indices = at)
+                {
+                    ColumnBlock given = ColumnBlock.Flat(StorageType.Views, indices, null, at.Length);
+                    (given.Encoding, given.EntriesId) = (BlockEncoding.Dictionary, id);
+                    given.Entries = &entries;
+                    appender.Append([TextBlocks.Cased(given, false, scratch, memo)], at.Length, scratch, share: random.Next(4) != 0);
+                }
+                expected.AddRange(at.Select(a => texts[a]?.ToUpperInvariant()));
+            }
+            made.Add((appender.Take(), [.. expected]));
+        }
+        Assert.Equal(60, memo.Dictionaries);
+        foreach (var (batch, expected) in made)
+        {
+            using (batch)
+            {
+                StringViewArray texts = (StringViewArray)batch.Column(0);
+                Assert.Equal(expected, Enumerable.Range(0, batch.Length).Select(i => texts.IsNull(i) ? null : texts.GetString(i)));
+            }
+        }
+    }
+
     /// <summary>Blocks that go on in the same memory are one data buffer of the batch, not one each.</summary>
     [Fact]
     public void ABatch_HasABufferForEachMemory()
     {
         using BlockScratch scratch = new();
-        using TextRoom room = new();
+        using MapMemo memo = new();
         using BlockAppender appender = new(s_schema);
         using StringViewArray array = Texts(Enumerable.Repeat("a text of thirty bytes, or more", 1000));
         using ArrowBlocks blocks = new();
@@ -73,7 +119,7 @@ public sealed unsafe class TextRoomTests
         for (int block = 0; block < 100; block++)
         {
             scratch.Reset();
-            appender.Append([TextBlocks.Cased(blocks.Block(0, 0, 1000, scratch), false, scratch, room)], 1000, scratch);
+            appender.Append([TextBlocks.Cased(blocks.Block(0, 0, 1000, scratch), false, scratch, memo)], 1000, scratch);
         }
         using RecordBatch batch = appender.Take();
         Assert.InRange(batch.Column(0).Data.Buffers.Length - 2, 2, 12); // 3 MB: 64 KB, then twice as much each, up to 1 MB

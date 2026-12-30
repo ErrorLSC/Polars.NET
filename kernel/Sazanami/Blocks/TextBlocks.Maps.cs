@@ -191,20 +191,20 @@ internal static unsafe partial class TextBlocks
         }
     }
 
-    private static ColumnBlock Parts<TPart>(in ColumnBlock texts, TPart part, BlockScratch scratch, ReadOnlySpan<ulong> wanted = default) where TPart : struct, IPart =>
-        MapKernel.Run(texts, StorageType.Views, new EachPart<TPart>(part), scratch, out _, null, wanted);
+    private static ColumnBlock Parts<TPart>(in ColumnBlock texts, TPart part, BlockScratch scratch, MapMemo? memo, ReadOnlySpan<ulong> wanted = default) where TPart : struct, IPart =>
+        MapKernel.Run(texts, StorageType.Views, new EachPart<TPart>(part), scratch, out _, memo, wanted);
 
-    private static ColumnBlock Rewritten<TRewrite>(in ColumnBlock texts, TRewrite rewrite, BlockScratch scratch, TextRoom? room) where TRewrite : struct, IRewrite =>
-        MapKernel.Run(texts, StorageType.Views, new EachMade<Rewriting<TRewrite>>(new(rewrite)), scratch, out _, room);
+    private static ColumnBlock Rewritten<TRewrite>(in ColumnBlock texts, TRewrite rewrite, BlockScratch scratch, MapMemo? memo, ReadOnlySpan<ulong> wanted) where TRewrite : struct, IRewrite =>
+        MapKernel.Run(texts, StorageType.Views, new EachMade<Rewriting<TRewrite>>(new(rewrite)), scratch, out _, memo, wanted);
 
-    private static ColumnBlock Shown<T, TShow>(in ColumnBlock values, TShow show, BlockScratch scratch, TextRoom? room) where T : unmanaged where TShow : struct, IShow<T> =>
-        MapKernel.Run(values, StorageTypes.Of<T>(), new EachMade<Showing<T, TShow>>(new(show)), scratch, out _, room);
+    private static ColumnBlock Shown<T, TShow>(in ColumnBlock values, TShow show, BlockScratch scratch, MapMemo? memo, ReadOnlySpan<ulong> wanted) where T : unmanaged where TShow : struct, IShow<T> =>
+        MapKernel.Run(values, StorageTypes.Of<T>(), new EachMade<Showing<T, TShow>>(new(show)), scratch, out _, memo, wanted);
 
-    private static ColumnBlock Read<T, TRead>(in ColumnBlock texts, TRead read, BlockScratch scratch, out ulong* failed, ReadOnlySpan<ulong> wanted = default) where T : unmanaged where TRead : struct, IRead<T> =>
-        MapKernel.Run(texts, StorageType.Views, new EachRead<T, TRead>(read), scratch, out failed, null, wanted);
+    private static ColumnBlock Read<T, TRead>(in ColumnBlock texts, TRead read, BlockScratch scratch, out ulong* failed, MapMemo? memo, ReadOnlySpan<ulong> wanted) where T : unmanaged where TRead : struct, IRead<T> =>
+        MapKernel.Run(texts, StorageType.Views, new EachRead<T, TRead>(read), scratch, out failed, memo, wanted);
 
-    private static ColumnBlock Tested<TTest>(in ColumnBlock texts, TTest test, ReadOnlySpan<ulong> wanted, BlockScratch scratch) where TTest : struct, ITest =>
-        MapKernel.Run(texts, StorageType.Views, new EachTest<TTest>(test), scratch, out _, null, wanted);
+    private static ColumnBlock Tested<TTest>(in ColumnBlock texts, TTest test, ReadOnlySpan<ulong> wanted, BlockScratch scratch, MapMemo? memo) where TTest : struct, ITest =>
+        MapKernel.Run(texts, StorageType.Views, new EachTest<TTest>(test), scratch, out _, memo, wanted);
 
     // What asks for the row it is at has other operands of that row: the block is flat already, and is computed row by row whatever it was.
     private static ColumnBlock PartsByRow<TPart>(in ColumnBlock flat, TPart part, BlockScratch scratch) where TPart : struct, IPart

@@ -16,8 +16,8 @@ internal unsafe interface IBlockMap
 }
 
 /// <summary>
-/// Runs a function of one column over a block of any encoding: a constant's value once, the entries of a dictionary once each where there are no more
-/// of them than rows asked for, else row by row. A function itself knows flat blocks alone.
+/// Runs a function of one column over a block of any encoding: a constant's value once, the entries of a dictionary once each where that pays
+/// (<see cref="MapMemo.TakesEntries"/>; without a memo where there are no more of them than rows asked for), else row by row. A function itself knows flat blocks alone.
 /// </summary>
 internal static unsafe class MapKernel
 {
@@ -26,9 +26,9 @@ internal static unsafe class MapKernel
     /// <param name="map">The function. It may be asked for an entry of a dictionary that no row has.</param>
     /// <param name="scratch">Memory for the result.</param>
     /// <param name="failed">The rows whose value the function refused, of a constant all or none; null: none.</param>
-    /// <param name="room">Where long strings go, for a result that may be held; null: the scratch.</param>
+    /// <param name="memo">What the function keeps between blocks; null: nothing, and long strings are made in the scratch.</param>
     /// <param name="wanted">The rows anyone reads; empty: all.</param>
-    public static ColumnBlock Run<TMap>(in ColumnBlock block, StorageType storage, TMap map, BlockScratch scratch, out ulong* failed, TextRoom? room = null, ReadOnlySpan<ulong> wanted = default)
+    public static ColumnBlock Run<TMap>(in ColumnBlock block, StorageType storage, TMap map, BlockScratch scratch, out ulong* failed, MapMemo? memo = null, ReadOnlySpan<ulong> wanted = default)
         where TMap : struct, IBlockMap
     {
         ulong* refused = null;
@@ -49,11 +49,16 @@ internal static unsafe class MapKernel
             one.Length = block.Length;
             return one;
         }
-        if (block.Encoding == BlockEncoding.Dictionary && block.Entries->Length <= (wanted.IsEmpty ? block.Length : Masks.Count(wanted)))
+        if (block.Encoding == BlockEncoding.Dictionary && (wanted.IsEmpty ? block.Length : Masks.Count(wanted)) is var asked && (memo?.TakesEntries(block, asked) ?? block.Entries->Length <= asked))
         {
-            ColumnBlock made = block, entries = BlockKernels.Flatten(*block.Entries, storage, scratch);
-            made.Entries = scratch.RentPointer<ColumnBlock>(1);
-            *made.Entries = map.Of(entries, entries.Valid, scratch, room, ref refused);
+            ColumnBlock made = block;
+            if (memo is not null) made.Entries = memo.Entries(block, storage, map, out refused, out made.EntriesId);
+            else
+            {
+                ColumnBlock entries = BlockKernels.Flatten(*block.Entries, storage, scratch);
+                made.Entries = scratch.RentPointer<ColumnBlock>(1);
+                *made.Entries = map.Of(entries, entries.Valid, scratch, null, ref refused);
+            }
             made.Storage = made.Entries->Storage;
             if (refused != null)
             {
@@ -62,8 +67,8 @@ internal static unsafe class MapKernel
                     if (IsSet(block.Valid, row) && IsSet(refused, block.IndexOf(row))) Fail(ref failed, row, block.Length, scratch);
                 }
             }
-            // The rows are given flat: a dictionary of other entries would want a number of its own for every block.
-            return BlockKernels.Flatten(made, made.Storage, scratch);
+            // Strings stay a dictionary, for what is computed of them next to be so once an entry too; a number is as short as its place.
+            return memo is not null && made.Storage == StorageType.Views ? made : BlockKernels.Flatten(made, made.Storage, scratch);
         }
         ColumnBlock flat = BlockKernels.Flatten(block, storage, scratch);
         ulong* rows = flat.Valid;
@@ -72,13 +77,13 @@ internal static unsafe class MapKernel
             rows = scratch.RentPointer<ulong>(wanted.Length); // every word is written
             for (int w = 0; w < wanted.Length; w++) rows[w] = flat.Valid == null ? wanted[w] : wanted[w] & flat.Valid[w];
         }
-        return map.Of(flat, rows, scratch, room, ref failed);
+        return map.Of(flat, rows, scratch, memo?.Room, ref failed);
     }
 
     /// <summary>The same with null where the function refuses.</summary>
-    public static ColumnBlock OrNull<TMap>(in ColumnBlock block, StorageType storage, TMap map, BlockScratch scratch, ReadOnlySpan<ulong> wanted = default) where TMap : struct, IBlockMap
+    public static ColumnBlock OrNull<TMap>(in ColumnBlock block, StorageType storage, TMap map, BlockScratch scratch, MapMemo? memo = null, ReadOnlySpan<ulong> wanted = default) where TMap : struct, IBlockMap
     {
-        ColumnBlock made = Run(block, storage, map, scratch, out ulong* failed, null, wanted);
+        ColumnBlock made = Run(block, storage, map, scratch, out ulong* failed, memo, wanted);
         return failed == null ? made : DecimalBlocks.Without(made, failed, scratch);
     }
 

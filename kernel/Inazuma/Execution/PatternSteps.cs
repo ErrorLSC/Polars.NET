@@ -37,10 +37,10 @@ internal sealed class PatternStep(int target, int input, TextPattern pattern, Pa
     public override void Run(Worker worker)
     {
         ref readonly ColumnBlock block = ref worker.Registers[input];
-        TextPattern.Reader reader = worker.State(this, static (step, _) => new TextPattern.Reader(((PatternStep)step).Pattern));
+        TextBlocks.PatternWork work = worker.State(this, static (step, _) => new TextBlocks.PatternWork(((PatternStep)step).Pattern));
         try
         {
-            worker.Registers[target] = Read(block, reader, worker);
+            worker.Registers[target] = Read(block, work, worker);
         }
         catch (RegexMatchTimeoutException)
         {
@@ -48,14 +48,14 @@ internal sealed class PatternStep(int target, int input, TextPattern pattern, Pa
         }
     }
 
-    private ColumnBlock Read(in ColumnBlock block, TextPattern.Reader reader, Worker worker) =>
+    private ColumnBlock Read(in ColumnBlock block, TextBlocks.PatternWork work, Worker worker) =>
         use switch
         {
-            PatternUse.Test => TextBlocks.Matched(block, reader, worker.Wanted, worker.Scratch),
-            PatternUse.Count => TextBlocks.CountMatches(block, reader, worker.Wanted, worker.Scratch),
-            PatternUse.First => TextBlocks.Extracted(block, reader, group, worker.Wanted, worker.Scratch),
-            PatternUse.All => TextBlocks.AllExtracted(block, reader, group, worker.Wanted, worker.Scratch),
-            _ => TextBlocks.Split(block, reader, worker.Wanted, worker.Scratch),
+            PatternUse.Test => TextBlocks.Matched(block, work, worker.Wanted, worker.Scratch),
+            PatternUse.Count => TextBlocks.CountMatches(block, work, worker.Wanted, worker.Scratch),
+            PatternUse.First => TextBlocks.Extracted(block, work, group, worker.Wanted, worker.Scratch),
+            PatternUse.All => TextBlocks.AllExtracted(block, work.Reader, group, worker.Wanted, worker.Scratch),
+            _ => TextBlocks.Split(block, work.Reader, worker.Wanted, worker.Scratch),
         };
 }
 

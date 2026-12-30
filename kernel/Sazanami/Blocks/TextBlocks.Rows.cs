@@ -109,7 +109,7 @@ internal static unsafe partial class TextBlocks
         }
     }
 
-    /// <summary>As <see cref="Replaced(in ColumnBlock, ReadOnlyMemory{byte}, ReadOnlyMemory{byte}, BlockScratch, TextRoom)"/> with what is searched for and what comes in its place of each row; nothing searched for: the string as it is.</summary>
+    /// <summary>As <see cref="Replaced(in ColumnBlock, ReadOnlyMemory{byte}, ReadOnlyMemory{byte}, BlockScratch, MapMemo, ReadOnlySpan{ulong})"/> with what is searched for and what comes in its place of each row; nothing searched for: the string as it is.</summary>
     public static ColumnBlock Replaced(in ColumnBlock texts, in ColumnBlock search, in ColumnBlock replacement, BlockScratch scratch, TextRoom? room = null)
     {
         ColumnBlock flat = Flattened(texts, search.Length, scratch), wanted = Flattened(search, texts.Length, scratch), put = Flattened(replacement, texts.Length, scratch);
@@ -161,7 +161,8 @@ internal static unsafe partial class TextBlocks
     /// <summary>
     /// Each string with every character (code point) of <paramref name="characters"/> changed to the one that stands for it there, or left out.
     /// </summary>
-    public static ColumnBlock Translated(in ColumnBlock texts, Translation characters, BlockScratch scratch, TextRoom? room = null) => Rewritten(texts, new Translate(characters), scratch, room);
+    public static ColumnBlock Translated(in ColumnBlock texts, Translation characters, BlockScratch scratch, MapMemo? memo = null, ReadOnlySpan<ulong> wanted = default) =>
+        Rewritten(texts, new Translate(characters), scratch, memo, wanted);
 
     /// <summary>
     /// What <see cref="Translated"/> changes characters to: each of the first string to the one at the same place of the second, or to none where that has fewer; of
@@ -221,7 +222,7 @@ internal static unsafe partial class TextBlocks
     }
 
     /// <summary>The first character (code point) of each string as its number, an Int32: null for an empty string.</summary>
-    public static ColumnBlock CodePoints(in ColumnBlock texts, BlockScratch scratch) => MapKernel.OrNull(texts, StorageType.Views, new EachRead<int, FirstCharacter>(), scratch);
+    public static ColumnBlock CodePoints(in ColumnBlock texts, BlockScratch scratch, MapMemo? memo = null) => MapKernel.OrNull(texts, StorageType.Views, new EachRead<int, FirstCharacter>(), scratch, memo);
 
     private readonly struct FirstCharacter : IRead<int>
     {
@@ -234,7 +235,7 @@ internal static unsafe partial class TextBlocks
     }
 
     /// <summary>The character of each number (Int64) as a string: null where Unicode has none of it (below 0, a surrogate, above 10FFFF).</summary>
-    public static ColumnBlock OfCodePoints(in ColumnBlock codes, BlockScratch scratch) => MapKernel.OrNull(codes, StorageType.Int64, new EachCharacter(), scratch);
+    public static ColumnBlock OfCodePoints(in ColumnBlock codes, BlockScratch scratch, MapMemo? memo = null) => MapKernel.OrNull(codes, StorageType.Int64, new EachCharacter(), scratch, memo);
 
     private readonly struct EachCharacter : IBlockMap
     {

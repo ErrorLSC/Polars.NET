@@ -18,20 +18,20 @@ internal static unsafe partial class TextBlocks
     {
         public TextPattern.Reader Reader { get; } = new(pattern);
 
-        public TextRoom Room { get; } = new();
+        public MapMemo Memo { get; } = new();
 
         public NativeBufferWriter Made { get; } = new();
 
         public void Dispose()
         {
             Reader.Dispose();
-            Room.Dispose();
+            Memo.Dispose();
             Made.Dispose();
         }
     }
 
     /// <summary>Whether each string has a match.</summary>
-    public static ColumnBlock Matched(in ColumnBlock texts, TextPattern.Reader reader, ReadOnlySpan<ulong> wanted, BlockScratch scratch) => Tested(texts, new HasMatch(reader), wanted, scratch);
+    public static ColumnBlock Matched(in ColumnBlock texts, PatternWork work, ReadOnlySpan<ulong> wanted, BlockScratch scratch) => Tested(texts, new HasMatch(work.Reader), wanted, scratch, work.Memo);
 
     private readonly struct HasMatch(TextPattern.Reader reader) : ITest
     {
@@ -43,7 +43,7 @@ internal static unsafe partial class TextBlocks
     }
 
     /// <summary>How many matches each string has, one behind another, as UInt32.</summary>
-    public static ColumnBlock CountMatches(in ColumnBlock texts, TextPattern.Reader reader, ReadOnlySpan<ulong> wanted, BlockScratch scratch) => Read<uint, MatchCount>(texts, new(reader), scratch, out _, wanted);
+    public static ColumnBlock CountMatches(in ColumnBlock texts, PatternWork work, ReadOnlySpan<ulong> wanted, BlockScratch scratch) => Read<uint, MatchCount>(texts, new(work.Reader), scratch, out _, work.Memo, wanted);
 
     private readonly struct MatchCount(TextPattern.Reader reader) : IRead<uint>
     {
@@ -57,7 +57,7 @@ internal static unsafe partial class TextBlocks
     }
 
     /// <summary>The first match of each string, or what group <paramref name="group"/> captured of it (0: the whole); null where there is none, or the group took no part. Views of the same buffers.</summary>
-    public static ColumnBlock Extracted(in ColumnBlock texts, TextPattern.Reader reader, int group, ReadOnlySpan<ulong> wanted, BlockScratch scratch) => Parts(texts, new FirstMatch(reader, group), scratch, wanted);
+    public static ColumnBlock Extracted(in ColumnBlock texts, PatternWork work, int group, ReadOnlySpan<ulong> wanted, BlockScratch scratch) => Parts(texts, new FirstMatch(work.Reader, group), scratch, work.Memo, wanted);
 
     private readonly struct FirstMatch(TextPattern.Reader reader, int group) : IPart
     {
@@ -85,7 +85,7 @@ internal static unsafe partial class TextBlocks
     /// <paramref name="isPlain"/> false one that names groups as .NET's does (<c>$1</c>, <c>${name}</c>, <c>$$</c>).
     /// </summary>
     public static ColumnBlock Replaced(in ColumnBlock texts, PatternWork work, string replacement, bool isPlain, int most, ReadOnlySpan<ulong> wanted, BlockScratch scratch) =>
-        MapKernel.Run(texts, StorageType.Views, new EachReplaced(work, replacement, isPlain, most), scratch, out _, work.Room, wanted);
+        MapKernel.Run(texts, StorageType.Views, new EachReplaced(work, replacement, isPlain, most), scratch, out _, work.Memo, wanted);
 
     private readonly struct EachReplaced(PatternWork work, string replacement, bool isPlain, int most) : IBlockMap
     {
@@ -461,7 +461,7 @@ internal static unsafe partial class TextBlocks
     }
 
     /// <summary>Whether each string is of the shape of a LIKE pattern: its bytes, any one character and any text (<see cref="LikePattern"/>).</summary>
-    public static ColumnBlock Like(in ColumnBlock texts, LikePattern pattern, ReadOnlySpan<ulong> wanted, BlockScratch scratch) => Tested(texts, new IsLike(pattern), wanted, scratch);
+    public static ColumnBlock Like(in ColumnBlock texts, LikePattern pattern, ReadOnlySpan<ulong> wanted, BlockScratch scratch, MapMemo? memo = null) => Tested(texts, new IsLike(pattern), wanted, scratch, memo);
 
     private readonly struct IsLike(LikePattern pattern) : ITest
     {

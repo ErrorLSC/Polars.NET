@@ -60,13 +60,13 @@ public sealed unsafe class PatternBlocksTests
             TextPattern.Reader reader = work.Reader;
             int group = random.Next(compiled.Groups + 1);
             string replacement = ((string[])["", "-", "日", "<$0>", "$$", "${0}$0"])[random.Next(6)];
-            Same("test", Bits(TextBlocks.Matched(texts, reader, default, scratch)), r => plain.IsMatch(r) ? "true" : "false");
-            Same("first", FunctionBlocksTests.Read(TextBlocks.Extracted(texts, reader, group, default, scratch)), r => plain.Match(r).Groups[group] is { Success: true } g ? g.Value : null);
+            Same("test", Bits(TextBlocks.Matched(texts, work, default, scratch)), r => plain.IsMatch(r) ? "true" : "false");
+            Same("first", FunctionBlocksTests.Read(TextBlocks.Extracted(texts, work, group, default, scratch)), r => plain.Match(r).Groups[group] is { Success: true } g ? g.Value : null);
             int most = random.Next(3) == 0 ? 1 : int.MaxValue;
             Same("replaced", FunctionBlocksTests.Read(TextBlocks.Replaced(texts, work, replacement, !replacement.Contains('$'), most, default, scratch)), r => plain.Replace(r, replacement, most == 1 ? 1 : -1));
             Same("all", Lists(TextBlocks.AllExtracted(texts, reader, group, default, scratch)), r => string.Join('|', plain.Matches(r).Select(m => m.Groups[group] is { Success: true } g ? g.Value : "null")));
             Same("split", Lists(TextBlocks.Split(texts, reader, default, scratch)), r => string.Join('|', plain.Split(r)));
-            uint* counts = (uint*)TextBlocks.CountMatches(texts, reader, default, scratch).Values;
+            uint* counts = (uint*)TextBlocks.CountMatches(texts, work, default, scratch).Values;
             for (int r = 0; r < rows.Length; r++) Assert.Equal(rows[r] is { } counted ? (uint)plain.Count(counted) : 0, counts[r]);
 
             void Same(string what, string?[] given, Func<string, string?> expected)

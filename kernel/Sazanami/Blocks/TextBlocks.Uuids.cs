@@ -12,10 +12,10 @@ internal static unsafe partial class TextBlocks
 
     /// <summary>
     /// The 16 bytes of each value with the first three fields of a Guid turned round: of Guids as .NET keeps them the UUIDs, big end first, of such UUIDs the
-    /// Guids (<see cref="GuidOrder"/>). With <paramref name="room"/> they lie there, else in the scratch.
+    /// Guids (<see cref="GuidOrder"/>). With a <paramref name="memo"/> they lie there, else in the scratch.
     /// </summary>
     /// <exception cref="InvalidDataException">A value has another length.</exception>
-    public static ColumnBlock GuidsTurned(in ColumnBlock values, BlockScratch scratch, TextRoom? room = null) => Rewritten(values, new GuidTurned(), scratch, room);
+    public static ColumnBlock GuidsTurned(in ColumnBlock values, BlockScratch scratch, MapMemo? memo = null, ReadOnlySpan<ulong> wanted = default) => Rewritten(values, new GuidTurned(), scratch, memo, wanted);
 
     private readonly struct GuidTurned : IRewrite
     {
@@ -58,7 +58,7 @@ internal static unsafe partial class TextBlocks
     }
 
     /// <summary>UUIDs as .NET writes them by <paramref name="format"/>: 'D' (8-4-4-4-12), 'N' (no hyphens), 'B' (in braces) or 'P' (in parentheses), in lower case.</summary>
-    public static ColumnBlock UuidsShown(in ColumnBlock uuids, char format, BlockScratch scratch, TextRoom? room = null) => Rewritten(uuids, new UuidShown(format), scratch, room);
+    public static ColumnBlock UuidsShown(in ColumnBlock uuids, char format, BlockScratch scratch, MapMemo? memo = null, ReadOnlySpan<ulong> wanted = default) => Rewritten(uuids, new UuidShown(format), scratch, memo, wanted);
 
     private readonly struct UuidShown(char format) : IRewrite
     {
