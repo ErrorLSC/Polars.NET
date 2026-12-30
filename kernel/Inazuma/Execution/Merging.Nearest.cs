@@ -23,8 +23,8 @@ namespace Kaminari.Inazuma.Execution;
 /// </para>
 /// <para>
 /// The stretches are taken in their order. A left row that found none in its own is given the last row of its key from those before, which the
-/// reading thread keeps (<see cref="Before"/>), and then the stretch's own last rows take the places of theirs there. That is the one thing done by one thread, so it looks no key up: the table of
-/// keys a thread goes through stretches with stays from one to the next, and a key is told the number it has here once for each. The batches those rows lie in are held, and once they hold too much the rows are copied together.
+/// reading thread keeps (<see cref="Before"/>), and then the stretch's own last rows take the places of theirs there. That is the one thing done by one thread, so it looks no key up: all threads
+/// number their rows by one table of the keys (<see cref="KeyGroups.Shared"/>). The batches those rows lie in are held, and once they hold too much the rows are copied out of those with few of them.
 /// </para>
 /// <para>
 /// A join that asks for the first right row from the left one on (<see cref="NearestKeys.Next"/>: a day's demand by the next delivery) needs nothing of the stretches before: a stretch is given
@@ -39,6 +39,9 @@ internal sealed class MergedNearest : IStageEntry
 {
     /// <summary>The rows of a stretch's right side, in morsels: so many that its keys pay for themselves, and few enough to lie in a thread's cache with what is made of them.</summary>
     private const int RightMorsels = 4;
+
+    /// <summary>The keys, about, above which such a join is hashed where they do not lead the order: as many as a stretch has right rows.</summary>
+    public const int MostKeys = RightMorsels << 16;
 
     private readonly MergeJoin _join;
     private readonly NearestKeys _nearest;
@@ -291,7 +294,7 @@ internal sealed class MergedNearest : IStageEntry
     /// A stretch of time: <paramref name="rows"/> left rows from <paramref name="first"/> on, and the right rows between those of the stretch before and the last of them. All it is
     /// given is held for it.
     /// </summary>
-    private sealed unsafe class Item(MergedNearest join, HeldBatch left, int first, int rows, List<Run> rights) : IDisposable
+    private sealed unsafe class Item(MergedNearest join, HeldBatch left, int first, int rows, List<Run> rights) : IDisposable, ILeftRows
     {
         /// <summary>The batches its matches lie in, by number from 1 on (0: no match), each held for it: its own, then those of stretches before.</summary>
         public List<HeldBatch> Pieces { get; } = [.. rights.Select(static r => r.Batch)];
@@ -315,43 +318,47 @@ internal sealed class MergedNearest : IStageEntry
         public void Go()
         {
             NearestKeys nearest = join._nearest;
-            Latest = join._idle.TryTake(out LatestRows? idle) ? idle : new(nearest.Types, join._value, nearest.AllowEqual, join._join.Order, nearest.Together, nearest.Next);
-            Latest.Begin(rows, left.Lead, first);
+            Latest = join._idle.TryTake(out LatestRows? idle) ? idle : new(nearest.Types, join._value, nearest.AllowEqual, join._join.Order, nearest.Together, nearest.Next, join._before.Keys);
+            _which!.Grow(rows, 0);
+            _rows!.Grow(rows, 0);
+            int block = join._options.BlockRows;
+            Latest.Begin(this, rows, block, left.Lead, first);
             using BlockScratch scratch = new();
             ColumnBlock[] keys = new ColumnBlock[nearest.Types.Length];
-            int block = join._options.BlockRows;
-            for (int start = 0; start < rows; start += block)
-            {
-                int length = Math.Min(block, rows - start);
-                Latest.AddLeft(keys, Read(left, first + start, length, nearest.Left, join._join.LeftKeys[^1]), length, scratch);
-            }
             for (int r = 0; r < rights.Count; r++)
             {
                 var (batch, from, to) = rights[r];
                 for (int start = from; start < to; start += block)
                 {
                     int length = Math.Min(block, to - start);
-                    Latest.AddRight(keys, Read(batch, start, length, nearest.Right, join._join.RightKeys[^1]), length, (r + 1L << 32) + start, batch.Lead, start, scratch);
+                    scratch.Reset();
+                    Read(batch, start, length, nearest.Right, join._join.RightKeys[^1], keys, out ColumnBlock on, scratch);
+                    Latest.AddRight(keys, on, length, (r + 1L << 32) + start, batch.Lead, start, scratch);
                 }
             }
             Latest.Finish();
-            _which!.Grow(rows, 0);
-            _rows!.Grow(rows, 0);
-            int* which = _which.Pointer, rowsOf = _rows.Pointer;
-            long* found = Latest.Found;
-            for (int i = 0; i < rows; i++)
+        }
+
+        private static void Read(HeldBatch batch, int start, int length, int[] by, int on, ColumnBlock[] keys, out ColumnBlock value, BlockScratch scratch)
+        {
+            for (int k = 0; k < keys.Length; k++) keys[k] = batch.Blocks.Block(by[k], start, length, scratch);
+            value = batch.Blocks.Block(on, start, length, scratch);
+        }
+
+        void ILeftRows.Read(int start, int length, ColumnBlock[] keys, out ColumnBlock on, BlockScratch scratch) =>
+            Read(left, first + start, length, join._nearest.Left, join._join.LeftKeys[^1], keys, out on, scratch);
+
+        void ILeftRows.Found(int start, int length, long* found)
+        {
+            int* which = _which!.Pointer + start, rowsOf = _rows!.Pointer + start;
+            int matched = 0;
+            for (int i = 0; i < length; i++)
             {
                 long number = found[i] & ~(found[i] >> 63); // of none: 0
                 (which[i], rowsOf[i]) = At(number);
-                _matched += JoinKeys.One(number != 0);
+                matched += JoinKeys.One(number != 0);
             }
-
-            ColumnBlock Read(HeldBatch batch, int start, int length, int[] by, int on)
-            {
-                scratch.Reset();
-                for (int k = 0; k < keys.Length; k++) keys[k] = batch.Blocks.Block(by[k], start, length, scratch);
-                return batch.Blocks.Block(on, start, length, scratch);
-            }
+            _matched += matched;
         }
 
         /// <summary>Gives a left row that found no match in the stretch one of those before it: row <paramref name="row"/> of its piece <paramref name="piece"/>.</summary>
@@ -359,6 +366,28 @@ internal sealed class MergedNearest : IStageEntry
         {
             (_which![leftRow], _rows![leftRow]) = (piece, row);
             _matched++;
+        }
+
+        /// <summary>The same for some of the left rows that are open, by the last row of each key: side by side with others.</summary>
+        /// <param name="latest">What the stretch found.</param>
+        /// <param name="start">The first of them.</param>
+        /// <param name="length">How many.</param>
+        /// <param name="last">The last row of each key, as <see cref="At"/> reads it; less than 0: it has none.</param>
+        /// <param name="pieces">Its batch's piece, by the batch's number there; null: no row of it is read.</param>
+        /// <param name="first">The number of the first of those.</param>
+        public void Give(LatestRows latest, int start, int length, long* last, int[]? pieces, int first)
+        {
+            int* open = latest.OpenRows + start, groups = latest.OpenGroups + start, named = latest.KeysOfGroups, which = _which!.Pointer, rowsOf = _rows!.Pointer;
+            int matched = 0;
+            for (int i = 0; i < length; i++)
+            {
+                long number = last[named == null ? groups[i] : named[groups[i]]];
+                if (number < 0) continue;
+                var (batch, at) = At(number);
+                (which[open[i]], rowsOf[open[i]]) = pieces is null ? (1, 0) : (pieces[batch - first], at);
+                matched++;
+            }
+            Interlocked.Add(ref _matched, matched);
         }
 
         /// <summary>Another batch its matches lie in, held for it from now on: its number.</summary>
@@ -413,97 +442,81 @@ internal sealed class MergedNearest : IStageEntry
     /// <summary>The last right row of each key in the stretches taken so far.</summary>
     private sealed unsafe class Before(MergeJoin join, NearestKeys nearest, bool readsRight, EngineOptions options) : IDisposable
     {
-        /// <summary>The part of the bytes held ahead that the batches of these rows may hold before the rows are copied together.</summary>
+        /// <summary>The part of the bytes held ahead that the batches of these rows may hold before those with few of them are let go of.</summary>
         private const int HeldShare = 4;
 
-        private readonly KeyGroups? _keys = nearest.Together ? null : new(nearest.Types.Length);
-        private readonly NativeArray<int> _which = new(), _rows = new(); // of each key the batch of its row (-1: it has none) and the row there
-        private readonly NativeArray<int> _of = new(); // how many of the rows are of each batch
-        private readonly List<HeldBatch?> _held = []; // the batches; null: a free place
+        /// <summary>The rows a thread gives their rows here at a time.</summary>
+        private const int OpenRows = 16384;
+
+        private readonly NativeArray<long> _rows = new(); // of each key its row, as Item.At reads it, the batch by its number here; less than 0: it has none
+        private readonly List<HeldBatch?> _held = []; // the batches, numbered as they came from _first on; null: let go of
+        private int _first;
         private int _known; // the keys that have a place
-        private long _bytes, _copied; // what the batches hold, about; and of that the rows copied together
+        private long _bytes, _most = Math.Max(1, options.AheadBytes / HeldShare); // what the batches hold, about; and may, before they are looked through
         private HeldBatch? _last; // where all keys lead the order: the batch of the last row
         private int _lastRow;
+
+        /// <summary>The keys of all stretches, which every thread numbers its rows by; null where all of them lead the order.</summary>
+        public KeyGroups? Keys { get; } = nearest.Together ? null : KeyGroups.Shared(nearest.Types);
 
         /// <summary>Gives the rows of <paramref name="item"/> that found no match in it those here, then keeps its own last ones instead. Each stretch once, in their order.</summary>
         public void Complete(Item item)
         {
             LatestRows latest = item.Latest;
-            if (_keys is null)
+            if (Keys is null)
             {
                 Follow(item, latest);
                 return;
             }
-            KeyGroups theirs = latest.Keys!;
-            NativeArray<int> numbers = latest.Numbers;
-            if (latest.Numbered < theirs.Count)
+            int keys = latest.Keys!.Count;
+            if (_known < keys)
             {
-                numbers.Grow(theirs.Count, latest.Numbered);
-                _keys.Merge(theirs, latest.Numbered, numbers.AsSpan(latest.Numbered, theirs.Count - latest.Numbered));
-                latest.Numbered = theirs.Count;
-                _which.Grow(_keys.Count, _known);
-                _rows.Grow(_keys.Count, _known);
-                _which.AsSpan(_known, _keys.Count - _known).Fill(-1);
-                _known = _keys.Count;
+                _rows.Grow(keys, _known);
+                _rows.AsSpan(_known, keys - _known).Fill(-1);
+                _known = keys;
             }
-            int* own = numbers.Pointer, which = _which.Pointer, rows = _rows.Pointer, groups = latest.GroupsOfLeft;
-            int[] given = new int[_held.Count]; // the batches here as pieces of the stretch
-            foreach (int row in latest.Open)
+            long* rows = _rows.Pointer;
+            if (!latest.Open.IsEmpty) Give(item, latest);
+            if (item.Runs == 0) return;
+            latest.PutLast(rows, readsRight ? (long)Hold(item) << 32 : 0);
+            // (The last batch is being read: it is held anyway.)
+            if (readsRight && _bytes - _held[^1]!.Bytes > _most) LetGo();
+        }
+
+        // The rows that are open given the rows here, by several threads where they are many: nothing here is written meanwhile.
+        private void Give(Item item, LatestRows latest)
+        {
+            int[] given = new int[Math.Max(1, _held.Count)]; // the batches here as pieces of the stretch; without columns of theirs any will do
+            if (readsRight)
             {
-                int key = own[groups[row]], held = which[key];
-                if (held < 0) continue;
-                if (!readsRight) item.Give(row, 1, 0);
-                else item.Give(row, given[held] > 0 ? given[held] : given[held] = item.Add(_held[held]!), rows[key]);
-            }
-            if (!readsRight)
-            {
-                foreach (int group in latest.Touched)
+                for (int b = 0; b < _held.Count; b++)
                 {
-                    if (group >= 0) which[own[group]] = 0;
+                    if (_held[b] is { } batch) given[b] = item.Add(batch);
                 }
-                return;
             }
-            // Its batches take free places, or have one since a stretch before; the rows then are of those.
-            int[] places = new int[item.Runs + 1];
-            for (int p = 1; p < places.Length; p++)
+            int rows = latest.Open.Length, chunks = (rows + OpenRows - 1) / OpenRows;
+            if (chunks == 1) Some(0);
+            else WorkGroup.For(0, chunks, options.Workers, Some);
+
+            void Some(int chunk)
             {
-                HeldBatch batch = item.Pieces[p - 1];
-                int place = _held.IndexOf(batch);
-                if (place < 0)
-                {
-                    if ((place = _held.IndexOf(null)) < 0)
-                    {
-                        place = _held.Count;
-                        _held.Add(null);
-                        _of.Grow(_held.Count, place);
-                    }
-                    batch.Hold();
-                    (_held[place], _of[place]) = (batch, 0);
-                    _bytes += batch.Bytes;
-                }
-                places[p] = place;
+                int start = chunk * OpenRows;
+                item.Give(latest, start, Math.Min(OpenRows, rows - start), _rows.Pointer, readsRight ? given : null, _first);
             }
-            int* of = _of.Pointer;
-            long* last = latest.Last;
-            foreach (int group in latest.Touched)
+        }
+
+        // Holds the batches of the stretch: what is added to the number of one there for its number here. The first may be the last one held.
+        private int Hold(Item item)
+        {
+            int from = _held.Count > 0 && _held[^1] == item.Pieces[0] ? 1 : 0, before = _first + _held.Count - 1 - from;
+            for (int p = from; p < item.Runs; p++)
             {
-                if (group < 0) continue;
-                int key = own[group], was = which[key];
-                if (was >= 0) of[was]--;
-                var (piece, row) = Item.At(last[group]);
-                (which[key], rows[key]) = (places[piece], row);
-                of[places[piece]]++;
+                HeldBatch batch = item.Pieces[p];
+                batch.Hold();
+                _held.Add(batch);
+                _bytes += batch.Bytes;
             }
-            for (int place = 0; place < _held.Count; place++)
-            {
-                if (_held[place] is not { } batch || of[place] > 0) continue;
-                _held[place] = null;
-                _bytes -= batch.Bytes;
-                batch.Release();
-            }
-            // (The last one is being read: it is held anyway.)
-            long read = places.Length > 1 && _held[places[^1]] is { } current ? current.Bytes : 0;
-            if (_bytes - _copied - read > Math.Max(options.AheadBytes / HeldShare, _copied)) Together();
+            return before;
         }
 
         // Where all keys lead the order only the first left rows can have their match before the stretch, and it is the last row that came.
@@ -525,20 +538,90 @@ internal sealed class MergedNearest : IStageEntry
             (_last, _lastRow) = (item.Pieces[from - 1], at);
         }
 
-        // The rows copied into one batch, and the others let go of.
-        private void Together()
+        // Lets go of the batches none of the rows lies in, and copies the rows out of those with few of them, those with the fewest first, until half of what may be held is: a batch is copied
+        // where that frees half of it at least. What is held is looked at again once it is twice as much, so the work is a share of the reading.
+        private void LetGo()
+        {
+            int batches = _held.Count;
+            int[] count = new int[batches];
+            Count(_rows.AsSpan(0, _known), count, _first);
+            for (int b = 0; b < batches - 1; b++)
+            {
+                if (count[b] == 0 && _held[b] is not null) Free(b);
+            }
+            long read = _held[^1]!.Bytes, most = Math.Max(1, options.AheadBytes / HeldShare), held = _bytes - read;
+            bool[] copied = new bool[batches];
+            int rows = 0;
+            foreach (int b in Enumerable.Range(0, batches - 1).Where(b => _held[b] is not null).OrderBy(Part))
+            {
+                if (held <= most / 2 || Part(b) > 0.5) break;
+                copied[b] = true;
+                rows += count[b];
+                held -= (long)(_held[b]!.Bytes * (1 - Part(b)));
+            }
+            if (rows > 0) Copy(copied, rows);
+            while (_held[0] is null)
+            {
+                _held.RemoveAt(0);
+                _first++;
+            }
+            _most = Math.Max(most, 2 * (_bytes - read));
+
+            double Part(int batch) => (double)count[batch] / _held[batch]!.Rows;
+
+            void Free(int batch)
+            {
+                _bytes -= _held[batch]!.Bytes;
+                _held[batch]!.Release();
+                _held[batch] = null;
+            }
+
+            void Copy(bool[] of, int rows)
+            {
+                using NativeArray<int> which = new(rows + 1), at = new(rows + 1), keys = new(rows + 1); // one more, that a row not wanted is written to
+                Choose(_rows.AsSpan(0, _known), of, _first, which.Pointer, at.Pointer, keys.Pointer);
+                HeldBatch together = Together([.. _held.Select((b, i) => of[i] ? b : null)], which, at, rows);
+                // In the place of one of them: the last batch stays the one being read.
+                int place = System.Array.IndexOf(of, true);
+                for (int b = 0; b < of.Length; b++)
+                {
+                    if (of[b]) Free(b);
+                }
+                _held[place] = together;
+                _bytes += together.Bytes;
+                for (int row = 0; row < rows; row++) _rows.At(keys[row]) = (long)(_first + place) << 32 | (uint)row;
+            }
+        }
+
+        // How many of the rows each batch has.
+        private static void Count(ReadOnlySpan<long> rows, int[] count, int first)
+        {
+            foreach (long number in rows)
+            {
+                if (number >= 0) count[(int)(number >> 32) - first]++;
+            }
+        }
+
+        // The rows that lie in one of some batches: which one, where there, and of which key. (Few of many, in no order: without a branch.)
+        private static void Choose(ReadOnlySpan<long> rows, bool[] of, int first, int* which, int* at, int* keys)
+        {
+            int count = 0;
+            for (int key = 0; key < rows.Length; key++)
+            {
+                long number = rows[key];
+                if (number < 0) continue;
+                var (batch, row) = Item.At(number);
+                (which[count], at[count], keys[count]) = (batch - first, row, key);
+                count += JoinKeys.One(of[batch - first]);
+            }
+        }
+
+        // Rows of several batches as one.
+        private HeldBatch Together(HeldBatch?[] batches, NativeArray<int> which, NativeArray<int> rows, int count)
         {
             using BlockScratch lasting = new(), scratch = new();
-            using NativeArray<int> which = new(_known), rows = new(_known), keys = new(_known);
-            int count = 0;
-            for (int key = 0; key < _known; key++)
-            {
-                if (_which[key] < 0) continue;
-                (which[count], rows[count], keys[count]) = (_which[key], _rows[key], key);
-                count++;
-            }
             int columns = join.RightSchema.FieldsList.Count;
-            PieceColumn[] from = [.. Enumerable.Range(0, columns).Select(c => new PieceColumn([.. _held], c, share: false, lasting))];
+            PieceColumn[] from = [.. Enumerable.Range(0, columns).Select(c => new PieceColumn(batches, c, share: false, lasting))];
             using BlockAppender copied = new(join.RightSchema);
             ColumnBlock[] blocks = new ColumnBlock[columns];
             for (int start = 0; start < count; start += options.BlockRows)
@@ -548,14 +631,8 @@ internal sealed class MergedNearest : IStageEntry
                 for (int c = 0; c < columns; c++) blocks[c] = from[c].Rows(which.Pointer + start, rows.Pointer + start, length, scratch);
                 copied.Append(blocks, length, scratch, share: false);
             }
-            HeldBatch together = new(copied.Take(), join.RightKeys, new ByteBudget(0), wholeColumns: true, nearest.Lead); // counted here alone
-            foreach (HeldBatch? batch in _held) batch?.Release();
-            _held.Clear();
-            _held.Add(together);
-            _of[0] = count;
-            _bytes = _copied = together.Bytes;
-            for (int row = 0; row < count; row++) (_which[keys[row]], _rows[keys[row]]) = (0, row);
             if (options.Merging is { } watch) Interlocked.Increment(ref watch.Together);
+            return new(copied.Take(), join.RightKeys, new ByteBudget(0), wholeColumns: true, nearest.Lead); // counted here alone
         }
 
         public void Dispose()
@@ -563,10 +640,8 @@ internal sealed class MergedNearest : IStageEntry
             foreach (HeldBatch? batch in _held) batch?.Release();
             _held.Clear();
             HeldBatch.Release(ref _last);
-            _keys?.Dispose();
-            _which.Dispose();
+            Keys?.Dispose();
             _rows.Dispose();
-            _of.Dispose();
         }
     }
 

@@ -44,8 +44,8 @@ own; to number the distinct keys themselves (a grouping, a partitioned write) us
   they do, and a search that halves them, 256 rows at a time without a branch. Rows that ascend within their key as they come are not
   sorted; without a key there is no table. Where the rows looked for ascend too, each search starts from the place of the one before.
 * **The latest row of a key** (`LatestRows`): both sides are read forwards once, and each key's last right row is written down as it comes. Keys are numbered
-  by a table (`KeyGroups`) that stays from one stretch to the next, unless all of them lead the order: then the last row that came is enough. Whoever
-  cuts the stretches looks after the rows that find none in their own (`Open`), by the last rows of the stretches before (`Last`).
+  by a table all threads share (`KeyGroups.Shared`), unless all of them lead the order: then the last row that came is enough. The left rows are read block by block as the right ones
+  come to them (`ILeftRows`). Whoever cuts the stretches looks after the rows that find none in their own (`Open`), by the last rows of the stretches before (`PutLast`).
 * **Rows are given by number**, never values: whoever joins takes the columns it needs.
 
 ## How the merge works

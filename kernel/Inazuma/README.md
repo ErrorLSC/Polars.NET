@@ -76,8 +76,10 @@ batches (`IBatchStream`), read by awaiting or by waiting.
     * The thread that reads both sides cuts them into stretches of that order: some left rows, and the right rows that come up to the last of them and are in no stretch before. Any thread goes
       through a stretch (`Sazanami/Joining`'s `LatestRows`). A left row whose match lies before its stretch gets it as the stretches are taken in their order, from the last row of each key so far. (One that asks for the next row gets it within its stretch, which is given the right row behind it too.)
     * Held are the batches of the stretches ahead, and of the right side the last row of each key: the batches those lie in, or a copy of the rows once the batches hold more than a quarter of
-      `EngineOptions.AheadBytes` and more than the copy. Where all `by` keys lead the order, one row. Each thread has a table of the keys it met besides, of a quarter million at most.
-    * Many keys (a hundred thousand) in the order of time alone are slower merged than hashed: each stretch has a last row for most of them, which one thread takes in. Merged they are all the same, for what is not held.
+      `EngineOptions.AheadBytes` and more than the copy (of those batches alone that have few of the rows). Where all `by` keys lead the order, one row. The keys are numbered by one table that all threads share (`KeyGroups.Shared`);
+      each thread has a place for the last row of every key besides, of a million at most: of more keys only for those of its stretch.
+    * Where the sources tell of more keys than a stretch has right rows (`MergedNearest.MostKeys`, a quarter million), and those do not all lead the order, the join is hashed: each stretch would have a last row for most
+      of them, which one thread takes in. Of keys nothing is known of it is merged.
 * **Keys** of two integer or decimal types are cast to one that holds both; others are the plan's to cast.
 * **A join whose two sides come in the order of its keys is merged** instead (unless `EngineOptions.Merge` refuses it). Every such
   join, whatever the rows of its tables: no estimate is asked (but for which of two sides in opposite orders to turn) and nothing is weighed, for a merged join holds neither side, and

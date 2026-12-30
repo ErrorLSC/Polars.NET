@@ -240,7 +240,7 @@ internal sealed partial class PlanBinder
         Bound ofLeftSide = Moved(left, joined);
         return Beside(joined, [.. ofLeftSide.Scope.Columns], Moved(right, joined), [], spec.Suffix, Node);
 
-        // As Merging of a join by equal keys: the way of every join that asks for the last row up to a value, both sides ascending by it, and of one that asks for the next
+        // As Merging of a join by equal keys: the way of every join that asks for the last row up to a value, both sides ascending by it, unless its keys are very many, and of one that asks for the next
         // row where the rows of each key stand together. (Else that one, as one that asks for the right rows that are no one's match, would have to wait for rows that may be far behind; one within a
         // distance is hashed as well.)
         Bound? Merging()
@@ -265,7 +265,8 @@ internal sealed partial class PlanBinder
             if (ofLeft.Exists(k => left.Expressions.TypeOf(k) is NullType) || ofRight.Exists(k => right.Expressions.TypeOf(k) is NullType)) return null;
             int lead = keys.Length - 1;
             bool together = ofLeft.Zip(ofRight).All(k => leftKeys.Take(lead).Zip(rightKeys).Contains(k));
-            if (spec.Strategy.IsForward && !together) return null;
+            // As many keys as a stretch has right rows, and it has a last row for most of those: one thread then takes in most of the side, which a hashed join puts in its place with all of them.
+            if (!together && (spec.Strategy.IsForward || _estimates.Keys(join.right, rightNames) > MergedNearest.MostKeys)) return null;
             bool onlyLeft = kind.IsSemi || kind.IsAnti;
             Draft reader = new(_unsupported)
             {

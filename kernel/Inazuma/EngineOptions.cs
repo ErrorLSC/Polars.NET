@@ -58,7 +58,7 @@ namespace Kaminari.Inazuma;
 /// Whether a join of two inputs whose rows come in the order of its keys is done by merging them (<c>MergedRows</c>): neither side is
 /// held; the threads pair the rows of a left batch each, with the right batches they can have a match in (<see cref="MergeAhead"/>),
 /// and one alone where those hold too much. Null or true: wherever a join can be, whatever the rows of its tables (few or many, of
-/// any keys: a join that would be faster hashed is merged all the same, for what it does not hold), as-of joins of sides in the order of their <c>on</c> key too (<c>MergedNearest</c>); false: never, every join is
+/// any keys: a join that would be faster hashed is merged all the same, for what it does not hold), as-of joins of sides in the order of their <c>on</c> key too (<c>MergedNearest</c>), but for very many keys behind it; false: never, every join is
 /// hashed. Of two sides in opposite orders of the keys one is read from its end. Unless it and <paramref name="Group"/> are both false, a sort of rows that then come in its order is left out, and one of rows stored
 /// in it the other way round is a read from their end (the source that order rests on is leaned on). It changes the rows only where a source's declared order is wrong and trusted (as a table's is
 /// unless it says otherwise: <see cref="DeclaredOrder"/>); where such a source has its order checked (<see cref="DeclaredOrder.Check"/>),

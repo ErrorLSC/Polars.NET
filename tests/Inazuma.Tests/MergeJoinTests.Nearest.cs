@@ -152,6 +152,40 @@ public partial class MergeJoinTests
             Assert.Equal(Rows(plan, [source, source], new(Merge: false, Group: false), 0), Rows(plan, [source, source], new(), merged));
     }
 
+    /// <summary>Very many keys behind the time, as the right source tells of them, are hashed; not where they lead the order, nor where nothing is known of them.</summary>
+    [Fact]
+    public void AsOfJoinsOfVeryManyKeys_AreHashed()
+    {
+        using Made made = new();
+        Row[] rows = [.. Enumerable.Range(0, 200).Select(static i => R(i, i, s: (short)(i % 3)))];
+        MemoryBatchSource byTime = made.Of(rows, 64, s_byI), byKey = made.Of([.. rows.OrderBy(static r => r.S)], 64, [("S", new SortKey(false, false)), ("I", new SortKey(false, false))]);
+        LogicalPlan plan = AsOf(Scan(0), Scan(1), AsofKind.Left, "I", ["S"]);
+        foreach (var (source, keys, merged) in ((MemoryBatchSource, double?, int)[])[(byTime, 1e6, 0), (byTime, 1000, 1), (byTime, null, 1), (byKey, 1e6, 1)])
+            Assert.Equal(Rows(plan, [source, source], new(Merge: false, Group: false), 0), Rows(plan, [source, new Telling(source, keys)], new(), merged));
+    }
+
+    /// <summary>A source that says how many rows it has (very many), and how many different values each of its columns; null: not that.</summary>
+    private sealed class Telling(MemoryBatchSource source, double? distinct) : IBatchSource, ISourceStatistics, IColumnStatisticsSource, ISourceOrdering
+    {
+        public string Name => source.Name;
+
+        public LogicalSchema Schema => source.Schema;
+
+        public FSharpList<ColumnOrder> RowOrder => ((ISourceOrdering)source).RowOrder;
+
+        public FSharpOption<long>? EstimatedRows => FSharpOption<long>.Some(1L << 40);
+
+        public FSharpOption<ColumnStatistics>? TryGetColumnStatistics(string column) => distinct is { } count
+            ? FSharpOption<ColumnStatistics>.Some(new(FSharpOption<double>.Some(0), FSharpOption<double>.Some(count), null, null, FSharpList<Tuple<LiteralValue, double>>.Empty, null, StatisticsOrigin.Sampled))
+            : null;
+
+        public FSharpOption<Tuple<LiteralValue, LiteralValue>>? TryGetColumnRange(string column) => null;
+
+        public IBatchStream Open(IReadOnlyList<int> columns) => ((IBatchSource)source).Open(columns);
+
+        public IBatchStream Open(SourceRead read) => ((IBatchSource)source).Open(read);
+    }
+
     /// <summary>An order said and checked that is wrong fails by name; one trusted gives rows all the same, and ends. A failing right side fails the join; a join left early lets go of all it held.</summary>
     [Fact]
     public void AMergedAsOfJoin_FailsAndStopsAsOthersDo()

@@ -20,8 +20,8 @@ namespace Kaminari.Sazanami.Joining;
 /// together: nothing is hashed, for the last row that came is of the key at hand or the key has none.
 /// </para>
 /// <para>
-/// Used for one stretch of both sides after another: <see cref="Begin"/>, the left rows (<see cref="AddLeft"/>), then the right ones (<see cref="AddRight"/>), block by block, and
-/// <see cref="Finish"/>. A left row that finds none may have one in an earlier stretch: <see cref="Open"/> names those, and <see cref="Last"/> what a later stretch may
+/// Used for one stretch of both sides after another: <see cref="Begin"/>, the right rows (<see cref="AddRight"/>) block by block, and <see cref="Finish"/>. The left rows are read as the right
+/// ones come to them (<see cref="ILeftRows"/>), a block at a time: what is noted of a left row stays in a core's own cache. A left row that finds none may have one in an earlier stretch: <see cref="Open"/> names those, and <see cref="Last"/> what a later stretch may
 /// find here.
 /// </para>
 /// <para>
@@ -38,19 +38,24 @@ namespace Kaminari.Sazanami.Joining;
 /// <param name="order">How each key of the lead is sorted (and any behind them).</param>
 /// <param name="together">Whether all keys lead the order (or there are none).</param>
 /// <param name="next">Whether the next row is looked for, not the latest: only with <paramref name="together"/>.</param>
-/// <param name="mostKeys">The keys above which all are forgotten before the next stretch: each thread has a table of its own.</param>
-internal sealed unsafe class LatestRows(IArrowType[] types, StorageType value, bool allowEqual, SortKey[] order, bool together, bool next = false, int mostKeys = 1 << 18) : IDisposable
+/// <param name="keys">The table that numbers the keys of both sides (<see cref="KeyGroups.Shared"/>), which other threads use beside this one and which outlives it; null with <paramref name="together"/> alone.</param>
+/// <param name="mostKeys">The keys in it above which a stretch numbers those it has itself: else there is a place for every key.</param>
+internal sealed unsafe class LatestRows(IArrowType[] types, StorageType value, bool allowEqual, SortKey[] order, bool together, bool next = false, KeyGroups? keys = null, int mostKeys = 1 << 20) : IDisposable
 {
-    /// <summary>What <see cref="Found"/> says of a row that has no match here, but may have one before.</summary>
+    /// <summary>What <see cref="ILeftRows.Found"/> is told of a row that has no match here, but may have one before.</summary>
     public const long NotHere = -1;
 
     /// <summary>What it says of a row without a key or a value: none matches it.</summary>
     public const long Never = -2;
 
     private readonly bool _wide = value == StorageType.Int128;
-    private readonly NativeArray<UInt128> _values = new(); // of the left rows, as numbers that sort as they do: ulong, or UInt128 of decimals
-    private readonly NativeArray<int> _groups = new(), _open = new(), _ends = new();
-    private readonly NativeArray<long> _found = new();
+    private readonly NativeArray<UInt128> _values = new(); // of the left block at hand, as numbers that sort as they do: ulong, or UInt128 of decimals
+    private readonly NativeArray<int> _groups = new(), _open = new(), _openGroups = new(), _ends = new();
+    private readonly NativeArray<long> _found = new(); // as the two before it of the left block at hand
+    private readonly BlockScratch _scratch = new(); // what that block is read with
+    private readonly ColumnBlock[] _keys = new ColumnBlock[types.Length];
+    private ILeftRows _rows = null!;
+    private int _block, _from, _to; // the rows of a left block at most; those of the one at hand
     private readonly NativeArray<long> _last = new(); // by group, the first place for rows that count for nothing
     private readonly NativeArray<int> _touched = new();
     private int _left, _next, _known; // the left rows; the first that has not found its row yet; the groups with a place in _last
@@ -59,19 +64,15 @@ internal sealed unsafe class LatestRows(IArrowType[] types, StorageType value, b
     private MergeKeys? _leftLead, _rightLead; // the left rows' lead; that of the right rows given last
     private int _firstLeft, _rightRow; // the first left row there; and the last right one
 
-    /// <summary>The keys of both sides, numbered: those of the stretches before too. Null where they need no numbers, all rows then being of the group 0.</summary>
-    public KeyGroups? Keys { get; } = together ? null : new(types.Length);
+    /// <summary>The keys of both sides, numbered for all stretches. Null where they need no numbers, all rows then being of the group 0.</summary>
+    public KeyGroups? Keys { get; } = together ? null : KeyGroups.Over(keys!);
 
-    /// <summary>A number for each key, for whoever keeps the last rows of all stretches: known of the first <see cref="Numbered"/>, and theirs to write.</summary>
-    public NativeArray<int> Numbers { get; } = new();
+    private readonly NativeArray<int> _names = new(), _slots = new(); // of a stretch that numbers its keys itself: the key of each group, and a table of the groups by it (group + 1; 0: free)
+    private bool _own; // whether it does
+    private int _slotBits, _owned; // the size of that table, a power of two; the groups
 
-    public int Numbered { get; set; }
-
-    /// <summary>For each left row the right one it found, by the number that was given with it; else <see cref="NotHere"/> or <see cref="Never"/>. After <see cref="Finish"/>.</summary>
-    public long* Found => _found.Pointer;
-
-    /// <summary>The group of each left row; -1: <see cref="Never"/>.</summary>
-    public int* GroupsOfLeft => _groups.Pointer;
+    /// <summary>The key of each group (a number of <see cref="Keys"/>); null: a group is numbered as its key is.</summary>
+    public int* KeysOfGroups => _own ? _names.Pointer : null;
 
     /// <summary>For each group its last right row; less than 0: it has none. Where all keys lead the order: that of the last key that came, if it has one with a value.</summary>
     public long* Last => _last.Pointer + 1;
@@ -84,28 +85,41 @@ internal sealed unsafe class LatestRows(IArrowType[] types, StorageType value, b
     /// <summary>The left rows that are <see cref="NotHere"/>, ascending.</summary>
     public ReadOnlySpan<int> Open => _open.AsSpan(0, _openRows);
 
+    /// <summary>The same, and the group of each.</summary>
+    public int* OpenRows => _open.Pointer;
+
+    public int* OpenGroups => _openGroups.Pointer;
+
     private int _openRows;
 
     /// <summary>How many of the left rows have the lead of the first: all, without one.</summary>
     public int FirstRun => _runs > 0 ? _ends[0] : _left;
 
     /// <summary>A new stretch: the rows of the one before are forgotten.</summary>
-    /// <param name="leftRows">The left rows to come.</param>
+    /// <param name="left">The left rows.</param>
+    /// <param name="leftRows">How many.</param>
+    /// <param name="block">How many are read at a time.</param>
     /// <param name="lead">The keys that lead the order, of the left batch; null: none does.</param>
     /// <param name="first">The first left row's place in that.</param>
-    public void Begin(int leftRows, MergeKeys? lead, int first)
+    public void Begin(ILeftRows left, int leftRows, int block, MergeKeys? lead, int first)
     {
-        foreach (int group in Touched) Last[group] = NotHere;
-        if (Keys?.Count > mostKeys)
+        if (Dense) new Span<long>(Last, _known).Fill(NotHere);
+        else foreach (int group in Touched) Last[group] = NotHere;
+        Keys?.Refresh();
+        _own = Keys?.Count > mostKeys;
+        if (_own)
         {
-            Keys.Clear();
-            (_known, Numbered) = (0, 0);
+            // Of the stretch's own size, whatever the keys of all: made anew.
+            (_owned, _slotBits, _known) = (0, 0, 0);
+            _last.Reserve(1);
+            Slots(1 << 10);
         }
-        (_left, _next, _openRows, _touches, _runs, _run, _tied) = (0, 0, 0, 0, 0, 0, false);
+        (_rows, _left, _block, _from, _to) = (left, leftRows, Math.Max(1, block), 0, 0);
+        (_next, _openRows, _touches, _runs, _run, _tied) = (0, 0, 0, 0, 0, false);
         (_leftLead, _firstLeft, _rightLead) = (lead, first, null);
-        _values.Grow(leftRows, 0);
-        _groups.Grow(leftRows, 0);
-        _found.Grow(leftRows, 0);
+        _values.Grow(_block, 0);
+        _groups.Grow(_block, 0);
+        _found.Grow(_block, 0);
         GrowLast();
         Last[-1] = NotHere;
         if (together) Last[0] = NotHere;
@@ -134,10 +148,73 @@ internal sealed unsafe class LatestRows(IArrowType[] types, StorageType value, b
         }
     }
 
+    /// <summary>Whether so many groups have a last row that all are gone through sooner than those.</summary>
+    private bool Dense => _touches > _known / 8;
+
+    /// <summary>Writes the last row of each group that has one to its key's place among <paramref name="rows"/> (as many as <see cref="Keys"/>), <paramref name="add"/> added to its number.</summary>
+    public void PutLast(long* rows, long add)
+    {
+        long* last = Last;
+        if (_own || !Dense)
+        {
+            foreach (int group in Touched)
+            {
+                if (group >= 0) rows[_own ? _names.At(group) : group] = last[group] + add;
+            }
+            return;
+        }
+        int g = 0;
+        for (; g <= _known - Vector<long>.Count; g += Vector<long>.Count)
+        {
+            Vector<long> own = Vector.Load(last + g);
+            Vector.ConditionalSelect(Vector.LessThan(own, Vector<long>.Zero), Vector.Load(rows + g), own + new Vector<long>(add)).Store(rows + g);
+        }
+        for (; g < _known; g++)
+        {
+            if (last[g] >= 0) rows[g] = last[g] + add;
+        }
+    }
+
+    // The numbers of keys turned to those the stretch has for them.
+    private void Own(int* groups, int length)
+    {
+        _names.Grow(_owned + length, _owned);
+        while ((_owned + length) * 2L > 1L << _slotBits) Slots(2 << _slotBits);
+        int* slots = _slots.Pointer, names = _names.Pointer;
+        int mask = (1 << _slotBits) - 1;
+        for (int i = 0; i < length; i++)
+        {
+            int key = groups[i], slot = SlotOf(key), group;
+            while ((group = slots[slot] - 1) >= 0 && names[group] != key) slot = (slot + 1) & mask;
+            if (group < 0)
+            {
+                group = _owned++;
+                (slots[slot], names[group]) = (group + 1, key);
+            }
+            groups[i] = group;
+        }
+    }
+
+    private int SlotOf(int key) => (int)((uint)key * 0x9E37_79B9u >> (32 - _slotBits));
+
+    // A table of so many slots, a power of two, the groups there are in it.
+    private void Slots(int count)
+    {
+        _slotBits = BitOperations.Log2((uint)count);
+        _slots.Reserve(count);
+        _slots.AsSpan(0, count).Clear();
+        for (int group = 0; group < _owned; group++)
+        {
+            int slot = SlotOf(_names.At(group));
+            while (_slots.At(slot) != 0) slot = (slot + 1) & (count - 1);
+            _slots.At(slot) = group + 1;
+        }
+    }
+
     // A place for each group there is, without a row.
     private void GrowLast()
     {
-        int groups = Keys?.Count ?? 1;
+        int groups = _own ? _owned : Keys?.Count ?? 1;
         if (_known == groups && _last.Capacity > 0) return;
         bool some = _last.Capacity > 0;
         _last.Grow(groups + 1, some ? _known + 1 : 0);
@@ -147,15 +224,40 @@ internal sealed unsafe class LatestRows(IArrowType[] types, StorageType value, b
         _known = groups;
     }
 
-    /// <summary>The next left rows: their keys and their values, blocks of the types both sides are compared as.</summary>
-    public void AddLeft(ReadOnlySpan<ColumnBlock> keys, in ColumnBlock on, int length, BlockScratch scratch)
+    // The left block behind the one at hand, all rows of which have found theirs.
+    private void Load()
     {
-        if (_wide) Read(keys, on, length, _values.Pointer + _left, _groups.Pointer + _left, scratch);
-        else Read(keys, on, length, (ulong*)_values.Pointer + _left, _groups.Pointer + _left, scratch);
-        _left += length;
+        Settle();
+        int length = Math.Min(_block, _left - _to);
+        (_from, _to) = (_to, _to + length);
+        _scratch.Reset();
+        _rows.Read(_from, length, _keys, out ColumnBlock on, _scratch);
+        if (_wide) Read(_keys, on, length, _values.Pointer, _groups.Pointer, _scratch);
+        else Read(_keys, on, length, (ulong*)_values.Pointer, _groups.Pointer, _scratch);
     }
 
-    /// <summary>The next right rows: every left row has been given.</summary>
+    // What the rows of the left block at hand found is told.
+    private void Settle()
+    {
+        int length = _to - _from;
+        if (length == 0) return;
+        _open.Grow(_openRows + length, _openRows);
+        _openGroups.Grow(_openRows + length, _openRows);
+        int* open = _open.Pointer, openGroups = _openGroups.Pointer, of = _groups.Pointer;
+        long* found = _found.Pointer;
+        int count = _openRows;
+        for (int i = 0; i < length; i++)
+        {
+            long number = of[i] < 0 ? Never : found[i];
+            found[i] = number;
+            (open[count], openGroups[count]) = (_from + i, of[i]);
+            count += JoinKeys.One(number == NotHere);
+        }
+        _openRows = count;
+        _rows.Found(_from, length, found);
+    }
+
+    /// <summary>The next right rows.</summary>
     /// <param name="keys">Their keys.</param>
     /// <param name="on">Their values.</param>
     /// <param name="length">How many (one at least).</param>
@@ -204,12 +306,23 @@ internal sealed unsafe class LatestRows(IArrowType[] types, StorageType value, b
     // No right row of the left run at hand follows.
     private void FinishRun()
     {
-        int end = _ends[_run++];
-        int* of = _groups.Pointer;
-        long* last = Last, found = _found.Pointer;
-        if ((_tied || !together) && !next) for (int left = _next; left < end; left++) found[left] = last[of[left]];
-        else new Span<long>(found + _next, end - _next).Fill(NotHere);
-        (_next, _tied) = (end, false);
+        Rest(_ends[_run++], (_tied || !together) && !next);
+        _tied = false;
+    }
+
+    // The left rows up to one are done with: they find what is noted for their group, or nothing here.
+    private void Rest(int end, bool noted)
+    {
+        while (_next < end)
+        {
+            if (_next == _to) Load();
+            int stop = Math.Min(end, _to);
+            int* of = _groups.Pointer;
+            long* last = Last, found = _found.Pointer;
+            if (noted) for (int i = _next - _from; i < stop - _from; i++) found[i] = last[of[i]];
+            else new Span<long>(found + (_next - _from), stop - _next).Fill(NotHere);
+            _next = stop;
+        }
     }
 
     // The group of each row and its value as a number. One without either is of no group, and stands in no one's way.
@@ -219,6 +332,7 @@ internal sealed unsafe class LatestRows(IArrowType[] types, StorageType value, b
         else
         {
             Keys.Assign(keys, types, new(groups, length), scratch);
+            if (_own) Own(groups, length);
             GrowLast();
         }
         ColumnBlock flat = BlockKernels.Flatten(on, value, scratch);
@@ -278,87 +392,105 @@ internal sealed unsafe class LatestRows(IArrowType[] types, StorageType value, b
     // On with both sides, up to the end of these right rows and before the left row `lefts`: a left row is done with once a right one came after it.
     private void Pass<T, TBefore, TNotes>(T* values, int* groups, int from, int to, long number, int lefts) where T : unmanaged, IBinaryInteger<T> where TBefore : struct, NearestRows.IBelow<T> where TNotes : struct, IFlag
     {
-        T* wanted = (T*)_values.Pointer;
-        int* of = _groups.Pointer, touched = _touched.Pointer;
-        long* last = Last, found = _found.Pointer;
-        int row = from, left = _next, touches = _touches;
-        for (; left < lefts; left++)
+        int row = from;
+        while (_next < lefts && row < to)
         {
-            T want = wanted[left];
-            for (; row < to && TBefore.Is(values[row], want); row++)
+            if (_next == _to) Load(); // (what is noted may lie elsewhere now)
+            T* wanted = (T*)_values.Pointer;
+            int* of = _groups.Pointer, touched = _touched.Pointer;
+            long* last = Last, found = _found.Pointer;
+            int left = _next - _from, end = Math.Min(lefts, _to) - _from, touches = _touches;
+            for (; left < end; left++)
             {
-                int group = groups[row];
-                if (TNotes.Is)
+                T want = wanted[left];
+                for (; row < to && TBefore.Is(values[row], want); row++)
                 {
-                    // A group's first row notes the group.
-                    touched[touches] = group;
-                    touches += JoinKeys.One(last[group] < 0);
+                    int group = groups[row];
+                    if (TNotes.Is)
+                    {
+                        // A group's first row notes the group.
+                        touched[touches] = group;
+                        touches += JoinKeys.One(last[group] < 0);
+                    }
+                    last[group] = number + row;
                 }
-                last[group] = number + row;
+                if (row == to) break;
+                found[left] = last[of[left]];
             }
-            if (row == to) break;
-            found[left] = last[of[left]];
+            (_next, _touches) = (_from + left, touches);
         }
+        if (row == to) return;
+        // No left row waits for the others: they are noted alone.
+        long* lasts = Last;
+        int* noted = _touched.Pointer;
+        int count = _touches;
         for (; row < to; row++)
         {
             int group = groups[row];
             if (TNotes.Is)
             {
-                touched[touches] = group;
-                touches += JoinKeys.One(last[group] < 0);
+                noted[count] = group;
+                count += JoinKeys.One(lasts[group] < 0);
             }
-            last[group] = number + row;
+            lasts[group] = number + row;
         }
-        (_next, _touches) = (left, touches);
+        _touches = count;
     }
 
     // The same for the next row: a left row is done with at the first right one that does not come before it. (One without a value is passed over: those of a key all come first, or last.)
     private void Next<T, TBefore>(T* values, int* groups, int from, int to, long number, int lefts) where T : unmanaged, IBinaryInteger<T> where TBefore : struct, NearestRows.IBelow<T>
     {
-        T* wanted = (T*)_values.Pointer;
-        long* found = _found.Pointer;
-        int row = from, left = _next;
-        for (; left < lefts; left++)
+        int row = from;
+        while (_next < lefts && row < to)
         {
-            T want = wanted[left];
-            while (row < to && (groups[row] < 0 || TBefore.Is(values[row], want))) row++;
-            if (row == to) break;
-            found[left] = number + row;
+            if (_next == _to) Load();
+            T* wanted = (T*)_values.Pointer;
+            long* found = _found.Pointer;
+            int left = _next - _from, end = Math.Min(lefts, _to) - _from;
+            for (; left < end; left++)
+            {
+                T want = wanted[left];
+                while (row < to && (groups[row] < 0 || TBefore.Is(values[row], want))) row++;
+                if (row == to) break;
+                found[left] = number + row;
+            }
+            _next = _from + left;
         }
-        _next = left;
     }
 
     /// <summary>No right row follows.</summary>
     public void Finish()
     {
-        int* of = _groups.Pointer;
-        long* last = Last, found = _found.Pointer;
         while (_run < _runs) FinishRun();
-        for (int left = _next; left < _left; left++) found[left] = next ? NotHere : last[of[left]];
-        _next = _left;
-        _open.Grow(_left, 0);
-        int* open = _open.Pointer;
-        int count = 0;
-        for (int left = 0; left < _left; left++)
-        {
-            if (of[left] < 0) found[left] = Never;
-            open[count] = left;
-            count += JoinKeys.One(found[left] == NotHere);
-        }
-        _openRows = count;
-        (_leftLead, _rightLead) = (null, null);
+        Rest(_left, !next);
+        Settle();
+        (_from, _to) = (0, 0);
+        (_leftLead, _rightLead, _rows) = (null, null, null!);
     }
 
     public void Dispose()
     {
         Keys?.Dispose();
-        Numbers.Dispose();
+        _names.Dispose();
+        _slots.Dispose();
         _values.Dispose();
         _groups.Dispose();
         _found.Dispose();
         _open.Dispose();
+        _openGroups.Dispose();
+        _scratch.Dispose();
         _ends.Dispose();
         _last.Dispose();
         _touched.Dispose();
     }
+}
+
+/// <summary>The left rows of a stretch, for <see cref="LatestRows"/>: read a block after another, and told what they found.</summary>
+internal unsafe interface ILeftRows
+{
+    /// <summary>The keys and the values of <paramref name="length"/> rows from <paramref name="start"/> on, blocks of the types both sides are compared as.</summary>
+    void Read(int start, int length, ColumnBlock[] keys, out ColumnBlock on, BlockScratch scratch);
+
+    /// <summary>What those rows found, the last ones read: each the right row by the number that was given with it, else <see cref="LatestRows.NotHere"/> or <see cref="LatestRows.Never"/>.</summary>
+    void Found(int start, int length, long* found);
 }

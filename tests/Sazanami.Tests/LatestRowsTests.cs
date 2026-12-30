@@ -25,9 +25,8 @@ public sealed unsafe class LatestRowsTests
             Random random = new(round);
             int lead = random.Next(3);
             bool equal = random.Next(2) == 0;
-            using LatestRows latest = new([Int64Type.Default, Int64Type.Default], StorageType.Int64, equal, order, together: lead == 2, mostKeys: random.Next(2) == 0 ? 5 : 1000);
-            // The keys of all stretches, as whoever keeps the last rows numbers them.
-            using KeyGroups all = new(2);
+            using KeyGroups keys = KeyGroups.Shared([Int64Type.Default, Int64Type.Default]);
+            using LatestRows latest = new([Int64Type.Default, Int64Type.Default], StorageType.Int64, equal, order, together: lead == 2, keys: keys, mostKeys: random.Next(2) == 0 ? 5 : 1000);
             Dictionary<int, (long, long)> numbered = [];
             for (int stretch = 0; stretch < 6; stretch++)
             {
@@ -35,15 +34,8 @@ public sealed unsafe class LatestRowsTests
                 using Int64Array la = Of(left, static r => r.A), lb = Of(left, static r => r.B), lon = Of(left, static r => r.On), ra = Of(right, static r => r.A), rb = Of(right, static r => r.B), ron = Of(right, static r => r.On);
                 MergeKeys? ofLeft = Lead(la, lb), ofRight = Lead(ra, rb);
                 using BlockScratch scratch = new();
-                latest.Begin(left.Length, ofLeft, 0);
-                fixed (long* a = la.Values, b = lb.Values, on = lon.Values)
-                {
-                    for (int start = 0; start < left.Length; start += 50)
-                    {
-                        int length = Math.Min(50, left.Length - start);
-                        latest.AddLeft([Block(a + start, length), Block(b + start, length)], Block(on + start, length), length, scratch);
-                    }
-                }
+                LeftRows lefts = new(la, lb, lon);
+                latest.Begin(lefts, left.Length, random.Next(3) switch { 0 => 1, 1 => 7, _ => 50 }, ofLeft, 0);
                 fixed (long* a = ra.Values, b = rb.Values, on = ron.Values)
                 {
                     for (int start = 0; start < right.Length; start += 50)
@@ -55,20 +47,19 @@ public sealed unsafe class LatestRowsTests
                 latest.Finish();
 
                 long[] expected = [.. left.Select(l => (long)System.Array.FindLastIndex(right, r => (r.A, r.B) == (l.A, l.B) && (equal ? r.On <= l.On : r.On < l.On))).Select(static r => r < 0 ? LatestRows.NotHere : 1000 + r)];
-                Assert.Equal(expected, new ReadOnlySpan<long>(latest.Found, left.Length));
+                Assert.Equal(expected, lefts.FoundRows);
                 Assert.Equal(Enumerable.Range(0, left.Length).Where(i => expected[i] < 0), latest.Open.ToArray());
                 if (lead == 2) Assert.Equal(right.Length == 0 ? LatestRows.NotHere : 1000 + right.Length - 1, latest.Last[0]);
                 else Assert.Equal(right.Index().GroupBy(static r => (r.Item.A, r.Item.B), static r => 1000L + r.Index).Select(static g => g.Max()).Order(), latest.Touched.ToArray().Select(g => latest.Last[g]).Order());
-                if (latest.Keys is { } keys)
+                if (latest.Keys is not null)
                 {
-                    // A number is one key's for good, also where the thread's own table forgot its keys in between.
-                    latest.Numbers.Grow(keys.Count, latest.Numbered);
-                    all.Merge(keys, latest.Numbered, latest.Numbers.AsSpan(latest.Numbered, keys.Count - latest.Numbered));
-                    latest.Numbered = keys.Count;
-                    foreach (int group in latest.Touched)
+                    // A number is one key's for good, also where the stretch numbered its keys itself.
+                    long[] rows = [.. Enumerable.Repeat(-1L, keys.Count)];
+                    fixed (long* to = rows) latest.PutLast(to, 7);
+                    Assert.Equal(rows.Where(static r => r >= 0).Order(), latest.Touched.ToArray().Select(g => latest.Last[g] + 7).Order());
+                    foreach (var (number, last) in rows.Index().Where(static r => r.Item >= 0))
                     {
-                        Row row = right[latest.Last[group] - 1000];
-                        int number = latest.Numbers[group];
+                        Row row = right[last - 1007];
                         numbered.TryAdd(number, (row.A, row.B));
                         Assert.Equal((row.A, row.B), numbered[number]);
                     }
@@ -92,6 +83,24 @@ public sealed unsafe class LatestRowsTests
 
         static Int64Array Of(Row[] rows, Func<Row, long> value) => new Int64Array.Builder().AppendRange(rows.Select(value)).Build(Kaminari.Sazanami.Arrow.Builders.PooledArrowAllocator.Instance);
 
-        static ColumnBlock Block(long* values, int length) => ColumnBlock.Flat(StorageType.Int64, values, null, length);
+    }
+
+    private static ColumnBlock Block(long* values, int length) => ColumnBlock.Flat(StorageType.Int64, values, null, length);
+
+    private sealed class LeftRows(Int64Array a, Int64Array b, Int64Array on) : ILeftRows
+    {
+        public long[] FoundRows { get; } = new long[on.Length];
+
+        public void Read(int start, int length, ColumnBlock[] keys, out ColumnBlock value, BlockScratch scratch)
+        {
+            // (Native memory: it stays where it is.)
+            fixed (long* pa = a.Values, pb = b.Values, pon = on.Values)
+            {
+                (keys[0], keys[1]) = (Block(pa + start, length), Block(pb + start, length));
+                value = Block(pon + start, length);
+            }
+        }
+
+        public void Found(int start, int length, long* found) => new ReadOnlySpan<long>(found, length).CopyTo(FoundRows.AsSpan(start));
     }
 }
