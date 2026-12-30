@@ -79,6 +79,9 @@ type internal SqlTranslation(text: string, catalog: ISqlCatalog, supportsAsserti
     member val JoinCores = Dictionary<string, ResizeArray<SqlJoinCore>>()
     member _.Catalog = catalog
 
+    /// The files the text reads as tables, opened, by where they stand in it.
+    member val Files: IReadOnlyDictionary<int, ILogicalTableSource> = readOnlyDict [] with get, set
+
     /// The name of a table of a list's values, one no text can write; None for a list read as one.
     member _.ListTable(list: SqlListParameter) : string option =
         match lists.TryGetValue list with
@@ -459,6 +462,7 @@ module internal SqlQueries =
         | PerRow _ -> true
         | SqlTableRef.Join(left, right, _, _, _) -> holdsLateral left || holdsLateral right
         | SqlTableRef.Table _
+        | SqlTableRef.Files _
         | SqlTableRef.Series _
         | SqlTableRef.Unnest _
         // (A LATERAL query within its table is that table's own.)
@@ -1078,22 +1082,51 @@ module internal SqlQueries =
             |> List.mapi (fun i o -> { Name = (if i < renames.Length then renames.[i].Text else o.Name); Internal = o.Internal; Type = o.Type; Field = None; Unqualified = true })
         { Name = alias |> Option.map (fun a -> a.Name); Columns = columns; IsItem = false }
 
+    /// The columns of a table (each with its name, the IR column's and its type) by the names of an alias's list, which renames the first of them.
+    and private aliased (t: SqlTranslation) (table: string) (alias: SqlTableAlias option) (span: SqlSpan) (columns: (string * string * LogicalType) list) : SqlColumn list =
+        let renames = alias |> Option.map (fun a -> a.Columns) |> Option.defaultValue []
+        if renames.Length > columns.Length then
+            fail t span $"{table} has {columns.Length} columns; the alias names {renames.Length}" None
+        columns
+        |> List.mapi (fun i (n, internalName, ty) ->
+            { Name = (if i < renames.Length then renames.[i].Text else n); Internal = internalName; Type = ty; Field = None; Unqualified = true })
+
+    /// The rows of a source, under fresh names.
+    and private scanOf (t: SqlTranslation) (source: ILogicalTableSource) (name: SqlIdentifier option) (alias: SqlTableAlias option) (span: SqlSpan) : LogicalPlan * SqlRelation list =
+        let fields = source.Schema.Fields
+        let renamed = fields |> List.map (fun f -> f.Name, t.Fresh f.Name, f.DataType)
+        let scan = LogicalPlan.Scan(LogicalPlanSource.Slot(t.Slot source), source.Schema)
+        let plan = LogicalPlan.Project(scan, List.map2 (fun (_, fresh, _) (f: LogicalField) -> fresh, col f.Name) renamed fields)
+        let shown = match name with Some name -> name.Text | None -> "The table of files"
+        plan, [ { Name = name; Columns = aliased t shown alias span renamed; IsItem = false } ]
+
     and private bindTable (t: SqlTranslation) (env: SqlEnvironment) (ref: SqlTableRef) : LogicalPlan * SqlRelation list =
         match ref with
+        | SqlTableRef.Files(files, alias, span) ->
+            let source =
+                match t.Files.TryGetValue files.Span.Start with
+                | true, source -> source
+                | _ -> fail t files.Span "Files are not read by a query's text here" (Some "Add them as a table.")
+            // Without an alias they go by the name of the one file, without its extensions.
+            let named =
+                match alias, files.Paths with
+                | Some a, _ -> Some a.Name
+                | None, [ path ] ->
+                    let last = path.Text.TrimEnd('/', '\\').Split([| '/'; '\\' |]) |> Array.last
+                    let last = if last.EndsWith(".gz", StringComparison.OrdinalIgnoreCase) || last.EndsWith(".zst", StringComparison.OrdinalIgnoreCase) then IO.Path.GetFileNameWithoutExtension last else last
+                    match IO.Path.GetFileNameWithoutExtension last with
+                    | "" -> None
+                    | name when name.AsSpan().IndexOfAny("*?[") >= 0 -> None
+                    | name -> Some { Text = name; Quoted = false; Span = path.Span }
+                | _ -> None
+            scanOf t source named alias span
         | SqlTableRef.Table(name, alias, span) ->
             let part =
                 match name with
                 | [ part ] -> part
                 | _ -> fail t span "Qualified table names (schema.table) are not supported yet" None
             let relationName = alias |> Option.map (fun a -> a.Name) |> Option.defaultValue part
-            let named (columns: (string * string * LogicalType) list) =
-                // The alias's column list renames the first columns.
-                let renames = alias |> Option.map (fun a -> a.Columns) |> Option.defaultValue []
-                if renames.Length > columns.Length then
-                    fail t span $"{relationName.Text} has {columns.Length} columns; the alias names {renames.Length}" None
-                columns
-                |> List.mapi (fun i (n, internalName, ty) ->
-                    { Name = (if i < renames.Length then renames.[i].Text else n); Internal = internalName; Type = ty; Field = None; Unqualified = true })
+            let named = aliased t relationName.Text alias span
             match env.Barred |> List.tryFind (fun (barred, _, _) -> SqlNames.matches part barred.Text) with
             | Some(_, why, hint) -> fail t part.Span why (Some hint)
             | None -> ()
@@ -1112,16 +1145,13 @@ module internal SqlQueries =
                 plan, [ { Name = Some relationName; Columns = named renamed; IsItem = false } ]
             | None ->
                 match t.FindTables part with
-                | [ (_, source) ] ->
-                    let fields = source.Schema.Fields
-                    let renamed = fields |> List.map (fun f -> f.Name, t.Fresh f.Name, f.DataType)
-                    let scan = LogicalPlan.Scan(LogicalPlanSource.Slot(t.Slot source), source.Schema)
-                    let plan = LogicalPlan.Project(scan, List.map2 (fun (_, fresh, _) (f: LogicalField) -> fresh, col f.Name) renamed fields)
-                    plan, [ { Name = Some relationName; Columns = named renamed; IsItem = false } ]
+                | [ (_, source) ] -> scanOf t source (Some relationName) alias span
                 | [] when env.Defining |> Option.exists (fun name -> SqlNames.matches part name.Text) ->
                     fail t part.Span $"The common table expression {part.Text} reads itself" (Some "A query that does is written WITH RECURSIVE.")
                 | [] ->
-                    let hint = SqlNames.suggest part.Text t.Catalog.TableNames |> Option.map (fun n -> $"Did you mean {n}?")
+                    let hint =
+                        if part.Quoted && part.Text.AsSpan().IndexOfAny('/', '\\', '.') >= 0 then Some "In double quotes it is a table's name: write a file's path in single quotes."
+                        else SqlNames.suggest part.Text t.Catalog.TableNames |> Option.map (fun n -> $"Did you mean {n}?")
                     fail t part.Span $"Unknown table {part.Text}" hint
                 | many ->
                     let names = many |> List.map fst |> String.concat ", "
@@ -2461,13 +2491,13 @@ module internal SqlQueries =
     /// takes `_1`, `_2` suffixes), its subqueries replaced by joins. For an engine that does not run window
     /// frames, a window that has no other form is refused.
     let rec translate (catalog: ISqlCatalog) (supportsAssertions: bool) (runsWindowFrames: bool) (text: string) : SqlPlan =
-        translateParsed catalog supportsAssertions runsWindowFrames "" (fun _ -> None) (fun _ plan -> struct (plan, [||])) text (SqlParser.parseQuery SqlDialect.Standard text)
+        translateParsed catalog supportsAssertions runsWindowFrames "" (fun _ -> None) (fun _ plan -> struct (plan, [||])) (readOnlyDict []) text (SqlParser.parseQuery SqlDialect.Standard text)
 
     /// `translate` of a text already parsed, the names of its columns marked with `marker` (see SqlTranslation.Fresh); `listTable` makes the table of a
-    /// list worth one.
+    /// list worth one; `files` are those the text reads as tables, opened, by where they stand in it.
     and translateParsed (catalog: ISqlCatalog) (supportsAssertions: bool) (runsWindowFrames: bool) (marker: string) (listTable: SqlListParameter -> ILogicalTableSource option)
-        (optimize: SourceBinding array -> LogicalPlan -> struct (LogicalPlan * int array)) (text: string) (query: SqlQuery) : SqlPlan =
-        let t = SqlTranslation(text, catalog, supportsAssertions, runsWindowFrames, marker, listTable, optimize)
+        (optimize: SourceBinding array -> LogicalPlan -> struct (LogicalPlan * int array)) (files: IReadOnlyDictionary<int, ILogicalTableSource>) (text: string) (query: SqlQuery) : SqlPlan =
+        let t = SqlTranslation(text, catalog, supportsAssertions, runsWindowFrames, marker, listTable, optimize, Files = files)
         let bound = bindQuery t { Ctes = []; Outer = None; Barred = []; Later = []; Defining = None } query
         LogicalPlanOps.expectDepth bound.Plan
         let seen = Dictionary<string, int>(StringComparer.OrdinalIgnoreCase)

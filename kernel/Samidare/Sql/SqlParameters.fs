@@ -120,11 +120,11 @@ module internal SqlParameters =
             invalidArg "parameters" $"The text does not name the parameter {unread}."
         parsed
 
-    /// The query of a text.
-    let parse text holes parameters : SqlQuery = parseBy SqlParser.parseQueryWith text holes parameters
+    /// The query of a text, and the files it reads.
+    let parse text holes parameters : SqlQuery * SqlFiles list = parseBy SqlParser.parseQueryWith text holes parameters
 
-    /// The COPY statement of a text.
-    let parseCopy text holes parameters : SqlCopy = parseBy SqlParser.parseCopyWith text holes parameters
+    /// The COPY statement of a text, and the files its query reads.
+    let parseCopy text holes parameters : SqlCopy * SqlFiles list = parseBy SqlParser.parseCopyWith text holes parameters
 
     /// A value as the text a column is named by.
     let textOf (value: LiteralValue) : string =

@@ -88,7 +88,7 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
         "managed engine, a LINQ query scans parquet files", "managed engine, a LINQ query scans csv files", "managed engine, a LINQ query scans json files", "managed engine, a LINQ query scans ipc files", "managed engine, a LINQ query scans orc files", "managed engine, a LINQ query scans avro files",
         "a LINQ query written to parquet", "a LINQ query written to csv", "a LINQ query written to json", "a LINQ query written to ipc", "a LINQ query written to avro", "a LINQ query written to excel",
         "a LINQ query written as a dataset, partitioned",
-        "managed engine, a SQL query read as objects", "managed engine, a SQL query read by a data reader",
+        "managed engine, a SQL query read as objects", "managed engine, a SQL query read by a data reader", "managed engine, a SQL query of files its text names, read as objects",
     ];
 
     // Where the call runs: a worker of the pool can run work it queued itself (its own queue); a thread of its own
@@ -1151,16 +1151,17 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
                 return () => Engine(call);
             case "managed engine, a LINQ query over rows" or "managed engine, a LINQ query over rows left early" or "managed engine, a LINQ query of groups sorted" or "managed engine, a LINQ query of rows joined" or "managed engine, a LINQ query of the last row" or "managed engine, a LINQ query over a list held":
                 return () => Facade(call);
-            case "managed engine, a SQL query read as objects" or "managed engine, a SQL query read by a data reader":
+            case "managed engine, a SQL query read as objects" or "managed engine, a SQL query read by a data reader" or "managed engine, a SQL query of files its text names, read as objects":
             {
                 string folder = At("asked");
                 Directory.CreateDirectory(folder);
                 for (int f = 0; f < 3; f++) Scanned("parquet", Path.Combine(folder, $"{f}.parquet"), [.. Enumerable.Range(f * 20_000, 20_000).Select(static i => new Queried(i, $"p{i % 1000}"))]);
                 return () =>
                 {
-                    Kaminari.Sql.SqlCatalog catalog = new();
+                    Kaminari.Sql.SqlCatalog catalog = new() { AllowFileReads = true };
                     catalog.Add("files", Kaminari.Query.ScanParquet(folder));
-                    Kaminari.Query query = catalog.Query("SELECT a.* FROM files a JOIN files b USING (Id) WHERE a.Id >= @least ORDER BY a.Id DESC", ("least", 1000));
+                    string files = call.Contains("its text names", StringComparison.Ordinal) ? $"'{folder}/*.parquet'" : "files";
+                    Kaminari.Query query = catalog.Query("SELECT a.* FROM files a JOIN files b USING (Id) WHERE a.Id >= @least ORDER BY a.Id DESC".Replace("files", files), ("least", 1000));
                     if (call.EndsWith("objects", StringComparison.Ordinal))
                     {
                         Assert.Equal(59_000, query.ToList<Queried>().Count);

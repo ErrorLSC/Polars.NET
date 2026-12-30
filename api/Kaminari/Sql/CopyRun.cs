@@ -1,4 +1,3 @@
-using System.Globalization;
 using Kaminari.Samidare;
 using Kaminari.Samidare.Sql;
 using Kaminari.Sazanami.Arrow.TypeSystem;
@@ -23,7 +22,7 @@ internal sealed class CopyRun
     private static readonly string[] s_datasets = [Partitions, KeepsPartitions, Appends, Overwrites];
 
     private readonly SqlCopyStatement _statement;
-    private readonly Dictionary<string, SqlCopyOptionText> _given = [];
+    private readonly Dictionary<string, SqlOptionText> _given = [];
     private readonly FileFormat _format;
     private readonly DatasetWriteOptions? _dataset;
 
@@ -33,11 +32,11 @@ internal sealed class CopyRun
         if (statement.Path.Length == 0) throw statement.Error(statement.PathSpan, "The path is empty", null!);
         if (statement.Path.Contains("://", StringComparison.Ordinal))
             throw statement.Error(statement.PathSpan, "COPY writes to paths of this machine", "Files are written to a store by a query's own method: catalog.Query(sql).WriteParquetDataset(path, dataset: new() { Store = store }).");
-        foreach (SqlCopyOptionText option in statement.Options)
+        foreach (SqlOptionText option in statement.Options)
         {
             // Other names of the same.
             string name = option.Name switch { "DELIM" or "SEP" => "DELIMITER", "NULL" => "NULLSTR", var given => given };
-            if (!_given.TryAdd(name, option)) throw Wrong(option, "is given twice");
+            if (!_given.TryAdd(name, option)) throw option.Wrong("is given twice");
         }
         string format = Format(out bool tabs);
         _format = format switch
@@ -68,9 +67,9 @@ internal sealed class CopyRun
     private string Format(out bool tabs)
     {
         tabs = false;
-        if (_given.TryGetValue("FORMAT", out SqlCopyOptionText? option))
+        if (_given.TryGetValue("FORMAT", out SqlOptionText? option))
         {
-            return Text(option).ToLowerInvariant() switch
+            return option.One().ToLowerInvariant() switch
             {
                 "parquet" => "parquet",
                 "csv" => "csv",
@@ -78,21 +77,14 @@ internal sealed class CopyRun
                 "arrow" or "ipc" or "feather" => "arrow",
                 "avro" => "avro",
                 "xlsx" or "excel" => "xlsx",
-                var other => throw Wrong(option, $"does not know '{other}'", "The formats are PARQUET, CSV, JSON, ARROW, AVRO and XLSX."),
+                var other => throw option.Wrong($"does not know '{other}'", "The formats are PARQUET, CSV, JSON, ARROW, AVRO and XLSX."),
             };
         }
-        string path = _statement.Path.ToLowerInvariant(), extension = Path.GetExtension(path);
-        if (extension is ".gz" or ".zst") extension = Path.GetExtension(Path.GetFileNameWithoutExtension(path));
-        tabs = extension == ".tsv";
-        return extension switch
+        return SqlOptions.FormatOf(_statement.Path, out tabs) switch
         {
-            ".parquet" => "parquet",
-            ".csv" or ".tsv" => "csv",
-            ".json" or ".ndjson" or ".jsonl" => "json",
-            ".arrow" or ".ipc" or ".feather" => "arrow",
-            ".avro" => "avro",
-            ".xlsx" => "xlsx",
-            _ => throw _statement.Error(_statement.PathSpan, "The path does not say the format of the files", "Name it: COPY ... TO 'path' (FORMAT parquet). The formats are PARQUET, CSV, JSON, ARROW, AVRO and XLSX."),
+            "orc" => throw _statement.Error(_statement.PathSpan, "ORC files are read, not written", "The formats are PARQUET, CSV, JSON, ARROW, AVRO and XLSX."),
+            { } format => format,
+            null => throw _statement.Error(_statement.PathSpan, "The path does not say the format of the files", "Name it: COPY ... TO 'path' (FORMAT parquet). The formats are PARQUET, CSV, JSON, ARROW, AVRO and XLSX."),
         };
     }
 
@@ -117,7 +109,7 @@ internal sealed class CopyRun
                 },
             };
         }
-        if (_given.TryGetValue("ROW_GROUP_SIZE", out SqlCopyOptionText? rows)) options = options with { RowGroupRows = Whole(rows, 1, int.MaxValue) };
+        if (_given.TryGetValue("ROW_GROUP_SIZE", out SqlOptionText? rows)) options = options with { RowGroupRows = rows.Whole(1, int.MaxValue) };
         return new(options);
     }
 
@@ -126,31 +118,20 @@ internal sealed class CopyRun
         Known("CSV", ["HEADER", "DELIMITER", "QUOTE", "NULLSTR", "DATEFORMAT", "TIMESTAMPFORMAT", "ENCODING", "COMPRESSION", "COMPRESSION_LEVEL"]);
         CsvWriteOptions options = new() { Compression = TextCodec() };
         if (tabs) options = options with { Separator = '\t' };
-        if (_given.TryGetValue("HEADER", out SqlCopyOptionText? header)) options = options with { IncludeHeader = Truth(header) };
-        if (_given.TryGetValue("DELIMITER", out SqlCopyOptionText? separator)) options = options with { Separator = Character(separator) };
-        if (_given.TryGetValue("QUOTE", out SqlCopyOptionText? quote)) options = options with { Quote = Character(quote) };
-        if (_given.TryGetValue("NULLSTR", out SqlCopyOptionText? none)) options = options with { NullValue = Text(none) };
-        if (_given.TryGetValue("DATEFORMAT", out SqlCopyOptionText? date)) options = options with { DateFormat = Text(date) };
-        if (_given.TryGetValue("TIMESTAMPFORMAT", out SqlCopyOptionText? time)) options = options with { DatetimeFormat = Text(time) };
-        if (_given.TryGetValue("ENCODING", out SqlCopyOptionText? encoding))
-        {
-            string name = Text(encoding);
-            try
-            {
-                options = options with { Encoding = int.TryParse(name, NumberStyles.None, CultureInfo.InvariantCulture, out int page) ? page : name };
-            }
-            catch (ArgumentException e)
-            {
-                throw Wrong(encoding, $"does not know '{name}'", e.Message);
-            }
-        }
+        if (_given.TryGetValue("HEADER", out SqlOptionText? header)) options = options with { IncludeHeader = header.Truth() };
+        if (_given.TryGetValue("DELIMITER", out SqlOptionText? separator)) options = options with { Separator = separator.Character() };
+        if (_given.TryGetValue("QUOTE", out SqlOptionText? quote)) options = options with { Quote = quote.Character() };
+        if (_given.TryGetValue("NULLSTR", out SqlOptionText? none)) options = options with { NullValue = none.One() };
+        if (_given.TryGetValue("DATEFORMAT", out SqlOptionText? date)) options = options with { DateFormat = date.One() };
+        if (_given.TryGetValue("TIMESTAMPFORMAT", out SqlOptionText? time)) options = options with { DatetimeFormat = time.One() };
+        if (_given.TryGetValue("ENCODING", out SqlOptionText? encoding)) options = options with { Encoding = encoding.Encoding() };
         return new(options);
     }
 
     private JsonFiles Json()
     {
         Known("JSON", ["ARRAY", "COMPRESSION", "COMPRESSION_LEVEL"]);
-        return new(new() { Compression = TextCodec(), Format = _given.TryGetValue("ARRAY", out SqlCopyOptionText? array) && Truth(array) ? JsonFormat.Document : JsonFormat.Lines });
+        return new(new() { Compression = TextCodec(), Format = _given.TryGetValue("ARRAY", out SqlOptionText? array) && array.Truth() ? JsonFormat.Document : JsonFormat.Lines });
     }
 
     private IpcFiles Arrow()
@@ -180,34 +161,34 @@ internal sealed class CopyRun
     {
         Known("Excel", ["HEADER", "SHEET"]);
         ExcelWriteOptions options = new();
-        if (_given.TryGetValue("HEADER", out SqlCopyOptionText? header)) options = options with { IncludeHeader = Truth(header) };
-        if (_given.TryGetValue("SHEET", out SqlCopyOptionText? sheet)) options = options with { SheetName = Text(sheet) };
+        if (_given.TryGetValue("HEADER", out SqlOptionText? header)) options = options with { IncludeHeader = header.Truth() };
+        if (_given.TryGetValue("SHEET", out SqlOptionText? sheet)) options = options with { SheetName = sheet.One() };
         return new(options);
     }
 
     // PARTITION_BY makes files under a directory; without it there is one file, which takes none of the options of a directory.
     private DatasetWriteOptions? Dataset(string format)
     {
-        if (!_given.TryGetValue(Partitions, out SqlCopyOptionText? by))
+        if (!_given.TryGetValue(Partitions, out SqlOptionText? by))
         {
             foreach (string name in (string[])[KeepsPartitions, Appends, Overwrites])
-                if (_given.TryGetValue(name, out SqlCopyOptionText? alone)) throw Wrong(alone, "is of files under a directory", "Say what tells them apart: PARTITION_BY (year, month).");
+                if (_given.TryGetValue(name, out SqlOptionText? alone)) throw alone.Wrong("is of files under a directory", "Say what tells them apart: PARTITION_BY (year, month).");
             return null;
         }
-        if (format == "xlsx") throw Wrong(by, "is not for Excel: a workbook is one file");
-        if (by.Values.Length == 0) throw Wrong(by, "names no column", "PARTITION_BY (year, month)");
-        bool appends = _given.TryGetValue(Appends, out SqlCopyOptionText? append) && Truth(append), overwrites = _given.TryGetValue(Overwrites, out SqlCopyOptionText? overwrite) && Truth(overwrite);
-        if (appends && overwrites) throw Wrong(overwrite!, "does not go with APPEND", "APPEND keeps the files there, OVERWRITE deletes them all once the new ones are written.");
+        if (format == "xlsx") throw by.Wrong("is not for Excel: a workbook is one file");
+        if (by.Values.Length == 0) throw by.Wrong("names no column", "PARTITION_BY (year, month)");
+        bool appends = _given.TryGetValue(Appends, out SqlOptionText? append) && append.Truth(), overwrites = _given.TryGetValue(Overwrites, out SqlOptionText? overwrite) && overwrite.Truth();
+        if (appends && overwrites) throw overwrite!.Wrong("does not go with APPEND", "APPEND keeps the files there, OVERWRITE deletes them all once the new ones are written.");
         string[] columns = [.. _statement.Rows.Schema.Fields.Select(static f => f.Name)];
         return new()
         {
             PartitionBy = [.. by.Values.Select(Column)],
-            IncludePartitionColumns = _given.TryGetValue(KeepsPartitions, out SqlCopyOptionText? keeps) ? Truth(keeps) : null,
+            IncludePartitionColumns = _given.TryGetValue(KeepsPartitions, out SqlOptionText? keeps) ? keeps.Truth() : null,
             ExistingData = appends ? ExistingData.Append : overwrites ? ExistingData.ReplaceAll : ExistingData.Error,
         };
 
         // As a name of a query finds it: in any case and however its words are parted, one in double quotes as it is.
-        string Column(SqlCopyValue written)
+        string Column(SqlOptionValue written)
         {
             foreach (Func<string, bool> matches in (Func<string, bool>[])[c => c == written.Text, c => string.Equals(c, written.Text, StringComparison.OrdinalIgnoreCase), c => ArrowNames.AreAlike(c, written.Text)])
             {
@@ -234,19 +215,19 @@ internal sealed class CopyRun
     private (string? Codec, int? Level) Codec(params string[] names)
     {
         string? codec = null;
-        if (_given.TryGetValue("COMPRESSION", out SqlCopyOptionText? option))
+        if (_given.TryGetValue("COMPRESSION", out SqlOptionText? option))
         {
-            codec = Text(option).ToLowerInvariant() switch { "none" => "uncompressed", "lz4" when names.Contains("lz4_raw") => "lz4_raw", var name => name };
-            if (codec != "uncompressed" && !names.Contains(codec)) throw Wrong(option, $"does not know '{codec}' for this format", $"It takes {string.Join(", ", names)} and uncompressed.");
+            codec = option.One().ToLowerInvariant() switch { "none" => "uncompressed", "lz4" when names.Contains("lz4_raw") => "lz4_raw", var name => name };
+            if (codec != "uncompressed" && !names.Contains(codec)) throw option.Wrong($"does not know '{codec}' for this format", $"It takes {string.Join(", ", names)} and uncompressed.");
         }
-        if (!_given.TryGetValue("COMPRESSION_LEVEL", out SqlCopyOptionText? level)) return (codec, null);
+        if (!_given.TryGetValue("COMPRESSION_LEVEL", out SqlOptionText? level)) return (codec, null);
         return codec switch
         {
-            "zstd" => (codec, Whole(level, 1, 22)),
-            "gzip" or "deflate" => (codec, Whole(level, 0, 9)),
-            "brotli" => (codec, Whole(level, 0, 11)),
-            null => throw Wrong(level, "needs the compression it is of", "COMPRESSION zstd, COMPRESSION_LEVEL 9"),
-            _ => throw Wrong(level, $"is not for {codec}, which has none"),
+            "zstd" => (codec, level.Whole(1, 22)),
+            "gzip" or "deflate" => (codec, level.Whole(0, 9)),
+            "brotli" => (codec, level.Whole(0, 11)),
+            null => throw level.Wrong("needs the compression it is of", "COMPRESSION zstd, COMPRESSION_LEVEL 9"),
+            _ => throw level.Wrong($"is not for {codec}, which has none"),
         };
     }
 
@@ -258,28 +239,4 @@ internal sealed class CopyRun
         ("zstd", var level) => level is { } l ? Compression.Zstd(l) : Compression.Zstd(),
         _ => null,
     };
-
-    private string Text(SqlCopyOptionText option) => option.Values is [var only] ? only.Text : throw Wrong(option, "takes one value");
-
-    // (An option without a value is true.)
-    private bool Truth(SqlCopyOptionText option) => option.Values.Length == 0 || Text(option).ToLowerInvariant() switch
-    {
-        "true" or "1" or "on" => true,
-        "false" or "0" or "off" => false,
-        var other => throw Wrong(option, $"is true or false, not '{other}'"),
-    };
-
-    private int Whole(SqlCopyOptionText option, int least, int most) =>
-        int.TryParse(Text(option), NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out int number) && number >= least && number <= most
-            ? number
-            : throw Wrong(option, $"is a whole number from {least} to {most}, not '{Text(option)}'");
-
-    private char Character(SqlCopyOptionText option) => Text(option) switch
-    {
-        [var one and not ('\r' or '\n')] when char.IsAscii(one) => one,
-        "\\t" => '\t',
-        var other => throw Wrong(option, $"is one ASCII character, not '{other}'"),
-    };
-
-    private SqlException Wrong(SqlCopyOptionText option, string what, string? hint = null) => _statement.Error(option.Span, $"{option.Name} {what}", hint!);
 }

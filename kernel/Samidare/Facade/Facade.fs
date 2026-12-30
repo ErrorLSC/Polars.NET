@@ -672,12 +672,46 @@ type RowEstimates(sources: SourceBinding array) =
         let distinct = columns |> Array.sumBy (fun column -> if isNull column then 0.0 else JoinReordering.distinctCount estimates plan column |> Option.map (max 1.0 >> log) |> Option.defaultValue 0.0)
         min (exp distinct) (this.Rows plan)
 
-/// An option of a COPY statement: its name upper case and what it is given.
+/// An option written in a text, of COPY or of a function that reads files: its name as it is shown and what it is given.
 [<Sealed>]
-type internal SqlCopyOptionText(option: Kaminari.Samidare.Sql.SqlCopyOption) =
-    member _.Name = option.Name.Text.ToUpperInvariant()
+type internal SqlOptionText(option: Kaminari.Samidare.Sql.SqlOption, name: string, text: string) =
+    member _.Name = name
     member _.Span = option.Name.Span
     member _.Values = Array.ofList option.Values
+    /// What it is given by names: `{'id': 'VARCHAR'}`.
+    member _.Fields = option.Fields |> List.map (fun (name, value) -> struct (name, value)) |> Array.ofList
+    /// What is wrong with it, behind its name, with a suggestion or null.
+    member _.Wrong(what: string, [<System.Runtime.InteropServices.Optional; System.Runtime.InteropServices.DefaultParameterValue(null: string)>] suggestion: string) = Kaminari.Samidare.Sql.SqlException($"{name} {what}", text, option.Name.Span, Option.ofObj suggestion)
+
+/// Files a text reads as a table: `'path'` or `read_csv('path', header := false)`. What the options mean is the reader's.
+[<Sealed>]
+type internal SqlFilesText(files: Kaminari.Samidare.Sql.SqlFiles, text: string) =
+    /// Where they stand in the text.
+    member _.Span = files.Span
+    /// The function's name in lower case; null for a path alone.
+    member _.Function = files.Function |> Option.map (fun name -> name.Text.ToLowerInvariant()) |> Option.toObj
+    member _.Paths = Array.ofList files.Paths
+    member _.Options = files.Options |> List.map (fun o -> SqlOptionText(o, o.Name.Text.ToLowerInvariant(), text)) |> Array.ofList
+    /// The same for the same files read alike.
+    member _.Key = Kaminari.Samidare.Sql.SqlFormat.files files
+    /// What is wrong at a place of the text, with a suggestion or null.
+    member _.Error(span: Kaminari.Samidare.Sql.SqlSpan, reason: string, suggestion: string) = Kaminari.Samidare.Sql.SqlException(reason, text, span, Option.ofObj suggestion)
+    /// The Arrow type a value names as CAST does: `DECIMAL(10, 2)`.
+    member this.TypeOf(value: Kaminari.Samidare.Sql.SqlOptionValue) : Apache.Arrow.Types.IArrowType =
+        let read =
+            try Kaminari.Samidare.Sql.SqlTypes.ofTypeName (Kaminari.Samidare.Sql.SqlParser.parseType value.Text)
+            with :? Kaminari.Samidare.Sql.SqlException -> None
+        match read |> Option.bind LogicalTypes.tryArrow with
+        | Some t -> t
+        | None -> raise (this.Error(value.Span, $"There is no type '{value.Text}'", "The types are those of CAST: INTEGER, BIGINT, DOUBLE, DECIMAL(10, 2), VARCHAR, DATE, TIMESTAMP, ..."))
+
+/// A query or a COPY as its text is read, before its names are looked up: the files it reads as tables are opened in between.
+[<Sealed>]
+type internal SqlStatementText(text: string, query: Kaminari.Samidare.Sql.SqlQuery, copy: Kaminari.Samidare.Sql.SqlCopy option, files: Kaminari.Samidare.Sql.SqlFiles list) =
+    member _.Text = text
+    member _.Query = query
+    member _.Copy = copy
+    member val Files = files |> List.map (fun f -> SqlFilesText(f, text)) |> Array.ofList
 
 /// A `COPY ... TO` read (SqlFrontend.Copy): the rows, the path, and the options, whose meaning is the writer's.
 [<Sealed>]
@@ -685,7 +719,7 @@ type internal SqlCopyStatement(rows: PlannedTable, copy: Kaminari.Samidare.Sql.S
     member _.Rows = rows
     member _.Path = copy.Path
     member _.PathSpan = copy.PathSpan
-    member _.Options = copy.Options |> List.map SqlCopyOptionText |> Array.ofList
+    member _.Options = copy.Options |> List.map (fun o -> SqlOptionText(o, o.Name.Text.ToUpperInvariant(), text)) |> Array.ofList
     /// What is wrong at a place of the text, with a suggestion or null.
     member _.Error(span: Kaminari.Samidare.Sql.SqlSpan, reason: string, suggestion: string) = Kaminari.Samidare.Sql.SqlException(reason, text, span, Option.ofObj suggestion)
 
@@ -702,29 +736,36 @@ type SqlFrontend =
         use _schemas = PlanSchemaCache.Enter()
         let sql =
             Kaminari.Samidare.Sql.SqlParser.parseQuery Kaminari.Samidare.Sql.SqlDialect.Standard text
-            |> Kaminari.Samidare.Sql.SqlQueries.translateParsed catalog backend.SupportsAssertions backend.RunsWindowFrames "" (fun _ -> None) (QueryPlans.optimizeRows false backend) text
+            |> Kaminari.Samidare.Sql.SqlQueries.translateParsed catalog backend.SupportsAssertions backend.RunsWindowFrames "" (fun _ -> None) (QueryPlans.optimizeRows false backend) (readOnlyDict []) text
         let struct (optimized, inOrder) = QueryPlans.optimize false backend sql.Sources sql.Plan
         struct (optimized, sql.Sources, inOrder))
 
-    /// A SQL query over the catalog's tables as a table of its rows: read, its names and types resolved, not optimized. Its `@name`s are `parameters`,
-    /// found ignoring case, and `holes` the places of an interpolated text with the values they stand for. `listTable` makes a table of one column of many
-    /// values given as a list (an array of string, int, int64 or DateOnly, or of their nullable forms), or null where it makes none.
-    /// Fails with SqlException where the text is not a query over these tables, or names a parameter not given, and with ArgumentException for a
-    /// parameter the text does not name, one given twice, or a value of a type SQL has none for.
-    static member Table
-        (catalog: Kaminari.Samidare.Sql.ISqlCatalog, backend: IQueryBackend, text: string, holes: Kaminari.Samidare.Sql.SqlHole array,
-         parameters: System.Collections.Generic.IReadOnlyList<struct (string * obj)>, listTable: System.Func<System.Array, ILogicalTableSource>) : PlannedTable =
-        SqlFrontend.TableOf(catalog, backend, text, listTable, fun () -> Kaminari.Samidare.Sql.SqlParameters.parse text holes parameters)
+    /// Reads the text of a query, or of a `COPY ... TO`: its names are not looked up yet. Its `@name`s are `parameters`, found ignoring case, and `holes` the
+    /// places of an interpolated text with the values they stand for. Fails with SqlException where the text is no such statement, or names a parameter not
+    /// given, and with ArgumentException for a parameter the text does not name, one given twice, or a value of a type SQL has none for.
+    static member internal Read
+        (text: string, isCopy: bool, holes: Kaminari.Samidare.Sql.SqlHole array, parameters: System.Collections.Generic.IReadOnlyList<struct (string * obj)>) : SqlStatementText =
+        Depth.guarded (fun () ->
+            if isCopy then
+                let copy, files = Kaminari.Samidare.Sql.SqlParameters.parseCopy text holes parameters
+                SqlStatementText(text, copy.Query, Some copy, files)
+            else
+                let query, files = Kaminari.Samidare.Sql.SqlParameters.parse text holes parameters
+                SqlStatementText(text, query, None, files))
 
-    /// A `COPY ... TO` over the catalog's tables: its rows as `Table` has a query's, where they go and the options written. Fails as `Table` does, also for a text that is no COPY.
+    /// The rows of a `COPY ... TO`, where they go and the options written; otherwise as `Table`.
     static member internal Copy
-        (catalog: Kaminari.Samidare.Sql.ISqlCatalog, backend: IQueryBackend, text: string, holes: Kaminari.Samidare.Sql.SqlHole array,
-         parameters: System.Collections.Generic.IReadOnlyList<struct (string * obj)>, listTable: System.Func<System.Array, ILogicalTableSource>) : SqlCopyStatement =
-        let copy = Depth.guarded (fun () -> Kaminari.Samidare.Sql.SqlParameters.parseCopy text holes parameters)
-        SqlCopyStatement(SqlFrontend.TableOf(catalog, backend, text, listTable, fun () -> copy.Query), copy, text)
+        (catalog: Kaminari.Samidare.Sql.ISqlCatalog, backend: IQueryBackend, statement: SqlStatementText, files: ILogicalTableSource array,
+         listTable: System.Func<System.Array, ILogicalTableSource>) : SqlCopyStatement =
+        SqlCopyStatement(SqlFrontend.Table(catalog, backend, statement, files, listTable), statement.Copy.Value, statement.Text)
 
-    static member private TableOf
-        (catalog: Kaminari.Samidare.Sql.ISqlCatalog, backend: IQueryBackend, text: string, listTable: System.Func<System.Array, ILogicalTableSource>, parse: unit -> Kaminari.Samidare.Sql.SqlQuery) : PlannedTable =
+    /// A SQL query over the catalog's tables as a table of its rows: its names and types resolved, not optimized. `files` are the statement's, opened, in
+    /// their order. `listTable` makes a table of one column of many values given as a list (an array of string, int, int64 or DateOnly, or of their nullable
+    /// forms), or null where it makes none. Fails with SqlException where the text is not a query over these tables.
+    static member internal Table
+        (catalog: Kaminari.Samidare.Sql.ISqlCatalog, backend: IQueryBackend, statement: SqlStatementText, files: ILogicalTableSource array,
+         listTable: System.Func<System.Array, ILogicalTableSource>) : PlannedTable =
+        let opened = Seq.map2 (fun (read: SqlFilesText) table -> read.Span.Start, table) statement.Files files |> readOnlyDict
         let marker = $"{System.Threading.Interlocked.Increment(&QueryPlans.translations)}."
         let tableOf (list: Kaminari.Samidare.Sql.SqlListParameter) =
             if list.Values.Length < Kaminari.Samidare.Sql.SqlParameters.LongList then None
@@ -735,8 +776,8 @@ type SqlFrontend =
         Depth.guarded (fun () ->
         use _schemas = PlanSchemaCache.Enter()
         let sql =
-            parse ()
-            |> Kaminari.Samidare.Sql.SqlQueries.translateParsed catalog backend.SupportsAssertions backend.RunsWindowFrames marker tableOf (QueryPlans.optimizeRows false backend) text
+            statement.Query
+            |> Kaminari.Samidare.Sql.SqlQueries.translateParsed catalog backend.SupportsAssertions backend.RunsWindowFrames marker tableOf (QueryPlans.optimizeRows false backend) opened statement.Text
         PlannedTables.table "query" { Fields = sql.Columns |> List.map (fun (name, t) -> { Name = name; DataType = t; Nullable = true }) } sql.Plan sql.Sources)
 
     /// The order a text says as an ORDER BY's items, each a column of `schema` alone.

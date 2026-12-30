@@ -2,6 +2,10 @@ namespace Kaminari.Samidare.Sql
 
 open System
 
+module internal SqlOptionValues =
+    /// A value given beside the text, as the text an option takes.
+    let textOf (value: Kaminari.Samidare.IR.LiteralValue) = Convert.ToString(value.BoxedValue, Globalization.CultureInfo.InvariantCulture)
+
 /// Reads SQL text into the syntax tree (SqlAst.fs): recursive descent for queries, precedence climbing for
 /// expressions. It checks the grammar only; names, types and meaning are the binder's.
 ///
@@ -16,6 +20,12 @@ module internal SqlParser =
           "LEFT"; "RIGHT"; "INNER"; "OUTER"; "CROSS"; "ON"; "USING"; "AS"; "AND"; "OR"; "NOT"; "IN"; "BETWEEN"; "LIKE"
           "CASE"; "WHEN"; "THEN"; "ELSE"; "END"; "DISTINCT"; "WITH"; "OVER"; "PARTITION"; "ROLLUP"; "EXISTS"; "NULLS"
           "OFFSET"; "FETCH"; "CAST"; "DESC"; "ASC" ]
+
+    /// The functions of FROM that read files.
+    let private fileFunctions =
+        System.Collections.Frozen.FrozenSet.ToFrozenSet(
+            [ "read_parquet"; "parquet_scan"; "read_csv"; "read_csv_auto"; "read_json"; "read_json_auto"; "read_ndjson"; "read_ndjson_auto"; "read_arrow"; "read_ipc"; "read_feather"; "read_avro"; "read_orc" ],
+            StringComparer.OrdinalIgnoreCase)
 
     /// The edit distance of two words, ignoring case (insertions, deletions, substitutions, adjacent swaps).
     let private distance (a: string) (b: string) =
@@ -54,6 +64,11 @@ module internal SqlParser =
         let mutable lastImplicitAlias = -1
         /// Whether a query starts at a token position, once read (nested `((SELECT` would be read again per level).
         let startsQuery = System.Collections.Generic.Dictionary<int, bool>()
+        /// The files read as tables, by where they stand (a text tried as a query may be read twice).
+        let files = System.Collections.Generic.SortedDictionary<int, SqlFiles>()
+
+        /// The files the text reads as tables, in order.
+        member _.Files : SqlFiles list = List.ofSeq files.Values
 
         member _.Peek = tokens.[pos]
         member _.PeekAt(k: int) = tokens.[min (pos + k) (tokens.Length - 1)]
@@ -365,7 +380,7 @@ module internal SqlParser =
         member this.StartsTable(ahead: int) = this.IsWord("TABLE", ahead) && this.AtName(ahead + 1)
 
         /// Whether UNPIVOT comes `ahead` as the first word of a statement: a table follows (the word alone is a name).
-        member this.StartsUnpivot(ahead: int) = this.IsWord("UNPIVOT", ahead) && (this.AtName(ahead + 1) || this.IsSymbol("(", ahead + 1))
+        member this.StartsUnpivot(ahead: int) = this.IsWord("UNPIVOT", ahead) && (this.AtName(ahead + 1) || this.PeekAt(ahead + 1).Kind = SqlTokenKind.String || this.IsSymbol("(", ahead + 1))
 
         /// Whether UNPIVOT comes next behind a table: what it takes apart follows, in parentheses.
         member this.AtUnpivot() =
@@ -398,7 +413,7 @@ module internal SqlParser =
                   GroupBy = []; Having = None; Windows = []; Qualify = None; Span = table.Span }
 
         /// Whether PIVOT comes `ahead` as the first word of a statement: a table follows (the word alone is a name).
-        member this.StartsPivot(ahead: int) = this.IsWord("PIVOT", ahead) && (this.AtName(ahead + 1) || this.IsSymbol("(", ahead + 1))
+        member this.StartsPivot(ahead: int) = this.IsWord("PIVOT", ahead) && (this.AtName(ahead + 1) || this.PeekAt(ahead + 1).Kind = SqlTokenKind.String || this.IsSymbol("(", ahead + 1))
 
         /// Whether PIVOT comes next behind a table: what it makes follows, in parentheses.
         member this.AtPivot() = this.IsWord "PIVOT" && this.IsSymbol("(", 1)
@@ -774,12 +789,77 @@ module internal SqlParser =
                 let ordinality = this.WithOrdinality()
                 let alias = this.Alias "for a series"
                 SqlTableRef.Series({ series with Ordinality = ordinality }, alias, this.SpanFrom start)
+            elif not dialect.IsSpark && this.Peek.Kind = SqlTokenKind.String then
+                let path = this.CopyValue "The path"
+                this.FilesAs({ Function = None; Paths = [ path ]; Options = []; Span = path.Span }, start)
+            elif not dialect.IsSpark && this.Peek.Kind = SqlTokenKind.Parameter then
+                this.Fail($"Expected a name for a table, found {this.Describe this.Peek}", this.Peek.Span,
+                    $"What is given beside the text is a value, never a name: write the table's in the text. The path of a file goes to a function: read_parquet({this.Written this.Peek}).")
+            elif not dialect.IsSpark && this.Peek.Kind = SqlTokenKind.Word && this.IsSymbol("(", 1) && fileFunctions.Contains this.Peek.Text then
+                let read = this.FileFunction()
+                this.FilesAs(read, start)
             else
                 let name = this.Name "for a table"
                 if this.IsSymbol "(" then
-                    this.Fail("Table functions are not supported", this.Peek.Span, "Besides range(...), generate_series(...) and UNNEST(...).")
+                    this.Fail("Table functions are not supported", this.Peek.Span, "Besides range(...), generate_series(...), UNNEST(...), and those that read files: read_parquet(...), read_csv(...), read_json(...), read_arrow(...), read_avro(...), read_orc(...).")
                 let alias = this.Alias "for a table"
                 SqlTableRef.Table(name, alias, this.SpanFrom start)
+
+        member this.FilesAs(read: SqlFiles, start: int) : SqlTableRef =
+            files.[read.Span.Start] <- read
+            let alias = this.Alias "for the rows of files"
+            SqlTableRef.Files(read, alias, this.SpanFrom start)
+
+        /// `read_csv('path', header := false, nullstr := ['', 'NA'], types := {'id': 'VARCHAR'})`: the path or a list of them, and options by name (`:=` or `=`).
+        member this.FileFunction() : SqlFiles =
+            let token = this.Advance()
+            let name = { Text = token.Text; Quoted = false; Span = token.Span }
+            let paths, options =
+                this.Parenthesized(fun () ->
+                    let paths = this.OptionValues "The path"
+                    let options = ResizeArray<SqlOption>()
+                    while this.AcceptSymbol "," do
+                        let option = this.Peek
+                        if option.Kind <> SqlTokenKind.Word || not (this.IsSymbol(":=", 1) || this.IsSymbol("=", 1)) then
+                            this.Fail($"Expected an option of {name.Text}() as name := value, found {this.Describe option}", option.Span, $"Several paths are one list: {name.Text}(['a', 'b']).")
+                        this.Advance() |> ignore
+                        this.Advance() |> ignore
+                        let named = { Text = option.Text; Quoted = false; Span = option.Span }
+                        if this.AcceptSymbol "{" then
+                            let field () =
+                                let key = this.Peek
+                                if key.Kind <> SqlTokenKind.String && key.Kind <> SqlTokenKind.Word && key.Kind <> SqlTokenKind.QuotedIdentifier then this.Expected("a column's name", $"in {option.Text}")
+                                this.Advance() |> ignore
+                                this.ExpectSymbol(":", "behind a column's name")
+                                { Text = key.Text; Quoted = true; Span = key.Span }, this.CopyValue option.Text
+                            let fields = this.CommaList field
+                            this.ExpectSymbol("}", $"to close {option.Text}")
+                            options.Add { Name = named; Values = []; Fields = fields }
+                        else options.Add { Name = named; Values = this.OptionValues option.Text; Fields = [] }
+                    paths, List.ofSeq options)
+            { Function = Some name; Paths = paths; Options = options; Span = this.SpanFrom name.Span.Start }
+
+        /// A value, or a list of them: `'a'`, `['a', 'b']`, `('a', 'b')`, `@paths`.
+        member this.OptionValues(what: string) : SqlOptionValue list =
+            if this.IsSymbol "[" then
+                this.Advance() |> ignore
+                let values = if this.IsSymbol "]" then [] else this.CommaList(fun () -> this.CopyValue what)
+                this.ExpectSymbol("]", "to close the list")
+                values
+            elif this.IsSymbol "(" then this.Parenthesized(fun () -> this.CommaList(fun () -> this.CopyValue what))
+            else
+                match this.Peek.Kind with
+                | SqlTokenKind.Parameter ->
+                    match parameter this.Peek with
+                    | SqlExprKind.ListParameter list ->
+                        let span = this.Advance().Span
+                        list.Literals
+                        |> List.map (function
+                            | SqlLiteral.String s -> { Text = s; IsQuotedName = false; Span = span }
+                            | SqlLiteral.Parameter(_, value) -> { Text = SqlOptionValues.textOf value; IsQuotedName = false; Span = span }
+                            | _ -> this.Fail($"{what} is a text, not a null", span))
+                    | _ -> [ this.CopyValue what ]
+                | _ -> [ this.CopyValue what ]
 
         // ------------------------------------------------------------------------------------------------------
         // Expressions
@@ -1619,7 +1699,7 @@ module internal SqlParser =
         // ------------------------------------------------------------------------------------------------------
 
         /// A text of COPY's own: written out, or a value given beside the statement.
-        member this.CopyValue(what: string) : SqlCopyValue =
+        member this.CopyValue(what: string) : SqlOptionValue =
             let token = this.Peek
             let given (text: string) quoted = { Text = text; IsQuotedName = quoted; Span = this.SpanFrom token.Span.Start }
             match token.Kind with
@@ -1637,7 +1717,7 @@ module internal SqlParser =
                 match parameter token with
                 | SqlExprKind.Literal(SqlLiteral.String s) -> given s false
                 | SqlExprKind.Literal(SqlLiteral.Boolean b) -> given (if b then "true" else "false") false
-                | SqlExprKind.Literal(SqlLiteral.Parameter(_, value)) -> given (Convert.ToString(value.BoxedValue, Globalization.CultureInfo.InvariantCulture)) false
+                | SqlExprKind.Literal(SqlLiteral.Parameter(_, value)) -> given (SqlOptionValues.textOf value) false
                 | _ -> this.Fail($"{what} is one value, not a list or a null", token.Span)
             | _ -> this.Expected("a value", $"for {what}")
 
@@ -1689,7 +1769,7 @@ module internal SqlParser =
                                 if this.IsSymbol "," || this.IsSymbol ")" then []
                                 elif this.IsSymbol "(" then this.Parenthesized(fun () -> this.CommaList(fun () -> this.CopyValue what))
                                 else [ this.CopyValue what ]
-                            { Name = { Text = name.Text; Quoted = false; Span = name.Span }; Values = values }))
+                            { Name = { Text = name.Text; Quoted = false; Span = name.Span }; Values = values; Fields = [] }))
                 else []
             { Query = query; Path = path.Text; PathSpan = path.Span; Options = options }
 
@@ -1717,20 +1797,27 @@ module internal SqlParser =
         p.Finish "query"
         query
 
-    /// Reads a query whose `@name`s and `holes` stand for the literals and the lists `parameter` gives for them.
-    let parseQueryWith (holes: SqlSpan array) (parameter: SqlToken -> SqlExprKind) (text: string) : SqlQuery =
+    /// Reads a query whose `@name`s and `holes` stand for the literals and the lists `parameter` gives for them, and the files it reads.
+    let parseQueryWith (holes: SqlSpan array) (parameter: SqlToken -> SqlExprKind) (text: string) : SqlQuery * SqlFiles list =
         let p = parserWith holes SqlDialect.Standard text parameter
         p.RefuseCopy()
         let query = p.Query()
         p.Finish "query"
-        query
+        query, p.Files
 
     /// Reads a COPY statement, its parameters and holes as those of a query.
-    let parseCopyWith (holes: SqlSpan array) (parameter: SqlToken -> SqlExprKind) (text: string) : SqlCopy =
+    let parseCopyWith (holes: SqlSpan array) (parameter: SqlToken -> SqlExprKind) (text: string) : SqlCopy * SqlFiles list =
         let p = parserWith holes SqlDialect.Standard text parameter
         let copy = p.Copy()
         p.Finish "statement"
-        copy
+        copy, p.Files
+
+    /// Reads a type's name alone.
+    let parseType (text: string) : SqlTypeName =
+        let p = parser SqlDialect.Standard text
+        let read = p.TypeName()
+        p.Finish "type"
+        read
 
     /// Reads the items of an ORDER BY alone.
     let parseOrder (text: string) : SqlOrderItem list =

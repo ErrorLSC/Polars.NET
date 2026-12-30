@@ -44,6 +44,12 @@ public sealed class SqlCatalog
         }
     }
 
+    /// <summary>
+    /// Whether the text of a query may name files itself: <c>SELECT * FROM 'sales/*.parquet'</c>, <c>FROM read_csv('sales.csv', delim := ';')</c>. False unless said: whoever writes the text then
+    /// reads what the program may read, which the program alone knows to be right. No text changes it. What <see cref="Execute(string, ReadOnlySpan{ValueTuple{string, object}})"/> writes does not ask for it, what it reads does.
+    /// </summary>
+    public bool AllowFileReads { get; init; }
+
     /// <summary>Adds files (<c>Query.ScanParquet(path)</c>) or a SQL query (<c>catalog.Query(sql)</c>) as a table.</summary>
     /// <param name="name">The table's name, found in any case.</param>
     /// <param name="query">Its rows.</param>
@@ -105,6 +111,18 @@ public sealed class SqlCatalog
     }
 
     /// <summary>
+    /// The same, waiting for the files the text itself names (<see cref="AllowFileReads"/>) without holding a thread: their list and what tells their columns is read here. A query over the catalog's tables alone reads nothing yet.
+    /// </summary>
+    /// <inheritdoc cref="Query(string, ReadOnlySpan{ValueTuple{string, object}})"/>
+    public Task<Query> QueryAsync(string sql, params ReadOnlySpan<(string Name, object? Value)> parameters) => QueryAsync(sql, CancellationToken.None, parameters);
+
+    /// <inheritdoc cref="QueryAsync(string, ReadOnlySpan{ValueTuple{string, object}})"/>
+    public Task<Query> QueryAsync(string sql, CancellationToken cancellationToken, params ReadOnlySpan<(string Name, object? Value)> parameters) => QueryAsync(Read(sql, false, [], parameters), true, cancellationToken).AsTask();
+
+    /// <inheritdoc cref="QueryAsync(string, ReadOnlySpan{ValueTuple{string, object}})"/>
+    public Task<Query> QueryAsync(SqlInterpolatedStringHandler sql, CancellationToken cancellationToken = default) => QueryAsync(Read(sql.Text, false, sql.Holes, []), true, cancellationToken).AsTask();
+
+    /// <summary>
     /// A query written as an interpolated text, whose values are parameters: <c>catalog.Query($"SELECT * FROM sales WHERE day >= {day} AND shop IN {shops}")</c>. None of them is ever read as SQL, so a value stands
     /// where a value may: not for the name of a table or a column, nor inside quotes. A text kept in a <see cref="string"/> first is a text like any other, its values put into it.
     /// </summary>
@@ -129,6 +147,14 @@ public sealed class SqlCatalog
         return Query(read.Text, read.Holes, []);
     }
 
+    /// <inheritdoc cref="QueryInterpolated"/>
+    public Task<Query> QueryInterpolatedAsync(FormattableString sql, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(sql);
+        SqlInterpolatedStringHandler read = SqlInterpolatedStringHandler.Of(sql);
+        return QueryAsync(Read(read.Text, false, read.Holes, []), true, cancellationToken).AsTask();
+    }
+
     /// <summary>
     /// Runs a statement that writes files, <c>COPY table | (query) TO 'path' (options)</c>, there and then:
     /// <c>catalog.Execute("COPY (SELECT * FROM sales WHERE paid) TO 'paid.parquet' (COMPRESSION zstd)")</c>. The format is the path's extension, or <c>FORMAT</c>: PARQUET, CSV, JSON, ARROW, AVRO, XLSX.
@@ -142,20 +168,20 @@ public sealed class SqlCatalog
     /// <exception cref="ArgumentException">A parameter is not in the text, given twice, or of a type SQL has no value of.</exception>
     /// <exception cref="NotSupportedException">A column the format has no place for, or a query the engine does not run as a whole. Nothing was read or written.</exception>
     /// <exception cref="IOException">Files are there already.</exception>
-    public long Execute(string sql, params ReadOnlySpan<(string Name, object? Value)> parameters) => DualMode.Sync(Copy(sql, [], parameters).RunAsync(async: false, CancellationToken.None));
+    public long Execute(string sql, params ReadOnlySpan<(string Name, object? Value)> parameters) => DualMode.Sync(CopyAsync(Read(sql, true, [], parameters), false, CancellationToken.None));
 
     /// <summary>The same, written as an interpolated text whose values are parameters: <c>catalog.Execute($"COPY (SELECT * FROM sales WHERE day = {day}) TO {path}")</c>.</summary>
     /// <inheritdoc cref="Execute(string, ReadOnlySpan{ValueTuple{string, object}})"/>
-    public long Execute(SqlInterpolatedStringHandler sql, params ReadOnlySpan<(string Name, object? Value)> parameters) => DualMode.Sync(Copy(sql.Text, sql.Holes, parameters).RunAsync(async: false, CancellationToken.None));
+    public long Execute(SqlInterpolatedStringHandler sql, params ReadOnlySpan<(string Name, object? Value)> parameters) => DualMode.Sync(CopyAsync(Read(sql.Text, true, sql.Holes, parameters), false, CancellationToken.None));
 
     /// <inheritdoc cref="Execute(string, ReadOnlySpan{ValueTuple{string, object}})"/>
     public Task<long> ExecuteAsync(string sql, params ReadOnlySpan<(string Name, object? Value)> parameters) => ExecuteAsync(sql, CancellationToken.None, parameters);
 
     /// <inheritdoc cref="Execute(string, ReadOnlySpan{ValueTuple{string, object}})"/>
-    public Task<long> ExecuteAsync(string sql, CancellationToken cancellationToken, params ReadOnlySpan<(string Name, object? Value)> parameters) => RunAsync(Copy(sql, [], parameters), cancellationToken);
+    public Task<long> ExecuteAsync(string sql, CancellationToken cancellationToken, params ReadOnlySpan<(string Name, object? Value)> parameters) => CopyAsync(Read(sql, true, [], parameters), true, cancellationToken).AsTask();
 
     /// <inheritdoc cref="Execute(SqlInterpolatedStringHandler, ReadOnlySpan{ValueTuple{string, object}})"/>
-    public Task<long> ExecuteAsync(SqlInterpolatedStringHandler sql, CancellationToken cancellationToken = default) => RunAsync(Copy(sql.Text, sql.Holes, []), cancellationToken);
+    public Task<long> ExecuteAsync(SqlInterpolatedStringHandler sql, CancellationToken cancellationToken = default) => CopyAsync(Read(sql.Text, true, sql.Holes, []), true, cancellationToken).AsTask();
 
     /// <summary>The interpolated form for F# (see <see cref="QueryInterpolated"/>): <c>catalog.ExecuteInterpolated($"COPY sales TO {path}")</c>.</summary>
     /// <inheritdoc cref="Execute(string, ReadOnlySpan{ValueTuple{string, object}})"/>
@@ -163,7 +189,7 @@ public sealed class SqlCatalog
     {
         ArgumentNullException.ThrowIfNull(sql);
         SqlInterpolatedStringHandler read = SqlInterpolatedStringHandler.Of(sql);
-        return DualMode.Sync(Copy(read.Text, read.Holes, []).RunAsync(async: false, CancellationToken.None));
+        return DualMode.Sync(CopyAsync(Read(read.Text, true, read.Holes, []), false, CancellationToken.None));
     }
 
     /// <inheritdoc cref="ExecuteInterpolated"/>
@@ -171,19 +197,47 @@ public sealed class SqlCatalog
     {
         ArgumentNullException.ThrowIfNull(sql);
         SqlInterpolatedStringHandler read = SqlInterpolatedStringHandler.Of(sql);
-        return RunAsync(Copy(read.Text, read.Holes, []), cancellationToken);
+        return CopyAsync(Read(read.Text, true, read.Holes, []), true, cancellationToken).AsTask();
     }
 
-    private static async Task<long> RunAsync(CopyRun copy, CancellationToken cancellationToken) => await copy.RunAsync(async: true, cancellationToken).ConfigureAwait(false);
-
-    private CopyRun Copy(string text, Kernel.SqlHole[] holes, ReadOnlySpan<(string Name, object? Value)> parameters)
+    private static SqlStatementText Read(string text, bool isCopy, Kernel.SqlHole[] holes, ReadOnlySpan<(string Name, object? Value)> parameters)
     {
         ArgumentNullException.ThrowIfNull(text);
-        return new(SqlFrontend.Copy(_tables, EngineBackend.Instance, text, holes, parameters.ToArray()!, ListTable));
+        return SqlFrontend.Read(text, isCopy, holes, parameters.ToArray()!);
     }
 
-    private Query Query(string text, Kernel.SqlHole[] holes, ReadOnlySpan<(string Name, object? Value)> parameters) =>
-        new(SqlFrontend.Table(_tables, EngineBackend.Instance, text, holes, parameters.ToArray()!, ListTable));
+    private Query Query(string text, Kernel.SqlHole[] holes, ReadOnlySpan<(string Name, object? Value)> parameters) => DualMode.Sync(QueryAsync(Read(text, false, holes, parameters), false, CancellationToken.None));
+
+    private async ValueTask<Query> QueryAsync(SqlStatementText statement, bool async, CancellationToken cancellationToken) =>
+        new(SqlFrontend.Table(_tables, EngineBackend.Instance, statement, await OpenAsync(statement, async, cancellationToken).ConfigureAwait(false), ListTable));
+
+    private async ValueTask<long> CopyAsync(SqlStatementText statement, bool async, CancellationToken cancellationToken)
+    {
+        ILogicalTableSource[] files = await OpenAsync(statement, async, cancellationToken).ConfigureAwait(false);
+        return await new CopyRun(SqlFrontend.Copy(_tables, EngineBackend.Instance, statement, files, ListTable)).RunAsync(async, cancellationToken).ConfigureAwait(false);
+    }
+
+    // The files a text names, opened: all of them are understood before the first is looked for, and those read alike are opened once.
+    private async ValueTask<ILogicalTableSource[]> OpenAsync(SqlStatementText statement, bool async, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (statement.Files is not [var first, ..]) return [];
+        if (!AllowFileReads)
+        {
+            throw first.Error(first.Span, "This catalog does not let the text of a query name files",
+                "The program does, where it trusts whoever writes the text with every file it may read: new SqlCatalog { AllowFileReads = true }. Or it adds the file as a table: catalog.Add(\"sales\", Query.ScanParquet(path)).");
+        }
+        FileRead[] reads = [.. statement.Files.Select(static f => new FileRead(f))];
+        Dictionary<string, ILogicalTableSource> opened = [];
+        ILogicalTableSource[] tables = new ILogicalTableSource[reads.Length];
+        for (int i = 0; i < reads.Length; i++)
+        {
+            string key = statement.Files[i].Key;
+            if (!opened.TryGetValue(key, out ILogicalTableSource? table)) opened.Add(key, table = await reads[i].OpenAsync(async, cancellationToken).ConfigureAwait(false));
+            tables[i] = table;
+        }
+        return tables;
+    }
 
     // The table of a list's values. (Each type by name: code for one is made at compile time, which Native AOT needs.)
     [UnconditionalSuppressMessage("AOT", "IL3050", Justification = "Of the members a type of rows keeps, those of a Guid name an enum of its own, whose values nothing asks for.")]

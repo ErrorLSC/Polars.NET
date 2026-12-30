@@ -133,6 +133,25 @@ type internal SqlFrameUnit =
     | Range
     | Groups
 
+/// What an option (of COPY, of a function that reads files) is given: a word, a quoted name, a text, a number or a parameter, as its text.
+type internal SqlOptionValue =
+    { Text: string
+      IsQuotedName: bool
+      Span: SqlSpan }
+
+/// `name := value`, `name := [value, ...]` or `name := {'field': value, ...}`; in COPY `NAME`, `NAME value` or `NAME (value, ...)`.
+type internal SqlOption =
+    { Name: SqlIdentifier
+      Values: SqlOptionValue list
+      Fields: (SqlIdentifier * SqlOptionValue) list }
+
+/// Files read as a table: `'path'` (no function), or `read_csv('path', header := false)`. Which files and what the options are is for whoever reads them.
+type internal SqlFiles =
+    { Function: SqlIdentifier option
+      Paths: SqlOptionValue list
+      Options: SqlOption list
+      Span: SqlSpan }
+
 type internal SqlExpr =
     { Kind: SqlExprKind
       Span: SqlSpan }
@@ -378,6 +397,8 @@ and internal SqlPivot =
 
 and [<RequireQualifiedAccess>] internal SqlTableRef =
     | Table of name: SqlName * alias: SqlTableAlias option * span: SqlSpan
+    /// `'sales/*.parquet' [AS] alias`, `read_csv(...) [AS] alias`.
+    | Files of SqlFiles * alias: SqlTableAlias option * span: SqlSpan
     /// `(query) [AS] alias`; the alias may be left out (an extension).
     | Derived of SqlQuery * alias: SqlTableAlias option * span: SqlSpan
     /// `LATERAL (query) [AS] alias`: evaluated for each row of the FROM items to its left, whose columns it reads. CROSS
@@ -399,6 +420,7 @@ and [<RequireQualifiedAccess>] internal SqlTableRef =
     member this.Span =
         match this with
         | Table(_, _, span)
+        | Files(_, _, span)
         | Derived(_, _, span)
         | Lateral(_, _, span)
         | Unnest(_, _, _, span)
@@ -407,20 +429,9 @@ and [<RequireQualifiedAccess>] internal SqlTableRef =
         | Series(_, _, span)
         | Join(_, _, _, _, span) -> span
 
-/// What an option of COPY is given: a word, a quoted name, a text, a number or a parameter, as its text.
-type internal SqlCopyValue =
-    { Text: string
-      IsQuotedName: bool
-      Span: SqlSpan }
-
-/// `NAME`, `NAME value` or `NAME (value, ...)`.
-type internal SqlCopyOption =
-    { Name: SqlIdentifier
-      Values: SqlCopyValue list }
-
 /// `COPY table [(columns)] | (query) TO 'path' [[WITH] (options)]`: a query's rows written to files. What the options are is for whoever writes.
 type internal SqlCopy =
     { Query: SqlQuery
       Path: string
       PathSpan: SqlSpan
-      Options: SqlCopyOption list }
+      Options: SqlOption list }

@@ -61,14 +61,26 @@ module internal SqlFormat =
         | SqlSetOp.Intersect -> "INTERSECT"
         | SqlSetOp.Except -> "EXCEPT"
 
+    let private join (separator: string) (items: string list) = String.Join(separator, items)
+
+    /// Files read as a table: the same text for the same files read alike.
+    let files (read: SqlFiles) =
+        let list (values: SqlOptionValue list) = "[" + (values |> List.map (fun v -> quote v.Text) |> join ", ") + "]"
+        match read.Function, read.Paths with
+        | None, path :: _ -> quote path.Text
+        | _ ->
+            let option (o: SqlOption) =
+                let value = if o.Fields.IsEmpty then list o.Values else "{" + (o.Fields |> List.map (fun (n, v) -> quote n.Text + ": " + quote v.Text) |> join ", ") + "}"
+                o.Name.Text.ToLowerInvariant() + " := " + value
+            let name = match read.Function with Some name -> name.Text.ToLowerInvariant() | None -> ""
+            name + "(" + (list read.Paths :: List.map option read.Options |> join ", ") + ")"
+
     let rec private typeName (t: SqlTypeName) =
         if t.Name = "ARRAY" && t.Arguments.Length = 1 then typeName t.Arguments.Head + "[" + (t.Parameters |> List.map string |> String.concat "") + "]"
         elif not t.Fields.IsEmpty then t.Name + "(" + (List.map2 (fun f part -> name f + " " + typeName part) t.Fields t.Arguments |> String.concat ", ") + ")"
         elif not t.Arguments.IsEmpty then t.Name + "(" + (t.Arguments |> List.map typeName |> String.concat ", ") + ")"
         elif t.Parameters.IsEmpty then t.Name
         else t.Name + "(" + (t.Parameters |> List.map string |> String.concat ", ") + ")"
-
-    let private join (separator: string) (items: string list) = String.Join(separator, items)
 
     let private not' (negated: bool) = if negated then "NOT " else ""
 
@@ -205,6 +217,7 @@ module internal SqlFormat =
         Kaminari.Samidare.IR.Depth.check ()
         match t with
         | SqlTableRef.Table(parts, a, _) -> qualified parts + alias a
+        | SqlTableRef.Files(read, a, _) -> files read + alias a
         | SqlTableRef.Derived(q, a, _) -> "(" + query q + ")" + alias a
         | SqlTableRef.Lateral(q, a, _) -> "LATERAL (" + query q + ")" + alias a
         | SqlTableRef.Unnest(e, ordinality, a, _) -> "UNNEST(" + (e |> List.map expression |> join ", ") + ")" + (if ordinality then " WITH ORDINALITY" else "") + alias a

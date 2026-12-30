@@ -100,46 +100,46 @@ internal static class FileTables
 
     // The same files as a table of all their columns, as they are.
 
-    public static async ValueTask<IBatchSource> ParquetAsync(string path, ParquetDatasetOptions? options, bool async, CancellationToken cancellationToken)
+    public static async ValueTask<IBatchSource> ParquetAsync(FilePaths paths, ParquetDatasetOptions? options, bool async, CancellationToken cancellationToken)
     {
         options = (options ?? new()) with { Given = [] };
-        ParquetDataset dataset = async ? await ParquetDataset.OpenAsync(path, options, cancellationToken).ConfigureAwait(false) : ParquetDataset.Open(path, options);
-        return new ParquetBatchSource(NameOf(path), dataset);
+        ParquetDataset dataset = async ? await ParquetDataset.OpenAsync(paths.All, options, cancellationToken).ConfigureAwait(false) : ParquetDataset.Open(paths.All, options);
+        return new ParquetBatchSource(NameOf(paths.All[0]), dataset);
     }
 
-    public static async ValueTask<IBatchSource> CsvAsync(string path, CsvDatasetOptions? options, bool async, CancellationToken cancellationToken)
+    public static async ValueTask<IBatchSource> CsvAsync(FilePaths paths, CsvDatasetOptions? options, bool async, CancellationToken cancellationToken)
     {
         options = (options ?? new()) with { Given = [] };
-        CsvDataset dataset = async ? await CsvDataset.OpenAsync(path, options, cancellationToken).ConfigureAwait(false) : CsvDataset.Open(path, options);
-        return ReaderBatchSource.Of(NameOf(path), dataset);
+        CsvDataset dataset = async ? await CsvDataset.OpenAsync(paths.All, options, cancellationToken).ConfigureAwait(false) : CsvDataset.Open(paths.All, options);
+        return ReaderBatchSource.Of(NameOf(paths.All[0]), dataset);
     }
 
-    public static async ValueTask<IBatchSource> JsonAsync(string path, JsonDatasetOptions? options, bool async, CancellationToken cancellationToken)
+    public static async ValueTask<IBatchSource> JsonAsync(FilePaths paths, JsonDatasetOptions? options, bool async, CancellationToken cancellationToken)
     {
         options = (options ?? new()) with { Given = [] };
-        JsonDataset dataset = async ? await JsonDataset.OpenAsync(path, options, cancellationToken).ConfigureAwait(false) : JsonDataset.Open(path, options);
-        return ReaderBatchSource.Of(NameOf(path), dataset);
+        JsonDataset dataset = async ? await JsonDataset.OpenAsync(paths.All, options, cancellationToken).ConfigureAwait(false) : JsonDataset.Open(paths.All, options);
+        return ReaderBatchSource.Of(NameOf(paths.All[0]), dataset);
     }
 
-    public static async ValueTask<IBatchSource> IpcAsync(string path, IpcDatasetOptions? options, bool async, CancellationToken cancellationToken)
+    public static async ValueTask<IBatchSource> IpcAsync(FilePaths paths, IpcDatasetOptions? options, bool async, CancellationToken cancellationToken)
     {
         options = (options ?? new()) with { Given = [] };
-        IpcDataset dataset = async ? await IpcDataset.OpenAsync(path, options, cancellationToken).ConfigureAwait(false) : IpcDataset.Open(path, options);
-        return ReaderBatchSource.Of(NameOf(path), dataset);
+        IpcDataset dataset = async ? await IpcDataset.OpenAsync(paths.All, options, cancellationToken).ConfigureAwait(false) : IpcDataset.Open(paths.All, options);
+        return ReaderBatchSource.Of(NameOf(paths.All[0]), dataset);
     }
 
-    public static async ValueTask<IBatchSource> OrcAsync(string path, OrcDatasetOptions? options, bool async, CancellationToken cancellationToken)
+    public static async ValueTask<IBatchSource> OrcAsync(FilePaths paths, OrcDatasetOptions? options, bool async, CancellationToken cancellationToken)
     {
         options = (options ?? new()) with { Given = [] };
-        OrcDataset dataset = async ? await OrcDataset.OpenAsync(path, options, cancellationToken).ConfigureAwait(false) : OrcDataset.Open(path, options);
-        return ReaderBatchSource.Of(NameOf(path), dataset);
+        OrcDataset dataset = async ? await OrcDataset.OpenAsync(paths.All, options, cancellationToken).ConfigureAwait(false) : OrcDataset.Open(paths.All, options);
+        return ReaderBatchSource.Of(NameOf(paths.All[0]), dataset);
     }
 
-    public static async ValueTask<IBatchSource> AvroAsync(string path, AvroDatasetOptions? options, bool async, CancellationToken cancellationToken)
+    public static async ValueTask<IBatchSource> AvroAsync(FilePaths paths, AvroDatasetOptions? options, bool async, CancellationToken cancellationToken)
     {
         options = (options ?? new()) with { Given = [] };
-        AvroDataset dataset = async ? await AvroDataset.OpenAsync(path, options, cancellationToken).ConfigureAwait(false) : AvroDataset.Open(path, options);
-        return ReaderBatchSource.Of(NameOf(path), dataset);
+        AvroDataset dataset = async ? await AvroDataset.OpenAsync(paths.All, options, cancellationToken).ConfigureAwait(false) : AvroDataset.Open(paths.All, options);
+        return ReaderBatchSource.Of(NameOf(paths.All[0]), dataset);
     }
 
     // The members' columns, and those in the types text is read in for them, also of a member without one, which reads nulls, unless rows are made without it.
@@ -160,4 +160,10 @@ internal static class FileTables
 
     /// <summary>The name of the table of the files at a path: the file's, or the directory's.</summary>
     private static string NameOf(string path) => Path.GetFileNameWithoutExtension(path.TrimEnd('/', '\\')) is { Length: > 0 } name ? name : path;
+}
+
+/// <summary>The paths of the files of one table: files, directories and globs, read in this order.</summary>
+internal readonly record struct FilePaths(string[] All)
+{
+    public static implicit operator FilePaths(string path) => new([path ?? throw new ArgumentNullException(nameof(path))]);
 }

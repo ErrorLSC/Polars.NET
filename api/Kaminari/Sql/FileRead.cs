@@ -1,0 +1,203 @@
+using Apache.Arrow;
+using Apache.Arrow.Types;
+using Kaminari.Inazuma;
+using Kaminari.Inazuma.Files;
+using Kaminari.Samidare;
+using Kaminari.Samidare.Sql;
+using Kaminari.Seseragi.Files;
+using Kaminari.Seseragi.Files.Avro;
+using Kaminari.Seseragi.Files.Csv;
+using Kaminari.Seseragi.Files.Ipc;
+using Kaminari.Seseragi.Files.Json;
+using Kaminari.Seseragi.Files.Orc;
+using Kaminari.Seseragi.Files.Parquet;
+
+namespace Kaminari.Sql;
+
+/// <summary>
+/// Files a query's text names as a table (<c>'sales/*.parquet'</c>, <c>read_csv('sales.csv', delim := ';')</c>), ready to be opened: what the options say as those of the
+/// format's reader. The names are DuckDB's; one the format does not have, given twice or given what it does not take fails with its place in the text.
+/// </summary>
+internal sealed class FileRead
+{
+    private static readonly string[] s_common = ["filename", "file_row_number", "hive_partitioning", "union_by_name"];
+
+    private readonly SqlFilesText _files;
+    private readonly FilePaths _paths;
+    private readonly Dictionary<string, SqlOptionText> _given = [];
+    private readonly DatasetOptions _options;
+
+    public FileRead(SqlFilesText files)
+    {
+        _files = files;
+        if (files.Paths.Length == 0) throw files.Error(files.Span, $"{files.Function} names no file", null!);
+        foreach (SqlOptionValue path in files.Paths)
+        {
+            if (path.Text.Length == 0) throw files.Error(path.Span, "The path is empty", null!);
+            if (path.Text.Contains("://", StringComparison.Ordinal))
+                throw files.Error(path.Span, "A query's text reads files of this machine", "Those of a store are added with it: catalog.Add(\"sales\", Query.ScanParquet(path, new() { Store = store })).");
+        }
+        _paths = new([.. files.Paths.Select(static p => p.Text)]);
+        foreach (SqlOptionText option in files.Options)
+        {
+            // Other names of the same.
+            string name = option.Name switch { "sep" or "delimiter" => "delim", "null" or "nulls" => "nullstr", "dtypes" or "column_types" => "types", var given => given };
+            if (!_given.TryAdd(name, option)) throw option.Wrong("is given twice");
+        }
+        bool tabs = false;
+        string format = files.Function switch
+        {
+            null => SqlOptions.FormatOf(files.Paths[0].Text, out tabs)
+                ?? throw files.Error(files.Span, "The path does not say the format of the files", "Name it: read_parquet('path'), read_csv, read_json, read_arrow, read_avro, read_orc. (A table's name stands without quotes, or in double ones.)"),
+            "read_parquet" or "parquet_scan" => "parquet",
+            "read_csv" or "read_csv_auto" => "csv",
+            "read_avro" => "avro",
+            "read_orc" => "orc",
+            "read_arrow" or "read_ipc" or "read_feather" => "arrow",
+            _ => "json",
+        };
+        if (format == "csv") SqlOptions.FormatOf(files.Paths[0].Text, out tabs);
+        _options = format switch
+        {
+            "parquet" => Common(new ParquetDatasetOptions(), "Parquet"),
+            "csv" => Csv(tabs),
+            "json" => Json(),
+            "arrow" => Common(new IpcDatasetOptions(), "Arrow"),
+            "avro" => Common(new AvroDatasetOptions(), "Avro"),
+            "orc" => Common(new OrcDatasetOptions(), "ORC"),
+            _ => throw files.Error(files.Span, "Excel files are not read by a query", "COPY writes them. Read a workbook by ExcelReader, or save its sheet as CSV."),
+        };
+    }
+
+    /// <summary>Finds the files and reads what tells their columns.</summary>
+    public async ValueTask<IBatchSource> OpenAsync(bool async, CancellationToken cancellationToken)
+    {
+        IBatchSource source = await (_options switch
+        {
+            ParquetDatasetOptions parquet => FileTables.ParquetAsync(_paths, parquet, async, cancellationToken),
+            CsvDatasetOptions csv => FileTables.CsvAsync(_paths, csv, async, cancellationToken),
+            JsonDatasetOptions json => JsonAsync(json, async, cancellationToken),
+            IpcDatasetOptions arrow => FileTables.IpcAsync(_paths, arrow, async, cancellationToken),
+            AvroDatasetOptions avro => FileTables.AvroAsync(_paths, avro, async, cancellationToken),
+            var orc => FileTables.OrcAsync(_paths, (OrcDatasetOptions)orc, async, cancellationToken),
+        }).ConfigureAwait(false);
+        // (The reader passes over a type of a column there is not.)
+        if (_given.TryGetValue("types", out SqlOptionText? types))
+        {
+            string[] columns = [.. source.Schema.Fields.Select(static f => f.Name)];
+            foreach (var (name, _) in types.Fields)
+            {
+                if (!columns.Contains(name.Text)) throw _files.Error(name.Span, $"The files have no column {name.Text}", $"They have {string.Join(", ", columns)}.");
+            }
+        }
+        return source;
+    }
+
+    // Files whose format is not said are of an object on each line, or, where the first of them are not, one document each.
+    private async ValueTask<IBatchSource> JsonAsync(JsonDatasetOptions options, bool async, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await FileTables.JsonAsync(_paths, options, async, cancellationToken).ConfigureAwait(false);
+        }
+        catch (JsonFormatException) when (!_given.ContainsKey("format"))
+        {
+            try
+            {
+                return await FileTables.JsonAsync(_paths, options with { Format = JsonFormat.Document }, async, cancellationToken).ConfigureAwait(false);
+            }
+            catch (JsonFormatException)
+            {
+                // (Neither: what is wrong with the lines is told.)
+            }
+            throw;
+        }
+    }
+
+    // ---- the options of each format
+
+    private T Common<T>(T options, string format, params string[] own) where T : DatasetOptions
+    {
+        foreach (var (name, option) in _given)
+        {
+            if (!own.Contains(name) && !s_common.Contains(name)) throw _files.Error(option.Span, $"{option.Name} is no option of reading {format}", $"Those are {string.Join(", ", [.. own, .. s_common])}.");
+        }
+        return options with
+        {
+            FilePathColumn = Column("filename"),
+            FileRowIndexColumn = Column("file_row_number"),
+            Partitioning = _given.TryGetValue("hive_partitioning", out SqlOptionText? hive) ? hive.Truth() ? HivePartitioning.On : HivePartitioning.Off : HivePartitioning.Auto,
+            SchemaMode = _given.TryGetValue("union_by_name", out SqlOptionText? union) && union.Truth() ? DatasetSchemaMode.UnionByName : DatasetSchemaMode.FirstFile,
+        };
+
+        // True: a column of the option's name; a text: one of that name.
+        string? Column(string name) => !_given.TryGetValue(name, out SqlOptionText? option) ? null : option.One().ToLowerInvariant() switch
+        {
+            "true" => name,
+            "false" => null,
+            "" => throw option.Wrong("is true, or the name of a column"),
+            _ => option.One(),
+        };
+    }
+
+    private CsvDatasetOptions Csv(bool tabs)
+    {
+        CsvDatasetOptions options = Common(new CsvDatasetOptions(), "CSV", "header", "delim", "quote", "nullstr", "comment", "skip", "types", "all_varchar", "sample_size", "decimal_separator", "thousands", "encoding", "ignore_errors", "null_padding");
+        if (tabs) options = options with { Separator = '\t' };
+        if (_given.TryGetValue("header", out SqlOptionText? header)) options = options with { HasHeader = header.Truth() };
+        if (_given.TryGetValue("delim", out SqlOptionText? separator)) options = options with { Separator = separator.Character() };
+        if (_given.TryGetValue("quote", out SqlOptionText? quote)) options = options with { Quote = quote.One().Length == 0 ? null : quote.Character() };
+        if (_given.TryGetValue("nullstr", out SqlOptionText? nulls)) options = options with { NullValues = [.. nulls.Values.Select(static v => v.Text)] };
+        if (_given.TryGetValue("comment", out SqlOptionText? comment)) options = options with { CommentPrefix = comment.One() is { Length: > 0 } prefix ? prefix : null };
+        if (_given.TryGetValue("skip", out SqlOptionText? skip)) options = options with { SkipLines = skip.Whole(0, int.MaxValue) };
+        if (Types() is { } types) options = options with { SchemaOverrides = types };
+        if (Sample() is var (rows, isGiven) && isGiven) options = options with { InferSchemaLength = rows };
+        if (_given.TryGetValue("all_varchar", out SqlOptionText? texts) && texts.Truth()) options = options with { InferSchemaLength = 0 };
+        if (_given.TryGetValue("decimal_separator", out SqlOptionText? point))
+            options = options with { DecimalComma = point.One() switch { "," => true, "." => false, var other => throw point.Wrong($"is '.' or ',', not '{other}'") } };
+        if (_given.TryGetValue("thousands", out SqlOptionText? thousands)) options = options with { ThousandsSeparator = thousands.One() };
+        if (_given.TryGetValue("encoding", out SqlOptionText? encoding)) options = options with { Encoding = encoding.Encoding() };
+        if (_given.TryGetValue("ignore_errors", out SqlOptionText? errors)) options = options with { IgnoreErrors = errors.Truth() };
+        // (Records with fewer fields are read so in any case.)
+        if (_given.TryGetValue("null_padding", out SqlOptionText? padding) && !padding.Truth()) throw padding.Wrong("is always true", "A record with fewer fields than there are columns has nulls in the others.");
+        return options;
+    }
+
+    private JsonDatasetOptions Json()
+    {
+        JsonDatasetOptions options = Common(new JsonDatasetOptions(), "JSON", "format", "types", "sample_size", "ignore_errors");
+        if (_given.TryGetValue("format", out SqlOptionText? format))
+        {
+            options = options with
+            {
+                Format = format.One().ToLowerInvariant() switch
+                {
+                    "newline_delimited" or "nd" or "lines" => JsonFormat.Lines,
+                    "array" or "document" => JsonFormat.Document,
+                    var other => throw format.Wrong($"does not know '{other}'", "It is newline_delimited, an object on each line, or array, one list of objects."),
+                },
+            };
+        }
+        if (Types() is { } types) options = options with { SchemaOverrides = types };
+        if (Sample() is var (rows, isGiven) && isGiven) options = options with { InferSchemaLength = rows };
+        if (_given.TryGetValue("ignore_errors", out SqlOptionText? errors)) options = options with { IgnoreErrors = errors.Truth() };
+        return options;
+    }
+
+    private Dictionary<string, IArrowType>? Types()
+    {
+        if (!_given.TryGetValue("types", out SqlOptionText? option)) return null;
+        if (option.Fields.Length == 0) throw option.Wrong("gives columns their types by name", "types := {'id': 'VARCHAR', 'price': 'DECIMAL(10, 2)'}");
+        Dictionary<string, IArrowType> types = [];
+        foreach (var (name, type) in option.Fields)
+        {
+            if (!types.TryAdd(name.Text, _files.TypeOf(type))) throw _files.Error(name.Span, $"The column {name.Text} is given two types", null!);
+        }
+        return types;
+    }
+
+    // (-1: every record.)
+    private (int? Rows, bool IsGiven) Sample() => _given.TryGetValue("sample_size", out SqlOptionText? option)
+        ? option.One() == "-1" ? (null, true) : (option.Whole(1, int.MaxValue), true)
+        : (null, false);
+}
