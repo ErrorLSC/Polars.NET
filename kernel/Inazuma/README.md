@@ -67,9 +67,17 @@ batches (`IBatchStream`), read by awaiting or by waiting.
   them are done (`BuildRows`).
 * **A build side without rows** spares the other one, where the join drops what it does not match.
 * **An as-of join** (`JoinAsOf`) is such a join in which a row finds one row at most, the nearest of its key by a time or a number (`Sazanami/Joining/NearestRows`):
-  the right side is always built, the left rows stay in their order, and neither has to come sorted. Without `by` keys no table is made. The right rows that are no one's
+  the right side is built, the left rows stay in their order, and neither has to come sorted. Without `by` keys no table is made. The right rows that are no one's
   match (Right and Full) are read behind the others; the probes mark the row found, not its key. The `on` keys are whole numbers, floating numbers,
   decimals, dates and times; others, two types that no type holds all values of, and a tolerance as text are refused.
+  * **Where both sides come in the order of the `on` keys nothing is built: they are merged** (`MergedNearest`; unless `EngineOptions.Merge` refuses it). The order may be of the `on`
+    key alone, or of some of the `by` keys, or all, and the `on` key behind them (`RowOrders.MergeNearest`): a table by time as well as one by symbol and time. Both sides must be in
+    the same one, the `on` key ascending. For Inner, Left, Semi and Anti joins that ask for the last row up to a value (`>=`, `>`), without a tolerance; others are hashed.
+    * The thread that reads both sides cuts them into stretches of that order: some left rows, and the right rows that come up to the last of them and are in no stretch before. Any thread goes
+      through a stretch (`Sazanami/Joining`'s `LatestRows`). A left row whose match lies before its stretch gets it as the stretches are taken in their order, from the last row of each key so far.
+    * Held are the batches of the stretches ahead, and of the right side the last row of each key: the batches those lie in, or a copy of the rows once the batches hold more than a quarter of
+      `EngineOptions.AheadBytes` and more than the copy. Where all `by` keys lead the order, one row. Each thread has a table of the keys it met besides, of a quarter million at most.
+    * Many keys (a hundred thousand) in the order of time alone are slower merged than hashed: each stretch has a last row for most of them, which one thread takes in. Merged they are all the same, for what is not held.
 * **Keys** of two integer or decimal types are cast to one that holds both; others are the plan's to cast.
 * **A join whose two sides come in the order of its keys is merged** instead (unless `EngineOptions.Merge` refuses it). Every such
   join, whatever the rows of its tables: no estimate is asked (but for which of two sides in opposite orders to turn) and nothing is weighed, for a merged join holds neither side, and

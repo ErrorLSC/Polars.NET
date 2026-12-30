@@ -203,16 +203,16 @@ internal sealed class MergeKeys
     /// The first row from <paramref name="from"/> on that does not sort before row <paramref name="row"/> of <paramref name="other"/>
     /// in <paramref name="order"/>; <see cref="Length"/> when every one does. Found by halving the rows, so it leans on their
     /// order, unlike all else here: where they are not in it, it is some row from <paramref name="from"/> to <see cref="Length"/>,
-    /// never one outside, and found in as many steps.
+    /// never one outside, and found in as many steps. With <paramref name="behindTies"/> the first that sorts after that row.
     /// </summary>
-    internal int Reach(int from, MergeKeys other, int row, SortKey[] order)
+    internal int Reach(int from, MergeKeys other, int row, SortKey[] order, bool behindTies = false)
     {
         ArgumentOutOfRangeException.ThrowIfGreaterThan((uint)from, (uint)Length, nameof(from));
         int low = from, high = Length;
         while (low < high)
         {
             int middle = (int)(((uint)low + (uint)high) >> 1);
-            if (Compare(middle, other, row, order) < 0) low = middle + 1;
+            if (Compare(middle, other, row, order) < (behindTies ? 1 : 0)) low = middle + 1;
             else high = middle;
         }
         return low;

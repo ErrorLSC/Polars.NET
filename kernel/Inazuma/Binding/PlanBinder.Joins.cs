@@ -192,16 +192,6 @@ internal sealed partial class PlanBinder
             // Its rows come in the left side's order, whether the plan asks for it or not: what a join above it may merge by.
             _orders.Keeps(join);
             return rows;
-
-            // Whether a key's register holds the values of the column it reads (RowOrders.KeyColumn), each as it is.
-            // (A name two columns of a side have says nothing of which one is in order.)
-            static bool InOrderOf(Bound side, string column, int key)
-            {
-                int register = side.Scope.FindOnly(column);
-                if (register == ExpressionBinder.None || side.Expressions.TypeOf(register) is NullType) return false;
-                return key == register || side.Expressions.TypeOf(register) is IntegerType && side.Expressions.TypeOf(key) is IntegerType && Keeps(side.Expressions.TypeOf(register), side.Expressions.TypeOf(key));
-            }
-
         }
 
         // The rows of a side with a table of their keys, which are of the types given.
@@ -211,9 +201,20 @@ internal sealed partial class PlanBinder
     }
 
     /// <summary>
+    /// Whether a key's register holds the values of the column it reads (<see cref="RowOrders.KeyColumn"/>), each as it is. (A name two columns of a side have says
+    /// nothing of which one is in order.)
+    /// </summary>
+    private static bool InOrderOf(Bound side, string column, int key)
+    {
+        int register = side.Scope.FindOnly(column);
+        if (register == ExpressionBinder.None || side.Expressions.TypeOf(register) is NullType) return false;
+        return key == register || side.Expressions.TypeOf(register) is IntegerType && side.Expressions.TypeOf(key) is IntegerType && Keeps(side.Expressions.TypeOf(register), side.Expressions.TypeOf(key));
+    }
+
+    /// <summary>
     /// The rows of an as-of join: each left one with the right one nearest to it by the <c>on</c> keys among those of its <c>by</c> keys. The right side is
-    /// always the one built (<see cref="NearestRows"/>), whatever order either comes in; the left rows stay in theirs. The right rows that are no
-    /// one's match are read from it once every probe is done.
+    /// the one built (<see cref="NearestRows"/>), whatever order either comes in; the left rows stay in theirs. The right rows that are no
+    /// one's match are read from it once every probe is done. Where both sides are known to come ascending by the <c>on</c> keys, alone or behind some <c>by</c> keys, nothing is built: they are merged (<see cref="MergedNearest"/>).
     /// </summary>
     private Bound? Join(LogicalPlan.JoinAsOf join, Bound left, Bound right)
     {
@@ -223,6 +224,7 @@ internal sealed partial class PlanBinder
         if (KeysOf(left, spec.LeftBy, right, spec.RightBy, nullsEqual: false, Node) is not var (ofLeft, ofRight)
             || KeyPair(left, spec.LeftOn, right, spec.RightOn, nullsCount: true, Node, ", which no type holds all of") is not var (leftOn, rightOn)
             || Rule(KeyType(left, leftOn, right, rightOn)) is not { } rule) return null;
+        if (Merging() is { } merging) return merging;
         BuildRows after = kind.IsRight || kind.IsFull ? BuildRows.Unmatched : BuildRows.All;
         right.Draft.Sink = new JoinSink(Columns(right), [.. ofRight.Select(r => ColumnOf(right, r))], KeyTypes(left, ofLeft, right, ofRight), nullsEqual: false, marks: after != BuildRows.All, (ColumnOf(right, rightOn), rule));
         if (kind.IsSemi || kind.IsAnti)
@@ -237,6 +239,46 @@ internal sealed partial class PlanBinder
         Draft joined = new(_unsupported) { Inputs = Probed(left, right, after) };
         Bound ofLeftSide = Moved(left, joined);
         return Beside(joined, [.. ofLeftSide.Scope.Columns], Moved(right, joined), [], spec.Suffix, Node);
+
+        // As Merging of a join by equal keys: the way of every join that asks for the last row up to a value, both sides ascending by it. (One that asks for the next row, or
+        // for a right row that is no one's match, would have to wait for rows that may be far behind; one within a distance is hashed as well.)
+        Bound? Merging()
+        {
+            if (!_merge || !spec.Strategy.IsBackward || spec.Tolerance is not null || kind.IsRight || kind.IsFull
+                || HoldsShared(join.left) || HoldsShared(join.right) || Within(left.Draft) >= MostWithin || Within(right.Draft) >= MostWithin) return null;
+            // The keys both sides come sorted by: some of the by keys, the on key behind them.
+            MergeKey[] keys = _orders.MergeNearest(join, out int leftSlot, out int rightSlot);
+            if (keys is not [.., { Descending: false }]) return null;
+            List<int> leftKeys = [], rightKeys = [];
+            string?[] leftNames = [.. spec.LeftBy.Select(k => _orders.KeyColumn(join.left, k))], rightNames = [.. spec.RightBy.Select(k => _orders.KeyColumn(join.right, k))];
+            for (int k = 0; k < keys.Length; k++)
+            {
+                MergeKey key = keys[k];
+                int at = k == keys.Length - 1 ? -1 : Enumerable.Range(0, leftNames.Length).First(i => leftNames[i] == key.Left && rightNames[i] == key.Right);
+                var (l, r) = at < 0 ? (leftOn, rightOn) : (ofLeft[at], ofRight[at]);
+                IArrowType a = left.Expressions.TypeOf(l), b = right.Expressions.TypeOf(r);
+                if (!InOrderOf(left, key.Left, l) || !InOrderOf(right, key.Right, r) || !ValueTypes.Same(ValueTypes.AsViews(a), ValueTypes.AsViews(b)) || !ArrowOrder.CanOrder(a)) return null;
+                leftKeys.Add(l);
+                rightKeys.Add(r);
+            }
+            if (ofLeft.Exists(k => left.Expressions.TypeOf(k) is NullType) || ofRight.Exists(k => right.Expressions.TypeOf(k) is NullType)) return null;
+            int lead = keys.Length - 1;
+            bool onlyLeft = kind.IsSemi || kind.IsAnti;
+            Draft reader = new(_unsupported)
+            {
+                Merge = new(left.Draft, right.Draft, Carried(left), onlyLeft ? [] : Carried(right), [.. leftKeys], [.. rightKeys], [.. keys.Select(static k => (k.Left, k.Right))], [.. keys.Select(static k => KeyOf(k.Descending, k.NullsLast))],
+                    kind.IsInner ? MergeKind.Inner : kind.IsLeft ? MergeKind.Left : kind.IsSemi ? MergeKind.Semi : MergeKind.Anti, NullsEqual: false, Checks(leftSlot), Checks(rightSlot),
+                    new([.. ofLeft], [.. ofRight], KeyTypes(left, ofLeft, right, ofRight), lead, Together: ofLeft.Zip(ofRight).All(k => leftKeys.Take(lead).Zip(rightKeys).Contains(k)), spec.AllowEq)),
+            };
+            Bound ofLeftSide = Moved(left, reader);
+            // Columns that cannot be named are refused whichever way the join is done: said once, by the other way.
+            if ((onlyLeft ? ofLeftSide : Beside(reader, [.. ofLeftSide.Scope.Columns], Moved(right, reader), [], spec.Suffix, node: null)) is not { } rows) return null;
+            if (leftSlot >= 0) _inOrder.Add(leftSlot);
+            if (rightSlot >= 0) _inOrder.Add(rightSlot);
+            _merged++;
+            _orders.Keeps(join);
+            return rows;
+        }
 
         NearestRule? Rule(IArrowType on)
         {

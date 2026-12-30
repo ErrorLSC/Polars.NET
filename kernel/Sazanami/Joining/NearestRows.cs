@@ -192,7 +192,7 @@ internal sealed unsafe class NearestRows : IDisposable
     }
 
     /// <summary>Numbers that sort as the values do, a NaN above all others, and are as far apart as they are (but those of floating-point numbers).</summary>
-    private static void Numbers<T>(in ColumnBlock values, T* numbers) where T : unmanaged
+    internal static void Numbers<T>(in ColumnBlock values, T* numbers) where T : unmanaged
     {
         if (typeof(T) == typeof(ulong))
         {
@@ -396,18 +396,18 @@ internal sealed unsafe class NearestRows : IDisposable
         }
     }
 
-    private interface IBelow<T>
+    internal interface IBelow<T>
     {
         static abstract bool Is(T number, T want);
     }
 
-    private readonly struct Less<T> : IBelow<T> where T : IBinaryInteger<T>
+    internal readonly struct Less<T> : IBelow<T> where T : IBinaryInteger<T>
     {
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static bool Is(T number, T want) => number < want;
     }
 
-    private readonly struct LessOrEqual<T> : IBelow<T> where T : IBinaryInteger<T>
+    internal readonly struct LessOrEqual<T> : IBelow<T> where T : IBinaryInteger<T>
     {
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static bool Is(T number, T want) => number <= want;

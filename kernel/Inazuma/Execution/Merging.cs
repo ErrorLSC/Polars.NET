@@ -2,6 +2,7 @@ using System.Numerics;
 using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using Apache.Arrow;
+using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Compute;
 using Kaminari.Sazanami.Blocks;
 using Kaminari.Sazanami.Buffers;
@@ -28,10 +29,78 @@ namespace Kaminari.Inazuma.Execution;
 /// <param name="Columns">For each column the reading pipeline has, in its order: the side it is of, and its place among that side's.</param>
 /// <param name="ChecksLeft">The table whose said order the left side's leans on, where it has that checked (<see cref="IBatchSource.ChecksOrder"/>): the keys are then checked as they are read. Null: they are trusted.</param>
 /// <param name="ChecksRight">The same of the right side.</param>
+/// <param name="Nearest">What makes it an as-of join by the last of its keys (<see cref="MergedNearest"/>); null: it is one of equal keys.</param>
 internal sealed record MergeJoin(Stage[] Left, Schema LeftSchema, Stage[] Right, Schema RightSchema, int[] LeftKeys, int[] RightKeys, (string Left, string Right)[] Names, SortKey[] Order, MergeKind Kind, bool NullsEqual,
-    (bool Right, int Column)[] Columns, string? ChecksLeft, string? ChecksRight) : RowsEntry
+    (bool Right, int Column)[] Columns, string? ChecksLeft, string? ChecksRight, NearestKeys? Nearest) : RowsEntry
 {
-    public override IStageEntry Start(EngineOptions options) => new MergedRows(this, options);
+    public override IStageEntry Start(EngineOptions options) => Nearest is null ? new MergedRows(this, options) : new MergedNearest(this, Nearest, options);
+}
+
+/// <summary>
+/// What an as-of join has besides the keys both sides come sorted by, which are some of its <c>by</c> keys, or none, and the <c>on</c> key behind them: each left row is given the last
+/// right one that comes up to it, of those equal in the <c>by</c> keys.
+/// </summary>
+/// <param name="Left">Where all the <c>by</c> keys lie among the left side's columns; none: every right row counts.</param>
+/// <param name="Right">The same of the right side.</param>
+/// <param name="Types">The types they are compared as.</param>
+/// <param name="Lead">How many of the keys sorted by come before the <c>on</c> key.</param>
+/// <param name="Together">Whether those are all the <c>by</c> keys: the rows of each key then stand together.</param>
+/// <param name="AllowEqual">Whether a right row with the left one's own <c>on</c> key comes up to it.</param>
+internal sealed record NearestKeys(int[] Left, int[] Right, IArrowType[] Types, int Lead, bool Together, bool AllowEqual);
+
+/// <summary>One side of a join that merges, as the join reads it: the batches that have rows, their keys checked to come in order where the side's source asks for that. One thread's at a time.</summary>
+/// <param name="join">The join.</param>
+/// <param name="right">Which side.</param>
+/// <param name="options">How to work.</param>
+/// <param name="budget">Counts what the batches hold; the side's stream has a count of its own for what its threads hold ahead of the join. Null: no one does.</param>
+internal sealed class MergeSide(MergeJoin join, bool right, EngineOptions options, ByteBudget? budget) : IDisposable
+{
+    private readonly ResultStream _stream = Started(join, right, options, ResultStream.Ahead(budget));
+    private readonly int[] _keys = right ? join.RightKeys : join.LeftKeys;
+    private readonly string? _checks = right ? join.ChecksRight : join.ChecksLeft;
+    private readonly OrderCheck? _check = (right ? join.ChecksRight : join.ChecksLeft) is null ? null : new(join.Order);
+    private ExceptionDispatchInfo? _failure; // what a read failed with: every later one fails with that
+
+    private static ResultStream Started(MergeJoin join, bool right, EngineOptions options, ByteBudget? ahead)
+    {
+        if (options.Merging is { } watch) (right ? ref watch.Right : ref watch.Left) = ahead;
+        return right ? new(join.Right, join.RightSchema, options, feeds: true, ahead) : new(join.Left, join.LeftSchema, options, feeds: true, ahead);
+    }
+
+    /// <summary>The next batch that has rows; null at the end. A side that failed fails ever after: no batch is read past one that was not given.</summary>
+    /// <exception cref="InvalidDataException">The order is checked, and the rows do not come in it.</exception>
+    public async ValueTask<HeldBatch?> ReadAsync(bool async, CancellationToken cancellationToken)
+    {
+        _failure?.Throw();
+        try
+        {
+            HeldBatch? held = await HeldBatch.NextAsync(_stream, _keys, budget, wholeColumns: true, _check is null ? null : Check, async, cancellationToken, join.Nearest?.Lead ?? 0).ConfigureAwait(false);
+            if (options.Merging is { } watch && held is { Keys.ByAddress: false }) Interlocked.Increment(ref watch.ThroughArrays);
+            return held;
+        }
+        catch (Exception e) when (e is not OperationCanceledException && !cancellationToken.IsCancellationRequested)
+        {
+            _failure = ExceptionDispatchInfo.Capture(e);
+            throw;
+        }
+    }
+
+    private void Check(RecordBatch batch)
+    {
+        if (_check!.Check(batch, _keys, out OrderBreak broken)) return;
+        string column = right ? join.Names[broken.Key].Right : join.Names[broken.Key].Left;
+        SortKey key = join.Order[broken.Key];
+        throw new InvalidDataException(
+            $"Row {broken.Row} of the {(right ? "right" : "left")} side of a join sorts before the row above it by '{column}' (key {broken.Key + 1} of the join): {broken.Value} after {broken.Previous}, while the rows "
+            + $"were taken to come sorted by it {(key.Descending ? "descending" : "ascending")}, nulls {(key.NullsFirst ? "first" : "last")}, as the table '{_checks}' says, and the join merges its sides by that order. "
+            + $"Give or open the table '{_checks}' with DeclaredOrder.Ignore to have the join done without it.");
+    }
+
+    public void Dispose()
+    {
+        _stream.Dispose();
+        _check?.Dispose();
+    }
 }
 
 /// <summary>
@@ -67,9 +136,8 @@ internal sealed partial class MergedRows : IStageEntry
 {
     private readonly MergeJoin _join;
     private readonly EngineOptions _options;
-    private readonly IBatchStream _left, _right;
+    private readonly MergeSide _left, _right;
     private readonly MergePairs _pairs;
-    private readonly OrderCheck? _checkLeft, _checkRight;
     private readonly OrderedQueue<Paired?>? _ahead; // the items at work; null: one thread pairs, without any
     private readonly ByteBudget? _budget; // what the batches and pairs of the items may hold; null without items
     private readonly StopFlag _stop = new();
@@ -80,7 +148,6 @@ internal sealed partial class MergedRows : IStageEntry
     private Pairing? _rest; // an item that made as many pairs as it may ahead: the reading thread goes on with it, as they are read
     private HeldBatch? _wide; // a left batch that is no item, to be paired once the items before it are taken
     private bool _leftEnded, _rightEnded, _ended;
-    private ExceptionDispatchInfo? _leftFailure, _rightFailure; // what a side's read failed with: every later read of it fails with that
     private ExceptionDispatchInfo? _failed; // met while reading ahead: thrown once the items of the rows before it are taken
 
     public MergedRows(MergeJoin join, EngineOptions options)
@@ -99,13 +166,8 @@ internal sealed partial class MergedRows : IStageEntry
         }
         try
         {
-            // Each side's stream has a count of its own for what its threads hold ahead of the merge.
-            ByteBudget? ofLeft = ResultStream.Ahead(_budget), ofRight = ResultStream.Ahead(_budget);
-            if (options.Merging is { } sides) (sides.Left, sides.Right) = (ofLeft, ofRight);
-            _left = new ResultStream(join.Left, join.LeftSchema, options, feeds: true, ofLeft);
-            _right = new ResultStream(join.Right, join.RightSchema, options, feeds: true, ofRight);
-            _checkLeft = join.ChecksLeft is null ? null : new(join.Order);
-            _checkRight = join.ChecksRight is null ? null : new(join.Order);
+            _left = new(join, right: false, options, _budget);
+            _right = new(join, right: true, options, _budget);
         }
         catch
         {
@@ -334,38 +396,7 @@ internal sealed partial class MergedRows : IStageEntry
         }
     }
 
-    // The next batch of a side that has rows, its keys checked to come in order where the side's source asks for that. A side that
-    // failed fails ever after: no batch is read past one that was not given.
-    private async ValueTask<HeldBatch?> ReadAsync(bool left, bool async, CancellationToken cancellationToken)
-    {
-        (left ? _leftFailure : _rightFailure)?.Throw();
-        IBatchStream side = left ? _left : _right;
-        int[] keys = left ? _join.LeftKeys : _join.RightKeys;
-        OrderCheck? check = left ? _checkLeft : _checkRight;
-        try
-        {
-            HeldBatch? held = await HeldBatch.NextAsync(side, keys, _budget, wholeColumns: true, check is null ? null : batch => Check(batch, keys, check, left), async, cancellationToken).ConfigureAwait(false);
-            if (_options.Merging is { } watch && held is { Keys.ByAddress: false }) Interlocked.Increment(ref watch.ThroughArrays);
-            return held;
-        }
-        catch (Exception e) when (e is not OperationCanceledException && !cancellationToken.IsCancellationRequested)
-        {
-            if (left) _leftFailure = ExceptionDispatchInfo.Capture(e);
-            else _rightFailure = ExceptionDispatchInfo.Capture(e);
-            throw;
-        }
-    }
-
-    private void Check(RecordBatch batch, int[] keys, OrderCheck check, bool left)
-    {
-        if (check.Check(batch, keys, out OrderBreak broken)) return;
-        string table = (left ? _join.ChecksLeft : _join.ChecksRight)!, column = left ? _join.Names[broken.Key].Left : _join.Names[broken.Key].Right;
-        SortKey key = _join.Order[broken.Key];
-        throw new InvalidDataException(
-            $"Row {broken.Row} of the {(left ? "left" : "right")} side of a join sorts before the row above it by '{column}' (key {broken.Key + 1} of the join): {broken.Value} after {broken.Previous}, while the rows "
-            + $"were taken to come sorted by it {(key.Descending ? "descending" : "ascending")}, nulls {(key.NullsFirst ? "first" : "last")}, as the table '{table}' says, and the join merges its sides by that order. "
-            + $"Give or open the table '{table}' with DeclaredOrder.Ignore to have the join done without it.");
-    }
+    private ValueTask<HeldBatch?> ReadAsync(bool left, bool async, CancellationToken cancellationToken) => (left ? _left : _right).ReadAsync(async, cancellationToken);
 
     public void Dispose()
     {
@@ -380,8 +411,6 @@ internal sealed partial class MergedRows : IStageEntry
         _window.Clear();
         _left?.Dispose();
         _right?.Dispose();
-        _checkLeft?.Dispose();
-        _checkRight?.Dispose();
     }
 
     /// <summary>A right batch the reading thread holds for the left rows to come: its rows from <paramref name="From"/> on. <paramref name="GoesOn"/>: all its rows have the key of the last row of the batch before it.</summary>

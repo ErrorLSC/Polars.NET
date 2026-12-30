@@ -15,12 +15,13 @@ own; to number the distinct keys themselves (a grouping, a partitioned write) us
 | Whether no key has two rows, the rows that have a key at all, the distinct keys | `IsUnique`, `Rows`, `Distinct` |
 | The rows of each key that has several, key by key (to put them in an order of your own) | `JoinTable.KeysWithSeveralRows`, by `KeyChunks` |
 | For each row of a block the one row of its key whose value (a time, say) is nearest to its own: an as-of join, with keys or without | `NearestRows`, with a `NearestRule` |
+| The same where both sides come in the order of the value, alone or behind some of the keys, and the last row up to it is asked for: nothing built, a stretch of both sides at a time | `LatestRows` |
 | The rows found taken from a column | `Blocks/BlockKernels.Take` |
 | The pairs of rows (left, right) of two sides sorted by the keys, a buffer at a time | `MergePairs.Next`, with a `MergeKeys` per batch and one `MergeState` per join |
 | The left rows that are left once the right side has ended | `MergePairs.Rest` |
 | Many left rows of a key by its many right rows without their pairs written (the caller takes them as rows by rows) | `MergePairs.Next` with `runPairs` → `MergeStop.Product`, `MergeState.LeftEnd`, `Took` |
 | How far a run of equal keys goes on in the next batch | `MergeKeys.EqualPrefix` |
-| The first row of a batch that does not sort before a row of the other side, by halving (where a batch may be entered: the one search of the merge) | `MergeKeys.Reach` |
+| The first row of a batch that does not sort before a row of the other side, by halving (where a batch may be entered: the one search of the merge) | `MergeKeys.Reach`; with `behindTies` the first behind that row |
 | Where the rows of a key end, from any row on (rows that come group after group, grouped as they come): the first rows compared one by one, a run that goes on by its neighbouring pairs, many at a time | `MergeKeys.RunEnd` |
 | Which rows of a batch start a run of equal keys, a bit a row (the groups of rows that come group after group) | `MergeKeys.RunStarts`; `MergeKeys.TiesAtOnce` says whether every key is compared many rows at a time |
 
@@ -42,6 +43,9 @@ own; to number the distinct keys themselves (a grouping, a partitioned write) us
 * **The nearest row of a key** (`NearestRows`): the rows of each key in the order of their values, which lie beside them as numbers that sort as
   they do, and a search that halves them, 256 rows at a time without a branch. Rows that ascend within their key as they come are not
   sorted; without a key there is no table. Where the rows looked for ascend too, each search starts from the place of the one before.
+* **The latest row of a key** (`LatestRows`): both sides are read forwards once, and each key's last right row is written down as it comes. Keys are numbered
+  by a table (`KeyGroups`) that stays from one stretch to the next, unless all of them lead the order: then the last row that came is enough. Whoever
+  cuts the stretches looks after the rows that find none in their own (`Open`), by the last rows of the stretches before (`Last`).
 * **Rows are given by number**, never values: whoever joins takes the columns it needs.
 
 ## How the merge works

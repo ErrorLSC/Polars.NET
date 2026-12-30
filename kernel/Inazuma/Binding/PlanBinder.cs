@@ -179,8 +179,9 @@ internal sealed partial class PlanBinder
     /// <summary>
     /// A join bound as a merge of its inputs: the ends of the two sides, what each gives the pipeline that reads the join (its columns,
     /// the left one's first), the registers of the keys in the order merged by, and for each side whose rows are checked to come so the table that says it.
+    /// Of an as-of join also its <c>by</c> keys, as registers.
     /// </summary>
-    private sealed record MergeDraft(Draft Left, Draft Right, int[] LeftGiven, int[] RightGiven, int[] LeftKeys, int[] RightKeys, (string Left, string Right)[] Names, SortKey[] Order, MergeKind Kind, bool NullsEqual, string? ChecksLeft, string? ChecksRight);
+    private sealed record MergeDraft(Draft Left, Draft Right, int[] LeftGiven, int[] RightGiven, int[] LeftKeys, int[] RightKeys, (string Left, string Right)[] Names, SortKey[] Order, MergeKind Kind, bool NullsEqual, string? ChecksLeft, string? ChecksRight, NearestKeys? Nearest = null);
 
     /// <summary>The stages of <paramref name="plan"/> and its columns, no join merging its inputs, no grouping done as its rows come and no sort left out.</summary>
     /// <inheritdoc cref="Bind(LogicalPlan, IReadOnlyList{SourceBinding}, JoinSide?, IReadOnlyCollection{int}?, bool, bool, out int[], out int, out int, out int, bool, IBatchSource)"/>
@@ -328,11 +329,12 @@ internal sealed partial class PlanBinder
             int ofLeft = merge.LeftGiven.Length;
             int[] taken = Ordinals(reader);
             // (The numbers of the join's rows, where the reader numbers them, are no column of a side.)
-            int[] left = [.. taken.Where(o => o != SourceColumn.RowNumber && o < ofLeft).Select(o => merge.LeftGiven[o]).Concat(merge.LeftKeys).Distinct()];
-            int[] right = [.. taken.Where(o => o >= ofLeft).Select(o => merge.RightGiven[o - ofLeft]).Concat(merge.RightKeys).Distinct()];
+            int[] left = [.. taken.Where(o => o != SourceColumn.RowNumber && o < ofLeft).Select(o => merge.LeftGiven[o]).Concat(merge.LeftKeys).Concat(merge.Nearest?.Left ?? []).Distinct()];
+            int[] right = [.. taken.Where(o => o >= ofLeft).Select(o => merge.RightGiven[o - ofLeft]).Concat(merge.RightKeys).Concat(merge.Nearest?.Right ?? []).Distinct()];
             return new(Stages(merge.Left, left), SchemaOf(merge.Left, left), Stages(merge.Right, right), SchemaOf(merge.Right, right),
                 [.. merge.LeftKeys.Select(k => left.IndexOf(k))], [.. merge.RightKeys.Select(k => right.IndexOf(k))], merge.Names, merge.Order, merge.Kind, merge.NullsEqual,
-                [.. taken.Select(o => o == SourceColumn.RowNumber ? (false, -1) : o < ofLeft ? (false, left.IndexOf(merge.LeftGiven[o])) : (true, right.IndexOf(merge.RightGiven[o - ofLeft])))], merge.ChecksLeft, merge.ChecksRight);
+                [.. taken.Select(o => o == SourceColumn.RowNumber ? (false, -1) : o < ofLeft ? (false, left.IndexOf(merge.LeftGiven[o])) : (true, right.IndexOf(merge.RightGiven[o - ofLeft])))], merge.ChecksLeft, merge.ChecksRight,
+                merge.Nearest is { } nearest ? nearest with { Left = [.. nearest.Left.Select(k => left.IndexOf(k))], Right = [.. nearest.Right.Select(k => right.IndexOf(k))] } : null);
         }
 
         // The input of a grouping done as its rows come, as stages of its own that give what the groups are made of: the keys, and the

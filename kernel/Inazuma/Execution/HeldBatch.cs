@@ -23,7 +23,8 @@ internal sealed class HeldBatch
     /// <param name="keys">Where the keys lie in it.</param>
     /// <param name="budget">Counts the bytes of its rows while it is held; null: no one does.</param>
     /// <param name="wholeColumns">Whether <see cref="Column"/> is asked.</param>
-    public HeldBatch(RecordBatch batch, int[] keys, ByteBudget? budget, bool wholeColumns)
+    /// <param name="lead">How many of the first keys <see cref="Lead"/> is of.</param>
+    public HeldBatch(RecordBatch batch, int[] keys, ByteBudget? budget, bool wholeColumns, int lead = 0)
     {
         _batch = batch;
         try
@@ -36,6 +37,7 @@ internal sealed class HeldBatch
                 _copied = [.. _columns.Select(c => JoinRows.Unheld(c, lasting))];
             }
             Keys = new([.. keys.Select(batch.Column)], pins: Blocks.Pins); // after the blocks are open: opening lets go of what was held in place
+            if (lead > 0) Lead = new([.. keys.Take(lead).Select(batch.Column)], pins: Blocks.Pins);
             if (budget is null) return;
             Bytes = ArrowSizes.AboutBytes(batch);
             (_budget = budget).Take(Bytes);
@@ -48,7 +50,7 @@ internal sealed class HeldBatch
     }
 
     /// <summary>The next batch of <paramref name="stream"/> that has rows, looked at by <paramref name="check"/> first (it throws where something is wrong; null: nothing is looked at); null at the end.</summary>
-    public static async ValueTask<HeldBatch?> NextAsync(IBatchStream stream, int[] keys, ByteBudget? budget, bool wholeColumns, Action<RecordBatch>? check, bool async, CancellationToken cancellationToken)
+    public static async ValueTask<HeldBatch?> NextAsync(IBatchStream stream, int[] keys, ByteBudget? budget, bool wholeColumns, Action<RecordBatch>? check, bool async, CancellationToken cancellationToken, int lead = 0)
     {
         while (await stream.ReadAsync(async, cancellationToken).ConfigureAwait(false) is { } batch)
         {
@@ -66,7 +68,7 @@ internal sealed class HeldBatch
                 batch.Dispose();
                 throw;
             }
-            return new(batch, keys, budget, wholeColumns); // its own from here, also where that fails
+            return new(batch, keys, budget, wholeColumns, lead); // its own from here, also where that fails
         }
         return null;
     }
@@ -81,6 +83,9 @@ internal sealed class HeldBatch
 
     /// <summary>Compared by several threads at once (<see cref="MergeKeys.Compare"/>, <see cref="MergeKeys.Ties"/>, the runs' ends): nothing that writes to them.</summary>
     public MergeKeys Keys { get; }
+
+    /// <summary>The first of them alone, where some are asked for apart.</summary>
+    public MergeKeys? Lead { get; }
 
     public int Rows => _batch.Length;
 
