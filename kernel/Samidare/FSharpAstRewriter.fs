@@ -1951,6 +1951,8 @@ module internal FSharpAst =
                         || mc.Method.Name = "RightJoin"
                         || mc.Method.Name = "FullJoin"
                         || mc.Method.Name = "JoinAsOf"
+                        || mc.Method.Name = "AsOfJoin"
+                        || mc.Method.Name = "AsOfLeftJoin"
 
                     match findNestedNewExpr bodyUnwrapped with
                     | Some newNe when not isJoinMethod ->
@@ -2132,3 +2134,32 @@ module internal FSharpAst =
         | :? NewArrayExpression as nae ->
             nae.Expressions |> Seq.exists needsRewrite
         | _ -> false
+
+    let private ofFSharp = System.Collections.Concurrent.ConcurrentDictionary<Type, bool>()
+
+    /// Whether F# made the type: one of FSharp.Core, or a record, a union or a module of an F# project.
+    let private isOfFSharp (t: Type) =
+        not (isNull t)
+        && ofFSharp.GetOrAdd(t, fun t -> t.Assembly = typeof<CompilationMappingAttribute>.Assembly || t.IsDefined(typeof<CompilationMappingAttribute>, false))
+
+    /// Whether F# wrote the query: it calls a function or makes or reads a value of F#, or holds what C# writes into no tree (a block, a System.Tuple).
+    let isWrittenInFSharp (expr: Expression) : bool =
+        let mutable found = false
+        { new ExpressionVisitor() with
+            override this.Visit(e: Expression) = if found then e else base.Visit e
+            override this.VisitMethodCall(call: MethodCallExpression) =
+                if isOfFSharp call.Method.DeclaringType then found <- true
+                base.VisitMethodCall call
+            override this.VisitNew(made: NewExpression) =
+                if isOfFSharp made.Type || made.Type.IsGenericType && not made.Type.IsValueType && typeof<System.Runtime.CompilerServices.ITuple>.IsAssignableFrom made.Type then found <- true
+                base.VisitNew made
+            override this.VisitMember(read: MemberExpression) =
+                if isOfFSharp read.Member.DeclaringType then found <- true
+                base.VisitMember read
+            override this.VisitBlock(block: BlockExpression) =
+                found <- true
+                block
+            override this.VisitExtension(e: Expression) = e
+        }.Visit expr
+        |> ignore
+        found

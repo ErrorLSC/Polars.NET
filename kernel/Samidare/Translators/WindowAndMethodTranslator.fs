@@ -807,6 +807,12 @@ module internal WindowAndMethodTranslator =
             eval ctx args.Head
             |> Option.orElseWith (fun () -> tryResolveEntityNullTarget ctx args.Head)
             |> Option.map (fun s -> ScalarExpr.Unary(UnaryOp.IsNull, s))
+        // `ReferenceEquals(x, null)`, as F# may ask whether a joined row is there; of two objects it is no question for the engine.
+        elif m.Name = "ReferenceEquals" && m.DeclaringType = typeof<obj> && args.Length = 2 && List.exists isNullConstantExpr args then
+            let value = if isNullConstantExpr args.[1] then args.[0] else args.[1]
+            eval ctx value
+            |> Option.orElseWith (fun () -> tryResolveEntityNullTarget ctx value)
+            |> Option.map (fun s -> ScalarExpr.Unary(UnaryOp.IsNull, s))
         elif args.Length = 1 && (optionTest m).IsSome then
             eval ctx args.Head
             |> Option.orElseWith (fun () -> tryResolveEntityNullTarget ctx args.Head)

@@ -398,6 +398,10 @@ type QueryCompiler =
     static member RewriteFSharpQuery(expr: Expression) : Expression =
         if FSharpAst.needsRewrite expr then FSharpAst.rewrite expr else expr
 
+    /// The same of a query whose language nobody said: a tree C# wrote stays as it is.
+    static member RewriteWhereFSharp(expr: Expression) : Expression =
+        if FSharpAst.isWrittenInFSharp expr then QueryCompiler.RewriteFSharpQuery expr else expr
+
     /// Whether a stage is applied after the native plan is collected (shuffle, chunk, ...), so that the plan's rows are not
     /// yet the query's.
     static member IsPostCollect(stage: LinqStage) : bool = LinqStageTraits.isPostCollect stage

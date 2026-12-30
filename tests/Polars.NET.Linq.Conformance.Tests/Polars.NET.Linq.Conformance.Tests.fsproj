@@ -32,6 +32,7 @@
     <Compile Include="SparkExpressionConformance.fs" />
     <Compile Include="RaisingRowsConformance.fs" />
     <Compile Include="TextCastConformance.fs" />
+    <Compile Include="KaminariQueries.fs" />
   </ItemGroup>
 
   <ItemGroup>
@@ -48,6 +49,7 @@
   <ItemGroup>
     <ProjectReference Include="..\..\api\Polars.FSharp\Polars.FSharp.fsproj" />
     <ProjectReference Include="..\..\kernel\Inazuma\Inazuma.csproj" />
+    <ProjectReference Include="..\..\api\Kaminari\Kaminari.csproj" />
     <ProjectReference Include="..\Polars.TestSupport\Polars.TestSupport.csproj" />
   </ItemGroup>
 
