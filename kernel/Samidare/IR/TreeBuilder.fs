@@ -207,8 +207,8 @@ module internal TreeBuilder =
                     | LinqStage.Lateral(sequence, keepsUnmatched, unmatched, resSelOpt) ->
                         JoinStages.lateral processStages state rowShape tail sequence keepsUnmatched unmatched resSelOpt
 
-                    | LinqStage.JoinAsOf(_, inner, outerKey, innerKey, outerByOpt, innerByOpt, resSelOpt, tolerance, strategy) ->
-                        JoinStages.joinAsOf env processStages state rowShape tail inner outerKey innerKey outerByOpt innerByOpt resSelOpt tolerance strategy
+                    | LinqStage.JoinAsOf stage ->
+                        JoinStages.joinAsOf env processStages state rowShape tail stage
 
                     | LinqStage.SetOp(methodInfo, secondExpr, key1Opt, key2Opt) ->
                         SetStages.setOp env processStages state rowShape tail methodInfo secondExpr key1Opt key2Opt

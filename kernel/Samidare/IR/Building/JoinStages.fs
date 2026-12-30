@@ -135,11 +135,13 @@ module internal JoinStages =
             | _ -> []
         else
             let cols = Set.ofList sideCols
-            ClrTypeHelper.GetModelProperties sideType
-            |> Array.toList
-            |> List.choose (fun (p: PropertyInfo) ->
-                if cols.Contains p.Name && isPlainValueType p.PropertyType then
-                    defaultOf p.PropertyType |> Option.map (fun d -> p.Name, d)
+            let isTuple = typeof<System.Runtime.CompilerServices.ITuple>.IsAssignableFrom sideType
+            // (A ValueTuple's members are fields.)
+            let members = if isTuple then [ for f in sideType.GetFields() -> f.Name, f.FieldType ] else [ for p in ClrTypeHelper.GetModelProperties sideType -> p.Name, p.PropertyType ]
+            members
+            |> List.choose (fun (name, memberType) ->
+                if cols.Contains name && isPlainValueType memberType then
+                    defaultOf memberType |> Option.map (fun d -> name, d)
                 else
                     None)
 
@@ -834,45 +836,68 @@ module internal JoinStages =
             refuse (scope.FallbackReason |> Option.defaultValue "an operator in it has no plan")
             continueWith (fallback state) rowShape tail
 
-    /// JoinAsOf.
-    let rec joinAsOf (env: StageEnv) (continueWith: StageContinuation) (state: CompiledLogicalQuery) (rowShape: RowShape) (tail: LinqStage list) (inner: Expression) (outerKey: LambdaExpression) (innerKey: LambdaExpression) (outerByOpt: LambdaExpression option) (innerByOpt: LambdaExpression option) (resSelOpt: LambdaExpression option) (tolerance: AsofTolerance option) (strategy: AsofStrategy) : CompiledLogicalQuery =
-        match env.ResolveSequence inner with
-        | Some rightPlan ->
+    /// An as-of join: each outer row with the one inner row nearest to it.
+    let rec joinAsOf (env: StageEnv) (continueWith: StageContinuation) (state: CompiledLogicalQuery) (rowShape: RowShape) (tail: LinqStage list) (stage: AsOfStage) : CompiledLogicalQuery =
+        let outerKey, innerKey, resSelOpt = stage.OuterOn, stage.InnerOn, stage.Result
+        // A row that a test of its side alone leaves out meets none: it is no longer there, or an outer one that is kept has no key.
+        let filtered (shape: RowShape) (tests: LambdaExpression list) (plan: LogicalPlan option) =
+            (plan, tests) ||> List.fold (fun plan test -> plan |> Option.bind (fun plan -> RowStages.tryFilter { state with Plan = plan } shape test))
+        let testsOfKey, testsOfRows = if stage.KeepsUnmatched then stage.OuterTests, [] else [], stage.OuterTests
+        match filtered RowShape.Empty stage.InnerTests (env.ResolveSequence stage.Inner), filtered rowShape testsOfRows (Some state.Plan) with
+        | Some rightPlan, Some leftPlan ->
+            let state = { state with Plan = leftPlan }
             let leftCols = (SchemaInference.inferPlanSchema state.Plan).ColumnNames
             let rightCols = (SchemaInference.inferPlanSchema rightPlan).ColumnNames
             let leftColSet = Set.ofList leftCols
             let leftCtx = PipelineStageParser.createContextWithScopeAndCols rowShape outerKey.Parameters.[0].Type leftCols outerKey.Parameters.[0].Name
+            let keyWhere (ctx: TranslationContext) =
+                (ExprTranslator.tryTranslateToScalar ctx outerKey.Body, List.rev testsOfKey)
+                ||> List.fold (fun key test ->
+                    match key, ExprTranslator.tryTranslateToScalar ctx test.Body with
+                    | Some key, Some holds -> Some(ScalarExpr.Conditional(holds, key, ScalarExpr.Literal(LiteralValue.Null LogicalTypes.Null)))
+                    | _ -> None)
             let rightCtx = PipelineStageParser.createContextWithScopeAndCols RowShape.Empty innerKey.Parameters.[0].Type rightCols innerKey.Parameters.[0].Name
-            match ExprTranslator.tryTranslateToScalar leftCtx outerKey.Body, ExprTranslator.tryTranslateToScalar rightCtx innerKey.Body with
+            match keyWhere leftCtx, ExprTranslator.tryTranslateToScalar rightCtx innerKey.Body with
             | Some leftOn, Some rightOn ->
-                let leftBy =
-                    match outerByOpt with
-                    | Some ob -> tryExtractKeyScalars (PipelineStageParser.createContextWithScopeAndCols rowShape ob.Parameters.[0].Type leftCols ob.Parameters.[0].Name) ob
-                    | None -> Some []
-                let rightBy =
-                    match innerByOpt with
-                    | Some ib -> tryExtractKeyScalars (PipelineStageParser.createContextWithScopeAndCols RowShape.Empty ib.Parameters.[0].Type rightCols ib.Parameters.[0].Name) ib
-                    | None -> Some []
+                let keys (shape: RowShape) (columns: string list) (selectors: LambdaExpression list) =
+                    let keys = selectors |> List.map (fun key -> tryExtractKeyScalars (PipelineStageParser.createContextWithScopeAndCols shape key.Parameters.[0].Type columns key.Parameters.[0].Name) key)
+                    if keys |> List.forall Option.isSome then Some(keys |> List.collect Option.get) else None
+                let leftBy, rightBy = keys rowShape leftCols stage.OuterBy, keys RowShape.Empty rightCols stage.InnerBy
                 match leftBy, rightBy with
                 // A key that does not translate: no join, rather than one that does not compare it.
                 | None, _ | _, None -> continueWith (fallback state) rowShape tail
+                | Some leftBy, Some rightBy when leftBy.Length <> rightBy.Length -> continueWith (fallback state) rowShape tail
                 | Some leftBy, Some rightBy ->
-                let uniqueSuffix = LinqConstants.DefaultRightSuffix
+                // A pair compared twice is one key.
+                let leftBy, rightBy = List.zip leftBy rightBy |> List.distinct |> List.unzip
+                // As in joinOver: an inner entity that no member tells is there gets a marker, unless its on key, never null in a match, does; one of a value type is its default where there is none.
+                let innerType = innerKey.Parameters.[0].Type
+                let isTold = match rightOn with ScalarExpr.Column c -> List.contains c rightCols | _ -> false
+                let rightPlan =
+                    if stage.KeepsUnmatched && EntityPacking.isUntold innerType && not isTold then
+                        LogicalPlan.WithColumns(rightPlan, [ ColumnResolver.presenceName (), ScalarExpr.Literal(LiteralValue.Bool true) ])
+                    else rightPlan
+                let rightCols = (SchemaInference.inferPlanSchema rightPlan).ColumnNames
+                let innerDefaults = if stage.KeepsUnmatched then valueSideDefaults innerType rightCols else []
+                let uniqueSuffix = uniqueJoinSuffix LinqConstants.DefaultRightSuffix leftColSet rightCols
                 let spec: LogicalAsOfJoinSpec =
                     {
-                        How = AsofKind.Left
+                        How = (if stage.KeepsUnmatched then AsofKind.Left else AsofKind.Inner)
                         LeftOn = leftOn
                         RightOn = rightOn
                         LeftBy = leftBy
                         RightBy = rightBy
-                        Strategy = strategy
-                        Tolerance = tolerance
-                        AllowEq = true
+                        Strategy = stage.Strategy
+                        Tolerance = stage.Tolerance
+                        AllowEq = stage.AllowEq
                         InputsInOrder = false
                         MaintainOrder = true
                         Suffix = Some uniqueSuffix
                     }
-                let asOfPlan = LogicalPlan.JoinAsOf(state.Plan, rightPlan, spec)
+                let asOfPlan =
+                    foldUnmatchedValueSides state.Plan rightPlan [] innerDefaults
+                        (fun c -> if leftColSet.Contains c then c + uniqueSuffix else c)
+                        (fun l r -> LogicalPlan.JoinAsOf(l, r, spec))
                 let leftScope = outerKey.Parameters.[0].Name
                 let rightScope =
                     match resSelOpt with
@@ -902,8 +927,8 @@ module internal JoinStages =
                     | None when keepsRowPaths resSel tail -> continueWith { state with Plan = asOfPlan } rowRowShape tail
                     | None ->
                         let tupleSel, proj = splitResultSelector resSel
-                        joinAsOf env continueWith state rowShape (LinqStage.Project proj :: tail) inner outerKey innerKey outerByOpt innerByOpt (Some tupleSel) tolerance strategy
+                        joinAsOf env continueWith { state with Plan = leftPlan } rowShape (LinqStage.Project proj :: tail) { stage with Result = Some tupleSel; OuterTests = testsOfKey }
             | _ ->
                 continueWith (fallback state) rowShape tail
-        | None ->
+        | _ ->
             continueWith (fallback state) rowShape tail

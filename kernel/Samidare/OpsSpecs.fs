@@ -25,6 +25,29 @@ type GroupReading =
         Source: Expression
     }
 
+/// An as-of join: each outer row with the one inner row that comes nearest to it.
+[<NoComparison; NoEquality>]
+type AsOfStage =
+    {
+        Inner: Expression
+        /// The keys it comes nearest by
+        OuterOn: LambdaExpression
+        InnerOn: LambdaExpression
+        /// The keys that are to be equal: pair by pair, a selector of several (`new { t.A, t.B }`) being as many
+        OuterBy: LambdaExpression list
+        InnerBy: LambdaExpression list
+        Result: LambdaExpression option
+        Tolerance: AsofTolerance option
+        Strategy: AsofStrategy
+        /// What is asked of a row of one side alone, before the nearest is looked for: a row of which it is not true meets none
+        OuterTests: LambdaExpression list
+        InnerTests: LambdaExpression list
+        /// Whether an equal key is a match
+        AllowEq: bool
+        /// Whether an outer row without a match is kept
+        KeepsUnmatched: bool
+    }
+
 /// Linear representation of query expressions before optimization/fusion
 [<RequireQualifiedAccess>]
 type LinqStage =
@@ -58,16 +81,7 @@ type LinqStage =
     | Prepend of Expression
     | Union of Expression * keyLambdaOpt: LambdaExpression option
     | Join of MethodInfo * Expression * LambdaExpression * LambdaExpression * LambdaExpression option
-    | JoinAsOf of
-        methodInfo: MethodInfo *
-        inner: Expression *
-        outerKey: LambdaExpression *
-        innerKey: LambdaExpression *
-        outerByOpt: LambdaExpression option *
-        innerByOpt: LambdaExpression option *
-        resSelOpt: LambdaExpression option *
-        tolerance: AsofTolerance option *
-        strategy: AsofStrategy
+    | JoinAsOf of AsOfStage
     | Explode of collectionLambda: LambdaExpression * resultLambdaOpt: LambdaExpression option
     | Unpivot of collectionLambda: LambdaExpression * resultLambdaOpt: LambdaExpression option
     | CrossJoin of innerExpr: Expression * resultLambdaOpt: LambdaExpression option

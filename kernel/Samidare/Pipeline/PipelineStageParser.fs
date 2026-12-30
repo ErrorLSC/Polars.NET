@@ -1841,18 +1841,46 @@ module internal PipelineStageParser =
                 | None -> AsofStrategy.Backward
 
             let stage =
-                LinqStage.JoinAsOf(
-                    m,
-                    inner,
-                    outerKey,
-                    innerKey,
-                    outerByOpt,
-                    innerByOpt,
-                    resSelOpt,
-                    tolerance,
-                    strat
-                )
+                LinqStage.JoinAsOf
+                    {
+                        Inner = inner
+                        OuterOn = outerKey
+                        InnerOn = innerKey
+                        OuterBy = Option.toList outerByOpt
+                        InnerBy = Option.toList innerByOpt
+                        Result = resSelOpt
+                        Tolerance = tolerance
+                        Strategy = strat
+                        OuterTests = []
+                        InnerTests = []
+                        AllowEq = true
+                        KeepsUnmatched = true
+                    }
 
+            flattenStages outer (stage :: acc)
+
+        // AsOfJoin, AsOfLeftJoin: the same by one condition over both rows, as SQL's ON says it.
+        | MethodCall(m, null, [ outer; inner; CleanLambda condition; CleanLambda result ]) when
+            (m.Name = "AsOfJoin" || m.Name = "AsOfLeftJoin") && condition.Parameters.Count = 2 && result.Parameters.Count = 2
+            ->
+            let said = AsOfConditions.split condition
+            let keepsUnmatched = m.Name = "AsOfLeftJoin"
+            let stage =
+                LinqStage.JoinAsOf
+                    {
+                        Inner = inner
+                        OuterOn = said.OuterOn
+                        InnerOn = said.InnerOn
+                        OuterBy = said.OuterBy
+                        InnerBy = said.InnerBy
+                        Result = Some result
+                        Tolerance = said.Tolerance
+                        Strategy = said.Strategy
+                        OuterTests = said.OfOuter
+                        InnerTests = said.OfInner
+                        AllowEq = said.AllowEq
+                        KeepsUnmatched = keepsUnmatched
+                    }
             flattenStages outer (stage :: acc)
 
         | MethodCall(m, null, [ first; second ]) when m.Name = "Intersect" || m.Name = "Except" ->

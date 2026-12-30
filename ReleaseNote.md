@@ -82,4 +82,6 @@
 * `OrderDescending()` of a list column with null items put the nulls first. They come last, as in LINQ to Objects.
 * Two sorts in a row (`OrderBy(a).OrderBy(b)`) by conditions on long lists (`list.Contains(x.Id)`) that are the same in their first 100 values lost one of the two keys: rows equal in the other came back in the wrong order.
 * `JoinAsOf` with group selectors: a result that read the group of the matched row (`(t, q) => new { t.Id, q.Symbol }`) failed with a column not found.
+* A struct on the side of a `JoinAsOf` that has no match is its default, as in a `LeftJoin`, and so is a `ValueTuple` in `LeftJoin`, `RightJoin`, `FullJoin` and `JoinAsOf`. Reading a member of one that is not nullable (`(t, c) => c.Value`) failed on the null.
+* `ReferenceEquals(x, null)` over a joined row (`obj.ReferenceEquals(k, null)` in F#) is computed by the engine, as `x == null` is. It was not translated.
 * The order given to `Over` counts wherever the expression in front of it has a `Shift`, a `Diff` or a running function: `(x.T - x.T.Shift(1)).Over(x.City, x.Day)` took the day for a second key of the partition and gave nulls.

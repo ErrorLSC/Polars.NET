@@ -147,9 +147,9 @@ module internal MissingRows =
             let outer = if method.Name = "RightJoin" || method.Name = "FullJoin" then missing element else element
             let other = if method.Name = "LeftJoin" || method.Name = "FullJoin" then missing (inner second) else inner second
             ofResult result outer other scope (pair outer other)
-        | LinqStage.JoinAsOf(_, second, _, _, _, _, result, _, _) ->
-            let other = missing (inner second)
-            ofResult result element other scope (pair element other)
+        | LinqStage.JoinAsOf asOf ->
+            let other = if asOf.KeepsUnmatched then missing (inner asOf.Inner) else inner asOf.Inner
+            ofResult asOf.Result element other scope (pair element other)
         | LinqStage.CrossJoin(second, result) -> ofResult result element (inner second) scope (inner second)
         | LinqStage.Lateral(sequence, keepsUnmatched, unmatched, result) ->
             let scope = (sequence.Parameters.[0], element) :: scope
@@ -244,7 +244,7 @@ module internal MissingRows =
                 let outer = if method.Name = "RightJoin" || method.Name = "FullJoin" then missing element else element
                 let other = if method.Name = "LeftJoin" || method.Name = "FullJoin" then missing (inner second) else inner second
                 bind result [ outer; other ]
-            | LinqStage.JoinAsOf(_, second, _, _, _, _, Some result, _, _) -> bind result [ element; missing (inner second) ]
+            | LinqStage.JoinAsOf({ Result = Some result } as asOf) -> bind result [ element; (if asOf.KeepsUnmatched then missing (inner asOf.Inner) else inner asOf.Inner) ]
             | LinqStage.Lateral(sequence, keepsUnmatched, unmatched, Some result) ->
                 let scope = [ sequence.Parameters.[0], element ]
                 let matched = ofSequence scope sequence.Body

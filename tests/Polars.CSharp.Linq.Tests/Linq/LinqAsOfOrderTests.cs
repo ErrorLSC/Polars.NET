@@ -4,6 +4,7 @@ namespace Polars.CSharp.Tests;
 
 public record AsOfProbe(int Id, string K, long At);
 public record AsOfChange(string K, long At, long Value);
+public record struct AsOfStep(string K, long At, long Value);
 public record AsOfMaybe(int Id, long? At);
 
 /// <summary>
@@ -24,6 +25,21 @@ public class LinqAsOfOrderTests
             .ToList();
 
         Assert.Equal([new { Id = 0, Value = 31L }], rows);
+    }
+
+    // An inner struct that is not there is its default, as in a LeftJoin; and a join behind another names its columns apart.
+    [Fact]
+    public void A_Missing_Struct_Is_Its_Default_And_Joins_Follow_Each_Other()
+    {
+        AsOfProbe[] items = [new(1, "a", 5), new(2, "b", 5)];
+        AsOfStep[] changes = [new("a", 3, 30), new("a", 7, 31)];
+
+        var rows = items.AsPolarsQueryable()
+            .JoinAsOf(changes, i => i.At, c => c.At, i => i.K, c => c.K, (i, c) => new { i.Id, i.At, i.K, Before = c.Value })
+            .JoinAsOf(changes, p => p.At, c => c.At, p => p.K, c => c.K, (p, c) => new { p.Id, p.Before, Behind = c.Value }, strategy: AsofStrategy.Forward)
+            .ToList();
+
+        Assert.Equal([new { Id = 1, Before = 30L, Behind = 31L }, new { Id = 2, Before = 0L, Behind = 0L }], rows);
     }
 
     public static TheoryData<AsofStrategy, bool> Cases()

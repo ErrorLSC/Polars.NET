@@ -59,7 +59,7 @@ record CityTotal(string City, decimal Total);
 | Namespace | What it is for |
 |---|---|
 | `Kaminari` | What a query is: `Query` and `Query<T>`, and the ways in: `Query.ScanParquet(path)` and its like over files, `Query.ScanRows(rows)` over rows in memory. LINQ's own steps (`System.Linq`) need no more |
-| `Kaminari.Linq` | `rows.AsQuery()`, the same as `Query.ScanRows(rows)`, and the awaited forms (`ToListAsync`, ...): extensions of any `IEnumerable<T>` and `IQueryable<T>`, seen only where they are asked for |
+| `Kaminari.Linq` | `rows.AsQuery()`, the same as `Query.ScanRows(rows)`, the joins by the nearest row (`AsOfJoin`, `AsOfLeftJoin`) and the awaited forms (`ToListAsync`, ...): extensions of any `IEnumerable<T>` and `IQueryable<T>`, seen only where they are asked for |
 | `Kaminari.Sql` | `SqlCatalog`: SQL over tables by name |
 
 ## Rules
@@ -99,6 +99,9 @@ record CityTotal(string City, decimal Total);
   neither table has to be sorted. `USING (symbol, time)` is short for the same, the last column being the one to come nearest by.
   * `ASOF LEFT JOIN` keeps the trades without a quote, `RIGHT` and `FULL` the quotes no trade took, `SEMI` and `ANTI` are the trades with and without one.
   * A condition of one table alone in `ON` is asked before the nearest row is looked for (`AND q.price > 0`: the last quote that has a price), one in `WHERE` of the row found. Of several quotes at one time the last that comes is taken, or the first looking ahead.
+  * In LINQ `trades.AsOfLeftJoin(quotes, (t, q) => t.Symbol == q.Symbol && t.Time >= q.Time, (t, q) => new { t.Id, Price = q == null ? (double?)null : q.Price })` and `AsOfJoin` (extensions of `Kaminari.Linq`): one condition, whose
+    parts mean what they do in `ON`. Without the last function the rows are pairs. `t.Time - q.Time <= TimeSpan.FromMinutes(5)` in it says how far apart the two may lie at most (the later less the earlier; whole days as
+    `t.Day.DayNumber - q.Day.DayNumber <= 5`), and so does a second bound, `t.Day >= r.Day && t.Day <= r.Day.AddDays(7)`. Anything else that reads both rows is refused where the join is written: it goes into a `Where` behind it.
 * **Recursive queries**: `WITH RECURSIVE t(id, depth) AS (SELECT id, 0 FROM staff WHERE boss IS NULL UNION ALL SELECT s.id, depth + 1 FROM t JOIN staff s ON s.boss = t.id) SELECT * FROM t` starts from the rows
   of the first part and makes more of those found last, round after round, until a round finds none. `UNION` leaves out rows found before, so it ends also where they go round in a circle.
   * The name stands for the rows of the last round, and may stand anywhere in the step: twice, in a subquery, an outer join, a group, a window. There may be several first parts and several steps, all with the same `UNION`.
@@ -163,6 +166,7 @@ record CityTotal(string City, decimal Total);
 | `Sql/SqlCatalog.cs` | `SqlCatalog`: the tables of SQL queries by name |
 | `Query.cs` | `Query<T>` (an `IQueryable<T>`: compiles, refuses, binds, reads the rows) and its provider |
 | `Linq/QueryExtensions.cs` | `AsQuery()` |
+| `Linq/AsOfJoinExtensions.cs` | `AsOfJoin` and `AsOfLeftJoin`; their condition is taken apart by the compiler (`Samidare/Pipeline/AsOfConditions.fs`) |
 | `Linq/GroupsQuery.cs`, `Linq/ChunksQuery.cs` | Queries whose elements are groups, or chunks: made of the engine's rows as they are read |
 | `Linq/Terminals.cs` | The queries that end in one value |
 | `Linq/AsyncQueryExtensions.cs` | The awaited forms |

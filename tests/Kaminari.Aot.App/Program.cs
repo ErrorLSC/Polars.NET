@@ -1,5 +1,6 @@
 using System.Runtime.CompilerServices;
 using Kaminari;
+using Kaminari.Linq;
 using Kaminari.Sazanami;
 using Kaminari.Sazanami.Data.Building;
 using Kaminari.Sazanami.Data.Mapping;
@@ -66,7 +67,22 @@ Check("unmarked rows to CSV", () => Refused("Unmarked", "written", () => CsvWrit
 Check("unmarked rows to JSON", () => Refused("Unmarked", "written", () => JsonWriter.WriteRows(Path.Combine(directory, "u.json"), [new Unmarked(1, null)])));
 Check("unmarked nested rows read", () => Refused("Unmarked", "read", () => ParquetFile.ReadList<Unmarked>(Path.Combine(directory, "o.parquet"))));
 Check("SQL parameters", SqlParameters);
+Check("as-of joins", AsOfJoins);
 return failures;
+
+// The condition of an as-of join is taken apart where it is written, and keys, tests and pairs are made of it.
+static void AsOfJoins()
+{
+    (int Id, string Of, DateTime At)[] asked = [(1, "a", new(2026, 1, 1, 10, 0, 0)), (2, "b", new(2026, 1, 1, 10, 0, 0)), (3, "a", new(2026, 1, 1, 18, 0, 0))];
+    Leg?[] legs = [new("a", 9), new("a", 11), new("b", 12)];
+    var given = legs.Select(static l => new { l!.Name, At = new DateTime(2026, 1, 1).AddHours(l.Ratio!.Value), l.Ratio });
+    (string Of, DateTime At, int Hour)[] tuples = [.. given.Select(static g => (g.Name, g.At, g.At.Hour))];
+    TimeSpan most = TimeSpan.FromHours(3);
+    Same("1:9 2: 3:11", string.Join(' ', asked.AsQuery().AsOfLeftJoin(given, (t, q) => t.Of == q.Name && t.At >= q.At, (t, q) => new { t.Id, Ratio = q == null ? null : q.Ratio }).ToList().Select(static r => $"{r.Id}:{r.Ratio}")));
+    Same("1:9", string.Join(' ', asked.AsQuery().AsOfJoin(given, (t, q) => t.Of == q.Name && t.At >= q.At && t.At - q.At <= most && q.Ratio > 1).ToList().Select(static p => $"{p.Outer.Id}:{p.Inner.Ratio}")));
+    Same("1:9 2:0 3:11", string.Join(' ', asked.AsQuery().AsOfLeftJoin(tuples, (t, q) => t.Of == q.Of && t.At >= q.At && q.Hour > 1).ToList().Select(static p => $"{p.Outer.Id}:{p.Inner.Hour}")));
+    Same("2:12", string.Join(' ', asked.AsQuery().AsOfLeftJoin(given, (t, q) => t.Of == q.Name && t.At < q.At && t.Id == 2, (t, q) => new { t.Id, Ratio = q == null ? null : q.Ratio }).Where(static r => r.Ratio != null).ToList().Select(static r => $"{r.Id}:{r.Ratio}")));
+}
 
 // A list of each type SQL has values of, short and long enough to be read as a table, and the values of an interpolated text.
 static void SqlParameters()
