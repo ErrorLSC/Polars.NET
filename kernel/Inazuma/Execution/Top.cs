@@ -32,6 +32,8 @@ internal sealed unsafe class TopGathering : IPartialGathering
     private long _count, _morsel, _row;
     private FilterProgram? _bound; // of the first key: what may still be among the first rows
     private ulong _boundImage = ulong.MaxValue; // what it was made of, where the threads share theirs
+    private readonly FilterProgram.State _tested = new(); // what the bound `_testedBy` says of a dictionary's entries, for the blocks that share it
+    private FilterProgram? _testedBy;
     private readonly FirstImages? _first; // theirs
     private ulong? _last; // of this thread's rows the last one asked for, where a row that ties with it is behind it
     private readonly NativeArray<ulong> _images = new(); // of rows kept, not told to the others yet
@@ -68,7 +70,12 @@ internal sealed unsafe class TopGathering : IPartialGathering
         if (_bound is not null)
         {
             isTrue = scratch.RentMask(length);
-            _bound.Outcomes(all.Slice(_keys[0], 1), length, scratch, isTrue, scratch.RentMask(length));
+            if (_bound != _testedBy)
+            {
+                _tested.Dispose(); // (emptied, to be used on)
+                _testedBy = _bound;
+            }
+            _bound.Outcomes(all.Slice(_keys[0], 1), length, scratch, isTrue, scratch.RentMask(length), _tested);
             kept = Masks.Count(isTrue);
             if (kept == 0) return;
         }
@@ -192,6 +199,7 @@ internal sealed unsafe class TopGathering : IPartialGathering
     public void Dispose()
     {
         _rows.Dispose();
+        _tested.Dispose();
         _images.Dispose();
     }
 }
