@@ -387,6 +387,73 @@ module SqlParserTests =
         Assert.StartsWith("FILTER clauses are not supported", spark "count(a) FILTER (WHERE a > 1)")
         Assert.StartsWith("Named windows are not supported", spark "sum(a) OVER w")
 
+    /// An expression whose parameters are written as `<name>`.
+    let private withValues (text: string) =
+        let value (t: SqlToken) = SqlExprKind.Literal(SqlLiteral.Parameter($"<{t.Text}>", Kaminari.Samidare.IR.LiteralValue.Int32 1))
+        match (selectOf (fst (SqlParser.parseQueryWith [||] value ("SELECT " + text)))).Items with
+        | [ SqlSelectItem.Expr(e, _) ] -> SqlFormat.expression e
+        | other -> failwithf "unexpected items %A" other
+
+    /// @ $ ? -> ->> <- <@ @> <-> :: : [] () and lambdas have no standard, and meet: each text has one reading, with spaces and without.
+    [<Theory>]
+    [<InlineData("j -> 'a' ->> 'b'", "json_extract_string(json_extract(j, 'a'), 'b')")>]
+    [<InlineData("j->'a'->>'b'", "json_extract_string(json_extract(j, 'a'), 'b')")>]
+    [<InlineData("j ->> 'a' = '1' AND b", "((json_extract_string(j, 'a') = '1') AND b)")>]
+    [<InlineData("'x' || j ->> 'a' || 'y'", "(('x' || json_extract_string(j, 'a')) || 'y')")>]
+    [<InlineData("1 + j -> 0 * 2", "(1 + (json_extract(j, 0) * 2))")>]
+    [<InlineData("j->-1", "json_extract(j, (-1))")>]
+    [<InlineData("a - j->1", "(a - json_extract(j, 1))")>]
+    [<InlineData("a->1-1", "(json_extract(a, 1) - 1)")>]
+    [<InlineData("(j ->> 'a')::INTEGER", "CAST(json_extract_string(j, 'a') AS INTEGER)")>]
+    [<InlineData("j::VARCHAR -> 'a'", "json_extract(CAST(j AS VARCHAR), 'a')")>]
+    [<InlineData("l[1] -> 'a'", "json_extract((l[1]), 'a')")>]
+    [<InlineData("l[a->0:$b]", "(l[json_extract(a, 0):<b>])")>]
+    [<InlineData("[$a:$b]", null)>]
+    [<InlineData("l[$a:$b]", "(l[<a>:<b>])")>]
+    [<InlineData("l[?:?]", "(l[<1>:<2>])")>]
+    [<InlineData("j -> $k", "json_extract(j, <k>)")>]
+    [<InlineData("j->$1", "json_extract(j, <1>)")>]
+    [<InlineData("j->?", "json_extract(j, <1>)")>]
+    [<InlineData("j->>@k", "json_extract_string(j, <k>)")>]
+    [<InlineData("x<@low", "(x < <low>)")>]
+    [<InlineData("x<$low", "(x < <low>)")>]
+    [<InlineData("x<?", "(x < <1>)")>]
+    [<InlineData("x <@ low", "list_has_all(low, x)")>]
+    [<InlineData("x @>@low", "list_has_all(x, <low>)")>]
+    [<InlineData("x@>$low", "list_has_all(x, <low>)")>]
+    [<InlineData("n-$1", "(n - <1>)")>]
+    [<InlineData("$1-$2", "(<1> - <2>)")>]
+    [<InlineData("-?+?", "((-<1>) + <2>)")>]
+    [<InlineData("?::DATE", "CAST(<1> AS DATE)")>]
+    [<InlineData("$1::DATE", "CAST(<1> AS DATE)")>]
+    [<InlineData("a$1+$b", "(a$1 + <b>)")>]
+    [<InlineData("$$?$$||?", "('?' || <1>)")>]
+    [<InlineData("$t$$1$t$||$1", "('$1' || <1>)")>]
+    [<InlineData("$$a$$$$b$$", null)>]
+    [<InlineData("list_transform(l, x -> x -> 'a')", "list_transform(l, x -> json_extract(x, 'a'))")>]
+    [<InlineData("list_transform(l, x->x->>'a'||$b)", "list_transform(l, x -> (json_extract_string(x, 'a') || <b>))")>]
+    [<InlineData("list_transform(l, (x, i) -> x -> i)", "list_transform(l, (x, i) -> json_extract(x, i))")>]
+    [<InlineData("list_transform(l, lambda x: x -> 'a')", "list_transform(l, x -> json_extract(x, 'a'))")>]
+    [<InlineData("list_filter(l, lambda x: x[1:2] = $a)", "list_filter(l, x -> ((x[1:2]) = <a>))")>]
+    [<InlineData("list_transform(j -> 'a', x -> x)", "list_transform(json_extract(j, 'a'), x -> x)")>]
+    [<InlineData("lower(j -> 'a')", "lower(json_extract(j, 'a'))")>]
+    [<InlineData("coalesce(b, j -> 'a')", "coalesce(b, json_extract(j, 'a'))")>]
+    [<InlineData("lower((j) -> 'a')", "lower(json_extract(j, 'a'))")>]
+    [<InlineData("coalesce(b, (j) ->> 'a')", "coalesce(b, json_extract_string(j, 'a'))")>]
+    [<InlineData("j -> 'a' AT TIME ZONE 'UTC'", "timezone('UTC', json_extract(j, 'a'))")>]
+    [<InlineData("a <-> b -> 0", "(a <-> json_extract(b, 0))")>]
+    [<InlineData("CASE WHEN a THEN j -> 'a' ELSE ? END", "(CASE WHEN a THEN json_extract(j, 'a') ELSE <1> END)")>]
+    [<InlineData("? ? 'a'", null)>]
+    [<InlineData("j ?| l", null)>]
+    [<InlineData("j -> 'a'::INTEGER", null)>]
+    [<InlineData("j -> 'a'[1]", null)>]
+    [<InlineData("j ->", null)>]
+    [<InlineData("->> 'a'", null)>]
+    let ``Signs beside each other have one reading`` (text: string) (expected: string) =
+        if isNull expected then Assert.Throws<SqlException>(fun () -> withValues text |> ignore) |> ignore
+        else
+            Assert.Equal(expected, withValues text)
+
     [<Fact>]
     let ``Backticks quote names in the Spark expression dialect only`` () =
         let spark = SqlParser.parseExpression SqlDialect.SparkExpression "`a b` > 0"

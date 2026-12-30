@@ -89,6 +89,24 @@ type DigestAlgorithm =
     /// 32 bytes.
     | Sha256
 
+/// What ScalarFunction.JsonRead tells of the value it finds in a JSON text.
+[<RequireQualifiedAccess>]
+type JsonReading =
+    /// The value as it is written, JSON again: a text.
+    | Json
+    /// The text of a string, any other value as it is written; null for a JSON null.
+    | Text
+    /// The same of a value alone: null for an object or an array too.
+    | Scalar
+    /// What it is, as a text: OBJECT, ARRAY, VARCHAR, BOOLEAN, NULL, UBIGINT, BIGINT (a whole number below 0) or DOUBLE.
+    | Type
+    /// How many items its array has, an Int64; 0 for another value.
+    | Length
+    /// The names of its object's members, a list of texts; an empty one for another value.
+    | Names
+    /// Whether there is one at all, a JSON null among them: never null but for a null text.
+    | Exists
+
 /// How ScalarFunction.FormattedText writes a value.
 [<RequireQualifiedAccess>]
 type ValueNotation =

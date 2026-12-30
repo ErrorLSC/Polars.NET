@@ -149,6 +149,7 @@ module internal SqlExpressions =
               "regexp_matches"; "regexp_full_match"; "regexp_replace"; "regexp_extract"; "regexp_extract_all"; "regexp_split_to_array"; "str_split_regex"; "string_split_regex"; "regexp_escape"
               "ifnull"; "greatest"; "least"; "xor"; "bit_count"; "repeat"; "chr"; "ascii"; "unicode"; "ord"; "translate"; "strlen"; "normalize"; "is_normalized"; "nfc_normalize"
               "md5"; "sha1"; "sha256"; "hex"; "to_hex"; "unhex"; "from_hex"; "to_base64"; "base64"; "from_base64"; "encode"; "decode"; "levenshtein"; "editdist3"; "hash"; "typeof"; "iif"; "format"; "printf"; "random"
+              "json_extract"; "json_extract_path"; "json_extract_string"; "json_extract_path_text"; "json_value"; "json_query"; "json_type"; "json_array_length"; "json_keys"; "json_exists"; "json_valid"
               "floor"; "ceil"; "ceiling"; "trunc"; "sign"; "mod"; "sqrt"; "cbrt"; "exp"; "ln"; "log"; "log10"; "log2"; "power"; "pow"; "pi"; "degrees"; "radians"
               "sin"; "cos"; "tan"; "asin"; "acos"; "atan"; "atan2"; "sinh"; "cosh"; "tanh"
               "date_trunc"; "time_bucket"; "date_bin"; "date_part"; "datepart"; "date_diff"; "datediff"; "date_sub"; "datesub"; "last_day"
@@ -164,7 +165,7 @@ module internal SqlExpressions =
               "list_position"; "list_indexof"; "array_position"; "array_indexof"; "list_intersect"; "array_intersect"; "list_has_any"; "array_has_any"; "list_has_all"; "array_has_all" ]
 
     /// Functions of a list and of what is worked out for each item of it (`x -> x + 1`).
-    let private itemNames = set [ "list_transform"; "array_transform"; "list_apply"; "array_apply"; "list_filter"; "array_filter" ]
+    let private itemNames = SqlLexer.itemFunctions
 
     let private functionName (call: SqlFunctionCall) =
         match call.Name with
@@ -3029,6 +3030,50 @@ module internal SqlExpressions =
         | [ one ] -> value one LogicalTypes.String
         | texts -> joinedTexts texts
 
+    /// `reading` of the value at `key` in a JSON text: a member's name, an item's number from 0 (below 0 from the end) or a path (`$.a[0]`), written as a literal; the whole
+    /// text's where there is none.
+    and private jsonRead (binder: SqlBinder) (name: string) (reading: JsonReading) (textSpan: SqlSpan) (text: SqlValue) (key: (SqlSpan * SqlValue) option) : SqlValue =
+        let t = match reading with JsonReading.Length -> LogicalTypes.Int64 | JsonReading.Exists -> LogicalTypes.Boolean | JsonReading.Names -> LogicalType.ListOf LogicalTypes.String | _ -> LogicalTypes.String
+        let json =
+            match SqlTypes.classify text.Type with
+            | SqlTypeClass.String -> text.Expr
+            | SqlTypeClass.Null -> lit (LiteralValue.Null LogicalTypes.String)
+            | other ->
+                let hint =
+                    match other with
+                    | SqlTypeClass.Struct _ -> "A struct's field is read as s.a."
+                    | SqlTypeClass.Map _ -> "A map's value is read as m['key']."
+                    | SqlTypeClass.List _ -> "A list's item is read as l[1], from 1 on."
+                    | _ -> "JSON is text: cast it to VARCHAR where it holds JSON."
+                fail binder textSpan $"{name} reads JSON, which is a text, not a value of type {SqlTypes.display text.Type}" (Some hint)
+        let path =
+            match key with
+            | None -> Some "$"
+            | Some(span, key) ->
+                match key.Expr with
+                | _ when SqlTypes.isNull key.Type -> None
+                | ScalarExpr.Literal(LiteralValue.String "") -> fail binder span "The key is empty" (Some "The whole text is '$', the member with an empty name '$.\"\"'.")
+                | ScalarExpr.Literal(LiteralValue.String s) when s.[0] = '/' ->
+                    fail binder span $"'{s}' is a JSON pointer, which is not supported" (Some $"Write a path: '$.a.b[0]'. A name that begins with a slash is '{Kaminari.Sazanami.Json.JsonPath.OfName s}'.")
+                | ScalarExpr.Literal(LiteralValue.String s) when s.[0] = '$' ->
+                    try Kaminari.Sazanami.Json.JsonPath.Parse s |> ignore
+                    with :? FormatException as e -> fail binder span $"'{s}' is no path into JSON: {e.Message}" (Some $"A path is '$.name[0]', with names in double quotes where they hold a point: '$.\"a.b\"'. A name that begins with $ is '{Kaminari.Sazanami.Json.JsonPath.OfName s}'.")
+                    Some s
+                | ScalarExpr.Literal(LiteralValue.String s) -> Some(Kaminari.Sazanami.Json.JsonPath.OfName s)
+                | ScalarExpr.Literal(LiteralValue.Int32 n) -> Some(Kaminari.Sazanami.Json.JsonPath.OfIndex n)
+                | _ ->
+                    fail binder span $"The key {name} reads a value by is written as a literal or given as a parameter: a name, a number from 0 on, or a path"
+                        (Some "j -> 'name', j -> 0, j -> '$.a[0]'. A function of each item (x -> ...) stands in list_transform and list_filter alone.")
+        match path with
+        | None -> nullOf t
+        | Some path ->
+            // (Of the JSON a step before took: one path, and the text is read once.)
+            let json, path =
+                match json with
+                | ScalarExpr.Function(ScalarFunction.JsonRead(JsonReading.Json, before), [ whole; _ ], _) -> whole, before + path.Substring 1
+                | _ -> json, path
+            value (ScalarExpr.Function(ScalarFunction.JsonRead(reading, path), [ json; ScalarExprOps.unguarded ], t)) t
+
     /// `CAST(v AS target)`, `TRY_CAST(v AS target)`.
     and private castTo (binder: SqlBinder) (span: SqlSpan) (operandSpan: SqlSpan) (v: SqlValue) (target: LogicalType) (isTry: bool) : SqlValue =
         // A conversion that cannot fail is a strict Cast; one that may is checked (CheckedNarrow, CheckedRescale,
@@ -3522,6 +3567,11 @@ module internal SqlExpressions =
             | "list_concat" | "array_concat" | "list_cat" | "array_cat" -> bindTogether binder "concatenate" call.Arguments
             | "list_intersect" | "array_intersect" | "list_has_any" | "array_has_any" | "list_has_all" | "array_has_all" -> bindTogether binder "compare the items of" call.Arguments
             | "nullif" | "map" | "typeof" -> call.Arguments |> List.map (bind binder)
+            // (`x -> x + 1` where no function of an item is taken reads as JSON of a column x.)
+            | "json_extract" when call.Name.Head.Span.Length = 2 && call.Arguments.Head.Kind.IsColumn ->
+                try call.Arguments |> List.map (bind binder)
+                with :? SqlException as e when e.Span = call.Arguments.Head.Span ->
+                    raise (SqlException(e.Reason, binder.Text, e.Span, Some "-> takes a value out of a JSON text. A function of each item (x -> ...) stands as the second argument of list_transform and list_filter alone."))
             | _ -> call.Arguments |> List.map (bind binder >> ofAnySize)
         let arity (counts: int list) =
             if not (counts |> List.contains args.Length) then
@@ -3949,6 +3999,36 @@ module internal SqlExpressions =
         | "printf" ->
             if args.IsEmpty then fail binder span $"{name}() takes a format and the values it writes" (Some(if name = "format" then "format('{}: {:.2f}', name, price)" else "printf('%s: %.2f', name, price)"))
             formatted binder span name (call.Arguments |> List.map (fun a -> a.Span)) (stringLiteral 0) args.Tail
+        | "json_valid" ->
+            arity [ 1 ]
+            value (fn ScalarFunction.JsonValid [ textArg 0 ] LogicalTypes.Boolean) LogicalTypes.Boolean
+        | "json_extract"
+        | "json_extract_path"
+        | "json_query"
+        | "json_extract_string"
+        | "json_extract_path_text"
+        | "json_value"
+        | "json_exists"
+        | "json_type"
+        | "json_array_length"
+        | "json_keys" ->
+            let reading, takesWhole =
+                match name with
+                | "json_extract" | "json_extract_path" | "json_query" -> JsonReading.Json, false
+                | "json_extract_string" | "json_extract_path_text" -> JsonReading.Text, false
+                | "json_value" -> JsonReading.Scalar, false
+                | "json_exists" -> JsonReading.Exists, false
+                | "json_type" -> JsonReading.Type, true
+                | "json_array_length" -> JsonReading.Length, true
+                | _ -> JsonReading.Names, true
+            arity (if takesWhole then [ 1; 2 ] else [ 2 ])
+            // (As it is written: j -> 'a'.)
+            let written =
+                match call.Name.Head.Span.Length, name with
+                | 2, "json_extract" -> "->"
+                | 3, "json_extract_string" -> "->>"
+                | _ -> $"{name}()"
+            jsonRead binder written reading call.Arguments.[0].Span args.[0] (if args.Length = 2 then Some(call.Arguments.[1].Span, args.[1]) else None)
         | "random" ->
             // Another one for each row, and for each place it is written at.
             if not args.IsEmpty then fail binder span "random() takes no arguments" (Some "Numbers that come again are hash(id, 42) % 100: the same for a row each time.")

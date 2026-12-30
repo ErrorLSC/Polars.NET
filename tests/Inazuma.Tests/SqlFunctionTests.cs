@@ -77,6 +77,7 @@ public sealed class SqlFunctionTests : IClassFixture<SqlFunctionTests.SqlData>
     [MemberData(nameof(SqlCases.BytesAndDistances), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.Formats), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.UnitsPassed), MemberType = typeof(SqlCases))]
+    [MemberData(nameof(SqlCases.Json), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.Maps), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.MapKeys), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.Arrays), MemberType = typeof(SqlCases))]
@@ -379,6 +380,54 @@ public sealed class SqlFunctionTests : IClassFixture<SqlFunctionTests.SqlData>
     [InlineData("age(DATE '2024-01-01', DATE '2024-01-01')", "date_sub('month', a, b)")]
     [InlineData("random(42)", "hash(id, 42) % 100")]
     public void AFormatThatIsNone_IsRefused(string value, string message) => Assert.Contains(message, Assert.ThrowsAny<Exception>(() => Rows($"SELECT {value} FROM (VALUES (1, 'a')) t(i, s)")).Message);
+
+    /// <summary>Where JSON is our own: a value is the part of the text as it stands, of members of one name the last counts, and JSON is what RFC 8259 says it is.</summary>
+    [Fact]
+    public void Json_IsAPartOfTheText()
+    {
+        void Gives(object? expected, string value) => Assert.Equal(expected, Rows($"SELECT {value}").Single()[0]);
+        Gives("{ \"b\" : 1.50 }", """'{"a": { "b" : 1.50 } }' -> 'a'""");
+        Gives("1e3", """'{"a":1e3}' ->> 'a'""");
+        Gives("2", """'{"a":1,"a":2}' ->> 'a'""");
+        Gives(null, """'{"a":{"b":1},"a":{"c":2}}' ->> '$.a.b'""");
+        Gives(false, """json_valid('{"a":1,}')""");
+        Gives(false, "json_valid('NaN')");
+        // The standard's: a value alone as a text, and the JSON of whatever there is.
+        Gives("x", """json_value('{"a":{"b":"x"}}', '$.a.b')""");
+        Gives(null, """json_value('{"a":{"b":"x"}}', '$.a')""");
+        Gives("\"x\"", """json_query('{"a":{"b":"x"}}', '$.a.b')""");
+        Gives(true, """json_exists('{"a":null}', 'a') AND NOT json_exists('{"a":null}', 'b')""");
+        // Behind an arrow stands the key alone, however little space there is; a parameter is one too.
+        Gives("3", """'[1,2,3]'->-1""");
+        Gives(4, """('{"a":3}'->>'a')::INTEGER+1""");
+        Gives("x3", """'x'||'{"a":3}'->>'a'""");
+        Gives(true, """'{"a":3}'->>'a'='3' AND '{"a":3}'->>'a' IN ('3')""");
+        Gives("a b", """'{"a b":"a b"}'->>'a b'""");
+        // In a lambda the first arrow is its own, the others JSON's.
+        Assert.Equal((string[])["1", "2"], Assert.IsType<IEnumerable<object?>>(Rows("""SELECT list_transform(['{"a":1}', '{"a":2}'], x -> x ->> 'a')""").Single()[0], exactMatch: false));
+        Assert.Equal(["1"], Rows("""SELECT j -> 'a' FROM (VALUES ('{"a":1}')) t(j) WHERE lower(j -> 'a') = '1'""").Select(static row => row[0]));
+    }
+
+    /// <summary>A text that is no JSON fails the query where it is read, says why and where; a key that is none is refused as the query is compiled.</summary>
+    [Theory]
+    [InlineData("""'{"a":1' -> 'b'""", "is no JSON: The input ends inside a value.")]
+    [InlineData("""'{"a":1} x' ->> 'a'""", "There is more behind the value (at byte 8)")]
+    [InlineData("json_type('')", "is no JSON")]
+    [InlineData("json_keys('{')", "json_valid(x) tells which are")]
+    [InlineData("'{}' -> ''", "The key is empty")]
+    [InlineData("'{}' -> '/a/b'", "is a JSON pointer")]
+    [InlineData("'{}' -> '$.a[*]'", "a path names one value")]
+    [InlineData("'{}' -> '$a'", "A name that begins with $ is '$.\"$a\"'")]
+    [InlineData("s -> s", "is written as a literal or given as a parameter")]
+    [InlineData("'{}' ->> 'a'::INTEGER", "('{}' ->> 'a')::INTEGER")]
+    [InlineData("'{}' ->> 'a'[1]", "('{}' ->> 'a')[1]")]
+    [InlineData("{'a': 1} -> 'a'", "A struct's field is read as s.a")]
+    [InlineData("[1] -> 0", "from 1 on")]
+    [InlineData("lower(x -> x + 1)", "stands in list_transform and list_filter alone")]
+    [InlineData("lower(q -> q + 1)", "stands as the second argument of list_transform")]
+    [InlineData("s ? 'a'", "json_exists(j, 'key')")]
+    [InlineData("json_extract('{}')", "takes 2 argument(s)")]
+    public void WhatIsNoJson_OrNoKey_IsTold(string value, string message) => Assert.Contains(message, Assert.ThrowsAny<Exception>(() => Rows($"SELECT {value} FROM (VALUES ('a', 'b')) t(s, x)")).Message);
 
     /// <summary>A random number for each row and for each place it is written at, evenly from 0 to 1.</summary>
     [Fact]

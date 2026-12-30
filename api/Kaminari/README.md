@@ -164,6 +164,14 @@ record CityTotal(string City, decimal Total);
   * A hole where a table's or a column's name would stand, inside quotes, or alone in `ORDER BY` or `GROUP BY` is refused. `SELECT {name}` cannot be told: it is a column of that text.
   * The `$` makes the parameters, so it must be there where `Query` is called: **a text put together in a `string` first has its values in it as SQL**. So has `$"... {x}" + "..."`, one part of which has no `$`,
     and a text whose holes are all `const`; the analyzer `KSQ001` (in `Kaminari.Sazanami`) makes an error of the first of the two, the second is safe and puts a name kept in a `const` into the text.
+* **JSON in SQL** is text. `j -> 'user'` takes a member or an item (`j -> 0`, `-1` the last) as JSON, `j ->> 'name'` as text, and a path goes further at once: `j ->> '$.user.tags[0]'`. A member that is not there is NULL, and
+  so is a JSON `null` by `->>`. `json_extract` and `json_extract_string` are the same as functions, `JSON_VALUE`, `JSON_QUERY` and `JSON_EXISTS` the standard's; `json_type`, `json_array_length`, `json_keys` and `json_valid` tell what there is.
+  * The arrows come before arithmetic, `||` and comparisons, and after `::`: `'x' || j ->> 'a'` needs no parentheses, a cast of the value does: `(j ->> 'amount')::DECIMAL(12, 2)`.
+  * **A text that is no JSON fails the query** and is named. Where some may be none: `CASE WHEN json_valid(j) THEN j ->> 'a' END`.
+  * What `->` gives is the part of the text as it stands, white space too. Of members of one name the last counts.
+  * In `list_transform(l, x -> x ->> 'a')` the first arrow is that of the function.
+* **Texts by a format**: `format('{:>10}: {:,.2f}', name, total)` as Python has it, `printf('%-10s %8.2f', name, total)` as C has it. The format is written in the text of the query, and what does not fit its values is told before
+  a row is read. A `DECIMAL` is rounded by its digits.
 * **Buckets of time**: `time_bucket(INTERVAL '15 minutes', ts)` is the start of the bucket `ts` lies in (`date_bin` is the same). Days, weeks and shorter ones count from Monday 2000-01-03, months, quarters and years from
   2000-01-01. A third argument moves them: an origin (`TIMESTAMP '2024-01-07 00:00:00'`; of months the first day of one) or an offset (`INTERVAL '6 hours'`). A date stays a `DATE` where all is whole days.
   * Buckets of a `TIMESTAMPTZ` are those **the catalog's clocks show**, as those of `date_trunc` are, not UTC's as in DuckDB and TimescaleDB: a day begins at midnight there (the same where the catalog's zone is UTC, as it is unless said). In an hour shown twice, buckets of up to an hour are there twice; a longer one is longer by that hour.

@@ -13,6 +13,8 @@ writing a JSON tokenizer, a field-by-field document reader or a string unescaper
 | The tokens of UTF-8 JSON in one span, as `Utf8JsonReader` gives them (newline-delimited records, or one value) | `JsonTokenReader` (`Lines`, `Value`, `NextRecord`, `Read`, `Skip`, `TryGetInt64` / `TryGetDouble`, `CopyString`, `GetString`) |
 | A document's fields read by name (table metadata, catalog responses, statistics), nothing copied | `JsonFields` (`Names`, `Object` / `TryObject`, `Root`, `Collect`, `Member`, `IndexOfName`, `Items`, `Members`, `Values`, `String`, `Utf8`, `Int64`, `Int32`, `Double`, `Single`, `Boolean`, `Text`, `WriteRaw`) over `JsonSlot`s |
 | JSON text held in a string, read as UTF-8 (on the stack when short, else in native memory) | `JsonFields.ReadText` |
+| One value out of a JSON text by a path (`$.a[0]`), the text checked to its end, no exception for one that is no JSON | `JsonPath` (`Parse`, `TryFind`) |
+| Whether a text is JSON; the end of a value, without an exception; what is wrong with a text | `JsonScan` (`IsValid`, `Value`, `Nested`, `Failure`) |
 | Where a document of one top-level array can be cut between elements, in order or in parallel | `JsonArrayScanner` (`Scan`, `Summarize`, `Resume`, `EscapedAfter`) |
 | Where a run of plain string bytes stops; a string's content unescaped into UTF-8; a byte escaped for writing (`\u00xx` in either case) | `JsonStrings` (`Stop`, `StopNarrow`, `Unescape`, `Escape`) |
 | A read failure at a byte offset | `JsonSyntaxException` (`Position`) |

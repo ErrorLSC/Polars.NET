@@ -6,6 +6,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Filters;
+using Kaminari.Sazanami.Json;
 using Kaminari.Sazanami.Text;
 
 namespace Kaminari.Sazanami.Blocks;
@@ -418,10 +419,14 @@ internal static unsafe partial class TextBlocks
         private int _room = Math.Max(16, 2 * texts.Length), _count, _row;
         private bool _hasNulls;
 
+        // The buffers of the strings, and behind them those of items that are no parts of them.
+        private BytesBuffer* _buffers = texts.Buffers;
+        private int _bufferCount = texts.BufferCount, _used, _size;
+        private byte* _made;
+
         public void Begin(int row) => _offsets[_row = row] = _count;
 
-        /// <summary>One more item of the row's list; of a length below 0 a null.</summary>
-        public void Add(int from, int length)
+        private UInt128* Next()
         {
             if (_count == _room)
             {
@@ -430,13 +435,42 @@ internal static unsafe partial class TextBlocks
                 _items = more;
                 _room *= 2;
             }
-            if (length < 0)
+            return _items + _count++;
+        }
+
+        /// <summary>One more item of the row's list; of a length below 0 a null.</summary>
+        public void Add(int from, int length)
+        {
+            UInt128* item = Next();
+            if (length >= 0)
             {
-                _hasNulls = true;
-                *(int*)(_items + _count++) = -1; // told from a string at the end
+                SetPart(item, _texts, _row, from, length);
                 return;
             }
-            SetPart(_items + _count++, _texts, _row, from, length);
+            _hasNulls = true;
+            *(int*)item = -1; // told from a string at the end
+        }
+
+        /// <summary>One more item: a JSON string's <paramref name="content"/> with its escapes replaced.</summary>
+        public void AddMade(ReadOnlySpan<byte> content)
+        {
+            if (_made == null || _size - _used < content.Length)
+            {
+                (_used, _size) = (0, Math.Max(content.Length, 4096));
+                _made = scratch.RentPointer<byte>(_size);
+                _buffers = WithOneMore(_buffers, _bufferCount++, new(_made, _size), scratch);
+            }
+            int length = JsonStrings.Unescape(content, new(_made + _used, content.Length), 0);
+            UInt128* item = Next();
+            *item = default;
+            if (length <= BytesTests.MaxInline)
+            {
+                *(int*)item = length;
+                new ReadOnlySpan<byte>(_made + _used, length).CopyTo(new((byte*)item + 4, length));
+                return;
+            }
+            SetLong((int*)item, _made, ref _used, length);
+            ((int*)item)[2] = _bufferCount - 1;
         }
 
         public ColumnBlock End()
@@ -446,6 +480,8 @@ internal static unsafe partial class TextBlocks
             *items = _texts;
             items->Values = _items;
             items->Valid = null;
+            items->Buffers = _buffers;
+            items->BufferCount = _bufferCount;
             if (_hasNulls)
             {
                 items->Valid = Bits(_count, scratch); // set by OR

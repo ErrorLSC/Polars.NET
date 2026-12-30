@@ -40,6 +40,9 @@ module internal SqlLexer =
               "WHERE"; "WINDOW"; "WITH" ],
             StringComparer.OrdinalIgnoreCase)
 
+    /// The functions that take one of each item of a list as their second argument: `list_transform(l, x -> x + 1)`.
+    let itemFunctions: FrozenSet<string> = FrozenSet.ToFrozenSet [ "list_transform"; "array_transform"; "list_apply"; "array_apply"; "list_filter"; "array_filter" ]
+
     let isReserved (word: string) = reserved.Contains word
 
     let private isWordStart (c: char) = Char.IsLetter c || c = '_'
@@ -75,7 +78,7 @@ module internal SqlLexer =
             | '<', '@' when not dialect.IsSpark && not (i + 2 < text.Length && isWordStart text.[i + 2]) -> "<@"
             | ':', ':' when not dialect.IsSpark -> "::"
             | ':', '=' when not dialect.IsSpark -> ":="
-            | '-', '>' when not dialect.IsSpark -> "->"
+            | '-', '>' when not dialect.IsSpark -> if i + 2 < text.Length && text.[i + 2] = '>' then "->>" else "->"
             | '=', '=' when dialect.IsSpark -> "=="
             | _ -> null
 

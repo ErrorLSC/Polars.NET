@@ -103,6 +103,26 @@ internal static class JsonStrings
         return bytes.Length;
     }
 
+    /// <summary>Whether a string's <paramref name="content"/> (between its quotes, its escapes valid) is <paramref name="value"/> with its escapes replaced.</summary>
+    public static bool UnescapesTo(ReadOnlySpan<byte> content, ReadOnlySpan<byte> value)
+    {
+        Span<byte> one = stackalloc byte[12];
+        while (true)
+        {
+            int backslash = content.IndexOf((byte)'\\');
+            if (backslash < 0) return content.SequenceEqual(value);
+            if (!value.StartsWith(content[..backslash])) return false;
+            content = content[backslash..];
+            value = value[backslash..];
+            // (A pair of surrogates, D800 to DBFF first, is two escapes.)
+            int length = content[1] != 'u' ? 2 : (content[2] | 0x20) == 'd' && (content[3] | 0x20) is (>= (byte)'8' and <= (byte)'9') or (byte)'a' or (byte)'b' ? 12 : 6;
+            int written = Unescape(content[..length], one, 0);
+            if (!value.StartsWith(one[..written])) return false;
+            content = content[length..];
+            value = value[written..];
+        }
+    }
+
     /// <summary>
     /// The UTF-8 of a string's <paramref name="content"/> (between its quotes, its escapes valid) with its escapes
     /// replaced, written to <paramref name="destination"/> (at least as long as the content): its length. An escaped

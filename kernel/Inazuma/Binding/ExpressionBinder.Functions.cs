@@ -4,6 +4,7 @@ using Kaminari.Samidare.IR;
 using Kaminari.Sazanami.Arrow.TypeSystem;
 using Kaminari.Sazanami.Blocks;
 using Kaminari.Sazanami.Expressions;
+using Kaminari.Sazanami.Json;
 using Kaminari.Sazanami.Kernels;
 using Kaminari.Sazanami.Text;
 using Microsoft.FSharp.Collections;
@@ -394,8 +395,16 @@ internal sealed partial class ExpressionBinder
                     ? Failing(e, type, [values], true, true, 0, node, (target, active, shown) => new LookupStep(target, values, lookup, active!, shown))
                     : Made(e, type, [values, otherwise], target => new LookupOrStep(target, values, otherwise, lookup));
             }
+            case ScalarExpr.Function { func: ScalarFunction.JsonRead { reading: var reading, path: var path }, args: [var text, var guard] } when IsTrue(guard) && IsText(text):
+            {
+                int input = Bind(text, node);
+                IArrowType read = reading.IsLength ? Int64Type.Default : reading.IsExists ? BooleanType.Default : reading.IsNames ? s_texts : StringViewType.Default;
+                return input == None ? None : Failing(e, read, [input], true, true, 0, node, (target, active, shown) => new JsonStep(target, input, JsonPath.Parse(path), reading, active!, shown));
+            }
+            case ScalarExpr.Function { func.IsJsonValid: true, args: [var text] } when IsText(text):
+                return Mapped(e, text, BooleanType.Default, node, static (target, input) => new IsJsonStep(target, input));
             // Where a guard is not true there is null, and no failure.
-            case ScalarExpr.Function { func: var f, args: [var value, var guard], returnType: var type } when (f.IsCheckedRescale || f.IsCheckedNarrow || f.IsCheckedCast || f.IsRequireListed) && !IsTrue(guard):
+            case ScalarExpr.Function { func: var f, args: [var value, var guard], returnType: var type } when (f.IsCheckedRescale || f.IsCheckedNarrow || f.IsCheckedCast || f.IsRequireListed || f.IsJsonRead) && !IsTrue(guard):
                 return Guarded(guard, type, always => ScalarExpr.NewFunction(f, Microsoft.FSharp.Collections.ListModule.OfArray([value, always]), type));
             case ScalarExpr.Function { func: { IsRequirePresent: true } required, args: var given } when !IsTrue(given.Last()) && TypeOf(given.Head) is { } present:
                 return Guarded(given.Last(), LogicalType.NewArrow(present), always => ScalarExpr.NewFunction(required, ListModule.OfArray([.. given.SkipLast(1), always]), LogicalType.NewArrow(present)));

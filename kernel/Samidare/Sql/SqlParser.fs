@@ -121,6 +121,8 @@ module internal SqlParser =
                     let alias = tokens.[lastImplicitAlias]
                     nearKeyword alias.Text |> Option.map (fun k -> k, alias)
                 else None
+            if t.Kind = SqlTokenKind.Parameter && this.Written t = "?" then
+                this.Fail($"Expected {what}{where}, found a ?", t.Span, "A ? is the place of a value given beside the text, and no operator: whether JSON has a key, PostgreSQL's j ? 'key', is json_exists(j, 'key').")
             if t.Kind = SqlTokenKind.Parameter then
                 this.Fail($"Expected {what}{where}, found {this.Describe t}", t.Span, "What is given beside the text is a value, never a name or a part of SQL: write those in the text.")
             match afterAlias with
@@ -1114,12 +1116,31 @@ module internal SqlParser =
                 this.Node(SqlExprKind.Unary(SqlUnaryOp.BitNot, operand), start)
             else this.Postfix()
 
-        /// A primary expression with what stands behind it, and the zones it is read in: `ts AT TIME ZONE 'Asia/Tokyo'` is `timezone('Asia/Tokyo', ts)`. It binds tighter than
-        /// arithmetic, less tight than a cast.
+        /// A primary expression with what stands behind it, and the zones it is read in: `ts AT TIME ZONE 'Asia/Tokyo'` is `timezone('Asia/Tokyo', ts)`; or the values taken of a
+        /// JSON text, from the left: `j -> 'a' ->> 'b'` is json_extract_string(json_extract(j, 'a'), 'b'). They bind tighter than arithmetic, less tight than a cast.
         member this.Postfix() : SqlExpr =
             let start = this.Peek.Span.Start
             let mutable e = this.WithParts()
-            while not dialect.IsSpark && this.IsWord "AT" && this.IsWord("TIME", 1) && this.IsWord("ZONE", 2) do
+            let atZone () = this.IsWord "AT" && this.IsWord("TIME", 1) && this.IsWord("ZONE", 2)
+            while not dialect.IsSpark && (this.IsSymbol "->" || this.IsSymbol "->>" || atZone ()) do
+              if not (atZone ()) then
+                let arrow = this.Advance()
+                let keyStart = this.Peek.Span.Start
+                let inParentheses = this.IsSymbol "("
+                let key =
+                    if this.AcceptSymbol "-" then this.Node(SqlExprKind.Unary(SqlUnaryOp.Negate, this.WithParts()), keyStart)
+                    else this.WithParts()
+                match key.Kind with
+                | SqlExprKind.Cast({ Kind = SqlExprKind.Literal(SqlLiteral.String _) }, _, _)
+                | SqlExprKind.Subscript({ Kind = SqlExprKind.Literal(SqlLiteral.String _) }, _) when not inParentheses ->
+                    let whole = text.Substring(e.Span.Start, key.Span.Start - e.Span.Start)
+                    let written = text.Substring(key.Span.Start, key.Span.Length)
+                    let behind = written.LastIndexOf(if key.Kind.IsCast then "::" else "[")
+                    this.Fail($"What stands behind the key {written.Substring(0, behind)} is of the key, not of the value", key.Span, $"Put the value in parentheses: ({whole}{written.Substring(0, behind)}){written.Substring behind}.")
+                | _ -> ()
+                let name: SqlName = [ { Text = (if arrow.Text = "->" then "json_extract" else "json_extract_string"); Quoted = false; Span = arrow.Span } ]
+                e <- this.Node(SqlExprKind.Function { Name = name; Distinct = false; Star = false; Arguments = [ e; key ]; OrderBy = []; IgnoreNulls = false; Filter = None; Over = None }, start)
+              else
                 let name: SqlName = [ { Text = "timezone"; Quoted = false; Span = this.Peek.Span } ]
                 for _ in 1..3 do this.Advance() |> ignore
                 let zone = this.WithParts()
@@ -1446,19 +1467,19 @@ module internal SqlParser =
             else None
 
         /// An argument of a function: an expression, or what is worked out for each item of a list (`x -> x + 1`, `(x, i) -> x`,
-        /// `lambda x: x + 1`).
-        member this.Argument() : SqlExpr =
+        /// `lambda x: x + 1`). The arrow is one of a function where one is asked for (`ofItems`), and JSON's everywhere else.
+        member this.Argument(ofItems: bool) : SqlExpr =
             let start = this.Peek.Span.Start
             let isName ahead = match this.PeekAt(ahead).Kind with SqlTokenKind.Word | SqlTokenKind.QuotedIdentifier -> true | _ -> false
             // The names between parentheses up to an arrow: `(x)`, `(x, i)`.
             let rec named ahead = isName ahead && (if this.IsSymbol(",", ahead + 1) then named (ahead + 2) else this.IsSymbol(")", ahead + 1) && this.IsSymbol("->", ahead + 2))
             let names () = this.CommaList(fun () -> this.Identifier "as the name of an item")
             if dialect.IsSpark then this.Expression()
-            elif isName 0 && this.IsSymbol("->", 1) then
+            elif ofItems && isName 0 && this.IsSymbol("->", 1) then
                 let item = this.Identifier "as the name of an item"
                 this.Advance() |> ignore
                 this.Node(SqlExprKind.Lambda([ item ], this.Expression()), start)
-            elif this.IsSymbol "(" && named 1 then
+            elif ofItems && this.IsSymbol "(" && named 1 then
                 let items = this.Parenthesized names
                 this.Advance() |> ignore
                 this.Node(SqlExprKind.Lambda(items, this.Expression()), start)
@@ -1482,7 +1503,11 @@ module internal SqlParser =
                             else
                                 this.AcceptWord "ALL" |> ignore
                                 false
-                        let arguments = this.CommaList(fun () -> this.Argument())
+                        let ofItems = name.Length = 1 && SqlLexer.itemFunctions.Contains(name.Head.Text.ToLowerInvariant())
+                        let mutable place = -1
+                        let arguments = this.CommaList(fun () ->
+                            place <- place + 1
+                            this.Argument(ofItems && place = 1))
                         // The order an aggregate reads its rows in: `array_agg(x ORDER BY y DESC, z)`.
                         let orderBy =
                             if this.IsWord "ORDER" && this.IsWord("BY", 1) then

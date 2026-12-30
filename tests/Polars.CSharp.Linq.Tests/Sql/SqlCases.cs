@@ -772,6 +772,26 @@ public static class SqlCases
         "SELECT format('{:5}|{:>5}|', '日本', '日本') AS a",
     ];
 
+    /// <summary>
+    /// JSON (Inazuma's alone). The texts are written as DuckDB writes JSON, without white space: it writes what it takes out anew, where ours is a part of the text as it stands.
+    /// </summary>
+    public static TheoryData<string> Json =>
+    [
+        $"SELECT j, j -> 'a' AS a, j ->> 'a' AS b, j -> 'b' -> 'c' AS c, j -> 'b' ->> 'c' AS d, j ->> '$.b.c' AS e, j -> 'a.b' AS f, j ->> '$.\"a.b\"' AS g, j ->> 'é' AS h FROM {JsonTexts} ORDER BY j",
+        $"SELECT j, j -> 0 AS a, j -> -1 AS b, j ->> 1 AS c, j -> 'l' -> 1 AS d, j -> '$.l[0]' AS e, j ->> '$.l[-1]' AS f, j ->> '$.l[#-2]' AS g, j -> '$[1]' AS h, j -> 'l' -> 2 ->> 'x' AS i, j -> '$' AS k FROM {JsonTexts} ORDER BY j",
+        $"SELECT j, json_type(j) AS a, json_type(j, 'a') AS b, json_type(j, '$.l[1]') AS c, json_array_length(j)::BIGINT AS d, json_array_length(j, 'l')::BIGINT AS e, json_keys(j) AS f, json_keys(j, 'b') AS g, json_valid(j) AS h, json_exists(j, 'a') AS i, json_exists(j, '$.l[2].x') AS k FROM {JsonTexts} ORDER BY j",
+        $"SELECT j ->> 'a' AS a, count(*) AS n FROM {JsonTexts} WHERE json_extract_string(j, 'a') IS NOT NULL AND j ->> 'a' <> '2' OR (j ->> 'b') IS NULL GROUP BY j ->> 'a' ORDER BY a NULLS FIRST",
+        "SELECT x, json_valid(x) AS a, CASE WHEN json_valid(x) THEN x ->> 'a' END AS b, CASE WHEN json_valid(x) AND x ->> 'a' = '1' THEN 'one' END AS c FROM (VALUES ('{\"a\":1}'), ('{\"a\":'), (''), ('a'), ('null'), (NULL), ('{\"a\":2}')) v(x) ORDER BY x",
+        "SELECT '{\"a\":\"5\"}' ->> 'a' || 'x' AS a, 'x' || ('{\"a\":\"5\"}' ->> 'a') AS b, ('{\"a\":\"5\"}' ->> 'a')::INTEGER + 1 AS c, '{\"a\":1}' ->> 'a' = '1' AS d, '[1,2]' -> 5 AS e, NULL::VARCHAR -> 'a' AS f, '{\"a\":1}' -> NULL AS g",
+        "SELECT list_transform(['{\"a\":1}', '{\"a\":\"b\"}'], x -> json_extract_string(x, 'a')) AS a, list_transform([1, 2], x -> x + 1) AS b",
+        $"SELECT json_extract_string(j, '$.b.c') AS a, json_extract(j, '$.b') AS b, json_extract_path_text(j, 'a') AS c, json_extract_path(j, 'l') AS d FROM {JsonTexts} ORDER BY j",
+    ];
+
+    private const string JsonTexts = """
+        (VALUES ('{"a":1,"b":{"c":"x"},"l":[1,"two",{"x":3}]}'), ('{"a":"it''s \"q\"","b":{"c":null,"d":[]}}'), ('{"a":null,"a.b":2,"l":[]}'), ('{"é":"ü","b":{"c":[1,2]}}'), ('[1,"two",null,{"a":2}]'), ('[]'), ('{}'),
+        ('"text"'), ('12'), ('-3'), ('1.5'), ('true'), ('null'), (NULL), ('{"a":"a text that is longer than twelve bytes, with a \\ and\ta tab","b":{"c":"and one that is long and has none of them"}}')) v(j)
+        """;
+
     /// <summary>The whole units between two times (Inazuma's alone).</summary>
     public static TheoryData<string> UnitsPassed =>
     [

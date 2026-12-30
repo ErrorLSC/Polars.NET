@@ -399,6 +399,10 @@ module internal SchemaInference =
                 | ScalarFunction.Digest _ | ScalarFunction.HexDecode | ScalarFunction.Base64Decode -> LogicalTypes.Binary
                 | ScalarFunction.HexEncode | ScalarFunction.Base64Encode -> LogicalTypes.String
                 | ScalarFunction.EditDistance -> LogicalTypes.Int64
+                | ScalarFunction.JsonRead(JsonReading.Length, _) -> LogicalTypes.Int64
+                | ScalarFunction.JsonRead(JsonReading.Exists, _) | ScalarFunction.JsonValid -> LogicalTypes.Boolean
+                | ScalarFunction.JsonRead(JsonReading.Names, _) -> LogicalType.ListOf LogicalTypes.String
+                | ScalarFunction.JsonRead _ -> LogicalTypes.String
                 | ScalarFunction.HashValues -> LogicalTypes.UInt64
                 | ScalarFunction.IntegerHex _ -> LogicalTypes.String
                 | ScalarFunction.FixedText _ | ScalarFunction.FloatScientific _ | ScalarFunction.PercentText _ | ScalarFunction.CustomNumberText _ | ScalarFunction.FormattedText _ -> LogicalTypes.String

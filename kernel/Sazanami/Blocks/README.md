@@ -28,6 +28,7 @@ kernel that must handle offsets, dictionaries and constants itself.
 | Numbers added up or their extremes picked, over a block or by the group of each row; nulls counted | `AggregateKernels` (`Values`, `Sum`, `Add`, `AddCarrying`, `Pick`, `CountNulls`) |
 | Strings tested by a pattern, its matches counted, taken out, replaced, or what lies between them as lists; strings taken apart at a text | `TextBlocks` (`Matched`, `CountMatches`, `Extracted`, `AllExtracted`, `Replaced`, `Split`, `Parts`, `Like`) |
 | Digests of strings or binaries, their bytes in hexadecimal digits or Base64 and back, integers in hexadecimal; title case; edit distances | `TextBlocks` (`Digested`, `BytesShown`, `BytesRead`, `TextsOfBytes`, `HexOf`, `Titled`, `Distances`); of whole Arrow arrays `Kernels.TextFunctions` |
+| Values out of strings that are JSON, by a path: as text or as JSON, their types, lengths and names | `TextBlocks` (`JsonValues`, `JsonTypes`, `JsonLengths`, `JsonNames`, `JsonExists`, `AreJson`) |
 | One number for the values of each row, the same every day (users keep it: not for the engine's own tables) | `HashBlocks` (`Of`) |
 | The value at a place among many, were they in order: medians and quantiles without a sort, by several threads | `PlaceSelect`; the places: `QuantileRule` |
 | Variances: of a block or by the group of each row, and of pieces put together | `Deviation`, `AggregateKernels.Deviate` |
