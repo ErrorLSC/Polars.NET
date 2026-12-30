@@ -276,6 +276,26 @@ module internal JoinReordering =
         let held = predicates |> List.collect FilterShapes.conjuncts
         FilterShapes.disjuncts ofAll |> List.exists (FilterShapes.conjuncts >> List.forall (fun conjunct -> held |> List.contains conjunct))
 
+    /// How many distinct values a column of the plan has at most, by what its source says of the column it is read from: as many as it counted, or as there are whole numbers or days
+    /// between the least and the greatest.
+    let distinctCount (sources: SourceEstimates) (plan: LogicalPlan) (column: string) : float option =
+        let isWhole (value: LiteralValue) =
+            match value with
+            | LiteralValue.Int8 _ | LiteralValue.Int16 _ | LiteralValue.Int32 _ | LiteralValue.Int64 _
+            | LiteralValue.UInt8 _ | LiteralValue.UInt16 _ | LiteralValue.UInt32 _ | LiteralValue.UInt64 _
+            | LiteralValue.Date _ -> true
+            | _ -> false
+        sourceColumn plan column
+        |> Option.bind (fun (slot, name) -> sources.Column slot name |> Option.map (fun statistics -> slot, statistics))
+        |> Option.bind (fun (slot, statistics) ->
+            match statistics.DistinctCount, statistics.Min, statistics.Max with
+            | Some count, _, _ -> Some count
+            | None, Some low, Some high when isWhole low && isWhole high ->
+                match literalNumber low, literalNumber high with
+                | Some least, Some greatest -> Some(min (sources.Rows slot) (greatest - least + 1.0))
+                | _ -> None
+            | _ -> None)
+
     /// (estimated rows, rows of the table beneath before its filters).
     let rec estimate (sources: SourceEstimates) (plan: LogicalPlan) : float * float =
         match sources.Known.TryGetValue plan with
@@ -337,7 +357,11 @@ module internal JoinReordering =
             let leftRows, leftTable = recurse left
             let rightRows, rightTable = recurse right
             match how with
-            | JoinKind.Semi
+            // Half of them, or the share of the keys there can be on the right where the source says how many the left has.
+            | JoinKind.Semi ->
+                let keys = match leftOn with [ ScalarExpr.Column key ] -> distinctCount sources left key | _ -> None
+                let share = match keys with Some count when count > 0.0 -> min 0.5 (rightRows / count) | _ -> 0.5
+                max 1.0 (leftRows * share), leftTable
             | JoinKind.Anti -> max 1.0 (leftRows * 0.5), leftTable
             | JoinKind.Left -> leftRows, leftTable
             | JoinKind.Cross -> leftRows * rightRows, leftTable
@@ -489,10 +513,6 @@ module internal JoinReordering =
                 | SourceBinding.InMemory _ -> true
             | LogicalPlan.Scan _ -> false
             | plan -> LogicalPlanOps.getInputs plan |> List.forall knowsRows)
-
-    /// How many distinct values a column of the plan has at most, by what its source says of the column it is read from.
-    let distinctCount (sources: SourceEstimates) (plan: LogicalPlan) (column: string) : float option =
-        sourceColumn plan column |> Option.bind (fun (slot, name) -> sources.Column slot name) |> Option.bind (fun statistics -> statistics.DistinctCount)
 
     /// The estimates of `sourceEstimates` without column statistics, so that the fixed selectivities decide.
     let tableEstimates (sources: SourceBinding array) : SourceEstimates =

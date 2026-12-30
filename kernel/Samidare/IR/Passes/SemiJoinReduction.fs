@@ -58,6 +58,10 @@ module internal SemiJoinReduction =
     /// the keys of its left.
     let private minKeySetReduction = 100.0
 
+    /// The largest share of the keys of a grouping that filtering its rows by a key set may leave for it to pay whatever the rows are. Over 50,000 to 800,000 keys and 1 to 5 million
+    /// rows a quarter of the keys took 0.43 to 0.52 of the time, half of them 0.64 to 0.84, all of them 1.05 to 1.17: an estimate that is wrong costs little.
+    let private maxKeyShare = 0.6
+
     /// How many times more rows than the key set there must be beneath a sort or a window for filtering them by the
     /// keys to pay. Both cost far more per row than a hash grouping, which needs `minKeySetReduction`.
     let private minRankedReduction = 20.0
@@ -153,17 +157,25 @@ module internal SemiJoinReduction =
 
     /// `node` with the rows whose `keys` are not in a key set left out by `filter`, beneath every sort, window and
     /// grouping that treats each key apart. None when the rows there are too few to pay for it: `reduction` is how many
-    /// times more than `keyRows` they must be for the work passed so far, without limit when none was.
+    /// times more than `keyRows` they must be for the work passed so far, without limit when none was. `groups`: a grouping was passed, and no join since, so the rows left out are
+    /// all rows it need not group.
     let rec private reduceWithinKeys
         (rows: LogicalPlan -> float)
+        (distinctKeys: string list -> LogicalPlan -> float)
         (keyRows: float)
+        (measuredKeyRows: float)
         (filter: string list -> LogicalPlan -> LogicalPlan)
+        (groups: bool)
         (reduction: float)
         (keys: string list)
         (node: LogicalPlan)
         : LogicalPlan option =
-        let beneath = reduceWithinKeys rows keyRows filter
-        let here () = if rows node >= reduction * keyRows then Some(filter keys node) else None
+        let beneath = reduceWithinKeys rows distinctKeys keyRows measuredKeyRows filter groups
+        let here () =
+            let beneathRows = rows node
+            // (These are the rows of a grouping: as many keys as their columns can make of so many.)
+            let pays = groups && measuredKeyRows <= maxKeyShare * min beneathRows (distinctKeys keys node)
+            if beneathRows >= reduction * keyRows || pays then Some(filter keys node) else None
         let passing (reduction: float) (expr: ScalarExpr) =
             if ScalarExprOps.containsWindow expr then min reduction minRankedReduction else reduction
         match node with
@@ -195,7 +207,7 @@ module internal SemiJoinReduction =
                     | _ -> None)
             match copiedKeys false named keys with
             | Some sources ->
-                beneath (min reduction minKeySetReduction) sources input
+                reduceWithinKeys rows distinctKeys keyRows measuredKeyRows filter true (min reduction minKeySetReduction) sources input
                 |> Option.map (fun reduced -> LogicalPlan.GroupBy(reduced, groupKeys, aggregations, having, maintainOrder))
             | None -> here ()
         | LogicalPlan.Distinct(input, subset, keep, maintainOrder) when
@@ -206,9 +218,9 @@ module internal SemiJoinReduction =
             let leftColumns, rightColumns = columnsOf left, columnsOf right
             let rebuild l r = LogicalPlan.Join(l, r, leftOn, rightOn, how, suffix, coalescing, nullsEqual, joinOrdered)
             if keys |> List.forall leftColumns.Contains then
-                beneath reduction keys left |> Option.map (fun reduced -> rebuild reduced right)
+                reduceWithinKeys rows distinctKeys keyRows measuredKeyRows filter false reduction keys left |> Option.map (fun reduced -> rebuild reduced right)
             elif how = JoinKind.Inner && keys |> List.forall (fun key -> rightColumns.Contains key && not (leftColumns.Contains key)) then
-                beneath reduction keys right |> Option.map (rebuild left)
+                reduceWithinKeys rows distinctKeys keyRows measuredKeyRows filter false reduction keys right |> Option.map (rebuild left)
             else
                 here ()
         | _ -> here ()
@@ -435,7 +447,14 @@ module internal SemiJoinReduction =
                         true)
                 let keys = rightOn |> List.choose (function ScalarExpr.Column name -> Some name | _ -> None)
                 let knownRows (node: LogicalPlan) = if rowsKnown node then fst (estimate node) else 0.0
-                match reduceWithinKeys knownRows (fst (estimate left)) filter infinity keys right with
+                let measuredKeyRows, leftTable = measured left
+                /// How many the values of `keys` are together at most; 0 where that of one is not known, or where nothing left out rows of the table the key set is read from: it
+                /// then has the keys there are, whatever the most there could be.
+                let distinctKeys (keys: string list) (node: LogicalPlan) =
+                    if measuredKeyRows > maxKeyShare * leftTable then 0.0
+                    else
+                    keys |> List.fold (fun count key -> count * (JoinReordering.distinctCount measurements node key |> Option.defaultValue 0.0)) 1.0
+                match reduceWithinKeys knownRows distinctKeys (fst (estimate left)) measuredKeyRows filter false infinity keys right with
                 | Some reduced ->
                     reservedId |> Option.iter (fun id -> nextSharedId <- id + 1)
                     LogicalPlan.Join(source, reduced, leftOn, rightOn, how, suffix, coalescing, nullsEqual, joinOrdered)

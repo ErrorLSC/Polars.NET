@@ -424,6 +424,32 @@ module SemiJoinReductionTests =
         Assert.Equal<bool list>([ false; true; false; true ], [ fires 2_500_000L grouped; fires 2_700_000L grouped; fires 500_000L ranked; fires 530_000L ranked ])
 
     [<Fact>]
+    let ``A grouping of rows not that many is filtered where the key set has some of its keys alone`` () =
+        // 200,000 facts are 77 times as many as the 2,600 dimension rows kept.
+        let factsOf (distinct: float option) (range: (int * int) option) =
+            let bound v = Some(LiteralValue.Int32 v)
+            let statistics: ColumnStatistics =
+                { NullFraction = Some 0.0; DistinctCount = distinct; Min = range |> Option.bind (fst >> bound); Max = range |> Option.bind (snd >> bound); FrequentValues = []; Histogram = None; Origin = StatisticsOrigin.Exact }
+            [| SourceBinding.Table(MeasuredTable("facts", factSchema, 200_000L, "f_k", statistics, [])); sources.[1]; sources.[2] |]
+        let some = LogicalPlan.Filter(dims, eq "d_a" 1)
+        let grouped left = join JoinKind.Left false left (totalsByKey facts) [ col "d_k" ] [ "f_k" ]
+        let fires sources plan = SemiJoinReduction.apply sources plan <> plan
+        let expected = join JoinKind.Left false some (totalsByKey (filteredBy false some [ col "d_k" ] facts [ "f_k" ])) [ col "d_k" ] [ "f_k" ]
+        Assert.Equal(expected, SemiJoinReduction.apply (factsOf (Some 26_000.0) None) (grouped some))
+        // As many keys as whole numbers in their range.
+        Assert.True(fires (factsOf None (Some(1, 26_000))) (grouped some))
+        // Few keys, of which the key set may hold most; as many as the table has, with a range that says no more; and none known.
+        Assert.Equal<bool list>(
+            [ false; false; false; false ],
+            [ fires (factsOf (Some 3_000.0) None) (grouped some)
+              fires (factsOf None (Some(1, 3_000))) (grouped some)
+              fires (factsOf None (Some(1, 10_000_000))) (grouped dims)
+              fires (factsOf None None) (grouped some) ])
+        // The rows left out of a table joined with the facts are none the grouping has less.
+        let joined = LogicalPlan.GroupBy(inner returns facts "r_t" "f_t", [ col "f_k" ], [], None, false)
+        Assert.False(fires (factsOf (Some 26_000.0) None) (join JoinKind.Left false some joined [ col "d_k" ] [ "f_k" ]))
+
+    [<Fact>]
     let ``A left input that is not a plain table is computed once`` () =
         let few = LogicalPlan.Limit(dims, 0L, 10u)
         let shared = LogicalPlan.Shared(0, few)
