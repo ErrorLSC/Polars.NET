@@ -203,6 +203,13 @@ module internal WindowAndMethodTranslator =
         : ScalarExpr option =
         match eval ctx target with
         | None -> None
+        // A value of its row alone is the same over any partition: what is written behind Over reads all rows (`x.Over(k).Average()`), or was forgotten.
+        | Some targetS when not (ScalarExprOps.dependsOnOtherRows targetS) ->
+            InvalidQueryArgumentException(
+                "expr",
+                $"{target}.Over(...) computes nothing over its partition: there is no window function in front of Over. Write the function first, as in {target}.Average().Over(...) or {target}.Rank().Over(...); one written behind Over is over all rows."
+            )
+            |> raise
         | Some targetS ->
             let extractList (arg: Expression) : Expression list =
                 match unwrap arg with
@@ -234,17 +241,14 @@ module internal WindowAndMethodTranslator =
                     else
                         None
 
-            let rec isOrderSensitive (e: Expression) : bool =
-                match unwrap e with
-                | null -> false
-                | :? MethodCallExpression as mc ->
-                    match mc.Method.Name with
-                    | "Shift" | "Diff" | "PctChange"
-                    | "CumSum" | "CumMax" | "CumMin" | "CumProd" | "CumCount"
-                    | "Interpolate" | "InterpolateBy" -> true
-                    | _ -> false
-                | :? UnaryExpression as ue -> isOrderSensitive ue.Operand
-                | _ -> false
+            // Whether some part of the expression counts on the rows' order (`x.V - x.V.Shift(1)`): the second argument is then an order, else a second key of the
+            // partition. A window inside has an order of its own.
+            let rec isOrderSensitive (e: ScalarExpr) : bool =
+                match e with
+                | ScalarExpr.Window _ -> false
+                | ScalarExpr.Function((ScalarFunction.Shift | ScalarFunction.Diff _ | ScalarFunction.PctChange | ScalarFunction.Interpolate _ | ScalarFunction.InterpolateBy
+                                      | ScalarFunction.CumSum | ScalarFunction.CumMax | ScalarFunction.CumMin | ScalarFunction.CumProd | ScalarFunction.CumCount), _, _) -> true
+                | _ -> ScalarExprOps.children e |> List.exists isOrderSensitive
 
             let partitionExprs, orderExprs, isDescending =
                 match args with
@@ -254,13 +258,13 @@ module internal WindowAndMethodTranslator =
                     let desc = match PartialEvaluator.tryEvaluate oArg with Some (:? bool as b) -> b | _ -> false
                     extractList pArg, [], desc
                 | [ pArg; oArg ] ->
-                    if isOrderSensitive target then
+                    if isOrderSensitive targetS then
                         extractList pArg, extractList oArg, false
                     else
                         extractList pArg @ extractList oArg, [], false
                 | pArg :: oArg :: descArg :: _ when descArg.Type = typeof<bool> ->
                     let desc = match PartialEvaluator.tryEvaluate descArg with Some (:? bool as b) -> b | _ -> false
-                    if desc || isOrderSensitive target then
+                    if desc || isOrderSensitive targetS then
                         extractList pArg, extractList oArg, desc
                     else
                         extractList pArg @ extractList oArg, [], false

@@ -34,6 +34,38 @@ public class LinqMethodArgumentTests
         Assert.Equal([null, 2.0, 3.0, 4.0], query.ToList().Select(x => x.D));
     }
 
+    public record CityRow(string City, int Day, double T);
+
+    private static readonly CityRow[] Cities = [new("a", 1, 1), new("a", 2, 3), new("b", 1, 10), new("b", 2, 20)];
+
+    /// <summary>Over with no window function in front of it computes nothing over its partition: one written behind it would be over all rows, without a word.</summary>
+    [Fact]
+    public void Over_WithoutAWindowFunctionBeforeIt_IsRefused()
+    {
+        using var df = DataFrame.FromRows(Cities);
+        IQueryable<CityRow> rows = df.AsQueryable<CityRow>();
+        IQueryable<double>[] refused =
+        [
+            rows.Select(r => r.T.Over(r.City).Average()),
+            rows.Select(r => r.T - r.T.Over(r.City).Average()),
+            rows.Select(r => r.T.Over(r.City)),
+            rows.Select(r => (r.T * 2).Over(r.City, r.Day)),
+            rows.Where(r => r.T > r.T.Over(r.City).Average()).Select(r => r.T),
+        ];
+        Assert.All(refused, static query => Assert.Contains("no window function in front of Over", Assert.ThrowsAny<ArgumentException>(query.ToList).Message));
+    }
+
+    [Fact]
+    public void Over_AroundAWholeExpression_IsOfItsPartition()
+    {
+        using var df = DataFrame.FromRows(Cities);
+        IQueryable<CityRow> rows = df.AsQueryable<CityRow>();
+        Assert.Equal([-1.0, 1, -5, 5], rows.Select(r => (r.T - r.T.Average()).Over(r.City)).ToList());
+        Assert.Equal([2.0, 2, 15, 15], rows.Select(r => Math.Round(r.T.Average(), 1).Over(r.City)).ToList());
+        Assert.Equal([3.0, 1, 20, 10], rows.Select(r => r.T.Sum().Over(r.City) - r.T).ToList());
+        Assert.Equal([null, 2.0, null, 10], rows.Select(r => (double?)(r.T - r.T.Shift(1)).Over(r.City, r.Day)).ToList());
+    }
+
     [Fact]
     public void Rank_Seed_Is_Honored()
     {
