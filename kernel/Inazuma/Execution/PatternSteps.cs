@@ -40,6 +40,7 @@ internal sealed class PatternStep(int target, int input, TextPattern pattern, Pa
     {
         ref readonly ColumnBlock block = ref worker.Registers[input];
         TextBlocks.PatternWork work = worker.State(this, static (step, _) => new TextBlocks.PatternWork(((PatternStep)step).Pattern));
+        worker.Told(work.Memo);
         try
         {
             worker.Registers[target] = Read(block, work, worker);
@@ -77,6 +78,7 @@ internal sealed class PatternReplaceStep(int target, int input, TextPattern patt
     public override void Run(Worker worker)
     {
         TextBlocks.PatternWork work = worker.State(this, static (step, _) => new TextBlocks.PatternWork(((PatternReplaceStep)step).Pattern));
+        worker.Told(work.Memo);
         try
         {
             worker.Registers[target] = TextBlocks.Replaced(worker.Registers[input], work, replacement, isPlain, most, worker.Wanted, worker.Scratch);

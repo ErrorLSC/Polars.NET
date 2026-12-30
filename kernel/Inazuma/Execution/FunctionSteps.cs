@@ -126,7 +126,7 @@ internal abstract class RewriteStep(int target, int input) : Step
 
     public sealed override bool TakesSelection => true;
 
-    public sealed override void Run(Worker worker) => worker.Registers[target] = Rewrite(worker.Registers[input], worker.Scratch, worker.State(this, static () => new MapMemo()), worker.Wanted);
+    public sealed override void Run(Worker worker) => worker.Registers[target] = Rewrite(worker.Registers[input], worker.Scratch, worker.Memo(this), worker.Wanted);
 
     protected abstract ColumnBlock Rewrite(in ColumnBlock block, BlockScratch scratch, MapMemo memo, ReadOnlySpan<ulong> wanted);
 }
@@ -144,7 +144,7 @@ internal abstract class MemoStep(int target, int input) : Step
     {
         ref readonly ColumnBlock block = ref worker.Registers[input];
         // (Only what is made of a dictionary's entries is kept.)
-        worker.Registers[target] = Map(block, worker.Scratch, block.Encoding == BlockEncoding.Dictionary ? worker.State(this, static () => new MapMemo()) : null);
+        worker.Registers[target] = Map(block, worker.Scratch, block.Encoding == BlockEncoding.Dictionary ? worker.Memo(this) : null);
     }
 
     protected abstract ColumnBlock Map(in ColumnBlock block, BlockScratch scratch, MapMemo? memo);

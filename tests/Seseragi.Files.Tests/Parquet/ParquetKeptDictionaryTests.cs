@@ -63,6 +63,36 @@ public sealed class ParquetKeptDictionaryTests : IDisposable
         }
     }
 
+    /// <summary>The same behind a filter, whichever way the rows it keeps are read, few or many of them; the filter's own column too.</summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(4)]
+    public void BehindAFilter_TheValuesAreThoseToo(int threads)
+    {
+        using ParquetFile file = ParquetFile.Open(Write("f.parquet", 2000));
+        ScalarExpr id = ScalarExpr.NewColumn("Id"), few = ScalarExpr.NewColumn("Few");
+        ScalarExpr[] filters =
+        [
+            ScalarExpr.NewBinary(BinaryOp.Lt, id, ScalarExpr.NewLiteral(LiteralValue.NewInt32(1900))),
+            ScalarExpr.NewBinary(BinaryOp.Eq, id, ScalarExpr.NewLiteral(LiteralValue.NewInt32(1234))),
+            ScalarExpr.NewBinary(BinaryOp.Eq, few, ScalarExpr.NewLiteral(LiteralValue.NewString("v8"))),
+            ScalarExpr.NewBinary(BinaryOp.NotEq, few, ScalarExpr.NewLiteral(LiteralValue.NewString("v8"))),
+        ];
+        foreach (LateMaterialization mode in Enum.GetValues<LateMaterialization>())
+        {
+            foreach (ScalarExpr filter in filters)
+            {
+                ParquetReadOptions plain = new() { Filter = filter, FilterRows = true, LateMaterialization = mode, BatchSize = 300, MaxDegreeOfParallelism = threads };
+                using ParquetReader without = file.OpenReader(plain), with = file.OpenReader(plain with { KeepDictionaries = Strings });
+                List<RecordBatch> expected = [.. without.ReadBatches()], read = [.. with.ReadBatches()];
+                Assert.NotEmpty(expected);
+                Assert.Equal(expected.SelectMany(Values), read.SelectMany(Values));
+                Assert.All(read, static b => Assert.IsType<DictionaryArray>(b.Column(1)));
+                foreach (RecordBatch batch in (RecordBatch[])[.. expected, .. read]) batch.Dispose();
+            }
+        }
+    }
+
     /// <summary>Of a dataset's files each keeps what it can, by the names the dataset gives the columns; a column that converts to the dataset's type comes in that.</summary>
     [Fact]
     public void ADatasetsFiles_KeepByTheDatasetsNames()

@@ -358,11 +358,12 @@ internal sealed class StageInput(Stage stage, SharedRows?[] gathered, EngineOpti
         }
     }
 
-    // Whether steps that compute a dictionary's entries once are all that reads a column, and one of them asks for it.
+    // Whether the steps that read a column all compute a dictionary's entries once, and one of them asks for it. (It may go on besides, to be put out, grouped or sorted by: what
+    // takes it there looks its rows up at little cost. A step that would lay it out again, as one that joins strings, may cost more than the others save.)
     private static bool ReadByFunctions(Pipeline pipeline, int register)
     {
         Step[] readers = [.. pipeline.Steps.Where(s => s.Reads.Contains(register))];
-        return !pipeline.Output.Contains(register) && readers.Any(static s => s.AsksEntries) && readers.All(static s => s.TakesEntries || s is FilterStep);
+        return readers.Any(static s => s.AsksEntries) && readers.All(static s => s.TakesEntries || s is FilterStep);
     }
 
     /// <summary>How many rows the joins on the way make of one that enters at <paramref name="entry"/>, about.</summary>

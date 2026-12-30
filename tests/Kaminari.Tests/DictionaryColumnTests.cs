@@ -158,6 +158,8 @@ public sealed class DictionaryColumnTests : IDisposable
         Same<(int, string?)>("SELECT id, upper(trim(town)) FROM t ORDER BY 2 NULLS FIRST, 1");
         Same<(string?, long)>("SELECT replace(upper(town), 'NAME', 'Name of old'), count(*) FROM t GROUP BY 1 ORDER BY 1 NULLS FIRST");
         Same<(int, int?, bool?)>("SELECT id, TRY_CAST(right(town, 4) AS INTEGER), town IS NFD NORMALIZED FROM t ORDER BY id");
+        Same<(int, string?)>("SELECT id, town FROM t ORDER BY town DESC NULLS LAST, id LIMIT 40");
+        Same<string?>("SELECT town FROM t WHERE id > 100 ORDER BY town NULLS FIRST LIMIT 900");
         Same<long>("SELECT count(*) FROM t WHERE id % 3 = 1 AND lower(upper(town)) LIKE '%9_' AND regexp_matches(lpad(town, 40, 'a'), 'a.*1')");
         Same<(string?, int)>("SELECT DISTINCT reverse(a.town), length(b.town)::INTEGER FROM t a JOIN t b ON lower(a.town) = reverse(reverse(b.town)) WHERE a.id < 3000 AND b.id > 15000 ORDER BY 1, 2");
 
@@ -179,6 +181,9 @@ public sealed class DictionaryColumnTests : IDisposable
         Same<long?>("SELECT sum(length(upper(town))) FROM t");
         Same<(int, string?, string?)>("SELECT id, town, upper(town) FROM t ORDER BY id");
         Same<(int, string?, string?)>("SELECT id, trim(town, 'Oa'), regexp_extract(town, '[0-9]+') FROM t WHERE size > 1 ORDER BY id");
+        Same<(string?, string?)>("SELECT min(town), max(reverse(town)) FROM t WHERE id % 10 = 3");
+        Same<(int, string?, string?)>("SELECT id, town, lower(town) FROM t ORDER BY town DESC NULLS LAST, id LIMIT 60");
+        Same<(int, string?)>("SELECT a.id, upper(a.town) FROM t a JOIN t b ON a.town = b.town AND b.id = a.id + 180 WHERE a.id < 1500 ORDER BY 1");
         Same<int>("SELECT id FROM t WHERE lower(town) LIKE '%o1_' AND town <> 'Oslo12' ORDER BY id");
         Same<(string?, long)>("SELECT upper(town), count(*) FROM t GROUP BY 1 ORDER BY 1 NULLS LAST");
         Same<(string?, long?)>("SELECT town, sum(length(reverse(town))) FROM t GROUP BY town ORDER BY 1 NULLS LAST");

@@ -115,7 +115,7 @@ internal sealed record SourceRead(IReadOnlyList<int> Columns, ScalarExpr? Filter
     public bool MayEnd { get; init; }
 
     /// <summary>
-    /// For each of <see cref="Columns"/> whether its strings are best given as dictionaries where the source has them so: functions alone read them, which compute
+    /// For each of <see cref="Columns"/> whether its strings are best given as dictionaries where the source has them so: functions read them, which compute
     /// each entry once. Null: none.
     /// </summary>
     public bool[]? Dictionaries { get; init; }

@@ -112,6 +112,16 @@ internal sealed unsafe class Worker : IDisposable
         return state;
     }
 
+    /// <summary>What a function run by <paramref name="step"/> keeps between blocks, told how many more like this one the thread has at hand.</summary>
+    public MapMemo Memo(Step step) => Told(State(step, static () => new MapMemo()));
+
+    /// <summary>The same of one that is part of a step's state.</summary>
+    public MapMemo Told(MapMemo memo)
+    {
+        memo.Ahead = _all.Ahead;
+        return memo;
+    }
+
     /// <summary>What <paramref name="step"/> of all threads has in common, safe to use from each, until the run is over; null: there is no other thread.</summary>
     public T? Shared<T>(Step step, Func<T> start) where T : class, IDisposable => _all.Common?.Of(step, start);
 

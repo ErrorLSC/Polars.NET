@@ -658,7 +658,8 @@ internal sealed class DictionaryOutputLeafReader(PageReader pages, SchemaNode le
 
     protected override void AppendFromDictionary(int rows, SlotMask mask, ReadOnlySpan<int> indices)
     {
-        if (!deduplicate && DictionaryCount <= WholeDictionaryEntries)
+        // (Of a few rows, as a filter leaves them, the entries they use are fewer.)
+        if (!deduplicate && DictionaryCount <= WholeDictionaryEntries && (_wholeAt >= 0 || DictionaryCount <= rows))
         {
             AppendWhole(mask, indices);
             return;

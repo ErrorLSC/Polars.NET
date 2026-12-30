@@ -16,6 +16,7 @@ internal sealed class Workers(Stage stage, SharedRows?[] gathered, EngineOptions
     private readonly Worker?[] _workers = new Worker?[stage.Pipelines.Length];
     private readonly bool[] _selects = [.. stage.Pipelines.Select((_, p) => stage.Route(p).Any(at => stage.Pipelines[at].Selects))];
     private readonly int[][] _routes = [.. stage.Pipelines.Select((_, p) => (int[])[.. stage.Route(p)])]; // the pipelines the rows entering at each go through
+    private readonly bool[] _mayEnd = [.. stage.Pipelines.Select((_, p) => options.MayEnd || stage.Route(p).Any(at => stage.Pipelines[at].Counts) || stage.Pipelines[p].Window is not null)]; // whether rows may be left before their end
     private bool _selected; // of the rows at hand some may be left out
     private SharedRows? _of; // the rows last read (what reads a batch reads another one after it: the rows tell them apart), only ever compared
     private IRowBlocks? _from; // their blocks, read up to _read: _kept of them were kept
@@ -43,6 +44,9 @@ internal sealed class Workers(Stage stage, SharedRows?[] gathered, EngineOptions
 
     /// <summary>The number of the morsel at hand.</summary>
     public long Morsel { get; set; }
+
+    /// <summary>How many blocks like the one at hand the thread is sure to run, itself among them: those left of its morsel (of the whole batch, where there is no other thread), but where a limit may end that sooner (1).</summary>
+    public double Ahead { get; private set; } = 1;
 
     /// <summary>Called when <see cref="Sink"/> took rows: of one block a join may make any number.</summary>
     public Action? Appended { get; set; }
@@ -85,6 +89,7 @@ internal sealed class Workers(Stage stage, SharedRows?[] gathered, EngineOptions
     {
         int start = morsel.Start + done;
         _selected = _selects[morsel.Pipeline];
+        Ahead = _mayEnd[morsel.Pipeline] || length == 0 ? 1 : (double)(common is null ? morsel.Rows.Blocks.Rows - start : morsel.Length - done) / length;
         if (morsel.Rows != _of || start < _read) _kept = 0;
         (_of, _from, _read) = (morsel.Rows, morsel.Rows.Blocks, start + length);
         if (options.MostHeld == 0)

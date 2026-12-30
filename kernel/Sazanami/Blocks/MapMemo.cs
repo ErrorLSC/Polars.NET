@@ -22,16 +22,21 @@ internal sealed unsafe class MapMemo : IDisposable
     /// <summary>How many dictionaries had their entries computed.</summary>
     public int Dictionaries { get; private set; }
 
+    /// <summary>How many blocks like the next one are sure to come with its dictionary, itself among them: 1 where no one knows of more.</summary>
+    public double Ahead { get; set; } = 1;
+
     /// <summary>
     /// Whether <paramref name="block"/>, a dictionary's, of which <paramref name="rows"/> rows are asked for, is computed by its entries: once they are known, and
-    /// once as many rows of it were computed one by one as it has entries. So nobody pays more than about twice what the better way costs, however many blocks are still to come.
+    /// where the rows of it computed one by one and those still sure to come (<see cref="Ahead"/>) are as many as it has entries. So nobody pays more than about twice what the
+    /// better way costs, however many blocks come after those, and no more than it where none do.
     /// </summary>
     public bool TakesEntries(in ColumnBlock block, int rows)
     {
         if (_known != 0 && _known == block.EntriesId) return true;
         if (_met != block.EntriesId) (_met, _computed) = (block.EntriesId, 0);
+        if (_computed + rows * Ahead >= block.Entries->Length) return true;
         _computed += rows;
-        return _computed >= block.Entries->Length;
+        return false;
     }
 
     /// <summary>What <paramref name="map"/> makes of all entries of the dictionary of <paramref name="block"/>, and of which it refuses (null: of none); <paramref name="id"/>: the number of the dictionary of the results.</summary>

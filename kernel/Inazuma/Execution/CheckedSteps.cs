@@ -129,7 +129,7 @@ internal sealed unsafe class TextCastStep(int target, int source, IArrowType typ
     public override bool TakesSelection => true;
 
     protected override ColumnBlock Compute(Worker worker, out ulong* failed) =>
-        TextBlocks.Read(worker.Registers[source], type, worker.Scratch, out failed, worker.State(this, static () => new MapMemo()), worker.Wanted);
+        TextBlocks.Read(worker.Registers[source], type, worker.Scratch, out failed, worker.Memo(this), worker.Wanted);
 
     protected override Exception Error(string message) => new InvalidCastException(message);
 

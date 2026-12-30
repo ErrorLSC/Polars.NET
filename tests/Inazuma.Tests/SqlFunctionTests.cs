@@ -693,16 +693,17 @@ public sealed class SqlFunctionTests : IClassFixture<SqlFunctionTests.SqlData>
     [InlineData("SELECT a.id, list_transform(b.o.items, x -> x IS NULL) AS l FROM orders a JOIN orders b ON a.id = b.id ORDER BY 1", "o.items.price")]
     public void TheItemsOfListsInStructs_AreReadAlone(string sql, string read) => ReadsOf("orders", sql, read);
 
-    /// <summary>Strings are asked for as the dictionaries they may be where functions alone read them, one of which costs more than to look an entry up.</summary>
+    /// <summary>Strings are asked for as the dictionaries they may be where no step but functions reads them, one of which costs more than to look an entry up.</summary>
     [Theory]
     [InlineData("SELECT sum(length(upper(t))) AS v FROM strings", true)]
     [InlineData("SELECT sum(length(trim(t))) + sum(length(t)) AS v FROM strings WHERE t LIKE '%a%'", true)]
     [InlineData("SELECT count(*) AS v FROM strings WHERE regexp_matches(t, '[ac]b$')", true)]
     [InlineData("SELECT sum(length(t)) AS v FROM strings", false)]
     [InlineData("SELECT count(*) AS v FROM strings WHERE t LIKE '%a%'", false)]
-    [InlineData("SELECT max(upper(t)) AS v, max(t) AS w FROM strings", false)]
-    [InlineData("SELECT upper(t) AS v, t FROM strings ORDER BY t", false)]
+    [InlineData("SELECT max(upper(t)) AS v, max(t) AS w FROM strings", true)]
+    [InlineData("SELECT upper(t) AS v, t FROM strings ORDER BY t", true)]
     [InlineData("SELECT max(upper(t) || t) AS v FROM strings", false)]
+    [InlineData("SELECT t, count(*) AS v FROM strings GROUP BY t", false)]
     public void StringsReadByFunctionsAlone_AreAskedForAsDictionaries(string sql, bool asked)
     {
         string path = Path.Combine(_tables.Directory, "strings.parquet");

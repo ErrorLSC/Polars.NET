@@ -134,6 +134,35 @@ public sealed unsafe class MapKernelTests
         Assert.Equal(5, computed); // the last has more entries than rows came
     }
 
+    /// <summary>Told of blocks still to come, it computes the entries at once where the rows are as many, and never where they are fewer.</summary>
+    [Fact]
+    public void ToldOfTheRowsToCome_ItDecidesAtOnce()
+    {
+        using BlockScratch scratch = new();
+        ColumnBlock entries = Made([.. Enumerable.Range(1, 1000).Select(static i => (long?)i)], scratch);
+        ColumnBlock Block()
+        {
+            ColumnBlock block = ColumnBlock.Flat(StorageType.Int64, scratch.RentPointer<int>(100), null, 100);
+            new Span<int>(block.Values, 100).Fill(1);
+            (block.Encoding, block.EntriesId) = (BlockEncoding.Dictionary, ArrowBlocks.NextDictionary());
+            block.Entries = scratch.RentPointer<ColumnBlock>(1);
+            *block.Entries = entries;
+            return block;
+        }
+        using MapMemo memo = new();
+        foreach (var (ahead, blocks, taken) in ((double, int, int)[])[(10, 10, 0), (9.9, 9, -1), (1, 12, 9), (4, 4, -1)])
+        {
+            ColumnBlock block = Block();
+            int at = -1;
+            for (int b = 0; b < blocks && at < 0; b++)
+            {
+                memo.Ahead = Math.Max(1, ahead - (ahead > 1 ? b : 0));
+                if (memo.TakesEntries(block, 100)) at = b;
+            }
+            Assert.Equal(taken, at);
+        }
+    }
+
     /// <summary>The strings made of a dictionary's are one too, with the same number in every block: two functions in a row, and a filter behind them, look each entry up.</summary>
     [Fact]
     public void StringsStayADictionary_ThroughSeveralFunctions()

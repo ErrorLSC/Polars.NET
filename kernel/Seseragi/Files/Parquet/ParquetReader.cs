@@ -1278,7 +1278,7 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
                         if (late.Reuse[c] >= 0)
                         {
                             IArrowArray column = all ? predicates.Take(late.Reuse[c], b) : ArrowFilter.Filter(predicates.Columns[late.Reuse[c]][b]!, masks[b]);
-                            columns.Add(Undictionary(column, _columns[c].Field.DataType));
+                            columns.Add(_columns[c].Read.Leaf is { } own && _kept.Contains(own.LeafIndex) ? column : Undictionary(column, _columns[c].Field.DataType));
                         }
                         else if (late.ReuseTested[c] >= 0)
                         {
@@ -1841,7 +1841,7 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
         foreach (ReadNode leaf in set.Leaves) heaviest = Math.Max(heaviest, group.Columns[leaf.Leaf!.LeafIndex].MetaData?.TotalUncompressedSize ?? 0);
         try
         {
-            bool keeps = _kept.Count > 0 && ranges is null && keeping is null && dictionaries is null && set.Leaves.Any(l => KeepsDictionary(l.Leaf!.LeafIndex, group.Columns[l.Leaf.LeafIndex].MetaData!));
+            bool keeps = _kept.Count > 0 && dictionaries is null && set.Leaves.Any(l => KeepsDictionary(l.Leaf!.LeafIndex, group.Columns[l.Leaf.LeafIndex].MetaData!));
             // A whole row group of many rows, its columns side by side on several threads: its columns decode in slices. (One that stays a dictionary is decoded in one piece.)
             if (!keeps && ranges is null && keeping is null && dictionaries is null && parallel && _work.Max > 1
                 && await SlicesAsync(set, g, OpenLeaf, useAsync: !blocking, cancellationToken).ConfigureAwait(false) is { } slices)
