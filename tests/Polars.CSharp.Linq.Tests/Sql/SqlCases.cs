@@ -782,7 +782,7 @@ public static class SqlCases
         "SELECT o, unnest((SELECT list(k ORDER BY k) FROM u WHERE k IS NOT NULL)) AS x FROM t WHERE g = 1 ORDER BY 1, 2",
     ];
 
-    /// <summary>What may be left out or written another way: ANY and ALL of lists, UNION BY NAME, FROM first, TABLE, RENAME, numbers with underscores, FILTER without WHERE, MATERIALIZED.</summary>
+    /// <summary>What may be left out or written another way: ANY and ALL of lists, UNION BY NAME, FROM first, TABLE, RENAME, numbers with underscores, FILTER without WHERE, MATERIALIZED, // of integers.</summary>
     public static TheoryData<string> ShortForms =>
     [
         "SELECT g, o, k, k = ANY([1, 2]) AS a, k = ANY([1, NULL]) AS b, k <> ALL([1, NULL]) AS c, k > ALL([1, 2]) AS d, k <= SOME([1, NULL]) AS e, k <> ANY([1, 1]) AS f, k = ALL([2, 2]) AS h FROM t ORDER BY g, o",
@@ -804,6 +804,8 @@ public static class SqlCases
         "SELECT * EXCLUDE (s, d) REPLACE (o + 1 AS o) RENAME k AS key FROM t ORDER BY g, o",
         "SELECT t.* RENAME (g AS z), u.* RENAME (k AS y) FROM t JOIN u ON t.k = u.k ORDER BY z, o, label",
         "SELECT 1_000_000 AS a, 1_0.2_5 AS b, 1e1_0 AS c",
+        "SELECT 7 // 2 AS a, -7 // 2 AS b, 7 // -2 AS c, NULL // 2 AS e, 2 + 9 // 2 * 2 AS f, 20 // 3 // 2 AS g, 7//2 AS h, 5::BIGINT // 2::SMALLINT AS i",
+        "SELECT g, o, k, (g * 10 + o) // k AS a, sum(o) OVER () // 2 AS b FROM t ORDER BY g, o",
         "SELECT g, count(*) FILTER (k IS NOT NULL) AS a, sum(o) FILTER (o > 1) AS b FROM t GROUP BY g ORDER BY g",
         "WITH q AS MATERIALIZED (SELECT g FROM t), r AS NOT MATERIALIZED (SELECT g FROM q) SELECT count(*) AS n FROM q JOIN r USING (g)",
     ];
@@ -835,6 +837,8 @@ public static class SqlCases
     /// </summary>
     public static TheoryData<string, string> WrittenOtherwiseForDuckDB => new()
     {
+        // By zero a quotient is NULL here, and an error in DuckDB.
+        { "SELECT 7 // 0 AS a, 7::BIGINT // (g - g) AS b FROM t", "SELECT NULL::INTEGER AS a, NULL::BIGINT AS b FROM t" },
         // DuckDB has no WITH TIES, and gives false for ANY of a list that is NULL.
         { "SELECT g, o FROM t ORDER BY g FETCH FIRST 1 ROW WITH TIES", "SELECT g, o FROM t QUALIFY rank() OVER (ORDER BY g NULLS FIRST) <= 1 ORDER BY g" },
         { "SELECT g, o AS p FROM t ORDER BY o DESC, k IS NULL FETCH NEXT 3 ROWS WITH TIES", "SELECT g, o AS p FROM t QUALIFY rank() OVER (ORDER BY o DESC NULLS LAST, k IS NULL) <= 3 ORDER BY o DESC, k IS NULL" },

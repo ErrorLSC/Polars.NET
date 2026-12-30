@@ -1689,6 +1689,7 @@ module internal SqlExpressions =
             | SqlBinaryOp.Subtract -> "-"
             | SqlBinaryOp.Multiply -> "*"
             | SqlBinaryOp.Divide -> "/"
+            | SqlBinaryOp.IntegerDivide -> "//"
             | _ -> "%"
         let days (v: SqlValue) (vSpan: SqlSpan) =
             match v.Expr with
@@ -1793,6 +1794,15 @@ module internal SqlExpressions =
             lengthOf (ScalarExpr.Binary((if op = SqlBinaryOp.Add then BinaryOp.Add else BinaryOp.Subtract), count l.Expr, count r.Expr))
         | SqlTypeClass.Interval, SqlTypeClass.Integer _, SqlBinaryOp.Multiply -> lengthOf (ScalarExpr.Binary(BinaryOp.Multiply, count l.Expr, whole binder rSpan "What an interval is multiplied by" r))
         | SqlTypeClass.Integer _, SqlTypeClass.Interval, SqlBinaryOp.Multiply -> lengthOf (ScalarExpr.Binary(BinaryOp.Multiply, whole binder lSpan "What an interval is multiplied by" l, count r.Expr))
+        // Of integers '/' is whole already. Of others DuckDB's '//' is a plain division (7.5 // 2 is 3.75): refused, for who writes it means a whole number.
+        | _ when op = SqlBinaryOp.IntegerDivide ->
+            expectNumeric binder lSpan "'//'" l
+            expectNumeric binder rSpan "'//'" r
+            let isWhole (v: SqlValue) = SqlTypes.isInteger v.Type || SqlTypes.isNull v.Type
+            for v, at in [ l, lSpan; r, rSpan ] do
+                if not (isWhole v) then
+                    fail binder at $"'//' divides integers, not a value of type {SqlTypes.display v.Type}" (Some "Write trunc(x / y) for the whole part of a quotient.")
+            numeric binder SqlBinaryOp.Divide opText l r lSpan rSpan
         | _ -> numeric binder op opText l r lSpan rSpan
 
     and private notOfBits (binder: SqlBinder) (span: SqlSpan) (shown: string) (v: SqlValue) : SqlValue =
@@ -1886,7 +1896,7 @@ module internal SqlExpressions =
             match SqlTypes.arithmeticType l.Type r.Type with
             | Some _ when (op = SqlBinaryOp.Divide || op = SqlBinaryOp.Modulo) && SqlTypes.isUnsigned l.Type && SqlTypes.isUnsigned r.Type -> (SqlTypes.commonNumeric l.Type r.Type).Value
             | Some _ when op = SqlBinaryOp.Divide && whole && (isLong l || isLong r) ->
-                fail binder lSpan $"{SqlTypes.display l.Type} / {SqlTypes.display r.Type}: no integer type holds the values of both" (Some "Cast both to BIGINT for a whole quotient, or to DOUBLE.")
+                fail binder lSpan $"{SqlTypes.display l.Type} {opText} {SqlTypes.display r.Type}: no integer type holds the values of both" (Some "Cast both to BIGINT for a whole quotient, or to DOUBLE.")
             | Some t -> t
             | None -> if SqlTypes.isNull l.Type then r.Type else l.Type
         match SqlTypes.classify common with

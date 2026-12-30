@@ -941,7 +941,7 @@ module internal SqlParser =
                     let op = if this.Advance().Text = "+" then SqlBinaryOp.Add else SqlBinaryOp.Subtract
                     let right = this.Binary 7
                     left <- this.Node(SqlExprKind.Binary(op, left, right), start)
-                elif minPrecedence <= 7 && (this.IsSymbol "*" || this.IsSymbol "/" || this.IsSymbol "%" || (dialect.IsSpark && this.IsWord "DIV")) then
+                elif minPrecedence <= 7 && (this.IsSymbol "*" || this.IsSymbol "/" || this.IsSymbol "//" || this.IsSymbol "%" || (dialect.IsSpark && this.IsWord "DIV")) then
                     let op =
                         match this.Advance().Text with
                         | "*" -> SqlBinaryOp.Multiply

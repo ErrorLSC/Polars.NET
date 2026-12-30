@@ -98,7 +98,7 @@ type internal SqlBinaryOp =
     | Multiply
     | Divide
     | Modulo
-    /// Spark's `div`: integral division, truncated toward zero (SparkExpression only).
+    /// `//`, in Spark `div`: integral division, truncated toward zero.
     | IntegerDivide
     /// `x ** y`.
     | Power

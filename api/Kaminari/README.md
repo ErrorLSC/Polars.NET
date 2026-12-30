@@ -125,6 +125,7 @@ record CityTotal(string City, decimal Total);
   A list `b` that holds `a` is asked for as `a <@ b`, with the space: `x <@low` is less than a parameter.
   Shorter ways to write a query, as DuckDB has them: `FROM t` alone, or before `SELECT`; `TABLE t`; `SELECT * EXCLUDE (a) REPLACE (b + 1 AS b) RENAME (c AS d)`; `UNION [ALL] BY NAME`, where a side without a column has NULLs in it;
   `count(*) FILTER (paid)`; `1_000_000`, `0xFF`. `FETCH FIRST 3 ROWS WITH TIES` gives the rows tied with the third too. `x = ANY (list)` is `x IN` its values, and `> ALL (list)` compares with each; of a list that is NULL either is NULL.
+  `7 / 2` and `7 // 2` of integers are both 3, truncated toward zero, and NULL by 0; `//` takes nothing but integers (`trunc(x / y)` is for the others).
   A window's frame may leave out rows: `sum(x) OVER (ORDER BY day ROWS BETWEEN 3 PRECEDING AND 3 FOLLOWING EXCLUDE CURRENT ROW)`, `EXCLUDE GROUP` (the row and those tied with it) and `EXCLUDE TIES`.
 * **Files named in SQL**: `SELECT * FROM 'sales/*.parquet'`, `FROM read_csv('sales.csv', delim := ';', types := {'code': 'VARCHAR'})`. **Off unless the program says `new SqlCatalog { AllowFileReads = true }`**: whoever writes the text
   then reads every file the program may read, and no text can switch it on. `COPY` reads by the same rule; that it writes is up to the program, which calls `Execute` for it.

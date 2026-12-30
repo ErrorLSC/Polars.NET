@@ -57,6 +57,7 @@ module internal SqlLexer =
             | '<', '<' when not dialect.IsSpark -> "<<"
             | '>', '>' when not dialect.IsSpark -> ">>"
             | '*', '*' when not dialect.IsSpark -> "**"
+            | '/', '/' when not dialect.IsSpark -> "//"
             | '<', '>' -> "<>"
             | '!', '=' -> "!="
             | '!', '~' when not dialect.IsSpark -> if i + 2 < text.Length && text.[i + 2] = '*' then "!~*" else "!~"
