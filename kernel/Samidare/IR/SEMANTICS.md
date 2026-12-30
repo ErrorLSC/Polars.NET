@@ -275,6 +275,17 @@ character and its number in Unicode; SQL's `chr` fails for a number that is no c
 `EditDistance` (SQL's `levenshtein`) counts code points too, where DuckDB counts bytes. `ToTitlecase` is .NET's `ToTitleCase` of the invariant culture: a word all in
 capitals stays. SQL has no `initcap`: databases disagree on what a word is.
 
+**Formats.** SQL's `format` (Python's and fmt's: `{:>10,.2f}`) and `printf` (C's: `%10.2f`) are read while a query is compiled, so the format is a literal: what is not understood, a value
+no place asks for and a place without a value are refused by name. Each value is a `FormattedText`, or its `Cast` to a text where nothing is asked of it. A DECIMAL is written by its digits,
+rounded half away from zero (DuckDB makes a DOUBLE of it: 1.255 is 1.25 there), a DOUBLE by its exact value, half to even as C does; an integer has places where they are asked for
+(`{:.2f}` of 3 is 3.00). `%s` takes any value. A width counts code points. A null makes the text null.
+
+**Units between two times.** SQL's `date_diff` counts the boundaries of a unit that lie between, `date_sub` the units that have passed whole: a month is full on the day of the month it began
+on, or on the last day of a month without such a day (January 31 to February 29 is one). Days and longer units of instants are those of the query's clocks.
+
+**`RandomNumber`** (SQL's `random()`) is from 0 to 1, without 1, another one for each row and each place it is written at. It takes no seed: the order rows are computed in is nobody's
+promise. A sample that comes again is `hash(id, 42) % 100 < 10`.
+
 **Bytes.** A binary (`LogicalTypes.Binary`, SQL's `BLOB`) is bytes, compared and ordered as such. A `Cast` of a text to it is the text's UTF-8 (SQL's `encode`), one back is null
 where the bytes are none (SQL's `decode` fails). SQL casts neither to the other by `CAST`: a text says bytes in more ways than one (`unhex`, `from_base64`). `HexDecode`
 and `Base64Decode` are null for a text that says none, on which SQL's functions fail; `unhex` puts a 0 before an odd number of digits. `Digest` is of a binary, and gives one.

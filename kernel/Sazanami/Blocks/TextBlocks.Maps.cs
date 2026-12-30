@@ -164,7 +164,7 @@ internal static unsafe partial class TextBlocks
 
     private readonly struct Showing<T, TShow>(TShow show) : IMaker where T : unmanaged where TShow : struct, IShow<T>
     {
-        public long Most(in ColumnBlock flat, ulong* rows) => (long)(rows == null ? flat.Length : Masks.Count(new(rows, Masks.Words(flat.Length)))) * show.Most;
+        public long Most(in ColumnBlock flat, ulong* rows) => Rows(flat, rows) * show.Most;
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public bool TryShort(in ColumnBlock flat, int row, UInt128* view) => false;

@@ -643,6 +643,9 @@ type ScalarFunction =
     /// integer exact; then rounded half away from zero at the section's fraction digits. The sign and the section follow
     /// .NET (see native_shim's dotnet_custom_number.rs). Null for null.
     | CustomNumberText of pattern: NumberPattern * symbols: NumberTextSymbols * grouping: NumberGrouping
+    /// `[value]` over a text, an integer, a Float32, a Float64 or a Decimal: its text by a format as SQL's format() and printf() take them. A floating
+    /// number's digits are its exact binary value's, ties to even; a decimal is rounded half away from zero and is never -0. Null for null.
+    | FormattedText of format: ValueFormat
     /// The offset argument is a TimeSpan literal.
     | DtOffsetBy
     /// A date or time moved by whole calendar months (the second argument, an Int32 literal), its day kept unless the
@@ -819,6 +822,8 @@ type ScalarFunction =
     /// `[]`: a random UUID (version 4) for each row, another one at each evaluation. `place` tells the calls written in a query apart, which are
     /// not one value.
     | RandomUuid of place: int64
+    /// `[]`: a random Float64 from 0 to 1, without 1, for each row, another one at each evaluation; `place` as RandomUuid's.
+    | RandomNumber of place: int64
     /// `[value]` over .NET chars (stored as text of one character): the UTF-16 code of each, an Int32. Null for null.
     | CharCode
     /// `[code]` over integers from 0 to 65535: the char of each, as text (a surrogate alone is U+FFFD, as .NET writes it to
@@ -1032,6 +1037,7 @@ type ScalarFunction =
         | ScalarFunction.FixedText _ -> "fixed_text"
         | ScalarFunction.FloatScientific _ -> "float_scientific"
         | ScalarFunction.PercentText _ -> "percent_text"
+        | ScalarFunction.FormattedText _ -> "formatted_text"
         | ScalarFunction.CustomNumberText _ -> "custom_number_text"
         | ScalarFunction.DtOffsetBy -> "dt_offset_by"
         | ScalarFunction.DtOffsetMonths -> "dt_offset_months"
@@ -1138,6 +1144,7 @@ type ScalarFunction =
         | ScalarFunction.UuidOfGuid -> "uuid_of_guid"
         | ScalarFunction.GuidOfUuid -> "guid_of_uuid"
         | ScalarFunction.RandomUuid _ -> "random_uuid"
+        | ScalarFunction.RandomNumber _ -> "random_number"
         | ScalarFunction.CharCode -> "char_code"
         | ScalarFunction.CharOfCode -> "char_of_code"
         | ScalarFunction.IntegerHex _ -> "integer_hex"

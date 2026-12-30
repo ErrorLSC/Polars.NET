@@ -30,6 +30,8 @@ internal sealed partial class ExpressionBinder
                 return Mapped(e, ScalarExprOps.uuidOfGuid(guid), StringViewType.Default, node, (target, input) => new UuidTextStep(target, input, written));
             case ScalarExpr.Function { func.IsRandomUuid: true }:
                 return Made(e, UuidType, [], static target => new RandomUuidStep(target));
+            case ScalarExpr.Function { func.IsRandomNumber: true }:
+                return Made(e, DoubleType.Default, [], static target => new RandomStep(target));
             case ScalarExpr.Function { func.IsDtTime: true, args: [var time] } when TypeOf(time) is TimestampType type && TemporalBlocks.HasYears(type) && TypeOf(e) is Time64Type { Unit: TimeUnit.Nanosecond } ofDay:
                 return Mapped(e, time, ofDay, node, (target, input) => new TimeOfDayStep(target, input, type));
             // A time of day in another unit: its count, multiplied or divided (none is below 0, and a day of nanoseconds fits).
@@ -191,7 +193,7 @@ internal sealed partial class ExpressionBinder
                 return Mapped(e, text, StringViewType.Default, node, (target, input) => new ReplaceStep(target, input, System.Text.Encoding.UTF8.GetBytes(search), System.Text.Encoding.UTF8.GetBytes(replacement)));
             case ScalarExpr.Function { func: { IsPadStart: true } or { IsPadEnd: true }, args: [var text, ScalarExpr.Literal count, ScalarExpr.Literal { value: LiteralValue.String { Item: var pad } }] } f
                 when IsText(text) && Whole(count) is >= 0 and <= int.MaxValue and var length && pad.EnumerateRunes().Count() == 1:
-                return Mapped(e, text, StringViewType.Default, node, (target, input) => new PadStep(target, input, (int)length, pad.EnumerateRunes().First(), f.func.IsPadStart));
+                return Mapped(e, text, StringViewType.Default, node, (target, input) => new FillStep(target, input, -1, (int)length, f.func.IsPadStart ? TextAlign.End : TextAlign.Start, System.Text.Encoding.UTF8.GetBytes(pad)));
             case ScalarExpr.Function { func.IsStrPosition: true, args: [var text, ScalarExpr.Literal { value: LiteralValue.String { Item: var search } }] } when IsText(text) && TypeOf(e) is Int64Type:
                 return Mapped(e, text, Int64Type.Default, node, (target, input) => new PositionStep(target, input, System.Text.Encoding.UTF8.GetBytes(search)));
             // What changes from row to row, and is looked for as it is.
@@ -234,6 +236,13 @@ internal sealed partial class ExpressionBinder
                 return Mapped(e, text, BinaryViewType.Default, node, (target, input) => new BytesReadStep(target, input, f.func.IsBase64Decode));
             case ScalarExpr.Function { func: ScalarFunction.IntegerHex { upper: var upper }, args: [var number] } when TypeOf(number) is IntegerType shownHex:
                 return Mapped(e, number, StringViewType.Default, node, (target, input) => new IntegerHexStep(target, input, StorageTypes.Of(shownHex), upper));
+            case ScalarExpr.Function { func: ScalarFunction.FormattedText { format: var filled }, args: [var text] } when IsText(text):
+                return Mapped(e, text, StringViewType.Default, node, (target, input) => new FillStep(target, input, filled.Precision?.Value ?? -1, filled.Width, NumberFormats.AlignOf(filled), System.Text.Encoding.UTF8.GetBytes(filled.Fill)));
+            case ScalarExpr.Function { func: ScalarFunction.FormattedText { format: var format }, args: [var number] } when TypeOf(number) is { } numbers && TextBlocks.Formats(numbers):
+                return Mapped(e, number, StringViewType.Default, node, (target, input) => new FormatStep(target, input, numbers, NumberFormats.Of(format)));
+            // .NET's formats F and N.
+            case ScalarExpr.Function { func: ScalarFunction.FixedText @fixed, args: [var number] } when TypeOf(number) is (FloatType or DoubleType or Decimal128Type) and var numbers && TextBlocks.Formats(numbers) && @fixed.digits <= NumberFormat.MaxPrecision:
+                return Mapped(e, number, StringViewType.Default, node, (target, input) => new FormatStep(target, input, numbers, NumberFormats.Of(@fixed)));
             case ScalarExpr.Function { func.IsToTitlecase: true, args: [var text] } when IsText(text):
                 return Mapped(e, text, StringViewType.Default, node, static (target, input) => new TitleStep(target, input));
             case ScalarExpr.Function { func.IsEditDistance: true, args: [ScalarExpr.Literal { value: LiteralValue.String { Item: var other } }, var text] } when IsText(text):

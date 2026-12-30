@@ -143,6 +143,15 @@ internal static unsafe class MathBlocks
         }
     }
 
+    /// <summary>A random number from 0 to 1, without 1, for each of <paramref name="rows"/> rows: each of the 2^53 there are at even distances is as likely.</summary>
+    public static ColumnBlock Random(int rows, BlockScratch scratch)
+    {
+        double* target = scratch.RentPointer<double>(rows); // every row is written
+        System.Random.Shared.NextBytes(new Span<byte>(target, checked(rows * sizeof(double))));
+        for (int row = 0; row < rows; row++) target[row] = (((ulong*)target)[row] >> 11) * (1.0 / (1UL << 53));
+        return ColumnBlock.Flat(StorageType.Float64, target, null, rows);
+    }
+
     private interface IOne
     {
         static abstract T Of<T>(T x) where T : IFloatingPointIeee754<T>;

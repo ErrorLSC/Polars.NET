@@ -75,6 +75,8 @@ public sealed class SqlFunctionTests : IClassFixture<SqlFunctionTests.SqlData>
     [MemberData(nameof(SqlCases.Exclusions), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.TextsByRow), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.BytesAndDistances), MemberType = typeof(SqlCases))]
+    [MemberData(nameof(SqlCases.Formats), MemberType = typeof(SqlCases))]
+    [MemberData(nameof(SqlCases.UnitsPassed), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.Maps), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.MapKeys), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.Arrays), MemberType = typeof(SqlCases))]
@@ -320,6 +322,76 @@ public sealed class SqlFunctionTests : IClassFixture<SqlFunctionTests.SqlData>
         // Of as many buckets as you like each has its share.
         Assert.All(Rows("SELECT hash(x) % 10 AS b, count(*) AS n FROM range(100000) r(x) GROUP BY b"), static bucket => Assert.InRange(Convert.ToInt64(bucket[1]), 9500, 10500));
         Assert.Contains("Hash what it is made of", Assert.ThrowsAny<Exception>(() => Rows("SELECT hash([1])")).Message);
+    }
+
+    /// <summary>Where the formats are our own: a DECIMAL is written by its digits (DuckDB makes a DOUBLE of it), an integer has places too, and a 0 before a width goes with groups.</summary>
+    [Fact]
+    public void AFormat_WritesADecimalByItsDigits()
+    {
+        void Gives(string expected, string value) => Assert.Equal(expected, Rows($"SELECT {value}").Single()[0]);
+        Gives("1.26 -1.26 1.3 1 1.255 1.25500", "format('{:.2f} {:.2f} {:.1f} {:.0f} {} {:.5f}', 1.255, -1.255, 1.255, 1.255, 1.255, 1.255)");
+        Gives("0.00 0 -1", "format('{:.2f} {:.0f} {:.0f}', -0.004, -0.4, -0.5)");
+        Gives("3.00 3 3e+00 -1.2e+03 1,234.0", "format('{:.2f} {:g} {:.0e} {:.1e} {:,.1f}', 3, 3, 3, -1234, 1234)");
+        Gives("1.3e+00 1.0e+01 1.23457e+06 1.2e-04 0.00012", "format('{:.1e} {:.1e} {:g} {:.1e} {:.2g}', 1.25, 9.96, 1234567.25, 0.000124, 0.000124)");
+        Gives("0.000000e+00 0 0.0", "format('{:e} {:g} {:.1f}', 0.00, 0.00, 0.00)");
+        Gives("99999999999999999999999999999999999999.00 1e+38", "format('{:.2f} {:g}', '99999999999999999999999999999999999999'::DECIMAL(38, 0), '99999999999999999999999999999999999999'::DECIMAL(38, 0))");
+        Gives("00001234.50 1,234.5 5 a 1.5 true", "printf('%011.2f %,.1f %s %s %s %s', 1234.5, 1234.5, 5, 'a', 1.5, true)");
+        Gives("NaN inf -inf|     inf|  NaN", "format('{:.2f} {:g} {:e}|{:08.2f}|{:>5}', 'nan'::DOUBLE, 'inf'::DOUBLE, '-inf'::DOUBLE, 'inf'::DOUBLE, 'nan'::DOUBLE)");
+        Gives("日日日日a é..|18446744073709551615 ffffffffffffffff", "format('{:日>5} {:.<3}|{:d} {:x}', 'a', 'é', 18446744073709551615::UBIGINT, 18446744073709551615::UBIGINT)");
+        Gives("0.1      0.1 1.5e-7| 1,234 2", "format('{} {:>8} {}|{:6,} {:.0g}', 0.1::FLOAT, 0.1::FLOAT, 0.00000015::DOUBLE, 1234, 1.5::DOUBLE)");
+        Gives("        1,234,567|-1,234,567        |+1,234|+     1,234|1.2e+03|0001,234", "format('{:>17,}|{:<18,}|{:+,}|{:=+11,}|{:.2}|{:08,}', 1234567, -1234567, 1234, 1234, 1234.5::DOUBLE, 1234)");
+        Gives("            1,234.5|-1,234.50   |", "format('{:>19,.1f}|{:<12,.2f}|', 1234.5::DOUBLE, -1234.5)");
+        Gives("{a}", "format('{{{}}}', 'a')");
+        Assert.Equal([null, "a1", "b2"], Rows("SELECT format('{}{}', s, i) FROM (VALUES (NULL, 3), ('a', 1), ('b', 2)) t(s, i) ORDER BY 1 NULLS FIRST").Select(static row => row[0]));
+    }
+
+    /// <summary>A format that is none, or does not go with its values, is refused as the query is compiled, by its place.</summary>
+    [Theory]
+    [InlineData("format('a {:q}', i)", "'{:q}' at character 3 is not understood from 'q' on")]
+    [InlineData("format('{', i)", "The '{' at character 1 is not closed")]
+    [InlineData("format('a}', i)", "The '}' at character 2 closes nothing")]
+    [InlineData("format('{x}', i)", "'{x}' at character 1 names no argument")]
+    [InlineData("format('{} {0}', i)", "Number all of them or none")]
+    [InlineData("format('{0} {}', i)", "Number all of them or none")]
+    [InlineData("format('{} {}', i)", "'{}' at character 4 is value 2 behind the format, and there are 1")]
+    [InlineData("format('{}', i, i)", "asks for 1 value, and this one is none of them")]
+    [InlineData("format('a', i)", "asks for no value")]
+    [InlineData("format('{:.2d}', i)", "places behind it: {:.2f}")]
+    [InlineData("format('{:.2}', i)", "With f it has them: {:.2f}")]
+    [InlineData("format('{:d}', 1.5)", "{:.0f}")]
+    [InlineData("format('{:.2f}', 'a')", "writes a number, not a value of type VARCHAR")]
+    [InlineData("format('{:,}', 'a')", "Those are for numbers")]
+    [InlineData("format('{:<05}', i)", "has both an alignment and a 0")]
+    [InlineData("format('{:2000}', i)", "a width beyond 1000 characters")]
+    [InlineData("format('{:.500f}', i)", "more than 100 places")]
+    [InlineData("format('{:.f}', i)", "has no number behind its point")]
+    [InlineData("format('{:,x}', i)", "Groups are for the other notations")]
+    [InlineData("format(s, i)", "must be text written as a literal")]
+    [InlineData("format()", "format('{}: {:.2f}', name, price)")]
+    [InlineData("printf('%d', 1.5)", "%.0f")]
+    [InlineData("printf('100%')", "has no letter at its end")]
+    [InlineData("printf('%ld', i)", "'%l' at character 1 is not understood")]
+    [InlineData("printf('%0$d', i)", "counts its arguments from 1")]
+    [InlineData("printf('%-05d', i)", "has both a - and a 0")]
+    [InlineData("printf('%+s', i)", "Those are for numbers")]
+    [InlineData("date_sub(DATE '2024-01-01', 3)", "d - INTERVAL '3 days'")]
+    [InlineData("date_sub('decade', DATE '2024-01-01', DATE '2024-01-01')", "is not a unit of date_sub()")]
+    [InlineData("age(DATE '2024-01-01', DATE '2024-01-01')", "date_sub('month', a, b)")]
+    [InlineData("random(42)", "hash(id, 42) % 100")]
+    public void AFormatThatIsNone_IsRefused(string value, string message) => Assert.Contains(message, Assert.ThrowsAny<Exception>(() => Rows($"SELECT {value} FROM (VALUES (1, 'a')) t(i, s)")).Message);
+
+    /// <summary>A random number for each row and for each place it is written at, evenly from 0 to 1.</summary>
+    [Fact]
+    public void ARandomNumber_IsAnotherForEachRow()
+    {
+        object?[] row = Rows("SELECT count(DISTINCT x), min(x), max(x), avg(x), count(*) FILTER (WHERE x = y), typeof(min(x)) FROM (SELECT random() AS x, random() AS y FROM range(100000) r(i)) q").Single();
+        Assert.Equal(100000L, Convert.ToInt64(row[0]));
+        Assert.InRange((double)row[1]!, 0, 0.001);
+        Assert.InRange((double)row[2]!, 0.999, 1);
+        Assert.InRange((double)row[3]!, 0.49, 0.51);
+        Assert.Equal(0L, Convert.ToInt64(row[4]));
+        Assert.Equal("DOUBLE", row[5]);
+        Assert.InRange(Convert.ToInt64(Rows("SELECT count(*) FROM range(100000) r(i) WHERE random() < 0.1").Single()[0]), 9000, 11000);
     }
 
     /// <summary>What a cast to or from bytes leaves open is said by a function; initcap has a rule of its own in each database.</summary>

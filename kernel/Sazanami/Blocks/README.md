@@ -15,10 +15,11 @@ kernel that must handle offsets, dictionaries and constants itself.
 | Memory for one block's work, taken back all at once | `BlockScratch` (`Rent`, `RentPointer`, `RentMask`, `Reset`, `Detach`) |
 | A block made flat; rows chosen from two blocks; values taken from several, each from a row of one of them; rows compacted by a mask; floating values rounded to places; the bytes of a block that lie outside its rows (long strings, the items of lists) | `BlockKernels` (`Flatten`, `Choose`, `Pick`, `Compact`, `Round`, `LongBytes`) |
 | The years and the other parts of dates and times, the dates of times and the midnights of dates, times in another unit, dates months later | `TemporalBlocks` (`Years`, `Parts`, `Dates`, `Midnights`, `InUnit`, `OffsetMonths`) |
-| Parts of strings as views of the same bytes (substrings, strings without characters at their ends, the n-th part between separators); strings rewritten (upper or lower case, replaced, reversed, padded, one behind another); their lengths, and where a string starts in them; numbers, truths, dates and times as text, and text read as them, the rows whose text is none named | `TextBlocks` (`Substring`, `Stripped`, `SplitParts`; `Cased`, `Replaced`, `Reversed`, `Padded`, `Concat`; `Lengths`, `Positions`; `Shown`, `Read`) |
+| Parts of strings as views of the same bytes (substrings, strings without characters at their ends, the n-th part between separators); strings rewritten (upper or lower case, replaced, reversed, filled up to a width, one behind another); their lengths, and where a string starts in them; numbers, truths, dates and times as text, and text read as them, the rows whose text is none named | `TextBlocks` (`Substring`, `Stripped`, `SplitParts`; `Cased`, `Replaced`, `Reversed`, `Filled`, `Concat`; `Lengths`, `Positions`; `Shown`, `Read`) |
 | A function of one column run over a block of any encoding: a constant once, a dictionary's entries once each, only the rows wanted, the rows it refuses named | `MapKernel` (`Run`, `OrNull`) over an `IBlockMap`; of one string or value `IPart`, `IRewrite`, `IShow`, `IRead`, `ITest` (`TextBlocks.Maps.cs`) |
 | What a function made of a dictionary's entries, kept from block to block, and the memory of its strings | `MapMemo` (one for each function and thread) |
-| Functions of floating numbers: whole numbers, roots, powers, logarithms, trigonometry | `MathBlocks` (`Map`) |
+| Numbers written by a format: places, exponents, groups of digits, signs, a width | `TextBlocks` (`NumbersFormed`), one number: `Text.NumberFormat` |
+| Functions of floating numbers: whole numbers, roots, powers, logarithms, trigonometry; random numbers | `MathBlocks` (`Map`, `Random`) |
 | Lists, maps and structs looked into: a list's length and an item of it, a map's keys, values and the value of a key, maps made of keys and values, a struct made of fields and a field of one, values made null off the rows of a test, lists put side by side, their items numbered, a map made of a list of entries, two values compared where they lie, each for the rows wanted alone | `NestedBlocks` (`Lengths`, `Item`, `MapPart`, `MapValue`, `MapHas`, `MapOf`, `Same`, `Equal`, `IsNull`) |
 | What is made of each list: its sum, its mean, its least and greatest item, whether it holds a value, its strings joined; the distance, the cosine similarity and the inner product of two taken as vectors (`Measure`); a list made of the values of a row; lists made of a list's items (a slice, reversed, in order, each once, what two lists share, have together or one has alone); each for the rows wanted alone | `ListBlocks` |
 | The place of each row's value among listed integers, dates, decimals or strings (few or thousands) | `ValuePlaces` (`Find`) |
@@ -85,3 +86,28 @@ kernel that must handle offsets, dictionaries and constants itself.
 * **A view is put together in registers** and written once; no part of it is written and read back wider.
 * **Memory for long strings is taken when the first one comes**, for at most what the rows from there on can need; a block of short strings takes none. A view's length and place
   are checked against its buffer before a byte is read, and bytes are read past a string only where its buffer goes on.
+
+## Writing a function
+
+A function of one column says what it makes of **one value**; `MapKernel` has the loop, the nulls, the constants and the dictionaries.
+
+1. **Say it as a struct** of the kind that fits (`TextBlocks.Maps.cs`):
+
+   | It makes | Kind | Runs through |
+   |---|---|---|
+   | a text of a text | `IRewrite` (`Most`: the room it takes at the most) | `Rewritten` |
+   | a part of the text itself, not copied | `IPart` | `Parts` |
+   | a text of a value | `IShow<T>` (or an `IMaker`, whose room depends on the values) | `Shown` |
+   | a value of a text, or a refusal | `IRead<T>` | `Read` |
+   | true or false of a text | `ITest` | `Tested` |
+   | something of whole blocks, by vectors | an `IBlockMap` of its own | `MapKernel.Run` |
+
+   `MayLack` says that a text may have no result: a length below 0 is null.
+2. **Refusals:** `MapKernel.Run` names the rows whose value is refused, `MapKernel.OrNull` makes them null.
+3. **Pass the `MapMemo` and the rows wanted on.** With a memo each entry of a dictionary is computed once for as long as the dictionary is read, and long strings live as long
+   as the result needs them. The result may then be a dictionary too: read it through `Flatten` or `IndexOf`.
+4. **An operand of the row beside it** (a width that changes from row to row) goes around all this: `PartsByRow`, `RewrittenByRow`. The number of an entry is no row's.
+5. **It may be asked for an entry no row has.** What costs something visible, or throws, must not be a function of this kind.
+6. In a loop of your own copy the block, what the function holds and the number of rows into locals first, and take no span of a `ReadOnlyMemory` for each row.
+
+What the query engine adds is a step (`kernel/Inazuma/Execution/FunctionSteps.cs`): a `RewriteStep` for what is dear, computed for the selected rows alone, a `MemoStep` for the rest.

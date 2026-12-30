@@ -89,6 +89,48 @@ type DigestAlgorithm =
     /// 32 bytes.
     | Sha256
 
+/// How ScalarFunction.FormattedText writes a value.
+[<RequireQualifiedAccess>]
+type ValueNotation =
+    /// All of it: a text, or the digits of a number as its Cast to a text has them.
+    | Plain
+    /// A number with `precision` places: C's %f.
+    | Fixed
+    /// One digit, `precision` places and an exponent: C's %e.
+    | Scientific
+    /// `precision` digits without zeros at their end, with an exponent below 1e-4 and from 10^precision on: C's %g.
+    | General
+    /// An integer in hexadecimal digits, one below 0 behind its sign.
+    | Hexadecimal
+
+/// Where ScalarFunction.FormattedText puts a value in a width it does not fill.
+[<RequireQualifiedAccess>]
+type ValueAlignment =
+    | Start
+    | End
+    | Center
+    /// Filled up between the sign of a number and its digits.
+    | Inside
+
+/// What ScalarFunction.FormattedText does of a value.
+type ValueFormat =
+    {
+        Notation: ValueNotation
+        /// Whether hexadecimal digits and an exponent's letter are capitals.
+        Upper: bool
+        /// The places or digits of a number; of a text the most characters taken of it. None: all.
+        Precision: int option
+        /// What stands before a number not below 0.
+        Plus: string
+        /// What parts groups of three digits before the point.
+        Separator: string
+        /// In characters.
+        Width: int
+        Alignment: ValueAlignment
+        /// The character a value is filled up with to the width.
+        Fill: string
+    }
+
 /// Tie-breaking method for Rank
 [<RequireQualifiedAccess>]
 type RankMethod =

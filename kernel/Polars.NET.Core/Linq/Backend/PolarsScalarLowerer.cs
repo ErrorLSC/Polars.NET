@@ -1097,6 +1097,10 @@ internal static class PolarsScalarLowerer
             }
             case ({ IsEditDistance: true } or { IsHashValues: true }, _):
                 throw new NotSupportedException("The edit distance of two texts (levenshtein) and the hash of values (hash) are not supported by the Polars engine.");
+            case (ScalarFunction.FormattedText, _):
+                throw new NotSupportedException("A width, places or groups of digits in format() and printf() are not supported by the Polars engine; {} and %s are.");
+            case ({ IsRandomNumber: true } or { IsRandomUuid: true }, _):
+                throw new NotSupportedException("Random values (random(), uuid()) are not supported by the Polars engine.");
 
             // Bitwise operations
             case ({ IsBitLeftShift: true }, [var a, ScalarExpr.Literal { value: LiteralValue.Int32 n }]): return PolarsWrapper.BitLeftShift(L(a), n.Item);

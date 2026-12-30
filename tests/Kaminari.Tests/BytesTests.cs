@@ -39,6 +39,20 @@ public sealed class BytesTests
         Same(static q => q.Select(static r => new { A = r.Number.ToString("X"), B = r.Number.ToString("x8"), C = r.Small.ToString("X"), D = r.Small.ToString("x2") }));
     }
 
+    public sealed record Amount(int Id, double Value, float Small, decimal Money, int Count);
+
+    /// <summary>The formats F and N of numbers, with the signs of a culture.</summary>
+    [Fact]
+    public void FixedPlaces_AreDotNets()
+    {
+        Amount[] amounts = [new(1, 0, 0, 0, 0), new(2, 1234567.891, 0.1f, 1234567.895m, 1234), new(3, -0.001, -2.75f, -0.001m, -5), new(4, -1e20, 1e10f, -9999.995m, int.MinValue), new(5, double.NaN, float.PositiveInfinity, 1, 1)];
+        void Same<T>(Func<IQueryable<Amount>, IQueryable<T>> query) => Assert.Equal(query(amounts.AsQueryable()).ToList(), query(amounts.AsQuery()).ToList());
+        CultureInfo german = CultureInfo.GetCultureInfo("de-DE"), indian = CultureInfo.GetCultureInfo("en-IN"), invariant = CultureInfo.InvariantCulture;
+        Same(q => q.Select(r => new { A = r.Value.ToString("F2", invariant), B = r.Small.ToString("F1", invariant), C = r.Money.ToString("F2", invariant), D = r.Count.ToString("F3", invariant) }));
+        Same(q => q.Select(r => new { A = r.Value.ToString("N", invariant), B = r.Small.ToString("N0", invariant), C = r.Money.ToString("N4", invariant), D = r.Count.ToString("N0", invariant) }));
+        Same(q => q.Select(r => new { A = r.Value.ToString("N2", german), C = r.Money.ToString("N2", indian), D = r.Count.ToString("N0", indian) }));
+    }
+
     [Fact]
     public void TitleCase_IsDotNets()
     {

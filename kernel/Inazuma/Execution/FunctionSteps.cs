@@ -355,10 +355,16 @@ internal sealed class ReverseStep(int target, int input) : RewriteStep(target, i
     protected override ColumnBlock Rewrite(in ColumnBlock block, BlockScratch scratch, MapMemo memo, ReadOnlySpan<ulong> wanted) => TextBlocks.Reversed(block, scratch, memo, wanted);
 }
 
-/// <summary>Strings filled up to <paramref name="length"/> characters with <paramref name="pad"/>.</summary>
-internal sealed class PadStep(int target, int input, int length, System.Text.Rune pad, bool atStart) : RewriteStep(target, input)
+/// <summary>The first <paramref name="most"/> characters of strings (all of them below 0), filled up to <paramref name="width"/> characters with <paramref name="fill"/> (one character in UTF-8).</summary>
+internal sealed class FillStep(int target, int input, int most, int width, TextAlign align, byte[] fill) : RewriteStep(target, input)
 {
-    protected override ColumnBlock Rewrite(in ColumnBlock block, BlockScratch scratch, MapMemo memo, ReadOnlySpan<ulong> wanted) => TextBlocks.Padded(block, length, pad, atStart, scratch, memo, wanted);
+    protected override ColumnBlock Rewrite(in ColumnBlock block, BlockScratch scratch, MapMemo memo, ReadOnlySpan<ulong> wanted) => TextBlocks.Filled(block, most, width, align, fill, scratch, memo, wanted);
+}
+
+/// <summary>Numbers of <paramref name="type"/> as text by a format.</summary>
+internal sealed class FormatStep(int target, int input, IArrowType type, NumberFormat format) : RewriteStep(target, input)
+{
+    protected override ColumnBlock Rewrite(in ColumnBlock block, BlockScratch scratch, MapMemo memo, ReadOnlySpan<ulong> wanted) => TextBlocks.NumbersFormed(block, type, format, scratch, memo, wanted);
 }
 
 /// <summary>Values of <paramref name="type"/> as text.</summary>
@@ -387,6 +393,16 @@ internal sealed class RandomUuidStep(int target) : Step
     public override int Writes => target;
 
     public override void Run(Worker worker) => worker.Registers[target] = TextBlocks.RandomUuids(worker.Length, worker.Scratch, worker.State(this, static () => new TextRoom()));
+}
+
+/// <summary>A random number from 0 to 1, without 1, for each row.</summary>
+internal sealed class RandomStep(int target) : Step
+{
+    public override IEnumerable<int> Reads => [];
+
+    public override int Writes => target;
+
+    public override void Run(Worker worker) => worker.Registers[target] = MathBlocks.Random(worker.Length, worker.Scratch);
 }
 
 /// <summary>Times of <paramref name="unit"/> as text, by a format.</summary>

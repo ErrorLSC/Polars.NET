@@ -756,6 +756,31 @@ public static class SqlCases
         "SELECT i, typeof(i) AS a, typeof(sum(i) OVER ()) = typeof(sum(i) OVER ()) AS b, if(i > 3, 'x', 'y') AS c FROM num ORDER BY i",
     ];
 
+    /// <summary>Values written by the formats of format() and printf() (Inazuma's alone but for the first).</summary>
+    public static TheoryData<string> Formats =>
+    [
+        "SELECT s, format('{} is {}', s, s) AS a, format('{1}{{{0}}}', s, 'x') AS b, printf('%s|100%%|%s', s, s) AS c, printf('%2$s %1$s %1$s', s, 'y') AS d, format('none') AS e, format('') AS f, format('{}', NULL) AS g FROM txt ORDER BY s",
+        "SELECT s, format('{:>8}|{:<8}|{:^8}|{:*^9}|{:8}|{:.2}|{:_>6.3}', s, s, s, s, s, s, s) AS a, printf('%8s|%-8s|%.2s|%-6.3s|', s, s, s, s) AS b FROM txt ORDER BY s",
+        "SELECT i, format('{} {:d} {:5}|{:<5}|{:^6}|{:05d}|{:+}|{: d}|{:-d}|{:=+8d}|{:*=6}', i, i, i, i, i, i, i, i, i, i, i) AS a, format('{:x} {:X} {:6x} {:08X}', i, i, i, i) AS b FROM num ORDER BY i",
+        "SELECT i, printf('%d %i %5d|%-5d|%05d|%+d|% d|%x|%X|%18x|%018X|%-18x|', i, i, i, i, i, i, i, i, i, i, i, i) AS a FROM num ORDER BY i",
+        "SELECT x, format('{:,} {:_}', x, x) AS a, printf('%,d %''d %+,d', x, x, x) AS b FROM (VALUES (0), (999), (-999), (1000), (-1000), (123456), (1234567), (-1234567890), (9223372036854775807), (NULL)) v(x) ORDER BY x",
+        "SELECT x, format('{:f} {:.0f} {:.2f} {:.3F} {:12.2f} {:<12.2f}|{:+.1f} {: .1f} {:012.3f} {:^12.1f}', x, x, x, x, x, x, x, x, x, x) AS a, printf('%f %.0f %.2f %12.2f %-12.2f|%+.1f % .1f %012.3f %.f', x, x, x, x, x, x, x, x, x) AS b FROM (VALUES (0::DOUBLE), (0.5), (1.5), (2.5), (-0.001), (1e-7), (1234567.891), (-1234567.891), (0.125), (1e15), (9.995), (99.995), (NULL)) v(x) ORDER BY x",
+        "SELECT x, format('{:e} {:.0e} {:.2e} {:E} {:14.3e}|{:g} {:.3g} {:G} {:.10g} {:+g} {:012g}', x, x, x, x, x, x, x, x, x, x, x) AS a, printf('%e %.3e %E %g %.2g %-14g|', x, x, x, x, x, x) AS b FROM (VALUES (0::DOUBLE), (0.5), (1.5), (100), (100000), (999999.5), (1000000), (123456789), (0.0001), (0.00001), (-0.00012345), (9.995), (1e100), (-1e-100), (5e-324), (1.7976931348623157e308), (NULL)) v(x) ORDER BY x",
+        "SELECT x, format('{} {:,} {:,.2f}', x, x, x) AS a, printf('%,.2f %''.3f', x, x) AS b FROM (VALUES (0.5::DOUBLE), (1234.5), (-1234567.891), (123456789012.25), (999.996), (NULL)) v(x) ORDER BY x",
+        "SELECT format('{:.2f} {:g}', 1.5::FLOAT, 0.1::FLOAT) AS a, format('{:.3f}|{:8.1f}|{:,.2f}', 2.5::DECIMAL(5, 2), 1234.75::DECIMAL(9, 2), 1234567.25::DECIMAL(12, 2)) AS b, format('{:e} {:g}', 2.5::DECIMAL(5, 2), 1234.75::DECIMAL(9, 2)) AS c",
+        "SELECT format('{} {} {}', true, DATE '2024-01-02', TIMESTAMP '2024-01-02 03:04:05') AS a, format('{:>12}|{:<12}|', DATE '2024-01-02', true) AS b, printf('%12s|%-6s|', DATE '2024-01-02', false) AS c",
+        "SELECT format('{:5}|{:>5}|', '日本', '日本') AS a",
+    ];
+
+    /// <summary>The whole units between two times (Inazuma's alone).</summary>
+    public static TheoryData<string> UnitsPassed =>
+    [
+        "SELECT a.d AS x, b.d AS y, date_sub('day', a.d, b.d) AS a, date_sub('week', a.d, b.d) AS b, date_sub('month', a.d, b.d) AS c, datesub('quarter', a.d, b.d) AS d, date_sub('year', a.d, b.d) AS e, date_sub('hour', a.d, b.d) AS f FROM days a, days b ORDER BY 1, 2",
+        "SELECT a.ts AS x, b.ts AS y, date_sub('day', a.ts, b.ts) AS a, date_sub('week', a.ts, b.ts) AS b, date_sub('month', a.ts, b.ts) AS c, datesub('quarter', a.ts, b.ts) AS d, date_sub('year', a.ts, b.ts) AS e, date_sub('hour', a.ts, b.ts) AS f, date_sub('minute', a.ts, b.ts) AS g, date_sub('second', a.ts, b.ts) AS h FROM days a, days b ORDER BY 1, 2",
+        "SELECT x, y, date_sub('month', x, y) AS a, date_sub('month', y, x) AS b, date_sub('quarter', x, y) AS c, date_sub('year', x, y) AS d, date_sub('day', x, y) AS e, date_sub('month', x, y + INTERVAL '1 hour') AS f, date_sub('month', x + INTERVAL '1 hour', y) AS g FROM (SELECT DATE '2023-12-28' + i::INTEGER AS x FROM range(70) r(i)) a, (SELECT DATE '2024-02-25' + j::INTEGER AS y FROM range(10) r(j) UNION ALL SELECT DATE '2025-02-26' + j::INTEGER FROM range(5) r(j)) b ORDER BY x, y",
+        "SELECT date_sub('hour', TIME '10:30:00', TIME '12:00:00') AS a, date_sub('minute', TIME '12:00:00', TIME '10:30:30') AS b, date_sub('second', TIME '12:00:00', NULL) AS c, date_sub('month', NULL, DATE '2024-01-01') AS d",
+    ];
+
     /// <summary>Dates and times as text by a format and out of it, made of their parts, and what lies between them (Inazuma's alone).</summary>
     public static TheoryData<string> TimesAndIntervals =>
     [

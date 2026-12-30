@@ -148,10 +148,10 @@ module internal SqlExpressions =
               "contains"; "concat_ws"; "split_part"; "substring_index"; "string_split"; "str_split"; "split"; "string_to_array"
               "regexp_matches"; "regexp_full_match"; "regexp_replace"; "regexp_extract"; "regexp_extract_all"; "regexp_split_to_array"; "str_split_regex"; "string_split_regex"; "regexp_escape"
               "ifnull"; "greatest"; "least"; "xor"; "bit_count"; "repeat"; "chr"; "ascii"; "unicode"; "ord"; "translate"; "strlen"; "normalize"; "is_normalized"; "nfc_normalize"
-              "md5"; "sha1"; "sha256"; "hex"; "to_hex"; "unhex"; "from_hex"; "to_base64"; "base64"; "from_base64"; "encode"; "decode"; "levenshtein"; "editdist3"; "hash"; "typeof"; "iif"
+              "md5"; "sha1"; "sha256"; "hex"; "to_hex"; "unhex"; "from_hex"; "to_base64"; "base64"; "from_base64"; "encode"; "decode"; "levenshtein"; "editdist3"; "hash"; "typeof"; "iif"; "format"; "printf"; "random"
               "floor"; "ceil"; "ceiling"; "trunc"; "sign"; "mod"; "sqrt"; "cbrt"; "exp"; "ln"; "log"; "log10"; "log2"; "power"; "pow"; "pi"; "degrees"; "radians"
               "sin"; "cos"; "tan"; "asin"; "acos"; "atan"; "atan2"; "sinh"; "cosh"; "tanh"
-              "date_trunc"; "time_bucket"; "date_bin"; "date_part"; "datepart"; "date_diff"; "datediff"; "last_day"
+              "date_trunc"; "time_bucket"; "date_bin"; "date_part"; "datepart"; "date_diff"; "datediff"; "date_sub"; "datesub"; "last_day"
               "year"; "quarter"; "month"; "day"; "dayofmonth"; "dayofweek"; "dayofyear"; "hour"; "minute"; "second"; "isodow"
               "gen_random_uuid"; "uuid"; "timezone"; "now"; "current_timestamp"; "transaction_timestamp"; "today"; "current_date"; "localtimestamp"; "localtime"; "current_time"; "to_timestamp"
               "strftime"; "strptime"; "try_strptime"; "make_date"; "make_time"; "make_timestamp"
@@ -798,9 +798,12 @@ module internal SqlExpressions =
 
     /// `date_diff('unit', a, b)`: the unit's boundaries between a and b (b's count less a's), a BIGINT: the days between
     /// two dates, 1 YEAR from December 31 to January 1. WEEK is the whole weeks of seven days between the two days.
-    let private dateDiff (binder: SqlBinder) (unitSpan: SqlSpan) (spans: SqlSpan list) (unit: string) (a: SqlValue) (b: SqlValue) : SqlValue =
+    /// `date_sub('unit', a, b)`: the units that have passed whole from a to b, below 0 where b is the earlier. A month is full on the day a has, or on the last of
+    /// a month that has no such day.
+    let private dateDiff (binder: SqlBinder) (name: string) (unitSpan: SqlSpan) (spans: SqlSpan list) (unit: string) (a: SqlValue) (b: SqlValue) : SqlValue =
         // Hours and shorter ones between two instants are those that passed, begun where the clocks begin one (at half past, UTC's, in India); days and longer ones are the clocks'.
         let asked = [ a; b ]
+        let isPassed = name = "date_sub"
         let a, b =
             let isInstant (v: SqlValue) = SqlTypes.classify v.Type = SqlTypeClass.Instant
             match unit with
@@ -809,7 +812,7 @@ module internal SqlExpressions =
                 let passed (v: SqlValue) =
                     let count (v: SqlValue) = ScalarExpr.Cast(v.Expr, LogicalTypes.Int64, false)
                     let utc, shown = utcClock v, local binder v
-                    if utc = shown || SqlTypes.isNull v.Type || unit = "SECOND" then utc
+                    if utc = shown || SqlTypes.isNull v.Type || unit = "SECOND" || isPassed then utc
                     else
                         let perUnit = lit (LiteralValue.Int64(if unit = "HOUR" then 3_600_000_000L else 60_000_000L))
                         let since = ScalarExpr.Binary(BinaryOp.Modulo, ScalarExpr.Binary(BinaryOp.Subtract, count shown, count utc), perUnit)
@@ -825,9 +828,9 @@ module internal SqlExpressions =
                 | SqlTypeClass.Null -> ()
                 | SqlTypeClass.Time when (match unit with "HOUR" | "MINUTE" | "SECOND" -> true | _ -> false) ->
                     let isTime (t: LogicalType) = (match SqlTypes.classify t with SqlTypeClass.Time | SqlTypeClass.Null -> true | _ -> false)
-                    if not (isTime a.Type && isTime b.Type) then fail binder vSpan "date_diff() counts between two times of day, or between two dates or timestamps" None
-                | SqlTypeClass.Time -> fail binder unitSpan $"date_diff() counts no {unit} between times of day" (Some "Units: HOUR, MINUTE, SECOND.")
-                | _ -> fail binder vSpan $"date_diff() takes dates or timestamps, not {SqlTypes.display v.Type}" None)
+                    if not (isTime a.Type && isTime b.Type) then fail binder vSpan $"{name}() counts between two times of day, or between two dates or timestamps" None
+                | SqlTypeClass.Time -> fail binder unitSpan $"{name}() counts no {unit} between times of day" (Some "Units: HOUR, MINUTE, SECOND.")
+                | _ -> fail binder vSpan $"{name}() takes dates or timestamps, not {SqlTypes.display v.Type}" None)
             asked
             spans
         let int64 (n: int64) = lit (LiteralValue.Int64 n)
@@ -841,8 +844,44 @@ module internal SqlExpressions =
         let years (perYear: int64) (within: SqlValue -> ScalarExpr) (v: SqlValue) =
             ScalarExpr.Binary(BinaryOp.Add, ScalarExpr.Binary(BinaryOp.Multiply, part ScalarFunction.DtYear v, int64 perYear), within v)
         let month (v: SqlValue) = part ScalarFunction.DtMonth v
+        /// Whole months from a to b: those the calendar counts, less one that is not full.
+        let monthsPassed () =
+            let bin (op: BinaryOp) (x: ScalarExpr) (y: ScalarExpr) = ScalarExpr.Binary(op, x, y)
+            let least (x: ScalarExpr) (y: ScalarExpr) = ScalarExpr.Conditional(bin BinaryOp.LtEq x y, x, y)
+            let day (v: SqlValue) = part ScalarFunction.DtDay v
+            let count = years 12L month
+            let isDate = SqlTypes.classify a.Type = SqlTypeClass.Date && SqlTypes.classify b.Type = SqlTypeClass.Date
+            let perDay = int64 86_400_000_000L
+            /// The place in its month, a day of `day`.
+            let place (v: SqlValue) (day: ScalarExpr) =
+                if isDate then day
+                else
+                    let micros = wide (ScalarExpr.Cast(v.Expr, LogicalTypes.Datetime, false))
+                    bin BinaryOp.Add (bin BinaryOp.Multiply day perDay) (bin BinaryOp.Subtract micros (bin BinaryOp.Multiply (bin BinaryOp.FloorDivide micros perDay) perDay))
+            let lastDay (v: SqlValue) =
+                let start = (SqlFunctions.truncateDate "MONTH" (dateOf v)).Value
+                let next = ScalarExpr.Function(ScalarFunction.DtOffsetMonths, [ start; lit (LiteralValue.Int32 1) ], LogicalTypes.Date)
+                bin BinaryOp.Subtract (wide (SqlFunctions.daysOf next)) (wide (SqlFunctions.daysOf start))
+            /// The months from the earlier to the later one.
+            let between (first: SqlValue) (last: SqlValue) =
+                let isFull = bin BinaryOp.GtEq (place last (day last)) (place first (least (day first) (lastDay last)))
+                bin BinaryOp.Subtract (bin BinaryOp.Subtract (count last) (count first)) (ScalarExpr.Conditional(isFull, int64 0L, int64 1L))
+            let instant (v: SqlValue) = if isDate then v.Expr else ScalarExpr.Cast(v.Expr, LogicalTypes.Datetime, false)
+            ScalarExpr.Conditional(bin BinaryOp.LtEq (instant a) (instant b), between a b, bin BinaryOp.Subtract (int64 0L) (between b a))
+        /// Whole units of a fixed length from a to b.
+        let passed (micros: int64) =
+            let count (v: SqlValue) = if SqlTypes.classify v.Type = SqlTypeClass.Time then microsOfDay v.Expr else wide (ScalarExpr.Cast(v.Expr, LogicalTypes.Datetime, false))
+            ScalarExpr.Binary(BinaryOp.TruncatedDivide, sub count, int64 micros)
         let e =
             match unit with
+            | "MONTH" when isPassed -> monthsPassed ()
+            | "QUARTER" when isPassed -> ScalarExpr.Binary(BinaryOp.TruncatedDivide, monthsPassed (), int64 3L)
+            | "YEAR" when isPassed -> ScalarExpr.Binary(BinaryOp.TruncatedDivide, monthsPassed (), int64 12L)
+            | "WEEK" when isPassed -> passed 604_800_000_000L
+            | "DAY" when isPassed -> passed 86_400_000_000L
+            | "HOUR" when isPassed -> passed 3_600_000_000L
+            | "MINUTE" when isPassed -> passed 60_000_000L
+            | "SECOND" when isPassed -> passed 1_000_000L
             | "DAY" -> sub days
             // Whole weeks of seven days between the two days (a week has no boundary every calendar agrees on).
             | "WEEK" -> ScalarExpr.Binary(BinaryOp.TruncatedDivide, sub days, int64 7L)
@@ -852,7 +891,7 @@ module internal SqlExpressions =
             | "HOUR" -> sub (every 3_600_000_000L)
             | "MINUTE" -> sub (every 60_000_000L)
             | "SECOND" -> sub (every 1_000_000L)
-            | _ -> fail binder unitSpan $"'{unit}' is not a unit of date_diff()" (Some "Units: YEAR, QUARTER, MONTH, WEEK, DAY, HOUR, MINUTE, SECOND.")
+            | _ -> fail binder unitSpan $"'{unit}' is not a unit of {name}()" (Some "Units: YEAR, QUARTER, MONTH, WEEK, DAY, HOUR, MINUTE, SECOND.")
         value e LogicalTypes.Int64
 
     /// The position of the first `sub` in a text, counted in characters from 1; 0 where it has none.
@@ -1133,6 +1172,14 @@ module internal SqlExpressions =
             let left, right = List.splitAt (operands.Length / 2) operands
             ScalarExpr.Binary(op, balanced op left, balanced op right)
 
+    /// Texts one behind the other; NULL where one of them is (the IR's StringConcat reads null as the empty string).
+    let private joinedTexts (texts: ScalarExpr list) : SqlValue =
+        let mayBeNull = texts |> List.filter (function ScalarExpr.Literal(LiteralValue.String _) -> false | _ -> true) |> List.map (fun x -> ScalarExpr.Unary(UnaryOp.IsNull, x))
+        let joined = texts |> balanced BinaryOp.StringConcat
+        match mayBeNull with
+        | [] -> value joined LogicalTypes.String
+        | tests -> value (ScalarExpr.Conditional(balanced BinaryOp.Or tests, lit (LiteralValue.Null LogicalTypes.String), joined)) LogicalTypes.String
+
     /// The most nodes an expression may have. Some forms write an operand twice (nullif(x, y) is NULL where x is y, else x): of thirty within one another a text of
     /// a line is a billion nodes.
     [<Literal>]
@@ -1374,11 +1421,7 @@ module internal SqlExpressions =
             let isText (v: SqlValue option) = match v with Some v -> (match SqlTypes.classify v.Type with SqlTypeClass.String | SqlTypeClass.Null -> true | _ -> false) | None -> false
             if not values.IsEmpty && values |> List.forall isText then
                 let texts = List.map2 (fun o (v: SqlValue option) -> (asText binder o v.Value).Expr) written values
-                let mayBeNull = texts |> List.filter (function ScalarExpr.Literal(LiteralValue.String _) -> false | _ -> true) |> List.map (fun x -> ScalarExpr.Unary(UnaryOp.IsNull, x))
-                let joined = texts |> balanced BinaryOp.StringConcat
-                match mayBeNull with
-                | [] -> value joined LogicalTypes.String
-                | tests -> value (ScalarExpr.Conditional(balanced BinaryOp.Or tests, lit (LiteralValue.Null LogicalTypes.String), joined)) LogicalTypes.String
+                joinedTexts texts
             else
             let lv, rv = match bindTogether binder "concatenate" [ left; right ] with [ l; r ] -> l, r | _ -> invalidOp "||"
             match SqlTypes.classify lv.Type, SqlTypes.classify rv.Type with
@@ -2896,6 +2939,94 @@ module internal SqlExpressions =
         let shown (names: string list) = String.Join(", ", names)
         fail binder span $"A cast pairs the fields of two structs by name, and these have none in common: {shown from} and {shown target}" None
 
+    /// `format('{:>8,.2f} ...', x, ...)`, `printf('%8.2f ...', x, ...)`: the format's own text and the values written as it asks for; NULL where one of them is.
+    and private formatted (binder: SqlBinder) (span: SqlSpan) (name: string) (spans: SqlSpan list) (format: string) (args: SqlValue list) : SqlValue =
+        let refuse (message: string) (hint: string option) = fail binder spans.Head $"The format of {name}(): {message}" hint
+        let isPrintf = name = "printf"
+        let pieces = try (if isPrintf then SqlTextFormats.printf else SqlTextFormats.format) format with SqlTextFormatError(message, hint) -> refuse message hint
+        let used = pieces |> List.choose (function SqlTextPiece.Value(i, _, _, _) -> Some i | _ -> None) |> Set.ofList
+        args |> List.iteri (fun i _ ->
+            if not (used.Contains i) then
+                let count = if used.IsEmpty then "no value" elif used.Count = 1 then "1 value" else $"{used.Count} values"
+                fail binder spans.[i + 1] $"The format of {name}() asks for {count}, and this one is none of them" None)
+        let written (index: int) (spec: SqlTextSpec) (written: string) (at: int) : ScalarExpr =
+            if index >= args.Length then refuse $"'{written}' at character {at} is value {index + 1} behind the format, and there are {args.Length}" None
+            let v = args.[index]
+            let shown = SqlTypes.display v.Type
+            let refused (why: string) (hint: string) = refuse $"'{written}' at character {at} {why}" (Some hint)
+            let isInteger, isNumber = SqlTypes.isInteger v.Type, SqlTypes.isNumeric v.Type
+            /// The value by a notation for numbers, or as a text (`None`).
+            let by (notation: ValueNotation option) (e: ScalarExpr) =
+                let isText = notation.IsNone
+                if isText && (spec.Sign.IsSome || spec.Separator.IsSome || spec.Zeros || spec.Align = Some '=') then
+                    refused $"asks for a sign, groups of digits or zeros, and writes a text (its value is of type {shown})" "Those are for numbers."
+                let f =
+                    { Notation = notation |> Option.defaultValue ValueNotation.Plain
+                      Upper = Char.IsAsciiLetterUpper spec.Letter
+                      Precision = (match notation with Some(ValueNotation.Fixed | ValueNotation.Scientific | ValueNotation.General) -> Some(spec.Precision |> Option.defaultValue 6) | _ -> spec.Precision)
+                      Plus = (match spec.Sign with Some '+' -> "+" | Some ' ' -> " " | _ -> "")
+                      Separator = (match spec.Separator with Some c -> string c | None -> "")
+                      Width = spec.Width
+                      Alignment =
+                        (match spec.Align with
+                         | _ when spec.Zeros -> ValueAlignment.Inside
+                         | Some '<' -> ValueAlignment.Start
+                         | Some '>' -> ValueAlignment.End
+                         | Some '^' -> ValueAlignment.Center
+                         | Some _ -> ValueAlignment.Inside
+                         | None -> if isText then ValueAlignment.Start else ValueAlignment.End)
+                      Fill = if spec.Zeros then "0" else spec.Fill }
+                let isBare = f.Notation = ValueNotation.Plain && f.Width = 0 && f.Precision.IsNone && f.Plus = "" && f.Separator = ""
+                if isBare then ScalarExpr.Cast(e, LogicalTypes.String, isText)
+                else ScalarExpr.Function(ScalarFunction.FormattedText f, [ e ], LogicalTypes.String)
+            let asText () =
+                match SqlTypes.classify v.Type with
+                | SqlTypeClass.String -> v.Expr
+                | _ -> (castTo binder spans.[index + 1] spans.[index + 1] v LogicalTypes.String false).Expr
+            /// (An integer has no more than 20 digits.)
+            let whole = lazy (match SqlTypes.classify v.Type with SqlTypeClass.Integer(64, _) -> v.Expr | _ -> ScalarExpr.Cast(v.Expr, LogicalTypes.Int64, true))
+            let exact = lazy (if isInteger then ScalarExpr.Cast(v.Expr, LogicalTypes.decimalOf 38 0, false) else v.Expr)
+            match spec.Letter with
+            | _ when SqlTypes.isNull v.Type -> lit (LiteralValue.Null LogicalTypes.String)
+            | '\000' when isInteger ->
+                if spec.Precision.IsSome then refused $"asks for places of an integer" "With f it has them: {:.2f}."
+                by (Some ValueNotation.Plain) whole.Value
+            | '\000' when isNumber -> by (Some(if spec.Precision.IsSome then ValueNotation.General else ValueNotation.Plain)) v.Expr
+            | '\000'
+            | 's' ->
+                let text = asText ()
+                if spec.Width = 0 && spec.Precision.IsNone && not spec.Zeros && spec.Sign.IsNone && spec.Separator.IsNone && spec.Align <> Some '=' then text else by None text
+            | 'd'
+            | 'x'
+            | 'X' when not isInteger ->
+                refused $"writes an integer, not a value of type {shown}" (if isNumber then "Without places: " + (if isPrintf then "%.0f" else "{:.0f}") + "; or convert it: x::BIGINT." elif isPrintf then "%s takes any value." else "{} takes any value.")
+            | ('d' | 'x' | 'X') when spec.Precision.IsSome -> refused "asks for places of an integer" (if isPrintf then "Zeros before it: %05d; places behind it: %.2f." else "Zeros before it: {:05d}; places behind it: {:.2f}.")
+            | 'd' -> by (Some ValueNotation.Plain) whole.Value
+            | 'x'
+            | 'X' when spec.Separator.IsSome -> refused "parts hexadecimal digits into groups" "Groups are for the other notations."
+            | 'x'
+            | 'X' when isPrintf ->
+                // (As C has it: the bits of the number, one below 0 in 64 of them.)
+                if spec.Sign.IsSome then refused "asks for a sign before hexadecimal digits" "They have none: a number below 0 is written by its 64 bits."
+                let digits = ScalarExpr.Function(ScalarFunction.IntegerHex(spec.Letter = 'X'), [ whole.Value ], LogicalTypes.String)
+                if spec.Width = 0 then digits
+                else
+                    let alignment = if spec.Align = Some '<' then ValueAlignment.Start else ValueAlignment.End
+                    let f = { Notation = ValueNotation.Plain; Upper = false; Precision = None; Plus = ""; Separator = ""; Width = spec.Width; Alignment = alignment; Fill = (if spec.Zeros then "0" else spec.Fill) }
+                    ScalarExpr.Function(ScalarFunction.FormattedText f, [ digits ], LogicalTypes.String)
+            | 'x'
+            | 'X' -> by (Some ValueNotation.Hexadecimal) whole.Value
+            | _ when not isNumber -> refused $"writes a number, not a value of type {shown}" ((if isPrintf then "%s" else "{}") + " takes any value.")
+            | 'f'
+            | 'F' -> by (Some ValueNotation.Fixed) exact.Value
+            | 'e'
+            | 'E' -> by (Some ValueNotation.Scientific) exact.Value
+            | _ -> by (Some ValueNotation.General) exact.Value
+        match pieces |> List.map (function SqlTextPiece.Text s -> lit (LiteralValue.String s) | SqlTextPiece.Value(i, spec, text, at) -> written i spec text at) with
+        | [] -> value (lit (LiteralValue.String "")) LogicalTypes.String
+        | [ one ] -> value one LogicalTypes.String
+        | texts -> joinedTexts texts
+
     /// `CAST(v AS target)`, `TRY_CAST(v AS target)`.
     and private castTo (binder: SqlBinder) (span: SqlSpan) (operandSpan: SqlSpan) (v: SqlValue) (target: LogicalType) (isTry: bool) : SqlValue =
         // A conversion that cannot fail is a strict Cast; one that may is checked (CheckedNarrow, CheckedRescale,
@@ -3812,6 +3943,14 @@ module internal SqlExpressions =
                 if SqlTypes.isInteger args.[0].Type then ScalarExpr.Binary(BinaryOp.Multiply, whole binder call.Arguments.[0].Span "The seconds" args.[0], million)
                 else ScalarExpr.Cast(fn (ScalarFunction.Round RoundMode.HalfToEven) [ ScalarExpr.Binary(BinaryOp.Multiply, doubleArg 0, lit (LiteralValue.Float64 1_000_000.0)) ] LogicalTypes.Float64, LogicalTypes.Int64, false)
             value (ScalarExpr.Cast(micros, LogicalTypes.DatetimeUtc, false)) LogicalTypes.DatetimeUtc
+        | "format"
+        | "printf" ->
+            if args.IsEmpty then fail binder span $"{name}() takes a format and the values it writes" (Some(if name = "format" then "format('{}: {:.2f}', name, price)" else "printf('%s: %.2f', name, price)"))
+            formatted binder span name (call.Arguments |> List.map (fun a -> a.Span)) (stringLiteral 0) args.Tail
+        | "random" ->
+            // Another one for each row, and for each place it is written at.
+            if not args.IsEmpty then fail binder span "random() takes no arguments" (Some "Numbers that come again are hash(id, 42) % 100: the same for a row each time.")
+            value (fn (ScalarFunction.RandomNumber(Threading.Interlocked.Increment(&SqlRandom.places))) [] LogicalTypes.Float64) LogicalTypes.Float64
         | "gen_random_uuid"
         | "uuid" ->
             // Another one for each row, and for each place it is written at.
@@ -3868,7 +4007,12 @@ module internal SqlExpressions =
         | "date_diff"
         | "datediff" ->
             arity [ 3 ]
-            dateDiff binder call.Arguments.[0].Span [ call.Arguments.[1].Span; call.Arguments.[2].Span ] ((stringLiteral 0).ToUpperInvariant()) args.[1] args.[2]
+            dateDiff binder "date_diff" call.Arguments.[0].Span [ call.Arguments.[1].Span; call.Arguments.[2].Span ] ((stringLiteral 0).ToUpperInvariant()) args.[1] args.[2]
+        | "date_sub"
+        | "datesub" ->
+            if args.Length <> 3 then
+                fail binder span $"{name}() counts the whole units between two times: {name}('month', from, to)" (Some "A date some days before another is d - INTERVAL '3 days'.")
+            dateDiff binder "date_sub" call.Arguments.[0].Span [ call.Arguments.[1].Span; call.Arguments.[2].Span ] ((stringLiteral 0).ToUpperInvariant()) args.[1] args.[2]
         | "last_day" ->
             // The last day of the date's month.
             arity [ 1 ]
@@ -4237,6 +4381,7 @@ module internal SqlExpressions =
             let known = Set.unionMany [ aggregateNames; rankNames; navigationNames; distributionNames; scalarNames ] |> Set.toList
             let hint =
                 match name with
+                | "age" -> Some "date_sub('month', a, b) counts the whole months from a to b, date_sub('day', a, b) the days; b - a is the time between them."
                 | "initcap" -> Some "Databases disagree on what a word is, and on one in capitals. The first letter alone: upper(left(x, 1)) || lower(substr(x, 2))."
                 | _ -> SqlNames.suggest name known |> Option.map (fun n -> $"Did you mean {n}?")
             fail binder span $"Unknown function {name}()" hint

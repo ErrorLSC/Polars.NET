@@ -458,7 +458,7 @@ module ScalarExprOps =
 
     /// Whether an expression calls back into .NET, or makes a random value. Each place it is written in is a call of its own.
     let rec containsCallback (expr: ScalarExpr) : bool =
-        (match expr with ScalarExpr.Udf _ | ScalarExpr.Function(ScalarFunction.RandomUuid _, _, _) -> true | _ -> false) || children expr |> List.exists containsCallback
+        (match expr with ScalarExpr.Udf _ | ScalarExpr.Function((ScalarFunction.RandomUuid _ | ScalarFunction.RandomNumber _), _, _) -> true | _ -> false) || children expr |> List.exists containsCallback
 
     /// Rebuilds an expression with each immediate sub-expression (those `children` lists) mapped; a subquery's plan is
     /// kept.

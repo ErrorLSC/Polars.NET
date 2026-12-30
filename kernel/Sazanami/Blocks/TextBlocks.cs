@@ -195,16 +195,6 @@ internal static unsafe partial class TextBlocks
     /// </summary>
     public static ColumnBlock Reversed(in ColumnBlock texts, BlockScratch scratch, MapMemo? memo = null, ReadOnlySpan<ulong> wanted = default) => Rewritten(texts, new Reverse(), scratch, memo, wanted);
 
-    /// <summary>
-    /// Each string of fewer than <paramref name="length"/> characters (code points) with <paramref name="pad"/> (one
-    /// character) before it (<paramref name="atStart"/>) or behind it as often as it takes to have so many; a longer one as it is.
-    /// </summary>
-    public static ColumnBlock Padded(in ColumnBlock texts, int length, Rune pad, bool atStart, BlockScratch scratch, MapMemo? memo = null, ReadOnlySpan<ulong> wanted = default)
-    {
-        ArgumentOutOfRangeException.ThrowIfNegative(length);
-        return Rewritten(texts, new Pad(length, pad, atStart), scratch, memo, wanted);
-    }
-
     private readonly struct Replace(ReadOnlyMemory<byte> search, ReadOnlyMemory<byte> replacement) : IRewrite
     {
         public int Most(ReadOnlySpan<byte> text, int row) => Most(text, search.Span, replacement.Span);
@@ -289,32 +279,6 @@ internal static unsafe partial class TextBlocks
                 text[at..end].CopyTo(to[(text.Length - end)..]);
                 at = end;
             }
-        }
-    }
-
-    private readonly struct Pad(int length, Rune pad, bool atStart) : IRewrite
-    {
-        public int Most(ReadOnlySpan<byte> text, int row) => checked(text.Length + Missing(text) * pad.Utf8SequenceLength);
-
-        // A character has 4 bytes at most: a string of so many bytes is long enough.
-        private int Missing(ReadOnlySpan<byte> text) => text.Length >= 4L * length ? 0 : Math.Max(0, length - Utf8Text.CodePoints(text));
-
-        public int Write(ReadOnlySpan<byte> text, Span<byte> to, int row)
-        {
-            int missing = Missing(text);
-            int written = 0;
-            if (!atStart)
-            {
-                text.CopyTo(to);
-                written = text.Length;
-            }
-            for (int i = 0; i < missing; i++) written += pad.EncodeToUtf8(to[written..]);
-            if (atStart)
-            {
-                text.CopyTo(to[written..]);
-                written += text.Length;
-            }
-            return written;
         }
     }
 
