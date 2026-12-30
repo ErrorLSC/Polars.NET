@@ -36,6 +36,12 @@ internal sealed class ParquetDatasetStatistics(ParquetDataset dataset) : ISource
     /// <summary>The least and the greatest value of a column (null: not known), and its nulls (null: not known).</summary>
     private sealed record Bounds(LiteralValue? Min, LiteralValue? Max, double? NullFraction);
 
+    /// <summary>The footers of all the files, in their order; null of more than <see cref="MostFooters"/>.</summary>
+    public IReadOnlyList<ParquetMetadata>? AllFooters => _footers.Value is { All: true } all ? all.Files : null;
+
+    /// <summary>How many row groups the files have; null where there are more than <see cref="MostFooters"/> of them.</summary>
+    public long? RowGroups => AllFooters?.Sum(static f => (long)f.RowGroups.Count);
+
     public FSharpOption<long>? EstimatedRows => FSharpOption<long>.Some(_footers.Value.Rows);
 
     /// <summary>

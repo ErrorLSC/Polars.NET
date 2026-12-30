@@ -1,5 +1,8 @@
+using Apache.Arrow;
+using Apache.Arrow.Types;
 using Kaminari.Samidare;
 using Kaminari.Samidare.IR;
+using Kaminari.Sazanami.Rows;
 using Kaminari.Seseragi.Files;
 using Kaminari.Seseragi.Files.Parquet;
 using Microsoft.FSharp.Collections;
@@ -15,10 +18,22 @@ namespace Kaminari.Inazuma.Files;
 /// <param name="dataset">The files; the caller's.</param>
 /// <param name="declaredOrder">What is made of the order the files declare of their rows: trusted, as readers of such declarations do, unless said otherwise.</param>
 /// <param name="columns">The columns of them that are the table's, under its names; null for all as they are.</param>
-internal sealed class ParquetBatchSource(string name, ParquetDataset dataset, DeclaredOrder declaredOrder = DeclaredOrder.Trust, IReadOnlyList<TableColumn>? columns = null)
-    : DatasetBatchSource(name, dataset.Schema, columns, dataset.Options), ISourceStatistics, IColumnStatisticsSource, ISourceOrdering
+/// <param name="numbers">The name of a column more, of the rows' numbers across the files; null: none.</param>
+internal sealed class ParquetBatchSource(string name, ParquetDataset dataset, DeclaredOrder declaredOrder = DeclaredOrder.Trust, IReadOnlyList<TableColumn>? columns = null, string? numbers = null)
+    : DatasetBatchSource(name, With(dataset.Schema, numbers), With(columns, numbers), dataset.Options), ISourceStatistics, IColumnStatisticsSource, ISourceOrdering, INumberedRows
 {
     private readonly ParquetDatasetStatistics _statistics = new(dataset);
+
+    private static Schema With(Schema schema, string? numbers) => numbers is null ? schema : new([.. schema.FieldsList, new Field(numbers, Int64Type.Default, nullable: false)], schema.Metadata);
+
+    private static IReadOnlyList<TableColumn>? With(IReadOnlyList<TableColumn>? columns, string? numbers) => numbers is null ? columns : columns is null ? null : [.. columns, new(numbers, numbers)];
+
+    // (Rows left out by a file's own list or by their keys would have to be counted in, and a dictionary made one for all files is made of what is read.)
+    public long Pieces => numbers is null && !dataset.Options.UnifyDictionaries && dataset.Files.All(static f => f is { Rows: null, Exclude: null }) ? _statistics.RowGroups ?? 0 : 0;
+
+    public IBatchSource Numbered(string name) => new ParquetBatchSource(Name, dataset, DeclaredOrder.Ignore, columns, name);
+
+    public IBatchSource Picked(RowRanges rows) => new ParquetBatchSource(Name, dataset.Picked(rows, _statistics.AllFooters ?? throw new InvalidOperationException("The files' footers are not at hand.")), DeclaredOrder.Ignore, columns);
 
     /// <summary>The table of the Parquet files at a path, a directory or a glob.</summary>
     public static ParquetBatchSource Open(string pathOrGlob, ParquetDatasetOptions? options = null, DeclaredOrder declaredOrder = DeclaredOrder.Trust) =>
@@ -65,7 +80,8 @@ internal sealed class ParquetBatchSource(string name, ParquetDataset dataset, De
         bool checks = read.InOrder && declaredOrder == DeclaredOrder.Check;
         return dataset.OpenReader(new ParquetReadOptions
         {
-            Columns = asked.Columns,
+            Columns = numbers is null ? asked.Columns : [.. asked.Columns.Where(c => c != numbers)],
+            RowIndexColumn = numbers is not null && asked.Columns.Contains(numbers) ? numbers : null,
             ColumnPaths = asked.Paths,
             Filter = asked.Filter,
             FilterRows = asked.Filter is not null || asked.Tests.Count > 0,

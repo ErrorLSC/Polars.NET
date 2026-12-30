@@ -65,7 +65,7 @@ internal abstract class DatasetBatchSource : IBatchSource, ISourceDecoding
         _rowNumbers = options?.FileRowIndexColumn;
         foreach (var (column, conversion) in _columns.Zip(_conversions))
         {
-            if (conversion is not null) options?.Given?.Add(column.Column, conversion);
+            if (conversion is not null) options?.Given?.TryAdd(column.Column, conversion); // (there already where another table is of the same files)
         }
     }
 

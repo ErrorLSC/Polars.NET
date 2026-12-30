@@ -354,6 +354,25 @@ public sealed class ParquetDataset : IDisposable, IAsyncDisposable
             AllowMissingColumns = Options.AllowMissingColumns || Options.SchemaMode == DatasetSchemaMode.UnionByName,
         }, [.. Files], Footers, Interner, _first, Layout(columns, views: true), Partitions);
 
+    /// <summary>
+    /// The dataset of some rows of the same files, all of whose rows are read by this one: those of the numbers <see cref="ParquetReadOptions.RowIndexColumn"/>
+    /// gives them. Nothing is listed or read again; a file without any is not opened.
+    /// </summary>
+    /// <param name="rows">The numbers.</param>
+    /// <param name="footers">The files' footers.</param>
+    internal ParquetDataset Picked(Sazanami.Rows.RowRanges rows, IReadOnlyList<ParquetMetadata> footers)
+    {
+        var files = new ParquetDatasetFile[Files.Count];
+        long first = 0;
+        for (int f = 0; f < files.Length; f++)
+        {
+            long count = ParquetDatasetReader.RowCount(footers[f]);
+            files[f] = Files[f] with { Rows = rows.Slice(first, count), Metadata = footers[f] };
+            first += count;
+        }
+        return new(Store, Options, files, Footers, Interner, _first, FileSchema, Partitions);
+    }
+
     /// <summary>Nothing is held open between reads; kept for stores that will hold connections.</summary>
     public void Dispose() { }
 

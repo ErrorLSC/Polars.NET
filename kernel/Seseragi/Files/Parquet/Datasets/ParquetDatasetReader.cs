@@ -106,7 +106,7 @@ public sealed class ParquetDatasetReader : IDisposable, IAsyncDisposable, IDatas
         _shape = new DatasetShape(dataset.Options, dataset.Partitions, dataset.PartitionField, columns, dataset.Files,
             options.Columns, options.ColumnPaths, options.Filter, options.FilterRows, options.RowIndexColumn, options.ViewTypes,
             PathOf, static (message, inner) => new ParquetFormatException(message, inner), [.. _made.Select(static m => m.Made)], exclusions: true);
-        _read = _shape.Read;
+        _read = [.. _shape.Read.Zip(dataset.Files, static (read, file) => read && file.Rows is not { RowCount: 0 })];
         Schema = _shape.Output;
         FiltersExactly = _shape.FiltersExactly;
     }

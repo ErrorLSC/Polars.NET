@@ -80,6 +80,7 @@ internal sealed class CompiledQuery
             // (A recursion runs plans of its own, with the same options.)
             if (sources.Any(static s => s is SourceBinding.Table { source: RecursiveTable }))
                 sources = [.. sources.Select(s => s is SourceBinding.Table { source: RecursiveTable recursion } ? SourceBinding.NewTable(new RecursiveBatchSource(recursion, options)) : s)];
+            if (options.LateColumns && round is null && LateColumns.Of(plan, sources, inOrder, options) is var (later, rows)) (plan, sources) = (later, [.. sources, SourceBinding.NewTable(rows)]);
             var (stages, schema) = PlanBinder.Bind(plan, sources, options.Build, inOrder, options.Merge != false, options.Group != false, out int[] leaned, out int merged, out int grouped, out int numbered, threads: options.Workers > 1, round);
             return new(stages, schema, options, leaned, merged, grouped, numbered) { ReadsClock = readsClock };
         }

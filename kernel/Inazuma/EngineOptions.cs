@@ -121,6 +121,9 @@ namespace Kaminari.Inazuma;
 internal sealed record EngineOptions(int BlockRows = 2048, double CompactBelow = 0.75, double? CompactBeforeFilter = null, int BatchRows = 65536, int Threads = 0,
     int MorselRows = 65536, int RowsApart = 16384, int MostApart = 1 << 21, JoinSide? Build = null, long KeyTestRows = 500_000, int PassRows = 8192, bool? Merge = null, bool? Group = null, int GroupRows = 65536, int RunRows = 128, int GroupAhead = 0, int MergeAhead = 0, long AheadBytes = 64 << 20, int RunPairs = 16384, double CompactNestedBelow = 0.125, int MorselItems = 1 << 18)
 {
+    /// <summary>Whether the first few rows of a table by some columns are found by these alone where that costs less, and the other columns read of these rows (<see cref="Binding.LateColumns"/>).</summary>
+    public bool LateColumns { get; init; } = true;
+
     /// <summary>Told what the groupings done as the rows come do; for tests.</summary>
     public GroupingWatch? Watch { get; init; }
 
