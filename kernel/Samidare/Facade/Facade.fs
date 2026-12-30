@@ -512,28 +512,59 @@ type internal RowOrders(sources: SourceBinding array) =
         | LogicalPlan.Join(left, right, leftOn, rightOn, (JoinKind.Inner | JoinKind.Left | JoinKind.Semi | JoinKind.Anti), _, _, _, _) when not leftOn.IsEmpty ->
             match KnownOrder.keyColumns (SchemaInference.inferPlanSchema left) leftOn, KnownOrder.keyColumns (SchemaInference.inferPlanSchema right) rightOn with
             | Some leftKeys, Some rightKeys ->
-                // Each side's order, and what its plan alone gives of it, in the names of the join's keys.
-                let named (side: LogicalPlan) (sideKeys: string list) =
-                    let classes = KnownOrder.equalColumns side
-                    KnownOrder.inTermsOf sideKeys classes (this.Of side), KnownOrder.inTermsOf sideKeys classes (KnownOrder.ofPlan alone side)
-                let (leftKnown, leftAlone), (rightKnown, rightAlone) = named left leftKeys, named right rightKeys
-                let keys = KnownOrder.mergeKeys leftKeys rightKeys leftKnown rightKnown
-                // The source a side's order is leaned on: none (-1) when the side's plan gives the keys' order with no
-                // source saying one; ValueNone when it takes a source's say and none is found.
-                let leanedOn (side: LogicalPlan) (known: ColumnOrder list) (byPlan: ColumnOrder list) : int voption =
-                    if List.truncate keys.Length byPlan = List.truncate keys.Length known then ValueSome -1
-                    else
-                        match this.Source side with
-                        | -1 -> ValueNone
-                        | slot -> ValueSome slot
-                if keys.IsEmpty then [||]
+                let struct (keys, leftLeaned, rightLeaned) = this.Paired(left, right, leftKeys, rightKeys)
+                leftSlot <- leftLeaned
+                rightSlot <- rightLeaned
+                keys
+            | _ -> [||]
+        | _ -> [||]
+
+    /// `Merge` by these columns of the two inputs, pair by pair: the keys, and the slots leaned on.
+    member private this.Paired(left: LogicalPlan, right: LogicalPlan, leftKeys: string list, rightKeys: string list) : struct (MergeKey[] * int * int) =
+        // Each side's order, and what its plan alone gives of it, in the names of the join's keys.
+        let named (side: LogicalPlan) (sideKeys: string list) =
+            let classes = KnownOrder.equalColumns side
+            KnownOrder.inTermsOf sideKeys classes (this.Of side), KnownOrder.inTermsOf sideKeys classes (KnownOrder.ofPlan alone side)
+        let (leftKnown, leftAlone), (rightKnown, rightAlone) = named left leftKeys, named right rightKeys
+        let keys = KnownOrder.mergeKeys leftKeys rightKeys leftKnown rightKnown
+        // The source a side's order is leaned on: none (-1) when the side's plan gives the keys' order with no
+        // source saying one; ValueNone when it takes a source's say and none is found.
+        let leanedOn (side: LogicalPlan) (known: ColumnOrder list) (byPlan: ColumnOrder list) : int voption =
+            if List.truncate keys.Length byPlan = List.truncate keys.Length known then ValueSome -1
+            else
+                match this.Source side with
+                | -1 -> ValueNone
+                | slot -> ValueSome slot
+        if keys.IsEmpty then struct ([||], -1, -1)
+        else
+            match leanedOn left leftKnown leftAlone, leanedOn right rightKnown rightAlone with
+            | ValueSome leftLeaned, ValueSome rightLeaned -> struct (Array.ofList keys, leftLeaned, rightLeaned)
+            | _ -> struct ([||], -1, -1)
+
+    /// The keys a merge of the inputs of an as-of join reads them by, as `Merge` gives those of a Join: some of its `by` keys,
+    /// or none, in the order both inputs come sorted by them, and the `on` key behind them. Empty where the inputs are not
+    /// both known to come in such an order, or the `on` keys are no columns; a `by` key that is none is just not among them.
+    member this.MergeNearest(join: LogicalPlan, [<Runtime.InteropServices.Out>] leftSlot: byref<int>, [<Runtime.InteropServices.Out>] rightSlot: byref<int>) : MergeKey[] =
+        leftSlot <- -1
+        rightSlot <- -1
+        match join with
+        | LogicalPlan.JoinAsOf(left, right, spec) ->
+            let leftColumn, rightColumn = KnownOrder.keyColumn (SchemaInference.inferPlanSchema left), KnownOrder.keyColumn (SchemaInference.inferPlanSchema right)
+            match leftColumn spec.LeftOn, rightColumn spec.RightOn with
+            | Some leftOn, Some rightOn ->
+                let by = List.zip spec.LeftBy spec.RightBy |> List.choose (fun (l, r) -> Option.map2 (fun l r -> l, r) (leftColumn l) (rightColumn r))
+                if by |> List.exists (fun (l, r) -> l = leftOn || r = rightOn) then [||]
                 else
-                    match leanedOn left leftKnown leftAlone, leanedOn right rightKnown rightAlone with
-                    | ValueSome leftLeaned, ValueSome rightLeaned ->
+                    // The keys before the on key in the left side's order: the right one is to come by their partners.
+                    let known = KnownOrder.inTermsOf (leftOn :: List.map fst by) (KnownOrder.equalColumns left) (this.Of left)
+                    let before = known |> List.takeWhile (fun o -> o.Column <> leftOn) |> List.map (fun o -> o.Column)
+                    if before.Length = known.Length then [||]
+                    else
+                        let leading = by |> List.filter (fun (l, _) -> List.contains l before)
+                        let struct (keys, leftLeaned, rightLeaned) = this.Paired(left, right, List.map fst leading @ [ leftOn ], List.map snd leading @ [ rightOn ])
                         leftSlot <- leftLeaned
                         rightSlot <- rightLeaned
-                        Array.ofList keys
-                    | _ -> [||]
+                        keys
             | _ -> [||]
         | _ -> [||]
 

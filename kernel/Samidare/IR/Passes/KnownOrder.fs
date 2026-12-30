@@ -14,7 +14,7 @@ type internal OrderFacts =
         /// A hypothesis, for counting only: a join that states no order keeps its left input's all the same.
         UnorderedJoinsKeepLeft: bool
         /// What whoever runs the plan says of a node that states no order: that, as it runs it, the node's rows come in the
-        /// order one that maintains order would give (a Join merged of its inputs: the left's; a GroupBy of rows in the
+        /// order one that maintains order would give (a Join or JoinAsOf merged of its inputs: the left's; a GroupBy of rows in the
         /// order of its keys, grouped as they come: that of its keys). Never true for the optimizer, which runs nothing.
         KeepsOrder: LogicalPlan -> bool
         /// What whoever runs the plan says of a Sort: that it leaves it out, its rows coming in its order as they are.
@@ -38,7 +38,7 @@ type internal OrderFacts =
 /// - Sort: its keys, then (it is stable) the input's order among the rows they tie. A key the input is known to hold
 ///   no null in holds none after it.
 /// - Join that maintains order, all kinds but Full: the left's (a left row's matches stand together). So one of the
-///   kinds a merge does (Inner, Left, Semi, Anti) that is said to keep it (OrderFacts.KeepsOrder).
+///   kinds a merge does (Inner, Left, Semi, Anti) that is said to keep it (OrderFacts.KeepsOrder); a JoinAsOf of these kinds alike.
 /// - GroupBy that maintains order, or is said to keep it: the leading keys of the input's order that are grouping keys (groups come in the
 ///   order their keys first appear).
 /// - Everything else: none.
@@ -214,7 +214,8 @@ module internal KnownOrder =
             ofPlan left
 
         // (Right and Full: rows of the right alone come behind the left's.)
-        | LogicalPlan.JoinAsOf(left, _, { How = (AsofKind.Inner | AsofKind.Left | AsofKind.Semi | AsofKind.Anti); MaintainOrder = true }) -> ofPlan left
+        | LogicalPlan.JoinAsOf(left, _, { How = (AsofKind.Inner | AsofKind.Left | AsofKind.Semi | AsofKind.Anti); MaintainOrder = maintainOrder }) when maintainOrder || facts.KeepsOrder plan ->
+            ofPlan left
 
         | LogicalPlan.GroupBy(input, keys, aggs, _, maintainOrder) when maintainOrder || facts.KeepsOrder plan ->
             let aggregated = aggs |> List.map fst |> HashSet
