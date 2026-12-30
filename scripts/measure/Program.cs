@@ -228,7 +228,9 @@ if (args[1] is "tpch" or "sql")
         using ParquetFile file = ParquetFile.Open(f);
         using ParquetReader reader = file.OpenReader();
         List<RecordBatch> batches = [.. reader.ReadBatches()];
-        catalog.Register(Path.GetFileNameWithoutExtension(f), new MemoryBatchSource(Path.GetFileNameWithoutExtension(f), batches[0].Schema, batches));
+        // In the order its file says, if it says one, or in that of the columns ORDER names, those it has.
+        (string, Kaminari.Sazanami.Ordering.SortKey)[] said = Environment.GetEnvironmentVariable("ORDER") is { } order ? [.. order.Split(',').Where(c => batches[0].Schema.GetFieldIndex(c) >= 0).Select(static c => (c, new Kaminari.Sazanami.Ordering.SortKey()))] : [.. Kaminari.Inazuma.Files.ParquetBatchSource.Open(f).RowOrder.Select(static o => (o.Column, new Kaminari.Sazanami.Ordering.SortKey(o.Descending, o.NullsLast.IsSome && !o.NullsLast.Value)))];
+        catalog.Register(Path.GetFileNameWithoutExtension(f), new MemoryBatchSource(Path.GetFileNameWithoutExtension(f), batches[0].Schema, batches, said));
     }
     double sum = 0, logs = 0; int ran = 0;
     IEnumerable<(string Name, string Text)> queries = own ? File.ReadLines(Environment.GetEnvironmentVariable("QUERIES")).Where(static l => l.Trim().Length > 0).Select(static (l, i) => ($"q{i + 1:00} {(l.Length > 110 ? l[..110] + ".." : l)}", l))
@@ -261,6 +263,7 @@ if (args[1] is "tpch" or "sql")
             {
                 EngineOptions knobs = new(Threads: int.Parse(o));
                 if (Environment.GetEnvironmentVariable("A") is { } apart) knobs = knobs with { RowsApart = int.Parse(apart) };
+                if (Environment.GetEnvironmentVariable("MERGE") is "0") knobs = knobs with { Merge = false };
                 if (Environment.GetEnvironmentVariable("MOSTAPART") is { } mostApart) knobs = knobs with { MostApart = int.Parse(mostApart) };
                 var query = CompiledQuery.Create(plan, sources, knobs, inOrder);
                 if (outTo is not null) { Directory.CreateDirectory(outTo); File.WriteAllLines(Path.Combine(outTo, q.Split(' ')[0] + ".tsv"), Lines(query)); continue; }
