@@ -57,6 +57,16 @@ let private peers order partition = partition |> Array.map (fun r -> partition |
 let rec private frameOf (order: Order) (frame: WindowFrame) (partition: Row array) (at: int) =
     match frame with
     | WindowFrame.Partition -> partition
+    | WindowFrame.Excluding(whole, excluded) ->
+        let own = partition.[at]
+        let groups = peers order partition
+        let tied = partition |> Array.indexed |> Array.filter (fun (i, _) -> groups.[i] = groups.[at]) |> Array.map (fun (_, r) -> r.Id) |> Set.ofArray
+        frameOf order whole partition at
+        |> Array.filter (fun r ->
+            match excluded with
+            | FrameExclusion.CurrentRow -> r.Id <> own.Id
+            | FrameExclusion.Group -> not (tied.Contains r.Id)
+            | FrameExclusion.Ties -> r.Id = own.Id || not (tied.Contains r.Id))
     | WindowFrame.Between(unit, start, finish) ->
         let within (distance: int64) = (start |> Option.forall (fun s -> distance >= s)) && (finish |> Option.forall (fun f -> distance <= f))
         match unit with

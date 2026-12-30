@@ -37,6 +37,9 @@ public class SqlSyntaxTests
 
     /// What these forms do not take, each said by name.
     [Theory]
+    [InlineData("SELECT sum(o) OVER (ORDER BY o ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE TIES) FROM t", "sum() over a frame with EXCLUDE is not supported")]
+    [InlineData("SELECT nth_value(o, 2) OVER (ORDER BY o ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE TIES) FROM t", "nth_value() over a frame with EXCLUDE is not supported")]
+    [InlineData("SELECT sum(o) OVER (ORDER BY o ROWS 1 PRECEDING EXCLUDE ROW) FROM t", "Expected CURRENT ROW, GROUP, TIES or NO OTHERS after EXCLUDE")]
     [InlineData("SELECT o FROM t FETCH FIRST 1 ROW WITH TIES", "WITH TIES needs an ORDER BY")]
     [InlineData("SELECT o = ANY(5) FROM t", "ANY needs a list or a query, and 5 is one value")]
     [InlineData("SELECT g, g FROM t UNION BY NAME SELECT g FROM t", "UNION BY NAME finds two columns named g on one side")]

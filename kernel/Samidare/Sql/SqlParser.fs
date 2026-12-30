@@ -1588,14 +1588,24 @@ module internal SqlParser =
                     if this.AcceptWord "PRECEDING" then SqlFrameBound.Preceding offset
                     elif this.AcceptWord "FOLLOWING" then SqlFrameBound.Following offset
                     else this.Expected("PRECEDING or FOLLOWING", "after a frame offset")
-            if this.AcceptWord "BETWEEN" then
-                let first = bound ()
-                this.ExpectWord("AND", "between the bounds of the frame")
-                let last = bound ()
-                { Unit = unit; Start = first; End = Some last; Span = this.SpanFrom start }
-            else
-                let first = bound ()
-                { Unit = unit; Start = first; End = None; Span = this.SpanFrom start }
+            let first, last =
+                if this.AcceptWord "BETWEEN" then
+                    let first = bound ()
+                    this.ExpectWord("AND", "between the bounds of the frame")
+                    first, Some(bound ())
+                else bound (), None
+            let exclude =
+                if dialect.IsSpark || not (this.AcceptWord "EXCLUDE") then None
+                elif this.AcceptWord "CURRENT" then
+                    this.ExpectWord("ROW", "after CURRENT")
+                    Some Kaminari.Samidare.IR.FrameExclusion.CurrentRow
+                elif this.AcceptWord "GROUP" then Some Kaminari.Samidare.IR.FrameExclusion.Group
+                elif this.AcceptWord "TIES" then Some Kaminari.Samidare.IR.FrameExclusion.Ties
+                elif this.AcceptWord "NO" then
+                    this.ExpectWord("OTHERS", "after NO")
+                    None
+                else this.Expected("CURRENT ROW, GROUP, TIES or NO OTHERS", "after EXCLUDE")
+            { Unit = unit; Start = first; End = last; Exclude = exclude; Span = this.SpanFrom start }
 
         member this.OrderItem() : SqlOrderItem =
             let start = this.Peek.Span.Start

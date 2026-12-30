@@ -109,12 +109,14 @@ module SqlParserTests =
         Assert.Equal("SELECT * FROM values", formatted "SELECT * FROM values")
 
     [<Fact>]
-    let ``A comparison quantified by ANY, SOME or ALL takes a query`` () =
+    let ``A comparison quantified by ANY, SOME or ALL takes a query or a list`` () =
         Assert.Equal("SELECT * FROM t WHERE (a > ANY (SELECT b FROM u))", formatted "SELECT * FROM t WHERE a > ANY (SELECT b FROM u)")
         Assert.Equal("SELECT * FROM t WHERE (a <= ANY (SELECT b FROM u))", formatted "SELECT * FROM t WHERE a <= some (SELECT b FROM u)")
         Assert.Equal("SELECT * FROM t WHERE (a <> ALL (SELECT b FROM u))", formatted "SELECT * FROM t WHERE a != ALL (SELECT b FROM u)")
-        // Without a query, ANY is a name (a function here).
-        Assert.Equal("SELECT * FROM t WHERE (a = any(b))", formatted "SELECT * FROM t WHERE a = any(b)")
+        // Of a list it is read as what it stands for.
+        Assert.Equal("SELECT * FROM t WHERE (a IN (1, 2))", formatted "SELECT * FROM t WHERE a = any([1, 2])")
+        Assert.Equal("SELECT * FROM t WHERE (a NOT IN (1, 2))", formatted "SELECT * FROM t WHERE a <> all([1, 2])")
+        Assert.Equal("SELECT * FROM t WHERE ((a > 1) AND (a > 2))", formatted "SELECT * FROM t WHERE a > all([1, 2])")
 
     [<Fact>]
     let ``INTERSECT binds before UNION, and ORDER BY and LIMIT end the whole set operation`` () =
@@ -290,7 +292,16 @@ module SqlParserTests =
 
     [<Fact>]
     let ``Unsupported forms are refused by name`` () =
-        Assert.StartsWith("Table functions are not supported", (fails "SELECT * FROM read_parquet('x')").Message)
+        Assert.StartsWith("Table functions are not supported", (fails "SELECT * FROM read_xlsx('x')").Message)
+
+    [<Fact>]
+    let ``Files, shorter forms and frames without rows are read, and printed as they are read`` () =
+        Assert.Equal("SELECT * FROM 'a.csv' AS t", formatted "FROM 'a.csv' t")
+        Assert.Equal("SELECT a FROM read_csv(['a', 'b'], delim := [';'], types := {'id': 'INT'})", formatted "FROM READ_CSV(['a', 'b'], DELIM = ';', types := {id: 'INT'}) SELECT a")
+        Assert.Equal("SELECT * RENAME (a AS b) FROM t", formatted "SELECT * rename a AS b FROM t")
+        Assert.Equal("(SELECT * FROM t) UNION ALL BY NAME (SELECT * FROM u) ORDER BY a OFFSET 1 FETCH FIRST 2 ROWS WITH TIES", formatted "TABLE t UNION ALL BY NAME FROM u ORDER BY a OFFSET 1 ROW FETCH NEXT 2 ROWS WITH TIES")
+        Assert.Equal("SELECT 1000, 255, 1.25", formatted "SELECT 1_000, 0xff, 1.2_5")
+        Assert.Contains("ROWS UNBOUNDED PRECEDING EXCLUDE TIES)", formatted "SELECT sum(a) OVER (ORDER BY a ROWS UNBOUNDED PRECEDING EXCLUDE TIES) FROM t")
 
     [<Fact>]
     let ``Rows, stars with changes, ALL and semi joins are read, and printed as they are read`` () =

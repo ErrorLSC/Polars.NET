@@ -5,6 +5,27 @@ using Kaminari.Sazanami.Buffers;
 
 namespace Kaminari.Sazanami.Windowing;
 
+/// <summary>The rows around each row that are left out of its frame.</summary>
+internal enum ExcludedRows
+{
+    None,
+
+    /// <summary>The row itself.</summary>
+    Row,
+
+    /// <summary>The row and its peers.</summary>
+    Peers,
+
+    /// <summary>Its peers, not the row itself.</summary>
+    Ties,
+}
+
+/// <summary>
+/// A frame that rows are left out of: the places from <paramref name="Low"/> up to <paramref name="Cut"/>, the row's own (<paramref name="Own"/>; -1: it is left out too), and those from
+/// <paramref name="Next"/> up to <paramref name="High"/>.
+/// </summary>
+internal readonly record struct FrameParts(int Low, int Cut, int Own, int Next, int High);
+
 /// <summary>
 /// The frame of each row: a run of places of its partition, whose ends are distances from the row. From one row to the next in the
 /// partition neither end moves back. Rows that share their frame are a unit: each row is one of its own, or each run of peers is.
@@ -17,19 +38,24 @@ internal sealed unsafe class RowFrames : IDisposable
     private readonly RowPartitions _partitions;
     private readonly long? _start, _finish;
     private readonly NativeArray<int>? _lows, _highs; // of each run of peers; null: by rows, worked out as they are read
+    private readonly bool _reachesRow;
     private int _widest;
 
-    private RowFrames(RowPartitions partitions, long? start, long? finish, bool byPeers)
+    private RowFrames(RowPartitions partitions, long? start, long? finish, bool byPeers, ExcludedRows excluded)
     {
+        Excluded = excluded;
         // No partition has more rows, and places plus distances stay far from the end of 64 bits.
         (_partitions, _start, _finish) = (partitions, start is { } s ? Math.Clamp(s, -int.MaxValue, int.MaxValue) : null, finish is { } f ? Math.Clamp(f, -int.MaxValue, int.MaxValue) : null);
-        HoldsRow = !(start > 0) && !(finish < 0);
+        _reachesRow = !(start > 0) && !(finish < 0);
         if (byPeers) (_lows, _highs) = (new(Math.Max(1, partitions.PeerCount)), new(Math.Max(1, partitions.PeerCount)));
         else _widest = (int)Math.Clamp(_finish - _start + 1 ?? partitions.Rows, 0, partitions.Rows);
     }
 
     /// <summary>Whether every row is in its own frame; else some may be without rows.</summary>
-    public bool HoldsRow { get; }
+    public bool HoldsRow => _reachesRow && (Excluded is ExcludedRows.None or ExcludedRows.Ties);
+
+    /// <summary>The rows left out of each row's frame. Where there are some, <see cref="PartsOf"/> tells what is left; <see cref="Ends"/> does not know of them.</summary>
+    public ExcludedRows Excluded { get; }
 
     /// <summary>Whether all rows of a partition have the start of their frames in common.</summary>
     public bool FromStart => _start is null;
@@ -47,12 +73,12 @@ internal sealed unsafe class RowFrames : IDisposable
     /// The rows from <paramref name="start"/> to <paramref name="finish"/> places behind each row (before it where negative), both with it;
     /// null: the partition's end on that side.
     /// </summary>
-    public static RowFrames OfRows(RowPartitions partitions, long? start, long? finish) => new(partitions, start, finish, byPeers: false);
+    public static RowFrames OfRows(RowPartitions partitions, long? start, long? finish, ExcludedRows excluded = ExcludedRows.None) => new(partitions, start, finish, byPeers: false, excluded);
 
     /// <summary>The same, counted in runs of peers: 0 is the row's own.</summary>
-    public static RowFrames OfPeers(RowPartitions partitions, long? start, long? finish, int threads)
+    public static RowFrames OfPeers(RowPartitions partitions, long? start, long? finish, int threads, ExcludedRows excluded = ExcludedRows.None)
     {
-        RowFrames frames = new(partitions, start, finish, byPeers: true);
+        RowFrames frames = new(partitions, start, finish, byPeers: true, excluded);
         try
         {
             int* peers = partitions.PeerStarts;
@@ -85,10 +111,11 @@ internal sealed unsafe class RowFrames : IDisposable
     /// <param name="start">The first value, from the row's.</param>
     /// <param name="finish">The last value, from the row's.</param>
     /// <param name="threads">The threads at work.</param>
-    public static RowFrames OfValues<T>(RowPartitions partitions, T* keys, ValidRows valid, bool descending, long? start, long? finish, int threads) where T : unmanaged, INumber<T>
+    /// <param name="excluded">The rows around each row left out.</param>
+    public static RowFrames OfValues<T>(RowPartitions partitions, T* keys, ValidRows valid, bool descending, long? start, long? finish, int threads, ExcludedRows excluded = ExcludedRows.None) where T : unmanaged, INumber<T>
     {
-        if (typeof(T) == typeof(Int128)) return OfOrdered<Int128, Int128, Unscaled>(partitions, (Int128*)keys, valid, descending, start, finish, threads);
-        return OfOrdered<T, long, Counted<T>>(partitions, keys, valid, descending, start, finish, threads);
+        if (typeof(T) == typeof(Int128)) return OfOrdered<Int128, Int128, Unscaled>(partitions, (Int128*)keys, valid, descending, start, finish, threads, excluded);
+        return OfOrdered<T, long, Counted<T>>(partitions, keys, valid, descending, start, finish, threads, excluded);
     }
 
     /// <summary>A key as a signed number: order and distances are the same.</summary>
@@ -109,10 +136,10 @@ internal sealed unsafe class RowFrames : IDisposable
         public static long Of(T value) => typeof(T) == typeof(ulong) ? (long)ulong.CreateTruncating(value) ^ long.MinValue : long.CreateTruncating(value);
     }
 
-    private static RowFrames OfOrdered<T, TKey, TOrdinal>(RowPartitions partitions, T* keys, ValidRows valid, bool descending, long? start, long? finish, int threads)
+    private static RowFrames OfOrdered<T, TKey, TOrdinal>(RowPartitions partitions, T* keys, ValidRows valid, bool descending, long? start, long? finish, int threads, ExcludedRows excluded)
         where T : unmanaged where TKey : unmanaged, IBinaryInteger<TKey>, IMinMaxValue<TKey> where TOrdinal : struct, IOrdinal<T, TKey>
     {
-        RowFrames frames = new(partitions, start, finish, byPeers: true);
+        RowFrames frames = new(partitions, start, finish, byPeers: true, excluded);
         try
         {
             int* order = partitions.Order, peers = partitions.PeerStarts;
@@ -242,6 +269,30 @@ internal sealed unsafe class RowFrames : IDisposable
         }
     }
 
+    /// <summary>What is left of the frames of the rows at <paramref name="count"/> places (up to <see cref="Step"/>) from <paramref name="place"/> on. From one row to the next no end of either part moves back.</summary>
+    public void PartsOf(int place, int count, FrameParts* parts)
+    {
+        int* own = stackalloc int[2 * Step]; // once for many rows: that it is zeroed does not matter
+        int* lows = own, highs = own + Step, peers = _partitions.PeerStarts;
+        bool byPlace = _lows is null;
+        if (byPlace) Ends(place, count, ref lows, ref highs);
+        else
+        {
+            lows = _lows!.Pointer;
+            highs = _highs!.Pointer;
+        }
+        int peer = new ReadOnlySpan<int>(peers, _partitions.PeerCount).BinarySearch(place);
+        if (peer < 0) peer = ~peer - 1;
+        for (int k = 0; k < count; k++)
+        {
+            int i = place + k;
+            while (peer + 1 < _partitions.PeerCount && peers[peer + 1] <= i) peer++;
+            int at = byPlace ? k : peer, low = lows[at], high = highs[at];
+            var (from, to) = Excluded == ExcludedRows.Row ? (i, i + 1) : (peers[peer], peer + 1 < _partitions.PeerCount ? peers[peer + 1] : _partitions.Rows);
+            parts[k] = new(low, Math.Clamp(from, low, high), Excluded == ExcludedRows.Ties && i >= low && i < high ? i : -1, Math.Clamp(to, low, high), high);
+        }
+    }
+
     /// <summary>The first unit that begins at <paramref name="place"/> or behind it.</summary>
     public int UnitFrom(int place)
     {
@@ -251,21 +302,57 @@ internal sealed unsafe class RowFrames : IDisposable
     }
 
     /// <summary>How many rows each frame has, by row.</summary>
-    public void Sizes(uint* counts, int threads) => Each(threads, static (_, lows, highs, count, sizes) =>
+    public void Sizes(uint* counts, int threads)
     {
-        for (int k = 0; k < count; k++) sizes[k] = highs[k] - lows[k];
-    }, (int*)counts);
+        if (Excluded != ExcludedRows.None)
+        {
+            EachParts(threads, static (_, part) => part.Cut - part.Low + (part.Own >= 0 ? 1 : 0) + part.High - part.Next, (int*)counts);
+            return;
+        }
+        Each(threads, static (_, lows, highs, count, sizes) =>
+        {
+            for (int k = 0; k < count; k++) sizes[k] = highs[k] - lows[k];
+        }, (int*)counts);
+    }
 
     /// <summary>The first or the <paramref name="last"/> row of each frame, by row; -1: it has none.</summary>
-    public void Edges(bool last, int* rows, int threads) => Each(threads, last
-        ? static (order, lows, highs, count, edges) =>
+    public void Edges(bool last, int* rows, int threads)
+    {
+        if (Excluded != ExcludedRows.None)
         {
-            for (int k = 0; k < count; k++) edges[k] = lows[k] < highs[k] ? order[highs[k] - 1] : -1;
+            EachParts(threads, last
+                ? static (order, part) => part.Next < part.High ? order[part.High - 1] : part.Own >= 0 ? order[part.Own] : part.Low < part.Cut ? order[part.Cut - 1] : -1
+                : static (order, part) => part.Low < part.Cut ? order[part.Low] : part.Own >= 0 ? order[part.Own] : part.Next < part.High ? order[part.Next] : -1, rows);
+            return;
         }
-        : static (order, lows, highs, count, edges) =>
+        Each(threads, last
+            ? static (order, lows, highs, count, edges) =>
+            {
+                for (int k = 0; k < count; k++) edges[k] = lows[k] < highs[k] ? order[highs[k] - 1] : -1;
+            }
+            : static (order, lows, highs, count, edges) =>
+            {
+                for (int k = 0; k < count; k++) edges[k] = lows[k] < highs[k] ? order[lows[k]] : -1;
+            }, rows);
+    }
+
+    /// <summary>A value of what is left of a frame.</summary>
+    private delegate int OfParts(int* order, FrameParts part);
+
+    private void EachParts(int threads, OfParts body, int* values)
+    {
+        int* order = _partitions.Order;
+        RowPartitions.Each(_partitions.Rows, threads, (from, to) =>
         {
-            for (int k = 0; k < count; k++) edges[k] = lows[k] < highs[k] ? order[lows[k]] : -1;
-        }, rows);
+            FrameParts* parts = stackalloc FrameParts[Step]; // once for many rows: that it is zeroed does not matter
+            for (int place = from, count; place < to; place += count)
+            {
+                count = Math.Min(Step, to - place);
+                PartsOf(place, count, parts);
+                for (int k = 0; k < count; k++) values[order[place + k]] = body(order, parts[k]);
+            }
+        });
+    }
 
     /// <summary>A value of each of some frames.</summary>
     private delegate void OfFrames(int* order, int* lows, int* highs, int count, int* values);

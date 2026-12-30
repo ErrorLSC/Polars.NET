@@ -32,9 +32,9 @@ internal enum WindowKind
 }
 
 /// <summary>
-/// Which rows of its partition a row reads: those from <paramref name="Start"/> to <paramref name="Finish"/> away from it, both with it, null being the partition's end on that side.
+/// Which rows of its partition a row reads: those from <paramref name="Start"/> to <paramref name="Finish"/> away from it, both with it, null being the partition's end on that side; without those <paramref name="Excluded"/>.
 /// </summary>
-internal sealed record FrameDistances(FrameUnit Unit, long? Start, long? Finish);
+internal sealed record FrameDistances(FrameUnit Unit, long? Start, long? Finish, ExcludedRows Excluded = ExcludedRows.None);
 
 /// <summary>A function of the rows around each row, in the order <paramref name="Order"/> (by number) of a <see cref="WindowSink"/>.</summary>
 /// <param name="Kind">What it does.</param>
@@ -223,18 +223,18 @@ internal sealed class WindowSink(KeptColumn[] columns, WindowOrder[] orders, Win
 
         private RowFrames Frames(FrameDistances distances, WindowOrder order, RowPartitions partitions)
         {
-            var (unit, start, finish) = distances;
-            if (unit.IsRows) return RowFrames.OfRows(partitions, start, finish);
-            if (unit.IsGroups) return RowFrames.OfPeers(partitions, start, finish, threads);
+            var (unit, start, finish, excluded) = distances;
+            if (unit.IsRows) return RowFrames.OfRows(partitions, start, finish, excluded);
+            if (unit.IsGroups) return RowFrames.OfPeers(partitions, start, finish, threads, excluded);
             var (key, by) = order.OrderBy.Single();
             ColumnBlock keys = Block(key.Register);
-            return ValueTypes.Visit<Distant, RowFrames>(key.Type, new(partitions, keys, Valid(keys), by.Descending, start, finish, threads));
+            return ValueTypes.Visit<Distant, RowFrames>(key.Type, new(partitions, keys, Valid(keys), by.Descending, start, finish, threads, excluded));
         }
 
-        private readonly struct Distant(RowPartitions partitions, ColumnBlock keys, ulong* valid, bool descending, long? start, long? finish, int threads) : INumericVisitor<RowFrames>
+        private readonly struct Distant(RowPartitions partitions, ColumnBlock keys, ulong* valid, bool descending, long? start, long? finish, int threads, ExcludedRows excluded) : INumericVisitor<RowFrames>
         {
             public RowFrames Visit<T>(bool floating) where T : unmanaged, INumber<T> =>
-                RowFrames.OfValues(partitions, (T*)keys.Values, new(valid), descending, start, finish, threads);
+                RowFrames.OfValues(partitions, (T*)keys.Values, new(valid), descending, start, finish, threads, excluded);
         }
 
         // The rows with a value; null: all.

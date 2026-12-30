@@ -617,6 +617,9 @@ an aggregate over none (`Len` and `Count` 0, `First` null). The distances count
   whatever its distances, and that of a value holds the nulls only where it has no end on their side. Floating keys and
   several keys have peers and no distances but 0.
 
+`Excluding(frame, excluded)` is a frame of the two other kinds without the row itself (`CurrentRow`), the row and its peers (`Group`), or its
+peers but not itself (`Ties`), those of them that were in it.
+
 `First` and `Last` over a frame are the values of its first and last rows, whichever of several peers the backend puts there.
 
 **Ranks.** `Rank` without arguments is the row's in the window's order, from 1: with `Min`, `Max` and `Average` by the number

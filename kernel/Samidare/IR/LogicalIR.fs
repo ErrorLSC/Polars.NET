@@ -1381,6 +1381,16 @@ type FrameUnit =
     /// neither one key nor a key of numbers.
     | Range
 
+/// The rows around a row that are left out of its frame.
+[<RequireQualifiedAccess>]
+type FrameExclusion =
+    /// The row itself.
+    | CurrentRow
+    /// The row and its peers.
+    | Group
+    /// Its peers, not the row itself.
+    | Ties
+
 /// The rows of a row's partition that the aggregates of a window read (SEMANTICS.md, Frames).
 [<RequireQualifiedAccess>]
 type WindowFrame =
@@ -1389,6 +1399,8 @@ type WindowFrame =
     /// Those from `start` to `finish`, both with it, as distances from the row in the direction of the window's order
     /// (negative before it, 0 the row itself or its peers); None is the partition's end on that side.
     | Between of unit: FrameUnit * start: int64 option * finish: int64 option
+    /// Those of a frame of the other two kinds without some around the row.
+    | Excluding of frame: WindowFrame * excluded: FrameExclusion
 
 /// Pure symbolic scalar and column expression tree
 type [<RequireQualifiedAccess>] ScalarExpr =

@@ -88,6 +88,7 @@ module internal WindowFrames =
                         ScalarExprOps.isFrameFunction f && args |> List.exists (fun a -> (first (fun x -> if readsWindowOrder x then Some("", None) else None) a).IsSome) ->
                         Some("() inside another function that reads other rows is not supported", None)
                     | _ -> None)
+            | WindowFrame.Excluding _ -> Some("() over a frame with EXCLUDE is not supported", None)
             | WindowFrame.Between(unit, start, finish) ->
                 e |> first (function
                     | ScalarExpr.Function(f, _, _) when ScalarExprOps.isFrameFunction f -> Some("() reads the whole partition: its window has no frame", None)
@@ -475,6 +476,7 @@ module internal WindowFrames =
                 let orders = match unit with FrameUnit.Rows -> this.RowOrder orders | _ -> orders
                 this.Expand(backwards e, partition, reversed orders, WindowFrame.Between(unit, None, Some -start))
             | WindowFrame.Between(_, None, None) -> invalidOp "a frame without an end is the partition"
+            | WindowFrame.Excluding _ -> invalidOp "a frame that leaves rows out has no other form"
 
         /// A window as the node reads it.
         member this.Window(window: ScalarExpr) : ScalarExpr =
@@ -499,7 +501,7 @@ module internal WindowFrames =
                | ScalarExpr.Window _ -> false
                | _ -> ScalarExprOps.children e |> List.exists inOrder
         match e with
-        | ScalarExpr.Window(_, _, _, WindowFrame.Between _) -> true
+        | ScalarExpr.Window(_, _, _, (WindowFrame.Between _ | WindowFrame.Excluding _)) -> true
         | ScalarExpr.Window(inner, _, _, WindowFrame.Partition) -> inOrder inner
         | _ -> false
 

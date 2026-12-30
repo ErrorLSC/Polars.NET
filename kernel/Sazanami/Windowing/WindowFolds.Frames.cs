@@ -28,12 +28,82 @@ internal static unsafe partial class WindowFolds
     {
         int rows = partitions.Rows;
         if (rows == 0) return;
+        if (frames.Excluded != ExcludedRows.None)
+        {
+            RunParts<TFold, TState, TValue>(partitions, frames, fold, values, valid, threads);
+            return;
+        }
         using FoldTree<TFold, TState, TValue>? tree = frames.Widest > Apart ? new(fold, partitions.Order, rows, threads) : null;
         WorkGroup.For(0, RowPartitions.Chunks(rows), threads, () => new FrameScratch<TState, TValue>(Math.Clamp(frames.Widest, 1, Apart)), (c, scratch) =>
         {
             int first = frames.UnitFrom(c * RowPartitions.ChunkRows), end = frames.UnitFrom((int)Math.Min(rows, (c + 1L) * RowPartitions.ChunkRows));
             Write(partitions.Order, rows, frames, tree, fold, first, end, scratch, values, valid);
         }, static scratch => scratch.Dispose());
+    }
+
+    /// <summary>The state itself as the value of a fold: for frames put together of several.</summary>
+    private readonly struct StateOf<TFold, TState, TValue>(TFold fold) : IFold<TState, TState> where TFold : struct, IFold<TState, TValue> where TState : unmanaged where TValue : unmanaged
+    {
+        public TState None => fold.None;
+
+        public void Add(ref TState state, int row) => fold.Add(ref state, row);
+
+        public void Merge(ref TState state, in TState next) => fold.Merge(ref state, next);
+
+        public bool Read(in TState state, out TState value)
+        {
+            value = state;
+            return true;
+        }
+    }
+
+    // Frames that rows are left out of: what is before those and what is behind them are frames of their own, whose ends never move back either.
+    private static void RunParts<TFold, TState, TValue>(RowPartitions partitions, RowFrames frames, TFold fold, TValue* values, byte* valid, int threads)
+        where TFold : struct, IFold<TState, TValue> where TState : unmanaged where TValue : unmanaged
+    {
+        int rows = partitions.Rows;
+        StateOf<TFold, TState, TValue> states = new(fold);
+        using FoldTree<StateOf<TFold, TState, TValue>, TState, TState>? tree = frames.Widest > Apart ? new(states, partitions.Order, rows, threads) : null;
+        int most = Math.Clamp(frames.Widest, 1, Apart);
+        WorkGroup.For(0, RowPartitions.Chunks(rows), threads, () => (Before: new FrameScratch<TState, TState>(most), Behind: new FrameScratch<TState, TState>(most)), (c, scratch) =>
+        {
+            int* order = partitions.Order, own = stackalloc int[2 * RowFrames.Step]; // once for many rows, as the parts: that they are zeroed does not matter
+            int* lows = own, highs = own + RowFrames.Step;
+            FrameParts* parts = stackalloc FrameParts[RowFrames.Step];
+            Parts<TState> before = new(scratch.Before.Before.Pointer, scratch.Before.Read.Pointer, fold.None), behind = new(scratch.Behind.Before.Pointer, scratch.Behind.Read.Pointer, fold.None);
+            TState* first = scratch.Before.Values.Pointer, second = scratch.Behind.Values.Pointer;
+            for (int place = c * RowPartitions.ChunkRows, end = (int)Math.Min(rows, (c + 1L) * RowPartitions.ChunkRows), count; place < end; place += count)
+            {
+                count = Math.Min(RowFrames.Step, end - place);
+                frames.PartsOf(place, count, parts);
+                for (int k = 0; k < count; k++) (lows[k], highs[k]) = (parts[k].Low, parts[k].Cut);
+                States(count, ref before, frames.FromStart, scratch.Before);
+                for (int k = 0; k < count; k++) (lows[k], highs[k]) = (parts[k].Next, parts[k].High);
+                States(count, ref behind, false, scratch.Behind);
+                for (int k = 0; k < count; k++)
+                {
+                    int row = order[place + k];
+                    TState state = first[k];
+                    if (parts[k].Own >= 0) fold.Add(ref state, row);
+                    fold.Merge(ref state, second[k]);
+                    bool there = fold.Read(state, out values[row]);
+                    if (valid != null) valid[row] = there ? (byte)1 : (byte)0;
+                }
+            }
+
+            void States(int count, ref Parts<TState> parts, bool fromStart, FrameScratch<TState, TState> scratch)
+            {
+                for (int k = 0; k < count;)
+                {
+                    k = Slide<StateOf<TFold, TState, TValue>, TState, TState>(order, rows, lows, highs, k, count, states, ref parts, scratch.Values.Pointer, scratch.Valid.Pointer);
+                    if (k < count) Begin(order, lows[k], highs[k], fromStart, tree, states, ref parts);
+                }
+            }
+        }, static scratch =>
+        {
+            scratch.Before.Dispose();
+            scratch.Behind.Dispose();
+        });
     }
 
     /// <summary>A thread's: the states of the first rows of a frame, and what some units' frames come to.</summary>

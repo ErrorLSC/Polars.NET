@@ -2690,15 +2690,19 @@ module internal SqlExpressions =
                 fail binder frame.Span "A RANGE frame needs ORDER BY in its window" None
             if frame.Unit = SqlFrameUnit.Rows && orders.IsEmpty && (start, finish) <> (None, None) then
                 fail binder frame.Span "A ROWS frame needs ORDER BY in its window" None
-            match start, finish with
-            | None, None -> WindowFrame.Partition
-            | _ ->
-                let unit =
-                    match frame.Unit with
-                    | SqlFrameUnit.Rows -> FrameUnit.Rows
-                    | SqlFrameUnit.Groups -> FrameUnit.Groups
-                    | SqlFrameUnit.Range -> FrameUnit.Range
-                WindowFrame.Between(unit, start, finish)
+            let whole =
+                match start, finish with
+                | None, None -> WindowFrame.Partition
+                | _ ->
+                    let unit =
+                        match frame.Unit with
+                        | SqlFrameUnit.Rows -> FrameUnit.Rows
+                        | SqlFrameUnit.Groups -> FrameUnit.Groups
+                        | SqlFrameUnit.Range -> FrameUnit.Range
+                    WindowFrame.Between(unit, start, finish)
+            match frame.Exclude with
+            | Some excluded -> WindowFrame.Excluding(whole, excluded)
+            | None -> whole
 
     and private bindWindow (binder: SqlBinder) (span: SqlSpan) (name: string) (call: SqlFunctionCall) (window: SqlWindow) : SqlValue =
         // (A query's WINDOW clause is written into the windows naming it before they are bound.)
@@ -2816,6 +2820,8 @@ module internal SqlExpressions =
                 | args -> fail binder span $"nth_value() takes two arguments (a value and the number of the row), not {args.Length}" None
             let missing = lit (LiteralValue.Null x.Type)
             let frame = frameOf binder window orders
+            if n > 1L && frame.IsExcluding then
+                fail binder span "nth_value() over a frame with EXCLUDE is not supported" (Some "first_value() and last_value() are.")
             // The rows of a frame lie together: its n-th is the one n - 1 behind its first, if it has as many (with IGNORE NULLS, of the rows with a
             // value). The value behind each row is a window of its own, which the query works out beneath this one.
             let behind (shift: ScalarFunction) = windowed sorts WindowFrame.Partition (ScalarExpr.Function(shift, [ x.Expr; lit (LiteralValue.Int64(1L - n)) ], LogicalType.Unknown))

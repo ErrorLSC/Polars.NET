@@ -102,7 +102,7 @@ module internal GroupOrderRelaxation =
                     | _ -> None)
             if partitionBy.IsEmpty || columns.Length <> partitionBy.Length then None
             // Which rows a frame of rows holds depends on the order of those the window's leaves tied.
-            elif (match frame with WindowFrame.Between(FrameUnit.Rows, _, _) -> false | _ -> isOrderFreeAggregate false inner || isOrderFreeRank inner) then Some []
+            elif (match frame with WindowFrame.Between(FrameUnit.Rows, _, _) | WindowFrame.Excluding _ -> false | _ -> isOrderFreeAggregate false inner || isOrderFreeRank inner) then Some []
             else Some [ Set.ofList columns ]
         | ScalarExpr.Column _
         | ScalarExpr.Literal _ -> Some []

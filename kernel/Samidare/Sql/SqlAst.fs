@@ -243,6 +243,8 @@ and internal SqlFrame =
       Start: SqlFrameBound
       /// None for the one-bound form (`ROWS UNBOUNDED PRECEDING`).
       End: SqlFrameBound option
+      /// `EXCLUDE CURRENT ROW`, `EXCLUDE GROUP`, `EXCLUDE TIES`; None for `EXCLUDE NO OTHERS` and when not written.
+      Exclude: Kaminari.Samidare.IR.FrameExclusion option
       Span: SqlSpan }
 
 and [<RequireQualifiedAccess>] internal SqlFrameBound =

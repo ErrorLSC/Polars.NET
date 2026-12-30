@@ -94,6 +94,20 @@ internal sealed partial class ExpressionBinder
     /// <summary>The rows a frame holds: a span, and whether it is told from the partition's other end, or distances; null for one that is not supported.</summary>
     private (WindowSpan Span, bool Reversed, FrameDistances? Distances)? SpanOf(WindowFrame frame, FSharpList<SortOrder> orderBy, ReadOnlySpan<int> keys)
     {
+        if (frame is WindowFrame.Excluding { frame: var whole, excluded: var around })
+        {
+            if (SpanOf(whole, orderBy, keys) is not var (span, backwards, distances)) return null;
+            ExcludedRows excluded = around.IsCurrentRow ? ExcludedRows.Row : around.IsGroup ? ExcludedRows.Peers : ExcludedRows.Ties;
+            distances ??= (span, backwards) switch
+            {
+                (WindowSpan.Partition, _) => new(FrameUnit.Rows, null, null),
+                (WindowSpan.ToRow, false) => new(FrameUnit.Rows, null, 0),
+                (WindowSpan.ToRow, true) => new(FrameUnit.Rows, 0, null),
+                (_, false) => new(FrameUnit.Groups, null, 0),
+                (_, true) => new(FrameUnit.Groups, 0, null),
+            };
+            return (WindowSpan.Partition, false, distances with { Excluded = excluded });
+        }
         if (frame is not WindowFrame.Between { unit: var unit, start: var from, finish: var to }) return (WindowSpan.Partition, false, null);
         (long? start, long? finish) = (from?.Value, to?.Value);
         if (!unit.IsRows && keys.IsEmpty)

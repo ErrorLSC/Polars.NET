@@ -186,9 +186,15 @@ module internal SqlFormat =
             | SqlFrameBound.CurrentRow -> "CURRENT ROW"
             | SqlFrameBound.Following e -> expression e + " FOLLOWING"
             | SqlFrameBound.UnboundedFollowing -> "UNBOUNDED FOLLOWING"
+        let excluded =
+            match frame.Exclude with
+            | None -> ""
+            | Some Kaminari.Samidare.IR.FrameExclusion.CurrentRow -> " EXCLUDE CURRENT ROW"
+            | Some Kaminari.Samidare.IR.FrameExclusion.Group -> " EXCLUDE GROUP"
+            | Some Kaminari.Samidare.IR.FrameExclusion.Ties -> " EXCLUDE TIES"
         match frame.End with
-        | Some last -> $"{unit} BETWEEN {bound frame.Start} AND {bound last}"
-        | None -> $"{unit} {bound frame.Start}"
+        | Some last -> $"{unit} BETWEEN {bound frame.Start} AND {bound last}{excluded}"
+        | None -> $"{unit} {bound frame.Start}{excluded}"
 
     and private orderItem (item: SqlOrderItem) =
         let direction =

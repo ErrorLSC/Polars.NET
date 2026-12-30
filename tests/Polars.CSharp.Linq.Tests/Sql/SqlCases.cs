@@ -808,6 +808,25 @@ public static class SqlCases
         "WITH q AS MATERIALIZED (SELECT g FROM t), r AS NOT MATERIALIZED (SELECT g FROM q) SELECT count(*) AS n FROM q JOIN r USING (g)",
     ];
 
+    /// <summary>Frames that leave out the row, its peers or both, of every unit and every kind of end (Inazuma's alone).</summary>
+    public static TheoryData<string> Exclusions =>
+    [
+        .. from frame in (string[])
+           [
+               "ORDER BY o ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING", "ORDER BY o, g ROWS BETWEEN 1 PRECEDING AND 2 FOLLOWING", "ORDER BY o, g ROWS UNBOUNDED PRECEDING",
+               "ORDER BY o, g ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING", "ORDER BY o, g ROWS BETWEEN 2 PRECEDING AND 1 PRECEDING", "ORDER BY o, g ROWS BETWEEN 1 FOLLOWING AND 2 FOLLOWING",
+               "ORDER BY o GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING", "ORDER BY o DESC RANGE UNBOUNDED PRECEDING", "ORDER BY o RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING", "ORDER BY k RANGE BETWEEN 1 PRECEDING AND 0 FOLLOWING",
+               "PARTITION BY g ORDER BY k ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING", "PARTITION BY g ORDER BY o DESC RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING",
+           ]
+           from excluded in (string[])["CURRENT ROW", "GROUP", "TIES", "NO OTHERS"]
+           select $"SELECT g, o, sum(o) OVER w AS a, count(*) OVER w AS b, count(k) OVER w AS c, min(s) OVER w AS e, max(d) OVER w AS f, avg(x) OVER w AS h, round(stddev(o) OVER w, 9) AS i FROM t WINDOW w AS ({frame} EXCLUDE {excluded}) ORDER BY g, o",
+        "SELECT g, o, first_value(s) OVER w AS a, last_value(s) OVER w AS b, first_value(k IGNORE NULLS) OVER w AS c, last_value(k IGNORE NULLS) OVER w AS e FROM t WINDOW w AS (ORDER BY g, o ROWS BETWEEN 1 PRECEDING AND 2 FOLLOWING EXCLUDE CURRENT ROW) ORDER BY g, o",
+        "SELECT g, o, sum(o) OVER (PARTITION BY g ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW) AS a, count(*) OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE GROUP) AS b FROM t ORDER BY g, o",
+        "SELECT g, o, row_number() OVER (ORDER BY g, o ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW) AS a, sum(o) FILTER (g > 1) OVER (ORDER BY g, o ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW) AS b FROM t ORDER BY g, o",
+        // Many rows: frames wider than a thread's states, partitions over several pieces.
+        "SELECT sum(a) AS a, sum(b) AS b, sum(c) AS c, sum(e) AS e FROM (SELECT i, sum(i) OVER w AS a, max(i % 977) OVER w AS b, count(*) OVER (ORDER BY i - i % 7 GROUPS BETWEEN 300 PRECEDING AND 500 FOLLOWING EXCLUDE TIES) AS c, min(i) OVER (PARTITION BY i % 3 ORDER BY i ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE GROUP) AS e FROM range(40000) r(i) WINDOW w AS (PARTITION BY i % 2 ORDER BY i ROWS BETWEEN 3000 PRECEDING AND 2500 FOLLOWING EXCLUDE CURRENT ROW)) q",
+    ];
+
     /// <summary>Letters as one character and as two, in texts short and long, and none.</summary>
     private const string Accents = "(VALUES ('caf\u00E9'), ('cafe\u0301'), ('a longer text, un caf\u00E9'), ('a longer text, un cafe\u0301'), ('\u30AC'), ('\u30AB\u3099'), ('\u1112\u1161\u11AB'), ('plain'), (''), (NULL)) w(s)";
 
