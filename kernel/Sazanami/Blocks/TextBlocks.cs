@@ -577,10 +577,28 @@ internal static unsafe partial class TextBlocks
     private static int Characters(ReadOnlySpan<byte> text, Span<byte> to, int at, TextCase wanted)
     {
         int written = at;
+        ushort[] pairs = CasePairs.Of(wanted);
         while (at < text.Length)
         {
+            uint first = text[at];
+            if (first < 0x80)
+            {
+                bool turned = wanted == TextCase.Lower ? first - 'A' <= 'Z' - 'A' : first - 'a' <= 'z' - 'a';
+                to[written++] = (byte)(turned ? first ^ 0x20 : first);
+                at++;
+                continue;
+            }
+            // (Latin with marks, Greek, Cyrillic: two bytes a letter, in both cases but for a few.)
+            if (first - 0xC2 <= 0xDF - 0xC2 && at + 1 < text.Length && (text[at + 1] & 0xC0) == 0x80 && pairs[(first & 0x1F) << 6 | text[at + 1] & 0x3Fu] is not 0 and var pair)
+            {
+                to[written] = (byte)pair;
+                to[written + 1] = (byte)(pair >> 8);
+                written += 2;
+                at += 2;
+                continue;
+            }
             if (Rune.DecodeFromUtf8(text[at..], out Rune character, out int read) == OperationStatus.Done)
-                written += (wanted == TextCase.Lower ? Rune.ToLowerInvariant(character) : wanted == TextCase.Upper ? Rune.ToUpperInvariant(character) : Folded(character)).EncodeToUtf8(to[written..]);
+                written += Turned(character, wanted).EncodeToUtf8(to[written..]);
             else
             {
                 text.Slice(at, read).CopyTo(to[written..]);
@@ -589,6 +607,24 @@ internal static unsafe partial class TextBlocks
             at += read;
         }
         return written;
+    }
+
+    private static Rune Turned(Rune character, TextCase wanted) => wanted switch
+    {
+        TextCase.Lower => Rune.ToLowerInvariant(character),
+        TextCase.Upper => Rune.ToUpperInvariant(character),
+        _ => Folded(character),
+    };
+
+    /// <summary>What the characters of two bytes in UTF-8 (U+0080 to U+07FF) become, where that is such a character too: its bytes, the first one the low one; else 0.</summary>
+    private static class CasePairs
+    {
+        private static readonly ushort[] s_lower = Made(TextCase.Lower), s_upper = Made(TextCase.Upper), s_folded = Made(TextCase.Folded);
+
+        public static ushort[] Of(TextCase wanted) => wanted switch { TextCase.Lower => s_lower, TextCase.Upper => s_upper, _ => s_folded };
+
+        private static ushort[] Made(TextCase wanted) =>
+            [.. Enumerable.Range(0, 0x800).Select(c => c >= 0x80 && Turned(new Rune(c), wanted).Value is >= 0x80 and < 0x800 and var turned ? (ushort)(0xC0 | turned >> 6 | (0x80 | turned & 0x3F) << 8) : (ushort)0)];
     }
 
     /// <summary>
