@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
-# Regression runs by group: one build, then the unit-test groups in parallel and the integration groups one after
-# another, at the same time; every test run under memory, CPU and time limits.
+# Regression runs by group: one build, then the groups in batches, one batch at a time; every test run under memory, CPU
+# and time limits. Which groups run beside each other is the script's to know (the table B below), not the caller's: name
+# the groups in any order and number, those that get in each other's way are run apart. A second run at the same time is
+# refused: it would empty the first one's logs, and take its CPU.
 # CPU: all the runs share one cap (a systemd slice, $REGRESS_CPU of the machine), each taking a fair share while
 # others run and the whole cap once it runs alone; memory and time are each run's own, so a run past them is the one
 # killed. (Before 2026-12-16 each run had its own CPU quota: a run left alone kept to it while the cores idled.)
 #
 #   scripts/regress.sh [--release] <group|preset>... [int:<filter>]
 #
-# Unit-test groups (run in parallel, $REGRESS_JOBS at a time):
+# Unit-test groups (those of a batch in parallel, $REGRESS_JOBS at a time):
 #   lakehouse  fsharp  csharp  sazanami  files  config  linq
 #   aot (publishes a small app with Native AOT and runs it)
 #   config is a preset: config-rest, and config-starved-1..4 (Config's StarvedPoolTests in 4 processes, POLARS_TEST_SHARD)
@@ -31,14 +33,14 @@
 #   sql      fsharp-sql linq-sql (the SQL frontend; TPC-DS texts against DuckDB)
 #   tpc      tpch tpcds conformance inazuma kaminari (with linq and fsharp after a change of the query compiler)
 # --release builds and tests in Release (the native library with the release-local profile, thin LTO).
-# --dry-run prints the runs (lane, project, filter) and stops.
+# --dry-run prints the runs (batch, project, filter) in their order and stops.
 #
-# A test that fails is run again alone once the lanes are done: passing then, it is reported FLAKY (load), not failed.
+# A test that fails is run again alone once the batches are done: passing then, it is reported FLAKY (load), not failed.
 # Logs go to $REGRESS_LOG_DIR (default: $TMPDIR/polars-regress); a summary table is printed at the end. The exit code
 # is non-zero when a build failed, a test failed (also alone), or a test assembly's native leak check did not run.
 #
 # Durations are results (AGENTS.md): each run's test durations are recorded (~/.cache/polars-regress, per
-# configuration, by group and condition: the CPU cap and the other groups of the same run, which share it; a test or
+# configuration, by group and condition: the CPU cap and the other groups of the same batch, which share it; a test or
 # group is compared only with its runs under the same condition) and compared with the last run's; tests 3x slower or
 # faster, and groups that moved, are listed. A group's time limit is 1.3 times its longest recorded duration under its
 # condition (at least 2 minutes, 3 with containers); before its first run beside these groups, its longest beside any;
@@ -48,6 +50,15 @@
 # 1400%: two of the machine's 16 threads left to the rest of it), REGRESS_TIMEOUT (overrides every group's limit). Not
 # for performance runs: the cap and the runs beside each other distort timings.
 set -u
+
+# One run at a time. (-o: the lock is this script's alone, not of the compiler servers it starts, which outlive it.)
+if [ -z "${REGRESS_LOCKED:-}" ] && [[ " $* " != *" --dry-run "* ]]; then
+    lock=${XDG_RUNTIME_DIR:-/tmp}/polars-regress.lock
+    REGRESS_LOCKED=1 flock -n -o -E 75 "$lock" "$0" "$@"
+    rc=$?
+    [ $rc -ne 75 ] || echo "Another regress.sh is running: wait for it, or name all the groups in one call (it runs apart what must be)." >&2
+    exit $rc
+fi
 
 configuration=Debug
 dry=0
@@ -70,10 +81,6 @@ logs=${REGRESS_LOG_DIR:-${TMPDIR:-/tmp}/polars-regress}
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/regress.XXXXXX") || exit 1
 trap 'rm -rf "${scratch:?}"' EXIT
 export TMPDIR=$scratch MSBUILDDISABLENODEREUSE=1
-mkdir -p "$logs"
-rm -rf "$logs/status" "$logs/trx"
-rm -f "$logs"/*.log "$logs"/*.txt
-mkdir -p "$logs/status"
 
 jobs=${REGRESS_JOBS:-3}
 unit_mem=${REGRESS_UNIT_MEM:-8G}
@@ -135,6 +142,24 @@ declare -A P=(
     [spark]="delta-spark iceberg-spark"
     [config]="config-rest config-starved-1 config-starved-2 config-starved-3 config-starved-4"
 )
+# The batch each group runs in, and the order of the batches. Only groups of one batch run beside each other. Measured in
+# December 2026: sazanami beside the engine's groups takes 150 s for 80 and runs both into their limits, and 20 times
+# slower tests beside aot; the engine's beside linq 380 s for 300; csharp beside files past its limit. Records are kept by
+# what ran beside a group: a group moved to another batch starts without comparisons.
+batches="kernel engine compiler storage library config aot integration"
+declare -A B=(
+    [sazanami]=kernel
+    [inazuma]=engine [kaminari]=engine [conformance]=engine
+    [linq]=compiler [linq-sql]=compiler [fsharp]=compiler [fsharp-sql]=compiler [tpch]=compiler [tpcds]=compiler
+    [files]=storage [lakehouse]=storage
+    [csharp]=library [csharp-delta]=library [fsharp-delta]=library [csharp-iceberg]=library [fsharp-iceberg]=library
+    [config-rest]=config [config-starved-1]=config [config-starved-2]=config [config-starved-3]=config [config-starved-4]=config
+    [aot]=aot
+)
+for g in "${!G[@]}"; do
+    [[ "${G[$g]}" != int\|* ]] || B[$g]=integration
+    [[ " $batches " == *" ${B[$g]:-none} "* ]] || { echo "regress.sh: the group $g is in no batch: add it to the table B." >&2; exit 2; }
+done
 # Memory caps of groups that need more than REGRESS_UNIT_MEM / REGRESS_INT_MEM (measured: Seseragi.Files' large IPC
 # batches, then the Parquet ownership test in the same process, throw OutOfMemoryException at 8G, pass at 10G).
 declare -A M=([files]=12G)
@@ -152,7 +177,7 @@ for a in "${args[@]}"; do
     if [ -n "${P[$a]:-}" ]; then for g in ${P[$a]}; do add "$g"; done
     elif [ -n "${G[$a]:-}" ]; then add "$a"
     # The title shows the filter with its '|' as ", ": fields are '|'-separated, and the title is the last one.
-    elif [[ "$a" == int:* ]]; then t=${a#int:}; G[$a]="int|$integration|${a#int:}|integration: ${t//|/, }"; add "$a"
+    elif [[ "$a" == int:* ]]; then t=${a#int:}; G[$a]="int|$integration|${a#int:}|integration: ${t//|/, }"; B[$a]=integration; add "$a"
     else echo "unknown group or preset: $a" >&2; exit 2
     fi
 done
@@ -164,11 +189,17 @@ for whole in fsharp csharp; do
     selected=("${kept[@]}")
 done
 
-# A group's condition: the CPU cap and the other groups of this run, which share it (LINQ takes 70 s alone, 100 s
+# The groups of a batch among those asked for.
+batch() {
+    local g
+    for g in "${selected[@]}"; do [ "${B[$g]}" != "$1" ] || echo "$g"; done
+}
+
+# A group's condition: the CPU cap and the other groups of its batch, which share it (LINQ takes 70 s alone, 100 s
 # beside TPC-DS). Durations are recorded and compared by it.
 condition() {
-    local g others
-    others=$(for g in "${selected[@]}"; do [ "$g" = "$1" ] || echo "$g"; done | sort | paste -sd, -)
+    local others
+    others=$(batch "${B[$1]}" | grep -vxF -- "$1" | sort | paste -sd, -)
     echo "$cpu with ${others:-nothing else}"
 }
 
@@ -177,9 +208,17 @@ field() { local IFS='|'; local -a f; read -r -a f <<<"${G[$1]}"; local n=${#f[@]
         filter) local out=; for ((i = 2; i < n - 1; i++)); do out+="${out:+|}${f[i]}"; done; echo "$out" ;; esac; }
 
 if [ $dry -eq 1 ]; then
-    for g in "${selected[@]}"; do printf '%-5s %-26s %-36s %s\n' "$(field "$g" lane)" "$(field "$g" title)" "$(field "$g" project)" "$(field "$g" filter)"; done
+    for b in $batches; do
+        while IFS= read -r g; do printf '%-12s %-26s %-36s %s\n' "$b" "$(field "$g" title)" "$(field "$g" project)" "$(field "$g" filter)"; done < <(batch "$b")
+    done
     exit 0
 fi
+
+# (Only here: a dry run beside a real one leaves its logs alone.)
+mkdir -p "$logs"
+rm -rf "$logs/status" "$logs/trx"
+rm -f "$logs"/*.log "$logs"/*.txt
+mkdir -p "$logs/status"
 
 # One build of every project the groups run (one after another: they share their dependencies).
 declare -A projects=()
@@ -243,32 +282,31 @@ run() {
     echo "== done  $title ($((SECONDS - start)) s): $result"
 }
 
-# The unit groups, longest first by their recorded durations (those without one last, in the order given): the run
+# The groups of a batch, longest first by their recorded durations (those without one last, in the order given): the batch
 # ends when its longest group does, so that one starts at once, and the others fill the other places around it.
 longest_first() {
     local g d
-    for g in "${selected[@]}"; do
-        [ "$(field "$g" lane)" = unit ] || continue
+    for g in $(batch "$1"); do
         d=$(python3 -I "$durations" limit "$store" "$configuration" "$g@$(condition "$g")" 0)
         d=${d% beside}
         [ -n "$d" ] || d=$(python3 -I "$durations" limit "$store" "$configuration" "$g@400%" 0)
         printf '%s\t%s\n' "${d:-0}" "$g"
     done | sort -t$'\t' -k1,1nr -s | cut -f2
 }
-unit_lane() {
+# (Containers: one after another. A filter of the caller's may hold spaces.)
+run_batch() {
     local g
-    for g in $(longest_first); do
+    if [ "$1" = integration ]; then
+        while IFS= read -r g; do run "$g" </dev/null; done < <(batch integration)
+        return
+    fi
+    for g in $(longest_first "$1"); do
         while [ "$(jobs -rp | wc -l)" -ge "$jobs" ]; do wait -n; done
         run "$g" &
     done
     wait
 }
-int_lane() {
-    for g in "${selected[@]}"; do [ "$(field "$g" lane)" = int ] && run "$g"; done
-}
-unit_lane &
-int_lane &
-wait
+for b in $batches; do run_batch "$b"; done
 
 # Failed tests, each run again alone: passing now, the failure was load (FLAKY).
 declare -A flaky=() failed_alone=()

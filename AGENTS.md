@@ -148,8 +148,9 @@ into, and one that got 10 times faster may have stopped doing its work. Either w
 - Use `scripts/regress.sh` with the groups the change touches (`--dry-run` shows what a group or preset runs). Pick
   the set once, before running, and run it once. A change of the query compiler (Samidare, the LINQ front end) runs
   `linq fsharp tpc` at least: `tpc` is TPC-H, TPC-DS and the conformance tests. A full run (`full`) only when asked or before a release-sized merge.
-  Non-performance runs may go in parallel (the script runs unit-test projects side by side, each with its own memory
-  and time limits under one shared CPU cap, longest first); integration tests that start containers stay one after another.
+  Which groups run beside each other is the script's to know (its table `B`): name them all in one call, in any order,
+  and it runs apart what gets in each other's way. Two groups found to do so are moved to batches of their own there, not
+  written down in a note; a new group needs its batch, or the script refuses to start. So does a second run beside the first.
 - **Tests that start Spark are off by default** (`[SparkFact]`, `[SparkTheory]`, `[IcebergSparkFact]`,
   `[IcebergSparkTheory]`, `[PlanningSparkFact]`, `[PlanningTheory]`: skipped unless `SESERAGI_RUN_SPARK=1`; `regress.sh spark` turns them on).
   They take half an hour. Start them only with clear evidence that the change needs them: it changes what Spark reads
