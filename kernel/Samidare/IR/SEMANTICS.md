@@ -377,6 +377,7 @@ without an item that is not null, and for a null list. The aggregate `Mode` is t
 
 **`ListContains`** compares as values inside a value do (a NaN is found among NaNs, -0.0 is 0.0). Of a null list it is
 null. See the `nullsEqual` flag for a null value: with it, a list with a null item holds it; without, the answer is null.
+SQL's `list_contains` is false of a list without items, whatever the value, as `IN` of an empty list is: the frontend writes the test.
 `ListPosition` compares so too, and gives the number of the first such item, from 1: a null value is found at a null item.
 Where the list has none it is null, as for a null list.
 

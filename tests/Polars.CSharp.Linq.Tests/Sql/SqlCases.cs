@@ -109,7 +109,7 @@ public static class SqlCases
         "SELECT id, [1, 2, 3] AS a, ARRAY[i, id, NULL] AS b, ['x', NULL] AS c, [1.5, 2] AS e, CAST([] AS INTEGER[]) AS f, [1, 2]::BIGINT[] AS h, CAST(['1', ' 2 '] AS INTEGER[]) AS j, ARRAY[DATE '2024-02-29'] AS k, len([id, i]) AS l, [id, i][2] AS m FROM arrays ORDER BY id",
         "SELECT id, a = [5] AS a, a = [3, 1, 2] AS b, a = CAST([] AS INTEGER[]) AS c, s = ['b', 'a'] AS e, [id] = [1] AS f FROM arrays ORDER BY id",
         // Whether a list holds a value: NULL items beside it, a NULL value, a NULL list, an empty one.
-        "SELECT id, list_contains(a, 4) AS a, array_contains(a, i) AS b, list_has(s, 'x') AS c, list_contains(d, 2.25) AS f, list_contains([1, 2], id) AS h FROM arrays ORDER BY id",
+        "SELECT id, list_contains(a, 4) AS a, array_contains(a, i) AS b, list_has(s, 'x') AS c, list_contains(a, NULL) AS e, list_contains(a, nullif(id, id)) AS j, NOT list_contains(a, nullif(i, 0)) AS k, list_contains(d, 2.25) AS f, list_contains([1, 2], id) AS h FROM arrays ORDER BY id",
         // Items the other way around, in order (no NULL item: DuckDB puts it last), each once (compared in order: DuckDB's are in none).
         "SELECT id, list_reverse(a) AS a, array_reverse(s) AS b, list_reverse(d) AS c FROM arrays ORDER BY id",
         "SELECT id, list_sort(a) AS a, list_reverse_sort(a) AS b, array_sort(s) AS c, list_sort(d) AS e, list_sort(list_distinct(a)) AS f, list_sort(array_distinct(s)) AS h FROM arrays WHERE id IN (1, 4) OR id = 3 ORDER BY id",
@@ -780,8 +780,6 @@ public static class SqlCases
     /// </summary>
     public static TheoryData<string, string> WrittenOtherwiseForDuckDB => new()
     {
-        // Whether a list without items holds NULL.
-        { "SELECT id, list_contains(a, NULL) AS a FROM arrays ORDER BY id", "SELECT id, CASE WHEN len(a) > 0 THEN list_contains(a, NULL) END AS a FROM arrays ORDER BY id" },
         // The columns of a PIVOT by an expression came out as one.
         { $"PIVOT (SELECT * FROM {Long}) ON y % 100 IN (0, 10) USING sum(pop) GROUP BY city ORDER BY city",
           $"SELECT city, sum(pop) FILTER (WHERE y % 100 = 0) AS a, sum(pop) FILTER (WHERE y % 100 = 10) AS b FROM {Long} GROUP BY city ORDER BY city" },

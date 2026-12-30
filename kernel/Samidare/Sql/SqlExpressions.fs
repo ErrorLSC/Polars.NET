@@ -3785,7 +3785,8 @@ module internal SqlExpressions =
         | "list_indexof"
         | "array_position"
         | "array_indexof" ->
-            // Whether a list has an item equal to the value: NULL for a NULL list or value. Or the number of the first one, from 1: NULL where there
+            // Whether a list has an item equal to the value: NULL for a NULL list or value, but one without items has not even a NULL.
+            // Or the number of the first one, from 1: NULL where there
             // is none; a NULL is found at a NULL item.
             arity [ 2 ]
             let itemType = listArg 0
@@ -3795,7 +3796,14 @@ module internal SqlExpressions =
                 | Some t when t = itemType -> convert binder call.Arguments.[1].Span args.[1] itemType
                 | _ -> fail binder call.Arguments.[1].Span $"The list's items are {SqlTypes.display itemType}, not {SqlTypes.display args.[1].Type}" None
             if name.EndsWith "position" || name.EndsWith "indexof" then value (fn ScalarFunction.ListPosition [ args.[0].Expr; item.Expr ] LogicalTypes.Int64) LogicalTypes.Int64
-            else value (fn (ScalarFunction.ListContains false) [ args.[0].Expr; item.Expr ] LogicalTypes.Boolean) LogicalTypes.Boolean
+            else
+                let contains = fn (ScalarFunction.ListContains false) [ args.[0].Expr; item.Expr ] LogicalTypes.Boolean
+                let mayBeNull = match item.Expr with ScalarExpr.Literal(LiteralValue.Null _) -> true | ScalarExpr.Literal _ -> false | _ -> true
+                if not mayBeNull then value contains LogicalTypes.Boolean
+                else
+                    let count = ScalarExpr.Cast(fn ScalarFunction.ListLen [ args.[0].Expr ] LogicalTypes.UInt32, LogicalTypes.Int64, false)
+                    let isEmpty = ScalarExpr.Binary(BinaryOp.Eq, count, lit (LiteralValue.Int64 0L))
+                    value (ScalarExpr.Conditional(isEmpty, lit (LiteralValue.Bool false), contains)) LogicalTypes.Boolean
         | "list_intersect"
         | "array_intersect"
         | "list_has_any"
