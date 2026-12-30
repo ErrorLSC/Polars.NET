@@ -26,6 +26,8 @@ internal enum PatternUse : byte
 /// <summary>Strings read by a pattern, those of the rows someone reads alone.</summary>
 internal sealed class PatternStep(int target, int input, TextPattern pattern, PatternUse use, int group = 0) : Step
 {
+    public override bool TakesEntries => use is PatternUse.Test or PatternUse.Count or PatternUse.First;
+
     private TextPattern Pattern => pattern;
 
     public override IEnumerable<int> Reads => [input];
@@ -62,6 +64,8 @@ internal sealed class PatternStep(int target, int input, TextPattern pattern, Pa
 /// <summary>Strings with <paramref name="most"/> of their matches at most replaced, by a text or (<paramref name="isPlain"/> false) by one that names groups.</summary>
 internal sealed class PatternReplaceStep(int target, int input, TextPattern pattern, string replacement, bool isPlain, int most) : Step
 {
+    public override bool TakesEntries => true;
+
     private TextPattern Pattern => pattern;
 
     public override IEnumerable<int> Reads => [input];

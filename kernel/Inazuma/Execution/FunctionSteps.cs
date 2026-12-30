@@ -74,6 +74,8 @@ internal sealed class SameStorageStep(int target, int input) : Step
 /// <summary><paramref name="count"/> characters of strings after the first <paramref name="start"/>.</summary>
 internal sealed class SubstringStep(int target, int input, long start, long count) : MemoStep(target, input)
 {
+    public override bool AsksEntries => false;
+
     protected override ColumnBlock Map(in ColumnBlock block, BlockScratch scratch, MapMemo? memo) => TextBlocks.Substring(block, start, count, scratch, memo);
 }
 
@@ -94,12 +96,16 @@ internal sealed class StripStep(int target, int input, string? characters, bool 
 /// <summary>The characters of strings, or their <paramref name="bytes"/>, counted.</summary>
 internal sealed class TextLengthStep(int target, int input, bool bytes) : MemoStep(target, input)
 {
+    public override bool AsksEntries => false;
+
     protected override ColumnBlock Map(in ColumnBlock block, BlockScratch scratch, MapMemo? memo) => TextBlocks.Lengths(block, bytes, scratch, memo);
 }
 
 /// <summary>Where the first <paramref name="search"/> (UTF-8) of strings starts, in characters from 1.</summary>
 internal sealed class PositionStep(int target, int input, byte[] search) : MemoStep(target, input)
 {
+    public override bool AsksEntries => false;
+
     protected override ColumnBlock Map(in ColumnBlock block, BlockScratch scratch, MapMemo? memo) => TextBlocks.Positions(block, search, scratch, memo);
 }
 
@@ -112,6 +118,8 @@ internal sealed class SplitPartStep(int target, int input, byte[] separator, lon
 /// <summary>A string made of each string of a register, the long ones in a room of the step's own.</summary>
 internal abstract class RewriteStep(int target, int input) : Step
 {
+    public override bool TakesEntries => true;
+
     public sealed override IEnumerable<int> Reads => [input];
 
     public sealed override int Writes => target;
@@ -126,6 +134,8 @@ internal abstract class RewriteStep(int target, int input) : Step
 /// <summary>A value computed from one register by a function that <see cref="MapKernel"/> runs: a dictionary's entries once.</summary>
 internal abstract class MemoStep(int target, int input) : Step
 {
+    public override bool TakesEntries => true;
+
     public sealed override IEnumerable<int> Reads => [input];
 
     public sealed override int Writes => target;
@@ -194,6 +204,8 @@ internal sealed class TranslateStep(int target, int input, string from, string t
 /// <summary>The numbers of the first characters of strings, or the characters of numbers (<paramref name="toText"/>).</summary>
 internal sealed class CodePointStep(int target, int input, bool toText) : MemoStep(target, input)
 {
+    public override bool AsksEntries => false;
+
     protected override ColumnBlock Map(in ColumnBlock block, BlockScratch scratch, MapMemo? memo) => toText ? TextBlocks.OfCodePoints(block, scratch, memo) : TextBlocks.CodePoints(block, scratch, memo);
 }
 
@@ -210,6 +222,8 @@ internal sealed class CompareTextStep(int target, int first, int second, bool ig
 /// <summary>Strings in a normalization form.</summary>
 internal sealed class NormalizeStep(int target, int input, NormalizationForm form) : Step
 {
+    public override bool TakesEntries => true;
+
     private NormalizationForm Form => form;
 
     public override IEnumerable<int> Reads => [input];
@@ -225,6 +239,8 @@ internal sealed class NormalizeStep(int target, int input, NormalizationForm for
 /// <summary>Whether strings are in a normalization form.</summary>
 internal sealed class IsNormalizedStep(int target, int input, NormalizationForm form) : Step
 {
+    public override bool TakesEntries => true;
+
     private NormalizationForm Form => form;
 
     public override IEnumerable<int> Reads => [input];

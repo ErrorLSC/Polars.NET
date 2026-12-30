@@ -164,6 +164,32 @@ public sealed class DictionaryColumnTests : IDisposable
         void Same<T>(string sql) => Assert.Equal(plain.Query(sql).ToList<T>(), marked.Query(sql).ToList<T>());
     }
 
+    /// <summary>
+    /// Columns no file marks, which Parquet stores by a dictionary all the same: where functions alone read one, it is read as that dictionary; the rows are those of the same table in memory,
+    /// whatever else the query does with the column, and in files that store it otherwise.
+    /// </summary>
+    [Fact]
+    public void PlainColumnsOfParquet_GiveTheRowsOfTheTableInMemory()
+    {
+        Marked[] rows = [.. Enumerable.Range(0, 3000).Select(static i => new Marked(i, i % 7 == 3 ? null : i < 2000 ? Towns[i % 4] + i % 90 : $"a town of row {i} alone", i % 5))];
+        SqlCatalog files = new(), memory = new();
+        memory.Add("t", Query.ScanRows(rows));
+        for (int f = 0; f < 3; f++) memory.Execute($"COPY (SELECT * FROM t WHERE id / 1000 = {f} ORDER BY id) TO @path (ROW_GROUP_SIZE 400)", ("path", Path.Combine(_directory, $"p{f}.parquet")));
+        files.Add("t", Query.ScanParquet(Path.Combine(_directory, "p*.parquet")));
+        Same<long?>("SELECT sum(length(upper(town))) FROM t");
+        Same<(int, string?, string?)>("SELECT id, town, upper(town) FROM t ORDER BY id");
+        Same<(int, string?, string?)>("SELECT id, trim(town, 'Oa'), regexp_extract(town, '[0-9]+') FROM t WHERE size > 1 ORDER BY id");
+        Same<int>("SELECT id FROM t WHERE lower(town) LIKE '%o1_' AND town <> 'Oslo12' ORDER BY id");
+        Same<(string?, long)>("SELECT upper(town), count(*) FROM t GROUP BY 1 ORDER BY 1 NULLS LAST");
+        Same<(string?, long?)>("SELECT town, sum(length(reverse(town))) FROM t GROUP BY town ORDER BY 1 NULLS LAST");
+        Same<long>("SELECT count(*) FROM t a JOIN t b ON upper(a.town) = upper(b.town) AND a.id < b.id");
+        Same<(int, long?)>("SELECT id, TRY_CAST(right(trim(town), 1) AS BIGINT) FROM t ORDER BY id DESC LIMIT 1200");
+        Same<string?>("SELECT DISTINCT replace(town, 'o', '0') FROM t WHERE upper(town) IS NOT NULL ORDER BY 1 LIMIT 50 OFFSET 20");
+        Same<(int, bool?)>("SELECT id, town IS NFC NORMALIZED FROM t WHERE id BETWEEN 900 AND 2100 ORDER BY id");
+
+        void Same<T>(string sql) => Assert.Equal(memory.Query(sql).ToList<T>(), files.Query(sql).ToList<T>());
+    }
+
     [Fact]
     public void AQueryThatWritesThem_WritesTheirValues()
     {

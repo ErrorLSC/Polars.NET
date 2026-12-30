@@ -75,6 +75,7 @@ internal sealed class ParquetBatchSource(string name, ParquetDataset dataset, De
             MaxRows = checks ? null : read.MostRows,
             SkipRows = read.SkipRows,
             FromEnd = read.FromEnd,
+            KeepDictionaries = read.Dictionaries is { } kept ? [.. read.Columns.Where((_, c) => kept[c]).Select(c => ColumnOf(Schema.Fields[c].Name))] : null,
             MayEnd = read.MayEnd,
             // A row group's rows are checked whole before the first of them is given; the footers' statistics order the row groups, and the files.
             // Only the keys said: what the file declares behind them no plan leans on. (Asked where it is checked alone: the order of many files costs their footers.)

@@ -584,6 +584,8 @@ public sealed class ParquetDatasetReader : IDisposable, IAsyncDisposable, IDatas
                 SkipRows = 0,
                 Filter = filter,
                 RowTests = shape.Tests,
+                // (What converts, or is filtered once it did, takes a column as the dataset has it.)
+                KeepDictionaries = after ? null : _options.KeepDictionaries?.Where(c => shape.Has.GetValueOrDefault(c) is { } own && _shape.Columns.TryGetValue(c, out Field? given) && ArrowTypes.SameType(own.DataType, given.DataType)).ToArray(),
             }, shared, Volatile.Read(ref shape.Selections[variant])) { RequestOrder = Place(index) };
             Volatile.Write(ref shape.Selections[variant], reader.ColumnSelection); // the same for every file of the shape
             return reader;

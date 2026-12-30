@@ -4,6 +4,7 @@ using Kaminari.Inazuma.Files;
 using Kaminari.Samidare;
 using Kaminari.Samidare.IR;
 using Kaminari.Samidare.Sql;
+using Kaminari.Seseragi.Files.Parquet;
 using Polars.CSharp.Linq.Tests.Sql;
 
 namespace Inazuma.Tests;
@@ -691,6 +692,34 @@ public sealed class SqlFunctionTests : IClassFixture<SqlFunctionTests.SqlData>
     [InlineData("SELECT id, list_transform([1, 3], y -> o.items[y].price) AS l FROM orders ORDER BY id", "o.items.price")]
     [InlineData("SELECT a.id, list_transform(b.o.items, x -> x IS NULL) AS l FROM orders a JOIN orders b ON a.id = b.id ORDER BY 1", "o.items.price")]
     public void TheItemsOfListsInStructs_AreReadAlone(string sql, string read) => ReadsOf("orders", sql, read);
+
+    /// <summary>Strings are asked for as the dictionaries they may be where functions alone read them, one of which costs more than to look an entry up.</summary>
+    [Theory]
+    [InlineData("SELECT sum(length(upper(t))) AS v FROM strings", true)]
+    [InlineData("SELECT sum(length(trim(t))) + sum(length(t)) AS v FROM strings WHERE t LIKE '%a%'", true)]
+    [InlineData("SELECT count(*) AS v FROM strings WHERE regexp_matches(t, '[ac]b$')", true)]
+    [InlineData("SELECT sum(length(t)) AS v FROM strings", false)]
+    [InlineData("SELECT count(*) AS v FROM strings WHERE t LIKE '%a%'", false)]
+    [InlineData("SELECT max(upper(t)) AS v, max(t) AS w FROM strings", false)]
+    [InlineData("SELECT upper(t) AS v, t FROM strings ORDER BY t", false)]
+    [InlineData("SELECT max(upper(t) || t) AS v FROM strings", false)]
+    public void StringsReadByFunctionsAlone_AreAskedForAsDictionaries(string sql, bool asked)
+    {
+        string path = Path.Combine(_tables.Directory, "strings.parquet");
+        if (!File.Exists(path))
+        {
+            using ParquetWriter writer = ParquetWriter.Create(path, new([new Apache.Arrow.Field("t", Apache.Arrow.Types.StringType.Default, true)], null));
+            using Apache.Arrow.RecordBatch batch = new(writer.Schema, [new Apache.Arrow.StringArray.Builder().AppendRange(["ab", "ba", "cab", "ab"]).Build(Kaminari.Sazanami.Arrow.Builders.PooledArrowAllocator.Instance)], 4);
+            writer.Write(batch);
+        }
+        Counted counted = new(ParquetBatchSource.Open(path));
+        SqlCatalog catalog = new();
+        catalog.Register("strings", counted);
+        var (plan, sources, inOrder) = SqlFrontend.Plan(catalog, new MemoryBatchSourceTests.Backend(), sql);
+        using IBatchStream stream = CompiledQuery.Create(plan, sources, new EngineOptions(Threads: 1), inOrder).Execute();
+        Assert.NotEmpty(Tables.Rows(stream));
+        Assert.Equal(asked, Assert.Single(counted.Reads).Dictionaries?[0] ?? false);
+    }
 
     private void ReadsOf(string table, string sql, string read)
     {

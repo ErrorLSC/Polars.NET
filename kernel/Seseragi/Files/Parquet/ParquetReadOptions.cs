@@ -185,6 +185,12 @@ public sealed record ParquetReadOptions
     internal bool FromEnd { get; init; }
 
     /// <summary>
+    /// Flat columns of strings and binaries that may come as dictionaries (Int32 indices) where a chunk is one in the file, whatever type the schema says: for
+    /// who computes with each entry once. Null: none.
+    /// </summary>
+    internal IReadOnlyList<string>? KeepDictionaries { get; init; }
+
+    /// <summary>
     /// Whether long strings and binaries read as views may stay in the pages they were decompressed to, which the batches then share (on by default; off to compare against, in tests).
     /// </summary>
     internal bool SharePages { get; init; } = true;

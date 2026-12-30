@@ -115,6 +115,12 @@ internal sealed record SourceRead(IReadOnlyList<int> Columns, ScalarExpr? Filter
     public bool MayEnd { get; init; }
 
     /// <summary>
+    /// For each of <see cref="Columns"/> whether its strings are best given as dictionaries where the source has them so: functions alone read them, which compute
+    /// each entry once. Null: none.
+    /// </summary>
+    public bool[]? Dictionaries { get; init; }
+
+    /// <summary>
     /// Whether the rows are asked for from the last to the first, of all batches and in each: <see cref="MostRows"/> are then the last ones.
     /// Asked only of a source that says it can (<see cref="IBatchSource.ReadsFromEnd"/>). An order checked (<see cref="InOrder"/>) is the
     /// one the source says, though the rows come the other way round.

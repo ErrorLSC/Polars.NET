@@ -122,6 +122,8 @@ internal abstract unsafe class CheckedStep(int target, ActiveRows? active, Scala
 /// </summary>
 internal sealed unsafe class TextCastStep(int target, int source, IArrowType type, ActiveRows? active, ScalarExpr shown) : CheckedStep(target, active, shown)
 {
+    public override bool TakesEntries => true;
+
     protected override int[] Inputs => [source];
 
     public override bool TakesSelection => true;

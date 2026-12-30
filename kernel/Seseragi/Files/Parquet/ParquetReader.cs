@@ -38,6 +38,8 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
     private readonly ReadNode[] _leaves;  // every leaf read, in column order: one column chunk each
     private readonly ColumnSet _read;                // the columns delivered, then the key columns read only to check orders
     private readonly int _hidden;                    // how many of those key columns (left out of the batches)
+    private readonly HashSet<int> _kept; // the leaves whose chunks may stay dictionaries
+    private int _keptDictionaries;
     private readonly Dictionary<int, RowGroupOrder>? _orders; // with VerifySortingColumns: the keys checked per row group declaring an order
     private readonly LateFilter? _late;              // with FilterRows: the filter's program, the tests of rows, and the columns they read
     private readonly int[] _candidates;              // the row groups to read, in order, after pruning by their statistics
@@ -123,6 +125,7 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
         _read = hidden.Length == 0 ? selection.Projected : new ColumnSet([.. selection.Projected.Columns, .. hidden]);
         _columns = _read.Columns;
         _leaves = _read.Leaves;
+        _kept = Kept(options, _columns);
         FiltersExactly = options.FilterRows;
         // The tests of rows that this file's columns can answer: flat ones, read as the types the tests are of. One that no longer asks
         // as the file is opened has no columns read for it.
@@ -489,6 +492,9 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
 
     private int _pagesSkipped, _pagesRead, _pagesReadAhead, _chunksReadingAhead, _decodesStarted, _decodesPastCaches, _decodesFromEnd, _slicesDecoded, _slicesReadingAhead, _pagesCounted;
     private int _dictionariesLoaded, _slicesTakingDictionary, _decimalDictionaries;
+
+    /// <summary>The chunks of strings that stayed dictionaries (<see cref="ParquetReadOptions.KeepDictionaries"/>; for tests).</summary>
+    internal int KeptDictionaries => Volatile.Read(ref _keptDictionaries);
 
     /// <summary>The chunks of decimals decoded as dictionaries for the filter to test each entry once (for tests).</summary>
     internal int DecimalDictionaries => Volatile.Read(ref _decimalDictionaries);
@@ -1415,6 +1421,18 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
     /// <summary>Whether a chunk's pages are decompressed: into memory of ours.</summary>
     private static bool Compressed(ColumnMetaData meta) => meta.Codec != CompressionCodec.Uncompressed;
 
+    /// <summary>
+    /// The leaves of the flat columns of strings and binaries whose chunks may stay dictionaries (<see cref="ParquetReadOptions.KeepDictionaries"/>), by the names the columns
+    /// are read under. None where rows are read from the end or their order is checked: those take the columns as the schema says.
+    /// </summary>
+    private static HashSet<int> Kept(ParquetReadOptions options, ColumnMapping[] columns) => options is { KeepDictionaries: { } kept, FromEnd: false, VerifySortingColumns: false }
+        ? [.. columns.Where(c => c.Leaf is { Dictionary: false, Kind: ValueKind.Utf8 or ValueKind.Binary, ArrowType: StringViewType or BinaryViewType } && kept.Contains(c.Field.Name)).Select(static c => c.Read.Leaf!.LeafIndex)]
+        : [];
+
+    /// <summary>Whether a chunk is one of those, and has no data pages but those encoded by its dictionary, as far as the footer tells.</summary>
+    private bool KeepsDictionary(int leaf, ColumnMetaData meta) => _kept.Contains(leaf) && DictionaryEncoded(meta)
+        && (meta.EncodingStats is not { } pages || pages.All(static p => p.PageType == PageType.DictionaryPage || p.Encoding is ParquetEncoding.PlainDictionary or ParquetEncoding.RleDictionary));
+
     /// <summary>Whether a leaf's values are decimals of 128 bits.</summary>
     private static bool IsDecimal(LeafType type) => type.Kind is ValueKind.DecimalFromInt32 or ValueKind.DecimalFromInt64 or ValueKind.DecimalFromBytes && type.ArrowType is Decimal128Type;
 
@@ -1823,8 +1841,9 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
         foreach (ReadNode leaf in set.Leaves) heaviest = Math.Max(heaviest, group.Columns[leaf.Leaf!.LeafIndex].MetaData?.TotalUncompressedSize ?? 0);
         try
         {
-            // A whole row group of many rows, its columns side by side on several threads: its columns decode in slices.
-            if (ranges is null && keeping is null && dictionaries is null && parallel && _work.Max > 1
+            bool keeps = _kept.Count > 0 && ranges is null && keeping is null && dictionaries is null && set.Leaves.Any(l => KeepsDictionary(l.Leaf!.LeafIndex, group.Columns[l.Leaf.LeafIndex].MetaData!));
+            // A whole row group of many rows, its columns side by side on several threads: its columns decode in slices. (One that stays a dictionary is decoded in one piece.)
+            if (!keeps && ranges is null && keeping is null && dictionaries is null && parallel && _work.Max > 1
                 && await SlicesAsync(set, g, OpenLeaf, useAsync: !blocking, cancellationToken).ConfigureAwait(false) is { } slices)
                 return await DecodeSlicedAsync(set, g, slices, OpenLeaf, heaviest, blocking, turned, cancellationToken).ConfigureAwait(false);
 
@@ -1843,7 +1862,12 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
                     encrypted = true;
                 }
                 if (ranges is null) ReadAhead(pages, meta, heaviest, encrypted, blocking);
-                readers[l] = dictionaries?[l] == true && (IsDecimal(leaf.LeafType!) ? HasSmallDictionary(leaf.Leaf, meta) : DictionaryEncoded(meta))
+                if (keeps && KeepsDictionary(leaf.Leaf.LeafIndex, meta))
+                {
+                    readers[l] = new DictionaryOutputLeafReader(pages, leaf.Leaf, AsDictionary(leaf.LeafType!), meta.NumValues, deduplicate: false);
+                    Interlocked.Increment(ref _keptDictionaries);
+                }
+                else readers[l] = dictionaries?[l] == true && (IsDecimal(leaf.LeafType!) ? HasSmallDictionary(leaf.Leaf, meta) : DictionaryEncoded(meta))
                     ? IsDecimal(leaf.LeafType!) ? LeafReaders.Create(pages, leaf.Leaf, AsDictionary(leaf.LeafType!), meta.NumValues) : new DictionaryOutputLeafReader(pages, leaf.Leaf, AsDictionary(leaf.LeafType!), meta.NumValues, deduplicate: false)
                     : LeafReaders.Create(pages, leaf.Leaf, leaf.LeafType!, meta.NumValues);
                 if (dictionaries?[l] == true && readers[l].Builder is NativeDictionaryBuilder && IsDecimal(leaf.LeafType!)) Interlocked.Increment(ref _decimalDictionaries);

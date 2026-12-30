@@ -32,6 +32,12 @@ internal abstract class Step
     /// <summary>Whether it takes the lists of <paramref name="register"/>, one it reads, also where they are named by their rows in another block alone (<see cref="BlockKernels.Refer"/>), their items not copied.</summary>
     public virtual bool TakesReferred(int register) => false;
 
+    /// <summary>Whether it computes each entry of a dictionary once (<see cref="MapKernel"/>, <see cref="FilterProgram"/>): its strings are then best read as one.</summary>
+    public virtual bool TakesEntries => false;
+
+    /// <summary>Whether that is worth reading the strings as a dictionary for: not where a row costs a few nanoseconds, less than to look it up among many entries.</summary>
+    public virtual bool AsksEntries => TakesEntries;
+
     /// <summary>Whether it may fail the query on a row (<see cref="Worker.Fail"/>).</summary>
     public virtual bool MayFail => false;
 

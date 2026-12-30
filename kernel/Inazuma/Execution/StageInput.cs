@@ -351,10 +351,18 @@ internal sealed class StageInput(Stage stage, SharedRows?[] gathered, EngineOpti
                 MostRows = pipeline.MostRows - skipped,
                 MayEnd = options.MayEnd || stage.Route(_at).Any(p => stage.Pipelines[p].Counts),
                 FromEnd = pipeline.FromEnd,
+                Dictionaries = (bool[])[.. _given.Select(c => ReadByFunctions(pipeline, c.Register))] is var kept && kept.Contains(true) ? kept : null,
                 Fields = _given.Any(static c => c.Fields is not null) ? [.. _given.Select(static c => c.Fields)] : null,
             });
             (_skip, _number) = (_skip - skipped, skipped); // the rows passed over have their numbers
         }
+    }
+
+    // Whether steps that compute a dictionary's entries once are all that reads a column, and one of them asks for it.
+    private static bool ReadByFunctions(Pipeline pipeline, int register)
+    {
+        Step[] readers = [.. pipeline.Steps.Where(s => s.Reads.Contains(register))];
+        return !pipeline.Output.Contains(register) && readers.Any(static s => s.AsksEntries) && readers.All(static s => s.TakesEntries || s is FilterStep);
     }
 
     /// <summary>How many rows the joins on the way make of one that enters at <paramref name="entry"/>, about.</summary>
