@@ -72,9 +72,9 @@ batches (`IBatchStream`), read by awaiting or by waiting.
   decimals, dates and times; others, two types that no type holds all values of, and a tolerance as text are refused.
   * **Where both sides come in the order of the `on` keys nothing is built: they are merged** (`MergedNearest`; unless `EngineOptions.Merge` refuses it). The order may be of the `on`
     key alone, or of some of the `by` keys, or all, and the `on` key behind them (`RowOrders.MergeNearest`): a table by time as well as one by symbol and time. Both sides must be in
-    the same one, the `on` key ascending. For Inner, Left, Semi and Anti joins that ask for the last row up to a value (`>=`, `>`), without a tolerance; others are hashed.
+    the same one, the `on` key ascending. For Inner, Left, Semi and Anti joins without a tolerance that ask for the last row up to a value (`>=`, `>`), or, where all `by` keys lead the order (or there are none), for the first one from it on (`<=`, `<`); others are hashed.
     * The thread that reads both sides cuts them into stretches of that order: some left rows, and the right rows that come up to the last of them and are in no stretch before. Any thread goes
-      through a stretch (`Sazanami/Joining`'s `LatestRows`). A left row whose match lies before its stretch gets it as the stretches are taken in their order, from the last row of each key so far.
+      through a stretch (`Sazanami/Joining`'s `LatestRows`). A left row whose match lies before its stretch gets it as the stretches are taken in their order, from the last row of each key so far. (One that asks for the next row gets it within its stretch, which is given the right row behind it too.)
     * Held are the batches of the stretches ahead, and of the right side the last row of each key: the batches those lie in, or a copy of the rows once the batches hold more than a quarter of
       `EngineOptions.AheadBytes` and more than the copy. Where all `by` keys lead the order, one row. Each thread has a table of the keys it met besides, of a quarter million at most.
     * Many keys (a hundred thousand) in the order of time alone are slower merged than hashed: each stretch has a last row for most of them, which one thread takes in. Merged they are all the same, for what is not held.

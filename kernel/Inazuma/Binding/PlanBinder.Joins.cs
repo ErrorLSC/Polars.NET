@@ -240,11 +240,12 @@ internal sealed partial class PlanBinder
         Bound ofLeftSide = Moved(left, joined);
         return Beside(joined, [.. ofLeftSide.Scope.Columns], Moved(right, joined), [], spec.Suffix, Node);
 
-        // As Merging of a join by equal keys: the way of every join that asks for the last row up to a value, both sides ascending by it. (One that asks for the next row, or
-        // for a right row that is no one's match, would have to wait for rows that may be far behind; one within a distance is hashed as well.)
+        // As Merging of a join by equal keys: the way of every join that asks for the last row up to a value, both sides ascending by it, and of one that asks for the next
+        // row where the rows of each key stand together. (Else that one, as one that asks for the right rows that are no one's match, would have to wait for rows that may be far behind; one within a
+        // distance is hashed as well.)
         Bound? Merging()
         {
-            if (!_merge || !spec.Strategy.IsBackward || spec.Tolerance is not null || kind.IsRight || kind.IsFull
+            if (!_merge || spec.Strategy.IsNearest || spec.Tolerance is not null || kind.IsRight || kind.IsFull
                 || HoldsShared(join.left) || HoldsShared(join.right) || Within(left.Draft) >= MostWithin || Within(right.Draft) >= MostWithin) return null;
             // The keys both sides come sorted by: some of the by keys, the on key behind them.
             MergeKey[] keys = _orders.MergeNearest(join, out int leftSlot, out int rightSlot);
@@ -263,12 +264,14 @@ internal sealed partial class PlanBinder
             }
             if (ofLeft.Exists(k => left.Expressions.TypeOf(k) is NullType) || ofRight.Exists(k => right.Expressions.TypeOf(k) is NullType)) return null;
             int lead = keys.Length - 1;
+            bool together = ofLeft.Zip(ofRight).All(k => leftKeys.Take(lead).Zip(rightKeys).Contains(k));
+            if (spec.Strategy.IsForward && !together) return null;
             bool onlyLeft = kind.IsSemi || kind.IsAnti;
             Draft reader = new(_unsupported)
             {
                 Merge = new(left.Draft, right.Draft, Carried(left), onlyLeft ? [] : Carried(right), [.. leftKeys], [.. rightKeys], [.. keys.Select(static k => (k.Left, k.Right))], [.. keys.Select(static k => KeyOf(k.Descending, k.NullsLast))],
                     kind.IsInner ? MergeKind.Inner : kind.IsLeft ? MergeKind.Left : kind.IsSemi ? MergeKind.Semi : MergeKind.Anti, NullsEqual: false, Checks(leftSlot), Checks(rightSlot),
-                    new([.. ofLeft], [.. ofRight], KeyTypes(left, ofLeft, right, ofRight), lead, Together: ofLeft.Zip(ofRight).All(k => leftKeys.Take(lead).Zip(rightKeys).Contains(k)), spec.AllowEq)),
+                    new([.. ofLeft], [.. ofRight], KeyTypes(left, ofLeft, right, ofRight), lead, together, spec.AllowEq, Next: spec.Strategy.IsForward)),
             };
             Bound ofLeftSide = Moved(left, reader);
             // Columns that cannot be named are refused whichever way the join is done: said once, by the other way.

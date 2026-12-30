@@ -24,9 +24,9 @@ public partial class MergeJoinTests
     public void MergedAsOfJoins_GiveWhatHashedOnesGive()
     {
         string[] ons = ["I", "L", "S", "U", "F", "D", "Day", "At", "M"], bys = ["T", "I", "B", "S", "V", "Day", "D", "M"];
-        long rows = 0;
+        long rows = 0, forward = 0;
         MergingWatch watch = new();
-        for (int round = 0; round < 400; round++)
+        for (int round = 0; round < 600; round++)
         {
             Random random = new(67000000 + round);
             string on = ons[random.Next(ons.Length)];
@@ -42,7 +42,8 @@ public partial class MergeJoinTests
                 LogicalPlan l = Scan(0), r = Scan(1);
                 if (random.Next(3) == 0) l = LogicalPlan.NewFilter(l, ScalarExpr.NewBinary(BinaryOp.NotEq, Col("S"), ScalarExpr.NewLiteral(LiteralValue.NewInt16(1))));
                 if (random.Next(3) == 0) r = LogicalPlan.NewFilter(r, ScalarExpr.NewBinary(BinaryOp.Lt, Col("S"), ScalarExpr.NewLiteral(LiteralValue.NewInt16(3))));
-                LogicalPlan plan = AsOf(l, r, kind, on, by, allowEq: random.Next(3) > 0, ordered: random.Next(3) > 0);
+                LogicalPlan plan = AsOf(l, r, kind, on, by, allowEq: random.Next(3) > 0, ordered: random.Next(3) > 0, strategy: round % 8 >= 4 && by.All(k => order.Any(o => o.Item1 == k)) ? AsofStrategy.Forward : null);
+                if (((LogicalPlan.JoinAsOf)plan).spec.Strategy.IsForward) forward++;
                 switch (random.Next(5))
                 {
                     case 0:
@@ -75,6 +76,7 @@ public partial class MergeJoinTests
             }
         }
         Assert.True(rows > 20_000, $"only {rows} rows were compared");
+        Assert.True(forward > 100, $"only {forward} joins with the next row");
         Assert.True(watch.Items > 1000, $"only {watch.Items} stretches");
         Assert.True(watch.Together > 10, $"the last rows were copied together {watch.Together} times");
     }
@@ -134,6 +136,10 @@ public partial class MergeJoinTests
         MemoryBatchSource keysFirst = made.Of(byKey, 64, keyed);
         Merged(1, AsOf(left, right, AsofKind.Left, "I", ["S"]), keysFirst);
         Merged(1, AsOf(left, right, AsofKind.Left, "I", ["T", "S"]), keysFirst);
+        // The next row: where the rows of each key stand together, or there are no keys.
+        Merged(1, AsOf(left, right, AsofKind.Left, "I", ["S"], strategy: AsofStrategy.Forward), keysFirst);
+        Merged(1, AsOf(left, right, AsofKind.Left, "I", [], strategy: AsofStrategy.Forward, allowEq: false), ordered);
+        Merged(0, AsOf(left, right, AsofKind.Left, "I", ["T", "S"], strategy: AsofStrategy.Forward), keysFirst);
         Merged(0, AsOf(left, right, AsofKind.Left, "I", ["T"]), keysFirst);
         Merged(0, AsOf(left, right, AsofKind.Left, "I", []), keysFirst);
         Assert.Equal(Rows(AsOf(left, right, AsofKind.Left, "I", ["S"]), [ordered, keysFirst], new(Merge: false, Group: false), 0), Rows(AsOf(left, right, AsofKind.Left, "I", ["S"]), [ordered, keysFirst], new(), 0));

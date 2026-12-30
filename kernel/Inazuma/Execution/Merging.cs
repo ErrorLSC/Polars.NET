@@ -38,15 +38,20 @@ internal sealed record MergeJoin(Stage[] Left, Schema LeftSchema, Stage[] Right,
 
 /// <summary>
 /// What an as-of join has besides the keys both sides come sorted by, which are some of its <c>by</c> keys, or none, and the <c>on</c> key behind them: each left row is given the last
-/// right one that comes up to it, of those equal in the <c>by</c> keys.
+/// right one that comes up to it, of those equal in the <c>by</c> keys, or the first one from it on.
 /// </summary>
 /// <param name="Left">Where all the <c>by</c> keys lie among the left side's columns; none: every right row counts.</param>
 /// <param name="Right">The same of the right side.</param>
 /// <param name="Types">The types they are compared as.</param>
 /// <param name="Lead">How many of the keys sorted by come before the <c>on</c> key.</param>
 /// <param name="Together">Whether those are all the <c>by</c> keys: the rows of each key then stand together.</param>
-/// <param name="AllowEqual">Whether a right row with the left one's own <c>on</c> key comes up to it.</param>
-internal sealed record NearestKeys(int[] Left, int[] Right, IArrowType[] Types, int Lead, bool Together, bool AllowEqual);
+/// <param name="AllowEqual">Whether a right row with the left one's own <c>on</c> key is one to give.</param>
+/// <param name="Next">Whether it is the first one from the left row on: only with <paramref name="Together"/>.</param>
+internal sealed record NearestKeys(int[] Left, int[] Right, IArrowType[] Types, int Lead, bool Together, bool AllowEqual, bool Next)
+{
+    /// <summary>Whether a right row equal to a left one in the keys sorted by is behind it once all matches of the left rows up to that one are known.</summary>
+    public bool PassesEqual => AllowEqual != Next;
+}
 
 /// <summary>One side of a join that merges, as the join reads it: the batches that have rows, their keys checked to come in order where the side's source asks for that. One thread's at a time.</summary>
 /// <param name="join">The join.</param>

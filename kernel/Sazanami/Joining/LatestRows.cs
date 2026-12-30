@@ -22,16 +22,24 @@ namespace Kaminari.Sazanami.Joining;
 /// <para>
 /// Used for one stretch of both sides after another: <see cref="Begin"/>, the left rows (<see cref="AddLeft"/>), then the right ones (<see cref="AddRight"/>), block by block, and
 /// <see cref="Finish"/>. A left row that finds none may have one in an earlier stretch: <see cref="Open"/> names those, and <see cref="Last"/> what a later stretch may
-/// find here. Where rows do not come in the order they are said to, other rows are found, never one that was not given. One thread's at a time.
+/// find here.
+/// </para>
+/// <para>
+/// With <paramref name="next"/> a left row finds the first right one of its key that comes from then on instead, where the keys stand together. A stretch then is given the right rows up to the first
+/// one that comes after all of its left rows, that one too: no other stretch has a match for them, and <see cref="Open"/> and <see cref="Last"/> say nothing.
+/// </para>
+/// <para>
+/// Where rows do not come in the order they are said to, other rows are found, never one that was not given. One thread's at a time.
 /// </para>
 /// </remarks>
 /// <param name="types">The types of the keys; none: every row has the one key there is.</param>
 /// <param name="value">How the values are stored, on both sides (<see cref="NearestRows.CanSearch"/>).</param>
-/// <param name="allowEqual">Whether a right row of an equal value came before the left one.</param>
+/// <param name="allowEqual">Whether a right row of an equal value is one to find.</param>
 /// <param name="order">How each key of the lead is sorted (and any behind them).</param>
 /// <param name="together">Whether all keys lead the order (or there are none).</param>
+/// <param name="next">Whether the next row is looked for, not the latest: only with <paramref name="together"/>.</param>
 /// <param name="mostKeys">The keys above which all are forgotten before the next stretch: each thread has a table of its own.</param>
-internal sealed unsafe class LatestRows(IArrowType[] types, StorageType value, bool allowEqual, SortKey[] order, bool together, int mostKeys = 1 << 18) : IDisposable
+internal sealed unsafe class LatestRows(IArrowType[] types, StorageType value, bool allowEqual, SortKey[] order, bool together, bool next = false, int mostKeys = 1 << 18) : IDisposable
 {
     /// <summary>What <see cref="Found"/> says of a row that has no match here, but may have one before.</summary>
     public const long NotHere = -1;
@@ -199,7 +207,7 @@ internal sealed unsafe class LatestRows(IArrowType[] types, StorageType value, b
         int end = _ends[_run++];
         int* of = _groups.Pointer;
         long* last = Last, found = _found.Pointer;
-        if (_tied || !together) for (int left = _next; left < end; left++) found[left] = last[of[left]];
+        if ((_tied || !together) && !next) for (int left = _next; left < end; left++) found[left] = last[of[left]];
         else new Span<long>(found + _next, end - _next).Fill(NotHere);
         (_next, _tied) = (end, false);
     }
@@ -238,7 +246,12 @@ internal sealed unsafe class LatestRows(IArrowType[] types, StorageType value, b
 
     private void Pass<T>(T* values, int* groups, int from, int to, long number, int lefts) where T : unmanaged, IBinaryInteger<T>
     {
-        if (allowEqual)
+        if (next)
+        {
+            if (allowEqual) Next<T, NearestRows.Less<T>>(values, groups, from, to, number, lefts);
+            else Next<T, NearestRows.LessOrEqual<T>>(values, groups, from, to, number, lefts);
+        }
+        else if (allowEqual)
         {
             if (together) Pass<T, NearestRows.LessOrEqual<T>, No>(values, groups, from, to, number, lefts);
             else Pass<T, NearestRows.LessOrEqual<T>, Yes>(values, groups, from, to, number, lefts);
@@ -299,13 +312,29 @@ internal sealed unsafe class LatestRows(IArrowType[] types, StorageType value, b
         (_next, _touches) = (left, touches);
     }
 
+    // The same for the next row: a left row is done with at the first right one that does not come before it. (One without a value is passed over: those of a key all come first, or last.)
+    private void Next<T, TBefore>(T* values, int* groups, int from, int to, long number, int lefts) where T : unmanaged, IBinaryInteger<T> where TBefore : struct, NearestRows.IBelow<T>
+    {
+        T* wanted = (T*)_values.Pointer;
+        long* found = _found.Pointer;
+        int row = from, left = _next;
+        for (; left < lefts; left++)
+        {
+            T want = wanted[left];
+            while (row < to && (groups[row] < 0 || TBefore.Is(values[row], want))) row++;
+            if (row == to) break;
+            found[left] = number + row;
+        }
+        _next = left;
+    }
+
     /// <summary>No right row follows.</summary>
     public void Finish()
     {
         int* of = _groups.Pointer;
         long* last = Last, found = _found.Pointer;
         while (_run < _runs) FinishRun();
-        for (int left = _next; left < _left; left++) found[left] = last[of[left]];
+        for (int left = _next; left < _left; left++) found[left] = next ? NotHere : last[of[left]];
         _next = _left;
         _open.Grow(_left, 0);
         int* open = _open.Pointer;

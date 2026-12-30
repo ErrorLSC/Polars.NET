@@ -27,6 +27,10 @@ namespace Kaminari.Inazuma.Execution;
 /// keys a thread goes through stretches with stays from one to the next, and a key is told the number it has here once for each. The batches those rows lie in are held, and once they hold too much the rows are copied together.
 /// </para>
 /// <para>
+/// A join that asks for the first right row from the left one on (<see cref="NearestKeys.Next"/>: a day's demand by the next delivery) needs nothing of the stretches before: a stretch is given
+/// the right row that follows its own besides, and a left row without a match in those has none.
+/// </para>
+/// <para>
 /// Where the order a side is said to have is false and trusted, the stretches are cut wrongly and other rows are found, none that is not a right row of the
 /// same key; and every stretch takes rows, so the join ends.
 /// </para>
@@ -120,7 +124,7 @@ internal sealed class MergedNearest : IStageEntry
             using (item)
             {
                 if (_stop.IsSet) throw new OperationCanceledException(cancellationToken);
-                _before.Complete(item);
+                if (!_nearest.Next) _before.Complete(item);
                 if (item.Matched(_join.Kind) is { } rows) return new(rows, rows.Rows);
             }
         }
@@ -159,7 +163,7 @@ internal sealed class MergedNearest : IStageEntry
                 Run run = _window[0];
                 if (limit == 0) limit = MostRight(run.Batch);
                 int most = (int)Math.Min(int.MaxValue - rows, limit - rows);
-                int to = Reaches(run, run.To - 1) ? run.To : run.Batch.Keys.Reach(run.From, left.Keys, end - 1, _join.Order, behindTies: _nearest.AllowEqual);
+                int to = Reaches(run, run.To - 1) ? run.To : run.Batch.Keys.Reach(run.From, left.Keys, end - 1, _join.Order, behindTies: _nearest.PassesEqual);
                 bool all = to == run.To, many = to - run.From >= most;
                 if (many) to = run.From + most;
                 if (to > run.From)
@@ -186,9 +190,15 @@ internal sealed class MergedNearest : IStageEntry
                 if (!all && !many) break;
             }
             _anyRight |= taken.Count > 0;
-            if (_rightEnded && !_anyRight && _window.Count == 0 && _join.Kind is MergeKind.Inner or MergeKind.Semi)
+            if (_nearest.Next && _window is [var (behind, at, _), ..])
             {
-                // No right row at all: no left one comes out.
+                // The row that follows, which stays the next stretch's as well.
+                behind.Hold();
+                taken.Add(new(behind, at, at + 1));
+            }
+            if (_rightEnded && (_nearest.Next ? taken.Count == 0 : !_anyRight) && _window.Count == 0 && _join.Kind is MergeKind.Inner or MergeKind.Semi)
+            {
+                // No right row at all, or none from here on: no left one comes out.
                 HeldBatch.Release(ref _lefts);
                 _leftEnded = true;
                 return null;
@@ -200,7 +210,7 @@ internal sealed class MergedNearest : IStageEntry
             return item;
 
             // Whether a right row comes up to the last of the left ones.
-            bool Reaches(Run run, int row) => run.Batch.Keys.Compare(row, left.Keys, end - 1, _join.Order) < (_nearest.AllowEqual ? 1 : 0);
+            bool Reaches(Run run, int row) => run.Batch.Keys.Compare(row, left.Keys, end - 1, _join.Order) < (_nearest.PassesEqual ? 1 : 0);
         }
         catch (Exception e)
         {
@@ -305,7 +315,7 @@ internal sealed class MergedNearest : IStageEntry
         public void Go()
         {
             NearestKeys nearest = join._nearest;
-            Latest = join._idle.TryTake(out LatestRows? idle) ? idle : new(nearest.Types, join._value, nearest.AllowEqual, join._join.Order, nearest.Together);
+            Latest = join._idle.TryTake(out LatestRows? idle) ? idle : new(nearest.Types, join._value, nearest.AllowEqual, join._join.Order, nearest.Together, nearest.Next);
             Latest.Begin(rows, left.Lead, first);
             using BlockScratch scratch = new();
             ColumnBlock[] keys = new ColumnBlock[nearest.Types.Length];
