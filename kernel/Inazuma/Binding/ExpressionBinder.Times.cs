@@ -18,21 +18,21 @@ internal sealed partial class ExpressionBinder
         switch (e)
         {
             case ScalarExpr.Function { func.IsDtYear: true, args: [var time], returnType: LogicalType.Arrow { arrowType: Int32Type } } when TypeOf(time) is { } type && TemporalBlocks.HasYears(type):
-                return Mapped(e, time, Int32Type.Default, node, (target, input) => new YearStep(target, input, type));
+                return Mapped(e, time, Int32Type.Default, node, (in block, scratch) => TemporalBlocks.Years(block, type, scratch));
             case ScalarExpr.Function { func: var f, args: [var time] } when PartOf(f) is { } part && TypeOf(time) is { } type && TemporalBlocks.HasPart(type, part)
                 && TypeOf(e) is (Int8Type or Int16Type or Int32Type) and var counted && !(part == DatePart.OrdinalDay && counted is Int8Type):
-                return Mapped(e, time, counted, node, (target, input) => new DatePartStep(target, input, type, part, StorageTypes.Of(counted)));
+                return Mapped(e, time, counted, node, (in block, scratch) => TemporalBlocks.Parts(block, type, part, StorageTypes.Of(counted), scratch));
             // Guids and UUIDs: the same bytes in two orders.
             case ScalarExpr.Function { func: { IsUuidOfGuid: true } or { IsGuidOfUuid: true } or { IsGuidOrderKey: true }, args: [var guid] } f when TypeOf(guid) is { } own && (own is BinaryType or BinaryViewType || ArrowTypes.IsUuid(own)):
-                return Mapped(e, guid, f.func.IsUuidOfGuid ? UuidType : BinaryViewType.Default, node, static (target, input) => new GuidTurnStep(target, input));
+                return Mapped(e, guid, f.func.IsUuidOfGuid ? UuidType : BinaryViewType.Default, node, TextBlocks.GuidsTurned);
             case ScalarExpr.Function { func: ScalarFunction.GuidText { format: var written }, args: [var guid] } when TypeOf(guid) is BinaryType or BinaryViewType:
-                return Mapped(e, ScalarExprOps.uuidOfGuid(guid), StringViewType.Default, node, (target, input) => new UuidTextStep(target, input, written));
+                return Mapped(e, ScalarExprOps.uuidOfGuid(guid), StringViewType.Default, node, (in block, scratch, memo, wanted) => TextBlocks.UuidsShown(block, written, scratch, memo, wanted));
             case ScalarExpr.Function { func.IsRandomUuid: true }:
                 return Made(e, UuidType, [], static target => new RandomUuidStep(target));
             case ScalarExpr.Function { func.IsRandomNumber: true }:
                 return Made(e, DoubleType.Default, [], static target => new RandomStep(target));
             case ScalarExpr.Function { func.IsDtTime: true, args: [var time] } when TypeOf(time) is TimestampType type && TemporalBlocks.HasYears(type) && TypeOf(e) is Time64Type { Unit: TimeUnit.Nanosecond } ofDay:
-                return Mapped(e, time, ofDay, node, (target, input) => new TimeOfDayStep(target, input, type));
+                return Mapped(e, time, ofDay, node, (in block, scratch) => TemporalBlocks.TimesOfDay(block, type, scratch));
             // A time of day in another unit: its count, multiplied or divided (none is below 0, and a day of nanoseconds fits).
             case ScalarExpr.Cast { targetType: LogicalType.Arrow { arrowType: TimeType to } } c when TypeOf(c.expr) is TimeType from && from.Unit != to.Unit:
             {
@@ -68,11 +68,11 @@ internal sealed partial class ExpressionBinder
             case ScalarExpr.Function { func: ScalarFunction.DtInZone { zone: var name }, args: [var instant], returnType: LogicalType.Arrow { arrowType: TimestampType { Unit: TimeUnit.Microsecond, Timezone: null or "" } wall } }
                 when TypeOf(instant) is TimestampType { Timezone: not (null or "") } && TimeZoneOffsets.For(name) is { } zone:
                 return name == "UTC" ? Bind(ScalarExpr.NewCast(instant, LogicalTypes.Datetime, false), node)
-                    : Mapped(e, ScalarExpr.NewCast(instant, LogicalTypes.DatetimeUtc, false), wall, node, (target, input) => new ZoneStep(target, input, zone, toWall: true));
+                    : Mapped(e, ScalarExpr.NewCast(instant, LogicalTypes.DatetimeUtc, false), wall, node, (in block, scratch) => TemporalBlocks.InZone(block, zone, toWall: true, scratch));
             case ScalarExpr.Function { func: ScalarFunction.DtFromZone { zone: var name }, args: [var time], returnType: LogicalType.Arrow { arrowType: TimestampType { Unit: TimeUnit.Microsecond, Timezone: "UTC" } utc } }
                 when TypeOf(time) is TimestampType { Timezone: null or "" } && TimeZoneOffsets.For(name) is { } zone:
                 return name == "UTC" ? Bind(ScalarExpr.NewCast(time, LogicalTypes.DatetimeUtc, false), node)
-                    : Mapped(e, ScalarExpr.NewCast(time, LogicalTypes.Datetime, false), utc, node, (target, input) => new ZoneStep(target, input, zone, toWall: false));
+                    : Mapped(e, ScalarExpr.NewCast(time, LogicalTypes.Datetime, false), utc, node, (in block, scratch) => TemporalBlocks.InZone(block, zone, toWall: false, scratch));
             // A date is stored as its days, a time as its count: the same values under another type.
             case ScalarExpr.Cast { targetType: LogicalType.Arrow { arrowType: var to } } c when TypeOf(c.expr) is { } from
                 && (from, to) is (Date32Type, Int32Type) or (Int32Type, Date32Type) or (Time32Type, Int32Type) or (Int32Type, Time32Type)
@@ -100,7 +100,7 @@ internal sealed partial class ExpressionBinder
             case ScalarExpr.Function { func: ScalarFunction.StrFTime { format: var written }, args: [var time] } when TypeOf(time) is TimestampType { Timezone: null or "" } shownTime:
             {
                 TemporalFormat format = TemporalFormat.Compile(written, TemporalTarget.Naive);
-                return Mapped(e, time, StringViewType.Default, node, (target, input) => new TimeTextStep(target, input, shownTime.Unit, format));
+                return Mapped(e, time, StringViewType.Default, node, (in block, scratch, memo, wanted) => TextBlocks.TimesShown(block, shownTime.Unit, format, scratch, memo, wanted));
             }
             // .NET's text of a date or a time, where its culture writes it as the invariant one does. (Of a date by a format of dates alone, which its midnight is written by as well.)
             case ScalarExpr.Function { func: ScalarFunction.DtToText { format: var written, culture: var culture }, args: [var time] } when TypeOf(time) is Date32Type or TimestampType { Timezone: null or "" } && IsInvariant(written, culture):
@@ -116,7 +116,7 @@ internal sealed partial class ExpressionBinder
                     return null;
                 }
                 TimeUnit unit = TypeOf(time) is TimestampType stamped ? stamped.Unit : TimeUnit.Microsecond;
-                return Mapped(e, isDate ? ScalarExpr.NewCast(time, LogicalTypes.Datetime, false) : time, StringViewType.Default, node, (target, input) => new TimeTextStep(target, input, unit, format));
+                return Mapped(e, isDate ? ScalarExpr.NewCast(time, LogicalTypes.Datetime, false) : time, StringViewType.Default, node, (in block, scratch, memo, wanted) => TextBlocks.TimesShown(block, unit, format, scratch, memo, wanted));
             }
             // The time between two times, in the unit of both.
             case ScalarExpr.Binary { op.IsSubtract: true } between when TypeOf(between.left) is TimestampType later && TypeOf(between.right) is TimestampType earlier && later.Unit == earlier.Unit:
@@ -127,7 +127,7 @@ internal sealed partial class ExpressionBinder
             case ScalarExpr.Function { func: ScalarFunction.StrPTime { format: var written }, args: [var text] } when IsText(text):
             {
                 TimeReader reader = TimeReader.Compile(written);
-                return Mapped(e, text, ((LogicalType.Arrow)LogicalTypes.Datetime).arrowType, node, (target, input) => new TimeReadStep(target, input, reader));
+                return Mapped(e, text, ((LogicalType.Arrow)LogicalTypes.Datetime).arrowType, node, (in block, scratch, memo, wanted) => TextBlocks.TimesOf(block, reader, scratch, memo, wanted));
             }
             case ScalarExpr.Function { func.IsDtFromParts: true, args: [var year, var month, var day] } when TypeOf(year) is Int32Type && TypeOf(month) is Int32Type && TypeOf(day) is Int32Type:
             {

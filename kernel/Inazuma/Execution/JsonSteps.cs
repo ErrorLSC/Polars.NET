@@ -102,9 +102,3 @@ internal sealed unsafe class JsonListStep(int target, int source, JsonPath path,
         return names ? TextBlocks.JsonNames(texts, path, worker.Scratch, out failed, worker.Wanted) : TextBlocks.JsonLists(texts, path, asked, worker.Scratch, out failed, worker.Wanted);
     }
 }
-
-/// <summary>Whether strings are JSON.</summary>
-internal sealed class IsJsonStep(int target, int input) : RewriteStep(target, input)
-{
-    protected override ColumnBlock Rewrite(in ColumnBlock block, BlockScratch scratch, MapMemo memo, ReadOnlySpan<ulong> wanted) => TextBlocks.AreJson(block, wanted, scratch, memo);
-}

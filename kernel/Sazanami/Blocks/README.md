@@ -111,4 +111,5 @@ A function of one column says what it makes of **one value**; `MapKernel` has th
 5. **It may be asked for an entry no row has.** What costs something visible, or throws, must not be a function of this kind.
 6. In a loop of your own copy the block, what the function holds and the number of rows into locals first, and take no span of a `ReadOnlyMemory` for each row.
 
-What the query engine adds is a step (`kernel/Inazuma/Execution/FunctionSteps.cs`): a `RewriteStep` for what is dear, computed for the selected rows alone, a `MemoStep` for the rest.
+What the query engine adds is a case in its binder (`kernel/Inazuma/Binding/ExpressionBinder.Texts.cs` and those beside it): `Mapped(e, text, type, node, kernel)`, the kernel with a memo and the rows wanted where it is
+dear, with a memo alone where it is not, with neither where a dictionary is no gain.

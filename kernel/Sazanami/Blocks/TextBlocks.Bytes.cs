@@ -4,6 +4,7 @@ using System.Globalization;
 using System.Numerics;
 using System.Security.Cryptography;
 using System.Text.Unicode;
+using Apache.Arrow.Types;
 using Kaminari.Sazanami.Text;
 
 namespace Kaminari.Sazanami.Blocks;
@@ -104,7 +105,20 @@ internal static unsafe partial class TextBlocks
         public (int From, int Length) Of(ReadOnlySpan<byte> text, int row) => (0, Utf8.IsValid(text) ? text.Length : -1);
     }
 
-    /// <summary>Integers stored as <typeparamref name="T"/> in hexadecimal digits without zeros before them, one below 0 as its two's complement in the type's width: .NET's format X, or x.</summary>
+    /// <summary>Integers of <paramref name="type"/> in hexadecimal digits without zeros before them, one below 0 as its two's complement in the type's width: .NET's format X, or x.</summary>
+    public static ColumnBlock HexOf(in ColumnBlock values, IntegerType type, bool upper, BlockScratch scratch, MapMemo? memo = null, ReadOnlySpan<ulong> wanted = default) => type switch
+    {
+        Int8Type => HexOf<sbyte>(values, upper, scratch, memo, wanted),
+        UInt8Type => HexOf<byte>(values, upper, scratch, memo, wanted),
+        Int16Type => HexOf<short>(values, upper, scratch, memo, wanted),
+        UInt16Type => HexOf<ushort>(values, upper, scratch, memo, wanted),
+        Int32Type => HexOf<int>(values, upper, scratch, memo, wanted),
+        UInt32Type => HexOf<uint>(values, upper, scratch, memo, wanted),
+        Int64Type => HexOf<long>(values, upper, scratch, memo, wanted),
+        _ => HexOf<ulong>(values, upper, scratch, memo, wanted),
+    };
+
+    /// <summary>The same of integers stored as <typeparamref name="T"/>.</summary>
     public static ColumnBlock HexOf<T>(in ColumnBlock values, bool upper, BlockScratch scratch, MapMemo? memo = null, ReadOnlySpan<ulong> wanted = default) where T : unmanaged, IBinaryInteger<T> =>
         Shown<T, IntegerHex<T>>(values, new(upper), scratch, memo, wanted);
 

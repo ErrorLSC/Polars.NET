@@ -26,7 +26,8 @@ public sealed class DearTextTests(SqlFunctionTests.SqlData tables) : IClassFixtu
         List<object?[]> expected = SqlOracle.DuckDbRows(tables.Directory, Text(2));
         Assert.Equal(100, expected.Count);
         Assert.Null(SqlOracle.Difference(expected, RecursiveQueryTests.Rows(tables.Catalog, Text(2), 1)));
-        Soon(10, () => Assert.True(SqlOracle.Difference(expected, RecursiveQueryTests.Rows(tables.Catalog, Text(40), 2)) is null, what)); // (2^40 ways)
+        // (2^40 ways; of a second alone, a Debug build among all the other tests took up to 11 for the correlated ones.)
+        Soon(30, () => Assert.True(SqlOracle.Difference(expected, RecursiveQueryTests.Rows(tables.Catalog, Text(40), 2)) is null, what));
     }
 
     /// <summary>What a text of thousands of parts takes to plan and run: four times as many took seconds each, sixteen times as long.</summary>

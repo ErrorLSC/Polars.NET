@@ -16,7 +16,7 @@ internal sealed partial class ExpressionBinder
         {
             case ScalarExpr.Binary { op.IsFloorDivide: true, right: ScalarExpr.Literal divisor } divided when Whole(divisor) is { } by and > 1 && TypeOf(divided.left) is (Int64Type or Int32Type) and { } whole
                 && TypeOf(divisor) is { } same && ValueTypes.Same(whole, same):
-                return Mapped(e, divided.left, whole, node, (target, input) => new FloorDivideStep(target, input, by, whole is Int64Type));
+                return Mapped(e, divided.left, whole, node, (in block, scratch) => whole is Int64Type ? BlockKernels.FloorDivide<long>(block, by, scratch) : BlockKernels.FloorDivide<int>(block, by, scratch));
             // The whole number at or below a quotient of integers: the quotient towards zero, one less where something is left over and the signs differ.
             case ScalarExpr.Binary { op.IsFloorDivide: true } divided when TypeOf(divided.left) is IntegerType whole && TypeOf(divided.right) is { } by && ValueTypes.Same(whole, by):
             {
@@ -40,12 +40,12 @@ internal sealed partial class ExpressionBinder
                 return Rounded(e, number, digits, mode.IsHalfToEven ? MidpointRounding.ToEven : mode.IsToZero ? MidpointRounding.ToZero : MidpointRounding.AwayFromZero, rounded, node);
             // The logarithms to the bases 2 and 10 have functions of their own, exact where the general one is not (1000 to the base 10).
             case ScalarExpr.Function { func.IsLog: true, args: [var number, ScalarExpr.Literal { value: LiteralValue.Float64 { Item: (2 or 10) and var to } }] } when TypeOf(number) is DoubleType && TypeOf(e) is DoubleType:
-                return Mapped(e, number, DoubleType.Default, node, (target, input) => new MathStep(target, input, DoubleType.Default, to == 2 ? MathFunction.Log2 : MathFunction.Log10));
+                return Mapped(e, number, DoubleType.Default, node, (in block, scratch, memo) => MathBlocks.Map<double>(block, to == 2 ? MathFunction.Log2 : MathFunction.Log10, scratch, memo));
             // A floating sort key as an integer in .NET's order (NaN first, -0.0 as 0.0).
             case ScalarExpr.Function { func.IsFloatOrderKey: true, args: [var number] } when TypeOf(number) is (FloatType or DoubleType) and var ordered && TypeOf(e) is Int64Type:
-                return Mapped(e, number, Int64Type.Default, node, (target, input) => new FloatOrderKeyStep(target, input, ordered));
+                return Mapped(e, number, Int64Type.Default, node, (in block, scratch) => ordered is FloatType ? MathBlocks.OrderKeys<float>(block, scratch) : MathBlocks.OrderKeys<double>(block, scratch));
             case ScalarExpr.Function { func: var f, args: [var number] } when OfOne(f) is { } function && TypeOf(number) is (FloatType or DoubleType) and var floating && ValueTypes.Same(TypeOf(e) ?? NullType.Default, floating):
-                return Mapped(e, number, floating, node, (target, input) => new MathStep(target, input, floating, function));
+                return Mapped(e, number, floating, node, (in block, scratch, memo) => floating is FloatType ? MathBlocks.Map<float>(block, function, scratch, memo) : MathBlocks.Map<double>(block, function, scratch, memo));
             case ScalarExpr.Function { func: var f, args: [var first, var second] } when OfTwo(f) is { } function && TypeOf(first) is (FloatType or DoubleType) and var floating
                 && ValueTypes.Same(TypeOf(second) ?? NullType.Default, floating) && ValueTypes.Same(TypeOf(e) ?? NullType.Default, floating):
             {
@@ -66,8 +66,7 @@ internal sealed partial class ExpressionBinder
                 return Made(e, moved, [x, by], target => new ShiftStep(target, x, by, StorageTypes.Of(moved), f.func.IsBitLeftShift));
             }
             case ScalarExpr.Function { func: { IsBitwiseCountOnes: true } or { IsBitwiseLeadingZeros: true } or { IsBitwiseTrailingZeros: true }, args: [var bits] } f when TypeOf(bits) is IntegerType of && TypeOf(e) is UInt32Type:
-                return Mapped(e, bits, UInt32Type.Default, node, (target, input) => new BitCountStep(target, input, StorageTypes.Of(of),
-                    f.func.IsBitwiseCountOnes ? BitCount.Ones : f.func.IsBitwiseLeadingZeros ? BitCount.LeadingZeros : BitCount.TrailingZeros));
+                return Mapped(e, bits, UInt32Type.Default, node, (in block, scratch) => BitBlocks.Counted(block, StorageTypes.Of(of), f.func.IsBitwiseCountOnes ? BitCount.Ones : f.func.IsBitwiseLeadingZeros ? BitCount.LeadingZeros : BitCount.TrailingZeros, scratch));
             default:
                 return null;
         }

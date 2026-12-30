@@ -91,7 +91,7 @@ internal sealed partial class ExpressionBinder
                 return input == None ? None : Failing(e, s_texts, [input], true, true, 0, node, (target, active, shown) => new JsonListStep(target, input, JsonPath.Parse(path), names: false, AskedBy(reading), active!, shown));
             }
             case ScalarExpr.Function { func.IsJsonValid: true, args: [var text] } when IsText(text):
-                return Mapped(e, text, BooleanType.Default, node, static (target, input) => new IsJsonStep(target, input));
+                return Mapped(e, text, BooleanType.Default, node, static (in block, scratch, memo, wanted) => TextBlocks.AreJson(block, wanted, scratch, memo));
             default:
                 return null;
         }
@@ -190,7 +190,7 @@ internal sealed partial class ExpressionBinder
                 return Bind(number, node);
             // As many places as .NET rounds to.
             case FloatType or DoubleType when digits <= (type is FloatType ? 6 : 15):
-                return Mapped(e, number, type, node, (target, input) => new RoundStep(target, input, type, (int)digits, mode));
+                return Mapped(e, number, type, node, (in block, scratch) => type is FloatType ? BlockKernels.Round<float>(block, (int)digits, mode, scratch) : BlockKernels.Round<double>(block, (int)digits, mode, scratch));
             case Decimal128Type { Scale: >= 0 } decimals when TypeOf(number) is Decimal128Type:
             {
                 int input = Bind(number, node);
@@ -205,6 +205,17 @@ internal sealed partial class ExpressionBinder
         }
     }
 
+    /// <summary>The register of what a function makes of the values of one operand, each by itself.</summary>
+    private int Mapped(ScalarExpr e, ScalarExpr operand, IArrowType type, string node, Mapping function) =>
+        Mapped(e, operand, type, node, (target, input) => new MappedStep(target, input, function));
+
+    private int Mapped(ScalarExpr e, ScalarExpr operand, IArrowType type, string node, MemoMapping function, bool asksEntries = true) =>
+        Mapped(e, operand, type, node, (target, input) => new MemoMappedStep(target, input, function, asksEntries));
+
+    private int Mapped(ScalarExpr e, ScalarExpr operand, IArrowType type, string node, WantedMapping function) =>
+        Mapped(e, operand, type, node, (target, input) => new WantedMappedStep(target, input, function));
+
+    /// <summary>The same by a step of its own.</summary>
     private int Mapped(ScalarExpr e, ScalarExpr operand, IArrowType type, string node, Func<int, int, Step> step)
     {
         int input = Bind(operand, node);

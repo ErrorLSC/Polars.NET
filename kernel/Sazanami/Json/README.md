@@ -14,6 +14,7 @@ writing a JSON tokenizer, a field-by-field document reader or a string unescaper
 | A document's fields read by name (table metadata, catalog responses, statistics), nothing copied | `JsonFields` (`Names`, `Object` / `TryObject`, `Root`, `Collect`, `Member`, `IndexOfName`, `Items`, `Members`, `Values`, `String`, `Utf8`, `Int64`, `Int32`, `Double`, `Single`, `Boolean`, `Text`, `WriteRaw`) over `JsonSlot`s |
 | JSON text held in a string, read as UTF-8 (on the stack when short, else in native memory) | `JsonFields.ReadText` |
 | One value out of a JSON text by a path (`$.a[0]`), the text checked to its end, no exception for one that is no JSON | `JsonPath` (`Parse`, `TryFind`) |
+| The values of several such paths in one pass over the text | `JsonPaths` (`TryFind`) |
 | Whether a text is JSON; the end of a value, without an exception; what is wrong with a text | `JsonScan` (`IsValid`, `Value`, `Nested`, `Failure`) |
 | Where a document of one top-level array can be cut between elements, in order or in parallel | `JsonArrayScanner` (`Scan`, `Summarize`, `Resume`, `EscapedAfter`) |
 | Where a run of plain string bytes stops; a string's content unescaped into UTF-8; a byte escaped for writing (`\u00xx` in either case) | `JsonStrings` (`Stop`, `StopNarrow`, `Unescape`, `Escape`) |

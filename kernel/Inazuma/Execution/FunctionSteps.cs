@@ -18,37 +18,6 @@ internal abstract class MappingStep(int target, int input) : Step
     protected abstract ColumnBlock Map(in ColumnBlock block, BlockScratch scratch);
 }
 
-/// <summary>The year of dates or times of <paramref name="type"/>.</summary>
-internal sealed class YearStep(int target, int input, IArrowType type) : MappingStep(target, input)
-{
-    protected override ColumnBlock Map(in ColumnBlock block, BlockScratch scratch) => TemporalBlocks.Years(block, type, scratch);
-}
-
-/// <summary>The whole numbers at or below the quotients of integers, of 64 bits or 32, by a constant above 1.</summary>
-internal sealed class FloorDivideStep(int target, int input, long divisor, bool isLong) : MappingStep(target, input)
-{
-    protected override ColumnBlock Map(in ColumnBlock block, BlockScratch scratch) =>
-        isLong ? BlockKernels.FloorDivide<long>(block, divisor, scratch) : BlockKernels.FloorDivide<int>(block, divisor, scratch);
-}
-
-/// <summary>A part of dates or times of <paramref name="type"/>, as integers of <paramref name="storage"/>.</summary>
-internal sealed class DatePartStep(int target, int input, IArrowType type, DatePart part, StorageType storage) : MappingStep(target, input)
-{
-    protected override ColumnBlock Map(in ColumnBlock block, BlockScratch scratch) => TemporalBlocks.Parts(block, type, part, storage, scratch);
-}
-
-/// <summary>The times of day, in nanoseconds, of times of <paramref name="type"/>.</summary>
-internal sealed class TimeOfDayStep(int target, int input, TimestampType type) : MappingStep(target, input)
-{
-    protected override ColumnBlock Map(in ColumnBlock block, BlockScratch scratch) => TemporalBlocks.TimesOfDay(block, type, scratch);
-}
-
-/// <summary>Instants as the wall clock of a zone, or its times as instants, both in microseconds.</summary>
-internal sealed class ZoneStep(int target, int input, TimeZoneOffsets zone, bool toWall) : MappingStep(target, input)
-{
-    protected override ColumnBlock Map(in ColumnBlock block, BlockScratch scratch) => TemporalBlocks.InZone(block, zone, toWall, scratch);
-}
-
 /// <summary>Dates so many months later.</summary>
 internal sealed class OffsetMonthsStep(int target, int dates, int months) : Step
 {
@@ -71,48 +40,12 @@ internal sealed class SameStorageStep(int target, int input) : Step
     public override void Run(Worker worker) => worker.Registers[target] = worker.Registers[input];
 }
 
-/// <summary><paramref name="count"/> characters of strings after the first <paramref name="start"/>.</summary>
-internal sealed class SubstringStep(int target, int input, long start, long count) : MemoStep(target, input)
-{
-    public override bool AsksEntries => false;
-
-    protected override ColumnBlock Map(in ColumnBlock block, BlockScratch scratch, MapMemo? memo) => TextBlocks.Substring(block, start, count, scratch, memo);
-}
-
-/// <summary>Strings in the case <paramref name="to"/>.</summary>
-internal sealed class CaseStep(int target, int input, TextCase to) : RewriteStep(target, input)
-{
-    protected override ColumnBlock Rewrite(in ColumnBlock block, BlockScratch scratch, MapMemo memo, ReadOnlySpan<ulong> wanted) => TextBlocks.Cased(block, to, scratch, memo, wanted);
-}
-
 /// <summary>Strings without the characters of <paramref name="characters"/> (null: white space) at their start, their end or both.</summary>
 internal sealed class StripStep(int target, int input, string? characters, bool atStart, bool atEnd) : MemoStep(target, input)
 {
     private readonly TextBlocks.StripSet _characters = new(characters);
 
     protected override ColumnBlock Map(in ColumnBlock block, BlockScratch scratch, MapMemo? memo) => TextBlocks.Stripped(block, _characters, atStart, atEnd, scratch, memo);
-}
-
-/// <summary>The characters of strings, or their <paramref name="bytes"/>, counted.</summary>
-internal sealed class TextLengthStep(int target, int input, bool bytes) : MemoStep(target, input)
-{
-    public override bool AsksEntries => false;
-
-    protected override ColumnBlock Map(in ColumnBlock block, BlockScratch scratch, MapMemo? memo) => TextBlocks.Lengths(block, bytes, scratch, memo);
-}
-
-/// <summary>Where the first <paramref name="search"/> (UTF-8) of strings starts, in characters from 1.</summary>
-internal sealed class PositionStep(int target, int input, byte[] search) : MemoStep(target, input)
-{
-    public override bool AsksEntries => false;
-
-    protected override ColumnBlock Map(in ColumnBlock block, BlockScratch scratch, MapMemo? memo) => TextBlocks.Positions(block, search, scratch, memo);
-}
-
-/// <summary>The <paramref name="number"/>-th part of strings between <paramref name="separator"/>s (UTF-8).</summary>
-internal sealed class SplitPartStep(int target, int input, byte[] separator, long number) : MemoStep(target, input)
-{
-    protected override ColumnBlock Map(in ColumnBlock block, BlockScratch scratch, MapMemo? memo) => TextBlocks.SplitParts(block, separator, number, scratch, memo);
 }
 
 /// <summary>A string made of each string of a register, the long ones in a room of the step's own.</summary>
@@ -150,10 +83,33 @@ internal abstract class MemoStep(int target, int input) : Step
     protected abstract ColumnBlock Map(in ColumnBlock block, BlockScratch scratch, MapMemo? memo);
 }
 
-/// <summary>Strings with every <paramref name="search"/> replaced by <paramref name="replacement"/> (UTF-8, no pattern).</summary>
-internal sealed class ReplaceStep(int target, int input, byte[] search, byte[] replacement) : RewriteStep(target, input)
+/// <summary>What a function makes of the values of one register; null where they are.</summary>
+internal delegate ColumnBlock Mapping(in ColumnBlock block, BlockScratch scratch);
+
+/// <summary>The same by a function that <see cref="MapKernel"/> runs: a dictionary's entries once, kept in the memo where there is one.</summary>
+internal delegate ColumnBlock MemoMapping(in ColumnBlock block, BlockScratch scratch, MapMemo? memo);
+
+/// <summary>The same where it is dear: for the rows wanted alone.</summary>
+internal delegate ColumnBlock WantedMapping(in ColumnBlock block, BlockScratch scratch, MapMemo? memo, ReadOnlySpan<ulong> wanted);
+
+/// <summary>What <paramref name="function"/> makes of the values of a register.</summary>
+internal sealed class MappedStep(int target, int input, Mapping function) : MappingStep(target, input)
 {
-    protected override ColumnBlock Rewrite(in ColumnBlock block, BlockScratch scratch, MapMemo memo, ReadOnlySpan<ulong> wanted) => TextBlocks.Replaced(block, search, replacement, scratch, memo, wanted);
+    protected override ColumnBlock Map(in ColumnBlock block, BlockScratch scratch) => function(block, scratch);
+}
+
+/// <summary>The same; <paramref name="asksEntries"/>: whether it is dear enough for the reader to keep dictionaries for its sake (<see cref="Step.AsksEntries"/>).</summary>
+internal sealed class MemoMappedStep(int target, int input, MemoMapping function, bool asksEntries) : MemoStep(target, input)
+{
+    public override bool AsksEntries => asksEntries;
+
+    protected override ColumnBlock Map(in ColumnBlock block, BlockScratch scratch, MapMemo? memo) => function(block, scratch, memo);
+}
+
+/// <summary>The same for the rows wanted.</summary>
+internal sealed class WantedMappedStep(int target, int input, WantedMapping function) : RewriteStep(target, input)
+{
+    protected override ColumnBlock Rewrite(in ColumnBlock block, BlockScratch scratch, MapMemo memo, ReadOnlySpan<ulong> wanted) => function(block, scratch, memo, wanted);
 }
 
 /// <summary>The strings of one register looked for in those of another.</summary>
@@ -199,68 +155,6 @@ internal sealed class TranslateStep(int target, int input, string from, string t
     private readonly TextBlocks.Translation _characters = new(from, to);
 
     protected override ColumnBlock Rewrite(in ColumnBlock block, BlockScratch scratch, MapMemo memo, ReadOnlySpan<ulong> wanted) => TextBlocks.Translated(block, _characters, scratch, memo, wanted);
-}
-
-/// <summary>The numbers of the first characters of strings, or the characters of numbers (<paramref name="toText"/>).</summary>
-internal sealed class CodePointStep(int target, int input, bool toText) : MemoStep(target, input)
-{
-    public override bool AsksEntries => false;
-
-    protected override ColumnBlock Map(in ColumnBlock block, BlockScratch scratch, MapMemo? memo) => toText ? TextBlocks.OfCodePoints(block, scratch, memo) : TextBlocks.CodePoints(block, scratch, memo);
-}
-
-/// <summary>The digests of binaries.</summary>
-internal sealed class DigestStep(int target, int input, DigestKind kind) : RewriteStep(target, input)
-{
-    protected override ColumnBlock Rewrite(in ColumnBlock block, BlockScratch scratch, MapMemo memo, ReadOnlySpan<ulong> wanted) => TextBlocks.Digested(block, kind, scratch, memo, wanted);
-}
-
-/// <summary>The bytes of binaries as text.</summary>
-internal sealed class BytesTextStep(int target, int input, BytesText form) : RewriteStep(target, input)
-{
-    protected override ColumnBlock Rewrite(in ColumnBlock block, BlockScratch scratch, MapMemo memo, ReadOnlySpan<ulong> wanted) => TextBlocks.BytesShown(block, form, scratch, memo, wanted);
-}
-
-/// <summary>The bytes strings say in hexadecimal digits or in Base64, null where one says none.</summary>
-internal sealed class BytesReadStep(int target, int input, bool isBase64) : RewriteStep(target, input)
-{
-    protected override ColumnBlock Rewrite(in ColumnBlock block, BlockScratch scratch, MapMemo memo, ReadOnlySpan<ulong> wanted) => TextBlocks.BytesRead(block, isBase64, scratch, memo, wanted);
-}
-
-/// <summary>The texts binaries are in UTF-8, null where one is none.</summary>
-internal sealed class TextOfBytesStep(int target, int input) : MemoStep(target, input)
-{
-    public override bool AsksEntries => false;
-
-    protected override ColumnBlock Map(in ColumnBlock block, BlockScratch scratch, MapMemo? memo) => TextBlocks.TextsOfBytes(block, scratch, memo);
-}
-
-/// <summary>Integers of <paramref name="storage"/> in hexadecimal digits.</summary>
-internal sealed class IntegerHexStep(int target, int input, StorageType storage, bool upper) : RewriteStep(target, input)
-{
-    protected override ColumnBlock Rewrite(in ColumnBlock block, BlockScratch scratch, MapMemo memo, ReadOnlySpan<ulong> wanted) => storage switch
-    {
-        StorageType.Int8 => TextBlocks.HexOf<sbyte>(block, upper, scratch, memo, wanted),
-        StorageType.UInt8 => TextBlocks.HexOf<byte>(block, upper, scratch, memo, wanted),
-        StorageType.Int16 => TextBlocks.HexOf<short>(block, upper, scratch, memo, wanted),
-        StorageType.UInt16 => TextBlocks.HexOf<ushort>(block, upper, scratch, memo, wanted),
-        StorageType.Int32 => TextBlocks.HexOf<int>(block, upper, scratch, memo, wanted),
-        StorageType.UInt32 => TextBlocks.HexOf<uint>(block, upper, scratch, memo, wanted),
-        StorageType.Int64 => TextBlocks.HexOf<long>(block, upper, scratch, memo, wanted),
-        _ => TextBlocks.HexOf<ulong>(block, upper, scratch, memo, wanted),
-    };
-}
-
-/// <summary>Strings in title case.</summary>
-internal sealed class TitleStep(int target, int input) : RewriteStep(target, input)
-{
-    protected override ColumnBlock Rewrite(in ColumnBlock block, BlockScratch scratch, MapMemo memo, ReadOnlySpan<ulong> wanted) => TextBlocks.Titled(block, scratch, memo, wanted);
-}
-
-/// <summary>The edit distances of strings from <paramref name="other"/> (UTF-8).</summary>
-internal sealed class DistanceStep(int target, int input, byte[] other) : RewriteStep(target, input)
-{
-    protected override ColumnBlock Rewrite(in ColumnBlock block, BlockScratch scratch, MapMemo memo, ReadOnlySpan<ulong> wanted) => TextBlocks.Distances(block, other, scratch, memo, wanted);
 }
 
 /// <summary>The edit distances of the strings of two registers.</summary>
@@ -349,42 +243,6 @@ internal sealed class IsNormalizedStep(int target, int input, NormalizationForm 
         worker.Registers[target] = TextBlocks.AreNormalized(worker.Registers[input], worker.State(this, static (step, _) => new TextBlocks.NormalizeWork(new TextNormalizer(((IsNormalizedStep)step).Form))), worker.Wanted, worker.Scratch);
 }
 
-/// <summary>Strings with their characters in the opposite order.</summary>
-internal sealed class ReverseStep(int target, int input) : RewriteStep(target, input)
-{
-    protected override ColumnBlock Rewrite(in ColumnBlock block, BlockScratch scratch, MapMemo memo, ReadOnlySpan<ulong> wanted) => TextBlocks.Reversed(block, scratch, memo, wanted);
-}
-
-/// <summary>The first <paramref name="most"/> characters of strings (all of them below 0), filled up to <paramref name="width"/> characters with <paramref name="fill"/> (one character in UTF-8).</summary>
-internal sealed class FillStep(int target, int input, int most, int width, TextAlign align, byte[] fill) : RewriteStep(target, input)
-{
-    protected override ColumnBlock Rewrite(in ColumnBlock block, BlockScratch scratch, MapMemo memo, ReadOnlySpan<ulong> wanted) => TextBlocks.Filled(block, most, width, align, fill, scratch, memo, wanted);
-}
-
-/// <summary>Numbers of <paramref name="type"/> as text by a format.</summary>
-internal sealed class FormatStep(int target, int input, IArrowType type, NumberFormat format) : RewriteStep(target, input)
-{
-    protected override ColumnBlock Rewrite(in ColumnBlock block, BlockScratch scratch, MapMemo memo, ReadOnlySpan<ulong> wanted) => TextBlocks.NumbersFormed(block, type, format, scratch, memo, wanted);
-}
-
-/// <summary>Values of <paramref name="type"/> as text.</summary>
-internal sealed class TextOfStep(int target, int input, IArrowType type) : RewriteStep(target, input)
-{
-    protected override ColumnBlock Rewrite(in ColumnBlock block, BlockScratch scratch, MapMemo memo, ReadOnlySpan<ulong> wanted) => TextBlocks.Shown(block, type, scratch, memo, wanted);
-}
-
-/// <summary>Guids as UUIDs, and UUIDs as Guids (<see cref="TextBlocks.GuidsTurned"/>).</summary>
-internal sealed class GuidTurnStep(int target, int input) : RewriteStep(target, input)
-{
-    protected override ColumnBlock Rewrite(in ColumnBlock block, BlockScratch scratch, MapMemo memo, ReadOnlySpan<ulong> wanted) => TextBlocks.GuidsTurned(block, scratch, memo, wanted);
-}
-
-/// <summary>UUIDs as text, in one of .NET's formats of a Guid.</summary>
-internal sealed class UuidTextStep(int target, int input, char format) : RewriteStep(target, input)
-{
-    protected override ColumnBlock Rewrite(in ColumnBlock block, BlockScratch scratch, MapMemo memo, ReadOnlySpan<ulong> wanted) => TextBlocks.UuidsShown(block, format, scratch, memo, wanted);
-}
-
 /// <summary>A random UUID for each row.</summary>
 internal sealed class RandomUuidStep(int target) : Step
 {
@@ -403,18 +261,6 @@ internal sealed class RandomStep(int target) : Step
     public override int Writes => target;
 
     public override void Run(Worker worker) => worker.Registers[target] = MathBlocks.Random(worker.Length, worker.Scratch);
-}
-
-/// <summary>Times of <paramref name="unit"/> as text, by a format.</summary>
-internal sealed class TimeTextStep(int target, int input, TimeUnit unit, TemporalFormat format) : RewriteStep(target, input)
-{
-    protected override ColumnBlock Rewrite(in ColumnBlock block, BlockScratch scratch, MapMemo memo, ReadOnlySpan<ulong> wanted) => TextBlocks.TimesShown(block, unit, format, scratch, memo, wanted);
-}
-
-/// <summary>The times strings say by a format, null where one says none.</summary>
-internal sealed class TimeReadStep(int target, int input, TimeReader reader) : RewriteStep(target, input)
-{
-    protected override ColumnBlock Rewrite(in ColumnBlock block, BlockScratch scratch, MapMemo memo, ReadOnlySpan<ulong> wanted) => TextBlocks.TimesOf(block, reader, scratch, memo, wanted);
 }
 
 /// <summary>The dates of years, months and days.</summary>
@@ -436,27 +282,6 @@ internal sealed class ConcatStep(int target, int[] inputs) : Step
 
     public override void Run(Worker worker) =>
         worker.Registers[target] = TextBlocks.Concat(worker.Gather(inputs), worker.Length, worker.Scratch, worker.State(this, static () => new TextRoom()));
-}
-
-/// <summary>Floating values of <paramref name="type"/> rounded to <paramref name="digits"/> places, as .NET does.</summary>
-internal sealed class RoundStep(int target, int input, IArrowType type, int digits, MidpointRounding mode) : MappingStep(target, input)
-{
-    protected override ColumnBlock Map(in ColumnBlock block, BlockScratch scratch) =>
-        type is FloatType ? BlockKernels.Round<float>(block, digits, mode, scratch) : BlockKernels.Round<double>(block, digits, mode, scratch);
-}
-
-/// <summary>A function of floating numbers of <paramref name="type"/>.</summary>
-internal sealed class MathStep(int target, int input, IArrowType type, MathFunction function) : MemoStep(target, input)
-{
-    protected override ColumnBlock Map(in ColumnBlock block, BlockScratch scratch, MapMemo? memo) =>
-        type is FloatType ? MathBlocks.Map<float>(block, function, scratch, memo) : MathBlocks.Map<double>(block, function, scratch, memo);
-}
-
-/// <summary>The keys by which floating numbers of <paramref name="type"/> are in .NET's order (<see cref="MathBlocks.OrderKeys"/>).</summary>
-internal sealed class FloatOrderKeyStep(int target, int input, IArrowType type) : MappingStep(target, input)
-{
-    protected override ColumnBlock Map(in ColumnBlock block, BlockScratch scratch) =>
-        type is FloatType ? MathBlocks.OrderKeys<float>(block, scratch) : MathBlocks.OrderKeys<double>(block, scratch);
 }
 
 /// <summary>A function of two floating numbers of <paramref name="type"/>.</summary>
@@ -481,12 +306,6 @@ internal sealed class ShiftStep(int target, int input, int counts, StorageType s
     public override int Writes => target;
 
     public override void Run(Worker worker) => worker.Registers[target] = BitBlocks.Shifted(worker.Registers[input], worker.Registers[counts], storage, left, worker.Scratch);
-}
-
-/// <summary>How many bits of integers of <paramref name="storage"/> are the <paramref name="counted"/> ones.</summary>
-internal sealed class BitCountStep(int target, int input, StorageType storage, BitCount counted) : MappingStep(target, input)
-{
-    protected override ColumnBlock Map(in ColumnBlock block, BlockScratch scratch) => BitBlocks.Counted(block, storage, counted, scratch);
 }
 
 /// <summary>The whole part of floating numbers of <paramref name="from"/> as integers of <paramref name="type"/>, the nearest it has for one beyond its range and 0 for a NaN, as .NET converts them.</summary>
