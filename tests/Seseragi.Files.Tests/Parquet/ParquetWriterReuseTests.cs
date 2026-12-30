@@ -36,7 +36,7 @@ public sealed class ParquetWriterReuseTests
     private static byte[] Write(RecordBatch batch, ParquetWriteOptions options)
     {
         var stream = new MemoryStream();
-        using (var writer = ParquetWriter.Create(stream, batch.Schema, options with { LeaveOpen = true }))
+        using (var writer = ParquetWriter.Create(stream, batch.Schema, options, leaveOpen: true))
         {
             writer.Write(batch);
             writer.Complete();

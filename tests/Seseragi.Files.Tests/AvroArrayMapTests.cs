@@ -122,7 +122,7 @@ public class AvroArrayMapTests
 
         var ms = new MemoryStream();
         string written;
-        await using (var writer = AvroWriter.Create(ms, schema, new() { LeaveOpen = true }))
+        await using (var writer = AvroWriter.Create(ms, schema, leaveOpen: true))
         {
             written = writer.WriterSchemaJson;
             await writer.WriteAsync(batch.Slice(1, 4));

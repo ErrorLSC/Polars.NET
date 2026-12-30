@@ -30,6 +30,8 @@ public sealed class IpcWriter : IDisposable, IAsyncDisposable, IBatchWriter
 
     private readonly Stream _stream;
     private readonly IpcWriteOptions _options;
+    private readonly bool _leaveOpen;
+    private readonly BatchOwnership _ownership;
     private readonly IpcMessageEncoder _encoder;
     private readonly List<IpcBlock> _dictionaryBlocks = [];
     private readonly List<IpcBlock> _batchBlocks = [];
@@ -60,9 +62,12 @@ public sealed class IpcWriter : IDisposable, IAsyncDisposable, IBatchWriter
     private Work? _pendingWork;
     private bool _started, _completed, _aborted, _faulted, _disposed;
 
-    private IpcWriter(Stream stream, Schema schema, IpcWriteOptions options)
+    private IpcWriter(Stream stream, Schema schema, IpcWriteOptions options, bool leaveOpen, BatchOwnership ownership)
     {
         options.Validate();
+        BatchWriters.Check(ownership);
+        _leaveOpen = leaveOpen;
+        _ownership = ownership;
         Schema = schema;
         _stream = stream;
         _options = options;
@@ -83,12 +88,18 @@ public sealed class IpcWriter : IDisposable, IAsyncDisposable, IBatchWriter
 
     /// <summary>Creates a writer over a stream (nothing is written before the first batch, or <see cref="Complete"/>).</summary>
     /// <exception cref="NotSupportedException">The schema has a type Arrow IPC cannot hold.</exception>
-    public static IpcWriter Create(Stream stream, Schema schema, IpcWriteOptions? options = null)
+    /// <param name="stream">The stream written to.</param>
+    /// <param name="schema">The columns of the batches.</param>
+    /// <param name="options">How the file is written; null: as the options are by default.</param>
+    /// <param name="leaveOpen">Whether the stream stays open once the writer is disposed.</param>
+    /// <param name="ownership">Who owns the batches: the caller, each compressed before Write returns; or the writer, which takes every batch, compresses several side by side and disposes each once written. The bytes are the same.</param>
+    public static IpcWriter Create(Stream stream, Schema schema, IpcWriteOptions? options = null, bool leaveOpen = false,
+        BatchOwnership ownership = BatchOwnership.Caller)
     {
         ArgumentNullException.ThrowIfNull(stream);
         ArgumentNullException.ThrowIfNull(schema);
         if (!stream.CanWrite) throw new ArgumentException("The stream is not writable.", nameof(stream));
-        return new(stream, schema, options ?? new());
+        return new(stream, schema, options ?? new(), leaveOpen, ownership);
     }
 
     /// <summary>
@@ -96,18 +107,28 @@ public sealed class IpcWriter : IDisposable, IAsyncDisposable, IBatchWriter
     /// <see cref="Complete"/>. A compressed batch is written once compressed whole (the output cannot be written back into).
     /// </summary>
     /// <exception cref="NotSupportedException">The schema has a type Arrow IPC cannot hold.</exception>
-    public static IpcWriter Create(IBufferWriter<byte> output, Schema schema, IpcWriteOptions? options = null) =>
-        Create(BufferWriterStream.Over(output), schema, options);
+    /// <param name="output">The output written to.</param>
+    /// <param name="schema">The columns of the batches.</param>
+    /// <param name="options">How the file is written; null: as the options are by default.</param>
+    /// <param name="ownership">Who owns the batches: the caller, each compressed before Write returns; or the writer, which takes every batch, compresses several side by side and disposes each once written. The bytes are the same.</param>
+    public static IpcWriter Create(IBufferWriter<byte> output, Schema schema, IpcWriteOptions? options = null,
+        BatchOwnership ownership = BatchOwnership.Caller) =>
+        Create(BufferWriterStream.Over(output), schema, options, ownership: ownership);
 
     /// <summary>Creates (or overwrites) a file.</summary>
     /// <exception cref="NotSupportedException">The schema has a type Arrow IPC cannot hold.</exception>
-    public static IpcWriter Create(string path, Schema schema, IpcWriteOptions? options = null)
+    /// <param name="path">The file.</param>
+    /// <param name="schema">The columns of the batches.</param>
+    /// <param name="options">How the file is written; null: as the options are by default.</param>
+    /// <param name="ownership">Who owns the batches: the caller, each compressed before Write returns; or the writer, which takes every batch, compresses several side by side and disposes each once written. The bytes are the same.</param>
+    public static IpcWriter Create(string path, Schema schema, IpcWriteOptions? options = null,
+        BatchOwnership ownership = BatchOwnership.Caller)
     {
         ArgumentNullException.ThrowIfNull(schema);
         var stream = OverwrittenFile.Open(path);
         try
         {
-            return new(stream, schema, (options ?? new()) with { LeaveOpen = false });
+            return new(stream, schema, options ?? new(), leaveOpen: false, ownership);
         }
         catch
         {
@@ -117,15 +138,15 @@ public sealed class IpcWriter : IDisposable, IAsyncDisposable, IBatchWriter
     }
 
     /// <summary>Writes all batches to a stream and completes it. If writing fails, the stream holds what was written so far.</summary>
-    /// <remarks>The batches stay the caller's (unless the options give them to the writer: <see cref="BatchOwnership.Writer"/>): release what a reader reads as it is written with <see cref="RecordBatchSequences.DisposeEach(IEnumerable{RecordBatch})"/>.</remarks>
+    /// <remarks>The batches stay the caller's: release what a reader reads as it is written with <see cref="RecordBatchSequences.DisposeEach(IEnumerable{RecordBatch})"/>.</remarks>
     public static void Write(Stream stream, Schema schema, IEnumerable<RecordBatch> batches, IpcWriteOptions? options = null)
     {
-        using IpcWriter writer = Create(stream, schema, options);
+        using IpcWriter writer = Create(stream, schema, options, leaveOpen: true);
         BatchWriters.WriteAll(writer, batches);
     }
 
     /// <summary>Writes all batches to a file and completes it. If writing fails, the partial file is deleted.</summary>
-    /// <remarks>The batches stay the caller's (unless the options give them to the writer: <see cref="BatchOwnership.Writer"/>): release what a reader reads as it is written with <see cref="RecordBatchSequences.DisposeEach(IEnumerable{RecordBatch})"/>.</remarks>
+    /// <remarks>The batches stay the caller's: release what a reader reads as it is written with <see cref="RecordBatchSequences.DisposeEach(IEnumerable{RecordBatch})"/>.</remarks>
     public static void Write(string path, Schema schema, IEnumerable<RecordBatch> batches, IpcWriteOptions? options = null)
     {
         ArgumentNullException.ThrowIfNull(batches);
@@ -164,7 +185,7 @@ public sealed class IpcWriter : IDisposable, IAsyncDisposable, IBatchWriter
         IpcWriteOptions? options = null)
     {
         ArgumentNullException.ThrowIfNull(rows);
-        using var writer = IpcWriter<T>.Create(stream, options);
+        using var writer = IpcWriter<T>.Create(stream, options, leaveOpen: true);
         try
         {
             writer.WriteRows(rows);
@@ -203,7 +224,7 @@ public sealed class IpcWriter : IDisposable, IAsyncDisposable, IBatchWriter
         IpcWriteOptions? options = null, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(rows);
-        var writer = IpcWriter<T>.Create(stream, options);
+        var writer = IpcWriter<T>.Create(stream, options, leaveOpen: true);
         await using var writerDisposal = writer.ConfigureAwait(false);
         try
         {
@@ -243,7 +264,7 @@ public sealed class IpcWriter : IDisposable, IAsyncDisposable, IBatchWriter
     public static async Task WriteAsync(Stream stream, Schema schema, IAsyncEnumerable<RecordBatch> batches, IpcWriteOptions? options = null,
         CancellationToken cancellationToken = default)
     {
-        IpcWriter writer = Create(stream, schema, options);
+        IpcWriter writer = Create(stream, schema, options, leaveOpen: true);
         await using var writerDisposal = writer.ConfigureAwait(false);
         await BatchWriters.WriteAllAsync(writer, batches, cancellationToken).ConfigureAwait(false);
     }
@@ -311,10 +332,10 @@ public sealed class IpcWriter : IDisposable, IAsyncDisposable, IBatchWriter
         }
         catch
         {
-            if (_options.BatchOwnership == BatchOwnership.Writer) batch.Dispose();
+            if (_ownership == BatchOwnership.Writer) batch.Dispose();
             throw;
         }
-        if (_options.BatchOwnership == BatchOwnership.Writer)
+        if (_ownership == BatchOwnership.Writer)
         {
             await WriteOwnedAsync(batch, metadata, useAsync, ct).ConfigureAwait(false);
             return;
@@ -966,7 +987,7 @@ public sealed class IpcWriter : IDisposable, IAsyncDisposable, IBatchWriter
             await WriteBytesAsync(EndOfStream, useAsync, ct).ConfigureAwait(false);
             if (_options.Format == IpcFormat.File)
             {
-                byte[] footer = IpcMetadataWriter.Footer(_encoder.Schema, _dictionaryBlocks, _batchBlocks, _options.FileMetadata?.ToList());
+                byte[] footer = IpcMetadataWriter.Footer(_encoder.Schema, _dictionaryBlocks, _batchBlocks, _options.Metadata?.ToList());
                 await WriteBytesAsync(footer, useAsync, ct).ConfigureAwait(false);
                 BinaryPrimitives.WriteInt32LittleEndian(_prefix, footer.Length); // the tail: the footer's length and the magic
                 "ARROW1"u8.CopyTo(_prefix.AsSpan(4));
@@ -997,7 +1018,7 @@ public sealed class IpcWriter : IDisposable, IAsyncDisposable, IBatchWriter
             WaitBehindQuietly(); // aborted or failed: the batch on its way still finishes before the stream closes
             StopChain();
             _encoder.Dispose();
-            if (!_options.LeaveOpen) _stream.Dispose();
+            if (!_leaveOpen) _stream.Dispose();
         }
     }
 
@@ -1025,7 +1046,7 @@ public sealed class IpcWriter : IDisposable, IAsyncDisposable, IBatchWriter
             if (_lastOwned is { } last) await Task.Run(() => WaitWritten(last, quietly: true)).ConfigureAwait(false);
             _lastOwned = null;
             _encoder.Dispose();
-            if (!_options.LeaveOpen) await _stream.DisposeAsync().ConfigureAwait(false);
+            if (!_leaveOpen) await _stream.DisposeAsync().ConfigureAwait(false);
         }
     }
 }

@@ -10,17 +10,15 @@ namespace Kaminari.Seseragi.Files.Avro;
 internal sealed class AvroFileFormat(AvroWriteOptions options) : DatasetFileFormat
 {
     private Schema? _schema;
-    private AvroWriteOptions? _options;
 
     public override string Extension => ".avro";
 
     public override void Prepare(Schema schema, bool sideBySide, int threads, bool measured)
     {
         _schema = schema;
-        _options = options with { LeaveOpen = true };
     }
 
-    public override DatasetFileWriter Open(Stream stream) => new Writer(AvroWriter.Create(stream, _schema!, _options));
+    public override DatasetFileWriter Open(Stream stream) => new Writer(AvroWriter.Create(stream, _schema!, options, leaveOpen: true));
 
     /// <summary>A file's writer.</summary>
     private sealed class Writer(AvroWriter writer) : DatasetFileWriter

@@ -20,15 +20,16 @@ internal sealed class DatasetRows<[DynamicallyAccessedMembers(DynamicallyAccesse
     private readonly RowBatcher<T> _rows;
 
     /// <param name="writing">The dataset write.</param>
-    /// <param name="options">Its options (the threads that make batches, the partition columns).</param>
+    /// <param name="options">Its options (the partition columns).</param>
+    /// <param name="threads">The most threads that make batches.</param>
     /// <param name="format">The format's name, for messages.</param>
     /// <param name="batchRows">The rows of a batch (<see cref="DatasetWriting{TFile}.ChunkRows"/>, the rows grouped by
     /// their keys at once, unless the format wants others).</param>
-    public DatasetRows(DatasetWriting<TFile> writing, DatasetWriteOptions options, string format, int batchRows = DatasetWriting<TFile>.ChunkRows)
+    public DatasetRows(DatasetWriting<TFile> writing, DatasetWriteOptions options, int threads, string format, int batchRows = DatasetWriting<TFile>.ChunkRows)
     {
         _writing = writing;
         _sink = new Sink(writing);
-        _rows = new RowBatcher<T>(_sink, options.MaxDegreeOfParallelism, format, batchRows);
+        _rows = new RowBatcher<T>(_sink, threads, format, batchRows);
         PartitionSchema = PartitionSchemaOf(writing.Schema, options.PartitionBy);
     }
 

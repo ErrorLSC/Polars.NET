@@ -28,7 +28,7 @@ public class ParquetRowExclusionMemoryTests
             s.Append($"value {i}");
         }
         using var stream = new MemoryStream();
-        using (var writer = ParquetWriter.Create(stream, FileSchema, new ParquetWriteOptions { RowGroupRows = 64, LeaveOpen = true }))
+        using (var writer = ParquetWriter.Create(stream, FileSchema, new ParquetWriteOptions { RowGroupRows = 64 }, leaveOpen: true))
         {
             writer.Write(new RecordBatch(FileSchema, [id.Build(PooledArrowAllocator.Instance), s.Build(PooledArrowAllocator.Instance)], count));
             writer.Complete();

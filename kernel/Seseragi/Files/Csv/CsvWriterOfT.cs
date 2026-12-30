@@ -42,27 +42,32 @@ public sealed class CsvWriter<[RowType, DynamicallyAccessedMembers(DynamicallyAc
 
     /// <summary>Creates a writer over a stream.</summary>
     /// <exception cref="NotSupportedException">A member CSV cannot hold.</exception>
-    public static CsvWriter<T> Create(Stream stream, CsvWriteOptions? options = null) => new(CsvWriter.Create(stream, CsvRowSchema<T>.Write, Owned(options)), options);
+    /// <param name="stream">The stream written to.</param>
+    /// <param name="options">How the file is written; null: as the options are by default.</param>
+    /// <param name="leaveOpen">Whether the stream stays open once the writer is disposed.</param>
+    public static CsvWriter<T> Create(Stream stream, CsvWriteOptions? options = null, bool leaveOpen = false) =>
+        new(CsvWriter.Create(stream, CsvRowSchema<T>.Write, options, leaveOpen, ownership: BatchOwnership.Writer), options);
 
     /// <summary>Creates (or overwrites) a file.</summary>
-    /// <inheritdoc cref="Create(Stream, CsvWriteOptions?)" path="/exception"/>
-    public static CsvWriter<T> Create(string path, CsvWriteOptions? options = null) => new(CsvWriter.Create(path, CsvRowSchema<T>.Write, Owned(options)), options);
+    /// <inheritdoc cref="Create(Stream, CsvWriteOptions?, bool)" path="/exception"/>
+    public static CsvWriter<T> Create(string path, CsvWriteOptions? options = null) =>
+        new(CsvWriter.Create(path, CsvRowSchema<T>.Write, options, ownership: BatchOwnership.Writer), options);
 
     /// <summary>Creates a writer into a buffer writer (in the options' encoding).</summary>
-    /// <inheritdoc cref="Create(Stream, CsvWriteOptions?)" path="/exception"/>
+    /// <inheritdoc cref="Create(Stream, CsvWriteOptions?, bool)" path="/exception"/>
     public static CsvWriter<T> Create(IBufferWriter<byte> output, CsvWriteOptions? options = null) =>
-        new(CsvWriter.Create(output, CsvRowSchema<T>.Write, Owned(options)), options);
+        new(CsvWriter.Create(output, CsvRowSchema<T>.Write, options, ownership: BatchOwnership.Writer), options);
 
     /// <summary>Creates a writer of text (UTF-16, uncompressed).</summary>
-    /// <inheritdoc cref="Create(Stream, CsvWriteOptions?)" path="/exception"/>
-    public static CsvWriter<T> Create(TextWriter output, CsvWriteOptions? options = null) =>
-        new(CsvWriter.Create(output, CsvRowSchema<T>.Write, Owned(options)), options);
+    /// <inheritdoc cref="Create(Stream, CsvWriteOptions?, bool)" path="/exception"/>
+    /// <param name="output">The output written to.</param>
+    /// <param name="options">How the file is written; null: as the options are by default.</param>
+    /// <param name="leaveOpen">Whether the text writer stays open once the writer is disposed.</param>
+    public static CsvWriter<T> Create(TextWriter output, CsvWriteOptions? options = null, bool leaveOpen = false) =>
+        new(CsvWriter.Create(output, CsvRowSchema<T>.Write, options, leaveOpen, ownership: BatchOwnership.Writer), options);
 
     /// <summary>A writer over a CSV writer made for <typeparamref name="T"/>'s schema (whose options it took).</summary>
     internal static CsvWriter<T> Over(CsvWriter writer, CsvWriteOptions? options) => new(writer, options);
-
-    /// <summary>The batches are made here and handed over: the writer owns them (whatever the options say).</summary>
-    internal static CsvWriteOptions Owned(CsvWriteOptions? options) => (options ?? new()) with { BatchOwnership = BatchOwnership.Writer };
 
     /// <summary>The Arrow schema the rows are written with (<see cref="ArrowRowBuilder{T}.Schema"/>, GUIDs and decimals marked).</summary>
     public Schema Schema => _writer.Schema;

@@ -60,7 +60,7 @@ public sealed class ParquetSliceTests
     private static byte[] Write(RecordBatch batch, ParquetWriteOptions options)
     {
         using var stream = new MemoryStream();
-        ParquetWriter.Write(stream, batch.Schema, [batch], options with { LeaveOpen = true });
+        ParquetWriter.Write(stream, batch.Schema, [batch], options);
         return stream.ToArray();
     }
 

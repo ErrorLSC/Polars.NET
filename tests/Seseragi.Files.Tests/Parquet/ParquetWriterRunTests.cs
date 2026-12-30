@@ -199,11 +199,12 @@ public sealed class ParquetWriterRunTests
         }
     }
 
-    private static (byte[] File, int Runs, int Pages) Written(IEnumerable<RecordBatch> batches, Apache.Arrow.Schema schema, ParquetWriteOptions options)
+    private static (byte[] File, int Runs, int Pages) Written(IEnumerable<RecordBatch> batches, Apache.Arrow.Schema schema, ParquetWriteOptions options,
+        BatchOwnership ownership = BatchOwnership.Caller)
     {
         using var stream = new MemoryStream();
         int runs, pages;
-        using (var writer = ParquetWriter.Create(stream, schema, options with { LeaveOpen = true }))
+        using (var writer = ParquetWriter.Create(stream, schema, options, leaveOpen: true, ownership: ownership))
         {
             foreach (RecordBatch batch in batches) writer.Write(batch);
             writer.Complete();
@@ -223,7 +224,7 @@ public sealed class ParquetWriterRunTests
         const int rows = 250_000, part = 100_000;
         RecordBatch[] parts = [.. Enumerable.Range(0, (rows + part - 1) / part).Select(p =>
             Batch(("id", Fixed(Int64Type.Default, [.. Enumerable.Range(p * part, Math.Min(part, rows - p * part)).Select(static i => (long?)i)]), true)))];
-        byte[] file = Written(parts, parts[0].Schema, new ParquetWriteOptions { MaxDegreeOfParallelism = threads, BatchOwnership = ownership }).File;
+        byte[] file = Written(parts, parts[0].Schema, new ParquetWriteOptions { MaxDegreeOfParallelism = threads }, ownership: ownership).File;
         using ParquetFile parquet = ParquetFile.Open(file);
         long[] expected = [122_880, 122_880, 4_240];
         Assert.Equal(expected, parquet.Metadata.Thrift!.RowGroups.Select(static group => group.NumRows));
@@ -241,7 +242,7 @@ public sealed class ParquetWriterRunTests
             ($"c{c}", Fixed(Int64Type.Default, [.. Enumerable.Range(0, rows).Select(i => (long?)(i * (c + 1)))]), true))]);
         var options = new ParquetWriteOptions { MaxDegreeOfParallelism = 2 };
         using var one = new MemoryStream();
-        using (var writer = ParquetWriter.Create(one, batch.Schema, options with { MaxDegreeOfParallelism = 1, LeaveOpen = true }))
+        using (var writer = ParquetWriter.Create(one, batch.Schema, options with { MaxDegreeOfParallelism = 1 }, leaveOpen: true))
         {
             foreach (RecordBatch part in Parts()) writer.Write(part);
             writer.Complete();
@@ -251,7 +252,7 @@ public sealed class ParquetWriterRunTests
         var started = new int[5]; // by place in the start order, the column that started there
         int rowsWritten = 0;
         using var many = new MemoryStream();
-        using (var writer = ParquetWriter.Create(many, batch.Schema, options with { LeaveOpen = true }))
+        using (var writer = ParquetWriter.Create(many, batch.Schema, options, leaveOpen: true))
         {
             writer.ColumnRan = (place, column, ticks) =>
             {

@@ -160,18 +160,30 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
             switch (call)
             {
                 case "parquet typed writer async":
-                    ParquetWriter.WriteRowsAsync(stream, AsyncRows(Make(Rows)), new ParquetWriteOptions { RowGroupRows = 4096, BatchOwnership = BatchOwnership.Writer })
-                        .GetAwaiter().GetResult();
+                    TypedAsync(stream).GetAwaiter().GetResult();
                     break;
                 default:
                     var ownership = call.EndsWith("caller's batches") ? BatchOwnership.Caller : BatchOwnership.Writer;
-                    ParquetWriter.WriteAsync(stream, SortedIds(1000).Schema, Batches(), new ParquetWriteOptions { RowGroupRows = 30_000, BatchOwnership = ownership })
-                        .GetAwaiter().GetResult();
+                    BatchesAsync(stream, ownership).GetAwaiter().GetResult();
                     break;
             }
         }, place, spare: 1);
         output.WriteLine($"{call} {place}: {took.TotalMilliseconds:F0} ms");
         Assert.True(took < Limit, $"{call} {place} waited for a second thread-pool worker ({took.TotalSeconds:F1} s).");
+
+        static async Task TypedAsync(Stream stream)
+        {
+            await using var writer = ParquetWriter<Row>.Create(stream, new ParquetWriteOptions { RowGroupRows = 4096 }, leaveOpen: true, ownership: BatchOwnership.Writer);
+            await writer.WriteRowsAsync(AsyncRows(Make(Rows)));
+            await writer.CompleteAsync();
+        }
+
+        static async Task BatchesAsync(Stream stream, BatchOwnership ownership)
+        {
+            await using var writer = ParquetWriter.Create(stream, SortedIds(1000).Schema, new ParquetWriteOptions { RowGroupRows = 30_000 }, leaveOpen: true, ownership: ownership);
+            await foreach (RecordBatch batch in Batches()) await writer.WriteAsync(batch);
+            await writer.CompleteAsync();
+        }
 
         static async IAsyncEnumerable<RecordBatch> Batches()
         {
@@ -212,16 +224,16 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
         string path = At("d");
         Func<Task> write = call switch
         {
-            "parquet dataset writer" => () => ParquetDatasetWriter.WriteAsync(path, PartedSchema, PartedBatches(), new ParquetDatasetWriteOptions { PartitionBy = ["Part"] }),
-            "csv dataset writer" => () => CsvDatasetWriter.WriteAsync(path, PartedSchema, PartedBatches(), new CsvDatasetWriteOptions { PartitionBy = ["Part"] }),
-            "json dataset writer" => () => JsonDatasetWriter.WriteAsync(path, PartedSchema, PartedBatches(), new JsonDatasetWriteOptions { PartitionBy = ["Part"] }),
-            "ipc dataset writer" => () => IpcDatasetWriter.WriteAsync(path, PartedSchema, PartedBatches(), new IpcDatasetWriteOptions { PartitionBy = ["Part"] }),
-            "avro dataset writer" => () => AvroDatasetWriter.WriteAsync(path, PartedSchema, PartedBatches(), new AvroDatasetWriteOptions { PartitionBy = ["Part"] }),
-            "parquet typed dataset writer" => () => ParquetDatasetWriter.WriteRowsAsync(path, Make(Rows), new ParquetDatasetWriteOptions { PartitionBy = ["Part"] }),
-            "csv typed dataset writer" => () => CsvDatasetWriter.WriteRowsAsync(path, Make(Rows), new CsvDatasetWriteOptions { PartitionBy = ["Part"] }),
-            "json typed dataset writer" => () => JsonDatasetWriter.WriteRowsAsync(path, Make(Rows), new JsonDatasetWriteOptions { PartitionBy = ["Part"] }),
-            "ipc typed dataset writer" => () => IpcDatasetWriter.WriteRowsAsync(path, Make(Rows), new IpcDatasetWriteOptions { PartitionBy = ["Part"] }),
-            _ => () => AvroDatasetWriter.WriteRowsAsync(path, Make(Rows), new AvroDatasetWriteOptions { PartitionBy = ["Part"] }),
+            "parquet dataset writer" => () => ParquetDatasetWriter.WriteAsync(path, PartedSchema, PartedBatches(), dataset: new() { PartitionBy = ["Part"] }),
+            "csv dataset writer" => () => CsvDatasetWriter.WriteAsync(path, PartedSchema, PartedBatches(), dataset: new() { PartitionBy = ["Part"] }),
+            "json dataset writer" => () => JsonDatasetWriter.WriteAsync(path, PartedSchema, PartedBatches(), dataset: new() { PartitionBy = ["Part"] }),
+            "ipc dataset writer" => () => IpcDatasetWriter.WriteAsync(path, PartedSchema, PartedBatches(), dataset: new() { PartitionBy = ["Part"] }),
+            "avro dataset writer" => () => AvroDatasetWriter.WriteAsync(path, PartedSchema, PartedBatches(), dataset: new() { PartitionBy = ["Part"] }),
+            "parquet typed dataset writer" => () => ParquetDatasetWriter.WriteRowsAsync(path, Make(Rows), dataset: new() { PartitionBy = ["Part"] }),
+            "csv typed dataset writer" => () => CsvDatasetWriter.WriteRowsAsync(path, Make(Rows), dataset: new() { PartitionBy = ["Part"] }),
+            "json typed dataset writer" => () => JsonDatasetWriter.WriteRowsAsync(path, Make(Rows), dataset: new() { PartitionBy = ["Part"] }),
+            "ipc typed dataset writer" => () => IpcDatasetWriter.WriteRowsAsync(path, Make(Rows), dataset: new() { PartitionBy = ["Part"] }),
+            _ => () => AvroDatasetWriter.WriteRowsAsync(path, Make(Rows), dataset: new() { PartitionBy = ["Part"] }),
         };
         TimeSpan took = Measure(() => write().GetAwaiter().GetResult(), place, spare: 0);
         output.WriteLine($"{call} async {place}: {took.TotalMilliseconds:F0} ms");
@@ -335,19 +347,19 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
         switch (format)
         {
             case "parquet":
-                ParquetDatasetWriter.WriteRows(path, Make(Rows), new ParquetDatasetWriteOptions { PartitionBy = ["Part"] });
+                ParquetDatasetWriter.WriteRows(path, Make(Rows), dataset: new() { PartitionBy = ["Part"] });
                 return path + "/**/*.parquet";
             case "csv":
-                CsvDatasetWriter.WriteRows(path, Make(Rows), new CsvDatasetWriteOptions { PartitionBy = ["Part"] });
+                CsvDatasetWriter.WriteRows(path, Make(Rows), dataset: new() { PartitionBy = ["Part"] });
                 return path + "/**/*.csv";
             case "json":
-                JsonDatasetWriter.WriteRows(path, Make(Rows), new JsonDatasetWriteOptions { PartitionBy = ["Part"] });
+                JsonDatasetWriter.WriteRows(path, Make(Rows), dataset: new() { PartitionBy = ["Part"] });
                 return path + "/**/*.json*";
             case "ipc":
-                IpcDatasetWriter.WriteRows(path, Make(Rows), new IpcDatasetWriteOptions { PartitionBy = ["Part"] });
+                IpcDatasetWriter.WriteRows(path, Make(Rows), dataset: new() { PartitionBy = ["Part"] });
                 return path + "/**/*.arrow";
             default:
-                AvroDatasetWriter.WriteRows(path, Make(Rows), new AvroDatasetWriteOptions { PartitionBy = ["Part"] });
+                AvroDatasetWriter.WriteRows(path, Make(Rows), dataset: new() { PartitionBy = ["Part"] });
                 return path + "/**/*.avro";
         }
     }
@@ -870,7 +882,7 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
                 var ownership = call.EndsWith("caller's batches") ? BatchOwnership.Caller : BatchOwnership.Writer;
                 return () =>
                 {
-                    using var writer = ParquetWriter<Row>.Create(File.Create(At("w.parquet")), new ParquetWriteOptions { BatchOwnership = ownership, RowGroupRows = 4096 });
+                    using var writer = ParquetWriter<Row>.Create(File.Create(At("w.parquet")), new ParquetWriteOptions { RowGroupRows = 4096 }, ownership: ownership);
                     writer.WriteRows(Make(Rows));
                     writer.Complete();
                 };
@@ -920,17 +932,17 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
             case "ipc writer":
                 return () => { using var writer = IpcWriter<Row>.Create(File.Create(At("w.arrow"))); writer.WriteRows(Make(Rows)); writer.Complete(); };
             case "parquet dataset writer":
-                return () => { using var writer = ParquetDatasetWriter<Row>.Create(At("d"), new ParquetDatasetWriteOptions { MaxRowsPerFile = 6000 }); writer.WriteRows(Make(Rows)); writer.Complete(); };
+                return () => { using var writer = ParquetDatasetWriter<Row>.Create(At("d"), dataset: new() { MaxRowsPerFile = 6000 }); writer.WriteRows(Make(Rows)); writer.Complete(); };
             case "parquet dataset writer partitioned":
-                return () => { using var writer = ParquetDatasetWriter<Row>.Create(At("d"), new ParquetDatasetWriteOptions { PartitionBy = ["Part"] }); writer.WriteRows(Make(Rows)); writer.Complete(); };
+                return () => { using var writer = ParquetDatasetWriter<Row>.Create(At("d"), dataset: new() { PartitionBy = ["Part"] }); writer.WriteRows(Make(Rows)); writer.Complete(); };
             case "csv dataset writer":
-                return () => { using var writer = CsvDatasetWriter<Row>.Create(At("d"), new CsvDatasetWriteOptions { PartitionBy = ["Part"] }); writer.WriteRows(Make(Rows)); writer.Complete(); };
+                return () => { using var writer = CsvDatasetWriter<Row>.Create(At("d"), dataset: new() { PartitionBy = ["Part"] }); writer.WriteRows(Make(Rows)); writer.Complete(); };
             case "json dataset writer":
-                return () => { using var writer = JsonDatasetWriter<Row>.Create(At("d"), new JsonDatasetWriteOptions { PartitionBy = ["Part"] }); writer.WriteRows(Make(Rows)); writer.Complete(); };
+                return () => { using var writer = JsonDatasetWriter<Row>.Create(At("d"), dataset: new() { PartitionBy = ["Part"] }); writer.WriteRows(Make(Rows)); writer.Complete(); };
             case "ipc dataset writer":
-                return () => { using var writer = IpcDatasetWriter<Row>.Create(At("d"), new IpcDatasetWriteOptions { PartitionBy = ["Part"] }); writer.WriteRows(Make(Rows)); writer.Complete(); };
+                return () => { using var writer = IpcDatasetWriter<Row>.Create(At("d"), dataset: new() { PartitionBy = ["Part"] }); writer.WriteRows(Make(Rows)); writer.Complete(); };
             case "avro dataset writer":
-                return () => { using var writer = AvroDatasetWriter<Row>.Create(At("d"), new AvroDatasetWriteOptions { PartitionBy = ["Part"] }); writer.WriteRows(Make(Rows)); writer.Complete(); };
+                return () => { using var writer = AvroDatasetWriter<Row>.Create(At("d"), dataset: new() { PartitionBy = ["Part"] }); writer.WriteRows(Make(Rows)); writer.Complete(); };
 
             case "parquet reader":
                 Written("w.parquet", path => { using var writer = ParquetWriter<Row>.Create(File.Create(path), new ParquetWriteOptions { RowGroupRows = 2048 }); writer.WriteRows(Make(Rows)); writer.Complete(); });
@@ -1469,13 +1481,13 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
                     : () => { using JsonReader reader = JsonReader.Parse(parsed); Assert.Equal(lines, Count(reader.ReadBatches())); };
             }
             case "parquet dataset reader":
-                using (var writer = ParquetDatasetWriter<Row>.Create(At("d"), new ParquetDatasetWriteOptions { PartitionBy = ["Part"] })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
+                using (var writer = ParquetDatasetWriter<Row>.Create(At("d"), dataset: new() { PartitionBy = ["Part"] })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
                 return () => { using var dataset = ParquetDataset.Open(At("d") + "/**/*.parquet"); using var reader = dataset.OpenReader(); Assert.Equal(Rows, Count(reader.ReadBatches())); };
             case "parquet footers, tails read":
             case "parquet footers, sizes listed":
             {
                 // Footers read side by side (a commit's add actions), from tails or after listings.
-                using (var writer = ParquetDatasetWriter<Row>.Create(At("d"), new ParquetDatasetWriteOptions { PartitionBy = ["Part"], MaxRowsPerFile = 500 })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
+                using (var writer = ParquetDatasetWriter<Row>.Create(At("d"), dataset: new() { PartitionBy = ["Part"], MaxRowsPerFile = 500 })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
                 string[] files = [.. Directory.EnumerateFiles(At("d"), "*.parquet", SearchOption.AllDirectories).Select(f => Path.GetRelativePath(At("d"), f).Replace('\\', '/'))];
                 Assert.True(files.Length > Kaminari.Seseragi.Lakehouse.Parquet.ParquetFooters.Parallelism);
                 var local = new Kaminari.Seseragi.Lakehouse.Engine.LocalFileSystem(At("d"));
@@ -1483,10 +1495,10 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
                 return () => Assert.Equal(Rows, Kaminari.Seseragi.Lakehouse.Parquet.ParquetFooters.Read(fs, files).Sum(f => f.Footer.RowCount));
             }
             case "parquet dataset rows counted":
-                using (var writer = ParquetDatasetWriter<Row>.Create(At("d"), new ParquetDatasetWriteOptions { PartitionBy = ["Part"], MaxRowsPerFile = 1000 })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
+                using (var writer = ParquetDatasetWriter<Row>.Create(At("d"), dataset: new() { PartitionBy = ["Part"], MaxRowsPerFile = 1000 })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
                 return () => { using var dataset = ParquetDataset.Open(At("d") + "/**/*.parquet"); using var reader = dataset.OpenReader(new ParquetReadOptions { MaxRows = Rows - 5 }); Assert.Equal(Rows - 5, reader.CountRows()); };
             case "parquet dataset rows counted, filtered":
-                using (var writer = ParquetDatasetWriter<Row>.Create(At("d"), new ParquetDatasetWriteOptions { PartitionBy = ["Part"] })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
+                using (var writer = ParquetDatasetWriter<Row>.Create(At("d"), dataset: new() { PartitionBy = ["Part"] })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
                 return () =>
                 {
                     using var dataset = ParquetDataset.Open(At("d") + "/**/*.parquet");
@@ -1496,7 +1508,7 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
                     Assert.Equal(100, reader.CountRows());
                 };
             case "parquet dataset typed rows, filtered":
-                using (var writer = ParquetDatasetWriter<Row>.Create(At("d"), new ParquetDatasetWriteOptions { PartitionBy = ["Part"] })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
+                using (var writer = ParquetDatasetWriter<Row>.Create(At("d"), dataset: new() { PartitionBy = ["Part"] })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
                 return () =>
                 {
                     using var dataset = ParquetDataset.Open(At("d")); // a directory: Hive partitions
@@ -1504,7 +1516,7 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
                     Assert.Equal((Rows - 100) / 4, reader.ReadRows().Count());
                 };
             case "parquet dataset reader, one thread": // the files opened ahead, read one after another
-                using (var writer = ParquetDatasetWriter<Row>.Create(At("d"), new ParquetDatasetWriteOptions { PartitionBy = ["Part"] })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
+                using (var writer = ParquetDatasetWriter<Row>.Create(At("d"), dataset: new() { PartitionBy = ["Part"] })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
                 return () =>
                 {
                     using var dataset = ParquetDataset.Open(At("d") + "/**/*.parquet");
@@ -1512,16 +1524,16 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
                     Assert.Equal(Rows, Count(reader.ReadBatches()));
                 };
             case "csv dataset reader":
-                using (var writer = CsvDatasetWriter<Row>.Create(At("d"), new CsvDatasetWriteOptions { PartitionBy = ["Part"] })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
+                using (var writer = CsvDatasetWriter<Row>.Create(At("d"), dataset: new() { PartitionBy = ["Part"] })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
                 return () => { using var dataset = CsvDataset.Open(At("d") + "/**/*.csv"); using var reader = dataset.OpenReader(); Assert.Equal(Rows, Count(reader.ReadBatches())); };
             case "json dataset reader":
-                using (var writer = JsonDatasetWriter<Row>.Create(At("d"), new JsonDatasetWriteOptions { PartitionBy = ["Part"] })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
+                using (var writer = JsonDatasetWriter<Row>.Create(At("d"), dataset: new() { PartitionBy = ["Part"] })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
                 return () => { using var dataset = JsonDataset.Open(At("d") + "/**/*.json*"); using var reader = dataset.OpenReader(); Assert.Equal(Rows, Count(reader.ReadBatches())); };
             case "ipc dataset reader":
-                using (var writer = IpcDatasetWriter<Row>.Create(At("d"), new IpcDatasetWriteOptions { PartitionBy = ["Part"] })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
+                using (var writer = IpcDatasetWriter<Row>.Create(At("d"), dataset: new() { PartitionBy = ["Part"] })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
                 return () => { using var dataset = IpcDataset.Open(At("d") + "/**/*.arrow"); using var reader = dataset.OpenReader(); Assert.Equal(Rows, Count(reader.ReadBatches())); };
             case "avro dataset reader":
-                using (var writer = AvroDatasetWriter<Row>.Create(At("d"), new AvroDatasetWriteOptions { PartitionBy = ["Part"] })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
+                using (var writer = AvroDatasetWriter<Row>.Create(At("d"), dataset: new() { PartitionBy = ["Part"] })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
                 return () => { using var dataset = AvroDataset.Open(At("d") + "/**/*.avro"); using var reader = dataset.OpenReader(); Assert.Equal(Rows, Count(reader.ReadBatches())); };
             case "orc dataset reader": // stripes of several files decoded side by side, their columns side by side
             {
@@ -1552,19 +1564,19 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
             }
             // Every file's footer or head read to unite their columns.
             case "parquet dataset united":
-                using (var writer = ParquetDatasetWriter<Row>.Create(At("d"), new ParquetDatasetWriteOptions { PartitionBy = ["Part"] })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
+                using (var writer = ParquetDatasetWriter<Row>.Create(At("d"), dataset: new() { PartitionBy = ["Part"] })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
                 return () => { using var dataset = ParquetDataset.Open(At("d") + "/**/*.parquet", new ParquetDatasetOptions { SchemaMode = DatasetSchemaMode.UnionByName }); using var reader = dataset.OpenReader(); Assert.Equal(Rows, Count(reader.ReadBatches())); };
             case "csv dataset united":
-                using (var writer = CsvDatasetWriter<Row>.Create(At("d"), new CsvDatasetWriteOptions { PartitionBy = ["Part"] })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
+                using (var writer = CsvDatasetWriter<Row>.Create(At("d"), dataset: new() { PartitionBy = ["Part"] })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
                 return () => { using var dataset = CsvDataset.Open(At("d") + "/**/*.csv", new CsvDatasetOptions { SchemaMode = DatasetSchemaMode.UnionByName }); using var reader = dataset.OpenReader(); Assert.Equal(Rows, Count(reader.ReadBatches())); };
             case "json dataset united":
-                using (var writer = JsonDatasetWriter<Row>.Create(At("d"), new JsonDatasetWriteOptions { PartitionBy = ["Part"] })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
+                using (var writer = JsonDatasetWriter<Row>.Create(At("d"), dataset: new() { PartitionBy = ["Part"] })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
                 return () => { using var dataset = JsonDataset.Open(At("d") + "/**/*.json*", new JsonDatasetOptions { SchemaMode = DatasetSchemaMode.UnionByName }); using var reader = dataset.OpenReader(); Assert.Equal(Rows, Count(reader.ReadBatches())); };
             case "ipc dataset united":
-                using (var writer = IpcDatasetWriter<Row>.Create(At("d"), new IpcDatasetWriteOptions { PartitionBy = ["Part"] })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
+                using (var writer = IpcDatasetWriter<Row>.Create(At("d"), dataset: new() { PartitionBy = ["Part"] })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
                 return () => { using var dataset = IpcDataset.Open(At("d") + "/**/*.arrow", new IpcDatasetOptions { SchemaMode = DatasetSchemaMode.UnionByName }); using var reader = dataset.OpenReader(); Assert.Equal(Rows, Count(reader.ReadBatches())); };
             case "avro dataset united":
-                using (var writer = AvroDatasetWriter<Row>.Create(At("d"), new AvroDatasetWriteOptions { PartitionBy = ["Part"] })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
+                using (var writer = AvroDatasetWriter<Row>.Create(At("d"), dataset: new() { PartitionBy = ["Part"] })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
                 return () => { using var dataset = AvroDataset.Open(At("d") + "/**/*.avro", new AvroDatasetOptions { SchemaMode = DatasetSchemaMode.UnionByName }); using var reader = dataset.OpenReader(); Assert.Equal(Rows, Count(reader.ReadBatches())); };
             case "orc dataset united":
             {
@@ -1588,11 +1600,11 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
                     freeing.Join();
                 };
             case "dataset readers, one request at a time": // a gate of one place, entered by work items once they run
-                using (var writer = ParquetDatasetWriter<Row>.Create(At("p"), new ParquetDatasetWriteOptions { PartitionBy = ["Part"] })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
-                using (var writer = CsvDatasetWriter<Row>.Create(At("c"), new CsvDatasetWriteOptions { PartitionBy = ["Part"] })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
-                using (var writer = JsonDatasetWriter<Row>.Create(At("j"), new JsonDatasetWriteOptions { PartitionBy = ["Part"] })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
-                using (var writer = IpcDatasetWriter<Row>.Create(At("i"), new IpcDatasetWriteOptions { PartitionBy = ["Part"] })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
-                using (var writer = AvroDatasetWriter<Row>.Create(At("a"), new AvroDatasetWriteOptions { PartitionBy = ["Part"] })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
+                using (var writer = ParquetDatasetWriter<Row>.Create(At("p"), dataset: new() { PartitionBy = ["Part"] })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
+                using (var writer = CsvDatasetWriter<Row>.Create(At("c"), dataset: new() { PartitionBy = ["Part"] })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
+                using (var writer = JsonDatasetWriter<Row>.Create(At("j"), dataset: new() { PartitionBy = ["Part"] })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
+                using (var writer = IpcDatasetWriter<Row>.Create(At("i"), dataset: new() { PartitionBy = ["Part"] })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
+                using (var writer = AvroDatasetWriter<Row>.Create(At("a"), dataset: new() { PartitionBy = ["Part"] })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
                 string orcGlob = OrcCopies("o");
                 return () =>
                 {

@@ -52,22 +52,21 @@ public sealed class DatasetAsyncWriteTests : IDisposable
 
     private static Row[] Rows(int count) => [.. Enumerable.Range(0, count).Select(i => new Row(i, $"p{i % 4}", $"row {i}"))];
 
-    /// <summary>The options of a format's dataset write: one thread (no helper of the pool opens a file), split by part.</summary>
-    private static T Options<T>(T options, IWritableFileStore store, string key = "part") where T : DatasetWriteOptions =>
-        (T)((DatasetWriteOptions)options with { Store = store, PartitionBy = [key], MaxDegreeOfParallelism = 1, MaxRowsPerFile = 700 });
+    /// <summary>The options of a format's dataset write: split by part (each writes on one thread: no helper of the pool opens a file).</summary>
+    private static DatasetWriteOptions Options(IWritableFileStore store, string key = "part") => new() { Store = store, PartitionBy = [key], MaxRowsPerFile = 700 };
 
     private static Task<long> WriteAsync(string format, bool typed, string path, IWritableFileStore store) => (format, typed) switch
     {
-        ("parquet", false) => Files(ParquetDatasetWriter.WriteAsync(path, TheSchema, Batches(4, 1000), Options(new ParquetDatasetWriteOptions(), store))),
-        ("csv", false) => Files(CsvDatasetWriter.WriteAsync(path, TheSchema, Batches(4, 1000), Options(new CsvDatasetWriteOptions(), store))),
-        ("json", false) => Files(JsonDatasetWriter.WriteAsync(path, TheSchema, Batches(4, 1000), Options(new JsonDatasetWriteOptions(), store))),
-        ("ipc", false) => Files(IpcDatasetWriter.WriteAsync(path, TheSchema, Batches(4, 1000), Options(new IpcDatasetWriteOptions(), store))),
-        ("avro", false) => Files(AvroDatasetWriter.WriteAsync(path, TheSchema, Batches(4, 1000), Options(new AvroDatasetWriteOptions(), store))),
-        ("parquet", true) => Files(ParquetDatasetWriter.WriteRowsAsync(path, Rows(4000), Options(new ParquetDatasetWriteOptions(), store, "Part"))),
-        ("csv", true) => Files(CsvDatasetWriter.WriteRowsAsync(path, Rows(4000), Options(new CsvDatasetWriteOptions(), store, "Part"))),
-        ("json", true) => Files(JsonDatasetWriter.WriteRowsAsync(path, Rows(4000), Options(new JsonDatasetWriteOptions(), store, "Part"))),
-        ("ipc", true) => Files(IpcDatasetWriter.WriteRowsAsync(path, Rows(4000), Options(new IpcDatasetWriteOptions(), store, "Part"))),
-        _ => Files(AvroDatasetWriter.WriteRowsAsync(path, Rows(4000), Options(new AvroDatasetWriteOptions(), store, "Part"))),
+        ("parquet", false) => Files(ParquetDatasetWriter.WriteAsync(path, TheSchema, Batches(4, 1000), new() { MaxDegreeOfParallelism = 1 }, Options(store))),
+        ("csv", false) => Files(CsvDatasetWriter.WriteAsync(path, TheSchema, Batches(4, 1000), new() { MaxDegreeOfParallelism = 1 }, Options(store))),
+        ("json", false) => Files(JsonDatasetWriter.WriteAsync(path, TheSchema, Batches(4, 1000), new() { MaxDegreeOfParallelism = 1 }, Options(store))),
+        ("ipc", false) => Files(IpcDatasetWriter.WriteAsync(path, TheSchema, Batches(4, 1000), new() { MaxDegreeOfParallelism = 1 }, Options(store))),
+        ("avro", false) => Files(AvroDatasetWriter.WriteAsync(path, TheSchema, Batches(4, 1000), new() { MaxDegreeOfParallelism = 1 }, Options(store))),
+        ("parquet", true) => Files(ParquetDatasetWriter.WriteRowsAsync(path, Rows(4000), new() { MaxDegreeOfParallelism = 1 }, Options(store, "Part"))),
+        ("csv", true) => Files(CsvDatasetWriter.WriteRowsAsync(path, Rows(4000), new() { MaxDegreeOfParallelism = 1 }, Options(store, "Part"))),
+        ("json", true) => Files(JsonDatasetWriter.WriteRowsAsync(path, Rows(4000), new() { MaxDegreeOfParallelism = 1 }, Options(store, "Part"))),
+        ("ipc", true) => Files(IpcDatasetWriter.WriteRowsAsync(path, Rows(4000), new() { MaxDegreeOfParallelism = 1 }, Options(store, "Part"))),
+        _ => Files(AvroDatasetWriter.WriteRowsAsync(path, Rows(4000), new() { MaxDegreeOfParallelism = 1 }, Options(store, "Part"))),
     };
 
     private static async Task<long> Files<TFile>(Task<DatasetWriteResult<TFile>> write) where TFile : DatasetWrittenFile
@@ -119,7 +118,7 @@ public sealed class DatasetAsyncWriteTests : IDisposable
             try
             {
                 using ParquetDatasetWriter writer = ParquetDatasetWriter.Create(path, TheSchema,
-                    Options(new ParquetDatasetWriteOptions { ExistingData = ExistingData.ReplacePartitions }, store));
+                    new() { MaxDegreeOfParallelism = 1 }, Options(store) with { ExistingData = ExistingData.ReplacePartitions });
                 using (RecordBatch batch = Batch(0, 4000)) writer.Write(batch);
                 writer.Complete();
             }
@@ -139,7 +138,7 @@ public sealed class DatasetAsyncWriteTests : IDisposable
     /// <summary>A Parquet dataset write of 1000-row files, some of them published.</summary>
     private async Task<ParquetDatasetWriter> PublishedSomeAsync(string path)
     {
-        var writer = await ParquetDatasetWriter.CreateAsync(path, TheSchema, new ParquetDatasetWriteOptions { MaxRowsPerFile = 1000 });
+        var writer = await ParquetDatasetWriter.CreateAsync(path, TheSchema, dataset: new() { MaxRowsPerFile = 1000 });
         for (int b = 0; b < 3; b++)
         {
             using RecordBatch batch = Batch(b * 5000L, 5000);
@@ -202,7 +201,7 @@ public sealed class DatasetAsyncWriteTests : IDisposable
     public async Task A_typed_async_abort_deletes_the_files_published()
     {
         string path = Path.Combine(_root, "t");
-        await using var writer = await CsvDatasetWriter<Row>.CreateAsync(path, new CsvDatasetWriteOptions { PartitionBy = ["Part"], MaxRowsPerFile = 500 });
+        await using var writer = await CsvDatasetWriter<Row>.CreateAsync(path, dataset: new() { PartitionBy = ["Part"], MaxRowsPerFile = 500 });
         await writer.WriteRowsAsync(Rows(100_000)); // batches of 32Ki rows handed over: files of 500 rows closed
         for (var waited = System.Diagnostics.Stopwatch.StartNew(); DataFiles(path).Count == 0 && waited.Elapsed < TimeSpan.FromSeconds(10);)
             await Task.Delay(10);

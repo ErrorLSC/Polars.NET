@@ -15,7 +15,7 @@ The public types live in `Kaminari.Seseragi.Files.Csv`; the machinery behind the
 | Record batches written as CSV to a file, a stream, an `IBufferWriter<byte>` (a pipe), a `TextWriter` or a string | `CsvWriter` (`Create`, `Write`, `Complete`; one call: `Write` / `WriteAsync` / `WriteString`), with `CsvWriteOptions` |
 | Rows of a type written as CSV | `CsvWriter<T>`, or in one call `CsvWriter.WriteRows<T>` / `WriteRowsAsync<T>` / `WriteString<T>` |
 | Many files (paths, directories, globs, a list known beforehand; a store) read as one table, Hive partitions | `CsvDataset` (`Open`, `OpenReader`, `OpenReader<T>`, `ReadList<T>`) with `CsvDatasetOptions` → `CsvDatasetReader` / `CsvDatasetReader<T>` |
-| Batches or rows written as a dataset of files, partitioned | `CsvDatasetWriter` / `CsvDatasetWriter<T>` with `CsvDatasetWriteOptions`; in one call `CsvDatasetWriter.Write` / `WriteRows<T>` |
+| Batches or rows written as a dataset of files, partitioned | `CsvDatasetWriter` / `CsvDatasetWriter<T>` with `CsvWriteOptions` and `DatasetWriteOptions`; in one call `CsvDatasetWriter.Write` / `WriteRows<T>` |
 | What went wrong | `CsvFormatException` (the input), `CsvValueException` (a value), `CsvWriteException` (a value the writer cannot write) |
 
 ## Reading
@@ -93,8 +93,9 @@ The public types live in `Kaminari.Seseragi.Files.Csv`; the machinery behind the
 * **Columns CSV cannot hold** (binary, nested, a time zone not known) are refused when the writer is made.
 * **Encodings.** UTF-8 by default (with a byte order mark: `IncludeBom`), or any .NET encoding without shift states. A
   character the encoding cannot write is an error naming its row and column, or '?' (`CsvEncoding.Lossy`), never a look-alike.
-* **Compression.** gzip or Zstandard (`Compression`, `CompressionLevel`): each piece of rows a member or frame of its
-  own, one valid file that every reader decompresses whole.
+* **Compression.** gzip or Zstandard (`Compression = Compression.Gzip()`, `Compression.Zstd(9)`; not said, a file is
+  compressed as its name ends, `.gz` or `.zst`): each piece of rows a member or frame of its own, one valid file that
+  every reader decompresses whole.
 * **Pieces side by side.** Rows are cut into pieces encoded (and compressed) on several threads into native memory and
   written in order as they come; the bytes written depend neither on the threads nor on `BatchOwnership` (`Writer`: the
   writer takes each batch, encodes several at once and disposes them).

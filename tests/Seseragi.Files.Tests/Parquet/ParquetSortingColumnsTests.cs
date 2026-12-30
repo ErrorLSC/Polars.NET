@@ -50,7 +50,7 @@ public sealed class ParquetSortingColumnsTests
     private static byte[] Write(Apache.Arrow.Schema schema, ParquetWriteOptions options, params IArrowArray[][] batches)
     {
         using var stream = new MemoryStream();
-        using (var writer = ParquetWriter.Create(stream, schema, options with { LeaveOpen = true }))
+        using (var writer = ParquetWriter.Create(stream, schema, options, leaveOpen: true))
         {
             foreach (IArrowArray[] columns in batches)
             {
@@ -358,8 +358,8 @@ public sealed class ParquetSortingColumnsTests
     private static string? Checked(ParquetSortingColumn[] keys, IEnumerable<(long?[] A, string?[] B)> batches, bool endEach = false,
         BatchOwnership ownership = BatchOwnership.Caller, int threads = 1)
     {
-        var options = new ParquetWriteOptions { SortingColumns = keys, VerifySortingColumns = true, BatchOwnership = ownership, MaxDegreeOfParallelism = threads };
-        using var writer = ParquetWriter.Create(new MemoryStream(), AB, options);
+        var options = new ParquetWriteOptions { SortingColumns = keys, VerifySortingColumns = true, MaxDegreeOfParallelism = threads };
+        using var writer = ParquetWriter.Create(new MemoryStream(), AB, options, ownership: ownership);
         foreach (var (a, b) in batches)
         {
             try
@@ -500,9 +500,9 @@ public sealed class ParquetSortingColumnsTests
         var scheduler = new HeldScheduler();
         var options = new ParquetWriteOptions
         {
-            SortingColumns = [Asc("a")], VerifySortingColumns = true, MaxDegreeOfParallelism = 4, BatchOwnership = ownership, CheckScheduler = scheduler,
+            SortingColumns = [Asc("a")], VerifySortingColumns = true, MaxDegreeOfParallelism = 4, CheckScheduler = scheduler,
         };
-        using (var writer = ParquetWriter.Create(new MemoryStream(), AB, options))
+        using (var writer = ParquetWriter.Create(new MemoryStream(), AB, options, ownership: ownership))
         {
             writer.Write(new RecordBatch(AB, [Longs(a), Strings(b)], a.Length));
             a[30_000] = 1;
@@ -583,13 +583,10 @@ public sealed class ParquetSortingColumnsTests
     {
         var store = new MemoryFileStore();
         var schema = SchemaOf(("p", StringType.Default), ("a", Int64Type.Default));
-        var options = new ParquetDatasetWriteOptions
-        {
-            Store = store, PartitionBy = ["p"],
-            Writer = new ParquetWriteOptions { SortingColumns = [Asc("p"), Desc("a")], VerifySortingColumns = true },
-        };
+        var options = new ParquetWriteOptions { SortingColumns = [Asc("p"), Desc("a")], VerifySortingColumns = true };
+        var parted = new DatasetWriteOptions { Store = store, PartitionBy = ["p"] };
         DatasetWriteResult<ParquetWrittenFile> result;
-        using (var writer = ParquetDatasetWriter.Create("d", schema, options))
+        using (var writer = ParquetDatasetWriter.Create("d", schema, options, parted))
         {
             writer.Write(new RecordBatch(schema, [Strings("x", "x", "y"), Longs(5, 4, 9)], 3));
             result = writer.Complete();
@@ -598,14 +595,15 @@ public sealed class ParquetSortingColumnsTests
         Assert.All(result.Files, f => Assert.Equal([Desc("a")], f.Metadata.RowGroups[0].SortingColumns));
 
         // Only partition keys: nothing is declared (or checked).
-        options = options with { Writer = options.Writer with { SortingColumns = [Asc("p")] }, ExistingData = ExistingData.Append };
-        using (var writer = ParquetDatasetWriter.Create("d", schema, options))
+        options = options with { SortingColumns = [Asc("p")] };
+        parted = parted with { ExistingData = ExistingData.Append };
+        using (var writer = ParquetDatasetWriter.Create("d", schema, options, parted))
         {
             writer.Write(new RecordBatch(schema, [Strings("x"), Longs(1)], 1));
             Assert.All(writer.Complete().Files, f => Assert.Empty(f.Metadata.RowGroups[0].SortingColumns));
         }
 
-        var error = Assert.Throws<ArgumentException>(() => ParquetDatasetWriter.Create("e", schema, options with { Writer = options.Writer with { SortingColumns = [Asc("q")] } }));
+        var error = Assert.Throws<ArgumentException>(() => ParquetDatasetWriter.Create("e", schema, options with { SortingColumns = [Asc("q")] }, parted));
         Assert.Contains("'q' is no column of the schema", error.Message);
     }
 }

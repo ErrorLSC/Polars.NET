@@ -38,7 +38,7 @@ public sealed class ParquetRowExclusionTests
         IArrowArray[] columns = [id.Build(PooledArrowAllocator.Instance), s.Build(PooledArrowAllocator.Instance),
             new StructArray(PointType, count, [x.Build(PooledArrowAllocator.Instance)], ArrowBuffer.Empty, 0)];
         using var stream = new MemoryStream();
-        using (var writer = ParquetWriter.Create(stream, FileSchema, new ParquetWriteOptions { RowGroupRows = 7, LeaveOpen = true }))
+        using (var writer = ParquetWriter.Create(stream, FileSchema, new ParquetWriteOptions { RowGroupRows = 7 }, leaveOpen: true))
         {
             writer.Write(new RecordBatch(FileSchema, columns, count));
             writer.Complete();

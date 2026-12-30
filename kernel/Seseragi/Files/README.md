@@ -76,15 +76,15 @@ comparisons, lists) only decide which files are read (the IR's semantics, evalua
 conjuncts over both these and file columns get each file's values as literals, folded (`FilterShapes.foldConstants`)
 before the file is read. Row numbers count the rows of files left out.
 
-**Writing datasets** (`DatasetWriteOptions`, `DatasetWriteResult`, shared by every format's dataset writer, each a
+**Writing datasets** (`DatasetWriteOptions`, given beside the options of a single file, and `DatasetWriteResult`, shared by every format's dataset writer, each a
 `DatasetWriter<TFile>`, and its typed writer a `DatasetRowWriter<T, TFile>`): record
 batches written as files under a path (a directory, or a prefix of an `IWritableFileStore`), sync or async, or in one
 call. `PartitionBy` splits the rows into Hive partitions: a directory `key=value/` per column, in order, values
 rendered as Polars renders them (floats by their shortest digits, timestamps with their unit's digits and their zone's
 offset, decimals with their scale's digits, times with their fraction), escaped as Hive and Spark escape them, a null
 `__HIVE_DEFAULT_PARTITION__` and an empty string an empty value (two partitions); integers, floats, decimals,
-booleans, strings, dates, times, timestamps and dictionaries of them. The partition columns stay out of the files
-unless `IncludePartitionColumns`. Each batch's rows are grouped by their keys and gathered once (a large batch in
+booleans, strings, dates, times, timestamps and dictionaries of them. The partition columns stay out of the files,
+in CSV and JSON they are in them too (`IncludePartitionColumns` says otherwise). Each batch's rows are grouped by their keys and gathered once (a large batch in
 slices that stay in the caches), and the partitions' files are written side by side. Files are cut by rows
 (`MaxRowsPerFile`, exactly) and by size on disk (`ApproxBytesPerFile`: rows cut to fit, the size of the rows to come
 estimated from those written), named `part-00000-<write id>.<extension>` and so on (the index sorts the files of one
@@ -92,7 +92,8 @@ write in the order written; the write's id keeps them apart from any other write
 and published whole (a file appears with its footer or not at all). Files under the path already fail the write
 (`ExistingData.Error`, the default; a store that cannot list cannot be checked), are kept (`Append`) or replaced
 (`ReplacePartitions`: those of the partitions written — or every file without partitions — deleted once every new
-file is published; the other partitions stay). A failed write gives its open files up and deletes the files it
+file is published, the other partitions staying; `ReplaceAll`: everything under the path, files that are not the
+dataset's too). A failed write gives its open files up and deletes the files it
 published, so the path is as it was; `DatasetWriteException` lists what it could not delete. The files open at once
 hold their bytes within a memory budget (`MemoryBudget`: an eighth of the memory the process may use by default):
 files being published are waited for, then the largest files' row groups ended early (as many as it takes), then the
@@ -173,7 +174,7 @@ streaming. See [Excel/README.md](Excel/README.md), and its folders' READMEs.
 | Where | What |
 | :--- | :--- |
 | `IO/BufferWriterStream.cs` | A write-only stream into an `IBufferWriter<byte>` (the writers' buffer-writer outputs), a `PipeWriter` flushed every mebibyte and on `Flush`; `PipeFlush`, a pipe's flush checked (a stopped reader is an `IOException`). |
-| `CompressionType.cs` | Codec objects shared by formats. Which format accepts which codec is a compile-time fact: marker interfaces (`IAvroCompression`, with an `internal` member so only this package implements it). |
+| `CompressionType.cs` | Codec objects shared by formats, made by the static class `Compression` (`Compression.Zstd(9)`, `Compression.None`). Which format accepts which codec is a compile-time fact: marker interfaces (`IAvroCompression`, with an `internal` member so only this package implements it). |
 | `Avro/` | Avro: object container files read and written, reader and given writer schemas, the schema model, typed rows, datasets. See [Avro/README.md](Avro/README.md). |
 | `Datasets/FieldIdNames.cs` | A file's Arrow schema renamed to a dataset's names by field id (a name mapping for files without ids), as Parquet's field-id projection renames schema elements. |
 | `Json/` | JSON: reading, writing, typed rows, datasets. See [Json/README.md](Json/README.md). |
@@ -189,7 +190,7 @@ streaming. See [Excel/README.md](Excel/README.md), and its folders' READMEs.
 | `Datasets/` | What datasets of every format share (see "Datasets and stores" above): `DatasetOptions`, `DatasetFiles`, `Partitions`, `DatasetShape`, `KeptFooters`, `DatasetLimits`; typed rows read through `DatasetRowReader`; for writing `DatasetWriter`, `DatasetRowWriter`, `DatasetWriting`, `DatasetSink`, `TextFileFormat` (the CSV and JSON files of a dataset). |
 | `Parquet/` | Parquet: files and metadata read, reading, writing, typed rows, datasets, encryption. See [Parquet/README.md](Parquet/README.md). |
 | `TypedRows.cs` | Typed rows read (every format's `XReader<T>` and dataset reader of `T`): the `where` predicate translated by Samidare and pushed into the read, the rest evaluated on the rows by the client policy; batches turned into rows in parallel (`OrderedParallel`), `ReadList` copying the batches' rows once into an exact-size list. |
-| `BatchOwnership.cs` | Who owns the batches given to a writer (Parquet's and Arrow IPC's): the caller, or the writer, which then encodes several side by side and disposes them. |
+| `BatchOwnership.cs` | Who owns the batches given to a writer (Parquet's, Arrow IPC's, CSV's and JSON's): the caller, or the writer, which then encodes several side by side and disposes them. |
 | `RecordBatchSequences.cs` | `DisposeEach`: batches of a sequence disposed as the consumer (a one-call write) asks for the next. |
 | `RowBatcher.cs` | Typed rows written (every format's `XWriter<T>` and dataset writers of `T`): rows gathered into native batches by Sazanami's `ArrowRowBuilder<T>` (an array's or a list's whole batches made in parallel by a pool of builders, up to its first null row), handed in order to the writer; a refused value aborts the output. |
 | `Orc/` | ORC: files read, reading (stripes, row groups, pruning), datasets, writing. See [Orc/README.md](Orc/README.md). |

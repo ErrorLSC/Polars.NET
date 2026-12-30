@@ -11,6 +11,9 @@ internal abstract class DatasetFileFormat
     /// <summary>The extension of the files (with its dot).</summary>
     public abstract string Extension { get; }
 
+    /// <summary>Whether the files hold the partition columns unless the write says otherwise (<see cref="DatasetWriteOptions.IncludePartitionColumns"/>).</summary>
+    public virtual bool IncludesPartitionColumns => false;
+
     /// <summary>
     /// Prepares the files' writing (called once, before the first file opens): <paramref name="schema"/> is the schema of
     /// the rows the files take; with <paramref name="sideBySide"/> several files are written at once (one per partition),

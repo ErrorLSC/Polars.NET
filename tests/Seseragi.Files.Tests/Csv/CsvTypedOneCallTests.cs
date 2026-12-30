@@ -69,12 +69,12 @@ public sealed class CsvTypedOneCallTests : IDisposable
         Assert.Equal(bytes, File.ReadAllBytes(Path("b.csv")));
         using (var stream = new MemoryStream())
         {
-            CsvWriter.WriteRows(stream, rows, new CsvWriteOptions { LeaveOpen = true });
+            CsvWriter.WriteRows(stream, rows);
             Assert.Equal(bytes, stream.ToArray());
         }
         using (var stream = new MemoryStream())
         {
-            await CsvWriter.WriteRowsAsync(stream, AsyncRows(rows), new CsvWriteOptions { LeaveOpen = true });
+            await CsvWriter.WriteRowsAsync(stream, AsyncRows(rows));
             Assert.Equal(bytes, stream.ToArray());
         }
         var buffer = new ArrayBufferWriter<byte>();

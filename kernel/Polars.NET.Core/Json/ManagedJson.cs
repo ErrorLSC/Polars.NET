@@ -62,7 +62,7 @@ public static class ManagedJson
     /// <summary>The partition columns a selector picks from a query's schema (the query and the selector borrowed).</summary>
     public static string[] SelectedColumns(LazyFrameHandle lf, SelectorHandle selector) => IO.ManagedFrames.SelectedColumns(lf, selector);
 
-    // A JSON writer as the shared loops drive it.
+    // A JSON writer as the shared loops drive it. (Each owns the batches exported to it: encoded side by side, released once encoded.)
     private static FrameWriter Frame(JsonWriter writer) => new(writer.Write, writer.WriteAsync, writer.Complete, writer.CompleteAsync, writer);
 
     private static JsonReadOptions ReadOptions(string[]? columns, GivenTypes given, ulong? inferSchemaLength, ulong? batchSize, bool ignoreErrors,
@@ -394,15 +394,11 @@ public static class ManagedJson
         Format = format,
         Compression = compression switch
         {
-            PlExternalCompression.Uncompressed => JsonCompression.None,
-            PlExternalCompression.Gzip => JsonCompression.Gzip,
-            PlExternalCompression.ZSTD => JsonCompression.Zstd,
+            PlExternalCompression.Uncompressed => Compression.None,
+            PlExternalCompression.Gzip => level < 0 ? Compression.Gzip() : Compression.Gzip(level),
+            PlExternalCompression.ZSTD => level < 0 ? Compression.Zstd() : Compression.Zstd(level),
             _ => throw new ArgumentOutOfRangeException(nameof(compression), compression, "Unknown compression."),
         },
-        CompressionLevel = level < 0 || compression == PlExternalCompression.Uncompressed ? null : level,
-        // The batches exported are handed over: encoded side by side, each released once encoded.
-        BatchOwnership = BatchOwnership.Writer,
-        LeaveOpen = true,
     };
 
     /// <summary>Writes a frame to a file (replaced; a failed write leaves none).</summary>
@@ -418,28 +414,28 @@ public static class ManagedJson
     public static void WriteJson(DataFrameHandle df, Stream stream, PlJsonFormat format)
     {
         ArgumentNullException.ThrowIfNull(stream);
-        DualMode.Sync(WriteFrameAsync(df, schema => Frame(JsonWriter.Create(stream, schema, WriteOptions(FormatOf(format)))), false, default));
+        DualMode.Sync(WriteFrameAsync(df, schema => Frame(JsonWriter.Create(stream, schema, WriteOptions(FormatOf(format)), leaveOpen: true, ownership: BatchOwnership.Writer)), false, default));
     }
 
     /// <summary>Writes a frame to a stream with asynchronous writes only (flushed, left open).</summary>
     public static Task WriteJsonAsync(DataFrameHandle df, Stream stream, PlJsonFormat format, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(stream);
-        return WriteFrameAsync(df, schema => Frame(JsonWriter.Create(stream, schema, WriteOptions(FormatOf(format)))), true, cancellationToken).AsTask();
+        return WriteFrameAsync(df, schema => Frame(JsonWriter.Create(stream, schema, WriteOptions(FormatOf(format)), leaveOpen: true, ownership: BatchOwnership.Writer)), true, cancellationToken).AsTask();
     }
 
     /// <summary>Writes a frame to a buffer writer (a <see cref="PipeWriter"/> is flushed as it fills, never completed).</summary>
     public static void WriteJson(DataFrameHandle df, IBufferWriter<byte> output, PlJsonFormat format)
     {
         ArgumentNullException.ThrowIfNull(output);
-        DualMode.Sync(WriteFrameAsync(df, schema => Frame(JsonWriter.Create(output, schema, WriteOptions(FormatOf(format)))), false, default));
+        DualMode.Sync(WriteFrameAsync(df, schema => Frame(JsonWriter.Create(output, schema, WriteOptions(FormatOf(format)), ownership: BatchOwnership.Writer)), false, default));
     }
 
     /// <summary>Writes a frame to a pipe with asynchronous flushes (flushed, not completed).</summary>
     public static Task WriteJsonAsync(DataFrameHandle df, PipeWriter writer, PlJsonFormat format, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(writer);
-        return WriteFrameAsync(df, schema => Frame(JsonWriter.Create(writer, schema, WriteOptions(FormatOf(format)))), true, cancellationToken).AsTask();
+        return WriteFrameAsync(df, schema => Frame(JsonWriter.Create(writer, schema, WriteOptions(FormatOf(format)), ownership: BatchOwnership.Writer)), true, cancellationToken).AsTask();
     }
 
     /// <summary>A frame as JSON bytes.</summary>
@@ -457,7 +453,7 @@ public static class ManagedJson
     // ================================================================= sink a query
 
     private static Func<Schema, FrameWriter> Lines(Stream stream, PlExternalCompression compression, int level) =>
-        schema => Frame(JsonWriter.Create(stream, schema, WriteOptions(JsonFormat.Lines, compression, level)));
+        schema => Frame(JsonWriter.Create(stream, schema, WriteOptions(JsonFormat.Lines, compression, level), leaveOpen: true, ownership: BatchOwnership.Writer));
 
     /// <summary>
     /// Sinks a query (consumed) as newline-delimited JSON into a file, local or on a store: published whole once
@@ -528,7 +524,7 @@ public static class ManagedJson
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(writer);
-        return SinkAsync(lf, schema => Frame(JsonWriter.Create(writer, schema, WriteOptions(JsonFormat.Lines, compression, compressionLevel))), maintainOrder, true,
+        return SinkAsync(lf, schema => Frame(JsonWriter.Create(writer, schema, WriteOptions(JsonFormat.Lines, compression, compressionLevel), ownership: BatchOwnership.Writer)), maintainOrder, true,
             cancellationToken).AsTask();
     }
 
@@ -536,7 +532,7 @@ public static class ManagedJson
     public static byte[] SinkJsonToMemory(LazyFrameHandle lf, PlExternalCompression compression, int compressionLevel, bool maintainOrder)
     {
         using var output = new NativeBufferWriter();
-        DualMode.Sync(SinkAsync(lf, schema => Frame(JsonWriter.Create(output, schema, WriteOptions(JsonFormat.Lines, compression, compressionLevel))), maintainOrder, false, default));
+        DualMode.Sync(SinkAsync(lf, schema => Frame(JsonWriter.Create(output, schema, WriteOptions(JsonFormat.Lines, compression, compressionLevel), ownership: BatchOwnership.Writer)), maintainOrder, false, default));
         return output.WrittenSpan.ToArray();
     }
 
@@ -576,7 +572,7 @@ public static class ManagedJson
         {
             IWritableFileStore? store = null;
             if (StoragePaths.IsUrl(path)) store = owner = OpenStore(path, cloud);
-            var options = new JsonDatasetWriteOptions
+            var options = new DatasetWriteOptions
             {
                 Store = store,
                 PartitionBy = partitionBy,
@@ -586,8 +582,8 @@ public static class ManagedJson
                 MaxRowsPerFile = maxRowsPerFile == 0 ? null : (long)Math.Min(maxRowsPerFile, long.MaxValue),
                 ApproxBytesPerFile = approxBytesPerFile == 0 ? null : (long)Math.Min(approxBytesPerFile, long.MaxValue),
                 SyncOnCommit = syncOnClose != PlSyncOnClose.None,
-                Writer = WriteOptions(JsonFormat.Lines, compression, compressionLevel) with { BatchOwnership = BatchOwnership.Caller },
             };
+            JsonWriteOptions files = WriteOptions(JsonFormat.Lines, compression, compressionLevel);
             using CollectBatchesHandle batches = PolarsWrapper.LazyCollectBatches(lf, PlEngine.Streaming, maintainOrder);
             while (true)
             {
@@ -598,7 +594,7 @@ public static class ManagedJson
                 {
                     using (chunk)
                     {
-                        writer ??= JsonDatasetWriter.Create(path, chunk.Schema, options);
+                        writer ??= JsonDatasetWriter.Create(path, chunk.Schema, files, options);
                         writer.Write(chunk);
                     }
                 }

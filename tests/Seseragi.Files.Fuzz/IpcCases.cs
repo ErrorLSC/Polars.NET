@@ -195,17 +195,16 @@ internal sealed class IpcCases(IReadOnlyList<string> corpus) : IFuzzCases
             Format = (IpcFormat)random.Next(2),
             Compression = Codecs[random.Next(Codecs.Length)],
             MaxDegreeOfParallelism = random.Next(3) == 0 ? 1 : 1 + random.Next(8),
-            LeaveOpen = true,
-            // The writer taking the batch: it compresses several side by side (slices would share the batch's buffers: given whole).
-            BatchOwnership = skip == 0 && random.Next(3) == 0 ? BatchOwnership.Writer : BatchOwnership.Caller,
             InFlightBytes = random.Next(2) == 0 ? 1 : 512L << 20,
             // Compressed record batches written buffer by buffer as they are compressed (the output is seekable).
             StreamBodyFrom = random.Next(2) == 0 ? 0 : long.MaxValue,
         };
         using var stream = new MemoryStream();
-        using (IpcWriter writer = IpcWriter.Create(stream, batch.Schema, options))
+        // The writer taking the batch: it compresses several side by side (slices would share the batch's buffers: given whole).
+        BatchOwnership ownership = skip == 0 && random.Next(3) == 0 ? BatchOwnership.Writer : BatchOwnership.Caller;
+        using (IpcWriter writer = IpcWriter.Create(stream, batch.Schema, options, leaveOpen: true, ownership: ownership))
         {
-            if (options.BatchOwnership == BatchOwnership.Writer) writer.Write(batch); // taken: the writer disposes it
+            if (ownership == BatchOwnership.Writer) writer.Write(batch); // taken: the writer disposes it
             else
             {
                 for (int at = skip; at < rows;)
@@ -244,7 +243,7 @@ internal sealed class IpcCases(IReadOnlyList<string> corpus) : IFuzzCases
                     : [.. batches.SelectMany(b => ParquetWriteData.Canonical(b.Column(c)))];
                 if (!expected[c].SequenceEqual(got))
                     return new Outcome(true, "Written IPC values do not come back",
-                        $"column {c}, {options.Format}, {options.Compression}, {options.BatchOwnership}");
+                        $"column {c}, {options.Format}, {options.Compression}, {ownership}");
             }
             return Outcome.Read;
         }

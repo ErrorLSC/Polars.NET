@@ -17,7 +17,7 @@ public class AvroReaderMemoryTests
     private static byte[] File()
     {
         using var bytes = new MemoryStream();
-        AvroWriter.WriteRows(bytes, Enumerable.Range(0, 64_000).Select(i => new Row(i, $"text {i}")), new AvroWriteOptions { BlockSize = 8 * 1024, LeaveOpen = true });
+        AvroWriter.WriteRows(bytes, Enumerable.Range(0, 64_000).Select(i => new Row(i, $"text {i}")), new AvroWriteOptions { BlockSize = 8 * 1024 });
         return bytes.ToArray();
     }
 

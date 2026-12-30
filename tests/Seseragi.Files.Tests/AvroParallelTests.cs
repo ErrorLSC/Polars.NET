@@ -60,7 +60,7 @@ public class AvroParallelTests
         // One block of 5000 rows written by our writer, read in batches of 1000 with parallelism on.
         var input = AvroWriteTests.Wide(0, 5000);
         var ms = new MemoryStream();
-        AvroWriter.Write(ms, input.Schema, [input], new() { BlockSize = int.MaxValue, Compression = SnappyCompression.Instance, LeaveOpen = true });
+        AvroWriter.Write(ms, input.Schema, [input], new() { BlockSize = int.MaxValue, Compression = SnappyCompression.Instance });
         ms.Position = 0;
         await using var reader = await AvroReader.OpenAsync(ms, new() { BatchSize = 1000, MaxDegreeOfParallelism = 4 });
         var batches = await reader.ReadBatchesAsync().ToListAsync();
@@ -73,7 +73,7 @@ public class AvroParallelTests
     {
         var input = AvroWriteTests.Wide(0, 3000);
         var ms = new MemoryStream();
-        AvroWriter.Write(ms, input.Schema, [input], new() { BlockSize = 4096, LeaveOpen = true });
+        AvroWriter.Write(ms, input.Schema, [input], new() { BlockSize = 4096 });
         var file = ms.ToArray();
         // Make the string "s1501✓" (in a middle block) invalid UTF-8: a worker thread hits the error.
         int at = file.AsSpan().IndexOf("s1501\u2713"u8);

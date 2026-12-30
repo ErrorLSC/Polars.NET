@@ -57,7 +57,6 @@ public sealed class ParquetReadAheadTests : IDisposable
             DataPageVersion = version,
             DataPageRows = 256,
             Encryption = Encryption(encryption),
-            LeaveOpen = true,
         });
         return stream.ToArray();
     }
@@ -139,7 +138,7 @@ public sealed class ParquetReadAheadTests : IDisposable
         using (var batch = new RecordBatch(schema, [big.Build(PooledArrowAllocator.Instance), big2.Build(PooledArrowAllocator.Instance),
             mid.Build(PooledArrowAllocator.Instance), small.Build(PooledArrowAllocator.Instance)], rows))
         {
-            ParquetWriter.Write(stream, schema, [batch], new ParquetWriteOptions { Compression = SnappyCompression.Instance, DataPageRows = 256, LeaveOpen = true });
+            ParquetWriter.Write(stream, schema, [batch], new ParquetWriteOptions { Compression = SnappyCompression.Instance, DataPageRows = 256 });
         }
         byte[] bytes = stream.ToArray();
         using (ParquetFile file = ParquetFile.Open(bytes))
@@ -356,7 +355,6 @@ public sealed class ParquetReadAheadTests : IDisposable
             DataPageRows = 256,
             PageIndex = false,
             Encryption = Encryption(encryption),
-            LeaveOpen = true,
         });
         byte[] bytes = stream.ToArray();
         ParquetDecryptionOptions? keys = encryption == "plain" ? null : new(Key);

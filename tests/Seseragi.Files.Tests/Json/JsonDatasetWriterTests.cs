@@ -45,22 +45,21 @@ public sealed class JsonDatasetWriterTests : IDisposable
     }
 
     [Theory]
-    [InlineData(JsonFormat.Lines, JsonCompression.None, ".jsonl")]
-    [InlineData(JsonFormat.Document, JsonCompression.None, ".json")]
-    [InlineData(JsonFormat.Lines, JsonCompression.Gzip, ".jsonl.gz")]
-    [InlineData(JsonFormat.Document, JsonCompression.Zstd, ".json.zst")]
-    public void AnUnpartitionedWrite_ReadsBack_FilesCutByRows(JsonFormat format, JsonCompression compression, string extension)
+    [InlineData(JsonFormat.Lines, "none", ".jsonl")]
+    [InlineData(JsonFormat.Document, "none", ".json")]
+    [InlineData(JsonFormat.Lines, "gzip", ".jsonl.gz")]
+    [InlineData(JsonFormat.Document, "zstd", ".json.zst")]
+    public void AnUnpartitionedWrite_ReadsBack_FilesCutByRows(JsonFormat format, string compression, string extension)
     {
         using RecordBatch a = Batch(0, 5000), b = Batch(5000, 2500);
-        var options = new JsonDatasetWriteOptions { Writer = new JsonWriteOptions { Format = format, Compression = compression }, MaxRowsPerFile = 3000 };
-        DatasetWriteResult<DatasetWrittenFile> result = JsonDatasetWriter.Write(At("u"), a.Schema, [a, b], options);
+        DatasetWriteResult<DatasetWrittenFile> result = JsonDatasetWriter.Write(At("u"), a.Schema, [a, b], new() { Format = format, Compression = Codec(compression) }, new() { MaxRowsPerFile = 3000 });
         Assert.Equal([3000L, 3000, 1500], result.Files.Select(f => f.Rows));
         Assert.All(result.Files, f => Assert.EndsWith(extension, f.Path));
         Assert.Equal(Enumerable.Range(0, 3).Select(i => $"part-{i:D5}-{result.WriteId}{extension}"), result.Files.Select(f => Path.GetFileName(f.Path)));
         List<string> expected = [.. ArrowRender.Rows(a), .. ArrowRender.Rows(b)];
         Assert.Equal(expected, ReadBack(At("u"), new JsonDatasetOptions { Format = format, Schema = a.Schema }));
         // A file holds the text JsonWriter writes.
-        if (compression == JsonCompression.None && format == JsonFormat.Lines)
+        if (compression == "none" && format == JsonFormat.Lines)
         {
             using RecordBatch first = a.Slice(0, 3000);
             Assert.Equal(JsonWriter.WriteString(a.Schema, [first]), File.ReadAllText(result.Files[0].Path));
@@ -71,7 +70,7 @@ public sealed class JsonDatasetWriterTests : IDisposable
     public void AnUnpartitionedWrite_CutsFilesBySize()
     {
         using RecordBatch a = Batch(0, 20_000);
-        var result = JsonDatasetWriter.Write(At("s"), a.Schema, [a], new JsonDatasetWriteOptions { ApproxBytesPerFile = 100_000 });
+        var result = JsonDatasetWriter.Write(At("s"), a.Schema, [a], dataset: new() { ApproxBytesPerFile = 100_000 });
         Assert.True(result.Files.Count > 3);
         Assert.All(result.Files.SkipLast(1), f => Assert.InRange(f.Bytes, 90_000, 200_000));
         Assert.All(result.Files, f => Assert.Equal(new FileInfo(f.Path).Length, f.Bytes));
@@ -84,8 +83,8 @@ public sealed class JsonDatasetWriterTests : IDisposable
     public void APartitionedWrite_PutsRowsInHiveDirectories_NullsInTheDefaultOne(bool include)
     {
         using RecordBatch a = Batch(0, 3000), b = Batch(3000, 3000);
-        var options = new JsonDatasetWriteOptions { PartitionBy = ["k"], IncludePartitionColumns = include, MaxDegreeOfParallelism = 4 };
-        DatasetWriteResult<DatasetWrittenFile> result = JsonDatasetWriter.Write(At("p"), a.Schema, [a, b], options);
+        DatasetWriteResult<DatasetWrittenFile> result = JsonDatasetWriter.Write(At("p"), a.Schema, [a, b], new() { MaxDegreeOfParallelism = 4 },
+            new() { PartitionBy = ["k"], IncludePartitionColumns = include });
         Assert.Equal(["k=__HIVE_DEFAULT_PARTITION__", "k=p0", "k=p1", "k=p2"], result.Files.Select(f => Path.GetFileName(Path.GetDirectoryName(f.Path)!)).Order());
         string firstLine = File.ReadLines(result.Files.First(f => f.Path.Contains("k=p1")).Path).First();
         Assert.Equal(include, firstLine.Contains("\"k\":"));
@@ -97,14 +96,17 @@ public sealed class JsonDatasetWriterTests : IDisposable
         Assert.Equal(expected.Order(), rows.Order());
     }
 
+    /// <summary>The compression of a name.</summary>
+    private static ITextCompression Codec(string name) => name switch { "gzip" => Compression.Gzip(), "zstd" => Compression.Zstd(), _ => Compression.None };
+
     // A file's text, decompressed.
-    private static string Text(string path, JsonCompression compression)
+    private static string Text(string path, string compression)
     {
         using Stream file = File.OpenRead(path);
         using Stream text = compression switch
         {
-            JsonCompression.Gzip => new GZipStream(file, CompressionMode.Decompress),
-            JsonCompression.Zstd => new ZstdSharp.DecompressionStream(file),
+            "gzip" => new GZipStream(file, CompressionMode.Decompress),
+            "zstd" => new ZstdSharp.DecompressionStream(file),
             _ => file,
         };
         using var reader = new StreamReader(text, Encoding.UTF8);
@@ -117,19 +119,19 @@ public sealed class JsonDatasetWriterTests : IDisposable
     /// and brackets across runs and pieces included, compressed files once decompressed.
     /// </summary>
     [Theory]
-    [InlineData(JsonFormat.Lines, JsonCompression.None)]
-    [InlineData(JsonFormat.Document, JsonCompression.None)]
-    [InlineData(JsonFormat.Lines, JsonCompression.Gzip)]
-    [InlineData(JsonFormat.Document, JsonCompression.Zstd)]
-    public void ManySmallRunsOfAPartition_AreEncodedIntoItsFile_AsJsonWriterWritesThem(JsonFormat format, JsonCompression compression)
+    [InlineData(JsonFormat.Lines, "none")]
+    [InlineData(JsonFormat.Document, "none")]
+    [InlineData(JsonFormat.Lines, "gzip")]
+    [InlineData(JsonFormat.Document, "zstd")]
+    public void ManySmallRunsOfAPartition_AreEncodedIntoItsFile_AsJsonWriterWritesThem(JsonFormat format, string compression)
     {
         // 40k rows in batches of 2000: each partition takes about 500 rows of each batch; pieces of 16 KiB fill many times.
         RecordBatch[] batches = [.. Enumerable.Range(0, 20).Select(i => Batch(i * 2000, 2000))];
         try
         {
-            var writer = new JsonWriteOptions { Format = format, Compression = compression, PieceBytes = 16 << 10 };
+            var writer = new JsonWriteOptions { Format = format, Compression = Codec(compression), PieceBytes = 16 << 10 };
             DatasetWriteResult<DatasetWrittenFile> result = JsonDatasetWriter.Write(At("g"), batches[0].Schema, batches,
-                new JsonDatasetWriteOptions { PartitionBy = ["k"], IncludePartitionColumns = false, Writer = writer, MaxDegreeOfParallelism = 4 });
+                writer with { MaxDegreeOfParallelism = 4 }, new() { PartitionBy = ["k"], IncludePartitionColumns = false });
             Assert.Equal(4, result.Files.Count);
             Assert.Equal(40_000, result.Files.Sum(f => f.Rows));
             // Each row's object as JsonWriter writes it (the files leave the partition column out), by partition.
@@ -173,7 +175,7 @@ public sealed class JsonDatasetWriterTests : IDisposable
         try
         {
             var writer = new JsonWriteOptions { Format = format };
-            DatasetWriteResult<DatasetWrittenFile> result = JsonDatasetWriter.Write(At("o"), batches[0].Schema, batches, new JsonDatasetWriteOptions { Writer = writer });
+            DatasetWriteResult<DatasetWrittenFile> result = JsonDatasetWriter.Write(At("o"), batches[0].Schema, batches, writer);
             Assert.Equal(JsonWriter.WriteString(batches[0].Schema, batches, writer), File.ReadAllText(Assert.Single(result.Files).Path));
         }
         finally
@@ -191,7 +193,7 @@ public sealed class JsonDatasetWriterTests : IDisposable
         for (int i = 0; i < 100; i++) k.Append($"p{i % 4}");
         using RecordBatch maps = JsonWriterWindowTests.Maps(new Schema([schema.FieldsList[0]], null), 100, 57, -1); // a null map key
         using var batch = new RecordBatch(schema, [maps.Column(0), k.Build(Kaminari.Sazanami.Arrow.Builders.PooledArrowAllocator.Instance)], 100);
-        var error = Assert.ThrowsAny<Exception>(() => JsonDatasetWriter.Write(At("f"), schema, [batch], new JsonDatasetWriteOptions { PartitionBy = ["k"] }));
+        var error = Assert.ThrowsAny<Exception>(() => JsonDatasetWriter.Write(At("f"), schema, [batch], dataset: new() { PartitionBy = ["k"] }));
         Assert.Contains("Row 14", error.ToString()); // row 57 is partition p1's 15th
         Assert.Empty(Directory.Exists(At("f")) ? Directory.GetFiles(At("f"), "*", SearchOption.AllDirectories) : []);
     }
@@ -214,8 +216,7 @@ public sealed class JsonDatasetWriterTests : IDisposable
     public void TypedRows_RoundTrip_PartitionedByAnEnum()
     {
         Trade[] rows = ParquetWriterOfTTests.Trades(5000);
-        var options = new JsonDatasetWriteOptions { PartitionBy = ["Side"] };
-        DatasetWriteResult<DatasetWrittenFile> result = JsonDatasetWriter.WriteRows(At("t"), rows, options);
+        DatasetWriteResult<DatasetWrittenFile> result = JsonDatasetWriter.WriteRows(At("t"), rows, dataset: new() { PartitionBy = ["Side"] });
         Assert.Equal(3, result.Files.Count);
         // GUIDs are written as strings.
         Assert.Contains($"\"Ref\":\"{rows[0].Ref}\"", File.ReadAllText(result.Files.First(f => f.Path.Contains("Side=Buy")).Path));

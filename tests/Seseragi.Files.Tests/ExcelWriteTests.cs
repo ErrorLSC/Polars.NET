@@ -58,7 +58,7 @@ public class ExcelWriteTests
     private static (Schema Schema, List<string> Rows) WriteAndRead(RecordBatch batch, ExcelWriteOptions? options = null, ExcelReadOptions? read = null)
     {
         var ms = new MemoryStream();
-        ExcelWriter.Write(ms, batch.Schema, [batch], (options ?? new()) with { LeaveOpen = true });
+        ExcelWriter.Write(ms, batch.Schema, [batch], options);
         ms.Position = 0;
         using var reader = ExcelReader.Open(ms, read);
         return (reader.Schema, ArrowRender.Rows(reader.ReadBatches()));
@@ -143,7 +143,7 @@ public class ExcelWriteTests
         const int rows = 50_000;
         var ms = new MemoryStream();
         var schema = new Schema([new Field("id", Int32Type.Default, true), new Field("s", StringType.Default, true)], null);
-        using (var writer = ExcelWriter.Create(ms, schema, new() { LeaveOpen = true }))
+        using (var writer = ExcelWriter.Create(ms, schema, leaveOpen: true))
         {
             for (int start = 0; start < rows; start += 10_000)
             {
@@ -169,7 +169,7 @@ public class ExcelWriteTests
     {
         var ms = new MemoryStream();
         var batch = Batch(("a", Fixed<int>(Int32Type.Default, [1, null, 3]), true));
-        await ExcelWriter.WriteAsync(ms, batch.Schema, One(batch), new() { LeaveOpen = true });
+        await ExcelWriter.WriteAsync(ms, batch.Schema, One(batch));
         ms.Position = 0;
         await using var reader = await ExcelReader.OpenAsync(ms, new() { DropEmptyRows = false });
         List<string> rows = [];
@@ -242,7 +242,7 @@ public class ExcelWriteTests
     {
         var batch = Batch(("d", Fixed<int>(Date32Type.Default, [Days(2024, 1, 2)]), true));
         var ms = new MemoryStream();
-        ExcelWriter.Write(ms, batch.Schema, [batch], new() { SheetName = "Data & more", DateFormat = "dd/mm/yyyy", LeaveOpen = true });
+        ExcelWriter.Write(ms, batch.Schema, [batch], new() { SheetName = "Data & more", DateFormat = "dd/mm/yyyy" });
         ms.Position = 0;
         using var wb = ExcelWorkbook.Open(ms, leaveOpen: true);
         Assert.Equal("Data & more", Assert.Single(wb.Sheets).Name);

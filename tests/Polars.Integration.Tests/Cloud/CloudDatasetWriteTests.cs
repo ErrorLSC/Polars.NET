@@ -42,21 +42,12 @@ public abstract class CloudDatasetWriteContract
     /// <summary>The formats written: the dataset formats, and Avro.</summary>
     public static TheoryData<string> Formats => ["parquet", "ipc", "ipcstream", "json", "avro"];
 
-    private static DatasetWriteOptions Options(string format, IWritableFileStore store) => format switch
+    private static List<DatasetWrittenFile> Write(string format, string path, IEnumerable<RecordBatch> batches, DatasetWriteOptions options, IParquetCompression? compression = null) => format switch
     {
-        "parquet" => new ParquetDatasetWriteOptions { Store = store },
-        "avro" => new AvroDatasetWriteOptions { Store = store },
-        "ipc" => new IpcDatasetWriteOptions { Store = store },
-        "json" => new JsonDatasetWriteOptions { Store = store },
-        _ => new IpcDatasetWriteOptions { Store = store, Writer = new IpcWriteOptions { Format = IpcFormat.Stream } },
-    };
-
-    private static List<DatasetWrittenFile> Write(string path, IEnumerable<RecordBatch> batches, DatasetWriteOptions options) => options switch
-    {
-        ParquetDatasetWriteOptions parquet => [.. ParquetDatasetWriter.Write(path, TheSchema, batches, parquet).Files],
-        JsonDatasetWriteOptions json => [.. JsonDatasetWriter.Write(path, TheSchema, batches, json).Files],
-        AvroDatasetWriteOptions avro => [.. AvroDatasetWriter.Write(path, TheSchema, batches, avro).Files],
-        _ => [.. IpcDatasetWriter.Write(path, TheSchema, batches, (IpcDatasetWriteOptions)options).Files],
+        "parquet" => [.. ParquetDatasetWriter.Write(path, TheSchema, batches, new() { Compression = compression ?? Compression.Snappy }, options).Files],
+        "json" => [.. JsonDatasetWriter.Write(path, TheSchema, batches, dataset: options).Files],
+        "avro" => [.. AvroDatasetWriter.Write(path, TheSchema, batches, dataset: options).Files],
+        _ => [.. IpcDatasetWriter.Write(path, TheSchema, batches, new() { Format = format == "ipc" ? IpcFormat.File : IpcFormat.Stream }, options).Files],
     };
 
     private static async IAsyncEnumerable<RecordBatch> Async(IEnumerable<RecordBatch> batches)
@@ -68,12 +59,12 @@ public abstract class CloudDatasetWriteContract
         }
     }
 
-    private static async Task<List<DatasetWrittenFile>> WriteAsync(string path, IEnumerable<RecordBatch> batches, DatasetWriteOptions options) => options switch
+    private static async Task<List<DatasetWrittenFile>> WriteAsync(string format, string path, IEnumerable<RecordBatch> batches, DatasetWriteOptions options, IParquetCompression? compression = null) => format switch
     {
-        ParquetDatasetWriteOptions parquet => [.. (await ParquetDatasetWriter.WriteAsync(path, TheSchema, Async(batches), parquet)).Files],
-        JsonDatasetWriteOptions json => [.. (await JsonDatasetWriter.WriteAsync(path, TheSchema, Async(batches), json)).Files],
-        AvroDatasetWriteOptions avro => [.. (await AvroDatasetWriter.WriteAsync(path, TheSchema, Async(batches), avro)).Files],
-        _ => [.. (await IpcDatasetWriter.WriteAsync(path, TheSchema, Async(batches), (IpcDatasetWriteOptions)options)).Files],
+        "parquet" => [.. (await ParquetDatasetWriter.WriteAsync(path, TheSchema, Async(batches), new() { Compression = compression ?? Compression.Snappy }, options)).Files],
+        "json" => [.. (await JsonDatasetWriter.WriteAsync(path, TheSchema, Async(batches), dataset: options)).Files],
+        "avro" => [.. (await AvroDatasetWriter.WriteAsync(path, TheSchema, Async(batches), dataset: options)).Files],
+        _ => [.. (await IpcDatasetWriter.WriteAsync(path, TheSchema, Async(batches), new() { Format = format == "ipc" ? IpcFormat.File : IpcFormat.Stream }, options)).Files],
     };
 
     /// <summary>(id, k) of every row read back from <paramref name="path"/> (k from the partitions when partitioned), sorted.</summary>
@@ -141,7 +132,7 @@ public abstract class CloudDatasetWriteContract
         string root = NewRoot();
         FileSystemStore store = CloudFileStore.Open(Bucket, Keys);
         List<RecordBatch> batches = [Batch(0, 20_000), Batch(20_000, 7), Batch(20_007, 13_000)];
-        List<DatasetWrittenFile> files = Write($"{root}/w", batches, Options(format, store) with { PartitionBy = ["k"], MaxRowsPerFile = 3000 });
+        List<DatasetWrittenFile> files = Write(format, $"{root}/w", batches, new() { Store = store, PartitionBy = ["k"], MaxRowsPerFile = 3000 });
         Assert.Equal(files.Select(f => f.Path).Order(StringComparer.Ordinal), await List(store, $"{root}/w/"));
         Assert.Contains(files, f => f.Path.Contains("/w/k=x%2Fy/", StringComparison.Ordinal));
         Assert.Contains(files, f => f.Path.Contains("/w/k=__HIVE_DEFAULT_PARTITION__/", StringComparison.Ordinal));
@@ -157,10 +148,7 @@ public abstract class CloudDatasetWriteContract
         FileSystemStore store = CloudFileStore.Open(Bucket, Keys);
         // Some 30 MB, uncompressed: three upload parts of 10 MiB.
         List<RecordBatch> batches = [.. Enumerable.Range(0, 8).Select(b => Batch(b * 100_000L, 100_000))];
-        DatasetWriteOptions options = format == "parquet"
-            ? new ParquetDatasetWriteOptions { Store = store, Writer = new ParquetWriteOptions { Compression = NoCompression.Instance, StoreArrowSchema = false } }
-            : Options(format, store);
-        DatasetWrittenFile file = Assert.Single(Write($"{root}/big", batches, options));
+        DatasetWrittenFile file = Assert.Single(Write(format, $"{root}/big", batches, new() { Store = store }, Compression.None));
         Assert.True(file.Bytes > 25L << 20, $"{file.Bytes} bytes");
         Assert.Equal(file.Bytes, (await store.StatAsync(file.Path))!.Value.Size);
         Assert.Equal(Expected(0, 800_000), Read(format, $"{root}/big/", store, partitioned: false));
@@ -172,14 +160,14 @@ public abstract class CloudDatasetWriteContract
     {
         string root = NewRoot();
         FileSystemStore store = CloudFileStore.Open(Bucket, Keys);
-        Write($"{root}/t2", [Batch(0, 10)], Options(format, store)); // a sibling prefix is another dataset
-        Write($"{root}/t", [Batch(0, 100)], Options(format, store) with { PartitionBy = ["k"] });
-        Assert.Throws<IOException>(() => Write($"{root}/t", [Batch(0, 10)], Options(format, store)));
-        Write($"{root}/t", [Batch(100, 5)], Options(format, store) with { PartitionBy = ["k"], ExistingData = ExistingData.Append });
+        Write(format, $"{root}/t2", [Batch(0, 10)], new() { Store = store }); // a sibling prefix is another dataset
+        Write(format, $"{root}/t", [Batch(0, 100)], new() { Store = store, PartitionBy = ["k"] });
+        Assert.Throws<IOException>(() => Write(format, $"{root}/t", [Batch(0, 10)], new() { Store = store }));
+        Write(format, $"{root}/t", [Batch(100, 5)], new() { Store = store, PartitionBy = ["k"], ExistingData = ExistingData.Append });
         Assert.Equal(Expected(0, 105), Read(format, $"{root}/t/", store, partitioned: true));
         // Rows of partition 'a b' only: its old files go, the other partitions stay.
         var fresh = new RecordBatch(TheSchema, [.. Enumerable.Range(0, 3).Select(c => Batch(1000, 1).Column(c))], 1);
-        Write($"{root}/t", [fresh], Options(format, store) with { PartitionBy = ["k"], ExistingData = ExistingData.ReplacePartitions });
+        Write(format, $"{root}/t", [fresh], new() { Store = store, PartitionBy = ["k"], ExistingData = ExistingData.ReplacePartitions });
         List<string> rows = Read(format, $"{root}/t/", store, partitioned: true);
         Assert.Equal(105 - 21 + 1, rows.Count);
         Assert.Contains("1000|a b", rows);
@@ -194,12 +182,13 @@ public abstract class CloudDatasetWriteContract
         string root = NewRoot();
         FileSystemStore store = CloudFileStore.Open(Bucket, Keys);
         // The third file's name fails: the two published are deleted.
-        DatasetWriteOptions options = Options(format, store) with
+        DatasetWriteOptions options = new()
         {
+            Store = store,
             MaxRowsPerFile = 100,
             FileName = n => n.Index < 2 ? $"part-{n.Index}{n.Extension}" : throw new InvalidOperationException("no name"),
         };
-        var error = Assert.Throws<InvalidOperationException>(() => Write($"{root}/f", [Batch(0, 250)], options));
+        var error = Assert.Throws<InvalidOperationException>(() => Write(format, $"{root}/f", [Batch(0, 250)], options));
         Assert.Equal("no name", error.Message);
         Assert.Empty(await List(store, $"{root}/f/"));
     }
@@ -214,19 +203,16 @@ public abstract class CloudDatasetWriteContract
     {
         string root = NewRoot();
         FileSystemStore store = CloudFileStore.Open(Bucket, Keys);
-        List<DatasetWrittenFile> files = await WriteAsync($"{root}/w", [Batch(0, 20_000), Batch(20_000, 7), Batch(20_007, 13_000)],
-            Options(format, store) with { PartitionBy = ["k"], MaxRowsPerFile = 3000 });
+        List<DatasetWrittenFile> files = await WriteAsync(format, $"{root}/w", [Batch(0, 20_000), Batch(20_000, 7), Batch(20_007, 13_000)],
+            new() { Store = store, PartitionBy = ["k"], MaxRowsPerFile = 3000 });
         Assert.Equal(files.Select(f => f.Path).Order(StringComparer.Ordinal), await List(store, $"{root}/w/"));
         Assert.Equal(Expected(0, 33_007), Read(format, $"{root}/w/", store, partitioned: true));
-        DatasetWriteOptions big = format == "parquet"
-            ? new ParquetDatasetWriteOptions { Store = store, Writer = new ParquetWriteOptions { Compression = NoCompression.Instance, StoreArrowSchema = false } }
-            : Options(format, store);
-        DatasetWrittenFile file = Assert.Single(await WriteAsync($"{root}/big", [.. Enumerable.Range(0, 8).Select(b => Batch(b * 100_000L, 100_000))], big));
+        DatasetWrittenFile file = Assert.Single(await WriteAsync(format, $"{root}/big", [.. Enumerable.Range(0, 8).Select(b => Batch(b * 100_000L, 100_000))], new() { Store = store }, Compression.None));
         Assert.True(file.Bytes > 25L << 20, $"{file.Bytes} bytes");
         Assert.Equal(file.Bytes, (await store.StatAsync(file.Path))!.Value.Size);
         Assert.Equal(Expected(0, 800_000), Read(format, $"{root}/big/", store, partitioned: false));
         var fresh = new RecordBatch(TheSchema, [.. Enumerable.Range(0, 3).Select(c => Batch(1000, 1).Column(c))], 1);
-        await WriteAsync($"{root}/w", [fresh], Options(format, store) with { PartitionBy = ["k"], ExistingData = ExistingData.ReplacePartitions });
+        await WriteAsync(format, $"{root}/w", [fresh], new() { Store = store, PartitionBy = ["k"], ExistingData = ExistingData.ReplacePartitions });
         List<string> rows = Read(format, $"{root}/w/", store, partitioned: true);
         Assert.Contains("1000|a b", rows);
         Assert.DoesNotContain("0|a b", rows);
@@ -242,7 +228,7 @@ public abstract class CloudDatasetWriteContract
         {
             string path = $"{root}/{(cancel ? "c" : "a")}";
             await using ParquetDatasetWriter writer = await ParquetDatasetWriter.CreateAsync(path, TheSchema,
-                new ParquetDatasetWriteOptions { Store = store, MaxRowsPerFile = 1000 });
+                dataset: new() { Store = store, MaxRowsPerFile = 1000 });
             await writer.WriteAsync(Batch(0, 5000));
             await writer.WriteAsync(Batch(5000, 5000));
             for (var waited = System.Diagnostics.Stopwatch.StartNew(); (await List(store, $"{path}/")).Count == 0 && waited.Elapsed < TimeSpan.FromSeconds(20);)
@@ -268,7 +254,7 @@ public abstract class CloudDatasetWriteContract
     {
         string root = NewRoot();
         FileSystemStore store = CloudFileStore.Open(Bucket, Keys);
-        Write($"{root}/a", [Batch(0, 5000)], Options("avro", store) with { PartitionBy = ["k"], MaxRowsPerFile = 700 });
+        Write("avro", $"{root}/a", [Batch(0, 5000)], new() { Store = store, PartitionBy = ["k"], MaxRowsPerFile = 700 });
         Polars.NET.Core.Storage.CloudArgs cloud = Polars.NET.Core.Storage.CloudArgs.ForLocation(root, [.. Keys.Keys], [.. Keys.Values]);
         using var lf = new Polars.CSharp.LazyFrame(Polars.NET.Core.Avro.ManagedAvro.ScanAvro($"{root}/a/", null, null, null, true, null, true, null, 0, "file",
             true, null, true, cloud));

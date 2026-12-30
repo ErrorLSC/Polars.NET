@@ -67,27 +67,27 @@ internal sealed class CsvWriteCases(IReadOnlyList<string> seeds) : IFuzzCases
             traits.Add(roundTrip ? "roundtrip" : "options:any");
             var reference = Write(schema, batches, options with
             {
-                MaxDegreeOfParallelism = 1, BatchOwnership = BatchOwnership.Caller, PieceBytes = 1 << 26, WindowPieces = 1,
-            }, Output.Stream, async: false, null, null);
+                MaxDegreeOfParallelism = 1, PieceBytes = 1 << 26, WindowPieces = 1,
+            }, BatchOwnership.Caller, Output.Stream, async: false, null, null);
 
-            bool text = options.Encoding.Given is null && options.Compression == CsvCompression.None;
+            bool text = options.Encoding.Given is null && options.Compression is null or NoCompression;
             var output = (Output)random.Next(text ? 5 : 3);
             bool useAsync = random.Next(3) == 0;
             int threads = random.Next(1, 9);
+            BatchOwnership ownership = random.Next(2) == 0 ? BatchOwnership.Writer : BatchOwnership.Caller;
             CsvWriteOptions candidateOptions = options with
             {
                 MaxDegreeOfParallelism = threads,
-                BatchOwnership = random.Next(2) == 0 ? BatchOwnership.Writer : BatchOwnership.Caller,
                 PieceBytes = random.Next(3) switch { 0 => random.Next(1, 64), 1 => random.Next(64, 1 << 14), _ => random.Next(1 << 14, 1 << 20) },
                 WindowPieces = random.Next(3) == 0 ? random.Next(1, 8) : 0,
                 WindowBytes = random.Next(2) == 0 ? random.Next(1, 1 << 16) : 8L << 20,
                 InFlightBytes = random.Next(3) == 0 ? random.Next(1, 1 << 16) : 256L << 20,
             };
             List<RecordBatch> split = Resplit(random, batches);
-            traits.AddRange([$"output:{output}", $"threads:{threads}", $"own:{candidateOptions.BatchOwnership}", useAsync ? "async" : "sync",
+            traits.AddRange([$"output:{output}", $"threads:{threads}", $"own:{ownership}", useAsync ? "async" : "sync",
                 $"enc:{options.Encoding}", $"comp:{options.Compression}", $"style:{options.QuoteStyle}"]);
-            var candidate = Write(schema, split, candidateOptions, output, useAsync, random.Next(4) == 0 ? new Random(random.Next()) : null, random);
-            string described = $"output {output}, threads {threads}, ownership {candidateOptions.BatchOwnership}, pieces {candidateOptions.PieceBytes}, "
+            var candidate = Write(schema, split, candidateOptions, ownership, output, useAsync, random.Next(4) == 0 ? new Random(random.Next()) : null, random);
+            string described = $"output {output}, threads {threads}, ownership {ownership}, pieces {candidateOptions.PieceBytes}, "
                 + $"window {candidateOptions.WindowPieces}/{candidateOptions.WindowBytes}, in flight {candidateOptions.InFlightBytes}, async {useAsync}, "
                 + $"batches {batches.Count} → {split.Count}";
 
@@ -136,40 +136,39 @@ internal sealed class CsvWriteCases(IReadOnlyList<string> seeds) : IFuzzCases
     // ---------------------------------------------------------------- writing
 
     // The output written (UTF-8 for text outputs), or the first refusal (anything else escapes as a finding).
-    private static (byte[]? Bytes, Exception? Error) Write(Schema schema, List<RecordBatch> batches, CsvWriteOptions options, Output output, bool async,
+    private static (byte[]? Bytes, Exception? Error) Write(Schema schema, List<RecordBatch> batches, CsvWriteOptions options, BatchOwnership ownership, Output output, bool async,
         Random? flushes, Random? copies)
     {
-        bool owned = options.BatchOwnership == BatchOwnership.Writer;
+        bool owned = ownership == BatchOwnership.Writer;
         string? path = output == Output.File ? Path.Combine(Path.GetTempPath(), $"csv-write-fuzz-{Environment.ProcessId}-{Guid.NewGuid():N}.csv") : null;
-        int given = 0;
         try
         {
             switch (output)
             {
                 case Output.String:
-                    try { return (Encoding.UTF8.GetBytes(CsvWriter.WriteString(schema, Feed(), options)), null); }
+                    try { return (Encoding.UTF8.GetBytes(CsvWriter.WriteString(schema, batches, options)), null); }
                     catch (Exception e) when (Expected(e)) { return (null, e); }
                 case Output.Text:
                 {
                     using var text = new System.IO.StringWriter();
-                    Exception? error = Run(() => CsvWriter.Create(text, schema, options));
+                    Exception? error = Run(() => CsvWriter.Create(text, schema, options, leaveOpen: true, ownership: ownership));
                     return error is null ? (Encoding.UTF8.GetBytes(text.ToString()), null) : (null, error);
                 }
                 case Output.BufferWriter:
                 {
                     var buffer = new ArrayBufferWriter<byte>();
-                    Exception? error = Run(() => CsvWriter.Create(buffer, schema, options));
+                    Exception? error = Run(() => CsvWriter.Create(buffer, schema, options, ownership: ownership));
                     return error is null ? (buffer.WrittenSpan.ToArray(), null) : (null, error);
                 }
                 case Output.File:
                 {
-                    Exception? error = Run(() => CsvWriter.Create(path!, schema, options));
+                    Exception? error = Run(() => CsvWriter.Create(path!, schema, options, ownership: ownership));
                     return error is null ? (File.ReadAllBytes(path!), null) : (null, error);
                 }
                 default:
                 {
                     using var stream = new MemoryStream();
-                    Exception? error = Run(() => CsvWriter.Create(stream, schema, options));
+                    Exception? error = Run(() => CsvWriter.Create(stream, schema, options, leaveOpen: true, ownership: ownership));
                     return error is null ? (stream.ToArray(), null) : (null, error);
                 }
             }
@@ -177,16 +176,6 @@ internal sealed class CsvWriteCases(IReadOnlyList<string> seeds) : IFuzzCases
         finally
         {
             if (path is not null) File.Delete(path);
-        }
-
-        // The batches as the writer takes them: owned ones copied (it disposes them), the caller's as they are.
-        IEnumerable<RecordBatch> Feed()
-        {
-            foreach (RecordBatch batch in batches)
-            {
-                given++;
-                yield return owned ? Copy(batch, copies) : batch;
-            }
         }
 
         Exception? Run(Func<CsvWriter> create)
@@ -227,10 +216,10 @@ internal sealed class CsvWriteCases(IReadOnlyList<string> seeds) : IFuzzCases
     // The refusals of the contract.
     private static bool Expected(Exception e) => e is CsvWriteException or ArgumentException or NotSupportedException;
 
-    private static byte[] Decompressed(byte[] bytes, CsvCompression compression)
+    private static byte[] Decompressed(byte[] bytes, ITextCompression? compression)
     {
-        if (compression == CsvCompression.None) return bytes;
-        using Stream unpacked = compression == CsvCompression.Gzip
+        if (compression is null or NoCompression) return bytes;
+        using Stream unpacked = compression is GzipCompression
             ? new GZipStream(new MemoryStream(bytes), CompressionMode.Decompress)
             : new ZstdSharp.DecompressionStream(new MemoryStream(bytes));
         using var plain = new MemoryStream();
@@ -352,10 +341,13 @@ internal sealed class CsvWriteCases(IReadOnlyList<string> seeds) : IFuzzCases
             DateFormat = Format(DotNetDates, ChronoDates),
             TimeFormat = Format(DotNetTimes, ChronoTimes),
             DatetimeFormat = Format(DotNetStamps, ChronoStamps),
-            Compression = random.Next(5) switch { 0 => CsvCompression.Gzip, 1 => CsvCompression.Zstd, _ => CsvCompression.None },
+            Compression = random.Next(5) switch
+            {
+                0 => Compression.Gzip(random.Next(3) == 0 ? random.Next(0, 10) : 6),
+                1 => Compression.Zstd(random.Next(3) == 0 ? random.Next(1, 20) : 3),
+                _ => null,
+            },
         };
-        if (options.Compression != CsvCompression.None && random.Next(3) == 0)
-            options = options with { CompressionLevel = random.Next(10) == 0 ? random.Next(-2, 30) : options.Compression == CsvCompression.Gzip ? random.Next(0, 10) : random.Next(1, 20) };
         if (random.Next(4) == 0)
         {
             int page = Pick(random, CodePages);

@@ -46,15 +46,14 @@ public class CsvWriterTests
                     WindowPieces = random.Next(3) == 0 ? 0 : random.Next(1, 6),
                     WindowBytes = random.Next(2) == 0 ? 8L << 20 : random.Next(1, 5000), // with WindowPieces 0: windows resized per batch
                     InFlightBytes = random.Next(2) == 0 ? random.Next(1, 4000) : 256L << 20,
-                    BatchOwnership = random.Next(2) == 0 ? BatchOwnership.Caller : BatchOwnership.Writer,
-                    LeaveOpen = true,
                     Encoding = random.Next(3) == 0 ? CsvEncoding.FromCodePage(((int[])[932, 1200, 54936, 1252])[random.Next(4)]).Lossy() : CsvEncoding.LossyUTF8,
                 };
+                BatchOwnership ownership = random.Next(2) == 0 ? BatchOwnership.Caller : BatchOwnership.Writer;
                 using var output = new MemoryStream();
-                using (CsvWriter writer = CsvWriter.Create(output, schema, options))
+                using (CsvWriter writer = CsvWriter.Create(output, schema, options, leaveOpen: true, ownership: ownership))
                     foreach (RecordBatch part in parts)
                     {
-                        writer.Write(options.BatchOwnership == BatchOwnership.Writer ? Owned(part) : part);
+                        writer.Write(ownership == BatchOwnership.Writer ? Owned(part) : part);
                         if (random.Next(5) == 0) writer.Flush();
                     }
                 byte[] encoded = options.Encoding.Given is { } e ? Kaminari.Sazanami.Text.TextEncoder.Clone(e, replace: true).GetBytes(Encoding.UTF8.GetString(expected)) : expected;
@@ -184,9 +183,9 @@ public class CsvWriterTests
     }
 
     [Theory]
-    [InlineData(CsvCompression.Gzip)]
-    [InlineData(CsvCompression.Zstd)]
-    public void CompressedOutput_DecompressesToTheText(CsvCompression compression)
+    [InlineData("gzip")]
+    [InlineData("zstd")]
+    public void CompressedOutput_DecompressesToTheText(string compression)
     {
         var (schema, batches) = Written();
         try
@@ -195,8 +194,8 @@ public class CsvWriterTests
             foreach (bool rows in (bool[])[true, false])
             {
                 using var output = new MemoryStream();
-                CsvWriter.Write(output, schema, rows ? batches : [], new CsvWriteOptions { Compression = compression, PieceBytes = 200, MaxDegreeOfParallelism = 3 });
-                using Stream unpacked = compression == CsvCompression.Gzip
+                CsvWriter.Write(output, schema, rows ? batches : [], new CsvWriteOptions { Compression = compression == "gzip" ? Compression.Gzip() : Compression.Zstd(), PieceBytes = 200, MaxDegreeOfParallelism = 3 });
+                using Stream unpacked = compression == "gzip"
                     ? new GZipStream(new MemoryStream(output.ToArray()), CompressionMode.Decompress)
                     : new ZstdSharp.DecompressionStream(new MemoryStream(output.ToArray()));
                 using var plain = new MemoryStream();
@@ -377,10 +376,35 @@ public class CsvWriterTests
     {
         var schema = new Schema([F("a", Int64Type.Default)], null);
         foreach (CsvWriteOptions options in (CsvWriteOptions[])[new() { Separator = 'é' }, new() { Separator = '\n' }, new() { Quote = ',' },
-            new() { Quote = '\r' }, new() { MaxDegreeOfParallelism = 0 }, new() { CompressionLevel = 3 },
-            new() { Compression = CsvCompression.Gzip, CompressionLevel = 10 }])
+            new() { Quote = '\r' }, new() { MaxDegreeOfParallelism = 0 }, new() { FloatPrecision = -1 }])
             Assert.ThrowsAny<ArgumentException>(() => CsvWriter.Create(new MemoryStream(), schema, options));
-        Assert.Throws<ArgumentException>(() => CsvWriter.Create(new StringWriter(), schema, new CsvWriteOptions { Compression = CsvCompression.Zstd }));
+        Assert.Throws<ArgumentException>(() => CsvWriter.Create(new StringWriter(), schema, new CsvWriteOptions { Compression = Compression.Zstd() }));
+    }
+
+    /// <summary>A file with no compression said is compressed as its name ends; one said wins, whatever the name.</summary>
+    [Theory]
+    [InlineData("a.csv", null, "text")]
+    [InlineData("a.csv.gz", null, "gzip")]
+    [InlineData("a.csv.GZ", null, "gzip")]
+    [InlineData("a.csv.zst", null, "zstd")]
+    [InlineData("a.csv.gz", "none", "text")]
+    [InlineData("a.csv.gz", "zstd", "zstd")]
+    [InlineData("a.csv", "gzip", "gzip")]
+    public void AFile_IsCompressedAsItsNameEnds_UnlessTheOptionsSay(string name, string? said, string written)
+    {
+        string directory = Directory.CreateTempSubdirectory("csv-names").FullName;
+        try
+        {
+            string path = Path.Combine(directory, name);
+            var schema = new Schema([F("a", Int64Type.Default)], null);
+            ITextCompression? compression = said switch { "none" => Compression.None, "gzip" => Compression.Gzip(), "zstd" => Compression.Zstd(), _ => null };
+            CsvWriter.Write(path, schema, [], new CsvWriteOptions { Compression = compression });
+            byte[] bytes = File.ReadAllBytes(path);
+            Assert.Equal(written, bytes switch { [0x1F, 0x8B, ..] => "gzip", [0x28, 0xB5, 0x2F, 0xFD, ..] => "zstd", _ => "text" });
+            using CsvReader reader = CsvReader.Open(path);
+            Assert.Equal("a", Assert.Single(reader.Schema.FieldsList).Name);
+        }
+        finally { Directory.Delete(directory, recursive: true); }
     }
 
     /// <summary>
@@ -400,8 +424,8 @@ public class CsvWriterTests
                 using var output = new MemoryStream();
                 var writer = CsvWriter.Create(output, schema, new CsvWriteOptions
                 {
-                    MaxDegreeOfParallelism = threads, BatchOwnership = ownership, PieceBytes = 4096, WindowPieces = 256,
-                });
+                    MaxDegreeOfParallelism = threads, PieceBytes = 4096, WindowPieces = 256,
+                }, ownership: ownership);
                 foreach (double?[] part in parts) writer.Write(Numbers(out _, part)); // the writer disposes what it owns
                 writer.Complete();
                 Assert.InRange(writer.PeakEncoding, 1, threads);
@@ -425,15 +449,15 @@ public class CsvWriterTests
         var random = new Random(11);
         double?[][] parts = [.. Enumerable.Range(0, 10).Select(i => (double?[])[.. Enumerable.Range(0, i % 3 == 2 ? 30 : 20_000).Select(_ => (double?)(random.NextDouble() * 1000))])];
         using RecordBatch head = Numbers(out Schema schema, parts[0]);
-        var options = new CsvWriteOptions { MaxDegreeOfParallelism = 4, BatchOwnership = ownership, PieceBytes = 4096, WindowPieces = 8 };
+        var options = new CsvWriteOptions { MaxDegreeOfParallelism = 4, PieceBytes = 4096, WindowPieces = 8 };
         using var one = new MemoryStream();
-        using (CsvWriter writer = CsvWriter.Create(one, schema, options with { LeaveOpen = true }))
+        using (CsvWriter writer = CsvWriter.Create(one, schema, options, leaveOpen: true, ownership: ownership))
         {
             foreach (double?[] part in parts) await Write(writer, part, async: false); // blocking calls (complete when they return)
             writer.Complete();
         }
         using var both = new MemoryStream();
-        using (CsvWriter writer = CsvWriter.Create(both, schema, options with { LeaveOpen = true }))
+        using (CsvWriter writer = CsvWriter.Create(both, schema, options, leaveOpen: true, ownership: ownership))
         {
             for (int i = 0; i < parts.Length; i++) await Write(writer, parts[i], async: (i + firstAsync) % 2 == 1);
             if (firstAsync == 1) await writer.CompleteAsync();
@@ -472,14 +496,14 @@ public class CsvWriterTests
         cancelled.Cancel();
         if (json)
         {
-            using var writer = Kaminari.Seseragi.Files.Json.JsonWriter.Create(output, schema, new Kaminari.Seseragi.Files.Json.JsonWriteOptions { LeaveOpen = true });
+            using var writer = Kaminari.Seseragi.Files.Json.JsonWriter.Create(output, schema, leaveOpen: true);
             await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await writer.WriteAsync(first, cancelled.Token));
             await writer.WriteAsync(first);
             await writer.CompleteAsync();
         }
         else
         {
-            using var writer = CsvWriter.Create(output, schema, new CsvWriteOptions { LeaveOpen = true, BatchOwnership = ownership });
+            using var writer = CsvWriter.Create(output, schema, leaveOpen: true, ownership: ownership);
             RecordBatch refused = ownership == BatchOwnership.Writer ? Numbers(out _, [9.5]) : first;
             await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await writer.WriteAsync(refused, cancelled.Token));
             await writer.WriteAsync(ownership == BatchOwnership.Writer ? Numbers(out _, [1.5, 2.5]) : first);
@@ -503,7 +527,7 @@ public class CsvWriterTests
         byte[] expected;
         using (var one = new MemoryStream())
         {
-            using (CsvWriter writer = CsvWriter.Create(one, schema, options with { MaxDegreeOfParallelism = 1, LeaveOpen = true }))
+            using (CsvWriter writer = CsvWriter.Create(one, schema, options with { MaxDegreeOfParallelism = 1 }, leaveOpen: true))
             {
                 foreach (double?[] part in parts) using (RecordBatch batch = Numbers(out _, part)) writer.Write(batch);
                 writer.Complete();
@@ -532,7 +556,7 @@ public class CsvWriterTests
             Parallel.For(0, 2, i =>
             {
                 outputs[i] = new MemoryStream();
-                using CsvWriter writer = CsvWriter.Create(outputs[i], schema, options with { Budget = shared, LeaveOpen = true });
+                using CsvWriter writer = CsvWriter.Create(outputs[i], schema, options with { Budget = shared }, leaveOpen: true);
                 foreach (double?[] part in parts) using (RecordBatch batch = Numbers(out _, part)) writer.Write(batch);
                 writer.Complete();
             });
@@ -595,9 +619,8 @@ public class CsvWriterTests
         using var output = new HeldStream();
         var writer = CsvWriter.Create(output, schema, new CsvWriteOptions
         {
-            Encoding = 1252, IncludeHeader = false,
-            BatchOwnership = BatchOwnership.Writer, MaxDegreeOfParallelism = 4, PieceBytes = 100,
-        });
+            Encoding = 1252, IncludeHeader = false, MaxDegreeOfParallelism = 4, PieceBytes = 100,
+        }, ownership: BatchOwnership.Writer);
         writer.Write(Rows(2000, 1500)); // owned: its pieces are encoded and written behind
         Task late = Task.Run(() => writer.Write(Rows(1, 0)));
         await Task.Delay(300);

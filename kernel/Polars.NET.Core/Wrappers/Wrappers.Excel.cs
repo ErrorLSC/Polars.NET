@@ -141,7 +141,6 @@ public readonly partial struct PolarsWrapper
             Autofit = autofit,
             FreezeHeader = freezeHeader,
             CompressionLevel = compressionLevel,
-            LeaveOpen = true,
         };
     }
 
@@ -153,7 +152,7 @@ public readonly partial struct PolarsWrapper
         ArgumentNullException.ThrowIfNull(stream);
         var options = ExcelWriteOptionsFor(sheetName, dateFormat, datetimeFormat, timeFormat, durationFormat, includeHeader, autofit, freezeHeader, compressionLevel);
         using var exported = ArrowStreamInterop.ExportToStream(df);
-        using var writer = ExcelWriter.Create(stream, exported.Schema, options);
+        using var writer = ExcelWriter.Create(stream, exported.Schema, options, leaveOpen: true);
         while (DualMode.Sync(exported.ReadNextRecordBatchAsync()) is { } batch)
         {
             using (batch) writer.Write(batch);
@@ -193,7 +192,7 @@ public readonly partial struct PolarsWrapper
 
         public void Write(RecordBatch batch)
         {
-            _writer ??= ExcelWriter.Create(stream, batch.Schema, _options);
+            _writer ??= ExcelWriter.Create(stream, batch.Schema, _options, leaveOpen: true);
             _writer.Write(batch);
         }
 
@@ -204,7 +203,7 @@ public readonly partial struct PolarsWrapper
             if (_writer is null)
             {
                 using var empty = LazyCollect(LazySlice(LazyClone(query), 0, 0), PlEngine.Auto);
-                _writer = ExcelWriter.Create(stream, ArrowSchemaOf(empty), _options);
+                _writer = ExcelWriter.Create(stream, ArrowSchemaOf(empty), _options, leaveOpen: true);
             }
             _writer.Complete();
         }

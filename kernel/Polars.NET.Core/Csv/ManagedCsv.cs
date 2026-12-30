@@ -573,18 +573,14 @@ public static class ManagedCsv
         Encoding = CsvEncoding.Of(w.Encoding, w.LossyEncoding),
         Compression = w.Compression switch
         {
-            PlExternalCompression.Uncompressed => CsvCompression.None,
-            PlExternalCompression.Gzip => CsvCompression.Gzip,
-            PlExternalCompression.ZSTD => CsvCompression.Zstd,
+            PlExternalCompression.Uncompressed => Compression.None,
+            PlExternalCompression.Gzip => w.CompressionLevel < 0 ? Compression.Gzip() : Compression.Gzip(w.CompressionLevel),
+            PlExternalCompression.ZSTD => w.CompressionLevel < 0 ? Compression.Zstd() : Compression.Zstd(w.CompressionLevel),
             _ => throw new ArgumentOutOfRangeException(nameof(w), w.Compression, "Unknown compression."),
         },
-        CompressionLevel = w.CompressionLevel < 0 || w.Compression == PlExternalCompression.Uncompressed ? null : w.CompressionLevel,
-        // The batches exported are handed over: encoded side by side, each released once encoded.
-        BatchOwnership = BatchOwnership.Writer,
-        LeaveOpen = true,
     };
 
-    // A CSV writer as the shared loops drive it.
+    // A CSV writer as the shared loops drive it. (Each owns the batches exported to it: encoded side by side, released once encoded.)
     private static FrameWriter Frame(CsvWriter writer) => new(writer.Write, writer.WriteAsync, writer.Complete, writer.CompleteAsync, writer);
 
     /// <summary>Writes a frame to a file (replaced; a failed write leaves none).</summary>
@@ -622,28 +618,28 @@ public static class ManagedCsv
     public static void WriteCsv(DataFrameHandle df, Stream stream, CsvWriteArgs args)
     {
         ArgumentNullException.ThrowIfNull(stream);
-        DualMode.Sync(WriteFrameAsync(df, schema => Frame(CsvWriter.Create(stream, schema, WriteOptions(args))), false, default));
+        DualMode.Sync(WriteFrameAsync(df, schema => Frame(CsvWriter.Create(stream, schema, WriteOptions(args), leaveOpen: true, ownership: BatchOwnership.Writer)), false, default));
     }
 
     /// <summary>Writes a frame to a stream with asynchronous writes only (flushed, left open).</summary>
     public static Task WriteCsvAsync(DataFrameHandle df, Stream stream, CsvWriteArgs args, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(stream);
-        return WriteFrameAsync(df, schema => Frame(CsvWriter.Create(stream, schema, WriteOptions(args))), true, cancellationToken).AsTask();
+        return WriteFrameAsync(df, schema => Frame(CsvWriter.Create(stream, schema, WriteOptions(args), leaveOpen: true, ownership: BatchOwnership.Writer)), true, cancellationToken).AsTask();
     }
 
     /// <summary>Writes a frame to a buffer writer (a <see cref="PipeWriter"/> is flushed as it fills, never completed).</summary>
     public static void WriteCsv(DataFrameHandle df, IBufferWriter<byte> output, CsvWriteArgs args)
     {
         ArgumentNullException.ThrowIfNull(output);
-        DualMode.Sync(WriteFrameAsync(df, schema => Frame(CsvWriter.Create(output, schema, WriteOptions(args))), false, default));
+        DualMode.Sync(WriteFrameAsync(df, schema => Frame(CsvWriter.Create(output, schema, WriteOptions(args), ownership: BatchOwnership.Writer)), false, default));
     }
 
     /// <summary>Writes a frame to a pipe with asynchronous flushes (flushed, not completed).</summary>
     public static Task WriteCsvAsync(DataFrameHandle df, PipeWriter writer, CsvWriteArgs args, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(writer);
-        return WriteFrameAsync(df, schema => Frame(CsvWriter.Create(writer, schema, WriteOptions(args))), true, cancellationToken).AsTask();
+        return WriteFrameAsync(df, schema => Frame(CsvWriter.Create(writer, schema, WriteOptions(args), ownership: BatchOwnership.Writer)), true, cancellationToken).AsTask();
     }
 
     /// <summary>A frame as CSV bytes.</summary>
@@ -712,7 +708,7 @@ public static class ManagedCsv
         {
             using (file)
             {
-                DualMode.Sync(Sink(lf, schema => Frame(CsvWriter.Create(file, schema, WriteOptions(args))), maintainOrder, false, default));
+                DualMode.Sync(Sink(lf, schema => Frame(CsvWriter.Create(file, schema, WriteOptions(args), leaveOpen: true, ownership: BatchOwnership.Writer)), maintainOrder, false, default));
                 file.Commit();
             }
         }
@@ -726,28 +722,28 @@ public static class ManagedCsv
     public static void SinkCsv(LazyFrameHandle lf, Stream stream, CsvWriteArgs args, bool maintainOrder)
     {
         ArgumentNullException.ThrowIfNull(stream);
-        DualMode.Sync(Sink(lf, schema => Frame(CsvWriter.Create(stream, schema, WriteOptions(args))), maintainOrder, false, default));
+        DualMode.Sync(Sink(lf, schema => Frame(CsvWriter.Create(stream, schema, WriteOptions(args), leaveOpen: true, ownership: BatchOwnership.Writer)), maintainOrder, false, default));
     }
 
     /// <summary>Sinks a query (consumed) into a stream with asynchronous writes only, the engine read off the caller's thread.</summary>
     public static Task SinkCsvAsync(LazyFrameHandle lf, Stream stream, CsvWriteArgs args, bool maintainOrder, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(stream);
-        return Sink(lf, schema => Frame(CsvWriter.Create(stream, schema, WriteOptions(args))), maintainOrder, true, cancellationToken).AsTask();
+        return Sink(lf, schema => Frame(CsvWriter.Create(stream, schema, WriteOptions(args), leaveOpen: true, ownership: BatchOwnership.Writer)), maintainOrder, true, cancellationToken).AsTask();
     }
 
     /// <summary>Sinks a query (consumed) into a pipe with asynchronous flushes (flushed, not completed).</summary>
     public static Task SinkCsvAsync(LazyFrameHandle lf, PipeWriter writer, CsvWriteArgs args, bool maintainOrder, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(writer);
-        return Sink(lf, schema => Frame(CsvWriter.Create(writer, schema, WriteOptions(args))), maintainOrder, true, cancellationToken).AsTask();
+        return Sink(lf, schema => Frame(CsvWriter.Create(writer, schema, WriteOptions(args), ownership: BatchOwnership.Writer)), maintainOrder, true, cancellationToken).AsTask();
     }
 
     /// <summary>A query's rows (consumed) as CSV bytes.</summary>
     public static byte[] SinkCsvToMemory(LazyFrameHandle lf, CsvWriteArgs args, bool maintainOrder)
     {
         using var output = new NativeBufferWriter();
-        DualMode.Sync(Sink(lf, schema => Frame(CsvWriter.Create(output, schema, WriteOptions(args))), maintainOrder, false, default));
+        DualMode.Sync(Sink(lf, schema => Frame(CsvWriter.Create(output, schema, WriteOptions(args), ownership: BatchOwnership.Writer)), maintainOrder, false, default));
         return output.WrittenSpan.ToArray();
     }
 
@@ -774,7 +770,7 @@ public static class ManagedCsv
         {
             IWritableFileStore? store = null;
             if (StoragePaths.IsUrl(path)) store = owner = OpenStore(path, cloud);
-            var options = new CsvDatasetWriteOptions
+            var options = new DatasetWriteOptions
             {
                 Store = store,
                 PartitionBy = partitionBy,
@@ -784,8 +780,8 @@ public static class ManagedCsv
                 MaxRowsPerFile = maxRowsPerFile == 0 ? null : (long)Math.Min(maxRowsPerFile, long.MaxValue),
                 ApproxBytesPerFile = approxBytesPerFile == 0 ? null : (long)Math.Min(approxBytesPerFile, long.MaxValue),
                 SyncOnCommit = syncOnClose != PlSyncOnClose.None,
-                Writer = WriteOptions(args) with { BatchOwnership = BatchOwnership.Caller },
             };
+            CsvWriteOptions files = WriteOptions(args);
             using CollectBatchesHandle batches = PolarsWrapper.LazyCollectBatches(lf, PlEngine.Streaming, maintainOrder);
             while (true)
             {
@@ -796,7 +792,7 @@ public static class ManagedCsv
                 {
                     using (chunk)
                     {
-                        writer ??= CsvDatasetWriter.Create(path, chunk.Schema, options);
+                        writer ??= CsvDatasetWriter.Create(path, chunk.Schema, files, options);
                         writer.Write(chunk);
                     }
                 }

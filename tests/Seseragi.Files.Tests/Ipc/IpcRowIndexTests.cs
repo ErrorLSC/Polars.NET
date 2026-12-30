@@ -20,7 +20,7 @@ public class IpcRowIndexTests
     {
         var schema = new Schema([new Field("v", Int64Type.Default, false), new Field("s", StringType.Default, true)], null);
         using var memory = new MemoryStream();
-        using (IpcWriter writer = IpcWriter.Create(memory, schema, new IpcWriteOptions { Format = format, Compression = codec, LeaveOpen = true }))
+        using (IpcWriter writer = IpcWriter.Create(memory, schema, new IpcWriteOptions { Format = format, Compression = codec }, leaveOpen: true))
         {
             long row = 0;
             for (int b = 0; b < Batches; b++)

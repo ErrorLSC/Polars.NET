@@ -3,11 +3,12 @@ using Kaminari.Seseragi.Files.IO;
 namespace Kaminari.Seseragi.Files;
 
 /// <summary>
-/// How a dataset is written, whatever the format of its files (the writers of each format take options deriving from
-/// these): where the files go, what happens to files there already, how files are cut and named, the threads and the
-/// memory the write takes.
+/// How a dataset is written, whatever the format of its files: where the files go, how rows are partitioned, what happens
+/// to files there already, how files are cut and named, the memory the write takes. The writers of each format take these
+/// beside the options of a single file (<c>ParquetWriteOptions</c>, <c>CsvWriteOptions</c>, …), whose
+/// <c>MaxDegreeOfParallelism</c> is the threads of the whole write.
 /// </summary>
-public abstract record DatasetWriteOptions
+public sealed record DatasetWriteOptions
 {
     /// <summary>
     /// The store the files are written to; null for the local file system (a <see cref="LocalFileStore"/>: relative
@@ -29,11 +30,11 @@ public abstract record DatasetWriteOptions
     public IReadOnlyList<string>? PartitionBy { get; init; }
 
     /// <summary>
-    /// Whether the partition columns are written into the files too: off by default for Parquet and Arrow IPC (their
-    /// values are in the paths, as Hive, Spark and pyarrow write them; pyarrow cannot read a column both in the files and
+    /// Whether the partition columns are written into the files too. Null (the default): as the format has it, off for
+    /// Parquet, Arrow IPC and Avro (their values are in the paths, as Hive, Spark and pyarrow write them; pyarrow cannot read a column both in the files and
     /// in the paths), on for CSV and JSON (some engines read no Hive partitions from them; every engine reads them either way).
     /// </summary>
-    public bool IncludePartitionColumns { get; init; }
+    public bool? IncludePartitionColumns { get; init; }
 
     /// <summary>What happens to files under the dataset's path already (<see cref="ExistingData.Error"/> by default).</summary>
     public ExistingData ExistingData { get; init; } = ExistingData.Error;
@@ -53,9 +54,6 @@ public abstract record DatasetWriteOptions
     /// the write's id (<see cref="Guid"/>) apart from any other write's. A name taken already fails the write.
     /// </summary>
     public Func<DatasetFileName, string>? FileName { get; init; }
-
-    /// <summary>The threads the files are encoded on (all cores by default).</summary>
-    public int MaxDegreeOfParallelism { get; init; } = Environment.ProcessorCount;
 
     /// <summary>
     /// The bytes the open files may hold in memory together (pages not written yet, writers' scratch, what the store's
@@ -80,7 +78,6 @@ public abstract record DatasetWriteOptions
         if (!Enum.IsDefined(ExistingData)) throw new ArgumentOutOfRangeException(nameof(ExistingData), ExistingData, "Unknown handling of existing data.");
         if (MaxRowsPerFile is <= 0) throw new ArgumentOutOfRangeException(nameof(MaxRowsPerFile), MaxRowsPerFile, "The rows per file must be positive.");
         if (ApproxBytesPerFile is <= 0) throw new ArgumentOutOfRangeException(nameof(ApproxBytesPerFile), ApproxBytesPerFile, "The bytes per file must be positive.");
-        if (MaxDegreeOfParallelism <= 0) throw new ArgumentOutOfRangeException(nameof(MaxDegreeOfParallelism), MaxDegreeOfParallelism, "The degree of parallelism must be positive.");
         if (MemoryBudget is <= 0) throw new ArgumentOutOfRangeException(nameof(MemoryBudget), MemoryBudget, "The memory budget must be positive.");
     }
 }
@@ -100,6 +97,13 @@ public enum ExistingData
     /// dataset's path); the other partitions are left as they are.
     /// </summary>
     ReplacePartitions,
+
+    /// <summary>
+    /// Every file under the dataset's path, at any depth, is deleted once every file of the write is published (a
+    /// failed write leaves them): also partitions the write has no rows for, and files that are not the dataset's. A
+    /// write without rows leaves no file there but its own. Directories left empty stay.
+    /// </summary>
+    ReplaceAll,
 }
 
 /// <summary>What names a file of a dataset write (<see cref="DatasetWriteOptions.FileName"/>).</summary>

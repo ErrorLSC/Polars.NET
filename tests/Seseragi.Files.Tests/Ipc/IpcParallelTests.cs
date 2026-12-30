@@ -29,7 +29,7 @@ public class IpcParallelTests
         using IpcFile file = IpcFile.Open(Path("pyarrow/many_batches.arrow"));
         using IpcReader reader = file.OpenReader(OneThread);
         using var memory = new MemoryStream();
-        IpcWriter.Write(memory, reader.Schema, reader.ReadBatches(), new IpcWriteOptions { Format = IpcFormat.Stream, Compression = Lz4FrameCompression.Instance, LeaveOpen = true });
+        IpcWriter.Write(memory, reader.Schema, reader.ReadBatches(), new IpcWriteOptions { Format = IpcFormat.Stream, Compression = Lz4FrameCompression.Instance });
         return memory.ToArray();
     }
 
@@ -136,7 +136,7 @@ public class IpcParallelTests
         const int Batches = 5;
         Task writing = Task.Run(async () =>
         {
-            using IpcWriter writer = IpcWriter.Create(server, schema, new IpcWriteOptions { Format = IpcFormat.Stream, LeaveOpen = true });
+            using IpcWriter writer = IpcWriter.Create(server, schema, new IpcWriteOptions { Format = IpcFormat.Stream }, leaveOpen: true);
             for (int b = 0; b < Batches; b++)
             {
                 using RecordBatch batch = new(schema, [new Int64Array.Builder().Append(b).Build()], 1);
@@ -344,7 +344,7 @@ public class IpcParallelTests
     {
         var schema = new Schema([new Field("n", Int64Type.Default, false)], null);
         using var memory = new MemoryStream();
-        await using (IpcWriter writer = IpcWriter.Create(memory, schema, new IpcWriteOptions { Compression = Lz4FrameCompression.Instance, LeaveOpen = true }))
+        await using (IpcWriter writer = IpcWriter.Create(memory, schema, new IpcWriteOptions { Compression = Lz4FrameCompression.Instance }, leaveOpen: true))
         {
             for (int b = 0; b < 5; b++)
             {
@@ -448,7 +448,7 @@ public class IpcParallelTests
         // Batches disposed as soon as Write returns: the output is still theirs.
         using (var memory = new MemoryStream())
         {
-            using (IpcWriter writer = IpcWriter.Create(memory, schema, new IpcWriteOptions { Compression = Lz4FrameCompression.Instance, LeaveOpen = true }))
+            using (IpcWriter writer = IpcWriter.Create(memory, schema, new IpcWriteOptions { Compression = Lz4FrameCompression.Instance }, leaveOpen: true))
             {
                 for (int b = 0; b < 6; b++)
                 {
@@ -514,7 +514,7 @@ public class IpcParallelTests
     {
         var schema = new Schema([new Field("n", Int32Type.Default, false)], null);
         using var memory = new MemoryStream();
-        using (IpcWriter writer = IpcWriter.Create(memory, schema, new IpcWriteOptions { Format = IpcFormat.Stream, LeaveOpen = true }))
+        using (IpcWriter writer = IpcWriter.Create(memory, schema, new IpcWriteOptions { Format = IpcFormat.Stream }, leaveOpen: true))
         {
             for (int b = 0; b < 20; b++)
             {

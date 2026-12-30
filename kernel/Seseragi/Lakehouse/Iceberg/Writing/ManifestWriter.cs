@@ -217,8 +217,8 @@ internal static class ManifestWriter
         var stream = new NativeByteBufferStream(buffer);
         using (var writer = AvroWriter.Create(stream, arrow, new AvroWriteOptions
         {
-            WriterSchema = avro, FieldMatching = AvroFieldMatching.ByFieldId, Compression = new DeflateCompression(), Metadata = header, LeaveOpen = true,
-        }))
+            WriterSchema = avro, FieldMatching = AvroFieldMatching.ByFieldId, Compression = new DeflateCompression(), Metadata = header,
+        }, leaveOpen: true))
         {
             if (rows > 0) writer.Write(batch);
             writer.Complete();

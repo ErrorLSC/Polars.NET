@@ -66,7 +66,7 @@ public sealed unsafe class GuardedMemoryTests : IDisposable
         static byte[] Write(Row[] rows, long streamBodyFrom)
         {
             using var memory = new MemoryStream();
-            IpcWriter.WriteRows(memory, rows, new IpcWriteOptions { Compression = Lz4FrameCompression.Instance, MaxDegreeOfParallelism = 4, LeaveOpen = true,
+            IpcWriter.WriteRows(memory, rows, new IpcWriteOptions { Compression = Lz4FrameCompression.Instance, MaxDegreeOfParallelism = 4,
                 StreamBodyFrom = streamBodyFrom });
             return memory.ToArray();
         }
@@ -88,10 +88,12 @@ public sealed unsafe class GuardedMemoryTests : IDisposable
         static byte[] Write(Row[] rows)
         {
             using var memory = new MemoryStream();
-            ParquetWriter.WriteRows(memory, rows, new ParquetWriteOptions
+            var options = new ParquetWriteOptions { MaxDegreeOfParallelism = 8, RowGroupRows = 20_000 };
+            using (var writer = ParquetWriter<Row>.Create(memory, options, leaveOpen: true, ownership: BatchOwnership.Writer))
             {
-                MaxDegreeOfParallelism = 8, RowGroupRows = 20_000, LeaveOpen = true, BatchOwnership = BatchOwnership.Writer,
-            });
+                writer.WriteRows(rows);
+                writer.Complete();
+            }
             return memory.ToArray();
         }
     }
@@ -216,13 +218,12 @@ public sealed unsafe class GuardedMemoryTests : IDisposable
         {
             string at = Path.Combine(root, run);
             static string Name(DatasetFileName n) => $"f-{n.Index}{n.Extension}";
-            ParquetDatasetWriter.WriteRows($"{at}/parquet", rows, new ParquetDatasetWriteOptions { FileName = Name, MaxDegreeOfParallelism = 4 });
-            IpcDatasetWriter.WriteRows($"{at}/ipc", rows, new IpcDatasetWriteOptions
-            {
-                FileName = Name, MaxDegreeOfParallelism = 4, Writer = new IpcWriteOptions { Compression = Lz4FrameCompression.Instance },
+            ParquetDatasetWriter.WriteRows($"{at}/parquet", rows, new() { MaxDegreeOfParallelism = 4 }, new() { FileName = Name });
+            IpcDatasetWriter.WriteRows($"{at}/ipc", rows, new IpcWriteOptions { Compression = Lz4FrameCompression.Instance, MaxDegreeOfParallelism = 4 }, new() {
+                FileName = Name,
             });
             ParquetDatasetWriter.WriteRows($"{at}/parts", rows.Select(r => r with { Id = r.Id % 4 }),
-                new ParquetDatasetWriteOptions { FileName = Name, PartitionBy = [nameof(Row.Id)], MaxDegreeOfParallelism = 4 });
+                new() { MaxDegreeOfParallelism = 4 }, new() { FileName = Name, PartitionBy = [nameof(Row.Id)] });
             return Directory.GetFiles(at, "*", SearchOption.AllDirectories).ToDictionary(f => Path.GetRelativePath(at, f), File.ReadAllBytes);
         }
     }

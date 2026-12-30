@@ -44,14 +44,17 @@ public sealed class CsvDatasetWriterTests : IDisposable
         return rows;
     }
 
+    /// <summary>The compression of a name.</summary>
+    private static ITextCompression Codec(string name) => name switch { "gzip" => Compression.Gzip(), "zstd" => Compression.Zstd(), _ => Compression.None };
+
     // A file's bytes, decompressed.
-    private static byte[] Bytes(string path, CsvCompression compression)
+    private static byte[] Bytes(string path, string compression)
     {
         using Stream file = File.OpenRead(path);
         using Stream text = compression switch
         {
-            CsvCompression.Gzip => new GZipStream(file, CompressionMode.Decompress),
-            CsvCompression.Zstd => new ZstdSharp.DecompressionStream(file),
+            "gzip" => new GZipStream(file, CompressionMode.Decompress),
+            "zstd" => new ZstdSharp.DecompressionStream(file),
             _ => file,
         };
         using var copy = new MemoryStream();
@@ -60,14 +63,13 @@ public sealed class CsvDatasetWriterTests : IDisposable
     }
 
     [Theory]
-    [InlineData(CsvCompression.None, ".csv")]
-    [InlineData(CsvCompression.Gzip, ".csv.gz")]
-    [InlineData(CsvCompression.Zstd, ".csv.zst")]
-    public void AnUnpartitionedWrite_ReadsBack_FilesCutByRows_EachWithItsHeader(CsvCompression compression, string extension)
+    [InlineData("none", ".csv")]
+    [InlineData("gzip", ".csv.gz")]
+    [InlineData("zstd", ".csv.zst")]
+    public void AnUnpartitionedWrite_ReadsBack_FilesCutByRows_EachWithItsHeader(string compression, string extension)
     {
         using RecordBatch a = Batch(0, 5000), b = Batch(5000, 2500);
-        var options = new CsvDatasetWriteOptions { Writer = new CsvWriteOptions { Compression = compression }, MaxRowsPerFile = 3000 };
-        DatasetWriteResult<DatasetWrittenFile> result = CsvDatasetWriter.Write(At("u"), a.Schema, [a, b], options);
+        DatasetWriteResult<DatasetWrittenFile> result = CsvDatasetWriter.Write(At("u"), a.Schema, [a, b], new() { Compression = Codec(compression) }, new() { MaxRowsPerFile = 3000 });
         Assert.Equal([3000L, 3000, 1500], result.Files.Select(f => f.Rows));
         Assert.Equal(Enumerable.Range(0, 3).Select(i => $"part-{i:D5}-{result.WriteId}{extension}"), result.Files.Select(f => Path.GetFileName(f.Path)));
         Assert.All(result.Files, f => Assert.StartsWith("id,k,v\n", Encoding.UTF8.GetString(Bytes(f.Path, compression))));
@@ -81,9 +83,8 @@ public sealed class CsvDatasetWriterTests : IDisposable
     public void APartitionedWrite_KeepsThePartitionColumnInTheFilesByDefault(bool? include)
     {
         using RecordBatch a = Batch(0, 3000), b = Batch(3000, 3000);
-        var options = new CsvDatasetWriteOptions { PartitionBy = ["k"], MaxDegreeOfParallelism = 4 };
-        if (include is { } given) options = options with { IncludePartitionColumns = given };
-        DatasetWriteResult<DatasetWrittenFile> result = CsvDatasetWriter.Write(At("p"), a.Schema, [a, b], options);
+        DatasetWriteResult<DatasetWrittenFile> result = CsvDatasetWriter.Write(At("p"), a.Schema, [a, b], new() { MaxDegreeOfParallelism = 4 },
+            new() { PartitionBy = ["k"], IncludePartitionColumns = include });
         Assert.Equal(["k=__HIVE_DEFAULT_PARTITION__", "k=p0", "k=p1", "k=p2"], result.Files.Select(f => Path.GetFileName(Path.GetDirectoryName(f.Path)!)).Order());
         string header = File.ReadLines(result.Files.First(f => f.Path.Contains("k=p1")).Path).First();
         Assert.Equal(include ?? true ? "id,k,v" : "id,v", header);
@@ -100,7 +101,7 @@ public sealed class CsvDatasetWriterTests : IDisposable
     public void AnEmptyWrite_WritesNoFile()
     {
         using RecordBatch a = Batch(0, 0);
-        DatasetWriteResult<DatasetWrittenFile> result = CsvDatasetWriter.Write(At("e"), a.Schema, [a], new CsvDatasetWriteOptions { PartitionBy = ["k"] });
+        DatasetWriteResult<DatasetWrittenFile> result = CsvDatasetWriter.Write(At("e"), a.Schema, [a], dataset: new() { PartitionBy = ["k"] });
         Assert.Empty(result.Files);
     }
 
@@ -110,9 +111,9 @@ public sealed class CsvDatasetWriterTests : IDisposable
     /// rows.
     /// </summary>
     [Theory]
-    [InlineData(CsvCompression.None)]
-    [InlineData(CsvCompression.Gzip)]
-    public void SmallBatchesOfOnePartitionEach_AreEncodedApart_AsCsvWriterWritesThem(CsvCompression compression)
+    [InlineData("none")]
+    [InlineData("gzip")]
+    public void SmallBatchesOfOnePartitionEach_AreEncodedApart_AsCsvWriterWritesThem(string compression)
     {
         var schema = new Schema([new Field("k", Int64Type.Default, true), new Field("s", StringType.Default, true), new Field("v", DoubleType.Default, true)], null);
         List<RecordBatch> batches = [];
@@ -126,15 +127,15 @@ public sealed class CsvDatasetWriterTests : IDisposable
         }
         try
         {
-            var writer = new CsvWriteOptions { Compression = compression, PieceBytes = 16 << 10 };
+            var writer = new CsvWriteOptions { Compression = Codec(compression), PieceBytes = 16 << 10 };
             DatasetWriteResult<DatasetWrittenFile> result = CsvDatasetWriter.Write(At("sorted"), schema, batches,
-                new CsvDatasetWriteOptions { PartitionBy = ["k"], Writer = writer, MaxDegreeOfParallelism = 8 });
+                writer with { MaxDegreeOfParallelism = 8 }, new() { PartitionBy = ["k"] });
             Assert.Equal(6, result.Files.Count);
             foreach (DatasetWrittenFile file in result.Files)
             {
                 long key = long.Parse(Path.GetFileName(Path.GetDirectoryName(file.Path)!)["k=".Length..]);
                 using var expected = new MemoryStream();
-                using (CsvWriter one = CsvWriter.Create(expected, schema, writer with { Compression = CsvCompression.None, LeaveOpen = true, MaxDegreeOfParallelism = 1 }))
+                using (CsvWriter one = CsvWriter.Create(expected, schema, writer with { Compression = Compression.None, MaxDegreeOfParallelism = 1 }, leaveOpen: true))
                 {
                     foreach (RecordBatch batch in batches.Skip((int)key * 10).Take(10)) one.Write(batch);
                     one.Complete();
@@ -154,22 +155,22 @@ public sealed class CsvDatasetWriterTests : IDisposable
     /// order mark and encoding included — compressed files once decompressed.
     /// </summary>
     [Theory]
-    [InlineData(CsvCompression.None, null)]
-    [InlineData(CsvCompression.Gzip, null)]
-    [InlineData(CsvCompression.Zstd, 932)]
-    [InlineData(CsvCompression.None, 1200)]
-    public void ManySmallRunsOfAPartition_AreEncodedIntoItsFile_AsCsvWriterWritesThem(CsvCompression compression, int? codePage)
+    [InlineData("none", null)]
+    [InlineData("gzip", null)]
+    [InlineData("zstd", 932)]
+    [InlineData("none", 1200)]
+    public void ManySmallRunsOfAPartition_AreEncodedIntoItsFile_AsCsvWriterWritesThem(string compression, int? codePage)
     {
         RecordBatch[] batches = [.. Enumerable.Range(0, 20).Select(i => Batch(i * 2000, 2000))];
         try
         {
             var writer = new CsvWriteOptions
             {
-                Compression = compression, PieceBytes = 16 << 10, IncludeBom = codePage is 1200,
+                Compression = Codec(compression), PieceBytes = 16 << 10, IncludeBom = codePage is 1200,
                 Encoding = codePage ?? CsvEncoding.UTF8,
             };
             DatasetWriteResult<DatasetWrittenFile> result = CsvDatasetWriter.Write(At("g"), batches[0].Schema, batches,
-                new CsvDatasetWriteOptions { PartitionBy = ["k"], Writer = writer, MaxDegreeOfParallelism = 4 });
+                writer with { MaxDegreeOfParallelism = 4 }, new() { PartitionBy = ["k"] });
             Assert.Equal(4, result.Files.Count);
             Assert.Equal(40_000, result.Files.Sum(f => f.Rows));
             // Each partition's rows (the partition column kept), written by one CsvWriter.
@@ -187,7 +188,7 @@ public sealed class CsvDatasetWriterTests : IDisposable
             foreach (DatasetWrittenFile file in result.Files)
             {
                 using var expected = new MemoryStream();
-                using (CsvWriter one = CsvWriter.Create(expected, batches[0].Schema, writer with { Compression = CsvCompression.None, LeaveOpen = true, MaxDegreeOfParallelism = 1 }))
+                using (CsvWriter one = CsvWriter.Create(expected, batches[0].Schema, writer with { Compression = Compression.None, MaxDegreeOfParallelism = 1 }, leaveOpen: true))
                 {
                     foreach (RecordBatch row in rows[Path.GetFileName(Path.GetDirectoryName(file.Path)!)["k=".Length..]]) one.Write(row);
                     one.Complete();

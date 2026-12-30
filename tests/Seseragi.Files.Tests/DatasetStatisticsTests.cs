@@ -57,14 +57,14 @@ public sealed class DatasetStatisticsTests
                 }
                 break;
             case "avro":
-                using (AvroWriter avro = AvroWriter.Create(stream, s_schema, new() { BlockSize = 4096, LeaveOpen = true }))
+                using (AvroWriter avro = AvroWriter.Create(stream, s_schema, new() { BlockSize = 4096 }, leaveOpen: true))
                 {
                     foreach (RecordBatch batch in batches) avro.Write(batch);
                     avro.Complete();
                 }
                 break;
             default:
-                using (IpcWriter ipc = IpcWriter.Create(stream, s_schema, new() { Format = format == "ipc" ? IpcFormat.File : IpcFormat.Stream, LeaveOpen = true }))
+                using (IpcWriter ipc = IpcWriter.Create(stream, s_schema, new() { Format = format == "ipc" ? IpcFormat.File : IpcFormat.Stream }, leaveOpen: true))
                 {
                     foreach (RecordBatch batch in batches) ipc.Write(batch);
                     ipc.Complete();

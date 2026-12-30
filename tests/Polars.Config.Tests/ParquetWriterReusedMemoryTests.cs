@@ -57,7 +57,6 @@ public sealed unsafe class ParquetWriterReusedMemoryTests : IDisposable
             DataPageRows = 5 * Distinct,
             DataPageBytes = 8 << 20,
             MaxDegreeOfParallelism = 1,
-            LeaveOpen = true,
         });
         stream.Position = 0;
         using var file = ParquetFile.Open(stream);

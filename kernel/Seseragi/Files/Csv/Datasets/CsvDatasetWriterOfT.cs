@@ -14,7 +14,7 @@ namespace Kaminari.Seseragi.Files.Csv;
 /// gathered into batches in native memory (of 64Ki rows without partitions; else of 32Ki rows, the rows the dataset
 /// groups by their keys at once), each written
 /// and freed; the files depend on the rows alone, not on how they were passed nor on the threads. The rows of an array or
-/// a <see cref="List{T}"/> are turned into batches on up to <see cref="DatasetWriteOptions.MaxDegreeOfParallelism"/>
+/// a <see cref="List{T}"/> are turned into batches on up to <see cref="CsvWriteOptions.MaxDegreeOfParallelism"/>
 /// threads at once; rows given one by one or by a lazy sequence are read as they come, on the caller's thread.
 /// <see cref="CsvDatasetReader{T}"/> reads the rows back (with <see cref="DatasetRowWriter{T, TFile}.PartitionSchema"/> for the partition columns'
 /// types). One thread at a time.
@@ -28,27 +28,29 @@ namespace Kaminari.Seseragi.Files.Csv;
 public sealed class CsvDatasetWriter<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T> : DatasetRowWriter<T, DatasetWrittenFile>
 {
     // Without partitions a batch of CsvFileFormat.BatchRows rows is written as it is (shorter ones are gathered by a copy).
-    private CsvDatasetWriter(DatasetWriting<DatasetWrittenFile> writing, DatasetWriteOptions options)
-        : base(writing, options, "CSV dataset", options.PartitionBy is null or { Count: 0 } ? CsvFileFormat.BatchRows : DatasetWriting<DatasetWrittenFile>.ChunkRows)
+    private CsvDatasetWriter(DatasetWriting<DatasetWrittenFile> writing, DatasetWriteOptions dataset, int threads)
+        : base(writing, dataset, threads, "CSV dataset", dataset.PartitionBy is null or { Count: 0 } ? CsvFileFormat.BatchRows : DatasetWriting<DatasetWrittenFile>.ChunkRows)
     {
     }
 
     /// <summary>Starts a write of a dataset under <paramref name="path"/> (a path of <see cref="DatasetWriteOptions.Store"/>).</summary>
     /// <exception cref="IOException">Files are there already (<see cref="ExistingData.Error"/>).</exception>
     /// <exception cref="ArgumentException">A partition column is not a column of <typeparamref name="T"/>, or of a type partition paths cannot hold.</exception>
-    public static CsvDatasetWriter<T> Create(string path, CsvDatasetWriteOptions? options = null) =>
-        DualMode.Sync(OpenAsync(path, options, default));
+    public static CsvDatasetWriter<T> Create(string path, CsvWriteOptions? options = null, DatasetWriteOptions? dataset = null) =>
+        DualMode.Sync(OpenAsync(path, options, dataset, default));
 
     /// <inheritdoc cref="Create"/>
-    public static Task<CsvDatasetWriter<T>> CreateAsync(string path, CsvDatasetWriteOptions? options = null, CancellationToken cancellationToken = default) =>
-        OpenAsync(path, options, cancellationToken).AsTask();
+    public static Task<CsvDatasetWriter<T>> CreateAsync(string path, CsvWriteOptions? options = null, DatasetWriteOptions? dataset = null, CancellationToken cancellationToken = default) =>
+        OpenAsync(path, options, dataset, cancellationToken).AsTask();
 
     /// <summary>Starts the write (<see cref="Create"/> blocking, <see cref="CreateAsync"/>).</summary>
-    private static async ValueTask<CsvDatasetWriter<T>> OpenAsync(string path, CsvDatasetWriteOptions? options, CancellationToken cancellationToken)
+    private static async ValueTask<CsvDatasetWriter<T>> OpenAsync(string path, CsvWriteOptions? options, DatasetWriteOptions? dataset,
+        CancellationToken cancellationToken)
     {
-        options ??= new CsvDatasetWriteOptions();
-        DatasetWriting<DatasetWrittenFile> writing = await CsvDatasetWriter.StartAsync(path, CsvRowSchema<T>.Write, options, cancellationToken)
+        options ??= new();
+        dataset ??= new();
+        DatasetWriting<DatasetWrittenFile> writing = await CsvDatasetWriter.StartAsync(path, CsvRowSchema<T>.Write, options, dataset, cancellationToken)
             .ConfigureAwait(false);
-        return new CsvDatasetWriter<T>(writing, options);
+        return new CsvDatasetWriter<T>(writing, dataset, options.MaxDegreeOfParallelism);
     }
 }

@@ -30,6 +30,12 @@ internal interface IBatchWriter
 /// <summary>What the batch writers share: their one-call writes, and the sink their typed writers hand batches to.</summary>
 internal static class BatchWriters
 {
+    /// <summary>Refuses an ownership that is none of the two.</summary>
+    public static void Check(BatchOwnership ownership)
+    {
+        if (!Enum.IsDefined(ownership)) throw new ArgumentOutOfRangeException(nameof(ownership), ownership, "Unknown batch ownership.");
+    }
+
     /// <summary>Writes every batch and completes the output; a failure gives the output up and is rethrown.</summary>
     public static void WriteAll(IBatchWriter writer, IEnumerable<RecordBatch> batches)
     {

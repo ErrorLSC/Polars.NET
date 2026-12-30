@@ -54,7 +54,7 @@ public sealed class IpcTypedTests : IDisposable
             new(3, new Dictionary<string, decimal>(), new Venues([]), [[]]),
         ];
         using var memory = new MemoryStream();
-        IpcWriter.WriteRows(memory, priced, new IpcWriteOptions { Format = IpcFormat.Stream, LeaveOpen = true });
+        IpcWriter.WriteRows(memory, priced, new IpcWriteOptions { Format = IpcFormat.Stream });
         memory.Position = 0;
         using (IpcStreamReader reader = IpcStreamReader.Open(memory))
             Assert.Equal(3, reader.ReadBatches().Sum(b => { using (b) return b.Length; }));
@@ -198,7 +198,7 @@ public sealed class IpcTypedTests : IDisposable
     {
         Trade[] rows = ParquetWriterOfTTests.Trades(40_000);
         using var memory = new MemoryStream();
-        IpcWriter.WriteRows(memory, rows, new IpcWriteOptions { Format = IpcFormat.Stream, Compression = Lz4FrameCompression.Instance, LeaveOpen = true });
+        IpcWriter.WriteRows(memory, rows, new IpcWriteOptions { Format = IpcFormat.Stream, Compression = Lz4FrameCompression.Instance });
         byte[] bytes = memory.ToArray();
         var options = new IpcReadOptions { MaxDegreeOfParallelism = parallelism };
 
@@ -247,7 +247,7 @@ public sealed class IpcTypedTests : IDisposable
         cancelled.Cancel();
         var output = new SlowStream();
         long counted;
-        await using (var writer = IpcWriter<Narrow>.Create(output, new IpcWriteOptions { MaxDegreeOfParallelism = 1, LeaveOpen = true }))
+        await using (var writer = IpcWriter<Narrow>.Create(output, new IpcWriteOptions { MaxDegreeOfParallelism = 1 }, leaveOpen: true))
         {
             writer.WriteRows(rows[..IpcWriter<Narrow>.BatchRows]); // started; its batch still being written
             try { await writer.WriteRowsAsync(rows[IpcWriter<Narrow>.BatchRows..], cancelled.Token); } catch (OperationCanceledException) { }

@@ -77,7 +77,7 @@ public sealed class ParquetWriterViewTests
         var schema = new Schema([new Field("s", column.Data.DataType, true)], null);
         RecordBatch batch = new RecordBatch(schema, [column], column.Length).Slice(offset, length ?? column.Length - offset);
         using var stream = new MemoryStream();
-        ParquetWriter.Write(stream, schema, [batch], options with { StoreArrowSchema = false, LeaveOpen = true });
+        ParquetWriter.Write(stream, schema, [batch], options with { StoreArrowSchema = false });
         return stream.ToArray();
     }
 

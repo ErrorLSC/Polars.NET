@@ -226,7 +226,7 @@ public sealed class AvroDatasetTests : IDisposable
         using (rows)
         {
             result = AvroDatasetWriter.Write(root, rows.Schema, [rows],
-                new AvroDatasetWriteOptions { PartitionBy = ["k"], MaxRowsPerFile = 150, Writer = new AvroWriteOptions { Compression = new SnappyCompression(), BlockSize = 512 } });
+                new AvroWriteOptions { Compression = new SnappyCompression(), BlockSize = 512 }, new() { PartitionBy = ["k"], MaxRowsPerFile = 150 });
         }
         Assert.All(result.Files, f => Assert.EndsWith(".avro", f.Path));
         Assert.Equal(1000, result.Files.Sum(f => f.Rows));
@@ -245,7 +245,7 @@ public sealed class AvroDatasetTests : IDisposable
     {
         string root = Path.Combine(_root, "typed");
         Reading[] rows = [.. Enumerable.Range(0, 500).Select(i => new Reading(i, i % 2 == 0 ? "north" : "south", i % 7 == 0 ? null : i / 4.0))];
-        DatasetWriteResult<DatasetWrittenFile> result = AvroDatasetWriter.WriteRows(root, rows, new AvroDatasetWriteOptions { PartitionBy = ["Site"] });
+        DatasetWriteResult<DatasetWrittenFile> result = AvroDatasetWriter.WriteRows(root, rows, dataset: new() { PartitionBy = ["Site"] });
         Assert.Equal(500, result.Files.Sum(f => f.Rows));
         List<Reading> north = AvroDataset.ReadList<Reading>(root, r => r.Site == "north" && r.Id < 100);
         Assert.Equal([.. rows.Where(r => r.Site == "north" && r.Id < 100)], [.. north.OrderBy(r => r.Id)]);

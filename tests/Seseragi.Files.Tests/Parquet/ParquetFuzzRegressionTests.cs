@@ -234,7 +234,7 @@ public class ParquetFuzzRegressionTests
         using (var batch = new RecordBatch(schema, [x.Build(), y.Build()], 1000))
         using (var memory = new MemoryStream())
         {
-            ParquetWriter.Write(memory, schema, [batch], new ParquetWriteOptions { DataPageRows = 100, LeaveOpen = true });
+            ParquetWriter.Write(memory, schema, [batch], new ParquetWriteOptions { DataPageRows = 100 });
             file = memory.ToArray();
         }
         var (offset, length) = ParquetMetadata.FooterRange(file, file.Length, "file");
@@ -325,7 +325,7 @@ public class ParquetFuzzRegressionTests
         using (var batch = new RecordBatch(schema, [values.Build()], 100))
         using (var memory = new MemoryStream())
         {
-            ParquetWriter.Write(memory, schema, [batch], new ParquetWriteOptions { PageIndex = false, LeaveOpen = true });
+            ParquetWriter.Write(memory, schema, [batch], new ParquetWriteOptions { PageIndex = false });
             file = memory.ToArray();
         }
         var (offset, length) = ParquetMetadata.FooterRange(file, file.Length, "file");

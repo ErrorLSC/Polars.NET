@@ -51,9 +51,6 @@ public sealed record ExcelWriteOptions
 
     /// <summary>Compression of the zip entries.</summary>
     public CompressionLevel CompressionLevel { get; init; } = CompressionLevel.Optimal;
-
-    /// <summary>Leave the stream open when the writer is disposed.</summary>
-    public bool LeaveOpen { get; init; }
 }
 
 /// <summary>
@@ -71,6 +68,7 @@ public sealed class ExcelWriter : IDisposable, IAsyncDisposable
 
     private readonly Stream _stream;
     private readonly ExcelWriteOptions _options;
+    private readonly bool _leaveOpen;
     private readonly ExcelStyles _styles;
     private readonly CellEncoder[] _encoders;
     private readonly ByteArrayDictionary? _sharedStrings;
@@ -86,7 +84,7 @@ public sealed class ExcelWriter : IDisposable, IAsyncDisposable
     private bool _faulted;
     private bool _disposed;
 
-    private ExcelWriter(Stream stream, Schema schema, ExcelWriteOptions options)
+    private ExcelWriter(Stream stream, Schema schema, ExcelWriteOptions options, bool leaveOpen)
     {
         ArgumentNullException.ThrowIfNull(stream);
         ArgumentNullException.ThrowIfNull(schema);
@@ -96,6 +94,7 @@ public sealed class ExcelWriter : IDisposable, IAsyncDisposable
         if (schema.FieldsList.Count > ExcelCellReference.MaxColumns)
             throw new NotSupportedException($"A sheet holds at most {ExcelCellReference.MaxColumns} columns; the schema has {schema.FieldsList.Count}.");
         _stream = stream;
+        _leaveOpen = leaveOpen;
         _options = options;
         Schema = schema;
         _styles = new ExcelStyles(options);
@@ -145,8 +144,12 @@ public sealed class ExcelWriter : IDisposable, IAsyncDisposable
     public Schema Schema { get; }
 
     /// <summary>Creates a writer over a stream.</summary>
-    public static ExcelWriter Create(Stream stream, Schema schema, ExcelWriteOptions? options = null) =>
-        new(stream, schema, options ?? new());
+    /// <param name="stream">The stream written to.</param>
+    /// <param name="schema">The columns of the batches.</param>
+    /// <param name="options">How the file is written; null: as the options are by default.</param>
+    /// <param name="leaveOpen">Whether the stream stays open once the writer is disposed.</param>
+    public static ExcelWriter Create(Stream stream, Schema schema, ExcelWriteOptions? options = null, bool leaveOpen = false) =>
+        new(stream, schema, options ?? new(), leaveOpen);
 
     /// <summary>Creates a writer into a buffer writer: an array or native buffer writer, a pipe (flushed once a mebibyte is written and on completion, so writing waits while its reader is behind; never completed here).</summary>
     public static ExcelWriter Create(IBufferWriter<byte> output, Schema schema, ExcelWriteOptions? options = null) =>
@@ -158,7 +161,7 @@ public sealed class ExcelWriter : IDisposable, IAsyncDisposable
         var stream = OverwrittenFile.Open(path, 1 << 16);
         try
         {
-            return new(stream, schema, (options ?? new()) with { LeaveOpen = false });
+            return new(stream, schema, options ?? new(), leaveOpen: false);
         }
         catch
         {
@@ -172,7 +175,7 @@ public sealed class ExcelWriter : IDisposable, IAsyncDisposable
     /// <remarks>The batches stay the caller's: release what a reader reads as it is written with <see cref="RecordBatchSequences.DisposeEach(IEnumerable{RecordBatch})"/>.</remarks>
     public static void Write(Stream stream, Schema schema, IEnumerable<RecordBatch> batches, ExcelWriteOptions? options = null)
     {
-        using var writer = Create(stream, schema, options);
+        using var writer = Create(stream, schema, options, leaveOpen: true);
         foreach (var b in batches) writer.Write(b);
         writer.Complete();
     }
@@ -207,7 +210,7 @@ public sealed class ExcelWriter : IDisposable, IAsyncDisposable
     public static async Task WriteAsync(Stream stream, Schema schema, IAsyncEnumerable<RecordBatch> batches,
         ExcelWriteOptions? options = null, CancellationToken cancellationToken = default)
     {
-        var writer = Create(stream, schema, options);
+        var writer = Create(stream, schema, options, leaveOpen: true);
         await using var writerDisposal = writer.ConfigureAwait(false);
         await foreach (var b in batches.WithCancellation(cancellationToken).ConfigureAwait(false))
             await writer.WriteAsync(b, cancellationToken).ConfigureAwait(false);
@@ -426,7 +429,7 @@ public sealed class ExcelWriter : IDisposable, IAsyncDisposable
         // An uncompleted workbook gets no zip directory (the path overloads delete the partial file).
         _xml.Dispose();
         _sharedStrings?.Dispose();
-        if (!_options.LeaveOpen) _stream.Dispose();
+        if (!_leaveOpen) _stream.Dispose();
     }
 
     /// <inheritdoc cref="Dispose"/>

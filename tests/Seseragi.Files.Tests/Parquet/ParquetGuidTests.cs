@@ -38,7 +38,7 @@ public class ParquetGuidTests
         var column = new FixedSizeBinaryArray(new ArrayData(new FixedSizeBinaryType(16), 1, 0, 0, [ArrowBuffer.Empty, new ArrowBuffer(bytes)]));
         using var batch = new RecordBatch(schema, [column, column], 1);
         using var stream = new MemoryStream();
-        ParquetWriter.Write(stream, schema, [batch], new ParquetWriteOptions { LeaveOpen = true });
+        ParquetWriter.Write(stream, schema, [batch]);
 
         stream.Position = 0;
         using var file = ParquetFile.Open(stream);

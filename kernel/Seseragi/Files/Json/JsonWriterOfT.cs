@@ -40,24 +40,29 @@ public sealed class JsonWriter<[RowType, DynamicallyAccessedMembers(DynamicallyA
     }
 
     /// <summary>Creates a writer over a stream.</summary>
-    public static JsonWriter<T> Create(Stream stream, JsonWriteOptions? options = null) => new(JsonWriter.Create(stream, JsonRowSchema<T>.Write, Owned(options)), options);
+    /// <param name="stream">The stream written to.</param>
+    /// <param name="options">How the file is written; null: as the options are by default.</param>
+    /// <param name="leaveOpen">Whether the stream stays open once the writer is disposed.</param>
+    public static JsonWriter<T> Create(Stream stream, JsonWriteOptions? options = null, bool leaveOpen = false) =>
+        new(JsonWriter.Create(stream, JsonRowSchema<T>.Write, options, leaveOpen, ownership: BatchOwnership.Writer), options);
 
     /// <summary>Creates (or overwrites) a file.</summary>
-    public static JsonWriter<T> Create(string path, JsonWriteOptions? options = null) => new(JsonWriter.Create(path, JsonRowSchema<T>.Write, Owned(options)), options);
+    public static JsonWriter<T> Create(string path, JsonWriteOptions? options = null) =>
+        new(JsonWriter.Create(path, JsonRowSchema<T>.Write, options, ownership: BatchOwnership.Writer), options);
 
     /// <summary>Creates a writer into a buffer writer (UTF-8).</summary>
     public static JsonWriter<T> Create(IBufferWriter<byte> output, JsonWriteOptions? options = null) =>
-        new(JsonWriter.Create(output, JsonRowSchema<T>.Write, Owned(options)), options);
+        new(JsonWriter.Create(output, JsonRowSchema<T>.Write, options, ownership: BatchOwnership.Writer), options);
 
     /// <summary>Creates a writer of text (UTF-16, uncompressed).</summary>
-    public static JsonWriter<T> Create(TextWriter output, JsonWriteOptions? options = null) =>
-        new(JsonWriter.Create(output, JsonRowSchema<T>.Write, Owned(options)), options);
+    /// <param name="output">The output written to.</param>
+    /// <param name="options">How the file is written; null: as the options are by default.</param>
+    /// <param name="leaveOpen">Whether the text writer stays open once the writer is disposed.</param>
+    public static JsonWriter<T> Create(TextWriter output, JsonWriteOptions? options = null, bool leaveOpen = false) =>
+        new(JsonWriter.Create(output, JsonRowSchema<T>.Write, options, leaveOpen, ownership: BatchOwnership.Writer), options);
 
     /// <summary>A writer over a JSON writer made for <typeparamref name="T"/>'s schema (whose options it took).</summary>
     internal static JsonWriter<T> Over(JsonWriter writer, JsonWriteOptions? options) => new(writer, options);
-
-    /// <summary>The batches are made here and handed over: the writer owns them (whatever the options say).</summary>
-    internal static JsonWriteOptions Owned(JsonWriteOptions? options) => (options ?? new()) with { BatchOwnership = BatchOwnership.Writer };
 
     /// <summary>The Arrow schema the rows are written with (<see cref="ArrowRowBuilder{T}.Schema"/>).</summary>
     public Schema Schema => _writer.Schema;

@@ -97,7 +97,7 @@ public class ExcelValueRulesTests
 
         // A 26-hour duration written, read as text, then that text read as a duration again.
         var ms = new MemoryStream();
-        ExcelWriter.Write(ms, SchemaOf("h", DurationType.Second), [Batch("h", Longs(DurationType.Second, 26 * 3600))], new() { LeaveOpen = true });
+        ExcelWriter.Write(ms, SchemaOf("h", DurationType.Second), [Batch("h", Longs(DurationType.Second, 26 * 3600))]);
         ms.Position = 0;
         var asText = (StringArray)Assert.Single(ReadAll(ms, new() { SchemaOverrides = new Dictionary<string, IArrowType> { ["h"] = StringType.Default } })).Column(0);
         Assert.Equal("26:00:00", asText.GetString(0));
@@ -161,7 +161,7 @@ public class ExcelValueRulesTests
         var tokyo = new TimestampType(TimeUnit.Second, "Asia/Tokyo");
         var ms = new MemoryStream();
         long utc = new DateTimeOffset(2024, 1, 1, 18, 4, 5, TimeSpan.Zero).ToUnixTimeSeconds();
-        ExcelWriter.Write(ms, SchemaOf("t", tokyo), [Batch("t", Longs(tokyo, utc))], new() { LeaveOpen = true });
+        ExcelWriter.Write(ms, SchemaOf("t", tokyo), [Batch("t", Longs(tokyo, utc))]);
         ms.Position = 0;
         var text = Assert.Single(ReadAll(ms, new() { SchemaOverrides = new Dictionary<string, IArrowType> { ["t"] = StringType.Default } }));
         Assert.Equal("2024-01-02 03:04:05", ((StringArray)text.Column(0)).GetString(0));
@@ -254,7 +254,7 @@ public class ExcelValueRulesTests
     {
         var names = new StringArray.Builder().Append("日本語日本語").Build();
         var ms = new MemoryStream();
-        ExcelWriter.Write(ms, SchemaOf("名前", StringType.Default), [Batch("名前", names)], new() { Autofit = true, LeaveOpen = true });
+        ExcelWriter.Write(ms, SchemaOf("名前", StringType.Default), [Batch("名前", names)], new() { Autofit = true });
         using var zip = new ZipArchive(new MemoryStream(ms.ToArray()));
         using var sheet = new StreamReader(zip.GetEntry("xl/worksheets/sheet1.xml")!.Open());
         // Six characters: 6 * 1.1 + 2 = 8.6 (eighteen UTF-8 bytes would make 21.8).
@@ -315,7 +315,7 @@ public class ExcelValueRulesTests
         var batch = new RecordBatch(new Schema([new Field("a", d32, true), new Field("b", d64, true)], null),
             [Fixed(d32, 123_456_789, -98_765), Fixed(d64, 12_345_678_901_234L, -5L)], 2);
         var ms = new MemoryStream();
-        ExcelWriter.Write(ms, batch.Schema, [batch], new() { LeaveOpen = true });
+        ExcelWriter.Write(ms, batch.Schema, [batch]);
         ms.Position = 0;
         var read = Assert.Single(ReadAll(ms, new()));
         Assert.Equal([1_234_567.89, -987.65], ((DoubleArray)read.Column(0)).Select(v => v!.Value));

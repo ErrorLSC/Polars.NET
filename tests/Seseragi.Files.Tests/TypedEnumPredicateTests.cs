@@ -32,9 +32,9 @@ public sealed class TypedEnumPredicateTests : IDisposable
             case "parquet": ParquetWriter.WriteRows(path, Rows); break;
             case "ipc": IpcWriter.WriteRows(path, Rows); break;
             case "json": JsonWriter.WriteRows(path, Rows); break;
-            case "parquet-dataset": ParquetDatasetWriter.WriteRows(path, Rows, new ParquetDatasetWriteOptions { PartitionBy = ["Side"] }); break;
-            case "ipc-dataset": IpcDatasetWriter.WriteRows(path, Rows, new IpcDatasetWriteOptions { PartitionBy = ["Side"] }); break;
-            default: JsonDatasetWriter.WriteRows(path, Rows, new JsonDatasetWriteOptions { PartitionBy = ["Side"] }); break;
+            case "parquet-dataset": ParquetDatasetWriter.WriteRows(path, Rows, dataset: new() { PartitionBy = ["Side"] }); break;
+            case "ipc-dataset": IpcDatasetWriter.WriteRows(path, Rows, dataset: new() { PartitionBy = ["Side"] }); break;
+            default: JsonDatasetWriter.WriteRows(path, Rows, dataset: new() { PartitionBy = ["Side"] }); break;
         }
         return path;
     }

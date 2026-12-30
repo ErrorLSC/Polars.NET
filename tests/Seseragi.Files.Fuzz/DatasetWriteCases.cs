@@ -123,28 +123,25 @@ internal static class DatasetWriteCases
         var jsonWriter = new JsonWriteOptions
         {
             Format = random.Next(2) == 0 ? JsonFormat.Lines : JsonFormat.Document,
-            Compression = random.Next(3) switch { 0 => JsonCompression.Gzip, 1 => JsonCompression.Zstd, _ => JsonCompression.None },
+            Compression = random.Next(3) switch { 0 => Compression.Gzip(), 1 => Compression.Zstd(), _ => Compression.None },
             PieceBytes = random.Next(2) == 0 ? 1 << 20 : 64 + random.Next(1 << 14),
         };
         var store = new MemoryFileStore();
-        DatasetWriteOptions options = format switch
+        var parquetWriter = new ParquetWriteOptions { RowGroupRows = 1 + random.Next(random.Next(2) == 0 ? 50 : 5000) };
+        var ipcWriter = new IpcWriteOptions
         {
-            "parquet" => new ParquetDatasetWriteOptions { Writer = new ParquetWriteOptions { RowGroupRows = 1 + random.Next(random.Next(2) == 0 ? 50 : 5000) } },
-            "json" => new JsonDatasetWriteOptions { Writer = jsonWriter },
-            _ => new IpcDatasetWriteOptions
-            {
-                Writer = new IpcWriteOptions { Format = format == "ipc" ? IpcFormat.File : IpcFormat.Stream, Compression = random.Next(2) == 0 ? NoCompression.Instance : new Lz4FrameCompression() },
-            },
+            Format = format == "ipc" ? IpcFormat.File : IpcFormat.Stream,
+            Compression = random.Next(2) == 0 ? Compression.None : Compression.Lz4Frame,
         };
         long? maxRows = random.Next(3) == 0 ? 1 + random.Next(300) : null;
-        options = options with
+        int threads = 1 + random.Next(8);
+        var options = new DatasetWriteOptions
         {
             Store = store,
             PartitionBy = keys,
             IncludePartitionColumns = include,
             MaxRowsPerFile = maxRows,
             ApproxBytesPerFile = random.Next(4) == 0 ? 1024 + random.Next(1 << 18) : null,
-            MaxDegreeOfParallelism = 1 + random.Next(8),
             MemoryBudget = random.Next(3) == 0 ? 1 << 16 : null,
         };
 
@@ -156,11 +153,11 @@ internal static class DatasetWriteCases
             parts.Add(batch.Slice(at, take));
             at += take;
         }
-        IReadOnlyList<DatasetWrittenFile> files = options switch
+        IReadOnlyList<DatasetWrittenFile> files = format switch
         {
-            ParquetDatasetWriteOptions parquet => ParquetDatasetWriter.Write("out", schema, parts, parquet).Files,
-            JsonDatasetWriteOptions json => JsonDatasetWriter.Write("out", schema, parts, json).Files,
-            _ => IpcDatasetWriter.Write("out", schema, parts, (IpcDatasetWriteOptions)options).Files,
+            "parquet" => ParquetDatasetWriter.Write("out", schema, parts, parquetWriter with { MaxDegreeOfParallelism = threads }, options).Files,
+            "json" => JsonDatasetWriter.Write("out", schema, parts, jsonWriter with { MaxDegreeOfParallelism = threads }, options).Files,
+            _ => IpcDatasetWriter.Write("out", schema, parts, ipcWriter with { MaxDegreeOfParallelism = threads }, options).Files,
         };
 
         string where = $"{format}, keys {string.Join(",", keys.Select(k => schema.GetFieldByName(k).DataType.Name))}, include {options.IncludePartitionColumns}, max rows {maxRows}, {files.Count} files";
@@ -214,7 +211,7 @@ internal static class DatasetWriteCases
     // as a multiset.
     private static Outcome CheckJson(MemoryFileStore store, IReadOnlyList<DatasetWrittenFile> files, RecordBatch batch, Schema data, JsonWriteOptions options, string where)
     {
-        var lines = options with { Format = JsonFormat.Lines, Compression = JsonCompression.None, PieceBytes = 1 << 20, MaxDegreeOfParallelism = 1 };
+        var lines = options with { Format = JsonFormat.Lines, Compression = Compression.None, PieceBytes = 1 << 20, MaxDegreeOfParallelism = 1 };
         var columns = new RecordBatch(data, [.. data.FieldsList.Select(f => batch.Column(batch.Schema.GetFieldIndex(f.Name)))], batch.Length);
         List<string> got = [];
         foreach (DatasetWrittenFile file in files)
@@ -259,13 +256,13 @@ internal static class DatasetWriteCases
             return reader.TokenType == System.Text.Json.JsonTokenType.EndArray && reader.BytesConsumed == utf8.Length && !reader.Read() ? elements : null;
         }
 
-        static string Decompressed(byte[] bytes, JsonCompression compression)
+        static string Decompressed(byte[] bytes, ITextCompression? compression)
         {
             using Stream input = new MemoryStream(bytes);
             using Stream text = compression switch
             {
-                JsonCompression.Gzip => new System.IO.Compression.GZipStream(input, System.IO.Compression.CompressionMode.Decompress),
-                JsonCompression.Zstd => new ZstdSharp.DecompressionStream(input),
+                GzipCompression => new System.IO.Compression.GZipStream(input, System.IO.Compression.CompressionMode.Decompress),
+                ZstandardCompression => new ZstdSharp.DecompressionStream(input),
                 _ => input,
             };
             using var reader = new StreamReader(text, System.Text.Encoding.UTF8);

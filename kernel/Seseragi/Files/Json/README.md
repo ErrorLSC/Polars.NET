@@ -16,7 +16,7 @@ The public types live in `Kaminari.Seseragi.Files.Json`; the machinery behind th
 | Record batches written as JSON to a file, a stream, an `IBufferWriter<byte>` (a pipe), a `TextWriter` or a string | `JsonWriter` (`Create`, `Write`, `Flush`, `Complete`; one call: `Write` / `WriteAsync` / `WriteString`), with `JsonWriteOptions` |
 | Rows of a type written as JSON | `JsonWriter<T>`, or in one call `JsonWriter.WriteRows<T>` / `WriteRowsAsync<T>` / `WriteString<T>` |
 | Many files (paths, directories, globs, a list known beforehand; a store) read as one table, Hive partitions | `JsonDataset` (`Open`, `OpenReader`, `OpenReader<T>`, `ReadList<T>`) with `JsonDatasetOptions` → `JsonDatasetReader` / `JsonDatasetReader<T>` |
-| Batches or rows written as a dataset of files, partitioned | `JsonDatasetWriter` / `JsonDatasetWriter<T>` with `JsonDatasetWriteOptions`; in one call `JsonDatasetWriter.Write` / `WriteRows<T>` |
+| Batches or rows written as a dataset of files, partitioned | `JsonDatasetWriter` / `JsonDatasetWriter<T>` with `JsonWriteOptions` and `DatasetWriteOptions`; in one call `JsonDatasetWriter.Write` / `WriteRows<T>` |
 | What went wrong | `JsonFormatException` (the input), `JsonValueException` (a value, read or written) |
 
 ## Reading
@@ -75,8 +75,9 @@ The public types live in `Kaminari.Seseragi.Files.Json`; the machinery behind th
   (`P0D` for zero); lists as arrays, structs and maps (string keys) as objects, dictionaries as their values.
 * **Columns JSON cannot hold** (intervals, Decimal256, maps with other keys, a time zone not known) are refused when the
   writer is made; a map key that is null is refused at its row.
-* **Compression.** gzip or Zstandard (`Compression`, `CompressionLevel`): each piece of rows a member or frame of its
-  own, one valid file that every reader decompresses whole.
+* **Compression.** gzip or Zstandard (`Compression = Compression.Gzip()`, `Compression.Zstd(9)`; not said, a file is
+  compressed as its name ends, `.gz` or `.zst`): each piece of rows a member or frame of its own, one valid file that
+  every reader decompresses whole.
 * **Pieces side by side.** Rows are cut into pieces encoded (and compressed) by up to `MaxDegreeOfParallelism` workers
   (the physical cores by default) into native memory and written in order; the bytes written depend neither on the
   threads, the pieces, the batches nor on `BatchOwnership` (`Writer`: the writer takes each batch, encodes several at
@@ -122,7 +123,7 @@ by strings as objects and other dictionaries as arrays of `{"Key": …, "Value":
 
 | Folder | What it holds |
 |---|---|
-| (this folder) | The public API: `JsonReader`, `JsonReader<T>`, `JsonWriter`, `JsonWriter<T>`, their options, `JsonFormat`, `JsonMemoryMap`, `JsonCompression`, the exceptions, `JsonRowSchema` (the columns of typed rows) |
+| (this folder) | The public API: `JsonReader`, `JsonReader<T>`, `JsonWriter`, `JsonWriter<T>`, their options, `JsonFormat`, `JsonMemoryMap`, the exceptions, `JsonRowSchema` (the columns of typed rows) |
 | [Reading](Reading/README.md) | A unit of lines or document elements decoded into columns, the document cut into units, a decoder per Arrow type, inference |
 | [Writing](Writing/README.md) | A cell per Arrow type that writes its values as JSON, and the text of numbers, strings and names |
 | [Datasets](Datasets/README.md) | Datasets of JSON files: opened, inferred, read side by side, written partitioned |

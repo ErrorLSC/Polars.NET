@@ -272,7 +272,7 @@ internal sealed class Cases(IReadOnlyList<string> corpus) : IFuzzCases
         };
         options = options with { Columns = RandomColumns(random, batch) };
         using var stream = new MemoryStream();
-        using (var writer = ParquetWriter.Create(stream, batch.Schema, options with { LeaveOpen = true }))
+        using (var writer = ParquetWriter.Create(stream, batch.Schema, options, leaveOpen: true))
         {
             for (int at = skip; at < rows;)
             {
@@ -332,7 +332,7 @@ internal sealed class Cases(IReadOnlyList<string> corpus) : IFuzzCases
         };
         options = options with { Columns = RandomColumns(random, batch) };
         using var stream = new MemoryStream();
-        using (var writer = ParquetWriter.Create(stream, batch.Schema, options with { LeaveOpen = true }))
+        using (var writer = ParquetWriter.Create(stream, batch.Schema, options, leaveOpen: true))
         {
             for (int at = 0; at < rows;)
             {
@@ -382,7 +382,7 @@ internal sealed class Cases(IReadOnlyList<string> corpus) : IFuzzCases
     {
         if (random.Next(3) == 0) return null;
         using var probe = new MemoryStream();
-        ParquetWriter.Write(probe, batch.Schema, [batch.Slice(0, 0)], new ParquetWriteOptions { LeaveOpen = true });
+        ParquetWriter.Write(probe, batch.Schema, [batch.Slice(0, 0)]);
         probe.Position = 0;
         using var file = ParquetFile.Open(probe);
         // The leaves' paths, walking the depth-first schema (the root first).

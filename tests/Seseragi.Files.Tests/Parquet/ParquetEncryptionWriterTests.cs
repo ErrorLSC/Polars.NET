@@ -144,7 +144,7 @@ public sealed class ParquetEncryptionWriterTests : IDisposable
         {
             List<RecordBatch> batches = PlainBatches(out Apache.Arrow.Schema schema);
             using var stream = new MemoryStream();
-            using (var writer = ParquetWriter.Create(stream, schema, Options(mode.Encryption, threads, mode.PagesV2) with { BatchOwnership = BatchOwnership.Writer }))
+            using (var writer = ParquetWriter.Create(stream, schema, Options(mode.Encryption, threads, mode.PagesV2), ownership: BatchOwnership.Writer))
             {
                 foreach (RecordBatch batch in batches) writer.Write(batch); // the writer disposes them
                 writer.Complete();
@@ -242,8 +242,7 @@ public sealed class ParquetEncryptionWriterTests : IDisposable
     {
         List<RecordBatch> batches = PlainBatches(out Apache.Arrow.Schema schema);
         string path = Path.Combine(_dir, "dataset");
-        var options = new ParquetDatasetWriteOptions { Writer = Options(new(K16) { ColumnKeys = ColumnKeys() }), PartitionBy = ["b"] };
-        using (var writer = ParquetDatasetWriter.Create(path, schema, options))
+        using (var writer = ParquetDatasetWriter.Create(path, schema, Options(new(K16) { ColumnKeys = ColumnKeys() }), new() { PartitionBy = ["b"] }))
         {
             foreach (RecordBatch batch in batches) writer.Write(batch);
             writer.Complete();

@@ -252,7 +252,7 @@ public sealed class DeltaManagedSinkTests : IDisposable
         var schema = new Apache.Arrow.Schema([new ArrowField("id", ArrowTypes.Int64Type.Default, true)], null);
         void Write(string name, bool complete)
         {
-            using ParquetDatasetWriter writer = ParquetDatasetWriter.Create(Table(name), schema, new ParquetDatasetWriteOptions { MaxRowsPerFile = 10 });
+            using ParquetDatasetWriter writer = ParquetDatasetWriter.Create(Table(name), schema, dataset: new() { MaxRowsPerFile = 10 });
             using (var batch = new Apache.Arrow.RecordBatch(schema, [new Apache.Arrow.Int64Array.Builder().AppendRange(Enumerable.Range(0, 50).Select(i => (long)i)).Build()], 50))
                 writer.Write(batch);
             if (complete) Assert.Equal(5, writer.Complete().Files.Count);
@@ -807,7 +807,7 @@ public sealed class DeltaManagedSinkTests : IDisposable
         Assert.Null(maps);
 
         using var stream = new MemoryStream();
-        using (var writer = ParquetWriter.Create(stream, schema, new ParquetWriteOptions { LeaveOpen = true })) writer.Complete();
+        using (var writer = ParquetWriter.Create(stream, schema, leaveOpen: true)) writer.Complete();
         stream.Position = 0;
         using ParquetFile file = ParquetFile.Open(stream);
         var elements = file.Metadata.Thrift!.Schema;
@@ -854,7 +854,7 @@ public sealed class DeltaManagedSinkTests : IDisposable
 
         // Written with them: maps in the file, ids on their fields.
         using var stream = new MemoryStream();
-        using (var writer = ParquetWriter.Create(stream, schema, new ParquetWriteOptions { MapColumns = maps, LeaveOpen = true })) writer.Complete();
+        using (var writer = ParquetWriter.Create(stream, schema, new ParquetWriteOptions { MapColumns = maps }, leaveOpen: true)) writer.Complete();
         stream.Position = 0;
         using ParquetFile file = ParquetFile.Open(stream);
         var elements = file.Metadata.Thrift!.Schema;

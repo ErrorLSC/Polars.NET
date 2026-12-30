@@ -19,7 +19,7 @@ public class ParquetFooterHandoverTests
     public void ATakenFooter_HoldsTheBytesEndingTheFile()
     {
         using var stream = new MemoryStream();
-        var writer = ParquetWriter.Create(stream, Ids, new ParquetWriteOptions { LeaveOpen = true, RowGroupRows = 4 });
+        var writer = ParquetWriter.Create(stream, Ids, new ParquetWriteOptions { RowGroupRows = 4 }, leaveOpen: true);
         using (RecordBatch batch = Batch(10)) writer.Write(batch);
         writer.Complete();
         ParquetFooter footer = writer.TakeFooter();
@@ -76,7 +76,7 @@ public class ParquetFooterHandoverTests
 
         using var stream = new MemoryStream();
         // Row groups of 40, 40 and 20 rows, written in runs of 25 (the vector kernel and value by value both).
-        using (var writer = ParquetWriter.Create(stream, schema, new ParquetWriteOptions { LeaveOpen = true, RowGroupRows = 40 }))
+        using (var writer = ParquetWriter.Create(stream, schema, new ParquetWriteOptions { RowGroupRows = 40 }, leaveOpen: true))
         {
             for (int at = 0; at < rows; at += 25) writer.Write(batch.Slice(at, 25)); // slices share the batch's buffers
             writer.Complete();
@@ -103,7 +103,7 @@ public class ParquetFooterHandoverTests
     public void AFooterKept_IsReadAfterTheWriterIsDisposed()
     {
         using var stream = new MemoryStream();
-        var writer = ParquetWriter.Create(stream, Ids, new ParquetWriteOptions { LeaveOpen = true });
+        var writer = ParquetWriter.Create(stream, Ids, leaveOpen: true);
         using (RecordBatch batch = Batch(10)) writer.Write(batch);
         writer.Dispose(); // completes the file
         Assert.Equal(10, writer.Metadata.RowCount);

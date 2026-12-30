@@ -88,7 +88,7 @@ public sealed class ParquetWriterMapColumnsTests
     {
         var schema = new Schema([new Field("m", column.Data.DataType, true)], null);
         using var stream = new MemoryStream();
-        ParquetWriter.Write(stream, schema, [new RecordBatch(schema, [column], column.Length)], options with { StoreArrowSchema = false, LeaveOpen = true });
+        ParquetWriter.Write(stream, schema, [new RecordBatch(schema, [column], column.Length)], options with { StoreArrowSchema = false });
         return stream.ToArray();
     }
 

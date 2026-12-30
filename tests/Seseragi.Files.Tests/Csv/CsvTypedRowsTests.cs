@@ -43,7 +43,7 @@ public sealed class CsvTypedRowsTests : IDisposable
     private static byte[] Written<T>(IEnumerable<T> rows, CsvWriteOptions? options = null)
     {
         using var stream = new MemoryStream();
-        using (CsvWriter<T> writer = CsvWriter<T>.Create(stream, (options ?? new()) with { LeaveOpen = true }))
+        using (CsvWriter<T> writer = CsvWriter<T>.Create(stream, options, leaveOpen: true))
             writer.WriteRows(rows);
         return stream.ToArray();
     }
@@ -82,7 +82,7 @@ public sealed class CsvTypedRowsTests : IDisposable
         }
         // One row at a time and asynchronously write the same bytes.
         using var one = new MemoryStream();
-        await using (CsvWriter<Everything> writer = CsvWriter<Everything>.Create(one, new CsvWriteOptions { LeaveOpen = true }))
+        await using (CsvWriter<Everything> writer = CsvWriter<Everything>.Create(one, leaveOpen: true))
         {
             foreach (Everything row in rows.Take(10)) writer.WriteRow(row);
             await writer.WriteRowsAsync(rows.Skip(10));
@@ -207,8 +207,7 @@ public sealed class CsvTypedRowsTests : IDisposable
     public async Task DatasetRows_RoundTrip_PartitionedByAnEnum()
     {
         Everything[] rows = Rows(5000);
-        var options = new CsvDatasetWriteOptions { PartitionBy = ["Color"] };
-        DatasetWriteResult<DatasetWrittenFile> result = CsvDatasetWriter.WriteRows(Path("t"), rows, options);
+        DatasetWriteResult<DatasetWrittenFile> result = CsvDatasetWriter.WriteRows(Path("t"), rows, dataset: new() { PartitionBy = ["Color"] });
         Assert.Equal(3, result.Files.Count);
         Assert.Equal(rows.OrderBy(r => r.Id), CsvDataset.ReadList<Everything>(Path("t")).OrderBy(r => r.Id));
         Assert.Equal(rows.OrderBy(r => r.Id), (await CsvDataset.ReadListAsync<Everything>(Path("t"))).OrderBy(r => r.Id));
@@ -218,7 +217,7 @@ public sealed class CsvTypedRowsTests : IDisposable
         Assert.True(few.FiltersExactly);
         Assert.Equal(rows.Where(r => r.Id < 300 && r.Color != Tint.Green && r.Name != null).Select(r => r.Id).Order(), few.ReadRows().Select(r => r.Id).Order());
         // Written row by row, asynchronously: the same files' rows.
-        await using (CsvDatasetWriter<Everything> writer = await CsvDatasetWriter<Everything>.CreateAsync(Path("u"), options))
+        await using (CsvDatasetWriter<Everything> writer = await CsvDatasetWriter<Everything>.CreateAsync(Path("u"), dataset: new() { PartitionBy = ["Color"] }))
         {
             foreach (Everything row in rows.Take(10)) writer.WriteRow(row);
             await writer.WriteRowsAsync(rows.Skip(10));

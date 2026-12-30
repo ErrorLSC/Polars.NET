@@ -43,19 +43,19 @@ public sealed class IpcWriter<[RowType, DynamicallyAccessedMembers(DynamicallyAc
     }
 
     /// <summary>Creates a writer over a stream (nothing is written before the first batch, or <see cref="Complete"/>).</summary>
-    public static IpcWriter<T> Create(Stream stream, IpcWriteOptions? options = null) =>
-        new(IpcWriter.Create(stream, ArrowRowBuilder<T>.Schema, Owned(options)), options);
+    /// <param name="stream">The stream written to.</param>
+    /// <param name="options">How the file is written; null: as the options are by default.</param>
+    /// <param name="leaveOpen">Whether the stream stays open once the writer is disposed.</param>
+    public static IpcWriter<T> Create(Stream stream, IpcWriteOptions? options = null, bool leaveOpen = false) =>
+        new(IpcWriter.Create(stream, ArrowRowBuilder<T>.Schema, options, leaveOpen, BatchOwnership.Writer), options);
 
-    /// <inheritdoc cref="IpcWriter.Create(IBufferWriter{byte}, Schema, IpcWriteOptions?)"/>
+    /// <inheritdoc cref="IpcWriter.Create(IBufferWriter{byte}, Schema, IpcWriteOptions?, BatchOwnership)"/>
     public static IpcWriter<T> Create(IBufferWriter<byte> output, IpcWriteOptions? options = null) =>
         Create(BufferWriterStream.Over(output), options);
 
     /// <summary>Creates (or overwrites) a file.</summary>
     public static IpcWriter<T> Create(string path, IpcWriteOptions? options = null) =>
-        new(IpcWriter.Create(path, ArrowRowBuilder<T>.Schema, Owned(options)), options);
-
-    /// <summary>The batches are made here and handed over: the writer owns them (whatever the options say).</summary>
-    private static IpcWriteOptions Owned(IpcWriteOptions? options) => (options ?? new()) with { BatchOwnership = BatchOwnership.Writer };
+        new(IpcWriter.Create(path, ArrowRowBuilder<T>.Schema, options, BatchOwnership.Writer), options);
 
     /// <summary>The Arrow schema the rows are written with (<see cref="ArrowRowBuilder{T}.Schema"/>).</summary>
     public Schema Schema => _writer.Schema;

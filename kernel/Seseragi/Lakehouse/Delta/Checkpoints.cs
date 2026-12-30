@@ -150,7 +150,7 @@ public static class Checkpoints
         CheckpointStatistics? typed = CheckpointStatistics.For(snapshot.Metadata, snapshot.Protocol, zone);
         Apache.Arrow.Schema schema = ParquetNodeArrow.ArrowSchema(Schema(json, typed));
         using var batches = new CheckpointBatches(schema, json, typed);
-        using ParquetWriter writer = ParquetWriter.Create(stream, schema, FileOptions);
+        using ParquetWriter writer = ParquetWriter.Create(stream, schema, FileOptions, leaveOpen: true);
         int actions = 0;
 
         // A failure on the way (a row the batches refuse, the stream, a cancellation) gives the file up: disposing the
@@ -237,7 +237,7 @@ public static class Checkpoints
     /// 128 MiB of pages whatever the rows, no stored Arrow schema; the same actions always give the same bytes (a
     /// checkpoint written concurrently for the same version may be replaced).
     /// </summary>
-    private static readonly ParquetWriteOptions FileOptions = new() { RowGroupRows = int.MaxValue, StoreArrowSchema = false, LeaveOpen = true };
+    private static readonly ParquetWriteOptions FileOptions = new() { RowGroupRows = int.MaxValue, StoreArrowSchema = false };
 
     /// <summary>The checkpoint schema; the <c>add</c> columns in Spark's order, statistics as the table asks.</summary>
     private static IReadOnlyList<ParquetNode> Schema(bool json, CheckpointStatistics? typed) =>

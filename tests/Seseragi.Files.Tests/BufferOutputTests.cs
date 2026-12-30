@@ -73,11 +73,11 @@ public class BufferOutputTests
         using RecordBatch batch = Batch();
         Schema schema = batch.Schema;
         RecordBatch[] batches = [batch];
-        var ipc = new IpcWriteOptions { LeaveOpen = true };
+        var ipc = new IpcWriteOptions();
         if (format == "ipc-compressed") ipc = ipc with { Compression = new ZstandardCompression(), StreamBodyFrom = 0 };
         Case c = format switch
         {
-            "parquet" => new(s => Done(() => ParquetWriter.Write(s, schema, batches, new() { LeaveOpen = true })), [
+            "parquet" => new(s => Done(() => ParquetWriter.Write(s, schema, batches)), [
                 b => Done(() => ParquetWriter.Write(b, schema, batches)),
                 b => ParquetWriter.WriteAsync(b, schema, batches.ToAsyncEnumerable()),
                 b => Done(() =>
@@ -97,7 +97,7 @@ public class BufferOutputTests
                     writer.Complete();
                 }),
             ], ReadIpc, true),
-            "avro" => new(s => Done(() => AvroWriter.Write(s, schema, batches, new() { LeaveOpen = true })), [
+            "avro" => new(s => Done(() => AvroWriter.Write(s, schema, batches)), [
                 b => Done(() => AvroWriter.Write(b, schema, batches)),
                 b => AvroWriter.WriteAsync(b, schema, batches.ToAsyncEnumerable()),
                 b => Done(() =>
@@ -107,7 +107,7 @@ public class BufferOutputTests
                     writer.Complete();
                 }),
             ], ReadAvro, false), // a random sync marker
-            "excel" => new(s => Done(() => ExcelWriter.Write(s, schema, batches, new() { LeaveOpen = true })), [
+            "excel" => new(s => Done(() => ExcelWriter.Write(s, schema, batches)), [
                 b => Done(() => ExcelWriter.Write(b, schema, batches)),
                 b => ExcelWriter.WriteAsync(b, schema, batches.ToAsyncEnumerable()),
                 b => Done(() =>
@@ -117,7 +117,7 @@ public class BufferOutputTests
                     writer.Complete();
                 }),
             ], ReadExcel, false), // entries stamped with the time
-            "json" => new(s => Done(() => JsonWriter.Write(s, schema, batches, new() { LeaveOpen = true })), [
+            "json" => new(s => Done(() => JsonWriter.Write(s, schema, batches)), [
                 b => Done(() => JsonWriter.Write(b, schema, batches)),
                 b => JsonWriter.WriteAsync(b, schema, batches.ToAsyncEnumerable()),
             ], ReadJson, true),
@@ -140,7 +140,7 @@ public class BufferOutputTests
         // A seekable stream takes a compressed body as it is compressed, written back into for its length; a buffer
         // writer takes it once compressed whole: the same bytes.
         using RecordBatch batch = Batch();
-        var options = new IpcWriteOptions { Compression = new ZstandardCompression(), StreamBodyFrom = 0, LeaveOpen = true };
+        var options = new IpcWriteOptions { Compression = new ZstandardCompression(), StreamBodyFrom = 0 };
         using var seekable = new MemoryStream();
         IpcWriter.Write(seekable, batch.Schema, [batch], options);
         Assert.Equal(seekable.ToArray(), await IntoBuffer(b => Done(() => IpcWriter.Write(b, batch.Schema, [batch], options))));
@@ -149,27 +149,27 @@ public class BufferOutputTests
     [Fact]
     public async Task TypedRows_IntoABufferWriter_WriteWhatAStreamGets()
     {
-        Assert.Equal(await IntoStream(s => Done(() => ParquetWriter.WriteRows(s, Rows, new() { LeaveOpen = true }))),
+        Assert.Equal(await IntoStream(s => Done(() => ParquetWriter.WriteRows(s, Rows))),
             await IntoBuffer(b => Done(() => ParquetWriter.WriteRows(b, Rows))));
-        Assert.Equal(await IntoStream(s => ParquetWriter.WriteRowsAsync(s, Rows.ToAsyncEnumerable(), new() { LeaveOpen = true })),
+        Assert.Equal(await IntoStream(s => ParquetWriter.WriteRowsAsync(s, Rows.ToAsyncEnumerable())),
             await IntoBuffer(b => ParquetWriter.WriteRowsAsync(b, Rows.ToAsyncEnumerable())));
-        Assert.Equal(await IntoStream(s => Done(() => ParquetWriter.WriteRows(s, Rows, new() { LeaveOpen = true }))), await IntoBuffer(b => Done(() =>
+        Assert.Equal(await IntoStream(s => Done(() => ParquetWriter.WriteRows(s, Rows))), await IntoBuffer(b => Done(() =>
         {
             using ParquetWriter<Row> writer = ParquetWriter<Row>.Create(b);
             writer.WriteRows(Rows);
             writer.Complete();
         })));
-        Assert.Equal(await IntoStream(s => Done(() => IpcWriter.WriteRows(s, Rows, new() { LeaveOpen = true }))),
+        Assert.Equal(await IntoStream(s => Done(() => IpcWriter.WriteRows(s, Rows))),
             await IntoBuffer(b => Done(() => IpcWriter.WriteRows(b, Rows))));
-        Assert.Equal(await IntoStream(s => IpcWriter.WriteRowsAsync(s, Rows.ToAsyncEnumerable(), new() { LeaveOpen = true })),
+        Assert.Equal(await IntoStream(s => IpcWriter.WriteRowsAsync(s, Rows.ToAsyncEnumerable())),
             await IntoBuffer(b => IpcWriter.WriteRowsAsync(b, Rows.ToAsyncEnumerable())));
-        Assert.Equal(await IntoStream(s => Done(() => IpcWriter.WriteRows(s, Rows, new() { LeaveOpen = true }))), await IntoBuffer(b => Done(() =>
+        Assert.Equal(await IntoStream(s => Done(() => IpcWriter.WriteRows(s, Rows))), await IntoBuffer(b => Done(() =>
         {
             using IpcWriter<Row> writer = IpcWriter<Row>.Create(b);
             writer.WriteRows(Rows);
             writer.Complete();
         })));
-        Assert.Equal(await IntoStream(s => JsonWriter.WriteRowsAsync(s, Rows.ToAsyncEnumerable(), new() { LeaveOpen = true })),
+        Assert.Equal(await IntoStream(s => JsonWriter.WriteRowsAsync(s, Rows.ToAsyncEnumerable())),
             await IntoBuffer(b => JsonWriter.WriteRowsAsync(b, Rows.ToAsyncEnumerable())));
     }
 
@@ -250,7 +250,7 @@ public class BufferOutputTests
     public async Task APipe_WaitsForItsReader_AndStaysOpen(bool useAsync)
     {
         using RecordBatch batch = Batch();
-        byte[] expected = await IntoStream(s => Done(() => ParquetWriter.Write(s, batch.Schema, [batch], new() { LeaveOpen = true })));
+        byte[] expected = await IntoStream(s => Done(() => ParquetWriter.Write(s, batch.Schema, [batch])));
         Pipe pipe = SmallPipe();
         Task write = useAsync
             ? ParquetWriter.WriteAsync(pipe.Writer, batch.Schema, ((RecordBatch[])[batch]).ToAsyncEnumerable())

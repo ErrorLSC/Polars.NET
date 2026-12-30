@@ -10,6 +10,7 @@ using Kaminari.Sazanami.Arrow.Compute;
 using Kaminari.Sazanami.Arrow.TypeSystem;
 using Kaminari.Sazanami.Buffers;
 using Kaminari.Seseragi.Files.IO;
+using Kaminari.Seseragi.Files.IO.Writing;
 using Kaminari.Seseragi.Files.Parquet.Encryption;
 using Kaminari.Seseragi.Files.Parquet.Metadata;
 using Kaminari.Seseragi.Files.Parquet.Thrift;
@@ -32,6 +33,8 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
     private static ReadOnlySpan<byte> Magic => ParquetMagic.Plain;
     private readonly Stream _stream;
     private readonly ParquetWriteOptions _options;
+    private readonly bool _leaveOpen;
+    private readonly BatchOwnership _ownership;
     private readonly SchemaElement[] _elements;
     private readonly ColumnPlan[] _plans;
     private ColumnWriter[] _columns;   // the open row group's column writers (with the caller owning the batches)
@@ -89,8 +92,11 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
     private readonly SortingKeys? _sorting;       // the order every row group declares
     private readonly OrderCheck? _orderCheck;     // checks the rows follow it (VerifySortingColumns)
 
-    private ParquetWriter(Stream stream, WritePlan plan)
+    private ParquetWriter(Stream stream, WritePlan plan, bool leaveOpen, BatchOwnership ownership)
     {
+        BatchWriters.Check(ownership);
+        _leaveOpen = leaveOpen;
+        _ownership = ownership;
         ParquetWriteOptions options = plan.Options;
         _stream = stream;
         _options = options;
@@ -112,7 +118,7 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
         _startOrder = [.. Enumerable.Range(0, _plans.Length)];
         _ticksPerRow = new double[_plans.Length];
         _runTicks = new long[_plans.Length];
-        if (options.BatchOwnership == BatchOwnership.Writer && options.MaxDegreeOfParallelism > 1)
+        if (ownership == BatchOwnership.Writer && options.MaxDegreeOfParallelism > 1)
         {
             _lanes = new WorkGroup(_budget);
             _spares.Push((_columns, _shredders));
@@ -120,7 +126,7 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
     }
 
     /// <summary>
-    /// What a writer derives from its schema and options before the first row (validated as <see cref="ParquetWriter.Create(System.IO.Stream, Apache.Arrow.Schema, ParquetWriteOptions)"/>
+    /// What a writer derives from its schema and options before the first row (validated as <see cref="ParquetWriter.Create(System.IO.Stream, Apache.Arrow.Schema, ParquetWriteOptions, bool, BatchOwnership)"/>
     /// validates them): one plan serves every file a sink writes with that schema and options, which share their
     /// <see cref="ParquetWriteOptions.SharedBudget"/>.
     /// </summary>
@@ -399,41 +405,72 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
     }
 
     /// <summary>Creates a writer over a stream. Nothing is written before the first row group closes (or the file completes).</summary>
-    public static ParquetWriter Create(Stream stream, Apache.Arrow.Schema schema, ParquetWriteOptions? options = null)
+    /// <param name="stream">The stream written to.</param>
+    /// <param name="schema">The columns of the batches.</param>
+    /// <param name="options">How the file is written; null: as the options are by default.</param>
+    /// <param name="leaveOpen">Whether the stream stays open once the writer is disposed.</param>
+    /// <param name="ownership">
+    /// Who owns the batches, a choice of speed or memory. <see cref="BatchOwnership.Caller"/>: each batch is encoded before
+    /// Write returns, its columns side by side; the least memory. <see cref="BatchOwnership.Writer"/>, on more than one
+    /// thread: row groups are encoded side by side, straight from the batches handed over: faster where a batch's columns
+    /// alone keep few threads busy (measured up to twice as fast), for some hundreds of MiB more.
+    /// </param>
+    public static ParquetWriter Create(Stream stream, Apache.Arrow.Schema schema, ParquetWriteOptions? options = null, bool leaveOpen = false,
+        BatchOwnership ownership = BatchOwnership.Caller)
     {
         ArgumentNullException.ThrowIfNull(stream);
         ArgumentNullException.ThrowIfNull(schema);
         if (!stream.CanWrite) throw new ArgumentException("The stream is not writable.", nameof(stream));
-        return new(stream, WritePlan.Create(schema, options ?? new()));
+        return new(stream, WritePlan.Create(schema, options ?? new()), leaveOpen, ownership);
     }
 
     /// <summary>
     /// Creates a writer into a buffer writer: an array or native buffer writer, a pipe (flushed once a mebibyte is written and on completion, so writing waits while its reader is behind; never completed here). Nothing is written before the first row group closes (or the
     /// file completes).
     /// </summary>
-    public static ParquetWriter Create(IBufferWriter<byte> output, Apache.Arrow.Schema schema, ParquetWriteOptions? options = null) =>
-        Create(BufferWriterStream.Over(output), schema, options);
+    /// <param name="output">The output written to.</param>
+    /// <param name="schema">The columns of the batches.</param>
+    /// <param name="options">How the file is written; null: as the options are by default.</param>
+    /// <param name="ownership">
+    /// Who owns the batches, a choice of speed or memory. <see cref="BatchOwnership.Caller"/>: each batch is encoded before
+    /// Write returns, its columns side by side; the least memory. <see cref="BatchOwnership.Writer"/>, on more than one
+    /// thread: row groups are encoded side by side, straight from the batches handed over: faster where a batch's columns
+    /// alone keep few threads busy (measured up to twice as fast), for some hundreds of MiB more.
+    /// </param>
+    public static ParquetWriter Create(IBufferWriter<byte> output, Apache.Arrow.Schema schema, ParquetWriteOptions? options = null,
+        BatchOwnership ownership = BatchOwnership.Caller) =>
+        Create(BufferWriterStream.Over(output), schema, options, ownership: ownership);
 
     /// <summary>
     /// Creates a writer over a stream from a plan made beforehand (<see cref="WritePlan.Create"/>): the files a sink
-    /// writes side by side share one.
+    /// writes side by side share one. The stream stays open.
     /// </summary>
-    internal static ParquetWriter Create(Stream stream, WritePlan plan)
+    internal static ParquetWriter Create(Stream stream, WritePlan plan, BatchOwnership ownership)
     {
         ArgumentNullException.ThrowIfNull(stream);
         ArgumentNullException.ThrowIfNull(plan);
         if (!stream.CanWrite) throw new ArgumentException("The stream is not writable.", nameof(stream));
-        return new(stream, plan);
+        return new(stream, plan, leaveOpen: true, ownership);
     }
 
     /// <summary>Creates (or overwrites) a file.</summary>
-    public static ParquetWriter Create(string path, Apache.Arrow.Schema schema, ParquetWriteOptions? options = null)
+    /// <param name="path">The file.</param>
+    /// <param name="schema">The columns of the batches.</param>
+    /// <param name="options">How the file is written; null: as the options are by default.</param>
+    /// <param name="ownership">
+    /// Who owns the batches, a choice of speed or memory. <see cref="BatchOwnership.Caller"/>: each batch is encoded before
+    /// Write returns, its columns side by side; the least memory. <see cref="BatchOwnership.Writer"/>, on more than one
+    /// thread: row groups are encoded side by side, straight from the batches handed over: faster where a batch's columns
+    /// alone keep few threads busy (measured up to twice as fast), for some hundreds of MiB more.
+    /// </param>
+    public static ParquetWriter Create(string path, Apache.Arrow.Schema schema, ParquetWriteOptions? options = null,
+        BatchOwnership ownership = BatchOwnership.Caller)
     {
         ArgumentNullException.ThrowIfNull(schema);
         var stream = OverwrittenFile.Open(path);
         try
         {
-            return new(stream, WritePlan.Create(schema, (options ?? new()) with { LeaveOpen = false }));
+            return new(stream, WritePlan.Create(schema, options ?? new()), leaveOpen: false, ownership);
         }
         catch
         {
@@ -443,15 +480,15 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
     }
 
     /// <summary>Writes all batches to a stream and completes the file. If writing fails, the stream holds a file without its footer.</summary>
-    /// <remarks>The batches stay the caller's (unless the options give them to the writer: <see cref="BatchOwnership.Writer"/>): release what a reader reads as it is written with <see cref="RecordBatchSequences.DisposeEach(IEnumerable{RecordBatch})"/>.</remarks>
+    /// <remarks>The batches stay the caller's: release what a reader reads as it is written with <see cref="RecordBatchSequences.DisposeEach(IEnumerable{RecordBatch})"/>.</remarks>
     public static void Write(Stream stream, Apache.Arrow.Schema schema, IEnumerable<RecordBatch> batches, ParquetWriteOptions? options = null)
     {
-        using var writer = Create(stream, schema, options);
+        using var writer = Create(stream, schema, options, leaveOpen: true);
         writer.WriteAll(batches);
     }
 
     /// <summary>Writes all batches to a file and completes it. If writing fails, the partial file is deleted.</summary>
-    /// <remarks>The batches stay the caller's (unless the options give them to the writer: <see cref="BatchOwnership.Writer"/>): release what a reader reads as it is written with <see cref="RecordBatchSequences.DisposeEach(IEnumerable{RecordBatch})"/>.</remarks>
+    /// <remarks>The batches stay the caller's: release what a reader reads as it is written with <see cref="RecordBatchSequences.DisposeEach(IEnumerable{RecordBatch})"/>.</remarks>
     public static void Write(string path, Apache.Arrow.Schema schema, IEnumerable<RecordBatch> batches, ParquetWriteOptions? options = null)
     {
         var writer = Create(path, schema, options);
@@ -472,7 +509,7 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
     public static async Task WriteAsync(Stream stream, Apache.Arrow.Schema schema, IAsyncEnumerable<RecordBatch> batches,
         ParquetWriteOptions? options = null, CancellationToken cancellationToken = default)
     {
-        var writer = Create(stream, schema, options);
+        var writer = Create(stream, schema, options, leaveOpen: true);
         await using var writerDisposal = writer.ConfigureAwait(false);
         await writer.WriteAllAsync(batches, cancellationToken).ConfigureAwait(false);
     }
@@ -527,7 +564,7 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
         ParquetWriteOptions? options = null)
     {
         ArgumentNullException.ThrowIfNull(rows);
-        using var writer = ParquetWriter<T>.Create(stream, options);
+        using var writer = ParquetWriter<T>.Create(stream, options, leaveOpen: true);
         try
         {
             writer.WriteRows(rows);
@@ -566,7 +603,7 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
         ParquetWriteOptions? options = null, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(rows);
-        var writer = ParquetWriter<T>.Create(stream, options);
+        var writer = ParquetWriter<T>.Create(stream, options, leaveOpen: true);
         await using var writerDisposal = writer.ConfigureAwait(false);
         try
         {
@@ -646,7 +683,7 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
     internal void Write(RecordBatch batch, int start, int count)
     {
         ArgumentNullException.ThrowIfNull(batch);
-        if (_options.BatchOwnership != BatchOwnership.Caller)
+        if (_ownership != BatchOwnership.Caller)
             throw new InvalidOperationException("Rows of a batch are written only when the caller owns the batches.");
         ArgumentOutOfRangeException.ThrowIfNegative(start);
         ArgumentOutOfRangeException.ThrowIfNegative(count);
@@ -674,7 +711,7 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
 
     /// <summary>
     /// Gives the file up: <see cref="Dispose"/> then frees the writer without completing it (no last row group, no
-    /// footer: the stream keeps what was written so far, and is closed unless <see cref="ParquetWriteOptions.LeaveOpen"/>).
+    /// footer: the stream keeps what was written so far, and is closed unless it was to stay open).
     /// For a failure outside the writer, which it cannot see:
     /// <c>try { …; writer.Complete(); } catch { writer.Abort(); throw; }</c>. Writing or completing afterwards throws.
     /// Does no I/O and waits for nothing; repeating it, or calling it on a completed or disposed writer, does nothing.
@@ -688,7 +725,7 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
     internal bool IsWritable => !_completed && !_aborted && !_faulted && !_disposed;
 
     /// <summary>Whether the writer owns the batches given to it (<see cref="BatchOwnership.Writer"/>).</summary>
-    internal bool Owns => _options.BatchOwnership == BatchOwnership.Writer;
+    internal bool Owns => _ownership == BatchOwnership.Writer;
 
     private void CheckWritable()
     {
@@ -701,7 +738,7 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
     private async ValueTask WriteCoreAsync(RecordBatch batch, bool useAsync, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(batch);
-        if (_options.BatchOwnership == BatchOwnership.Caller)
+        if (_ownership == BatchOwnership.Caller)
         {
             ct.ThrowIfCancellationRequested();
             await WriteNowAsync(batch, 0, batch.Length, useAsync, ct).ConfigureAwait(false);
@@ -2089,7 +2126,7 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
         {
             _disposed = true;
             DualMode.Sync(LetGoAsync(useAsync: false));
-            if (!_options.LeaveOpen) _stream.Dispose();
+            if (!_leaveOpen) _stream.Dispose();
         }
     }
 
@@ -2117,7 +2154,7 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
         {
             _disposed = true;
             await LetGoAsync(useAsync: true).ConfigureAwait(false);
-            if (!_options.LeaveOpen) await _stream.DisposeAsync().ConfigureAwait(false);
+            if (!_leaveOpen) await _stream.DisposeAsync().ConfigureAwait(false);
         }
     }
 }

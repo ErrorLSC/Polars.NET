@@ -30,7 +30,7 @@ public sealed class ParquetPastCachesTests
         using (var batch = new RecordBatch(schema, arrays, Rows))
         {
             // Uncompressed: no pages read ahead, so no helper takes a thread of the read.
-            ParquetWriter.Write(stream, schema, [batch], new ParquetWriteOptions { Compression = NoCompression.Instance, RowGroupRows = rowGroupRows, LeaveOpen = true });
+            ParquetWriter.Write(stream, schema, [batch], new ParquetWriteOptions { Compression = NoCompression.Instance, RowGroupRows = rowGroupRows });
         }
         return stream.ToArray();
     }

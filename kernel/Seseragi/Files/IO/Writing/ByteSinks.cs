@@ -216,7 +216,7 @@ internal sealed class EncodedPiece(NativeBufferWriter? bytes, Exception? error, 
     /// <summary>
     /// <paramref name="raw"/> as one gzip member or Zstandard frame of its own (the raw bytes disposed), or as it is.
     /// </summary>
-    public static NativeBufferWriter Compress(NativeBufferWriter raw, PieceCompression compression, int? level)
+    public static NativeBufferWriter Compress(NativeBufferWriter raw, PieceCompression compression, int level)
     {
         if (compression == PieceCompression.None) return raw;
         try
@@ -226,7 +226,7 @@ internal sealed class EncodedPiece(NativeBufferWriter? bytes, Exception? error, 
             {
                 if (compression == PieceCompression.Zstd)
                 {
-                    using var compressor = new ZstdSharp.Compressor(level ?? 3);
+                    using var compressor = new ZstdSharp.Compressor(level);
                     int bound = ZstdSharp.Compressor.GetCompressBound(raw.WrittenCount);
                     int written = compressor.Wrap(raw.WrittenSpan, packed.GetSpan(bound));
                     packed.Advance(written);
@@ -235,7 +235,7 @@ internal sealed class EncodedPiece(NativeBufferWriter? bytes, Exception? error, 
                 {
                     using var buffer = new NativeByteBuffer(Math.Max(64, raw.WrittenCount / 4), pooled: true);
                     var stream = new NativeByteBufferStream(buffer);
-                    using (var gzip = new GZipStream(stream, GzipBlock.Level(level ?? -1), leaveOpen: true)) gzip.Write(raw.WrittenSpan);
+                    using (var gzip = new GZipStream(stream, GzipBlock.Level(level), leaveOpen: true)) gzip.Write(raw.WrittenSpan);
                     ReadOnlySpan<byte> member = buffer.Span[..(int)stream.Length];
                     member.CopyTo(packed.GetSpan(member.Length));
                     packed.Advance(member.Length);

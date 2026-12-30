@@ -38,8 +38,8 @@ public class IpcStreamedBodyTests
             var streamed = options with { StreamBodyFrom = Always };
             Assert.Equal(expected, IpcWriterTests.Rewrite(name, streamed));
             Assert.Equal(expected, IpcWriterTests.Rewrite(name, streamed with { MaxDegreeOfParallelism = 16 }));
-            Assert.Equal(expected, IpcOwnershipTests.Rewrite(name, streamed with { MaxDegreeOfParallelism = 16, BatchOwnership = BatchOwnership.Writer }));
-            Assert.Equal(expected, IpcOwnershipTests.Rewrite(name, streamed with { MaxDegreeOfParallelism = 16, BatchOwnership = BatchOwnership.Writer, InFlightBytes = 1 }));
+            Assert.Equal(expected, IpcOwnershipTests.Rewrite(name, streamed with { MaxDegreeOfParallelism = 16 }, ownership: BatchOwnership.Writer));
+            Assert.Equal(expected, IpcOwnershipTests.Rewrite(name, streamed with { MaxDegreeOfParallelism = 16, InFlightBytes = 1 }, ownership: BatchOwnership.Writer));
         }
     }
 
@@ -52,7 +52,7 @@ public class IpcStreamedBodyTests
         {
             using RecordBatch batch = Large(3);
             using var memory = new MemoryStream();
-            using (IpcWriter writer = IpcWriter.Create(memory, batch.Schema, options with { LeaveOpen = true }))
+            using (IpcWriter writer = IpcWriter.Create(memory, batch.Schema, options, leaveOpen: true))
             {
                 writer.Write(batch, metadata);
                 writer.Write(batch);
@@ -70,17 +70,17 @@ public class IpcStreamedBodyTests
     private static RecordBatch Large(int seed) => ParquetWriteData.Wide(seed, 60_000);
 
     /// <summary>Writes batches made by <paramref name="make"/> (taken by the writer or disposed here) and checks what it counted.</summary>
-    private static void Write(Stream output, Func<int, RecordBatch> make, int count, IpcWriteOptions options)
+    private static void Write(Stream output, Func<int, RecordBatch> make, int count, IpcWriteOptions options, BatchOwnership ownership = BatchOwnership.Caller)
     {
         long start = output.CanSeek ? output.Position : 0;
         Schema schema;
         using (RecordBatch probe = make(0)) schema = probe.Schema;
-        using IpcWriter writer = IpcWriter.Create(output, schema, options with { LeaveOpen = true });
+        using IpcWriter writer = IpcWriter.Create(output, schema, options, leaveOpen: true, ownership: ownership);
         for (int b = 0; b < count; b++)
         {
             RecordBatch batch = make(b);
             writer.Write(batch);
-            if (options.BatchOwnership == BatchOwnership.Caller) batch.Dispose();
+            if (ownership == BatchOwnership.Caller) batch.Dispose();
         }
         writer.Complete();
         if (output.CanSeek)
@@ -90,10 +90,10 @@ public class IpcStreamedBodyTests
         }
     }
 
-    private static byte[] Bytes(Func<int, RecordBatch> make, int count, IpcWriteOptions options)
+    private static byte[] Bytes(Func<int, RecordBatch> make, int count, IpcWriteOptions options, BatchOwnership ownership = BatchOwnership.Caller)
     {
         using var memory = new MemoryStream();
-        Write(memory, make, count, options);
+        Write(memory, make, count, options, ownership);
         return memory.ToArray();
     }
 
@@ -115,8 +115,8 @@ public class IpcStreamedBodyTests
         Assert.True(expected.Length > 3 * (8 << 20), "each batch is over the threshold");
         var streamed = options with { StreamBodyFrom = 8L << 20 };
         Assert.Equal(expected, Bytes(Make, 3, streamed));
-        Assert.Equal(expected, Bytes(Make, 3, streamed with { BatchOwnership = BatchOwnership.Writer }));
-        Assert.Equal(expected, Bytes(Make, 3, streamed with { BatchOwnership = BatchOwnership.Writer, MaxDegreeOfParallelism = 16, InFlightBytes = 1 }));
+        Assert.Equal(expected, Bytes(Make, 3, streamed, ownership: BatchOwnership.Writer));
+        Assert.Equal(expected, Bytes(Make, 3, streamed with { MaxDegreeOfParallelism = 16, InFlightBytes = 1 }, ownership: BatchOwnership.Writer));
 
         // An output that does not start at 0.
         using (var shifted = new MemoryStream())
@@ -166,7 +166,7 @@ public class IpcStreamedBodyTests
         string path = Path.Combine(Path.GetTempPath(), $"ipc-streamed-{Guid.NewGuid():N}.arrow");
         try
         {
-            await using (IpcWriter writer = IpcWriter.Create(path, first.Schema, options with { StreamBodyFrom = Always, BatchOwnership = ownership }))
+            await using (IpcWriter writer = IpcWriter.Create(path, first.Schema, options with { StreamBodyFrom = Always }, ownership: ownership))
             {
                 await writer.WriteAsync(Large(7));
                 await writer.CompleteAsync();
@@ -174,7 +174,11 @@ public class IpcStreamedBodyTests
             }
             Assert.Equal(expected, await File.ReadAllBytesAsync(path));
             var memory = new MemoryStream();
-            await IpcWriter.WriteAsync(memory, first.Schema, One(), options with { StreamBodyFrom = Always, BatchOwnership = ownership });
+            await using (IpcWriter writer = IpcWriter.Create(memory, first.Schema, options with { StreamBodyFrom = Always }, leaveOpen: true, ownership: ownership))
+            {
+                await foreach (RecordBatch batch in One()) await writer.WriteAsync(batch);
+                await writer.CompleteAsync();
+            }
             Assert.Equal(expected, memory.ToArray());
         }
         finally
@@ -198,13 +202,12 @@ public class IpcStreamedBodyTests
     [InlineData(BatchOwnership.Writer, 16)]
     public void AFailureMidBody_FaultsTheWriter(BatchOwnership ownership, int parallelism)
     {
-        var options = new IpcWriteOptions { Compression = Lz4FrameCompression.Instance, MaxDegreeOfParallelism = parallelism, StreamBodyFrom = Always,
-            BatchOwnership = ownership };
-        long length = Bytes(_ => Large(5), 1, options with { BatchOwnership = BatchOwnership.Caller }).Length;
+        var options = new IpcWriteOptions { Compression = Lz4FrameCompression.Instance, MaxDegreeOfParallelism = parallelism, StreamBodyFrom = Always };
+        long length = Bytes(_ => Large(5), 1, options).Length;
         foreach (long limit in (long[])[4096, length / 3, length * 2 / 3])
         {
             using RecordBatch schemaOf = Large(5);
-            var writer = IpcWriter.Create(new FailingSeekable(limit), schemaOf.Schema, options);
+            var writer = IpcWriter.Create(new FailingSeekable(limit), schemaOf.Schema, options, ownership: ownership);
             RecordBatch batch = Large(5);
             Exception? error = Record.Exception(() =>
             {
@@ -222,11 +225,11 @@ public class IpcStreamedBodyTests
     [Fact]
     public void BatchesTaken_AreFreed_WhenAStreamedBodyFails()
     {
-        var options = new IpcWriteOptions { BatchOwnership = BatchOwnership.Writer, Compression = Lz4FrameCompression.Instance, MaxDegreeOfParallelism = 4,
+        var options = new IpcWriteOptions { Compression = Lz4FrameCompression.Instance, MaxDegreeOfParallelism = 4,
             StreamBodyFrom = Always };
         var (schema, batches) = IpcOwnershipTests.Batches(8);
         NativeMemoryOwner[] owners = [.. batches.Select(b => IpcOwnershipTests.Owner(b.Column(0)))];
-        var writer = IpcWriter.Create(new FailingSeekable(2048), schema, options);
+        var writer = IpcWriter.Create(new FailingSeekable(2048), schema, options, ownership: BatchOwnership.Writer);
         int handed = 0;
         Exception? error = Record.Exception(() =>
         {
@@ -246,7 +249,7 @@ public class IpcStreamedBodyTests
         (schema, batches) = IpcOwnershipTests.Batches(8);
         owners = [.. batches.Select(b => IpcOwnershipTests.Owner(b.Column(0)))];
         using var memory = new MemoryStream();
-        using (IpcWriter ok = IpcWriter.Create(memory, schema, options with { LeaveOpen = true }))
+        using (IpcWriter ok = IpcWriter.Create(memory, schema, options, leaveOpen: true, ownership: BatchOwnership.Writer))
         {
             foreach (RecordBatch batch in batches) ok.Write(batch);
             ok.Complete();

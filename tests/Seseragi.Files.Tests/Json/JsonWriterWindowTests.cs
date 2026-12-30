@@ -35,10 +35,10 @@ public class JsonWriterWindowTests
                             List<RecordBatch> parts = [.. batches.SelectMany(b => Parts(b))];
                             var options = new JsonWriteOptions
                             {
-                                PieceBytes = piece, MaxDegreeOfParallelism = threads, WindowPieces = window, BatchOwnership = ownership, LeaveOpen = true,
+                                PieceBytes = piece, MaxDegreeOfParallelism = threads, WindowPieces = window,
                             };
                             using var output = new MemoryStream();
-                            using (JsonWriter writer = JsonWriter.Create(output, schema, options))
+                            using (JsonWriter writer = JsonWriter.Create(output, schema, options, leaveOpen: true, ownership: ownership))
                                 for (int k = 0; k < parts.Count; k++)
                                 {
                                     writer.Write(ownership == BatchOwnership.Writer ? Owned(parts[k]) : parts[k]);
@@ -84,10 +84,10 @@ public class JsonWriterWindowTests
                 {
                     var options = new JsonWriteOptions
                     {
-                        PieceBytes = i % 2 == 0 ? 1 : 1 + i % 200, MaxDegreeOfParallelism = 1 + i % 8, WindowPieces = 1 + i % 8, BatchOwnership = ownership,
+                        PieceBytes = i % 2 == 0 ? 1 : 1 + i % 200, MaxDegreeOfParallelism = 1 + i % 8, WindowPieces = 1 + i % 8,
                     };
                     using var output = new MemoryStream();
-                    var writer = JsonWriter.Create(output, schema, options);
+                    var writer = JsonWriter.Create(output, schema, options, ownership: ownership);
                     // Owned: the failure surfaces at a later call (the batch's pieces are encoded behind).
                     var e = Assert.Throws<JsonValueException>(() =>
                     {
@@ -114,8 +114,8 @@ public class JsonWriterWindowTests
             using var output = new MemoryStream();
             var writer = JsonWriter.Create(output, schema, new JsonWriteOptions
             {
-                PieceBytes = 1 + i % 50, MaxDegreeOfParallelism = 1 + i % 8, WindowPieces = 1 + i % 2, BatchOwnership = BatchOwnership.Writer,
-            });
+                PieceBytes = 1 + i % 50, MaxDegreeOfParallelism = 1 + i % 8, WindowPieces = 1 + i % 2,
+            }, ownership: BatchOwnership.Writer);
             for (int k = 0; k < 5; k++) writer.Write(Strings(schema, 300, -1, -1));
             writer.Abort();
             writer.Dispose();
@@ -171,7 +171,7 @@ public class JsonWriterWindowTests
             foreach (int window in (int[])[1, 2])
             {
                 using var output = new MemoryStream();
-                using (JsonWriter writer = JsonWriter.Create(output, schema, new JsonWriteOptions { PieceBytes = 64, WindowPieces = window, MaxDegreeOfParallelism = 4, LeaveOpen = true }))
+                using (JsonWriter writer = JsonWriter.Create(output, schema, new JsonWriteOptions { PieceBytes = 64, WindowPieces = window, MaxDegreeOfParallelism = 4 }, leaveOpen: true))
                     foreach (RecordBatch batch in batches)
                     {
                         var cells = JsonWriter.CellsOf(batch, schema);

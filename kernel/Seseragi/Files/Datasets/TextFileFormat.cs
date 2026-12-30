@@ -21,6 +21,9 @@ internal abstract class TextFileFormat<TCell>(int batchRows) : DatasetFileFormat
     private RecordBatch[] _sources = [];
     private BatchCells<TCell>?[] _cells = [];
 
+    /// <summary>The partition columns are in text files too: some engines read no Hive partitions from them.</summary>
+    public sealed override bool IncludesPartitionColumns => true;
+
     /// <summary>A file's writer over <paramref name="stream"/>: its rows' writer, and the cells it reads of a batch.</summary>
     protected abstract (RowWriter<TCell> Rows, Func<RecordBatch, BatchCells<TCell>> CellsOf) Create(Stream stream);
 

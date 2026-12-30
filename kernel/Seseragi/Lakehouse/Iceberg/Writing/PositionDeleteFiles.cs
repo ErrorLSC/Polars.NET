@@ -197,8 +197,7 @@ internal static class PositionDeleteFiles
                         ["iceberg.schema"] = schemaBytes,
                         ["delete-type"] = "position"u8.ToArray(),
                     },
-                    LeaveOpen = true,
-                });
+                }, leaveOpen: true);
                 foreach (RecordBatch batch in Batches(ordered))
                     using (batch)
                         writer.Write(batch);
@@ -214,8 +213,7 @@ internal static class PositionDeleteFiles
                     StatisticsTruncateLength = null,
                     MaxDegreeOfParallelism = 1,
                     Metadata = new Dictionary<string, string>(StringComparer.Ordinal) { ["iceberg.schema"] = schemaJson, ["delete-type"] = "position" },
-                    LeaveOpen = true,
-                });
+                }, leaveOpen: true);
                 foreach (RecordBatch batch in Batches(ordered))
                     using (batch)
                         writer.Write(batch);

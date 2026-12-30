@@ -37,7 +37,7 @@ public class AvroReadCacheTests
         var batch = new RecordBatch(new Schema([new Field("file_path", StringType.Default, false), new Field("record_count", Int64Type.Default, false)], null),
             [paths.Build(), counts.Build()], rows);
         var ms = new MemoryStream();
-        AvroWriter.Write(ms, batch.Schema, [batch], new() { WriterSchema = schema, LeaveOpen = true });
+        AvroWriter.Write(ms, batch.Schema, [batch], new() { WriterSchema = schema });
         return ms.ToArray();
     }
 

@@ -69,7 +69,7 @@ public class AvroAdjustToUtcTests
 
         var ms = new MemoryStream();
         string written;
-        await using (var writer = AvroWriter.Create(ms, reader.Schema, new() { LeaveOpen = true }))
+        await using (var writer = AvroWriter.Create(ms, reader.Schema, leaveOpen: true))
         {
             written = writer.WriterSchemaJson;
             foreach (var b in batches) await writer.WriteAsync(b);

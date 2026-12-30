@@ -28,10 +28,11 @@ public sealed class CsvWriter : IDisposable, IAsyncDisposable, IRowEncoder<CsvCe
     private readonly string _encodingName = "";
     private double _utf8RowBytes = 64;          // the UTF-8 bytes of a row, measured (scratch sizes when encoding)
 
-    private CsvWriter(ByteSink sink, Schema schema, CsvWriteOptions options)
+    private CsvWriter(ByteSink sink, Schema schema, CsvWriteOptions options, BatchOwnership ownership)
     {
         options.Validate();
-        if (sink.IsText && options.Compression != CsvCompression.None)
+        BatchWriters.Check(ownership);
+        if (sink.IsText && options.Compression is not (null or NoCompression))
             throw new ArgumentException("Text is written uncompressed (write bytes to compress them).", nameof(options));
         Check(schema);
         var syntax = new CsvSyntax(options);
@@ -46,7 +47,7 @@ public sealed class CsvWriter : IDisposable, IAsyncDisposable, IRowEncoder<CsvCe
             CheckEncoding(options, encoding);
         }
         _rows = new RowWriter<CsvCell>(sink, schema, this, (data, field, pins) => CsvCell.For(data, field, pins, syntax), new RowWriterSettings(
-            "CSV", options.MaxDegreeOfParallelism, options.BatchOwnership, Compression(options.Compression), options.CompressionLevel,
+            "CSV", options.MaxDegreeOfParallelism, ownership, options.Compression?.PieceCodec ?? PieceCompression.None, options.Compression?.PieceLevel ?? 0,
             options.PieceBytes, options.InFlightBytes, 8 + 12 * schema.FieldsList.Count,
             options.WindowPieces > 0 ? options.WindowPieces : 8 * options.MaxDegreeOfParallelism,
             options.WindowPieces > 0 ? 0 : options.WindowBytes, options.Budget));
@@ -142,13 +143,6 @@ public sealed class CsvWriter : IDisposable, IAsyncDisposable, IRowEncoder<CsvCe
         o.Commit();
     }
 
-    private static PieceCompression Compression(CsvCompression compression) => compression switch
-    {
-        CsvCompression.Gzip => PieceCompression.Gzip,
-        CsvCompression.Zstd => PieceCompression.Zstd,
-        _ => PieceCompression.None,
-    };
-
     /// <summary>The schema the batches are written with.</summary>
     public Schema Schema => _rows.Schema;
 
@@ -199,28 +193,40 @@ public sealed class CsvWriter : IDisposable, IAsyncDisposable, IRowEncoder<CsvCe
 
     /// <summary>Creates a writer over a stream (nothing is written before the first rows, or <see cref="Complete"/>).</summary>
     /// <exception cref="NotSupportedException">The schema has a column CSV cannot hold (binary, nested, a time zone not known).</exception>
-    public static CsvWriter Create(Stream stream, Schema schema, CsvWriteOptions? options = null)
+    /// <param name="stream">The stream written to.</param>
+    /// <param name="schema">The columns of the batches.</param>
+    /// <param name="options">How the file is written; null: as the options are by default.</param>
+    /// <param name="leaveOpen">Whether the stream stays open once the writer is disposed.</param>
+    /// <param name="ownership">Who owns the batches: the caller, each encoded before Write returns; or the writer, which takes every batch, encodes several side by side and disposes each once written. The bytes are the same.</param>
+    public static CsvWriter Create(Stream stream, Schema schema, CsvWriteOptions? options = null, bool leaveOpen = false,
+        BatchOwnership ownership = BatchOwnership.Caller)
     {
         ArgumentNullException.ThrowIfNull(stream);
         ArgumentNullException.ThrowIfNull(schema);
         if (!stream.CanWrite) throw new ArgumentException("The stream is not writable.", nameof(stream));
-        options ??= new();
-        return new(new StreamSink(stream, options.LeaveOpen), schema, options);
+        return new(new StreamSink(stream, leaveOpen), schema, options ?? new(), ownership);
     }
 
     /// <summary>Creates (or overwrites) a file.</summary>
     /// <exception cref="NotSupportedException">The schema has a column CSV cannot hold (binary, nested, a time zone not known).</exception>
-    public static CsvWriter Create(string path, Schema schema, CsvWriteOptions? options = null)
+    /// <param name="path">The file.</param>
+    /// <param name="schema">The columns of the batches.</param>
+    /// <param name="options">How the file is written; null: as the options are by default.</param>
+    /// <param name="ownership">Who owns the batches: the caller, each encoded before Write returns; or the writer, which takes every batch, encodes several side by side and disposes each once written. The bytes are the same.</param>
+    public static CsvWriter Create(string path, Schema schema, CsvWriteOptions? options = null,
+        BatchOwnership ownership = BatchOwnership.Caller)
     {
         ArgumentNullException.ThrowIfNull(path);
         ArgumentNullException.ThrowIfNull(schema);
         options ??= new();
+        options = options with { Compression = options.Compression ?? TextCompression.Of(path) };
         options.Validate();
+        BatchWriters.Check(ownership);
         Check(schema);
         var sink = new FileSink(path);
         try
         {
-            return new(sink, schema, options);
+            return new(sink, schema, options, ownership);
         }
         catch
         {
@@ -237,33 +243,43 @@ public sealed class CsvWriter : IDisposable, IAsyncDisposable, IRowEncoder<CsvCe
     /// an <see cref="IOException"/>.
     /// </summary>
     /// <exception cref="NotSupportedException">The schema has a column CSV cannot hold (binary, nested, a time zone not known).</exception>
-    public static CsvWriter Create(IBufferWriter<byte> output, Schema schema, CsvWriteOptions? options = null)
+    /// <param name="output">The output written to.</param>
+    /// <param name="schema">The columns of the batches.</param>
+    /// <param name="options">How the file is written; null: as the options are by default.</param>
+    /// <param name="ownership">Who owns the batches: the caller, each encoded before Write returns; or the writer, which takes every batch, encodes several side by side and disposes each once written. The bytes are the same.</param>
+    public static CsvWriter Create(IBufferWriter<byte> output, Schema schema, CsvWriteOptions? options = null,
+        BatchOwnership ownership = BatchOwnership.Caller)
     {
         ArgumentNullException.ThrowIfNull(output);
         ArgumentNullException.ThrowIfNull(schema);
-        return new(output is System.IO.Pipelines.PipeWriter pipe ? new PipeSink(pipe) : new BufferSink(output), schema, options ?? new());
+        return new(output is System.IO.Pipelines.PipeWriter pipe ? new PipeSink(pipe) : new BufferSink(output), schema, options ?? new(), ownership);
     }
 
     /// <summary>Creates a writer of text (UTF-16, uncompressed).</summary>
     /// <exception cref="NotSupportedException">The schema has a column CSV cannot hold (binary, nested, a time zone not known).</exception>
-    public static CsvWriter Create(TextWriter output, Schema schema, CsvWriteOptions? options = null)
+    /// <param name="output">The output written to.</param>
+    /// <param name="schema">The columns of the batches.</param>
+    /// <param name="options">How the file is written; null: as the options are by default.</param>
+    /// <param name="leaveOpen">Whether the text writer stays open once the writer is disposed.</param>
+    /// <param name="ownership">Who owns the batches: the caller, each encoded before Write returns; or the writer, which takes every batch, encodes several side by side and disposes each once written. The bytes are the same.</param>
+    public static CsvWriter Create(TextWriter output, Schema schema, CsvWriteOptions? options = null, bool leaveOpen = false,
+        BatchOwnership ownership = BatchOwnership.Caller)
     {
         ArgumentNullException.ThrowIfNull(output);
         ArgumentNullException.ThrowIfNull(schema);
-        options ??= new();
-        return new(new TextSink(output, options.LeaveOpen), schema, options);
+        return new(new TextSink(output, leaveOpen), schema, options ?? new(), ownership);
     }
 
     /// <summary>Writes all batches to a stream and completes it.</summary>
-    /// <remarks>The batches stay the caller's (unless the options give them to the writer: <see cref="BatchOwnership.Writer"/>): release what a reader reads as it is written with <see cref="RecordBatchSequences.DisposeEach(IEnumerable{RecordBatch})"/>.</remarks>
+    /// <remarks>The batches stay the caller's: release what a reader reads as it is written with <see cref="RecordBatchSequences.DisposeEach(IEnumerable{RecordBatch})"/>.</remarks>
     public static void Write(Stream stream, Schema schema, IEnumerable<RecordBatch> batches, CsvWriteOptions? options = null)
     {
-        using CsvWriter writer = Create(stream, schema, options);
+        using CsvWriter writer = Create(stream, schema, options, leaveOpen: true);
         BatchWriters.WriteAll(writer, batches);
     }
 
     /// <summary>Writes all batches to a file and completes it. If writing fails, the partial file is deleted.</summary>
-    /// <remarks>The batches stay the caller's (unless the options give them to the writer: <see cref="BatchOwnership.Writer"/>): release what a reader reads as it is written with <see cref="RecordBatchSequences.DisposeEach(IEnumerable{RecordBatch})"/>.</remarks>
+    /// <remarks>The batches stay the caller's: release what a reader reads as it is written with <see cref="RecordBatchSequences.DisposeEach(IEnumerable{RecordBatch})"/>.</remarks>
     public static void Write(string path, Schema schema, IEnumerable<RecordBatch> batches, CsvWriteOptions? options = null)
     {
         ArgumentNullException.ThrowIfNull(batches);
@@ -280,7 +296,7 @@ public sealed class CsvWriter : IDisposable, IAsyncDisposable, IRowEncoder<CsvCe
     /// <summary>Writes all batches to a text writer.</summary>
     public static void Write(TextWriter output, Schema schema, IEnumerable<RecordBatch> batches, CsvWriteOptions? options = null)
     {
-        using CsvWriter writer = Create(output, schema, options);
+        using CsvWriter writer = Create(output, schema, options, leaveOpen: true);
         BatchWriters.WriteAll(writer, batches);
     }
 
@@ -291,7 +307,7 @@ public sealed class CsvWriter : IDisposable, IAsyncDisposable, IRowEncoder<CsvCe
         var sink = new StringSink();
         try
         {
-            using (var writer = new CsvWriter(sink, schema, options ?? new())) BatchWriters.WriteAll(writer, batches);
+            using (var writer = new CsvWriter(sink, schema, options ?? new(), BatchOwnership.Caller)) BatchWriters.WriteAll(writer, batches);
             return sink.TakeText();
         }
         catch
@@ -305,7 +321,7 @@ public sealed class CsvWriter : IDisposable, IAsyncDisposable, IRowEncoder<CsvCe
     public static async Task WriteAsync(Stream stream, Schema schema, IAsyncEnumerable<RecordBatch> batches, CsvWriteOptions? options = null,
         CancellationToken cancellationToken = default)
     {
-        CsvWriter writer = Create(stream, schema, options);
+        CsvWriter writer = Create(stream, schema, options, leaveOpen: true);
         await using var writerDisposal = writer.ConfigureAwait(false);
         await BatchWriters.WriteAllAsync(writer, batches, cancellationToken).ConfigureAwait(false);
     }
@@ -331,7 +347,7 @@ public sealed class CsvWriter : IDisposable, IAsyncDisposable, IRowEncoder<CsvCe
     public static async Task WriteAsync(TextWriter output, Schema schema, IAsyncEnumerable<RecordBatch> batches, CsvWriteOptions? options = null,
         CancellationToken cancellationToken = default)
     {
-        CsvWriter writer = Create(output, schema, options);
+        CsvWriter writer = Create(output, schema, options, leaveOpen: true);
         await using var writerDisposal = writer.ConfigureAwait(false);
         await BatchWriters.WriteAllAsync(writer, batches, cancellationToken).ConfigureAwait(false);
     }
@@ -365,7 +381,7 @@ public sealed class CsvWriter : IDisposable, IAsyncDisposable, IRowEncoder<CsvCe
     public static void WriteRows<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(Stream stream, IEnumerable<T> rows, CsvWriteOptions? options = null)
     {
         ArgumentNullException.ThrowIfNull(rows);
-        using var writer = CsvWriter<T>.Create(stream, options);
+        using var writer = CsvWriter<T>.Create(stream, options, leaveOpen: true);
         WriteAllRows(writer, rows);
     }
 
@@ -383,7 +399,7 @@ public sealed class CsvWriter : IDisposable, IAsyncDisposable, IRowEncoder<CsvCe
     public static void WriteRows<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(TextWriter output, IEnumerable<T> rows, CsvWriteOptions? options = null)
     {
         ArgumentNullException.ThrowIfNull(rows);
-        using var writer = CsvWriter<T>.Create(output, options);
+        using var writer = CsvWriter<T>.Create(output, options, leaveOpen: true);
         WriteAllRows(writer, rows);
     }
 
@@ -395,7 +411,7 @@ public sealed class CsvWriter : IDisposable, IAsyncDisposable, IRowEncoder<CsvCe
         var sink = new StringSink();
         try
         {
-            using (var writer = CsvWriter<T>.Over(new CsvWriter(sink, CsvRowSchema<T>.Write, CsvWriter<T>.Owned(options)), options))
+            using (var writer = CsvWriter<T>.Over(new CsvWriter(sink, CsvRowSchema<T>.Write, options ?? new(), BatchOwnership.Writer), options))
                 WriteAllRows(writer, rows);
             return sink.TakeText();
         }
@@ -432,7 +448,7 @@ public sealed class CsvWriter : IDisposable, IAsyncDisposable, IRowEncoder<CsvCe
         CsvWriteOptions? options = null, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(rows);
-        var writer = CsvWriter<T>.Create(stream, options);
+        var writer = CsvWriter<T>.Create(stream, options, leaveOpen: true);
         await using var writerDisposal = writer.ConfigureAwait(false);
         await WriteAllRowsAsync(writer, rows, cancellationToken).ConfigureAwait(false);
     }
@@ -452,7 +468,7 @@ public sealed class CsvWriter : IDisposable, IAsyncDisposable, IRowEncoder<CsvCe
         CsvWriteOptions? options = null, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(rows);
-        var writer = CsvWriter<T>.Create(output, options);
+        var writer = CsvWriter<T>.Create(output, options, leaveOpen: true);
         await using var writerDisposal = writer.ConfigureAwait(false);
         await WriteAllRowsAsync(writer, rows, cancellationToken).ConfigureAwait(false);
     }

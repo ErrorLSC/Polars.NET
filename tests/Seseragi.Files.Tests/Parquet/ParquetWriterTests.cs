@@ -99,7 +99,7 @@ public sealed class ParquetWriterTests : IDisposable
         // (the dictionary indices only once a page is encoded).
         var batch = Batch(("a", Fixed(Int64Type.Default, [(long?)1, 2, 3]), true), ("s", Strings(["x", "y", null]), true));
         using var stream = new MemoryStream();
-        using var writer = ParquetWriter.Create(stream, batch.Schema, new ParquetWriteOptions { LeaveOpen = true });
+        using var writer = ParquetWriter.Create(stream, batch.Schema, leaveOpen: true);
         writer.Write(batch);
         Assert.InRange(writer.ScratchBytes, 0, 128 * 1024); // some 110 KB: the strings' first 64 KiB, the open pages' buffers
     }
@@ -114,7 +114,7 @@ public sealed class ParquetWriterTests : IDisposable
         var batch = Batch(("a", Fixed(Int64Type.Default, [.. Enumerable.Range(0, rows).Select(i => (long?)(i % 10))]), true),
             ("s", Strings([.. Enumerable.Range(0, rows).Select(i => $"v{i % 10}")]), true));
         using var stream = new MemoryStream();
-        using var writer = ParquetWriter.Create(stream, batch.Schema, new ParquetWriteOptions { LeaveOpen = true });
+        using var writer = ParquetWriter.Create(stream, batch.Schema, leaveOpen: true);
         for (int group = 0; group < 3; group++)
         {
             writer.Write(batch);
@@ -250,7 +250,7 @@ public sealed class ParquetWriterTests : IDisposable
         long bytes, length;
         using (var stream = File.Create(path))
         {
-            using (var writer = ParquetWriter.Create(stream, batch.Schema, new ParquetWriteOptions { RowGroupRows = 400, LeaveOpen = true }))
+            using (var writer = ParquetWriter.Create(stream, batch.Schema, new ParquetWriteOptions { RowGroupRows = 400 }, leaveOpen: true))
             {
                 writer.Write(batch.Slice(0, 300));
                 Assert.Equal(0, writer.BytesWritten); // nothing before a row group closes
@@ -406,7 +406,7 @@ public sealed class ParquetWriterTests : IDisposable
         // A failed writer refuses to go on and leaves no footer.
         using (var stream = new MemoryStream())
         {
-            var writer = ParquetWriter.Create(stream, dates.Schema, new ParquetWriteOptions { LeaveOpen = true });
+            var writer = ParquetWriter.Create(stream, dates.Schema, leaveOpen: true);
             Assert.Throws<NotSupportedException>(() => writer.Write(dates));
             Assert.Throws<InvalidOperationException>(() => writer.Write(dates));
             writer.Dispose();
@@ -418,7 +418,7 @@ public sealed class ParquetWriterTests : IDisposable
         Assert.Throws<ArgumentException>(() => ParquetWriter.Create(new MemoryStream(), batch.Schema, new ParquetWriteOptions { TimestampUnit = TimeUnit.Second }));
         Assert.Throws<ArgumentOutOfRangeException>(() => ParquetWriter.Create(new MemoryStream(), batch.Schema, new ParquetWriteOptions { DataPageRows = 0 }));
         Assert.Throws<ArgumentOutOfRangeException>(() => ParquetWriter.Create(new MemoryStream(), batch.Schema, new ParquetWriteOptions { StatisticsTruncateLength = 0 }));
-        Assert.Throws<ArgumentOutOfRangeException>(() => new GzipCompression(0));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new GzipCompression(10));
         Assert.Throws<ArgumentOutOfRangeException>(() => new BrotliCompression(12));
     }
 }

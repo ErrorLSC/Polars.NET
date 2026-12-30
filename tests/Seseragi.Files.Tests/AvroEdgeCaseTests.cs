@@ -280,7 +280,7 @@ public class AvroEdgeCaseTests
     {
         var batch = TestBatches.Batch(("c", TestBatches.Fixed(Int64Type.Default, [(long?)1, 2, 3]), false));
         var ms = new MemoryStream();
-        AvroWriter.Write(ms, batch.Schema, [batch], new() { Compression = SnappyCompression.Instance, LeaveOpen = true });
+        AvroWriter.Write(ms, batch.Schema, [batch], new() { Compression = SnappyCompression.Instance });
         var file = ms.ToArray();
         file[^17] ^= 0x01; // last CRC byte, just before the trailing sync marker
         await Assert.ThrowsAsync<AvroFormatException>(() => Read(file));
@@ -367,8 +367,8 @@ public class AvroEdgeCaseTests
     {
         var schema = new Schema([new Field("a", Int64Type.Default, false)], null);
         var stream = new MemoryStream();
-        var options = new AvroWriteOptions { LeaveOpen = true, Metadata = new Dictionary<string, byte[]> { ["pad"] = new byte[20_000] } };
-        using (var writer = AvroWriter.Create(stream, schema, options))
+        var options = new AvroWriteOptions { Metadata = new Dictionary<string, byte[]> { ["pad"] = new byte[20_000] } };
+        using (var writer = AvroWriter.Create(stream, schema, options, leaveOpen: true))
             writer.Write(new RecordBatch(schema, [new Int64Array.Builder().AppendRange([1, 2, 3]).Build()], 3));
         byte[] whole = stream.ToArray();
         var source = new LongerThanItIs(whole[..(whole.Length + cut)], whole.Length + 100);

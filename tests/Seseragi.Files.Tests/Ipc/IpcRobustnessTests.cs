@@ -467,7 +467,7 @@ public class IpcFooterBlockTests
         var type = new DictionaryType(Int32Type.Default, StringType.Default, false);
         var schema = new Schema([new Field("d", type, true)], null);
         using var memory = new MemoryStream();
-        using (IpcWriter writer = IpcWriter.Create(memory, schema, new IpcWriteOptions { LeaveOpen = true }))
+        using (IpcWriter writer = IpcWriter.Create(memory, schema, leaveOpen: true))
         {
             var entries = new StringArray.Builder().Append("a").Append("b").Build();
             using var batch = new RecordBatch(schema, [new DictionaryArray(type, new Int32Array.Builder().Append(0).Append(1).Build(), entries)], 2);

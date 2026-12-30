@@ -12,7 +12,7 @@ namespace Kaminari.Seseragi.Files.Parquet;
 /// encodes several row groups side by side (<see cref="BatchOwnership.Writer"/>): one file's columns alone keep few
 /// threads busy. Measured (10M rows, 6 columns, 16 threads, 2026-11-21): 270 → 111–126 ms (a native engine's writer: 133).
 /// </summary>
-/// <param name="options">The files' writer options (ownership, parallelism and sharing are set here).</param>
+/// <param name="options">The files' writer options (parallelism and sharing are set here).</param>
 /// <param name="takeBatches">Whether a file written alone may take its rows as batches of its own (else it always
 /// encodes the caller's rows at once).</param>
 internal sealed class ParquetFileFormat(ParquetWriteOptions options, bool takeBatches = true) : DatasetFileFormat
@@ -31,8 +31,6 @@ internal sealed class ParquetFileFormat(ParquetWriteOptions options, bool takeBa
         _takes = takeBatches && !sideBySide && !measured && threads > 1;
         _options = options with
         {
-            LeaveOpen = true,
-            BatchOwnership = _takes ? BatchOwnership.Writer : BatchOwnership.Caller,
             MaxDegreeOfParallelism = threads,
             SharedBudget = sideBySide ? new WorkBudget(threads) : null,
             // Partition columns are not in the files, and constant in each: a key on one orders nothing there.
@@ -43,7 +41,8 @@ internal sealed class ParquetFileFormat(ParquetWriteOptions options, bool takeBa
     }
 
     public override DatasetFileWriter Open(Stream stream) =>
-        new Writer(ParquetWriter.Create(stream, _plan ?? ParquetWriter.WritePlan.Create(_schema!, _options!)), _takes);
+        new Writer(ParquetWriter.Create(stream, _plan ?? ParquetWriter.WritePlan.Create(_schema!, _options!),
+            _takes ? BatchOwnership.Writer : BatchOwnership.Caller), _takes);
 
     private sealed class Writer(ParquetWriter writer, bool takes) : DatasetFileWriter
     {

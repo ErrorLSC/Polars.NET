@@ -51,24 +51,21 @@ public sealed class DatasetWriterTests : IDisposable
         return rows;
     }
 
-    private static DatasetWriteOptions Options(string format) => format switch
-    {
-        "parquet" => new ParquetDatasetWriteOptions(),
-        "ipc" => new IpcDatasetWriteOptions(),
-        _ => new IpcDatasetWriteOptions { Writer = new IpcWriteOptions { Format = IpcFormat.Stream } },
-    };
+    /// <summary>How a format's Arrow IPC files are written.</summary>
+    private static IpcWriteOptions Ipc(string format) => new() { Format = format == "ipc" ? IpcFormat.File : IpcFormat.Stream };
 
     private static string Extension(string format) => format switch { "parquet" => ".parquet", "ipc" => ".arrow", _ => ".arrows" };
 
     /// <summary>A write's files (path, rows, bytes) and id, through either format's writer.</summary>
-    private static (string WriteId, List<DatasetWrittenFile> Files) Write(string format, string path, IEnumerable<RecordBatch> batches, DatasetWriteOptions options)
+    private static (string WriteId, List<DatasetWrittenFile> Files) Write(string format, string path, IEnumerable<RecordBatch> batches, DatasetWriteOptions? options = null,
+        int rowGroupRows = 122_880)
     {
-        if (options is ParquetDatasetWriteOptions parquet)
+        if (format == "parquet")
         {
-            DatasetWriteResult<ParquetWrittenFile> result = ParquetDatasetWriter.Write(path, TheSchema, batches, parquet);
+            DatasetWriteResult<ParquetWrittenFile> result = ParquetDatasetWriter.Write(path, TheSchema, batches, new() { RowGroupRows = rowGroupRows }, options);
             return (result.WriteId, [.. result.Files]);
         }
-        DatasetWriteResult<DatasetWrittenFile> ipc = IpcDatasetWriter.Write(path, TheSchema, batches, (IpcDatasetWriteOptions)options);
+        DatasetWriteResult<DatasetWrittenFile> ipc = IpcDatasetWriter.Write(path, TheSchema, batches, Ipc(format), options);
         return (ipc.WriteId, [.. ipc.Files]);
     }
 
@@ -95,7 +92,7 @@ public sealed class DatasetWriterTests : IDisposable
     {
         List<RecordBatch> batches = Batches(2500, 1, 4000, 0, 1999);
         string path = Path.Combine(_root, "out");
-        var (id, files) = Write(format, path, batches, Options(format) with { MaxRowsPerFile = 1000 });
+        var (id, files) = Write(format, path, batches, new() { MaxRowsPerFile = 1000 });
         // 8500 rows: eight full files, the 2500-row batch across three of them, then 500.
         Assert.Equal([1000L, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 500], files.Select(f => f.Rows));
         Assert.Equal(Enumerable.Range(0, 9).Select(i => $"{path}/part-{i:D5}-{id}{Extension(format)}"), files.Select(f => f.Path));
@@ -104,7 +101,7 @@ public sealed class DatasetWriterTests : IDisposable
         Assert.Equal(files.Count, FilesOnDisk().Count); // no temporary file left
         if (format == "parquet")
         {
-            ParquetDatasetWriter.Write(Path.Combine(_root, "meta"), TheSchema, batches, new ParquetDatasetWriteOptions { MaxRowsPerFile = 5000 })
+            ParquetDatasetWriter.Write(Path.Combine(_root, "meta"), TheSchema, batches, dataset: new() { MaxRowsPerFile = 5000 })
                 .Files.ToList().ForEach(f => Assert.Equal(f.Rows, f.Metadata.RowCount));
         }
     }
@@ -117,8 +114,7 @@ public sealed class DatasetWriterTests : IDisposable
         string path = Path.Combine(_root, "sized");
         const long target = 256 << 10;
         // Parquet measures its open row group as plainly encoded: small row groups keep the measure near the file's.
-        DatasetWriteOptions options = format == "parquet" ? new ParquetDatasetWriteOptions { Writer = new ParquetWriteOptions { RowGroupRows = 2048 } } : Options(format);
-        var (_, files) = Write(format, path, batches, options with { ApproxBytesPerFile = target });
+        var (_, files) = Write(format, path, batches, new() { ApproxBytesPerFile = target }, rowGroupRows: 2048);
         Assert.True(files.Count >= 4, $"{files.Count} files");
         Assert.All(files.SkipLast(1), f => Assert.InRange(f.Bytes, target / 2, target * 5 / 4));
         Assert.Equal(90_000, files.Sum(f => f.Rows));
@@ -135,9 +131,6 @@ public sealed class DatasetWriterTests : IDisposable
     {
         string path = Path.Combine(_root, "owned");
         List<string> expected = [];
-        DatasetWriteOptions options = format == "parquet"
-            ? new ParquetDatasetWriteOptions { Writer = new ParquetWriteOptions { RowGroupRows = 1000 } }
-            : Options(format);
         void Each(Action<RecordBatch> write)
         {
             for (int b = 0; b < 20; b++)
@@ -150,15 +143,15 @@ public sealed class DatasetWriterTests : IDisposable
                 native.Dispose();
             }
         }
-        if (options is ParquetDatasetWriteOptions parquet)
+        if (format == "parquet")
         {
-            using ParquetDatasetWriter writer = ParquetDatasetWriter.Create(path, TheSchema, parquet);
+            using ParquetDatasetWriter writer = ParquetDatasetWriter.Create(path, TheSchema, new() { RowGroupRows = 1000 });
             Each(writer.Write);
             writer.Complete();
         }
         else
         {
-            using IpcDatasetWriter writer = IpcDatasetWriter.Create(path, TheSchema, (IpcDatasetWriteOptions)options);
+            using IpcDatasetWriter writer = IpcDatasetWriter.Create(path, TheSchema, Ipc(format));
             Each(writer.Write);
             writer.Complete();
         }
@@ -180,15 +173,15 @@ public sealed class DatasetWriterTests : IDisposable
         string path = Path.Combine(_root, "out", "sales");
         Directory.CreateDirectory(Path.Combine(_root, "out", "sales2"));
         File.WriteAllText(Path.Combine(_root, "out", "sales2", "x.txt"), "a sibling prefix is not the dataset's");
-        Write(format, path, Batches(10), Options(format)); // the directory did not exist
-        var error = Assert.Throws<IOException>(() => Write(format, path, Batches(10), Options(format)));
+        Write(format, path, Batches(10)); // the directory did not exist
+        var error = Assert.Throws<IOException>(() => Write(format, path, Batches(10)));
         Assert.Contains("holds files already", error.Message);
         Assert.Equal(2, FilesOnDisk().Count); // the file written and the sibling's: nothing more
 
         var unlisted = new UnlistedStore(new LocalFileStore(_root));
-        Assert.Throws<NotSupportedException>(() => Write(format, "unlisted", Batches(10), Options(format) with { Store = unlisted }));
-        Write(format, "unlisted", Batches(10), Options(format) with { Store = unlisted, ExistingData = ExistingData.Append });
-        Assert.Throws<NotSupportedException>(() => Write(format, "unlisted", Batches(10), Options(format) with { Store = unlisted, ExistingData = ExistingData.ReplacePartitions }));
+        Assert.Throws<NotSupportedException>(() => Write(format, "unlisted", Batches(10), new() { Store = unlisted }));
+        Write(format, "unlisted", Batches(10), new() { Store = unlisted, ExistingData = ExistingData.Append });
+        Assert.Throws<NotSupportedException>(() => Write(format, "unlisted", Batches(10), new() { Store = unlisted, ExistingData = ExistingData.ReplacePartitions }));
     }
 
     [Theory]
@@ -196,8 +189,8 @@ public sealed class DatasetWriterTests : IDisposable
     public void Append_AddsFilesBeside_ThoseThere(string format)
     {
         string path = Path.Combine(_root, "log");
-        var (first, _) = Write(format, path, Batches(100), Options(format));
-        var (second, files) = Write(format, path, [Batch(100, 50)], Options(format) with { ExistingData = ExistingData.Append });
+        var (first, _) = Write(format, path, Batches(100));
+        var (second, files) = Write(format, path, [Batch(100, 50)], new() { ExistingData = ExistingData.Append });
         Assert.NotEqual(first, second);
         Assert.Single(files);
         Assert.Equal(Rows(Batches(150)).Order(StringComparer.Ordinal), Read(format, path).Order(StringComparer.Ordinal));
@@ -208,22 +201,44 @@ public sealed class DatasetWriterTests : IDisposable
     public void Replacing_DeletesTheOldFiles_OnceTheNewArePublished(string format)
     {
         string path = Path.Combine(_root, "t");
-        Write(format, path, Batches(300), Options(format) with { MaxRowsPerFile = 100 });
+        Write(format, path, Batches(300), new() { MaxRowsPerFile = 100 });
         Directory.CreateDirectory(Path.Combine(path, "sub"));
         File.WriteAllText(Path.Combine(path, "sub", "_meta.txt"), "old");
 
         // A write that fails leaves the old files.
         var faults = new FaultStore(new LocalFileStore()) { FailWrite = (p, at) => p.Contains("part-00001") && at > 0 };
-        Assert.Throws<IOException>(() => Write(format, path, Batches(500), Options(format) with
+        Assert.Throws<IOException>(() => Write(format, path, Batches(500), new()
         {
             Store = faults, ExistingData = ExistingData.ReplacePartitions, MaxRowsPerFile = 100,
         }));
         Assert.Equal(4, Directory.GetFiles(path, "*", SearchOption.AllDirectories).Length);
         Assert.Equal(Rows(Batches(300)), Read(format, path, new FilteredStore(new LocalFileStore(), Extension(format))));
 
-        var (_, files) = Write(format, path, [Batch(1000, 20)], Options(format) with { ExistingData = ExistingData.ReplacePartitions });
+        var (_, files) = Write(format, path, [Batch(1000, 20)], new() { ExistingData = ExistingData.ReplacePartitions });
         Assert.Equal(files.Select(f => f.Path.Replace('\\', '/')), Directory.GetFiles(path, "*", SearchOption.AllDirectories).Select(f => f.Replace('\\', '/')));
         Assert.Equal(Rows([Batch(1000, 20)]), Read(format, path));
+    }
+
+    /// <summary>ReplaceAll leaves the write's own files alone: partitions it has no rows for go, and files that are not the dataset's; a sibling stays.</summary>
+    [Theory]
+    [MemberData(nameof(Formats))]
+    public void ReplaceAll_LeavesTheWritesOwnFilesAlone(string format)
+    {
+        string path = Path.Combine(_root, "all"), key = TheSchema.FieldsList[0].Name;
+        Write(format, path, Batches(5), new() { PartitionBy = [key] });
+        Directory.CreateDirectory(Path.Combine(path, "deep", "er"));
+        File.WriteAllText(Path.Combine(path, "deep", "er", "notes.txt"), "not ours");
+        File.WriteAllText(Path.Combine(_root, "all-of-it.txt"), "a sibling");
+        // A failed write leaves what was there.
+        string[] before = [.. FilesOnDisk()];
+        Assert.Throws<InvalidOperationException>(() => Write(format, path, Batches(1), new() { ExistingData = ExistingData.ReplaceAll, FileName = _ => "a/b" }));
+        Assert.Equal(before, FilesOnDisk());
+        var (_, files) = Write(format, path, [Batch(1, 1)], new() { PartitionBy = [key], ExistingData = ExistingData.ReplaceAll });
+        const string sibling = "all-of-it.txt";
+        Assert.Equal(files.Select(f => Path.GetRelativePath(_root, f.Path).Replace('\\', '/')).Append(sibling).Order(StringComparer.Ordinal), FilesOnDisk());
+        // No rows: nothing is left of the dataset.
+        Write(format, path, Batches(0), new() { ExistingData = ExistingData.ReplaceAll });
+        Assert.Equal([sibling], FilesOnDisk());
     }
 
     [Theory]
@@ -232,7 +247,7 @@ public sealed class DatasetWriterTests : IDisposable
     {
         // The third file's stream fails midway: the two published are deleted, the open one given up.
         var faults = new FaultStore(new LocalFileStore(_root)) { FailWrite = (p, at) => p.Contains("part-00002") && at > 100 };
-        var error = Assert.Throws<IOException>(() => Write(format, "f", Batches(250, 250), Options(format) with { Store = faults, MaxRowsPerFile = 200 }));
+        var error = Assert.Throws<IOException>(() => Write(format, "f", Batches(250, 250), new() { Store = faults, MaxRowsPerFile = 200 }));
         Assert.Equal("disk full", error.Message);
         Assert.Empty(FilesOnDisk()); // hidden temporary files too
         Assert.Equal(2, faults.Deleted.Count);
@@ -243,7 +258,7 @@ public sealed class DatasetWriterTests : IDisposable
             FailWrite = (p, at) => p.Contains("part-00002") && at > 100,
             FailDelete = p => p.Contains("part-00000"),
         };
-        var left = Assert.Throws<DatasetWriteException>(() => Write(format, "g", Batches(500), Options(format) with { Store = stubborn, MaxRowsPerFile = 200 }));
+        var left = Assert.Throws<DatasetWriteException>(() => Write(format, "g", Batches(500), new() { Store = stubborn, MaxRowsPerFile = 200 }));
         Assert.Equal("disk full", left.InnerException!.Message);
         string remaining = Assert.Single(left.Remaining);
         Assert.Contains("part-00000", remaining);
@@ -257,16 +272,16 @@ public sealed class DatasetWriterTests : IDisposable
         foreach (bool abort in (bool[])[true, false])
         {
             string path = Path.Combine(_root, abort ? "a" : "d");
-            DatasetWriteOptions options = Options(format) with { MaxRowsPerFile = 10 };
-            if (options is ParquetDatasetWriteOptions parquet)
+            DatasetWriteOptions options = new() { MaxRowsPerFile = 10 };
+            if (format == "parquet")
             {
-                using ParquetDatasetWriter writer = ParquetDatasetWriter.Create(path, TheSchema, parquet);
+                using ParquetDatasetWriter writer = ParquetDatasetWriter.Create(path, TheSchema, dataset: options);
                 writer.Write(Batch(0, 35));
                 if (abort) writer.Abort();
             }
             else
             {
-                using IpcDatasetWriter writer = IpcDatasetWriter.Create(path, TheSchema, (IpcDatasetWriteOptions)options);
+                using IpcDatasetWriter writer = IpcDatasetWriter.Create(path, TheSchema, Ipc(format), options);
                 writer.Write(Batch(0, 35));
                 if (abort) writer.Abort();
             }
@@ -294,15 +309,13 @@ public sealed class DatasetWriterTests : IDisposable
     }
 
     [Fact]
-    public void OptionsTheDatasetDecides_AreRefused()
+    public void OptionsOutOfRange_AreRefused()
     {
         string path = Path.Combine(_root, "o");
-        Assert.Throws<ArgumentException>(() => ParquetDatasetWriter.Create(path, TheSchema,
-            new ParquetDatasetWriteOptions { Writer = new ParquetWriteOptions { BatchOwnership = BatchOwnership.Writer } }));
-        Assert.Throws<ArgumentException>(() => IpcDatasetWriter.Create(path, TheSchema,
-            new IpcDatasetWriteOptions { Writer = new IpcWriteOptions { BatchOwnership = BatchOwnership.Writer } }));
-        Assert.Throws<ArgumentOutOfRangeException>(() => ParquetDatasetWriter.Create(path, TheSchema, new ParquetDatasetWriteOptions { MaxRowsPerFile = 0 }));
-        Assert.Throws<ArgumentOutOfRangeException>(() => IpcDatasetWriter.Create(path, TheSchema, new IpcDatasetWriteOptions { ApproxBytesPerFile = -1 }));
+        Assert.Throws<ArgumentOutOfRangeException>(() => ParquetDatasetWriter.Create(path, TheSchema, new() { MaxDegreeOfParallelism = 0 }));
+        Assert.Throws<ArgumentOutOfRangeException>(() => IpcDatasetWriter.Create(path, TheSchema, new() { MaxDegreeOfParallelism = 0 }));
+        Assert.Throws<ArgumentOutOfRangeException>(() => ParquetDatasetWriter.Create(path, TheSchema, dataset: new() { MaxRowsPerFile = 0 }));
+        Assert.Throws<ArgumentOutOfRangeException>(() => IpcDatasetWriter.Create(path, TheSchema, dataset: new() { ApproxBytesPerFile = -1 }));
         Assert.Empty(FilesOnDisk());
     }
 
@@ -311,13 +324,13 @@ public sealed class DatasetWriterTests : IDisposable
     public void FilesAreNamed_ByTheCallback(string format)
     {
         string path = Path.Combine(_root, "n");
-        var (id, files) = Write(format, path, Batches(25), Options(format) with
+        var (id, files) = Write(format, path, Batches(25), new()
         {
             MaxRowsPerFile = 10,
             FileName = n => $"chunk-{n.Index}-{n.WriteId[..8]}{n.Extension}",
         });
         Assert.Equal(Enumerable.Range(0, 3).Select(i => $"{path}/chunk-{i}-{id[..8]}{Extension(format)}"), files.Select(f => f.Path));
-        Assert.Throws<InvalidOperationException>(() => Write(format, Path.Combine(_root, "bad"), Batches(5), Options(format) with { FileName = _ => "a/b" }));
+        Assert.Throws<InvalidOperationException>(() => Write(format, Path.Combine(_root, "bad"), Batches(5), new() { FileName = _ => "a/b" }));
         Assert.Equal(3, FilesOnDisk().Count);
     }
 
@@ -336,8 +349,8 @@ public sealed class DatasetWriterTests : IDisposable
             }
         }
         int files = format == "parquet"
-            ? (await ParquetDatasetWriter.WriteAsync(path, TheSchema, Each(batches), new ParquetDatasetWriteOptions { MaxRowsPerFile = 400 })).Files.Count
-            : (await IpcDatasetWriter.WriteAsync(path, TheSchema, Each(batches), (IpcDatasetWriteOptions)(Options(format) with { MaxRowsPerFile = 400 }))).Files.Count;
+            ? (await ParquetDatasetWriter.WriteAsync(path, TheSchema, Each(batches), dataset: new() { MaxRowsPerFile = 400 })).Files.Count
+            : (await IpcDatasetWriter.WriteAsync(path, TheSchema, Each(batches), Ipc(format), new() { MaxRowsPerFile = 400 })).Files.Count;
         Assert.Equal(3, files);
         Assert.Equal(Rows(batches), Read(format, path));
     }

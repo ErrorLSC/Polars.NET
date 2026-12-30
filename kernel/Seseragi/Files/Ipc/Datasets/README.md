@@ -13,7 +13,7 @@ batches against the dataset's, kept footers, dataset writing) is the package's `
 | `IpcDatasetTypes.cs` | How the columns of several files unite: layouts kept as the first file has them, dictionaries kept with indices holding both |
 | `IpcDatasetReader.cs` | `IpcDatasetReader`: the files read in order (one thread, local files) or their record batches read and decoded side by side across files (the window), converted to the dataset's types, rows numbered across files |
 | `IpcDatasetReaderOfT.cs` | `IpcDatasetReader<T>`: the rows as a type, the predicate pushed into the read |
-| `IpcDatasetWriter.cs` | `IpcDatasetWriter` and `IpcDatasetWriteOptions`: record batches written as files, partitioned; in one call `Write` / `WriteAsync` (batches) and `WriteRows<T>` / `WriteRowsAsync<T>` (rows) |
+| `IpcDatasetWriter.cs` | `IpcDatasetWriter`: record batches written as files, partitioned; in one call `Write` / `WriteAsync` (batches) and `WriteRows<T>` / `WriteRowsAsync<T>` (rows) |
 | `IpcDatasetWriterOfT.cs` | `IpcDatasetWriter<T>`: rows of a type written as a dataset |
 | `IpcFileFormat.cs` | The IPC file format of a dataset write (`DatasetFileFormat`): an `IpcWriter` per file, long runs of the caller's batches written as they are, short runs gathered |
 
@@ -61,10 +61,10 @@ batches against the dataset's, kept footers, dataset writing) is the package's `
 ## Writing
 
 * **Files** under a path (a directory, or a prefix of a store): the file format (`.arrow`) or the stream format
-  (`.arrows`) as `IpcDatasetWriteOptions.Writer` says, with its compression and metadata; Hive partitions by
+  (`.arrows`) as `IpcWriteOptions` says, with its compression and metadata; Hive partitions by
   `PartitionBy`; files cut by rows and size, named apart from any other write's, published whole. Files there already
   are refused, kept or replaced (`ExistingData`); a failed write deletes what it published.
-* **Record batches.** The batches stay the caller's (`Writer.BatchOwnership` must stay `Caller`). A long run of a
+* **Record batches.** The batches stay the caller's. A long run of a
   batch's rows is written as a record batch of its own (a slice of the batch); short runs (a partition's few rows of
   each batch) are gathered into larger record batches, which read back faster. Files written side by side compress
   on one thread each; a file written alone uses the dataset's threads.

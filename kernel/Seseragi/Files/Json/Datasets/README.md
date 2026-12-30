@@ -12,7 +12,7 @@ batches against the dataset's, dataset writing) is the package's `Datasets` fold
 | `JsonDatasetOptions.cs` | `JsonDatasetOptions` (the files' layout, inference) and `JsonDatasetFile` (a file known beforehand: size, partition values) |
 | `JsonDatasetReader.cs` | `JsonDatasetReader`: the files read in order, their units decoded side by side into the dataset's batches |
 | `JsonDatasetReaderOfT.cs` | `JsonDatasetReader<T>`: the rows as a type, the predicate pushed into the read |
-| `JsonDatasetWriter.cs` | `JsonDatasetWriter` and `JsonDatasetWriteOptions`: record batches written as files, partitioned; in one call `Write` / `WriteAsync` (batches) and `WriteRows<T>` / `WriteRowsAsync<T>` (rows) |
+| `JsonDatasetWriter.cs` | `JsonDatasetWriter`: record batches written as files, partitioned; in one call `Write` / `WriteAsync` (batches) and `WriteRows<T>` / `WriteRowsAsync<T>` (rows) |
 | `JsonDatasetWriterOfT.cs` | `JsonDatasetWriter<T>`: rows of a type written as a dataset |
 | `JsonFileFormat.cs` | The JSON file format of a dataset write (`DatasetSink`): a `JsonWriter` per file, runs of the caller's batches |
 
@@ -56,7 +56,7 @@ batches against the dataset's, dataset writing) is the package's `Datasets` fold
 ## Writing
 
 * **Files** under a path (a directory, or a prefix of a store): `.jsonl` or `.json` as
-  `JsonDatasetWriteOptions.Writer` lays them out, `.gz` / `.zst` when it compresses them; Hive partitions by
+  `JsonWriteOptions` lays them out, `.gz` / `.zst` when it compresses them; Hive partitions by
   `PartitionBy` (`key=value` directories, the columns kept in the files unless `IncludePartitionColumns` is turned off);
   files cut by rows and size, named apart from any other write's, published whole. Files there already are refused,
   kept or replaced (`ExistingData`); a failed write deletes what it published.

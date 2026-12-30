@@ -205,7 +205,7 @@ public sealed class AvroTypedTests : IDisposable
         // Into a stream: the rows of the failed batch are not written, the file not completed (it reads short of none of
         // the rows before: here, none at all).
         using var stream = new MemoryStream();
-        Assert.Throws<ArgumentException>(() => AvroWriter.WriteRows(stream, rows, new AvroWriteOptions { LeaveOpen = true }));
+        Assert.Throws<ArgumentException>(() => AvroWriter.WriteRows(stream, rows));
         Assert.Equal(0, stream.Length);
     }
 

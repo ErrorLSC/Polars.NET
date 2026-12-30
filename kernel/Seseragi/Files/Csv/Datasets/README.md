@@ -12,7 +12,7 @@ batches against the dataset's, dataset writing) is the package's `Datasets` fold
 | `CsvDatasetOptions.cs` | `CsvDatasetOptions` (how every file is written, inference, extra columns) and `CsvDatasetFile` (a file known beforehand: size, partition values, defaults) |
 | `CsvDatasetReader.cs` | `CsvDatasetReader`: the files read in order, their units decoded side by side, converted to the dataset's batches |
 | `CsvDatasetReaderOfT.cs` | `CsvDatasetReader<T>`: the rows as a type, the predicate pushed into the read |
-| `CsvDatasetWriter.cs` | `CsvDatasetWriter` and `CsvDatasetWriteOptions`: record batches written as files, partitioned; in one call `Write` / `WriteAsync` (batches) and `WriteRows<T>` / `WriteRowsAsync<T>` (rows) |
+| `CsvDatasetWriter.cs` | `CsvDatasetWriter`: record batches written as files, partitioned; in one call `Write` / `WriteAsync` (batches) and `WriteRows<T>` / `WriteRowsAsync<T>` (rows) |
 | `CsvDatasetWriterOfT.cs` | `CsvDatasetWriter<T>`: rows of a type written as a dataset |
 | `CsvFileFormat.cs` | The CSV file format of a dataset write (`DatasetSink`): a `CsvWriter` per file, runs of the caller's batches |
 
@@ -53,7 +53,7 @@ batches against the dataset's, dataset writing) is the package's `Datasets` fold
 ## Writing
 
 * **Files** under a path (a directory, or a prefix of a store): `.csv`, or `.csv.gz` / `.csv.zst` as
-  `CsvDatasetWriteOptions.Writer` compresses them, each with its own header; Hive partitions by `PartitionBy`
+  `CsvWriteOptions` compresses them, each with its own header; Hive partitions by `PartitionBy`
   (`key=value` directories, the columns kept in the files unless `IncludePartitionColumns` is off); files cut by rows and
   size, named apart from any other write's, published whole. Files there already are refused, kept or replaced
   (`ExistingData`); a failed write deletes what it published.

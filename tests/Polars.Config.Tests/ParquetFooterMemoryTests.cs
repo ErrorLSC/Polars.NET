@@ -24,7 +24,7 @@ public class ParquetFooterMemoryTests
         long size;
         using (var stream = new MemoryStream())
         {
-            var writer = ParquetWriter.Create(stream, Ids, new ParquetWriteOptions { LeaveOpen = true });
+            var writer = ParquetWriter.Create(stream, Ids, leaveOpen: true);
             using (RecordBatch batch = Batch()) writer.Write(batch);
             writer.Complete();
             Assert.Equal(held + 1, ParquetFooter.Held);
@@ -37,7 +37,7 @@ public class ParquetFooterMemoryTests
         // The stream refuses the footer (the same file, all but its last bytes taken): not complete, its footer freed.
         using (var stream = new FailingAfter(size - 4))
         {
-            var writer = ParquetWriter.Create(stream, Ids, new ParquetWriteOptions { LeaveOpen = true });
+            var writer = ParquetWriter.Create(stream, Ids, leaveOpen: true);
             using (RecordBatch batch = Batch()) writer.Write(batch);
             Assert.ThrowsAny<IOException>(writer.Complete);
             Assert.Equal(held, ParquetFooter.Held);

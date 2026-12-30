@@ -80,10 +80,9 @@ public class CsvWriterEncodingTests
             var options = new CsvWriteOptions
             {
                 Encoding = TextEncodings.Resolve(932), PieceBytes = 1 + i % 50, MaxDegreeOfParallelism = 1 + i % 8, WindowPieces = 1 + i % 6,
-                BatchOwnership = i % 3 == 2 ? BatchOwnership.Writer : BatchOwnership.Caller,
             };
             using var output = new MemoryStream();
-            var writer = CsvWriter.Create(output, schema, options);
+            var writer = CsvWriter.Create(output, schema, options, ownership: i % 3 == 2 ? BatchOwnership.Writer : BatchOwnership.Caller);
             var e = Assert.Throws<CsvWriteException>(() =>
             {
                 if (i % 3 == 1)

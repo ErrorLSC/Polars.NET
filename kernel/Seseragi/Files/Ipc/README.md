@@ -20,7 +20,7 @@ The public types live in `Kaminari.Seseragi.Files.Ipc`, those of the datasets to
 | Record batches written as the file or the stream format to a path, a stream or an `IBufferWriter<byte>` | `IpcWriter` (`Create`, `Write` / `WriteAsync`, `Complete`, `Abort`; in one call `IpcWriter.Write` / `WriteAsync`) with `IpcWriteOptions` (`IpcFormat`, compression, ownership) |
 | Rows of a type written | `IpcWriter<T>`, or in one call `IpcWriter.WriteRows<T>` / `WriteRowsAsync<T>` |
 | Many files (paths, directories, globs, a list known beforehand; a store) read as one table, Hive partitions | `IpcDataset` (`Open`, `OpenReader`, `OpenReader<T>`, `ReadList<T>`) with `IpcDatasetOptions` → `IpcDatasetReader` / `IpcDatasetReader<T>` |
-| Batches or rows written as a dataset of files, partitioned | `IpcDatasetWriter` / `IpcDatasetWriter<T>` with `IpcDatasetWriteOptions`; in one call `IpcDatasetWriter.Write` / `WriteRows<T>` |
+| Batches or rows written as a dataset of files, partitioned | `IpcDatasetWriter` / `IpcDatasetWriter<T>` with `IpcWriteOptions` and `DatasetWriteOptions`; in one call `IpcDatasetWriter.Write` / `WriteRows<T>` |
 | What went wrong | `IpcFormatException` (data that is not Arrow IPC, damaged or invalid, or a feature not read) |
 
 ## Files and stream-format data
@@ -114,10 +114,11 @@ Sazanami's `ArrowRowMapper<T>` / `ArrowRowBuilder<T>`, as Parquet's typed API do
 
 * **Formats and outputs.** The file format (default) or the stream format (`IpcFormat`), to a path, a stream or an
   `IBufferWriter<byte>` (a pipe is flushed as it fills and left uncompleted), sync or async. Nothing is written before
-  the first batch or `Complete`; disposing completes unless the writer was aborted or failed; `LeaveOpen`. A one-call
+  the first batch or `Complete`; disposing completes unless the writer was aborted or failed, and
+  closes the stream unless `leaveOpen` (the one-call writes never close it). A one-call
   write to a path that fails deletes the file.
 * **What is written.** Metadata V5, little-endian; schema, field, message (`Write(batch, metadata)`) and footer
-  (`FileMetadata`) metadata; extension types as their storage with the `ARROW:extension:*` keys. Buffers 64-byte
+  (`IpcWriteOptions.Metadata`) metadata; extension types as their storage with the `ARROW:extension:*` keys. Buffers 64-byte
   aligned. A batch that does not match the schema is refused before anything of it is written.
 * **Arrays are written from where they are.** A slice as its own rows (offsets rebased, bitmaps shifted, run ends cut;
   string and list views of a slice write only what they use).

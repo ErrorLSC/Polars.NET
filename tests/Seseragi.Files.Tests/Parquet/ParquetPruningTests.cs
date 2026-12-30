@@ -1062,7 +1062,7 @@ public class ParquetPruningTests
         values.Append(5m);
         using var batch = new RecordBatch(schema, [values.Build()], 1);
         var output = new MemoryStream();
-        using (var writer = ParquetWriter.Create(output, schema, new ParquetWriteOptions { LeaveOpen = true }))
+        using (var writer = ParquetWriter.Create(output, schema, leaveOpen: true))
         {
             writer.Write(batch);
             writer.Complete();

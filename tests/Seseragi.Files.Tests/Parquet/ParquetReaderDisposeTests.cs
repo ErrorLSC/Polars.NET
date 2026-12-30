@@ -25,7 +25,7 @@ public class ParquetReaderDisposeTests
         }
         using var batch = new RecordBatch(schema, [x.Build(), y.Build()], rows);
         using var memory = new MemoryStream();
-        ParquetWriter.Write(memory, schema, [batch], new ParquetWriteOptions { RowGroupRows = rowGroupRows, DataPageRows = 100, LeaveOpen = true });
+        ParquetWriter.Write(memory, schema, [batch], new ParquetWriteOptions { RowGroupRows = rowGroupRows, DataPageRows = 100 });
         return memory.ToArray();
     }
 

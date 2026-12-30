@@ -54,8 +54,8 @@ public class TypedRowsAbortMemoryTests
         {
             var writer = ParquetWriter<Timed>.Create(stream, new ParquetWriteOptions
             {
-                MaxDegreeOfParallelism = threads, BatchOwnership = ownership, TimeOfDayUnit = Apache.Arrow.Types.TimeUnit.Microsecond, RowGroupRows = 50_000,
-            });
+                MaxDegreeOfParallelism = threads, TimeOfDayUnit = Apache.Arrow.Types.TimeUnit.Microsecond, RowGroupRows = 50_000,
+            }, ownership: ownership);
             if (useAsync)
             {
                 await Assert.ThrowsAsync<NotSupportedException>(async () =>

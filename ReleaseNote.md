@@ -39,6 +39,18 @@
 ### New
 
 * `DisposeEach()` on a sequence of record batches (`IEnumerable`, `IAsyncEnumerable`) disposes each one when the next is asked for: `ParquetWriter.Write(path, csv.Schema, csv.ReadBatches().DisposeEach())` converts a file while holding a batch or so. Without it the batches read stay in memory until the garbage collector finds them: the one-call writes leave the batches to their caller, as before.
+* `ExistingData.ReplaceAll`: a dataset write deletes everything under its path once the new files are published, partitions it has no rows for included. A failed write leaves what was there.
+* gzip compression takes level 0 (stored) for Parquet too.
+
+### Changed
+
+The options of the writers were put in order; code that writes files with `Kaminari.Seseragi.Files` needs these edits:
+
+* A dataset write takes the options of its files and those of the dataset side by side: `CsvDatasetWriter.Write(path, schema, batches, new() { Separator = ';' }, new() { PartitionBy = ["Year"] })`. `DatasetWriteOptions` is one type for every format; `CsvDatasetWriteOptions` and its like, with their nested `Writer`, are gone. The threads of the write are the file options' `MaxDegreeOfParallelism`. `IncludePartitionColumns` is a `bool?`: null is the format's default, as before (on for CSV and JSON).
+* A compression is said the same way everywhere: `Compression = Compression.Zstd(9)`, `Compression.Gzip()`, `Compression.Snappy`, `Compression.None`. `CsvCompression`, `JsonCompression` and `CompressionLevel` are gone for CSV and JSON.
+* CSV and JSON files are compressed as their names end (`.gz`, `.zst`) when the options name no compression; `a.csv.gz` was written as plain text. A compression that is named wins, `Compression.None` too.
+* `LeaveOpen` and `BatchOwnership` are parameters of the writers' `Create` instead of options: `ParquetWriter.Create(stream, schema, options, leaveOpen: true)`. The one-call writes (`Write`, `WriteRows` and their asynchronous forms) never close the caller's stream or text writer; they closed it unless told not to, so a stream made in the call itself now needs a `using`.
+* `IpcWriteOptions.FileMetadata` is `Metadata`, as Parquet's and Avro's.
 
 ### Fixed
 

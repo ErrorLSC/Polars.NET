@@ -50,7 +50,7 @@ public sealed class ParquetSortingVerifyTests
     private static byte[] Write(Apache.Arrow.Schema schema, ParquetSortingColumn[] keys, IEnumerable<IArrowArray[]> groups, ParquetWriteOptions? options = null)
     {
         using var stream = new MemoryStream();
-        using (var writer = ParquetWriter.Create(stream, schema, (options ?? new ParquetWriteOptions()) with { SortingColumns = keys, LeaveOpen = true }))
+        using (var writer = ParquetWriter.Create(stream, schema, (options ?? new ParquetWriteOptions()) with { SortingColumns = keys }, leaveOpen: true))
         {
             foreach (IArrowArray[] columns in groups)
             {

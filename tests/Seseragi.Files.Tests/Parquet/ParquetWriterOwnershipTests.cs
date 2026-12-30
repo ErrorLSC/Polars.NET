@@ -71,10 +71,15 @@ public sealed class ParquetWriterOwnershipTests
         }
     }
 
-    private static byte[] Written(IEnumerable<RecordBatch> batches, Apache.Arrow.Schema schema, ParquetWriteOptions options)
+    private static byte[] Written(IEnumerable<RecordBatch> batches, Apache.Arrow.Schema schema, ParquetWriteOptions options,
+        BatchOwnership ownership = BatchOwnership.Caller)
     {
         using var stream = new MemoryStream();
-        ParquetWriter.Write(stream, schema, batches, options with { LeaveOpen = true });
+        using (ParquetWriter writer = ParquetWriter.Create(stream, schema, options, leaveOpen: true, ownership: ownership))
+        {
+            foreach (RecordBatch batch in batches) writer.Write(batch);
+            writer.Complete();
+        }
         return stream.ToArray();
     }
 
@@ -90,17 +95,17 @@ public sealed class ParquetWriterOwnershipTests
     public void RowsOfABatch_WriteTheFileTheirSlicesWrite(string layout)
     {
         RecordBatch batch = layout.StartsWith("flat") ? ParquetWriteData.Wide(81, 24_000) : ParquetNestedData.Batch(82, 12_000).Batch;
-        var options = new ParquetWriteOptions { RowGroupRows = 4000, DataPageRows = 1500, MaxDegreeOfParallelism = 4, BatchOwnership = BatchOwnership.Caller, LeaveOpen = true };
+        var options = new ParquetWriteOptions { RowGroupRows = 4000, DataPageRows = 1500, MaxDegreeOfParallelism = 4 };
         (int Start, int Count)[] ranges = [(0, 777), (777, 3001), (3778, 1), (3779, 0), (3779, batch.Length - 3779)];
 
         using var sliced = new MemoryStream();
-        using (ParquetWriter writer = ParquetWriter.Create(sliced, batch.Schema, options))
+        using (ParquetWriter writer = ParquetWriter.Create(sliced, batch.Schema, options, leaveOpen: true))
         {
             foreach (var (start, count) in ranges) writer.Write(batch.Slice(start, count));
             writer.Complete();
         }
         using var ranged = new MemoryStream();
-        using (ParquetWriter writer = ParquetWriter.Create(ranged, batch.Schema, options))
+        using (ParquetWriter writer = ParquetWriter.Create(ranged, batch.Schema, options, leaveOpen: true))
         {
             foreach (var (start, count) in ranges) writer.Write(batch, start, count);
             writer.Complete();
@@ -115,7 +120,7 @@ public sealed class ParquetWriterOwnershipTests
         var values = new Int32Array.Builder().Append(1).AppendNull().Append(3).Append(4).Build();
         using var batch = new RecordBatch(schema, [values], 4);
         using var stream = new MemoryStream();
-        using ParquetWriter writer = ParquetWriter.Create(stream, schema, new ParquetWriteOptions { BatchOwnership = BatchOwnership.Caller, LeaveOpen = true });
+        using ParquetWriter writer = ParquetWriter.Create(stream, schema, leaveOpen: true, ownership: BatchOwnership.Caller);
         writer.Write(batch, 2, 2); // row 1 (null) is not among them
         Assert.Contains("row 1", Assert.Throws<ArgumentException>(() => writer.Write(batch, 0, 3)).Message);
         Assert.Throws<ArgumentOutOfRangeException>(() => writer.Write(batch, 3, 2));
@@ -153,7 +158,7 @@ public sealed class ParquetWriterOwnershipTests
         {
             var tracker = new Tracker();
             RecordBatch[] owned = [.. slices.Select(tracker.Copy)];
-            byte[] written = Written(owned, batch.Schema, options with { MaxDegreeOfParallelism = threads, BatchOwnership = BatchOwnership.Writer });
+            byte[] written = Written(owned, batch.Schema, options with { MaxDegreeOfParallelism = threads }, ownership: BatchOwnership.Writer);
             Assert.True(expected.AsSpan().SequenceEqual(written), $"{layout}: {threads} threads owning the batches write another file ({written.Length} bytes against {expected.Length})");
             tracker.AssertEachDisposedOnce();
         }
@@ -164,9 +169,9 @@ public sealed class ParquetWriterOwnershipTests
     {
         var (nested, _) = ParquetNestedData.Batch(83, 12_000);
         var tracker = new Tracker();
-        var options = new ParquetWriteOptions { RowGroupRows = 500, MaxDegreeOfParallelism = 8, BatchOwnership = BatchOwnership.Writer, LeaveOpen = true };
+        var options = new ParquetWriteOptions { RowGroupRows = 500, MaxDegreeOfParallelism = 8 };
         using var stream = new MemoryStream();
-        using (var writer = ParquetWriter.Create(stream, nested.Schema, options))
+        using (var writer = ParquetWriter.Create(stream, nested.Schema, options, leaveOpen: true, ownership: BatchOwnership.Writer))
         {
             foreach (RecordBatch batch in Uneven(nested)) writer.Write(tracker.Copy(batch));
             writer.Complete();
@@ -196,17 +201,17 @@ public sealed class ParquetWriterOwnershipTests
         var budget = new WorkBudget(2);
         var options = new ParquetWriteOptions
         {
-            RowGroupRows = 2500, MaxDegreeOfParallelism = 2, LeaveOpen = true, BatchOwnership = BatchOwnership.Writer, SharedBudget = budget,
+            RowGroupRows = 2500, MaxDegreeOfParallelism = 2, SharedBudget = budget,
             InFlightBytes = heldByBytes ? 1 : new ParquetWriteOptions().InFlightBytes,
         };
-        byte[] expected = Written(slices, nested.Schema, options with { MaxDegreeOfParallelism = 1, BatchOwnership = BatchOwnership.Caller, SharedBudget = null });
+        byte[] expected = Written(slices, nested.Schema, options with { MaxDegreeOfParallelism = 1, SharedBudget = null });
         var tracker = new Tracker();
         using var stream = new MemoryStream();
         budget.Enter();
         budget.Enter(); // the other writers' threads: no helper starts
         try
         {
-            var writer = ParquetWriter.Create(stream, nested.Schema, options);
+            var writer = ParquetWriter.Create(stream, nested.Schema, options, leaveOpen: true, ownership: BatchOwnership.Writer);
             for (int b = 0; b < slices.Length; b++)
             {
                 if (allAsync || heldByBytes && b > 0) await Within(writer.WriteAsync(tracker.Copy(slices[b])).AsTask(), $"writing batch {b}");
@@ -249,10 +254,10 @@ public sealed class ParquetWriterOwnershipTests
         RecordBatch[] slices = Uneven(nested);
         var options = new ParquetWriteOptions
         {
-            RowGroupRows = 2500, MaxDegreeOfParallelism = 2, LeaveOpen = true, BatchOwnership = BatchOwnership.Writer,
+            RowGroupRows = 2500, MaxDegreeOfParallelism = 2,
             InFlightBytes = heldByBytes ? 1 : new ParquetWriteOptions().InFlightBytes,
         };
-        byte[] expected = Written(slices, nested.Schema, options with { MaxDegreeOfParallelism = 1, BatchOwnership = BatchOwnership.Caller });
+        byte[] expected = Written(slices, nested.Schema, options with { MaxDegreeOfParallelism = 1 });
         int waited = 0;
         for (int round = 0; round < 10; round++)
         {
@@ -262,7 +267,7 @@ public sealed class ParquetWriterOwnershipTests
             budget.Enter(); // another writer's thread: one left for a helper
             try
             {
-                var writer = ParquetWriter.Create(stream, nested.Schema, options with { SharedBudget = budget });
+                var writer = ParquetWriter.Create(stream, nested.Schema, options with { SharedBudget = budget }, leaveOpen: true, ownership: BatchOwnership.Writer);
                 for (int b = 0; b < slices.Length; b++)
                 {
                     if (useAsync) await Within(writer.WriteAsync(tracker.Copy(slices[b])), $"round {round}, writing batch {b}");
@@ -302,12 +307,12 @@ public sealed class ParquetWriterOwnershipTests
     public async Task CallsBothWays_WriteTheCallersFile(int firstAsync)
     {
         var (nested, _) = ParquetNestedData.Batch(84, 12_000);
-        var options = new ParquetWriteOptions { RowGroupRows = 2500, MaxDegreeOfParallelism = 4, LeaveOpen = true };
+        var options = new ParquetWriteOptions { RowGroupRows = 2500, MaxDegreeOfParallelism = 4 };
         RecordBatch[] slices = Uneven(nested);
         byte[] expected = Written(slices, nested.Schema, options with { MaxDegreeOfParallelism = 1 });
         var tracker = new Tracker();
         using var stream = new MemoryStream();
-        await using (var writer = ParquetWriter.Create(stream, nested.Schema, options with { BatchOwnership = BatchOwnership.Writer }))
+        await using (var writer = ParquetWriter.Create(stream, nested.Schema, options, ownership: BatchOwnership.Writer, leaveOpen: true))
         {
             for (int b = 0; b < slices.Length; b++)
             {
@@ -333,12 +338,12 @@ public sealed class ParquetWriterOwnershipTests
         var tracker = new Tracker();
         // One row group (nothing else holds the writer back), the batches copied beforehand: they come faster than
         // they are encoded.
-        var options = new ParquetWriteOptions { MaxDegreeOfParallelism = 8, BatchOwnership = BatchOwnership.Writer, LeaveOpen = true, InFlightBytes = 1 };
-        byte[] expected = Written(Uneven(nested), nested.Schema, options with { MaxDegreeOfParallelism = 1, BatchOwnership = BatchOwnership.Caller });
+        var options = new ParquetWriteOptions { MaxDegreeOfParallelism = 8, InFlightBytes = 1 };
+        byte[] expected = Written(Uneven(nested), nested.Schema, options with { MaxDegreeOfParallelism = 1 });
         long largest = Uneven(nested).Max(b => ArrowSizes.LogicalBytes(b));
         RecordBatch[] copies = [.. Uneven(nested).Select(tracker.Copy)];
         using var stream = new MemoryStream();
-        using (var writer = ParquetWriter.Create(stream, nested.Schema, options))
+        using (var writer = ParquetWriter.Create(stream, nested.Schema, options, leaveOpen: true, ownership: BatchOwnership.Writer))
         {
             foreach (RecordBatch batch in copies) writer.Write(batch);
             writer.Complete();
@@ -357,11 +362,11 @@ public sealed class ParquetWriterOwnershipTests
         var tracker = new Tracker();
         var options = new ParquetWriteOptions
         {
-            RowGroupRows = 500, MaxDegreeOfParallelism = 8, BatchOwnership = BatchOwnership.Writer, LeaveOpen = true, InFlightBytes = 1,
+            RowGroupRows = 500, MaxDegreeOfParallelism = 8, InFlightBytes = 1,
         };
-        byte[] expected = Written(Uneven(nested), nested.Schema, options with { MaxDegreeOfParallelism = 1, BatchOwnership = BatchOwnership.Caller });
+        byte[] expected = Written(Uneven(nested), nested.Schema, options with { MaxDegreeOfParallelism = 1 });
         using var stream = new MemoryStream();
-        using (var writer = ParquetWriter.Create(stream, nested.Schema, options))
+        using (var writer = ParquetWriter.Create(stream, nested.Schema, options, leaveOpen: true, ownership: BatchOwnership.Writer))
         {
             foreach (RecordBatch batch in Uneven(nested)) writer.Write(tracker.Copy(batch));
             writer.Complete();
@@ -374,7 +379,7 @@ public sealed class ParquetWriterOwnershipTests
         long group = ArrowSizes.LogicalBytes(nested) * 500 / 12_000;
         RecordBatch[] copies = [.. Uneven(nested).Select(tracker.Copy)];
         using var bounded = new MemoryStream();
-        using (var writer = ParquetWriter.Create(bounded, nested.Schema, options with { InFlightBytes = group * 5 / 2 }))
+        using (var writer = ParquetWriter.Create(bounded, nested.Schema, options with { InFlightBytes = group * 5 / 2 }, leaveOpen: true, ownership: BatchOwnership.Writer))
         {
             foreach (RecordBatch batch in copies) writer.Write(batch);
             writer.Complete();
@@ -390,9 +395,9 @@ public sealed class ParquetWriterOwnershipTests
     {
         RecordBatch wide = ParquetWriteData.Wide(85, 24_000);
         var tracker = new Tracker();
-        var options = new ParquetWriteOptions { MaxDegreeOfParallelism = 4, BatchOwnership = BatchOwnership.Writer, LeaveOpen = true }; // one row group
+        var options = new ParquetWriteOptions { MaxDegreeOfParallelism = 4 }; // one row group
         using var stream = new MemoryStream();
-        using var writer = ParquetWriter.Create(stream, wide.Schema, options);
+        using var writer = ParquetWriter.Create(stream, wide.Schema, options, leaveOpen: true, ownership: BatchOwnership.Writer);
         RecordBatch[] batches = Uneven(wide);
         foreach (RecordBatch batch in batches) writer.Write(tracker.Copy(batch));
         // Still open (no row group full): the batches handed over are encoded and let go meanwhile.
@@ -409,13 +414,13 @@ public sealed class ParquetWriterOwnershipTests
     public void RowGroupsByBytes_TheSameWhateverTheThreads()
     {
         RecordBatch wide = ParquetWriteData.Wide(84, 24_000);
-        var options = new ParquetWriteOptions { RowGroupBytes = 300_000, BatchOwnership = BatchOwnership.Writer };
+        var options = new ParquetWriteOptions { RowGroupBytes = 300_000 };
         byte[]? first = null;
         // One thread encodes each batch at once, several side by side: row groups cut by the same logical bytes.
         foreach (int threads in (int[])[1, 2, 3, 16])
         {
             var tracker = new Tracker();
-            byte[] written = Written([.. Uneven(wide).Select(tracker.Copy)], wide.Schema, options with { MaxDegreeOfParallelism = threads });
+            byte[] written = Written([.. Uneven(wide).Select(tracker.Copy)], wide.Schema, options with { MaxDegreeOfParallelism = threads }, ownership: BatchOwnership.Writer);
             tracker.AssertEachDisposedOnce();
             first ??= written;
             Assert.True(first.AsSpan().SequenceEqual(written), $"{threads} threads write another file");
@@ -431,8 +436,8 @@ public sealed class ParquetWriterOwnershipTests
         var larger = options with { RowGroupBytes = 16_000_000 };
         var copies = new Tracker();
         RecordBatch[] compact = [.. Uneven(narrow).Select(Compact)];
-        byte[] one = Written([.. compact.Select(copies.Copy)], narrow.Schema, larger with { MaxDegreeOfParallelism = 1 });
-        Assert.True(one.AsSpan().SequenceEqual(Written([.. compact.Select(copies.Copy)], narrow.Schema, larger with { MaxDegreeOfParallelism = 8 })));
+        byte[] one = Written([.. compact.Select(copies.Copy)], narrow.Schema, larger with { MaxDegreeOfParallelism = 1 }, BatchOwnership.Writer);
+        Assert.True(one.AsSpan().SequenceEqual(Written([.. compact.Select(copies.Copy)], narrow.Schema, larger with { MaxDegreeOfParallelism = 8 }, BatchOwnership.Writer)));
         copies.AssertEachDisposedOnce();
         using var groups = ParquetFile.Open(new MemoryStream(one));
         Assert.InRange(groups.Metadata.RowGroups.Count, 3, 200_000 / 16_384 / 2); // each of several segments
@@ -444,12 +449,12 @@ public sealed class ParquetWriterOwnershipTests
         // Batches sliced out of one (each holding the whole batch's buffers) close row groups where compact copies of
         // the same rows do: by the rows' logical bytes, never by the buffers they share.
         RecordBatch wide = ParquetWriteData.Wide(85, 24_000);
-        var options = new ParquetWriteOptions { RowGroupBytes = 3_000_000, BatchOwnership = BatchOwnership.Writer, MaxDegreeOfParallelism = 4 };
+        var options = new ParquetWriteOptions { RowGroupBytes = 3_000_000, MaxDegreeOfParallelism = 4 };
         RecordBatch[] slices = Uneven(wide);
         var tracker = new Tracker();
-        byte[] sliced = Written([.. slices.Select(tracker.Copy)], wide.Schema, options);
+        byte[] sliced = Written([.. slices.Select(tracker.Copy)], wide.Schema, options, ownership: BatchOwnership.Writer);
         tracker.AssertEachDisposedOnce();
-        byte[] copied = Written([.. slices.Select(Compact)], wide.Schema, options);
+        byte[] copied = Written([.. slices.Select(Compact)], wide.Schema, options, ownership: BatchOwnership.Writer);
         Assert.True(copied.AsSpan().SequenceEqual(sliced), "slices and their copies write other files");
         using var file = ParquetFile.Open(new MemoryStream(sliced));
         Assert.InRange(file.Metadata.RowGroups.Count, 2, slices.Length / 2);
@@ -476,9 +481,9 @@ public sealed class ParquetWriterOwnershipTests
             ("day", Fixed(Date64Type.Default, [.. Enumerable.Range(0, 5000).Select(i => (long?)(i == 2500 ? 1 : 0))]), true),
             ("dec", Fixed(new Decimal128Type(5, 0), [.. Enumerable.Range(0, 5000).Select(i => (Int128?)(i == 4500 ? 1_000_000 : i))]), true));
         var tracker = new Tracker();
-        var options = new ParquetWriteOptions { RowGroupRows = 1000, MaxDegreeOfParallelism = threads, BatchOwnership = BatchOwnership.Writer };
+        var options = new ParquetWriteOptions { RowGroupRows = 1000, MaxDegreeOfParallelism = threads };
         var e = Assert.Throws<NotSupportedException>(() =>
-            ParquetWriter.Write(new MemoryStream(), batch.Schema, Enumerable.Range(0, 10).Select(k => tracker.Copy(batch.Slice(k * 500, 500))), options)); // made as taken
+            Written(Enumerable.Range(0, 10).Select(k => tracker.Copy(batch.Slice(k * 500, 500))), batch.Schema, options, BatchOwnership.Writer)); // made as taken
         Assert.Contains("'day'", e.Message, StringComparison.Ordinal);
         tracker.AssertEachDisposedOnce();
     }
@@ -501,8 +506,8 @@ public sealed class ParquetWriterOwnershipTests
         for (int attempt = 0; attempt < 40; attempt++)
         {
             var tracker = new Tracker();
-            var options = new ParquetWriteOptions { MaxDegreeOfParallelism = attempt % 2 == 0 ? 4 : 8, BatchOwnership = BatchOwnership.Writer };
-            var writer = ParquetWriter.Create(new MemoryStream(), batch.Schema, options);
+            var options = new ParquetWriteOptions { MaxDegreeOfParallelism = attempt % 2 == 0 ? 4 : 8 };
+            var writer = ParquetWriter.Create(new MemoryStream(), batch.Schema, options, ownership: BatchOwnership.Writer);
             var e = await Assert.ThrowsAsync<NotSupportedException>(async () =>
             {
                 // A pause before completing: helpers of the pool take the lanes side by side; else the completing
@@ -538,8 +543,8 @@ public sealed class ParquetWriterOwnershipTests
         using var stream = new MemoryStream();
         using (var writer = ParquetWriter.Create(stream, good.Schema, new ParquetWriteOptions
         {
-            RowGroupRows = 1000, MaxDegreeOfParallelism = threads, BatchOwnership = BatchOwnership.Writer, LeaveOpen = true,
-        }))
+            RowGroupRows = 1000, MaxDegreeOfParallelism = threads,
+        }, leaveOpen: true, ownership: BatchOwnership.Writer))
         {
             writer.Write(tracker.Copy(good));
             Assert.Throws<ArgumentException>(() => writer.Write(tracker.Copy(bad)));
@@ -578,8 +583,8 @@ public sealed class ParquetWriterOwnershipTests
         var tracker = new Tracker();
         var writer = ParquetWriter.Create(new FailingStream(150_000), wide.Schema, new ParquetWriteOptions
         {
-            RowGroupRows = 2000, MaxDegreeOfParallelism = threads, BatchOwnership = BatchOwnership.Writer,
-        });
+            RowGroupRows = 2000, MaxDegreeOfParallelism = threads,
+        }, ownership: BatchOwnership.Writer);
         Exception? failure = null;
         try
         {
@@ -610,8 +615,8 @@ public sealed class ParquetWriterOwnershipTests
         using var stream = new MemoryStream();
         using (var writer = ParquetWriter.Create(stream, wide.Schema, new ParquetWriteOptions
         {
-            RowGroupRows = 1000, MaxDegreeOfParallelism = threads, BatchOwnership = BatchOwnership.Writer, LeaveOpen = true,
-        }))
+            RowGroupRows = 1000, MaxDegreeOfParallelism = threads,
+        }, leaveOpen: true, ownership: BatchOwnership.Writer))
         {
             for (int at = 0; at < wide.Length; at += 4000)
             {
@@ -631,8 +636,8 @@ public sealed class ParquetWriterOwnershipTests
         var tracker = new Tracker();
         var writer = ParquetWriter.Create(new FailingStream(0), wide.Schema, new ParquetWriteOptions
         {
-            RowGroupRows = 5000, MaxDegreeOfParallelism = 8, BatchOwnership = BatchOwnership.Writer,
-        });
+            RowGroupRows = 5000, MaxDegreeOfParallelism = 8,
+        }, ownership: BatchOwnership.Writer);
         // The first row group closes and fails to be written later; the second stays open.
         try
         {
@@ -655,9 +660,8 @@ public sealed class ParquetWriterOwnershipTests
         using var stream = new MemoryStream();
         RecordBatch first = ParquetWriteData.Wide(95, 1000);
         var writer = ParquetWriter.Create(stream, first.Schema, new ParquetWriteOptions
-        {
-            LeaveOpen = true, MaxDegreeOfParallelism = 16, BatchOwnership = BatchOwnership.Writer, RowGroupRows = 1000,
-        });
+        { MaxDegreeOfParallelism = 16, RowGroupRows = 1000,
+        }, leaveOpen: true, ownership: BatchOwnership.Writer);
         await writer.WriteAsync(first);
         for (int k = 1; k < 10; k++) await writer.WriteAsync(ParquetWriteData.Wide(95 + k, 1000));
         long estimate = writer.BytesWritten + writer.PendingBytes;
@@ -678,9 +682,8 @@ public sealed class ParquetWriterOwnershipTests
         using var stream = new MemoryStream();
         RecordBatch first = ParquetWriteData.Wide(96, 4000);
         var writer = ParquetWriter.Create(stream, first.Schema, new ParquetWriteOptions
-        {
-            LeaveOpen = true, MaxDegreeOfParallelism = 2, BatchOwnership = BatchOwnership.Writer, RowGroupRows = 4000,
-        });
+        { MaxDegreeOfParallelism = 2, RowGroupRows = 4000,
+        }, leaveOpen: true, ownership: BatchOwnership.Writer);
         await writer.WriteAsync(first);
         for (int k = 1; k < 6; k++) await writer.WriteAsync(ParquetWriteData.Wide(96 + k, 4000));
         await writer.EndRowGroupAsync(); // all six laid out
@@ -709,12 +712,12 @@ public sealed class ParquetWriterOwnershipTests
         var (nested, _) = ParquetNestedData.Batch(86, 12_000);
         RecordBatch column = new(new Apache.Arrow.Schema([nested.Schema.FieldsList[0]], null), [nested.Column(0)], nested.Length);
         RecordBatch[] slices = Uneven(column);
-        var options = new ParquetWriteOptions { RowGroupRows = 2500, LeaveOpen = true };
+        var options = new ParquetWriteOptions { RowGroupRows = 2500 };
         byte[] expected = Written(slices, column.Schema, options with { MaxDegreeOfParallelism = 1 });
         for (int round = 0; round < 30; round++)
         {
             var tracker = new Tracker();
-            byte[] written = Written([.. slices.Select(tracker.Copy)], column.Schema, options with { MaxDegreeOfParallelism = 8, BatchOwnership = BatchOwnership.Writer });
+            byte[] written = Written([.. slices.Select(tracker.Copy)], column.Schema, options with { MaxDegreeOfParallelism = 8 }, ownership: BatchOwnership.Writer);
             Assert.True(expected.AsSpan().SequenceEqual(written), $"round {round}: another file ({written.Length} bytes against {expected.Length})");
             tracker.AssertEachDisposedOnce();
         }

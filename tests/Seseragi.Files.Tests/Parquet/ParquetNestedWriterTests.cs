@@ -390,7 +390,7 @@ public sealed class ParquetNestedWriterTests : IDisposable
         foreach (var (batch, where) in (ValueTuple<RecordBatch, string>[])[(Batch(("s", st, true)), "s.a"), (Batch(("l", list, true)), "l[]"), (Batch(("s", dictStruct, true)), "s.d")])
         {
             using var stream = new MemoryStream();
-            using var writer = ParquetWriter.Create(stream, batch.Schema, new ParquetWriteOptions { LeaveOpen = true });
+            using var writer = ParquetWriter.Create(stream, batch.Schema, leaveOpen: true);
             Assert.Contains($"'{where}' is not nullable", Assert.Throws<ArgumentException>(() => writer.Write(batch)).Message);
             Assert.Equal(0, stream.Length);
             writer.Write(batch.Slice(0, 1)); // the writer goes on: the first row is fine

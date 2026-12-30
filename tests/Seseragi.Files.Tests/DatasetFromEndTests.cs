@@ -72,10 +72,10 @@ public sealed class DatasetFromEndTests
                 }
                 break;
             case "json":
-                JsonWriter.Write(stream, schema, batches, new() { LeaveOpen = true });
+                JsonWriter.Write(stream, schema, batches);
                 break;
             default:
-                IpcWriter.Write(stream, schema, batches, new() { Format = format == "stream" ? IpcFormat.Stream : IpcFormat.File, LeaveOpen = true });
+                IpcWriter.Write(stream, schema, batches, new() { Format = format == "stream" ? IpcFormat.Stream : IpcFormat.File });
                 break;
         }
         return stream.ToArray();

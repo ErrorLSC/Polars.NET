@@ -24,28 +24,22 @@ public sealed class JsonWriter : IDisposable, IAsyncDisposable, IRowEncoder<Json
     private readonly byte[][] _prefixes;    // per column: '{' or ',' then its name and a colon
     private readonly RowWriter<JsonCell> _rows;
 
-    private JsonWriter(ByteSink sink, Schema schema, JsonWriteOptions options)
+    private JsonWriter(ByteSink sink, Schema schema, JsonWriteOptions options, BatchOwnership ownership)
     {
         options.Validate();
-        if (sink.IsText && options.Compression != JsonCompression.None)
+        BatchWriters.Check(ownership);
+        if (sink.IsText && options.Compression is not (null or NoCompression))
             throw new ArgumentException("Text is written uncompressed (write bytes to compress them).", nameof(options));
         foreach (Field field in schema.FieldsList) JsonCell.Check(field, field.Name);
         _options = options;
         _prefixes = [.. schema.FieldsList.Select((f, k) => (byte[])[k == 0 ? (byte)'{' : (byte)',', .. JsonText.Name(f.Name)])];
         _rows = new RowWriter<JsonCell>(sink, schema, this, Cell, new RowWriterSettings(
-            "JSON", options.MaxDegreeOfParallelism, options.BatchOwnership, Compression(options.Compression), options.CompressionLevel,
+            "JSON", options.MaxDegreeOfParallelism, ownership, options.Compression?.PieceCodec ?? PieceCompression.None, options.Compression?.PieceLevel ?? 0,
             options.PieceBytes, options.InFlightBytes, 16 + 24 * schema.FieldsList.Count,
             options.WindowPieces > 0 ? options.WindowPieces : 8 * options.MaxDegreeOfParallelism, Budget: options.Budget));
     }
 
     private static JsonCell Cell(ArrayData data, Field field, Pins pins) => JsonCell.For(data, field, pins, field.Name);
-
-    private static PieceCompression Compression(JsonCompression compression) => compression switch
-    {
-        JsonCompression.Gzip => PieceCompression.Gzip,
-        JsonCompression.Zstd => PieceCompression.Zstd,
-        _ => PieceCompression.None,
-    };
 
     /// <summary>The cells of a batch's columns as a writer of <paramref name="schema"/> writes them (its buffers pinned until disposed).</summary>
     internal static BatchCells<JsonCell> CellsOf(RecordBatch batch, Schema schema) => new(batch, schema, false, Cell);
@@ -66,28 +60,40 @@ public sealed class JsonWriter : IDisposable, IAsyncDisposable, IRowEncoder<Json
 
     /// <summary>Creates a writer over a stream (nothing is written before the first rows, or <see cref="Complete"/>).</summary>
     /// <exception cref="NotSupportedException">The schema has a type JSON cannot hold (or a time zone not known).</exception>
-    public static JsonWriter Create(Stream stream, Schema schema, JsonWriteOptions? options = null)
+    /// <param name="stream">The stream written to.</param>
+    /// <param name="schema">The columns of the batches.</param>
+    /// <param name="options">How the file is written; null: as the options are by default.</param>
+    /// <param name="leaveOpen">Whether the stream stays open once the writer is disposed.</param>
+    /// <param name="ownership">Who owns the batches: the caller, each encoded before Write returns; or the writer, which takes every batch, encodes several side by side and disposes each once written. The bytes are the same.</param>
+    public static JsonWriter Create(Stream stream, Schema schema, JsonWriteOptions? options = null, bool leaveOpen = false,
+        BatchOwnership ownership = BatchOwnership.Caller)
     {
         ArgumentNullException.ThrowIfNull(stream);
         ArgumentNullException.ThrowIfNull(schema);
         if (!stream.CanWrite) throw new ArgumentException("The stream is not writable.", nameof(stream));
-        options ??= new();
-        return new(new StreamSink(stream, options.LeaveOpen), schema, options);
+        return new(new StreamSink(stream, leaveOpen), schema, options ?? new(), ownership);
     }
 
     /// <summary>Creates (or overwrites) a file.</summary>
     /// <exception cref="NotSupportedException">The schema has a type JSON cannot hold (or a time zone not known).</exception>
-    public static JsonWriter Create(string path, Schema schema, JsonWriteOptions? options = null)
+    /// <param name="path">The file.</param>
+    /// <param name="schema">The columns of the batches.</param>
+    /// <param name="options">How the file is written; null: as the options are by default.</param>
+    /// <param name="ownership">Who owns the batches: the caller, each encoded before Write returns; or the writer, which takes every batch, encodes several side by side and disposes each once written. The bytes are the same.</param>
+    public static JsonWriter Create(string path, Schema schema, JsonWriteOptions? options = null,
+        BatchOwnership ownership = BatchOwnership.Caller)
     {
         ArgumentNullException.ThrowIfNull(path);
         ArgumentNullException.ThrowIfNull(schema);
         options ??= new();
+        options = options with { Compression = options.Compression ?? TextCompression.Of(path) };
         options.Validate();
+        BatchWriters.Check(ownership);
         foreach (Field field in schema.FieldsList) JsonCell.Check(field, field.Name);
         var sink = new FileSink(path);
         try
         {
-            return new(sink, schema, options);
+            return new(sink, schema, options, ownership);
         }
         catch
         {
@@ -104,33 +110,43 @@ public sealed class JsonWriter : IDisposable, IAsyncDisposable, IRowEncoder<Json
     /// stops fails the writer with an <see cref="IOException"/>.
     /// </summary>
     /// <exception cref="NotSupportedException">The schema has a type JSON cannot hold (or a time zone not known).</exception>
-    public static JsonWriter Create(IBufferWriter<byte> output, Schema schema, JsonWriteOptions? options = null)
+    /// <param name="output">The output written to.</param>
+    /// <param name="schema">The columns of the batches.</param>
+    /// <param name="options">How the file is written; null: as the options are by default.</param>
+    /// <param name="ownership">Who owns the batches: the caller, each encoded before Write returns; or the writer, which takes every batch, encodes several side by side and disposes each once written. The bytes are the same.</param>
+    public static JsonWriter Create(IBufferWriter<byte> output, Schema schema, JsonWriteOptions? options = null,
+        BatchOwnership ownership = BatchOwnership.Caller)
     {
         ArgumentNullException.ThrowIfNull(output);
         ArgumentNullException.ThrowIfNull(schema);
-        return new(output is System.IO.Pipelines.PipeWriter pipe ? new PipeSink(pipe) : new BufferSink(output), schema, options ?? new());
+        return new(output is System.IO.Pipelines.PipeWriter pipe ? new PipeSink(pipe) : new BufferSink(output), schema, options ?? new(), ownership);
     }
 
     /// <summary>Creates a writer of text (UTF-16, uncompressed).</summary>
     /// <exception cref="NotSupportedException">The schema has a type JSON cannot hold (or a time zone not known).</exception>
-    public static JsonWriter Create(TextWriter output, Schema schema, JsonWriteOptions? options = null)
+    /// <param name="output">The output written to.</param>
+    /// <param name="schema">The columns of the batches.</param>
+    /// <param name="options">How the file is written; null: as the options are by default.</param>
+    /// <param name="leaveOpen">Whether the text writer stays open once the writer is disposed.</param>
+    /// <param name="ownership">Who owns the batches: the caller, each encoded before Write returns; or the writer, which takes every batch, encodes several side by side and disposes each once written. The bytes are the same.</param>
+    public static JsonWriter Create(TextWriter output, Schema schema, JsonWriteOptions? options = null, bool leaveOpen = false,
+        BatchOwnership ownership = BatchOwnership.Caller)
     {
         ArgumentNullException.ThrowIfNull(output);
         ArgumentNullException.ThrowIfNull(schema);
-        options ??= new();
-        return new(new TextSink(output, options.LeaveOpen), schema, options);
+        return new(new TextSink(output, leaveOpen), schema, options ?? new(), ownership);
     }
 
     /// <summary>Writes all batches to a stream and completes it.</summary>
-    /// <remarks>The batches stay the caller's (unless the options give them to the writer: <see cref="BatchOwnership.Writer"/>): release what a reader reads as it is written with <see cref="RecordBatchSequences.DisposeEach(IEnumerable{RecordBatch})"/>.</remarks>
+    /// <remarks>The batches stay the caller's: release what a reader reads as it is written with <see cref="RecordBatchSequences.DisposeEach(IEnumerable{RecordBatch})"/>.</remarks>
     public static void Write(Stream stream, Schema schema, IEnumerable<RecordBatch> batches, JsonWriteOptions? options = null)
     {
-        using JsonWriter writer = Create(stream, schema, options);
+        using JsonWriter writer = Create(stream, schema, options, leaveOpen: true);
         BatchWriters.WriteAll(writer, batches);
     }
 
     /// <summary>Writes all batches to a file and completes it. If writing fails, the partial file is deleted.</summary>
-    /// <remarks>The batches stay the caller's (unless the options give them to the writer: <see cref="BatchOwnership.Writer"/>): release what a reader reads as it is written with <see cref="RecordBatchSequences.DisposeEach(IEnumerable{RecordBatch})"/>.</remarks>
+    /// <remarks>The batches stay the caller's: release what a reader reads as it is written with <see cref="RecordBatchSequences.DisposeEach(IEnumerable{RecordBatch})"/>.</remarks>
     public static void Write(string path, Schema schema, IEnumerable<RecordBatch> batches, JsonWriteOptions? options = null)
     {
         ArgumentNullException.ThrowIfNull(batches);
@@ -147,7 +163,7 @@ public sealed class JsonWriter : IDisposable, IAsyncDisposable, IRowEncoder<Json
     /// <summary>Writes all batches to a text writer.</summary>
     public static void Write(TextWriter output, Schema schema, IEnumerable<RecordBatch> batches, JsonWriteOptions? options = null)
     {
-        using JsonWriter writer = Create(output, schema, options);
+        using JsonWriter writer = Create(output, schema, options, leaveOpen: true);
         BatchWriters.WriteAll(writer, batches);
     }
 
@@ -158,7 +174,7 @@ public sealed class JsonWriter : IDisposable, IAsyncDisposable, IRowEncoder<Json
         var sink = new StringSink();
         try
         {
-            using (var writer = new JsonWriter(sink, schema, options ?? new())) BatchWriters.WriteAll(writer, batches);
+            using (var writer = new JsonWriter(sink, schema, options ?? new(), BatchOwnership.Caller)) BatchWriters.WriteAll(writer, batches);
             return sink.TakeText();
         }
         catch
@@ -172,7 +188,7 @@ public sealed class JsonWriter : IDisposable, IAsyncDisposable, IRowEncoder<Json
     public static async Task WriteAsync(Stream stream, Schema schema, IAsyncEnumerable<RecordBatch> batches, JsonWriteOptions? options = null,
         CancellationToken cancellationToken = default)
     {
-        JsonWriter writer = Create(stream, schema, options);
+        JsonWriter writer = Create(stream, schema, options, leaveOpen: true);
         await using var writerDisposal = writer.ConfigureAwait(false);
         await BatchWriters.WriteAllAsync(writer, batches, cancellationToken).ConfigureAwait(false);
     }
@@ -198,7 +214,7 @@ public sealed class JsonWriter : IDisposable, IAsyncDisposable, IRowEncoder<Json
     public static async Task WriteAsync(TextWriter output, Schema schema, IAsyncEnumerable<RecordBatch> batches, JsonWriteOptions? options = null,
         CancellationToken cancellationToken = default)
     {
-        JsonWriter writer = Create(output, schema, options);
+        JsonWriter writer = Create(output, schema, options, leaveOpen: true);
         await using var writerDisposal = writer.ConfigureAwait(false);
         await BatchWriters.WriteAllAsync(writer, batches, cancellationToken).ConfigureAwait(false);
     }
@@ -230,7 +246,7 @@ public sealed class JsonWriter : IDisposable, IAsyncDisposable, IRowEncoder<Json
     public static void WriteRows<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(Stream stream, IEnumerable<T> rows, JsonWriteOptions? options = null)
     {
         ArgumentNullException.ThrowIfNull(rows);
-        using var writer = JsonWriter<T>.Create(stream, options);
+        using var writer = JsonWriter<T>.Create(stream, options, leaveOpen: true);
         WriteAllRows(writer, rows);
     }
 
@@ -246,7 +262,7 @@ public sealed class JsonWriter : IDisposable, IAsyncDisposable, IRowEncoder<Json
     public static void WriteRows<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(TextWriter output, IEnumerable<T> rows, JsonWriteOptions? options = null)
     {
         ArgumentNullException.ThrowIfNull(rows);
-        using var writer = JsonWriter<T>.Create(output, options);
+        using var writer = JsonWriter<T>.Create(output, options, leaveOpen: true);
         WriteAllRows(writer, rows);
     }
 
@@ -257,7 +273,7 @@ public sealed class JsonWriter : IDisposable, IAsyncDisposable, IRowEncoder<Json
         var sink = new StringSink();
         try
         {
-            using (var writer = JsonWriter<T>.Over(new JsonWriter(sink, JsonRowSchema<T>.Write, JsonWriter<T>.Owned(options)), options))
+            using (var writer = JsonWriter<T>.Over(new JsonWriter(sink, JsonRowSchema<T>.Write, options ?? new(), BatchOwnership.Writer), options))
                 WriteAllRows(writer, rows);
             return sink.TakeText();
         }
@@ -294,7 +310,7 @@ public sealed class JsonWriter : IDisposable, IAsyncDisposable, IRowEncoder<Json
         JsonWriteOptions? options = null, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(rows);
-        var writer = JsonWriter<T>.Create(stream, options);
+        var writer = JsonWriter<T>.Create(stream, options, leaveOpen: true);
         await using var writerDisposal = writer.ConfigureAwait(false);
         try
         {
@@ -332,7 +348,7 @@ public sealed class JsonWriter : IDisposable, IAsyncDisposable, IRowEncoder<Json
         JsonWriteOptions? options = null, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(rows);
-        var writer = JsonWriter<T>.Create(output, options);
+        var writer = JsonWriter<T>.Create(output, options, leaveOpen: true);
         await using var writerDisposal = writer.ConfigureAwait(false);
         try
         {

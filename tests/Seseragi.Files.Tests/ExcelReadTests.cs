@@ -26,7 +26,7 @@ public class ExcelReadTests
     {
         var batch = Batch([.. columns.Select(c => (c.Name, c.Array, true))]);
         var ms = new MemoryStream();
-        ExcelWriter.Write(ms, batch.Schema, [batch], new() { LeaveOpen = true });
+        ExcelWriter.Write(ms, batch.Schema, [batch]);
         ms.Position = 0;
         return ms;
     }
@@ -230,7 +230,7 @@ public class ExcelReadTests
         // Int64 beyond 2^53 is written as text: a late string in a column inferred as Int64.
         var batch = Batch(("a", Fixed<long>(Int64Type.Default, [1, 2, 3, 4, long.MaxValue]), true));
         var file = new MemoryStream();
-        ExcelWriter.Write(file, batch.Schema, [batch], new() { LeaveOpen = true });
+        ExcelWriter.Write(file, batch.Schema, [batch]);
         file.Position = 0;
         using var reader = ExcelReader.Open(file, new() { InferSchemaLength = 3 });
         Assert.Equal("int64", reader.Schema.FieldsList[0].DataType.Name);
@@ -244,7 +244,7 @@ public class ExcelReadTests
     {
         var batch = Batch(("a", Fixed<long>(Int64Type.Default, [1, 2, 3, 4, long.MaxValue]), true));
         var file = new MemoryStream();
-        ExcelWriter.Write(file, batch.Schema, [batch], new() { LeaveOpen = true });
+        ExcelWriter.Write(file, batch.Schema, [batch]);
         file.Position = 0;
         using var reader = ExcelReader.Open(file, new() { InferSchemaLength = null });
         Assert.Equal("utf8", reader.Schema.FieldsList[0].DataType.Name);
@@ -258,7 +258,7 @@ public class ExcelReadTests
         var batch = Batch(("t", Fixed<long>(new TimestampType(TimeUnit.Microsecond, (string?)null),
             [Micros(new DateTime(2023, 10, 1, 14, 30, 0))]), true));
         var file = new MemoryStream();
-        ExcelWriter.Write(file, batch.Schema, [batch], new() { DatetimeFormat = "h:mm AM/PM", LeaveOpen = true });
+        ExcelWriter.Write(file, batch.Schema, [batch], new() { DatetimeFormat = "h:mm AM/PM" });
         file.Position = 0;
         using var reader = ExcelReader.Open(file);
         Assert.Equal("timestamp", reader.Schema.FieldsList[0].DataType.Name);
@@ -357,7 +357,7 @@ public class ExcelReadTests
     {
         var batch = Batch(("a", Fixed<int>(Int32Type.Default, []), true));
         var file = new MemoryStream();
-        ExcelWriter.Write(file, batch.Schema, [batch], new() { LeaveOpen = true });
+        ExcelWriter.Write(file, batch.Schema, [batch]);
         file.Position = 0;
         Assert.Throws<ExcelFormatException>(() => ExcelReader.Open(file, new() { LeaveOpen = true }));
         file.Position = 0;

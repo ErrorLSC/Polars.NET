@@ -108,7 +108,7 @@ public class AvroSchemaApiTests
 
         var ms = new MemoryStream();
         string written;
-        await using (var writer = AvroWriter.Create(ms, arrow, new() { LeaveOpen = true }))
+        await using (var writer = AvroWriter.Create(ms, arrow, leaveOpen: true))
         {
             written = writer.WriterSchemaJson;
             await writer.CompleteAsync();
@@ -147,7 +147,7 @@ public class AvroSchemaApiTests
         RecordBatch batch = new(arrow, [new Int64Array.Builder().Append(10).Append(20).Build(), file], 2);
 
         var ms = new MemoryStream();
-        await AvroWriter.WriteAsync(ms, arrow, AsAsync(batch), new() { LeaveOpen = true });
+        await AvroWriter.WriteAsync(ms, arrow, AsAsync(batch));
         ms.Position = 0;
         await using var reader = await AvroReader.OpenAsync(ms);
         List<string> seen = [];

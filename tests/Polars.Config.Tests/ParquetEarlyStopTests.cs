@@ -95,7 +95,7 @@ public class ParquetEarlyStopTests
         using (var batch = new RecordBatch(schema, [.. columns.Select(b => (IArrowArray)b.Build())], 20_000))
         using (var memory = new MemoryStream())
         {
-            ParquetWriter.Write(memory, schema, [batch], new ParquetWriteOptions { Compression = Kaminari.Seseragi.Files.NoCompression.Instance, Dictionary = false, DataPageRows = 1000, LeaveOpen = true });
+            ParquetWriter.Write(memory, schema, [batch], new ParquetWriteOptions { Compression = Kaminari.Seseragi.Files.NoCompression.Instance, Dictionary = false, DataPageRows = 1000 });
             bytes = memory.ToArray();
         }
         using (var file = ParquetFile.Open(bytes.AsMemory()))

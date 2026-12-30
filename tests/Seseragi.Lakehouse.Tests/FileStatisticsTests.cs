@@ -164,7 +164,7 @@ public class FileStatisticsTests
     {
         var schema = new Apache.Arrow.Schema([.. columns.Select(c => new ArrowField(c.Name, c.Values.Data.DataType, true))], null);
         using var stream = new MemoryStream();
-        using (var writer = ParquetWriter.Create(stream, schema, new ParquetWriteOptions { RowGroupRows = rowGroupRows, LeaveOpen = true }))
+        using (var writer = ParquetWriter.Create(stream, schema, new ParquetWriteOptions { RowGroupRows = rowGroupRows }, leaveOpen: true))
         {
             using var batch = new RecordBatch(schema, [.. columns.Select(c => c.Values)], columns[0].Values.Length);
             writer.Write(batch);

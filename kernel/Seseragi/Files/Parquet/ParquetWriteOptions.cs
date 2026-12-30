@@ -164,17 +164,6 @@ public sealed record ParquetWriteOptions
     public int MaxDegreeOfParallelism { get; init; } = Environment.ProcessorCount;
 
     /// <summary>
-    /// Who owns the batches, which is a choice of speed or memory. <see cref="BatchOwnership.Caller"/> (the default):
-    /// each batch is encoded before Write returns, its columns side by side; the least memory. With
-    /// <see cref="BatchOwnership.Writer"/> and more than one thread, row groups are encoded side by side, straight from
-    /// the batches handed over, which the writer holds until their rows are encoded: faster where a batch's columns
-    /// alone keep few threads busy (few or cheap columns: measured up to twice as fast), for some hundreds of MiB more
-    /// (row groups waiting and encoding; <see cref="RowGroupBytes"/> then counts the rows' logical Arrow bytes). Typed
-    /// rows (<see cref="ParquetWriter{T}"/>) follow it too.
-    /// </summary>
-    public BatchOwnership BatchOwnership { get; init; } = BatchOwnership.Caller;
-
-    /// <summary>
     /// With <see cref="BatchOwnership.Writer"/>, the logical Arrow bytes of the row groups encoded at once, at
     /// most, two row groups being always allowed; and of the rows handed over and not encoded yet (one segment at
     /// least). Measured (16 threads): row groups of 7 MB (128 Ki rows of a nested
@@ -211,9 +200,6 @@ public sealed record ParquetWriteOptions
     /// <summary>The spare page jobs the writer's pages take (for tests: a pool of their own; null: the process's).</summary>
     internal Writing.PageJobPool? PageJobs { get; init; }
 
-    /// <summary>Leave the stream open when the writer is disposed.</summary>
-    public bool LeaveOpen { get; init; }
-
     internal void Validate()
     {
         ArgumentNullException.ThrowIfNull(Compression, nameof(Compression));
@@ -221,7 +207,6 @@ public sealed record ParquetWriteOptions
         if (RowGroupBytes <= 0) throw new ArgumentOutOfRangeException(nameof(RowGroupBytes), RowGroupBytes, "RowGroupBytes must be positive.");
         if (DataPageBytes <= 0) throw new ArgumentOutOfRangeException(nameof(DataPageBytes), DataPageBytes, "DataPageBytes must be positive.");
         if (DataPageRows <= 0) throw new ArgumentOutOfRangeException(nameof(DataPageRows), DataPageRows, "DataPageRows must be positive.");
-        if (!Enum.IsDefined(BatchOwnership)) throw new ArgumentOutOfRangeException(nameof(BatchOwnership), BatchOwnership, "Unknown batch ownership.");
         if (MaxDegreeOfParallelism <= 0)
             throw new ArgumentOutOfRangeException(nameof(MaxDegreeOfParallelism), MaxDegreeOfParallelism, "The degree of parallelism must be positive.");
         if (DictionaryPageBytes <= 0) throw new ArgumentOutOfRangeException(nameof(DictionaryPageBytes), DictionaryPageBytes, "DictionaryPageBytes must be positive.");

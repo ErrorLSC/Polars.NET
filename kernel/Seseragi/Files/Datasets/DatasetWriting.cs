@@ -15,7 +15,7 @@ internal sealed record DatasetPartition(string Directory, IReadOnlyDictionary<st
 /// <summary>
 /// A dataset write, whatever the format of its files (the writers of each format wrap it): the target checked for
 /// files there already, the rows handed to a <see cref="DatasetSink{TPartition}"/>, the files named, the old files
-/// deleted once every new one is published (<see cref="ExistingData.ReplacePartitions"/>). A failed write gives its
+/// deleted once every new one is published (<see cref="ExistingData.ReplacePartitions"/>, <see cref="ExistingData.ReplaceAll"/>). A failed write gives its
 /// open files up and deletes the files it published (the target is as it was); files it cannot delete are listed by a
 /// <see cref="DatasetWriteException"/>. One thread at a time. Each step runs in either mode (dual-mode: the blocking
 /// form completes on the caller's thread); the store's own work (listing, deleting) is awaited in both, so a blocking
@@ -34,7 +34,7 @@ internal sealed class DatasetWriting<TFile> : IDisposable where TFile : DatasetW
     private readonly string[] _keys;
     private int _state;
 
-    private DatasetWriting(IWritableFileStore store, string root, Schema schema, DatasetWriteOptions options, DatasetFileFormat format,
+    private DatasetWriting(IWritableFileStore store, string root, Schema schema, DatasetWriteOptions options, int threads, DatasetFileFormat format,
         Func<SunkFile<DatasetPartition>, TFile> file)
     {
         _store = store;
@@ -45,11 +45,11 @@ internal sealed class DatasetWriting<TFile> : IDisposable where TFile : DatasetW
         _file = file;
         _keys = [.. options.PartitionBy ?? []];
         int[] keys = [.. _keys.Select(k => schema.GetFieldIndex(k))];
-        int[] data = [.. Enumerable.Range(0, schema.FieldsList.Count).Where(c => options.IncludePartitionColumns || !keys.Contains(c))];
+        int[] data = [.. Enumerable.Range(0, schema.FieldsList.Count).Where(c => IncludesKeys(options, format) || !keys.Contains(c))];
         // An empty string and a null are partitions apart: their directories differ (k= and k=__HIVE_DEFAULT_PARTITION__).
         var settings = new DatasetSinkSettings(store, format, keys, [.. keys.Select(_ => false)], data,
             options.MaxRowsPerFile ?? 0, options.ApproxBytesPerFile ?? 0, options.MemoryBudget ?? DatasetSink<DatasetPartition>.DefaultBudget,
-            options.MaxDegreeOfParallelism, options.SyncOnCommit);
+            threads, options.SyncOnCommit);
         _sink = new DatasetSink<DatasetPartition>(settings, Partition, PathOf);
     }
 
@@ -63,12 +63,13 @@ internal sealed class DatasetWriting<TFile> : IDisposable where TFile : DatasetW
     public bool IsOpen => _state == Open;
 
     /// <summary>Starts a write to <paramref name="path"/> (its files there checked first, as <see cref="DatasetWriteOptions.ExistingData"/> says).</summary>
-    public static async ValueTask<DatasetWriting<TFile>> CreateAsync(string path, Schema schema, DatasetWriteOptions options, DatasetFileFormat format,
+    public static async ValueTask<DatasetWriting<TFile>> CreateAsync(string path, Schema schema, DatasetWriteOptions options, int threads, DatasetFileFormat format,
         Func<SunkFile<DatasetPartition>, TFile> file, CancellationToken ct)
     {
         ArgumentException.ThrowIfNullOrEmpty(path);
         ArgumentNullException.ThrowIfNull(schema);
         ArgumentNullException.ThrowIfNull(options);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(threads);
         options.Validate();
         IReadOnlyList<string> keys = options.PartitionBy ?? [];
         foreach (string key in keys)
@@ -79,16 +80,19 @@ internal sealed class DatasetWriting<TFile> : IDisposable where TFile : DatasetW
                 throw new ArgumentException($"The partition column '{key}' is of type {schema.GetFieldByIndex(index).DataType.Name}, which partition paths cannot hold.", nameof(options));
         }
         if (keys.Distinct(StringComparer.Ordinal).Count() != keys.Count) throw new ArgumentException("A partition column is named twice.", nameof(options));
-        if (keys.Count == schema.FieldsList.Count && keys.Count > 0 && !options.IncludePartitionColumns)
+        if (keys.Count == schema.FieldsList.Count && keys.Count > 0 && !IncludesKeys(options, format))
             throw new ArgumentException("Every column partitions the rows: the files would hold no column (include the partition columns in them).", nameof(options));
         IWritableFileStore store = options.Store ?? new LocalFileStore();
         string root = path.Length > 1 ? path.TrimEnd('/', '\\') : path;
         if (options.ExistingData == ExistingData.Error && await FirstFileAsync(store, root, ct).ConfigureAwait(false) is { } there)
-            throw new IOException($"'{path}' holds files already ('{there}'): choose ExistingData.Append or ReplacePartitions to write there.");
-        if (options.ExistingData == ExistingData.ReplacePartitions && !store.CanList)
+            throw new IOException($"'{path}' holds files already ('{there}'): choose ExistingData.Append, ReplacePartitions or ReplaceAll to write there.");
+        if (options.ExistingData is (ExistingData.ReplacePartitions or ExistingData.ReplaceAll) && !store.CanList)
             throw new NotSupportedException($"The store of '{path}' cannot list its files: the old ones cannot be found to replace them.");
-        return new DatasetWriting<TFile>(store, root, schema, options, format, file);
+        return new DatasetWriting<TFile>(store, root, schema, options, threads, format, file);
     }
+
+    /// <summary>Whether the files hold the partition columns too: as asked, else as the format has it.</summary>
+    private static bool IncludesKeys(DatasetWriteOptions options, DatasetFileFormat format) => options.IncludePartitionColumns ?? format.IncludesPartitionColumns;
 
     /// <summary>A file under <paramref name="root"/>, at any depth; null when there is none.</summary>
     private static async ValueTask<string?> FirstFileAsync(IWritableFileStore store, string root, CancellationToken ct)
@@ -193,8 +197,13 @@ internal sealed class DatasetWriting<TFile> : IDisposable where TFile : DatasetW
         _state = Completed;
         try
         {
-            if (_options.ExistingData == ExistingData.ReplacePartitions)
-                await DeleteOldAsync([.. files.Select(f => Normalized(f.Path))], [.. files.Select(f => f.Partition.Directory).Distinct()]).ConfigureAwait(false);
+            List<string>? replaced = _options.ExistingData switch
+            {
+                ExistingData.ReplacePartitions => [.. files.Select(f => f.Partition.Directory).Distinct()],
+                ExistingData.ReplaceAll => [""],
+                _ => null,
+            };
+            if (replaced is not null) await DeleteOldAsync([.. files.Select(f => Normalized(f.Path))], replaced).ConfigureAwait(false);
             return new DatasetWriteResult<TFile>(WriteId, [.. files.Select(_file)]);
         }
         finally
@@ -259,8 +268,8 @@ internal sealed class DatasetWriting<TFile> : IDisposable where TFile : DatasetW
     }
 
     /// <summary>
-    /// Deletes the files under the directories of the partitions written (without partitions: under the dataset's path)
-    /// that the write did not publish (whatever a cancellation asks); those it cannot are listed by a
+    /// Deletes the files under <paramref name="directories"/> (of the dataset's path; "" is all of it) that the write did
+    /// not publish (whatever a cancellation asks); those it cannot are listed by a
     /// <see cref="DatasetWriteException"/>.
     /// </summary>
     private async ValueTask DeleteOldAsync(HashSet<string> written, List<string> directories)

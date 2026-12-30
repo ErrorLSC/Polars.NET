@@ -20,7 +20,7 @@ public class AvroGivenSchemaTests
         AvroFieldMatching matching = AvroFieldMatching.ByName)
     {
         var ms = new MemoryStream();
-        await using (var writer = AvroWriter.Create(ms, batch.Schema, new() { WriterSchema = schema, FieldMatching = matching, LeaveOpen = true }))
+        await using (var writer = AvroWriter.Create(ms, batch.Schema, new() { WriterSchema = schema, FieldMatching = matching }, leaveOpen: true))
         {
             Assert.Same(schema, writer.WriterSchema);
             await writer.WriteAsync(batch);

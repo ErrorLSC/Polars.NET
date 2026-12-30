@@ -143,7 +143,7 @@ made is [Writing](Writing/README.md)'s; this folder runs the row groups.
   the rows in flight are let go (an asynchronous dispose awaits the work in flight, never blocks on it) and the stream
   keeps what was written, without a footer. The one-call writes to a path delete a partial file. Tokens cancel the call
   they are given to, never the bytes of a row group already laid out.
-* **Outputs.** A path, a stream (`LeaveOpen`), or an `IBufferWriter<byte>` (a pipe flushed every mebibyte and at the
+* **Outputs.** A path, a stream (closed with the writer unless `leaveOpen`; the one-call writes never close it), or an `IBufferWriter<byte>` (a pipe flushed every mebibyte and at the
   end, never completed by the writer).
 * **Writers of a sink** (one per partition of a dataset write, many open at once) share one budget of threads and one
   write plan, do not seal row groups (a second set of column writers each would double what they hold), tell what they
@@ -162,7 +162,7 @@ made is [Writing](Writing/README.md)'s; this folder runs the row groups.
   their batch until the reader moves on (`ReadList` copies each batch's values once). UUID columns read as `Guid`, maps
   into dictionary members, variants and WKB into Sazanami's `Variant` and `Wkb`.
 * **Writing** gathers rows into batches of 16 384 in native memory (an array's or a list's made in parallel), handed
-  to a `ParquetWriter` that owns them; `BatchOwnership` in the options chooses how they are encoded, the file the same
+  to a `ParquetWriter` that owns them; the `BatchOwnership` given to `Create` chooses how they are encoded, the file the same
   either way. Dictionaries are written as MAP groups, `Guid` as UUID, `[Geometry]` / `[Geography]` members with their
   CRS. A null row is refused alone; a value the layout refuses aborts the file.
 

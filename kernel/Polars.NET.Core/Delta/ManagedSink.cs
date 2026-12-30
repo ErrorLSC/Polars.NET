@@ -355,7 +355,6 @@ internal static class ManagedSink
         StoreArrowSchema = false,
         MapColumns = maps,
         TimeOfDayUnit = options.TimeOfDayUnit,
-        LeaveOpen = true,
     };
 
     /// <summary>The managed writer's codec for an engine codec and level (-1: the codec's default).</summary>

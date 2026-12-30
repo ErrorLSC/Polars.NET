@@ -25,10 +25,10 @@ public sealed class AvroWriter<[RowType, DynamicallyAccessedMembers(DynamicallyA
     private readonly RowBatcher<T> _rows;
     private bool _disposed;
 
-    private AvroWriter(AvroWriter writer)
+    private AvroWriter(AvroWriter writer, AvroWriteOptions? options)
     {
         _writer = writer;
-        _rows = new RowBatcher<T>(new Sink(writer), Environment.ProcessorCount, "Avro");
+        _rows = new RowBatcher<T>(new Sink(writer), options?.MaxDegreeOfParallelism ?? Environment.ProcessorCount, "Avro");
     }
 
     private sealed class Sink(AvroWriter writer) : IBatchSink
@@ -46,17 +46,21 @@ public sealed class AvroWriter<[RowType, DynamicallyAccessedMembers(DynamicallyA
         }
     }
 
-    /// <summary>Creates a writer over a stream (from its position; disposed with the writer unless <see cref="AvroWriteOptions.LeaveOpen"/>).</summary>
+    /// <summary>Creates a writer over a stream (from its position; disposed with the writer unless <paramref name="leaveOpen"/>).</summary>
     /// <exception cref="ArgumentException">The options are not valid, or a given writer schema does not match <typeparamref name="T"/>'s columns.</exception>
-    public static AvroWriter<T> Create(Stream stream, AvroWriteOptions? options = null) => new(AvroWriter.Create(stream, ArrowRowBuilder<T>.Schema, options));
+    /// <param name="stream">The stream written to.</param>
+    /// <param name="options">How the file is written; null: as the options are by default.</param>
+    /// <param name="leaveOpen">Whether the stream stays open once the writer is disposed.</param>
+    public static AvroWriter<T> Create(Stream stream, AvroWriteOptions? options = null, bool leaveOpen = false) =>
+        new(AvroWriter.Create(stream, ArrowRowBuilder<T>.Schema, options, leaveOpen), options);
 
     /// <summary>Creates a writer into a buffer writer (see <see cref="AvroWriter.Create(IBufferWriter{byte}, Schema, AvroWriteOptions?)"/>).</summary>
-    /// <inheritdoc cref="Create(Stream, AvroWriteOptions?)" path="/exception"/>
+    /// <inheritdoc cref="Create(Stream, AvroWriteOptions?, bool)" path="/exception"/>
     public static AvroWriter<T> Create(IBufferWriter<byte> output, AvroWriteOptions? options = null) => Create(BufferWriterStream.Over(output), options);
 
     /// <summary>Creates (or overwrites) a file.</summary>
-    /// <inheritdoc cref="Create(Stream, AvroWriteOptions?)" path="/exception"/>
-    public static AvroWriter<T> Create(string path, AvroWriteOptions? options = null) => new(AvroWriter.Create(path, ArrowRowBuilder<T>.Schema, options));
+    /// <inheritdoc cref="Create(Stream, AvroWriteOptions?, bool)" path="/exception"/>
+    public static AvroWriter<T> Create(string path, AvroWriteOptions? options = null) => new(AvroWriter.Create(path, ArrowRowBuilder<T>.Schema, options), options);
 
     /// <summary>The Arrow schema the rows are written with (<see cref="ArrowRowBuilder{T}.Schema"/>).</summary>
     public Schema Schema => _writer.Schema;

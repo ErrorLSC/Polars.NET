@@ -1,5 +1,6 @@
 using System.IO.Compression;
 using Apache.Arrow;
+using Kaminari.Seseragi.Files;
 using Kaminari.Seseragi.Files.IO;
 using Kaminari.Seseragi.Files.Json;
 using Seseragi.Files.Tests;
@@ -86,7 +87,7 @@ internal sealed class JsonCases(IReadOnlyList<string> corpus) : IFuzzCases
         {
             JsonFormat layout = random.Next(2) == 0 ? JsonFormat.Lines : JsonFormat.Document;
             string text = JsonWriter.WriteString(reader.Schema, batches, new JsonWriteOptions { Format = layout, MaxDegreeOfParallelism = 1 });
-            var compression = (JsonCompression)random.Next(3);
+            ITextCompression compression = random.Next(3) switch { 0 => Compression.Gzip(), 1 => Compression.Zstd(), _ => Compression.None };
             var options = new JsonWriteOptions
             {
                 Format = layout,
@@ -96,11 +97,11 @@ internal sealed class JsonCases(IReadOnlyList<string> corpus) : IFuzzCases
                 InFlightBytes = random.Next(2) == 0 ? random.Next(1, 100_000) : 256L << 20,
             };
             using var output = new MemoryStream();
-            JsonWriter.Write(output, reader.Schema, batches, options with { LeaveOpen = true });
+            JsonWriter.Write(output, reader.Schema, batches, options);
             byte[] written = output.ToArray();
-            if (compression != JsonCompression.None)
+            if (compression is not NoCompression)
             {
-                using Stream unpacked = compression == JsonCompression.Gzip
+                using Stream unpacked = compression is GzipCompression
                     ? new GZipStream(new MemoryStream(written), CompressionMode.Decompress)
                     : new ZstdSharp.DecompressionStream(new MemoryStream(written));
                 using var plain = new MemoryStream();

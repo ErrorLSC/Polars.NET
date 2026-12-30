@@ -20,7 +20,7 @@ internal static class SpooledScans
         IpcFile? ipc = null;
         try
         {
-            using (IpcWriter writer = IpcWriter.Create(file, schema, new IpcWriteOptions { LeaveOpen = true }))
+            using (IpcWriter writer = IpcWriter.Create(file, schema, leaveOpen: true))
             {
                 foreach (RecordBatch batch in batches)
                 {

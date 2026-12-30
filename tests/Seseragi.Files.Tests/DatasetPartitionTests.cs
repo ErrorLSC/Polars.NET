@@ -184,16 +184,12 @@ public sealed class DatasetPartitionTests : IDisposable
         return batches;
     }
 
-    private static DatasetWriteOptions Options(string format) => format switch
-    {
-        "parquet" => new ParquetDatasetWriteOptions(),
-        "ipc" => new IpcDatasetWriteOptions(),
-        _ => new IpcDatasetWriteOptions { Writer = new IpcWriteOptions { Format = IpcFormat.Stream } },
-    };
+    /// <summary>How a format's Arrow IPC files are written.</summary>
+    private static IpcWriteOptions Ipc(string format) => new() { Format = format == "ipc" ? IpcFormat.File : IpcFormat.Stream };
 
-    private static List<DatasetWrittenFile> Write(string path, IEnumerable<RecordBatch> batches, DatasetWriteOptions options) => options is ParquetDatasetWriteOptions parquet
-        ? [.. ParquetDatasetWriter.Write(path, TheSchema, batches, parquet).Files]
-        : [.. IpcDatasetWriter.Write(path, TheSchema, batches, (IpcDatasetWriteOptions)options).Files];
+    private static List<DatasetWrittenFile> Write(string format, string path, IEnumerable<RecordBatch> batches, DatasetWriteOptions? options = null) => format == "parquet"
+        ? [.. ParquetDatasetWriter.Write(path, TheSchema, batches, dataset: options).Files]
+        : [.. IpcDatasetWriter.Write(path, TheSchema, batches, Ipc(format), options).Files];
 
     /// <summary>Every row (columns by name, in <paramref name="columns"/>' order) of the dataset read back with the partition schema given, sorted.</summary>
     private static List<string> Read(string format, string path, Schema partitions, string[] columns)
@@ -242,7 +238,7 @@ public sealed class DatasetPartitionTests : IDisposable
     {
         List<RecordBatch> batches = Batches(997, 3, 1500);
         string path = Path.Combine(_root, "p");
-        List<DatasetWrittenFile> files = Write(path, batches, Options(format) with { PartitionBy = ["k", "n"], MaxRowsPerFile = 40 });
+        List<DatasetWrittenFile> files = Write(format, path, batches, new() { PartitionBy = ["k", "n"], MaxRowsPerFile = 40 });
         // An empty string and a null are partitions apart; every key is one directory level, in order.
         string[] directories = [.. files.Select(f => Path.GetRelativePath(path, Path.GetDirectoryName(f.Path)!).Replace('\\', '/')).Distinct().Order(StringComparer.Ordinal)];
         Assert.Contains("k=/n=0", directories);
@@ -274,7 +270,7 @@ public sealed class DatasetPartitionTests : IDisposable
     public void PartitionColumns_GoIntoTheFiles_WhenAsked(string format)
     {
         string path = Path.Combine(_root, "inc");
-        List<DatasetWrittenFile> files = Write(path, Batches(50), Options(format) with { PartitionBy = ["d"], IncludePartitionColumns = true });
+        List<DatasetWrittenFile> files = Write(format, path, Batches(50), new() { PartitionBy = ["d"], IncludePartitionColumns = true });
         Assert.Equal(5, files.Count);
         Assert.All(files, f => Assert.StartsWith("d=2024-01-0", Path.GetFileName(Path.GetDirectoryName(f.Path))));
         using IDisposable file = format == "parquet" ? ParquetFile.Open(files[0].Path) : IpcFile.Open(files[0].Path);
@@ -287,12 +283,12 @@ public sealed class DatasetPartitionTests : IDisposable
     public void ReplacingPartitions_LeavesThePartitionsNotWritten(string format)
     {
         string path = Path.Combine(_root, "r");
-        Write(path, Batches(300), Options(format) with { PartitionBy = ["n"], MaxRowsPerFile = 30 });
+        Write(format, path, Batches(300), new() { PartitionBy = ["n"], MaxRowsPerFile = 30 });
         File.WriteAllText(Path.Combine(path, "n=0", "_old.txt"), "old");
         // New rows of partition n=1 only: n=0 and the null partition stay; n=1's old files go.
         var fresh = new RecordBatch(TheSchema, [.. Enumerable.Range(0, 4).Select(c => Batch(1000, 6).Column(c))], 6);
         List<RecordBatch> ones = [Filter(fresh, r => r % 3 == 1)];
-        Write(path, ones, Options(format) with { PartitionBy = ["n"], ExistingData = ExistingData.ReplacePartitions });
+        Write(format, path, ones, new() { PartitionBy = ["n"], ExistingData = ExistingData.ReplacePartitions });
         Assert.Single(Directory.GetFiles(Path.Combine(path, "n=1")));
         Assert.Equal(5, Directory.GetFiles(Path.Combine(path, "n=0")).Length); // four data files and the note
         File.Delete(Path.Combine(path, "n=0", "_old.txt")); // a directory read alone holds files of one extension
@@ -318,7 +314,7 @@ public sealed class DatasetPartitionTests : IDisposable
         // A hundred batches of 30 rows over three partitions: each partition's 10-row runs gathered into one batch.
         List<RecordBatch> batches = [.. Enumerable.Range(0, 100).Select(b => Batch(b * 30, 30))];
         string path = Path.Combine(_root, "g");
-        List<DatasetWrittenFile> files = Write(path, batches, Options(format) with { PartitionBy = ["n"] });
+        List<DatasetWrittenFile> files = Write(format, path, batches, new() { PartitionBy = ["n"] });
         Assert.Equal(3, files.Count);
         foreach (DatasetWrittenFile written in files)
         {
@@ -327,7 +323,7 @@ public sealed class DatasetPartitionTests : IDisposable
         }
         // A batch of enough rows goes as it is: without partitions, one big batch and the small ones gathered after it.
         string whole = Path.Combine(_root, "w");
-        List<DatasetWrittenFile> one = Write(whole, [Batch(0, IpcFileFormat.BatchRows + 5), Batch(0, 7), Batch(0, 8)], Options(format));
+        List<DatasetWrittenFile> one = Write(format, whole, [Batch(0, IpcFileFormat.BatchRows + 5), Batch(0, 7), Batch(0, 8)]);
         using IpcFile big = IpcFile.Open(Assert.Single(one).Path);
         Assert.Equal(2, big.BatchCount);
         Assert.Equal(Expected(batches, ["id", "k", "n", "d"]), Read(format, path, new Schema([TheSchema.GetFieldByIndex(2)], null), ["id", "k", "n", "d"]));
@@ -365,8 +361,8 @@ public sealed class DatasetPartitionTests : IDisposable
             var schema = new Schema([new Field("id", Int64Type.Default, false), new Field("k", key.Data.DataType, true)], null);
             var batch = new RecordBatch(schema, [new Int64Array.Builder().AppendRange(Enumerable.Range(0, n).Select(i => (long)i)).Build(), key], n);
             string path = Path.Combine(_root, $"typed-{format}-{System.Array.IndexOf(keys, key)}");
-            if (format == "parquet") ParquetDatasetWriter.Write(path, schema, [batch], new ParquetDatasetWriteOptions { PartitionBy = ["k"] });
-            else IpcDatasetWriter.Write(path, schema, [batch], (IpcDatasetWriteOptions)(Options(format) with { PartitionBy = ["k"] }));
+            if (format == "parquet") ParquetDatasetWriter.Write(path, schema, [batch], dataset: new() { PartitionBy = ["k"] });
+            else IpcDatasetWriter.Write(path, schema, [batch], Ipc(format), new() { PartitionBy = ["k"] });
             // -0.0 is one partition with 0.0: it comes back as 0.0.
             List<string> expected = [.. Enumerable.Range(0, n).Select(i => $"{i}|{(key is DoubleArray d && d.GetValue(i) == 0 ? CanonicalRender.Value(new DoubleArray.Builder().Append(0.0).Build(), 0) : CanonicalRender.Value(key, i))}").Order(StringComparer.Ordinal)];
             Assert.Equal(expected, Read(format, path, new Schema([schema.GetFieldByIndex(1)], null), ["id", "k"]));
@@ -377,12 +373,12 @@ public sealed class DatasetPartitionTests : IDisposable
     public void PartitionColumns_AreChecked()
     {
         string path = Path.Combine(_root, "bad");
-        Assert.Throws<ArgumentException>(() => Write(path, Batches(5), new ParquetDatasetWriteOptions { PartitionBy = ["missing"] }));
-        Assert.Throws<ArgumentException>(() => Write(path, Batches(5), new ParquetDatasetWriteOptions { PartitionBy = ["k", "k"] }));
+        Assert.Throws<ArgumentException>(() => Write("parquet", path, Batches(5), new() { PartitionBy = ["missing"] }));
+        Assert.Throws<ArgumentException>(() => Write("parquet", path, Batches(5), new() { PartitionBy = ["k", "k"] }));
         var binary = new Schema([new Field("b", BinaryType.Default, true), new Field("v", Int32Type.Default, true)], null);
-        Assert.Throws<ArgumentException>(() => ParquetDatasetWriter.Create(path, binary, new ParquetDatasetWriteOptions { PartitionBy = ["b"] }));
+        Assert.Throws<ArgumentException>(() => ParquetDatasetWriter.Create(path, binary, dataset: new() { PartitionBy = ["b"] }));
         var single = new Schema([new Field("k", StringType.Default, true)], null);
-        Assert.Throws<ArgumentException>(() => IpcDatasetWriter.Create(path, single, new IpcDatasetWriteOptions { PartitionBy = ["k"] }));
+        Assert.Throws<ArgumentException>(() => IpcDatasetWriter.Create(path, single, dataset: new() { PartitionBy = ["k"] }));
         Assert.False(Directory.Exists(path));
     }
 
@@ -392,8 +388,8 @@ public sealed class DatasetPartitionTests : IDisposable
         // 997 partitions (the id itself), a budget that holds next to nothing: row groups end and files close early.
         List<RecordBatch> batches = Batches(997, 997, 997);
         string path = Path.Combine(_root, "many");
-        var options = new ParquetDatasetWriteOptions { PartitionBy = ["id"], MemoryBudget = 1 << 20, IncludePartitionColumns = true };
-        List<DatasetWrittenFile> files = [.. ParquetDatasetWriter.Write(path, TheSchema, batches.Select(b => Filter(b, id => id < 997 || true)), options).Files];
+        var options = new DatasetWriteOptions { PartitionBy = ["id"], MemoryBudget = 1 << 20, IncludePartitionColumns = true };
+        List<DatasetWrittenFile> files = [.. ParquetDatasetWriter.Write(path, TheSchema, batches.Select(b => Filter(b, id => id < 997 || true)), dataset: options).Files];
         Assert.True(files.Count >= 2991, $"{files.Count} files");
         Assert.Equal(Expected(batches, ["id", "k", "n", "d"]), Read("parquet", path, new Schema([TheSchema.GetFieldByIndex(0)], null), ["id", "k", "n", "d"]));
     }

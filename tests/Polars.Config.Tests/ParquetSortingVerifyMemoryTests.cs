@@ -23,7 +23,7 @@ public class ParquetSortingVerifyMemoryTests
     private static byte[] File()
     {
         using var stream = new MemoryStream();
-        using (var writer = ParquetWriter.Create(stream, Schema, new ParquetWriteOptions { SortingColumns = [new("a")], LeaveOpen = true }))
+        using (var writer = ParquetWriter.Create(stream, Schema, new ParquetWriteOptions { SortingColumns = [new("a")] }, leaveOpen: true))
         {
             for (int g = 0; g < 6; g++)
             {

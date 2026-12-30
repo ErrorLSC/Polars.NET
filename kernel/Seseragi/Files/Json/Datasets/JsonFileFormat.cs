@@ -20,20 +20,13 @@ internal sealed class JsonFileFormat(JsonWriteOptions options, Schema declared) 
     private Schema? _schema;
     private JsonWriteOptions? _options;
 
-    public override string Extension => (options.Format == JsonFormat.Document ? ".json" : ".jsonl") + options.Compression switch
-    {
-        JsonCompression.Gzip => ".gz",
-        JsonCompression.Zstd => ".zst",
-        _ => "",
-    };
+    public override string Extension => (options.Format == JsonFormat.Document ? ".json" : ".jsonl") + TextCompression.Extension(options.Compression);
 
     public override void Prepare(Schema schema, bool sideBySide, int threads, bool measured)
     {
         _schema = new Schema([.. schema.FieldsList.Select(f => declared.GetFieldByName(f.Name) ?? f)], schema.Metadata);
         _options = options with
         {
-            LeaveOpen = true,
-            BatchOwnership = BatchOwnership.Caller,
             // Files side by side share the dataset's threads: a batch feeding one partition is encoded on every thread
             // the others leave free, and all of them never encode on more.
             MaxDegreeOfParallelism = threads,
@@ -44,6 +37,6 @@ internal sealed class JsonFileFormat(JsonWriteOptions options, Schema declared) 
     protected override (RowWriter<JsonCell> Rows, Func<RecordBatch, BatchCells<JsonCell>> CellsOf) Create(Stream stream)
     {
         Schema schema = _schema!;
-        return (JsonWriter.Create(stream, schema, _options).Rows, batch => JsonWriter.CellsOf(batch, schema));
+        return (JsonWriter.Create(stream, schema, _options, leaveOpen: true).Rows, batch => JsonWriter.CellsOf(batch, schema));
     }
 }

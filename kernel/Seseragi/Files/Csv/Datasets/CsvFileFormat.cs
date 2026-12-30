@@ -20,12 +20,7 @@ internal sealed class CsvFileFormat(CsvWriteOptions options, Schema? declared = 
     private Schema? _schema;
     private CsvWriteOptions? _options;
 
-    public override string Extension => ".csv" + options.Compression switch
-    {
-        CsvCompression.Gzip => ".gz",
-        CsvCompression.Zstd => ".zst",
-        _ => "",
-    };
+    public override string Extension => ".csv" + TextCompression.Extension(options.Compression);
 
     public override void Prepare(Schema schema, bool sideBySide, int threads, bool measured)
     {
@@ -34,8 +29,6 @@ internal sealed class CsvFileFormat(CsvWriteOptions options, Schema? declared = 
                 ? new Field(f.Name, f.DataType, f.IsNullable, marks) : f)], schema.Metadata);
         _options = options with
         {
-            LeaveOpen = true,
-            BatchOwnership = BatchOwnership.Caller,
             // Files side by side share the dataset's threads: a batch feeding one partition is encoded on every thread
             // the others leave free, and all of them never encode on more.
             MaxDegreeOfParallelism = threads,
@@ -45,7 +38,7 @@ internal sealed class CsvFileFormat(CsvWriteOptions options, Schema? declared = 
 
     protected override (RowWriter<CsvCell> Rows, Func<RecordBatch, BatchCells<CsvCell>> CellsOf) Create(Stream stream)
     {
-        CsvWriter writer = CsvWriter.Create(stream, _schema!, _options);
+        CsvWriter writer = CsvWriter.Create(stream, _schema!, _options, leaveOpen: true);
         return (writer.Rows, writer.CellsOf);
     }
 }

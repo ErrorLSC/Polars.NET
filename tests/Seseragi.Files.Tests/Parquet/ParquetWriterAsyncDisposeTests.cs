@@ -40,8 +40,8 @@ public sealed class ParquetWriterAsyncDisposeTests
     /// groups are sealed, then laid out as the next one closes; writer-owned ones laid out as a third opens.
     /// </summary>
     private static (ParquetWriteOptions Options, int Rows) WrittenBehind(BatchOwnership ownership) => ownership == BatchOwnership.Caller
-        ? (new ParquetWriteOptions { MaxDegreeOfParallelism = 4, RowGroupRows = 4000, LeaveOpen = true }, 10_000)
-        : (new ParquetWriteOptions { MaxDegreeOfParallelism = 4, RowGroupRows = 1000, LeaveOpen = true, BatchOwnership = ownership }, 3000);
+        ? (new ParquetWriteOptions { MaxDegreeOfParallelism = 4, RowGroupRows = 4000 }, 10_000)
+        : (new ParquetWriteOptions { MaxDegreeOfParallelism = 4, RowGroupRows = 1000 }, 3000);
 
     private static long ReadRows(byte[] file)
     {
@@ -56,7 +56,7 @@ public sealed class ParquetWriterAsyncDisposeTests
     {
         var (options, rows) = WrittenBehind(ownership);
         using var stream = new GatedStream();
-        var writer = ParquetWriter.Create(stream, Rows(1).Schema, options);
+        var writer = ParquetWriter.Create(stream, Rows(1).Schema, options, leaveOpen: true, ownership: ownership);
         await writer.WriteAsync(Rows(rows));
         await stream.Entered.Task.WaitAsync(TimeSpan.FromSeconds(30)); // a row group's bytes on their way
         writer.Abort();
@@ -74,7 +74,7 @@ public sealed class ParquetWriterAsyncDisposeTests
     {
         var (options, rows) = WrittenBehind(ownership);
         using var stream = new GatedStream();
-        await using (var writer = ParquetWriter.Create(stream, Rows(1).Schema, options))
+        await using (var writer = ParquetWriter.Create(stream, Rows(1).Schema, options, leaveOpen: true, ownership: ownership))
         {
             using var cts = new CancellationTokenSource();
             await writer.WriteAsync(Rows(rows), cts.Token);
@@ -94,7 +94,7 @@ public sealed class ParquetWriterAsyncDisposeTests
         using var stream = new MemoryStream();
         using var cancelled = new CancellationTokenSource();
         cancelled.Cancel();
-        await using (var writer = ParquetWriter.Create(stream, Rows(1).Schema, new ParquetWriteOptions { LeaveOpen = true, BatchOwnership = ownership }))
+        await using (var writer = ParquetWriter.Create(stream, Rows(1).Schema, leaveOpen: true, ownership: ownership))
         {
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => writer.WriteAsync(Rows(500), cancelled.Token).AsTask());
             await writer.WriteAsync(Rows(300));

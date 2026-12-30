@@ -18,7 +18,7 @@ public sealed class ParquetWriterParallelTests
     private static byte[] Written(IEnumerable<RecordBatch> batches, Apache.Arrow.Schema schema, ParquetWriteOptions options)
     {
         using var stream = new MemoryStream();
-        ParquetWriter.Write(stream, schema, batches, options with { LeaveOpen = true });
+        ParquetWriter.Write(stream, schema, batches, options);
         return stream.ToArray();
     }
 
@@ -109,7 +109,7 @@ public sealed class ParquetWriterParallelTests
     {
         RecordBatch batch = ParquetWriteData.Wide(73, 20_000);
         var stream = new FailingStream(200_000);
-        var writer = ParquetWriter.Create(stream, batch.Schema, new ParquetWriteOptions { RowGroupRows = 4000, MaxDegreeOfParallelism = threads, LeaveOpen = true });
+        var writer = ParquetWriter.Create(stream, batch.Schema, new ParquetWriteOptions { RowGroupRows = 4000, MaxDegreeOfParallelism = threads }, leaveOpen: true);
         Exception? failure = null;
         try
         {
@@ -140,7 +140,7 @@ public sealed class ParquetWriterParallelTests
         long[] totals = [.. ((int[])[1, 8]).Select(threads =>
         {
             using var stream = new MemoryStream();
-            using var writer = ParquetWriter.Create(stream, batch.Schema, new ParquetWriteOptions { MaxDegreeOfParallelism = threads, RowGroupRows = 4000, LeaveOpen = true });
+            using var writer = ParquetWriter.Create(stream, batch.Schema, new ParquetWriteOptions { MaxDegreeOfParallelism = threads, RowGroupRows = 4000 }, leaveOpen: true);
             writer.Write(batch); // three row groups, none left open
             long total = writer.BytesWritten + writer.PendingBytes;
             if (threads > 1) Assert.True(writer.BytesWritten < total, "no row group was still sealed");
@@ -162,11 +162,11 @@ public sealed class ParquetWriterParallelTests
         var (nested, _) = ParquetNestedData.Batch(78, 6_000);
         foreach (RecordBatch batch in (RecordBatch[])[wide, nested])
         {
-            var options = new ParquetWriteOptions { MaxDegreeOfParallelism = threads, DataPageRows = 700, LeaveOpen = true };
+            var options = new ParquetWriteOptions { MaxDegreeOfParallelism = threads, DataPageRows = 700 };
             byte[] Write(bool trim)
             {
                 using var stream = new MemoryStream();
-                using (var writer = ParquetWriter.Create(stream, batch.Schema, options))
+                using (var writer = ParquetWriter.Create(stream, batch.Schema, options, leaveOpen: true))
                 {
                     for (int at = 0; at < batch.Length; at += 1500)
                     {
@@ -209,7 +209,7 @@ public sealed class ParquetWriterParallelTests
     {
         RecordBatch batch = ParquetWriteData.Wide(74, 12_000);
         var stream = new SlowStream();
-        using var writer = ParquetWriter.Create(stream, batch.Schema, new ParquetWriteOptions { MaxDegreeOfParallelism = threads, LeaveOpen = true });
+        using var writer = ParquetWriter.Create(stream, batch.Schema, new ParquetWriteOptions { MaxDegreeOfParallelism = threads }, leaveOpen: true);
         for (int at = 0; at < batch.Length; at += 3000)
         {
             if (useAsync)
@@ -237,7 +237,7 @@ public sealed class ParquetWriterParallelTests
         // The stream's length after each group (the same whatever the threads); the limit falls inside the fourth.
         List<long> ends = [];
         using (var whole = new MemoryStream())
-        using (var writer = ParquetWriter.Create(whole, batch.Schema, new ParquetWriteOptions { LeaveOpen = true }))
+        using (var writer = ParquetWriter.Create(whole, batch.Schema, leaveOpen: true))
         {
             for (int at = 0; at < batch.Length; at += 1000)
             {
@@ -248,7 +248,7 @@ public sealed class ParquetWriterParallelTests
         }
         long limit = (ends[2] + ends[3]) / 2;
         var stream = new FailingStream(limit);
-        using var failing = ParquetWriter.Create(stream, batch.Schema, new ParquetWriteOptions { MaxDegreeOfParallelism = threads, LeaveOpen = true });
+        using var failing = ParquetWriter.Create(stream, batch.Schema, new ParquetWriteOptions { MaxDegreeOfParallelism = threads }, leaveOpen: true);
         int ended = 0;
         Assert.Throws<IOException>(() =>
         {

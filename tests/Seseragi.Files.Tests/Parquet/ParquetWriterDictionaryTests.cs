@@ -47,7 +47,6 @@ public class ParquetWriterDictionaryTests
             DataPageRows = PageRows,
             DictionaryPageBytes = 400,
             MaxDegreeOfParallelism = threads,
-            LeaveOpen = true,
         });
         return stream.ToArray();
     }

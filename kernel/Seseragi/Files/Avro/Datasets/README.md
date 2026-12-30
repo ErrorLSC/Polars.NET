@@ -12,7 +12,7 @@ batches against the dataset's, field-id renaming, dataset writing) is the packag
 | `AvroDatasetOptions.cs` | `AvroDatasetOptions` (field matching, name mapping, the schema cache) and `AvroDatasetFile` (a file known beforehand: size, partition values, the rows to read, defaults) |
 | `AvroDatasetReader.cs` | `AvroDatasetReader`: the files' units of whole blocks found front to back, decompressed and decoded side by side across files (the window), converted to the dataset's types, rows numbered across files; a plan per writer schema, codec and filter, shared by the files that have them |
 | `AvroDatasetReaderOfT.cs` | `AvroDatasetReader<T>`: the rows as a type, the predicate pushed into the read |
-| `AvroDatasetWriter.cs` | `AvroDatasetWriter` and `AvroDatasetWriteOptions`: record batches written as files, partitioned; in one call `Write` / `WriteAsync` (batches) and `WriteRows<T>` / `WriteRowsAsync<T>` (rows) |
+| `AvroDatasetWriter.cs` | `AvroDatasetWriter`: record batches written as files, partitioned; in one call `Write` / `WriteAsync` (batches) and `WriteRows<T>` / `WriteRowsAsync<T>` (rows) |
 | `AvroDatasetWriterOfT.cs` | `AvroDatasetWriter<T>`: rows of a type written as a dataset |
 | `AvroFileFormat.cs` | The Avro file format of a dataset write (`DatasetFileFormat`): an `AvroWriter` per file, the caller's batches encoded as they come, a file's size measured once its block being gathered is written |
 
@@ -60,7 +60,7 @@ batches against the dataset's, field-id renaming, dataset writing) is the packag
 
 ## Writing
 
-* **Files** under a path (a directory, or a prefix of a store): `.avro` files written with `AvroDatasetWriteOptions.Writer`
+* **Files** under a path (a directory, or a prefix of a store): `.avro` files written with `AvroWriteOptions`
   (compression, block size, record name, metadata, a given writer schema); Hive partitions by `PartitionBy`; files cut
   by rows and size, named apart from any other write's, published whole. Files there already are refused, kept or
   replaced (`ExistingData`); a failed write deletes what it published.

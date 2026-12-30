@@ -15,7 +15,7 @@ namespace Kaminari.Seseragi.Files.Parquet;
 /// member names, decimals as decimal(38, 18), ...; dictionaries as Parquet MAP groups); any other <typeparamref name="T"/> as one column named
 /// <c>value</c>. <see cref="ParquetReader{T}"/> reads the rows back. The rows are gathered into batches of
 /// <see cref="BatchRows"/> in native memory, each written by a <see cref="ParquetWriter"/> and freed. Speed or memory:
-/// <see cref="ParquetWriteOptions.BatchOwnership"/> chooses. <see cref="BatchOwnership.Caller"/> (the default) encodes
+/// the ownership given to <c>Create</c> chooses. <see cref="BatchOwnership.Caller"/> (the default) encodes
 /// each batch before taking the next (a batch's columns side by side): the least memory. <see cref="BatchOwnership.Writer"/>
 /// hands each batch over and encodes several row groups side by side, holding their rows until they are encoded: up to
 /// twice as fast (most where the columns are few or cheap) for some hundreds of MiB more. Either way the file depends
@@ -75,16 +75,34 @@ public sealed class ParquetWriter<[RowType, DynamicallyAccessedMembers(Dynamical
     }
 
     /// <summary>Creates a writer over a stream. Nothing is written before the first row group closes (or the file completes).</summary>
-    public static ParquetWriter<T> Create(Stream stream, ParquetWriteOptions? options = null) =>
-        new(ParquetWriter.Create(stream, ArrowRowBuilder<T>.Schema, Typed(options)), options);
+    /// <param name="stream">The stream written to.</param>
+    /// <param name="options">How the file is written; null: as the options are by default.</param>
+    /// <param name="leaveOpen">Whether the stream stays open once the writer is disposed.</param>
+    /// <param name="ownership">
+    /// Who owns the batches, a choice of speed or memory. <see cref="BatchOwnership.Caller"/>: each batch is encoded before
+    /// Write returns, its columns side by side; the least memory. <see cref="BatchOwnership.Writer"/>, on more than one
+    /// thread: row groups are encoded side by side, straight from the batches handed over: faster where a batch's columns
+    /// alone keep few threads busy (measured up to twice as fast), for some hundreds of MiB more.
+    /// </param>
+    public static ParquetWriter<T> Create(Stream stream, ParquetWriteOptions? options = null, bool leaveOpen = false,
+        BatchOwnership ownership = BatchOwnership.Caller) =>
+        new(ParquetWriter.Create(stream, ArrowRowBuilder<T>.Schema, Typed(options), leaveOpen, ownership), options);
 
-    /// <inheritdoc cref="ParquetWriter.Create(IBufferWriter{byte}, Apache.Arrow.Schema, ParquetWriteOptions?)"/>
-    public static ParquetWriter<T> Create(IBufferWriter<byte> output, ParquetWriteOptions? options = null) =>
-        Create(BufferWriterStream.Over(output), options);
+    /// <inheritdoc cref="ParquetWriter.Create(IBufferWriter{byte}, Apache.Arrow.Schema, ParquetWriteOptions?, BatchOwnership)"/>
+    public static ParquetWriter<T> Create(IBufferWriter<byte> output, ParquetWriteOptions? options = null, BatchOwnership ownership = BatchOwnership.Caller) =>
+        Create(BufferWriterStream.Over(output), options, ownership: ownership);
 
     /// <summary>Creates (or overwrites) a file.</summary>
-    public static ParquetWriter<T> Create(string path, ParquetWriteOptions? options = null) =>
-        new(ParquetWriter.Create(path, ArrowRowBuilder<T>.Schema, Typed(options)), options);
+    /// <param name="path">The file.</param>
+    /// <param name="options">How the file is written; null: as the options are by default.</param>
+    /// <param name="ownership">
+    /// Who owns the batches, a choice of speed or memory. <see cref="BatchOwnership.Caller"/>: each batch is encoded before
+    /// Write returns, its columns side by side; the least memory. <see cref="BatchOwnership.Writer"/>, on more than one
+    /// thread: row groups are encoded side by side, straight from the batches handed over: faster where a batch's columns
+    /// alone keep few threads busy (measured up to twice as fast), for some hundreds of MiB more.
+    /// </param>
+    public static ParquetWriter<T> Create(string path, ParquetWriteOptions? options = null, BatchOwnership ownership = BatchOwnership.Caller) =>
+        new(ParquetWriter.Create(path, ArrowRowBuilder<T>.Schema, Typed(options), ownership), options);
 
     private static ParquetWriteOptions Typed(ParquetWriteOptions? options)
     {

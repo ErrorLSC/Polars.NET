@@ -113,7 +113,7 @@ public class JsonWriterTests
             }
             finally { File.Delete(path); }
             var stream = new MemoryStream();
-            await JsonWriter.WriteAsync(stream, schema, batches.ToAsyncEnumerable(), new JsonWriteOptions { LeaveOpen = true });
+            await JsonWriter.WriteAsync(stream, schema, batches.ToAsyncEnumerable());
             AssertSameText(expected, stream.ToArray());
             var asyncText = new StringWriter();
             await JsonWriter.WriteAsync(asyncText, schema, batches.ToAsyncEnumerable());
@@ -201,7 +201,7 @@ public class JsonWriterTests
                         {
                             var options = new JsonWriteOptions { Format = format, PieceBytes = piece, MaxDegreeOfParallelism = threads, InFlightBytes = 2000 };
                             using var output = new MemoryStream();
-                            using (JsonWriter writer = JsonWriter.Create(output, schema, options with { LeaveOpen = true }))
+                            using (JsonWriter writer = JsonWriter.Create(output, schema, options, leaveOpen: true))
                             {
                                 foreach (RecordBatch s in slices) writer.Write(s);
                             }
@@ -211,7 +211,10 @@ public class JsonWriterTests
                                 // The writer takes fresh batches and disposes them.
                                 var (_, owned) = ReadArrow("written.arrow");
                                 using var owned2 = new MemoryStream();
-                                JsonWriter.Write(owned2, schema, owned, options with { BatchOwnership = BatchOwnership.Writer });
+                                using (JsonWriter writer = JsonWriter.Create(owned2, schema, options, leaveOpen: true, ownership: ownership))
+                                {
+                                    foreach (RecordBatch batch in owned) writer.Write(batch);
+                                }
                                 AssertSameText(expected, owned2.ToArray());
                             }
                         }
@@ -231,21 +234,24 @@ public class JsonWriterTests
 
     // ---------------------------------------------------------------- compression
 
+    /// <summary>The compression of a name.</summary>
+    private static ITextCompression Codec(string name) => name switch { "gzip" => Compression.Gzip(), "zstd" => Compression.Zstd(), _ => Compression.None };
+
     [Theory]
-    [InlineData(JsonCompression.Gzip, JsonFormat.Lines)]
-    [InlineData(JsonCompression.Gzip, JsonFormat.Document)]
-    [InlineData(JsonCompression.Zstd, JsonFormat.Lines)]
-    [InlineData(JsonCompression.Zstd, JsonFormat.Document)]
-    public void CompressedOutput_DecompressesToTheText_AndReadsBack(JsonCompression compression, JsonFormat format)
+    [InlineData("gzip", JsonFormat.Lines)]
+    [InlineData("gzip", JsonFormat.Document)]
+    [InlineData("zstd", JsonFormat.Lines)]
+    [InlineData("zstd", JsonFormat.Document)]
+    public void CompressedOutput_DecompressesToTheText_AndReadsBack(string compression, JsonFormat format)
     {
         var (schema, batches) = ReadArrow("written.arrow");
         try
         {
             string text = JsonWriter.WriteString(schema, batches, new JsonWriteOptions { Format = format });
             using var output = new MemoryStream();
-            JsonWriter.Write(output, schema, batches, new JsonWriteOptions { Format = format, Compression = compression, PieceBytes = 500, MaxDegreeOfParallelism = 3 });
+            JsonWriter.Write(output, schema, batches, new JsonWriteOptions { Format = format, Compression = Codec(compression), PieceBytes = 500, MaxDegreeOfParallelism = 3 });
             byte[] packed = output.ToArray();
-            using Stream unpacked = compression == JsonCompression.Gzip
+            using Stream unpacked = compression == "gzip"
                 ? new GZipStream(new MemoryStream(packed), CompressionMode.Decompress)
                 : new ZstdSharp.DecompressionStream(new MemoryStream(packed));
             using var plain = new MemoryStream();
@@ -262,21 +268,21 @@ public class JsonWriterTests
 
     /// <summary>No rows, compressed: one empty member (or frame), so that the output is compressed data still.</summary>
     [Theory]
-    [InlineData(JsonCompression.Gzip, JsonFormat.Lines, "")]
-    [InlineData(JsonCompression.Zstd, JsonFormat.Lines, "")]
-    [InlineData(JsonCompression.Gzip, JsonFormat.Document, "[]")]
-    [InlineData(JsonCompression.None, JsonFormat.Lines, "")]
-    public void NoRows_Compressed_IsAnEmptyMember(JsonCompression compression, JsonFormat format, string text)
+    [InlineData("gzip", JsonFormat.Lines, "")]
+    [InlineData("zstd", JsonFormat.Lines, "")]
+    [InlineData("gzip", JsonFormat.Document, "[]")]
+    [InlineData("none", JsonFormat.Lines, "")]
+    public void NoRows_Compressed_IsAnEmptyMember(string compression, JsonFormat format, string text)
     {
         var schema = new Schema([F("a", Int64Type.Default)], null);
         using var output = new MemoryStream();
-        JsonWriter.Write(output, schema, [], new JsonWriteOptions { Format = format, Compression = compression });
+        JsonWriter.Write(output, schema, [], new JsonWriteOptions { Format = format, Compression = Codec(compression) });
         byte[] packed = output.ToArray();
-        Assert.Equal(compression == JsonCompression.None && text.Length == 0, packed.Length == 0);
+        Assert.Equal(compression == "none" && text.Length == 0, packed.Length == 0);
         using Stream unpacked = compression switch
         {
-            JsonCompression.Gzip => new GZipStream(new MemoryStream(packed), CompressionMode.Decompress),
-            JsonCompression.Zstd => new ZstdSharp.DecompressionStream(new MemoryStream(packed)),
+            "gzip" => new GZipStream(new MemoryStream(packed), CompressionMode.Decompress),
+            "zstd" => new ZstdSharp.DecompressionStream(new MemoryStream(packed)),
             _ => new MemoryStream(packed),
         };
         using var plain = new MemoryStream();
@@ -288,10 +294,10 @@ public class JsonWriterTests
     public void TextOutputs_RefuseCompression_AndLevelsAreChecked()
     {
         var schema = new Schema([F("a", Int64Type.Default)], null);
-        Assert.Throws<ArgumentException>(() => JsonWriter.Create(new StringWriter(), schema, new JsonWriteOptions { Compression = JsonCompression.Gzip }));
-        Assert.Throws<ArgumentException>(() => JsonWriter.WriteString(schema, [], new JsonWriteOptions { Compression = JsonCompression.Zstd }));
-        Assert.Throws<ArgumentOutOfRangeException>(() => JsonWriter.Create(new MemoryStream(), schema, new JsonWriteOptions { Compression = JsonCompression.Gzip, CompressionLevel = 10 }));
-        Assert.Throws<ArgumentOutOfRangeException>(() => JsonWriter.Create(new MemoryStream(), schema, new JsonWriteOptions { CompressionLevel = 3 }));
+        Assert.Throws<ArgumentException>(() => JsonWriter.Create(new StringWriter(), schema, new JsonWriteOptions { Compression = Compression.Gzip() }));
+        Assert.Throws<ArgumentException>(() => JsonWriter.WriteString(schema, [], new JsonWriteOptions { Compression = Compression.Zstd() }));
+        Assert.Throws<ArgumentOutOfRangeException>(() => JsonWriter.Create(new MemoryStream(), schema, new JsonWriteOptions { Compression = Compression.Gzip(10) }));
+        Assert.Throws<ArgumentOutOfRangeException>(() => JsonWriter.Create(new MemoryStream(), schema, new JsonWriteOptions { Compression = Compression.Zstd(23) }));
     }
 
     /// <summary>
@@ -394,7 +400,7 @@ public class JsonWriterTests
         var schema = new Schema([F("a", Int64Type.Default)], null);
         using var batch = new RecordBatch(schema, [new Int64Array.Builder().Append(1).Build(Kaminari.Sazanami.Arrow.Builders.PooledArrowAllocator.Instance)], 1);
         using var output = new MemoryStream();
-        using (JsonWriter writer = JsonWriter.Create(output, schema, new JsonWriteOptions { Format = JsonFormat.Document, LeaveOpen = true }))
+        using (JsonWriter writer = JsonWriter.Create(output, schema, new JsonWriteOptions { Format = JsonFormat.Document }, leaveOpen: true))
         {
             writer.Write(batch);
             writer.Flush(); // rows still on their way when aborting are dropped: these are written
@@ -441,7 +447,7 @@ public class JsonWriterTests
         {
             string expected = JsonWriter.WriteString(schema, batches);
             var output = new AsyncOnly();
-            await using (JsonWriter writer = JsonWriter.Create(output, schema, new JsonWriteOptions { LeaveOpen = true, PieceBytes = 100 }))
+            await using (JsonWriter writer = JsonWriter.Create(output, schema, new JsonWriteOptions { PieceBytes = 100 }, leaveOpen: true))
             {
                 await writer.WriteAsync(batches[0]);
                 await writer.FlushAsync();
@@ -546,7 +552,7 @@ public class JsonTypedWriterTests
         JsonWriter.WriteRows(buffer, orders.AsEnumerable().Select(o => o), new JsonWriteOptions { MaxDegreeOfParallelism = 1 });
         Assert.Equal(expected, System.Text.Encoding.UTF8.GetString(buffer.WrittenSpan));
         using var text = new StringWriter();
-        using (var writer = JsonWriter<Order>.Create(text, new JsonWriteOptions { Format = JsonFormat.Document, LeaveOpen = true }))
+        using (var writer = JsonWriter<Order>.Create(text, new JsonWriteOptions { Format = JsonFormat.Document }, leaveOpen: true))
         {
             foreach (Order o in orders) writer.WriteRow(o);
             writer.Complete();

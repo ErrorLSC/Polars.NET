@@ -96,7 +96,7 @@ public class AvroWriteTests
     private static async Task<(List<RecordBatch> Batches, AvroReader Reader)> RoundTrip(IEnumerable<RecordBatch> batches, Schema schema, AvroWriteOptions options, AvroReadOptions? read = null)
     {
         var ms = new MemoryStream();
-        await AvroWriter.WriteAsync(ms, schema, batches.ToAsyncEnumerable(), options with { LeaveOpen = true });
+        await AvroWriter.WriteAsync(ms, schema, batches.ToAsyncEnumerable(), options);
         ms.Position = 0;
         var reader = await AvroReader.OpenAsync(ms, read);
         List<RecordBatch> result = [];
@@ -247,7 +247,7 @@ public class AvroWriteTests
             ("ts", Fixed(new TimestampType(TimeUnit.Second, (string?)null), [(long?)12]), false),
             ("t32s", Fixed(TimeType.Second, [(int?)61]), false));
         var ms = new MemoryStream();
-        AvroWriter.Write(ms, batch.Schema, [batch], new() { LeaveOpen = true });
+        AvroWriter.Write(ms, batch.Schema, [batch]);
         ms.Position = 0;
         using var reader = AvroReader.Open(ms);
         var b = reader.ReadBatches().Single();
@@ -312,7 +312,7 @@ public class AvroWriteSafetyTests
         var batch = Batch(("r", b.Build(), false));
         var ms = new MemoryStream();
         await AvroWriter.WriteAsync(ms, batch.Schema, ((RecordBatch[])[batch]).ToAsyncEnumerable(),
-            new() { Compression = Codec(codec), BlockSize = 2 << 20, LeaveOpen = true });
+            new() { Compression = Codec(codec), BlockSize = 2 << 20 });
         ms.Position = 0;
         await using var reader = await AvroReader.OpenAsync(ms);
         Assert.Equal(ArrowRender.Rows(batch), ArrowRender.Rows(await reader.ReadBatchesAsync().ToListAsync()));
@@ -389,7 +389,7 @@ public class AvroWriteSafetyTests
     {
         var ms = new MemoryStream();
         await Assert.ThrowsAsync<IOException>(() =>
-            AvroWriter.WriteAsync(ms, Ints(1).Schema, FailingSource(), new() { LeaveOpen = true }));
+            AvroWriter.WriteAsync(ms, Ints(1).Schema, FailingSource()));
         Assert.Equal(0, ms.Length); // one default-size block was pending: nothing, not even the header, was written
     }
 }
@@ -405,7 +405,7 @@ public class AvroTimezoneTests
             ("utc", Fixed(new TimestampType(TimeUnit.Nanosecond, "UTC"), [(long?)1, 2]), false),
             ("naive", Fixed(new TimestampType(TimeUnit.Millisecond, (string?)null), [(long?)3, 4]), false));
         var ms = new MemoryStream();
-        AvroWriter.Write(ms, batch.Schema, [batch], new() { LeaveOpen = true });
+        AvroWriter.Write(ms, batch.Schema, [batch]);
         ms.Position = 0;
         await using var reader = await AvroReader.OpenAsync(ms);
 
@@ -459,7 +459,7 @@ public class AvroListFastPathTests
         foreach (var input in (RecordBatch[])[batch, batch.Slice(13, 30)])
         {
             var ms = new MemoryStream();
-            AvroWriter.Write(ms, batch.Schema, [input], new() { LeaveOpen = true, BlockSize = 256 });
+            AvroWriter.Write(ms, batch.Schema, [input], new() { BlockSize = 256 });
             ms.Position = 0;
             await using var reader = await AvroReader.OpenAsync(ms);
             Assert.Equal(ArrowRender.Rows(input), ArrowRender.Rows(await reader.ReadBatchesAsync().ToListAsync()));

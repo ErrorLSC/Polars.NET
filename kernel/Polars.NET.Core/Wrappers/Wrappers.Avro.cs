@@ -45,7 +45,6 @@ public readonly partial struct PolarsWrapper
     {
         Compression = ToAvroCompression(compression),
         RecordName = string.IsNullOrEmpty(name) ? DefaultAvroRecordName : name,
-        LeaveOpen = true,
     };
 
     // ---------------------------------------------------------------- read
@@ -84,7 +83,7 @@ public readonly partial struct PolarsWrapper
         ArgumentNullException.ThrowIfNull(stream);
         if (!stream.CanWrite) throw new ArgumentException("The destination stream is not writable.", nameof(stream));
         using var exported = ArrowStreamInterop.ExportToStream(df);
-        var writer = AvroWriter.Create(stream, exported.Schema, AvroWriteOptionsFor(compression, name));
+        var writer = AvroWriter.Create(stream, exported.Schema, AvroWriteOptionsFor(compression, name), leaveOpen: true);
         try
         {
             while (await exported.ReadNextRecordBatchAsync(ct).ConfigureAwait(false) is { } batch)
@@ -169,7 +168,7 @@ public readonly partial struct PolarsWrapper
         public void Write(RecordBatch batch)
         {
             if (!stream.CanWrite) throw new ArgumentException("The destination stream is not writable.", nameof(stream));
-            _writer ??= AvroWriter.Create(stream, batch.Schema, AvroWriteOptionsFor(compression, name));
+            _writer ??= AvroWriter.Create(stream, batch.Schema, AvroWriteOptionsFor(compression, name), leaveOpen: true);
             _writer.Write(batch);
         }
 
@@ -180,7 +179,7 @@ public readonly partial struct PolarsWrapper
             if (_writer is null)
             {
                 using var empty = LazyCollect(LazySlice(LazyClone(query), 0, 0), PlEngine.Auto);
-                _writer = AvroWriter.Create(stream, ArrowSchemaOf(empty), AvroWriteOptionsFor(compression, name));
+                _writer = AvroWriter.Create(stream, ArrowSchemaOf(empty), AvroWriteOptionsFor(compression, name), leaveOpen: true);
             }
             _writer.Complete();
         }

@@ -20,7 +20,7 @@ public sealed class ParquetWriterAbortTests
     {
         RecordBatch batch = ParquetWriteData.Wide(81, 6000);
         using var stream = new MemoryStream();
-        var writer = ParquetWriter.Create(stream, batch.Schema, new ParquetWriteOptions { LeaveOpen = true, MaxDegreeOfParallelism = threads });
+        var writer = ParquetWriter.Create(stream, batch.Schema, new ParquetWriteOptions { MaxDegreeOfParallelism = threads }, leaveOpen: true);
         // One row group ended (its bytes in the stream), then rows of the next one buffered.
         if (useAsync)
         {
@@ -52,7 +52,7 @@ public sealed class ParquetWriterAbortTests
     {
         RecordBatch batch = ParquetWriteData.Wide(82, 100);
         using var stream = new MemoryStream();
-        using var writer = ParquetWriter.Create(stream, batch.Schema, new ParquetWriteOptions { LeaveOpen = true });
+        using var writer = ParquetWriter.Create(stream, batch.Schema, leaveOpen: true);
         writer.Write(batch);
         writer.Abort();
         Assert.Contains("aborted", Assert.Throws<InvalidOperationException>(() => writer.Write(batch)).Message);
@@ -67,7 +67,7 @@ public sealed class ParquetWriterAbortTests
     {
         RecordBatch batch = ParquetWriteData.Wide(83, 500);
         using var stream = new MemoryStream();
-        var writer = ParquetWriter.Create(stream, batch.Schema, new ParquetWriteOptions { LeaveOpen = true });
+        var writer = ParquetWriter.Create(stream, batch.Schema, leaveOpen: true);
         writer.Write(batch);
         writer.Complete();
         writer.Abort();
@@ -86,9 +86,8 @@ public sealed class ParquetWriterAbortTests
         using var stream = new MemoryStream();
         RecordBatch first = ParquetWriteData.Wide(84, 3000);
         var writer = ParquetWriter.Create(stream, first.Schema, new ParquetWriteOptions
-        {
-            LeaveOpen = true, MaxDegreeOfParallelism = 16, BatchOwnership = BatchOwnership.Writer, RowGroupRows = 1000,
-        });
+        { MaxDegreeOfParallelism = 16, RowGroupRows = 1000,
+        }, leaveOpen: true, ownership: BatchOwnership.Writer);
         await writer.WriteAsync(first);
         for (int k = 1; k < 6; k++) await writer.WriteAsync(ParquetWriteData.Wide(84 + k, 3000));
         writer.Abort();
@@ -107,7 +106,7 @@ public sealed class ParquetWriterAbortTests
         // last one is still sealed (not in the stream) at the abort, rows of the next one open. Neither is written.
         using var stream = new MemoryStream();
         RecordBatch batch = ParquetWriteData.Wide(90, 5500);
-        var writer = ParquetWriter.Create(stream, batch.Schema, new ParquetWriteOptions { LeaveOpen = true, MaxDegreeOfParallelism = 8, RowGroupRows = 1000 });
+        var writer = ParquetWriter.Create(stream, batch.Schema, new ParquetWriteOptions { MaxDegreeOfParallelism = 8, RowGroupRows = 1000 }, leaveOpen: true);
         if (useAsync) await writer.WriteAsync(batch);
         else writer.Write(batch);
         long laidOut = writer.BytesWritten;
@@ -132,12 +131,12 @@ public sealed class ParquetWriterAbortTests
         string path = Path.Combine(Path.GetTempPath(), $"abort-{Guid.NewGuid():N}.parquet");
         if (useAsync)
         {
-            await Assert.ThrowsAsync<IOException>(() => ParquetWriter.WriteAsync(stream, batch.Schema, FailingAsync(batch), new ParquetWriteOptions { LeaveOpen = true }));
+            await Assert.ThrowsAsync<IOException>(() => ParquetWriter.WriteAsync(stream, batch.Schema, FailingAsync(batch)));
             await Assert.ThrowsAsync<IOException>(() => ParquetWriter.WriteAsync(path, batch.Schema, FailingAsync(batch)));
         }
         else
         {
-            Assert.Throws<IOException>(() => ParquetWriter.Write(stream, batch.Schema, Failing(batch), new ParquetWriteOptions { LeaveOpen = true }));
+            Assert.Throws<IOException>(() => ParquetWriter.Write(stream, batch.Schema, Failing(batch)));
             Assert.Throws<IOException>(() => ParquetWriter.Write(path, batch.Schema, Failing(batch)));
         }
         Assert.InRange(stream.Length, 0, 4); // the leading magic at most: the buffered row group was not written

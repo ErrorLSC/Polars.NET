@@ -22,7 +22,7 @@ The public types live in `Kaminari.Seseragi.Files.Avro`, those of the datasets t
 | Rows of a type written | `AvroWriter<T>`, or in one call `AvroWriter.WriteRows<T>` / `WriteRowsAsync<T>` |
 | An Avro schema parsed, built in code, written as JSON, or the Arrow schema it reads as | `AvroSchema` (`Parse`, the factory methods, `ToJson`, `ToArrowSchema`) and its subclasses, `AvroField` (`Required`, `Optional`) |
 | Many files (paths, directories, globs, a list known beforehand; a store) read as one table, Hive partitions | `AvroDataset` (`Open`, `OpenReader`, `OpenReader<T>`, `ReadList<T>`) with `AvroDatasetOptions` / `AvroDatasetFile` → `AvroDatasetReader` / `AvroDatasetReader<T>` |
-| Batches or rows written as a dataset of files, partitioned | `AvroDatasetWriter` / `AvroDatasetWriter<T>` with `AvroDatasetWriteOptions`; in one call `AvroDatasetWriter.Write` / `WriteRows<T>` |
+| Batches or rows written as a dataset of files, partitioned | `AvroDatasetWriter` / `AvroDatasetWriter<T>` with `AvroWriteOptions` and `DatasetWriteOptions`; in one call `AvroDatasetWriter.Write` / `WriteRows<T>` |
 | What went wrong | `AvroFormatException` (data that is not Avro, damaged, or a value outside its schema), `AvroResolutionException` (a writer schema the reader schema cannot read, or a value it cannot hold) |
 
 ## Files
@@ -93,7 +93,7 @@ kept.
 * **Outputs.** A path (a failed one-call write deletes the file: Avro has no footer, so a file cut at a block bound
   would read as complete), a stream or an `IBufferWriter<byte>`, sync or async. The header is written with the first
   block, or on completion of an empty file; disposing completes unless the writer was aborted or a write failed (the
-  output then stays without its last block); `LeaveOpen`.
+  output then stays without its last block) and closes the stream unless `leaveOpen` (the one-call writes never close it).
 * **Blocks** close once their encoded rows reach `BlockSize` (1 MiB by default, before compression), compressed by
   `Compression`: `NoCompression` (default), `DeflateCompression(level)`, `SnappyCompression`,
   `ZstandardCompression(level)`. The sync marker is random.

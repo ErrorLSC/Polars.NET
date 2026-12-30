@@ -162,7 +162,6 @@ internal sealed class EncryptedCases(IReadOnlyList<string> corpus) : IFuzzCases
             PageIndex = random.Next(2) == 0,
             MaxDegreeOfParallelism = random.Next(3) == 0 ? 1 : 1 + random.Next(8),
             Columns = random.Next(2) == 0 ? new Dictionary<string, ParquetColumnOptions> { ["str"] = new() { BloomFilter = new() } } : null,
-            LeaveOpen = true,
         };
         using var stream = new MemoryStream();
         ParquetWriter.Write(stream, schema, batches, write);

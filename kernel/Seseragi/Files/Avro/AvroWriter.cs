@@ -33,9 +33,6 @@ public sealed record AvroWriteOptions
     /// <summary>Extra file metadata. Keys starting with <c>avro.</c> are reserved.</summary>
     public IReadOnlyDictionary<string, byte[]>? Metadata { get; init; }
 
-    /// <summary>Leave the stream open when the writer is disposed.</summary>
-    public bool LeaveOpen { get; init; }
-
     /// <summary>
     /// Write exactly this Avro schema (record names, defaults, field ids, encodings) instead of mapping the Arrow
     /// schema: each Avro field takes the batch column matched by <see cref="FieldMatching"/>, a field the batches lack
@@ -49,6 +46,13 @@ public sealed record AvroWriteOptions
     /// <summary>How the fields of <see cref="WriterSchema"/> find their batch columns: by name (default) or by the
     /// field id in the Arrow field metadata.</summary>
     public AvroFieldMatching FieldMatching { get; init; } = AvroFieldMatching.ByName;
+
+    /// <summary>
+    /// The most threads that turn typed rows into batches (<see cref="AvroWriter{T}"/>) and write the files of a dataset
+    /// side by side (the processor count by default). One file's rows are encoded on one thread. The bytes written do
+    /// not depend on it.
+    /// </summary>
+    public int MaxDegreeOfParallelism { get; init; } = Environment.ProcessorCount;
 }
 
 /// <summary>
@@ -60,6 +64,7 @@ public sealed class AvroWriter : IAsyncDisposable, IDisposable
 {
     private readonly Stream _stream;
     private readonly AvroWriteOptions _options;
+    private readonly bool _leaveOpen;
     private readonly AvroCodec _codec;
     private readonly RowEncoder _encoder;
     private readonly int _columnCount;
@@ -73,12 +78,14 @@ public sealed class AvroWriter : IAsyncDisposable, IDisposable
     private bool _faulted;
     private bool _disposed;
 
-    private AvroWriter(Stream stream, Schema schema, AvroWriteOptions options)
+    private AvroWriter(Stream stream, Schema schema, AvroWriteOptions options, bool leaveOpen)
     {
         if (options.BlockSize <= 0) throw new ArgumentOutOfRangeException(nameof(options), "BlockSize must be positive.");
         if (options.Metadata?.Keys.FirstOrDefault(k => k.StartsWith("avro.", StringComparison.Ordinal)) is { } reserved)
             throw new ArgumentException($"The metadata key '{reserved}' is reserved by Avro.", nameof(options));
+        if (options.MaxDegreeOfParallelism <= 0) throw new ArgumentOutOfRangeException(nameof(options), "MaxDegreeOfParallelism must be positive.");
         _stream = stream;
+        _leaveOpen = leaveOpen;
         _options = options;
         _codec = (options.Compression ?? throw new ArgumentNullException(nameof(options), "Compression must not be null.")).CreateAvroCodec();
         AvroSchema avroSchema;
@@ -111,8 +118,12 @@ public sealed class AvroWriter : IAsyncDisposable, IDisposable
     public AvroSchema WriterSchema { get; }
 
     /// <summary>Creates a writer over a stream. The header is written with the first block (or on completion).</summary>
-    public static AvroWriter Create(Stream stream, Schema schema, AvroWriteOptions? options = null) =>
-        new(stream, schema, options ?? new());
+    /// <param name="stream">The stream written to.</param>
+    /// <param name="schema">The columns of the batches.</param>
+    /// <param name="options">How the file is written; null: as the options are by default.</param>
+    /// <param name="leaveOpen">Whether the stream stays open once the writer is disposed.</param>
+    public static AvroWriter Create(Stream stream, Schema schema, AvroWriteOptions? options = null, bool leaveOpen = false) =>
+        new(stream, schema, options ?? new(), leaveOpen);
 
     /// <summary>
     /// Creates a writer into a buffer writer: an array or native buffer writer, a pipe (flushed once a mebibyte is written and on completion, so writing waits while its reader is behind; never completed here). The header is written with the first block (or on completion).
@@ -126,7 +137,7 @@ public sealed class AvroWriter : IAsyncDisposable, IDisposable
         var stream = OverwrittenFile.Open(path);
         try
         {
-            return new(stream, schema, (options ?? new()) with { LeaveOpen = false });
+            return new(stream, schema, options ?? new(), leaveOpen: false);
         }
         catch
         {
@@ -140,7 +151,7 @@ public sealed class AvroWriter : IAsyncDisposable, IDisposable
     public static async Task WriteAsync(Stream stream, Schema schema, IAsyncEnumerable<RecordBatch> batches,
         AvroWriteOptions? options = null, CancellationToken cancellationToken = default)
     {
-        var writer = Create(stream, schema, options);
+        var writer = Create(stream, schema, options, leaveOpen: true);
         await using var writerDisposal = writer.ConfigureAwait(false);
         await writer.WriteAllAsync(batches, cancellationToken).ConfigureAwait(false);
     }
@@ -210,7 +221,7 @@ public sealed class AvroWriter : IAsyncDisposable, IDisposable
     /// <remarks>The batches stay the caller's: release what a reader reads as it is written with <see cref="RecordBatchSequences.DisposeEach(IEnumerable{RecordBatch})"/>.</remarks>
     public static void Write(Stream stream, Schema schema, IEnumerable<RecordBatch> batches, AvroWriteOptions? options = null)
     {
-        using var writer = Create(stream, schema, options);
+        using var writer = Create(stream, schema, options, leaveOpen: true);
         writer.WriteAll(batches);
     }
 
@@ -241,7 +252,7 @@ public sealed class AvroWriter : IAsyncDisposable, IDisposable
     public static void WriteRows<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(Stream stream, IEnumerable<T> rows, AvroWriteOptions? options = null)
     {
         ArgumentNullException.ThrowIfNull(rows);
-        using var writer = AvroWriter<T>.Create(stream, options);
+        using var writer = AvroWriter<T>.Create(stream, options, leaveOpen: true);
         try
         {
             writer.WriteRows(rows);
@@ -285,7 +296,7 @@ public sealed class AvroWriter : IAsyncDisposable, IDisposable
         AvroWriteOptions? options = null, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(rows);
-        var writer = AvroWriter<T>.Create(stream, options);
+        var writer = AvroWriter<T>.Create(stream, options, leaveOpen: true);
         await using var writerDisposal = writer.ConfigureAwait(false);
         try
         {
@@ -492,7 +503,7 @@ public sealed class AvroWriter : IAsyncDisposable, IDisposable
         finally
         {
             Release();
-            if (!_options.LeaveOpen) _stream.Dispose();
+            if (!_leaveOpen) _stream.Dispose();
         }
     }
 
@@ -507,7 +518,7 @@ public sealed class AvroWriter : IAsyncDisposable, IDisposable
         finally
         {
             Release();
-            if (!_options.LeaveOpen) await _stream.DisposeAsync().ConfigureAwait(false);
+            if (!_leaveOpen) await _stream.DisposeAsync().ConfigureAwait(false);
         }
     }
 }

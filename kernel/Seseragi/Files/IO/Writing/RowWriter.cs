@@ -26,7 +26,7 @@ internal interface IRowEncoder<TCell>
 /// <param name="MaxDegreeOfParallelism">How many pieces are encoded at once, in all (a small batch the caller encodes inline aside).</param>
 /// <param name="Ownership">Who owns the batches written.</param>
 /// <param name="Compression">The pieces' compression.</param>
-/// <param name="CompressionLevel">The compression level (the codec's default when null).</param>
+/// <param name="CompressionLevel">The compression level (0 without compression).</param>
 /// <param name="PieceBytes">The encoded bytes a piece aims at.</param>
 /// <param name="InFlightBytes">The bytes of encoded pieces on their way at most (one batch goes beyond alone).</param>
 /// <param name="RowBytes">The first guess of a row's encoded bytes (pieces are sized by it until rows are measured).</param>
@@ -41,7 +41,7 @@ internal interface IRowEncoder<TCell>
 /// Null: the writer's own MaxDegreeOfParallelism threads.
 /// </param>
 internal readonly record struct RowWriterSettings(
-    string Format, int MaxDegreeOfParallelism, BatchOwnership Ownership, PieceCompression Compression, int? CompressionLevel,
+    string Format, int MaxDegreeOfParallelism, BatchOwnership Ownership, PieceCompression Compression, int CompressionLevel,
     int PieceBytes, long InFlightBytes, double RowBytes, int Window, long WindowBytes = 0, EncodeBudget? Budget = null);
 
 /// <summary>

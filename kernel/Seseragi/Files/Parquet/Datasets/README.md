@@ -16,7 +16,7 @@ file's batches against the dataset's, kept footers, how far readers read ahead, 
 | `FileProjection.cs` | `FileProjection`: a file's schema elements (and stored Arrow schema) renamed to the dataset's names, once per file shape, so that everything after works by the dataset's names |
 | `FieldIdProjection.cs` | `FieldIdProjection`: fields matched by field id at every depth, files without ids through the name mapping |
 | `NameProjection.cs` | `NameProjection`: fields matched by name ignoring case (`CaseInsensitiveNames`) |
-| `ParquetDatasetWriter.cs` | `ParquetDatasetWriter`, `ParquetDatasetWriteOptions`, `ParquetWrittenFile`: record batches written as files, partitioned; in one call `Write` / `WriteAsync` (batches) and `WriteRows<T>` / `WriteRowsAsync<T>` (rows) |
+| `ParquetDatasetWriter.cs` | `ParquetDatasetWriter`, `ParquetWrittenFile`: record batches written as files, partitioned; in one call `Write` / `WriteAsync` (batches) and `WriteRows<T>` / `WriteRowsAsync<T>` (rows) |
 | `ParquetDatasetWriterOfT.cs` | `ParquetDatasetWriter<T>`: rows of a type written as a dataset |
 | `ParquetFileFormat.cs` | The Parquet file format of a dataset write (`DatasetFileFormat`): a `ParquetWriter` per file, files side by side sharing one write plan and budget, a file written alone taking batches of its own |
 
@@ -82,11 +82,11 @@ file's batches against the dataset's, kept footers, how far readers read ahead, 
 ## Writing
 
 * **Files** under a path (a directory, or a prefix of a store), written by `ParquetWriter` with the options of
-  `ParquetDatasetWriteOptions.Writer` (compression, row groups, encodings, statistics, metadata); Hive partitions by
+  `ParquetWriteOptions` (compression, row groups, encodings, statistics, metadata); Hive partitions by
   `PartitionBy`; files cut by rows and size, named apart from any other write's, published whole. Files there already
   are refused, kept or replaced (`ExistingData`); a failed write deletes what it published. The result lists each file
   with its partition's values, rows, size and footer (`ParquetWrittenFile`).
-* **Record batches.** The batches stay the caller's (`Writer.BatchOwnership` must stay `Caller`). Files written side by
+* **Record batches.** The batches stay the caller's. Files written side by
   side (the partitions' files) share one write plan and one budget of threads and encode the caller's rows at once; a
   file written alone, not cut by size, takes its rows as batches of its own over the caller's memory and encodes
   several row groups side by side. A declared sort order keeps only the keys on columns the files hold (partition

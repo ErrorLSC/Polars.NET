@@ -73,7 +73,6 @@ public class ParquetDictionaryPageTests
             Compression = NoCompression.Instance,
             DataPageRows = 100,
             Dictionary = dictionaryPages,
-            LeaveOpen = true,
         });
         stream.Position = 0;
 

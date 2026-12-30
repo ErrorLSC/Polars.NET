@@ -31,15 +31,13 @@ internal sealed class IpcFileFormat(IpcWriteOptions options) : DatasetFileFormat
         _schema = schema;
         _options = options with
         {
-            LeaveOpen = true,
-            BatchOwnership = BatchOwnership.Caller,
             MaxDegreeOfParallelism = sideBySide ? 1 : threads,
         };
         _gather = ArrowBatchAppender.Supports(schema);
     }
 
     public override DatasetFileWriter Open(Stream stream) =>
-        new Writer(IpcWriter.Create(stream, _schema!, _options), _gather ? new ArrowBatchAppender(_schema!) : null);
+        new Writer(IpcWriter.Create(stream, _schema!, _options, leaveOpen: true), _gather ? new ArrowBatchAppender(_schema!) : null);
 
     /// <summary>A file's writer; <paramref name="pending"/> gathers short runs (null where the schema has a type it cannot copy: runs then go as they are).</summary>
     private sealed class Writer(IpcWriter writer, ArrowBatchAppender? pending) : DatasetFileWriter

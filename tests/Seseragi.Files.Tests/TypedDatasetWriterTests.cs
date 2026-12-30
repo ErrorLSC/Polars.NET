@@ -20,21 +20,17 @@ public sealed class TypedDatasetWriterTests : IDisposable
 
     public static TheoryData<string> Formats => ["parquet", "ipc", "ipcstream"];
 
-    private static DatasetWriteOptions Options(string format) => format switch
-    {
-        "parquet" => new ParquetDatasetWriteOptions(),
-        "ipc" => new IpcDatasetWriteOptions(),
-        _ => new IpcDatasetWriteOptions { Writer = new IpcWriteOptions { Format = IpcFormat.Stream } },
-    };
+    /// <summary>How a format's Arrow IPC files are written.</summary>
+    private static IpcWriteOptions Ipc(string format) => new() { Format = format == "ipc" ? IpcFormat.File : IpcFormat.Stream };
 
     private static DatasetWriteResult<DatasetWrittenFile> WriteRows<T>(string format, string path, IEnumerable<T> rows, DatasetWriteOptions options)
     {
         if (format == "parquet")
         {
-            DatasetWriteResult<ParquetWrittenFile> written = ParquetDatasetWriter.WriteRows(path, rows, (ParquetDatasetWriteOptions)options);
+            DatasetWriteResult<ParquetWrittenFile> written = ParquetDatasetWriter.WriteRows(path, rows, dataset: options);
             return new DatasetWriteResult<DatasetWrittenFile>(written.WriteId, written.Files);
         }
-        return IpcDatasetWriter.WriteRows(path, rows, (IpcDatasetWriteOptions)options);
+        return IpcDatasetWriter.WriteRows(path, rows, Ipc(format), options);
     }
 
     private static List<T> ReadList<T>(string format, string path, Schema? partitions) => format == "parquet"
@@ -45,10 +41,10 @@ public sealed class TypedDatasetWriterTests : IDisposable
     {
         if (format == "parquet")
         {
-            using var parquet = ParquetDatasetWriter<T>.Create(path, (ParquetDatasetWriteOptions)options with { ExistingData = ExistingData.Append });
+            using var parquet = ParquetDatasetWriter<T>.Create(path, dataset: options with { ExistingData = ExistingData.Append });
             return parquet.PartitionSchema;
         }
-        using var ipc = IpcDatasetWriter<T>.Create(path, (IpcDatasetWriteOptions)options with { ExistingData = ExistingData.Append });
+        using var ipc = IpcDatasetWriter<T>.Create(path, Ipc(format), options with { ExistingData = ExistingData.Append });
         return ipc.PartitionSchema;
     }
 
@@ -82,7 +78,7 @@ public sealed class TypedDatasetWriterTests : IDisposable
     {
         Deal[] trades = Deals(3 * 16_384 + 123);
         string path = Path.Combine(_root, "flat");
-        DatasetWriteResult<DatasetWrittenFile> written = WriteRows(format, path, trades, Options(format) with { MaxRowsPerFile = 20_000 });
+        DatasetWriteResult<DatasetWrittenFile> written = WriteRows(format, path, trades, new DatasetWriteOptions { MaxRowsPerFile = 20_000 });
         Assert.Equal(3, written.Files.Count);
         Assert.Equal(trades.Length, written.Files.Sum(f => f.Rows));
         Assert.Equal(Texts(trades), Texts(ReadList<Deal>(format, path, null)));
@@ -94,7 +90,7 @@ public sealed class TypedDatasetWriterTests : IDisposable
     {
         Deal[] trades = Deals(40_000);
         string path = Path.Combine(_root, "parts");
-        DatasetWriteOptions options = Options(format) with { PartitionBy = [nameof(Deal.Desk), nameof(Deal.Year)] };
+        DatasetWriteOptions options = new DatasetWriteOptions { PartitionBy = [nameof(Deal.Desk), nameof(Deal.Year)] };
         DatasetWriteResult<DatasetWrittenFile> written = WriteRows(format, path, trades, options);
         Assert.Equal(12, written.Files.Count);
         Assert.Contains(written.Files, f => f.Path.Replace('\\', '/').Contains("/Desk=London/Year=2021/"));
@@ -136,7 +132,7 @@ public sealed class TypedDatasetWriterTests : IDisposable
         {
             KeyRow<TKey>[] rows = [.. Enumerable.Range(0, 30).Select(i => new KeyRow<TKey>(i, keys[i % keys.Length]))];
             string path = Path.Combine(_root, $"keys-{typeof(TKey).Name}-{Nullable.GetUnderlyingType(typeof(TKey))?.Name}");
-            DatasetWriteOptions options = Options(format) with { PartitionBy = ["K"] };
+            DatasetWriteOptions options = new DatasetWriteOptions { PartitionBy = ["K"] };
             WriteRows(format, path, rows, options);
             Assert.Equal(keys.Distinct().Count(), Directory.GetDirectories(path).Length);
             Schema partitions = PartitionSchema<KeyRow<TKey>>(format, path, options)!;
@@ -154,21 +150,21 @@ public sealed class TypedDatasetWriterTests : IDisposable
         foreach (string way in ways)
         {
             string path = Path.Combine(_root, way);
-            DatasetWriteOptions options = Options(format) with
+            DatasetWriteOptions options = new DatasetWriteOptions
             {
                 PartitionBy = [nameof(Deal.Year)],
                 FileName = static n => $"f-{n.Index}{n.Extension}",
-                MaxDegreeOfParallelism = way == "array1" ? 1 : 4,
             };
+            int threads = way == "array1" ? 1 : 4;
             if (format == "parquet")
             {
-                await using var writer = await ParquetDatasetWriter<Deal>.CreateAsync(path, (ParquetDatasetWriteOptions)options);
+                await using var writer = await ParquetDatasetWriter<Deal>.CreateAsync(path, new() { MaxDegreeOfParallelism = threads }, options);
                 await Feed(way, writer.WriteRows, writer.WriteRow, writer.WriteRowsAsync, writer.WriteRowsAsync);
                 await writer.CompleteAsync();
             }
             else
             {
-                await using var writer = await IpcDatasetWriter<Deal>.CreateAsync(path, (IpcDatasetWriteOptions)options);
+                await using var writer = await IpcDatasetWriter<Deal>.CreateAsync(path, Ipc(format) with { MaxDegreeOfParallelism = threads }, options);
                 await Feed(way, writer.WriteRows, writer.WriteRow, writer.WriteRowsAsync, writer.WriteRowsAsync);
                 Assert.Equal(trades.Length, writer.RowCount);
                 await writer.CompleteAsync();
@@ -236,10 +232,10 @@ public sealed class TypedDatasetWriterTests : IDisposable
             Deal[] trades = Deals(5 * 16_384);
             trades[^100] = trades[^100] with { Price = decimal.MaxValue }; // beyond decimal(38, 18)
             string path = Path.Combine(_root, $"refused-{way}");
-            DatasetWriteOptions options = Options(format) with { MaxRowsPerFile = 10_000, PartitionBy = [nameof(Deal.Year)] };
+            DatasetWriteOptions options = new DatasetWriteOptions { MaxRowsPerFile = 10_000, PartitionBy = [nameof(Deal.Year)] };
             using IDisposable writer = format == "parquet"
-                ? ParquetDatasetWriter<Deal>.Create(path, (ParquetDatasetWriteOptions)options)
-                : IpcDatasetWriter<Deal>.Create(path, (IpcDatasetWriteOptions)options);
+                ? ParquetDatasetWriter<Deal>.Create(path, dataset: options)
+                : IpcDatasetWriter<Deal>.Create(path, Ipc(format), options);
             Action<IEnumerable<Deal>> write = writer switch
             {
                 ParquetDatasetWriter<Deal> p => way == "array" ? p.WriteRows : rows => { foreach (Deal t in rows) p.WriteRow(t); },
@@ -259,8 +255,8 @@ public sealed class TypedDatasetWriterTests : IDisposable
         Deal[] trades = Deals(4 * 16_384);
         trades[^1] = trades[^1] with { Price = decimal.MaxValue };
         var store = new UndeletableStore(new LocalFileStore(_root), "part-00000");
-        var options = new ParquetDatasetWriteOptions { Store = store, MaxRowsPerFile = 10_000 };
-        var left = Assert.Throws<DatasetWriteException>(() => ParquetDatasetWriter.WriteRows("left", trades, options));
+        var options = new DatasetWriteOptions { Store = store, MaxRowsPerFile = 10_000 };
+        var left = Assert.Throws<DatasetWriteException>(() => ParquetDatasetWriter.WriteRows("left", trades, dataset: options));
         Assert.NotNull(left.InnerException);
         Assert.IsNotType<DatasetWriteException>(left.InnerException);
         Assert.Contains("part-00000", Assert.Single(left.Remaining));
@@ -274,7 +270,7 @@ public sealed class TypedDatasetWriterTests : IDisposable
         Deal[] trades = Deals(100);
         if (format == "parquet")
         {
-            using var writer = ParquetDatasetWriter<Deal>.Create(path, (ParquetDatasetWriteOptions)Options(format));
+            using var writer = ParquetDatasetWriter<Deal>.Create(path);
             writer.WriteRows(trades[..50]);
             Assert.Throws<ArgumentException>(() => writer.WriteRow(null!));
             writer.WriteRows(trades[50..]);
@@ -282,7 +278,7 @@ public sealed class TypedDatasetWriterTests : IDisposable
         }
         else
         {
-            using var writer = IpcDatasetWriter<Deal>.Create(path, (IpcDatasetWriteOptions)Options(format));
+            using var writer = IpcDatasetWriter<Deal>.Create(path, Ipc(format));
             writer.WriteRows(trades[..50]);
             Assert.Throws<ArgumentException>(() => writer.WriteRow(null!));
             writer.WriteRows(trades[50..]);
@@ -309,18 +305,18 @@ public sealed class TypedDatasetWriterTests : IDisposable
                 if (t.Id % 20_000 == 0) await Task.Yield();
             }
         }
-        DatasetWriteOptions options = Options(format) with { PartitionBy = [nameof(Deal.Year)] };
+        DatasetWriteOptions options = new DatasetWriteOptions { PartitionBy = [nameof(Deal.Year)] };
         long taken, written;
         if (format == "parquet")
         {
-            await using var writer = await ParquetDatasetWriter<Deal>.CreateAsync(path, (ParquetDatasetWriteOptions)options);
+            await using var writer = await ParquetDatasetWriter<Deal>.CreateAsync(path, dataset: options);
             await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await writer.WriteRowsAsync(Rows(), cancel.Token));
             taken = writer.RowCount;
             written = (await writer.CompleteAsync()).Files.Sum(f => f.Rows);
         }
         else
         {
-            await using var writer = await IpcDatasetWriter<Deal>.CreateAsync(path, (IpcDatasetWriteOptions)options);
+            await using var writer = await IpcDatasetWriter<Deal>.CreateAsync(path, Ipc(format), options);
             await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await writer.WriteRowsAsync(Rows(), cancel.Token));
             taken = writer.RowCount;
             written = (await writer.CompleteAsync()).Files.Sum(f => f.Rows);
@@ -333,13 +329,13 @@ public sealed class TypedDatasetWriterTests : IDisposable
         string array = Path.Combine(_root, "cancelled-array");
         if (format == "parquet")
         {
-            await using var writer = await ParquetDatasetWriter<Deal>.CreateAsync(array, (ParquetDatasetWriteOptions)options);
+            await using var writer = await ParquetDatasetWriter<Deal>.CreateAsync(array, dataset: options);
             try { await writer.WriteRowsAsync(trades, cancel.Token); } catch (OperationCanceledException) { }
             (taken, written) = (writer.RowCount, (await writer.CompleteAsync()).Files.Sum(f => f.Rows));
         }
         else
         {
-            await using var writer = await IpcDatasetWriter<Deal>.CreateAsync(array, (IpcDatasetWriteOptions)options);
+            await using var writer = await IpcDatasetWriter<Deal>.CreateAsync(array, Ipc(format), options);
             try { await writer.WriteRowsAsync(trades, cancel.Token); } catch (OperationCanceledException) { }
             (taken, written) = (writer.RowCount, (await writer.CompleteAsync()).Files.Sum(f => f.Rows));
         }
@@ -353,16 +349,16 @@ public sealed class TypedDatasetWriterTests : IDisposable
         foreach (bool abort in (bool[])[false, true])
         {
             string path = Path.Combine(_root, $"given-up-{abort}");
-            DatasetWriteOptions options = Options(format) with { MaxRowsPerFile = 1000 };
+            DatasetWriteOptions options = new DatasetWriteOptions { MaxRowsPerFile = 1000 };
             if (format == "parquet")
             {
-                using var writer = ParquetDatasetWriter<Deal>.Create(path, (ParquetDatasetWriteOptions)options);
+                using var writer = ParquetDatasetWriter<Deal>.Create(path, dataset: options);
                 writer.WriteRows(Deals(40_000));
                 if (abort) writer.Abort();
             }
             else
             {
-                using var writer = IpcDatasetWriter<Deal>.Create(path, (IpcDatasetWriteOptions)options);
+                using var writer = IpcDatasetWriter<Deal>.Create(path, Ipc(format), options);
                 writer.WriteRows(Deals(40_000));
                 if (abort) writer.Abort();
             }
@@ -377,13 +373,13 @@ public sealed class TypedDatasetWriterTests : IDisposable
     {
         Deal[] trades = Deals(200_000);
         string sized = Path.Combine(_root, "sized");
-        DatasetWriteResult<DatasetWrittenFile> cut = WriteRows(format, sized, trades, Options(format) with { ApproxBytesPerFile = 2L << 20 });
+        DatasetWriteResult<DatasetWrittenFile> cut = WriteRows(format, sized, trades, new DatasetWriteOptions { ApproxBytesPerFile = 2L << 20 });
         Assert.True(cut.Files.Count >= 3, $"{cut.Files.Count} files");
         Assert.All(cut.Files.SkipLast(1), f => Assert.InRange(f.Bytes, 1L << 20, 3L << 20));
         Assert.Equal(Texts(trades), Texts(ReadList<Deal>(format, sized, null)));
 
         string path = Path.Combine(_root, "existing");
-        DatasetWriteOptions options = Options(format) with { PartitionBy = [nameof(Deal.Year)] };
+        DatasetWriteOptions options = new DatasetWriteOptions { PartitionBy = [nameof(Deal.Year)] };
         Deal[] first = trades[..1000], second = [.. trades[1000..2000].Where(t => t.Year == 2021)];
         WriteRows(format, path, first, options);
         Assert.Throws<IOException>(() => WriteRows(format, path, second, options)); // ExistingData.Error
@@ -399,10 +395,10 @@ public sealed class TypedDatasetWriterTests : IDisposable
     public void PartitionColumns_AreChecked()
     {
         string path = Path.Combine(_root, "bad");
-        Assert.Throws<ArgumentException>(() => ParquetDatasetWriter<Ticketed>.Create(path, new ParquetDatasetWriteOptions { PartitionBy = ["Missing"] }));
+        Assert.Throws<ArgumentException>(() => ParquetDatasetWriter<Ticketed>.Create(path, dataset: new() { PartitionBy = ["Missing"] }));
         // A Guid is bytes to the layout: a path cannot hold it.
-        Assert.Throws<ArgumentException>(() => ParquetDatasetWriter<Ticketed>.Create(path, new ParquetDatasetWriteOptions { PartitionBy = [nameof(Ticketed.Key)] }));
-        Assert.Throws<ArgumentException>(() => IpcDatasetWriter<Ticketed>.Create(path, new IpcDatasetWriteOptions { PartitionBy = [nameof(Ticketed.Lots)] }));
+        Assert.Throws<ArgumentException>(() => ParquetDatasetWriter<Ticketed>.Create(path, dataset: new() { PartitionBy = [nameof(Ticketed.Key)] }));
+        Assert.Throws<ArgumentException>(() => IpcDatasetWriter<Ticketed>.Create(path, dataset: new() { PartitionBy = [nameof(Ticketed.Lots)] }));
         Assert.False(Directory.Exists(path));
         using var unpartitioned = ParquetDatasetWriter<Ticketed>.Create(path);
         Assert.Null(unpartitioned.PartitionSchema);
@@ -412,7 +408,7 @@ public sealed class TypedDatasetWriterTests : IDisposable
     public void Dictionaries_AreParquetMaps()
     {
         string path = Path.Combine(_root, "maps");
-        DatasetWriteResult<ParquetWrittenFile> written = ParquetDatasetWriter.WriteRows(path, Deals(100), new ParquetDatasetWriteOptions());
+        DatasetWriteResult<ParquetWrittenFile> written = ParquetDatasetWriter.WriteRows(path, Deals(100));
         using ParquetFile file = ParquetFile.Open(Assert.Single(written.Files).Path);
         Assert.Equal(["Tags"], file.Metadata.Thrift!.Schema.Where(e => e.LogicalType?.Kind == LogicalTypeKind.Map).Select(e => e.Name));
     }

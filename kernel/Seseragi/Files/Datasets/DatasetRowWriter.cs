@@ -11,7 +11,7 @@ namespace Kaminari.Seseragi.Files;
 /// …), writing the rows as that format's <see cref="DatasetWriter{TFile}"/> writes record batches. The rows are gathered
 /// into batches in native memory, each written and freed; the files depend on the rows alone, not on how they were passed
 /// nor on the threads. The rows of an array or a <see cref="List{T}"/> are turned into batches on up to
-/// <see cref="DatasetWriteOptions.MaxDegreeOfParallelism"/> threads at once; rows given one by one or by a lazy sequence
+/// the file options' <c>MaxDegreeOfParallelism</c> threads at once; rows given one by one or by a lazy sequence
 /// are read as they come, on the caller's thread. One thread at a time.
 /// </summary>
 /// <remarks>
@@ -31,12 +31,13 @@ public abstract class DatasetRowWriter<[RowType, DynamicallyAccessedMembers(Dyna
 
     /// <param name="writing">The dataset write.</param>
     /// <param name="options">Its options.</param>
+    /// <param name="threads">The most threads that make batches.</param>
     /// <param name="format">The format's name, for messages.</param>
     /// <param name="batchRows">The rows of a batch.</param>
-    private protected DatasetRowWriter(DatasetWriting<TFile> writing, DatasetWriteOptions options, string format, int batchRows)
+    private protected DatasetRowWriter(DatasetWriting<TFile> writing, DatasetWriteOptions options, int threads, string format, int batchRows)
     {
         _writing = writing;
-        _rows = new DatasetRows<T, TFile>(writing, options, format, batchRows);
+        _rows = new DatasetRows<T, TFile>(writing, options, threads, format, batchRows);
     }
 
     /// <summary>The Arrow schema the rows are written with.</summary>

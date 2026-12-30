@@ -71,17 +71,17 @@ public class IpcWriterTests
         var schema = new Schema([new Field("i", Int64Type.Default, true), new Field("d", DoubleType.Default, true)], null);
         var options = new IpcWriteOptions
         {
-            Format = IpcFormat.File, Compression = new ZstandardCompression(), MaxDegreeOfParallelism = 4, BatchOwnership = ownership,
-            StreamBodyFrom = 64 << 10, LeaveOpen = true,
+            Format = IpcFormat.File, Compression = new ZstandardCompression(), MaxDegreeOfParallelism = 4,
+            StreamBodyFrom = 64 << 10,
         };
         using var one = new MemoryStream();
-        using (IpcWriter writer = IpcWriter.Create(one, schema, options))
+        using (IpcWriter writer = IpcWriter.Create(one, schema, options, leaveOpen: true, ownership: ownership))
         {
             for (int b = 0; b < 10; b++) await Write(writer, b, async: false);
             writer.Complete();
         }
         using var both = new MemoryStream();
-        using (IpcWriter writer = IpcWriter.Create(both, schema, options))
+        using (IpcWriter writer = IpcWriter.Create(both, schema, options, leaveOpen: true, ownership: ownership))
         {
             for (int b = 0; b < 10; b++) await Write(writer, b, async: (b + firstAsync) % 2 == 1);
             if (firstAsync == 1) await writer.CompleteAsync();
@@ -122,7 +122,7 @@ public class IpcWriterTests
         {
             using IpcFile file = IpcFile.Open(path);
             using IpcReader reader = file.OpenReader();
-            using IpcWriter writer = IpcWriter.Create(output, reader.Schema, options with { LeaveOpen = true });
+            using IpcWriter writer = IpcWriter.Create(output, reader.Schema, options, leaveOpen: true);
             foreach (RecordBatch batch in reader.ReadBatches())
             {
                 using (batch) WriteOne(writer, batch, change);
@@ -131,7 +131,7 @@ public class IpcWriterTests
         else
         {
             using IpcStreamReader reader = IpcStreamReader.Open(File.OpenRead(path));
-            using IpcWriter writer = IpcWriter.Create(output, reader.Schema, options with { LeaveOpen = true });
+            using IpcWriter writer = IpcWriter.Create(output, reader.Schema, options, leaveOpen: true);
             foreach (RecordBatch batch in reader.ReadBatches())
             {
                 using (batch) WriteOne(writer, batch, change);
@@ -308,7 +308,7 @@ public class IpcWriterTests
         foreach (IIpcCompression codec in (IIpcCompression[])[NoCompression.Instance, Lz4FrameCompression.Instance])
         {
             using var memory = new MemoryStream();
-            IpcWriter.Write(memory, schema, [slice], new IpcWriteOptions { Compression = codec, LeaveOpen = true });
+            IpcWriter.Write(memory, schema, [slice], new IpcWriteOptions { Compression = codec });
             Assert.True(memory.Length < 16 << 10, $"{memory.Length} bytes written for {Take} rows");
             using IpcFile file = IpcFile.Open(memory.ToArray());
             using IpcReader reader = file.OpenReader(new IpcReadOptions { ValidateUtf8 = true });
@@ -370,7 +370,7 @@ public class IpcWriterTests
         var type = new DictionaryType(Int32Type.Default, StringViewType.Default, false);
         var schema = new Schema([new Field("d", type, true)], null);
         using var memory = new MemoryStream();
-        using (IpcWriter writer = IpcWriter.Create(memory, schema, new IpcWriteOptions { Format = IpcFormat.Stream, LeaveOpen = true }))
+        using (IpcWriter writer = IpcWriter.Create(memory, schema, new IpcWriteOptions { Format = IpcFormat.Stream }, leaveOpen: true))
         {
             foreach (var (values, reversed, _) in steps)
             {
@@ -447,7 +447,7 @@ public class IpcWriterTests
         }
 
         using var memory = new MemoryStream();
-        using (IpcWriter writer = IpcWriter.Create(memory, schema, new IpcWriteOptions { Format = IpcFormat.Stream, LeaveOpen = true }))
+        using (IpcWriter writer = IpcWriter.Create(memory, schema, new IpcWriteOptions { Format = IpcFormat.Stream }, leaveOpen: true))
         {
             foreach (var (values, _) in steps) writer.Write(Batch(values));
         }
@@ -459,7 +459,7 @@ public class IpcWriterTests
 
         // The file format: the same deltas, then the change refused.
         using var file = new MemoryStream();
-        using IpcWriter fileWriter = IpcWriter.Create(file, schema, new IpcWriteOptions { LeaveOpen = true });
+        using IpcWriter fileWriter = IpcWriter.Create(file, schema, leaveOpen: true);
         foreach (var (values, _) in steps.Take(64)) fileWriter.Write(Batch(values));
         Assert.Contains("allows no replacement", Assert.Throws<InvalidOperationException>(() => fileWriter.Write(Batch(steps[64].Values))).Message);
     }
@@ -607,7 +607,7 @@ public class IpcWriterTests
     {
         using IpcFile source = IpcFile.Open(Path.Combine(IpcValueTests.Root, "pyarrow/metadata.arrow"));
         var output = new MemoryStream();
-        using (IpcWriter writer = IpcWriter.Create(output, source.Schema, new IpcWriteOptions { LeaveOpen = true, FileMetadata = new Dictionary<string, string> { ["file:k"] = "file v" } }))
+        using (IpcWriter writer = IpcWriter.Create(output, source.Schema, new IpcWriteOptions { Metadata = new Dictionary<string, string> { ["file:k"] = "file v" } }, leaveOpen: true))
         {
             for (int i = 0; i < source.BatchCount; i++)
             {
@@ -631,11 +631,11 @@ public class IpcWriterTests
         using var batch = new RecordBatch(schema, [new Int32Array.Builder().Append(1).Append(2).Build()], 2);
         // No batch: a valid file of no batches.
         var empty = new MemoryStream();
-        using (IpcWriter.Create(empty, schema, new IpcWriteOptions { LeaveOpen = true })) { }
+        using (IpcWriter.Create(empty, schema, leaveOpen: true)) { }
         using (IpcFile file = IpcFile.Open(empty.ToArray())) Assert.Equal(0, file.BatchCount);
         // Aborted: no footer.
         var aborted = new MemoryStream();
-        using (IpcWriter writer = IpcWriter.Create(aborted, schema, new IpcWriteOptions { LeaveOpen = true }))
+        using (IpcWriter writer = IpcWriter.Create(aborted, schema, leaveOpen: true))
         {
             writer.Write(batch);
             writer.Abort();
@@ -644,7 +644,7 @@ public class IpcWriterTests
         Assert.Throws<IpcFormatException>(() => IpcFile.Open(aborted.ToArray()));
         // A batch of another schema is refused and leaves the output valid.
         var output = new MemoryStream();
-        using (IpcWriter writer = IpcWriter.Create(output, schema, new IpcWriteOptions { LeaveOpen = true }))
+        using (IpcWriter writer = IpcWriter.Create(output, schema, leaveOpen: true))
         {
             writer.Write(batch);
             var other = new Schema([new Field("a", StringType.Default, true)], null);
@@ -655,6 +655,6 @@ public class IpcWriterTests
         }
         using (IpcFile file = IpcFile.Open(output.ToArray())) Assert.Equal(2, file.BatchCount);
         Assert.Throws<ArgumentException>(() => IpcWriter.Create(new MemoryStream(), schema,
-            new IpcWriteOptions { Format = IpcFormat.Stream, FileMetadata = new Dictionary<string, string>() }));
+            new IpcWriteOptions { Format = IpcFormat.Stream, Metadata = new Dictionary<string, string>() }));
     }
 }

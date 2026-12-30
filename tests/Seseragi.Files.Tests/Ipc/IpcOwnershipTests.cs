@@ -19,10 +19,10 @@ public class IpcOwnershipTests
     public static TheoryData<string> Files => [.. IpcWriterTests.Names];
 
     /// <summary>Writes a corpus file's batches again: handed over (Writer), or disposed by us after each Write (Caller).</summary>
-    internal static byte[] Rewrite(string name, IpcWriteOptions options)
+    internal static byte[] Rewrite(string name, IpcWriteOptions options, BatchOwnership ownership = BatchOwnership.Caller)
     {
         var output = new MemoryStream();
-        bool owned = options.BatchOwnership == BatchOwnership.Writer;
+        bool owned = ownership == BatchOwnership.Writer;
         IEnumerable<RecordBatch> batches;
         Schema schema;
         IDisposable source;
@@ -38,7 +38,7 @@ public class IpcOwnershipTests
             (schema, batches, source) = (reader.Schema, reader.ReadBatches(), reader);
         }
         using (source)
-        using (IpcWriter writer = IpcWriter.Create(output, schema, options with { LeaveOpen = true }))
+        using (IpcWriter writer = IpcWriter.Create(output, schema, options, leaveOpen: true, ownership: ownership))
         {
             foreach (RecordBatch batch in batches)
             {
@@ -75,12 +75,12 @@ public class IpcOwnershipTests
             byte[] expected = Rewrite(name, options with { MaxDegreeOfParallelism = 1 });
             foreach (IpcWriteOptions owned in (IpcWriteOptions[])
                 [
-                    options with { BatchOwnership = BatchOwnership.Writer, MaxDegreeOfParallelism = 1 },
-                    options with { BatchOwnership = BatchOwnership.Writer, MaxDegreeOfParallelism = 16 },
-                    options with { BatchOwnership = BatchOwnership.Writer, MaxDegreeOfParallelism = 16, InFlightBytes = 1 }, // one batch at a time
+                    options with { MaxDegreeOfParallelism = 1 },
+                    options with { MaxDegreeOfParallelism = 16 },
+                    options with { MaxDegreeOfParallelism = 16, InFlightBytes = 1 }, // one batch at a time
                 ])
             {
-                Assert.Equal(expected, Rewrite(name, owned));
+                Assert.Equal(expected, Rewrite(name, owned, BatchOwnership.Writer));
             }
         }
     }
@@ -105,14 +105,14 @@ public class IpcOwnershipTests
     [Fact]
     public void BatchesTaken_AreFreedOnceWritten_AndOnEveryFailure()
     {
-        var options = new IpcWriteOptions { BatchOwnership = BatchOwnership.Writer, Compression = Lz4FrameCompression.Instance, MaxDegreeOfParallelism = 4 };
+        var options = new IpcWriteOptions { Compression = Lz4FrameCompression.Instance, MaxDegreeOfParallelism = 4 };
 
         // Written: freed by Complete at the latest.
         var (schema, batches) = Batches(6);
         NativeMemoryOwner[] owners = [.. batches.Select(b => Owner(b.Column(0)))];
         using (var memory = new MemoryStream())
         {
-            using (IpcWriter writer = IpcWriter.Create(memory, schema, options with { LeaveOpen = true }))
+            using (IpcWriter writer = IpcWriter.Create(memory, schema, options, leaveOpen: true, ownership: BatchOwnership.Writer))
             {
                 foreach (RecordBatch batch in batches) writer.Write(batch);
                 writer.Complete();
@@ -126,7 +126,7 @@ public class IpcOwnershipTests
         (schema, batches) = Batches(2);
         owners = [.. batches.Select(b => Owner(b.Column(0)))];
         var other = new Schema([new Field("x", Int32Type.Default, false), new Field("y", Int32Type.Default, false)], null);
-        using (IpcWriter writer = IpcWriter.Create(new MemoryStream(), other, options))
+        using (IpcWriter writer = IpcWriter.Create(new MemoryStream(), other, options, ownership: BatchOwnership.Writer))
         {
             Assert.Throws<ArgumentException>(() => writer.Write(batches[0]));
             Assert.True(owners[0].IsFreed);
@@ -136,7 +136,7 @@ public class IpcOwnershipTests
         // A stream failing: every batch taken is freed by Dispose, written or not.
         (schema, batches) = Batches(8);
         owners = [.. batches.Select(b => Owner(b.Column(0)))];
-        var writerOfFailing = IpcWriter.Create(new FailingStream(2048), schema, options);
+        var writerOfFailing = IpcWriter.Create(new FailingStream(2048), schema, options, ownership: BatchOwnership.Writer);
         int handed = 0; // a Write that throws has taken its batch; those after it stay ours
         Exception? error = Record.Exception(() =>
         {
@@ -157,7 +157,7 @@ public class IpcOwnershipTests
         (schema, batches) = Batches(8);
         owners = [.. batches.Select(b => Owner(b.Column(0)))];
         var memoryOfAborted = new MemoryStream();
-        using (IpcWriter writer = IpcWriter.Create(memoryOfAborted, schema, options with { LeaveOpen = true }))
+        using (IpcWriter writer = IpcWriter.Create(memoryOfAborted, schema, options, leaveOpen: true, ownership: BatchOwnership.Writer))
         {
             foreach (RecordBatch batch in batches) writer.Write(batch);
             writer.Abort();
@@ -175,10 +175,10 @@ public class IpcOwnershipTests
     [InlineData(true)]
     public void AStreamFailingOnce_FaultsTheWriter(bool compressed)
     {
-        var options = new IpcWriteOptions { BatchOwnership = BatchOwnership.Writer, MaxDegreeOfParallelism = 4,
+        var options = new IpcWriteOptions { MaxDegreeOfParallelism = 4,
             Compression = compressed ? Lz4FrameCompression.Instance : NoCompression.Instance };
         var (schema, batches) = Batches(8);
-        var writer = IpcWriter.Create(new FailingStream(2048, once: true), schema, options);
+        var writer = IpcWriter.Create(new FailingStream(2048, once: true), schema, options, ownership: BatchOwnership.Writer);
         int handed = 0;
         Exception? error = Record.Exception(() =>
         {
@@ -203,7 +203,7 @@ public class IpcOwnershipTests
         byte[] Write(IpcWriteOptions options)
         {
             using var memory = new MemoryStream();
-            IpcWriter.WriteRows(memory, rows, options with { LeaveOpen = true });
+            IpcWriter.WriteRows(memory, rows, options);
             return memory.ToArray();
         }
         var lz4 = new IpcWriteOptions { Compression = Lz4FrameCompression.Instance };
