@@ -228,9 +228,12 @@ if (args[1] is "tpch" or "sql")
         using ParquetFile file = ParquetFile.Open(f);
         using ParquetReader reader = file.OpenReader();
         List<RecordBatch> batches = [.. reader.ReadBatches()];
+        // NONULL=1: the columns that hold no null are declared so, as a frame's of `int` members are.
+        Schema declared = Environment.GetEnvironmentVariable("NONULL") is null ? batches[0].Schema
+            : new([.. batches[0].Schema.FieldsList.Select((f, c) => new Field(f.Name, f.DataType, batches.Exists(b => Kaminari.Sazanami.Arrow.Compute.ArrowNulls.Count(b.Column(c)) > 0), f.Metadata))], null);
         // In the order its file says, if it says one, or in that of the columns ORDER names, those it has.
         (string, Kaminari.Sazanami.Ordering.SortKey)[] said = Environment.GetEnvironmentVariable("ORDER") is { } order ? [.. order.Split(',').Where(c => batches[0].Schema.GetFieldIndex(c) >= 0).Select(static c => (c, new Kaminari.Sazanami.Ordering.SortKey()))] : [.. Kaminari.Inazuma.Files.ParquetBatchSource.Open(f).RowOrder.Select(static o => (o.Column, new Kaminari.Sazanami.Ordering.SortKey(o.Descending, o.NullsLast.IsSome && !o.NullsLast.Value)))];
-        catalog.Register(Path.GetFileNameWithoutExtension(f), new MemoryBatchSource(Path.GetFileNameWithoutExtension(f), batches[0].Schema, batches, said));
+        catalog.Register(Path.GetFileNameWithoutExtension(f), new MemoryBatchSource(Path.GetFileNameWithoutExtension(f), declared, batches, said));
     }
     double sum = 0, logs = 0; int ran = 0;
     IEnumerable<(string Name, string Text)> queries = own ? File.ReadLines(Environment.GetEnvironmentVariable("QUERIES")).Where(static l => l.Trim().Length > 0).Select(static (l, i) => ($"q{i + 1:00} {(l.Length > 110 ? l[..110] + ".." : l)}", l))
@@ -1285,6 +1288,7 @@ sealed class Backend : IQueryBackend
     public bool SharesRepeatedSubplanItself(LogicalPlan subplan) => false;
     public bool RepeatsSubplans => true;
     public bool GroupsFasterByNumbers => true;
+    public bool CallsBack => false;
     public bool HasEnumType => false;
     public bool IsEngineType(Type declaring) => false;
     public FSharpOption<ILogicalTableSource> TryBindExternalSource(object value) => null;
