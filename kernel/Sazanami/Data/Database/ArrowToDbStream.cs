@@ -124,6 +124,7 @@ public sealed class ArrowToDbStream : DbDataReader
     }
 
     [UnconditionalSuppressMessage("Trimming", "IL2072", Justification = "A column's values are read as numbers, texts, dates and the like, or arrays of them, none of whose members is looked for.")]
+    [UnconditionalSuppressMessage("Trimming", "IL2067", Justification = "As above: a type said for a column is one of a value, too.")]
     private void InitializeAccessors()
     {
         DisposeAccessors();
