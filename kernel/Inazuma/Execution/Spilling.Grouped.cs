@@ -2,6 +2,7 @@ using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Spilling;
 using Kaminari.Sazanami.Blocks;
+using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Concurrency;
 using Kaminari.Sazanami.Expressions;
 using Kaminari.Sazanami.Grouping;
@@ -127,14 +128,57 @@ internal sealed class GroupedSpill(AggregateSink sink, PartitionedRuns runs, IRe
     /// <summary>The groups of a range of partitions; from any thread.</summary>
     public AggregateTable Made(int range)
     {
+        using var limited = NativeMemoryLedger.Limit(memory.End);
         var (low, high, bytes) = _ranges[range];
         (SpilledBatch Batch, int Start, int Length)[] batches = [.. runs.Of(low, high)];
         AggregateTable table = new(sink);
         try
         {
+            bool isLarge = threads > 1 && bytes >= LargerBy * memory.Lot(More * times, threads);
+            if (isLarge && times == 1 && AggregateTable.Shares(sink)) // (no coarser groups are made of these)
+            {
+                // (A table of all their values takes many times what the rows do in the file: without room for it they are counted by shares.)
+                if (bytes > 16 * memory.Lot(More * 32) || bytes * More * 2 > memory.Room / 2)
+                {
+                    PartitionedRows[] held = [.. parts.OfType<PartitionedRows>()];
+                    var ofRows = new AggregateTable?[held.Length];
+                    try
+                    {
+                        WorkGroup.For(0, held.Length, threads, p => held[p].AppendTo(ofRows[p] = new(sink), low, high));
+                        table.Dispose();
+                        return table = AggregateTable.ByValues(sink, [.. parts.OfType<AggregateTable>().Select(t => t.Range(low, high)), .. ofRows.Select(static t => (t!, 0, t!.Groups))], runs, batches, memory, More, threads);
+                    }
+                    finally
+                    {
+                        foreach (AggregateTable? some in ofRows) some?.Dispose();
+                    }
+                }
+                // A table for each part held, and for so many batches of the file.
+                int pieces = parts.Count + (batches.Length + BatchesAtOnce - 1) / BatchesAtOnce;
+                var tables = new AggregateTable?[pieces];
+                try
+                {
+                    WorkGroup.For(0, pieces, threads, p =>
+                    {
+                        AggregateTable some = tables[p] = new(sink);
+                        if (p < parts.Count) some.TakePart(parts[p], low, high);
+                        else Append(batches.AsSpan(((p - parts.Count) * BatchesAtOnce)..Math.Min(batches.Length, (p - parts.Count + 1) * BatchesAtOnce)), some);
+                    });
+                    List<AggregateTable> shared = [.. AggregateTable.Shared(sink, [.. tables.Select(static t => (t!, 0, t!.Groups))], threads)];
+                    table.Dispose();
+                    table = shared[0];
+                    shared.RemoveAt(0);
+                    table.TakeCounts(shared);
+                    return table;
+                }
+                finally
+                {
+                    foreach (AggregateTable? some in tables) some?.Dispose();
+                }
+            }
             foreach (IPartialGathering part in parts) table.TakePart(part, low, high);
             // More than a thread's part of the rows is of few groups, as a rule, or of one: several threads put them together then, each apart.
-            if (bytes < LargerBy * memory.Lot(More * times, threads)) Append(batches, table);
+            if (!isLarge) Append(batches, table);
             else
             {
                 int next = -1;
@@ -182,6 +226,9 @@ internal sealed class GroupedSpill(AggregateSink sink, PartitionedRuns runs, IRe
 
     /// <summary>How many times a thread's part of the rows a range has at least that several threads work on.</summary>
     private const int LargerBy = 4;
+
+    /// <summary>The batches of the file that become a table where the distinct values of a range are shared out.</summary>
+    private const int BatchesAtOnce = 8;
 
     private SharedRows? Lot(int range)
     {

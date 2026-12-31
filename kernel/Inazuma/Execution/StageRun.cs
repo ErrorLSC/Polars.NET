@@ -4,6 +4,7 @@ using System.Runtime.ExceptionServices;
 using Apache.Arrow;
 using Kaminari.Sazanami.Arrow.Compute;
 using Kaminari.Sazanami.Blocks;
+using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Concurrency;
 
 namespace Kaminari.Inazuma.Execution;
@@ -699,6 +700,7 @@ internal sealed class StageRun : IDisposable
     {
         StopFlag stop = _enough ? new() : _stop; // (that the threads were stopped is no word on what they gathered)
         using CancellationTokenRegistration stopping = stop.On(cancellationToken);
+        using var limited = NativeMemoryLedger.Limit(_options.MostHeld);
         if (_workers is null && _ordered is null)
         {
             if (!Combined(cancellationToken, [.. _lanes.Select(static l => l.Apart!)])) MergeLanes();

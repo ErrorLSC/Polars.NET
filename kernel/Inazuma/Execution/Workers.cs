@@ -101,16 +101,7 @@ internal sealed class Workers(Stage stage, SharedRows?[] gathered, EngineOptions
             return;
         }
         CheckHeld();
-        long before = NativeMemoryLedger.ThreadLimit;
-        NativeMemoryLedger.ThreadLimit = options.MostHeld;
-        try
-        {
-            this[morsel.Pipeline].Run(_from, start, length, morsel.Number + done);
-        }
-        finally
-        {
-            NativeMemoryLedger.ThreadLimit = before;
-        }
+        using (NativeMemoryLedger.Limit(options.MostHeld)) this[morsel.Pipeline].Run(_from, start, length, morsel.Number + done);
     }
 
     /// <summary>

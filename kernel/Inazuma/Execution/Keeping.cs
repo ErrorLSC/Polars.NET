@@ -3,6 +3,7 @@ using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Compute;
 using Kaminari.Sazanami.Arrow.Spilling;
 using Kaminari.Sazanami.Blocks;
+using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Expressions;
 
 namespace Kaminari.Inazuma.Execution;
@@ -16,6 +17,9 @@ internal sealed class KeepSink(KeptColumn[] columns, bool turned = false, IReadO
     private readonly KeptColumn[] _inputs = [.. columns.Where((_, c) => read?.Contains(c) != false).DistinctBy(static c => c.Register)];
 
     public override int[] Inputs => field ??= KeptColumns.Registers(_inputs);
+
+    /// <summary>What is kept of each row.</summary>
+    public KeptColumn[] Kept => _inputs;
 
     public override StageSink Pruned(IReadOnlySet<int> read) => new KeepSink(columns, turned, read);
 
@@ -112,7 +116,10 @@ internal abstract class RowGathering(KeptColumn[] inputs, long pieceRows = long.
     private void Look()
     {
         if (memory is null || Rows.Bytes < _look && !Asks(Rows) && Rows.Count < Rows.MostRows / 2) return;
-        if (Rows.Bytes > 0 && (Rows.Bytes >= _mostBytes || Rows.Count >= Rows.MostRows / 2 || Asks(Rows) || memory.IsFull(Rows.Bytes, more))) Write();
+        if (Rows.Bytes > 0 && (Rows.Bytes >= _mostBytes || Rows.Count >= Rows.MostRows / 2 || Asks(Rows) || memory.IsFull(Rows.Bytes, more)))
+        {
+            using (NativeMemoryLedger.Limit(memory.End)) Write();
+        }
         _look = Rows.Bytes + memory.LookEvery;
     }
 

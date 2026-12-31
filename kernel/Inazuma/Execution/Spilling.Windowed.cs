@@ -21,7 +21,18 @@ internal sealed partial class WindowSink
     /// </summary>
     private sealed record Round(KeptColumn[] By, List<int> Functions);
 
-    private bool _whole;
+    private bool _whole, _inAnyOrder;
+
+    /// <summary>The stages, their windows told whether their rows may come in any order: where one stage alone reads them, and groups them by what does not go by it.</summary>
+    public static Stage[] OrderAsked(Stage[] stages, EngineOptions options)
+    {
+        if (options.Memory is null || !stages.Any(static s => s.Sink is WindowSink)) return stages;
+        return [.. stages.Select((stage, number) => stage.Sink is WindowSink { _inAnyOrder: false } sink && stages.Where(s => s.Reads.Contains(number)).ToArray() is [var reader] && IsFree(reader, number)
+            ? stage with { Sink = new WindowSink(sink.All, sink.Orders, sink.Functions, sink.Read) { _inAnyOrder = true } } : stage)];
+
+        static bool IsFree(Stage reader, int number) => reader.Sink is IGroupingSink { Ways: var ways } && ways.All(static w => !w.ReadsOrder)
+            && reader.Pipelines.All(p => p.Window is null && !p.Steps.Any(static s => s is LimitStep or LeadingStep) && !p.Columns.Any(static c => c.Ordinal == SourceColumn.RowNumber) && !p.Tables.Contains(number));
+    }
 
     /// <summary>How many times larger than the rows worked on at a time those of one partition may be before it is gone through in its order: that takes a sort of its own.</summary>
     private const int LargerBy = 2;
@@ -60,6 +71,7 @@ internal sealed partial class WindowSink
         private readonly int[] _on; // where the columns that go on lie among the inputs, each once
         private readonly Schema _readSchema, _onSchema;
         private readonly int _number;
+        private readonly bool _together; // the rows are given as the last pass has them: every column that goes on is one the functions read
         private readonly Pass? _first; // the pass whose order the rows are sorted in as they are written; null: they are partitioned
         private PartitionedRuns? _parts;
         private SortedRuns? _sorted;
@@ -73,6 +85,8 @@ internal sealed partial class WindowSink
             _number = sink.Inputs.Max() + 1;
             _read = [.. rounds.SelectMany(static r => r.Functions).SelectMany(f => InputsOf(sink.Functions[f], sink.Orders[sink.Functions[f].Order])).DistinctBy(static c => c.Register), new(_number, Int64Type.Default)];
             _on = [.. KeptColumns.Places(sink.All, sink.Inputs, sink.Read).Where(static at => at >= 0).Distinct()];
+            _together = sink._inAnyOrder && _on.All(at => _read.Any(c => c.Register == sink._inputs[at].Register));
+            if (_together) _on = [];
             (_readSchema, _onSchema) = (KeptColumns.SchemaOf(_read), KeptColumns.SchemaOf([.. _on.Select(at => sink._inputs[at])]));
             if (rounds[0].By.Length == 0 && sink.Passes(rounds[0].Functions)[0] is var pass && !sink.IsAsTheyCome(pass)) _first = pass;
         }
@@ -139,9 +153,11 @@ internal sealed partial class WindowSink
                     first = new(sorted, sorted.Rows);
                 }
                 (runs, _parts) = (_parts, null);
-                // The functions' columns, by the numbers of the rows.
+                // The functions' columns, by the numbers of the rows; or, in any order, all that is asked for.
                 KeptColumn[] made = [.. _rounds.SelectMany(static r => r.Functions).Select(f => new KeptColumn(Register(f), TypeOf(f)))], given = [new(_number, Int64Type.Default), .. made];
-                using IGathering ordered = SortSink.Of(made, given, given[0], null).Start(_options);
+                KeepSink all = new([.. _sink.All, .. _sink.Functions.Select((_, f) => new KeptColumn(Register(f), TypeOf(f)))], read: _sink.Read);
+                if (_together) given = all.Kept;
+                using IGathering ordered = (_together ? (StageSink)all : SortSink.Of(made, given, given[0], null)).Start(_options);
                 KeptColumn[] rows = _read;
                 long lot = Memory!.Lot(1 + More);
                 for (int r = 0; r < _rounds.Length; r++)
@@ -190,12 +206,18 @@ internal sealed partial class WindowSink
                 }
                 values = ordered.Finish(threads, stop);
                 if (values is null) return null;
+                if (_together)
+                {
+                    IRowBlocks rowsAlone = values;
+                    values = null;
+                    return rowsAlone;
+                }
                 // Where each column lies: among those that go on, or behind them, among the functions'.
                 int[] ons = KeptColumns.Places(_sink.All, _sink.Inputs, _sink.Read);
                 int[] places = [.. ons.Select(at => at < 0 ? -1 : _on.IndexOf(at)), .. _sink.Functions.Select((_, f) => System.Array.FindIndex(made, m => m.Register == Register(f)) is >= 0 and var at ? _on.Length + at : -1)];
-                BesideSpill all = new(_on.Length == 0 ? null : new KeptSpill(_file!, _onSchema, _kept, [.. Enumerable.Range(0, _on.Length)], turned: false), _on.Length, new(values, values.Rows), places, _written);
+                BesideSpill beside = new(_on.Length == 0 ? null : new KeptSpill(_file!, _onSchema, _kept, [.. Enumerable.Range(0, _on.Length)], turned: false), _on.Length, new(values, values.Rows), places, _written);
                 (_file, values) = (null, null);
-                return all;
+                return beside;
             }
             finally
             {

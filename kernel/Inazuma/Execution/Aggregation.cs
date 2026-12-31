@@ -498,15 +498,18 @@ internal sealed unsafe partial class AggregateTable : IPartialGathering, IRowBlo
     [MethodImpl(MethodImplOptions.NoInlining)]
     private void Add(ReadOnlySpan<ColumnBlock> columns, int length, int* groups, int only, int known, Int128* places, BlockScratch scratch, ulong* listed = null)
     {
-        if (groups == null) _rows.At(only) += length;
-        else AggregateKernels.Count(groups, length, Pointer(_rows));
-        for (int i = 0; i < _nulls.Length; i++) CountNulls(i, columns[i], groups, only, scratch);
-        _wide.Add(columns, groups, only, length, scratch);
-        _longs.Add(columns, groups, only, length, scratch);
-        _doubles.Add(columns, groups, only, length, scratch);
-        _deviations.Add(columns, groups, only, length, scratch);
-        _regressions.Add(columns, groups, only, length, scratch);
-        foreach (Extremes extremes in _extremes) extremes.Add(columns[extremes.Input], groups, only, length, scratch);
+        if (_part != TablePart.Distincts)
+        {
+            if (groups == null) _rows.At(only) += length;
+            else AggregateKernels.Count(groups, length, Pointer(_rows));
+            for (int i = 0; i < _nulls.Length; i++) CountNulls(i, columns[i], groups, only, scratch);
+            _wide.Add(columns, groups, only, length, scratch);
+            _longs.Add(columns, groups, only, length, scratch);
+            _doubles.Add(columns, groups, only, length, scratch);
+            _deviations.Add(columns, groups, only, length, scratch);
+            _regressions.Add(columns, groups, only, length, scratch);
+            foreach (Extremes extremes in _extremes) extremes.Add(columns[extremes.Input], groups, only, length, scratch);
+        }
         // The rows each condition is true for (not by nulls: a value of theirs may be a null of its own), once for all the states that go
         // by it: every word is written.
         int words = Masks.Words(length);
@@ -515,9 +518,13 @@ internal sealed unsafe partial class AggregateTable : IPartialGathering, IRowBlo
         {
             for (int c = 0; c < _conditions.Length; c++) BlockKernels.LoadTrue(columns[_conditions[c]], new(conditions + (long)c * words, words), scratch);
         }
-        foreach (Distincts distincts in _distincts) distincts.Add(columns[distincts.Input], listed != null ? listed : True(distincts.Keep), groups, only, length, scratch);
+        if (_part != TablePart.Others)
+        {
+            foreach (Distincts distincts in _distincts) distincts.Add(columns[distincts.Input], listed != null ? listed : True(distincts.Keep), groups, only, length, scratch);
+        }
         foreach (Collected collected in _collected)
         {
+            if (_part == TablePart.Distincts) break;
             if (collected is Listed lists) lists.Add(columns, True(lists.Keep), groups, only, length, _row, places, scratch);
             else collected.Add(listed == null ? columns[collected.Input] : Among(columns[collected.Input], listed, scratch), groups, only, length, _row, places, scratch);
         }

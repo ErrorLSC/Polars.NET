@@ -86,6 +86,11 @@ public sealed class SpillTests
         // By column: a function that went wrong is told by its own.
         for (int c = 0; c < held[0].Length; c++) Assert.Equal(held.Select(r => r[c]).Prepend($"column {c}"), walked.Select(r => r[c]).Prepend($"column {c}"));
         Assert.InRange(watch.Walked, 1, 10);
+        // Their rows in any order, where only what they add up to is asked for.
+        LogicalPlan total = Project(plan, [.. Enumerable.Range(0, 11).Select(static i => ($"s{i}", AggregateTests.Agg(AggKind.Max, Col($"w{i}")))), ("l", AggregateTests.Agg(AggKind.Sum, Col("L")))]);
+        SpillWatch free = new();
+        Assert.Equal(Tables.Run(total, source, options), Tables.Run(total, source, options with { SpillFrom = 8000, Spills = free }));
+        Assert.True(free.Sorted < watch.Sorted, $"{free.Sorted} runs sorted, {watch.Sorted} with the rows in order");
         return 0;
     });
 

@@ -20,7 +20,7 @@ namespace Kaminari.Inazuma.Execution;
 /// <param name="ahead">Counts what the last stage's threads hold ahead of such an entry, and bounds it (<see cref="Ahead"/>); null: no one does.</param>
 internal sealed class ResultStream(Stage[] stages, Schema schema, EngineOptions options, bool feeds = false, ByteBudget? ahead = null, LastingStages? lasting = null) : IBatchStream
 {
-    private readonly Stage[] _stages = SpilledJoin.Spilling(stages, options);
+    private readonly Stage[] _stages = SpilledJoin.Spilling(WindowSink.OrderAsked(stages, options), options);
 
     /// <summary>The part of the bytes an entry may hold ahead (<see cref="EngineOptions.AheadBytes"/>) that the stream of each of its inputs may hold besides.</summary>
     private const int AheadShare = 4;

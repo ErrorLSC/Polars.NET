@@ -355,19 +355,28 @@ internal sealed partial class WindowSink(KeptColumn[] columns, WindowOrder[] ord
                 if (stop.IsSet) return null;
                 if (many) return false;
                 Lane[] parts = [.. lanes];
-                foreach (Lane part in parts.AsSpan(1))
+                foreach (Lane part in parts) part.Map.Reserve(Math.Max(1, part.Table.Groups));
+                // (Many distinct values, of few groups: several threads merge them, each some of the values.)
+                bool shares = parts.Length > 1 && AggregateTable.Shares(aggregates) && parts.Sum(static p => (long)((IPartialGathering)p.Table).Rows) > AggregateTable.SharedValues;
+                AggregateTable all;
+                if (shares)
                 {
-                    part.Map.Reserve(Math.Max(1, part.Table.Groups));
-                    parts[0].Table.Merge(part.Table, part.Map.AsSpan(0, part.Table.Groups));
+                    List<AggregateTable> shared = [.. AggregateTable.Shared(aggregates, [.. parts.Select(static p => (p.Table, 0, p.Table.Groups))], threads, [.. parts.Select(static p => p.Map)])];
+                    result.Hold(all = shared[0]);
+                    shared.RemoveAt(0);
+                    all.TakeCounts(shared);
+                }
+                else
+                {
+                    foreach (Lane part in parts.AsSpan(1)) parts[0].Table.Merge(part.Table, part.Map.AsSpan(0, part.Table.Groups));
+                    result.Hold(all = parts[0].Take());
                 }
                 if (groupOf != null && parts.Length > 1) WorkGroup.For(0, chunks, threads, c =>
                 {
-                    if (laneOf[c] == parts[0]) return;
+                    if (!shares && laneOf[c] == parts[0]) return;
                     int* map = laneOf[c].Map.Pointer;
                     for (int i = c * RowPartitions.ChunkRows, end = (int)Math.Min(_rows, (long)i + RowPartitions.ChunkRows); i < end; i++) groupOf[i] = map[groupOf[i]];
                 });
-                AggregateTable all = parts[0].Take();
-                result.Hold(all);
                 IRowBlocks groups = all.Finish(threads, stop);
                 for (int f = 0; f < functions.Count; f++)
                     result.Set(functions[f].At, new GroupsColumn(groups.Block(order.PartitionBy.Length + f, 0, groups.Rows, result.Lasting), groupOf));

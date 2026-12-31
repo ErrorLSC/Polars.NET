@@ -76,19 +76,22 @@ internal sealed unsafe partial class AggregateTable
     // The states of the groups there from `first` on into those of `groups` here.
     private void MergeStates(AggregateTable other, int first, ReadOnlySpan<int> groups)
     {
-        Add(_rows, other._rows, groups, first);
-        for (int i = 0; i < _nulls.Length; i++)
+        if (_part != TablePart.Distincts)
         {
-            if (other._nulls[i] is { } nulls) Add(NullsOf(i), nulls, groups, first);
+            Add(_rows, other._rows, groups, first);
+            for (int i = 0; i < _nulls.Length; i++)
+            {
+                if (other._nulls[i] is { } nulls) Add(NullsOf(i), nulls, groups, first);
+            }
+            _wide.Merge(other._wide, groups, first);
+            _longs.Merge(other._longs, groups, first);
+            _doubles.Merge(other._doubles, groups, first);
+            _deviations.Merge(other._deviations, groups, first);
+            _regressions.Merge(other._regressions, groups, first);
+            for (int i = 0; i < _extremes.Count; i++) _extremes[i].Merge(other._extremes[i], groups, first);
+            for (int i = 0; i < _collected.Count; i++) _collected[i].Merge(other._collected[i], groups, first);
         }
-        _wide.Merge(other._wide, groups, first);
-        _longs.Merge(other._longs, groups, first);
-        _doubles.Merge(other._doubles, groups, first);
-        _deviations.Merge(other._deviations, groups, first);
-        _regressions.Merge(other._regressions, groups, first);
-        for (int i = 0; i < _extremes.Count; i++) _extremes[i].Merge(other._extremes[i], groups, first);
-        for (int i = 0; i < _distincts.Count; i++) _distincts[i].Merge(other._distincts[i], groups, first);
-        for (int i = 0; i < _collected.Count; i++) _collected[i].Merge(other._collected[i], groups, first);
+        for (int i = 0; i < _distincts.Count && _part != TablePart.Others; i++) _distincts[i].Merge(other._distincts[i], groups, first);
         if (_picked.Count > 0)
         {
             using NativeArray<int> room = new(2 * groups.Length);
@@ -163,22 +166,25 @@ internal sealed unsafe partial class AggregateTable
     /// <summary>The groups a table takes in at a time where that can be chosen: what stays in a thread's cache.</summary>
     public const int GroupsAtOnce = 16384;
 
-    /// <summary>What comes after this table, full: another one, or where grouping hardly makes fewer of the rows, those as they are (<see cref="PartitionedRows"/>).</summary>
-    public IPartialGathering Next() => Shrinks || _groups is null ? new AggregateTable(_sink) : new PartitionedRows(_sink);
+    /// <summary>What comes after this table, full: another one, or where grouping hardly makes fewer of the rows (or of the distinct values: few groups may have as many as rows), those as they are (<see cref="PartitionedRows"/>).</summary>
+    public IPartialGathering Next() => _groups is null || Shrinks && !_distincts.Exists(d => 2L * d.Pairs > RowsTaken) ? new AggregateTable(_sink) : new PartitionedRows(_sink);
 
-    public bool Shrinks
+    public bool Shrinks => RowsTaken >= 2L * _count;
+
+    // The rows of all its groups.
+    private long RowsTaken
     {
         get
         {
             long rows = 0;
             foreach (long group in _rows.AsSpan(0, _count)) rows += group;
-            return rows >= 2L * _count;
+            return rows;
         }
     }
 
     public IGathering? Combine(IReadOnlyList<IPartialGathering> parts, int threads, StopFlag stop)
     {
-        if (Merged(_sink, parts, threads, stop, partitioned: false) is not { } tables) return null;
+        if (Merged(_sink, parts, threads, stop, partitioned: false, last: true) is not { } tables) return null;
         if (tables.Length == 0) return new AggregateTable(_sink);
         // In any order they are read as they lie: laid behind one another every key and state would be written once more, into new memory.
         if (!_sink.InOrder)
@@ -214,8 +220,9 @@ internal sealed unsafe partial class AggregateTable
 
     public IReadOnlyList<IPartialGathering>? Condense(IReadOnlyList<IPartialGathering> parts, int threads, StopFlag stop) => Merged(_sink, parts, threads, stop, partitioned: true);
 
-    /// <summary>A table for each range of partitions, with what the parts, partitioned all, have of it; those without groups are left out. The parts are disposed then. Null once <paramref name="stop"/> is set.</summary>
-    public static AggregateTable[]? Merged(AggregateSink sink, IReadOnlyList<IPartialGathering> parts, int threads, StopFlag stop, bool partitioned)
+    /// <summary>A table for each range of partitions, with what the parts, partitioned all, have of it; those without groups are left out. The parts are disposed then. Null once <paramref name="stop"/> is set.
+    /// The <paramref name="last"/> time nothing more is made of them but their rows.</summary>
+    public static AggregateTable[]? Merged(AggregateSink sink, IReadOnlyList<IPartialGathering> parts, int threads, StopFlag stop, bool partitioned, bool last = false)
     {
         if (sink.Keys.Length == 0)
         {
@@ -239,32 +246,168 @@ internal sealed unsafe partial class AggregateTable
         // Neighbouring partitions together: enough of them for every thread, none larger than need be.
         int ranges = (int)Math.Clamp(held / GroupsAtOnce, Math.Min(4 * threads, KeyGroups.Partitions), KeyGroups.Partitions);
         var merged = new AggregateTable?[ranges];
+        List<AggregateTable> besides = []; // of ranges several threads work on: the distinct values, some in each
+        // A range with most of the distinct values, as those of a group of very many rows, would keep one thread at work when all others are done.
+        long[] values = [.. Enumerable.Range(0, ranges).Select(r => !partitioned && !last || threads == 1 ? 0 : ValuesOf(sink, parts, Low(r), Low(r + 1)))];
+        long most = Math.Max(SharedValues, 2 * values.Sum() / threads);
+        int Low(int range) => (int)((long)range * KeyGroups.Partitions / ranges);
         bool done = false;
         try
         {
             WorkGroup.For(0, ranges, threads, r =>
             {
-                int low = (int)((long)r * KeyGroups.Partitions / ranges), high = (int)((r + 1L) * KeyGroups.Partitions / ranges);
+                if (values[r] > most) return;
                 AggregateTable table = merged[r] = new(sink);
-                foreach (IPartialGathering part in parts)
-                {
-                    if (stop.IsSet) return;
-                    table.TakePart(part, low, high);
-                }
+                Take(table, r);
                 if (partitioned) table.Partition();
             });
+            for (int r = 0; r < ranges && !stop.IsSet; r++)
+            {
+                if (merged[r] is not null) continue;
+                AggregateTable[] shared = SharedOf(r);
+                merged[r] = shared[0];
+                besides.AddRange(shared[1..]);
+                if (!partitioned) shared[0].TakeCounts(besides);
+                else WorkGroup.For(0, shared.Length, threads, t => shared[t].Partition());
+            }
             if (stop.IsSet) return null;
             done = true;
         }
         finally
         {
-            foreach (AggregateTable? table in merged)
+            foreach (AggregateTable? table in merged.Concat(besides))
             {
                 if (!done || table!._count == 0) table?.Dispose();
             }
         }
         foreach (IPartialGathering part in parts) part.Dispose();
-        return [.. merged.OfType<AggregateTable>().Where(static t => t._count > 0)];
+        return [.. merged.OfType<AggregateTable>().Concat(besides).Where(static t => t._count > 0)];
+
+        // Of the parts that are rows tables are made first, a part each.
+        AggregateTable[] SharedOf(int range)
+        {
+            var (low, high) = (Low(range), Low(range + 1));
+            PartitionedRows[] rows = [.. parts.OfType<PartitionedRows>().Where(p => p.Starts[low] < p.Starts[high])];
+            var made = new AggregateTable?[rows.Length];
+            try
+            {
+                WorkGroup.For(0, made.Length, threads, p => rows[p].AppendTo(made[p] = new(sink), low, high));
+                return Shared(sink, [.. parts.OfType<AggregateTable>().Select(t => (t, t._starts![low], t._starts[high])).Where(static t => t.Item2 < t.Item3), .. made.Select(static t => (t!, 0, t!._count))], threads);
+            }
+            finally
+            {
+                foreach (AggregateTable? table in made) table?.Dispose();
+            }
+        }
+
+        void Take(AggregateTable table, int range)
+        {
+            foreach (IPartialGathering part in parts)
+            {
+                if (stop.IsSet) return;
+                table.TakePart(part, Low(range), Low(range + 1));
+            }
+        }
+    }
+
+    /// <summary>What a table holds of its groups, where several share them.</summary>
+    private enum TablePart
+    {
+        All,
+
+        /// <summary>All but the distinct values.</summary>
+        Others,
+
+        /// <summary>Some of the distinct values alone (and the groups' first rows, as all have them).</summary>
+        Distincts,
+    }
+
+    private TablePart _part;
+
+    /// <summary>The distinct values of a range from which on several threads share them.</summary>
+    public const int SharedValues = 1 << 16;
+
+    // The distinct values that parts, partitioned all, have of some partitions, with those that several have; 0 where they cannot be shared.
+    private static long ValuesOf(AggregateSink sink, IReadOnlyList<IPartialGathering> parts, int low, int high)
+    {
+        if (!Shares(sink)) return 0;
+        long values = 0;
+        foreach (IPartialGathering part in parts)
+        {
+            if (part is PartitionedRows rows) values += rows.Starts[high] - rows.Starts[low];
+            else if (part is AggregateTable table)
+            {
+                foreach (Distincts distincts in table._distincts) values += distincts.PairsOf(table._starts![low], table._starts[high]);
+            }
+        }
+        return values;
+    }
+
+    /// <summary>Its groups of the partitions from <paramref name="low"/> to before <paramref name="high"/>, once it is partitioned: the first one, and the one behind the last.</summary>
+    public (AggregateTable Table, int First, int End) Range(int low, int high) => (this, _starts![low], _starts[high]);
+
+    /// <summary>Whether several threads can share the distinct values of one group.</summary>
+    public static bool Shares(AggregateSink sink) => sink.Cells.Sets.Length == 0 && sink.Aggregates.Where((a, i) => a.Distinct && sink.Reads(i)).Any();
+
+    /// <summary>
+    /// The groups that <paramref name="parts"/> have from <c>First</c> to before <c>End</c>, made by several threads: the first table has all but the distinct values, the others a share of these each. Merged they
+    /// are one. Of the parts those groups' values are put in another order.
+    /// </summary>
+    /// <param name="sink">What the groups are made of.</param>
+    /// <param name="parts">The parts, which stay the caller's.</param>
+    /// <param name="threads">The threads at work.</param>
+    /// <param name="maps">For each part the group that each of its groups is of the first table; null: no one asks.</param>
+    public static AggregateTable[] Shared(AggregateSink sink, IReadOnlyList<(AggregateTable Table, int First, int End)> parts, int threads, NativeArray<int>[]? maps = null)
+    {
+        WorkGroup.For(0, parts.Count, threads, p =>
+        {
+            var (table, first, end) = parts[p];
+            foreach (Distincts distincts in table._distincts) distincts.ShareOut(first, end, threads);
+        });
+        var tables = new AggregateTable?[threads + 1];
+        bool done = false;
+        try
+        {
+            WorkGroup.For(0, tables.Length, threads, t =>
+            {
+                AggregateTable table = tables[t] = new(sink) { _part = t == 0 ? TablePart.Others : TablePart.Distincts };
+                if (t > 0) foreach (Distincts distincts in table._distincts) distincts.Share = t - 1;
+                for (int p = 0; p < parts.Count; p++)
+                {
+                    var (part, first, end) = parts[p];
+                    if (t > 0 || maps is null) table.Merge(part, first, end);
+                    else
+                    {
+                        maps[p].Reserve(Math.Max(1, end - first));
+                        table.Merge(part, first, maps[p].AsSpan(0, end - first));
+                    }
+                }
+            });
+            done = true;
+            return [.. tables.OfType<AggregateTable>()];
+        }
+        finally
+        {
+            foreach (AggregateTable? table in tables)
+            {
+                if (!done) table?.Dispose();
+            }
+        }
+    }
+
+    /// <summary>Counts the distinct values that <paramref name="others"/> have of the groups here, which are theirs too (<see cref="Shared"/>), and lets go of them: they are only counted, and no more are taken.</summary>
+    public void TakeCounts(List<AggregateTable> others)
+    {
+        foreach (AggregateTable other in others)
+        {
+            using NativeArray<int> map = new(Math.Max(1, other._count));
+            Span<int> groups = map.AsSpan(0, other._count);
+            if (_groups is null) groups.Clear();
+            else if (other._count > 0) _groups.Merge(other._groups!, 0, groups);
+            for (int i = 0; i < _distincts.Count; i++) _distincts[i].AddCounts(other._distincts[i], groups);
+            other.Dispose();
+        }
+        others.Clear();
     }
 
     /// <summary>Takes in what <paramref name="part"/>, a partitioned one of either kind, has of the partitions from <paramref name="low"/> to before <paramref name="high"/>; it stays as it is, and any number of tables may take of it at once.</summary>

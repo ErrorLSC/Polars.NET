@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Runtime.ExceptionServices;
+using Kaminari.Sazanami.Buffers;
 
 namespace Kaminari.Sazanami.Concurrency;
 
@@ -520,6 +521,7 @@ internal sealed class WorkGroup(WorkBudget? budget = null, bool ordered = false,
         private bool _closed, _failed;
         private int _failedAt = int.MaxValue;
         private Exception? _failure;
+        private readonly long _limit = NativeMemoryLedger.ThreadLimit; // of the caller's memory: its helpers keep to it too
         private Func<TLocal>? _init = init;
         private Action<int, TLocal>? _body = body;
         private Action<TLocal>? _finish = finish;
@@ -542,7 +544,7 @@ internal sealed class WorkGroup(WorkBudget? budget = null, bool ordered = false,
             try
             {
                 if (!Volatile.Read(ref _failed) && Volatile.Read(ref _next) < to) AskForHelper(); // the next, while this one works
-                Run();
+                using (NativeMemoryLedger.Limit(_limit)) Run();
             }
             finally
             {

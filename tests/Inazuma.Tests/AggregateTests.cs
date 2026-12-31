@@ -260,7 +260,8 @@ public sealed class AggregateTests
             if (all.Any(static v => !double.IsFinite(v))) return double.NaN;
             // Halves of integers of 16 bits: the sums are exact.
             decimal sum = (decimal)all.Sum(), squares = (decimal)all.Sum(static v => v * v);
-            double variance = (double)((all.Length * squares - sum * sum) / ((decimal)all.Length * (all.Length - ddof)));
+            // (A decimal of 0 may be one below 0 as a double, which none of them is.)
+            double variance = 0.0 + (double)((all.Length * squares - sum * sum) / ((decimal)all.Length * (all.Length - ddof)));
             return Math.Round((root ? Math.Sqrt(variance) : variance) * Off, places);
         });
     }
@@ -404,6 +405,28 @@ public sealed class AggregateTests
         List<object?[]> four = WithRows(new Random(8), rows, source => Tables.Run(GroupBy(Scan(), [("k", Int(1))], [("s", Agg(AggKind.Sum, Int(4))), ("n", Agg(AggKind.Count, Lit(LiteralValue.NewNull(LogicalTypes.Int32))))]), source));
         Assert.Equal([1, 800, 0u], four.Single());
     }
+
+    /// <summary>The distinct values of a group that most rows are of are counted by several threads, each some of the values: in memory (put together once, or on the way too), and of rows in a file, all at once or written once more by the values.</summary>
+    [Theory]
+    [InlineData(1 << 21, 0)]
+    [InlineData(10_000, 0)]
+    [InlineData(1 << 21, 1_000_000)]
+    [InlineData(1 << 21, 100_000)]
+    public void TheDistinctValuesOfALargeGroup_AreShared(int mostApart, int spillFrom) => WithRows(new Random(8), [.. Enumerable.Range(0, 120_000).Select(static i => new Row(i % 5 == 0 ? i % 1000 : 7, i % 9 == 0 ? null : i % 50_000, null, (uint)(i % 30_000), null, null, null, null, null, null, null, null))], source =>
+    {
+        LogicalPlan plan = GroupBy(Scan(), [("k", Col("I"))], [("a", Agg(AggKind.Count, Col("L"), true)), ("b", Agg(AggKind.Count, Col("U"), true)), ("s", Agg(AggKind.Sum, Col("L"))), ("f", Agg(AggKind.First, Col("U")))], inOrder: true);
+        EngineOptions options = new(Threads: 4, MorselRows: 4096, RowsApart: 1000, MostApart: mostApart) { SpillFrom = spillFrom };
+        List<object?[]> rows = Tables.Run(plan, source, options);
+        Assert.Equal(Tables.Run(plan, source, new(Threads: 1)), rows);
+        Assert.Equal(201, rows.Count);
+        Assert.Equal(24_000u, rows.Single(static r => r[0] is 7)[2]);
+        if (spillFrom > 0) return 0;
+        // The same beside each row.
+        List<object?[]> beside = Tables.Run(Project(Scan(), ("k", Col("I")), ("b", WindowTests.Over(Agg(AggKind.Count, Col("U"), true), [Col("I")])), ("s", WindowTests.Over(Agg(AggKind.Sum, Col("L")), [Col("I")]))), source, options);
+        Dictionary<object, object?[]> groups = rows.ToDictionary(static r => r[0]!);
+        Assert.All(beside, r => Assert.Equal((groups[r[0]!][2], groups[r[0]!][3]), (r[1], r[2])));
+        return 0;
+    });
 
     /// <summary>More groups than a thread keeps in one table, with the options as they are: few rows each, many, first the one and then the other.</summary>
     [Theory]

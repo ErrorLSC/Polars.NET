@@ -48,6 +48,21 @@ internal static class NativeMemoryLedger
         set => t_limit = value;
     }
 
+    /// <summary>Sets this thread's limit until what is returned is disposed, on the same thread.</summary>
+    public static Limited Limit(long bytes)
+    {
+        Limited limited = new(t_limit);
+        t_limit = bytes;
+        return limited;
+    }
+
+    /// <summary>A thread's limit for a while (<see cref="Limit"/>).</summary>
+    public readonly ref struct Limited(long before)
+    {
+        /// <summary>Sets the limit back.</summary>
+        public void Dispose() => t_limit = before;
+    }
+
     /// <summary>The smallest block a thread's limit is looked at for: what smaller ones come to is told between blocks of rows.</summary>
     private const long Watched = 1L << 20;
 

@@ -379,7 +379,8 @@ batches (`IBatchStream`), read by awaiting or by waiting.
     rows of one key (tied rows stay as they came: by run, then by place). A range is read from all runs and sorted once more. There may be more rows than one batch or one number of 32 bits holds.
   * **A grouping** (`StageRun.Spill`, `GroupedSpill`): the tables made so far stay; the rows to come are only put in order of the partitions of their keys and written by them (`PartitionedRuns`), no more tables made of them. At
     the end a thread each makes the groups of some partitions, of the tables and of the file. The rows of partitions that have far more than others, as of a key that very many rows have, are grouped all the same, and not written
-    (`PartitionedRows.Hot`). Groups in the order of their first rows are sorted by those rows' places.
+    (`PartitionedRows.Hot`). The distinct values of a group that most rows are of are shared among the threads, by their hashes (`AggregateTable.Shared`, in memory too), and where they have no room the rows are written once more by the
+    values, of which some are counted at a time and not kept (`AggregateTable.ByValues`). Groups in the order of their first rows are sorted by those rows' places.
   * **A join** (`SpilledJoin`): the build side is written by the partitions of its keys. The stage that looks for rows in it is cut there as it is run: what comes before is a stage of its own, whose rows are written the same way,
     and then the partitions are joined, some at a time, by the very stages of a join in memory. Some partitions of the build side are read back at once, those that most of the first rows look in: rows of these are joined as they
     come (`ResidentPartitions`). The rest of the stage reads what that gives. Of every kind, also as-of joins with keys, semi and anti joins, and those that give rows of the
@@ -388,6 +389,7 @@ batches (`IBatchStream`), read by awaiting or by waiting.
     (`WindowSink.Rounds`). A partition that has no room itself, and a window over all rows, is gone through in its order (`WindowSink.Walk`): the rows are sorted in a file, and worked out some at a time. A rank or
     a running total goes on from its state (`Carried`); what reads rows some places away has those beside it; what takes the whole partition alike is grouped before.
     The columns no window reads take no part in this: they lie in a file as they came, and what was worked out, put back in the rows' order, stands beside them as they are read (`BesideSpill`).
+    Where only a grouping reads the rows that does not go by their order, they are given as the last window has them (`WindowSink.OrderAsked`).
   * **Several ways to group the same rows** (`WaysSink`: GROUPING SETS, ROLLUP, CUBE; the distinct counts of all rows, each a grouping by the values counted): each way's rows are written by its own keys. Levels whose
     keys tell the partitions come with them, the others are put together until the end (`LevelsSpill`).
   * **Rows kept as they are**, for several readers or to be numbered, are written and read as they lie (`KeptSpill`).

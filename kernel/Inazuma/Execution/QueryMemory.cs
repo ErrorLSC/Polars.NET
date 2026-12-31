@@ -35,9 +35,11 @@ internal sealed class QueryMemory
         Watch = options.Spills;
         Directory = options.SpillDirectory ?? ProcessDirectory ?? SpillFile.DefaultDirectory;
         long limit = options.MemoryLimit > 0 ? options.MemoryLimit : ProcessLimit > 0 ? ProcessLimit : (long)(GC.GetGCMemoryInfo().TotalAvailableMemoryBytes * DefaultShare);
-        long held = Held(), all = GC.GetGCMemoryInfo().TotalAvailableMemoryBytes;
+        GCMemoryInfo machine = GC.GetGCMemoryInfo();
+        long held = Held(), all = machine.TotalAvailableMemoryBytes;
         Most = Math.Max(limit, held + limit / LeastShare);
-        End = Math.Max(Most, Math.Max(all / 5 * 4, held + all / 4));
+        // (.NET counts three quarters of a machine's or a container's memory as what a process may use, but nine tenths as full.)
+        End = Math.Max(Most, Math.Max(Math.Max(all / 5 * 4, machine.HighMemoryLoadThresholdBytes / 10 * 9), held + all / 4));
     }
 
     /// <summary>The bytes of data in memory at which the run is ended with an error of ours, before the system ends the process: most of what that may use, whatever the limit. What cannot be written to a file is held up to there.</summary>
