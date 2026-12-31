@@ -57,8 +57,8 @@ public sealed class BytesTests
     public void TitleCase_IsDotNets()
     {
         Same(static q => q.Select(static r => CultureInfo.InvariantCulture.TextInfo.ToTitleCase(r.Text)));
-        // (A capital of Turkish is not the invariant one: refused, for the engine has no other.)
-        Assert.ThrowsAny<Exception>(static () => Rows.AsQuery().Select(static r => new CultureInfo("tr-TR").TextInfo.ToTitleCase(r.Text)).ToList());
+        // (A capital of Turkish is not the invariant one, which is the engine's: .NET's own method is called.)
+        Same(static q => q.Select(static r => new CultureInfo("tr-TR").TextInfo.ToTitleCase(r.Text)));
     }
 
     /// <summary>BLOBs come out of SQL as arrays of bytes, and columns of them go into it.</summary>

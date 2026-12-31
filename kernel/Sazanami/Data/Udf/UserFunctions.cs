@@ -7,7 +7,7 @@ using System.Runtime.CompilerServices;
 
 namespace Kaminari.Sazanami.Data.Udf;
 
-/// <summary>The user's methods an engine calls: those generated code has registered, and any other through a delegate.</summary>
+/// <summary>The methods of .NET code an engine calls: those generated code has registered, and any other through a delegate.</summary>
 [EditorBrowsable(EditorBrowsableState.Never)]
 public static class UserFunctions
 {
@@ -24,6 +24,9 @@ public static class UserFunctions
     /// <param name="function">How it is called.</param>
     public static void Register(Type declaring, string name, Type[] signature, UserFunction function) =>
         Registered.AddOrUpdate((declaring, name), [(signature, function)], (_, others) => [.. others, (signature, function)]);
+
+    /// <summary>Whether a method is called on its first parameter: it is not static.</summary>
+    internal static bool IsOnFirst(MethodInfo method) => !method.IsStatic;
 
     /// <summary>How <paramref name="method"/> is called, or null and why it is not.</summary>
     /// <param name="method">The method. What one that is not static is called on is its first parameter.</param>
@@ -51,7 +54,6 @@ public static class UserFunctions
         const string None = "no code was generated for it: that is made of methods a C# query calls and the project's code can name (make it, and the type it is in, internal or public)";
         if (!RuntimeFeature.IsDynamicCodeSupported) refusal = $"this app runs without dynamic code (Native AOT), and {None}";
         else if (parameters.Length > MostOfDelegates) refusal = $"it has {parameters.Length} parameters, and {None}; any other has at most {MostOfDelegates}";
-        else if (!method.IsStatic && method.DeclaringType!.IsValueType) refusal = $"it is a method of a struct, and {None}";
         else return Delegated.GetValue(method, OfDelegate);
         return null;
     }
@@ -86,7 +88,15 @@ public static class UserFunctions
         };
         UserValue[] values = [.. types.Select(Value)];
         return (UserFunction)Activator.CreateInstance(typeof(UserFunction<,>).MakeGenericType(call.MakeGenericType(types), method.ReturnType),
-            [values[..^1], values[^1], method.CreateDelegate(Expression.GetFuncType(types))])!;
+            [values[..^1], values[^1], Made(Expression.GetFuncType(types))])!;
+
+        // (A delegate takes a struct by reference: one made of a lambda takes its value.)
+        Delegate Made(Type type)
+        {
+            if (method.IsStatic || !method.DeclaringType!.IsValueType) return method.CreateDelegate(type);
+            ParameterExpression[] given = [.. types[..^1].Select(static t => Expression.Parameter(t))];
+            return Expression.Lambda(type, Expression.Call(given[0], method, given[1..]), given).Compile();
+        }
 
         static UserValue Value(Type type) => (UserValue)Activator.CreateInstance(
             (Nullable.GetUnderlyingType(type) is { } core && IsValue(core) ? typeof(OptionalValue<>).MakeGenericType(core)

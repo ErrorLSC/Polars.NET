@@ -1,3 +1,4 @@
+using System.Globalization;
 using Kaminari.Linq;
 using static Kaminari.Tests.UserMethods;
 
@@ -74,11 +75,35 @@ public sealed class UserMethodTests
         Assert.Contains("write a static method, and pass it the columns", Message(static q => q.Select(static x => x.Total())), StringComparison.Ordinal);
         Assert.Contains("'prices' is a Double[]", Message(static q => q.Select(static x => Summed(new[] { x.Price, x.Cost > 3 ? 1 : 2 }))), StringComparison.Ordinal);
         Assert.Contains("9 parameters", Message(Refused), StringComparison.Ordinal);
-        Limit limit = new(3);
-        Assert.Contains("a method of a struct", Message(q => q.Select(x => limit.Cut(x.Price))), StringComparison.Ordinal);
 
         static string Message(Func<IQueryable<Item>, IQueryable<double>> query) => Assert.Throws<QueryRefusedException>(() => query(Items.AsQuery()).ToList()).Message;
     }
+
+    /// <summary>The culture a method runs under is the caller's, on whatever thread; and that of the thread is left as it was.</summary>
+    [Fact]
+    public void Culture_IsTheCallers()
+    {
+        CultureInfo before = CultureInfo.CurrentCulture;
+        Item[] many = [.. Enumerable.Range(0, 60).SelectMany(static _ => Items)]; // (enough for several threads)
+        try
+        {
+            CultureInfo.CurrentCulture = CultureInfo.GetCultureInfo("de-DE");
+            Assert.Equal(many.Select(static x => Written(x.Price)), many.AsQuery().Select(static x => Written(x.Price)).ToList());
+            Assert.Equal("de-DE", CultureInfo.CurrentCulture.Name);
+        }
+        finally
+        {
+            CultureInfo.CurrentCulture = before;
+        }
+        Assert.Equal(many.Select(static x => Written(x.Price)), many.AsQuery().Select(static x => Written(x.Price)).ToList());
+    }
+
+    internal static string Written(double price) => $"{price:N2} {CultureInfo.CurrentCulture.Name}";
+
+    /// <summary>A text of a row that is null has no method to call: what it would give is null, as of the engine's own functions of texts.</summary>
+    [Fact]
+    public void OnATextThatIsNull_IsNull() => Assert.Equal(
+        Items.Select(static x => x.Note?.LastIndexOfAny(['1', '3'])), Items.AsQuery().Select(static x => (int?)x.Note!.LastIndexOfAny(new[] { '1', '3' })).ToList());
 
     [Fact]
     public void OnNoObject_FailsAsAnywhere()

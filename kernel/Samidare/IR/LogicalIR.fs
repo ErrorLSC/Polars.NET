@@ -1374,9 +1374,7 @@ type UserArgument =
 type UserCall =
     {
         Method: System.Reflection.MethodInfo
-        /// Whether `Method` is the caller's own, or of a library of theirs: not .NET's.
-        IsUsers: bool
-        /// What each parameter of `Method` is given (the first one what it is called on, where it is not static), where the call is one of a method of the caller's over the inputs as they are.
+        /// What each parameter of `Method` is given (the first one what it is called on, where it is not static), where the call is one of a method over the inputs as they are, and the backend does not call back.
         Arguments: UserArgument list option
         /// The whole call, over a parameter for each of its inputs, in their order. (No lambda: the type of its delegate may not exist without dynamic code.)
         Body: System.Linq.Expressions.Expression

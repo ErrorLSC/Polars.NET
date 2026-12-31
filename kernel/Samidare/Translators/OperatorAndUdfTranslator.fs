@@ -718,8 +718,7 @@ module internal OperatorAndUdfTranslator =
 
                             let call =
                                 { Method = Option.toObj methodInfoOpt
-                                  IsUsers = methodInfoOpt |> Option.exists isUsersMethod
-                                  Arguments = methodInfoOpt |> Option.filter isUsersMethod |> Option.bind (fun _ -> argumentsOf ctx dependentArgs rawArgs)
+                                  Arguments = methodInfoOpt |> Option.filter (fun _ -> not CompilationScope.Current.Backend.CallsBack) |> Option.bind (fun _ -> argumentsOf ctx dependentArgs rawArgs)
                                   Body = body
                                   Parameters = parameters
                                   ResultType = udfReturnType

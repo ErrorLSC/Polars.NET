@@ -89,12 +89,20 @@ internal static class UserMethods
     private static readonly Tariff s_tariff = new(1.5);
     private static readonly IPricing s_pricing = new Doubled();
     private static readonly Doubled s_doubled = new();
+    private static readonly char[] s_digits = ['1', '3', '5'];
     private static readonly double[] s_steps = [10, 100, 1000];
 
     public static readonly (string Name, Func<IQueryable<Item>, IQueryable<object?>> Query)[] Queries =
     [
+        ("of a struct", static q => { Limit limit = new(500); return q.Select(x => new { A = limit.Cut(x.Price) }); }),
         ("of an object around", static q => { Tariff around = new(3); return q.Select(x => new { A = around.Of(x.Price), B = s_tariff.Scaled(x.Price, x.Id) }); }),
         ("of an interface, an override", static q => q.Select(static x => new { A = s_pricing.Of(x.Price), B = s_doubled.Scaled(x.Price, 3), C = ((Tariff)s_doubled).Scaled(x.Price, 3) })),
+        (".NET's own", static q => q.Select(static x => new
+        {
+            A = string.Compare(x.Name, "item 2", StringComparison.OrdinalIgnoreCase), B = Math.BitIncrement(x.Price), C = StringComparer.OrdinalIgnoreCase.Compare(x.Name, "ITEM 3"), D = x.At.IsDaylightSavingTime(),
+        })),
+        ("a leap year", static q => q.Select(static x => new { A = DateTime.IsLeapYear(x.Id + 1), B = DateTime.IsLeapYear(x.At.Year) })),
+        ("of a text that is null", static q => q.Select(static x => new { L = x.Note == null ? null : x.Note.LastIndexOfAny(s_digits).ToString() })),
         ("an object as an argument", static q => q.Select(static x => new { A = Looked(s_steps, x.Price) })),
         ("of a group's values", static q => q.GroupBy(static x => x.Id % 7).Select(static g => new { g.Key, P = PerPiece(g.Key, g.Sum(x => x.Price), g.LongCount()) }).OrderBy(static r => r.Key)),
         ("of a group's values, tested", static q => q.GroupBy(static x => x.Id % 7).Where(static g => Open.Band(g.Sum(x => x.Price)) != "low" && Open.Taxed(g.Key) > 3).Select(static g => new { g.Key, T = s_tariff.Of(g.Max(x => x.Price)) }).OrderBy(static r => r.Key)),
@@ -125,10 +133,9 @@ internal static class UserMethods
         ("a list's items", static q => q.Select(static x => new { x.Id, N = x.Tags.Count(t => Open.Digits(t) == 1 && Open.Same(t) != "t1") })),
     ];
 
-    /// <summary>Run by generated code alone: more parameters than a method called through a delegate may have, and the method of a struct.</summary>
+    /// <summary>Run by generated code alone: more parameters than a method called through a delegate may have.</summary>
     public static readonly (string Name, Func<IQueryable<Item>, IQueryable<object?>> Query)[] OfGeneratedCode =
     [
-        ("of a struct", static q => { Limit limit = new(500); return q.Select(x => new { A = limit.Cut(x.Price) }); }),
         ("nine parameters", static q => q.Select(static x => new { A = Open.Nine(x.Id, x.Price, x.Id, x.Price, 3, x.Price, x.Id, 0.5, x.Tiny) })),
     ];
 

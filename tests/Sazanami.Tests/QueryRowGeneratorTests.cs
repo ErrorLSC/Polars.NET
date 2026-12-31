@@ -122,6 +122,9 @@ public sealed class QueryRowGeneratorTests
     [InlineData("R().Select(r => r.Id.Added(TimeSpan.Zero))", "call global::Of.Added(int, global::System.TimeSpan)")]
     [InlineData("from r in R() let b = Of.One(r.Id) where b > 1 select b", "call global::Of.One(double)")]
     [InlineData("(System.Linq.Expressions.Expression<Func<Row, double>>)(r => Of.One(r.Id))", "call global::Of.One(double)")]
+    [InlineData("R().Select(r => Math.BitIncrement((double)r.Id))", "call global::System.Math.BitIncrement(double)")]
+    [InlineData("R().Select(r => r.Name.IsNormalized())", "call string.IsNormalized()")]
+    [InlineData("R().Select(r => StringComparer.Ordinal.Compare(r.Name, \"a\"))", "call global::System.StringComparer.Compare(string, string)")]
     [InlineData("R().Select(r => Of.Now.By(r.Id))", "call global::Rule.By(double)")]
     [InlineData("R().Select(r => ((IRule)Of.Now).By(r.Id))", "call global::IRule.By(double)")]
     [InlineData("R().Select(r => new Own().Twice(r.Id))", "call global::Rule.Twice(int)")]
@@ -135,7 +138,8 @@ public sealed class QueryRowGeneratorTests
     [InlineData("Of.One(2)")]
     [InlineData("R().Select(r => Of.Sum(r.Counts))")]
     [InlineData("R().Select(r => Of.Sum(r.Id, r.Name))")]
-    [InlineData("R().Select(r => Math.BitIncrement((double)r.Id))")]
+    [InlineData("R().Select(r => new List<int>().Contains(r.Id))")]
+    [InlineData("R().Select(r => r.Counts.Count())")]
     [InlineData("Of.X(R())")]
     public void AnyOtherMethod_IsNot(string code) => Assert.DoesNotContain("// call", Run($"{Rows} static object X() => {code}; }} {Methods}"));
 

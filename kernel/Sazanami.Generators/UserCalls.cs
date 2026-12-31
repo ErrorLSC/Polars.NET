@@ -6,7 +6,7 @@ namespace Kaminari.Sazanami.Generators;
 
 /// <summary>
 /// The methods that queries call on their rows: for each a struct whose call the engine's loop has in it, instead of a delegate for each row. The methods a query is said to run
-/// are those of the caller's own code and libraries, with parameters and a result of one value each, or the same for every row (what a method is called on is one); what this leaves out is called through a delegate, or refused without dynamic code.
+/// are those of the caller's own code and libraries, and .NET's own (some of which the engine has operators for, and does not call), with parameters and a result of one value each, or the same for every row (what a method is called on is one); what this leaves out is called through a delegate, or refused without dynamic code.
 /// </summary>
 internal static class UserCalls
 {
@@ -20,7 +20,7 @@ internal static class UserCalls
         // (An extension method as the static one it is.)
         IMethodSymbol method = called.ReducedFrom is { } extension ? extension.IsGenericMethod ? extension.Construct([.. called.TypeArguments]) : extension : called;
         while (method.OverriddenMethod is { } overridden) method = overridden;
-        if (method.MethodKind != MethodKind.Ordinary || method.IsStatic && method.Parameters.Length == 0 || method.ContainingType is not { } declaring || !IsUsers(declaring, query)) return null;
+        if (method.MethodKind != MethodKind.Ordinary || method.IsStatic && method.Parameters.Length == 0 || method.ContainingType is not { } declaring || !IsCalled(declaring, query)) return null;
         if (method.Parameters.Any(static p => p.RefKind != RefKind.None || p.Type.IsRefLikeType || !IsValue(p.Type) && p.Type is not (INamedTypeSymbol or IArrayTypeSymbol)) || declaring.IsRefLikeType || !IsValue(method.ReturnType)) return null;
         ITypeSymbol[] signature = [.. method.TypeArguments, .. method.Parameters.Select(static p => p.Type)];
         if (!model.Compilation.IsSymbolAccessibleWithin(method, model.Compilation.Assembly) || !IsNamed(declaring, model.Compilation) || !signature.Append(method.ReturnType).All(t => IsNamed(t, model.Compilation))) return null;
@@ -71,11 +71,13 @@ internal static class UserCalls
         _ => false,
     });
 
-    /// <summary>Whether a type is not .NET's, F#'s or ours: the methods of those the query compiler knows by their names, or refuses.</summary>
-    private static bool IsUsers(INamedTypeSymbol declaring, INamedTypeSymbol query) => declaring.ContainingAssembly is var assembly
+    /// <summary>Whether a type is not one of LINQ's, a collection of .NET's, F#'s or ours: the methods of those the query compiler knows by their names, or refuses.</summary>
+    private static bool IsCalled(INamedTypeSymbol declaring, INamedTypeSymbol query) => declaring.ContainingAssembly is var assembly
         && !(SymbolEqualityComparer.Default.Equals(assembly, query.ContainingAssembly) && declaring.ContainingNamespace.ToDisplayString() is "Kaminari" or "Kaminari.Linq" or "Kaminari.Linq.Windows" or "Kaminari.Sql")
-        && assembly.Name is not ("System" or "mscorlib" or "netstandard" or "FSharp.Core" or "Kaminari.Sazanami" or "Kaminari.Samidare")
-        && !assembly.Name.StartsWith("System.", StringComparison.Ordinal) && !assembly.Name.StartsWith("Microsoft.VisualBasic", StringComparison.Ordinal);
+        && assembly.Name is not ("FSharp.Core" or "Kaminari.Sazanami" or "Kaminari.Samidare")
+        && !(IsNets(assembly.Name) && declaring.ContainingNamespace.ToDisplayString() is "System.Linq" or "System.Collections" or "System.Collections.Generic" or "System.Collections.Immutable" or "System.Collections.Frozen");
+
+    private static bool IsNets(string assembly) => assembly is "System" or "mscorlib" or "netstandard" || assembly.StartsWith("System.", StringComparison.Ordinal);
 
     /// <summary>Whether generated code can write the name of a type.</summary>
     private static bool IsNamed(ITypeSymbol type, Compilation compilation) => type is IArrayTypeSymbol array ? IsNamed(array.ElementType, compilation) : type is INamedTypeSymbol { IsAnonymousType: false, IsFileLocal: false, TypeKind: not TypeKind.Error } named

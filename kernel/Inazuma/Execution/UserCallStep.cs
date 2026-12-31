@@ -1,3 +1,4 @@
+using System.Globalization;
 using Kaminari.Sazanami.Blocks;
 using Kaminari.Sazanami.Data.Udf;
 using Kaminari.Sazanami.Filters;
@@ -5,11 +6,14 @@ using Kaminari.Sazanami.Filters;
 namespace Kaminari.Inazuma.Execution;
 
 /// <summary>
-/// What a method of the user's gives for the values of <paramref name="inputs"/>: called once for each row of <paramref name="active"/>, in their order, but for those where a
-/// parameter without room for a null would be given one, whose result is null. What it throws is the query's failure, as it is.
+/// What a method of .NET code, the user's or .NET's own, gives for the values of <paramref name="inputs"/>: called once for each row of <paramref name="active"/>, in their order, but for those where a
+/// parameter without room for a null would be given one, whose result is null. What it throws is the query's failure, as it is. It runs under the
+/// culture of whoever bound the query, which each run does anew, on whatever thread.
 /// </summary>
 internal sealed class UserCallStep(int target, int[] inputs, UserFunction function, IUserArgument[] arguments, ActiveRows active) : Step
 {
+    private readonly CultureInfo _culture = CultureInfo.CurrentCulture;
+
     public override IEnumerable<int> Reads => [.. inputs, .. active.Tests.Select(static t => t.Test)];
 
     public override int Writes => target;
@@ -26,8 +30,18 @@ internal sealed class UserCallStep(int target, int[] inputs, UserFunction functi
         UserRun run = worker.State(this, static (step, _) => ((UserCallStep)step).Open());
         Span<ulong> rows = active.Load(worker);
         run.Load(worker.Gather(inputs), rows, worker.Length, worker.Scratch);
-        if (worker.IsApart) InvokeApart(worker, run, rows);
-        else run.Invoke(rows);
+        CultureInfo before = CultureInfo.CurrentCulture;
+        bool isOther = !ReferenceEquals(before, _culture);
+        if (isOther) CultureInfo.CurrentCulture = _culture;
+        try
+        {
+            if (worker.IsApart) InvokeApart(worker, run, rows);
+            else run.Invoke(rows);
+        }
+        finally
+        {
+            if (isOther) CultureInfo.CurrentCulture = before;
+        }
         worker.Registers[target] = run.Store(rows, worker.Length, worker.Scratch);
     }
 

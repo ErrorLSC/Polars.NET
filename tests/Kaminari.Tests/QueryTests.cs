@@ -327,17 +327,17 @@ public sealed class QueryTests
         string fold = Refused(() => orders.Select(static x => x.Id).Aggregate(static (a, b) => a + b)).Message;
         Assert.Contains("Aggregate folds the rows by a function of the caller's", fold);
         Assert.Contains("AsEnumerable().Aggregate(...)", fold);
-        Assert.Contains("it calls a method the engine has no operator for and does not call (Compare)", Refused(() => orders.Count(static x => string.Compare(x.Region, "north") > 0)).Message);
+        Assert.Contains("it calls a method the engine has no operator for and does not call (Invoke)", Refused(() => orders.Count(static x => s_length(x.Region) > 0)).Message);
         Assert.Contains("Contains reads the rows by a function or a comparer", Refused(() => orders.Select(static x => x.Region).Contains("NORTH", StringComparer.OrdinalIgnoreCase)).Message);
-        Assert.Contains("(Compare)", Refused(() => orders.GroupBy(static x => string.Compare(x.Region, "north")).First()).Message);
+        Assert.Contains("(Invoke)", Refused(() => orders.GroupBy(static x => s_length(x.Region)).First()).Message);
 
         string folded = Refused(() => orders.AggregateBy(static x => x.Region, 0, static (sum, x) => sum + x.Quantity).ToList()).Message;
         Assert.Contains("(AggregateBy)", folded);
         Assert.Contains("its key, its aggregates", folded);
 
-        NotSupportedException function = Refused(() => orders.Select(static x => string.Compare(x.Region, "north")).ToList());
+        NotSupportedException function = Refused(() => orders.Select(static x => s_length(x.Region)).ToList());
         Assert.Equal(RefusalKind.Method, ((QueryRefusedException)function).Kind);
-        Assert.Contains("it calls a method the engine has no operator for and does not call (Compare)", function.Message);
+        Assert.Contains("it calls a method the engine has no operator for and does not call (Invoke)", function.Message);
         Assert.Contains("methods of your own that take values of the row", function.Message);
 
         string cast = Refused(() => orders.Cast<object>().Cast<Customer>().ToList()).Message;
@@ -426,6 +426,8 @@ public sealed class QueryTests
         Assert.Contains($"`y.Id` has no value at row {missing}", read);
         Assert.Contains("missing where nothing on its side matches", read);
     }
+
+    private static readonly Func<string, int> s_length = static text => text.Length;
 
     private static int Twice(int value) => value * 2;
 

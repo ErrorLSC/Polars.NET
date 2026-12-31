@@ -6,13 +6,13 @@ using Microsoft.FSharp.Collections;
 
 namespace Kaminari.Inazuma.Binding;
 
-// Methods of the user's.
+// Methods of .NET code: the user's, and .NET's own that no operator stands for.
 internal sealed partial class ExpressionBinder
 {
-    /// <summary>The register of what a method of the user's gives; <see cref="None"/> where it is not called, noted with the reason. Null for another expression, and a call the plan does not know as one of such a method.</summary>
+    /// <summary>The register of what a method gives; <see cref="None"/> where it is not called, noted with the reason. Null for another expression.</summary>
     private int? Called(ScalarExpr e, string node)
     {
-        if (e is not ScalarExpr.Udf { invoker: UdfInvoker.Call { Item: { IsUsers: true } call } } udf) return null;
+        if (e is not ScalarExpr.Udf { invoker: UdfInvoker.Call { Item: { Method: not null } call } } udf) return null;
         // On the rows of a branch alone: elsewhere it is null.
         if (call.IsGuarded && udf.args.Last() is var guard && !IsTrue(guard))
         {
@@ -42,7 +42,7 @@ internal sealed partial class ExpressionBinder
             int register = Bind(udf.args[((UserArgument.Input)given[p]).index], node);
             if (register != None && !parameter.IsReadFrom(TypeOf(register))) register = Bind(ScalarExpr.NewCast(Name(register), LogicalType.NewArrow(parameter.Stored), true), node);
             if (register == None) return None;
-            arguments[p] = new UserInput(inputs.Count, TypeOf(register));
+            arguments[p] = new UserInput(inputs.Count, TypeOf(register), !parameter.TakesNull || p == 0 && UserFunctions.IsOnFirst(call.Method));
             inputs.Add(register);
         }
         return Failing(e, function.Result.Stored, [.. inputs], true, true, OwnDigits(function.Result.Stored), node, (target, active, _) => new UserCallStep(target, [.. inputs], function, arguments, active!));

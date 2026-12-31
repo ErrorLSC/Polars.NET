@@ -85,9 +85,11 @@ public sealed class AsOfJoinTests
         Query<int> inner = (Query<int>)trades.AsQuery().AsOfJoin(quotes, (t, q) => t.Time >= q.Time && q.Price > 5 && t.Quantity < 60, (t, q) => t.Id);
         Assert.Contains("Filter: (col(\"Quantity\") < 60L)", inner.Plan);
         Assert.Contains("Filter: (col(\"Price\") > 5)", inner.Plan);
-        Assert.Throws<QueryRefusedException>(() => trades.AsQuery().AsOfJoin(quotes, (t, q) => t.Time >= q.Time && string.Compare(q.Symbol, "b") > 0, (t, q) => t.Id).ToList());
-        Assert.Throws<QueryRefusedException>(() => trades.AsQuery().AsOfLeftJoin(quotes, (t, q) => t.Time >= q.Time && string.Compare(t.Symbol, "b") > 0, (t, q) => t.Id).ToList());
+        Assert.Throws<QueryRefusedException>(() => trades.AsQuery().AsOfJoin(quotes, (t, q) => t.Time >= q.Time && s_isOurs(q.Venue), (t, q) => t.Id).ToList());
+        Assert.Throws<QueryRefusedException>(() => trades.AsQuery().AsOfLeftJoin(quotes, (t, q) => t.Time >= q.Time && s_isOurs(t.Venue), (t, q) => t.Id).ToList());
     }
+
+    private static readonly Func<int, bool> s_isOurs = static venue => venue > 0;
 
     // Of one query text with another length of time each: the length is part of what a plan is kept by.
     [Fact]

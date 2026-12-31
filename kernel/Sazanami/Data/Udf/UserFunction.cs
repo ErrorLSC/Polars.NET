@@ -88,8 +88,8 @@ public abstract class UserFunction
 /// <summary>What a parameter is given: a column of a type, or one value for every row.</summary>
 internal interface IUserArgument;
 
-/// <summary>A column, the <paramref name="Input"/>-th of those given to <see cref="UserRun.Invoke"/>.</summary>
-internal sealed record UserInput(int Input, Apache.Arrow.Types.IArrowType Type) : IUserArgument;
+/// <summary>A column, the <paramref name="Input"/>-th of those given to <see cref="UserRun.Load"/>; <paramref name="SkipsNull"/>: the method is not called where it is null, and gives null.</summary>
+internal sealed record UserInput(int Input, Apache.Arrow.Types.IArrowType Type, bool SkipsNull) : IUserArgument;
 
 /// <summary>One value for every row.</summary>
 internal sealed record UserConstant(object? Value) : IUserArgument;
@@ -108,14 +108,14 @@ internal abstract unsafe class UserRun(UserFunction function, IUserArgument[] ar
     private protected UserBuffer Results { get; } = function.Result.Open(function.Result.Stored);
 
     /// <summary>
-    /// Reads the values the next calls are given, of <paramref name="rows"/>, from which it takes those where a parameter without room for a null would be given one: the
-    /// method is not called there.
+    /// Reads the values the next calls are given, of <paramref name="rows"/>, from which it takes those where one is null that the method is not called with
+    /// (<see cref="UserInput.SkipsNull"/>).
     /// </summary>
     public void Load(ReadOnlySpan<ColumnBlock> inputs, Span<ulong> rows, int length, BlockScratch scratch)
     {
         for (int p = 0; p < arguments.Length; p++)
         {
-            if (function.Parameters[p].TakesNull || arguments[p] is not UserInput given) continue;
+            if (arguments[p] is not UserInput { SkipsNull: true } given) continue;
             Span<ulong> valid = scratch.RentMask(length);
             if (!inputs[given.Input].LoadValid(valid)) Masks.And(rows, valid);
         }
