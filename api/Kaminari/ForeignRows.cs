@@ -65,8 +65,8 @@ internal static class ForeignRows
         return Framed(named, rows.Take());
     }
 
-    /// <summary>The columns others read of a frame's: with the UUIDs marked as Arrow marks them.</summary>
-    public static Schema SchemaOf(HeldRows rows) => new([.. rows.Schema.FieldsList.Select(FileColumns.Marked)], rows.Schema.Metadata);
+    /// <summary>Columns as others read them: with the UUIDs marked as Arrow marks them.</summary>
+    public static Schema Marked(Schema schema) => new([.. schema.FieldsList.Select(FileColumns.Marked)], schema.Metadata);
 
     /// <summary>A batch of a frame as a reference of the caller's to its memory. A column that lies in another way than the schema says (texts as a dictionary) is converted, for all batches to have one type.</summary>
     public static RecordBatch Handed(Schema schema, RecordBatch batch)
@@ -150,20 +150,21 @@ internal static class ForeignRows
         new(new HeldRows(new([.. schema.FieldsList.Select((f, c) => f.IsNullable || batches.All(b => ArrowNulls.Count(b.Column(c)) == 0) ? f : new Field(f.Name, f.DataType, true, f.Metadata))], schema.Metadata), batches));
 }
 
-/// <summary>The batches of a frame for others, each a reference more to its memory.</summary>
-internal sealed class HandedStream(HeldRows rows) : IBatchStream
+/// <summary>The batches of a frame or of a run for others, each a reference more to its memory, all with the same columns.</summary>
+/// <param name="schema">The rows' columns.</param>
+/// <param name="batches">The rows, disposed with this.</param>
+internal sealed class HandedStream(Schema schema, IBatchStream batches) : IBatchStream
 {
-    private readonly IBatchStream _batches = rows.Read();
+    public Schema Schema { get; } = ForeignRows.Marked(schema);
 
-    public Schema Schema { get; } = ForeignRows.SchemaOf(rows);
+    public async ValueTask<RecordBatch?> ReadNextRecordBatchAsync(CancellationToken cancellationToken = default) => Handed(await batches.ReadNextRecordBatchAsync(cancellationToken).ConfigureAwait(false));
 
-    public ValueTask<RecordBatch?> ReadNextRecordBatchAsync(CancellationToken cancellationToken = default) => new(ReadNextRecordBatch(cancellationToken));
+    public RecordBatch? ReadNextRecordBatch(CancellationToken cancellationToken = default) => Handed(batches.ReadNextRecordBatch(cancellationToken));
 
-    public RecordBatch? ReadNextRecordBatch(CancellationToken cancellationToken = default)
+    private RecordBatch? Handed(RecordBatch? batch)
     {
-        using RecordBatch? batch = _batches.ReadNextRecordBatch(cancellationToken);
-        return batch is null ? null : ForeignRows.Handed(Schema, batch);
+        using (batch) return batch is null ? null : ForeignRows.Handed(Schema, batch);
     }
 
-    public void Dispose() => _batches.Dispose();
+    public void Dispose() => batches.Dispose();
 }

@@ -1,6 +1,7 @@
 using System.Data.Common;
 using System.Diagnostics.CodeAnalysis;
 using Apache.Arrow;
+using Apache.Arrow.Ipc;
 using Kaminari.Inazuma;
 using Kaminari.Inazuma.Files;
 using Kaminari.Linq;
@@ -107,6 +108,17 @@ public sealed partial class Query
 
     /// <inheritdoc cref="ToDataReader"/>
     public async Task<DbDataReader> ToDataReaderAsync(CancellationToken cancellationToken = default) => await ReaderAsync(async: true, cancellationToken).ConfigureAwait(false);
+
+    /// <summary>
+    /// Runs the query: its rows as a stream of Arrow's batches, worked out as they are read and never all in memory, for what reads one (ADBC, Flight, the C interface). The caller disposes
+    /// each batch, and the stream: the run ends there.
+    /// </summary>
+    /// <exception cref="NotSupportedException">The engine does not run the query as a whole.</exception>
+    public IArrowArrayStream ToArrowStream()
+    {
+        CompiledQuery query = Current();
+        return new HandedStream(query.Schema, query.Execute());
+    }
 
     private async ValueTask<DbDataReader> ReaderAsync(bool async, CancellationToken cancellationToken)
     {

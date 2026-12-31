@@ -4,6 +4,7 @@ using Apache.Arrow;
 using Apache.Arrow.Ipc;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Builders;
+using Kaminari.Linq;
 using Kaminari.Sql;
 
 namespace Kaminari.Tests;
@@ -88,6 +89,29 @@ public sealed class ExchangeTests
         Assert.Equal("arrow.uuid", empty.Schema.GetFieldByName("Key").Metadata["ARROW:extension:name"]);
         using DataFrame again = DataFrame.FromArrow(empty.Schema, []);
         Assert.Equal(none.ColumnCount, again.ColumnCount);
+    }
+
+    /// <summary>The rows come as they are worked out: a source without an end is read no further than asked for.</summary>
+    [Fact]
+    public async Task AQuery_IsAStreamOfBatches()
+    {
+        SqlCatalog catalog = new();
+        catalog.Add("numbers", Endless().AsQuery(null, batchRows: 100));
+        catalog.Add("items", Items.AsQuery());
+        using (IArrowArrayStream numbers = catalog.Query("SELECT value * 2 AS twice FROM numbers").ToArrowStream())
+        {
+            using RecordBatch first = await numbers.ReadNextRecordBatchAsync();
+            Assert.Equal(("twice", 2), (numbers.Schema.FieldsList[0].Name, ((Int32Array)first.Column(0)).GetValue(1)));
+        }
+        using IArrowArrayStream items = catalog.Query("SELECT * FROM items ORDER BY Id").ToArrowStream();
+        Assert.Equal("arrow.uuid", items.Schema.GetFieldByName("Key").Metadata["ARROW:extension:name"]);
+        using DataFrame all = await DataFrame.FromArrowAsync(items);
+        Assert.Equivalent(Items, all.As<Item>().ToList(), strict: true);
+
+        static IEnumerable<int> Endless()
+        {
+            for (int i = 0; ; i++) yield return i < 10_000_000 ? i : throw new InvalidOperationException("Read on.");
+        }
     }
 
     /// <summary>A buffer made of bare memory is another's to free: its values are copied. The schema's word on nulls gives way to the values.</summary>

@@ -65,11 +65,28 @@ List<string> large = totals.As<CityTotal>().Where(t => t.Total > 1000).Select(t 
 record CityTotal(string City, decimal Total);
 ```
 
+Rows kept in memory, to look at, to query again and to hand on:
+
+```csharp
+using Kaminari;
+using Kaminari.Linq;
+using Kaminari.Sql;
+
+using DataFrame<Sale> paid = Query.ScanParquet<Sale>("sales/**/*.parquet").Where(s => s.Paid).ToDataFrame();
+
+paid.Show();                                              // the first and the last rows, as a table
+paid.Summarize().Show();                                  // nulls, distinct values, least, greatest and mean of each column
+paid.Select(s => s.Region).ValueCounts().Show();          // how often each region comes
+paid.Sql("SELECT Region, sum(Amount) FROM self GROUP BY Region").Show();
+
+record Sale(string Region, decimal Amount, DateOnly Day, bool Paid);
+```
+
 ## Namespaces
 
 | Namespace | What it is for |
 |---|---|
-| `Kaminari` | What a query is: `Query` and `Query<T>`, and the ways in: `Query.ScanParquet(path)` and its like over files, `Query.ScanRows(rows)` over rows in memory. LINQ's own steps (`System.Linq`) need no more |
+| `Kaminari` | What a query is: `Query` and `Query<T>`, and the ways in: `Query.ScanParquet(path)` and its like over files, `Query.ScanRows(rows)` over rows in memory; and rows kept, `DataFrame` and `DataFrame<T>`. LINQ's own steps (`System.Linq`) need no more |
 | `Kaminari.Linq` | `rows.AsQuery()`, the same as `Query.ScanRows(rows)`, the joins by the nearest row (`AsOfJoin`, `AsOfLeftJoin`) the awaited forms (`ToListAsync`, ...) and those that write files (`WriteParquet`, ...): extensions of any `IEnumerable<T>` and `IQueryable<T>`, seen only where they are asked for |
 | `Kaminari.Linq.Windows` | Window functions on values (`e.Amount.Sum().Over(e.Shop)`) and `Window`. Apart, as they are extensions of every number and text: a file that does not open it is offered none of them |
 | `Kaminari.Sql` | `SqlCatalog`: SQL over tables by name |
@@ -125,7 +142,7 @@ record CityTotal(string City, decimal Total);
 * **Files written**: `WriteParquet`, `WriteCsv`, `WriteJson`, `WriteIpc`, `WriteAvro` and `WriteExcel` end a query, LINQ's or SQL's, and run it there and then; each takes a path or a stream and the writer's options of
   `Seseragi.Files`, has an `Async` form, and gives how many rows it wrote. What the format has no place for (a list in CSV) and what the engine cannot run is refused before a row is read.
   * **A file is there whole or not at all**: it is written beside its place and renamed into it, so a query may read `a.parquet` and be written to it, and a run that fails or is cancelled leaves what was there. A stream stays open, and holds a part where the run fails.
-  * The columns are the members of the rows in their order, by their names or those `[JsonPropertyName]` gives, so that the `Scan` of the same type reads them again; rows of one value each have the column `value`. A `Guid` is a UUID, or text in CSV,
+  * The columns are the members of the rows in their order, by their names or those `[JsonPropertyName]` gives, so that the `Scan` of the same type reads them again; rows of one value each have one column, named as the one they come from, else `value`. A `Guid` is a UUID, or text in CSV,
     JSON and Excel (inside a list or a record of the other formats the 16 bytes .NET keeps); an enum is the names of its members; a row that is null is one of nulls.
   * **A Parquet file says the order of its rows** where the query has one by columns (`OrderBy`, `ORDER BY`, or that of what it reads), for the whole file: a query over it, or over files that follow each other, sorts them no more. The options' `SortingColumns` say another.
   * `WriteParquetDataset` and its like (not Excel) write files under a directory or into a store: `WriteParquetDataset("sales", dataset: new() { PartitionBy = ["Region"], MaxRowsPerFile = 1_000_000 })`. Files there already fail the write unless `ExistingData` says to
@@ -152,6 +169,9 @@ record CityTotal(string City, decimal Total);
   those clocks show. `ts AT TIME ZONE 'America/New_York'` reads one in another zone, or makes one of a `TIMESTAMP`. A day or a week written out moves what they show (`ts + INTERVAL '1 day'`: noon stays noon where the clocks change), `INTERVAL '24 hours'`, a `TimeSpan` and the time between two instants pass.
   `now()` and `current_date` are of the run, not of when the query was made.
   A list `b` that holds `a` is asked for as `a <@ b`, with the space: `x <@low` is less than a parameter.
+  A product of decimals has the places of both, by Spark's rule: where that and the whole digits are more than 38 digits, places are cut, down to 6, and the value is rounded without a word. Declared columns seldom come near
+  (`DECIMAL(10, 2) * INTEGER` is a `DECIMAL(21, 2)`); a `decimal` of rows in memory is a `DECIMAL(38, 18)`, and times an `INTEGER` a `DECIMAL(38, 7)`. Where more places count, narrow it first: `CAST(price AS DECIMAL(18, 10)) * quantity`.
+  (LINQ keeps 18 places, and fails where the whole digits then have no room.)
   `7 / 2` and `7 // 2` of integers are both 3, truncated toward zero, and NULL by 0; `//` takes nothing but integers (`trunc(x / y)` is for the others).
   Shorter ways to write a query, as DuckDB has them: `FROM t` alone, or before `SELECT`; `TABLE t`; `SELECT * EXCLUDE (a) REPLACE (b + 1 AS b) RENAME (c AS d)`; `UNION [ALL] BY NAME`, where a side without a column has NULLs in it;
   `count(*) FILTER (paid)`; `1_000_000`, `0xFF`. `FETCH FIRST 3 ROWS WITH TIES` gives the rows tied with the third too. `x = ANY (list)` is `x IN` its values, and `> ALL (list)` compares with each; of a list that is NULL either is NULL.
@@ -264,8 +284,7 @@ record CityTotal(string City, decimal Total);
 * **Terminals**: the rows (`ToList`, `ToArray`, `foreach`), as the type the query makes them, and one value (`Count`, `Any`,
   `First`, `Last`, `ElementAt`, `Sum`, `Average`, `Min`, `MaxBy`, `Contains`, `SequenceEqual`, ...), which the engine works out;
   one known early (`Any`, `First`) ends the enumeration there. What has no value fails as LINQ to Objects does.
-  `SequenceEqual` compares the elements of both by their `Equals`, as they come. `Aggregate` is refused: the engine does not
-  fold by a function yet. Elements asked for as a supertype of the rows (`Cast<object>()`, an interface) are the rows, read
+  `SequenceEqual` compares the elements of both by their `Equals`, as they come. Elements asked for as a supertype of the rows (`Cast<object>()`, an interface) are the rows, read
   as the type they are.
 * **Groups and chunks**: the elements of a query may be groups (`GroupBy(..).ToList()`): the engine gives each key with a
   list of its rows, which is handed on as an `IGrouping`. All the rows are then in memory, as with LINQ to Objects; whoever
@@ -273,6 +292,31 @@ record CityTotal(string City, decimal Total);
   `g.Select(x => x.Id)`) are such lists too. `Chunk(n)` as the last step puts each `n` rows in an array as they are read,
   no more than a chunk at a time; a step after it is refused, but one that takes chunks by their place (`Skip`, `Take`,
   `First`, `ElementAt`).
+* **Frames**: a `DataFrame<T>` holds rows in memory, column by column, each read as a `T`; a `DataFrame` those whose columns are known when the program runs, as SQL gives them. `ToDataFrame()` makes one of a query,
+  `DataFrame.From(rows)` of objects; `df.As<T>()`, `df.Column<decimal>("price")` and `AsUntyped()` lead from one to another, sharing the memory where the types are alike.
+  * **A frame computes nothing itself**: what does is a query over it. `DataFrame<T>` is an `IQueryable<T>` (`df.Where(..)`), `df.Sql("SELECT .. FROM self")` works on both, `catalog.Add("sales", df)` makes it a table, `AsQuery()` a query.
+    There are no operations by the names of columns. A column of a `DataFrame<Sale>` is `sales.Select(s => s.Amount)`; `Column<T>(name)` is for a `DataFrame`, whose columns no type names. `foreach`, `df[7]`, `df[^1]`, `ToList` and `ToArray` read the rows as they are; `Schema` tells the columns, `NullCount("city")` the nulls of one.
+  * It never changes, and several threads may read it. Its memory is not the garbage collector's, which does not see how much it is: `Dispose` it. Frames made of one another share memory, freed with the last of them; a query that runs reads
+    it to its end, one that begins later fails.
+  * One value a row is a frame of one column, `DataFrame<decimal>`, which keeps the name of the column it comes from; values that are computed are named `value`, computed keys of groups `key`.
+  * `Show(rows)` writes a table to the console, as wide as that is: long values are cut, then columns in the middle left out. `ToString()` gives the same, 120 characters wide. Of a query `Show` reads the first rows alone.
+  * `Summarize()` reads all rows once: a `DataFrame<ColumnSummary>`, a row for each column. `Min` and `Max` are texts, by SQL's order, and none for lists, records and maps; `Count` is of the rows that have a value. `ValueCounts()` gives the most
+    frequent value first, those as frequent as they first come, a null counted as a value. Both are there for queries too, and awaited.
+* **Databases and Arrow**: `DataFrame.FromReader(command.ExecuteReader())` keeps the result set a reader stands at, `ToDataReader()` gives a frame's or a SQL query's rows to `SqlBulkCopy` and the like. `FromArrow(schema, batches)` and `ToArrow()`
+  are Apache Arrow's `RecordBatch`es, `FromArrowAsync(stream)` and `ToArrowStream()` its streams, which of a SQL query come as they are worked out. What is given stays the caller's; what is taken is the caller's to dispose, and outlives the frame.
+  A name several columns have takes `_1`, `_2`; UUIDs are marked `arrow.uuid`.
+  * **ADBC** needs no more than these. (DuckDB gives UUIDs as texts unless told `SET arrow_lossless_conversion = true`.)
+
+    ```csharp
+    write.SetOption("adbc.ingest.target_table", "sales");
+    write.SetOption("adbc.ingest.mode", "adbc.ingest.mode.create");   // or append, replace
+    write.BindStream(sales.ToArrowStream());
+    write.ExecuteUpdate();
+
+    read.SqlQuery = "SELECT * FROM sales";
+    using IArrowArrayStream rows = read.ExecuteQuery().Stream;
+    using DataFrame back = await DataFrame.FromArrowAsync(rows);
+    ```
 * **Awaited**: each has its form with `Async` (`ToListAsync`, `CountAsync`, `ToDictionaryAsync`, ...), a `Task` with a token to cancel it, and
   `AsAsyncEnumerable()` gives the rows to `await foreach`. The thread is given back where the engine waits for a source to be
   read; it computes on the thread that asked. `Query<T>` is no `IAsyncEnumerable<T>`: .NET's own `Where` over those would then
@@ -284,6 +328,10 @@ record CityTotal(string City, decimal Total);
 |---|---|
 | `Query.Scan.cs` | `Query.Scan...`: the entries over rows in memory and files (the tables: `RowsSource.cs`, `kernel/Inazuma.Files`) |
 | `Query.Untyped.cs` | `Query`: a query whose columns are known when it is made (files without a row type, SQL), and the ways its rows are read |
+| `DataFrame.cs`, `DataFrameOfT.cs` | The frames; the rows they hold and share: `HeldRows.cs`; a query's columns as the members of a type: `FrameColumns.cs` |
+| `TableSchema.cs`, `ColumnInfo.cs`, `ValueNames.cs` | Columns as the caller sees them, and the names of single values |
+| `FrameText.cs`, `Summary.cs`, `ForeignRows.cs` | Frames as tables of text (`Sazanami/Display`), what their columns hold, and frames of a database's and Arrow's rows |
+| `Linq/FrameExtensions.cs` | `ToDataFrame`, `Show`, `Summarize` and `ValueCounts` of LINQ's queries |
 | `Linq/WriteExtensions.cs`, `Query.Write.cs` | The methods that write files, of LINQ's queries and of those without a row type |
 | `Files/FileColumns.cs` | A planned query bound with the columns of a file: names, UUIDs, marks, the order it declares |
 | `Files/FileFormats.cs`, `Files/FileWrites.cs` | The formats' writers as a run drives them; one file whole or not at all, a stream, a dataset |
@@ -309,5 +357,6 @@ record CityTotal(string City, decimal Total);
 facade and by LINQ to Objects; one that is refused is listed with its reasons in `refused.tsv`, which so says what is
 refused, no more and no less. `QueryTests.cs` has what the shapes cannot tell (when rows are enumerated and let go,
 failures, what a refusal says). `ScanShapeTests.cs` runs every shape again from files of each format; `ScanTests.cs` has the rules of columns, types, partitions and options. Every shape
-runs over a SQL query over a view too, as rows of a type. `WriteTests.cs` writes the rows of every shape in each format and reads them again, and has the rules of what is written. `SqlCatalogTests.cs` has the rules of catalogs, `As<T>` and data readers, `SqlParameterTests.cs` those of parameters. `tests/Kaminari.Aot.Tests` publishes the
+runs over a SQL query over a view too, as rows of a type. `WriteTests.cs` writes the rows of every shape in each format and reads them again, and has the rules of what is written. `DataFrameTests.cs`, `ShowTests.cs`, `SummaryTests.cs` and `ExchangeTests.cs` have the rules of frames.
+`SqlCatalogTests.cs` has the rules of catalogs, `As<T>` and data readers, `SqlParameterTests.cs` those of parameters. `tests/Kaminari.Aot.Tests` publishes the
 same shapes with Native AOT and compares what they give with the JIT's rows and with LINQ to Objects.

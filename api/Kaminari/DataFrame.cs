@@ -185,7 +185,7 @@ public sealed class DataFrame : IDisposable
     /// <exception cref="ObjectDisposedException">The frame was disposed.</exception>
     public RecordBatch[] ToArrow()
     {
-        using HandedStream stream = new(Rows);
+        using HandedStream stream = new(Rows.Schema, Rows.Read());
         List<RecordBatch> batches = [];
         try
         {
@@ -204,7 +204,7 @@ public sealed class DataFrame : IDisposable
     /// outlives both.
     /// </summary>
     /// <exception cref="ObjectDisposedException">The frame was disposed.</exception>
-    public IArrowArrayStream ToArrowStream() => new HandedStream(Rows);
+    public IArrowArrayStream ToArrowStream() => new HandedStream(Rows.Schema, Rows.Read());
 
     /// <summary>
     /// The rows one after another, read by the names and the places of their columns, by whatever reads a database (Dapper, <c>SqlBulkCopy</c>, <c>DataTable.Load</c>). The caller disposes
