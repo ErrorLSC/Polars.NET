@@ -1535,6 +1535,16 @@ module internal PipelineStageParser =
             && not (isTupleOrAnonType entity.Type)
             ->
             spelledEntity entity |> Option.map (fun body -> Expression.Lambda(body, key.Parameters)) |> Option.defaultValue key
+        // A row of values that is its own key (`rows.Select(x => new { x.Shop, x.Paid }).GroupBy(r => r)`), as one that names them.
+        | :? ParameterExpression as row when isTupleOrAnonType row.Type && not (row.Type.Name.StartsWith("Tuple`", StringComparison.Ordinal)) ->
+            let constructor' = row.Type.GetConstructors().[0]
+            let members =
+                constructor'.GetParameters()
+                |> Array.mapi (fun i p -> if row.Type.IsValueType then row.Type.GetField $"Item{i + 1}" :> MemberInfo else row.Type.GetProperty p.Name)
+            let values = members |> Array.choose (fun m -> if isNull m then None else Some(Expression.MakeMemberAccess(row, m) :> Expression))
+            if values.Length = 0 || values.Length < members.Length || values |> Array.exists (fun v -> not (ClrTypeHelper.IsScalarType v.Type)) then key
+            elif row.Type.IsValueType then Expression.Lambda(Expression.New(constructor', values), key.Parameters)
+            else Expression.Lambda(Expression.New(constructor', values, members), key.Parameters)
         | _ -> key
 
     /// `body`, which reads a group of the elements a GroupBy makes of its rows, over `rows`, the group of the rows themselves:
