@@ -6,7 +6,7 @@ open Kaminari.Samidare.IR
 /// A value a function of the catalog takes.
 type SqlFunctionParameter =
     { Type: LogicalType
-      /// The names its numbers go by, where it is an enum: it takes them as texts too.
+      /// The names its numbers go by, or those of its items where it is a list, where they are an enum's: it takes them as texts too.
       Names: EnumMapping option }
 
 /// A function of the catalog as a query sees it: the values it takes, what it gives, and its call. (How it is computed is the expression's to say: by .NET code, or by an

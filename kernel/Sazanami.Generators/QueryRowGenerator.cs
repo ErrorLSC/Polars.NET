@@ -65,7 +65,12 @@ public sealed class QueryRowGenerator : IIncrementalGenerator
                 return found.Types.Add(user);
             }
             if (RowTypes.FullName(called.ContainingType) == "System.Linq.Enumerable") return UserCalls.OfItems((InvocationExpressionSyntax)node, query, model, stop).ToImmutableArray();
-            if (called.Name == "AddFunction" && RowTypes.FullName(called.ContainingType) == "Kaminari.Sql.SqlCatalog") return UserCalls.OfFunction((InvocationExpressionSyntax)node, query, model, stop) is { } function ? ImmutableArray.Create(function) : ImmutableArray<GeneratedType>.Empty;
+            if (called.Name == "AddFunction" && RowTypes.FullName(called.ContainingType) == "Kaminari.Sql.SqlCatalog")
+            {
+                if (UserCalls.OfFunction((InvocationExpressionSyntax)node, query, model, stop) is not { } function) return ImmutableArray<GeneratedType>.Empty;
+                foreach (ITypeSymbol record in UserCalls.Records(function)) found.Row(record);
+                return found.Types.Add(UserCalls.Written(function));
+            }
             if (called is not { IsGenericMethod: true } method) return ImmutableArray<GeneratedType>.Empty;
             bool ofQueryable = RowTypes.FullName(method.ContainingType) is "System.Linq.Queryable" or "Kaminari.Linq.AsyncQueryExtensions";
             if (!ofQueryable && method.ContainingType.ContainingNamespace?.ToDisplayString() is not ("Kaminari" or "Kaminari.Linq")) return ImmutableArray<GeneratedType>.Empty;

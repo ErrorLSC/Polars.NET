@@ -3237,17 +3237,22 @@ module internal SqlExpressions =
         | _, (SqlTypeClass.Date | SqlTypeClass.Timestamp), (SqlTypeClass.Date | SqlTypeClass.Timestamp) -> exact
         | _ -> converted v.Expr
 
+    /// Whether an expression is a list written without a value of a type: `[]`, `[NULL]`.
+    and private isUntyped (e: SqlExpr) : bool =
+        match e.Kind with
+        | SqlExprKind.ArrayLiteral items -> items |> List.forall (fun i -> (match i.Kind with SqlExprKind.Literal SqlLiteral.Null -> true | _ -> isUntyped i))
+        | _ -> false
+
+    /// Such a list as one of the type `t`; `refusal` where that is none of lists.
+    and private typedAs (refusal: SqlSpan -> LogicalType -> SqlValue) (t: LogicalType) (e: SqlExpr) : SqlValue =
+        match e.Kind, SqlTypes.classify t with
+        | SqlExprKind.ArrayLiteral items, SqlTypeClass.List item -> listValue (items |> List.map (fun i -> (typedAs refusal item i).Expr)) item
+        | SqlExprKind.ArrayLiteral _, _ -> refusal e.Span t
+        | _ -> nullOf t
+
     /// Values that meet in one type: a list written without a value of a type (`[]`, `[NULL]`) is of the type the others say.
     and private bindTogether (binder: SqlBinder) (what: string) (values: SqlExpr list) : SqlValue list =
-        let rec isUntyped (e: SqlExpr) =
-            match e.Kind with
-            | SqlExprKind.ArrayLiteral items -> items |> List.forall (fun i -> (match i.Kind with SqlExprKind.Literal SqlLiteral.Null -> true | _ -> isUntyped i))
-            | _ -> false
-        let rec typedAs (t: LogicalType) (e: SqlExpr) : SqlValue =
-            match e.Kind, SqlTypes.classify t with
-            | SqlExprKind.ArrayLiteral items, SqlTypeClass.List item -> listValue (items |> List.map (fun i -> (typedAs item i).Expr)) item
-            | SqlExprKind.ArrayLiteral _, _ -> fail binder e.Span $"Cannot {what} a list and {SqlTypes.display t}" None
-            | _ -> nullOf t
+        let typedAs = typedAs (fun span t -> fail binder span $"Cannot {what} a list and {SqlTypes.display t}" None)
         // (Of no size: one without items is none of a fixed size.)
         let rec ofNoSize (t: LogicalType) =
             match SqlTypes.classify t with
@@ -3613,26 +3618,68 @@ module internal SqlExpressions =
     and private catalogFunction (binder: SqlBinder) (span: SqlSpan) (name: string) (called: SqlFunction) (arguments: SqlExpr list) : SqlValue =
         if arguments.Length <> called.Parameters.Length then
             fail binder span $"{name}() takes {called.Parameters.Length} argument(s), not {arguments.Length}" None
-        value (called.Call(List.mapi2 (fun i parameter argument -> givenTo binder name i parameter argument (bind binder argument)) called.Parameters arguments)) called.Result
+        let given (i: int) (parameter: SqlFunctionParameter) (argument: SqlExpr) =
+            givenTo binder argument.Span $"argument {i + 1} of {name}()" parameter.Names parameter.Type
+                (if isUntyped argument && (SqlTypes.classify parameter.Type).IsList then typedAs (fun _ _ -> bind binder argument) parameter.Type argument else bind binder argument)
+        value (called.Call(List.mapi2 given called.Parameters arguments)) called.Result
 
-    /// A value as a parameter of the catalog's function `name` takes it: of its type, or of one whose values it holds as SQL has it (an INTEGER for a DOUBLE), and
-    /// a literal read as one (`'2024-01-31'` for a DATE). Another is not converted unasked.
-    and private givenTo (binder: SqlBinder) (name: string) (index: int) (parameter: SqlFunctionParameter) (argument: SqlExpr) (v: SqlValue) : ScalarExpr =
+    /// A value as a parameter of the catalog's functions takes it: of the type `t`, or of one whose values that holds as SQL has it (an INTEGER for a DOUBLE), and
+    /// a literal read as one (`'2024-01-31'` for a DATE). The items of a list alike, and the fields of a struct, which are found by their names. Another is not
+    /// converted unasked. `what`: what it is, for the messages.
+    and private givenTo (binder: SqlBinder) (span: SqlSpan) (what: string) (names: EnumMapping option) (t: LogicalType) (v: SqlValue) : ScalarExpr =
         let isLiteral = match v.Expr with ScalarExpr.Literal _ -> true | _ -> false
-        let converted (t: LogicalType) = (convert binder argument.Span v t).Expr
-        match SqlTypes.classify v.Type, SqlTypes.classify parameter.Type with
-        | SqlTypeClass.Null, _ -> lit (LiteralValue.Null parameter.Type)
-        | SqlTypeClass.String, _ when parameter.Names.IsSome -> ScalarExpr.EnumConvert(EnumConversion.ToValue, v.Expr, parameter.Names.Value)
+        let converted (t: LogicalType) = (convert binder span v t).Expr
+        let sentence = $"{Char.ToUpperInvariant what.[0]}{what.Substring 1}"
+        match SqlTypes.classify v.Type, SqlTypes.classify t with
+        | SqlTypeClass.Null, _ -> lit (LiteralValue.Null t)
+        | SqlTypeClass.List _, SqlTypeClass.List item ->
+            let list = ofAnySize v
+            let own = match SqlTypes.classify list.Type with SqlTypeClass.List own -> own | _ -> item
+            match list.Expr, givenTo binder span $"an item of {what}" names item (value (ScalarExpr.Column "") own) with
+            | ScalarExpr.Literal(LiteralValue.EmptyList _), _ -> lit (LiteralValue.EmptyList item)
+            | list, ScalarExpr.Column "" -> list
+            | list, each -> ScalarExpr.Function(ScalarFunction.ListEval, [ list; each ], LogicalType.ListOf item)
+        | SqlTypeClass.Struct own, SqlTypeClass.Struct fields ->
+            // The field a member is read from: of its name, else but for case, else but for underscores.
+            let find (name: string) =
+                let one (isIt: string -> bool) = match own |> List.filter (fst >> isIt) with [ found ] -> Some found | _ -> None
+                one ((=) name)
+                |> Option.orElseWith (fun () -> one (fun n -> String.Equals(n, name, StringComparison.OrdinalIgnoreCase)))
+                |> Option.orElseWith (fun () -> one (fun n -> Kaminari.Sazanami.Arrow.TypeSystem.ArrowNames.AreAlike(n, name)))
+            let found =
+                fields
+                |> List.map (fun (name, _) ->
+                    match find name with
+                    | Some(field, _) -> field
+                    | None ->
+                        let written = fields |> List.map (fun (n, _) -> $"'{n}': ...") |> String.concat ", "
+                        fail binder span $"{sentence} has no field {name}" (Some $"It is made of its members: {{{written}}}."))
+            let fieldOf (name: string) (t: LogicalType) (field: SqlValue) = givenTo binder span $"field {name} of {what}" None t field
+            // (As it is, where it has just those fields, each of the type.)
+            let isSame = List.map fst own = List.map fst fields && List.forall2 (fun (n, x) (_, y) -> fieldOf n y (value (ScalarExpr.Column n) x) = ScalarExpr.Column n) own fields
+            if isSame then v.Expr
+            else
+                let source = List.zip (List.map fst fields) found |> dict
+                structsAs own fields (fun read (name, t) -> fieldOf name t (read |> List.find (fun (n, _) -> n = source.[name]) |> snd)) v.Expr
+        | SqlTypeClass.String, _ when names.IsSome -> ScalarExpr.EnumConvert(EnumConversion.ToValue, v.Expr, names.Value)
         | given, taken when given = taken -> v.Expr
         | SqlTypeClass.Decimal _, SqlTypeClass.Decimal _ -> v.Expr
         | SqlTypeClass.Integer(bits, signed), SqlTypeClass.Decimal _ -> converted (SqlTypes.decimal (SqlTypes.integerDecimal bits signed))
-        | (SqlTypeClass.Integer _ | SqlTypeClass.Decimal _), _ when (widenLiteral v.Expr parameter.Type).IsSome -> converted parameter.Type
+        | (SqlTypeClass.Integer _ | SqlTypeClass.Decimal _), _ when (widenLiteral v.Expr t).IsSome -> converted t
         // (Which SQL has meet a REAL in a DOUBLE, for those it does not hold.)
-        | SqlTypeClass.Integer(bits, _), SqlTypeClass.Floating 32 when bits <= 16 -> converted parameter.Type
-        | given, taken when (given <> SqlTypeClass.String || isLiteral) && (SqlTypes.common v.Type parameter.Type |> Option.exists (fun t -> SqlTypes.classify t = taken)) -> converted parameter.Type
-        | _ ->
-            let taken = if parameter.Names.IsSome then $"{SqlTypes.display LogicalTypes.String} or {SqlTypes.display parameter.Type}" else SqlTypes.display parameter.Type
-            fail binder argument.Span $"Argument {index + 1} of {name}() is of type {taken}, not {SqlTypes.display v.Type}" (Some $"Convert it with CAST(... AS {SqlTypes.display (if parameter.Names.IsSome then LogicalTypes.String else parameter.Type)}).")
+        | SqlTypeClass.Integer(bits, _), SqlTypeClass.Floating 32 when bits <= 16 -> converted t
+        | given, taken when (given <> SqlTypeClass.String || isLiteral) && (SqlTypes.common v.Type t |> Option.exists (fun t -> SqlTypes.classify t = taken)) -> converted t
+        | given, taken ->
+            let shown = if names.IsNone then SqlTypes.display t else $"{SqlTypes.display LogicalTypes.String} or {SqlTypes.display t}"
+            let hint =
+                match given, taken with
+                | SqlTypeClass.List _, _ -> "It takes one value."
+                | _, SqlTypeClass.List _ -> "The values of a group are list(...), in an order list(... ORDER BY ...)."
+                | _, SqlTypeClass.Struct fields ->
+                    let written = fields |> List.map (fun (n, _) -> $"'{n}': ...") |> String.concat ", "
+                    $"An object is made of its members: {{{written}}}."
+                | _ -> $"Convert it with CAST(... AS {SqlTypes.display (if names.IsSome then LogicalTypes.String else t)})."
+            fail binder span $"{sentence} is of type {shown}, not {SqlTypes.display v.Type}" (Some hint)
 
     and private scalarFunction (binder: SqlBinder) (span: SqlSpan) (name: string) (call: SqlFunctionCall) : SqlValue =
         if call.Distinct then fail binder span $"DISTINCT is for aggregates, not {name}()" None

@@ -31,6 +31,12 @@ public sealed class SqlFunctionTests
     [InlineData("SELECT next_month(At) FROM items", "At", "Argument 1 of next_month() is of type DATE, not TIMESTAMP", "Convert it with CAST(... AS DATE).")]
     [InlineData("SELECT next_month(Name) FROM items", "Name", "Argument 1 of next_month() is of type DATE, not VARCHAR", "Convert it with CAST(... AS DATE).")]
     [InlineData("SELECT other(Price) FROM items", "Price", "Argument 1 of other() is of type VARCHAR or UTINYINT, not DOUBLE", "Convert it with CAST(... AS VARCHAR).")]
+    [InlineData("SELECT at_rank(Price, 0.5) FROM items", "Price", "Argument 1 of at_rank() is of type DOUBLE[], not DOUBLE", "The values of a group are list(...), in an order list(... ORDER BY ...).")]
+    [InlineData("SELECT band(list(Price)) FROM items", "list(Price)", "Argument 1 of band() is of type DOUBLE, not DOUBLE[]", "It takes one value.")]
+    [InlineData("SELECT folded(list(Price)) FROM items", "list(Price)", "An item of argument 1 of folded() is of type INTEGER, not DOUBLE", "Convert it with CAST(... AS INTEGER).")]
+    [InlineData("SELECT weeks(list(Price), 1) FROM items", "list(Price)", "An item of argument 1 of weeks() is of type STRUCT(Step INTEGER, Quantity DOUBLE), not DOUBLE", "An object is made of its members: {'Step': ..., 'Quantity': ...}.")]
+    [InlineData("SELECT weeks(list({'step': Id, 'amount': Price}), 1) FROM items", "list({'step': Id, 'amount': Price})", "An item of argument 1 of weeks() has no field Quantity", "It is made of its members: {'Step': ..., 'Quantity': ...}.")]
+    [InlineData("SELECT weeks(list({'step': Id, 'quantity': Name}), 1) FROM items", "list({'step': Id, 'quantity': Name})", "Field Quantity of an item of argument 1 of weeks() is of type DOUBLE, not VARCHAR", "Convert it with CAST(... AS DOUBLE).")]
     [InlineData("SELECT band(DISTINCT Price) FROM items", "band(DISTINCT Price)", "DISTINCT is for aggregates, not band()", null)]
     [InlineData("SELECT band(Price) OVER () FROM items", "band(Price) OVER ()", "band() is not a window function", null)]
     [InlineData("SELECT band(Price) FILTER (WHERE IsOpen) FROM items", "IsOpen", "FILTER is for aggregates, not band()", null)]
@@ -71,8 +77,8 @@ public sealed class SqlFunctionTests
         Refused(static (object x) => 1, "is a object, no single value");
         Refused(static (int x) => new object(), "it gives a object, no single value");
         Refused(static (int x) => { }, "it gives a void, no single value");
-        Refused(static (int[] x) => 1, "one value each, not a Int32[]");
-        Refused(static (int x) => new Week(x, 1), "one value each, not a Week");
+        Refused(static (Week x) => 1, "is a Week, no single value");
+        Refused(static (int[][] x) => 1, "is a Int32[][], no single value");
         Refused(static (int a, int b, int c, int d, int e, int f, int g, int h, int i) => 1, "at most 8");
 
         void Refused(Delegate function, string why)
@@ -112,6 +118,22 @@ public sealed class SqlFunctionTests
         catalog.AddFunction("counted", (int id) => { Interlocked.Increment(ref calls); return id % 10; });
         Assert.Equal(10, catalog.Query("SELECT counted(Id) AS a, counted(Id) + 1 AS b, count(*) FROM items GROUP BY counted(Id)").ToList<(int, int, long)>().Count);
         Assert.Equal(Items.Length, calls);
+        // The members of an object given, each read of a call of its own as written.
+        calls = 0;
+        catalog.AddFunction("pair", (int id) => { Interlocked.Increment(ref calls); return new Pair { A = id, B = -id }; });
+        Assert.Equal(Items.Select(static x => (x.Id, -x.Id)), catalog.Query("SELECT pair(Id).a, pair(Id).b FROM items ORDER BY Id").ToList<(int, int)>());
+        Assert.Equal(Items.Length, calls);
+    }
+
+    /// <summary>A list that is null is given as null, that of no rows too; of values without room for a null one that is null leaves the call out.</summary>
+    [Fact]
+    public void ANull_AmongSeveral_OrInPlaceOfThem()
+    {
+        SqlCatalog catalog = SqlFunctions.Catalog();
+        catalog.AddFunction("is_none", Several.IsNone);
+        Assert.Equal([(1, 1, 0)], catalog.Query("SELECT is_none(NULL), is_none(list(Name) FILTER (Id < 0)), is_none(coalesce(list(Name) FILTER (Id < 0), [])) FROM items").ToList<(int, int, int)>());
+        Assert.Equal([(null, 1)], catalog.Query("SELECT folded(list(Stock)), folded([]) - 16 FROM items").ToList<(int?, int)>());
+        Assert.Equal([null], catalog.Query("SELECT weeks(list({'step': Stock, 'quantity': 1}), 5) FROM items").ToList<double?>());
     }
 
     /// <summary>In a query given to LINQ, and with parameters.</summary>

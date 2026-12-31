@@ -43,10 +43,33 @@ internal static class SqlFunctions
         catalog.AddFunction("local", Local);
         catalog.AddFunction("own", Own);
         catalog.AddFunction("limited", new Limit(500).Cut);
+        catalog.AddFunction("at_rank", Several.AtRank);
+        catalog.AddFunction("folded", Several.Folded);
+        catalog.AddFunction("of_list", Several.OfList);
+        catalog.AddFunction("texts", Several.Texts);
+        catalog.AddFunction("both", Several.Both);
+        catalog.AddFunction("moments", Several.Moments);
+        catalog.AddFunction("kinds", Several.Kinds);
+        catalog.AddFunction("grades", Several.Grades);
+        catalog.AddFunction("tags", Several.Tags);
+        catalog.AddFunction("weeks", Several.Weeks);
+        catalog.AddFunction("marked", Several.Marked);
+        catalog.AddFunction("summed", Several.Summed);
+        catalog.AddFunction("last_mark", Several.LastMark);
+        catalog.AddFunction("halves", Several.Halves);
+        catalog.AddFunction("running", Several.Running);
+        catalog.AddFunction("upto", Several.Upto);
+        catalog.AddFunction("both_grades", Several.BothGrades);
+        catalog.AddFunction("least_key", LeastKey);
+        catalog.AddFunction("keys", (Keyed[] all) => all.Select(static k => k.Key));
         return catalog;
 
         static string Local(int id, bool isOpen) => isOpen ? $"open {id}" : "shut";
     }
+
+    public sealed record Keyed(Guid Key, int CustomerId, Grade? Grade);
+
+    internal static Keyed? LeastKey(IReadOnlyList<Keyed> all) => all.Count % 2 == 0 ? null : all.MinBy(static k => k.Key);
 
     // (Named here alone: no query of LINQ's has code made for it.)
     internal static string? Own(DateOnly day, short small, float rate) => small % 2 == 0 ? null : $"{day.Day}/{small}/{(int)rate}";
@@ -59,12 +82,12 @@ internal static class SqlFunctions
         while (reader.Read())
         {
             object?[] values = [.. Enumerable.Range(0, reader.FieldCount).Select(i => reader.IsDBNull(i) ? null : reader.GetValue(i))];
-            rows.Add(values is [var one] ? one : new Several(values));
+            rows.Add(values is [var one] ? one : new Row(values));
         }
         return rows;
     }
 
-    private sealed class Several(object?[] values) : ITuple
+    private sealed class Row(object?[] values) : ITuple
     {
         public object? this[int index] => values[index];
 
@@ -108,5 +131,28 @@ internal static class SqlFunctions
         ("for each item of a list", "SELECT list_sum(list_transform([Id, 2], x -> same_long(x) * 2)) FROM items ORDER BY Id", static () => Items.Select(static x => (decimal)((x.Id + 2) * 2))),
         ("in a join and a subquery", "SELECT a.Id FROM items a JOIN items b ON band(a.Price) = band(b.Price) AND a.Id = b.Id + 1 WHERE a.Id IN (SELECT halved(Stock) FROM items) ORDER BY 1",
             static () => Items.Skip(1).Where(static x => Open.Band(x.Price) == Open.Band(x.Price - 0.75) && Items.Any(y => Open.Halved(y.Stock) == x.Id)).Select(static x => x.Id)),
+        ("a group's values", "SELECT Id % 7 AS k, at_rank(list(Price), 0.9), folded(list(Id ORDER BY Id DESC)), of_list(list(Id ORDER BY Id) FILTER (IsOpen)), at_rank(array_agg(Id), 0.5) FROM items GROUP BY k ORDER BY k",
+            static () => ByKey(static g => (g.Key, Several.AtRank([.. g.Select(static x => x.Price)], 0.9), Several.Folded([.. g.Select(static x => x.Id).Reverse()]), Several.OfList([.. g.Where(static x => x.IsOpen).Select(static x => x.Id)]), Several.AtRank([.. g.Select(static x => (double)x.Id)], 0.5)))),
+        ("a group's values of several types", "SELECT both(list(Price ORDER BY Id), list(Stock ORDER BY Id), 2), moments(list(At ORDER BY Id), list(Day ORDER BY Id), list(Took ORDER BY Id)), kinds(list(Letter ORDER BY Id), list(IsOpen), list(\"Key\" ORDER BY Id), list(Cost)), "
+            + "grades(list(Grade), list(Maybe)), texts(list(Note ORDER BY Id), '+') FROM items GROUP BY Id % 7 ORDER BY Id % 7",
+            static () => ByKey(static g => (Several.Both([.. g.Select(static x => x.Price)], [.. g.Select(static x => x.Stock)], 2), Several.Moments([.. g.Select(static x => x.At)], [.. g.Select(static x => x.Day)], [.. g.Select(static x => x.Took)]),
+                Several.Kinds([.. g.Select(static x => x.Letter)], [.. g.Select(static x => x.IsOpen)], [.. g.Select(static x => x.Key)], [.. g.Select(static x => x.Cost)]), Several.Grades([.. g.Select(static x => x.Grade)], [.. g.Select(static x => x.Maybe)]), Several.Texts(g.Select(static x => x.Note), "+")))),
+        ("all the rows' values, tested", "SELECT folded(list(Id ORDER BY Id)) FROM items HAVING at_rank(list(Price), 0.5) > 5", static () => (object?)(int[])[Several.Folded([.. Items.Select(static x => x.Id)])]),
+        ("a partition's values", "SELECT Id, at_rank(list(Price) OVER (PARTITION BY Id % 7), 0.5) FROM items ORDER BY Id", static () => Items.Select(static x => (x.Id, Several.AtRank([.. Items.Where(y => y.Id % 7 == x.Id % 7).Select(static y => y.Price)], 0.5)))),
+        ("lists of a row, written out, of a subquery", "SELECT tags(Tags), folded([Id, 2, 3]), at_rank([1, 2.5, Id], 1), folded([]), grades(['High', 'Low'], [NULL, 'High']), folded((SELECT list(b.Id ORDER BY b.Id) FROM items b WHERE b.Id < 5)) FROM items ORDER BY Id",
+            static () => Items.Select(static x => (Several.Tags(x.Tags), Several.Folded([x.Id, 2, 3]), Math.Max(2.5, x.Id), 17, 801, Several.Folded([0, 1, 2, 3, 4])))),
+        ("a group's objects, by their members' names", "SELECT weeks(list({'step': Id, 'quantity': Price} ORDER BY Id), 3000), weeks(list({'Quantity': Id, 'other': Name, 'Step': Small} ORDER BY Id), 9000), marked(list({'Name': Name, 'Stock': Stock, 'Grade': Grade, 'Day': Day} ORDER BY Id)) FROM items GROUP BY Id % 7 ORDER BY Id % 7",
+            static () => ByKey(static g => (Several.Weeks([.. g.Select(static x => new Week(x.Id, x.Price))], 3000), Several.Weeks([.. g.Select(static x => new Week(x.Small, x.Id))], 9000), Several.Marked(g.Select(static x => new Mark(x.Name, x.Stock, x.Grade, x.Day)))))),
+        ("objects with a UUID, given and got", "SELECT least_key(l).\"Key\", least_key(l).customerid, least_key(l).Grade, array_to_string(list_transform(list_slice(keys(l), 1, 3), k -> k::VARCHAR), ' ') FROM (SELECT Id % 7 AS k, list({'key': \"Key\", 'customer_id': Id, 'grade': Maybe} ORDER BY Id) AS l FROM items GROUP BY 1) ORDER BY k",
+            static () => ByKey(static g => (Keyed?[])[LeastKey([.. g.Select(static x => new Keyed(x.Key, x.Id, x.Maybe))])] is [var least] ? (least?.Key, least?.CustomerId, least?.Grade?.ToString(), string.Join(' ', g.Take(3).Select(static x => x.Key))) : default)),
+        ("an object given, its members", "SELECT halves(Id).A, halves(Id).b * 2, (halves(Id)).a + halves(Id).B FROM items WHERE halves(Id).a % 3 <> 0 ORDER BY Id", static () => Items.Where(static x => x.Id / 2 % 3 != 0).Select(static x => (x.Id / 2, (x.Id - x.Id / 2) * 2, x.Id))),
+        ("an object or null of a group", "SELECT last_mark(l).Name, last_mark(l).Stock, last_mark(l).Grade = 'High', last_mark(l).Day, last_mark(l) IS NULL, summed(w).quantity FROM (SELECT Id % 900 AS k, list({'name': Name, 'stock': Stock, 'grade': Grade, 'day': Day} ORDER BY Id) AS l, list({'step': 1, 'quantity': Id}) AS w FROM items GROUP BY 1) ORDER BY k",
+            static () => Items.GroupBy(static x => x.Id % 900).Select(static g => (Last: g.Last(), IsNone: g.Count() % 3 == 0, Sum: (double)g.Sum(static x => x.Id)))
+                .Select(static g => g.IsNone ? (null as string, null as int?, null as bool?, null as DateOnly?, true, g.Sum) : (g.Last.Name, g.Last.Stock, g.Last.Grade == Grade.High, g.Last.Day, false, g.Sum))),
+        ("several values given", "SELECT upto(Id), list_sum(running([Price, 1, 2])), both_grades(Grade), len(upto(Id)), list_contains(both_grades(Grade), 'High') FROM items ORDER BY Id",
+            static () => Items.Select(static x => (Several.Upto(x.Id), Several.Running([x.Price, 1, 2]).Sum(), Several.BothGrades(x.Grade).Select(static g => g.ToString()), (uint)Several.Upto(x.Id).Count(), true))),
+        ("several values given, as rows", "SELECT Id, unnest(upto(Id)) FROM items ORDER BY 1, 2", static () => Items.SelectMany(static x => Several.Upto(x.Id), static (x, i) => (x.Id, i))),
     ];
+
+    private static IEnumerable<T> ByKey<T>(Func<IGrouping<int, Item>, T> value) => Items.GroupBy(static x => x.Id % 7).OrderBy(static g => g.Key).Select(value);
 }

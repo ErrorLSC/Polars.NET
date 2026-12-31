@@ -99,7 +99,7 @@ public sealed class SqlCatalog
     /// </summary>
     /// <param name="name">Its name, found in any case. There is one function of a name, and none of SQL's own may be hidden.</param>
     /// <param name="function">
-    /// A method's name, a lambda with its parameters' types, or a delegate. It takes one value or more and gives one: numbers, <see cref="bool"/>, <see cref="string"/>, <see cref="char"/>, dates and times, <see cref="Guid"/>, enums (their names, in SQL), or one of them or null.
+    /// A method's name, a lambda with its parameters' types, or a delegate. It takes numbers, <see cref="bool"/>, <see cref="string"/>, <see cref="char"/>, dates and times, <see cref="Guid"/>, enums (their names, in SQL), or one of them or null; several of them, <c>double[]</c>, or of objects of them, for a list: <c>at_rank(list(need), 0.9)</c>, <c>unmet(list({'step': step, 'need': need}), 40)</c>. It gives one of all these.
     /// A method with overloads needs the one meant, <c>(Func&lt;double, string&gt;)Planning.Band</c>.
     /// </param>
     /// <remarks>

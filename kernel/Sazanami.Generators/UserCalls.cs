@@ -42,8 +42,8 @@ internal static class UserCalls
         }
     }
 
-    /// <summary>What registers the function given to a catalog, <c>catalog.AddFunction("band", Planning.Band)</c>: the static method named, else the <c>Invoke</c> of the delegate it is made into.</summary>
-    public static GeneratedType? OfFunction(InvocationExpressionSyntax add, INamedTypeSymbol query, SemanticModel model, CancellationToken stop)
+    /// <summary>The method to be called of the function given to a catalog, <c>catalog.AddFunction("band", Planning.Band)</c>: the static method named, else the <c>Invoke</c> of the delegate it is made into.</summary>
+    public static IMethodSymbol? OfFunction(InvocationExpressionSyntax add, INamedTypeSymbol query, SemanticModel model, CancellationToken stop)
     {
         SeparatedSyntaxList<ArgumentSyntax> arguments = add.ArgumentList.Arguments;
         if ((arguments.FirstOrDefault(static a => a.NameColon?.Name.Identifier.ValueText == "function") ?? arguments.ElementAtOrDefault(1))?.Expression is not { } given) return null;
@@ -51,11 +51,11 @@ internal static class UserCalls
         // (Of a method's name that is made a Delegate the compiler tells the one method there is as a candidate.)
         SymbolInfo info = model.GetSymbolInfo(given, stop);
         IMethodSymbol? called = (info.Symbol ?? (info.CandidateSymbols.Length == 1 ? info.CandidateSymbols[0] : null)) as IMethodSymbol;
-        if (called is { IsStatic: true, MethodKind: MethodKind.Ordinary, ReducedFrom: null } && IsWritten(called, query, model)) return Written(called);
+        if (called is { IsStatic: true, MethodKind: MethodKind.Ordinary, ReducedFrom: null } && IsWritten(called, query, model)) return called;
         IMethodSymbol? invoke = model.GetTypeInfo(given, stop).Type is INamedTypeSymbol { DelegateInvokeMethod: { } own } ? own
             : called is { ReturnsVoid: false, Parameters.Length: > 0 and <= 16 } && called.Parameters.All(static p => p.RefKind == RefKind.None) && model.Compilation.ObjectType.ContainingAssembly.GetTypeByMetadataName($"System.Func`{called.Parameters.Length + 1}") is { } func
                 ? func.Construct([.. called.Parameters.Select(static p => p.Type), called.ReturnType]).DelegateInvokeMethod : null;
-        return invoke is not null && IsWritten(invoke, query, model) ? Written(invoke) : null;
+        return invoke is not null && IsWritten(invoke, query, model) ? invoke : null;
     }
 
     /// <summary>Whether generated code calls a method, or the <c>Invoke</c> of a type of delegates.</summary>
@@ -68,7 +68,8 @@ internal static class UserCalls
 
     private static ITypeSymbol[] Signature(IMethodSymbol method) => [.. method.TypeArguments, .. method.Parameters.Select(static p => p.Type)];
 
-    private static GeneratedType Written(IMethodSymbol method)
+    /// <summary>What registers the calls of <paramref name="method"/>.</summary>
+    public static GeneratedType Written(IMethodSymbol method)
     {
         INamedTypeSymbol declaring = method.ContainingType;
         string result = Name(method.ReturnType), type = Name(declaring), name = SyntaxFacts.GetKeywordKind(method.Name) == SyntaxKind.None ? method.Name : $"@{method.Name}";

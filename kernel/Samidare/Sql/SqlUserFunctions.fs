@@ -1,15 +1,43 @@
 namespace Kaminari.Samidare.Sql
 
 open System
+open Apache.Arrow.Types
 open Kaminari.Samidare.IR
 open Kaminari.Sazanami.Data.Udf
-open Kaminari.Sazanami.Marshalling
 
 /// Functions of .NET code as functions of a catalog.
 module internal SqlUserFunctions =
 
-    /// The type the engine keeps values of a single value's type in: an enum's are its numbers.
-    let private stored (t: Type) : LogicalType = ScalarExprOps.tryEnumUnderlyingType t |> Option.defaultValue t |> LogicalTypes.tryOfClrType |> Option.defaultValue LogicalType.Unknown
+    /// The type SQL has for values a method takes or gives, by the one they are stored as: bytes are those of a Guid alone.
+    let rec private typeOf (stored: IArrowType) : LogicalType =
+        match stored with
+        | :? BinaryViewType -> LogicalTypes.Uuid
+        | :? ListType as list -> LogicalType.ListOf(typeOf list.ValueDataType)
+        | :? StructType as record -> SqlTypes.structOf [ for f in record.Fields -> f.Name, typeOf f.DataType ]
+        | _ -> LogicalType.Arrow stored
+
+    /// Values stored as `stored` with SQL's UUIDs as .NET's Guids, which are laid out in another way, or with such Guids as UUIDs; as they are where there are none.
+    let rec private turned (toGuids: bool) (stored: IArrowType) (e: ScalarExpr) : ScalarExpr =
+        let typed (t: IArrowType) = if toGuids then LogicalType.Arrow t else typeOf t
+        match stored with
+        | :? BinaryViewType -> if toGuids then ScalarExprOps.guidOfUuid e else ScalarExprOps.uuidOfGuid e
+        | :? ListType as list ->
+            match turned toGuids list.ValueDataType (ScalarExpr.Column "") with
+            | ScalarExpr.Column "" -> e
+            | each -> ScalarExpr.Function(ScalarFunction.ListEval, [ e; each ], typed stored)
+        | :? StructType as record when record.Fields |> Seq.exists (fun f -> f.DataType :? BinaryViewType) ->
+            let fields =
+                [ for f in record.Fields do
+                      let read = ScalarExpr.Function(ScalarFunction.StructFieldByName, [ e; ScalarExpr.Literal(LiteralValue.String f.Name) ], (if toGuids then typeOf f.DataType else LogicalType.Arrow f.DataType))
+                      ScalarExpr.Alias(turned toGuids f.DataType read, f.Name) ]
+            ScalarExpr.Conditional(ScalarExpr.Unary(UnaryOp.IsNull, e), ScalarExpr.Literal(LiteralValue.Null(typed stored)), ScalarExpr.Function(ScalarFunction.AsStruct, fields, typed stored))
+        | _ -> e
+
+    /// The members of the enum a type is, or of which it is several. (One within an object is stored as its member's name.)
+    let private namesOf (t: Type) : EnumMapping option =
+        match UserFunctions.ItemOf t with
+        | null -> ScalarExprOps.tryEnumMapping t
+        | item -> ScalarExprOps.tryEnumMapping item
 
     /// The function that calls `target`, or why there is none.
     let ofDelegate (name: string) (target: Delegate) : Result<SqlFunction, string> =
@@ -17,14 +45,12 @@ module internal SqlUserFunctions =
         let types = [ for p in called.GetParameters() -> p.ParameterType ]
         // (What a method that is not static is called on, the delegate, is the same for every row.)
         let given = if called.IsStatic then [] else [ UserArgument.Value(box target) ]
-        let single = types @ [ called.ReturnType ] |> List.tryFind (fun t -> not (isNull (UserFunctions.ItemOf t)) || UserFunctions.IsRecord t)
         let mutable refusal = ""
         match UserFunctions.Find(called, ReadOnlySpan [| for _ in given -> true
-                                                         for _ in types -> false |], &refusal, target.Method), single with
+                                                         for _ in types -> false |], &refusal, target.Method) with
         | _ when types.IsEmpty -> Error "it has no parameters (what is the same for every row is a value given beside the text: @name)"
-        | null, _ -> Error refusal
-        | _, Some t -> Error $"a function of SQL takes and gives one value each, not a {ClrTypeHelper.NameOf t}"
-        | _ ->
+        | null -> Error refusal
+        | found ->
             // (One for all its calls: two alike in a query are equal.)
             let call =
                 { Method = called
@@ -33,17 +59,21 @@ module internal SqlUserFunctions =
                   Parameters = []
                   ResultType = called.ReturnType
                   IsGuarded = false }
-            let result = stored called.ReturnType
-            let names = ScalarExprOps.tryEnumMapping called.ReturnType
-            // SQL's UUIDs are not laid out as .NET's Guids are.
-            let takes = types |> List.map (fun t -> if ScalarExprOps.isGuid t then ScalarExprOps.guidOfUuid else id)
+            let takes = [ for p in Seq.skip given.Length found.Parameters -> p.Stored ]
+            let gives = found.Result.Stored
+            let names = namesOf called.ReturnType
+            let named (mapping: EnumMapping) (e: ScalarExpr) = ScalarExpr.EnumConvert(EnumConversion.FromValue, e, mapping)
             Ok
-                { Parameters = types |> List.map (fun t -> { Type = (if ScalarExprOps.isGuid t then LogicalTypes.Uuid else stored t); Names = ScalarExprOps.tryEnumMapping t })
-                  Result = (if names.IsSome then LogicalTypes.String elif ScalarExprOps.isGuid called.ReturnType then LogicalTypes.Uuid else result)
+                { Parameters = List.map2 (fun stored t -> { Type = typeOf stored; Names = namesOf t }) takes types
+                  Result =
+                    (match names, gives with
+                     | Some _, (:? ListType) -> LogicalType.ListOf LogicalTypes.String
+                     | Some _, _ -> LogicalTypes.String
+                     | None, _ -> typeOf gives)
                   Call =
                     fun arguments ->
-                        let value = ScalarExpr.Udf(name, List.map2 (fun take argument -> take argument) takes arguments, result, UdfInvoker.Call call)
-                        match names with
-                        | Some mapping -> ScalarExpr.EnumConvert(EnumConversion.FromValue, value, mapping)
-                        | None when ScalarExprOps.isGuid called.ReturnType -> ScalarExprOps.uuidOfGuid value
-                        | None -> value }
+                        let value = ScalarExpr.Udf(name, List.map2 (turned true) takes arguments, LogicalType.Arrow gives, UdfInvoker.Call call)
+                        match names, gives with
+                        | Some mapping, (:? ListType) -> ScalarExpr.Function(ScalarFunction.ListEval, [ value; named mapping (ScalarExpr.Column "") ], LogicalType.ListOf LogicalTypes.String)
+                        | Some mapping, _ -> named mapping value
+                        | None, _ -> turned false gives value }
