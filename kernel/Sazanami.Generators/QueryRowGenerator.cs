@@ -77,7 +77,10 @@ public sealed class QueryRowGenerator : IIncrementalGenerator
                 foreach (ITypeSymbol record in UserCalls.Records(function)) found.Row(record);
                 return found.Types.Add(UserCalls.Written(function));
             }
-            if (called is not { IsGenericMethod: true } method) return ImmutableArray<GeneratedType>.Empty;
+            // (A frame of a type of the library's own, Summarize(), or one of the caller's inside it, ValueCounts().)
+            ITypeSymbol? rows = ElementOf(called.ReturnType is INamedTypeSymbol { TypeArguments: [var awaited] } task && RowTypes.FullName(task) == "System.Threading.Tasks.Task`1" ? awaited : called.ReturnType);
+            IMethodSymbol method = called;
+            if (!method.IsGenericMethod && rows is null) return ImmutableArray<GeneratedType>.Empty;
             bool ofQueryable = RowTypes.FullName(method.ContainingType) is "System.Linq.Queryable" or "Kaminari.Linq.AsyncQueryExtensions";
             if (!ofQueryable && method.ContainingType.ContainingNamespace?.ToDisplayString() is not ("Kaminari" or "Kaminari.Linq")) return ImmutableArray<GeneratedType>.Empty;
             // Rows in memory given to a step (the inner ones of a join) are written into batches: read as those of AsQuery() are.
@@ -88,7 +91,7 @@ public sealed class QueryRowGenerator : IIncrementalGenerator
                         && RowTypes.FullName(taken) == "System.Collections.Generic.IEnumerable`1" && ElementOf(given) is null)
                         found.Row(row);
             }
-            if (ofQueryable || RowTypes.FullName(method.ContainingType) == "Kaminari.Linq.AsOfJoinExtensions")
+            if (ofQueryable || RowTypes.FullName(method.ContainingType) == "Kaminari.Linq.AsOfJoinExtensions" || method.Name is "ValueCounts" or "ValueCountsAsync")
             {
                 foreach (ITypeSymbol type in method.TypeArguments) found.Element(type);
                 if (method.Name == "Zip" && method.TypeArguments.Length > 1 && ElementOf(method.ReturnType) is INamedTypeSymbol { IsTupleType: true } zipped) found.Zipped(zipped);
@@ -96,7 +99,7 @@ public sealed class QueryRowGenerator : IIncrementalGenerator
             // The rows of a step another one follows are the engine's alone.
             if (!IsFollowed(node, model, stop) || !ofQueryable)
             {
-                if (ElementOf(method.ReturnType) is { } element) found.Row(element);
+                if (rows is not null) found.Row(rows);
                 else foreach (ITypeSymbol type in method.TypeArguments) found.Row(type);
             }
         }
@@ -163,7 +166,8 @@ public sealed class QueryRowGenerator : IIncrementalGenerator
             {
                 if (!type.IsValueType) Add($"value {key}", RowEmitter.OfQueryValues([type], compilation, stop, static values => $"{Rows}.RegisterValue({values[0]});"));
             }
-            else if (type is INamedTypeSymbol { TypeKind: TypeKind.Class or TypeKind.Struct, SpecialType: SpecialType.None } row && !row.GetAttributes().Any(static a => a.AttributeClass is { } mark && RowTypes.FullName(mark) == FrameRowGenerator.AttributeName))
+            // (A record around an anonymous type has no name code can write: it is read by reflection.)
+            else if (type is INamedTypeSymbol { TypeKind: TypeKind.Class or TypeKind.Struct, SpecialType: SpecialType.None } row && (row.IsAnonymousType || row.IsTupleType || RowEmitter.HasName(row) || RowEmitter.IsUnnamedCount(row)) && !row.GetAttributes().Any(static a => a.AttributeClass is { } mark && RowTypes.FullName(mark) == FrameRowGenerator.AttributeName))
                 Add($"row {key}", RowEmitter.OfQueryRows(row, compilation, stop));
         }
 

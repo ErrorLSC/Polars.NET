@@ -30,6 +30,9 @@ public static class QueryTypes
         Lambda<Func<IGrouping<object, T>, object>>(); // (all rows as one group: Aggregate)
     }
 
+    /// <summary>A count of a value whose type code has no name for (an anonymous one), which it takes from the value.</summary>
+    public static ValueCount<T> Counted<T>(T value, long count) => new(value, count);
+
     /// <summary>Queries whose elements are groups of <typeparamref name="TElement"/> by <typeparamref name="TKey"/>.</summary>
     /// <param name="key">How a key is read and written.</param>
     /// <param name="element">How a row of a group is.</param>

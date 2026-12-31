@@ -75,12 +75,18 @@ internal sealed class RowEmitter
         _ => true,
     };
 
+    /// <summary>Whether a type is what ValueCounts() gives of values whose type has no name: made by a call, as that takes the type from them.</summary>
+    public static bool IsUnnamedCount(ITypeSymbol type) => !HasName(type) && RowTypes.FullName(type) == "Kaminari.ValueCount`1";
+
+    private const string Counted = "global::Kaminari.Generated.QueryTypes.Counted";
+
     /// <summary>An expression of a type, never run: what the compiler takes a type without a name from.</summary>
     private string Sample(ITypeSymbol type, Member member) => type switch
     {
         _ when HasName(type) => $"default({Name(type)})",
         { IsAnonymousType: true } => $"new {{ {string.Join(", ", Columns(type).Select(m => $"{Identifier(m.Symbol.Name)} = {Sample(m.Type, m)}"))} }}",
         INamedTypeSymbol tuple when IsPlainTuple(type) => $"global::System.ValueTuple.Create({string.Join(", ", tuple.TupleElements.Select(e => Sample(e.Type, member)))})",
+        INamedTypeSymbol { TypeArguments: [var value] } when IsUnnamedCount(type) => $"{Counted}({Sample(value, member)}, 0L)",
         IArrayTypeSymbol { Rank: 1 } array => $"new[] {{ {Sample(array.ElementType, member)} }}",
         INamedTypeSymbol { TypeArguments: [var item] } when RowTypes.FullName(type) == "System.Collections.Generic.List`1" => $"{Api}.FrameRows.ListOf({Sample(item, member)})",
         INamedTypeSymbol { TypeArguments: [var item] } when RowTypes.FullName(type) == "System.Collections.Generic.IEnumerable`1" => $"{Api}.FrameRows.SequenceOf({Sample(item, member)})",
@@ -185,7 +191,7 @@ internal sealed class RowEmitter
     private string Model(INamedTypeSymbol type, string indent)
     {
         List<Member> columns = Columns(type);
-        if (type.IsAnonymousType || IsPlainTuple(type)) return Unnamed(type, columns, indent);
+        if (type.IsAnonymousType || IsPlainTuple(type) || IsUnnamedCount(type)) return Unnamed(type, columns, indent);
         IMethodSymbol? constructor = PrimaryConstructor(type);
         List<Member> members = constructor is null ? Settable(type) : [.. constructor.Parameters.Select(static p => new Member(p, p.Type))];
         string writes = string.Concat(columns.Select((c, i) => $"{indent}        if (writer.Has({i})) writer.Write<{Name(c.Type)}>({i}, {Read(c)});\n"));
@@ -209,13 +215,14 @@ internal sealed class RowEmitter
             """;
     }
 
-    /// <summary>The model of an anonymous type, whose lambdas take it from a sample, or of a tuple: made of all of its members.</summary>
+    /// <summary>The model of an anonymous type, whose lambdas take it from a sample, of a count of such values, or of a tuple: made of all of its members.</summary>
     private string Unnamed(INamedTypeSymbol type, List<Member> members, string indent)
     {
         string facts = Facts(members, indent);
         string writes = string.Concat(members.Select((m, i) => $"{indent}        if (writer.Has({i})) writer.Write({i}, row.{Identifier(m.Symbol.Name)});\n"));
         string[] reads = [.. members.Select((m, i) => HasName(m.Type) ? Get(m, i) : $"reader.Get({i}, {Value(m)})")];
         string row = type.IsAnonymousType ? $"new {{ {string.Join(", ", members.Zip(reads, static (m, read) => $"{Identifier(m.Symbol.Name)} = {read}"))} }}"
+            : IsUnnamedCount(type) ? $"{Counted}({string.Join(", ", reads)})"
             : $"{(HasName(type) ? $"new {Constructed(type)}" : "global::System.ValueTuple.Create")}({string.Join(", ", reads)})";
         string sample = type.IsAnonymousType || !HasName(type) ? Sample(type, new Member(type, type)) : $"default({Constructed(type)})";
         return $$"""

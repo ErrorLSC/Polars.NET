@@ -118,6 +118,12 @@ void Frames()
     Same("text", untyped.Column<Tagged>("tag")[0].Text);
     Same(typeof(decimal), TableSchema.From<Trade>()["fee"].Type);
     Same("│    2 │             0.00 │ {text: null, Number: 2}          │", untyped.ToString().Split('\n')[5]);
+    ColumnSummary fee = untyped.Summarize()[1];
+    Same(("Fee", 2, "0", "3.25", 1.625), (fee.Name, fee.Count, fee.Min, fee.Max, fee.Mean));
+    // Counted by types no query names: a value of its own, and one that may be null.
+    Same((Side.Sell, 1), (all.Select(static t => t.Side).ValueCounts()[0].Value, (int)all.Select(static t => t.Side).ValueCounts()[0].Count));
+    Same(1L, all.Select(static t => new { t.Open, t.Side }).ValueCounts()[1].Count);
+    Same("5, ", string.Join(", ", all.Select(static t => t.Lots).ValueCounts().ToList().Select(static c => c.Value)));
 }
 
 // The columns are made of types a query alone names, and written and read in every format; files in order say so.

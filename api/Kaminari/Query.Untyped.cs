@@ -66,6 +66,13 @@ public sealed partial class Query
     /// <inheritdoc cref="ToDataFrame"/>
     public async Task<DataFrame> ToDataFrameAsync(CancellationToken cancellationToken = default) => await CollectAsync(async: true, cancellationToken).ConfigureAwait(false);
 
+    /// <summary>Reads the query's rows once, all of them, and says what their columns hold, a row for each: how many values and nulls, how many different values, the least, the greatest and the mean.</summary>
+    /// <exception cref="NotSupportedException">The engine does not run the query as a whole.</exception>
+    public DataFrame<ColumnSummary> Summarize() => DualMode.Sync(Summary.OfAsync(this, Schema, async: false, CancellationToken.None));
+
+    /// <inheritdoc cref="Summarize"/>
+    public async Task<DataFrame<ColumnSummary>> SummarizeAsync(CancellationToken cancellationToken = default) => await Summary.OfAsync(this, Schema, async: true, cancellationToken).ConfigureAwait(false);
+
     /// <summary>
     /// Runs the query for its first rows, and writes them to the console as a table, below their columns' names and types: no more is read than they need. Where it is wider than the
     /// console, long values are cut and columns in the middle left out.
@@ -81,7 +88,7 @@ public sealed partial class Query
         Console.WriteLine(FrameText.Of(first.Rows, first.Schema, null, rows, FrameText.ConsoleWidth(), areFirst: true));
     }
 
-    private async ValueTask<DataFrame> CollectAsync(bool async, CancellationToken cancellationToken)
+    internal async ValueTask<DataFrame> CollectAsync(bool async, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         CompiledQuery query = Current();

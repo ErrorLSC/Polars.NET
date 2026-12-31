@@ -260,8 +260,10 @@ public sealed partial class Query
     public static async Task<Query> ScanExcelAsync(string path, ExcelReadOptions? options = null, string? sortedBy = null, CancellationToken cancellationToken = default) =>
         Of(await FileTables.ExcelAsync(path, options, async: true, cancellationToken).ConfigureAwait(false), sortedBy);
 
-    internal static Query Of(IBatchSource table, string? sortedBy) =>
-        new(SqlFrontend.Table(table.Name, LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), table.Schema), [SourceBinding.NewTable(sortedBy is null ? table : new OrderedBatchSource(table, SqlFrontend.Order(table.Schema, sortedBy)))]));
+    internal static Query Of(IBatchSource table, string? sortedBy) => Of(sortedBy is null ? table : new OrderedBatchSource(table, SqlFrontend.Order(table.Schema, sortedBy)));
+
+    /// <summary>The rows of a table, or of the plan it stands for.</summary>
+    internal static Query Of(ILogicalTableSource table) => new(table as PlannedTable ?? SqlFrontend.Table(table.Name, LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), table.Schema), [SourceBinding.NewTable(table)]));
 
     private static Query<T> Of<T>(IBatchSource table, Func<IQueryable<T>, IOrderedQueryable<T>>? sortedBy) => new(new QueryProvider(StoredOrder.Of(table, sortedBy), null), null);
 }

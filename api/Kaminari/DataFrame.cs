@@ -66,6 +66,10 @@ public sealed class DataFrame : IDisposable
     /// <exception cref="ObjectDisposedException">The frame was disposed.</exception>
     public long NullCount(string name) => Rows.NullCount(Schema.IndexOf(name));
 
+    /// <summary>What the columns hold, a row for each: how many values and nulls, how many different values, the least, the greatest and the mean.</summary>
+    /// <exception cref="ObjectDisposedException">The frame was disposed.</exception>
+    public DataFrame<ColumnSummary> Summarize() => DualMode.Sync(Summary.OfAsync(AsQuery(), Schema, async: false, CancellationToken.None));
+
     /// <summary>
     /// Writes the rows to the console as a table: the first and the last of them, below their columns' names and types. Where it is wider than the console, long values are cut and
     /// columns in the middle left out.
