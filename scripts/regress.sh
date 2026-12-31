@@ -9,7 +9,7 @@
 #
 #   scripts/regress.sh [--release] <group|preset>... [int:<filter>]
 #
-# Unit-test groups (those of a batch in parallel, $REGRESS_JOBS at a time):
+# Unit-test groups (those of a batch in parallel, $REGRESS_JOBS at a time, or as many as the table J says):
 #   lakehouse  fsharp  csharp  sazanami  files  config  linq
 #   aot (publishes a small app with Native AOT and runs it)
 #   config is a preset: config-rest, and config-starved-1..4 (Config's StarvedPoolTests in 4 processes, POLARS_TEST_SHARD)
@@ -146,20 +146,22 @@ declare -A P=(
 # December 2026: sazanami beside the engine's groups takes 150 s for 80 and runs both into their limits, and 20 times
 # slower tests beside aot; the engine's beside linq 380 s for 300; csharp beside files past its limit. Records are kept by
 # what ran beside a group: a group moved to another batch starts without comparisons.
-batches="kernel engine compiler storage library config aot integration"
+batches="kernel engine compiler storage library waiting integration"
 declare -A B=(
     [sazanami]=kernel
     [inazuma]=engine [kaminari]=engine [conformance]=engine
     [linq]=compiler [linq-sql]=compiler [fsharp]=compiler [fsharp-sql]=compiler [tpch]=compiler [tpcds]=compiler
     [files]=storage [lakehouse]=storage
     [csharp]=library [csharp-delta]=library [fsharp-delta]=library [csharp-iceberg]=library [fsharp-iceberg]=library
-    [config-rest]=config [config-starved-1]=config [config-starved-2]=config [config-starved-3]=config [config-starved-4]=config
-    [aot]=aot
+    [config-rest]=waiting [config-starved-1]=waiting [config-starved-2]=waiting [config-starved-3]=waiting [config-starved-4]=waiting [aot]=waiting
 )
 for g in "${!G[@]}"; do
     [[ "${G[$g]}" != int\|* ]] || B[$g]=integration
     [[ " $batches " == *" ${B[$g]:-none} "* ]] || { echo "regress.sh: the group $g is in no batch: add it to the table B." >&2; exit 2; }
 done
+# The groups of a batch that run at once, where not $REGRESS_JOBS: the config groups mostly sleep, and Native AOT mostly
+# compiles on a few threads, so all six fit beside each other.
+declare -A J=([waiting]=6)
 # Memory caps of groups that need more than REGRESS_UNIT_MEM / REGRESS_INT_MEM (measured: Seseragi.Files' large IPC
 # batches, then the Parquet ownership test in the same process, throw OutOfMemoryException at 8G, pass at 10G).
 declare -A M=([files]=12G)
@@ -300,8 +302,9 @@ run_batch() {
         while IFS= read -r g; do run "$g" </dev/null; done < <(batch integration)
         return
     fi
+    local places=${REGRESS_JOBS:-${J[$1]:-$jobs}}
     for g in $(longest_first "$1"); do
-        while [ "$(jobs -rp | wc -l)" -ge "$jobs" ]; do wait -n; done
+        while [ "$(jobs -rp | wc -l)" -ge "$places" ]; do wait -n; done
         run "$g" &
     done
     wait
