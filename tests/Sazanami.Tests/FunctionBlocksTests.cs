@@ -786,4 +786,17 @@ public sealed unsafe class FunctionBlocksTests
         Assert.True(Deviation.Of([1e308, 1e308, 1e308]).Read(1, root: true, out double large));
         Assert.Equal(0, large);
     }
+
+    [Fact]
+    public unsafe void Exponents_AreDotNets()
+    {
+        double[] values = [0, -0.0, double.NaN, double.PositiveInfinity, double.NegativeInfinity, double.Epsilon, -double.Epsilon, 2.2250738585072009E-308, 2.2250738585072014E-308, double.MaxValue, double.MinValue,
+            1, -1, 0.1, 7.999999999999999, 8, 10, .. Enumerable.Range(-1074, 2098).Select(static e => Math.ScaleB(1.25, e))];
+        using BlockScratch scratch = new();
+        fixed (double* first = values)
+        {
+            ColumnBlock made = MathBlocks.Exponents(ColumnBlock.Flat(StorageType.Float64, first, null, values.Length), scratch);
+            Assert.Equal(values.Select(Math.ILogB), made.As<int>().ToArray());
+        }
+    }
 }

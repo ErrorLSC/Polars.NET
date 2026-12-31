@@ -44,6 +44,8 @@ internal sealed partial class ExpressionBinder
             // A floating sort key as an integer in .NET's order (NaN first, -0.0 as 0.0).
             case ScalarExpr.Function { func.IsFloatOrderKey: true, args: [var number] } when TypeOf(number) is (FloatType or DoubleType) and var ordered && TypeOf(e) is Int64Type:
                 return Mapped(e, number, Int64Type.Default, node, (in block, scratch) => ordered is FloatType ? MathBlocks.OrderKeys<float>(block, scratch) : MathBlocks.OrderKeys<double>(block, scratch));
+            case ScalarExpr.Function { func.IsILogB: true, args: [var number] } when TypeOf(number) is DoubleType:
+                return Mapped(e, number, Int32Type.Default, node, static (in block, scratch) => MathBlocks.Exponents(block, scratch));
             case ScalarExpr.Function { func: var f, args: [var number] } when OfOne(f) is { } function && TypeOf(number) is (FloatType or DoubleType) and var floating && ValueTypes.Same(TypeOf(e) ?? NullType.Default, floating):
                 return Mapped(e, number, floating, node, (in block, scratch, memo) => floating is FloatType ? MathBlocks.Map<float>(block, function, scratch, memo) : MathBlocks.Map<double>(block, function, scratch, memo));
             case ScalarExpr.Function { func: var f, args: [var first, var second] } when OfTwo(f) is { } function && TypeOf(first) is (FloatType or DoubleType) and var floating

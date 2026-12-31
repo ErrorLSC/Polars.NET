@@ -101,6 +101,7 @@ internal static class UserMethods
         {
             A = string.Compare(x.Name, "item 2", StringComparison.OrdinalIgnoreCase), B = Math.BitIncrement(x.Price), C = StringComparer.OrdinalIgnoreCase.Compare(x.Name, "ITEM 3"), D = x.At.IsDaylightSavingTime(),
         })),
+        ("an exponent", static q => q.Select(static x => new { A = Math.ILogB(x.Price), B = Math.ILogB(-x.Price / 7 + 3), C = x.Weight == null ? (int?)null : Math.ILogB(x.Weight.Value) })),
         ("a leap year", static q => q.Select(static x => new { A = DateTime.IsLeapYear(x.Id + 1), B = DateTime.IsLeapYear(x.At.Year) })),
         ("of a text that is null", static q => q.Select(static x => new { L = x.Note == null ? null : x.Note.LastIndexOfAny(s_digits).ToString() })),
         ("an object as an argument", static q => q.Select(static x => new { A = Looked(s_steps, x.Price) })),

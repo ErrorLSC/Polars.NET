@@ -96,6 +96,15 @@ internal static unsafe class MathBlocks
         return ColumnBlock.Flat(StorageTypes.Of<T>(), target, flat.Valid, flat.Length);
     }
 
+    /// <summary>The exponent of each double to the base 2, as an Int32 (<see cref="Math.ILogB"/>: <see cref="int.MinValue"/> for a zero, <see cref="int.MaxValue"/> for NaN and the infinities); null where the number is.</summary>
+    public static ColumnBlock Exponents(in ColumnBlock block, BlockScratch scratch)
+    {
+        ColumnBlock flat = BlockKernels.Flatten(block, StorageType.Float64, scratch);
+        int* target = scratch.RentPointer<int>(flat.Length); // every value is written
+        TensorPrimitives.ILogB(flat.As<double>(), new Span<int>(target, flat.Length));
+        return ColumnBlock.Flat(StorageType.Int32, target, flat.Valid, flat.Length);
+    }
+
     /// <summary>
     /// An Int64 for each floating number whose order is .NET's order of the numbers (<see cref="Comparer{T}.Default"/>): NaN (any
     /// sign, any payload) before every number, -0.0 the same as 0.0, the numbers by value; null where the number is. A number is
