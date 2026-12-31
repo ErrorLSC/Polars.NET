@@ -370,6 +370,17 @@ public sealed class WindowTests
         }
     }
 
+    /// <summary>What only a grouping computes of a partition is worked out over the rows of each together where there are very many partitions: hardly any row here shares its own.</summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(4)]
+    public void DistinctValuesOfVeryManyPartitions_AreCounted(int threads) => WithRows(new Random(3), [.. Enumerable.Range(0, 20_000).Select(static i => new Row(i % 17_000, i / 17_000 * 10, null, null, null, null, null, null, null, null, null, null))], source =>
+    {
+        List<object?[]> rows = Tables.Run(Project(Scan(), ("n", Over(Agg(AggKind.Count, Col("L"), true), [Col("I")])), ("m", Over(Agg(AggKind.Median, Col("L")), [Col("I")]))), source, new(Threads: threads));
+        Assert.Equal(Enumerable.Range(0, 20_000).Select(static i => i % 17_000 < 3_000 ? ((object)2u, (object)5.0) : (1u, 0.0)), rows.Select(static r => (r[0]!, r[1]!)));
+        return 0;
+    });
+
     /// <summary>Which filters by a rank leave out rows before the windows: only where nothing else sees those.</summary>
     [Fact]
     public void AFilterByARank_LeavesOutRowsEarly_WhereNothingElseSeesThem()

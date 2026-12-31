@@ -108,10 +108,10 @@ internal sealed class ResultStream(Stage[] stages, Schema schema, EngineOptions 
 
         static string HeldBy(StageSink? sink) => sink switch
         {
-            WindowSink => "A window over all rows, without a PARTITION BY,",
-            GroupingSetsSink => "A grouping by several sets of keys (GROUPING SETS, ROLLUP, CUBE)",
+            WindowSink => "A window whose frames hold most rows of a large partition",
+            WaysSink => "A grouping by several sets of keys, or what is kept beside distinct counts,",
             JoinSink => "The build side of a join",
-            AggregateSink { Keys: [] } => "An aggregate over all rows that keeps their values (a distinct count, a median)",
+            AggregateSink { Keys: [] } => "An aggregate over all rows that keeps their values (a median, a list)",
             AggregateSink => "A group",
             _ => "A part of the query",
         };

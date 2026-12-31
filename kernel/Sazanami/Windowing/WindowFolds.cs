@@ -50,7 +50,8 @@ internal static unsafe partial class WindowFolds
     /// <param name="values">By row.</param>
     /// <param name="valid">By row, whether it has a value; null: nobody asks.</param>
     /// <param name="threads">The threads at work.</param>
-    public static void Run<TFold, TState, TValue>(RowPartitions partitions, WindowSpan span, TFold fold, TValue* values, byte* valid, int threads)
+    /// <param name="open">What the rows before the first one come to, of a partition it goes on with (<see cref="RowPartitions.Before"/>), and after this those of the last partition; null: no rows come before these or behind them.</param>
+    public static void Run<TFold, TState, TValue>(RowPartitions partitions, WindowSpan span, TFold fold, TValue* values, byte* valid, int threads, StrongBox<TState>? open = null)
         where TFold : struct, IFold<TState, TValue> where TState : unmanaged where TValue : unmanaged
     {
         int rows = partitions.Rows;
@@ -69,28 +70,29 @@ internal static unsafe partial class WindowFolds
         // Of the partition that goes on from the chunk before: what its rows here come to, up to its end or the chunk's; of the one that
         // goes on in the next chunk (maybe the same): the same.
         TState[] heads = new TState[chunks], tails = new TState[chunks];
-        if (chunks > 1) WorkGroup.For(0, chunks, threads, c =>
+        if (chunks > 1 || open is not null) WorkGroup.For(0, chunks, threads, c =>
         {
             (int low, int high) = (bounds[c], bounds[c + 1]);
             heads[c] = tails[c] = fold.None;
             if (low == high) return;
             int first = partitions.PartitionAt(low), last = partitions.PartitionAt(high - 1);
-            if (starts[last + 1] > high) Add<TFold, TState, TValue>(fold, ref tails[c], order, Math.Max(low, starts[last]), high);
+            if (starts[last + 1] > high || open is not null && high == rows) Add<TFold, TState, TValue>(fold, ref tails[c], order, Math.Max(low, starts[last]), high);
             if (span == WindowSpan.Partition && starts[first] < low && starts[first + 1] <= high) Add<TFold, TState, TValue>(fold, ref heads[c], order, low, starts[first + 1]);
         });
         // What came before each chunk, of the partition open there; and all of that one.
         TState[] before = new TState[chunks], whole = new TState[chunks + 1];
-        TState open = fold.None;
+        TState state = open is not null && partitions.Before.Rows > 0 ? open.Value : fold.None;
         for (int c = 0; c < chunks; c++)
         {
-            before[c] = open;
+            before[c] = state;
             (int low, int high) = (bounds[c], bounds[c + 1]);
             if (low == high) continue;
             int last = partitions.PartitionAt(high - 1);
-            if (starts[last + 1] == high) open = fold.None;
-            else if (starts[last] < low) fold.Merge(ref open, tails[c]);
-            else open = tails[c];
+            if (starts[last + 1] == high && (open is null || high < rows)) state = fold.None;
+            else if (starts[last] < low || last == 0 && low == 0) fold.Merge(ref state, tails[c]);
+            else state = tails[c];
         }
+        if (open is not null) open.Value = state;
         for (int c = chunks - 1; c >= 0; c--)
         {
             (int low, int high) = (bounds[c], bounds[c + 1]);
@@ -117,7 +119,7 @@ internal static unsafe partial class WindowFolds
         for (int p = partitions.PartitionAt(low); p < partitions.Count && starts[p] < high; p++)
         {
             int from = Math.Max(low, starts[p]), end = Math.Min(high, starts[p + 1]);
-            bool isOpen = starts[p] < low;
+            bool isOpen = starts[p] < low || p == 0 && partitions.Before.Rows > 0;
             TState state = isOpen ? before : fold.None;
             switch (span)
             {

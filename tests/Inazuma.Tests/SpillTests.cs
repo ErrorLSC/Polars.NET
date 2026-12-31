@@ -51,6 +51,58 @@ public sealed class SpillTests
         return 0;
     });
 
+    /// <summary>Windows over all rows, or over partitions one of which has most of them, are gone through in their order: each kind of function takes what it needs of the rows before or behind along.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AWindowWithoutRoom_IsGoneThroughInItsOrder(bool ofAll) => WithRows(new Random(5), Rows(2000, static i => i % 5 == 0 ? i : 7), source =>
+    {
+        ScalarExpr[] by = ofAll ? [] : [Col("I")];
+        (ScalarExpr, bool, bool)[] tied = [(Bin(BinaryOp.Modulo, Col("L"), Lit(LiteralValue.NewInt64(90))), true, false)];
+        ScalarExpr sum = AggregateTests.Agg(AggKind.Sum, Col("L")), last = AggregateTests.Agg(AggKind.Last, Col("V"));
+        LogicalPlan plan = LogicalPlan.NewWithColumns(Scan(), ListModule.OfSeq(new ScalarExpr[]
+        {
+            Over(Fn(ScalarFunction.NewRank(RankMethod.Max, null)), by, tied), Over(Fn(ScalarFunction.NewRank(RankMethod.Dense, null)), by, tied),
+            Over(sum, by, tied, Between(FrameUnit.Range, null, 0)), Over(sum, by, tied, Between(FrameUnit.Rows, 0, null)), Over(sum, by, tied, Between(FrameUnit.Groups, -2, 1)),
+            Over(last, by, tied, Between(FrameUnit.Rows, null, 0)), Over(last, by, tied), Over(sum, by), Over(AggregateTests.Agg(AggKind.Median, Col("L")), by),
+            Over(Fn(ScalarFunction.Shift, Col("V"), Lit(LiteralValue.NewInt64(70))), by, tied), Over(Fn(ScalarFunction.Shift, Col("L"), Lit(LiteralValue.NewInt64(-70))), by, tied),
+        }.Select(static (e, i) => Tuple.Create($"w{i}", e))));
+        SpillWatch watch = new();
+        EngineOptions options = new(Threads: 4, BlockRows: 64, MorselRows: 128);
+        List<object?[]> held = Tables.Run(plan, source, options), walked = Tables.Run(plan, source, options with { SpillFrom = 8000, Spills = watch });
+        // By column: a function that went wrong is told by its own.
+        for (int c = 0; c < held[0].Length; c++) Assert.Equal(held.Select(r => r[c]).Prepend($"column {c}"), walked.Select(r => r[c]).Prepend($"column {c}"));
+        Assert.InRange(watch.Walked, 1, 10);
+        return 0;
+    });
+
+    /// <summary>Groups by several sets of keys, and the distinct values of all rows, counted, are each made of rows of their own in a file.</summary>
+    [Fact]
+    public void GroupsOfSeveralWays_AreWrittenEachByItsKeys() => WithRows(new Random(6), Rows(3000, static i => i * 7919 % 1500), source =>
+    {
+        (string, ScalarExpr)[] few = [("n", AggregateTests.Agg(AggKind.Len, null)), ("s", AggregateTests.Agg(AggKind.Sum, Col("L"))), ("f", AggregateTests.Agg(AggKind.First, Col("V")))];
+        LogicalPlan Sets(bool inOrder, params int[][] sets) => AggregateTests.GroupingSets(Scan(), [("i", Col("I")), ("l", Bin(BinaryOp.Modulo, Col("L"), Lit(LiteralValue.NewInt64(7)))), ("v", Col("V"))], few, [.. sets.Select(static (s, l) => GroupingSetsTests.Level(l, s))], inOrder);
+        Check(Sets(true, [0, 1], [0], [1], []), 1, inOrder: true);
+        Check(Sets(true, [0, 1], [2], [0], [0], []), 2, inOrder: true);
+        // (Two levels of many groups each: the partitions are told by the keys of one of them.)
+        Check(Sets(true, [0, 2], [0], [2], []), 1, inOrder: true);
+        Check(Sets(false, [0, 1], [2], [0], [0], []), 2, inOrder: false);
+        Check(Project(Scan(), [("a", AggregateTests.Agg(AggKind.Count, Col("I"), true)), ("b", AggregateTests.Agg(AggKind.Count, Col("V"), true)), ("c", AggregateTests.Agg(AggKind.Count, Col("I"), true)), .. few]), 2, inOrder: true);
+        return 0;
+
+        void Check(LogicalPlan plan, int files, bool inOrder)
+        {
+            SpillWatch watch = new();
+            EngineOptions options = new(Threads: 4, BlockRows: 64, MorselRows: 128, RowsApart: 100);
+            List<object?[]> held = Tables.Run(plan, source, options), written = Tables.Run(plan, source, options with { SpillFrom = 4000, Spills = watch });
+            if (!inOrder) (held, written) = ([.. held.OrderBy(Shown)], [.. written.OrderBy(Shown)]);
+            Assert.Equal(held, written);
+            Assert.True(watch.Grouped >= files, $"{watch.Grouped} runs");
+        }
+
+        static string Shown(object?[] row) => string.Join('|', row);
+    });
+
     /// <summary>A file has no name while it is there, and is gone once its reader is, at the end of the rows or before it, also where the query fails.</summary>
     [Fact]
     public void NoFileIsLeft() => WithRows(new Random(2), Rows(2000, static i => i * 7919 % 1000), source =>

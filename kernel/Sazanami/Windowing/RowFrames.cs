@@ -269,6 +269,30 @@ internal sealed unsafe class RowFrames : IDisposable
         }
     }
 
+    /// <summary>The number of places from the first on whose frames end before the last of all places: rows behind that one would change none of them.</summary>
+    public int Told()
+    {
+        int low = 0, high = Units;
+        while (low < high)
+        {
+            int middle = low + (high - low) / 2;
+            if (EndsOf(middle).High < _partitions.Rows) low = middle + 1;
+            else high = middle;
+        }
+        return low == Units ? _partitions.Rows : UnitStarts == null ? low : UnitStarts[low];
+    }
+
+    /// <summary>Where the frame of the row at <paramref name="place"/> begins: no row behind it reads one before that.</summary>
+    public int LowAt(int place) => EndsOf(UnitStarts == null ? place : RowPartitions.At(UnitStarts, Units, place)).Low;
+
+    private (int Low, int High) EndsOf(int unit)
+    {
+        int low, high;
+        int* lows = &low, highs = &high;
+        Ends(unit, 1, ref lows, ref highs);
+        return (*lows, *highs);
+    }
+
     /// <summary>What is left of the frames of the rows at <paramref name="count"/> places (up to <see cref="Step"/>) from <paramref name="place"/> on. From one row to the next no end of either part moves back.</summary>
     public void PartsOf(int place, int count, FrameParts* parts)
     {

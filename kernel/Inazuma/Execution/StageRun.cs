@@ -38,7 +38,8 @@ internal sealed class StageRun : IDisposable
     private long _most; // the rows one thread's gathering holds before it is looked at
     private long _held, _mostHeld; // what is set aside, in rows (IPartialGathering.Held), and how much there may be before it is condensed
     private readonly QueryMemory? _memory; // of a grouping that can write rows to a file; null: nothing here is written
-    private PartitionedRuns? _spilled; // the rows of a grouping in a file
+    private readonly IGroupingSink? _grouping; // the sink, where it groups the rows
+    private PartitionedRuns[]? _spilled; // the rows of each way of a grouping in a file
     private volatile bool _rowsAlone; // there is no room for more groups: from now on rows are set aside as they are, and written
     private long _rowBytes; // of rows set aside so, in memory
     private long _morsels;
@@ -101,13 +102,14 @@ internal sealed class StageRun : IDisposable
         if (alone) (_gathering as IPartialGathering)?.Begin(0);
         _most = options.RowsApart;
         _mostHeld = options.MostApart;
-        if (stage.Sink is AggregateSink { Keys.Length: > 0 }) _memory = options.Memory;
+        _grouping = stage.Sink as IGroupingSink;
+        if (_grouping?.Ways.Any(static w => w.Keys.Length > 0) == true) _memory = options.Memory;
         if (alone)
         {
             _workers = new(stage, gathered, options, _passesKept ? Kept(_ordered!) : (IBlockSink?)_gathering ?? _ordered!, _stop);
             // (Groups that must come in order of first appearance are in it as one table numbers them: partitioned they would have to be put back.
             // Unless there is no room for it.)
-            if (_gathering is IPartialGathering { Partitions: true } && (_memory is not null || stage.Sink is not AggregateSink { InOrder: true })) _workers.Appended = Look;
+            if (_gathering is IPartialGathering { Partitions: true } && (_memory is not null || !InOrder)) _workers.Appended = Look;
         }
         else _ahead = new(feeds ? options.Workers : 2 * options.Workers, options.Workers, help: !feeds, opened: (stage.Sink is not null || _input.CallsOnSeveral) && !_counts, dropped: Drop);
     }
@@ -191,11 +193,14 @@ internal sealed class StageRun : IDisposable
         return !_stop.IsSet && kept?.End() == true;
     }
 
+    // Whether the stage's groups are to come in the order of their first rows.
+    private bool InOrder => _grouping?.Ways.Any(static w => w.InOrder) == true;
+
     // One thread's gathering took rows. Once full it goes on with one that shrinks, for there is no other thread to work on another part.
     private void Look()
     {
         if (_gathering is not IPartialGathering full || full.Rows <= _most) return;
-        if (!_rowsAlone && (full.Shrinks || _stage.Sink is AggregateSink { InOrder: true }) && _memory?.IsFull(full.Held * IPartialGathering.BytesOfARow, MoreOfGroups) != true)
+        if (!_rowsAlone && (full.Shrinks || InOrder) && _memory?.IsFull(full.Held * IPartialGathering.BytesOfARow, MoreOfGroups * _grouping!.Times) != true)
         {
             _most = 2L * full.Rows; // looked at again when it has twice as many
             return;
@@ -483,11 +488,11 @@ internal sealed class StageRun : IDisposable
     private void SetApart(Workers lane, IPartialGathering full)
     {
         full.Partition();
-        IPartialGathering next = _rowsAlone ? new PartitionedRows((AggregateSink)_stage.Sink!) : full.Next();
+        IPartialGathering next = _rowsAlone ? _grouping!.RowsAlone() : full.Next();
         next.Begin(lane.Morsel, full);
         lane.Sink = next;
         long held = full.Held;
-        if (full is PartitionedRows own) Interlocked.Add(ref _rowBytes, own.Bytes);
+        Interlocked.Add(ref _rowBytes, RowBytes([full]));
         _full.Add(full);
         held = Interlocked.Add(ref _held, held);
         if (_memory is not null && NoRoom(_memory, held)) Spill(_memory);
@@ -500,9 +505,17 @@ internal sealed class StageRun : IDisposable
     /// <summary>The same of rows that are to be written anyway: what the threads go on to set aside meanwhile.</summary>
     private const double MoreOfRows = 0.25;
 
-    private static long RowBytes(List<IPartialGathering> parts) => parts.Sum(static p => p is PartitionedRows rows ? rows.Bytes : 0);
+    private long RowBytes(IReadOnlyList<IPartialGathering> parts)
+    {
+        long bytes = 0;
+        for (int way = 0; _memory is not null && way < _grouping!.Ways.Length; way++)
+        {
+            foreach (IPartialGathering part in parts) bytes += (_grouping.Of(part, way) as PartitionedRows)?.Bytes ?? 0;
+        }
+        return bytes;
+    }
 
-    private bool NoRoom(QueryMemory memory, long held) => _rowsAlone ? memory.IsFull(Volatile.Read(ref _rowBytes), MoreOfRows) : memory.IsFull(held * IPartialGathering.BytesOfARow, MoreOfGroups);
+    private bool NoRoom(QueryMemory memory, long held) => _rowsAlone ? memory.IsFull(Volatile.Read(ref _rowBytes), MoreOfRows) : memory.IsFull(held * IPartialGathering.BytesOfARow, MoreOfGroups * _grouping!.Times);
 
     // There is no room for what is set aside and what is made of it: tables of the same groups become one where that helps, and else they are the last ones, and the rows set aside go to a file, and so
     // do all that come. The other threads go on meanwhile, as long as there is any room.
@@ -534,17 +547,21 @@ internal sealed class StageRun : IDisposable
                 }
                 _rowsAlone = true;
             }
-            PartitionedRows[] rows = [.. parts.OfType<PartitionedRows>()];
-            if (rows.Length == 0) return;
-            _spilled ??= new(PartitionedRows.WrittenSchema((AggregateSink)_stage.Sink!), memory);
-            _spilled.Write(rows, _options.Workers);
-            if (memory.Watch is { } watch) Interlocked.Increment(ref watch.Grouped);
-            foreach (PartitionedRows written in rows)
+            AggregateSink[] ways = _grouping!.Ways;
+            for (int way = 0; way < ways.Length; way++)
             {
-                parts.Remove(written);
-                Interlocked.Add(ref _held, -written.Held);
-                Interlocked.Add(ref _rowBytes, -written.Bytes);
-                written.Dispose();
+                (IPartialGathering Part, PartitionedRows Rows)[] set = [.. parts.Select(p => (p, (_grouping.Of(p, way) as PartitionedRows)!)).Where(static p => p.Item2 is not null)];
+                if (set.Length == 0) continue;
+                _spilled ??= [.. ways.Select(w => new PartitionedRuns(PartitionedRows.WrittenSchema(w), memory))];
+                _spilled[way].Write([.. set.Select(static p => p.Rows)], _options.Workers);
+                if (memory.Watch is { } watch) Interlocked.Increment(ref watch.Grouped);
+                foreach (var (part, written) in set)
+                {
+                    if (!_grouping.Take(part, way)) parts.Remove(part);
+                    Interlocked.Add(ref _held, -written.Held);
+                    Interlocked.Add(ref _rowBytes, -written.Bytes);
+                    written.Dispose();
+                }
             }
         }
         finally
@@ -625,8 +642,7 @@ internal sealed class StageRun : IDisposable
         if (_groups is { } groups)
         {
             _groups = null;
-            if (_stage.Sink is not AggregateSink { InOrder: true }) return groups;
-            using (groups) return groups.InOrder(_options, stop);
+            return groups.Given(InOrder, _options, stop);
         }
         _gathering ??= _stage.Sink!.Start(_options); // there was no row
         IRowBlocks rows = _gathering.Finish(_options.Workers, stop) ?? throw new OperationCanceledException(cancellationToken);
@@ -634,7 +650,7 @@ internal sealed class StageRun : IDisposable
         return rows;
     }
 
-    private GroupedSpill? _groups; // where some rows are in a file: all there are
+    private SpilledGroups? _groups; // where some rows are in a file: all there are
 
     // Many rows in all: by partitions.
     private bool Combined(CancellationToken cancellationToken, IPartialGathering[] rest)
@@ -643,7 +659,7 @@ internal sealed class StageRun : IDisposable
         WorkGroup.For(0, rest.Length, _options.Workers, r => rest[r].Partition());
         if (_spilled is not null)
         {
-            _groups = new((AggregateSink)_stage.Sink!, _spilled, [.. _full, .. rest], _memory!, _options.Workers);
+            _groups = _grouping!.Spilled(_spilled, [.. _full, .. rest], _memory!, _options.Workers);
             _full.Clear();
             (_spilled, _gathering) = (null, null);
             while (_lanes.TryTake(out Workers? lane)) lane.Dispose(); // what they gathered is in it
@@ -679,7 +695,7 @@ internal sealed class StageRun : IDisposable
         _lanes.Clear();
         foreach (IPartialGathering full in _full) full.Dispose();
         _full.Clear();
-        _spilled?.Dispose();
+        foreach (PartitionedRuns runs in _spilled ?? []) runs.Dispose();
         _groups?.Dispose();
         _common.Dispose();
         _workers?.Dispose();

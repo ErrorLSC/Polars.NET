@@ -5,6 +5,12 @@ using Kaminari.Sazanami.Ordering;
 
 namespace Kaminari.Sazanami.Windowing;
 
+/// <summary>What came before some rows, of the partition their first one goes on with (all 0: that one begins a partition).</summary>
+/// <param name="Rows">Its rows.</param>
+/// <param name="Peers">Its runs of peers, but for one that goes on with the first row.</param>
+/// <param name="Tied">The rows of that run; 0: the first row begins one.</param>
+internal readonly record struct RowsBefore(long Rows, long Peers, long Tied);
+
 /// <summary>
 /// The rows of a table in partitions, each in an order of its own: which row is at each place, where the partitions begin, and
 /// where, within them, the runs of rows that order leaves tied (peers). The rows themselves stay where they are.
@@ -41,10 +47,10 @@ internal sealed unsafe class RowPartitions : IDisposable
 
     /// <summary>
     /// The rows equal in <paramref name="partitionBy"/> (as grouping keys are; none: all rows) together, in the order of
-    /// <paramref name="orderBy"/>, tied ones as they came.
+    /// <paramref name="orderBy"/>, tied ones as they came. The partitions come in any order, or, <paramref name="sorted"/>, in that of their keys.
     /// </summary>
     /// <exception cref="NotSupportedException">A key's values have no order here.</exception>
-    public static RowPartitions Of(ReadOnlySpan<IArrowArray> partitionBy, ReadOnlySpan<IArrowArray> orderBy, ReadOnlySpan<SortKey> orders, int rows, int threads)
+    public static RowPartitions Of(ReadOnlySpan<IArrowArray> partitionBy, ReadOnlySpan<IArrowArray> orderBy, ReadOnlySpan<SortKey> orders, int rows, int threads, bool sorted = false)
     {
         RowPartitions all = new(rows, orderBy.Length > 0);
         try
@@ -59,7 +65,7 @@ internal sealed unsafe class RowPartitions : IDisposable
                 return all;
             }
             using NativeArray<byte> breaks = new(Math.Max(1, rows));
-            RowSort.Partition([.. partitionBy, .. orderBy], partitionBy.Length, [.. new SortKey[partitionBy.Length], .. orders], rows, all._order.AsSpan(0, rows), breaks.AsSpan(0, rows), threads);
+            RowSort.Partition([.. partitionBy, .. orderBy], partitionBy.Length, [.. new SortKey[partitionBy.Length], .. orders], rows, all._order.AsSpan(0, rows), breaks.AsSpan(0, rows), threads, sorted);
             all.Count = Begins(breaks.Pointer, rows, RowSort.NewPartition, all._starts, threads);
             all.PeerCount = all._ordered ? Begins(breaks.Pointer, rows, RowSort.NewPeer, all._peers, threads) : all.Count;
             return all;
@@ -69,6 +75,43 @@ internal sealed unsafe class RowPartitions : IDisposable
             all.Dispose();
             throw;
         }
+    }
+
+    /// <summary>What came before the first row, of its partition: ranks and folds go on from there, as if those rows were here.</summary>
+    public RowsBefore Before { get; private init; }
+
+    /// <summary>
+    /// The places from <paramref name="from"/> to before <paramref name="end"/> alone, the rows there numbered from <paramref name="shift"/> on: that is how far before them other rows lie. A partition cut
+    /// at either end is there with its rows between them.
+    /// </summary>
+    public RowPartitions Between(int from, int end, int shift, RowsBefore before = default)
+    {
+        RowPartitions some = new(end - from, _ordered) { Before = before };
+        int* order = Order, own = some.Order;
+        for (int i = from; i < end; i++) own[i - from] = order[i] + shift;
+        some.Count = Cut(_starts, Count, some._starts);
+        some.PeerCount = _ordered ? Cut(_peers, PeerCount, some._peers) : some.Count;
+        return some;
+
+        int Cut(NativeArray<int> starts, int count, NativeArray<int> to)
+        {
+            if (from == end) return 0;
+            int first = At(starts.Pointer, count, from), last = At(starts.Pointer, count, end - 1);
+            to.Reserve(last - first + 2);
+            int* places = to.Pointer;
+            for (int s = first; s <= last; s++) places[s - first] = Math.Max(0, starts.Pointer[s] - from);
+            places[last - first + 1] = end - from;
+            return last - first + 1;
+        }
+    }
+
+    /// <summary>What comes before the row behind the last one here, should it be of the same partition and tied with that.</summary>
+    public RowsBefore Behind()
+    {
+        if (Rows == 0) return Before;
+        int partition = Count - 1, peer = PeerCount - 1;
+        long tied = Rows - PeerStarts[peer], rows = Rows - Starts[partition], peers = peer - At(PeerStarts, PeerCount, Starts[partition]);
+        return new(rows + (partition == 0 ? Before.Rows : 0), peers + (partition == 0 ? Before.Peers : 0), tied + (peer == 0 ? Before.Tied : 0));
     }
 
     /// <summary>The same partitions, each the other way around: what is behind a row here is before it there.</summary>

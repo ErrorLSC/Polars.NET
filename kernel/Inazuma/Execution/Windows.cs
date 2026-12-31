@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Numerics;
+using System.Runtime.CompilerServices;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Inazuma.Binding;
@@ -181,12 +182,12 @@ internal sealed partial class WindowSink(KeptColumn[] columns, WindowOrder[] ord
                     int by = function.Function.Of.ByGrouping || function.Function.ReadsOrder && shared != o ? -1 : shared;
                     (by < 0 ? grouped : sorted[by]).Add(function);
                 }
-                // What only a grouping computes is computed by one, however many partitions there are.
+                // What only a grouping computes is computed by one: where there are many partitions, over the rows of each together.
                 List<(int, WindowFunction)> collecting = [.. grouped.Where(static f => f.Item2.Of.ByGrouping)];
                 if (collecting.Count > 0)
                 {
                     grouped.RemoveAll(static f => f.Item2.Of.ByGrouping);
-                    if (Grouped(_orders[o], collecting) is null) return false;
+                    if (Grouped(_orders[o], collecting) is not { } few || !few && !Collected(_orders[o], collecting)) return false;
                 }
                 if (grouped.Count == 0) continue;
                 if (_orders[o].OrderBy.Length > 0) sorted[o].AddRange(grouped);
@@ -230,7 +231,32 @@ internal sealed partial class WindowSink(KeptColumn[] columns, WindowOrder[] ord
             return ref Nullable.GetValueRefOrDefaultRef(in block);
         }
 
-        private RowFrames Frames(FrameDistances distances, WindowOrder order, RowPartitions partitions)
+        private Carried? _carried; // of the function at hand, where the rows are some of many
+
+        /// <summary>
+        /// The values of a function for the rows of <paramref name="partitions"/> alone, some of the batch's in their order: with those of <paramref name="carried"/>, which goes on to the next ones, those
+        /// before them (<see cref="RowPartitions.Before"/>) count too.
+        /// </summary>
+        public WindowColumn Walked(WindowFunction function, RowPartitions partitions, RowFrames? frames, Carried? carried)
+        {
+            _carried = carried;
+            return Sorted(function, new(partitions, frames));
+        }
+
+        /// <summary>The place, before <paramref name="end"/>, of the <paramref name="count"/>-th last row with a value; -1: there are fewer.</summary>
+        public int Counted(int register, RowPartitions partitions, int end, long count)
+        {
+            ValidRows valid = new(Valid(Block(register)));
+            int* order = partitions.Order;
+            int place = end - 1;
+            for (; place >= 0; place--)
+            {
+                if (valid[order[place]] && --count == 0) break;
+            }
+            return place;
+        }
+
+        public RowFrames Frames(FrameDistances distances, WindowOrder order, RowPartitions partitions)
         {
             var (unit, start, finish, excluded) = distances;
             if (unit.IsRows) return RowFrames.OfRows(partitions, start, finish, excluded);
@@ -293,14 +319,10 @@ internal sealed partial class WindowSink(KeptColumn[] columns, WindowOrder[] ord
             }
         }
 
-        /// <summary>The functions' columns by the group of each row; false where there are too many groups, null once no one wants them.</summary>
+        /// <summary>The functions' columns by the group of each row; false where there are too many groups for a table of each thread's, null once no one wants them.</summary>
         private bool? Grouped(WindowOrder order, List<(int At, WindowFunction Function)> functions)
         {
-            // What only a grouping does is done by one, however many groups there are.
-            bool must = functions.Any(static f => f.Function.Of.ByGrouping);
-            int most = must ? int.MaxValue : MostGroups;
-            AggregateSink aggregates = new([.. order.PartitionBy.Select(static k => new GroupKey(k.Register, k.Type, StorageTypes.InBlocks(k.Type)))],
-                [.. functions.Select(static f => f.Function.Of)], inOrder: false);
+            AggregateSink aggregates = SinkOf(order, functions);
             int[] inputs = [.. aggregates.Inputs.Select(r => sink.Inputs.IndexOf(r))];
             NativeArray<int>? ids = order.PartitionBy.Length == 0 ? null : new(_rows);
             int* groupOf = ids is null ? null : ids.Pointer;
@@ -327,7 +349,7 @@ internal sealed partial class WindowSink(KeptColumn[] columns, WindowOrder[] ord
                         for (int i = 0; i < inputs.Length; i++) blocks[i] = result.Kept(inputs[i], start, length, lane.Scratch);
                         lane.Table.Append(blocks, length, null, lane.Scratch, groupOf == null ? null : groupOf + start);
                         bool probed = lane.Rows < ProbedRows && (lane.Rows += length) >= ProbedRows;
-                        if (lane.Table.Groups > (probed && !must ? ProbedRows / 4 * 3 : most)) Volatile.Write(ref many, true);
+                        if (lane.Table.Groups > (probed ? ProbedRows / 4 * 3 : MostGroups)) Volatile.Write(ref many, true);
                     }
                 }, static _ => { });
                 if (stop.IsSet) return null;
@@ -361,6 +383,84 @@ internal sealed partial class WindowSink(KeptColumn[] columns, WindowOrder[] ord
         }
 
         private const int Step = 2048;
+
+        private static AggregateSink SinkOf(WindowOrder order, List<(int At, WindowFunction Function)> functions) =>
+            new([.. order.PartitionBy.Select(static k => new GroupKey(k.Register, k.Type, StorageTypes.InBlocks(k.Type)))], [.. functions.Select(static f => f.Function.Of)], inOrder: false);
+
+        /// <summary>The same where there are many groups: the rows of each are put together first, and every group is one thread's: none is merged. False once no one wants them.</summary>
+        private bool Collected(WindowOrder order, List<(int At, WindowFunction Function)> functions)
+        {
+            using SortColumns by = new(order.PartitionBy.Select(Array), threads);
+            using RowPartitions partitions = RowPartitions.Of(by.Columns, [], [], _rows, threads);
+            AggregateSink aggregates = SinkOf(order, functions);
+            var inputs = new ColumnBlock[aggregates.Inputs.Length];
+            for (int i = 0; i < inputs.Length; i++) inputs[i] = Block(aggregates.Inputs[i]);
+            KeptColumn[] values = [.. functions.Select(static (f, i) => new KeptColumn(i, ValueTypes.AsViews(f.Function.Of.Type)))];
+            int keys = order.PartitionBy.Length, pieces = (int)Math.Min(partitions.Count, 8L * threads);
+            var found = new RecordBatch?[pieces];
+            NativeArray<int> ids = new(_rows);
+            result.Hold(ids);
+            int* groupOf = ids.Pointer, starts = partitions.Starts, places = partitions.Order;
+            RecordBatch whole;
+            try
+            {
+                WorkGroup.For(0, pieces, threads, p =>
+                {
+                    // The partitions that begin among these places.
+                    int partition = From(p), last = From(p + 1);
+                    using AggregateTable table = new(aggregates);
+                    using BlockScratch scratch = new();
+                    table.Begin(p);
+                    for (int at = starts[partition], end = starts[last], next = partition; at < end && !stop.IsSet;)
+                    {
+                        scratch.Reset();
+                        int length = Math.Min(Step, end - at), begun = 0;
+                        Span<int> begins = scratch.Rent<int>(length);
+                        for (; next < last && starts[next] < at + length; next++) begins[begun++] = starts[next] - at;
+                        Span<ColumnBlock> blocks = scratch.Rent<ColumnBlock>(inputs.Length);
+                        for (int i = 0; i < blocks.Length; i++) blocks[i] = BlockKernels.Take(inputs[i], places + at, length, nullRows: false, scratch);
+                        table.AppendRuns(blocks, length, begins[..begun], scratch);
+                        at += length;
+                    }
+                    if (stop.IsSet) return;
+                    for (int g = partition; g < last; g++)
+                    {
+                        for (int i = starts[g]; i < starts[g + 1]; i++) groupOf[places[i]] = g;
+                    }
+                    IRowBlocks groups = table.Finish(1, stop);
+                    using BlockAppender appender = new(KeptColumns.SchemaOf(values));
+                    for (int start = 0; start < table.Groups; start += Step)
+                    {
+                        scratch.Reset();
+                        int length = Math.Min(Step, table.Groups - start);
+                        Span<ColumnBlock> blocks = scratch.Rent<ColumnBlock>(values.Length);
+                        for (int c = 0; c < blocks.Length; c++) blocks[c] = groups.Block(keys + c, start, length, scratch);
+                        appender.Append(blocks, length, scratch, share: false);
+                    }
+                    found[p] = appender.Take();
+                });
+                if (stop.IsSet) return false;
+                List<RecordBatch> all = [.. found.OfType<RecordBatch>()];
+                whole = RowGatherer.Together(all, threads);
+                if (all.Count == 1) System.Array.Clear(found); // it is the whole
+            }
+            finally
+            {
+                foreach (RecordBatch? batch in found) batch?.Dispose();
+            }
+            KeptRows kept = new(whole);
+            result.Hold(kept);
+            for (int f = 0; f < functions.Count; f++) result.Set(functions[f].At, new GroupsColumn(kept.Block(f, 0, kept.Rows, result.Lasting), groupOf));
+            return true;
+
+            // The first partition that begins at the first place of a piece or behind it.
+            int From(int piece)
+            {
+                if (piece == pieces) return partitions.Count;
+                int place = (int)((long)piece * _rows / pieces), at = new ReadOnlySpan<int>(starts, partitions.Count).BinarySearch(place);
+                return at >= 0 ? at : ~at;
+            }
+        }
 
         // -----------------------------------------------------------------------------------------------------------
         // Over the rows of each partition together
@@ -406,7 +506,7 @@ internal sealed partial class WindowSink(KeptColumn[] columns, WindowOrder[] ord
                     else Fold<RowOf, int, int>(function, around, fold, rows, null);
                 });
             }
-            if (kind.IsCount && valid == null) return Written<uint>(null, column => Sizes(column.Values));
+            if (kind.IsCount && valid == null && _carried is null) return Written<uint>(null, column => Sizes(column.Values));
             if (kind.IsCount) return Folded<ValueCount, uint, uint>(new(new(valid)), nullable: false);
             if (input.Storage == StorageType.Views)
             {
@@ -500,7 +600,7 @@ internal sealed partial class WindowSink(KeptColumn[] columns, WindowOrder[] ord
             where TFold : struct, IFold<TState, TValue> where TState : unmanaged where TValue : unmanaged
         {
             if (around.Frames is { } frames) WindowFolds.Run<TFold, TState, TValue>(around.Partitions, frames, fold, values, valid, threads);
-            else WindowFolds.Run<TFold, TState, TValue>(around.Partitions, function.Span, fold, values, valid, threads);
+            else WindowFolds.Run(around.Partitions, function.Span, fold, values, valid, threads, _carried is null ? null : (StrongBox<TState>)(_carried.State ??= new StrongBox<TState>(fold.None)));
         }
 
         private ValuesColumn<T> Written<T>(ulong* mask, Action<ValuesColumn<T>> write) where T : unmanaged => Made(new ValuesColumn<T>(_rows, nullable: false, mask), write);

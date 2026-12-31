@@ -18,51 +18,114 @@ namespace Kaminari.Inazuma.Execution;
 /// <param name="parts">What is in memory, partitioned all, its own.</param>
 /// <param name="memory">Says how much is worked on at a time.</param>
 /// <param name="threads">The threads at work at once.</param>
-internal sealed class GroupedSpill(AggregateSink sink, PartitionedRuns runs, IReadOnlyList<IPartialGathering> parts, QueryMemory memory, int threads) : SpilledRows
+/// <param name="times">How many times what a table of the groups takes is made of them at once: with coarser levels.</param>
+internal sealed class GroupedSpill(AggregateSink sink, PartitionedRuns runs, IReadOnlyList<IPartialGathering> parts, QueryMemory memory, int threads, double times = 1) : SpilledGroups
 {
     /// <summary>How many times the memory of rows a table of them takes, at most about, with the rows as they are read.</summary>
     private const double More = 3;
 
-    private readonly List<(int Low, int High, long Bytes)> _ranges = runs.Ranges(memory.Lot(More, threads), parts.Sum(static p => p.Held) * IPartialGathering.BytesOfARow / KeyGroups.Partitions);
+    private readonly List<(int Low, int High, long Bytes)> _ranges = runs.Ranges(memory.Lot(More * times, threads), parts.Sum(static p => p.Held) * IPartialGathering.BytesOfARow / KeyGroups.Partitions);
 
     public override long Count { get; } = runs.Rows + parts.Sum(static p => p is AggregateTable table ? table.Groups : p.Rows * (long)PartitionedRows.RowsPerGroup);
 
-    // The ranges at work or waiting to be read: fewer where one is larger than a thread's part.
-    private int Window => (int)Math.Clamp(memory.Lot(More) / Math.Max(1, _ranges.Max(static r => r.Bytes)), 1, threads);
+    private const int PartsAtOnce = 4;
+
+    /// <summary>
+    /// The groups by some of the keys alone, <paramref name="by"/> (<paramref name="level"/> is what they are made of): the rows written once more, by the partitions of those, and beside them the tables, merged
+    /// each by itself. This one stays as it is.
+    /// </summary>
+    public GroupedSpill ByFewer(AggregateSink level, int[] by, StopFlag stop)
+    {
+        IArrowType[] types = [.. level.Keys.Select(static k => k.Type)];
+        int[] keysAt = [.. level.Keys.Select(k => level.Inputs.IndexOf(k.Register))];
+        List<IPartialGathering> own = [];
+        List<PartitionedBatch> pieces = [];
+        PartitionedRuns fewer = new(runs.Schema, memory);
+        try
+        {
+            // Some parts at a time, each thread's into a table: what groups they have in common is held once from then on.
+            for (int first = 0; first < parts.Count; first += PartsAtOnce * threads)
+            {
+                int from = first, count = Math.Min(PartsAtOnce * threads, parts.Count - first);
+                var tables = new AggregateTable?[Math.Min(threads, count)];
+                try
+                {
+                    WorkGroup.For(0, tables.Length, threads, t =>
+                    {
+                        AggregateTable table = tables[t] = new(level);
+                        for (int p = from + t; p < from + count && !stop.IsSet; p += tables.Length)
+                        {
+                            if (parts[p] is AggregateTable finer) table.MergeFiner(finer, by, 0, finer.Groups);
+                            else table.TakePart(parts[p], 0, KeyGroups.Partitions); // (rows not grouped yet, in the columns of either sink)
+                        }
+                        table.Partition();
+                    });
+                }
+                finally
+                {
+                    own.AddRange(tables.OfType<AggregateTable>());
+                }
+                if (own.Count > 1) own = [.. AggregateTable.Merged(level, own, threads, stop, partitioned: true) ?? throw new OperationCanceledException()];
+            }
+            (SpilledBatch Batch, int, int)[] batches = [.. runs.Of(0, KeyGroups.Partitions)];
+            long lot = memory.Lot(More);
+            for (int first = 0, end; first < batches.Length; first = end)
+            {
+                if (stop.IsSet) throw new OperationCanceledException();
+                long bytes = 0;
+                for (end = first; end < batches.Length && (end == first || bytes + batches[end].Batch.Bytes <= lot); end++) bytes += batches[end].Batch.Bytes;
+                var some = new PartitionedBatch?[end - first];
+                int from = first;
+                try
+                {
+                    WorkGroup.For(0, some.Length, threads, b =>
+                    {
+                        using RecordBatch rows = runs.Read(batches[from + b].Batch);
+                        some[b] = new(rows, keysAt, types);
+                    });
+                    fewer.Write([.. some.OfType<PartitionedBatch>()], threads);
+                }
+                finally
+                {
+                    foreach (PartitionedBatch? piece in some) piece?.Dispose();
+                }
+            }
+            return new(level, fewer, own, memory, threads);
+        }
+        catch
+        {
+            foreach (IPartialGathering table in own) table.Dispose();
+            fewer.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>The ranges of partitions its groups are made in.</summary>
+    public int Ranges => _ranges.Count;
+
+    /// <summary>The ranges at work or waiting to be read: fewer where one is larger than a thread's part.</summary>
+    public int Window => (int)Math.Clamp(memory.Lot(More * times) / Math.Max(1, _ranges.Max(static r => r.Bytes)), 1, threads);
 
     public override IStageEntry Start(EngineOptions options) => new Reading(this);
 
-    /// <summary>The groups in the order their first rows came: sorted by the places of those, which takes a file of its own where they have no room either.</summary>
-    public IRowBlocks InOrder(EngineOptions options, StopFlag stop)
+    protected override IRowBlocks InOrder(EngineOptions options, StopFlag stop)
     {
         int columns = sink.Keys.Length + sink.Aggregates.Length;
         KeptColumn[] all = [.. sink.Keys.Select(static (k, c) => new KeptColumn(c, ValueTypes.AsViews(k.Type))), .. sink.Aggregates.Select((a, i) => new KeptColumn(sink.Keys.Length + i, ValueTypes.AsViews(a.Type)))];
         // A place: the number of a run of rows, then that of the row in it.
         SortSink sort = new(all, [(new(columns, Int64Type.Default), default), (new(columns + 1, Int64Type.Default), default)], read: sink.ReadColumns);
         Schema schema = KeptColumns.SchemaOf(sort.Kept);
-        using IGathering sorted = sort.Start(options);
-        using OrderedQueue<RecordBatch?> ahead = new(Window, threads, help: true, opened: true, dropped: static rows => rows?.Dispose());
-        for (int next = 0; next < _ranges.Count || ahead.Count > 0;)
-        {
-            if (stop.IsSet) throw new OperationCanceledException();
-            if (next < _ranges.Count && ahead.HasRoom)
-            {
-                int range = next++;
-                ahead.Fork(() => Placed(range));
-            }
-            else if (DualMode.Sync(ahead.TakeAsync(async: false)) is { } rows) ((IOrderedSink)sorted).Append(rows);
-        }
-        return sorted.Finish(threads, stop)!;
+        return Sorted(sort, Ranges, Placed, null, Window, options, stop);
 
-        RecordBatch? Placed(int range)
+        IEnumerable<RecordBatch> Placed(int range)
         {
             using AggregateTable table = Made(range);
-            return table.Groups == 0 ? null : table.Placed(schema, sort.Inputs);
+            return table.Groups == 0 ? [] : [table.Placed(schema, sort.Inputs)];
         }
     }
 
-    // The groups of a range of partitions; from any thread.
-    private AggregateTable Made(int range)
+    /// <summary>The groups of a range of partitions; from any thread.</summary>
+    public AggregateTable Made(int range)
     {
         var (low, high, _) = _ranges[range];
         AggregateTable table = new(sink);

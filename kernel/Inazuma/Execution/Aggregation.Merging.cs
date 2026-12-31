@@ -15,6 +15,27 @@ using Kaminari.Sazanami.Ordering;
 
 namespace Kaminari.Inazuma.Execution;
 
+/// <summary>Where the first rows of groups are among all rows: the number of a run of rows, and that of the row in it.</summary>
+internal sealed unsafe class GroupPlaces(int groups) : IDisposable
+{
+    private readonly NativeArray<long> _runs = new(Math.Max(1, groups)), _rows = new(Math.Max(1, groups));
+
+    public Int128 this[int group]
+    {
+        set => (_runs[group], _rows[group]) = ((long)(value >> 64), (long)value);
+    }
+
+    public ColumnBlock Runs(int start, int length) => ColumnBlock.Flat(StorageType.Int64, _runs.Pointer + start, null, length);
+
+    public ColumnBlock Rows(int start, int length) => ColumnBlock.Flat(StorageType.Int64, _rows.Pointer + start, null, length);
+
+    public void Dispose()
+    {
+        _runs.Dispose();
+        _rows.Dispose();
+    }
+}
+
 // Tables taken into one another, and many groups: small tables put in order of partitions, then merged a partition at a time.
 internal sealed unsafe partial class AggregateTable
 {
@@ -143,7 +164,7 @@ internal sealed unsafe partial class AggregateTable
     public const int GroupsAtOnce = 16384;
 
     /// <summary>What comes after this table, full: another one, or where grouping hardly makes fewer of the rows, those as they are (<see cref="PartitionedRows"/>).</summary>
-    public IPartialGathering Next() => Shrinks ? new AggregateTable(_sink) : new PartitionedRows(_sink);
+    public IPartialGathering Next() => Shrinks || _groups is null ? new AggregateTable(_sink) : new PartitionedRows(_sink);
 
     public bool Shrinks
     {
@@ -196,6 +217,24 @@ internal sealed unsafe partial class AggregateTable
     /// <summary>A table for each range of partitions, with what the parts, partitioned all, have of it; those without groups are left out. The parts are disposed then. Null once <paramref name="stop"/> is set.</summary>
     public static AggregateTable[]? Merged(AggregateSink sink, IReadOnlyList<IPartialGathering> parts, int threads, StopFlag stop, bool partitioned)
     {
+        if (sink.Keys.Length == 0)
+        {
+            AggregateTable one = new(sink);
+            try
+            {
+                foreach (IPartialGathering part in parts)
+                {
+                    one.TakePart(part, 0, KeyGroups.Partitions);
+                    part.Dispose();
+                }
+                return [one];
+            }
+            catch
+            {
+                one.Dispose();
+                throw;
+            }
+        }
         long held = parts.Sum(static p => (long)p.Rows);
         // Neighbouring partitions together: enough of them for every thread, none larger than need be.
         int ranges = (int)Math.Clamp(held / GroupsAtOnce, Math.Min(4 * threads, KeyGroups.Partitions), KeyGroups.Partitions);
@@ -232,6 +271,7 @@ internal sealed unsafe partial class AggregateTable
     public void TakePart(IPartialGathering part, int low, int high)
     {
         if (part is PartitionedRows rows) rows.AppendTo(this, low, high);
+        else if (part is AggregateTable { _groups: null } one) Merge(one, 0, one._count);
         else if (part is AggregateTable groups) Merge(groups, groups._starts![low], groups._starts[high]);
     }
 
@@ -239,10 +279,7 @@ internal sealed unsafe partial class AggregateTable
     public RecordBatch Placed(Schema schema, int[] columns)
     {
         int count = _count, places = _sink.Keys.Length + _sink.Aggregates.Length;
-        using NativeArray<long> runs = new(count), rows = new(count);
-        for (int g = 0; g < count; g++) (runs[g], rows[g]) = ((long)(_picked[0].Places[g] >> 64), (long)_picked[0].Places[g]);
-        SettleStates([], false, threads: 1);
-        SettleCells([], threads: 1);
+        using GroupPlaces own = TakePlaces();
         using BlockAppender appender = new(schema);
         using BlockScratch scratch = new();
         for (int start = 0; start < count; start += Step)
@@ -252,12 +289,21 @@ internal sealed unsafe partial class AggregateTable
             Span<ColumnBlock> blocks = scratch.Rent<ColumnBlock>(columns.Length);
             for (int c = 0; c < blocks.Length; c++)
             {
-                blocks[c] = columns[c] < places ? Block(columns[c], start, length, scratch)
-                    : ColumnBlock.Flat(StorageType.Int64, (columns[c] == places ? runs : rows).Pointer + start, null, length);
+                blocks[c] = columns[c] < places ? Block(columns[c], start, length, scratch) : columns[c] == places ? own.Runs(start, length) : own.Rows(start, length);
             }
             appender.Append(blocks, length, scratch, share: false);
         }
         return appender.Take();
+    }
+
+    /// <summary>The places of the groups' first rows (<see cref="AggregateSink.InOrder"/>). The groups are read as they lie from then on: they are not put in order.</summary>
+    public GroupPlaces TakePlaces()
+    {
+        GroupPlaces places = new(_count);
+        for (int g = 0; g < _count; g++) places[g] = _picked[0].Places[g];
+        SettleStates([], false, threads: 1);
+        SettleCells([], threads: 1);
+        return places;
     }
 
     /// <summary>The groups of tables without a key in common, each table a piece of the rows.</summary>

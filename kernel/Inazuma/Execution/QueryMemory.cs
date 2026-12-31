@@ -100,4 +100,7 @@ internal sealed class SpillWatch
 
     /// <summary>The joins of one partition whose build side was taken apart: most of its rows had one key.</summary>
     public long Apart;
+
+    /// <summary>The windows, over all rows or of partitions without room, that were gone through in their order.</summary>
+    public long Walked;
 }

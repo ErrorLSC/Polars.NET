@@ -1,35 +1,40 @@
 using Apache.Arrow;
 using Apache.Arrow.Types;
+using Kaminari.Sazanami.Arrow.Compute;
+using Kaminari.Sazanami.Arrow.Spilling;
 using Kaminari.Sazanami.Blocks;
 using Kaminari.Sazanami.Expressions;
+using Kaminari.Sazanami.Grouping;
 using Kaminari.Sazanami.Ordering;
 
 namespace Kaminari.Inazuma.Execution;
 
 // Windows over more rows than there is room for: written by the partitions of the keys that all of a round's windows are partitioned by, worked out some partitions at a time, and put back in the order
-// they came by their numbers.
+// they came by their numbers. Partitions that have no room themselves, and windows over all rows, are gone through in their order (WindowSink.Walk).
 internal sealed partial class WindowSink
 {
     /// <summary>How many times the memory of the rows the functions of some partitions take beside them: a copy, the orders, their values.</summary>
     private const double More = 2.5;
 
     /// <summary>
-    /// The functions worked out over the rows partitioned one way: by keys that the partitions of all their windows have. (Rows of one partition of any of those are then in one of theirs.)
+    /// The functions worked out over the rows partitioned one way: by keys that the partitions of all their windows have. (Rows of one partition of any of those are then in one of theirs.) Without keys: those over all rows.
     /// </summary>
     private sealed record Round(KeptColumn[] By, List<int> Functions);
 
     private bool _whole;
 
-    /// <summary>The rounds of those that are read; null: some window is over all rows, which cannot be taken apart.</summary>
-    private Round[]? Rounds()
+    /// <summary>How many times larger than the rows worked on at a time those of one partition may be before it is gone through in its order: that takes a sort of its own.</summary>
+    private const int LargerBy = 2;
+
+    /// <summary>The rounds of those that are read, the one over all rows last.</summary>
+    private Round[] Rounds()
     {
         List<Round> rounds = [];
         for (int f = 0; f < functions.Length; f++)
         {
             if (!IsRead(read, columns.Length + f)) continue;
             KeptColumn[] by = orders[functions[f].Order].PartitionBy;
-            if (by.Length == 0) return null;
-            int known = rounds.FindIndex(r => r.By.Any(k => by.Any(b => b.Register == k.Register)));
+            int known = rounds.FindIndex(r => by.Length == 0 ? r.By.Length == 0 : r.By.Any(k => by.Any(b => b.Register == k.Register)));
             if (known < 0) rounds.Add(new([.. by.DistinctBy(static k => k.Register)], [f]));
             else
             {
@@ -37,67 +42,180 @@ internal sealed partial class WindowSink
                 rounds[known] = rounds[known] with { By = [.. rounds[known].By.Where(k => by.Any(b => b.Register == k.Register))] };
             }
         }
-        return rounds.Count == 0 ? null : [.. rounds];
+        return [.. rounds.OrderBy(static r => r.By.Length == 0)];
     }
 
-    public override IGathering Start(EngineOptions options) => !_whole && options.Memory is not null && Rounds() is { } rounds ? new SpillingGathering(this, rounds, options) : Start();
+    public override IGathering Start(EngineOptions options) => !_whole && options.Memory is not null && _inputs.Length > 0 && Rounds() is { Length: > 0 } rounds ? new SpillingGathering(this, rounds, options) : Start();
 
-    private sealed class SpillingGathering(WindowSink sink, Round[] rounds, EngineOptions options)
-        : PartitioningGathering(sink._inputs, KeptColumns.Places(rounds[0].By, sink.Inputs), [.. rounds[0].By.Select(static k => k.Type)], numberedFrom: 0, options.Memory, More, options.Workers)
+    /// <summary>
+    /// The rows as they come, until they have no room. Written they are two: the columns that go on lie in a file as they came, and those the functions read, with the rows' numbers, are partitioned and sorted. What
+    /// the functions make of them comes back in the order of the numbers, and stands beside the others then (<see cref="BesideSpill"/>).
+    /// </summary>
+    private sealed class SpillingGathering : RowGathering
     {
-        public override IRowBlocks? Finish(int threads, StopFlag stop)
+        private readonly WindowSink _sink;
+        private readonly Round[] _rounds;
+        private readonly EngineOptions _options;
+        private readonly KeptColumn[] _read; // what the functions read, and the rows' numbers
+        private readonly int[] _on; // where the columns that go on lie among the inputs, each once
+        private readonly Schema _readSchema, _onSchema;
+        private readonly int _number;
+        private readonly Pass? _first; // the pass whose order the rows are sorted in as they are written; null: they are partitioned
+        private PartitionedRuns? _parts;
+        private SortedRuns? _sorted;
+        private SpillFile? _file;
+        private readonly List<SpilledBatch> _kept = []; // in it
+        private long _written;
+
+        public SpillingGathering(WindowSink sink, Round[] rounds, EngineOptions options) : base(sink._inputs, options.Memory!.PieceRows, memory: options.Memory, more: More)
         {
-            if (Runs is null) return sink.Finished(this, Rows, threads, stop);
-            using IGathering sorted = Sorting().Start(options);
-            IRowBlocks written = Written(null);
+            (_sink, _rounds, _options) = (sink, rounds, options);
+            _number = sink.Inputs.Max() + 1;
+            _read = [.. rounds.SelectMany(static r => r.Functions).SelectMany(f => InputsOf(sink.Functions[f], sink.Orders[sink.Functions[f].Order])).DistinctBy(static c => c.Register), new(_number, Int64Type.Default)];
+            _on = [.. KeptColumns.Places(sink.All, sink.Inputs, sink.Read).Where(static at => at >= 0).Distinct()];
+            (_readSchema, _onSchema) = (KeptColumns.SchemaOf(_read), KeptColumns.SchemaOf([.. _on.Select(at => sink._inputs[at])]));
+            if (rounds[0].By.Length == 0 && sink.Passes(rounds[0].Functions)[0] is var pass && !sink.IsAsTheyCome(pass)) _first = pass;
+        }
+
+        protected override void Write()
+        {
+            List<RecordBatch> pieces = Rows.TakePieces(), read = [], on = [];
             try
             {
-                // Behind the inputs the numbers of the rows, then the values of the rounds done.
-                int number = sink.Inputs.Max() + 1;
-                KeptColumn[] rows = [.. sink._inputs, new(number, Int64Type.Default)];
-                for (int r = 0; r < rounds.Length; r++)
+                int[] at = [.. _read[..^1].Select(c => _sink.Inputs.IndexOf(c.Register))];
+                foreach (RecordBatch piece in pieces)
                 {
-                    KeptColumn[] made = [.. rounds[r].Functions.Select(f => new KeptColumn(Register(f), TypeOf(f)))];
-                    bool last = r == rounds.Length - 1;
-                    KeptColumn[] next = [.. rows, .. made];
-                    using IGathering? partitioned = last ? null : new ProbeSink(next, KeptColumns.Places(rounds[r + 1].By, KeptColumns.Registers(next)), [.. rounds[r + 1].By.Select(static k => k.Type)], numbered: false).Start(options);
-                    IOrderedSink to = (IOrderedSink)(partitioned ?? sorted);
-                    WindowSink some = new(rows, sink.Orders, [.. rounds[r].Functions.Select(f => sink.Functions[f])]) { _whole = true };
-                    Schema schema = KeptColumns.SchemaOf(next);
-                    PartitionedRuns runs = ((SpilledSide)written).Runs;
-                    foreach (var (low, high, _) in runs.Ranges(options.Memory!.Lot(1 + More), beside: 0))
-                    {
-                        if (stop.IsSet) return null;
-                        if (!runs.Of(low, high).Any()) continue;
-                        using ResultStream stream = new(Of(runs, low, high, rows, some, number, inOrder: r == 0), schema, options);
-                        while (stream.ReadNextRecordBatch() is { } batch) to.Append(batch);
-                    }
-                    rows = next;
-                    if (last) break;
-                    written.Dispose();
-                    written = partitioned!.Finish(threads, stop)!;
+                    // (The columns stay the piece's: what goes on is a share of them.)
+                    read.Add(new(_readSchema, [.. at.Select(c => ArrowBatches.SliceShared(piece.Column(c), 0, piece.Length)), RowNumbers.Range(_written, piece.Length)], piece.Length));
+                    _written += piece.Length;
+                    if (_on.Length > 0) on.Add(ArrowBatches.SliceShared(_onSchema, [.. _on.Select(piece.Column)], 0, piece.Length));
                 }
-                return sorted.Finish(threads, stop);
+            }
+            catch
+            {
+                read.Concat(on).ToList().ForEach(static b => b.Dispose());
+                throw;
             }
             finally
             {
-                written.Dispose();
+                foreach (RecordBatch piece in pieces) piece.Dispose();
+            }
+            try
+            {
+                if (_on.Length > 0)
+                {
+                    List<RecordBatch> mine = on;
+                    on = [];
+                    KeptSpill.Write(_file ??= Memory!.NewFile(), mine, _kept, _options.Workers);
+                }
+                if (_first is not null)
+                {
+                    List<RecordBatch> mine = read;
+                    read = [];
+                    (_sorted ??= _sink.Sorting(_first, _read, _number).Runs(Memory!)).Add(mine, _options.Workers);
+                }
+                else (_parts ??= new(_readSchema, Memory!)).Write(read, KeptColumns.Places(_rounds[0].By, KeptColumns.Registers(_read)), [.. _rounds[0].By.Select(static k => k.Type)], _options.Workers);
+                if (Memory!.Watch is { } watch) Interlocked.Increment(ref watch.Joined);
+            }
+            finally
+            {
+                foreach (RecordBatch piece in read.Concat(on)) piece.Dispose();
+            }
+        }
+
+        public override IRowBlocks? Finish(int threads, StopFlag stop)
+        {
+            if (_written == 0) return _sink.Finished(this, Rows, threads, stop);
+            if (Rows.Count > 0) Write();
+            SharedRows? first = null;
+            PartitionedRuns? runs = null;
+            IRowBlocks? values = null;
+            try
+            {
+                if (_sorted is not null)
+                {
+                    SpilledRows sorted = _sorted.Finish(threads);
+                    _sorted = null;
+                    first = new(sorted, sorted.Rows);
+                }
+                (runs, _parts) = (_parts, null);
+                // The functions' columns, by the numbers of the rows.
+                KeptColumn[] made = [.. _rounds.SelectMany(static r => r.Functions).Select(f => new KeptColumn(Register(f), TypeOf(f)))], given = [new(_number, Int64Type.Default), .. made];
+                using IGathering ordered = SortSink.Of(made, given, given[0], null).Start(_options);
+                KeptColumn[] rows = _read;
+                long lot = Memory!.Lot(1 + More);
+                for (int r = 0; r < _rounds.Length; r++)
+                {
+                    bool last = r == _rounds.Length - 1;
+                    KeptColumn[] next = _sink.With(rows, _rounds[r].Functions, Register);
+                    KeptColumn[] by = last ? [] : _rounds[r + 1].By;
+                    using IGathering? partitioned = last ? null : new ProbeSink(next, KeptColumns.Places(by, KeptColumns.Registers(next)), [.. by.Select(static k => k.Type)], numbered: false).Start(_options);
+                    IOrderedSink to = (IOrderedSink)(partitioned ?? ordered);
+                    if (_rounds[r].By.Length == 0)
+                    {
+                        if (!Walk(first is null ? new PartitionedEntry(runs!, [.. runs!.Of(0, KeyGroups.Partitions)]) : new HeldEntry(first), first is not null)) return null;
+                    }
+                    else
+                    {
+                        WindowSink some = new(rows, _sink.Orders, [.. _rounds[r].Functions.Select(f => _sink.Functions[f])]) { _whole = true };
+                        Schema schema = KeptColumns.SchemaOf(next);
+                        int[]? at = last ? KeptColumns.Places(given, KeptColumns.Registers(next)) : null;
+                        foreach (var (low, high, bytes) in runs!.Ranges(lot, beside: 0))
+                        {
+                            if (stop.IsSet) return null;
+                            if (!runs.Of(low, high).Any()) continue;
+                            if (bytes > LargerBy * lot)
+                            {
+                                if (!Walk(new PartitionedEntry(runs, [.. runs.Of(low, high)]), sorted: false)) return null;
+                                continue;
+                            }
+                            using ResultStream stream = new(Of(runs, low, high, rows, some, _number, inOrder: r == 0), schema, _options);
+                            while (stream.ReadNextRecordBatch() is { } batch)
+                            {
+                                if (at is null) to.Append(batch);
+                                else using (batch) to.Append(ArrowBatches.SliceShared(to.Schema, [.. at.Select(batch.Column)], 0, batch.Length));
+                            }
+                        }
+                    }
+                    rows = next;
+                    if (last) break;
+                    runs?.Dispose();
+                    runs = ((SpilledSide)partitioned!.Finish(threads, stop)!).Runs;
+
+                    bool Walk(StageEntry entry, bool sorted)
+                    {
+                        if (Memory!.Watch is { } watch) Interlocked.Increment(ref watch.Walked);
+                        return _sink.Walk(entry, rows, _rounds[r].Functions, Register, _number, inOrder: r == 0, sorted, last ? given : next, to, _options, stop);
+                    }
+                }
+                values = ordered.Finish(threads, stop);
+                if (values is null) return null;
+                // Where each column lies: among those that go on, or behind them, among the functions'.
+                int[] ons = KeptColumns.Places(_sink.All, _sink.Inputs, _sink.Read);
+                int[] places = [.. ons.Select(at => at < 0 ? -1 : _on.IndexOf(at)), .. _sink.Functions.Select((_, f) => System.Array.FindIndex(made, m => m.Register == Register(f)) is >= 0 and var at ? _on.Length + at : -1)];
+                BesideSpill all = new(_on.Length == 0 ? null : new KeptSpill(_file!, _onSchema, _kept, [.. Enumerable.Range(0, _on.Length)], turned: false), _on.Length, new(values, values.Rows), places, _written);
+                (_file, values) = (null, null);
+                return all;
+            }
+            finally
+            {
+                values?.Dispose();
+                first?.Release();
+                runs?.Dispose();
                 Dispose();
             }
 
-            int Register(int function) => sink.Inputs.Max() + 2 + function;
+            int Register(int function) => _number + 1 + function;
 
-            IArrowType TypeOf(int function) => ValueTypes.AsViews(sink.Functions[function].Of.Type);
+            IArrowType TypeOf(int function) => ValueTypes.AsViews(_sink.Functions[function].Of.Type);
+        }
 
-            // The rows of all rounds by their numbers: the sink's columns, then its functions'.
-            SortSink Sorting()
-            {
-                KeptColumn[] all = [.. sink.All, .. sink.Functions.Select((_, f) => new KeptColumn(Register(f), TypeOf(f)))];
-                // As the last round gives them: the inputs, the numbers, and the functions round by round.
-                KeptColumn number = new(sink.Inputs.Max() + 1, Int64Type.Default);
-                KeptColumn[] given = [.. sink._inputs, number, .. rounds.SelectMany(static r => r.Functions).Select(f => new KeptColumn(Register(f), TypeOf(f)))];
-                return SortSink.Of(all, given, number, sink.Read);
-            }
+        public override void Dispose()
+        {
+            _parts?.Dispose();
+            _sorted?.Dispose();
+            _file?.Dispose();
+            base.Dispose();
         }
 
         // The stages that work out a round's functions for the rows of some partitions. Tied rows are to come as they came first: a later round has them in some other order.
@@ -121,4 +239,97 @@ internal sealed partial class WindowSink
     }
 
     private KeptColumn[] All => columns;
+}
+
+/// <summary>Rows of which some columns lie in a file as they came, and others, worked out for them, come in the same order from elsewhere: as many of each.</summary>
+/// <param name="kept">The first ones, its own; null: there are none.</param>
+/// <param name="keptColumns">How many those are.</param>
+/// <param name="values">The others, its own.</param>
+/// <param name="at">Where each column of the result lies among the first ones and, behind them, the others; -1: it is not read.</param>
+/// <param name="count">The rows.</param>
+internal sealed class BesideSpill(KeptSpill? kept, int keptColumns, SharedRows values, int[] at, long count) : SpilledRows
+{
+    public override long Count => count;
+
+    public override IStageEntry Start(EngineOptions options) => new Reading(this, options);
+
+    public override void Dispose()
+    {
+        kept?.Dispose();
+        values.Release();
+    }
+
+    private sealed class Reading(BesideSpill rows, EngineOptions options) : IStageEntry
+    {
+        private readonly IStageEntry? _first = rows.Kept?.Start(options), _second = new HeldEntry(rows.Values).Start(options);
+        private SharedRows? _left, _right;
+        private int _leftAt, _rightAt;
+
+        public async ValueTask<SharedRows?> NextAsync(bool async, CancellationToken cancellationToken)
+        {
+            if (_right is null && (_right = await _second!.NextAsync(async, cancellationToken).ConfigureAwait(false)) is null) return null;
+            if (_first is not null) _left ??= await _first.NextAsync(async, cancellationToken).ConfigureAwait(false);
+            int length = Math.Min(_right.Count - _rightAt, _left is null ? int.MaxValue : _left.Count - _leftAt);
+            SharedRows both = new(new Beside(rows.At, rows.KeptColumns, _left, _leftAt, _right, _rightAt, length), length);
+            (_leftAt, _rightAt) = (_leftAt + length, _rightAt + length);
+            if (_leftAt == _left?.Count) Let(ref _left, ref _leftAt);
+            if (_rightAt == _right.Count) Let(ref _right, ref _rightAt);
+            return both;
+        }
+
+        private static void Let(ref SharedRows? rows, ref int at)
+        {
+            rows?.Release();
+            (rows, at) = (null, 0);
+        }
+
+        public void Dispose()
+        {
+            Let(ref _left, ref _leftAt);
+            Let(ref _right, ref _rightAt);
+            _first?.Dispose();
+            _second?.Dispose();
+        }
+    }
+
+    /// <summary>Some rows of either, which it holds.</summary>
+    private sealed class Beside : IRowBlocks
+    {
+        private readonly int[] _at;
+        private readonly int _leftColumns, _leftStart, _rightStart;
+        private readonly SharedRows? _left;
+        private readonly SharedRows _right;
+
+        public Beside(int[] at, int leftColumns, SharedRows? left, int leftStart, SharedRows right, int rightStart, int rows)
+        {
+            (_at, _leftColumns, _left, _leftStart, _right, _rightStart, Rows) = (at, leftColumns, left, leftStart, right, rightStart, rows);
+            left?.Hold();
+            right.Hold();
+        }
+
+        public int Rows { get; }
+
+        public ColumnBlock Block(int column, int start, int length, BlockScratch scratch) =>
+            _at[column] < _leftColumns ? _left!.Blocks.Block(_at[column], _leftStart + start, length, scratch) : _right.Blocks.Block(_at[column] - _leftColumns, _rightStart + start, length, scratch);
+
+        public long Items(int column, int start, int length) =>
+            _at[column] < _leftColumns ? _left!.Blocks.Items(_at[column], _leftStart + start, length) : _right.Blocks.Items(_at[column] - _leftColumns, _rightStart + start, length);
+
+        public int EndOfPiece(int start) =>
+            Math.Min(Rows, Math.Min(_left is null ? int.MaxValue : _left.Blocks.EndOfPiece(_leftStart + start) - _leftStart, _right.Blocks.EndOfPiece(_rightStart + start) - _rightStart));
+
+        public void Dispose()
+        {
+            _left?.Release();
+            _right.Release();
+        }
+    }
+
+    private KeptSpill? Kept => kept;
+
+    private int KeptColumns => keptColumns;
+
+    private SharedRows Values => values;
+
+    private int[] At => at;
 }

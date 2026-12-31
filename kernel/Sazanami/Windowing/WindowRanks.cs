@@ -24,7 +24,7 @@ internal enum TiedRanks
 /// <summary>What a row's place in its partition says alone: its rank, how many rows there are, and which are some places before it.</summary>
 internal static unsafe class WindowRanks
 {
-    /// <summary>How many rows each row reads (<paramref name="span"/>), by row.</summary>
+    /// <summary>How many rows each row reads (<paramref name="span"/>), by row. (Of a partition as a whole only those here: what came before is not all of it either.)</summary>
     public static void Rows(RowPartitions partitions, WindowSpan span, uint* counts, int threads)
     {
         if (span == WindowSpan.ToRow)
@@ -58,7 +58,7 @@ internal static unsafe class WindowRanks
             {
                 for (int p = partitions.PartitionAt(low), i = low; i < high; p++)
                 {
-                    int before = starts[p] - 1;
+                    long before = starts[p] - 1 - (p == 0 ? partitions.Before.Rows : 0);
                     for (int end = Math.Min(high, starts[p + 1]); i < end; i++) ranks[order[i]] = (uint)(i - before);
                 }
             });
@@ -88,13 +88,14 @@ internal static unsafe class WindowRanks
         });
     }
 
-    private delegate void PeersOf(int start, int firstPeer, int peer, int from, int end, int low, int high);
+    private delegate void PeersOf(long start, long firstPeer, int peer, long from, int end, int low, int high);
 
-    // Each run of peers: where its partition starts, that one's first run, the run, where it starts and ends, and the part of it at hand.
+    // Each run of peers: where its partition starts, that one's first run, the run, where it starts and ends, and the part of it at hand. (What began before these rows starts before place 0.)
     private static void OfPeers(RowPartitions partitions, int threads, PeersOf body)
     {
         int* starts = partitions.Starts, peers = partitions.PeerStarts;
         int count = partitions.PeerCount;
+        RowsBefore before = partitions.Before;
         RowPartitions.Each(partitions.Rows, threads, (low, high) =>
         {
             int peer = RowPartitions.At(peers, count, low);
@@ -104,7 +105,7 @@ internal static unsafe class WindowRanks
                 for (int end = Math.Min(high, starts[p + 1]); i < end; peer++)
                 {
                     int last = Math.Min(high, peers[peer + 1]);
-                    body(start, first, peer, peers[peer], peers[peer + 1], i, last);
+                    body(start - (p == 0 ? before.Rows : 0), first - (p == 0 ? before.Peers : 0), peer, peers[peer] - (peer == 0 ? before.Tied : 0), peers[peer + 1], i, last);
                     i = last;
                 }
             }

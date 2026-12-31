@@ -26,8 +26,7 @@ internal interface IPartitionedPiece
 internal sealed class PartitionedBatch : IPartitionedPiece, IDisposable
 {
     private readonly int[] _starts = new int[KeyGroups.Partitions + 1];
-    private readonly TakenRows _rows;
-    private readonly int[] _all;
+    private readonly IRowBlocks _rows;
 
     /// <param name="batch">The rows, which stay the caller's.</param>
     /// <param name="keysAt">Which of their columns are the keys.</param>
@@ -45,8 +44,17 @@ internal sealed class PartitionedBatch : IPartitionedPiece, IDisposable
             hashing.Partition([.. keysAt.Select(k => blocks.Block(k, 0, batch.Length, scratch))], types, rows, _starts, scratch);
         }
         Bytes = ArrowSizes.AboutBytes(batch);
-        _all = [.. Enumerable.Range(0, batch.ColumnCount)];
-        _rows = new(batch, rows, _all, _all);
+        int[] all = [.. Enumerable.Range(0, batch.ColumnCount)];
+        _rows = new TakenRows(batch, rows, all, all);
+    }
+
+    /// <param name="batch">Rows that no key tells apart, which stay the caller's.</param>
+    /// <param name="partition">The one partition they are all in.</param>
+    public PartitionedBatch(RecordBatch batch, int partition)
+    {
+        _starts.AsSpan(partition + 1).Fill(batch.Length);
+        Bytes = ArrowSizes.AboutBytes(batch);
+        _rows = new KeptRows(ArrowBatches.SliceShared(batch.Schema, [.. batch.Arrays], 0, batch.Length));
     }
 
     public ReadOnlySpan<int> Starts => _starts;
@@ -150,6 +158,26 @@ internal sealed class PartitionedRuns : IDisposable
         }
         Rows += rows;
         _runs.Add(run);
+    }
+
+    /// <summary>Writes the rows of <paramref name="pieces"/> by the partitions of the columns <paramref name="keysAt"/>, compared as <paramref name="types"/>; without any they are only read all together, as they came. The pieces are let go of as they are done with.</summary>
+    public void Write(List<RecordBatch> pieces, int[] keysAt, IArrowType[] types, int threads)
+    {
+        var parts = new PartitionedBatch?[pieces.Count];
+        try
+        {
+            WorkGroup.For(0, parts.Length, threads, p =>
+            {
+                using RecordBatch piece = pieces[p];
+                // Without keys any partition will do: such that they are written side by side, and read as they came.
+                parts[p] = keysAt.Length > 0 ? new(piece, keysAt, types) : new(piece, (int)((long)p * KeyGroups.Partitions / parts.Length));
+            });
+            Write([.. parts.OfType<PartitionedBatch>()], threads);
+        }
+        finally
+        {
+            foreach (PartitionedBatch? part in parts) part?.Dispose();
+        }
     }
 
     /// <summary>Where the rows of the partitions from <paramref name="low"/> to before <paramref name="high"/> lie: some rows of some batches, run after run.</summary>

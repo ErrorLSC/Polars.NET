@@ -120,9 +120,10 @@ internal sealed partial class WindowSink
             }
         }
 
-        private int Pieces(RowPartitions partitions) => (int)(((long)partitions.Rows + PieceRows - 1) / PieceRows);
+        // (Where the rows are some of many one state goes through them all.)
+        private int Pieces(RowPartitions partitions) => _carried is not null ? 1 : (int)(((long)partitions.Rows + PieceRows - 1) / PieceRows);
 
-        private int PieceRows => Math.Clamp(_rows / (threads * 8), LeastScanned, RowPartitions.ChunkRows);
+        private int PieceRows => _carried is not null ? int.MaxValue : Math.Clamp(_rows / (threads * 8), LeastScanned, RowPartitions.ChunkRows);
 
         private delegate void Taken(int piece, ColumnBlock block, int* order, BlockScratch scratch);
 
@@ -133,7 +134,11 @@ internal sealed partial class WindowSink
             for (int i = 0; i < inputs.Length; i++) inputs[i] = Block(scan.Inputs[i].Register);
             int* starts = partitions.Starts, order = partitions.Order;
             int pieceRows = PieceRows;
-            WorkGroup.For(0, Pieces(partitions), threads, () => new Scanner(scan), (piece, scanner) =>
+            bool goesOn = partitions.Before.Rows > 0;
+            if (_carried is not null) Go(0, (Scanner)(_carried.State ??= new Scanner(scan)));
+            else WorkGroup.For(0, Pieces(partitions), threads, () => new Scanner(scan), Go, static scanner => scanner.Dispose());
+
+            void Go(int piece, Scanner scanner)
             {
                 // The partitions that begin in these places.
                 int partition = From((long)piece * pieceRows), last = From((piece + 1L) * pieceRows);
@@ -149,6 +154,7 @@ internal sealed partial class WindowSink
                         Span<ulong> begins = scanner.Scratch.RentMask(length);
                         begins.Clear();
                         for (; partition < last && starts[partition] < at + length; partition++) begins[starts[partition] - at >> 6] |= 1UL << (starts[partition] - at & 63);
+                        if (goesOn && at == 0) begins[0] &= ~1UL;
                         Span<ColumnBlock> given = scanner.Scratch.Rent<ColumnBlock>(inputs.Length);
                         for (int i = 0; i < inputs.Length; i++) given[i] = BlockKernels.Take(inputs[i], order + at, length, nullRows: false, scanner.Scratch);
                         take(piece, scanner.Calls.Next(given, begins, length, scanner.Scratch), order + at, scanner.Scratch);
@@ -159,7 +165,7 @@ internal sealed partial class WindowSink
                 {
                     CultureInfo.CurrentCulture = before;
                 }
-            }, static scanner => scanner.Dispose());
+            }
 
             // The number of the first partition that begins at a place or behind it.
             int From(long place)

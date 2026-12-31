@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using Apache.Arrow.Types;
 using Kaminari.Sazanami.Blocks;
 using Kaminari.Sazanami.Concurrency;
 using Kaminari.Sazanami.Grouping;
@@ -14,7 +15,7 @@ internal sealed record GroupingLevel(int[] Keys, Literal[] Values);
 /// for those a level does not group by), the aggregates, then the levels' own values; one level's groups come behind another's.
 /// The rows are grouped by each set that is no part of another, and the levels between are made of those groups.
 /// </summary>
-internal sealed class GroupingSetsSink(GroupKey[] keys, Aggregate[] aggregates, bool inOrder, GroupingLevel[] levels, IReadOnlySet<int>? read = null, bool ofRun = false) : StageSink
+internal sealed class GroupingSetsSink(GroupKey[] keys, Aggregate[] aggregates, bool inOrder, GroupingLevel[] levels, IReadOnlySet<int>? read = null, bool ofRun = false) : WaysSink
 {
     /// <summary>The most keys there can be: a bit for each.</summary>
     public const int MostKeys = 128;
@@ -35,8 +36,6 @@ internal sealed class GroupingSetsSink(GroupKey[] keys, Aggregate[] aggregates, 
             .Select(of => (of, new AggregateSink([.. of.Select(k => keys[k])], aggregates, inOrder, read?.Where(c => c >= keys.Length).Select(c => c - keys.Length + of.Length).ToHashSet()) { Lead = ofRun ? new() : null })),
     ];
 
-    public override int[] Inputs => field ??= [.. Groupings.SelectMany(static g => g.Sink.Inputs).Distinct()];
-
     public override StageSink Pruned(IReadOnlySet<int> read) => new GroupingSetsSink(keys, aggregates, inOrder, levels, read);
 
     public override StageSink ForRun() => new GroupingSetsSink(keys, aggregates, inOrder, levels, read, ofRun: true);
@@ -48,7 +47,7 @@ internal sealed class GroupingSetsSink(GroupKey[] keys, Aggregate[] aggregates, 
     /// Chooses by the first rows, where no one did yet, the keys that tell the partitions of each grouping: those of the coarsest level whose groups are many and none of them
     /// large. That level, and all between it and the grouping, are then made in each partition by itself (<see cref="GroupingLevels"/>). <paramref name="columns"/> are the grouping's inputs.
     /// </summary>
-    private void Lead(int grouping, ReadOnlySpan<ColumnBlock> columns, int length, BlockScratch scratch)
+    protected override void Lead(int grouping, ReadOnlySpan<ColumnBlock> columns, int length, BlockScratch scratch)
     {
         var (of, sink) = Groupings[grouping];
         if (sink.Lead is not { IsDecided: false } lead) return;
@@ -63,7 +62,7 @@ internal sealed class GroupingSetsSink(GroupKey[] keys, Aggregate[] aggregates, 
                 using KeyGroups groups = new(at.Length);
                 Span<int> group = scratch.Rent<int>(length), rows = scratch.Rent<int>(length);
                 groups.Assign([.. at.Select(k => own[sink.Inputs.IndexOf(sink.Keys[k].Register)])], [.. at.Select(k => sink.Keys[k].Type)], group, scratch);
-                if (groups.Count < length / 4) continue;
+                if (groups.Count < length / 8) continue; // (a table in the order of a key that a few rows have shows a fraction of its rows as groups)
                 rows.Clear();
                 int most = 0;
                 foreach (int g in group) most = Math.Max(most, ++rows[g]);
@@ -73,125 +72,20 @@ internal sealed class GroupingSetsSink(GroupKey[] keys, Aggregate[] aggregates, 
         });
     }
 
-    public override IGathering Start() => new Gathering(this, [.. Groupings.Select(static g => (IPartialGathering)g.Sink.Start())]);
+    /// <summary>The types of its columns: the keys', the aggregates', and those of the levels' own.</summary>
+    public IArrowType[] Columns => [.. keys.Select(static k => k.Type), .. aggregates.Select(static a => a.Type), .. levels[0].Values.Select(static v => v.Type)];
 
-    public override bool Merges => true;
+    /// <summary>The columns someone reads; null: all.</summary>
+    public IReadOnlySet<int>? ReadColumns => read;
 
-    /// <summary>The gatherings of the groupings, side by side (null: this one has none of its rows).</summary>
-    private sealed class Gathering(GroupingSetsSink sink, IPartialGathering?[] parts) : IPartialGathering
-    {
-        // Where the inputs of each grouping are among those of all.
-        private readonly int[][] _inputs = [.. sink.Groupings.Select(g => (int[])[.. g.Sink.Inputs.Select(i => sink.Inputs.IndexOf(i))])];
+    public override AggregateSink[] Ways => field ??= [.. Groupings.Select(static g => g.Sink)];
 
-        private IEnumerable<IPartialGathering> All => parts.OfType<IPartialGathering>();
+    protected override IGathering Of(AggregateTable[][] tables) => new GroupingLevels(this, tables);
 
-        public int Rows
-        {
-            get
-            {
-                long rows = 0;
-                foreach (IPartialGathering? part in parts) rows += part?.Rows ?? 0;
-                return (int)Math.Min(int.MaxValue, rows);
-            }
-        }
+    protected override SpilledGroups Of(GroupedSpill[] ways, QueryMemory memory) => new LevelsSpill(this, ways, memory);
 
-        public long Held
-        {
-            get
-            {
-                long held = 0;
-                foreach (IPartialGathering? part in parts) held += part?.Held ?? 0;
-                return held;
-            }
-        }
-
-        public void Begin(long number, IPartialGathering? after = null)
-        {
-            for (int p = 0; p < parts.Length; p++) parts[p]!.Begin(number, ((Gathering?)after)?.Part(p));
-        }
-
-        private IPartialGathering? Part(int grouping) => parts[grouping];
-
-        private void Drop(int grouping) => parts[grouping] = null;
-
-        public void Append(ReadOnlySpan<ColumnBlock> columns, int length, BlockScratch scratch, bool share = true)
-        {
-            for (int p = 0; p < parts.Length; p++)
-            {
-                Span<ColumnBlock> own = scratch.Rent<ColumnBlock>(_inputs[p].Length);
-                for (int c = 0; c < own.Length; c++) own[c] = columns[_inputs[p][c]];
-                sink.Lead(p, own, length, scratch);
-                parts[p]!.Append(own, length, scratch, share);
-            }
-        }
-
-        public bool Partitions
-        {
-            get
-            {
-                foreach (IPartialGathering? part in parts)
-                {
-                    if (part is { Partitions: true }) return true;
-                }
-                return false;
-            }
-        }
-
-        public void Partition()
-        {
-            foreach (IPartialGathering part in All) part.Partition();
-        }
-
-        public bool Shrinks => All.All(static p => p.Shrinks);
-
-        public IPartialGathering Next() => new Gathering(sink, [.. All.Select(static p => p.Next())]);
-
-        public void Merge(IPartialGathering other)
-        {
-            for (int p = 0; p < parts.Length; p++) parts[p]!.Merge(((Gathering)other).Part(p)!);
-        }
-
-        public IGathering? Combine(IReadOnlyList<IPartialGathering> gatherings, int threads, StopFlag stop) =>
-            Merged(gatherings, threads, stop, partitioned: false) is { } tables ? new GroupingLevels(sink, tables) : null;
-
-        // Each table a gathering of its own, of one grouping's rows.
-        public IReadOnlyList<IPartialGathering>? Condense(IReadOnlyList<IPartialGathering> gatherings, int threads, StopFlag stop) =>
-            Merged(gatherings, threads, stop, partitioned: true) is { } tables
-                ? [.. tables.SelectMany((own, g) => own.Select(table => new Gathering(sink, [.. Enumerable.Range(0, tables.Length).Select(p => p == g ? table : null)])))] : null;
-
-        // The tables of each grouping, with none of its groups in common.
-        private AggregateTable[][]? Merged(IReadOnlyList<IPartialGathering> gatherings, int threads, StopFlag stop, bool partitioned)
-        {
-            var merged = new AggregateTable[parts.Length][];
-            bool done = false;
-            try
-            {
-                for (int g = 0; g < merged.Length; g++)
-                {
-                    if (AggregateTable.Merged(sink.Groupings[g].Sink, [.. gatherings.Select(p => ((Gathering)p).Part(g)).OfType<IPartialGathering>()], threads, stop, partitioned) is not { } tables) return null;
-                    merged[g] = tables;
-                    // Disposed by now: where the next grouping fails, others may still meet these gatherings.
-                    foreach (IPartialGathering gathering in gatherings) ((Gathering)gathering).Drop(g);
-                }
-                done = true;
-                return merged;
-            }
-            finally
-            {
-                if (!done)
-                {
-                    foreach (AggregateTable table in merged.Where(static t => t is not null).SelectMany(static t => t)) table.Dispose();
-                }
-            }
-        }
-
-        public IRowBlocks? Finish(int threads, StopFlag stop) => new GroupingLevels(sink, [.. parts.Select(static p => (AggregateTable[])[(AggregateTable)p!])]).Finish(threads, stop);
-
-        public void Dispose()
-        {
-            foreach (IPartialGathering part in All) part.Dispose();
-        }
-    }
+    // (The levels made of the groups of one, beside them: each may have as many.)
+    public override double Times => Math.Max(1, (double)levels.Length / Groupings.Length);
 }
 
 /// <summary>
@@ -364,71 +258,75 @@ internal sealed class GroupingLevels(GroupingSetsSink sink, AggregateTable[][] t
         foreach (AggregateTable table in tables.SelectMany(static t => t)) table.Dispose();
     }
 
-    /// <summary>The groups of each level as rows, one level behind another: null for the keys it does not group by, and its own values.</summary>
-    private sealed class LevelRows : IRowBlocks
+}
+
+/// <summary>The groups of each level, or of some, as rows, one level behind another: null for the keys it does not group by, and its own values.</summary>
+internal sealed class LevelRows : IRowBlocks
+{
+    private readonly GroupingSetsSink _sink;
+    private readonly List<(AggregateTable Table, int Level)> _pieces = [];
+    private readonly int[] _starts; // the number of each one's first row
+    private readonly int[][] _keys; // by level: where each key is among its own (-1: it is none of them)
+    private readonly ColumnBlock[][] _values;
+    private readonly BlockScratch _lasting = new();
+    private readonly HashSet<AggregateTable> _tables;
+
+    public LevelRows(GroupingSetsSink sink, Dictionary<UInt128, AggregateTable[]> groups)
     {
-        private readonly GroupingSetsSink _sink;
-        private readonly List<(AggregateTable Table, int Level)> _pieces = [];
-        private readonly int[] _starts; // the number of each one's first row
-        private readonly int[][] _keys; // by level: where each key is among its own (-1: it is none of them)
-        private readonly ColumnBlock[][] _values;
-        private readonly BlockScratch _lasting = new();
-        private readonly HashSet<AggregateTable> _tables;
-
-        public LevelRows(GroupingSetsSink sink, Dictionary<UInt128, AggregateTable[]> groups)
+        _sink = sink;
+        GroupingLevel[] levels = sink.Levels;
+        // The groups by some keys are there once, in the order of keys of the first level that has them.
+        Dictionary<UInt128, int[]> order = levels.DistinctBy(static l => MaskOf(l.Keys)).ToDictionary(static l => MaskOf(l.Keys), static l => l.Keys);
+        _keys = [.. levels.Select(l => (int[])[.. Enumerable.Range(0, sink.Keys).Select(k => order[MaskOf(l.Keys)].IndexOf(k))])];
+        long rows = 0;
+        List<int> starts = [];
+        foreach (var (l, level) in levels.Index())
         {
-            _sink = sink;
-            GroupingLevel[] levels = sink.Levels;
-            // The groups by some keys are there once, in the order of keys of the first level that has them.
-            Dictionary<UInt128, int[]> order = levels.DistinctBy(static l => MaskOf(l.Keys)).ToDictionary(static l => MaskOf(l.Keys), static l => l.Keys);
-            _keys = [.. levels.Select(l => (int[])[.. Enumerable.Range(0, sink.Keys).Select(k => order[MaskOf(l.Keys)].IndexOf(k))])];
-            long rows = 0;
-            List<int> starts = [];
-            foreach (var (l, level) in levels.Index())
+            foreach (AggregateTable table in groups.GetValueOrDefault(MaskOf(level.Keys), []))
             {
-                foreach (AggregateTable table in groups[MaskOf(level.Keys)])
+                if (table.Groups == 0) continue;
+                if (rows <= int.MaxValue)
                 {
-                    if (table.Groups == 0) continue;
-                    if (rows <= int.MaxValue)
-                    {
-                        starts.Add((int)rows);
-                        _pieces.Add((table, l));
-                    }
-                    rows += table.Groups;
+                    starts.Add((int)rows);
+                    _pieces.Add((table, l));
                 }
+                rows += table.Groups;
             }
-            if (rows > int.MaxValue) throw new NotSupportedException($"{rows} groups in {levels.Length} levels are more than a query holds.");
-            Rows = (int)rows;
-            _starts = [.. starts];
-            _tables = [.. groups.Values.SelectMany(static t => t)];
-            _values = [.. levels.Select(l => (ColumnBlock[])[.. l.Values.Select(v => v.Load(_lasting))])];
         }
+        if (rows > int.MaxValue) throw new NotSupportedException($"{rows} groups in {levels.Length} levels are more than a query holds.");
+        Rows = (int)rows;
+        _starts = [.. starts];
+        _tables = [.. groups.Values.SelectMany(static t => t)];
+        _values = [.. levels.Select(l => (ColumnBlock[])[.. l.Values.Select(v => v.Load(_lasting))])];
+    }
 
-        public int Rows { get; }
+    public int Rows { get; }
 
-        public int EndOfPiece(int start) => KeptPieces.PieceOf(_starts, start) + 1 is var next && next < _starts.Length ? _starts[next] : Rows;
+    /// <summary>The tables of the rows, each as often as a level has it: with the level, and the number of its first row.</summary>
+    public IEnumerable<(AggregateTable Table, int Level, int First)> Pieces => _pieces.Select((p, i) => (p.Table, p.Level, _starts[i]));
 
-        public ColumnBlock Block(int column, int start, int length, BlockScratch scratch)
-        {
-            int piece = KeptPieces.PieceOf(_starts, start), first = _starts[piece], keys = _sink.Keys;
-            var (table, level) = _pieces[piece];
-            if (column < keys) return _keys[level][column] is >= 0 and var own ? table.Block(own, start - first, length, scratch) : ColumnBlock.Nulls(length);
-            column -= keys;
-            if (column < _sink.Aggregates) return table.Block(_sink.Levels[level].Keys.Length + column, start - first, length, scratch);
-            return _values[level][column - _sink.Aggregates] with { Length = length };
-        }
+    public int EndOfPiece(int start) => KeptPieces.PieceOf(_starts, start) + 1 is var next && next < _starts.Length ? _starts[next] : Rows;
 
-        public long Items(int column, int start, int length)
-        {
-            int piece = KeptPieces.PieceOf(_starts, start), keys = _sink.Keys;
-            var (table, level) = _pieces[piece];
-            return column >= keys && column < keys + _sink.Aggregates ? table.Items(_sink.Levels[level].Keys.Length + column - keys, start - _starts[piece], length) : 0;
-        }
+    public ColumnBlock Block(int column, int start, int length, BlockScratch scratch)
+    {
+        int piece = KeptPieces.PieceOf(_starts, start), first = _starts[piece], keys = _sink.Keys;
+        var (table, level) = _pieces[piece];
+        if (column < keys) return _keys[level][column] is >= 0 and var own ? table.Block(own, start - first, length, scratch) : ColumnBlock.Nulls(length);
+        column -= keys;
+        if (column < _sink.Aggregates) return table.Block(_sink.Levels[level].Keys.Length + column, start - first, length, scratch);
+        return _values[level][column - _sink.Aggregates] with { Length = length };
+    }
 
-        public void Dispose()
-        {
-            foreach (AggregateTable table in _tables) table.Dispose();
-            _lasting.Dispose();
-        }
+    public long Items(int column, int start, int length)
+    {
+        int piece = KeptPieces.PieceOf(_starts, start), keys = _sink.Keys;
+        var (table, level) = _pieces[piece];
+        return column >= keys && column < keys + _sink.Aggregates ? table.Items(_sink.Levels[level].Keys.Length + column - keys, start - _starts[piece], length) : 0;
+    }
+
+    public void Dispose()
+    {
+        foreach (AggregateTable table in _tables) table.Dispose();
+        _lasting.Dispose();
     }
 }

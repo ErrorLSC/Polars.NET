@@ -30,7 +30,7 @@ internal sealed class SpilledSide(PartitionedRuns runs, JoinSink? sink) : IRowBl
 
 /// <summary>Rows kept as they come, until they have no room: then, or once they are all there, they are written by the partitions of their keys.</summary>
 /// <param name="inputs">The columns.</param>
-/// <param name="keysAt">Which of them are the keys.</param>
+/// <param name="keysAt">Which of them are the keys; none: the rows are only read all together.</param>
 /// <param name="types">The types the keys are compared as.</param>
 /// <param name="numberedFrom">Each row is written with its number among all, in a column behind the others: that of the first one; null: without.</param>
 /// <param name="memory">Says when there is no room.</param>
@@ -48,28 +48,20 @@ internal abstract class PartitioningGathering(KeptColumn[] inputs, int[] keysAt,
     protected override void Write()
     {
         List<RecordBatch> pieces = Rows.TakePieces();
-        var parts = new PartitionedBatch?[pieces.Count];
         try
         {
             Runs ??= new(_schema, Memory!);
-            long[] starts = new long[pieces.Count];
-            for (int p = 0; p < starts.Length; p++)
+            for (int p = 0; numberedFrom is not null && p < pieces.Count; p++)
             {
-                starts[p] = _written;
+                pieces[p] = new(_schema, [.. pieces[p].Arrays, RowNumbers.Range(_written, pieces[p].Length)], pieces[p].Length);
                 _written += pieces[p].Length;
             }
-            WorkGroup.For(0, parts.Length, threads, p =>
-            {
-                using RecordBatch piece = numberedFrom is not null ? new(_schema, [.. pieces[p].Arrays, RowNumbers.Range(starts[p], pieces[p].Length)], pieces[p].Length) : pieces[p];
-                parts[p] = new(piece, keysAt, types);
-            });
-            Runs.Write([.. parts.OfType<PartitionedBatch>()], threads);
+            Runs.Write(pieces, keysAt, types, threads);
             if (Memory!.Watch is { } watch) Interlocked.Increment(ref watch.Joined);
         }
         finally
         {
-            foreach (PartitionedBatch? part in parts) part?.Dispose();
-            foreach (RecordBatch piece in pieces) piece.Dispose(); // (those done with are disposed already)
+            foreach (RecordBatch piece in pieces) piece.Dispose();
         }
     }
 

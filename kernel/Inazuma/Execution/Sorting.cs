@@ -84,6 +84,9 @@ internal sealed class SortSink(KeptColumn[] columns, (KeptColumn Column, SortKey
 
     public override bool Merges => most <= FewRows;
 
+    /// <summary>Rows to be sorted in a file, written as they are added.</summary>
+    public SortedRuns Runs(QueryMemory memory) => new(_inputs, [.. KeysAt], [.. Orders], Places, most, memory);
+
     /// <summary>What is kept of each row.</summary>
     public KeptColumn[] Kept => _inputs;
 
@@ -103,7 +106,7 @@ internal sealed class SortSink(KeptColumn[] columns, (KeptColumn Column, SortKey
 
         protected override void Write()
         {
-            _runs ??= new(sort._inputs, [.. sort.KeysAt], [.. sort.Orders], sort.Places, sort.Most, Memory!);
+            _runs ??= sort.Runs(Memory!);
             _runs.Add(Rows.TakePieces(), threads);
         }
 
@@ -127,8 +130,6 @@ internal sealed class SortSink(KeptColumn[] columns, (KeptColumn Column, SortKey
             base.Dispose();
         }
     }
-
-    private long Most => most;
 
     // Where each column lies among what is kept of a row.
     private int[] Places => KeptColumns.Places(columns, Inputs, read);

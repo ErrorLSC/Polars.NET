@@ -22,7 +22,7 @@ internal static unsafe partial class WindowFolds
     /// </summary>
     private const int Taken = 512;
 
-    /// <summary>Writes the value of each row, over its frame, as <see cref="Run{TFold, TState, TValue}(RowPartitions, WindowSpan, TFold, TValue*, byte*, int)"/> does. It does not depend on the number of threads.</summary>
+    /// <summary>Writes the value of each row, over its frame, as <see cref="Run{TFold, TState, TValue}(RowPartitions, WindowSpan, TFold, TValue*, byte*, int, StrongBox{TState})"/> does. It does not depend on the number of threads.</summary>
     public static void Run<TFold, TState, TValue>(RowPartitions partitions, RowFrames frames, TFold fold, TValue* values, byte* valid, int threads)
         where TFold : struct, IFold<TState, TValue> where TState : unmanaged where TValue : unmanaged
     {

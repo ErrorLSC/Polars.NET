@@ -76,17 +76,17 @@ internal static unsafe class RowSort
     /// The rows of <paramref name="keys"/> in partitions: those equal in the first <paramref name="partitionBy"/> keys come together, the
     /// partitions in any order, each in that of the other keys, ties as they came. <paramref name="breaks"/> says of each place what
     /// begins there (<see cref="NewPeer"/>, <see cref="NewPartition"/>, or 0: the row is tied with the one before). Returns whether the
-    /// rows came so.
+    /// rows came so. With <paramref name="sorted"/> the partitions too come in the order of their keys, as <see cref="Order(ReadOnlySpan{IArrowArray}, ReadOnlySpan{SortKey}, int, Span{int}, int)"/> has the rows.
     /// </summary>
     /// <exception cref="NotSupportedException">A key's values have no order here (dictionaries are to be looked up first).</exception>
-    public static bool Partition(ReadOnlySpan<IArrowArray> keys, int partitionBy, ReadOnlySpan<SortKey> orders, int rows, Span<int> order, Span<byte> breaks, int threads)
+    public static bool Partition(ReadOnlySpan<IArrowArray> keys, int partitionBy, ReadOnlySpan<SortKey> orders, int rows, Span<int> order, Span<byte> breaks, int threads, bool sorted = false)
     {
         if (keys.Length != orders.Length) throw new ArgumentException("Every key needs its order.", nameof(orders));
         if ((uint)partitionBy > (uint)keys.Length) throw new ArgumentOutOfRangeException(nameof(partitionBy));
         if (order.Length != rows || breaks.Length != rows) throw new ArgumentException($"{order.Length} places and {breaks.Length} breaks for {rows} rows.", nameof(order));
         if (rows == 0) return true;
         fixed (int* target = order)
-        fixed (byte* begins = breaks) return Order(keys, partitionBy, orders, rows, target, rows, begins, threads);
+        fixed (byte* begins = breaks) return Order(keys, partitionBy, orders, rows, target, rows, begins, threads, sorted);
     }
 
     /// <summary>What <see cref="Partition"/> says of a place whose row is not tied with the one before, in the same partition.</summary>
@@ -96,7 +96,7 @@ internal static unsafe class RowSort
     public const byte NewPartition = 3;
 
     // `breaks` null: nobody asks for them, and `partitionBy` is 0.
-    private static bool Order(ReadOnlySpan<IArrowArray> keys, int partitionBy, ReadOnlySpan<SortKey> orders, int rows, int* target, int wanted, byte* breaks, int threads)
+    private static bool Order(ReadOnlySpan<IArrowArray> keys, int partitionBy, ReadOnlySpan<SortKey> orders, int rows, int* target, int wanted, byte* breaks, int threads, bool sorted = false)
     {
         threads = rows < 2 * ChunkRows ? 1 : threads;
         // A column of nulls alone orders nothing.
@@ -109,7 +109,7 @@ internal static unsafe class RowSort
         int rowBits = 32 - BitOperations.LeadingZeroCount((uint)(rows - 1));
         int bits = Pack(keys, partitionBy, orders, rows, packed, 0, threads, out int told, out int orderBits);
         // Partitions may come in any order: numbered, they take few bits, and leave room for the keys behind them.
-        if (told < keys.Length && partitionBy > 0 && (told < partitionBy || bits - orderBits > rowBits) && Numbered(keys[..partitionBy], rows, packed, threads) is { } numbers)
+        if (!sorted && told < keys.Length && partitionBy > 0 && (told < partitionBy || bits - orderBits > rowBits) && Numbered(keys[..partitionBy], rows, packed, threads) is { } numbers)
         {
             keys = keys[partitionBy..];
             orders = orders[partitionBy..];

@@ -382,10 +382,14 @@ batches (`IBatchStream`), read by awaiting or by waiting.
   * **A join** (`SpilledJoin`): the build side is written by the partitions of its keys. The stage that looks for rows in it is cut there as it is run: what comes before is a stage of its own, whose rows are written the same way,
     and then the partitions are joined, some at a time, by the very stages of a join in memory. The rest of the stage reads what that gives. Of every kind, also as-of joins with keys, semi and anti joins, and those that give rows of the
     build side without a match. Rows whose order is asked for are numbered, and sorted by that behind the join. A source is told nothing of the keys of such a build side.
-  * **Windows** whose partitions all have keys are worked out some partitions at a time, and the rows put back in their order by their numbers; those partitioned by keys without one in common in rounds, one after another
-    (`WindowSink.Rounds`).
+  * **Windows** with keys are worked out some partitions at a time, and put back in the order of the rows by their numbers; those partitioned by keys without one in common in rounds, one after another
+    (`WindowSink.Rounds`). A partition that has no room itself, and a window over all rows, is gone through in its order (`WindowSink.Walk`): the rows are sorted in a file, and worked out some at a time. A rank or
+    a running total goes on from its state (`Carried`); what reads rows some places away has those beside it; what takes the whole partition alike is grouped before.
+    The columns no window reads take no part in this: they lie in a file as they came, and what was worked out, put back in the rows' order, stands beside them as they are read (`BesideSpill`).
+  * **Several ways to group the same rows** (`WaysSink`: GROUPING SETS, ROLLUP, CUBE; the distinct counts of all rows, each a grouping by the values counted): each way's rows are written by its own keys. Levels whose
+    keys tell the partitions come with them, the others are put together until the end (`LevelsSpill`).
   * **Rows kept as they are**, for several readers or to be numbered, are written and read as they lie (`KeptSpill`).
-  * **Not written:** windows over all rows, GROUPING SETS, an aggregate without keys that keeps its values, the rows of one key of a join or a window, recursions. They are held, and past most of what the process may use the query fails and says which of these it was,
+  * **Not written:** the values of one group that a median or a list keeps, the rows of one key of an as-of join, those of one partition that a frame without a start or an end holds (but for running totals), recursions. They are held, and past most of what the process may use the query fails and says which of these it was,
     before the system ends the process (`QueryMemory.End`).
 
 ## Rules

@@ -150,7 +150,7 @@ internal sealed record Aggregate(AggKind Kind, int Input, IArrowType InputType, 
 /// next stage are the keys, then the aggregates. The groups come in order of first appearance where <paramref name="inOrder"/>
 /// asks for it, else in any.
 /// </summary>
-internal sealed class AggregateSink(GroupKey[] keys, Aggregate[] aggregates, bool inOrder, IReadOnlySet<int>? read = null) : StageSink
+internal sealed class AggregateSink(GroupKey[] keys, Aggregate[] aggregates, bool inOrder, IReadOnlySet<int>? read = null) : StageSink, IGroupingSink
 {
     public GroupKey[] Keys => keys;
 
@@ -220,6 +220,19 @@ internal sealed class AggregateSink(GroupKey[] keys, Aggregate[] aggregates, boo
     public override IGathering Start() => new AggregateTable(this);
 
     public override bool Merges => true;
+
+    /// <summary>Of all rows as one group the distinct values are counted by groupings of their own: many threads' then are put together by partitions, side by side, and may be written to a file.</summary>
+    public override StageSink ForRun() => keys.Length == 0 && !IsLevel && aggregates.Where((a, i) => DistinctsSink.Counts(a) && Reads(i)).Any() ? new DistinctsSink(this) : this;
+
+    AggregateSink[] IGroupingSink.Ways => [this];
+
+    IPartialGathering IGroupingSink.RowsAlone() => new PartitionedRows(this);
+
+    IPartialGathering IGroupingSink.Of(IPartialGathering part, int way) => part;
+
+    bool IGroupingSink.Take(IPartialGathering part, int way) => false;
+
+    SpilledGroups IGroupingSink.Spilled(PartitionedRuns[] runs, IReadOnlyList<IPartialGathering> parts, QueryMemory memory, int threads) => new GroupedSpill(this, runs[0], parts, memory, threads);
 }
 
 /// <summary>
@@ -692,7 +705,7 @@ internal sealed unsafe partial class AggregateTable : IPartialGathering, IRowBlo
             for (int i = 0; i < length; i++)
             {
                 long values = aggregate.Distinct ? distinct[i] : rows[i] - (nulls.IsEmpty ? 0 : nulls[i]);
-                result[i] = values <= uint.MaxValue ? (uint)values : throw new OverflowException($"A count of {values} rows is outside the range of UInt32: {ExactExpressions.Text(aggregate.Shown)}");
+                result[i] = CountOf(values, aggregate.Shown);
             }
             return ColumnBlock.Flat(StorageType.UInt32, result, null, length);
         }
@@ -725,6 +738,10 @@ internal sealed unsafe partial class AggregateTable : IPartialGathering, IRowBlo
         fixed (ulong* bits = valid) block.Valid = bits; // scratch: native memory, whose address holds
         return block;
     }
+
+    /// <summary>A number of rows as a count.</summary>
+    /// <exception cref="OverflowException">There are too many.</exception>
+    public static uint CountOf(long rows, ScalarExpr shown) => rows <= uint.MaxValue ? (uint)rows : throw new OverflowException($"A count of {rows} rows is outside the range of UInt32: {ExactExpressions.Text(shown)}");
 
     private ColumnBlock Means(int state, int start, ReadOnlySpan<long> rows, ReadOnlySpan<long> nulls, BlockScratch scratch)
     {
