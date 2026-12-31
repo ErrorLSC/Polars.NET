@@ -118,6 +118,8 @@ void Frames()
     Same("text", untyped.Column<Tagged>("tag")[0].Text);
     Same(typeof(decimal), TableSchema.From<Trade>()["fee"].Type);
     Same("│    2 │             0.00 │ {text: null, Number: 2}          │", untyped.ToString().Split('\n')[5]);
+    using (var reader = all.ToDataReader())
+    using (DataFrame read = DataFrame.FromReader(reader)) Same(trades[0].Fee, read.Column<decimal>("Fee")[0]);
     ColumnSummary fee = untyped.Summarize()[1];
     Same(("Fee", 2, "0", "3.25", 1.625), (fee.Name, fee.Count, fee.Min, fee.Max, fee.Mean));
     // Counted by types no query names: a value of its own, and one that may be null.

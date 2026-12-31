@@ -1,6 +1,8 @@
 using System.ComponentModel;
+using System.Data.Common;
 using System.Diagnostics.CodeAnalysis;
 using Apache.Arrow;
+using Apache.Arrow.Ipc;
 using Apache.Arrow.Types;
 using Kaminari.Inazuma;
 using Kaminari.Inazuma.Files;
@@ -10,6 +12,7 @@ using Kaminari.Samidare.IR;
 using Kaminari.Sazanami.Arrow.TypeSystem;
 using Kaminari.Sazanami.Concurrency;
 using Kaminari.Sazanami.Data.Building;
+using Kaminari.Sazanami.Data.Database;
 using Kaminari.Sazanami.Data.Generated;
 using Kaminari.Sazanami.Data.Mapping;
 using Kaminari.Sazanami.Marshalling;
@@ -43,6 +46,49 @@ public sealed class DataFrame : IDisposable
         Schema schema = ArrowRowBuilder<T>.Schema;
         IBatchStream batches = table.Open(new SourceRead([.. Enumerable.Range(0, schema.FieldsList.Count)], Threads: EngineOptions.Default.Workers));
         return new(new(schema, DualMode.Sync(HeldRows.GatherAsync(batches, null, async: false, CancellationToken.None))), ArrowRowBuilder<T>.Columns, NullFolding.Nested, RowLayout.Members(typeof(T)) is null);
+    }
+
+    /// <summary>
+    /// The rows of a database's reader, of the result set it stands at, read to their end: <c>DataFrame.FromReader(command.ExecuteReader())</c>. The reader stays the caller's, to go on to
+    /// the next result set or to dispose. A name given to several columns takes <c>_1</c>, <c>_2</c>, as in SQL.
+    /// </summary>
+    /// <exception cref="ArgumentException">The reader has no columns.</exception>
+    /// <exception cref="InvalidCastException">A value is not of its column's type.</exception>
+    public static DataFrame FromReader(DbDataReader reader)
+    {
+        ArgumentNullException.ThrowIfNull(reader);
+        return DualMode.Sync(ForeignRows.OfReaderAsync(reader, async: false, CancellationToken.None));
+    }
+
+    /// <inheritdoc cref="FromReader"/>
+    public static async Task<DataFrame> FromReaderAsync(DbDataReader reader, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(reader);
+        return await ForeignRows.OfReaderAsync(reader, async: true, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// The rows of Arrow's batches. They stay the caller's, to be disposed whenever: the frame shares their memory where that counts who needs it, and copies it where it does not.
+    /// A name given to several columns takes <c>_1</c>, <c>_2</c>, as in SQL.
+    /// </summary>
+    /// <param name="schema">The columns, which every batch has.</param>
+    /// <param name="batches">The rows.</param>
+    /// <exception cref="ArgumentException">A batch has other columns.</exception>
+    /// <exception cref="NotSupportedException">A column is of a type no frame holds (a union, runs of values, views of lists).</exception>
+    public static DataFrame FromArrow(Schema schema, IEnumerable<RecordBatch> batches)
+    {
+        ArgumentNullException.ThrowIfNull(schema);
+        ArgumentNullException.ThrowIfNull(batches);
+        return ForeignRows.OfBatches(schema, batches);
+    }
+
+    /// <summary>The same of a stream of batches, read to its end; it stays the caller's to dispose. (There is no form that waits: Arrow's streams are awaited alone.)</summary>
+    /// <exception cref="ArgumentException">A batch has other columns than the stream says.</exception>
+    /// <exception cref="NotSupportedException">A column is of a type no frame holds (a union, runs of values, views of lists).</exception>
+    public static Task<DataFrame> FromArrowAsync(IArrowArrayStream stream, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(stream);
+        return ForeignRows.OfStreamAsync(stream, cancellationToken);
     }
 
     /// <summary>Not to be called: files are read by <see cref="Query.ScanParquet(string, Kaminari.Seseragi.Files.Parquet.ParquetDatasetOptions, string)"/> and its like.</summary>
@@ -134,6 +180,42 @@ public sealed class DataFrame : IDisposable
     /// <param name="sortedBy">The order the rows are known to come in: <c>"day, id DESC"</c>. It is believed without a look; see <see cref="Query"/>.</param>
     /// <exception cref="ArgumentException"><paramref name="sortedBy"/> is more than an order by columns.</exception>
     public Query AsQuery(string? sortedBy = null) => Query.Of(Rows.Table, sortedBy);
+
+    /// <summary>The rows as Arrow's batches, in their order, for the caller to dispose: they share the frame's memory, and outlive it. Their columns are those of <see cref="ToArrowStream"/>.</summary>
+    /// <exception cref="ObjectDisposedException">The frame was disposed.</exception>
+    public RecordBatch[] ToArrow()
+    {
+        using HandedStream stream = new(Rows);
+        List<RecordBatch> batches = [];
+        try
+        {
+            while (stream.ReadNextRecordBatch() is { } batch) batches.Add(batch);
+            return [.. batches];
+        }
+        catch
+        {
+            foreach (RecordBatch batch in batches) batch.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// The rows as a stream of Arrow's batches, for what reads one (Flight, ADBC, the C interface). The caller disposes the stream and each batch, which shares the frame's memory and
+    /// outlives both.
+    /// </summary>
+    /// <exception cref="ObjectDisposedException">The frame was disposed.</exception>
+    public IArrowArrayStream ToArrowStream() => new HandedStream(Rows);
+
+    /// <summary>
+    /// The rows one after another, read by the names and the places of their columns, by whatever reads a database (Dapper, <c>SqlBulkCopy</c>, <c>DataTable.Load</c>). The caller disposes
+    /// the reader, which holds the rows until then.
+    /// </summary>
+    /// <exception cref="ObjectDisposedException">The frame was disposed.</exception>
+    public DbDataReader ToDataReader()
+    {
+        IBatchStream rows = Rows.Read();
+        return DualMode.Sync(new ArrowToDbStream(Rows.Schema, rows.ReadAsync, rows).StartAsync(async: false, CancellationToken.None));
+    }
 
     private DataFrame<T> Of<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(Query<T> query, NullFolding? folding, string? only)
     {

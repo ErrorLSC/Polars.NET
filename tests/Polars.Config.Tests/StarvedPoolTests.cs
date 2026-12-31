@@ -89,6 +89,7 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
         "a LINQ query written to parquet", "a LINQ query written to csv", "a LINQ query written to json", "a LINQ query written to ipc", "a LINQ query written to avro", "a LINQ query written to excel",
         "a LINQ query written as a dataset, partitioned",
         "managed engine, a SQL query read as objects", "managed engine, a SQL query read by a data reader", "managed engine, a SQL query of files its text names, read as objects",
+        "managed engine, a frame of a data reader's rows",
     ];
 
     // Where the call runs: a worker of the pool can run work it queued itself (its own queue); a thread of its own
@@ -1173,6 +1174,15 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
                     Assert.Equal(59_000, read);
                 };
             }
+            case "managed engine, a frame of a data reader's rows":
+                return () =>
+                {
+                    // (The Guids are turned into UUIDs by a query.)
+                    using Kaminari.DataFrame<(int, Guid)> rows = Kaminari.DataFrame.From(Enumerable.Range(0, 60_000).Select(static i => (i, Guid.NewGuid())));
+                    using System.Data.Common.DbDataReader reader = rows.ToDataReader();
+                    using Kaminari.DataFrame read = Kaminari.DataFrame.FromReader(reader);
+                    Assert.Equal((60_000, rows[^1].Item2), (read.RowCount, read.As<(int, Guid)>()[^1].Item2));
+                };
             case "managed engine, a LINQ query scans an xlsx file":
                 Kaminari.Linq.QueryExtensions.AsQuery((Queried[])[.. Enumerable.Range(0, 60_000).Select(static i => new Queried(i, $"p{i % 1000}"))]).WriteExcel(At("scanned.xlsx"));
                 return () =>

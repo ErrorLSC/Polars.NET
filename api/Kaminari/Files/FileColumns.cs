@@ -115,7 +115,7 @@ internal static class FileColumns
         member.HasMetadata && ArrowTypes.SameType(given.DataType, member.DataType) ? new(given.Name, given.DataType, given.IsNullable, member.Metadata) : given;
 
     /// <summary>A column with the UUIDs it holds marked as Arrow marks them, those inside lists, records and maps too.</summary>
-    private static Field Marked(Field field)
+    internal static Field Marked(Field field)
     {
         if (ArrowTypes.IsUuid(field.DataType)) return ArrowFields.Marked(field, field.DataType, Extension, ArrowUuid);
         IArrowType type = field.DataType switch

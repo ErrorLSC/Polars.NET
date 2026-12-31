@@ -1,6 +1,8 @@
 using System.Collections;
+using System.Data.Common;
 using System.Linq.Expressions;
 using Apache.Arrow;
+using Apache.Arrow.Ipc;
 using Kaminari.Inazuma;
 using Kaminari.Linq;
 using Kaminari.Samidare.IR;
@@ -150,6 +152,27 @@ public sealed class DataFrame<T> : IQueryable<T>, IRootQuery, IDisposable
     public DataFrame AsUntyped() =>
         // (A Guid's bytes lie as .NET has them, those of SQL's UUID big end first.)
         _nodes is not null && Uuids.Of(_rows.Table, _nodes.Zip(Schema).ToDictionary(static c => c.Second.Name, static c => c.First)) is PlannedTable turned ? new Query(turned).ToDataFrame() : new(_rows.Share());
+
+    /// <inheritdoc cref="DataFrame.ToArrow"/>
+    public RecordBatch[] ToArrow()
+    {
+        using DataFrame rows = AsUntyped();
+        return rows.ToArrow();
+    }
+
+    /// <inheritdoc cref="DataFrame.ToArrowStream"/>
+    public IArrowArrayStream ToArrowStream()
+    {
+        using DataFrame rows = AsUntyped();
+        return rows.ToArrowStream();
+    }
+
+    /// <inheritdoc cref="DataFrame.ToDataReader"/>
+    public DbDataReader ToDataReader()
+    {
+        using DataFrame rows = AsUntyped();
+        return rows.ToDataReader();
+    }
 
     /// <summary>The same rows for another to dispose.</summary>
     internal DataFrame<T> Share() => new(_rows.Share(), _nodes, _folding, _areValues);
