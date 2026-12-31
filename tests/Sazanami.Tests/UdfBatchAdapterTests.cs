@@ -22,9 +22,11 @@ public class UdfBatchAdapterTests
     [Fact]
     public void A_single_row_input_is_the_same_in_every_row()
     {
-        using Int32Array rows = Ints(1, 2, 3), one = Ints(7);
+        using Int32Array rows = Ints(1, 2, 3), one = Ints(7), none = Ints();
         Assert.Equal([17, 27, 37], Run(rows, one));
         Assert.Equal([71, 72, 73], Run(one, rows));
+        Assert.Empty(Run(none, one)); // (a constant beside the column of an empty frame)
+        Assert.Empty(Run(one, none));
     }
 
     /// <summary>

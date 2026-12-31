@@ -108,11 +108,11 @@ public static class ArrowUdfBatchAdapter
                 throw new ArgumentException("At least one input array is required for multi-column UDF.", nameof(arrays));
 
             // An input the plan knows to be one value (a constant, or one folded into one) comes as a single row beside the
-            // others: it is that value in every row.
-            int length = 0;
+            // others: it is that value in every row, and in none of no rows.
+            int length = 1;
             for (int c = 0; c < arrays.Count; c++)
             {
-                length = Math.Max(length, arrays[c].Length);
+                if (arrays[c].Length != 1) { length = arrays[c].Length; break; }
             }
 
             var accessors = new Func<int, object?>[colCount];
