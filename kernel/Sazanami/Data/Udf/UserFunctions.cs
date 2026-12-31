@@ -1,0 +1,95 @@
+using System.Collections.Concurrent;
+using System.ComponentModel;
+using System.Diagnostics.CodeAnalysis;
+using System.Linq.Expressions;
+using System.Reflection;
+using System.Runtime.CompilerServices;
+
+namespace Kaminari.Sazanami.Data.Udf;
+
+/// <summary>The user's methods an engine calls: those generated code has registered, and any other through a delegate.</summary>
+[EditorBrowsable(EditorBrowsableState.Never)]
+public static class UserFunctions
+{
+    /// <summary>The most parameters of a method that is called through a delegate.</summary>
+    private const int MostOfDelegates = 8;
+
+    private static readonly ConcurrentDictionary<(Type Declaring, string Name), (Type[] Signature, UserFunction Function)[]> Registered = [];
+    private static readonly ConditionalWeakTable<MethodInfo, UserFunction> Delegated = [];
+
+    /// <summary>Registers the generated code of a method. Not for use in code of your own.</summary>
+    /// <param name="declaring">The type that declares it.</param>
+    /// <param name="name">Its name.</param>
+    /// <param name="signature">The types of its parameters; of a generic one its type arguments first.</param>
+    /// <param name="function">How it is called.</param>
+    public static void Register(Type declaring, string name, Type[] signature, UserFunction function) =>
+        Registered.AddOrUpdate((declaring, name), [(signature, function)], (_, others) => [.. others, (signature, function)]);
+
+    /// <summary>How <paramref name="method"/> is called, or null and why it is not.</summary>
+    /// <param name="method">The method. What one that is not static is called on is its first parameter.</param>
+    /// <param name="isGiven">Of each parameter whether it is one value for every row, which may be of any type.</param>
+    /// <param name="refusal">Why it is not called.</param>
+    internal static UserFunction? Find(MethodInfo method, ReadOnlySpan<bool> isGiven, out string refusal)
+    {
+        refusal = "";
+        method = method.GetBaseDefinition();
+        ParameterInfo[] own = method.GetParameters();
+        (Type Type, string Name)[] parameters = [.. method.IsStatic ? [] : ((Type, string)[])[(method.DeclaringType!, "this")], .. own.Select(static p => (p.ParameterType, p.Name ?? ""))];
+        if (parameters.Length == 0) refusal = "it has no parameters";
+        for (int p = 0; p < parameters.Length && refusal.Length == 0; p++)
+        {
+            var (type, name) = parameters[p];
+            if (type.IsByRef) refusal = $"its parameter '{name}' is passed by reference";
+            else if (type.IsByRefLike || type.IsPointer) refusal = $"its parameter '{name}' is a {Shown(type)}, which lies on the stack";
+            else if (isGiven[p] || IsValue(type)) continue;
+            else if (p == 0 && !method.IsStatic) refusal = $"it is called on a {Shown(type)} of each row, which the engine does not make: write a static method, and pass it the columns it reads";
+            else refusal = $"its parameter '{name}' is a {Shown(type)}, no single value ({Values}), and not the same for every row";
+        }
+        if (refusal.Length == 0 && !IsValue(method.ReturnType)) refusal = $"it gives a {Shown(method.ReturnType)}, no single value ({Values})";
+        if (refusal.Length > 0) return null;
+        if (Generated(method, own) is { } generated) return generated;
+        const string None = "no code was generated for it: that is made of methods a C# query calls and the project's code can name (make it, and the type it is in, internal or public)";
+        if (!RuntimeFeature.IsDynamicCodeSupported) refusal = $"this app runs without dynamic code (Native AOT), and {None}";
+        else if (parameters.Length > MostOfDelegates) refusal = $"it has {parameters.Length} parameters, and {None}; any other has at most {MostOfDelegates}";
+        else if (!method.IsStatic && method.DeclaringType!.IsValueType) refusal = $"it is a method of a struct, and {None}";
+        else return Delegated.GetValue(method, OfDelegate);
+        return null;
+    }
+
+    private const string Values = "a number, bool, string, char, DateTime, DateTimeOffset, DateOnly, TimeOnly, TimeSpan, Guid or an enum, or one of them or null";
+
+    private static bool IsValue(Type type) => UserValue.StoredAs(Nullable.GetUnderlyingType(type) ?? type) is not null;
+
+    private static string Shown(Type type) => Marshalling.ClrTypeHelper.NameOf(type);
+
+    private static UserFunction? Generated(MethodInfo method, ParameterInfo[] parameters)
+    {
+        if (method.DeclaringType is not { } declaring || !Registered.TryGetValue((declaring, method.Name), out var known)) return null;
+        Type[] signature = [.. method.GetGenericArguments(), .. parameters.Select(static p => p.ParameterType)];
+        return known.FirstOrDefault(k => k.Signature.AsSpan().SequenceEqual(signature)).Function;
+    }
+
+    [UnconditionalSuppressMessage("AOT", "IL3050", Justification = "Called where there is dynamic code alone.")]
+    private static UserFunction OfDelegate(MethodInfo method)
+    {
+        Type[] types = [.. method.IsStatic ? [] : (Type[])[method.DeclaringType!], .. method.GetParameters().Select(static p => p.ParameterType), method.ReturnType];
+        Type call = (types.Length - 1) switch
+        {
+            1 => typeof(DelegateCall<,>),
+            2 => typeof(DelegateCall<,,>),
+            3 => typeof(DelegateCall<,,,>),
+            4 => typeof(DelegateCall<,,,,>),
+            5 => typeof(DelegateCall<,,,,,>),
+            6 => typeof(DelegateCall<,,,,,,>),
+            7 => typeof(DelegateCall<,,,,,,,>),
+            _ => typeof(DelegateCall<,,,,,,,,>),
+        };
+        UserValue[] values = [.. types.Select(Value)];
+        return (UserFunction)Activator.CreateInstance(typeof(UserFunction<,>).MakeGenericType(call.MakeGenericType(types), method.ReturnType),
+            [values[..^1], values[^1], method.CreateDelegate(Expression.GetFuncType(types))])!;
+
+        static UserValue Value(Type type) => (UserValue)Activator.CreateInstance(
+            (Nullable.GetUnderlyingType(type) is { } core && IsValue(core) ? typeof(OptionalValue<>).MakeGenericType(core)
+            : IsValue(type) ? typeof(ScalarValue<>).MakeGenericType(type) : typeof(GivenValue<>).MakeGenericType(type)))!;
+    }
+}

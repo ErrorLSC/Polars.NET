@@ -1,0 +1,98 @@
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
+using Microsoft.CodeAnalysis.CSharp.Syntax;
+
+namespace Kaminari.Sazanami.Generators;
+
+/// <summary>
+/// The methods that queries call on their rows: for each a struct whose call the engine's loop has in it, instead of a delegate for each row. The methods a query is said to run
+/// are those of the caller's own code and libraries, with parameters and a result of one value each, or the same for every row (what a method is called on is one); what this leaves out is called through a delegate, or refused without dynamic code.
+/// </summary>
+internal static class UserCalls
+{
+    private const string Api = "global::Kaminari.Sazanami.Data.Udf";
+
+    private static readonly SymbolDisplayFormat Full = SymbolDisplayFormat.FullyQualifiedFormat;
+
+    /// <summary>What registers the method <paramref name="call"/> is of; null where that is no such method, or the call stands in no expression tree.</summary>
+    public static GeneratedType? Of(InvocationExpressionSyntax call, IMethodSymbol called, INamedTypeSymbol query, SemanticModel model, CancellationToken stop)
+    {
+        // (An extension method as the static one it is.)
+        IMethodSymbol method = called.ReducedFrom is { } extension ? extension.IsGenericMethod ? extension.Construct([.. called.TypeArguments]) : extension : called;
+        while (method.OverriddenMethod is { } overridden) method = overridden;
+        if (method.MethodKind != MethodKind.Ordinary || method.IsStatic && method.Parameters.Length == 0 || method.ContainingType is not { } declaring || !IsUsers(declaring, query)) return null;
+        if (method.Parameters.Any(static p => p.RefKind != RefKind.None || p.Type.IsRefLikeType || !IsValue(p.Type) && p.Type is not (INamedTypeSymbol or IArrayTypeSymbol)) || declaring.IsRefLikeType || !IsValue(method.ReturnType)) return null;
+        ITypeSymbol[] signature = [.. method.TypeArguments, .. method.Parameters.Select(static p => p.Type)];
+        if (!model.Compilation.IsSymbolAccessibleWithin(method, model.Compilation.Assembly) || !IsNamed(declaring, model.Compilation) || !signature.Append(method.ReturnType).All(t => IsNamed(t, model.Compilation))) return null;
+        // (What is no single value is given as the same for every row, or not at all.)
+        if (call.ArgumentList.Arguments.Select(static a => a.Expression).Append((call.Expression as MemberAccessExpressionSyntax)?.Expression).Any(e => e is not null && !IsValueOrType(e) && ReadsRow(e))) return null;
+        return IsInTree(call, model, stop) ? Written(method, declaring, signature) : null;
+
+        bool IsValueOrType(ExpressionSyntax e) => model.GetTypeInfo(e, stop) is var info && (info.ConvertedType ?? info.Type) is not { } type || IsValue(type) || model.GetSymbolInfo(e, stop).Symbol is ITypeSymbol or INamespaceSymbol;
+
+        bool ReadsRow(ExpressionSyntax e) => e.DescendantNodesAndSelf().OfType<IdentifierNameSyntax>().Any(name => model.GetSymbolInfo(name, stop).Symbol is IRangeVariableSymbol or IParameterSymbol { ContainingSymbol: IMethodSymbol { MethodKind: MethodKind.AnonymousFunction } });
+    }
+
+    private static GeneratedType Written(IMethodSymbol method, INamedTypeSymbol declaring, ITypeSymbol[] signature)
+    {
+        string result = Name(method.ReturnType), type = Name(declaring), name = SyntaxFacts.GetKeywordKind(method.Name) == SyntaxKind.None ? method.Name : $"@{method.Name}";
+        string arguments = method.TypeArguments.Length == 0 ? "" : $"<{string.Join(", ", method.TypeArguments.Select(Name))}>";
+        ITypeSymbol[] given = [.. method.IsStatic ? [] : (ITypeSymbol[])[declaring], .. method.Parameters.Select(static p => p.Type)];
+        string[] parameters = [.. given.Select(Name)];
+        string on = method.IsStatic ? type : "_0[row]";
+        string statements = $"""
+                    {Api}.UserFunctions.Register(typeof({type}), "{method.Name}", new global::System.Type[] {"{"} {string.Join(", ", signature.Select(static t => $"typeof({Name(t)})"))} {"}"},
+                        {Api}.UserFunction.Of<Call, {result}>(new {Api}.UserValue[] {"{"} {string.Join(", ", given.Select(Value))} {"}"}, {Value(method.ReturnType)}));
+
+            """;
+        string call = $$"""
+                private readonly struct Call : {{Api}}.IUserCall<Call, {{result}}>
+                {
+            {{string.Concat(parameters.Select(static (p, i) => $"        private readonly {Api}.UserColumn<{p}> _{i};\n"))}}
+                    private Call({{Api}}.UserInputs inputs)
+                    {
+            {{string.Concat(parameters.Select(static (p, i) => $"            _{i} = inputs.Column<{p}>({i});\n"))}}        }
+
+                    public static Call Open({{Api}}.UserInputs inputs) => new Call(inputs);
+
+                    [global::System.Runtime.CompilerServices.MethodImpl(global::System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+                    public {{result}} Invoke(int row) => {{on}}.{{name}}{{arguments}}({{string.Join(", ", parameters.Select(static (_, i) => $"_{i}[row]").Skip(method.IsStatic ? 0 : 1))}});
+                }
+
+            """;
+        return new($"call {type}.{method.Name}{arguments}({string.Join(", ", parameters.Skip(method.IsStatic ? 0 : 1))})", statements, call);
+    }
+
+    /// <summary>Whether a call is written in a lambda that becomes an expression tree, or in a query expression over a query.</summary>
+    private static bool IsInTree(SyntaxNode call, SemanticModel model, CancellationToken stop) => call.Ancestors().Any(node => node switch
+    {
+        LambdaExpressionSyntax => model.GetTypeInfo(node, stop).ConvertedType is INamedTypeSymbol { TypeArguments.Length: 1 } to && RowTypes.FullName(to) == "System.Linq.Expressions.Expression`1",
+        QueryExpressionSyntax => model.GetTypeInfo(node, stop).Type is { } type && RowTypes.Implemented(type, "System.Linq.IQueryable`1").Length > 0,
+        _ => false,
+    });
+
+    /// <summary>Whether a type is not .NET's, F#'s or ours: the methods of those the query compiler knows by their names, or refuses.</summary>
+    private static bool IsUsers(INamedTypeSymbol declaring, INamedTypeSymbol query) => declaring.ContainingAssembly is var assembly
+        && !(SymbolEqualityComparer.Default.Equals(assembly, query.ContainingAssembly) && declaring.ContainingNamespace.ToDisplayString() is "Kaminari" or "Kaminari.Linq" or "Kaminari.Linq.Windows" or "Kaminari.Sql")
+        && assembly.Name is not ("System" or "mscorlib" or "netstandard" or "FSharp.Core" or "Kaminari.Sazanami" or "Kaminari.Samidare")
+        && !assembly.Name.StartsWith("System.", StringComparison.Ordinal) && !assembly.Name.StartsWith("Microsoft.VisualBasic", StringComparison.Ordinal);
+
+    /// <summary>Whether generated code can write the name of a type.</summary>
+    private static bool IsNamed(ITypeSymbol type, Compilation compilation) => type is IArrayTypeSymbol array ? IsNamed(array.ElementType, compilation) : type is INamedTypeSymbol { IsAnonymousType: false, IsFileLocal: false, TypeKind: not TypeKind.Error } named
+        && named.TypeArguments.All(t => IsNamed(t, compilation)) && (named.ContainingType is null || IsNamed(named.ContainingType, compilation)) && compilation.IsSymbolAccessibleWithin(named, compilation.Assembly);
+
+    // The types UserValue.StoredAs knows.
+    private static bool IsValue(ITypeSymbol type) => Core(type) is { } core && IsOne(core) || IsOne(type);
+
+    private static bool IsOne(ITypeSymbol type) => type.TypeKind == TypeKind.Enum
+        || type.SpecialType is SpecialType.System_Boolean or SpecialType.System_Char or SpecialType.System_String or SpecialType.System_Decimal or SpecialType.System_Single or SpecialType.System_Double
+            or SpecialType.System_SByte or SpecialType.System_Byte or SpecialType.System_Int16 or SpecialType.System_UInt16 or SpecialType.System_Int32 or SpecialType.System_UInt32
+            or SpecialType.System_Int64 or SpecialType.System_UInt64 or SpecialType.System_DateTime
+        || RowTypes.FullName(type) is "System.Half" or "System.DateTimeOffset" or "System.DateOnly" or "System.TimeOnly" or "System.TimeSpan" or "System.Guid";
+
+    private static ITypeSymbol? Core(ITypeSymbol type) => type is INamedTypeSymbol { OriginalDefinition.SpecialType: SpecialType.System_Nullable_T, TypeArguments: [var core] } ? core : null;
+
+    private static string Value(ITypeSymbol type) => Core(type) is { } core && IsOne(core) ? $"{Api}.UserValue.OrNull<{Name(core)}>()" : IsOne(type) ? $"{Api}.UserValue.Of<{Name(type)}>()" : $"{Api}.UserValue.Given<{Name(type)}>()";
+
+    private static string Name(ITypeSymbol type) => type.ToDisplayString(Full);
+}

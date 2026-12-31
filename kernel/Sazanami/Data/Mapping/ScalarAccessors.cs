@@ -170,19 +170,7 @@ internal sealed unsafe class DecimalAccessor : TypedColumnAccessor<decimal>,
     {
         if (_ptr128 != null)
         {
-            Int128 val = _ptr128[index];
-            bool isNegative = val < 0;
-            UInt128 uval = isNegative ? unchecked((UInt128)(-val)) : unchecked((UInt128)val);
-            if (uval <= ulong.MaxValue)
-            {
-                ulong u64 = (ulong)uval;
-                return new decimal((int)u64, (int)(u64 >> 32), 0, isNegative, (byte)_scale);
-            }
-            // Beyond 96 bits at the column's scale (a decimal(38, 18) of twenty integer digits), the fraction keeps the
-            // digits that fit, rounded as .NET rounds a decimal result.
-            if (Building.DecimalScaling.TryUnscale(val, _scale, out decimal fitted)) return fitted;
-
-            throw new OverflowException($"Decimal value with precision {_precision} exceeds the 96-bit capacity of .NET decimal.");
+            return Building.DecimalScaling.Unscale(_ptr128[index], _scale);
         }
 
         if (_array128 != null)

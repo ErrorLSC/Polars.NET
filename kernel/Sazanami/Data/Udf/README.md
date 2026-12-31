@@ -1,5 +1,23 @@
 # Kaminari.Sazanami.Data.Udf
 
+Users' methods called on the rows of a query: by the managed engine in a loop over blocks, or as callbacks of a native
+engine over Arrow arrays. Look here before calling a delegate for each row of a column.
+
+## In a loop over blocks (`UserFunctions`)
+
+| You need | Use |
+|---|---|
+| How a method is called, or why it is not | `UserFunctions.Find(method, isGiven, out refusal)`: the code generated for it (`Sazanami.Generators/UserCalls`), else a delegate (up to eight parameters, not under Native AOT) |
+| One thread's calls of it, a block at a time | `UserFunction.Open` → `UserRun`: `Load` (the columns, or a constant, of each parameter), `Invoke` (once for each row wanted, in order), `Store` (the result as a block) |
+| A type of parameters or results | `UserValue` (`Of<T>`, `OrNull<T>`; `Given<T>`: any type, the same value on every row; `StoredAs`); its values in and out of blocks: `ScalarBuffer<T>` |
+| A value computed for each of some rows, by a struct the loop takes in | `RowValues.Write` over an `IRowValue<T>` |
+
+A call is a struct (`IUserCall`), so that the JIT and the native compiler put the method's body in the loop: 1.5 to 3.6 ns
+a row less than a delegate for small methods. Numbers are read where they lie; other values are made from the block first
+(a dictionary's texts once each).
+
+## As callbacks over Arrow arrays (`ArrowUdfBatchAdapter`)
+
 Managed user functions run by the engine over Arrow arrays: a function of one or more .NET values turned into a
 function of Arrow arrays, for element-wise maps and for group aggregations. The query translators (`Samidare`) wrap a
 user's delegate here before handing it to the engine. Look here before writing an Arrow-to-.NET UDF bridge of your own.

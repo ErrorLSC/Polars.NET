@@ -10,7 +10,7 @@ namespace Kaminari.Sazanami.Generators;
 /// <summary>
 /// Generates, in a project that uses Kaminari's queries, how the rows they give are read, of every type that is seen to be a query's elements: anonymous types and tuples among
 /// them, without a mark. What a plan needs compiled hangs on the types alone, so queries put together in pieces have it as well. A type generated code cannot reach (a private
-/// one) is read by reflection, slower, as without this. An anonymous type is the same type wherever its assembly writes the same names and types in the same order.
+/// one) is read by reflection, slower, as without this. The static methods a query calls on its rows are registered too (<see cref="UserCalls"/>). An anonymous type is the same type wherever its assembly writes the same names and types in the same order.
 /// </summary>
 [Generator(LanguageNames.CSharp)]
 public sealed class QueryRowGenerator : IIncrementalGenerator
@@ -51,14 +51,16 @@ public sealed class QueryRowGenerator : IIncrementalGenerator
 
     private static ImmutableArray<GeneratedType> Of(SyntaxNode node, SemanticModel model, CancellationToken stop)
     {
-        if (model.Compilation.GetTypeByMetadataName(Query) is null) return ImmutableArray<GeneratedType>.Empty;
+        if (model.Compilation.GetTypeByMetadataName(Query) is not { } query) return ImmutableArray<GeneratedType>.Empty;
         Found found = new(model.Compilation, stop);
         if (node is QueryExpressionSyntax)
         {
             if (ElementOf(model.GetTypeInfo(node, stop).Type) is { } element) found.Row(element);
         }
-        else if (model.GetSymbolInfo(node, stop).Symbol is IMethodSymbol { IsGenericMethod: true } method)
+        else if (model.GetSymbolInfo(node, stop).Symbol is IMethodSymbol called)
         {
+            if (UserCalls.Of((InvocationExpressionSyntax)node, called, query, model, stop) is { } user) return ImmutableArray.Create(user);
+            if (called is not { IsGenericMethod: true } method) return ImmutableArray<GeneratedType>.Empty;
             bool ofQueryable = RowTypes.FullName(method.ContainingType) is "System.Linq.Queryable" or "Kaminari.Linq.AsyncQueryExtensions";
             if (!ofQueryable && method.ContainingType.ContainingNamespace?.ToDisplayString() is not ("Kaminari" or "Kaminari.Linq")) return ImmutableArray<GeneratedType>.Empty;
             // Rows in memory given to a step (the inner ones of a join) are written into batches: read as those of AsQuery() are.

@@ -105,6 +105,24 @@ internal static class DecimalScaling
         return true;
     }
 
+    /// <summary>The same, refused where the whole part does not fit.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static decimal Unscale(Int128 unscaled, int scale)
+    {
+        bool isNegative = unscaled < 0;
+        UInt128 magnitude = isNegative ? unchecked((UInt128)(-unscaled)) : unchecked((UInt128)unscaled);
+        if (magnitude <= ulong.MaxValue && (uint)scale <= 28)
+        {
+            ulong low = (ulong)magnitude;
+            return new decimal((int)low, (int)(low >> 32), 0, isNegative, (byte)scale);
+        }
+        // Beyond 96 bits at the column's scale (a decimal(38, 18) of twenty integer digits), the fraction keeps the
+        // digits that fit, rounded as .NET rounds a decimal result.
+        return TryUnscale(unscaled, scale, out decimal fitted) ? fitted : throw TooLarge();
+    }
+
+    private static OverflowException TooLarge() => new("A decimal exceeds the 96-bit capacity of .NET's decimal.");
+
     private static readonly UInt128 DecimalMantissaLimit = ((UInt128)1 << 96) - 1;
 
     /// <summary>

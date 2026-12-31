@@ -90,6 +90,55 @@ public sealed class QueryRowGeneratorTests
     public void WithoutKaminari_NothingIsGenerated() =>
         Assert.Equal("", Run("static class Q { static object X() => new int[3].AsQueryable().Select(i => new { i }); }", kaminari: false));
 
+    private const string Methods = """
+        public interface IRule { double By(double a); }
+        public class Rule : IRule { public double By(double a) => a; public virtual int Twice(int a) => a; }
+        public class Own : Rule { public override int Twice(int a) => 2 * a; }
+        public readonly struct Limit { public int Cut(int a) => a; }
+        public static class Of
+        {
+            public static double One(double a) => a;
+            public static string? Two(string a, int? b) => a;
+            public static T Same<T>(T a) => a;
+            public static int @checked(DayOfWeek a, decimal b) => 1;
+            public static int Added(this int a, TimeSpan b) => a;
+            public static int ByRef(in int a) => a;
+            public static int Sum(int[] a) => 1;
+            public static int Sum(params object[] a) => 1;
+            private static int Hidden(int a) => a;
+            public static int Table(Dictionary<string, int> of, string a) => of[a];
+            public static readonly Rule Now = new();
+            public static object X(IQueryable<Row> r) => r.Select(x => Hidden(x.Id));
+            public static object Y(IEnumerable<Row> r) => r.Select(x => One(x.Id)).ToList();
+        }
+
+        """;
+
+    [Theory]
+    [InlineData("R().Select(r => Of.One(r.Id))", "call global::Of.One(double)")]
+    [InlineData("R().Where(r => r.Id > 1 && Of.Two(r.Name, r.Id) == null)", "call global::Of.Two(string, int?)")]
+    [InlineData("R().Select(r => Of.Same(r.Name))", "call global::Of.Same<string>(string)")]
+    [InlineData("R().Select(r => Of.@checked(r.Day, 2))", "call global::Of.checked(global::System.DayOfWeek, decimal)")]
+    [InlineData("R().Select(r => r.Id.Added(TimeSpan.Zero))", "call global::Of.Added(int, global::System.TimeSpan)")]
+    [InlineData("from r in R() let b = Of.One(r.Id) where b > 1 select b", "call global::Of.One(double)")]
+    [InlineData("(System.Linq.Expressions.Expression<Func<Row, double>>)(r => Of.One(r.Id))", "call global::Of.One(double)")]
+    [InlineData("R().Select(r => Of.Now.By(r.Id))", "call global::Rule.By(double)")]
+    [InlineData("R().Select(r => ((IRule)Of.Now).By(r.Id))", "call global::IRule.By(double)")]
+    [InlineData("R().Select(r => new Own().Twice(r.Id))", "call global::Rule.Twice(int)")]
+    [InlineData("R().Select(r => default(Limit).Cut(r.Id))", "call global::Limit.Cut(int)")]
+    [InlineData("R().Select(r => Of.Table(new Dictionary<string, int>(), r.Name))", "call global::Of.Table(global::System.Collections.Generic.Dictionary<string, int>, string)")]
+    public void AMethodAQueryCalls_IsRegistered(string query, string key) => Assert.Contains($"// {key}", Run($"{Rows} static object X() => {query}; }} {Methods}"));
+
+    /// <summary>Not one in a lambda that is a delegate, one code cannot name, nor one whose values are none of the engine's.</summary>
+    [Theory]
+    [InlineData("new Row[0].Select(r => Of.One(r.Id)).ToList()")]
+    [InlineData("Of.One(2)")]
+    [InlineData("R().Select(r => Of.Sum(r.Counts))")]
+    [InlineData("R().Select(r => Of.Sum(r.Id, r.Name))")]
+    [InlineData("R().Select(r => Math.BitIncrement((double)r.Id))")]
+    [InlineData("Of.X(R())")]
+    public void AnyOtherMethod_IsNot(string code) => Assert.DoesNotContain("// call", Run($"{Rows} static object X() => {code}; }} {Methods}"));
+
     [Fact]
     public void AnEditElsewhere_GeneratesNothingAgain()
     {
