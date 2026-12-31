@@ -629,7 +629,7 @@ module internal OperatorAndUdfTranslator =
             | _ -> eval ctx a
 
     /// The type of what a method called on the rows gives, as a backend that calls it itself stores it: several enums as their numbers, those within an object as their names.
-    let rec private storedType (t: Type) : LogicalType option =
+    let rec internal storedType (t: Type) : LogicalType option =
         match LogicalTypes.tryOfClrType t, Kaminari.Sazanami.Data.Udf.UserFunctions.ItemOf t with
         | Some known, _ -> Some known
         | None, null when Kaminari.Sazanami.Data.Udf.UserFunctions.IsRecord t ->

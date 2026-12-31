@@ -1,5 +1,6 @@
 using System.Collections;
 using System.Linq.Expressions;
+using Kaminari.Generated;
 using Kaminari.Inazuma;
 using Kaminari.Samidare;
 using Kaminari.Samidare.IR;
@@ -18,6 +19,7 @@ internal static class Terminals
     public static async ValueTask<T> ExecuteAsync<T>(QueryProvider provider, MethodCallExpression call, bool async, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        if (QueryCall.NameOf(call) == nameof(Queryable.Aggregate)) return await FoldAsync<T>(provider, call, async, cancellationToken).ConfigureAwait(false);
         PlannedScalar<T> planned = QueryCompiler.PlanScalar<T>(EngineBackend.Instance, provider, call);
         RowReading reading = RowReading.Of(planned.RowsMayBeMissing);
         switch (planned.Query.Terminal)
@@ -66,6 +68,15 @@ internal static class Terminals
         }
     }
 
+    // The state all rows lead to, as the one row of a query over the group they are.
+    private static async ValueTask<T> FoldAsync<T>(QueryProvider provider, MethodCallExpression call, bool async, CancellationToken cancellationToken)
+    {
+        QueryTypes.Lambda<Func<object, T>>(); // (the selection of the state, of the group)
+        var (fold, ofNone) = QueryCompiler.FoldOfAllRows(call);
+        List<T> folded = await ((IBoundQuery)provider.CreateQuery<T>(fold)).ListAsync<T>(async, cancellationToken).ConfigureAwait(false);
+        return folded is [var last] ? last : ofNone is not null ? (T)ofNone()! : throw new InvalidOperationException("Sequence contains no elements");
+    }
+
     // The one row a plan was cut down to, or the two that say there is more than one: LINQ's own operators say what fails, and how.
     private static T Fetched<T>(List<T> rows, RowsOp.RowFetch fetch) => (fetch.kindName, fetch.isOrDefault) switch
     {
@@ -81,7 +92,6 @@ internal static class Terminals
     private static QueryRefusedException NotTheEngines(QueryProvider provider, MethodCallExpression call, Expression? source)
     {
         string name = QueryCall.NameOf(call);
-        if (name == nameof(Queryable.Aggregate)) return Refusals.Fold();
         if (source is not null && provider.CreateQuery(source) is IBoundQuery query) query.EnsureRuns();
         return Refusals.Client($"{name} reads the rows by a function or a comparer the engine does not have: {string.Join(", ", call.Arguments.Skip(1))}.");
     }

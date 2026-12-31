@@ -41,7 +41,8 @@ module internal ExprTranslator =
             && not (t.IsGenericType && t.GetGenericTypeDefinition() = typedefof<Nullable<_>>)
         let isElementObject (e: Expression) =
             match ExpressionPatterns.unwrap e with
-            | :? ParameterExpression as p -> (match ctx with TranslationContext.ListElement(name, _) -> p.Name = name | _ -> false)
+            | :? ParameterExpression as p -> (match ctx with TranslationContext.ListElement(name, _) -> p.Name = name | TranslationContext.Fold _ -> ctx.ContainsParam p.Name | _ -> false)
+            | FoldTranslator.FoldInvocation _ -> true
             | e -> ListTranslator.isTakenFromList e
         match expr with
         | :? MemberExpression as m when not (isNull m.Expression) && isObject m.Expression.Type && isElementObject m.Expression ->
@@ -67,9 +68,10 @@ module internal ExprTranslator =
     /// around the lambda. None: it is no such expression.
     and private tryTranslateAroundElement (ctx: TranslationContext) (expr: Expression) : ScalarExpr option option =
         match ctx with
-        | TranslationContext.ListElement(element, around) ->
+        | TranslationContext.ListElement(_, around)
+        | TranslationContext.Fold(_, around) ->
             let free = ExpressionPatterns.freeParameters expr
-            if free.IsEmpty || free.Contains element then None
+            if free.IsEmpty || free |> Set.exists ctx.ContainsParam then None
             else Some(tryTranslateToScalar around expr |> Option.map ScalarExprOps.elementsFromWithin)
         | _ -> None
 
@@ -121,6 +123,7 @@ module internal ExprTranslator =
 
             // 1a. A list function over objects written out in place: the function over the values its lambda reads.
             | ObjectListUnfold unfolded -> eval ctx unfolded
+            | FoldTranslator.FoldInvocation fold -> FoldTranslator.translate eval ctx fold
             // 1b. Row-level List / Array method or property invocations
             | ListInvocation invocation -> ListTranslator.translateListInvocation eval ctx invocation
             // 1b'. Two lists taken as vectors (System.Numerics.Tensors)

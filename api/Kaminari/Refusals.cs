@@ -87,10 +87,4 @@ internal static class Refusals
         new(RefusalKind.Terminal,
             $"The query cannot run: {method} is no value the engine works out. End the query with AsEnumerable() before {method} to take it of the rows in memory.",
             [method]);
-
-    public static QueryRefusedException Fold() =>
-        new(RefusalKind.Terminal,
-            "The query cannot run: Aggregate folds the rows by a function of the caller's, one after another, which the engine does not do yet. "
-            + "Sum, Min, Max, Count and Average run in the engine; to fold the rows in memory, end the query before it: AsEnumerable().Aggregate(...).",
-            [nameof(Queryable.Aggregate)]);
 }

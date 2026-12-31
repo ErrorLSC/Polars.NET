@@ -1,6 +1,3 @@
-Aggregate	Terminal	Aggregate
-Aggregate seeded	Terminal	Aggregate
 Contains by a comparer	ClientEvaluation	Contains reads the rows by a function or a comparer the engine does not have
 Last of chunks	ClientEvaluation	The steps after 'Chunk' run over the elements it makes, which are .NET objects.
-aggregate by	Elements	pairs of a key and what its rows fold to (AggregateBy)
 chunks then a step	ClientEvaluation	The steps after 'Chunk' run over the elements it makes, which are .NET objects.

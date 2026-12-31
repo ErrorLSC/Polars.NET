@@ -37,6 +37,9 @@ type TranslationContext =
     /// element is read in the context around it, of the row the list is of.
     | ListElement of paramName: string * around: TranslationContext
 
+    /// The body of a fold over a list's elements (ListFold): its parameters, the state and the element, with what each is read as. What reads neither is read in the context around it.
+    | Fold of parts: (string * ScalarExpr) list * around: TranslationContext
+
     /// Determines whether the given parameter name matches any parameter active in the current scope.
     member this.ContainsParam(name: string) : bool =
         match this with
@@ -46,6 +49,7 @@ type TranslationContext =
         | TranslationContext.ScopedEntity(paramsList, rowShape, _) ->
             List.contains name paramsList || rowShape.HasScope(RowScope.Named name)
         | TranslationContext.ListElement(p, _) -> p = name
+        | TranslationContext.Fold(parts, _) -> parts |> List.exists (fst >> (=) name)
         | TranslationContext.Scalar(p, _) -> p = name
         | TranslationContext.BinaryJoin(left, right, _, _) -> name = left || name = right
         | TranslationContext.Merge(target, source, _) -> name = target || name = source
@@ -58,6 +62,7 @@ type TranslationContext =
             Some(ScalarExpr.Column physicalCol)
         | TranslationContext.ListElement(p, _) when p = name ->
             Some(ScalarExpr.Column "")
+        | TranslationContext.Fold(parts, _) -> parts |> List.tryFind (fst >> (=) name) |> Option.map snd
         | _ -> None
 
     /// Indicates whether member/property accesses are eligible to be resolved as DataFrame columns.

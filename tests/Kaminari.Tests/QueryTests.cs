@@ -324,14 +324,11 @@ public sealed class QueryTests
         Assert.Contains("col(\"Item\")", two);
         Assert.Contains("col(\"Region\")", two);
 
-        string fold = Refused(() => orders.Select(static x => x.Id).Aggregate(static (a, b) => a + b)).Message;
-        Assert.Contains("Aggregate folds the rows by a function of the caller's", fold);
-        Assert.Contains("AsEnumerable().Aggregate(...)", fold);
         Assert.Contains("it calls a method the engine has no operator for and does not call (Length)", Refused(() => orders.Count(static x => Length(x.Region, x.Id) > 0)).Message);
         Assert.Contains("Contains reads the rows by a function or a comparer", Refused(() => orders.Select(static x => x.Region).Contains("NORTH", StringComparer.OrdinalIgnoreCase)).Message);
         Assert.Contains("(Length)", Refused(() => orders.GroupBy(static x => Length(x.Region, x.Id)).First()).Message);
 
-        string folded = Refused(() => orders.AggregateBy(static x => x.Region, 0, static (sum, x) => sum + x.Quantity).ToList()).Message;
+        string folded = Refused(() => orders.AggregateBy(static x => x.Region, 0, static (sum, x) => sum + x.Quantity, StringComparer.OrdinalIgnoreCase).ToList()).Message;
         Assert.Contains("(AggregateBy)", folded);
         Assert.Contains("its key, its aggregates", folded);
 

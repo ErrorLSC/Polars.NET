@@ -26,6 +26,8 @@ public static class QueryTypes
         Elements[typeof(T)] = new ElementCode<T>();
         Lambda<Func<T, T>>();
         Lambda<Func<T, bool>>();
+        Lambda<Func<object, T>>(); // (of any row or group that is an object)
+        Lambda<Func<IGrouping<object, T>, object>>(); // (all rows as one group: Aggregate)
     }
 
     /// <summary>Queries whose elements are groups of <typeparamref name="TElement"/> by <typeparamref name="TKey"/>.</summary>

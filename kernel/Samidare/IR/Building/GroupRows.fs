@@ -54,6 +54,11 @@ module internal GroupRows =
         | e when isSequence e.Type && not (isKeyOf group e) -> targetOf e |> Option.exists (isOfGroup group)
         | _ -> false
 
+    /// Whether a backend calls the caller's methods itself, and folds by a function of the caller's: they are over the values of the row a group is, lists among them.
+    let private isOverRow (call: MethodCallExpression) =
+        CompilationScope.TryCurrent |> Option.exists (fun scope -> not scope.Backend.CallsBack)
+        && (OperatorAndUdfTranslator.isUsersMethod call.Method || call.Method.Name = "Aggregate" && call.Method.DeclaringType = typeof<Enumerable>)
+
     /// Whether `e` is one value read of the group's elements: an aggregate, a list of them, or a member of one of them
     /// (`g.First().Name`).
     let rec private isValueOfGroup (group: ParameterExpression) (e: Expression) =
@@ -61,7 +66,7 @@ module internal GroupRows =
         && not (isKeyOf group e)
         // (What a method of the caller's gives is made of such values, for a backend that calls it on the row of them.)
         && (match e with
-            | :? MethodCallExpression as call -> CompilationScope.TryCurrent |> Option.forall _.Backend.CallsBack || not (OperatorAndUdfTranslator.isUsersMethod call.Method)
+            | :? MethodCallExpression as call -> not (isOverRow call)
             | _ -> true)
         && (match targetOf e with
             | Some target when isOfGroup group target -> true
@@ -551,7 +556,7 @@ module internal GroupRows =
                 if isSequence a.Type && (isOfGroup l.Parameters.[0] a || isValueOfGroup l.Parameters.[0] a) then found.Add(name, a)
         { new ExpressionVisitor() with
             override _.VisitMethodCall call =
-                if OperatorAndUdfTranslator.isUsersMethod call.Method then given $"'{call.Method.Name}'" call.Arguments
+                if OperatorAndUdfTranslator.isUsersMethod call.Method || isOverRow call then given $"'{call.Method.Name}'" call.Arguments
                 base.VisitMethodCall call
             override _.VisitInvocation call =
                 given "A delegate" call.Arguments
@@ -591,7 +596,7 @@ module internal GroupRows =
 
     /// A row of the element alone, in a struct column.
     let rowOfElement (element: Expression) : Expression =
-        Expression.New(typedefof<ValueTuple<_>>.MakeGenericType(element.Type).GetConstructor [| element.Type |], element)
+        HeldRow.make false [ element ]
 
     /// The stages after a selection of one element of each group, over a plan of such rows (rowOfElement): the members of the
     /// element become the columns of the rows. An element that is missing leaves a row of nulls, which is read as null.

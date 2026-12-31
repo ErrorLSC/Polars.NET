@@ -20,6 +20,7 @@ internal static class ShapeRuns
         .. UserMethods.Queries.Concat(UserMethods.OfGeneratedCode).Select(static s => ($"method: {s.Name}", Run(() => s.Query(UserMethods.Items.AsQuery()), true))),
         .. SqlFunctions.Queries.Select(static s => ($"function: {s.Name}", Run(() => SqlFunctions.Run(s.Text), true))),
         .. Scans.Queries.Select(static s => ($"scan: {s.Name}", Run(() => s.Query(UserMethods.Items.AsQuery()), true))),
+        .. Folds.Queries.Select(static f => ($"fold: {f.Name}", Run(() => f.Query(UserMethods.Items.AsQuery()), true))),
         .. Scans.Queries.Where(static s => s.Sql is not null).Select(static s => ($"scan in SQL: {s.Name}", Run(() => Scans.Run(s.Sql!), true))),
     ];
 
@@ -31,6 +32,7 @@ internal static class ShapeRuns
         .. UserMethods.Queries.Concat(UserMethods.OfGeneratedCode).Select(static s => ($"method: {s.Name}", Run(() => s.Query(UserMethods.Items.AsQueryable()), true))),
         .. SqlFunctions.Queries.Select(static s => ($"function: {s.Name}", Run(s.Expected, true))),
         .. Scans.Queries.Select(static s => ($"scan: {s.Name}", Run(s.Expected, true))),
+        .. Folds.Queries.Select(static f => ($"fold: {f.Name}", Run(() => f.Query(UserMethods.Items.AsQueryable()), true))),
         .. Scans.Queries.Where(static s => s.Sql is not null).Select(static s => ($"scan in SQL: {s.Name}", Run(() => Scans.InSql(s.Expected()), true))),
     ];
 

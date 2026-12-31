@@ -88,6 +88,7 @@
     <Compile Include="Translators/MapTranslator.fs" />
     <Compile Include="Translators/JsonTranslator.fs" />
     <Compile Include="Translators/OperatorAndUdfTranslator.fs" />
+    <Compile Include="Translators/FoldTranslator.fs" />
     <Compile Include="Translators/SubqueryTranslator.fs" />
     <Compile Include="ExprTranslator.fs" />
     <Compile Include="AggTranslator.fs" />
@@ -147,6 +148,7 @@
     <Compile Include="IR/Passes/LogicalOptimizer.fs" />
     <Compile Include="IR/ScanFilterHints.fs" />
     <Compile Include="ScalarPlanner.fs" />
+    <Compile Include="Pipeline/Folds.fs" />
     <Compile Include="Facade/Interop.fs" />
     <Compile Include="Facade/Facade.fs" />
   </ItemGroup>

@@ -227,7 +227,7 @@ public sealed class AsyncTests
     {
         Query<Order> orders = Rows.Orders.AsQuery();
         await Assert.ThrowsAnyAsync<NotSupportedException>(() => orders.CountAsync(static x => decimal.Parse(x.Region) > 0));
-        await Assert.ThrowsAnyAsync<NotSupportedException>(() => orders.AggregateBy(static x => x.Region, 0, static (sum, x) => sum + x.Quantity).ToListAsync());
+        await Assert.ThrowsAnyAsync<NotSupportedException>(() => orders.AggregateBy(static x => x.Region, 0, static (sum, x) => sum + x.Quantity, StringComparer.Ordinal).ToListAsync());
         Assert.Contains("Start it with AsQuery()", (await Assert.ThrowsAsync<InvalidOperationException>(() => Rows.Orders.AsQueryable().CountAsync())).Message);
         await Assert.ThrowsAsync<ArgumentNullException>(() => orders.CountAsync(null!));
     }

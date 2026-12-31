@@ -430,6 +430,13 @@ type QueryCompiler =
                 | other -> other
         }.Visit expr
 
+    /// The query with LINQ's folds by a function of the caller's (Aggregate over a group, AggregateBy) as folds of lists: for a backend that runs these.
+    static member FoldLists(expr: Expression) : Expression = Folds.rewrite expr
+
+    /// `rows.Aggregate(..)`, the end of a query, as a query of one row, or of none where there are no rows; and what it gives then (null: LINQ fails, as nothing begins the fold).
+    static member FoldOfAllRows(call: MethodCallExpression) : struct (Expression * Func<obj>) =
+        struct (Folds.ofAllRows call, (if call.Arguments.Count = 2 then null else Func<obj>(fun () -> (Folds.ofNoRows call).Value)))
+
     /// Whether a stage is applied after the native plan is collected (shuffle, chunk, ...), so that the plan's rows are not
     /// yet the query's.
     static member IsPostCollect(stage: LinqStage) : bool = LinqStageTraits.isPostCollect stage

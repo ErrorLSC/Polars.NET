@@ -177,6 +177,14 @@ record CityTotal(string City, decimal Total);
     state gives null to the partition.
   * C# asks for the parameters' types as they are: `(double)s.Pieces` for an `int` given to a `double`.
   * Under Native AOT code is generated for methods and delegates of a named type; a lambda needs code made at run time, and is refused there with that reason.
+* **Folds by a function of your own**: `g.Aggregate(seed, (state, x) => ...)` over a group, a list of the row's (`x.Tags.Aggregate(..)`) or what `Where`, `OrderBy`, `Take` leave of either, with `Aggregate(f)` and `Aggregate(seed, f, result)`;
+  `rows.AggregateBy(x => x.Item, seed, f)`, whose pairs are elements like any other; and `rows.Aggregate(seed, f)` at the end of a query.
+  * The step is an expression of the query's: it says what the state becomes, `(left, x) => left < x.Need ? left + x.Lot : left - x.Need`, and is computed as any other expression is, a division of integers by 0 is null. It runs under Native AOT as it stands, lambda or not. A method of yours in it, or in its place, is called as elsewhere.
+  * A state is a value, a list, or an object of values made anew by each step: `(a, x) => new { Sum = a.Sum + x.Price, N = a.N + 1 }`, a record, a tuple. One changed in place (`all.Add(x)`) is refused. A `decimal` in it has the places a `decimal` of a method's has, whatever the columns have.
+  * The rows are gone through in the order they have: say it (`OrderBy` before the grouping) where it counts.
+  * Many groups or lists go side by side, which is what it is fast at. A single long one, and so all rows, goes an item at a time: `AsEnumerable().Aggregate(..)` is quicker there. A fold that is a `Sum`, `Min`, `Max` or `Count` is better written so.
+  * In SQL: `list_reduce(list(need ORDER BY week), (left, x) -> greatest(left - x, 0), 40)`, also `(left, x, i) -> ...` with the item's number, and `reduce`. Without a first state it begins with the first item, and a list without items fails the query; of NULL it is NULL.
+    The state has the type that the first one and what is made of it meet in.
 * **Functions made in SQL**: `catalog.Execute("CREATE FUNCTION band(x DOUBLE) RETURNS VARCHAR RETURN CASE WHEN x > 10 THEN 'high' ELSE 'low' END")`, then `band(need)` anywhere an expression may stand, as one of `AddFunction`, whose names these share.
   `CREATE OR REPLACE FUNCTION` puts it in the place of another, `DROP FUNCTION [IF EXISTS] band` takes one away. It lives as long as the catalog and is kept nowhere: a program that wants the same ones runs their statements first.
   * With types an argument is taken as `AddFunction` takes it, a `DECIMAL` rounded to the digits said, and the body is checked as the function is made; `RETURNS` may be left out. Without (`CREATE FUNCTION twice(x) AS x * 2`, or `MACRO`, as DuckDB writes it) it takes any
