@@ -25,6 +25,9 @@ type internal ExtractionResult =
 /// and local computations into ConstantExpressions or extracted query parameters before AST translation.
 module internal PartialEvaluator =
 
+    /// Whether a type is one of windows or of functions over them (Kaminari.Linq.Windows), which say what a query is to compute and are never called.
+    let isOfWindows (t: Type) : bool = not (isNull t) && String.Equals(t.Namespace, "Kaminari.Linq.Windows", StringComparison.Ordinal)
+
     /// Checks if a type is a compiler-generated closure or anonymous class.
     let private isCompilerGenerated (t: Type) : bool =
         if isNull t then
@@ -364,6 +367,10 @@ module internal PartialEvaluator =
         node.NodeType <> ExpressionType.Parameter
         && node.NodeType <> ExpressionType.Lambda
         && not (typeof<IQueryable>.IsAssignableFrom node.Type)
+        // A window or a function over one, which reads other rows whatever its arguments are (`Window.RowNumber()`), and is never called.
+        && not (match node with
+                | :? MethodCallExpression as call -> isOfWindows call.Method.DeclaringType
+                | _ -> false)
 
     /// Evaluates all closure variables and local computations within the expression tree,
     /// replacing them with ConstantExpression literals.

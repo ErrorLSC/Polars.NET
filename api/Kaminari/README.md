@@ -71,6 +71,7 @@ record CityTotal(string City, decimal Total);
 |---|---|
 | `Kaminari` | What a query is: `Query` and `Query<T>`, and the ways in: `Query.ScanParquet(path)` and its like over files, `Query.ScanRows(rows)` over rows in memory. LINQ's own steps (`System.Linq`) need no more |
 | `Kaminari.Linq` | `rows.AsQuery()`, the same as `Query.ScanRows(rows)`, the joins by the nearest row (`AsOfJoin`, `AsOfLeftJoin`) the awaited forms (`ToListAsync`, ...) and those that write files (`WriteParquet`, ...): extensions of any `IEnumerable<T>` and `IQueryable<T>`, seen only where they are asked for |
+| `Kaminari.Linq.Windows` | Window functions on values (`e.Amount.Sum().Over(e.Shop)`) and `Window`. Apart, as they are extensions of every number and text: a file that does not open it is offered none of them |
 | `Kaminari.Sql` | `SqlCatalog`: SQL over tables by name |
 
 ## Rules
@@ -117,6 +118,13 @@ record CityTotal(string City, decimal Total);
   * `PARTITION_BY (year, month)` writes files under the path as a directory; files there already fail it unless `APPEND` is said, which adds to them, or `OVERWRITE`, which deletes every file under the path once the new ones are written. `WRITE_PARTITION_COLUMNS` keeps those columns in the files too.
   * `COPY (FROM 'a.csv') TO 'a.parquet'` turns one format into another, where a text may name the files it reads (below).
   * Not there: `COPY ... FROM`, for a catalog has no tables that hold rows (a file is a table by `catalog.Add("sales", Query.ScanCsv(path))`), and stores (`WriteParquetDataset` has a `Store`).
+* **Window functions in LINQ** (`using Kaminari.Linq.Windows`): a function of a value over other rows, and `Over`, which says over which: `(e.Amount - e.Amount.Average()).Over(e.Shop)`, several keys as `.Over(new { e.Shop, e.Year })`.
+  * `Window.PartitionBy(e.Shop).OrderBy(e.Day).ThenBy(e.Id)`, or `Window.OrderBy(e.Day)` over all rows, is a window with an order. It is a value: written in `Over`, or named by a `let` (`let w = Window.PartitionBy(...)`) and used by several columns.
+  * On a value: `Sum`, `Average`, `Min`, `Max`, `Median`, `StdDev`, `Variance`, `FirstValue`, `LastValue`, `Lag(n)` and `Lead(n)` (null where there is no such row, or `Lag(n, otherwise)`). Without one: `Window.RowNumber()`, `Rank()`, `DenseRank()`, `PercentRank()`,
+    `CumeDist()`, `NTile(n)`, `Count()` and `Count(value)`. They may stand in a `where` as well: `where Window.RowNumber().Over(w) <= 3`.
+  * Of a window with an order an aggregate reads the rows up to the row and those tied with it, as in SQL: `e.Amount.Sum().Over(w)` is a running total. `w.Rows(-6, 0)`, `w.Groups(-1, 0)` and `w.Range(TimeSpan.FromDays(-6), TimeSpan.Zero)` say others: negative is before the row, `null` to the
+    partition's end.
+  * Without `Over` a function reads all rows: `e.Amount / e.Amount.Sum()`. One with nothing to compute in front of it (`e.Amount.Over(e.Shop)`), and a rank without an order, are refused.
 * **SQL**: `SqlCatalog` names the tables: files without a row type (`Query.ScanParquet(path)`), LINQ queries and SQL queries, those with steps as views. Names are found in any
   case, those of columns at last but for underscores too (`shop_id` for the member `ShopId`; not quoted ones), and a table's name is taken once. `catalog.Query(text)` reads the text, resolves its names and types over the tables there are then, and tells what is wrong with it at its place (`SqlException`); what
   the engine cannot run is refused as the rows or the `Schema` are asked for. A view and the query that reads it are planned as one; the order of its rows counts for its own limit alone.
@@ -228,6 +236,7 @@ record CityTotal(string City, decimal Total);
 | `Sql/SqlCatalog.cs` | `SqlCatalog`: the tables of SQL queries by name |
 | `Query.cs` | `Query<T>` (an `IQueryable<T>`: compiles, refuses, binds, reads the rows) and its provider |
 | `Linq/QueryExtensions.cs` | `AsQuery()` |
+| `Linq/Windows/` | `Window`, `Over` and the functions of values: names alone, which the compiler reads (`Samidare/Translators/ValueWindows.fs`) |
 | `Linq/AsOfJoinExtensions.cs` | `AsOfJoin` and `AsOfLeftJoin`; their condition is taken apart by the compiler (`Samidare/Pipeline/AsOfConditions.fs`) |
 | `Linq/GroupsQuery.cs`, `Linq/ChunksQuery.cs` | Queries whose elements are groups, or chunks: made of the engine's rows as they are read |
 | `Linq/Terminals.cs` | The queries that end in one value |

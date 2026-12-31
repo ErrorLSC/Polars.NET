@@ -1,6 +1,7 @@
 using System.Runtime.CompilerServices;
 using Kaminari;
 using Kaminari.Linq;
+using Kaminari.Linq.Windows;
 using Kaminari.Sazanami;
 using Kaminari.Sazanami.Data.Building;
 using Kaminari.Sazanami.Data.Mapping;
@@ -83,6 +84,7 @@ Check("unmarked rows to JSON", () => Refused("Unmarked", "written", () => JsonWr
 Check("unmarked nested rows read", () => Refused("Unmarked", "read", () => ParquetFile.ReadList<Unmarked>(Path.Combine(directory, "o.parquet"))));
 Check("SQL parameters", SqlParameters);
 Check("as-of joins", AsOfJoins);
+Check("window functions", WindowFunctions);
 Check("queries written", QueriesWritten);
 return failures;
 
@@ -123,6 +125,15 @@ void QueriesWritten()
 }
 
 // The condition of an as-of join is taken apart where it is written, and keys, tests and pairs are made of it.
+void WindowFunctions()
+{
+    var query = from t in trades.AsQuery()
+                let w = Window.OrderByDescending(t.Id)
+                orderby t.Id
+                select new { t.Id, Number = Window.RowNumber().Over(w), Far = (t.Price - t.Price.Average()).Over(t.Side), Total = t.Price.Sum().Over(w.Rows(-1, 0)), Before = t.Note.Lag(1, "none").Over(w), Share = t.Price / t.Price.Sum() };
+    Same("{ Id = 1, Number = 2, Far = 0, Total = 2.5, Before = , Share = 1 } { Id = 2, Number = 1, Far = 0, Total = 0, Before = none, Share = 0 }", string.Join(' ', query.ToList()));
+}
+
 static void AsOfJoins()
 {
     (int Id, string Of, DateTime At)[] asked = [(1, "a", new(2026, 1, 1, 10, 0, 0)), (2, "b", new(2026, 1, 1, 10, 0, 0)), (3, "a", new(2026, 1, 1, 18, 0, 0))];

@@ -210,6 +210,9 @@ type internal CompilationScope private (backend: IQueryBackend, enclosing: Compi
     member this.MayMissElementsOf(sequence: System.Linq.Expressions.Expression) : bool =
         this.ElementsMayBeMissing |> Option.exists (fun mayBe -> mayBe sequence)
 
+    /// The plan of the rows a lambda being translated reads, by the name of its parameter (set by StageContext.makeCtx).
+    member val RowPlans = System.Collections.Generic.Dictionary<string, LogicalPlan>() with get
+
     /// The sources of this compilation as registered so far (set by the compilation entry): which slots read one table.
     member val Sources: (unit -> SourceBinding array) option = None with get, set
 

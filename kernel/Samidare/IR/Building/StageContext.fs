@@ -168,6 +168,7 @@ module internal StageContext =
     /// A translation context for a lambda parameter of type `t` over the rows of `plan`.
     let makeCtx (rowShape: RowShape) (t: Type) (pName: string) (plan: LogicalPlan) =
         let cols = (SchemaInference.inferPlanSchema plan).ColumnNames
+        CompilationScope.Current.RowPlans.[pName] <- plan
         PipelineStageParser.createContextWithScopeAndCols rowShape t cols pName
 
     /// For a lambda body holding a subquery: translates with subqueries allowed, builds the node that holds them,
