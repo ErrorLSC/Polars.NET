@@ -18,15 +18,15 @@ public sealed class ShowTests
     {
         using DataFrame<Customer> customers = DataFrame.From(Rows.Customers);
         const string Table = """
-            ┌─────┬─────────┬─────────┬──────┐
-            │  Id │ Name    │ City    │  Age │
-            │ int │ string? │ string? │ int? │
-            ├─────┼─────────┼─────────┼──────┤
-            │   0 │ name00  │ null    │ null │
-            │   1 │ name01  │ lima    │   23 │
-            │   … │ …       │ …       │    … │
-            │  39 │ name39  │ bread   │   37 │
-            └─────┴─────────┴─────────┴──────┘
+            ┌─────┬────────┬────────┬──────┐
+            │  Id │ Name   │ City   │  Age │
+            │ int │ string │ string │ int? │
+            ├─────┼────────┼────────┼──────┤
+            │   0 │ name00 │ null   │ null │
+            │   1 │ name01 │ lima   │   23 │
+            │   … │ …      │ …      │    … │
+            │  39 │ name39 │ bread  │   37 │
+            └─────┴────────┴────────┴──────┘
             40 rows, 4 columns (3 rows shown)
             """;
         Assert.Equal(Table, customers.ToString(3));
@@ -34,7 +34,7 @@ public sealed class ShowTests
         Assert.Equal(Table, untyped.ToString(3));
         Assert.EndsWith("40 rows, 4 columns (10 rows shown)", customers.ToString());
         Assert.EndsWith("┘\n40 rows, 4 columns", customers.ToString(40));
-        Assert.EndsWith("┤\n└─────┴─────────┴─────────┴──────┘\n40 rows, 4 columns (0 rows shown)", customers.ToString(0));
+        Assert.EndsWith("┤\n└─────┴────────┴────────┴──────┘\n40 rows, 4 columns (0 rows shown)", customers.ToString(0));
         Assert.Throws<ArgumentOutOfRangeException>(() => customers.ToString(-1));
 
         Assert.Equal(Rows.Customers.Count(static c => c.City is null), customers.NullCount("city"));
@@ -75,7 +75,7 @@ public sealed class ShowTests
         string text = new('x', 60);
         using DataFrame<Wide> rows = DataFrame.From<Wide>([new(1, text, "日本語", "a\tb\e[31m", text, 2), new(2, "", "null", "é", text, 3)]);
         string[] lines = rows.ToString().Split('\n');
-        Assert.Equal($"│   1 │ {text[..39]}… │ 日本語  │ a␉b␛[31m │ {text[..39]}… │   2 │", lines[4]);
+        Assert.Equal($"│   1 │ {text[..39]}… │ 日本語 │ a␉b␛[31m │ {text[..39]}… │   2 │", lines[4]);
         Assert.Equal("│   2 │ \"\"", lines[5][..10]);
         Assert.All(lines[..^1], static line => Assert.InRange(CellText.Width(line), 100, 120));
         Assert.Single(lines[..^1].Select(static line => CellText.Width(line)).Distinct());
@@ -103,8 +103,8 @@ public sealed class ShowTests
             ((IQueryable<int>)DataFrame.From([7, 8, 9])).Show(2);
         });
         Assert.Contains("│     0 │\n│     2 │\n│     4 │\n│     … │\n└───────┘\nthe first 3 rows, 1 column\n", shown);
-        Assert.Contains("│ name39  │\n│ name38  │\n│ …       │\n└─────────┘\nthe first 2 rows, 1 column\n", shown);
-        Assert.Contains("│ name00  │\n│ name01  │\n└─────────┘\n2 rows, 1 column\n", shown);
+        Assert.Contains("│ name39 │\n│ name38 │\n│ …      │\n└────────┘\nthe first 2 rows, 1 column\n", shown);
+        Assert.Contains("│ name00 │\n│ name01 │\n└────────┘\n2 rows, 1 column\n", shown);
         Assert.Contains("│     7 │\n│     … │\n│     9 │\n└───────┘\n3 rows, 1 column (2 rows shown)\n", shown);
 
         static IEnumerable<int> Endless()

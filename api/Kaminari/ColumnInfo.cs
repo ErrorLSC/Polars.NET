@@ -25,8 +25,11 @@ public sealed class ColumnInfo : IEquatable<ColumnInfo>
     /// <summary>The column's name; of the items of a list <c>item</c>, of a map <c>key</c> and <c>value</c>.</summary>
     public string Name { get; }
 
-    /// <summary>Whether a row may have no value.</summary>
+    /// <summary>Whether a row may have no value. Text and equality tell it of value types alone, whose nulls need a member of another type (<c>int?</c>); a <c>string</c> member reads a null as it is.</summary>
     public bool IsNullable { get; }
+
+    // Whether the type is written with a `?`: a nullable value type.
+    private bool IsNullableValue => IsNullable && Type is { IsValueType: true };
 
     /// <summary>The type to the detail: a decimal's precision and scale, a time's unit and zone, and how the values are stored.</summary>
     public IArrowType ArrowType { get; }
@@ -118,7 +121,7 @@ public sealed class ColumnInfo : IEquatable<ColumnInfo>
         };
     }
 
-    /// <summary>The type as text: <c>decimal(18, 2)?</c>, <c>{ city: string, zip: int? }[]</c>.</summary>
+    /// <summary>The type as text: <c>decimal(18, 2)?</c>, <c>{ city: string, zip: int? }[]</c>; a <c>?</c> stands after value types alone.</summary>
     internal string TypeText => (this switch
     {
         { Fields: { Count: > 0 } fields } => $"{{ {string.Join(", ", fields)} }}",
@@ -126,7 +129,7 @@ public sealed class ColumnInfo : IEquatable<ColumnInfo>
         { Key: { } key, Item: { } value } => $"map<{key.TypeText}, {value.TypeText}>",
         { Item: { } item } => $"{item.TypeText}[{_length}]",
         _ => _value,
-    }) + (IsNullable ? "?" : "");
+    }) + (IsNullableValue ? "?" : "");
 
     /// <summary>The column's name and type: <c>price: decimal(18, 2)?</c>.</summary>
     public override string ToString() => $"{(IsPlain(Name) ? Name : $"\"{Name.Replace("\"", "\"\"")}\"")}: {TypeText}";
@@ -136,17 +139,17 @@ public sealed class ColumnInfo : IEquatable<ColumnInfo>
     /// <inheritdoc/>
     public bool Equals(ColumnInfo? other) =>
         other is not null && (ReferenceEquals(this, other)
-            || Name == other.Name && IsNullable == other.IsNullable && _value == other._value && _length == other._length && Fields == other.Fields && Key == other.Key && Item == other.Item);
+            || Name == other.Name && IsNullableValue == other.IsNullableValue && _value == other._value && _length == other._length && Fields == other.Fields && Key == other.Key && Item == other.Item);
 
     /// <inheritdoc/>
     public override bool Equals(object? obj) => Equals(obj as ColumnInfo);
 
     /// <inheritdoc/>
-    public override int GetHashCode() => HashCode.Combine(Name, IsNullable, _value, _length, Fields, Key, Item);
+    public override int GetHashCode() => HashCode.Combine(Name, IsNullableValue, _value, _length, Fields, Key, Item);
 
-    /// <summary>Whether two have the same name, type and nullability, however their values are stored.</summary>
+    /// <summary>Whether two have the same name and type (<c>int?</c> is another than <c>int</c>), however their values are stored.</summary>
     public static bool operator ==(ColumnInfo? left, ColumnInfo? right) => left is null ? right is null : left.Equals(right);
 
-    /// <summary>Whether two differ in name, type or nullability.</summary>
+    /// <summary>Whether two differ in name or type.</summary>
     public static bool operator !=(ColumnInfo? left, ColumnInfo? right) => !(left == right);
 }

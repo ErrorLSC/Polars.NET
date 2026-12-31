@@ -7,8 +7,8 @@ using Kaminari.Sazanami.Data.Building;
 namespace Kaminari;
 
 /// <summary>
-/// The columns of a table or of a query's rows, in their order: <c>sales.Schema["price"].Type</c>. Two are equal where their columns have the same names, types and nullability in the
-/// same order, however the values are stored; what tells two apart is in their text (<see cref="ToString"/>).
+/// The columns of a table or of a query's rows, in their order: <c>sales.Schema["price"].Type</c>. Two are equal where their columns have the same names and types in the same order
+/// (<c>int?</c> is another type than <c>int</c>), however the values are stored; what tells two apart is in their text (<see cref="ToString"/>).
 /// </summary>
 public sealed class TableSchema : IReadOnlyList<ColumnInfo>, IEquatable<TableSchema>
 {
@@ -92,7 +92,7 @@ public sealed class TableSchema : IReadOnlyList<ColumnInfo>, IEquatable<TableSch
     /// <summary>Whether two have other columns.</summary>
     public static bool operator !=(TableSchema? left, TableSchema? right) => !(left == right);
 
-    /// <summary>A line for each column: its name and its type, with a <c>?</c> where it may be null.</summary>
+    /// <summary>A line for each column: its name and its type, with a <c>?</c> where it is a value type and may be null.</summary>
     public override string ToString()
     {
         int width = _columns.Select(static c => c.Name.Length).DefaultIfEmpty().Max();

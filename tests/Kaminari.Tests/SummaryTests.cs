@@ -24,11 +24,11 @@ public sealed class SummaryTests
         ColumnSummary[] expected =
         [
             new("Key", "Guid", 3, 0, 2, "00112233-4455-6677-8899-aabbccddeeff", "10112233-4455-6677-8899-aabbccddeeff", null),
-            new("Text", "string?", 2, 1, 2, "", "null", null),
+            new("Text", "string", 2, 1, 2, "", "null", null),
             new("Price", "decimal(38, 18)?", 2, 1, 2, "1.25", "2", 1.625),
             new("Half", "Half", 3, 0, 3, "1.5", "2.5", null),
             new("Paid", "bool", 3, 0, 2, "false", "true", null),
-            new("Counts", "int[]?", 3, 0, 2, null, null, null),
+            new("Counts", "int[]", 3, 0, 2, null, null, null),
             new("Day", "DateOnly", 3, 0, 2, "2023-01-01", "2024-02-29", null),
         ];
         using DataFrame<ColumnSummary> summary = rows.Summarize();

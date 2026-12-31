@@ -171,9 +171,9 @@ public sealed class DataFrameTests
         Assert.Equal("""
             Id      int
             Key     Guid
-            City    { Name: string?, Zip: int }?
-            Counts  int[]?
-            Stock   map<string, long>?
+            City    { Name: string, Zip: int }
+            Counts  int[]
+            Stock   map<string, long>
             Price   decimal(38, 18)?
             """, shops.Schema.ToString());
         Assert.Equal(TableSchema.From<Shop>(), shops.Schema);
@@ -196,10 +196,14 @@ public sealed class DataFrameTests
         Assert.Equal(Of(StringType.Default), Of(new DictionaryType(Int32Type.Default, StringType.Default, false)));
         Assert.Equal(Of(new ListType(new Field("item", Int32Type.Default, true))), Of(new LargeListType(new Field("element", Int32Type.Default, true))));
         Assert.Equal(Of(new Decimal64Type(10, 2)).GetHashCode(), Of(new Decimal128Type(10, 2)).GetHashCode());
+        // Whether a string or a list may be null is told by IsNullable alone.
+        Assert.Equal(Of(StringType.Default), Of(StringType.Default, true));
+        Assert.Equal(Of(StringType.Default).GetHashCode(), Of(StringType.Default, true).GetHashCode());
+        Assert.True(Of(StringType.Default, true)["x"].IsNullable);
         // What tells two apart is in their text.
         TableSchema[] apart =
         [
-            Of(StringType.Default), Of(StringType.Default, true), Of(BinaryType.Default), Of(new FixedSizeBinaryType(5)), Of(new FixedSizeBinaryType(16)), Of(new Decimal128Type(10, 2)), Of(new Decimal128Type(10, 3)),
+            Of(StringType.Default), Of(Int32Type.Default), Of(Int32Type.Default, true), Of(BinaryType.Default), Of(new FixedSizeBinaryType(5)), Of(new FixedSizeBinaryType(16)), Of(new Decimal128Type(10, 2)), Of(new Decimal128Type(10, 3)),
             Of(new Time32Type(TimeUnit.Second)), Of(new Time32Type(TimeUnit.Millisecond)), Of(new TimestampType(TimeUnit.Millisecond, (string?)null)), Of(new TimestampType(TimeUnit.Millisecond, "UTC")),
             Of(new TimestampType(TimeUnit.Millisecond, "Asia/Tokyo")), Of(new ListType(new Field("item", UInt8Type.Default, false))), Of(new FixedSizeListType(new Field("item", UInt8Type.Default, false), 3)),
             Of(new StructType([new Field("a, b: int", Int32Type.Default, false)])), Of(new StructType([new Field("a", Int32Type.Default, false), new Field("b", Int32Type.Default, false)])),
