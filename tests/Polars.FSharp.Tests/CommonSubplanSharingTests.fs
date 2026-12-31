@@ -31,6 +31,7 @@ module CommonSubplanSharingTests =
             member _.RepeatsSubplans = false
             member _.GroupsFasterByNumbers = false
             member _.HasEnumType = true
+            member _.CallsBack = true
             member _.IsEngineType _ = false }
 
     let private backend = backendSharing (fun _ -> false)

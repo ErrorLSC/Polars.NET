@@ -195,6 +195,9 @@ internal sealed unsafe class Worker : IDisposable
         fixed (ulong* bits = rows) _failures.Add(new(bits, error)); // scratch: native memory, whose address holds
     }
 
+    /// <summary>Whether the rows are apart from one another (<see cref="Fail"/> then tells the rows it fails on, and throws nothing).</summary>
+    public bool IsApart => _failures is not null;
+
     /// <summary>Whether a step of the last <see cref="Evaluate"/> failed on an item.</summary>
     public bool HasFailures => _failures!.Count > 0;
 

@@ -17,6 +17,7 @@ internal static class ShapeRuns
     [
         .. Shapes.All.Concat(Shapes.Values).Select(static s => (s.Name, Run(() => s.Query(Rows.Orders.AsQuery(), Rows.Customers.AsQuery()), s.Ordered))),
         .. Shapes.Lists.Select(static s => (s.Name, Run(() => s.Query(Rows.Baskets.AsQuery()), s.Ordered))),
+        .. UserMethods.Queries.Concat(UserMethods.OfGeneratedCode).Select(static s => ($"method: {s.Name}", Run(() => s.Query(UserMethods.Items.AsQuery()), true))),
     ];
 
     /// <summary>The same by LINQ to Objects.</summary>
@@ -24,6 +25,7 @@ internal static class ShapeRuns
     [
         .. Shapes.All.Concat(Shapes.Values).Select(static s => (s.Name, Run(() => s.Query(Rows.Orders.AsQueryable(), Rows.Customers.AsQueryable()), s.Ordered))),
         .. Shapes.Lists.Select(static s => (s.Name, Run(() => s.Query(Rows.Baskets.AsQueryable()), s.Ordered))),
+        .. UserMethods.Queries.Concat(UserMethods.OfGeneratedCode).Select(static s => ($"method: {s.Name}", Run(() => s.Query(UserMethods.Items.AsQueryable()), true))),
     ];
 
     private static string Run(Func<object?> query, bool ordered)

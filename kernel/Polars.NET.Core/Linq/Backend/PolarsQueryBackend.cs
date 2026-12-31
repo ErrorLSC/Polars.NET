@@ -44,6 +44,7 @@ internal sealed class PolarsQueryBackend : IQueryBackend
     public bool GroupsFasterByNumbers => false;
 
     public bool HasEnumType => true;
+    public bool CallsBack => true;
 
     public bool IsEngineType(Type declaring) =>
         declaring.Assembly == typeof(PolarsPushdownException).Assembly

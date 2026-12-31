@@ -77,7 +77,7 @@ public sealed class AsOfJoinTests
             ? ts.AsOfLeftJoin(qs, (t, q) => t.Symbol == q.Symbol && t.Time > q.Time && q.Price > 5 && t.Quantity < 60, (t, q) => new Found(t.Id, q == null ? null : q.Id, q == null ? null : q.Price))
             : ts.AsOfJoin(qs, (t, q) => t.Symbol == q.Symbol && t.Time > q.Time && q.Price > 5 && t.Quantity < 60, (t, q) => new Found(t.Id, q.Id, q.Price)));
 
-    // The tests are the engine's to ask, of rows in memory too: one it cannot is refused, not called on the rows; and the sides it filters are the join's inputs.
+    // The tests are the engine's to ask, of rows in memory too: one it cannot is refused; and the sides it filters are the join's inputs.
     [Fact]
     public void TestsAreInThePlan()
     {
@@ -85,11 +85,9 @@ public sealed class AsOfJoinTests
         Query<int> inner = (Query<int>)trades.AsQuery().AsOfJoin(quotes, (t, q) => t.Time >= q.Time && q.Price > 5 && t.Quantity < 60, (t, q) => t.Id);
         Assert.Contains("Filter: (col(\"Quantity\") < 60L)", inner.Plan);
         Assert.Contains("Filter: (col(\"Price\") > 5)", inner.Plan);
-        Assert.Throws<QueryRefusedException>(() => trades.AsQuery().AsOfJoin(quotes, (t, q) => t.Time >= q.Time && Ours(q.Venue), (t, q) => t.Id).ToList());
-        Assert.Throws<QueryRefusedException>(() => trades.AsQuery().AsOfLeftJoin(quotes, (t, q) => t.Time >= q.Time && Ours(t.Venue), (t, q) => t.Id).ToList());
+        Assert.Throws<QueryRefusedException>(() => trades.AsQuery().AsOfJoin(quotes, (t, q) => t.Time >= q.Time && string.Compare(q.Symbol, "b") > 0, (t, q) => t.Id).ToList());
+        Assert.Throws<QueryRefusedException>(() => trades.AsQuery().AsOfLeftJoin(quotes, (t, q) => t.Time >= q.Time && string.Compare(t.Symbol, "b") > 0, (t, q) => t.Id).ToList());
     }
-
-    private static bool Ours(int venue) => throw new InvalidOperationException($"called for {venue}");
 
     // Of one query text with another length of time each: the length is part of what a plan is kept by.
     [Fact]

@@ -426,5 +426,5 @@ public static partial class Shapes
         Value("Select Distinct Count", static (o, _) => o.Select(static x => x.Region).Distinct().Count()),
     ];
 
-    private static int Twice(int value) => value * 2;
+    internal static int Twice(int value) => value * 2;
 }

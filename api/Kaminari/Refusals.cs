@@ -17,7 +17,7 @@ internal enum RefusalKind
     /// <summary>The query ends in a value the engine does not work out: a fold by a function of the caller's (Aggregate).</summary>
     Terminal,
 
-    /// <summary>The query calls a method the compiler knows no plan for: one of the caller's own, or of a library.</summary>
+    /// <summary>The query calls a method the compiler knows no plan for, and the engine does not call: one of .NET's, or no static one, or of values it does not pass.</summary>
     Method,
 }
 
@@ -48,8 +48,8 @@ internal static class Refusals
         return methods.Length == 0
             ? Unrun(parts)
             : new(RefusalKind.Method,
-                $"The query cannot run: it calls {(methods.Length == 1 ? "a method" : "methods")} the engine has no operator for ({string.Join(", ", methods)}), and a method of the caller's or of a library is "
-                + $"never called on the rows unasked. Write it with operators of the query, or end the query before that step with AsEnumerable(). In the plan:\n- {string.Join("\n- ", parts)}\n{InMemory}",
+                $"The query cannot run: it calls {(methods.Length == 1 ? "a method" : "methods")} the engine has no operator for and does not call ({string.Join(", ", methods)}). Called on the rows are methods of "
+                + $"your own that take values of the row and give one: write a static method that does this, or end the query before that step with AsEnumerable(). In the plan:\n- {string.Join("\n- ", parts)}\n{InMemory}",
                 parts);
     }
 
@@ -90,7 +90,7 @@ internal static class Refusals
 
     public static QueryRefusedException Fold() =>
         new(RefusalKind.Terminal,
-            "The query cannot run: Aggregate folds the rows by a function of the caller's, one after another, and such a function is never called on the rows unasked. "
+            "The query cannot run: Aggregate folds the rows by a function of the caller's, one after another, which the engine does not do yet. "
             + "Sum, Min, Max, Count and Average run in the engine; to fold the rows in memory, end the query before it: AsEnumerable().Aggregate(...).",
             [nameof(Queryable.Aggregate)]);
 }

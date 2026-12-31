@@ -229,7 +229,7 @@ internal sealed partial class ExpressionBinder(List<string> unsupported)
             _ when Constant.Of(e) is { } constant => ConstantOf(constant, e),
             ScalarExpr.Conditional x => Conditional(x, node),
             ScalarExpr.Coalesce x when Lower(e) is not { } => Coalesce(x, node),
-            _ => Nested(e, node) ?? Checked(e, node) ?? Function(e, node) ?? Computed(e, node),
+            _ => Called(e, node) ?? Nested(e, node) ?? Checked(e, node) ?? Function(e, node) ?? Computed(e, node),
         };
         if (register != None)
         {

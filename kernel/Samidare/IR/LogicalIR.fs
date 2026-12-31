@@ -1361,9 +1361,36 @@ type ScalarFunction =
         | "series_get" -> ScalarFunction.SeriesGet
         | other -> ScalarFunction.Custom other
 
+/// What a parameter of a method the query calls is given.
+[<RequireQualifiedAccess>]
+type UserArgument =
+    /// The value of one of the call's inputs (ScalarExpr.Udf's args).
+    | Input of index: int
+    /// One value for every row.
+    | Value of value: obj
+
+/// A call of .NET on each row, which a backend makes its own way: by a callback, or by the method in a loop of its own.
+[<ReferenceEquality>]
+type UserCall =
+    {
+        Method: System.Reflection.MethodInfo
+        /// Whether `Method` is the caller's own, or of a library of theirs: not .NET's.
+        IsUsers: bool
+        /// What each parameter of `Method` is given (the first one what it is called on, where it is not static), where the call is one of a method of the caller's over the inputs as they are.
+        Arguments: UserArgument list option
+        /// The whole call, over a parameter for each of its inputs, in their order. (No lambda: the type of its delegate may not exist without dynamic code.)
+        Body: System.Linq.Expressions.Expression
+        Parameters: System.Linq.Expressions.ParameterExpression list
+        /// The type the result is stored as: an enum's numbers, a character's text.
+        ResultType: Type
+        /// Whether a last input, a boolean, says on which rows the call is reached: on the others it is not made, and gives null.
+        IsGuarded: bool
+    }
+
 /// Strongly-typed descriptor for managed UDF execution strategies
 [<RequireQualifiedAccess>]
 type UdfInvoker =
+    | Call of UserCall
     | SingleBatch of callback: obj * clrReturnType: Type
     | MultiBatch of callback: obj * clrReturnType: Type
     | GroupSingleBatch of callback: obj * clrReturnType: Type * returnsScalar: bool

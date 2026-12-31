@@ -31,6 +31,8 @@ internal sealed class EngineBackend : IQueryBackend
 
     public bool HasEnumType => false;
 
+    public bool CallsBack => false;
+
     public bool IsEngineType(Type declaring) => ClrTypeHelper.AreOfOneAssembly(declaring, typeof(EngineBackend));
 
     /// <summary>

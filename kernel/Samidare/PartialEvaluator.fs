@@ -433,6 +433,24 @@ module internal PartialEvaluator =
         finder.Visit expr |> ignore
         not reads
 
+    /// Whether an expression reads no parameters but `bound` and those of its own lambdas and blocks: it can be compiled over `bound`.
+    let internal readsNothingBut (bound: ParameterExpression list) (expr: Expression) : bool =
+        let known = System.Collections.Generic.HashSet<ParameterExpression>(bound)
+        let mutable reads = false
+        let finder =
+            { new ExpressionVisitor() with
+                override _.VisitLambda(l: Expression<'T>) =
+                    known.UnionWith l.Parameters
+                    base.VisitLambda l
+                override _.VisitBlock(b: BlockExpression) =
+                    known.UnionWith b.Variables
+                    base.VisitBlock b
+                override _.VisitParameter(p: ParameterExpression) =
+                    if not (known.Contains p) then reads <- true
+                    p :> Expression }
+        finder.Visit expr |> ignore
+        not reads
+
     /// Every part of an expression that reads no row (`0.125m * 1.5m`, `Enum.Parse<Level>("Mid")`) evaluated by .NET into a
     /// constant, as a query's own parts are before they reach the engine; a part that throws is left as it is. For a lone
     /// expression outside a query (a key selector, a merge condition), which no plan of the query folds.

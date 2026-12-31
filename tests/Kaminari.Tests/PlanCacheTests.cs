@@ -111,6 +111,7 @@ public sealed class PlanCacheTests
         public bool RepeatsSubplans => true;
         public bool GroupsFasterByNumbers => true;
         public bool HasEnumType => false;
+        public bool CallsBack => false;
         public bool IsEngineType(Type declaring) => s_engine.IsEngineType(declaring);
         public FSharpOption<ILogicalTableSource>? TryBindExternalSource(object value) => s_engine.TryBindExternalSource(value);
         public Exception CreatePushdownFailure(string stage, string expressionText, string unsupportedFeature) => s_engine.CreatePushdownFailure(stage, expressionText, unsupportedFeature);

@@ -79,8 +79,17 @@ record CityTotal(string City, decimal Total);
 * **A query runs in the engine as a whole, or not at all.** What the engine cannot run is refused with a
   `NotSupportedException` that names every part and the way out, before a row is read. There is no other engine behind
   it, and no step of a query is ever run over the rows in memory unasked: not a filter or a projection the compiler
-  cannot write for the engine, not a function of the caller's. Whoever wants a step run in memory ends the query before
-  it with `AsEnumerable()`.
+  cannot write for the engine. Whoever wants a step run in memory ends the query before it with `AsEnumerable()`.
+* **Methods of your own** are called by the engine, on the rows as it goes through them: `q.Where(s => s.Paid).Select(s => new { s.Id, Band = Planning.Band(s.Need) })`, in a filter, a key or an aggregate too. Its
+  result and what it is given of a row are one value each: a number, `bool`, `string`, `char`, `decimal`, a date or time, `Guid`, an enum, or one of them or null. Of a group it is given the values worked out: `Rate(g.Key, g.Sum(s => s.Need))`.
+  * What is the same for every row may be of any type: an argument (`Rate(table, s.Need)`), or the object it is called on (`tariff.Of(s.Weight)`). A method of the row itself (`s.Total()`), and one given a list or a record of the row, is refused with the reason: write a
+    static one, and pass it the columns it reads.
+  * It is called once for each row that is reached: not on rows a filter before it left out, nor in a branch of `&&`, `||`, `??` or `?:` that is not taken, nor where nothing reads what it gives. (Rows are gone through some thousands at a time: where a filter comes before a `First` or a `Take`, it is also called for rows behind the last one
+    taken.) **Several threads call it at the same time**, on one object too: one that changes its own fields must be made for that.
+  * Where a parameter without room for a null would be given one (the missing side of an outer join), it is not called and gives null.
+  * What it throws is the query's failure, as it is.
+  * For methods the project's code can name (`internal` or `public`, their type too) the source generator writes the call into the engine's loop. Any other, and one in a query written in F#, is called through a delegate: some nanoseconds more a row, at
+    most eight parameters, none of a struct's, and refused under Native AOT.
 * **The rows are not held.** `Query.ScanRows(rows)` and `AsQuery()` enumerate nothing. Each run enumerates the rows once for each time the query
   reads them (twice where it joins them with themselves, perhaps at the same time), on the engine's threads, a batch of
   rows as the engine asks for one; the enumerator is disposed when the run ends, also where it ends early. What the
@@ -210,8 +219,8 @@ record CityTotal(string City, decimal Total);
 * **Terminals**: the rows (`ToList`, `ToArray`, `foreach`), as the type the query makes them, and one value (`Count`, `Any`,
   `First`, `Last`, `ElementAt`, `Sum`, `Average`, `Min`, `MaxBy`, `Contains`, `SequenceEqual`, ...), which the engine works out;
   one known early (`Any`, `First`) ends the enumeration there. What has no value fails as LINQ to Objects does.
-  `SequenceEqual` compares the elements of both by their `Equals`, as they come. `Aggregate` is refused: it folds by a
-  function of the caller's. Elements asked for as a supertype of the rows (`Cast<object>()`, an interface) are the rows, read
+  `SequenceEqual` compares the elements of both by their `Equals`, as they come. `Aggregate` is refused: the engine does not
+  fold by a function yet. Elements asked for as a supertype of the rows (`Cast<object>()`, an interface) are the rows, read
   as the type they are.
 * **Groups and chunks**: the elements of a query may be groups (`GroupBy(..).ToList()`): the engine gives each key with a
   list of its rows, which is handed on as an `IGrouping`. All the rows are then in memory, as with LINQ to Objects; whoever

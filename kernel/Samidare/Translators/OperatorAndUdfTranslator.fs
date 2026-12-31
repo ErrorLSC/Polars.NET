@@ -596,6 +596,26 @@ module internal OperatorAndUdfTranslator =
                 | _ -> []
             if children.IsEmpty then [ a ] else children |> List.collect (udfInputs ctx)
 
+    /// What each parameter of a method is given: one of the call's inputs, or a value computed now; None where one is made of inputs within it, or has no value (a callback, which computes it for each row, fails then).
+    let private argumentsOf (ctx: TranslationContext) (inputs: Expression list) (arguments: Expression list) : UserArgument list option =
+        let given =
+            arguments
+            |> List.map (fun a ->
+                match inputs |> List.tryFindIndex (fun i -> Object.ReferenceEquals(i, a)) with
+                | Some index -> Some(UserArgument.Input index)
+                | None when PartialEvaluator.isClosed a && not (exprDependsOnContext ctx a) ->
+                    try Some(UserArgument.Value(PartialEvaluator.evaluateSubtree a)) with _ -> None
+                | None -> None)
+
+        if given |> List.forall Option.isSome then Some(List.choose id given) else None
+
+    /// An input as a call takes it: an enum as its number, where the backend has no type of enums (which a callback reads itself).
+    let private asStored (a: Expression) : Expression =
+        match ScalarExprOps.tryEnumUnderlyingType a.Type with
+        | Some underlying when not CompilationScope.Current.Backend.HasEnumType ->
+            Expression.Convert(a, (if a.Type.IsEnum then underlying else typedefof<Nullable<_>>.MakeGenericType underlying))
+        | _ -> a
+
     let internal tryTranslateUdfInvocation (eval: ScalarExprEvaluator) (ctx: TranslationContext) (expr: Expression) : ScalarExpr option =
         try
             if SamidareConfig.DisallowUdfPushdown || isNull expr || expr.Type = typeof<System.Void> then
@@ -645,12 +665,16 @@ module internal OperatorAndUdfTranslator =
                     // Every dependent argument must be translatable to a symbolic ScalarExpr
                     let translatedDependentArgs =
                         dependentArgs
-                        |> List.map (fun a ->
-                            match eval ctx a with
-                            | Some s -> Some(a, s)
-                            | None -> None)
+                        |> List.map (fun a -> eval ctx (asStored a) |> Option.map (fun s -> a, s))
 
-                    if translatedDependentArgs |> List.exists Option.isNone then
+                    if translatedDependentArgs.IsEmpty || translatedDependentArgs |> List.exists Option.isNone then
+                        // An object made of the row (the row itself, `x.Total()`) is no value to pass: say so, should the query be refused for it.
+                        let scope = CompilationScope.Current
+                        match dependentArgs |> List.tryFind (fun a -> a :? ParameterExpression && not (ClrTypeHelper.IsScalarType a.Type)), methodInfoOpt with
+                        | Some row, Some m when not scope.Backend.CallsBack && scope.FallbackReason.IsNone && isUsersMethod m ->
+                            scope.FallbackReason <-
+                                Some $"'{m.Name}' is called on a {ClrTypeHelper.NameOf row.Type} of each row, which the engine does not make: write a static method, and pass it the columns it reads"
+                        | _ -> ()
                         None
                     else
                         // An enum result (plain, Nullable or F# option) leaves the UDF as its underlying value;
@@ -669,22 +693,12 @@ module internal OperatorAndUdfTranslator =
                             None
                         else
                             let expr = listed expr
-                            let udfReturnType, toUdfResult =
+                            let udfReturnType =
                                 match enumUnderlying with
-                                | Some underlying ->
-                                    let returnType =
-                                        if expr.Type.IsEnum then underlying
-                                        else typedefof<Nullable<_>>.MakeGenericType underlying
-                                    let struct (_, optionalKind) = ClrTypeHelper.GetOptionalInfo expr.Type
-                                    returnType,
-                                    (fun (v: obj) ->
-                                        match ClrTypeHelper.UnwrapOptionalValue(v, optionalKind) with
-                                        | null -> null
-                                        | payload -> Convert.ChangeType(payload, underlying))
+                                | Some underlying -> if expr.Type.IsEnum then underlying else typedefof<Nullable<_>>.MakeGenericType underlying
                                 // A char travels as a one-character string.
-                                | None when expr.Type = typeof<char> || expr.Type = typeof<Nullable<char>> ->
-                                    typeof<string>, (fun (v: obj) -> if isNull v then null else box (string (v :?> char)))
-                                | None -> expr.Type, id
+                                | None when expr.Type = typeof<char> || expr.Type = typeof<Nullable<char>> -> typeof<string>
+                                | None -> expr.Type
 
                             let wrapResult (udf: ScalarExpr) =
                                 match ScalarExprOps.tryEnumMapping expr.Type with
@@ -695,49 +709,27 @@ module internal OperatorAndUdfTranslator =
                                 (LogicalTypes.tryOfClrType udfReturnType)
                                 |> Option.defaultValue LogicalType.Unknown
                             let dynArgs = translatedDependentArgs |> List.choose id
-                            let dynCount = dynArgs.Length
+                            let guard = currentUdfGuard ctx
+                            let parameters = dynArgs |> List.map (fun (a, _) -> Expression.Parameter a.Type)
+                            let body = replaceSubtrees (List.map2 (fun (a, _) (p: ParameterExpression) -> a, p :> Expression) dynArgs parameters) expr
 
-                            match currentUdfGuard ctx with
-                            // Under a guard (short-circuit evaluation), the guard is one more input: a row where it
-                            // is not true skips the user function and yields null, which the guarding `&&` / `||`
-                            // / `?:` / `??` discards.
-                            | Some guard when dynCount > 0 ->
-                                let userFunc = compileMultiArgUdfDelegate dynArgs expr
-                                let resultFunc =
-                                    Func<obj array, obj>(fun xs ->
-                                        match xs.[dynCount] with
-                                        | :? bool as reached when reached -> toUdfResult (userFunc.Invoke xs)
-                                        | _ -> null)
-                                let inputTypes = (dynArgs |> List.map (fun (a, _) -> a.Type)) @ [ typeof<bool> ] |> List.toArray
-                                let arrowCallback = ArrowUdfBatchAdapter.CreateMulti(resultFunc, inputTypes, udfReturnType)
-                                let scalarArgs = (dynArgs |> List.map snd) @ [ guard ]
+                            // (One that reads the row of a query around this one is none that can be made over these inputs.)
+                            if not (PartialEvaluator.readsNothingBut parameters body) then None else
 
-                                ArrowUdfBatchAdapter.WarnUdfDetected(methodName, expr.ToString())
-                                CompilationScope.Current.RecordUdf($"{methodName}: {expr}")
-                                Some(wrapResult (ScalarExpr.Udf(methodName, scalarArgs, retPlType, UdfInvoker.MultiBatch(box arrowCallback, udfReturnType))))
+                            let call =
+                                { Method = Option.toObj methodInfoOpt
+                                  IsUsers = methodInfoOpt |> Option.exists isUsersMethod
+                                  Arguments = methodInfoOpt |> Option.filter isUsersMethod |> Option.bind (fun _ -> argumentsOf ctx dependentArgs rawArgs)
+                                  Body = body
+                                  Parameters = parameters
+                                  ResultType = udfReturnType
+                                  // Under a guard (short-circuit evaluation), the guard is one more input: a row where it is
+                                  // not true skips the user function and yields null, which the guarding `&&` / `||` / `?:` /
+                                  // `??` discards.
+                                  IsGuarded = guard.IsSome }
 
-                            | _ ->
-                            if dynCount = 1 then
-                                let argExpr, scalarArg = dynArgs.[0]
-                                let userFunc = compileSingleArgUdfDelegate argExpr expr
-                                let resultFunc = Func<obj, obj>(fun x -> toUdfResult (userFunc.Invoke x))
-                                let arrowCallback = ArrowUdfBatchAdapter.CreateSingle(resultFunc, argExpr.Type, udfReturnType)
-                                ArrowUdfBatchAdapter.WarnUdfDetected(methodName, expr.ToString())
-                                CompilationScope.Current.RecordUdf($"{methodName}: {expr}")
-                                Some(wrapResult (ScalarExpr.Udf(methodName, [ scalarArg ], retPlType, UdfInvoker.SingleBatch(box arrowCallback, udfReturnType))))
-
-                            elif dynCount > 1 then
-                                let userFunc = compileMultiArgUdfDelegate dynArgs expr
-                                let resultFunc = Func<obj array, obj>(fun xs -> toUdfResult (userFunc.Invoke xs))
-                                let inputTypes = dynArgs |> List.map (fun (a, _) -> a.Type) |> List.toArray
-                                let arrowCallback = ArrowUdfBatchAdapter.CreateMulti(resultFunc, inputTypes, udfReturnType)
-                                let scalarArgs = dynArgs |> List.map snd
-
-                                ArrowUdfBatchAdapter.WarnUdfDetected(methodName, expr.ToString())
-                                CompilationScope.Current.RecordUdf($"{methodName}: {expr}")
-                                Some(wrapResult (ScalarExpr.Udf(methodName, scalarArgs, retPlType, UdfInvoker.MultiBatch(box arrowCallback, udfReturnType))))
-                            else
-                                None
+                            CompilationScope.Current.RecordCall(methodName, expr.ToString(), $"{methodName}: {expr}")
+                            Some(wrapResult (ScalarExpr.Udf(methodName, (dynArgs |> List.map snd) @ Option.toList guard, retPlType, UdfInvoker.Call call)))
         with
         | :? InvalidQueryArgumentException -> reraise ()
         // Building the expression tree of the UDF delegate or compiling it.

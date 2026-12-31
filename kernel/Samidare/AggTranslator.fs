@@ -848,8 +848,7 @@ module AggTranslator =
                             let returnsScalar = isScalarLikeResultType expr.Type || not (typeof<Apache.Arrow.IArrowArray>.IsAssignableFrom expr.Type)
                             let expr = OperatorAndUdfTranslator.listed expr
 
-                            ArrowUdfBatchAdapter.WarnUdfDetected(methodName, expr.ToString())
-                            CompilationScope.Current.RecordUdf($"{methodName}: {expr}")
+                            CompilationScope.Current.RecordCall(methodName, expr.ToString(), $"{methodName}: {expr}")
 
                             // The engine calls the callback with empty inputs over no groups (a query of no rows), to learn the output.
                             // Only a group of GroupBy is never empty, not the sequence of a GroupJoin.

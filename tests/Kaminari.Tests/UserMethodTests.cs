@@ -1,0 +1,89 @@
+using Kaminari.Linq;
+using static Kaminari.Tests.UserMethods;
+
+namespace Kaminari.Tests;
+
+/// <summary>Methods of the caller's called on the rows of a query: what they give is what LINQ to Objects has of the same query, through a delegate (<see cref="UserMethods"/>).</summary>
+public sealed class UserMethodTests
+{
+    public static TheoryData<string> Names => new([.. Queries.Concat(ThroughDelegates).Select(static q => q.Name)]);
+
+    [Theory]
+    [MemberData(nameof(Names))]
+    public void AreCalled_AsLinqToObjectsCallsThem(string name)
+    {
+        Func<IQueryable<Item>, IQueryable<object?>> query = Queries.Concat(ThroughDelegates).Single(q => q.Name == name).Query;
+        Assert.Equal(query(Items.AsQueryable()).ToList(), query(Items.AsQuery()).ToList());
+    }
+
+    /// <summary>A value that a parameter has no room for is none: the method is not called, and gives null.</summary>
+    [Fact]
+    public void ANull_ForAParameterWithoutOne_IsNull()
+    {
+        (int Id, double? P)[] rows = [.. Items.AsQuery().GroupJoin(Items.AsQuery().Where(static y => y.Id % 2 == 0), static x => x.Id, static y => y.Id, static (x, ys) => new { x, ys })
+            .SelectMany(static p => p.ys.DefaultIfEmpty(), static (p, y) => new { p.x.Id, P = (double?)Open.Taxed(y!.Price) }).ToList().Select(static r => (r.Id, r.P))];
+        Assert.Equal(Items.Length, rows.Length);
+        Assert.All(rows, static r => Assert.Equal(r.Id % 2 == 0 ? Open.Taxed(r.Id * 0.75) : null, r.P));
+    }
+
+    /// <summary>What a method throws is the query's failure as it is: that of the first row.</summary>
+    [Fact]
+    public void WhatItThrows_ComesOut_OfTheFirstRow()
+    {
+        Assert.Equal("no stock at all", Assert.Throws<InvalidOperationException>(() => Items.AsQuery().Select(static x => Open.PerUnit(x.Price, x.Id % 3)).ToList()).Message);
+        Assert.Equal("item 17", Assert.Throws<ArgumentException>(() => Items.AsQuery().Select(static x => Fails(x.Id)).ToList()).Message);
+        // A row behind the last one taken fails nothing.
+        Assert.Equal(10, Items.AsQuery().Select(static x => Fails(x.Id)).Take(10).ToList().Count);
+        Assert.Equal(0, Items.AsQuery().Select(static x => Fails(x.Id)).First());
+        // An item that is not reached fails nothing.
+        Assert.Equal(Items.Select(static x => x.Tags.Any(static t => t == "t0" || FailsOf(t))), Items.AsQuery().Select(static x => x.Tags.Any(t => t == "t0" || FailsOf(t))).ToList());
+        Assert.Throws<ArgumentException>(() => Items.AsQuery().Select(static x => x.Tags.Any(t => FailsOf(t))).ToList());
+    }
+
+    internal static int Fails(int id) => id % 1000 >= 17 ? throw new ArgumentException($"item {id}") : id;
+
+    internal static bool FailsOf(string tag) => tag == "t1" ? throw new ArgumentException(tag) : false;
+
+    /// <summary>A method is called once for each row the query takes, on none left out.</summary>
+    [Fact]
+    public void IsCalled_ForTheRowsTakenAlone()
+    {
+        s_calls = 0;
+        Assert.Equal(1250, Items.AsQuery().Where(static x => x.Id % 4 == 0).Select(static x => Counted(x.Id)).ToList().Count);
+        Assert.Equal(1250, s_calls);
+        // Not where nothing reads what it gives.
+        s_calls = 0;
+        Assert.Equal(5000, Items.AsQuery().Select(static x => new { x.Id, C = Counted(x.Id) }).Select(static r => r.Id).ToList().Count);
+        Assert.Equal(0, s_calls);
+    }
+
+    private static int s_calls;
+
+    internal static int Counted(int id)
+    {
+        Interlocked.Increment(ref s_calls);
+        return id;
+    }
+
+    internal static double Summed(double[] prices) => prices.Sum();
+
+    /// <summary>What is not called is refused before a row is read, with the reason.</summary>
+    [Fact]
+    public void WhatIsNotCalled_IsRefusedByName()
+    {
+        Assert.Contains("write a static method, and pass it the columns", Message(static q => q.Select(static x => x.Total())), StringComparison.Ordinal);
+        Assert.Contains("'prices' is a Double[]", Message(static q => q.Select(static x => Summed(new[] { x.Price, x.Cost > 3 ? 1 : 2 }))), StringComparison.Ordinal);
+        Assert.Contains("9 parameters", Message(Refused), StringComparison.Ordinal);
+        Limit limit = new(3);
+        Assert.Contains("a method of a struct", Message(q => q.Select(x => limit.Cut(x.Price))), StringComparison.Ordinal);
+
+        static string Message(Func<IQueryable<Item>, IQueryable<double>> query) => Assert.Throws<QueryRefusedException>(() => query(Items.AsQuery()).ToList()).Message;
+    }
+
+    [Fact]
+    public void OnNoObject_FailsAsAnywhere()
+    {
+        Tariff? none = null;
+        Assert.Throws<NullReferenceException>(() => Items.AsQuery().Select(x => none!.Of(x.Price)).ToList());
+    }
+}

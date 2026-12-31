@@ -35,6 +35,8 @@ type IBackendCapabilities =
     /// Whether the backend has a type of its own for enums (LogicalType.Enum), whose values are in the order of its categories. For
     /// one that has not, an enum the query makes is its member's name, as those of a column of names are (EnumResolution).
     abstract HasEnumType: bool
+    /// Whether .NET code in a plan is called back from native code, row by row: the user is then warned of it.
+    abstract CallsBack: bool
     /// Whether the type is of the backend's own library, whose methods are never user-defined functions.
     abstract IsEngineType: declaring: System.Type -> bool
 
@@ -138,6 +140,13 @@ type internal CompilationScope private (backend: IQueryBackend, enclosing: Compi
     member _.RecordUdf(description: string) =
         if not (udfs.Contains description) then
             udfs.Add description
+
+    /// Records .NET code called on each row, `text` of the method `name`, and warns of it where that is a callback.
+    member this.RecordCall(name: string, text: string, description: string) =
+        if backend.CallsBack then
+            Kaminari.Sazanami.Data.Udf.ArrowUdfBatchAdapter.WarnUdfDetected(name, text)
+
+        this.RecordUdf description
 
     /// Takes the diagnostics of a compilation nested in this one; its fallback reason, when it has one,
     /// is the more specific.

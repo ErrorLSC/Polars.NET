@@ -1,0 +1,149 @@
+namespace Kaminari.Tests;
+
+/// <summary>
+/// Queries that call methods of the caller's on their rows: compared with LINQ to Objects through delegates by Kaminari.Tests, which has no generated code, and through generated
+/// code, under the JIT and Native AOT, by Kaminari.Aot.Tests.
+/// </summary>
+internal static class UserMethods
+{
+    public enum Grade : byte { Low = 1, High = 7 }
+
+    public sealed record Item(
+        int Id, double Price, int? Stock, string Name, string? Note, bool IsOpen, decimal Cost, DateTime At, DateOnly Day, TimeOnly Clock, TimeSpan Took, DateTimeOffset Seen, Guid Key, char Letter, Grade Grade,
+        Grade? Maybe, long Big, float Rate, short Small, byte Tiny, double? Weight, string[] Tags)
+    {
+        public double Total() => Price * Id;
+    }
+
+    // (More than a block of rows, and texts longer than a view holds in place.)
+    internal static readonly Item[] Items =
+    [
+        .. Enumerable.Range(0, 5000).Select(static i => new Item(
+            i, i * 0.75, i % 3 == 0 ? null : i, i % 5 == 0 ? "" : $"item {i % 40} of a longer name é漢", i % 4 == 0 ? null : $"n{i % 7}", i % 2 == 0, i * 1.25m, new DateTime(2024, 1, 1).AddMinutes(i * 37), new DateOnly(1969, 12, 1).AddDays(i),
+            new TimeOnly(i % 24, i % 60, i % 60), TimeSpan.FromSeconds(i - 2000), new DateTimeOffset(2024, 3, 1, 0, 0, 0, TimeSpan.Zero).AddHours(i), new Guid(i, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11), (char)('a' + i % 26), i % 2 == 0 ? Grade.Low : Grade.High,
+            i % 3 == 0 ? null : Grade.High, i * 10_000_000_000L, i * 0.5f, (short)(i % 300), (byte)i, i % 6 == 0 ? null : i / 3.0, [.. Enumerable.Range(0, i % 4).Select(t => $"t{t}")])),
+    ];
+
+    /// <summary>Methods generated code can name.</summary>
+    internal static class Open
+    {
+        public static double Taxed(double price) => price * 1.1 + 1;
+        public static string Band(double price) => price > 1000 ? "a band with a longer name" : price > 10 ? "mid" : "low";
+        public static int? Halved(int? stock) => stock is { } s && s % 2 == 0 ? s / 2 : null;
+        public static string? Joined(string name, string? note) => note is null ? null : $"{name}/{note}";
+        public static bool IsDear(double price, decimal cost) => price * 2 > (double)cost + 100;
+        public static decimal Rounded(decimal cost, int places) => Math.Round(cost / 3, places);
+        public static DateTime Later(DateTime at, TimeSpan took) => at + took;
+        public static DateOnly NextMonth(DateOnly day) => day.AddMonths(1);
+        public static TimeOnly Noon(TimeOnly clock) => clock.AddHours(12);
+        public static TimeSpan Twice(TimeSpan took) => took * 2;
+        public static DateTimeOffset Tomorrow(DateTimeOffset seen) => seen.AddDays(1);
+        public static Guid Turned(Guid key) => new([.. key.ToByteArray().Reverse()]);
+        public static char Upper(char letter) => char.ToUpperInvariant(letter);
+        public static Grade Other(Grade grade) => grade == Grade.Low ? Grade.High : Grade.Low;
+        public static Grade? OtherOrNull(Grade? grade) => grade is null ? Grade.Low : null;
+        public static long Mixed(long big, float rate, short small, byte tiny) => big + (long)rate + small + tiny;
+        public static double Weighed(double? weight, double otherwise) => weight ?? otherwise;
+        public static double Nine(int a, double b, int c, double d, int e, double f, int g, double h, int i) => a + b * c + d * e + f * g + h * i;
+        public static T Same<T>(T value) => value;
+        public static double PerUnit(double price, int stock) => stock == 0 ? throw new InvalidOperationException("no stock at all") : price / stock;
+        public static int Digits(string text) => text.Count(char.IsAsciiDigit);
+    }
+
+    // Not to be named by generated code: called through a delegate.
+    private static class Hidden
+    {
+        public static double Taxed(double price) => price * 1.1 + 1;
+        public static string? Joined(string name, string? note) => note is null ? null : $"{name}/{note}";
+        public static int? Halved(int? stock) => stock is { } s && s % 2 == 0 ? s / 2 : null;
+        public static Grade? OtherOrNull(Grade? grade) => grade is null ? Grade.Low : null;
+        public static decimal Third(decimal a, int b, string c, bool d, DateOnly e, char f, long g, double h) => Math.Round(a / 3 + b + c.Length + (d ? 1 : 0) + e.Day + f + g % 10 + (int)h, 4);
+        public static double Nine(int a, double b, int c, double d, int e, double f, int g, double h, int i) => a + b;
+    }
+
+    public interface IPricing
+    {
+        double Of(double price);
+    }
+
+    public class Tariff(double by) : IPricing
+    {
+        public double Of(double price) => price * by;
+        public virtual double Scaled(double price, int stock) => price * by / (stock + 1);
+    }
+
+    public sealed class Doubled() : Tariff(2)
+    {
+        public override double Scaled(double price, int stock) => -price;
+    }
+
+    public readonly struct Limit(double most)
+    {
+        public double Cut(double price) => Math.Min(price, most);
+    }
+
+    internal static double Looked(double[] steps, double price) => steps.Count(s => s < price);
+
+    internal static double PerPiece(int shop, double sum, long pieces) => shop + sum / pieces;
+
+    private static readonly Tariff s_tariff = new(1.5);
+    private static readonly IPricing s_pricing = new Doubled();
+    private static readonly Doubled s_doubled = new();
+    private static readonly double[] s_steps = [10, 100, 1000];
+
+    public static readonly (string Name, Func<IQueryable<Item>, IQueryable<object?>> Query)[] Queries =
+    [
+        ("of an object around", static q => { Tariff around = new(3); return q.Select(x => new { A = around.Of(x.Price), B = s_tariff.Scaled(x.Price, x.Id) }); }),
+        ("of an interface, an override", static q => q.Select(static x => new { A = s_pricing.Of(x.Price), B = s_doubled.Scaled(x.Price, 3), C = ((Tariff)s_doubled).Scaled(x.Price, 3) })),
+        ("an object as an argument", static q => q.Select(static x => new { A = Looked(s_steps, x.Price) })),
+        ("of a group's values", static q => q.GroupBy(static x => x.Id % 7).Select(static g => new { g.Key, P = PerPiece(g.Key, g.Sum(x => x.Price), g.LongCount()) }).OrderBy(static r => r.Key)),
+        ("of a group's values, tested", static q => q.GroupBy(static x => x.Id % 7).Where(static g => Open.Band(g.Sum(x => x.Price)) != "low" && Open.Taxed(g.Key) > 3).Select(static g => new { g.Key, T = s_tariff.Of(g.Max(x => x.Price)) }).OrderBy(static r => r.Key)),
+        ("double", static q => q.Select(static x => (object?)Open.Taxed(x.Price))),
+        ("text of a number", static q => q.Select(static x => new { x.Id, B = Open.Band(x.Price) })),
+        ("int or null", static q => q.Select(static x => new { x.Id, H = Open.Halved(x.Stock) })),
+        ("texts, one or null", static q => q.Select(static x => new { x.Id, J = Open.Joined(x.Name, x.Note) })),
+        ("a filter", static q => q.Where(static x => Open.IsDear(x.Price, x.Cost)).Select(static x => new { x.Id })),
+        ("decimal, a constant", static q => q.Select(static x => new { x.Id, R = Open.Rounded(x.Cost, 3) })),
+        ("dates and times", static q => q.Select(static x => new { A = Open.Later(x.At, x.Took), B = Open.NextMonth(x.Day), C = Open.Noon(x.Clock), D = Open.Twice(x.Took), E = Open.Tomorrow(x.Seen) })),
+        ("a Guid and a character", static q => q.Select(static x => new { A = Open.Turned(x.Key), B = Open.Upper(x.Letter) })),
+        ("enums", static q => q.Select(static x => new { A = Open.Other(x.Grade), B = Open.OtherOrNull(x.Maybe) })),
+        ("an enum of another", static q => q.Where(static x => Open.Other(x.Grade) == Grade.High).Select(static x => new { x.Id })),
+        ("numbers of several widths", static q => q.Select(static x => new { A = Open.Mixed(x.Big, x.Rate, x.Small, x.Tiny) })),
+        ("a widened argument", static q => q.Select(static x => new { A = Open.Taxed(x.Id) })),
+        ("double or null", static q => q.Select(static x => new { A = Open.Weighed(x.Weight, -1) })),
+        ("generic", static q => q.Select(static x => new { A = Open.Same(x.Name), B = Open.Same(x.Id) })),
+        ("an extension", static q => q.Select(static x => new { A = x.Price.Extended(4) })),
+        ("within one another", static q => q.Select(static x => new { A = Open.Band(Open.Taxed(x.Price) * 2) })),
+        ("a test before", static q => q.Select(static x => new { x.Id, P = x.Id % 3 != 0 && x.Id > 0 ? Open.PerUnit(x.Price, x.Id % 3) : -1 })),
+        ("&& before", static q => q.Where(static x => x.Id % 3 != 0 && Open.PerUnit(x.Price, x.Id % 3) > 100).Select(static x => new { x.Id })),
+        ("a filter before", static q => q.Where(static x => x.Id % 3 != 0).Select(static x => new { P = Open.PerUnit(x.Price, x.Id % 3) })),
+        ("a query expression", static q => from x in q let b = Open.Band(x.Price) where b != "mid" orderby x.Id descending select new { x.Id, b }),
+        ("a key", static q => q.GroupBy(static x => Open.Band(x.Price)).Select(static g => new { g.Key, N = g.Count(), S = g.Sum(x => x.Id) }).OrderBy(static r => r.N)),
+        ("in an aggregate", static q => q.GroupBy(static x => x.Id % 7).Select(static g => new { g.Key, S = g.Sum(x => Open.Halved(x.Stock)) }).OrderBy(static r => r.Key)),
+        ("an order", static q => q.OrderByDescending(static x => Open.Digits(x.Name)).ThenBy(static x => x.Id).Select(static x => new { x.Id })),
+        ("the first rows", static q => q.OrderBy(static x => x.Id).Select(static x => new { A = Open.Taxed(x.Price) }).Take(10)),
+        ("a list's items", static q => q.Select(static x => new { x.Id, N = x.Tags.Count(t => Open.Digits(t) == 1 && Open.Same(t) != "t1") })),
+    ];
+
+    /// <summary>Run by generated code alone: more parameters than a method called through a delegate may have, and the method of a struct.</summary>
+    public static readonly (string Name, Func<IQueryable<Item>, IQueryable<object?>> Query)[] OfGeneratedCode =
+    [
+        ("of a struct", static q => { Limit limit = new(500); return q.Select(x => new { A = limit.Cut(x.Price) }); }),
+        ("nine parameters", static q => q.Select(static x => new { A = Open.Nine(x.Id, x.Price, x.Id, x.Price, 3, x.Price, x.Id, 0.5, x.Tiny) })),
+    ];
+
+    /// <summary>Of methods generated code cannot name: refused without dynamic code.</summary>
+    public static readonly (string Name, Func<IQueryable<Item>, IQueryable<object?>> Query)[] ThroughDelegates =
+    [
+        ("a delegate", static q => q.Select(static x => new { A = Hidden.Taxed(x.Price), B = Hidden.Joined(x.Name, x.Note), C = Hidden.Halved(x.Stock), D = Hidden.OtherOrNull(x.Maybe) })),
+        ("a delegate of eight", static q => q.Select(static x => new { A = Hidden.Third(x.Cost, x.Id, x.Name, x.IsOpen, x.Day, x.Letter, x.Big, x.Price) })),
+    ];
+
+    /// <summary>A method that code cannot name, with nine parameters.</summary>
+    public static IQueryable<double> Refused(IQueryable<Item> items) => items.Select(static x => Hidden.Nine(x.Id, x.Price, x.Id, x.Price, x.Id, x.Price, x.Id, x.Price, x.Id));
+}
+
+internal static class UserExtensions
+{
+    public static double Extended(this double price, int by) => price + by;
+}

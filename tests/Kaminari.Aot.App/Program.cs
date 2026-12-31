@@ -49,6 +49,22 @@ Order[] orders =
 
 Check("no dynamic code", () => Same(false, RuntimeFeature.IsDynamicCodeSupported));
 Check("rows", () => SameRows(trades, InMemory(trades)));
+Check("a method generated code cannot name", () =>
+{
+    foreach (var (name, query) in Kaminari.Tests.UserMethods.ThroughDelegates)
+    {
+        string why = "";
+        try
+        {
+            query(Kaminari.Tests.UserMethods.Items.AsQuery()).ToList();
+        }
+        catch (NotSupportedException e)
+        {
+            why = e.Message;
+        }
+        if (!why.Contains("no code was generated for it", StringComparison.Ordinal)) throw new InvalidDataException($"{name}: {why}");
+    }
+});
 Check("nested rows", () => Same(Text(orders), Text(InMemory(orders))));
 Check("init-only, private and required members", () =>
 {

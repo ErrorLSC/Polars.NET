@@ -90,6 +90,7 @@ internal static class SqlPlans
         public bool RepeatsSubplans => true;
         public bool GroupsFasterByNumbers => true;
         public bool HasEnumType => false;
+        public bool CallsBack => false;
         public bool IsEngineType(Type declaring) => false;
         public FSharpOption<ILogicalTableSource>? TryBindExternalSource(object value) => null;
         public Exception CreatePushdownFailure(string stage, string expressionText, string unsupportedFeature) => new NotSupportedException(unsupportedFeature);

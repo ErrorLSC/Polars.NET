@@ -4,6 +4,7 @@
 #pragma warning disable IL2026, IL2060, IL2067, IL2070, IL2072, IL2075, IL2080, IL2087, IL2090, IL2091, IL3050, IL3051
 
 using System.Collections;
+using System.Linq.Expressions;
 using System.Reflection;
 using System.Runtime.ExceptionServices;
 using Apache.Arrow;
@@ -729,6 +730,8 @@ internal static class PolarsScalarLowerer
     {
         switch (invoker)
         {
+            case UdfInvoker.Call { Item: var call }:
+                return LowerCall(args, call);
             case UdfInvoker.SingleBatch s:
                 return PolarsWrapper.Map(args[0], (Func<IArrowArray, IArrowArray>)s.callback, NativeDataTypeResolver.GetDataTypeHandle(s.clrReturnType));
             case UdfInvoker.MultiBatch m:
@@ -746,6 +749,36 @@ internal static class PolarsScalarLowerer
             default:
                 throw new ArgumentOutOfRangeException(nameof(invoker));
         }
+    }
+
+    // A call of .NET on each row: a callback over the batches of its inputs.
+    private static ExprHandle LowerCall(ExprHandle[] args, UserCall call)
+    {
+        Type[] types = [.. call.Parameters.Select(static p => p.Type)];
+        DataTypeHandle result = NativeDataTypeResolver.GetDataTypeHandle(call.ResultType);
+        if (types is [var only] && !call.IsGuarded)
+        {
+            ParameterExpression value = Expression.Parameter(typeof(object));
+            Func<object?, object?> one = Expression.Lambda<Func<object?, object?>>(Over([value]), value).Compile();
+            return PolarsWrapper.Map(args[0], ArrowUdfBatchAdapter.CreateSingle(x => Stored(one(x)), only, call.ResultType), result);
+        }
+        ParameterExpression row = Expression.Parameter(typeof(object[]));
+        Func<object?[], object?> method = Expression.Lambda<Func<object?[], object?>>(Over([.. types.Select((_, i) => Expression.ArrayIndex(row, Expression.Constant(i)))]), row).Compile();
+        return PolarsWrapper.MapMany(args[0], args[1..], call.IsGuarded
+            ? ArrowUdfBatchAdapter.CreateMulti(xs => xs[types.Length] is true ? Stored(method(xs)) : null, [.. types, typeof(bool)], call.ResultType)
+            : ArrowUdfBatchAdapter.CreateMulti(xs => Stored(method(xs)), types, call.ResultType), result);
+
+        // The call with its parameters taken out of boxes, its result put in one.
+        Expression Over(Expression[] values) => Expression.Block(call.Parameters,
+            [.. call.Parameters.Zip(values, static (p, value) => Expression.Assign(p, Expression.Convert(value, p.Type))), Expression.Convert(call.Body, typeof(object))]);
+
+        // A boxed enum as its number, a character as its text.
+        object? Stored(object? given) => given switch
+        {
+            Enum e => Convert.ChangeType(e, ClrTypeHelper.UnwrapCoreType(call.ResultType), System.Globalization.CultureInfo.InvariantCulture),
+            char c when call.ResultType == typeof(string) => c.ToString(),
+            _ => given,
+        };
     }
 
     private static string? StringLiteral(ScalarExpr e) => e is ScalarExpr.Literal { value: LiteralValue.String s } ? s.Item : null;
