@@ -22,8 +22,8 @@ namespace Kaminari.Inazuma.Execution;
 /// </summary>
 internal static class HeldValues
 {
-    /// <summary>The bytes: four fifths of what .NET takes for a full machine or container (nine tenths of it), and 256 MiB at least.</summary>
-    public static long MostBytes { get; set; } = Math.Max(256L << 20, GC.GetGCMemoryInfo().HighMemoryLoadThresholdBytes / 5 * 4);
+    /// <summary>The bytes: what .NET says a process may use (three quarters of the machine's memory, or of its container's), and 256 MiB at least.</summary>
+    public static long MostBytes { get; set; } = Math.Max(256L << 20, GC.GetGCMemoryInfo().TotalAvailableMemoryBytes);
 
     /// <exception cref="NotSupportedException">The data hold more.</exception>
     public static void Check(ScalarExpr shown, long values)

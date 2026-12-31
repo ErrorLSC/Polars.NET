@@ -99,7 +99,7 @@ internal sealed class RecursiveBatchSource : IBatchSource
         private readonly BlockAppender _small; // rows to give, put together of rounds of few
         private readonly Queue<RecordBatch> _ready = [];
         private readonly EngineOptions _options, _alone;
-        private readonly long _most = HeldValues.MostBytes;
+        private readonly long _most = Math.Min(HeldValues.MostBytes, Math.Max(256L << 20, GC.GetGCMemoryInfo().TotalAvailableMemoryBytes / 2)); // (one without an end is not to fill the machine first)
         private readonly long _heap = GC.GetGCMemoryInfo().HeapSizeBytes; // what was there before is no one's here
         private List<RecordBatch> _found = []; // by the round at work
         private IBatchStream? _run; // the round at work, the seed the first
