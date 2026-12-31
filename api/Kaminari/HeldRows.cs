@@ -1,0 +1,164 @@
+using Apache.Arrow;
+using Kaminari.Inazuma;
+using Kaminari.Sazanami.Arrow.Builders;
+using Kaminari.Sazanami.Arrow.Compute;
+using Kaminari.Sazanami.Arrow.TypeSystem;
+
+namespace Kaminari;
+
+/// <summary>
+/// The rows a frame holds: batches that several frames may share, freed when the last of them is disposed and no query reads them any more. Each frame has one of these of its own
+/// (<see cref="Share"/>); it is of no use once disposed, whoever else holds the rows. Of rows nobody disposes each buffer is freed by its own finalizer.
+/// </summary>
+internal sealed class HeldRows : IDisposable
+{
+    private readonly SharedBatches _batches;
+    private bool _disposed;
+
+    /// <param name="schema">The columns.</param>
+    /// <param name="batches">The rows, taken over; none of the batches is empty.</param>
+    public HeldRows(Schema schema, RecordBatch[] batches) : this(schema, new SharedBatches(batches))
+    {
+    }
+
+    private HeldRows(Schema schema, SharedBatches batches)
+    {
+        (Schema, _batches) = (schema, batches);
+        Table = new("frame", schema, batches.All, hold: Hold);
+    }
+
+    public Schema Schema { get; }
+
+    /// <summary>How many rows there are; known after the disposal too.</summary>
+    public long Count => _batches.Starts[^1];
+
+    /// <summary>The rows as a table of the engine's: a run holds them until it ends.</summary>
+    public MemoryBatchSource Table { get; }
+
+    /// <summary>The same of rows that are one value each, for LINQ, which knows them by no name of theirs (<see cref="ValueNames"/>).</summary>
+    public MemoryBatchSource ValueTable() =>
+        new("frame", new Schema([ArrowFields.Renamed(Schema.FieldsList[0], ValueNames.None)], null), _batches.All, hold: Hold) { ValueName = Schema.FieldsList[0].Name };
+
+    /// <summary>What a stream of batches gives, gathered (<see cref="BatchCollector"/>); without <paramref name="async"/> the task is done when it returns.</summary>
+    /// <param name="stream">The rows, disposed here.</param>
+    /// <param name="shaped">The columns the frame is to have of each batch, which it takes over; null: as they are.</param>
+    /// <param name="async">Whether to await the sources.</param>
+    /// <param name="cancellationToken">Gives up.</param>
+    public static async ValueTask<RecordBatch[]> GatherAsync(IBatchStream stream, Func<RecordBatch, RecordBatch>? shaped, bool async, CancellationToken cancellationToken)
+    {
+        using BatchCollector rows = new();
+        using (stream)
+        {
+            while (await stream.ReadAsync(async, cancellationToken).ConfigureAwait(false) is { } batch) rows.Add(shaped is null ? batch : shaped(batch));
+        }
+        return rows.Take();
+    }
+
+    /// <summary>The same rows for another frame.</summary>
+    /// <exception cref="ObjectDisposedException">This one was disposed.</exception>
+    public HeldRows Share()
+    {
+        Hold(); // the other's to let go
+        return new(Schema, _batches);
+    }
+
+    /// <summary>Keeps the rows until what it gives is disposed.</summary>
+    /// <exception cref="ObjectDisposedException">The frame was disposed.</exception>
+    public IDisposable Hold() => !Volatile.Read(ref _disposed) && _batches.TryHold() ? new Held(_batches) : throw new ObjectDisposedException(nameof(DataFrame), "The frame was disposed, and its rows with it.");
+
+    /// <summary>The batch a row is in, and its place there.</summary>
+    /// <exception cref="ArgumentOutOfRangeException">There is no such row.</exception>
+    public (int Batch, int Row) Find(long row)
+    {
+        if ((ulong)row >= (ulong)Count) throw new ArgumentOutOfRangeException(nameof(row), row, $"The frame has {Count} rows, counted from 0.");
+        int at = System.Array.BinarySearch(_batches.Starts, row);
+        if (at < 0) at = ~at - 1;
+        return (at, (int)(row - _batches.Starts[at]));
+    }
+
+    /// <summary>How many batches there are.</summary>
+    public int Batches => _batches.All.Length;
+
+    /// <summary>The rows before a batch.</summary>
+    public long Before(int batch) => _batches.Starts[batch];
+
+    /// <summary>A batch, the frame's own: to be read while the rows are held.</summary>
+    public RecordBatch this[int batch] => _batches.All[batch];
+
+    /// <summary>The batches one after another, each a reference more to its memory, for the caller to dispose; the rows are held until the stream is disposed.</summary>
+    /// <exception cref="ObjectDisposedException">The frame was disposed.</exception>
+    public IBatchStream Read() => new Reader(this, Hold());
+
+    public void Dispose()
+    {
+        if (!Interlocked.Exchange(ref _disposed, true)) _batches.Release();
+    }
+
+    private sealed class SharedBatches
+    {
+        private int _holders = 1;
+
+        public SharedBatches(RecordBatch[] batches)
+        {
+            All = batches;
+            Starts = new long[batches.Length + 1];
+            for (int b = 0; b < batches.Length; b++) Starts[b + 1] = Starts[b] + batches[b].Length;
+        }
+
+        public RecordBatch[] All { get; }
+
+        /// <summary>The first row of each batch, and at last how many rows there are.</summary>
+        public long[] Starts { get; }
+
+        /// <summary>One holder more; false where the last one has let go.</summary>
+        public bool TryHold()
+        {
+            for (int holders = Volatile.Read(ref _holders); holders > 0;)
+            {
+                int now = Interlocked.CompareExchange(ref _holders, holders + 1, holders);
+                if (now == holders) return true;
+                holders = now;
+            }
+            return false;
+        }
+
+        public void Release()
+        {
+            if (Interlocked.Decrement(ref _holders) > 0) return;
+            foreach (RecordBatch batch in All) batch.Dispose();
+        }
+    }
+
+    private sealed class Held(SharedBatches batches) : IDisposable
+    {
+        private bool _released;
+
+        public void Dispose()
+        {
+            if (!Interlocked.Exchange(ref _released, true)) batches.Release();
+        }
+    }
+
+    private sealed class Reader(HeldRows rows, IDisposable held) : IBatchStream
+    {
+        private int _next;
+
+        public Schema Schema => rows.Schema;
+
+        public ValueTask<RecordBatch?> ReadNextRecordBatchAsync(CancellationToken cancellationToken = default) => new(ReadNextRecordBatch(cancellationToken));
+
+        public RecordBatch? ReadNextRecordBatch(CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (_next == rows._batches.All.Length) return null;
+            RecordBatch batch = rows._batches.All[_next++];
+            return ArrowBatches.SliceShared(batch.Schema, [.. batch.Arrays], 0, batch.Length);
+        }
+
+        public void Dispose()
+        {
+            _next = rows._batches.All.Length;
+            held.Dispose();
+        }
+    }
+}

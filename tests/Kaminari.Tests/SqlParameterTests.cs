@@ -96,13 +96,13 @@ public sealed class SqlParameterTests
         Assert.Equal([true], catalog.Query("SELECT @a <@ [1, 2, 3]", ("a", (int[])[1, 2])).ToList<bool>());
 
         Query pivot = catalog.Query("PIVOT items ON text IN (@texts), day IN (@days) USING count(*) GROUP BY paid ORDER BY paid", ("texts", (string[])["t1", "t 2"]), ("days", (DateOnly[])[new(2024, 1, 2), new(2024, 1, 11)]));
-        Assert.Equal(["Paid", "t1_2024-01-02", "t1_2024-01-11", "t 2_2024-01-02", "t 2_2024-01-11"], pivot.Schema.FieldsList.Select(static f => f.Name));
+        Assert.Equal(["Paid", "t1_2024-01-02", "t1_2024-01-11", "t 2_2024-01-02", "t 2_2024-01-11"], pivot.Schema.Select(static f => f.Name));
         Assert.Equal((false, (long)Items.Count(static i => !i.Paid && i.Text == "t1" && i.Day == new DateOnly(2024, 1, 2))), pivot.ToList<(bool, long, long, long, long)>().Select(static r => (r.Item1, r.Item2)).First());
-        Assert.Equal(["Paid", "t1", "t3"], catalog.Query($"PIVOT items ON text IN {(string[])["t1", "t3"]} USING count(*) GROUP BY paid").Schema.FieldsList.Select(static f => f.Name));
+        Assert.Equal(["Paid", "t1", "t3"], catalog.Query($"PIVOT items ON text IN {(string[])["t1", "t3"]} USING count(*) GROUP BY paid").Schema.Select(static f => f.Name));
         Assert.Contains("names one", Assert.Throws<SqlException>(() => catalog.Query("PIVOT items ON text IN (@t AS x) USING count(*) GROUP BY paid", ("t", (string[])["t1"]))).Message);
         Assert.Contains("one value", Assert.Throws<SqlException>(() => catalog.Query("PIVOT items ON text IN @t USING count(*) GROUP BY paid", ("t", "t1"))).Message);
         Assert.Contains("empty", Assert.Throws<SqlException>(() => catalog.Query("PIVOT items ON text IN (@t) USING count(*) GROUP BY paid", ("t", (string[])[]))).Message);
-        Assert.Equal(["Paid", "1.5", "3"], catalog.Query("PIVOT items ON price IN (@a, @b) USING count(*) GROUP BY paid", ("a", 1.5m), ("b", 3)).Schema.FieldsList.Select(static f => f.Name));
+        Assert.Equal(["Paid", "1.5", "3"], catalog.Query("PIVOT items ON price IN (@a, @b) USING count(*) GROUP BY paid", ("a", 1.5m), ("b", 3)).Schema.Select(static f => f.Name));
     }
 
     /// <summary>The list is what it was when the query was made.</summary>

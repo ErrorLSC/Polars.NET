@@ -131,7 +131,7 @@ public sealed class SqlCatalogTests : IDisposable
         Assert.Equal(expected, query.ToList<Total>());
         Assert.Equal(expected, await query.ToListAsync<Total>());
         Assert.Equal(expected, query.ToList<Total>()); // it runs as often as it is asked
-        Assert.Equal(["region", "orders", "amount"], query.Schema.FieldsList.Select(static f => f.Name));
+        Assert.Equal(["region", "orders", "amount"], query.Schema.Select(static f => f.Name));
     }
 
     /// <summary>What follows in LINQ is one plan with the text: the filter stands in the scan of the files, below the grouping.</summary>

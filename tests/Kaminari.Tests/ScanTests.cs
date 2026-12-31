@@ -547,10 +547,10 @@ public sealed class ScanTests : IDisposable
         string path = Path.Combine(_directory, "codes.csv"), copy = Path.Combine(_directory, "copy.csv");
         File.WriteAllText(path, "store,amount\n0001,5\n0020,7\n");
         Query stores = Query.ScanCsv(path);
-        Assert.Equal(["store: utf8view", "amount: int64"], stores.Schema.FieldsList.Select(static f => $"{f.Name}: {f.DataType.Name}"));
+        Assert.Equal(["store: utf8view", "amount: int64"], stores.Schema.Select(static f => $"{f.Name}: {f.ArrowType.Name}"));
         stores.WriteCsv(copy);
         Assert.Equal(File.ReadAllText(path), File.ReadAllText(copy));
-        Assert.Equal(["int64"], Query.ScanCsv(path, new() { SchemaOverrides = new Dictionary<string, IArrowType> { ["store"] = Int64Type.Default } }).Schema.FieldsList.Take(1).Select(static f => f.DataType.Name));
+        Assert.Equal(["int64"], Query.ScanCsv(path, new() { SchemaOverrides = new Dictionary<string, IArrowType> { ["store"] = Int64Type.Default } }).Schema.Take(1).Select(static f => f.ArrowType.Name));
     }
 
     public sealed record 売上(int 番号, string 顧客名, decimal 金額);

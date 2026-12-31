@@ -29,7 +29,7 @@ public sealed partial class Query
 
     /// <summary>The columns of the rows: their names and types, as the engine gives them (texts as views). Nothing is read for it but what plans the query.</summary>
     /// <exception cref="NotSupportedException">The engine does not run the query as a whole.</exception>
-    public Schema Schema => _compiled.Value.Schema;
+    public TableSchema Schema => field ??= new(_compiled.Value.Schema);
 
     /// <summary>
     /// The same rows as objects of <typeparamref name="T"/>, to go on in LINQ: the steps that follow and the query are planned as one, so that a filter still reaches the files.
@@ -59,6 +59,23 @@ public sealed partial class Query
     /// <inheritdoc cref="ToList{T}"/>
     public async Task<List<T>> ToListAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(CancellationToken cancellationToken = default) => await ((IBoundQuery)As<T>()).ListAsync<T>(async: true, cancellationToken).ConfigureAwait(false);
 
+    /// <summary>Runs the query: its rows in memory, column by column, for the caller to keep and to query again.</summary>
+    /// <exception cref="NotSupportedException">The engine does not run the query as a whole.</exception>
+    public DataFrame ToDataFrame() => DualMode.Sync(CollectAsync(async: false, CancellationToken.None));
+
+    /// <inheritdoc cref="ToDataFrame"/>
+    public async Task<DataFrame> ToDataFrameAsync(CancellationToken cancellationToken = default) => await CollectAsync(async: true, cancellationToken).ConfigureAwait(false);
+
+    private async ValueTask<DataFrame> CollectAsync(bool async, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        CompiledQuery query = Current();
+        return new(new HeldRows(query.Schema, await HeldRows.GatherAsync(query.Execute(), null, async, cancellationToken).ConfigureAwait(false)));
+    }
+
+    // The query as it is to run now: now() is the time of the run.
+    private CompiledQuery Current() => _compiled is { IsValueCreated: true, Value.ReadsClock: true } ? Compile() : _compiled.Value;
+
     /// <summary>
     /// Runs the query: its rows one after another, read by the names and the places of their columns, by whatever reads a database (Dapper, <c>SqlBulkCopy</c>, <c>DataTable.Load</c>).
     /// The caller disposes the reader, and the run ends there.
@@ -72,8 +89,7 @@ public sealed partial class Query
     private async ValueTask<DbDataReader> ReaderAsync(bool async, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        // (now() is the time of the run.)
-        CompiledQuery query = _compiled is { IsValueCreated: true, Value.ReadsClock: true } ? Compile() : _compiled.Value;
+        CompiledQuery query = Current();
         IBatchStream rows = query.Execute();
         ArrowToDbStream reader = new(query.Schema, rows.ReadAsync, rows);
         try

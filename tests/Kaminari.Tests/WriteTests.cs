@@ -169,12 +169,12 @@ public sealed class WriteTests : IDisposable
         Written[] rows = [new(1, 2.5, "x"), new(2, 3.5, "y")];
         Write(rows.AsQuery(), format, At("w"));
         Query columns = format switch { "parquet" => Query.ScanParquet(At("w")), "csv" => Query.ScanCsv(At("w")), "json" => Query.ScanJson(At("w")), "ipc" => Query.ScanIpc(At("w")), _ => Query.ScanAvro(At("w")) };
-        Assert.Equal(["trade_id", "Price", "Name"], columns.Schema.FieldsList.Select(static f => f.Name));
+        Assert.Equal(["trade_id", "Price", "Name"], columns.Schema.Select(static f => f.Name));
         Assert.Equal(rows, ScannedRows.Scan<Written>(format, At("w")).ToList());
         // One value each: a column named as that of such rows in memory.
         Write(rows.AsQuery().Select(static r => r.Id * 2), format, At("v"));
         columns = format switch { "parquet" => Query.ScanParquet(At("v")), "csv" => Query.ScanCsv(At("v")), "json" => Query.ScanJson(At("v")), "ipc" => Query.ScanIpc(At("v")), _ => Query.ScanAvro(At("v")) };
-        Assert.Equal("value", Assert.Single(columns.Schema.FieldsList).Name);
+        Assert.Equal("value", Assert.Single(columns.Schema).Name);
         Assert.Equal([2, 4], ScannedRows.Scan<int>(format, At("v")).ToList());
     }
 

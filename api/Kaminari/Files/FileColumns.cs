@@ -40,7 +40,8 @@ internal enum UuidForm
     AsHeld,
 }
 
-/// <summary>The columns of a file a query is written to: named as the members of its rows, or as they are written (<c>[JsonPropertyName]</c>), in their order.</summary>
+/// <summary>The columns of a file a query is written to: named as the members of its rows, or as they are written (<c>[JsonPropertyName]</c>), in their order;
+/// that of rows that are one value each as the column they come from (<see cref="ValueNames"/>).</summary>
 internal static class FileColumns
 {
     private const string Extension = "ARROW:extension:name", ArrowUuid = "arrow.uuid";
@@ -69,7 +70,7 @@ internal static class FileColumns
         if (members is { Length: 0 }) members = null;
         Tuple<string, ScalarExpr>[] columns = members is null
             ? [.. given.Fields.Select(f => Tuple.Create(f.Name, Untyped(f, uuids)))]
-            : [.. members.Select(m => Tuple.Create(m.Member.Written, Typed(m.Member.Node, m.Field, uuids)))];
+            : [.. members.Select(m => Tuple.Create(m.Member.IsRow ? ValueNames.Of(rows.Plan, rows.Sources, m.Field.Name) : m.Member.Written, Typed(m.Member.Node, m.Field, uuids)))];
         if (columns.GroupBy(static c => c.Item1).FirstOrDefault(static g => g.Count() > 1) is { } twice)
             throw new ArgumentException($"Two columns would be named '{twice.Key}' in the file: give one of the members another name, or select them under names apart.");
         LogicalPlan plan = LogicalPlan.NewProject(rows.Plan, ListModule.OfSeq(columns));

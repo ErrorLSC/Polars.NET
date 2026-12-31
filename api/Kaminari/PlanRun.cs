@@ -32,9 +32,12 @@ internal static class PlanRun
         CompiledQuery.Create(plan, [.. sources.Select(static source => source is SourceBinding.InMemory rows ? SourceBinding.NewTable(RowsSource.Of(rows.rows, rows.elementType)) : source)], options, inOrder);
 
     /// <summary>The rows of a run, read as they are asked for; given up before the end, the run ends there.</summary>
-    public static IEnumerable<T> Rows<T>(CompiledQuery query, RowReading reading)
+    public static IEnumerable<T> Rows<T>(CompiledQuery query, RowReading reading) => Rows<T>(query.Execute, reading);
+
+    /// <summary>The rows of batches, opened as the first is asked for.</summary>
+    public static IEnumerable<T> Rows<T>(Func<IBatchStream> open, RowReading reading)
     {
-        using RowReader<T> rows = new(query, reading);
+        using RowReader<T> rows = new(open(), reading);
         while (DualMode.Sync(rows.MoveToRowsAsync(async: false, CancellationToken.None)))
         {
             while (rows.TryNext(out T? row)) yield return row;
@@ -44,7 +47,7 @@ internal static class PlanRun
     /// <summary>The same, awaited where the engine waits for a source.</summary>
     public static async IAsyncEnumerable<T> RowsAsync<T>(CompiledQuery query, RowReading reading, [EnumeratorCancellation] CancellationToken cancellationToken)
     {
-        using RowReader<T> rows = new(query, reading);
+        using RowReader<T> rows = new(query.Execute(), reading);
         while (await rows.MoveToRowsAsync(async: true, cancellationToken).ConfigureAwait(false))
         {
             while (rows.TryNext(out T? row)) yield return row;
@@ -52,10 +55,14 @@ internal static class PlanRun
     }
 
     /// <summary>The rows of a run in a list, <paramref name="most"/> of them at most: no more is read than they need.</summary>
-    public static async ValueTask<List<T>> ListAsync<T>(CompiledQuery query, RowReading reading, int most, bool async, CancellationToken cancellationToken)
+    public static ValueTask<List<T>> ListAsync<T>(CompiledQuery query, RowReading reading, int most, bool async, CancellationToken cancellationToken) =>
+        ListAsync<T>(query.Execute(), reading, most, async, cancellationToken);
+
+    /// <summary>The same of batches, which are disposed; <paramref name="capacity"/> is how many rows are expected.</summary>
+    public static async ValueTask<List<T>> ListAsync<T>(IBatchStream batches, RowReading reading, int most, bool async, CancellationToken cancellationToken, int capacity = 0)
     {
-        using RowReader<T> rows = new(query, reading);
-        List<T> list = [];
+        using RowReader<T> rows = new(batches, reading);
+        List<T> list = new(capacity);
         while (list.Count < most && await rows.AppendAsync(list, most - list.Count, async, cancellationToken).ConfigureAwait(false)) { }
         return list;
     }
@@ -99,7 +106,7 @@ internal static class PlanRun
     /// <summary>Whether two runs give equal rows (by their own <c>Equals</c>), as many and in the same order: read side by side, up to the first that differ.</summary>
     public static async ValueTask<bool> SameRowsAsync<T>(CompiledQuery left, CompiledQuery right, RowReading reading, bool async, CancellationToken cancellationToken)
     {
-        using RowReader<T> ofLeft = new(left, reading), ofRight = new(right, reading);
+        using RowReader<T> ofLeft = new(left.Execute(), reading), ofRight = new(right.Execute(), reading);
         while (true)
         {
             bool more = await ofLeft.ReadAsync(async, cancellationToken).ConfigureAwait(false);
@@ -119,10 +126,9 @@ internal readonly record struct RowReading(NullFolding Folding, MissingMemberRea
     public static RowReading Of(bool rowsMayBeMissing, MissingMemberRead? missing = null) => new(rowsMayBeMissing ? NullFolding.All : NullFolding.Nested, missing);
 }
 
-/// <summary>The rows of a run one after another; the run ends where this is disposed.</summary>
-internal sealed class RowReader<T>(CompiledQuery query, RowReading reading) : IDisposable
+/// <summary>The rows of a run one after another; the run, <paramref name="stream"/>, ends where this is disposed.</summary>
+internal sealed class RowReader<T>(IBatchStream stream, RowReading reading) : IDisposable
 {
-    private readonly IBatchStream _stream = query.Execute();
     private ArrowBatchCursor<T>? _rows;
     private int _next;
     private long _before; // the rows of the batches before
@@ -156,7 +162,7 @@ internal sealed class RowReader<T>(CompiledQuery query, RowReading reading) : ID
         {
             while (_next < end) list.Add(rows.ReadRow(_next++));
         }
-        catch (InvalidOperationException e) when (Failure(e) is { } failure)
+        catch (InvalidOperationException e) when (Failure(e, _before, reading) is { } failure)
         {
             throw failure;
         }
@@ -190,7 +196,7 @@ internal sealed class RowReader<T>(CompiledQuery query, RowReading reading) : ID
             _before += _next;
             _rows?.Dispose();
             (_rows, _next) = (null, 0);
-            if (await _stream.ReadAsync(async, cancellationToken).ConfigureAwait(false) is not { } batch) return false;
+            if (await stream.ReadAsync(async, cancellationToken).ConfigureAwait(false) is not { } batch) return false;
             _rows = Open(batch, reading.Folding);
         }
         return true;
@@ -202,27 +208,54 @@ internal sealed class RowReader<T>(CompiledQuery query, RowReading reading) : ID
         {
             return rows.ReadRow(_next++);
         }
-        catch (InvalidOperationException e) when (Failure(e) is { } failure)
+        catch (InvalidOperationException e) when (Failure(e, _before, reading) is { } failure)
         {
             throw failure;
         }
     }
 
     // What to tell of a null that no member can hold; null: another failure.
-    private InvalidOperationException? Failure(Exception e) =>
-        RowNull.At(e, _before) is not { } failure ? null : reading.Missing is { } find && MissingElementErrors.Explained(failure, find) is { } explained ? explained : failure;
+    private static InvalidOperationException? Failure(Exception e, long before, RowReading reading) =>
+        RowNull.At(e, before) is not { } failure ? null : reading.Missing is { } find && MissingElementErrors.Explained(failure, find) is { } explained ? explained : failure;
 
-    /// <summary>The rows of <paramref name="batch"/>, which is theirs from here on, also where this fails.</summary>
+    /// <summary>Fails as reading the rows would where one of the columns <paramref name="needed"/> has a null: each row with one is read, for it may be a missing object that <typeparamref name="T"/> has as null.</summary>
+    /// <exception cref="InvalidOperationException">A member that holds no null would get one.</exception>
+    public static void EnsureReads(HeldRows rows, IReadOnlyList<int> needed, RowReading reading)
+    {
+        for (int b = 0; b < rows.Batches; b++)
+        {
+            RecordBatch batch = rows[b];
+            foreach (int column in needed)
+            {
+                IArrowArray values = batch.Column(column);
+                if (values.NullCount == 0) continue;
+                using ArrowBatchCursor<T> read = Open(batch, reading.Folding, owned: false);
+                try
+                {
+                    for (int row = 0; row < values.Length; row++)
+                    {
+                        if (values.IsNull(row)) read.ReadRow(row);
+                    }
+                }
+                catch (InvalidOperationException e) when (Failure(e, rows.Before(b), reading) is { } failure)
+                {
+                    throw failure;
+                }
+            }
+        }
+    }
+
+    /// <summary>The rows of <paramref name="batch"/>, which is theirs from here on, also where this fails, but where it is not <paramref name="owned"/>.</summary>
     [UnconditionalSuppressMessage("Trimming", "IL2091", Justification = "LINQ asks for queries over types it annotates in no way. The members of a query's elements are named by the lambda that makes them, and kept by generated code (QueryRowGenerator); those of rows by Query's Scan methods.")]
-    public static ArrowBatchCursor<T> Open(RecordBatch batch, NullFolding folding)
+    public static ArrowBatchCursor<T> Open(RecordBatch batch, NullFolding folding, bool owned = true)
     {
         try
         {
-            return ArrowRowMapper<T>.CreateCursor(batch, ownsBatch: true, folding);
+            return ArrowRowMapper<T>.CreateCursor(batch, owned, folding);
         }
         catch
         {
-            batch.Dispose();
+            if (owned) batch.Dispose();
             throw;
         }
     }
@@ -236,7 +269,7 @@ internal sealed class RowReader<T>(CompiledQuery query, RowReading reading) : ID
         finally
         {
             _rows = null;
-            _stream.Dispose();
+            stream.Dispose();
         }
     }
 }

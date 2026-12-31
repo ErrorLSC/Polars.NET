@@ -71,7 +71,7 @@ public sealed class DictionaryColumnTests : IDisposable
         string path = Path.Combine(_directory, name);
         Schema files = name == "a.arrow" ? IpcDataset.Open(path).Schema : ParquetDataset.Open(path).Schema;
         Assert.IsType<DictionaryType>(files.GetFieldByName("Town").DataType);
-        Assert.Equal([ArrowTypeId.Int32, ArrowTypeId.StringView, ArrowTypeId.Int64], marked.Query("SELECT * FROM t").Schema.FieldsList.Select(static f => f.DataType.TypeId));
+        Assert.Equal([ArrowTypeId.Int32, ArrowTypeId.StringView, ArrowTypeId.Int64], marked.Query("SELECT * FROM t").Schema.Select(static f => f.ArrowType.TypeId));
         Assert.Equal(Rows, marked.Query("SELECT * FROM t ORDER BY id").ToList<Marked>());
 
         Same<string?>("upper(town)");
@@ -203,6 +203,6 @@ public sealed class DictionaryColumnTests : IDisposable
         string to = Path.Combine(_directory, "b.parquet");
         catalog.Execute("COPY t TO @path", ("path", to));
         Assert.Equal(Rows, Query.ScanParquet<Marked>(to).OrderBy(static r => r.Id).ToList());
-        Assert.Equal(["Id", "Town", "Size"], Query.ScanParquet(to).Schema.FieldsList.Select(static f => f.Name));
+        Assert.Equal(["Id", "Town", "Size"], Query.ScanParquet(to).Schema.Select(static f => f.Name));
     }
 }

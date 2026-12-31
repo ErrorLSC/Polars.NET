@@ -60,7 +60,7 @@ public sealed class SqlCatalog
         Add(name, query.Table);
     }
 
-    /// <summary>Adds rows of a type as a table: files (<c>Query.ScanCsv&lt;Sale&gt;(path)</c>), rows in memory (<c>Query.ScanRows(list)</c>), either with the steps of a LINQ query. Its columns are the members of <typeparamref name="T"/>; of a type that is one value, one named <c>value</c>.</summary>
+    /// <summary>Adds rows of a type as a table: files (<c>Query.ScanCsv&lt;Sale&gt;(path)</c>), rows in memory (<c>Query.ScanRows(list)</c>), either with the steps of a LINQ query. Its columns are the members of <typeparamref name="T"/>; of a type that is one value, one named as the column the values come from, else <c>value</c>.</summary>
     /// <param name="name">The table's name, found in any case.</param>
     /// <param name="query">Its rows.</param>
     /// <exception cref="ArgumentException">There is a table of this name, or the query is another provider's (<c>list.AsQueryable()</c>).</exception>
@@ -68,8 +68,8 @@ public sealed class SqlCatalog
     public void Add<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string name, IQueryable<T> query)
     {
         ArgumentNullException.ThrowIfNull(query);
-        if (query is not Query<T> own) throw new ArgumentException($"The query is a {ClrTypeHelper.NameOf(query.GetType())}, which the engine cannot take in: read its rows, and give them with Query.ScanRows(rows).", nameof(query));
-        Add(name, Uuids.Of<T>(own.AsTable()));
+        if ((query as Query<T> ?? (query as DataFrame<T>)?.Query) is not { } own) throw new ArgumentException($"The query is a {ClrTypeHelper.NameOf(query.GetType())}, which the engine cannot take in: read its rows, and give them with Query.ScanRows(rows).", nameof(query));
+        Add(name, ValueNames.Named<T>(own.AsTable(), Uuids.Of<T>));
     }
 
     /// <summary>Not to be called: a table is a query, <c>Query.ScanParquet(path)</c> for files.</summary>

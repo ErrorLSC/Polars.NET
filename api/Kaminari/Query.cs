@@ -135,6 +135,38 @@ public sealed class Query<T> : IOrderedQueryable<T>, IRootQuery, IInternalQueryE
             pipeline.FallbackDiagnostic?.Value is { } reason ? reason : "a step of it is not one the engine has, or reads what an earlier such step made.";
     }
 
+    /// <summary>Runs the query: its rows as a frame, whose columns are the members of <typeparamref name="T"/> in their order; without <paramref name="async"/> the task is done when it returns.</summary>
+    /// <param name="folding">Which rows of nulls alone are missing objects; null: those the query says.</param>
+    /// <param name="name">The name of the column of rows that are one value each; null: that of the column they come from (<see cref="ValueNames"/>).</param>
+    /// <param name="async">Whether to await the sources.</param>
+    /// <param name="cancellationToken">Gives up.</param>
+    /// <exception cref="NotSupportedException">The query cannot run in the engine as a whole, or its elements are no rows.</exception>
+    /// <exception cref="InvalidOperationException">A member that holds no null would get one.</exception>
+    internal async ValueTask<DataFrame<T>> CollectAsync(NullFolding? folding, string? name, bool async, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (InPlace is { } other)
+        {
+            other.Planned(); // (Of elements that are made of the rows this is the refusal.)
+            throw Refusals.Upcast(typeof(T), null);
+        }
+        var (compiled, reading) = Planned();
+        CompiledQuery query = PlanRun.Bind(compiled.Plan, compiled.Sources, _provider.Options, compiled.InOrder);
+        if (folding is { } said) reading = reading with { Folding = said };
+        FrameColumns columns = FrameColumns.Of(query.Schema, FileColumns.MembersOf<T>(), name ?? ValueNames.Of(compiled.Plan, compiled.Sources, query.Schema.FieldsList[0].Name));
+        HeldRows rows = new(columns.Schema, await HeldRows.GatherAsync(query.Execute(), columns.Shape, async, cancellationToken).ConfigureAwait(false));
+        try
+        {
+            RowReader<T>.EnsureReads(rows, columns.Needed, reading);
+            return new(rows, columns.Nodes, reading.Folding, columns.AreValues);
+        }
+        catch
+        {
+            rows.Dispose();
+            throw;
+        }
+    }
+
     void IBoundQuery.EnsureRuns()
     {
         if (InPlace is { } other) other.EnsureRuns();

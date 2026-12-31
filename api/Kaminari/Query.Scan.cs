@@ -60,6 +60,7 @@ public sealed partial class Query
     public static Query<T> ScanRows<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(IEnumerable<T> rows, Func<IQueryable<T>, IOrderedQueryable<T>>? sortedBy = null)
     {
         ArgumentNullException.ThrowIfNull(rows);
+        if (rows is DataFrame<T> frame) return sortedBy is null ? frame.Query : Of(frame.Table, sortedBy);
         if (rows is not Query<T> query) return Of(new RowsSource<T>(rows), sortedBy);
         return sortedBy is null ? query : throw new ArgumentException("The rows are a query's, which gives them in the order its steps make: sort them with OrderBy.", nameof(rows));
     }
@@ -259,7 +260,7 @@ public sealed partial class Query
     public static async Task<Query> ScanExcelAsync(string path, ExcelReadOptions? options = null, string? sortedBy = null, CancellationToken cancellationToken = default) =>
         Of(await FileTables.ExcelAsync(path, options, async: true, cancellationToken).ConfigureAwait(false), sortedBy);
 
-    private static Query Of(IBatchSource table, string? sortedBy) =>
+    internal static Query Of(IBatchSource table, string? sortedBy) =>
         new(SqlFrontend.Table(table.Name, LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), table.Schema), [SourceBinding.NewTable(sortedBy is null ? table : new OrderedBatchSource(table, SqlFrontend.Order(table.Schema, sortedBy)))]));
 
     private static Query<T> Of<T>(IBatchSource table, Func<IQueryable<T>, IOrderedQueryable<T>>? sortedBy) => new(new QueryProvider(StoredOrder.Of(table, sortedBy), null), null);

@@ -21,7 +21,12 @@ internal static class Uuids
     {
         // (Rows asked for as a supertype have no members to tell.)
         if (typeof(T) == typeof(object) || typeof(T).IsInterface || !table.Schema.Fields.Any(static f => f.DataType.Equals(LogicalTypes.Binary) || LogicalTypes.tryArrow(f.DataType)?.Value is NestedType)) return table;
-        Dictionary<string, RowNode> members = MemberColumns.Of<T>().ToDictionary(static m => m.Name, static m => m.Node);
+        return Of(table, MemberColumns.Of<T>().ToDictionary(static m => m.Name, static m => m.Node));
+    }
+
+    /// <summary>The same of columns whose layout is known.</summary>
+    public static ILogicalTableSource Of(ILogicalTableSource table, IReadOnlyDictionary<string, RowNode> members)
+    {
         bool any = false;
         Tuple<string, ScalarExpr>[] columns = [.. table.Schema.Fields.Select(f => Tuple.Create(f.Name, Turned(f)))];
         if (!any) return table;

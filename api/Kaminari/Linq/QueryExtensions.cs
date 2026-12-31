@@ -34,6 +34,6 @@ public static class QueryExtensions
     internal static Query<T> AsQuery<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(this IEnumerable<T> rows, EngineOptions? options, int batchRows = RowsSource.BatchRows)
     {
         ArgumentNullException.ThrowIfNull(rows);
-        return rows as Query<T> ?? new Query<T>(new QueryProvider(new RowsSource<T>(rows, batchRows), options), null);
+        return rows as Query<T> ?? (rows as DataFrame<T>)?.Query ?? new Query<T>(new QueryProvider(new RowsSource<T>(rows, batchRows), options), null);
     }
 }
