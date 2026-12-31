@@ -212,10 +212,11 @@ internal sealed partial class ExpressionBinder
         return Add(r.Type, r.Meaning, null, r.Digits);
     }
 
-    /// <summary>The same for a column that comes from two pipelines, as <paramref name="type"/>, which holds the values of both.</summary>
-    public int Column(ExpressionBinder one, int register, ExpressionBinder other, int second, IArrowType type)
+    /// <summary>The same for a column that comes from several pipelines, as <paramref name="type"/>, which holds the values of all.</summary>
+    public int Column(ReadOnlySpan<(ExpressionBinder Of, int Register)> parts, IArrowType type)
     {
-        Register a = one._registers[register], b = other._registers[second];
-        return Add(type, a.Meaning, null, Math.Max(a.Digits, b.Digits));
+        int digits = 0;
+        foreach (var (of, register) in parts) digits = Math.Max(digits, of._registers[register].Digits);
+        return Add(type, parts[0].Of._registers[parts[0].Register].Meaning, null, digits);
     }
 }

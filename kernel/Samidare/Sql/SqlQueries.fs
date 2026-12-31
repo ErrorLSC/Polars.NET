@@ -885,22 +885,24 @@ module internal SqlQueries =
 
     /// The two sides of UNION BY NAME, each with the columns of both: the left's, and behind them those the right alone has.
     and private byName (t: SqlTranslation) (left: SqlQueryBody) (l: SqlBound) (right: SqlQueryBody) (r: SqlBound) : SqlBound * SqlBound =
-        let same (a: SqlOutput) (b: SqlOutput) = String.Equals(a.Name, b.Name, StringComparison.OrdinalIgnoreCase)
-        for body, bound in [ left, l; right, r ] do
-            bound.Columns
-            |> List.iteri (fun i c ->
-                if bound.Columns |> List.take i |> List.exists (same c) then
-                    fail t (spanOf body) $"UNION BY NAME finds two columns named {c.Name} on one side" (Some "Give one of them another name with AS."))
-        let own = r.Columns |> List.filter (fun c -> not (l.Columns |> List.exists (same c)))
-        let whole (bound: SqlBound) =
+        let named (body: SqlQueryBody) (bound: SqlBound) =
+            let columns = Dictionary<string, SqlOutput>(StringComparer.OrdinalIgnoreCase)
+            for c in bound.Columns do
+                if not (columns.TryAdd(c.Name, c)) then
+                    fail t (spanOf body) $"UNION BY NAME finds two columns named {c.Name} on one side" (Some "Give one of them another name with AS.")
+            columns
+        let ofLeft = named left l
+        let ofRight = named right r
+        let own = r.Columns |> List.filter (fun c -> not (ofLeft.ContainsKey c.Name))
+        let whole (bound: SqlBound) (columnsOf: Dictionary<string, SqlOutput>) =
             let columns =
                 l.Columns @ own
                 |> List.map (fun c ->
-                    match bound.Columns |> List.tryFind (same c) with
-                    | Some there -> { there with Name = c.Name }, col there.Internal
-                    | None -> { Name = c.Name; Internal = t.Fresh c.Name; Type = LogicalTypes.Null }, ScalarExpr.Literal(LiteralValue.Null LogicalTypes.Null))
+                    match columnsOf.TryGetValue c.Name with
+                    | true, there -> { there with Name = c.Name }, col there.Internal
+                    | _ -> { Name = c.Name; Internal = t.Fresh c.Name; Type = LogicalTypes.Null }, ScalarExpr.Literal(LiteralValue.Null LogicalTypes.Null))
             { Plan = LogicalPlan.Project(bound.Plan, columns |> List.map (fun (c, e) -> c.Internal, e)); Columns = List.map fst columns }
-        whole l, whole r
+        whole l ofLeft, whole r ofRight
 
     and private bindBody (t: SqlTranslation) (env: SqlEnvironment) (body: SqlQueryBody) : SqlBound =
         Depth.check ()

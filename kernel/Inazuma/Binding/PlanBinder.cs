@@ -441,15 +441,16 @@ internal sealed partial class PlanBinder
             case LogicalPlan.Distinct { keep.IsFirst: true, subset.Value: var of, input: LogicalPlan.Sort sort } distinct when !((_merge || _group) && _orders.Sorted(sort, out _)):
                 return Node(sort.input) is { } some ? Distinct(Sort([.. sort.orderings], some, firstOf: [.. of]), [.. of], distinct.keep, distinct.maintainOrder) : null;
 
+            case LogicalPlan.Distinct { subset: null, keep: { IsNone: false, IsLast: false }, input: LogicalPlan.Union both } once:
+                return Union(both, once: true) is { } every ? Distinct(every, null, once.keep, once.maintainOrder) : null;
+
             case LogicalPlan.Distinct distinct:
                 return Node(distinct.input) is { } repeated ? Distinct(repeated, distinct.subset is null ? null : [.. distinct.subset.Value], distinct.keep, distinct.maintainOrder) : null;
 
             case LogicalPlan.Union union:
             {
-                var (left, right) = (Node(union.left), Node(union.right));
-                if (left is null || right is null) return null;
-                Bound both = Union(ToGoOn(left), ToGoOn(right), IrOps.InferSchema(plan));
-                return union.isAll ? both : Distinct(both, null, DistinctKeep.First, inOrder: true);
+                if (Union(union, once: !union.isAll) is not { } all) return null;
+                return union.isAll ? all : Distinct(all, null, DistinctKeep.First, inOrder: true);
             }
 
             case LogicalPlan.WithRowIndex numbered:
@@ -664,30 +665,54 @@ internal sealed partial class PlanBinder
         return all;
     }
 
-    /// <summary>The rows of <paramref name="left"/>, then those of <paramref name="right"/>, as columns of <paramref name="schema"/>.</summary>
-    private Bound Union(Bound left, Bound right, LogicalSchema schema)
+    /// <summary>What a union puts behind one another, in order: of unions beneath it, which have its types, their own (a chain of them is one union of many, not each of them another stage's input).
+    /// Where each row is given <paramref name="once"/> in the end, no part need see to that itself.</summary>
+    private static List<LogicalPlan> PartsOf(LogicalPlan.Union union, LogicalSchema schema, bool once)
     {
-        Draft both = new(_unsupported) { Inputs = [left.Draft, right.Draft] };
+        List<LogicalPlan> parts = [];
+        Stack<LogicalPlan> left = new([union.right, union.left]);
+        while (left.TryPop(out LogicalPlan? part))
+        {
+            if (once && part is LogicalPlan.Distinct { subset: null, keep.IsFirst: true } or LogicalPlan.Distinct { subset: null, keep.IsAny: true }) left.Push(((LogicalPlan.Distinct)part).input);
+            else if (part is LogicalPlan.Union inner && (inner.isAll || once) && IrOps.InferSchema(part) is var own && own.Fields.Zip(schema.Fields).All(static f => f.First.Name == f.Second.Name && f.First.DataType.Equals(f.Second.DataType)))
+            {
+                left.Push(inner.right);
+                left.Push(inner.left);
+            }
+            else parts.Add(part);
+        }
+        return parts;
+    }
+
+    private Bound? Union(LogicalPlan.Union union, bool once)
+    {
+        LogicalSchema schema = IrOps.InferSchema(union);
+        Bound?[] parts = [.. PartsOf(union, schema, once).Select(Node)];
+        return parts.Contains(null) ? null : Union([.. parts.Select(p => ToGoOn(p!))], schema);
+    }
+
+    // The rows of all parts, the first one's before the next one's: by the names of the first.
+    private Bound Union(Bound[] parts, LogicalSchema schema)
+    {
+        Draft all = new(_unsupported) { Inputs = [.. parts.Select(static p => p.Draft)] };
         List<(string, int, string?)> columns = [];
-        List<int> ofLeft = [], ofRight = [];
-        foreach (var (field, i) in schema.Fields.Select(static (f, i) => (f, i)))
+        List<int>[] given = [.. parts.Select(static _ => (List<int>)[])];
+        foreach (var (i, field) in schema.Fields.Index())
         {
             // By name, but for single columns, whose names say nothing.
-            string other = right.Scope.Columns.Count == 1 ? right.Scope.Columns[0].Name : field.Name;
-            int l = As(left, left.Scope.Columns[i].Name, field.DataType), r = As(right, other, field.DataType);
-            if (l == ExpressionBinder.None || r == ExpressionBinder.None)
+            string[] names = [.. parts.Select((p, at) => at == 0 ? p.Scope.Columns[i].Name : p.Scope.Columns.Count == 1 ? p.Scope.Columns[0].Name : field.Name)];
+            (ExpressionBinder Of, int Register)[] registers = [.. parts.Select((p, at) => (p.Expressions, As(p, names[at], field.DataType)))];
+            if (System.Array.FindIndex(registers, static r => r.Register == ExpressionBinder.None) >= 0)
             {
-                string? why = left.Scope.Columns[i].WhyNot ?? right.Scope.WhyNot(other);
-                columns.Add((field.Name, ExpressionBinder.None, why));
+                columns.Add((field.Name, ExpressionBinder.None, parts[0].Scope.Columns[i].WhyNot ?? parts.Select((p, at) => at == 0 ? null : p.Scope.WhyNot(names[at])).FirstOrDefault(static why => why is not null)));
                 continue;
             }
-            ofLeft.Add(l);
-            ofRight.Add(r);
-            // Both sides' digits: as many as either has.
-            columns.Add((field.Name, both.Read(both.Expressions.Column(left.Expressions, l, right.Expressions, r, ValueTypes.ValueType(LogicalTypes.tryArrow(field.DataType).Value))), null));
+            for (int p = 0; p < parts.Length; p++) given[p].Add(registers[p].Register);
+            // Every side's digits: as many as any has.
+            columns.Add((field.Name, all.Read(all.Expressions.Column(registers, ValueTypes.ValueType(LogicalTypes.tryArrow(field.DataType).Value))), null));
         }
-        (left.Draft.Given, right.Draft.Given) = ([.. ofLeft], [.. ofRight]);
-        return new(both, new(columns));
+        for (int p = 0; p < parts.Length; p++) parts[p].Draft.Given = [.. given[p]];
+        return new(all, new(columns));
 
         int As(Bound side, string name, LogicalType type)
         {
