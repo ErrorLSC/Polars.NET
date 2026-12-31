@@ -86,6 +86,14 @@ internal static class UserMethods
 
     internal static double PerPiece(int shop, double sum, long pieces) => shop + sum / pieces;
 
+    public delegate string? Label(string name, int? stock);
+
+    private delegate double Unnamed(double price);
+
+    private static readonly Func<double, double> s_rate = static price => price * 1.1 + 1;
+    private static readonly Label s_label = static (name, stock) => stock is null ? null : $"{name}:{stock}";
+    private static readonly Func<int, double>[] s_steep = [static id => id, static id => id * 2.5];
+    private static readonly Unnamed s_unnamed = static price => price / 2;
     private static readonly Tariff s_tariff = new(1.5);
     private static readonly IPricing s_pricing = new Doubled();
     private static readonly Doubled s_doubled = new();
@@ -97,6 +105,18 @@ internal static class UserMethods
         ("of a struct", static q => { Limit limit = new(500); return q.Select(x => new { A = limit.Cut(x.Price) }); }),
         ("of an object around", static q => { Tariff around = new(3); return q.Select(x => new { A = around.Of(x.Price), B = s_tariff.Scaled(x.Price, x.Id) }); }),
         ("of an interface, an override", static q => q.Select(static x => new { A = s_pricing.Of(x.Price), B = s_doubled.Scaled(x.Price, 3), C = ((Tariff)s_doubled).Scaled(x.Price, 3) })),
+        ("a delegate, two of one type", static q => { double by = 3; Func<double, double> rate = p => p * by, other = Math.Sqrt; return q.Select(x => new { A = rate(x.Price), B = other(x.Price), C = s_rate.Invoke(x.Price), D = s_steep[1](x.Id) }); }),
+        ("a delegate of one's own type", static q => q.Where(static x => s_label(x.Name, x.Stock) != null).Select(static x => new { x.Id, L = s_label(x.Name, x.Stock) })),
+        ("a delegate of a method of an object, of several", static q => { Func<double, double> of = s_tariff.Of; of += new Limit(100).Cut; return q.Select(x => new { A = of(x.Price) }); }),
+        ("a delegate of enums and nulls", static q => { Func<Grade?, Grade> known = static g => g ?? Grade.Low; Func<Grade, char, int?> code = static (g, c) => g == Grade.High ? c : null; return q.Select(x => new { A = known(x.Maybe), B = code(x.Grade, x.Letter) }); }),
+        ("a delegate, a test before", static q => { Func<int, int> by = static id => 100 / id; return q.Select(x => new { A = x.Id > 0 ? by(x.Id) : -1 }); }),
+        ("a delegate of a group's values", static q => { Func<int, double, double> rated = static (k, s) => k + s; return q.GroupBy(static x => x.Id % 7).Where(g => rated(g.Key, g.Sum(x => x.Price)) > 10).Select(g => new { g.Key, R = rated(g.Key, g.Sum(x => x.Price)) }).OrderBy(static r => r.Key); }),
+        ("a delegate as a key and an order", static q => { Func<int, int> of = static id => id % 5; return q.GroupBy(x => of(x.Id)).Select(static g => new { g.Key, N = g.Count() }).OrderByDescending(x => of(x.Key)); }),
+        ("a delegate of a list's items", static q => { int most = 1; Func<string, bool> isFirst = t => t.Length > 1 && t[1] - '0' < most; Func<string, int> size = static t => t.Length; return q.Select(x => new
+        {
+            A = x.Tags.Count(isFirst), B = x.Tags.Any(isFirst), C = x.Tags.All(isFirst), D = x.Tags.Where(isFirst).Count(), E = x.Tags.Sum(size), F = x.Tags.Count(t => isFirst(t) && size(t) == 2), G = x.Tags.FirstOrDefault(isFirst),
+        }); }),
+        ("methods by name of a list's items", static q => { Tariff of = new(2); return q.Select(x => new { A = x.Tags.Sum(Open.Digits), B = x.Tags.Select(t => t.Length * 1.0).Sum(of.Of), C = x.Tags.Select(Open.Digits).Sum() }); }),
         (".NET's own", static q => q.Select(static x => new
         {
             A = string.Compare(x.Name, "item 2", StringComparison.OrdinalIgnoreCase), B = Math.BitIncrement(x.Price), C = StringComparer.OrdinalIgnoreCase.Compare(x.Name, "ITEM 3"), D = x.At.IsDaylightSavingTime(),
@@ -144,6 +164,7 @@ internal static class UserMethods
     public static readonly (string Name, Func<IQueryable<Item>, IQueryable<object?>> Query)[] ThroughDelegates =
     [
         ("a delegate", static q => q.Select(static x => new { A = Hidden.Taxed(x.Price), B = Hidden.Joined(x.Name, x.Note), C = Hidden.Halved(x.Stock), D = Hidden.OtherOrNull(x.Maybe) })),
+        ("a delegate of a private type", static q => q.Select(static x => new { A = s_unnamed(x.Price) })),
         ("a delegate of eight", static q => q.Select(static x => new { A = Hidden.Third(x.Cost, x.Id, x.Name, x.IsOpen, x.Day, x.Letter, x.Big, x.Price) })),
     ];
 

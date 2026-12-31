@@ -74,6 +74,10 @@ public sealed class UserMethodTests
     {
         Assert.Contains("write a static method, and pass it the columns", Message(static q => q.Select(static x => x.Total())), StringComparison.Ordinal);
         Assert.Contains("'prices' is a Double[]", Message(static q => q.Select(static x => Summed(new[] { x.Price, x.Cost > 3 ? 1 : 2 }))), StringComparison.Ordinal);
+        Func<Item, double> ofRow = static x => x.Price;
+        Assert.Contains("A delegate is called on a Item of each row", Message(q => q.Select(x => ofRow(x))), StringComparison.Ordinal);
+        Func<double, double> up = static p => p + 1, down = static p => p - 1;
+        Assert.Contains("Invoke", Message(q => q.Select(x => (x.IsOpen ? up : down)(x.Price))), StringComparison.Ordinal);
         Assert.Contains("9 parameters", Message(Refused), StringComparison.Ordinal);
 
         static string Message(Func<IQueryable<Item>, IQueryable<double>> query) => Assert.Throws<QueryRefusedException>(() => query(Items.AsQuery()).ToList()).Message;
@@ -110,5 +114,33 @@ public sealed class UserMethodTests
     {
         Tariff? none = null;
         Assert.Throws<NullReferenceException>(() => Items.AsQuery().Select(x => none!.Of(x.Price)).ToList());
+        Func<double, double>? nothing = null;
+        Assert.Throws<NullReferenceException>(() => Items.AsQuery().Select(x => nothing!(x.Price)).ToList());
+        Label? noLabel = null;
+        Assert.Throws<NullReferenceException>(() => Items.AsQuery().Select(x => noLabel!(x.Name, x.Id)).ToList());
+        // Called on no row, it fails nothing.
+        Assert.Empty(Items.AsQuery().Where(static x => x.Id < 0).Select(x => nothing!(x.Price)).ToList());
+    }
+
+    /// <summary>The delegate a variable holds when the query runs is the one called, of one query run twice too.</summary>
+    [Fact]
+    public void ADelegate_IsTheOneOfTheRun()
+    {
+        Func<int, int> of = static id => id + 1;
+        IQueryable<int> query = Items.AsQuery().Select(x => of(x.Id));
+        Assert.Equal(Items.Select(static x => x.Id + 1), query.ToList());
+        of = static id => id * 2;
+        Assert.Equal(Items.Select(static x => x.Id * 2), query.ToList());
+        of = static id => throw new ArgumentException($"none for {id}");
+        Assert.Equal("none for 0", Assert.Throws<ArgumentException>(() => query.ToList()).Message);
+    }
+
+    [Fact]
+    public void ADelegateOfNineParameters_IsRefused()
+    {
+        Func<int, int, int, int, int, int, int, int, int> eight = static (a, b, c, d, e, f, g, h) => a + b + c + d + e + f + g + h;
+        Assert.Equal(Items.Select(static x => x.Id * 8), Items.AsQuery().Select(x => eight(x.Id, x.Id, x.Id, x.Id, x.Id, x.Id, x.Id, x.Id)).ToList());
+        Func<int, int, int, int, int, int, int, int, int, int> nine = static (a, b, c, d, e, f, g, h, i) => a + i;
+        Assert.Contains("9 parameters", Assert.Throws<QueryRefusedException>(() => Items.AsQuery().Select(x => nine(x.Id, 1, 1, 1, 1, 1, 1, 1, 1)).ToList()).Message, StringComparison.Ordinal);
     }
 }

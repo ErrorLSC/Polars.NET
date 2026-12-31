@@ -6,7 +6,7 @@ namespace Kaminari.Sazanami.Generators;
 
 /// <summary>
 /// The methods that queries call on their rows: for each a struct whose call the engine's loop has in it, instead of a delegate for each row. The methods a query is said to run
-/// are those of the caller's own code and libraries, and .NET's own (some of which the engine has operators for, and does not call), with parameters and a result of one value each, or the same for every row (what a method is called on is one); what this leaves out is called through a delegate, or refused without dynamic code.
+/// are those of the caller's own code and libraries, and .NET's own (some of which the engine has operators for, and does not call), with parameters and a result of one value each, or the same for every row (what a method is called on is one; so is a delegate, whose <c>Invoke</c> is such a method); what this leaves out is called through a delegate, or refused without dynamic code.
 /// </summary>
 internal static class UserCalls
 {
@@ -20,28 +20,48 @@ internal static class UserCalls
         // (An extension method as the static one it is.)
         IMethodSymbol method = called.ReducedFrom is { } extension ? extension.IsGenericMethod ? extension.Construct([.. called.TypeArguments]) : extension : called;
         while (method.OverriddenMethod is { } overridden) method = overridden;
-        if (method.MethodKind != MethodKind.Ordinary || method.IsStatic && method.Parameters.Length == 0 || method.ContainingType is not { } declaring || !IsCalled(declaring, query)) return null;
-        if (method.Parameters.Any(static p => p.RefKind != RefKind.None || p.Type.IsRefLikeType || !IsValue(p.Type) && p.Type is not (INamedTypeSymbol or IArrayTypeSymbol)) || declaring.IsRefLikeType || !IsValue(method.ReturnType)) return null;
-        ITypeSymbol[] signature = [.. method.TypeArguments, .. method.Parameters.Select(static p => p.Type)];
-        if (!model.Compilation.IsSymbolAccessibleWithin(method, model.Compilation.Assembly) || !IsNamed(declaring, model.Compilation) || !signature.Append(method.ReturnType).All(t => IsNamed(t, model.Compilation))) return null;
+        if (!IsWritten(method, query, model)) return null;
         // (What is no single value is given as the same for every row, or not at all.)
         if (call.ArgumentList.Arguments.Select(static a => a.Expression).Append((call.Expression as MemberAccessExpressionSyntax)?.Expression).Any(e => e is not null && !IsValueOrType(e) && ReadsRow(e))) return null;
-        return IsInTree(call, model, stop) ? Written(method, declaring, signature) : null;
+        return IsInTree(call, model, stop) ? Written(method) : null;
 
         bool IsValueOrType(ExpressionSyntax e) => model.GetTypeInfo(e, stop) is var info && (info.ConvertedType ?? info.Type) is not { } type || IsValue(type) || model.GetSymbolInfo(e, stop).Symbol is ITypeSymbol or INamespaceSymbol;
 
         bool ReadsRow(ExpressionSyntax e) => e.DescendantNodesAndSelf().OfType<IdentifierNameSyntax>().Any(name => model.GetSymbolInfo(name, stop).Symbol is IRangeVariableSymbol or IParameterSymbol { ContainingSymbol: IMethodSymbol { MethodKind: MethodKind.AnonymousFunction } });
     }
 
-    private static GeneratedType Written(IMethodSymbol method, INamedTypeSymbol declaring, ITypeSymbol[] signature)
+    /// <summary>What registers the functions given to <paramref name="step"/>, a method of a list's items, that are no lambdas: <c>x.Tags.Count(isOurs)</c>, or a method's name.</summary>
+    public static IEnumerable<GeneratedType> OfItems(InvocationExpressionSyntax step, INamedTypeSymbol query, SemanticModel model, CancellationToken stop)
     {
+        foreach (ArgumentSyntax argument in step.ArgumentList.Arguments)
+        {
+            if (argument.Expression is AnonymousFunctionExpressionSyntax || model.GetTypeInfo(argument.Expression, stop).ConvertedType is not INamedTypeSymbol { DelegateInvokeMethod: { } invoke }) continue;
+            // (A static method is called by its name, one of an object through the delegate.)
+            IMethodSymbol method = model.GetSymbolInfo(argument.Expression, stop).Symbol is IMethodSymbol { IsStatic: true } named ? named : invoke;
+            if (IsWritten(method, query, model) && IsInTree(step, model, stop)) yield return Written(method);
+        }
+    }
+
+    /// <summary>Whether generated code calls a method, or the <c>Invoke</c> of a type of delegates.</summary>
+    private static bool IsWritten(IMethodSymbol method, INamedTypeSymbol query, SemanticModel model)
+    {
+        if (method.MethodKind is not (MethodKind.Ordinary or MethodKind.DelegateInvoke) || method.Parameters.Length == 0 && method.IsStatic || method.ContainingType is not { } declaring || !IsCalled(declaring, query)) return false;
+        if (method.Parameters.Any(static p => p.RefKind != RefKind.None || p.Type.IsRefLikeType || !IsValue(p.Type) && p.Type is not (INamedTypeSymbol or IArrayTypeSymbol)) || declaring.IsRefLikeType || !IsValue(method.ReturnType)) return false;
+        return model.Compilation.IsSymbolAccessibleWithin(method, model.Compilation.Assembly) && IsNamed(declaring, model.Compilation) && Signature(method).Append(method.ReturnType).All(t => IsNamed(t, model.Compilation));
+    }
+
+    private static ITypeSymbol[] Signature(IMethodSymbol method) => [.. method.TypeArguments, .. method.Parameters.Select(static p => p.Type)];
+
+    private static GeneratedType Written(IMethodSymbol method)
+    {
+        INamedTypeSymbol declaring = method.ContainingType;
         string result = Name(method.ReturnType), type = Name(declaring), name = SyntaxFacts.GetKeywordKind(method.Name) == SyntaxKind.None ? method.Name : $"@{method.Name}";
         string arguments = method.TypeArguments.Length == 0 ? "" : $"<{string.Join(", ", method.TypeArguments.Select(Name))}>";
         ITypeSymbol[] given = [.. method.IsStatic ? [] : (ITypeSymbol[])[declaring], .. method.Parameters.Select(static p => p.Type)];
         string[] parameters = [.. given.Select(Name)];
         string on = method.IsStatic ? type : "_0[row]";
         string statements = $"""
-                    {Api}.UserFunctions.Register(typeof({type}), "{method.Name}", new global::System.Type[] {"{"} {string.Join(", ", signature.Select(static t => $"typeof({Name(t)})"))} {"}"},
+                    {Api}.UserFunctions.Register(typeof({type}), "{method.Name}", new global::System.Type[] {"{"} {string.Join(", ", Signature(method).Select(static t => $"typeof({Name(t)})"))} {"}"},
                         {Api}.UserFunction.Of<Call, {result}>(new {Api}.UserValue[] {"{"} {string.Join(", ", given.Select(Value))} {"}"}, {Value(method.ReturnType)}));
 
             """;

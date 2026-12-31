@@ -85,11 +85,15 @@ public sealed class AsOfJoinTests
         Query<int> inner = (Query<int>)trades.AsQuery().AsOfJoin(quotes, (t, q) => t.Time >= q.Time && q.Price > 5 && t.Quantity < 60, (t, q) => t.Id);
         Assert.Contains("Filter: (col(\"Quantity\") < 60L)", inner.Plan);
         Assert.Contains("Filter: (col(\"Price\") > 5)", inner.Plan);
-        Assert.Throws<QueryRefusedException>(() => trades.AsQuery().AsOfJoin(quotes, (t, q) => t.Time >= q.Time && s_isOurs(q.Venue), (t, q) => t.Id).ToList());
-        Assert.Throws<QueryRefusedException>(() => trades.AsQuery().AsOfLeftJoin(quotes, (t, q) => t.Time >= q.Time && s_isOurs(t.Venue), (t, q) => t.Id).ToList());
+        Assert.Throws<QueryRefusedException>(() => trades.AsQuery().AsOfJoin(quotes, (t, q) => t.Time >= q.Time && s_isOurs(q), (t, q) => t.Id).ToList());
+        Assert.Throws<QueryRefusedException>(() => trades.AsQuery().AsOfLeftJoin(quotes, (t, q) => t.Time >= q.Time && s_isOurs(q), (t, q) => t.Id).ToList());
+        // A delegate of a value is called: the same rows as of the test written out.
+        Assert.Equal(trades.AsQuery().AsOfJoin(quotes, (t, q) => t.Time >= q.Time && q.Venue > 1, (t, q) => new { t.Id, Of = q.Id }).ToList(),
+            trades.AsQuery().AsOfJoin(quotes, (t, q) => t.Time >= q.Time && s_isVenueOurs(q.Venue), (t, q) => new { t.Id, Of = q.Id }).ToList());
     }
 
-    private static readonly Func<int, bool> s_isOurs = static venue => venue > 0;
+    private static readonly Func<Quote, bool> s_isOurs = static quote => quote.Venue > 0;
+    private static readonly Func<int, bool> s_isVenueOurs = static venue => venue > 1;
 
     // Of one query text with another length of time each: the length is part of what a plan is kept by.
     [Fact]

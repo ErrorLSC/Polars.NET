@@ -633,9 +633,8 @@ module internal OperatorAndUdfTranslator =
                                 else
                                     mc.Object :: (mc.Arguments |> Seq.toList)
                             Some mc.Method, args
-                    | :? InvocationExpression as inv ->
-                        let args = inv.Arguments |> Seq.toList
-                        None, args
+                    // A delegate's call is one of its Invoke, on the delegate.
+                    | :? InvocationExpression as inv -> Some(inv.Expression.Type.GetMethod "Invoke"), inv.Expression :: List.ofSeq inv.Arguments
                     | _ -> None, []
 
                 let methodName =
@@ -671,9 +670,10 @@ module internal OperatorAndUdfTranslator =
                         // An object made of the row (the row itself, `x.Total()`) is no value to pass: say so, should the query be refused for it.
                         let scope = CompilationScope.Current
                         match dependentArgs |> List.tryFind (fun a -> a :? ParameterExpression && not (ClrTypeHelper.IsScalarType a.Type)), methodInfoOpt with
-                        | Some row, Some m when not scope.Backend.CallsBack && scope.FallbackReason.IsNone && isUsersMethod m ->
+                        | Some row, Some m when not scope.Backend.CallsBack && scope.FallbackReason.IsNone && (expr :? InvocationExpression || isUsersMethod m) ->
+                            let called = if expr :? InvocationExpression then "A delegate" else $"'{m.Name}'"
                             scope.FallbackReason <-
-                                Some $"'{m.Name}' is called on a {ClrTypeHelper.NameOf row.Type} of each row, which the engine does not make: write a static method, and pass it the columns it reads"
+                                Some $"{called} is called on a {ClrTypeHelper.NameOf row.Type} of each row, which the engine does not make: write a static method, and pass it the columns it reads"
                         | _ -> ()
                         None
                     else

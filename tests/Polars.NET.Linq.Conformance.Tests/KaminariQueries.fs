@@ -56,6 +56,20 @@ let ``values of a query`` () =
     Assert.Equal(over (sales.AsQueryable()), over (sales.AsQuery()))
 
 [<Fact>]
+let ``function values and delegates`` () =
+    let by = 3.0
+    let rate (amount: float) = amount * by
+    let rates = [| rate; sqrt |]
+    let picked = rates[1]
+    let two = fun (a: int) (b: float) -> float a + b
+    let told = Func<int, string>(fun no -> $"no {no}")
+    same true (fun sales _ _ -> sales.Select(fun s -> (s.No, rate s.Amount)))
+    same true (fun sales _ _ -> sales.Select(fun s -> (s.No, picked s.Amount)))
+    same true (fun sales _ _ -> sales.Select(fun s -> (s.No, two s.Shop s.Amount)))
+    same true (fun sales _ _ -> sales.Select(fun s -> (s.No, told.Invoke s.No)))
+    same true (fun sales _ _ -> query { for s in sales do where (picked s.Amount > 1.0); select (s.No, told.Invoke s.Shop) })
+
+[<Fact>]
 let ``the nearest row`` () =
     let steps = [| { No = 1; Shop = 1; Amount = 1.0; At = start.AddMinutes 5.0 }; { No = 2; Shop = 1; Amount = 2.0; At = start.AddMinutes 12.0 }; { No = 3; Shop = 4; Amount = 3.0; At = start.AddMinutes 1.0 } |]
     let last (within: TimeSpan) (s: Sale) = steps |> Array.filter (fun t -> t.Shop = s.Shop && t.At <= s.At && s.At - t.At <= within) |> Array.sortBy _.At |> Array.tryLast

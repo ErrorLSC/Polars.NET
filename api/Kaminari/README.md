@@ -84,13 +84,15 @@ record CityTotal(string City, decimal Total);
   result and what it is given of a row are one value each: a number, `bool`, `string`, `char`, `decimal`, a date or time, `Guid`, an enum, or one of them or null. Of a group it is given the values worked out: `Rate(g.Key, g.Sum(s => s.Need))`.
   * What is the same for every row may be of any type: an argument (`Rate(table, s.Need)`), or the object it is called on (`tariff.Of(s.Weight)`). A method of the row itself (`s.Total()`), and one given a list or a record of the row, is refused with the reason: write a
     static one, and pass it the columns it reads.
+  * A delegate in a variable, a field or a property is called the same way (`Func<double, double> rate; q.Select(s => rate(s.Need))`), also one of a type of your own, and one or a method's name given to a step over a list (`s.Tags.Count(isOurs)`). It is the one held when the query runs. Which
+    delegate it is may not differ from row to row.
   * So are methods of .NET's own that the engine has no operator for (`string.Compare(s.Name, "m")`), at the price of a call for each row; the plan shows both as `UDF:Compare(...)`. On a text that is null such a method is not called, and gives null.
   * It is called once for each row that is reached: not on rows a filter before it left out, nor in a branch of `&&`, `||`, `??` or `?:` that is not taken, nor where nothing reads what it gives. (Rows are gone through some thousands at a time: where a filter comes before a `First` or a `Take`, it is also called for rows behind the last one
     taken.) **Several threads call it at the same time**, on one object too: one that changes its own fields must be made for that.
   * Where a parameter without room for a null would be given one (the missing side of an outer join), it is not called and gives null.
   * What it throws is the query's failure, as it is.
   * It runs under the `CultureInfo.CurrentCulture` of whoever runs the query. Values of an `AsyncLocal<T>` do not reach it: hand them over as arguments.
-  * For methods the project's code can name (`internal` or `public`, their type too) the source generator writes the call into the engine's loop. Any other, and one in a query written in F#, is called through a delegate: some nanoseconds more a row, at
+  * For methods, and types of delegates, the project's code can name (`internal` or `public`, their type too) the source generator writes the call into the engine's loop. Any other, and one in a query written in F#, is called through a delegate: some nanoseconds more a row, at
     most eight parameters, and refused under Native AOT.
 * **The rows are not held.** `Query.ScanRows(rows)` and `AsQuery()` enumerate nothing. Each run enumerates the rows once for each time the query
   reads them (twice where it joins them with themselves, perhaps at the same time), on the engine's threads, a batch of

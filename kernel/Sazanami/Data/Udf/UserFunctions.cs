@@ -52,9 +52,12 @@ public static class UserFunctions
         if (refusal.Length > 0) return null;
         if (Generated(method, own) is { } generated) return generated;
         const string None = "no code was generated for it: that is made of methods a C# query calls and the project's code can name (make it, and the type it is in, internal or public)";
+        // (A delegate is called itself: it is no parameter then.)
+        bool isInvoke = method.DeclaringType!.IsSubclassOf(typeof(Delegate));
+        int given = isInvoke ? own.Length : parameters.Length;
         if (!RuntimeFeature.IsDynamicCodeSupported) refusal = $"this app runs without dynamic code (Native AOT), and {None}";
-        else if (parameters.Length > MostOfDelegates) refusal = $"it has {parameters.Length} parameters, and {None}; any other has at most {MostOfDelegates}";
-        else return Delegated.GetValue(method, OfDelegate);
+        else if (given > MostOfDelegates) refusal = $"it has {given} parameters, and {None}; any other has at most {MostOfDelegates}";
+        else return Delegated.GetValue(method, isInvoke ? OfInvoke : OfDelegate);
         return null;
     }
 
@@ -75,6 +78,32 @@ public static class UserFunctions
     private static UserFunction OfDelegate(MethodInfo method)
     {
         Type[] types = [.. method.IsStatic ? [] : (Type[])[method.DeclaringType!], .. method.GetParameters().Select(static p => p.ParameterType), method.ReturnType];
+        return Made(types, [.. types[..^1].Select(Value)], CreateDelegate(Expression.GetFuncType(types)));
+
+        // (A delegate takes a struct by reference: one made of a lambda takes its value.)
+        Delegate CreateDelegate(Type type)
+        {
+            if (method.IsStatic || !method.DeclaringType!.IsValueType) return method.CreateDelegate(type);
+            ParameterExpression[] given = [.. types[..^1].Select(static t => Expression.Parameter(t))];
+            return Expression.Lambda(type, Expression.Call(given[0], method, given[1..]), given).Compile();
+        }
+    }
+
+    /// <summary>The calls of delegates of a type, whose <paramref name="invoke"/> this is: of the one given for its first parameter, itself.</summary>
+    [UnconditionalSuppressMessage("AOT", "IL3050", Justification = "Called where there is dynamic code alone.")]
+    private static UserFunction OfInvoke(MethodInfo invoke)
+    {
+        Type[] types = [.. invoke.GetParameters().Select(static p => p.ParameterType), invoke.ReturnType];
+        Type of = invoke.DeclaringType!, func = Expression.GetFuncType(types);
+        UserValue[] values = [.. types[..^1].Select(Value)];
+        return new InvokeFunction([Value(of), .. values], Value(types[^1]), given => Made(types, values, given is null || of == func ? given : invoke.CreateDelegate(func, given)));
+    }
+
+    /// <summary>The calls of <paramref name="target"/>, a <c>Func</c> of <paramref name="types"/>.</summary>
+    [UnconditionalSuppressMessage("AOT", "IL3050", Justification = "Called where there is dynamic code alone.")]
+    [UnconditionalSuppressMessage("Trimming", "IL2055", Justification = "The types these are made over have no members that are asked for by reflection.")]
+    private static UserFunction Made(Type[] types, UserValue[] parameters, Delegate? target)
+    {
         Type call = (types.Length - 1) switch
         {
             1 => typeof(DelegateCall<,>),
@@ -86,20 +115,11 @@ public static class UserFunctions
             7 => typeof(DelegateCall<,,,,,,,>),
             _ => typeof(DelegateCall<,,,,,,,,>),
         };
-        UserValue[] values = [.. types.Select(Value)];
-        return (UserFunction)Activator.CreateInstance(typeof(UserFunction<,>).MakeGenericType(call.MakeGenericType(types), method.ReturnType),
-            [values[..^1], values[^1], Made(Expression.GetFuncType(types))])!;
-
-        // (A delegate takes a struct by reference: one made of a lambda takes its value.)
-        Delegate Made(Type type)
-        {
-            if (method.IsStatic || !method.DeclaringType!.IsValueType) return method.CreateDelegate(type);
-            ParameterExpression[] given = [.. types[..^1].Select(static t => Expression.Parameter(t))];
-            return Expression.Lambda(type, Expression.Call(given[0], method, given[1..]), given).Compile();
-        }
-
-        static UserValue Value(Type type) => (UserValue)Activator.CreateInstance(
-            (Nullable.GetUnderlyingType(type) is { } core && IsValue(core) ? typeof(OptionalValue<>).MakeGenericType(core)
-            : IsValue(type) ? typeof(ScalarValue<>).MakeGenericType(type) : typeof(GivenValue<>).MakeGenericType(type)))!;
+        return (UserFunction)Activator.CreateInstance(typeof(UserFunction<,>).MakeGenericType(call.MakeGenericType(types), types[^1]), [parameters, Value(types[^1]), target])!;
     }
+
+    [UnconditionalSuppressMessage("AOT", "IL3050", Justification = "Called where there is dynamic code alone.")]
+    private static UserValue Value(Type type) => (UserValue)Activator.CreateInstance(
+        (Nullable.GetUnderlyingType(type) is { } core && IsValue(core) ? typeof(OptionalValue<>).MakeGenericType(core)
+        : IsValue(type) ? typeof(ScalarValue<>).MakeGenericType(type) : typeof(GivenValue<>).MakeGenericType(type)))!;
 }

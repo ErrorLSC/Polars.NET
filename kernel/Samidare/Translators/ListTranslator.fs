@@ -151,7 +151,8 @@ module internal ListTranslator =
                && (i.GetGenericTypeDefinition() = typedefof<System.Collections.Generic.IDictionary<_, _>>
                    || i.GetGenericTypeDefinition() = typedefof<System.Collections.Generic.IReadOnlyDictionary<_, _>>))
 
-    /// A predicate or selector: a lambda, or a static method group (`s.All(char.IsLetter)`) as the lambda that calls it.
+    /// A predicate or selector: a lambda, or a static method group (`s.All(char.IsLetter)`) as the lambda that calls it; so is any other
+    /// delegate (`tags.Count(isOurs)`) for a backend that calls it on the items itself.
     let internal (|AsLambda|_|) (e: Expression) : LambdaExpression option =
         match e with
         | :? LambdaExpression as lam -> Some lam
@@ -164,7 +165,17 @@ module internal ListTranslator =
                     Some(Expression.Lambda(e.Type, Expression.Call(d.Method, parameters |> Array.map (fun p -> p :> Expression)), parameters))
                 else
                     None
+            | Some(:? Delegate) when CompilationScope.TryCurrent |> Option.exists (fun scope -> not scope.Backend.CallsBack) ->
+                let parameters = e.Type.GetMethod("Invoke").GetParameters() |> Array.map (fun p -> Expression.Parameter(p.ParameterType, p.Name))
+                Some(Expression.Lambda(e.Type, Expression.Invoke(e, parameters |> Array.map (fun p -> p :> Expression)), parameters))
             | _ -> None
+        | _ -> None
+
+    /// The function of a Select or a Where: a lambda, and for a backend that calls it on the items itself a delegate too.
+    let internal (|OfItems|_|) (e: Expression) : LambdaExpression option =
+        match e with
+        | :? LambdaExpression as lam -> Some lam
+        | AsLambda lam when CompilationScope.TryCurrent |> Option.exists (fun scope -> not scope.Backend.CallsBack) -> Some lam
         | _ -> None
 
     let internal isListContainer (t: Type) =
@@ -454,8 +465,8 @@ module internal ListTranslator =
             | "Any", [ AsLambda lam ] -> Some(ListAny(target, Some lam))
             | "All", [ AsLambda lam ] -> Some(ListAll(target, lam))
             | "Count", [ AsLambda lam ] when lam.Parameters.Count = 1 -> Some(ListCount(target, lam))
-            | "Select", [ :? LambdaExpression as lam ] when lam.Parameters.Count = 1 -> Some(ListSelect(target, lam))
-            | "Where", [ :? LambdaExpression as lam ] when lam.Parameters.Count = 1 -> Some(ListWhere(target, lam))
+            | "Select", [ OfItems lam ] when lam.Parameters.Count = 1 -> Some(ListSelect(target, lam))
+            | "Where", [ OfItems lam ] when lam.Parameters.Count = 1 -> Some(ListWhere(target, lam))
             // An aggregate of what a selector gives: the aggregate of the list it selects (Enumerable's own definition).
             | ("Sum" | "Average" | "Min" | "Max"), [ AsLambda lam ] when lam.Parameters.Count = 1 ->
                 let selected =

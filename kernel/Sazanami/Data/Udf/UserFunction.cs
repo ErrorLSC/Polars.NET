@@ -100,6 +100,12 @@ internal sealed class UserFunction<TCall, TResult>(UserValue[] parameters, UserV
     internal override UserRun Open(IUserArgument[] arguments) => new UserRun<TCall, TResult>(this, arguments, Target);
 }
 
+/// <summary>The <c>Invoke</c> of a type of delegates: <paramref name="of"/> makes the calls of the delegate given for its first parameter, over the others.</summary>
+internal sealed class InvokeFunction(UserValue[] parameters, UserValue result, Func<Delegate?, UserFunction> of) : UserFunction(parameters, result, null)
+{
+    internal override UserRun Open(IUserArgument[] arguments) => of((Delegate?)((UserConstant)arguments[0]).Value).Open(arguments[1..]);
+}
+
 /// <summary>One thread's calls of a user's method. Not thread-safe.</summary>
 internal abstract unsafe class UserRun(UserFunction function, IUserArgument[] arguments) : IDisposable
 {

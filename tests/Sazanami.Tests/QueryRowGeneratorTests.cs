@@ -93,11 +93,21 @@ public sealed class QueryRowGeneratorTests
     private const string Methods = """
         public interface IRule { double By(double a); }
         public class Rule : IRule { public double By(double a) => a; public virtual int Twice(int a) => a; }
+        public delegate string Label(string a);
+        public class Even { public bool Is(int a) => a % 2 == 0; }
         public class Own : Rule { public override int Twice(int a) => 2 * a; }
         public readonly struct Limit { public int Cut(int a) => a; }
         public static class Of
         {
             public static double One(double a) => a;
+            public static readonly Func<double, double> Rate = One;
+            public static readonly Func<double, double>[] Rates = { One, One };
+            public static readonly Label Named = a => a;
+            private delegate int Unnamed(int a);
+            private static readonly Unnamed Kept = a => a;
+            public static object Z(IQueryable<Row> r) => r.Select(x => Kept(x.Id));
+            public static readonly Func<int, bool> IsOdd = a => a % 2 == 1;
+            public static bool IsEven(int a) => a % 2 == 0;
             public static string? Two(string a, int? b) => a;
             public static T Same<T>(T a) => a;
             public static int @checked(DayOfWeek a, decimal b) => 1;
@@ -130,6 +140,13 @@ public sealed class QueryRowGeneratorTests
     [InlineData("R().Select(r => new Own().Twice(r.Id))", "call global::Rule.Twice(int)")]
     [InlineData("R().Select(r => default(Limit).Cut(r.Id))", "call global::Limit.Cut(int)")]
     [InlineData("R().Select(r => Of.Table(new Dictionary<string, int>(), r.Name))", "call global::Of.Table(global::System.Collections.Generic.Dictionary<string, int>, string)")]
+    [InlineData("R().Select(r => Of.Rate(r.Id))", "call global::System.Func<double, double>.Invoke(double)")]
+    [InlineData("R().Select(r => Of.Rate.Invoke(r.Id))", "call global::System.Func<double, double>.Invoke(double)")]
+    [InlineData("R().Select(r => Of.Rates[1](r.Id))", "call global::System.Func<double, double>.Invoke(double)")]
+    [InlineData("R().Select(r => Of.Named(r.Name))", "call global::Label.Invoke(string)")]
+    [InlineData("R().Select(r => r.Counts.Count(Of.IsOdd))", "call global::System.Func<int, bool>.Invoke(int)")]
+    [InlineData("R().Select(r => r.Counts.Count(Of.IsEven))", "call global::Of.IsEven(int)")]
+    [InlineData("R().Select(r => r.Counts.Count(new Even().Is))", "call global::System.Func<int, bool>.Invoke(int)")]
     public void AMethodAQueryCalls_IsRegistered(string query, string key) => Assert.Contains($"// {key}", Run($"{Rows} static object X() => {query}; }} {Methods}"));
 
     /// <summary>Not one in a lambda that is a delegate, one code cannot name, nor one whose values are none of the engine's.</summary>
@@ -141,6 +158,8 @@ public sealed class QueryRowGeneratorTests
     [InlineData("R().Select(r => new List<int>().Contains(r.Id))")]
     [InlineData("R().Select(r => r.Counts.Count())")]
     [InlineData("Of.X(R())")]
+    [InlineData("Of.Rate(2)")]
+    [InlineData("new int[3].Count(Of.IsOdd)")]
     public void AnyOtherMethod_IsNot(string code) => Assert.DoesNotContain("// call", Run($"{Rows} static object X() => {code}; }} {Methods}"));
 
     [Fact]

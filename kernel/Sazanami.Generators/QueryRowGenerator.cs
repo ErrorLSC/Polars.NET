@@ -20,7 +20,7 @@ public sealed class QueryRowGenerator : IIncrementalGenerator
     public void Initialize(IncrementalGeneratorInitializationContext context)
     {
         IncrementalValuesProvider<GeneratedType> types = context.SyntaxProvider.CreateSyntaxProvider(
-            static (node, _) => node is InvocationExpressionSyntax { Expression: MemberAccessExpressionSyntax or IdentifierNameSyntax or GenericNameSyntax } or QueryExpressionSyntax,
+            static (node, _) => node is InvocationExpressionSyntax { Expression: MemberAccessExpressionSyntax or IdentifierNameSyntax or GenericNameSyntax or ElementAccessExpressionSyntax or InvocationExpressionSyntax or ParenthesizedExpressionSyntax } or QueryExpressionSyntax,
             static (found, stop) => Of(found.Node, found.SemanticModel, stop)).SelectMany(static (found, _) => found);
 
         // One file: a type is seen at many places, and is registered once. (Texts alone from here on: an edit elsewhere ends at the comparison.)
@@ -60,6 +60,7 @@ public sealed class QueryRowGenerator : IIncrementalGenerator
         else if (model.GetSymbolInfo(node, stop).Symbol is IMethodSymbol called)
         {
             if (UserCalls.Of((InvocationExpressionSyntax)node, called, query, model, stop) is { } user) return ImmutableArray.Create(user);
+            if (RowTypes.FullName(called.ContainingType) == "System.Linq.Enumerable") return UserCalls.OfItems((InvocationExpressionSyntax)node, query, model, stop).ToImmutableArray();
             if (called is not { IsGenericMethod: true } method) return ImmutableArray<GeneratedType>.Empty;
             bool ofQueryable = RowTypes.FullName(method.ContainingType) is "System.Linq.Queryable" or "Kaminari.Linq.AsyncQueryExtensions";
             if (!ofQueryable && method.ContainingType.ContainingNamespace?.ToDisplayString() is not ("Kaminari" or "Kaminari.Linq")) return ImmutableArray<GeneratedType>.Empty;
