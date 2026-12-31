@@ -171,6 +171,7 @@ public partial class LinqSemanticsRegressionTests
         AssertNative(x => x.At.AddTicks(x.I % 1000 * 10));
         AssertNative(x => x.At.AddMicroseconds(x.Sh));
         AssertNative(x => DateTime.DaysInMonth(x.At.Year, x.At.Month));
+        AssertNative(x => DateTime.IsLeapYear(x.At.Year));
         AssertNative(x => DateTime.DaysInMonth(2023, 1 + (x.By & 11)));
     }
 

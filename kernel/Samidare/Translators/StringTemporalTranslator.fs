@@ -726,11 +726,7 @@ module internal StringTemporalTranslator =
                     (ScalarExpr.Function(ScalarFunction.StrToTime, [ strS; ScalarExpr.Literal(LiteralValue.Null LogicalTypes.String); ScalarExpr.Literal(LiteralValue.Bool true) ], LogicalTypes.Time)))
 
         | "IsLeapYear", [ yearExpr ] when isNull target && m.DeclaringType = typeof<DateTime> ->
-            eval ctx yearExpr
-            |> Option.map (fun yearS ->
-                let dateStrExpr = ScalarExpr.Function(ScalarFunction.FormatString, [ ScalarExpr.Literal(LiteralValue.String "{}-01-01"); yearS ], LogicalTypes.String)
-                let dtExpr = ScalarExpr.Function(ScalarFunction.StrToDate, [ dateStrExpr; ScalarExpr.Literal(LiteralValue.String "yyyy-MM-dd"); ScalarExpr.Literal(LiteralValue.Bool true) ], LogicalTypes.Date)
-                ScalarExpr.Function(ScalarFunction.DtIsLeapYear, [ dtExpr ], LogicalTypes.Boolean))
+            eval ctx yearExpr |> Option.map TemporalConstruction.isLeapYear
 
         // A format the engine does not write as .NET does leaves the call to a callback.
         | "ToString", formatExpr :: provider when formatExpr.Type = typeof<string> && provider.Length <= 1 && target.Type <> typeof<TimeSpan> ->

@@ -148,18 +148,26 @@ module internal TemporalConstruction =
         let micros = ScalarExpr.Binary(BinaryOp.TruncatedDivide, ScalarExpr.Cast(ticks, LogicalTypes.Int64, false), number 10L)
         ScalarExpr.Conditional(inRange, ScalarExpr.Cast(micros, LogicalTypes.Duration, false), ScalarExpr.Literal(LiteralValue.Null LogicalTypes.Duration))
 
+    /// Whether a year (an Int64) has a 29th of February.
+    let private hasLeapDay (year: ScalarExpr) : ScalarExpr =
+        let divides (n: int64) = ScalarExpr.Binary(BinaryOp.Eq, ScalarExpr.Binary(BinaryOp.Modulo, year, number n), number 0L)
+        ScalarExpr.Binary(BinaryOp.Or, ScalarExpr.Binary(BinaryOp.And, divides 4L, ScalarExpr.Unary(UnaryOp.Not, divides 100L)), divides 400L)
+
+    /// DateTime.IsLeapYear(year): null where .NET throws (a year outside 1 to 9999).
+    let internal isLeapYear (year: ScalarExpr) : ScalarExpr =
+        let year = asInt64 year
+        nullUnless [ year, 1L, 9999L ] LogicalTypes.Boolean (hasLeapDay year)
+
     /// DateTime.DaysInMonth(year, month): null where .NET throws (a year outside 1 to 9999, a month outside 1 to 12).
     let internal daysInMonth (year: ScalarExpr) (month: ScalarExpr) : ScalarExpr =
         let year, month = asInt64 year, asInt64 month
         let int32 (n: int) = ScalarExpr.Literal(LiteralValue.Int32 n)
         let is (n: int64) = ScalarExpr.Binary(BinaryOp.Eq, month, number n)
         let either a b = ScalarExpr.Binary(BinaryOp.Or, a, b)
-        let divides (n: int64) = ScalarExpr.Binary(BinaryOp.Eq, ScalarExpr.Binary(BinaryOp.Modulo, year, number n), number 0L)
-        let leap = either (ScalarExpr.Binary(BinaryOp.And, divides 4L, ScalarExpr.Unary(UnaryOp.Not, divides 100L))) (divides 400L)
         let days =
             ScalarExpr.Conditional(
                 is 2L,
-                ScalarExpr.Conditional(leap, int32 29, int32 28),
+                ScalarExpr.Conditional(hasLeapDay year, int32 29, int32 28),
                 ScalarExpr.Conditional(either (either (is 4L) (is 6L)) (either (is 9L) (is 11L)), int32 30, int32 31))
         nullUnless [ year, 1L, 9999L; month, 1L, 12L ] LogicalTypes.Int32 days
 
