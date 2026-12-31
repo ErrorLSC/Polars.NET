@@ -9,13 +9,13 @@ namespace Kaminari.Tests;
 /// <summary>Functions of the caller's in SQL (<see cref="SqlFunctions"/>): what they give, how they are named, and what is refused where.</summary>
 public sealed class SqlFunctionTests
 {
-    public static TheoryData<string> Names => new([.. SqlFunctions.Queries.Select(static q => q.Name)]);
+    public static TheoryData<string> Names => new([.. SqlFunctions.Queries.Concat(SqlFunctions.OfRows).Select(static q => q.Name)]);
 
     [Theory]
     [MemberData(nameof(Names))]
     public void AreCalled_AsLinqToObjectsCallsThem(string name)
     {
-        var (_, sql, expected) = SqlFunctions.Queries.Single(q => q.Name == name);
+        var (_, sql, expected) = SqlFunctions.Queries.Concat(SqlFunctions.OfRows).Single(q => q.Name == name);
         Assert.Equal(ShapeText.Of(expected(), true), ShapeText.Of(SqlFunctions.Run(sql), true));
     }
 

@@ -7,13 +7,13 @@ namespace Kaminari.Tests;
 /// <summary>Methods of the caller's called on the rows of a query: what they give is what LINQ to Objects has of the same query, through a delegate (<see cref="UserMethods"/>).</summary>
 public sealed class UserMethodTests
 {
-    public static TheoryData<string> Names => new([.. Queries.Concat(ThroughDelegates).Select(static q => q.Name)]);
+    public static TheoryData<string> Names => new([.. Queries.Concat(UserMethods.OfRows).Concat(ThroughDelegates).Select(static q => q.Name)]);
 
     [Theory]
     [MemberData(nameof(Names))]
     public void AreCalled_AsLinqToObjectsCallsThem(string name)
     {
-        Func<IQueryable<Item>, IQueryable<object?>> query = Queries.Concat(ThroughDelegates).Single(q => q.Name == name).Query;
+        Func<IQueryable<Item>, IQueryable<object?>> query = Queries.Concat(UserMethods.OfRows).Concat(ThroughDelegates).Single(q => q.Name == name).Query;
         Assert.Equal(query(Items.AsQueryable()).ToList(), query(Items.AsQuery()).ToList());
     }
 
