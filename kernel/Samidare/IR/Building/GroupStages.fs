@@ -311,7 +311,10 @@ module internal GroupStages =
         let withCallbacks (form: unit -> CompiledLogicalQuery) () =
             scope.WholeGroupCallbacks <- true
             try form () finally scope.WholeGroupCallbacks <- false
-        firstOf (if scope.WholeGroupCallbacks || SamidareConfig.DisallowUdfPushdown then forms else forms @ List.map withCallbacks forms)
+        let compiled = firstOf (if scope.WholeGroupCallbacks || SamidareConfig.DisallowUdfPushdown then forms else forms @ List.map withCallbacks forms)
+        if not (scope.Backend.CallsBack || isTranslated compiled) then
+            GroupRows.whyNotCalled tail |> Option.iter (fun reason -> scope.FallbackReason <- Some reason)
+        compiled
 
     /// GroupBy(key): the start of a grouped pipeline.
     let groupByKey (env: StageEnv) (continueWith: StageContinuation) (state: CompiledLogicalQuery) (rowShape: RowShape) (tail: LinqStage list) (keyLambda: LambdaExpression) : CompiledLogicalQuery =

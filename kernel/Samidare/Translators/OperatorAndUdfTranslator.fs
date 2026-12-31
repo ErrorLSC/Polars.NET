@@ -609,12 +609,20 @@ module internal OperatorAndUdfTranslator =
 
         if given |> List.forall Option.isSome then Some(List.choose id given) else None
 
-    /// An input as a call takes it: an enum as its number, where the backend has no type of enums (which a callback reads itself).
-    let private asStored (a: Expression) : Expression =
-        match ScalarExprOps.tryEnumUnderlyingType a.Type with
-        | Some underlying when not CompilationScope.Current.Backend.HasEnumType ->
-            Expression.Convert(a, (if a.Type.IsEnum then underlying else typedefof<Nullable<_>>.MakeGenericType underlying))
-        | _ -> a
+    /// An input as a call takes it: an enum as its number, where the backend has no type of enums (which a callback reads itself); of a list of them each.
+    let private evalStored (eval: ScalarExprEvaluator) (ctx: TranslationContext) (a: Expression) : ScalarExpr option =
+        let numberOf (t: Type) =
+            match ScalarExprOps.tryEnumUnderlyingType t with
+            | Some underlying when not CompilationScope.Current.Backend.HasEnumType -> Some(if t.IsEnum then underlying else typedefof<Nullable<_>>.MakeGenericType underlying)
+            | _ -> None
+        match numberOf a.Type, Kaminari.Sazanami.Data.Udf.UserFunctions.ItemOf a.Type with
+        | Some number, _ -> eval ctx (Expression.Convert(a, number))
+        | None, null -> eval ctx a
+        | None, item ->
+            let element = ScalarExpr.Column ""
+            match numberOf item |> Option.bind (translateEnumConvert element item) with
+            | Some each when each <> element -> eval ctx a |> Option.map (fun list -> ScalarExpr.Function(ScalarFunction.ListEval, [ list; each ], LogicalTypes.ListOfUnknown))
+            | _ -> eval ctx a
 
     let internal tryTranslateUdfInvocation (eval: ScalarExprEvaluator) (ctx: TranslationContext) (expr: Expression) : ScalarExpr option =
         try
@@ -664,7 +672,7 @@ module internal OperatorAndUdfTranslator =
                     // Every dependent argument must be translatable to a symbolic ScalarExpr
                     let translatedDependentArgs =
                         dependentArgs
-                        |> List.map (fun a -> eval ctx (asStored a) |> Option.map (fun s -> a, s))
+                        |> List.map (fun a -> evalStored eval ctx a |> Option.map (fun s -> a, s))
 
                     if translatedDependentArgs.IsEmpty || translatedDependentArgs |> List.exists Option.isNone then
                         // An object made of the row (the row itself, `x.Total()`) is no value to pass: say so, should the query be refused for it.

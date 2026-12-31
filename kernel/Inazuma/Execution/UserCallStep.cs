@@ -21,7 +21,10 @@ internal sealed class UserCallStep(int target, int[] inputs, UserFunction functi
     public override bool TakesSelection => true;
 
     /// <summary>Texts of a dictionary are made strings of once each, however many rows have them.</summary>
-    public override bool TakesEntries { get; } = function.Parameters.Any(static p => p.IsText);
+    public override bool TakesEntries { get; } = function.Parameters.Any(static p => p.IsText) && !function.Parameters.Any(static p => p.IsSeveral);
+
+    /// <summary>Whether the method is given several values a row, a group's or a list's: a call may be worth a thread, however few rows there are.</summary>
+    public bool TakesSeveral { get; } = function.Parameters.Any(static p => p.IsSeveral);
 
     public override bool MayFail => true;
 

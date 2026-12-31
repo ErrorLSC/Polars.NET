@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Collections.Frozen;
 using System.ComponentModel;
 using System.Diagnostics.CodeAnalysis;
 using System.Linq.Expressions;
@@ -44,9 +45,9 @@ public static class UserFunctions
             var (type, name) = parameters[p];
             if (type.IsByRef) refusal = $"its parameter '{name}' is passed by reference";
             else if (type.IsByRefLike || type.IsPointer) refusal = $"its parameter '{name}' is a {Shown(type)}, which lies on the stack";
-            else if (isGiven[p] || IsValue(type)) continue;
+            else if (isGiven[p] || IsValue(type) || ItemOf(type) is not null && (p > 0 || method.IsStatic)) continue;
             else if (p == 0 && !method.IsStatic) refusal = $"it is called on a {Shown(type)} of each row, which the engine does not make: write a static method, and pass it the columns it reads";
-            else refusal = $"its parameter '{name}' is a {Shown(type)}, no single value ({Values}), and not the same for every row";
+            else refusal = $"its parameter '{name}' is a {Shown(type)}, no single value ({Values}), nor several of them (an array, a List or an interface of those), and not the same for every row";
         }
         if (refusal.Length == 0 && !IsValue(method.ReturnType)) refusal = $"it gives a {Shown(method.ReturnType)}, no single value ({Values})";
         if (refusal.Length > 0) return null;
@@ -64,6 +65,12 @@ public static class UserFunctions
     private const string Values = "a number, bool, string, char, DateTime, DateTimeOffset, DateOnly, TimeOnly, TimeSpan, Guid or an enum, or one of them or null";
 
     private static bool IsValue(Type type) => UserValue.StoredAs(Nullable.GetUnderlyingType(type) ?? type) is not null;
+
+    /// <summary>The type of the values that a parameter of several takes: of an array, a List, or an interface an array has. Null for another type.</summary>
+    internal static Type? ItemOf(Type type) =>
+        (type.IsSZArray ? type.GetElementType() : type.IsGenericType && s_severals.Contains(type.GetGenericTypeDefinition()) ? type.GetGenericArguments()[0] : null) is { } item && IsValue(item) ? item : null;
+
+    private static readonly FrozenSet<Type> s_severals = FrozenSet.ToFrozenSet([typeof(List<>), typeof(IEnumerable<>), typeof(IReadOnlyList<>), typeof(IReadOnlyCollection<>), typeof(IList<>), typeof(ICollection<>)]);
 
     private static string Shown(Type type) => Marshalling.ClrTypeHelper.NameOf(type);
 
@@ -121,5 +128,6 @@ public static class UserFunctions
     [UnconditionalSuppressMessage("AOT", "IL3050", Justification = "Called where there is dynamic code alone.")]
     private static UserValue Value(Type type) => (UserValue)Activator.CreateInstance(
         (Nullable.GetUnderlyingType(type) is { } core && IsValue(core) ? typeof(OptionalValue<>).MakeGenericType(core)
-        : IsValue(type) ? typeof(ScalarValue<>).MakeGenericType(type) : typeof(GivenValue<>).MakeGenericType(type)))!;
+        : ItemOf(type) is { } item ? typeof(ItemsValue<,>).MakeGenericType(type, item)
+        : IsValue(type) ? typeof(ScalarValue<>).MakeGenericType(type) : typeof(GivenValue<>).MakeGenericType(type)), ItemOf(type) is { } of ? [Value(of)] : [])!;
 }

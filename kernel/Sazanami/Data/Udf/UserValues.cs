@@ -26,11 +26,19 @@ public abstract class UserValue
     /// <summary>One of those, or null.</summary>
     public static UserValue OrNull<T>() where T : struct => new OptionalValue<T>();
 
+    /// <summary>
+    /// Several values, each an <paramref name="item"/>, as the parameter's type <typeparamref name="TItems"/>: a <c>List&lt;T&gt;</c>, an array, or an interface an array has.
+    /// </summary>
+    public static UserValue Items<TItems, T>(UserValue item) where TItems : class => new ItemsValue<TItems, T>(item);
+
     /// <summary>Whether it is given to the method where it is null.</summary>
     internal abstract bool TakesNull { get; }
 
     /// <summary>Whether its values are strings, which are made of a column's.</summary>
     internal virtual bool IsText => false;
+
+    /// <summary>Whether each is several values: the items of a list.</summary>
+    internal virtual bool IsSeveral => false;
 
     /// <summary>The type its values have in a column.</summary>
     internal abstract IArrowType Stored { get; }
@@ -40,8 +48,11 @@ public abstract class UserValue
     {
         (StringViewType, StringType or StringViewType) or (TimestampType, TimestampType) or (DurationType, DurationType) or (Time64Type, Time32Type or Time64Type) or (Decimal128Type, Decimal128Type) => true,
         (BinaryViewType, _) => type is BinaryType or BinaryViewType || ArrowTypes.IsUuid(type),
+        (ListType, ListType or LargeListType or FixedSizeListType) => HasItemsFrom(((NestedType)type).Fields[0].DataType),
         var (stored, _) => stored.TypeId == type.TypeId,
     };
+
+    private protected virtual bool HasItemsFrom(IArrowType type) => false;
 
     /// <summary>Memory for the values of a block, which come from or go to columns of <paramref name="type"/>.</summary>
     internal abstract UserBuffer Open(IArrowType type);
@@ -102,6 +113,19 @@ internal sealed class OptionalValue<T> : UserValue where T : struct
     internal override UserBuffer Open(IArrowType type) => new OptionalBuffer<T>(type);
 }
 
+internal sealed class ItemsValue<TItems, T>(UserValue item) : UserValue where TItems : class
+{
+    internal override bool TakesNull => true;
+
+    internal override bool IsSeveral => true;
+
+    internal override IArrowType Stored { get; } = new ListType(item.Stored);
+
+    private protected override bool HasItemsFrom(IArrowType type) => item.IsReadFrom(type);
+
+    internal override UserBuffer Open(IArrowType type) => new ItemsBuffer<TItems, T>((UserBuffer<T>)item.Open((type as NestedType)?.Fields[0].DataType ?? item.Stored), item.TakesNull);
+}
+
 /// <summary>The values of a block of rows that a user's method is given for a parameter, or gave.</summary>
 internal abstract class UserBuffer : IDisposable
 {
@@ -113,6 +137,9 @@ internal abstract class UserBuffer : IDisposable
 
     /// <summary>The values of <paramref name="rows"/> of a column (those of others are undefined); null where the type has one.</summary>
     public abstract void Load(in ColumnBlock block, ReadOnlySpan<ulong> rows, int length, BlockScratch scratch);
+
+    /// <summary>Takes out of <paramref name="rows"/> those of a column that hold a null a method has no room for.</summary>
+    public virtual void LeaveOut(in ColumnBlock block, Span<ulong> rows, int length) { }
 
     /// <summary>The values as a column, null but for <paramref name="rows"/>, from which it takes those that are null (its memory is the column's from here on).</summary>
     public abstract ColumnBlock Store(Span<ulong> rows, int length, BlockScratch scratch);

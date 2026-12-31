@@ -81,9 +81,12 @@ record CityTotal(string City, decimal Total);
   it, and no step of a query is ever run over the rows in memory unasked: not a filter or a projection the compiler
   cannot write for the engine. Whoever wants a step run in memory ends the query before it with `AsEnumerable()`.
 * **Methods of your own** are called by the engine, on the rows as it goes through them: `q.Where(s => s.Paid).Select(s => new { s.Id, Band = Planning.Band(s.Need) })`, in a filter, a key or an aggregate too. Its
-  result and what it is given of a row are one value each: a number, `bool`, `string`, `char`, `decimal`, a date or time, `Guid`, an enum, or one of them or null. Of a group it is given the values worked out: `Rate(g.Key, g.Sum(s => s.Need))`.
-  * What is the same for every row may be of any type: an argument (`Rate(table, s.Need)`), or the object it is called on (`tariff.Of(s.Weight)`). A method of the row itself (`s.Total()`), and one given a list or a record of the row, is refused with the reason: write a
+  result and what it is given of a row are one value each: a number, `bool`, `string`, `char`, `decimal`, a date or time, `Guid`, an enum, or one of them or null. Of a group it is given the values worked out: `Rate(g.Key, g.Sum(s => s.Need))`,
+  or a value of all its rows at once (below).
+  * What is the same for every row may be of any type: an argument (`Rate(table, s.Need)`), or the object it is called on (`tariff.Of(s.Weight)`). A method of the row itself (`s.Total()`), and one given rows or a record of a row, is refused with the reason: write a
     static one, and pass it the columns it reads.
+  * A parameter of several values (`T[]`, `List<T>`, `IEnumerable<T>`, `IReadOnlyList<T>`, and the other interfaces an array has) is given those of a group, `Planning.AtRank(g.Select(s => s.Need).ToArray(), 0.9)`, of the matches of a `join .. into`, or of a column of lists, `Score(s.Tags)`: in the
+    rows' order, or that of an `OrderBy` before the `Select`. The method is called once for each group, on groups side by side; the array is the call's own, to sort or to keep. A group's values are held in memory for that. Of values without room for a null one that is null leaves the call out, and it gives null.
   * A delegate in a variable, a field or a property is called the same way (`Func<double, double> rate; q.Select(s => rate(s.Need))`), also one of a type of your own, and one or a method's name given to a step over a list (`s.Tags.Count(isOurs)`). It is the one held when the query runs. Which
     delegate it is may not differ from row to row.
   * So are methods of .NET's own that the engine has no operator for (`string.Compare(s.Name, "m")`), at the price of a call for each row; the plan shows both as `UDF:Compare(...)`. On a text that is null such a method is not called, and gives null.

@@ -187,6 +187,12 @@ internal sealed class StageInput(Stage stage, SharedRows?[] gathered, EngineOpti
     /// <summary>The rows, counted as joins make them, that are worth a thread of their own where there are few of them in all.</summary>
     private const int ShareRows = 8192;
 
+    /// <summary>The pieces a thread is given of the rows of a stage before or of an entry, about, where a method of the user's is called on several values of each.</summary>
+    private const int PiecesOfCalls = 8;
+
+    /// <summary>Whether a step calls a method of the user's on several values of a row.</summary>
+    public bool CallsOnSeveral { get; } = stage.Pipelines.Any(static p => p.Steps.Any(static s => s is UserCallStep { TakesSeveral: true }));
+
     private int _fanOut = 1; // how many rows a join makes of one that enters, about
 
     /// <summary>Where the result's columns lie in a batch of the source, where pieces of it may be handed on; null: none is.</summary>
@@ -244,6 +250,7 @@ internal sealed class StageInput(Stage stage, SharedRows?[] gathered, EngineOpti
             long parts = Math.Clamp((long)_rows.Count * _fanOut / ShareRows, 1, shares);
             most = (int)Math.Min(most, Math.Max(1, (_rows.Count + parts - 1) / parts));
         }
+        if (CallsOnSeveral && options.Workers > 1 && stage.Pipelines[_at].Source is null) most = Math.Min(most, Math.Max(1, _rows.Count / (PiecesOfCalls * options.Workers)));
         Most = most;
         int length = (int)Math.Min(_take, Math.Min(most, Math.Min(_rows.Count, _rows.Blocks.EndOfPiece(_next)) - _next));
         long items = Items(_rows.Blocks, _lists, _next, length);

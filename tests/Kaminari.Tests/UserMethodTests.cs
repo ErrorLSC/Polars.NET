@@ -27,12 +27,66 @@ public sealed class UserMethodTests
         Assert.All(rows, static r => Assert.Equal(r.Id % 2 == 0 ? Open.Taxed(r.Id * 0.75) : null, r.P));
     }
 
+    /// <summary>Of several values one that is null, where they have no room for it: the method is not called either. A list that is null is given as null, one of no items as such.</summary>
+    [Fact]
+    public void ANull_AmongSeveralWithoutOne_IsNull()
+    {
+        (int Id, int? N)[] rows = [.. Items.AsQuery().Where(static x => x.Id < 9).LeftJoin(Items.AsQuery().Where(static y => y.Id % 2 == 0), static x => x.Id, static y => y.Id, static (x, y) => new { x.Id, y })
+            .GroupBy(static p => p.Id / 2).Select(static g => new { g.Key, N = (int?)Several.Folded(g.Select(p => p.y!.Id).ToArray()) }).ToList().Select(static r => (r.Key, r.N))];
+        Assert.Equal([(0, null), (1, null), (2, null), (3, null), (4, Several.Folded([8]))], rows);
+        Tagged[] tagged = [new(1, null), new(2, []), new(3, ["a", "bc"])];
+        Assert.Equal([1, 0, 0], tagged.AsQuery().Select(static x => Several.IsNone(x.Tags)).ToList());
+        Assert.Equal([0, 32], tagged.AsQuery().Where(static x => x.Id > 1).Select(static x => Several.Tags(x.Tags!)).ToList());
+    }
+
+    internal sealed record Tagged(int Id, string[]? Tags);
+
+    /// <summary>Each call has an array of its own: one that is changed or kept is no other call's.</summary>
+    [Fact]
+    public void AnArray_IsTheCallsOwn()
+    {
+        s_kept.Clear();
+        Items.AsQuery().GroupBy(static x => x.Id % 7).Select(static g => Kept(g.Select(x => x.Id).ToArray())).ToList();
+        Assert.Equal(7, s_kept.Distinct().Count());
+        Assert.Equal(Items.GroupBy(static x => x.Id % 7).Select(static g => g.Sum(static x => x.Id)).Order(), s_kept.Select(static k => k.Sum()).Order());
+    }
+
+    private static readonly System.Collections.Concurrent.ConcurrentBag<int[]> s_kept = [];
+
+    internal static int Kept(int[] ids)
+    {
+        s_kept.Add(ids);
+        return ids.Length;
+    }
+
+    /// <summary>The calls on groups run side by side, however few the groups are: one call may cost much.</summary>
+    [Fact]
+    public void CallsOnGroups_RunSideBySide()
+    {
+        if (Environment.ProcessorCount < 2) return;
+        s_together = 0;
+        s_twoAtOnce.Reset();
+        Assert.Equal([1, 1, 1], Items.AsQuery().GroupBy(static x => x.Id % 3).Select(static g => Together(g.Select(x => x.Id).ToArray())).ToList());
+    }
+
+    private static int s_together;
+    private static readonly ManualResetEventSlim s_twoAtOnce = new();
+
+    // 1 once two calls were under way at a time.
+    internal static int Together(int[] ids)
+    {
+        if (Interlocked.Increment(ref s_together) == 2) s_twoAtOnce.Set();
+        bool met = s_twoAtOnce.Wait(TimeSpan.FromSeconds(30));
+        return met ? 1 : 0;
+    }
+
     /// <summary>What a method throws is the query's failure as it is: that of the first row.</summary>
     [Fact]
     public void WhatItThrows_ComesOut_OfTheFirstRow()
     {
         Assert.Equal("no stock at all", Assert.Throws<InvalidOperationException>(() => Items.AsQuery().Select(static x => Open.PerUnit(x.Price, x.Id % 3)).ToList()).Message);
         Assert.Equal("item 17", Assert.Throws<ArgumentException>(() => Items.AsQuery().Select(static x => Fails(x.Id)).ToList()).Message);
+        Assert.Equal("no values", Assert.Throws<ArgumentException>(() => Items.AsQuery().GroupBy(static x => x.Id % 7).Select(static g => Several.Least(g.Where(x => x.Id < 0).Select(x => x.Price).ToArray())).ToList()).Message);
         // A row behind the last one taken fails nothing.
         Assert.Equal(10, Items.AsQuery().Select(static x => Fails(x.Id)).Take(10).ToList().Count);
         Assert.Equal(0, Items.AsQuery().Select(static x => Fails(x.Id)).First());
@@ -66,14 +120,18 @@ public sealed class UserMethodTests
         return id;
     }
 
-    internal static double Summed(double[] prices) => prices.Sum();
+    internal static double OfSet(HashSet<string> tags) => tags.Count;
+
+    internal static double OfRows(IEnumerable<Item> rows) => rows.Count();
 
     /// <summary>What is not called is refused before a row is read, with the reason.</summary>
     [Fact]
     public void WhatIsNotCalled_IsRefusedByName()
     {
         Assert.Contains("write a static method, and pass it the columns", Message(static q => q.Select(static x => x.Total())), StringComparison.Ordinal);
-        Assert.Contains("'prices' is a Double[]", Message(static q => q.Select(static x => Summed(new[] { x.Price, x.Cost > 3 ? 1 : 2 }))), StringComparison.Ordinal);
+        Assert.Contains("'tags' is a HashSet`1", Message(static q => q.Select(static x => OfSet(x.Tags.ToHashSet()))), StringComparison.Ordinal);
+        Assert.Contains("'OfRows' is given rows of a group", Message(static q => q.GroupBy(static x => x.Id % 7).Select(static g => OfRows(g))), StringComparison.Ordinal);
+        Assert.Contains("'rows' is a IEnumerable`1", Message(static q => q.GroupBy(static x => x.Id % 7).Select(static g => OfRows(g.Where(x => x.IsOpen).ToList()))), StringComparison.Ordinal);
         Func<Item, double> ofRow = static x => x.Price;
         Assert.Contains("A delegate is called on a Item of each row", Message(q => q.Select(x => ofRow(x))), StringComparison.Ordinal);
         Func<double, double> up = static p => p + 1, down = static p => p - 1;

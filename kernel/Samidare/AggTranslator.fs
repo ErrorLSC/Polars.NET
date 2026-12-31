@@ -770,7 +770,8 @@ module AggTranslator =
               OfGroup = tryTranslateAggCore groupParamName scalarColOpt wholeRowStructOpt rowShape
               AreRows = true }
         try
-            if SamidareConfig.DisallowUdfPushdown || isNull expr || expr.Type = typeof<System.Void> then
+            // (A backend that calls the method itself has the group's sequences collected into lists first, and calls it on the row of those: GroupRows.)
+            if not CompilationScope.Current.Backend.CallsBack || SamidareConfig.DisallowUdfPushdown || isNull expr || expr.Type = typeof<System.Void> then
                 None
             else
                 let methodInfoOpt, rawArgs =

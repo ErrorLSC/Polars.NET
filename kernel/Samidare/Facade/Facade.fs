@@ -402,6 +402,34 @@ type QueryCompiler =
     static member RewriteWhereFSharp(expr: Expression) : Expression =
         if FSharpAst.isWrittenInFSharp expr then QueryCompiler.RewriteFSharpQuery expr else expr
 
+    /// The query with each sequence that a method or a delegate of the caller's is given of a row or a group (`F(g.Select(x => x.Price))`) collected into an
+    /// array, which is a value: for a backend that calls it itself.
+    static member CollectGivenSequences(expr: Expression) : Expression =
+        let collected (arguments: System.Collections.ObjectModel.ReadOnlyCollection<Expression>) (parameters: Reflection.ParameterInfo array) =
+            [| for argument, parameter in Seq.zip arguments parameters do
+                   let isLazy =
+                       match (ExpressionPatterns.unwrap argument).Type with
+                       | t when t.IsGenericType ->
+                           let t = t.GetGenericTypeDefinition()
+                           t = typedefof<System.Collections.Generic.IEnumerable<_>> || t = typedefof<System.Linq.IOrderedEnumerable<_>> || t = typedefof<System.Linq.IGrouping<_, _>>
+                       | _ -> false
+                   match Kaminari.Sazanami.Data.Udf.UserFunctions.ItemOf parameter.ParameterType with
+                   | null -> argument
+                   | item when isLazy && parameter.ParameterType.IsInterface && not (ExpressionPatterns.freeParameters argument).IsEmpty ->
+                       Expression.Call(typeof<System.Linq.Enumerable>, "ToArray", [| item |], argument) :> Expression
+                   | _ -> argument |]
+        { new ExpressionVisitor() with
+            override _.VisitMethodCall call =
+                match base.VisitMethodCall call with
+                | :? MethodCallExpression as call when OperatorAndUdfTranslator.isUsersMethod call.Method -> call.Update(call.Object, collected call.Arguments (call.Method.GetParameters()))
+                | other -> other
+            override _.VisitInvocation call =
+                match base.VisitInvocation call with
+                | :? InvocationExpression as call when not (call.Expression :? LambdaExpression) ->
+                    call.Update(call.Expression, collected call.Arguments (call.Expression.Type.GetMethod("Invoke").GetParameters()))
+                | other -> other
+        }.Visit expr
+
     /// Whether a stage is applied after the native plan is collected (shuffle, chunk, ...), so that the plan's rows are not
     /// yet the query's.
     static member IsPostCollect(stage: LinqStage) : bool = LinqStageTraits.isPostCollect stage

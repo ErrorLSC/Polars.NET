@@ -50,10 +50,35 @@ internal static class UserMethods
         public static int Digits(string text) => text.Count(char.IsAsciiDigit);
     }
 
+    /// <summary>Methods given several values of a group or a list, whose results tell their order too.</summary>
+    internal static class Several
+    {
+        // (Sorts what it is given, which is its own.)
+        public static double AtRank(double[] values, double share)
+        {
+            Array.Sort(values);
+            return values.Length == 0 ? -1 : values[(int)((values.Length - 1) * share)];
+        }
+
+        public static int Folded(int[] ids) => ids.Aggregate(17, static (sum, id) => unchecked(sum * 31 + id));
+        public static int OfList(List<int> ids) => ids.Count == 0 ? -1 : ids[^1] * 3 + ids.Count;
+        public static int OfReadOnly(IReadOnlyList<int> ids) => ids.Count == 0 ? -1 : ids[0] * 5 + ids.Count;
+        public static double OfSequence(IEnumerable<double> values) => values.Select(static (v, i) => v * (i % 3)).Sum();
+        public static string? Texts(IEnumerable<string?> texts, string between) => string.Join(between, texts.Take(5).Select(static t => t ?? "null")) is { Length: > 0 } joined ? joined : null;
+        public static int Tags(string[] tags) => tags.Sum(static t => t.Length) * 10 + tags.Length;
+        public static double Both(double[] prices, int?[] stock, double by) => prices.Length > stock.Length ? -1 : prices.Zip(stock, static (p, s) => p * (s ?? 1)).Sum() + by;
+        public static long Moments(DateTime[] at, DateOnly[] day, TimeSpan[] took) => at.Length + at[^1].Ticks % 1000003 + day[0].DayNumber + took[^1].Ticks % 1009;
+        public static string Kinds(char[] letters, bool[] open, Guid[] keys, decimal[] costs) => $"{new string(letters[..Math.Min(3, letters.Length)])} {open.Count(static o => o)} {keys[^1]} {costs.Sum():0.00}";
+        public static int Grades(Grade[] grades, Grade?[] maybe) => grades.Sum(static g => (int)g) * 100 + maybe.Count(static m => m == Grade.High);
+        public static double Least(IReadOnlyCollection<double> values) => values.Count == 0 ? throw new ArgumentException("no values") : values.Min();
+        public static int IsNone(string[]? tags) => tags is null ? 1 : 0;
+    }
+
     // Not to be named by generated code: called through a delegate.
     private static class Hidden
     {
         public static double Taxed(double price) => price * 1.1 + 1;
+        public static double Spread(double[] prices, List<int?> stock, IEnumerable<string> names) => prices.Max() - prices.Min() + stock.Count(static s => s is null) + names.First().Length;
         public static string? Joined(string name, string? note) => note is null ? null : $"{name}/{note}";
         public static int? Halved(int? stock) => stock is { } s && s % 2 == 0 ? s / 2 : null;
         public static Grade? OtherOrNull(Grade? grade) => grade is null ? Grade.Low : null;
@@ -117,6 +142,33 @@ internal static class UserMethods
             A = x.Tags.Count(isFirst), B = x.Tags.Any(isFirst), C = x.Tags.All(isFirst), D = x.Tags.Where(isFirst).Count(), E = x.Tags.Sum(size), F = x.Tags.Count(t => isFirst(t) && size(t) == 2), G = x.Tags.FirstOrDefault(isFirst),
         }); }),
         ("methods by name of a list's items", static q => { Tariff of = new(2); return q.Select(x => new { A = x.Tags.Sum(Open.Digits), B = x.Tags.Select(t => t.Length * 1.0).Sum(of.Of), C = x.Tags.Select(Open.Digits).Sum() }); }),
+        ("a group's values", static q => q.GroupBy(static x => x.Id % 7).Select(static g => new { g.Key, A = Several.AtRank(g.Select(x => x.Price).ToArray(), 0.9), B = Several.Folded(g.Select(x => x.Id).ToArray()) })),
+        ("a group's values, ordered, some of them", static q => q.GroupBy(static x => x.Id % 7).Select(static g => new
+        {
+            g.Key, N = g.Count(), A = Several.Folded(g.Where(x => x.IsOpen).OrderByDescending(x => x.Name).ThenBy(x => x.Id).Select(x => x.Id).Take(20).ToArray()), B = Several.AtRank(g.Select(x => x.Price * 2).ToArray(), g.Key / 10.0),
+        })),
+        ("a group's values as a list and as interfaces", static q => q.GroupBy(static x => x.Id % 900).Select(static g => new
+        {
+            g.Key, A = Several.OfList(g.Select(x => x.Id).ToList()), B = Several.OfReadOnly(g.Select(x => x.Id).ToList()), C = Several.OfReadOnly(g.Select(x => x.Id).ToArray()), D = Several.OfSequence(g.Select(x => x.Price)), E = Several.OfSequence(g.OrderByDescending(x => x.Id).Select(x => x.Price)),
+        })),
+        ("a group of values", static q => q.GroupBy(static x => x.Id % 7, static x => x.Price).Select(static g => new { g.Key, A = Several.OfSequence(g) })),
+        ("a group and its key", static q => q.GroupBy(static x => x.Id % 7, static x => x.Price, static (key, prices) => new { key, A = Several.OfSequence(prices) })),
+        ("a group's texts", static q => q.GroupBy(static x => x.Id % 70).Select(static g => new { g.Key, A = Several.Texts(g.Select(x => x.Note), "+"), B = Several.Texts(g.Select(x => x.Name).Distinct(), g.Key.ToString()) })),
+        ("a group's values of several types", static q => q.GroupBy(static x => x.Id % 7).Select(static g => new
+        {
+            A = Several.Both(g.Select(x => x.Price).ToArray(), g.Select(x => x.Stock).ToArray(), g.Sum(x => x.Price)), B = Several.Moments(g.Select(x => x.At).ToArray(), g.Select(x => x.Day).ToArray(), g.Select(x => x.Took).ToArray()),
+            C = Several.Kinds(g.Select(x => x.Letter).ToArray(), g.Select(x => x.IsOpen).ToArray(), g.Select(x => x.Key).ToArray(), g.Select(x => x.Cost).ToArray()),
+        })),
+        ("a group's enums", static q => q.GroupBy(static x => x.Id % 7).Select(static g => new { A = Several.Grades(g.Select(x => x.Grade).ToArray(), g.Select(x => x.Maybe).ToArray()) })),
+        ("a group's values, tested and ordered by", static q => q.GroupBy(static x => x.Id % 90).Where(static g => Several.AtRank(g.Select(x => x.Price).ToArray(), 0.5) > 1850).OrderByDescending(static g => Several.OfSequence(g.Select(x => x.Price))).Select(static g => new { g.Key, M = g.Max(x => x.Id) })),
+        ("all the rows' values", static q => q.GroupBy(static x => 1).Select(static g => new { A = Several.Folded(g.Select(x => x.Id).ToArray()) })),
+        ("a query expression's group", static q => from x in q group x by new { x.Letter, x.IsOpen } into g let m = Several.AtRank(g.Select(x => x.Price).ToArray(), 0.5) where m > 1880 orderby g.Key.Letter, g.Key.IsOpen select new { g.Key.Letter, g.Key.IsOpen, m }),
+        ("a delegate of a group's values, several", static q => { Func<double[], int, double> of = static (values, at) => values[at]; return q.GroupBy(static x => x.Id % 7).Select(g => new { A = of(g.Select(x => x.Price).ToArray(), 3) }); }),
+        ("a column of lists", static q => q.Select(static x => new { A = Several.Tags(x.Tags), B = Several.Texts(x.Tags, "-"), C = Several.Tags(x.Tags.Where(t => t != "t0").ToArray()), D = Several.Texts(x.Tags.Select(t => t + "'"), ",") })),
+        ("a column of lists, tested before", static q => q.Where(static x => x.Id % 5 != 0).Select(static x => new { x.Id, A = x.Id % 3 == 0 ? Several.Tags(x.Tags) : -1 })),
+        ("a list written out", static q => q.Select(static x => new { A = Several.OfSequence(new[] { x.Price, x.Id, 3 }) })),
+        ("the matches of a row", static q => q.GroupJoin(q.Where(static y => y.Id % 2 == 0), static x => x.Id % 50, static y => y.Id, static (x, ys) => new { x.Id, A = Several.OfSequence(ys.Select(y => y.Price)), B = Several.Folded(ys.Select(y => y.Id).ToArray()) })),
+        ("the rows of a query for a row", static q => q.Where(static x => x.Id < 60).Select(x => new { x.Id, A = Several.Folded(q.Where(y => y.Id % 100 == x.Id && y.IsOpen).Select(y => y.Id).ToArray()) })),
         (".NET's own", static q => q.Select(static x => new
         {
             A = string.Compare(x.Name, "item 2", StringComparison.OrdinalIgnoreCase), B = Math.BitIncrement(x.Price), C = StringComparer.OrdinalIgnoreCase.Compare(x.Name, "ITEM 3"), D = x.At.IsDaylightSavingTime(),
@@ -164,6 +216,7 @@ internal static class UserMethods
     public static readonly (string Name, Func<IQueryable<Item>, IQueryable<object?>> Query)[] ThroughDelegates =
     [
         ("a delegate", static q => q.Select(static x => new { A = Hidden.Taxed(x.Price), B = Hidden.Joined(x.Name, x.Note), C = Hidden.Halved(x.Stock), D = Hidden.OtherOrNull(x.Maybe) })),
+        ("a delegate of a group's values as they are", static q => q.GroupBy(static x => x.Id % 7).Select(static g => new { g.Key, A = Hidden.Spread(g.Select(x => x.Price).ToArray(), g.Select(x => x.Stock).ToList(), g.Select(x => x.Name)) })),
         ("a delegate of a private type", static q => q.Select(static x => new { A = s_unnamed(x.Price) })),
         ("a delegate of eight", static q => q.Select(static x => new { A = Hidden.Third(x.Cost, x.Id, x.Name, x.IsOpen, x.Day, x.Letter, x.Big, x.Price) })),
     ];

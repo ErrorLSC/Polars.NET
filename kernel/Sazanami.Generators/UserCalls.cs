@@ -25,7 +25,7 @@ internal static class UserCalls
         if (call.ArgumentList.Arguments.Select(static a => a.Expression).Append((call.Expression as MemberAccessExpressionSyntax)?.Expression).Any(e => e is not null && !IsValueOrType(e) && ReadsRow(e))) return null;
         return IsInTree(call, model, stop) ? Written(method) : null;
 
-        bool IsValueOrType(ExpressionSyntax e) => model.GetTypeInfo(e, stop) is var info && (info.ConvertedType ?? info.Type) is not { } type || IsValue(type) || model.GetSymbolInfo(e, stop).Symbol is ITypeSymbol or INamespaceSymbol;
+        bool IsValueOrType(ExpressionSyntax e) => model.GetTypeInfo(e, stop) is var info && (info.ConvertedType ?? info.Type) is not { } type || IsValue(type) || ItemOf(type) is not null || model.GetSymbolInfo(e, stop).Symbol is ITypeSymbol or INamespaceSymbol;
 
         bool ReadsRow(ExpressionSyntax e) => e.DescendantNodesAndSelf().OfType<IdentifierNameSyntax>().Any(name => model.GetSymbolInfo(name, stop).Symbol is IRangeVariableSymbol or IParameterSymbol { ContainingSymbol: IMethodSymbol { MethodKind: MethodKind.AnonymousFunction } });
     }
@@ -112,9 +112,19 @@ internal static class UserCalls
             or SpecialType.System_Int64 or SpecialType.System_UInt64 or SpecialType.System_DateTime
         || RowTypes.FullName(type) is "System.Half" or "System.DateTimeOffset" or "System.DateOnly" or "System.TimeOnly" or "System.TimeSpan" or "System.Guid";
 
+    /// <summary>The type of the values that a parameter of several takes, as UserFunctions.ItemOf knows them.</summary>
+    private static ITypeSymbol? ItemOf(ITypeSymbol type) => type switch
+    {
+        IArrayTypeSymbol { Rank: 1 } array => array.ElementType,
+        INamedTypeSymbol { TypeArguments: [var item] } named when RowTypes.FullName(named) is "System.Collections.Generic.List`1" or "System.Collections.Generic.IEnumerable`1" or "System.Collections.Generic.IReadOnlyList`1"
+            or "System.Collections.Generic.IReadOnlyCollection`1" or "System.Collections.Generic.IList`1" or "System.Collections.Generic.ICollection`1" => item,
+        _ => null,
+    } is { } of && IsValue(of) ? of : null;
+
     private static ITypeSymbol? Core(ITypeSymbol type) => type is INamedTypeSymbol { OriginalDefinition.SpecialType: SpecialType.System_Nullable_T, TypeArguments: [var core] } ? core : null;
 
-    private static string Value(ITypeSymbol type) => Core(type) is { } core && IsOne(core) ? $"{Api}.UserValue.OrNull<{Name(core)}>()" : IsOne(type) ? $"{Api}.UserValue.Of<{Name(type)}>()" : $"{Api}.UserValue.Given<{Name(type)}>()";
+    private static string Value(ITypeSymbol type) => Core(type) is { } core && IsOne(core) ? $"{Api}.UserValue.OrNull<{Name(core)}>()" : IsOne(type) ? $"{Api}.UserValue.Of<{Name(type)}>()"
+        : ItemOf(type) is { } item ? $"{Api}.UserValue.Items<{Name(type)}, {Name(item)}>({Value(item)})" : $"{Api}.UserValue.Given<{Name(type)}>()";
 
     private static string Name(ITypeSymbol type) => type.ToDisplayString(Full);
 }

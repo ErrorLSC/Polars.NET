@@ -64,7 +64,7 @@ public sealed class Query<T> : IOrderedQueryable<T>, IRootQuery, IInternalQueryE
     // The query that runs in place of this one, whose elements are handed on as T.
     private IBoundQuery? InPlace => _rowsUpcast.Value ?? _made.Value;
 
-    private Expression Compiled => QueryCompiler.SelectGroupsLast(QueryCompiler.RewriteWhereFSharp(Expression));
+    private Expression Compiled => QueryCompiler.SelectGroupsLast(QueryCompiler.CollectGivenSequences(QueryCompiler.RewriteWhereFSharp(Expression)));
 
     private CompiledPipeline Compile(bool mergeDiagnostics, bool rowsAlone = false) =>
         QueryCompiler.Compile(EngineBackend.Instance, _provider.Root, typeof(T), Compiled, mergeDiagnostics, rowsAlone);

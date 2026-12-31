@@ -59,6 +59,10 @@ module internal GroupRows =
     let rec private isValueOfGroup (group: ParameterExpression) (e: Expression) =
         not (isLazySequence e.Type)
         && not (isKeyOf group e)
+        // (What a method of the caller's gives is made of such values, for a backend that calls it on the row of them.)
+        && (match e with
+            | :? MethodCallExpression as call -> CompilationScope.TryCurrent |> Option.forall _.Backend.CallsBack || not (OperatorAndUdfTranslator.isUsersMethod call.Method)
+            | _ -> true)
         && (match targetOf e with
             | Some target when isOfGroup group target -> true
             | Some target -> e :? MemberExpression && not (ClrTypeHelper.IsScalarType target.Type) && isValueOfGroup group target
@@ -538,10 +542,39 @@ module internal GroupRows =
             && (EntityPacking.isChoice l.Body || tryExtractMemberBindings (ExpressionPatterns.unwrap l.Body) |> Option.defaultValue [] |> List.exists (snd >> isBuilt))
         | _ -> false
 
-    /// Whether conditions or orders over the groups come before a selection.
+    /// What of a group a selection over it gives the methods and delegates of the caller's that is several values, `F(g.Select(x => x.Price).ToArray())`, with the methods' names.
+    let private givenSeveral (l: LambdaExpression) : (string * Expression) list =
+        let found = ResizeArray<string * Expression>()
+        let given (name: string) (arguments: seq<Expression>) =
+            for a in arguments do
+                let a = ExpressionPatterns.unwrap a
+                if isSequence a.Type && (isOfGroup l.Parameters.[0] a || isValueOfGroup l.Parameters.[0] a) then found.Add(name, a)
+        { new ExpressionVisitor() with
+            override _.VisitMethodCall call =
+                if OperatorAndUdfTranslator.isUsersMethod call.Method then given $"'{call.Method.Name}'" call.Arguments
+                base.VisitMethodCall call
+            override _.VisitInvocation call =
+                given "A delegate" call.Arguments
+                base.VisitInvocation call }.Visit l.Body |> ignore
+        List.ofSeq found
+
+    /// Why a method of the caller's is not called on what the first selection over the groups gives it: whole rows.
+    let whyNotCalled (stages: LinqStage list) : string option =
+        match splitSteps stages with
+        | _, LinqStage.Project l :: _ ->
+            givenSeveral l
+            |> List.tryPick (fun (name, a) ->
+                match ClrTypeHelper.TryGetEnumerableElementType a.Type with
+                | null -> None
+                | row when ClrTypeHelper.IsScalarType row -> None
+                | row -> Some $"{name} is given rows of a group, each a {ClrTypeHelper.NameOf row}, which the engine does not make: pass it the columns it reads, each by a Select (`g.Select(x => x.Price).ToArray()`)")
+        | _ -> None
+
+    /// Whether conditions or orders over the groups come before a selection, or one that gives a method of the caller's several values of a group.
     let isPossible (stages: LinqStage list) : bool =
         match splitSteps stages with
         | _ :: _, LinqStage.Project _ :: _ -> true
+        | [], LinqStage.Project l :: _ -> CompilationScope.TryCurrent |> Option.exists (fun scope -> not scope.Backend.CallsBack) && not (givenSeveral l).IsEmpty
         | _ -> false
 
     let private mapLambda (f: LambdaExpression -> LambdaExpression) (stage: LinqStage) : LinqStage =

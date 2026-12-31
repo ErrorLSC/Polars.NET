@@ -86,9 +86,11 @@ internal sealed class StageRun : IDisposable
         (_stage, _options, _gathered, _input) = (stage, options, gathered, new(stage, gathered, options, _passes || _passesKept ? result.Schema : null, _passesKept ? options.PassRows : Math.Min(options.PassRows, options.BatchRows / 2)));
         var counted = Counted(stage);
         // A limit counts rows in order: where not behind the threads, it is one's to run. And a few rows, and what joins make of them, are not worth a thread.
+        // (But for calls of the user's that take a whole group's values each: what one costs is not known, and it may be much.)
         bool alone = options.Workers == 1 || counted is null && stage.Pipelines.Any(static p => p.Counts)
             || stage.Pipelines.All(static p => p.Source is null && p.Entry is null) && stage.Pipelines.Index().Where(static p => p.Item.Reads >= 0).Sum(p => gathered[p.Item.Reads]!.Count * _input.FanOut(p.Index)) <= options.BlockRows
-                && stage.Pipelines.Index().Where(static p => p.Item.Reads >= 0).Sum(p => _input.ItemsRead(p.Index)) <= (long)options.BlockRows * options.MorselItems / options.MorselRows;
+                && stage.Pipelines.Index().Where(static p => p.Item.Reads >= 0).Sum(p => _input.ItemsRead(p.Index)) <= (long)options.BlockRows * options.MorselItems / options.MorselRows
+                && !(_input.CallsOnSeveral && stage.Pipelines.Any(p => p.Reads >= 0 && gathered[p.Reads]!.Count > 1));
         if (!alone && counted is var (threads, start)) (_stage, _counts, (_skip, _take)) = (threads, true, start);
         if (alone || stage.Sink is { Merges: false }) _gathering = stage.Sink?.Start();
         _ordered = stage.Sink is null ? result : _gathering as IOrderedSink;
@@ -101,7 +103,7 @@ internal sealed class StageRun : IDisposable
             // (Groups that must come in order of first appearance are in it as one table numbers them: partitioned they would have to be put back.)
             if (_gathering is IPartialGathering { Partitions: true } && stage.Sink is not AggregateSink { InOrder: true }) _workers.Appended = Look;
         }
-        else _ahead = new(feeds ? options.Workers : 2 * options.Workers, options.Workers, help: !feeds, opened: stage.Sink is not null && !_counts, dropped: Drop);
+        else _ahead = new(feeds ? options.Workers : 2 * options.Workers, options.Workers, help: !feeds, opened: (stage.Sink is not null || _input.CallsOnSeveral) && !_counts, dropped: Drop);
     }
 
     // Where one limit is all that counts rows, no row is left out behind it, and the stage's rows go on in their order: the stage with a limit

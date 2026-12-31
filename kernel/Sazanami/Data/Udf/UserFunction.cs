@@ -42,6 +42,10 @@ public readonly unsafe struct UserColumn<T>
         get => RuntimeHelpers.IsReferenceOrContainsReferences<T>() ? _items![row] : Unsafe.Add(ref Unsafe.AsRef<T>(_native), row);
     }
 
+    /// <summary>The values of <paramref name="count"/> rows from <paramref name="first"/> on.</summary>
+    internal ReadOnlySpan<T> Slice(int first, int count) =>
+        count == 0 ? default : RuntimeHelpers.IsReferenceOrContainsReferences<T>() ? _items.AsSpan(first, count) : System.Runtime.InteropServices.MemoryMarshal.CreateReadOnlySpan(ref Unsafe.Add(ref Unsafe.AsRef<T>(_native), first), count);
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal void Set(int row, T value)
     {
@@ -121,7 +125,9 @@ internal abstract unsafe class UserRun(UserFunction function, IUserArgument[] ar
     {
         for (int p = 0; p < arguments.Length; p++)
         {
-            if (arguments[p] is not UserInput { SkipsNull: true } given) continue;
+            if (arguments[p] is not UserInput given) continue;
+            Buffers[p].LeaveOut(inputs[given.Input], rows, length);
+            if (!given.SkipsNull) continue;
             Span<ulong> valid = scratch.RentMask(length);
             if (!inputs[given.Input].LoadValid(valid)) Masks.And(rows, valid);
         }
