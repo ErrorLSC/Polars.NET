@@ -59,6 +59,8 @@ internal static class SqlFunctions
         catalog.AddFunction("halves", Several.Halves);
         catalog.AddFunction("running", Several.Running);
         catalog.AddFunction("upto", Several.Upto);
+        catalog.AddFunction("unmet", Several.Unmet);
+        catalog.AddFunction("marks", Several.Marks);
         catalog.AddFunction("both_grades", Several.BothGrades);
         catalog.AddFunction("least_key", LeastKey);
         catalog.AddFunction("keys", (Keyed[] all) => all.Select(static k => k.Key));
@@ -153,6 +155,16 @@ internal static class SqlFunctions
                 .Select(static g => g.IsNone ? (null as string, null as int?, null as bool?, null as DateOnly?, true, g.Sum) : (g.Last.Name, g.Last.Stock, g.Last.Grade == Grade.High, g.Last.Day, false, g.Sum))),
         ("several values given", "SELECT upto(Id), list_sum(running([Price, 1, 2])), both_grades(Grade), len(upto(Id)), list_contains(both_grades(Grade), 'High') FROM items ORDER BY Id",
             static () => Items.Select(static x => (Several.Upto(x.Id), Several.Running([x.Price, 1, 2]).Sum(), Several.BothGrades(x.Grade).Select(static g => g.ToString()), (uint)Several.Upto(x.Id).Count(), true))),
+        ("in FROM, objects of a group", "SELECT s.k, u.Step, u.quantity FROM (SELECT Id % 90 AS k, list(w ORDER BY Id) AS wants FROM (SELECT Id, Id AS step, Price AS quantity FROM items) w GROUP BY 1) s, unmet(s.wants, 50000) u WHERE u.step % 7 <> 0 ORDER BY 1, 2",
+            static () => Items.GroupBy(static x => x.Id % 90).OrderBy(static g => g.Key).SelectMany(static g => Several.Unmet([.. g.Select(static x => new Week(x.Id, x.Price))], 50000), static (g, u) => (g.Key, u.Step, u.Quantity)).Where(static r => r.Step % 7 != 0)),
+        ("in FROM, objects with every type, rows without any kept", "SELECT i.Id, m.*, m.Grade = 'High', n FROM items i LEFT JOIN marks(i.Id, i.Name) WITH ORDINALITY AS m(name, stock, grade, day, n) ON TRUE ORDER BY i.Id, n",
+            static () => Items.SelectMany(static x => Several.Marks(x.Id, x.Name).Index().Select(static m => ((int Index, Mark? Item)?)m).DefaultIfEmpty(), static (x, m) => (x.Id, m?.Item?.Name, m?.Item?.Stock, m?.Item?.Grade.ToString(), m?.Item?.Day, m?.Index + 1, m is null ? (bool?)null : m.Value.Item!.Grade == Grade.High, m?.Index + 1))),
+        ("in FROM, single values", "SELECT i.Id, u, v.value * 2, w FROM items i, upto(i.Id) u CROSS JOIN upto(u) v(value) JOIN LATERAL (SELECT max(o) AS w FROM upto(v.value) o) q ON TRUE ORDER BY 1, 2, 3",
+            static () => from x in Items from u in Several.Upto(x.Id) from v in Several.Upto(u) select (x.Id, u, v * 2, Several.Upto(v).Select(static o => (int?)o).Max())),
+        ("in FROM, of the text's own values", "SELECT * FROM unmet([{'step': 1, 'quantity': 5}, {'step': 2, 'quantity': 3.5}], 6) UNION ALL SELECT u, count(*) FROM upto(7) u JOIN items i ON i.Id = u GROUP BY u ORDER BY 1",
+            static () => (object?)(((int, double)[])[(2, 2.5), (70, 1), (71, 1), (72, 1)])),
+        ("in FROM, grouped and in EXISTS", "SELECT u.step % 4 AS s, count(*), sum(u.quantity) > 0 FROM items i, unmet([{'step': i.Id, 'quantity': i.Price}], 1000) u WHERE EXISTS (SELECT 1 FROM upto(i.Id) o WHERE o > 0) GROUP BY s ORDER BY s",
+            static () => Items.Where(static x => x.Id % 4 != 0 && x.Price > 1000).GroupBy(static x => x.Id % 4).OrderBy(static g => g.Key).Select(static g => (g.Key, g.LongCount(), true))),
         ("several values given, as rows", "SELECT Id, unnest(upto(Id)) FROM items ORDER BY 1, 2", static () => Items.SelectMany(static x => Several.Upto(x.Id), static (x, i) => (x.Id, i))),
     ];
 

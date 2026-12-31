@@ -188,7 +188,7 @@ public sealed class SqlFileTests : IDisposable
     [InlineData("FROM read_csv('~/a.csv', types := {'Id': 'NUMBERS'})", "There is no type 'NUMBERS'")]
     [InlineData("FROM read_csv('~/a.csv', types := {'idd': 'BIGINT'})", "The files have no column idd")]
     [InlineData("FROM read_csv('~/a.csv', types := ['BIGINT'])", "types gives columns their types by name")]
-    [InlineData("FROM read_xml('~/a.xml')", "Table functions are not supported")]
+    [InlineData("FROM read_xml('~/a.xml')", "There is no function read_xml() that gives rows")]
     [InlineData("FROM \"~/a.csv\"", "write a file's path in single quotes")]
     [InlineData("SELECT a.nope FROM '~/a.csv'", "nope")]
     public void WhatIsWrong_IsToldAtItsPlace(string sql, string message)

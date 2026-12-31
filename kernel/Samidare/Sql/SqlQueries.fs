@@ -451,6 +451,7 @@ module internal SqlQueries =
         let rec readsColumn (e: SqlExpr) = e.Kind.IsColumn || SqlExpressions.children e |> List.exists readsColumn
         match ref with
         | SqlTableRef.Unnest _ -> Some "UNNEST"
+        | SqlTableRef.Call(call, _, _, _) -> Some (call.Name |> List.map _.Text |> String.concat ".")
         | SqlTableRef.Series(series, _, _) when series.Arguments |> List.exists readsColumn -> Some series.Name
         | _ -> None
 
@@ -465,6 +466,7 @@ module internal SqlQueries =
         | SqlTableRef.Files _
         | SqlTableRef.Series _
         | SqlTableRef.Unnest _
+        | SqlTableRef.Call _
         // (A LATERAL query within its table is that table's own.)
         | SqlTableRef.Unpivot _
         | SqlTableRef.Pivot _
@@ -1193,7 +1195,8 @@ module internal SqlQueries =
             let plan, relation = bindUnpivot t env source unpivot alias span
             plan, [ relation ]
         | SqlTableRef.Lateral _ -> failwith "[Samidare Bug] A LATERAL query bound as a table of its own."
-        | SqlTableRef.Unnest _ -> failwith "[Samidare Bug] UNNEST bound as a table of its own."
+        | SqlTableRef.Unnest _
+        | SqlTableRef.Call _ -> failwith "[Samidare Bug] Rows for each row of the left bound as a table of their own."
         | SqlTableRef.Series(series, alias, span) ->
             match bindSeries t env None series alias span false with
             | FromNode.Leaf(plan, relations) -> plan, relations
@@ -1811,24 +1814,70 @@ module internal SqlQueries =
     and private perRow (t: SqlTranslation) (env: SqlEnvironment) (left: FromNode) (ref: SqlTableRef) (keepsUnmatched: bool) : FromNode =
         match ref with
         | SqlTableRef.Unnest(lists, ordinality, alias, span) -> unnested t env left lists ordinality alias span keepsUnmatched
+        | SqlTableRef.Call(call, ordinality, alias, span) -> called t env left call ordinality alias span keepsUnmatched
         | SqlTableRef.Series(series, alias, span) -> bindSeries t env (Some left) series alias span keepsUnmatched
         | _ -> failwith "[Samidare Bug] No rows for each row of the left."
+
+    /// What the lists of `what`, a FROM item after others with these relations, are bound in.
+    and private listsBinder (t: SqlTranslation) (env: SqlEnvironment) (relations: SqlRelation list) (what: string) : SqlBinder =
+        { Text = t.Text
+          Scope = { Relations = relations; Outer = env.Outer }
+          Aggregates = SqlAggregates.Refused $"in {what}"
+          WindowsRefused = Some $"in {what}"
+          Unnests = SqlUnnests.Refused $"in {what}"
+          Subquery = subquery t env
+          NextScope = t.NextScope
+          WindowRefusal = t.WindowRefusal
+          Zone = t.Zone
+          Catalog = t.Catalog }
+
+    /// `f(a, b)` after the items to its left, which it takes in: their rows, one for each of the values the catalog's function gives for them, in a column, or a column
+    /// for each member where they are objects, WITH ORDINALITY its number in one more (`keepsUnmatched`: a row it gives none for stays with NULLs).
+    and private called (t: SqlTranslation) (env: SqlEnvironment) (left: FromNode) (call: SqlFunctionCall) (ordinality: bool) (alias: SqlTableAlias option) (span: SqlSpan) (keepsUnmatched: bool) : FromNode =
+        let relations = relationsOf left
+        let name = List.last call.Name
+        let shown = $"{name.Text.ToLowerInvariant()}()"
+        if call.Name.Length > 1 || (t.Catalog.FindFunction name.Text).IsNone then
+            let hint =
+                match SqlNames.suggest name.Text t.Catalog.FunctionNames with
+                | Some near when call.Name.Length = 1 -> $"Did you mean {near}?"
+                | _ -> "Those that give rows are range(...), generate_series(...), UNNEST(...), the functions added to the catalog, and those that read files: read_parquet(...), read_csv(...), read_json(...), read_arrow(...), read_avro(...), read_orc(...), read_xlsx(...)."
+            fail t name.Span $"There is no function {shown} that gives rows" (Some hint)
+        let v = SqlExpressions.bind (listsBinder t env relations $"{shown} in FROM") { Kind = SqlExprKind.Function call; Span = span }
+        let itemType =
+            match SqlTypes.classify v.Type with
+            | SqlTypeClass.List item -> item
+            | _ -> fail t name.Span $"{shown} gives one value, no rows" (Some "Call it where a value stands: in SELECT, WHERE, ...")
+        let item = t.Fresh "item"
+        // The members of its objects, or the one value.
+        let parts =
+            match SqlTypes.classify itemType with
+            | SqlTypeClass.Struct fields -> fields |> List.map (fun (field, fieldType) -> field, t.Fresh field, fieldType, Some field)
+            | _ -> [ name.Text, item, itemType, None ]
+        let columns =
+            [ for shown, column, columnType, _ in parts do yield { Name = shown; Internal = column; Type = columnType; Field = None; Unqualified = true }
+              if ordinality then yield { Name = "ordinality"; Internal = t.Fresh "ordinality"; Type = LogicalTypes.Int64; Field = None; Unqualified = true } ]
+        let relationName, renamed =
+            match alias with
+            | Some { Name = name; Columns = renamed } ->
+                if renamed.Length > columns.Length then fail t renamed.[columns.Length].Span $"{shown} gives {columns.Length} column(s); the alias names {renamed.Length}" None
+                name, renamed
+            | None -> name, []
+        let columns = columns |> List.mapi (fun i c -> if i < renamed.Length then { c with Name = renamed.[i].Text } else c)
+        let kept = relations |> List.collect (fun r -> r.Columns) |> List.map (fun c -> c.Internal) |> List.distinct
+        let explode = takenApart t kept [ item, v.Expr, itemType ] (if ordinality then Some (List.last columns).Internal else None) keepsUnmatched
+        let members =
+            parts
+            |> List.choose (fun (_, column, columnType, field) ->
+                field |> Option.map (fun field -> column, ScalarExpr.Function(ScalarFunction.StructFieldByName, [ col item; ScalarExpr.Literal(LiteralValue.String field) ], columnType)))
+        let rows (plan: LogicalPlan) = if members.IsEmpty then explode plan else LogicalPlan.WithColumns(explode plan, members)
+        FromNode.Unnest(left, rows, { Name = Some relationName; Columns = columns; IsItem = members.IsEmpty })
 
     /// UNNEST(list, ...) after the items to its left, which it takes in: their rows, one for each item of the row's list with
     /// the item in a column of its own (several lists: side by side, a column for each), WITH ORDINALITY its number in another (`keepsUnmatched`: a row whose list has no item, or is NULL, stays with a NULL).
     and private unnested (t: SqlTranslation) (env: SqlEnvironment) (left: FromNode) (lists: SqlExpr list) (ordinality: bool) (alias: SqlTableAlias option) (span: SqlSpan) (keepsUnmatched: bool) : FromNode =
         let relations = relationsOf left
-        let binder =
-            { Text = t.Text
-              Scope = { Relations = relations; Outer = env.Outer }
-              Aggregates = SqlAggregates.Refused "in UNNEST"
-              WindowsRefused = Some "in UNNEST"
-              Unnests = SqlUnnests.Refused "in UNNEST"
-              Subquery = subquery t env
-              NextScope = t.NextScope
-              WindowRefusal = t.WindowRefusal
-              Zone = t.Zone
-              Catalog = t.Catalog }
+        let binder = listsBinder t env relations "UNNEST"
         let bound =
             lists
             |> List.map (fun list ->

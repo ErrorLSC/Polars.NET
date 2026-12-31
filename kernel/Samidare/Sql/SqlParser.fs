@@ -809,7 +809,14 @@ module internal SqlParser =
             else
                 let name = this.Name "for a table"
                 if this.IsSymbol "(" then
-                    this.Fail("Table functions are not supported", this.Peek.Span, "Besides range(...), generate_series(...), UNNEST(...), and those that read files: read_parquet(...), read_csv(...), read_json(...), read_arrow(...), read_avro(...), read_orc(...), read_xlsx(...).")
+                    if dialect.IsSpark then this.Fail("Table functions are not supported", this.Peek.Span)
+                    match (this.FunctionCall(name, start)).Kind with
+                    | SqlExprKind.Function call ->
+                        let ordinality = this.WithOrdinality()
+                        let alias = this.Alias "for the rows of a function"
+                        SqlTableRef.Call(call, ordinality, alias, this.SpanFrom start)
+                    | _ -> invalidOp "no call"
+                else
                 let alias = this.Alias "for a table"
                 SqlTableRef.Table(name, alias, this.SpanFrom start)
 

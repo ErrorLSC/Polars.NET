@@ -413,6 +413,8 @@ and [<RequireQualifiedAccess>] internal SqlTableRef =
     /// of a LEFT JOIN ... ON TRUE). Several lists lie side by side, a column for each, as long as the longest of them.
     /// WITH ORDINALITY: beside each item its number in the list, from 1.
     | Unnest of SqlExpr list * ordinality: bool * alias: SqlTableAlias option * span: SqlSpan
+    /// `f(a, b) [WITH ORDINALITY]`: a function's items as rows, for each row of the items to its left.
+    | Call of SqlFunctionCall * ordinality: bool * alias: SqlTableAlias option * span: SqlSpan
     /// `range(...)` and `generate_series(...) [AS] alias(column)`: the numbers as rows. They may be of the values of the FROM items to its left, as UNNEST's list.
     | Series of SqlSeries * alias: SqlTableAlias option * span: SqlSpan
     | Join of left: SqlTableRef * right: SqlTableRef * kind: SqlJoinKind * condition: SqlJoinCondition * span: SqlSpan
@@ -428,6 +430,7 @@ and [<RequireQualifiedAccess>] internal SqlTableRef =
         | Derived(_, _, span)
         | Lateral(_, _, span)
         | Unnest(_, _, _, span)
+        | Call(_, _, _, span)
         | Unpivot(_, _, _, span)
         | Pivot(_, _, _, span)
         | Series(_, _, span)

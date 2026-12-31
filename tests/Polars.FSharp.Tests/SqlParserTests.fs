@@ -291,8 +291,8 @@ module SqlParserTests =
         Assert.Equal("SELECT a FROM \"select\"", formatted "SELECT a FROM \"select\"")
 
     [<Fact>]
-    let ``Unsupported forms are refused by name`` () =
-        Assert.StartsWith("Table functions are not supported", (fails "SELECT * FROM read_xml('x')").Message)
+    let ``A function in FROM is read, and printed as it is read`` () =
+        Assert.Equal("SELECT * FROM s, unmet(s.wants, 40) WITH ORDINALITY AS u(a, n)", formatted "select * from s, unmet(s.wants, 40) with ordinality u(a, n)")
 
     [<Fact>]
     let ``Files, shorter forms and frames without rows are read, and printed as they are read`` () =

@@ -228,6 +228,7 @@ module internal SqlFormat =
         | SqlTableRef.Derived(q, a, _) -> "(" + query q + ")" + alias a
         | SqlTableRef.Lateral(q, a, _) -> "LATERAL (" + query q + ")" + alias a
         | SqlTableRef.Unnest(e, ordinality, a, _) -> "UNNEST(" + (e |> List.map expression |> join ", ") + ")" + (if ordinality then " WITH ORDINALITY" else "") + alias a
+        | SqlTableRef.Call(call, ordinality, a, span) -> expression { Kind = SqlExprKind.Function call; Span = span } + (if ordinality then " WITH ORDINALITY" else "") + alias a
         | SqlTableRef.Series(s, a, _) ->
             series s + (if s.Ordinality then " WITH ORDINALITY" else "") + alias a
         | SqlTableRef.Pivot(source, pivot, a, _) ->
