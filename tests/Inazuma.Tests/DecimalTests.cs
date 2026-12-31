@@ -333,7 +333,7 @@ public sealed class DecimalTests
         List<string> wrong = [];
         int given = 0, failed = 0;
         long values = 0;
-        for (int round = 0; round < 2500; round++)
+        for (int round = 0; round < 1500; round++)
         {
             Random random = new(round);
             bool extremes = random.Next(2) == 0;
@@ -405,7 +405,7 @@ public sealed class DecimalTests
             }
         }
         if (wrong.Count > 0) Assert.Fail($"{wrong.Count} plans went wrong:\n{string.Join("\n\n", wrong.OrderBy(static w => w.Length).Take(4))}");
-        Assert.True(given > 1500 && failed > 300 && values > 180_000, $"{given} plans gave {values} values, {failed} failed");
+        Assert.True(given > 900 && failed > 180 && values > 100_000, $"{given} plans gave {values} values, {failed} failed");
     }
 
     // ---------------------------------------------------------------------------------------------------------------

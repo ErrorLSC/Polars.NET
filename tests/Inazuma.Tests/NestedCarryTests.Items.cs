@@ -6,21 +6,23 @@ using Kaminari.Sazanami.Data.Building;
 using Kaminari.Samidare.IR;
 using Microsoft.FSharp.Collections;
 using Polars.TestSupport;
-using static Inazuma.Tests.PlanTests;
 using static Inazuma.Tests.WindowTests;
+using static Inazuma.Tests.NestedCarryTests;
+using Table = Inazuma.Tests.NestedCarryTests.Table;
+using static Inazuma.Tests.PlanTests;
 
 namespace Inazuma.Tests;
 
 // What is worked out for each item of a list: SEMANTICS.md, "Functions of a list's items".
-public sealed partial class NestedCarryTests
+public sealed class NestedItemsTests
 {
     /// <summary>The item in the body of a function of a list's items.</summary>
-    private static ScalarExpr Item => Col("");
+    internal static ScalarExpr Item => Col("");
 
     /// <summary>The item of the list so many lists around.</summary>
-    private static ScalarExpr Around(int lists) => Col(ScalarExprOps.elementName(lists));
+    internal static ScalarExpr Around(int lists) => Col(ScalarExprOps.elementName(lists));
 
-    private static ScalarExpr OfItems(ScalarFunction function, ScalarExpr lists, ScalarExpr body) => Fn(function, lists, body);
+    internal static ScalarExpr OfItems(ScalarFunction function, ScalarExpr lists, ScalarExpr body) => Fn(function, lists, body);
 
     /// <summary>
     /// A value for each item, the items a condition holds for (not those it is null for), whether it holds for one or for all (a list without items: for all),
@@ -341,7 +343,7 @@ public sealed partial class NestedCarryTests
         Assert.Equal(20, Tables.Rows(stream).Count);
     }
 
-    private sealed record ListRow(long Id, long[]? L);
+    internal sealed record ListRow(long Id, long[]? L);
 
     /// <summary>
     /// Rows whose lists hold many items are cut by those: a row in seven a list of 2000, the others one of 100, no more than 6400 in a morsel (64 rows and up

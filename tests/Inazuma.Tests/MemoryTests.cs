@@ -281,8 +281,8 @@ public sealed class MemoryTests
     {
         Random random = new(5);
         Row[] rows = [.. Enumerable.Range(0, 60_000).Select(i => new Row(random.Next(500), random.Next(), null, null, null, null, null, null, null, null, null, null))];
-        (string, Kaminari.Samidare.IR.ScalarExpr)[] middle = [("m", PlanTests.Agg(Kaminari.Samidare.IR.AggKind.Median, PlanTests.Col("L")))];
-        Kaminari.Samidare.IR.LogicalPlan plan = grouped ? PlanTests.GroupBy(PlanTests.Scan(), [("k", PlanTests.Col("I"))], middle, null, false) : PlanTests.Project(PlanTests.Scan(), middle);
+        (string, Kaminari.Samidare.IR.ScalarExpr)[] middle = [("m", Agg(Kaminari.Samidare.IR.AggKind.Median, PlanTests.Col("L")))];
+        Kaminari.Samidare.IR.LogicalPlan plan = grouped ? GroupBy(PlanTests.Scan(), [("k", PlanTests.Col("I"))], middle, null, false) : PlanTests.Project(PlanTests.Scan(), middle);
         PlanTests.WithRows(random, rows, source =>
         {
             EngineOptions options = new(Threads: threads);

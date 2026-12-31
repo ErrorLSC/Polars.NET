@@ -21,6 +21,16 @@ This is the project's highest rule. It applies to new code, to code you touch, a
 ### Memory and performance
 
 - Stay off the managed heap wherever you can. Data buffers (Arrow columns, pages, upload parts, scratch) live in native memory from `Sazanami/Buffers/NativeMemoryPool` (`NativeByteBuffer`, `NativeBufferWriter`, `NativeArray<T>`, `PointerMemory`; Arrow columns through the native column builders in `Sazanami/Arrow/Builders`, `NativeColumnBuilder` and its subclasses), not in `byte[]` or `ArrayPool`. Whenever you see a `byte[]`, ask whether it can be a `Span<byte>` / `ReadOnlySpan<byte>` (or `Memory<byte>` over native memory) instead.
+- Tests keep to this too: data stays off the managed heap in them, and what does get there is little and short-lived.
+  Many tests run at once in one process, so what one allocates stops all of them (the tests of Inazuma allocated 44 GB
+  in 50 tests, and stood still for the collector half of the time: a test of 3.5 seconds took 36).
+  - Compare a result as it is read, batch by batch, against the Arrow columns or one expected copy; never keep two
+    whole results as `object?[]` rows to compare them at the end.
+  - A helper called per value allocates nothing: no lambda in it that captures a parameter (its closure is made on every
+    call, whichever branch is taken: give that branch a method of its own), no message built before the check fails
+    (`if (!ok) Assert.Fail($"..")`, not `Assert.True(ok, $"..")`), no box or string made again for a value that comes often.
+  - An oracle does its work once: values computed per row are kept for the rows after it, not computed again for each.
+  - The smallest data that reaches the path; tests that are long go into classes of their own (a class runs one test after another).
 - Avoid needless managed allocations: take parameters, slices and read-only views as `ReadOnlySpan<T>`; `stackalloc` is fine for small buffers.
 - Zeroing is work: decide it for every buffer you take. `stackalloc` is zeroed on every call unless the method (or its
   type) has `[SkipLocalsInit]`; `NativeBatchExport.Allocate`, `NativeMemory.AllocZeroed` and `.Clear()` zero what they

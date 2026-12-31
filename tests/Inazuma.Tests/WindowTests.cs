@@ -9,7 +9,6 @@ using Kaminari.Sazanami.Blocks;
 using Microsoft.FSharp.Collections;
 using Microsoft.FSharp.Core;
 using Seseragi.Files.Tests;
-
 using static Inazuma.Tests.PlanTests;
 
 namespace Inazuma.Tests;
@@ -128,7 +127,7 @@ public sealed class WindowTests
 
         static ScalarExpr Ranked(RankMethod method) => Fn(ScalarFunction.NewRank(method, null));
 
-        ScalarExpr OneZero(ScalarExpr key) => PlanTests.OneZero(key, IrOps.InferType(schema, key));
+        ScalarExpr OneZero(ScalarExpr key) => AggregateTests.OneZero(key, IrOps.InferType(schema, key));
     }
 
     internal static object?[] Evaluated(Model model, ScalarExpr[] keys, (ScalarExpr Key, bool Descending, bool NullsLast)[] orders, WindowFrame frame, WindowValue value)
@@ -209,7 +208,13 @@ public sealed class WindowTests
     {
         LogicalSchema schema = SchemaOf(model);
         ScalarExpr any = expressions.Of(model.Columns, depth);
-        object? Of(ScalarExpr e, object?[] row) => IrEvaluator.Eval(e, model.At(row));
+        // The values of an expression for the rows of a partition, by their places: made once (a running total asks for those of all rows before each row).
+        (ScalarExpr? Of, List<object?[]>? Rows, object?[] Values) known = (null, null, []);
+        object?[] Each(ScalarExpr e, List<object?[]> rows)
+        {
+            if (known.Of != e || known.Rows != rows) known = (e, rows, [.. rows.Select(r => IrEvaluator.Eval(e, model.At(r)))]);
+            return known.Values;
+        }
         int kind = random.Next(12);
         // Rows whose order is not known: what treats tied ones alike.
         if (kind >= 5 && !model.InOrder) kind = random.Next(5);
@@ -222,7 +227,7 @@ public sealed class WindowTests
                 ScalarFunction rank = ScalarFunction.NewRank(method, null);
                 return (byValue ? Fn(rank, any, Flag(descending)) : Fn(rank), WindowFrame.Partition, (rows, place) =>
                 {
-                    if (byValue && Of(any, rows[place.At]) is null) return null;
+                    if (byValue && Each(any, rows)[place.At] is null) return null;
                     if (method.IsAverage) return (place.First + place.Last) / 2.0 + 1;
                     return (uint)((method.IsMin ? place.First : method.IsMax ? place.Last : method.IsDense ? place.Runs : place.At) + 1);
                 }, byValue ? (any, descending) : null);
@@ -244,17 +249,23 @@ public sealed class WindowTests
                 ScalarFunction f = what switch { 0 => ScalarFunction.CumCount, 1 or 4 => ScalarFunction.CumSum, 2 => ScalarFunction.CumMin, 3 => ScalarFunction.CumMax, _ => ScalarFunction.ForwardFill };
                 return (what == 5 ? Fn(f, over) : Fn(f, over, Flag(back)), WindowFrame.Partition, (rows, place) =>
                 {
-                    int at = place.At;
-                    List<object> values = [.. (back && what != 5 ? rows.Skip(at) : rows.Take(at + 1)).Select(r => Of(over, r)).OfType<object>()];
-                    if (what == 0) return (uint)values.Count;
-                    if (what == 5) return values.LastOrDefault();
-                    if (Of(over, rows[at]) is null) return null;
-                    if (what == 1) return values.Aggregate(0L, static (total, v) => unchecked(total + (long)v));
-                    if (what == 4) return (uint)values.Count(static v => v is true);
-                    // NaN only while there is nothing else.
-                    if (values.Any(static v => !IrEvaluator.IsNaN(v))) values.RemoveAll(IrEvaluator.IsNaN);
-                    values.Sort(static (a, b) => Order(a, b));
-                    return what == 2 ? values[0] : values[^1];
+                    int at = place.At, first = back && what != 5 ? at : 0, last = back && what != 5 ? rows.Count - 1 : at;
+                    object?[] values = Each(over, rows);
+                    if (what is not (0 or 5) && values[at] is null) return null;
+                    // Of the values in the frame that are no null: how many, how many true, their sum, the last, the least or the greatest (NaN only while there is nothing else).
+                    uint count = 0, holds = 0;
+                    long total = 0;
+                    object? found = null;
+                    for (int i = first; i <= last; i++)
+                    {
+                        if (values[i] is not { } v) continue;
+                        count++;
+                        if (what == 5) found = v;
+                        else if (what == 1) total = unchecked(total + (long)v);
+                        else if (what == 4) holds += v is true ? 1u : 0;
+                        else if (what is 2 or 3 && (found is null || !IrEvaluator.IsNaN(v) && (IrEvaluator.IsNaN(found) || (what == 2 ? Order(v, found) < 0 : Order(v, found) > 0)))) found = v;
+                    }
+                    return what switch { 0 => count, 1 => total, 4 => holds, _ => found };
                 }, null);
             }
             case 8 or 9:
@@ -263,11 +274,15 @@ public sealed class WindowTests
                 int offset = random.Next(-3, 4);
                 return (Fn(nonNull ? ScalarFunction.ShiftNonNull : ScalarFunction.Shift, any, Lit(LiteralValue.NewInt64(offset))), WindowFrame.Partition, (rows, place) =>
                 {
-                    int at = place.At;
-                    if (offset == 0) return Of(any, rows[at]);
-                    if (!nonNull) return at - offset >= 0 && at - offset < rows.Count ? Of(any, rows[at - offset]) : null;
-                    IEnumerable<object> values = (offset > 0 ? rows.Take(at).Reverse() : rows.Skip(at + 1)).Select(r => Of(any, r)).OfType<object>();
-                    return values.Skip(Math.Abs(offset) - 1).FirstOrDefault();
+                    int at = place.At, step = offset > 0 ? -1 : 1, left = Math.Abs(offset);
+                    object?[] values = Each(any, rows);
+                    if (offset == 0) return values[at];
+                    if (!nonNull) return at - offset >= 0 && at - offset < rows.Count ? values[at - offset] : null;
+                    for (int i = at + step; i >= 0 && i < values.Length; i += step)
+                    {
+                        if (values[i] is not null && --left == 0) return values[i];
+                    }
+                    return null;
                 }, null);
             }
             default:
@@ -305,7 +320,7 @@ public sealed class WindowTests
     [InlineData(100_000)]
     public void PartitionsOfManyRows_AreWorkedOnInPieces(int partitions)
     {
-        int count = partitions == 1 ? 50_000 : 140_000; // pieces of 16384 rows; more groups than one table takes
+        int count = partitions == 1 ? 50_000 : 70_000; // pieces of 16384 rows; more groups (some 30,000) than one table takes
         int far = count / 2;
         Random random = new(partitions);
         // One partition holds half of the rows; the order leaves some runs of tied rows longer than a piece.
@@ -333,12 +348,13 @@ public sealed class WindowTests
         functions.Add(Over(Fn(ScalarFunction.ForwardFill, Col("L")), by));
         functions.AddRange([Over(Agg(AggKind.Sum, Col("L")), by), Over(Agg(AggKind.Count, Col("T"), true), by), Over(Agg(AggKind.Last, Col("U")), by), Over(Agg(AggKind.Sum, Col("L")), []), Over(Agg(AggKind.SumOrNull, Col("L")), [], one, Between(FrameUnit.Rows, null, 0))]);
         List<object?[]> alone = WithRows(new Random(1), rows, source => Tables.Run(Project(Scan(), [.. functions.Select(static (f, i) => ($"w{i}", f))]), source, new(Threads: 1)));
-        List<object?[]> several = WithRows(new Random(1), rows, source => Tables.Run(Project(Scan(), [.. functions.Select(static (f, i) => ($"w{i}", f))]), source, new(Threads: 6)));
-        for (int i = 0; i < count; i++)
+        // (Compared as they are read: two times so many values would be a gigabyte.)
+        int compared = WithRows(new Random(1), rows, source => Tables.Each(Project(Scan(), [.. functions.Select(static (f, i) => ($"w{i}", f))]), source, new(Threads: 6), (i, row) =>
         {
             for (int f = 0; f < functions.Count; f++)
-                if (!Equals(alone[i][f], several[i][f])) Assert.Fail($"row {i}: {several[i][f] ?? "null"}, not {alone[i][f] ?? "null"}: {IrOps.Format(functions[f])}");
-        }
+                if (!Equals(alone[i][f], row[f])) Assert.Fail($"row {i}: {row[f] ?? "null"}, not {alone[i][f] ?? "null"}: {IrOps.Format(functions[f])}");
+        }));
+        Assert.Equal(count, compared);
         // A running total and a last one, by a pass over the rows.
         int total = 2 * 12 + 2 - 12, whole = functions.Count - 5;
         var sums = rows.GroupBy(static r => r.I).ToDictionary(static g => g.Key!.Value, static g => (Sum: g.Sum(static r => r.L ?? 0), Last: g.Last().U, Texts: g.Select(static r => r.T).Distinct().Count()));
@@ -446,7 +462,7 @@ public sealed class WindowTests
     [InlineData(100_000)]
     public void FramesOfManyRows_AreWorkedOnInPieces(int partitions)
     {
-        int count = partitions == 1 ? 50_000 : 140_000; // pieces of 16384 rows; more groups than one table takes
+        int count = partitions == 1 ? 50_000 : 70_000; // pieces of 16384 rows; more groups (some 30,000) than one table takes
         int far = count / 2;
         Random random = new(partitions + 7);
         Row[] rows = [.. Enumerable.Range(0, count).Select(i => new Row(random.Next(2) == 0 ? 0 : random.Next(partitions), random.Next(4) == 0 ? null : random.Next(-50, 1000), random.Next(50) == 0 ? null : (short)(random.Next(3) == 0 ? random.Next(-9000, 9000) : random.Next(100)), (uint)i,
@@ -457,12 +473,13 @@ public sealed class WindowTests
         // Descending, nulls first; rows are told apart by their number.
         (string, ScalarExpr)[] functions = [.. frames.SelectMany(f => of.Select(e => Over(e, [Col("I")], f.Unit.IsRows ? [(Col("S"), true, false), (Col("U"), false, false)] : [(Col("S"), true, false)], Between(f.Unit, f.Start, f.Finish)))).Select(static (f, i) => ($"w{i}", f))];
         List<object?[]> alone = WithRows(new Random(1), rows, source => Tables.Run(Project(Scan(), functions), source, new(Threads: 1)));
-        List<object?[]> several = WithRows(new Random(1), rows, source => Tables.Run(Project(Scan(), functions), source, new(Threads: 6)));
-        for (int i = 0; i < count; i++)
+        // (Compared as they are read: two times so many values would be a gigabyte.)
+        int compared = WithRows(new Random(1), rows, source => Tables.Each(Project(Scan(), functions), source, new(Threads: 6), (i, row) =>
         {
             for (int f = 0; f < functions.Length; f++)
-                if (!Equals(alone[i][f], several[i][f])) Assert.Fail($"row {i}: {several[i][f] ?? "null"}, not {alone[i][f] ?? "null"}: {IrOps.Format(functions[f].Item2)}");
-        }
+                if (!Equals(alone[i][f], row[f])) Assert.Fail($"row {i}: {row[f] ?? "null"}, not {alone[i][f] ?? "null"}: {IrOps.Format(functions[f].Item2)}");
+        }));
+        Assert.Equal(count, compared);
         foreach (var partition in rows.GroupBy(static r => r.I))
         {
             Row[] own = [.. partition.OrderBy(static r => r.S is null ? 0 : 1).ThenByDescending(static r => r.S).ThenBy(static r => r.U)];

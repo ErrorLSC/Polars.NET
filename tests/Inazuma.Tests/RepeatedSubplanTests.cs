@@ -5,7 +5,6 @@ using Kaminari.Samidare.IR;
 using Kaminari.Samidare.IR.Passes;
 using Microsoft.FSharp.Collections;
 using Microsoft.FSharp.Core;
-
 using static Inazuma.Tests.PlanTests;
 
 namespace Inazuma.Tests;

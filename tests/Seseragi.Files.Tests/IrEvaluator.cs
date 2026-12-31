@@ -238,11 +238,11 @@ internal static class IrEvaluator
             case ScalarExpr.Binary b when b.op.IsStringConcat:
                 return (string?)Eval(b.left, column) + (string?)Eval(b.right, column);
             case ScalarExpr.Function { func.IsConcatString: true } f:
-                return string.Join((string?)Eval(f.args.Head, column), f.args.Tail.Select(x => (string?)Eval(x, column)));
+                return string.Join((string?)Eval(f.args.Head, column), Texts(f.args.Tail, column));
             case ScalarExpr.Function { func.IsFormatString: true } f:
             {
                 string[] pieces = ((string)Eval(f.args.Head, column)!).Split("{}");
-                return pieces[0] + string.Concat(f.args.Tail.Select((x, i) => (string?)Eval(x, column) + pieces[i + 1]));
+                return pieces[0] + string.Concat(Texts(f.args.Tail, column).Zip(pieces.Skip(1), string.Concat));
             }
             case ScalarExpr.Function { func: ScalarFunction.Round { mode: var mode } } f:
             {
@@ -364,6 +364,9 @@ internal static class IrEvaluator
     // Its own method: a lambda capturing column inside Eval would cost a closure on every call of Eval.
     private static object? Coalesce(ScalarExpr.Coalesce c, Func<string, object?> column) =>
         c.exprs.Select(x => Eval(x, column)).FirstOrDefault(x => x is not null);
+
+    // (The same.)
+    private static IEnumerable<string?> Texts(IEnumerable<ScalarExpr> of, Func<string, object?> column) => of.Select(x => (string?)Eval(x, column));
 
     private static bool IsArithmetic(BinaryOp op) =>
         op.IsAdd || op.IsSubtract || op.IsMultiply || op.IsDivide || op.IsTruncatedDivide || op.IsFloorDivide || op.IsModulo || op.IsPower || op.IsBitAnd || op.IsBitOr;

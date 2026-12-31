@@ -7,6 +7,8 @@
     <IsPackable>false</IsPackable>
     <IsTestProject>true</IsTestProject>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <!-- The tests' own oracles allocate much on many threads: with the one heap of the other collector all wait for it half of the time. -->
+    <ServerGarbageCollection>true</ServerGarbageCollection>
   </PropertyGroup>
 
   <ItemGroup>
@@ -18,6 +20,11 @@
 
   <ItemGroup>
     <Using Include="Xunit" />
+    <!-- What builds plans, wherever it is written: the tests that share it are classes of their own, so that they run side by side. -->
+    <Using Include="Inazuma.Tests.AggregateTests" Static="true" />
+    <Using Include="Inazuma.Tests.GraphTests" Static="true" />
+    <Using Include="Inazuma.Tests.GroupingSetsTests" Static="true" />
+    <Using Include="Inazuma.Tests.ParallelTests" Static="true" />
     <!-- The IR evaluated row by row: the oracle the file readers' filters are tested against too. -->
     <Compile Include="../Seseragi.Files.Tests/IrEvaluator.cs" Link="IrEvaluator.cs" />
     <!-- The SQL tests' queries and DuckDB's rows for them: the ones the Polars backend is tested with. -->

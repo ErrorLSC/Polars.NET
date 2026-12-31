@@ -10,8 +10,8 @@ using Microsoft.FSharp.Collections;
 using Microsoft.FSharp.Core;
 using Polars.TestSupport;
 
-using static Inazuma.Tests.PlanTests;
 using static Inazuma.Tests.WindowTests;
+using static Inazuma.Tests.PlanTests;
 
 namespace Inazuma.Tests;
 
@@ -21,10 +21,10 @@ namespace Inazuma.Tests;
 /// functions they are refused by name.
 /// </summary>
 [RunsLong]
-public sealed partial class NestedCarryTests
+public sealed class NestedCarryTests
 {
     /// <summary>A table of rows numbered by <c>id</c>, with a key <c>k</c> (null at times), a number <c>sel</c> below 100 and a column of each nested type.</summary>
-    private sealed class Table : IDisposable
+    internal sealed class Table : IDisposable
     {
         public readonly List<RecordBatch> Batches = [];
         public readonly List<(long Id, int? K, int Sel)> Rows = [];
@@ -75,7 +75,7 @@ public sealed partial class NestedCarryTests
         }
     }
 
-    private static readonly EngineOptions[] Ways =
+    internal static readonly EngineOptions[] Ways =
     [
         new(Threads: 1),
         new(Threads: 4, BlockRows: 64, MorselRows: 256, BatchRows: 300, PassRows: 64, MorselItems: 40),
@@ -88,7 +88,7 @@ public sealed partial class NestedCarryTests
     /// null for no row), in that order when <paramref name="ordered"/>, and hold beside each id the nested values of that row
     /// (nulls beside no row). The columns are the ids (<paramref name="ids"/>) and, for each, those of <paramref name="tables"/> in turn.
     /// </summary>
-    private static void Check(LogicalPlan plan, Table[] tables, string[] ids, List<long?[]> expected, bool ordered, Table[]? sources = null, EngineOptions[]? ways = null)
+    internal static void Check(LogicalPlan plan, Table[] tables, string[] ids, List<long?[]> expected, bool ordered, Table[]? sources = null, EngineOptions[]? ways = null)
     {
         foreach (EngineOptions way in ways ?? Ways)
         {
@@ -100,19 +100,24 @@ public sealed partial class NestedCarryTests
                 {
                     using (batch)
                     {
+                        // The columns of each table, looked up once a batch.
+                        IArrowArray Of(string name) => batch.Column(batch.Schema.GetFieldIndex(name));
+                        (Int64Array Ids, IArrowArray[] Nested)[] columns = [.. ids.Select((id, t) => ((Int64Array)Of(id), (IArrowArray[])[.. tables[t].Names.Select(n => Of(n + id["id".Length..]))]))];
+                        foreach (var (t, (_, nested)) in columns.Index())
+                        {
+                            for (int c = 0; c < nested.Length; c++)
+                                Assert.True(Kaminari.Sazanami.Arrow.TypeSystem.ArrowTypes.SameType(NestedArrays.Types[c], nested[c].Data.DataType), $"{tables[t].Names[c]} came as {nested[c].Data.DataType.Name}");
+                        }
                         for (int i = 0; i < batch.Length; i++)
                         {
                             long?[] row = new long?[ids.Length];
                             for (int t = 0; t < ids.Length; t++)
                             {
-                                row[t] = ((Int64Array)batch.Column(batch.Schema.GetFieldIndex(ids[t]))).GetValue(i);
-                                string suffix = ids[t]["id".Length..];
-                                for (int c = 0; c < tables[t].Names.Length; c++)
+                                row[t] = columns[t].Ids.GetValue(i);
+                                for (int c = 0; c < columns[t].Nested.Length; c++)
                                 {
-                                    IArrowArray column = batch.Column(batch.Schema.GetFieldIndex(tables[t].Names[c] + suffix));
-                                    if (i == 0) Assert.True(Kaminari.Sazanami.Arrow.TypeSystem.ArrowTypes.SameType(NestedArrays.Types[c], column.Data.DataType), $"{tables[t].Names[c]} came as {column.Data.DataType.Name}");
-                                    string wanted = row[t] is { } id ? tables[t].Nested[id][c] : "null", has = NestedArrays.Render(column, i);
-                                    if (wanted != has) Assert.Fail($"{way}: row {ids[t]} = {row[t]}, column {tables[t].Names[c]}{suffix}: {has}, not {wanted}");
+                                    string wanted = row[t] is { } id ? tables[t].Nested[id][c] : "null", has = NestedArrays.Render(columns[t].Nested[c], i);
+                                    if (wanted != has) Assert.Fail($"{way}: row {ids[t]} = {row[t]}, column {tables[t].Names[c]}: {has}, not {wanted}");
                                 }
                             }
                             got.Add(row);
@@ -131,9 +136,9 @@ public sealed partial class NestedCarryTests
         }
     }
 
-    private static List<long?[]> Ids(IEnumerable<long> ids) => [.. ids.Select(static id => (long?[])[id])];
+    internal static List<long?[]> Ids(IEnumerable<long> ids) => [.. ids.Select(static id => (long?[])[id])];
 
-    private static ScalarExpr Below(int sel) => Bin(BinaryOp.Lt, Col("sel"), Int(sel));
+    internal static ScalarExpr Below(int sel) => Bin(BinaryOp.Lt, Col("sel"), Int(sel));
 
     [Fact]
     public void RowsKept_ComeWithTheirNestedValues()
@@ -250,7 +255,7 @@ public sealed partial class NestedCarryTests
     }
 
     /// <summary>A value of a column as JSON, as DuckDB's <c>to_json</c> writes it (whole numbers, strings, booleans, lists, maps of strings, structs).</summary>
-    private static string Json(IArrowArray array, int i)
+    internal static string Json(IArrowArray array, int i)
     {
         if (array.IsNull(i)) return "null";
         return array switch
@@ -511,7 +516,7 @@ public sealed partial class NestedCarryTests
                     {
                         long id = ((Int64Array)batch.Column(0)).GetValue(i)!.Value;
                         string[] got = [.. Enumerable.Range(1, batch.ColumnCount - 1).Select(c => Shown(batch.Column(c), i))];
-                        Assert.True(expected[id].SequenceEqual(got), $"{way}: row {id}:\n{string.Join(" | ", got)}\nnot\n{string.Join(" | ", expected[id])}");
+                        if (!(expected[id].SequenceEqual(got))) Assert.Fail($"{way}: row {id}:\n{string.Join(" | ", got)}\nnot\n{string.Join(" | ", expected[id])}");
                     }
                 }
             }
@@ -633,7 +638,7 @@ public sealed partial class NestedCarryTests
                     {
                         long id = ((Int64Array)batch.Column(0)).GetValue(i)!.Value;
                         string[] got = [.. Enumerable.Range(1, batch.ColumnCount - 1).Select(c => batch.Column(c) is ListArray or LargeListArray ? NestedArrays.Render(batch.Column(c), i) : Show(Tables.Value(batch.Column(c), i)))];
-                        Assert.True(expected[id].SequenceEqual(got), $"{way}: row {id}:\n{string.Join(" | ", got)}\nnot\n{string.Join(" | ", expected[id])}");
+                        if (!(expected[id].SequenceEqual(got))) Assert.Fail($"{way}: row {id}:\n{string.Join(" | ", got)}\nnot\n{string.Join(" | ", expected[id])}");
                     }
                 }
             }
@@ -736,7 +741,7 @@ public sealed partial class NestedCarryTests
                     {
                         long id = ((Int64Array)batch.Column(0)).GetValue(i)!.Value;
                         string[] got = [.. Enumerable.Range(1, batch.ColumnCount - 1).Select(c => NestedArrays.Render(batch.Column(c), i))];
-                        Assert.True(expected[id].SequenceEqual(got), $"{way}: row {id}:\n{string.Join(" | ", got)}\nnot\n{string.Join(" | ", expected[id])}");
+                        if (!(expected[id].SequenceEqual(got))) Assert.Fail($"{way}: row {id}:\n{string.Join(" | ", got)}\nnot\n{string.Join(" | ", expected[id])}");
                     }
                 }
             }
@@ -771,10 +776,10 @@ public sealed partial class NestedCarryTests
                     using (batch)
                     {
                         batches++;
-                        Assert.True(((ListArray)batch.Column(batch.Schema.GetFieldIndex("n0"))).Values.Length * sizeof(long) <= Most, $"{way}: a batch of {batch.Length} rows");
+                        if (!(((ListArray)batch.Column(batch.Schema.GetFieldIndex("n0"))).Values.Length * sizeof(long) <= Most)) Assert.Fail($"{way}: a batch of {batch.Length} rows");
                     }
                 }
-                Assert.True(batches > 1, $"{way}: {batches} batches"); // (a batch takes any number of rows here: more than one says the items cut it)
+                if (!(batches > 1)) Assert.Fail($"{way}: {batches} batches"); // (a batch takes any number of rows here: more than one says the items cut it)
             }
         }
     }
@@ -890,7 +895,7 @@ public sealed partial class NestedCarryTests
                     {
                         Assert.True(Kaminari.Sazanami.Arrow.TypeSystem.ArrowTypes.SameType(NestedArrays.Types[c], batch.Column(0).Data.DataType), $"{table.Names[c]} came as {batch.Column(0).Data.DataType.Name}");
                         for (int i = 0; i < batch.Length; i++)
-                            Assert.True(got.TryAdd(NestedArrays.Render(batch.Column(0), i), (Number(batch.Column(1), i), Number(batch.Column(2), i))), $"{way}: {table.Names[c]}: a value in two groups");
+                            if (!(got.TryAdd(NestedArrays.Render(batch.Column(0), i), (Number(batch.Column(1), i), Number(batch.Column(2), i))))) Assert.Fail($"{way}: {table.Names[c]}: a value in two groups");
                     }
                 }
                 Assert.Equal(expected.OrderBy(static g => g.Key, StringComparer.Ordinal), got.OrderBy(static g => g.Key, StringComparer.Ordinal));
@@ -929,7 +934,7 @@ public sealed partial class NestedCarryTests
         Check(WithColumns(left.Scan(), ("s", sum)), [left], ["id"], Ids(left.Rows.Select(static r => r.Id)), ordered: false);
     }
 
-    private static long Number(IArrowArray column, int i) => column switch
+    internal static long Number(IArrowArray column, int i) => column switch
     {
         Int64Array x => x.GetValue(i)!.Value,
         DurationArray x => x.GetValue(i)!.Value,
@@ -1201,7 +1206,7 @@ public sealed partial class NestedCarryTests
                                 var list = (ListArray)batch.Column(at + l);
                                 Assert.False(list.IsNull(i));
                                 IEnumerable<long?> items = Enumerable.Range(list.ValueOffsets[i], list.ValueOffsets[i + 1] - list.ValueOffsets[i]).Select(j => list.Values.IsNull(j) ? (long?)null : Number(list.Values, j));
-                                Assert.True(lists[l].Expected(group).SequenceEqual(items), $"{way}, group {key}, {lists[l].Name}: [{string.Join(",", items)}], not [{string.Join(",", lists[l].Expected(group))}]");
+                                if (!(lists[l].Expected(group).SequenceEqual(items))) Assert.Fail($"{way}, group {key}, {lists[l].Name}: [{string.Join(",", items)}], not [{string.Join(",", lists[l].Expected(group))}]");
                             }
                             List<(long Id, int? K, int Sel)> kept = [.. group.Where(static r => r.Sel < Kept)];
                             Assert.Equal(kept.Where(static r => r.Sel >= 20).Sum(static r => (long)r.Sel), Number(batch.Column(at + lists.Length), i));
@@ -1339,13 +1344,13 @@ public sealed partial class NestedCarryTests
                                 var list = (ListArray)batch.Column(at + l);
                                 Assert.False(list.IsNull(i));
                                 IEnumerable<long?> items = Enumerable.Range(list.ValueOffsets[i], list.ValueOffsets[i + 1] - list.ValueOffsets[i]).Select(j => list.Values.IsNull(j) ? (long?)null : Number(list.Values, j));
-                                Assert.True(lists[l].Expected(group).SequenceEqual(items), $"{way}, group {key}, {lists[l].Name}: [{string.Join(",", items)}], not [{string.Join(",", lists[l].Expected(group))}]");
+                                if (!(lists[l].Expected(group).SequenceEqual(items))) Assert.Fail($"{way}, group {key}, {lists[l].Name}: [{string.Join(",", items)}], not [{string.Join(",", lists[l].Expected(group))}]");
                             }
                             for (int f = 0; f < folds.Count; f++)
                             {
                                 IArrowArray column = batch.Column(at + lists.Count + f);
                                 double? value = column.IsNull(i) ? null : column is DoubleArray doubles ? doubles.GetValue(i) : Number(column, i);
-                                Assert.True(Same(folds[f].Expected(group), value), $"{way}, group {key}, {folds[f].Name}: {value}, not {folds[f].Expected(group)}");
+                                if (!(Same(folds[f].Expected(group), value))) Assert.Fail($"{way}, group {key}, {folds[f].Name}: {value}, not {folds[f].Expected(group)}");
                             }
                         }
                     }
@@ -1498,7 +1503,7 @@ public sealed partial class NestedCarryTests
                             for (int p = 0; p < picks.Length; p++)
                             {
                                 long? value = batch.Column(at + p).IsNull(i) ? null : Number(batch.Column(at + p), i);
-                                Assert.True(picks[p].Expected(group) == value, $"{way}, group {key}, {picks[p].Name}: {value}, not {picks[p].Expected(group)}");
+                                if (!(picks[p].Expected(group) == value)) Assert.Fail($"{way}, group {key}, {picks[p].Name}: {value}, not {picks[p].Expected(group)}");
                             }
                         }
                     }
@@ -1606,7 +1611,7 @@ public sealed partial class NestedCarryTests
                             keys.Add(key);
                             var group = expected.Single(g => g.Key == key).Rows;
                             int first = ids.ValueOffsets[i], count = ids.ValueOffsets[i + 1] - first;
-                            Assert.True(group.Select(static r => (long?)r.Id).SequenceEqual(Enumerable.Range(first, count).Select(j => ((Int64Array)ids.Values).GetValue(j))), $"{way}: the rows of group {key} in another order");
+                            if (!(group.Select(static r => (long?)r.Id).SequenceEqual(Enumerable.Range(first, count).Select(j => ((Int64Array)ids.Values).GetValue(j))))) Assert.Fail($"{way}: the rows of group {key} in another order");
                             Assert.Equal(count, Number(batch.Column(batch.Schema.GetFieldIndex("n")), i));
                             foreach (ListArray other in (ListArray[])[sels, ks, twice]) Assert.Equal(count, other.ValueOffsets[i + 1] - other.ValueOffsets[i]);
                             for (int j = 0; j < count; j++)
@@ -1623,7 +1628,7 @@ public sealed partial class NestedCarryTests
                                 for (int j = 0; j < count; j++)
                                 {
                                     string wanted = rows.Nested[group[j].Id][c], has = NestedArrays.Render(nested.Values, nested.ValueOffsets[i] + j);
-                                    Assert.True(wanted == has, $"{way}: group {key}, row {group[j].Id}, column {rows.Names[c]}: {has}, not {wanted}");
+                                    if (!(wanted == has)) Assert.Fail($"{way}: group {key}, row {group[j].Id}, column {rows.Names[c]}: {has}, not {wanted}");
                                 }
                             }
                         }
@@ -1669,7 +1674,7 @@ public sealed partial class NestedCarryTests
     }
 
     // The items of row i of a column of lists as text; null: a null list.
-    private static string[]? ItemsOf(IArrowArray lists, int i)
+    internal static string[]? ItemsOf(IArrowArray lists, int i)
     {
         if (lists.IsNull(i)) return null;
         var (values, first, end) = lists switch
@@ -1747,12 +1752,12 @@ public sealed partial class NestedCarryTests
                 foreach (EngineOptions way in Ways)
                 {
                     var got = Run(plan, way, items);
-                    Assert.True(expected.Select(static r => (r.Id, r.Item ?? "null")).SequenceEqual(got.Select(static r => (r.Id, r.Item ?? "null"))), $"{way}: column {table.Names[c]}, {emptyAsNull}, {keepNulls}: other rows");
+                    if (!(expected.Select(static r => (r.Id, r.Item ?? "null")).SequenceEqual(got.Select(static r => (r.Id, r.Item ?? "null"))))) Assert.Fail($"{way}: column {table.Names[c]}, {emptyAsNull}, {keepNulls}: other rows");
                     Assert.All(got, r => Assert.Equal(table.Nested[r.Id][5], r.Carried));
                     // Some of them, and numbered: the first rows are the first.
                     LogicalPlan some = LogicalPlan.NewLimit(LogicalPlan.NewWithRowIndex(plan, "number", FSharpOption<uint>.None), 5, 40);
                     var first = Run(some, way, items);
-                    Assert.True(expected.Skip(5).Take(40).Select(static (r, i) => (r.Id, r.Item ?? "null", (long?)(5 + i))).SequenceEqual(first.Select(static r => (r.Id, r.Item ?? "null", r.Number))), $"{way}: column {table.Names[c]}: other first rows");
+                    if (!(expected.Skip(5).Take(40).Select(static (r, i) => (r.Id, r.Item ?? "null", (long?)(5 + i))).SequenceEqual(first.Select(static r => (r.Id, r.Item ?? "null", r.Number))))) Assert.Fail($"{way}: column {table.Names[c]}: other first rows");
                 }
             }
             // The items of each row as a list again: the list it was.

@@ -343,7 +343,7 @@ public sealed class MergeJoinRunTests
         {
             MemoryBatchSource left = made.Of([R(0, 0), R(1, 1), R(1, 2), R(2, 3)], 512, s_byI);
             MemoryBatchSource right = made.Of([R(0, 0), .. Enumerable.Range(1, 1500).Select(static i => R(1, i)), R(2, 1501)], 512, s_byI);
-            LogicalPlan plan = PlanTests.Project(Join(Scan(0), Scan(1), ["I"], JoinKind.Inner), ("n", PlanTests.Agg(AggKind.Len, null)), ("s", PlanTests.Agg(AggKind.Sum, Col("L_r"))));
+            LogicalPlan plan = PlanTests.Project(Join(Scan(0), Scan(1), ["I"], JoinKind.Inner), ("n", Agg(AggKind.Len, null)), ("s", Agg(AggKind.Sum, Col("L_r"))));
             Assert.Equal([$"3002|{2 * (1500 * 1501 / 2) + 1501}"], Rows(plan, [left, right], Merging(threads), 1, [0, 1]));
         }
         Assert.Equal(before, NativeMemoryOwner.Live);
@@ -456,7 +456,7 @@ public sealed class MergeJoinRunTests
         const int keys = 100_000;
         var (left, right) = Sides(made, keys);
         LogicalPlan summed = LogicalPlan.NewWithColumns(Join(Scan(0), Scan(1), ["I"], JoinKind.Inner), ListModule.OfArray([Tuple.Create("x", ScalarExpr.NewBinary(BinaryOp.Add, Col("L"), Col("L_r")))]));
-        LogicalPlan plan = PlanTests.GroupBy(summed, [("S", Col("S"))], [("n", PlanTests.Agg(AggKind.Len, null)), ("x", PlanTests.Agg(AggKind.Sum, Col("x")))], inOrder: false);
+        LogicalPlan plan = GroupBy(summed, [("S", Col("S"))], [("n", Agg(AggKind.Len, null)), ("x", Agg(AggKind.Sum, Col("x")))], inOrder: false);
         var (stages, schema) = PlanBinder.Bind(plan, [SourceBinding.NewTable(left), SourceBinding.NewTable(right)], null, null, merge: true, group: false, out _, out int merged, out _, out _);
         Assert.Equal(1, merged);
         Ran seen = new();

@@ -357,7 +357,7 @@ public partial class MergeJoinTests
                 SpinWait.SpinUntil(() => ran.Count > 1, TimeSpan.FromSeconds(20));
             },
         };
-        LogicalPlan plan = Project(Join(Scan(0), Scan(1), ["I"], JoinKind.Inner), ("n", Len), ("s", PlanTests.Agg(AggKind.Sum, Col("L_r"))));
+        LogicalPlan plan = Project(Join(Scan(0), Scan(1), ["I"], JoinKind.Inner), ("n", Len), ("s", Agg(AggKind.Sum, Col("L_r"))));
         List<string> rows = Rows(plan, [left, right], new(BlockRows: 256, MorselRows: 512, BatchRows: 512, Threads: threads, Merge: true, MergeAhead: 4) { Merging = watch }, 1, [0, 1]);
         Assert.Equal([$"40000|{2 * Enumerable.Range(0, 20_000).Sum(static i => (long)i)}"], rows);
         Assert.True(watch.Items >= 70 && watch.Alone == 0 && watch.Continued == 0, $"{watch.Items} items, {watch.Alone} times alone, {watch.Continued} gone on with");

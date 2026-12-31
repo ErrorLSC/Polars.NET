@@ -11,13 +11,14 @@ using Microsoft.FSharp.Core;
 using Seseragi.Files.Tests;
 
 using static Inazuma.Tests.WindowTests;
+using static Inazuma.Tests.PlanTests;
 
 namespace Inazuma.Tests;
 
 // Plans that are no single chain: unions, subplans read more than once; and rows numbered, or kept once.
-public sealed partial class PlanTests
+public sealed class GraphTests
 {
-    internal static int s_shared;
+    [ThreadStatic] internal static int s_shared;
 
     internal static LogicalPlan Distinct(LogicalPlan plan, string[]? subset, DistinctKeep keep, bool inOrder) =>
         LogicalPlan.NewDistinct(plan, subset is null ? null : FSharpOption<FSharpList<string>>.Some(ListModule.OfArray(subset)), keep, inOrder);

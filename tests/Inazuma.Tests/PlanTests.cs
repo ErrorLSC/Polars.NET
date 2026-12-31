@@ -63,7 +63,17 @@ public sealed partial class PlanTests
         /// <summary>Whether the rows have an order: not after groups that may come in any.</summary>
         public bool InOrder { get; init; } = true;
 
-        public Func<string, object?> At(object?[] row) => name => row[Columns.FindIndex(c => c.Name == name)];
+        public Func<string, object?> At(object?[] row) => name => row[IndexOf(name)];
+
+        // (Not FindIndex: asked for each column of each row, a closure each time.)
+        private int IndexOf(string name)
+        {
+            for (int c = 0; c < Columns.Count; c++)
+            {
+                if (Columns[c].Name == name) return c;
+            }
+            return -1;
+        }
     }
 
     internal static Model Start(Row[] rows) => new(
@@ -180,7 +190,11 @@ public sealed partial class PlanTests
             string[] names = [.. Tables.Schema.Fields.Select(static f => f.Name)];
             (string Column, SortKey Order)[] said = orders.Next(3) != 0 ? [] : [.. names.OrderBy(_ => orders.Next()).Take(orders.Next(1, 3)).Select(n => (n, new SortKey(orders.Next(2) == 0, orders.Next(2) == 0)))];
             (ScalarExpr, bool, bool)[] saidKeys = [.. said.Select(static k => (Col(k.Column), k.Order.Descending, !k.Order.NullsFirst))];
-            Comparer<Row> bySaid = Comparer<Row>.Create((x, y) => Order([.. said.Select(k => Start([x]).Rows[0][System.Array.IndexOf(names, k.Column)])], [.. said.Select(k => Start([y]).Rows[0][System.Array.IndexOf(names, k.Column)])], saidKeys));
+            int[] saidPlaces = [.. said.Select(k => System.Array.IndexOf(names, k.Column))];
+            // (Of each row once, not at each comparison.)
+            Dictionary<Row, object?[]> saidOf = new(ReferenceEqualityComparer.Instance);
+            object?[] Said(Row row) => saidOf.TryGetValue(row, out object?[]? of) ? of : saidOf[row] = Start([row]).Rows[0] is var whole ? [.. saidPlaces.Select(p => whole[p])] : [];
+            Comparer<Row> bySaid = Comparer<Row>.Create((x, y) => Order(Said(x), Said(y), saidKeys));
             if (said.Length > 0 && orders.Next(4) != 0) rows = [.. rows.Order(bySaid)];
             // A source checks what it says, or (a third of those that say something) is trusted: then nothing fails, whatever the rows.
             DeclaredOrder way = said.Length > 0 && orders.Next(3) == 0 ? DeclaredOrder.Trust : DeclaredOrder.Check;

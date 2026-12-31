@@ -10,11 +10,12 @@ using Microsoft.FSharp.Collections;
 using Microsoft.FSharp.Core;
 
 using static Inazuma.Tests.WindowTests;
+using static Inazuma.Tests.PlanTests;
 
 namespace Inazuma.Tests;
 
 // Groupings by several sets of keys, beside the random plans (which reach them with few groups alone).
-public sealed partial class PlanTests
+public sealed class GroupingSetsTests
 {
     internal static (int[], (string, ScalarExpr)[]) Level(int number, params int[] keys) => (keys, [("level", Int(number))]);
 
@@ -39,6 +40,10 @@ public sealed partial class PlanTests
             EngineOptions options = new(Threads: threads);
             // All made of one grouping; and of two, that have a level in common.
             // Distinct counts, medians and quantiles keep a table whole: without them it is taken in pieces.
+            // One grouping by the keys of a level alone, made once for every time the level is asked for.
+            Dictionary<string, List<object?[]>> alone = [];
+            List<object?[]> Alone(int[] set, bool inOrder) => alone.TryGetValue($"{string.Join(",", set)} {inOrder}", out var known) ? known
+                : alone[$"{string.Join(",", set)} {inOrder}"] = Tables.Run(set.Length == 0 ? Project(Scan(), all) : GroupBy(Scan(), [.. set.Select(k => keys[k])], all, null, inOrder), source, options);
             foreach (int[][] sets in (int[][][])[[[0, 1, 2], [0, 1], [1, 0], [0], [], [2, 1], [2], [0]], [[1], [0, 2], [2, 1], [2]]])
             foreach (var aggregates in ((string, ScalarExpr)[][])[all, [.. all.Where(static a => a.Item1 != "d")], [.. all.Where(static a => a.Item1 is not ("d" or "mid" or "part") && !a.Item1.StartsWith("often"))]])
             {
@@ -48,9 +53,9 @@ public sealed partial class PlanTests
                     int at = 0;
                     foreach (var (l, set) in sets.Index())
                     {
-                        // One grouping by the keys, its columns put where the level has them.
-                        List<object?[]> alone = Tables.Run(set.Length == 0 ? Project(Scan(), aggregates) : GroupBy(Scan(), [.. set.Select(k => keys[k])], aggregates, null, inOrder), source, options);
-                        List<object?[]> expected = [.. alone.Select(r => (object?[])[.. Enumerable.Range(0, keys.Length).Select(k => set.IndexOf(k) is >= 0 and var own ? r[own] : null), .. r.AsSpan(set.Length), l])];
+                        // Its columns put where the level has them, and of the aggregates those asked for.
+                        int[] asked = [.. aggregates.Select(a => set.Length + System.Array.FindIndex(all, b => b.Item1 == a.Item1))];
+                        List<object?[]> expected = [.. Alone(set, inOrder).Select(r => (object?[])[.. Enumerable.Range(0, keys.Length).Select(k => set.IndexOf(k) is >= 0 and var own ? r[own] : null), .. asked.Select(a => r[a]), l])];
                         Assert.Null(Difference(new([], expected) { InOrder = inOrder }, actual[at..(at + expected.Count)]));
                         at += expected.Count;
                     }

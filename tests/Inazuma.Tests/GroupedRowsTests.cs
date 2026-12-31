@@ -16,7 +16,7 @@ namespace Inazuma.Tests;
 /// <summary>Groupings of tables that say the order of their rows, done as the rows come (<see cref="EngineOptions.Group"/>), against the same groupings hashed.</summary>
 public sealed class GroupedRowsTests
 {
-    private static ScalarExpr Len => PlanTests.Agg(AggKind.Len, null);
+    private static ScalarExpr Len => Agg(AggKind.Len, null);
 
     /// <summary>The rows of a plan as text, with as many groupings done as their rows come and joins merged as said. Floating values to nine digits: a sum added up in another order differs in the last ones.</summary>
     internal static List<string> Rows(LogicalPlan plan, IBatchSource[] sources, EngineOptions options, int grouped, int[]? leansOn = null, int merged = 0)
@@ -55,13 +55,13 @@ public sealed class GroupedRowsTests
     // Every kind of aggregate there is, over values whose result does not depend on the order they are taken in (but for the last digits of sums).
     private static readonly (string Name, ScalarExpr Value)[] s_aggregates =
     [
-        ("n", PlanTests.Agg(AggKind.Len, null)), ("c", PlanTests.Agg(AggKind.Count, Col("V"))), ("d", PlanTests.Agg(AggKind.Count, Col("S"), distinct: true)), ("dt", PlanTests.Agg(AggKind.Count, Col("T"), distinct: true)),
-        ("s", PlanTests.Agg(AggKind.Sum, Col("S"))), ("u", PlanTests.Agg(AggKind.Sum, Col("U"))), ("m", PlanTests.Agg(AggKind.Sum, Col("M"))), ("sd", PlanTests.Agg(AggKind.Sum, Col("D"))), ("sn", PlanTests.Agg(AggKind.SumOrNull, Col("S"))),
-        ("mean", PlanTests.Agg(AggKind.Mean, Col("S"))), ("var", PlanTests.Agg(AggKind.NewVar(1), Col("S"))), ("std", PlanTests.Agg(AggKind.NewStd(0), Col("U"))),
-        ("least", PlanTests.Agg(AggKind.Min, Col("T"))), ("most", PlanTests.Agg(AggKind.Max, Col("V"))), ("first day", PlanTests.Agg(AggKind.Min, Col("Day"))), ("top", PlanTests.Agg(AggKind.Max, Col("L"))), ("low", PlanTests.Agg(AggKind.Min, Col("M"))),
-        ("first", PlanTests.Agg(AggKind.First, Col("T"))), ("last", PlanTests.Agg(AggKind.Last, Col("V"))), ("ff", PlanTests.Agg(AggKind.First, Col("F"))), ("fl", PlanTests.Agg(AggKind.FirstNonNull, Col("L"))), ("ll", PlanTests.Agg(AggKind.LastNonNull, Col("T"))),
-        ("lb", PlanTests.Agg(AggKind.Last, Col("B"))), ("b", PlanTests.Agg(AggKind.Sum, Col("B"))),
-        ("mid", PlanTests.Agg(AggKind.Median, Col("S"))), ("part", PlanTests.Agg(AggKind.NewQuantile(0.3, QuantileMethod.Equiprobable), Col("L"))), ("third", PlanTests.Agg(AggKind.NewQuantile(0.75, QuantileMethod.Equiprobable), Col("M"))),
+        ("n", Agg(AggKind.Len, null)), ("c", Agg(AggKind.Count, Col("V"))), ("d", Agg(AggKind.Count, Col("S"), distinct: true)), ("dt", Agg(AggKind.Count, Col("T"), distinct: true)),
+        ("s", Agg(AggKind.Sum, Col("S"))), ("u", Agg(AggKind.Sum, Col("U"))), ("m", Agg(AggKind.Sum, Col("M"))), ("sd", Agg(AggKind.Sum, Col("D"))), ("sn", Agg(AggKind.SumOrNull, Col("S"))),
+        ("mean", Agg(AggKind.Mean, Col("S"))), ("var", Agg(AggKind.NewVar(1), Col("S"))), ("std", Agg(AggKind.NewStd(0), Col("U"))),
+        ("least", Agg(AggKind.Min, Col("T"))), ("most", Agg(AggKind.Max, Col("V"))), ("first day", Agg(AggKind.Min, Col("Day"))), ("top", Agg(AggKind.Max, Col("L"))), ("low", Agg(AggKind.Min, Col("M"))),
+        ("first", Agg(AggKind.First, Col("T"))), ("last", Agg(AggKind.Last, Col("V"))), ("ff", Agg(AggKind.First, Col("F"))), ("fl", Agg(AggKind.FirstNonNull, Col("L"))), ("ll", Agg(AggKind.LastNonNull, Col("T"))),
+        ("lb", Agg(AggKind.Last, Col("B"))), ("b", Agg(AggKind.Sum, Col("B"))),
+        ("mid", Agg(AggKind.Median, Col("S"))), ("part", Agg(AggKind.NewQuantile(0.3, QuantileMethod.Equiprobable), Col("L"))), ("third", Agg(AggKind.NewQuantile(0.75, QuantileMethod.Equiprobable), Col("M"))),
     ];
 
     /// <summary>
@@ -100,7 +100,7 @@ public sealed class GroupedRowsTests
                 if (joined) input = Join(input, Scan(0), [order[0]], JoinKind.Semi);
                 bool ordered = random.Next(2) == 0;
                 ScalarExpr? having = random.Next(4) == 0 ? ScalarExpr.NewBinary(BinaryOp.Gt, Len, ScalarExpr.NewLiteral(LiteralValue.NewInt32(1))) : null;
-                LogicalPlan plan = PlanTests.GroupBy(input, [.. keys], results, having, ordered);
+                LogicalPlan plan = GroupBy(input, [.. keys], results, having, ordered);
                 switch (random.Next(5))
                 {
                     case 0 when ordered:
@@ -112,7 +112,7 @@ public sealed class GroupedRowsTests
                     case 2:
                         // What numbers the groups observes their order.
                         ordered = true;
-                        plan = LogicalPlan.NewWithRowIndex(PlanTests.GroupBy(input, [.. keys], results, having, true), "row", FSharpOption<uint>.None);
+                        plan = LogicalPlan.NewWithRowIndex(GroupBy(input, [.. keys], results, having, true), "row", FSharpOption<uint>.None);
                         break;
                 }
                 // (The optimizer lets a join beneath a grouping that keeps no order keep none either.)
@@ -174,34 +174,34 @@ public sealed class GroupedRowsTests
         MemoryBatchSource rows = made.Random(1, 250, 0.2, byIThenT), byI = made.Random(1, 250, 0.2, s_byI), ignored = made.Random(1, 250, 0.2, byIThenT, DeclaredOrder.Ignore);
         Random random = new(8);
         MemoryBatchSource unordered = made.Of([.. Enumerable.Range(0, 150).Select(_ => Tables.Random(random, 0.2))], 11);
-        (string, ScalarExpr)[] sums = [("n", Len), ("s", PlanTests.Agg(AggKind.Sum, Col("S"))), ("last", PlanTests.Agg(AggKind.Last, Col("V")))];
-        LogicalPlan ByI(LogicalPlan input) => PlanTests.GroupBy(input, [("I", Col("I"))], sums, inOrder: false);
+        (string, ScalarExpr)[] sums = [("n", Len), ("s", Agg(AggKind.Sum, Col("S"))), ("last", Agg(AggKind.Last, Col("V")))];
+        LogicalPlan ByI(LogicalPlan input) => GroupBy(input, [("I", Col("I"))], sums, inOrder: false);
         LogicalPlan shared = LogicalPlan.NewShared(1, ByI(Scan(0))), sharedRows = LogicalPlan.NewShared(2, Scan(0));
         (LogicalPlan Plan, IBatchSource Source, bool? Group) made_ = what switch
         {
             "the key of the order" => (ByI(Scan(0)), byI, true),
             "the leading key of two" => (ByI(Scan(0)), rows, true),
-            "both keys, the second first" => (PlanTests.GroupBy(Scan(0), [("T", Col("T")), ("I", Col("I"))], sums, inOrder: false), rows, true),
-            "a key under another name" => (PlanTests.GroupBy(Scan(0), [("k", Col("I"))], sums, inOrder: false), rows, true),
-            "a key twice" => (PlanTests.GroupBy(Scan(0), [("I", Col("I")), ("k", Col("I"))], sums, inOrder: false), rows, true),
+            "both keys, the second first" => (GroupBy(Scan(0), [("T", Col("T")), ("I", Col("I"))], sums, inOrder: false), rows, true),
+            "a key under another name" => (GroupBy(Scan(0), [("k", Col("I"))], sums, inOrder: false), rows, true),
+            "a key twice" => (GroupBy(Scan(0), [("I", Col("I")), ("k", Col("I"))], sums, inOrder: false), rows, true),
             "rows filtered first" => (ByI(LogicalPlan.NewFilter(Scan(0), ScalarExpr.NewBinary(BinaryOp.NotEq, Col("S"), ScalarExpr.NewLiteral(LiteralValue.NewInt16(1))))), rows, true),
-            "no aggregate" => (PlanTests.GroupBy(Scan(0), [("I", Col("I"))], [], inOrder: false), rows, true),
-            "groups kept by a count" => (PlanTests.GroupBy(Scan(0), [("I", Col("I"))], sums, ScalarExpr.NewBinary(BinaryOp.Gt, Len, ScalarExpr.NewLiteral(LiteralValue.NewInt32(2))), false), rows, true),
+            "no aggregate" => (GroupBy(Scan(0), [("I", Col("I"))], [], inOrder: false), rows, true),
+            "groups kept by a count" => (GroupBy(Scan(0), [("I", Col("I"))], sums, ScalarExpr.NewBinary(BinaryOp.Gt, Len, ScalarExpr.NewLiteral(LiteralValue.NewInt32(2))), false), rows, true),
             "the groups of a subplan read once" => (LogicalPlan.NewShared(1, ByI(Scan(0))), rows, true),
             "left to the engine" => (ByI(Scan(0)), rows, null),
             "refused" => (ByI(Scan(0)), rows, false),
-            "the second key alone" => (PlanTests.GroupBy(Scan(0), [("T", Col("T"))], sums, inOrder: false), rows, true),
-            "a key the order does not have" => (PlanTests.GroupBy(Scan(0), [("I", Col("I")), ("S", Col("S"))], sums, inOrder: false), rows, true),
-            "a key computed" => (PlanTests.GroupBy(Scan(0), [("I", ScalarExpr.NewBinary(BinaryOp.Add, Col("I"), Col("I")))], sums, inOrder: false), rows, true),
-            "no key" => (PlanTests.Project(Scan(0), ("n", Len), ("s", PlanTests.Agg(AggKind.Sum, Col("S")))), rows, true),
-            "levels of keys" => (PlanTests.GroupingSets(Scan(0), [("I", Col("I")), ("T", Col("T"))], [("n", Len)], [PlanTests.Level(0, 0, 1), PlanTests.Level(1, 0)], inOrder: false), rows, true),
+            "the second key alone" => (GroupBy(Scan(0), [("T", Col("T"))], sums, inOrder: false), rows, true),
+            "a key the order does not have" => (GroupBy(Scan(0), [("I", Col("I")), ("S", Col("S"))], sums, inOrder: false), rows, true),
+            "a key computed" => (GroupBy(Scan(0), [("I", ScalarExpr.NewBinary(BinaryOp.Add, Col("I"), Col("I")))], sums, inOrder: false), rows, true),
+            "no key" => (PlanTests.Project(Scan(0), ("n", Len), ("s", Agg(AggKind.Sum, Col("S")))), rows, true),
+            "levels of keys" => (GroupingSets(Scan(0), [("I", Col("I")), ("T", Col("T"))], [("n", Len)], [Level(0, 0, 1), Level(1, 0)], inOrder: false), rows, true),
             "a table ignored" => (ByI(Scan(0)), ignored, true),
             "a table that says no order" => (ByI(Scan(0)), unordered, true),
             "the groups of a subplan read twice" => (LogicalPlan.NewUnion(shared, shared, true), rows, true),
             "rows of a subplan read twice" => (LogicalPlan.NewUnion(ByI(sharedRows), ByI(sharedRows), true), rows, true),
             "a key's name on two columns" => (ByI(LogicalPlan.NewRename(Scan(0), ListModule.OfArray(["L"]), ListModule.OfArray(["I"]))), rows, true),
             // A key that reads the rows beside its own is no column of the order (and its rows go through a stage of windows first, which holds them).
-            "a key of rows beside it" => (PlanTests.GroupBy(Scan(0), [("I", Col("I")), ("most", WindowTests.Over(PlanTests.Agg(AggKind.Max, Col("S")), [Col("I")]))], sums, inOrder: false), rows, true),
+            "a key of rows beside it" => (GroupBy(Scan(0), [("I", Col("I")), ("most", WindowTests.Over(Agg(AggKind.Max, Col("S")), [Col("I")]))], sums, inOrder: false), rows, true),
             _ => throw new ArgumentException(what),
         };
         foreach (int threads in (int[])[1, 5])
@@ -234,10 +234,10 @@ public sealed class GroupedRowsTests
     {
         using Made made = new();
         MemoryBatchSource left = made.Random(1, 300, 0.2, s_byI), right = made.Random(2, 200, 0.2, s_byI);
-        (string, ScalarExpr)[] sums = [("n", Len), ("s", PlanTests.Agg(AggKind.Sum, Col("S"))), ("top", PlanTests.Agg(AggKind.Max, Col("T")))];
-        LogicalPlan ByI(LogicalPlan input, string key = "I") => PlanTests.GroupBy(input, [(key, Col(key))], sums, inOrder: false);
+        (string, ScalarExpr)[] sums = [("n", Len), ("s", Agg(AggKind.Sum, Col("S"))), ("top", Agg(AggKind.Max, Col("T")))];
+        LogicalPlan ByI(LogicalPlan input, string key = "I") => GroupBy(input, [(key, Col(key))], sums, inOrder: false);
         LogicalPlan joined = Join(Scan(0), Scan(1), ["I"], JoinKind.Inner, ordered: false);
-        LogicalPlan BySum(LogicalPlan groups) => PlanTests.Sort(groups, (Col("s"), false, true), (Col("I"), false, true));
+        LogicalPlan BySum(LogicalPlan groups) => Sort(groups, (Col("s"), false, true), (Col("I"), false, true));
         long LeastSum() => long.Parse(Rows(BySum(ByI(Scan(0))), [left, right], s_small, 0)[0].Split('|')[2]);
         // How many stages sort: none where the rows come in the order asked for.
         (LogicalPlan Plan, int[] LeansOn, int Sorts) made_ = what switch
@@ -245,15 +245,15 @@ public sealed class GroupedRowsTests
             "a merged join's rows grouped by its key" => (ByI(joined), [0, 1], 0),
             "a merged join's rows grouped by the right key" => (ByI(joined, "I_r"), [0, 1], 0),
             "groups merged with a table" => (Join(ByI(Scan(0)), Scan(1), ["I"], JoinKind.Left, ordered: false), [0, 1], 0),
-            "groups of groups" => (PlanTests.GroupBy(ByI(Scan(0)), [("I", Col("I"))], [("groups", Len), ("rows", PlanTests.Agg(AggKind.Sum, Col("n")))], inOrder: false), [0], 0),
-            "groups sorted by their key" => (PlanTests.Sort(ByI(Scan(0)), (Col("I"), false, true)), [0], 0),
+            "groups of groups" => (GroupBy(ByI(Scan(0)), [("I", Col("I"))], [("groups", Len), ("rows", Agg(AggKind.Sum, Col("n")))], inOrder: false), [0], 0),
+            "groups sorted by their key" => (Sort(ByI(Scan(0)), (Col("I"), false, true)), [0], 0),
             // Not the order they come in: they are sorted.
-            "groups sorted the other way" => (PlanTests.Sort(ByI(Scan(0)), (Col("I"), true, true)), [0], 1),
-            "the first groups of those sorted by their key" => (LogicalPlan.NewLimit(PlanTests.Sort(ByI(Scan(0)), (Col("I"), false, true)), 2, 5), [0], 0),
+            "groups sorted the other way" => (Sort(ByI(Scan(0)), (Col("I"), true, true)), [0], 1),
+            "the first groups of those sorted by their key" => (LogicalPlan.NewLimit(Sort(ByI(Scan(0)), (Col("I"), false, true)), 2, 5), [0], 0),
             // Sorted by their sums, all but those of the least sum, and sorted so again: the second sort is left out, and the limit above it
             // is no limit of the first one, whose first rows the filter between them takes away.
-            "the first groups behind a filter, sorted by their sum" => (LogicalPlan.NewLimit(PlanTests.Sort(LogicalPlan.NewFilter(BySum(ByI(Scan(0))), ScalarExpr.NewBinary(BinaryOp.Gt, Col("s"), ScalarExpr.NewLiteral(LiteralValue.NewInt64(LeastSum())))), (Col("s"), false, true), (Col("I"), false, true)), 1, 4), [0], 1),
-            "a table sorted by the order it says" => (PlanTests.Sort(Scan(0), (Col("I"), false, true)), [0], 0),
+            "the first groups behind a filter, sorted by their sum" => (LogicalPlan.NewLimit(Sort(LogicalPlan.NewFilter(BySum(ByI(Scan(0))), ScalarExpr.NewBinary(BinaryOp.Gt, Col("s"), ScalarExpr.NewLiteral(LiteralValue.NewInt64(LeastSum())))), (Col("s"), false, true), (Col("I"), false, true)), 1, 4), [0], 1),
+            "a table sorted by the order it says" => (Sort(Scan(0), (Col("I"), false, true)), [0], 0),
             _ => throw new ArgumentException(what),
         };
         IBatchSource[] sources = [left, right];
@@ -288,8 +288,8 @@ public sealed class GroupedRowsTests
         using Made made = new();
         Row[] rows = [.. Enumerable.Range(0, 5000).Select(static i => R(i < 1000 ? i / 4 : i < 4000 ? 250 : i / 4, i, $"t{i}", $"v{i % 7}", (short)(i % 5)))];
         MemoryBatchSource source = made.Of(rows, 3, s_byI);
-        LogicalPlan plan = PlanTests.GroupBy(Scan(0), [("I", Col("I"))],
-            [("n", Len), ("first", PlanTests.Agg(AggKind.First, Col("T"))), ("last", PlanTests.Agg(AggKind.Last, Col("T"))), ("d", PlanTests.Agg(AggKind.Count, Col("V"), distinct: true)), ("s", PlanTests.Agg(AggKind.Sum, Col("L"))), ("most", PlanTests.Agg(AggKind.Max, Col("V")))], inOrder: false);
+        LogicalPlan plan = GroupBy(Scan(0), [("I", Col("I"))],
+            [("n", Len), ("first", Agg(AggKind.First, Col("T"))), ("last", Agg(AggKind.Last, Col("T"))), ("d", Agg(AggKind.Count, Col("V"), distinct: true)), ("s", Agg(AggKind.Sum, Col("L"))), ("most", Agg(AggKind.Max, Col("V")))], inOrder: false);
         List<string> got = Same(plan, [source], new(BlockRows: 64, MorselRows: 64, BatchRows: 50, Threads: threads, GroupRows: 1), 1, ordered: false, [0]);
         Assert.Equal(250 + 1 + 250, got.Count);
         Assert.Contains($"250|3000|t1000|t3999|7|{Enumerable.Range(1000, 3000).Sum(static i => (long)i)}|v6", got);
@@ -307,7 +307,7 @@ public sealed class GroupedRowsTests
     {
         using Made made = new();
         EngineOptions options = s_small with { Threads = threads, Group = true, GroupRows = 4 };
-        LogicalPlan plan = PlanTests.GroupBy(Scan(0), [("I", Col("I"))], [("n", Len)], inOrder: false);
+        LogicalPlan plan = GroupBy(Scan(0), [("I", Col("I"))], [("n", Len)], inOrder: false);
         InvalidDataException wrong = Assert.Throws<InvalidDataException>(() => Rows(plan, [made.Of(Pairs(400, false), 7, s_byI, name: "lying")], options, 1, [0]));
         Assert.StartsWith("Row 101 of 'lying' sorts before the row above it by 'I': 50 after 150", wrong.Message);
         Assert.Contains("groups are made as its rows come", wrong.Message);
@@ -324,7 +324,7 @@ public sealed class GroupedRowsTests
         // The second key of two, descending and nulls first where the first is neither: that one is in order, and "c" comes after "b" among the rows of one key.
         FSharpList<ColumnOrder> down = ListModule.OfArray([new ColumnOrder("I", false, FSharpValueOption<bool>.Some(true)), new ColumnOrder("T", true, FSharpValueOption<bool>.Some(false))]);
         MergeJoinTests.Saying pairs = new(made.Of([R(2, t: "a"), R(3, t: null), R(3, t: "b"), R(3, t: "c"), R(null, t: "z")], 2, name: "pairs"), down, checks: true);
-        wrong = Assert.Throws<InvalidDataException>(() => Rows(PlanTests.GroupBy(Scan(0), [("T", Col("T")), ("I", Col("I"))], [("n", Len)], inOrder: false), [pairs], options, 1, [0]));
+        wrong = Assert.Throws<InvalidDataException>(() => Rows(GroupBy(Scan(0), [("T", Col("T")), ("I", Col("I"))], [("n", Len)], inOrder: false), [pairs], options, 1, [0]));
         Assert.Equal(
             "Row 3 of the rows a grouping reads sorts before the row above it by 'T' (key 2 of the order): \"c\" after \"b\", while the rows were taken to come sorted by it descending, nulls first, "
             + "as the table 'pairs' says, and the groups are made as the rows come in that order. Give or open the table 'pairs' with DeclaredOrder.Ignore to have the grouping done without it.",
@@ -382,7 +382,7 @@ public sealed class GroupedRowsTests
         {
             Assert.Contains(batches, static b => b.Column(0).Data.Offset > 0);
             MemoryBatchSource source = new("rows", batches[0].Schema, batches, s_byI, DeclaredOrder.Check);
-            LogicalPlan plan = PlanTests.GroupBy(Scan(0), [("I", Col("I"))], s_aggregates, inOrder: true);
+            LogicalPlan plan = GroupBy(Scan(0), [("I", Col("I"))], s_aggregates, inOrder: true);
             List<string> got = Same(plan, [source], s_small with { Threads = threads, GroupRows = groupRows, RunRows = runRows }, 1, ordered: true, [0]);
             Assert.Equal(Groups, got.Count);
             Assert.Equal(Enumerable.Range(0, Groups).Select(g => $"{(g == Groups - 1 ? "~" : g.ToString())}|{lengths[g % lengths.Length]}|"), got.Select(static row => row[..(row.IndexOf('|', row.IndexOf('|') + 1) + 1)]));
@@ -434,7 +434,7 @@ public sealed class GroupedRowsTests
         List<RecordBatch> batches = [.. Enumerable.Range(0, (all.Length + 2) / 3).Select(b => new RecordBatch(schema,
             Enumerable.Range(0, 2).Select(c => ArrowArrayFactory.Slice(all.Column(c), 3 * b, Math.Min(3, all.Length - 3 * b))), Math.Min(3, all.Length - 3 * b)))];
         MemoryBatchSource source = new("rows", schema, batches, [("k", new SortKey())], DeclaredOrder.Check);
-        LogicalPlan plan = PlanTests.GroupBy(LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), source.Schema), [("k", Col("k"))], [("n", Len), ("s", PlanTests.Agg(AggKind.Sum, Col("v")))], inOrder: true);
+        LogicalPlan plan = GroupBy(LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), source.Schema), [("k", Col("k"))], [("n", Len), ("s", Agg(AggKind.Sum, Col("v")))], inOrder: true);
         foreach (int runRows in (int[])[1, 128])
         {
             List<string> hashed = Read(new(BlockRows: 64, Threads: 1, Group: false), 0), got = Read(new(BlockRows: 64, Threads: 1, Group: true, GroupRows: 2, RunRows: runRows), 1);
@@ -494,7 +494,7 @@ public sealed class GroupedRowsTests
         using IArrowArray values = new Int64Array.Builder().AppendRange([1, 2, 4, 8]).Build(pool);
         Schema schema = new([new Field("k", keys.Data.DataType, true), new Field("v", Int64Type.Default, true)], null);
         MemoryBatchSource source = new("rows", schema, [new RecordBatch(schema, [keys, values], 4)], [("k", new SortKey())], DeclaredOrder.Trust);
-        LogicalPlan plan = PlanTests.GroupBy(LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), source.Schema), [("k", Col("k"))], [("s", PlanTests.Agg(AggKind.Sum, Col("v")))], inOrder: false);
+        LogicalPlan plan = GroupBy(LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), source.Schema), [("k", Col("k"))], [("s", Agg(AggKind.Sum, Col("v")))], inOrder: false);
         foreach (int runRows in (int[])[1, 128])
         {
             CompiledQuery query = CompiledQuery.Create(plan, [SourceBinding.NewTable(source)], new(BlockRows: 64, Threads: 1, Group: true, RunRows: runRows));
@@ -593,8 +593,8 @@ public sealed class GroupedRowsTests
         // In the order of L; I is another matter.
         MemoryBatchSource source = made.Of([.. Enumerable.Range(0, 300).Select(static i => R((i * 7 + 3) % 11, i / 3, $"t{i % 4}", s: (short)(i % 5)))], 13, [("L", new SortKey())]);
         LogicalPlan renamed = LogicalPlan.NewRename(Scan(0), ListModule.OfArray(["L"]), ListModule.OfArray(["I"]));
-        LogicalPlan sorted = PlanTests.Sort(PlanTests.Project(renamed, ("I", Col("I")), ("T", Col("T")), ("S", Col("S"))), (Col("I"), false, true), (Col("T"), false, true), (Col("S"), false, true));
-        LogicalPlan groups = PlanTests.GroupBy(PlanTests.Project(renamed, ("k", Col("I")), ("v", Col("S"))), [("k", Col("k"))], [("n", Len), ("s", PlanTests.Agg(AggKind.Sum, Col("v")))], inOrder: false);
+        LogicalPlan sorted = Sort(PlanTests.Project(renamed, ("I", Col("I")), ("T", Col("T")), ("S", Col("S"))), (Col("I"), false, true), (Col("T"), false, true), (Col("S"), false, true));
+        LogicalPlan groups = GroupBy(PlanTests.Project(renamed, ("k", Col("I")), ("v", Col("S"))), [("k", Col("k"))], [("n", Len), ("s", Agg(AggKind.Sum, Col("v")))], inOrder: false);
         foreach (int threads in (int[])[1, 5])
         {
             EngineOptions options = s_small with { Threads = threads, GroupRows = 4, Merge = true };
@@ -614,9 +614,9 @@ public sealed class GroupedRowsTests
     {
         using Made made = new();
         MemoryBatchSource source = made.Random(3, 300, 0.2, s_byI);
-        LogicalPlan groups = PlanTests.GroupBy(Scan(0), [("I", Col("I"))], [("n", Len)], inOrder: false);
+        LogicalPlan groups = GroupBy(Scan(0), [("I", Col("I"))], [("n", Len)], inOrder: false);
         LogicalPlan shared = LogicalPlan.NewShared(1, groups);
-        LogicalPlan least = LogicalPlan.NewLimit(PlanTests.Sort(shared, (Col("I"), false, true)), 0, 5);
+        LogicalPlan least = LogicalPlan.NewLimit(Sort(shared, (Col("I"), false, true)), 0, 5);
         LogicalPlan plan = Join(Join(groups, least, ["I"], JoinKind.Left, ordered: false), shared, ["I"], JoinKind.Left, ordered: false, suffix: "_c");
         foreach (int threads in (int[])[1, 5])
         {
@@ -637,8 +637,8 @@ public sealed class GroupedRowsTests
     {
         using Made made = new();
         MemoryBatchSource left = made.Random(1, 200, 0.2, s_byI), right = made.Random(2, 150, 0.2, s_byI);
-        LogicalPlan sorted = PlanTests.Sort(Scan(0), (Col("I"), false, true));
-        LogicalPlan Groups(LogicalPlan input) => PlanTests.GroupBy(input, [("I", Col("I"))], [("n", Len)], inOrder: false);
+        LogicalPlan sorted = Sort(Scan(0), (Col("I"), false, true));
+        LogicalPlan Groups(LogicalPlan input) => GroupBy(input, [("I", Col("I"))], [("n", Len)], inOrder: false);
         SourceBinding[] sources = [SourceBinding.NewTable(left), SourceBinding.NewTable(right)];
         foreach (LogicalPlan input in (LogicalPlan[])[sorted, Scan(0)])
         {
@@ -667,7 +667,7 @@ public sealed class GroupedRowsTests
         using RecordBatch batch = new(schema, [new NullArray(5), new Int64Array.Builder().AppendRange([1, 2, 3, 4, 5]).Build(Kaminari.Sazanami.Arrow.Builders.PooledArrowAllocator.Instance)], 5);
         MemoryBatchSource rows = new("nothing", schema, [batch]);
         MergeJoinTests.Saying saying = new(rows, ListModule.OfArray([new ColumnOrder("N", false, FSharpValueOption<bool>.Some(true))]), checks: true);
-        LogicalPlan plan = PlanTests.GroupBy(LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), rows.Schema), [("N", Col("N"))], [("n", Len), ("s", PlanTests.Agg(AggKind.Sum, Col("V")))], inOrder: false);
+        LogicalPlan plan = GroupBy(LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), rows.Schema), [("N", Col("N"))], [("n", Len), ("s", Agg(AggKind.Sum, Col("V")))], inOrder: false);
         Assert.Equal(["~|5|15"], Rows(plan, [saying], s_small with { Group = true }, 0, []));
     }
 }
@@ -683,8 +683,8 @@ public sealed class GroupedRowsRunTests
 
     /// <summary>The groups of the table by its key (a count, a sum, the greatest value of each), counted and added up.</summary>
     private static LogicalPlan Summed(GeneratedRows rows) => PlanTests.Project(
-        PlanTests.GroupBy(LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), rows.Schema), [("k", Col("k"))], [("n", PlanTests.Agg(AggKind.Len, null)), ("s", PlanTests.Agg(AggKind.Sum, Col("v"))), ("m", PlanTests.Agg(AggKind.Max, Col("v")))], inOrder: false),
-        ("groups", PlanTests.Agg(AggKind.Len, null)), ("n", PlanTests.Agg(AggKind.Sum, Col("n"))), ("s", PlanTests.Agg(AggKind.Sum, Col("s"))), ("m", PlanTests.Agg(AggKind.Sum, Col("m"))));
+        GroupBy(LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), rows.Schema), [("k", Col("k"))], [("n", Agg(AggKind.Len, null)), ("s", Agg(AggKind.Sum, Col("v"))), ("m", Agg(AggKind.Max, Col("v")))], inOrder: false),
+        ("groups", Agg(AggKind.Len, null)), ("n", Agg(AggKind.Sum, Col("n"))), ("s", Agg(AggKind.Sum, Col("s"))), ("m", Agg(AggKind.Sum, Col("m"))));
 
     // What such a grouping may hold. A lot of groups and what it grows by (a block's more), with what a table of that many keeps for
     // each: for the morsels in flight and the one being made. With threads, the items ahead, one being cut and one read: each the
@@ -747,8 +747,8 @@ public sealed class GroupedRowsRunTests
         using (MergeJoinTests.Made made = new())
         {
             MemoryBatchSource source = made.Of([.. Enumerable.Range(0, 20_000).Select(static i => R(i / 2, i, $"a text of the row {i}, too long for a view", $"v{i % 3}", (short)(i % 100)))], 512, s_byI);
-            LogicalPlan plan = PlanTests.GroupBy(LogicalPlan.NewFilter(Scan(0), ScalarExpr.NewUnary(UnaryOp.IsNotNull, Col("L"))), [("I", Col("I"))],
-                [("n", PlanTests.Agg(AggKind.Len, null)), ("first", PlanTests.Agg(AggKind.First, Col("T"))), ("most", PlanTests.Agg(AggKind.Max, Col("T"))), ("d", PlanTests.Agg(AggKind.Count, Col("V"), distinct: true))], inOrder: false);
+            LogicalPlan plan = GroupBy(LogicalPlan.NewFilter(Scan(0), ScalarExpr.NewUnary(UnaryOp.IsNotNull, Col("L"))), [("I", Col("I"))],
+                [("n", Agg(AggKind.Len, null)), ("first", Agg(AggKind.First, Col("T"))), ("most", Agg(AggKind.Max, Col("T"))), ("d", Agg(AggKind.Count, Col("V"), distinct: true))], inOrder: false);
             EngineOptions options = new(BlockRows: 256, MorselRows: 1024, BatchRows: 300, Threads: threads, Group: true, GroupRows: 500);
             for (int taken = 0; taken < 5; taken++)
             {
@@ -790,8 +790,8 @@ public sealed class GroupedRowsRunTests
         using (MergeJoinTests.Made made = new())
         {
             EngineOptions options = new(BlockRows: 64, MorselRows: 64, BatchRows: 7, Threads: threads, Group: true, GroupRows: 4);
-            (string, ScalarExpr)[] sums = [("n", PlanTests.Agg(AggKind.Len, null)), ("s", PlanTests.Agg(AggKind.Sum, Col("L"))), ("first", PlanTests.Agg(AggKind.First, Col("T"))), ("d", PlanTests.Agg(AggKind.Count, Col("T"), distinct: true))];
-            LogicalPlan groups = PlanTests.GroupBy(Scan(0), [("I", Col("I"))], sums, inOrder: false);
+            (string, ScalarExpr)[] sums = [("n", Agg(AggKind.Len, null)), ("s", Agg(AggKind.Sum, Col("L"))), ("first", Agg(AggKind.First, Col("T"))), ("d", Agg(AggKind.Count, Col("T"), distinct: true))];
+            LogicalPlan groups = GroupBy(Scan(0), [("I", Col("I"))], sums, inOrder: false);
             Assert.Throws<InvalidDataException>(() => GroupedRowsTests.Rows(groups, [made.Of(Pairs(400, false), 7, s_byI, name: "lying")], options, 1, [0]));
             // The same told by the grouping's own check, as it reads the batch: groups of the batches before it are in the making.
             MergeJoinTests.Saying asking = new(made.Of(Pairs(400, false), 7, name: "asking"), Microsoft.FSharp.Collections.ListModule.OfArray([new ColumnOrder("I", false, Microsoft.FSharp.Core.FSharpValueOption<bool>.Some(true))]), checks: true);
@@ -823,8 +823,8 @@ public sealed class GroupedRowsRunTests
         using (MergeJoinTests.Made made = new())
         {
             MemoryBatchSource source = made.Of([.. Enumerable.Range(0, 30_000).Select(static i => R(i / 2, i, $"a text of the row {i}, too long for a view", $"v{i % 3}", (short)(i % 100)))], 512, s_byI);
-            LogicalPlan plan = PlanTests.GroupBy(Scan(0), [("I", Col("I"))],
-                [("n", PlanTests.Agg(AggKind.Len, null)), ("first", PlanTests.Agg(AggKind.First, Col("T"))), ("most", PlanTests.Agg(AggKind.Max, Col("T"))), ("d", PlanTests.Agg(AggKind.Count, Col("V"), distinct: true))], inOrder: true);
+            LogicalPlan plan = GroupBy(Scan(0), [("I", Col("I"))],
+                [("n", Agg(AggKind.Len, null)), ("first", Agg(AggKind.First, Col("T"))), ("most", Agg(AggKind.Max, Col("T"))), ("d", Agg(AggKind.Count, Col("V"), distinct: true))], inOrder: true);
             EngineOptions options = new(BlockRows: 64, MorselRows: 256, BatchRows: 512, Threads: threads, Group: true, GroupRows: 100, GroupAhead: ahead);
 
             // Cancelled by the sixth item as it is begun, on whichever thread that is.

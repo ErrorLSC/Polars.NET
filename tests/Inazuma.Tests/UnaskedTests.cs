@@ -18,11 +18,11 @@ public sealed class UnaskedTests
 {
     private static readonly EngineOptions s_unasked = new(BlockRows: 64, Threads: 5, MorselRows: 64, BatchRows: 100, GroupRows: 8);
 
-    private static ScalarExpr Len => PlanTests.Agg(AggKind.Len, null);
+    private static ScalarExpr Len => Agg(AggKind.Len, null);
 
-    private static LogicalPlan ByI(LogicalPlan input) => PlanTests.GroupBy(input, [("I", Col("I"))], [("n", Len), ("s", PlanTests.Agg(AggKind.Sum, Col("S")))], inOrder: false);
+    private static LogicalPlan ByI(LogicalPlan input) => GroupBy(input, [("I", Col("I"))], [("n", Len), ("s", Agg(AggKind.Sum, Col("S")))], inOrder: false);
 
-    private static LogicalPlan SortedByI(LogicalPlan input) => PlanTests.Sort(input, (Col("I"), false, true));
+    private static LogicalPlan SortedByI(LogicalPlan input) => Sort(input, (Col("I"), false, true));
 
     /// <summary>The rows of the plan, which are those of the same plan with every join and grouping hashed, whatever their order.</summary>
     private static List<string> Same(LogicalPlan plan, IBatchSource[] sources, EngineOptions options, int grouped, int merged, int[] leansOn)
@@ -119,7 +119,7 @@ public sealed class UnaskedTests
         MemoryBatchSource right = made.Of(Pairs(300, true), 5, s_byI, name: "right");
         IBatchSource Lying(DeclaredOrder declared) => made.Of(Pairs(400, false), 7, s_byI, declared, "lying");
         IBatchSource checking = Lying(DeclaredOrder.Check), trusted = Lying(DeclaredOrder.Trust), ignored = Lying(DeclaredOrder.Ignore);
-        LogicalPlan join = Join(Scan(0), Scan(1), ["I"], JoinKind.Inner), groups = PlanTests.GroupBy(Scan(0), [("I", Col("I"))], [("n", Len)], inOrder: false), sorted = SortedByI(Scan(0));
+        LogicalPlan join = Join(Scan(0), Scan(1), ["I"], JoinKind.Inner), groups = GroupBy(Scan(0), [("I", Col("I"))], [("n", Len)], inOrder: false), sorted = SortedByI(Scan(0));
         foreach (var (plan, grouped, merged, leansOn) in ((LogicalPlan, int, int, int[])[])[(join, 0, 1, [0, 1]), (groups, 1, 0, [0]), (sorted, 0, 0, [0])])
         {
             InvalidDataException wrong = Assert.Throws<InvalidDataException>(() => GroupedRowsTests.Rows(plan, [checking, right], s_unasked, grouped, leansOn, merged));
@@ -159,7 +159,7 @@ public sealed class UnaskedTests
         builder.EndStructs(2 * Groups + 2);
         using RecordBatch batch = builder.ExportBatch(schema);
         MemoryBatchSource source = new("decimals", schema, [batch], [("g", new SortKey())], DeclaredOrder.Check);
-        LogicalPlan plan = PlanTests.GroupBy(LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), source.Schema), [("g", Col("g"))], [("s", PlanTests.Agg(AggKind.Sum, Col("v")))], inOrder: false);
+        LogicalPlan plan = GroupBy(LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), source.Schema), [("g", Col("g"))], [("s", Agg(AggKind.Sum, Col("v")))], inOrder: false);
         (int Rows, string Failure) Read(EngineOptions options, int grouped)
         {
             CompiledQuery query = CompiledQuery.Create(plan, [SourceBinding.NewTable(source)], options);

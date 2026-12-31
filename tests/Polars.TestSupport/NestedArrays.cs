@@ -139,11 +139,11 @@ public static class NestedArrays
         if (array.IsNull(i)) return "null";
         return array switch
         {
-            StructArray s => "{" + string.Join(",", s.Fields.Select(f => Render(f, i))) + "}",
-            MapArray m => "{" + string.Join(",", Enumerable.Range(m.ValueOffsets[i], m.GetValueLength(i)).Select(j => $"{Render(m.Keys, j)}:{Render(m.Values, j)}")) + "}",
-            ListArray l => "[" + string.Join(",", Enumerable.Range(l.ValueOffsets[i], l.GetValueLength(i)).Select(j => Render(l.Values, j))) + "]",
-            LargeListArray l => "[" + string.Join(",", Enumerable.Range((int)l.ValueOffsets[i], (int)l.GetValueLength(i)).Select(j => Render(l.Values, j))) + "]",
-            FixedSizeListArray l => "[" + string.Join(",", Places(l, i).Select(j => Render(l.Values, j))) + "]",
+            StructArray s => "{" + Fields(s, i) + "}",
+            MapArray m => "{" + Entries(m, i) + "}",
+            ListArray l => "[" + Items(l.Values, l.ValueOffsets[i], l.GetValueLength(i)) + "]",
+            LargeListArray l => "[" + Items(l.Values, (int)l.ValueOffsets[i], (int)l.GetValueLength(i)) + "]",
+            FixedSizeListArray l => "[" + Items(l.Values, (l.Offset + i) * ((FixedSizeListType)l.Data.DataType).ListSize, ((FixedSizeListType)l.Data.DataType).ListSize) + "]",
             BooleanArray b => b.GetValue(i).ToString()!,
             DoubleArray d => d.GetValue(i)!.Value.ToString("R"),
             StringArray t => t.GetString(i),
@@ -159,6 +159,13 @@ public static class NestedArrays
             _ => throw new NotSupportedException(array.GetType().Name),
         };
     }
+
+    // (By methods of their own: a lambda in Render would have its closure made for every value of any type.)
+    private static string Items(IArrowArray items, int first, int count) => string.Join(",", Enumerable.Range(first, count).Select(j => Render(items, j)));
+
+    private static string Fields(StructArray row, int i) => string.Join(",", row.Fields.Select(f => Render(f, i)));
+
+    private static string Entries(MapArray map, int i) => string.Join(",", Enumerable.Range(map.ValueOffsets[i], map.GetValueLength(i)).Select(j => $"{Render(map.Keys, j)}:{Render(map.Values, j)}"));
 
     private static IEnumerable<int> Places(FixedSizeListArray lists, int i)
     {

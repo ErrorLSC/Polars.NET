@@ -129,7 +129,9 @@ internal static class Tables
             {
                 Assert.True(batch.Length > 0);
                 for (int c = 0; schema is not null && c < batch.ColumnCount; c++)
-                    Assert.True(schema.Fields.ElementAt(c).DataType.Equals(LogicalType.NewArrow(batch.Column(c).Data.DataType)), $"{schema.Fields.ElementAt(c)} came as {batch.Column(c).Data.DataType.Name}");
+                {
+                    if (!schema.Fields.ElementAt(c).DataType.Equals(LogicalType.NewArrow(batch.Column(c).Data.DataType))) Assert.Fail($"{schema.Fields.ElementAt(c)} came as {batch.Column(c).Data.DataType.Name}");
+                }
                 IArrowArray[] columns = [.. batch.Arrays];
                 for (int i = 0; i < batch.Length; i++)
                 {
@@ -142,17 +144,69 @@ internal static class Tables
         return rows;
     }
 
+    /// <summary>The rows of <paramref name="plan"/> one after another, in an array that is the next one's too, with their numbers; how many there were.</summary>
+    public static int Each(LogicalPlan plan, IBatchSource source, EngineOptions options, Action<int, object?[]> read)
+    {
+        using IBatchStream stream = CompiledQuery.Create(plan, [SourceBinding.NewTable(source)], options).Execute();
+        object?[] row = new object?[stream.Schema.FieldsList.Count];
+        int rows = 0;
+        while (stream.ReadNextRecordBatch() is { } batch)
+        {
+            using (batch)
+            {
+                IArrowArray[] columns = [.. batch.Arrays];
+                for (int i = 0; i < batch.Length; i++)
+                {
+                    for (int c = 0; c < row.Length; c++) row[c] = Value(columns[c], i);
+                    read(rows++, row);
+                }
+            }
+        }
+        return rows;
+    }
+
+    // The objects of values that come again and again: a result's are kept until they are compared, by many tests at once.
+    private static readonly object True = true, False = false;
+    private static readonly object[] Ints = Boxes(static v => v), Longs = Boxes(static v => (long)v), Shorts = Boxes(static v => (short)v), UInts = Boxes(static v => (uint)Math.Max(v, 0));
+
+    private const int LeastBoxed = -1024, MostBoxed = 16_384;
+
+    [ThreadStatic] private static HashSet<string>? t_texts;
+
+    private static object[] Boxes<T>(Func<int, T> of) where T : struct => [.. Enumerable.Range(LeastBoxed, MostBoxed - LeastBoxed + 1).Select(v => (object)of(v))];
+
+    private static object? Boxed<T>(T? value, object[] known) where T : struct, System.Numerics.IBinaryInteger<T>
+    {
+        if (value is not { } v) return null;
+        long number = long.CreateSaturating(v);
+        return number is >= LeastBoxed and <= MostBoxed ? known[number - LeastBoxed] : v;
+    }
+
+    // A text as the string made of the same one before, where that is known.
+    private static string Text(ReadOnlySpan<byte> utf8)
+    {
+        if (utf8.Length > 64) return System.Text.Encoding.UTF8.GetString(utf8);
+        Span<char> characters = stackalloc char[64];
+        characters = characters[..System.Text.Encoding.UTF8.GetChars(utf8, characters)];
+        HashSet<string> known = t_texts ??= new(StringComparer.Ordinal);
+        if (known.Count > 4096) known.Clear();
+        var texts = known.GetAlternateLookup<ReadOnlySpan<char>>();
+        if (texts.TryGetValue(characters, out string? text)) return text;
+        known.Add(text = characters.ToString());
+        return text;
+    }
+
     /// <summary>A value of a result's column, as the IR's literals hold it.</summary>
     public static object? Value(IArrowArray array, int i) => array.IsNull(i) ? null : array switch
     {
-        BooleanArray a => a.GetValue(i),
+        BooleanArray a => a.GetValue(i) == true ? True : False,
         Int8Array a => a.GetValue(i),
         UInt8Array a => a.GetValue(i),
-        Int16Array a => a.GetValue(i),
+        Int16Array a => Boxed(a.GetValue(i), Shorts),
         UInt16Array a => a.GetValue(i),
-        Int32Array a => a.GetValue(i),
-        UInt32Array a => a.GetValue(i),
-        Int64Array a => a.GetValue(i),
+        Int32Array a => Boxed(a.GetValue(i), Ints),
+        UInt32Array a => Boxed(a.GetValue(i), UInts),
+        Int64Array a => Boxed(a.GetValue(i), Longs),
         UInt64Array a => a.GetValue(i),
         FloatArray a => a.GetValue(i),
         DoubleArray a => a.GetValue(i),
@@ -174,13 +228,18 @@ internal static class Tables
             Apache.Arrow.Types.TimeUnit.Microsecond => a.GetValue(i)!.Value * TimeSpan.TicksPerMicrosecond,
             _ => a.GetValue(i)!.Value / TimeSpan.NanosecondsPerTick,
         }),
-        StringViewArray a => a.GetString(i),
-        StringArray a => a.GetString(i),
+        StringViewArray a => Text(a.GetBytes(i)),
+        StringArray a => Text(a.GetBytes(i)),
         // A list: its items; a map: its entries, each a pair.
-        ListArray a => (object?[])[.. Enumerable.Range(a.ValueOffsets[i], a.GetValueLength(i)).Select(j => Value(a.Values, j))],
-        FixedSizeListArray { Data.DataType: Apache.Arrow.Types.FixedSizeListType { ListSize: var size } } a => (object?[])[.. Enumerable.Range((a.Offset + i) * size, size).Select(j => Value(a.Values, j))],
-        StructArray a => (object?[])[.. a.Fields.Select(f => Value(f, i))],
+        // (By methods of their own: a lambda here would have its closure made for every value of any type.)
+        ListArray a => Items(a.Values, a.ValueOffsets[i], a.GetValueLength(i)),
+        FixedSizeListArray { Data.DataType: Apache.Arrow.Types.FixedSizeListType { ListSize: var size } } a => Items(a.Values, (a.Offset + i) * size, size),
+        StructArray a => Fields(a, i),
         Apache.Arrow.Arrays.FixedSizeBinaryArray a => new Guid(a.GetBytes(i), bigEndian: true),
         _ => throw new NotSupportedException(array.Data.DataType.Name),
     };
+
+    private static object?[] Items(IArrowArray items, int first, int count) => [.. Enumerable.Range(first, count).Select(j => Value(items, j))];
+
+    private static object?[] Fields(StructArray row, int i) => [.. row.Fields.Select(f => Value(f, i))];
 }

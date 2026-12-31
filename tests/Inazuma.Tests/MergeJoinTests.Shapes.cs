@@ -11,7 +11,7 @@ public partial class MergeJoinTests
 {
     private static LogicalPlan Project(LogicalPlan input, params (string, ScalarExpr)[] columns) => PlanTests.Project(input, columns);
 
-    private static ScalarExpr Len => PlanTests.Agg(AggKind.Len, null);
+    private static ScalarExpr Len => Agg(AggKind.Len, null);
 
     /// <summary>
     /// Each key once on the right, from none to four times on the left (a foreign key): every left row meets its one right row, in the
@@ -217,9 +217,9 @@ public partial class MergeJoinTests
                     [ordered0, made.Random(5, 120, 0.2, [("L", new SortKey())]), made.Random(6, 100, 0.2, [("L", new SortKey())])], [0, 1, 2], false),
                 "a side that probes a join keeping rows" => (Join(Join(Scan(0), Scan(2), ["S"], JoinKind.Semi), Scan(1), ["I"], JoinKind.Inner), [ordered0, ordered1, unordered], [0, 1], true),
                 "a side that probes a join adding columns" => (Join(Join(Scan(0), Slim(Scan(2), "S", "U"), ["S"], JoinKind.Inner, suffix: "_c"), Scan(1), ["I"], JoinKind.Left), [ordered0, ordered1, unordered], [0, 1], true),
-                "a side of groups in order" => (Join(PlanTests.GroupBy(Scan(0), [("I", Col("I"))], [("n", Len), ("most", PlanTests.Agg(AggKind.Max, Col("L")))]), Scan(1), ["I"], JoinKind.Inner), [ordered0, ordered1], [0, 1], true),
-                "a side sorted" => (Join(PlanTests.Sort(Scan(0), (Col("I"), false, true)), Scan(1), ["I"], JoinKind.Inner), [unordered, ordered1], [1], true),
-                "a side of distinct rows in order" => (Join(PlanTests.Distinct(Slim(Scan(0), "I", "S"), null, DistinctKeep.First, true), Scan(1), ["I"], JoinKind.Inner), [ordered0, ordered1], [0, 1], true),
+                "a side of groups in order" => (Join(GroupBy(Scan(0), [("I", Col("I"))], [("n", Len), ("most", Agg(AggKind.Max, Col("L")))]), Scan(1), ["I"], JoinKind.Inner), [ordered0, ordered1], [0, 1], true),
+                "a side sorted" => (Join(Sort(Scan(0), (Col("I"), false, true)), Scan(1), ["I"], JoinKind.Inner), [unordered, ordered1], [1], true),
+                "a side of distinct rows in order" => (Join(Distinct(Slim(Scan(0), "I", "S"), null, DistinctKeep.First, true), Scan(1), ["I"], JoinKind.Inner), [ordered0, ordered1], [0, 1], true),
                 "the second input of a union" => (LogicalPlan.NewUnion(Slim(Scan(2), "I", "L"), Slim(joined, "I", "L"), true), [ordered0, ordered1, unordered], [0, 1], true),
                 "the first input of a union" => (LogicalPlan.NewUnion(Slim(joined, "I", "L"), Slim(Scan(2), "I", "L"), true), [ordered0, ordered1, unordered], [0, 1], true),
                 "the build side of a hashed join" => (Join(Scan(2), Slim(joined, "S", "L_r"), ["S"], JoinKind.Inner), [ordered0, ordered1, unordered], [0, 1], true),

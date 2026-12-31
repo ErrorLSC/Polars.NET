@@ -13,11 +13,12 @@ using Microsoft.FSharp.Core;
 using Seseragi.Files.Tests;
 
 using static Inazuma.Tests.WindowTests;
+using static Inazuma.Tests.PlanTests;
 
 namespace Inazuma.Tests;
 
 // Aggregations and sorts: in the random plans, and alone.
-public sealed partial class PlanTests
+public sealed class AggregateTests
 {
     internal static ScalarExpr Agg(AggKind kind, ScalarExpr? of, bool distinct = false) =>
         ScalarExpr.NewAggregation(kind, of is null ? FSharpOption<ScalarExpr>.None : FSharpOption<ScalarExpr>.Some(of), distinct);
@@ -642,7 +643,7 @@ public sealed partial class PlanTests
             foreach (bool inOrder in (bool[])[false, true]) Check(Tables.Run(GroupBy(Scan(), [("k", Col("I"))], picks, null, inOrder), source, options), 1, static r => $"{r.I}");
             Check(Tables.Run(GroupBy(Scan(), [("k", Col("S"))], picks, null, false), source, options), 1, static r => $"{r.S}");
             // The groups by both keys, those by each of them and all rows: the coarser ones from the finer ones' values, side by side.
-            List<object?[]> levels = Tables.Run(GroupingSets(Scan(), [("i", Col("I")), ("s", Col("S"))], picks, [PlanTests.Level(0, 0, 1), PlanTests.Level(1, 0), PlanTests.Level(2, 1), PlanTests.Level(3)], false), source, options);
+            List<object?[]> levels = Tables.Run(GroupingSets(Scan(), [("i", Col("I")), ("s", Col("S"))], picks, [Level(0, 0, 1), Level(1, 0), Level(2, 1), Level(3)], false), source, options);
             Check([.. levels.Where(static l => l[^1] is 0)], 2, static r => $"{r.I} {r.S}");
             Check([.. levels.Where(static l => l[^1] is 1)], 2, static r => $"{r.I} ");
             Check([.. levels.Where(static l => l[^1] is 2)], 2, static r => $" {r.S}");

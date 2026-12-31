@@ -70,7 +70,7 @@ public partial class MergeJoinTests
                     plan = Join(plan, Scan(2), keys, JoinKind.Inner, nullsEqual, ordered, suffix: "_c");
                     break;
                 case 3:
-                    plan = PlanTests.GroupBy(plan, [.. keys.Select(static k => (k, Col(k)))], [("n", Len)]);
+                    plan = GroupBy(plan, [.. keys.Select(static k => (k, Col(k)))], [("n", Len)]);
                     compared = false;
                     break;
             }

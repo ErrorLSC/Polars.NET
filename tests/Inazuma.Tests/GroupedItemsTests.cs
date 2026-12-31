@@ -52,11 +52,11 @@ public sealed class GroupedItemsTests
         // No strings: the rows are the source's as they come, the same batches whatever the threads.
         (string, ScalarExpr)[] results =
         [
-            ("n", PlanTests.Agg(AggKind.Len, null)), ("sd", PlanTests.Agg(AggKind.Sum, Col("D"))), ("sf", PlanTests.Agg(AggKind.Sum, Col("F"))), ("mean", PlanTests.Agg(AggKind.Mean, Col("D"))),
-            ("var", PlanTests.Agg(AggKind.NewVar(1), Col("D"))), ("first", PlanTests.Agg(AggKind.First, Col("L"))), ("last", PlanTests.Agg(AggKind.LastNonNull, Col("D"))), ("d", PlanTests.Agg(AggKind.Count, Col("S"), distinct: true)),
-            ("most", PlanTests.Agg(AggKind.Max, Col("F"))),
+            ("n", Agg(AggKind.Len, null)), ("sd", Agg(AggKind.Sum, Col("D"))), ("sf", Agg(AggKind.Sum, Col("F"))), ("mean", Agg(AggKind.Mean, Col("D"))),
+            ("var", Agg(AggKind.NewVar(1), Col("D"))), ("first", Agg(AggKind.First, Col("L"))), ("last", Agg(AggKind.LastNonNull, Col("D"))), ("d", Agg(AggKind.Count, Col("S"), distinct: true)),
+            ("most", Agg(AggKind.Max, Col("F"))),
         ];
-        LogicalPlan plan = PlanTests.GroupBy(Scan(0), [("I", Col("I"))], results, inOrder: true);
+        LogicalPlan plan = GroupBy(Scan(0), [("I", Col("I"))], results, inOrder: true);
         EngineOptions options = new(BlockRows: 64, MorselRows: 64, BatchRows: 100, Group: true, GroupRows: 16);
         GroupingWatch alone = new();
         List<string> one = Exact(plan, source, options with { Threads = 1, GroupAhead = 4, Watch = alone });
@@ -101,8 +101,8 @@ public sealed class GroupedItemsTests
         try
         {
             MemoryBatchSource source = batchRows == 0 ? new("rows", sliced[0].Schema, sliced, order, DeclaredOrder.Check) : made.Of(rows, batchRows, order);
-            LogicalPlan plan = PlanTests.GroupBy(Scan(0), [.. by.Select(static k => (k, Col(k)))], [("n", PlanTests.Agg(AggKind.Len, null)), ("first", PlanTests.Agg(AggKind.First, Col("L"))), ("last", PlanTests.Agg(AggKind.Last, Col("V"))),
-                ("d", PlanTests.Agg(AggKind.Count, Col("V"), distinct: true)), ("s", PlanTests.Agg(AggKind.Sum, Col("S"))), ("sd", PlanTests.Agg(AggKind.Sum, Col("D"))), ("least", PlanTests.Agg(AggKind.Min, Col("V")))], inOrder: true);
+            LogicalPlan plan = GroupBy(Scan(0), [.. by.Select(static k => (k, Col(k)))], [("n", Agg(AggKind.Len, null)), ("first", Agg(AggKind.First, Col("L"))), ("last", Agg(AggKind.Last, Col("V"))),
+                ("d", Agg(AggKind.Count, Col("V"), distinct: true)), ("s", Agg(AggKind.Sum, Col("S"))), ("sd", Agg(AggKind.Sum, Col("D"))), ("least", Agg(AggKind.Min, Col("V")))], inOrder: true);
             foreach (int groupRows in (int[])[1, 3, 65536])
             {
                 GroupingWatch watch = new();
@@ -134,7 +134,7 @@ public sealed class GroupedItemsTests
     {
         using Made made = new();
         MemoryBatchSource source = made.Of([.. Enumerable.Range(0, 40_000).Select(static i => R(i / 3, i, s: (short)(i % 100)))], 512, s_byI);
-        LogicalPlan plan = PlanTests.GroupBy(Scan(0), [("I", Col("I"))], [("n", PlanTests.Agg(AggKind.Len, null)), ("s", PlanTests.Agg(AggKind.Sum, Col("L")))], inOrder: false);
+        LogicalPlan plan = GroupBy(Scan(0), [("I", Col("I"))], [("n", Agg(AggKind.Len, null)), ("s", Agg(AggKind.Sum, Col("L")))], inOrder: false);
         ConcurrentDictionary<int, int> ran = new();
         int begun = 0;
         GroupingWatch watch = new()
@@ -167,7 +167,7 @@ public sealed class GroupedItemsTests
         // 2000 keys of three rows, every fifth of them out of its place: behind the next key.
         Row[] rows = [.. Enumerable.Range(0, 6000).Select(static i => R(i / 3 % 5 == 2 && i % 3 == 0 ? i / 3 + 1 : i / 3, i))];
         MemoryBatchSource trusted = made.Of(rows, 61, s_byI, DeclaredOrder.Trust), checking = made.Of(rows, 61, s_byI, DeclaredOrder.Check, "checking");
-        LogicalPlan plan = PlanTests.GroupBy(Scan(0), [("I", Col("I"))], [("n", PlanTests.Agg(AggKind.Len, null)), ("s", PlanTests.Agg(AggKind.Sum, Col("L")))], inOrder: true);
+        LogicalPlan plan = GroupBy(Scan(0), [("I", Col("I"))], [("n", Agg(AggKind.Len, null)), ("s", Agg(AggKind.Sum, Col("L")))], inOrder: true);
         EngineOptions options = new(BlockRows: 64, MorselRows: 64, BatchRows: 2, Group: true, GroupRows: 7);
         List<string> one = GroupedRowsTests.Rows(plan, [trusted], options with { Threads = 1 }, 1, [0]);
         Assert.Equal(6000, one.Sum(static row => int.Parse(row.Split('|')[1])));
@@ -196,7 +196,7 @@ public sealed class GroupedItemsTests
         // Two rows a key, two keys a batch, up to the eleventh batch; the twelfth goes on with the key 21 and then breaks the order.
         Row[] rows = [.. Enumerable.Range(0, 44).Select(static i => R(i / 2, i)), R(21), R(21), R(5), R(5)];
         Saying asking = new(made.Of(rows, 4, name: "asking"), Microsoft.FSharp.Collections.ListModule.OfArray([new ColumnOrder("I", false, Microsoft.FSharp.Core.FSharpValueOption<bool>.Some(true))]), checks: true);
-        LogicalPlan plan = PlanTests.GroupBy(Scan(0), [("I", Col("I"))], [("n", PlanTests.Agg(AggKind.Len, null))], inOrder: true);
+        LogicalPlan plan = GroupBy(Scan(0), [("I", Col("I"))], [("n", Agg(AggKind.Len, null))], inOrder: true);
         GroupingWatch watch = new();
         CompiledQuery query = CompiledQuery.Create(plan, [SourceBinding.NewTable(asking)], new(BlockRows: 64, MorselRows: 64, BatchRows: 1, Threads: threads, Group: true, GroupAhead: ahead) { Watch = watch });
         Assert.Equal(1, query.Grouped);
@@ -234,7 +234,7 @@ public sealed class GroupedItemsTests
         using Made made = new();
         // A group a row, 512 rows a batch: an item is a batch, its groups one lot, and that a batch of the result.
         MemoryBatchSource source = made.Of([.. Enumerable.Range(0, 40_000).Select(static i => R(i, i))], 512, s_byI);
-        LogicalPlan plan = PlanTests.GroupBy(Scan(0), [("I", Col("I"))], [("n", PlanTests.Agg(AggKind.Len, null)), ("s", PlanTests.Agg(AggKind.Sum, Col("L")))], inOrder: false);
+        LogicalPlan plan = GroupBy(Scan(0), [("I", Col("I"))], [("n", Agg(AggKind.Len, null)), ("s", Agg(AggKind.Sum, Col("L")))], inOrder: false);
         GroupingWatch watch = new();
         CompiledQuery query = CompiledQuery.Create(plan, [SourceBinding.NewTable(source)], new(BlockRows: 512, Threads: 1, MorselRows: 512, BatchRows: 512, PassRows: 1, Group: true, GroupAhead: 8, AheadBytes: aheadBytes) { Watch = watch });
         Assert.Equal(1, query.Grouped);
@@ -263,7 +263,7 @@ public sealed class GroupedItemsTests
     {
         using Made made = new();
         MemoryBatchSource source = made.Of([R(1)], 1, s_byI);
-        LogicalPlan plan = PlanTests.GroupBy(Scan(0), [("I", Col("I"))], [("n", PlanTests.Agg(AggKind.Len, null))], inOrder: false);
+        LogicalPlan plan = GroupBy(Scan(0), [("I", Col("I"))], [("n", Agg(AggKind.Len, null))], inOrder: false);
         Assert.Throws<ArgumentOutOfRangeException>(() => CompiledQuery.Create(plan, [SourceBinding.NewTable(source)], new(GroupAhead: -1)));
         Assert.Throws<ArgumentOutOfRangeException>(() => CompiledQuery.Create(plan, [SourceBinding.NewTable(source)], new(MergeAhead: -1)));
         Assert.Throws<ArgumentOutOfRangeException>(() => CompiledQuery.Create(plan, [SourceBinding.NewTable(source)], new(AheadBytes: 0)));
@@ -285,7 +285,7 @@ public sealed class GroupedItemsTests
         using Made made = new();
         MemoryBatchSource source = made.Of([.. Enumerable.Range(0, 20_000).Select(static i => R(i / 4, i))], 512, s_byI);
         LogicalPlan kept = LogicalPlan.NewFilter(Scan(0), ScalarExpr.NewBinary(BinaryOp.GtEq, Col("L"), ScalarExpr.NewLiteral(LiteralValue.NewInt64(0))));
-        LogicalPlan plan = PlanTests.GroupBy(kept, [("I", Col("I"))], [("n", PlanTests.Agg(AggKind.Len, null)), ("s", PlanTests.Agg(AggKind.Sum, Col("L")))], inOrder: true);
+        LogicalPlan plan = GroupBy(kept, [("I", Col("I"))], [("n", Agg(AggKind.Len, null)), ("s", Agg(AggKind.Sum, Col("L")))], inOrder: true);
         GroupingWatch watch = new();
         EngineOptions options = new(BlockRows: 64, Threads: 8, MorselRows: 64, BatchRows: 100, PassRows: 1, Group: true, GroupRows: 16, AheadBytes: aheadBytes);
         Assert.Equal([.. Enumerable.Range(0, 5000).Select(static g => $"{g}|4|{16 * g + 6}")], Exact(plan, source, options with { Watch = watch }));
