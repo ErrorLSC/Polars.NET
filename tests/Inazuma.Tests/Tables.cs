@@ -130,7 +130,13 @@ internal static class Tables
                 Assert.True(batch.Length > 0);
                 for (int c = 0; schema is not null && c < batch.ColumnCount; c++)
                     Assert.True(schema.Fields.ElementAt(c).DataType.Equals(LogicalType.NewArrow(batch.Column(c).Data.DataType)), $"{schema.Fields.ElementAt(c)} came as {batch.Column(c).Data.DataType.Name}");
-                for (int i = 0; i < batch.Length; i++) rows.Add([.. Enumerable.Range(0, batch.ColumnCount).Select(c => Value(batch.Column(c), i))]);
+                IArrowArray[] columns = [.. batch.Arrays];
+                for (int i = 0; i < batch.Length; i++)
+                {
+                    object?[] row = new object?[columns.Length];
+                    for (int c = 0; c < row.Length; c++) row[c] = Value(columns[c], i);
+                    rows.Add(row);
+                }
             }
         }
         return rows;

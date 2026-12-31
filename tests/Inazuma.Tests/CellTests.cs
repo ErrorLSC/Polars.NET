@@ -5,6 +5,7 @@ using Kaminari.Samidare.IR;
 using Kaminari.Sazanami.Ordering;
 using Microsoft.FSharp.Collections;
 using Microsoft.FSharp.Core;
+using Polars.TestSupport;
 using static Inazuma.Tests.PlanTests;
 
 namespace Inazuma.Tests;
@@ -13,6 +14,7 @@ namespace Inazuma.Tests;
 /// Aggregates of the rows of one value each (a PIVOT), which find their states by the number of the value: each gives what a grouping of its own does, whose one value is
 /// tested on every row. <see cref="CompiledQuery.Numbered"/> tells that they do, and that those of the same expressions share one numbering.
 /// </summary>
+[RunsLong]
 public sealed class CellTests
 {
     private static ScalarExpr Lit(LiteralValue value) => ScalarExpr.NewLiteral(value);
@@ -95,7 +97,7 @@ public sealed class CellTests
             foreach (var (expected, got) in alone.Zip(rows))
             {
                 Assert.Equal(expected[..keys.Length], got[..keys.Length]);
-                Assert.True(Equals(Shown(expected[^1]), Shown(got[keys.Length + a])), $"{aggregate.Name}: {expected[^1] ?? "null"} alone, {got[keys.Length + a] ?? "null"} beside others\n{IrOps.Format(plan)}");
+                if (!Equals(Shown(expected[^1]), Shown(got[keys.Length + a]))) Assert.Fail($"{aggregate.Name}: {expected[^1] ?? "null"} alone, {got[keys.Length + a] ?? "null"} beside others\n{IrOps.Format(plan)}");
             }
         }
     }

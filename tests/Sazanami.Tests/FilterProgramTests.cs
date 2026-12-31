@@ -214,7 +214,7 @@ public class FilterProgramTests
             bool want = Eval(root, c => models[c][i], [.. columns.Select(x => x.Type)]) == true;
             bool got = (selected[i >> 6] >> (i & 63) & 1) != 0;
             if (want) expected++;
-            Assert.True(want == got, $"{where}: row {i} of {length}: expected {want}, got {got}\n{root}\ncolumns: {string.Join(", ", columns.Select(c => c.Type.Name))}\nvalues: {string.Join(", ", models.Select(m => Render(m[i])))}");
+            if (want != got) Assert.Fail($"{where}: row {i} of {length}: expected {want}, got {got}\n{root}\ncolumns: {string.Join(", ", columns.Select(c => c.Type.Name))}\nvalues: {string.Join(", ", models.Select(m => Render(m[i])))}");
         }
         Assert.Equal(expected, count);
         if (length % 64 != 0) Assert.Equal(0UL, selected[length >> 6] & ~Masks.LastWord(length));

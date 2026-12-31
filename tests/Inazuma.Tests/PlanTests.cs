@@ -13,12 +13,14 @@ using Kaminari.Samidare.IR.Passes;
 using Microsoft.FSharp.Collections;
 using Microsoft.FSharp.Core;
 using Seseragi.Files.Tests;
+using Polars.TestSupport;
 
 using static Inazuma.Tests.WindowTests;
 
 namespace Inazuma.Tests;
 
 /// <summary>Whole plans on the engine against the IR evaluated row by row (<see cref="IrEvaluator"/>).</summary>
+[RunsLong]
 public sealed partial class PlanTests
 {
     internal static ScalarExpr Col(string name) => ScalarExpr.NewColumn(name);

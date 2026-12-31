@@ -305,10 +305,11 @@ public sealed class WindowTests
     [InlineData(100_000)]
     public void PartitionsOfManyRows_AreWorkedOnInPieces(int partitions)
     {
-        const int Count = 140_000; // three pieces
+        int count = partitions == 1 ? 50_000 : 140_000; // pieces of 16384 rows; more groups than one table takes
+        int far = count / 2;
         Random random = new(partitions);
         // One partition holds half of the rows; the order leaves some runs of tied rows longer than a piece.
-        Row[] rows = [.. Enumerable.Range(0, Count).Select(i => new Row(random.Next(2) == 0 ? 0 : random.Next(partitions), random.Next(4) == 0 ? null : random.Next(-50, 1000), (short)(random.Next(3) == 0 ? random.Next(100) : 7), (uint)i,
+        Row[] rows = [.. Enumerable.Range(0, count).Select(i => new Row(random.Next(2) == 0 ? 0 : random.Next(partitions), random.Next(4) == 0 ? null : random.Next(-50, 1000), (short)(random.Next(3) == 0 ? random.Next(100) : 7), (uint)i,
             null, random.Next(5) == 0 ? null : random.Next(100) == 0 ? double.NaN : random.Next(1000), random.Next(3) == 0 ? null : $"a text of row {random.Next(500)}", null, random.Next(3) == 0 ? null : random.Next(2) == 0, null, null, random.Next(4) == 0 ? null : random.Next(-100, 100) / 2m))];
         ScalarExpr[] by = [Col("I")];
         (ScalarExpr, bool, bool)[] tied = [(Col("S"), false, false)], one = [(Col("S"), true, false), (Col("U"), false, false)];
@@ -327,13 +328,13 @@ public sealed class WindowTests
         }
         foreach (bool back in (bool[])[false, true])
             foreach (ScalarFunction f in (ScalarFunction[])[ScalarFunction.CumSum, ScalarFunction.CumCount, ScalarFunction.CumMin, ScalarFunction.CumMax]) functions.AddRange([Over(Fn(f, Col("L"), Flag(back)), by), Over(Fn(f, Col("B"), Flag(back)), by, one)]);
-        foreach (long offset in (long[])[1, -1, 70_000, -70_000, long.MaxValue, long.MinValue + 1])
+        foreach (long offset in (long[])[1, -1, far, -far, long.MaxValue, long.MinValue + 1])
             foreach (ScalarFunction f in (ScalarFunction[])[ScalarFunction.Shift, ScalarFunction.ShiftNonNull]) functions.Add(Over(Fn(f, Col("T"), n(offset)), by, one));
         functions.Add(Over(Fn(ScalarFunction.ForwardFill, Col("L")), by));
         functions.AddRange([Over(Agg(AggKind.Sum, Col("L")), by), Over(Agg(AggKind.Count, Col("T"), true), by), Over(Agg(AggKind.Last, Col("U")), by), Over(Agg(AggKind.Sum, Col("L")), []), Over(Agg(AggKind.SumOrNull, Col("L")), [], one, Between(FrameUnit.Rows, null, 0))]);
         List<object?[]> alone = WithRows(new Random(1), rows, source => Tables.Run(Project(Scan(), [.. functions.Select(static (f, i) => ($"w{i}", f))]), source, new(Threads: 1)));
         List<object?[]> several = WithRows(new Random(1), rows, source => Tables.Run(Project(Scan(), [.. functions.Select(static (f, i) => ($"w{i}", f))]), source, new(Threads: 6)));
-        for (int i = 0; i < Count; i++)
+        for (int i = 0; i < count; i++)
         {
             for (int f = 0; f < functions.Count; f++)
                 if (!Equals(alone[i][f], several[i][f])) Assert.Fail($"row {i}: {several[i][f] ?? "null"}, not {alone[i][f] ?? "null"}: {IrOps.Format(functions[f])}");
@@ -445,18 +446,19 @@ public sealed class WindowTests
     [InlineData(100_000)]
     public void FramesOfManyRows_AreWorkedOnInPieces(int partitions)
     {
-        const int Count = 140_000; // three pieces
+        int count = partitions == 1 ? 50_000 : 140_000; // pieces of 16384 rows; more groups than one table takes
+        int far = count / 2;
         Random random = new(partitions + 7);
-        Row[] rows = [.. Enumerable.Range(0, Count).Select(i => new Row(random.Next(2) == 0 ? 0 : random.Next(partitions), random.Next(4) == 0 ? null : random.Next(-50, 1000), random.Next(50) == 0 ? null : (short)(random.Next(3) == 0 ? random.Next(-9000, 9000) : random.Next(100)), (uint)i,
+        Row[] rows = [.. Enumerable.Range(0, count).Select(i => new Row(random.Next(2) == 0 ? 0 : random.Next(partitions), random.Next(4) == 0 ? null : random.Next(-50, 1000), random.Next(50) == 0 ? null : (short)(random.Next(3) == 0 ? random.Next(-9000, 9000) : random.Next(100)), (uint)i,
             null, random.Next(5) == 0 ? null : random.Next(-1000, 1000) / 4.0, random.Next(3) == 0 ? null : $"a text of row {random.Next(100, 600)}", null, null, null, null, random.Next(4) == 0 ? null : random.Next(-100, 100) / 2m))];
-        (FrameUnit Unit, long? Start, long? Finish)[] frames = [(FrameUnit.Rows, -2, 2), (FrameUnit.Rows, -3000, -5), (FrameUnit.Rows, -70_000, 30_000), (FrameUnit.Rows, null, 10), (FrameUnit.Rows, 2000, null),
+        (FrameUnit Unit, long? Start, long? Finish)[] frames = [(FrameUnit.Rows, -2, 2), (FrameUnit.Rows, -3000, -5), (FrameUnit.Rows, -far, 30_000), (FrameUnit.Rows, null, 10), (FrameUnit.Rows, 2000, null),
             (FrameUnit.Groups, -1, 1), (FrameUnit.Groups, -40, 40), (FrameUnit.Groups, null, 3), (FrameUnit.Range, -3, 3), (FrameUnit.Range, -2000, -1), (FrameUnit.Range, null, -5), (FrameUnit.Range, 70_000, 80_000)];
         ScalarExpr[] of = [Agg(AggKind.Len, null), Agg(AggKind.SumOrNull, Col("L")), Agg(AggKind.Sum, Col("M")), Agg(AggKind.Mean, Col("D")), Agg(AggKind.Max, Col("L")), Agg(AggKind.Min, Col("T")), Agg(AggKind.First, Col("U")), Agg(AggKind.LastNonNull, Col("L")), Agg(AggKind.Count, Col("L"))];
         // Descending, nulls first; rows are told apart by their number.
         (string, ScalarExpr)[] functions = [.. frames.SelectMany(f => of.Select(e => Over(e, [Col("I")], f.Unit.IsRows ? [(Col("S"), true, false), (Col("U"), false, false)] : [(Col("S"), true, false)], Between(f.Unit, f.Start, f.Finish)))).Select(static (f, i) => ($"w{i}", f))];
         List<object?[]> alone = WithRows(new Random(1), rows, source => Tables.Run(Project(Scan(), functions), source, new(Threads: 1)));
         List<object?[]> several = WithRows(new Random(1), rows, source => Tables.Run(Project(Scan(), functions), source, new(Threads: 6)));
-        for (int i = 0; i < Count; i++)
+        for (int i = 0; i < count; i++)
         {
             for (int f = 0; f < functions.Length; f++)
                 if (!Equals(alone[i][f], several[i][f])) Assert.Fail($"row {i}: {several[i][f] ?? "null"}, not {alone[i][f] ?? "null"}: {IrOps.Format(functions[f].Item2)}");

@@ -62,7 +62,7 @@ public class ValueProgramTests
             {
                 object? expected = ValueModel.Value(root, c => models[c][i], types, type), actual = Read(resultKind, result, i);
                 if (expected is null) nulls++;
-                Assert.True(Same(expected, actual), $"round {round}, row {i} of {length}: expected {expected}, got {actual}\n{root}\n{string.Join(", ", types.Select(t => t.Name))}");
+                if (!Same(expected, actual)) Assert.Fail($"round {round}, row {i} of {length}: expected {expected}, got {actual}\n{root}\n{string.Join(", ", types.Select(t => t.Name))}");
             }
             Assert.Equal(nulls, result.NullCount);
         }

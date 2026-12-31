@@ -37,7 +37,7 @@ public class JsonTokenReaderTests
         foreach (string text in Cases)
         {
             byte[] bytes = Encoding.UTF8.GetBytes(text);
-            Assert.True(Oracle(bytes).SequenceEqual(Ours(bytes)), $"{text}\n oracle: {string.Join(" ", Oracle(bytes))}\n ours:   {string.Join(" ", Ours(bytes))}");
+            if (!Oracle(bytes).SequenceEqual(Ours(bytes))) Assert.Fail($"{text}\n oracle: {string.Join(" ", Oracle(bytes))}\n ours:   {string.Join(" ", Ours(bytes))}");
         }
     }
 
@@ -47,7 +47,7 @@ public class JsonTokenReaderTests
         foreach (string text in Cases)
         {
             byte[] bytes = Encoding.UTF8.GetBytes(text);
-            Assert.True(OracleValue(bytes).SequenceEqual(OursValue(bytes)), $"{text}\n oracle: {string.Join(" ", OracleValue(bytes))}\n ours:   {string.Join(" ", OursValue(bytes))}");
+            if (!OracleValue(bytes).SequenceEqual(OursValue(bytes))) Assert.Fail($"{text}\n oracle: {string.Join(" ", OracleValue(bytes))}\n ours:   {string.Join(" ", OursValue(bytes))}");
         }
     }
 
@@ -76,7 +76,7 @@ public class JsonTokenReaderTests
         foreach (string text in units)
         {
             byte[] bytes = Encoding.UTF8.GetBytes(text);
-            Assert.True(Oracle(bytes).SequenceEqual(Ours(bytes)), $"{text}\n oracle: {string.Join(" ", Oracle(bytes))}\n ours:   {string.Join(" ", Ours(bytes))}");
+            if (!Oracle(bytes).SequenceEqual(Ours(bytes))) Assert.Fail($"{text}\n oracle: {string.Join(" ", Oracle(bytes))}\n ours:   {string.Join(" ", Ours(bytes))}");
         }
     }
 

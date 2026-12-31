@@ -26,17 +26,33 @@ public sealed class TopTiesTests
                 foreach (var (descending, nullsLast) in ((bool, bool)[])[(false, false), (true, false), (true, true), (false, true)])
                 {
                     LogicalPlan sorted = LogicalPlan.NewSort(scan, ListModule.OfSeq(keys.Select(k => new SortOrder(ScalarExpr.NewColumn(k), descending, nullsLast))));
-                    List<object?[]> all = Tables.Run(sorted, table, new(Threads: 4));
+                    List<object?> all = Places(sorted, new(Threads: 4));
                     foreach (int threads in (int[])[1, 4])
                     {
                         EngineOptions options = new(BlockRows: 256, MorselRows: 2048, Threads: threads);
                         foreach (int count in (int[])[1, 10, 1500])
                         {
-                            Assert.Equal(all.Take(count).Select(static r => r[1]), Tables.Run(LogicalPlan.NewLimit(sorted, 0, (uint)count), table, options).Select(static r => r[1]));
-                            Assert.Equal(all.TakeLast(count).Select(static r => r[1]), Tables.Run(LogicalPlan.NewLimit(sorted, -count, (uint)count), table, options).Select(static r => r[1]));
+                            Assert.Equal(all.Take(count), Places(LogicalPlan.NewLimit(sorted, 0, (uint)count), options));
+                            Assert.Equal(all.TakeLast(count), Places(LogicalPlan.NewLimit(sorted, -count, (uint)count), options));
                         }
                     }
                 }
+            }
+
+            // Where the rows a plan gives stood: of all their columns, which it sorts or fetches, the one that is read here.
+            List<object?> Places(LogicalPlan plan, EngineOptions options)
+            {
+                List<object?> places = [];
+                using IBatchStream stream = CompiledQuery.Create(plan, [SourceBinding.NewTable(table)], options).Execute();
+                while (stream.ReadNextRecordBatch() is { } batch)
+                {
+                    using (batch)
+                    {
+                        IArrowArray place = batch.Column(1);
+                        for (int i = 0; i < batch.Length; i++) places.Add(Tables.Value(place, i));
+                    }
+                }
+                return places;
             }
         }
         finally

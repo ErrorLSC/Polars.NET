@@ -20,6 +20,7 @@ namespace Inazuma.Tests;
 /// joins them, unites them, numbers them), each row comes out with the nested values it went in with. As keys and under
 /// functions they are refused by name.
 /// </summary>
+[RunsLong]
 public sealed partial class NestedCarryTests
 {
     /// <summary>A table of rows numbered by <c>id</c>, with a key <c>k</c> (null at times), a number <c>sel</c> below 100 and a column of each nested type.</summary>
@@ -109,9 +110,9 @@ public sealed partial class NestedCarryTests
                                 for (int c = 0; c < tables[t].Names.Length; c++)
                                 {
                                     IArrowArray column = batch.Column(batch.Schema.GetFieldIndex(tables[t].Names[c] + suffix));
-                                    Assert.True(Kaminari.Sazanami.Arrow.TypeSystem.ArrowTypes.SameType(NestedArrays.Types[c], column.Data.DataType), $"{tables[t].Names[c]} came as {column.Data.DataType.Name}");
+                                    if (i == 0) Assert.True(Kaminari.Sazanami.Arrow.TypeSystem.ArrowTypes.SameType(NestedArrays.Types[c], column.Data.DataType), $"{tables[t].Names[c]} came as {column.Data.DataType.Name}");
                                     string wanted = row[t] is { } id ? tables[t].Nested[id][c] : "null", has = NestedArrays.Render(column, i);
-                                    Assert.True(wanted == has, $"{way}: row {ids[t]} = {row[t]}, column {tables[t].Names[c]}{suffix}: {has}, not {wanted}");
+                                    if (wanted != has) Assert.Fail($"{way}: row {ids[t]} = {row[t]}, column {tables[t].Names[c]}{suffix}: {has}, not {wanted}");
                                 }
                             }
                             got.Add(row);

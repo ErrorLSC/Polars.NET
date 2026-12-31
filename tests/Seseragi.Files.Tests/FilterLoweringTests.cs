@@ -625,9 +625,9 @@ public class FilterLoweringTests
             ScalarExpr any = Enumerable.Range(0, random.Next(2, 5)).Select(_ => Range()).Aggregate(static (a, b) => Bin(BinaryOp.Or, a, b));
             ScalarExpr filter = random.Next(3) == 0 ? Not(any) : any;
             LoweredFilter lowered = FilterLowering.lower(table.Schema, filter);
-            Assert.True(lowered.Exact, Show(filter));
+            if (!lowered.Exact) Assert.Fail(Show(filter));
             int[] truth = Truth(table, filter), got = Selected(table, lowered);
-            Assert.True(truth.SequenceEqual(got), $"{Show(filter)}\nlost {string.Join(", ", truth.Except(got).Take(5).Select(Values))}\nadded {string.Join(", ", got.Except(truth).Take(5).Select(Values))}");
+            if (!truth.SequenceEqual(got)) Assert.Fail($"{Show(filter)}\nlost {string.Join(", ", truth.Except(got).Take(5).Select(Values))}\nadded {string.Join(", ", got.Except(truth).Take(5).Select(Values))}");
 
             string Values(int row) => string.Join(" ", ScalarExprOps.collectColumns(filter).Select(name => $"{name} {table.Model[name][row] ?? "null"}"));
         }

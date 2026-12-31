@@ -5,10 +5,12 @@ using Kaminari.Samidare.IR;
 using Kaminari.Sazanami.Ordering;
 using Microsoft.FSharp.Collections;
 using Microsoft.FSharp.Core;
+using Polars.TestSupport;
 
 namespace Inazuma.Tests;
 
 /// <summary>Joins of two tables that say the order of their rows, merged (<see cref="EngineOptions.Merge"/>), against the same joins hashed.</summary>
+[RunsLong]
 public partial class MergeJoinTests
 {
     internal static ScalarExpr Col(string name) => ScalarExpr.NewColumn(name);

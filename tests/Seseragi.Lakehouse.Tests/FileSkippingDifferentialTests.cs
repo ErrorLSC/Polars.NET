@@ -307,7 +307,7 @@ public class FileSkippingDifferentialTests
             JsonDocumentFileSkipping? oracle = JsonDocumentFileSkipping.Create(s_schema, s_partitions, FileFilter.ToFilter(predicate, s_schema));
             List<AddAction> expected = [.. files.Where(f => oracle?.MightMatch(f) ?? true)];
             for (int i = 0; i < files.Count; i += 7)
-                Assert.True(filter.MightMatch(files[i]) == (oracle?.MightMatch(files[i]) ?? true), $"{predicate}; stats {files[i].Stats}");
+                if (filter.MightMatch(files[i]) != (oracle?.MightMatch(files[i]) ?? true)) Assert.Fail($"{predicate}; stats {files[i].Stats}");
             List<AddAction> matching = filter.Matching(files);
             Assert.True(expected.SequenceEqual(matching), $"{predicate}: {matching.Count} files kept, the oracle keeps {expected.Count}");
             skipped += files.Count - matching.Count;
