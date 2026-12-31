@@ -121,6 +121,13 @@ public sealed class UserMethodTests
         s_calls = 0;
         Assert.Equal(1250, Items.AsQuery().Where(static x => x.Id % 4 == 0).Select(static x => Counted(x.Id)).ToList().Count);
         Assert.Equal(1250, s_calls);
+        // Once also where its items are rows.
+        s_calls = 0;
+        Assert.Equal(10000, Items.AsQuery().SelectMany(static x => CountedTwice(x.Id)).ToList().Count);
+        Assert.Equal(5000, s_calls);
+        s_calls = 0;
+        Assert.Equal(14, Items.AsQuery().GroupBy(static x => x.Id % 7).SelectMany(static g => CountedTwice(g.Select(x => x.Id).ToArray().Length)).ToList().Count);
+        Assert.Equal(7, s_calls);
         // Not where nothing reads what it gives.
         s_calls = 0;
         Assert.Equal(5000, Items.AsQuery().Select(static x => new { x.Id, C = Counted(x.Id) }).Select(static r => r.Id).ToList().Count);
@@ -128,6 +135,8 @@ public sealed class UserMethodTests
     }
 
     private static int s_calls;
+
+    internal static int[] CountedTwice(int id) => [Counted(id), id];
 
     internal static int Counted(int id)
     {

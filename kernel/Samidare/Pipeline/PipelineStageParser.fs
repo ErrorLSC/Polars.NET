@@ -366,7 +366,7 @@ module internal PipelineStageParser =
             | :? MethodCallExpression as call when OperatorAndUdfTranslator.isUsersMethod call.Method -> true
             | :? MethodCallExpression as call when call.Method.DeclaringType = typeof<System.Linq.Enumerable> && call.Arguments.Count > 0 -> isCall call.Arguments.[0]
             | _ -> false
-        isCall collection.Body
+        not (typeof<IQueryable>.IsAssignableFrom (ExpressionPatterns.unwrap collection.Body).Type) && isCall collection.Body
 
     /// Desugars a .NET 11 GroupJoin downstream projection (g => body)
     /// into a classic 2-parameter result selector ((outer, innerGroup) => body)
@@ -720,6 +720,24 @@ module internal PipelineStageParser =
                     ->
                     let element = m.GetGenericArguments()
                     Expression.Call(m.DeclaringType, m.Name, element, Expression.Call(m.DeclaringType, "Where", element, source, condition))
+                | visited -> visited
+        }.Visit expr
+
+    /// The query with each length of a list made of a sequence for that alone, `g.Select(x => x.Id).ToArray().Length`, `..ToList().Count`, as the sequence's count.
+    let lengthsAsCounts (expr: Expression) : Expression =
+        let (|Listed|_|) (e: Expression) =
+            match e with
+            | MethodCall(m, null, [ source ]) when m.DeclaringType = typeof<Enumerable> && (m.Name = "ToArray" || m.Name = "ToList") && source.Type <> typeof<string> -> Some(m, source)
+            | _ -> None
+        let count (m: Reflection.MethodInfo) (source: Expression) = Expression.Call(typeof<Enumerable>, "Count", m.GetGenericArguments(), source) :> Expression
+        { new ExpressionVisitor() with
+            override _.VisitUnary node =
+                match base.VisitUnary node with
+                | :? UnaryExpression as length when length.NodeType = ExpressionType.ArrayLength -> (match length.Operand with Listed(m, source) -> count m source | _ -> length)
+                | visited -> visited
+            override _.VisitMember node =
+                match base.VisitMember node with
+                | :? MemberExpression as read when read.Member.Name = "Count" || read.Member.Name = "Length" -> (match read.Expression with Listed(m, source) -> count m source | _ -> read)
                 | visited -> visited
         }.Visit expr
 

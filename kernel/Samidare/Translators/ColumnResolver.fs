@@ -145,6 +145,31 @@ module internal ColumnResolver =
         | :? ParameterExpression as p when not (isNull p.Name) && p.Name.StartsWith "__key_col_" && Kaminari.Sazanami.Data.Udf.UserFunctions.IsRecord p.Type -> Some(p.Name.Substring 10)
         | _ -> None
 
+    /// The column of lists that a member of the row, of type `IEnumerable<T>`, stands for: one of its name in the rows' plan that holds lists.
+    let private tryListColumn (ctx: TranslationContext) (inner: Expression) (m: MemberInfo) : string option =
+        let rec rootOf (e: Expression) =
+            match unwrap e with
+            | :? ParameterExpression as p -> Some p.Name
+            | MemberAccess(next, m) when isNavigationMember m -> rootOf next
+            | _ -> None
+        let memberType = match m with :? PropertyInfo as p -> p.PropertyType | :? FieldInfo as f -> f.FieldType | _ -> typeof<obj>
+        if not (memberType.IsGenericType && memberType.GetGenericTypeDefinition() = typedefof<seq<_>>) then
+            None
+        else
+            match rootOf inner, CompilationScope.TryCurrent with
+            | Some root, Some scope when not (isNull root) ->
+                match scope.RowPlans.TryGetValue root with
+                | true, plan ->
+                    let column =
+                        match ctx with
+                        | TranslationContext.ScopedEntity(rowParam :: _, rowShape, _) -> tryRowPathColumn rowShape rowParam inner m.Name |> Option.defaultValue m.Name
+                        | _ -> m.Name
+                    (SchemaInference.inferPlanSchema plan).Fields
+                    |> Seq.tryFind (fun f -> f.Name = column && (LogicalTypes.tryItem f.DataType).IsSome)
+                    |> Option.map _.Name
+                | _ -> None
+            | _ -> None
+
     /// Resolves the underlying physical column name using a strongly-typed TranslationContext.
     let rec internal tryResolveColumnNameWithContext (ctx: TranslationContext) (expr: Expression) : string option =
         if not ctx.AllowsColumnMemberLookup then
@@ -161,6 +186,9 @@ module internal ColumnResolver =
 
             | MemberAccess(inner, m) when isNullableValue m ->
                 tryResolveColumnNameWithContext ctx inner
+
+            // A sequence of values a `let` made (`let tags = x.Tags.Where(..)`) is a column of lists; the matches of a join, of the same type, are none.
+            | MemberAccess(inner, m) when isNavigationMember m && (tryListColumn ctx inner m).IsSome -> tryListColumn ctx inner m
 
             | MemberAccess(_, m) when isNavigationMember m || isNullableHasValue m -> None
 
