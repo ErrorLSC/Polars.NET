@@ -760,7 +760,8 @@ module internal Decorrelation =
                 int64 count >= check.Min
                 && (match check.Max with Some most -> int64 count > most | None -> true)
                 && blindBeyond count value && blindBeyond count guard
-            | ScalarExpr.Aggregation(AggKind.First, _, _) -> true
+            // (The first row's value of a window's function reads the others.)
+            | ScalarExpr.Aggregation(AggKind.First, argument, _) -> not (argument |> Option.exists readsOtherRows)
             | ScalarExpr.Aggregation _ -> false
             | _ -> ScalarExprOps.children e |> List.forall (blindBeyond count)
         match rows with
@@ -777,12 +778,13 @@ module internal Decorrelation =
         /// A value over aggregates of the rows of `input`.
         let aggregated (input: LogicalPlan) (value: ScalarExpr) =
             let input = if correlated then withoutLimit value input else input
-            // Arguments reading the outer row (`Sum(y => y.B * x.A)`) become columns of the rows, computed there.
+            // Arguments reading the outer row (`Sum(y => y.B * x.A)`), or other rows of the subquery (a window's function), become
+            // columns of the rows, computed there: the aggregate itself comes to stand in a grouping of many outer rows' at once.
             let input, value =
                 let arguments =
                     collectAggregations value
                     |> List.choose (function ScalarExpr.Aggregation(_, argument, _) -> argument | _ -> None)
-                    |> List.filter (reads scope)
+                    |> List.filter (fun argument -> reads scope argument || readsOtherRows argument)
                     |> List.distinct
                 if arguments.IsEmpty then
                     input, value
