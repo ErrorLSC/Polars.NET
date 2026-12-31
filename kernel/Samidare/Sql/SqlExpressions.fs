@@ -1,6 +1,7 @@
 namespace Kaminari.Samidare.Sql
 
 open System
+open System.Collections.Generic
 open System.Globalization
 open System.Text
 open System.Text.RegularExpressions
@@ -20,6 +21,23 @@ type internal SqlSubquery =
       Plan: LogicalPlan
       Columns: (string * LogicalType) list }
 
+/// What expressions were bound to over the rows of a query, and what is known of them, by the object: over groups each expression is bound as one of a row first, to look for it among the keys, and
+/// then what it is made of, each again; every part would be bound as often as it is deep.
+type internal SqlBoundOnce() =
+    let bound = Dictionary<SqlScope, Dictionary<SqlExpr, SqlValue>>(HashIdentity.Reference)
+
+    /// Whether an expression holds an aggregate, and whether a window or a subquery: of those asked for.
+    member val Aggregates = Dictionary<SqlExpr, bool>(HashIdentity.Reference)
+    member val Others = Dictionary<SqlExpr, bool>(HashIdentity.Reference)
+
+    member _.In(scope: SqlScope) =
+        match bound.TryGetValue scope with
+        | true, known -> known
+        | _ ->
+            let known = Dictionary<SqlExpr, SqlValue>(HashIdentity.Reference)
+            bound.Add(scope, known)
+            known
+
 /// The groups an aggregating query's expressions are bound over.
 type internal SqlGrouping =
     { /// Each grouping key bound over the input, and the value that holds it once grouped.
@@ -27,7 +45,8 @@ type internal SqlGrouping =
       /// Adds an aggregate over the input and gives the value that holds it once grouped.
       Aggregate: SqlValue -> SqlValue
       /// `grouping(key)` for the key at this index: the value the grouping sets give it, None without grouping sets.
-      GroupingOf: int -> SqlValue option }
+      GroupingOf: int -> SqlValue option
+      Once: SqlBoundOnce }
 
 [<RequireQualifiedAccess>]
 type internal SqlAggregates =
@@ -62,7 +81,9 @@ type internal SqlBinder =
       /// A scope number no subquery of the translation has (for one more subquery over a bound subquery's plan).
       NextScope: unit -> int
       /// Why the engine does not run a window, as what follows the function's name, and what to write instead.
-      WindowRefusal: ScalarExpr -> (string * string option) option }
+      WindowRefusal: ScalarExpr -> (string * string option) option
+      /// Where an expression of a query over groups is bound as one of a row: what was already. Else none.
+      Once: SqlBoundOnce option }
 
 /// What the items of range or generate_series are, made of its numbers.
 [<RequireQualifiedAccess>]
@@ -188,19 +209,32 @@ module internal SqlExpressions =
         call.Over.IsNone && (functionName call |> Option.exists aggregateNames.Contains)
 
     /// Whether an expression holds an aggregate over a group outside subqueries (a window's arguments count: in
-    /// `avg(sum(x)) OVER ()` the query aggregates).
-    let rec containsAggregate (e: SqlExpr) : bool =
+    /// `avg(sum(x)) OVER ()` the query aggregates). `known` has the answer for those asked before: one that stands in the query several times over (a name of SELECT read by the items behind it,
+    /// `a + a AS b, b + b AS c, ...`) is looked at once.
+    let rec containsAggregateIn (known: Dictionary<SqlExpr, bool>) (e: SqlExpr) : bool =
+        let contains = containsAggregateIn known
         match e.Kind with
-        | SqlExprKind.Function call when isAggregateCall call -> true
-        // (One of the items a function is worked out for is refused there: it makes no groups of the query's rows.)
-        | SqlExprKind.Lambda(items, body) -> containsAggregateBeside items body
-        | SqlExprKind.Function call ->
-            call.Arguments |> List.exists containsAggregate
-            || call.OrderBy |> List.exists (fun o -> containsAggregate o.Expr)
-            || call.Filter |> Option.exists containsAggregate
-            || (call.Over
-                |> Option.exists (fun w -> w.PartitionBy |> List.exists containsAggregate || w.OrderBy |> List.exists (fun o -> containsAggregate o.Expr)))
-        | _ -> children e |> List.exists containsAggregate
+        | SqlExprKind.Column _ | SqlExprKind.Literal _ -> false
+        | _ ->
+        match known.TryGetValue e with
+        | true, answer -> answer
+        | _ ->
+            let answer =
+                match e.Kind with
+                | SqlExprKind.Function call when isAggregateCall call -> true
+                // (One of the items a function is worked out for is refused there: it makes no groups of the query's rows.)
+                | SqlExprKind.Lambda(items, body) -> containsAggregateBeside items body
+                | SqlExprKind.Function call ->
+                    call.Arguments |> List.exists contains
+                    || call.OrderBy |> List.exists (fun o -> contains o.Expr)
+                    || call.Filter |> Option.exists contains
+                    || (call.Over
+                        |> Option.exists (fun w -> w.PartitionBy |> List.exists contains || w.OrderBy |> List.exists (fun o -> contains o.Expr)))
+                | _ -> children e |> List.exists contains
+            known.[e] <- answer
+            answer
+
+    and containsAggregate (e: SqlExpr) : bool = containsAggregateIn (Dictionary<SqlExpr, bool>(HashIdentity.Reference)) e
 
     /// Whether an expression has an aggregate that reads none of `items`.
     and private containsAggregateBeside (items: SqlIdentifier list) (e: SqlExpr) : bool =
@@ -260,8 +294,8 @@ module internal SqlExpressions =
             @ Option.toList call.Filter
             @ (call.Over |> Option.map (fun w -> w.PartitionBy @ (w.OrderBy |> List.map (fun o -> o.Expr))) |> Option.defaultValue [])
 
-    /// Whether an expression holds a window function, a subquery or grouping() (none is a grouping key).
-    let rec private holdsWindowOrSubquery (e: SqlExpr) =
+    /// Whether an expression holds a window function, a subquery or grouping() (none is a grouping key); `known` as in containsAggregateIn.
+    let rec private holdsWindowOrSubquery (known: Dictionary<SqlExpr, bool>) (e: SqlExpr) =
         match e.Kind with
         | SqlExprKind.Function { Over = Some _ }
         | SqlExprKind.Exists _
@@ -269,7 +303,14 @@ module internal SqlExpressions =
         | SqlExprKind.InSubquery _
         | SqlExprKind.Quantified _ -> true
         | SqlExprKind.Function call when functionName call = Some "grouping" -> true
-        | _ -> children e |> List.exists holdsWindowOrSubquery
+        | SqlExprKind.Column _ | SqlExprKind.Literal _ -> false
+        | _ ->
+            match known.TryGetValue e with
+            | true, answer -> answer
+            | _ ->
+                let answer = children e |> List.exists (holdsWindowOrSubquery known)
+                known.[e] <- answer
+                answer
 
     // ----------------------------------------------------------------------------------------------------------
     // Casts and literals
@@ -1198,6 +1239,18 @@ module internal SqlExpressions =
     let private MostNodes = 250_000L
 
     let rec bind (binder: SqlBinder) (e: SqlExpr) : SqlValue =
+        match binder.Once with
+        | None -> bindSized binder e
+        | Some once ->
+            let known = once.In binder.Scope
+            match known.TryGetValue e with
+            | true, value -> value
+            | _ ->
+                let value = bindSized binder e
+                known.[e] <- value
+                value
+
+    and private bindSized (binder: SqlBinder) (e: SqlExpr) : SqlValue =
         let bound = bindAsWritten binder e
         if ScalarExprOps.sizeOf bound.Expr > MostNodes then
             fail binder e.Span "This expression is too large: written out, its operands stand in it many times over" (Some "Name a part of it in a query in FROM, and use that column: SELECT ... FROM (SELECT ... AS part FROM t).")
@@ -1211,11 +1264,11 @@ module internal SqlExpressions =
         | Some(name, SqlResolution.Found(column, subqueries, (_ :: _ as fields))) -> fieldsOfColumn binder e name column subqueries fields
         | _ ->
         match binder.Aggregates with
-        | SqlAggregates.Grouped grouping when not (containsAggregate e) && not (holdsWindowOrSubquery e) ->
+        | SqlAggregates.Grouped grouping when not (containsAggregateIn grouping.Once.Aggregates e) && not (holdsWindowOrSubquery grouping.Once.Others e) ->
             // Over groups: an expression equal to a grouping key is that key's column.
             // (An item of a list is no key, and the list is to be read of the groups: it is not unnested here.)
-            let ungrouped = { binder with Aggregates = SqlAggregates.Refused ""; Unnests = SqlUnnests.Items(fun list -> value (ScalarExpr.Column "unnest()") (unnestedItem binder e.Span list)) }
-            let asInput = bindNode ungrouped e
+            let ungrouped = { binder with Once = Some grouping.Once; Aggregates = SqlAggregates.Refused ""; Unnests = SqlUnnests.Items(fun list -> value (ScalarExpr.Column "unnest()") (unnestedItem binder e.Span list)) }
+            let asInput = bind ungrouped e
             match grouping.Keys |> List.tryFind (fun (key, _) -> key = asInput.Expr) with
             | Some(_, grouped) -> grouped
             | None ->

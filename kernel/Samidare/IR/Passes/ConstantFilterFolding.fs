@@ -68,10 +68,10 @@ module internal ConstantFilterFolding =
 
     let private rewrite (rewrite: LogicalPlan -> LogicalPlan) (plan: LogicalPlan) : LogicalPlan =
         match LogicalPlanOps.mapInputs rewrite plan with
-        | LogicalPlan.Filter(input, predicate) ->
+        | LogicalPlan.Filter(input, predicate) as filter ->
             match FilterShapes.foldConstants predicate with
             | ScalarExpr.Literal(LiteralValue.Bool true) -> input
-            | folded -> LogicalPlan.Filter(input, folded)
+            | folded -> LogicalPlanOps.kept filter (LogicalPlan.Filter(input, folded))
         | LogicalPlan.Union(left, right, true) as union ->
             match isEmpty left, isEmpty right with
             | false, true -> left

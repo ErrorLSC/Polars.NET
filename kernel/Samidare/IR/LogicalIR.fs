@@ -296,6 +296,23 @@ type LogicalField =
         Nullable: bool
     }
 
+/// The fields of a wide schema by name, made at the first question and kept with the list they are.
+module internal FieldIndex =
+    /// The fields looked through one by one before an index is worth it.
+    [<Literal>]
+    let FewFields = 16
+
+    let private known = System.Runtime.CompilerServices.ConditionalWeakTable<obj, System.Collections.Generic.Dictionary<string, LogicalField>>()
+
+    let private make =
+        System.Runtime.CompilerServices.ConditionalWeakTable<obj, System.Collections.Generic.Dictionary<string, LogicalField>>.CreateValueCallback(fun fields ->
+            let byName = System.Collections.Generic.Dictionary<string, LogicalField>(StringComparer.Ordinal)
+            for field in unbox<LogicalField list> fields do
+                byName.TryAdd(field.Name, field) |> ignore // the first of those of one name
+            byName)
+
+    let Of (fields: LogicalField list) : System.Collections.Generic.Dictionary<string, LogicalField> = known.GetValue(box fields, make)
+
 /// Relational schema description for logical plan nodes
 type LogicalSchema =
     {
@@ -334,11 +351,20 @@ type LogicalSchema =
 
         member this.FieldCount: int = this.Fields.Length
 
+        /// The first field of that name. (Asked for every column an expression names: of many fields an index is made once.)
         member this.TryFindField(name: string) : LogicalField option =
-            this.Fields |> List.tryFind (fun f -> f.Name = name)
+            let rec find (fields: LogicalField list) looked =
+                match fields with
+                | [] -> None
+                | field :: _ when field.Name = name -> Some field
+                | _ when looked = FieldIndex.FewFields ->
+                    match (FieldIndex.Of this.Fields).TryGetValue name with
+                    | true, field -> Some field
+                    | _ -> None
+                | _ :: rest -> find rest (looked + 1)
+            find this.Fields 0
 
-        member this.Contains(name: string) : bool =
-            this.Fields |> List.exists (fun f -> f.Name = name)
+        member this.Contains(name: string) : bool = (this.TryFindField name).IsSome
 
         member this.AddField(field: LogicalField) : LogicalSchema =
             {

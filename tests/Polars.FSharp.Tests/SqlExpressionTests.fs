@@ -30,7 +30,7 @@ module SqlExpressionTests =
     let private noSubqueries: SqlBinder -> SqlQuery -> SqlSubquery = fun _ _ -> failwith "no subqueries here"
 
     let private binderOf (scope: SqlScope) text aggregates =
-        { Text = text; Zone = "UTC"; Catalog = SqlCatalog(); Scope = scope; Known = Map.empty; Aggregates = aggregates; WindowsRefused = None; Unnests = SqlUnnests.Refused "here"; Subquery = noSubqueries; NextScope = (fun () -> failwith "no subqueries here"); WindowRefusal = fun _ -> None }
+        { Text = text; Zone = "UTC"; Catalog = SqlCatalog(); Scope = scope; Known = Map.empty; Aggregates = aggregates; WindowsRefused = None; Unnests = SqlUnnests.Refused "here"; Subquery = noSubqueries; NextScope = (fun () -> failwith "no subqueries here"); WindowRefusal = (fun _ -> None); Once = None }
 
     let private plainScope = { Relations = [ sales ]; Outer = None }
 
@@ -211,7 +211,8 @@ module SqlExpressionTests =
         let grouping =
             { Keys = [ c "item#1", { Expr = c "key0"; Type = LogicalTypes.Int32 } ]
               Aggregate = fun v -> added.Add v; { Expr = c $"agg{added.Count - 1}"; Type = v.Type }
-              GroupingOf = fun _ -> None }
+              GroupingOf = (fun _ -> None)
+              Once = SqlBoundOnce() }
         let v = SqlExpressions.bind (binderOf plainScope text (SqlAggregates.Grouped grouping)) (SqlParser.parseExpression SqlDialect.Standard text)
         v, List.ofSeq added
 

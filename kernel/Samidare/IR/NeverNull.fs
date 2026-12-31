@@ -65,6 +65,8 @@ type internal NeverNull() =
 
     /// `columns` are those never null where the expression stands, `row` those of the rows its aggregates read.
     member private this.Holds(input: LogicalPlan, row: Set<string>, columns: Set<string>, anyRow: bool, expr: ScalarExpr) : bool =
+        // One memory of types for all of the expression: asked at each level of a chain, each would be worked out once for all above it.
+        let types = SchemaInference.inferScalarTypeKnown (ref null) (SchemaInference.inferPlanSchema input)
         let rec holds (expr: ScalarExpr) =
             match expr with
             | ScalarExpr.Column name -> columns.Contains name
@@ -97,7 +99,7 @@ type internal NeverNull() =
         and sameType (branches: ScalarExpr list) (whole: ScalarExpr) =
             let target = typeOf whole
             branches |> List.forall (function ScalarExpr.Literal(LiteralValue.Null _) -> true | branch -> fits (typeOf branch) target)
-        and typeOf (e: ScalarExpr) = SchemaInference.inferScalarType (SchemaInference.inferPlanSchema input) e
+        and typeOf (e: ScalarExpr) = types e
         holds expr
 
     member private this.Find(plan: LogicalPlan) : Set<string> =

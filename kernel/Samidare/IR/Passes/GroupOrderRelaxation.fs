@@ -186,6 +186,12 @@ module internal GroupOrderRelaxation =
         }
 
     let rec private relax (run: RelaxRun) (need: OrderNeed) (plan: LogicalPlan) : LogicalPlan =
+        let made = relaxNode run need plan
+        let kept = LogicalPlanOps.kept plan made
+        if not (obj.ReferenceEquals(kept, made)) && run.UnorderedJoins.Remove made then run.UnorderedJoins.Add kept |> ignore
+        kept
+
+    and private relaxNode (run: RelaxRun) (need: OrderNeed) (plan: LogicalPlan) : LogicalPlan =
         let relax = relax run
         match plan with
         | LogicalPlan.GroupBy(input, keys, aggs, having, maintainOrder) ->

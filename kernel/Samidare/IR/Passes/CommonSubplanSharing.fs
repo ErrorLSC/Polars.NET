@@ -192,4 +192,7 @@ module internal CommonSubplanSharing =
 
     /// Shares the repeated subplans that number rows, and nothing else.
     let applyToNumbered (backend: IBackendCapabilities) (sources: SourceBinding array) (plan: LogicalPlan) : LogicalPlan =
-        share (fun subplan -> subplan.IsWithRowIndex) backend sources plan
+        // (Few plans number rows: the others are not looked at node by node, each compared with those like it.)
+        let seen = HashSet<LogicalPlan>(HashIdentity.Reference)
+        let rec numbers (plan: LogicalPlan) = seen.Add plan && (plan.IsWithRowIndex || LogicalPlanOps.getInputs plan |> List.exists numbers)
+        if numbers plan then share (fun subplan -> subplan.IsWithRowIndex) backend sources plan else plan

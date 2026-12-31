@@ -1014,12 +1014,15 @@ module internal SqlQueries =
               WindowRefusal = t.WindowRefusal
               Known = Map.empty
               Zone = t.Zone
-              Catalog = t.Catalog }
+              Catalog = t.Catalog
+              Once = None }
         let bound = rows |> List.map (List.map (SqlExpressions.bind binder))
         let types =
-            List.init width (fun i ->
-                bound
-                |> List.map (fun row -> row.[i].Type)
+            bound
+            |> List.transpose
+            |> List.mapi (fun i values ->
+                values
+                |> List.map (fun v -> v.Type)
                 |> List.reduce (fun a b ->
                     match SqlTypes.common a b with
                     | Some c -> c
@@ -1029,7 +1032,7 @@ module internal SqlQueries =
             LogicalPlan.Project(
                 oneRow,
                 List.map2 (fun (c: SqlOutput) (v: SqlValue) -> c.Internal, (if v.Type.Display = c.Type.Display then v.Expr else SqlExpressions.widen t.Zone v.Type c.Type v.Expr)) columns row)
-        let plan = bound |> List.map rowPlan |> List.reduce (fun acc row -> LogicalPlan.Union(acc, row, true))
+        let plan = bound |> List.map rowPlan |> unionOf
         { Plan = plan; Columns = columns }
 
     /// ORDER BY over a query's outputs only (after a set operation).
@@ -1048,7 +1051,8 @@ module internal SqlQueries =
                   WindowRefusal = t.WindowRefusal
                   Known = Map.empty
                   Zone = t.Zone
-                  Catalog = t.Catalog }
+                  Catalog = t.Catalog
+                  Once = None }
             let orders =
                 orderedByAll bound.Columns.Length orderBy
                 |> List.map (fun item ->
@@ -1212,7 +1216,6 @@ module internal SqlQueries =
             let lp, lr = side left
             let rp, rr = side right
             let relations = lr @ rr
-            let lCols, rCols = relationColumns lr, relationColumns rr
             match kind, condition with
             | SqlJoinKind.Cross, _ -> LogicalPlan.Join(lp, rp, [], [], JoinKind.Cross, None, JoinKeyCoalescing.KeepBoth, false, true), relations
             | _, (SqlJoinCondition.Using _ | SqlJoinCondition.Natural) ->
@@ -1308,7 +1311,8 @@ module internal SqlQueries =
               WindowRefusal = t.WindowRefusal
               Known = Map.empty
               Zone = t.Zone
-              Catalog = t.Catalog }
+              Catalog = t.Catalog
+              Once = None }
         // What is worked out once for a row, a value that is no literal: the dates, and the numbers made of them.
         let held = ResizeArray<string * ScalarExpr>()
         let hold (into: ResizeArray<string * ScalarExpr>) (what: string) (e: ScalarExpr) =
@@ -1424,7 +1428,8 @@ module internal SqlQueries =
               WindowRefusal = t.WindowRefusal
               Known = Map.empty
               Zone = t.Zone
-              Catalog = t.Catalog }
+              Catalog = t.Catalog
+              Once = None }
         let v = SqlExpressions.bind binder e
         match SqlTypes.classify v.Type with
         | SqlTypeClass.Boolean -> twoValuedInUnderOr v.Expr
@@ -1669,7 +1674,8 @@ module internal SqlQueries =
               WindowRefusal = t.WindowRefusal
               Known = Map.empty
               Zone = t.Zone
-              Catalog = t.Catalog }
+              Catalog = t.Catalog
+              Once = None }
         let valueOf (c: SqlColumn) =
             match c.Field with
             | None -> col c.Internal
@@ -1835,7 +1841,8 @@ module internal SqlQueries =
           WindowRefusal = t.WindowRefusal
           Known = Map.empty
           Zone = t.Zone
-          Catalog = t.Catalog }
+          Catalog = t.Catalog
+          Once = None }
 
     /// `f(a, b)` after the items to its left, which it takes in: their rows, one for each of the values the catalog's function gives for them, in a column, or a column
     /// for each member where they are objects, WITH ORDINALITY its number in one more (`keepsUnmatched`: a row it gives none for stays with NULLs).
@@ -1981,9 +1988,10 @@ module internal SqlQueries =
                         | FromNode.Lateral(left, _, plan, _, _) -> plan :: leaves left
                         | FromNode.Unnest(left, _, _) -> leaves left
                     items |> List.mapi (fun i item -> i, leaves item |> List.map t.EstimatedRows |> List.fold max 0L) |> List.maxBy snd |> fst
+            let columnsOf = lazy (items |> List.map (relationsOf >> relationColumns)) // once, not for each condition
             let owner (c: ScalarExpr) =
-                items
-                |> List.tryFindIndex (fun item -> within (relationColumns (relationsOf item)) c)
+                columnsOf.Value
+                |> List.tryFindIndex (fun columns -> within columns c)
                 |> Option.filter (fun i -> i <> largest || (ScalarExprOps.subqueries c).IsEmpty)
             let owned = all |> List.map (fun c -> c, owner c)
             let built, leftovers =
@@ -2135,7 +2143,8 @@ module internal SqlQueries =
               WindowRefusal = t.WindowRefusal
               Known = Map.empty
               Zone = t.Zone
-              Catalog = t.Catalog }
+              Catalog = t.Catalog
+              Once = None }
         // `x IN @ids` of many values, a condition of its own: a table of them is joined, not each row tested against a list the plan holds. (The rows
         // are the same: IN means the same of a query's rows.)
         let rec listsAsTables (e: SqlExpr) : SqlExpr =
@@ -2181,10 +2190,11 @@ module internal SqlQueries =
         let selectExprs = s.Items |> List.choose (function SqlSelectItem.Expr(e, alias) -> Some(e, alias) | _ -> None)
         let aggregating =
             not s.GroupBy.IsEmpty || s.Having.IsSome
-            || selectExprs |> List.exists (fst >> SqlExpressions.containsAggregate)
-            || orderBy |> List.exists (fun o -> SqlExpressions.containsAggregate o.Expr)
-            || s.DistinctOn |> List.exists SqlExpressions.containsAggregate
-            || s.Qualify |> Option.exists SqlExpressions.containsAggregate
+            || (let contains = SqlExpressions.containsAggregateIn (Dictionary<SqlExpr, bool>(HashIdentity.Reference))
+                selectExprs |> List.exists (fst >> contains)
+                || orderBy |> List.exists (fun o -> contains o.Expr)
+                || s.DistinctOn |> List.exists contains
+                || s.Qualify |> Option.exists contains)
 
         // The value each SELECT item names, bound by `bindItem`, and the plan the items are evaluated over.
         let outputsOf (bindItem: SqlExpr -> SqlValue) =
@@ -2303,17 +2313,20 @@ module internal SqlQueries =
                 let keyCount = keys.Count
                 let plainGrouping = sets |> List.forall (fun set -> set.Length = keyCount)
                 let aggregates = ResizeArray<string * SqlValue>()
+                let known = Dictionary<ScalarExpr, SqlValue>() // each aggregate once, and the value that holds it
                 let groupingColumns = Dictionary<int, string>()
                 let grouping =
                     { Keys = List.ofSeq keys
                       Aggregate =
                         fun v ->
-                            match aggregates |> Seq.tryFind (fun (_, a) -> a.Expr = v.Expr) with
-                            | Some(name, a) -> { Expr = col name; Type = a.Type }
-                            | None ->
+                            match known.TryGetValue v.Expr with
+                            | true, held -> held
+                            | _ ->
                                 let name = t.Fresh "agg"
                                 aggregates.Add((name, v))
-                                { Expr = col name; Type = v.Type }
+                                let held = { Expr = col name; Type = v.Type }
+                                known.Add(v.Expr, held)
+                                held
                       GroupingOf =
                         fun index ->
                             if plainGrouping then None
@@ -2325,11 +2338,13 @@ module internal SqlQueries =
                                         let n = t.Fresh "grouping"
                                         groupingColumns.[index] <- n
                                         n
-                                Some { Expr = col name; Type = LogicalTypes.Int32 } }
+                                Some { Expr = col name; Type = LogicalTypes.Int32 }
+                      Once = SqlBoundOnce() }
                 let keyName (v: SqlValue) = match v.Expr with ScalarExpr.Column n -> n | _ -> invalidOp "key"
                 if keys.Count = 0 then
-                    keylessInline <-
-                        Some(ScalarExprOps.substitute (fun name -> aggregates |> Seq.tryFind (fun (n, _) -> n = name) |> Option.map (fun (_, v) -> v.Expr)))
+                    // (Asked once all are there.)
+                    let byName = lazy (aggregates |> Seq.map (fun (n, v) -> KeyValuePair(n, v.Expr)) |> Dictionary<string, ScalarExpr>)
+                    keylessInline <- Some(ScalarExprOps.substitute (fun name -> match byName.Value.TryGetValue name with | true, e -> Some e | _ -> None))
                 grouped <-
                     Some(fun input ->
                         let keyList = List.ofSeq keys

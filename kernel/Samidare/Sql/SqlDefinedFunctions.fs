@@ -41,6 +41,7 @@ module internal SqlDefinedFunctions =
             { Text = text
               Zone = catalog.TimeZone
               Catalog = catalog
+              Once = None
               Scope = { SqlScope.Empty with Relations = [ { Name = None; Columns = columns; IsItem = false } ] }
               Known = known
               Aggregates = SqlAggregates.Refused where

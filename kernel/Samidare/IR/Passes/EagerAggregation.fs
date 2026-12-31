@@ -294,7 +294,6 @@ module internal EagerAggregation =
     /// `own` answers first, for whoever splits aggregates of its own kind.
     let decomposeWith (own: ScalarExpr -> ScalarExpr option) (input: LogicalPlan) (factColumns: Set<string>) (partials: ResizeArray<string * ScalarExpr>) (testColumns: HashSet<string>) (guarded: bool ref) (expr: ScalarExpr) : ScalarExpr =
         let schema = SchemaInference.inferPlanSchema input
-        let columns = Set.ofList schema.ColumnNames
         let partialOf (aggregate: ScalarExpr) =
             match partials |> Seq.tryFind (fun (_, existing) -> existing = aggregate) with
             | Some(name, _) -> name
@@ -305,7 +304,7 @@ module internal EagerAggregation =
         // An argument that may fail the query is not aggregated early: fact rows the joins remove would reach it.
         let readable (argument: ScalarExpr) =
             not (ScalarExprOps.dependsOnOtherRows argument || ScalarExprOps.raises argument)
-            && Set.isSubset (ScalarExprOps.collectColumns argument) columns
+            && ScalarExprOps.collectColumns argument |> Set.forall schema.Contains
         /// The total of the partial counts `aggregate` gives, which a sum in their own type would wrap.
         let totalCount (aggregate: ScalarExpr) =
             ScalarExpr.Aggregation(AggKind.Sum, Some(ScalarExpr.Cast(ScalarExpr.Column(partialOf aggregate), LogicalTypes.Int64, true)), false)
@@ -344,7 +343,7 @@ module internal EagerAggregation =
                 ->
                 guarded.Value <- true
                 for column in ScalarExprOps.collectColumns test do
-                    if columns.Contains column then testColumns.Add column |> ignore
+                    if schema.Contains column then testColumns.Add column |> ignore
                 let partial = partialOf (ScalarExpr.Aggregation(kind, Some value, false))
                 ScalarExpr.Aggregation(kind, Some(ScalarExpr.Conditional(test, ScalarExpr.Column partial, none)), false)
             | ScalarExpr.Aggregation((AggKind.Sum | AggKind.SumOrNull as kind), Some argument, false) when readable argument && isExactNumber schema argument ->

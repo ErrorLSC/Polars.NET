@@ -43,7 +43,20 @@ module RaisingGuards =
     /// they are checked where the condition itself is evaluated (a row they fail fails there). A copy of a guarded
     /// condition would carry its guards, and those theirs, into each node below it: twice the size for each level of
     /// conditions over a repeated value.
-    let rec private disarmed (condition: ScalarExpr) : ScalarExpr =
+    /// (`known` has what became of each object: a chain of conditions is copied once, not anew for each that comes behind it.)
+    let rec private disarmedOnce (known: System.Collections.Generic.Dictionary<ScalarExpr, ScalarExpr>) (condition: ScalarExpr) : ScalarExpr =
+        match condition with
+        | ScalarExpr.Column _
+        | ScalarExpr.Literal _ -> condition
+        | _ ->
+            match known.TryGetValue condition with
+            | true, made -> made
+            | _ ->
+                let made = disarm (disarmedOnce known) condition
+                known.[condition] <- made
+                made
+
+    and private disarm (disarmed: ScalarExpr -> ScalarExpr) (condition: ScalarExpr) : ScalarExpr =
         match condition with
         | ScalarExpr.Function((ScalarFunction.CheckedNarrow | ScalarFunction.CheckedRescale | ScalarFunction.CheckedCast), [ value; _ ], t) when t <> LogicalType.Unknown ->
             ScalarExpr.Cast(disarmed value, t, false)
@@ -94,12 +107,19 @@ module RaisingGuards =
                 answer
         changes
 
-    /// `reached`: the conditions (outermost first) under which `expr` is evaluated. `changes` (changesUnder) tells the
-    /// subtrees it leaves as they are, the same objects: a value read in several places stays one.
-    let rec private guard (changes: ScalarExpr -> bool) (reached: ScalarExpr list) (expr: ScalarExpr) : ScalarExpr =
-        let guard = guard changes
-        let guardFallbacks = guardFallbacks changes
-        let under extra e = guard (reached @ [ disarmed extra ]) e
+    /// What a walk of one node's expressions keeps: the subtrees it leaves as they are (changesUnder), and conditions as guards have them.
+    type private Walk =
+        { Changes: ScalarExpr -> bool
+          Disarmed: ScalarExpr -> ScalarExpr }
+
+    let private walk () = { Changes = changesUnder (); Disarmed = disarmedOnce (System.Collections.Generic.Dictionary<ScalarExpr, ScalarExpr>(HashIdentity.Reference)) }
+
+    /// `reached`: the conditions (outermost first) under which `expr` is evaluated. What `walk` says does not change stays the same object: a value read in several places stays one.
+    let rec private guard (walk: Walk) (reached: ScalarExpr list) (expr: ScalarExpr) : ScalarExpr =
+        let guard = guard walk
+        let guardFallbacks = guardFallbacks walk
+        let changes, disarmed = walk.Changes, walk.Disarmed
+        let under extra e = if changes e then guard (reached @ [ disarmed extra ]) e else e
         match expr with
         | _ when not (changes expr) -> expr
         | ScalarExpr.Function(fn, args, t) when isRaising fn && not args.IsEmpty ->
@@ -141,20 +161,20 @@ module RaisingGuards =
         | _ -> ScalarExprOps.mapChildren (guard reached) expr
 
     /// Each argument after the first is evaluated only where every earlier one is null.
-    and private guardFallbacks (changes: ScalarExpr -> bool) (reached: ScalarExpr list) (exprs: ScalarExpr list) : ScalarExpr list =
-        let guard = guard changes
+    and private guardFallbacks (walk: Walk) (reached: ScalarExpr list) (exprs: ScalarExpr list) : ScalarExpr list =
+        let guard = guard walk
         let folded, _ =
             exprs
             |> List.fold
                 (fun (acc, earlier) e ->
                     let e = guard (reached @ earlier) e
-                    e :: acc, earlier @ [ ScalarExpr.Unary(UnaryOp.IsNull, disarmed e) ])
+                    e :: acc, earlier @ [ ScalarExpr.Unary(UnaryOp.IsNull, walk.Disarmed e) ])
                 ([], [])
         List.rev folded
 
     /// Every expression of the plan (subqueries' plans included) with its raising nodes guarded.
     and ofPlan (plan: LogicalPlan) : LogicalPlan =
-        plan |> LogicalPlanOps.sharedOnce (fun ofPlan plan -> plan |> LogicalPlanOps.mapInputs ofPlan |> LogicalPlanOps.mapExpressions (guard (changesUnder ()) []))
+        plan |> LogicalPlanOps.sharedOnce (fun ofPlan plan -> plan |> LogicalPlanOps.mapInputs ofPlan |> LogicalPlanOps.mapExpressions (guard (walk ()) []))
 
     /// The expression with its raising nodes guarded.
-    let ofExpr (expr: ScalarExpr) : ScalarExpr = guard (changesUnder ()) [] expr
+    let ofExpr (expr: ScalarExpr) : ScalarExpr = guard (walk ()) [] expr

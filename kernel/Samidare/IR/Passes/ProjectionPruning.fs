@@ -66,7 +66,7 @@ module internal ProjectionPruning =
             if isIdentity && inSchema.Fields.Length > 0 then
                 prunedInput
             else
-                LogicalPlan.Project(prunedInput, projs)
+                if obj.ReferenceEquals(prunedInput, input) then plan else LogicalPlan.Project(prunedInput, projs)
 
         // 3. Empty WithColumns Elimination
         | LogicalPlan.WithColumns(input, []) ->

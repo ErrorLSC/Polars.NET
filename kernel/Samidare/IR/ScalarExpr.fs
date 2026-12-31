@@ -485,10 +485,7 @@ module ScalarExprOps =
     let rec containsCallback (expr: ScalarExpr) : bool =
         (match expr with ScalarExpr.Udf _ | ScalarExpr.Function((ScalarFunction.RandomUuid _ | ScalarFunction.RandomNumber _), _, _) -> true | _ -> false) || children expr |> List.exists containsCallback
 
-    /// Rebuilds an expression with each immediate sub-expression (those `children` lists) mapped; a subquery's plan is
-    /// kept.
-    let mapChildren (f: ScalarExpr -> ScalarExpr) (expr: ScalarExpr) : ScalarExpr =
-        Depth.check ()
+    let private mapEach (f: ScalarExpr -> ScalarExpr) (expr: ScalarExpr) : ScalarExpr =
         let orders (os: SortOrder list) = os |> List.map (fun o -> { o with Expr = f o.Expr })
         match expr with
         | ScalarExpr.Column _
@@ -513,6 +510,25 @@ module ScalarExprOps =
         | ScalarExpr.Udf(name, args, t, invoker) -> ScalarExpr.Udf(name, List.map f args, t, invoker)
         | ScalarExpr.InList(e, source, negated, nullsEqual) -> ScalarExpr.InList(f e, source, negated, nullsEqual)
         | ScalarExpr.EnumConvert(conversion, e, mapping) -> ScalarExpr.EnumConvert(conversion, f e, mapping)
+
+    /// Rebuilds an expression with each immediate sub-expression (those `children` lists) mapped; a subquery's plan is
+    /// kept. The expression itself where `f` gives back each as it is.
+    let mapChildren (f: ScalarExpr -> ScalarExpr) (expr: ScalarExpr) : ScalarExpr =
+        Depth.check ()
+        match expr with
+        | ScalarExpr.Column _
+        | ScalarExpr.Literal _
+        | ScalarExpr.OuterColumn _ -> expr
+        | _ ->
+            let changed = ref false
+            let mapped =
+                mapEach
+                    (fun e ->
+                        let made = f e
+                        if not (obj.ReferenceEquals(made, e)) then changed.Value <- true
+                        made)
+                    expr
+            if changed.Value then mapped else expr
 
     /// Whether a key of a `MapOf` can never be null: a literal that is not null, as it is or under strict casts (which
     /// fail themselves where they give no value).

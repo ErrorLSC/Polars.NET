@@ -39,6 +39,9 @@ module internal RepeatedSubplans =
             | ScalarExpr.Binary(op, _, _) -> 2 + hash op
             | ScalarExpr.Function(fn, _, _) -> 3 + hash fn
             | ScalarExpr.Aggregation(kind, _, _) -> 4 + hash kind
+            | ScalarExpr.InList(_, InListSource.Literals values, _, _) -> 6 + hash values
+            | ScalarExpr.Cast(_, target, _) -> 7 + hash target
+            | ScalarExpr.Udf(name, _, _, _) -> 8 + hash name
             | _ -> 5
         ScalarExprOps.children (withoutAlias expr) |> List.fold (fun shape child -> shape * 31 + shapeOfValue (withoutAlias child)) own
 

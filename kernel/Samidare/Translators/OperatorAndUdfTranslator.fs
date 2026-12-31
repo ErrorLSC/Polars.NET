@@ -81,20 +81,20 @@ module internal OperatorAndUdfTranslator =
 
     /// Translates with `guard` in effect: a UDF translated by `translate` in context `ctx` runs only on rows where
     /// the guard is true, as C# evaluates the right of `&&` / `||`, a `?:` branch and the right of `??` only when
-    /// reached. A guard that aggregates or reads a window is not usable row by row and is not added.
+    /// reached. (Whether it can be, currentUdfGuard says: of a long chain of conditions each is the guard of the next one, and few queries call a UDF.)
     let internal withUdfGuard (ctx: TranslationContext) (guard: ScalarExpr) (translate: unit -> 'T) : 'T =
         match CompilationScope.TryCurrent with
-        | Some scope when not (ScalarExprOps.containsAggregation guard || ScalarExprOps.containsWindow guard) ->
+        | Some scope ->
             let saved = scope.UdfGuards
             scope.UdfGuards <- (box ctx, guard) :: saved
             try translate () finally scope.UdfGuards <- saved
         | _ -> translate ()
 
-    /// The conjunction of the guards in effect for context `ctx`, if any.
+    /// The conjunction of the guards in effect for context `ctx`, if any: but for one that aggregates or reads a window, which is not usable row by row.
     let private currentUdfGuard (ctx: TranslationContext) : ScalarExpr option =
         let guards =
             match CompilationScope.TryCurrent with
-            | Some scope -> scope.UdfGuards |> List.filter (fun (c, _) -> Object.Equals(c, box ctx)) |> List.map snd |> List.rev
+            | Some scope -> scope.UdfGuards |> List.filter (fun (c, _) -> Object.Equals(c, box ctx)) |> List.map snd |> List.filter (fun guard -> not (ScalarExprOps.containsAggregation guard || ScalarExprOps.containsWindow guard)) |> List.rev
             | None -> []
         match guards with
         | [] -> None
@@ -516,18 +516,26 @@ module internal OperatorAndUdfTranslator =
             // A predicate for a file reader is compiled without a query around it.
             || CompilationScope.TryCurrent |> Option.exists (fun scope -> scope.Backend.IsEngineType m.DeclaringType)
 
+    /// Whether an assembly is one of .NET or of F#, by its name; asked of every call in every query, and the name is made anew each time.
+    let private areOfDotNet = System.Runtime.CompilerServices.ConditionalWeakTable<System.Reflection.Assembly, obj>()
+
+    let internal isOfDotNet (assembly: System.Reflection.Assembly) : bool =
+        areOfDotNet.GetValue(assembly, fun assembly ->
+            let name = assembly.GetName().Name
+            box (name = "System"
+                 || name = "mscorlib"
+                 || name = "netstandard"
+                 || name = "FSharp.Core"
+                 || name.StartsWith("System.", StringComparison.Ordinal)
+                 || name.StartsWith("Microsoft.VisualBasic", StringComparison.Ordinal)))
+        |> unbox
+
     /// Whether a method is the user's, or of a library of theirs: it is called, whatever its name. A method is known by its
     /// name (Sum, First, Rank, ...) only where .NET, F# or the engine declares it.
     let internal isUsersMethod (m: MethodInfo) : bool =
         not (isNull m.DeclaringType)
         && not (isEngineMethod m)
-        && (let assembly = m.DeclaringType.Assembly.GetName().Name
-            not (assembly = "System"
-                 || assembly = "mscorlib"
-                 || assembly = "netstandard"
-                 || assembly = "FSharp.Core"
-                 || assembly.StartsWith("System.", StringComparison.Ordinal)
-                 || assembly.StartsWith("Microsoft.VisualBasic", StringComparison.Ordinal)))
+        && not (isOfDotNet m.DeclaringType.Assembly)
 
     /// Checks whether a method is an internal LINQ query operator or engine method
     let internal isInternalOrLinqMethod (m: MethodInfo) : bool =

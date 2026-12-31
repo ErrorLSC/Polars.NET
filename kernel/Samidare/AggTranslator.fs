@@ -82,56 +82,60 @@ module AggTranslator =
     let private isNotSeqModule (m: MethodInfo) = m.DeclaringType.Name <> "SeqModule"
 
     /// Active pattern extracting intermediate transformation chains on the group source `g`.
+    /// (The source of a step is read once, whatever the step: read again for each of those it might be, it would cost their number to the power of the steps.)
     let rec private (|GroupSeqChain|_|) (groupParamName: string) (expr: Expression) : GroupSeq option =
         match unwrap expr with
         | null -> None
         | :? ParameterExpression as p when p.Name = groupParamName -> Some Root
-        | MethodCall(m, _, _) when OperatorAndUdfTranslator.isUsersMethod m -> None
-        | MethodCall(m, null, [ GroupSeqChain groupParamName s; ElementLambda selector ]) when m.Name = "Select" ->
-            Some(Select(s, selector))
-        | MethodCall(m, null, [ GroupSeqChain groupParamName s; ElementLambda predicate ]) when m.Name = "Where" ->
-            Some(Where(s, predicate))
-        | MethodCall(m, null, GroupSeqChain groupParamName s :: CleanLambda keySelector :: _) when m.Name = "OrderBy" ->
-            Some(OrderBy(s, keySelector, false))
-        | MethodCall(m, null, GroupSeqChain groupParamName s :: CleanLambda keySelector :: _) when m.Name = "OrderByDescending" ->
-            Some(OrderBy(s, keySelector, true))
-        | MethodCall(m, null, GroupSeqChain groupParamName s :: CleanLambda keySelector :: _) when m.Name = "ThenBy" ->
-            Some(ThenBy(s, keySelector, false))
-        | MethodCall(m, null, GroupSeqChain groupParamName s :: CleanLambda keySelector :: _) when m.Name = "ThenByDescending" ->
-            Some(ThenBy(s, keySelector, true))
-        | MethodCall(m, null, [ GroupSeqChain groupParamName s ]) when m.Name = "Order" ->
-            Some(OrderBySelf(s, false, m.GetGenericArguments().[0]))
-        | MethodCall(m, null, [ GroupSeqChain groupParamName s ]) when m.Name = "OrderDescending" ->
-            Some(OrderBySelf(s, true, m.GetGenericArguments().[0]))
-        | MethodCall(m, null, [ GroupSeqChain groupParamName s; RangeValue range ]) when m.Name = "Take" ->
+        | MethodCall(m, null, (_ :: rest as args)) when isGroupStep m && not (OperatorAndUdfTranslator.isUsersMethod m) ->
+            match args.Head with
+            | GroupSeqChain groupParamName s -> stepOf m s rest
+            | _ -> None
+        | _ -> None
+
+    /// Whether a method may be a step over a sequence, by its name.
+    and private isGroupStep (m: MethodInfo) =
+        match m.Name with
+        | "Select" | "Where" | "OrderBy" | "OrderByDescending" | "ThenBy" | "ThenByDescending" | "Order" | "OrderDescending" | "Take" | "Skip" | "TakeLast"
+        | "SkipLast" | "Reverse" | "Distinct" | "DistinctBy" | "AsEnumerable" | "SelectMany" -> true
+        | _ -> isListing m
+
+    /// The step a method called on `s` with `arguments` is.
+    and private stepOf (m: MethodInfo) (s: GroupSeq) (arguments: Expression list) : GroupSeq option =
+        match m.Name, arguments with
+        | "Select", [ ElementLambda selector ] -> Some(Select(s, selector))
+        | "Where", [ ElementLambda predicate ] -> Some(Where(s, predicate))
+        | "OrderBy", CleanLambda keySelector :: _ -> Some(OrderBy(s, keySelector, false))
+        | "OrderByDescending", CleanLambda keySelector :: _ -> Some(OrderBy(s, keySelector, true))
+        | "ThenBy", CleanLambda keySelector :: _ -> Some(ThenBy(s, keySelector, false))
+        | "ThenByDescending", CleanLambda keySelector :: _ -> Some(ThenBy(s, keySelector, true))
+        | "Order", [] -> Some(OrderBySelf(s, false, m.GetGenericArguments().[0]))
+        | "OrderDescending", [] -> Some(OrderBySelf(s, true, m.GetGenericArguments().[0]))
+        | "Take", [ RangeValue range ] ->
             match RangeValue.tryFromStart range with
             | Some(first, count) ->
                 let fromFirst = Skip(s, Expression.Constant first)
                 Some(match count with Some count -> Take(fromFirst, Expression.Constant count) | None -> fromFirst)
             | None -> None
-        | MethodCall(m, null, [ GroupSeqChain groupParamName s; countExpr ]) when m.Name = "Take" && countExpr.Type = typeof<int> ->
-            Some(Take(s, countExpr))
-        | MethodCall(m, null, [ GroupSeqChain groupParamName s; countExpr ]) when m.Name = "Skip" ->
-            Some(Skip(s, countExpr))
-        | MethodCall(m, null, [ GroupSeqChain groupParamName s; countExpr ]) when m.Name = "TakeLast" -> Some(TakeLast(s, countExpr))
-        | MethodCall(m, null, [ GroupSeqChain groupParamName s; countExpr ]) when m.Name = "SkipLast" -> Some(Reversed(Skip(Reversed s, countExpr)))
-        | MethodCall(m, null, [ GroupSeqChain groupParamName s ]) when m.Name = "Reverse" && isNotSeqModule m -> Some(Reversed s)
+        | "Take", [ countExpr ] when countExpr.Type = typeof<int> -> Some(Take(s, countExpr))
+        | "Skip", [ countExpr ] -> Some(Skip(s, countExpr))
+        | "TakeLast", [ countExpr ] -> Some(TakeLast(s, countExpr))
+        | "SkipLast", [ countExpr ] -> Some(Reversed(Skip(Reversed s, countExpr)))
+        | "Reverse", [] when isNotSeqModule m -> Some(Reversed s)
         // Not F#'s Seq.distinct, which is rewritten to LINQ's where the two agree (FSharpAst.tryAsLinqMethod).
-        | MethodCall(m, null, [ GroupSeqChain groupParamName s ]) when m.Name = "Distinct" && isNotSeqModule m ->
-            Some(Distinct s)
-        | MethodCall(m, null, [ GroupSeqChain groupParamName s; CleanLambda keySelector ]) when m.Name = "DistinctBy" ->
-            Some(DistinctBy(s, keySelector))
-        | MethodCall(m, null, [ GroupSeqChain groupParamName s ]) when m.Name = "AsEnumerable" -> Some s
+        | "Distinct", [] when isNotSeqModule m -> Some(Distinct s)
+        | "DistinctBy", [ CleanLambda keySelector ] -> Some(DistinctBy(s, keySelector))
+        | "AsEnumerable", [] -> Some s
         // A collection of single values each element holds (not a string's characters; a byte[]'s bytes). One that does
         // not translate to a list is computed of the elements, as before.
-        | MethodCall(m, null, [ GroupSeqChain groupParamName s; ElementLambda selector ]) when
-            m.Name = "SelectMany" && m.DeclaringType = typeof<System.Linq.Enumerable>
+        | "SelectMany", [ ElementLambda selector ] when
+            m.DeclaringType = typeof<System.Linq.Enumerable>
             && (let element = ClrTypeHelper.TryGetEnumerableElementType selector.Body.Type
                 selector.Body.Type <> typeof<string>
                 && not (isNull element) && ClrTypeHelper.IsScalarType element)
             ->
             Some(SelectMany(s, selector))
-        | MethodCall(m, null, [ GroupSeqChain groupParamName s ]) when isListing m -> Some s
+        | _, [] when isListing m -> Some s
         | _ -> None
 
     /// Whether a sequence holds an element at least for every element of the group: a group has one at least, so it is never empty.

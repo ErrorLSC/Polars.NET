@@ -110,8 +110,9 @@ module internal PartialEvaluator =
         match tryFastEvaluate expr with
         | Some value -> value
         | None ->
+            // Interpreted: it is run once, and code made for it would cost some hundred times what running it does, at every run of the query.
             let boxed = Expression.Convert(expr, typeof<obj>)
-            Expression.Lambda<Func<obj>>(boxed).Compile().Invoke()
+            Expression.Lambda<Func<obj>>(boxed).Compile(preferInterpretation = true).Invoke()
 
     /// Evaluates expressions that resolve to values (e.g. closures, captured variables, local props, parameterless methods)
     let rec internal tryEvaluate (expr: Expression) : obj option =

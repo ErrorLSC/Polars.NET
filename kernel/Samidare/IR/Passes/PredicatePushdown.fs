@@ -32,15 +32,11 @@ module internal PredicatePushdown =
     /// `(k = 1 AND sum > 0) OR k = 2` implies `k = 1 OR k = 2`. None when a branch of an OR has no part over them.
     let rec private impliedOn (allowed: Set<string>) (pred: ScalarExpr) : ScalarExpr option =
         match pred with
-        | ScalarExpr.Binary(BinaryOp.Or, left, right) ->
-            let rec disjuncts (e: ScalarExpr) =
-                match e with
-                | ScalarExpr.Binary(BinaryOp.Or, l, r) -> disjuncts l @ disjuncts r
-                | other -> [ other ]
-            match impliedOn allowed left, impliedOn allowed right with
-            | Some l, Some r ->
-                disjuncts l @ disjuncts r |> List.distinct |> List.reduce (fun a b -> ScalarExpr.Binary(BinaryOp.Or, a, b)) |> Some
-            | _ -> None
+        | ScalarExpr.Binary(BinaryOp.Or, _, _) ->
+            // (All branches at once: taken two and two, those of each would be told apart again at every OR above them.)
+            let branches = FilterShapes.disjuncts pred |> List.map (impliedOn allowed)
+            if branches |> List.contains None then None
+            else branches |> List.collect (Option.get >> FilterShapes.disjuncts) |> List.distinct |> List.reduce (fun a b -> ScalarExpr.Binary(BinaryOp.Or, a, b)) |> Some
         | ScalarExpr.Binary(BinaryOp.And, left, right) ->
             match impliedOn allowed left, impliedOn allowed right with
             | Some l, Some r -> Some(ScalarExpr.Binary(BinaryOp.And, l, r))
@@ -266,13 +262,17 @@ module internal PredicatePushdown =
         | LogicalPlan.Join(left, right, lOn, rOn, how, suffix, coalesce, nullEq, joinOrdered) when not how.IsFull ->
             let leftCols = (SchemaInference.inferPlanSchema left).ColumnNames |> Set.ofList
             let rightCols = (SchemaInference.inferPlanSchema right).ColumnNames |> Set.ofList
+            let ofRightAlone = lazy (Set.difference rightCols leftCols)
+            let isInner = how.IsInner || how.IsCross
             ValueSome(struct (
                 (fun pred ->
                     let refCols = ScalarExprOps.collectColumns pred
                     if refCols.IsEmpty then Way.Asked
                     elif Set.isSubset refCols leftCols then Way.Into(0, pred)
-                    elif (how.IsInner || how.IsCross) && Set.isSubset refCols rightCols && (Set.intersect refCols leftCols).IsEmpty then Way.Into(1, pred)
-                    else Way.Asked),
+                    elif isInner && Set.isSubset refCols rightCols && (Set.intersect refCols leftCols).IsEmpty then Way.Into(1, pred)
+                    // One over both sides stays above; what it implies of one goes on into that.
+                    elif (impliedOn leftCols pred).IsSome || isInner && (impliedOn ofRightAlone.Value pred).IsSome then Way.Asked
+                    else Way.Above),
                 (fun push into ->
                     let l, r = push into.[0] left, push into.[1] right
                     if obj.ReferenceEquals(l, left) && obj.ReferenceEquals(r, right) then plan

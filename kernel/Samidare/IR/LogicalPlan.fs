@@ -123,8 +123,14 @@ module internal LogicalPlanOps =
     /// Stands for a node's inputs where the node alone is looked at.
     let placeholder = LogicalPlan.Empty LogicalSchema.Empty
 
-    /// Transforms all scalar expressions embedded in the current logical plan node (non-recursively).
-    let mapExpressions (f: ScalarExpr -> ScalarExpr) (plan: LogicalPlan) : LogicalPlan =
+    /// What a pass made of a node: the node itself where that is the same over the same inputs (the same objects), whose schema, known already, is then that of every node above it too.
+    let kept (plan: LogicalPlan) (made: LogicalPlan) : LogicalPlan =
+        if obj.ReferenceEquals(plan, made) then plan
+        else
+            let inputs, others = getInputs plan, getInputs made
+            if inputs.Length = others.Length && List.forall2 (fun (a: LogicalPlan) (b: LogicalPlan) -> obj.ReferenceEquals(a, b)) inputs others && plan = made then plan else made
+
+    let private mapEach (f: ScalarExpr -> ScalarExpr) (plan: LogicalPlan) : LogicalPlan =
         match plan with
         | LogicalPlan.Scan _
         | LogicalPlan.Empty _ -> plan
@@ -184,6 +190,16 @@ module internal LogicalPlanOps =
         | LogicalPlan.SkipLast _
         | LogicalPlan.Shared _
         | LogicalPlan.HorizontalConcat _ -> plan
+
+    /// Transforms all scalar expressions embedded in the current logical plan node (non-recursively); the node itself where `f` gives back each as it is.
+    let mapExpressions (f: ScalarExpr -> ScalarExpr) (plan: LogicalPlan) : LogicalPlan =
+        let changed = ref false
+        let f (e: ScalarExpr) =
+            let made = f e
+            if not (obj.ReferenceEquals(made, e)) then changed.Value <- true
+            made
+        let mapped = mapEach f plan
+        if changed.Value then mapped else plan
 
     // =========================================================================
     // 2. Tree Folding & Transformation

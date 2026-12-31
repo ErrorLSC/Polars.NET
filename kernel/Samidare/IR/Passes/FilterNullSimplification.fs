@@ -37,5 +37,5 @@ module internal FilterNullSimplification =
     let apply: LogicalPlan -> LogicalPlan =
         LogicalPlanOps.sharedOnce (fun apply plan ->
             match plan with
-            | LogicalPlan.Filter(input, pred) -> LogicalPlan.Filter(apply input, simplifyPredicate pred)
+            | LogicalPlan.Filter(input, pred) -> LogicalPlanOps.kept plan (LogicalPlan.Filter(apply input, simplifyPredicate pred))
             | other -> LogicalPlanOps.mapInputs apply other)

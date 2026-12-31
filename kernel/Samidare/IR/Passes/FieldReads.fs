@@ -51,7 +51,11 @@ module internal FieldReads =
     let private merge (a: Map<string, Read * bool>) (b: Map<string, Read * bool>) =
         Map.fold (fun all column (read, isBehind) -> all |> Map.change column (function Some(known, wasBehind) -> Some(both known read, wasBehind || isBehind) | None -> Some(read, isBehind))) a b
 
-    let private mergeAll (reads: Map<string, Read * bool> list) = List.fold merge Map.empty reads
+    /// (The others into the first one: of a long chain of conditions that has the columns of all but the last.)
+    let private mergeAll (reads: Map<string, Read * bool> list) =
+        match reads with
+        | [] -> Map.empty
+        | first :: rest -> List.fold merge first rest
 
     let private behind (reads: Map<string, Read * bool>) = reads |> Map.map (fun _ (read, _) -> read, true)
 

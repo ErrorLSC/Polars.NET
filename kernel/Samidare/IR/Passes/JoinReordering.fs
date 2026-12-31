@@ -751,52 +751,50 @@ module internal JoinReordering =
                         ends |> Array.iteri (fun i own -> for struct (other, rows, domain, key) in own do reached.[other].Add(struct (i, rows, domain, key)))
                         reached
 
-                    /// The estimated rows of joining `current` rows with relation `i` through its edges to `joined`, of which it has some.
-                    let joinedRows (current: float) (joined: HashSet<int>) (i: int) =
-                        // One key counts once, however many equal columns it meets.
-                        let perKey = Dictionary<int, float>()
-                        let mutable matching = infinity
-                        for struct (other, rows, domain, key) in ends.[i] do
-                            if joined.Contains other then
-                                matching <- min matching rows
-                                perKey.[key] <-
-                                    match perKey.TryGetValue key with
-                                    | true, known -> min known domain
-                                    | _ -> domain
-                        // Several have as many values together as the larger of two tables holds rows, at most, and as any
-                        // one at least.
-                        let mostKeys =
-                            if perKey.Count = 1 then
-                                infinity
-                            else
-                                let holders =
-                                    ends.[i]
-                                    |> Seq.filter (fun (struct (other, _, _, _)) -> joined.Contains other)
-                                    |> Seq.groupBy (fun (struct (other, _, _, _)) -> other)
-                                    |> Seq.filter (fun (_, own) -> (own |> Seq.distinctBy (fun (struct (_, _, _, key)) -> key) |> Seq.length) = perKey.Count)
-                                    |> Seq.map (fun (other, _) -> max (tableRows i) (tableRows other))
-                                    |> List.ofSeq
-                                if holders.IsEmpty then tableRows i else List.min holders
-                        let denominator = max (Seq.max perKey.Values) (min mostKeys (Seq.fold (*) 1.0 perKey.Values))
-                        // Only the rows whose key can match take part: an unfiltered wide dimension does not fan out.
-                        let taking = min (rows i) matching
-                        max 1.0 (current * taking / max 1.0 denominator)
+                    /// How many keys (by class) two relations are joined by.
+                    let keysBetween =
+                        let count = Array2D.zeroCreate<int> n n
+                        ends |> Array.iteri (fun i own ->
+                            for other, keys in own |> Seq.map (fun (struct (other, _, _, key)) -> other, key) |> Seq.distinct |> Seq.countBy fst do
+                                count.[i, other] <- keys)
+                        count
 
                     /// The greedy order from one starting relation with its cost, the sum of its intermediate
                     /// results; None when some relation cannot be reached.
                     let greedyFrom (start: int) =
                         let joined = HashSet<int>([ start ])
-                        // What `joinedRows` finds of each relation where all its edges to the joined ones are of one key (its number; -1: it has none,
-                        // -2: of several), kept as they are joined: read anew for every relation at every step it would be the work of n^4.
-                        let keyOf = Array.create n -1
+                        // What is known of each relation's edges to the joined ones, kept as they are joined: read anew for every relation at every step it would be the work of n^4.
+                        // The rows of it whose key can match; of each key the fewest values (one key counts once, however many equal columns it meets); and of the joined ones that it
+                        // has all of these keys with, the fewest rows such a pair has at most.
                         let matching = Array.create n infinity
-                        let domain = Array.create n infinity
+                        let domains = Array.init n (fun _ -> Dictionary<int, float>())
+                        let holders = Array.create n infinity
                         let meet (relation: int) =
                             for struct (other, rows, values, key) in reached.[relation] do
                                 matching.[other] <- min matching.[other] rows
-                                domain.[other] <- min domain.[other] values
-                                keyOf.[other] <- if keyOf.[other] = -1 || keyOf.[other] = key then key else -2
+                                let known = domains.[other]
+                                match known.TryGetValue key with
+                                | true, least -> known.[key] <- min least values
+                                | _ ->
+                                    known.[key] <- values
+                                    holders.[other] <- infinity // of one key fewer
+                            for other in 0 .. n - 1 do
+                                if keysBetween.[other, relation] > 0 && keysBetween.[other, relation] = domains.[other].Count then
+                                    holders.[other] <- min holders.[other] (max (tableRows other) (tableRows relation))
                         meet start
+                        /// The estimated rows of joining `current` rows with relation `i` through its edges to the joined ones, of which it has some.
+                        let joinedRows (current: float) (i: int) =
+                            let mutable most = 0.0
+                            let mutable all = 1.0
+                            for values in domains.[i].Values do
+                                most <- max most values
+                                all <- all * values
+                            // Several have as many values together as the larger of two tables holds rows, at most, and as any
+                            // one at least.
+                            let mostKeys = if domains.[i].Count = 1 then infinity elif Double.IsInfinity holders.[i] then tableRows i else holders.[i]
+                            let denominator = max most (min mostKeys all)
+                            // Only the rows whose key can match take part: an unfiltered wide dimension does not fan out.
+                            max 1.0 (current * min (rows i) matching.[i] / max 1.0 denominator)
                         let order = ResizeArray [ start ]
                         let mutable current = rows start
                         let mutable cost = 0.0
@@ -806,10 +804,8 @@ module internal JoinReordering =
                             let mutable next = -1
                             let mutable fewest = infinity
                             for i in 0 .. n - 1 do
-                                if keyOf.[i] <> -1 && not (joined.Contains i) then
-                                    let result =
-                                        if keyOf.[i] = -2 then joinedRows current joined i
-                                        else max 1.0 (current * min (rows i) matching.[i] / max 1.0 domain.[i])
+                                if domains.[i].Count > 0 && not (joined.Contains i) then
+                                    let result = joinedRows current i
                                     if next < 0 || result < fewest || result = fewest && rows i < rows next then
                                         next <- i
                                         fewest <- result
