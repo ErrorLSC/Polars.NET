@@ -281,7 +281,7 @@ public static class ArrowTypeResolver
             TimestampType ts => string.IsNullOrEmpty(ts.Timezone) ? typeof(DateTime) : typeof(DateTimeOffset),
             Date32Type => typeof(DateOnly),
             Date64Type => typeof(DateTime),
-            Time64Type => typeof(TimeOnly),
+            Time32Type or Time64Type => typeof(TimeOnly),
             DurationType => typeof(TimeSpan),
             BinaryType => typeof(byte[]),
             LargeBinaryType => typeof(byte[]),

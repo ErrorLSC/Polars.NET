@@ -25,6 +25,7 @@ a validity bitmap or a constant column of your own, and before calling an Apache
 | A growable, 64-byte aligned native buffer handed over without copying | `NativeGrowBuffer` (`Append`, `Reserve`, `EnsureAdditional`, `Detach`) |
 | A column holding one value on every row (a file's path, a partition's value) | `ConstantArrays` (`String`, `Of`, `Repeat`) |
 | Small runs of rows of many batches gathered into batches of a useful size | `ArrowBatchAppender` (`TryAppend`, `Take`) |
+| Batches to be kept in memory: small ones put together, those that hold far more memory than their rows need copied | `BatchCollector` (`Add`, `Take`) |
 | The allocator for an Apache.Arrow builder's `Build` | `PooledArrowAllocator.Instance` (`Adopt`: a pool block filled already) |
 
 ## Column builders

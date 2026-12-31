@@ -238,24 +238,27 @@ internal static class ArrowSizes
     public static long RetainedBytes(IEnumerable<RecordBatch> batches)
     {
         var seen = new RetainedBuffers();
-        foreach (RecordBatch batch in batches)
-        {
-            for (int c = 0; c < batch.ColumnCount; c++) seen.Add(batch.Column(c).Data);
-        }
+        foreach (RecordBatch batch in batches) seen.Add(batch);
         return seen.Bytes;
     }
 
     /// <inheritdoc cref="RetainedBytes(IEnumerable{RecordBatch})"/>
     public static long RetainedBytes(RecordBatch batch) => RetainedBytes([batch]);
 
-    private sealed class RetainedBuffers
+    /// <summary>The memory batches keep alive, as <see cref="RetainedBytes(IEnumerable{RecordBatch})"/> counts it, batch by batch as they come.</summary>
+    internal sealed class RetainedBuffers
     {
-        private readonly Dictionary<object, long> _arrays = new(ReferenceEqualityComparer.Instance);
+        private readonly HashSet<object> _arrays = new(ReferenceEqualityComparer.Instance);
         private readonly Dictionary<nint, long> _addresses = [];
 
-        public long Bytes => _arrays.Values.Sum() + _addresses.Values.Sum();
+        public long Bytes { get; private set; }
 
-        public void Add(ArrayData data)
+        public void Add(RecordBatch batch)
+        {
+            for (int c = 0; c < batch.ColumnCount; c++) Add(batch.Column(c).Data);
+        }
+
+        private void Add(ArrayData data)
         {
             foreach (ArrowBuffer buffer in data.Buffers ?? []) Add(buffer.Memory);
             foreach (ArrayData child in data.Children ?? []) Add(child);
@@ -267,11 +270,14 @@ internal static class ArrowSizes
             if (memory.IsEmpty) return;
             if (MemoryMarshal.TryGetArray(memory, out ArraySegment<byte> segment))
             {
-                _arrays[segment.Array!] = segment.Array!.Length;
+                if (_arrays.Add(segment.Array!)) Bytes += segment.Array!.Length;
                 return;
             }
             nint address = (nint)Unsafe.AsPointer(ref MemoryMarshal.GetReference(memory.Span));
-            _addresses[address] = Math.Max(_addresses.GetValueOrDefault(address), memory.Length);
+            long before = _addresses.GetValueOrDefault(address);
+            if (memory.Length <= before) return;
+            _addresses[address] = memory.Length;
+            Bytes += memory.Length - before;
         }
     }
 

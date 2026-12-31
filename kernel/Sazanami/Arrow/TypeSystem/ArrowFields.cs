@@ -9,6 +9,9 @@ internal static class ArrowFields
     /// <summary><paramref name="field"/> with <paramref name="type"/>, its name, nullability and metadata kept.</summary>
     public static Field Retyped(Field field, IArrowType type) => new(field.Name, type, field.IsNullable, field.Metadata);
 
+    /// <summary><paramref name="field"/> named <paramref name="name"/>.</summary>
+    public static Field Renamed(Field field, string name) => new(name, field.DataType, field.IsNullable, field.Metadata);
+
     /// <summary>
     /// <paramref name="field"/> with <paramref name="type"/> and the metadata entry <paramref name="key"/> set to
     /// <paramref name="value"/> (a mark: empty by default), its other metadata kept.
