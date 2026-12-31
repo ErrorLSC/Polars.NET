@@ -57,7 +57,22 @@ internal sealed unsafe class RecordBuffer<[DynamicallyAccessedMembers(Dynamicall
         }
     }
 
-    public override void Load(in ColumnBlock block, ReadOnlySpan<ulong> rows, int length, BlockScratch scratch) => throw new NotSupportedException($"{typeof(T)} is read as an item of a list alone.");
+    /// <summary>Few of a block's rows, those partitions begin with: the states of a method that goes from row to row.</summary>
+    public override void Load(in ColumnBlock block, ReadOnlySpan<ulong> rows, int length, BlockScratch scratch)
+    {
+        Begin(length, scratch);
+        int* wanted = scratch.RentPointer<int>(length); // as many are written as are read
+        int count = 0;
+        for (int row = Masks.NextSet(rows, 0, length); row < length; row = Masks.NextSet(rows, row + 1, length)) wanted[count++] = row;
+        if (count == 0) return;
+        OpenItems(BlockKernels.Take(block, wanted, count, nullRows: false, scratch), default, count, scratch);
+        T value = default!;
+        for (int i = 0; i < count; i++)
+        {
+            Copy(i, new Span<T>(ref value));
+            Column.Set(wanted[i], value);
+        }
+    }
 
     public override void OpenItems(in ColumnBlock items, ReadOnlySpan<ulong> wanted, int length, BlockScratch scratch)
     {

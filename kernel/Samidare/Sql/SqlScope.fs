@@ -14,6 +14,8 @@ type SqlFunctionParameter =
 [<NoEquality; NoComparison>]
 type SqlFunction =
     { Parameters: SqlFunctionParameter list
+      /// Whether it goes from row to row of a window with a state, its first parameter, and is called with OVER.
+      Scans: bool
       /// Its value and that one's type for arguments with theirs, which are the parameters' types, or other decimals; or why there is none for such, and what to do instead.
       Call: (ScalarExpr * LogicalType) list -> Result<ScalarExpr * LogicalType, string * string option> }
 

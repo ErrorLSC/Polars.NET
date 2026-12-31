@@ -42,6 +42,17 @@ internal static class UserCalls
         }
     }
 
+    /// <summary>What registers the step given to <c>Window.Scan(seed, step, ...)</c>, a method's name or another delegate; null for a lambda, which is compiled at run time.</summary>
+    public static IMethodSymbol? OfScan(InvocationExpressionSyntax scan, INamedTypeSymbol query, SemanticModel model, CancellationToken stop)
+    {
+        SeparatedSyntaxList<ArgumentSyntax> arguments = scan.ArgumentList.Arguments;
+        if ((arguments.FirstOrDefault(static a => a.NameColon?.Name.Identifier.ValueText == "step") ?? arguments.ElementAtOrDefault(1))?.Expression is not { } step || step is AnonymousFunctionExpressionSyntax) return null;
+        if (model.GetTypeInfo(step, stop).ConvertedType is not INamedTypeSymbol { DelegateInvokeMethod: { } invoke }) return null;
+        // (One the generated code cannot name is called through the delegate, which it may be able to.)
+        IMethodSymbol method = model.GetSymbolInfo(step, stop).Symbol is IMethodSymbol { IsStatic: true, MethodKind: MethodKind.Ordinary } named && IsWritten(named, query, model) ? named : invoke;
+        return IsScan(method) && IsWritten(method, query, model) && IsInTree(scan, model, stop) ? method : null;
+    }
+
     /// <summary>The method to be called of the function given to a catalog, <c>catalog.AddFunction("band", Planning.Band)</c>: the static method named, else the <c>Invoke</c> of the delegate it is made into.</summary>
     public static IMethodSymbol? OfFunction(InvocationExpressionSyntax add, INamedTypeSymbol query, SemanticModel model, CancellationToken stop)
     {
@@ -62,9 +73,12 @@ internal static class UserCalls
     private static bool IsWritten(IMethodSymbol method, INamedTypeSymbol query, SemanticModel model)
     {
         if (method.MethodKind is not (MethodKind.Ordinary or MethodKind.DelegateInvoke) || method.Parameters.Length == 0 && method.IsStatic || method.ContainingType is not { } declaring || !IsCalled(declaring, query)) return false;
-        if (method.Parameters.Any(static p => p.RefKind != RefKind.None || p.Type.IsRefLikeType || !IsValue(p.Type) && p.Type is not (INamedTypeSymbol or IArrayTypeSymbol)) || declaring.IsRefLikeType || !IsValue(method.ReturnType) && !IsRecord(method.ReturnType) && ItemOf(method.ReturnType) is null) return false;
+        if (method.Parameters.Skip(IsScan(method) ? 1 : 0).Any(static p => p.RefKind != RefKind.None || p.Type.IsRefLikeType || !IsValue(p.Type) && p.Type is not (INamedTypeSymbol or IArrayTypeSymbol)) || declaring.IsRefLikeType || !IsValue(method.ReturnType) && !IsRecord(method.ReturnType) && ItemOf(method.ReturnType) is null) return false;
         return model.Compilation.IsSymbolAccessibleWithin(method, model.Compilation.Assembly) && IsNamed(declaring, model.Compilation) && Signature(method).Append(method.ReturnType).All(t => IsNamed(t, model.Compilation));
     }
+
+    /// <summary>Whether a method goes from row to row with a state: its first parameter, by reference, a single value or a struct of those, as UserFunctions.IsScan and IsState know them.</summary>
+    private static bool IsScan(IMethodSymbol method) => method.Parameters is [{ RefKind: RefKind.Ref, Type: var state }, ..] && (IsValue(state) || state.IsValueType && IsRecord(state));
 
     private static ITypeSymbol[] Signature(IMethodSymbol method) => [.. method.TypeArguments, .. method.Parameters.Select(static p => p.Type)];
 
@@ -77,12 +91,32 @@ internal static class UserCalls
         ITypeSymbol[] given = [.. method.IsStatic ? [] : (ITypeSymbol[])[declaring], .. method.Parameters.Select(static p => p.Type)];
         string[] parameters = [.. given.Select(Name)];
         string on = method.IsStatic ? type : "_0[row]";
+        bool scans = IsScan(method);
+        int stateAt = scans ? method.IsStatic ? 0 : 1 : -1;
+        // (The state by reference, as the method's signature has it.)
+        string of = string.Join(", ", Signature(method).Select((t, i) => $"typeof({Name(t)}){(scans && i == method.TypeArguments.Length ? ".MakeByRefType()" : "")}"));
+        string values = string.Join(", ", given.Select((t, i) => i == stateAt ? Result(t) : Value(t)));
         string statements = $"""
-                    {Api}.UserFunctions.Register(typeof({type}), "{method.Name}", new global::System.Type[] {"{"} {string.Join(", ", Signature(method).Select(static t => $"typeof({Name(t)})"))} {"}"},
-                        {Api}.UserFunction.Of<Call, {result}>(new {Api}.UserValue[] {"{"} {string.Join(", ", given.Select(Value))} {"}"}, {Result(method.ReturnType)}));
+                    {Api}.UserFunctions.Register(typeof({type}), "{method.Name}", new global::System.Type[] {"{"} {of} {"}"},
+                        {Api}.UserFunction.{(scans ? "OfScan" : "Of")}<Call, {result}>(new {Api}.UserValue[] {"{"} {values} {"}"}, {Result(method.ReturnType)}{(scans ? $", {stateAt}" : "")}));
 
             """;
-        string call = $$"""
+        string call = scans ? $$"""
+                private struct Call : {{Api}}.IUserScan<{{result}}>
+                {
+            {{string.Concat(parameters.Select(static (p, i) => $"        private {Api}.UserColumn<{p}> _{i};\n"))}}        private {{parameters[stateAt]}} _state;
+
+                    public void Read({{Api}}.UserInputs inputs)
+                    {
+            {{string.Concat(parameters.Select(static (p, i) => $"            _{i} = inputs.Column<{p}>({i});\n"))}}        }
+
+                    public void Begin(int row) => _state = _{{stateAt}}[row];
+
+                    [global::System.Runtime.CompilerServices.MethodImpl(global::System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+                    public {{result}} Invoke(int row) => {{on}}.{{name}}{{arguments}}({{string.Join(", ", parameters.Select((_, i) => i == stateAt ? "ref _state" : $"_{i}[row]").Skip(method.IsStatic ? 0 : 1))}});
+                }
+
+            """ : $$"""
                 private readonly struct Call : {{Api}}.IUserCall<Call, {{result}}>
                 {
             {{string.Concat(parameters.Select(static (p, i) => $"        private readonly {Api}.UserColumn<{p}> _{i};\n"))}}
@@ -154,7 +188,7 @@ internal static class UserCalls
 
     /// <summary>The objects that values of a method called so are read into, or that it gives, which have code of their own as the rows of a query do.</summary>
     public static IEnumerable<ITypeSymbol> Records(IMethodSymbol called) =>
-        called.Parameters.Select(static p => ItemOf(p.Type)).Append(ItemOf(called.ReturnType) ?? called.ReturnType).OfType<ITypeSymbol>().Where(IsRecord);
+        called.Parameters.Select(static p => p.RefKind == RefKind.Ref ? p.Type : ItemOf(p.Type)).Append(ItemOf(called.ReturnType) ?? called.ReturnType).OfType<ITypeSymbol>().Where(IsRecord);
 
     private static ITypeSymbol? Core(ITypeSymbol type) => type is INamedTypeSymbol { OriginalDefinition.SpecialType: SpecialType.System_Nullable_T, TypeArguments: [var core] } ? core : null;
 

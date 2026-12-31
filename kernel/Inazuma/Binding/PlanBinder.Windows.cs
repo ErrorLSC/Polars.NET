@@ -45,7 +45,7 @@ internal sealed partial class PlanBinder
 
     /// <summary>Whether an expression reads rows other than its own.</summary>
     private static bool ReadsOtherRows(ScalarExpr e) =>
-        e is ScalarExpr.Window or ScalarExpr.Aggregation || e is ScalarExpr.Function { func: var f } && ScalarExprOps.isFrameFunction(f) || OfRow(e).Any(ReadsOtherRows);
+        e is ScalarExpr.Window or ScalarExpr.Aggregation or ScalarExpr.Udf { invoker.IsScan: true } || e is ScalarExpr.Function { func: var f } && ScalarExprOps.isFrameFunction(f) || OfRow(e).Any(ReadsOtherRows);
 
     /// <summary>
     /// The rows with a column for every function of other rows in <paramref name="expressions"/>, behind the columns there were, and the
@@ -115,6 +115,8 @@ internal sealed partial class PlanBinder
             case ScalarExpr.Function { func: var f } when ScalarExprOps.isFrameFunction(f):
                 // An aggregate over aggregates has no rows of its own to read.
                 if (ScalarExprOps.children(e).Any(HasAggregate)) return Refused();
+                return ScalarExprOps.children(e).Any(ReadsOtherRows) ? Mapped(e) : Function();
+            case ScalarExpr.Udf { invoker.IsScan: true }:
                 return ScalarExprOps.children(e).Any(ReadsOtherRows) ? Mapped(e) : Function();
             case var _ when ReadsRowsItsOwnWay(e):
                 return Refused();

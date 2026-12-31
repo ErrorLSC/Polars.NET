@@ -481,6 +481,10 @@ module internal OperatorAndUdfTranslator =
         | :? InvocationExpression as inv ->
             exprDependsOn paramPredicate inv.Expression || (inv.Arguments |> Seq.exists (exprDependsOn paramPredicate))
         | :? NewArrayExpression as a -> a.Expressions |> Seq.exists (exprDependsOn paramPredicate)
+        | :? NewExpression as n -> n.Arguments |> Seq.exists (exprDependsOn paramPredicate)
+        | :? MemberInitExpression as made ->
+            exprDependsOn paramPredicate made.NewExpression
+            || made.Bindings |> Seq.exists (function :? MemberAssignment as a -> exprDependsOn paramPredicate a.Expression | _ -> true)
         | :? LambdaExpression as l ->
             exprDependsOn paramPredicate l.Body
         | :? ConstantExpression -> false
@@ -637,6 +641,108 @@ module internal OperatorAndUdfTranslator =
         | None, null -> ScalarExprOps.tryEnumUnderlyingType t |> Option.bind LogicalTypes.tryOfClrType
         | None, item -> storedType item |> Option.map LogicalType.ListOf
 
+    /// What a method called gives, stored as `storedType` says, as the values of type `t`: enums, which leave it as their numbers, take their categories, so that an undefined value is an error.
+    let private ofStored (t: Type) (udf: ScalarExpr) : ScalarExpr =
+        let itemMapping =
+            match Kaminari.Sazanami.Data.Udf.UserFunctions.ItemOf t with
+            | null -> None
+            | item -> ScalarExprOps.tryEnumMapping item
+        match ScalarExprOps.tryEnumMapping t, itemMapping with
+        | Some mapping, _ -> ScalarExpr.EnumConvert(EnumConversion.FromValue, udf, mapping)
+        | None, Some mapping -> ScalarExpr.Function(ScalarFunction.ListEval, [ udf; ScalarExpr.EnumConvert(EnumConversion.FromValue, ScalarExpr.Column "", mapping) ], LogicalTypes.ListOfUnknown)
+        | None, None -> udf
+
+    /// `Window.Scan(seed, step, values...)`, over all rows until an Over gives it a window: the step a method with its state by reference (or any delegate of such a one), or a lambda from
+    /// a state to the next one, which reads the row itself. None where a value it reads does not translate.
+    let internal translateScan (eval: ScalarExprEvaluator) (ctx: TranslationContext) (args: Expression list) : ScalarExpr option =
+        let refuse (message: string) : 'T = raise (InvalidQueryArgumentException("step", message))
+        let seed, step, values = match args with seed :: step :: values -> seed, step, values | _ -> failwith "[Samidare Bug] A scan without a step."
+        // (Another state is refused by the engine, as that of a delegate: this one's type is seen here.)
+        if not (UserFunctions.IsState seed.Type) then
+            refuse $"The state of Window.Scan is a {ClrTypeHelper.NameOf seed.Type}: it is a number, a text, a date or another single value, or a struct of those (a record struct), as an object would be shared by partitions that are gone through side by side."
+        let scanned (name: string) (inputs: (Expression * ScalarExpr) list) (call: UserCall) (result: Type) =
+            CompilationScope.Current.RecordCall(name, name, $"{name}: Window.Scan")
+            let stored = storedType result |> Option.defaultValue LogicalType.Unknown
+            Some(ofStored result (ScalarExpr.Window(ScalarExpr.Udf(name, List.map snd inputs, stored, UdfInvoker.Scan call), [], [], WindowFrame.Partition)))
+        /// A struct made of the row (`new Stock(s.Position, 0)`), by its members.
+        let ofMembers (made: Expression) : ScalarExpr option =
+            match RowExpressions.tryExtractMemberBindings (ExpressionPatterns.unwrap made), storedType made.Type with
+            | Some given, Some stored ->
+                let members = Kaminari.Sazanami.Data.Building.RowLayout.Members made.Type |> List.ofSeq
+                let named (name: string) (m: MemberInfo) = String.Equals(m.Name, name, StringComparison.OrdinalIgnoreCase)
+                if given |> List.exists (fun (name, _) -> not (members |> List.exists (named name))) then None
+                else
+                    let fields =
+                        [ for m in members do
+                              let t = match m with :? PropertyInfo as p -> p.PropertyType | m -> (m :?> FieldInfo).FieldType
+                              let value = match given |> List.tryFind (fun (name, _) -> named name m) with Some(_, e) -> e | None -> Expression.Constant((if t.IsValueType then Activator.CreateInstance t else null), t)
+                              eval ctx value |> Option.map (fun value -> ScalarExpr.Alias(value, m.Name)) ]
+                    if fields |> List.forall Option.isSome then Some(ScalarExpr.Function(ScalarFunction.AsStruct, List.choose id fields, stored)) else None
+            | _ -> None
+        let translated (reads: Expression list) =
+            let one (e: Expression) =
+                if obj.ReferenceEquals(e, seed) && not (ClrTypeHelper.IsScalarType e.Type) then ofMembers e |> Option.orElseWith (fun () -> evalStored eval ctx e) else evalStored eval ctx e
+            let all = reads |> List.map (fun e -> one e |> Option.map (fun value -> e, value))
+            if all |> List.forall Option.isSome then Some(List.choose id all) else None
+        match ExpressionPatterns.unwrap step with
+        | :? LambdaExpression as lambda ->
+            let state = lambda.Parameters.[0]
+            // The values of the row the body reads, and functions of a window, which .NET has none of. All else is .NET's to compute, where the body comes to it: `x.Count > 0 ? level + x.Sum / x.Count : level`.
+            let reads = ResizeArray<Expression>()
+            let sameAs (e: Expression) = reads |> Seq.tryFind (fun known -> known.Type = e.Type && known.ToString() = e.ToString())
+            let isRead (e: Expression) =
+                match e with
+                | :? ParameterExpression -> true
+                | :? MemberExpression as m -> not (isNull m.Expression) && not (ClrTypeHelper.IsScalarType m.Expression.Type) && not (exprDependsOn (fun name -> name = state.Name) m.Expression)
+                | :? MethodCallExpression as call -> ValueWindows.isMarker call.Method
+                | _ -> false
+            let finder =
+                { new ExpressionVisitor() with
+                    override _.Visit node =
+                        if isNull node || not (exprDependsOnContext ctx node) then node
+                        elif not (ClrTypeHelper.IsScalarType node.Type && isRead node) then base.Visit node
+                        else
+                            if (sameAs node).IsNone then reads.Add node
+                            node }
+            finder.Visit lambda.Body |> ignore
+            translated ((if exprDependsOnContext ctx seed then [ seed ] else []) @ List.ofSeq reads)
+            |> Option.bind (fun inputs ->
+                let ofSeed = inputs.Length - reads.Count
+                let parameters = [ for e in reads -> Expression.Parameter e.Type ]
+                let body =
+                    { new ExpressionVisitor() with
+                        override _.Visit node =
+                            match (if isNull node then None else sameAs node) with
+                            | Some read -> parameters.[reads.IndexOf read] :> Expression
+                            | None -> base.Visit node }.Visit lambda.Body
+                if not (PartialEvaluator.readsNothingBut (state :: parameters) body) then
+                    refuse $"The step {lambda} of Window.Scan reads more of the row than single values: name the members it reads."
+                let first = if ofSeed = 1 then UserArgument.Input 0 else UserArgument.Value(PartialEvaluator.evaluateSubtree seed)
+                scanned "Scan" inputs
+                    { Method = null
+                      Arguments = Some(first :: List.init reads.Count (fun i -> UserArgument.Input(ofSeed + i)))
+                      Body = body
+                      Parameters = state :: parameters
+                      ResultType = state.Type
+                      IsGuarded = false } state.Type)
+        | _ when not (PartialEvaluator.isClosed step) || exprDependsOnContext ctx step -> refuse $"The step of Window.Scan is the same for every row, and {step} reads the row."
+        | _ ->
+            match PartialEvaluator.evaluateSubtree step with
+            | :? Delegate as target ->
+                let called = UserFunctions.Called target
+                translated (seed :: values |> List.filter (exprDependsOnContext ctx))
+                |> Option.bind (fun inputs ->
+                    argumentsOf ctx (List.map fst inputs) (seed :: values)
+                    |> Option.bind (fun given ->
+                        scanned target.Method.Name inputs
+                            { Method = called
+                              Arguments = Some((if called.IsStatic then [] else [ UserArgument.Value(box target) ]) @ given)
+                              Body = null
+                              Parameters = []
+                              ResultType = called.ReturnType
+                              IsGuarded = false } called.ReturnType))
+            | _ -> refuse "The step of Window.Scan is null."
+
     let internal tryTranslateUdfInvocation (eval: ScalarExprEvaluator) (ctx: TranslationContext) (expr: Expression) : ScalarExpr option =
         try
             if SamidareConfig.DisallowUdfPushdown || isNull expr || expr.Type = typeof<System.Void> then
@@ -722,16 +828,6 @@ module internal OperatorAndUdfTranslator =
                                 | None when expr.Type = typeof<char> || expr.Type = typeof<Nullable<char>> -> typeof<string>
                                 | None -> expr.Type
 
-                            let itemMapping =
-                                match Kaminari.Sazanami.Data.Udf.UserFunctions.ItemOf expr.Type with
-                                | null -> None
-                                | item -> ScalarExprOps.tryEnumMapping item
-                            let wrapResult (udf: ScalarExpr) =
-                                match ScalarExprOps.tryEnumMapping expr.Type, itemMapping with
-                                | Some mapping, _ -> ScalarExpr.EnumConvert(EnumConversion.FromValue, udf, mapping)
-                                | None, Some mapping -> ScalarExpr.Function(ScalarFunction.ListEval, [ udf; ScalarExpr.EnumConvert(EnumConversion.FromValue, ScalarExpr.Column "", mapping) ], LogicalTypes.ListOfUnknown)
-                                | None, None -> udf
-
                             let retPlType =
                                 (if CompilationScope.Current.Backend.CallsBack then LogicalTypes.tryOfClrType udfReturnType else storedType udfReturnType)
                                 |> Option.defaultValue LogicalType.Unknown
@@ -755,7 +851,7 @@ module internal OperatorAndUdfTranslator =
                                   IsGuarded = guard.IsSome }
 
                             CompilationScope.Current.RecordCall(methodName, expr.ToString(), $"{methodName}: {expr}")
-                            Some(wrapResult (ScalarExpr.Udf(methodName, (dynArgs |> List.map snd) @ Option.toList guard, retPlType, UdfInvoker.Call call)))
+                            Some(ofStored expr.Type (ScalarExpr.Udf(methodName, (dynArgs |> List.map snd) @ Option.toList guard, retPlType, UdfInvoker.Call call)))
         with
         | :? InvalidQueryArgumentException -> reraise ()
         // Building the expression tree of the UDF delegate or compiling it.

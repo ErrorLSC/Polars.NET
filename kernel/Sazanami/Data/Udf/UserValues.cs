@@ -168,6 +168,13 @@ internal abstract unsafe class UserBuffer<T> : UserBuffer
     /// <summary>Takes what a method gave for <paramref name="row"/>, of rows in their order.</summary>
     public virtual void Take(int row, T value) => throw new NotSupportedException();
 
+    /// <summary>What a method gave for <paramref name="row"/>, of rows in their order, wherever it goes.</summary>
+    public void Put(int row, T value)
+    {
+        if (Takes) Take(row, value);
+        else Column.Set(row, value);
+    }
+
     /// <summary>The value of a row, where <see cref="Column"/> makes each as it is read.</summary>
     public virtual T Make(int row) => throw new NotSupportedException();
 

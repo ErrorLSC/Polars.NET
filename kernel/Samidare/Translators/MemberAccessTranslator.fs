@@ -38,7 +38,7 @@ module internal MemberAccessTranslator =
                     && not (ClrTypeHelper.IsScalarType inner.Type) && not (typeof<System.Collections.IEnumerable>.IsAssignableFrom inner.Type)
                     ->
                     match eval ctx inner with
-                    | Some(ScalarExpr.Udf _ as udf) ->
+                    | Some((ScalarExpr.Udf _ | ScalarExpr.Window(ScalarExpr.Udf _, _, _, _)) as udf) ->
                         let fieldType = LogicalTypes.tryOfClrType memberExpr.Type |> Option.defaultValue LogicalType.Unknown
                         Some(ScalarExpr.Function(ScalarFunction.StructFieldByName, [ udf; ScalarExpr.Literal(LiteralValue.String m.Name) ], fieldType))
                     | _ -> None

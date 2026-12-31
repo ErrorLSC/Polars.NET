@@ -232,7 +232,7 @@ module internal ValueWindows =
         binary BinaryOp.Divide (double (rank RankMethod.Max)) (double rowsInAll)
 
     /// The functions of an expression each over the rows of a window; those of an `Over` within it keep theirs.
-    let private over (partition: ScalarExpr list) (orders: SortOrder list) (frame: WindowFrame) (expr: ScalarExpr) : ScalarExpr =
+    let private over (partition: ScalarExpr list) (orders: SortOrder list) (frame: WindowFrame) (hasFrame: bool) (expr: ScalarExpr) : ScalarExpr =
         let mutable found = false
         let windowed orders frame e =
             found <- true
@@ -249,6 +249,9 @@ module internal ValueWindows =
             | ScalarExpr.Function(ScalarFunction.Rank((RankMethod.Min | RankMethod.Max | RankMethod.Dense), _), [], _) when orders.IsEmpty ->
                 refuse "Rank, DenseRank, PercentRank and CumeDist tell a row's place by the window's order, and this one has none: every row would be tied. Write Window.OrderBy(...) or Window.PartitionBy(...).OrderBy(...)."
             | ScalarExpr.Function((ScalarFunction.Rank _ | ScalarFunction.Shift), _, _) -> windowed orders WindowFrame.Partition (ScalarExprOps.mapChildren placed e)
+            | ScalarExpr.Udf(_, _, _, UdfInvoker.Scan _) when hasFrame ->
+                refuse "Scan goes through the whole partition, from its first row to its last: its window has no Rows, Groups or Range."
+            | ScalarExpr.Udf(_, _, _, UdfInvoker.Scan _) -> windowed orders WindowFrame.Partition (ScalarExprOps.mapChildren placed e)
             | _ -> ScalarExprOps.mapChildren placed e
         let result = placed expr
         if found then result else expr
@@ -284,7 +287,7 @@ module internal ValueWindows =
                     | None, None -> WindowFrame.Partition
                     | Some from, Some last when from > last -> refuse $"The frame from {ExpressionPatterns.unwrap start} to {ExpressionPatterns.unwrap finish} ends before it starts, so it never holds a row. The nearer end comes last: Rows(-6, 0)."
                     | from, last -> WindowFrame.Between(unit, from, last)
-            let placed = over partition sorts frame computed
+            let placed = over partition sorts frame window.Frame.IsSome computed
             if obj.ReferenceEquals(placed, computed) then
                 refuse $"{value}.Over(...) computes nothing over its window: there is no function of other rows in front of Over. Write it first, as in {value}.Average().Over(...); one written behind Over reads all rows."
             Some placed

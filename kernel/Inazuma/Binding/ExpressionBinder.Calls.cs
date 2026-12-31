@@ -1,3 +1,4 @@
+using System.Reflection;
 using Apache.Arrow.Types;
 using Kaminari.Inazuma.Execution;
 using Kaminari.Samidare.IR;
@@ -19,14 +20,23 @@ internal sealed partial class ExpressionBinder
             ScalarExpr always = ScalarExpr.NewUdf(udf.name, ListModule.OfSeq([.. udf.args.SkipLast(1), ScalarExpr.NewLiteral(LiteralValue.NewBool(true))]), udf.returnType, udf.invoker);
             return Bind(ScalarExpr.NewConditional(guard, always, ScalarExpr.NewLiteral(LiteralValue.NewNull(udf.returnType))), node);
         }
+        if (Given(call.Method, call, udf, node) is not var (function, inputs, arguments)) return None;
+        return Failing(e, function.Result.Stored, inputs, true, true, OwnDigits(function.Result.Stored), node, (target, active, _) => new UserCallStep(target, inputs, function, arguments, active!));
+    }
+
+    /// <summary>How a method is called, the registers it reads and what each of its parameters is given; null where it is not called, noted with the reason.</summary>
+    private (UserFunction Function, int[] Inputs, IUserArgument[] Arguments)? Given(MethodInfo? method, UserCall call, ScalarExpr.Udf udf, string node)
+    {
         UserFunction? function = null;
+        bool scans = udf.invoker.IsScan;
         string refusal = "an argument of it is computed by .NET, not by the engine";
         UserArgument[] given = [.. call.Arguments?.Value ?? ListModule.Empty<UserArgument>()];
-        if (given.Length > 0) function = UserFunctions.Find(call.Method, [.. given.Select(static g => g.IsValue)], out refusal);
+        if (method is null && scans) function = UserFunctions.FindScan(call, call.Body, [.. call.Parameters], out refusal);
+        else if (given.Length > 0 && method is not null) function = UserFunctions.Find(method, [.. given.Select(static g => g.IsValue)], out refusal, scans: scans);
         if (function is null)
         {
-            Note($"{node}: {ExactExpressions.Text(Shown(e))}: {refusal}");
-            return None;
+            Note($"{node}: {ExactExpressions.Text(Shown(udf))}: {refusal}");
+            return null;
         }
         // An input is read by the parameters it is given to; one stored as another type than theirs is cast to it first.
         List<int> inputs = [];
@@ -41,10 +51,10 @@ internal sealed partial class ExpressionBinder
             UserValue parameter = function.Parameters[p];
             int register = Bind(udf.args[((UserArgument.Input)given[p]).index], node);
             if (register != None && !parameter.IsReadFrom(TypeOf(register))) register = Bind(ScalarExpr.NewCast(Name(register), LogicalType.NewArrow(parameter.Stored), true), node);
-            if (register == None) return None;
-            arguments[p] = new UserInput(inputs.Count, TypeOf(register), !parameter.TakesNull || p == 0 && UserFunctions.IsOnFirst(call.Method));
+            if (register == None) return null;
+            arguments[p] = new UserInput(inputs.Count, TypeOf(register), !parameter.TakesNull || p == 0 && method is not null && UserFunctions.IsOnFirst(method));
             inputs.Add(register);
         }
-        return Failing(e, function.Result.Stored, [.. inputs], true, true, OwnDigits(function.Result.Stored), node, (target, active, _) => new UserCallStep(target, [.. inputs], function, arguments, active!));
+        return (function, [.. inputs], arguments);
     }
 }

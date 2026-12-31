@@ -40,7 +40,8 @@ public static class UserFunctions
     /// <param name="isGiven">Of each parameter whether it is one value for every row, which may be of any type.</param>
     /// <param name="refusal">Why it is not called.</param>
     /// <param name="written">Of the <c>Invoke</c> of a delegate the method behind it, whose parameters have the names the caller knows.</param>
-    internal static UserFunction? Find(MethodInfo method, ReadOnlySpan<bool> isGiven, out string refusal, MethodInfo? written = null)
+    /// <param name="scans">Whether it goes from row to row, its first parameter the state, by reference (<see cref="IsScan"/>): it is a <see cref="UserScan"/> then.</param>
+    internal static UserFunction? Find(MethodInfo method, ReadOnlySpan<bool> isGiven, out string refusal, MethodInfo? written = null, bool scans = false)
     {
         refusal = "";
         method = method.GetBaseDefinition();
@@ -49,10 +50,18 @@ public static class UserFunctions
         IEnumerable<ParameterInfo> named = written?.GetParameters() is { } its && its.Length >= own.Length ? its.TakeLast(own.Length) : own;
         (Type Type, string Name)[] parameters = [.. method.IsStatic ? [] : ((Type, string)[])[(method.DeclaringType!, "this")], .. own.Zip(named, static (p, n) => (p.ParameterType, n.Name ?? p.Name ?? ""))];
         if (parameters.Length == 0) refusal = "it has no parameters";
+        int stateAt = !scans ? -1 : method.IsStatic ? 0 : 1;
+        if (scans && !IsScan(method)) refusal = "it has no state to go from row to row with: its first parameter is one passed by reference (ref)";
         for (int p = 0; p < parameters.Length && refusal.Length == 0; p++)
         {
             var (type, name) = parameters[p];
-            if (type.IsByRef) refusal = $"its parameter '{name}' is passed by reference";
+            if (p == stateAt)
+            {
+                Type state = type.GetElementType()!;
+                parameters[p].Type = state;
+                if (!IsState(state)) refusal = $"its state '{name}' is a {Shown(state)}: a state is a single value ({Values}) or a struct of those (a record struct), as an object would be shared by partitions that are gone through side by side";
+            }
+            else if (type.IsByRef) refusal = $"its parameter '{name}' is passed by reference";
             else if (type.IsByRefLike || type.IsPointer) refusal = $"its parameter '{name}' is a {Shown(type)}, which lies on the stack";
             else if (isGiven[p] || IsValue(type) || ItemOf(type) is not null && (p > 0 || method.IsStatic)) continue;
             else if (p == 0 && !method.IsStatic) refusal = $"it is called on a {Shown(type)} of each row, which the engine does not make: write a static method, and pass it the columns it reads";
@@ -65,11 +74,37 @@ public static class UserFunctions
         // (A delegate is called itself: it is no parameter then.)
         bool isInvoke = method.DeclaringType!.IsSubclassOf(typeof(Delegate));
         int given = isInvoke ? own.Length : parameters.Length;
-        if (!RuntimeFeature.IsDynamicCodeSupported) refusal = $"this app runs without dynamic code (Native AOT), and {None}";
+        if (scans)
+        {
+            if (!RuntimeFeature.IsDynamicCodeSupported) refusal = $"this app runs without dynamic code (Native AOT), and {None}";
+            else return Delegated.GetValue(method, called => CompiledScans.Of(called, [.. parameters.Select(static p => p.Type)], [.. parameters.Select((p, i) => Value(p.Type, i != stateAt))], Value(called.ReturnType, isGiven: false), stateAt));
+        }
+        else if (!RuntimeFeature.IsDynamicCodeSupported) refusal = $"this app runs without dynamic code (Native AOT), and {None}";
         else if (given > MostOfDelegates) refusal = $"it has {given} parameters, and {None}; any other has at most {MostOfDelegates}";
         else return Delegated.GetValue(method, isInvoke ? OfInvoke : OfDelegate);
         return null;
     }
+
+    /// <summary>Whether a method goes from row to row with a state: its first parameter is one passed by reference, to be read and written.</summary>
+    internal static bool IsScan(MethodInfo method) => method.GetParameters() is [{ ParameterType.IsByRef: true, IsOut: false, IsIn: false }, ..];
+
+    /// <summary>Whether values of a type may be a state.</summary>
+    internal static bool IsState(Type type) => IsValue(type) || type.IsValueType && IsRecord(type);
+
+    /// <summary>The calls of a lambda with a state, its first parameter, whose <paramref name="body"/> is the next one, and what a row gets; or null and why there are none.</summary>
+    internal static UserScan? FindScan(object key, Expression body, IReadOnlyList<ParameterExpression> parameters, out string refusal)
+    {
+        refusal = "";
+        // (Asked here and not in a method of its own: publishing leaves out what is behind it.)
+        if (!RuntimeFeature.IsDynamicCodeSupported)
+        {
+            refusal = "this app runs without dynamic code (Native AOT), and code is generated for methods alone: write the step as a static method, public or internal, with the state by reference";
+            return null;
+        }
+        return Lambdas.GetValue(key, _ => CompiledScans.Of(body, parameters, [.. parameters.Select(static (p, i) => Value(p.Type, i > 0))], Value(body.Type, isGiven: false)));
+    }
+
+    private static readonly ConditionalWeakTable<object, UserScan> Lambdas = [];
 
     private const string Values = "a number, bool, string, char, DateTime, DateTimeOffset, DateOnly, TimeOnly, TimeSpan, Guid or an enum, or one of them or null";
 

@@ -65,6 +65,12 @@ public sealed class QueryRowGenerator : IIncrementalGenerator
                 return found.Types.Add(user);
             }
             if (RowTypes.FullName(called.ContainingType) == "System.Linq.Enumerable") return UserCalls.OfItems((InvocationExpressionSyntax)node, query, model, stop).ToImmutableArray();
+            if (called.Name == "Scan" && RowTypes.FullName(called.ContainingType) == "Kaminari.Linq.Windows.Window")
+            {
+                if (UserCalls.OfScan((InvocationExpressionSyntax)node, query, model, stop) is not { } scanned) return ImmutableArray<GeneratedType>.Empty;
+                foreach (ITypeSymbol record in UserCalls.Records(scanned)) found.Row(record);
+                return found.Types.Add(UserCalls.Written(scanned));
+            }
             if (called.Name == "AddFunction" && RowTypes.FullName(called.ContainingType) == "Kaminari.Sql.SqlCatalog")
             {
                 if (UserCalls.OfFunction((InvocationExpressionSyntax)node, query, model, stop) is not { } function) return ImmutableArray<GeneratedType>.Empty;

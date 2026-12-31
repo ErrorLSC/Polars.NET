@@ -2,6 +2,7 @@ using Apache.Arrow.Types;
 using Kaminari.Inazuma.Execution;
 using Kaminari.Samidare.IR;
 using Kaminari.Sazanami.Blocks;
+using Kaminari.Sazanami.Data.Udf;
 using Kaminari.Sazanami.Expressions;
 using Kaminari.Sazanami.Windowing;
 using Microsoft.FSharp.Collections;
@@ -32,6 +33,12 @@ internal sealed partial class ExpressionBinder
             WindowFunction reads = new(WindowKind.Aggregate, aggregate) { Span = span, Reversed = reversed, Frame = distances };
             // All the values of a partition are counted once, or put in order, as a grouping's are: not those of a frame, row after row.
             return (aggregate.Distinct || aggregate.Collects) && !reads.OfWhole ? Refused() : reads;
+        }
+        if (function is ScalarExpr.Udf { invoker: UdfInvoker.Scan { Item: var call } } udf)
+        {
+            if (!frame.IsPartition || InRegisters(udf, scope, node) is not ScalarExpr.Udf bound) return Refused();
+            if (Given(call.Method, call, bound, node) is not var (method, inputs, arguments)) return null;
+            return new(WindowKind.Scan, Of(Len(), None, method.Result.Stored)) { Scan = new((UserScan)method, [.. inputs.Select(r => new KeptColumn(r, ValueTypes.AsViews(TypeOf(r))))], arguments, bound) };
         }
         if (function is not ScalarExpr.Function { func: var f, args: var args, returnType: var declared } || !frame.IsPartition) return Refused();
         if (f is ScalarFunction.Rank rank)

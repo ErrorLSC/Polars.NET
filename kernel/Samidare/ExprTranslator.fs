@@ -89,6 +89,7 @@ module internal ExprTranslator =
             | None ->
             match expr with
             // Functions of a window: read by what they are, whatever other methods of their names mean.
+            | MethodCall(m, null, args) when ValueWindows.isMarker m && m.Name = "Scan" -> OperatorAndUdfTranslator.translateScan eval ctx args
             | MethodCall(m, null, args) when ValueWindows.isMarker m -> ValueWindows.translate eval ctx m args
             // 0. Row-level String Split exact index access: s.Split(sep)[idx] -> StrSplitExact + StructFieldByIndex
             | SplitIndexAccess(target, sep, idx) ->

@@ -80,7 +80,7 @@ public sealed class SqlFunctionTests
     {
         SqlCatalog catalog = new();
         Refused(static () => 5, "it has no parameters");
-        Refused(static (ref int x) => x, "its parameter 'x' is passed by reference");
+        Refused(static (int a, ref int x) => x, "its parameter 'x' is passed by reference");
         Refused(static (object x) => 1, "is a object, no single value");
         Refused(static (int x) => new object(), "it gives a object, no single value");
         Refused(static (int x) => { }, "it gives a void, no single value");

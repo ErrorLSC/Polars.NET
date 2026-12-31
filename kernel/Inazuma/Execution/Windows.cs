@@ -29,6 +29,9 @@ internal enum WindowKind
 
     /// <summary>The same, where only rows with a value count.</summary>
     ShiftNonNull,
+
+    /// <summary>It is what a user's method makes of the row and of a state, which it hands from each row to the next one.</summary>
+    Scan,
 }
 
 /// <summary>
@@ -59,6 +62,9 @@ internal sealed record WindowFunction(WindowKind Kind, Aggregate Of, int Order =
 
     public TiedRanks Tied { get; init; }
 
+    /// <summary>The method of a scan, and what it is given.</summary>
+    public ScannedBy? Scan { get; init; }
+
     /// <summary>Whether it depends on the order of the rows within their partition.</summary>
     public bool ReadsOrder => !OfWhole || Of.Picks && !Of.ByGrouping;
 
@@ -73,7 +79,7 @@ internal sealed record WindowFunction(WindowKind Kind, Aggregate Of, int Order =
 internal sealed record WindowOrder(KeptColumn[] PartitionBy, (KeptColumn Column, SortKey Order)[] OrderBy);
 
 /// <summary>All rows as they come, and behind their columns one for each of <paramref name="functions"/>: values worked out over other rows.</summary>
-internal sealed class WindowSink(KeptColumn[] columns, WindowOrder[] orders, WindowFunction[] functions, IReadOnlySet<int>? read = null) : StageSink
+internal sealed partial class WindowSink(KeptColumn[] columns, WindowOrder[] orders, WindowFunction[] functions, IReadOnlySet<int>? read = null) : StageSink
 {
     private readonly KeptColumn[] _inputs = [.. columns.Where((_, c) => read?.Contains(c) != false)
         .Concat(functions.Where((_, f) => IsRead(read, columns.Length + f)).SelectMany(f => InputsOf(f, orders[f.Order]))).DistinctBy(static c => c.Register)];
@@ -114,7 +120,7 @@ internal sealed class WindowSink(KeptColumn[] columns, WindowOrder[] orders, Win
 
     private static IEnumerable<KeptColumn> InputsOf(WindowFunction function, WindowOrder order) =>
         [.. order.PartitionBy, .. order.OrderBy.Select(static o => o.Column), .. function.Of.Input < 0 ? (KeptColumn[])[] : [new(function.Of.Input, ValueTypes.AsViews(function.Of.InputType))],
-            .. function.Of.Keep < 0 ? (KeptColumn[])[] : [new(function.Of.Keep, BooleanType.Default)], .. function.Of.Steps.SelectMany(static s => s.Columns).Select(static k => new KeptColumn(k.Register, k.Type))];
+            .. function.Scan?.Inputs ?? [], .. function.Of.Keep < 0 ? (KeptColumn[])[] : [new(function.Of.Keep, BooleanType.Default)], .. function.Of.Steps.SelectMany(static s => s.Columns).Select(static k => new KeptColumn(k.Register, k.Type))];
 
     private sealed class Gathering(WindowSink sink) : RowGathering(sink._inputs)
     {
@@ -144,7 +150,7 @@ internal sealed class WindowSink(KeptColumn[] columns, WindowOrder[] orders, Win
     private int At(KeptColumn column) => Inputs.IndexOf(column.Register);
 
     /// <summary>One run's: the columns of the functions, worked out one order of the rows after another.</summary>
-    private sealed unsafe class WindowWork(WindowSink sink, RecordBatch batch, WindowRows result, int threads, StopFlag stop)
+    private sealed unsafe partial class WindowWork(WindowSink sink, RecordBatch batch, WindowRows result, int threads, StopFlag stop)
     {
         private readonly int _rows = batch.Length;
         private readonly WindowOrder[] _orders = sink.Orders;
@@ -209,7 +215,7 @@ internal sealed class WindowSink(KeptColumn[] columns, WindowOrder[] orders, Win
                     foreach (RowFrames frames in known.Values) frames.Dispose();
                 }
             }
-            return true;
+            return !stop.IsSet;
         }
 
         private IArrowArray Array(KeptColumn column) => batch.Column(sink.At(column));
@@ -363,6 +369,7 @@ internal sealed class WindowSink(KeptColumn[] columns, WindowOrder[] orders, Win
         {
             Aggregate of = function.Of;
             RowPartitions partitions = around.Partitions;
+            if (function.Scan is { } scan) return Scanned(scan, of.Type, partitions);
             if (of.Input < 0)
             {
                 if (function is { Kind: WindowKind.Rank, Tied: TiedRanks.Average }) return Written<double>(null, column => WindowRanks.Averages(partitions, column.Values, threads));

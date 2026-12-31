@@ -47,6 +47,52 @@ public static class Window
     /// <summary>How many rows have a <paramref name="value"/> that is not null.</summary>
     public static long Count<T>(T value) => throw InQueries();
 
+    /// <summary>
+    /// A value for each row made of one for the row before: <c>Window.Scan(s.Demand, level => level + 0.2 * (s.Demand - level)).Over(w)</c> smooths a series. It goes through each partition from its first row to its
+    /// last, for what no aggregate over a frame can say, as each value hangs on the one before.
+    /// </summary>
+    /// <param name="seed">What the first row's step is given: read of that row.</param>
+    /// <param name="step">The value of a row, from that of the row before. It reads the row as the query does.</param>
+    /// <remarks>
+    /// Rows are gone through in the window's order, a partition by one thread, partitions side by side. The state is a single value (a number, a text, a date) or a struct of those. The step runs for every row of the window, whatever a filter behind it leaves.
+    /// Under Native AOT the step has to be a method: <see cref="Scan{TState, T1, TResult}"/>.
+    /// </remarks>
+    public static TState Scan<TState>(TState seed, Func<TState, TState> step) => throw InQueries();
+
+    /// <summary>
+    /// A value for each row made by a method that hands a state from row to row: <c>Window.Scan(s.Position, Planning.Order, s.Need, s.Lot).Over(w)</c> with
+    /// <c>static double Order(ref double position, double need, double lot)</c>, which gives the row's order and leaves the position for the next one. It goes through each partition from its first row to its last.
+    /// </summary>
+    /// <param name="seed">The state the partition's first row is given: read of that row.</param>
+    /// <param name="step">A static method's name, or another delegate: several partitions call it at the same time.</param>
+    /// <param name="value">What it is given of the row, behind the state.</param>
+    /// <remarks>
+    /// The state is a single value (a number, a text, a date) or a struct of those (a <c>record struct</c>); a result may be an object of single values too, whose members are read (<c>.Over(w).Left</c>). A null for a parameter without room for one gives
+    /// null, without a call, and leaves the state as it is; a null for the first state gives null to the whole partition. The method runs for every row of the window, whatever a filter behind it leaves; what it throws is the query's failure.
+    /// </remarks>
+    public static TResult Scan<TState, T1, TResult>(TState seed, ScanStep<TState, T1, TResult> step, T1 value) => throw InQueries();
+
+    /// <inheritdoc cref="Scan{TState, T1, TResult}"/>
+    public static TResult Scan<TState, T1, T2, TResult>(TState seed, ScanStep<TState, T1, T2, TResult> step, T1 value1, T2 value2) => throw InQueries();
+
+    /// <inheritdoc cref="Scan{TState, T1, TResult}"/>
+    public static TResult Scan<TState, T1, T2, T3, TResult>(TState seed, ScanStep<TState, T1, T2, T3, TResult> step, T1 value1, T2 value2, T3 value3) => throw InQueries();
+
+    /// <inheritdoc cref="Scan{TState, T1, TResult}"/>
+    public static TResult Scan<TState, T1, T2, T3, T4, TResult>(TState seed, ScanStep<TState, T1, T2, T3, T4, TResult> step, T1 value1, T2 value2, T3 value3, T4 value4) => throw InQueries();
+
+    /// <inheritdoc cref="Scan{TState, T1, TResult}"/>
+    public static TResult Scan<TState, T1, T2, T3, T4, T5, TResult>(TState seed, ScanStep<TState, T1, T2, T3, T4, T5, TResult> step, T1 value1, T2 value2, T3 value3, T4 value4, T5 value5) => throw InQueries();
+
+    /// <inheritdoc cref="Scan{TState, T1, TResult}"/>
+    public static TResult Scan<TState, T1, T2, T3, T4, T5, T6, TResult>(TState seed, ScanStep<TState, T1, T2, T3, T4, T5, T6, TResult> step, T1 value1, T2 value2, T3 value3, T4 value4, T5 value5, T6 value6) => throw InQueries();
+
+    /// <inheritdoc cref="Scan{TState, T1, TResult}"/>
+    public static TResult Scan<TState, T1, T2, T3, T4, T5, T6, T7, TResult>(TState seed, ScanStep<TState, T1, T2, T3, T4, T5, T6, T7, TResult> step, T1 value1, T2 value2, T3 value3, T4 value4, T5 value5, T6 value6, T7 value7) => throw InQueries();
+
+    /// <inheritdoc cref="Scan{TState, T1, TResult}"/>
+    public static TResult Scan<TState, T1, T2, T3, T4, T5, T6, T7, T8, TResult>(TState seed, ScanStep<TState, T1, T2, T3, T4, T5, T6, T7, T8, TResult> step, T1 value1, T2 value2, T3 value3, T4 value4, T5 value5, T6 value6, T7 value7, T8 value8) => throw InQueries();
+
     internal static InvalidOperationException InQueries([System.Runtime.CompilerServices.CallerMemberName] string name = "") =>
         new($"{name} of {typeof(Window).Namespace} says what a query is to compute, and stands within one alone: query.Select(e => new {{ e.Id, Total = e.Amount.Sum().Over(e.Shop) }}).");
 }

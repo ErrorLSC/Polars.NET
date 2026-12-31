@@ -1389,6 +1389,9 @@ type UserCall =
 [<RequireQualifiedAccess>]
 type UdfInvoker =
     | Call of UserCall
+    /// A method that goes over the rows of a window in their order with a state, its first parameter, by reference: read of a partition's first row, handed on from row
+    /// to row. Without a `Method` the next state is `Body`, over `Parameters` (the state the first), and is what the row gets. It stands within a Window alone.
+    | Scan of UserCall
     | SingleBatch of callback: obj * clrReturnType: Type
     | MultiBatch of callback: obj * clrReturnType: Type
     | GroupSingleBatch of callback: obj * clrReturnType: Type * returnsScalar: bool

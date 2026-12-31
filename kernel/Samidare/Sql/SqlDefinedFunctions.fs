@@ -63,6 +63,7 @@ module internal SqlDefinedFunctions =
         // (Of parameters without a type nothing more is known before a call.)
         if types |> List.forall Option.isSome then bound (columns (List.map Option.get types)) Map.empty |> ignore
         { Parameters = types |> List.map (fun t -> { Type = t; Names = None })
+          Scans = false
           // Bound for each call: what is written once in the body and is another value each time (random()) is one of each call's own.
           Call =
             fun arguments ->

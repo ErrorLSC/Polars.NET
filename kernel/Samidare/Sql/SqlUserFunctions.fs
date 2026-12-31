@@ -42,12 +42,13 @@ module internal SqlUserFunctions =
     /// The function that calls `target`, or why there is none.
     let ofDelegate (name: string) (target: Delegate) : Result<SqlFunction, string> =
         let called = UserFunctions.Called target
-        let types = [ for p in called.GetParameters() -> p.ParameterType ]
+        let scans = UserFunctions.IsScan called
+        let types = [ for p in called.GetParameters() -> if p.ParameterType.IsByRef then p.ParameterType.GetElementType() else p.ParameterType ]
         // (What a method that is not static is called on, the delegate, is the same for every row.)
         let given = if called.IsStatic then [] else [ UserArgument.Value(box target) ]
         let mutable refusal = ""
         match UserFunctions.Find(called, ReadOnlySpan [| for _ in given -> true
-                                                         for _ in types -> false |], &refusal, target.Method) with
+                                                         for _ in types -> false |], &refusal, target.Method, scans) with
         | _ when types.IsEmpty -> Error "it has no parameters (what is the same for every row is a value given beside the text: @name)"
         | null -> Error refusal
         | found ->
@@ -69,10 +70,11 @@ module internal SqlUserFunctions =
                 | Some _, _ -> LogicalTypes.String
                 | None, _ -> typeOf gives
             Ok
-                { Parameters = List.map2 (fun stored t -> { Type = Some(typeOf stored); Names = namesOf t }) takes types
+                { Scans = scans
+                  Parameters = List.map2 (fun stored t -> { Type = Some(typeOf stored); Names = namesOf t }) takes types
                   Call =
                     fun arguments ->
-                        let value = ScalarExpr.Udf(name, List.map2 (fun stored (argument, _) -> turned true stored argument) takes arguments, LogicalType.Arrow gives, UdfInvoker.Call call)
+                        let value = ScalarExpr.Udf(name, List.map2 (fun stored (argument, _) -> turned true stored argument) takes arguments, LogicalType.Arrow gives, (if scans then UdfInvoker.Scan call else UdfInvoker.Call call))
                         let given =
                             match names, gives with
                             | Some mapping, (:? ListType) -> ScalarExpr.Function(ScalarFunction.ListEval, [ value; named mapping (ScalarExpr.Column "") ], result)

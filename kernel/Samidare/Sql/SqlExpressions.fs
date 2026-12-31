@@ -2800,7 +2800,22 @@ module internal SqlExpressions =
             match binder.WindowRefusal window with
             | Some(reason, suggestion) -> fail binder span (name + reason) suggestion
             | None -> window
-        if rankNames.Contains name then
+        let scan = binder.Catalog.FindFunction name |> Option.filter _.Scans
+        if scan.IsSome then
+            if orders.IsEmpty then fail binder span $"{name}() needs ORDER BY in its window" None
+            match window.Frame with
+            | Some frame -> fail binder frame.Span $"{name}() goes through the whole partition, from its first row to its last: its window has no frame" None
+            | None -> ()
+            if call.IgnoreNulls then fail binder span $"{name}() is given nulls as its parameters have it" (Some "Leave out IGNORE NULLS.")
+            let called = catalogFunction inWindow span name scan.Value call.Arguments
+            let rec placed (e: ScalarExpr) =
+                match e with
+                | ScalarExpr.Udf(_, _, _, UdfInvoker.Scan _) -> windowed sorts WindowFrame.Partition e
+                // (What is made of its value: a UUID, an enum's name.)
+                | ScalarExpr.Function(fn, list :: bodies, t) when ScalarExprOps.hasElementLambda fn -> ScalarExpr.Function(fn, placed list :: bodies, t)
+                | _ -> ScalarExprOps.mapChildren placed e
+            value (placed called.Expr) called.Type
+        elif rankNames.Contains name then
             if not call.Arguments.IsEmpty then fail binder span $"{name}() takes no arguments" None
             if orders.IsEmpty then fail binder span $"{name}() needs ORDER BY in its window" None
             let method =
@@ -3724,6 +3739,8 @@ module internal SqlExpressions =
         if call.Distinct then fail binder span $"DISTINCT is for aggregates, not {name}()" None
         if call.Star then fail binder span $"{name}(*) is not a function call; only count(*) is" None
         match binder.Catalog.FindFunction name with
+        | Some called when called.Scans ->
+            fail binder span $"{name}() goes from row to row, and needs a window to say which come after which" (Some $"Write {name}(...) OVER (PARTITION BY ... ORDER BY ...).")
         | Some called -> catalogFunction binder span name called call.Arguments
         | None ->
         if itemNames.Contains name then ofItems binder span name call

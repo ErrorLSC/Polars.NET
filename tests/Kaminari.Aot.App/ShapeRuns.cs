@@ -19,6 +19,8 @@ internal static class ShapeRuns
         .. Shapes.Lists.Select(static s => (s.Name, Run(() => s.Query(Rows.Baskets.AsQuery()), s.Ordered))),
         .. UserMethods.Queries.Concat(UserMethods.OfGeneratedCode).Select(static s => ($"method: {s.Name}", Run(() => s.Query(UserMethods.Items.AsQuery()), true))),
         .. SqlFunctions.Queries.Select(static s => ($"function: {s.Name}", Run(() => SqlFunctions.Run(s.Text), true))),
+        .. Scans.Queries.Select(static s => ($"scan: {s.Name}", Run(() => s.Query(UserMethods.Items.AsQuery()), true))),
+        .. Scans.Queries.Where(static s => s.Sql is not null).Select(static s => ($"scan in SQL: {s.Name}", Run(() => Scans.Run(s.Sql!), true))),
     ];
 
     /// <summary>The same by LINQ to Objects.</summary>
@@ -28,6 +30,8 @@ internal static class ShapeRuns
         .. Shapes.Lists.Select(static s => (s.Name, Run(() => s.Query(Rows.Baskets.AsQueryable()), s.Ordered))),
         .. UserMethods.Queries.Concat(UserMethods.OfGeneratedCode).Select(static s => ($"method: {s.Name}", Run(() => s.Query(UserMethods.Items.AsQueryable()), true))),
         .. SqlFunctions.Queries.Select(static s => ($"function: {s.Name}", Run(s.Expected, true))),
+        .. Scans.Queries.Select(static s => ($"scan: {s.Name}", Run(s.Expected, true))),
+        .. Scans.Queries.Where(static s => s.Sql is not null).Select(static s => ($"scan in SQL: {s.Name}", Run(() => Scans.InSql(s.Expected()), true))),
     ];
 
     private static string Run(Func<object?> query, bool ordered)

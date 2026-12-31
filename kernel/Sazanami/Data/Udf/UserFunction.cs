@@ -97,6 +97,9 @@ public abstract class UserFunction
     public static UserFunction Of<TCall, TResult>(UserValue[] parameters, UserValue result) where TCall : struct, IUserCall<TCall, TResult> =>
         new UserFunction<TCall, TResult>(parameters, result, null);
 
+    /// <summary>The same of a method that goes from row to row, whose parameter <paramref name="stateAt"/> is the state, by reference.</summary>
+    public static UserFunction OfScan<TCall, TResult>(UserValue[] parameters, UserValue result, int stateAt) where TCall : struct, IUserScan<TResult> => new UserScan<TCall, TResult>(parameters, result, stateAt);
+
     /// <summary>The memory of one thread's calls.</summary>
     internal abstract UserRun Open(IUserArgument[] arguments);
 }
