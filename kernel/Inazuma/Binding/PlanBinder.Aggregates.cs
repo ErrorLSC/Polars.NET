@@ -396,8 +396,8 @@ internal sealed partial class PlanBinder
         }
     }
 
-    /// <summary>Whether an aggregate in an expression is one of other rows than its node's (a window's, a subquery's), or orders them.</summary>
-    private static bool ReadsRowsItsOwnWay(ScalarExpr e) => e is ScalarExpr.Window or ScalarExpr.Subquery or ScalarExpr.SortBy or ScalarExpr.Slice or ScalarExpr.Udf or ScalarExpr.OuterColumn;
+    /// <summary>Whether an aggregate in an expression is one of other rows than its node's (a window's, a subquery's), or orders them. (A method called on the rows reads each alone.)</summary>
+    private static bool ReadsRowsItsOwnWay(ScalarExpr e) => e is ScalarExpr.Window or ScalarExpr.Subquery or ScalarExpr.SortBy or ScalarExpr.Slice or ScalarExpr.Udf { invoker.IsCall: false } or ScalarExpr.OuterColumn;
 
     /// <summary>Whether an expression is an aggregate of the rows of its node.</summary>
     private static bool IsAggregate(ScalarExpr e) => e is ScalarExpr.Aggregation or ScalarExpr.Function { func.IsNUnique: true } or ScalarExpr.Function { func: { IsMinBy: true } or { IsMaxBy: true }, args: [_, _] }
