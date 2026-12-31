@@ -69,6 +69,17 @@ let ``function values and delegates`` () =
     same true (fun sales _ _ -> sales.Select(fun s -> (s.No, told.Invoke s.No)))
     same true (fun sales _ _ -> query { for s in sales do where (picked s.Amount > 1.0); select (s.No, told.Invoke s.Shop) })
 
+type Part = { Of: int; Share: float }
+
+type Splits =
+    static member Middle(amounts: float[]) = (Array.sort amounts)[amounts.Length / 2]
+    static member Shares(parts: seq<Part>, all: float) = seq { for p in parts do if p.Share > 0.0 then { p with Share = p.Share / all } }
+
+[<Fact>]
+let ``a group's values given to a method`` () =
+    same true (fun sales _ _ -> query { for s in sales do groupBy s.Shop into g; sortBy g.Key; select (g.Key, Splits.Middle(g.Select(fun s -> s.Amount).ToArray())) })
+    same true (fun sales _ _ -> sales.GroupBy(fun s -> s.Shop).SelectMany((fun g -> Splits.Shares(g.Select(fun s -> { Of = s.No; Share = s.Amount }), g.Sum(fun s -> s.Amount))), (fun g p -> (g.Key, p.Of, p.Share))))
+
 [<Fact>]
 let ``the nearest row`` () =
     let steps = [| { No = 1; Shop = 1; Amount = 1.0; At = start.AddMinutes 5.0 }; { No = 2; Shop = 1; Amount = 2.0; At = start.AddMinutes 12.0 }; { No = 3; Shop = 4; Amount = 3.0; At = start.AddMinutes 1.0 } |]

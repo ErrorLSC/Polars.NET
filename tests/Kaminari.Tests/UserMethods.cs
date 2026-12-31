@@ -50,6 +50,16 @@ internal static class UserMethods
         public static int Digits(string text) => text.Count(char.IsAsciiDigit);
     }
 
+    public sealed record Week(int Step, double Quantity);
+
+    public sealed record Mark(string Name, int? Stock, Grade Grade, DateOnly Day);
+
+    public struct Pair
+    {
+        public int A { get; set; }
+        public int B { get; set; }
+    }
+
     /// <summary>Methods given several values of a group or a list, whose results tell their order too.</summary>
     internal static class Several
     {
@@ -71,6 +81,39 @@ internal static class UserMethods
         public static string Kinds(char[] letters, bool[] open, Guid[] keys, decimal[] costs) => $"{new string(letters[..Math.Min(3, letters.Length)])} {open.Count(static o => o)} {keys[^1]} {costs.Sum():0.00}";
         public static int Grades(Grade[] grades, Grade?[] maybe) => grades.Sum(static g => (int)g) * 100 + maybe.Count(static m => m == Grade.High);
         public static double Least(IReadOnlyCollection<double> values) => values.Count == 0 ? throw new ArgumentException("no values") : values.Min();
+        public static double Weeks(Week[] weeks, double most) => weeks.Where(w => w.Quantity < most).Select(static (w, i) => w.Step * 3 + w.Quantity * (i + 1)).Sum() + weeks.Length;
+        public static string Marked(IEnumerable<Mark> marks) => string.Join(",", marks.Take(4).Select(static m => $"{m.Name}:{m.Stock}:{m.Grade}:{m.Day:yyyy-MM-dd}"));
+        public static int Pairs(List<Pair> pairs) => pairs.Sum(static p => p.A * p.B % 1009);
+        public static Week Summed(Week[] weeks) => new(weeks.Length, weeks.Sum(static w => w.Quantity));
+        public static Mark? LastMark(Mark[] marks) => marks.Length % 3 == 0 ? null : marks[^1];
+        public static Pair Halves(int id) => new() { A = id / 2, B = id - id / 2 };
+        public static double[] Running(double[] values)
+        {
+            for (int i = 1; i < values.Length; i++) values[i] += values[i - 1];
+            return values;
+        }
+
+        public static IEnumerable<int> Upto(int id)
+        {
+            for (int i = 0; i < id % 4; i++) yield return id * 10 + i;
+        }
+
+        public static List<string?> Cut(string name) => [.. name.Split(' ').Select(static part => part.Length == 2 ? null : part)];
+
+        // What is left of a stock after each want, the wants it does not hold.
+        public static IEnumerable<Week> Unmet(IReadOnlyList<Week> wants, double held)
+        {
+            foreach (Week want in wants)
+            {
+                double taken = Math.Min(held, want.Quantity);
+                held -= taken;
+                if (want.Quantity > taken) yield return new(want.Step, want.Quantity - taken);
+            }
+        }
+
+        public static Mark[] Marks(int id, string name) => [.. Enumerable.Range(0, id % 3).Select(i => new Mark(name, i == 0 ? null : id, i % 2 == 0 ? Grade.High : Grade.Low, new DateOnly(2024, 1, 1).AddDays(i)))];
+        public static Grade[] BothGrades(Grade grade) => [grade, Open.Other(grade)];
+        public static IEnumerable<Week> Matched(Week[] demand, Week[] supply) => demand.Zip(supply, static (d, s) => new Week(d.Step - s.Step, d.Quantity + s.Quantity));
         public static int IsNone(string[]? tags) => tags is null ? 1 : 0;
     }
 
@@ -169,6 +212,27 @@ internal static class UserMethods
         ("a list written out", static q => q.Select(static x => new { A = Several.OfSequence(new[] { x.Price, x.Id, 3 }) })),
         ("the matches of a row", static q => q.GroupJoin(q.Where(static y => y.Id % 2 == 0), static x => x.Id % 50, static y => y.Id, static (x, ys) => new { x.Id, A = Several.OfSequence(ys.Select(y => y.Price)), B = Several.Folded(ys.Select(y => y.Id).ToArray()) })),
         ("the rows of a query for a row", static q => q.Where(static x => x.Id < 60).Select(x => new { x.Id, A = Several.Folded(q.Where(y => y.Id % 100 == x.Id && y.IsOpen).Select(y => y.Id).ToArray()) })),
+        ("a group's objects", static q => q.GroupBy(static x => x.Id % 7).Select(static g => new { g.Key, A = Several.Weeks(g.Select(x => new Week(x.Id, x.Price)).ToArray(), 3000), B = Several.Weeks(g.OrderByDescending(x => x.Price).Select(x => new Week(x.Id * 2, x.Price)).Take(9).ToArray(), g.Max(x => x.Price)) })),
+        ("a group's objects of several types", static q => q.GroupBy(static x => x.Id % 70).Select(static g => new { g.Key, A = Several.Marked(g.Select(x => new Mark(x.Name, x.Stock, x.Grade, x.Day))), B = Several.Pairs(g.Select(x => new Pair { A = x.Id, B = x.Id % 13 }).ToList()) })),
+        ("an object given", static q => q.Select(static x => new { x.Id, H = Several.Halves(x.Id) })),
+        ("a member of an object given", static q => q.Select(static x => new { x.Id, A = Several.Halves(x.Id).A }).Where(static r => r.A % 3 != 0)),
+        ("an object given for a group", static q => q.GroupBy(static x => x.Id % 7).Select(static g => new { g.Key, W = Several.Summed(g.Select(x => new Week(x.Id, x.Price)).ToArray()) })),
+        ("an object or null", static q => q.GroupBy(static x => x.Id % 900).Select(static g => new { g.Key, M = Several.LastMark(g.Select(x => new Mark(x.Name, x.Stock, x.Grade, x.Day)).ToArray()) })),
+        ("many rows of a row", static q => q.SelectMany(static x => Several.Upto(x.Id)).Select(static i => new { i })),
+        ("many rows beside the row", static q => q.SelectMany(static x => Several.Upto(x.Id), static (x, i) => new { x.Id, x.Name, i }).Where(static r => r.i % 7 != 0)),
+        ("many texts of a row", static q => q.SelectMany(static x => Several.Cut(x.Name), static (x, part) => new { x.Id, part })),
+        ("many objects of a row", static q => q.SelectMany(static x => Several.Marks(x.Id, x.Name), static (x, m) => new { x.Id, m.Name, m.Stock, m.Day })),
+        ("many objects as they are", static q => q.SelectMany(static x => Several.Marks(x.Id, x.Name))),
+        ("many enums", static q => q.SelectMany(static x => Several.BothGrades(x.Grade), static (x, g) => new { x.Id, g })),
+        ("many rows of a group", static q => from x in q group x by x.Id % 90 into g from w in Several.Unmet(g.Select(x => new Week(x.Id, x.Price)).ToArray(), 50_000) select new { g.Key, w.Step, w.Quantity }),
+        ("many rows of a group, without the group", static q => q.GroupBy(static x => x.Id % 90).SelectMany(static g => Several.Unmet(g.OrderBy(x => x.Name).ThenBy(x => x.Id).Select(x => new Week(x.Id, x.Price)).ToList(), g.Average(x => x.Price)))),
+        ("many rows of a group, grouped again", static q => from x in q group x by x.Id % 90 into g from w in Several.Unmet(g.Select(x => new Week(x.Id, x.Price)).ToArray(), 50_000) group w.Quantity by w.Step % 4 into s orderby s.Key select new { s.Key, N = s.Count(), Q = s.Sum() }),
+        ("many values of a group", static q => q.GroupBy(static x => x.Id % 90).SelectMany(static g => Several.Running(g.Select(x => x.Price).ToArray()), static (g, v) => new { g.Key, v })),
+        ("two sequences of a row", static q => from x in q.Where(static x => x.Id < 50) join d in q on x.Id equals d.Id % 60 into ds join s in q on x.Id equals s.Id % 70 into ss
+            from w in Several.Matched(ds.Select(d => new Week(d.Id, d.Price)).ToArray(), ss.Select(s => new Week(s.Id, s.Price)).ToArray()) select new { x.Id, w.Step, w.Quantity }),
+        ("many rows of a row's matches", static q => from x in q.Where(static x => x.Id < 50) join d in q on x.Id equals d.Id % 60 into ds from w in Several.Unmet(ds.Select(d => new Week(d.Id, d.Price)).ToArray(), x.Price) select new { x.Id, w.Step, w.Quantity }),
+        ("two groups of matches counted", static q => from x in q.Where(static x => x.Id < 90) join d in q on x.Id equals d.Id % 60 into ds join s in q on x.Id equals s.Id % 70 into ss where ds.Count() > 0 select new { x.Id, N = ds.Count(), M = ss.Sum(s => s.Price) }),
+        ("two sequences of a row, one value", static q => from x in q join d in q.Where(static y => y.Id % 3 == 0) on x.Id equals d.Id % 60 into ds join s in q on x.Id equals s.Id % 70 into ss select new { x.Id, A = Several.Both(ds.Select(d => d.Price).ToArray(), ss.Select(s => s.Stock).ToArray(), 1) }),
         (".NET's own", static q => q.Select(static x => new
         {
             A = string.Compare(x.Name, "item 2", StringComparison.OrdinalIgnoreCase), B = Math.BitIncrement(x.Price), C = StringComparer.OrdinalIgnoreCase.Compare(x.Name, "ITEM 3"), D = x.At.IsDaylightSavingTime(),

@@ -48,15 +48,21 @@ internal readonly unsafe struct ItemRanges<T>(UserBuffer<T> items, ColumnBlock l
 }
 
 /// <summary>Several values for each row, as a parameter takes them: an array of its own for each call, or a List.</summary>
-internal sealed class ItemsBuffer<TItems, T>(UserBuffer<T> items, bool takesNull) : UserBuffer<TItems> where TItems : class
+internal sealed unsafe class ItemsBuffer<TItems, T>(UserBuffer<T> items) : UserBuffer<TItems> where TItems : class
 {
-    public override void LeaveOut(in ColumnBlock block, Span<ulong> rows, int length)
+    public override void LeaveOut(in ColumnBlock block, Span<ulong> rows, int length, BlockScratch scratch)
     {
-        if (takesNull || block.Storage == StorageType.Null || block.Items is not { AllValid: false } all) return;
+        if (block.Storage == StorageType.Null) return;
+        ColumnBlock all = block.Items;
+        if (all.AllValid && all.Storage != StorageType.Struct) return;
+        Span<ulong> there = scratch.RentMask(all.Length);
+        Masks.Fill(there, all.Length, true);
+        items.LeaveOut(all, there, all.Length, scratch);
+        if (Masks.IsFull(there, all.Length)) return;
         ItemRanges<T> ranges = new(items, block);
         for (int row = Masks.NextSet(rows, 0, length); row < length; row = Masks.NextSet(rows, row + 1, length))
         {
-            if (ranges.Of(row, out int first, out int count) && count > 0 && (all.Storage == StorageType.Null || Masks.NextClear(all.ValidWords, first, first + count) < first + count)) rows[row >> 6] &= ~(1UL << (row & 63));
+            if (ranges.Of(row, out int first, out int count) && Masks.NextClear(there, first, first + count) < first + count) rows[row >> 6] &= ~(1UL << (row & 63));
         }
     }
 
@@ -80,7 +86,37 @@ internal sealed class ItemsBuffer<TItems, T>(UserBuffer<T> items, bool takesNull
         return (TItems)(object)list;
     }
 
-    public override ColumnBlock Store(Span<ulong> rows, int length, BlockScratch scratch) => throw new NotSupportedException($"{typeof(TItems)} is stored in no column.");
+    public override bool Holds => typeof(TItems).IsInterface;
+
+    public override TItems Held(TItems value) => value is null or T[] or List<T> ? value! : (TItems)(object)((IEnumerable<T>)value).ToArray();
+
+    private static ReadOnlySpan<T> Given(TItems value) => value is T[] array ? array : CollectionsMarshal.AsSpan((List<T>)(object)value);
+
+    public override ColumnBlock Store(Span<ulong> rows, int length, BlockScratch scratch)
+    {
+        int* offsets = scratch.RentPointer<int>(length + 1);
+        long total = 0;
+        offsets[0] = 0;
+        for (int row = 0; row < length; row++)
+        {
+            if ((rows[row >> 6] >> (row & 63) & 1) != 0)
+            {
+                if (Column[row] is { } value) total += Given(value).Length;
+                else rows[row >> 6] &= ~(1UL << (row & 63));
+            }
+            if (total > int.MaxValue) throw new InvalidOperationException($"A method gave more than {int.MaxValue} items for {length} rows.");
+            offsets[row + 1] = (int)total;
+        }
+        items.Begin((int)total, scratch);
+        for (int row = Masks.NextSet(rows, 0, length); row < length; row = Masks.NextSet(rows, row + 1, length)) items.Column.Write(offsets[row], Given(Column[row]));
+        Span<ulong> all = scratch.RentMask((int)total);
+        Masks.Fill(all, (int)total, true);
+        ColumnBlock* made = scratch.RentPointer<ColumnBlock>(1);
+        *made = items.Store(all, (int)total, scratch);
+        ColumnBlock lists = ColumnBlock.Flat(StorageType.List, offsets, Masks.IsFull(rows, length) ? null : (ulong*)Unsafe.AsPointer(ref MemoryMarshal.GetReference(rows)), length); // (the mask is scratch: native memory)
+        lists.Entries = made;
+        return lists;
+    }
 
     public override void Dispose() => items.Dispose();
 }

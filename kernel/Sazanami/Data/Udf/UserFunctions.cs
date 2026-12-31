@@ -5,6 +5,7 @@ using System.Diagnostics.CodeAnalysis;
 using System.Linq.Expressions;
 using System.Reflection;
 using System.Runtime.CompilerServices;
+using Kaminari.Sazanami.Data.Building;
 
 namespace Kaminari.Sazanami.Data.Udf;
 
@@ -47,9 +48,9 @@ public static class UserFunctions
             else if (type.IsByRefLike || type.IsPointer) refusal = $"its parameter '{name}' is a {Shown(type)}, which lies on the stack";
             else if (isGiven[p] || IsValue(type) || ItemOf(type) is not null && (p > 0 || method.IsStatic)) continue;
             else if (p == 0 && !method.IsStatic) refusal = $"it is called on a {Shown(type)} of each row, which the engine does not make: write a static method, and pass it the columns it reads";
-            else refusal = $"its parameter '{name}' is a {Shown(type)}, no single value ({Values}), nor several of them (an array, a List or an interface of those), and not the same for every row";
+            else refusal = $"its parameter '{name}' is a {Shown(type)}, no single value ({Values}), nor several of them or of objects of them (an array, a List or an interface of those), and not the same for every row";
         }
-        if (refusal.Length == 0 && !IsValue(method.ReturnType)) refusal = $"it gives a {Shown(method.ReturnType)}, no single value ({Values})";
+        if (refusal.Length == 0 && !IsValue(method.ReturnType) && !IsRecord(method.ReturnType) && ItemOf(method.ReturnType) is null) refusal = $"it gives a {Shown(method.ReturnType)}, no single value ({Values}), no object of those, nor several of them";
         if (refusal.Length > 0) return null;
         if (Generated(method, own) is { } generated) return generated;
         const string None = "no code was generated for it: that is made of methods a C# query calls and the project's code can name (make it, and the type it is in, internal or public)";
@@ -66,9 +67,18 @@ public static class UserFunctions
 
     private static bool IsValue(Type type) => UserValue.StoredAs(Nullable.GetUnderlyingType(type) ?? type) is not null;
 
+    /// <summary>Whether a type is an object of single values: a record, a class or a struct with members of those alone.</summary>
+    [UnconditionalSuppressMessage("Trimming", "IL2070", Justification = "Without dynamic code the types that are called with have generated code, which keeps their members.")]
+    [UnconditionalSuppressMessage("Trimming", "IL2067", Justification = "As above.")]
+    internal static bool IsRecord(Type type) => Records.GetValue(type, static type => Type.GetTypeCode(type) != TypeCode.Object || type.IsPrimitive || IsValue(type) || Nullable.GetUnderlyingType(type) is not null || type.IsAssignableTo(typeof(System.Collections.IEnumerable)) || type.IsAssignableTo(typeof(Delegate))
+        ? NotOne : RowLayout.Members(type) is { Length: > 0 } members && members.All(static m => IsValue(m is PropertyInfo p ? p.PropertyType : ((FieldInfo)m).FieldType)) ? One : NotOne) == One;
+
+    private static readonly ConditionalWeakTable<Type, object> Records = [];
+    private static readonly object One = new(), NotOne = new();
+
     /// <summary>The type of the values that a parameter of several takes: of an array, a List, or an interface an array has. Null for another type.</summary>
     internal static Type? ItemOf(Type type) =>
-        (type.IsSZArray ? type.GetElementType() : type.IsGenericType && s_severals.Contains(type.GetGenericTypeDefinition()) ? type.GetGenericArguments()[0] : null) is { } item && IsValue(item) ? item : null;
+        (type.IsSZArray ? type.GetElementType() : type.IsGenericType && s_severals.Contains(type.GetGenericTypeDefinition()) ? type.GetGenericArguments()[0] : null) is { } item && (IsValue(item) || IsRecord(item)) ? item : null;
 
     private static readonly FrozenSet<Type> s_severals = FrozenSet.ToFrozenSet([typeof(List<>), typeof(IEnumerable<>), typeof(IReadOnlyList<>), typeof(IReadOnlyCollection<>), typeof(IList<>), typeof(ICollection<>)]);
 
@@ -85,7 +95,7 @@ public static class UserFunctions
     private static UserFunction OfDelegate(MethodInfo method)
     {
         Type[] types = [.. method.IsStatic ? [] : (Type[])[method.DeclaringType!], .. method.GetParameters().Select(static p => p.ParameterType), method.ReturnType];
-        return Made(types, [.. types[..^1].Select(Value)], CreateDelegate(Expression.GetFuncType(types)));
+        return Made(types, [.. types[..^1].Select(static t => Value(t))], CreateDelegate(Expression.GetFuncType(types)));
 
         // (A delegate takes a struct by reference: one made of a lambda takes its value.)
         Delegate CreateDelegate(Type type)
@@ -102,8 +112,8 @@ public static class UserFunctions
     {
         Type[] types = [.. invoke.GetParameters().Select(static p => p.ParameterType), invoke.ReturnType];
         Type of = invoke.DeclaringType!, func = Expression.GetFuncType(types);
-        UserValue[] values = [.. types[..^1].Select(Value)];
-        return new InvokeFunction([Value(of), .. values], Value(types[^1]), given => Made(types, values, given is null || of == func ? given : invoke.CreateDelegate(func, given)));
+        UserValue[] values = [.. types[..^1].Select(static t => Value(t))];
+        return new InvokeFunction([Value(of), .. values], Value(types[^1], isGiven: false), given => Made(types, values, given is null || of == func ? given : invoke.CreateDelegate(func, given)));
     }
 
     /// <summary>The calls of <paramref name="target"/>, a <c>Func</c> of <paramref name="types"/>.</summary>
@@ -122,12 +132,15 @@ public static class UserFunctions
             7 => typeof(DelegateCall<,,,,,,,>),
             _ => typeof(DelegateCall<,,,,,,,,>),
         };
-        return (UserFunction)Activator.CreateInstance(typeof(UserFunction<,>).MakeGenericType(call.MakeGenericType(types), types[^1]), [parameters, Value(types[^1]), target])!;
+        return (UserFunction)Activator.CreateInstance(typeof(UserFunction<,>).MakeGenericType(call.MakeGenericType(types), types[^1]), [parameters, Value(types[^1], isGiven: false), target])!;
     }
 
+    [UnconditionalSuppressMessage("Trimming", "IL2070", Justification = "Called where there is dynamic code alone.")]
+    [UnconditionalSuppressMessage("Trimming", "IL2055", Justification = "As above.")]
     [UnconditionalSuppressMessage("AOT", "IL3050", Justification = "Called where there is dynamic code alone.")]
-    private static UserValue Value(Type type) => (UserValue)Activator.CreateInstance(
+    private static UserValue Value(Type type, bool isGiven = true) => (UserValue)Activator.CreateInstance(
         (Nullable.GetUnderlyingType(type) is { } core && IsValue(core) ? typeof(OptionalValue<>).MakeGenericType(core)
         : ItemOf(type) is { } item ? typeof(ItemsValue<,>).MakeGenericType(type, item)
-        : IsValue(type) ? typeof(ScalarValue<>).MakeGenericType(type) : typeof(GivenValue<>).MakeGenericType(type)), ItemOf(type) is { } of ? [Value(of)] : [])!;
+        : !isGiven && IsRecord(type) ? typeof(RecordValue<>).MakeGenericType(type)
+        : IsValue(type) ? typeof(ScalarValue<>).MakeGenericType(type) : typeof(GivenValue<>).MakeGenericType(type)), ItemOf(type) is { } of ? [Value(of, isGiven: false)] : [])!;
 }

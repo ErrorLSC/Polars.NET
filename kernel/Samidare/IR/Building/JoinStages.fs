@@ -654,7 +654,9 @@ module internal JoinStages =
                     let others = l.Parameters |> Seq.skip 1 |> List.ofSeq
                     Expression.Lambda(inlineRows (projection.Body :: (others |> List.map (fun p -> p :> Expression))) l, projection.Parameters.[0] :: others)
                 let rec defer (projection: LambdaExpression) (stages: LinqStage list) : LinqStage list =
-                    let compose (l: LambdaExpression) = tryComposeWithProjection projection l
+                    // (A row in a row, that of another join before: its members are what they are built of too.)
+                    let isNested = tryExtractMemberBindings projection.Body |> Option.exists (List.exists (fun (_, e) -> e :? NewExpression && not (obj.ReferenceEquals(e, group))))
+                    let compose (l: LambdaExpression) = if isNested then Some(composeInto projection l) else tryComposeWithProjection projection l
                     match stages with
                     | LinqStage.Project p :: rest ->
                         match compose p with
@@ -666,13 +668,20 @@ module internal JoinStages =
                     | LinqStage.Filter f :: rest ->
                         match compose f with
                         | Some f' -> LinqStage.Filter f' :: defer projection rest
-                        | None -> LinqStage.Project projection :: stages
+                        | None ->
+                            let f' = composeInto projection f
+                            if holds f'.Body then LinqStage.Project projection :: stages else LinqStage.Filter f' :: defer projection rest
                     | LinqStage.Sort(k, isDesc, nullsLast, breaksTies) :: rest ->
                         match compose k with
                         | Some k' -> LinqStage.Sort(k', isDesc, nullsLast, breaksTies) :: defer projection rest
                         | None -> LinqStage.Project projection :: stages
                     | (LinqStage.Take _ | LinqStage.Skip _ | LinqStage.TakeLast _ | LinqStage.SkipLast _ | LinqStage.Reverse as s) :: rest ->
                         s :: defer projection rest
+                    // Another join's group beside this one (`join .. into ds join .. into ss`): over the outer rows too, what it makes holding this one.
+                    | LinqStage.GroupJoin(m, inner, key, innerKey, Some result) :: rest when m.IsGenericMethod && result.Parameters.Count = 2 && not (holds (composeInto projection key).Body) ->
+                        let types = m.GetGenericArguments()
+                        types.[0] <- projection.Parameters.[0].Type
+                        LinqStage.GroupJoin(m.GetGenericMethodDefinition().MakeGenericMethod types, inner, composeInto projection key, innerKey, Some(composeInto projection result)) :: rest
                     // A grouping whose key and elements read values of the group (`group new { z.Id, N = ks.Count() } by z.Name`)
                     // groups the outer rows by them, as a projection would make them.
                     | (LinqStage.GroupByWithResult(k, e) as stage) :: rest when e.Parameters.Count = 1 ->

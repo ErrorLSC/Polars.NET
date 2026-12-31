@@ -624,6 +624,19 @@ module internal OperatorAndUdfTranslator =
             | Some each when each <> element -> eval ctx a |> Option.map (fun list -> ScalarExpr.Function(ScalarFunction.ListEval, [ list; each ], LogicalTypes.ListOfUnknown))
             | _ -> eval ctx a
 
+    /// The type of what a method called on the rows gives, as a backend that calls it itself stores it: several enums as their numbers, those within an object as their names.
+    let rec private storedType (t: Type) : LogicalType option =
+        match LogicalTypes.tryOfClrType t, Kaminari.Sazanami.Data.Udf.UserFunctions.ItemOf t with
+        | Some known, _ -> Some known
+        | None, null when Kaminari.Sazanami.Data.Udf.UserFunctions.IsRecord t ->
+            let fields =
+                [ for m in Kaminari.Sazanami.Data.Building.RowLayout.Members t do
+                      let given = match m with :? PropertyInfo as p -> p.PropertyType | m -> (m :?> FieldInfo).FieldType
+                      m.Name, (if (ScalarExprOps.tryEnumMapping given).IsSome then Some LogicalTypes.String else storedType given) ]
+            if fields |> List.forall (snd >> Option.isSome) then Some(LogicalType.StructOf [ for name, field in fields -> name, field.Value ]) else None
+        | None, null -> ScalarExprOps.tryEnumUnderlyingType t |> Option.bind LogicalTypes.tryOfClrType
+        | None, item -> storedType item |> Option.map LogicalType.ListOf
+
     let internal tryTranslateUdfInvocation (eval: ScalarExprEvaluator) (ctx: TranslationContext) (expr: Expression) : ScalarExpr option =
         try
             if SamidareConfig.DisallowUdfPushdown || isNull expr || expr.Type = typeof<System.Void> then
@@ -693,6 +706,7 @@ module internal OperatorAndUdfTranslator =
                         let isSupportedReturn =
                             match enumUnderlying with
                             | Some _ -> true
+                            | None when not CompilationScope.Current.Backend.CallsBack && (storedType expr.Type).IsSome -> true
                             | None ->
                                 ScalarExprOps.isUdfReturnTypeSupported expr.Type
                                 && not (RegexTranslator.readsMatchCollection expr && (LogicalTypes.tryOfClrType expr.Type).IsNone)
@@ -708,13 +722,18 @@ module internal OperatorAndUdfTranslator =
                                 | None when expr.Type = typeof<char> || expr.Type = typeof<Nullable<char>> -> typeof<string>
                                 | None -> expr.Type
 
+                            let itemMapping =
+                                match Kaminari.Sazanami.Data.Udf.UserFunctions.ItemOf expr.Type with
+                                | null -> None
+                                | item -> ScalarExprOps.tryEnumMapping item
                             let wrapResult (udf: ScalarExpr) =
-                                match ScalarExprOps.tryEnumMapping expr.Type with
-                                | Some mapping -> ScalarExpr.EnumConvert(EnumConversion.FromValue, udf, mapping)
-                                | None -> udf
+                                match ScalarExprOps.tryEnumMapping expr.Type, itemMapping with
+                                | Some mapping, _ -> ScalarExpr.EnumConvert(EnumConversion.FromValue, udf, mapping)
+                                | None, Some mapping -> ScalarExpr.Function(ScalarFunction.ListEval, [ udf; ScalarExpr.EnumConvert(EnumConversion.FromValue, ScalarExpr.Column "", mapping) ], LogicalTypes.ListOfUnknown)
+                                | None, None -> udf
 
                             let retPlType =
-                                (LogicalTypes.tryOfClrType udfReturnType)
+                                (if CompilationScope.Current.Backend.CallsBack then LogicalTypes.tryOfClrType udfReturnType else storedType udfReturnType)
                                 |> Option.defaultValue LogicalType.Unknown
                             let dynArgs = translatedDependentArgs |> List.choose id
                             let guard = currentUdfGuard ctx

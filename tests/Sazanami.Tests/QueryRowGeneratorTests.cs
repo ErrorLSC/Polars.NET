@@ -94,6 +94,7 @@ public sealed class QueryRowGeneratorTests
         public interface IRule { double By(double a); }
         public class Rule : IRule { public double By(double a) => a; public virtual int Twice(int a) => a; }
         public delegate string Label(string a);
+        public record Part(int Of, double Share);
         public class Even { public bool Is(int a) => a % 2 == 0; }
         public class Own : Rule { public override int Twice(int a) => 2 * a; }
         public readonly struct Limit { public int Cut(int a) => a; }
@@ -116,6 +117,8 @@ public sealed class QueryRowGeneratorTests
             public static int Sum(int[] a) => 1;
             public static int Several(IEnumerable<string> a, List<double?> b) => 1;
             public static int Set(HashSet<int> a) => 1;
+            public static double Taken(Part[] a) => 1;
+            public static IEnumerable<Part> Cut(int a) { yield return new(a, 1); }
             public static int Sum(params object[] a) => 1;
             private static int Hidden(int a) => a;
             public static int Table(Dictionary<string, int> of, string a) => of[a];
@@ -144,6 +147,10 @@ public sealed class QueryRowGeneratorTests
     [InlineData("R().Select(r => Of.Table(new Dictionary<string, int>(), r.Name))", "call global::Of.Table(global::System.Collections.Generic.Dictionary<string, int>, string)")]
     [InlineData("R().Select(r => Of.Sum(r.Counts))", "call global::Of.Sum(int[])")]
     [InlineData("R().GroupBy(r => r.Day).Select(g => Of.Several(g.Select(r => r.Name), g.Select(r => (double?)r.Id).ToList()))", "call global::Of.Several(global::System.Collections.Generic.IEnumerable<string>, global::System.Collections.Generic.List<double?>)")]
+    [InlineData("R().GroupBy(r => r.Day).Select(g => Of.Taken(g.Select(r => new Part(r.Id, 2)).ToArray()))", "call global::Of.Taken(global::Part[])")]
+    [InlineData("R().GroupBy(r => r.Day).Select(g => Of.Taken(g.Select(r => new Part(r.Id, 2)).ToArray()))", "row global::Part")]
+    [InlineData("R().SelectMany(r => Of.Cut(r.Id), (r, p) => new { r.Id, p.Of })", "call global::Of.Cut(int)")]
+    [InlineData("R().SelectMany(r => Of.Cut(r.Id), (r, p) => new { r.Id, p.Of })", "row global::Part")]
     [InlineData("R().Select(r => Of.Rate(r.Id))", "call global::System.Func<double, double>.Invoke(double)")]
     [InlineData("R().Select(r => Of.Rate.Invoke(r.Id))", "call global::System.Func<double, double>.Invoke(double)")]
     [InlineData("R().Select(r => Of.Rates[1](r.Id))", "call global::System.Func<double, double>.Invoke(double)")]

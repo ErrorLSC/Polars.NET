@@ -339,6 +339,8 @@ module internal EntityPacking =
         let rec there (e: Expression) =
             match ExpressionPatterns.unwrap e with
             | :? NewExpression as ne -> not (isNull ne.Constructor) && ne.Arguments.Count > 0
+            // An item of a list of objects.
+            | ColumnResolver.ObjectColumn _ -> true
             // One built of constants comes evaluated.
             | :? ConstantExpression as c -> not (isNull c.Value)
             | :? BinaryExpression as b when b.NodeType = ExpressionType.Coalesce -> there b.Right

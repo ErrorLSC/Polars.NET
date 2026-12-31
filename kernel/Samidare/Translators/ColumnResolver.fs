@@ -139,6 +139,12 @@ module internal ColumnResolver =
                 | _ -> None
         | _ -> None
 
+    /// A column given by name (`__key_col_..`) that holds an object: an item of a list of them.
+    let internal (|ObjectColumn|_|) (expr: Expression) : string option =
+        match unwrap expr with
+        | :? ParameterExpression as p when not (isNull p.Name) && p.Name.StartsWith "__key_col_" && Kaminari.Sazanami.Data.Udf.UserFunctions.IsRecord p.Type -> Some(p.Name.Substring 10)
+        | _ -> None
+
     /// Resolves the underlying physical column name using a strongly-typed TranslationContext.
     let rec internal tryResolveColumnNameWithContext (ctx: TranslationContext) (expr: Expression) : string option =
         if not ctx.AllowsColumnMemberLookup then
@@ -150,6 +156,7 @@ module internal ColumnResolver =
                 ->
                 Some(p.Name.Substring 10)
 
+            | MemberAccess(ObjectColumn _, _) -> None
             | MemberAccess(inner, _) when not (isNull inner) && (tryHeldEntity ctx inner).IsSome -> None
 
             | MemberAccess(inner, m) when isNullableValue m ->

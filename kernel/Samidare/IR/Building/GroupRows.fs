@@ -566,7 +566,7 @@ module internal GroupRows =
             |> List.tryPick (fun (name, a) ->
                 match ClrTypeHelper.TryGetEnumerableElementType a.Type with
                 | null -> None
-                | row when ClrTypeHelper.IsScalarType row -> None
+                | row when ClrTypeHelper.IsScalarType row || Kaminari.Sazanami.Data.Udf.UserFunctions.IsRecord row -> None
                 | row -> Some $"{name} is given rows of a group, each a {ClrTypeHelper.NameOf row}, which the engine does not make: pass it the columns it reads, each by a Select (`g.Select(x => x.Price).ToArray()`)")
         | _ -> None
 

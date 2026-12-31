@@ -6,7 +6,7 @@ namespace Kaminari.Sazanami.Generators;
 
 /// <summary>
 /// The methods that queries call on their rows: for each a struct whose call the engine's loop has in it, instead of a delegate for each row. The methods a query is said to run
-/// are those of the caller's own code and libraries, and .NET's own (some of which the engine has operators for, and does not call), with parameters and a result of one value each, or the same for every row (what a method is called on is one; so is a delegate, whose <c>Invoke</c> is such a method); what this leaves out is called through a delegate, or refused without dynamic code.
+/// are those of the caller's own code and libraries, and .NET's own (some of which the engine has operators for, and does not call), with parameters and a result of one value each, of several, or of objects of such values, or the same for every row (what a method is called on is one; so is a delegate, whose <c>Invoke</c> is such a method); what this leaves out is called through a delegate, or refused without dynamic code.
 /// </summary>
 internal static class UserCalls
 {
@@ -46,7 +46,7 @@ internal static class UserCalls
     private static bool IsWritten(IMethodSymbol method, INamedTypeSymbol query, SemanticModel model)
     {
         if (method.MethodKind is not (MethodKind.Ordinary or MethodKind.DelegateInvoke) || method.Parameters.Length == 0 && method.IsStatic || method.ContainingType is not { } declaring || !IsCalled(declaring, query)) return false;
-        if (method.Parameters.Any(static p => p.RefKind != RefKind.None || p.Type.IsRefLikeType || !IsValue(p.Type) && p.Type is not (INamedTypeSymbol or IArrayTypeSymbol)) || declaring.IsRefLikeType || !IsValue(method.ReturnType)) return false;
+        if (method.Parameters.Any(static p => p.RefKind != RefKind.None || p.Type.IsRefLikeType || !IsValue(p.Type) && p.Type is not (INamedTypeSymbol or IArrayTypeSymbol)) || declaring.IsRefLikeType || !IsValue(method.ReturnType) && !IsRecord(method.ReturnType) && ItemOf(method.ReturnType) is null) return false;
         return model.Compilation.IsSymbolAccessibleWithin(method, model.Compilation.Assembly) && IsNamed(declaring, model.Compilation) && Signature(method).Append(method.ReturnType).All(t => IsNamed(t, model.Compilation));
     }
 
@@ -62,7 +62,7 @@ internal static class UserCalls
         string on = method.IsStatic ? type : "_0[row]";
         string statements = $"""
                     {Api}.UserFunctions.Register(typeof({type}), "{method.Name}", new global::System.Type[] {"{"} {string.Join(", ", Signature(method).Select(static t => $"typeof({Name(t)})"))} {"}"},
-                        {Api}.UserFunction.Of<Call, {result}>(new {Api}.UserValue[] {"{"} {string.Join(", ", given.Select(Value))} {"}"}, {Value(method.ReturnType)}));
+                        {Api}.UserFunction.Of<Call, {result}>(new {Api}.UserValue[] {"{"} {string.Join(", ", given.Select(Value))} {"}"}, {Result(method.ReturnType)}));
 
             """;
         string call = $$"""
@@ -119,12 +119,33 @@ internal static class UserCalls
         INamedTypeSymbol { TypeArguments: [var item] } named when RowTypes.FullName(named) is "System.Collections.Generic.List`1" or "System.Collections.Generic.IEnumerable`1" or "System.Collections.Generic.IReadOnlyList`1"
             or "System.Collections.Generic.IReadOnlyCollection`1" or "System.Collections.Generic.IList`1" or "System.Collections.Generic.ICollection`1" => item,
         _ => null,
-    } is { } of && IsValue(of) ? of : null;
+    } is { } of && (IsValue(of) || IsRecord(of)) ? of : null;
+
+    /// <summary>Whether a type is an object of single values, as UserFunctions.IsRecord knows them.</summary>
+    private static bool IsRecord(ITypeSymbol type)
+    {
+        if (type is not INamedTypeSymbol { TypeKind: TypeKind.Class or TypeKind.Struct, SpecialType: SpecialType.None, IsAbstract: false } || IsValue(type) || RowTypes.Implemented(type, "System.Collections.Generic.IEnumerable`1").Length > 0) return false;
+        List<ITypeSymbol> properties = [], fields = [];
+        for (ITypeSymbol? of = type; of is { SpecialType: SpecialType.None }; of = of.BaseType)
+        {
+            properties.AddRange(of.GetMembers().OfType<IPropertySymbol>().Where(static p => p is { IsStatic: false, IsIndexer: false, DeclaredAccessibility: Accessibility.Public, GetMethod.DeclaredAccessibility: Accessibility.Public }).Select(static p => p.Type));
+            fields.AddRange(of.GetMembers().OfType<IFieldSymbol>().Where(static f => f is { IsStatic: false, DeclaredAccessibility: Accessibility.Public }).Select(static f => f.Type));
+        }
+        List<ITypeSymbol> members = properties.Count > 0 ? properties : fields;
+        return members.Count > 0 && members.All(IsValue);
+    }
+
+    /// <summary>The objects that values of a method called so are read into, or that it gives, which have code of their own as the rows of a query do.</summary>
+    public static IEnumerable<ITypeSymbol> Records(IMethodSymbol called) =>
+        called.Parameters.Select(static p => ItemOf(p.Type)).Append(ItemOf(called.ReturnType) ?? called.ReturnType).OfType<ITypeSymbol>().Where(IsRecord);
 
     private static ITypeSymbol? Core(ITypeSymbol type) => type is INamedTypeSymbol { OriginalDefinition.SpecialType: SpecialType.System_Nullable_T, TypeArguments: [var core] } ? core : null;
 
     private static string Value(ITypeSymbol type) => Core(type) is { } core && IsOne(core) ? $"{Api}.UserValue.OrNull<{Name(core)}>()" : IsOne(type) ? $"{Api}.UserValue.Of<{Name(type)}>()"
-        : ItemOf(type) is { } item ? $"{Api}.UserValue.Items<{Name(type)}, {Name(item)}>({Value(item)})" : $"{Api}.UserValue.Given<{Name(type)}>()";
+        : ItemOf(type) is { } item ? $"{Api}.UserValue.Items<{Name(type)}, {Name(item)}>({Result(item)})" : $"{Api}.UserValue.Given<{Name(type)}>()";
+
+    // (An object of its own is a parameter the same for every row; as one of several, or a result, one of values.)
+    private static string Result(ITypeSymbol type) => IsRecord(type) ? $"{Api}.UserValue.Row<{Name(type)}>()" : Value(type);
 
     private static string Name(ITypeSymbol type) => type.ToDisplayString(Full);
 }

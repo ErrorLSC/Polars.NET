@@ -334,6 +334,15 @@ module internal SetStages =
         let replace (parameter: ParameterExpression) (value: Expression) (body: Expression) =
             { new ExpressionVisitor() with
                 override _.VisitParameter p = if obj.ReferenceEquals(p, parameter) then value else p }.Visit body
+        // A method that gives null for a sequence fails, as reading its items does in .NET.
+        let isByCall = PipelineStageParser.isGivenByCall colLam || row.Name = "__held"
+        let there (list: ScalarExpr) =
+            if not isByCall then
+                list
+            else
+                let none = { Kind = QueryErrorKind.InvalidOperation; Message = "A method that gives the items of a SelectMany gave null, or was not called for a null it has no room for: give an empty sequence for no items." }
+                let count = ScalarExpr.Conditional(ScalarExpr.Unary(UnaryOp.IsNull, list), ScalarExpr.Literal(LiteralValue.Int64 0L), ScalarExpr.Literal(LiteralValue.Int64 1L))
+                ScalarExpr.Function(ScalarFunction.AssertCount { Min = 1L; Max = None; TooFew = none; TooMany = none }, [ count; list; ScalarExprOps.unguarded ], LogicalType.Unknown)
         // The rows with an element each, and the element's value once the operators above the list ran over it.
         let rec rowsOf (sequence: Expression) : (CompiledLogicalQuery * Expression) option =
             match ExpressionPatterns.unwrap sequence with
@@ -355,7 +364,7 @@ module internal SetStages =
                     None
                 else
                     ExprTranslator.tryTranslateToScalar (StageContext.makeCtx rowShape row.Type row.Name state.Plan) list
-                    |> Option.map (ListTranslator.asElements list.Type)
+                    |> Option.map (ListTranslator.asElements list.Type >> there)
                     |> Option.map (fun elements ->
                         let plan = LogicalPlan.Explode(LogicalPlan.WithColumns(state.Plan, [ item, elements ]), [ item ], false, false)
                         { state with Plan = plan }, Expression.Parameter(elementType, $"__key_col_{item}") :> Expression)
@@ -367,9 +376,34 @@ module internal SetStages =
                     match resSelOpt with
                     | Some result -> Expression.Lambda(result.Body |> replace result.Parameters.[0] row |> replace result.Parameters.[1] value, row)
                     | None -> Expression.Lambda(value, row)
-                RowStages.tryProject rows rowShape columns result)
+                match result.Body with
+                // The items themselves, objects: a column for each member.
+                | ColumnResolver.ObjectColumn column ->
+                    let fields =
+                        [ for m in Kaminari.Sazanami.Data.Building.RowLayout.Members result.Body.Type ->
+                              m.Name, ScalarExpr.Function(ScalarFunction.StructFieldByName, [ ScalarExpr.Column column; ScalarExpr.Literal(LiteralValue.String m.Name) ], LogicalType.Unknown) ]
+                    Some(LogicalPlan.Project(rows.Plan, fields), RowShape.Empty)
+                | _ -> RowStages.tryProject rows rowShape columns result)
         match exploded with
         | Some(plan, shape) -> continueWith { state with Plan = plan } shape tail
+        // What a method of the caller's gives of rows of another query (the matches of a join): a value of the row first, which a projection makes, then its items.
+        | None when PipelineStageParser.isGivenByCall colLam ->
+            let rec call (e: Expression) =
+                match ExpressionPatterns.unwrap e with
+                | :? MethodCallExpression as step when step.Method.DeclaringType = typeof<System.Linq.Enumerable> -> call step.Arguments.[0]
+                | given -> given
+            let given = call colLam.Body
+            // (Of a type that says it is a list: a sequence in a row is taken for the matches of a join.)
+            let list = if given.Type.IsInterface then Expression.Call(typeof<System.Linq.Enumerable>, "ToArray", [| ClrTypeHelper.TryGetEnumerableElementType given.Type |], given) :> Expression else given
+            let holding = HeldRow.make false [ row; list ]
+            let held = Expression.Parameter(holding.Type, "__held")
+            let outer = HeldRow.read held 0 row.Type
+            let items =
+                { new ExpressionVisitor() with
+                    override _.Visit node = if obj.ReferenceEquals(node, given) then HeldRow.read held 1 list.Type else base.Visit node
+                    override _.VisitParameter p = if obj.ReferenceEquals(p, row) then outer else p }.Visit colLam.Body
+            let result = resSelOpt |> Option.map (fun r -> Expression.Lambda(replace r.Parameters.[0] outer r.Body, held, r.Parameters.[1]))
+            continueWith state rowShape (LinqStage.Project(Expression.Lambda(holding, row)) :: LinqStage.Explode(Expression.Lambda(items, held), result) :: tail)
         | None -> continueWith (fallback state) rowShape tail
 
     /// A SelectMany over an array written out (`x => new[] { new { M = "jan", V = x.Jan }, new { M = "feb", V = x.Feb } }`): each row once for

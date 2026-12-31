@@ -9,7 +9,7 @@ engine over Arrow arrays. Look here before calling a delegate for each row of a 
 |---|---|
 | How a method is called, or why it is not | `UserFunctions.Find(method, isGiven, out refusal)`: the code generated for it (`Sazanami.Generators/UserCalls`), else a delegate (up to eight parameters, not under Native AOT). A delegate of the caller's is the `Invoke` of its type, itself the first parameter |
 | One thread's calls of it, a block at a time | `UserFunction.Open` → `UserRun`: `Load` (the columns, or a constant, of each parameter), `Invoke` (once for each row wanted, in order), `Store` (the result as a block) |
-| A type of parameters or results | `UserValue` (`Of<T>`, `OrNull<T>`; `Given<T>`: any type, the same value on every row; `Items<TItems, T>`: an array, a `List` or an interface of an array, read from lists; `StoredAs`); its values in and out of blocks: `ScalarBuffer<T>` |
+| A type of parameters or results | `UserValue` (`Of<T>`, `OrNull<T>`; `Given<T>`: any type, the same value on every row; `Items<TItems, T>`: an array, a `List` or an interface of an array, read from lists, or made into one; `Row<T>`: an object of single values, by the readers and writers of rows; `StoredAs`); its values in and out of blocks: `ScalarBuffer<T>` |
 | The items of each row's list as values of .NET, side by side, for whatever is made of them (an array for a method, a fold's state) | `ItemRanges<T>` |
 | A value computed for each of some rows, by a struct the loop takes in | `RowValues.Write` over an `IRowValue<T>` |
 

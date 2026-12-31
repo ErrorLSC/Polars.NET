@@ -358,6 +358,16 @@ module internal PipelineStageParser =
         | :? NewArrayExpression as array -> array.NodeType = ExpressionType.NewArrayInit && array.Expressions.Count > 0
         | _ -> false
 
+    /// Whether a SelectMany's collection is what a method or a delegate of the caller's gives (perhaps with steps of LINQ's over it).
+    let isGivenByCall (collection: LambdaExpression) : bool =
+        let rec isCall (e: Expression) =
+            match ExpressionPatterns.unwrap e with
+            | :? InvocationExpression -> true
+            | :? MethodCallExpression as call when OperatorAndUdfTranslator.isUsersMethod call.Method -> true
+            | :? MethodCallExpression as call when call.Method.DeclaringType = typeof<System.Linq.Enumerable> && call.Arguments.Count > 0 -> isCall call.Arguments.[0]
+            | _ -> false
+        isCall collection.Body
+
     /// Desugars a .NET 11 GroupJoin downstream projection (g => body)
     /// into a classic 2-parameter result selector ((outer, innerGroup) => body)
     /// where g.Key maps to 'outer' and 'g' (as IEnumerable) maps to 'innerGroup'.
@@ -1907,6 +1917,15 @@ module internal PipelineStageParser =
         | MethodCall(m, null, [ first; second; StripQuotes(:? LambdaExpression as keySel) ]) when m.Name = "UnionBy" ->
             flattenStages first (LinqStage.Union(second, Some keySel) :: acc)
 
+        // A list a method of the caller's gives for each row, whatever it is given (the matches of a join, rows of another query).
+        | MethodCall(m, null, source :: StripQuotes(:? LambdaExpression as collection) :: rest) when
+            m.Name = "SelectMany" && collection.Parameters.Count = 1 && isGivenByCall collection
+            && FSharpAst.referencesParameter collection.Parameters.[0] collection.Body
+            && not (isGroupingType (getSequenceElementType source.Type)) && (groupsUnderLets source).IsNone
+            ->
+            let result = match rest with [ StripQuotes(:? LambdaExpression as r) ] -> Some r | _ -> None
+            flattenStages source (LinqStage.Explode(collection, result) :: acc)
+
         // A SelectMany over an independent sequence the outer row filters or projects: a cross join and filters; with
         // DefaultIfEmpty and key equalities, a left join.
         | :? MethodCallExpression as mc when (FSharpAst.tryUnnestCorrelatedSelectMany mc).IsSome ->
@@ -1955,7 +1974,7 @@ module internal PipelineStageParser =
                     | None -> [| group.Type; elementType |], []
                 flattenStages (Expression.Call(typeof<System.Linq.Queryable>, "SelectMany", types, Array.ofList (groups :: Expression.Quote collection :: result))) acc
             // Items made of each group: the group held in a row, whose values they read are computed first (GroupRows.carries).
-            elif isOverGroups && isArrayOfItems colSel then
+            elif isOverGroups && (isArrayOfItems colSel || isGivenByCall colSel) then
                 let group = colSel.Parameters.[0]
                 let holding = HeldRow.make false [ group ]
                 let row = Expression.Parameter(holding.Type, "__group_row")
@@ -1963,7 +1982,7 @@ module internal PipelineStageParser =
                 let hold = Expression.Lambda(holding, group)
                 let items = Expression.Lambda(inlineRows [ held ] colSel, row)
                 let result = resSelOpt |> Option.map (fun r -> Expression.Lambda(inlineRows [ held; r.Parameters.[1] ] r, row, r.Parameters.[1]))
-                flattenStages source (LinqStage.Project hold :: LinqStage.Unpivot(items, result) :: acc)
+                flattenStages source (LinqStage.Project hold :: (if isArrayOfItems colSel then LinqStage.Unpivot(items, result) else LinqStage.Explode(items, result)) :: acc)
             elif isOverGroups then
                 match source with
                 | MethodCall(gm, null, [ rows; StripQuotes(:? LambdaExpression as key) ]) when gm.Name = "GroupBy" ->

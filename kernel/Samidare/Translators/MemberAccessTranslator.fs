@@ -12,9 +12,11 @@ module internal MemberAccessTranslator =
         (ctx: TranslationContext)
         (memberExpr: Expression)
         : ScalarExpr option =
-        match tryResolveColumnNameWithContext ctx memberExpr with
-        | Some actualCol -> Some(ScalarExpr.Column actualCol)
-        | None ->
+        match tryResolveColumnNameWithContext ctx memberExpr, memberExpr with
+        | _, MemberAccess(ObjectColumn column, m) ->
+            Some(ScalarExpr.Function(ScalarFunction.StructFieldByName, [ ScalarExpr.Column column; ScalarExpr.Literal(LiteralValue.String m.Name) ], LogicalTypes.tryOfClrType memberExpr.Type |> Option.defaultValue LogicalType.Unknown))
+        | Some actualCol, _ -> Some(ScalarExpr.Column actualCol)
+        | None, _ ->
             let held =
                 match memberExpr with
                 | MemberAccess(inner, m) when not (isNull inner) && not (isNullableValue m) && not (isNullableHasValue m) && not (NullSemantics.isFSharpOptional inner.Type) ->

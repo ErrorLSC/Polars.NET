@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using System.Text;
 using Apache.Arrow.Types;
@@ -25,6 +26,9 @@ public abstract class UserValue
 
     /// <summary>One of those, or null.</summary>
     public static UserValue OrNull<T>() where T : struct => new OptionalValue<T>();
+
+    /// <summary>An object of single values each: a record, a class or a struct, one of <see cref="Items{TItems, T}"/>, or a result.</summary>
+    public static UserValue Row<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>() => new RecordValue<T>();
 
     /// <summary>
     /// Several values, each an <paramref name="item"/>, as the parameter's type <typeparamref name="TItems"/>: a <c>List&lt;T&gt;</c>, an array, or an interface an array has.
@@ -119,11 +123,12 @@ internal sealed class ItemsValue<TItems, T>(UserValue item) : UserValue where TI
 
     internal override bool IsSeveral => true;
 
-    internal override IArrowType Stored { get; } = new ListType(item.Stored);
+    // (Asked for once the types within are registered, not as this is.)
+    internal override IArrowType Stored => field ??= new ListType(item.Stored);
 
     private protected override bool HasItemsFrom(IArrowType type) => item.IsReadFrom(type);
 
-    internal override UserBuffer Open(IArrowType type) => new ItemsBuffer<TItems, T>((UserBuffer<T>)item.Open((type as NestedType)?.Fields[0].DataType ?? item.Stored), item.TakesNull);
+    internal override UserBuffer Open(IArrowType type) => new ItemsBuffer<TItems, T>((UserBuffer<T>)item.Open((type as NestedType)?.Fields[0].DataType ?? item.Stored));
 }
 
 /// <summary>The values of a block of rows that a user's method is given for a parameter, or gave.</summary>
@@ -138,8 +143,8 @@ internal abstract class UserBuffer : IDisposable
     /// <summary>The values of <paramref name="rows"/> of a column (those of others are undefined); null where the type has one.</summary>
     public abstract void Load(in ColumnBlock block, ReadOnlySpan<ulong> rows, int length, BlockScratch scratch);
 
-    /// <summary>Takes out of <paramref name="rows"/> those of a column that hold a null a method has no room for.</summary>
-    public virtual void LeaveOut(in ColumnBlock block, Span<ulong> rows, int length) { }
+    /// <summary>Takes out of <paramref name="rows"/> those of a column that hold a null there is no room for.</summary>
+    public virtual void LeaveOut(in ColumnBlock block, Span<ulong> rows, int length, BlockScratch scratch) { }
 
     /// <summary>The values as a column, null but for <paramref name="rows"/>, from which it takes those that are null (its memory is the column's from here on).</summary>
     public abstract ColumnBlock Store(Span<ulong> rows, int length, BlockScratch scratch);
@@ -153,6 +158,12 @@ internal abstract unsafe class UserBuffer<T> : UserBuffer
     private T[] _items = [];
 
     public UserColumn<T> Column { get; protected set; }
+
+    /// <summary>What is kept of a value a method gave, on the thread and at the time it gave it: of a sequence made as it is read, its items.</summary>
+    public virtual T Held(T value) => value;
+
+    /// <summary>Whether <see cref="Held"/> is of use.</summary>
+    public virtual bool Holds => false;
 
     public sealed override void Begin(int length, BlockScratch scratch)
     {
@@ -183,6 +194,13 @@ internal sealed class GivenBuffer<T> : UserBuffer<T>
 /// <summary>Values that are a type of <see cref="UserValue.Of{T}"/>, in or out of columns of <paramref name="type"/>.</summary>
 internal sealed unsafe class ScalarBuffer<T>(IArrowType type) : UserBuffer<T>
 {
+    public override void LeaveOut(in ColumnBlock block, Span<ulong> rows, int length, BlockScratch scratch)
+    {
+        if (typeof(T) == typeof(string) || block.AllValid && block.Encoding == BlockEncoding.Flat) return;
+        Span<ulong> valid = scratch.RentMask(length);
+        if (!block.LoadValid(valid)) Masks.And(rows, valid);
+    }
+
     private readonly StorageType _storage = StorageTypes.InBlocks(type);
     private readonly TextRoom? _room = typeof(T) == typeof(string) || typeof(T) == typeof(char) || typeof(T) == typeof(Guid) ? new() : null;
     private string?[] _entries = []; // of the dictionary read last, as far as they were asked for

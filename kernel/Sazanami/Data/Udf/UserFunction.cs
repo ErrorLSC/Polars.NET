@@ -46,6 +46,14 @@ public readonly unsafe struct UserColumn<T>
     internal ReadOnlySpan<T> Slice(int first, int count) =>
         count == 0 ? default : RuntimeHelpers.IsReferenceOrContainsReferences<T>() ? _items.AsSpan(first, count) : System.Runtime.InteropServices.MemoryMarshal.CreateReadOnlySpan(ref Unsafe.Add(ref Unsafe.AsRef<T>(_native), first), count);
 
+    /// <summary>Writes the values of some rows from <paramref name="first"/> on.</summary>
+    internal void Write(int first, ReadOnlySpan<T> values)
+    {
+        if (values.IsEmpty) return;
+        if (RuntimeHelpers.IsReferenceOrContainsReferences<T>()) values.CopyTo(_items.AsSpan(first));
+        else values.CopyTo(System.Runtime.InteropServices.MemoryMarshal.CreateSpan(ref Unsafe.Add(ref Unsafe.AsRef<T>(_native), first), values.Length));
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal void Set(int row, T value)
     {
@@ -126,8 +134,8 @@ internal abstract unsafe class UserRun(UserFunction function, IUserArgument[] ar
         for (int p = 0; p < arguments.Length; p++)
         {
             if (arguments[p] is not UserInput given) continue;
-            Buffers[p].LeaveOut(inputs[given.Input], rows, length);
-            if (!given.SkipsNull) continue;
+            Buffers[p].LeaveOut(inputs[given.Input], rows, length, scratch);
+            if (!given.SkipsNull || !function.Parameters[p].TakesNull) continue; // (a text to call the method on)
             Span<ulong> valid = scratch.RentMask(length);
             if (!inputs[given.Input].LoadValid(valid)) Masks.And(rows, valid);
         }
@@ -151,7 +159,18 @@ internal abstract unsafe class UserRun(UserFunction function, IUserArgument[] ar
 internal sealed class UserRun<TCall, TResult>(UserFunction function, IUserArgument[] arguments, Delegate? target) : UserRun(function, arguments)
     where TCall : struct, IUserCall<TCall, TResult>
 {
-    public override void Invoke(ReadOnlySpan<ulong> rows) => RowValues.Write(TCall.Open(new(Buffers, target)), rows, ((UserBuffer<TResult>)Results).Column);
+    public override void Invoke(ReadOnlySpan<ulong> rows)
+    {
+        TCall call = TCall.Open(new(Buffers, target));
+        var results = (UserBuffer<TResult>)Results;
+        if (results.Holds) RowValues.Write(new Held(call, results), rows, results.Column);
+        else RowValues.Write(call, rows, results.Column);
+    }
+
+    private readonly struct Held(TCall call, UserBuffer<TResult> results) : IRowValue<TResult>
+    {
+        public TResult Invoke(int row) => results.Held(call.Invoke(row));
+    }
 }
 
 internal static class RowValues

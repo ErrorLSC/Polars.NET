@@ -34,6 +34,9 @@ public sealed class UserMethodTests
         (int Id, int? N)[] rows = [.. Items.AsQuery().Where(static x => x.Id < 9).LeftJoin(Items.AsQuery().Where(static y => y.Id % 2 == 0), static x => x.Id, static y => y.Id, static (x, y) => new { x.Id, y })
             .GroupBy(static p => p.Id / 2).Select(static g => new { g.Key, N = (int?)Several.Folded(g.Select(p => p.y!.Id).ToArray()) }).ToList().Select(static r => (r.Key, r.N))];
         Assert.Equal([(0, null), (1, null), (2, null), (3, null), (4, Several.Folded([8]))], rows);
+        // Of rows that are such objects themselves, whole.
+        Week[] weeks = [.. Items.Select(static x => new Week(x.Id, x.Price))];
+        Assert.Equal(weeks.GroupBy(static w => w.Step % 3).Select(static g => Several.Weeks([.. g], 9)), weeks.AsQuery().GroupBy(static w => w.Step % 3).Select(static g => Several.Weeks(g.ToArray(), 9)).ToList());
         Tagged[] tagged = [new(1, null), new(2, []), new(3, ["a", "bc"])];
         Assert.Equal([1, 0, 0], tagged.AsQuery().Select(static x => Several.IsNone(x.Tags)).ToList());
         Assert.Equal([0, 32], tagged.AsQuery().Where(static x => x.Id > 1).Select(static x => Several.Tags(x.Tags!)).ToList());
@@ -87,6 +90,10 @@ public sealed class UserMethodTests
         Assert.Equal("no stock at all", Assert.Throws<InvalidOperationException>(() => Items.AsQuery().Select(static x => Open.PerUnit(x.Price, x.Id % 3)).ToList()).Message);
         Assert.Equal("item 17", Assert.Throws<ArgumentException>(() => Items.AsQuery().Select(static x => Fails(x.Id)).ToList()).Message);
         Assert.Equal("no values", Assert.Throws<ArgumentException>(() => Items.AsQuery().GroupBy(static x => x.Id % 7).Select(static g => Several.Least(g.Where(x => x.Id < 0).Select(x => x.Price).ToArray())).ToList()).Message);
+        // A sequence is read to its end where the method is called, and fails there.
+        Assert.Equal("at 3", Assert.Throws<ArgumentException>(() => Items.AsQuery().SelectMany(static x => FailingAt(x.Id)).ToList()).Message);
+        Assert.Contains("gave null", Assert.Throws<InvalidOperationException>(() => Items.AsQuery().SelectMany(static x => NoItems(x.Id)!).ToList()).Message, StringComparison.Ordinal);
+        Assert.Contains("gave null", Assert.Throws<InvalidOperationException>(() => Items.AsQuery().GroupBy(static x => x.Id % 7).SelectMany(static g => NoItems(g.Sum(x => x.Id))!).ToList()).Message, StringComparison.Ordinal);
         // A row behind the last one taken fails nothing.
         Assert.Equal(10, Items.AsQuery().Select(static x => Fails(x.Id)).Take(10).ToList().Count);
         Assert.Equal(0, Items.AsQuery().Select(static x => Fails(x.Id)).First());
@@ -96,6 +103,14 @@ public sealed class UserMethodTests
     }
 
     internal static int Fails(int id) => id % 1000 >= 17 ? throw new ArgumentException($"item {id}") : id;
+
+    internal static IEnumerable<int> FailingAt(int id)
+    {
+        yield return id;
+        if (id >= 3) throw new ArgumentException($"at {id}");
+    }
+
+    internal static int[]? NoItems(int id) => id > 4 ? null : [id];
 
     internal static bool FailsOf(string tag) => tag == "t1" ? throw new ArgumentException(tag) : false;
 
@@ -122,6 +137,8 @@ public sealed class UserMethodTests
 
     internal static double OfSet(HashSet<string> tags) => tags.Count;
 
+    internal static Dictionary<int, double> Map(int id) => new() { [id] = id };
+
     internal static double OfRows(IEnumerable<Item> rows) => rows.Count();
 
     /// <summary>What is not called is refused before a row is read, with the reason.</summary>
@@ -130,6 +147,7 @@ public sealed class UserMethodTests
     {
         Assert.Contains("write a static method, and pass it the columns", Message(static q => q.Select(static x => x.Total())), StringComparison.Ordinal);
         Assert.Contains("'tags' is a HashSet`1", Message(static q => q.Select(static x => OfSet(x.Tags.ToHashSet()))), StringComparison.Ordinal);
+        Assert.Contains("it gives a Dictionary`2", Message(static q => q.SelectMany(static x => Map(x.Id)).Select(static p => p.Value)), StringComparison.Ordinal);
         Assert.Contains("'OfRows' is given rows of a group", Message(static q => q.GroupBy(static x => x.Id % 7).Select(static g => OfRows(g))), StringComparison.Ordinal);
         Assert.Contains("'rows' is a IEnumerable`1", Message(static q => q.GroupBy(static x => x.Id % 7).Select(static g => OfRows(g.Where(x => x.IsOpen).ToList()))), StringComparison.Ordinal);
         Func<Item, double> ofRow = static x => x.Price;

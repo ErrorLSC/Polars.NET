@@ -59,7 +59,11 @@ public sealed class QueryRowGenerator : IIncrementalGenerator
         }
         else if (model.GetSymbolInfo(node, stop).Symbol is IMethodSymbol called)
         {
-            if (UserCalls.Of((InvocationExpressionSyntax)node, called, query, model, stop) is { } user) return ImmutableArray.Create(user);
+            if (UserCalls.Of((InvocationExpressionSyntax)node, called, query, model, stop) is { } user)
+            {
+                foreach (ITypeSymbol record in UserCalls.Records(called)) found.Row(record);
+                return found.Types.Add(user);
+            }
             if (RowTypes.FullName(called.ContainingType) == "System.Linq.Enumerable") return UserCalls.OfItems((InvocationExpressionSyntax)node, query, model, stop).ToImmutableArray();
             if (called is not { IsGenericMethod: true } method) return ImmutableArray<GeneratedType>.Empty;
             bool ofQueryable = RowTypes.FullName(method.ContainingType) is "System.Linq.Queryable" or "Kaminari.Linq.AsyncQueryExtensions";
