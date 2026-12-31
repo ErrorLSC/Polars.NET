@@ -22,9 +22,15 @@ module internal SqlParser =
           "OFFSET"; "FETCH"; "CAST"; "DESC"; "ASC" ]
 
     /// The functions of FROM that read files.
-    let private fileFunctions =
+    let fileFunctions =
         System.Collections.Frozen.FrozenSet.ToFrozenSet(
             [ "read_parquet"; "parquet_scan"; "read_csv"; "read_csv_auto"; "read_json"; "read_json_auto"; "read_ndjson"; "read_ndjson_auto"; "read_arrow"; "read_ipc"; "read_feather"; "read_avro"; "read_orc"; "read_xlsx"; "read_excel" ],
+            StringComparer.OrdinalIgnoreCase)
+
+    /// Words read with a parenthesis behind them as something else than a function's name, or as a function whose arguments have a grammar of their own, that are not reserved.
+    let ownFunctions =
+        System.Collections.Frozen.FrozenSet.ToFrozenSet(
+            [ "any"; "some"; "columns"; "values"; "rollup"; "cube"; "array"; "interval"; "position"; "extract"; "range"; "generate_series"; "struct_pack"; "struct_insert"; "percentile_cont"; "percentile_disc" ],
             StringComparer.OrdinalIgnoreCase)
 
     /// The edit distance of two words, ignoring case (insertions, deletions, substitutions, adjacent swaps).

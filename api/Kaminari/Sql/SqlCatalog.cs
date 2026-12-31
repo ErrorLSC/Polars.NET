@@ -11,7 +11,7 @@ using Kernel = Kaminari.Samidare.Sql;
 namespace Kaminari.Sql;
 
 /// <summary>
-/// The tables SQL queries read, by name: files, rows in memory, LINQ queries and other SQL queries, all run by the managed engine.
+/// The tables SQL queries read, by name: files, rows in memory, LINQ queries and other SQL queries, all run by the managed engine; and the functions of .NET code they call.
 /// <code>
 /// SqlCatalog catalog = new();
 /// catalog.Add("sales", Query.ScanParquet("sales/*.parquet"));
@@ -91,6 +91,35 @@ public sealed class SqlCatalog
     {
         ArgumentNullException.ThrowIfNull(name);
         return _names.Remove(name) && _tables.Unregister(name);
+    }
+
+    /// <summary>
+    /// Adds a function of .NET code, which the catalog's queries call by its name: <c>catalog.AddFunction("band", Planning.Band)</c>, <c>catalog.AddFunction("rate", (double need) => need * factor)</c>,
+    /// then <c>SELECT band(need), count(*) FROM sales GROUP BY band(need)</c>.
+    /// </summary>
+    /// <param name="name">Its name, found in any case. There is one function of a name, and none of SQL's own may be hidden.</param>
+    /// <param name="function">
+    /// A method's name, a lambda with its parameters' types, or a delegate. It takes one value or more and gives one: numbers, <see cref="bool"/>, <see cref="string"/>, <see cref="char"/>, dates and times, <see cref="Guid"/>, enums (their names, in SQL), or one of them or null.
+    /// A method with overloads needs the one meant, <c>(Func&lt;double, string&gt;)Planning.Band</c>.
+    /// </param>
+    /// <remarks>
+    /// A value is given as the parameter has it, or widened where that loses nothing in SQL (an <c>INTEGER</c> for a <see cref="double"/>); any other needs a <c>CAST</c>. A null for a parameter without room for one gives null, without a call. Several threads call it at the same time, on rows
+    /// in no order, and it is taken to give the same for the same values. What it throws is the query's failure, as it is.
+    /// </remarks>
+    /// <exception cref="ArgumentException">There is a function of this name, SQL has one itself, or the engine cannot call this one: the message says why.</exception>
+    public void AddFunction(string name, Delegate function)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(name);
+        ArgumentNullException.ThrowIfNull(function);
+        if (!_tables.RegisterFunction(name, SqlFrontend.Function(name, function))) throw new ArgumentException($"The catalog has a function '{name}' (case does not tell names apart, nor do parameters). Remove it first to put another in its place.", nameof(name));
+    }
+
+    /// <summary>Removes a function. Queries made before keep it.</summary>
+    /// <returns>Whether there was one.</returns>
+    public bool RemoveFunction(string name)
+    {
+        ArgumentNullException.ThrowIfNull(name);
+        return _tables.UnregisterFunction(name);
     }
 
     /// <summary>

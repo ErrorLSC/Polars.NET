@@ -54,6 +54,7 @@
     <Compile Include="Sql/SqlTypes.fs" />
     <Compile Include="Sql/SqlUuids.fs" />
     <Compile Include="Sql/SqlScope.fs" />
+    <Compile Include="Sql/SqlUserFunctions.fs" />
     <Compile Include="Sql/SqlMaps.fs" />
     <Compile Include="Sql/SqlFunctions.fs" />
     <Compile Include="Sql/SqlPatterns.fs" />

@@ -30,16 +30,24 @@ public static class UserFunctions
     /// <summary>Whether a method is called on its first parameter: it is not static.</summary>
     internal static bool IsOnFirst(MethodInfo method) => !method.IsStatic;
 
+    /// <summary>The method that calls what <paramref name="function"/> does: its own, where that is static and has generated code, else the <c>Invoke</c> of its type, which is called on it.</summary>
+    [UnconditionalSuppressMessage("Trimming", "IL2075", Justification = "The Invoke of a type of delegates is never trimmed.")]
+    internal static MethodInfo Called(Delegate function) =>
+        function.Target is null && function.GetInvocationList().Length == 1 && function.Method is { IsStatic: true } method && Generated(method, method.GetParameters()) is not null ? method : function.GetType().GetMethod("Invoke")!;
+
     /// <summary>How <paramref name="method"/> is called, or null and why it is not.</summary>
     /// <param name="method">The method. What one that is not static is called on is its first parameter.</param>
     /// <param name="isGiven">Of each parameter whether it is one value for every row, which may be of any type.</param>
     /// <param name="refusal">Why it is not called.</param>
-    internal static UserFunction? Find(MethodInfo method, ReadOnlySpan<bool> isGiven, out string refusal)
+    /// <param name="written">Of the <c>Invoke</c> of a delegate the method behind it, whose parameters have the names the caller knows.</param>
+    internal static UserFunction? Find(MethodInfo method, ReadOnlySpan<bool> isGiven, out string refusal, MethodInfo? written = null)
     {
         refusal = "";
         method = method.GetBaseDefinition();
         ParameterInfo[] own = method.GetParameters();
-        (Type Type, string Name)[] parameters = [.. method.IsStatic ? [] : ((Type, string)[])[(method.DeclaringType!, "this")], .. own.Select(static p => (p.ParameterType, p.Name ?? ""))];
+        // (A static method behind a delegate may have one more, which the delegate holds.)
+        IEnumerable<ParameterInfo> named = written?.GetParameters() is { } its && its.Length >= own.Length ? its.TakeLast(own.Length) : own;
+        (Type Type, string Name)[] parameters = [.. method.IsStatic ? [] : ((Type, string)[])[(method.DeclaringType!, "this")], .. own.Zip(named, static (p, n) => (p.ParameterType, n.Name ?? p.Name ?? ""))];
         if (parameters.Length == 0) refusal = "it has no parameters";
         for (int p = 0; p < parameters.Length && refusal.Length == 0; p++)
         {
@@ -53,7 +61,7 @@ public static class UserFunctions
         if (refusal.Length == 0 && !IsValue(method.ReturnType) && !IsRecord(method.ReturnType) && ItemOf(method.ReturnType) is null) refusal = $"it gives a {Shown(method.ReturnType)}, no single value ({Values}), no object of those, nor several of them";
         if (refusal.Length > 0) return null;
         if (Generated(method, own) is { } generated) return generated;
-        const string None = "no code was generated for it: that is made of methods a C# query calls and the project's code can name (make it, and the type it is in, internal or public)";
+        const string None = "no code was generated for it: that is made of what a C# query calls or AddFunction is given, where the project's code can name it (make a method, and the types it is of, internal or public)";
         // (A delegate is called itself: it is no parameter then.)
         bool isInvoke = method.DeclaringType!.IsSubclassOf(typeof(Delegate));
         int given = isInvoke ? own.Length : parameters.Length;

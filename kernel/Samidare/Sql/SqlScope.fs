@@ -3,7 +3,22 @@ namespace Kaminari.Samidare.Sql
 open System
 open Kaminari.Samidare.IR
 
-/// Where a query's tables come from.
+/// A value a function of the catalog takes.
+type SqlFunctionParameter =
+    { Type: LogicalType
+      /// The names its numbers go by, where it is an enum: it takes them as texts too.
+      Names: EnumMapping option }
+
+/// A function of the catalog as a query sees it: the values it takes, what it gives, and its call. (How it is computed is the expression's to say: by .NET code, or by an
+/// expression of SQL's.)
+[<NoEquality; NoComparison>]
+type SqlFunction =
+    { Parameters: SqlFunctionParameter list
+      Result: LogicalType
+      /// Its value for arguments of the parameters' types, or of another decimal than theirs.
+      Call: ScalarExpr list -> ScalarExpr }
+
+/// Where a query's tables and functions come from.
 type ISqlCatalog =
     /// The tables a one-part name may refer to: one, none, or several when only case tells registered names apart
     /// (an unquoted part ignores case, a quoted one matches exactly).
@@ -13,10 +28,15 @@ type ISqlCatalog =
     abstract TimeZone: string
     /// The names tables are registered under (for a suggestion when a name finds none).
     abstract TableNames: string list
+    /// The function of a name, in any case.
+    abstract FindFunction: name: string -> SqlFunction option
+    /// The names functions are registered under (for a suggestion).
+    abstract FunctionNames: string list
 
-/// Tables registered by name.
+/// Tables and functions registered by name.
 type SqlCatalog() =
     let tables = ResizeArray<string * ILogicalTableSource>()
+    let functions = System.Collections.Generic.Dictionary<string, SqlFunction>(StringComparer.OrdinalIgnoreCase)
 
     /// Registers a table under a name; a name registered again (exactly) is replaced.
     member _.Register(name: string, source: ILogicalTableSource) =
@@ -28,9 +48,22 @@ type SqlCatalog() =
     /// Removes the tables of a name, ignoring case; whether there was one.
     member _.Unregister(name: string) : bool = tables.RemoveAll(fun (n, _) -> String.Equals(n, name, StringComparison.OrdinalIgnoreCase)) > 0
 
+    /// Registers a function; whether there was none of its name, ignoring case.
+    member _.RegisterFunction(name: string, called: SqlFunction) : bool = functions.TryAdd(name, called)
+
+    /// Removes a function; whether there was one.
+    member _.UnregisterFunction(name: string) : bool = functions.Remove name
+
     member val TimeZone = "UTC" with get, set
 
     interface ISqlCatalog with
+        member _.FindFunction name =
+            match functions.TryGetValue name with
+            | true, found -> Some found
+            | _ -> None
+
+        member _.FunctionNames = List.ofSeq functions.Keys
+
         member this.TimeZone = this.TimeZone
 
         member _.TableNames = tables |> Seq.map fst |> List.ofSeq

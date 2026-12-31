@@ -25,6 +25,7 @@
     <Compile Include="../Kaminari.Tests/ValueShapes.cs" Link="Shapes/ValueShapes.cs" />
     <Compile Include="../Kaminari.Tests/ListShapes.cs" Link="Shapes/ListShapes.cs" />
     <Compile Include="../Kaminari.Tests/UserMethods.cs" Link="Shapes/UserMethods.cs" />
+    <Compile Include="../Kaminari.Tests/SqlFunctions.cs" Link="Shapes/SqlFunctions.cs" />
     <Compile Include="../Kaminari.Tests/ShapeText.cs" Link="Shapes/ShapeText.cs" />
     <ProjectReference Include="..\..\api\Kaminari\Kaminari.csproj" />
     <ProjectReference Include="..\..\kernel\Seseragi\Files\Seseragi.Files.csproj" />

@@ -30,7 +30,7 @@ module SqlExpressionTests =
     let private noSubqueries: SqlBinder -> SqlQuery -> SqlSubquery = fun _ _ -> failwith "no subqueries here"
 
     let private binderOf (scope: SqlScope) text aggregates =
-        { Text = text; Zone = "UTC"; Scope = scope; Aggregates = aggregates; WindowsRefused = None; Unnests = SqlUnnests.Refused "here"; Subquery = noSubqueries; NextScope = (fun () -> failwith "no subqueries here"); WindowRefusal = fun _ -> None }
+        { Text = text; Zone = "UTC"; Catalog = SqlCatalog(); Scope = scope; Aggregates = aggregates; WindowsRefused = None; Unnests = SqlUnnests.Refused "here"; Subquery = noSubqueries; NextScope = (fun () -> failwith "no subqueries here"); WindowRefusal = fun _ -> None }
 
     let private plainScope = { Relations = [ sales ]; Outer = None }
 

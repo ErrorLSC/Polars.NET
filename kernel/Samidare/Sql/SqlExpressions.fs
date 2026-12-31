@@ -48,6 +48,8 @@ type internal SqlBinder =
     { Text: string
       /// The time zone the clocks of the query show (ISqlCatalog.TimeZone).
       Zone: string
+      /// Where the functions that are not SQL's own come from.
+      Catalog: ISqlCatalog
       Scope: SqlScope
       Aggregates: SqlAggregates
       /// Where window functions are refused, the text naming where; None where they are allowed (SELECT, ORDER BY).
@@ -166,6 +168,13 @@ module internal SqlExpressions =
 
     /// Functions of a list and of what is worked out for each item of it (`x -> x + 1`).
     let private itemNames = SqlLexer.itemFunctions
+
+    /// The names of SQL's own functions.
+    let private ownNames = Set.unionMany [ aggregateNames; rankNames; navigationNames; distributionNames; scalarNames ]
+
+    /// Whether a name, in any case, is one SQL has itself: of a function, or a word that stands for something else in front of a parenthesis.
+    let isOwnName (name: string) =
+        ownNames.Contains(name.ToLowerInvariant()) || itemNames.Contains(name.ToLowerInvariant()) || SqlParser.ownFunctions.Contains name || SqlParser.fileFunctions.Contains name || SqlLexer.isReserved name
 
     let private functionName (call: SqlFunctionCall) =
         match call.Name with
@@ -3600,9 +3609,37 @@ module internal SqlExpressions =
                 | _ -> ScalarExpr.Unary(UnaryOp.Negate, measured VectorMetric.InnerProduct)
             value expr t
 
+    /// A call of a function of the catalog.
+    and private catalogFunction (binder: SqlBinder) (span: SqlSpan) (name: string) (called: SqlFunction) (arguments: SqlExpr list) : SqlValue =
+        if arguments.Length <> called.Parameters.Length then
+            fail binder span $"{name}() takes {called.Parameters.Length} argument(s), not {arguments.Length}" None
+        value (called.Call(List.mapi2 (fun i parameter argument -> givenTo binder name i parameter argument (bind binder argument)) called.Parameters arguments)) called.Result
+
+    /// A value as a parameter of the catalog's function `name` takes it: of its type, or of one whose values it holds as SQL has it (an INTEGER for a DOUBLE), and
+    /// a literal read as one (`'2024-01-31'` for a DATE). Another is not converted unasked.
+    and private givenTo (binder: SqlBinder) (name: string) (index: int) (parameter: SqlFunctionParameter) (argument: SqlExpr) (v: SqlValue) : ScalarExpr =
+        let isLiteral = match v.Expr with ScalarExpr.Literal _ -> true | _ -> false
+        let converted (t: LogicalType) = (convert binder argument.Span v t).Expr
+        match SqlTypes.classify v.Type, SqlTypes.classify parameter.Type with
+        | SqlTypeClass.Null, _ -> lit (LiteralValue.Null parameter.Type)
+        | SqlTypeClass.String, _ when parameter.Names.IsSome -> ScalarExpr.EnumConvert(EnumConversion.ToValue, v.Expr, parameter.Names.Value)
+        | given, taken when given = taken -> v.Expr
+        | SqlTypeClass.Decimal _, SqlTypeClass.Decimal _ -> v.Expr
+        | SqlTypeClass.Integer(bits, signed), SqlTypeClass.Decimal _ -> converted (SqlTypes.decimal (SqlTypes.integerDecimal bits signed))
+        | (SqlTypeClass.Integer _ | SqlTypeClass.Decimal _), _ when (widenLiteral v.Expr parameter.Type).IsSome -> converted parameter.Type
+        // (Which SQL has meet a REAL in a DOUBLE, for those it does not hold.)
+        | SqlTypeClass.Integer(bits, _), SqlTypeClass.Floating 32 when bits <= 16 -> converted parameter.Type
+        | given, taken when (given <> SqlTypeClass.String || isLiteral) && (SqlTypes.common v.Type parameter.Type |> Option.exists (fun t -> SqlTypes.classify t = taken)) -> converted parameter.Type
+        | _ ->
+            let taken = if parameter.Names.IsSome then $"{SqlTypes.display LogicalTypes.String} or {SqlTypes.display parameter.Type}" else SqlTypes.display parameter.Type
+            fail binder argument.Span $"Argument {index + 1} of {name}() is of type {taken}, not {SqlTypes.display v.Type}" (Some $"Convert it with CAST(... AS {SqlTypes.display (if parameter.Names.IsSome then LogicalTypes.String else parameter.Type)}).")
+
     and private scalarFunction (binder: SqlBinder) (span: SqlSpan) (name: string) (call: SqlFunctionCall) : SqlValue =
         if call.Distinct then fail binder span $"DISTINCT is for aggregates, not {name}()" None
         if call.Star then fail binder span $"{name}(*) is not a function call; only count(*) is" None
+        match binder.Catalog.FindFunction name with
+        | Some called -> catalogFunction binder span name called call.Arguments
+        | None ->
         if itemNames.Contains name then ofItems binder span name call
         elif name = "list_zip" || name = "array_zip" then zip binder call
         elif name = "unnest" then
@@ -4525,7 +4562,7 @@ module internal SqlExpressions =
                 | None -> fail binder call.Arguments.[0].Span "The argument of grouping() must be a GROUP BY key" None
             | SqlAggregates.Refused where -> fail binder span $"grouping() is not allowed {where}" None
         | _ ->
-            let known = Set.unionMany [ aggregateNames; rankNames; navigationNames; distributionNames; scalarNames ] |> Set.toList
+            let known = Set.toList ownNames @ binder.Catalog.FunctionNames
             let hint =
                 match name with
                 | "age" -> Some "date_sub('month', a, b) counts the whole months from a to b, date_sub('day', a, b) the days; b - a is the time between them."

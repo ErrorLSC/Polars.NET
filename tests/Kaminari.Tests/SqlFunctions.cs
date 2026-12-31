@@ -1,0 +1,112 @@
+using System.Data.Common;
+using System.Runtime.CompilerServices;
+using Kaminari.Linq;
+using static Kaminari.Tests.UserMethods;
+using SqlCatalog = Kaminari.Sql.SqlCatalog;
+
+namespace Kaminari.Tests;
+
+/// <summary>
+/// SQL that calls functions of the caller's (<c>SqlCatalog.AddFunction</c>), beside LINQ to Objects calling them: through delegates in Kaminari.Tests, which has no generated code, and
+/// through generated code, under the JIT and Native AOT, in Kaminari.Aot.Tests.
+/// </summary>
+internal static class SqlFunctions
+{
+    /// <summary>The items as a table, and the functions.</summary>
+    public static SqlCatalog Catalog()
+    {
+        SqlCatalog catalog = new();
+        catalog.Add("items", Items.AsQuery());
+        double by = 3;
+        Tariff tariff = new(1.5);
+        Func<int?, int?> halved = Open.Halved;
+        catalog.AddFunction("band", Open.Band);
+        catalog.AddFunction("Taxed", Open.Taxed);
+        catalog.AddFunction("scaled", (double price) => price * by);
+        catalog.AddFunction("tariff", tariff.Of);
+        catalog.AddFunction("halved", halved);
+        catalog.AddFunction("joined", Open.Joined);
+        catalog.AddFunction("rounded", Open.Rounded);
+        catalog.AddFunction("later", Open.Later);
+        catalog.AddFunction("next_month", Open.NextMonth);
+        catalog.AddFunction("noon", Open.Noon);
+        catalog.AddFunction("tomorrow", Open.Tomorrow);
+        catalog.AddFunction("turned", Open.Turned);
+        catalog.AddFunction("other", Open.Other);
+        catalog.AddFunction("other_or_null", Open.OtherOrNull);
+        catalog.AddFunction("capital", Open.Upper);
+        catalog.AddFunction("mixed", Open.Mixed);
+        catalog.AddFunction("weighed", Open.Weighed);
+        catalog.AddFunction("per_unit", Open.PerUnit);
+        catalog.AddFunction("is_dear", Open.IsDear);
+        catalog.AddFunction("same_long", (Func<long, long>)Open.Same);
+        catalog.AddFunction("local", Local);
+        catalog.AddFunction("own", Own);
+        catalog.AddFunction("limited", new Limit(500).Cut);
+        return catalog;
+
+        static string Local(int id, bool isOpen) => isOpen ? $"open {id}" : "shut";
+    }
+
+    // (Named here alone: no query of LINQ's has code made for it.)
+    internal static string? Own(DateOnly day, short small, float rate) => small % 2 == 0 ? null : $"{day.Day}/{small}/{(int)rate}";
+
+    /// <summary>The rows a query of the catalog gives, a value or a tuple of them each. (Read without a type: each type of rows is much code of a native app.)</summary>
+    public static List<object?> Run(string sql)
+    {
+        using DbDataReader reader = Catalog().Query(sql).ToDataReader();
+        List<object?> rows = [];
+        while (reader.Read())
+        {
+            object?[] values = [.. Enumerable.Range(0, reader.FieldCount).Select(i => reader.IsDBNull(i) ? null : reader.GetValue(i))];
+            rows.Add(values is [var one] ? one : new Several(values));
+        }
+        return rows;
+    }
+
+    private sealed class Several(object?[] values) : ITuple
+    {
+        public object? this[int index] => values[index];
+
+        public int Length => values.Length;
+    }
+
+    /// <summary>A query of the catalog, and what LINQ to Objects gives.</summary>
+    public static readonly (string Name, string Text, Func<object?> Expected)[] Queries =
+    [
+        ("a method, in any case", "SELECT Id, BAND(Price), \"Band\"(Price * 2) FROM items ORDER BY Id", static () => Items.Select(static x => (x.Id, Open.Band(x.Price), Open.Band(x.Price * 2)))),
+        ("a key", "SELECT band(Price) AS b, count(*), sum(Id) FROM items GROUP BY band(Price) HAVING band(max(Price)) <> 'none' ORDER BY b",
+            static () => Items.GroupBy(static x => Open.Band(x.Price)).OrderBy(static g => g.Key, StringComparer.Ordinal).Select(static g => (g.Key, g.LongCount(), g.Sum(static x => (long)x.Id)))),
+        ("a filter and an order", "SELECT Id FROM items WHERE taxed(Price) > 1000 AND is_dear(Price, Cost) ORDER BY scaled(-Price)",
+            static () => Items.Where(static x => Open.Taxed(x.Price) > 1000 && Open.IsDear(x.Price, x.Cost)).OrderBy(static x => -x.Price * 3).Select(static x => x.Id)),
+        ("in an aggregate, over a window", "SELECT Id, max(taxed(Price)) OVER (PARTITION BY Id % 7) FROM items ORDER BY Id",
+            static () => Items.Select(static x => (x.Id, Items.Where(y => y.Id % 7 == x.Id % 7).Max(static y => Open.Taxed(y.Price))))),
+        ("of a sum", "SELECT taxed(sum(Price)), sum(taxed(Price)) > 0 FROM items", static () => (object?)(((double, bool)[])[(Open.Taxed(Items.Sum(static x => x.Price)), true)])),
+        ("of a window", "SELECT Id, taxed(max(Price) OVER (PARTITION BY Id % 7)), band(avg(taxed(Price)) OVER ()) FROM items ORDER BY Id",
+            static () => Items.Select(static x => (x.Id, Open.Taxed(Items.Where(y => y.Id % 7 == x.Id % 7).Max(static y => y.Price)), Open.Band(Items.Average(static y => Open.Taxed(y.Price)))))),
+        ("of some rows, of each value once", "SELECT Id % 7, sum(DISTINCT halved(Stock)), max(taxed(Price)) FILTER (IsOpen), list_sum(list(halved(Id) ORDER BY Id DESC)) FROM items GROUP BY 1 ORDER BY 1",
+            static () => Items.GroupBy(static x => x.Id % 7).OrderBy(static g => g.Key).Select(static g => (g.Key, g.Select(static x => (long?)Open.Halved(x.Stock)).Distinct().Sum()!.Value, g.Where(static x => x.IsOpen).Max(static x => Open.Taxed(x.Price)), g.Sum(static x => (long?)Open.Halved(x.Id))!.Value))),
+        ("within one another", "SELECT band(taxed(tariff(Price))) FROM items ORDER BY Id", static () => Items.Select(static x => Open.Band(Open.Taxed(x.Price * 1.5)))),
+        ("a lambda, a local function", "SELECT scaled(Price), local(Id, IsOpen), own(Day, Small, Rate), limited(Price) FROM items ORDER BY Id", static () => Items.Select(static x => (x.Price * 3, x.IsOpen ? $"open {x.Id}" : "shut", Own(x.Day, x.Small, x.Rate), Math.Min(x.Price, 500)))),
+        ("nulls", "SELECT halved(Stock), joined(Name, Note), weighed(Weight, -1), taxed(Weight), taxed(NULL), halved(NULL) FROM items ORDER BY Id",
+            static () => Items.Select(static x => (Open.Halved(x.Stock), Open.Joined(x.Name, x.Note), Open.Weighed(x.Weight, -1), x.Weight is { } w ? Open.Taxed(w) : (double?)null, (double?)null, (int?)null))),
+        ("decimals", "SELECT rounded(Cost, 3), rounded(Cost::DECIMAL(12, 4), Tiny::INTEGER % 4), rounded(Id, 2), rounded(1.25, 1) FROM items ORDER BY Id",
+            static () => Items.Select(static x => (Open.Rounded(x.Cost, 3), Open.Rounded(x.Cost, x.Tiny % 4), Open.Rounded(x.Id, 2), Open.Rounded(1.25m, 1)))),
+        ("dates and times", "SELECT later(At, Took), next_month(Day), noon(Clock), epoch_ms(tomorrow(Seen)), later(Day, INTERVAL '2 hours'), next_month('2024-01-31'), later('2024-01-31 10:00:00', Took) FROM items ORDER BY Id",
+            static () => Items.Select(static x => (Open.Later(x.At, x.Took), Open.NextMonth(x.Day), Open.Noon(x.Clock), Open.Tomorrow(x.Seen).ToUnixTimeMilliseconds(), Open.Later(x.Day.ToDateTime(default), TimeSpan.FromHours(2)), new DateOnly(2024, 2, 29), Open.Later(new(2024, 1, 31, 10, 0, 0), x.Took)))),
+        ("UUIDs", "SELECT turned(\"Key\"), turned(turned(\"Key\")) = \"Key\", turned('00112233-4455-6677-8899-aabbccddeeff'), turned(\"Key\")::VARCHAR FROM items ORDER BY Id",
+            static () => Items.Select(static x => (Open.Turned(x.Key), true, Open.Turned(new("00112233-4455-6677-8899-aabbccddeeff")), Open.Turned(x.Key).ToString()))),
+        ("enums by their names", "SELECT other(Grade), other('High'), other_or_null(Maybe), other(Grade) = 'High', other(7::UTINYINT) FROM items ORDER BY Id",
+            static () => Items.Select(static x => (Open.Other(x.Grade).ToString(), "Low", Open.OtherOrNull(x.Maybe)?.ToString(), Open.Other(x.Grade) == Grade.High, "Low"))),
+        ("characters", "SELECT capital(Letter), capital('q') FROM items ORDER BY Id", static () => Items.Select(static x => (Open.Upper(x.Letter).ToString(), "Q"))),
+        ("numbers widened", "SELECT mixed(Big, Rate, Small, Tiny), mixed(Id, Small, Tiny, 3), taxed(Id), taxed(Cost), taxed(2), taxed(2.5), same_long(Id) FROM items ORDER BY Id",
+            static () => Items.Select(static x => (Open.Mixed(x.Big, x.Rate, x.Small, x.Tiny), Open.Mixed(x.Id, x.Small, x.Tiny, 3), Open.Taxed(x.Id), Open.Taxed((double)x.Cost), Open.Taxed(2), Open.Taxed(2.5), (long)x.Id))),
+        ("in a branch that is taken", "SELECT CASE WHEN Id % 3 <> 0 THEN per_unit(Price, Id % 3) ELSE -1 END, coalesce(Stock, CASE WHEN Id % 3 = 0 THEN halved(Id) END) FROM items ORDER BY Id",
+            static () => Items.Select(static x => (x.Id % 3 != 0 ? Open.PerUnit(x.Price, x.Id % 3) : -1, x.Stock ?? Open.Halved(x.Id)))),
+        ("behind a filter", "SELECT per_unit(Price, Id % 3) FROM items WHERE Id % 3 <> 0 ORDER BY Id", static () => Items.Where(static x => x.Id % 3 != 0).Select(static x => Open.PerUnit(x.Price, x.Id % 3))),
+        ("without a table", "SELECT band(5), taxed(1)", static () => (object?)(((string, double)[])[("low", Open.Taxed(1))])),
+        ("for each item of a list", "SELECT list_sum(list_transform([Id, 2], x -> same_long(x) * 2)) FROM items ORDER BY Id", static () => Items.Select(static x => (decimal)((x.Id + 2) * 2))),
+        ("in a join and a subquery", "SELECT a.Id FROM items a JOIN items b ON band(a.Price) = band(b.Price) AND a.Id = b.Id + 1 WHERE a.Id IN (SELECT halved(Stock) FROM items) ORDER BY 1",
+            static () => Items.Skip(1).Where(static x => Open.Band(x.Price) == Open.Band(x.Price - 0.75) && Items.Any(y => Open.Halved(y.Stock) == x.Id)).Select(static x => x.Id)),
+    ];
+}

@@ -808,6 +808,14 @@ type SqlFrontend =
             |> Kaminari.Samidare.Sql.SqlQueries.translateParsed catalog backend.SupportsAssertions backend.RunsWindowFrames marker tableOf (QueryPlans.optimizeRows false backend) opened statement.Text
         PlannedTables.table "query" { Fields = sql.Columns |> List.map (fun (name, t) -> { Name = name; DataType = t; Nullable = true }) } sql.Plan sql.Sources)
 
+    /// The function of a catalog that calls `target`. Fails with ArgumentException where SQL has a function of this name itself, or the engine does not call such a one.
+    static member internal Function(name: string, target: Delegate) : Kaminari.Samidare.Sql.SqlFunction =
+        if Kaminari.Samidare.Sql.SqlExpressions.isOwnName name then
+            raise (ArgumentException($"SQL has a '{name}' of its own, which no other hides: give the function another name.", nameof name))
+        match Kaminari.Samidare.Sql.SqlUserFunctions.ofDelegate name target with
+        | Ok made -> made
+        | Error refusal -> raise (ArgumentException($"The engine cannot call the function for '{name}': {refusal}.", nameof target))
+
     /// The order a text says as an ORDER BY's items, each a column of `schema` alone.
     /// Fails with SqlException where it is not that.
     static member internal Order(schema: LogicalSchema, text: string) : ColumnOrder list =

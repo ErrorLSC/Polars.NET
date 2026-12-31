@@ -1010,7 +1010,8 @@ module internal SqlQueries =
               Subquery = subquery t env
               NextScope = t.NextScope
               WindowRefusal = t.WindowRefusal
-              Zone = t.Zone }
+              Zone = t.Zone
+              Catalog = t.Catalog }
         let bound = rows |> List.map (List.map (SqlExpressions.bind binder))
         let types =
             List.init width (fun i ->
@@ -1042,7 +1043,8 @@ module internal SqlQueries =
                   Subquery = subquery t env
                   NextScope = t.NextScope
                   WindowRefusal = t.WindowRefusal
-                  Zone = t.Zone }
+                  Zone = t.Zone
+                  Catalog = t.Catalog }
             let orders =
                 orderedByAll bound.Columns.Length orderBy
                 |> List.map (fun item ->
@@ -1299,7 +1301,8 @@ module internal SqlQueries =
               Subquery = subquery t env
               NextScope = t.NextScope
               WindowRefusal = t.WindowRefusal
-              Zone = t.Zone }
+              Zone = t.Zone
+              Catalog = t.Catalog }
         // What is worked out once for a row, a value that is no literal: the dates, and the numbers made of them.
         let held = ResizeArray<string * ScalarExpr>()
         let hold (into: ResizeArray<string * ScalarExpr>) (what: string) (e: ScalarExpr) =
@@ -1413,7 +1416,8 @@ module internal SqlQueries =
               Subquery = subquery t env
               NextScope = t.NextScope
               WindowRefusal = t.WindowRefusal
-              Zone = t.Zone }
+              Zone = t.Zone
+              Catalog = t.Catalog }
         let v = SqlExpressions.bind binder e
         match SqlTypes.classify v.Type with
         | SqlTypeClass.Boolean -> twoValuedInUnderOr v.Expr
@@ -1656,7 +1660,8 @@ module internal SqlQueries =
               Subquery = subquery t env
               NextScope = t.NextScope
               WindowRefusal = t.WindowRefusal
-              Zone = t.Zone }
+              Zone = t.Zone
+              Catalog = t.Catalog }
         let valueOf (c: SqlColumn) =
             match c.Field with
             | None -> col c.Internal
@@ -1822,7 +1827,8 @@ module internal SqlQueries =
               Subquery = subquery t env
               NextScope = t.NextScope
               WindowRefusal = t.WindowRefusal
-              Zone = t.Zone }
+              Zone = t.Zone
+              Catalog = t.Catalog }
         let bound =
             lists
             |> List.map (fun list ->
@@ -2072,7 +2078,8 @@ module internal SqlQueries =
               Subquery = subquery t env
               NextScope = t.NextScope
               WindowRefusal = t.WindowRefusal
-              Zone = t.Zone }
+              Zone = t.Zone
+              Catalog = t.Catalog }
         // `x IN @ids` of many values, a condition of its own: a table of them is joined, not each row tested against a list the plan holds. (The rows
         // are the same: IN means the same of a query's rows.)
         let rec listsAsTables (e: SqlExpr) : SqlExpr =

@@ -5,7 +5,7 @@ using Microsoft.CodeAnalysis.CSharp.Syntax;
 namespace Kaminari.Sazanami.Generators;
 
 /// <summary>
-/// The methods that queries call on their rows: for each a struct whose call the engine's loop has in it, instead of a delegate for each row. The methods a query is said to run
+/// The methods that queries call on their rows, and the functions given to a catalog of SQL: for each a struct whose call the engine's loop has in it, instead of a delegate for each row. The methods a query is said to run
 /// are those of the caller's own code and libraries, and .NET's own (some of which the engine has operators for, and does not call), with parameters and a result of one value each, of several, or of objects of such values, or the same for every row (what a method is called on is one; so is a delegate, whose <c>Invoke</c> is such a method); what this leaves out is called through a delegate, or refused without dynamic code.
 /// </summary>
 internal static class UserCalls
@@ -40,6 +40,22 @@ internal static class UserCalls
             IMethodSymbol method = model.GetSymbolInfo(argument.Expression, stop).Symbol is IMethodSymbol { IsStatic: true } named ? named : invoke;
             if (IsWritten(method, query, model) && IsInTree(step, model, stop)) yield return Written(method);
         }
+    }
+
+    /// <summary>What registers the function given to a catalog, <c>catalog.AddFunction("band", Planning.Band)</c>: the static method named, else the <c>Invoke</c> of the delegate it is made into.</summary>
+    public static GeneratedType? OfFunction(InvocationExpressionSyntax add, INamedTypeSymbol query, SemanticModel model, CancellationToken stop)
+    {
+        SeparatedSyntaxList<ArgumentSyntax> arguments = add.ArgumentList.Arguments;
+        if ((arguments.FirstOrDefault(static a => a.NameColon?.Name.Identifier.ValueText == "function") ?? arguments.ElementAtOrDefault(1))?.Expression is not { } given) return null;
+        while (given is ParenthesizedExpressionSyntax { Expression: var within }) given = within;
+        // (Of a method's name that is made a Delegate the compiler tells the one method there is as a candidate.)
+        SymbolInfo info = model.GetSymbolInfo(given, stop);
+        IMethodSymbol? called = (info.Symbol ?? (info.CandidateSymbols.Length == 1 ? info.CandidateSymbols[0] : null)) as IMethodSymbol;
+        if (called is { IsStatic: true, MethodKind: MethodKind.Ordinary, ReducedFrom: null } && IsWritten(called, query, model)) return Written(called);
+        IMethodSymbol? invoke = model.GetTypeInfo(given, stop).Type is INamedTypeSymbol { DelegateInvokeMethod: { } own } ? own
+            : called is { ReturnsVoid: false, Parameters.Length: > 0 and <= 16 } && called.Parameters.All(static p => p.RefKind == RefKind.None) && model.Compilation.ObjectType.ContainingAssembly.GetTypeByMetadataName($"System.Func`{called.Parameters.Length + 1}") is { } func
+                ? func.Construct([.. called.Parameters.Select(static p => p.Type), called.ReturnType]).DelegateInvokeMethod : null;
+        return invoke is not null && IsWritten(invoke, query, model) ? Written(invoke) : null;
     }
 
     /// <summary>Whether generated code calls a method, or the <c>Invoke</c> of a type of delegates.</summary>

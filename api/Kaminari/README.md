@@ -156,6 +156,14 @@ record CityTotal(string City, decimal Total);
   Shorter ways to write a query, as DuckDB has them: `FROM t` alone, or before `SELECT`; `TABLE t`; `SELECT * EXCLUDE (a) REPLACE (b + 1 AS b) RENAME (c AS d)`; `UNION [ALL] BY NAME`, where a side without a column has NULLs in it;
   `count(*) FILTER (paid)`; `1_000_000`, `0xFF`. `FETCH FIRST 3 ROWS WITH TIES` gives the rows tied with the third too. `x = ANY (list)` is `x IN` its values, and `> ALL (list)` compares with each; of a list that is NULL either is NULL.
   A window's frame may leave out rows: `sum(x) OVER (ORDER BY day ROWS BETWEEN 3 PRECEDING AND 3 FOLLOWING EXCLUDE CURRENT ROW)`, `EXCLUDE GROUP` (the row and those tied with it) and `EXCLUDE TIES`.
+* **Functions of your own in SQL**: `catalog.AddFunction("band", Planning.Band)`, `catalog.AddFunction("rate", (double need) => need * factor)`, then `SELECT band(need), count(*) FROM sales GROUP BY band(need)`: anywhere an expression may stand. `RemoveFunction` takes one away;
+  a query keeps those it was made with.
+  * A method's name, a lambda with its parameters' types or a delegate, from one value or more to one, of the types the methods of LINQ queries take; an enum is the names of its members in SQL. Of overloads the one meant is said by a cast: `(Func<double, string>)Planning.Band`.
+  * A name is found in any case and belongs to one function, whatever its parameters. One that SQL has itself (`upper`, `sum`, `range`) is refused, not hidden.
+  * An argument is of the parameter's type, or of one SQL widens to it without loss: an `INTEGER` or a `DECIMAL` for a `double`, a `DATE` for a `DateTime`, `'2024-01-31'` written out for a `DateOnly`. Any other needs a `CAST`, which the error at its place says.
+  * Nulls, threads, the culture and what it throws are as for methods in LINQ. **It is taken to give the same for the same values**: two calls alike in a query may be one.
+  * The source generator writes the call into the engine's loop, also under Native AOT, where the project's code can name the method and its types; of a lambda, a local function or a method of an object it writes the call of the delegate. In F# a function is given as a `Func`, `Func<float, string>(band)`, and called through it.
+  * Not there yet: a whole group's values, lists, objects, and functions in `FROM`.
 * **Files named in SQL**: `SELECT * FROM 'sales/*.parquet'`, `FROM read_csv('sales.csv', delim := ';', types := {'code': 'VARCHAR'})`. **Off unless the program says `new SqlCatalog { AllowFileReads = true }`**: whoever writes the text
   then reads every file the program may read, and no text can switch it on. `COPY` reads by the same rule; that it writes is up to the program, which calls `Execute` for it.
   * The path is a file, a directory or a glob, in single quotes; its extension says the format (`.parquet`, `.csv`, `.tsv`, `.json`, `.jsonl`, `.arrow`, `.avro`, `.orc`, `.xlsx`, `.xlsb`, `.xls`, `.ods`). Without an alias the table goes by the file's name: `SELECT a.id FROM 'a.csv'`.
@@ -252,7 +260,7 @@ record CityTotal(string City, decimal Total);
 | `Linq/WriteExtensions.cs`, `Query.Write.cs` | The methods that write files, of LINQ's queries and of those without a row type |
 | `Files/FileColumns.cs` | A planned query bound with the columns of a file: names, UUIDs, marks, the order it declares |
 | `Files/FileFormats.cs`, `Files/FileWrites.cs` | The formats' writers as a run drives them; one file whole or not at all, a stream, a dataset |
-| `Sql/SqlCatalog.cs` | `SqlCatalog`: the tables of SQL queries by name |
+| `Sql/SqlCatalog.cs` | `SqlCatalog`: the tables and functions of SQL queries by name |
 | `Query.cs` | `Query<T>` (an `IQueryable<T>`: compiles, refuses, binds, reads the rows) and its provider |
 | `Linq/QueryExtensions.cs` | `AsQuery()` |
 | `Linq/Windows/` | `Window`, `Over` and the functions of values: names alone, which the compiler reads (`Samidare/Translators/ValueWindows.fs`) |
