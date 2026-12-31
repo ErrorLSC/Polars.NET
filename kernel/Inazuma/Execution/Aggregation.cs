@@ -162,6 +162,9 @@ internal sealed class AggregateSink(GroupKey[] keys, Aggregate[] aggregates, boo
     /// <summary>What tells the partition of a group, for all tables of one run; null: all its keys.</summary>
     public KeyLead? Lead { get; init; }
 
+    /// <summary>The columns someone reads, the keys first; null: all.</summary>
+    public IReadOnlySet<int>? ReadColumns => read;
+
     /// <summary>Whether anyone reads an aggregate.</summary>
     public bool Reads(int aggregate) => read?.Contains(keys.Length + aggregate) != false;
 

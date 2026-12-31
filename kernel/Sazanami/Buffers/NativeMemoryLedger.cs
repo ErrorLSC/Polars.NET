@@ -91,10 +91,13 @@ internal static class NativeMemoryLedger
 }
 
 /// <summary>Data that would hold more memory than whoever works on them allowed.</summary>
-internal sealed class MemoryLimitException(long held, long most) : NotSupportedException($"The data in memory would take {held >> 20} MiB, more than the {most >> 20} MiB they may.")
+internal sealed class MemoryLimitException(long held, long most, string? what = null) : NotSupportedException($"{(what is null ? "The data" : $"{what}: the data")} in memory would take {held >> 20} MiB, more than the {most >> 20} MiB they may.")
 {
     /// <summary>The bytes they would hold, the most first allowed.</summary>
     public long Held { get; } = held;
+
+    /// <summary>Whether it says what holds them.</summary>
+    public bool IsNamed => what is not null;
 
     /// <summary>The bytes they may hold.</summary>
     public long Most { get; } = most;

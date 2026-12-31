@@ -210,8 +210,7 @@ internal sealed unsafe partial class AggregateTable
                 foreach (IPartialGathering part in parts)
                 {
                     if (stop.IsSet) return;
-                    if (part is PartitionedRows rows) rows.AppendTo(table, low, high);
-                    else if (part is AggregateTable groups) table.Merge(groups, groups._starts![low], groups._starts[high]);
+                    table.TakePart(part, low, high);
                 }
                 if (partitioned) table.Partition();
             });
@@ -227,6 +226,38 @@ internal sealed unsafe partial class AggregateTable
         }
         foreach (IPartialGathering part in parts) part.Dispose();
         return [.. merged.OfType<AggregateTable>().Where(static t => t._count > 0)];
+    }
+
+    /// <summary>Takes in what <paramref name="part"/>, a partitioned one of either kind, has of the partitions from <paramref name="low"/> to before <paramref name="high"/>; it stays as it is, and any number of tables may take of it at once.</summary>
+    public void TakePart(IPartialGathering part, int low, int high)
+    {
+        if (part is PartitionedRows rows) rows.AppendTo(this, low, high);
+        else if (part is AggregateTable groups) Merge(groups, groups._starts![low], groups._starts[high]);
+    }
+
+    /// <summary>The groups as a batch, each with the place of its first row, as two numbers behind the columns (<see cref="AggregateSink.InOrder"/>): the columns <paramref name="columns"/> names. No more is asked of the table then.</summary>
+    public RecordBatch Placed(Schema schema, int[] columns)
+    {
+        int count = _count, places = _sink.Keys.Length + _sink.Aggregates.Length;
+        using NativeArray<long> runs = new(count), rows = new(count);
+        for (int g = 0; g < count; g++) (runs[g], rows[g]) = ((long)(_picked[0].Places[g] >> 64), (long)_picked[0].Places[g]);
+        SettleStates([], false, threads: 1);
+        SettleCells([], threads: 1);
+        using BlockAppender appender = new(schema);
+        using BlockScratch scratch = new();
+        for (int start = 0; start < count; start += Step)
+        {
+            scratch.Reset();
+            int length = Math.Min(Step, count - start);
+            Span<ColumnBlock> blocks = scratch.Rent<ColumnBlock>(columns.Length);
+            for (int c = 0; c < blocks.Length; c++)
+            {
+                blocks[c] = columns[c] < places ? Block(columns[c], start, length, scratch)
+                    : ColumnBlock.Flat(StorageType.Int64, (columns[c] == places ? runs : rows).Pointer + start, null, length);
+            }
+            appender.Append(blocks, length, scratch, share: false);
+        }
+        return appender.Take();
     }
 
     /// <summary>The groups of tables without a key in common, each table a piece of the rows.</summary>

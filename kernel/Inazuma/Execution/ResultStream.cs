@@ -1,6 +1,7 @@
 using System.Runtime.ExceptionServices;
 using Apache.Arrow;
 using Kaminari.Sazanami.Blocks;
+using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Concurrency;
 
 namespace Kaminari.Inazuma.Execution;
@@ -19,6 +20,8 @@ namespace Kaminari.Inazuma.Execution;
 /// <param name="ahead">Counts what the last stage's threads hold ahead of such an entry, and bounds it (<see cref="Ahead"/>); null: no one does.</param>
 internal sealed class ResultStream(Stage[] stages, Schema schema, EngineOptions options, bool feeds = false, ByteBudget? ahead = null, LastingStages? lasting = null) : IBatchStream
 {
+    private readonly Stage[] _stages = SpilledJoin.Spilling(stages, options);
+
     /// <summary>The part of the bytes an entry may hold ahead (<see cref="EngineOptions.AheadBytes"/>) that the stream of each of its inputs may hold besides.</summary>
     private const int AheadShare = 4;
 
@@ -66,7 +69,7 @@ internal sealed class ResultStream(Stage[] stages, Schema schema, EngineOptions 
                     _stage++; // as a run before left it
                     continue;
                 }
-                _run ??= new(stages[_stage], _gathered, _result, options, feeds && _stage == stages.Length - 1, _stage == stages.Length - 1 ? ahead : null);
+                _run ??= new(SpilledJoin.Cut(_stages[_stage], _gathered), _gathered, _result, options, feeds && _stage == stages.Length - 1, _stage == stages.Length - 1 ? ahead : null);
                 if (await _run.StepAsync(async, cancellationToken).ConfigureAwait(false)) continue;
                 // The stage is at its end: what no later one reads goes, what it gathered is there for those that do.
                 if (_stage == stages.Length - 1) _finished = true;
@@ -91,11 +94,27 @@ internal sealed class ResultStream(Stage[] stages, Schema schema, EngineOptions 
         }
         catch (Exception e)
         {
+            // Said by the innermost stream alone: it knows which stage it was.
+            if (e is MemoryLimitException { IsNamed: false } limit && options.Memory is not null)
+            {
+                e = new MemoryLimitException(limit.Held, limit.Most, $"{HeldBy(_stages[Math.Min(_stage, _stages.Length - 1)].Sink)} holds what it is given until its end, and has no way to write it to a file");
+            }
             _failure = ExceptionDispatchInfo.Capture(e);
             Close();
             if (Before() is { } before) return before;
-            throw;
+            _failure.Throw();
+            throw; // (not reached)
         }
+
+        static string HeldBy(StageSink? sink) => sink switch
+        {
+            WindowSink => "A window over all rows, without a PARTITION BY,",
+            GroupingSetsSink => "A grouping by several sets of keys (GROUPING SETS, ROLLUP, CUBE)",
+            JoinSink => "The build side of a join",
+            AggregateSink { Keys: [] } => "An aggregate over all rows that keeps their values (a distinct count, a median)",
+            AggregateSink => "A group",
+            _ => "A part of the query",
+        };
 
         // The rows before the one that failed, for an entry; null: none are left, nothing failed, or no one wants them.
         RecordBatch? Before() => feeds && _failure is { SourceException: not OperationCanceledException } ? _result.Take() : null;

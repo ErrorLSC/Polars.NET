@@ -134,7 +134,7 @@ internal sealed partial class PlanBinder
         /// <param name="probe">The join it ends in.</param>
         /// <param name="many">The lists or the cells it ends in.</param>
         public Pipeline Pipeline(int[] output, int reads, JoinProbe? probe, ManyEnd? many) => Execution.Pipeline.Pruned(new(Source, reads, Inputs.Length == 0, -1, [.. Columns], [.. Expressions.Steps], output,
-            [.. Expressions.Literals], Expressions.Registers, Expressions.Predicates, [.. Limits], Joins, Part, probe) { Filter = Filter, InOrder = InOrder, FromEnd = FromEnd, Many = many }, Expressions.StorageOf, Sink is not null);
+            [.. Expressions.Literals], Expressions.Registers, Expressions.Predicates, [.. Limits], Joins, Part, probe) { Filter = Filter, InOrder = InOrder, FromEnd = FromEnd, Many = many, Types = Expressions.Steps.Any(static s => s is JoinStep) ? [.. Enumerable.Range(0, Expressions.Registers).Select(Expressions.TypeOf)] : [] }, Expressions.StorageOf, Sink is not null);
     }
 
     /// <summary>The rows of a plan node: the pipeline that gives them, and their columns there.</summary>

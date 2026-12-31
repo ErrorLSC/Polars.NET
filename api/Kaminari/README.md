@@ -125,6 +125,9 @@ record Sale(string Region, decimal Amount, DateOnly Day, bool Paid);
   changed during a run fails it, as its enumerator would. The same of a collection a query joins or concatenates, and of a
   queryable of another provider (`list.AsQueryable()`), which is an enumerable here. A collection whose values the plan
   holds (`ids.Contains(x.Id)`), or one read inside a lambda, is read when the query is compiled.
+* **More rows than memory holds**: a sort, a grouping by keys, a join and a window with a `PARTITION BY` write what has no room to temporary files, and give the same rows. They begin to once the process holds seven tenths of the memory it may use;
+  `QuerySettings.MemoryLimit = 4L << 30` says another limit, `QuerySettings.TemporaryDirectory` where the files go (`/var/tmp`, on Windows the user's directory for temporary files). The files are gone with the query. What cannot be written (a window over all rows,
+  `GROUPING SETS`, a median of a whole table, the rows of one single key) is held all the same, and fails by name before it takes all the memory there is. Rows of a result made objects are the caller's to hold: read them with `foreach`, or write them to a file.
 * **Files**: `Query.ScanParquet<T>`, `ScanCsv<T>`, `ScanJson<T>`, `ScanIpc<T>`, `ScanOrc<T>` and `ScanAvro<T>` (each with an `Async` form) take a file, a
   directory or a glob, and the options of the format's dataset (`Seseragi.Files`). A member of `T` is the column of its name, in any case, or of the name its
   `[JsonPropertyName]` gives, or the one column that is either but for underscores (`sale_id` for `SaleId`); columns without a member are not read. No files, a member without a column, or a column whose values its member

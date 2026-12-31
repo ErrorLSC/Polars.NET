@@ -14,6 +14,7 @@ decoded and encoded here. Look here before building, filtering, converting, expo
 | [Interop](Interop/README.md) | The Arrow C data interface: arrays and streams imported and exported without copying; one batch's native allocations turned into Apache.Arrow arrays | `ArrowCImport`, `ArrowCExport`, `ArrowCStreamReader`, `ArrowStreamExporter`, `NativeBatchExport` |
 | [Ipc](Ipc/README.md) | The Arrow IPC stream and file formats: message framing, FlatBuffers metadata, record and dictionary batches decoded (and checked) and encoded (with compression) | `IpcFraming`, `IpcMetadata`, `IpcBatchDecoder`, `IpcMessageEncoder`, `IpcBatchEncoder` |
 | [RowViews](RowViews/README.md) | Typed row-by-row reads of a record batch or struct array, with nested structs, lists and maps, without allocating per row | `ArrowRows`, `ArrowRow`, `ArrowList<T>`, `ArrowMap<TKey, TValue>` |
+| [Spilling](Spilling/README.md) | Batches written to a temporary file to make room in memory, and read back whole or by columns | `SpillFile` |
 | [TypeSystem](TypeSystem/README.md) | Arrow types compared and described, field ids in metadata, names matched ignoring case, .NET types mapped to Arrow types | `ArrowTypes`, `ArrowFieldIds`, `ArrowNames`, `ArrowTypeResolver` |
 
 ## Rules all of it follows

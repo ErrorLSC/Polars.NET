@@ -268,6 +268,9 @@ internal sealed record Pipeline(
     /// <summary>What makes several rows of each at its end: the lists it ends in, each row going on once for each item of its own, or cells; null: the rows go on as they are, or by a join (<see cref="Probe"/>).</summary>
     public ManyEnd? Many { get; init; }
 
+    /// <summary>The type of each register, where a step looks for rows of a join: what goes on behind that may have to be written to a file there (<see cref="SpilledJoin"/>). Else none.</summary>
+    public IArrowType[] Types { get; init; } = [];
+
     /// <summary>The registers of <see cref="Output"/> whose lists the next pipeline takes by their rows alone, where a join or an explode ends this one (<see cref="Step.TakesReferred"/>).</summary>
     public bool[] Referred { get; init; } = [];
 

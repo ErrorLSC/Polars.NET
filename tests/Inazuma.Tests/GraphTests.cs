@@ -157,7 +157,7 @@ public sealed class GraphTests
         FSharpList<ScalarExpr> leftOn = ListModule.OfSeq(keys.Select(static k => k.Left)), rightOn = ListModule.OfSeq(keys.Select(static k => k.Right));
         string suffix = $"_{model.Columns.Count}";
         LogicalPlan joined = LogicalPlan.NewJoin(left, right, leftOn, rightOn, kind, FSharpOption<string>.Some(suffix), coalesce, nullsEqual, ordered);
-        if (kind.IsSemi || kind.IsAnti) return (joined, model with { Rows = [.. model.Rows.Where((_, i) => matches[i].Count > 0 == kind.IsSemi)] });
+        if (kind.IsSemi || kind.IsAnti) return (joined, model with { Rows = [.. model.Rows.Where((_, i) => matches[i].Count > 0 == kind.IsSemi)], InOrder = ordered && model.InOrder });
         string[] merged = IrOps.CoalescedRightKeys(kind, coalesce, leftOn, rightOn);
         int[] kept = [.. Enumerable.Range(0, other.Columns.Count).Where(c => !merged.Contains(other.Columns[c].Name))];
         HashSet<string> names = [.. model.Columns.Select(static c => c.Name)];

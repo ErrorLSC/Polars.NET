@@ -371,6 +371,22 @@ batches (`IBatchStream`), read by awaiting or by waiting.
   rows without a match, before any limit and where rows are not numbered; beside a filter of the plan and beside the keys of another
   join as well; but not of a join whose keys are every value it has (a range without a gap, around all of its own; nulls aside). The table is
   held by whoever asks it: a source may ask on threads of its own, after the stage that read it is done.
+* **What has no room in memory goes to temporary files** (`QueryMemory`: a limit on what the process holds, its data, the memory kept for more of them and the managed heap; a run has a part of it whatever others
+  hold). The files are raw buffers behind each other (`Sazanami/Arrow/Spilling`), without a name once they are open, so nothing is left behind a process that ends in any way. Rows are written where what is held for one purpose,
+  and what is made of it at its end, no longer fit together; until then everything runs as ever. What a stage gathered so is `SpilledRows`: the stage that reads it gets it some rows at a time (`StageInput`), as it
+  gets those of a merged join.
+  * **A sort** (`SortedRuns`): as many rows as have room are sorted and written, a run. The first row of every batch written stays in memory: these, sorted, cut all runs into ranges of the order that have room, also between
+    rows of one key (tied rows stay as they came: by run, then by place). A range is read from all runs and sorted once more. There may be more rows than one batch or one number of 32 bits holds.
+  * **A grouping** (`StageRun.Spill`, `GroupedSpill`): the tables made so far stay; the rows to come are only put in order of the partitions of their keys and written by them (`PartitionedRuns`), no more tables made of them. At
+    the end a thread each makes the groups of some partitions, of the tables and of the file. Groups in the order of their first rows are sorted by those rows' places.
+  * **A join** (`SpilledJoin`): the build side is written by the partitions of its keys. The stage that looks for rows in it is cut there as it is run: what comes before is a stage of its own, whose rows are written the same way,
+    and then the partitions are joined, some at a time, by the very stages of a join in memory. The rest of the stage reads what that gives. Of every kind, also as-of joins with keys, semi and anti joins, and those that give rows of the
+    build side without a match. Rows whose order is asked for are numbered, and sorted by that behind the join. A source is told nothing of the keys of such a build side.
+  * **Windows** whose partitions all have keys are worked out some partitions at a time, and the rows put back in their order by their numbers; those partitioned by keys without one in common in rounds, one after another
+    (`WindowSink.Rounds`).
+  * **Rows kept as they are**, for several readers or to be numbered, are written and read as they lie (`KeptSpill`).
+  * **Not written:** windows over all rows, GROUPING SETS, an aggregate without keys that keeps its values, the rows of one key of a join or a window, recursions. They are held, and past most of what the process may use the query fails and says which of these it was,
+    before the system ends the process (`QueryMemory.End`).
 
 ## Rules
 

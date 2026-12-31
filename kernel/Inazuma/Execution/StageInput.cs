@@ -342,6 +342,11 @@ internal sealed class StageInput(Stage stage, SharedRows?[] gathered, EngineOpti
         _fanOut = (int)Math.Min(int.MaxValue, FanOut(_at));
         if (pipeline.Reads >= 0)
         {
+            if (gathered[pipeline.Reads]!.Blocks is SpilledRows spilled)
+            {
+                _entry = spilled.Start(options);
+                return;
+            }
             _rows = gathered[pipeline.Reads]!;
             _rows.Hold();
             if (pipeline.Part != BuildRows.All) Built(pipeline.Reads).Choose(pipeline.Part);

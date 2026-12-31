@@ -1,0 +1,103 @@
+using Kaminari.Sazanami.Arrow.Spilling;
+using Kaminari.Sazanami.Buffers;
+
+namespace Kaminari.Inazuma.Execution;
+
+/// <summary>
+/// The memory a run of a query may have before its sorts, groupings and joins write rows to a temporary file (<see cref="SpillFile"/>): a limit on what the whole process holds, for other queries
+/// and rows kept in memory take of it too. A run has a part of the limit left to it in any case, where those hold nearly all of it or more: else each would write whatever it is given.
+/// </summary>
+internal sealed class QueryMemory
+{
+    /// <summary>
+    /// The part of what the process may use that is the limit where none is named. (Measured under limits of 2, 4 and 8 GB on tables of 60 million rows sorted, grouped, joined and ranked: with half, two
+    /// thirds and four fifths of it no run was ended by the system, and what had to be written took as long. In a container .NET counts three quarters of its memory as what the process may use.)
+    /// </summary>
+    public const double DefaultShare = 0.7;
+
+    /// <summary>The part of the limit a run has whatever is held as it begins.</summary>
+    private const int LeastShare = 4;
+
+    /// <summary>The part of it that rows held for one purpose are at least before they are written: a file of many small runs costs more than it saves.</summary>
+    private const int RunShare = 64;
+
+    private readonly long _from; // tests: the bytes from which on rows are written, whatever else is held; 0: as the limit says
+
+    /// <summary>The limit of every run that names none, in bytes; 0: <see cref="DefaultShare"/> of what the process may use.</summary>
+    public static long ProcessLimit { get; set; }
+
+    /// <summary>Where the files of every run go that names no place; null: <see cref="SpillFile.DefaultDirectory"/>.</summary>
+    public static string? ProcessDirectory { get; set; }
+
+    private QueryMemory(EngineOptions options)
+    {
+        _from = options.SpillFrom;
+        Watch = options.Spills;
+        Directory = options.SpillDirectory ?? ProcessDirectory ?? SpillFile.DefaultDirectory;
+        long limit = options.MemoryLimit > 0 ? options.MemoryLimit : ProcessLimit > 0 ? ProcessLimit : (long)(GC.GetGCMemoryInfo().TotalAvailableMemoryBytes * DefaultShare);
+        long held = Held(), all = GC.GetGCMemoryInfo().TotalAvailableMemoryBytes;
+        Most = Math.Max(limit, held + limit / LeastShare);
+        End = Math.Max(Most, Math.Max(all / 5 * 4, held + all / 4));
+    }
+
+    /// <summary>The bytes of data in memory at which the run is ended with an error of ours, before the system ends the process: most of what that may use, whatever the limit. What cannot be written to a file is held up to there.</summary>
+    public long End { get; }
+
+    /// <summary>What a run with these options begins with; null: it writes no rows (a round of a recursion, whose rows are bounded otherwise: <see cref="EngineOptions.MostHeld"/>).</summary>
+    public static QueryMemory? Of(EngineOptions options) => options.MostHeld > 0 || options.MemoryLimit < 0 ? null : new(options);
+
+    /// <summary>The bytes the process may hold.</summary>
+    public long Most { get; }
+
+    /// <summary>Where the files go.</summary>
+    public string Directory { get; }
+
+    /// <summary>Told what is written, for tests.</summary>
+    public SpillWatch? Watch { get; }
+
+    /// <summary>What the process holds: its data, the memory kept for more of them, and the managed heap.</summary>
+    public static long Held() => NativeMemoryLedger.Bytes + NativeMemoryPool.RetainedBytes + GC.GetTotalMemory(forceFullCollection: false);
+
+    /// <summary>
+    /// Whether rows of <paramref name="own"/> bytes, held for one purpose, are to be written now: what is made of them at the end takes <paramref name="more"/> times as much beside them, and there is no
+    /// room for that. (Memory kept unused is given back first.)
+    /// </summary>
+    public bool IsFull(long own, double more)
+    {
+        if (_from > 0) return own >= _from;
+        if (own < Most / RunShare) return false;
+        long needed = (long)(own * more);
+        if (Most - Held() >= needed) return false;
+        if (NativeMemoryPool.RetainedBytes < Most / RunShare) return true;
+        NativeMemoryPool.Trim();
+        return Most - Held() < needed;
+    }
+
+    /// <summary>The bytes after which rows held are looked at again (<see cref="IsFull"/>).</summary>
+    public long LookEvery => _from > 0 ? 1 : Math.Max(1, Most / RunShare / 4);
+
+    /// <summary>The rows of a piece where one thread gathers them all: whole pieces are written.</summary>
+    public int PieceRows => _from > 0 ? 128 : 65536;
+
+    /// <summary>The bytes of rows read back at a time to work on them all together, by <paramref name="lanes"/> threads each some of their own, where what is made of them takes <paramref name="times"/> as much as they do.</summary>
+    /// <remarks>Never more than a gigabyte: of rows of 16 bytes and more no column then passes what a buffer holds.</remarks>
+    public long Lot(double times, int lanes = 1) => _from > 0 ? Math.Max(1, _from / 2) : (long)Math.Clamp(Most / (2 * times * lanes), 1 << 20, 1 << 30);
+
+    /// <summary>A new file.</summary>
+    public SpillFile NewFile()
+    {
+        SpillFile file = new(Directory);
+        if (Watch is { } watch) Interlocked.Increment(ref watch.Files);
+        return file;
+    }
+}
+
+/// <summary>What the runs with the options it is of wrote to temporary files: for tests.</summary>
+internal sealed class SpillWatch
+{
+    /// <summary>The files, and the runs of rows written to them by sorts, groupings, joins (both sides; also windows) and of rows kept as they are.</summary>
+    public long Files, Sorted, Grouped, Joined, Kept;
+
+    /// <summary>The joins of one partition whose build side was taken apart: most of its rows had one key.</summary>
+    public long Apart;
+}

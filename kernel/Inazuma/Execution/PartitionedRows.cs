@@ -5,6 +5,7 @@ using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Inazuma.Binding;
 using Kaminari.Samidare.IR;
+using Kaminari.Sazanami.Arrow.Compute;
 using Kaminari.Sazanami.Blocks;
 using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Concurrency;
@@ -20,10 +21,10 @@ namespace Kaminari.Inazuma.Execution;
 /// Rows of an <see cref="AggregateSink"/> that are not grouped yet, only put in order of partitions: where grouping them would make
 /// hardly fewer, a table of each thread's own is work done twice. The table a partition ends in takes them.
 /// </summary>
-internal sealed unsafe class PartitionedRows : IPartialGathering
+internal sealed unsafe class PartitionedRows : IPartialGathering, IPartitionedPiece
 {
     /// <summary>The rows it takes, for each group a table would (<see cref="EngineOptions.RowsApart"/>).</summary>
-    private const int RowsPerGroup = 4;
+    public const int RowsPerGroup = 4;
 
     /// <summary>How many of these come after one another before a table looks again whether the rows have become ones to group.</summary>
     private const int MostInARow = 15;
@@ -41,7 +42,13 @@ internal sealed unsafe class PartitionedRows : IPartialGathering
     public PartitionedRows(AggregateSink sink, int before = 0)
     {
         (_sink, _before) = (sink, before);
-        _rows = new([.. sink.Inputs.Select(r => new KeptColumn(r, TypeOf(r)))]);
+        _rows = new(ColumnsOf(sink));
+    }
+
+    /// <summary>What is kept of a row: the sink's inputs.</summary>
+    private static KeptColumn[] ColumnsOf(AggregateSink sink)
+    {
+        return [.. sink.Inputs.Select(r => new KeptColumn(r, TypeOf(r)))];
 
         // (What is neither a key, a value, the number of one (Cell) nor a column of a step over a list's rows is a condition.)
         IArrowType TypeOf(int register) => ValueTypes.AsViews(sink.Keys.Where(k => k.Register == register).Select(static k => k.Type).FirstOrDefault()
@@ -85,6 +92,7 @@ internal sealed unsafe class PartitionedRows : IPartialGathering
         }
         int[] all = [.. Enumerable.Range(0, batch.ColumnCount)];
         _sorted = new(batch, rows, all, all);
+        Bytes = ArrowSizes.AboutBytes(batch);
         using (BlockScratch reading = new())
         {
             foreach (int c in all) _bytes += _count == 0 ? 0 : BlockKernels.LongBytes(_sorted.Block(c, 0, _count, reading));
@@ -105,6 +113,50 @@ internal sealed unsafe class PartitionedRows : IPartialGathering
             Span<ColumnBlock> columns = scratch.Rent<ColumnBlock>(_sink.Inputs.Length);
             for (int c = 0; c < columns.Length; c++) columns[c] = _sorted!.Block(c, start, length, scratch);
             table.Append(columns, length, _sink.ReadsOrder ? Places(start, length, scratch) : null, scratch);
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------------------------------
+    // Rows on their way to a file and back (<see cref="PartitionedRuns"/>)
+
+    public ReadOnlySpan<int> Starts => _starts;
+
+    /// <summary>The bytes of the rows, about, once it is partitioned.</summary>
+    public long Bytes { get; private set; }
+
+    /// <summary>The columns rows are written in: the sink's inputs, and their places as two numbers where those are asked for.</summary>
+    public static Schema WrittenSchema(AggregateSink sink) => KeptColumns.SchemaOf([.. ColumnsOf(sink), .. sink.ReadsOrder ? (KeptColumn[])[new(-1, Int64Type.Default), new(-1, Int64Type.Default)] : []]);
+
+    public void Blocks(int start, int length, BlockScratch scratch, Span<ColumnBlock> columns)
+    {
+        int inputs = _sink.Inputs.Length;
+        for (int c = 0; c < inputs; c++) columns[c] = _sorted!.Block(c, start, length, scratch);
+        if (!_sink.ReadsOrder) return;
+        Int128* places = Places(start, length, scratch);
+        long* runs = scratch.RentPointer<long>(length), rows = scratch.RentPointer<long>(length);
+        for (int i = 0; i < length; i++) (runs[i], rows[i]) = ((long)(places[i] >> 64), (long)places[i]);
+        columns[inputs] = ColumnBlock.Flat(StorageType.Int64, runs, null, length);
+        columns[inputs + 1] = ColumnBlock.Flat(StorageType.Int64, rows, null, length);
+    }
+
+    /// <summary>The <paramref name="length"/> rows from <paramref name="start"/> on of a batch written so, into the table of their partitions.</summary>
+    public static void AppendWritten(AggregateSink sink, ArrowBlocks rows, int start, int length, AggregateTable table, BlockScratch scratch)
+    {
+        int inputs = sink.Inputs.Length;
+        for (int end = start + length; start < end; start += Step)
+        {
+            scratch.Reset();
+            int count = Math.Min(Step, end - start);
+            Span<ColumnBlock> columns = scratch.Rent<ColumnBlock>(inputs);
+            for (int c = 0; c < inputs; c++) columns[c] = rows.Block(c, start, count, scratch);
+            Int128* places = null;
+            if (sink.ReadsOrder)
+            {
+                long* runs = (long*)rows.Block(inputs, start, count, scratch).Values, numbers = (long*)rows.Block(inputs + 1, start, count, scratch).Values;
+                places = scratch.RentPointer<Int128>(count);
+                for (int i = 0; i < count; i++) places[i] = ((Int128)runs[i] << 64) + numbers[i];
+            }
+            table.Append(columns, count, places, scratch);
         }
     }
 

@@ -1,6 +1,7 @@
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Compute;
+using Kaminari.Sazanami.Arrow.Spilling;
 using Kaminari.Sazanami.Blocks;
 using Kaminari.Sazanami.Expressions;
 
@@ -22,13 +23,39 @@ internal sealed class KeepSink(KeptColumn[] columns, bool turned = false, IReadO
 
     public override bool Merges => false;
 
-    private sealed class Gathering(KeepSink sink) : RowGathering(sink._inputs, KeptPieces.MostRows, inPieces: true)
+    public override IGathering Start(EngineOptions options) => new Gathering(this, options.Memory, options.Workers);
+
+    // (Nothing more is made of the rows: they are written once others need the room too.)
+    private sealed class Gathering(KeepSink sink, QueryMemory? memory = null, int threads = 1) : RowGathering(sink._inputs, memory?.PieceRows ?? KeptPieces.MostRows, inPieces: true, memory, more: 0.25)
     {
+        private SpillFile? _file;
+        private readonly List<SpilledBatch> _written = [];
+
+        protected override void Write()
+        {
+            _file ??= Memory!.NewFile();
+            KeptSpill.Write(_file, Rows.TakePieces(), _written, threads);
+            if (Memory!.Watch is { } watch) Interlocked.Increment(ref watch.Kept);
+        }
+
         public override IRowBlocks Finish(int threads, StopFlag stop)
         {
-            IRowBlocks rows = KeptPieces.Of(Rows.TakePieces(), sink.Positions(), threads, sink.Turned);
+            IRowBlocks rows;
+            if (_file is null) rows = KeptPieces.Of(Rows.TakePieces(), sink.Positions(), threads, sink.Turned);
+            else
+            {
+                if (Rows.Count > 0) Write();
+                rows = new KeptSpill(_file, Schema, _written, sink.Positions(), sink.Turned);
+                _file = null;
+            }
             Dispose();
             return rows;
+        }
+
+        public override void Dispose()
+        {
+            _file?.Dispose();
+            base.Dispose();
         }
     }
 
@@ -39,25 +66,59 @@ internal sealed class KeepSink(KeptColumn[] columns, bool turned = false, IReadO
 }
 
 /// <summary>The rows of a sink that keeps them as they come, column beside column, until it makes of them what it gives.</summary>
-internal abstract class RowGathering(KeptColumn[] inputs, long pieceRows = long.MaxValue, bool inPieces = false) : IGathering, IOrderedSink
+/// <param name="inputs">The columns kept.</param>
+/// <param name="pieceRows">The rows of a piece where one thread gathers them all (<see cref="RowGatherer"/>).</param>
+/// <param name="inPieces">Whether they are never put into one batch.</param>
+/// <param name="memory">Where the sink writes rows to a file once they have no room (<see cref="Write"/>): says when; null: it holds them all.</param>
+/// <param name="more">How many times the memory of the rows what is made of them at the end takes beside them.</param>
+internal abstract class RowGathering(KeptColumn[] inputs, long pieceRows = long.MaxValue, bool inPieces = false, QueryMemory? memory = null, double more = 0) : IGathering, IOrderedSink
 {
-    /// <summary>The rows so far.</summary>
-    protected RowGatherer Rows { get; } = new(inputs, pieceRows, inPieces);
+    private long _look; // the bytes of rows held at which they are looked at next
+
+    // Rows with lists are written before the items of a column pass what one buffer holds.
+    private readonly long _mostBytes = inputs.Any(static c => StorageTypes.IsNested(StorageTypes.InBlocks(c.Type))) ? 1L << 30 : long.MaxValue;
+
+    /// <summary>What the rows are written by; null: they are not.</summary>
+    protected QueryMemory? Memory => memory;
+
+    /// <summary>The rows so far, but for those written.</summary>
+    protected RowGatherer Rows { get; } = new(inputs, pieceRows, inPieces) { CountsBytes = memory is not null };
 
     public Schema Schema => Rows.Schema;
 
-    public long MostRows => Rows.MostRows;
+    public long MostRows => memory is null ? Rows.MostRows : long.MaxValue;
 
-    public void Append(ReadOnlySpan<ColumnBlock> columns, int length, BlockScratch scratch, bool share = true) => Rows.Append(columns, length, scratch, share);
+    public void Append(ReadOnlySpan<ColumnBlock> columns, int length, BlockScratch scratch, bool share = true)
+    {
+        Rows.Append(columns, length, scratch, share);
+        Look();
+    }
 
-    public void Append(ReadOnlySpan<ColumnBlock> columns, int length, ReadOnlySpan<ulong> keep, int kept, BlockScratch scratch, bool share = true) =>
+    public void Append(ReadOnlySpan<ColumnBlock> columns, int length, ReadOnlySpan<ulong> keep, int kept, BlockScratch scratch, bool share = true)
+    {
         Rows.Append(columns, length, keep, kept, scratch, share);
+        Look();
+    }
 
-    public void Append(RecordBatch piece) => Rows.Append(piece);
+    public void Append(RecordBatch piece)
+    {
+        Rows.Append(piece);
+        Look();
+    }
+
+    private void Look()
+    {
+        if (memory is null || Rows.Bytes < _look && Rows.Count < Rows.MostRows / 2) return;
+        if (Rows.Bytes > 0 && (Rows.Bytes >= _mostBytes || Rows.Count >= Rows.MostRows / 2 || memory.IsFull(Rows.Bytes, more))) Write();
+        _look = Rows.Bytes + memory.LookEvery;
+    }
+
+    /// <summary>Writes the rows held to a file, and holds none then: only asked of a gathering with a memory.</summary>
+    protected virtual void Write() => throw new NotSupportedException();
 
     public abstract IRowBlocks? Finish(int threads, StopFlag stop);
 
-    public void Dispose() => Rows.Dispose();
+    public virtual void Dispose() => Rows.Dispose();
 }
 
 /// <summary>What a sink that keeps rows says of its columns.</summary>
@@ -65,6 +126,9 @@ internal static class KeptColumns
 {
     /// <summary>The register of each column.</summary>
     public static int[] Registers(KeptColumn[] columns) => [.. columns.Select(static c => c.Register)];
+
+    /// <summary>The columns as those of a batch: named by their numbers, each with nulls.</summary>
+    public static Schema SchemaOf(KeptColumn[] columns) => new([.. columns.Select(static (c, i) => new Field($"{i}", c.Type, true))], null);
 
     /// <summary>For each column its place among the registers <paramref name="inputs"/>; -1 for one that <paramref name="read"/> (null: all are read) leaves out.</summary>
     public static int[] Places(KeptColumn[] columns, int[] inputs, IReadOnlySet<int>? read = null) =>
@@ -159,13 +223,25 @@ internal sealed class RowGatherer : IDisposable
     private long _count;
     private readonly long _pieceRows;
 
+    /// <summary>Whether <see cref="Bytes"/> is asked.</summary>
+    public bool CountsBytes { get; init; }
+
+    /// <summary>The bytes of the rows in pieces, about: not of those gathered for the next one.</summary>
+    public long Bytes { get; private set; }
+
+    private void Piece(RecordBatch piece)
+    {
+        _pieces.Add(piece);
+        if (CountsBytes) Bytes += ArrowSizes.AboutBytes(piece);
+    }
+
     /// <param name="columns">The columns.</param>
     /// <param name="pieceRows">The rows after which a piece ends that blocks were gathered in: for one who takes the pieces, and need not have them in one.</param>
     /// <param name="inPieces">Whether they are never put into one: then one batch need not hold them all.</param>
     public RowGatherer(KeptColumn[] columns, long pieceRows = long.MaxValue, bool inPieces = false)
     {
         _pieceRows = pieceRows;
-        _rows = new(new Schema([.. columns.Select(static (c, i) => new Field($"{i}", c.Type, true))], null));
+        _rows = new(KeptColumns.SchemaOf(columns));
         // A buffer has at most 2^31 - 1 bytes, and is given in whole blocks of 64.
         MostRows = inPieces ? int.MaxValue : (int.MaxValue - 63) / columns.Select(static c => WidthOf(c.Type)).Append(1).Max();
 
@@ -195,7 +271,7 @@ internal sealed class RowGatherer : IDisposable
 
     private void Cut()
     {
-        if (_rows.Rows >= _pieceRows) _pieces.Add(_rows.Take());
+        if (_rows.Rows >= _pieceRows) Piece(_rows.Take());
     }
 
     /// <summary>Appends the rows of <paramref name="piece"/>, which is the gatherer's from now on.</summary>
@@ -204,14 +280,14 @@ internal sealed class RowGatherer : IDisposable
         try
         {
             Add(piece.Length);
-            if (_rows.Rows > 0) _pieces.Add(_rows.Take());
+            if (_rows.Rows > 0) Piece(_rows.Take());
         }
         catch
         {
             piece.Dispose();
             throw;
         }
-        _pieces.Add(piece);
+        Piece(piece);
     }
 
     /// <summary>The rows it holds.</summary>
@@ -244,7 +320,7 @@ internal sealed class RowGatherer : IDisposable
     /// <summary>All of the rows, put together by up to <paramref name="threads"/> threads (the gatherer starts empty again).</summary>
     public RecordBatch Take(int threads)
     {
-        _count = 0;
+        (_count, Bytes) = (0, 0);
         if (_pieces.Count == 0) return _rows.Take();
         if (_rows.Rows > 0) _pieces.Add(_rows.Take());
         RecordBatch whole = Together(_pieces, threads);
@@ -256,7 +332,7 @@ internal sealed class RowGatherer : IDisposable
     /// <summary>The same as they were gathered: at least one piece, the caller's from now on.</summary>
     public List<RecordBatch> TakePieces()
     {
-        _count = 0;
+        (_count, Bytes) = (0, 0);
         if (_rows.Rows > 0 || _pieces.Count == 0) _pieces.Add(_rows.Take());
         List<RecordBatch> pieces = [.. _pieces];
         _pieces.Clear();

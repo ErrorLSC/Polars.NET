@@ -177,6 +177,7 @@ public sealed partial class PlanTests
     {
         List<string> wrong = [];
         long compared = 0, handed = 0, leftOut = 0, filtered = 0, besideFilters = 0, takenOut = 0, inOrderReads = 0, refused = 0, believed = 0, trustedWrongly = 0, merged = 0, grouped = 0, hashed = 0;
+        SpillWatch spills = new();
         int[] lengths = [0, 1, 63, 64, 65, 127, 128, 129, 1000, 2500];
         // INAZUMA_ROUNDS=from-to runs other rounds than the first thousand: a step's 20000 as shards side by side (the /step skill).
         int[] rounds = [.. (Environment.GetEnvironmentVariable("INAZUMA_ROUNDS") ?? "0-1000").Split('-').Select(int.Parse)];
@@ -232,6 +233,8 @@ public sealed partial class PlanTests
             // Joins and groupings are the engine's to do in half the rounds each (merged, made as the rows come, a sort left out for them:
             // where a table says an order), and hashed in the others (no draw).
             options = options with { Merge = round / 2 % 2 == 0 ? null : false, Group = round / 4 % 2 == 0 ? null : false };
+            // In a third of the rounds what a sort, a grouping or a join holds is written to files once it is of so many bytes, few or some more (no draw); INAZUMA_SPILL=1: in all of them.
+            if (round % 3 == 2 || Environment.GetEnvironmentVariable("INAZUMA_SPILL") is "1") options = options with { SpillFrom = (round / 3 % 3) switch { 0 => 1, 1 => 3000, _ => 30_000 }, Spills = spills };
             bool leans = false;
             string What() => $"round {round}, {options}{(said.Length > 0 ? $", the source says {string.Join(", ", said)}{(holds ? "" : ", which is wrong")}{(way == DeclaredOrder.Trust ? ", trusted" : "")}" : "")}\n{IrOps.Format(plan)}";
             List<object?[]> actual;
@@ -303,6 +306,7 @@ public sealed partial class PlanTests
         Assert.True(takenOut > 50 && inOrderReads > 50 && refused > 10 && believed > 10 && trustedWrongly > 3,
             $"{takenOut} plans ran without a Sort by what their source says ({inOrderReads} reads with the order checked), {refused} were refused for a wrong order, {believed} wrong orders did not matter, {trustedWrongly} were trusted");
         Assert.True(merged > 10 && grouped > 10 && hashed > 50, $"{merged} joins were merged and {grouped} groupings done as their rows came; {hashed} plans over a table that says an order had neither");
+        Assert.True(spills.Sorted > 100 && spills.Grouped > 100 && spills.Joined > 100 && spills.Kept > 100, $"{spills.Sorted} runs of sorts, {spills.Grouped} of groupings, {spills.Joined} of joins and windows and {spills.Kept} of rows kept were written");
         if (wrong.Count > 0) Assert.Fail($"{wrong.Count} plans went wrong:\n{string.Join("\n\n", wrong.OrderBy(static w => w.Length).Take(5))}");
     }
 

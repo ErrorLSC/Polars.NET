@@ -270,7 +270,20 @@ if (args[1] is "tpch" or "sql")
                 if (Environment.GetEnvironmentVariable("AHEAD") is { } ahead) knobs = knobs with { MergeAhead = int.Parse(ahead) };
                 if (Environment.GetEnvironmentVariable("ABYTES") is { } aheadBytes) knobs = knobs with { AheadBytes = long.Parse(aheadBytes) };
                 if (Environment.GetEnvironmentVariable("MOSTAPART") is { } mostApart) knobs = knobs with { MostApart = int.Parse(mostApart) };
+                // MEMLIMIT=<MiB>: what the process may hold before rows go to files (-1: none ever do), in SPILLDIR; ONCE=1: each query once, with the peak of its data and what it wrote.
+                Kaminari.Inazuma.Execution.SpillWatch spills = new();
+                if (Environment.GetEnvironmentVariable("MEMLIMIT") is { } limit) knobs = knobs with { MemoryLimit = long.Parse(limit) << 20, SpillDirectory = Environment.GetEnvironmentVariable("SPILLDIR"), Spills = spills };
                 var query = CompiledQuery.Create(plan, sources, knobs, inOrder);
+                if (Environment.GetEnvironmentVariable("ONCE") is not null)
+                {
+                    Kaminari.Sazanami.Buffers.NativeMemoryLedger.ResetPeak();
+                    long t = Stopwatch.GetTimestamp();
+                    string gave;
+                    try { gave = $"{Count(query),10} rows"; }
+                    catch (NotSupportedException e) { gave = $"failed: {e.Message}"; }
+                    line.Add($"T{o} {Stopwatch.GetElapsedTime(t).TotalSeconds,6:F2} s  {gave}  peak {Kaminari.Sazanami.Buffers.NativeMemoryLedger.Peak >> 20} MiB  runs: {spills.Sorted} sorted, {spills.Grouped} grouped, {spills.Joined} joined, {spills.Kept} kept");
+                    continue;
+                }
                 if (outTo is not null) { Directory.CreateDirectory(outTo); File.WriteAllLines(Path.Combine(outTo, q.Split(' ')[0] + ".tsv"), Lines(query)); continue; }
                 long rows = Count(query);
                 if (Environment.GetEnvironmentVariable("AB") is { } ab)

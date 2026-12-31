@@ -92,10 +92,12 @@ internal sealed class CompiledQuery
     }
 
     /// <summary>Runs the query: its rows as a stream of batches, which the caller disposes, as the stream.</summary>
-    public IBatchStream Execute() => HeldTables.During(_tables, () => new ResultStream(_stages, Schema, _options));
+    public IBatchStream Execute() => HeldTables.During(_tables, () => new ResultStream(_stages, Schema, OfRun(_options)));
 
     /// <summary>One of several runs, one after another, of a plan that reads a round: what does not hang on it is worked out by the first and kept in <paramref name="lasting"/>; null: this is the only one.</summary>
-    public IBatchStream Execute(EngineOptions options, LastingStages? lasting = null) => HeldTables.During(_tables, () => new ResultStream(_stages, Schema, options, lasting: lasting));
+    public IBatchStream Execute(EngineOptions options, LastingStages? lasting = null) => HeldTables.During(_tables, () => new ResultStream(_stages, Schema, OfRun(options), lasting: lasting));
+
+    private static EngineOptions OfRun(EngineOptions options) => QueryMemory.Of(options) is { } memory ? options with { Memory = memory, MostHeld = memory.End } : options;
 
     /// <summary>What such runs keep, with nothing in it yet.</summary>
     public LastingStages Lasting(IBatchSource round) => new(_stages, round);

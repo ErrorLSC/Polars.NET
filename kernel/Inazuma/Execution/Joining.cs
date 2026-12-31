@@ -26,24 +26,58 @@ internal sealed class JoinSink(KeptColumn[] columns, KeptColumn[] keys, IArrowTy
 
     public override bool Merges => false;
 
-    private sealed class Gathering(JoinSink sink) : RowGathering(sink._inputs)
+    /// <summary>The types the keys are compared as.</summary>
+    public IArrowType[] KeyTypes => types;
+
+    /// <summary>The type of the column by which the nearest row is told, if one is.</summary>
+    public IArrowType? OnType => nearest?.On.Type;
+
+    /// <summary>How many columns its rows have.</summary>
+    public int Columns => columns.Length;
+
+    /// <summary>The number of the first row where they are numbered: behind those of any rows that probe, for what is read of these comes after them.</summary>
+    private const long FirstNumber = 1L << 48;
+
+    private bool _spills, _whole;
+    private int _number = -1; // where rows are written with their numbers: the register of those
+
+    /// <summary>The same, which writes its rows by the partitions of their keys where they have no room (<see cref="SpilledJoin"/>), each with its number where <paramref name="numbered"/>.</summary>
+    public JoinSink Spilling(bool numbered) => _whole ? this : new(columns, keys, types, nullsEqual, marks, nearest, read) { _spills = true, _number = numbered ? _inputs.Max(static c => c.Register) + 1 : -1 };
+
+    /// <summary>What is written of a row.</summary>
+    public KeptColumn[] Written => _number < 0 ? _inputs : [.. _inputs, new(_number, Int64Type.Default)];
+
+    /// <summary>The same for the rows of some partitions, which are held whatever they take: those of one key are in one. Their numbers are a column behind the others.</summary>
+    public JoinSink Whole() => _number < 0 ? new(columns, keys, types, nullsEqual, marks, nearest, read) { _whole = true }
+        : new([.. columns, new(_number, Int64Type.Default)], keys, types, nullsEqual, marks, nearest, new HashSet<int>([.. read ?? new HashSet<int>(), columns.Length])) { _whole = true };
+
+    public override IGathering Start(EngineOptions options) => new Gathering(this, _spills ? options.Memory : null, options.Workers);
+
+    private sealed class Gathering(JoinSink sink, QueryMemory? memory = null, int threads = 1)
+        : PartitioningGathering(sink._inputs, KeptColumns.Places(sink.KeyColumns, sink.Inputs), sink.KeyTypes, sink._number < 0 ? null : FirstNumber, memory, SpilledJoin.More - 1, threads)
     {
         public override IRowBlocks Finish(int threads, StopFlag stop)
         {
-            JoinRows rows = new(Rows.Take(threads), KeptColumns.Places(sink.Columns, sink.Inputs), KeptColumns.Places(sink.Keys, sink.Inputs), sink.Types is [] ? null : new(sink.Types, sink.NullsEqual), sink.Types,
+            if (Runs is not null)
+            {
+                SpilledSide side = Written(sink);
+                Dispose();
+                return side;
+            }
+            JoinRows rows = new(Rows.Take(threads), KeptColumns.Places(sink.All, sink.Inputs), KeptColumns.Places(sink.KeyColumns, sink.Inputs), sink.KeyTypes is [] ? null : new(sink.KeyTypes, sink.NullsEqual), sink.KeyTypes,
                 sink.Nearest is var (on, rule) ? (KeptColumns.Places([on], sink.Inputs)[0], rule) : null, sink.Marks, threads);
             Dispose();
             return rows;
         }
     }
 
-    private KeptColumn[] Columns => columns;
+    private KeptColumn[] All => columns;
 
-    private KeptColumn[] Keys => keys;
+    /// <summary>The columns of the keys.</summary>
+    public KeptColumn[] KeyColumns => keys;
 
-    private IArrowType[] Types => types;
-
-    private bool NullsEqual => nullsEqual;
+    /// <summary>Whether a null matches a null.</summary>
+    public bool NullsEqual => nullsEqual;
 
     private bool Marks => marks;
 
@@ -267,6 +301,9 @@ internal sealed unsafe class JoinRows : IRowBlocks
 /// <param name="On">The register by which the nearest row of the key is looked for, that one alone (none: every row of the key).</param>
 internal sealed record JoinProbe(int Table, int[] Keys, bool KeepsUnmatched, int[] Built, bool[] Referred, int Number, bool Marks, bool Joins, int[] On)
 {
+    /// <summary>Whether the rows are to go on in the order they came, whichever way the join is done.</summary>
+    public bool InOrder { get; init; }
+
     /// <summary>The registers it reads.</summary>
     public int[] Reads => field ??= [.. Keys, .. On];
 }
@@ -287,6 +324,15 @@ internal sealed unsafe class JoinStep(int[] keys, bool anti, int number, int[] o
 
     /// <summary>Whether a row needs a match to be kept.</summary>
     public bool NeedsMatch => !anti;
+
+    /// <summary>Whether the rows are to go on in the order they came, whichever way the join is done.</summary>
+    public bool InOrder { get; init; }
+
+    /// <summary>The same as the one step of a pipeline of its own, whose registers <paramref name="live"/> go on.</summary>
+    public JoinStep Of(int table, int number, int[] live) => new(keys, anti, number, on) { Table = table, Live = live, Next = NextUse.Result };
+
+    /// <summary>The register by which the nearest row is looked for, if that is asked.</summary>
+    public int[] On => on;
 
     public override IEnumerable<int> Reads => [.. keys, .. on];
 

@@ -1,3 +1,5 @@
+using Kaminari.Inazuma.Execution;
+
 namespace Kaminari.Inazuma;
 
 /// <summary>
@@ -150,6 +152,24 @@ internal sealed record EngineOptions(int BlockRows = 2048, double CompactBelow =
     /// larger piece of memory asked for, which then fails with a <see cref="Kaminari.Sazanami.Buffers.MemoryLimitException"/>. 0: no one looks.
     /// </summary>
     public long MostHeld { get; init; }
+
+    /// <summary>
+    /// The bytes the process may hold before the sorts, groupings and joins of a run write rows to temporary files (<see cref="QueryMemory"/>); 0: what the process allows its queries
+    /// (<see cref="QueryMemory.ProcessLimit"/>); below 0: nothing is ever written.
+    /// </summary>
+    public long MemoryLimit { get; init; }
+
+    /// <summary>Where those files go; null: where the process has them.</summary>
+    public string? SpillDirectory { get; init; }
+
+    /// <summary>The bytes from which on rows held for one purpose are written, whatever else is held: for tests. 0: as the limit says.</summary>
+    public long SpillFrom { get; init; }
+
+    /// <summary>Told what is written; for tests.</summary>
+    public SpillWatch? Spills { get; init; }
+
+    /// <summary>The memory of the run at hand, all its stages'; null: it writes nothing.</summary>
+    public QueryMemory? Memory { get; init; }
 
     /// <summary>Whether whoever reads the rows of the stages run with these may stop long before their end (<see cref="SourceRead.MayEnd"/>): a limit counts them further on, in the stages those are the input of.</summary>
     public bool MayEnd { get; init; }

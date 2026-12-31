@@ -43,7 +43,7 @@ internal sealed record Stage(Pipeline[] Pipelines, StageSink? Sink)
     }
 }
 
-/// <summary>Where a stage ends that must see all its rows: what it computes of them is the next stage's input. Immutable; <see cref="Start"/> begins a run.</summary>
+/// <summary>Where a stage ends that must see all its rows: what it computes of them is the next stage's input. Immutable; <see cref="Start()"/> begins a run.</summary>
 internal abstract class StageSink : IDisposable
 {
     /// <summary>The registers it takes of each row, each once.</summary>
@@ -53,6 +53,9 @@ internal abstract class StageSink : IDisposable
     public abstract StageSink Pruned(IReadOnlySet<int> read);
 
     public abstract IGathering Start();
+
+    /// <summary>The same for a run with <paramref name="options"/>, whose memory (<see cref="EngineOptions.Memory"/>) says when rows are to be written to a file, by a sink that can.</summary>
+    public virtual IGathering Start(EngineOptions options) => Start();
 
     /// <summary>The same for one run, with what its gatherings share; the run disposes it.</summary>
     public virtual StageSink ForRun() => this;

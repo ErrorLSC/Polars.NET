@@ -54,7 +54,8 @@
 #                                  files; all but ORC's are written beside the Parquet files on the first run
 #   run.sh time sql [text]         the queries of the file QUERIES, one a line (those that contain [text]), over the Parquet files of the folder TABLES, each a
 #                                  table of its name, held in memory (FILES=1: from the files), in the order its file says (ORDER=<columns>: in that of those it has); NONULL=1: its columns without a null declared so; MERGE=0: no join merges its sides; AHEAD, ABYTES: EngineOptions.MergeAhead and AheadBytes; T, SECS and plan as for tpch; ALLOC=1 (tpch too):
-#                                  what a run allocates on the managed heap
+#                                  what a run allocates on the managed heap; MEMLIMIT=<MiB>, SPILLDIR: what the process may hold before rows go to files, and where
+#                                  (-1: they never do); ONCE=1: each query once, with the peak of its data and the runs it wrote (MEM: what the system lets it have)
 #   run.sh time snappy [pages]    the Snappy decoder alone over the pages three writers stored (ours, DuckDB, Polars; made on the
 #                                  first run, ours from the file of `time ord`: run that first), beside Snappier's and, on the JIT
 #                                  only, any class Snappy* dropped into $INAZUMA_BENCH/src; DEC: the decoders named so; PASSES: so

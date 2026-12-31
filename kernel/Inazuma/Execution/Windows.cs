@@ -124,24 +124,27 @@ internal sealed partial class WindowSink(KeptColumn[] columns, WindowOrder[] ord
 
     private sealed class Gathering(WindowSink sink) : RowGathering(sink._inputs)
     {
-        public override IRowBlocks? Finish(int threads, StopFlag stop)
+        public override IRowBlocks? Finish(int threads, StopFlag stop) => sink.Finished(this, Rows, threads, stop);
+    }
+
+    // The rows gathered with their functions worked out; null once no one wants them.
+    private WindowRows? Finished(IGathering gathering, RowGatherer gathered, int threads, StopFlag stop)
+    {
+        RecordBatch batch = gathered.Take(threads);
+        WindowRows? rows = null;
+        bool done = false;
+        try
         {
-            RecordBatch batch = Rows.Take(threads);
-            WindowRows? rows = null;
-            bool done = false;
-            try
-            {
-                rows = new(batch, sink.Positions(), sink.Functions.Length);
-                done = new WindowWork(sink, batch, rows, threads, stop).Run();
-                if (!done) return null;
-                Dispose();
-                return rows;
-            }
-            finally
-            {
-                if (rows is null) batch.Dispose();
-                else if (!done) rows.Dispose();
-            }
+            rows = new(batch, Positions(), functions.Length);
+            done = new WindowWork(this, batch, rows, threads, stop).Run();
+            if (!done) return null;
+            gathering.Dispose();
+            return rows;
+        }
+        finally
+        {
+            if (rows is null) batch.Dispose();
+            else if (!done) rows.Dispose();
         }
     }
 

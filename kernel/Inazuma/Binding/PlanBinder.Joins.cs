@@ -106,14 +106,14 @@ internal sealed partial class PlanBinder
         build.Draft.Sink = SinkOf(build, buildKeys, KeyTypes(left, ofLeft, right, ofRight), after != BuildRows.All);
         if (onlyLeft && !buildsLeft)
         {
-            JoinStep step = new([.. probeKeys], kind.IsAnti, probe.Draft.Joins++, on: []);
+            JoinStep step = new([.. probeKeys], kind.IsAnti, probe.Draft.Joins++, on: []) { InOrder = join.maintainOrder };
             probe.Expressions.Steps.Add(step);
             probe.Draft.Kept.Add((step, build.Draft));
             return probe;
         }
 
         probe.Draft.Given = onlyLeft ? [] : Carried(probe);
-        probe.Draft.Probe = (build.Draft, new(-1, [.. probeKeys], kind.IsFull || kind.IsLeft && !buildsLeft, [], [], probe.Draft.Joins++, after != BuildRows.All, !onlyLeft, On: []));
+        probe.Draft.Probe = (build.Draft, new(-1, [.. probeKeys], kind.IsFull || kind.IsLeft && !buildsLeft, [], [], probe.Draft.Joins++, after != BuildRows.All, !onlyLeft, On: []) { InOrder = join.maintainOrder });
         // The next pipeline's columns: those of the side that probes, then those of the one built.
         Draft joined = new(_unsupported) { Inputs = Probed(probe, build, after) };
         if (onlyLeft) return Moved(build, joined);
@@ -229,13 +229,13 @@ internal sealed partial class PlanBinder
         right.Draft.Sink = new JoinSink(Columns(right), [.. ofRight.Select(r => ColumnOf(right, r))], KeyTypes(left, ofLeft, right, ofRight), nullsEqual: false, marks: after != BuildRows.All, (ColumnOf(right, rightOn), rule));
         if (kind.IsSemi || kind.IsAnti)
         {
-            JoinStep step = new([.. ofLeft], kind.IsAnti, left.Draft.Joins++, [leftOn]);
+            JoinStep step = new([.. ofLeft], kind.IsAnti, left.Draft.Joins++, [leftOn]) { InOrder = spec.MaintainOrder };
             left.Expressions.Steps.Add(step);
             left.Draft.Kept.Add((step, right.Draft));
             return left;
         }
         left.Draft.Given = Carried(left);
-        left.Draft.Probe = (right.Draft, new(-1, [.. ofLeft], kind.IsLeft || kind.IsFull, [], [], left.Draft.Joins++, after != BuildRows.All, Joins: true, [leftOn]));
+        left.Draft.Probe = (right.Draft, new(-1, [.. ofLeft], kind.IsLeft || kind.IsFull, [], [], left.Draft.Joins++, after != BuildRows.All, Joins: true, [leftOn]) { InOrder = spec.MaintainOrder });
         Draft joined = new(_unsupported) { Inputs = Probed(left, right, after) };
         Bound ofLeftSide = Moved(left, joined);
         return Beside(joined, [.. ofLeftSide.Scope.Columns], Moved(right, joined), [], spec.Suffix, Node);
