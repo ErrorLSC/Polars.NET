@@ -29,17 +29,21 @@ public readonly unsafe struct UserColumn<T>
 {
     private readonly T[]? _items; // of a type that holds references
     private readonly void* _native; // of any other
+    private readonly UserBuffer<T>? _made; // made when read: of a type that is a reference
 
     internal UserColumn(T[] items) => _items = items;
 
     internal UserColumn(void* native) => _native = native;
+
+    /// <summary>Values made as each is asked for, once: objects that die with the call they are for, not with the block.</summary>
+    internal UserColumn(UserBuffer<T> made) => _made = made;
 
     internal void* Native => _native;
 
     public T this[int row]
     {
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        get => RuntimeHelpers.IsReferenceOrContainsReferences<T>() ? _items![row] : Unsafe.Add(ref Unsafe.AsRef<T>(_native), row);
+        get => !typeof(T).IsValueType && _made is { } made ? made.Make(row) : RuntimeHelpers.IsReferenceOrContainsReferences<T>() ? _items![row] : Unsafe.Add(ref Unsafe.AsRef<T>(_native), row);
     }
 
     /// <summary>The values of <paramref name="count"/> rows from <paramref name="first"/> on.</summary>
@@ -144,7 +148,7 @@ internal abstract unsafe class UserRun(UserFunction function, IUserArgument[] ar
             if (arguments[p] is UserInput given) Buffers[p].Load(inputs[given.Input], rows, length, scratch);
             else Buffers[p].Fill(((UserConstant)arguments[p]).Value, length, scratch);
         }
-        Results.Begin(length, scratch);
+        Results.BeginResults(length, scratch);
     }
 
     /// <summary>Calls the method on each of <paramref name="rows"/>, in their order. What it throws comes out as it is.</summary>
@@ -163,13 +167,19 @@ internal sealed class UserRun<TCall, TResult>(UserFunction function, IUserArgume
     {
         TCall call = TCall.Open(new(Buffers, target));
         var results = (UserBuffer<TResult>)Results;
-        if (results.Holds) RowValues.Write(new Held(call, results), rows, results.Column);
-        else RowValues.Write(call, rows, results.Column);
-    }
-
-    private readonly struct Held(TCall call, UserBuffer<TResult> results) : IRowValue<TResult>
-    {
-        public TResult Invoke(int row) => results.Held(call.Invoke(row));
+        if (!results.Takes)
+        {
+            RowValues.Write(call, rows, results.Column);
+            return;
+        }
+        for (int word = 0; word < rows.Length; word++)
+        {
+            for (ulong bits = rows[word]; bits != 0; bits &= bits - 1)
+            {
+                int row = (word << 6) + BitOperations.TrailingZeroCount(bits);
+                results.Take(row, call.Invoke(row));
+            }
+        }
     }
 }
 

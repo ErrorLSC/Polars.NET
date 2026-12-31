@@ -137,6 +137,9 @@ internal abstract class UserBuffer : IDisposable
     /// <summary>Room for the values of <paramref name="length"/> rows, their contents undefined.</summary>
     public abstract void Begin(int length, BlockScratch scratch);
 
+    /// <summary>The same for the values a method is about to give.</summary>
+    public virtual void BeginResults(int length, BlockScratch scratch) => Begin(length, scratch);
+
     /// <summary>One value for every row.</summary>
     public abstract void Fill(object? value, int length, BlockScratch scratch);
 
@@ -159,11 +162,62 @@ internal abstract unsafe class UserBuffer<T> : UserBuffer
 
     public UserColumn<T> Column { get; protected set; }
 
-    /// <summary>What is kept of a value a method gave, on the thread and at the time it gave it: of a sequence made as it is read, its items.</summary>
-    public virtual T Held(T value) => value;
+    /// <summary>Whether what a method gives is handed to <see cref="Take"/> at once, not written to <see cref="Column"/>: objects are then none of the block's.</summary>
+    public virtual bool Takes => false;
 
-    /// <summary>Whether <see cref="Held"/> is of use.</summary>
-    public virtual bool Holds => false;
+    /// <summary>Takes what a method gave for <paramref name="row"/>, of rows in their order.</summary>
+    public virtual void Take(int row, T value) => throw new NotSupportedException();
+
+    /// <summary>The value of a row, where <see cref="Column"/> makes each as it is read.</summary>
+    public virtual T Make(int row) => throw new NotSupportedException();
+
+    // The values as the items of lists: read a list at a time, or written one behind another.
+
+    private BlockScratch? _scratch;
+    private int _room;
+
+    /// <summary>The items written since <see cref="BeginItems"/>.</summary>
+    protected int Written { get; set; }
+
+    /// <summary>Makes the items <paramref name="wanted"/> of a block ready for <see cref="Copy"/>.</summary>
+    public virtual void OpenItems(in ColumnBlock items, ReadOnlySpan<ulong> wanted, int length, BlockScratch scratch) => Load(items, wanted, length, scratch);
+
+    /// <summary>The values of the items from <paramref name="first"/> on.</summary>
+    public virtual void Copy(int first, Span<T> to) => Column.Slice(first, to.Length).CopyTo(to);
+
+    /// <summary>Starts the items of a block of results.</summary>
+    public virtual void BeginItems(BlockScratch scratch) => (_scratch, _room, Written) = (scratch, 0, 0);
+
+    /// <summary>Writes items behind those there.</summary>
+    public virtual void Add(ReadOnlySpan<T> items)
+    {
+        if (items.Length > _room - Written) Grow(checked(Written + items.Length));
+        Column.Write(Written, items);
+        Written += items.Length;
+    }
+
+    /// <summary>The items written, as a column (its nulls are values or objects that are null).</summary>
+    public virtual ColumnBlock StoreItems(BlockScratch scratch)
+    {
+        if (_room == 0) Grow(1);
+        Span<ulong> all = scratch.RentMask(Written);
+        Masks.Fill(all, Written, true);
+        return Store(all, Written, scratch);
+    }
+
+    private void Grow(int needed)
+    {
+        _room = (int)Math.Min(Array.MaxLength, Math.Max(Math.Max(needed, 1024), 2L * _room));
+        if (RuntimeHelpers.IsReferenceOrContainsReferences<T>())
+        {
+            if (_items.Length < _room) Array.Resize(ref _items, _room);
+            Column = new(_items);
+            return;
+        }
+        UserColumn<T> before = Column;
+        Column = new(_scratch!.RentPointer<byte>(checked(_room * Unsafe.SizeOf<T>())));
+        Column.Write(0, before.Slice(0, Written));
+    }
 
     public sealed override void Begin(int length, BlockScratch scratch)
     {
@@ -194,6 +248,24 @@ internal sealed class GivenBuffer<T> : UserBuffer<T>
 /// <summary>Values that are a type of <see cref="UserValue.Of{T}"/>, in or out of columns of <paramref name="type"/>.</summary>
 internal sealed unsafe class ScalarBuffer<T>(IArrowType type) : UserBuffer<T>
 {
+    private ColumnBlock _texts; // whose items are made strings of as they are copied
+
+    public override void OpenItems(in ColumnBlock items, ReadOnlySpan<ulong> wanted, int length, BlockScratch scratch)
+    {
+        if (typeof(T) == typeof(string)) _texts = items; // (a list's items are no dictionary)
+        else Load(items, wanted, length, scratch);
+    }
+
+    public override void Copy(int first, Span<T> to)
+    {
+        if (typeof(T) != typeof(string))
+        {
+            base.Copy(first, to);
+            return;
+        }
+        for (int i = 0; i < to.Length; i++) to[i] = (T)(object)(NestedBlocks.IsValid(_texts, first + i) ? Encoding.UTF8.GetString(_texts.Bytes(first + i)) : null)!;
+    }
+
     public override void LeaveOut(in ColumnBlock block, Span<ulong> rows, int length, BlockScratch scratch)
     {
         if (typeof(T) == typeof(string) || block.AllValid && block.Encoding == BlockEncoding.Flat) return;

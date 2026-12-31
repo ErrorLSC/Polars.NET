@@ -26,7 +26,7 @@ internal readonly unsafe struct ItemRanges<T>(UserBuffer<T> items, ColumnBlock l
         {
             if (ranges.Of(row, out int first, out int count) && count > 0) Masks.SetRange(wanted, first, count);
         }
-        items.Load(all, wanted, all.Length, scratch);
+        items.OpenItems(all, wanted, all.Length, scratch);
         return ranges;
     }
 
@@ -43,11 +43,14 @@ internal readonly unsafe struct ItemRanges<T>(UserBuffer<T> items, ColumnBlock l
         return true;
     }
 
-    /// <summary>The value of each item of the block, by its place.</summary>
-    public UserColumn<T> Items => items.Column;
+    /// <summary>The values of the items from the block's item <paramref name="first"/> on.</summary>
+    public void Copy(int first, Span<T> to) => items.Copy(first, to);
 }
 
-/// <summary>Several values for each row, as a parameter takes them: an array of its own for each call, or a List.</summary>
+/// <summary>
+/// Several values for each row, as a parameter takes them: an array of its own for each call, or a List, made when the method is called. What a method gives is written behind what it gave before
+/// as it gives it. So neither the arrays nor the objects in them live longer than a call, however many a block has: held to its end each would be moved by the collector.
+/// </summary>
 internal sealed unsafe class ItemsBuffer<TItems, T>(UserBuffer<T> items) : UserBuffer<TItems> where TItems : class
 {
     public override void LeaveOut(in ColumnBlock block, Span<ulong> rows, int length, BlockScratch scratch)
@@ -66,54 +69,74 @@ internal sealed unsafe class ItemsBuffer<TItems, T>(UserBuffer<T> items) : UserB
         }
     }
 
+    private ItemRanges<T> _ranges;
+
+    // Of results: where each row's items begin, up to the row `_next`, and the rows whose list is there.
+    private int* _offsets;
+    private ulong* _there;
+    private int _next, _total;
+
     public override void Load(in ColumnBlock block, ReadOnlySpan<ulong> rows, int length, BlockScratch scratch)
     {
-        Begin(length, scratch);
-        ItemRanges<T> ranges = ItemRanges<T>.Load(items, block, rows, length, scratch);
-        for (int row = Masks.NextSet(rows, 0, length); row < length; row = Masks.NextSet(rows, row + 1, length))
-        {
-            Column.Set(row, ranges.Of(row, out int first, out int count) ? Made(ranges.Items.Slice(first, count)) : null!);
-        }
+        _ranges = ItemRanges<T>.Load(items, block, rows, length, scratch);
+        Column = new(this);
     }
 
     // (A method may keep what it is given, or change it.)
-    private static TItems Made(ReadOnlySpan<T> values)
+    public override TItems Make(int row)
     {
-        if (typeof(TItems) != typeof(List<T>)) return (TItems)(object)values.ToArray();
+        if (!_ranges.Of(row, out int first, out int count)) return null!;
+        if (typeof(TItems) != typeof(List<T>))
+        {
+            T[] array = count == 0 ? [] : GC.AllocateUninitializedArray<T>(count);
+            _ranges.Copy(first, array);
+            return (TItems)(object)array;
+        }
         List<T> list = [];
-        CollectionsMarshal.SetCount(list, values.Length);
-        values.CopyTo(CollectionsMarshal.AsSpan(list));
+        CollectionsMarshal.SetCount(list, count);
+        _ranges.Copy(first, CollectionsMarshal.AsSpan(list));
         return (TItems)(object)list;
     }
 
-    public override bool Holds => typeof(TItems).IsInterface;
+    public override void BeginResults(int length, BlockScratch scratch)
+    {
+        (_next, _total) = (0, 0);
+        _offsets = scratch.RentPointer<int>(length + 1);
+        _there = scratch.RentPointer<ulong>(Masks.Words(length));
+        new Span<ulong>(_there, Masks.Words(length)).Clear();
+        items.BeginItems(scratch);
+    }
 
-    public override TItems Held(TItems value) => value is null or T[] or List<T> ? value! : (TItems)(object)((IEnumerable<T>)value).ToArray();
+    public override bool Takes => true;
 
-    private static ReadOnlySpan<T> Given(TItems value) => value is T[] array ? array : CollectionsMarshal.AsSpan((List<T>)(object)value);
+    public override void Take(int row, TItems value)
+    {
+        // (Items of a row before that failed while they were read are that row's, whose list is null.)
+        while (_next <= row) _offsets[_next++] = _total;
+        if (value is null) return;
+        if (value is T[] array) Add(array);
+        else if (value is List<T> list) Add(CollectionsMarshal.AsSpan(list));
+        else
+        {
+            foreach (T item in (IEnumerable<T>)value) Add(new(in item));
+        }
+        _there[row >> 6] |= 1UL << (row & 63);
+    }
+
+    private void Add(ReadOnlySpan<T> given)
+    {
+        if (given.Length > int.MaxValue - _total) throw new InvalidOperationException($"A method gave more than {int.MaxValue} items for the rows of a block.");
+        items.Add(given);
+        _total += given.Length;
+    }
 
     public override ColumnBlock Store(Span<ulong> rows, int length, BlockScratch scratch)
     {
-        int* offsets = scratch.RentPointer<int>(length + 1);
-        long total = 0;
-        offsets[0] = 0;
-        for (int row = 0; row < length; row++)
-        {
-            if ((rows[row >> 6] >> (row & 63) & 1) != 0)
-            {
-                if (Column[row] is { } value) total += Given(value).Length;
-                else rows[row >> 6] &= ~(1UL << (row & 63));
-            }
-            if (total > int.MaxValue) throw new InvalidOperationException($"A method gave more than {int.MaxValue} items for {length} rows.");
-            offsets[row + 1] = (int)total;
-        }
-        items.Begin((int)total, scratch);
-        for (int row = Masks.NextSet(rows, 0, length); row < length; row = Masks.NextSet(rows, row + 1, length)) items.Column.Write(offsets[row], Given(Column[row]));
-        Span<ulong> all = scratch.RentMask((int)total);
-        Masks.Fill(all, (int)total, true);
+        while (_next <= length) _offsets[_next++] = _total;
+        Masks.And(rows, new ReadOnlySpan<ulong>(_there, rows.Length));
         ColumnBlock* made = scratch.RentPointer<ColumnBlock>(1);
-        *made = items.Store(all, (int)total, scratch);
-        ColumnBlock lists = ColumnBlock.Flat(StorageType.List, offsets, Masks.IsFull(rows, length) ? null : (ulong*)Unsafe.AsPointer(ref MemoryMarshal.GetReference(rows)), length); // (the mask is scratch: native memory)
+        *made = items.StoreItems(scratch);
+        ColumnBlock lists = ColumnBlock.Flat(StorageType.List, _offsets, Masks.IsFull(rows, length) ? null : (ulong*)Unsafe.AsPointer(ref MemoryMarshal.GetReference(rows)), length); // (the mask is scratch: native memory)
         lists.Entries = made;
         return lists;
     }
