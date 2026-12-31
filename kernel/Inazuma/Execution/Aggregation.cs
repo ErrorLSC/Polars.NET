@@ -228,6 +228,8 @@ internal sealed class AggregateSink(GroupKey[] keys, Aggregate[] aggregates, boo
 
     IPartialGathering IGroupingSink.RowsAlone() => new PartitionedRows(this);
 
+    IPartialGathering IGroupingSink.Alone(int way, AggregateTable table) => table;
+
     IPartialGathering IGroupingSink.Of(IPartialGathering part, int way) => part;
 
     bool IGroupingSink.Take(IPartialGathering part, int way) => false;

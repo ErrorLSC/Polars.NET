@@ -127,19 +127,35 @@ internal sealed class GroupedSpill(AggregateSink sink, PartitionedRuns runs, IRe
     /// <summary>The groups of a range of partitions; from any thread.</summary>
     public AggregateTable Made(int range)
     {
-        var (low, high, _) = _ranges[range];
+        var (low, high, bytes) = _ranges[range];
+        (SpilledBatch Batch, int Start, int Length)[] batches = [.. runs.Of(low, high)];
         AggregateTable table = new(sink);
         try
         {
             foreach (IPartialGathering part in parts) table.TakePart(part, low, high);
-            using BlockScratch scratch = new();
-            using ArrowBlocks blocks = new();
-            foreach (var (batch, start, length) in runs.Of(low, high))
+            // More than a thread's part of the rows is of few groups, as a rule, or of one: several threads put them together then, each apart.
+            if (bytes < LargerBy * memory.Lot(More * times, threads)) Append(batches, table);
+            else
             {
-                using RecordBatch rows = runs.Read(batch);
-                blocks.Open(rows, views: true);
-                PartitionedRows.AppendWritten(sink, blocks, start, length, table, scratch);
-                blocks.Close();
+                int next = -1;
+                var own = new AggregateTable?[Math.Min(threads, batches.Length)];
+                try
+                {
+                    WorkGroup.For(0, own.Length, threads, t =>
+                    {
+                        AggregateTable some = own[t] = new(sink);
+                        for (int b = Interlocked.Increment(ref next); b < batches.Length; b = Interlocked.Increment(ref next)) Append([batches[b]], some);
+                    });
+                    foreach (AggregateTable? some in own)
+                    {
+                        table.Merge(some!);
+                        some!.Dispose();
+                    }
+                }
+                finally
+                {
+                    foreach (AggregateTable? some in own) some?.Dispose();
+                }
             }
             return table;
         }
@@ -149,6 +165,23 @@ internal sealed class GroupedSpill(AggregateSink sink, PartitionedRuns runs, IRe
             throw;
         }
     }
+
+    // The rows of some batches, or parts of them, into a table.
+    private void Append(ReadOnlySpan<(SpilledBatch Batch, int Start, int Length)> batches, AggregateTable table)
+    {
+        using BlockScratch scratch = new();
+        using ArrowBlocks blocks = new();
+        foreach (var (batch, start, length) in batches)
+        {
+            using RecordBatch rows = runs.Read(batch);
+            blocks.Open(rows, views: true);
+            PartitionedRows.AppendWritten(sink, blocks, start, length, table, scratch);
+            blocks.Close();
+        }
+    }
+
+    /// <summary>How many times a thread's part of the rows a range has at least that several threads work on.</summary>
+    private const int LargerBy = 4;
 
     private SharedRows? Lot(int range)
     {

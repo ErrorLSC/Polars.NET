@@ -21,6 +21,9 @@ internal interface IGroupingSink
     /// <summary>A gathering that groups nothing.</summary>
     IPartialGathering RowsAlone();
 
+    /// <summary>A gathering that has a way's groups alone, <paramref name="table"/>, which is its own from now on.</summary>
+    IPartialGathering Alone(int way, AggregateTable table);
+
     /// <summary>What <paramref name="part"/>, a gathering of the sink, has of a way; null: nothing.</summary>
     IPartialGathering? Of(IPartialGathering part, int way);
 

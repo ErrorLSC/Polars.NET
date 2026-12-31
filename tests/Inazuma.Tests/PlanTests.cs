@@ -306,7 +306,7 @@ public sealed partial class PlanTests
         Assert.True(takenOut > 50 && inOrderReads > 50 && refused > 10 && believed > 10 && trustedWrongly > 3,
             $"{takenOut} plans ran without a Sort by what their source says ({inOrderReads} reads with the order checked), {refused} were refused for a wrong order, {believed} wrong orders did not matter, {trustedWrongly} were trusted");
         Assert.True(merged > 10 && grouped > 10 && hashed > 50, $"{merged} joins were merged and {grouped} groupings done as their rows came; {hashed} plans over a table that says an order had neither");
-        Assert.True(spills.Sorted > 100 && spills.Grouped > 100 && spills.Joined > 100 && spills.Kept > 100 && spills.Walked > 100, $"{spills.Sorted} runs of sorts, {spills.Grouped} of groupings, {spills.Joined} of joins and windows and {spills.Kept} of rows kept were written, {spills.Walked} windows gone through in their order");
+        Assert.True(spills.Sorted > 100 && spills.Grouped > 100 && spills.Joined > 100 && spills.Kept > 100 && spills.Walked > 100 && spills.Resident > 3, $"{spills.Sorted} runs of sorts, {spills.Grouped} of groupings, {spills.Joined} of joins and windows and {spills.Kept} of rows kept were written, {spills.Walked} windows gone through in their order, {spills.Resident} joins had partitions in memory");
         if (wrong.Count > 0) Assert.Fail($"{wrong.Count} plans went wrong:\n{string.Join("\n\n", wrong.OrderBy(static w => w.Length).Take(5))}");
     }
 

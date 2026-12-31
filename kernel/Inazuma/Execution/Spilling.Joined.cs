@@ -45,6 +45,11 @@ internal abstract class PartitioningGathering(KeptColumn[] inputs, int[] keysAt,
     /// <summary>The rows in the file; null: none are.</summary>
     protected PartitionedRuns? Runs { get; set; }
 
+    /// <summary>What takes some of the rows before they are written; null: nothing does.</summary>
+    protected ResidentPartitions? Resident { get; init; }
+
+    protected override bool Asks(RowGatherer rows) => Resident?.Asks(rows) == true;
+
     protected override void Write()
     {
         List<RecordBatch> pieces = Rows.TakePieces();
@@ -56,7 +61,8 @@ internal abstract class PartitioningGathering(KeptColumn[] inputs, int[] keysAt,
                 pieces[p] = new(_schema, [.. pieces[p].Arrays, RowNumbers.Range(_written, pieces[p].Length)], pieces[p].Length);
                 _written += pieces[p].Length;
             }
-            Runs.Write(pieces, keysAt, types, threads);
+            if (Resident is null) Runs.Write(pieces, keysAt, types, threads);
+            else Resident.Write(Runs, pieces, keysAt, types, threads);
             if (Memory!.Watch is { } watch) Interlocked.Increment(ref watch.Joined);
         }
         finally
@@ -92,11 +98,18 @@ internal sealed class ProbeSink(KeptColumn[] inputs, int[] keysAt, IArrowType[] 
 
     public override IGathering Start() => throw new NotSupportedException();
 
-    public override IGathering Start(EngineOptions options) => new Gathering(inputs, keysAt, types, numbered, options);
+    private ResidentPartitions? _resident;
 
-    private sealed class Gathering(KeptColumn[] inputs, int[] keysAt, IArrowType[] types, bool numbered, EngineOptions options)
-        : PartitioningGathering(inputs, keysAt, types, numbered ? 0 : null, options.Memory, more: 1, options.Workers)
+    /// <summary>The same, of whose rows <paramref name="resident"/> takes those it can.</summary>
+    public ProbeSink With(ResidentPartitions resident) => new(inputs, keysAt, types, numbered) { _resident = resident };
+
+    public override IGathering Start(EngineOptions options) => new Gathering(inputs, keysAt, types, numbered, options, _resident);
+
+    private sealed class Gathering : PartitioningGathering
     {
+        public Gathering(KeptColumn[] inputs, int[] keysAt, IArrowType[] types, bool numbered, EngineOptions options, ResidentPartitions? resident)
+            : base(inputs, keysAt, types, numbered ? 0 : null, options.Memory, more: 1, options.Workers) => Resident = resident;
+
         public override IRowBlocks Finish(int threads, StopFlag stop)
         {
             SpilledSide side = Written(null);
@@ -297,7 +310,7 @@ internal sealed record SpilledJoin(Stage Before, SharedRows?[] Gathered, Spilled
     }
 
     // The table of rows of the build side, held whatever they take.
-    private Stage Building(PartitionedEntry rows)
+    public Stage Building(PartitionedEntry rows)
     {
         JoinSink whole = Built.Sink!.Whole();
         return new([Reading(rows, ColumnsOf(Built.Sink.Written), whole.Inputs)], whole);
@@ -317,7 +330,7 @@ internal sealed record SpilledJoin(Stage Before, SharedRows?[] Gathered, Spilled
     private Stage[] Of(PartitionedEntry probes, PartitionedEntry built, Pipeline joining) => [Building(built), .. Probing(probes, joining, After)];
 
     // What looks for the rows that probe, and gives the join's in the columns of its schema.
-    private Stage[] Probing(PartitionedEntry probes, Pipeline joining, Pipeline? after)
+    private Stage[] Probing(StageEntry probes, Pipeline joining, Pipeline? after)
     {
         SourceColumn[] kept = ColumnsOf(InOrder ? [.. Kept, new(NumberOf(Kept), Int64Type.Default)] : Kept);
         Pipeline probe = joining with { Entry = probes, Columns = kept, Registers = kept.Max(static c => c.Register) + 1, Next = 1 };
@@ -328,7 +341,13 @@ internal sealed record SpilledJoin(Stage Before, SharedRows?[] Gathered, Spilled
         return [new(after is null ? [probe, joined] : [probe with { Next = 2 }, after with { Next = 2 }, joined], null)];
     }
 
-    private Schema Schema => field ??= KeptColumns.SchemaOf([.. Taken.Select(static t => new KeptColumn(-1, t.Type)), .. InOrder ? (KeptColumn[])[new(-1, Int64Type.Default)] : []]);
+    /// <summary>Whether the rows that probe can be joined some at a time, by a table that has all rows of their keys: nothing is asked of the build side once all are done.</summary>
+    public bool GoesByRows => After is null;
+
+    /// <summary>What joins rows that probe, <paramref name="probes"/>, with a table that is there: the first stage, not to be run.</summary>
+    public Stage[] ByTable(StageEntry probes) => [Building(new(Built.Runs, [])), .. Probing(probes, Joining, null)];
+
+    public Schema Schema => field ??= KeptColumns.SchemaOf([.. Taken.Select(static t => new KeptColumn(-1, t.Type)), .. InOrder ? (KeptColumn[])[new(-1, Int64Type.Default)] : []]);
 
     // Whether rows may come of partitions of which one side has none.
     private bool GivesWithoutProbes => After is { Part: BuildRows.Unmatched };
@@ -345,10 +364,10 @@ internal sealed record SpilledJoin(Stage Before, SharedRows?[] Gathered, Spilled
         private IBatchStream? _joined; // the one at hand
         private SharedRows? _sorted; // all rows, where they come in order
         private IStageEntry? _reading; // of those, where they are in a file
+        private readonly ResidentPartitions? _resident = join.GoesByRows ? new(join, options) : null;
 
         public async ValueTask<SharedRows?> NextAsync(bool async, CancellationToken cancellationToken)
         {
-            if (_probing is null) await GatherAsync(async, cancellationToken).ConfigureAwait(false);
             if (join.InOrder)
             {
                 if (_sorted is null)
@@ -368,14 +387,19 @@ internal sealed record SpilledJoin(Stage Before, SharedRows?[] Gathered, Spilled
             return new(new KeptRows(batch), rows);
         }
 
-        private async ValueTask GatherAsync(bool async, CancellationToken cancellationToken)
+        // Goes on with the rows that probe, until some of them can be joined already (true) or they are all there.
+        private async ValueTask<bool> GatherAsync(bool async, CancellationToken cancellationToken)
         {
-            _run = new(Cut(join.Before, join.Gathered), join.Gathered, null, options);
-            while (await _run.StepAsync(async, cancellationToken).ConfigureAwait(false)) { }
+            _run ??= new(Cut(_resident is null ? join.Before : join.Before with { Sink = ((ProbeSink)join.Before.Sink!).With(_resident) }, join.Gathered), join.Gathered, null, options);
+            while (await _run.StepAsync(async, cancellationToken).ConfigureAwait(false))
+            {
+                if (_resident?.HasRows == true) return true;
+            }
             _probing = (SpilledSide)_run.Finish(cancellationToken);
             _run.Dispose();
             _run = null;
-            _ranges = join.Built.Runs.Ranges(options.Memory!.Lot(More), beside: 0);
+            _ranges = join.Built.Runs.Ranges(options.Memory!.Lot(More), beside: 0, _resident?.Taken);
+            return _resident?.HasRows == true;
         }
 
         /// <summary>How many times larger than a lot the build side's rows of one partition may be before they are taken apart: every part is one more pass over the rows that probe.</summary>
@@ -398,6 +422,17 @@ internal sealed record SpilledJoin(Stage Before, SharedRows?[] Gathered, Spilled
                     _joined = new ResultStream(_joins.Current, join.Schema, options);
                     continue;
                 }
+                if (_resident?.Join() is { } direct)
+                {
+                    _joined = direct;
+                    continue;
+                }
+                if (_probing is null)
+                {
+                    await GatherAsync(async, cancellationToken).ConfigureAwait(false);
+                    continue;
+                }
+                _resident?.Dispose(); // its table makes room for the others
                 if (_next == _ranges.Count) return null;
                 var (low, high, _) = _ranges[_next++];
                 _joins = join.Of(_probing!.Runs, low, high, LargerBy * options.Memory!.Lot(More), options.Memory.Watch).GetEnumerator();
@@ -420,6 +455,7 @@ internal sealed record SpilledJoin(Stage Before, SharedRows?[] Gathered, Spilled
             _joined?.Dispose();
             _run?.Dispose();
             _probing?.Dispose();
+            _resident?.Dispose();
             (_reading, _sorted, _joined, _run, _probing) = (null, null, null, null, null);
         }
     }
@@ -441,7 +477,8 @@ internal sealed record PartitionedEntry(PartitionedRuns Runs, (SpilledBatch Batc
             var (batch, start, length) = parts.Current;
             RecordBatch whole = runs.Read(batch);
             if (length == whole.Length) return whole;
-            using (whole) return ArrowBatches.SliceShared(whole.Schema, [.. whole.Arrays], start, length);
+            // (A slice holds all of the batch: of a small part of it a copy is made.)
+            using (whole) return length < whole.Length / 2 ? ArrowTake.Take(whole, [.. Enumerable.Range(start, length)], shareViewData: false) : ArrowBatches.SliceShared(whole.Schema, [.. whole.Arrays], start, length);
         }
 
         public ValueTask<RecordBatch?> ReadNextRecordBatchAsync(CancellationToken cancellationToken = default) => new(ReadNextRecordBatch(cancellationToken));

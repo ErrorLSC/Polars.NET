@@ -31,6 +31,8 @@ internal abstract class WaysSink : StageSink, IGroupingSink
 
     IPartialGathering IGroupingSink.RowsAlone() => new Gathering(this, [.. Ways.Select(static w => w.Keys.Length > 0 ? new PartitionedRows(w) : (IPartialGathering)w.Start())]);
 
+    IPartialGathering IGroupingSink.Alone(int way, AggregateTable table) => new Gathering(this, [.. Ways.Select((_, w) => w == way ? table : null)]);
+
     IPartialGathering? IGroupingSink.Of(IPartialGathering part, int way) => ((Gathering)part).Part(way);
 
     bool IGroupingSink.Take(IPartialGathering part, int way) => ((Gathering)part).Drop(way);

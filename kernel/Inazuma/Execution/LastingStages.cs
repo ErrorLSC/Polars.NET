@@ -1,14 +1,28 @@
 namespace Kaminari.Inazuma.Execution;
 
 /// <summary>
-/// What the runs of the same stages one after another, over a source that has other rows each time (<paramref name="round"/>), keep between them: the rows and the tables of the stages that
+/// What the runs of the same stages one after another, over a source that has other rows each time (the round), keep between them: the rows and the tables of the stages that
 /// read nothing of it, worked out by the first run and read by the others. Not thread-safe: one run ends before the next begins.
 /// </summary>
-internal sealed class LastingStages(Stage[] stages, IBatchSource round) : IDisposable
+internal sealed class LastingStages : IDisposable
 {
-    private readonly bool[] _lasts = Lasts(stages, round);
-    private readonly SharedRows?[] _kept = new SharedRows?[stages.Length];
+    private readonly Stage[] _stages;
+    private readonly bool[] _lasts;
+    private readonly SharedRows?[] _kept;
     private bool _complete; // a run got past them all
+
+    public LastingStages(Stage[] stages, IBatchSource round)
+    {
+        (_stages, _lasts, _kept) = (stages, Lasts(stages, round), new SharedRows?[stages.Length]);
+        ReadsTables = stages.Where((stage, s) => !_lasts[s] && stage.Pipelines.Any(p => p.Entry is not null || p.Source is not null && p.Source != round)).Any();
+    }
+
+    /// <summary>For runs of <paramref name="stages"/> of which the first one is done: it gathered <paramref name="first"/>, which is this one's from now on.</summary>
+    public LastingStages(Stage[] stages, SharedRows first)
+    {
+        (_stages, _lasts, _kept, _complete) = (stages, new bool[stages.Length], new SharedRows?[stages.Length], true);
+        (_lasts[0], _kept[0]) = (true, first);
+    }
 
     // Whether each stage reads neither the round nor a stage that does. (What an entry runs is not looked into; and the last stage's rows are the result, never kept.)
     private static bool[] Lasts(Stage[] stages, IBatchSource round)
@@ -19,7 +33,7 @@ internal sealed class LastingStages(Stage[] stages, IBatchSource round) : IDispo
     }
 
     /// <summary>Whether the runs read a table beside the round again each time.</summary>
-    public bool ReadsTables { get; } = stages.Where((stage, s) => !Lasts(stages, round)[s] && stage.Pipelines.Any(p => p.Entry is not null || p.Source is not null && p.Source != round)).Any();
+    public bool ReadsTables { get; }
 
     /// <summary>Whether the first run is over: what lasts is there.</summary>
     public bool IsComplete => _complete;
@@ -38,7 +52,7 @@ internal sealed class LastingStages(Stage[] stages, IBatchSource round) : IDispo
     /// <summary>Takes note of what a stage gathered.</summary>
     public void Keep(int stage, SharedRows rows)
     {
-        if (!_lasts[stage] || !stages.Where((_, s) => !_lasts[s]).Any(reader => reader.Reads.Contains(stage))) return;
+        if (!_lasts[stage] || !_stages.Where((_, s) => !_lasts[s]).Any(reader => reader.Reads.Contains(stage))) return;
         rows.Hold();
         _kept[stage] = rows;
     }

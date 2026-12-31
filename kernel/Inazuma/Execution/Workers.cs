@@ -42,6 +42,9 @@ internal sealed class Workers(Stage stage, SharedRows?[] gathered, EngineOptions
     /// <summary>What makes the rows pieces of their own, to be handed on in order: the sink, or what that hands them to; else null.</summary>
     public PieceGatherer? Pieces => (Kept?.Sink ?? Sink) as PieceGatherer;
 
+    /// <summary>Where the rows of a grouping are set aside as they are: by way, the groups of keys that very many rows have (<see cref="PartitionedRows.Hot"/>); its own.</summary>
+    public AggregateTable?[]? Hot { get; set; }
+
     /// <summary>The number of the morsel at hand.</summary>
     public long Morsel { get; set; }
 
@@ -125,6 +128,8 @@ internal sealed class Workers(Stage stage, SharedRows?[] gathered, EngineOptions
     public void Dispose()
     {
         foreach (Worker? worker in _workers) worker?.Dispose();
+        foreach (AggregateTable? hot in Hot ?? []) hot?.Dispose();
+        Hot = null;
     }
 }
 

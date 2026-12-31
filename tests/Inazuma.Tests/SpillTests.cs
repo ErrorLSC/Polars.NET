@@ -51,6 +51,19 @@ public sealed class SpillTests
         return 0;
     });
 
+    /// <summary>Of a key that most rows have, a grouping holds the group, not the rows: they are not written, though those of the many other keys are.</summary>
+    [Fact]
+    public void AGroupingWithAKeyOfManyRows_WritesTheOthers() => WithRows(new Random(7), Rows(20_000, static i => i % 5 == 0 ? i : 7), source =>
+    {
+        SpillWatch watch = new();
+        EngineOptions options = new(Threads: 4, BlockRows: 64, MorselRows: 128, RowsApart: 100);
+        LogicalPlan plan = AggregateTests.GroupBy(Scan(), [("i", Col("I"))], [("n", AggregateTests.Agg(AggKind.Len, null)), ("f", AggregateTests.Agg(AggKind.First, Col("V"))), ("s", AggregateTests.Agg(AggKind.Sum, Col("L")))], inOrder: true);
+        Assert.Equal(Tables.Run(plan, source, options), Tables.Run(plan, source, options with { SpillFrom = 20_000, Spills = watch }));
+        Assert.InRange(watch.Grouped, 1, 1000);
+        Assert.InRange(watch.GroupedRows, 1000, 10_000);
+        return 0;
+    });
+
     /// <summary>Windows over all rows, or over partitions one of which has most of them, are gone through in their order: each kind of function takes what it needs of the rows before or behind along.</summary>
     [Theory]
     [InlineData(true)]

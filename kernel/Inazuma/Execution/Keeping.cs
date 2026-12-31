@@ -106,10 +106,13 @@ internal abstract class RowGathering(KeptColumn[] inputs, long pieceRows = long.
         Look();
     }
 
+    /// <summary>Whether so many rows are to be written whatever room there is.</summary>
+    protected virtual bool Asks(RowGatherer rows) => false;
+
     private void Look()
     {
-        if (memory is null || Rows.Bytes < _look && Rows.Count < Rows.MostRows / 2) return;
-        if (Rows.Bytes > 0 && (Rows.Bytes >= _mostBytes || Rows.Count >= Rows.MostRows / 2 || memory.IsFull(Rows.Bytes, more))) Write();
+        if (memory is null || Rows.Bytes < _look && !Asks(Rows) && Rows.Count < Rows.MostRows / 2) return;
+        if (Rows.Bytes > 0 && (Rows.Bytes >= _mostBytes || Rows.Count >= Rows.MostRows / 2 || Asks(Rows) || memory.IsFull(Rows.Bytes, more))) Write();
         _look = Rows.Bytes + memory.LookEvery;
     }
 

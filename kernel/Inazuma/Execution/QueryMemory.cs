@@ -73,6 +73,9 @@ internal sealed class QueryMemory
         return Most - Held() < needed;
     }
 
+    /// <summary>The bytes that may still be taken: memory kept unused is free for it.</summary>
+    public long Room => _from > 0 ? Most : Math.Max(0, Most - Held() + NativeMemoryPool.RetainedBytes);
+
     /// <summary>The bytes after which rows held are looked at again (<see cref="IsFull"/>).</summary>
     public long LookEvery => _from > 0 ? 1 : Math.Max(1, Most / RunShare / 4);
 
@@ -98,9 +101,15 @@ internal sealed class SpillWatch
     /// <summary>The files, and the runs of rows written to them by sorts, groupings, joins (both sides; also windows) and of rows kept as they are.</summary>
     public long Files, Sorted, Grouped, Joined, Kept;
 
+    /// <summary>The rows groupings wrote.</summary>
+    public long GroupedRows;
+
     /// <summary>The joins of one partition whose build side was taken apart: most of its rows had one key.</summary>
     public long Apart;
 
     /// <summary>The windows, over all rows or of partitions without room, that were gone through in their order.</summary>
     public long Walked;
+
+    /// <summary>The joins with some partitions of their build side in memory as the rows that probe came.</summary>
+    public long Resident;
 }

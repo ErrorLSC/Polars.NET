@@ -378,9 +378,11 @@ batches (`IBatchStream`), read by awaiting or by waiting.
   * **A sort** (`SortedRuns`): as many rows as have room are sorted and written, a run. The first row of every batch written stays in memory: these, sorted, cut all runs into ranges of the order that have room, also between
     rows of one key (tied rows stay as they came: by run, then by place). A range is read from all runs and sorted once more. There may be more rows than one batch or one number of 32 bits holds.
   * **A grouping** (`StageRun.Spill`, `GroupedSpill`): the tables made so far stay; the rows to come are only put in order of the partitions of their keys and written by them (`PartitionedRuns`), no more tables made of them. At
-    the end a thread each makes the groups of some partitions, of the tables and of the file. Groups in the order of their first rows are sorted by those rows' places.
+    the end a thread each makes the groups of some partitions, of the tables and of the file. The rows of partitions that have far more than others, as of a key that very many rows have, are grouped all the same, and not written
+    (`PartitionedRows.Hot`). Groups in the order of their first rows are sorted by those rows' places.
   * **A join** (`SpilledJoin`): the build side is written by the partitions of its keys. The stage that looks for rows in it is cut there as it is run: what comes before is a stage of its own, whose rows are written the same way,
-    and then the partitions are joined, some at a time, by the very stages of a join in memory. The rest of the stage reads what that gives. Of every kind, also as-of joins with keys, semi and anti joins, and those that give rows of the
+    and then the partitions are joined, some at a time, by the very stages of a join in memory. Some partitions of the build side are read back at once, those that most of the first rows look in: rows of these are joined as they
+    come (`ResidentPartitions`). The rest of the stage reads what that gives. Of every kind, also as-of joins with keys, semi and anti joins, and those that give rows of the
     build side without a match. Rows whose order is asked for are numbered, and sorted by that behind the join. A source is told nothing of the keys of such a build side.
   * **Windows** with keys are worked out some partitions at a time, and put back in the order of the rows by their numbers; those partitioned by keys without one in common in rounds, one after another
     (`WindowSink.Rounds`). A partition that has no room itself, and a window over all rows, is gone through in its order (`WindowSink.Walk`): the rows are sorted in a file, and worked out some at a time. A rank or

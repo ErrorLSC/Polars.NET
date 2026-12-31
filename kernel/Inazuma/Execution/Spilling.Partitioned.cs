@@ -22,6 +22,62 @@ internal interface IPartitionedPiece
     void Blocks(int start, int length, BlockScratch scratch, Span<ColumnBlock> columns);
 }
 
+/// <summary>Which rows of a batch are in each partition of their keys: their numbers partition by partition, and where each begins.</summary>
+internal sealed class PartitionOrder : IDisposable
+{
+    private readonly NativeArray<int> _order;
+    private int _rows;
+
+    /// <param name="batch">The rows, which stay the caller's.</param>
+    /// <param name="keysAt">Which of their columns are the keys.</param>
+    /// <param name="types">The types the keys are compared as: rows of equal keys are in one partition, of any batch.</param>
+    public PartitionOrder(RecordBatch batch, int[] keysAt, IArrowType[] types)
+    {
+        _order = new(Math.Max(1, _rows = batch.Length));
+        if (batch.Length == 0) return;
+        try
+        {
+            using ArrowBlocks blocks = new();
+            using BlockScratch scratch = new();
+            using KeyGroups hashing = new(keysAt.Length);
+            blocks.Open(batch, views: true);
+            hashing.Partition([.. keysAt.Select(k => blocks.Block(k, 0, batch.Length, scratch))], types, _order.AsSpan(0, _rows), Starts, scratch);
+        }
+        catch
+        {
+            _order.Dispose();
+            throw;
+        }
+    }
+
+    public int[] Starts { get; } = new int[KeyGroups.Partitions + 1];
+
+    public ReadOnlySpan<int> Rows => _order.AsSpan(0, _rows);
+
+    /// <summary>Leaves out the rows of the partitions <paramref name="taken"/>: their numbers.</summary>
+    public int[] Without(bool[] taken)
+    {
+        List<int> gone = [];
+        Span<int> order = _order.AsSpan(0, _rows);
+        int kept = 0;
+        for (int p = 0; p < taken.Length; p++)
+        {
+            Span<int> own = order[Starts[p]..Starts[p + 1]];
+            Starts[p] = kept;
+            if (taken[p]) gone.AddRange(own);
+            else
+            {
+                own.CopyTo(order[kept..]);
+                kept += own.Length;
+            }
+        }
+        Starts[^1] = _rows = kept;
+        return [.. gone];
+    }
+
+    public void Dispose() => _order.Dispose();
+}
+
 /// <summary>A batch of rows put in the order of the partitions of their keys.</summary>
 internal sealed class PartitionedBatch : IPartitionedPiece, IDisposable
 {
@@ -33,19 +89,18 @@ internal sealed class PartitionedBatch : IPartitionedPiece, IDisposable
     /// <param name="types">The types the keys are compared as: rows of equal keys are in one partition, of any batch.</param>
     public PartitionedBatch(RecordBatch batch, int[] keysAt, IArrowType[] types)
     {
-        using NativeArray<int> order = new(Math.Max(1, batch.Length));
-        Span<int> rows = order.AsSpan(0, batch.Length);
-        if (batch.Length > 0)
-        {
-            using ArrowBlocks blocks = new();
-            using BlockScratch scratch = new();
-            using KeyGroups hashing = new(keysAt.Length);
-            blocks.Open(batch, views: true);
-            hashing.Partition([.. keysAt.Select(k => blocks.Block(k, 0, batch.Length, scratch))], types, rows, _starts, scratch);
-        }
-        Bytes = ArrowSizes.AboutBytes(batch);
+        using PartitionOrder order = new(batch, keysAt, types);
+        (_starts, Bytes, _rows) = Taken(batch, order);
+    }
+
+    /// <param name="batch">The rows, which stay the caller's.</param>
+    /// <param name="order">Which of them, and where.</param>
+    public PartitionedBatch(RecordBatch batch, PartitionOrder order) => (_starts, Bytes, _rows) = Taken(batch, order);
+
+    private static (int[], long, IRowBlocks) Taken(RecordBatch batch, PartitionOrder order)
+    {
         int[] all = [.. Enumerable.Range(0, batch.ColumnCount)];
-        _rows = new TakenRows(batch, rows, all, all);
+        return (order.Starts, ArrowSizes.AboutBytes(batch) * order.Rows.Length / Math.Max(1, batch.Length), new TakenRows(batch, order.Rows, all, all));
     }
 
     /// <param name="batch">Rows that no key tells apart, which stay the caller's.</param>
@@ -196,14 +251,20 @@ internal sealed class PartitionedRuns : IDisposable
     /// <summary>A batch, in memory of its own; from any thread.</summary>
     public RecordBatch Read(SpilledBatch batch) => _file.Read(batch, _schema);
 
-    /// <summary>Neighbouring partitions together, as many as have <paramref name="most"/> bytes at most, but one at least; to those of a partition written come <paramref name="beside"/> held in memory.</summary>
-    public List<(int Low, int High, long Bytes)> Ranges(long most, long beside)
+    /// <summary>Neighbouring partitions together, as many as have <paramref name="most"/> bytes at most, but one at least; to those of a partition written come <paramref name="beside"/> held in memory. None of <paramref name="without"/>.</summary>
+    public List<(int Low, int High, long Bytes)> Ranges(long most, long beside, bool[]? without = null)
     {
         List<(int, int, long)> ranges = [];
         int low = 0;
         long held = 0;
         for (int p = 0; p < KeyGroups.Partitions; p++)
         {
+            if (without?[p] == true)
+            {
+                if (p > low) ranges.Add((low, p, held));
+                (low, held) = (p + 1, 0);
+                continue;
+            }
             long more = _bytes[p] + beside;
             if (p > low && held + more > most)
             {
@@ -212,7 +273,7 @@ internal sealed class PartitionedRuns : IDisposable
             }
             held += more;
         }
-        ranges.Add((low, KeyGroups.Partitions, held));
+        if (low < KeyGroups.Partitions) ranges.Add((low, KeyGroups.Partitions, held));
         return ranges;
     }
 

@@ -32,6 +32,14 @@ internal sealed unsafe class PartitionedRows : IPartialGathering, IPartitionedPi
     private readonly AggregateSink _sink;
     private readonly RowGatherer _rows;
     private readonly int[] _starts = new int[KeyGroups.Partitions + 1];
+    /// <summary>
+    /// Takes the rows of partitions that have far more than others, as they are partitioned: of keys that very many rows have, which are worth grouping though most are not. Null: none is looked for.
+    /// </summary>
+    public AggregateTable? Hot { get; set; }
+
+    /// <summary>The part of the rows a partition has at least for that: sixteen times as many as if all had as many.</summary>
+    private const int HotShare = KeyGroups.Partitions / 16;
+
     private readonly int _before; // how many came before it
     private readonly List<(int Row, Int128 Place)> _runs = []; // where the places of the rows do not follow from the one before: from which row on, and its place
     private readonly NativeArray<int> _order = new(); // of the rows by partition, where their places are asked for
@@ -65,7 +73,9 @@ internal sealed unsafe class PartitionedRows : IPartialGathering, IPartitionedPi
     public bool Partitions => true;
 
     /// <summary>The place of the row that comes next.</summary>
-    public Int128 NextPlace => _runs is [.., var (row, place)] ? place + (_count - row) : 0;
+    public Int128 NextPlace => _next ?? (_runs is [.., var (row, place)] ? place + (_count - row) : 0);
+
+    private Int128? _next; // the same once rows are gone
 
     public void Begin(long number, IPartialGathering? after = null) => _runs.Add((_count, AggregateTable.PlaceOf(number, after)));
 
@@ -91,15 +101,58 @@ internal sealed unsafe class PartitionedRows : IPartialGathering, IPartitionedPi
             hashing.Partition([.. _sink.Keys.Select(k => blocks.Block(_sink.Inputs.IndexOf(k.Register), 0, _count, scratch))], [.. _sink.Keys.Select(static k => k.Type)], rows, _starts, scratch);
         }
         int[] all = [.. Enumerable.Range(0, batch.ColumnCount)];
-        _sorted = new(batch, rows, all, all);
+        if (_sink.ReadsOrder)
+        {
+            _order.Reserve(Math.Max(1, _count));
+            rows.CopyTo(_order.Span);
+        }
         Bytes = ArrowSizes.AboutBytes(batch);
+        if (Hot is not null && _count > 0) rows = Without(batch, rows, Hot);
+        _sorted = new(batch, rows, all, all);
         using (BlockScratch reading = new())
         {
             foreach (int c in all) _bytes += _count == 0 ? 0 : BlockKernels.LongBytes(_sorted.Block(c, 0, _count, reading));
         }
-        if (!_sink.ReadsOrder) return;
-        _order.Reserve(Math.Max(1, _count));
-        rows.CopyTo(_order.Span);
+    }
+
+    // Gives the rows of large partitions to a table: those left, by partition.
+    private Span<int> Without(RecordBatch batch, Span<int> rows, AggregateTable hot)
+    {
+        int all = _count, kept = 0;
+        using ArrowBlocks blocks = new();
+        using BlockScratch scratch = new(), lasting = new();
+        blocks.Open(batch, views: true);
+        ColumnBlock[] whole = [.. Enumerable.Range(0, _sink.Inputs.Length).Select(c => blocks.Block(c, 0, all, lasting))];
+        for (int p = 0; p < KeyGroups.Partitions; p++)
+        {
+            var (from, end) = (_starts[p], _starts[p + 1]);
+            _starts[p] = kept;
+            if (end - from < Math.Max(HotShare, all / HotShare))
+            {
+                rows[from..end].CopyTo(rows[kept..]);
+                kept += end - from;
+                continue;
+            }
+            for (int start = from; start < end; start += Step)
+            {
+                scratch.Reset();
+                int length = Math.Min(Step, end - start);
+                Span<ColumnBlock> columns = scratch.Rent<ColumnBlock>(_sink.Inputs.Length);
+                fixed (int* some = rows.Slice(start, length)) // native memory
+                {
+                    for (int c = 0; c < columns.Length; c++) columns[c] = BlockKernels.Take(whole[c], some, length, nullRows: false, scratch);
+                }
+                hot.Append(columns, length, _sink.ReadsOrder ? Places(start, length, scratch) : null, scratch);
+            }
+        }
+        _starts[^1] = kept;
+        if (kept == all) return rows;
+        Bytes = Bytes * kept / all;
+        _next = NextPlace;
+        _count = kept;
+        rows = rows[..kept];
+        if (_sink.ReadsOrder) rows.CopyTo(_order.Span);
+        return rows;
     }
 
     /// <summary>The rows of the partitions from <paramref name="low"/> to before <paramref name="high"/> into their table; from any thread.</summary>
