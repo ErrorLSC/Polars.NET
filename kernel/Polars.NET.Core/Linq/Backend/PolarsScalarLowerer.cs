@@ -1026,6 +1026,7 @@ internal static class PolarsScalarLowerer
             case ({ IsListFlatten: true }, [var a]): return PolarsWrapper.ListEval(L(a), PolarsWrapper.Explode(PolarsWrapper.Col(""), emptyAsNull: false, keepNulls: false));
             case ({ IsListIndices: true } or { IsSeriesCount: true }, _):
                 throw new NotSupportedException("range and generate_series over the values of a row or of a query, and as lists, are not supported by the Polars engine.");
+            case ({ IsListFold: true }, _): throw new NotSupportedException("A state led through the items of a list (Aggregate(seed, f), list_reduce) is not supported by the Polars engine.");
             case ({ IsMapOfEntries: true } or { IsListZip: true } or { IsListNumbers: true }, _):
                 throw new NotSupportedException("Lists side by side (list_zip, map_entries), the numbers of a list's items (WITH ORDINALITY, (x, i) -> ...) and a map of a list of entries (map_from_entries) are not supported by the Polars engine.");
             // Each row's items as a list (a literal item is the same in every row).

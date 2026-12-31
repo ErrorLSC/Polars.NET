@@ -1119,7 +1119,7 @@ public sealed class SqlFunctionTests : IClassFixture<SqlFunctionTests.SqlData>
 
     private List<object?[]> Rows(string sql) => Rows(_tables.Catalog, sql);
 
-    private static List<object?[]> Rows(SqlCatalog catalog, string sql)
+    internal static List<object?[]> Rows(SqlCatalog catalog, string sql)
     {
         var (plan, sources, inOrder) = SqlFrontend.Plan(catalog, new MemoryBatchSourceTests.Backend(), sql);
         using IBatchStream stream = CompiledQuery.Create(plan, sources, new EngineOptions(Threads: 2), inOrder).Execute();

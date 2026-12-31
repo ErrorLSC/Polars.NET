@@ -119,6 +119,7 @@ internal sealed partial class ExpressionBinder
         ScalarExpr.Cast { targetType: var to } when Written(to) is NestedType => true,
         ScalarExpr.Function { func.IsCheckedCast: true, returnType: LogicalType.Arrow { arrowType: NestedType } } => true,
         ScalarExpr.Udf { returnType: var given } when Written(given) is NestedType => true,
+        ScalarExpr.Function { func.IsListFold: true, returnType: var led } when Written(led) is NestedType => true,
         ScalarExpr.Literal { value: LiteralValue.Null none } when Written(none.DataType) is NestedType => true,
         ScalarExpr.Conditional c => LooksNested(c.ifTrue) || LooksNested(c.ifFalse),
         _ => Read(e) is { } type && StorageTypes.Carried(type) is { } storage && StorageTypes.IsNested(storage),

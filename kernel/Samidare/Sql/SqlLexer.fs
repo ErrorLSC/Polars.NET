@@ -41,7 +41,7 @@ module internal SqlLexer =
             StringComparer.OrdinalIgnoreCase)
 
     /// The functions that take one of each item of a list as their second argument: `list_transform(l, x -> x + 1)`.
-    let itemFunctions: FrozenSet<string> = FrozenSet.ToFrozenSet [ "list_transform"; "array_transform"; "list_apply"; "array_apply"; "list_filter"; "array_filter" ]
+    let itemFunctions: FrozenSet<string> = FrozenSet.ToFrozenSet [ "list_transform"; "array_transform"; "list_apply"; "array_apply"; "list_filter"; "array_filter"; "list_reduce"; "array_reduce"; "reduce" ]
 
     let isReserved (word: string) = reserved.Contains word
 

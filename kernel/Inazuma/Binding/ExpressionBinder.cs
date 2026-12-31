@@ -254,7 +254,8 @@ internal sealed partial class ExpressionBinder(List<string> unsupported)
         if (Xor(e, node) is { } xor) e = xor;
         // A conditional is bound as one: its branches fail on their own rows alone. So is a function of a list's items: its body reads no register.
         // And a test by a pattern no program has: the pattern is the step's, no operand to compute.
-        bool whole = e is ScalarExpr.Conditional || e is ScalarExpr.Function f && IsOfItems(f.func)
+        // So is a field of a struct: its name is no operand either.
+        bool whole = e is ScalarExpr.Conditional or ScalarExpr.Function { func: { IsStructFieldByName: true } or { IsStructFieldByIndex: true } } || e is ScalarExpr.Function f && IsOfItems(f.func)
             || e is ScalarExpr.Function { func.IsStrContains: true, args: [_, _, ScalarExpr.Literal { value: LiteralValue.Bool { Item: false } }] } or ScalarExpr.Binary { op.IsRegexMatch: true } && Lower(e) is null;
         if (!whole && LowerWithin(ref e, node) is { Predicate: { } predicate }) return predicate;
         // A conditional or coalesced boolean: a column of its own.

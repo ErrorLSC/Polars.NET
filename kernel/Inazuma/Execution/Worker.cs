@@ -163,7 +163,7 @@ internal sealed unsafe class Worker : IDisposable
     // ---------------------------------------------------------------------------------------------------------------
     // Programs over the items of lists
 
-    /// <summary>One for the program <paramref name="body"/> over the items of this one's lists (<see cref="Evaluate"/>).</summary>
+    /// <summary>One for the program <paramref name="body"/> over the items of this one's lists (<see cref="Evaluate"/>, <see cref="EvaluateRows"/>).</summary>
     public Worker Nested(Pipeline body) => new(body, _all, _options, apart: true);
 
     /// <summary>
@@ -185,6 +185,17 @@ internal sealed unsafe class Worker : IDisposable
         return Registers[_pipeline.Output[0]];
     }
 
+    /// <summary>What the program gives for <paramref name="length"/> rows of <paramref name="columns"/>, by their numbers: in memory of this worker's, until the next call.</summary>
+    public ColumnBlock EvaluateRows(ReadOnlySpan<ColumnBlock> columns, int length)
+    {
+        Length = Kept = length;
+        Scratch.Reset();
+        _failures!.Clear();
+        foreach (SourceColumn column in _pipeline.Columns) Registers[column.Register] = columns[column.Ordinal];
+        foreach (Step step in _pipeline.Steps) step.Run(this);
+        return Registers[_pipeline.Output[0]];
+    }
+
     /// <summary>
     /// A step fails on <paramref name="rows"/> (one at least; a mask in the scratch), on each with an <paramref name="error"/> that is only made where it is thrown: the
     /// first one's is, here, but where the rows are items, whose failures are looked at once their program is through (<see cref="HasFailures"/>).
@@ -198,7 +209,7 @@ internal sealed unsafe class Worker : IDisposable
     /// <summary>Whether the rows are apart from one another (<see cref="Fail"/> then tells the rows it fails on, and throws nothing).</summary>
     public bool IsApart => _failures is not null;
 
-    /// <summary>Whether a step of the last <see cref="Evaluate"/> failed on an item.</summary>
+    /// <summary>Whether a step of the last <see cref="Evaluate"/> or <see cref="EvaluateRows"/> failed on an item.</summary>
     public bool HasFailures => _failures!.Count > 0;
 
     /// <summary>The items it failed on.</summary>

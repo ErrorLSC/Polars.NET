@@ -36,6 +36,7 @@ kernel that must handle offsets, dictionaries and constants itself.
 | Values of some rows kept by number (one of each group, say) and replaced; the least or greatest string of each | `ValueSlots`, `TextSlots`; of lists, maps and structs `ListSlots`, `StructSlots` |
 | The first or the last row of each group, whatever the order blocks come in | `RowPlaces` |
 | Rows in memory to read by blocks, whoever holds them; something that takes blocks of rows, or some rows of them | `IRowBlocks`, `IBlockSink`, `ISelectingBlockSink` |
+| Rows of a block whose memory goes, copied whole, their strings too | `BlockKernels.Hold` |
 | Many rows taken in an order of their own, of several columns | `InterleavedRows` (`MayPay`, `AreScattered`, `Take`); of few rows or columns `BlockKernels.Take` |
 | The row numbers of rows each given many times one after another, and of a run of rows given again and again (rows by rows, for `Take`) | `BlockKernels.Repeated`, `BlockKernels.Cycled` |
 | Memory for the long strings a kernel makes, which a result can hold | `TextRoom` |

@@ -105,6 +105,10 @@ module internal FieldReads =
         | ScalarExpr.Function((ScalarFunction.ListEval | ScalarFunction.ListAny | ScalarFunction.ListAll), [ list; body ], _), _ ->
             let body = whole body
             merge (readBy (itemsOnly (ofElement body)) false list) (ofRow body)
+        | ScalarExpr.Function(ScalarFunction.ListFold, [ ScalarExpr.Function(ScalarFunction.AsStruct, [ ScalarExpr.Alias(items, _); state ], _); body ], _), _ ->
+            let body = whole body
+            let ofItem = match ofElement body with Read.Whole -> Read.Whole | Read.Parts(fields, _) -> Map.tryFind ScalarExprOps.FoldItem fields |> Option.defaultValue nothing
+            mergeAll [ readBy (itemsOnly ofItem) false items; whole state; ofRow body ]
         | ScalarExpr.Function(fn, list :: bodies, _), _ when ScalarExprOps.hasElementLambda fn -> mergeAll (whole list :: (bodies |> List.map (whole >> ofRow)))
         | _ -> ScalarExprOps.children expr |> List.map whole |> mergeAll
 

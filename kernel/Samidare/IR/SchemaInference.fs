@@ -430,6 +430,8 @@ module internal SchemaInference =
                         match inferScalarType schema parent with
                         | LogicalType.StructOf fields ->
                             fields |> List.tryFind (fst >> (=) name) |> Option.map snd |> Option.defaultValue LogicalType.Unknown
+                        | LogicalType.Arrow(:? Apache.Arrow.Types.StructType as structs) ->
+                            structs.Fields |> Seq.tryFind (fun f -> f.Name = name) |> Option.map (fun f -> LogicalType.Arrow f.DataType) |> Option.defaultValue LogicalType.Unknown
                         | _ -> LogicalType.Unknown
                     | _ -> LogicalType.Unknown
                 | ScalarFunction.ListElements ->

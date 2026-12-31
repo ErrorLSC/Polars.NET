@@ -482,6 +482,14 @@ each is null. A body inside a body reads the item of its own list as `""` and th
 its own (`ScalarExprOps.elementName`; the Polars backend refuses that), beside the row. An aggregate in
 a body is one of the group's rows, not of the items (the Polars backend refuses it), and a subquery there reads no item.
 
+`ListFold` leads a state through the items of a list, one after another: `[struct; body]`, the struct one of the list (its field `items`) and
+the first state (`state`), the body the next state, worked out of a struct (`""`) of the item (`item`), the state so far (`state`) and the item's number (`number`, from 1). A list
+without items gives the first state, a null list null. Without a `state` in the struct the first item is the first state (the body begins with the second, whose number is 2), and a list without
+items gives null: that it fails the query is an `AssertCount` of the frontend's. A null item is an item, and
+a null state goes on as one: what becomes of it is the body's to say. The state keeps the type it begins with, which
+the frontends give the body too (a cast): LINQ's `Aggregate(seed, f)`, SQL's `list_reduce`. An item the body fails on fails the query, whatever items come behind it, which are not reached.
+The Polars backend refuses it.
+
 A body that may fail fails the query on an item that .NET would get to: `ListEval` and `ListFilter` read every item of a
 row's list, `ListAny` and `ListAll` in their order up to the first that settles the answer. A failing item behind that one
 does not fail the query, and none does of a row that is not reached (see Rows a raising expression sees). The conditions of the row

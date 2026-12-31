@@ -396,6 +396,17 @@ module internal EnumResolution =
             |> function [] -> t | held -> LogicalType.ListOf(List.reduce SchemaInference.wider held)
         | _ -> asListOf (typeOf value)
 
+    /// The type of what the body of a function of a list's items reads: an item, or that beside the state of a fold.
+    let private elementWithin (typeOf: ScalarExpr -> LogicalType) (fn: ScalarFunction) (list: ScalarExpr) : LogicalType option =
+        match fn, list with
+        | ScalarFunction.ListFold, ScalarExpr.Function(ScalarFunction.AsStruct, ScalarExpr.Alias(items, _) :: first, _) ->
+            LogicalTypes.tryItem (typeWithin typeOf items)
+            |> Option.map (fun item ->
+                let state = match first with [ ScalarExpr.Alias(state, _) ] -> typeOf state | _ -> item
+                LogicalType.StructOf [ ScalarExprOps.FoldItem, item; ScalarExprOps.FoldState, state; ScalarExprOps.FoldNumber, LogicalTypes.Int64 ])
+        | ScalarFunction.ListFold, _ -> None
+        | _ -> LogicalTypes.tryItem (typeWithin typeOf list)
+
     /// `value`, of type `t`, as `widened` makes it: the items of a list each, those of a list of lists in turn.
     let rec private widenedWithin (typeOf: ScalarExpr -> LogicalType) (scale: int) (t: LogicalType) (value: ScalarExpr) : ScalarExpr =
         match LogicalTypes.tryItem t with
@@ -720,8 +731,8 @@ module internal EnumResolution =
         // A checked sum resolved before (a plan resolved again under a scalar terminal).
         | ScalarExpr.Function(ScalarFunction.AssertCount check, _, _) when check.TooMany = overflow -> expr
         // What is worked out for each item of a list reads it by a type of its own.
-        | ScalarExpr.Function(fn, list :: bodies, t) when ScalarExprOps.hasElementLambda fn && (LogicalTypes.tryItem (typeWithin typeOf list) |> Option.exists ((<>) LogicalType.Unknown)) ->
-            let item = (LogicalTypes.tryItem (typeWithin typeOf list)).Value
+        | ScalarExpr.Function(fn, list :: bodies, t) when ScalarExprOps.hasElementLambda fn && (elementWithin typeOf fn list |> Option.exists ((<>) LogicalType.Unknown)) ->
+            let item = (elementWithin typeOf fn list).Value
             let around = schema.Fields |> List.map (fun f -> match f.Name with ScalarExprOps.Element out -> { f with Name = ScalarExprOps.elementName (out + 1) } | _ -> f)
             let within = { schema with Fields = { Name = ScalarExprOps.elementName 0; DataType = item; Nullable = true } :: around }
             let typeOf' = SchemaInference.inferScalarTypeKnown (ref null) within

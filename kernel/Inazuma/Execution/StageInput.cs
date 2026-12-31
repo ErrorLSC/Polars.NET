@@ -190,8 +190,13 @@ internal sealed class StageInput(Stage stage, SharedRows?[] gathered, EngineOpti
     /// <summary>The pieces a thread is given of the rows of a stage before or of an entry, about, where a method of the user's is called on several values of each.</summary>
     private const int PiecesOfCalls = 8;
 
-    /// <summary>Whether a step calls a method of the user's on several values of a row.</summary>
-    public bool CallsOnSeveral { get; } = stage.Pipelines.Any(static p => p.Steps.Any(static s => s is UserCallStep { TakesSeveral: true }));
+    /// <summary>The same where a state is led through several values of each row (<see cref="FoldStep"/>): the lists of a piece go side by side, and what a step costs hardly hangs on how many they are.</summary>
+    private const int PiecesOfFolds = 2;
+
+    /// <summary>Whether a step calls a method of the user's on several values of a row, or leads a state through them: a row may be worth a thread.</summary>
+    public bool CallsOnSeveral { get; } = stage.Pipelines.Any(static p => p.Steps.Any(static s => s is UserCallStep { TakesSeveral: true } or FoldStep));
+
+    private readonly bool _calls = stage.Pipelines.Any(static p => p.Steps.Any(static s => s is UserCallStep { TakesSeveral: true }));
 
     private int _fanOut = 1; // how many rows a join makes of one that enters, about
 
@@ -250,7 +255,7 @@ internal sealed class StageInput(Stage stage, SharedRows?[] gathered, EngineOpti
             long parts = Math.Clamp((long)_rows.Count * _fanOut / ShareRows, 1, shares);
             most = (int)Math.Min(most, Math.Max(1, (_rows.Count + parts - 1) / parts));
         }
-        if (CallsOnSeveral && options.Workers > 1 && stage.Pipelines[_at].Source is null) most = Math.Min(most, Math.Max(1, _rows.Count / (PiecesOfCalls * options.Workers)));
+        if (CallsOnSeveral && options.Workers > 1 && stage.Pipelines[_at].Source is null) most = Math.Min(most, Math.Max(1, _rows.Count / ((_calls ? PiecesOfCalls : PiecesOfFolds) * options.Workers)));
         Most = most;
         int length = (int)Math.Min(_take, Math.Min(most, Math.Min(_rows.Count, _rows.Blocks.EndOfPiece(_next)) - _next));
         long items = Items(_rows.Blocks, _lists, _next, length);

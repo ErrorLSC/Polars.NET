@@ -291,9 +291,34 @@ module ScalarExprOps =
         match fn with
         | ScalarFunction.ListEval
         | ScalarFunction.ListFilter
+        | ScalarFunction.ListFold
         | ScalarFunction.ListAny
         | ScalarFunction.ListAll -> true
         | _ -> false
+
+    /// The fields of what a `ListFold` is given: the list, and the state it begins with.
+    [<Literal>]
+    let FoldItems = "items"
+
+    [<Literal>]
+    let FoldState = "state"
+
+    /// The field of the item in what the body of a `ListFold` reads, beside `FoldState`.
+    [<Literal>]
+    let FoldItem = "item"
+
+    /// The field of the item's number, from 1 (Int64), there.
+    [<Literal>]
+    let FoldNumber = "number"
+
+    /// The state, of type `state`, that `body` leads to from `first` (None: from the first item) over the items of `list`.
+    let listFold (list: ScalarExpr) (first: ScalarExpr option) (state: LogicalType) (body: ScalarExpr) : ScalarExpr =
+        let given = ScalarExpr.Function(ScalarFunction.AsStruct, ScalarExpr.Alias(list, FoldItems) :: [ for first in Option.toList first -> ScalarExpr.Alias(first, FoldState) ], LogicalType.Unknown)
+        ScalarExpr.Function(ScalarFunction.ListFold, [ given; body ], state)
+
+    /// The item (`FoldItem`) the state (`FoldState`) or the item's number (`FoldNumber`) as the body of a `ListFold` reads it.
+    let foldPart (part: string) (t: LogicalType) : ScalarExpr =
+        ScalarExpr.Function(ScalarFunction.StructFieldByName, [ ScalarExpr.Column ""; ScalarExpr.Literal(LiteralValue.String part) ], t)
 
     /// Recursively collects all physical column names referenced within a scalar expression.
     let rec collectColumns (expr: ScalarExpr) : Set<string> =

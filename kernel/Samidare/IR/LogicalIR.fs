@@ -740,6 +740,10 @@ type ScalarFunction =
     /// The elements of a list (the first argument) a condition of each (the second, read as `Column ""`) holds for.
     | ListFilter
     | ListEval
+    /// `[struct of a list and a state; body]`: the state a list's items lead to, one after another. The body is worked out for each item, of a struct (read as `Column ""`) of the item, the state
+    /// and the item's number from 1 (`ScalarExprOps.FoldItem`, `FoldState`, `FoldNumber`), and is the next state, of the first one's type. The state in the first argument (`FoldState` beside `FoldItems`)
+    /// is what a list without items gives; without one the first item is the first state, and a list without items gives null. Null for a null list.
+    | ListFold
 
     // --- JSON ---
     | StrJsonPathMatch
@@ -1098,6 +1102,7 @@ type ScalarFunction =
         | ScalarFunction.ListAll -> "list_all"
         | ScalarFunction.ListFilter -> "list_filter"
         | ScalarFunction.ListEval -> "list_eval"
+        | ScalarFunction.ListFold -> "list_fold"
         | ScalarFunction.StrJsonPathMatch -> "str_json_path_match"
         | ScalarFunction.StructJsonEncode -> "struct_json_encode"
         | ScalarFunction.StrJsonDecode _ -> "str_json_decode"
@@ -1326,6 +1331,7 @@ type ScalarFunction =
         | "list_all" -> ScalarFunction.ListAll
         | "list_filter" -> ScalarFunction.ListFilter
         | "list_eval" -> ScalarFunction.ListEval
+        | "list_fold" -> ScalarFunction.ListFold
         | "str_json_path_match" -> ScalarFunction.StrJsonPathMatch
         | "struct_json_encode" -> ScalarFunction.StructJsonEncode
         | "str_json_decode" -> raise (NotSupportedException "str_json_decode carries its target schema and cannot be created from a function name.")

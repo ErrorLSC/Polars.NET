@@ -3446,6 +3446,82 @@ module internal SqlExpressions =
         | Some mapType -> value (SqlMaps.construct (List.zip (keyValues |> List.map (fun k -> k.Expr)) (valueValues |> List.map (fun v -> v.Expr))) mapType) mapType
         | None -> fail binder span $"A map of {SqlTypes.display keyType} keys and {SqlTypes.display valueType} values is not supported" None
 
+    /// The body of a function of a list's items, which reads what `named` names of the item: these first, then the columns of the row the list is of (one of such a name is reached by its table's
+    /// name alone).
+    and private boundOfItem (binder: SqlBinder) (named: SqlColumn list) (names: SqlIdentifier list) (item: SqlIdentifier) (body: SqlExpr) (bodySpan: SqlSpan) : SqlValue =
+        let around (c: SqlColumn) =
+            { c with
+                Internal = (match c.Internal with ScalarExprOps.Element out -> ScalarExprOps.elementName (out + 1) | name -> name)
+                Unqualified = c.Unqualified && not (names |> List.exists (fun name -> SqlNames.matches name c.Name)) }
+        let scope =
+            { binder.Scope with
+                Relations =
+                    { Name = None; Columns = named; IsItem = false }
+                    :: (binder.Scope.Relations |> List.map (fun r -> { r with Columns = r.Columns |> List.map around })) }
+        let inner =
+            { binder with
+                Scope = scope
+                Aggregates = (match binder.Aggregates with SqlAggregates.Refused _ -> SqlAggregates.Refused "for each item of a list" | grouped -> grouped)
+                WindowsRefused = Some "for each item of a list" }
+        let made = bind inner body
+        if LogicalPlanOps.subqueryReadsElement made.Expr then fail binder bodySpan $"A subquery that reads the item ({item.Text}) is not supported: it is another one for each item of a list" (Some "Unnest the list, and join.")
+        made
+
+    /// `list_reduce(list, (state, x) -> state, first)`: the state the items lead to, one after another, from `first` on; without it from the first item on, which is then the state the second one meets.
+    /// The state is of the type that its first one and what is made of that meet in.
+    and private reduced (binder: SqlBinder) (span: SqlSpan) (name: string) (call: SqlFunctionCall) : SqlValue =
+        let written = $"{name}(list, (state, x) -> ...) or {name}(list, (state, x) -> ..., first)"
+        let list, (state, item, number, body, bodySpan), first =
+            let lambda (e: SqlExpr) =
+                match e.Kind with
+                | SqlExprKind.Lambda([ state; item ], body) -> state, item, None, body, e.Span
+                | SqlExprKind.Lambda([ state; item; number ], body) -> state, item, Some number, body, e.Span
+                | SqlExprKind.Lambda _ -> fail binder e.Span $"{name}() leads a state through the items of a list: its function names the state and the item, and may name the item's number" (Some "Write (state, x) -> ..., or (state, x, i) -> ...")
+                | _ -> fail binder e.Span $"{name}() takes a list and what an item makes of the state before it" (Some $"Write {written}.")
+            match call.Arguments with
+            | [ list; next ] -> list, lambda next, None
+            | [ list; next; first ] -> list, lambda next, Some first
+            | arguments -> fail binder span $"{name}() takes 2 or 3 arguments, not {arguments.Length}" (Some $"Write {written}.")
+        let l = ofAnySize (bind binder list)
+        match SqlTypes.classify l.Type with
+        | SqlTypeClass.Null -> nullOf LogicalTypes.Null
+        | SqlTypeClass.List itemType ->
+            let start = first |> Option.map (fun e -> e.Span, bind binder e)
+            let column (name: SqlIdentifier) (field: string) (t: LogicalType) = { Name = name.Text; Internal = ""; Type = t; Field = Some field; Unqualified = true }
+            let nextOf (stateType: LogicalType) =
+                let named = [ column state ScalarExprOps.FoldState stateType; column item ScalarExprOps.FoldItem itemType ] @ [ for n in Option.toList number -> column n ScalarExprOps.FoldNumber LogicalTypes.Int64 ]
+                boundOfItem binder named ([ state; item ] @ Option.toList number) item body bodySpan
+            let begins = match start with Some(_, start) -> start.Type | None -> itemType
+            let made = nextOf begins
+            let stateType =
+                match SqlTypes.common begins made.Type with
+                | Some t -> t
+                | None ->
+                    fail binder body.Span $"The state of {name}() begins as {SqlTypes.display begins}, and what is made of it is {SqlTypes.display made.Type}"
+                        (Some(if first.IsNone then "The first item is the first state: give another one as the third argument." else "The state has one type: convert one of them with CAST."))
+            // (Once: what is made of the wider state may be wider still, as each product of decimals is, and is brought back to it.)
+            let made = if stateType.Display = begins.Display then made else nextOf stateType
+            let next = if SqlTypes.isNull made.Type then nullOf stateType elif (SqlTypes.common stateType made.Type).IsNone then made else castTo binder body.Span body.Span made stateType false
+            let start, next =
+                match start with
+                | Some(at, start) -> Some(convert binder at start stateType), next.Expr
+                | None when stateType.Display = itemType.Display -> None, next.Expr
+                | None ->
+                    // The first item is the first state, of a type its list has not: nothing is made of it.
+                    let first = value (ScalarExpr.Function(ScalarFunction.ListGet, [ l.Expr; lit (LiteralValue.Int64 0L) ], itemType)) itemType
+                    let isFirst = ScalarExpr.Binary(BinaryOp.Eq, ScalarExprOps.foldPart ScalarExprOps.FoldNumber LogicalTypes.Int64, lit (LiteralValue.Int64 1L))
+                    Some(convert binder list.Span first stateType), ScalarExpr.Conditional(isFirst, ScalarExprOps.foldPart ScalarExprOps.FoldState stateType, next.Expr)
+            // (Its type is the literal's own only once it is cast.)
+            let typed (v: SqlValue) = match v.Expr with ScalarExpr.Literal _ -> ScalarExpr.Cast(v.Expr, v.Type, true) | e -> e
+            let folded = ScalarExprOps.listFold l.Expr (start |> Option.map typed) stateType next
+            match first with
+            | Some _ -> value folded stateType
+            | None ->
+                let error = { Kind = QueryErrorKind.InvalidOperation; Message = $"{name}() of a list without items has no first state: give it one, {name}(list, (state, x) -> ..., first)" }
+                let count = ScalarExpr.Coalesce [ ScalarExpr.Function(ScalarFunction.ListLen, [ l.Expr ], LogicalTypes.UInt32); lit (LiteralValue.UInt32 1u) ]
+                value (ScalarExpr.Function(ScalarFunction.AssertCount { Min = 1L; Max = None; TooFew = error; TooMany = error }, [ count; folded; ScalarExprOps.unguarded ], stateType)) stateType
+        | _ -> fail binder list.Span $"{name}() takes a list, not {SqlTypes.display l.Type}" None
+
     /// `list_transform(list, x -> value)`: the value of each item, in order; `list_filter(list, x -> condition)`: the items the
     /// condition is true for (not those it is false or NULL for). NULL for a NULL list. The body reads its item and the row's columns.
     and private ofItems (binder: SqlBinder) (span: SqlSpan) (name: string) (call: SqlFunctionCall) : SqlValue =
@@ -3462,11 +3538,6 @@ module internal SqlExpressions =
         match SqlTypes.classify l.Type with
         | SqlTypeClass.Null -> nullOf LogicalTypes.Null
         | SqlTypeClass.List itemType ->
-            // The item, then the columns of the row the list is of: one of the item's name is reached by its table's name alone.
-            let around (c: SqlColumn) =
-                { c with
-                    Internal = (match c.Internal with ScalarExprOps.Element out -> ScalarExprOps.elementName (out + 1) | name -> name)
-                    Unqualified = c.Unqualified && not (SqlNames.matches item c.Name || number |> Option.exists (fun i -> SqlNames.matches i c.Name)) }
             // With a name for its number an item is the first field of a struct, the number the second.
             let named =
                 match number with
@@ -3475,18 +3546,7 @@ module internal SqlExpressions =
                     [ { Name = item.Text; Internal = ""; Type = itemType; Field = Some ItemField; Unqualified = true }
                       { Name = number.Text; Internal = ""; Type = LogicalTypes.Int64; Field = Some NumberField; Unqualified = true } ]
             let items = if number.IsSome then (sideBySide [ ItemField, l.Expr, itemType ] (Some NumberField)).Expr else l.Expr
-            let scope =
-                { binder.Scope with
-                    Relations =
-                        { Name = None; Columns = named; IsItem = false }
-                        :: (binder.Scope.Relations |> List.map (fun r -> { r with Columns = r.Columns |> List.map around })) }
-            let inner =
-                { binder with
-                    Scope = scope
-                    Aggregates = (match binder.Aggregates with SqlAggregates.Refused _ -> SqlAggregates.Refused "for each item of a list" | grouped -> grouped)
-                    WindowsRefused = Some "for each item of a list" }
-            let made = bind inner body
-            if LogicalPlanOps.subqueryReadsElement made.Expr then fail binder bodySpan $"A subquery that reads the item ({item.Text}) is not supported: it is another one for each item of a list" (Some "Unnest the list, and join.")
+            let made = boundOfItem binder named (item :: Option.toList number) item body bodySpan
             if filters then
                 match SqlTypes.classify made.Type with
                 | SqlTypeClass.Boolean
@@ -3743,7 +3803,8 @@ module internal SqlExpressions =
             fail binder span $"{name}() goes from row to row, and needs a window to say which come after which" (Some $"Write {name}(...) OVER (PARTITION BY ... ORDER BY ...).")
         | Some called -> catalogFunction binder span name called call.Arguments
         | None ->
-        if itemNames.Contains name then ofItems binder span name call
+        if name.EndsWith "reduce" && itemNames.Contains name then reduced binder span name call
+        elif itemNames.Contains name then ofItems binder span name call
         elif name = "list_zip" || name = "array_zip" then zip binder call
         elif name = "unnest" then
             let refuse (where: string) = fail binder span $"UNNEST is not allowed {where}" (Some "Unnest in FROM, or in the SELECT of a query in FROM, and read the column of the items.")

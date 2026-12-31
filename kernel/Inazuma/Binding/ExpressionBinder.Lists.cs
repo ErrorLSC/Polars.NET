@@ -272,6 +272,8 @@ internal sealed partial class ExpressionBinder
                 if (Written(to) is not { } any || Sizes(TypeOf(lists)) == Sizes(any) || !Holds(any, TypeOf(lists))) return null;
                 return Made(e, any, [lists], target => new SameStorageStep(target, lists));
             }
+            case ScalarExpr.Function { func.IsListFold: true, args: [var given, var next] }:
+                return Fold(e, given, next, node);
             case ScalarExpr.Function { args: [var whole, var body] } f when IsOfItems(f.func):
             {
                 int lists = Bind(whole, node);
@@ -295,7 +297,7 @@ internal sealed partial class ExpressionBinder
     }
 
     /// <summary>Whether the second argument of a function is worked out for each item of the lists that are the first (it reads the item as the column "").</summary>
-    internal static bool IsOfItems(ScalarFunction function) => function.IsListEval || function.IsListFilter || function.IsListAny || function.IsListAll;
+    internal static bool IsOfItems(ScalarFunction function) => function.IsListEval || function.IsListFilter || function.IsListAny || function.IsListAll || function.IsListFold;
 
     /// <summary>
     /// What is worked out for each item of <paramref name="lists"/> by <paramref name="body"/>: a program with registers of its own, whose columns are the
@@ -304,22 +306,71 @@ internal sealed partial class ExpressionBinder
     /// </summary>
     private int? Items(ScalarExpr e, ScalarFunction function, int lists, IArrowType item, ScalarExpr body, string node, IArrowType? made = null)
     {
-        ExpressionBinder inner = new(unsupported);
-        int read = inner.Column("item", item);
-        List<int> rows = [];
-        ScalarExpr ofItem = OfItem(body);
-        if (rows.Contains(None)) return None;
-        int[] taken = [.. rows.Select(r => inner.Column(this, r))];
-        int given = inner.Bind(ofItem, new([("", read, null), .. rows.Select((r, i) => (Taken(i), taken[i], (string?)null))]), node);
-        if (given == None) return None;
+        if (ProgramOf([("", item)], body, node) is not var (inner, reads, given, rows, program)) return None;
         IArrowType type = inner.TypeOf(given);
         ItemResult result = function.IsListEval ? ItemResult.Each : function.IsListFilter ? ItemResult.Where : function.IsListAny ? ItemResult.Any : ItemResult.All;
         if (result == ItemResult.Each ? type is NullType : type is not (BooleanType or NullType)) return null;
-        if (result == ItemResult.Each && given == read) return TypeOf(lists) is FixedSizeListType ? Made(e, OfAnySize(TypeOf(lists)), [lists], target => new SameStorageStep(target, lists)) : lists;
-        Pipeline program = Pipeline.Pruned(new(null, -1, true, -1, [new(0, "", item, read), .. rows.Select((r, i) => new SourceColumn(i + 1, Taken(i), TypeOf(r), taken[i]))], [.. inner.Steps], [given], [.. inner.Literals], inner.Registers, inner.Predicates, [], 0, BuildRows.All, null),
-            inner.StorageOf, gathers: false);
+        if (result == ItemResult.Each && given == reads[0]) return TypeOf(lists) is FixedSizeListType ? Made(e, OfAnySize(TypeOf(lists)), [lists], target => new SameStorageStep(target, lists)) : lists;
         return Failing(e, result switch { ItemResult.Each => made ?? new ListType(new Field("item", ValueTypes.AsViews(type), true)), ItemResult.Where => OfAnySize(TypeOf(lists)), _ => BooleanType.Default },
-            [lists, .. rows], strict: true, program.Steps.Any(static s => s.MayFail), 0, node, (target, active, _) => new ItemsStep(target, lists, [.. rows], program, inner.StorageOf(given), result, active!));
+            [lists, .. rows], strict: true, program.Steps.Any(static s => s.MayFail), 0, node, (target, active, _) => new ItemsStep(target, lists, rows, program, inner.StorageOf(given), result, active!));
+    }
+
+    /// <summary>
+    /// The states the items of lists lead to (<c>ListFold</c>), <paramref name="next"/> of a struct of an item, the state so far and the item's number: of the type the first one has.
+    /// </summary>
+    private int? Fold(ScalarExpr e, ScalarExpr given, ScalarExpr next, string node)
+    {
+        // (Made in place, or a register of it.)
+        int whole = given is ScalarExpr.Function { func.IsAsStruct: true } ? None : Bind(given, node);
+        ScalarExpr[] parts = given is ScalarExpr.Function { func.IsAsStruct: true, args: var made } ? [.. made.Select(static part => part is ScalarExpr.Alias named ? named.expr : part)]
+            : whole != None && TypeOf(whole) is StructType { Fields.Count: 1 or 2 } structs ? [.. structs.Fields.Select((_, i) => ScalarExpr.NewFunction(ScalarFunction.StructFieldByIndex, ListModule.OfArray([Name(whole), ScalarExpr.NewLiteral(LiteralValue.NewInt32(i))]), LogicalType.Unknown))]
+            : [];
+        if (parts.Length == 0) return whole == None ? None : null;
+        int lists = Bind(parts[0], node), first = parts.Length == 1 ? None : Bind(parts[1], node);
+        if (lists == None || first == None && parts.Length > 1) return None;
+        IArrowType? begins = first == None ? ItemOf(TypeOf(lists)) : TypeOf(first);
+        if (begins is null) return TypeOf(lists) is NullType ? lists : null;
+        IArrowType state = ValueTypes.AsViews(ValueTypes.ValueType(begins));
+        if (TypeOf(lists) is NullType) return Literal(LiteralValue.NewNull(LogicalType.NewArrow(state)), e);
+        if (ItemOf(TypeOf(lists)) is not { } item || StorageTypes.Carried(item) is null || StorageTypes.Carried(state) is null) return null;
+        item = ValueTypes.AsViews(ValueTypes.ValueType(item));
+        // (The parts of the struct are columns of the program: no struct is made of them.)
+        (string Part, IArrowType Type)[] read = [(ScalarExprOps.FoldItem, item), (ScalarExprOps.FoldState, state), (ScalarExprOps.FoldNumber, Int64Type.Default)];
+        if (ProgramOf([.. read.Select(static (r, i) => (ScalarExprOps.elementName(i + 1), r.Type))], ByParts(next, 0), node) is not var (inner, _, led, rows, program)) return None;
+        if (inner.TypeOf(led) is not NullType and var type && !Holds(state, type))
+        {
+            Note($"{node}: {ExactExpressions.Text(Shown(e))}: its state is a {LogicalType.NewArrow(state).Display}, and the next one a {LogicalType.NewArrow(type).Display}");
+            return None;
+        }
+        return Failing(e, state, [lists, .. first == None ? (int[])[] : [first], .. rows], strict: true, program.Steps.Any(static s => s.MayFail), OwnDigits(state), node,
+            (target, active, _) => new FoldStep(target, lists, first, rows, program, StorageTypes.InBlocks(item), StorageTypes.InBlocks(state), active!));
+
+        // Each part as an element of its own, by the names of those around lists around this one: of these the body reads none, but registers.
+        ScalarExpr ByParts(ScalarExpr e, int within) => e switch
+        {
+            ScalarExpr.Function { func.IsStructFieldByName: true, args: [ScalarExpr.Column c, ScalarExpr.Literal { value: LiteralValue.String { Item: var part } }] } when ScalarExprOps.ElementOf(c.name) == within && System.Array.FindIndex(read, r => r.Part == part) is >= 0 and var at
+                => ScalarExpr.NewColumn(ScalarExprOps.elementName(within + 1 + at)),
+            ScalarExpr.Function { args: [var list, var body] } f when IsOfItems(f.func) => ScalarExpr.NewFunction(f.func, ListModule.OfArray([ByParts(list, within), ByParts(body, within + 1)]), f.returnType),
+            _ => ScalarExprOps.mapChildren(FuncConvert.FromFunc<ScalarExpr, ScalarExpr>(part => ByParts(part, within)), e),
+        };
+    }
+
+    /// <summary>
+    /// What <paramref name="body"/> works out for an item, as a program: who bound it, the registers of the <paramref name="elements"/> (what it reads of the item, by these names: its first columns)
+    /// and of what it gives there, and the registers here of what it reads of the row (the columns behind). Null: it is not supported, which is noted.
+    /// </summary>
+    private (ExpressionBinder Inner, int[] Reads, int Given, int[] Rows, Pipeline Program)? ProgramOf((string Name, IArrowType Type)[] elements, ScalarExpr body, string node)
+    {
+        ExpressionBinder inner = new(unsupported);
+        int[] reads = [.. elements.Select(e => inner.Column("item", e.Type))];
+        List<int> rows = [];
+        ScalarExpr ofItem = OfItem(body);
+        if (rows.Contains(None)) return null;
+        int[] taken = [.. rows.Select(r => inner.Column(this, r))];
+        int given = inner.Bind(ofItem, new([.. elements.Select((e, i) => (e.Name, reads[i], (string?)null)), .. rows.Select((r, i) => (Taken(i), taken[i], (string?)null))]), node);
+        if (given == None) return null;
+        return (inner, reads, given, [.. rows], Pipeline.Pruned(new(null, -1, true, -1, [.. elements.Select((e, i) => new SourceColumn(i, e.Name, e.Type, reads[i])), .. rows.Select((r, i) => new SourceColumn(elements.Length + i, Taken(i), TypeOf(r), taken[i]))], [.. inner.Steps], [given], [.. inner.Literals], inner.Registers, inner.Predicates, [], 0, BuildRows.All, null),
+            inner.StorageOf, gathers: false));
 
         static string Taken(int number) => $"of the row {number}";
 

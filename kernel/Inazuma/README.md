@@ -343,6 +343,8 @@ batches (`IBatchStream`), read by awaiting or by waiting.
   they lie, the fields read of their items (`UNNEST(o.items)`, `list_transform(items, x -> x.price)`, `items[1].price`; `len(items)` and
   `x IS NULL`: one narrow field). `StructFieldsRead` finds what the scan's own steps read; Samidare's pass `FieldReads`, run over the finished
   plan, brings to the scan what is read behind joins, sorts, windows and UNION, whether a struct is null among it.
+* **A state led through the items of a list** (`ListFold`: LINQ's `Aggregate(seed, f)`, SQL's `list_reduce`; `FoldStep`): the program of the next state runs over the first item of every list of a block, then over
+  the second of those that have one, and so on, the longest lists first, so that those left are always the first ones. It is as wide as there are lists: a stage's rows are cut into few pieces for it.
 * **A series of numbers** (Samidare's `SeriesSource`: SQL's `range` and `generate_series` over constants) is a source like any other,
   `SeriesBatchSource`, which makes a batch as it is read: a long one takes no memory, and the optimizer knows its order, its range and its rows.
   An `Unpivot` ends its pipeline too (`UnpivotEnd`): the next one takes each row as many times as there are cells, a block of them at a time.
