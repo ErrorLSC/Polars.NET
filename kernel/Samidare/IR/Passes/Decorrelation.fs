@@ -1321,7 +1321,13 @@ module internal Decorrelation =
         | ScalarExpr.Binary(BinaryOp.Or, _, _) when not negated -> tryDisjunctiveSemiJoin opts nested outer core
         | ScalarExpr.Subquery(scope, plan, ((SubqueryKind.Exists | SubqueryKind.In _) as kind)) ->
             match kind with
-            | SubqueryKind.In(_, false) when negated -> None
+            // SQL's NOT IN is no anti join (a null leaves it open) but where there is none on either side.
+            | SubqueryKind.In(target, false) when
+                negated
+                && (let facts = NeverNull()
+                    not (facts.Of(outer, target) && facts.Of(plan, ScalarExpr.Column(singleColumn plan))))
+                ->
+                None
             | _ ->
                 let columns = columnsOf outer
                 let outer, number = numbered opts outer [ scope, plan ]

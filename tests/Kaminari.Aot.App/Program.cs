@@ -117,7 +117,7 @@ void Frames()
     Same((short)1, untyped.Column<short>("Id")[0]);
     Same("text", untyped.Column<Tagged>("tag")[0].Text);
     Same(typeof(decimal), TableSchema.From<Trade>()["fee"].Type);
-    Same("│    2 │             0.00 │ {text: null, Number: 2}        │", untyped.ToString().Split('\n')[5]);
+    Same("│   2 │            0.00 │ {text: null, Number: 2}        │", untyped.ToString().Split('\n')[5]);
     using (var reader = all.ToDataReader())
     using (DataFrame read = DataFrame.FromReader(reader)) Same(trades[0].Fee, read.Column<decimal>("Fee")[0]);
     ColumnSummary fee = untyped.Summarize()[1];

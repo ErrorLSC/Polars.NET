@@ -15,9 +15,9 @@ internal sealed class HeldRows : IDisposable
     private readonly SharedBatches _batches;
     private bool _disposed;
 
-    /// <param name="schema">The columns.</param>
+    /// <param name="schema">The columns. One said to have no null that has one is one that may (a frame of objects some of which are missing): queries over the rows lean on it.</param>
     /// <param name="batches">The rows, taken over; none of the batches is empty.</param>
-    public HeldRows(Schema schema, RecordBatch[] batches) : this(schema, new SharedBatches(batches))
+    public HeldRows(Schema schema, RecordBatch[] batches) : this(Checked(schema, batches), new SharedBatches(batches))
     {
     }
 
@@ -26,6 +26,9 @@ internal sealed class HeldRows : IDisposable
         (Schema, _batches) = (schema, batches);
         Table = new("frame", schema, batches.All, hold: Hold);
     }
+
+    private static Schema Checked(Schema schema, RecordBatch[] batches) =>
+        new([.. schema.FieldsList.Select((f, c) => f.IsNullable || System.Array.TrueForAll(batches, b => ArrowNulls.Count(b.Column(c)) == 0) ? f : new Field(f.Name, f.DataType, true, f.Metadata))], schema.Metadata);
 
     public Schema Schema { get; }
 

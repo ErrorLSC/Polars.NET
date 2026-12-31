@@ -41,6 +41,7 @@
     <Compile Include="IR/SourceRegistry.fs" />
     <Compile Include="IR/PlannedTable.fs" />
     <Compile Include="IR/SchemaInference.fs" />
+    <Compile Include="IR/NeverNull.fs" />
     <Compile Include="IR/RaisingGuards.fs" />
     <Compile Include="IR/ClockReads.fs" />
     <Compile Include="IR/Passes/WindowFrames.fs" />

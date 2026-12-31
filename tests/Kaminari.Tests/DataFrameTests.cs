@@ -3,6 +3,7 @@ using Apache.Arrow.Types;
 using Kaminari.Linq;
 using Kaminari.Sazanami.Arrow.Builders;
 using Kaminari.Sazanami.Arrow.Compute;
+using Kaminari.Seseragi.Files.Parquet;
 using Kaminari.Sql;
 using SqlCatalog = Kaminari.Sql.SqlCatalog;
 
@@ -211,6 +212,50 @@ public sealed class DataFrameTests
         Assert.Equal(apart.Length, apart.Distinct().Count());
         Assert.Equal(apart.Length, apart.Select(static s => s.ToString()).Distinct().Count());
         Assert.Equal(typeof(TimeOnly), Of(new Time32Type(TimeUnit.Second))["X"].Type);
+    }
+
+    [Fact]
+    public void ColumnsThatAreNeverNull_AreSaidSo_ButNotInFiles()
+    {
+        using DataFrame<Customer> customers = DataFrame.From(Rows.Customers);
+        Query ages = customers.Sql("SELECT Age, count(*) AS n, max(Id) AS last, max(Id) + max(Age) AS most FROM self GROUP BY Age");
+        const string Columns = """
+            Age   int?
+            n     long
+            last  int
+            most  int?
+            """;
+        Assert.Equal(Columns, ages.Schema.ToString());
+        using DataFrame held = ages.ToDataFrame();
+        Assert.Equal(ages.Schema, held.Schema);
+        // A table of a query keeps what is known of it, and forgets it where a join leaves rows without a match.
+        Assert.Equal("Id  int\nn   long?", customers.Sql("SELECT Id, n FROM self LEFT JOIN (SELECT Age, count(*) AS n FROM self GROUP BY Age) a ON Id = a.Age").Schema.ToString());
+
+        // Whether a file's column may have nulls does not hang on how the query is written.
+        string path = Path.GetTempFileName();
+        try
+        {
+            ages.WriteParquet(path);
+            using ParquetFile file = ParquetFile.Open(path);
+            Assert.All(file.Schema.FieldsList, static f => Assert.True(f.IsNullable, f.Name));
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    /// <summary>The rows of a join's other side as objects: a missing one is null, in a column of ints as in the others, and a query over them knows.</summary>
+    [Fact]
+    public void AFrameOfMissingObjects_HasNullsInAllColumns()
+    {
+        using DataFrame<Customer> customers = DataFrame.From(Rows.Customers.Take(3));
+        using DataFrame<Customer?> others = customers.LeftJoin(customers.Where(static c => c.Id == 1), static a => a.Id, static b => b.Id, static (a, b) => b).ToDataFrame();
+        Assert.Equal([null, 1, null], others.ToList().Select(static c => c?.Id));
+        Assert.Equal(1, others.Sql("SELECT count(Id) FROM self").ToList<long>()[0]);
+        SqlCatalog catalog = new();
+        catalog.Add("others", others.AsUntyped());
+        Assert.Empty(catalog.Query("SELECT 7 AS n WHERE 5 NOT IN (SELECT Id FROM others)").ToList<int>());
     }
 
     [Fact]

@@ -823,7 +823,7 @@ type SqlFrontend =
         let sql =
             statement.Query.Value
             |> Kaminari.Samidare.Sql.SqlQueries.translateParsed catalog backend.SupportsAssertions backend.RunsWindowFrames marker tableOf (QueryPlans.optimizeRows false backend) opened statement.Text
-        PlannedTables.table "query" { Fields = sql.Columns |> List.map (fun (name, t) -> { Name = name; DataType = t; Nullable = true }) } sql.Plan sql.Sources)
+        PlannedTables.table "query" (SqlFrontend.WithNullability(sql.Plan, sql.Columns)) sql.Plan sql.Sources)
 
     /// The function of a catalog that calls `target`. Fails with ArgumentException where SQL has a function of this name itself, or the engine does not call such a one.
     static member internal Function(name: string, target: Delegate) : Kaminari.Samidare.Sql.SqlFunction =
@@ -851,7 +851,15 @@ type SqlFrontend =
 
     /// The rows of `plan` over `sources` as a table.
     static member Table(name: string, plan: LogicalPlan, sources: SourceBinding array) : PlannedTable =
-        PlannedTables.table name (SchemaInference.inferPlanSchema plan) plan sources
+        Depth.guarded (fun () ->
+            use _schemas = PlanSchemaCache.Enter()
+            let columns = (SchemaInference.inferPlanSchema plan).Fields |> List.map (fun f -> f.Name, f.DataType)
+            PlannedTables.table name (SqlFrontend.WithNullability(plan, columns)) plan sources)
+
+    /// The columns of `plan` as a schema that says which of them are never null: what an inferred schema says of that no query may lean on.
+    static member private WithNullability(plan: LogicalPlan, columns: (string * LogicalType) list) : LogicalSchema =
+        let never = NeverNull().Columns plan
+        { Fields = columns |> List.map (fun (name, t) -> { Name = name; DataType = t; Nullable = not (never.Contains name) }) }
 
     /// A planned table's plan optimized for `backend`, as `Plan` optimizes a query's, and the slots of its sources whose said order it leans on.
     static member Optimize(table: PlannedTable, backend: IQueryBackend) : struct (LogicalPlan * int array) =

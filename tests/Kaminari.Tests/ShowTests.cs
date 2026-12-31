@@ -80,7 +80,7 @@ public sealed class ShowTests
         Assert.All(lines[..^1], static line => Assert.InRange(CellText.Width(line), 100, 120));
         Assert.Single(lines[..^1].Select(static line => CellText.Width(line)).Distinct());
 
-        string columns = string.Join(", ", Enumerable.Range(10, 90).Select(static i => $"{i} AS c{i}"));
+        string columns = string.Join(", ", Enumerable.Range(10, 90).Select(static i => $"NULLIF({i}, 0) AS c{i}"));
         using DataFrame many = DataFrame.From([1]).Sql("SELECT " + columns + " FROM self").ToDataFrame();
         lines = many.ToString().Split('\n');
         Assert.StartsWith("│  c10 │  c11 │", lines[1]);

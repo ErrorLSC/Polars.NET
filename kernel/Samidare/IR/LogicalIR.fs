@@ -291,6 +291,8 @@ type LogicalField =
     {
         Name: string
         DataType: LogicalType
+        /// Whether a row may have a null here. In a source's schema false is a promise the optimizer leans on (NeverNull): a column that may have one
+        /// although its type says otherwise is true. In an inferred schema it says nothing sure: ask NeverNull.
         Nullable: bool
     }
 

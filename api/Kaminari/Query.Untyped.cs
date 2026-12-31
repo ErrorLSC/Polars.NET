@@ -30,7 +30,11 @@ public sealed partial class Query
 
     /// <summary>The columns of the rows: their names and types, as the engine gives them (texts as views). Nothing is read for it but what plans the query.</summary>
     /// <exception cref="NotSupportedException">The engine does not run the query as a whole.</exception>
-    public TableSchema Schema => field ??= new(_compiled.Value.Schema);
+    public TableSchema Schema => field ??= new(Declared(_compiled.Value));
+
+    // The columns, those that are never null said so. (What writes rows elsewhere takes the engine's own, which says of every column that it may be: whether a file's column is REQUIRED would hang on how the query is written.)
+    private Schema Declared(CompiledQuery query) =>
+        new([.. query.Schema.FieldsList.Select(f => _table.Schema.TryFindField(f.Name)?.Value is { Nullable: false } ? new Field(f.Name, f.DataType, false, f.Metadata) : f)], query.Schema.Metadata);
 
     /// <summary>
     /// The same rows as objects of <typeparamref name="T"/>, to go on in LINQ: the steps that follow and the query are planned as one, so that a filter still reaches the files.
@@ -93,7 +97,11 @@ public sealed partial class Query
     {
         cancellationToken.ThrowIfCancellationRequested();
         CompiledQuery query = Current();
-        return new(new HeldRows(query.Schema, await HeldRows.GatherAsync(query.Execute(), null, async, cancellationToken).ConfigureAwait(false)));
+        Schema schema = Declared(query);
+        HeldRows rows = new(schema, await HeldRows.GatherAsync(query.Execute(), null, async, cancellationToken).ConfigureAwait(false));
+        if (schema.FieldsList.Zip(rows.Schema.FieldsList).FirstOrDefault(static f => f.First.IsNullable != f.Second.IsNullable).First is not { } wrong) return new(rows);
+        rows.Dispose();
+        throw new InvalidOperationException($"The column '{wrong.Name}' has a null, where the query was planned as one that gives none there: this is a fault of the engine's, please report the query.");
     }
 
     // The query as it is to run now: now() is the time of the run.

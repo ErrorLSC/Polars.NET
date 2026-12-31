@@ -48,7 +48,7 @@ internal static class ForeignRows
         using BatchCollector rows = new();
         int place = 0;
         foreach (RecordBatch batch in batches) Add(rows, schema, named, batch, place++);
-        return Framed(named, rows.Take());
+        return new(new HeldRows(named, rows.Take()));
     }
 
     /// <summary>The rows of a stream, read to its end; the stream stays the caller's.</summary>
@@ -62,7 +62,7 @@ internal static class ForeignRows
         {
             using (batch) Add(rows, schema, named, batch, place);
         }
-        return Framed(named, rows.Take());
+        return new(new HeldRows(named, rows.Take()));
     }
 
     /// <summary>Columns as others read them: with the UUIDs marked as Arrow marks them.</summary>
@@ -144,10 +144,6 @@ internal static class ForeignRows
             }
         }
     }
-
-    // (A column said to have no null that has one is one that may.)
-    private static DataFrame Framed(Schema schema, RecordBatch[] batches) =>
-        new(new HeldRows(new([.. schema.FieldsList.Select((f, c) => f.IsNullable || batches.All(b => ArrowNulls.Count(b.Column(c)) == 0) ? f : new Field(f.Name, f.DataType, true, f.Metadata))], schema.Metadata), batches));
 }
 
 /// <summary>The batches of a frame or of a run for others, each a reference more to its memory, all with the same columns.</summary>
