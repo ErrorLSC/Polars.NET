@@ -39,7 +39,7 @@ module internal SqlTypes =
     /// The widest decimal.
     let maxPrecision = 38
 
-    let classify (t: LogicalType) : SqlTypeClass =
+    let rec classify (t: LogicalType) : SqlTypeClass =
         match t with
         | LogicalType.Arrow arrow ->
             match arrow with
@@ -76,6 +76,8 @@ module internal SqlTypes =
             | :? LargeListType as l -> SqlTypeClass.List(LogicalType.Arrow l.ValueDataType)
             | :? FixedSizeListType as l -> SqlTypeClass.List(LogicalType.Arrow l.ValueDataType)
             | :? StructType as s -> SqlTypeClass.Struct [ for f in s.Fields -> f.Name, LogicalType.Arrow f.DataType ]
+            // (Values written once each, as the names of an enum are: they are values all the same.)
+            | :? DictionaryType as d -> classify (LogicalType.Arrow d.ValueType)
             | _ -> SqlTypeClass.Other
         | LogicalType.ListOf item -> SqlTypeClass.List item
         | LogicalType.StructOf fields -> SqlTypeClass.Struct fields

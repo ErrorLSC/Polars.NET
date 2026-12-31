@@ -230,6 +230,9 @@ public sealed class SqlCatalogTests : IDisposable
         Sized[] sized = [new(1, Size.Large), new(2, Size.Small)];
         catalog.Add("sized", sized.AsQuery());
         Assert.Equal(sized, catalog.Query("SELECT * FROM sized").ToList<Sized>());
+        // In SQL an enum is the names of its members.
+        Assert.Equal(["LARGE!"], catalog.Query("SELECT upper(Size) || '!' FROM sized WHERE Size = 'Large' AND Size <> 'Small' AND Size IN ('Large', 'None') AND Size LIKE 'L%'").ToList<string>());
+        Assert.Equal(["Small"], catalog.Query("SELECT max(Size) FROM sized UNION ALL SELECT CASE WHEN Id = 1 THEN Size ELSE 'none' END FROM sized WHERE Size > 'M' AND Id = 1").ToList<string>());
         Assert.Equal([1], catalog.Query("SELECT * FROM sized").As<Sized>().Where(static s => s.Size == Size.Large).Select(static s => s.Id).ToList());
     }
 
