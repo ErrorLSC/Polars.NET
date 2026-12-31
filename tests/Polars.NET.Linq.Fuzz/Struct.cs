@@ -642,6 +642,7 @@ public static class StructGen
         bool tainted = !Roundtrips(rows, df) || !Roundtrips(other, df2);
         if (tainted) counts["INGEST_ROUNDTRIP_DIFF"]++;
         var (pRes, pEx) = RunPlan(spec.Build, df.AsQueryable<FzRow>(), df2.AsQueryable<FzRow>(), true, out var pPlan);
+        NeverNulls.Check();
         var sv = new SigV(); if (refPlan != null) sv.Visit(refPlan.Q.Expression);
         string sig = spec.Family + ":" + string.Join(",", sv.Set) + (refPlan?.TermName ?? "");
         string rowsTxt = "S:\n" + string.Join("\n", rows.Select(RowStr)) + "\nO:\n" + string.Join("\n", other.Select(RowStr));

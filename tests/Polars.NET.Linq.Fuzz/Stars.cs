@@ -258,7 +258,11 @@ public static class Stars
             var cause = Steps.Cause(e);
             return (cause is PolarsPushdownException ? Kind.Refused : Kind.Throws, want, $"{cause.GetType().Name}: {cause.Message.ReplaceLineEndings(" ")}");
         }
-        finally { OptimizerProbe.observer = null; }
+        finally
+        {
+            OptimizerProbe.observer = null;
+            NeverNulls.Check();
+        }
 
         static string Sorted(string text) => string.Concat(text.Order());
     }

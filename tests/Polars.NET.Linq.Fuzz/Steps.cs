@@ -286,6 +286,7 @@ public static class Steps
             string message = cause.Message.ReplaceLineEndings(" ");
             return (cause is PolarsPushdownException ? Kind.Refused : Kind.Throws, want, $"{cause.GetType().Name}: {message}");
         }
+        finally { NeverNulls.Check(); }
 
         static string Sorted(string text) => string.Concat(text.Order());
     }

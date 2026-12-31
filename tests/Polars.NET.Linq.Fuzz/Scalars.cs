@@ -505,6 +505,7 @@ public static class Scalars
             var cause = Steps.Cause(e);
             return (cause is PolarsPushdownException ? Kind.Refused : Kind.Throws, want, $"{cause.GetType().Name}: {cause.Message.ReplaceLineEndings(" ")}");
         }
+        finally { NeverNulls.Check(); }
     }
 
     /// <summary>The smallest rows and expression with the same kind of outcome.</summary>

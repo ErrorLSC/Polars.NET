@@ -158,6 +158,7 @@ public static class LooseRows
             var cause = Steps.Cause(e);
             return (cause is PolarsPushdownException ? Kind.Refused : Kind.Throws, want, $"{cause.GetType().Name}: {cause.Message.ReplaceLineEndings(" ")}");
         }
+        finally { NeverNulls.Check(); }
 
         static string Sorted(object? value) => value is System.Collections.IEnumerable e and not string
             ? "[" + string.Join("; ", e.Cast<object?>().Select(Steps.Text).Order(StringComparer.Ordinal)) + "]"

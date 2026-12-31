@@ -18,6 +18,7 @@ namespace Polars.NET.Linq.Fuzz;
 //   composite join keys with null components, Concat/Union of projections with different assigned members, GroupBy key/output
 //   name clashes, GroupJoin aggregates) so that new findings surface.
 //   Other modes: `scalars <seed> <count> [show-refused]` (expressions of the methods of .NET over values of every kind, Scalars.cs), `steps <seed> <count> [show-refused]` (chains of steps that are no relational algebra, Steps.cs), `probe` (hand-written repros), `case <seed> <idx> [maxRows]` (legacy bisect).
+//   NEVERNULL=1 in the environment: in every mode, what the compiler takes for never null is checked too, node by node (NeverNulls.cs).
 //   Structural results are compared positionally only when the plan has a total order, otherwise as sorted multisets.
 
 public record Case(int Shape, List<LambdaExpression> Lambdas, Func<Expression, Expression> Build, bool Scalar, Func<List<object?>, List<object?>>? Post);
@@ -43,6 +44,7 @@ public static class Program
 
     public static int Main(string[] args)
     {
+        NeverNulls.Start();
         if (args.Length > 0 && args[0] == "probe") { Probe.Run(); return 0; }
         if (args.Length > 2 && args[0] is "joins" or "joins-each") { Joins.Run(long.Parse(args[1]), int.Parse(args[2]), args.Length > 3, args[0] == "joins-each"); return 0; }
         if (args.Length > 2 && args[0] == "joins-plan") { Joins.Plan(long.Parse(args[1]), int.Parse(args[2])); return 0; }
@@ -303,6 +305,7 @@ public static class Program
         }
         catch (Exception e) { IngestDiffs["INGEST_THROWS|" + Normalize(Root(e))] = IngestDiffs.GetValueOrDefault("INGEST_THROWS|" + Normalize(Root(e))) + 1; }
         var (pRes, pEx) = Exec(df.AsQueryable<FzRow>(), c, true);
+        NeverNulls.Check();
         if (pEx != null)
         {
             if (pEx is TimeoutException) { Counts["TIMEOUT"]++; Add("TIMEOUT", "timeout", c, seed, idx, rows, refRes, null, pEx.Message); return; }
