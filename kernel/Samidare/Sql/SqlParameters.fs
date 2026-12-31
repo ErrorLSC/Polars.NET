@@ -133,8 +133,8 @@ module internal SqlParameters =
     /// The query of a text, and the files it reads.
     let parse text holes parameters : SqlQuery * SqlFiles list = parseBy SqlParser.parseQueryWith text holes parameters
 
-    /// The COPY statement of a text, and the files its query reads.
-    let parseCopy text holes parameters : SqlCopy * SqlFiles list = parseBy SqlParser.parseCopyWith text holes parameters
+    /// The statement of a text that is run, and the files it reads.
+    let parseStatement text holes parameters : SqlStatement * SqlFiles list = parseBy SqlParser.parseStatementWith text holes parameters
 
     /// A value as the text a column is named by.
     let textOf (value: LiteralValue) : string =

@@ -442,3 +442,21 @@ type internal SqlCopy =
       Path: string
       PathSpan: SqlSpan
       Options: SqlOption list }
+
+/// `CREATE [OR REPLACE] FUNCTION name(x DOUBLE) RETURNS VARCHAR RETURN expression`, `CREATE FUNCTION | MACRO name(x) AS expression`: a function whose value is an
+/// expression of its parameters.
+type internal SqlFunctionDefinition =
+    { Name: SqlIdentifier
+      Replaces: bool
+      /// Each with its type, where one is written.
+      Parameters: (SqlIdentifier * SqlTypeName option) list
+      Returns: SqlTypeName option
+      Body: SqlExpr }
+
+/// What is run, not read as rows.
+[<RequireQualifiedAccess>]
+type internal SqlStatement =
+    | Copy of SqlCopy
+    | CreateFunction of SqlFunctionDefinition
+    /// `DROP FUNCTION [IF EXISTS] name`.
+    | DropFunction of name: SqlIdentifier * ifExists: bool

@@ -1771,8 +1771,7 @@ module internal SqlParser =
 
         /// `COPY table [(columns)] | (query) TO 'path' [[WITH] (options)]`.
         member this.Copy() : SqlCopy =
-            if not (this.IsWord "COPY") then this.Fail($"Expected COPY ... TO, found {this.Describe this.Peek}", this.Peek.Span, "Only COPY is run as a statement: a query is read with Query(sql).")
-            this.Advance() |> ignore
+            this.ExpectWord("COPY", "")
             let refuseFrom () =
                 if this.IsWord "FROM" then
                     this.Fail("COPY ... FROM loads a file into a table that holds rows, which this catalog has none of", this.Peek.Span, "Add the file as a table: catalog.Add(\"sales\", Query.ScanCsv(path)).")
@@ -1821,10 +1820,72 @@ module internal SqlParser =
                 else []
             { Query = query; Path = path.Text; PathSpan = path.Span; Options = options }
 
-        /// Fails where a query is read and the text is a COPY.
-        member this.RefuseCopy() =
-            if this.IsWord "COPY" then
-                this.Fail("COPY writes files, and only a query is read here", this.Peek.Span, "It is run by a method of its own: catalog.Execute(sql).")
+        /// `CREATE [OR REPLACE] [TEMP] FUNCTION | MACRO name(x [type], ...) [RETURNS type] RETURN | AS expression`.
+        member this.CreateFunction() : SqlFunctionDefinition =
+            this.ExpectWord("CREATE", "")
+            let replaces = this.AcceptWord "OR"
+            if replaces then this.ExpectWord("REPLACE", "after CREATE OR")
+            // (Each lives as long as the catalog: none is kept anywhere.)
+            if not (this.AcceptWord "TEMP") then this.AcceptWord "TEMPORARY" |> ignore
+            if this.IsWord "TABLE" || this.IsWord "VIEW" then
+                this.Fail($"CREATE makes functions, no {this.Peek.Text.ToUpperInvariant()}", this.Peek.Span, "A view is a query added to the catalog: catalog.Add(\"paid\", catalog.Query(\"SELECT ...\")). Rows are written to files by COPY (query) TO 'path'.")
+            if not (this.AcceptWord "FUNCTION" || this.AcceptWord "MACRO") then this.Expected("FUNCTION", "after CREATE")
+            if this.IsWord "IF" && this.IsWord("NOT", 1) then
+                this.Fail("CREATE FUNCTION takes no IF NOT EXISTS", this.Peek.Span, "CREATE OR REPLACE FUNCTION puts the function in the place of one of its name.")
+            let name = this.Identifier "of the function"
+            let parameters =
+                if not (this.IsSymbol "(") then this.Expected("'(' and the parameters", "after the function's name")
+                if this.IsSymbol(")", 1) then
+                    this.Advance() |> ignore
+                    this.Advance() |> ignore
+                    []
+                else
+                    this.Parenthesized(fun () ->
+                        this.CommaList(fun () ->
+                            let name = this.Identifier "of a parameter"
+                            if this.IsSymbol ":=" || this.IsWord "DEFAULT" then this.Fail($"The parameter {name.Text} has a value of its own, and each is given in a call", this.Peek.Span, "Leave it out.")
+                            name, (if this.Peek.Kind = SqlTokenKind.Word then Some(this.TypeName()) else None)))
+            parameters
+            |> List.iteri (fun i (name, _) ->
+                if parameters |> List.take i |> List.exists (fun (before, _) -> String.Equals(before.Text, name.Text, StringComparison.OrdinalIgnoreCase)) then
+                    this.Fail($"The function has two parameters named {name.Text}", name.Span))
+            let refuseRows () =
+                if this.IsWord "TABLE" || this.IsWord "SELECT" then
+                    this.Fail("A function made in SQL gives one value, no rows of a query", this.Peek.Span, "A view is a query added to the catalog: catalog.Add(\"paid\", catalog.Query(\"SELECT ...\")). A list is one value: FROM f(x) reads its items as rows.")
+            let returns =
+                if this.AcceptWord "RETURNS" then
+                    refuseRows ()
+                    if this.Peek.Kind <> SqlTokenKind.Word then this.Expected("a type", "after RETURNS")
+                    Some(this.TypeName())
+                else None
+            if not (this.AcceptWord "RETURN" || this.AcceptWord "AS") then this.Expected("RETURN and an expression", "after the function's parameters and type")
+            refuseRows ()
+            { Name = name; Replaces = replaces; Parameters = parameters; Returns = returns; Body = this.Expression() }
+
+        /// `DROP FUNCTION | MACRO [IF EXISTS] name`.
+        member this.DropFunction() : SqlIdentifier * bool =
+            this.ExpectWord("DROP", "")
+            if this.IsWord "TABLE" || this.IsWord "VIEW" then
+                this.Fail($"DROP takes functions away, no {this.Peek.Text.ToUpperInvariant()}", this.Peek.Span, "The program takes a table away: catalog.Remove(\"sales\").")
+            if not (this.AcceptWord "FUNCTION" || this.AcceptWord "MACRO") then this.Expected("FUNCTION", "after DROP")
+            let ifExists = this.IsWord "IF" && this.IsWord("EXISTS", 1)
+            if ifExists then
+                this.Advance() |> ignore
+                this.Advance() |> ignore
+            this.Identifier "of the function", ifExists
+
+        member this.Statement() : SqlStatement =
+            if this.IsWord "COPY" then SqlStatement.Copy(this.Copy())
+            elif this.IsWord "CREATE" then SqlStatement.CreateFunction(this.CreateFunction())
+            elif this.IsWord "DROP" then SqlStatement.DropFunction(this.DropFunction())
+            else
+                this.Fail($"Expected COPY ... TO, CREATE FUNCTION or DROP FUNCTION, found {this.Describe this.Peek}", this.Peek.Span, "Only these are run as statements: a query is read with Query(sql).")
+
+        /// Fails where a query is read and the text is a statement.
+        member this.RefuseStatement() =
+            let refuse does = this.Fail($"{this.Peek.Text.ToUpperInvariant()} {does}, and only a query is read here", this.Peek.Span, "It is run by a method of its own: catalog.Execute(sql).")
+            if this.IsWord "COPY" then refuse "writes files"
+            elif this.IsWord "CREATE" || this.IsWord "DROP" then refuse "changes the catalog"
 
         member this.Finish(what: string) =
             this.AcceptSymbol ";" |> ignore
@@ -1848,17 +1909,17 @@ module internal SqlParser =
     /// Reads a query whose parameters and `holes` stand for the literals and the lists `parameter` gives for them, and the files it reads.
     let parseQueryWith (holes: SqlSpan array) (parameter: SqlToken -> SqlExprKind) (text: string) : SqlQuery * SqlFiles list =
         let p = parserWith holes SqlDialect.Standard text parameter
-        p.RefuseCopy()
+        p.RefuseStatement()
         let query = p.Query()
         p.Finish "query"
         query, p.Files
 
-    /// Reads a COPY statement, its parameters and holes as those of a query.
-    let parseCopyWith (holes: SqlSpan array) (parameter: SqlToken -> SqlExprKind) (text: string) : SqlCopy * SqlFiles list =
+    /// Reads a statement that is run, its parameters and holes as those of a query.
+    let parseStatementWith (holes: SqlSpan array) (parameter: SqlToken -> SqlExprKind) (text: string) : SqlStatement * SqlFiles list =
         let p = parserWith holes SqlDialect.Standard text parameter
-        let copy = p.Copy()
+        let statement = p.Statement()
         p.Finish "statement"
-        copy, p.Files
+        statement, p.Files
 
     /// Reads a type's name alone.
     let parseType (text: string) : SqlTypeName =

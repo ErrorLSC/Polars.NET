@@ -60,6 +60,7 @@
     <Compile Include="Sql/SqlPatterns.fs" />
     <Compile Include="Sql/SqlTextFormats.fs" />
     <Compile Include="Sql/SqlExpressions.fs" />
+    <Compile Include="Sql/SqlDefinedFunctions.fs" />
     <Compile Include="Sql/SparkExpressions.fs" />
     <Compile Include="Sql/SqlQueries.fs" />
     <Compile Include="QueryCache/QueryCacheKey.fs" />

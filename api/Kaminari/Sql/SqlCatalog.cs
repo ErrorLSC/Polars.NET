@@ -186,32 +186,37 @@ public sealed class SqlCatalog
     }
 
     /// <summary>
-    /// Runs a statement that writes files, <c>COPY table | (query) TO 'path' (options)</c>, there and then:
+    /// Runs a statement: one that writes files, or one that makes or removes a function (see the remarks). <c>COPY table | (query) TO 'path' (options)</c> writes there and then:
     /// <c>catalog.Execute("COPY (SELECT * FROM sales WHERE paid) TO 'paid.parquet' (COMPRESSION zstd)")</c>. The format is the path's extension, or <c>FORMAT</c>: PARQUET, CSV, JSON, ARROW, AVRO, XLSX.
     /// One file is there whole or not at all, as <see cref="Query.WriteParquet(string, Seseragi.Files.Parquet.ParquetWriteOptions)"/> has it; with <c>PARTITION_BY (year, month)</c> files are written under the path, which fails where
     /// some are there already, unless <c>APPEND</c> is said, which adds to them, or <c>OVERWRITE</c>, which deletes every file under the path once the new ones are written. A text given to <c>Query</c> never writes.
     /// </summary>
+    /// <remarks>
+    /// <c>CREATE FUNCTION band(x DOUBLE) RETURNS VARCHAR RETURN CASE WHEN x > 10 THEN 'high' ELSE 'low' END</c> makes a function of an expression of its parameters, which the catalog's queries call as one of <see cref="AddFunction"/>;
+    /// <c>CREATE FUNCTION band(x) AS ...</c> (or <c>MACRO</c>) one that takes values of any type its body has a meaning for. <c>CREATE OR REPLACE</c> puts it in the place of another, <c>DROP FUNCTION [IF EXISTS] band</c> takes one away.
+    /// It lives as long as the catalog. A function, as a query, keeps the functions it was made with.
+    /// </remarks>
     /// <param name="sql">The statement.</param>
     /// <param name="parameters">The values of the <c>@name</c>s in the text, which may be the path and what options are given, too.</param>
-    /// <returns>How many rows were written.</returns>
-    /// <exception cref="Kaminari.Samidare.Sql.SqlException">The text is no such statement over these tables, or an option is none of the format's: the message shows the place. Nothing was read or written.</exception>
+    /// <returns>How many rows were written: 0 for a statement that makes or removes a function.</returns>
+    /// <exception cref="Kaminari.Samidare.Sql.SqlException">The text is no such statement over these tables, or an option is none of the format's: the message shows the place. Nothing was read, written or changed.</exception>
     /// <exception cref="ArgumentException">A parameter is not in the text, given twice, or of a type SQL has no value of.</exception>
     /// <exception cref="NotSupportedException">A column the format has no place for, or a query the engine does not run as a whole. Nothing was read or written.</exception>
     /// <exception cref="IOException">Files are there already.</exception>
-    public long Execute(string sql, params ReadOnlySpan<(string Name, object? Value)> parameters) => DualMode.Sync(CopyAsync(Read(sql, true, [], parameters), false, CancellationToken.None));
+    public long Execute(string sql, params ReadOnlySpan<(string Name, object? Value)> parameters) => DualMode.Sync(RunAsync(Read(sql, true, [], parameters), false, CancellationToken.None));
 
     /// <summary>The same, written as an interpolated text whose values are parameters: <c>catalog.Execute($"COPY (SELECT * FROM sales WHERE day = {day}) TO {path}")</c>.</summary>
     /// <inheritdoc cref="Execute(string, ReadOnlySpan{ValueTuple{string, object}})"/>
-    public long Execute(SqlInterpolatedStringHandler sql, params ReadOnlySpan<(string Name, object? Value)> parameters) => DualMode.Sync(CopyAsync(Read(sql.Text, true, sql.Holes, parameters), false, CancellationToken.None));
+    public long Execute(SqlInterpolatedStringHandler sql, params ReadOnlySpan<(string Name, object? Value)> parameters) => DualMode.Sync(RunAsync(Read(sql.Text, true, sql.Holes, parameters), false, CancellationToken.None));
 
     /// <inheritdoc cref="Execute(string, ReadOnlySpan{ValueTuple{string, object}})"/>
     public Task<long> ExecuteAsync(string sql, params ReadOnlySpan<(string Name, object? Value)> parameters) => ExecuteAsync(sql, CancellationToken.None, parameters);
 
     /// <inheritdoc cref="Execute(string, ReadOnlySpan{ValueTuple{string, object}})"/>
-    public Task<long> ExecuteAsync(string sql, CancellationToken cancellationToken, params ReadOnlySpan<(string Name, object? Value)> parameters) => CopyAsync(Read(sql, true, [], parameters), true, cancellationToken).AsTask();
+    public Task<long> ExecuteAsync(string sql, CancellationToken cancellationToken, params ReadOnlySpan<(string Name, object? Value)> parameters) => RunAsync(Read(sql, true, [], parameters), true, cancellationToken).AsTask();
 
     /// <inheritdoc cref="Execute(SqlInterpolatedStringHandler, ReadOnlySpan{ValueTuple{string, object}})"/>
-    public Task<long> ExecuteAsync(SqlInterpolatedStringHandler sql, CancellationToken cancellationToken = default) => CopyAsync(Read(sql.Text, true, sql.Holes, []), true, cancellationToken).AsTask();
+    public Task<long> ExecuteAsync(SqlInterpolatedStringHandler sql, CancellationToken cancellationToken = default) => RunAsync(Read(sql.Text, true, sql.Holes, []), true, cancellationToken).AsTask();
 
     /// <summary>The interpolated form for F# (see <see cref="QueryInterpolated"/>): <c>catalog.ExecuteInterpolated($"COPY sales TO {path}")</c>.</summary>
     /// <inheritdoc cref="Execute(string, ReadOnlySpan{ValueTuple{string, object}})"/>
@@ -219,7 +224,7 @@ public sealed class SqlCatalog
     {
         ArgumentNullException.ThrowIfNull(sql);
         SqlInterpolatedStringHandler read = SqlInterpolatedStringHandler.Of(sql);
-        return DualMode.Sync(CopyAsync(Read(read.Text, true, read.Holes, []), false, CancellationToken.None));
+        return DualMode.Sync(RunAsync(Read(read.Text, true, read.Holes, []), false, CancellationToken.None));
     }
 
     /// <inheritdoc cref="ExecuteInterpolated"/>
@@ -227,13 +232,13 @@ public sealed class SqlCatalog
     {
         ArgumentNullException.ThrowIfNull(sql);
         SqlInterpolatedStringHandler read = SqlInterpolatedStringHandler.Of(sql);
-        return CopyAsync(Read(read.Text, true, read.Holes, []), true, cancellationToken).AsTask();
+        return RunAsync(Read(read.Text, true, read.Holes, []), true, cancellationToken).AsTask();
     }
 
-    private static SqlStatementText Read(string text, bool isCopy, Kernel.SqlHole[] holes, ReadOnlySpan<(string Name, object? Value)> parameters)
+    private static SqlStatementText Read(string text, bool isRun, Kernel.SqlHole[] holes, ReadOnlySpan<(string Name, object? Value)> parameters)
     {
         ArgumentNullException.ThrowIfNull(text);
-        return SqlFrontend.Read(text, isCopy, holes, parameters.ToArray()!);
+        return SqlFrontend.Read(text, isRun, holes, parameters.ToArray()!);
     }
 
     private Query Query(string text, Kernel.SqlHole[] holes, ReadOnlySpan<(string Name, object? Value)> parameters) => DualMode.Sync(QueryAsync(Read(text, false, holes, parameters), false, CancellationToken.None));
@@ -241,8 +246,14 @@ public sealed class SqlCatalog
     private async ValueTask<Query> QueryAsync(SqlStatementText statement, bool async, CancellationToken cancellationToken) =>
         new(SqlFrontend.Table(_tables, EngineBackend.Instance, statement, await OpenAsync(statement, async, cancellationToken).ConfigureAwait(false), ListTable));
 
-    private async ValueTask<long> CopyAsync(SqlStatementText statement, bool async, CancellationToken cancellationToken)
+    private async ValueTask<long> RunAsync(SqlStatementText statement, bool async, CancellationToken cancellationToken)
     {
+        if (statement.Defines)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            SqlFrontend.Define(_tables, statement);
+            return 0;
+        }
         ILogicalTableSource[] files = await OpenAsync(statement, async, cancellationToken).ConfigureAwait(false);
         return await new CopyRun(SqlFrontend.Copy(_tables, EngineBackend.Instance, statement, files, ListTable)).RunAsync(async, cancellationToken).ConfigureAwait(false);
     }

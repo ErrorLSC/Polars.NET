@@ -51,6 +51,8 @@ type internal SqlBinder =
       /// Where the functions that are not SQL's own come from.
       Catalog: ISqlCatalog
       Scope: SqlScope
+      /// The columns that are one value written out, by the names of the IR: the parameters of a function given literals.
+      Known: Map<string, ScalarExpr>
       Aggregates: SqlAggregates
       /// Where window functions are refused, the text naming where; None where they are allowed (SELECT, ORDER BY).
       WindowsRefused: string option
@@ -737,7 +739,7 @@ module internal SqlExpressions =
         | _ -> now
 
     /// Whether a name is one of the clock's that stand without parentheses.
-    let private isClock (name: SqlName) =
+    let internal isClock (name: SqlName) =
         match name with
         | [ { Quoted = false; Text = text } ] ->
             match text.ToLowerInvariant() with
@@ -1226,7 +1228,7 @@ module internal SqlExpressions =
     /// what is one (`GROUP BY s` has every field of s).
     and private fieldsOfColumn (binder: SqlBinder) (e: SqlExpr) (name: SqlName) (column: SqlColumn) (subqueries: int list) (fields: SqlIdentifier list) : SqlValue =
         let read = List.fold (fieldRead binder e.Span)
-        let whole = columnValue column subqueries
+        let whole = columnValue binder column subqueries
         match binder.Aggregates with
         | SqlAggregates.Grouped grouping when subqueries.IsEmpty && not (isItem binder name) ->
             let keyOf (count: int) =
@@ -1242,9 +1244,9 @@ module internal SqlExpressions =
         fail binder span $"The column {shown} must appear in GROUP BY or be used in an aggregate function" None
 
     // The row is that of the last query reached, which holds the last of the subqueries gone through.
-    and private columnValue (column: SqlColumn) (subqueries: int list) : SqlValue =
+    and private columnValue (binder: SqlBinder) (column: SqlColumn) (subqueries: int list) : SqlValue =
         match subqueries, column.Field with
-        | [], None -> value (ScalarExpr.Column column.Internal) column.Type
+        | [], None -> value (binder.Known |> Map.tryFind column.Internal |> Option.defaultValue (ScalarExpr.Column column.Internal)) column.Type
         | [], Some field -> value (fieldOf (ScalarExpr.Column column.Internal) (field, column.Type)) column.Type
         // (A column that is a field is an item's: a subquery that reads one is refused.)
         | _ -> value (ScalarExpr.OuterColumn(List.last subqueries, column.Internal, column.Type)) column.Type
@@ -1700,7 +1702,7 @@ module internal SqlExpressions =
     and private bindColumn (binder: SqlBinder) (span: SqlSpan) (name: SqlName) : SqlValue =
         let shown = name |> List.map (fun p -> p.Text) |> String.concat "."
         match SqlNames.reach binder.Scope name with
-        | SqlResolution.Found(column, subqueries, _) -> columnValue column subqueries
+        | SqlResolution.Found(column, subqueries, _) -> columnValue binder column subqueries
         | SqlResolution.Ambiguous candidates ->
             let choices = String.Join(" or ", candidates)
             fail binder span $"The column name {shown} is ambiguous: it could be {choices}" (Some "Qualify it with its table's name or alias.")
@@ -1710,7 +1712,7 @@ module internal SqlExpressions =
             fail binder span $"No table or alias named {qualifier} in this query" hint
         | SqlResolution.NoField(column, field) ->
             match SqlTypes.classify column.Type with
-            | SqlTypeClass.Struct _ -> fieldRead binder span (columnValue column []) field
+            | SqlTypeClass.Struct _ -> fieldRead binder span (columnValue binder column []) field
             | _ -> fail binder span $"{column.Name} is no table of this query and no struct, but a column of type {SqlTypes.display column.Type}: it has no {field.Text}" None
         // The clock, whose names stand without parentheses, where no column has one of them.
         | SqlResolution.NotFound _ when isClock name -> clock binder (name.Head.Text.ToLowerInvariant())
@@ -3309,7 +3311,7 @@ module internal SqlExpressions =
         | _ -> ScalarExpr.Binary(BinaryOp.Subtract, e, lit (LiteralValue.Int64 n))
 
     /// A list of the items (each already of the item type), in order; no item: the empty list of that type.
-    and private listValue (items: ScalarExpr list) (itemType: LogicalType) : SqlValue =
+    and internal listValue (items: ScalarExpr list) (itemType: LogicalType) : SqlValue =
         let t = LogicalType.ListOf itemType
         match items, SqlTypes.classify itemType with
         | [], _ -> value (lit (LiteralValue.EmptyList itemType)) t
@@ -3634,8 +3636,8 @@ module internal SqlExpressions =
             fail binder span $"{name}() takes {called.Parameters.Length} argument(s), not {arguments.Length}" None
         // A list of the group's rows, `list(s)`, or of objects made there, as one of just what the parameter's objects have, by their names: no more of a row is held.
         let trimmed (parameter: SqlFunctionParameter) (argument: SqlExpr) =
-            match argument.Kind, SqlTypes.classify parameter.Type with
-            | SqlExprKind.Function({ Arguments = [ item ]; Distinct = false } as call), SqlTypeClass.List t when (match functionName call with Some("list" | "array_agg") -> true | _ -> false) ->
+            match argument.Kind, parameter.Type |> Option.map SqlTypes.classify with
+            | SqlExprKind.Function({ Arguments = [ item ]; Distinct = false } as call), Some(SqlTypeClass.List t) when (match functionName call with Some("list" | "array_agg") -> true | _ -> false) ->
                 let isRow, fields =
                     match rowFields { binder with Aggregates = SqlAggregates.Refused "" } item, item.Kind with
                     | Some row, _ -> true, row
@@ -3655,9 +3657,16 @@ module internal SqlExpressions =
             | _ -> argument
         let given (i: int) (parameter: SqlFunctionParameter) (argument: SqlExpr) =
             let argument = trimmed parameter argument
-            givenTo binder argument.Span $"argument {i + 1} of {name}()" parameter.Names parameter.Type
-                (if isUntyped argument && (SqlTypes.classify parameter.Type).IsList then typedAs (fun _ _ -> bind binder argument) parameter.Type argument else bind binder argument)
-        value (called.Call(List.mapi2 given called.Parameters arguments)) called.Result
+            match parameter.Type with
+            | None -> let v = bind binder argument in v.Expr, v.Type
+            | Some t ->
+                let v = if isUntyped argument && (SqlTypes.classify t).IsList then typedAs (fun _ _ -> bind binder argument) t argument else bind binder argument
+                let expr = givenTo binder argument.Span $"argument {i + 1} of {name}()" parameter.Names t v
+                // (What was taken as it is may be another decimal, or lists of those.)
+                expr, (if expr = v.Expr then v.Type else t)
+        match called.Call(List.mapi2 given called.Parameters arguments) with
+        | Ok(expr, t) -> value expr t
+        | Error(reason, hint) -> fail binder span $"{name}() {reason}" hint
 
     /// A value as a parameter of the catalog's functions takes it: of the type `t`, or of one whose values that holds as SQL has it (an INTEGER for a DOUBLE), and
     /// a literal read as one (`'2024-01-31'` for a DATE). The items of a list alike, and the fields of a struct, which are found by their names. Another is not
@@ -4638,7 +4647,9 @@ module internal SqlExpressions =
                     | None -> value (lit (LiteralValue.Int32 0)) LogicalTypes.Int32
                 | None -> fail binder call.Arguments.[0].Span "The argument of grouping() must be a GROUP BY key" None
             | SqlAggregates.Refused where -> fail binder span $"grouping() is not allowed {where}" None
-        | _ ->
+        | _ -> unknownFunction binder span name
+
+    and private unknownFunction (binder: SqlBinder) (span: SqlSpan) (name: string) : SqlValue =
             let known = Set.toList ownNames @ binder.Catalog.FunctionNames
             let hint =
                 match name with
@@ -4646,3 +4657,42 @@ module internal SqlExpressions =
                 | "initcap" -> Some "Databases disagree on what a word is, and on one in capitals. The first letter alone: upper(left(x, 1)) || lower(substr(x, 2))."
                 | _ -> SqlNames.suggest name known |> Option.map (fun n -> $"Did you mean {n}?")
             fail binder span $"Unknown function {name}()" hint
+
+    /// A value as one of the type a function made in SQL says: what `givenTo` takes, a decimal rounded to the digits said.
+    let internal typedValue (binder: SqlBinder) (span: SqlSpan) (what: string) (t: LogicalType) (v: SqlValue) : SqlValue =
+        let expr = givenTo binder span what None t v
+        castTo binder span span (value expr (if expr = v.Expr then v.Type else t)) t false
+
+    /// Fails where the body of a function reads what no body may, whatever the arguments: a name that is none of its parameters, an unknown function, itself, groups,
+    /// other rows, a query. `itself` is the function's name, `binder` has the parameters.
+    let rec internal checkBody (itself: string) (binder: SqlBinder) (e: SqlExpr) : unit =
+        let refuse (what: string) (hint: string) = fail binder e.Span $"{what} in the body of a function" (Some hint)
+        let within (binder: SqlBinder) = children e |> List.iter (checkBody itself binder)
+        match e.Kind with
+        | SqlExprKind.Column name ->
+            match SqlNames.reach binder.Scope name with
+            | (SqlResolution.NotFound _ | SqlResolution.NoRelation _) when not (isClock name) ->
+                let shown = name |> List.map _.Text |> String.concat "."
+                let parameters = binder.Scope.Relations |> List.collect _.Columns |> List.map _.Name
+                let hint = match SqlNames.suggest name.Head.Text parameters with Some near -> $"Did you mean {near}?" | None -> "The body reads the parameters alone: what else it needs is one more."
+                fail binder e.Span $"{shown} is no parameter of {itself}()" (Some hint)
+            | _ -> ()
+        | SqlExprKind.Exists _
+        | SqlExprKind.ScalarSubquery _
+        | SqlExprKind.InSubquery _
+        | SqlExprKind.Quantified _ -> refuse "Subqueries are not allowed" "Give the function what the query finds as an argument: f(x, (SELECT max(day) FROM sales))."
+        | SqlExprKind.Function { Over = Some _ } -> refuse "Window functions are not allowed" "Give the function their value as an argument: f(sum(x) OVER (...))."
+        | SqlExprKind.Function call when isAggregateCall call -> refuse "Aggregate functions are not allowed" "Give the function their value as an argument, f(sum(x)), or the group's values as a list: f(list(x))."
+        | SqlExprKind.Lambda(items, _) ->
+            let columns = items |> List.map (fun item -> { Name = item.Text; Internal = ""; Type = LogicalTypes.Null; Field = None; Unqualified = true })
+            // (An item hides a parameter of its name.)
+            let hidden (c: SqlColumn) = items |> List.exists (fun item -> SqlNames.matches item c.Name)
+            let around = binder.Scope.Relations |> List.map (fun r -> { r with Columns = r.Columns |> List.filter (hidden >> not) })
+            within { binder with Scope = { binder.Scope with Relations = { Name = None; Columns = columns; IsItem = false } :: around } }
+        | SqlExprKind.Function call ->
+            match functionName call with
+            | Some name when String.Equals(name, itself, StringComparison.OrdinalIgnoreCase) -> fail binder e.Span $"{itself}() calls itself" (Some "What repeats is WITH RECURSIVE in a query, or a function of the program's: catalog.AddFunction(name, function).")
+            | Some "unnest" -> refuse "UNNEST is not allowed" "Give a list: FROM f(x) reads its items as rows."
+            | Some name when not (isOwnName name) && (binder.Catalog.FindFunction name).IsNone -> unknownFunction binder e.Span name |> ignore
+            | _ -> within binder
+        | _ -> within binder

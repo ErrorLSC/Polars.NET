@@ -63,17 +63,19 @@ module internal SqlUserFunctions =
             let gives = found.Result.Stored
             let names = namesOf called.ReturnType
             let named (mapping: EnumMapping) (e: ScalarExpr) = ScalarExpr.EnumConvert(EnumConversion.FromValue, e, mapping)
+            let result =
+                match names, gives with
+                | Some _, (:? ListType) -> LogicalType.ListOf LogicalTypes.String
+                | Some _, _ -> LogicalTypes.String
+                | None, _ -> typeOf gives
             Ok
-                { Parameters = List.map2 (fun stored t -> { Type = typeOf stored; Names = namesOf t }) takes types
-                  Result =
-                    (match names, gives with
-                     | Some _, (:? ListType) -> LogicalType.ListOf LogicalTypes.String
-                     | Some _, _ -> LogicalTypes.String
-                     | None, _ -> typeOf gives)
+                { Parameters = List.map2 (fun stored t -> { Type = Some(typeOf stored); Names = namesOf t }) takes types
                   Call =
                     fun arguments ->
-                        let value = ScalarExpr.Udf(name, List.map2 (turned true) takes arguments, LogicalType.Arrow gives, UdfInvoker.Call call)
-                        match names, gives with
-                        | Some mapping, (:? ListType) -> ScalarExpr.Function(ScalarFunction.ListEval, [ value; named mapping (ScalarExpr.Column "") ], LogicalType.ListOf LogicalTypes.String)
-                        | Some mapping, _ -> named mapping value
-                        | None, _ -> turned false gives value }
+                        let value = ScalarExpr.Udf(name, List.map2 (fun stored (argument, _) -> turned true stored argument) takes arguments, LogicalType.Arrow gives, UdfInvoker.Call call)
+                        let given =
+                            match names, gives with
+                            | Some mapping, (:? ListType) -> ScalarExpr.Function(ScalarFunction.ListEval, [ value; named mapping (ScalarExpr.Column "") ], result)
+                            | Some mapping, _ -> named mapping value
+                            | None, _ -> turned false gives value
+                        Ok(given, result) }

@@ -5,18 +5,17 @@ open Kaminari.Samidare.IR
 
 /// A value a function of the catalog takes.
 type SqlFunctionParameter =
-    { Type: LogicalType
+    { /// None: it takes a value of any type, as it is.
+      Type: LogicalType option
       /// The names its numbers go by, or those of its items where it is a list, where they are an enum's: it takes them as texts too.
       Names: EnumMapping option }
 
-/// A function of the catalog as a query sees it: the values it takes, what it gives, and its call. (How it is computed is the expression's to say: by .NET code, or by an
-/// expression of SQL's.)
+/// A function of the catalog as a query sees it: the values it takes, and its call. (How it is computed is the expression's to say: by .NET code, or by an expression of SQL's.)
 [<NoEquality; NoComparison>]
 type SqlFunction =
     { Parameters: SqlFunctionParameter list
-      Result: LogicalType
-      /// Its value for arguments of the parameters' types, or of another decimal than theirs.
-      Call: ScalarExpr list -> ScalarExpr }
+      /// Its value and that one's type for arguments with theirs, which are the parameters' types, or other decimals; or why there is none for such, and what to do instead.
+      Call: (ScalarExpr * LogicalType) list -> Result<ScalarExpr * LogicalType, string * string option> }
 
 /// Where a query's tables and functions come from.
 type ISqlCatalog =
@@ -37,6 +36,7 @@ type ISqlCatalog =
 type SqlCatalog() =
     let tables = ResizeArray<string * ILogicalTableSource>()
     let functions = System.Collections.Generic.Dictionary<string, SqlFunction>(StringComparer.OrdinalIgnoreCase)
+    let mutable zone = "UTC"
 
     /// Registers a table under a name; a name registered again (exactly) is replaced.
     member _.Register(name: string, source: ILogicalTableSource) =
@@ -51,10 +51,20 @@ type SqlCatalog() =
     /// Registers a function; whether there was none of its name, ignoring case.
     member _.RegisterFunction(name: string, called: SqlFunction) : bool = functions.TryAdd(name, called)
 
+    /// Registers a function in the place of one of its name.
+    member _.ReplaceFunction(name: string, called: SqlFunction) = functions.[name] <- called
+
+    /// The functions there are now, but the one of this name.
+    member internal _.FunctionsBeside(name: string) : ISqlCatalog =
+        let others = SqlCatalog(TimeZone = zone)
+        for KeyValue(registered, called) in functions do
+            if not (String.Equals(registered, name, StringComparison.OrdinalIgnoreCase)) then others.RegisterFunction(registered, called) |> ignore
+        others
+
     /// Removes a function; whether there was one.
     member _.UnregisterFunction(name: string) : bool = functions.Remove name
 
-    member val TimeZone = "UTC" with get, set
+    member _.TimeZone with get () = zone and set value = zone <- value
 
     interface ISqlCatalog with
         member _.FindFunction name =

@@ -64,6 +64,8 @@ internal static class SqlFunctions
         catalog.AddFunction("both_grades", Several.BothGrades);
         catalog.AddFunction("least_key", LeastKey);
         catalog.AddFunction("keys", (Keyed[] all) => all.Select(static k => k.Key));
+        catalog.Execute("CREATE FUNCTION levied(price DOUBLE, more) RETURNS DOUBLE RETURN taxed(price) + more");
+        catalog.Execute("CREATE FUNCTION levies(price, l) AS list_sum(list_transform(l, x -> x * taxed(price)))");
         return catalog;
 
         static string Local(int id, bool isOpen) => isOpen ? $"open {id}" : "shut";
@@ -112,6 +114,7 @@ internal static class SqlFunctions
         ("of some rows, of each value once", "SELECT Id % 7, sum(DISTINCT halved(Stock)), max(taxed(Price)) FILTER (IsOpen), list_sum(list(halved(Id) ORDER BY Id DESC)) FROM items GROUP BY 1 ORDER BY 1",
             static () => Items.GroupBy(static x => x.Id % 7).OrderBy(static g => g.Key).Select(static g => (g.Key, g.Select(static x => (long?)Open.Halved(x.Stock)).Distinct().Sum()!.Value, g.Where(static x => x.IsOpen).Max(static x => Open.Taxed(x.Price)), g.Sum(static x => (long?)Open.Halved(x.Id))!.Value))),
         ("within one another", "SELECT band(taxed(tariff(Price))) FROM items ORDER BY Id", static () => Items.Select(static x => Open.Band(Open.Taxed(x.Price * 1.5)))),
+        ("made in SQL", "SELECT levied(Price, 1), levied(Id, Price), levies(Price, [1, 2]) FROM items ORDER BY Id", static () => Items.Select(static x => (Open.Taxed(x.Price) + 1, Open.Taxed(x.Id) + x.Price, Open.Taxed(x.Price) + 2 * Open.Taxed(x.Price)))),
         ("a lambda, a local function", "SELECT scaled(Price), local(Id, IsOpen), own(Day, Small, Rate), limited(Price) FROM items ORDER BY Id", static () => Items.Select(static x => (x.Price * 3, x.IsOpen ? $"open {x.Id}" : "shut", Own(x.Day, x.Small, x.Rate), Math.Min(x.Price, 500)))),
         ("nulls", "SELECT halved(Stock), joined(Name, Note), weighed(Weight, -1), taxed(Weight), taxed(NULL), halved(NULL) FROM items ORDER BY Id",
             static () => Items.Select(static x => (Open.Halved(x.Stock), Open.Joined(x.Name, x.Note), Open.Weighed(x.Weight, -1), x.Weight is { } w ? Open.Taxed(w) : (double?)null, (double?)null, (int?)null))),

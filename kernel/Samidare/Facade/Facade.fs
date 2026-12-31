@@ -733,12 +733,16 @@ type internal SqlFilesText(files: Kaminari.Samidare.Sql.SqlFiles, text: string) 
         | Some t -> t
         | None -> raise (this.Error(value.Span, $"There is no type '{value.Text}'", "The types are those of CAST: INTEGER, BIGINT, DOUBLE, DECIMAL(10, 2), VARCHAR, DATE, TIMESTAMP, ..."))
 
-/// A query or a COPY as its text is read, before its names are looked up: the files it reads as tables are opened in between.
+/// A query or a statement as its text is read, before its names are looked up: the files it reads as tables are opened in between.
 [<Sealed>]
-type internal SqlStatementText(text: string, query: Kaminari.Samidare.Sql.SqlQuery, copy: Kaminari.Samidare.Sql.SqlCopy option, files: Kaminari.Samidare.Sql.SqlFiles list) =
+type internal SqlStatementText(text: string, query: Kaminari.Samidare.Sql.SqlQuery option, statement: Kaminari.Samidare.Sql.SqlStatement option, files: Kaminari.Samidare.Sql.SqlFiles list) =
     member _.Text = text
+    /// The rows it reads: of a query, of COPY.
     member _.Query = query
-    member _.Copy = copy
+    /// What it runs; None: it is a query.
+    member _.Statement = statement
+    /// Whether it changes the functions of the catalog (SqlFrontend.Define), and reads and writes no rows.
+    member _.Defines = query.IsNone
     member val Files = files |> List.map (fun f -> SqlFilesText(f, text)) |> Array.ofList
 
 /// A `COPY ... TO` read (SqlFrontend.Copy): the rows, the path, and the options, whose meaning is the writer's.
@@ -768,24 +772,30 @@ type SqlFrontend =
         let struct (optimized, inOrder) = QueryPlans.optimize false backend sql.Sources sql.Plan
         struct (optimized, sql.Sources, inOrder))
 
-    /// Reads the text of a query, or of a `COPY ... TO`: its names are not looked up yet. Its `@name`s are `parameters`, found ignoring case, and `holes` the
+    /// Reads the text of a query, or of a statement that is run, `COPY ... TO`, `CREATE FUNCTION` or `DROP FUNCTION`: its names are not looked up yet. Its `@name`s are `parameters`, found ignoring case, and `holes` the
     /// places of an interpolated text with the values they stand for. Fails with SqlException where the text is no such statement, or names a parameter not
     /// given, and with ArgumentException for a parameter the text does not name, one given twice, or a value of a type SQL has none for.
     static member internal Read
-        (text: string, isCopy: bool, holes: Kaminari.Samidare.Sql.SqlHole array, parameters: System.Collections.Generic.IReadOnlyList<struct (string * obj)>) : SqlStatementText =
+        (text: string, isRun: bool, holes: Kaminari.Samidare.Sql.SqlHole array, parameters: System.Collections.Generic.IReadOnlyList<struct (string * obj)>) : SqlStatementText =
         Depth.guarded (fun () ->
-            if isCopy then
-                let copy, files = Kaminari.Samidare.Sql.SqlParameters.parseCopy text holes parameters
-                SqlStatementText(text, copy.Query, Some copy, files)
+            if isRun then
+                let statement, files = Kaminari.Samidare.Sql.SqlParameters.parseStatement text holes parameters
+                SqlStatementText(text, (match statement with Kaminari.Samidare.Sql.SqlStatement.Copy copy -> Some copy.Query | _ -> None), Some statement, files)
             else
                 let query, files = Kaminari.Samidare.Sql.SqlParameters.parse text holes parameters
-                SqlStatementText(text, query, None, files))
+                SqlStatementText(text, Some query, None, files))
 
     /// The rows of a `COPY ... TO`, where they go and the options written; otherwise as `Table`.
     static member internal Copy
         (catalog: Kaminari.Samidare.Sql.ISqlCatalog, backend: IQueryBackend, statement: SqlStatementText, files: ILogicalTableSource array,
          listTable: System.Func<System.Array, ILogicalTableSource>) : SqlCopyStatement =
-        SqlCopyStatement(SqlFrontend.Table(catalog, backend, statement, files, listTable), statement.Copy.Value, statement.Text)
+        match statement.Statement with
+        | Some(Kaminari.Samidare.Sql.SqlStatement.Copy copy) -> SqlCopyStatement(SqlFrontend.Table(catalog, backend, statement, files, listTable), copy, statement.Text)
+        | _ -> invalidOp "[Samidare Bug] The statement is no COPY."
+
+    /// Runs a statement that changes the functions of the catalog. Fails with SqlException where it cannot, and changes nothing then.
+    static member internal Define(catalog: Kaminari.Samidare.Sql.SqlCatalog, statement: SqlStatementText) : unit =
+        Depth.guarded (fun () -> Kaminari.Samidare.Sql.SqlDefinedFunctions.run catalog statement.Text statement.Statement.Value)
 
     /// A SQL query over the catalog's tables as a table of its rows: its names and types resolved, not optimized. `files` are the statement's, opened, in
     /// their order. `listTable` makes a table of one column of many values given as a list (an array of string, int, int64 or DateOnly, or of their nullable
@@ -804,7 +814,7 @@ type SqlFrontend =
         Depth.guarded (fun () ->
         use _schemas = PlanSchemaCache.Enter()
         let sql =
-            statement.Query
+            statement.Query.Value
             |> Kaminari.Samidare.Sql.SqlQueries.translateParsed catalog backend.SupportsAssertions backend.RunsWindowFrames marker tableOf (QueryPlans.optimizeRows false backend) opened statement.Text
         PlannedTables.table "query" { Fields = sql.Columns |> List.map (fun (name, t) -> { Name = name; DataType = t; Nullable = true }) } sql.Plan sql.Sources)
 
