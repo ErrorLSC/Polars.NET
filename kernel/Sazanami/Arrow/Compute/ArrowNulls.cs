@@ -1,5 +1,6 @@
 using Apache.Arrow;
 using Kaminari.Sazanami.Arrow.Interop;
+using Kaminari.Sazanami.Data.Mapping;
 using Kaminari.Sazanami.Filters;
 
 namespace Kaminari.Sazanami.Arrow.Compute;
@@ -9,6 +10,18 @@ internal static unsafe class ArrowNulls
 {
     /// <summary>Whether some value of <paramref name="array"/> may be null: one is, or it is a dictionary's one of whose entries is (which an index that is there may name).</summary>
     public static bool MayHold(IArrowArray array) => array.NullCount != 0 || array is DictionaryArray dictionary && MayHold(dictionary.Dictionary);
+
+    /// <summary>How many values of <paramref name="array"/> are null, those of a dictionary's that name a null entry of it included.</summary>
+    public static long Count(IArrowArray array)
+    {
+        if (array is not DictionaryArray dictionary || !MayHold(dictionary.Dictionary)) return array.NullCount;
+        long nulls = 0;
+        for (int i = 0; i < array.Length; i++)
+        {
+            if (dictionary.Indices.GetInt64Value(i) is not { } entry || dictionary.Dictionary.IsNull((int)entry)) nulls++;
+        }
+        return nulls;
+    }
 
     /// <summary>
     /// <paramref name="value"/> (a field below structs) with a null wherever one of its <paramref name="ancestors"/> is

@@ -2,6 +2,7 @@ using System.Runtime.InteropServices;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.TypeSystem;
+using Kaminari.Sazanami.Display;
 using Kaminari.Sazanami.Text;
 
 namespace Kaminari.Sazanami.Data.Mapping;
@@ -14,66 +15,8 @@ public static partial class ArrowExtensions
     // ==========================================
     // 1. FormatValue
     // ==========================================
-    /// <summary>
-    /// Deal with Other Formats
-    /// </summary>
-    /// <param name="array"></param>
-    /// <param name="index"></param>
-    /// <returns></returns>
-    public static string FormatValue(this IArrowArray array, int index)
-    {
-        if (array.IsNull(index)) return "null";
-
-        return array switch
-        {
-            // Basic types
-            Int8Array arr => arr.GetValue(index).ToString()!,
-            Int16Array arr => arr.GetValue(index).ToString()!,
-            Int32Array arr => arr.GetValue(index).ToString()!,
-            Int64Array arr => arr.GetValue(index).ToString()!,
-            UInt8Array arr => arr.GetValue(index).ToString()!,
-            UInt16Array arr => arr.GetValue(index).ToString()!,
-            UInt32Array arr => arr.GetValue(index).ToString()!,
-            UInt64Array arr => arr.GetValue(index).ToString()!,
-            HalfFloatArray arr => arr.GetValue(index).ToString()!,
-            FloatArray arr => arr.GetValue(index).ToString()!,
-            DoubleArray arr => arr.GetValue(index).ToString()!,
-            Decimal32Array or Decimal64Array => array.GetDecimalValue(index).ToString()!,
-            Decimal128Array arr => arr.GetValue(index).ToString()!,
-            Decimal256Array arr => arr.GetValue(index).ToString()!,
-            DictionaryArray dictArr => $"\"{dictArr.GetStringValue(index)}\"",
-
-            // Int128Array arr  => arr.GetValue(index).ToString()!,
-            // UInt128Array arr  => arr.GetValue(index).ToString()!,
-
-            // Strings
-            StringArray sa => $"\"{sa.GetString(index)}\"",
-            LargeStringArray lsa => $"\"{lsa.GetString(index)}\"",
-            StringViewArray sva => $"\"{sva.GetString(index)}\"",
-
-            // Bool
-            BooleanArray arr => arr.GetValue(index).ToString()!.ToLower(),
-
-            // Binary
-            BinaryArray arr => FormatBinary(arr.GetBytes(index)),
-            LargeBinaryArray arr => FormatBinary(arr.GetBytes(index)),
-
-            // Datetime
-            Date32Array arr => FormatDate32(arr, index),
-            TimestampArray arr => FormatTimestamp(arr, index),
-            Time32Array arr => FormatTime32(arr, index),
-            Time64Array arr => FormatTime64(arr, index),
-            DurationArray arr => FormatDuration(arr, index),
-
-            // nested types
-            ListArray arr => FormatList(arr, index),
-            LargeListArray arr => FormatLargeList(arr, index),
-            FixedSizeListArray arr => FormatFixedSizeList(arr, index),
-            StructArray arr => FormatStruct(arr, index),
-
-            _ => $"<{array.GetType().Name}>"
-        };
-    }
+    /// <summary>A value as text, a null as <c>null</c> and texts quoted; a long one is cut.</summary>
+    public static string FormatValue(this IArrowArray array, int index) => ValueText.Of(array, index);
 
     // --- Helpers ---
     /// <summary>
@@ -190,123 +133,6 @@ public static partial class ArrowExtensions
         // Get Dictionary (Values)
         var values = dictArr.Dictionary;
         return values.GetStringValue((int)key.Value);
-    }
-    private static readonly char[] HexLookup = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f'];
-
-    private static string FormatBinary(ReadOnlySpan<byte> bytes)
-    {
-        if (bytes.IsEmpty) return "x''";
-
-        bool truncated = false;
-        ReadOnlySpan<byte> target = bytes;
-
-        if (bytes.Length > 20)
-        {
-            target = bytes[..20];
-            truncated = true;
-        }
-
-        char[] chars = new char[target.Length * 2];
-
-        for (int i = 0; i < target.Length; i++)
-        {
-            byte b = target[i];
-            chars[i * 2] = HexLookup[b >> 4];
-            chars[i * 2 + 1] = HexLookup[b & 0xF];
-        }
-
-        string hex = new(chars);
-        return truncated ? $"x'{hex}...'" : $"x'{hex}'";
-    }
-
-    private static string FormatDate32(Date32Array arr, int index)
-    {
-        int days = arr.GetValue(index) ?? 0;
-        return new DateTime(1970, 1, 1).AddDays(days).ToString("yyyy-MM-dd");
-    }
-
-    private static string FormatTimestamp(TimestampArray arr, int index)
-    {
-        long v = arr.GetValue(index) ?? 0;
-        var unit = (arr.Data.DataType as TimestampType)?.Unit;
-        long ticks = unit switch
-        {
-            TimeUnit.Nanosecond => EpochUnits.TicksOfNanos(v),
-            TimeUnit.Microsecond => v * 10L,
-            TimeUnit.Millisecond => v * 10000L,
-            TimeUnit.Second => v * 10000000L,
-            _ => v
-        };
-        try { return DateTime.UnixEpoch.AddTicks(ticks).ToString("yyyy-MM-dd HH:mm:ss.ffffff"); }
-        catch { return v.ToString(); }
-    }
-
-    private static string FormatTime32(Time32Array arr, int index)
-    {
-        int v = arr.GetValue(index) ?? 0;
-        var unit = (arr.Data.DataType as Time32Type)?.Unit;
-        var span = unit switch { TimeUnit.Millisecond => TimeSpan.FromMilliseconds(v), _ => TimeSpan.FromSeconds(v) };
-        return span.ToString();
-    }
-
-    private static string FormatTime64(Time64Array arr, int index)
-    {
-        long v = arr.GetValue(index) ?? 0;
-        var unit = (arr.Data.DataType as Time64Type)?.Unit;
-        long ticks = unit switch { TimeUnit.Nanosecond => v / 100L, _ => v * 10L };
-        return TimeSpan.FromTicks(ticks).ToString();
-    }
-
-    private static string FormatDuration(DurationArray arr, int index)
-    {
-        long v = arr.GetValue(index) ?? 0;
-        var unit = (arr.Data.DataType as DurationType)?.Unit;
-        string suffix = unit switch
-        {
-            TimeUnit.Nanosecond => "ns",
-            TimeUnit.Microsecond => "us",
-            TimeUnit.Millisecond => "ms",
-            TimeUnit.Second => "s",
-            _ => ""
-        };
-        return $"{v}{suffix}";
-    }
-
-    private static string FormatList(ListArray arr, int index)
-    {
-        int start = arr.ValueOffsets[index];
-        int end = arr.ValueOffsets[index + 1];
-        var items = Enumerable.Range(start, end - start).Select(arr.Values.FormatValue);
-        return $"[{string.Join(", ", items)}]";
-    }
-
-    private static string FormatLargeList(LargeListArray arr, int index)
-    {
-        int start = (int)arr.ValueOffsets[index];
-        int end = (int)arr.ValueOffsets[index + 1];
-        var items = Enumerable.Range(start, end - start).Select(arr.Values.FormatValue);
-        return $"[{string.Join(", ", items)}]";
-    }
-    private static string FormatFixedSizeList(FixedSizeListArray arr, int index)
-    {
-        var type = (FixedSizeListType)arr.Data.DataType;
-        int width = type.ListSize;
-
-        int start = index * width;
-        int count = width;
-
-        var items = Enumerable.Range(start, count)
-            .Select(arr.Values.FormatValue);
-
-        return $"[{string.Join(", ", items)}]";
-    }
-    private static string FormatStruct(StructArray arr, int index)
-    {
-        var structType = arr.Data.DataType as StructType;
-        if (structType == null) return "{}";
-        var fields = structType.Fields.Select((field, i) =>
-            $"{field.Name}: {arr.Fields[i].FormatValue(index)}");
-        return $"{{{string.Join(", ", fields)}}}";
     }
 
     // ==========================================
