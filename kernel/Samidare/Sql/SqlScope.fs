@@ -200,6 +200,20 @@ module internal SqlNames =
             | SqlResolution.Found _ as found -> found
             | _ -> unknown
 
+    /// The columns of the table a name alone names, innermost first, where nothing else has it: its row.
+    let rec rowOf (scope: SqlScope) (name: SqlIdentifier) : SqlRelation option =
+        match scope.Relations |> List.filter (fun r -> not r.IsItem && r.Name |> Option.exists (fun n -> matches name n.Text)), scope.Outer with
+        | [ relation ], _ -> Some relation
+        | [], Some(parent, _) -> rowOf parent name
+        | _ -> None
+
+    /// The one of `fields` a member called `name` is read from: of its name, else but for case, else but for underscores.
+    let fieldFor (name: string) (fields: string list) : string option =
+        let one (isIt: string -> bool) = match fields |> List.filter isIt with [ found ] -> Some found | _ -> None
+        one ((=) name)
+        |> Option.orElseWith (fun () -> one (fun n -> String.Equals(n, name, StringComparison.OrdinalIgnoreCase)))
+        |> Option.orElseWith (fun () -> one (fun n -> Kaminari.Sazanami.Arrow.TypeSystem.ArrowNames.AreAlike(n, name)))
+
     /// The edit distance of two names, ignoring case.
     let distance (a: string) (b: string) =
         let a, b = a.ToUpperInvariant(), b.ToUpperInvariant()

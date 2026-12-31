@@ -1218,7 +1218,7 @@ module internal SqlExpressions =
             | Some(_, grouped) -> grouped
             | None ->
                 match e.Kind with
-                | SqlExprKind.Column name when not (isOuter binder name || isItem binder name) -> notGrouped binder e.Span name
+                | SqlExprKind.Column name when not (isOuter binder name || isItem binder name) && (rowFields binder e).IsNone -> notGrouped binder e.Span name
                 | _ -> bindNode binder e
         | _ -> bindNode binder e
 
@@ -1282,7 +1282,21 @@ module internal SqlExpressions =
             { sub with Plan = LogicalPlanOps.mapOuterColumns sub.Scope replace sub.Plan }
         | SqlAggregates.Refused _ -> sub
 
+    /// The columns of the row an expression is, the name of a table alone, `list(s)` of `FROM sales s`; None for another. (A column of the name comes first.)
+    and private rowFields (binder: SqlBinder) (e: SqlExpr) : (SqlIdentifier * SqlExpr) list option =
+        match e.Kind with
+        | SqlExprKind.Column [ name ] when (SqlNames.resolve binder.Scope [ name ]).IsNotFound && not (isClock [ name ]) ->
+            SqlNames.rowOf binder.Scope name
+            |> Option.map (fun row ->
+                [ for c in row.Columns do
+                      let field = { Text = c.Name; Quoted = true; Span = e.Span }
+                      field, { e with Kind = SqlExprKind.Column [ { row.Name.Value with Quoted = true; Span = e.Span }; field ] } ])
+        | _ -> None
+
     and private bindNode (binder: SqlBinder) (e: SqlExpr) : SqlValue =
+        match rowFields binder e with
+        | Some fields -> bindNode binder { e with Kind = SqlExprKind.StructLiteral fields }
+        | None ->
         let span = e.Span
         let row (e: SqlExpr) = match e.Kind with SqlExprKind.Row items -> Some items | _ -> None
         /// The items of two rows that are compared, side by side.
@@ -3618,7 +3632,29 @@ module internal SqlExpressions =
     and private catalogFunction (binder: SqlBinder) (span: SqlSpan) (name: string) (called: SqlFunction) (arguments: SqlExpr list) : SqlValue =
         if arguments.Length <> called.Parameters.Length then
             fail binder span $"{name}() takes {called.Parameters.Length} argument(s), not {arguments.Length}" None
+        // A list of the group's rows, `list(s)`, or of objects made there, as one of just what the parameter's objects have, by their names: no more of a row is held.
+        let trimmed (parameter: SqlFunctionParameter) (argument: SqlExpr) =
+            match argument.Kind, SqlTypes.classify parameter.Type with
+            | SqlExprKind.Function({ Arguments = [ item ]; Distinct = false } as call), SqlTypeClass.List t when (match functionName call with Some("list" | "array_agg") -> true | _ -> false) ->
+                let isRow, fields =
+                    match rowFields { binder with Aggregates = SqlAggregates.Refused "" } item, item.Kind with
+                    | Some row, _ -> true, row
+                    | None, SqlExprKind.StructLiteral fields -> false, fields
+                    | _ -> false, []
+                match fields, SqlTypes.classify t with
+                | _ :: _, SqlTypeClass.Struct members when isRow || fields.Length = members.Length ->
+                    let read =
+                        members
+                        |> List.choose (fun (name, _) ->
+                            SqlNames.fieldFor name (fields |> List.map (fun (f, _) -> f.Text))
+                            |> Option.map (fun found -> let f, e = fields |> List.find (fun (f, _) -> f.Text = found) in { f with Text = name; Quoted = true }, e))
+                    // (One that lacks a member is told of as it is written.)
+                    if read.Length < members.Length then argument
+                    else { argument with Kind = SqlExprKind.Function { call with Arguments = [ { item with Kind = SqlExprKind.StructLiteral read } ] } }
+                | _ -> argument
+            | _ -> argument
         let given (i: int) (parameter: SqlFunctionParameter) (argument: SqlExpr) =
+            let argument = trimmed parameter argument
             givenTo binder argument.Span $"argument {i + 1} of {name}()" parameter.Names parameter.Type
                 (if isUntyped argument && (SqlTypes.classify parameter.Type).IsList then typedAs (fun _ _ -> bind binder argument) parameter.Type argument else bind binder argument)
         value (called.Call(List.mapi2 given called.Parameters arguments)) called.Result
@@ -3640,17 +3676,11 @@ module internal SqlExpressions =
             | list, ScalarExpr.Column "" -> list
             | list, each -> ScalarExpr.Function(ScalarFunction.ListEval, [ list; each ], LogicalType.ListOf item)
         | SqlTypeClass.Struct own, SqlTypeClass.Struct fields ->
-            // The field a member is read from: of its name, else but for case, else but for underscores.
-            let find (name: string) =
-                let one (isIt: string -> bool) = match own |> List.filter (fst >> isIt) with [ found ] -> Some found | _ -> None
-                one ((=) name)
-                |> Option.orElseWith (fun () -> one (fun n -> String.Equals(n, name, StringComparison.OrdinalIgnoreCase)))
-                |> Option.orElseWith (fun () -> one (fun n -> Kaminari.Sazanami.Arrow.TypeSystem.ArrowNames.AreAlike(n, name)))
             let found =
                 fields
                 |> List.map (fun (name, _) ->
-                    match find name with
-                    | Some(field, _) -> field
+                    match SqlNames.fieldFor name (List.map fst own) with
+                    | Some field -> field
                     | None ->
                         let written = fields |> List.map (fun (n, _) -> $"'{n}': ...") |> String.concat ", "
                         fail binder span $"{sentence} has no field {name}" (Some $"It is made of its members: {{{written}}}."))

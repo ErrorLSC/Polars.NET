@@ -55,6 +55,34 @@ public sealed class SqlCatalogTests : IDisposable
         Assert.InRange(System.Diagnostics.Stopwatch.GetElapsedTime(begun).TotalSeconds, 0, 10);
     }
 
+    /// <summary>A table's name alone is its row, a struct of its columns, as DuckDB has it; a column of the name comes first.</summary>
+    [Fact]
+    public void ATablesName_IsItsRow()
+    {
+        SqlCatalog catalog = new();
+        catalog.Add("a", catalog.Query("SELECT * FROM (VALUES (1, 'x'), (2, 'y'), (2, 'z')) t(id, \"Name\")"));
+        catalog.Add("b", catalog.Query("SELECT * FROM (VALUES (1, 10), (3, 30)) t(id, v)"));
+        catalog.Add("w", catalog.Query("SELECT 5 AS w, 6 AS z"));
+        Assert.Equal(["[2, \"z\"]", "[2, \"y\"]", "[1, \"x\"]"], Texts("SELECT a FROM a ORDER BY a DESC"));
+        Assert.Equal(["[1, 10]", "[null, null]", "[null, null]"], Texts("SELECT b FROM a LEFT JOIN b ON a.id = b.id WHERE b IS NOT NULL ORDER BY a.id, \"Name\""));
+        Assert.Equal([(1, "x")], catalog.Query("SELECT q.r.k, q.r.\"Name\" FROM (SELECT X AS r FROM a x(k) LIMIT 1) q").ToList<(int, string)>());
+        Assert.Equal([5], catalog.Query("SELECT w FROM w").ToList<int>());
+        Assert.Equal([3], catalog.Query("SELECT count(DISTINCT a) FROM a").ToList<long>());
+        Assert.Equal([1, 1, 1], catalog.Query("SELECT count(*) FROM a GROUP BY a ORDER BY a").ToList<long>());
+        Assert.Equal([3, 1], catalog.Query("SELECT len(list(b)) FROM a LEFT JOIN b ON a.id = b.id UNION ALL SELECT count(*) FROM a WHERE a = {'id': 1, 'Name': 'x'} ORDER BY 1 DESC").ToList<long>());
+        Assert.Equal([10, null, null], catalog.Query("SELECT (SELECT max(b.v) FROM b WHERE b.id = a.id AND a IS NOT NULL) FROM a ORDER BY a.id, \"Name\"").ToList<int?>());
+        Assert.Equal("The column a.Name must appear in GROUP BY or be used in an aggregate function", Assert.Throws<SqlException>(() => catalog.Query("SELECT id, a FROM a GROUP BY id")).Reason);
+        Assert.Equal("Unknown column b", Assert.Throws<SqlException>(() => catalog.Query("SELECT b FROM a SEMI JOIN b USING (id)")).Reason);
+
+        List<string> Texts(string sql)
+        {
+            using DbDataReader reader = catalog.Query(sql).ToDataReader();
+            List<string> texts = [];
+            while (reader.Read()) texts.Add(ShapeText.Of((object?[])[reader.GetValue(0)], true)[0]);
+            return texts;
+        }
+    }
+
     [Theory]
     [InlineData("parquet")]
     [InlineData("csv")]

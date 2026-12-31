@@ -136,6 +136,16 @@ public sealed class SqlFunctionTests
         Assert.Equal([null], catalog.Query("SELECT weeks(list({'step': Stock, 'quantity': 1}), 5) FROM items").ToList<double?>());
     }
 
+    /// <summary>Of the rows of a table given as objects only the members' columns are read: another, which would fail, is not worked out.</summary>
+    [Fact]
+    public void OfRowsGiven_TheMembersAloneAreRead()
+    {
+        SqlCatalog catalog = SqlFunctions.Catalog();
+        catalog.Add("wide", catalog.Query("SELECT Id AS step, Price AS quantity, per_unit(Price, 0) AS broken FROM items"));
+        Assert.Equal([Several.Weeks([.. Items.Select(static x => new Week(x.Id, x.Price))], 3000)], catalog.Query("SELECT weeks(list(w ORDER BY step), 3000) FROM wide w").ToList<double>());
+        Assert.Throws<InvalidOperationException>(() => catalog.Query("SELECT len(list(w)) FROM wide w WHERE w IS NOT NULL").ToList<long>());
+    }
+
     /// <summary>In a query given to LINQ, and with parameters.</summary>
     [Fact]
     public void AQueryWithOne_GoesOnInLinq()
