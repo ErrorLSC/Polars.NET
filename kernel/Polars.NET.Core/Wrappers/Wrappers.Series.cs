@@ -1127,6 +1127,8 @@ public readonly partial struct PolarsWrapper
             throw new OverflowException($"Decimal scale {scale} exceeds the maximum supported .NET decimal scale (28).");
         }
 
+        if (Kaminari.Sazanami.Data.Building.DecimalScaling.IsOfNet(precision, scale)) return Kaminari.Sazanami.Data.Building.DecimalScaling.UnscaleOfNet(val);
+
         // 2. Digits beyond a decimal's 96 bits: the fraction keeps those that fit, rounded as .NET rounds a decimal result.
         return Kaminari.Sazanami.Data.Building.DecimalScaling.TryUnscale(val, scale, out decimal value)
             ? value

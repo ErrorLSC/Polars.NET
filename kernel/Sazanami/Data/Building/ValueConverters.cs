@@ -121,6 +121,70 @@ internal static class DecimalScaling
         return TryUnscale(unscaled, scale, out decimal fitted) ? fitted : throw TooLarge();
     }
 
+    /// <summary>
+    /// Whether a decimal column is one of .NET's decimals as rows in memory have it: 18 places because a <see cref="decimal"/> does not say how many it has. Any other type says the
+    /// places that were declared, or worked out.
+    /// </summary>
+    public static bool IsOfNet(int precision, int scale) => precision == 38 && scale == 18;
+
+    /// <summary>
+    /// A value of a column of .NET's decimals (<see cref="IsOfNet"/>) without the zeros at its end: 77.28, not 77.280000000000000000. How many the decimal had when it was written is not known.
+    /// </summary>
+    /// <remarks>
+    /// A number is a multiple of 10^k where its product with the inverse of 5^k (modulo 2^128, or 2^64), turned right by k bits, is no more than the largest multiple's; the
+    /// product then is the quotient (Lemire, Kaser, Kurz: Faster remainder by direct computation). No division is made.
+    /// </remarks>
+    public static decimal UnscaleOfNet(Int128 unscaled)
+    {
+        const int Places = 18;
+        // (An odd number ends in no zero.)
+        if (((ulong)unscaled & 1) != 0) return Unscale(unscaled, Places);
+        if (unscaled == 0) return 0;
+        bool isNegative = unscaled < 0;
+        UInt128 all = isNegative ? unchecked((UInt128)(-unscaled)) : (UInt128)unscaled;
+        int scale = Places;
+        // Eight at first, which nearly every value written by hand has, and which leave 64 bits of all below 184 thousand million.
+        if (all > ulong.MaxValue && Take(ref all, new(0xf36b7213ee9f5a78, 0xc767074b22e90e21), 8)) scale -= 8;
+        if (all > ulong.MaxValue)
+        {
+            if (scale >= 8 && Take(ref all, new(0xf36b7213ee9f5a78, 0xc767074b22e90e21), 8)) scale -= 8;
+            if (scale >= 4 && Take(ref all, new(0x495182a9930be0de, 0xd288ce703afb7e91), 4)) scale -= 4;
+            if (scale >= 2 && Take(ref all, new(0x28f5c28f5c28f5c2, 0x8f5c28f5c28f5c29), 2)) scale -= 2;
+            if (scale >= 1 && Take(ref all, new(0xcccccccccccccccc, 0xcccccccccccccccd), 1)) scale -= 1;
+            return Unscale(isNegative ? -(Int128)all : (Int128)all, scale);
+        }
+        ulong low = (ulong)all;
+        if (scale >= 8 && TakeLow(ref low, 0xc767074b22e90e21, 8)) scale -= 8;
+        if (scale >= 8 && TakeLow(ref low, 0xc767074b22e90e21, 8)) scale -= 8;
+        if (scale >= 4 && TakeLow(ref low, 0xd288ce703afb7e91, 4)) scale -= 4;
+        if (scale >= 2 && TakeLow(ref low, 0x8f5c28f5c28f5c29, 2)) scale -= 2;
+        if (scale >= 1 && TakeLow(ref low, 0xcccccccccccccccd, 1)) scale -= 1;
+        return new((int)low, (int)(low >> 32), 0, isNegative, (byte)scale);
+
+        static bool Take(ref UInt128 value, UInt128 inverse, int zeros)
+        {
+            UInt128 quotient = UInt128.RotateRight(unchecked(value * inverse), zeros);
+            if (quotient > zeros switch
+            {
+                8 => new(0x2af31dc461, 0x1873bf3f70834acd),
+                4 => new(0x68db8bac710cb, 0x295e9e1b089a0275),
+                2 => new(0x28f5c28f5c28f5c, 0x28f5c28f5c28f5c2),
+                _ => new UInt128(0x1999999999999999, 0x9999999999999999),
+            }) return false;
+            value = quotient;
+            return true;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        static bool TakeLow(ref ulong value, ulong inverse, int zeros)
+        {
+            ulong quotient = BitOperations.RotateRight(unchecked(value * inverse), zeros);
+            if (quotient > zeros switch { 8 => ulong.MaxValue / 100_000_000, 4 => ulong.MaxValue / 10_000, 2 => ulong.MaxValue / 100, _ => ulong.MaxValue / 10 }) return false;
+            value = quotient;
+            return true;
+        }
+    }
+
     private static OverflowException TooLarge() => new("A decimal exceeds the 96-bit capacity of .NET's decimal.");
 
     private static readonly UInt128 DecimalMantissaLimit = ((UInt128)1 << 96) - 1;

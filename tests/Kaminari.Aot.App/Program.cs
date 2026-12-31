@@ -155,8 +155,8 @@ void QueriesWritten()
             "xlsx" => Query.ScanExcel<Said>(path),
             _ => Query.ScanAvro<Said>(path),
         };
-        Same($"{new Said(2, Side.Buy, key, 0, null)} {new Said(1, Side.Sell, key, 3.25m, "text")}".Replace("3.25", "3.250000000000000000").Replace("Fee = 0,", "Fee = 0.000000000000000000,"),
-            string.Join(' ', read.ToList().Select(static s => s with { Fee = s.Fee + 0.000000000000000000m })));
+        Same($"{new Said(2, Side.Buy, key, 0, null)} {new Said(1, Side.Sell, key, 3.25m, "text")}",
+            string.Join(' ', read));
     }
     string written = Path.Combine(directory, "written");
     trades.AsQuery().Select(static t => new Tagged(t.Note, t.Id)).WriteJson(written);

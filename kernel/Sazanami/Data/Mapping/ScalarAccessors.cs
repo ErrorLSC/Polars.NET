@@ -119,6 +119,7 @@ internal sealed unsafe class DecimalAccessor : TypedColumnAccessor<decimal>,
     private long* _ptr64;
     private int _scale;
     private int _precision;
+    private bool _isOfNet; // 18 places nobody declared: read without the zeros at their end
 
     public override Type TargetType => typeof(decimal);
     public override bool UsesFastNullBitmap => true;
@@ -127,6 +128,7 @@ internal sealed unsafe class DecimalAccessor : TypedColumnAccessor<decimal>,
     {
         _ptr32 = null;
         _ptr64 = null;
+        _isOfNet = false;
         if (array is Decimal32Array or Decimal64Array)
         {
             _array128 = null;
@@ -145,6 +147,7 @@ internal sealed unsafe class DecimalAccessor : TypedColumnAccessor<decimal>,
             _ptr128 = _scale is >= 0 and <= MaxDotNetDecimalScale
                 ? BindPrimitiveBuffer<Int128>(d128)
                 : null;
+            _isOfNet = _ptr128 != null && Building.DecimalScaling.IsOfNet(_precision, _scale);
             if (_ptr128 == null) BindNullBitmap(d128);
         }
         else if (array is Decimal256Array d256)
@@ -166,7 +169,10 @@ internal sealed unsafe class DecimalAccessor : TypedColumnAccessor<decimal>,
     public override bool IsNull(int index) => IsNullFast(index);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public override decimal GetTypedValue(int index)
+    public override decimal GetTypedValue(int index) => _isOfNet ? Building.DecimalScaling.UnscaleOfNet(_ptr128[index]) : WithPlaces(index);
+
+    // The value with all of the column's places.
+    private decimal WithPlaces(int index)
     {
         if (_ptr128 != null)
         {
@@ -183,16 +189,16 @@ internal sealed unsafe class DecimalAccessor : TypedColumnAccessor<decimal>,
         return _array256!.GetValue(index)!.Value;
     }
 
-    double ITypedAccessor<double>.GetTypedValue(int index) => (double)GetTypedValue(index);
-    float ITypedAccessor<float>.GetTypedValue(int index) => (float)GetTypedValue(index);
-    long ITypedAccessor<long>.GetTypedValue(int index) => (long)GetTypedValue(index);
-    int ITypedAccessor<int>.GetTypedValue(int index) => (int)GetTypedValue(index);
+    double ITypedAccessor<double>.GetTypedValue(int index) => (double)WithPlaces(index);
+    float ITypedAccessor<float>.GetTypedValue(int index) => (float)WithPlaces(index);
+    long ITypedAccessor<long>.GetTypedValue(int index) => (long)WithPlaces(index);
+    int ITypedAccessor<int>.GetTypedValue(int index) => (int)WithPlaces(index);
 
     decimal? ITypedAccessor<decimal?>.GetTypedValue(int index) => IsNullFast(index) ? null : GetTypedValue(index);
-    double? ITypedAccessor<double?>.GetTypedValue(int index) => IsNullFast(index) ? null : (double)GetTypedValue(index);
-    float? ITypedAccessor<float?>.GetTypedValue(int index) => IsNullFast(index) ? null : (float)GetTypedValue(index);
-    long? ITypedAccessor<long?>.GetTypedValue(int index) => IsNullFast(index) ? null : (long)GetTypedValue(index);
-    int? ITypedAccessor<int?>.GetTypedValue(int index) => IsNullFast(index) ? null : (int)GetTypedValue(index);
+    double? ITypedAccessor<double?>.GetTypedValue(int index) => IsNullFast(index) ? null : (double)WithPlaces(index);
+    float? ITypedAccessor<float?>.GetTypedValue(int index) => IsNullFast(index) ? null : (float)WithPlaces(index);
+    long? ITypedAccessor<long?>.GetTypedValue(int index) => IsNullFast(index) ? null : (long)WithPlaces(index);
+    int? ITypedAccessor<int?>.GetTypedValue(int index) => IsNullFast(index) ? null : (int)WithPlaces(index);
 }
 
 internal sealed unsafe class DictionaryAccessor : TypedColumnAccessor<string>,

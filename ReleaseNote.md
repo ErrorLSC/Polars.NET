@@ -31,6 +31,7 @@
 
 ### Changed
 
+* A `decimal` of a `Decimal(38, 18)` column, as the decimals of rows in memory have it, is read without the zeros at its end: `77.28`, not `77.280000000000000000`. The value is the same, its text is not. Columns that declare other places are read with all of them, as before (`77.50` of a `Decimal(10, 2)`).
 * Rows with lists are read faster, marked or not: a `List<T>` of two records takes about half the time and a fifth less memory.
 
 ### Fixed

@@ -1,7 +1,9 @@
 using System.Runtime.InteropServices;
 using Apache.Arrow;
 using Apache.Arrow.Types;
+using Kaminari.Sazanami.Arrow.Compute;
 using Kaminari.Sazanami.Arrow.TypeSystem;
+using Kaminari.Sazanami.Data.Building;
 using Kaminari.Sazanami.Display;
 using Kaminari.Sazanami.Text;
 
@@ -104,6 +106,7 @@ public static partial class ArrowExtensions
             // Native decimals
             Decimal32Array d32 => Unscaled(MemoryMarshal.Read<int>(d32.ValueBuffer.Span[((d32.Offset + index) * sizeof(int))..]), ArrowTypes.DecimalParameters(d32.Data.DataType).Scale),
             Decimal64Array d64 => Unscaled(MemoryMarshal.Read<long>(d64.ValueBuffer.Span[((d64.Offset + index) * sizeof(long))..]), ArrowTypes.DecimalParameters(d64.Data.DataType).Scale),
+            Decimal128Array d128 when DecimalScaling.IsOfNet(d128.Precision, d128.Scale) => DecimalScaling.UnscaleOfNet(ArrowBytes.Unscaled(d128, index)),
             Decimal128Array d128 => d128.GetValue(index),
             Decimal256Array d256 => d256.GetValue(index),
 

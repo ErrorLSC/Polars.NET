@@ -52,6 +52,15 @@ public sealed class DataFrameTests
         }
     }
 
+    /// <summary>A column in memory has 18 places for every decimal: they are read without the zeros that adds, those of a column with places of its own with them.</summary>
+    [Fact]
+    public void Decimals_AreReadAsTheyWereWritten()
+    {
+        using DataFrame<decimal> prices = DataFrame.From([77.28m, -0.5m, 100m, 0m, 184_467_440_737.25m, 1.000000000000000001m]);
+        Assert.Equal(["77.28", "-0.5", "100", "0", "184467440737.25", "1.000000000000000001"], prices.ToList().Select(static p => p.ToString(System.Globalization.CultureInfo.InvariantCulture)));
+        Assert.Equal("77.50", prices.Sql("SELECT CAST(77.5 AS DECIMAL(10, 2))").ToList<decimal>()[0].ToString(System.Globalization.CultureInfo.InvariantCulture));
+    }
+
     /// <summary>More rows than a batch has, from an enumerable, which small batches of a query are put together to again.</summary>
     [Fact]
     public void RowsOfSeveralBatches_AreFoundByTheirPlace()

@@ -311,7 +311,7 @@ internal sealed unsafe class ScalarBuffer<T>(IArrowType type) : UserBuffer<T>
         Begin(length, scratch);
         void* to = Column.Native;
         if (typeof(T) == typeof(bool)) RowValues.Write(new ReadBit((ulong*)flat.Values), rows, new UserColumn<bool>(to));
-        else if (typeof(T) == typeof(decimal)) RowValues.Write(new ReadDecimal((Int128*)flat.Values, ((Decimal128Type)type).Scale), rows, new UserColumn<decimal>(to));
+        else if (typeof(T) == typeof(decimal)) RowValues.Write(new ReadDecimal((Int128*)flat.Values, ((Decimal128Type)type).Scale, DecimalScaling.IsOfNet(((Decimal128Type)type).Precision, ((Decimal128Type)type).Scale)), rows, new UserColumn<decimal>(to));
         else if (typeof(T) == typeof(DateOnly)) RowValues.Write(new ReadDate((int*)flat.Values), rows, new UserColumn<DateOnly>(to));
         else if (typeof(T) == typeof(char)) RowValues.Write(new ReadCharacter(flat), rows, new UserColumn<char>(to));
         else if (typeof(T) == typeof(Guid)) RowValues.Write(new ReadGuid(flat, ArrowTypes.IsUuid(type)), rows, new UserColumn<Guid>(to));
@@ -408,10 +408,10 @@ internal sealed unsafe class ScalarBuffer<T>(IArrowType type) : UserBuffer<T>
         public bool Invoke(int row) => (bits[row >> 6] >> (row & 63) & 1) != 0;
     }
 
-    private readonly struct ReadDecimal(Int128* values, int scale) : IRowValue<decimal>
+    private readonly struct ReadDecimal(Int128* values, int scale, bool isOfNet) : IRowValue<decimal>
     {
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public decimal Invoke(int row) => DecimalScaling.Unscale(values[row], scale);
+        public decimal Invoke(int row) => isOfNet ? DecimalScaling.UnscaleOfNet(values[row]) : DecimalScaling.Unscale(values[row], scale);
     }
 
     private readonly struct ReadDate(int* days) : IRowValue<DateOnly>

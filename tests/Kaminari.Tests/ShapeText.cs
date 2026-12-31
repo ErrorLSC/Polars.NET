@@ -28,7 +28,7 @@ internal static class ShapeText
         double number => number.ToString("R", CultureInfo.InvariantCulture),
         DateTime time => time.ToString("O", CultureInfo.InvariantCulture),
         DateOnly day => day.ToString("O", CultureInfo.InvariantCulture),
-        // The value, whatever its scale: a decimal comes back with the 18 places of its column (1.50 as 1.500000000000000000), equal to
+        // The value, whatever its scale: a decimal comes back without the zeros at its end (1.50 as 1.5), one worked out with those of its column, equal to
         // what went in. What a division gives has those 18 places too, where System.Decimal keeps 28 digits: compared to 15 places.
         decimal number => Math.Round(number, 15).ToString("0.############################", CultureInfo.InvariantCulture),
         IFormattable formattable => formattable.ToString(null, CultureInfo.InvariantCulture),
