@@ -229,6 +229,28 @@ module internal GroupingRewrites =
             with EagerAggregation.NotDecomposable ->
                 None)
 
+    /// Aggregates of a grouping that the node right above it does not read are left out: one that cannot be split would keep the others from it.
+    let private withoutUnread (plan: LogicalPlan) : LogicalPlan =
+        let reading (exprs: ScalarExpr list) (input: LogicalPlan) =
+            match input with
+            | LogicalPlan.GroupBy(rows, keys, aggs, having, maintainOrder) ->
+                let read = exprs |> List.map ScalarExprOps.collectColumns |> Set.unionMany
+                match aggs |> List.filter (fst >> read.Contains) with
+                | left when left.Length = aggs.Length -> input
+                | left -> LogicalPlan.GroupBy(rows, keys, left, having, maintainOrder)
+            | other -> other
+        plan
+        |> LogicalPlanOps.rewrite (function
+            | LogicalPlan.Project(input, columns) ->
+                match reading (List.map snd columns) input with
+                | same when obj.ReferenceEquals(same, input) -> None
+                | less -> Some(LogicalPlan.Project(less, columns))
+            | LogicalPlan.GroupBy(input, keys, aggs, having, maintainOrder) ->
+                match reading (keys @ List.map snd aggs @ Option.toList having) input with
+                | same when obj.ReferenceEquals(same, input) -> None
+                | less -> Some(LogicalPlan.GroupBy(less, keys, aggs, having, maintainOrder))
+            | _ -> None)
+
     /// For a backend that groups by partitions (IBackendCapabilities.CountsDistinctByGrouping): COUNT(DISTINCT u) as the rows of a grouping.
     let distinctsByGrouping (sources: SourceBinding array) (plan: LogicalPlan) : LogicalPlan =
         let estimates = JoinReordering.sourceEstimates sources
@@ -239,7 +261,7 @@ module internal GroupingRewrites =
             let schema = SchemaInference.inferPlanSchema input
             keys |> List.forall (fun key -> match SchemaInference.inferScalarType schema key with LogicalType.Arrow(:? FixedWidthType) -> true | _ -> false)
         let pays (input: LogicalPlan) (keys: ScalarExpr list) = areNumbers input keys || areFew input keys
-        plan
+        withoutUnread plan
         |> LogicalPlanOps.rewrite (function
             | LogicalPlan.GroupBy(input, keys, aggs, having, maintainOrder) when
                 (distinctArgument ((aggs |> List.map snd) @ Option.toList having)).IsSome && keys |> List.forall (outputName >> Option.isSome) && pays input (keys |> List.map stripAlias)
