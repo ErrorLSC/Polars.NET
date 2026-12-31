@@ -85,6 +85,14 @@ internal sealed class HeldRows : IDisposable
     /// <summary>A batch, the frame's own: to be read while the rows are held.</summary>
     public RecordBatch this[int batch] => _batches.All[batch];
 
+    /// <summary>How many rows have a null in the column at a place.</summary>
+    /// <exception cref="ObjectDisposedException">The frame was disposed.</exception>
+    public long NullCount(int column)
+    {
+        using IDisposable held = Hold();
+        return _batches.All.Sum(batch => ArrowNulls.Count(batch.Column(column)));
+    }
+
     /// <summary>The batches one after another, each a reference more to its memory, for the caller to dispose; the rows are held until the stream is disposed.</summary>
     /// <exception cref="ObjectDisposedException">The frame was disposed.</exception>
     public IBatchStream Read() => new Reader(this, Hold());

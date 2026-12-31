@@ -66,6 +66,21 @@ public sealed partial class Query
     /// <inheritdoc cref="ToDataFrame"/>
     public async Task<DataFrame> ToDataFrameAsync(CancellationToken cancellationToken = default) => await CollectAsync(async: true, cancellationToken).ConfigureAwait(false);
 
+    /// <summary>
+    /// Runs the query for its first rows, and writes them to the console as a table, below their columns' names and types: no more is read than they need. Where it is wider than the
+    /// console, long values are cut and columns in the middle left out.
+    /// </summary>
+    /// <param name="rows">How many rows to show at most.</param>
+    /// <exception cref="NotSupportedException">The engine does not run the query as a whole.</exception>
+    public void Show(int rows = FrameText.Rows)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(rows);
+        // (One more tells whether there are more.)
+        LogicalPlan plan = LogicalPlan.NewLimit(LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), _table.Schema), 0, (uint)rows + 1);
+        using DataFrame first = new Query(SqlFrontend.Table(_table.Name, plan, [SourceBinding.NewTable(_table)])).ToDataFrame();
+        Console.WriteLine(FrameText.Of(first.Rows, first.Schema, null, rows, FrameText.ConsoleWidth(), areFirst: true));
+    }
+
     private async ValueTask<DataFrame> CollectAsync(bool async, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();

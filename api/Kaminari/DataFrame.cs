@@ -60,6 +60,38 @@ public sealed class DataFrame : IDisposable
     /// <summary>How many columns there are.</summary>
     public int ColumnCount => Schema.Count;
 
+    /// <summary>How many rows have no value in a column.</summary>
+    /// <param name="name">The column's name, found as <see cref="TableSchema"/> finds it.</param>
+    /// <exception cref="KeyNotFoundException">There is no such column.</exception>
+    /// <exception cref="ObjectDisposedException">The frame was disposed.</exception>
+    public long NullCount(string name) => Rows.NullCount(Schema.IndexOf(name));
+
+    /// <summary>
+    /// Writes the rows to the console as a table: the first and the last of them, below their columns' names and types. Where it is wider than the console, long values are cut and
+    /// columns in the middle left out.
+    /// </summary>
+    /// <param name="rows">How many rows to show at most.</param>
+    /// <exception cref="ObjectDisposedException">The frame was disposed.</exception>
+    public void Show(int rows = FrameText.Rows) => Console.WriteLine(FrameText.Of(Rows, Schema, null, rows, FrameText.ConsoleWidth()));
+
+    /// <summary>The table <see cref="Show"/> writes, 120 characters wide at most, with 10 rows; of a disposed frame how large it was.</summary>
+    public override string ToString()
+    {
+        try
+        {
+            return ToString(FrameText.Rows);
+        }
+        catch (ObjectDisposedException)
+        {
+            return $"A disposed frame of {RowCount} rows and {ColumnCount} columns";
+        }
+    }
+
+    /// <summary>The table <see cref="Show"/> writes, 120 characters wide at most.</summary>
+    /// <param name="rows">How many rows to show at most.</param>
+    /// <exception cref="ObjectDisposedException">The frame was disposed.</exception>
+    public string ToString(int rows) => FrameText.Of(Rows, Schema, null, rows);
+
     /// <summary>
     /// The same rows as objects of <typeparamref name="T"/>, whose members find their columns as <see cref="Query.As{T}"/> says; columns no member names are left out. What the types
     /// have alike is shared, not copied.

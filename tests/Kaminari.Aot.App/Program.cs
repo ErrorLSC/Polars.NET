@@ -117,6 +117,7 @@ void Frames()
     Same((short)1, untyped.Column<short>("Id")[0]);
     Same("text", untyped.Column<Tagged>("tag")[0].Text);
     Same(typeof(decimal), TableSchema.From<Trade>()["fee"].Type);
+    Same("│    2 │             0.00 │ {text: null, Number: 2}          │", untyped.ToString().Split('\n')[5]);
 }
 
 // The columns are made of types a query alone names, and written and read in every format; files in order say so.

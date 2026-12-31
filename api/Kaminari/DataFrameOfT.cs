@@ -56,6 +56,38 @@ public sealed class DataFrame<T> : IQueryable<T>, IRootQuery, IDisposable
     /// <summary>How many columns there are.</summary>
     public int ColumnCount => Schema.Count;
 
+    /// <summary>How many rows have no value in a column.</summary>
+    /// <param name="name">The column's name, found as <see cref="TableSchema"/> finds it.</param>
+    /// <exception cref="KeyNotFoundException">There is no such column.</exception>
+    /// <exception cref="ObjectDisposedException">The frame was disposed.</exception>
+    public long NullCount(string name) => _rows.NullCount(Schema.IndexOf(name));
+
+    /// <summary>
+    /// Writes the rows to the console as a table: the first and the last of them, below their columns' names and types. Where it is wider than the console, long values are cut and
+    /// columns in the middle left out.
+    /// </summary>
+    /// <param name="rows">How many rows to show at most.</param>
+    /// <exception cref="ObjectDisposedException">The frame was disposed.</exception>
+    public void Show(int rows = FrameText.Rows) => Console.WriteLine(FrameText.Of(_rows, Schema, _nodes, rows, FrameText.ConsoleWidth()));
+
+    /// <summary>The table <see cref="Show"/> writes, 120 characters wide at most, with 10 rows; of a disposed frame how large it was.</summary>
+    public override string ToString()
+    {
+        try
+        {
+            return ToString(FrameText.Rows);
+        }
+        catch (ObjectDisposedException)
+        {
+            return $"A disposed frame of {RowCount} rows and {ColumnCount} columns";
+        }
+    }
+
+    /// <summary>The table <see cref="Show"/> writes, 120 characters wide at most.</summary>
+    /// <param name="rows">How many rows to show at most.</param>
+    /// <exception cref="ObjectDisposedException">The frame was disposed.</exception>
+    public string ToString(int rows) => FrameText.Of(_rows, Schema, _nodes, rows);
+
     /// <summary>A row by its place, from 0.</summary>
     /// <exception cref="ArgumentOutOfRangeException">There is no such row.</exception>
     /// <exception cref="ObjectDisposedException">The frame was disposed.</exception>
@@ -129,6 +161,9 @@ public sealed class DataFrame<T> : IQueryable<T>, IRootQuery, IDisposable
     IQueryProvider IQueryable.Provider => ((IQueryable)Query).Provider;
 
     ILogicalTableSource? IRootQuery.Root => Table;
+
+    /// <summary>The rows, the first of a query's, as a table for the console.</summary>
+    internal string FirstAsText(int most) => FrameText.Of(_rows, Schema, _nodes, most, FrameText.ConsoleWidth(), areFirst: true);
 
     /// <summary>Lets go of the rows. Queries that run read them to their end; those that begin later fail.</summary>
     public void Dispose()
