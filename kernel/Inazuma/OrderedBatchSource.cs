@@ -35,6 +35,10 @@ internal sealed class OrderedBatchSource(IBatchSource table, FSharpList<ColumnOr
 
     public long? ExactRows => table.ExactRows;
 
+    public IDisposable? Hold() => table.Hold();
+
+    public string? ValueName => table.ValueName;
+
     public IBatchStream Open(IReadOnlyList<int> columns) => table.Open(columns);
 
     // (An order the table says itself is not the one leaned on: it has nothing to check.)

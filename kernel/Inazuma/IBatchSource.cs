@@ -52,6 +52,15 @@ internal interface IBatchSource : ILogicalTableSource
     /// that order, or a grouping done as its rows come, then checks them too, as it reads them. A source that is trusted is never checked.
     /// </summary>
     bool ChecksOrder => false;
+
+    /// <summary>
+    /// Keeps the table's memory for a run of a query, from its start until what this gives is disposed, whoever lets go of the table meanwhile; null where there is nothing to keep.
+    /// </summary>
+    /// <exception cref="ObjectDisposedException">The table was let go of already.</exception>
+    IDisposable? Hold() => null;
+
+    /// <summary>The name its one column has for whoever reads the rows by name, where queries know it as another (<c>value</c>, of rows that are one value each); null where it has none but its own.</summary>
+    string? ValueName => null;
 }
 
 /// <summary>What a table makes of the order its rows are declared to come in (a file's footer, or its caller, says so).</summary>

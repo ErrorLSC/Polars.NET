@@ -15,8 +15,10 @@ internal sealed class CompiledQuery
 {
     private readonly Stage[] _stages;
     private readonly EngineOptions _options;
+    private readonly IBatchSource[] _tables;
 
-    private CompiledQuery(Stage[] stages, Schema schema, EngineOptions options, int[] leansOn, int merged, int grouped, int numbered) => (_stages, Schema, _options, LeansOn, Merged, Grouped, Numbered) = (stages, schema, options, leansOn, merged, grouped, numbered);
+    private CompiledQuery(Stage[] stages, Schema schema, EngineOptions options, IBatchSource[] tables, int[] leansOn, int merged, int grouped, int numbered) =>
+        (_stages, Schema, _options, _tables, LeansOn, Merged, Grouped, Numbered) = (stages, schema, options, tables, leansOn, merged, grouped, numbered);
 
     /// <summary>
     /// The slots of the sources each run reads in the order they say, ascending: those given with the plan, and those whose order a join
@@ -82,7 +84,7 @@ internal sealed class CompiledQuery
                 sources = [.. sources.Select(s => s is SourceBinding.Table { source: RecursiveTable recursion } ? SourceBinding.NewTable(new RecursiveBatchSource(recursion, options)) : s)];
             if (options.LateColumns && round is null && LateColumns.Of(plan, sources, inOrder, options) is var (later, rows)) (plan, sources) = (later, [.. sources, SourceBinding.NewTable(rows)]);
             var (stages, schema) = PlanBinder.Bind(plan, sources, options.Build, inOrder, options.Merge != false, options.Group != false, out int[] leaned, out int merged, out int grouped, out int numbered, threads: options.Workers > 1, round);
-            return new(stages, schema, options, leaned, merged, grouped, numbered) { ReadsClock = readsClock };
+            return new(stages, schema, options, [.. sources.Select(static s => (s as SourceBinding.Table)?.source).OfType<IBatchSource>()], leaned, merged, grouped, numbered) { ReadsClock = readsClock };
         }
 
         static bool ReadsClock(RecursiveTable recursion) => ((RecursionPart[])[recursion.Seed, recursion.Step]).Any(static part =>
@@ -90,10 +92,10 @@ internal sealed class CompiledQuery
     }
 
     /// <summary>Runs the query: its rows as a stream of batches, which the caller disposes, as the stream.</summary>
-    public IBatchStream Execute() => new ResultStream(_stages, Schema, _options);
+    public IBatchStream Execute() => HeldTables.During(_tables, () => new ResultStream(_stages, Schema, _options));
 
     /// <summary>One of several runs, one after another, of a plan that reads a round: what does not hang on it is worked out by the first and kept in <paramref name="lasting"/>; null: this is the only one.</summary>
-    public IBatchStream Execute(EngineOptions options, LastingStages? lasting = null) => new ResultStream(_stages, Schema, options, lasting: lasting);
+    public IBatchStream Execute(EngineOptions options, LastingStages? lasting = null) => HeldTables.During(_tables, () => new ResultStream(_stages, Schema, options, lasting: lasting));
 
     /// <summary>What such runs keep, with nothing in it yet.</summary>
     public LastingStages Lasting(IBatchSource round) => new(_stages, round);

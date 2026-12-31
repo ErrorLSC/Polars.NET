@@ -31,8 +31,9 @@ namespace Kaminari.Inazuma;
 /// What is made of <paramref name="order"/>: trusted without a check, ignored, or checked: the read of a plan that leans on it then
 /// checks all the rows first, once, and fails naming the first row out of order.
 /// </param>
+/// <param name="hold">Keeps the batches while a run reads them or a statistic is taken of them (<see cref="IBatchSource.Hold"/>); null: they live as long as the table.</param>
 internal sealed class MemoryBatchSource(string name, Schema schema, IReadOnlyList<RecordBatch> batches, IReadOnlyList<(string Column, SortKey Order)>? order = null,
-    DeclaredOrder declaredOrder = DeclaredOrder.Trust) : IBatchSource, ISourceStatistics, IColumnStatisticsSource, ISourceOrdering
+    DeclaredOrder declaredOrder = DeclaredOrder.Trust, Func<IDisposable>? hold = null) : IBatchSource, ISourceStatistics, IColumnStatisticsSource, ISourceOrdering
 {
     private readonly (int Column, string Name, SortKey Order)[] _order = Keys(schema, declaredOrder == DeclaredOrder.Ignore ? [] : order ?? []);
     private Lazy<string?>? _outOfOrder; // what is wrong with the order said, found by the first read that leans on it
@@ -81,6 +82,7 @@ internal sealed class MemoryBatchSource(string name, Schema schema, IReadOnlyLis
         if (index < 0 || !ColumnSample.Reads(schema.FieldsList[index].DataType)) return null;
         return _statistics.GetOrAdd(column, _ => new(() =>
         {
+            using IDisposable? held = Hold();
             ColumnSample sample = ColumnSample.Of([.. batches.Select(b => b.Column(index)).Where(static c => ColumnSample.Reads(c.Data.DataType))], batches.Sum(static b => (long)b.Length));
             var range = TryGetColumnRange(column)?.Value is var (least, greatest) ? FSharpValueOption<ValueTuple<LiteralValue, LiteralValue>>.Some((least, greatest)) : FSharpValueOption<ValueTuple<LiteralValue, LiteralValue>>.None;
             return IrOption.Some(SampledStatistics.Of(sample, range, null));
@@ -95,6 +97,7 @@ internal sealed class MemoryBatchSource(string name, Schema schema, IReadOnlyLis
 
         (Int128, Int128)? Range()
         {
+            using IDisposable? held = Hold();
             (Int128 Min, Int128 Max)? all = null;
             foreach (RecordBatch batch in batches)
             {
@@ -108,6 +111,10 @@ internal sealed class MemoryBatchSource(string name, Schema schema, IReadOnlyLis
     }
 
     public string Name => name;
+
+    public IDisposable? Hold() => hold?.Invoke();
+
+    public string? ValueName { get; init; }
 
     // (The engine computes with decimals of 128 bits alone: narrower ones are given so. That a column comes as a dictionary is how it is stored: to a query it is of the dictionary's values.)
     public LogicalSchema Schema { get; } = new(ListModule.OfSeq(schema.FieldsList.Select(static f => new LogicalField(f.Name, LogicalType.NewArrow(ValueTypes.ValueType(ArrowTypes.WithWideDecimals(f.DataType))), f.IsNullable))));
