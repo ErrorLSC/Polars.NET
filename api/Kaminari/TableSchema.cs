@@ -3,7 +3,6 @@ using System.Diagnostics.CodeAnalysis;
 using Apache.Arrow;
 using Kaminari.Sazanami.Arrow.TypeSystem;
 using Kaminari.Sazanami.Data.Building;
-using Kaminari.Sazanami.Data.Generated;
 
 namespace Kaminari;
 
@@ -22,7 +21,7 @@ public sealed class TableSchema : IReadOnlyList<ColumnInfo>, IEquatable<TableSch
 
     /// <summary>The columns rows of <typeparamref name="T"/> have in memory: one for each of its public readable properties; of a type that is one value, one named <c>value</c>.</summary>
     /// <exception cref="NotSupportedException">The type has no columns (one that contains itself).</exception>
-    public static TableSchema From<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>() => new(ArrowRowBuilder<T>.Schema, ArrowRowBuilder<T>.Columns);
+    public static TableSchema From<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>() => new(ArrowRowBuilder<T>.Schema, ArrowRowBuilder<T>.Columns);
 
     /// <summary>How many columns there are.</summary>
     public int Count => _columns.Length;

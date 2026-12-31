@@ -10,12 +10,15 @@ namespace Kaminari;
 
 /// <summary>
 /// The names of single values. A query over rows that are one value each (<c>orders.Select(o => o.Price)</c>, a <c>DataFrame&lt;decimal&gt;</c>) knows them as its column <c>value</c>; whoever
-/// reads the rows by name is told the column they come from as they are, <c>Price</c>. Values that are computed have no other name.
+/// reads the rows by name is told the column they come from as they are, <c>Price</c>. Values that are computed have no other name, but the keys of groups, which are then <c>key</c>.
 /// </summary>
 internal static class ValueNames
 {
     /// <summary>The name of values that have no other.</summary>
     public const string None = "value";
+
+    /// <summary>The name of the keys of groups that have no other.</summary>
+    private const string Key = "key";
 
     /// <summary>The name of the values <paramref name="column"/> of a plan has.</summary>
     public static string Of(LogicalPlan plan, IReadOnlyList<SourceBinding> sources, string column)
@@ -43,6 +46,11 @@ internal static class ValueNames
                     else if (Has(join.right, column)) plan = join.right;
                     else return None;
                     continue;
+                case LogicalPlan.GroupBy groups:
+                    if (groups.aggs.Any(a => a.Item1 == column)) return None;
+                    // (The keys that are columns are there under their names, those computed under one given them.)
+                    ScalarExpr? key = groups.keys.FirstOrDefault(k => k is ScalarExpr.Alias { alias: var given } ? given == column : k is ScalarExpr.Column { name: var own } && own == column);
+                    return (key is ScalarExpr.Alias { expr: var named } ? named : key) is ScalarExpr.Column { name: var grouped } && Of(groups.input, sources, grouped) is var name && name != None ? name : Key;
             }
             LogicalPlan? input = plan switch
             {

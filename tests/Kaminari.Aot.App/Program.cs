@@ -102,7 +102,22 @@ Check("SQL parameters", SqlParameters);
 Check("as-of joins", AsOfJoins);
 Check("window functions", WindowFunctions);
 Check("queries written", QueriesWritten);
+Check("frames", Frames);
 return failures;
+
+// Rows in memory, of types a query or a column alone names.
+void Frames()
+{
+    using DataFrame<Trade> all = DataFrame.From(trades);
+    SameRows(trades, all.ToList());
+    Same(trades[1], all[^1]);
+    using var some = all.Where(static t => t.Id > 1).Select(static t => new { t.Id, t.Fee }).ToDataFrame();
+    Same((2, 1), (some[0].Id, (int)some.RowCount));
+    using DataFrame untyped = all.Sql("SELECT Id, Fee, {'text': Note, 'Number': Id} AS tag FROM self ORDER BY Id").ToDataFrame();
+    Same((short)1, untyped.Column<short>("Id")[0]);
+    Same("text", untyped.Column<Tagged>("tag")[0].Text);
+    Same(typeof(decimal), TableSchema.From<Trade>()["fee"].Type);
+}
 
 // The columns are made of types a query alone names, and written and read in every format; files in order say so.
 void QueriesWritten()

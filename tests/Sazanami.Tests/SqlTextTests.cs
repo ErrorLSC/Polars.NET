@@ -13,6 +13,7 @@ public sealed class SqlTextTests
     private const string Api = """
         using System;
         using System.Runtime.CompilerServices;
+        using Kaminari.Sql;
         namespace Kaminari.Sql
         {
             [InterpolatedStringHandler]
@@ -28,11 +29,16 @@ public sealed class SqlTextTests
                 public void Query(Handler sql, params (string, object?)[] parameters) { }
                 public void Add(string name, string other) { }
             }
+            public static class SqlExtensions
+            {
+                public static void Sql(this Version frame, string sql, params (string, object?)[] parameters) { }
+                public static void Sql(this Version frame, Handler sql, params (string, object?)[] parameters) { }
+            }
         }
         class C
         {
             const string T = "t";
-            void M(Kaminari.Sql.SqlCatalog c, int x, string s, bool b)
+            void M(SqlCatalog c, Version f, int x, string s, bool b)
             {
                 STATEMENT;
             }
@@ -56,6 +62,7 @@ public sealed class SqlTextTests
     [InlineData("""c.Query(b ? $"a {x}" : "b")""")]
     [InlineData("""c.Query(b switch { true => "a", _ => $"{x}" })""")]
     [InlineData("""c.Query((string)$"a {x}")""")]
+    [InlineData("""f.Sql($"a {x} " + "b")""")]
     public async Task ValuesInAText_AreAnError(string statement)
     {
         Diagnostic told = Assert.Single(await Errors(statement));
@@ -68,6 +75,7 @@ public sealed class SqlTextTests
     [InlineData("""c.Query($"a {x}" + $"b {x}", ("p", 1))""")]
     [InlineData("""c.Query($"a {T}" + "b")""")]
     [InlineData("""c.Query("a" + s)""")]
+    [InlineData("""f.Sql($"a {x}")""")]
     [InlineData("""c.Add($"a {x}", "b")""")]
     public async Task ParametersAndTexts_AreNot(string statement) => Assert.Empty(await Errors(statement));
 }

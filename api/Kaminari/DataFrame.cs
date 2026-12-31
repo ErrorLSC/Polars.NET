@@ -34,7 +34,7 @@ public sealed class DataFrame : IDisposable
     /// <summary>A frame of rows, copied: later changes of them do not reach it. A query's rows are read by running it, another frame's are shared.</summary>
     /// <typeparam name="T">The type of the rows: a record, class or struct gives one column for each of its public readable properties; any other type one column named <c>value</c>.</typeparam>
     /// <exception cref="NotSupportedException">The type of the rows has no columns (one that contains itself), or the rows are those of a query the engine does not run as a whole.</exception>
-    public static DataFrame<T> From<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(IEnumerable<T> rows)
+    public static DataFrame<T> From<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(IEnumerable<T> rows)
     {
         ArgumentNullException.ThrowIfNull(rows);
         if (rows is DataFrame<T> frame) return frame.Share();

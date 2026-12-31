@@ -6,7 +6,7 @@ using Microsoft.CodeAnalysis.Operations;
 namespace Kaminari.Sazanami.Generators;
 
 /// <summary>
-/// Refuses SQL whose values are written into it where they look like parameters: <c>catalog.Query($"... {x}" + "...")</c>, which C# takes for a plain
+/// Refuses SQL whose values are written into it where they look like parameters: <c>catalog.Query($"... {x}" + "...")</c>, <c>frame.Sql(..)</c>, which C# takes for a plain
 /// text as one part of it is one. A text put together in a variable first is not followed.
 /// </summary>
 [DiagnosticAnalyzer(LanguageNames.CSharp)]
@@ -21,14 +21,16 @@ public sealed class SqlTextAnalyzer : DiagnosticAnalyzer
         context.RegisterCompilationStartAction(static start =>
         {
             if (start.Compilation.GetTypeByMetadataName("Kaminari.Sql.SqlCatalog") is not { } catalog) return;
-            start.RegisterOperationAction(operation => Analyze(operation, catalog), OperationKind.Invocation);
+            INamedTypeSymbol? frames = start.Compilation.GetTypeByMetadataName("Kaminari.Sql.SqlExtensions");
+            start.RegisterOperationAction(operation => Analyze(operation, catalog, frames), OperationKind.Invocation);
         });
     }
 
-    private static void Analyze(OperationAnalysisContext context, INamedTypeSymbol catalog)
+    private static void Analyze(OperationAnalysisContext context, INamedTypeSymbol catalog, INamedTypeSymbol? frames)
     {
         IInvocationOperation call = (IInvocationOperation)context.Operation;
-        if (call.TargetMethod.Name != "Query" || !SymbolEqualityComparer.Default.Equals(call.TargetMethod.ContainingType, catalog)) return;
+        INamedTypeSymbol? takesSql = call.TargetMethod.Name switch { "Query" => catalog, "Sql" => frames, _ => null };
+        if (takesSql is null || !SymbolEqualityComparer.Default.Equals(call.TargetMethod.ContainingType, takesSql)) return;
         foreach (IArgumentOperation argument in call.Arguments)
         {
             if (argument.Parameter is not { Type.SpecialType: SpecialType.System_String }) continue;

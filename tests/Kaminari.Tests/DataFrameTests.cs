@@ -3,6 +3,7 @@ using Apache.Arrow.Types;
 using Kaminari.Linq;
 using Kaminari.Sazanami.Arrow.Builders;
 using Kaminari.Sazanami.Arrow.Compute;
+using Kaminari.Sql;
 using SqlCatalog = Kaminari.Sql.SqlCatalog;
 
 namespace Kaminari.Tests;
@@ -89,6 +90,25 @@ public sealed class DataFrameTests
         Assert.Throws<ArgumentException>(() => totals.Column<int>("shop_region"));
     }
 
+    [Fact]
+    public void Sql_OverAFrame_ReadsItAsSelf()
+    {
+        using DataFrame<Shop> shops = DataFrame.From(Shops);
+        using DataFrame untyped = shops.AsUntyped();
+        Guid key = Shops[1].Key;
+        Assert.Equal([2], shops.Sql($"SELECT Id FROM self WHERE Key = {key}").ToList<int>());
+        Assert.Equal([2], untyped.Sql($"SELECT Id FROM self WHERE Key = {key}").ToList<int>());
+        Assert.Equal([2], untyped.SqlInterpolated($"SELECT Id FROM self WHERE Key = {key}").ToList<int>());
+        Assert.Equal([1, 3], shops.Sql("SELECT a.Id FROM self a JOIN self b ON a.Id = b.Id WHERE b.Price >= @least ORDER BY a.Id", ("least", 1)).ToList<int>());
+        Assert.Equal(6.5m, DataFrame.From([1.5m, 5m]).Sql("SELECT sum(value) FROM self").ToDataFrame().As<decimal>()[0]);
+        // As tables of a catalog, beside each other.
+        SqlCatalog catalog = new();
+        catalog.Add("shops", shops);
+        catalog.Add("same", untyped);
+        Assert.Equal(3, catalog.Query("SELECT count(*) FROM shops JOIN same ON shops.Key = same.Key").ToList<long>()[0]);
+        Assert.Throws<ArgumentException>(() => catalog.Add("SHOPS", untyped));
+    }
+
     /// <summary>Single values keep the name of the column they come from, wherever they are read by name; those computed are named <c>value</c>.</summary>
     [Fact]
     public void AColumnAlone_KeepsItsName()
@@ -106,6 +126,10 @@ public sealed class DataFrameTests
         Assert.Equal("Price", Rows.Orders.AsQuery().Where(static o => o.Paid).Select(static o => o.Price).ToDataFrame().Schema[0].Name);
         Assert.Equal("value", Rows.Orders.AsQuery().Select(static o => o.Price * 2).ToDataFrame().Schema[0].Name);
         Assert.Equal("value", DataFrame.From([1, 2]).Schema[0].Name);
+        // Of groups the key is the column grouped by, or a key; what is worked out of their rows a value.
+        Assert.Equal("Region", Rows.Orders.AsQuery().GroupBy(static o => o.Region).Select(static g => g.Key).ToDataFrame().Schema[0].Name);
+        Assert.Equal("key", Rows.Orders.AsQuery().GroupBy(static o => o.Day.Month).Select(static g => g.Key).ToDataFrame().Schema[0].Name);
+        Assert.Equal("value", Rows.Orders.AsQuery().GroupBy(static o => o.Region).Select(static g => g.Sum(static o => o.Amount)).ToDataFrame().Schema[0].Name);
 
         SqlCatalog catalog = new();
         catalog.Add("ages", ages);

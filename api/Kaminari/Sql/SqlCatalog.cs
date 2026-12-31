@@ -60,7 +60,17 @@ public sealed class SqlCatalog
         Add(name, query.Table);
     }
 
-    /// <summary>Adds rows of a type as a table: files (<c>Query.ScanCsv&lt;Sale&gt;(path)</c>), rows in memory (<c>Query.ScanRows(list)</c>), either with the steps of a LINQ query. Its columns are the members of <typeparamref name="T"/>; of a type that is one value, one named as the column the values come from, else <c>value</c>.</summary>
+    /// <summary>Adds rows held in memory as a table. The frame stays the caller's: a query that begins once it is disposed fails.</summary>
+    /// <param name="name">The table's name, found in any case.</param>
+    /// <param name="frame">Its rows.</param>
+    /// <exception cref="ArgumentException">There is a table of this name.</exception>
+    public void Add(string name, DataFrame frame)
+    {
+        ArgumentNullException.ThrowIfNull(frame);
+        Add(name, frame.Rows.Table);
+    }
+
+    /// <summary>Adds rows of a type as a table: files (<c>Query.ScanCsv&lt;Sale&gt;(path)</c>), rows in memory (<c>Query.ScanRows(list)</c>, a <see cref="DataFrame{T}"/>), either with the steps of a LINQ query. Its columns are the members of <typeparamref name="T"/>; of a type that is one value, one named as the column the values come from, else <c>value</c>.</summary>
     /// <param name="name">The table's name, found in any case.</param>
     /// <param name="query">Its rows.</param>
     /// <exception cref="ArgumentException">There is a table of this name, or the query is another provider's (<c>list.AsQueryable()</c>).</exception>
