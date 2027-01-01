@@ -114,6 +114,11 @@ public abstract class FakeUploadStore : IDisposable
         return (Uri.UnescapeDataString(q < 0 ? pathAndQuery : pathAndQuery[..q]), query);
     }
 
+    /// <summary>The objects under a prefix, from the key <paramref name="from"/> on when given, in key order.</summary>
+    protected IEnumerable<KeyValuePair<string, byte[]>> Listed(string prefix, string? from) =>
+        Objects.Where(o => o.Key.StartsWith(prefix, StringComparison.Ordinal) && string.CompareOrdinal(o.Key, from) >= 0)
+            .OrderBy(static o => o.Key, StringComparer.Ordinal);
+
     protected static string Md5Tag(byte[] bytes) => "\"" + Convert.ToHexStringLower(MD5.HashData(bytes)) + "\"";
 
     public void Dispose()
@@ -157,6 +162,14 @@ public sealed class FakeS3 : FakeUploadStore
     protected override FakeAnswer Answer(SeenRequest request)
     {
         var (path, query) = Split(request.PathAndQuery);
+        if (path == "/bucket")
+        {
+            // start-after leaves its own key out.
+            string? after = query.GetValueOrDefault("start-after");
+            return new FakeAnswer(200, "<ListBucketResult><IsTruncated>false</IsTruncated>"
+                + string.Concat(Listed(query.GetValueOrDefault("prefix", ""), after).Where(o => o.Key != after)
+                    .Select(static o => $"<Contents><Key>{o.Key}</Key><Size>{o.Value.Length}</Size></Contents>")) + "</ListBucketResult>");
+        }
         string key = path["/bucket/".Length..];
         // A signed body's hash is checked; an unsigned one is taken (UNSIGNED-PAYLOAD, as S3 takes it).
         if (request.Headers.TryGetValue("x-amz-content-sha256", out string? hash) && hash != "UNSIGNED-PAYLOAD"
@@ -251,8 +264,13 @@ public sealed class FakeAzureBlocks : FakeUploadStore
     protected override FakeAnswer Answer(SeenRequest request)
     {
         var (path, query) = Split(request.PathAndQuery);
-        string key = path[(path.StartsWith("/acct/", StringComparison.Ordinal) ? "/acct/c/" : "/c/").Length..];
         query.TryGetValue("comp", out string? comp);
+        if (comp == "list")
+            return new FakeAnswer(200, "<EnumerationResults><Blobs>"
+                + string.Concat(Listed(query.GetValueOrDefault("prefix", ""), query.GetValueOrDefault("startFrom")).Select(static o =>
+                    $"<Blob><Name>{o.Key}</Name><Properties><Content-Length>{o.Value.Length}</Content-Length></Properties></Blob>"))
+                + "</Blobs><NextMarker /></EnumerationResults>");
+        string key = path[(path.StartsWith("/acct/", StringComparison.Ordinal) ? "/acct/c/" : "/c/").Length..];
         bool exists = Objects.ContainsKey(key);
         switch (request.Method)
         {
@@ -293,6 +311,8 @@ public sealed class FakeAzureBlocks : FakeUploadStore
                 return new FakeAnswer(201);
             case "HEAD" or "GET":
                 return exists ? new FakeAnswer(200, Encoding.UTF8.GetString(Objects[key])) : new FakeAnswer(404, "", ["x-ms-error-code: BlobNotFound"]);
+            case "DELETE":
+                return Objects.Remove(key) ? new FakeAnswer(202) : new FakeAnswer(404, "", ["x-ms-error-code: BlobNotFound"]);
             default:
                 return new FakeAnswer(405);
         }
@@ -352,6 +372,13 @@ public sealed class FakeGcs : FakeUploadStore
             Objects[name] = request.Content;
             return new FakeAnswer(200, "{}");
         }
+
+        const string Resources = "/storage/v1/b/bucket/o";
+        if (path == Resources)
+            return new FakeAnswer(200, $$"""{"items":[{{string.Join(',', Listed(query.GetValueOrDefault("prefix", ""), query.GetValueOrDefault("startOffset"))
+                .Select(static o => $$"""{"name":"{{o.Key}}","size":"{{o.Value.Length}}"}"""))}}]}""");
+        if (path.StartsWith(Resources, StringComparison.Ordinal) && request.Method == "DELETE")
+            return Objects.Remove(path[(Resources.Length + 1)..]) ? new FakeAnswer(204) : new FakeAnswer(404, """{"error":{"code":404}}""");
 
         string key = path["/bucket/".Length..];
         switch (request.Method)

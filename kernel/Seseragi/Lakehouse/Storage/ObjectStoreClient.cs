@@ -269,31 +269,35 @@ internal abstract class ObjectStoreClient
     /// <exception cref="StorageException">The store refused to start the upload.</exception>
     public abstract ValueTask<ObjectUpload> StartUploadAsync(string key, bool create, bool async, CancellationToken cancellationToken);
 
-    /// <summary>Deletes the object; a missing object is not an error.</summary>
-    public abstract ValueTask DeleteAsync(string key, bool async, CancellationToken cancellationToken);
+    /// <summary>
+    /// Deletes the object; false when there was none. An object missing once the request was sent again counts as
+    /// deleted: the first attempt may have deleted it, its answer lost.
+    /// </summary>
+    public abstract ValueTask<bool> DeleteAsync(string key, bool async, CancellationToken cancellationToken);
 
     /// <summary>
     /// One page of a listing (see <see cref="ListAsync"/>), from <paramref name="token"/> (null: the first page): its
     /// objects and the token of the next page (null after the last).
     /// </summary>
     protected abstract ValueTask<(List<ObjectInfo> Objects, string? Next)> ListPageAsync(
-        string prefix, bool delimited, string? startAfter, string? token, bool async, CancellationToken cancellationToken);
+        string prefix, bool delimited, string? startFrom, string? token, bool async, CancellationToken cancellationToken);
 
     /// <summary>
     /// Objects whose key starts with <paramref name="prefix"/>, in the store's order. <paramref name="delimited"/>
-    /// keeps only those without a further <c>/</c> after the prefix; <paramref name="startAfter"/> keeps only keys
-    /// greater than it (stores that start at it, or ignore it, list keys up to it too: they are dropped here).
+    /// keeps only those without a further <c>/</c> after the prefix; <paramref name="startFrom"/> (a key under the
+    /// prefix) keeps only that key and those after it (a store that ignores it lists those before it too: they are
+    /// dropped here).
     /// </summary>
-    public async ValueTask<List<ObjectInfo>> ListAsync(string prefix, bool delimited, string? startAfter, bool async, CancellationToken cancellationToken)
+    public virtual async ValueTask<List<ObjectInfo>> ListAsync(string prefix, bool delimited, string? startFrom, bool async, CancellationToken cancellationToken)
     {
         List<ObjectInfo> all = [];
         string? token = null;
         do
         {
-            (List<ObjectInfo> objects, token) = await ListPageAsync(prefix, delimited, startAfter, token, async, cancellationToken).ConfigureAwait(false);
-            // Pages come in key order: only a page that starts at or before the key holds keys to drop.
-            if (startAfter is not null && objects.Count > 0 && string.CompareOrdinal(objects[0].Key, startAfter) <= 0)
-                objects.RemoveAll(info => string.CompareOrdinal(info.Key, startAfter) <= 0);
+            (List<ObjectInfo> objects, token) = await ListPageAsync(prefix, delimited, startFrom, token, async, cancellationToken).ConfigureAwait(false);
+            // Pages come in key order: only a page that starts before the key holds keys to drop.
+            if (startFrom is not null && objects.Count > 0 && string.CompareOrdinal(objects[0].Key, startFrom) < 0)
+                objects.RemoveAll(info => string.CompareOrdinal(info.Key, startFrom) < 0);
             all.AddRange(objects);
         }
         while (token is not null);
@@ -315,9 +319,9 @@ internal abstract class ObjectStoreClient
     public void Put(string key, ReadOnlyMemory<byte> content) => DualMode.Sync(PutAsync(key, content, async: false, default));
 
     /// <inheritdoc cref="DeleteAsync"/>
-    public void Delete(string key) => DualMode.Sync(DeleteAsync(key, async: false, default));
+    public bool Delete(string key) => DualMode.Sync(DeleteAsync(key, async: false, default));
 
     /// <inheritdoc cref="ListAsync"/>
-    public List<ObjectInfo> List(string prefix, bool delimited, string? startAfter) =>
-        DualMode.Sync(ListAsync(prefix, delimited, startAfter, async: false, default));
+    public List<ObjectInfo> List(string prefix, bool delimited, string? startFrom) =>
+        DualMode.Sync(ListAsync(prefix, delimited, startFrom, async: false, default));
 }

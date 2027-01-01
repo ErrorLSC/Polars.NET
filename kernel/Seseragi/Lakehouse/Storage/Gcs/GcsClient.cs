@@ -415,21 +415,22 @@ internal sealed class GcsClient : ObjectStoreClient
     }
 
     /// <inheritdoc/>
-    public override async ValueTask DeleteAsync(string key, bool async, CancellationToken cancellationToken)
+    public override async ValueTask<bool> DeleteAsync(string key, bool async, CancellationToken cancellationToken)
     {
         using HttpAnswer response = await SendAsync(HttpMethod.Delete, ObjectPath(_bucket, key), null, null, async, cancellationToken).ConfigureAwait(false);
-        if (!response.IsSuccess && response.Status != HttpStatusCode.NotFound) throw Failure(response, $"delete '{key}'");
+        if (response.Status == HttpStatusCode.NotFound) return response.Retried;
+        if (!response.IsSuccess) throw Failure(response, $"delete '{key}'");
+        return true;
     }
 
     /// <inheritdoc/>
     protected override async ValueTask<(List<ObjectInfo> Objects, string? Next)> ListPageAsync(
-        string prefix, bool delimited, string? startAfter, string? token, bool async, CancellationToken cancellationToken)
+        string prefix, bool delimited, string? startFrom, string? token, bool async, CancellationToken cancellationToken)
     {
         List<KeyValuePair<string, string>> query = [new("maxResults", PageSize.ToString(CultureInfo.InvariantCulture))];
         if (prefix.Length > 0) query.Add(new("prefix", prefix));
         if (delimited) query.Add(new("delimiter", "/"));
-        // startOffset is inclusive: the base drops the offset's own key.
-        if (startAfter is not null) query.Add(new("startOffset", startAfter));
+        if (startFrom is not null) query.Add(new("startOffset", startFrom)); // inclusive
         if (token is not null) query.Add(new("pageToken", token));
 
         using HttpAnswer response = await SendAsync(HttpMethod.Get, $"/storage/v1/b/{Encode(_bucket)}/o?{PercentEncoding.Query(query)}", null, null,

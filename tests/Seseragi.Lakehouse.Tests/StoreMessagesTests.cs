@@ -83,7 +83,7 @@ public class StoreMessagesTests
             "azure" => new AzureClient(new AzureSettings(server.Url + "/acct", "acct", null), "c", NoRetry),
             _ => new GcsClient(new GcsSettings(server.Url, null), "b", NoRetry),
         };
-        var e = Assert.Throws<StorageException>(() => client.ListAsync("t/", delimited: false, startAfter: null, async: false, default).AsTask().GetAwaiter().GetResult());
+        var e = Assert.Throws<StorageException>(() => client.ListAsync("t/", delimited: false, startFrom: null, async: false, default).AsTask().GetAwaiter().GetResult());
         Assert.Contains("The store's answer to listing 't/' in ", e.Message);
         Assert.Contains(" cannot be read: ", e.Message);
         Assert.NotNull(e.InnerException);

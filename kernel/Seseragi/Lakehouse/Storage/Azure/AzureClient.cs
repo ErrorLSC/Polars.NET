@@ -300,15 +300,17 @@ internal sealed class AzureClient : ObjectStoreClient
     }
 
     /// <inheritdoc/>
-    public override async ValueTask DeleteAsync(string key, bool async, CancellationToken cancellationToken)
+    public override async ValueTask<bool> DeleteAsync(string key, bool async, CancellationToken cancellationToken)
     {
         using HttpAnswer response = await SendAsync(HttpMethod.Delete, BlobPath(key), null, null, null, async, cancellationToken).ConfigureAwait(false);
-        if (!response.IsSuccess && response.Status != HttpStatusCode.NotFound) throw Failure(response, $"delete '{key}'");
+        if (response.Status == HttpStatusCode.NotFound) return response.Retried;
+        if (!response.IsSuccess) throw Failure(response, $"delete '{key}'");
+        return true;
     }
 
     /// <inheritdoc/>
     protected override async ValueTask<(List<ObjectInfo> Objects, string? Next)> ListPageAsync(
-        string prefix, bool delimited, string? startAfter, string? token, bool async, CancellationToken cancellationToken)
+        string prefix, bool delimited, string? startFrom, string? token, bool async, CancellationToken cancellationToken)
     {
         List<KeyValuePair<string, string>> query =
         [
@@ -319,9 +321,8 @@ internal sealed class AzureClient : ObjectStoreClient
         if (prefix.Length > 0) query.Add(new("prefix", prefix));
         if (delimited) query.Add(new("delimiter", "/"));
         if (token is not null) query.Add(new("marker", token));
-        // startFrom is inclusive, and a service that does not know it lists from the start: the base drops keys up to
-        // the offset either way.
-        else if (startAfter is not null) query.Add(new("startFrom", startAfter));
+        // Inclusive; a service that does not know it lists from the start, and the base drops the keys before it.
+        else if (startFrom is not null) query.Add(new("startFrom", startFrom));
 
         using HttpAnswer response = await SendAsync(HttpMethod.Get, _containerPath, query, null, null, async, cancellationToken).ConfigureAwait(false);
         if (!response.IsSuccess) throw Failure(response, $"list '{prefix}'");

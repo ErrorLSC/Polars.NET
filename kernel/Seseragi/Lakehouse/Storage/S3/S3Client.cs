@@ -334,15 +334,32 @@ internal sealed class S3Client : ObjectStoreClient
     }
 
     /// <inheritdoc/>
-    public override async ValueTask DeleteAsync(string key, bool async, CancellationToken cancellationToken)
+    /// <remarks>S3 answers the delete of a missing object as a success, so the object is asked for first.</remarks>
+    public override async ValueTask<bool> DeleteAsync(string key, bool async, CancellationToken cancellationToken)
     {
+        if (await HeadAsync(key, async, cancellationToken).ConfigureAwait(false) is null) return false;
         using HttpAnswer response = await SendAsync(HttpMethod.Delete, ObjectPath(key), null, null, null, async, cancellationToken).ConfigureAwait(false);
         if (!response.IsSuccess && response.Status != HttpStatusCode.NotFound) throw Failure(response, $"delete '{key}'");
+        return true;
+    }
+
+    /// <inheritdoc/>
+    /// <remarks>
+    /// S3 lists the keys after <c>start-after</c>, without that key itself: it is asked for on its own, unless the store
+    /// ignored the parameter and listed it.
+    /// </remarks>
+    public override async ValueTask<List<ObjectInfo>> ListAsync(string prefix, bool delimited, string? startFrom, bool async, CancellationToken cancellationToken)
+    {
+        List<ObjectInfo> all = await base.ListAsync(prefix, delimited, startFrom, async, cancellationToken).ConfigureAwait(false);
+        if (startFrom is not null && (all.Count == 0 || all[0].Key != startFrom)
+            && await HeadAsync(startFrom, async, cancellationToken).ConfigureAwait(false) is { } first)
+            all.Insert(0, first);
+        return all;
     }
 
     /// <inheritdoc/>
     protected override async ValueTask<(List<ObjectInfo> Objects, string? Next)> ListPageAsync(
-        string prefix, bool delimited, string? startAfter, string? token, bool async, CancellationToken cancellationToken)
+        string prefix, bool delimited, string? startFrom, string? token, bool async, CancellationToken cancellationToken)
     {
         List<KeyValuePair<string, string>> query =
         [
@@ -351,7 +368,7 @@ internal sealed class S3Client : ObjectStoreClient
         ];
         if (prefix.Length > 0) query.Add(new("prefix", prefix));
         if (delimited) query.Add(new("delimiter", "/"));
-        if (startAfter is not null) query.Add(new("start-after", startAfter));
+        if (startFrom is not null) query.Add(new("start-after", startFrom));
         if (token is not null) query.Add(new("continuation-token", token));
 
         using HttpAnswer response = await SendAsync(HttpMethod.Get, _basePath.Length == 0 ? "/" : _basePath, query, null, null, async, cancellationToken)

@@ -36,5 +36,9 @@ Iceberg REST catalogs on AWS (`RestSigV4Auth`).
 * **409 means two things.** To a conditional PUT it says that another one is in progress, and the request is sent again; to
   the completion of an upload it is final, and the upload is aborted.
 * **A completion can fail with status 200** and an error document: that answer is retried like a failure of the network.
+* **A delete says whether the object was there by asking first** (a HEAD): S3 answers the delete of a missing object as a
+  success. GCS and Azure answer 404, and need no second request.
+* **`start-after` leaves its own key out**, where GCS's and Azure's listings start with it: the client asks for that key
+  with a HEAD.
 * **A listing that is cut short but names no next page is refused**: the store does not serve ListObjectsV2.
 * **Customer-provided encryption keys go with reads and parts too**, other encryption settings only where an object starts.

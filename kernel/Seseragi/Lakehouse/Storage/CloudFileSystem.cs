@@ -99,13 +99,10 @@ public sealed class CloudFileSystem : IWritableFileSystem, ITailReadable
             names[name] = new FileEntry(entryPrefix + name, info.Size, info.LastModified);
         }
 
-        // Listing after the offset skips the start of a long log; the offset itself is excluded by the store, so the
-        // file named exactly that is asked for on its own.
-        foreach (ObjectInfo info in await _client.ListAsync(prefix, delimited: true, startFrom is null ? null : prefix + startFrom, async, cancellationToken)
-                     .ConfigureAwait(false))
+        // Listing from the offset skips the start of a long log.
+        foreach (ObjectInfo info in await _client.ListAsync(prefix, delimited: true, string.IsNullOrEmpty(startFrom) ? null : prefix + startFrom, async,
+                     cancellationToken).ConfigureAwait(false))
             Add(info);
-        if (!string.IsNullOrEmpty(startFrom) && await _client.HeadAsync(prefix + startFrom, async, cancellationToken).ConfigureAwait(false) is { } exact)
-            Add(exact);
 
         return Sorted([.. names.Values]);
     }
@@ -116,7 +113,7 @@ public sealed class CloudFileSystem : IWritableFileSystem, ITailReadable
         string prefix = DirectoryPrefix(Key(directory));
         string entryPrefix = EntryPrefix(directory);
         List<FileEntry> entries = [];
-        foreach (ObjectInfo info in await _client.ListAsync(prefix, delimited: false, startAfter: null, async, cancellationToken).ConfigureAwait(false))
+        foreach (ObjectInfo info in await _client.ListAsync(prefix, delimited: false, startFrom: null, async, cancellationToken).ConfigureAwait(false))
         {
             if (!info.Key.StartsWith(prefix, StringComparison.Ordinal) || info.Key.EndsWith('/')) continue;
             string relative = info.Key[prefix.Length..];
@@ -199,12 +196,6 @@ public sealed class CloudFileSystem : IWritableFileSystem, ITailReadable
         new CloudWriteStream(_client, Key(path), createOnly, UploadPartSize, UploadConcurrency, MaxUploadParts);
 
     /// <inheritdoc/>
-    public async ValueTask<bool> DeleteAsync(string path, bool async, CancellationToken cancellationToken)
-    {
-        // Stores answer a delete of a missing object as a success; ask first so the answer means the same everywhere.
-        string key = Key(path);
-        if (await _client.HeadAsync(key, async, cancellationToken).ConfigureAwait(false) is null) return false;
-        await _client.DeleteAsync(key, async, cancellationToken).ConfigureAwait(false);
-        return true;
-    }
+    public ValueTask<bool> DeleteAsync(string path, bool async, CancellationToken cancellationToken) =>
+        _client.DeleteAsync(Key(path), async, cancellationToken);
 }

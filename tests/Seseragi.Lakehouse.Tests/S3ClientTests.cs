@@ -156,7 +156,7 @@ public class S3ClientTests
     }
 
     [Fact]
-    public void Keys_up_to_start_after_are_dropped_when_a_store_ignores_it()
+    public void Keys_before_the_first_wanted_are_dropped_when_a_store_ignores_start_after()
     {
         using var server = new FakeHttpServer(_ => (200, """
             <ListBucketResult><IsTruncated>false</IsTruncated>
@@ -164,8 +164,7 @@ public class S3ClientTests
             </ListBucketResult>
             """));
         var client = new S3Client(server.Url + "/bucket", "us-east-1", null, new RetrySettings(0, TimeSpan.FromSeconds(1), TimeSpan.FromMilliseconds(10), TimeSpan.FromMilliseconds(10)));
-        Assert.Equal(["t/c"], client.List("t/", delimited: false, startAfter: "t/b").Select(o => o.Key));
-        Assert.Equal(["t/a", "t/b", "t/c"], client.List("t/", delimited: false, startAfter: "t/").Select(o => o.Key));
+        Assert.Equal(["t/b", "t/c"], client.List("t/", delimited: false, startFrom: "t/b").Select(o => o.Key));
         Assert.Contains("start-after=t%2Fb", Assert.Single(server.Requests, r => r.PathAndQuery.Contains("start-after=t%2Fb", StringComparison.Ordinal)).PathAndQuery);
     }
 

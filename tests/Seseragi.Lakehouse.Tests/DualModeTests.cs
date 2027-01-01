@@ -82,9 +82,8 @@ public class DualModeTests
             byte[] expected = [.. content, .. "ab"u8];
             Assert.Equal(expected, store.Objects[$"t/{async}-parts.bin"]);
 
-            ValueTask deleted = client.DeleteAsync(key, async, default);
-            if (async) await deleted;
-            else Completed(deleted);
+            ValueTask<bool> deleted = client.DeleteAsync(key, async, default);
+            Assert.True(async ? await deleted : Completed(deleted));
             Assert.False(store.Objects.ContainsKey(key));
             ValueTask<ObjectInfo?> gone = client.HeadAsync(key, async, default);
             Assert.Null(async ? await gone : Completed(gone));

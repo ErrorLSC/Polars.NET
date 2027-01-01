@@ -61,7 +61,7 @@ internal static class RealUploads
         }
         finally
         {
-            foreach (ObjectInfo info in fs.Client.List(prefix + "/", delimited: false, startAfter: null).ToList()) fs.Client.Delete(info.Key);
+            foreach (ObjectInfo info in fs.Client.List(prefix + "/", delimited: false, startFrom: null).ToList()) fs.Client.Delete(info.Key);
         }
     }
 
