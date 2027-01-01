@@ -396,27 +396,16 @@ public sealed class Transaction
     /// </summary>
     private async ValueTask<IReadOnlyList<AddAction>?> LiveFilesAsync(long version, List<DeltaAction> actions, bool async, CancellationToken cancellationToken)
     {
-        Dictionary<string, AddAction> live = new(StringComparer.Ordinal);
-        foreach (AddAction file in _read?.Files ?? []) live[file.DecodedPath] = file;
-        for (long v = ReadVersion + 1; v < version; v++)
+        // (Newest first, as a log is replayed.)
+        var replay = new LogReplay();
+        replay.Apply(actions);
+        for (long v = version - 1; v > ReadVersion; v--)
         {
             if (await ReadCommitAsync(v, async, cancellationToken).ConfigureAwait(false) is not { } winner) return null;
-            Apply(winner);
+            replay.Apply(winner);
         }
-        Apply(actions);
-        return [.. live.Values];
-
-        void Apply(List<DeltaAction> commit)
-        {
-            foreach (DeltaAction action in commit)
-            {
-                switch (action)
-                {
-                    case AddAction add: live[add.DecodedPath] = add; break;
-                    case RemoveAction remove: live.Remove(Uri.UnescapeDataString(remove.Path)); break;
-                }
-            }
-        }
+        replay.Apply(_read?.Files ?? []);
+        return replay.ActiveFiles();
     }
 
     /// <summary>

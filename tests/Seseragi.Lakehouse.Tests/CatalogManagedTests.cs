@@ -73,6 +73,37 @@ public class CatalogManagedTests
     }
 
     [Fact]
+    public void UniformMetadataMadeAnew_HasAFileWhoseVectorChanged_WhicheverOfItsActionsComesFirst()
+    {
+        string[] features = ["catalogManaged", "deletionVectors", "columnMapping", "inCommitTimestamp", "domainMetadata", "rowTracking", "icebergCompatV3"];
+        var protocol = new ProtocolAction { MinReaderVersion = 3, MinWriterVersion = 7, ReaderFeatures = features[..3], WriterFeatures = features };
+        var metadata = new MetadataAction
+        {
+            Id = "t",
+            SchemaString = """{"type":"struct","fields":[{"name":"id","type":"long","nullable":true,"metadata":{"delta.columnMapping.id":1,"delta.columnMapping.physicalName":"id"}}]}""",
+            Configuration = new Dictionary<string, string>
+            {
+                ["delta.enableInCommitTimestamps"] = "true", ["delta.columnMapping.mode"] = "name", ["delta.columnMapping.maxColumnId"] = "1",
+                ["delta.enableRowTracking"] = "true", ["delta.rowTracking.materializedRowIdColumnName"] = "r", ["delta.rowTracking.materializedRowCommitVersionColumnName"] = "v",
+                ["delta.enableIcebergCompatV3"] = "true", ["delta.universalFormat.enabledFormats"] = "iceberg",
+            },
+        };
+        var store = new MemoryFileSystem();
+        Transaction.CreateCatalogManaged(store, protocol, metadata).Commit();
+        var fs = new CatalogManagedFileSystem(store, new FakeCatalog(store));
+        AddAction File(DeletionVectorDescriptor? vector) => new() { Path = "a.parquet", Size = 10, Stats = """{"numRecords":5}""", DeletionVector = vector };
+        Transaction.Start(fs, Snapshot.Load(fs), "WRITE").Add(File(null)).Commit();
+        Snapshot table = Snapshot.Load(fs);
+
+        Transaction.Start(fs, table, "DELETE")
+            .Add(File(new() { StorageType = "u", PathOrInlineDv = "ab^-aqEH.-t@S}K{vb[*k^", Offset = 1, SizeInBytes = 40, Cardinality = 1 }))
+            .Add(table.Files[0].ToRemove(2000)).Commit();
+
+        string last = store.List("metadata", "").Select(f => f.Path).Where(p => p.EndsWith(".json")).Single(p => Text(store.ReadAll(p)).Contains("\"delta-version\":\"2\""));
+        Assert.Contains("\"total-data-files\":\"1\"", Text(store.ReadAll(last)));
+    }
+
+    [Fact]
     public void ACommit_IsStaged_Ratified_ThenPublished()
     {
         var (store, catalog) = NewTable();
@@ -307,7 +338,7 @@ public class CatalogManagedTests
         /// <summary>Runs once, when the next commit reaches the catalog (another writer winning the race).</summary>
         public Action? BeforeRatify { get; set; }
 
-        public ValueTask<CatalogLog> GetLogAsync(bool async, CancellationToken cancellationToken) => ValueTask.FromResult(new CatalogLog(_latest, [.. _ratified]));
+        public ValueTask<CatalogLog> GetLogAsync(bool async, CancellationToken cancellationToken) => ValueTask.FromResult(new CatalogLog(_latest, [.. _ratified], "file:///t"));
 
         public ValueTask<CatalogCommitOutcome> RatifyAsync(CatalogCommit commit, bool async, CancellationToken cancellationToken) =>
             ValueTask.FromResult(Ratify(commit));
