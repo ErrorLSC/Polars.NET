@@ -409,6 +409,24 @@ public sealed class LakehouseWriteTests : IDisposable
         Assert.Contains("'p' is a partition column", Refused("OPTIMIZE lake.t ZORDER BY (p)").Reason);
     }
 
+    /// <summary>A default that the column cannot hold would fail every write that uses it; a row that breaks a rule declared behind it is not written again.</summary>
+    [Fact]
+    public void RulesNoRowKeeps_AreFoundAsTheyAreMet()
+    {
+        Assert.Contains("cannot be stored in the column", Assert.ThrowsAny<DeltaException>(() => _catalog.Execute("CREATE TABLE lake.t (a TINYINT DEFAULT 1000)")).Message);
+        _catalog.Execute("CREATE TABLE lake.t (a INTEGER) CLUSTER BY (a)");
+        for (int i = 0; i < 2; i++) _catalog.Execute("INSERT INTO lake.t VALUES (" + (i + 4) + ")");
+        // (As another writer may have: SQL looks at the rows first.)
+        string log = Log("t", 0);
+        string meta = log.Split('\n').First(static l => l.Contains("\"metaData\"", StringComparison.Ordinal)), ruled = meta.Replace("\"configuration\":{}", "\"configuration\":{\"delta.constraints.small\":\"a < 5\"}");
+        Assert.NotEqual(meta, ruled);
+        File.WriteAllText(Path.Combine(_directory, "t", "_delta_log", $"{3:D20}.json"), ruled);
+        Assert.Equal("small", Assert.Throws<DeltaConstraintViolationException>(() => _catalog.Execute("OPTIMIZE lake.t")).Constraint);
+        Assert.Equal(1, _catalog.Execute("DELETE FROM lake.t WHERE a = 5"));
+        _catalog.Execute("INSERT INTO lake.t VALUES (3)");
+        Assert.Equal(2, _catalog.Execute("OPTIMIZE lake.t"));
+    }
+
     /// <summary>Rows are laid out by several columns at once: each file has a part of the values of either, and deleted rows are gone.</summary>
     [Fact]
     public void Rows_AreLaidAlongACurve()
@@ -556,6 +574,7 @@ public sealed class LakehouseWriteTests : IDisposable
     [InlineData("ALTER COLUMN a SET NOT NULL", "from its first version on")]
     [InlineData("ALTER COLUMN a SET DEFAULT random()", "is a constant")]
     [InlineData("ALTER COLUMN a SET DEFAULT 'x'", "is no value of")]
+    [InlineData("ALTER COLUMN a SET DEFAULT 3000000000", "is no value of")]
     [InlineData("SET TBLPROPERTIES ('k' = '1', 'k' = '2')", "given twice")]
     [InlineData("SET TBLPROPERTIES ('delta.constraints.k' = 'a > 0')", "is a constraint")]
     public void WhatIsNotAltered_IsToldAtItsPlace(string change, string reason)

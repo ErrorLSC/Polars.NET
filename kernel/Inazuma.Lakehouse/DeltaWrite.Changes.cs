@@ -245,8 +245,10 @@ internal sealed partial class DeltaWrite
     // Rows of the table as they are, into new files; or as a plan gives them, in an order, or each with its bucket.
     private async ValueTask CopyAsync(DeltaScan part, DeltaFiles into, string? kind, bool isChecked, Func<PlannedTable, CompiledQuery> compile, bool async, CancellationToken cancellationToken, Func<LogicalPlan, LogicalSchema, LogicalPlan>? laid = null)
     {
-        PlannedTable own = Over(part, laid ?? (static (rows, _) => rows));
-        using IBatchStream run = compile(isChecked ? Checked(own, []) : own).Execute();
+        PlannedTable own = Over(part, static (rows, _) => rows);
+        if (isChecked) own = Checked(own, []);
+        if (laid is not null) own = SqlFrontend.Table(own.Name, laid(LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), own.Schema), own.Schema), [SourceBinding.NewTable(own)]);
+        using IBatchStream run = compile(own).Execute();
         while (await run.ReadAsync(async, cancellationToken).ConfigureAwait(false) is { } batch)
         {
             using (batch)

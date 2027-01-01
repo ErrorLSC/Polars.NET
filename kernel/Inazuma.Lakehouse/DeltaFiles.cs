@@ -17,11 +17,11 @@ namespace Kaminari.Inazuma.Lakehouse;
 /// <param name="partitions">Those it is partitioned by.</param>
 /// <param name="properties">The table's properties.</param>
 /// <param name="isChangeData">Whether they are files of the change data feed, whose rows say what was done with them.</param>
-/// <param name="inBuckets">Whether a column of whole numbers lies behind the table's, whose every value has files of its own; it is in none of them.</param>
+/// <param name="inBuckets">Whether the last column is one of whole numbers, none of the table's, whose every value has files of its own; it is in none of them.</param>
 /// <param name="mostRows">The rows at which a file ends, whatever its size; 0: each partition is one file. Null: a file ends at the size the table aims at.</param>
 internal sealed class DeltaFiles(TrackingFileSystem files, StructType schema, string[] partitions, IReadOnlyDictionary<string, string> properties, bool isChangeData, long? mostRows = null, bool inBuckets = false) : IDisposable
 {
-    /// <summary>The column behind the table's that says in which files of its own a row goes.</summary>
+    /// <summary>The last column of rows that are written in buckets, which says in which files of its own a row goes.</summary>
     public const string Bucket = "\u0002bucket";
 
     private const string ChangeType = "_change_type";
@@ -44,7 +44,7 @@ internal sealed class DeltaFiles(TrackingFileSystem files, StructType schema, st
         // (The batch's arrays, under the names the files have: not to be disposed apart.)
         IArrowArray[] columns = [.. schema.Fields.Select((_, i) => _isMapped ? ArrowRelabel.Of(batch.Column(i), _inFiles!.FieldsList[i].DataType) : batch.Column(i))];
         using IArrowArray? changes = isChangeData ? ConstantArrays.String(change!, batch.Length, view: true) : null;
-        _sink.Write([new RecordBatch(_inFiles, [.. columns, .. changes is null ? (IArrowArray[])[] : [changes], .. inBuckets ? (IArrowArray[])[batch.Column(columns.Length)] : []], batch.Length)]);
+        _sink.Write([new RecordBatch(_inFiles, [.. columns, .. changes is null ? (IArrowArray[])[] : [changes], .. inBuckets ? (IArrowArray[])[batch.Column(batch.ColumnCount - 1)] : []], batch.Length)]);
         Rows += batch.Length;
     }
 

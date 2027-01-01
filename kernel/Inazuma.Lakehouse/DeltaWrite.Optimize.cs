@@ -145,7 +145,8 @@ internal sealed partial class DeltaWrite
         using DeltaFiles written = new(files, _schema, _partitions, _properties, isChangeData: false, mostRows, inBuckets);
         try
         {
-            await CopyAsync(part, written, null, isChecked: false, compile, async, cancellationToken, laid).ConfigureAwait(false);
+            // (Spark asks of rows that are only moved what it asks of new ones.)
+            await CopyAsync(part, written, null, isChecked: true, compile, async, cancellationToken, laid).ConfigureAwait(false);
             return await written.FinishAsync(async).ConfigureAwait(false);
         }
         catch
