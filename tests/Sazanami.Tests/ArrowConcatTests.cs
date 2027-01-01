@@ -60,7 +60,7 @@ public class ArrowConcatTests
             List<(IArrowArray Array, IArrowArray Whole)> parts = [.. Enumerable.Range(0, random.Next(1, 12)).Select(_ => Source(random, kind))];
             List<string> expected = [.. parts.SelectMany(p => Enumerable.Range(0, p.Array.Length).Select(i => ReadAny(kind, p.Array, i)))];
             int threads = random.Next(2) == 0 ? 1 : 4;
-            using RecordBatch joined = ArrowConcat.Concatenate([.. parts.Select(p => Batch(p.Array))], threads);
+            using RecordBatch joined = ArrowConcat.Concatenate([.. parts.Select(p => Batch(p.Array))], threads, ownText: round % 2 == 0);
             // The inputs may go at once: shared view data stays with the output.
             foreach (var (_, whole) in parts) whole.Dispose();
             IArrowArray column = joined.Column(0);
@@ -96,7 +96,7 @@ public class ArrowConcatTests
             List<string> expected = [.. parts.SelectMany(p => Enumerable.Range(0, p.Length).Select(i => ArrowTakeTests.Render(p, i)))];
             foreach (int threads in (int[])[1, 3])
             {
-                using RecordBatch joined = ArrowConcat.Concatenate([.. parts.Select(Batch)], threads);
+                using RecordBatch joined = ArrowConcat.Concatenate([.. parts.Select(Batch)], threads, ownText: threads == 1);
                 Assert.Equal(expected, Enumerable.Range(0, joined.Length).Select(i => ArrowTakeTests.Render(joined.Column(0), i)));
             }
         }

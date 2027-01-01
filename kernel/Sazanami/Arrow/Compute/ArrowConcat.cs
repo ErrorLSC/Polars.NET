@@ -90,11 +90,17 @@ internal static unsafe class ArrowConcat
     /// One batch of every row of <paramref name="batches"/> (one schema), in order, the copies run on up to
     /// <paramref name="maxDegreeOfParallelism"/> threads.
     /// </summary>
+    /// <param name="batches">The batches.</param>
+    /// <param name="maxDegreeOfParallelism">The threads that copy, at most.</param>
+    /// <param name="ownText">
+    /// Whether the long values of views are copied too, into one buffer: for a batch that is concatenated with others again and again, which would name the buffers of every batch
+    /// there ever was.
+    /// </param>
     /// <exception cref="ArgumentException">No batches, or batches of other schemas (column counts and types).</exception>
     /// <exception cref="OverflowException">More rows, bytes or list elements than an array takes (2 GB / <see cref="int.MaxValue"/>).</exception>
     /// <exception cref="NotSupportedException">A type without a native layout here (dictionaries, list views, unions, run-end
     /// encoded).</exception>
-    public static RecordBatch Concatenate(IReadOnlyList<RecordBatch> batches, int maxDegreeOfParallelism)
+    public static RecordBatch Concatenate(IReadOnlyList<RecordBatch> batches, int maxDegreeOfParallelism, bool ownText = false)
     {
         ArgumentNullException.ThrowIfNull(batches);
         ArgumentOutOfRangeException.ThrowIfLessThan(maxDegreeOfParallelism, 1);
@@ -116,7 +122,7 @@ internal static unsafe class ArrowConcat
         if (rows > int.MaxValue) throw new OverflowException($"The batches hold {rows} rows, more than a batch takes.");
 
         var export = new NativeBatchExport();
-        var pieces = new Pieces();
+        var pieces = new Pieces { OwnText = ownText };
         try
         {
             var children = new nint[columns];
@@ -156,6 +162,9 @@ internal static unsafe class ArrowConcat
     private sealed class Pieces : List<Piece>, IDisposable
     {
         private readonly List<System.Buffers.MemoryHandle> _pins = [];
+
+        /// <summary>Whether the long values of views are copied.</summary>
+        public bool OwnText { get; init; }
 
         /// <summary>The address of byte <paramref name="at"/> of a buffer, pinned until the pieces are disposed.</summary>
         public nint Start(ArrowBuffer buffer, long at)
@@ -206,7 +215,7 @@ internal static unsafe class ArrowConcat
             case LargeStringType or LargeBinaryType:
                 return Offsets<long>(export, parts, total, validity, nulls, pieces, Kind.Offsets64, values: true);
             case StringViewType or BinaryViewType:
-                return Views(export, parts, total, validity, nulls, pieces);
+                return pieces.OwnText ? OwnViews(export, parts, total, validity, nulls, pieces) : Views(export, parts, total, validity, nulls, pieces);
             case StructType s:
             {
                 var children = new nint[s.Fields.Count];
@@ -340,6 +349,41 @@ internal static unsafe class ArrowConcat
             at += part.Length;
         }
         return export.NewArray(total, nulls, [.. buffers], []);
+    }
+
+    /// <summary>Views whose long values are copied into one buffer, those they name alone.</summary>
+    private static NativeCArray* OwnViews(NativeBatchExport export, ArrayData[] parts, long total, nint validity, long nulls, Pieces pieces)
+    {
+        long bytes = 0;
+        foreach (ArrayData part in parts)
+        {
+            ReadOnlySpan<Int128> views = MemoryMarshal.Cast<byte, Int128>(part.Buffers[1].Span).Slice(part.Offset, part.Length);
+            for (int i = 0; i < views.Length; i++)
+            {
+                if ((int)views[i] > MaxInlineView && IsValid(part, i)) bytes += (int)views[i];
+            }
+        }
+        if (bytes > int.MaxValue) return Views(export, parts, total, validity, nulls, pieces); // more than one buffer holds
+        var to = (Int128*)export.AllocateUninitialized(total * sizeof(Int128));
+        var text = (byte*)export.AllocateUninitialized(bytes);
+        int at = 0;
+        foreach (ArrayData part in parts)
+        {
+            ReadOnlySpan<Int128> views = MemoryMarshal.Cast<byte, Int128>(part.Buffers[1].Span).Slice(part.Offset, part.Length);
+            for (int i = 0; i < views.Length; i++, to++)
+            {
+                // (A null names no buffer.)
+                *to = IsValid(part, i) ? views[i] : default;
+                var view = (int*)to; // length, prefix, buffer, offset
+                if (view[0] <= MaxInlineView) continue;
+                part.Buffers[2 + view[2]].Span.Slice(view[3], view[0]).CopyTo(new Span<byte>(text + at, view[0]));
+                (view[2], view[3]) = (0, at);
+                at += view[0];
+            }
+        }
+        return export.NewArray(total, nulls, bytes == 0 ? [validity, (nint)(to - total)] : [validity, (nint)(to - total), (nint)text], []);
+
+        static bool IsValid(ArrayData part, int row) => part.NullCount == 0 || part.Buffers[0].IsEmpty || Bits.Get(part.Buffers[0].Span, part.Offset + row);
     }
 
     // ---- copy ---------------------------------------------------------------------------------------------------
