@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.Json;
 using Kaminari.Sazanami.Buffers;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
@@ -110,6 +111,60 @@ public sealed class IcebergMetadataWriterTests
         TableMetadata refs = MetadataParser.Parse(kept.WrittenSpan);
         Assert.Equal(new SnapshotRef("main", added.SnapshotId, false, 3, null, null), refs.Refs["main"]);
         Assert.Equal(new SnapshotRef("t", 7, true, null, null, null), refs.Refs["t"]);
+    }
+
+    /// <summary>Changes that touch every member a commit writes.</summary>
+    private static readonly TableUpdate[] Everything =
+    [
+        new TableUpdate.UpgradeFormatVersion(3),
+        new TableUpdate.AddSchema(new IcebergSchema(1, new IcebergStruct([new(2, "b", false, IcebergPrimitive.Int)]), []), 2), new TableUpdate.SetCurrentSchema(TableUpdate.LastAdded),
+        new TableUpdate.AddSpec(new PartitionSpec(1, [new([2], 1000, "b", MetadataParser.ParseTransform("identity"))])), new TableUpdate.SetDefaultSpec(TableUpdate.LastAdded),
+        new TableUpdate.AddSortOrder(new SortOrder(1, [new([2], MetadataParser.ParseTransform("identity"), true, false)])), new TableUpdate.SetDefaultSortOrder(TableUpdate.LastAdded),
+        new TableUpdate.SetProperties(new Dictionary<string, string> { ["n"] = "1", ["q"] = "2" }), new TableUpdate.RemoveProperties(["o", "q"]),
+        new TableUpdate.RemoveSnapshots((HashSet<long>)[1]),
+        new TableUpdate.AddSnapshot(new Snapshot(4, 3, 4, 9, "m", null, new Dictionary<string, string> { ["operation"] = "append" }, 1, 7, 5)),
+        new TableUpdate.SetRef(new SnapshotRef("main", 4, false, null, null, null)), new TableUpdate.RemoveRef("t"),
+    ];
+
+    // The bytes a commit writes: an original, the changes (the file before it "p", of 5 ms, made at 9 ms, two entries of the log kept), the metadata.
+    public static TheoryData<string, string, string> Bytes => new()
+    {
+        // Every member there: each rewritten where it was.
+        {
+            """
+            {"metadata-log":[{"m":1}, {"m":2}],"partition-statistics":[{"snapshot-id":1},{"snapshot-id":2}],"statistics":[{"snapshot-id":1}, {"snapshot-id":3}],
+             "snapshot-log":[{"snapshot-id":2},{"snapshot-id":1},{"snapshot-id":3, "x": 1}],"snapshots":[{"snapshot-id":1,"k":0},{"snapshot-id":2},{"snapshot-id":3}],"refs":{"t":{"snapshot-id":1},"u":{"snapshot-id": 2}},
+             "current-snapshot-id":3,"properties":{"o":"1","k": "2"},"default-sort-order-id":0,"sort-orders":[{"o": 0}],"default-spec-id":0,"last-partition-id":999,
+             "partition-specs":[{"p": 0}],"current-schema-id":0,"schemas":[{"s": 0}],"last-column-id":1,"last-updated-ms":5,"last-sequence-number":3,"next-row-id":7,
+             "other":{"x": [1]},"format-version":2}
+            """, "everything", """{"metadata-log":[{"m":2},{"timestamp-ms":5,"metadata-file":"p"}],"partition-statistics":[{"snapshot-id":2}],"statistics":[{"snapshot-id":3}],"snapshot-log":[{"snapshot-id":3, "x": 1},{"timestamp-ms":9,"snapshot-id":4}],"snapshots":[{"snapshot-id":2},{"snapshot-id":3},{"sequence-number":4,"snapshot-id":4,"parent-snapshot-id":3,"timestamp-ms":9,"summary":{"operation":"append"},"manifest-list":"m","schema-id":1,"first-row-id":7,"added-rows":5}],"refs":{"u":{"snapshot-id": 2},"main":{"snapshot-id":4,"type":"branch"}},"current-snapshot-id":4,"properties":{"k":"2","n":"1"},"default-sort-order-id":1,"sort-orders":[{"o": 0},{"order-id":1,"fields":[{"transform":"identity","source-id":2,"direction":"desc","null-order":"nulls-last"}]}],"default-spec-id":1,"last-partition-id":1000,"partition-specs":[{"p": 0},{"spec-id":1,"fields":[{"name":"b","transform":"identity","source-id":2,"field-id":1000}]}],"current-schema-id":1,"schemas":[{"s": 0},{"type":"struct","schema-id":1,"fields":[{"id":2,"name":"b","required":false,"type":"int"}]}],"last-column-id":2,"last-updated-ms":9,"last-sequence-number":4,"next-row-id":12,"other":{"x": [1]},"format-version":3}"""
+        },
+        // None there: those a commit adds something to come after the others, in this order; those it only changes stay out.
+        { """{"a": 1}""", "everything", """{"a":1,"last-sequence-number":4,"last-updated-ms":9,"current-snapshot-id":4,"next-row-id":5,"refs":{"main":{"snapshot-id":4,"type":"branch"}},"snapshots":[{"sequence-number":4,"snapshot-id":4,"parent-snapshot-id":3,"timestamp-ms":9,"summary":{"operation":"append"},"manifest-list":"m","schema-id":1,"first-row-id":7,"added-rows":5}],"snapshot-log":[{"timestamp-ms":9,"snapshot-id":4}],"metadata-log":[{"timestamp-ms":5,"metadata-file":"p"}],"properties":{"n":"1"},"sort-orders":[{"order-id":1,"fields":[{"transform":"identity","source-id":2,"direction":"desc","null-order":"nulls-last"}]}],"default-sort-order-id":1}""" },
+        { """{"a": 1}""", "removals", """{"a":1,"last-updated-ms":9,"metadata-log":[{"timestamp-ms":5,"metadata-file":"p"}],"properties":{}}""" },
+        { """{"a": 1}""", "ids only", """{"a":1,"last-updated-ms":9,"metadata-log":[{"timestamp-ms":5,"metadata-file":"p"}],"default-sort-order-id":0}""" },
+        // Numbers raised without a snapshot, never lowered.
+        { """{"last-sequence-number":3,"next-row-id":7}""", "raises", """{"last-sequence-number":6,"next-row-id":9,"last-updated-ms":9,"metadata-log":[{"timestamp-ms":5,"metadata-file":"p"}]}""" },
+        // main as a file without refs implies it.
+        { """{"current-snapshot-id":3}""", "a branch", """{"current-snapshot-id":3,"last-updated-ms":9,"refs":{"main":{"snapshot-id":3,"type":"branch"},"b":{"snapshot-id":3,"type":"branch","min-snapshots-to-keep":2}},"metadata-log":[{"timestamp-ms":5,"metadata-file":"p"}]}""" },
+    };
+
+    [Theory]
+    [MemberData(nameof(Bytes))]
+    public void A_commit_writes_these_bytes(string original, string change, string expected)
+    {
+        TableUpdate[] updates = change switch
+        {
+            "everything" => Everything,
+            "removals" => [new TableUpdate.RemoveSnapshots((HashSet<long>)[1]), new TableUpdate.RemoveProperties(["o"])],
+            "ids only" => [new TableUpdate.SetCurrentSchema(0), new TableUpdate.SetDefaultSpec(0), new TableUpdate.SetDefaultSortOrder(0)],
+            "raises" => [new TableUpdate.SetLastSequenceNumber(6), new TableUpdate.RaiseNextRowId(5), new TableUpdate.RaiseNextRowId(9)],
+            _ => [new TableUpdate.SetRef(new SnapshotRef("b", 3, false, 2, null, null))],
+        };
+
+        using NativeBufferWriter written = MetadataJson.Commit(Encoding.UTF8.GetBytes(original), new MetadataCommit(new TableChange(updates, []), "p", 5, 9), 2);
+
+        Assert.Equal(expected, Encoding.UTF8.GetString(written.WrittenSpan));
     }
 
     [Theory]

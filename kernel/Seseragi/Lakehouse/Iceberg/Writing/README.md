@@ -37,7 +37,8 @@ entries of data files; and the commit that makes them the table's.
 | `PathTarget.cs`, `PathTables.cs` | `PathTarget`, `PathTable`, `PathTables`: tables at a path, a commit the creation of the next metadata file. |
 | `RetryPolicy.cs` | `RetryPolicy`: `commit.retry.*`, the wait after a lost commit. |
 | `CommitExceptions.cs` | `IcebergCommitConflictException`, `IcebergCommitStateUnknownException`. |
-| `MetadataJson.cs` | `MetadataJson`: the first metadata file of a table, a change made to one, and the parts of both. |
+| `MetadataJson.cs` | `MetadataJson`: the first metadata file of a table, and the parts of every one. |
+| `MetadataJson.Commit.cs` | The same class: a change made to a metadata file. |
 | `ManifestWriter.cs` | `ManifestWriter`: manifests and manifest lists; the types of partition fields. |
 | `PartitionSummaries.cs` | `PartitionSummaries`: a manifest's bounds per partition field; values in the single-value serialization. |
 | `SnapshotSummary.cs` | `SnapshotSummary`: a snapshot's summary and the table's totals. |
@@ -72,5 +73,6 @@ entries of data files; and the commit that makes them the table's.
   `SnapshotChange.AddedDataSequenceNumber`.
 * **A file keeps its own partition spec**: one manifest per spec, also for the files of one commit.
 * **Metadata this kernel does not model is copied.** `MetadataJson.Commit` rewrites the members a change touches and leaves
-  the others as the file has them. A member a change may have to add goes into its `needed` list too.
+  the others as the file has them. A member a change may touch is a row of its `Members`, which says too whether it is added
+  to a file without it (`Adds`) or only changed where it is (`Edits`).
 * **After the commit nothing may fail it**: the hint, and old metadata files deleted, come after the file that decides.

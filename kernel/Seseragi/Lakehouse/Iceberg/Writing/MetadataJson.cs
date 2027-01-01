@@ -1,7 +1,6 @@
 using System.Text.Encodings.Web;
 using System.Text.Json;
 using Kaminari.Sazanami.Buffers;
-using Kaminari.Sazanami.Json;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
 
 namespace Kaminari.Seseragi.Lakehouse.Iceberg.Writing;
@@ -40,7 +39,7 @@ internal sealed record MetadataCommit(TableChange Change, string? PreviousMetada
 /// does not model too (encryption keys, members of later versions of the spec): no table state is lost by a writer
 /// that does not know it.
 /// </summary>
-internal static class MetadataJson
+internal static partial class MetadataJson
 {
     /// <summary>The format version this kernel creates tables of by default (3 when asked for).</summary>
     public const int FormatVersion = 2;
@@ -111,238 +110,6 @@ internal static class MetadataJson
         }
         w.WriteEndObject();
     });
-
-    /// <summary>
-    /// The metadata after <paramref name="commit"/>: <paramref name="original"/> (the file committed on) with the
-    /// snapshots and refs changed (<c>main</c> set: the current snapshot, and an entry of the snapshot log at the commit's
-    /// time, as Java's library logs every change of <c>main</c>), the logs changed with them (the metadata log extended and cut to
-    /// <paramref name="previousVersionsMax"/> entries, the oldest left out), every other member as it was.
-    /// </summary>
-    /// <exception cref="IcebergException">The original is not a JSON object.</exception>
-    public static NativeBufferWriter Commit(ReadOnlySpan<byte> original, MetadataCommit commit, int previousVersionsMax)
-    {
-        Snapshot? added = commit.Change.Added;
-        HashSet<long> removed = [.. commit.Change.RemovedSnapshots];
-        IReadOnlyList<TableUpdate> updates = commit.Change.Updates;
-        // Schemas, specs and properties: those added, the current ones as the change leaves them (-1: the one it added).
-        List<TableUpdate.AddSchema> addedSchemas = [.. updates.OfType<TableUpdate.AddSchema>()];
-        List<PartitionSpec> addedSpecs = [.. updates.OfType<TableUpdate.AddSpec>().Select(static a => a.Spec)];
-        int? currentSchema = updates.OfType<TableUpdate.SetCurrentSchema>().LastOrDefault() is { } setSchema
-            ? setSchema.SchemaId == TableUpdate.LastAdded ? addedSchemas[^1].Schema.SchemaId : setSchema.SchemaId
-            : null;
-        int? defaultSpec = updates.OfType<TableUpdate.SetDefaultSpec>().LastOrDefault() is { } setSpec
-            ? setSpec.SpecId == TableUpdate.LastAdded ? addedSpecs[^1].SpecId : setSpec.SpecId
-            : null;
-        List<SortOrder> addedOrders = [.. updates.OfType<TableUpdate.AddSortOrder>().Select(static a => a.Order)];
-        int? defaultOrder = updates.OfType<TableUpdate.SetDefaultSortOrder>().LastOrDefault() is { } setOrder
-            ? setOrder.OrderId == TableUpdate.LastAdded ? addedOrders[^1].OrderId : setOrder.OrderId
-            : null;
-        // Each property the change sets (its value) or removes (null), in the order the change names them.
-        Dictionary<string, string?> properties = new(StringComparer.Ordinal);
-        foreach (TableUpdate update in updates)
-        {
-            if (update is TableUpdate.SetProperties set)
-                foreach (var (key, value) in set.Updates) properties[key] = value;
-            else if (update is TableUpdate.RemoveProperties unset)
-                foreach (string key in unset.Removals) properties[key] = null;
-        }
-        // A format version raised (never lowered), and the row ids the snapshot added assigned (v3).
-        int? upgrade = updates.OfType<TableUpdate.UpgradeFormatVersion>().Select(static u => (int?)u.FormatVersion).Max();
-        long? raiseRowId = updates.OfType<TableUpdate.RaiseNextRowId>().Select(static u => (long?)u.NextRowId).Max();
-        long? setSequence = updates.OfType<TableUpdate.SetLastSequenceNumber>().Select(static u => (long?)u.SequenceNumber).Max();
-        bool lineage = upgrade >= 3 || added?.AddedRows is not null || raiseRowId is not null;
-        bool sequence = added is not null || setSequence is not null;
-        IReadOnlyList<(string Name, SnapshotRef? Ref)> refChanges = commit.Change.RefChanges;
-        SnapshotRef? main = null;
-        foreach (var (refName, r) in refChanges)
-        {
-            if (refName != "main") continue;
-            main = r ?? throw new ArgumentException("The main branch is never removed.", nameof(commit));
-            if (main.IsTag) throw new ArgumentException("The main branch is never a tag.", nameof(commit));
-        }
-        (string Name, JsonSlot Value)[] members;
-        try
-        {
-            members = JsonFields.Members(original, JsonFields.Root(original), "The table metadata");
-        }
-        catch (Exception e) when (e is FormatException or JsonSyntaxException)
-        {
-            throw new IcebergException($"The table metadata is not valid: {e.Message}", e);
-        }
-
-        // main as a writer that left refs out (or main out of them) implies it: its current snapshot, kept when other refs change.
-        long? currentMain = null;
-        foreach (var (name, value) in members)
-        {
-            if (name == "current-snapshot-id" && JsonFields.Int64(original, value, name) is long id and not -1) currentMain = id;
-        }
-        var buffer = new NativeBufferWriter(original.Length + 4096);
-        try
-        {
-            using var w = new Utf8JsonWriter(buffer, Options);
-            w.WriteStartObject();
-            HashSet<string> written = new(StringComparer.Ordinal);
-            foreach (var (name, value) in members)
-            {
-                written.Add(name);
-                if (!Changed(w, name, value, original)) Raw(w, name, original, value);
-            }
-            // Members the original lacks (writers of older versions of the spec leave some out): a snapshot added needs them.
-            string[] orders = addedOrders.Count > 0 ? ["sort-orders", "default-sort-order-id"] : defaultOrder is not null ? ["default-sort-order-id"] : [];
-            string[] needed =
-            [
-                .. sequence ? (string[])["last-sequence-number"] : [], "last-updated-ms", .. main is null ? (string[])[] : ["current-snapshot-id"],
-                .. lineage ? (string[])["next-row-id"] : [],
-                .. refChanges.Count == 0 ? (string[])[] : ["refs"], .. added is null ? (string[])[] : ["snapshots"],
-                .. main is null ? (string[])[] : ["snapshot-log"], "metadata-log", .. properties.Count > 0 ? (string[])["properties"] : [], .. orders,
-            ];
-            foreach (string name in needed)
-            {
-                if (!written.Contains(name)) Changed(w, name, default, original);
-            }
-            w.WriteEndObject();
-        }
-        catch
-        {
-            buffer.Dispose();
-            throw;
-        }
-        return buffer;
-
-        // Writes a member the commit changes; false for one it leaves as it is.
-        bool Changed(Utf8JsonWriter w, string name, JsonSlot value, ReadOnlySpan<byte> source)
-        {
-            switch (name)
-            {
-                case "format-version" when upgrade is int version:
-                    int was = JsonFields.Int32(source, value, name) ?? 1;
-                    if (version < was) throw new ArgumentException($"A table's format version is never lowered ({was} to {version}).", nameof(commit));
-                    w.WriteNumber(name, version);
-                    return true;
-                case "next-row-id" when lineage:
-                    // Kept when there (an upgrade of a table that has it changes nothing), 0 when the upgrade starts it;
-                    // the row ids a snapshot added assigned after it, raised to what the change asks for.
-                    long next = (value.HasValue ? JsonFields.Int64(source, value, name) ?? 0 : 0) + (added?.AddedRows ?? 0);
-                    w.WriteNumber(name, Math.Max(next, raiseRowId ?? next));
-                    return true;
-                case "last-sequence-number" when sequence:
-                    long last = value.HasValue ? JsonFields.Int64(source, value, name) ?? 0 : 0;
-                    long set = Math.Max(added?.SequenceNumber ?? last, setSequence ?? last);
-                    if (set < last) throw new ArgumentException($"A table's last sequence number is never lowered ({last} to {set}).", nameof(commit));
-                    w.WriteNumber(name, set);
-                    return true;
-                case "last-updated-ms":
-                    w.WriteNumber(name, commit.UpdatedMs);
-                    return true;
-                case "last-column-id" when addedSchemas.Count > 0:
-                    w.WriteNumber(name, Math.Max(JsonFields.Int32(source, value, name) ?? 0, addedSchemas.Max(static a => a.LastColumnId)));
-                    return true;
-                case "schemas" when addedSchemas.Count > 0:
-                    w.WriteStartArray(name);
-                    foreach (JsonSlot item in JsonFields.Items(source, value, name)) w.WriteRawValue(JsonFields.Text(source, item), skipInputValidation: true);
-                    foreach (TableUpdate.AddSchema a in addedSchemas) WriteSchema(w, a.Schema);
-                    w.WriteEndArray();
-                    return true;
-                case "current-schema-id" when currentSchema is not null:
-                    w.WriteNumber(name, currentSchema.Value);
-                    return true;
-                case "partition-specs" when addedSpecs.Count > 0:
-                    w.WriteStartArray(name);
-                    foreach (JsonSlot item in JsonFields.Items(source, value, name)) w.WriteRawValue(JsonFields.Text(source, item), skipInputValidation: true);
-                    foreach (PartitionSpec spec in addedSpecs) WriteSpec(w, spec);
-                    w.WriteEndArray();
-                    return true;
-                case "last-partition-id" when addedSpecs.Any(static a => a.Fields.Count > 0):
-                    w.WriteNumber(name, Math.Max(JsonFields.Int32(source, value, name) ?? PartitionSpec.NoFieldId, addedSpecs.SelectMany(static a => a.Fields).Max(static f => f.FieldId)));
-                    return true;
-                case "default-spec-id" when defaultSpec is not null:
-                    w.WriteNumber(name, defaultSpec.Value);
-                    return true;
-                case "sort-orders" when addedOrders.Count > 0:
-                    w.WriteStartArray(name);
-                    if (value.HasValue)
-                        foreach (JsonSlot item in JsonFields.Items(source, value, name)) w.WriteRawValue(JsonFields.Text(source, item), skipInputValidation: true);
-                    foreach (SortOrder order in addedOrders) WriteSortOrder(w, order);
-                    w.WriteEndArray();
-                    return true;
-                case "default-sort-order-id" when defaultOrder is not null:
-                    w.WriteNumber(name, defaultOrder.Value);
-                    return true;
-                case "properties" when properties.Count > 0:
-                    w.WriteStartObject(name);
-                    HashSet<string> had = new(StringComparer.Ordinal);
-                    if (value.HasValue)
-                    {
-                        foreach (var (key, v) in JsonFields.Members(source, value, name))
-                        {
-                            had.Add(key);
-                            if (!properties.TryGetValue(key, out string? changed)) Raw(w, key, source, v);
-                            else if (changed is not null) w.WriteString(key, changed);
-                        }
-                    }
-                    foreach (var (key, changed) in properties)
-                    {
-                        if (!had.Contains(key) && changed is not null) w.WriteString(key, changed);
-                    }
-                    w.WriteEndObject();
-                    return true;
-                case "current-snapshot-id" when main is not null:
-                    w.WriteNumber(name, main.SnapshotId);
-                    return true;
-                case "refs" when refChanges.Count > 0:
-                    WriteRefs(w, source, value, refChanges, currentMain);
-                    return true;
-                case "snapshots" when added is not null || removed.Count > 0:
-                    w.WriteStartArray(name);
-                    CopyItems(w, source, value, removed, name);
-                    if (added is not null) WriteSnapshot(w, added);
-                    w.WriteEndArray();
-                    return true;
-                case "snapshot-log" when main is not null || removed.Count > 0:
-                    w.WriteStartArray(name);
-                    // Java's rule: an entry of a removed snapshot drops it and every entry before it.
-                    JsonSlot[] log = value.HasValue ? JsonFields.Items(source, value, name) : [];
-                    int from = 0;
-                    for (int i = 0; i < log.Length; i++)
-                    {
-                        if (SnapshotIdOf(source, log[i], name) is long id && removed.Contains(id)) from = i + 1;
-                    }
-                    foreach (JsonSlot item in log.AsSpan(from)) w.WriteRawValue(JsonFields.Text(source, item), skipInputValidation: true);
-                    if (main is not null)
-                    {
-                        w.WriteStartObject();
-                        w.WriteNumber("timestamp-ms", commit.UpdatedMs);
-                        w.WriteNumber("snapshot-id", main.SnapshotId);
-                        w.WriteEndObject();
-                    }
-                    w.WriteEndArray();
-                    return true;
-                case "statistics" or "partition-statistics" when removed.Count > 0:
-                    w.WriteStartArray(name);
-                    CopyItems(w, source, value, removed, name);
-                    w.WriteEndArray();
-                    return true;
-                case "metadata-log":
-                    w.WriteStartArray(name);
-                    JsonSlot[] kept = value.HasValue ? JsonFields.Items(source, value, "metadata-log") : [];
-                    // The new entry and the newest of the old ones, at most the most the table keeps (no entry for a table's
-                    // first metadata file).
-                    int keep = Math.Max(1, previousVersionsMax), extra = commit.PreviousMetadataFile is null ? 0 : 1;
-                    foreach (JsonSlot item in kept.AsSpan(Math.Max(0, kept.Length + extra - keep))) w.WriteRawValue(JsonFields.Text(source, item), skipInputValidation: true);
-                    if (commit.PreviousMetadataFile is not null)
-                    {
-                        w.WriteStartObject();
-                        w.WriteNumber("timestamp-ms", commit.PreviousLastUpdatedMs);
-                        w.WriteString("metadata-file", commit.PreviousMetadataFile);
-                        w.WriteEndObject();
-                    }
-                    w.WriteEndArray();
-                    return true;
-                default:
-                    return false;
-            }
-        }
-    }
 
     /// <summary>
     /// The metadata files a commit's metadata log no longer names: the file committed on and the old log's entries, but
@@ -508,35 +275,6 @@ internal static class MetadataJson
         w.WriteEndObject();
     }
 
-    /// <summary>
-    /// The refs as <paramref name="changes"/> leave them: each set one where it was (a new one after the others, in the
-    /// order the change names them), each removed one left out, the others as they were; <c>main</c> at
-    /// <paramref name="currentMain"/> (the current snapshot) when the refs leave it out and the change does not set it.
-    /// </summary>
-    private static void WriteRefs(Utf8JsonWriter w, ReadOnlySpan<byte> source, JsonSlot refs, IReadOnlyList<(string Name, SnapshotRef? Ref)> changes, long? currentMain)
-    {
-        w.WriteStartObject("refs");
-        Dictionary<string, SnapshotRef?> changed = new(StringComparer.Ordinal);
-        foreach (var (name, r) in changes) changed[name] = r;
-        HashSet<string> written = new(StringComparer.Ordinal);
-        if (refs.HasValue)
-        {
-            foreach (var (name, value) in JsonFields.Members(source, refs, "refs"))
-            {
-                written.Add(name);
-                if (!changed.TryGetValue(name, out SnapshotRef? r)) Raw(w, name, source, value);
-                else if (r is not null) WriteRef(w, r);
-            }
-        }
-        if (currentMain is long main && !written.Contains("main") && !changed.ContainsKey("main"))
-            WriteRef(w, new SnapshotRef("main", main, false, null, null, null));
-        foreach (var (name, r) in changes)
-        {
-            if (r is not null && !written.Contains(name)) WriteRef(w, r);
-        }
-        w.WriteEndObject();
-    }
-
     /// <summary>A ref (<c>{"snapshot-id", "type", retention}</c>), its members in Java's order, those not set left out.</summary>
     public static void WriteRef(Utf8JsonWriter w, SnapshotRef r)
     {
@@ -553,33 +291,6 @@ internal static class MetadataJson
         if (r.MinSnapshotsToKeep is int min) w.WriteNumber("min-snapshots-to-keep", min);
         if (r.MaxSnapshotAgeMs is long snapshotAge) w.WriteNumber("max-snapshot-age-ms", snapshotAge);
         if (r.MaxRefAgeMs is long refAge) w.WriteNumber("max-ref-age-ms", refAge);
-    }
-
-    /// <summary>The items of an array, but those whose <c>snapshot-id</c> is one of <paramref name="leftOut"/>.</summary>
-    private static void CopyItems(Utf8JsonWriter w, ReadOnlySpan<byte> source, JsonSlot array, HashSet<long> leftOut, string what)
-    {
-        if (!array.HasValue) return;
-        foreach (JsonSlot item in JsonFields.Items(source, array, what))
-        {
-            if (leftOut.Count > 0 && SnapshotIdOf(source, item, what) is long id && leftOut.Contains(id)) continue;
-            w.WriteRawValue(JsonFields.Text(source, item), skipInputValidation: true);
-        }
-    }
-
-    private static readonly byte[][] SnapshotIdName = JsonFields.Names("snapshot-id");
-
-    /// <summary>The <c>snapshot-id</c> of an object of a list, or null.</summary>
-    private static long? SnapshotIdOf(ReadOnlySpan<byte> source, JsonSlot item, string what)
-    {
-        Span<JsonSlot> f = stackalloc JsonSlot[1];
-        JsonFields.Collect(source, item, SnapshotIdName, f, $"An entry of {what}");
-        return JsonFields.Int64(source, f[0], $"a snapshot id of {what}");
-    }
-
-    private static void Raw(Utf8JsonWriter w, string name, ReadOnlySpan<byte> source, JsonSlot value)
-    {
-        w.WritePropertyName(name);
-        w.WriteRawValue(JsonFields.Text(source, value), skipInputValidation: true);
     }
 
     private static NativeBufferWriter Document(Action<Utf8JsonWriter> write)

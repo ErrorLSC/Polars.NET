@@ -145,17 +145,33 @@ internal sealed record TableChange(IReadOnlyList<TableUpdate> Updates, IReadOnly
     /// <summary>The snapshot this change adds, or null.</summary>
     public Snapshot? Added => Updates.OfType<TableUpdate.AddSnapshot>().LastOrDefault()?.Snapshot;
 
-    /// <summary>The table's properties as this change leaves <paramref name="before"/> (its sets and removals in order).</summary>
+    /// <summary>Each property this change sets (its value) or removes (null), its last update counting, in the order the change names them.</summary>
+    public Dictionary<string, string?> PropertyChanges
+    {
+        get
+        {
+            Dictionary<string, string?> changes = new(StringComparer.Ordinal);
+            foreach (TableUpdate update in Updates)
+            {
+                if (update is TableUpdate.SetProperties set)
+                    foreach ((string key, string value) in set.Updates) changes[key] = value;
+                else if (update is TableUpdate.RemoveProperties removed)
+                    foreach (string key in removed.Removals) changes[key] = null;
+            }
+            return changes;
+        }
+    }
+
+    /// <summary>The table's properties as this change leaves <paramref name="before"/>.</summary>
     public IReadOnlyDictionary<string, string> PropertiesAfter(IReadOnlyDictionary<string, string> before)
     {
-        if (!Updates.Any(static u => u is TableUpdate.SetProperties or TableUpdate.RemoveProperties)) return before;
+        Dictionary<string, string?> changes = PropertyChanges;
+        if (changes.Count == 0) return before;
         Dictionary<string, string> after = new(before, StringComparer.Ordinal);
-        foreach (TableUpdate update in Updates)
+        foreach ((string key, string? value) in changes)
         {
-            if (update is TableUpdate.SetProperties set)
-                foreach ((string key, string value) in set.Updates) after[key] = value;
-            else if (update is TableUpdate.RemoveProperties removed)
-                foreach (string key in removed.Removals) after.Remove(key);
+            if (value is null) after.Remove(key);
+            else after[key] = value;
         }
         return after;
     }
