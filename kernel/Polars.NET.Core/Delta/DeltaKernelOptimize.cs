@@ -116,7 +116,7 @@ internal static class DeltaKernelOptimize
         }
         if (full) throw new DeltaException("OPTIMIZE FULL is only supported for clustered tables.");
         List<(string Column, string? Value)> filters = PartitionFilters(snapshot, partitionFilters);
-        string[]? zOrderBy = ZOrderColumns(snapshot, zOrderColumns);
+        string[]? zOrderBy = zOrderColumns is null ? null : [.. zOrderColumns.Select(c => Compaction.ZOrderColumn(snapshot, c))];
 
         // Files of the chosen partitions, by partition.
         List<List<AddAction>> partitions = [.. Compaction.ByPartition(snapshot, snapshot.Files.Where(file => InPartitions(snapshot, file, filters)))];
@@ -131,19 +131,6 @@ internal static class DeltaKernelOptimize
 
         Transaction transaction = Compaction.Begin(table.FileSystem, snapshot, bins.SelectMany(static b => b), WherePredicate(partitionFilters), zOrderColumns ?? []);
         return new Pending(transaction, plan, partitions.Sum(p => p.Count));
-
-        // The Z-order columns by the table's names (given in any case, as Spark resolves them); checked.
-        static string[]? ZOrderColumns(Snapshot snapshot, string[]? zOrderColumns) => zOrderColumns is null ? null : [.. zOrderColumns.Select(column =>
-        {
-            StructField field = snapshot.Schema.Fields.FirstOrDefault(f => string.Equals(f.Name, column, StringComparison.OrdinalIgnoreCase))
-                ?? throw new DeltaException(
-                    $"The table has no column '{column}' to Z-order by (its columns: {string.Join(", ", snapshot.Schema.Fields.Select(f => f.Name))}).");
-            if (snapshot.PartitionColumns.Contains(field.Name))
-                throw new DeltaException($"'{column}' is a partition column: every row of a partition has the same value, so Z-ordering by it does nothing.");
-            if (field.Type is not (PrimitiveType or DecimalType) || field.Type is PrimitiveType { Name: PrimitiveType.Binary or PrimitiveType.Variant })
-                throw new DeltaException($"The column '{column}' of type {field.Type} cannot be Z-ordered by.");
-            return field.Name;
-        })];
     }
 
     /// <summary>Commits an optimize's plan with Spark's metrics, then a checkpoint when due.</summary>
@@ -313,20 +300,13 @@ internal static class DeltaKernelOptimize
         else
         {
             long height = bin.Sum(table.LiveRows);
-            long files = Math.Max(1, bin.Sum(f => f.Size) / target);
-            maxRows = (ulong)Math.Max(1, (height + files - 1) / files);
+            maxRows = (ulong)Compaction.RowsPerFile(bin, height, target);
             rows = ZOrdered(Rows, zOrderColumns, height);
         }
         return DeltaKernelWrite.WriteFiles(table, rows, schema, now, checkNotNull: false, maxRows, approxBytesPerFile: 0, cancellationToken: cancellationToken);
     }
 
     // ------------------------------------------------------------------ liquid clustering
-
-    /// <summary>The range ids a clustering column is cut into (Spark's <c>mdc.rangeId.max</c>).</summary>
-    private const int RangeIds = 1000;
-
-    /// <summary>The rows sampled for the range boundaries.</summary>
-    private const int SampleRows = 100_000;
 
     private const string BucketColumn = "__seseragi_cluster_bucket";
     private const string SampleIndexColumn = "__seseragi_sample_index";
@@ -421,7 +401,7 @@ internal static class DeltaKernelOptimize
         using (RecordBatch batch = Sample(Rows, Keys(), totalRows))
         {
             IArrowArray[] sample = [.. Enumerable.Range(0, columns.Count).Select(batch.Column)];
-            boundaries = [.. sample.Select(c => RangeBoundaries.FromSample(c, RangeIds))];
+            boundaries = [.. sample.Select(c => RangeBoundaries.FromSample(c, Compaction.RangeIds))];
             bucketBoundaries = ClusteringKeys.BucketBoundaries(sample, boundaries, buckets, Random.Shared);
         }
 
@@ -460,11 +440,11 @@ internal static class DeltaKernelOptimize
 
     /// <summary>
     /// Every n-th row of <paramref name="keys"/> over <paramref name="rows"/> (<paramref name="count"/> rows, of which
-    /// about <see cref="SampleRows"/> are taken), as one batch for the caller to dispose.
+    /// about <see cref="Compaction.SampleRows"/> are taken), as one batch for the caller to dispose.
     /// </summary>
     private static RecordBatch Sample(Func<LazyFrameHandle> rows, ExprHandle[] keys, long count)
     {
-        long step = Math.Max(1, count / SampleRows);
+        long step = Math.Max(1, count / Compaction.SampleRows);
         using LazyFrameHandle indexed = PolarsWrapper.LazyFrameWithRowIndex(rows(), SampleIndexColumn, 0);
         LazyFrameHandle sampled = PolarsWrapper.LazyFilter(PolarsWrapper.LazyClone(indexed),
             PolarsWrapper.Eq(PolarsWrapper.Rem(PolarsWrapper.Col(SampleIndexColumn), PolarsWrapper.Lit(step)), PolarsWrapper.Lit(0L)));
@@ -483,7 +463,7 @@ internal static class DeltaKernelOptimize
     /// <summary>
     /// The rows (of <paramref name="height"/> live rows; taken from <paramref name="rows"/> twice: a sample, then the data)
     /// sorted along a Z-order curve over the columns. As Spark's OPTIMIZE ZORDER BY keys them: each value's range id
-    /// among at most <see cref="RangeIds"/> ranges cut from a sample, the ids interleaved, column 0 first; then, unlike
+    /// among at most <see cref="Compaction.RangeIds"/> ranges cut from a sample, the ids interleaved, column 0 first; then, unlike
     /// Spark, the ids are scaled to one width (<see cref="ClusteringKeys.Scaled"/>) so that a column of few values
     /// clusters too, and the rows are sorted (Spark's <c>mdc.sortWithinFiles</c>) so that row groups and pages skip as
     /// well as files. The engine sorts by the key, made batch by batch, spilling when it must: nothing but the sample
@@ -493,7 +473,7 @@ internal static class DeltaKernelOptimize
     {
         RangeBoundaries[] boundaries;
         using (RecordBatch sample = Sample(rows, [.. columns.Select((c, i) => PolarsWrapper.Alias(PolarsWrapper.Col(c), $"c{i}"))], height))
-            boundaries = [.. Enumerable.Range(0, columns.Length).Select(i => RangeBoundaries.FromSample(sample.Column(i), RangeIds))];
+            boundaries = [.. Enumerable.Range(0, columns.Length).Select(i => RangeBoundaries.FromSample(sample.Column(i), Compaction.RangeIds))];
         using DataTypeHandle binary = PolarsWrapper.NewPrimitiveType((int)PlDataType.Binary);
         ExprHandle key = PolarsWrapper.MapMany(PolarsWrapper.Col(columns[0]), [.. columns.Skip(1).Select(PolarsWrapper.Col)], Keys, binary);
         return PolarsWrapper.LazyFrameSort(rows(), [key], [false], [false], maintainOrder: false);

@@ -1,4 +1,5 @@
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
+using Kaminari.Seseragi.Lakehouse.Delta.Schema;
 using Kaminari.Seseragi.Lakehouse.Engine;
 
 namespace Kaminari.Seseragi.Lakehouse.Delta;
@@ -42,6 +43,35 @@ internal static class Compaction
             size += file.Size;
         }
         if (bin.Count > 0) yield return bin;
+    }
+
+    /// <summary>The ranges the values of a column that rows are clustered by are cut into (Spark's <c>mdc.rangeId.max</c>).</summary>
+    public const int RangeIds = 1000;
+
+    /// <summary>About how many rows are looked at for where those ranges end.</summary>
+    public const int SampleRows = 100_000;
+
+    /// <summary>A column to Z-order by, as the table writes its name, which may be given in any case, as Spark resolves it.</summary>
+    /// <exception cref="DeltaException">There is none, or rows are not Z-ordered by it.</exception>
+    public static string ZOrderColumn(Snapshot table, string column)
+    {
+        StructField field = table.Schema.Fields.FirstOrDefault(f => string.Equals(f.Name, column, StringComparison.OrdinalIgnoreCase))
+            ?? throw new DeltaException($"The table has no column '{column}' to Z-order by (its columns: {string.Join(", ", table.Schema.Fields.Select(static f => f.Name))}).");
+        if (table.PartitionColumns.Contains(field.Name))
+            throw new DeltaException($"'{column}' is a partition column: every row of a partition has the same value, so Z-ordering by it does nothing.");
+        if (field.Type is not (PrimitiveType or DecimalType) || field.Type is PrimitiveType { Name: PrimitiveType.Binary or PrimitiveType.Variant })
+            throw new DeltaException($"The column '{column}' of type {field.Type} cannot be Z-ordered by.");
+        return field.Name;
+    }
+
+    /// <summary>The rows each file gets, at most, of those that are written in an order: as Spark makes max(1, ⌊bytes / target⌋) files of them.</summary>
+    /// <param name="files">The files the rows are in now.</param>
+    /// <param name="rows">How many there are.</param>
+    /// <param name="target">The size a file is to have.</param>
+    public static long RowsPerFile(IEnumerable<AddAction> files, long rows, long target)
+    {
+        long count = Math.Max(1, files.Sum(static f => f.Size) / target);
+        return Math.Max(1, (rows + count - 1) / count);
     }
 
     /// <summary>The same file, marked as rows rearranged rather than changed (clustered files with their cube).</summary>
