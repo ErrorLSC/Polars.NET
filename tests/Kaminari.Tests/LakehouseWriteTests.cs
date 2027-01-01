@@ -336,6 +336,11 @@ public sealed class LakehouseWriteTests : IDisposable
         Assert.Contains("is read, not changed", Refused("DELETE FROM lake.t VERSION AS OF 0 WHERE id = 1").Reason);
         _catalog.Execute("CREATE TABLE held (a INTEGER)");
         Assert.Contains("held has no earlier versions", Assert.Throws<SqlException>(() => _catalog.Query("SELECT * FROM held VERSION AS OF 0")).Reason);
+
+        other.Add("read", Lakehouse.Delta(_directory));
+        Assert.Contains("read was added to be read alone", Assert.Throws<SqlException>(() => other.Execute("VACUUM read.t")).Reason);
+        _catalog.Execute("RESTORE lake.t TO TIMESTAMP AS OF @at", ("at", before.AddMinutes(1)));
+        Assert.Equal([1], _catalog.Query("SELECT * FROM lake.t").ToList<int>());
     }
 
     [Fact]

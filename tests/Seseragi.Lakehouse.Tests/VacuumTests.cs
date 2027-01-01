@@ -74,6 +74,29 @@ public class VacuumTests
         Assert.Equal(after.Version, Snapshot.Load(fs).Version);
     }
 
+    /// <summary>The files are gone by then: that it ended is told of the table as another writer has altered it meanwhile.</summary>
+    [Fact]
+    public void ATableAlteredWhileFilesAreDeleted_IsNoConflict()
+    {
+        var (fs, latest) = Table();
+        VacuumResult result = Vacuum.Run(new AlteredAtDelete(fs), latest, now: Now);
+        Assert.Contains("a.parquet", result.Files);
+        List<HistoryEntry> history = History.Read(fs);
+        Assert.Equal(["VACUUM END", "SET TBLPROPERTIES", "VACUUM START"], history.Take(3).Select(static h => h.CommitInfo!.Operation));
+    }
+
+    private sealed class AlteredAtDelete(IWritableFileSystem inner) : ForwardingFileSystem(inner)
+    {
+        private bool _isDone;
+
+        public override ValueTask<bool> DeleteAsync(string path, bool async, CancellationToken cancellationToken)
+        {
+            if (!_isDone) AlterTable.SetProperties(Inner, Snapshot.Load(Inner), new Dictionary<string, string> { ["my.owner"] = "me" });
+            _isDone = true;
+            return base.DeleteAsync(path, async, cancellationToken);
+        }
+    }
+
     [Fact]
     public void Lite_DeletesFilesWhoseRemovesACheckpointDropped()
     {

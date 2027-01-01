@@ -39,11 +39,19 @@ internal static class DeltaUpkeep
     public static async ValueTask RestoreAsync(DeltaTarget target, string name, SqlTableVersion version, bool async, CancellationToken cancellationToken)
     {
         LocalFileSystem files = new(target.Directory);
+        Snapshot then;
         try
         {
-            Snapshot then = version is SqlTableVersion.Number n
+            then = version is SqlTableVersion.Number n
                 ? await Snapshot.LoadAsync(files, n.Item, async, cancellationToken).ConfigureAwait(false)
                 : await Snapshot.LoadAsOfAsync(files, ((SqlTableVersion.Time)version).Item, async, cancellationToken).ConfigureAwait(false);
+        }
+        catch (DeltaException e) when (IsOfVersion(e))
+        {
+            throw NoVersion(name, e);
+        }
+        try
+        {
             RestoreResult done = await Restore.RunAsync(files, target.Snapshot!, then, ignoreMissingFiles: false, protocolDowngradeAllowed: false, null, async, cancellationToken).ConfigureAwait(false);
             if (done.Version is { } made) await TableCommits.TryCheckpointAsync(files, target.Directory, made, async).ConfigureAwait(false);
         }
@@ -51,10 +59,6 @@ internal static class DeltaUpkeep
         {
             throw Refused($"{e.Files.Count} {(e.Files.Count == 1 ? "file" : "files")} of version {e.Version} of {name} {(e.Files.Count == 1 ? "is" : "are")} no longer there, such as {e.Files[0]}",
                 "A VACUUM deletes the files that only versions older than the table keeps have: bring back a later one.");
-        }
-        catch (DeltaException e) when (IsOfVersion(e))
-        {
-            throw NoVersion(name, e);
         }
     }
 
