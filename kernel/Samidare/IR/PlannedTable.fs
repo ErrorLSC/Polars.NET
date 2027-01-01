@@ -1,11 +1,13 @@
 namespace Kaminari.Samidare.IR
 
+open System
 open System.Collections.Generic
 
 /// A table that is the rows of a plan (a SQL query, a view, files under the names of a row type's members): no backend reads it. The front ends write its
 /// plan where a query scans it, before they optimize the whole (PlannedTables.expand), so that a filter over it reaches the tables beneath.
 [<Sealed>]
-type PlannedTable internal (name: string, schema: LogicalSchema, plan: LogicalPlan, sources: SourceBinding array, inAnyOrder: bool) =
+type PlannedTable internal (name: string, schema: LogicalSchema, plan: LogicalPlan, sources: SourceBinding array, inAnyOrder: bool, live: LiveTable) =
+    internal new(name, schema, plan, sources, inAnyOrder) = PlannedTable(name, schema, plan, sources, inAnyOrder, null)
     /// The plan, whose columns are the schema's, not optimized.
     member _.Plan = plan
     /// What its Scan slots read: no planned table is among them.
@@ -14,10 +16,100 @@ type PlannedTable internal (name: string, schema: LogicalSchema, plan: LogicalPl
     member _.InAnyOrder = inAnyOrder
     member _.Name = name
     member _.Schema = schema
+    /// What makes the plan again where the tables it reads are others; null: it is always this one.
+    member internal _.Live: LiveTable = live
+    /// The table as it is now: this one, where nothing it reads was changed. What keeps a planned table to read it later asks for this each time.
+    member internal this.Latest: PlannedTable = if isNull live then this else live.Latest
+    member internal _.With(live: LiveTable) = PlannedTable(name, schema, plan, sources, inAnyOrder, live)
 
     interface ILogicalTableSource with
         member _.Name = name
         member _.Schema = schema
+
+/// A statement over tables that may change: its plan, made again when it is asked for after they did. They did where `isSame`, what the plan hangs on beside other
+/// statements, says so, or where one of the live tables asked for their `Latest` while it was made is another now.
+and [<Sealed; AllowNullLiteral>] LiveTable private (again: Func<struct (ILogicalTableSource * Func<bool>)>) =
+    /// What is asked for on this thread: every statement is looked at once for it, however many read it.
+    [<ThreadStatic; DefaultValue>]
+    static val mutable private asked: Dictionary<LiveTable, PlannedTable>
+
+    /// The live tables read for the plan that is being made on this thread.
+    [<ThreadStatic; DefaultValue>]
+    static val mutable private read: HashSet<PlannedTable>
+
+    [<VolatileField>]
+    let mutable made: LiveMade = null
+
+    /// (Two threads may do so at once: either plan is right.)
+    member private this.Make(plan: Func<struct (ILogicalTableSource * Func<bool>)>) : ILogicalTableSource =
+        let outer = LiveTable.read
+        let own = HashSet<PlannedTable>(HashIdentity.Reference)
+        LiveTable.read <- own
+        try
+            match plan.Invoke() with
+            | struct (:? PlannedTable as table, isSame) when not (isNull isSame) || own.Count > 0 ->
+                let table = table.With this
+                made <- LiveMade(table, isSame, Seq.toArray own)
+                table
+            | struct (other, _) -> other
+        finally
+            LiveTable.read <- outer
+
+    /// `get`, once for what is asked for on this thread. One that is asked for while it is worked out reads itself.
+    member private this.Once(get: unit -> ILogicalTableSource) : ILogicalTableSource =
+        let isFirst = isNull LiveTable.asked
+        if isFirst then LiveTable.asked <- Dictionary<LiveTable, PlannedTable>(HashIdentity.Reference)
+        let asked = LiveTable.asked
+        try
+            match asked.TryGetValue this with
+            | true, known when isNull (box known) ->
+                raise (InvalidOperationException "A query reads itself: it was added to a catalog under the name of a table that it reads. Keep that table under another name, or add the query's rows as they are now: query.ToDataFrame().")
+            | true, known -> known
+            | _ ->
+                asked.[this] <- Unchecked.defaultof<PlannedTable>
+                let mutable isDone = false
+                try
+                    let table = get ()
+                    match table with
+                    | :? PlannedTable as planned -> asked.[this] <- planned
+                    | _ -> asked.Remove this |> ignore
+                    isDone <- true
+                    table
+                finally
+                    if not isDone then asked.Remove this |> ignore
+        finally
+            if isFirst then LiveTable.asked <- null
+
+    member private this.Now: PlannedTable =
+        this.Once(fun () ->
+            let known = made
+            let isCurrent =
+                not (isNull known)
+                && (isNull known.IsSame || known.IsSame.Invoke())
+                && known.Read |> Array.forall (fun (table: PlannedTable) -> obj.ReferenceEquals((table.Live: LiveTable).Now, table))
+            if isCurrent then known.Table else this.Make again)
+        :?> PlannedTable
+
+    member this.Latest: PlannedTable =
+        let table = this.Now
+        if not (isNull LiveTable.read) then LiveTable.read.Add table |> ignore
+        table
+
+    /// The table of a statement whose plan `first` makes now and `again` later, each with what tells whether the plan is still the same.
+    static member Of(first: Func<struct (ILogicalTableSource * Func<bool>)>, again: Func<struct (ILogicalTableSource * Func<bool>)>) : ILogicalTableSource =
+        let live = LiveTable again
+        live.Once(fun () -> live.Make first)
+
+    /// That of what hangs on other live tables alone; no live one where it reads none.
+    static member Of(made: Func<ILogicalTableSource>) : ILogicalTableSource =
+        let plan = Func<_>(fun () -> struct (made.Invoke(), null))
+        LiveTable.Of(plan, plan)
+
+/// A plan as it was made: what tells whether it is still the same, and the live tables it read.
+and [<Sealed; AllowNullLiteral>] internal LiveMade(table: PlannedTable, isSame: Func<bool>, read: PlannedTable array) =
+    member _.Table: PlannedTable = table
+    member _.IsSame: Func<bool> = isSame
+    member _.Read: PlannedTable array = read
 
 module internal PlannedTables =
 

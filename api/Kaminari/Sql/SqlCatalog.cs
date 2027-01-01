@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.ComponentModel;
 using System.Diagnostics.CodeAnalysis;
 using System.Text;
@@ -56,14 +57,14 @@ public sealed partial class SqlCatalog : IDisposable
     /// </summary>
     public bool AllowFileReads { get; init; }
 
-    /// <summary>Adds files (<c>Query.ScanParquet(path)</c>) or a SQL query (<c>catalog.Query(sql)</c>) as a table.</summary>
+    /// <summary>Adds files (<c>Query.ScanParquet(path)</c>) or a SQL query (<c>catalog.Query(sql)</c>), which reads its tables anew each time, as a table.</summary>
     /// <param name="name">The table's name, found in any case.</param>
     /// <param name="query">Its rows.</param>
-    /// <exception cref="ArgumentException">There is a table of this name.</exception>
+    /// <exception cref="ArgumentException">There is a table of this name, or the query reads one of this name itself.</exception>
     public void Add(string name, Query query)
     {
         ArgumentNullException.ThrowIfNull(query);
-        Add(name, query.Table);
+        Add(name, query.Statement);
     }
 
     /// <summary>Adds rows held in memory as a table. The frame stays the caller's: a query that begins once it is disposed fails.</summary>
@@ -85,7 +86,7 @@ public sealed partial class SqlCatalog : IDisposable
     {
         ArgumentNullException.ThrowIfNull(query);
         if ((query as Query<T> ?? (query as DataFrame<T>)?.Query) is not { } own) throw new ArgumentException($"The query is a {ClrTypeHelper.NameOf(query.GetType())}, which the engine cannot take in: read its rows, and give them with Query.ScanRows(rows).", nameof(query));
-        Add(name, ValueNames.Named<T>(own.AsTable(), Uuids.Of<T>));
+        Add(name, LiveTable.Of(() => ValueNames.Named<T>(own.AsTable(), Uuids.Of<T>)));
     }
 
     /// <summary>Not to be called: a table is a query, <c>Query.ScanParquet(path)</c> for files.</summary>
@@ -99,9 +100,24 @@ public sealed partial class SqlCatalog : IDisposable
         ArgumentException.ThrowIfNullOrWhiteSpace(name);
         if (_tables.Has(name)) throw new ArgumentException($"The catalog has a table or a view '{name}' (case does not tell names apart). Remove it first to put another in its place.", nameof(name));
         _tables.Register(name, table is MemoryBatchSource rows ? rows.Named(name) : table);
+        if (table is not PlannedTable query) return;
+        try
+        {
+            _ = query.Latest; // one that read a table of this name reads itself now
+        }
+        catch (InvalidOperationException e)
+        {
+            _tables.Unregister(name);
+            throw new ArgumentException(e.Message, nameof(table), e);
+        }
+        catch
+        {
+            _tables.Unregister(name);
+            throw;
+        }
     }
 
-    /// <summary>Removes a table or a view, whoever made it. Queries made before keep it.</summary>
+    /// <summary>Removes a table or a view, whoever made it. A query that reads it fails from then on, until there is one of this name again.</summary>
     /// <returns>Whether there was one.</returns>
     public bool Remove(string name)
     {
@@ -132,7 +148,7 @@ public sealed partial class SqlCatalog : IDisposable
         if (!_tables.RegisterFunction(name, SqlFrontend.Function(name, function))) throw new ArgumentException($"The catalog has a function '{name}' (case does not tell names apart, nor do parameters). Remove it first to put another in its place.", nameof(name));
     }
 
-    /// <summary>Removes a function. Queries made before keep it.</summary>
+    /// <summary>Removes a function. A query that calls it fails from then on, until there is one of this name again.</summary>
     /// <returns>Whether there was one.</returns>
     public bool RemoveFunction(string name)
     {
@@ -141,7 +157,8 @@ public sealed partial class SqlCatalog : IDisposable
     }
 
     /// <summary>
-    /// A query written in SQL over the tables there are now. The text is read and its names and types are resolved here; the rows are read each time it runs (<c>ToList&lt;T&gt;()</c>, <c>ToDataReader()</c>).
+    /// A query written in SQL over the catalog's tables. The text is read and its names and types are resolved here. It is a statement, no rows: each time it runs (<c>ToList&lt;T&gt;()</c>, <c>ToDataReader()</c>) it
+    /// reads the tables there are then, and a run that has begun goes on over those it began with. Rows that are to stay as they are now are a frame: <c>ToDataFrame()</c>.
     /// </summary>
     /// <param name="sql">
     /// One query (<c>SELECT</c>, <c>WITH</c>), without statements that write (<c>COPY</c>: <c>Execute</c>); or what tells of the catalog in rows of its own: <c>SHOW TABLES</c> (each name and its kind: <c>TABLE</c>, made by SQL, <c>VIEW</c>,
@@ -218,15 +235,15 @@ public sealed partial class SqlCatalog : IDisposable
     /// <remarks>
     /// <para>Tables are made by <c>CREATE TABLE t (column type [NOT NULL] [DEFAULT value], ...)</c> and <c>CREATE TABLE t AS SELECT ...</c>, and changed by <c>INSERT INTO</c>, <c>UPDATE</c>, <c>DELETE FROM</c>,
     /// <c>MERGE INTO</c>, <c>TRUNCATE</c> and <c>ALTER TABLE</c>. They are held in memory and go with the catalog (<see cref="Dispose"/>). What the program added (<see cref="Add(string, Query)"/>) is never changed by a text.
-    /// A query made before keeps the rows there were.</para>
-    /// <para><c>CREATE VIEW v AS SELECT ...</c> keeps the query's text, which is read anew each time: rows inserted later are seen. (A query added by <see cref="Add(string, Query)"/> is of the rows there were.)</para>
+    /// A query made before reads the tables as they are each time it runs; rows that are to stay as they were are a frame (<see cref="Query.ToDataFrame"/>).</para>
+    /// <para><c>CREATE VIEW v AS SELECT ...</c> keeps the query's text, which is read anew each time: rows inserted later are seen, as by a query added by <see cref="Add(string, Query)"/>.</para>
     /// <para><c>COPY table | (query) TO 'path' (options)</c> writes there and then:
     /// <c>catalog.Execute("COPY (SELECT * FROM sales WHERE paid) TO 'paid.parquet' (COMPRESSION zstd)")</c>. The format is the path's extension, or <c>FORMAT</c>: PARQUET, CSV, JSON, ARROW, AVRO, XLSX.
     /// One file is there whole or not at all, as <see cref="Query.WriteParquet(string, Seseragi.Files.Parquet.ParquetWriteOptions)"/> has it; with <c>PARTITION_BY (year, month)</c> files are written under the path, which fails where
     /// some are there already, unless <c>APPEND</c> is said, which adds to them, or <c>OVERWRITE</c>, which deletes every file under the path once the new ones are written. A text given to <c>Query</c> never writes.</para>
     /// <para><c>CREATE FUNCTION band(x DOUBLE) RETURNS VARCHAR RETURN CASE WHEN x > 10 THEN 'high' ELSE 'low' END</c> makes a function of an expression of its parameters, which the catalog's queries call as one of <see cref="AddFunction"/>;
     /// <c>CREATE FUNCTION band(x) AS ...</c> (or <c>MACRO</c>) one that takes values of any type its body has a meaning for. <c>CREATE OR REPLACE</c> puts it in the place of another, <c>DROP FUNCTION [IF EXISTS] band</c> takes one away.
-    /// It lives as long as the catalog. A function, as a query, keeps the functions it was made with.</para>
+    /// It lives as long as the catalog. A function keeps the functions it was made with.</para>
     /// </remarks>
     /// <param name="sql">The statement.</param>
     /// <param name="parameters">The values of the <c>@name</c>s in the text, which may be the path and what options are given, too.</param>
@@ -334,21 +351,36 @@ public sealed partial class SqlCatalog : IDisposable
 
     internal async ValueTask<Query> QueryAsync(SqlStatementText statement, bool async, CancellationToken cancellationToken)
     {
-        Kernel.SqlReading reading = await ReadingAsync(statement, async, cancellationToken).ConfigureAwait(false);
+        // (Files are opened once for the query, and read each time it runs.)
+        ConcurrentDictionary<string, ILogicalTableSource> files = [];
+        Kernel.SqlReading reading = await ReadingAsync(statement, files, async, cancellationToken).ConfigureAwait(false);
+        return new((PlannedTable)LiveTable.Of(() => Made(reading), () => Made(DualMode.Sync(FilesAsync(statement, files, false, CancellationToken.None)))));
+
+        (ILogicalTableSource, Func<bool>) Made(Kernel.SqlReading read)
+        {
+            PlannedTable table = Bound(read, statement);
+            if (statement.Query?.Value is not null) return (table, read.IsSame());
+            // (What tells of the catalog hangs on all there is in it.)
+            long version = _tables.Version;
+            return (table, () => _tables.Version == version);
+        }
+    }
+
+    // A statement that gives rows, over the tables there are.
+    private PlannedTable Bound(Kernel.SqlReading reading, SqlStatementText statement)
+    {
         if (statement.ShowsTables) return Told(["name", "kind"], [.. SqlFrontend.Listed(_tables).Select(static t => (string?[])[t.Item1, t.Item2])]);
         if (statement.Describes) return Told(["column_name", "column_type", "null", "default"], [.. SqlFrontend.Described(reading, statement).Select(static c => (string?[])[c.Item1, c.Item2, c.Item3 ? "YES" : "NO", c.Item4])]);
         if (statement.Explained?.Value is { } explained) return Told(["plan"], [.. Explained(reading, explained).Split('\n').Select(static line => (string?[])[line])]);
-        Query query = new(SqlFrontend.Table(reading, statement));
-        foreach (ILogicalTableSource table in reading.Read) _made[table].IsLent = true;
-        return query;
+        return SqlFrontend.Table(reading, statement);
     }
 
     // Rows of texts (without a type of their own: Native AOT has no code to write one by), in the order they are given.
-    private static Query Told(string[] columns, string?[][] rows)
+    private static PlannedTable Told(string[] columns, string?[][] rows)
     {
         Schema schema = new([.. columns.Select((c, i) => new Field(c, StringViewType.Default, System.Array.Exists(rows, r => r[i] is null)))], null);
         MemoryBatchSource table = new("rows", schema, rows.Length == 0 ? [] : [new RecordBatch(schema, [.. columns.Select((_, i) => Column(i))], rows.Length)]);
-        return new(SqlFrontend.Table(table.Name, LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), table.Schema), [SourceBinding.NewTable(table)]));
+        return SqlFrontend.Table(table.Name, LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), table.Schema), [SourceBinding.NewTable(table)]);
 
         IArrowArray Column(int at)
         {
@@ -395,19 +427,24 @@ public sealed partial class SqlCatalog : IDisposable
 
     internal async ValueTask<long> RunAsync(SqlStatementText statement, bool async, CancellationToken cancellationToken)
     {
-        Kernel.SqlReading reading = await ReadingAsync(statement, async, cancellationToken).ConfigureAwait(false);
+        Kernel.SqlReading reading = await ReadingAsync(statement, [], async, cancellationToken).ConfigureAwait(false);
         return statement.IsCopy
             ? await new CopyRun(SqlFrontend.Copy(reading, statement)).RunAsync(async, cancellationToken).ConfigureAwait(false)
             : await ChangeAsync(reading, statement, async, cancellationToken).ConfigureAwait(false);
     }
 
     // The catalog for a statement: the files that its text names are opened, and those of the views it reads; all of a text are understood before the first is looked for, and those read alike are opened once.
-    private async ValueTask<Kernel.SqlReading> ReadingAsync(SqlStatementText statement, bool async, CancellationToken cancellationToken)
+    private ValueTask<Kernel.SqlReading> ReadingAsync(SqlStatementText statement, ConcurrentDictionary<string, ILogicalTableSource> alike, bool async, CancellationToken cancellationToken)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        return FilesAsync(statement, alike, async, cancellationToken);
+    }
+
+    // The same, for a query made before the catalog was disposed too: what the program added is still there.
+    private async ValueTask<Kernel.SqlReading> FilesAsync(SqlStatementText statement, ConcurrentDictionary<string, ILogicalTableSource> alike, bool async, CancellationToken cancellationToken)
+    {
         cancellationToken.ThrowIfCancellationRequested();
         Dictionary<Kernel.SqlFiles, ILogicalTableSource> opened = [];
-        Dictionary<string, ILogicalTableSource> alike = [];
         HashSet<string> views = new(StringComparer.OrdinalIgnoreCase);
         Queue<(string Text, Kernel.SqlReads Reads)> texts = new([(statement.Text, statement.Reads)]);
         while (texts.TryDequeue(out (string Text, Kernel.SqlReads Reads) text))
@@ -422,7 +459,7 @@ public sealed partial class SqlCatalog : IDisposable
             for (int i = 0; i < reads.Length; i++)
             {
                 string key = files[i].Key;
-                if (!alike.TryGetValue(key, out ILogicalTableSource? table)) alike.Add(key, table = await reads[i].OpenAsync(async, cancellationToken).ConfigureAwait(false));
+                if (!alike.TryGetValue(key, out ILogicalTableSource? table)) alike[key] = table = await reads[i].OpenAsync(async, cancellationToken).ConfigureAwait(false);
                 opened[text.Reads.Files[i]] = table;
             }
             foreach (string name in text.Reads.Tables)

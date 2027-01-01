@@ -68,12 +68,18 @@ type SqlCatalog() =
     let tables = ResizeArray<string * SqlTable>()
     let functions = System.Collections.Generic.Dictionary<string, SqlFunction>(StringComparer.OrdinalIgnoreCase)
     let mutable zone = "UTC"
+    let mutable version = 0L
+    let changed () = version <- version + 1L
+
+    /// Another number after each change of the tables or functions.
+    member internal _.Version = version
 
     /// Registers a table under a name; a name registered again (exactly) is replaced.
     member this.Register(name: string, source: ILogicalTableSource) = this.Put(name, SqlTable.Given source)
 
     member internal _.Put(name: string, table: SqlTable) =
         if String.IsNullOrEmpty name then invalidArg (nameof name) "A table needs a name."
+        changed ()
         match tables.FindIndex(fun (n, _) -> n = name) with
         | -1 -> tables.Add((name, table))
         | i -> tables.[i] <- (name, table)
@@ -107,13 +113,19 @@ type SqlCatalog() =
         tables |> Seq.tryPick (fun (n, table) -> match table with SqlTable.View view when String.Equals(n, name, StringComparison.OrdinalIgnoreCase) -> Some view | _ -> None)
 
     /// Removes the tables of a name, ignoring case; whether there was one.
-    member _.Unregister(name: string) : bool = tables.RemoveAll(fun (n, _) -> String.Equals(n, name, StringComparison.OrdinalIgnoreCase)) > 0
+    member _.Unregister(name: string) : bool =
+        changed ()
+        tables.RemoveAll(fun (n, _) -> String.Equals(n, name, StringComparison.OrdinalIgnoreCase)) > 0
 
     /// Registers a function; whether there was none of its name, ignoring case.
-    member _.RegisterFunction(name: string, called: SqlFunction) : bool = functions.TryAdd(name, called)
+    member _.RegisterFunction(name: string, called: SqlFunction) : bool =
+        changed ()
+        functions.TryAdd(name, called)
 
     /// Registers a function in the place of one of its name.
-    member _.ReplaceFunction(name: string, called: SqlFunction) = functions.[name] <- called
+    member _.ReplaceFunction(name: string, called: SqlFunction) =
+        changed ()
+        functions.[name] <- called
 
     /// The functions there are now, but the one of this name.
     member internal _.FunctionsBeside(name: string) : ISqlCatalog =
@@ -123,7 +135,9 @@ type SqlCatalog() =
         others
 
     /// Removes a function; whether there was one.
-    member _.UnregisterFunction(name: string) : bool = functions.Remove name
+    member _.UnregisterFunction(name: string) : bool =
+        changed ()
+        functions.Remove name
 
     member _.TimeZone with get () = zone and set value = zone <- value
 

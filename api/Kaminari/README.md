@@ -216,7 +216,7 @@ record Sale(string Region, decimal Amount, DateOnly Day, bool Paid);
   * An argument is a value, worked out once however often the body reads it: `CREATE FUNCTION gap(x) AS x - x` of `random()` is 0.
 * **Tables made in SQL**: `CREATE TABLE t (id INTEGER NOT NULL, qty INTEGER DEFAULT 0)` or `CREATE TABLE t AS SELECT ...`, then `INSERT INTO` (`VALUES`, a query, `BY NAME`), `UPDATE`, `DELETE FROM`, `MERGE INTO`, `TRUNCATE` and
   `ALTER TABLE`, each run by `catalog.Execute(sql)`, which gives how many rows were changed. They are held in memory and go with the catalog, which is disposable for them.
-  * A statement is done whole or not at all. A query made before it keeps the rows there were. What the program added (`catalog.Add`) is only read: no text changes it or takes it away.
+  * A statement is done whole or not at all. A `Query` is a statement, no rows: one made before reads what there is each time it runs, through LINQ and as a table of another catalog too. Rows that are to stay are a frame: `query.ToDataFrame()`. What the program added (`catalog.Add`) is only read: no text changes it or takes it away.
   * A value is cast to its column as `CAST` does; one that does not fit fails the statement, naming the column. `SET` and its conditions read the row as it was: `SET a = b, b = a` swaps.
   * `MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET * WHEN NOT MATCHED THEN INSERT *` goes by the names of the columns, and a row of `t` that meets several of `s` fails where it would be updated, as in Spark (DuckDB goes by
     places, and takes any of them).
@@ -243,7 +243,7 @@ record Sale(string Region, decimal Amount, DateOnly Day, bool Paid);
   * Columns of one name that are read side by side are told apart by their tables (`shops.id`), or by a number where those do not do it: `city#1`, `city#2`, first given on a line `Names: city#1 = city`.
   * It is for people to read; another version may write it otherwise.
 * **Views in SQL**: `CREATE VIEW v AS SELECT ...` keeps the text of a query, read anew each time: rows inserted later are seen, and files it names are listed again. A table it reads may be altered or dropped: the view then
-  says so when it is read, and works again once there is such a table. (`catalog.Add("v", catalog.Query(..))` is of the rows there were.)
+  says so when it is read, and works again once there is such a table. `catalog.Add("v", catalog.Query(..))` reads its tables anew each time, too; files named in a `Query` are those there were when it was made.
 * **Files named in SQL**: `SELECT * FROM 'sales/*.parquet'`, `FROM read_csv('sales.csv', delim := ';', types := {'code': 'VARCHAR'})`. **Off unless the program says `new SqlCatalog { AllowFileReads = true }`**: whoever writes the text
   then reads every file the program may read, and no text can switch it on. `COPY` reads by the same rule; that it writes is up to the program, which calls `Execute` for it.
   * The path is a file, a directory or a glob, in single quotes; its extension says the format (`.parquet`, `.csv`, `.tsv`, `.json`, `.jsonl`, `.arrow`, `.avro`, `.orc`, `.xlsx`, `.xlsb`, `.xls`, `.ods`). Without an alias the table goes by the file's name: `SELECT a.id FROM 'a.csv'`.

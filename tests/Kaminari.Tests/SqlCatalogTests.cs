@@ -238,15 +238,16 @@ public sealed class SqlCatalogTests : IDisposable
     }
 
     [Fact]
-    public void AQuery_KeepsTheTablesItWasMadeOver()
+    public void AQuery_ReadsTheTablesThereAre_EachTimeItRuns()
     {
         SqlCatalog catalog = Catalog();
         Query before = catalog.Query("SELECT count(*) FROM orders");
         Assert.True(catalog.Remove("ORDERS"));
         Assert.False(catalog.Remove("orders"));
         Assert.Throws<SqlException>(() => catalog.Query("SELECT count(*) FROM orders"));
+        Assert.StartsWith("Unknown table orders", Assert.Throws<SqlException>(() => before.ToList<long>()).Reason);
         catalog.Add("orders", Rows.Orders.Take(3).AsQuery());
-        Assert.Equal([500L], before.ToList<long>());
+        Assert.Equal([3L], before.ToList<long>());
         Assert.Equal([3L], catalog.Query("SELECT count(*) FROM orders").ToList<long>());
     }
 

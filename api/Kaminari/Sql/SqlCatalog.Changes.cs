@@ -14,22 +14,14 @@ namespace Kaminari.Sql;
 // The tables that SQL makes: their rows, held here, and the statements that put others in their place.
 public sealed partial class SqlCatalog
 {
-    private readonly Dictionary<ILogicalTableSource, MadeRows> _made = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<ILogicalTableSource, HeldRows> _made = new(ReferenceEqualityComparer.Instance);
     private bool _disposed;
-
-    // The rows of a table as a statement left them. Lent: a query was made that reads them, perhaps later; they are then freed when nobody has it any more.
-    private sealed class MadeRows(HeldRows rows)
-    {
-        public HeldRows Rows => rows;
-
-        public bool IsLent { get; set; }
-    }
 
     /// <summary>Frees the tables that SQL made. A query that runs over them goes on to its end; one that begins later fails. What the program added stays its own.</summary>
     public void Dispose()
     {
         _disposed = true;
-        foreach (MadeRows made in _made.Values) made.Rows.Dispose();
+        foreach (HeldRows rows in _made.Values) rows.Dispose();
         _made.Clear();
     }
 
@@ -211,7 +203,7 @@ public sealed partial class SqlCatalog
             : change.Appends ? RowsOf(change.Name)!.Append(own)
             : new(new Schema([.. change.Columns.Select(static c => new Field(c.Name, LogicalTypes.tryArrow(c.Type).Value, !c.NotNull))], null), own) { Owner = nameof(SqlCatalog) };
         ILogicalTableSource table = rows.Table.Named(change.Name);
-        _made.Add(table, new(rows));
+        _made.Add(table, rows);
         _tables.PutMade(change.Name, change.Columns, table);
         LetGo();
     }
@@ -240,7 +232,7 @@ public sealed partial class SqlCatalog
         return $"({string.Join(", ", values)}{(columns.Length > Most ? ", ..." : "")})";
     }
 
-    private HeldRows? RowsOf(string table) => _tables.MadeRowsOf(table)?.Value is { } source ? _made[source].Rows : null;
+    private HeldRows? RowsOf(string table) => _tables.MadeRowsOf(table)?.Value is { } source ? _made[source] : null;
 
     // (A table given another name: its rows are told by that where a plan is explained.)
     private void NameMade()
@@ -248,21 +240,21 @@ public sealed partial class SqlCatalog
         foreach (var (name, table) in _tables.Listed)
         {
             if (table is not SqlTable.Made { Item1: var columns, Item2: MemoryBatchSource source } || source.Name == name) continue;
-            _made.Remove(source, out MadeRows? made);
+            _made.Remove(source, out HeldRows? made);
             ILogicalTableSource renamed = source.Named(name);
             _made.Add(renamed, made!);
             _tables.PutMade(name, columns, renamed);
         }
     }
 
-    // Lets go of the rows no table has any more: those lent to a query are freed when it is no longer used.
+    // Lets go of the rows no table has any more: a run that reads them holds them to its end, and a query takes those there are each time it runs.
     private void LetGo()
     {
         HashSet<ILogicalTableSource> kept = new(_tables.MadeRows, ReferenceEqualityComparer.Instance);
-        foreach ((ILogicalTableSource source, MadeRows made) in _made.Where(m => !kept.Contains(m.Key)).ToArray())
+        foreach ((ILogicalTableSource source, HeldRows made) in _made.Where(m => !kept.Contains(m.Key)).ToArray())
         {
             _made.Remove(source);
-            if (!made.IsLent) made.Rows.Dispose();
+            made.Dispose();
         }
     }
 }

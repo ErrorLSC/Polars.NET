@@ -17,27 +17,35 @@ namespace Kaminari;
 public sealed partial class Query
 {
     private readonly PlannedTable _table;
-    private readonly Lazy<CompiledQuery> _compiled;
+    private volatile Compiled? _compiled;
+
+    // The query as it was compiled last, of the tables there were then.
+    private sealed record Compiled(PlannedTable Table, CompiledQuery Query)
+    {
+        // The columns, those that are never null said so. (What writes rows elsewhere takes the engine's own, which says of every column that it may be: whether a file's column is REQUIRED would hang on how the query is written.)
+        public Schema Schema => field ??=
+            new([.. Query.Schema.FieldsList.Select(f => Table.Schema.TryFindField(f.Name)?.Value is { Nullable: false } ? new Field(f.Name, f.DataType, false, f.Metadata) : f)], Query.Schema.Metadata);
+
+        public TableSchema Columns => field ??= new(Schema);
+    }
 
     internal Query(PlannedTable table)
     {
         _table = table;
-        _compiled = new(Compile);
     }
 
     /// <summary>The time now() is, for queries that are one statement together; null: that of each run.</summary>
     internal DateTimeOffset? Now { get; init; }
 
-    /// <summary>The query as a table of its plan, for the queries that read it.</summary>
-    internal PlannedTable Table => _table;
+    /// <summary>The query as a table of its plan over the tables there are now, for the queries that read it.</summary>
+    internal PlannedTable Table => _table.Latest;
+
+    /// <summary>The same as it was made, for who asks for its tables later.</summary>
+    internal PlannedTable Statement => _table;
 
     /// <summary>The columns of the rows: their names and types, as the engine gives them (texts as views). Nothing is read for it but what plans the query.</summary>
     /// <exception cref="NotSupportedException">The engine does not run the query as a whole.</exception>
-    public TableSchema Schema => field ??= new(Declared(_compiled.Value));
-
-    // The columns, those that are never null said so. (What writes rows elsewhere takes the engine's own, which says of every column that it may be: whether a file's column is REQUIRED would hang on how the query is written.)
-    private Schema Declared(CompiledQuery query) =>
-        new([.. query.Schema.FieldsList.Select(f => _table.Schema.TryFindField(f.Name)?.Value is { Nullable: false } ? new Field(f.Name, f.DataType, false, f.Metadata) : f)], query.Schema.Metadata);
+    public TableSchema Schema => Current(runs: false).Columns;
 
     /// <summary>
     /// The same rows as objects of <typeparamref name="T"/>, to go on in LINQ: the steps that follow and the query are planned as one, so that a filter still reaches the files.
@@ -49,10 +57,16 @@ public sealed partial class Query
     /// <exception cref="ArgumentException">A member has no column, or one whose values it cannot hold.</exception>
     public Query<T> As<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>()
     {
-        Schema columns = new([.. _table.Schema.Fields.Select(static f => new Field(f.Name, ArrowOf(f), f.Nullable))], null);
-        LogicalPlan plan = LogicalPlan.NewProject(
-            LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), _table.Schema), ListModule.OfSeq(MemberColumns.Project(typeof(T), MemberColumns.Of<T>(), columns)));
-        return new(new QueryProvider(SqlFrontend.Table(ClrTypeHelper.NameOf(typeof(T)), plan, [SourceBinding.NewTable(_table)]), null), null);
+        return new(new QueryProvider(LiveTable.Of(Members), null), null);
+
+        ILogicalTableSource Members()
+        {
+            PlannedTable table = Table;
+            Schema columns = new([.. table.Schema.Fields.Select(static f => new Field(f.Name, ArrowOf(f), f.Nullable))], null);
+            LogicalPlan plan = LogicalPlan.NewProject(
+                LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), table.Schema), ListModule.OfSeq(MemberColumns.Project(typeof(T), MemberColumns.Of<T>(), columns)));
+            return SqlFrontend.Table(ClrTypeHelper.NameOf(typeof(T)), plan, [SourceBinding.NewTable(table)]);
+        }
 
         static Apache.Arrow.Types.IArrowType ArrowOf(LogicalField field) =>
             LogicalTypes.tryArrow(field.DataType)?.Value ?? throw new NotSupportedException($"The column '{field.Name}' is of the type {field.DataType.Display}, which no member reads: CAST it in the query.");
@@ -91,8 +105,9 @@ public sealed partial class Query
     {
         ArgumentOutOfRangeException.ThrowIfNegative(rows);
         // (One more tells whether there are more.)
-        LogicalPlan plan = LogicalPlan.NewLimit(LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), _table.Schema), 0, (uint)rows + 1);
-        using DataFrame first = new Query(SqlFrontend.Table(_table.Name, plan, [SourceBinding.NewTable(_table)])).ToDataFrame();
+        PlannedTable table = Table;
+        LogicalPlan plan = LogicalPlan.NewLimit(LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), table.Schema), 0, (uint)rows + 1);
+        using DataFrame first = new Query(SqlFrontend.Table(table.Name, plan, [SourceBinding.NewTable(table)])).ToDataFrame();
         Console.WriteLine(FrameText.Of(first.Rows, first.Schema, null, rows, FrameText.ConsoleWidth(), areFirst: true));
     }
 
@@ -106,16 +121,21 @@ public sealed partial class Query
     internal async ValueTask<DataFrame> CollectAsync(bool async, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        CompiledQuery query = Current();
-        Schema schema = Declared(query);
-        HeldRows rows = new(schema, await HeldRows.GatherAsync(query.Execute(), null, async, cancellationToken).ConfigureAwait(false));
+        Compiled query = Current();
+        Schema schema = query.Schema;
+        HeldRows rows = new(schema, await HeldRows.GatherAsync(query.Query.Execute(), null, async, cancellationToken).ConfigureAwait(false));
         if (schema.FieldsList.Zip(rows.Schema.FieldsList).FirstOrDefault(static f => f.First.IsNullable != f.Second.IsNullable).First is not { } wrong) return new(rows);
         rows.Dispose();
         throw new InvalidOperationException($"The column '{wrong.Name}' has a null, where the query was planned as one that gives none there: this is a fault of the engine's, please report the query.");
     }
 
-    // The query as it is to run now: now() is the time of the run.
-    private CompiledQuery Current() => _compiled is { IsValueCreated: true, Value.ReadsClock: true } ? Compile() : _compiled.Value;
+    // The query as it is to run now, over the tables there are now; now() is the time of the run.
+    private Compiled Current(bool runs = true)
+    {
+        PlannedTable table = Table;
+        if (_compiled is { } known && ReferenceEquals(known.Table, table) && !(runs && known.Query.ReadsClock)) return known;
+        return _compiled = new(table, Compile(table));
+    }
 
     /// <summary>
     /// Runs the query: its rows one after another, read by the names and the places of their columns, by whatever reads a database (Dapper, <c>SqlBulkCopy</c>, <c>DataTable.Load</c>).
@@ -134,17 +154,17 @@ public sealed partial class Query
     /// <exception cref="NotSupportedException">The engine does not run the query as a whole.</exception>
     public IArrowArrayStream ToArrowStream()
     {
-        CompiledQuery query = Current();
+        CompiledQuery query = Execution;
         return new HandedStream(query.Schema, query.Execute());
     }
 
     /// <summary>The query compiled, as it is to run now: its rows as the engine gives them, batch by batch.</summary>
-    internal CompiledQuery Execution => Current();
+    internal CompiledQuery Execution => Current().Query;
 
     internal async ValueTask<DbDataReader> ReaderAsync(bool async, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        CompiledQuery query = Current();
+        CompiledQuery query = Execution;
         IBatchStream rows = query.Execute();
         ArrowToDbStream reader = new(query.Schema, rows.ReadAsync, rows);
         try
@@ -161,16 +181,17 @@ public sealed partial class Query
     /// <summary>The query's plan, for its rows to be handed on as columns.</summary>
     internal PlannedRows Planned()
     {
-        var (plan, inOrder) = SqlFrontend.Optimize(_table, EngineBackend.Instance);
-        return new(plan, _table.Sources, inOrder, null, null, null);
+        PlannedTable table = Table;
+        var (plan, inOrder) = SqlFrontend.Optimize(table, EngineBackend.Instance);
+        return new(plan, table.Sources, inOrder, null, null, null);
     }
 
-    private CompiledQuery Compile()
+    private CompiledQuery Compile(PlannedTable table)
     {
-        var (plan, inOrder) = SqlFrontend.Optimize(_table, EngineBackend.Instance);
+        var (plan, inOrder) = SqlFrontend.Optimize(table, EngineBackend.Instance);
         try
         {
-            return PlanRun.Create(plan, _table.Sources, Now is null ? null : EngineOptions.Default with { Now = Now }, inOrder);
+            return PlanRun.Create(plan, table.Sources, Now is null ? null : EngineOptions.Default with { Now = Now }, inOrder);
         }
         catch (UnsupportedPlanException refused)
         {

@@ -263,7 +263,7 @@ public sealed class Query<T> : IOrderedQueryable<T>, IRootQuery, IInternalQueryE
 internal sealed class QueryProvider(ILogicalTableSource root, EngineOptions? options) : IQueryProvider
 {
     /// <summary>The table every query of this provider reads first.</summary>
-    public ILogicalTableSource Root => root;
+    public ILogicalTableSource Root => root is PlannedTable query ? query.Latest : root;
 
     /// <summary>The engine's options: null for those it has of itself.</summary>
     public EngineOptions? Options => options;

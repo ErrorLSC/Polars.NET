@@ -65,13 +65,14 @@ public sealed class SqlFunctionTests
         Assert.Throws<ArgumentException>(() => catalog.AddFunction(" ", Open.Taxed));
         Assert.Throws<ArgumentNullException>(() => catalog.AddFunction("none", null!));
 
-        // A query keeps the function it was made with.
+        // A query calls the function of the name there is as it runs.
         Query made = catalog.Query("SELECT band(5)");
         Assert.True(catalog.RemoveFunction("Band"));
         Assert.False(catalog.RemoveFunction("band"));
         Assert.Throws<SqlException>(() => catalog.Query("SELECT band(5)"));
+        Assert.Throws<SqlException>(() => made.ToList<int>());
         catalog.AddFunction("band", static (int x) => x + 1);
-        Assert.Equal(["low"], made.ToList<string>());
+        Assert.Equal([6], made.ToList<int>());
         Assert.Equal([6], catalog.Query("SELECT band(5)").ToList<int>());
     }
 

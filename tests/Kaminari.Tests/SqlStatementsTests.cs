@@ -40,9 +40,7 @@ public sealed class SqlStatementsTests : IDisposable
         Assert.Equal([0, 2], statements.Take(2).Select(static s => s.Execute()));
         Query count = statements[2].Query();
         Assert.Equal(1, statements[3].Execute());
-        // (The rows there were as the query was made; it is made anew by another call.)
-        Assert.Equal(["1"], Rows(count));
-        Assert.Equal(["0"], Rows(statements[2].Query()));
+        Assert.Equal(["0"], Rows(count));
         Assert.Empty(_catalog.Statements("-- nothing"));
     }
 

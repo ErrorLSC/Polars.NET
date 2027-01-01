@@ -22,7 +22,7 @@ public sealed class SqlStatement
     /// <summary>Whether it gives rows (<c>SELECT</c>, <c>SHOW TABLES</c>, <c>DESCRIBE</c>, <c>EXPLAIN</c>), which <see cref="Query"/> is for; any other is run by <see cref="Execute"/>.</summary>
     public bool GivesRows => _read.GivesRows;
 
-    /// <summary>The query it is, over the tables there are now; the rows are read each time that runs, as they are now, whatever is run later.</summary>
+    /// <summary>The query it is; each time that runs it reads the tables there are then.</summary>
     /// <exception cref="InvalidOperationException">It gives no rows.</exception>
     /// <inheritdoc cref="SqlCatalog.Query(string, ReadOnlySpan{ValueTuple{string, object}})" path="/exception[@cref='T:Kaminari.Samidare.Sql.SqlException']"/>
     public Query Query() => DualMode.Sync(QueryAsync(false, CancellationToken.None));

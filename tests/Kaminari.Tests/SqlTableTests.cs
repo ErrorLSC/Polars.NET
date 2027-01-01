@@ -217,25 +217,65 @@ public sealed class SqlTableTests : IDisposable
         }
     }
 
+    /// <summary>A query is a statement: each run reads what there is then, through LINQ and other catalogs too. Rows that are to stay are a frame.</summary>
     [Fact]
-    public void AQueryMadeBefore_KeepsTheRowsThereWere_UntilTheCatalogIsDisposed()
+    public void AQuery_ReadsTheRowsThereAre_EachTimeItRuns()
     {
-        Query before = _catalog.Query("SELECT id FROM t ORDER BY id");
-        _catalog.Add("kept", _catalog.Query("SELECT id FROM t"));
-        Run("DELETE FROM t WHERE id > 1", 2);
-        Query after = _catalog.Query("SELECT id FROM t");
-        Assert.Equal([1, 2, 3], before.ToList<int>());
-        Assert.Equal([1, 2, 3], _catalog.Query("SELECT id FROM kept ORDER BY id").ToList<int>());
-        Run("DROP TABLE t", 0);
-        Assert.Equal([1], after.ToList<int>());
+        Query all = _catalog.Query("SELECT * FROM t ORDER BY id");
+        Query ids = _catalog.Query("SELECT id FROM t ORDER BY id");
+        Query<int> typed = ids.As<int>();
+        IQueryable<int> steps = typed.Where(static id => id > 1);
+        _catalog.Add("view", ids);
+        _catalog.Add("linq", steps);
+        using SqlCatalog other = new();
+        other.Add("far", _catalog.Query("SELECT id FROM linq"));
+        Query far = other.Query("SELECT sum(id)::INTEGER FROM far");
+        using DataFrame kept = ids.ToDataFrame();
+        Assert.Equal([5], far.ToList<int>());
+        Assert.Equal(5, steps.Sum());
 
-        Run("CREATE TABLE t AS SELECT 5 AS id", 1);
+        Run("DELETE FROM t WHERE id = 3", 1);
+        Run("ALTER TABLE t DROP COLUMN name", 0);
+        Assert.Equal([1, 2], ids.ToList<int>());
+        Assert.Equal(["id", "qty"], all.Schema.Select(static c => c.Name));
+        Assert.Equal([(1, 10), (2, 20)], all.ToList<(int, int)>());
+        Assert.Equal([1, 2], typed);
+        Assert.Equal(2, steps.Sum());
+        Assert.Equal(["1", "2"], Rows("view"));
+        Assert.Equal([2], far.ToList<int>());
+        Assert.Equal([1, 2, 3], kept.AsQuery().As<int>());
+        Assert.Equal(["far"], other.Query("SHOW TABLES").ToList<(string, string)>().Select(static t => t.Item1));
+
+        // (A run goes on over the rows it began with.)
+        using (DbDataReader reading = ids.ToDataReader())
+        {
+            Run("DROP TABLE t", 0);
+            Assert.True(reading.Read());
+            Assert.Equal(1, reading.GetInt32(0));
+        }
+        Assert.Equal("Unknown table t", Assert.Throws<SqlException>(() => far.ToList<int>()).Reason);
+        Run("CREATE TABLE t AS SELECT 7 AS id", 1);
+        Assert.Equal([7], far.ToList<int>());
+    }
+
+    [Fact]
+    public void AQuery_InThePlaceOfATableItReads_IsRefused()
+    {
+        Query big = _catalog.Query("SELECT * FROM t WHERE id > 1");
+        Assert.True(_catalog.Remove("t"));
+        Assert.StartsWith("A query reads itself", Assert.Throws<ArgumentException>(() => _catalog.Add("t", big)).Message);
+        Assert.Empty(_catalog.Query("SHOW TABLES").ToList<(string, string)>());
+    }
+
+    [Fact]
+    public void OnceTheCatalogIsDisposed_AQueryOverItsTablesFails()
+    {
         Query last = _catalog.Query("SELECT id FROM t");
         using DataFrame rows = last.ToDataFrame();
         _catalog.Dispose();
         Assert.Contains("The catalog that made the table was disposed", Assert.Throws<ObjectDisposedException>(() => last.ToList<int>()).Message);
         Assert.Throws<ObjectDisposedException>(() => _catalog.Query("SELECT 1"));
-        Assert.Equal(1, rows.RowCount);
+        Assert.Equal(3, rows.RowCount);
     }
 
     /// <summary>Rows added one at a time become few batches, whose texts lie in few buffers: else each more would take longer than the one before.</summary>
