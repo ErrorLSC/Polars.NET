@@ -289,7 +289,7 @@ public sealed class IcebergRowLineageWriteTests
         using (var w = new Utf8JsonWriter(buffer))
         {
             w.WriteStartArray();
-            RestUpdates.Write(w, new TableChange([new TableUpdate.UpgradeFormatVersion(3), new TableUpdate.AddSnapshot(snapshot)], []),
+            RestUpdates.Write(w, [new TableUpdate.UpgradeFormatVersion(3), new TableUpdate.AddSnapshot(snapshot)],
                 MetadataParser.Parse("""{"format-version":2,"location":"/t","last-updated-ms":1,"last-column-id":0,"schemas":[],"current-schema-id":0,"partition-specs":[],"default-spec-id":0}"""u8));
             w.WriteEndArray();
         }

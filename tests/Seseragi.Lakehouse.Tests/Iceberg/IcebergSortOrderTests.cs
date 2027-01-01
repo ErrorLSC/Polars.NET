@@ -55,7 +55,7 @@ public sealed class IcebergSortOrderTests
     private static string Updates(TableChange change, TableMetadata m) => Json(w =>
     {
         w.WriteStartArray();
-        RestUpdates.Write(w, change, m);
+        RestUpdates.Write(w, change.Updates, m);
         w.WriteEndArray();
     });
 

@@ -339,7 +339,7 @@ public sealed class IcebergEvolutionTests
             """, Json(w =>
         {
             w.WriteStartArray();
-            RestUpdates.Write(w, change, m);
+            RestUpdates.Write(w, change.Updates, m);
             w.WriteEndArray();
         }));
         Assert.Equal("""

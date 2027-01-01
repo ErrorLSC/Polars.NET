@@ -2,6 +2,7 @@ using System.Net;
 using System.Text;
 using System.Text.Json;
 using Kaminari.Sazanami.Buffers;
+using Kaminari.Sazanami.Concurrency;
 using Kaminari.Sazanami.Network;
 using Kaminari.Seseragi.Lakehouse.Catalog;
 using Kaminari.Seseragi.Lakehouse.Catalog.IcebergRest;
@@ -160,9 +161,9 @@ public sealed class IcebergRestCommitTests
 
         using JsonDocument body = JsonDocument.Parse(server.Requests.Single(r => r.Path == "/v1/namespaces/db/tables/t").Body);
         Assert.Equal("""[{"type":"assert-create"}]""", body.RootElement.GetProperty("requirements").GetRawText());
-        Assert.Equal(["assign-uuid", "upgrade-format-version", "add-schema", "set-current-schema", "add-spec", "set-default-spec", "add-sort-order",
-            "set-default-sort-order", "set-location", "set-properties", "add-snapshot", "set-snapshot-ref"],
-            body.RootElement.GetProperty("updates").EnumerateArray().Select(u => u.GetProperty("action").GetString()));
+        Assert.Equal(
+            """[{"action":"assign-uuid","uuid":"6f9b07f6-5c4d-4e8e-9a83-2a1c3f5b7d11"},{"action":"upgrade-format-version","format-version":2},{"action":"add-schema","schema":{"type":"struct","schema-id":0,"fields":[{"id":1,"name":"id","required":false,"type":"long"}]},"last-column-id":1},{"action":"set-current-schema","schema-id":-1},{"action":"add-spec","spec":{"spec-id":0,"fields":[]}},{"action":"set-default-spec","spec-id":-1},{"action":"add-sort-order","sort-order":{"order-id":0,"fields":[]}},{"action":"set-default-sort-order","sort-order-id":-1},{"action":"set-location","location":"s3://b/t"},{"action":"set-properties","updates":{"commit.retry.min-wait-ms":"1","commit.retry.max-wait-ms":"2"}},{"action":"add-snapshot","snapshot":{"sequence-number":1,"snapshot-id":9,"timestamp-ms":5,"summary":{"operation":"append","added-data-files":"1"},"manifest-list":"s3://b/t/metadata/snap.avro","schema-id":0}},{"action":"set-snapshot-ref","ref-name":"main","snapshot-id":9,"type":"branch"}]""",
+            body.RootElement.GetProperty("updates").GetRawText());
         Assert.Equal(9, target.Metadata.CurrentSnapshotId);
     }
 
@@ -200,7 +201,7 @@ public sealed class IcebergRestCommitTests
             JsonDocument.Parse(Table("s3://b/t")).RootElement.GetProperty("metadata").GetRawText())), Empty, [], false));
 
         Assert.Contains("made a table db.t while this write created it", Assert.Throws<IcebergException>(() => target.TryCommit(NewSnapshot(1, null, 1))).Message);
-        Assert.Contains("made a table", Assert.Throws<IcebergException>(target.CommitCreate).Message);
+        Assert.Contains("made a table", Assert.Throws<IcebergException>(() => DualMode.Sync(target.CommitCreateAsync(async: false))).Message);
     }
 
     private static readonly System.Collections.Frozen.FrozenDictionary<string, string> Empty = System.Collections.Frozen.FrozenDictionary<string, string>.Empty;

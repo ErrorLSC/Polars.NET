@@ -1,5 +1,4 @@
 using System.Text.Json;
-using Kaminari.Sazanami.Concurrency;
 using Kaminari.Seseragi.Lakehouse.Iceberg;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Writing;
@@ -35,7 +34,7 @@ internal sealed class RestTarget(IcebergRestClient client, string[] ns, string t
                 w.WriteEndObject();
             }
             foreach (TableRequirement required in change.Requirements) RestUpdates.Requirement(w, required);
-        }, w => RestUpdates.Write(w, change, m), async, CancellationToken.None).ConfigureAwait(false);
+        }, w => RestUpdates.Write(w, change.Updates, m), async, CancellationToken.None).ConfigureAwait(false);
         if (committed is null) return false;
         Current = committed;
         return true;
@@ -65,27 +64,21 @@ internal sealed class StagedTarget(IcebergRestClient client, string[] ns, string
 
     /// <summary>Makes the table with no snapshot (nothing was written).</summary>
     /// <exception cref="IcebergException">Another writer made a table of the name meanwhile.</exception>
-    public void CommitCreate() => DualMode.Sync(CommitCreateAsync(async: false));
-
-    /// <inheritdoc cref="CommitCreate"/>
-    public ValueTask CommitCreateAsync(bool async) => CommitAsync(null, async);
+    public ValueTask CommitCreateAsync(bool async) => CommitAsync([], async);
 
     /// <exception cref="IcebergException">Another writer made a table of the name meanwhile.</exception>
     /// <exception cref="InvalidOperationException">The change is not one snapshot (a staged table is made by its first: of
     /// main, or staged by write-audit-publish).</exception>
     public async ValueTask<bool> TryCommitAsync(TableChange change, bool async)
     {
-        (Snapshot snapshot, bool main) = change.Updates switch
-        {
-            [TableUpdate.AddSnapshot { Snapshot: var s }, TableUpdate.SetRef { Ref.Name: "main" }] => (s, true),
-            [TableUpdate.AddSnapshot { Snapshot: var s }] => (s, false),
-            _ => throw new InvalidOperationException("A staged table is made by a snapshot of main, or one staged, alone."),
-        };
-        await CommitAsync(snapshot, async, main).ConfigureAwait(false);
+        if (change.Updates is not ([TableUpdate.AddSnapshot] or [TableUpdate.AddSnapshot, TableUpdate.SetRef { Ref.Name: "main" }]))
+            throw new InvalidOperationException("A staged table is made by a snapshot of main, or one staged, alone.");
+        await CommitAsync(change.Updates, async).ConfigureAwait(false);
         return true;
     }
 
-    private async ValueTask CommitAsync(Snapshot? snapshot, bool async, bool main = true)
+    /// <summary>Makes the table: its definition as staged, then <paramref name="first"/>.</summary>
+    private async ValueTask CommitAsync(IReadOnlyList<TableUpdate> first, bool async)
     {
         TableMetadata m = Current.Metadata;
         IcebergRestTable? committed = await client.CommitTableAsync(ns, table, static w =>
@@ -95,45 +88,19 @@ internal sealed class StagedTarget(IcebergRestClient client, string[] ns, string
             w.WriteEndObject();
         }, w =>
         {
-            Update(w, "assign-uuid", () => w.WriteString("uuid", m.TableUuid ?? throw new IcebergException($"The catalog staged {Name} without a UUID.")));
-            Update(w, "upgrade-format-version", () => w.WriteNumber("format-version", m.FormatVersion));
-            Update(w, "add-schema", () =>
-            {
-                w.WritePropertyName("schema");
-                MetadataJson.WriteSchema(w, m.CurrentSchema);
-                w.WriteNumber("last-column-id", m.LastColumnId);
-            });
-            Update(w, "set-current-schema", () => w.WriteNumber("schema-id", -1));
-            Update(w, "add-spec", () =>
-            {
-                w.WritePropertyName("spec");
-                MetadataJson.WriteSpec(w, m.Spec(m.DefaultSpecId));
-            });
-            Update(w, "set-default-spec", () => w.WriteNumber("spec-id", -1));
-            Update(w, "add-sort-order", () =>
-            {
-                w.WritePropertyName("sort-order");
-                MetadataJson.WriteSortOrder(w, m.SortOrders.FirstOrDefault(o => o.OrderId == m.DefaultSortOrderId) ?? new SortOrder(0, []));
-            });
-            Update(w, "set-default-sort-order", () => w.WriteNumber("sort-order-id", -1));
-            Update(w, "set-location", () => w.WriteString("location", m.Location));
-            Update(w, "set-properties", () =>
-            {
-                w.WriteStartObject("updates");
-                foreach (var (key, value) in m.Properties) w.WriteString(key, value);
-                w.WriteEndObject();
-            });
-            if (snapshot is not null) RestUpdates.Snapshot(w, snapshot, main);
+            RestUpdates.Update(w, "assign-uuid", () => w.WriteString("uuid", m.TableUuid ?? throw new IcebergException($"The catalog staged {Name} without a UUID.")));
+            RestUpdates.Write(w,
+            [
+                new TableUpdate.UpgradeFormatVersion(m.FormatVersion),
+                new TableUpdate.AddSchema(m.CurrentSchema, m.LastColumnId), new TableUpdate.SetCurrentSchema(TableUpdate.LastAdded),
+                new TableUpdate.AddSpec(m.Spec(m.DefaultSpecId)), new TableUpdate.SetDefaultSpec(TableUpdate.LastAdded),
+                new TableUpdate.AddSortOrder(m.SortOrders.FirstOrDefault(o => o.OrderId == m.DefaultSortOrderId) ?? new SortOrder(0, [])),
+                new TableUpdate.SetDefaultSortOrder(TableUpdate.LastAdded),
+            ], m);
+            RestUpdates.Update(w, "set-location", () => w.WriteString("location", m.Location));
+            RestUpdates.Write(w, [new TableUpdate.SetProperties(m.Properties), .. first], m);
         }, async, CancellationToken.None).ConfigureAwait(false);
         Current = committed ?? throw new IcebergException($"Another writer made a table {Name} while this write created it; write to it again.");
-    }
-
-    private static void Update(Utf8JsonWriter w, string action, Action body)
-    {
-        w.WriteStartObject();
-        w.WriteString("action", action);
-        body();
-        w.WriteEndObject();
     }
 
     /// <exception cref="InvalidOperationException">Always: a staged table's first commit is never lost to another (it fails).</exception>
@@ -149,111 +116,109 @@ internal sealed class StagedTarget(IcebergRestClient client, string[] ns, string
 internal static class RestUpdates
 {
     /// <summary>
-    /// The updates of <paramref name="change"/> made on <paramref name="m"/>: as Java's client expires snapshots, the refs
-    /// removed, then each snapshot removed by itself, then the statistics files of those that had them.
+    /// <paramref name="updates"/> made on <paramref name="m"/>: as Java's client expires snapshots, the refs removed, then
+    /// each snapshot removed by itself, then the statistics files of those that had them.
     /// </summary>
-    public static void Write(Utf8JsonWriter w, TableChange change, TableMetadata m)
+    public static void Write(Utf8JsonWriter w, IReadOnlyList<TableUpdate> updates, TableMetadata m)
     {
-        foreach (TableUpdate update in change.Updates)
+        foreach (TableUpdate update in updates)
         {
             switch (update)
             {
                 case TableUpdate.AddSnapshot added:
-                    AddSnapshot(w, added.Snapshot);
+                    Update(w, "add-snapshot", () =>
+                    {
+                        w.WritePropertyName("snapshot");
+                        MetadataJson.WriteSnapshot(w, added.Snapshot);
+                    });
                     break;
                 case TableUpdate.SetRef set:
-                    SetRef(w, set.Ref);
+                    // As Java sends it: the ref's name, snapshot, type and the retention it has.
+                    Update(w, "set-snapshot-ref", () =>
+                    {
+                        w.WriteString("ref-name", set.Ref.Name);
+                        MetadataJson.WriteRefMembers(w, set.Ref);
+                    });
                     break;
                 case TableUpdate.RemoveRef removed:
-                    w.WriteStartObject();
-                    w.WriteString("action", "remove-snapshot-ref");
-                    w.WriteString("ref-name", removed.Name);
-                    w.WriteEndObject();
+                    Update(w, "remove-snapshot-ref", () => w.WriteString("ref-name", removed.Name));
                     break;
                 case TableUpdate.RemoveSnapshots removed:
                     foreach (long id in removed.SnapshotIds)
                     {
-                        w.WriteStartObject();
-                        w.WriteString("action", "remove-snapshots");
-                        w.WriteStartArray("snapshot-ids");
-                        w.WriteNumberValue(id);
-                        w.WriteEndArray();
-                        w.WriteEndObject();
+                        Update(w, "remove-snapshots", () =>
+                        {
+                            w.WriteStartArray("snapshot-ids");
+                            w.WriteNumberValue(id);
+                            w.WriteEndArray();
+                        });
                     }
                     foreach (StatisticsFile stats in m.Statistics.Where(s => removed.SnapshotIds.Contains(s.SnapshotId)).OrderBy(static s => s.Partition))
-                    {
-                        w.WriteStartObject();
-                        w.WriteString("action", stats.Partition ? "remove-partition-statistics" : "remove-statistics");
-                        w.WriteNumber("snapshot-id", stats.SnapshotId);
-                        w.WriteEndObject();
-                    }
+                        Update(w, stats.Partition ? "remove-partition-statistics" : "remove-statistics", () => w.WriteNumber("snapshot-id", stats.SnapshotId));
                     break;
                 case TableUpdate.AddSchema schema:
-                    w.WriteStartObject();
-                    w.WriteString("action", "add-schema");
-                    w.WritePropertyName("schema");
-                    MetadataJson.WriteSchema(w, schema.Schema);
-                    w.WriteNumber("last-column-id", schema.LastColumnId);
-                    w.WriteEndObject();
+                    Update(w, "add-schema", () =>
+                    {
+                        w.WritePropertyName("schema");
+                        MetadataJson.WriteSchema(w, schema.Schema);
+                        w.WriteNumber("last-column-id", schema.LastColumnId);
+                    });
                     break;
                 case TableUpdate.SetCurrentSchema current:
-                    w.WriteStartObject();
-                    w.WriteString("action", "set-current-schema");
-                    w.WriteNumber("schema-id", current.SchemaId);
-                    w.WriteEndObject();
+                    Update(w, "set-current-schema", () => w.WriteNumber("schema-id", current.SchemaId));
                     break;
                 case TableUpdate.AddSpec spec:
-                    w.WriteStartObject();
-                    w.WriteString("action", "add-spec");
-                    w.WritePropertyName("spec");
-                    MetadataJson.WriteSpec(w, spec.Spec);
-                    w.WriteEndObject();
+                    Update(w, "add-spec", () =>
+                    {
+                        w.WritePropertyName("spec");
+                        MetadataJson.WriteSpec(w, spec.Spec);
+                    });
                     break;
                 case TableUpdate.SetDefaultSpec spec:
-                    w.WriteStartObject();
-                    w.WriteString("action", "set-default-spec");
-                    w.WriteNumber("spec-id", spec.SpecId);
-                    w.WriteEndObject();
+                    Update(w, "set-default-spec", () => w.WriteNumber("spec-id", spec.SpecId));
                     break;
                 case TableUpdate.AddSortOrder order:
-                    w.WriteStartObject();
-                    w.WriteString("action", "add-sort-order");
-                    w.WritePropertyName("sort-order");
-                    MetadataJson.WriteSortOrder(w, order.Order);
-                    w.WriteEndObject();
+                    Update(w, "add-sort-order", () =>
+                    {
+                        w.WritePropertyName("sort-order");
+                        MetadataJson.WriteSortOrder(w, order.Order);
+                    });
                     break;
                 case TableUpdate.SetDefaultSortOrder order:
-                    w.WriteStartObject();
-                    w.WriteString("action", "set-default-sort-order");
-                    w.WriteNumber("sort-order-id", order.OrderId);
-                    w.WriteEndObject();
+                    Update(w, "set-default-sort-order", () => w.WriteNumber("sort-order-id", order.OrderId));
                     break;
                 case TableUpdate.SetProperties set:
-                    w.WriteStartObject();
-                    w.WriteString("action", "set-properties");
-                    w.WriteStartObject("updates");
-                    foreach (var (key, value) in set.Updates) w.WriteString(key, value);
-                    w.WriteEndObject();
-                    w.WriteEndObject();
+                    Update(w, "set-properties", () =>
+                    {
+                        w.WriteStartObject("updates");
+                        foreach (var (key, value) in set.Updates) w.WriteString(key, value);
+                        w.WriteEndObject();
+                    });
                     break;
                 case TableUpdate.RemoveProperties unset:
-                    w.WriteStartObject();
-                    w.WriteString("action", "remove-properties");
-                    w.WriteStartArray("removals");
-                    foreach (string key in unset.Removals) w.WriteStringValue(key);
-                    w.WriteEndArray();
-                    w.WriteEndObject();
+                    Update(w, "remove-properties", () =>
+                    {
+                        w.WriteStartArray("removals");
+                        foreach (string key in unset.Removals) w.WriteStringValue(key);
+                        w.WriteEndArray();
+                    });
                     break;
                 case TableUpdate.UpgradeFormatVersion upgrade:
-                    w.WriteStartObject();
-                    w.WriteString("action", "upgrade-format-version");
-                    w.WriteNumber("format-version", upgrade.FormatVersion);
-                    w.WriteEndObject();
+                    Update(w, "upgrade-format-version", () => w.WriteNumber("format-version", upgrade.FormatVersion));
                     break;
                 default:
                     throw new InvalidOperationException($"The update {update.GetType().Name} is not one a REST commit sends.");
             }
         }
+    }
+
+    /// <summary>One update: its action, then the members <paramref name="body"/> writes.</summary>
+    public static void Update(Utf8JsonWriter w, string action, Action body)
+    {
+        w.WriteStartObject();
+        w.WriteString("action", action);
+        body();
+        w.WriteEndObject();
     }
 
     /// <summary>A requirement, as Java's REST client asserts it.</summary>
@@ -291,32 +256,6 @@ internal static class RestUpdates
             default:
                 throw new InvalidOperationException($"The requirement {required.GetType().Name} is not one a REST commit sends.");
         }
-        w.WriteEndObject();
-    }
-
-    /// <summary>A snapshot added and (<paramref name="main"/>) made <c>main</c>'s (of a new table: no retention), or staged.</summary>
-    public static void Snapshot(Utf8JsonWriter w, Snapshot snapshot, bool main = true)
-    {
-        AddSnapshot(w, snapshot);
-        if (main) SetRef(w, new SnapshotRef("main", snapshot.SnapshotId, false, null, null, null));
-    }
-
-    private static void AddSnapshot(Utf8JsonWriter w, Snapshot snapshot)
-    {
-        w.WriteStartObject();
-        w.WriteString("action", "add-snapshot");
-        w.WritePropertyName("snapshot");
-        MetadataJson.WriteSnapshot(w, snapshot);
-        w.WriteEndObject();
-    }
-
-    /// <summary>A ref set, as Java sends it: its name, snapshot, type and the retention it has.</summary>
-    private static void SetRef(Utf8JsonWriter w, SnapshotRef r)
-    {
-        w.WriteStartObject();
-        w.WriteString("action", "set-snapshot-ref");
-        w.WriteString("ref-name", r.Name);
-        MetadataJson.WriteRefMembers(w, r);
         w.WriteEndObject();
     }
 }
