@@ -30,13 +30,15 @@ module internal SqlMapFunctions =
             | [ keys, SqlTypeClass.List keyType; values, SqlTypeClass.List valueType ] ->
                 match SqlTypes.mapOf keyType valueType with
                 | Some mapType ->
-                    let count (list: SqlValue) = ScalarExpr.Cast(fn ScalarFunction.ListLen [ list.Expr ] LogicalTypes.UInt32, LogicalTypes.Int64, false)
                     let error = { Kind = QueryErrorKind.InvalidOperation; Message = "map(keys, values) takes as many values as keys: an entry is made of each pair" }
-                    let alike = ScalarExpr.Conditional(ScalarExpr.Binary(BinaryOp.NotEq, count keys, count values), lit (LiteralValue.Int64 0L), lit (LiteralValue.Int64 1L))
+                    let alike = ScalarExpr.Conditional(ScalarExpr.Binary(BinaryOp.NotEq, itemCount keys.Expr, itemCount values.Expr), lit (LiteralValue.Int64 0L), lit (LiteralValue.Int64 1L))
                     let anyNull = ScalarExpr.Binary(BinaryOp.Or, ScalarExpr.Unary(UnaryOp.IsNull, keys.Expr), ScalarExpr.Unary(UnaryOp.IsNull, values.Expr))
                     let entries = zipped true [ "key", keys.Expr, keyType; "value", values.Expr, valueType ]
                     let made = ScalarExpr.Function(ScalarFunction.MapOfEntries, [ ScalarExpr.Conditional(anyNull, lit (LiteralValue.Null entries.Type), entries.Expr); ScalarExprOps.unguarded ], mapType)
-                    value (fn (ScalarFunction.AssertCount { Min = 1L; Max = None; TooFew = error; TooMany = error }) [ alike; made; ScalarExprOps.unguarded ] mapType) mapType
+                    let repeated = { error with Message = "map(keys, values) is given a key twice: a map has each key once" }
+                    let each = ScalarExpr.Conditional(ScalarExpr.Binary(BinaryOp.NotEq, itemCount keys.Expr, itemCount (fn ScalarFunction.ListUnique [ keys.Expr ] keys.Type)), lit (LiteralValue.Int64 0L), lit (LiteralValue.Int64 1L))
+                    let checkedBy (count: ScalarExpr) (error: QueryError) (made: ScalarExpr) = fn (ScalarFunction.AssertCount { Min = 1L; Max = None; TooFew = error; TooMany = error }) [ count; made; ScalarExprOps.unguarded ] mapType
+                    value (made |> checkedBy each repeated |> checkedBy alike error) mapType
                 | None -> fail binder span $"A map of {SqlTypes.display keyType} keys and {SqlTypes.display valueType} values is not supported" None
             | _ -> nullOf LogicalTypes.Null
         | "map" ->

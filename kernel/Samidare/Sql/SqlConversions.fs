@@ -219,6 +219,15 @@ module internal SqlConversions =
         | Some _, SqlTypeClass.List item -> value (ScalarExpr.Cast(v.Expr, LogicalType.ListOf item, true)) (LogicalType.ListOf item)
         | _ -> v
 
+    /// A list, one without items where it is NULL.
+    let orEmpty (v: SqlValue) : SqlValue =
+        match SqlTypes.classify v.Type with
+        | SqlTypeClass.List item -> { v with Expr = ScalarExpr.Coalesce [ v.Expr; lit (LiteralValue.EmptyList item) ] }
+        | _ -> v
+
+    /// How many items a list has.
+    let itemCount (list: ScalarExpr) : ScalarExpr = ScalarExpr.Cast(ScalarExpr.Function(ScalarFunction.ListLen, [ list ], LogicalTypes.UInt32), LogicalTypes.Int64, false)
+
     /// Texts as instants: with an offset, or what the clocks of the query show. One that is none fails (`checks`), or is NULL.
     let instantOfText (binder: SqlBinder) (checks: bool) (text: ScalarExpr) (target: LogicalType) : ScalarExpr =
         let inZone = LogicalType.Arrow(Apache.Arrow.Types.TimestampType(Apache.Arrow.Types.TimeUnit.Microsecond, binder.Zone))

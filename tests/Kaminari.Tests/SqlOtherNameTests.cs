@@ -23,12 +23,18 @@ public class SqlOtherNameTests
     [InlineData("SELECT l[1:5:2], l[:-:-1], l[4:1:-2], l[:-:3] FROM (VALUES ([1, 2, 3, 4, 5]), ([NULL, 7]), (NULL)) t(l)", "[1, 3, 5]|[5, 4, 3, 2, 1]|[4, 2]|[1, 4]/[NULL]|[7, NULL]|[7]|[NULL]/NULL|NULL|NULL|NULL")]
     [InlineData("SELECT length(l), len(s), concat(l, [9]), concat(l, NULL) FROM (VALUES ([1, 2], 'abc'), (NULL, NULL)) t(l, s)", "2|3|[1, 2, 9]|[1, 2]/NULL|NULL|[9]|[]")]
     [InlineData("SELECT regexp_extract('ABC', 'b', 'i'), regexp_extract_all('ABb', 'b', 'i')", "B|[B, b]")]
+    // Numbers below 0 count from the end, in a list as in a text.
+    [InlineData("SELECT [4, 5, 6][-1], [4, 5, 6][-4], [4, 5, 6][-2:], [4, 5, 6][:-2], [4, 5, 6][-9:-3], [4, 5, 6][2:-9], list_slice([4, 5, 6], -1, -3, -1)", "6|NULL|[5, 6]|[4, 5]|[4]|[]|[6, 5, 4]")]
+    [InlineData("SELECT n, l[n], l[n:], l[:n], l[-2:n] FROM (VALUES ([4, 5, 6])) t(l), (VALUES (-4), (-1), (0), (1), (4), (NULL)) w(n) ORDER BY n NULLS LAST", "-4|NULL|[4, 5, 6]|[]|[]/-1|6|[6]|[4, 5, 6]|[5, 6]/0|NULL|[4, 5, 6]|[]|[]/1|4|[4, 5, 6]|[4]|[]/4|NULL|[]|[4, 5, 6]|[5, 6]/NULL|NULL|NULL|NULL|NULL")]
+    // A NULL list has no items to the function, and makes || NULL.
+    [InlineData("SELECT list_concat([1], l), list_concat(l, l), list_concat(l, NULL), list_concat([1], NULL), [1] || l FROM (VALUES (NULL::INTEGER[])) t(l)", "[1]|[]|[]|[1]|NULL")]
     // An entry of each key and the value at its place.
     [InlineData("SELECT map(k, v), map(k, v)[2] FROM (VALUES ([1, 2], ['a', NULL]), (NULL, ['a']), ([2], ['c'])) t(k, v)", "{1=a, 2=NULL}|NULL/NULL|NULL/{2=c}|c")]
     public void OneAnswersAsDuckDB(string sql, string answer) => Assert.Equal(answer, SqlAnswers.Of(sql));
 
     [Theory]
     [InlineData("SELECT map(k, ['a']) FROM (VALUES ([1, 2])) t(k)", "as many values as keys")]
+    [InlineData("SELECT map(k, ['a', 'b']) FROM (VALUES ([1, 1])) t(k)", "is given a key twice")]
     [InlineData("SELECT [1, 2][1:2:0]", "A slice's step is not 0")]
     [InlineData("SELECT 'abc'[1:3:2]", "A slice of a text has no step")]
     [InlineData("SELECT regexp_matches()", "regexp_matches() takes more than 0 argument(s)")]

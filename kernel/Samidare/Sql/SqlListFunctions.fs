@@ -191,7 +191,12 @@ module internal SqlListFunctions =
         | "list_cat"
         | "array_cat" ->
             if args.Length < 2 then fail binder span $"{name}() takes two lists or more" None
-            listsConcatenated binder span (List.zip (call.Arguments |> List.map (fun a -> a.Span)) args)
+            // (A NULL list has no items here; `||` is NULL where one is.)
+            if args |> List.forall (fun a -> SqlTypes.isNull a.Type) then nullOf LogicalTypes.Null
+            else
+                List.zip (call.Arguments |> List.map _.Span) (args |> List.map orEmpty)
+                |> List.filter (fun (_, v) -> not (SqlTypes.isNull v.Type))
+                |> listsConcatenated binder span
         | "array_to_string" ->
             // The texts of a list with the separator between them: a NULL item is left out, with its separator (no item
             // that is not NULL: the empty text).

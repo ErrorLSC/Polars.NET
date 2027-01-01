@@ -329,19 +329,26 @@ module internal SqlTexts =
                 | _ -> ScalarExpr.Binary(BinaryOp.Subtract, stop, start)
             part start (atLeast0 count)
 
-    /// `x[low:high]`, `list_slice(x, low, high)`, of a list; of a text `textSlice`: the items numbered low to high, both in, numbered from 1. A bound left
-    /// out is the list's end on its side; a low bound below 1 is 1 (numbers below 1 name no item), a high bound past
-    /// the list is its last item; no item between them: the empty list. NULL for a NULL list or bound. A bound written
-    /// as a number below 0 is refused: some engines count it from the list's end, and the items would silently be others.
+    /// `x[low:high]`, `list_slice(x, low, high)`, of a list; of a text `textSlice`: the items numbered low to high, both in, numbered from 1, or below 0
+    /// from the last one (`x[-2:]`: the last two), as DuckDB has it. A bound left out is the list's end on its side, and what lies outside the
+    /// list is cut off; no item between them: the empty list. NULL for a NULL list or bound.
     let slice (binder: SqlBinder) (span: SqlSpan) (list: SqlValue) (low: (SqlSpan * SqlValue) option) (high: (SqlSpan * SqlValue) option) : SqlValue =
         match SqlTypes.classify list.Type with
         | SqlTypeClass.List _ ->
             let one = lit (LiteralValue.Int64 1L)
             let bound (boundSpan: SqlSpan, v: SqlValue) : ScalarExpr =
                 match whole binder boundSpan "A slice's bound" v with
-                | ScalarExpr.Literal(LiteralValue.Int64 n) when n < 0L ->
-                    fail binder boundSpan $"A slice's bound counts the items from 1, and {n} names none: it does not count from the list's end" (Some "The last n items of a list a are a[len(a) - n + 1:].")
-                | e -> e
+                // (0 and below: before the first item.)
+                | ScalarExpr.Literal(LiteralValue.Int64 n) when n >= 0L -> lit (LiteralValue.Int64 n)
+                | ScalarExpr.Literal(LiteralValue.Null _) as none -> none
+                | e ->
+                    let zero = lit (LiteralValue.Int64 0L)
+                    let isBelow (e: ScalarExpr) = ScalarExpr.Binary(BinaryOp.Lt, e, zero)
+                    let placed = ScalarExpr.Binary(BinaryOp.Add, ScalarExpr.Binary(BinaryOp.Add, itemCount list.Expr, e), one)
+                    let fromEnd = ScalarExpr.Conditional(isBelow placed, zero, placed)
+                    match e with
+                    | ScalarExpr.Literal _ -> fromEnd
+                    | _ -> ScalarExpr.Conditional(isBelow e, fromEnd, e)
             let start =
                 match low |> Option.map bound with
                 | None -> one

@@ -40,10 +40,16 @@ module internal SqlNested =
     let mapLookup (binder: SqlBinder) (span: SqlSpan) (m: SqlValue) (keySpan: SqlSpan) (key: SqlValue) : SqlValue =
         match SqlTypes.classify m.Type with
         | SqlTypeClass.Map(keyType, valueType) -> value (SqlMaps.get m.Expr (mapKey binder keySpan keyType key).Expr valueType) valueType
-        // A list's item by its number, from 1: a number that names no item (0, one below it, one past the list) gives NULL.
+        // A list's item by its number, from 1, or below 0 from the last one: a number that names no item (0, one past either end) gives NULL.
         | SqlTypeClass.List itemType ->
             let place = whole binder keySpan "A list's subscript" key
-            value (ScalarExpr.Function(ScalarFunction.ListGet, [ m.Expr; less place 1L ], itemType)) itemType
+            let fromEnd () = ScalarExpr.Binary(BinaryOp.Add, itemCount m.Expr, place)
+            let index =
+                match place with
+                | ScalarExpr.Literal(LiteralValue.Int64 n) when n < 0L -> fromEnd ()
+                | ScalarExpr.Literal _ -> less place 1L
+                | _ -> ScalarExpr.Conditional(ScalarExpr.Binary(BinaryOp.Lt, place, lit (LiteralValue.Int64 0L)), fromEnd (), less place 1L)
+            value (ScalarExpr.Function(ScalarFunction.ListGet, [ m.Expr; index ], itemType)) itemType
         | SqlTypeClass.Struct _ ->
             match key.Expr with
             | ScalarExpr.Literal(LiteralValue.String name) -> fieldRead binder span m { Text = name; Quoted = true; Span = keySpan }

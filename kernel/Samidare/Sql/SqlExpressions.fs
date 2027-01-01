@@ -1861,8 +1861,7 @@ module internal SqlExpressions =
         | "length", [ list ] when isList list -> SqlMapFunctions.bind (SqlScalarCall(binder, span, "len", call, args))
         | "len", [ text ] when SqlTypes.classify text.Type = SqlTypeClass.String -> SqlTextFunctions.bind (SqlScalarCall(binder, span, "length", call, args))
         | "concat", _ when args |> List.exists isList ->
-            let item (v: SqlValue) = match SqlTypes.classify v.Type with SqlTypeClass.List t -> Some t | _ -> None
-            List.map2 (fun (e: SqlExpr) (v: SqlValue) -> e.Span, (match item v with Some t -> { v with Expr = ScalarExpr.Coalesce [ v.Expr; lit (LiteralValue.EmptyList t) ] } | None -> v)) call.Arguments args
+            List.zip (call.Arguments |> List.map _.Span) (args |> List.map orEmpty)
             |> List.filter (fun (_, v) -> not (SqlTypes.isNull v.Type))
             |> listsConcatenated binder span
         | _ ->
