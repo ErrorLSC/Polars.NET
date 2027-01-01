@@ -795,7 +795,7 @@ public sealed unsafe class FunctionBlocksTests
         using BlockScratch scratch = new();
         fixed (double* first = values)
         {
-            ColumnBlock made = MathBlocks.Exponents(ColumnBlock.Flat(StorageType.Float64, first, null, values.Length), scratch);
+            ColumnBlock made = MathBlocks.Exponents<double>(ColumnBlock.Flat(StorageType.Float64, first, null, values.Length), scratch);
             Assert.Equal(values.Select(Math.ILogB), made.As<int>().ToArray());
         }
     }
