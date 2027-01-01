@@ -20,6 +20,7 @@ The root namespace holds the exceptions only; everything else is internal, in th
 | Rows' partition values and directories | `Transforms/PartitionKeys` |
 | The manifest entry of a file written | `Writing/DataFileMetrics` (Parquet), `OrcDataFiles`, `AvroDataFiles` |
 | Files appended, replaced or deleted from, as one snapshot | a `Writing/SnapshotOperation` (`AppendFiles`, `OverwriteFiles`, `DeleteFiles`, `ReplacePartitions`, `RowDelta`) |
+| Rows deleted, updated or merged, or data files compacted: planned on the rows there are, and again on a conflict | `Writing/PlannedCommit`, with the operations of a `Writing/RowLevelChange` |
 | A change of schema, partitioning, sort order, properties, format version or refs | `Evolution/AlterTable.RunAsync` with `TableEdit`s |
 | A staged or branched snapshot applied to `main` | `Writing/CherryPick.RunAsync` |
 | Old snapshots expired, orphan files found, data files compacted or Z-ordered, manifests rewritten | `Maintenance/` |

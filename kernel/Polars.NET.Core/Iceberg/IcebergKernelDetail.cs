@@ -3,7 +3,6 @@ using System.Globalization;
 using Kaminari.Seseragi.Lakehouse.Engine;
 using Kaminari.Seseragi.Lakehouse.Iceberg;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
-using Kaminari.Sazanami.Arrow.Builders;
 using Polars.NET.Core.Arrow;
 using Polars.NET.Core.Delta;
 using Kaminari.Sazanami.Concurrency;
@@ -124,104 +123,16 @@ public static class IcebergKernelDetail
         }
     }
 
-    /// <summary>The refs of a table from its metadata (see <see cref="Refs(string, CloudArgs?)"/>).</summary>
-    internal static DataFrameHandle Refs(TableMetadata metadata)
-    {
-        var schema = new Apache.Arrow.Schema([
-            new Apache.Arrow.Field("name", Apache.Arrow.Types.StringType.Default, true),
-            new Apache.Arrow.Field("type", Apache.Arrow.Types.StringType.Default, true),
-            new Apache.Arrow.Field("snapshot_id", Apache.Arrow.Types.Int64Type.Default, true),
-            new Apache.Arrow.Field("max_reference_age_in_ms", Apache.Arrow.Types.Int64Type.Default, true),
-            new Apache.Arrow.Field("min_snapshots_to_keep", Apache.Arrow.Types.Int32Type.Default, true),
-            new Apache.Arrow.Field("max_snapshot_age_in_ms", Apache.Arrow.Types.Int64Type.Default, true)], null);
-        using var root = (NativeStructBuilder)NativeColumnBuilder.Create(new Apache.Arrow.Types.StructType(schema.FieldsList));
-        NativeColumnBuilder[] c = root.Children;
-        foreach (SnapshotRef r in metadata.Refs.Values.OrderBy(static r => r.Name, StringComparer.Ordinal))
-        {
-            Text(c[0], r.Name);
-            Text(c[1], r.IsTag ? "TAG" : "BRANCH");
-            Number(c[2], r.SnapshotId);
-            Number(c[3], r.MaxRefAgeMs);
-            if (r.MinSnapshotsToKeep is int min) ((NativeFixedWidthBuilder<int>)c[4]).Append(min);
-            else c[4].AppendNull();
-            Number(c[5], r.MaxSnapshotAgeMs);
-            root.EndStruct();
-        }
-        using Apache.Arrow.RecordBatch batch = root.ExportBatch(schema);
-        return ArrowStreamInterop.ImportEagerStrict([batch], schema);
-    }
+    internal static DataFrameHandle Refs(TableMetadata metadata) => Frame(MetadataTables.Refs(metadata));
 
-    /// <summary>The history of a table from its metadata (see <see cref="History(string, CloudArgs?)"/>).</summary>
-    internal static DataFrameHandle History(TableMetadata metadata)
-    {
-        var schema = new Apache.Arrow.Schema([
-            new Apache.Arrow.Field("made_current_at", new Apache.Arrow.Types.TimestampType(Apache.Arrow.Types.TimeUnit.Microsecond, "UTC"), true),
-            new Apache.Arrow.Field("snapshot_id", Apache.Arrow.Types.Int64Type.Default, true),
-            new Apache.Arrow.Field("parent_id", Apache.Arrow.Types.Int64Type.Default, true),
-            new Apache.Arrow.Field("is_current_ancestor", Apache.Arrow.Types.BooleanType.Default, true)], null);
-        HashSet<long> ancestors = [.. metadata.Ancestors(metadata.CurrentSnapshot).Select(static s => s.SnapshotId)];
-        using var root = (NativeStructBuilder)NativeColumnBuilder.Create(new Apache.Arrow.Types.StructType(schema.FieldsList));
-        NativeColumnBuilder[] c = root.Children;
-        foreach (SnapshotLogEntry e in metadata.SnapshotLog)
-        {
-            Number(c[0], e.TimestampMs * 1000);
-            Number(c[1], e.SnapshotId);
-            Number(c[2], metadata.FindSnapshot(e.SnapshotId)?.ParentSnapshotId);
-            ((NativeBooleanBuilder)c[3]).Append(ancestors.Contains(e.SnapshotId));
-            root.EndStruct();
-        }
-        using Apache.Arrow.RecordBatch batch = root.ExportBatch(schema);
-        return ArrowStreamInterop.ImportEagerStrict([batch], schema);
-    }
+    internal static DataFrameHandle History(TableMetadata metadata) => Frame(MetadataTables.History(metadata));
 
-    private static void Number(NativeColumnBuilder b, long? v)
-    {
-        if (v is long value) ((NativeFixedWidthBuilder<long>)b).Append(value);
-        else b.AppendNull();
-    }
+    internal static DataFrameHandle Snapshots(TableMetadata metadata) => Frame(MetadataTables.Snapshots(metadata));
 
-    /// <summary>The snapshots of a table from its metadata (see <see cref="Snapshots(string, CloudArgs?)"/>).</summary>
-    internal static DataFrameHandle Snapshots(TableMetadata metadata)
+    // (The batch is let go.)
+    private static DataFrameHandle Frame(Apache.Arrow.RecordBatch batch)
     {
-        var entry = new Apache.Arrow.Types.StructType([
-            new Apache.Arrow.Field("key", Apache.Arrow.Types.StringType.Default, false), new Apache.Arrow.Field("value", Apache.Arrow.Types.StringType.Default, true)]);
-        var schema = new Apache.Arrow.Schema([
-            new Apache.Arrow.Field("committed_at", new Apache.Arrow.Types.TimestampType(Apache.Arrow.Types.TimeUnit.Microsecond, "UTC"), true),
-            new Apache.Arrow.Field("snapshot_id", Apache.Arrow.Types.Int64Type.Default, true),
-            new Apache.Arrow.Field("parent_id", Apache.Arrow.Types.Int64Type.Default, true),
-            new Apache.Arrow.Field("operation", Apache.Arrow.Types.StringType.Default, true),
-            new Apache.Arrow.Field("manifest_list", Apache.Arrow.Types.StringType.Default, true),
-            new Apache.Arrow.Field("summary", new Apache.Arrow.Types.MapType(new Apache.Arrow.Field("entries", entry, false), false), true)], null);
-        using var root = (NativeStructBuilder)NativeColumnBuilder.Create(new Apache.Arrow.Types.StructType(schema.FieldsList));
-        NativeColumnBuilder[] c = root.Children;
-        var summaries = (NativeListBuilder)c[5];
-        var entries = (NativeStructBuilder)summaries.Values;
-        foreach (Snapshot s in metadata.Snapshots)
-        {
-            ((NativeFixedWidthBuilder<long>)c[0]).Append(s.TimestampMs * 1000);
-            ((NativeFixedWidthBuilder<long>)c[1]).Append(s.SnapshotId);
-            if (s.ParentSnapshotId is long parent) ((NativeFixedWidthBuilder<long>)c[2]).Append(parent);
-            else c[2].AppendNull();
-            Text(c[3], s.Summary.GetValueOrDefault("operation"));
-            Text(c[4], s.ManifestList);
-            foreach (var (key, value) in s.Summary)
-            {
-                if (key == "operation") continue;
-                Text(entries.Children[0], key);
-                Text(entries.Children[1], value);
-                entries.EndStruct();
-            }
-            summaries.EndList();
-            root.EndStruct();
-        }
-        using Apache.Arrow.RecordBatch batch = root.ExportBatch(schema);
-        return ArrowStreamInterop.ImportEagerStrict([batch], schema);
-    }
-
-    private static void Text(NativeColumnBuilder b, string? v)
-    {
-        if (v is null) b.AppendNull();
-        else ((NativeBinaryBuilder)b).Append(System.Text.Encoding.UTF8.GetBytes(v));
+        using (batch) return ArrowStreamInterop.ImportEagerStrict([batch], batch.Schema);
     }
 
     /// <summary>The detail of a table from its metadata.</summary>

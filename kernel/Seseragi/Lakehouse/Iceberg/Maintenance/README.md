@@ -11,7 +11,7 @@ manifests rewritten.
 | The files under a table that no metadata reaches | `OrphanFiles.FindAsync`, its age by `OrphanFiles.Checked` |
 | Such files deleted, each one tried | `ExpireSnapshots.DeleteAsync` |
 | Which data files to rewrite together | `RewriteDataFiles.Plan` |
-| The commit of their rewrite | `RewriteDataFiles.Change`, given to `Writing/SnapshotProducer` |
+| The commit of their rewrite | `RewriteDataFiles.Change`, in a plan given to `Writing/PlannedCommit` |
 | The keys to sort rows by along a Z-order curve | `ZOrdering.Columns`, then `ZOrdering.Keys` |
 | A snapshot's manifests put together by partition | `RewriteManifests.RunAsync` |
 
