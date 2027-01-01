@@ -15,8 +15,6 @@ internal sealed class LogSegment
     public required long Version { get; init; }
     /// <summary>The files of the checkpoint the segment starts from; empty when it starts from commit 0.</summary>
     public required IReadOnlyList<LogFile> Checkpoint { get; init; }
-    /// <summary>The version of the checkpoint, or -1.</summary>
-    public required long CheckpointVersion { get; init; }
     /// <summary>
     /// The commits after the checkpoint, oldest first. A run of them may be replaced by a compacted commit
     /// (<c>N.M.compacted.json</c>) that holds their reconciled actions; the last commit is always its own file.
@@ -196,7 +194,6 @@ internal sealed class LogSegment
         {
             Version = target,
             Checkpoint = checkpointFiles,
-            CheckpointVersion = checkpointVersion,
             Commits = needed,
             LastModified = lastModified,
         };

@@ -197,7 +197,7 @@ public static partial class AlterTable
     {
         ArgumentNullException.ThrowIfNull(schema);
         ArgumentException.ThrowIfNullOrEmpty(column);
-        return FieldNamed(schema, column)
+        return schema.FieldInAnyCase(column)
             ?? throw new DeltaException(column.Contains('.', StringComparison.Ordinal)
                 ? $"The table has no top-level column '{column}': only top-level columns have defaults."
                 : $"The table has no column '{column}'.");

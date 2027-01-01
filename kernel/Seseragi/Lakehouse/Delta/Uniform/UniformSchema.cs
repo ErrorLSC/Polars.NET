@@ -34,7 +34,7 @@ internal static class UniformSchema
     /// <summary>The highest field id the schema assigns (the column mapping's, nested ids included).</summary>
     public static int LastColumnId(MetadataAction metadata, IcebergSchema schema) =>
         Math.Max(
-            metadata.Configuration.TryGetValue("delta.columnMapping.maxColumnId", out string? max) && int.TryParse(max, CultureInfo.InvariantCulture, out int m) ? m : 0,
+            metadata.Configuration.TryGetValue(SchemaEvolution.MaxColumnIdKey, out string? max) && int.TryParse(max, CultureInfo.InvariantCulture, out int m) ? m : 0,
             MaxId(schema.Struct));
 
     /// <summary>The identity spec of the table's partition columns (id <paramref name="specId"/>).</summary>

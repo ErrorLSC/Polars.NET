@@ -323,7 +323,7 @@ public static partial class AlterTable
         var parent = (StructType)TypeAt(schema, steps[..^1]);
         StructField field = FieldAt(schema, steps);
         StructField? anchor = after is null ? null
-            : FieldNamed(parent, after)
+            : parent.FieldInAnyCase(after)
               ?? throw new DeltaException(steps.Count == 1
                   ? $"The column '{after}' is not in the table's schema."
                   : $"{Display(steps[..^1])} has no field '{after}'.");
@@ -356,10 +356,6 @@ public static partial class AlterTable
         (StructType)Replace(schema, steps[..^1], 0, type => new StructType(
             [.. ((StructType)type).Fields.Select(f => f.Name == steps[^1].Name ? field : f)]));
 
-    /// <summary>A struct's field by name: the one of that exact name, else one of that name in another case.</summary>
-    private static StructField? FieldNamed(StructType type, string name) =>
-        type.Fields.FirstOrDefault(f => f.Name == name) ?? type.Fields.FirstOrDefault(f => string.Equals(f.Name, name, StringComparison.OrdinalIgnoreCase));
-
     private enum StepKind { Field, Element, Key, Value }
 
     /// <summary>One part of a resolved column path: a struct field (by its name in the schema) or a container step.</summary>
@@ -385,7 +381,7 @@ public static partial class AlterTable
             switch (type)
             {
                 case StructType s:
-                    StructField field = FieldNamed(s, part)
+                    StructField field = s.FieldInAnyCase(part)
                         ?? throw new DeltaException(steps.Count == 0
                             ? $"The column '{column}' is not in the table's schema."
                             : $"The column '{column}' is not in the table's schema: {Display(steps)} has no field '{part}'.");

@@ -155,9 +155,9 @@ public static class LogCleanup
             foreach (SidecarAction sidecar in actions.OfType<SidecarAction>())
                 referenced.Add(Uri.UnescapeDataString(sidecar.Path[(sidecar.Path.LastIndexOf('/') + 1)..]));
         }
-        foreach (FileEntry entry in (await fileSystem.ListAsync($"{LogFile.LogDirectory}/_sidecars", null, async, cancellationToken).ConfigureAwait(false)))
+        foreach (FileEntry entry in (await fileSystem.ListAsync(LogFile.SidecarDirectory, null, async, cancellationToken).ConfigureAwait(false)))
         {
-            string name = entry.Path[(LogFile.LogDirectory.Length + "/_sidecars/".Length)..];
+            string name = entry.Path[(LogFile.SidecarDirectory.Length + 1)..];
             if (referenced.Contains(name) || entry.LastModified > cutoff) continue;
             if (await fileSystem.DeleteAsync(entry.Path, async, cancellationToken).ConfigureAwait(false)) deleted.Add(entry.Path);
         }

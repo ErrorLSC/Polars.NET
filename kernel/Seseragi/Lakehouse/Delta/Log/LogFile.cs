@@ -34,6 +34,9 @@ public readonly record struct LogFile(
     /// <summary>The name of the log directory inside a table.</summary>
     public const string LogDirectory = "_delta_log";
 
+    /// <summary>The directory of the sidecar files of V2 checkpoints.</summary>
+    internal const string SidecarDirectory = $"{LogDirectory}/_sidecars";
+
     /// <summary>The checkpoint hint: where the latest checkpoint is.</summary>
     public const string LastCheckpointPath = $"{LogDirectory}/_last_checkpoint";
 

@@ -31,8 +31,6 @@ internal static class UniformConversion
     /// <summary>The properties copied (without the prefix) from the Delta table's to the Iceberg table's.</summary>
     private const string CopiedPrefix = "delta.universalformat.config.iceberg.";
 
-    /// <summary>Iceberg's default <c>history.expire.max-snapshot-age-ms</c> (5 days).</summary>
-
     /// <summary>The Iceberg metadata a conversion made, and the files it wrote (relative to the table: removed when the commit does not happen).</summary>
     public sealed record Result(UniformIcebergMetadata Metadata, IReadOnlyList<string> Files);
 
@@ -399,7 +397,7 @@ internal static class UniformConversion
     /// </summary>
     private static long? MaxSnapshotAgeMs(IReadOnlyDictionary<string, string> configuration)
     {
-        long? log = Ms("delta.logRetentionDuration"), files = Ms("delta.deletedFileRetentionDuration");
+        long? log = Ms(LogCleanup.RetentionKey), files = Ms(Checkpoints.TombstoneRetentionKey);
         long? shorter = (log, files) switch
         {
             (long a, long b) => Math.Min(a, b),

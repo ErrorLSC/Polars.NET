@@ -229,7 +229,7 @@ public sealed class Snapshot
             if (action is not SidecarAction sidecar) continue;
             // A sidecar is a file name inside _delta_log/_sidecars, or an absolute URI; both encoded, as the log writes paths.
             string sidecarPath = Uri.UnescapeDataString(sidecar.Path);
-            if (!StorageLocations.IsAbsolute(sidecarPath)) sidecarPath = $"{LogFile.LogDirectory}/_sidecars/{sidecarPath}";
+            if (!StorageLocations.IsAbsolute(sidecarPath)) sidecarPath = $"{LogFile.SidecarDirectory}/{sidecarPath}";
             replay.Apply(await CheckpointReader.ReadAsync(fileSystem, sidecarPath, sidecar.SizeInBytes, CheckpointContent.All, async, cancellationToken)
                 .ConfigureAwait(false));
         }

@@ -114,7 +114,7 @@ internal static class DeltaKernelMerge
                 using DataFrameHandle sourceRows = PolarsWrapper.LazyCollect(source, PlEngine.Auto);
                 source = null!;
                 StructType sourceSchema = DeltaKernelWrite.WithTableMaps(DeltaKernelWrite.SchemaOf(sourceRows), snapshot.Schema);
-                keys = [.. keys.Select(k => DeltaKernelWrite.ByName(snapshot.Schema, k)?.Name ?? k)];
+                keys = [.. keys.Select(k => snapshot.Schema.FieldInAnyCase(k)?.Name ?? k)];
                 clauses = [.. clauses.Select(c => TableSpelled(c, snapshot.Schema, sourceSchema))];
                 // The source columns a clause takes (every one for a clause of whole rows, else those its assignments name: as
                 // Spark's MERGE WITH SCHEMA EVOLUTION) are checked against the table and, with evolution, evolve it; source
@@ -260,7 +260,7 @@ internal static class DeltaKernelMerge
     /// (one evolution adds, in the source's spelling: Spark's); it shares the clause's expressions.
     /// </summary>
     private static MergeClause TableSpelled(MergeClause clause, StructType table, StructType source) => clause.Set is { } set
-        ? clause with { Set = [.. set.Select(a => a with { Column = (DeltaKernelWrite.ByName(table, a.Column) ?? DeltaKernelWrite.ByName(source, a.Column))?.Name ?? a.Column })] }
+        ? clause with { Set = [.. set.Select(a => a with { Column = (table.FieldInAnyCase(a.Column) ?? source.FieldInAnyCase(a.Column))?.Name ?? a.Column })] }
         : clause;
 
     /// <summary>
@@ -274,8 +274,8 @@ internal static class DeltaKernelMerge
         foreach (string read in clauses.SelectMany(Reads).SelectMany(PolarsWrapper.RootNames))
         {
             string? column = read.EndsWith(MergeJoin.SourceSuffix, StringComparison.Ordinal)
-                ? DeltaKernelWrite.ByName(source, read[..^MergeJoin.SourceSuffix.Length]) is { } field ? field.Name + MergeJoin.SourceSuffix : null
-                : DeltaKernelWrite.ByName(table, read)?.Name;
+                ? source.FieldInAnyCase(read[..^MergeJoin.SourceSuffix.Length]) is { } field ? field.Name + MergeJoin.SourceSuffix : null
+                : table.FieldInAnyCase(read)?.Name;
             if (column is not null && column != read) spellings.TryAdd(read, column);
         }
         return spellings.Count == 0

@@ -618,7 +618,7 @@ internal static class DeltaKernelWrite
                         throw new DeltaException(
                             $"{holder} has the columns {string.Join(" and ", twins.Select(f => Shown(f.Name)))}, which differ only in case: Delta matches "
                             + "column names without regard to case; rename one of them.");
-                    return new StructType([.. fields.Fields.Select(f => ByName(tableFields, f.Name) is { } t
+                    return new StructType([.. fields.Fields.Select(f => tableFields.FieldInAnyCase(f.Name) is { } t
                         ? new StructField { Name = t.Name, Type = Named(f.Type, t.Type, Path(t.Name)), Nullable = f.Nullable, Metadata = f.Metadata, JsonMetadataKeys = f.JsonMetadataKeys }
                         : f)]);
                 case (ArrayType array, ArrayType tableArray):
@@ -633,10 +633,6 @@ internal static class DeltaKernelWrite
             string Shown(string name) => $"'{Path(name)}'";
         }
     }
-
-    /// <summary>A struct's field by name: as spelled, else in any case.</summary>
-    internal static StructField? ByName(StructType type, string name) =>
-        type.Field(name) ?? type.Fields.FirstOrDefault(f => string.Equals(f.Name, name, StringComparison.OrdinalIgnoreCase));
 
     private static DeltaType Shaped(DeltaType data, DeltaType table) => (data, table) switch
     {
@@ -685,7 +681,7 @@ internal static class DeltaKernelWrite
                 ExprHandle[] fields =
                 [
                     .. s.Fields.Select(f => PolarsWrapper.Alias(
-                        ByName(d, f.Name) is { } given
+                        d.FieldInAnyCase(f.Name) is { } given
                             ? Conformed(PolarsWrapper.StructFieldByName(PolarsWrapper.CloneExpr(column), [given.Name]), f.Type, given.Type)
                             : NullOf(f.Type),
                         f.Name)),
@@ -715,7 +711,7 @@ internal static class DeltaKernelWrite
         (ArrayType a, ArrayType d) => Reshaped(a.ElementType, d.ElementType),
         (StructType s, StructType d) =>
             !s.Fields.Select(f => f.Name).SequenceEqual(d.Fields.Select(f => f.Name), StringComparer.Ordinal)
-            || s.Fields.Any(f => Reshaped(f.Type, ByName(d, f.Name)!.Type)),
+            || s.Fields.Any(f => Reshaped(f.Type, d.FieldInAnyCase(f.Name)!.Type)),
         _ => false,
     };
 
@@ -743,7 +739,7 @@ internal static class DeltaKernelWrite
         {
             StructField field = schema.Fields[i];
             // A column the data lacks is null (the schema check allowed it).
-            ExprHandle value = ByName(data, field.Name) is { } given ? Conformed(PolarsWrapper.Col(given.Name), field.Type, given.Type) : PolarsWrapper.LitNull();
+            ExprHandle value = data.FieldInAnyCase(field.Name) is { } given ? Conformed(PolarsWrapper.Col(given.Name), field.Type, given.Type) : PolarsWrapper.LitNull();
             exprs[i] = PolarsWrapper.Alias(
                 DeltaKernelScan.CastTo(value, field.Type, physicalNames: false),
                 field.Name);

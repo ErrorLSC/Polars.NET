@@ -170,6 +170,9 @@ public sealed class StructType : DeltaType
         return null;
     }
 
+    /// <summary>A field by its name: the one of that exact name, else one of that name in another case, else null.</summary>
+    internal StructField? FieldInAnyCase(string name) => Field(name) ?? Fields.FirstOrDefault(f => string.Equals(f.Name, name, StringComparison.OrdinalIgnoreCase));
+
     /// <inheritdoc/>
     public override string ToString() => $"struct<{string.Join(",", Fields.Select(f => $"{f.Name}:{f.Type}"))}>";
 
