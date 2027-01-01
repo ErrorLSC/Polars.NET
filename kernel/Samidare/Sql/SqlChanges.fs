@@ -24,7 +24,7 @@ type internal SqlOutsideChange =
       Options: SqlTableOptions
       /// The table's columns that the statement gives no value for; of an UPDATE those alone that follow from the others.
       Left: string list
-      /// What an UPDATE or a DELETE says of the rows it takes, as it is written.
+      /// What an UPDATE or a DELETE says of the rows it takes, and a MERGE of those that meet, as it is written.
       Condition: string }
 
 /// A table as a statement leaves it.
@@ -68,6 +68,9 @@ module internal SqlChanges =
     let File = "\002file"
     [<Literal>]
     let Row = "\002row"
+    /// Before the name of a column that follows from others: whether a row that MERGE gives has no value for it, and it is to be worked out.
+    [<Literal>]
+    let Unset = "\002unset."
 
     /// What the mark of a merged row says.
     [<Literal>]
@@ -348,6 +351,23 @@ module internal SqlChanges =
               Condition = (match where with Some condition -> writtenIn text condition | None -> "true") }
         { Name = table.Name; Columns = columns; Rows = rows; Appends = false; Counted = (if set.IsSome then SqlCounted.Marked else SqlCounted.Removed); Span = span; Outside = Some outside }
 
+    /// The condition by which a query of changeOutside takes rows of its table, over that table's columns; None: it hangs on more than one row's values, or is another each time it is asked.
+    let conditionOf (rows: PlannedTable) : ScalarExpr option =
+        let rec isOfRow (e: ScalarExpr) = (match e with ScalarExpr.Subquery _ -> false | _ -> true) && (ScalarExprOps.children e |> List.forall isOfRow)
+        let rec conditions (plan: LogicalPlan) : (ScalarExpr list * Map<string, ScalarExpr>) option =
+            match plan with
+            | LogicalPlan.Scan _ -> Some([], Map.empty)
+            | LogicalPlan.Project(input, items) ->
+                conditions input |> Option.map (fun (taken, known) -> taken, items |> List.map (fun (name, e) -> name, ScalarExprOps.substitute known.TryFind e) |> Map.ofList)
+            | LogicalPlan.Filter(input, condition) -> conditions input |> Option.map (fun (taken, known) -> ScalarExprOps.substitute known.TryFind condition :: taken, known)
+            | _ -> None
+        if rows.Sources.Length <> 1 then None
+        else
+            match conditions rows.Plan with
+            | Some(first :: others, _) when first :: others |> List.forall (fun e -> isOfRow e && not (ScalarExprOps.containsCallback e)) ->
+                Some(others |> List.fold (fun all e -> ScalarExpr.Binary(BinaryOp.And, all, e)) first)
+            | _ -> None
+
     let private alter (reading: SqlReading) text reads (name: SqlIdentifier) (alteration: SqlAlteration) : SqlChange option =
         let catalog = reading.Catalog
         let table, columns, source = made catalog text name
@@ -432,43 +452,70 @@ module internal SqlChanges =
             if SqlTypes.isNull c.Type then fail text q.Name.Span $"The column {c.Name} is NULL alone, which has no type" $"Give it one: CAST(NULL AS INTEGER) AS {c.Name}."
         { Name = q.Name.Text; Columns = columns; Rows = (if withData then Some rows else None); Appends = false; Counted = SqlCounted.Written; Span = q.Name.Span; Outside = None }
 
+    /// Whether a MERGE updates rows that meet the source's: each may meet one alone then.
+    let updatesMatched (merge: SqlMerge) =
+        merge.Clauses |> List.exists (fun c -> c.Match = SqlMergeMatch.Matched && (match c.Action with SqlMergeAction.Update _ | SqlMergeAction.UpdateAll -> true | _ -> false))
+
     /// The rows a MERGE meets the table with: they are read once, whatever gives them.
     let sourceOf (reading: SqlReading) (text: string) (reads: SqlReads) (merge: SqlMerge) : PlannedTable =
-        made reading.Catalog text merge.Target.Table |> ignore
+        if merge.Target.Within.IsEmpty then made reading.Catalog text merge.Target.Table |> ignore
         let span = merge.Source.Span
         reading.Plan(text, behind merge.Target (select span [ every span ] merge.Source None), reads)
 
     /// A MERGE whose source was read: the table's columns, the number of the table's row each is of (null: a new one) and its mark, what was done with it (null: nothing).
-    /// A row of the table that several of the source meet is there once for each of them. `numbered` gives a table's rows their numbers, from 0, in a column `Number`.
+    /// A row of the table that several of the source meet is there once for each of them. Of a table in an added catalog those rows alone are given that something is done with (and all that meet, where each may
+    /// meet one alone): behind the columns an Unset for each that follows from others, the mark, and the place, which a new row has none of. `numbered` gives a table's rows their numbers, from 0, in a column `Number`.
     let merged (numbered: ILogicalTableSource -> ILogicalTableSource) (reading: SqlReading) (text: string) (reads: SqlReads) (merge: SqlMerge) (read: ILogicalTableSource) : SqlChange =
-        let table, columns, source = made reading.Catalog text merge.Target.Table
+        let isOutside = not merge.Target.Within.IsEmpty
+        let table, columns, source =
+            if isOutside then
+                let outside, columns = lookedUp reading
+                outside.Name, columns, outside.Rows.Invoke()
+            else
+                let table, columns, source = made reading.Catalog text merge.Target.Table
+                table, columns, numbered source
         let span = merge.Target.Table.Span
-        reading.Add(Target, numbered source)
+        reading.Add(Target, source)
         reading.Add(Source, read)
+        /// The columns that tell a row of the table.
+        let places = if isOutside then [ File, LogicalTypes.Int32; Row, LogicalTypes.Int64 ] else [ Number, LogicalTypes.UInt32 ]
+        /// Those that follow from others: a clause need not give them.
+        let following = if isOutside then columns |> List.filter _.Generated |> List.map _.Name else []
         let target = merge.Target.Name
         let fields = read.Schema.ColumnNames
-        /// The source's column of each of the table's, for `*`.
-        let bySource (place: SqlSpan) : SqlExpr list =
+        /// What a column is where the clause gives nothing for it.
+        let none (c: SqlTableColumn) = nullOf span c.Type
+        /// The source's column of each of the table's, for `*`, and the names of those it has.
+        let bySource (place: SqlSpan) (otherwise: SqlTableColumn -> SqlExpr) : SqlExpr list * Set<string> =
             columns
             |> List.map (fun c ->
                 match fields |> List.filter (same c.Name) with
-                | [ field ] -> toColumn place c (node place (SqlExprKind.Column [ merge.SourceName; quoted place field ]))
+                | [ field ] -> toColumn place c (node place (SqlExprKind.Column [ merge.SourceName; quoted place field ])), Some c.Name
+                | [] when List.contains c.Name following -> otherwise c, None
                 | [] -> fail text place $"The source has no column {c.Name}, and * takes every column of {table} from it" $"Name the columns: UPDATE SET a = {merge.SourceName.Text}.a, INSERT (a) VALUES ({merge.SourceName.Text}.a)."
                 | _ -> fail text place $"The source has more than one column {c.Name}, case aside" "Name the columns in the place of *.")
-        let valuesOf (clause: SqlMergeClause) : SqlExpr list option =
+            |> List.unzip
+            |> fun (values, given) -> values, given |> List.choose id |> Set.ofList
+        let old (c: SqlTableColumn) = node span (SqlExprKind.Column [ target; quoted span c.Name ])
+        /// The values of a clause, and the names of the columns it gives one for.
+        let valuesOf (clause: SqlMergeClause) : (SqlExpr list * Set<string>) option =
             match clause.Action with
-            | SqlMergeAction.UpdateAll
-            | SqlMergeAction.InsertAll -> Some(bySource clause.Span)
+            | SqlMergeAction.UpdateAll -> Some(bySource clause.Span old)
+            | SqlMergeAction.InsertAll -> Some(bySource clause.Span none)
             | SqlMergeAction.Update set ->
                 let values = assigned reading text table columns set
-                Some(columns |> List.map (fun c -> values |> Map.tryFind c.Name |> Option.defaultValue (node span (SqlExprKind.Column [ target; quoted span c.Name ]))))
-            | SqlMergeAction.Insert(names, values) -> Some(inserted reading text clause.Span columns (takenBy text table columns names) values)
+                Some(columns |> List.map (fun c -> values |> Map.tryFind c.Name |> Option.defaultValue (old c)), values.Keys |> Set.ofSeq)
+            | SqlMergeAction.Insert(names, values) ->
+                let taken = takenBy text table columns names
+                Some(inserted reading text clause.Span columns taken values, taken |> List.map _.Name |> Set.ofList)
             | SqlMergeAction.Delete
             | SqlMergeAction.Nothing -> None
         let isTrue = literal span (SqlLiteral.Boolean true)
+        let bool value = literal span (SqlLiteral.Boolean value)
+        let clauses = merge.Clauses |> List.map (fun c -> c, c.Condition |> Option.defaultValue isTrue, valuesOf c)
         /// The rows of `from`, each by the first clause of a kind whose condition it meets; `old`: what it is where there is none.
-        let rows (kind: SqlMergeMatch) (from: SqlTableRef) (number: SqlExpr) (old: SqlTableColumn -> SqlExpr) : SqlQueryBody =
-            let clauses = merge.Clauses |> List.filter (fun c -> c.Match = kind) |> List.map (fun c -> c, c.Condition |> Option.defaultValue isTrue, valuesOf c)
+        let rows (kind: SqlMergeMatch) (from: SqlTableRef) (place: string * LogicalType -> SqlExpr) (isWhole: bool) (old: SqlTableColumn -> SqlExpr) : SqlQueryBody =
+            let clauses = clauses |> List.filter (fun (c, _, _) -> c.Match = kind)
             let mark =
                 clauses
                 |> List.map (fun (c, condition, _) ->
@@ -484,30 +531,49 @@ module internal SqlChanges =
                 columns
                 |> List.mapi (fun i c ->
                     let old = old c
-                    named span c.Name (choose (clauses |> List.map (fun (_, condition, values) -> condition, (match values with Some values -> values.[i] | None -> old))) old))
+                    named span c.Name (choose (clauses |> List.map (fun (_, condition, values) -> condition, (match values with Some(values, _) -> values.[i] | None -> old))) old))
             let marked = node span (SqlExprKind.ToColumn(choose mark (literal span SqlLiteral.Null), LogicalTypes.Int32, ""))
-            (select span (items @ [ named span Number number; named span Mark marked ]) from None).Body
-        let table' = tableAs span Target target
+            let places = places |> List.map (fun (name, t) -> named span name (place (name, t)))
+            if not isOutside then (select span (items @ places @ [ named span Mark marked ]) from None).Body
+            else
+                let unset =
+                    following
+                    |> List.map (fun name ->
+                        let isUnset = clauses |> List.map (fun (_, condition, values) -> condition, bool (match values with Some(_, given) -> not (given.Contains name) | None -> false))
+                        named span (Unset + name) (choose isUnset (bool false)))
+                let all = select span (items @ unset @ [ named span Mark marked ] @ places) from None
+                if isWhole then all.Body
+                else
+                    // (The mark is worked out once: random() in a condition is the same for all it decides.)
+                    let isMarked = node span (SqlExprKind.IsNull(column span [ Mark ], true))
+                    (select span [ every span ] (SqlTableRef.Derived(all, Some { Name = quoted span Source; Columns = [] }, span)) (Some isMarked)).Body
+        let table' =
+            if isOutside && merge.Target.Alias.IsNone then SqlTableRef.Table(merge.Target.Within @ [ quoted span Target ], Some { Name = target; Columns = [] }, span)
+            else tableAs span Target target
         let source = tableAs span Source merge.SourceName
         let join left right kind = SqlTableRef.Join(left, right, kind, SqlJoinCondition.On merge.On, span)
-        let number = node span (SqlExprKind.Column [ target; quoted span Number ])
-        let old (c: SqlTableColumn) = node span (SqlExprKind.Column [ target; quoted span c.Name ])
-        let none (c: SqlTableColumn) = nullOf span c.Type
+        let there (name: string, _) = node span (SqlExprKind.Column [ target; quoted span name ])
+        let missing (_, t: LogicalType) = nullOf span t
         let union left right = SqlQueryBody.SetOperation(SqlSetOp.Union, true, left, right, span)
-        let matched = rows SqlMergeMatch.Matched (join table' source SqlJoinKind.Inner) number old
+        let has kind = merge.Clauses |> List.exists (fun c -> c.Match = kind)
+        let matched = fun () -> rows SqlMergeMatch.Matched (join table' source SqlJoinKind.Inner) there (updatesMatched merge) old
         // (Of these rows alone their own side's columns are read: the other has none.)
-        let alone = rows SqlMergeMatch.NotMatchedBySource (join table' source SqlJoinKind.Anti) number old
-        let all = union matched alone
+        let alone = fun () -> rows SqlMergeMatch.NotMatchedBySource (join table' source SqlJoinKind.Anti) there false old
+        let added = fun () -> rows SqlMergeMatch.NotMatched (join source table' SqlJoinKind.Anti) missing false none
+        // (The rows of a table held here come all, those of another that something may be done with.)
         let all =
-            if merge.Clauses |> List.exists (fun c -> c.Match = SqlMergeMatch.NotMatched) then
-                let missing = nullOf span LogicalTypes.UInt32
-                union all (rows SqlMergeMatch.NotMatched (join source table' SqlJoinKind.Anti) missing none)
-            else all
-        { Name = table; Columns = columns; Rows = Some(reading.Plan(text, behind merge.Target (queryOf span all), reads)); Appends = false; Counted = SqlCounted.Marked; Span = span; Outside = None }
-
-    /// Whether a MERGE updates rows that meet the source's: each may meet one alone then.
-    let updatesMatched (merge: SqlMerge) =
-        merge.Clauses |> List.exists (fun c -> c.Match = SqlMergeMatch.Matched && (match c.Action with SqlMergeAction.Update _ | SqlMergeAction.UpdateAll -> true | _ -> false))
+            [ if not isOutside || has SqlMergeMatch.Matched then matched ()
+              if not isOutside || has SqlMergeMatch.NotMatchedBySource then alone ()
+              if has SqlMergeMatch.NotMatched then added () ]
+            |> List.reduce union
+        let outside =
+            if not isOutside then None
+            else
+                let given = clauses |> List.choose (fun (_, _, values) -> values |> Option.map snd) |> Set.unionMany
+                Some
+                    { Target = reading.Target.Value; Creates = false; Replaces = false; Options = { PartitionedBy = []; Properties = [] }
+                      Left = following |> List.filter (given.Contains >> not); Condition = writtenIn text merge.On }
+        { Name = table; Columns = columns; Rows = Some(reading.Plan(text, behind merge.Target (queryOf span all), reads)); Appends = false; Counted = SqlCounted.Marked; Span = span; Outside = outside }
 
     /// What a statement other than COPY and MERGE makes of a table; None: what it changes is changed already, or there is nothing to do.
     let change (reading: SqlReading) (text: string) (reads: SqlReads) (statement: SqlStatement) : SqlChange option =

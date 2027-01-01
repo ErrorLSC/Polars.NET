@@ -112,8 +112,7 @@ public sealed partial class SqlCatalog
         {
             HeldRows old = RowsOf(change.Name)!;
             (int batch, int at) = old.Find(row);
-            throw statement.Error(merge.On.Span, $"A row of {change.Name} meets {times} rows of {merge.SourceName.Text}, and can be updated by one alone: {RowText(old[batch], change.Columns, at)}",
-                $"Make the condition tell them apart, or the source give one row for each: USING (SELECT DISTINCT ON (key) * FROM ... ORDER BY key, day DESC) AS {merge.SourceName.Text}.");
+            throw MeetsSeveral(statement, merge, change.Name, times, RowText(old[batch], change.Columns, at));
         }
 
         string columns = string.Join(", ", change.Columns.Select(static c => Quoted(c.Name)));
@@ -136,6 +135,10 @@ public sealed partial class SqlCatalog
         Keep(statement, change, await HeldRows.GatherAsync(steps.Query(left).Execution.Execute(), null, async, cancellationToken).ConfigureAwait(false));
         return changed;
     }
+
+    private static SqlException MeetsSeveral(SqlStatementText statement, SqlMerge merge, string table, long times, string row) => statement.Error(merge.On.Span,
+        $"A row of {table} meets {times} rows of {merge.SourceName.Text}, and can be updated by one alone: {row}",
+        $"Make the condition tell them apart, or the source give one row for each: USING (SELECT DISTINCT ON (key) * FROM ... ORDER BY key, day DESC) AS {merge.SourceName.Text}.");
 
     // The rows a statement gives. Where a value fails, the column it is for is looked for, which the engine's error does not know: only then is each worked out alone.
     private static async ValueTask<RecordBatch[]> GatherAsync(SqlStatementText statement, SqlChange change, bool async, CancellationToken cancellationToken, DateTimeOffset? now = null)
@@ -162,7 +165,7 @@ public sealed partial class SqlCatalog
         using SqlCatalog steps = new();
         steps.Add("made", query);
         // (Of a condition the statement has, or of a mark, it is no column's.)
-        if (await FailsAsync("count(*)").ConfigureAwait(false) || change is { Counted: SqlCounted.Marked, Outside: null } && await FailsAsync(Quoted(SqlChanges.Mark)).ConfigureAwait(false)) return;
+        if (await FailsAsync("count(*)").ConfigureAwait(false) || change.Rows.Value.Schema.ColumnNames.Contains(SqlChanges.Mark) && await FailsAsync(Quoted(SqlChanges.Mark)).ConfigureAwait(false)) return;
         foreach (SqlTableColumn column in change.Columns)
         {
             if (!await FailsAsync(Quoted(column.Name)).ConfigureAwait(false)) continue;

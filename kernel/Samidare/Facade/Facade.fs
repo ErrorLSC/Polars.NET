@@ -905,6 +905,9 @@ type SqlFrontend =
     static member internal Merge(reading: Kaminari.Samidare.Sql.SqlReading, statement: SqlStatementText, source: ILogicalTableSource) : Kaminari.Samidare.Sql.SqlChange =
         Depth.guarded (fun () -> Kaminari.Samidare.Sql.SqlChanges.merged SqlFrontend.Numbered reading statement.Text statement.Reads statement.Merge.Value source)
 
+    /// The condition by which a DELETE of a table in an added catalog takes rows, over that table's columns (SqlChanges.conditionOf); null where there is none of each row alone.
+    static member internal ConditionOf(rows: PlannedTable) : ScalarExpr = Depth.guarded (fun () -> Kaminari.Samidare.Sql.SqlChanges.conditionOf rows |> Option.defaultValue Unchecked.defaultof<_>)
+
     /// An UPDATE in two steps (SqlChanges.tryUpdate); None: it is none, or one of a single query, which `Change` gives.
     static member internal TryUpdate(reading: Kaminari.Samidare.Sql.SqlReading, statement: SqlStatementText) : Kaminari.Samidare.Sql.SqlUpdate option =
         Depth.guarded (fun () -> Kaminari.Samidare.Sql.SqlChanges.tryUpdate SqlFrontend.Numbered reading statement.Text statement.Reads statement.Statement)

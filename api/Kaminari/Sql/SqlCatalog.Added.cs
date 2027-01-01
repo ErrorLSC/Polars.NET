@@ -1,8 +1,10 @@
+using Apache.Arrow;
 using Kaminari.Inazuma.Lakehouse;
 using Kaminari.Samidare;
 using Kaminari.Samidare.IR;
 using Kaminari.Samidare.Sql;
 using Kaminari.Sazanami.Concurrency;
+using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Microsoft.FSharp.Collections;
 using Microsoft.FSharp.Core;
 using FoundTables = System.Collections.Concurrent.ConcurrentDictionary<(object? Catalog, string Key), Kaminari.Samidare.IR.ILogicalTableSource>;
@@ -124,16 +126,25 @@ public sealed partial class SqlCatalog : ITableCatalog
     {
         FoundTables found = [];
         await ReadingAsync(statement, found, async, cancellationToken).ConfigureAwait(false);
-        SqlChange? change = await LiveTables.PlanAsync(() => SqlFrontend.Change(DualMode.Sync(ReadingAsync(statement, found, false, CancellationToken.None)), statement)?.Value, async, cancellationToken).ConfigureAwait(false);
+        PlannedTable? source = null;
+        AwaitedRows? awaited = null;
+        SqlChange? change = await LiveTables.PlanAsync(Changed, async, cancellationToken).ConfigureAwait(false);
         if (change is null) return 0;
         SqlOutsideChange outside = change.Outside.Value;
         DeltaTarget target = (DeltaTarget)outside.Target.Handle;
         DeltaDefinition? definition = !outside.Creates ? null
             : DeltaDefinition.Of(change.Columns, [.. outside.Options.PartitionedBy.Select(static p => p.Text)], Properties(statement, outside.Options), target.Snapshot, outside.Replaces);
         DeltaWrite write = new(target.Directory, target.Snapshot, definition);
-        if (change.Counted is SqlCounted.Marked or SqlCounted.Removed) return await ChangeAsync(statement, change, target, write, async, cancellationToken).ConfigureAwait(false);
+        if (change.Counted is SqlCounted.Marked or SqlCounted.Removed)
+        {
+            // (What MERGE takes rows from is read once, whatever gives them; its rows then stand where the statement was planned over them.)
+            using DataFrame? read = source is null ? null : await new Query(source).CollectAsync(async, cancellationToken).ConfigureAwait(false);
+            PlannedTable? taken = change.Rows?.Value;
+            if (read is not null) taken = new(taken!.Name, taken.Schema, taken.Plan, [.. taken.Sources.Select(s => s is SourceBinding.Table { source: var table } && ReferenceEquals(table, awaited) ? SourceBinding.NewTable(read.Rows.Table) : s)], taken.InAnyOrder);
+            return await ChangeAsync(statement, change, taken, target, write, read?.Rows.Count, async, cancellationToken).ConfigureAwait(false);
+        }
         if (change.Rows?.Value is not { } rows) return await write.RunAsync(null, static _ => { }, false, async, cancellationToken).ConfigureAwait(false);
-        Query query = new(write.Plan(rows, [.. outside.Left]));
+        Query query = new(write.Plan(rows, [.. outside.Left], adds: definition is null));
         try
         {
             return await write.RunAsync(query.Execution, batch => CheckNotNull(statement, change, [batch]), target.IsReadBy(rows), async, cancellationToken).ConfigureAwait(false);
@@ -143,23 +154,74 @@ public sealed partial class SqlCatalog : ITableCatalog
             await ExplainAsync(statement, change, query, e, async, cancellationToken).ConfigureAwait(false);
             throw;
         }
+
+        SqlChange? Changed()
+        {
+            SqlReading reading = DualMode.Sync(ReadingAsync(statement, found, false, CancellationToken.None));
+            if (statement.Merge is null) return SqlFrontend.Change(reading, statement)?.Value;
+            source = SqlFrontend.MergeSource(reading, statement);
+            return SqlFrontend.Merge(reading, statement, awaited = new(source.Schema));
+        }
     }
 
-    // An UPDATE or a DELETE: its query gives the rows it takes alone, those of the files that are written again are read as they are.
-    private static async ValueTask<long> ChangeAsync(SqlStatementText statement, SqlChange change, DeltaTarget target, DeltaWrite write, bool async, CancellationToken cancellationToken)
+    // Stands for rows that are read once the statement is planned.
+    private sealed class AwaitedRows(LogicalSchema schema) : ILogicalTableSource
+    {
+        public string Name => "source";
+
+        public LogicalSchema Schema => schema;
+    }
+
+    // An UPDATE, a DELETE or a MERGE: its query gives the rows alone that something is done with, those of the files that are written again are read as they are.
+    private static async ValueTask<long> ChangeAsync(SqlStatementText statement, SqlChange change, PlannedTable? rows, DeltaTarget target, DeltaWrite write, long? sourceRows, bool async, CancellationToken cancellationToken)
     {
         SqlOutsideChange outside = change.Outside.Value;
-        bool updates = change.Counted == SqlCounted.Marked;
-        Query? query = change.Rows?.Value is { } rows ? new(updates ? write.Plan(rows, [.. outside.Left]) : rows) : null;
+        SqlMerge? merge = statement.Merge?.Value;
+        bool writes = change.Counted == SqlCounted.Marked;
+        if (writes) rows = write.Plan(rows!, [.. outside.Left], adds: merge?.Clauses.Any(static c => c.Match.IsNotMatched && !c.Action.IsNothing) == true);
+        DeltaChange what = merge is null
+            ? new(writes ? DeltaOperation.Update : DeltaOperation.Delete, [("predicate", JsonText.StringArray([outside.Condition]))])
+            : new(DeltaOperation.Merge, Parameters(statement, merge, outside.Condition), SqlChanges.updatesMatched(merge), sourceRows!.Value);
         try
         {
-            return await write.ChangeAsync(target.Scan, query?.Execution, updates, outside.Condition, static rows => new Query(rows).Execution, batch => CheckNotNull(statement, change, [batch]), async, cancellationToken).ConfigureAwait(false);
+            return await write.ChangeAsync(target.Scan, rows, what, static rows => new Query(rows).Execution, batch => CheckNotNull(statement, change, [batch]), async, cancellationToken).ConfigureAwait(false);
         }
-        catch (Exception e) when (updates && IsOfValue(e))
+        catch (Exception e) when (writes && IsOfValue(e))
         {
-            await ExplainAsync(statement, change, query!, e, async, cancellationToken).ConfigureAwait(false);
+            await ExplainAsync(statement, change, new(rows!), e, async, cancellationToken).ConfigureAwait(false);
             throw;
         }
+        catch (RowMetTwiceException)
+        {
+            throw await MetTwiceAsync(statement, merge!, change, new(rows!), target, async, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    // What the log says of a MERGE, as Spark does.
+    private static (string, string)[] Parameters(SqlStatementText statement, SqlMerge merge, string on)
+    {
+        return [("predicate", JsonText.StringArray([on])), ("matchedPredicates", Of(SqlMergeMatch.Matched)), ("notMatchedPredicates", Of(SqlMergeMatch.NotMatched)), ("notMatchedBySourcePredicates", Of(SqlMergeMatch.NotMatchedBySource))];
+
+        string Of(SqlMergeMatch kind) => JsonText.ObjectArray(merge.Clauses.Where(c => c.Match.Equals(kind) && !c.Action.IsNothing).Select(c =>
+        {
+            Dictionary<string, string> clause = new() { ["actionType"] = c.Action switch { { IsDelete: true } => "delete", { IsInsert: true } or { IsInsertAll: true } => "insert", _ => "update" } };
+            if (c.Condition?.Value is { } condition) clause["predicate"] = statement.Text.Substring(condition.Span.Start, condition.Span.Length);
+            return clause;
+        }));
+    }
+
+    // Looks for a row of the table that meets several of the source, which is known to be there.
+    private static async ValueTask<SqlException> MetTwiceAsync(SqlStatementText statement, SqlMerge merge, SqlChange change, Query merged, DeltaTarget target, bool async, CancellationToken cancellationToken)
+    {
+        string file = Quoted(SqlChanges.File), row = Quoted(SqlChanges.Row);
+        using SqlCatalog steps = new();
+        steps.Add("merged", merged);
+        ILogicalTableSource rows = target.Rows(change.Name);
+        steps.Add("target", new Query(SqlFrontend.Table(change.Name, LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), rows.Schema), [SourceBinding.NewTable(rows)])));
+        string several = "SELECT " + file + ", " + row + ", count(*) AS times FROM merged WHERE " + file + " IS NOT NULL GROUP BY ALL HAVING count(*) > 1 LIMIT 1";
+        using DataFrame found = await steps.Query("SELECT t.*, s.times FROM target t JOIN (" + several + ") s ON t." + file + " = s." + file + " AND t." + row + " = s." + row).CollectAsync(async, cancellationToken).ConfigureAwait(false);
+        RecordBatch batch = found.Rows[0];
+        return MeetsSeveral(statement, merge, change.Name, ((Int64Array)batch.Arrays.Last()).GetValue(0)!.Value, RowText(batch, change.Columns, 0));
     }
 
     private static Dictionary<string, string> Properties(SqlStatementText statement, SqlTableOptions options)

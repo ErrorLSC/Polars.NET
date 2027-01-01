@@ -604,6 +604,7 @@ type internal SqlStatement =
         | Insert({ Within = _ :: _ } as target, _, _) -> Some(target.Within @ [ target.Table ])
         | Update({ Within = _ :: _ } as target, _, _)
         | Delete({ Within = _ :: _ } as target, _) -> Some(target.Within @ [ target.Table ])
+        | Merge { Target = { Within = _ :: _ } as target } -> Some(target.Within @ [ target.Table ])
         | Explain(explained, _) -> explained.Outside
         | _ -> None
 

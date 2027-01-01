@@ -2,61 +2,102 @@ using Apache.Arrow;
 using Kaminari.Inazuma.Files;
 using Kaminari.Samidare;
 using Kaminari.Samidare.IR;
+using Kaminari.Samidare.Sql;
+using Kaminari.Sazanami.Arrow.Compute;
 using Kaminari.Sazanami.Bitmaps;
+using Kaminari.Sazanami.Buffers;
 using Kaminari.Seseragi.Lakehouse.Delta;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Kaminari.Seseragi.Lakehouse.Delta.Scan;
 using Kaminari.Seseragi.Lakehouse.Engine;
 using Kaminari.Seseragi.Lakehouse.Storage;
+using Microsoft.FSharp.Collections;
 
 namespace Kaminari.Inazuma.Lakehouse;
 
-// Rows of the table that are updated or deleted. A query gives those rows alone, each with its place; then each file they are in is removed, if none of its other rows is left, or they are
+internal enum DeltaOperation { Update, Delete, Merge }
+
+/// <summary>What a statement does with rows of a table.</summary>
+/// <param name="Operation">What it is.</param>
+/// <param name="Parameters">What the log says of it: names, and values as JSON.</param>
+/// <param name="MeetsOnce">Whether a row of the table that comes twice is one too many: a MERGE updates it.</param>
+/// <param name="SourceRows">How many rows a MERGE read of its source.</param>
+internal sealed record DeltaChange(DeltaOperation Operation, IReadOnlyList<(string Name, string Json)> Parameters, bool MeetsOnce = false, long SourceRows = 0);
+
+/// <summary>A row of the table meets several of a MERGE's source (<see cref="DeltaChange.MeetsOnce"/>); which one the caller looks for.</summary>
+internal sealed class RowMetTwiceException : Exception;
+
+// Rows of the table that are updated or deleted, and new ones. A query gives those rows alone, each with its place; then each file they are in is removed, if none of its other rows is left, or they are
 // marked in its deletion vector, if the table has those, or its other rows are written again.
 internal sealed partial class DeltaWrite
 {
-    /// <summary>Updates or deletes rows, and commits that, if there are any; gives how many there were.</summary>
+    private readonly record struct Changed(long Updated, long Deleted, long Inserted)
+    {
+        public long All => Updated + Deleted + Inserted;
+    }
+
+    /// <summary>Updates, deletes or merges rows, and commits that, if there are any; gives how many there were.</summary>
     /// <param name="scan">The version the query reads, with the places of rows.</param>
-    /// <param name="query">
-    /// The rows taken, each with the index of its file and its number there as the last two columns: of an update behind the values it will have (<see cref="Plan"/>), of a delete alone. Null: all there are are deleted.
+    /// <param name="rows">
+    /// The rows something is done with, each with the index of its file and its number there as the last two columns: of a delete alone, else behind the values it will have (<see cref="Plan"/>), and of a merge behind its mark
+    /// (<see cref="SqlChanges"/>; null: nothing is done). Null: all there are are deleted.
     /// </param>
-    /// <param name="updates">Whether they are updated.</param>
-    /// <param name="condition">What is said of the rows taken, for the log.</param>
+    /// <param name="change">What is done.</param>
     /// <param name="compile">Makes a query of a plan.</param>
-    /// <param name="inspect">Sees each batch of updated rows before it is written, and may refuse it.</param>
+    /// <param name="inspect">Sees each batch of rows before it is written, and may refuse it.</param>
     /// <param name="async">Whether files and the log are waited for without a thread.</param>
     /// <param name="cancellationToken">Ends it, until its commit is sent.</param>
     /// <exception cref="NotSupportedException">The table numbers its rows.</exception>
+    /// <exception cref="RowMetTwiceException">A row is there twice.</exception>
     /// <exception cref="DeltaInvariantViolationException">A row breaks a rule of the table.</exception>
     /// <exception cref="DeltaCommitConflictException">Another writer changed the table.</exception>
-    public async ValueTask<long> ChangeAsync(DeltaScan scan, CompiledQuery? query, bool updates, string condition, Func<PlannedTable, CompiledQuery> compile, Action<RecordBatch> inspect, bool async, CancellationToken cancellationToken)
+    public async ValueTask<long> ChangeAsync(DeltaScan scan, PlannedTable? rows, DeltaChange change, Func<PlannedTable, CompiledQuery> compile, Action<RecordBatch> inspect, bool async, CancellationToken cancellationToken)
     {
         Snapshot table = scan.Snapshot;
         TableFeatures.EnsureWritable(table.Protocol, table.Metadata);
         if (RowTracking.IsEnabled(table.Protocol, table.Metadata))
-            throw new NotSupportedException($"The Delta table at '{directory}' tracks its rows ({RowTracking.EnableKey}), whose ids a row written again would have to keep: its rows are not updated or deleted by SQL yet.");
+            throw new NotSupportedException($"The Delta table at '{directory}' tracks its rows ({RowTracking.EnableKey}), whose ids a row written again would have to keep: its rows are not updated, deleted or merged by SQL yet.");
         using TrackingFileSystem files = new(new LocalFileSystem(directory));
         try
         {
             DmlPlan plan = new(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
-            long rows = 0;
-            if (query is not null) rows = await PlanAsync(plan, files, scan, query, updates, compile, inspect, async, cancellationToken).ConfigureAwait(false);
-            else
+            Changed done;
+            if (change.Operation == DeltaOperation.Delete && await WholeFilesAsync(scan, rows, compile, async, cancellationToken).ConfigureAwait(false) is { } whole)
             {
                 // (Who reads the changes takes the rows of removed files for deleted ones.)
-                for (int f = 0; f < table.Files.Count; f++)
+                long deleted = 0;
+                foreach (int f in whole)
                 {
-                    rows += await scan.LiveRowsAsync(f, async, cancellationToken).ConfigureAwait(false);
+                    long own = await scan.LiveRowsAsync(f, async, cancellationToken).ConfigureAwait(false);
+                    if (own == 0 && rows is not null) continue;
+                    deleted += own;
                     plan.Remove(table.Files[f]);
                 }
+                done = new(0, deleted, 0);
             }
-            if (plan.IsEmpty) return rows;
+            else done = await PlanAsync(plan, files, scan, compile(rows!), change, compile, inspect, async, cancellationToken).ConfigureAwait(false);
+            if (plan.IsEmpty) return done.All;
             // (Whether a row is taken may hang on any other: as if all had been read.)
-            Transaction transaction = Transaction.Start(files, table, updates ? "UPDATE" : "DELETE").ReadPredicate(null).ReadFiles(table.Files).WithParameter("predicate", JsonText.StringArray([condition]));
+            Transaction transaction = Transaction.Start(files, table, change.Operation switch { DeltaOperation.Update => "UPDATE", DeltaOperation.Delete => "DELETE", _ => "MERGE" }).ReadPredicate(null).ReadFiles(table.Files);
+            foreach (var (name, json) in change.Parameters) transaction.WithParameter(name, json);
             plan.AddTo(transaction);
-            transaction.WithMetric(updates ? "numUpdatedRows" : "numDeletedRows", rows);
+            _ = change.Operation switch
+            {
+                DeltaOperation.Update => transaction.WithMetric("numUpdatedRows", done.Updated),
+                DeltaOperation.Delete => transaction.WithMetric("numDeletedRows", done.Deleted),
+                _ => transaction.WithMetric("numSourceRows", change.SourceRows)
+                    .WithMetric("numTargetRowsInserted", done.Inserted)
+                    .WithMetric("numTargetRowsUpdated", done.Updated)
+                    .WithMetric("numTargetRowsDeleted", done.Deleted)
+                    .WithMetric("numTargetRowsCopied", plan.CopiedRows)
+                    .WithMetric("numOutputRows", done.Inserted + done.Updated + plan.CopiedRows)
+                    .WithMetric("numTargetFilesAdded", plan.Adds.Count)
+                    .WithMetric("numTargetFilesRemoved", plan.Removes.Count)
+                    .WithMetric("numTargetChangeFilesAdded", plan.ChangeFiles.Count)
+                    .WithMetric("numTargetDeletionVectorsAdded", plan.VectorsAdded),
+            };
             await TableCommits.CommitAsync(transaction, files, directory, async, cancellationToken).ConfigureAwait(false);
-            return rows;
+            return done.All;
         }
         finally
         {
@@ -64,15 +105,40 @@ internal sealed partial class DeltaWrite
         }
     }
 
-    // Writes the files there will be, and says which go.
-    private async ValueTask<long> PlanAsync(DmlPlan plan, TrackingFileSystem files, DeltaScan scan, CompiledQuery query, bool updates, Func<PlannedTable, CompiledQuery> compile, Action<RecordBatch> inspect, bool async, CancellationToken cancellationToken)
+    // The files all of whose rows a DELETE takes, where the log tells: every one without a condition, and where that reads nothing but what the table is partitioned by those whose values meet it. Null: the rows tell.
+    private static async ValueTask<IReadOnlyList<int>?> WholeFilesAsync(DeltaScan scan, PlannedTable? rows, Func<PlannedTable, CompiledQuery> compile, bool async, CancellationToken cancellationToken)
     {
-        bool feeds = DmlPlan.FeedsChanges(scan.Snapshot);
+        int count = scan.Snapshot.Files.Count;
+        if (rows is null) return [.. Enumerable.Range(0, count)];
+        if (SqlFrontend.ConditionOf(rows) is not { } condition || !ScalarExprOps.collectColumns(condition).All(scan.Snapshot.PartitionColumns.Contains)) return null;
+        if (count == 0) return [];
+        // (A row for each file: its values, and its index. They are the dataset's, which outlives this.)
+        var partitions = scan.Dataset.Partitions!;
+        Schema schema = new(partitions.Fields, null);
+        MemoryBatchSource files = new("files", schema, [new RecordBatch(schema, partitions.Columns, count)]);
+        LogicalPlan plan = LogicalPlan.NewProject(LogicalPlan.NewFilter(LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), files.Schema), condition),
+            ListModule.OfSeq([Tuple.Create(SqlChanges.File, ScalarExpr.NewColumn(SqlChanges.File))]));
+        List<int> whole = [];
+        using IBatchStream run = compile(SqlFrontend.Table("files", plan, [SourceBinding.NewTable(files)])).Execute();
+        while (await run.ReadAsync(async, cancellationToken).ConfigureAwait(false) is { } batch)
+        {
+            using (batch) whole.AddRange(((Int32Array)batch.Column(0)).Values);
+        }
+        return whole;
+    }
+
+    // Writes the files there will be, and says which go.
+    private async ValueTask<Changed> PlanAsync(DmlPlan plan, TrackingFileSystem files, DeltaScan scan, CompiledQuery query, DeltaChange change, Func<PlannedTable, CompiledQuery> compile, Action<RecordBatch> inspect, bool async, CancellationToken cancellationToken)
+    {
+        bool feeds = DmlPlan.FeedsChanges(scan.Snapshot), isDelete = change.Operation == DeltaOperation.Delete;
         using DeltaFiles data = new(files, _schema, _partitions, _properties, isChangeData: false), changes = new(files, _schema, _partitions, _properties, isChangeData: true);
         try
         {
-            using RowsByFile taken = await TakenAsync(query, updates ? WriteUpdated : null, async, cancellationToken).ConfigureAwait(false);
-            if (taken.Count == 0) return 0;
+            using RowsByFile.Builder updatedAt = new(), deletedAt = new();
+            long inserted = await TakeAsync().ConfigureAwait(false);
+            using RowsByFile updated = updatedAt.Build(), deleted = deletedAt.Build(), taken = updated.Union(deleted);
+            Changed done = new(updated.TotalRows, deleted.TotalRows, inserted);
+            if (done.All == 0) return done;
             using RowsByFile again = [];
             List<(AddAction, RoaringBitmap64)> marked = [];
             bool marks = DmlPlan.MarksRows(scan.Snapshot);
@@ -93,15 +159,59 @@ internal sealed partial class DeltaWrite
             }
             await plan.MarkDeletedAsync(files, scan.Snapshot, marked, async, cancellationToken).ConfigureAwait(false);
             if (again.Count > 0) await CopyAsync(scan.Part(again, others: true), data, null).ConfigureAwait(false);
-            if (feeds) await CopyAsync(scan.Part(taken, others: false), changes, updates ? "update_preimage" : "delete").ConfigureAwait(false);
+            if (feeds && updated.Count > 0) await CopyAsync(scan.Part(updated, others: false), changes, "update_preimage").ConfigureAwait(false);
+            if (feeds && deleted.Count > 0) await CopyAsync(scan.Part(deleted, others: false), changes, "delete").ConfigureAwait(false);
             // (The rows a DELETE keeps are not checked, as Spark does not.)
-            plan.Adds.AddRange(DataFiles.Added(await data.FinishAsync(async).ConfigureAwait(false), _schema, _partitions, plan.Now, _properties, checkNotNull: updates));
+            plan.Adds.AddRange(DataFiles.Added(await data.FinishAsync(async).ConfigureAwait(false), _schema, _partitions, plan.Now, _properties, checkNotNull: !isDelete));
             foreach (WrittenFile file in await changes.FinishAsync(async).ConfigureAwait(false))
             {
                 plan.ChangeFiles.Add(new() { Path = StorageLocations.Encode(file.Relative), PartitionValues = DataFiles.Logged(file.Values, _schema, _partitions), Size = file.Size });
                 file.Footer.Dispose();
             }
-            return taken.TotalRows;
+            return done;
+
+            // Writes the rows as they will be, and notes the places of those that were there; gives how many are new.
+            async ValueTask<long> TakeAsync()
+            {
+                long added = 0, met = 0;
+                using RowsByFile.Builder metAt = new();
+                using (IBatchStream run = query.Execute())
+                {
+                    while (await run.ReadAsync(async, cancellationToken).ConfigureAwait(false) is { } batch)
+                    {
+                        using (batch)
+                        {
+                            if (batch.Length == 0) continue;
+                            if (change.Operation != DeltaOperation.Merge)
+                            {
+                                if (!isDelete) await WriteAsync(batch, "update_postimage").ConfigureAwait(false);
+                                Note(batch, isDelete ? deletedAt : updatedAt);
+                                continue;
+                            }
+                            if (change.MeetsOnce)
+                            {
+                                using RecordBatch? there = Those(batch, batch.ColumnCount - 2, null);
+                                if (there is not null) Note(there, metAt);
+                                met += there?.Length ?? 0;
+                            }
+                            int mark = batch.ColumnCount - 3;
+                            using RecordBatch? changed = Those(batch, mark, SqlChanges.Updated), gone = Those(batch, mark, SqlChanges.Deleted), made = Those(batch, mark, SqlChanges.Inserted);
+                            if (changed is not null)
+                            {
+                                await WriteAsync(changed, "update_postimage").ConfigureAwait(false);
+                                Note(changed, updatedAt);
+                            }
+                            if (gone is not null) Note(gone, deletedAt);
+                            if (made is null) continue;
+                            await WriteAsync(made, "insert").ConfigureAwait(false);
+                            added += made.Length;
+                        }
+                    }
+                }
+                if (!change.MeetsOnce) return added;
+                using RowsByFile once = metAt.Build();
+                return once.TotalRows == met ? added : throw new RowMetTwiceException();
+            }
         }
         catch
         {
@@ -110,22 +220,24 @@ internal sealed partial class DeltaWrite
             throw;
         }
 
-        async ValueTask WriteUpdated(RecordBatch batch)
+        async ValueTask WriteAsync(RecordBatch batch, string kind)
         {
             inspect(batch);
             Verify(batch);
             data.Write(batch);
-            if (feeds) changes.Write(batch, "update_postimage");
+            if (feeds) changes.Write(batch, kind);
             await data.HoldMemoryAsync(async).ConfigureAwait(false);
             await changes.HoldMemoryAsync(async).ConfigureAwait(false);
         }
 
+        static void Note(RecordBatch batch, RowsByFile.Builder places) => places.Add(((Int32Array)batch.Column(batch.ColumnCount - 2)).Values, ((Int64Array)batch.Column(batch.ColumnCount - 1)).Values);
+
         // Rows of the table as they are, into new files.
-        async ValueTask CopyAsync(DeltaScan part, DeltaFiles into, string? change)
+        async ValueTask CopyAsync(DeltaScan part, DeltaFiles into, string? kind)
         {
             DeltaBatchSource source = new(Path.GetFileName(directory), part, [.. part.Columns.FieldsList.Select(static f => new TableColumn(f.Name, f.Name))]);
             PlannedTable own = SqlFrontend.Table(source.Name, LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), source.Schema), [SourceBinding.NewTable(source)]);
-            bool isChecked = updates && change is null;
+            bool isChecked = !isDelete && kind is null;
             using IBatchStream run = compile(isChecked ? Checked(own, []) : own).Execute();
             while (await run.ReadAsync(async, cancellationToken).ConfigureAwait(false) is { } batch)
             {
@@ -133,27 +245,24 @@ internal sealed partial class DeltaWrite
                 {
                     if (batch.Length == 0) continue;
                     if (isChecked) Verify(batch);
-                    into.Write(batch, change);
+                    into.Write(batch, kind);
                 }
                 await into.HoldMemoryAsync(async).ConfigureAwait(false);
             }
         }
     }
 
-    // The places of the rows a query gives, each batch handed on before.
-    private static async ValueTask<RowsByFile> TakenAsync(CompiledQuery query, Func<RecordBatch, ValueTask>? use, bool async, CancellationToken cancellationToken)
+    // The rows of a batch with a value in a column of whole numbers, or with that one; null: none.
+    private static RecordBatch? Those(RecordBatch batch, int column, int? value)
     {
-        using RowsByFile.Builder places = new();
-        using IBatchStream run = query.Execute();
-        while (await run.ReadAsync(async, cancellationToken).ConfigureAwait(false) is { } batch)
+        Int32Array numbers = (Int32Array)batch.Column(column);
+        using NativeArray<int> rows = new(batch.Length);
+        int count = 0;
+        for (int row = 0; row < batch.Length; row++)
         {
-            using (batch)
-            {
-                if (batch.Length == 0) continue;
-                if (use is not null) await use(batch).ConfigureAwait(false);
-                places.Add(((Int32Array)batch.Column(batch.ColumnCount - 2)).Values, ((Int64Array)batch.Column(batch.ColumnCount - 1)).Values);
-            }
+            rows.At(count) = row;
+            if (numbers.GetValue(row) is { } own && (value is null || own == value)) count++;
         }
-        return places.Build();
+        return count == 0 ? null : count == batch.Length ? ArrowBatches.SliceShared(batch.Schema, [.. batch.Arrays], 0, count) : ArrowTake.Take(batch, rows.AsSpan(0, count));
     }
 }

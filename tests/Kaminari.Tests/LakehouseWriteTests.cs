@@ -162,6 +162,80 @@ public sealed class LakehouseWriteTests : IDisposable
         Assert.False(File.Exists(Path.Combine(_directory, "t", "_delta_log", $"{7:D20}.json")));
     }
 
+    /// <summary>A DELETE by what the table is partitioned by alone opens no file.</summary>
+    [Fact]
+    public void WholePartitions_GoByTheLog()
+    {
+        Six("");
+        _catalog.Execute("INSERT INTO lake.t VALUES (7, 70, NULL)");
+        foreach (string file in Files("t")) File.Delete(Path.Combine(_directory, "t", file));
+        Assert.Equal(5, _catalog.Execute("DELETE FROM lake.t AS x WHERE upper(x.p) = 'A' AND x.p <> 'b'"));
+        Assert.Equal(0, _catalog.Execute("DELETE FROM lake.t WHERE p = 'a'"));
+        Assert.Equal(1, _catalog.Execute("DELETE FROM lake.t WHERE p IS NULL"));
+        // (One that asks each row is not of the files.)
+        Assert.ThrowsAny<IOException>(() => _catalog.Execute("DELETE FROM lake.t WHERE p = 'b' AND random() < 0.5"));
+    }
+
+    private const string Source = "(SELECT * FROM (VALUES ('a', 1, 100), ('b', 2, 200), ('b', 5, NULL), ('a', 8, 800), (NULL, 9, 900)) v(p, id, n)) s";
+
+    /// <summary>MERGE leaves of a Delta table what it leaves of one in memory, and counts the same.</summary>
+    [Theory]
+    [InlineData("WHEN MATCHED THEN UPDATE SET * WHEN NOT MATCHED THEN INSERT *")]
+    [InlineData("WHEN MATCHED AND s.n IS NULL THEN DELETE WHEN MATCHED AND t.n = 10 THEN DO NOTHING WHEN MATCHED THEN UPDATE SET n = s.n + t.id, p = 'c' WHEN NOT MATCHED AND s.id = 9 THEN INSERT (id) VALUES (s.id)")]
+    [InlineData("WHEN NOT MATCHED BY SOURCE AND t.id = 3 THEN DELETE WHEN NOT MATCHED BY SOURCE AND t.id > 3 THEN UPDATE SET n = 0")]
+    [InlineData("WHEN NOT MATCHED THEN INSERT *")]
+    [InlineData("WHEN MATCHED THEN DELETE WHEN NOT MATCHED BY SOURCE THEN DELETE")]
+    public void Merge_DoesAsInMemory(string clauses)
+    {
+        Six("");
+        _catalog.Execute("CREATE TABLE held AS SELECT * FROM lake.t");
+        _catalog.Execute("CREATE TABLE lake.marked TBLPROPERTIES ('delta.enableDeletionVectors' = 'true') AS SELECT * FROM lake.t");
+        long changed = _catalog.Execute("MERGE INTO held t USING " + Source + " ON t.id = s.id " + clauses);
+        foreach (string table in (string[])["lake.t", "lake.marked"])
+        {
+            Assert.Equal(changed, _catalog.Execute("MERGE INTO " + table + " AS t USING " + Source + " ON t.id = s.id " + clauses));
+            Assert.Equal(Rows("held"), Rows(table));
+        }
+        Assert.Contains("\"operation\":\"MERGE\"", Log("t", 3));
+    }
+
+    [Fact]
+    public void Merge_TakesARowOnce()
+    {
+        Six("'delta.enableChangeDataFeed' = 'true'");
+        const string Twice = "MERGE INTO lake.t USING (SELECT * FROM (VALUES (3, 1), (3, 2), (6, 1)) v(id, k)) s ON lake.t.id = s.id ";
+        int files = Files("t").Length;
+        Assert.Equal("A row of lake.t meets 2 rows of s, and can be updated by one alone: (id = 3, n = 30, p = \"a\")", Refused(Twice + "WHEN MATCHED AND s.k = 1 THEN UPDATE SET n = 0").Reason);
+        Assert.Equal(files, Files("t").Length);
+        Assert.Equal(0, _catalog.Execute(Twice + "WHEN MATCHED AND s.k = 3 THEN DELETE"));
+        Assert.Equal(2, _catalog.Execute(Twice + "WHEN MATCHED THEN DELETE"));
+        // (Its source is the table itself.)
+        Assert.Equal(2, _catalog.Execute("MERGE INTO lake.t USING (SELECT id + 1 AS id, n, p FROM lake.t WHERE id IN (4, 5)) s ON t.id = s.id WHEN MATCHED THEN UPDATE SET n = s.n WHEN NOT MATCHED THEN INSERT *"));
+        Assert.Equal([(1, 10, "a"), (2, null, "a"), (4, 40, "a"), (5, 40, "b"), (6, 50, "b")], Rows("lake.t"));
+        Assert.Equal([(3, 30, "delete"), (5, 40, "update_postimage"), (5, 50, "update_preimage"), (6, 50, "insert"), (6, 60, "delete")],
+            Query.ScanParquet(Path.Combine(_directory, "t", "_change_data")).As<Change>().ToList().Select(static c => (c.Id, c.N, c._change_type)).Order());
+        Assert.StartsWith("Merge into lake.t", _catalog.Query("EXPLAIN " + Twice + "WHEN MATCHED THEN DELETE").ToList<string>()[0]);
+    }
+
+    private sealed record Change(int Id, int N, string _change_type);
+
+    /// <summary>A column that follows from others is worked out for the rows alone whose clause gives no value for it, and each row is asked what the table asks.</summary>
+    [Fact]
+    public void Merge_KeepsWhatTheTableAsks()
+    {
+        _catalog.Execute("CREATE TABLE lake.t (id BIGINT NOT NULL, qty INTEGER DEFAULT 5)");
+        Constrain("t");
+        _catalog.Execute("INSERT INTO lake.t (id, qty) VALUES (1, 10), (2, 20), (3, 30)");
+        const string Into = "MERGE INTO lake.t USING (VALUES (1, 11, 22), (7, 7, 14)) s(id, qty, twice) ON t.id = s.id ";
+        Assert.Equal(2, _catalog.Execute(Into + "WHEN MATCHED THEN UPDATE SET qty = s.qty + 1 WHEN NOT MATCHED THEN INSERT *"));
+        Assert.Equal(1, _catalog.Execute("MERGE INTO lake.t USING (SELECT 8 AS id) s ON t.id = s.id WHEN NOT MATCHED THEN INSERT (id) VALUES (s.id)"));
+        Assert.Equal(1, _catalog.Execute("MERGE INTO lake.t USING (SELECT 2 AS id, 21 AS qty) s ON t.id = s.id WHEN MATCHED THEN UPDATE SET *"));
+        Assert.Equal([(1L, 12, 24), (2L, 21, 42), (3L, 30, 60), (7L, 7, 14), (8L, 5, 10)], _catalog.Query("SELECT id, qty, twice FROM lake.t ORDER BY id").ToList<(long, int, int)>());
+        Assert.Throws<DeltaConstraintViolationException>(() => _catalog.Execute(Into + "WHEN MATCHED THEN UPDATE SET twice = 1"));
+        Assert.Contains("The column id of lake.t is NOT NULL", Refused(Into + "WHEN MATCHED THEN UPDATE SET id = NULL").Reason);
+        Assert.Contains("the column qty of lake.t", Refused(Into + "WHEN MATCHED THEN UPDATE SET qty = 'x' || s.id").Reason);
+    }
+
     /// <summary>A table with a change data feed has the rows an UPDATE or a DELETE changed in files of their own, and none of those that were only written again.</summary>
     [Fact]
     public void ChangedRows_AreInTheFeed()
@@ -219,8 +293,10 @@ public sealed class LakehouseWriteTests : IDisposable
             using SqlCatalog own = new();
             own.Add("lake", Lakehouse.Delta(_directory, canWrite: true));
             await own.ExecuteAsync("UPDATE lake.t SET n = n + 1 WHERE kind = 0", ct);
+            await own.ExecuteAsync("MERGE INTO lake.t USING (SELECT 2 AS kind) s ON t.kind = s.kind WHEN MATCHED THEN UPDATE SET n = n + 1 WHEN NOT MATCHED THEN INSERT (n, kind) VALUES (1, 2)", ct);
         });
         Assert.Equal([3L], _catalog.Query("SELECT DISTINCT n FROM lake.t WHERE kind = 0").ToList<long>());
+        Assert.Equal([4L], _catalog.Query("SELECT n FROM lake.t WHERE kind = 2").ToList<long>());
     }
 
     /// <summary>Under column mapping the files have other names than the table, within structs too, and names may have any characters.</summary>
@@ -260,7 +336,7 @@ public sealed class LakehouseWriteTests : IDisposable
         File.WriteAllText(log, made[..at] + "\\\"metadata\\\":{\\\"delta.identity.start\\\":1,\\\"delta.identity.step\\\":1,\\\"delta.identity.allowExplicitInsert\\\":false}" + made[(at + plain.Length)..]);
         Assert.Equal(1, _catalog.Execute("UPDATE lake.numbered SET a = 3"));
         Assert.Equal([(1L, 3)], _catalog.Query("SELECT * FROM lake.numbered").ToList<(long, int)>());
-        foreach (string sql in (string[])["UPDATE lake.numbered SET id = 3", "INSERT INTO lake.numbered (a) VALUES (1)"])
+        foreach (string sql in (string[])["UPDATE lake.numbered SET id = 3", "INSERT INTO lake.numbered (a) VALUES (1)", "MERGE INTO lake.numbered t USING (SELECT 9 AS a) s ON t.a = s.a WHEN NOT MATCHED THEN INSERT (a) VALUES (s.a)"])
             Assert.Contains("identity column", Assert.Throws<NotSupportedException>(() => _catalog.Execute(sql)).Message);
 
         string Explained(string sql) => string.Join("\n", _catalog.Query("EXPLAIN " + sql).ToList<string>());
@@ -294,7 +370,7 @@ public sealed class LakehouseWriteTests : IDisposable
     [InlineData("DROP TABLE lake.n", "would delete the files")]
     [InlineData("UPDATE lake.n SET a = 1", "Unknown table lake.n")]
     [InlineData("TRUNCATE other.t", "other is another catalog")]
-    [InlineData("MERGE INTO lake.n USING (SELECT 1 AS a) s ON true WHEN MATCHED THEN DELETE", "has 2 parts")]
+    [InlineData("MERGE INTO lake.n USING (SELECT 1 AS a) s ON true WHEN MATCHED THEN DELETE", "Unknown table lake.n")]
     [InlineData("ALTER TABLE lake.n ADD COLUMN b INTEGER", "has 2 parts")]
     public void WhatIsNotWritten_IsToldAtItsPlace(string sql, string reason)
     {

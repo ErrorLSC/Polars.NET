@@ -14,6 +14,18 @@ internal sealed class RowsByFile : Dictionary<int, RoaringBitmap64>, IDisposable
     /// <summary>The rows touched in all files.</summary>
     public long TotalRows => Values.Sum(static r => r.Cardinality);
 
+    /// <summary>The rows of these and those of others, as bitmaps of their own.</summary>
+    public RowsByFile Union(RowsByFile others)
+    {
+        RowsByFile all = [];
+        foreach (var (file, rows) in this) all.Add(file, others.TryGetValue(file, out RoaringBitmap64? more) ? rows.Union(more) : rows.Clone());
+        foreach (var (file, rows) in others)
+        {
+            if (!ContainsKey(file)) all.Add(file, rows.Clone());
+        }
+        return all;
+    }
+
     public void Dispose()
     {
         foreach (RoaringBitmap64 rows in Values) rows.Dispose();

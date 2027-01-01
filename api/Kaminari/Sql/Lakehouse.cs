@@ -26,7 +26,7 @@ public sealed class Lakehouse : ITableCatalog
     /// <summary>The Delta tables in a directory of this machine: <c>lake.sales</c> is the one in <c>sales</c>, <c>lake.gold.sales</c> the one in <c>gold/sales</c>; no deeper. Names are found in any case, where only one is meant.</summary>
     /// <param name="directory">The directory. Nothing in it is read before a table is asked for.</param>
     /// <param name="canWrite">
-    /// Whether the text of a statement may make and change tables in it: <c>CREATE TABLE lake.daily (...) PARTITIONED BY (day)</c>, <c>CREATE TABLE lake.daily AS SELECT ...</c>, <c>INSERT INTO lake.daily</c>, <c>UPDATE</c>, <c>DELETE</c> and <c>TRUNCATE</c>.
+    /// Whether the text of a statement may make and change tables in it: <c>CREATE TABLE lake.daily (...) PARTITIONED BY (day)</c>, <c>CREATE TABLE lake.daily AS SELECT ...</c>, <c>INSERT INTO lake.daily</c>, <c>UPDATE</c>, <c>DELETE</c>, <c>TRUNCATE</c> and <c>MERGE INTO</c>.
     /// Each statement is one version of the table, there whole or not at all, for all who read the directory. False unless said: whoever writes the text then only reads.
     /// </param>
     /// <exception cref="NotSupportedException">It is the address of an object store.</exception>

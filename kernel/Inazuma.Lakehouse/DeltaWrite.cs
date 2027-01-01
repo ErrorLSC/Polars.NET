@@ -40,28 +40,36 @@ internal sealed partial class DeltaWrite(string directory, Snapshot? read, Delta
     /// </summary>
     /// <param name="rows">The rows, with the table's columns under their names.</param>
     /// <param name="left">The columns no value is given for.</param>
+    /// <param name="adds">Whether rows are among them that are new.</param>
     /// <exception cref="DeltaProtocolException">The table has an expression that is not understood here.</exception>
     /// <exception cref="NotSupportedException">The rows have values for an identity column, or need some.</exception>
-    public PlannedTable Plan(PlannedTable rows, IReadOnlyCollection<string> left)
+    public PlannedTable Plan(PlannedTable rows, IReadOnlyCollection<string> left, bool adds)
     {
-        bool isUpdate = rows.Schema.ColumnNames.Contains(SqlChanges.File);
         // (A row that is there keeps its value.)
-        if (IdentityColumns.Of(_schema).FirstOrDefault(c => !isUpdate || !left.Contains(c.Name)) is { } identity)
-            throw new NotSupportedException($"The column '{identity.Name}' of the Delta table at '{directory}' is an identity column, whose values the table gives: {(isUpdate ? "it is not set by an UPDATE" : "rows are not added to such tables by SQL yet")}.");
+        if (IdentityColumns.Of(_schema).FirstOrDefault(c => adds || !left.Contains(c.Name)) is { } identity)
+            throw new NotSupportedException($"The column '{identity.Name}' of the Delta table at '{directory}' is an identity column, whose values the table gives: {(adds ? "rows are not added to such tables by SQL yet" : "it is not set by an UPDATE")}.");
         return Checked(rows, left);
     }
 
-    // The same, and behind it all the places of rows that are there already, where they come with some.
+    // The same, and behind it all what was done with each row, and its place, where they come with those.
     private PlannedTable Checked(PlannedTable rows, IReadOnlyCollection<string> left)
     {
-        Dictionary<string, ScalarExpr> generated = TableExpressions.Generated(_schema).Where(g => left.Contains(g.Column)).ToDictionary(static g => g.Column, static g => g.Value, StringComparer.Ordinal);
+        Dictionary<string, ScalarExpr> generated = TableExpressions.Generated(_schema).ToDictionary(static g => g.Column, static g => g.Value, StringComparer.Ordinal);
         Dictionary<string, LogicalType> given = rows.Schema.Fields.ToDictionary(static f => f.Name, static f => f.DataType, StringComparer.Ordinal);
-        Tuple<string, ScalarExpr>[] places = [.. ((string[])[SqlChanges.File, SqlChanges.Row]).Where(given.ContainsKey).Select(static c => Tuple.Create(c, ScalarExpr.NewColumn(c)))];
+        Tuple<string, ScalarExpr>[] places = [.. ((string[])[SqlChanges.Mark, SqlChanges.File, SqlChanges.Row]).Where(given.ContainsKey).Select(static c => Tuple.Create(c, ScalarExpr.NewColumn(c)))];
         LogicalPlan plan = LogicalPlan.NewProject(LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), rows.Schema), ListModule.OfSeq([.. _schema.Fields.Select(field =>
         {
             LogicalType type = TableExpressions.LogicalTypeOf(field.Type);
-            bool isMade = generated.TryGetValue(field.Name, out ScalarExpr? value);
-            value ??= ScalarExpr.NewColumn(field.Name);
+            ScalarExpr value = ScalarExpr.NewColumn(field.Name);
+            bool isMade = false;
+            if (generated.TryGetValue(field.Name, out ScalarExpr? made))
+            {
+                // (Of the rows of a MERGE some may have a value for it.)
+                string unset = SqlChanges.Unset + field.Name;
+                isMade = left.Contains(field.Name) || given.ContainsKey(unset);
+                if (left.Contains(field.Name)) value = made;
+                else if (isMade) value = ScalarExpr.NewConditional(ScalarExpr.NewColumn(unset), ScalarExpr.NewCast(made, type, true), ScalarExpr.NewCast(value, type, true));
+            }
             return Tuple.Create(field.Name, !isMade && given[field.Name].Display == type.Display ? value : ScalarExpr.NewCast(value, type, true));
         }), .. places]));
         _checks = [.. Constraints.Of(_schema, _properties)];
