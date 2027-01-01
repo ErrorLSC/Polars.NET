@@ -2353,7 +2353,7 @@ module internal SqlParser =
             else
                 let source = this.TableAlone()
                 let span = source.Span
-                let table = match source with SqlTableRef.Table([ name ], None, _) -> Some name | _ -> None
+                let table = match source with SqlTableRef.Table(name, None, _) -> Some name | _ -> None
                 let all = { Distinct = false; DistinctOn = []; Items = [ SqlSelectItem.Wildcard(None, SqlStarChanges.None, span) ]; From = [ source ]; Where = None; GroupBy = []; Having = None; Windows = []; Qualify = None; Span = span }
                 SqlStatement.Describe(table, { With = []; Recursive = false; Body = SqlQueryBody.Select all; OrderBy = []; Limit = None; Ties = false; Offset = None; Span = span })
 

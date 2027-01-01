@@ -2,6 +2,7 @@ using Kaminari.Samidare;
 using Kaminari.Samidare.IR;
 using Kaminari.Samidare.Sql;
 using Microsoft.FSharp.Collections;
+using Microsoft.FSharp.Core;
 using FoundTables = System.Collections.Concurrent.ConcurrentDictionary<(object? Catalog, string Key), Kaminari.Samidare.IR.ILogicalTableSource>;
 
 namespace Kaminari.Sql;
@@ -55,6 +56,8 @@ public sealed partial class SqlCatalog : ITableCatalog
         }
         return false;
     }
+
+    FSharpOption<FSharpList<SqlTableColumn>>? ITableCatalog.ColumnsOf(FSharpList<SqlIdentifier> name) => _tables.ColumnsOf(name.Tail);
 
     bool ITableCatalog.Knows(string table) => _tables.Has(table);
 

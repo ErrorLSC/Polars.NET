@@ -567,7 +567,7 @@ type internal SqlStatement =
     /// `SHOW TABLES [FROM catalog]`.
     | ShowTables of from: SqlName option
     /// `DESCRIBE table | query`: the columns of a query's rows; `table`: the name alone, where one is described.
-    | Describe of table: SqlIdentifier option * SqlQuery
+    | Describe of table: SqlName option * SqlQuery
     /// `EXPLAIN statement`, which is not run.
     | Explain of SqlStatement * SqlSpan
     | Copy of SqlCopy

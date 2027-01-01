@@ -49,6 +49,8 @@ public sealed class Lakehouse : ITableCatalog
 
     private static string Written(string[] name) => string.Join('.', name.Select(static part => part.AsSpan().ContainsAny('.', '"') ? $"\"{part.Replace("\"", "\"\"")}\"" : part));
 
+    FSharpOption<FSharpList<SqlTableColumn>>? ITableCatalog.ColumnsOf(FSharpList<SqlIdentifier> name) => null;
+
     bool ITableCatalog.Knows(string table) => _directory.Knows(table);
 
     async ValueTask<ILogicalTableSource> ITableCatalog.FindAsync(FSharpList<SqlIdentifier> name, bool async, CancellationToken cancellationToken)

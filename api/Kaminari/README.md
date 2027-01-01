@@ -252,7 +252,7 @@ record Sale(string Region, decimal Amount, DateOnly Day, bool Paid);
 * **Catalogs in a catalog**: `catalog.Add("lake", Lakehouse.Delta("/data/lake"))` names every Delta table of a directory: `FROM lake.sales` is the one in `sales`, `FROM lake.gold.sales` the one in `gold/sales`. Nothing is registered one by one, and no
   `AllowFileReads` is needed, as the program named the directory. `catalog.Add("other", otherCatalog)` does so with the tables and views of another `SqlCatalog`, which keep its functions, time zone and permissions. Tables of all of them go together in one query, planned as one.
   * Each run reads the newest version of each table, one version however often the table is named, and finds tables that were made since.
-  * Columns are `sales.id` or `lake.sales.id`, all of them `lake.sales.*`; where a table `sales` of the catalog's own stands beside it, only the longer name is not ambiguous.
+  * Columns are `sales.id` or `lake.sales.id`, all of them `lake.sales.*`, and those of `lake.gold.sales` `gold.sales.id` too; where a table `sales` of the catalog's own stands beside it, only the longer name is not ambiguous.
   * `SHOW TABLES` has such a one as a `CATALOG`, `SHOW TABLES FROM lake` lists its tables, `DESCRIBE lake.sales` tells their columns. They are read, not changed: no `INSERT INTO lake.sales` yet.
 * **Files named in SQL**: `SELECT * FROM 'sales/*.parquet'`, `FROM read_csv('sales.csv', delim := ';', types := {'code': 'VARCHAR'})`. **Off unless the program says `new SqlCatalog { AllowFileReads = true }`**: whoever writes the text
   then reads every file the program may read, and no text can switch it on. `COPY` reads by the same rule; that it writes is up to the program, which calls `Execute` for it.

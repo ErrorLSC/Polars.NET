@@ -72,6 +72,42 @@ public sealed class LakehouseTests : IDisposable
         else Assert.Contains("ambiguous", Refused(() => _catalog.Query(sql)).Reason);
     }
 
+    /// <summary>A name of three parts is known by its last two as well, where one table alone has them. (As DuckDB has it.)</summary>
+    [Theory]
+    [InlineData("SELECT gold.sales.id FROM lake.gold.sales", 1)]
+    [InlineData("SELECT gold.sales.* FROM lake.gold.sales", 1)]
+    [InlineData("SELECT gold.sales.id FROM lake.gold.sales, (SELECT {'id': 7} AS sales) gold", 1)]
+    [InlineData("SELECT lake.gold.sales.id FROM lake.gold.sales, other.gold.sales", 1)]
+    [InlineData("SELECT gold.sales.id FROM lake.gold.sales, other.gold.sales", null)]
+    [InlineData("SELECT gold.sales.* FROM lake.gold.sales, other.gold.sales", null)]
+    public void ANameOfThreeParts_IsKnownByItsLastTwo(string sql, int? expected)
+    {
+        using SqlCatalog lake = new(), other = new(), first = new(), second = new();
+        first.Execute("CREATE TABLE sales AS SELECT 1 AS id");
+        second.Execute("CREATE TABLE sales AS SELECT 2 AS id");
+        lake.Add("gold", first);
+        other.Add("gold", second);
+        _catalog.Add("lake", lake);
+        _catalog.Add("other", other);
+        if (expected is { } id) Assert.Equal([id], _catalog.Query(sql).ToList<int>());
+        else Assert.Contains("ambiguous: it could be lake.gold.sales", Refused(() => _catalog.Query(sql)).Reason);
+    }
+
+    /// <summary>A table made by SQL in another catalog has its defaults, and the same query tells of them after they were changed.</summary>
+    [Fact]
+    public void DescribeOfAnotherCatalogsTable_HasItsDefaults()
+    {
+        using SqlCatalog other = new(), inner = new();
+        inner.Execute("CREATE TABLE t (id INTEGER NOT NULL, qty INTEGER DEFAULT 1)");
+        other.Add("stock", inner);
+        _catalog.Add("other", other);
+        Query columns = _catalog.Query("DESCRIBE other.stock.t");
+        Assert.Equal([("id", "INTEGER", "NO", null), ("qty", "INTEGER", "YES", "1")], columns.ToList<(string, string, string, string?)>());
+        inner.Execute("ALTER TABLE t ALTER COLUMN qty SET DEFAULT 2");
+        Assert.Equal(["NO", "YES"], columns.ToList<(string, string, string, string?)>().Select(static c => c.Item3));
+        Assert.Equal("2", columns.ToList<(string, string, string, string?)>()[1].Item4);
+    }
+
     [Theory]
     [InlineData("SELECT lake.sales.id FROM lake.sales s", "No table or alias named lake", "")]
     [InlineData("SELECT 1 FROM lake.sales, LAKE.sales", "The name LAKE.sales is given to two tables", "")]

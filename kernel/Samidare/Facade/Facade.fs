@@ -874,16 +874,14 @@ type SqlFrontend =
 
     /// The columns that DESCRIBE tells of: each name, its type, whether it may hold a null, and its DEFAULT as it was written, or null.
     static member internal Described(reading: Kaminari.Samidare.Sql.SqlReading, statement: SqlStatementText) : struct (string * string * bool * string) array =
-        let made =
-            match statement.Statement with
-            | Kaminari.Samidare.Sql.SqlStatement.Describe(Some name, _) ->
-                match reading.Catalog.Find name with
-                | [ _, Kaminari.Samidare.Sql.SqlTable.Made(columns, _) ] -> Some columns
-                | _ -> None
-            | _ -> None
-        match made with
-        | Some columns -> [| for c in columns -> struct (c.Name, Kaminari.Samidare.Sql.SqlTypes.display c.Type, not c.NotNull, Option.toObj c.DefaultText) |]
-        | None -> [| for f in SqlFrontend.Table(reading, statement).Schema.Fields -> struct (f.Name, Kaminari.Samidare.Sql.SqlTypes.display f.DataType, f.Nullable, null) |]
+        // (Read in any case: what is no table is told so, and a table of another catalog is asked for again once it is another.)
+        let fields = SqlFrontend.Table(reading, statement).Schema.Fields
+        match statement.Statement with
+        | Kaminari.Samidare.Sql.SqlStatement.Describe(Some name, _) -> reading.Catalog.ColumnsOf name
+        | _ -> None
+        |> function
+            | Some columns -> [| for c in columns -> struct (c.Name, Kaminari.Samidare.Sql.SqlTypes.display c.Type, not c.NotNull, Option.toObj c.DefaultText) |]
+            | None -> [| for f in fields -> struct (f.Name, Kaminari.Samidare.Sql.SqlTypes.display f.DataType, f.Nullable, null) |]
 
     /// The rows that a MERGE meets its table with, and with those, read, what it makes of the table (SqlChanges.merged).
     static member internal MergeSource(reading: Kaminari.Samidare.Sql.SqlReading, statement: SqlStatementText) : PlannedTable =

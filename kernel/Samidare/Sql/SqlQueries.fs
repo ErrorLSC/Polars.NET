@@ -2302,7 +2302,7 @@ module internal SqlQueries =
                 | SqlSelectItem.Expr(e, alias) -> [ displayName t e alias, bindItem e, Some e ]
                 // `s.*`, `t.s.*`: the fields of a struct, where no table has the name.
                 | SqlSelectItem.Wildcard(Some name, changes, span) when
-                    not (SqlNames.within relations name |> Option.exists (fun r -> r.Path.Length = name.Length))
+                    not (SqlNames.within relations name |> List.exists (fun (_, length) -> length = name.Length))
                     && not (name.Tail.IsEmpty && relations |> List.exists (fun r -> r.Name |> Option.exists (fun n -> SqlNames.matches name.Head n.Text)))
                     && (name.Length > 1 || not (SqlNames.resolve scope name).IsNotFound)
                     ->
@@ -2321,14 +2321,18 @@ module internal SqlQueries =
                     let reached =
                         match qualifier with
                         | None -> relations
-                        | Some [ q ] ->
-                            match relations |> List.filter (fun r -> r.Name |> Option.exists (fun n -> SqlNames.matches q n.Text)) with
-                            | [] -> fail t span $"No table or alias named {q.Text} in this query" None
+                        | Some name ->
+                            let named =
+                                match name with
+                                | [ q ] -> relations |> List.filter (fun r -> r.Name |> Option.exists (fun n -> SqlNames.matches q n.Text))
+                                | _ -> SqlNames.within relations name |> List.map fst
+                            let shown = SqlNameText.shown name
+                            match named with
+                            | [] -> fail t span $"No table or alias named {shown} in this query" None
                             | [ r ] -> [ r ]
                             | many ->
                                 let choices = many |> List.map (fun r -> SqlNameText.shown r.Path + ".*") |> String.concat " or "
-                                fail t span $"{q.Text}.* is ambiguous: it could be {choices}" (Some "Give one of the tables an alias.")
-                        | Some name -> SqlNames.within relations name |> Option.toList
+                                fail t span $"{shown}.* is ambiguous: it could be {choices}" (Some "Give one of the tables an alias.")
                     if reached.IsEmpty then fail t span "SELECT * needs a FROM" None
                     [ for r in reached do
                           for c in r.Columns do

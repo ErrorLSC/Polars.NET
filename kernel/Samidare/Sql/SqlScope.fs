@@ -41,12 +41,25 @@ type ISqlCatalog =
 /// A table or a view cannot be read: why, and what to do. The query that names it says where.
 exception internal SqlTableUnreadable of reason: string * hint: string option
 
+/// A column of a table that SQL made.
+[<NoEquality; NoComparison>]
+type internal SqlTableColumn =
+    { Name: string
+      Type: LogicalType
+      NotNull: bool
+      /// What a row has that is given no value: a function without parameters; None: null.
+      Default: SqlFunction option
+      /// The same as it was written.
+      DefaultText: string option }
+
 /// A catalog added to another: the tables in it, by names whose first part is the name it was added under. Each fails with SqlTableUnreadable where there is none such.
 type internal ITableCatalog =
     /// A table, with the IO to find it, and to look it up where it lies outside; within planning that is under way (TableAsk) it is looked up by who plans.
     abstract FindAsync: name: SqlName * async: bool * cancellationToken: CancellationToken -> ValueTask<ILogicalTableSource>
     /// The tables of the catalog, or of a part of it, each with its kind.
     abstract ListAsync: name: SqlName * async: bool * cancellationToken: CancellationToken -> ValueTask<struct (string * string) array>
+    /// The columns of a table that SQL made, with their defaults; None for another.
+    abstract ColumnsOf: name: SqlName -> SqlTableColumn list option
     /// Whether a table of this name is known of without IO.
     abstract Knows: table: string -> bool
 
@@ -61,17 +74,6 @@ type internal IQualifiedTables =
     abstract Find: name: SqlName -> ILogicalTableSource
     /// The name by which a table of an added catalog is read that has this one there, where that is known without IO.
     abstract With: table: string -> string option
-
-/// A column of a table that SQL made.
-[<NoEquality; NoComparison>]
-type internal SqlTableColumn =
-    { Name: string
-      Type: LogicalType
-      NotNull: bool
-      /// What a row has that is given no value: a function without parameters; None: null.
-      Default: SqlFunction option
-      /// The same as it was written.
-      DefaultText: string option }
 
 /// A query whose text is bound each time it is read.
 [<NoEquality; NoComparison>]
@@ -145,6 +147,13 @@ type SqlCatalog() =
     member internal this.CatalogOf(name: SqlIdentifier) : ITableCatalog option =
         match this.Find name with
         | [ _, SqlTable.Catalog catalog ] -> Some catalog
+        | _ -> None
+
+    /// The columns of the table of a name that SQL made, here or in an added catalog.
+    member internal this.ColumnsOf(name: SqlName) : SqlTableColumn list option =
+        match this.Find name.Head, name.Tail with
+        | [ _, SqlTable.Made(columns, _) ], [] -> Some columns
+        | [ _, SqlTable.Catalog catalog ], _ :: _ -> catalog.ColumnsOf name
         | _ -> None
 
     /// Removes the tables of a name, ignoring case; whether there was one.
@@ -301,15 +310,23 @@ module internal SqlNames =
         | [] -> column.Name
         | path -> $"{SqlNameText.shown path}.{column.Name}"
 
-    /// The relation whose whole name, of several parts, these parts are or begin with; the longest of them.
-    let within (relations: SqlRelation list) (name: SqlName) : SqlRelation option =
-        let isIt (relation: SqlRelation) =
-            not relation.Within.IsEmpty
-            && (let path = relation.Path
-                path.Length <= name.Length && List.forall2 (fun part (own: SqlIdentifier) -> matches part own.Text) (List.take path.Length name) path)
-        match relations |> List.filter isIt with
-        | [] -> None
-        | found -> Some(found |> List.maxBy _.Within.Length)
+    /// The relations of a name of several parts that these begin with, whole (`lake.gold.sales`) or from a later part on (`gold.sales`), and how many of the parts it is. The longest
+    /// counts, and a whole name before a part of one: several are ambiguous. (Its last part alone names a relation as any other's name does.)
+    let within (relations: SqlRelation list) (name: SqlName) : (SqlRelation * int) list =
+        let found =
+            [ for relation in relations do
+                  let path = relation.Path
+                  for length in 2 .. min path.Length name.Length do
+                      if List.forall2 (fun part (own: SqlIdentifier) -> matches part own.Text) (List.take length name) (List.skip (path.Length - length) path) then
+                          relation, struct (length, length = path.Length) ]
+        match found with
+        | [] -> []
+        | _ ->
+            let best = found |> List.map snd |> List.max
+            [ for relation, rank in found do
+                  if rank = best then
+                      let struct (length, _) = rank
+                      relation, length ]
 
     /// The field of a struct a name as written means: its name as defined and its type; several where only case tells them apart.
     let fieldsNamed (written: SqlIdentifier) (t: LogicalType) : (string * LogicalType) list =
@@ -374,8 +391,10 @@ module internal SqlNames =
         let local =
             // `lake.sales.id`: the table of the longest name comes first.
             match within scope.Relations name with
-            | Some relation when name.Length > relation.Path.Length ->
-                let rest = List.skip relation.Path.Length name
+            | (_, length) :: _ :: _ as several when name.Length > length ->
+                SqlResolution.Ambiguous(several |> List.map (fun (r, _) -> SqlNameText.shown (r.Path @ List.skip length name)))
+            | [ relation, length ] when name.Length > length ->
+                let rest = List.skip length name
                 match withField (inRelation relation rest.Head rest.Tail) with
                 | (SqlResolution.Found _ | SqlResolution.Ambiguous _) as column -> column
                 | noColumn ->
