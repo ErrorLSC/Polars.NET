@@ -20,15 +20,40 @@ public readonly partial struct PolarsWrapper
     }
 
     /// <summary>
+    /// Runs an operation on a catalog table: resolved (<see cref="ResolveCatalogTableAsync"/>), its catalog in scope for
+    /// what <paramref name="operation"/> awaits or starts. (The scope is entered here, where the operation is called: one
+    /// entered inside an asynchronous method ends when that method returns.)
+    /// </summary>
+    private static async ValueTask<T> OnCatalogTableAsync<T>(CatalogHandle handle, string catalogName, string schemaName, string tableName, bool needsWrite,
+        string[]? cloudKeys, string[]? cloudValues, Func<CatalogTable, ValueTask<T>> operation, bool async, CancellationToken cancellationToken,
+        string? refusedWhenManaged = null)
+    {
+        CatalogTable? resolved = await ResolveCatalogTableAsync(handle, catalogName, schemaName, tableName, needsWrite, cloudKeys, cloudValues,
+            refusedWhenManaged, allowMissing: false, async, cancellationToken).ConfigureAwait(false);
+        using CatalogTable table = resolved!.Entered();
+        return await operation(table).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc cref="OnCatalogTableAsync{T}"/>
+    private static async ValueTask OnCatalogTableAsync(CatalogHandle handle, string catalogName, string schemaName, string tableName, bool needsWrite,
+        string[]? cloudKeys, string[]? cloudValues, Func<CatalogTable, ValueTask> operation, bool async, CancellationToken cancellationToken,
+        string? refusedWhenManaged = null) =>
+        await OnCatalogTableAsync(handle, catalogName, schemaName, tableName, needsWrite, cloudKeys, cloudValues, async table =>
+        {
+            await operation(table).ConfigureAwait(false);
+            return true;
+        }, async, cancellationToken, refusedWhenManaged).ConfigureAwait(false);
+
+    /// <summary>
     /// Asks the catalog where the table lives and for temporary credentials, and lays those credentials over the
-    /// caller's cloud options: the table (null when <paramref name="allowMissing"/> and the catalog has no such table)
-    /// and those options. Credentials that expire are renewed: the options also name the table's renewable source
+    /// caller's cloud options: the table with those options (null when <paramref name="allowMissing"/> and the catalog
+    /// has no such table). Credentials that expire are renewed: the options also name the table's renewable source
     /// (<see cref="HostCredentials"/>), which asks the catalog again before they expire. A catalog-managed table is read
     /// and committed through the catalog once the caller enters its scope (<see cref="CatalogTable.Entered"/>: an
     /// asynchronous method's own scope ends when it returns); an operation the catalog does not allow on such a table
     /// (<paramref name="refusedWhenManaged"/>) is refused before anything else happens.
     /// </summary>
-    private static async ValueTask<(CatalogTable? Table, string[]? Keys, string[]? Values)> ResolveCatalogTableAsync(
+    private static async ValueTask<CatalogTable?> ResolveCatalogTableAsync(
         CatalogHandle handle, string catalogName, string schemaName, string tableName, bool needsWrite, string[]? cloudKeys, string[]? cloudValues,
         string? refusedWhenManaged, bool allowMissing, bool async, CancellationToken cancellationToken)
     {
@@ -42,7 +67,7 @@ public readonly partial struct PolarsWrapper
                     cancellationToken).ConfigureAwait(false)
                 : await handle.Client.ResolveTableAccessCore(catalogName, schemaName, tableName, needsWrite, async,
                     cancellationToken).ConfigureAwait(false);
-            if (found is null) return (null, cloudKeys, cloudValues);
+            if (found is null) return null;
             access = found;
         }
         catch (CatalogException e)
@@ -63,11 +88,11 @@ public readonly partial struct PolarsWrapper
                 .ToString(System.Globalization.CultureInfo.InvariantCulture);
         string[] keys = [.. merged.Keys], values = [.. merged.Values];
 
-        if (!IsCatalogManaged(access.Table)) return (new CatalogTable(access, null), keys, values);
+        if (!IsCatalogManaged(access.Table)) return new CatalogTable(access, keys, values, null);
         if (refusedWhenManaged is not null)
             throw new Kaminari.Seseragi.Lakehouse.Delta.DeltaException(
                 $"{refusedWhenManaged} is not supported on the catalog-managed table {catalogName}.{schemaName}.{tableName} (Delta Spark refuses it too).");
-        return (new CatalogTable(access, new UnityCatalogCommitter(handle.Client, catalogName, schemaName, tableName)), keys, values);
+        return new CatalogTable(access, keys, values, new UnityCatalogCommitter(handle.Client, catalogName, schemaName, tableName));
 
         static bool IsCatalogManaged(TableInfo table) =>
             table.Properties.TryGetValue("delta.feature.catalogManaged", out string? state)
@@ -75,15 +100,17 @@ public readonly partial struct PolarsWrapper
     }
 
     /// <summary>
-    /// A catalog table resolved for one operation: where it is, and for a catalog-managed table its catalog, in scope
-    /// (<see cref="CatalogScope"/>) from <see cref="Entered"/> until disposed.
+    /// A catalog table resolved for one operation: where it is, the cloud options that reach it, and for a catalog-managed
+    /// table its catalog, in scope (<see cref="CatalogScope"/>) from <see cref="Entered"/> until disposed.
     /// </summary>
-    private sealed class CatalogTable(TableAccess access, Kaminari.Seseragi.Lakehouse.Delta.ICatalogCommitter? catalog) : IDisposable
+    private sealed class CatalogTable(TableAccess access, string[] cloudKeys, string[] cloudValues, Kaminari.Seseragi.Lakehouse.Delta.ICatalogCommitter? catalog) : IDisposable
     {
         private IDisposable? _scope;
 
         public TableInfo Table => access.Table;
         public string Location => access.Location;
+        public string[] CloudKeys => cloudKeys;
+        public string[] CloudValues => cloudValues;
         public bool IsCatalogManaged => catalog is not null;
 
         /// <summary>
@@ -146,9 +173,7 @@ public readonly partial struct PolarsWrapper
         ulong cloudCacheTtl, string[]? cloudKeys, string[]? cloudValues, string? rowIdColumn, string? rowCommitVersionColumn,
         bool variantAsJson, Kaminari.Samidare.IR.ScalarExpr? rowFilter, Action<int>? scannedFiles, bool async, CancellationToken cancellationToken)
     {
-        // The caller's keys: resolving the table replaces them with the catalog's credentials.
-        string[]? givenKeys = cloudKeys, givenValues = cloudValues;
-        (CatalogTable? resolved, cloudKeys, cloudValues) = await ResolveCatalogTableAsync(handle, catalogName, schemaName, tableName, false, cloudKeys,
+        CatalogTable? resolved = await ResolveCatalogTableAsync(handle, catalogName, schemaName, tableName, false, cloudKeys,
             cloudValues, null, allowMissing: false, async, cancellationToken).ConfigureAwait(false);
         using CatalogTable access = resolved!.Entered();
 
@@ -178,8 +203,8 @@ public readonly partial struct PolarsWrapper
             cloudRetryInitBackoffMs,
             cloudRetryMaxBackoffMs,
             cloudCacheTtl,
-            cloudKeys,
-            cloudValues,
+            access.CloudKeys,
+            access.CloudValues,
             rowIdColumn,
             rowCommitVersionColumn,
             variantAsJson,
@@ -193,7 +218,7 @@ public readonly partial struct PolarsWrapper
             lf.DeltaOrigin = new Delta.DeltaScanOrigin(origin.Version, (filter, scanned) => ScanCatalogTable(handle, catalogName, schemaName,
                 tableName, origin.Version, null, nRows, parallel, lowMemory, useStatistics, rechunk, cache, rowIndexName,
                 rowIndexOffset, includePathColumn, ownSchema, cloudProvider,
-                cloudRetries, cloudRetryTimeoutMs, cloudRetryInitBackoffMs, cloudRetryMaxBackoffMs, cloudCacheTtl, givenKeys, givenValues,
+                cloudRetries, cloudRetryTimeoutMs, cloudRetryInitBackoffMs, cloudRetryMaxBackoffMs, cloudCacheTtl, cloudKeys, cloudValues,
                 rowIdColumn, rowCommitVersionColumn, variantAsJson, filter, scanned));
         }
         return lf;
@@ -214,8 +239,7 @@ public readonly partial struct PolarsWrapper
         ulong cloudCacheTtl, string[]? cloudKeys, string[]? cloudValues, string[]? clusterBy, bool async,
         CancellationToken cancellationToken)
     {
-        string[]? callerKeys = cloudKeys, callerValues = cloudValues;
-        (CatalogTable? access, cloudKeys, cloudValues) = await ResolveCatalogTableAsync(handle, catalogName, schemaName, tableName, true, cloudKeys,
+        CatalogTable? access = await ResolveCatalogTableAsync(handle, catalogName, schemaName, tableName, true, cloudKeys,
             cloudValues, null, allowMissing: true, async, cancellationToken).ConfigureAwait(false);
         if (access is null)
         {
@@ -224,7 +248,7 @@ public readonly partial struct PolarsWrapper
             StagedTable staged;
             try
             {
-                staged = await StageManagedTableAsync(handle, catalogName, schemaName, tableName, null, callerKeys, callerValues, async,
+                staged = await StageManagedTableAsync(handle, catalogName, schemaName, tableName, null, cloudKeys, cloudValues, async,
                     cancellationToken).ConfigureAwait(false);
             }
             catch (CatalogException e)
@@ -239,7 +263,7 @@ public readonly partial struct PolarsWrapper
             await RegisterManagedTableAsync(handle, catalogName, schemaName, tableName, staged, async).ConfigureAwait(false);
             return;
         }
-        using (access.Entered()) await Sink(access.Location, cloudKeys, cloudValues, null, null).ConfigureAwait(false);
+        using (access.Entered()) await Sink(access.Location, access.CloudKeys, access.CloudValues, null, null).ConfigureAwait(false);
 
         ValueTask Sink(string location, string[]? keys, string[]? values, IReadOnlyDictionary<string, string>? configuration,
             IReadOnlyList<string>? catalogFeatures) =>
@@ -281,18 +305,13 @@ public readonly partial struct PolarsWrapper
             cloudRetryTimeoutMs, cloudRetryInitBackoffMs, cloudRetryMaxBackoffMs, cloudCacheTtl, cloudKeys, cloudValues, async: false, default));
 
     /// <inheritdoc cref="UpdateCatalogRecords"/>
-    public static async ValueTask UpdateCatalogRecordsAsync(CatalogHandle handle, string catalogName, string schemaName, string tableName,
+    public static ValueTask UpdateCatalogRecordsAsync(CatalogHandle handle, string catalogName, string schemaName, string tableName,
         ExprHandle? predicate, string[] columns, ExprHandle[] values, PlCloudProvider cloudProvider, nuint cloudRetries, ulong cloudRetryTimeoutMs,
             ulong cloudRetryInitBackoffMs, ulong cloudRetryMaxBackoffMs, ulong cloudCacheTtl, string[]? cloudKeys, string[]? cloudValues, bool async,
-                CancellationToken cancellationToken)
-    {
-        (CatalogTable? resolved, cloudKeys, cloudValues) = await ResolveCatalogTableAsync(handle, catalogName, schemaName, tableName, true,
-            cloudKeys, cloudValues,
-            null, allowMissing: false, async, cancellationToken).ConfigureAwait(false);
-        using CatalogTable access = resolved!.Entered();
-        await DeltaUpdateAsync(access.Location, predicate, columns, values, cloudProvider, cloudRetries, cloudRetryTimeoutMs,
-            cloudRetryInitBackoffMs, cloudRetryMaxBackoffMs, cloudCacheTtl, cloudKeys, cloudValues, async, cancellationToken).ConfigureAwait(false);
-    }
+                CancellationToken cancellationToken) =>
+        OnCatalogTableAsync(handle, catalogName, schemaName, tableName, needsWrite: true, cloudKeys, cloudValues, t =>
+            DeltaUpdateAsync(t.Location, predicate, columns, values, cloudProvider, cloudRetries, cloudRetryTimeoutMs,
+                cloudRetryInitBackoffMs, cloudRetryMaxBackoffMs, cloudCacheTtl, t.CloudKeys, t.CloudValues, async, cancellationToken), async, cancellationToken);
 
     public static void DeleteCatalogRecords(CatalogHandle handle, string catalogName, string schemaName, string tableName, ExprHandle predicate,
         PlCloudProvider cloudProvider, nuint cloudRetries, ulong cloudRetryTimeoutMs, ulong cloudRetryInitBackoffMs, ulong cloudRetryMaxBackoffMs,
@@ -301,17 +320,12 @@ public readonly partial struct PolarsWrapper
             cloudRetryTimeoutMs, cloudRetryInitBackoffMs, cloudRetryMaxBackoffMs, cloudCacheTtl, cloudKeys, cloudValues, async: false, default));
 
     /// <inheritdoc cref="DeleteCatalogRecords"/>
-    public static async ValueTask DeleteCatalogRecordsAsync(CatalogHandle handle, string catalogName, string schemaName, string tableName,
+    public static ValueTask DeleteCatalogRecordsAsync(CatalogHandle handle, string catalogName, string schemaName, string tableName,
         ExprHandle predicate, PlCloudProvider cloudProvider, nuint cloudRetries, ulong cloudRetryTimeoutMs, ulong cloudRetryInitBackoffMs,
-            ulong cloudRetryMaxBackoffMs, ulong cloudCacheTtl, string[]? cloudKeys, string[]? cloudValues, bool async, CancellationToken cancellationToken)
-    {
-        (CatalogTable? resolved, cloudKeys, cloudValues) = await ResolveCatalogTableAsync(handle, catalogName, schemaName, tableName, true,
-            cloudKeys, cloudValues,
-            null, allowMissing: false, async, cancellationToken).ConfigureAwait(false);
-        using CatalogTable access = resolved!.Entered();
-        await DeltaDeleteAsync(access.Location, predicate, cloudProvider, cloudRetries, cloudRetryTimeoutMs, cloudRetryInitBackoffMs,
-            cloudRetryMaxBackoffMs, cloudCacheTtl, cloudKeys, cloudValues, async, cancellationToken).ConfigureAwait(false);
-    }
+            ulong cloudRetryMaxBackoffMs, ulong cloudCacheTtl, string[]? cloudKeys, string[]? cloudValues, bool async, CancellationToken cancellationToken) =>
+        OnCatalogTableAsync(handle, catalogName, schemaName, tableName, needsWrite: true, cloudKeys, cloudValues, t =>
+            DeltaDeleteAsync(t.Location, predicate, cloudProvider, cloudRetries, cloudRetryTimeoutMs, cloudRetryInitBackoffMs,
+                cloudRetryMaxBackoffMs, cloudCacheTtl, t.CloudKeys, t.CloudValues, async, cancellationToken), async, cancellationToken);
 
     /// <returns>The rows the clauses took, by kind.</returns>
     internal static Merging.MergeRowCounts CatalogMergeOrdered(CatalogHandle handle, string catalogName, string schemaName, string tableName, LazyFrameHandle sourceLf,
@@ -323,32 +337,22 @@ public readonly partial struct PolarsWrapper
                 default));
 
     /// <inheritdoc cref="CatalogMergeOrdered"/>
-    internal static async ValueTask<Merging.MergeRowCounts> CatalogMergeOrderedAsync(CatalogHandle handle, string catalogName, string schemaName, string tableName,
+    internal static ValueTask<Merging.MergeRowCounts> CatalogMergeOrderedAsync(CatalogHandle handle, string catalogName, string schemaName, string tableName,
         LazyFrameHandle sourceLf, string[] mergeKeys, IReadOnlyList<Merging.MergeClause> clauses, bool can_evolve, PlCloudProvider cloudProvider,
             nuint cloudRetries, ulong cloudRetryTimeoutMs, ulong cloudRetryInitBackoffMs, ulong cloudRetryMaxBackoffMs, ulong cloudCacheTtl,
-                string[]? cloudKeys, string[]? cloudValues, bool async, CancellationToken cancellationToken)
-    {
-        (CatalogTable? resolved, cloudKeys, cloudValues) = await ResolveCatalogTableAsync(handle, catalogName, schemaName, tableName, true,
-            cloudKeys, cloudValues,
-            null, allowMissing: false, async, cancellationToken).ConfigureAwait(false);
-        using CatalogTable access = resolved!.Entered();
-        return await DeltaMergeOrderedAsync(sourceLf, access.Location, mergeKeys, clauses, can_evolve, cloudProvider, cloudRetries, cloudRetryTimeoutMs,
-            cloudRetryInitBackoffMs, cloudRetryMaxBackoffMs, cloudCacheTtl, cloudKeys, cloudValues, async, cancellationToken).ConfigureAwait(false);
-    }
+                string[]? cloudKeys, string[]? cloudValues, bool async, CancellationToken cancellationToken) =>
+        OnCatalogTableAsync(handle, catalogName, schemaName, tableName, needsWrite: true, cloudKeys, cloudValues, t =>
+            DeltaMergeOrderedAsync(sourceLf, t.Location, mergeKeys, clauses, can_evolve, cloudProvider, cloudRetries, cloudRetryTimeoutMs,
+                cloudRetryInitBackoffMs, cloudRetryMaxBackoffMs, cloudCacheTtl, t.CloudKeys, t.CloudValues, async, cancellationToken), async, cancellationToken);
 
     /// <summary>OPTIMIZE of a catalog table: <see cref="OptimizeAsync"/> at its location.</summary>
-    public static async ValueTask<ulong> CatalogOptimizeAsync(CatalogHandle handle, string catalogName, string schemaName, string tableName,
+    public static ValueTask<ulong> CatalogOptimizeAsync(CatalogHandle handle, string catalogName, string schemaName, string tableName,
         long targetSizeMb, string[]? filterColumns, string?[]? filterValues, string[]? zOrderCols, PlCloudProvider cloudProvider, UIntPtr cloudRetries, ulong cloudRetryTimeoutMs,
             ulong cloudRetryInitBackoffMs, ulong cloudRetryMaxBackoffMs, ulong cloudCacheTtl, string[]? cloudKeys, string[]? cloudValues, bool full,
-                bool async, CancellationToken cancellationToken)
-    {
-        (CatalogTable? resolved, cloudKeys, cloudValues) = await ResolveCatalogTableAsync(handle, catalogName, schemaName, tableName, true,
-            cloudKeys, cloudValues,
-            "OPTIMIZE", allowMissing: false, async, cancellationToken).ConfigureAwait(false);
-        using CatalogTable access = resolved!.Entered();
-        return await OptimizeAsync(access.Location, targetSizeMb, filterColumns, filterValues, zOrderCols, cloudProvider, cloudRetries, cloudRetryTimeoutMs,
-            cloudRetryInitBackoffMs, cloudRetryMaxBackoffMs, cloudCacheTtl, cloudKeys, cloudValues, full, async, cancellationToken).ConfigureAwait(false);
-    }
+                bool async, CancellationToken cancellationToken) =>
+        OnCatalogTableAsync(handle, catalogName, schemaName, tableName, needsWrite: true, cloudKeys, cloudValues, t =>
+            OptimizeAsync(t.Location, targetSizeMb, filterColumns, filterValues, zOrderCols, cloudProvider, cloudRetries, cloudRetryTimeoutMs,
+                cloudRetryInitBackoffMs, cloudRetryMaxBackoffMs, cloudCacheTtl, t.CloudKeys, t.CloudValues, full, async, cancellationToken), async, cancellationToken, refusedWhenManaged: "OPTIMIZE");
 
     /// <summary>Changes a catalog table's liquid clustering columns (empty: none).</summary>
     public static void CatalogClusterBy(CatalogHandle handle, string catalogName, string schemaName, string tableName, string[] columns,
@@ -356,15 +360,10 @@ public readonly partial struct PolarsWrapper
         DualMode.Sync(CatalogClusterByAsync(handle, catalogName, schemaName, tableName, columns, cloudKeys, cloudValues, async: false, default));
 
     /// <inheritdoc cref="CatalogClusterBy"/>
-    public static async ValueTask CatalogClusterByAsync(CatalogHandle handle, string catalogName, string schemaName, string tableName,
-        string[] columns, string[]? cloudKeys, string[]? cloudValues, bool async, CancellationToken cancellationToken)
-    {
-        (CatalogTable? resolved, cloudKeys, cloudValues) = await ResolveCatalogTableAsync(handle, catalogName, schemaName, tableName, true,
-            cloudKeys, cloudValues,
-            null, allowMissing: false, async, cancellationToken).ConfigureAwait(false);
-        using CatalogTable access = resolved!.Entered();
-        await DeltaClusterByAsync(access.Location, columns, cloudKeys, cloudValues, async, cancellationToken).ConfigureAwait(false);
-    }
+    public static ValueTask CatalogClusterByAsync(CatalogHandle handle, string catalogName, string schemaName, string tableName,
+        string[] columns, string[]? cloudKeys, string[]? cloudValues, bool async, CancellationToken cancellationToken) =>
+        OnCatalogTableAsync(handle, catalogName, schemaName, tableName, needsWrite: true, cloudKeys, cloudValues, t =>
+            DeltaClusterByAsync(t.Location, columns, t.CloudKeys, t.CloudValues, async, cancellationToken), async, cancellationToken);
 
     /// <summary>Renames a column of a catalog table (column mapping needed).</summary>
     public static void CatalogRenameColumn(CatalogHandle handle, string catalogName, string schemaName, string tableName, string column,
@@ -373,15 +372,10 @@ public readonly partial struct PolarsWrapper
             default));
 
     /// <inheritdoc cref="CatalogRenameColumn"/>
-    public static async ValueTask CatalogRenameColumnAsync(CatalogHandle handle, string catalogName, string schemaName, string tableName,
-        string column, string newName, string[]? cloudKeys, string[]? cloudValues, bool async, CancellationToken cancellationToken)
-    {
-        (CatalogTable? resolved, cloudKeys, cloudValues) = await ResolveCatalogTableAsync(handle, catalogName, schemaName, tableName, true,
-            cloudKeys, cloudValues,
-            "ALTER TABLE RENAME COLUMN", allowMissing: false, async, cancellationToken).ConfigureAwait(false);
-        using CatalogTable access = resolved!.Entered();
-        await DeltaRenameColumnAsync(access.Location, column, newName, cloudKeys, cloudValues, async, cancellationToken).ConfigureAwait(false);
-    }
+    public static ValueTask CatalogRenameColumnAsync(CatalogHandle handle, string catalogName, string schemaName, string tableName,
+        string column, string newName, string[]? cloudKeys, string[]? cloudValues, bool async, CancellationToken cancellationToken) =>
+        OnCatalogTableAsync(handle, catalogName, schemaName, tableName, needsWrite: true, cloudKeys, cloudValues, t =>
+            DeltaRenameColumnAsync(t.Location, column, newName, t.CloudKeys, t.CloudValues, async, cancellationToken), async, cancellationToken, refusedWhenManaged: "ALTER TABLE RENAME COLUMN");
 
     /// <summary>Drops columns of a catalog table in one commit (column mapping needed).</summary>
     public static void CatalogDropColumns(CatalogHandle handle, string catalogName, string schemaName, string tableName, string[] columns,
@@ -390,15 +384,10 @@ public readonly partial struct PolarsWrapper
             default));
 
     /// <inheritdoc cref="CatalogDropColumns"/>
-    public static async ValueTask CatalogDropColumnsAsync(CatalogHandle handle, string catalogName, string schemaName, string tableName,
-        string[] columns, bool ifExists, string[]? cloudKeys, string[]? cloudValues, bool async, CancellationToken cancellationToken)
-    {
-        (CatalogTable? resolved, cloudKeys, cloudValues) = await ResolveCatalogTableAsync(handle, catalogName, schemaName, tableName, true,
-            cloudKeys, cloudValues,
-            null, allowMissing: false, async, cancellationToken).ConfigureAwait(false);
-        using CatalogTable access = resolved!.Entered();
-        await DeltaDropColumnsAsync(access.Location, columns, ifExists, cloudKeys, cloudValues, async, cancellationToken).ConfigureAwait(false);
-    }
+    public static ValueTask CatalogDropColumnsAsync(CatalogHandle handle, string catalogName, string schemaName, string tableName,
+        string[] columns, bool ifExists, string[]? cloudKeys, string[]? cloudValues, bool async, CancellationToken cancellationToken) =>
+        OnCatalogTableAsync(handle, catalogName, schemaName, tableName, needsWrite: true, cloudKeys, cloudValues, t =>
+            DeltaDropColumnsAsync(t.Location, columns, ifExists, t.CloudKeys, t.CloudValues, async, cancellationToken), async, cancellationToken);
 
     /// <summary>Widens the type of a column of a catalog table (type widening needed).</summary>
     public static void CatalogChangeColumnType(CatalogHandle handle, string catalogName, string schemaName, string tableName, string column,
@@ -407,15 +396,10 @@ public readonly partial struct PolarsWrapper
             default));
 
     /// <inheritdoc cref="CatalogChangeColumnType"/>
-    public static async ValueTask CatalogChangeColumnTypeAsync(CatalogHandle handle, string catalogName, string schemaName, string tableName,
-        string column, DataTypeHandle type, string[]? cloudKeys, string[]? cloudValues, bool async, CancellationToken cancellationToken)
-    {
-        (CatalogTable? resolved, cloudKeys, cloudValues) = await ResolveCatalogTableAsync(handle, catalogName, schemaName, tableName, true,
-            cloudKeys, cloudValues,
-            null, allowMissing: false, async, cancellationToken).ConfigureAwait(false);
-        using CatalogTable access = resolved!.Entered();
-        await DeltaChangeColumnTypeAsync(access.Location, column, type, cloudKeys, cloudValues, async, cancellationToken).ConfigureAwait(false);
-    }
+    public static ValueTask CatalogChangeColumnTypeAsync(CatalogHandle handle, string catalogName, string schemaName, string tableName,
+        string column, DataTypeHandle type, string[]? cloudKeys, string[]? cloudValues, bool async, CancellationToken cancellationToken) =>
+        OnCatalogTableAsync(handle, catalogName, schemaName, tableName, needsWrite: true, cloudKeys, cloudValues, t =>
+            DeltaChangeColumnTypeAsync(t.Location, column, type, t.CloudKeys, t.CloudValues, async, cancellationToken), async, cancellationToken);
 
     /// <summary>Lets a column of a catalog table hold nulls.</summary>
     public static void CatalogDropColumnNotNull(CatalogHandle handle, string catalogName, string schemaName, string tableName, string column,
@@ -423,15 +407,10 @@ public readonly partial struct PolarsWrapper
         DualMode.Sync(CatalogDropColumnNotNullAsync(handle, catalogName, schemaName, tableName, column, cloudKeys, cloudValues, async: false, default));
 
     /// <inheritdoc cref="CatalogDropColumnNotNull"/>
-    public static async ValueTask CatalogDropColumnNotNullAsync(CatalogHandle handle, string catalogName, string schemaName, string tableName,
-        string column, string[]? cloudKeys, string[]? cloudValues, bool async, CancellationToken cancellationToken)
-    {
-        (CatalogTable? resolved, cloudKeys, cloudValues) = await ResolveCatalogTableAsync(handle, catalogName, schemaName, tableName, true,
-            cloudKeys, cloudValues,
-            null, allowMissing: false, async, cancellationToken).ConfigureAwait(false);
-        using CatalogTable access = resolved!.Entered();
-        await DeltaDropColumnNotNullAsync(access.Location, column, cloudKeys, cloudValues, async, cancellationToken).ConfigureAwait(false);
-    }
+    public static ValueTask CatalogDropColumnNotNullAsync(CatalogHandle handle, string catalogName, string schemaName, string tableName,
+        string column, string[]? cloudKeys, string[]? cloudValues, bool async, CancellationToken cancellationToken) =>
+        OnCatalogTableAsync(handle, catalogName, schemaName, tableName, needsWrite: true, cloudKeys, cloudValues, t =>
+            DeltaDropColumnNotNullAsync(t.Location, column, t.CloudKeys, t.CloudValues, async, cancellationToken), async, cancellationToken);
 
     /// <summary>Sets the comment of a column of a catalog table.</summary>
     public static void CatalogSetColumnComment(CatalogHandle handle, string catalogName, string schemaName, string tableName, string column,
@@ -440,15 +419,10 @@ public readonly partial struct PolarsWrapper
             default));
 
     /// <inheritdoc cref="CatalogSetColumnComment"/>
-    public static async ValueTask CatalogSetColumnCommentAsync(CatalogHandle handle, string catalogName, string schemaName, string tableName,
-        string column, string comment, string[]? cloudKeys, string[]? cloudValues, bool async, CancellationToken cancellationToken)
-    {
-        (CatalogTable? resolved, cloudKeys, cloudValues) = await ResolveCatalogTableAsync(handle, catalogName, schemaName, tableName, true,
-            cloudKeys, cloudValues,
-            null, allowMissing: false, async, cancellationToken).ConfigureAwait(false);
-        using CatalogTable access = resolved!.Entered();
-        await DeltaSetColumnCommentAsync(access.Location, column, comment, cloudKeys, cloudValues, async, cancellationToken).ConfigureAwait(false);
-    }
+    public static ValueTask CatalogSetColumnCommentAsync(CatalogHandle handle, string catalogName, string schemaName, string tableName,
+        string column, string comment, string[]? cloudKeys, string[]? cloudValues, bool async, CancellationToken cancellationToken) =>
+        OnCatalogTableAsync(handle, catalogName, schemaName, tableName, needsWrite: true, cloudKeys, cloudValues, t =>
+            DeltaSetColumnCommentAsync(t.Location, column, comment, t.CloudKeys, t.CloudValues, async, cancellationToken), async, cancellationToken);
 
     /// <summary>Adds a CHECK constraint to a catalog table.</summary>
     public static void CatalogAddConstraint(CatalogHandle handle, string catalogName, string schemaName, string tableName, string name,
@@ -457,15 +431,10 @@ public readonly partial struct PolarsWrapper
             default));
 
     /// <inheritdoc cref="CatalogAddConstraint"/>
-    public static async ValueTask CatalogAddConstraintAsync(CatalogHandle handle, string catalogName, string schemaName, string tableName,
-        string name, string expression, string[]? cloudKeys, string[]? cloudValues, bool async, CancellationToken cancellationToken)
-    {
-        (CatalogTable? resolved, cloudKeys, cloudValues) = await ResolveCatalogTableAsync(handle, catalogName, schemaName, tableName, true,
-            cloudKeys, cloudValues,
-            null, allowMissing: false, async, cancellationToken).ConfigureAwait(false);
-        using CatalogTable access = resolved!.Entered();
-        await DeltaAddConstraintAsync(access.Location, name, expression, cloudKeys, cloudValues, async, cancellationToken).ConfigureAwait(false);
-    }
+    public static ValueTask CatalogAddConstraintAsync(CatalogHandle handle, string catalogName, string schemaName, string tableName,
+        string name, string expression, string[]? cloudKeys, string[]? cloudValues, bool async, CancellationToken cancellationToken) =>
+        OnCatalogTableAsync(handle, catalogName, schemaName, tableName, needsWrite: true, cloudKeys, cloudValues, t =>
+            DeltaAddConstraintAsync(t.Location, name, expression, t.CloudKeys, t.CloudValues, async, cancellationToken), async, cancellationToken);
 
     /// <summary>Drops a CHECK constraint of a catalog table.</summary>
     public static void CatalogDropConstraint(CatalogHandle handle, string catalogName, string schemaName, string tableName, string name,
@@ -474,15 +443,10 @@ public readonly partial struct PolarsWrapper
             default));
 
     /// <inheritdoc cref="CatalogDropConstraint"/>
-    public static async ValueTask CatalogDropConstraintAsync(CatalogHandle handle, string catalogName, string schemaName, string tableName,
-        string name, bool ifExists, string[]? cloudKeys, string[]? cloudValues, bool async, CancellationToken cancellationToken)
-    {
-        (CatalogTable? resolved, cloudKeys, cloudValues) = await ResolveCatalogTableAsync(handle, catalogName, schemaName, tableName, true,
-            cloudKeys, cloudValues,
-            null, allowMissing: false, async, cancellationToken).ConfigureAwait(false);
-        using CatalogTable access = resolved!.Entered();
-        await DeltaDropConstraintAsync(access.Location, name, ifExists, cloudKeys, cloudValues, async, cancellationToken).ConfigureAwait(false);
-    }
+    public static ValueTask CatalogDropConstraintAsync(CatalogHandle handle, string catalogName, string schemaName, string tableName,
+        string name, bool ifExists, string[]? cloudKeys, string[]? cloudValues, bool async, CancellationToken cancellationToken) =>
+        OnCatalogTableAsync(handle, catalogName, schemaName, tableName, needsWrite: true, cloudKeys, cloudValues, t =>
+            DeltaDropConstraintAsync(t.Location, name, ifExists, t.CloudKeys, t.CloudValues, async, cancellationToken), async, cancellationToken);
 
     /// <summary>Sets the default of a column of a catalog table.</summary>
     public static void CatalogSetColumnDefault(CatalogHandle handle, string catalogName, string schemaName, string tableName, string column,
@@ -491,15 +455,10 @@ public readonly partial struct PolarsWrapper
             async: false, default));
 
     /// <inheritdoc cref="CatalogSetColumnDefault"/>
-    public static async ValueTask CatalogSetColumnDefaultAsync(CatalogHandle handle, string catalogName, string schemaName, string tableName,
-        string column, string expression, string[]? cloudKeys, string[]? cloudValues, bool async, CancellationToken cancellationToken)
-    {
-        (CatalogTable? resolved, cloudKeys, cloudValues) = await ResolveCatalogTableAsync(handle, catalogName, schemaName, tableName, true,
-            cloudKeys, cloudValues,
-            null, allowMissing: false, async, cancellationToken).ConfigureAwait(false);
-        using CatalogTable access = resolved!.Entered();
-        await DeltaSetColumnDefaultAsync(access.Location, column, expression, cloudKeys, cloudValues, async, cancellationToken).ConfigureAwait(false);
-    }
+    public static ValueTask CatalogSetColumnDefaultAsync(CatalogHandle handle, string catalogName, string schemaName, string tableName,
+        string column, string expression, string[]? cloudKeys, string[]? cloudValues, bool async, CancellationToken cancellationToken) =>
+        OnCatalogTableAsync(handle, catalogName, schemaName, tableName, needsWrite: true, cloudKeys, cloudValues, t =>
+            DeltaSetColumnDefaultAsync(t.Location, column, expression, t.CloudKeys, t.CloudValues, async, cancellationToken), async, cancellationToken);
 
     /// <summary>Drops the default of a column of a catalog table.</summary>
     public static void CatalogDropColumnDefault(CatalogHandle handle, string catalogName, string schemaName, string tableName, string column,
@@ -507,15 +466,10 @@ public readonly partial struct PolarsWrapper
         DualMode.Sync(CatalogDropColumnDefaultAsync(handle, catalogName, schemaName, tableName, column, cloudKeys, cloudValues, async: false, default));
 
     /// <inheritdoc cref="CatalogDropColumnDefault"/>
-    public static async ValueTask CatalogDropColumnDefaultAsync(CatalogHandle handle, string catalogName, string schemaName, string tableName,
-        string column, string[]? cloudKeys, string[]? cloudValues, bool async, CancellationToken cancellationToken)
-    {
-        (CatalogTable? resolved, cloudKeys, cloudValues) = await ResolveCatalogTableAsync(handle, catalogName, schemaName, tableName, true,
-            cloudKeys, cloudValues,
-            null, allowMissing: false, async, cancellationToken).ConfigureAwait(false);
-        using CatalogTable access = resolved!.Entered();
-        await DeltaDropColumnDefaultAsync(access.Location, column, cloudKeys, cloudValues, async, cancellationToken).ConfigureAwait(false);
-    }
+    public static ValueTask CatalogDropColumnDefaultAsync(CatalogHandle handle, string catalogName, string schemaName, string tableName,
+        string column, string[]? cloudKeys, string[]? cloudValues, bool async, CancellationToken cancellationToken) =>
+        OnCatalogTableAsync(handle, catalogName, schemaName, tableName, needsWrite: true, cloudKeys, cloudValues, t =>
+            DeltaDropColumnDefaultAsync(t.Location, column, t.CloudKeys, t.CloudValues, async, cancellationToken), async, cancellationToken);
 
     /// <summary>Adds columns to a catalog table.</summary>
     public static void CatalogAddColumns(CatalogHandle handle, string catalogName, string schemaName, string tableName, string[] columns,
@@ -524,17 +478,12 @@ public readonly partial struct PolarsWrapper
             cloudValues, async: false, default));
 
     /// <inheritdoc cref="CatalogAddColumns"/>
-    public static async ValueTask CatalogAddColumnsAsync(CatalogHandle handle, string catalogName, string schemaName, string tableName,
+    public static ValueTask CatalogAddColumnsAsync(CatalogHandle handle, string catalogName, string schemaName, string tableName,
         string[] columns, DataTypeHandle[] types, string?[] comments, string?[] afters, bool[] firsts, string[]? cloudKeys, string[]? cloudValues,
-            bool async, CancellationToken cancellationToken)
-    {
-        (CatalogTable? resolved, cloudKeys, cloudValues) = await ResolveCatalogTableAsync(handle, catalogName, schemaName, tableName, true,
-            cloudKeys, cloudValues,
-            null, allowMissing: false, async, cancellationToken).ConfigureAwait(false);
-        using CatalogTable access = resolved!.Entered();
-        await DeltaAddColumnsAsync(access.Location, columns, types, comments, afters, firsts, cloudKeys, cloudValues, async,
-            cancellationToken).ConfigureAwait(false);
-    }
+            bool async, CancellationToken cancellationToken) =>
+        OnCatalogTableAsync(handle, catalogName, schemaName, tableName, needsWrite: true, cloudKeys, cloudValues, t =>
+            DeltaAddColumnsAsync(t.Location, columns, types, comments, afters, firsts, t.CloudKeys, t.CloudValues, async,
+                cancellationToken), async, cancellationToken);
 
     /// <summary>Removes table properties of a catalog table.</summary>
     public static void CatalogUnsetTableProperties(CatalogHandle handle, string catalogName, string schemaName, string tableName, string[] keys,
@@ -543,15 +492,10 @@ public readonly partial struct PolarsWrapper
             async: false, default));
 
     /// <inheritdoc cref="CatalogUnsetTableProperties"/>
-    public static async ValueTask CatalogUnsetTablePropertiesAsync(CatalogHandle handle, string catalogName, string schemaName, string tableName,
-        string[] keys, bool ifExists, string[]? cloudKeys, string[]? cloudValues, bool async, CancellationToken cancellationToken)
-    {
-        (CatalogTable? resolved, cloudKeys, cloudValues) = await ResolveCatalogTableAsync(handle, catalogName, schemaName, tableName, true,
-            cloudKeys, cloudValues,
-            null, allowMissing: false, async, cancellationToken).ConfigureAwait(false);
-        using CatalogTable access = resolved!.Entered();
-        await DeltaUnsetTablePropertiesAsync(access.Location, keys, ifExists, cloudKeys, cloudValues, async, cancellationToken).ConfigureAwait(false);
-    }
+    public static ValueTask CatalogUnsetTablePropertiesAsync(CatalogHandle handle, string catalogName, string schemaName, string tableName,
+        string[] keys, bool ifExists, string[]? cloudKeys, string[]? cloudValues, bool async, CancellationToken cancellationToken) =>
+        OnCatalogTableAsync(handle, catalogName, schemaName, tableName, needsWrite: true, cloudKeys, cloudValues, t =>
+            DeltaUnsetTablePropertiesAsync(t.Location, keys, ifExists, t.CloudKeys, t.CloudValues, async, cancellationToken), async, cancellationToken);
 
     /// <summary>What DESCRIBE DETAIL tells about a catalog table.</summary>
     public static Kaminari.Seseragi.Lakehouse.Delta.TableDetail CatalogTableDetail(CatalogHandle handle, string catalogName, string schemaName,
@@ -559,15 +503,10 @@ public readonly partial struct PolarsWrapper
         DualMode.Sync(CatalogTableDetailAsync(handle, catalogName, schemaName, tableName, cloudKeys, cloudValues, async: false, default));
 
     /// <inheritdoc cref="CatalogTableDetail"/>
-    public static async ValueTask<Kaminari.Seseragi.Lakehouse.Delta.TableDetail> CatalogTableDetailAsync(CatalogHandle handle, string catalogName,
-        string schemaName, string tableName, string[]? cloudKeys, string[]? cloudValues, bool async, CancellationToken cancellationToken)
-    {
-        (CatalogTable? resolved, cloudKeys, cloudValues) = await ResolveCatalogTableAsync(handle, catalogName, schemaName, tableName, false,
-            cloudKeys, cloudValues,
-            null, allowMissing: false, async, cancellationToken).ConfigureAwait(false);
-        using CatalogTable access = resolved!.Entered();
-        return await DeltaDetailAsync(access.Location, cloudKeys, cloudValues, async, cancellationToken).ConfigureAwait(false);
-    }
+    public static ValueTask<Kaminari.Seseragi.Lakehouse.Delta.TableDetail> CatalogTableDetailAsync(CatalogHandle handle, string catalogName,
+        string schemaName, string tableName, string[]? cloudKeys, string[]? cloudValues, bool async, CancellationToken cancellationToken) =>
+        OnCatalogTableAsync(handle, catalogName, schemaName, tableName, needsWrite: false, cloudKeys, cloudValues, t =>
+            DeltaDetailAsync(t.Location, t.CloudKeys, t.CloudValues, async, cancellationToken), async, cancellationToken);
 
     /// <summary>Moves a column of a catalog table.</summary>
     public static void CatalogMoveColumn(CatalogHandle handle, string catalogName, string schemaName, string tableName, string column, string? after,
@@ -575,15 +514,10 @@ public readonly partial struct PolarsWrapper
         DualMode.Sync(CatalogMoveColumnAsync(handle, catalogName, schemaName, tableName, column, after, cloudKeys, cloudValues, async: false, default));
 
     /// <inheritdoc cref="CatalogMoveColumn"/>
-    public static async ValueTask CatalogMoveColumnAsync(CatalogHandle handle, string catalogName, string schemaName, string tableName,
-        string column, string? after, string[]? cloudKeys, string[]? cloudValues, bool async, CancellationToken cancellationToken)
-    {
-        (CatalogTable? resolved, cloudKeys, cloudValues) = await ResolveCatalogTableAsync(handle, catalogName, schemaName, tableName, true,
-            cloudKeys, cloudValues,
-            null, allowMissing: false, async, cancellationToken).ConfigureAwait(false);
-        using CatalogTable access = resolved!.Entered();
-        await DeltaMoveColumnAsync(access.Location, column, after, cloudKeys, cloudValues, async, cancellationToken).ConfigureAwait(false);
-    }
+    public static ValueTask CatalogMoveColumnAsync(CatalogHandle handle, string catalogName, string schemaName, string tableName,
+        string column, string? after, string[]? cloudKeys, string[]? cloudValues, bool async, CancellationToken cancellationToken) =>
+        OnCatalogTableAsync(handle, catalogName, schemaName, tableName, needsWrite: true, cloudKeys, cloudValues, t =>
+            DeltaMoveColumnAsync(t.Location, column, after, t.CloudKeys, t.CloudValues, async, cancellationToken), async, cancellationToken);
 
     /// <summary>
     /// Creates a catalog table. A managed table is created as Delta Spark creates one through Unity Catalog's Delta
@@ -755,8 +689,7 @@ public readonly partial struct PolarsWrapper
         string[]? clustering = clusterBy is { Length: > 0 } ? clusterBy : null;
         string name = $"{catalogName}.{schemaName}.{tableName}";
 
-        string[]? callerKeys = cloudKeys, callerValues = cloudValues;
-        (CatalogTable? resolved, cloudKeys, cloudValues) = await ResolveCatalogTableAsync(handle, catalogName, schemaName, tableName, true, cloudKeys,
+        CatalogTable? resolved = await ResolveCatalogTableAsync(handle, catalogName, schemaName, tableName, true, cloudKeys,
             cloudValues, null, allowMissing: true, async, cancellationToken).ConfigureAwait(false);
         using (CatalogTable? access = resolved?.Entered())
         {
@@ -767,14 +700,14 @@ public readonly partial struct PolarsWrapper
                         $"Only a managed, catalog-managed table can be replaced; {name} is not one (Delta Spark refuses it too). " +
                         "Delete it from the catalog and create it again.");
                 await Delta.DeltaKernelCreate.ReplaceAsync(
-                    access.Location, tableSchema, partitions, properties, identity, Storage.CloudArgs.ForLocation(access.Location, cloudKeys, cloudValues),
+                    access.Location, tableSchema, partitions, properties, identity, Storage.CloudArgs.ForLocation(access.Location, access.CloudKeys, access.CloudValues),
                     clustering, generated, defaults, orCreate, async, cancellationToken).ConfigureAwait(false);
                 return;
             }
         }
         if (!orCreate) throw new CatalogException($"The catalog table {name} does not exist; use orCreate to create it.");
         await CreateManagedTableAsync(handle, catalogName, schemaName, tableName, tableSchema, partitions, clustering, properties, identity, generated,
-            defaults, callerKeys, callerValues, orReplace: true, async, cancellationToken).ConfigureAwait(false);
+            defaults, cloudKeys, cloudValues, orReplace: true, async, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>A managed table the catalog staged: what its version 0 gets, and how to reach its location.</summary>
@@ -948,17 +881,12 @@ public readonly partial struct PolarsWrapper
             cloudKeys, cloudValues, async: false, default));
 
     /// <inheritdoc cref="CatalogVacuum"/>
-    public static async ValueTask<long> CatalogVacuumAsync(CatalogHandle handle, string catalogName, string schemaName, string tableName,
+    public static ValueTask<long> CatalogVacuumAsync(CatalogHandle handle, string catalogName, string schemaName, string tableName,
         int retentionHours, bool enforceRetention, bool dryRun, bool vacuumModeFull, string[]? cloudKeys, string[]? cloudValues, bool async,
-            CancellationToken cancellationToken)
-    {
-        (CatalogTable? resolved, cloudKeys, cloudValues) = await ResolveCatalogTableAsync(handle, catalogName, schemaName, tableName, true,
-            cloudKeys, cloudValues,
-            "VACUUM", allowMissing: false, async, cancellationToken).ConfigureAwait(false);
-        using CatalogTable access = resolved!.Entered();
-        return await VacuumAsync(access.Location, retentionHours, enforceRetention, dryRun, vacuumModeFull, cloudKeys, cloudValues, async,
-            cancellationToken).ConfigureAwait(false);
-    }
+            CancellationToken cancellationToken) =>
+        OnCatalogTableAsync(handle, catalogName, schemaName, tableName, needsWrite: true, cloudKeys, cloudValues, t =>
+            VacuumAsync(t.Location, retentionHours, enforceRetention, dryRun, vacuumModeFull, t.CloudKeys, t.CloudValues, async,
+                cancellationToken), async, cancellationToken, refusedWhenManaged: "VACUUM");
 
     public static long CatalogRestore(CatalogHandle handle, string catalogName, string schemaName, string tableName, long? version,
         DateTimeOffset? asOf, bool ignoreMissingFiles, bool protocolDowngradeAllowed, string[]? cloudKeys, string[]? cloudValues) =>
@@ -966,32 +894,22 @@ public readonly partial struct PolarsWrapper
             cloudKeys, cloudValues, async: false, default));
 
     /// <inheritdoc cref="CatalogRestore"/>
-    public static async ValueTask<long> CatalogRestoreAsync(CatalogHandle handle, string catalogName, string schemaName, string tableName,
+    public static ValueTask<long> CatalogRestoreAsync(CatalogHandle handle, string catalogName, string schemaName, string tableName,
         long? version, DateTimeOffset? asOf, bool ignoreMissingFiles, bool protocolDowngradeAllowed, string[]? cloudKeys, string[]? cloudValues,
-            bool async, CancellationToken cancellationToken)
-    {
-        (CatalogTable? resolved, cloudKeys, cloudValues) = await ResolveCatalogTableAsync(handle, catalogName, schemaName, tableName, true,
-            cloudKeys, cloudValues,
-            null, allowMissing: false, async, cancellationToken).ConfigureAwait(false);
-        using CatalogTable access = resolved!.Entered();
-        return await RestoreAsync(access.Location, version, asOf, ignoreMissingFiles, protocolDowngradeAllowed, cloudKeys, cloudValues, async,
-            cancellationToken).ConfigureAwait(false);
-    }
+            bool async, CancellationToken cancellationToken) =>
+        OnCatalogTableAsync(handle, catalogName, schemaName, tableName, needsWrite: true, cloudKeys, cloudValues, t =>
+            RestoreAsync(t.Location, version, asOf, ignoreMissingFiles, protocolDowngradeAllowed, t.CloudKeys, t.CloudValues, async,
+                cancellationToken), async, cancellationToken);
 
     public static string CatalogHistory(CatalogHandle handle, string catalogName, string schemaName, string tableName, int limit,
         string[]? cloudKeys, string[]? cloudValues) =>
         DualMode.Sync(CatalogHistoryAsync(handle, catalogName, schemaName, tableName, limit, cloudKeys, cloudValues, async: false, default));
 
     /// <inheritdoc cref="CatalogHistory"/>
-    public static async ValueTask<string> CatalogHistoryAsync(CatalogHandle handle, string catalogName, string schemaName, string tableName,
-        int limit, string[]? cloudKeys, string[]? cloudValues, bool async, CancellationToken cancellationToken)
-    {
-        (CatalogTable? resolved, cloudKeys, cloudValues) = await ResolveCatalogTableAsync(handle, catalogName, schemaName, tableName, false,
-            cloudKeys, cloudValues,
-            null, allowMissing: false, async, cancellationToken).ConfigureAwait(false);
-        using CatalogTable access = resolved!.Entered();
-        return await HistoryAsync(access.Location, limit, cloudKeys, cloudValues, async, cancellationToken).ConfigureAwait(false);
-    }
+    public static ValueTask<string> CatalogHistoryAsync(CatalogHandle handle, string catalogName, string schemaName, string tableName,
+        int limit, string[]? cloudKeys, string[]? cloudValues, bool async, CancellationToken cancellationToken) =>
+        OnCatalogTableAsync(handle, catalogName, schemaName, tableName, needsWrite: false, cloudKeys, cloudValues, t =>
+            HistoryAsync(t.Location, limit, t.CloudKeys, t.CloudValues, async, cancellationToken), async, cancellationToken);
 
     public static void CatalogAddFeature(CatalogHandle handle, string catalogName, string schemaName, string tableName, string featureName,
         bool allowProtocolIncrease, string[]? cloudKeys, string[]? cloudValues) =>
@@ -999,15 +917,10 @@ public readonly partial struct PolarsWrapper
             async: false, default));
 
     /// <inheritdoc cref="CatalogAddFeature"/>
-    public static async ValueTask CatalogAddFeatureAsync(CatalogHandle handle, string catalogName, string schemaName, string tableName,
-        string featureName, bool allowProtocolIncrease, string[]? cloudKeys, string[]? cloudValues, bool async, CancellationToken cancellationToken)
-    {
-        (CatalogTable? resolved, cloudKeys, cloudValues) = await ResolveCatalogTableAsync(handle, catalogName, schemaName, tableName, true,
-            cloudKeys, cloudValues,
-            null, allowMissing: false, async, cancellationToken).ConfigureAwait(false);
-        using CatalogTable access = resolved!.Entered();
-        await AddFeatureAsync(access.Location, featureName, allowProtocolIncrease, cloudKeys, cloudValues, async, cancellationToken).ConfigureAwait(false);
-    }
+    public static ValueTask CatalogAddFeatureAsync(CatalogHandle handle, string catalogName, string schemaName, string tableName,
+        string featureName, bool allowProtocolIncrease, string[]? cloudKeys, string[]? cloudValues, bool async, CancellationToken cancellationToken) =>
+        OnCatalogTableAsync(handle, catalogName, schemaName, tableName, needsWrite: true, cloudKeys, cloudValues, t =>
+            AddFeatureAsync(t.Location, featureName, allowProtocolIncrease, t.CloudKeys, t.CloudValues, async, cancellationToken), async, cancellationToken);
 
     /// <summary>Drops a table feature of a catalog table.</summary>
     public static void CatalogDropFeature(CatalogHandle handle, string catalogName, string schemaName, string tableName, string featureName,
@@ -1016,15 +929,10 @@ public readonly partial struct PolarsWrapper
             async: false, default));
 
     /// <inheritdoc cref="CatalogDropFeature"/>
-    public static async ValueTask CatalogDropFeatureAsync(CatalogHandle handle, string catalogName, string schemaName, string tableName,
-        string featureName, string[]? cloudKeys, string[]? cloudValues, bool truncateHistory, bool async, CancellationToken cancellationToken)
-    {
-        (CatalogTable? resolved, cloudKeys, cloudValues) = await ResolveCatalogTableAsync(handle, catalogName, schemaName, tableName, true,
-            cloudKeys, cloudValues,
-            "DROP FEATURE", allowMissing: false, async, cancellationToken).ConfigureAwait(false);
-        using CatalogTable access = resolved!.Entered();
-        await DropFeatureAsync(access.Location, featureName, cloudKeys, cloudValues, truncateHistory, async, cancellationToken).ConfigureAwait(false);
-    }
+    public static ValueTask CatalogDropFeatureAsync(CatalogHandle handle, string catalogName, string schemaName, string tableName,
+        string featureName, string[]? cloudKeys, string[]? cloudValues, bool truncateHistory, bool async, CancellationToken cancellationToken) =>
+        OnCatalogTableAsync(handle, catalogName, schemaName, tableName, needsWrite: true, cloudKeys, cloudValues, t =>
+            DropFeatureAsync(t.Location, featureName, t.CloudKeys, t.CloudValues, truncateHistory, async, cancellationToken), async, cancellationToken, refusedWhenManaged: "DROP FEATURE");
 
     /// <summary>Purges a catalog table (Spark's REORG … APPLY (PURGE)); returns the number of files rewritten.</summary>
     public static ulong CatalogPurge(CatalogHandle handle, string catalogName, string schemaName, string tableName, string[]? cloudKeys,
@@ -1033,15 +941,10 @@ public readonly partial struct PolarsWrapper
             async: false, default));
 
     /// <inheritdoc cref="CatalogPurge"/>
-    public static async ValueTask<ulong> CatalogPurgeAsync(CatalogHandle handle, string catalogName, string schemaName, string tableName,
-        string[]? cloudKeys, string[]? cloudValues, string[]? filterColumns, string?[]? filterValues, bool async, CancellationToken cancellationToken)
-    {
-        (CatalogTable? resolved, cloudKeys, cloudValues) = await ResolveCatalogTableAsync(handle, catalogName, schemaName, tableName, true,
-            cloudKeys, cloudValues,
-            "REORG", allowMissing: false, async, cancellationToken).ConfigureAwait(false);
-        using CatalogTable access = resolved!.Entered();
-        return await DeltaPurgeAsync(access.Location, cloudKeys, cloudValues, filterColumns, filterValues, async, cancellationToken).ConfigureAwait(false);
-    }
+    public static ValueTask<ulong> CatalogPurgeAsync(CatalogHandle handle, string catalogName, string schemaName, string tableName,
+        string[]? cloudKeys, string[]? cloudValues, string[]? filterColumns, string?[]? filterValues, bool async, CancellationToken cancellationToken) =>
+        OnCatalogTableAsync(handle, catalogName, schemaName, tableName, needsWrite: true, cloudKeys, cloudValues, t =>
+            DeltaPurgeAsync(t.Location, t.CloudKeys, t.CloudValues, filterColumns, filterValues, async, cancellationToken), async, cancellationToken, refusedWhenManaged: "REORG");
 
     public static LazyFrameHandle CatalogReadCdc(CatalogHandle handle, string catalogName, string schemaName, string tableName, ulong startVersion,
         ulong endVersion, PlCloudProvider cloudProvider, nuint cloudRetries, ulong cloudRetryTimeoutMs, ulong cloudRetryInitBackoffMs,
@@ -1051,19 +954,14 @@ public readonly partial struct PolarsWrapper
                 async: false, default));
 
     /// <inheritdoc cref="CatalogReadCdc"/>
-    public static async ValueTask<LazyFrameHandle> CatalogReadCdcAsync(CatalogHandle handle, string catalogName, string schemaName, string tableName,
+    public static ValueTask<LazyFrameHandle> CatalogReadCdcAsync(CatalogHandle handle, string catalogName, string schemaName, string tableName,
         ulong startVersion, ulong endVersion, PlCloudProvider cloudProvider, nuint cloudRetries, ulong cloudRetryTimeoutMs,
             ulong cloudRetryInitBackoffMs, ulong cloudRetryMaxBackoffMs, ulong cloudCacheTtl, string[]? cloudKeys, string[]? cloudValues,
-                bool allowSchemaChanges, bool async, CancellationToken cancellationToken)
-    {
-        (CatalogTable? resolved, cloudKeys, cloudValues) = await ResolveCatalogTableAsync(handle, catalogName, schemaName, tableName, false,
-            cloudKeys, cloudValues,
-            null, allowMissing: false, async, cancellationToken).ConfigureAwait(false);
-        using CatalogTable access = resolved!.Entered();
-        return await DeltaReadCdcAsync(access.Location, checked((long)startVersion), checked((long)endVersion), cloudProvider, cloudRetries,
-            cloudRetryTimeoutMs, cloudRetryInitBackoffMs, cloudRetryMaxBackoffMs, cloudCacheTtl, cloudKeys, cloudValues, allowSchemaChanges, async,
-                cancellationToken).ConfigureAwait(false);
-    }
+                bool allowSchemaChanges, bool async, CancellationToken cancellationToken) =>
+        OnCatalogTableAsync(handle, catalogName, schemaName, tableName, needsWrite: false, cloudKeys, cloudValues, t =>
+            DeltaReadCdcAsync(t.Location, checked((long)startVersion), checked((long)endVersion), cloudProvider, cloudRetries,
+                cloudRetryTimeoutMs, cloudRetryInitBackoffMs, cloudRetryMaxBackoffMs, cloudCacheTtl, t.CloudKeys, t.CloudValues, allowSchemaChanges, async,
+                cancellationToken), async, cancellationToken);
 
     public static LazyFrameHandle CatalogReadCdcByTime(CatalogHandle handle, string catalogName, string schemaName, string tableName,
         long startTimestampMs, long endTimestampMs, PlCloudProvider cloudProvider, nuint cloudRetries, ulong cloudRetryTimeoutMs,
@@ -1074,17 +972,12 @@ public readonly partial struct PolarsWrapper
                 allowSchemaChanges, async: false, default));
 
     /// <inheritdoc cref="CatalogReadCdcByTime"/>
-    public static async ValueTask<LazyFrameHandle> CatalogReadCdcByTimeAsync(CatalogHandle handle, string catalogName, string schemaName,
+    public static ValueTask<LazyFrameHandle> CatalogReadCdcByTimeAsync(CatalogHandle handle, string catalogName, string schemaName,
         string tableName, long startTimestampMs, long endTimestampMs, PlCloudProvider cloudProvider, nuint cloudRetries, ulong cloudRetryTimeoutMs,
             ulong cloudRetryInitBackoffMs, ulong cloudRetryMaxBackoffMs, ulong cloudCacheTtl, string[]? cloudKeys, string[]? cloudValues,
-                bool allowSchemaChanges, bool async, CancellationToken cancellationToken)
-    {
-        (CatalogTable? resolved, cloudKeys, cloudValues) = await ResolveCatalogTableAsync(handle, catalogName, schemaName, tableName, false,
-            cloudKeys, cloudValues,
-            null, allowMissing: false, async, cancellationToken).ConfigureAwait(false);
-        using CatalogTable access = resolved!.Entered();
-        return await DeltaReadCdcByTimeAsync(access.Location, startTimestampMs, endTimestampMs, cloudProvider, cloudRetries, cloudRetryTimeoutMs,
-            cloudRetryInitBackoffMs, cloudRetryMaxBackoffMs, cloudCacheTtl, cloudKeys, cloudValues, allowSchemaChanges, async,
-                cancellationToken).ConfigureAwait(false);
-    }
+                bool allowSchemaChanges, bool async, CancellationToken cancellationToken) =>
+        OnCatalogTableAsync(handle, catalogName, schemaName, tableName, needsWrite: false, cloudKeys, cloudValues, t =>
+            DeltaReadCdcByTimeAsync(t.Location, startTimestampMs, endTimestampMs, cloudProvider, cloudRetries, cloudRetryTimeoutMs,
+                cloudRetryInitBackoffMs, cloudRetryMaxBackoffMs, cloudCacheTtl, t.CloudKeys, t.CloudValues, allowSchemaChanges, async,
+                cancellationToken), async, cancellationToken);
 }

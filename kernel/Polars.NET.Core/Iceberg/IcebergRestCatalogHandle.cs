@@ -275,7 +275,7 @@ public sealed class IcebergRestCatalogHandle : IDisposable
         }
         catch (Exception e) when (Denied(e))
         {
-            throw WritesDenied(ns, table, e);
+            throw WritesDenied(string.Join('.', ns.Append(table)), e);
         }
     }
 
@@ -374,17 +374,13 @@ public sealed class IcebergRestCatalogHandle : IDisposable
         IReadOnlyList<MergeClause> used = clauses.Count == 0 ? IcebergKernelWrite.Upsert() : clauses;
         try
         {
-            IcebergRestTable loaded = await _client.LoadTableAsync(ns, table, async, cancellationToken).ConfigureAwait(false);
-            using IcebergTableFiles t = await FilesAsync(ns, table, loaded, cloud, async, cancellationToken).ConfigureAwait(false);
-            using var target = new RestTarget(_client, ns, table, loaded);
-            using DataFrameHandle rows = await IcebergKernelWrite.CollectSourceAsync(source, async, cancellationToken).ConfigureAwait(false);
-            source = null!;
-            return await IcebergMerge.MergeAsync(t, target, rows, keys, used, canEvolve, async, cancellationToken, IcebergKernelWrite.Branch(branch),
-                IcebergKernelWrite.StagedUnder(target, wapId)).ConfigureAwait(false);
-        }
-        catch (Exception e) when (Denied(e))
-        {
-            throw WritesDenied(ns, table, e);
+            return await OnTableAsync(ns, table, cloud, async (t, target) =>
+            {
+                using DataFrameHandle rows = await IcebergKernelWrite.CollectSourceAsync(source, async, cancellationToken).ConfigureAwait(false);
+                source = null!;
+                return await IcebergMerge.MergeAsync(t, target, rows, keys, used, canEvolve, async, cancellationToken, IcebergKernelWrite.Branch(branch),
+                    IcebergKernelWrite.StagedUnder(target, wapId)).ConfigureAwait(false);
+            }, async, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -413,15 +409,9 @@ public sealed class IcebergRestCatalogHandle : IDisposable
         ExprHandle matches = predicate ?? PolarsWrapper.Lit(true);
         try
         {
-            IcebergRestTable loaded = await _client.LoadTableAsync(ns, table, async, cancellationToken).ConfigureAwait(false);
-            using IcebergTableFiles t = await FilesAsync(ns, table, loaded, cloud, async, cancellationToken).ConfigureAwait(false);
-            using var target = new RestTarget(_client, ns, table, loaded);
-            await IcebergUpdate.UpdateAsync(t, target, matches, set, async, cancellationToken, IcebergKernelWrite.Branch(branch),
-                IcebergKernelWrite.StagedUnder(target, wapId)).ConfigureAwait(false);
-        }
-        catch (Exception e) when (Denied(e))
-        {
-            throw WritesDenied(ns, table, e);
+            await OnTableAsync(ns, table, cloud, (t, target) =>
+                IcebergUpdate.UpdateAsync(t, target, matches, set, async, cancellationToken, IcebergKernelWrite.Branch(branch),
+                    IcebergKernelWrite.StagedUnder(target, wapId)), async, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -447,15 +437,9 @@ public sealed class IcebergRestCatalogHandle : IDisposable
         ArgumentNullException.ThrowIfNull(predicate);
         try
         {
-            IcebergRestTable loaded = await _client.LoadTableAsync(ns, table, async, cancellationToken).ConfigureAwait(false);
-            using IcebergTableFiles t = await FilesAsync(ns, table, loaded, cloud, async, cancellationToken).ConfigureAwait(false);
-            using var target = new RestTarget(_client, ns, table, loaded);
-            await IcebergRowLevel.DeleteAsync(t, target, predicate, async, cancellationToken, IcebergKernelWrite.Branch(branch),
-                IcebergKernelWrite.StagedUnder(target, wapId)).ConfigureAwait(false);
-        }
-        catch (Exception e) when (Denied(e))
-        {
-            throw WritesDenied(ns, table, e);
+            await OnTableAsync(ns, table, cloud, (t, target) =>
+                IcebergRowLevel.DeleteAsync(t, target, predicate, async, cancellationToken, IcebergKernelWrite.Branch(branch),
+                    IcebergKernelWrite.StagedUnder(target, wapId)), async, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -476,21 +460,9 @@ public sealed class IcebergRestCatalogHandle : IDisposable
 
     /// <inheritdoc cref="ExpireSnapshotsAsync"/>
     /// <returns>What was removed (for tests).</returns>
-    internal async ValueTask<Kaminari.Seseragi.Lakehouse.Iceberg.Maintenance.ExpiredSnapshots> ExpiredAsync(string[] ns, string table, TimeSpan? olderThan,
-        int? retainLast, CloudArgs? cloud, bool async, CancellationToken cancellationToken)
-    {
-        try
-        {
-            IcebergRestTable loaded = await _client.LoadTableAsync(ns, table, async, cancellationToken).ConfigureAwait(false);
-            using IcebergTableFiles t = await FilesAsync(ns, table, loaded, cloud, async, cancellationToken).ConfigureAwait(false);
-            using var target = new RestTarget(_client, ns, table, loaded);
-            return await IcebergMaintenance.ExpireAsync(t, target, olderThan, retainLast, async, cancellationToken).ConfigureAwait(false);
-        }
-        catch (Exception e) when (Denied(e))
-        {
-            throw WritesDenied(ns, table, e);
-        }
-    }
+    internal ValueTask<Kaminari.Seseragi.Lakehouse.Iceberg.Maintenance.ExpiredSnapshots> ExpiredAsync(string[] ns, string table, TimeSpan? olderThan,
+        int? retainLast, CloudArgs? cloud, bool async, CancellationToken cancellationToken) =>
+        OnTableAsync(ns, table, cloud, (t, target) => IcebergMaintenance.ExpireAsync(t, target, olderThan, retainLast, async, cancellationToken), async, cancellationToken);
 
     /// <summary>
     /// Changes a table of the catalog's schema, partitioning or properties in one commit, as
@@ -519,6 +491,10 @@ public sealed class IcebergRestCatalogHandle : IDisposable
                         .FilesAsync(locations, a, ct).ConfigureAwait(false), async, cancellationToken)
                 .ConfigureAwait(false);
         }
+        catch (Exception e) when (Denied(e))
+        {
+            throw WritesDenied(string.Join('.', ns.Append(table)), e);
+        }
         finally
         {
             files?.Dispose();
@@ -546,14 +522,8 @@ public sealed class IcebergRestCatalogHandle : IDisposable
     {
         try
         {
-            IcebergRestTable loaded = await _client.LoadTableAsync(ns, table, async, cancellationToken).ConfigureAwait(false);
-            using IcebergTableFiles t = await FilesAsync(ns, table, loaded, cloud, async, cancellationToken).ConfigureAwait(false);
-            using var target = new RestTarget(_client, ns, table, loaded);
-            return await IcebergMaintenance.RewriteDataFilesAsync(t, target, where, zOrderBy, async, cancellationToken).ConfigureAwait(false);
-        }
-        catch (Exception e) when (Denied(e))
-        {
-            throw WritesDenied(ns, table, e);
+            return await OnTableAsync(ns, table, cloud, (t, target) =>
+                IcebergMaintenance.RewriteDataFilesAsync(t, target, where, zOrderBy, async, cancellationToken), async, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -578,17 +548,8 @@ public sealed class IcebergRestCatalogHandle : IDisposable
         CancellationToken cancellationToken)
     {
         if (wapId is not null) ArgumentException.ThrowIfNullOrWhiteSpace(wapId, nameof(wapId));
-        try
-        {
-            IcebergRestTable loaded = await _client.LoadTableAsync(ns, table, async, cancellationToken).ConfigureAwait(false);
-            using IcebergTableFiles t = await FilesAsync(ns, table, loaded, cloud, async, cancellationToken).ConfigureAwait(false);
-            using var target = new RestTarget(_client, ns, table, loaded);
-            return await IcebergMaintenance.CherryPickAsync(t, target, snapshotId, wapId, async, cancellationToken).ConfigureAwait(false);
-        }
-        catch (Exception e) when (Denied(e))
-        {
-            throw WritesDenied(ns, table, e);
-        }
+        return await OnTableAsync(ns, table, cloud, (t, target) => IcebergMaintenance.CherryPickAsync(t, target, snapshotId, wapId, async, cancellationToken),
+            async, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -603,20 +564,8 @@ public sealed class IcebergRestCatalogHandle : IDisposable
 
     /// <inheritdoc cref="RewriteManifestsAsync"/>
     /// <returns>The snapshot committed, or null (for tests).</returns>
-    internal async ValueTask<Snapshot?> ManifestsRewrittenAsync(string[] ns, string table, CloudArgs? cloud, bool async, CancellationToken cancellationToken)
-    {
-        try
-        {
-            IcebergRestTable loaded = await _client.LoadTableAsync(ns, table, async, cancellationToken).ConfigureAwait(false);
-            using IcebergTableFiles t = await FilesAsync(ns, table, loaded, cloud, async, cancellationToken).ConfigureAwait(false);
-            using var target = new RestTarget(_client, ns, table, loaded);
-            return await IcebergMaintenance.RewriteManifestsAsync(t, target, async, cancellationToken).ConfigureAwait(false);
-        }
-        catch (Exception e) when (Denied(e))
-        {
-            throw WritesDenied(ns, table, e);
-        }
-    }
+    internal ValueTask<Snapshot?> ManifestsRewrittenAsync(string[] ns, string table, CloudArgs? cloud, bool async, CancellationToken cancellationToken) =>
+        OnTableAsync(ns, table, cloud, (t, target) => IcebergMaintenance.RewriteManifestsAsync(t, target, async, cancellationToken), async, cancellationToken);
 
     /// <summary>
     /// Finds (and with <paramref name="remove"/> deletes) the orphan files of a table of the catalog, as
@@ -632,23 +581,15 @@ public sealed class IcebergRestCatalogHandle : IDisposable
         OrphanFilesOfAgeAsync(ns, table, Kaminari.Seseragi.Lakehouse.Iceberg.Maintenance.OrphanFiles.Checked(olderThan), remove, cloud, async, cancellationToken);
 
     /// <summary>As <see cref="OrphanFilesAsync"/>, files older than <paramref name="age"/>, any age (for tests on stores whose files cannot be made old).</summary>
-    internal async ValueTask<List<string>> OrphanFilesOfAgeAsync(string[] ns, string table, TimeSpan age, bool remove, CloudArgs? cloud, bool async,
-        CancellationToken cancellationToken)
-    {
-        try
+    internal ValueTask<List<string>> OrphanFilesOfAgeAsync(string[] ns, string table, TimeSpan age, bool remove, CloudArgs? cloud, bool async,
+        CancellationToken cancellationToken) =>
+        OnTableAsync(ns, table, cloud, (t, target) =>
         {
-            IcebergRestTable loaded = await _client.LoadTableAsync(ns, table, async, cancellationToken).ConfigureAwait(false);
-            using IcebergTableFiles t = await FilesAsync(ns, table, loaded, cloud, async, cancellationToken).ConfigureAwait(false);
-            string metadataFile = loaded.MetadataLocation ?? throw new IcebergException($"The catalog sent {loaded.Name} without its metadata file.");
-            return await IcebergMaintenance.OrphansAsync(t, loaded.Metadata, loaded.Name, metadataFile, age, remove, async, cancellationToken).ConfigureAwait(false);
-        }
-        catch (Exception e) when (Denied(e))
-        {
-            throw new IcebergException($"The storage refused to list or delete the files of {string.Join('.', ns)}.{table} with the credentials the catalog "
-                                       + $"vended ({e.Message}): removing orphan files lists the table's location and deletes files in it, which those "
-                                       + "credentials do not allow. Ask for the privilege to write the table's data.", e);
-        }
-    }
+            string metadataFile = target.Current.MetadataLocation ?? throw new IcebergException($"The catalog sent {target.Name} without its metadata file.");
+            return IcebergMaintenance.OrphansAsync(t, target.Metadata, target.Name, metadataFile, age, remove, async, cancellationToken);
+        }, async, cancellationToken, denied: static (name, e) => new IcebergException(
+            $"The storage refused to list or delete the files of {name} with the credentials the catalog vended ({e.Message}): removing orphan files lists "
+            + "the table's location and deletes files in it, which those credentials do not allow. Ask for the privilege to write the table's data.", e));
 
     /// <summary>The snapshots of a table of the catalog, as <see cref="IcebergKernelDetail.Snapshots(string, CloudArgs?)"/> lists them.</summary>
     /// <exception cref="IcebergTableNotFoundException">The catalog has no such table.</exception>
@@ -668,6 +609,27 @@ public sealed class IcebergRestCatalogHandle : IDisposable
     public async ValueTask<DataFrameHandle> HistoryAsync(string[] ns, string table, bool async, CancellationToken cancellationToken) =>
         IcebergKernelDetail.History((await _client.LoadTableAsync(ns, table, async, cancellationToken).ConfigureAwait(false)).Metadata);
 
+    /// <summary>
+    /// Runs an operation on a table of the catalog: loaded, its files opened with the credentials the catalog vended, its
+    /// commits sent through the catalog; a refusal of the storage told as one of the catalog's privileges.
+    /// </summary>
+    /// <param name="denied">The error of a refused request, from the table's name and the refusal; null: that of writes (<see cref="WritesDenied"/>).</param>
+    private async ValueTask<T> OnTableAsync<T>(string[] ns, string table, CloudArgs? cloud, Func<IcebergTableFiles, RestTarget, ValueTask<T>> operation, bool async,
+        CancellationToken cancellationToken, Func<string, Exception, IcebergException>? denied = null)
+    {
+        try
+        {
+            IcebergRestTable loaded = await _client.LoadTableAsync(ns, table, async, cancellationToken).ConfigureAwait(false);
+            using IcebergTableFiles t = await FilesAsync(ns, table, loaded, cloud, async, cancellationToken).ConfigureAwait(false);
+            using var target = new RestTarget(_client, ns, table, loaded);
+            return await operation(t, target).ConfigureAwait(false);
+        }
+        catch (Exception e) when (Denied(e))
+        {
+            throw (denied ?? WritesDenied)(string.Join('.', ns.Append(table)), e);
+        }
+    }
+
     /// <summary>Whether storage refused a write (HTTP 403): the credentials the catalog vended do not allow it.</summary>
     private static bool Denied(Exception e)
     {
@@ -678,8 +640,8 @@ public sealed class IcebergRestCatalogHandle : IDisposable
         return false;
     }
 
-    private static IcebergException WritesDenied(string[] ns, string table, Exception e) =>
-        new($"The storage refused to write the files of {string.Join('.', ns)}.{table} with the credentials the catalog vended ({e.Message}): the "
+    private static IcebergException WritesDenied(string table, Exception e) =>
+        new($"The storage refused to write the files of {table} with the credentials the catalog vended ({e.Message}): the "
             + "catalog lets this principal read the table but not write it. Ask for the privilege to write its data (Apache Polaris: "
             + "TABLE_WRITE_DATA, on the table, its namespace or the catalog).", e);
 

@@ -3,11 +3,13 @@ using System.Text;
 using Kaminari.Sazanami.Network;
 using Kaminari.Seseragi.Lakehouse.Catalog;
 using Kaminari.Seseragi.Lakehouse.Catalog.IcebergRest;
+using Kaminari.Seseragi.Lakehouse.Iceberg;
 using Kaminari.Seseragi.Lakehouse.Storage;
 using Polars.NET.Core.Delta;
 using Polars.NET.Core.Enums;
 using Polars.NET.Core.Iceberg;
 using Polars.NET.Core.Storage;
+using Polars.TestSupport;
 
 namespace Polars.CSharp.Tests;
 
@@ -143,6 +145,21 @@ public class IcebergRestOptionsTests
         Assert.Contains("is closed, so the table's credentials cannot be renewed",
             Assert.Throws<ObjectDisposedException>(() => handle.Renew(["sales"], "orders", Chosen, "sales.orders")).Message);
         Assert.Equal(asked, server.Paths.Count);
+    }
+
+    [Fact]
+    public async Task A_change_whose_empty_snapshot_the_storage_refuses_says_what_privilege_is_missing()
+    {
+        using var s3 = new FakeHttpServer(_ => (403, "<Error><Code>AccessDenied</Code></Error>"));
+        string config = $$"""{"s3.endpoint": "{{s3.Url}}", "s3.region": "us-east-1", "s3.path-style-access": "true", "s3.access-key-id": "a", "s3.secret-access-key": "k"}""";
+        var (handle, _) = Catalog(Plain, $$"""{"metadata": {{Metadata}}, "config": {{config}}}""");
+
+        // A branch on a table without a snapshot: an empty one is written for it.
+        var refused = await Assert.ThrowsAsync<IcebergException>(() =>
+            handle.AlteredAsync(["sales"], "orders", [IcebergAlter.CreateBranch("b", null, null, null, null, false)], async: true, default).AsTask());
+
+        Assert.Contains("refused to write the files of sales.orders", refused.Message);
+        Assert.Contains("lets this principal read the table but not write it", refused.Message);
     }
 
     [Fact]
