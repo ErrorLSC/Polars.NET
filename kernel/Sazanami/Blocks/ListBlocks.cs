@@ -437,23 +437,33 @@ internal static unsafe partial class ListBlocks
     }
 
     /// <summary>
-    /// The strings of each list one behind another with <paramref name="separator"/> between them, a null item as an empty
-    /// string, or with <paramref name="skipNulls"/> left out with its separator: views, the long ones in the scratch.
+    /// The strings of each list one behind another with the row's of <paramref name="separators"/> (strings or nulls, of any encoding) between them, a null item
+    /// as an empty string, or with <paramref name="skipNulls"/> left out with its separator: views, the long ones in the scratch. Null where the list or the separator is.
     /// </summary>
-    public static ColumnBlock Join(in ColumnBlock lists, ReadOnlySpan<byte> separator, bool skipNulls, ReadOnlySpan<ulong> wanted, BlockScratch scratch)
+    public static ColumnBlock Join(in ColumnBlock lists, in ColumnBlock separators, bool skipNulls, ReadOnlySpan<ulong> wanted, BlockScratch scratch)
     {
         int length = lists.Length;
-        if (lists.Storage == StorageType.Null) return ColumnBlock.Nulls(length);
-        ColumnBlock items = lists.Items;
+        if (lists.Storage == StorageType.Null || separators.Storage == StorageType.Null) return ColumnBlock.Nulls(length);
+        ColumnBlock items = lists.Items, between = separators.Encoding == BlockEncoding.Dictionary ? BlockKernels.Flatten(separators, separators.Storage, scratch) : separators;
+        int step = between.Encoding == BlockEncoding.Constant ? 0 : 1;
+        // (A separator that is null for every row, or for some.)
+        if (step == 0 && length > 0 && !IsValid(between, 0)) return ColumnBlock.Nulls(length);
+        ulong* joins = lists.Valid;
+        if (step == 1 && between.Valid != null)
+        {
+            Span<ulong> both = scratch.RentMask(length);
+            for (int w = 0; w < both.Length; w++) both[w] = between.Valid[w] & (lists.Valid == null ? ulong.MaxValue : lists.Valid[w]);
+            fixed (ulong* bits = both) joins = bits; // scratch: native memory, whose address holds
+        }
         if (items.Storage is not (StorageType.Null or StorageType.Views or StorageType.Offsets)) throw new ArgumentException($"Items of {items.Storage} joined as strings.");
         int* offsets = (int*)lists.Values;
         int first = length == 0 ? 0 : offsets[0];
         long bytes = 0;
         for (int i = 0; i < length; i++)
         {
-            if (!Has(wanted, i) || !IsValid(lists, i)) continue;
+            if (!Has(wanted, i) || !IsSet(joins, i)) continue;
             int from = offsets[i] - first, end = offsets[i + 1] - first;
-            bytes += (long)Math.Max(0, end - from - 1) * separator.Length;
+            if (end - from > 1) bytes += (long)(end - from - 1) * between.Bytes(i * step).Length;
             for (int k = from; k < end; k++)
             {
                 if (IsValid(items, k)) bytes += items.Bytes(k).Length;
@@ -467,8 +477,9 @@ internal static unsafe partial class ListBlocks
         {
             int start = written;
             bool joined = false;
-            if (Has(wanted, i) && IsValid(lists, i))
+            if (Has(wanted, i) && IsSet(joins, i))
             {
+                ReadOnlySpan<byte> separator = between.Bytes(i * step);
                 for (int k = offsets[i] - first, end = offsets[i + 1] - first, from = k; k < end; k++)
                 {
                     bool valid = IsValid(items, k);
@@ -489,11 +500,13 @@ internal static unsafe partial class ListBlocks
             }
             views[i] = NativeBinaryViewBuilder.View(new ReadOnlySpan<byte>(text + start, written - start), 0, start);
         }
-        ColumnBlock result = ColumnBlock.Flat(StorageType.Views, views, lists.Valid, length);
+        ColumnBlock result = ColumnBlock.Flat(StorageType.Views, views, joins, length);
         result.Buffers = scratch.RentPointer<BytesBuffer>(1);
         *result.Buffers = new(text, written);
         result.BufferCount = 1;
         return result;
+
+        static bool IsSet(ulong* valid, int row) => valid == null || (valid[row >> 6] >> (row & 63) & 1) != 0;
     }
 
     /// <summary>

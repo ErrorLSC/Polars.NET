@@ -1025,6 +1025,7 @@ internal static class PolarsScalarLowerer
             case (ScalarFunction.ListMode { greatest: var greatest }, [var a]):
                 return PolarsWrapper.ListGet(PolarsWrapper.ListSort(PolarsWrapper.ListEval(PolarsWrapper.ListDropNulls(L(a)), PolarsWrapper.Mode(PolarsWrapper.Col(""))), descending: greatest, nullsLast: true, maintainOrder: false), PolarsWrapper.Lit(0), nullOnOob: true);
             case ({ IsListUniqueBy: true }, _): throw new NotSupportedException("The items of a list whose keys differ (list_unique_by) are not supported by the Polars engine.");
+            case ({ IsListGroupBy: true }, _): throw new NotSupportedException("The items of a list by their keys (list_group_by) are not supported by the Polars engine.");
             case ({ IsListPosition: true }, _): throw new NotSupportedException("The place of an item in a list (list_position) is not supported by the Polars engine.");
             // (A null list has no items, and one without items none.)
             case ({ IsListFlatten: true }, [var a]): return PolarsWrapper.ListEval(L(a), PolarsWrapper.Explode(PolarsWrapper.Col(""), emptyAsNull: false, keepNulls: false));

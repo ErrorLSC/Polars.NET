@@ -356,7 +356,7 @@ module internal EnumResolution =
         | ScalarFunction.VectorDistance _ -> 2
         | ScalarFunction.ListLen | ScalarFunction.ListSum | ScalarFunction.ListMean | ScalarFunction.ListMin | ScalarFunction.ListMax
         | ScalarFunction.ListContains _ | ScalarFunction.ListJoin _ | ScalarFunction.ListGet | ScalarFunction.ListHead | ScalarFunction.ListTail
-        | ScalarFunction.ListSlice | ScalarFunction.ListReverse | ScalarFunction.ListSort | ScalarFunction.ListUnique | ScalarFunction.ListUniqueBy | ScalarFunction.ListElements
+        | ScalarFunction.ListSlice | ScalarFunction.ListReverse | ScalarFunction.ListSort | ScalarFunction.ListUnique | ScalarFunction.ListUniqueBy | ScalarFunction.ListGroupBy | ScalarFunction.ListElements
         | ScalarFunction.ListNumbers | ScalarFunction.ListMode _ | ScalarFunction.ListFlatten | ScalarFunction.ListPosition | ScalarFunction.ListEval | ScalarFunction.ListFilter | ScalarFunction.ListAny | ScalarFunction.ListAll -> 1
         | _ -> 0
 
@@ -378,9 +378,23 @@ module internal EnumResolution =
         | Some item -> LogicalType.ListOf(asListOf item)
         | None -> t
 
+    /// The columns what is worked out for each item of a list reads: the item, and those of around it.
+    let private ofElement (item: LogicalType) (schema: LogicalSchema) : LogicalSchema =
+        let around = schema.Fields |> List.map (fun f -> match f.Name with ScalarExprOps.Element out -> { f with Name = ScalarExprOps.elementName (out + 1) } | _ -> f)
+        { schema with Fields = { Name = ScalarExprOps.elementName 0; DataType = item; Nullable = true } :: around }
+
     /// The type of a value as its parts have it: a list some items are taken from has that list's, one written out its
     /// items' (what the functions say is unknown, or the scale of System.Decimal, not the columns').
-    let rec private typeWithin (typeOf: ScalarExpr -> LogicalType) (value: ScalarExpr) : LogicalType =
+    let rec private typeWithin (schema: LogicalSchema) (typeOf: ScalarExpr -> LogicalType) (value: ScalarExpr) : LogicalType =
+        let within = typeWithin schema typeOf
+        // (What the functions of LINQ's operators over lists make has no type of its own there. Not for a backend that calls back: its results are as they were.)
+        let isUntold = function LogicalType.Unknown | LogicalType.ListOf LogicalType.Unknown -> CompilationScope.TryCurrent |> Option.exists (fun scope -> not scope.Backend.CallsBack) | _ -> false
+        let itemOf (list: ScalarExpr) = LogicalTypes.tryItem (within list) |> Option.defaultValue LogicalType.Unknown
+        let named (fields: ScalarExpr list) (typeOf: ScalarExpr -> LogicalType) =
+            LogicalType.StructOf [ for field in fields do
+                                       match field with
+                                       | ScalarExpr.Alias(part, name) -> name, typeOf part
+                                       | _ -> () ]
         match value with
         | ScalarExpr.Function(taken, list :: _, _) when
             (match taken with
@@ -388,25 +402,45 @@ module internal EnumResolution =
              | ScalarFunction.ListReverse | ScalarFunction.ListSort | ScalarFunction.ListUnique | ScalarFunction.ListUniqueBy -> true
              | _ -> false)
             ->
-            typeWithin typeOf list
+            within list
         | ScalarExpr.Function(ScalarFunction.ListOf, items, t) ->
             items
             |> List.choose (function
                 | ScalarExpr.Literal(LiteralValue.Null _ | LiteralValue.EmptyList _) -> None
-                | item -> Some(typeWithin typeOf item))
+                | item -> Some(within item))
             |> function [] -> t | held -> LogicalType.ListOf(List.reduce SchemaInference.wider held)
+        | ScalarExpr.Function(fn, args, returned) when isUntold returned ->
+            match fn, args with
+            | ScalarFunction.ListEval, [ list; body ] ->
+                match itemOf list with
+                | LogicalType.Unknown -> LogicalTypes.ListOfUnknown
+                | item ->
+                    let inner = ofElement item schema
+                    LogicalType.ListOf(typeWithin inner (SchemaInference.inferScalarTypeKnown (ref null) inner) body)
+            | ScalarFunction.ListGet, list :: _ -> itemOf list
+            | ScalarFunction.ListFlatten, [ lists ] -> itemOf lists
+            | ScalarFunction.ListConcat, first :: _ -> within first
+            | ScalarFunction.ListGroupBy, list :: _ -> LogicalType.ListOf(within list)
+            | ScalarFunction.ListNumbers, _ -> LogicalType.ListOf LogicalTypes.Int64
+            | ScalarFunction.ListZip _, lists -> LogicalType.ListOf(named lists itemOf)
+            | ScalarFunction.AsStruct, fields when fields |> List.forall _.IsAlias -> named fields within
+            | ScalarFunction.StructFieldByName, [ whole; ScalarExpr.Literal(LiteralValue.String name) ] ->
+                match within whole with
+                | LogicalType.StructOf fields -> fields |> List.tryFind (fst >> (=) name) |> Option.map snd |> Option.defaultValue LogicalType.Unknown
+                | _ -> asListOf (typeOf value)
+            | _ -> asListOf (typeOf value)
         | _ -> asListOf (typeOf value)
 
     /// The type of what the body of a function of a list's items reads: an item, or that beside the state of a fold.
-    let private elementWithin (typeOf: ScalarExpr -> LogicalType) (fn: ScalarFunction) (list: ScalarExpr) : LogicalType option =
+    let private elementWithin (schema: LogicalSchema) (typeOf: ScalarExpr -> LogicalType) (fn: ScalarFunction) (list: ScalarExpr) : LogicalType option =
         match fn, list with
         | ScalarFunction.ListFold, ScalarExpr.Function(ScalarFunction.AsStruct, ScalarExpr.Alias(items, _) :: first, _) ->
-            LogicalTypes.tryItem (typeWithin typeOf items)
+            LogicalTypes.tryItem (typeWithin schema typeOf items)
             |> Option.map (fun item ->
                 let state = match first with [ ScalarExpr.Alias(state, _) ] -> typeOf state | _ -> item
                 LogicalType.StructOf [ ScalarExprOps.FoldItem, item; ScalarExprOps.FoldState, state; ScalarExprOps.FoldNumber, LogicalTypes.Int64 ])
         | ScalarFunction.ListFold, _ -> None
-        | _ -> LogicalTypes.tryItem (typeWithin typeOf list)
+        | _ -> LogicalTypes.tryItem (typeWithin schema typeOf list)
 
     /// `value`, of type `t`, as `widened` makes it: the items of a list each, those of a list of lists in turn.
     let rec private widenedWithin (typeOf: ScalarExpr -> LogicalType) (scale: int) (t: LogicalType) (value: ScalarExpr) : ScalarExpr =
@@ -698,7 +732,7 @@ module internal EnumResolution =
         | ScalarExpr.Function(ScalarFunction.ListOf, items, t) ->
             let items' = items |> List.map resolve
             let holdsNone = function ScalarExpr.Literal(LiteralValue.Null _ | LiteralValue.EmptyList _) -> true | _ -> false
-            let held = items' |> List.map (fun item -> if holdsNone item then None else scaleWithin (typeWithin typeOf item))
+            let held = items' |> List.map (fun item -> if holdsNone item then None else scaleWithin (typeWithin schema typeOf item))
             match List.choose id held with
             | [] ->
                 // (Beside values of a scale not known here a null says none, not System.Decimal's.)
@@ -716,15 +750,15 @@ module internal EnumResolution =
                     | ScalarExpr.Literal(LiteralValue.Null none), _ -> ScalarExpr.Literal(LiteralValue.Null(withScale scale none))
                     | ScalarExpr.Literal(LiteralValue.EmptyList none), _ -> ScalarExpr.Literal(LiteralValue.EmptyList(withScale scale none))
                     | _, Some s when s = scale -> item
-                    | _ -> widenedWithin digitsOf scale (typeWithin typeOf item) item
+                    | _ -> widenedWithin digitsOf scale (typeWithin schema typeOf item) item
                 ScalarExpr.Function(ScalarFunction.ListOf, List.map2 widen items' held, t)
         // Two lists put together whose decimals are of two scales: those of fewer places widened to the others', as above.
         | ScalarExpr.Function((ScalarFunction.ListIntersection | ScalarFunction.ListUnion | ScalarFunction.ListDifference | ScalarFunction.ListConcat) as fn, [ one; other ], t) when
-            (match scaleWithin (typeWithin typeOf (resolve one)), scaleWithin (typeWithin typeOf (resolve other)) with
+            (match scaleWithin (typeWithin schema typeOf (resolve one)), scaleWithin (typeWithin schema typeOf (resolve other)) with
              | Some a, Some b -> a <> b
              | _ -> false)
             ->
-            let lists = [ one; other ] |> List.map (fun list -> let list = listOfAnySize typeOf (resolve list) in list, typeWithin typeOf list)
+            let lists = [ one; other ] |> List.map (fun list -> let list = listOfAnySize typeOf (resolve list) in list, typeWithin schema typeOf list)
             let scale = lists |> List.choose (snd >> scaleWithin) |> List.max
             ScalarExpr.Function(fn, [ for list, held in lists -> if scaleWithin held = Some scale then list else widenedWithin digitsOf scale held list ], t)
         | ScalarExpr.Function(ScalarFunction.DecimalQuotient, [ dividend; divisor ], _) ->
@@ -740,10 +774,9 @@ module internal EnumResolution =
         // A checked sum resolved before (a plan resolved again under a scalar terminal).
         | ScalarExpr.Function(ScalarFunction.AssertCount check, _, _) when check.TooMany = overflow -> expr
         // What is worked out for each item of a list reads it by a type of its own.
-        | ScalarExpr.Function(fn, list :: bodies, t) when ScalarExprOps.hasElementLambda fn && (elementWithin typeOf fn list |> Option.exists ((<>) LogicalType.Unknown)) ->
-            let item = (elementWithin typeOf fn list).Value
-            let around = schema.Fields |> List.map (fun f -> match f.Name with ScalarExprOps.Element out -> { f with Name = ScalarExprOps.elementName (out + 1) } | _ -> f)
-            let within = { schema with Fields = { Name = ScalarExprOps.elementName 0; DataType = item; Nullable = true } :: around }
+        | ScalarExpr.Function(fn, list :: bodies, t) when ScalarExprOps.hasElementLambda fn && (elementWithin schema typeOf fn list |> Option.exists ((<>) LogicalType.Unknown)) ->
+            let item = (elementWithin schema typeOf fn list).Value
+            let within = ofElement item schema
             let typeOf' = SchemaInference.inferScalarTypeKnown (ref null) within
             let digitsOf' (e: ScalarExpr) = if ScalarExprOps.readsElement e then typeOf' e else digitsOf e
             let resolveBody = resolveShared (System.Collections.Generic.Dictionary<ScalarExpr, ScalarExpr>(HashIdentity.Reference)) typeOf' digitsOf' within
@@ -751,7 +784,7 @@ module internal EnumResolution =
         // .NET's Average of a list of decimals is a decimal (the frontend says so where the engine's results are .NET's own): the sum
         // over the count of the items that are no null, as of a group's below.
         | ScalarExpr.Function(ScalarFunction.ListMean, [ list ], LogicalType.Arrow(:? Apache.Arrow.Types.Decimal128Type)) ->
-            let list', items = listOfAnySize typeOf (resolve list), typeWithin typeOf list
+            let list', items = listOfAnySize typeOf (resolve list), typeWithin schema typeOf list
             // (What a selector makes of the items has no type here: System.Decimal's places then, to which the sum is brought.)
             let sum = ScalarExpr.Function(ScalarFunction.ListSum, [ list' ], LogicalTypes.decimalOf 38 (scaleWithin items |> Option.defaultValue 18))
             let present = ScalarExpr.Function(ScalarFunction.ListFilter, [ list'; ScalarExpr.Unary(UnaryOp.IsNotNull, ScalarExpr.Column "") ], items)

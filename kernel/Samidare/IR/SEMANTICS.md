@@ -434,7 +434,7 @@ SQL's `list_contains` is false of a list without items, whatever the value, as `
 `ListPosition` compares so too, and gives the number of the first such item, from 1: a null value is found at a null item.
 Where the list has none it is null, as for a null list.
 
-**`ListJoin`** of a null list is null; a null item is the empty string (see Null as the empty string). With its
+**`ListJoin`** of a null list is null, and with a null separator; a null item is the empty string (see Null as the empty string). The separator is a literal or a value of the row (the Polars backend takes a literal alone). With its
 `skipNulls` flag (SQL's `array_to_string` and `string_agg`) a null item is left out, and its separator with it: a list
 without an item that is not null joins to the empty string.
 
@@ -463,6 +463,8 @@ list that is reached has another number of items (`QueryErrorKind.Overflow`), a 
   a null, every NaN and another, -0.0 and 0.0).
 - `ListUniqueBy` takes a list and one of keys, a key for each item, and gives the items whose key no item before has, in their
   order; keys are equal as the items of `ListUnique` are.
+- `ListGroupBy` takes a list and one of keys likewise, and gives the items of equal keys together: a list of lists, one for each key, in
+  the order of its first item, its items in the order they had. A null key is a key. A list without items gives one without lists.
 - `ListIntersection`, `ListUnion` and `ListDifference` give the items of the first list that the second holds too, those
   of the first and then those of the second it does not hold, and those of the first the second does not hold: each
   once, in the order of its first place. Null where either list is null.
@@ -485,7 +487,7 @@ SQL's `list_has_any` is whether the `ListIntersection` has an item, `list_has_al
 and `a` has none: a null item is an item, equal to a null one, in both as in `list_intersect` and `list_distinct`.
 `list_append` and `list_prepend` are a `ListConcat` with a list of the one item, null too; of a null list the item alone.
 
-The Polars backend refuses `ListZip`, `ListUniqueBy`, `ListNumbers`, `ListIndices`, `SeriesCount`, `ListPosition` and `MapOfEntries`.
+The Polars backend refuses `ListZip`, `ListUniqueBy`, `ListGroupBy`, `ListNumbers`, `ListIndices`, `SeriesCount`, `ListPosition` and `MapOfEntries`.
 
 Strict materialization then reports a null that reaches a non-nullable member.
 

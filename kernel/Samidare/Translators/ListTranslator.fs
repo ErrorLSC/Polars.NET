@@ -56,7 +56,6 @@ module internal ListTranslator =
         | ListWhile of target: Expression * predicateLambda: LambdaExpression * skipped: bool
         /// `MinBy(key)` and `MaxBy(key)`: the first of the items whose key is the least or the greatest.
         | ListExtremeBy of target: Expression * keyLambda: LambdaExpression * greatest: bool
-        | ListUniqueBy of target: Expression * keyLambda: LambdaExpression
         /// `Zip` of two lists or three, as long as the shortest: tuples of their items, or what a function makes of two.
         | ListZipped of targets: Expression list * selector: LambdaExpression option
 
@@ -448,7 +447,6 @@ module internal ListTranslator =
                 | _ -> None
             | ("TakeWhile" | "SkipWhile"), [ AsLambda lam ] when managedEngine () -> Some(ListWhile(target, lam, (m.Name = "SkipWhile")))
             | ("MinBy" | "MaxBy"), [ AsLambda lam ] when managedEngine () -> Some(ListExtremeBy(target, lam, (m.Name = "MaxBy")))
-            | "DistinctBy", [ AsLambda lam ] when managedEngine () -> Some(ListUniqueBy(target, lam))
             | "Zip", [ second; AsLambda lam ] when managedEngine () -> Some(ListZipped([ target; second ], Some lam))
             | "Zip", ([ _ ] | [ _; _ ]) when managedEngine () -> Some(ListZipped(target :: args, None))
             // With the element's index.
@@ -558,10 +556,39 @@ module internal ListTranslator =
         | :? MethodCallExpression as call when call.Method.DeclaringType = typeof<System.Linq.Enumerable> ->
             match call.Method.Name, call.Arguments.Count with
             | ("First" | "Last"), 2
-            | ("Single" | "SingleOrDefault" | "LongCount" | "TakeWhile" | "SkipWhile" | "MinBy" | "MaxBy" | "DistinctBy" | "Zip"), _ -> true
+            | ("Single" | "SingleOrDefault" | "LongCount" | "TakeWhile" | "SkipWhile" | "MinBy" | "MaxBy" | "Zip"), _ -> true
             | ("Select" | "Where"), 2 -> call.Arguments.[1].Type.GetMethod("Invoke") |> fun invoke -> not (isNull invoke) && invoke.GetParameters().Length = 2
             | _ -> false
         | _ -> false
+
+    /// The type a number or a time the engine makes more of is held as, whatever the columns it is made of are (a decimal's places, a time's unit); None: as it comes.
+    let internal heldAs (t: Type) : LogicalType option =
+        let core = ClrTypeHelper.UnwrapCoreType t
+        if core.IsEnum || core = typeof<string> || core = typeof<char> || core = typeof<bool> || core = typeof<Guid> || not (ClrTypeHelper.IsScalarType t) then None
+        else LogicalTypes.tryOfClrType t
+
+    /// A collection the query has captured (an array, a list, a set; no query, whose rows are of now only): its items.
+    let internal captured (list: Expression) : (Type * System.Collections.IEnumerable) option =
+        let list = unwrapSpanOrArray list
+        match ClrTypeHelper.TryGetEnumerableElementType list.Type with
+        | null -> None
+        | element when ClrTypeHelper.IsScalarType element ->
+            match PartialEvaluator.tryEvaluate list with
+            | Some(:? System.Linq.IQueryable) -> None
+            | Some(:? System.Collections.IEnumerable as items) -> Some(element, items)
+            | _ -> None
+        | _ -> None
+
+    /// A list of the row's; one the query has captured is written out of its items.
+    let internal listOrWritten (eval: ScalarExprEvaluator) (ctx: TranslationContext) (list: Expression) : ScalarExpr option =
+        match captured list with
+        | Some(element, items) -> eval ctx (Expression.NewArrayInit(element, [ for item in items -> Expression.Constant(item, element) :> Expression ]))
+        | None -> eval ctx list |> Option.map (asElements (unwrapSpanOrArray list).Type)
+
+    /// What `body` makes of a value it reads as `Column ""`, and of nothing else: however often it does, the value is written once.
+    let internal once (value: ScalarExpr) (body: ScalarExpr) : ScalarExpr =
+        let only = ScalarExpr.Function(ScalarFunction.ListOf, [ value ], LogicalTypes.ListOfUnknown)
+        ScalarExpr.Function(ScalarFunction.ListGet, [ ScalarExpr.Function(ScalarFunction.ListEval, [ only; body ], LogicalTypes.ListOfUnknown); ScalarExpr.Literal(LiteralValue.Int64 0L) ], LogicalType.Unknown)
 
     let rec internal translateListInvocation
         (eval: ScalarExprEvaluator)
@@ -580,22 +607,7 @@ module internal ListTranslator =
         let elementsOf (target: Expression) = t1 target |> Option.map (asElements (unwrapSpanOrArray target).Type)
         let elementsAnd (target: Expression) (other: Expression) = t2 target other |> Option.map (fun (t, o) -> asElements (unwrapSpanOrArray target).Type t, o)
 
-        // A collection the query has captured (an array, a list, a set; no query, whose rows are of now only): its items.
-        let captured (list: Expression) =
-            let list = unwrapSpanOrArray list
-            match ClrTypeHelper.TryGetEnumerableElementType list.Type with
-            | null -> None
-            | element when ClrTypeHelper.IsScalarType element ->
-                match PartialEvaluator.tryEvaluate list with
-                | Some(:? System.Linq.IQueryable) -> None
-                | Some(:? System.Collections.IEnumerable as items) -> Some(element, items)
-                | _ -> None
-            | _ -> None
-        // A list of the row's; one the query has captured is written out of its items.
-        let listOrWritten (list: Expression) =
-            match captured list with
-            | Some(element, items) -> eval ctx (Expression.NewArrayInit(element, [ for item in items -> Expression.Constant(item, element) :> Expression ]))
-            | None -> elementsOf list
+        let listOrWritten = listOrWritten eval ctx
         let listsAnd (target: Expression) (other: Expression) = Option.map2 (fun t o -> t, o) (listOrWritten target) (listOrWritten other)
         // The items of a list that a captured collection holds (or does not hold), each once: they are looked up in the
         // collection, of which no list is made for each row.
@@ -612,7 +624,7 @@ module internal ListTranslator =
             | ListMax t | ListJoin(t, _) | ListHead(t, _) | ListTail(t, _) | ListSlice(t, _, _) | ListUnique t | ListReverse t
             | ListSort(t, _) | ListSetIntersection(t, _) | ListSetUnion(t, _) | ListSetDifference(t, _) | ListAny(t, _)
             | ListAll(t, _) | ListCount(t, _) | ListSelect(t, _) | ListWhere(t, _) | ListSequenceEqual(t, _) | ListSingle t | ListSingleOr(t, _)
-            | ListWhile(t, _, _) | ListExtremeBy(t, _, _) | ListUniqueBy(t, _) -> t
+            | ListWhile(t, _, _) | ListExtremeBy(t, _, _) -> t
             | ListZipped(targets, _) -> targets.Head
         // Characters the engine keeps as text (`s.Take(2)`): counted by their characters; any other list operation is not one
         // of text, so the expression is left to a callback.
@@ -654,7 +666,11 @@ module internal ListTranslator =
         let itemPart = ScalarExprOps.foldPart ScalarExprOps.FoldItem LogicalType.Unknown
         let numberPart = ScalarExprOps.foldPart ScalarExprOps.FoldNumber LogicalTypes.Int64
         let ofNumbered (lam: LambdaExpression) = ofParts [ itemPart; ScalarExpr.Cast(ScalarExpr.Binary(BinaryOp.Subtract, numberPart, int64 1L), LogicalTypes.Int32, false) ] lam
-        let numbered (list: ScalarExpr) = sideBySide [ ScalarExprOps.FoldItem, list; ScalarExprOps.FoldNumber, ScalarExpr.Function(ScalarFunction.ListNumbers, [ list ], LogicalTypes.ListOfUnknown) ]
+        let numbered (list: ScalarExpr) =
+            let zipped (list: ScalarExpr) = sideBySide [ ScalarExprOps.FoldItem, list; ScalarExprOps.FoldNumber, ScalarExpr.Function(ScalarFunction.ListNumbers, [ list ], LogicalTypes.ListOfUnknown) ]
+            match list with
+            | ScalarExpr.Column _ -> zipped list
+            | _ -> once list (zipped (ScalarExpr.Column ""))
         let ofItem (lam: LambdaExpression) =
             eval (TranslationContext.ListElement(lam.Parameters.[0].Name, ctx)) lam.Body |> Option.filter (LogicalPlanOps.subqueryReadsElement >> not)
         // How many items there are before the first for which `test` of the predicate's answer is not true. A predicate that may fail is asked of no item
@@ -926,10 +942,6 @@ module internal ListTranslator =
             match elementsOf target, eval ctx keys, translateListInvocation eval ctx keys (if greatest then ListMax keys else ListMin keys) with
             | Some list, Some keys, Some extreme ->
                 Some(itemAt list (ScalarExpr.Binary(BinaryOp.Subtract, ScalarExpr.Function(ScalarFunction.ListPosition, [ keys; extreme ], LogicalTypes.Int64), int64 1L)))
-            | _ -> None
-        | ListUniqueBy(target, lam) ->
-            match elementsOf target, eval ctx (keysOf target lam) with
-            | Some list, Some keys -> Some(ScalarExpr.Function(ScalarFunction.ListUniqueBy, [ list; keys ], LogicalTypes.ListOfUnknown))
             | _ -> None
         | ListZipped(targets, selector) ->
             let lists = targets |> List.choose listOrWritten

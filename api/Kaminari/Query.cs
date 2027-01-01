@@ -91,8 +91,8 @@ public sealed class Query<T> : IOrderedQueryable<T>, IRootQuery, IInternalQueryE
             && ClrTypeHelper.TryGetEnumerableElementType(source.Type) is { } rows
             && rows != typeof(T))
             return Refusals.Upcast(typeof(T), rows);
-        // (Groups are elements of their own; a sequence for each row, the matches of a GroupJoin, is read as a list of its rows.)
-        return !QueryCompiler.IsGroupingType(typeof(T)) && !(typeof(T).IsGenericType && typeof(T).GetGenericTypeDefinition() == typeof(IEnumerable<>)) && (typeof(T) == typeof(object) || typeof(T).IsInterface || typeof(T).IsAbstract) ? Refusals.Upcast(typeof(T), null) : null;
+        // (Groups are elements of their own; a sequence for each row, the matches of a GroupJoin or the items of a list in order, is read as a list of its rows.)
+        return !QueryCompiler.IsGroupingType(typeof(T)) && !(typeof(T).IsGenericType && typeof(T).GetGenericTypeDefinition() is var of && (of == typeof(IEnumerable<>) || of == typeof(IOrderedEnumerable<>))) && (typeof(T) == typeof(object) || typeof(T).IsInterface || typeof(T).IsAbstract) ? Refusals.Upcast(typeof(T), null) : null;
     }
 
     // The entities of joins still spread over the plan's columns, packed as the members of the element they are.

@@ -91,6 +91,7 @@
     <Compile Include="Translators/JsonTranslator.fs" />
     <Compile Include="Translators/OperatorAndUdfTranslator.fs" />
     <Compile Include="Translators/FoldTranslator.fs" />
+    <Compile Include="Translators/ListOperators.fs" />
     <Compile Include="Translators/SubqueryTranslator.fs" />
     <Compile Include="Translators/ValueConstruction.fs" />
     <Compile Include="ExprTranslator.fs" />

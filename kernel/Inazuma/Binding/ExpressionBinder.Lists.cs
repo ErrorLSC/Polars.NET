@@ -108,18 +108,18 @@ internal sealed partial class ExpressionBinder
                 if (ItemOf(TypeOf(lists)) is not { } item || StorageTypes.Carried(item) is null || !SameKind(ValueTypes.ValueType(item), TypeOf(value))) return null;
                 return Made(e, Int64Type.Default, [lists, value], target => new ListPositionStep(target, lists, value));
             }
-            case ScalarExpr.Function { func: ScalarFunction.ListJoin { skipNulls: var skipNulls }, args: [var whole, ScalarExpr.Literal { value: LiteralValue.String separator }] }:
+            case ScalarExpr.Function { func: ScalarFunction.ListJoin { skipNulls: var skipNulls }, args: [var whole, var between] }:
             {
-                int lists = Bind(whole, node);
-                if (lists == None) return None;
+                int lists = Bind(whole, node), separators = Bind(between, node);
+                if (lists == None || separators == None) return None;
                 // Whole numbers as their digits, which .NET writes too.
                 if (ItemOf(TypeOf(lists)) is IntegerType)
                 {
                     ScalarExpr digits = ScalarExpr.NewFunction(ScalarFunction.ListEval, ListModule.OfArray([Name(lists), ScalarExpr.NewCast(ScalarExpr.NewColumn(""), LogicalTypes.String, false)]), LogicalTypes.ListOfUnknown);
-                    return Bind(ScalarExpr.NewFunction(ScalarFunction.NewListJoin(skipNulls), ListModule.OfArray([digits, ScalarExpr.NewLiteral(separator)]), LogicalTypes.String), node);
+                    return Bind(ScalarExpr.NewFunction(ScalarFunction.NewListJoin(skipNulls), ListModule.OfArray([digits, between]), LogicalTypes.String), node);
                 }
-                if (ItemOf(TypeOf(lists)) is not (StringType or StringViewType or NullType)) return null;
-                return Made(e, StringViewType.Default, [lists], target => new ListJoinStep(target, lists, System.Text.Encoding.UTF8.GetBytes(separator.Item), skipNulls));
+                if (ItemOf(TypeOf(lists)) is not (StringType or StringViewType or NullType) || TypeOf(separators) is not (StringType or StringViewType or NullType)) return null;
+                return Made(e, StringViewType.Default, [lists, separators], target => new ListJoinStep(target, lists, separators, skipNulls));
             }
             case ScalarExpr.Function { func: ScalarFunction.VectorDistance { metric: var metric }, args: [var one, var other, var guard], returnType: LogicalType.Arrow { arrowType: (FloatType or DoubleType) and var number } } when IsTrue(guard):
                 return number is FloatType ? Vectors<float>(one, other, metric, number) : Vectors<double>(one, other, metric, number);
@@ -202,12 +202,14 @@ internal sealed partial class ExpressionBinder
                 if (ItemOf(TypeOf(lists)) is not { } item || !ListBlocks.HasOrder(StorageTypes.InBlocks(item))) return null;
                 return Made(e, OfAnySize(TypeOf(lists)), [lists], target => new ListSortStep(target, lists, f.func.IsListSort && IsTrue(sorted[1]), f.func.IsListUnique));
             }
-            case ScalarExpr.Function { func.IsListUniqueBy: true, args: [var whole, var by] }:
+            case ScalarExpr.Function { func: { IsListUniqueBy: true } or { IsListGroupBy: true }, args: [var whole, var by] } f:
             {
                 int lists = Bind(whole, node), keys = Bind(by, node);
                 if (lists == None || keys == None) return None;
                 if (ItemOf(TypeOf(lists)) is null || ItemOf(TypeOf(keys)) is not { } key || !ListBlocks.HasOrder(StorageTypes.InBlocks(key))) return null;
-                return Made(e, OfAnySize(TypeOf(lists)), [lists, keys], target => new ListUniqueByStep(target, lists, keys));
+                IArrowType some = OfAnySize(TypeOf(lists));
+                return f.func.IsListUniqueBy ? Made(e, some, [lists, keys], target => new ListUniqueByStep(target, lists, keys))
+                    : Made(e, new ListType(new Field("item", some, true)), [lists, keys], target => new ListGroupByStep(target, lists, keys));
             }
             case ScalarExpr.Function { func: { IsListIntersection: true } or { IsListUnion: true } or { IsListDifference: true }, args: [var one, var other] } f:
             {

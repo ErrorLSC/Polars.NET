@@ -123,25 +123,27 @@ public sealed class ListItemTests
 
     internal static int Tenth(int i) => 10 / i;
 
-    private static void Same<T>(Expression<Func<Held, T>> of, Held[]? rows = null)
+    private static void Same<T>(Expression<Func<Held, T>> of, Held[]? rows = null) => Same(rows ?? s_rows, of);
+
+    /// <summary>Each row's value is LINQ to Objects', and null where that throws for the row.</summary>
+    internal static void Same<TRow, T>(TRow[] rows, Expression<Func<TRow, T>> of)
     {
-        rows ??= s_rows;
-        Func<Held, T> expected = of.Compile();
+        Func<TRow, T> expected = of.Compile();
         // (A row at a time: one .NET throws for is a null, which a value's type has no place for.)
-        foreach (Held row in rows)
+        foreach (TRow row in rows)
         {
-            Expression<Func<Held, Boxed<T>>> boxed = Expression.Lambda<Func<Held, Boxed<T>>>(Expression.MemberInit(Expression.New(typeof(Boxed<T>)), Expression.Bind(typeof(Boxed<T>).GetProperty("IsNull")!, IsNull(of.Body))), of.Parameters);
+            Expression<Func<TRow, Boxed<T>>> boxed = Expression.Lambda<Func<TRow, Boxed<T>>>(Expression.MemberInit(Expression.New(typeof(Boxed<T>)), Expression.Bind(typeof(Boxed<T>).GetProperty("IsNull")!, IsNull(of.Body))), of.Parameters);
             T value;
             try
             {
                 value = expected(row);
             }
-            catch (Exception e) when (e is InvalidOperationException or NullReferenceException)
+            catch (Exception e) when (e is InvalidOperationException or NullReferenceException or ArgumentException or KeyNotFoundException)
             {
-                Assert.True(((Held[])[row]).AsQuery().Select(boxed).ToList()[0].IsNull, $"{of} of row {row.Id}: .NET throws");
+                Assert.True(((TRow[])[row]).AsQuery().Select(boxed).ToList()[0].IsNull, $"{of} of {row}: .NET throws");
                 continue;
             }
-            Assert.Equal(value, ((Held[])[row]).AsQuery().Select(of).ToList()[0]);
+            Assert.Equal(value, ((TRow[])[row]).AsQuery().Select(of).ToList()[0]);
         }
 
         static Expression IsNull(Expression value)

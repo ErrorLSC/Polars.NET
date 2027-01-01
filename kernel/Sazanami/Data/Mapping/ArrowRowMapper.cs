@@ -545,6 +545,7 @@ public static class ArrowRowMapper<[RowType, DynamicallyAccessedMembers(Dynamica
             return gDef == typeof(List<>) ||
                    gDef == typeof(FSharpList<>) ||
                    gDef == typeof(FSharpSet<>) ||
+                   gDef == typeof(HashSet<>) ||
                    gDef == typeof(IList<>) ||
                    gDef == typeof(ICollection<>) ||
                    gDef == typeof(IReadOnlyList<>) ||

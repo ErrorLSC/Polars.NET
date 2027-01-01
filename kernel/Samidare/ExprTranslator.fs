@@ -39,10 +39,13 @@ module internal ExprTranslator =
             (ClrTypeHelper.IsStructType t || ClrTypeHelper.IsTupleOrAnonymousType t)
             && not (NullSemantics.isFSharpOptional t)
             && not (t.IsGenericType && t.GetGenericTypeDefinition() = typedefof<Nullable<_>>)
-        let isElementObject (e: Expression) =
+        let rec isElementObject (e: Expression) =
             match ExpressionPatterns.unwrap e with
+            // (A member of a member: never a column of the row of that name.)
+            | :? MemberExpression as m when not (isNull m.Expression) && isObject m.Expression.Type -> isElementObject m.Expression
             | :? ParameterExpression as p -> (match ctx with TranslationContext.ListElement(name, _) -> p.Name = name | TranslationContext.Fold _ -> ctx.ContainsParam p.Name | _ -> false)
             | FoldTranslator.FoldInvocation _ -> true
+            | ListOperators.GroupPart ctx _ -> true
             | e -> ListTranslator.isTakenFromList e
         match expr with
         | :? MemberExpression as m when not (isNull m.Expression) && isObject m.Expression.Type && isElementObject m.Expression ->
@@ -126,6 +129,12 @@ module internal ExprTranslator =
             // 1a. A list function over objects written out in place: the function over the values its lambda reads.
             | ObjectListUnfold unfolded -> eval ctx unfolded
             | FoldTranslator.FoldInvocation fold -> FoldTranslator.translate eval ctx fold
+            // An object made of an item of a list; the items of one of its groups by a key, and the key.
+            | FoldTranslator.ObjectOfItem eval ctx made -> Some made
+            | ListOperators.GroupPart ctx part -> Some part
+            // 1a'. LINQ's operators over lists by keys, and those that give a list of lists.
+            | ListOperators.ListOperator operator ->
+                ListOperators.translate eval ctx operator |> Option.orElseWith (fun () -> OperatorAndUdfTranslator.tryTranslateUdfInvocation eval ctx expr)
             // 1b. Row-level List / Array method or property invocations
             | ListInvocation invocation ->
                 match ListTranslator.translateListInvocation eval ctx expr invocation with

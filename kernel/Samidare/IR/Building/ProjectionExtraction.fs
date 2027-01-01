@@ -64,7 +64,11 @@ module internal ProjectionExtraction =
     /// Extracts projection bindings (name * ScalarExpr) from a projection LambdaExpression.
     /// Whole entities among the members (a join scope, or the row parameter itself) become struct columns.
     let extractProjections (ctx: TranslationContext) (plan: LogicalPlan) (body: Expression) : (string * ScalarExpr) list option =
+        // (The groups a GroupBy of a row's list gives are read by the steps behind it alone: rows hold no IGrouping.)
+        let holdsGroups (e: Expression) = ClrTypeHelper.TryGetEnumerableElementType e.Type |> Option.ofObj |> Option.exists ListOperators.isGroup
         match tryExtractMemberBindings (ExpressionPatterns.unwrap body) with
+        | None when holdsGroups body && managedEngine () -> None
+        | Some bindings when managedEngine () && bindings |> List.exists (snd >> holdsGroups) -> None
         | Some bindings ->
             let splitMaxMap =
                 bindings

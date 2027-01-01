@@ -25,12 +25,6 @@ module internal FoldTranslator =
             | _ -> None
         | _ -> None
 
-    /// The type a state of numbers or times is held as, whatever the columns it is made of are (a decimal's places, a time's unit); None: as it comes.
-    let private heldAs (t: Type) : LogicalType option =
-        let core = ClrTypeHelper.UnwrapCoreType t
-        if core.IsEnum || core = typeof<string> || core = typeof<char> || core = typeof<bool> || core = typeof<Guid> || not (ClrTypeHelper.IsScalarType t) then None
-        else LogicalTypes.tryOfClrType t
-
     /// Whether what a constructor is given are the values of its members.
     let private isPlain (made: Expression) =
         match made with
@@ -38,11 +32,11 @@ module internal FoldTranslator =
             ClrTypeHelper.IsTupleOrAnonymousType made.Type || ConstructorMembers.keepsArguments made.Constructor = Some true
         | _ -> true
 
-    /// A state as the engine holds it: a value, or an object of values as a struct of its members, where it is made or read.
-    let rec private stateOf (eval: ScalarExprEvaluator) (ctx: TranslationContext) (e: Expression) : ScalarExpr option =
+    /// A value, `held` in the type a state has or as it comes, or an object of values as a struct of its members, where it is made or read.
+    let rec private madeOf (held: bool) (eval: ScalarExprEvaluator) (ctx: TranslationContext) (e: Expression) : ScalarExpr option =
         if ClrTypeHelper.IsScalarType e.Type then
             let value = eval ctx e
-            match heldAs e.Type with
+            match (if held then heldAs e.Type else None) with
             | Some t -> value |> Option.map (fun value -> ScalarExpr.Cast(value, t, true))
             | None -> value
         elif isListContainer e.Type then
@@ -51,7 +45,7 @@ module internal FoldTranslator =
             let e = ExpressionPatterns.unwrap e
             match e with
             | :? ConditionalExpression as c ->
-                match eval ctx c.Test, stateOf eval ctx c.IfTrue, stateOf eval ctx c.IfFalse with
+                match eval ctx c.Test, madeOf held eval ctx c.IfTrue, madeOf held eval ctx c.IfFalse with
                 | Some test, Some ifTrue, Some ifFalse -> Some(ScalarExpr.Conditional(test, ifTrue, ifFalse))
                 | _ -> None
             | :? ConstantExpression as c when isNull c.Value -> OperatorAndUdfTranslator.storedType e.Type |> Option.map (LiteralValue.Null >> ScalarExpr.Literal)
@@ -66,11 +60,25 @@ module internal FoldTranslator =
                             [ for m in members do
                                   let t = match m with :? PropertyInfo as p -> p.PropertyType | m -> (m :?> FieldInfo).FieldType
                                   let value = match given |> List.tryFind (fun (name, _) -> named name m) with Some(_, value) -> value | None -> Expression.Default t
-                                  stateOf eval ctx value |> Option.map (fun value -> ScalarExpr.Alias(value, m.Name)) ]
+                                  madeOf held eval ctx value |> Option.map (fun value -> ScalarExpr.Alias(value, m.Name)) ]
                         if fields |> List.forall Option.isSome then
-                            Some(ScalarExpr.Function(ScalarFunction.AsStruct, List.choose id fields, OperatorAndUdfTranslator.storedType e.Type |> Option.defaultValue LogicalType.Unknown))
+                            Some(ScalarExpr.Function(ScalarFunction.AsStruct, List.choose id fields, (if held then OperatorAndUdfTranslator.storedType e.Type else None) |> Option.defaultValue LogicalType.Unknown))
                         else None
                 | _, None -> eval ctx e
+
+    /// A state as the engine holds it.
+    let private stateOf (eval: ScalarExprEvaluator) (ctx: TranslationContext) (e: Expression) : ScalarExpr option = madeOf true eval ctx e
+
+    /// An object a function of a list's items makes of an item (`l.Select(v => new { v, x.Id })`): a struct of its members, each as it comes.
+    let (|ObjectOfItem|_|) (eval: ScalarExprEvaluator) (ctx: TranslationContext) (e: Expression) : ScalarExpr option =
+        let rec isMade (e: Expression) =
+            match ExpressionPatterns.unwrap e with
+            | :? ConditionalExpression as c -> isMade c.IfTrue && isMade c.IfFalse
+            | :? ConstantExpression as c -> isNull c.Value
+            | made -> isPlain made && not (isNull (RowLayout.Members made.Type)) && (RowExpressions.tryExtractMemberBindings made).IsSome
+        let isOfItem = match ctx with TranslationContext.ListElement _ | TranslationContext.Fold _ -> managedEngine () | _ -> false
+        if not isOfItem || ClrTypeHelper.IsScalarType e.Type || isListContainer e.Type || isDictionary e.Type || e.NodeType = ExpressionType.Constant || not (isMade e) then None
+        else madeOf false eval ctx e
 
     let translate (eval: ScalarExprEvaluator) (ctx: TranslationContext) (list: Expression, seed: Expression option, step: LambdaExpression, result: LambdaExpression option) : ScalarExpr option =
         let typeOf (t: Type) = heldAs t |> Option.orElseWith (fun () -> LogicalTypes.tryOfClrTypeWithEnums t) |> Option.orElseWith (fun () -> OperatorAndUdfTranslator.storedType t) |> Option.defaultValue LogicalType.Unknown

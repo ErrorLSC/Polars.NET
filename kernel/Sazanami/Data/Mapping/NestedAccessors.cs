@@ -30,6 +30,7 @@ internal sealed unsafe class ListAccessor<[DynamicallyAccessedMembers(Dynamicall
     ITypedAccessor<IEnumerable<TElement>>,
     ITypedAccessor<FSharpList<TElement>>,
     ITypedAccessor<FSharpSet<TElement>>,
+    ITypedAccessor<HashSet<TElement>>,
     ITypedAccessor<IOrderedEnumerable<TElement>>
 {
     private readonly ColumnAccessor _childAccessor;
@@ -188,6 +189,7 @@ internal sealed unsafe class ListAccessor<[DynamicallyAccessedMembers(Dynamicall
     IEnumerable<TElement> ITypedAccessor<IEnumerable<TElement>>.GetTypedValue(int index) => GetTypedValue(index);
     FSharpList<TElement> ITypedAccessor<FSharpList<TElement>>.GetTypedValue(int index) => ListModule.OfArray(GetTypedValue(index));
     FSharpSet<TElement> ITypedAccessor<FSharpSet<TElement>>.GetTypedValue(int index) => SetModule.OfArray(GetTypedValue(index));
+    HashSet<TElement> ITypedAccessor<HashSet<TElement>>.GetTypedValue(int index) => [.. GetTypedValue(index)];
     IOrderedEnumerable<TElement> ITypedAccessor<IOrderedEnumerable<TElement>>.GetTypedValue(int index) => new PresortedOrderedEnumerable<TElement>(GetTypedValue(index));
 
     public override bool Borrows => _childAccessor.Borrows;

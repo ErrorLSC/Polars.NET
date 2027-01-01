@@ -118,12 +118,12 @@ internal sealed class ListModeStep(int target, int lists, IArrowType item, bool 
 }
 
 /// <summary>
-/// The strings of each list joined, <paramref name="separator"/> (UTF-8) between them; a null item an empty string, or
+/// The strings of each list joined, that of the register <paramref name="separators"/> between them; a null item an empty string, or
 /// with <paramref name="skipNulls"/> left out.
 /// </summary>
-internal sealed class ListJoinStep(int target, int lists, byte[] separator, bool skipNulls) : NestedStep1(target, lists)
+internal sealed class ListJoinStep(int target, int lists, int separators, bool skipNulls) : NestedStep2(target, lists, separators)
 {
-    protected override ColumnBlock Make(in ColumnBlock block, ReadOnlySpan<ulong> wanted, BlockScratch scratch) => ListBlocks.Join(block, separator, skipNulls, wanted, scratch);
+    protected override ColumnBlock Make(in ColumnBlock first, in ColumnBlock second, ReadOnlySpan<ulong> wanted, BlockScratch scratch) => ListBlocks.Join(first, second, skipNulls, wanted, scratch);
 }
 
 /// <summary>Whether each list holds the value of a register; <paramref name="nullsEqual"/>: a null is held by a list with a null item.</summary>
@@ -189,6 +189,12 @@ internal sealed class ListSortStep(int target, int lists, bool descending, bool 
 internal sealed class ListUniqueByStep(int target, int lists, int keys) : NestedStep2(target, lists, keys)
 {
     protected override ColumnBlock Make(in ColumnBlock first, in ColumnBlock second, ReadOnlySpan<ulong> wanted, BlockScratch scratch) => ListBlocks.UniqueBy(first, second, wanted, scratch);
+}
+
+/// <summary>The items of each list by their keys, in the list of keys of the same row: a list for each.</summary>
+internal sealed class ListGroupByStep(int target, int lists, int keys) : NestedStep2(target, lists, keys)
+{
+    protected override ColumnBlock Make(in ColumnBlock first, in ColumnBlock second, ReadOnlySpan<ulong> wanted, BlockScratch scratch) => ListBlocks.GroupBy(first, second, wanted, scratch);
 }
 
 /// <summary>The items two lists share, have together, or the first has alone, each once.</summary>

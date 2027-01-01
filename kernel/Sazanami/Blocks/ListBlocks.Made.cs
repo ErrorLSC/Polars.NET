@@ -269,18 +269,67 @@ internal static unsafe partial class ListBlocks
         {
             made[i] = total;
             if (!Has(wanted, i) || !IsValid(lists, i)) continue;
-            int start = offsets[i] - first, count = offsets[i + 1] - offsets[i];
-            if (keys.Storage == StorageType.Null || !IsValid(keys, i) || keyed[i + 1] - keyed[i] != count) throw new ArgumentException($"A list of {count} items with another number of keys.");
-            int startKey = keyed[i] - firstKey;
-            var numbers = new Span<int>(taken + total, count);
-            for (int k = 0; k < count; k++) numbers[k] = startKey + k;
-            if (keys.Items.Storage != StorageType.Null) numbers.Sort(new ByValue(keys.Items, false));
-            int kept = First(keys.Items, numbers);
+            int start = offsets[i] - first;
+            var numbers = new Span<int>(taken + total, offsets[i + 1] - offsets[i]);
+            int startKey = InOrderOfKeys(keys, i, firstKey, numbers), kept = First(keys.Items, numbers);
             for (int k = 0; k < kept; k++) numbers[k] += start - startKey;
             total += kept;
         }
         made[length] = total;
         return Made(lists, made, taken, total, lists.Valid, scratch);
+    }
+
+    /// <summary>
+    /// The items of each list by their keys (<paramref name="keys"/>, as <see cref="UniqueBy"/> has them): for each row a list of lists, one for each key in the
+    /// order of its first item, the items of equal keys in the order they had. Null where the list is null.
+    /// </summary>
+    public static ColumnBlock GroupBy(in ColumnBlock lists, in ColumnBlock keys, ReadOnlySpan<ulong> wanted, BlockScratch scratch)
+    {
+        int length = lists.Length;
+        if (lists.Storage == StorageType.Null) return lists;
+        int* offsets = (int*)lists.Values, keyed = (int*)keys.Values, made = scratch.RentPointer<int>(length + 1);
+        int first = length == 0 ? 0 : offsets[0], firstKey = length == 0 || keys.Storage == StorageType.Null ? 0 : keyed[0], room = Math.Max(1, lists.Items.Length);
+        // (Each is written before it is read.) An item's place: the number of the first item of its key before its own.
+        int* taken = scratch.RentPointer<int>(room), groups = scratch.RentPointer<int>(room + 1);
+        long* places = scratch.RentPointer<long>(room);
+        int total = 0, count = 0;
+        for (int i = 0; i < length; i++)
+        {
+            made[i] = count;
+            if (!Has(wanted, i) || !IsValid(lists, i)) continue;
+            int start = offsets[i] - first;
+            var numbers = new Span<int>(taken + total, offsets[i + 1] - offsets[i]);
+            var placed = new Span<long>(places, numbers.Length);
+            int startKey = InOrderOfKeys(keys, i, firstKey, numbers);
+            for (int k = 0, leads = 0; k < numbers.Length; k++)
+            {
+                if (k > 0 && keys.Items.Storage != StorageType.Null && Compare(keys.Items, numbers[leads], keys.Items, numbers[k]) != 0) leads = k;
+                placed[k] = (long)numbers[leads] << 32 | (uint)numbers[k];
+            }
+            placed.Sort();
+            for (int k = 0; k < placed.Length; k++)
+            {
+                if (k == 0 || placed[k] >> 32 != placed[k - 1] >> 32) groups[count++] = total;
+                taken[total++] = (int)placed[k] - startKey + start;
+            }
+        }
+        made[length] = count;
+        groups[count] = total;
+        ColumnBlock* items = scratch.RentPointer<ColumnBlock>(2);
+        items[0] = BlockKernels.Take(lists.Items, taken, total, nullRows: false, scratch);
+        items[1] = new() { Storage = StorageType.List, Values = groups, Length = count, Entries = items };
+        return new() { Storage = StorageType.List, Values = made, Valid = lists.Valid, Length = length, Entries = items + 1 };
+    }
+
+    // Writes the numbers of the keys of row `row`, one for each of `numbers`, in the order of the rule, equal keys by number. The number of the first.
+    private static int InOrderOfKeys(in ColumnBlock keys, int row, int firstKey, Span<int> numbers)
+    {
+        int* keyed = (int*)keys.Values;
+        if (keys.Storage == StorageType.Null || !IsValid(keys, row) || keyed[row + 1] - keyed[row] != numbers.Length) throw new ArgumentException($"A list of {numbers.Length} items with another number of keys.");
+        int start = keyed[row] - firstKey;
+        for (int k = 0; k < numbers.Length; k++) numbers[k] = start + k;
+        if (keys.Items.Storage != StorageType.Null) numbers.Sort(new ByValue(keys.Items, false));
+        return start;
     }
 
     // Of numbers in the order of their items (equal ones by number), the first of each run of equal items, in the order of the numbers: how many.

@@ -735,7 +735,7 @@ type ScalarFunction =
     | ListMean
     | ListMin
     | ListMax
-    /// Joins a list of strings with a separator. As String.Join, a null element contributes the empty string; with
+    /// Joins a list of strings with a separator, one of the row or a literal (null where it is). As String.Join, a null element contributes the empty string; with
     /// `skipNulls` (SQL's array_to_string and string_agg) it is left out, with its separator.
     | ListJoin of skipNulls: bool
     | ListHead
@@ -745,6 +745,9 @@ type ScalarFunction =
     /// `[list; keys]`, the keys a list as long, a key for each item: the items whose key no item before has, in their order, keys equal as `ListUnique`'s
     /// items are (LINQ's DistinctBy). Null for a null list.
     | ListUniqueBy
+    /// `[list; keys]`, as `ListUniqueBy`: the items of equal keys together, a list for each key, in the order of its first item, the items of each in the
+    /// order they had (LINQ's GroupBy). A list of lists; null for a null list.
+    | ListGroupBy
     | ListReverse
     | ListSort
     | ListIntersection
@@ -1130,6 +1133,7 @@ type ScalarFunction =
         | ScalarFunction.ListSlice -> "list_slice"
         | ScalarFunction.ListUnique -> "list_unique"
         | ScalarFunction.ListUniqueBy -> "list_unique_by"
+        | ScalarFunction.ListGroupBy -> "list_group_by"
         | ScalarFunction.ListReverse -> "list_reverse"
         | ScalarFunction.ListSort -> "list_sort"
         | ScalarFunction.ListIntersection -> "list_intersection"
@@ -1361,6 +1365,7 @@ type ScalarFunction =
         | "list_slice" -> ScalarFunction.ListSlice
         | "list_unique" -> ScalarFunction.ListUnique
         | "list_unique_by" -> ScalarFunction.ListUniqueBy
+        | "list_group_by" -> ScalarFunction.ListGroupBy
         | "list_reverse" -> ScalarFunction.ListReverse
         | "list_sort" -> ScalarFunction.ListSort
         | "list_intersection" -> ScalarFunction.ListIntersection
