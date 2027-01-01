@@ -7,7 +7,7 @@ entries of data files; and the commit that makes them the table's.
 
 | You need | Use |
 |---|---|
-| A new table's schema ids and partition spec | `NewTables.AssignIds`, `NewTables.Spec`; its sort order by `SortOrders.Fields` |
+| A new table's schema ids, partition spec, format version and properties | `NewTables.AssignIds`, `Spec`, `FormatVersion`, `Properties`; its sort order by `SortOrders.New` |
 | A table at a path made, staged or loaded to commit to | `PathTables.Create`, `StageAsync`, `Load`; then a `PathTarget` |
 | Where a new file goes | `TableLocations.DataFile`, `TableLocations.MetadataFile` |
 | The columns a data file holds and the schema it is written by | `WriterSchema.Columns`, `WriterSchema.Of`; for Avro and ORC `IcebergAvroSchema`, `IcebergOrcSchema` too |
@@ -42,7 +42,7 @@ entries of data files; and the commit that makes them the table's.
 | `OrcDataFiles.cs` | `OrcDataFiles`: an entry from an ORC file's statistics. |
 | `PositionDeleteFiles.cs` | `PositionDeleteFiles`, `DeletedRows`: position delete files, and which data file one is of. |
 | `DeletionVectorFiles.cs` | `DeletionVectorFiles`: deletion vectors in Puffin files. |
-| `NewTables.cs` | `NewTables`, `NewPartitionField`: ids and partition spec of a new table; which transforms apply to which types. |
+| `NewTables.cs` | `NewTables`, `NewPartitionField`: ids, partition spec, format version and properties of a new table; whether a table that is there is the one defined; which transforms apply to which types. |
 | `SortOrders.cs` | `SortOrders`, `NewSortField`: sort orders checked, compared, numbered; whether this kernel sorts by one. |
 | `FormatVersionTypes.cs` | `FormatVersionTypes`: types and defaults a format version lacks, refused. |
 | `TableLocations.cs` | `TableLocations`: where new files go, the root of the storage that holds them. |

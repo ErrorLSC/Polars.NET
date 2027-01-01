@@ -231,10 +231,10 @@ public sealed class IcebergRestCatalogHandle : IDisposable
     {
         ArgumentNullException.ThrowIfNull(schema);
         (IcebergSchema draft, _) = NewTables.AssignIds(IcebergWriteColumns.Columns(schema));
-        FormatVersionTypes.Check(draft.Struct, IcebergKernelWrite.NewFormatVersion(properties), $"{string.Join('.', ns)}.{table}");
-        PartitionSpec spec = NewTables.Spec(draft, IcebergKernelWrite.Partitioning(partitionColumns, partitionTransforms, partitionNames));
+        FormatVersionTypes.Check(draft.Struct, NewTables.FormatVersion(properties), $"{string.Join('.', ns)}.{table}");
+        PartitionSpec spec = NewTables.Spec(draft, NewTables.Partitioning(partitionColumns, partitionTransforms, partitionNames));
         SortOrder order = IcebergKernelWrite.NewSortOrder(draft, sortOrder, $"The table {string.Join('.', ns)}.{table} was not created: ");
-        await _client.CreateTableAsync(ns, table, draft, spec, order, IcebergKernelWrite.NewProperties(properties, keepFormatVersion: true), location, stage: false,
+        await _client.CreateTableAsync(ns, table, draft, spec, order, NewTables.Properties(properties, keepFormatVersion: true), location, stage: false,
             async, cancellationToken).ConfigureAwait(false);
     }
 
@@ -289,7 +289,7 @@ public sealed class IcebergRestCatalogHandle : IDisposable
         {
             if (overwriteWhere is not null && mode != IcebergKernelWriteMode.Overwrite)
                 throw new ArgumentException($"overwriteWhere replaces rows: it is given with the save mode Overwrite, not {mode}.", nameof(overwriteWhere));
-            NewPartitionField[] partitioning = IcebergKernelWrite.Partitioning(partitionColumns, partitionTransforms, partitionNames);
+            NewPartitionField[] partitioning = NewTables.Partitioning(partitionColumns, partitionTransforms, partitionNames);
             IcebergRestTable? loaded;
             try
             {
@@ -303,7 +303,7 @@ public sealed class IcebergRestCatalogHandle : IDisposable
             {
                 if (mode == IcebergKernelWriteMode.ErrorIfExists) throw new IcebergException($"The catalog has a table {loaded.Name} already.");
                 if (mode == IcebergKernelWriteMode.Ignore) return;
-                IcebergKernelWrite.CheckDefinition(loaded.Metadata, partitioning, properties, loaded.Name);
+                NewTables.CheckDefinition(loaded.Metadata, partitioning, properties, loaded.Name);
                 Kaminari.Seseragi.Lakehouse.Iceberg.Writing.SnapshotProducer.Head(loaded.Metadata, branch, loaded.Name); // refused before rows are written
                 if (wapId is not null) Kaminari.Seseragi.Lakehouse.Iceberg.Writing.Wap.CheckNew(loaded.Metadata, wapId, loaded.Name);
                 using IcebergTableFiles t = await FilesAsync(ns, table, loaded, cloud, async, cancellationToken).ConfigureAwait(false);
@@ -319,9 +319,9 @@ public sealed class IcebergRestCatalogHandle : IDisposable
             // No table: staged, made by the first commit (rows replaced or not, a new table has only these).
             IcebergSchema draft;
             using (SchemaHandle schema = PolarsWrapper.GetLazySchema(rows)) (draft, _) = NewTables.AssignIds(IcebergWriteColumns.Columns(schema));
-            FormatVersionTypes.Check(draft.Struct, IcebergKernelWrite.NewFormatVersion(properties), $"{string.Join('.', ns)}.{table}");
+            FormatVersionTypes.Check(draft.Struct, NewTables.FormatVersion(properties), $"{string.Join('.', ns)}.{table}");
             IcebergRestTable staged = await _client.CreateTableAsync(ns, table, draft, NewTables.Spec(draft, partitioning), new SortOrder(0, []),
-                IcebergKernelWrite.NewProperties(properties, keepFormatVersion: true), null, stage: true, async, cancellationToken).ConfigureAwait(false);
+                NewTables.Properties(properties, keepFormatVersion: true), null, stage: true, async, cancellationToken).ConfigureAwait(false);
             using IcebergTableFiles files = await FilesAsync(ns, table, staged, cloud, async, cancellationToken).ConfigureAwait(false);
             owned = null;
             if (staged.MetadataLocation is not null)

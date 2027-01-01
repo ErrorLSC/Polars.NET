@@ -41,8 +41,11 @@ internal static class SortOrders
             result[i] = new SortField([source.Id], transform, field.Descending, field.NullsFirst);
         }
         return result;
-
     }
+
+    /// <summary>A new table's sort order of <paramref name="fields"/> (<see cref="Fields"/>): id 1, as Java's library numbers it; unsorted (none): id 0.</summary>
+    public static SortOrder New(IcebergSchema schema, IReadOnlyList<NewSortField> fields, string table) =>
+        fields.Count == 0 ? new SortOrder(0, []) : new SortOrder(1, Fields(schema, fields, table));
 
     /// <summary>The table's default sort order (unsorted when it lists none of that id).</summary>
     public static SortOrder Default(TableMetadata m) => m.SortOrders.FirstOrDefault(o => o.OrderId == m.DefaultSortOrderId) ?? new SortOrder(0, []);

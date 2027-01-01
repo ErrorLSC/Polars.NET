@@ -42,13 +42,6 @@ public enum IcebergKernelWriteMode
 /// </summary>
 public static class IcebergKernelWrite
 {
-    /// <summary>The properties Iceberg keeps for itself (they describe the metadata, not settings of the table).</summary>
-    private static readonly string[] Reserved =
-    [
-        "uuid", "snapshot-count", "current-snapshot-id", "current-snapshot-summary", "current-snapshot-timestamp-ms", "current-schema",
-        "default-partition-spec", "default-sort-order",
-    ];
-
     /// <summary>Creates an empty table of format version 2 (3 with the property <c>format-version</c> 3).</summary>
     /// <param name="location">The table's directory (a local path or a cloud URL).</param>
     /// <param name="schema">Its columns (every one optional, as Iceberg reads Polars' columns).</param>
@@ -76,14 +69,14 @@ public static class IcebergKernelWrite
         ArgumentException.ThrowIfNullOrWhiteSpace(location);
         ArgumentNullException.ThrowIfNull(schema);
         (IcebergSchema table, int lastColumnId) = NewTables.AssignIds(IcebergWriteColumns.Columns(schema));
-        FormatVersionTypes.Check(table.Struct, NewFormatVersion(properties), $"at {location}");
-        PartitionSpec spec = NewTables.Spec(table, Partitioning(partitionColumns, partitionTransforms, partitionNames));
+        FormatVersionTypes.Check(table.Struct, NewTables.FormatVersion(properties), $"at {location}");
+        PartitionSpec spec = NewTables.Spec(table, NewTables.Partitioning(partitionColumns, partitionTransforms, partitionNames));
         SortOrder order = NewSortOrder(table, sortOrder, $"The table at {location} was not created: ");
-        Dictionary<string, string> settings = NewProperties(properties);
+        Dictionary<string, string> settings = NewTables.Properties(properties);
 
         using IcebergTableFiles t = await OpenAsync(location, cloud, async, cancellationToken).ConfigureAwait(false);
         await PathTables.CreateAsync(t.Store, new NewTableMetadata(Guid.NewGuid().ToString(), t.Root, table, lastColumnId, spec, order, settings,
-            DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), NewFormatVersion(properties)), location, async, cancellationToken).ConfigureAwait(false);
+            DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), NewTables.FormatVersion(properties)), location, async, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -140,7 +133,7 @@ public static class IcebergKernelWrite
             ArgumentException.ThrowIfNullOrWhiteSpace(location);
             if (overwriteWhere is not null && mode != IcebergKernelWriteMode.Overwrite)
                 throw new ArgumentException($"overwriteWhere replaces rows: it is given with the save mode Overwrite, not {mode}.", nameof(overwriteWhere));
-            NewPartitionField[] partitioning = Partitioning(partitionColumns, partitionTransforms, partitionNames);
+            NewPartitionField[] partitioning = NewTables.Partitioning(partitionColumns, partitionTransforms, partitionNames);
             string to = Branch(branch);
             CheckWapId(wapId);
             using IcebergTableFiles t = await OpenAsync(location, cloud, async, cancellationToken).ConfigureAwait(false);
@@ -153,7 +146,7 @@ public static class IcebergKernelWrite
                     {
                         if (mode == IcebergKernelWriteMode.ErrorIfExists) throw new IcebergException($"An Iceberg table exists at {location} already.");
                         if (mode == IcebergKernelWriteMode.Ignore) return;
-                        CheckDefinition(table.Metadata, partitioning, properties, location);
+                        NewTables.CheckDefinition(table.Metadata, partitioning, properties, location);
                         SnapshotProducer.Head(table.Metadata, to, $"at {location}"); // a missing branch, or a tag, refused before rows are written
                         if (wapId is not null) Kaminari.Seseragi.Lakehouse.Iceberg.Writing.Wap.CheckNew(table.Metadata, wapId, $"at {location}");
                     }
@@ -166,9 +159,9 @@ public static class IcebergKernelWrite
                         using (SchemaHandle schema = PolarsWrapper.GetLazySchema(rows))
                         {
                             (IcebergSchema columns, int lastColumnId) = NewTables.AssignIds(IcebergWriteColumns.Columns(schema));
-                            FormatVersionTypes.Check(columns.Struct, NewFormatVersion(properties), $"at {location}");
+                            FormatVersionTypes.Check(columns.Struct, NewTables.FormatVersion(properties), $"at {location}");
                             made = new NewTableMetadata(Guid.NewGuid().ToString(), t.Root, columns, lastColumnId, NewTables.Spec(columns, partitioning),
-                                new SortOrder(0, []), NewProperties(properties), DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), NewFormatVersion(properties));
+                                new SortOrder(0, []), NewTables.Properties(properties), DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), NewTables.FormatVersion(properties));
                         }
                         // Staged, made by the commit of the rows (as Spark's CREATE TABLE AS SELECT makes one): a write that
                         // fails leaves no table.
@@ -425,22 +418,6 @@ public static class IcebergKernelWrite
         return WriteEvolution.Edits(m.CurrentSchema, data, table);
     }
 
-    /// <summary>Refuses a definition given for a table that is there and differs from its own.</summary>
-    internal static void CheckDefinition(TableMetadata m, NewPartitionField[] partitioning, IReadOnlyDictionary<string, string>? properties, string location)
-    {
-        if (properties is { Count: > 0 })
-            throw new IcebergException($"Table properties are set when a table is created; the table at {location} is there already.");
-        if (partitioning.Length == 0) return;
-        PartitionSpec asked = NewTables.Spec(m.CurrentSchema, partitioning);
-        PartitionSpec own = m.Spec(m.DefaultSpecId);
-        bool same = asked.Fields.Count == own.Fields.Count && asked.Fields.Zip(own.Fields).All(static p =>
-            p.First.SourceIds.SequenceEqual(p.Second.SourceIds) && p.First.Transform.Kind == p.Second.Transform.Kind
-            && p.First.Transform.Parameter == p.Second.Transform.Parameter && p.First.Name == p.Second.Name);
-        if (!same)
-            throw new IcebergException($"The table at {location} is partitioned by [{string.Join(", ", own.Fields.Select(f => f.Transform.Text + " " + f.Name))}], "
-                                       + "not as the write asks; leave the partitioning out to write into the table as it is.");
-    }
-
     /// <summary>
     /// Writes the rows' data files for the table (aligned to its columns, partitioned by its current spec, sorted by its
     /// order: see <see cref="IcebergSortKeys"/>), their
@@ -618,9 +595,6 @@ public static class IcebergKernelWrite
         };
     }
 
-    /// <summary>The table's storage, its location as the metadata names it (a local table by its full path) and the cloud settings.</summary>
-    /// <summary>The branch a write goes to: <paramref name="branch"/>, <c>main</c> when null.</summary>
-    /// <exception cref="ArgumentException">An empty or blank name.</exception>
     /// <summary>A write-audit-publish id as given: null (none), or a name that is not blank.</summary>
     /// <exception cref="ArgumentException">It is empty or white space.</exception>
     internal static void CheckWapId(string? wapId)
@@ -639,6 +613,8 @@ public static class IcebergKernelWrite
         return wapId;
     }
 
+    /// <summary>The branch a write goes to: <paramref name="branch"/>, <c>main</c> when null.</summary>
+    /// <exception cref="ArgumentException">An empty or blank name.</exception>
     internal static string Branch(string? branch)
     {
         if (branch is null) return "main";
@@ -646,6 +622,7 @@ public static class IcebergKernelWrite
         return branch;
     }
 
+    /// <summary>The table's storage, its location as the metadata names it (a local table by its full path) and the cloud settings.</summary>
     internal static async ValueTask<IcebergTableFiles> OpenAsync(string location, CloudArgs? cloud, bool async, CancellationToken cancellationToken)
     {
         (string root, string? metadataFile) = IcebergKernelScan.Split(location.Trim());
@@ -656,67 +633,7 @@ public static class IcebergKernelWrite
         return new IcebergTableFiles(store, opened, cloud, location);
     }
 
-    /// <summary>A new table's sort order (id 1, as Java's library numbers it; unsorted: id 0) of <paramref name="fields"/> over its schema.</summary>
+    /// <summary>A new table's sort order (<see cref="SortOrders.New"/>) of the fields the APIs give; null or none: unsorted.</summary>
     internal static SortOrder NewSortOrder(IcebergSchema schema, IReadOnlyList<IcebergKernelSortField>? fields, string table) =>
-        fields is null or { Count: 0 } ? new SortOrder(0, []) : new SortOrder(1, SortOrders.Fields(schema, [.. fields.Select(static f => f.ToNew())], table));
-
-    internal static NewPartitionField[] Partitioning(string[]? columns, string[]? transforms, string[]? names)
-    {
-        int count = columns?.Length ?? 0;
-        if ((transforms?.Length ?? 0) != count || (names?.Length ?? 0) != count)
-            throw new ArgumentException("Every partition field needs its column, transform and name.");
-        return [.. Enumerable.Range(0, count).Select(i => new NewPartitionField(columns![i], transforms![i], names![i]))];
-    }
-
-    /// <summary>
-    /// The format version a new table is made in: its <c>format-version</c> property, 2 (the default, as Spark's) or 3
-    /// (row lineage, deletion vectors).
-    /// </summary>
-    /// <exception cref="IcebergException">The property names another version.</exception>
-    internal static int NewFormatVersion(IReadOnlyDictionary<string, string>? given) =>
-        given is not null && given.TryGetValue("format-version", out string? value)
-            ? value.Trim() switch
-            {
-                "2" => 2,
-                "3" => 3,
-                _ => throw new IcebergException($"Tables are created in format version 2 or 3 (format-version '{value}' was asked for): this writer writes those."),
-            }
-            : MetadataJson.FormatVersion;
-
-    /// <summary>
-    /// A new table's properties: the given ones, Parquet compressed with ZSTD unless they say otherwise (as Iceberg's
-    /// Java library sets it for new tables); <c>format-version</c> checked (<see cref="NewFormatVersion"/>) and taken out
-    /// (it is the metadata's own field), unless <paramref name="keepFormatVersion"/> (a catalog takes it from the
-    /// properties, as Java's client sends it).
-    /// </summary>
-    internal static Dictionary<string, string> NewProperties(IReadOnlyDictionary<string, string>? given, bool keepFormatVersion = false)
-    {
-        int formatVersion = NewFormatVersion(given);
-        Dictionary<string, string> properties = new(StringComparer.Ordinal);
-        if (keepFormatVersion && formatVersion != MetadataJson.FormatVersion) properties["format-version"] = formatVersion.ToString(System.Globalization.CultureInfo.InvariantCulture);
-        foreach (var (key, value) in given ?? new Dictionary<string, string>())
-        {
-            if (key == "format-version") continue;
-            if (Reserved.Contains(key)) throw new IcebergException($"The table property '{key}' is reserved: Iceberg sets it from the table's metadata.");
-            properties[key] = value;
-        }
-        properties.TryAdd("write.parquet.compression-codec", "zstd");
-        // A table this writer could not write into is not made: its data and delete file formats and their settings checked now.
-        switch (WriteSettings.DataFormat(properties, "A new table"))
-        {
-            case TableFileFormat.Avro:
-                WriteSettings.AvroCompression(properties);
-                break;
-            case TableFileFormat.Orc:
-                WriteSettings.OrcOptions(properties);
-                break;
-            default:
-                IcebergWriteSettings.WriteOptions(properties);
-                break;
-        }
-        WriteSettings.DeleteFormat(properties, "A new table");
-        return properties;
-    }
-
-
+        SortOrders.New(schema, [.. (fields ?? []).Select(static f => f.ToNew())], table);
 }
