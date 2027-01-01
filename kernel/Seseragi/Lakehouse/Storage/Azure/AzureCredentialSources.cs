@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Globalization;
+using Kaminari.Sazanami.Concurrency;
 using Kaminari.Sazanami.Json;
 using Kaminari.Sazanami.Network;
 using Kaminari.Seseragi.Lakehouse.Storage.Http;
@@ -130,8 +131,11 @@ internal static class AzureCredentialSources
             try
             {
                 using Process process = Process.Start(start) ?? throw new StorageException("The Azure CLI could not be started.");
-                // Both streams are read at once: a process blocked on a full pipe would never exit.
-                Task<string> errorText = process.StandardError.ReadToEndAsync(ct);
+                // Both streams are read at once: a process blocked on a full pipe would never exit. A blocking caller waits for
+                // a thread of its own, not for the pool's.
+                Task<string> errorText = async
+                    ? process.StandardError.ReadToEndAsync(ct)
+                    : DedicatedThreads.Run(process.StandardError.ReadToEnd);
                 if (async)
                 {
                     output = await process.StandardOutput.ReadToEndAsync(ct).ConfigureAwait(false);
