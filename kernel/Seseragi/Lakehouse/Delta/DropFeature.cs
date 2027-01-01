@@ -55,7 +55,6 @@ public static class DropFeature
     /// <summary>How many checkpointed empty commits come before the drop of a reader feature (Spark's barrier).</summary>
     public const int BarrierCheckpoints = 3;
 
-    private const string UnsetOperation = "UNSET TBLPROPERTIES";
     private const string UnbackfillOperation = "ROW TRACKING UNBACKFILL";
 
     /// <summary>
@@ -121,208 +120,334 @@ public static class DropFeature
 
         Snapshot table = await latest(async, cancellationToken).ConfigureAwait(false);
         string feature = Validate(table, featureName, rewriter, truncateHistory);
-        long settled = table.Version;
-        try
+        return await new Drop(fileSystem, latest, feature, rewriter, snapshotAt ?? ((v, a, ct) => Snapshot.LoadAsync(fileSystem, v, a, ct)), afterCommit, table.Version, now, async, cancellationToken)
+            .RunAsync(truncateHistory).ConfigureAwait(false);
+    }
+
+    /// <summary>One drop: the table's storage and how its latest state is loaded, which every step of it needs.</summary>
+    private sealed class Drop(
+        IWritableFileSystem fileSystem, Func<bool, CancellationToken, ValueTask<Snapshot>> latest, string feature, IFeatureRewriter? rewriter,
+        Func<long, bool, CancellationToken, ValueTask<Snapshot>> snapshotAt, Func<long, bool, CancellationToken, ValueTask>? afterCommit, long settled,
+        DateTimeOffset? now, bool async, CancellationToken cancellationToken)
+    {
+        private long _settled = settled;
+
+        public async ValueTask<long> RunAsync(bool truncateHistory)
         {
-            if (truncateHistory)
+            try
             {
-                return feature == TableFeatures.CheckpointProtection
-                    ? await DropCheckpointProtectionAsync(fileSystem, latest, SettleAsync, now, async, cancellationToken).ConfigureAwait(false)
-                    : await DropTruncatingHistoryAsync(fileSystem, latest, feature, rewriter,
-                        snapshotAt ?? ((v, a, ct) => Snapshot.LoadAsync(fileSystem, v, a, ct)), SettleAsync, now, async, cancellationToken).ConfigureAwait(false);
+                return await (!truncateHistory ? DropProtectingHistoryAsync()
+                    : feature == TableFeatures.CheckpointProtection ? DropCheckpointProtectionAsync()
+                    : DropTruncatingHistoryAsync()).ConfigureAwait(false);
             }
-            return await DropProtectingHistoryAsync(fileSystem, latest, feature, rewriter, SettleAsync, now, async, cancellationToken).ConfigureAwait(false);
-        }
-        finally
-        {
-            // What was committed is settled whatever stopped the drop: not cancelled.
-            await SettleAsync(CancellationToken.None).ConfigureAwait(false);
+            finally
+            {
+                // What was committed is settled whatever stopped the drop: not cancelled.
+                await SettleAsync(CancellationToken.None).ConfigureAwait(false);
+            }
         }
 
+        private ValueTask<Snapshot> LatestAsync() => latest(async, cancellationToken);
+
+        private async ValueTask CheckpointAsync() =>
+            await Checkpoints.WriteAsync(fileSystem, await LatestAsync().ConfigureAwait(false), now, async, cancellationToken).ConfigureAwait(false);
+
         // The versions committed since the last call that have no checkpoint go to afterCommit.
-        async ValueTask SettleAsync(CancellationToken ct)
+        private async ValueTask SettleAsync(CancellationToken ct)
         {
             if (afterCommit is null) return;
             long version = (await latest(async, ct).ConfigureAwait(false)).Version;
-            if (version <= settled) return;
+            if (version <= _settled) return;
             HashSet<long> checkpointed = [.. (await LogSegment.ListLogAsync(fileSystem, null, async, ct).ConfigureAwait(false))
-                .Where(f => f.Kind is LogFileKind.ClassicCheckpoint or LogFileKind.MultiPartCheckpoint or LogFileKind.V2Checkpoint && f.Version > settled)
-                .Select(f => f.Version)];
-            for (long v = settled + 1; v <= version; v++)
+                .Where(f => f.IsCheckpoint && f.Version > _settled).Select(f => f.Version)];
+            for (long v = _settled + 1; v <= version; v++)
                 if (!checkpointed.Contains(v)) await afterCommit(v, async, ct).ConfigureAwait(false);
-            settled = version;
+            _settled = version;
         }
-    }
 
-    /// <summary>The drop without history truncation: a reader feature under checkpoint protection.</summary>
-    private static async ValueTask<long> DropProtectingHistoryAsync(
-        IWritableFileSystem fileSystem, Func<bool, CancellationToken, ValueTask<Snapshot>> latest, string feature, IFeatureRewriter? rewriter, Func<CancellationToken, ValueTask> settle, DateTimeOffset? now,
-        bool async, CancellationToken cancellationToken)
-    {
-        Snapshot table;
-        bool protect = TableFeatures.IsReaderWriterFeature(feature);
-
-        // Traces can come back while the drop runs (a writer that read the table before a property was turned off):
-        // the drop commit is then refused and the traces removed again.
-        for (int attempt = 0; attempt < 5; attempt++)
+        /// <summary>Commits the drop as the version after <paramref name="table"/>'s; null where another commit took it.</summary>
+        private async ValueTask<long?> TryCommitAsync(Snapshot table, bool truncateHistory, bool protect)
         {
-            await RemoveTracesAsync(fileSystem, latest, feature, rewriter, now, async, cancellationToken).ConfigureAwait(false);
-            await settle(cancellationToken).ConfigureAwait(false);
-            if (protect)
+            Transaction drop = Transaction.Start(fileSystem, table, Operation)
+                .WithParameter("featureName", feature)
+                .WithParameter("truncateHistory", truncateHistory)
+                .SetProtocol(TableFeatures.WithoutFeature(table.Protocol, feature, protect))
+                .SetMetadata(DroppedMetadata(table.Metadata, feature, protect ? table.Version + 1 : null));
+            if (feature == RowTracking.Feature && table.DomainMetadata.TryGetValue(RowTracking.Domain, out DomainMetadataAction? ids) && !ids.Removed)
+                drop.Add(new DomainMetadataAction { Domain = ids.Domain, Configuration = ids.Configuration, Removed = true });
+            try
             {
-                for (int i = 0; i < BarrierCheckpoints; i++)
+                return await drop.CommitAsync(now, 0, async, cancellationToken).ConfigureAwait(false);
+            }
+            catch (DeltaCommitConflictException)
+            {
+                return null;
+            }
+        }
+
+        private DeltaException KeptCommitting() => new($"The table feature '{feature}' could not be dropped: other writers kept committing.");
+
+        /// <summary>The drop without history truncation: a reader feature under checkpoint protection.</summary>
+        private async ValueTask<long> DropProtectingHistoryAsync()
+        {
+            Snapshot table;
+            bool protect = TableFeatures.IsReaderWriterFeature(feature);
+
+            // Traces can come back while the drop runs (a writer that read the table before a property was turned off):
+            // the drop commit is then refused and the traces removed again.
+            for (int attempt = 0; attempt < 5; attempt++)
+            {
+                await RemoveTracesAsync().ConfigureAwait(false);
+                await SettleAsync(cancellationToken).ConfigureAwait(false);
+                if (protect)
                 {
-                    await Transaction.Start(fileSystem, await latest(async, cancellationToken).ConfigureAwait(false), EmptyCommitOperation).CommitAsync(now, async, cancellationToken).ConfigureAwait(false);
-                    await Checkpoints.WriteAsync(fileSystem, await latest(async, cancellationToken).ConfigureAwait(false), now, async, cancellationToken).ConfigureAwait(false); // a barrier: must exist, so failures are not swallowed
+                    for (int i = 0; i < BarrierCheckpoints; i++) await EmptyCommitWithCheckpointAsync().ConfigureAwait(false); // a barrier: must exist, so failures are not swallowed
+                }
+
+                // The drop commits at exactly the version after the state it checked: its protection boundary is its own
+                // version, and nothing may slip in between the check and the commit.
+                for (int retry = 0; retry < 10; retry++)
+                {
+                    table = await LatestAsync().ConfigureAwait(false);
+                    if (Traces(table, feature) is not null) break; // back to removing them
+                    if (await TryCommitAsync(table, truncateHistory: false, protect).ConfigureAwait(false) is not long version) continue; // check again on the new state
+                    if (protect) await CheckpointAsync().ConfigureAwait(false);
+                    return version;
                 }
             }
+            throw new DeltaException($"The table feature '{feature}' could not be dropped: other writers kept bringing back its traces.");
+        }
 
-            // The drop commits at exactly the version after the state it checked: its protection boundary is its own
-            // version, and nothing may slip in between the check and the commit.
+        /// <summary>
+        /// Spark's drop of a reader feature with history truncation: traces removed; an empty commit with a checkpoint
+        /// (every run, so the history can later be cut at a version without the feature); if traces had to be removed,
+        /// a failure asking to wait for the retention. Otherwise the log is cleaned up with the truncation retention and,
+        /// when no remaining version uses the feature, it leaves the protocol (no checkpoint protection added).
+        /// </summary>
+        private async ValueTask<long> DropTruncatingHistoryAsync()
+        {
+            bool removed = Traces(await LatestAsync().ConfigureAwait(false), feature) is not null;
+            await RemoveTracesAsync().ConfigureAwait(false);
+            await SettleAsync(cancellationToken).ConfigureAwait(false);
+            await EmptyCommitWithCheckpointAsync().ConfigureAwait(false);
+            Snapshot table = await LatestAsync().ConfigureAwait(false);
+            if (removed)
+                throw new DeltaException(
+                    $"Dropping {feature} was partially successful. The feature is now no longer used in the current version of the table. However, " +
+                    "the feature is still present in historical versions of the table, and cannot be dropped from the table protocol until these " +
+                    $"have expired. Wait for the TRUNCATE HISTORY retention period ({LogCleanup.TruncateHistoryRetentionKey} = " +
+                    $"{Retention(table.Metadata)}) to pass and run the drop with truncateHistory again.");
+
             for (int retry = 0; retry < 10; retry++)
             {
-                table = await latest(async, cancellationToken).ConfigureAwait(false);
-                if (Traces(table, feature) is not null) break; // back to removing them
-                Transaction drop = Transaction.Start(fileSystem, table, Operation)
-                    .WithParameter("featureName", feature)
-                    .WithParameter("truncateHistory", false)
-                    .SetProtocol(TableFeatures.WithoutFeature(table.Protocol, feature, protect))
-                    .SetMetadata(DroppedMetadata(table.Metadata, feature, protect ? table.Version + 1 : null));
-                if (feature == RowTracking.Feature && table.DomainMetadata.TryGetValue(RowTracking.Domain, out DomainMetadataAction? ids) && !ids.Removed)
-                    drop.Add(new DomainMetadataAction { Domain = ids.Domain, Configuration = ids.Configuration, Removed = true });
-                long version;
-                try
+                if (Traces(table, feature) is not null)
+                    throw new DeltaException("Cannot drop the feature because a concurrent transaction modified the table. Please try the operation again.");
+                await LogCleanup.TruncateAsync(fileSystem, table, now, async, cancellationToken).ConfigureAwait(false);
+                if (await HistoryUsesAsync(table.Version).ConfigureAwait(false))
+                    throw new DeltaException(
+                        $"Cannot drop {feature} because the Delta log contains historical versions that use the feature. Wait for the TRUNCATE " +
+                        $"HISTORY retention period ({LogCleanup.TruncateHistoryRetentionKey} = {Retention(table.Metadata)}) to pass since the " +
+                        "feature was last active, and run the drop with truncateHistory again.");
+                if (await TryCommitAsync(table, truncateHistory: true, protect: false).ConfigureAwait(false) is long version) return version;
+                table = await LatestAsync().ConfigureAwait(false); // check the new state again
+            }
+            throw KeptCommitting();
+        }
+
+        /// <summary>
+        /// Spark's drop of <c>checkpointProtection</c> (only with history truncation): unless the history before the
+        /// protected version is already gone, an empty commit with a checkpoint and a cleanup with the truncation
+        /// retention, failing when that does not reach the protected version; then the property is unset (committed even
+        /// when absent, as Spark does) and the feature leaves the protocol.
+        /// </summary>
+        private async ValueTask<long> DropCheckpointProtectionAsync()
+        {
+            Snapshot table = await LatestAsync().ConfigureAwait(false);
+            if (!await HistoryBeforeBoundaryTruncatedAsync(table).ConfigureAwait(false))
+            {
+                await EmptyCommitWithCheckpointAsync().ConfigureAwait(false);
+                await LogCleanup.TruncateAsync(fileSystem, await LatestAsync().ConfigureAwait(false), now, async, cancellationToken).ConfigureAwait(false);
+                if (!await HistoryBeforeBoundaryTruncatedAsync(table).ConfigureAwait(false))
+                    throw new DeltaException(
+                        "The operation did not succeed because there are still traces of dropped features in the table history. " +
+                        "CheckpointProtection cannot be dropped until these historical versions have expired: wait for the TRUNCATE HISTORY " +
+                        $"retention period ({LogCleanup.TruncateHistoryRetentionKey} = {Retention(table.Metadata)}) to pass and run the drop again.");
+            }
+            await UnsetAsync(await LatestAsync().ConfigureAwait(false), TableFeatures.RequireCheckpointProtectionBeforeVersionKey).ConfigureAwait(false);
+            await SettleAsync(cancellationToken).ConfigureAwait(false);
+
+            for (int retry = 0; retry < 10; retry++)
+            {
+                table = await LatestAsync().ConfigureAwait(false);
+                if (table.Metadata.Configuration.ContainsKey(TableFeatures.RequireCheckpointProtectionBeforeVersionKey))
+                    throw new DeltaException("Cannot drop the feature because a concurrent transaction modified the table. Please try the operation again.");
+                if (await TryCommitAsync(table, truncateHistory: true, protect: false).ConfigureAwait(false) is long version) return version;
+            }
+            throw KeptCommitting();
+        }
+
+        private async ValueTask EmptyCommitWithCheckpointAsync()
+        {
+            await Transaction.Start(fileSystem, await LatestAsync().ConfigureAwait(false), EmptyCommitOperation).CommitAsync(now, async, cancellationToken).ConfigureAwait(false);
+            await CheckpointAsync().ConfigureAwait(false);
+        }
+
+        /// <summary>
+        /// Whether the history before the version checkpoint protection protects is gone (Spark's
+        /// <c>historyPriorToCheckpointProtectionVersionIsTruncated</c>): the earliest checkpoint the table can be read
+        /// from is at or after it, and no commit before it is left. True when nothing is protected.
+        /// </summary>
+        private async ValueTask<bool> HistoryBeforeBoundaryTruncatedAsync(Snapshot table)
+        {
+            long boundary = TableFeatures.CheckpointProtectionBoundary(table.Protocol, table.Metadata) ?? 0;
+            if (boundary <= 0) return true;
+            List<LogFile> files = await LogSegment.ListLogAsync(fileSystem, null, async, cancellationToken).ConfigureAwait(false);
+            return EarliestReliableCheckpoint(files) is long earliest && earliest >= boundary
+                && !files.Any(f => f.Kind == LogFileKind.Commit && f.Version < boundary);
+        }
+
+        /// <summary>
+        /// Whether any remaining version uses the feature (Spark's <c>historyContainsFeature</c>): the table at the
+        /// earliest version it can be read at (its files, not its tombstones) and every commit left up to
+        /// <paramref name="toVersion"/>.
+        /// </summary>
+        private async ValueTask<bool> HistoryUsesAsync(long toVersion)
+        {
+            List<LogFile> files = await LogSegment.ListLogAsync(fileSystem, null, async, cancellationToken).ConfigureAwait(false);
+            long earliest = EarliestReliableCheckpoint(files) ?? 0;
+            Snapshot first = await snapshotAt(earliest, async, cancellationToken).ConfigureAwait(false);
+            if (Uses(feature, first.Metadata) || first.Files.Any(f => Uses(feature, f))) return true;
+            if (feature == TableFeatures.V2Checkpoint && files.Any(f => f.Kind == LogFileKind.V2Checkpoint && f.Version == earliest)) return true;
+            foreach (LogFile commit in files.Where(f => f.Kind == LogFileKind.Commit && f.Version <= toVersion))
+            {
+                if (await ActionParser.ParseFileAsync(fileSystem, commit.Entry.Path, async, cancellationToken).ConfigureAwait(false) is { } actions && actions.Any(a => Uses(feature, a))) return true;
+            }
+            return false;
+        }
+
+        private async ValueTask RemoveTracesAsync()
+        {
+            Snapshot table = await LatestAsync().ConfigureAwait(false);
+            switch (feature)
+            {
+                case TableFeatures.V2Checkpoint when Traces(table, feature) is not null:
+                    await AlterTable.SetPropertiesAsync(fileSystem, table, new Dictionary<string, string> { [Checkpoints.PolicyKey] = "classic" }, true, now, async, cancellationToken).ConfigureAwait(false);
+                    break;
+
+                case TableFeatures.InCommitTimestamp when Traces(table, feature) is not null:
                 {
-                    version = await drop.CommitAsync(now, 0, async, cancellationToken).ConfigureAwait(false);
+                    // Spark: UNSET the enablement properties, leaving the flag false.
+                    string[] keys = [CommitTimeline.EnablementTimestampKey, CommitTimeline.EnablementVersionKey, CommitTimeline.InCommitTimestampsKey];
+                    string[] present = [.. keys.Where(table.Metadata.Configuration.ContainsKey)];
+                    Dictionary<string, string> configuration = new(table.Metadata.Configuration);
+                    foreach (string key in keys) configuration.Remove(key);
+                    configuration[CommitTimeline.InCommitTimestampsKey] = "false";
+                    await Transaction.Start(fileSystem, table, AlterTable.UnsetPropertiesOperation)
+                        .WithParameter("properties", JsonText.StringArray(present))
+                        .WithParameter("ifExists", true)
+                        .SetMetadata(WithConfiguration(table.Metadata, configuration))
+                        .CommitAsync(now, async, cancellationToken).ConfigureAwait(false);
+                    break;
                 }
-                catch (DeltaCommitConflictException)
+
+                case RowTracking.Feature:
                 {
-                    continue; // another commit took the version: check again on the new state
+                    if (IsTracked(table.Metadata.Configuration))
+                    {
+                        await AlterTable.SetPropertiesAsync(fileSystem, table,
+                            new Dictionary<string, string> { [RowTracking.EnableKey] = "false", [RowTracking.SuspendedKey] = "true" }, true, now, async, cancellationToken).ConfigureAwait(false);
+                        table = await LatestAsync().ConfigureAwait(false);
+                    }
+                    // Files keep their data; the row ids leave the log (Spark's unbackfill), the commit assigning none.
+                    AddAction[] tracked = [.. table.Files.Where(HasRowIds)];
+                    if (tracked.Length > 0)
+                    {
+                        Transaction unbackfill = Transaction.Start(fileSystem, table, UnbackfillOperation).WithParameter("batchId", "0").ReadFiles(tracked);
+                        foreach (AddAction file in tracked) unbackfill.Add(WithoutRowIds(file));
+                        await unbackfill.CommitAsync(now, async, cancellationToken).ConfigureAwait(false);
+                    }
+                    break;
                 }
-                if (protect) await Checkpoints.WriteAsync(fileSystem, await latest(async, cancellationToken).ConfigureAwait(false), now, async, cancellationToken).ConfigureAwait(false);
-                return version;
+
+                case TableFeatures.DeletionVectors:
+                {
+                    if (TableFeatures.IsTrue(table.Metadata.Configuration, TableFeatures.EnableDeletionVectorsKey)) await UnsetAsync(table, TableFeatures.EnableDeletionVectorsKey).ConfigureAwait(false);
+                    await rewriter!.PurgeDeletionVectorsAsync(async, cancellationToken).ConfigureAwait(false);
+                    await TombstonesAsync(await LatestAsync().ConfigureAwait(false)).ConfigureAwait(false);
+                    break;
+                }
+
+                case TableFeatures.TypeWidening or TableFeatures.TypeWideningPreview:
+                {
+                    if (table.Metadata.Configuration.ContainsKey(Schema.SchemaEvolution.EnableTypeWideningKey))
+                        await UnsetAsync(table, Schema.SchemaEvolution.EnableTypeWideningKey).ConfigureAwait(false);
+                    await rewriter!.RewriteWidenedFilesAsync(async, cancellationToken).ConfigureAwait(false);
+                    await RemoveTypeChangesAsync(await LatestAsync().ConfigureAwait(false)).ConfigureAwait(false);
+                    break;
+                }
+
+                case TableFeatures.ColumnMapping when Traces(table, feature) is not null:
+                    await rewriter!.RemoveColumnMappingAsync(async, cancellationToken).ConfigureAwait(false);
+                    break;
             }
         }
-        throw new DeltaException($"The table feature '{feature}' could not be dropped: other writers kept bringing back its traces.");
-    }
 
-    // ------------------------------------------------------------------ TRUNCATE HISTORY
-
-    /// <summary>
-    /// Spark's drop of a reader feature with history truncation: traces removed; an empty commit with a checkpoint
-    /// (every run, so the history can later be cut at a version without the feature); if traces had to be removed,
-    /// a failure asking to wait for the retention. Otherwise the log is cleaned up with the truncation retention and,
-    /// when no remaining version uses the feature, it leaves the protocol (no checkpoint protection added).
-    /// </summary>
-    private static async ValueTask<long> DropTruncatingHistoryAsync(
-        IWritableFileSystem fileSystem, Func<bool, CancellationToken, ValueTask<Snapshot>> latest, string feature, IFeatureRewriter? rewriter,
-        Func<long, bool, CancellationToken, ValueTask<Snapshot>> snapshotAt, Func<CancellationToken, ValueTask> settle, DateTimeOffset? now, bool async, CancellationToken cancellationToken)
-    {
-        bool removed = Traces(await latest(async, cancellationToken).ConfigureAwait(false), feature) is not null;
-        await RemoveTracesAsync(fileSystem, latest, feature, rewriter, now, async, cancellationToken).ConfigureAwait(false);
-        await settle(cancellationToken).ConfigureAwait(false);
-        await EmptyCommitWithCheckpointAsync(fileSystem, latest, now, async, cancellationToken).ConfigureAwait(false);
-        Snapshot table = await latest(async, cancellationToken).ConfigureAwait(false);
-        if (removed)
-            throw new DeltaException(
-                $"Dropping {feature} was partially successful. The feature is now no longer used in the current version of the table. However, " +
-                "the feature is still present in historical versions of the table, and cannot be dropped from the table protocol until these " +
-                $"have expired. Wait for the TRUNCATE HISTORY retention period ({LogCleanup.TruncateHistoryRetentionKey} = " +
-                $"{Retention(table.Metadata)}) to pass and run the drop with truncateHistory again.");
-
-        for (int retry = 0; retry < 10; retry++)
+        /// <summary>Spark's UNSET TBLPROPERTIES of one property.</summary>
+        private async ValueTask UnsetAsync(Snapshot table, string key)
         {
-            if (Traces(table, feature) is not null)
-                throw new DeltaException("Cannot drop the feature because a concurrent transaction modified the table. Please try the operation again.");
-            await LogCleanup.TruncateAsync(fileSystem, table, now, async, cancellationToken).ConfigureAwait(false);
-            if (await HistoryUsesAsync(fileSystem, feature, table.Version, snapshotAt, async, cancellationToken).ConfigureAwait(false))
-                throw new DeltaException(
-                    $"Cannot drop {feature} because the Delta log contains historical versions that use the feature. Wait for the TRUNCATE " +
-                    $"HISTORY retention period ({LogCleanup.TruncateHistoryRetentionKey} = {Retention(table.Metadata)}) to pass since the " +
-                    "feature was last active, and run the drop with truncateHistory again.");
-            try
-            {
-                return await Transaction.Start(fileSystem, table, Operation)
-                    .WithParameter("featureName", feature)
-                    .WithParameter("truncateHistory", true)
-                    .SetProtocol(TableFeatures.WithoutFeature(table.Protocol, feature, false))
-                    .SetMetadata(DroppedMetadata(table.Metadata, feature, null))
-                    .CommitAsync(now, 0, async, cancellationToken).ConfigureAwait(false);
-            }
-            catch (DeltaCommitConflictException)
-            {
-                table = await latest(async, cancellationToken).ConfigureAwait(false); // check the new state again
-            }
+            Dictionary<string, string> configuration = new(table.Metadata.Configuration);
+            configuration.Remove(key);
+            await Transaction.Start(fileSystem, table, AlterTable.UnsetPropertiesOperation)
+                .WithParameter("properties", JsonText.StringArray([key]))
+                .WithParameter("ifExists", true)
+                .SetMetadata(WithConfiguration(table.Metadata, configuration))
+                .CommitAsync(now, async, cancellationToken).ConfigureAwait(false);
         }
-        throw new DeltaException($"The table feature '{feature}' could not be dropped: other writers kept committing.");
-    }
 
-    /// <summary>
-    /// Spark's drop of <c>checkpointProtection</c> (only with history truncation): unless the history before the
-    /// protected version is already gone, an empty commit with a checkpoint and a cleanup with the truncation
-    /// retention, failing when that does not reach the protected version; then the property is unset (committed even
-    /// when absent, as Spark does) and the feature leaves the protocol.
-    /// </summary>
-    private static async ValueTask<long> DropCheckpointProtectionAsync(
-        IWritableFileSystem fileSystem, Func<bool, CancellationToken, ValueTask<Snapshot>> latest, Func<CancellationToken, ValueTask> settle, DateTimeOffset? now, bool async, CancellationToken cancellationToken)
-    {
-        Snapshot table = await latest(async, cancellationToken).ConfigureAwait(false);
-        if (!await HistoryBeforeBoundaryTruncatedAsync(fileSystem, table, async, cancellationToken).ConfigureAwait(false))
+        /// <summary>
+        /// Spark's "Deletion Vector Tombstones": a remove for every deletion vector file only removed files still refer
+        /// to, so that a vacuum by a client without deletion vectors (which does not see them through the removes)
+        /// keeps them for the time travel the retention allows. Committed even when there are none, as Spark does.
+        /// </summary>
+        private async ValueTask TombstonesAsync(Snapshot table)
         {
-            await EmptyCommitWithCheckpointAsync(fileSystem, latest, now, async, cancellationToken).ConfigureAwait(false);
-            await LogCleanup.TruncateAsync(fileSystem, await latest(async, cancellationToken).ConfigureAwait(false), now, async, cancellationToken).ConfigureAwait(false);
-            if (!await HistoryBeforeBoundaryTruncatedAsync(fileSystem, table, async, cancellationToken).ConfigureAwait(false))
-                throw new DeltaException(
-                    "The operation did not succeed because there are still traces of dropped features in the table history. " +
-                    "CheckpointProtection cannot be dropped until these historical versions have expired: wait for the TRUNCATE HISTORY " +
-                    $"retention period ({LogCleanup.TruncateHistoryRetentionKey} = {Retention(table.Metadata)}) to pass and run the drop again.");
+            long at = (now ?? DateTimeOffset.UtcNow).ToUnixTimeMilliseconds();
+            HashSet<string> live = [.. table.Files.Select(f => f.DeletionVector).OfType<DeletionVectorDescriptor>().Select(dv => dv.UniqueId)];
+            HashSet<string> already = new(table.Tombstones.Select(r => r.Path), StringComparer.Ordinal);
+            Transaction tombstones = Transaction.Start(fileSystem, table, "Deletion Vector Tombstones");
+            foreach (DeletionVectorDescriptor dv in table.Tombstones.Select(r => r.DeletionVector).OfType<DeletionVectorDescriptor>()
+                .Where(dv => !live.Contains(dv.UniqueId)).DistinctBy(dv => dv.UniqueId))
+            {
+                // Vectors in the table's own files (storage type u); inline ones have no file, absolute ones lie elsewhere.
+                if (dv.StorageType != "u" || !already.Add(dv.FilePath())) continue;
+                string path = dv.FilePath();
+                tombstones.Add(new RemoveAction { Path = path, DeletionTimestamp = at, DataChange = false });
+            }
+            await tombstones.CommitAsync(now, async, cancellationToken).ConfigureAwait(false);
         }
-        await UnsetAsync(fileSystem, await latest(async, cancellationToken).ConfigureAwait(false), TableFeatures.RequireCheckpointProtectionBeforeVersionKey, now, async, cancellationToken).ConfigureAwait(false);
-        await settle(cancellationToken).ConfigureAwait(false);
 
-        for (int retry = 0; retry < 10; retry++)
+        /// <summary>
+        /// Spark's DROP FEATURE commit that only removes the <c>delta.typeChanges</c> metadata, recording the fields that
+        /// had it as Spark's <c>UpdateColumnMetadata</c> does: dotted path, type name, metadata before the change.
+        /// </summary>
+        private async ValueTask RemoveTypeChangesAsync(Snapshot table)
         {
-            table = await latest(async, cancellationToken).ConfigureAwait(false);
-            if (table.Metadata.Configuration.ContainsKey(TableFeatures.RequireCheckpointProtectionBeforeVersionKey))
-                throw new DeltaException("Cannot drop the feature because a concurrent transaction modified the table. Please try the operation again.");
-            try
-            {
-                return await Transaction.Start(fileSystem, table, Operation)
-                    .WithParameter("featureName", TableFeatures.CheckpointProtection)
-                    .WithParameter("truncateHistory", true)
-                    .SetProtocol(TableFeatures.WithoutFeature(table.Protocol, TableFeatures.CheckpointProtection, false))
-                    .SetMetadata(DroppedMetadata(table.Metadata, TableFeatures.CheckpointProtection, null))
-                    .CommitAsync(now, 0, async, cancellationToken).ConfigureAwait(false);
-            }
-            catch (DeltaCommitConflictException)
-            {
-            }
-        }
-        throw new DeltaException("The table feature 'checkpointProtection' could not be dropped: other writers kept committing.");
-    }
+            string key = Schema.SchemaEvolution.TypeChangesKey;
+            if (!HasTypeChanges(table.Metadata)) return;
+            (string[] Path, Schema.StructField Field)[] changed = [.. table.Schema.AllFields().Where(f => f.Field.Metadata.ContainsKey(key))];
+            var schema = (Schema.StructType)table.Schema.WithFields(Without);
+            await Transaction.Start(fileSystem, table, Operation)
+                .WithParameter("columns", "[" + string.Join(",", changed.Select(c => Schema.StructType.FieldJson(c.Field, Schema.ColumnNames.Display(c.Path), typeName: true))) + "]")
+                .SetMetadata(WithSchema(table.Metadata, schema))
+                .CommitAsync(now, async, cancellationToken).ConfigureAwait(false);
 
-    private static async ValueTask EmptyCommitWithCheckpointAsync(IWritableFileSystem fileSystem, Func<bool, CancellationToken, ValueTask<Snapshot>> latest, DateTimeOffset? now, bool async, CancellationToken cancellationToken)
-    {
-        await Transaction.Start(fileSystem, await latest(async, cancellationToken).ConfigureAwait(false), EmptyCommitOperation).CommitAsync(now, async, cancellationToken).ConfigureAwait(false);
-        await Checkpoints.WriteAsync(fileSystem, await latest(async, cancellationToken).ConfigureAwait(false), now, async, cancellationToken).ConfigureAwait(false);
+            Schema.StructField Without(Schema.StructField field) =>
+                field.With(type: field.Type.WithFields(Without), metadata: field.Metadata.Where(kv => kv.Key != key).ToDictionary());
+        }
     }
 
     private static string Retention(MetadataAction metadata) =>
         metadata.Configuration.TryGetValue(LogCleanup.TruncateHistoryRetentionKey, out string? text) ? text : "interval 24 hours";
-
-    /// <summary>
-    /// Whether the history before the version checkpoint protection protects is gone (Spark's
-    /// <c>historyPriorToCheckpointProtectionVersionIsTruncated</c>): the earliest checkpoint the table can be read
-    /// from is at or after it, and no commit before it is left. True when nothing is protected.
-    /// </summary>
-    private static async ValueTask<bool> HistoryBeforeBoundaryTruncatedAsync(IFileSystem fileSystem, Snapshot table, bool async, CancellationToken cancellationToken)
-    {
-        long boundary = TableFeatures.CheckpointProtectionBoundary(table.Protocol, table.Metadata) ?? 0;
-        if (boundary <= 0) return true;
-        List<LogFile> files = await LogSegment.ListLogAsync(fileSystem, null, async, cancellationToken).ConfigureAwait(false);
-        return EarliestReliableCheckpoint(files) is long earliest && earliest >= boundary
-            && !files.Any(f => f.Kind == LogFileKind.Commit && f.Version < boundary);
-    }
 
     /// <summary>
     /// The earliest complete checkpoint with every later commit (Spark's <c>findEarliestReliableCheckpoint</c>):
@@ -333,7 +458,7 @@ public static class DropFeature
         HashSet<long> commits = [.. files.Where(f => f.Kind == LogFileKind.Commit).Select(f => f.Version)];
         long last = commits.Count == 0 ? -1 : commits.Max();
         foreach (IGrouping<long, LogFile> checkpoint in files
-            .Where(f => f.Kind is LogFileKind.ClassicCheckpoint or LogFileKind.MultiPartCheckpoint or LogFileKind.V2Checkpoint)
+            .Where(f => f.IsCheckpoint)
             .GroupBy(f => f.Version).OrderBy(g => g.Key))
         {
             if (LogSegment.ChooseComplete([.. checkpoint]) is null) continue;
@@ -342,26 +467,6 @@ public static class DropFeature
             if (contiguous) return checkpoint.Key;
         }
         return null;
-    }
-
-    /// <summary>
-    /// Whether any remaining version uses the feature (Spark's <c>historyContainsFeature</c>): the table at the
-    /// earliest version it can be read at (its files, not its tombstones) and every commit left up to
-    /// <paramref name="toVersion"/>.
-    /// </summary>
-    private static async ValueTask<bool> HistoryUsesAsync(
-        IFileSystem fileSystem, string feature, long toVersion, Func<long, bool, CancellationToken, ValueTask<Snapshot>> snapshotAt, bool async, CancellationToken cancellationToken)
-    {
-        List<LogFile> files = await LogSegment.ListLogAsync(fileSystem, null, async, cancellationToken).ConfigureAwait(false);
-        long earliest = EarliestReliableCheckpoint(files) ?? 0;
-        Snapshot first = await snapshotAt(earliest, async, cancellationToken).ConfigureAwait(false);
-        if (Uses(feature, first.Metadata) || first.Files.Any(f => Uses(feature, f))) return true;
-        if (feature == TableFeatures.V2Checkpoint && files.Any(f => f.Kind == LogFileKind.V2Checkpoint && f.Version == earliest)) return true;
-        foreach (LogFile commit in files.Where(f => f.Kind == LogFileKind.Commit && f.Version <= toVersion))
-        {
-            if (await ActionParser.ParseFileAsync(fileSystem, commit.Entry.Path, async, cancellationToken).ConfigureAwait(false) is { } actions && actions.Any(a => Uses(feature, a))) return true;
-        }
-        return false;
     }
 
     /// <summary>Whether an action of the log uses the feature (Spark's <c>actionUsesFeature</c>).</summary>
@@ -429,13 +534,8 @@ public static class DropFeature
     private static readonly SearchValues<char> InvalidNameCharacters = SearchValues.Create(" ,;{}()\n\t=");
 
     /// <summary>The field names, at any depth, that cannot name a column in a data file without column mapping.</summary>
-    private static IEnumerable<string> InvalidNames(Schema.DeltaType type) => type switch
-    {
-        Schema.StructType s => s.Fields.SelectMany(f => f.Name.AsSpan().ContainsAny(InvalidNameCharacters) ? [f.Name, .. InvalidNames(f.Type)] : InvalidNames(f.Type)),
-        Schema.ArrayType a => InvalidNames(a.ElementType),
-        Schema.MapType m => InvalidNames(m.KeyType).Concat(InvalidNames(m.ValueType)),
-        _ => [],
-    };
+    private static IEnumerable<string> InvalidNames(Schema.StructType schema) =>
+        schema.AllFields().Select(static f => f.Field.Name).Where(static name => name.AsSpan().ContainsAny(InvalidNameCharacters));
 
     /// <summary>
     /// The table without column mapping, as Spark's REMOVE COLUMN MAPPING commits it: the schema without column ids
@@ -476,9 +576,9 @@ public static class DropFeature
             TableFeatures.InCommitTimestamp when TableFeatures.IsTrue(configuration, CommitTimeline.InCommitTimestampsKey)
                 || configuration.ContainsKey(CommitTimeline.EnablementVersionKey) || configuration.ContainsKey(CommitTimeline.EnablementTimestampKey) =>
                 "in-commit timestamps turned on",
-            RowTracking.Feature when !Is(configuration, RowTracking.EnableKey, "false") || !TableFeatures.IsTrue(configuration, RowTracking.SuspendedKey) =>
+            RowTracking.Feature when IsTracked(configuration) =>
                 "row tracking turned on",
-            RowTracking.Feature when table.Files.Any(f => f.BaseRowId is not null || f.DefaultRowCommitVersion is not null) => "files with row ids",
+            RowTracking.Feature when table.Files.Any(HasRowIds) => "files with row ids",
             TableFeatures.DeletionVectors when TableFeatures.IsTrue(configuration, TableFeatures.EnableDeletionVectorsKey) => "deletion vectors turned on",
             TableFeatures.DeletionVectors when table.Files.Any(f => f.DeletionVector is not null) => "files with deletion vectors",
             TableFeatures.TypeWidening or TableFeatures.TypeWideningPreview when configuration.ContainsKey(Schema.SchemaEvolution.EnableTypeWideningKey) =>
@@ -490,148 +590,11 @@ public static class DropFeature
         };
     }
 
-    // ------------------------------------------------------------------ removing traces
+    /// <summary>Whether row tracking is not turned off: the property is not false, or ids are still given to new files.</summary>
+    private static bool IsTracked(IReadOnlyDictionary<string, string> configuration) =>
+        !Is(configuration, RowTracking.EnableKey, "false") || !TableFeatures.IsTrue(configuration, RowTracking.SuspendedKey);
 
-    private static async ValueTask RemoveTracesAsync(
-        IWritableFileSystem fileSystem, Func<bool, CancellationToken, ValueTask<Snapshot>> latest, string feature, IFeatureRewriter? rewriter, DateTimeOffset? now, bool async, CancellationToken cancellationToken)
-    {
-        Snapshot table = await latest(async, cancellationToken).ConfigureAwait(false);
-        switch (feature)
-        {
-            case TableFeatures.V2Checkpoint when Is(table.Metadata.Configuration, Checkpoints.PolicyKey, "v2"):
-                await AlterTable.SetPropertiesAsync(fileSystem, table, new Dictionary<string, string> { [Checkpoints.PolicyKey] = "classic" }, true, now, async, cancellationToken).ConfigureAwait(false);
-                break;
-
-            case TableFeatures.InCommitTimestamp when Traces(table, feature) is not null:
-            {
-                // Spark: UNSET the enablement properties, leaving the flag false.
-                string[] keys = [CommitTimeline.EnablementTimestampKey, CommitTimeline.EnablementVersionKey, CommitTimeline.InCommitTimestampsKey];
-                string[] present = [.. keys.Where(table.Metadata.Configuration.ContainsKey)];
-                Dictionary<string, string> configuration = new(table.Metadata.Configuration);
-                foreach (string key in keys) configuration.Remove(key);
-                configuration[CommitTimeline.InCommitTimestampsKey] = "false";
-                await Transaction.Start(fileSystem, table, UnsetOperation)
-                    .WithParameter("properties", JsonText.StringArray(present))
-                    .WithParameter("ifExists", true)
-                    .SetMetadata(WithConfiguration(table.Metadata, configuration))
-                    .CommitAsync(now, async, cancellationToken).ConfigureAwait(false);
-                break;
-            }
-
-            case RowTracking.Feature:
-            {
-                if (!Is(table.Metadata.Configuration, RowTracking.EnableKey, "false") || !TableFeatures.IsTrue(table.Metadata.Configuration, RowTracking.SuspendedKey))
-                {
-                    await AlterTable.SetPropertiesAsync(fileSystem, table,
-                        new Dictionary<string, string> { [RowTracking.EnableKey] = "false", [RowTracking.SuspendedKey] = "true" }, true, now, async, cancellationToken).ConfigureAwait(false);
-                    table = await latest(async, cancellationToken).ConfigureAwait(false);
-                }
-                // Files keep their data; the row ids leave the log (Spark's unbackfill), the commit assigning none.
-                AddAction[] tracked = [.. table.Files.Where(f => f.BaseRowId is not null || f.DefaultRowCommitVersion is not null)];
-                if (tracked.Length > 0)
-                {
-                    Transaction unbackfill = Transaction.Start(fileSystem, table, UnbackfillOperation).WithParameter("batchId", "0").ReadFiles(tracked);
-                    foreach (AddAction file in tracked) unbackfill.Add(WithoutRowIds(file));
-                    await unbackfill.CommitAsync(now, async, cancellationToken).ConfigureAwait(false);
-                }
-                break;
-            }
-
-            case TableFeatures.DeletionVectors:
-            {
-                if (TableFeatures.IsTrue(table.Metadata.Configuration, TableFeatures.EnableDeletionVectorsKey)) await UnsetAsync(fileSystem, table, TableFeatures.EnableDeletionVectorsKey, now, async, cancellationToken).ConfigureAwait(false);
-                await rewriter!.PurgeDeletionVectorsAsync(async, cancellationToken).ConfigureAwait(false);
-                await TombstonesAsync(fileSystem, await latest(async, cancellationToken).ConfigureAwait(false), now, async, cancellationToken).ConfigureAwait(false);
-                break;
-            }
-
-            case TableFeatures.TypeWidening or TableFeatures.TypeWideningPreview:
-            {
-                if (table.Metadata.Configuration.ContainsKey(Schema.SchemaEvolution.EnableTypeWideningKey))
-                    await UnsetAsync(fileSystem, table, Schema.SchemaEvolution.EnableTypeWideningKey, now, async, cancellationToken).ConfigureAwait(false);
-                await rewriter!.RewriteWidenedFilesAsync(async, cancellationToken).ConfigureAwait(false);
-                await RemoveTypeChangesAsync(fileSystem, await latest(async, cancellationToken).ConfigureAwait(false), now, async, cancellationToken).ConfigureAwait(false);
-                break;
-            }
-
-            case TableFeatures.ColumnMapping when table.ColumnMappingMode != ColumnMappingMode.None:
-                await rewriter!.RemoveColumnMappingAsync(async, cancellationToken).ConfigureAwait(false);
-                break;
-        }
-    }
-
-    /// <summary>Spark's UNSET TBLPROPERTIES of one property.</summary>
-    private static async ValueTask UnsetAsync(IWritableFileSystem fileSystem, Snapshot table, string key, DateTimeOffset? now, bool async, CancellationToken cancellationToken)
-    {
-        Dictionary<string, string> configuration = new(table.Metadata.Configuration);
-        configuration.Remove(key);
-        await Transaction.Start(fileSystem, table, UnsetOperation)
-            .WithParameter("properties", JsonText.StringArray([key]))
-            .WithParameter("ifExists", true)
-            .SetMetadata(WithConfiguration(table.Metadata, configuration))
-            .CommitAsync(now, async, cancellationToken).ConfigureAwait(false);
-    }
-
-    /// <summary>
-    /// Spark's "Deletion Vector Tombstones": a remove for every deletion vector file only removed files still refer
-    /// to, so that a vacuum by a client without deletion vectors (which does not see them through the removes)
-    /// keeps them for the time travel the retention allows. Committed even when there are none, as Spark does.
-    /// </summary>
-    private static async ValueTask TombstonesAsync(IWritableFileSystem fileSystem, Snapshot table, DateTimeOffset? now, bool async, CancellationToken cancellationToken)
-    {
-        long at = (now ?? DateTimeOffset.UtcNow).ToUnixTimeMilliseconds();
-        HashSet<string> live = [.. table.Files.Select(f => f.DeletionVector).OfType<DeletionVectorDescriptor>().Select(dv => dv.UniqueId)];
-        HashSet<string> already = new(table.Tombstones.Select(r => r.Path), StringComparer.Ordinal);
-        Transaction tombstones = Transaction.Start(fileSystem, table, "Deletion Vector Tombstones");
-        foreach (DeletionVectorDescriptor dv in table.Tombstones.Select(r => r.DeletionVector).OfType<DeletionVectorDescriptor>()
-            .Where(dv => !live.Contains(dv.UniqueId)).DistinctBy(dv => dv.UniqueId))
-        {
-            // Vectors in the table's own files (storage type u); inline ones have no file, absolute ones lie elsewhere.
-            if (dv.StorageType != "u" || !already.Add(dv.FilePath())) continue;
-            string path = dv.FilePath();
-            tombstones.Add(new RemoveAction { Path = path, DeletionTimestamp = at, DataChange = false });
-        }
-        await tombstones.CommitAsync(now, async, cancellationToken).ConfigureAwait(false);
-    }
-
-    /// <summary>
-    /// Spark's DROP FEATURE commit that only removes the <c>delta.typeChanges</c> metadata, recording the fields that
-    /// had it as Spark's <c>UpdateColumnMetadata</c> does: dotted path, type name, metadata before the change.
-    /// </summary>
-    private static async ValueTask RemoveTypeChangesAsync(IWritableFileSystem fileSystem, Snapshot table, DateTimeOffset? now, bool async, CancellationToken cancellationToken)
-    {
-        string key = Schema.SchemaEvolution.TypeChangesKey;
-        if (!HasTypeChanges(table.Metadata)) return;
-        List<(string[] Path, Schema.StructField Field)> changed = [];
-        var schema = (Schema.StructType)Strip(table.Schema, key, [], changed);
-        await Transaction.Start(fileSystem, table, Operation)
-            .WithParameter("columns", "[" + string.Join(",", changed.Select(c => Schema.StructType.FieldJson(c.Field, Schema.ColumnNames.Display(c.Path), typeName: true))) + "]")
-            .SetMetadata(WithSchema(table.Metadata, schema))
-            .CommitAsync(now, async, cancellationToken).ConfigureAwait(false);
-    }
-
-    /// <summary>
-    /// The type without the metadata key on any field, at any depth; the fields that had it are collected (as they
-    /// were) with their paths (<c>element</c>, <c>key</c>, <c>value</c> inside arrays and maps).
-    /// </summary>
-    private static Schema.DeltaType Strip(Schema.DeltaType type, string key, string[] path, List<(string[] Path, Schema.StructField Field)> changed) => type switch
-    {
-        Schema.StructType s => new Schema.StructType([.. s.Fields.Select(f =>
-        {
-            string[] at = [.. path, f.Name];
-            if (f.Metadata.ContainsKey(key)) changed.Add((at, f));
-            return new Schema.StructField
-            {
-                Name = f.Name, Type = Strip(f.Type, key, at, changed), Nullable = f.Nullable,
-                Metadata = f.Metadata.Where(kv => kv.Key != key).ToDictionary(),
-                JsonMetadataKeys = new HashSet<string>(f.JsonMetadataKeys.Where(k => k != key)),
-            };
-        })]),
-        Schema.ArrayType a => new Schema.ArrayType(Strip(a.ElementType, key, [.. path, "element"], changed), a.ContainsNull),
-        Schema.MapType m => new Schema.MapType(
-            Strip(m.KeyType, key, [.. path, "key"], changed), Strip(m.ValueType, key, [.. path, "value"], changed), m.ValueContainsNull),
-        _ => type,
-    };
+    private static bool HasRowIds(AddAction file) => file.BaseRowId is not null || file.DefaultRowCommitVersion is not null;
 
     private static AddAction WithoutRowIds(AddAction f) => f.With(dataChange: false, baseRowId: null, defaultRowCommitVersion: null);
 

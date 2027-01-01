@@ -83,7 +83,7 @@ public static class LogCleanup
         // Commits (and the files beside them) go before the checkpoints, so a checkpoint never disappears while a
         // commit it hides is still there.
         List<string> deleted = [];
-        foreach (LogFile file in files.Where(f => !IsCheckpoint(f)).Concat(files.Where(IsCheckpoint)))
+        foreach (LogFile file in files.OrderBy(static f => f.IsCheckpoint))
         {
             bool before = file.Kind switch
             {
@@ -107,7 +107,7 @@ public static class LogCleanup
     private static long Boundary(List<LogFile> files, long latestVersion, DateTimeOffset cutoff)
     {
         HashSet<long> complete = [.. files
-            .Where(f => IsCheckpoint(f) && f.Version <= latestVersion)
+            .Where(f => f.IsCheckpoint && f.Version <= latestVersion)
             .GroupBy(f => f.Version)
             .Where(g => LogSegment.ChooseComplete([.. g]) is not null)
             .Select(g => g.Key)];
@@ -117,11 +117,11 @@ public static class LogCleanup
         DateTimeOffset? lastTime = null;
         long lastVersion = -1;
         foreach (LogFile file in files
-            .Where(f => f.Kind is LogFileKind.Commit or LogFileKind.Checksum || IsCheckpoint(f))
+            .Where(f => f.Kind is LogFileKind.Commit or LogFileKind.Checksum || f.IsCheckpoint)
             .OrderBy(f => f.Version).ThenBy(f => f.Entry.Path, StringComparer.Ordinal))
         {
             // The first file of a complete checkpoint: the files before it go if the last of them has expired.
-            if (IsCheckpoint(file) && complete.Contains(file.Version) && lastVersion >= 0 && lastVersion < file.Version
+            if (file.IsCheckpoint && complete.Contains(file.Version) && lastVersion >= 0 && lastVersion < file.Version
                 && lastTime <= cutoff)
                 keepFrom = file.Version;
             DateTimeOffset time = file.Entry.LastModified;
@@ -138,9 +138,6 @@ public static class LogCleanup
         long ticks = time.UtcTicks;
         return new DateTimeOffset(ticks - ticks % unit.Ticks, TimeSpan.Zero);
     }
-
-    private static bool IsCheckpoint(LogFile file) =>
-        file.Kind is LogFileKind.ClassicCheckpoint or LogFileKind.MultiPartCheckpoint or LogFileKind.V2Checkpoint;
 
     /// <summary>
     /// Deletes sidecar files no remaining V2 checkpoint refers to, once they are past the retention. Only when every

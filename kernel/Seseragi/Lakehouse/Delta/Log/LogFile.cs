@@ -40,6 +40,9 @@ public readonly record struct LogFile(
     /// <summary>The table-relative path of the commit file of a version.</summary>
     public static string CommitPath(long version) => $"{LogDirectory}/{version:D20}.json";
 
+    /// <summary>Whether the file is a checkpoint, or a part of one.</summary>
+    internal bool IsCheckpoint => Kind is LogFileKind.ClassicCheckpoint or LogFileKind.MultiPartCheckpoint or LogFileKind.V2Checkpoint;
+
     /// <summary>Whether a table-relative path is a commit file (<c>_delta_log/</c>, twenty digits, <c>.json</c>).</summary>
     public static bool IsCommitPath(string path) =>
         path.Length == LogDirectory.Length + 26 && path.StartsWith(LogDirectory, StringComparison.Ordinal) && path[LogDirectory.Length] == '/'
