@@ -225,23 +225,29 @@ internal sealed class RowReader<T>(IBatchStream stream, RowReading reading) : ID
         for (int b = 0; b < rows.Batches; b++)
         {
             RecordBatch batch = rows[b];
-            foreach (int column in needed)
+            IArrowArray[] withNulls = [.. needed.Select(batch.Column).Where(static c => c.NullCount > 0)];
+            if (withNulls.Length == 0) continue;
+            using ArrowBatchCursor<T> read = Open(batch, reading.Folding, owned: false);
+            try
             {
-                IArrowArray values = batch.Column(column);
-                if (values.NullCount == 0) continue;
-                using ArrowBatchCursor<T> read = Open(batch, reading.Folding, owned: false);
-                try
+                for (int row = 0; row < batch.Length; row++)
                 {
-                    for (int row = 0; row < values.Length; row++)
-                    {
-                        if (values.IsNull(row)) read.ReadRow(row);
-                    }
-                }
-                catch (InvalidOperationException e) when (Failure(e, rows.Before(b), reading) is { } failure)
-                {
-                    throw failure;
+                    if (HasNull(withNulls, row)) read.ReadRow(row);
                 }
             }
+            catch (InvalidOperationException e) when (Failure(e, rows.Before(b), reading) is { } failure)
+            {
+                throw failure;
+            }
+        }
+
+        static bool HasNull(IArrowArray[] columns, int row)
+        {
+            foreach (IArrowArray column in columns)
+            {
+                if (column.IsNull(row)) return true;
+            }
+            return false;
         }
     }
 

@@ -163,6 +163,10 @@ public sealed class DataFrameTests
         Assert.Contains("row 0", missing);
         Assert.Throws<InvalidOperationException>(() => customers.Column<int>("Age"));
         Assert.Equal(Rows.Customers.Select(static c => c.Age), customers.Column<int?>("Age").ToList());
+
+        // Of several such columns the first row with a null is told of, as where the rows are read.
+        using DataFrame gaps = Sql("SELECT * FROM (VALUES (1, 1), (2, NULL), (NULL, 3)) v(\"Id\", \"Age\")").ToDataFrame();
+        Assert.Contains("row 1", Assert.Throws<InvalidOperationException>(() => gaps.As<Needed>()).Message);
     }
 
     [Fact]
