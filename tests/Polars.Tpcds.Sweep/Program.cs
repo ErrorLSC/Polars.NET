@@ -16,7 +16,7 @@ using Polars.Tpcds;
 //   DOTNET_ROOT=$HOME/.dotnet ~/.dotnet/dotnet run -c Release --project tests/Polars.Tpcds.Sweep \
 //     -p:SkipRust=true -p:RustTargetDir=release -- run --out <dir> [--rounds 5] [--queries Q1,Q2] [--data <dir>]
 //   ... -- plans --out <dir> [--queries Q1,Q2] [--data <dir>]
-//   ... -- sql --out <dir> [--rounds 5] [--queries Q1,Q2] [--data <dir>] [--texts <dir>]
+//   ... -- sql --out <dir> [--rounds 5] [--queries Q1,Q2] [--data <dir>] [--texts <dir>] [--check no] [--linq no]
 //   ... -- sql-plans --out <dir> [--queries Q1,Q2] [--data <dir>] [--texts <dir>]
 //   ... -- sql-probe --out <dir> --queries Q1,Q2 [--data <dir>] [--texts <dir>]
 //   ... -- orders --out <dir> [--queries Q1,Q2] [--data <dir>] [--texts <dir>]
@@ -27,7 +27,8 @@ using Polars.Tpcds;
 // alternating engines, and writes sweep.csv and sweep.md. `plans` writes each optimized plan with generated names
 // normalized, so two directories can be compared with diff. `sql` runs DuckDB's own TPC-DS texts (the SQL frontend's test
 // texts) through the SQL frontend, checks its rows against DuckDB's on the same text, then times the frontend (translation
-// included), the LINQ version and DuckDB in rotating order, and writes sql-sweep.csv and sql-sweep.md. `sql-plans`
+// included), the LINQ version and DuckDB in rotating order, and writes sql-sweep.csv and sql-sweep.md (`--check no` times a
+// query whose rows differ too and says so, for scale factors at which an ORDER BY ties; `--linq no` leaves LINQ out). `sql-plans`
 // writes each query's optimized plan from the SQL frontend (Qn.sql.txt), the engine's plan of it (Qn.sql.polars.txt)
 // and the LINQ version's, as IR (Qn.linq.ir.txt) and the engine's (Qn.linq.txt). `sql-translate` times the SQL
 // frontend's translation (with the bytes it allocates) and the execution of its plan apart. `orders` counts, in each
@@ -218,7 +219,8 @@ int rounds = options.TryGetValue("rounds", out var r) ? int.Parse(r, CultureInfo
 using var duckDb = TpcdsVerification.OpenDuckDb();
 
 if (args[0] == "sql")
-    return SqlSweep.Run(duckDb, selected, options.TryGetValue("texts", out var texts) ? texts : SqlSweep.FindTexts(), output, rounds);
+    return SqlSweep.Run(duckDb, selected, options.TryGetValue("texts", out var texts) ? texts : SqlSweep.FindTexts(), output, rounds,
+        check: options.GetValueOrDefault("check") != "no", withLinq: options.GetValueOrDefault("linq") != "no");
 var results = new List<SweepResult>();
 var clock = Stopwatch.StartNew();
 
@@ -361,7 +363,7 @@ internal static class SqlSweep
         return catalog;
     }
 
-    public static int Run(DuckDB.NET.Data.DuckDBConnection duckDb, List<TpcdsCase> selected, string texts, string output, int rounds)
+    public static int Run(DuckDB.NET.Data.DuckDBConnection duckDb, List<TpcdsCase> selected, string texts, string output, int rounds, bool check = true, bool withLinq = true)
     {
         var catalog = Catalog();
         var views = new StringBuilder();
@@ -409,8 +411,11 @@ internal static class SqlSweep
                         note = $"{difference}; rows {row} and {row + 1} in the other order, the rest equal but the known cells ({known.Reason})";
                 }
                 if (difference is not null && note is null)
-                    return new SqlSweepResult(query.Name, 0, 0, 0, 0, 0, difference);
-                query.RunPolars();
+                {
+                    if (check) return new SqlSweepResult(query.Name, 0, 0, 0, 0, 0, difference);
+                    note = difference;
+                }
+                if (withLinq) query.RunPolars();
 
                 var sql = new List<double>();
                 var linq = new List<double>();
@@ -420,7 +425,7 @@ internal static class SqlSweep
                 Action[] runs =
                 [
                     () => sql.Add(Time(() => rows = RunSql(catalog, text).Count)),
-                    () => linq.Add(Time(() => query.RunPolars())),
+                    .. withLinq ? (Action[])[() => linq.Add(Time(() => query.RunPolars()))] : [],
                     () => duck.Add(Time(() => TpcdsVerification.Rows(duckDb, text))),
                 ];
                 for (int round = 0; round < rounds; round++)
@@ -428,7 +433,7 @@ internal static class SqlSweep
                     for (int i = 0; i < runs.Length; i++) runs[(i + round) % runs.Length]();
                     translate.Add(Time(() => PolarsSql.Plan(catalog, text)));
                 }
-                return new SqlSweepResult(query.Name, rows, Median(sql), Median(linq), Median(duck), Median(translate), null, note);
+                return new SqlSweepResult(query.Name, rows, Median(sql), withLinq ? Median(linq) : 0, Median(duck), Median(translate), null, note);
             }
             catch (Exception e)
             {
