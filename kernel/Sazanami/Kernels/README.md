@@ -27,6 +27,9 @@ comparison of your own.
 | Decimal256's 256 bits checked against a precision, negated, added; the 256-bit product of two 128-bit numbers, and its quotient by one | `Int256Math` (`FitsDigits`, `Negate`, `Add`, `Multiply`, `DivRem`) |
 | Floating values rounded to decimal places by their exact value, as .NET 11's `Math.Round` (the tensors' `Round` scales and rounds twice) | `RoundToPlaces` (`Round`) |
 | Decimals of up to 38 digits added, multiplied, divided or rescaled exactly, rounded half to even, or refused; what a division leaves (columns: `Blocks.DecimalBlocks`) | `DecimalMath` (`TryAdd`, `TryMultiply`, `TryDivide`, `TryRescale`, `Remainder`, `Divide`, `Digits`, `Fits`) |
+| The gamma function and the logarithm of its magnitude | `GammaFunction` (`Gamma`, `LogGamma`) |
+| The greatest common divisor and the least common multiple of two integers, factorials and combinations, exact or refused | `WholeNumbers` |
+| The ends of bins of one width between two numbers, the width a round one if asked for | `EquiWidthBins` |
 
 Row masks of 64-bit words and their algebra (`And`, `Or`, `Not`, `Count`) are `Filters.Masks`.
 

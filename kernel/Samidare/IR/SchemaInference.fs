@@ -408,6 +408,7 @@ module internal SchemaInference =
                 | ScalarFunction.GuidText _ -> LogicalTypes.String
                 | ScalarFunction.Digest _ | ScalarFunction.HexDecode | ScalarFunction.Base64Decode | ScalarFunction.BinaryDecode -> LogicalTypes.Binary
                 | ScalarFunction.HexEncode | ScalarFunction.Base64Encode -> LogicalTypes.String
+                | ScalarFunction.BinaryEncode | ScalarFunction.NumberInBase | ScalarFunction.BarText -> LogicalTypes.String
                 | ScalarFunction.UrlEncode | ScalarFunction.UrlDecode | ScalarFunction.ByteSizeText -> LogicalTypes.String
                 | ScalarFunction.ParsedByteSize | ScalarFunction.NumberOfBytes _ -> LogicalTypes.UInt64
                 | ScalarFunction.EditDistance
@@ -432,6 +433,16 @@ module internal SchemaInference =
                 | ScalarFunction.Log10 | ScalarFunction.Log2 | ScalarFunction.Asinh | ScalarFunction.Acosh | ScalarFunction.Atanh
                 | ScalarFunction.IEEERemainder | ScalarFunction.ScaleB | ScalarFunction.FusedMultiplyAdd -> LogicalTypes.Float64
                 | ScalarFunction.ILogB -> LogicalTypes.Int32
+                | ScalarFunction.Gamma | ScalarFunction.LogGamma | ScalarFunction.EvenFromZero | ScalarFunction.FloorRemainder | ScalarFunction.NextAfter ->
+                    match args with
+                    | first :: _ -> inferScalarType schema first
+                    | [] -> LogicalType.Unknown
+                | ScalarFunction.GreatestCommonDivisor | ScalarFunction.LeastCommonMultiple -> LogicalTypes.Int64
+                | ScalarFunction.Factorial | ScalarFunction.Combinations -> LogicalTypes.decimalOf 38 0
+                | ScalarFunction.EquiWidthBins _ ->
+                    match args with
+                    | first :: _ -> LogicalType.ListOf(inferScalarType schema first)
+                    | [] -> LogicalType.Unknown
                 | ScalarFunction.AssertCount _ ->
                     match args with
                     | _ :: value :: _ -> inferScalarType schema value

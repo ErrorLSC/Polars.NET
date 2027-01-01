@@ -246,6 +246,16 @@ internal sealed partial class ExpressionBinder
                 if (TypeOf(counts) is not (Int64Type or NullType)) return null;
                 return Failing(e, new ListType(Int64Type.Default), [counts], true, true, 0, node, (target, active, _) => new ListIndicesStep(target, counts, active!));
             }
+            case ScalarExpr.Function { func: ScalarFunction.EquiWidthBins { isNice: var isNice }, args: [var least, var greatest, var bins] }:
+            {
+                int[] inputs = [Bind(least, node), Bind(greatest, node), Bind(bins, node)];
+                if (inputs.Contains(None)) return None;
+                if (TypeOf(inputs[0]) is not (Int64Type or DoubleType) || !ValueTypes.Same(TypeOf(inputs[1]), TypeOf(inputs[0])) || TypeOf(inputs[2]) is not Int64Type) return null;
+                IArrowType ends = TypeOf(inputs[0]);
+                return Made(e, new ListType(ends), inputs, target => new RowKernelStep(target, inputs, ends is Int64Type
+                    ? (blocks, scratch) => ListBlocks.Bins<long>(blocks[0], blocks[1], blocks[2], isNice, scratch)
+                    : (blocks, scratch) => ListBlocks.Bins<double>(blocks[0], blocks[1], blocks[2], isNice, scratch)));
+            }
             case ScalarExpr.Function { func: ScalarFunction.SeriesCount { includesStop: var includesStop }, args: [var from, var to, var by, var guard] } when IsTrue(guard):
             {
                 int first = Bind(from, node), stop = Bind(to, node), step = Bind(by, node);

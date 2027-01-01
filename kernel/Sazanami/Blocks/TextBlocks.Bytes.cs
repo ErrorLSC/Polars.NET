@@ -29,6 +29,9 @@ internal enum BytesText
     HexLower,
     HexUpper,
     Base64,
+
+    /// <summary>Digits to the base 2, eight a byte.</summary>
+    Binary,
 }
 
 // Bytes and what texts say of them: digests, hexadecimal digits, Base64. A text is its bytes in UTF-8, so all of these take strings and binaries alike.
@@ -54,7 +57,12 @@ internal static unsafe partial class TextBlocks
 
     /// <summary>The bytes of each value as text.</summary>
     public static ColumnBlock BytesShown(in ColumnBlock values, BytesText form, BlockScratch scratch, MapMemo? memo = null, ReadOnlySpan<ulong> wanted = default) =>
-        form == BytesText.Base64 ? Rewritten(values, new Base64Shown(), scratch, memo, wanted) : Rewritten(values, new HexShown(form == BytesText.HexUpper), scratch, memo, wanted);
+        form switch
+        {
+            BytesText.Base64 => Rewritten(values, new Base64Shown(), scratch, memo, wanted),
+            BytesText.Binary => Rewritten(values, new BinaryShown(), scratch, memo, wanted),
+            _ => Rewritten(values, new HexShown(form == BytesText.HexUpper), scratch, memo, wanted),
+        };
 
     /// <summary>The bytes each text says, in hexadecimal digits of either case or in Base64; null where it says none.</summary>
     public static ColumnBlock BytesRead(in ColumnBlock texts, bool isBase64, BlockScratch scratch, MapMemo? memo = null, ReadOnlySpan<ulong> wanted = default) =>
@@ -65,6 +73,17 @@ internal static unsafe partial class TextBlocks
         public int Most(ReadOnlySpan<byte> text, int row) => checked(2 * text.Length);
 
         public int Write(ReadOnlySpan<byte> text, Span<byte> to, int row) => HexText.Write(text, to, upper);
+    }
+
+    private readonly struct BinaryShown : IRewrite
+    {
+        public int Most(ReadOnlySpan<byte> text, int row) => checked(8 * text.Length);
+
+        public int Write(ReadOnlySpan<byte> text, Span<byte> to, int row)
+        {
+            for (int i = 0; i < text.Length; i++) text[i].TryFormat(to[(8 * i)..], out _, "b8", CultureInfo.InvariantCulture);
+            return 8 * text.Length;
+        }
     }
 
     private readonly struct HexRead : IRewrite
@@ -134,6 +153,21 @@ internal static unsafe partial class TextBlocks
     /// <summary>The same of integers stored as <typeparamref name="T"/>.</summary>
     public static ColumnBlock HexOf<T>(in ColumnBlock values, bool upper, BlockScratch scratch, MapMemo? memo = null, ReadOnlySpan<ulong> wanted = default) where T : unmanaged, IBinaryInteger<T> =>
         Shown<T, IntegerHex<T>>(values, new(upper), scratch, memo, wanted);
+
+    /// <summary>Integers in digits to the base 2 without zeros before them, one below 0 as its two's complement in the type's width.</summary>
+    public static ColumnBlock BinaryOf<T>(in ColumnBlock values, BlockScratch scratch, MapMemo? memo = null, ReadOnlySpan<ulong> wanted = default) where T : unmanaged, IBinaryInteger<T> =>
+        Shown<T, IntegerBinary<T>>(values, new(), scratch, memo, wanted);
+
+    private readonly struct IntegerBinary<T> : IShow<T> where T : unmanaged, IBinaryInteger<T>
+    {
+        public int Most => 8 * sizeof(T);
+
+        public int Write(T value, Span<byte> to)
+        {
+            value.TryFormat(to, out int written, "b", CultureInfo.InvariantCulture);
+            return written;
+        }
+    }
 
     private readonly struct IntegerHex<T>(bool upper) : IShow<T> where T : unmanaged, IBinaryInteger<T>
     {

@@ -603,6 +603,14 @@ type ScalarFunction =
     | Tail
     /// `[bytes]` over binaries: their hexadecimal digits in lower case. Null for null. (A text's bytes are its Cast to a binary, in UTF-8.)
     | HexEncode
+    /// `[value]`: of a binary its digits to the base 2, eight a byte; of an integer those of its two's complement without zeros before them. Null for null.
+    | BinaryEncode
+    /// `[number; radix; length]` over Int64: the digits (0 to 9, A to Z) of a number from 0 on to a base from 2 to 36, with zeros before them up to a length from 0 to 64;
+    /// null for values outside of these, and where one is null.
+    | NumberInBase
+    /// `[x; least; greatest; width]` over Float64: a bar of blocks (█, its last an eighth part of one or more) as much of a width of 1 to 1000 characters as x is of the way, with
+    /// spaces behind it up to the width; null for another width, and where one is null.
+    | BarText
     /// `[text]`: the bytes its hexadecimal digits of either case say; null where it is none such, and for null.
     | HexDecode
     /// `[text]`: the bytes its binary digits say, the first of fewer bits where they are no multiple of eight; null where one is no 0 or 1, and for null.
@@ -796,6 +804,10 @@ type ScalarFunction =
     /// `[count]` over Int64: the whole numbers from 0 up to the count, without it (Int64), as a list: `[0, 1, 2]` of 3, none of 0. Null for a null.
     /// A list has room for so many; an Explode of it needs none.
     | ListIndices
+    /// `[least; greatest; bins]`, two Int64 or two Float64 and an Int64: the upper ends of so many bins of one width between the two, in order, as a list; with `isNice`
+    /// of a width that is 1, 2 or 5 times a power of ten, by which there are more bins or fewer. Null where greatest is below least or one is not finite, for bins outside of 1 to
+    /// 1,000,000, and where one is null.
+    | EquiWidthBins of isNice: bool
     /// The items of a list's lists, one behind another, as one list: one level alone. A null list in it has no items; null for a null list.
     | ListFlatten
     /// `[list; item]`: the number, from 1 (Int64), of the first item equal to the value, as `ListContains` compares and a null
@@ -943,6 +955,23 @@ type ScalarFunction =
     | Asinh
     | Acosh
     | Atanh
+    /// `[x]` over floating values: the gamma function; infinity of its sign for a zero, NaN for a negative whole number.
+    | Gamma
+    /// `[x]` over floating values: the natural logarithm of the magnitude of Gamma; infinity for 0 and a negative whole number.
+    | LogGamma
+    /// `[x]` over floating values: the nearest even whole number that is no nearer to zero (SQL's even).
+    | EvenFromZero
+    /// `[x; y]` of one floating type: what is left of x by the multiple of y at or below it, of y's sign (SQL's fmod); 0.0 where nothing is, NaN by 0.
+    | FloorRemainder
+    /// `[x; y]` of one floating type: the value next to x on the way to y (C's nextafter); NaN beside NaN.
+    | NextAfter
+    /// `[a; b]` over Int64: the greatest number that divides both, 0 of two zeros, and the least above 0 that both divide, 0 where one is 0; null where Int64 does not
+    /// hold it. Pure.
+    | GreatestCommonDivisor
+    | LeastCommonMultiple
+    /// `[n]` over Int64: n!, and `[n; k]` in how many ways k of n things are chosen (0 where k is above n): exact, a DECIMAL(38, 0); null below 0 and where that does not hold it. Pure.
+    | Factorial
+    | Combinations
     /// `[x; y]` over doubles: Math.IEEERemainder(x, y), as .NET computes it.
     | IEEERemainder
     /// `[x; n]`, a double and an Int32: Math.ScaleB(x, n), x × 2^n rounded once.
@@ -1098,6 +1127,9 @@ type ScalarFunction =
         | ScalarFunction.Head -> "head"
         | ScalarFunction.Tail -> "tail"
         | ScalarFunction.HexEncode -> "hex_encode"
+        | ScalarFunction.BinaryEncode -> "binary_encode"
+        | ScalarFunction.NumberInBase -> "number_in_base"
+        | ScalarFunction.BarText -> "bar_text"
         | ScalarFunction.HexDecode -> "hex_decode"
         | ScalarFunction.Base64Encode -> "base64_encode"
         | ScalarFunction.Base64Decode -> "base64_decode"
@@ -1198,6 +1230,7 @@ type ScalarFunction =
         | ScalarFunction.ListZip shortest -> if shortest then "list_zip_shortest" else "list_zip"
         | ScalarFunction.ListNumbers -> "list_numbers"
         | ScalarFunction.ListIndices -> "list_indices"
+        | ScalarFunction.EquiWidthBins isNice -> if isNice then "nice_equi_width_bins" else "equi_width_bins"
         | ScalarFunction.SeriesCount includesStop -> if includesStop then "series_count_with_stop" else "series_count"
         | ScalarFunction.ListMode greatest -> if greatest then "list_mode_greatest" else "list_mode"
         | ScalarFunction.ListFlatten -> "list_flatten"
@@ -1289,6 +1322,15 @@ type ScalarFunction =
         | ScalarFunction.Asinh -> "asinh"
         | ScalarFunction.Acosh -> "acosh"
         | ScalarFunction.Atanh -> "atanh"
+        | ScalarFunction.Gamma -> "gamma"
+        | ScalarFunction.LogGamma -> "log_gamma"
+        | ScalarFunction.EvenFromZero -> "even_from_zero"
+        | ScalarFunction.FloorRemainder -> "floor_remainder"
+        | ScalarFunction.NextAfter -> "next_after"
+        | ScalarFunction.GreatestCommonDivisor -> "greatest_common_divisor"
+        | ScalarFunction.LeastCommonMultiple -> "least_common_multiple"
+        | ScalarFunction.Factorial -> "factorial"
+        | ScalarFunction.Combinations -> "combinations"
         | ScalarFunction.IEEERemainder -> "ieee_remainder"
         | ScalarFunction.ScaleB -> "scale_b"
         | ScalarFunction.FusedMultiplyAdd -> "fused_multiply_add"
@@ -1361,6 +1403,9 @@ type ScalarFunction =
         | "head" -> ScalarFunction.Head
         | "tail" -> ScalarFunction.Tail
         | "hex_encode" -> ScalarFunction.HexEncode
+        | "binary_encode" -> ScalarFunction.BinaryEncode
+        | "number_in_base" -> ScalarFunction.NumberInBase
+        | "bar_text" -> ScalarFunction.BarText
         | "hex_decode" -> ScalarFunction.HexDecode
         | "base64_encode" -> ScalarFunction.Base64Encode
         | "base64_decode" -> ScalarFunction.Base64Decode
@@ -1435,6 +1480,8 @@ type ScalarFunction =
         | "list_zip_shortest" -> ScalarFunction.ListZip true
         | "list_numbers" -> ScalarFunction.ListNumbers
         | "list_indices" -> ScalarFunction.ListIndices
+        | "equi_width_bins" -> ScalarFunction.EquiWidthBins false
+        | "nice_equi_width_bins" -> ScalarFunction.EquiWidthBins true
         | "series_count" -> ScalarFunction.SeriesCount false
         | "series_count_with_stop" -> ScalarFunction.SeriesCount true
         | "list_mode" -> ScalarFunction.ListMode false

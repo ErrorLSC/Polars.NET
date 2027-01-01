@@ -8,6 +8,7 @@ module internal SqlTimeFunctions =
     open SqlBinding
     open SqlConversions
     open SqlTimes
+    open SqlOperators
     open SqlScalarCalls
 
     /// Their names.
@@ -16,7 +17,9 @@ module internal SqlTimeFunctions =
               "minute"; "second"; "isodow"; "week"; "weekofyear"; "isoyear"; "yearweek"; "decade"; "century"; "millennium"; "millisecond"; "microsecond"; "epoch"
               "epoch_ms"; "strftime"; "strptime"; "try_strptime"; "make_date"; "timezone"; "now"; "current_timestamp"; "transaction_timestamp"; "today"
               "current_date"; "localtimestamp"; "localtime"; "current_time"; "to_timestamp"; "make_time"; "make_timestamp"; "dayname"; "monthname"; "date_diff"
-              "datediff"; "date_sub"; "datesub"; "last_day" ]
+              "datediff"; "date_sub"; "datesub"; "last_day"; "days_in_month"; "epoch_us"; "epoch_ns"; "era"; "julian"; "nanosecond"; "timezone_hour"
+              "timezone_minute"; "make_timestamp_ms"; "make_timestamp_ns"; "make_timestamptz"; "to_weeks"; "to_days"; "to_hours"; "to_minutes"; "to_seconds"
+              "to_milliseconds"; "to_microseconds" ]
 
     /// The value of a call of one of them.
     let bind (f: SqlScalarCall) : SqlValue =
@@ -47,18 +50,62 @@ module internal SqlTimeFunctions =
             arity [ 1 ]
             let field = if name = "dayofmonth" then "DAY" else name.ToUpperInvariant()
             datePartOf binder span call.Arguments.[0].Span $"{name}()" field args.[0]
-        | "epoch_ms" ->
-            // The milliseconds since 1970-01-01 00:00:00, a BIGINT; those begun before it are counted down.
+        | "epoch_ms"
+        | "epoch_us"
+        | "epoch_ns" ->
+            // The milliseconds, microseconds or nanoseconds since 1970-01-01 00:00:00, a BIGINT, those begun before it counted down; of a time of day those since midnight,
+            // of an interval its length.
             arity [ 1 ]
-            match SqlTypes.classify args.[0].Type with
-            | SqlTypeClass.Date
-            | SqlTypeClass.Instant
-            | SqlTypeClass.Timestamp ->
-                let micros = ScalarExpr.Cast(ScalarExpr.Cast((utcClock args.[0]).Expr, LogicalTypes.Datetime, false), LogicalTypes.Int64, false)
-                value (ScalarExpr.Binary(BinaryOp.FloorDivide, micros, lit (LiteralValue.Int64 1_000L))) LogicalTypes.Int64
-            | SqlTypeClass.Time -> value (ScalarExpr.Binary(BinaryOp.TruncatedDivide, microsOfDay args.[0].Expr, lit (LiteralValue.Int64 1_000L))) LogicalTypes.Int64
-            | SqlTypeClass.Null -> nullOf LogicalTypes.Int64
-            | _ -> fail binder call.Arguments.[0].Span $"epoch_ms() takes a date, a time or a timestamp, not {SqlTypes.display args.[0].Type}" None
+            epochOf binder call.Arguments.[0].Span name args.[0]
+        | "nanosecond" ->
+            // The nanoseconds since the minute began, the seconds included, a BIGINT.
+            arity [ 1 ]
+            nanosecondOf binder call.Arguments.[0].Span args.[0]
+        | "era" ->
+            // 1 from year 1 on, 0 before it.
+            arity [ 1 ]
+            let year = datePartOf binder span call.Arguments.[0].Span "era()" "YEAR" args.[0]
+            value (ScalarExpr.Cast(ScalarExpr.Binary(BinaryOp.Gt, year.Expr, lit (LiteralValue.Int32 0)), LogicalTypes.Int32, false)) LogicalTypes.Int32
+        | "julian" ->
+            // The days since noon of -4713-11-24, counted from midnight as DuckDB has them: the day's number, and what of the day has passed.
+            arity [ 1 ]
+            julianOf binder call.Arguments.[0].Span args.[0]
+        | "timezone_hour"
+        | "timezone_minute" ->
+            // How far the query's clocks are ahead of UTC at an instant: its whole hours, and the minutes beside them.
+            arity [ 1 ]
+            let seconds = zoneOffset binder call.Arguments.[0].Span name args.[0]
+            let of' (op: BinaryOp) (e: ScalarExpr) (n: int64) = ScalarExpr.Binary(op, e, lit (LiteralValue.Int64 n))
+            let part = if name = "timezone_hour" then of' BinaryOp.TruncatedDivide seconds 3_600L else of' BinaryOp.TruncatedDivide (of' BinaryOp.Modulo seconds 3_600L) 60L
+            value (ScalarExpr.Cast(part, LogicalTypes.Int32, false)) LogicalTypes.Int32
+        | "to_weeks" | "to_days" | "to_hours" | "to_minutes" | "to_microseconds" ->
+            // So many of a unit as a length of time.
+            arity [ 1 ]
+            let each =
+                match name with
+                | "to_weeks" -> 604_800_000_000L
+                | "to_days" -> 86_400_000_000L
+                | "to_hours" -> 3_600_000_000L
+                | "to_minutes" -> 60_000_000L
+                | _ -> 1L
+            let count = whole binder call.Arguments.[0].Span $"The argument of {name}()" args.[0]
+            value (ScalarExpr.Cast(timesOrFail $"{name}({{}}): an INTERVAL is not as long" count each, LogicalTypes.Duration, false)) LogicalTypes.Duration
+        | "to_seconds"
+        | "to_milliseconds" ->
+            // (To the microsecond, half to even.)
+            arity [ 1 ]
+            let count = doubleArg 0
+            let micros = ScalarExpr.Binary(BinaryOp.Multiply, count, lit (LiteralValue.Float64(if name = "to_seconds" then 1_000_000.0 else 1_000.0)))
+            let rounded = fn ScalarFunction.NarrowOrNull [ fn (ScalarFunction.Round RoundMode.HalfToEven) [ micros ] LogicalTypes.Float64 ] LogicalTypes.Int64
+            let held = fn (ScalarFunction.RequirePresent $"{name}({{}}): an INTERVAL is not as long") [ rounded; count; ScalarExprOps.unguarded ] LogicalTypes.Int64
+            value (ScalarExpr.Cast(held, LogicalTypes.Duration, false)) LogicalTypes.Duration
+        | "make_timestamp_ms" ->
+            arity [ 1 ]
+            let count = whole binder call.Arguments.[0].Span "The argument of make_timestamp_ms()" args.[0]
+            value (ScalarExpr.Cast(timesOrFail "make_timestamp_ms({}): there is no such time" count 1_000L, LogicalTypes.Datetime, false)) LogicalTypes.Datetime
+        | "make_timestamp_ns" ->
+            arity [ 1 ]
+            value (ScalarExpr.Cast(whole binder call.Arguments.[0].Span "The argument of make_timestamp_ns()" args.[0], nanoTime, false)) nanoTime
         | "strftime" ->
             // The text of a date (its midnight) or a timestamp by a format; the two in either order.
             arity [ 2 ]
@@ -105,13 +152,42 @@ module internal SqlTimeFunctions =
                 value (fn (ScalarFunction.RequirePresent $"The text '{{}}' is no date or time of the format '{shown}' (try_strptime gives NULL instead)") [ time; s; ScalarExprOps.unguarded ] LogicalTypes.Datetime) LogicalTypes.Datetime
         | "make_date" ->
             // The date of a year, a month and a day: one there is not fails the query.
-            arity [ 3 ]
-            let parts = List.init 3 (fun i -> whole binder call.Arguments.[i].Span $"Argument {i + 1} of make_date()" args.[i])
+            // Of one argument: a struct of these three, or the days since 1970-01-01.
+            arity [ 1; 3 ]
+            let ofDays =
+                match args with
+                | [ days ] when SqlTypes.isInteger days.Type || SqlTypes.isNull days.Type ->
+                    let days = whole binder call.Arguments.[0].Span "The argument of make_date()" days
+                    let isIn = ScalarExpr.Binary(BinaryOp.And, ScalarExpr.Binary(BinaryOp.GtEq, days, lit (LiteralValue.Int64 -719_162L)), ScalarExpr.Binary(BinaryOp.LtEq, days, lit (LiteralValue.Int64 2_932_896L)))
+                    let date = ScalarExpr.Conditional(isIn, SqlFunctions.dateOfDays (ScalarExpr.Cast(days, LogicalTypes.Int32, false)), lit (LiteralValue.Null LogicalTypes.Date))
+                    Some(value (fn (ScalarFunction.RequirePresent "make_date({}): the day so many after 1970-01-01 is not from year 1 to 9999") [ date; days; ScalarExprOps.unguarded ] LogicalTypes.Date) LogicalTypes.Date)
+                | _ -> None
+            match ofDays with
+            | Some date -> date
+            | None ->
+            let parts =
+                match args with
+                | [ one ] ->
+                    let refuse () =
+                        fail binder call.Arguments.[0].Span $"make_date() of one argument takes the days since 1970-01-01 or a struct of year, month and day, not {SqlTypes.display one.Type}"
+                            (Some "make_date({'year': 2024, 'month': 2, 'day': 29}), or a text cast: x::DATE.")
+                    match SqlTypes.classify one.Type with
+                    | SqlTypeClass.Struct fields when fields.Length = 3 ->
+                        [ "year"; "month"; "day" ]
+                        |> List.map (fun part ->
+                            match fields |> List.tryFind (fun (name, _) -> String.Equals(name, part, StringComparison.OrdinalIgnoreCase)) with
+                            | Some field -> whole binder call.Arguments.[0].Span $"The {part} of make_date()" (value (fieldOf one.Expr field) (snd field))
+                            | None -> refuse ())
+                    | _ -> refuse ()
+                | _ -> List.init 3 (fun i -> whole binder call.Arguments.[i].Span $"Argument {i + 1} of make_date()" args.[i])
             let date = fn ScalarFunction.DtFromParts (parts |> List.map (fun p -> fn ScalarFunction.NarrowOrNull [ p ] LogicalTypes.Int32)) LogicalTypes.Date
             value (fn (ScalarFunction.RequirePresent "make_date({}, {}, {}): there is no such date from year 1 to 9999") (date :: parts @ [ ScalarExprOps.unguarded ]) LogicalTypes.Date) LogicalTypes.Date
         | "timezone" ->
             // An instant as what the clocks of a zone show, a time without a zone as the instant they show it at: `ts AT TIME ZONE 'zone'`.
-            arity [ 2 ]
+            // Of a time alone: the seconds the query's clocks are ahead of UTC then.
+            arity [ 1; 2 ]
+            if args.Length = 1 then value (zoneOffset binder call.Arguments.[0].Span name args.[0]) LogicalTypes.Int64
+            else
             let zone = zoneNamed binder call.Arguments.[0].Span args.[0]
             match SqlTypes.classify args.[1].Type with
             | SqlTypeClass.Instant -> value (inZone zone args.[1].Expr) LogicalTypes.Datetime
@@ -138,11 +214,18 @@ module internal SqlTimeFunctions =
                 if SqlTypes.isInteger args.[0].Type then ScalarExpr.Binary(BinaryOp.Multiply, whole binder call.Arguments.[0].Span "The seconds" args.[0], million)
                 else ScalarExpr.Cast(fn (ScalarFunction.Round RoundMode.HalfToEven) [ ScalarExpr.Binary(BinaryOp.Multiply, doubleArg 0, lit (LiteralValue.Float64 1_000_000.0)) ] LogicalTypes.Float64, LogicalTypes.Int64, false)
             value (ScalarExpr.Cast(micros, LogicalTypes.DatetimeUtc, false)) LogicalTypes.DatetimeUtc
+        | "make_timestamp"
+        | "make_timestamptz" when args.Length = 1 ->
+            // That so many microseconds after 1970-01-01 00:00.
+            let t = if name = "make_timestamp" then LogicalTypes.Datetime else LogicalTypes.DatetimeUtc
+            value (ScalarExpr.Cast(whole binder call.Arguments.[0].Span $"The argument of {name}()" args.[0], t, false)) t
         | "make_time"
-        | "make_timestamp" ->
-            // The time of an hour, a minute and the seconds, whole or not; the timestamp of a year, a month and a day before them.
+        | "make_timestamp"
+        | "make_timestamptz" ->
+            // The time of an hour, a minute and the seconds, whole or not; the timestamp of a year, a month and a day before them, and the instant the clocks of the query,
+            // or of a zone named behind them, show it at.
             let isTime = name = "make_time"
-            arity [ (if isTime then 3 else 6) ]
+            arity (if isTime then [ 3 ] elif name = "make_timestamp" then [ 1; 6 ] else [ 1; 6; 7 ])
             let parts = List.init (if isTime then 2 else 5) (fun i -> whole binder call.Arguments.[i].Span $"Argument {i + 1} of {name}()" args.[i])
             let seconds = doubleArg parts.Length
             let hour, minute = parts.[parts.Length - 2], parts.[parts.Length - 1]
@@ -163,7 +246,12 @@ module internal SqlTimeFunctions =
             let date = fn ScalarFunction.DtFromParts (parts |> List.take 3 |> List.map (fun p -> fn ScalarFunction.NarrowOrNull [ p ] LogicalTypes.Int32)) LogicalTypes.Date
             let midnight = ScalarExpr.Cast(ScalarExpr.Cast(date, LogicalTypes.Datetime, false), LogicalTypes.Int64, false)
             let time = ScalarExpr.Conditional(isClock, ScalarExpr.Cast(bin BinaryOp.Add midnight ofDay, LogicalTypes.Datetime, false), lit (LiteralValue.Null LogicalTypes.Datetime))
-            value (fn (ScalarFunction.RequirePresent "make_timestamp({}, {}, {}, {}, {}, {}): there is no such time from year 1 to 9999") (time :: parts @ [ seconds; ScalarExprOps.unguarded ]) LogicalTypes.Datetime) LogicalTypes.Datetime
+            let made = fn (ScalarFunction.RequirePresent $"{name}({{}}, {{}}, {{}}, {{}}, {{}}, {{}}): there is no such time from year 1 to 9999") (time :: parts @ [ seconds; ScalarExprOps.unguarded ]) LogicalTypes.Datetime
+            match args |> List.tryItem 6 with
+            | _ when name = "make_timestamp" -> value made LogicalTypes.Datetime
+            | Some zone when SqlTypes.isNull zone.Type -> nullOf LogicalTypes.DatetimeUtc
+            | Some zone -> value (fromZone (zoneNamed binder call.Arguments.[6].Span zone) LogicalTypes.Datetime made) LogicalTypes.DatetimeUtc
+            | None -> value (fromZone binder.Zone LogicalTypes.Datetime made) LogicalTypes.DatetimeUtc
         | "dayname"
         | "monthname" ->
             // English names, whatever the machine's language.
@@ -184,13 +272,8 @@ module internal SqlTimeFunctions =
         | "last_day" ->
             // The last day of the date's month.
             arity [ 1 ]
-            match SqlTypes.classify args.[0].Type with
-            | SqlTypeClass.Date
-            | SqlTypeClass.Timestamp
-            | SqlTypeClass.Instant
-            | SqlTypeClass.Null ->
-                let monthStart = (SqlFunctions.truncateDate "MONTH" (dateOf (local binder args.[0]))).Value
-                let next = fn ScalarFunction.DtOffsetMonths [ monthStart; lit (LiteralValue.Int32 1) ] LogicalTypes.Date
-                value (fn ScalarFunction.DtOffsetBy [ next; lit (LiteralValue.TimeSpan(TimeSpan.FromDays -1.0)) ] LogicalTypes.Date) LogicalTypes.Date
-            | _ -> fail binder call.Arguments.[0].Span $"last_day() takes a date or a timestamp, not {SqlTypes.display args.[0].Type}" None
+            lastDayOf binder call.Arguments.[0].Span name args.[0]
+        | "days_in_month" ->
+            arity [ 1 ]
+            value (SqlFunctions.datePart ScalarFunction.DtDay (lastDayOf binder call.Arguments.[0].Span name args.[0]).Expr) LogicalTypes.Int32
         | _ -> f.NotHere()

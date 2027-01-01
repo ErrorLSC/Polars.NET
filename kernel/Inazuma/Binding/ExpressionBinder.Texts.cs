@@ -178,6 +178,17 @@ internal sealed partial class ExpressionBinder
                 return Mapped(e, bytes, StringViewType.Default, node, (in block, scratch, memo, wanted) => TextBlocks.BytesShown(block, BytesText.HexUpper, scratch, memo, wanted));
             case ScalarExpr.Function { func: { IsHexEncode: true } or { IsBase64Encode: true }, args: [var bytes] } f when IsBinary(bytes):
                 return Mapped(e, bytes, StringViewType.Default, node, (in block, scratch, memo, wanted) => TextBlocks.BytesShown(block, f.func.IsHexEncode ? BytesText.HexLower : BytesText.Base64, scratch, memo, wanted));
+            case ScalarExpr.Function { func.IsBinaryEncode: true, args: [var bytes] } when IsBinary(bytes):
+                return Mapped(e, bytes, StringViewType.Default, node, (in block, scratch, memo, wanted) => TextBlocks.BytesShown(block, BytesText.Binary, scratch, memo, wanted));
+            case ScalarExpr.Function { func.IsBinaryEncode: true, args: [var number] } when TypeOf(number) is Int64Type or UInt64Type:
+            {
+                bool isSigned = TypeOf(number) is Int64Type;
+                return Mapped(e, number, StringViewType.Default, node, (in block, scratch, memo, wanted) => isSigned ? TextBlocks.BinaryOf<long>(block, scratch, memo, wanted) : TextBlocks.BinaryOf<ulong>(block, scratch, memo, wanted));
+            }
+            case ScalarExpr.Function { func.IsNumberInBase: true, args: [var number, var radix, var length] } when TypeOf(number) is Int64Type && TypeOf(radix) is Int64Type && TypeOf(length) is Int64Type:
+                return ByRow([number, radix, length], static (inputs, scratch, room) => TextBlocks.InBase(inputs[0], inputs[1], inputs[2], scratch, room));
+            case ScalarExpr.Function { func.IsBarText: true, args: [var number, var least, var greatest, var width] } bar when bar.args.All(a => TypeOf(a) is DoubleType):
+                return ByRow([number, least, greatest, width], static (inputs, scratch, room) => TextBlocks.Bars(inputs[0], inputs[1], inputs[2], inputs[3], scratch, room));
             case ScalarExpr.Function { func: { IsHexDecode: true } or { IsBase64Decode: true }, args: [var text] } f when IsText(text):
                 return Mapped(e, text, BinaryViewType.Default, node, (in block, scratch, memo, wanted) => TextBlocks.BytesRead(block, f.func.IsBase64Decode, scratch, memo, wanted));
             case ScalarExpr.Function { func.IsBinaryDecode: true, args: [var text] } when IsText(text):

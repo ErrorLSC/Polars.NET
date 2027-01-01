@@ -33,7 +33,7 @@ module internal SqlExpressions =
         Set.unionMany (vectorNames :: List.map fst valueFunctions)
         + set [ "array_apply"; "array_filter"; "array_transform"; "array_zip"; "grouping"; "if"; "iif"; "list_apply"; "list_filter"; "list_transform"; "list_zip"
                 "unnest"; "add"; "subtract"; "multiply"; "date_add"; "like_escape"; "not_like_escape"; "ilike_escape"; "not_ilike_escape"; "constant_or_null"
-                "array_extract"; "list_extract"; "list_element"; "list_value"; "array_value" ]
+                "array_extract"; "list_extract"; "list_element"; "list_value"; "array_value"; "ago" ]
         + set otherNames.Keys
 
     /// The names of SQL's own functions.
@@ -868,6 +868,10 @@ module internal SqlExpressions =
             node (SqlExprKind.Case(None, [ anyNull, { Kind = SqlExprKind.Literal SqlLiteral.Null; Span = span } ], Some x))
         | ("list_extract" | "list_element" | "array_extract"), [ x; key ] -> node (SqlExprKind.Subscript(x, key))
         | "list_value", items -> node (SqlExprKind.ArrayLiteral items)
+        | "ago", [ interval ] ->
+            let now = { Name = [ { Text = "now"; Quoted = false; Span = span } ]; Distinct = false; Star = false; Arguments = []; OrderBy = []; IgnoreNulls = false; Filter = None; Over = None }
+            let interval = match interval.Kind with SqlExprKind.Literal(SqlLiteral.String text) -> { interval with Kind = SqlExprKind.Literal(SqlLiteral.Interval(text, "")) } | _ -> interval
+            node (SqlExprKind.Binary(SqlBinaryOp.Subtract, { Kind = SqlExprKind.Function now; Span = span }, interval))
         | _ -> None
 
     /// `single(x)`: the one value of the group that is not NULL, NULL where there is none. More than one fails the query, and says of which group. (No

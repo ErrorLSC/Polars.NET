@@ -105,6 +105,13 @@ count beyond the width taken modulo it (.NET's `<<` and `>>`, a negative value k
 by a check around them: for a count that is not from 0 to the type's width less one, and to the left for a negative number and for one that
 leaves its type. `AggKind.BitAnd`, `BitOr` and `BitXor` do the same over a group's values, nulls passed over; null over none.
 
+**Functions of numbers SQL has.** `Gamma` is infinity of its sign at a zero, NaN at a negative whole number and infinity above 171.6; `LogGamma` is the logarithm of its magnitude, infinity at 0
+and at a negative whole number. `EvenFromZero` is the nearest even whole number no nearer to zero (2.1 is 4, -0.0 stays). `FloorRemainder` (SQL's `fmod`) has the divisor's sign where
+`Modulo` has the dividend's; it is 0.0 where nothing is left, NaN by 0 and of an infinity. `GreatestCommonDivisor`, `LeastCommonMultiple`, `Factorial` and `Combinations` are exact, the last
+two a DECIMAL(38, 0), and null where there is none or the type has no room for it: SQL's `gcd`, `lcm`, `factorial` and `binom` fail the query there, naming the numbers. `NumberInBase` and
+`BarText` are null for arguments outside of their range, and SQL's `to_base` and `bar` fail so too. `BinaryEncode` writes an integer below 0 by its two's complement. `EquiWidthBins` counts down
+from the greatest value, so that it is the last end; nice ones end at the multiple of their width at or above it, and may be up to twice as many as were asked for.
+
 **Decimals.** Decimals are fixed-point. A decimal value has its column's scale, so its string form carries that
 scale (2.500, not 2.5), while its value is the same.
 
@@ -313,6 +320,9 @@ rounded half away from zero (DuckDB makes a DOUBLE of it: 1.255 is 1.25 there), 
 
 **Units between two times.** SQL's `date_diff` counts the boundaries of a unit that lie between, `date_sub` the units that have passed whole: a month is full on the day of the month it began
 on, or on the last day of a month without such a day (January 31 to February 29 is one). Days and longer units of instants are those of the query's clocks.
+
+**Lengths of time counted.** SQL's `to_days(n)`, `to_hours(n)` and the like, `make_timestamp_ms` and `epoch_ns` fail the query where the product leaves a BIGINT: it never wraps, as a product
+of integers does. `ago(i)` is `now() - i`: days and months written out are those of the query's clocks.
 
 **`RandomNumber`** (SQL's `random()`) is from 0 to 1, without 1, another one for each row and each place it is written at. It takes no seed: the order rows are computed in is nobody's
 promise. A sample that comes again is `hash(id, 42) % 100 < 10`.

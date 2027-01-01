@@ -280,8 +280,8 @@ module internal SqlOperators =
                 value (asserted 0L (int64 (width - 1)) range range wide kept) x.Type
         | _ -> nullOf LogicalTypes.Null
 
-    /// `round(x, -places)`: to tens, hundreds and so on, halves away from 0.
-    let roundedToTens (binder: SqlBinder) (span: SqlSpan) (x: SqlValue) (places: int) : SqlValue =
+    /// `round(x, -places)`: to tens, hundreds and so on, halves away from 0, or to the even neighbour (`round_even`).
+    let roundedToTens (binder: SqlBinder) (span: SqlSpan) (toEven: bool) (x: SqlValue) (places: int) : SqlValue =
         let zero (t: LogicalType) =
             let none = ScalarExpr.Unary(UnaryOp.IsNull, x.Expr)
             value (ScalarExpr.Cast(ScalarExpr.Conditional(none, lit (LiteralValue.Null LogicalTypes.Int32), lit (LiteralValue.Int32 0)), t, false)) t
@@ -291,7 +291,11 @@ module internal SqlOperators =
             let step = Seq.fold (fun n _ -> n * 10m) 1m (seq { 1 .. places })
             let v = ScalarExpr.Cast(x.Expr, wide, false)
             let over = bin BinaryOp.Modulo v (number step)
-            let up = ScalarExpr.Conditional(bin BinaryOp.GtEq over (number (step / 2m)), number step, ScalarExpr.Conditional(bin BinaryOp.LtEq over (number (-step / 2m)), number -step, number 0m))
+            // (Half a step goes up from an odd multiple alone: one and a half are over the last even one.)
+            let isUp (side: decimal) =
+                let past = bin (if side > 0m then (if toEven then BinaryOp.Gt else BinaryOp.GtEq) elif toEven then BinaryOp.Lt else BinaryOp.LtEq) over (number (side * step / 2m))
+                if toEven then bin BinaryOp.Or past (bin BinaryOp.Eq (bin BinaryOp.Modulo v (number (2m * step))) (number (side * 3m * step / 2m))) else past
+            let up = ScalarExpr.Conditional(isUp 1m, number step, ScalarExpr.Conditional(isUp -1m, number -step, number 0m))
             bin BinaryOp.Add (bin BinaryOp.Subtract v over) up
         match SqlTypes.classify x.Type with
         | SqlTypeClass.Null -> nullOf x.Type
@@ -308,7 +312,7 @@ module internal SqlOperators =
             let rounded = SqlTypes.decimal (min SqlTypes.maxPrecision (p - s + 1), 0)
             if places > p - s then zero rounded
             elif places + 1 + s > SqlTypes.maxPrecision || places > 28 then
-                fail binder span $"round() of a {SqlTypes.display x.Type} to {places} places before the point needs more than {SqlTypes.maxPrecision} digits" (Some "Cast it to a DECIMAL of fewer digits, or to DOUBLE.")
+                fail binder span $"Rounding a {SqlTypes.display x.Type} to {places} places before the point takes more than {SqlTypes.maxPrecision} digits" (Some "Cast it to a DECIMAL of fewer digits, or to DOUBLE.")
             else
                 let wide = SqlTypes.decimal (SqlTypes.maxPrecision, s)
                 value (ScalarExpr.Cast(whole wide (fun n -> ScalarExpr.Cast(lit (LiteralValue.Decimal n), wide, false)), rounded, false)) rounded
@@ -317,7 +321,7 @@ module internal SqlOperators =
         | _ ->
             let step = lit (LiteralValue.Float64(Double.Parse($"1e{places}", CultureInfo.InvariantCulture)))
             let steps = ScalarExpr.Binary(BinaryOp.Divide, ScalarExpr.Cast(x.Expr, LogicalTypes.Float64, false), step)
-            let rounded = ScalarExpr.Function(ScalarFunction.Round RoundMode.HalfAwayFromZero, [ steps; lit (LiteralValue.Int32 0) ], LogicalTypes.Float64)
+            let rounded = ScalarExpr.Function(ScalarFunction.Round(if toEven then RoundMode.HalfToEven else RoundMode.HalfAwayFromZero), [ steps; lit (LiteralValue.Int32 0) ], LogicalTypes.Float64)
             value (ScalarExpr.Cast(ScalarExpr.Binary(BinaryOp.Multiply, rounded, step), x.Type, false)) x.Type
 
     /// Lists of one type one behind another (`a || b`, list_concat): NULL when one of them is.

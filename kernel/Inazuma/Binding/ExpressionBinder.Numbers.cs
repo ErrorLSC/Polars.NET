@@ -55,6 +55,23 @@ internal sealed partial class ExpressionBinder
                 if (x == None || y == None) return None;
                 return Made(e, floating, [x, y], target => new MathStep2(target, x, y, floating, function));
             }
+            case ScalarExpr.Function { func: { IsGreatestCommonDivisor: true } or { IsLeastCommonMultiple: true } or { IsCombinations: true }, args: [var first, var second] } f when TypeOf(first) is Int64Type && TypeOf(second) is Int64Type:
+            {
+                int x = Bind(first, node), y = Bind(second, node);
+                if (x == None || y == None) return None;
+                RowKernelStep.Kernel kernel = f.func switch
+                {
+                    { IsGreatestCommonDivisor: true } => static (inputs, scratch) => WholeNumberBlocks.GreatestDivisors(inputs[0], inputs[1], scratch),
+                    { IsLeastCommonMultiple: true } => static (inputs, scratch) => WholeNumberBlocks.LeastMultiples(inputs[0], inputs[1], scratch),
+                    _ => static (inputs, scratch) => WholeNumberBlocks.Combinations(inputs[0], inputs[1], scratch),
+                };
+                return f.func.IsCombinations ? Made(e, new Decimal128Type(38, 0), [x, y], target => new RowKernelStep(target, [x, y], kernel)) : Made(e, Int64Type.Default, [x, y], target => new RowKernelStep(target, [x, y], kernel));
+            }
+            case ScalarExpr.Function { func.IsFactorial: true, args: [var number] } when TypeOf(number) is Int64Type:
+            {
+                int input = Bind(number, node);
+                return input == None ? None : Made(e, new Decimal128Type(38, 0), [input], target => new RowKernelStep(target, [input], static (inputs, scratch) => WholeNumberBlocks.Factorials(inputs[0], scratch)));
+            }
             // Each operand is bound once: what of them is no number is compared by its register.
             case ScalarExpr.Function { func: ScalarFunction.Extremum { greatest: var greatest, rule: var rule }, args: [var first, var second] }:
             {
@@ -134,6 +151,9 @@ internal sealed partial class ExpressionBinder
             { IsAtanh: true } => MathFunction.Atanh,
             { IsLog2: true } => MathFunction.Log2,
             { IsLog10: true } => MathFunction.Log10,
+            { IsGamma: true } => MathFunction.Gamma,
+            { IsLogGamma: true } => MathFunction.LogGamma,
+            { IsEvenFromZero: true } => MathFunction.Even,
             _ => null,
         };
 
@@ -143,6 +163,8 @@ internal sealed partial class ExpressionBinder
             { IsPow: true } => MathFunction2.Pow,
             { IsAtan2: true } => MathFunction2.Atan2,
             { IsIEEERemainder: true } => MathFunction2.Remainder,
+            { IsFloorRemainder: true } => MathFunction2.FloorRemainder,
+            { IsNextAfter: true } => MathFunction2.Next,
             _ => null,
         };
     }

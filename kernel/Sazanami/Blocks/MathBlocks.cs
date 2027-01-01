@@ -2,6 +2,7 @@ using System.Numerics;
 using System.Numerics.Tensors;
 using System.Runtime.Intrinsics;
 using Kaminari.Sazanami.Filters;
+using Kaminari.Sazanami.Kernels;
 
 namespace Kaminari.Sazanami.Blocks;
 
@@ -31,6 +32,15 @@ internal enum MathFunction : byte
     Asinh,
     Acosh,
     Atanh,
+
+    /// <summary>The gamma function (<see cref="GammaFunction.Gamma"/>).</summary>
+    Gamma,
+
+    /// <summary>The natural logarithm of its magnitude (<see cref="GammaFunction.LogGamma"/>).</summary>
+    LogGamma,
+
+    /// <summary>The nearest even whole number no nearer to zero, of the number's sign.</summary>
+    Even,
 }
 
 /// <summary>A function of two floating numbers.</summary>
@@ -43,6 +53,12 @@ internal enum MathFunction2 : byte
 
     /// <summary>What is left of the first by the multiple of the second nearest to it (<see cref="Math.IEEERemainder"/>).</summary>
     Remainder,
+
+    /// <summary>What is left of the first by the multiple of the second at or below it (above it, where the second is below 0): of the second's sign; 0.0 where nothing is, NaN by 0 and of an infinity.</summary>
+    FloorRemainder,
+
+    /// <summary>The number next to the first on the way to the second, which it is where they are equal.</summary>
+    Next,
 }
 
 /// <summary>
@@ -87,6 +103,9 @@ internal static unsafe class MathBlocks
                 case MathFunction.Asinh: Each<Asinh>(values, results); break;
                 case MathFunction.Acosh: Each<Acosh>(values, results); break;
                 case MathFunction.Atanh: Each<Atanh>(values, results); break;
+                case MathFunction.Gamma: Each<Gamma>(values, results); break;
+                case MathFunction.LogGamma: Each<LogGamma>(values, results); break;
+                case MathFunction.Even: Each<Even>(values, results); break;
                 default: throw new ArgumentOutOfRangeException(nameof(function));
             }
             return ColumnBlock.Flat(StorageTypes.Of<T>(), target, flat.Valid, length);
@@ -154,6 +173,8 @@ internal static unsafe class MathBlocks
             case MathFunction2.Pow: Each<Pow>(x, y, results); break;
             case MathFunction2.Atan2: Each<Atan2>(x, y, results); break;
             case MathFunction2.Remainder: Each<Remainder>(x, y, results); break;
+            case MathFunction2.FloorRemainder: Each<FloorRemainder>(x, y, results); break;
+            case MathFunction2.Next: Each<Next>(x, y, results); break;
             default: throw new ArgumentOutOfRangeException(nameof(function));
         }
         return ColumnBlock.Flat(StorageTypes.Of<T>(), target, BlockKernels.ValidInBoth(a, b, scratch), length);
@@ -264,8 +285,34 @@ internal static unsafe class MathBlocks
     private readonly struct Asinh : IOne { public static T Of<T>(T x) where T : IFloatingPointIeee754<T> => T.Asinh(x); }
     private readonly struct Acosh : IOne { public static T Of<T>(T x) where T : IFloatingPointIeee754<T> => T.Acosh(x); }
     private readonly struct Atanh : IOne { public static T Of<T>(T x) where T : IFloatingPointIeee754<T> => T.Atanh(x); }
+    private readonly struct Gamma : IOne { public static T Of<T>(T x) where T : IFloatingPointIeee754<T> => T.CreateTruncating(GammaFunction.Gamma(double.CreateTruncating(x))); }
+    private readonly struct LogGamma : IOne { public static T Of<T>(T x) where T : IFloatingPointIeee754<T> => T.CreateTruncating(GammaFunction.LogGamma(double.CreateTruncating(x))); }
+
+    private readonly struct Even : IOne
+    {
+        public static T Of<T>(T x) where T : IFloatingPointIeee754<T>
+        {
+            T two = T.One + T.One;
+            return T.CopySign(T.Ceiling(T.Ceiling(T.Abs(x)) / two) * two, x);
+        }
+    }
+
     private readonly struct LogTo : ITwo { public static T Of<T>(T x, T y) where T : IFloatingPointIeee754<T> => T.Log(x, y); }
     private readonly struct Pow : ITwo { public static T Of<T>(T x, T y) where T : IFloatingPointIeee754<T> => T.Pow(x, y); }
     private readonly struct Atan2 : ITwo { public static T Of<T>(T x, T y) where T : IFloatingPointIeee754<T> => T.Atan2(x, y); }
     private readonly struct Remainder : ITwo { public static T Of<T>(T x, T y) where T : IFloatingPointIeee754<T> => T.Ieee754Remainder(x, y); }
+
+    private readonly struct FloorRemainder : ITwo
+    {
+        public static T Of<T>(T x, T y) where T : IFloatingPointIeee754<T>
+        {
+            T rest = x % y;
+            return rest == T.Zero ? T.Zero : T.IsNegative(rest) != T.IsNegative(y) ? rest + y : rest;
+        }
+    }
+
+    private readonly struct Next : ITwo
+    {
+        public static T Of<T>(T x, T y) where T : IFloatingPointIeee754<T> => x < y ? T.BitIncrement(x) : x > y ? T.BitDecrement(x) : x == y ? y : T.NaN;
+    }
 }

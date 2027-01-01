@@ -1147,6 +1147,8 @@ internal static class PolarsScalarLowerer
                 throw new NotSupportedException("strip_accents, overlay, url_encode, url_decode, format_bytes, parse_formatted_bytes, from_binary, md5_number_lower and md5_number_upper are not supported by the Polars engine.");
             case ({ IsUuidVersion: true } or { IsUuidTime: true }, _):
                 throw new NotSupportedException("What a UUID says of itself (uuid_extract_version, uuid_extract_timestamp) is not supported by the Polars engine.");
+            case ({ IsBinaryEncode: true } or { IsNumberInBase: true } or { IsBarText: true } or { IsEquiWidthBins: true }, _):
+                throw new NotSupportedException("Digits to a base (bin, to_binary, to_base), bars (bar) and bins (equi_width_bins) are not supported by the Polars engine.");
             case (ScalarFunction.JsonRead or ScalarFunction.JsonReadAll, _) or ({ IsJsonValid: true }, _):
                 throw new NotSupportedException("SQL's functions of JSON (->, ->>, json_...) are not supported by the Polars engine.");
             case (ScalarFunction.FormattedText, _):
@@ -1193,6 +1195,9 @@ internal static class PolarsScalarLowerer
             case ({ IsAsinh: true }, [var value]): return PolarsWrapper.DotNetMath(L(value), 2);
             case ({ IsAcosh: true }, [var value]): return PolarsWrapper.DotNetMath(L(value), 3);
             case ({ IsAtanh: true }, [var value]): return PolarsWrapper.DotNetMath(L(value), 4);
+            case ({ IsGamma: true } or { IsLogGamma: true } or { IsEvenFromZero: true } or { IsFloorRemainder: true } or { IsNextAfter: true } or { IsGreatestCommonDivisor: true }
+                or { IsLeastCommonMultiple: true } or { IsFactorial: true } or { IsCombinations: true }, _):
+                throw new NotSupportedException($"{fn.Name}: gamma, lgamma, even, fmod, nextafter, gcd, lcm, factorial and binom are not supported by the Polars engine.");
             case ({ IsIEEERemainder: true }, [var x, var y]): return PolarsWrapper.DotNetMath(L(x), L(y), 0);
             case ({ IsScaleB: true }, [var x, var n]): return PolarsWrapper.DotNetMath(L(x), L(n), 1);
             case ({ IsFusedMultiplyAdd: true }, [var a, var b, var c]): return PolarsWrapper.DotNetFusedMultiplyAdd(L(a), L(b), L(c));

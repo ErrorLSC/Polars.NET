@@ -569,6 +569,101 @@ module internal SqlTimes =
         | SqlExprKind.Binary(SqlBinaryOp.Multiply, { Kind = SqlExprKind.Literal(SqlLiteral.Interval(text, unit)); Span = span }, times) -> Some(readInterval binder span text unit, Some times)
         | _ -> None
 
+    /// A timestamp in nanoseconds.
+    let nanoTime = LogicalType.Arrow(Apache.Arrow.Types.TimestampType(Apache.Arrow.Types.TimeUnit.Nanosecond, (null: string)))
+
+    /// A BIGINT times `n`; one BIGINT does not hold fails the query with `message`, its {} the count. (An integer's product alone wraps.)
+    let timesOrFail (message: string) (count: ScalarExpr) (n: int64) : ScalarExpr =
+        if n = 1L then count
+        else
+            let wide = LogicalTypes.decimalOf 38 0
+            let product = ScalarExpr.Binary(BinaryOp.Multiply, ScalarExpr.Cast(count, wide, false), ScalarExpr.Cast(lit (LiteralValue.Decimal(decimal n)), wide, false))
+            let held = ScalarExpr.Function(ScalarFunction.NarrowOrNull, [ product ], LogicalTypes.Int64)
+            ScalarExpr.Function(ScalarFunction.RequirePresent message, [ held; count; ScalarExprOps.unguarded ], LogicalTypes.Int64)
+
+    let private int64Of (e: ScalarExpr) = ScalarExpr.Cast(e, LogicalTypes.Int64, false)
+    let private by (op: BinaryOp) (e: ScalarExpr) (n: int64) = ScalarExpr.Binary(op, e, lit (LiteralValue.Int64 n))
+
+    /// The microseconds of a date, a timestamp or an instant since 1970-01-01 00:00:00 (UTC's, of an instant).
+    let private epochMicros (v: SqlValue) = int64Of (ScalarExpr.Cast((utcClock v).Expr, LogicalTypes.Datetime, false))
+
+    /// (A month has no one length: what reads the length of an interval takes none of months.)
+    let private ofNoMonths (binder: SqlBinder) (span: SqlSpan) (name: string) (v: SqlValue) =
+        match v.Expr with
+        | CalendarInterval _ -> fail binder span $"{name}() reads the length of an interval, and a month has no one length" (Some "Write it in days: INTERVAL '30 days'.")
+        | _ -> ()
+
+    /// `epoch_ms(v)`, `epoch_us(v)`, `epoch_ns(v)`.
+    let epochOf (binder: SqlBinder) (span: SqlSpan) (name: string) (v: SqlValue) : SqlValue =
+        ofNoMonths binder span name v
+        let whole (e: ScalarExpr) = value e LogicalTypes.Int64
+        let ofMicros (divide: BinaryOp) (micros: ScalarExpr) =
+            match name with
+            | "epoch_ms" -> whole (by divide micros 1_000L)
+            | "epoch_us" -> whole micros
+            | _ -> whole (timesOrFail "epoch_ns() of a time {} microseconds from 1970-01-01: a BIGINT does not hold its nanoseconds" micros 1_000L)
+        match SqlTypes.classify v.Type with
+        | SqlTypeClass.Timestamp when name = "epoch_ns" && ticksPerSecond v.Type = 1_000_000_000L -> whole (int64Of v.Expr)
+        | SqlTypeClass.Date
+        | SqlTypeClass.Instant
+        | SqlTypeClass.Timestamp -> ofMicros BinaryOp.FloorDivide (epochMicros v)
+        | SqlTypeClass.Time when name = "epoch_ns" -> whole (nanosOfDay v.Expr)
+        | SqlTypeClass.Time -> ofMicros BinaryOp.TruncatedDivide (microsOfDay v.Expr)
+        | SqlTypeClass.Interval -> ofMicros BinaryOp.TruncatedDivide (int64Of v.Expr)
+        | SqlTypeClass.Null -> nullOf LogicalTypes.Int64
+        | _ -> fail binder span $"{name}() takes a date, a time, a timestamp or an interval, not {SqlTypes.display v.Type}" None
+
+    /// `nanosecond(v)`: the nanoseconds since the minute began.
+    let nanosecondOf (binder: SqlBinder) (span: SqlSpan) (v: SqlValue) : SqlValue =
+        ofNoMonths binder span "nanosecond" v
+        let inMinute (count: ScalarExpr) (perMinute: int64) = ScalarExpr.Binary(BinaryOp.Subtract, count, by BinaryOp.Multiply (by BinaryOp.FloorDivide count perMinute) perMinute)
+        let v = local binder v
+        match SqlTypes.classify v.Type with
+        | SqlTypeClass.Timestamp when ticksPerSecond v.Type = 1_000_000_000L -> value (inMinute (int64Of v.Expr) 60_000_000_000L) LogicalTypes.Int64
+        | SqlTypeClass.Date
+        | SqlTypeClass.Timestamp -> value (by BinaryOp.Multiply (inMinute (epochMicros v) 60_000_000L) 1_000L) LogicalTypes.Int64
+        | SqlTypeClass.Time -> value (by BinaryOp.Modulo (nanosOfDay v.Expr) 60_000_000_000L) LogicalTypes.Int64
+        | SqlTypeClass.Interval -> value (by BinaryOp.Multiply (by BinaryOp.Modulo (int64Of v.Expr) 60_000_000L) 1_000L) LogicalTypes.Int64
+        | SqlTypeClass.Null -> nullOf LogicalTypes.Int64
+        | _ -> fail binder span $"nanosecond() takes a date, a time, a timestamp or an interval, not {SqlTypes.display v.Type}" None
+
+    /// `julian(v)`: 2440588 on 1970-01-01, an instant's by the query's clocks.
+    let julianOf (binder: SqlBinder) (span: SqlSpan) (v: SqlValue) : SqlValue =
+        let float64 (e: ScalarExpr) = ScalarExpr.Cast(e, LogicalTypes.Float64, false)
+        let v = local binder v
+        let perDay = 86_400_000_000L
+        match SqlTypes.classify v.Type with
+        | SqlTypeClass.Date -> value (float64 (by BinaryOp.Add (int64Of (SqlFunctions.daysOf v.Expr)) 2_440_588L)) LogicalTypes.Float64
+        | SqlTypeClass.Timestamp ->
+            let micros = epochMicros v
+            let days = by BinaryOp.FloorDivide micros perDay
+            let rest = ScalarExpr.Binary(BinaryOp.Subtract, micros, by BinaryOp.Multiply days perDay)
+            let passed = ScalarExpr.Binary(BinaryOp.Divide, float64 rest, lit (LiteralValue.Float64(float perDay)))
+            value (ScalarExpr.Binary(BinaryOp.Add, float64 (by BinaryOp.Add days 2_440_588L), passed)) LogicalTypes.Float64
+        | SqlTypeClass.Null -> nullOf LogicalTypes.Float64
+        | _ -> fail binder span $"julian() takes a date or a timestamp, not {SqlTypes.display v.Type}" None
+
+    /// The seconds the query's clocks are ahead of UTC at an instant, a BIGINT; 0 at a time without a zone.
+    let zoneOffset (binder: SqlBinder) (span: SqlSpan) (name: string) (v: SqlValue) : ScalarExpr =
+        match SqlTypes.classify v.Type with
+        | SqlTypeClass.Instant -> by BinaryOp.TruncatedDivide (ScalarExpr.Binary(BinaryOp.Subtract, int64Of (local binder v).Expr, epochMicros v)) 1_000_000L
+        | SqlTypeClass.Timestamp
+        | SqlTypeClass.Time -> ScalarExpr.Conditional(ScalarExpr.Unary(UnaryOp.IsNull, v.Expr), lit (LiteralValue.Null LogicalTypes.Int64), lit (LiteralValue.Int64 0L))
+        | SqlTypeClass.Null -> lit (LiteralValue.Null LogicalTypes.Int64)
+        | _ -> fail binder span $"{name}() takes a timestamp, not {SqlTypes.display v.Type}" (if name = "timezone" then Some "With a zone before it, it is AT TIME ZONE: timezone('Asia/Tokyo', ts)." else None)
+
+    /// The last day of the month a date or a timestamp lies in.
+    let lastDayOf (binder: SqlBinder) (span: SqlSpan) (name: string) (v: SqlValue) : SqlValue =
+        match SqlTypes.classify v.Type with
+        | SqlTypeClass.Date
+        | SqlTypeClass.Timestamp
+        | SqlTypeClass.Instant
+        | SqlTypeClass.Null ->
+            let monthStart = (SqlFunctions.truncateDate "MONTH" (dateOf (local binder v))).Value
+            let next = ScalarExpr.Function(ScalarFunction.DtOffsetMonths, [ monthStart; lit (LiteralValue.Int32 1) ], LogicalTypes.Date)
+            value (ScalarExpr.Function(ScalarFunction.DtOffsetBy, [ next; lit (LiteralValue.TimeSpan(TimeSpan.FromDays -1.0)) ], LogicalTypes.Date)) LogicalTypes.Date
+        | _ -> fail binder span $"{name}() takes a date or a timestamp, not {SqlTypes.display v.Type}" None
+
     let rec constantDate (e: ScalarExpr) : LiteralValue option =
         let moved (from: ScalarExpr) (by: DateTime -> DateTime) =
             match constantDate from with

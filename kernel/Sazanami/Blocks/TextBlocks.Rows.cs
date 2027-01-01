@@ -231,6 +231,106 @@ internal static unsafe partial class TextBlocks
         return RewrittenByRow(flat, new Repeat((long*)many.Values), flat.Valid, scratch, room);
     }
 
+    /// <summary>
+    /// Int64 numbers in the digits 0 to 9 and A to Z to a base from 2 to 36, with zeros before them up to a length from 0 to 64 (both Int64, of the row); null where one of the
+    /// three is null or outside of that, and for a number below 0.
+    /// </summary>
+    public static ColumnBlock InBase(in ColumnBlock numbers, in ColumnBlock bases, in ColumnBlock lengths, BlockScratch scratch, TextRoom? room = null)
+    {
+        ColumnBlock flat = BlockKernels.Flatten(numbers, StorageType.Int64, scratch), by = BlockKernels.Flatten(bases, StorageType.Int64, scratch), least = BlockKernels.Flatten(lengths, StorageType.Int64, scratch);
+        by.Valid = BlockKernels.ValidInBoth(by, least, scratch);
+        flat.Valid = BlockKernels.ValidInBoth(flat, by, scratch);
+        return MadeByRow(flat, new BaseDigits((long*)by.Values, (long*)least.Values), scratch, room);
+    }
+
+    private readonly struct BaseDigits(long* bases, long* lengths) : IMaker
+    {
+        public static bool MayLack => true;
+
+        public long Most(in ColumnBlock flat, ulong* rows) => 64L * Rows(flat, rows);
+
+        public bool TryShort(in ColumnBlock flat, int row, UInt128* view) => false;
+
+        public int Write(in ColumnBlock flat, int row, Span<byte> to)
+        {
+            long number = ((long*)flat.Values)[row], by = bases[row], length = lengths[row];
+            if (number < 0 || by is < 2 or > 36 || length is < 0 or > 64) return -1;
+            int count = 0;
+            do
+            {
+                (number, long digit) = Math.DivRem(number, by);
+                to[count++] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"u8[(int)digit];
+            }
+            while (number != 0);
+            while (count < length) to[count++] = (byte)'0';
+            to[..count].Reverse();
+            return count;
+        }
+    }
+
+    /// <summary>
+    /// A bar for each Float64 number: as much of a width (from 1 to 1000 characters) as the number is of the way from a least to a greatest one, in blocks (█) and an eighth part
+    /// of one, filled up with spaces. Empty at the least, below it and for a NaN, full at the greatest and above. Null where one is, and for another width.
+    /// </summary>
+    public static ColumnBlock Bars(in ColumnBlock numbers, in ColumnBlock least, in ColumnBlock greatest, in ColumnBlock widths, BlockScratch scratch, TextRoom? room = null)
+    {
+        ColumnBlock flat = BlockKernels.Flatten(numbers, StorageType.Float64, scratch), low = BlockKernels.Flatten(least, StorageType.Float64, scratch);
+        ColumnBlock high = BlockKernels.Flatten(greatest, StorageType.Float64, scratch), wide = BlockKernels.Flatten(widths, StorageType.Float64, scratch);
+        low.Valid = BlockKernels.ValidInBoth(low, high, scratch);
+        wide.Valid = BlockKernels.ValidInBoth(wide, low, scratch);
+        flat.Valid = BlockKernels.ValidInBoth(flat, wide, scratch);
+        return MadeByRow(flat, new Bar((double*)low.Values, (double*)high.Values, (double*)wide.Values), scratch, room);
+    }
+
+    private readonly struct Bar(double* least, double* greatest, double* widths) : IMaker
+    {
+        // (█ and its parts have three bytes each in UTF-8.)
+        private const int BlockBytes = 3;
+
+        public static bool MayLack => true;
+
+        public long Most(in ColumnBlock flat, ulong* rows)
+        {
+            long total = 0;
+            for (int row = 0; row < flat.Length; row++)
+            {
+                if (IsSet(rows, row) && widths[row] is >= 1 and <= 1000) total += BlockBytes * ((long)widths[row] + 1);
+            }
+            return total;
+        }
+
+        public bool TryShort(in ColumnBlock flat, int row, UInt128* view) => false;
+
+        public int Write(in ColumnBlock flat, int row, Span<byte> to)
+        {
+            double number = ((double*)flat.Values)[row], low = least[row], high = greatest[row], width = widths[row];
+            if (width is not (>= 1 and <= 1000)) return -1;
+            double drawn = double.IsNaN(high) || !(number > low) ? 0 : number >= high ? width : width * (number - low) / (high - low);
+            int eighths = double.IsFinite(drawn) ? (int)(drawn * 8) : 0, written = 0, used = 0;
+            for (; used < eighths / 8; used++) Put("█"u8, to);
+            if (eighths % 8 is > 0 and var part)
+            {
+                // (▏ is an eighth, U+258F; ▉ seven of them, U+2589.)
+                Put([0xE2, 0x96, (byte)(0x90 - part)], to);
+                used++;
+            }
+            for (; used < (int)width; used++) to[written++] = (byte)' ';
+            return written;
+
+            void Put(ReadOnlySpan<byte> block, Span<byte> to)
+            {
+                block.CopyTo(to[written..]);
+                written += BlockBytes;
+            }
+        }
+    }
+
+    private static ColumnBlock MadeByRow<TMaker>(in ColumnBlock flat, TMaker maker, BlockScratch scratch, TextRoom? room) where TMaker : struct, IMaker
+    {
+        ulong* none = null;
+        return new EachMade<TMaker>(maker).Of(flat, flat.Valid, scratch, room, ref none);
+    }
+
     private readonly struct Repeat(long* times) : IRewrite
     {
         public int Most(ReadOnlySpan<byte> text, int row)

@@ -162,6 +162,19 @@ internal sealed class RowRewriteStep(int target, int[] inputs, RowRewriteStep.Ke
     public override void Run(Worker worker) => worker.Registers[target] = kernel(worker.Gather(inputs), worker.Scratch, worker.State(this, static () => new TextRoom()));
 }
 
+/// <summary>Values made of what some registers hold on the row; a kernel that makes long strings takes a <see cref="RowRewriteStep"/>.</summary>
+internal sealed class RowKernelStep(int target, int[] inputs, RowKernelStep.Kernel kernel) : Step
+{
+    /// <summary>What makes the values.</summary>
+    public delegate ColumnBlock Kernel(ReadOnlySpan<ColumnBlock> inputs, BlockScratch scratch);
+
+    public override IEnumerable<int> Reads => inputs;
+
+    public override int Writes => target;
+
+    public override void Run(Worker worker) => worker.Registers[target] = kernel(worker.Gather(inputs), worker.Scratch);
+}
+
 /// <summary>Strings with some of their characters changed to others, or left out.</summary>
 internal sealed class TranslateStep(int target, int input, string from, string to) : RewriteStep(target, input)
 {
