@@ -56,7 +56,7 @@ internal static class WriteEvolution
                 case (IcebergMap tm, IcebergMap dm):
                     Type(tm.Value, dm.Value, path + ".value");
                     break;
-                case (IcebergPrimitive tp, IcebergPrimitive dp) when Widens(tp, dp):
+                case (IcebergPrimitive tp, IcebergPrimitive dp) when tp.WidensTo(dp):
                     edits.Add(new TableEdit.ChangeColumnType(path, dp));
                     break;
                 default:
@@ -65,12 +65,4 @@ internal static class WriteEvolution
             }
         }
     }
-
-    /// <summary>Whether <paramref name="to"/> is a widening of <paramref name="from"/> Iceberg allows (int to long, float to double, decimal precision).</summary>
-    internal static bool Widens(IcebergPrimitive from, IcebergPrimitive to) => (from.Kind, to.Kind) switch
-    {
-        (PrimitiveKind.Int, PrimitiveKind.Long) or (PrimitiveKind.Float, PrimitiveKind.Double) => true,
-        (PrimitiveKind.Decimal, PrimitiveKind.Decimal) => to.Scale == from.Scale && to.Precision > from.Precision,
-        _ => false,
-    };
 }

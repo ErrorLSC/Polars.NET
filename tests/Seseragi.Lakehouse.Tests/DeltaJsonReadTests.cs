@@ -5,9 +5,7 @@ using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Kaminari.Seseragi.Lakehouse.Delta.Schema;
 using Kaminari.Seseragi.Lakehouse.Delta.Uniform;
 using Kaminari.Seseragi.Lakehouse.Engine;
-using Kaminari.Seseragi.Lakehouse.Iceberg.Manifests;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
-using Kaminari.Seseragi.Lakehouse.Iceberg.Writing;
 using DeltaPrimitive = Kaminari.Seseragi.Lakehouse.Delta.Schema.PrimitiveType;
 
 namespace Seseragi.Lakehouse.Tests;
@@ -391,7 +389,7 @@ public class DeltaJsonReadTests
                     },
                     _ => null,
                 };
-                return value is null ? null : PartitionSummaries.SingleValue(value);
+                return value is null ? null : SingleValues.Of(value);
             }
             catch (Exception e) when (e is FormatException or OverflowException or InvalidOperationException)
             {

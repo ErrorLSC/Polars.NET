@@ -1,3 +1,4 @@
+using Kaminari.Seseragi.Lakehouse.Iceberg.Transforms;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Manifests;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Writing;
@@ -21,7 +22,7 @@ public sealed class IcebergPartitionSummaryTests
     {
         var schema = new IcebergSchema(0, new IcebergStruct([new(1, "c", false, type)]), []);
         var spec = new PartitionSpec(0, [new PartitionField([1], 1000, "c", MetadataParser.ParseTransform("identity"))]);
-        FieldSummary summary = PartitionSummaries.Of(ManifestWriter.PartitionType(spec, schema), [.. values.Select(v => File(v))])[0];
+        FieldSummary summary = PartitionSummaries.Of(PartitionTypes.PartitionType(spec, schema), [.. values.Select(v => File(v))])[0];
         return (Convert.ToHexString(summary.Lower!), Convert.ToHexString(summary.Upper!));
     }
 

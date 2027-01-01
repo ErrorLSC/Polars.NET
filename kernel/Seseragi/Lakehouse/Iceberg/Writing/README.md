@@ -39,15 +39,15 @@ entries of data files; and the commit that makes them the table's.
 | `CommitExceptions.cs` | `IcebergCommitConflictException`, `IcebergCommitStateUnknownException`. |
 | `MetadataJson.cs` | `MetadataJson`: the first metadata file of a table, and the parts of every one. |
 | `MetadataJson.Commit.cs` | The same class: a change made to a metadata file. |
-| `ManifestWriter.cs` | `ManifestWriter`: manifests and manifest lists; the types of partition fields. |
-| `PartitionSummaries.cs` | `PartitionSummaries`: a manifest's bounds per partition field; values in the single-value serialization. |
+| `ManifestWriter.cs` | `ManifestWriter`: manifests and manifest lists. |
+| `PartitionSummaries.cs` | `PartitionSummaries`: a manifest's bounds per partition field. |
 | `SnapshotSummary.cs` | `SnapshotSummary`: a snapshot's summary and the table's totals. |
 | `RowIds.cs` | `RowIds`: the first row ids of a snapshot and its manifests. |
 | `NewDataFiles.cs` | `NewDataFiles`: the data files of one write, named and then entered by their format. |
 | `DataFileMetrics.cs` | `DataFileMetrics`: an entry from a Parquet footer; `MetricsConfig`, `MetricsMode`: which columns get metrics; `AvroDataFiles`. |
 | `OrcDataFiles.cs` | `OrcDataFiles`: an entry from an ORC file's statistics. |
 | `DeletedRowFiles.cs` | `DeletedRowFiles`: the delete files of the rows a change deletes, by the table's format version and granularity, and those they replace. |
-| `PositionDeleteFiles.cs` | `PositionDeleteFiles`, `DeletedRows`, `DeletedRowsByFile`: position delete files, and which data file one is of. |
+| `PositionDeleteFiles.cs` | `PositionDeleteFiles`, `DeletedRows`, `DeletedRowsByFile`: position delete files. |
 | `DeletionVectorFiles.cs` | `DeletionVectorFiles`: deletion vectors in Puffin files. |
 | `NewTables.cs` | `NewTables`, `NewPartitionField`: ids, partition spec, format version and properties of a new table; whether a table that is there is the one defined; which transforms apply to which types. |
 | `PartitionFields.cs` | `PartitionFields`: whether a spec can take a partition field, of a new table and of one that is there. |

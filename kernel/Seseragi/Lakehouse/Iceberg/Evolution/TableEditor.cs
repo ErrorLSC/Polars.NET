@@ -160,7 +160,7 @@ internal static partial class TableEditor
             IcebergField field = FieldAt(steps);
             if (field.Type is not IcebergPrimitive from) throw Error($"The column '{path}' is a {field.Type.TypeName}: only a primitive column's type is widened.");
             if (from == type) return;
-            if (!WriteEvolution.Widens(from, type))
+            if (!from.WidensTo(type))
                 throw Error($"The column '{path}' cannot change from {from} to {type}: Iceberg widens int to long, float to double, and a "
                             + "decimal's precision (its scale kept); other changes need a new column.");
             // A float's default widened to double keeps its value (Java's library converts the literal).

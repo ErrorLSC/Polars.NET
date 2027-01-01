@@ -365,14 +365,14 @@ public sealed class IcebergPruningTests
     [Fact]
     public void PartitionBoundsDecodeByTheirTransformAndSource()
     {
-        Assert.Equal(7, DataFileSkipping.Decode(I32(7), new Transform(TransformKind.Day, 0, "day"), IcebergPrimitive.Timestamp));
-        Assert.Equal(5L, DataFileSkipping.Decode(I64(5), new Transform(TransformKind.Identity, 0, "identity"), IcebergPrimitive.Long));
-        Assert.Equal(5, DataFileSkipping.Decode(I32(5), new Transform(TransformKind.Identity, 0, "identity"), IcebergPrimitive.Long)); // an int of a promoted long
-        Assert.Equal("ab", DataFileSkipping.Decode(Utf8("ab"), new Transform(TransformKind.Truncate, 2, "truncate[2]"), IcebergPrimitive.String));
-        Assert.Equal(new IcebergDecimal(-150, 2), DataFileSkipping.Decode([0xFF, 0x6A], new Transform(TransformKind.Identity, 0, "identity"),
+        Assert.Equal(7, SingleValues.Decode(I32(7), new Transform(TransformKind.Day, 0, "day"), IcebergPrimitive.Timestamp));
+        Assert.Equal(5L, SingleValues.Decode(I64(5), new Transform(TransformKind.Identity, 0, "identity"), IcebergPrimitive.Long));
+        Assert.Equal(5, SingleValues.Decode(I32(5), new Transform(TransformKind.Identity, 0, "identity"), IcebergPrimitive.Long)); // an int of a promoted long
+        Assert.Equal("ab", SingleValues.Decode(Utf8("ab"), new Transform(TransformKind.Truncate, 2, "truncate[2]"), IcebergPrimitive.String));
+        Assert.Equal(new IcebergDecimal(-150, 2), SingleValues.Decode([0xFF, 0x6A], new Transform(TransformKind.Identity, 0, "identity"),
             new IcebergPrimitive(PrimitiveKind.Decimal, Precision: 9, Scale: 2)));
-        Assert.Equal(1.5f, DataFileSkipping.Decode(F32(1.5f), new Transform(TransformKind.Identity, 0, "identity"), IcebergPrimitive.Double)); // a float of a promoted double
-        Assert.Null(DataFileSkipping.Decode([1, 2, 3], new Transform(TransformKind.Bucket, 4, "bucket[4]"), IcebergPrimitive.Long));
+        Assert.Equal(1.5f, SingleValues.Decode(F32(1.5f), new Transform(TransformKind.Identity, 0, "identity"), IcebergPrimitive.Double)); // a float of a promoted double
+        Assert.Null(SingleValues.Decode([1, 2, 3], new Transform(TransformKind.Bucket, 4, "bucket[4]"), IcebergPrimitive.Long));
     }
     [Fact]
     public void NanosecondTimestampsCompareInNanoseconds()

@@ -11,6 +11,7 @@ using Kaminari.Seseragi.Lakehouse.Engine;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Manifests;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Scan;
+using Kaminari.Seseragi.Lakehouse.Iceberg.Transforms;
 using Kaminari.Sazanami.Concurrency;
 using S = Kaminari.Seseragi.Files.Avro.AvroSchema;
 
@@ -108,48 +109,12 @@ internal static class ManifestWriter
         .. later,
     ]);
 
-    /// <summary>The partition tuple of a spec over a schema: each field optional, of its transform's result type.</summary>
-    internal static IcebergStruct PartitionType(PartitionSpec spec, IcebergSchema schema) =>
-        new([.. spec.Fields.Select(f => new IcebergField(f.FieldId, f.Name, false, ResultType(f, schema)))]);
-
-    /// <summary>
-    /// The partition tuple of a spec of the table, as Java binds the table's specs to its current schema: each field of
-    /// its transform's result type over the current schema (a widened source widens its identity and truncate values);
-    /// a field whose source column the current schema dropped, over the last schema that has it (Java binds that field
-    /// to unknown; the values are kept here).
-    /// </summary>
-    internal static IcebergStruct PartitionType(PartitionSpec spec, TableMetadata metadata) =>
-        new([.. spec.Fields.Select(f => new IcebergField(f.FieldId, f.Name, false, ResultType(f, metadata)))]);
-
-    /// <summary>The type a partition field's values have in the table (see <see cref="PartitionType(PartitionSpec, TableMetadata)"/>).</summary>
-    internal static IcebergPrimitive ResultType(PartitionField field, TableMetadata metadata)
-    {
-        int source = field.SourceIds[0];
-        IcebergSchema schema = metadata.CurrentSchema.FindField(source) is not null ? metadata.CurrentSchema
-            : metadata.Schemas.Where(s => s.FindField(source) is not null).MaxBy(static s => s.SchemaId) ?? metadata.CurrentSchema;
-        return ResultType(field, schema);
-    }
-
-    /// <summary>The type a partition field's values have (the spec's transform result types).</summary>
-    internal static IcebergPrimitive ResultType(PartitionField field, IcebergSchema schema)
-    {
-        IcebergPrimitive source = schema.FindField(field.SourceIds[0])?.Type as IcebergPrimitive
-            ?? throw new IcebergException($"The source of partition field '{field.Name}' is not a primitive column of the schema.");
-        return field.Transform.Kind switch
-        {
-            TransformKind.Identity or TransformKind.Truncate or TransformKind.Void => source,
-            TransformKind.Bucket or TransformKind.Year or TransformKind.Month or TransformKind.Hour => IcebergPrimitive.Int,
-            TransformKind.Day => IcebergPrimitive.Date,
-            _ => throw new IcebergException($"The partition field '{field.Name}' has the transform {field.Transform.Text}, which this writer does not apply."),
-        };
-    }
-
     // ------------------------------------------------------------------ writing
 
     /// <summary>
     /// Writes a manifest of data files (or of delete files: <paramref name="content"/>) of format version
     /// <paramref name="formatVersion"/> (2 or 3); returns its length (for the manifest list). The table's current schema
-    /// is the manifest's, its partition tuple <see cref="PartitionType(PartitionSpec, TableMetadata)"/>.
+    /// is the manifest's, its partition tuple <see cref="PartitionTypes.PartitionType(PartitionSpec, TableMetadata)"/>.
     /// </summary>
     /// <exception cref="IcebergException">A file is at the path already.</exception>
     public static long WriteManifest(IWritableFileSystem fileSystem, string path, TableMetadata metadata, PartitionSpec spec, IReadOnlyList<ManifestEntry> entries,
@@ -161,7 +126,7 @@ internal static class ManifestWriter
         ManifestContent content, int formatVersion, bool async, CancellationToken cancellationToken)
     {
         IcebergSchema schema = metadata.CurrentSchema;
-        IcebergStruct partition = PartitionType(spec, metadata);
+        IcebergStruct partition = PartitionTypes.PartitionType(spec, metadata);
         IcebergStruct entry = Entry(partition, formatVersion);
         Dictionary<string, byte[]> header = new(StringComparer.Ordinal)
         {
@@ -191,7 +156,7 @@ internal static class ManifestWriter
         var (deleted, deletedRows) = Count(EntryStatus.Deleted);
         long least = entries.Where(static e => e.Status == EntryStatus.Existing).Select(static e => e.File.DataSequenceNumber).DefaultIfEmpty(sequenceNumber).Min();
         return new ManifestFile(location, length, spec.SpecId, content, sequenceNumber, least, snapshotId, added, existing, deleted, addedRows, existingRows, deletedRows,
-            PartitionSummaries.Of(PartitionType(spec, metadata), [.. entries.Select(static e => e.File)]), null);
+            PartitionSummaries.Of(PartitionTypes.PartitionType(spec, metadata), [.. entries.Select(static e => e.File)]), null);
 
         (int Files, long Rows) Count(EntryStatus status)
         {

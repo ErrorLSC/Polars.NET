@@ -132,6 +132,13 @@ internal sealed record TableMetadata
     public PartitionSpec Spec(int specId) =>
         Specs.FirstOrDefault(s => s.SpecId == specId) ?? throw new IcebergException($"The table metadata has no partition spec of id {specId}.");
 
+    /// <summary>
+    /// The source column of a partition field: the current schema's (Java binds a table's specs to it), else, when that
+    /// dropped the column, the last schema's that has it; null when none has.
+    /// </summary>
+    public IcebergField? PartitionSource(int fieldId) =>
+        CurrentSchema.FindField(fieldId) ?? Schemas.OrderByDescending(static s => s.SchemaId).Select(s => s.FindField(fieldId)).FirstOrDefault(static f => f is not null);
+
     /// <summary>The snapshot of id <paramref name="snapshotId"/>; null when the table keeps none of that id.</summary>
     public Snapshot? FindSnapshot(long snapshotId) => Snapshots.FirstOrDefault(s => s.SnapshotId == snapshotId);
 

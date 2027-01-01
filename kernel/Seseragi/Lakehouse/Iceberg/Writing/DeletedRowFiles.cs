@@ -48,7 +48,7 @@ internal sealed record DeletedRowFiles(IReadOnlyList<ContentFile> Files, IReadOn
             if (IsByPartition(m, table))
             {
                 foreach (IGrouping<(int, string), ScanTask> partition in rows.Keys.Select(path => tasks[path])
-                             .GroupBy(static t => (t.File.SpecId, PartitionKeys.TupleKey(t.File.Partition))))
+                             .GroupBy(static t => (t.File.SpecId, PartitionTuples.TupleKey(t.File.Partition))))
                     await WriteFileAsync(partition.First().File, [.. partition.Select(t => rows[t.File.FilePath])]).ConfigureAwait(false);
             }
             else
@@ -56,7 +56,7 @@ internal sealed record DeletedRowFiles(IReadOnlyList<ContentFile> Files, IReadOn
                 foreach ((string path, DeletedRows deleted) in rows)
                 {
                     // The delete files of this data file alone: their rows are held again by the new one, which replaces them.
-                    foreach (ContentFile delete in tasks[path].PositionDeletes.Where(d => PositionDeleteFiles.ScopedTo(d, path)))
+                    foreach (ContentFile delete in tasks[path].PositionDeletes.Where(d => PositionDeleteScope.ScopedTo(d, path)))
                     {
                         await AddRowsAsync(delete, path, deleted).ConfigureAwait(false);
                         replaced.Add(DeletionVectorFiles.Key(delete));
@@ -109,7 +109,7 @@ internal sealed record DeletedRowFiles(IReadOnlyList<ContentFile> Files, IReadOn
                     foreach (ContentFile delete in task.PositionDeletes)
                     {
                         await AddRowsAsync(delete, path, deleted).ConfigureAwait(false);
-                        if (PositionDeleteFiles.ScopedTo(delete, path)) replaced.Add(DeletionVectorFiles.Key(delete));
+                        if (PositionDeleteScope.ScopedTo(delete, path)) replaced.Add(DeletionVectorFiles.Key(delete));
                     }
                     RoaringBitmap64 all = RoaringBitmap64.FromSorted(deleted.Positions);
                     if (task.DeletionVector is { } vector)

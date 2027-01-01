@@ -8,8 +8,6 @@ using Kaminari.Seseragi.Files.Parquet;
 using Kaminari.Seseragi.Lakehouse.Engine;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Manifests;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
-using Kaminari.Seseragi.Lakehouse.Iceberg.Transforms;
-using Kaminari.Seseragi.Lakehouse.Iceberg.Writing;
 
 namespace Kaminari.Seseragi.Lakehouse.Iceberg.Scan;
 
@@ -261,17 +259,17 @@ internal sealed class TableScan
             if (d.Content == FileContent.EqualityDeletes)
             {
                 if (metadata.Spec(d.SpecId).IsUnpartitioned) everywhere.Add(i);
-                else Add(equalities, PartitionKeys.FileKey(d), i);
+                else Add(equalities, PartitionTuples.FileKey(d), i);
             }
             else if (d.FileFormat.Equals("PUFFIN", StringComparison.OrdinalIgnoreCase)) Add(vectors, d.ReferencedDataFile ?? "", i);
-            else if (PositionDeleteFiles.ReferencedFile(d) is { } referenced) Add(referencing, referenced, i);
-            else Add(positions, PartitionKeys.FileKey(d), i);
+            else if (PositionDeleteScope.ReferencedFile(d) is { } referenced) Add(referencing, referenced, i);
+            else Add(positions, PartitionTuples.FileKey(d), i);
         }
         var tasks = new ScanTask[data.Count];
         for (int i = 0; i < data.Count; i++)
         {
             ContentFile file = data[i];
-            (int, string) partition = PartitionKeys.FileKey(file);
+            (int, string) partition = PartitionTuples.FileKey(file);
             long sequence = file.DataSequenceNumber;
             ContentFile? vector = Of(vectors, file.FilePath).Select(v => deletes[v]).Where(v => sequence <= v.DataSequenceNumber).MaxBy(static v => v.DataSequenceNumber);
             ContentFile[] pos = vector is not null ? [] : [.. Merged(Of(referencing, file.FilePath), Of(positions, partition)).Where(p => sequence <= p.DataSequenceNumber)];

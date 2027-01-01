@@ -4,7 +4,6 @@ using Kaminari.Seseragi.Lakehouse.Engine;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Manifests;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Scan;
-using Kaminari.Seseragi.Lakehouse.Iceberg.Transforms;
 
 namespace Kaminari.Seseragi.Lakehouse.Iceberg.Writing;
 
@@ -184,8 +183,8 @@ internal sealed class ReplacePartitions(IReadOnlyList<ContentFile> files, Partit
     {
         if (spec.Fields.Count == 0)
             return new SnapshotChange { Operation = "overwrite", Added = files, Removes = static _ => true, RemovesDeletes = static _ => true, ReplacePartitions = true };
-        HashSet<string> partitions = [.. files.Select(static f => PartitionKeys.TupleKey(f.Partition))];
-        bool Replaced(ContentFile f) => f.SpecId == spec.SpecId && partitions.Contains(PartitionKeys.TupleKey(f.Partition));
+        HashSet<string> partitions = [.. files.Select(static f => PartitionTuples.TupleKey(f.Partition))];
+        bool Replaced(ContentFile f) => f.SpecId == spec.SpecId && partitions.Contains(PartitionTuples.TupleKey(f.Partition));
         return new SnapshotChange { Operation = "overwrite", Added = files, ReplacePartitions = true, Removes = Replaced, RemovesDeletes = Replaced };
     }
 }

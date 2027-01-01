@@ -319,7 +319,7 @@ public sealed class IcebergOrcWriteTests
                 new KeyValueComparer());
             Assert.Equal([("iceberg.id", "2147483546"), ("iceberg.required", "true")], orc.Footer.Types[1].Attributes.Select(a => (a.Key, a.Value)));
             // File-scoped: the bounds of both columns, the path whole; no counts.
-            Assert.NotNull(PositionDeleteFiles.ReferencedFile(delete));
+            Assert.NotNull(PositionDeleteScope.ReferencedFile(delete));
             Assert.Equal([PositionDeleteFiles.PosId, PositionDeleteFiles.FilePathId], delete.LowerBounds.Select(b => b.Id).Order());
             Assert.Empty(delete.ValueCounts);
             Assert.Equal(2, delete.ColumnSizes.Length);
@@ -329,7 +329,7 @@ public sealed class IcebergOrcWriteTests
         using (DataFrame more = DataFrame.From<Reading>([Row(200), Row(202)])) more.WriteIceberg(table);
         Iceberg.SetTableProperties(table, new Dictionary<string, string> { ["write.delete.granularity"] = "partition" });
         Iceberg.Delete(table, Col("id") == 4L | Col("id") == 200L);
-        ContentFile scoped = Assert.Single(DeleteFiles(table), d => d.RecordCount >= 2 && PositionDeleteFiles.ReferencedFile(d) is null);
+        ContentFile scoped = Assert.Single(DeleteFiles(table), d => d.RecordCount >= 2 && PositionDeleteScope.ReferencedFile(d) is null);
         Assert.Equal("ORC", scoped.FileFormat);
         Assert.Empty(scoped.LowerBounds);
         Assert.Equal([3L], scoped.SplitOffsets!);

@@ -40,6 +40,8 @@ The root namespace holds the exceptions only; everything else is internal, in th
 
 ## Rules
 
+* **Each folder knows only those above it in the table**: `Metadata`, `Manifests`, `Transforms`, `Scan`, `Writing`, then
+  `Evolution` and `Maintenance`. What two of them need goes into the upper one.
 * **Java is the reference.** File layouts, field ids, summaries, defaults and refusals follow Iceberg's Java library, and
   Spark's procedures where they add to it. A comment says where this kernel differs on purpose.
 * **Columns are ids.** Files are matched to the schema by field id; names are for messages and for what a user types.

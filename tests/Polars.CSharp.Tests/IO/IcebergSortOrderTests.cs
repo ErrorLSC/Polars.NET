@@ -126,7 +126,7 @@ public class IcebergSortOrderTests
             for (int i = 1; i < rows.Length; i++) Assert.True(order(rows[i - 1], rows[i]) <= 0, $"{Path.GetFileName(file.FilePath)} row {i}: {rows[i - 1]} before {rows[i]}");
         }
         if (!disjoint) return;
-        foreach (IGrouping<string, ContentFile> partition in files.GroupBy(static f => PartitionKeys.TupleKey(f.Partition)))
+        foreach (IGrouping<string, ContentFile> partition in files.GroupBy(static f => PartitionTuples.TupleKey(f.Partition)))
         {
             ContentFile[] inOrder = [.. partition];
             for (int i = 1; i < inOrder.Length; i++)

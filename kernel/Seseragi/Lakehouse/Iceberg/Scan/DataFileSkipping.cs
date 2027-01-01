@@ -115,7 +115,7 @@ internal sealed class DataFileSkipping
                 ? new OneLeaf(derived.Leaf, new LeafStatistics(null, null, 1, 1, floating ? 0 : null))
                 : null;
         }
-        if (Decode(summary.Lower, derived.Transform, source) is not { } low || Decode(summary.Upper, derived.Transform, source) is not { } high) return null;
+        if (SingleValues.Decode(summary.Lower, derived.Transform, source) is not { } low || SingleValues.Decode(summary.Upper, derived.Transform, source) is not { } high) return null;
         long? nulls = summary.ContainsNull ? null : 0;
         // NaN is no bound; an identity source may hold one where the summary says so (or does not say).
         long? nans = floating ? (derived.Transform.Kind == TransformKind.Identity && summary.ContainsNan != false ? null : 0) : null;
@@ -125,35 +125,6 @@ internal sealed class DataFileSkipping
                 : null;
         if (Range(low, derived.Transform, source, 1) is not { } from || Range(high, derived.Transform, source, 1) is not { } to) return null;
         return new OneLeaf(derived.Leaf, new LeafStatistics(from.Min, to.Max, nulls, 1, nans));
-    }
-
-    /// <summary>A partition value in the single-value serialization, as <see cref="Range"/> takes it; null when it does not decode.</summary>
-    internal static object? Decode(byte[] bytes, Transform transform, IcebergPrimitive source)
-    {
-        if (transform.Kind is TransformKind.Year or TransformKind.Month or TransformKind.Day or TransformKind.Hour or TransformKind.Bucket)
-            return bytes.Length == 4 ? BinaryPrimitives.ReadInt32LittleEndian(bytes) : null;
-        return (source.Kind, bytes.Length) switch
-        {
-            (PrimitiveKind.Boolean, 1) => bytes[0] != 0,
-            (PrimitiveKind.Int or PrimitiveKind.Date, 4) => BinaryPrimitives.ReadInt32LittleEndian(bytes),
-            (PrimitiveKind.Long or PrimitiveKind.Time or PrimitiveKind.Timestamp or PrimitiveKind.TimestampTz
-                or PrimitiveKind.TimestampNs or PrimitiveKind.TimestampTzNs, 8) => BinaryPrimitives.ReadInt64LittleEndian(bytes),
-            (PrimitiveKind.Long or PrimitiveKind.Timestamp or PrimitiveKind.TimestampTz or PrimitiveKind.TimestampNs or PrimitiveKind.TimestampTzNs, 4)
-                => BinaryPrimitives.ReadInt32LittleEndian(bytes), // written as an int or a date
-            (PrimitiveKind.Float, 4) or (PrimitiveKind.Double, 4) => BinaryPrimitives.ReadSingleLittleEndian(bytes),
-            (PrimitiveKind.Double, 8) => BinaryPrimitives.ReadDoubleLittleEndian(bytes),
-            (PrimitiveKind.String, _) => System.Text.Encoding.UTF8.GetString(bytes),
-            (PrimitiveKind.Binary or PrimitiveKind.Fixed or PrimitiveKind.Uuid, _) => bytes,
-            (PrimitiveKind.Decimal, > 0 and <= 16) => new IcebergDecimal(Unscaled(bytes), source.Scale),
-            _ => null,
-        };
-
-        // 1 to 16 bytes (checked above): always holds.
-        static Int128 Unscaled(byte[] bigEndian)
-        {
-            TwosComplement.TryReadInt128(bigEndian, out Int128 value);
-            return value;
-        }
     }
 
     /// <summary>The tasks whose data files may hold a row the filter keeps, in their order.</summary>

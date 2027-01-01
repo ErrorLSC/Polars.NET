@@ -301,7 +301,7 @@ internal static class DataFileMetrics
                 {
                     ParquetType.Int32 when plain.Length == 4 => BinaryPrimitives.ReadInt32LittleEndian(plain),
                     ParquetType.Int64 when plain.Length == 8 => BinaryPrimitives.ReadInt64LittleEndian(plain),
-                    ParquetType.FixedLenByteArray or ParquetType.ByteArray when plain.Length is > 0 and <= 16 => Unscaled(plain),
+                    ParquetType.FixedLenByteArray or ParquetType.ByteArray when plain.Length is > 0 and <= 16 => SingleValues.Unscaled(plain),
                     _ => null,
                 };
                 return unscaled is Int128 u ? TwosComplement.MinimalBigEndian(u) : null;
@@ -317,32 +317,6 @@ internal static class DataFileMetrics
         { Kind: LogicalTypeKind.Time or LogicalTypeKind.Timestamp } t => t.Unit == ParquetTimeUnit.Micros,
         _ => true,
     };
-
-    // A decimal bound's unscaled value: big-endian two's complement of 1 to 16 bytes (a PLAIN value checked so, or a
-    // bound made by TwosComplement.MinimalBigEndian), which always fits.
-    private static Int128 Unscaled(ReadOnlySpan<byte> bytes)
-    {
-        TwosComplement.TryReadInt128(bytes, out Int128 value);
-        return value;
-    }
-
-    /// <summary>Orders two single values of a type: numbers by value (-0.0 below 0.0), strings and binaries by their bytes.</summary>
-    internal static int Compare(byte[] a, byte[] b, PrimitiveKind kind) => kind switch
-    {
-        PrimitiveKind.Boolean => a[0].CompareTo(b[0]),
-        PrimitiveKind.Int or PrimitiveKind.Date => BinaryPrimitives.ReadInt32LittleEndian(a).CompareTo(BinaryPrimitives.ReadInt32LittleEndian(b)),
-        PrimitiveKind.Long or PrimitiveKind.Time or PrimitiveKind.Timestamp or PrimitiveKind.TimestampTz or PrimitiveKind.TimestampNs or PrimitiveKind.TimestampTzNs =>
-            BinaryPrimitives.ReadInt64LittleEndian(a).CompareTo(BinaryPrimitives.ReadInt64LittleEndian(b)),
-        PrimitiveKind.Float => BinaryPrimitives.ReadSingleLittleEndian(a).CompareTo(BinaryPrimitives.ReadSingleLittleEndian(b)) is int c and not 0 ? c
-            : BitSign(BinaryPrimitives.ReadInt32LittleEndian(a)).CompareTo(BitSign(BinaryPrimitives.ReadInt32LittleEndian(b))),
-        PrimitiveKind.Double => BinaryPrimitives.ReadDoubleLittleEndian(a).CompareTo(BinaryPrimitives.ReadDoubleLittleEndian(b)) is int c and not 0 ? c
-            : BitSign(BinaryPrimitives.ReadInt64LittleEndian(a)).CompareTo(BitSign(BinaryPrimitives.ReadInt64LittleEndian(b))),
-        PrimitiveKind.Decimal => Unscaled(a).CompareTo(Unscaled(b)),
-        _ => a.AsSpan().SequenceCompareTo(b),
-    };
-
-    // -0.0 (sign bit set) sorts below 0.0, as Java's Float.compare and Double.compare order them.
-    private static int BitSign(long bits) => bits < 0 ? -1 : 1;
 
     /// <summary>
     /// A bound cut to <paramref name="length"/> characters (a string) or bytes (a binary), as Java cuts them: the lower

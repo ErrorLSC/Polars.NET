@@ -1,6 +1,5 @@
 using Kaminari.Sazanami.Concurrency;
 using Kaminari.Seseragi.Lakehouse.Engine;
-using Kaminari.Seseragi.Lakehouse.Iceberg.Manifests;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Writing;
 

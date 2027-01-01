@@ -16,7 +16,6 @@ using Kaminari.Seseragi.Files.Parquet.Metadata;
 using Kaminari.Seseragi.Lakehouse.Engine;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Manifests;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
-using Kaminari.Seseragi.Lakehouse.Iceberg.Transforms;
 using Kaminari.Sazanami.Concurrency;
 using Kaminari.Sazanami.Kernels;
 
@@ -143,7 +142,7 @@ internal sealed record PositionDeleteFormat(TableFileFormat Format, IParquetComp
 /// </summary>
 internal static class PositionDeleteFiles
 {
-    public const int FilePathId = 2147483546, PosId = 2147483545;
+    public const int FilePathId = PositionDeleteScope.FilePathId, PosId = 2147483545;
 
     /// <summary>The schema of position delete files (format version 2: no <c>row</c> column).</summary>
     public static readonly IcebergSchema Schema = new(0, new IcebergStruct(
@@ -304,44 +303,6 @@ internal static class PositionDeleteFiles
             upper.Add((PosId, LittleEndianBytes.Int64(last)));
         }
         return file with { LowerBounds = [.. lower], UpperBounds = [.. upper] };
-    }
-
-    /// <summary>Whether a position delete file deletes rows of <paramref name="dataFile"/> only, as its entry's bounds tell (or its referenced data file).</summary>
-    public static bool ScopedTo(ContentFile delete, string dataFile) => ReferencedFile(delete) == dataFile;
-
-    /// <summary>
-    /// The one data file a position delete file (or deletion vector) deletes rows of: its referenced data file, else
-    /// its path bounds when they are equal (Java's <c>ContentFileUtil.referencedDataFile</c>); null for one that may
-    /// delete rows of several (partition-scoped) and for an equality delete file.
-    /// </summary>
-    public static string? ReferencedFile(ContentFile delete)
-    {
-        if (delete.Content != FileContent.PositionDeletes) return null;
-        if (delete.ReferencedDataFile is { } referenced) return referenced;
-        byte[]? lower = PathBound(delete.LowerBounds), upper = PathBound(delete.UpperBounds);
-        return lower is null || upper is null || !lower.AsSpan().SequenceEqual(upper) ? null : Encoding.UTF8.GetString(lower);
-    }
-
-    /// <summary>
-    /// Whether a position delete file (or deletion vector) may delete rows of <paramref name="dataFile"/>, as its entry
-    /// tells: of the data file's partition, and naming it (its referenced data file), or with the path among its path
-    /// bounds (none: any path).
-    /// </summary>
-    public static bool MayDeleteFrom(ContentFile delete, ContentFile dataFile)
-    {
-        if (delete.Content != FileContent.PositionDeletes || delete.SpecId != dataFile.SpecId
-            || PartitionKeys.TupleKey(delete.Partition) != PartitionKeys.TupleKey(dataFile.Partition)) return false;
-        if (delete.ReferencedDataFile is { } referenced) return referenced == dataFile.FilePath;
-        byte[] path = Encoding.UTF8.GetBytes(dataFile.FilePath);
-        return (PathBound(delete.LowerBounds) is not { } lower || lower.AsSpan().SequenceCompareTo(path) <= 0)
-               && (PathBound(delete.UpperBounds) is not { } upper || upper.AsSpan().SequenceCompareTo(path) >= 0);
-    }
-
-    private static byte[]? PathBound((int Id, byte[] Value)[] bounds)
-    {
-        foreach ((int id, byte[] value) in bounds)
-            if (id == FilePathId) return value;
-        return null;
     }
 
     /// <summary>The rows as batches of at most <see cref="BatchRows"/> rows: each data file's path repeated, its positions.</summary>

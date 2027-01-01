@@ -339,12 +339,12 @@ public sealed class IcebergRulesTests
     [Fact]
     public void Partition_tuples_whose_texts_join_alike_are_other_keys()
     {
-        Assert.NotEqual(PartitionKeys.TupleKey(["a\u0001Stringb"]), PartitionKeys.TupleKey(["a", "b"]));
-        Assert.NotEqual(PartitionKeys.TupleKey(["a:Stringb"]), PartitionKeys.TupleKey(["a", "b"]));
-        Assert.NotEqual(PartitionKeys.TupleKey([null, "x"]), PartitionKeys.TupleKey(["", "x"]));
-        Assert.NotEqual(PartitionKeys.TupleKey([5]), PartitionKeys.TupleKey([5L])); // values are of the table's types: no mixing
-        Assert.Equal(PartitionKeys.TupleKey([float.NaN]), PartitionKeys.TupleKey([BitConverter.Int32BitsToSingle(unchecked((int)0xFFC00001))]));
-        Assert.Equal(PartitionKeys.TupleKey([double.NaN]), PartitionKeys.TupleKey([BitConverter.Int64BitsToDouble(unchecked((long)0xFFF8000000000001))]));
+        Assert.NotEqual(PartitionTuples.TupleKey(["a\u0001Stringb"]), PartitionTuples.TupleKey(["a", "b"]));
+        Assert.NotEqual(PartitionTuples.TupleKey(["a:Stringb"]), PartitionTuples.TupleKey(["a", "b"]));
+        Assert.NotEqual(PartitionTuples.TupleKey([null, "x"]), PartitionTuples.TupleKey(["", "x"]));
+        Assert.NotEqual(PartitionTuples.TupleKey([5]), PartitionTuples.TupleKey([5L])); // values are of the table's types: no mixing
+        Assert.Equal(PartitionTuples.TupleKey([float.NaN]), PartitionTuples.TupleKey([BitConverter.Int32BitsToSingle(unchecked((int)0xFFC00001))]));
+        Assert.Equal(PartitionTuples.TupleKey([double.NaN]), PartitionTuples.TupleKey([BitConverter.Int64BitsToDouble(unchecked((long)0xFFF8000000000001))]));
     }
 
     [Fact]

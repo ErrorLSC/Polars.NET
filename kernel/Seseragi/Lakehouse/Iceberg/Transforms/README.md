@@ -9,7 +9,8 @@ The partition transforms computed over Arrow columns: which partition a row fall
 | The partition of each row of a batch, as key columns to group by | `PartitionKeys.Compute` |
 | A partition's values as a manifest holds them | `PartitionKeys.Values` |
 | A partition's directory | `PartitionKeys.PathOf` |
-| Whether two files are of one partition | `PartitionKeys.FileKey` (spec and values), `PartitionKeys.TupleKey` (values) |
+| Whether two files are of one partition | not this: `Manifests/PartitionTuples` |
+| The types of a spec's partition values | `PartitionTypes.PartitionType`; of one field `PartitionTypes.ResultType` |
 | The bucket of a column's values, or of one value's hash | `IcebergBuckets.Of`, with `Hash`, `HashNanos`, `HashDecimal` |
 | The range a partition value tells of its source column | not this: `Scan/DataFileSkipping.Range` |
 
@@ -17,7 +18,8 @@ The partition transforms computed over Arrow columns: which partition a row fall
 
 | File | What it holds |
 |---|---|
-| `PartitionKeys.cs` | `PartitionKeys`: a spec's transforms over batches, in native memory; values, directories and keys of partitions. |
+| `PartitionKeys.cs` | `PartitionKeys`: a spec's transforms over batches, in native memory; values and directories of partitions. |
+| `PartitionTypes.cs` | `PartitionTypes`: what type a transform gives of its source column's. |
 | `IcebergBuckets.cs` | `IcebergBuckets`: the bucket transform, by type. |
 
 ## Rules

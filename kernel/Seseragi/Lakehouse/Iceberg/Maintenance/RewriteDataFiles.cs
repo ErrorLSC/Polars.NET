@@ -1,7 +1,6 @@
 using Kaminari.Seseragi.Lakehouse.Iceberg.Manifests;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Scan;
-using Kaminari.Seseragi.Lakehouse.Iceberg.Transforms;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Writing;
 
 namespace Kaminari.Seseragi.Lakehouse.Iceberg.Maintenance;
@@ -60,7 +59,7 @@ internal static class RewriteDataFiles
             ContentFile file = task.File;
             if (!seen.Add(file.FilePath)) continue;
             if (!everyFile && file.FileSizeInBytes >= minSize && file.FileSizeInBytes <= maxSize && !DeleteHeavy(task) && !Unsorted(task)) continue;
-            (bool, string) key = file.SpecId == m.DefaultSpecId ? (false, PartitionKeys.TupleKey(file.Partition)) : (true, "");
+            (bool, string) key = file.SpecId == m.DefaultSpecId ? (false, PartitionTuples.TupleKey(file.Partition)) : (true, "");
             (byPartition.TryGetValue(key, out List<ScanTask>? list) ? list : byPartition[key] = []).Add(task);
         }
 
@@ -119,8 +118,8 @@ internal static class RewriteDataFiles
     {
         long rows = task.File.RecordCount;
         if (rows <= 0) return false;
-        long deleted = task.PositionDeletes.Where(d => PositionDeleteFiles.ScopedTo(d, task.File.FilePath)).Sum(static d => d.RecordCount)
-                       + (task.DeletionVector is { } dv && PositionDeleteFiles.ReferencedFile(dv) is not null ? dv.RecordCount : 0);
+        long deleted = task.PositionDeletes.Where(d => PositionDeleteScope.ScopedTo(d, task.File.FilePath)).Sum(static d => d.RecordCount)
+                       + (task.DeletionVector is { } dv && PositionDeleteScope.ReferencedFile(dv) is not null ? dv.RecordCount : 0);
         return (double)Math.Min(deleted, rows) / rows >= DeleteRatioThreshold;
     }
 
@@ -147,8 +146,8 @@ internal static class RewriteDataFiles
             Added = added,
             Removes = f => removed.Contains(f.FilePath),
             Required = removed,
-            RemovesDeletes = d => d.DataSequenceNumber < oldest || (PositionDeleteFiles.ReferencedFile(d) is { } file && removed.Contains(file)),
-            ConflictsWithDeletes = d => rewritten.Any(f => PositionDeleteFiles.MayDeleteFrom(d, f)),
+            RemovesDeletes = d => d.DataSequenceNumber < oldest || (PositionDeleteScope.ReferencedFile(d) is { } file && removed.Contains(file)),
+            ConflictsWithDeletes = d => rewritten.Any(f => PositionDeleteScope.MayDeleteFrom(d, f)),
             BaseSnapshotId = start.SnapshotId,
             AddedDataSequenceNumber = start.SequenceNumber,
         };

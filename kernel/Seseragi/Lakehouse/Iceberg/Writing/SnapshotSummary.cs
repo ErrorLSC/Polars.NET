@@ -1,7 +1,6 @@
 using System.Globalization;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Manifests;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
-using Kaminari.Seseragi.Lakehouse.Iceberg.Transforms;
 
 namespace Kaminari.Seseragi.Lakehouse.Iceberg.Writing;
 
@@ -65,7 +64,7 @@ internal static class SnapshotSummary
         if (equalities > 0) summary["added-equality-deletes"] = Text(equalities);
         if (removedEqualities > 0) summary["removed-equality-deletes"] = Text(removedEqualities);
         summary["changed-partition-count"] = Text(files.Concat(removed).Concat(deletes).Concat(removedDeletes)
-            .Select(PartitionKeys.FileKey).Distinct().Count());
+            .Select(PartitionTuples.FileKey).Distinct().Count());
         summary["manifests-created"] = Text(created);
         summary["manifests-kept"] = Text(keptManifests);
         summary["manifests-replaced"] = Text(replaced);

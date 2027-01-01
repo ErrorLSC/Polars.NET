@@ -2,7 +2,6 @@ using Kaminari.Seseragi.Files.IO;
 using Kaminari.Seseragi.Lakehouse.Engine;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Manifests;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
-using Kaminari.Seseragi.Lakehouse.Iceberg.Writing;
 
 namespace Kaminari.Seseragi.Lakehouse.Iceberg.Maintenance;
 

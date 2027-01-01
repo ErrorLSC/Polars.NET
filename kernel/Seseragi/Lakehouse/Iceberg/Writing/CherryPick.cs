@@ -3,7 +3,6 @@ using Kaminari.Sazanami.Concurrency;
 using Kaminari.Seseragi.Lakehouse.Engine;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Manifests;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
-using Kaminari.Seseragi.Lakehouse.Iceberg.Transforms;
 
 namespace Kaminari.Seseragi.Lakehouse.Iceberg.Writing;
 
@@ -167,7 +166,7 @@ internal static class CherryPick
     {
         (List<ContentFile> added, List<ContentFile> removed) = await OwnDataFilesAsync(files, locations, m, picked, async, cancellationToken).ConfigureAwait(false);
         HashSet<string> removedPaths = new(removed.Select(static f => f.FilePath), StringComparer.Ordinal);
-        HashSet<(int, string)> replaced = pick.ReplacesPartitions ? [.. added.Select(PartitionKeys.FileKey)] : [];
+        HashSet<(int, string)> replaced = pick.ReplacesPartitions ? [.. added.Select(PartitionTuples.FileKey)] : [];
         long id = picked.SnapshotId;
         return new SnapshotChange
         {
@@ -203,7 +202,7 @@ internal static class CherryPick
         {
             if (s.SnapshotId == picked.ParentSnapshotId) return;
             (List<ContentFile> added, _) = await OwnDataFilesAsync(files, locations, m, s, async, cancellationToken).ConfigureAwait(false);
-            if (added.FirstOrDefault(f => replaced.Contains(PartitionKeys.FileKey(f))) is { } changed)
+            if (added.FirstOrDefault(f => replaced.Contains(PartitionTuples.FileKey(f))) is { } changed)
                 throw new IcebergException($"The snapshot {picked.SnapshotId} overwrites partitions of the table {name} that main's snapshot {s.SnapshotId} "
                                            + $"added files to since ({changed.FilePath}): publishing it would drop their rows. Write the overwrite again on "
                                            + "the table as it is now.");

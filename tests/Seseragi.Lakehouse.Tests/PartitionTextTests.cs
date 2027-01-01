@@ -4,7 +4,6 @@ using Kaminari.Seseragi.Lakehouse.Delta.Schema;
 using Kaminari.Seseragi.Lakehouse.Delta.Skipping;
 using Kaminari.Seseragi.Lakehouse.Delta.Uniform;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
-using Kaminari.Seseragi.Lakehouse.Iceberg.Manifests;
 using P = Kaminari.Seseragi.Lakehouse.Skipping.Predicate;
 using Snapshot = Kaminari.Seseragi.Lakehouse.Delta.Snapshot;
 

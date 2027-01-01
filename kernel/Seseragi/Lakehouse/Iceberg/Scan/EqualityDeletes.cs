@@ -8,7 +8,6 @@ using Kaminari.Seseragi.Files.Avro;
 using Kaminari.Seseragi.Files.Orc;
 using Kaminari.Seseragi.Files.Parquet;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Manifests;
-using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
 
 namespace Kaminari.Seseragi.Lakehouse.Iceberg.Scan;
 

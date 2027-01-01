@@ -4,7 +4,6 @@ using Kaminari.Sazanami.Arrow.Compute;
 using Kaminari.Sazanami.Arrow.TypeSystem;
 using Kaminari.Sazanami.Variants;
 using Kaminari.Seseragi.Files;
-using Kaminari.Seseragi.Lakehouse.Iceberg.Evolution;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Scan;
 
@@ -65,7 +64,7 @@ internal static class ColumnFit
                 // The type itself, a widening Iceberg allows (as a column's type is widened), or microseconds into a nanosecond
                 // column (a value out of its range, before 1677 or after 2262, fails as cast).
                 bool fits = d.Kind == t.Kind && (d.Kind != PrimitiveKind.Decimal || (d.Scale == t.Scale && d.Precision == t.Precision))
-                            || WriteEvolution.Widens(d, t)
+                            || d.WidensTo(t)
                             || (d.Kind, t.Kind) is (PrimitiveKind.Timestamp, PrimitiveKind.TimestampNs) or (PrimitiveKind.TimestampTz, PrimitiveKind.TimestampTzNs);
                 if (!fits)
                     throw new IcebergException(t.Kind is PrimitiveKind.Fixed or PrimitiveKind.Uuid

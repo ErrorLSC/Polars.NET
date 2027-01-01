@@ -11,7 +11,6 @@ using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Kaminari.Seseragi.Lakehouse.Delta.Schema;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Manifests;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
-using Kaminari.Seseragi.Lakehouse.Iceberg.Writing;
 
 namespace Kaminari.Seseragi.Lakehouse.Delta.Uniform;
 
@@ -262,7 +261,7 @@ internal sealed class UniformFiles(string location, MetadataAction metadata, Par
                 },
                 _ => null,
             };
-            return value is null ? null : PartitionSummaries.SingleValue(value);
+            return value is null ? null : SingleValues.Of(value);
         }
         catch (Exception e) when (e is FormatException or OverflowException or InvalidOperationException or JsonSyntaxException)
         {

@@ -5,7 +5,6 @@ using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Builders;
 using Kaminari.Sazanami.Arrow.Compute;
-using Kaminari.Seseragi.Lakehouse.Iceberg.Manifests;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
 using Kaminari.Sazanami.Text;
 using Kaminari.Sazanami.Variants;
@@ -34,35 +33,6 @@ internal sealed class PartitionKeys
 
     private readonly Key[] _keys;
 
-    /// <summary>
-    /// A partition tuple (values as the manifests read them, of the types the table binds them to) as a key: equal for
-    /// tuples the spec counts as one partition (floats and doubles by their bits, NaN by one, as Java's
-    /// <c>floatToIntBits</c>). Each value's text is length-prefixed: no string value makes two tuples one key.
-    /// </summary>
-    public static string TupleKey(object?[] values)
-    {
-        var key = new StringBuilder();
-        foreach (object? v in values)
-        {
-            string text = v switch
-            {
-                null => "",
-                byte[] b => "b" + Convert.ToHexString(b),
-                float f => "f" + BitConverter.SingleToInt32Bits(float.IsNaN(f) ? float.NaN : f).ToString(CultureInfo.InvariantCulture),
-                double d => "d" + BitConverter.DoubleToInt64Bits(double.IsNaN(d) ? double.NaN : d).ToString(CultureInfo.InvariantCulture),
-                IFormattable x => x.GetType().Name + x.ToString(null, CultureInfo.InvariantCulture),
-                _ => v.GetType().Name + v,
-            };
-            if (v is null) key.Append('-');
-            else key.Append(text.Length.ToString(CultureInfo.InvariantCulture));
-            key.Append(':').Append(text);
-        }
-        return key.ToString();
-    }
-
-    /// <summary>A file's partition as a key: its spec and its tuple's <see cref="TupleKey"/>.</summary>
-    public static (int SpecId, string Tuple) FileKey(ContentFile file) => (file.SpecId, TupleKey(file.Partition));
-
     /// <param name="spec">The spec.</param>
     /// <param name="schema">The table's schema; the rows' columns are its columns, in its order.</param>
     /// <exception cref="IcebergException">A source is not a column of the rows (or inside a list or map), or a transform this writer does not apply.</exception>
@@ -75,7 +45,7 @@ internal sealed class PartitionKeys
             var source = path[^1].Field.Type as IcebergPrimitive
                          ?? throw new IcebergException($"The source of partition field '{f.Name}' ({f.Transform.Text}) is a {path[^1].Field.Type.TypeName}: "
                                                        + "a partition source is a primitive column.");
-            IcebergPrimitive result = Writing.ManifestWriter.ResultType(f, schema);
+            IcebergPrimitive result = PartitionTypes.ResultType(f, schema);
             Held held = f.Transform.Kind == TransformKind.Void ? Held.Null : result.Kind switch
             {
                 PrimitiveKind.Int or PrimitiveKind.Date => Held.Int,
@@ -145,13 +115,13 @@ internal sealed class PartitionKeys
 
     /// <summary>
     /// <see cref="PathOf(object?[])"/> of a tuple of <paramref name="spec"/> as the manifests read it: of the types the
-    /// table binds the spec to (<see cref="Writing.ManifestWriter.PartitionType(PartitionSpec, TableMetadata)"/>), for
+    /// table binds the spec to (<see cref="PartitionTypes.PartitionType(PartitionSpec, TableMetadata)"/>), for
     /// files of a spec whose source columns the current schema may have dropped.
     /// </summary>
     public static string PathOf(PartitionSpec spec, TableMetadata metadata, object?[] values) =>
         PathOf([.. spec.Fields.Select(f =>
         {
-            IcebergPrimitive result = Writing.ManifestWriter.ResultType(f, metadata);
+            IcebergPrimitive result = PartitionTypes.ResultType(f, metadata);
             return new Key(f, [], result, result, Held.Null); // only the field and its result type name the directory
         })], values);
 

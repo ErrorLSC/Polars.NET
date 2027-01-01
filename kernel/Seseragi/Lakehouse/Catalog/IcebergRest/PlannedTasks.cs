@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text.Json;
+using Kaminari.Seseragi.Lakehouse.Iceberg.Transforms;
 using Kaminari.Sazanami.Json;
 using Kaminari.Sazanami.Text;
 using Kaminari.Seseragi.Lakehouse.Catalog.Http;
@@ -7,7 +8,6 @@ using Kaminari.Seseragi.Lakehouse.Iceberg;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Manifests;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Scan;
-using Kaminari.Seseragi.Lakehouse.Iceberg.Writing;
 
 namespace Kaminari.Seseragi.Lakehouse.Catalog.IcebergRest;
 
@@ -80,7 +80,7 @@ internal static class PlannedTasks
         if (values.Length != spec.Fields.Count) throw Invalid($"{path} has {values.Length} partition values, and its spec {specId} {spec.Fields.Count} fields");
         var partition = new object?[values.Length];
         for (int i = 0; i < values.Length; i++)
-            partition[i] = Value(s, values[i], ManifestWriter.ResultType(spec.Fields[i], metadata), path);
+            partition[i] = Value(s, values[i], PartitionTypes.ResultType(spec.Fields[i], metadata), path);
         return new ContentFile
         {
             Status = EntryStatus.Added,

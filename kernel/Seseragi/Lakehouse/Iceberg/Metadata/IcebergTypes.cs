@@ -45,6 +45,14 @@ internal sealed record IcebergPrimitive(PrimitiveKind Kind, int Precision = 0, i
         TimestampTzNs = new(PrimitiveKind.TimestampTzNs), String = new(PrimitiveKind.String), Uuid = new(PrimitiveKind.Uuid),
         Binary = new(PrimitiveKind.Binary), Variant = new(PrimitiveKind.Variant), UnknownType = new(PrimitiveKind.Unknown);
 
+    /// <summary>Whether <paramref name="to"/> is a widening of this type Iceberg allows (int to long, float to double, decimal precision).</summary>
+    public bool WidensTo(IcebergPrimitive to) => (Kind, to.Kind) switch
+    {
+        (PrimitiveKind.Int, PrimitiveKind.Long) or (PrimitiveKind.Float, PrimitiveKind.Double) => true,
+        (PrimitiveKind.Decimal, PrimitiveKind.Decimal) => to.Scale == Scale && to.Precision > Precision,
+        _ => false,
+    };
+
     /// <summary>The type as the schema JSON names it (<c>decimal(9, 2)</c>, <c>fixed[16]</c>).</summary>
     public override string ToString() => Kind switch
     {

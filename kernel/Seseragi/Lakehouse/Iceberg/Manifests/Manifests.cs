@@ -7,7 +7,6 @@ using Kaminari.Sazanami.Arrow.TypeSystem;
 using Kaminari.Seseragi.Files.Avro;
 using Kaminari.Seseragi.Lakehouse.Engine;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
-using Kaminari.Seseragi.Lakehouse.Iceberg.Transforms;
 
 namespace Kaminari.Seseragi.Lakehouse.Iceberg.Manifests;
 
@@ -41,9 +40,6 @@ internal sealed record ManifestFile(
     IReadOnlyList<FieldSummary>? Partitions,
     long? FirstRowId,
     byte[]? KeyMetadata = null);
-
-/// <summary>A decimal partition value: the unscaled value and its scale.</summary>
-internal readonly record struct IcebergDecimal(Int128 Unscaled, int Scale);
 
 /// <summary>
 /// A file a manifest lists (data or deletes) with its entry's status and sequence numbers (inherited from the
@@ -191,12 +187,8 @@ internal static class ManifestReader
     /// </summary>
     private static IcebergPrimitive?[]? SourceTypes(TableMetadata metadata, int specId) =>
         metadata.Specs.FirstOrDefault(s => s.SpecId == specId) is { } spec
-            ? [.. spec.Fields.Select(f => f.Transform.Kind is TransformKind.Identity or TransformKind.Truncate ? SourceType(metadata, f.SourceIds[0]) : null)]
+            ? [.. spec.Fields.Select(f => f.Transform.Kind is TransformKind.Identity or TransformKind.Truncate ? metadata.PartitionSource(f.SourceIds[0])?.Type as IcebergPrimitive : null)]
             : null;
-
-    private static IcebergPrimitive? SourceType(TableMetadata metadata, int id) =>
-        (metadata.CurrentSchema.FindField(id) ?? metadata.Schemas.OrderByDescending(static s => s.SchemaId).Select(s => s.FindField(id)).FirstOrDefault(static f => f is not null))?.Type
-            as IcebergPrimitive;
 
     private static List<ContentFile> DecodeEntries(FileBytes bytes, ManifestFile manifest, IcebergPrimitive?[]? partitionTypes)
     {
