@@ -124,7 +124,7 @@ public sealed partial class SqlCatalog : ITableCatalog
         }
         catch (SqlTableUnreadable e)
         {
-            throw statement.Error(SqlNameText.span(name), e.reason, e.hint?.Value!);
+            throw Refused(statement, SqlNameText.span(name), e);
         }
     }
 
@@ -148,7 +148,7 @@ public sealed partial class SqlCatalog : ITableCatalog
             }
             catch (SqlTableUnreadable e)
             {
-                throw statement.Error(change.Span, e.reason, e.hint?.Value!);
+                throw Refused(statement, change.Span, e);
             }
         }
         if (statement.Upkeep?.Value is { } upkeep) return await KeepAsync(statement, upkeep, change, target, async, cancellationToken).ConfigureAwait(false);
@@ -204,7 +204,7 @@ public sealed partial class SqlCatalog : ITableCatalog
         }
         catch (SqlTableUnreadable e)
         {
-            throw statement.Error(change.Span, e.reason, e.hint?.Value!);
+            throw Refused(statement, change.Span, e);
         }
         SqlUpkeep.Optimize optimize = (SqlUpkeep.Optimize)upkeep;
         string[] zOrderBy = [.. optimize.zOrderBy.Select(ColumnOf)];
@@ -222,10 +222,13 @@ public sealed partial class SqlCatalog : ITableCatalog
             }
             catch (SqlTableUnreadable e)
             {
-                throw statement.Error(column.Span, e.reason, null!);
+                throw Refused(statement, column.Span, e);
             }
         }
     }
+
+    // What a lakehouse refuses, as an error of the statement where it names what it asks of it.
+    private static SqlException Refused(SqlStatementText statement, SqlSpan at, SqlTableUnreadable e) => statement.Error(at, e.reason, e.hint?.Value!);
 
     // Stands for rows that are read once the statement is planned.
     private sealed class AwaitedRows(LogicalSchema schema) : ILogicalTableSource

@@ -30,6 +30,10 @@ internal readonly record struct MergeAssignment(string Column, ExprHandle Value)
 /// </summary>
 internal readonly record struct MergeClause(MergeClauseKind Kind, ExprHandle Condition, IReadOnlyList<MergeAssignment>? Set = null) : IDisposable
 {
+    /// <summary>The clauses of a merge given none: matched rows updated to the source's, the others inserted.</summary>
+    public static MergeClause[] Upsert() =>
+        [new(MergeClauseKind.MatchedUpdate, Wrappers.PolarsWrapper.Lit(true)), new(MergeClauseKind.NotMatchedInsert, Wrappers.PolarsWrapper.Lit(true))];
+
     /// <summary>A copy with copies of the expressions (a merge made again on a conflict consumes its own).</summary>
     public MergeClause Copy() => new(Kind, Wrappers.PolarsWrapper.CloneExpr(Condition),
         Set is null ? null : [.. Set.Select(static a => new MergeAssignment(a.Column, Wrappers.PolarsWrapper.CloneExpr(a.Value)))]);

@@ -328,7 +328,7 @@ public class LakeAsyncTests
         using var target = new PathTarget(watched, loaded, root);
         using DataFrame source = DataFrame.From(Source);
         using ExprHandle predicate = Handle(Col("id") == 1L), part = Handle(Col("part") == "a");
-        IReadOnlyList<MergeClause> upsert = IcebergKernelWrite.Upsert();
+        IReadOnlyList<MergeClause> upsert = MergeClause.Upsert();
         List<MergeAssignment> set = [new("x", Handle(Col("x") * 2.0))];
         try
         {

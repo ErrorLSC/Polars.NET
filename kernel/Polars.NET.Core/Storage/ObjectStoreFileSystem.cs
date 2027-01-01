@@ -41,6 +41,28 @@ public sealed record CloudArgs(
     public static CloudArgs ForLocation(string location, string[]? keys, string[]? values) =>
         new CloudArgs(Keys: keys, Values: values).WithProviderFrom(location);
 
+    /// <summary>The configuration keys with their values.</summary>
+    internal Dictionary<string, string> Options()
+    {
+        var options = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (Keys is { } keys && Values is { } values)
+            for (int i = 0; i < Math.Min(keys.Length, values.Length); i++) options[keys[i]] = values[i];
+        return options;
+    }
+
+    /// <summary>
+    /// These settings with a catalog's over them: a key takes the place of one of exactly the same spelling.
+    /// </summary>
+    /// <param name="options">What the catalog sends: settings, and the credentials it vends.</param>
+    /// <param name="renewable">The source that renews the credentials (<see cref="HostCredentials"/>); null for those that do not expire.</param>
+    internal CloudArgs Under(IEnumerable<KeyValuePair<string, string>> options, ulong? renewable)
+    {
+        Dictionary<string, string> merged = Options();
+        foreach (var (key, value) in options) merged[key] = value;
+        if (renewable is ulong source) merged[HostCredentials.Key] = source.ToString(CultureInfo.InvariantCulture);
+        return this with { Keys = [.. merged.Keys], Values = [.. merged.Values] };
+    }
+
     /// <summary>These settings, with the provider taken from the location's URL scheme when none is set.</summary>
     /// <exception cref="PolarsException">The location's scheme is one the engine's object store does not read (<c>gcs://</c>).</exception>
     public CloudArgs WithProviderFrom(string location)
@@ -144,7 +166,7 @@ public sealed class ObjectStoreFileSystem : IWritableFileSystem, ITailReadable, 
 
         if (backend != ObjectStoreBackend.Native)
         {
-            Dictionary<string, string> options = Options(cloud);
+            Dictionary<string, string> options = cloud.Options();
             RenewableCredentials? renewable = HostCredentials.Find(options);
             options.Remove(HostCredentials.Key);
             var (managed, reason) = await CloudStorage.TryOpenAsync(root, options, Retry(cloud), renewable, async, cancellationToken).ConfigureAwait(false);
@@ -175,14 +197,6 @@ public sealed class ObjectStoreFileSystem : IWritableFileSystem, ITailReadable, 
 
     /// <summary>The implementation serving this location: <c>managed</c> or <c>native</c>.</summary>
     public string Implementation => _managed is null ? "native" : "managed";
-
-    private static Dictionary<string, string> Options(CloudArgs cloud)
-    {
-        var options = new Dictionary<string, string>(StringComparer.Ordinal);
-        if (cloud.Keys is { } keys && cloud.Values is { } values)
-            for (int i = 0; i < Math.Min(keys.Length, values.Length); i++) options[keys[i]] = values[i];
-        return options;
-    }
 
     /// <inheritdoc/>
     public ValueTask<IReadOnlyList<FileEntry>> ListAsync(string directory, string? startFrom, bool async, CancellationToken cancellationToken)

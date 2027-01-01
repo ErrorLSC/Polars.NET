@@ -65,8 +65,7 @@ internal static class DeltaKernelCreate
 
     /// <summary>
     /// Creates version 0 of a catalog-managed table at the location its catalog staged, as Delta Spark writes it (a
-    /// published commit); returns what that version holds, from which the caller registers the table with the
-    /// catalog.
+    /// published commit); the caller registers the table with what that version holds (<see cref="Version0Async"/>).
     /// </summary>
     /// <param name="location">The staged location.</param>
     /// <param name="schema">The columns.</param>
@@ -81,12 +80,11 @@ internal static class DeltaKernelCreate
     /// <param name="defaults">Column defaults; null for none.</param>
     /// <param name="orReplace">Created by <c>CREATE OR REPLACE TABLE</c> (the operation version 0 records).</param>
     /// <exception cref="DeltaException">A table exists at the location, or the declaration is not valid.</exception>
-    public static async ValueTask<CreatedTable> CreateCatalogManagedAsync(string location, StructType schema, string[]? partitionBy, IReadOnlyDictionary<string, string> configuration, IReadOnlyList<KernelIdentityColumn>? identity, CloudArgs? cloud, string[]? clusterBy, IReadOnlyList<string> features, IReadOnlyList<DeltaGeneratedColumn>? generated, IReadOnlyList<DeltaColumnDefault>? defaults, bool orReplace, bool async, CancellationToken cancellationToken)
+    public static async ValueTask CreateCatalogManagedAsync(string location, StructType schema, string[]? partitionBy, IReadOnlyDictionary<string, string> configuration, IReadOnlyList<KernelIdentityColumn>? identity, CloudArgs? cloud, string[]? clusterBy, IReadOnlyList<string> features, IReadOnlyList<DeltaGeneratedColumn>? generated, IReadOnlyList<DeltaColumnDefault>? defaults, bool orReplace, bool async, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(features);
         await CreateCoreAsync(location, schema, partitionBy, configuration, identity, cloud, clusterBy, features, generated, defaults,
             orReplace ? Replacing.OrCreate : Replacing.No, async, cancellationToken).ConfigureAwait(false);
-        return await Version0Async(location, cloud, async, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>What version 0 of the table at <paramref name="location"/> holds, as committed.</summary>

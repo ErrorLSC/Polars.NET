@@ -94,7 +94,7 @@ internal static class DeltaKernelMerge
             if (keys.Length == 0) throw new ArgumentException("A merge needs at least one key.", nameof(keys));
             if (clauses.Count == 0)
             {
-                clauses = [new(MergeClauseKind.MatchedUpdate, PolarsWrapper.Lit(true)), new(MergeClauseKind.NotMatchedInsert, PolarsWrapper.Lit(true))];
+                clauses = MergeClause.Upsert();
                 owned.AddRange(clauses);
             }
 

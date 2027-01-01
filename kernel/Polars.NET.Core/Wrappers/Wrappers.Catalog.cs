@@ -75,24 +75,14 @@ public readonly partial struct PolarsWrapper
             throw e.Explained($"Failed to resolve catalog table {catalogName}.{schemaName}.{tableName}: {e.Message}");
         }
 
-        int baseLen = Math.Min(cloudKeys?.Length ?? 0, cloudValues?.Length ?? 0);
-        var baseOptions = new KeyValuePair<string, string>[baseLen];
-        for (int i = 0; i < baseLen; i++)
-        {
-            baseOptions[i] = new(cloudKeys![i], cloudValues![i]);
-        }
+        CloudArgs cloud = new CloudArgs(Keys: cloudKeys, Values: cloudValues).Under(access.Credentials.ToStorageOptions(),
+            access.Credentials.ExpiresAt is null ? null : handle.RenewableCredentials(access.Table.TableId, needsWrite, access.Credentials));
 
-        Dictionary<string, string> merged = access.MergeStorageOptions(baseOptions);
-        if (access.Credentials.ExpiresAt is not null)
-            merged[HostCredentials.Key] = handle.RenewableCredentials(access.Table.TableId, needsWrite, access.Credentials)
-                .ToString(System.Globalization.CultureInfo.InvariantCulture);
-        string[] keys = [.. merged.Keys], values = [.. merged.Values];
-
-        if (!IsCatalogManaged(access.Table)) return new CatalogTable(access, keys, values, null);
+        if (!IsCatalogManaged(access.Table)) return new CatalogTable(access, cloud, null);
         if (refusedWhenManaged is not null)
             throw new Kaminari.Seseragi.Lakehouse.Delta.DeltaException(
                 $"{refusedWhenManaged} is not supported on the catalog-managed table {catalogName}.{schemaName}.{tableName} (Delta Spark refuses it too).");
-        return new CatalogTable(access, keys, values, new UnityCatalogCommitter(handle.Client, catalogName, schemaName, tableName));
+        return new CatalogTable(access, cloud, new UnityCatalogCommitter(handle.Client, catalogName, schemaName, tableName));
 
         static bool IsCatalogManaged(TableInfo table) =>
             table.Properties.TryGetValue("delta.feature.catalogManaged", out string? state)
@@ -103,14 +93,14 @@ public readonly partial struct PolarsWrapper
     /// A catalog table resolved for one operation: where it is, the cloud options that reach it, and for a catalog-managed
     /// table its catalog, in scope (<see cref="CatalogScope"/>) from <see cref="Entered"/> until disposed.
     /// </summary>
-    private sealed class CatalogTable(TableAccess access, string[] cloudKeys, string[] cloudValues, Kaminari.Seseragi.Lakehouse.Delta.ICatalogCommitter? catalog) : IDisposable
+    private sealed class CatalogTable(TableAccess access, CloudArgs cloud, Kaminari.Seseragi.Lakehouse.Delta.ICatalogCommitter? catalog) : IDisposable
     {
         private IDisposable? _scope;
 
         public TableInfo Table => access.Table;
         public string Location => access.Location;
-        public string[] CloudKeys => cloudKeys;
-        public string[] CloudValues => cloudValues;
+        public string[] CloudKeys => cloud.Keys!;
+        public string[] CloudValues => cloud.Values!;
         public bool IsCatalogManaged => catalog is not null;
 
         /// <summary>
@@ -743,14 +733,10 @@ public readonly partial struct PolarsWrapper
         {
             throw e.Explained($"Failed to create the catalog table {catalogName}.{schemaName}.{tableName}: {e.Message}");
         }
-        var options = new Dictionary<string, string>(StringComparer.Ordinal);
-        for (int i = 0; i < Math.Min(cloudKeys?.Length ?? 0, cloudValues?.Length ?? 0); i++) options[cloudKeys![i]] = cloudValues![i];
-        foreach (var (key, value) in staging.Credentials.ToStorageOptions()) options[key] = value;
         // Credentials that expire are renewed while version 0 is written (a CREATE TABLE AS SELECT may outlast them).
-        if (staging.Credentials.ExpiresAt is not null)
-            options[HostCredentials.Key] = handle.RenewableStagingCredentials(staging.TableId, staging.Location, staging.Credentials)
-                .ToString(System.Globalization.CultureInfo.InvariantCulture);
-        var cloud = new Storage.CloudArgs(Keys: [.. options.Keys], Values: [.. options.Values]).WithProviderFrom(staging.Location);
+        CloudArgs cloud = new CloudArgs(Keys: cloudKeys, Values: cloudValues).Under(staging.Credentials.ToStorageOptions(),
+            staging.Credentials.ExpiresAt is null ? null : handle.RenewableStagingCredentials(staging.TableId, staging.Location, staging.Credentials))
+            .WithProviderFrom(staging.Location);
         return new StagedTable(staging, configuration, features, cloud);
     }
 

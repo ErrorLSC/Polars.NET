@@ -72,19 +72,4 @@ public sealed class TableAccess
     public required string Location { get; init; }
     /// <summary>The temporary credentials vended for the table.</summary>
     public required TemporaryCredentials Credentials { get; init; }
-
-    /// <summary>
-    /// Storage options for the table: <paramref name="baseOptions"/> with the vended credentials laid over them.
-    /// A vended key replaces a base key of exactly the same spelling.
-    /// </summary>
-    public Dictionary<string, string> MergeStorageOptions(IEnumerable<KeyValuePair<string, string>>? baseOptions = null)
-    {
-        var merged = new Dictionary<string, string>(StringComparer.Ordinal);
-        if (baseOptions is not null)
-        {
-            foreach (var (key, value) in baseOptions) merged[key] = value;
-        }
-        foreach (var (key, value) in Credentials.ToStorageOptions()) merged[key] = value;
-        return merged;
-    }
 }

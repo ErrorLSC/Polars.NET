@@ -1,5 +1,4 @@
 using System.Collections.Concurrent;
-using System.Globalization;
 using Kaminari.Seseragi.Lakehouse.Catalog;
 using Kaminari.Seseragi.Lakehouse.Catalog.Http;
 using Kaminari.Seseragi.Lakehouse.Catalog.IcebergRest;
@@ -194,9 +193,7 @@ public sealed class IcebergRestCatalogHandle : IDisposable
 
         cloud = Options(cloud, storage, location, vended => Bound(planning, Renewable(ns, table, loaded.Metadata.Location, chosenFor, loaded.Name, vended)));
 
-        IFileSystem fileSystem = StorageLocations.IsUrl(location)
-            ? await ObjectStoreFileSystem.OpenCoreAsync(location, cloud, null, async, cancellationToken).ConfigureAwait(false)
-            : new LocalFileSystem(location);
+        IWritableFileSystem fileSystem = (await TableStorage.OpenAsync(location, cloud, async, cancellationToken).ConfigureAwait(false)).Store;
         return await IcebergKernelScan.ScanAsync(fileSystem, loaded.MetadataLocation, snapshotId, reference, asOf, includePathColumn, Resolve, cloud, loaded.Name,
             async, cancellationToken, owner: fileSystem as IDisposable, loaded: loaded.Metadata, planner: planning?.Planner,
             hooks: includeRowLineage ? new IcebergKernelScan.ScanHooks(RowLineage: true) : null, useCurrentSchema: useCurrentSchema).ConfigureAwait(false);
@@ -353,7 +350,7 @@ public sealed class IcebergRestCatalogHandle : IDisposable
         CloudArgs? cloud, bool async, CancellationToken cancellationToken, string? branch = null, string? wapId = null)
     {
         ArgumentNullException.ThrowIfNull(source);
-        IReadOnlyList<MergeClause> used = clauses.Count == 0 ? IcebergKernelWrite.Upsert() : clauses;
+        IReadOnlyList<MergeClause> used = clauses.Count == 0 ? MergeClause.Upsert() : clauses;
         try
         {
             return await OnTableAsync(ns, table, cloud, async (t, target) =>
@@ -685,16 +682,9 @@ public sealed class IcebergRestCatalogHandle : IDisposable
     /// </summary>
     internal static CloudArgs Options(CloudArgs? cloud, IcebergFileIO.Storage storage, string location, Func<VendedCredentials, ulong> renewable)
     {
-        cloud ??= CloudArgs.Local;
-        var options = new Dictionary<string, string>(StringComparer.Ordinal);
-        for (int i = 0; i < (cloud.Keys?.Length ?? 0); i++) options[cloud.Keys![i]] = cloud.Values![i];
-        foreach (var (key, value) in storage.Settings) options[key] = value;
-        if (storage.Credentials is { } vended)
-        {
-            foreach (var (key, value) in vended.Options) options[key] = value;
-            options[HostCredentials.Key] = renewable(vended).ToString(CultureInfo.InvariantCulture);
-        }
-        return (cloud with { Keys = [.. options.Keys], Values = [.. options.Values] }).WithProviderFrom(location);
+        cloud = (cloud ?? CloudArgs.Local).Under(storage.Settings, null);
+        if (storage.Credentials is { } vended) cloud = cloud.Under(vended.Options, renewable(vended));
+        return cloud.WithProviderFrom(location);
     }
 
     /// <summary>

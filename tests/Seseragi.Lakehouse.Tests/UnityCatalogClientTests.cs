@@ -165,15 +165,6 @@ public class UnityCatalogClientTests
         Assert.Equal(2, handler.Requests.Count);
         Assert.Contains("READ_WRITE", handler.Requests[1].Body);
         Assert.Equal("s3://bucket/t", access.Location);
-
-        var merged = access.MergeStorageOptions(new Dictionary<string, string>
-        {
-            ["aws_region"] = "us-east-1",
-            ["aws_access_key_id"] = "stale",
-        });
-        Assert.Equal("us-east-1", merged["aws_region"]);
-        Assert.Equal("AK", merged["aws_access_key_id"]);
-        Assert.Equal("SK", merged["aws_secret_access_key"]);
     }
 
     [Fact]

@@ -276,7 +276,7 @@ public static class IcebergKernelWrite
         CloudArgs? cloud, bool async, CancellationToken cancellationToken, string? branch = null, string? wapId = null)
     {
         ArgumentNullException.ThrowIfNull(source);
-        IReadOnlyList<MergeClause> used = clauses.Count == 0 ? Upsert() : clauses;
+        IReadOnlyList<MergeClause> used = clauses.Count == 0 ? MergeClause.Upsert() : clauses;
         try
         {
             ArgumentException.ThrowIfNullOrWhiteSpace(location);
@@ -305,10 +305,6 @@ public static class IcebergKernelWrite
     /// <summary>A merge's source (consumed) collected by the engine (<see cref="EngineWork"/>).</summary>
     internal static ValueTask<DataFrameHandle> CollectSourceAsync(LazyFrameHandle source, bool async, CancellationToken cancellationToken) =>
         EngineWork.RunAsync(_ => PolarsWrapper.LazyCollect(source, PlEngine.Auto), async, cancellationToken);
-
-    /// <summary>The clauses of a merge given none: matched rows updated to the source's, the others inserted.</summary>
-    internal static IReadOnlyList<MergeClause> Upsert() =>
-        [new(MergeClauseKind.MatchedUpdate, PolarsWrapper.Lit(true)), new(MergeClauseKind.NotMatchedInsert, PolarsWrapper.Lit(true))];
 
     /// <summary>Columns and their values (consumed) as assignments.</summary>
     /// <exception cref="ArgumentException">They differ in number (the values are disposed).</exception>

@@ -44,22 +44,8 @@ public static class IcebergKernelDetail
     /// <param name="async">Whether the metadata is read asynchronously.</param>
     public static async ValueTask<IcebergDetailInfo> DetailAsync(string location, CloudArgs? cloud, bool async, CancellationToken cancellationToken)
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(location);
-        cloud = (cloud ?? CloudArgs.Local).WithProviderFrom(location);
-        (string root, string? metadataFile) = IcebergKernelScan.Split(location.Trim());
-        IFileSystem fileSystem = StorageLocations.IsUrl(root)
-            ? await ObjectStoreFileSystem.OpenCoreAsync(root, cloud, null, async, cancellationToken).ConfigureAwait(false)
-            : new LocalFileSystem(root);
-        try
-        {
-            (TableMetadata metadata, string path) = await MetadataFiles.LoadAsync(fileSystem, metadataFile, async, cancellationToken).ConfigureAwait(false);
-            // The file as a reader (or a catalog registering the table) opens it: the loader names it under the root.
-            return Of(metadata, StorageLocations.Combine(root, path));
-        }
-        finally
-        {
-            (fileSystem as IDisposable)?.Dispose();
-        }
+        (TableMetadata metadata, string file) = await MetadataAsync(location, cloud, async, cancellationToken).ConfigureAwait(false);
+        return Of(metadata, file);
     }
 
     /// <summary>
@@ -71,7 +57,7 @@ public static class IcebergKernelDetail
     /// <exception cref="IcebergTableNotFoundException">No Iceberg table is there.</exception>
     /// <exception cref="IcebergException">Its metadata cannot be read.</exception>
     public static async ValueTask<DataFrameHandle> SnapshotsAsync(string location, CloudArgs? cloud, bool async, CancellationToken cancellationToken) =>
-        Snapshots(await MetadataAsync(location, cloud, async, cancellationToken).ConfigureAwait(false));
+        Snapshots((await MetadataAsync(location, cloud, async, cancellationToken).ConfigureAwait(false)).Metadata);
 
     /// <summary>
     /// The branches and tags of the table at <paramref name="location"/>, as Spark's <c>refs</c> metadata table lists them
@@ -85,7 +71,7 @@ public static class IcebergKernelDetail
     /// <inheritdoc cref="Refs(string, CloudArgs?)"/>
     /// <param name="async">Whether the metadata is read asynchronously.</param>
     public static async ValueTask<DataFrameHandle> RefsAsync(string location, CloudArgs? cloud, bool async, CancellationToken cancellationToken) =>
-        Refs(await MetadataAsync(location, cloud, async, cancellationToken).ConfigureAwait(false));
+        Refs((await MetadataAsync(location, cloud, async, cancellationToken).ConfigureAwait(false)).Metadata);
 
     /// <summary>
     /// When each snapshot became the table's current one, as Spark's <c>history</c> metadata table lists the snapshot log:
@@ -99,24 +85,26 @@ public static class IcebergKernelDetail
     /// <inheritdoc cref="History(string, CloudArgs?)"/>
     /// <param name="async">Whether the metadata is read asynchronously.</param>
     public static async ValueTask<DataFrameHandle> HistoryAsync(string location, CloudArgs? cloud, bool async, CancellationToken cancellationToken) =>
-        History(await MetadataAsync(location, cloud, async, cancellationToken).ConfigureAwait(false));
+        History((await MetadataAsync(location, cloud, async, cancellationToken).ConfigureAwait(false)).Metadata);
 
-    /// <summary>The metadata of the table at a location (its directory, or one of its metadata files).</summary>
-    private static async ValueTask<TableMetadata> MetadataAsync(string location, CloudArgs? cloud, bool async, CancellationToken cancellationToken)
+    /// <summary>
+    /// The metadata of the table at a location (its directory, or one of its metadata files), and the file it is of as a
+    /// reader (or a catalog registering the table) opens it.
+    /// </summary>
+    private static async ValueTask<(TableMetadata Metadata, string File)> MetadataAsync(string location, CloudArgs? cloud, bool async, CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(location);
         cloud = (cloud ?? CloudArgs.Local).WithProviderFrom(location);
         (string root, string? metadataFile) = IcebergKernelScan.Split(location.Trim());
-        IFileSystem fileSystem = StorageLocations.IsUrl(root)
-            ? await ObjectStoreFileSystem.OpenCoreAsync(root, cloud, null, async, cancellationToken).ConfigureAwait(false)
-            : new LocalFileSystem(root);
+        IWritableFileSystem store = (await TableStorage.OpenAsync(root, cloud, async, cancellationToken).ConfigureAwait(false)).Store;
         try
         {
-            return (await MetadataFiles.LoadAsync(fileSystem, metadataFile, async, cancellationToken).ConfigureAwait(false)).Metadata;
+            (TableMetadata metadata, string path) = await MetadataFiles.LoadAsync(store, metadataFile, async, cancellationToken).ConfigureAwait(false);
+            return (metadata, StorageLocations.Combine(root, path)); // the loader names it under the root
         }
         finally
         {
-            (fileSystem as IDisposable)?.Dispose();
+            (store as IDisposable)?.Dispose();
         }
     }
 

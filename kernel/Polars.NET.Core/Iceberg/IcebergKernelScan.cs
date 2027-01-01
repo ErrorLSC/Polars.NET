@@ -66,9 +66,7 @@ public static class IcebergKernelScan
         (string root, string? metadataFile) = Split(location.Trim());
         // The table's storage (its metadata and manifests, read while the frame is made and as its runs plan): kept by
         // the scan, released with it.
-        IFileSystem fileSystem = StorageLocations.IsUrl(root)
-            ? await ObjectStoreFileSystem.OpenCoreAsync(root, cloud, null, async, cancellationToken).ConfigureAwait(false)
-            : new LocalFileSystem(root);
+        IWritableFileSystem fileSystem = (await TableStorage.OpenAsync(root, cloud, async, cancellationToken).ConfigureAwait(false)).Store;
         return await ScanAsync(fileSystem, metadataFile, snapshotId, reference, asOf, includePathColumn, Resolve, cloud, location, async, cancellationToken,
             owner: fileSystem as IDisposable, hooks: includeRowLineage ? new ScanHooks(RowLineage: true) : null, useCurrentSchema: useCurrentSchema).ConfigureAwait(false);
 
