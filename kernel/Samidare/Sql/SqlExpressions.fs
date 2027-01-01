@@ -502,6 +502,7 @@ module internal SqlExpressions =
         | SqlExprKind.Subscript(target, key) ->
             let read = bind binder target
             match SqlTypes.classify read.Type with
+            | _ when SqlTypes.isJson read.Type -> jsonRead binder "A subscript" JsonReading.Json target.Span read (Some(key.Span, bind binder key))
             | SqlTypeClass.String -> character binder read key.Span (bind binder key)
             | _ -> mapLookup binder span read key.Span (bind binder key)
         | SqlExprKind.Field(target, field) -> fieldRead binder span (bind binder target) field

@@ -225,10 +225,17 @@ module internal SqlConversions =
         let read = if checks then ScalarExprOps.checkedCast inZone ScalarExprOps.unguarded (trimmed text) else ScalarExpr.Cast(trimmed text, inZone, false)
         if inZone = target then read else ScalarExpr.Cast(read, target, false)
 
+    /// A text as JSON, which it is looked at to be: one that is none fails the query, or with TRY_CAST is NULL.
+    let jsonOfText (isTry: bool) (text: ScalarExpr) : SqlValue =
+        let isValid = ScalarExpr.Function(ScalarFunction.JsonValid, [ text ], LogicalTypes.Boolean)
+        let json = ScalarExpr.Conditional(isValid, text, lit (LiteralValue.Null SqlTypes.Json))
+        value (if isTry then json else ScalarExpr.Function(ScalarFunction.RequirePresent "'{}' is no JSON (TRY_CAST gives NULL instead)", [ json; text; ScalarExprOps.unguarded ], SqlTypes.Json)) SqlTypes.Json
+
     /// A value as type `target`, for an implicit conversion: a NULL literal typed, a numeric literal widened, a string
     /// literal read as a date, otherwise a cast (numeric widening, which cannot fail).
     let rec convert (binder: SqlBinder) (span: SqlSpan) (v: SqlValue) (target: LogicalType) : SqlValue =
-        if v.Type.Display = target.Display || SqlTypes.sameNested v.Type target then v
+        if SqlTypes.isJson target && not (SqlTypes.isJson v.Type || SqlTypes.isNull v.Type) then jsonOfText false v.Expr
+        elif v.Type.Display = target.Display || SqlTypes.sameNested v.Type target then v
         else
             match v.Expr, SqlTypes.classify target with
             | ScalarExpr.Literal(LiteralValue.Null _), _ -> nullOf target
@@ -265,9 +272,16 @@ module internal SqlConversions =
                 | SqlTypeClass.Decimal(_, 0) -> widenLiteral v.Expr t |> Option.map (fun e -> value e t) |> Option.defaultValue v
                 | _ -> v)
 
+    /// Values to be compared, of which some are JSON and others texts: texts all of them, as JSON is compared by its text.
+    let private textsCompared (what: string) (values: SqlValue list) : SqlValue list =
+        let isText (v: SqlValue) = SqlTypes.classify v.Type = SqlTypeClass.String && not (SqlTypes.isJson v.Type)
+        if what.StartsWith("compare", StringComparison.Ordinal) && List.exists isText values && values |> List.exists (fun v -> SqlTypes.isJson v.Type) then
+            values |> List.map (fun v -> if SqlTypes.isJson v.Type then { v with Type = LogicalTypes.String } else v)
+        else values
+
     /// Two values in the type they meet in, or a failure naming both types.
     let unify (binder: SqlBinder) (span: SqlSpan) (what: string) (a: SqlValue) (b: SqlValue) =
-        let a, b = match literalsBeside [ a; b ] with [ x; y ] -> x, y | _ -> a, b
+        let a, b = match textsCompared what (literalsBeside [ a; b ]) with [ x; y ] -> x, y | _ -> a, b
         // A known instant beside a column without a time zone, compared: the time UTC's clocks show then, and the column stays as it is, for readers to skip files by.
         let clocked (x: SqlValue) (beside: SqlValue) =
             match x.Expr, SqlTypes.classify beside.Type with
@@ -280,7 +294,7 @@ module internal SqlConversions =
 
     /// Values in the one type they all meet in.
     let unifyAll (binder: SqlBinder) (spans: SqlSpan list) (what: string) (values: SqlValue list) =
-        let values = literalsBeside values
+        let values = textsCompared what (literalsBeside values)
         let t =
             values
             |> List.map (fun v -> v.Type)
@@ -344,7 +358,6 @@ module internal SqlConversions =
             let read = try SqlParser.parseType name with :? SqlException as e -> fail binder span $"'{name}' is no type: {e.Reason}" example
             match SqlTypes.ofTypeName read with
             | Some t -> t
-            | None when name.Trim().Equals("JSON", StringComparison.OrdinalIgnoreCase) -> LogicalTypes.String
             | None -> fail binder span $"'{name}' is no type" (Some $"Types: {SqlTypes.names}.")
         let rec ofElement (e: System.Text.Json.JsonElement) : LogicalType =
             Depth.check ()
@@ -383,6 +396,20 @@ module internal SqlConversions =
             else value (ScalarExprOps.checkedNarrow target ScalarExprOps.unguarded whole) target
         let converted (e: ScalarExpr) = if isTry then lenient e else value (ScalarExprOps.checkedCast target ScalarExprOps.unguarded e) target
         match v.Expr, SqlTypes.classify v.Type, SqlTypes.classify target with
+        | _, from, _ when SqlTypes.isJson target && not (SqlTypes.isJson v.Type) ->
+            match from with
+            | SqlTypeClass.String -> jsonOfText isTry v.Expr
+            | SqlTypeClass.Null -> nullOf target
+            | _ -> fail binder span $"Cannot cast {SqlTypes.display v.Type} to JSON" (Some "A text that is JSON is cast to it.")
+        | _, _, other when SqlTypes.isJson v.Type && not (SqlTypes.isJson target) ->
+            match other with
+            | SqlTypeClass.String -> value v.Expr target
+            | SqlTypeClass.List _ | SqlTypeClass.Struct _ | SqlTypeClass.Map _ ->
+                fail binder span $"Cannot cast JSON to {SqlTypes.display target}" (Some "from_json(j, 'INTEGER[]') reads a list or a struct of it, with NULL for what is not there.")
+            | _ ->
+                // Of a JSON value the text it says: '"2024-01-31"' is a date, 'null' NULL.
+                let said = ScalarExpr.Function(ScalarFunction.JsonRead(JsonReading.Text, "$"), [ v.Expr; ScalarExprOps.unguarded ], LogicalTypes.String)
+                castTo binder span operandSpan (value said LogicalTypes.String) target isTry
         | ScalarExpr.Literal(LiteralValue.String text), _, (SqlTypeClass.Date | SqlTypeClass.Time | SqlTypeClass.Timestamp | SqlTypeClass.Instant | SqlTypeClass.Uuid) when isTry ->
             value (lit (tryParseTemporal binder.Zone text target |> Option.defaultValue (LiteralValue.Null target))) target
         | ScalarExpr.Literal(LiteralValue.String text), _, (SqlTypeClass.Date | SqlTypeClass.Time | SqlTypeClass.Timestamp | SqlTypeClass.Instant | SqlTypeClass.Uuid) ->
@@ -480,10 +507,10 @@ module internal SqlConversions =
             let made = structValue (fields |> List.map (fun (name, t) -> name, ofJson binder span json (path + Kaminari.Sazanami.Json.JsonPath.OfName(name).Substring 1) t))
             value (ScalarExpr.Conditional(ScalarExpr.Unary(UnaryOp.IsNull, read JsonReading.Text), lit (LiteralValue.Null t), made.Expr)) t
         | SqlTypeClass.List item ->
-            let isText = match SqlTypes.classify item with SqlTypeClass.String -> true | _ -> false
+            let isText = SqlTypes.classify item = SqlTypeClass.String && not (SqlTypes.isJson item)
             let texts = LogicalType.ListOf LogicalTypes.String
             let items = ScalarExpr.Function(ScalarFunction.JsonReadAll((if isText then JsonReading.Text else JsonReading.Json), path + "[*]"), [ json; ScalarExprOps.unguarded ], texts)
-            let converted = if isText then items else ScalarExpr.Function(ScalarFunction.ListEval, [ items; (ofJson binder span (ScalarExpr.Column "") "$" item).Expr ], t)
+            let converted = if isText || SqlTypes.isJson item then items else ScalarExpr.Function(ScalarFunction.ListEval, [ items; (ofJson binder span (ScalarExpr.Column "") "$" item).Expr ], t)
             let isArray = ScalarExpr.Binary(BinaryOp.Eq, read JsonReading.Type, lit (LiteralValue.String "ARRAY"))
             value (ScalarExpr.Conditional(isArray, converted, lit (LiteralValue.Null t))) t
         | SqlTypeClass.Map _ -> fail binder span "from_json() makes no maps" (Some "json_keys(j) are the names, j ->> '$.*' the values.")
@@ -491,7 +518,7 @@ module internal SqlConversions =
         | SqlTypeClass.Interval
         | SqlTypeClass.Null
         | SqlTypeClass.Other -> fail binder span $"from_json() reads no {SqlTypes.display t}" None
-        | SqlTypeClass.String -> value (read JsonReading.Text) t
+        | SqlTypeClass.String -> value (read (if SqlTypes.isJson t then JsonReading.Json else JsonReading.Text)) t
         | _ -> castTo binder span span (value (read JsonReading.Text) LogicalTypes.String) t true
 
     /// Whether an expression is a list written without a value of a type: `[]`, `[NULL]`.

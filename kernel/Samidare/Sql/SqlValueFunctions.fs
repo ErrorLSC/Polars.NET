@@ -62,5 +62,6 @@ module internal SqlValueFunctions =
         | "nullif" ->
             arity [ 2 ]
             let a, b, t = unify binder span "compare" args.[0] args.[1]
+            let t = if SqlTypes.isJson args.[0].Type then args.[0].Type else t
             value (ScalarExpr.Conditional(ScalarExpr.Binary(BinaryOp.Eq, a.Expr, b.Expr), lit (LiteralValue.Null t), a.Expr)) t
         | _ -> f.NotHere()

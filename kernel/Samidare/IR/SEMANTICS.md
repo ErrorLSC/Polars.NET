@@ -304,7 +304,7 @@ on, or on the last day of a month without such a day (January 31 to February 29 
 **`RandomNumber`** (SQL's `random()`) is from 0 to 1, without 1, another one for each row and each place it is written at. It takes no seed: the order rows are computed in is nobody's
 promise. A sample that comes again is `hash(id, 42) % 100 < 10`.
 
-**JSON** in SQL is text, and has no type of its own. `JsonRead` finds one value in it by a path (`$.a[0]`), and tells of it what is asked: the part of the text as it stands (`->`), a string's text or any other value as it
+**JSON** is text: stored, compared and read as text, and the IR has no type for it. SQL's type JSON is a mark on a text's type, which a cast sets after it looked (`JsonValid`; a text that is none fails the query, or with TRY_CAST is null), and which its casts, `typeof` and functions of JSON alone ask for. `JsonRead` finds one value in it by a path (`$.a[0]`), and tells of it what is asked: the part of the text as it stands (`->`), a string's text or any other value as it
 stands (`->>`; of a JSON null, null), its type, its length, its names, or whether it is there. Of members of one name the last counts (DuckDB: the first). A text that is no JSON (RFC 8259, nothing left out: `NaN` and a comma too many are
 none) fails the query wherever the path leads, as other raising functions do on the rows that are reached alone; `JsonValid` does not. Two steps in a row (`j -> 'a' -> 'b'`) are one path.
 `JsonReadAll` is the list of all values a path with `*` leads to, empty where there are none. SQL's `from_json` is made of these: a struct of the members (NULL for a missing value or a null), a list of the items (NULL where

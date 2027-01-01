@@ -217,7 +217,7 @@ module internal SqlTexts =
     /// `reading` of the value at `key` in a JSON text: a member's name, an item's number from 0 (below 0 from the end) or a path (`$.a[0]`), written as a literal; the whole
     /// text's where there is none.
     let jsonRead (binder: SqlBinder) (name: string) (reading: JsonReading) (textSpan: SqlSpan) (text: SqlValue) (key: (SqlSpan * SqlValue) option) : SqlValue =
-        let t = match reading with JsonReading.Length -> LogicalTypes.Int64 | JsonReading.Exists -> LogicalTypes.Boolean | JsonReading.Names -> LogicalType.ListOf LogicalTypes.String | _ -> LogicalTypes.String
+        let t = match reading with JsonReading.Length -> LogicalTypes.Int64 | JsonReading.Exists -> LogicalTypes.Boolean | JsonReading.Names -> LogicalType.ListOf LogicalTypes.String | JsonReading.Json -> SqlTypes.Json | _ -> LogicalTypes.String
         let json =
             match SqlTypes.classify text.Type with
             | SqlTypeClass.String -> text.Expr
@@ -260,7 +260,7 @@ module internal SqlTexts =
             match reading with
             | JsonReading.Json
             | JsonReading.Text when isMany ->
-                let t = LogicalType.ListOf LogicalTypes.String
+                let t = LogicalType.ListOf t
                 value (ScalarExpr.Function(ScalarFunction.JsonReadAll(reading, path), [ json; ScalarExprOps.unguarded ], t)) t
             | JsonReading.Exists -> value (ScalarExpr.Function(ScalarFunction.JsonRead(reading, path), [ json; ScalarExprOps.unguarded ], t)) t
             | _ when isMany ->

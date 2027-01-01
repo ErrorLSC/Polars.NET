@@ -306,7 +306,7 @@ module internal SqlNames =
         // What a name leads to where the first field it reads is one of the column's.
         let withField (found: SqlResolution) =
             match found with
-            | SqlResolution.Found(c, _, field :: _) when (fieldsNamed field c.Type).IsEmpty -> SqlResolution.NoField(c, field)
+            | SqlResolution.Found(c, _, field :: _) when (fieldsNamed field c.Type).IsEmpty && not (SqlTypes.isJson c.Type) -> SqlResolution.NoField(c, field)
             | _ -> found
         let local =
             match name with

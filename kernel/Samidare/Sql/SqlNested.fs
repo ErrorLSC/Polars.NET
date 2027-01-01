@@ -23,6 +23,8 @@ module internal SqlNested =
                 let names = String.Join(" or ", several |> List.map (fun (n, _) -> "\"" + n + "\""))
                 fail binder span $"The field {field.Text} is ambiguous: it could be {names}" (Some "Quote the name: a quoted name matches exactly.")
         | SqlTypeClass.Null -> nullOf LogicalTypes.Null
+        | _ when SqlTypes.isJson whole.Type ->
+            jsonRead binder $".{field.Text}" JsonReading.Json span whole (Some(span, value (lit (LiteralValue.String(Kaminari.Sazanami.Json.JsonPath.OfName field.Text))) LogicalTypes.String))
         | _ -> fail binder span $"A field is read of a struct, and a value of type {SqlTypes.display whole.Type} has no {field.Text}" None
 
     /// A key converted to a map's key type, or a refusal.

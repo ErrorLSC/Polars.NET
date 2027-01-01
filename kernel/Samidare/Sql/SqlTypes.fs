@@ -83,6 +83,17 @@ module internal SqlTypes =
         | LogicalType.StructOf fields -> SqlTypeClass.Struct fields
         | _ -> SqlTypeClass.Other
 
+    /// The type of texts known to be JSON, told by being this object: a text type like every other to whoever reads, compares or stores values.
+    let private jsonText = StringViewType()
+
+    /// A text that is JSON: VARCHAR to all but typeof, casts and the functions of JSON, which ask `isJson`.
+    let Json = LogicalType.Arrow jsonText
+
+    let isJson (t: LogicalType) =
+        match t with
+        | LogicalType.Arrow arrow -> obj.ReferenceEquals(arrow, jsonText)
+        | _ -> false
+
     let isNumeric (t: LogicalType) =
         match classify t with
         | SqlTypeClass.Integer _
@@ -131,7 +142,7 @@ module internal SqlTypes =
         | SqlTypeClass.Floating 32 -> "REAL"
         | SqlTypeClass.Floating 16 -> "HALF"
         | SqlTypeClass.Floating _ -> "DOUBLE"
-        | SqlTypeClass.String -> "VARCHAR"
+        | SqlTypeClass.String -> if isJson t then "JSON" else "VARCHAR"
         | SqlTypeClass.Date -> "DATE"
         | SqlTypeClass.Time -> "TIME"
         | SqlTypeClass.Timestamp -> "TIMESTAMP"
@@ -246,7 +257,7 @@ module internal SqlTypes =
         | _ -> false
 
     /// The names of the types a cast takes, for messages.
-    let names = "BOOLEAN, TINYINT, SMALLINT, INTEGER, BIGINT, the same without a sign (UTINYINT, USMALLINT, UINTEGER, UBIGINT), DECIMAL(p, s), REAL, DOUBLE, VARCHAR, DATE, TIME, TIMESTAMP, TIMESTAMPTZ, UUID, BLOB, MAP(key, value), STRUCT(name type, ...)"
+    let names = "BOOLEAN, TINYINT, SMALLINT, INTEGER, BIGINT, the same without a sign (UTINYINT, USMALLINT, UINTEGER, UBIGINT), DECIMAL(p, s), REAL, DOUBLE, VARCHAR, JSON, DATE, TIME, TIMESTAMP, TIMESTAMPTZ, UUID, BLOB, MAP(key, value), STRUCT(name type, ...)"
 
     /// Whether a type is a struct or holds one, whose values have an order to sort by and none that `<` tells.
     let rec holdsStruct (t: LogicalType) : bool =
@@ -299,7 +310,7 @@ module internal SqlTypes =
         | SqlTypeClass.Null, _ -> Some b
         | _, SqlTypeClass.Null -> Some a
         | SqlTypeClass.Boolean, SqlTypeClass.Boolean -> Some a
-        | SqlTypeClass.String, SqlTypeClass.String -> Some LogicalTypes.String
+        | SqlTypeClass.String, SqlTypeClass.String -> Some(if isJson a || isJson b then Json else LogicalTypes.String)
         | SqlTypeClass.Date, SqlTypeClass.Date -> Some a
         | SqlTypeClass.Time, SqlTypeClass.Time -> Some(finerTime a b)
         | SqlTypeClass.Timestamp, SqlTypeClass.Timestamp -> Some(finerTime a b)
@@ -388,6 +399,7 @@ module internal SqlTypes =
         | "FLOAT", [ bits ] when bits >= 25 && bits <= 53 -> Some LogicalTypes.Float64
         | ("DOUBLE" | "DOUBLE PRECISION" | "FLOAT8"), [] -> Some LogicalTypes.Float64
         | ("VARCHAR" | "CHAR" | "CHARACTER" | "CHARACTER VARYING" | "TEXT" | "STRING"), ([] | [ _ ]) -> Some LogicalTypes.String
+        | "JSON", [] -> Some Json
         | "DATE", [] -> Some LogicalTypes.Date
         | ("TIME" | "TIME WITHOUT TIME ZONE"), [] -> Some LogicalTypes.Time
         | ("UUID" | "GUID"), [] -> Some LogicalTypes.Uuid
