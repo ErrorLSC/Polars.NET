@@ -224,6 +224,7 @@ public static class ActionParser
                     DeletionVector = ReadDeletionVector(source, f[6]),
                     BaseRowId = Long(source, f[7]),
                     DefaultRowCommitVersion = Long(source, f[8]),
+                    Tags = NullableMap(source, f[9]),
                 };
             }
             case 4:
@@ -318,7 +319,7 @@ public static class ActionParser
     private static readonly byte[][] AddFields = JsonFields.Names("path", "partitionValues", "size", "modificationTime", "dataChange", "stats", "tags",
         "deletionVector", "baseRowId", "defaultRowCommitVersion", "clusteringProvider");
     private static readonly byte[][] RemoveFields = JsonFields.Names("path", "deletionTimestamp", "dataChange", "extendedFileMetadata", "partitionValues",
-        "size", "deletionVector", "baseRowId", "defaultRowCommitVersion");
+        "size", "deletionVector", "baseRowId", "defaultRowCommitVersion", "tags");
     private static readonly byte[][] CdcFields = JsonFields.Names("path", "partitionValues", "size", "tags");
     private static readonly byte[][] MetadataFields = JsonFields.Names("id", "name", "description", "format", "schemaString", "partitionColumns",
         "configuration", "createdTime");

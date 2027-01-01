@@ -46,7 +46,7 @@ public class TransactionTests
                 DeletionVector = new DeletionVectorDescriptor { StorageType = "u", PathOrInlineDv = "ab^-aqEH.-t@S}K{vb[*k^", Offset = 1, SizeInBytes = 34, Cardinality = 2 },
                 BaseRowId = 4, DefaultRowCommitVersion = 2,
             },
-            new RemoveAction { Path = "old.parquet", DeletionTimestamp = 9, ExtendedFileMetadata = true, PartitionValues = new Dictionary<string, string?> { ["p"] = "x" }, Size = 3 },
+            new RemoveAction { Path = "old.parquet", DeletionTimestamp = 9, ExtendedFileMetadata = true, PartitionValues = new Dictionary<string, string?> { ["p"] = "x" }, Size = 3, Tags = new Dictionary<string, string?> { ["k"] = "v" } },
             new CdcAction { Path = "_change_data/c.parquet", PartitionValues = new Dictionary<string, string?> { ["p"] = "x" }, Size = 4 },
             new TxnAction { AppId = "app", Version = 12, LastUpdated = 13 },
             new DomainMetadataAction { Domain = "d", Configuration = "{}", Removed = false },

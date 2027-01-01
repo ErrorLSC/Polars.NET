@@ -112,7 +112,7 @@ public sealed class AddAction : DeltaAction
     public RemoveAction ToRemove(long deletionTimestamp, bool dataChange = true) => new()
     {
         Path = Path, DeletionTimestamp = deletionTimestamp, DataChange = dataChange, ExtendedFileMetadata = true,
-        PartitionValues = PartitionValues, Size = Size, DeletionVector = DeletionVector, BaseRowId = BaseRowId,
+        PartitionValues = PartitionValues, Size = Size, Tags = Tags, DeletionVector = DeletionVector, BaseRowId = BaseRowId,
         DefaultRowCommitVersion = DefaultRowCommitVersion,
     };
 
@@ -169,6 +169,8 @@ public sealed class RemoveAction : DeltaAction
     public IReadOnlyDictionary<string, string?>? PartitionValues { get; init; }
     /// <summary>Size of the removed file, if written.</summary>
     public long? Size { get; init; }
+    /// <summary>Tags of the removed file, if written.</summary>
+    public IReadOnlyDictionary<string, string?>? Tags { get; init; }
     /// <summary>The deletion vector the removed file had, if any.</summary>
     public DeletionVectorDescriptor? DeletionVector { get; init; }
     /// <summary>The first row id of the file under row tracking.</summary>

@@ -140,6 +140,7 @@ public static class ActionWriter
                     json.WriteBoolean("extendedFileMetadata", true);
                     if (r.PartitionValues is not null) WriteNullableMap(json, "partitionValues", r.PartitionValues);
                     if (r.Size is long size) json.WriteNumber("size", size);
+                    if (r.Tags is not null) WriteNullableMap(json, "tags", r.Tags);
                 }
                 if (r.DeletionVector is not null) WriteDeletionVector(json, r.DeletionVector);
                 if (r.BaseRowId is long removedBaseRowId) json.WriteNumber("baseRowId", removedBaseRowId);
