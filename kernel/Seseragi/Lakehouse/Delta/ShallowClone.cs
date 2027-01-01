@@ -20,7 +20,7 @@ internal static class ShallowClone
     /// <exception cref="DeltaException">One is local and the other in a bucket, or the target lies inside the source.</exception>
     public static (string Source, string Target) Roots(string sourcePath, string targetPath)
     {
-        string sourceRoot = Root(sourcePath), targetRoot = Root(targetPath);
+        string sourceRoot = StorageLocations.Root(sourcePath), targetRoot = StorageLocations.Root(targetPath);
         // A clone refers to the source's files: it reads them where they are, in its bucket or another of the provider.
         if (StorageLocations.IsUrl(sourceRoot) != StorageLocations.IsUrl(targetRoot))
             throw new DeltaException($"Cannot clone {sourcePath} into {targetPath}: a clone refers to the source's files, so both must be local, or both in buckets.");
@@ -108,9 +108,4 @@ internal static class ShallowClone
     /// </summary>
     private static string Absolute(string escaped, string sourceRoot) =>
         StorageLocations.IsAbsolute(Uri.UnescapeDataString(escaped)) ? escaped : StorageLocations.EncodeAbsolute(sourceRoot) + "/" + escaped;
-
-    /// <summary>A table location normalized: a URL without its trailing slash, a local directory made absolute.</summary>
-    private static string Root(string path) => StorageLocations.TableLocation(path) is var at && StorageLocations.IsUrl(at)
-        ? at.TrimEnd('/')
-        : Path.GetFullPath(at).TrimEnd(Path.DirectorySeparatorChar);
 }

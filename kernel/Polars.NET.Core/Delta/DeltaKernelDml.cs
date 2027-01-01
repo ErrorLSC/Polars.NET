@@ -1,6 +1,7 @@
 using Apache.Arrow;
 using Kaminari.Sazanami.Bitmaps;
 using Kaminari.Seseragi.Lakehouse.Delta;
+using Kaminari.Seseragi.Lakehouse.Delta.Scan;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Kaminari.Seseragi.Lakehouse.Engine;
 using Polars.NET.Core.Enums;
@@ -156,9 +157,7 @@ internal sealed class DmlTable
     /// <summary>The rows of a file that are not deleted: from its statistics when recorded, else counted.</summary>
     public long LiveRows(AddAction file)
     {
-        if (file.NumRecords is long records)
-            return records - (file.DeletionVector?.Cardinality ?? 0);
-        return EngineExprs.Count(ScanFile(file));
+        return LogStatistics.RecordsOf(file) is { } records ? records - (file.DeletionVector?.Cardinality ?? 0) : EngineExprs.Count(ScanFile(file));
     }
 
     /// <summary>A boolean expression: whether the row (by <see cref="DeltaKernelScan.RowIndexColumn"/>) is one of <paramref name="rows"/>.</summary>

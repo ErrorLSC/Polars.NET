@@ -31,8 +31,7 @@ internal sealed partial class DeltaWrite(string directory, Snapshot? read, Delta
     private readonly string[] _partitions = definition?.Table.Partitions ?? [.. read!.PartitionColumns];
     private readonly IReadOnlyDictionary<string, string> _properties = (definition?.Table.Metadata ?? read!.Metadata).Configuration;
 
-    private DeltaConstraint[] _checks = [];
-    private string[][][] _checked = []; // what each of them reads
+    private TableCheck[] _checks = [];
 
     /// <summary>
     /// The rows as the table takes them, each column in its type: those of generated columns that were <paramref name="left"/> out are worked out, and behind the columns lies for each check
@@ -72,19 +71,15 @@ internal sealed partial class DeltaWrite(string directory, Snapshot? read, Delta
             }
             return Tuple.Create(field.Name, !isMade && given[field.Name].Display == type.Display ? value : ScalarExpr.NewCast(value, type, true));
         }), .. places]));
-        _checks = [.. Constraints.Of(_schema, _properties)];
+        _checks = TableExpressions.Checks(_schema, _properties);
         if (_checks.Length > 0)
         {
-            var columns = TableExpressions.Columns(_schema);
-            BoundSparkExpression[] bound = [.. _checks.Select(check => TableExpressions.Bind(check.Text, columns, Kaminari.Samidare.Sql.SparkExpressionUse.Check, DateTimeOffset.UtcNow,
-                e => new DeltaProtocolException($"The table's CHECK constraint {check.Name} ({check.Expression}) cannot be enforced by this kernel: {e.Reason}")))];
-            _checked = [.. bound.Select(static b => TableExpressions.ReadPaths(b.Expr))];
             ScalarExpr no = ScalarExpr.NewLiteral(LiteralValue.NewBool(false));
             plan = LogicalPlan.NewProject(plan, ListModule.OfSeq(
             [
                 .. _schema.Fields.Select(static f => Tuple.Create(f.Name, ScalarExpr.NewColumn(f.Name))),
                 // (Null breaks a check too.)
-                .. bound.Select((b, i) => Tuple.Create(Check + i, ScalarExpr.NewUnary(UnaryOp.Not, ScalarExpr.NewCoalesce(ListModule.OfArray([b.Expr, no]))))),
+                .. _checks.Select((check, i) => Tuple.Create(Check + i, ScalarExpr.NewUnary(UnaryOp.Not, ScalarExpr.NewCoalesce(ListModule.OfArray([check.Holds, no]))))),
                 .. places,
             ]));
         }
@@ -171,7 +166,7 @@ internal sealed partial class DeltaWrite(string directory, Snapshot? read, Delta
             for (int row = 0; row < broken.Length; row++)
             {
                 if (broken.GetValue(row) != true) continue;
-                throw new DeltaConstraintViolationException(_checks[c].Name, _checks[c].Expression, [.. _checked[c].Select(path => KeyValuePair.Create(string.Join('.', path), ValueAt(batch, path, row)))]);
+                throw new DeltaConstraintViolationException(_checks[c].Rule.Name, _checks[c].Rule.Expression, [.. _checks[c].Reads.Select(path => KeyValuePair.Create(string.Join('.', path), ValueAt(batch, path, row)))]);
             }
         }
     }

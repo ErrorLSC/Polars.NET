@@ -10,8 +10,8 @@ Internal; the types are in the namespace `Kaminari.Seseragi.Lakehouse.Delta`, as
 | You need | Use |
 |---|---|
 | CREATE, REPLACE TABLE, or a write that creates: protocol, metadata, mapped schema and the transaction | `TableDefinition.Of`, with the properties as they were given and the table that is replaced; then `BeginDescribed`, or `Begin` for an operation with parameters of its own |
-| CHECK constraints, generated columns and defaults bound over the table's columns | `TableExpressions` (`Bind`, `Generated`, `Defaults`, `BindNewCheck`) |
-| A column change refused because an expression reads the column | `TableExpressions.RefuseDependents` |
+| CHECK constraints, generated columns and defaults bound over the table's columns | `TableExpressions` (`Checks`, `Generated`, `Defaults`; one about to be added: `BindNewCheck`, `StorableDefault`) |
+| A column change refused because an expression reads the column | `TableExpressions.RefuseDependents`, which `AlterTable` asks itself |
 | The path, size and Arrow schema of a data file | `DataFiles` (`PathOf`, `TargetFileSize`, `WriterSchema`, `InFile`) |
 | The values of a partition as the log writes them, from a sink's `PartitionRow` | `DataFiles.PartitionValues` |
 | A null where a struct's field, a struct, a list or a map may have none | `DataFiles.NullInside`, batch by batch |

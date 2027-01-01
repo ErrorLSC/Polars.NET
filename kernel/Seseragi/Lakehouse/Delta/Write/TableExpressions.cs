@@ -12,6 +12,12 @@ using StructType = Kaminari.Seseragi.Lakehouse.Delta.Schema.StructType;
 
 namespace Kaminari.Seseragi.Lakehouse.Delta;
 
+/// <summary>What a table asks of each row (a CHECK constraint, an invariant), bound over its columns.</summary>
+/// <param name="Rule">The rule as the table keeps it.</param>
+/// <param name="Holds">What holds of a row that keeps it; false or null of one that breaks it.</param>
+/// <param name="Reads">The columns and struct fields it reads, by name: whose values a violation tells.</param>
+internal sealed record TableCheck(DeltaConstraint Rule, ScalarExpr Holds, string[][] Reads);
+
 /// <summary>The Spark SQL expressions a table keeps (CHECK constraints, generated columns, defaults), bound over its columns with Spark's semantics for whichever engine computes them.</summary>
 internal static class TableExpressions
 {
@@ -128,6 +134,23 @@ internal static class TableExpressions
 
     private static bool IsText(LogicalType t) =>
         t is LogicalType.Arrow { arrowType: Apache.Arrow.Types.StringType or Apache.Arrow.Types.StringViewType or Apache.Arrow.Types.LargeStringType };
+
+    /// <summary>The table's CHECK constraints and invariants, bound over its columns, for a write to ask of its rows.</summary>
+    /// <param name="schema">The table's columns.</param>
+    /// <param name="configuration">The table's properties, which hold its constraints.</param>
+    /// <exception cref="DeltaProtocolException">A constraint is not an expression this kernel can enforce.</exception>
+    public static TableCheck[] Checks(StructType schema, IReadOnlyDictionary<string, string> configuration)
+    {
+        IReadOnlyList<DeltaConstraint> rules = Constraints.Of(schema, configuration);
+        if (rules.Count == 0) return [];
+        (string, LogicalType)[] columns = Columns(schema);
+        return [.. rules.Select(rule =>
+        {
+            ScalarExpr holds = Bind(rule.Text, columns, SparkExpressionUse.Check, DateTimeOffset.UtcNow,
+                e => new DeltaProtocolException($"The table's CHECK constraint {rule.Name} ({rule.Expression}) cannot be enforced by this kernel: {e.Reason}")).Expr;
+            return new TableCheck(rule, holds, ReadPaths(holds));
+        })];
+    }
 
     /// <summary>Why a CHECK constraint cannot be bound over the columns of <paramref name="schema"/>; null when it can.</summary>
     public static string? Unenforceable(StructType schema, string expression)

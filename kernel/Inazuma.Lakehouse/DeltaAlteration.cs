@@ -29,9 +29,9 @@ internal static class DeltaAlteration
         long? version = await (alteration switch
         {
             SqlOutsideAlteration.AddColumn added => Made(AlterTable.AddColumnsAsync(files, table, [new(Path(Named(added.name)), DeltaArrow.Of(added.Item2, added.name), added.comment?.Value, After(added.Item4?.Value), added.Item4?.Value.IsFirst == true)], null, async, cancellationToken)),
-            SqlOutsideAlteration.DropColumn dropped => AlterTable.DropColumnsAsync(files, table, [Mapped(dropped.name, "dropped")], false, null, async, cancellationToken, Refuse),
-            SqlOutsideAlteration.RenameColumn renamed => Made(AlterTable.RenameColumnAsync(files, table, Mapped(renamed.name, "renamed"), renamed.after, null, async, cancellationToken, Refuse)),
-            SqlOutsideAlteration.ColumnType widened => AlterTable.ChangeColumnTypeAsync(files, table, Path(widened.name), Wider(widened.name, DeltaArrow.Of(widened.Item2, widened.name)), null, async, cancellationToken, Refuse),
+            SqlOutsideAlteration.DropColumn dropped => AlterTable.DropColumnsAsync(files, table, [Mapped(dropped.name, "dropped")], false, null, async, cancellationToken),
+            SqlOutsideAlteration.RenameColumn renamed => Made(AlterTable.RenameColumnAsync(files, table, Mapped(renamed.name, "renamed"), renamed.after, null, async, cancellationToken)),
+            SqlOutsideAlteration.ColumnType widened => AlterTable.ChangeColumnTypeAsync(files, table, Path(widened.name), Wider(widened.name, DeltaArrow.Of(widened.Item2, widened.name)), null, async, cancellationToken),
             SqlOutsideAlteration.DropNotNull free => Made(AlterTable.DropNotNullAsync(files, table, Path(free.name), null, async, cancellationToken)),
             SqlOutsideAlteration.Default { text.Value: var text } given => Made(AlterTable.SetColumnDefaultAsync(files, table, given.name, Fitting(given.name, text), null, async, cancellationToken)),
             SqlOutsideAlteration.Default none => AlterTable.DropColumnDefaultAsync(files, table, none.name, null, async, cancellationToken),
@@ -88,8 +88,6 @@ internal static class DeltaAlteration
                 throw Refused(e.Message, "All engines that write the table work it out, as Spark does: it is made of the row's own columns, values and the functions Spark has.");
             }
         }
-
-        void Refuse(IReadOnlyList<string> path) => TableExpressions.RefuseDependents(table, path);
 
         string Named(string column) => table.ColumnMappingMode != ColumnMappingMode.None || !ColumnNames.IsOdd(column) ? column
             : throw Refused($"The name '{column}' has a character that Parquet files of other engines do not take (a space, or one of ,;{{}}()=)", $"Give it another, or let the files name the columns otherwise: {Mapping()}");

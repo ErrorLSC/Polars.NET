@@ -71,6 +71,11 @@ internal static class StorageLocations
     public static string TableLocation(string location) =>
         IsFileUri(location) ? LocalPathOf(location) : location;
 
+    /// <summary>A table's location as an absolute root: a URL without its trailing slash, a local directory (or its <c>file:</c> URI) by its full path.</summary>
+    public static string Root(string location) => TableLocation(location) is var at && IsUrl(at)
+        ? at.TrimEnd('/')
+        : Path.GetFullPath(at).TrimEnd(Path.DirectorySeparatorChar);
+
     /// <summary>
     /// A file's location from a table's root and a plain path: an absolute URL or local
     /// path as it is, a <c>file:</c> URI as its local path, a relative path joined to the root.
