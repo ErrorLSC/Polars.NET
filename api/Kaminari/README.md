@@ -214,6 +214,15 @@ record Sale(string Region, decimal Amount, DateOnly Day, bool Paid);
     value its body has a meaning for, and one it has none for is told at the call.
   * The body is an expression of the parameters alone, and of values given beside the text (`x * @rate`), which it keeps: no columns, subqueries, aggregates or window functions, which are arguments: `band(sum(x))`. It may call other functions, those there are as it is made, and not itself.
   * An argument is a value, worked out once however often the body reads it: `CREATE FUNCTION gap(x) AS x - x` of `random()` is 0.
+* **Tables made in SQL**: `CREATE TABLE t (id INTEGER NOT NULL, qty INTEGER DEFAULT 0)` or `CREATE TABLE t AS SELECT ...`, then `INSERT INTO` (`VALUES`, a query, `BY NAME`), `UPDATE`, `DELETE FROM`, `MERGE INTO`, `TRUNCATE` and
+  `ALTER TABLE`, each run by `catalog.Execute(sql)`, which gives how many rows were changed. They are held in memory and go with the catalog, which is disposable for them.
+  * A statement is done whole or not at all. A query made before it keeps the rows there were. What the program added (`catalog.Add`) is only read: no text changes it or takes it away.
+  * A value is cast to its column as `CAST` does; one that does not fit fails the statement, naming the column. `SET` and its conditions read the row as it was: `SET a = b, b = a` swaps.
+  * `MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET * WHEN NOT MATCHED THEN INSERT *` goes by the names of the columns, and a row of `t` that meets several of `s` fails where it would be updated, as in Spark (DuckDB goes by
+    places, and takes any of them).
+  * There are no keys, transactions of several statements, `RETURNING` and `UPDATE ... FROM`: the error says what to write instead.
+* **Views in SQL**: `CREATE VIEW v AS SELECT ...` keeps the text of a query, read anew each time: rows inserted later are seen, and files it names are listed again. A table it reads may be altered or dropped: the view then
+  says so when it is read, and works again once there is such a table. (`catalog.Add("v", catalog.Query(..))` is of the rows there were.)
 * **Files named in SQL**: `SELECT * FROM 'sales/*.parquet'`, `FROM read_csv('sales.csv', delim := ';', types := {'code': 'VARCHAR'})`. **Off unless the program says `new SqlCatalog { AllowFileReads = true }`**: whoever writes the text
   then reads every file the program may read, and no text can switch it on. `COPY` reads by the same rule; that it writes is up to the program, which calls `Execute` for it.
   * The path is a file, a directory or a glob, in single quotes; its extension says the format (`.parquet`, `.csv`, `.tsv`, `.json`, `.jsonl`, `.arrow`, `.avro`, `.orc`, `.xlsx`, `.xlsb`, `.xls`, `.ods`). Without an alias the table goes by the file's name: `SELECT a.id FROM 'a.csv'`.
@@ -340,7 +349,7 @@ record Sale(string Region, decimal Amount, DateOnly Day, bool Paid);
 | `Linq/WriteExtensions.cs`, `Query.Write.cs` | The methods that write files, of LINQ's queries and of those without a row type |
 | `Files/FileColumns.cs` | A planned query bound with the columns of a file: names, UUIDs, marks, the order it declares |
 | `Files/FileFormats.cs`, `Files/FileWrites.cs` | The formats' writers as a run drives them; one file whole or not at all, a stream, a dataset |
-| `Sql/SqlCatalog.cs` | `SqlCatalog`: the tables and functions of SQL queries by name |
+| `Sql/SqlCatalog.cs`, `Sql/SqlCatalog.Changes.cs` | `SqlCatalog`: the tables and functions of SQL queries by name; the tables that SQL makes, and the statements that change them (as queries: `Samidare/Sql/SqlChanges.fs`) |
 | `Query.cs` | `Query<T>` (an `IQueryable<T>`: compiles, refuses, binds, reads the rows) and its provider |
 | `Linq/QueryExtensions.cs` | `AsQuery()` |
 | `Linq/Windows/` | `Window`, `Over` and the functions of values: names alone, which the compiler reads (`Samidare/Translators/ValueWindows.fs`) |
@@ -363,5 +372,5 @@ facade and by LINQ to Objects; one that is refused is listed with its reasons in
 refused, no more and no less. `QueryTests.cs` has what the shapes cannot tell (when rows are enumerated and let go,
 failures, what a refusal says). `ScanShapeTests.cs` runs every shape again from files of each format; `ScanTests.cs` has the rules of columns, types, partitions and options. Every shape
 runs over a SQL query over a view too, as rows of a type. `WriteTests.cs` writes the rows of every shape in each format and reads them again, and has the rules of what is written. `DataFrameTests.cs`, `ShowTests.cs`, `SummaryTests.cs` and `ExchangeTests.cs` have the rules of frames.
-`SqlCatalogTests.cs` has the rules of catalogs, `As<T>` and data readers, `SqlParameterTests.cs` those of parameters. `tests/Kaminari.Aot.Tests` publishes the
+`SqlCatalogTests.cs` has the rules of catalogs, `As<T>` and data readers, `SqlTableTests.cs` those of tables and views made in SQL, `SqlParameterTests.cs` those of parameters. `tests/Kaminari.Aot.Tests` publishes the
 same shapes with Native AOT and compares what they give with the JIT's rows and with LINQ to Objects.

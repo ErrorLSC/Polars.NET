@@ -969,6 +969,7 @@ module internal SparkExpressions =
         | SqlExprKind.Row _
         | SqlExprKind.AllColumns
         | SqlExprKind.ArrayLiteral _
+        | SqlExprKind.ToColumn _
         | SqlExprKind.ListParameter _
         | SqlExprKind.Series _
         | SqlExprKind.Lambda _

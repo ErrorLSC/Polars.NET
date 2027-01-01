@@ -179,7 +179,7 @@ public sealed class CopyTests : IDisposable
     [InlineData("COPY sales 'x.csv'", "Expected TO")]
     [InlineData("COPY sale TO 'x.csv'", "sales")]
     [InlineData("COPY sales (shops) TO 'x.csv'", "shops")]
-    [InlineData("COPY sales FROM 'x.csv'", "Query.ScanCsv")]
+    [InlineData("COPY sales FROM 'x.csv'", "INSERT INTO sales SELECT * FROM read_csv('sales.csv')")]
     [InlineData("COPY sales TO 'x.csv' (FORMAT orc)", "AVRO")]
     [InlineData("COPY sales TO 'x.csv' (HEADR)", "HEADER, DELIMITER")]
     [InlineData("COPY sales TO 'x.csv' (HEADER maybe)", "true or false")]
@@ -198,7 +198,7 @@ public sealed class CopyTests : IDisposable
     [InlineData("COPY sales TO 'x.parquet' (PARTITION_BY (town))", "Shop")]
     [InlineData("COPY sales TO 'x.xlsx' (PARTITION_BY shop)", "one file")]
     [InlineData("COPY sales TO 'x.csv' HEADER", "end of the text")]
-    [InlineData("COPY sales TO 'x.csv'; COPY sales TO 'y.csv'", "end of the text")]
+    [InlineData("COPY sales TO 'x.csv'; COPY sales TO 'y.csv'", "A second statement begins here")]
     public void Mistakes_AreNamed(string sql, string named)
     {
         SqlException wrong = Assert.Throws<SqlException>(() => Copy(sql));

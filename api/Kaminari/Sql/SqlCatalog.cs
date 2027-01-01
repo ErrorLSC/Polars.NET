@@ -11,7 +11,7 @@ using Kernel = Kaminari.Samidare.Sql;
 namespace Kaminari.Sql;
 
 /// <summary>
-/// The tables SQL queries read, by name: files, rows in memory, LINQ queries and other SQL queries, all run by the managed engine; and the functions of .NET code they call.
+/// The tables SQL queries read, by name: files, rows in memory, LINQ queries and other SQL queries, all run by the managed engine; the tables and views that SQL makes; and the functions of .NET code they call.
 /// <code>
 /// SqlCatalog catalog = new();
 /// catalog.Add("sales", Query.ScanParquet("sales/*.parquet"));
@@ -20,12 +20,12 @@ namespace Kaminari.Sql;
 /// </summary>
 /// <remarks>
 /// A query added with steps is a view: its steps and those of the query that reads it are planned as one, and it runs as they do. An order its rows were given counts for its own limit alone:
-/// which order a query's rows come in its own <c>ORDER BY</c> says. A catalog may be read by several threads, and changed by one while no other uses it.
+/// which order a query's rows come in its own <c>ORDER BY</c> says. A catalog may be read by several threads, and changed by one while no other uses it: by its own methods, or by a statement (<see cref="Execute(string, ReadOnlySpan{ValueTuple{string, object}})"/>).
+/// It owns the tables that SQL makes, in memory, until it is disposed; one without any need not be.
 /// </remarks>
-public sealed class SqlCatalog
+public sealed partial class SqlCatalog : IDisposable
 {
     private readonly Kernel.SqlCatalog _tables = new();
-    private readonly HashSet<string> _names = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
     /// The time zone of the catalog's queries: an IANA name (<c>Asia/Tokyo</c>), a fixed offset (<c>+09:00</c>) or <c>UTC</c>, which it is unless said: never the machine's. The days and
@@ -91,16 +91,18 @@ public sealed class SqlCatalog
     private void Add(string name, ILogicalTableSource table)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(name);
-        if (!_names.Add(name)) throw new ArgumentException($"The catalog has a table '{name}' (case does not tell names apart). Remove it first to put another in its place.", nameof(name));
+        if (_tables.Has(name)) throw new ArgumentException($"The catalog has a table or a view '{name}' (case does not tell names apart). Remove it first to put another in its place.", nameof(name));
         _tables.Register(name, table);
     }
 
-    /// <summary>Removes a table. Queries made before keep it.</summary>
+    /// <summary>Removes a table or a view, whoever made it. Queries made before keep it.</summary>
     /// <returns>Whether there was one.</returns>
     public bool Remove(string name)
     {
         ArgumentNullException.ThrowIfNull(name);
-        return _names.Remove(name) && _tables.Unregister(name);
+        bool was = _tables.Unregister(name);
+        LetGo();
+        return was;
     }
 
     /// <summary>
@@ -196,22 +198,32 @@ public sealed class SqlCatalog
     }
 
     /// <summary>
-    /// Runs a statement: one that writes files, or one that makes or removes a function (see the remarks). <c>COPY table | (query) TO 'path' (options)</c> writes there and then:
-    /// <c>catalog.Execute("COPY (SELECT * FROM sales WHERE paid) TO 'paid.parquet' (COMPRESSION zstd)")</c>. The format is the path's extension, or <c>FORMAT</c>: PARQUET, CSV, JSON, ARROW, AVRO, XLSX.
-    /// One file is there whole or not at all, as <see cref="Query.WriteParquet(string, Seseragi.Files.Parquet.ParquetWriteOptions)"/> has it; with <c>PARTITION_BY (year, month)</c> files are written under the path, which fails where
-    /// some are there already, unless <c>APPEND</c> is said, which adds to them, or <c>OVERWRITE</c>, which deletes every file under the path once the new ones are written. A text given to <c>Query</c> never writes.
+    /// Runs a statement: one that makes tables and views or changes them, one that writes files, or one that makes or removes a function (see the remarks). It is done whole or not at all.
+    /// <code>
+    /// catalog.Execute("CREATE TABLE stock (id INTEGER NOT NULL, qty INTEGER DEFAULT 0)");
+    /// catalog.Execute("INSERT INTO stock SELECT id, sum(qty) FROM deliveries GROUP BY id");
+    /// catalog.Execute("UPDATE stock SET qty = qty - @sold WHERE id = @id", ("sold", 3), ("id", 7));
+    /// </code>
     /// </summary>
     /// <remarks>
-    /// <c>CREATE FUNCTION band(x DOUBLE) RETURNS VARCHAR RETURN CASE WHEN x > 10 THEN 'high' ELSE 'low' END</c> makes a function of an expression of its parameters, which the catalog's queries call as one of <see cref="AddFunction"/>;
+    /// <para>Tables are made by <c>CREATE TABLE t (column type [NOT NULL] [DEFAULT value], ...)</c> and <c>CREATE TABLE t AS SELECT ...</c>, and changed by <c>INSERT INTO</c>, <c>UPDATE</c>, <c>DELETE FROM</c>,
+    /// <c>MERGE INTO</c>, <c>TRUNCATE</c> and <c>ALTER TABLE</c>. They are held in memory and go with the catalog (<see cref="Dispose"/>). What the program added (<see cref="Add(string, Query)"/>) is never changed by a text.
+    /// A query made before keeps the rows there were.</para>
+    /// <para><c>CREATE VIEW v AS SELECT ...</c> keeps the query's text, which is read anew each time: rows inserted later are seen. (A query added by <see cref="Add(string, Query)"/> is of the rows there were.)</para>
+    /// <para><c>COPY table | (query) TO 'path' (options)</c> writes there and then:
+    /// <c>catalog.Execute("COPY (SELECT * FROM sales WHERE paid) TO 'paid.parquet' (COMPRESSION zstd)")</c>. The format is the path's extension, or <c>FORMAT</c>: PARQUET, CSV, JSON, ARROW, AVRO, XLSX.
+    /// One file is there whole or not at all, as <see cref="Query.WriteParquet(string, Seseragi.Files.Parquet.ParquetWriteOptions)"/> has it; with <c>PARTITION_BY (year, month)</c> files are written under the path, which fails where
+    /// some are there already, unless <c>APPEND</c> is said, which adds to them, or <c>OVERWRITE</c>, which deletes every file under the path once the new ones are written. A text given to <c>Query</c> never writes.</para>
+    /// <para><c>CREATE FUNCTION band(x DOUBLE) RETURNS VARCHAR RETURN CASE WHEN x > 10 THEN 'high' ELSE 'low' END</c> makes a function of an expression of its parameters, which the catalog's queries call as one of <see cref="AddFunction"/>;
     /// <c>CREATE FUNCTION band(x) AS ...</c> (or <c>MACRO</c>) one that takes values of any type its body has a meaning for. <c>CREATE OR REPLACE</c> puts it in the place of another, <c>DROP FUNCTION [IF EXISTS] band</c> takes one away.
-    /// It lives as long as the catalog. A function, as a query, keeps the functions it was made with.
+    /// It lives as long as the catalog. A function, as a query, keeps the functions it was made with.</para>
     /// </remarks>
     /// <param name="sql">The statement.</param>
     /// <param name="parameters">The values of the <c>@name</c>s in the text, which may be the path and what options are given, too.</param>
-    /// <returns>How many rows were written: 0 for a statement that makes or removes a function.</returns>
-    /// <exception cref="Kaminari.Samidare.Sql.SqlException">The text is no such statement over these tables, or an option is none of the format's: the message shows the place. Nothing was read, written or changed.</exception>
+    /// <returns>How many rows were written, inserted, updated or deleted, by <c>MERGE</c> all of these together: 0 for a statement that makes, alters or removes something.</returns>
+    /// <exception cref="Kaminari.Samidare.Sql.SqlException">The text is no such statement over these tables, an option is none of the format's, or a row may not be there as it would be: the message shows the place. Nothing was written or changed.</exception>
     /// <exception cref="ArgumentException">A parameter is not in the text, given twice, or of a type SQL has no value of.</exception>
-    /// <exception cref="NotSupportedException">A column the format has no place for, or a query the engine does not run as a whole. Nothing was read or written.</exception>
+    /// <exception cref="NotSupportedException">A column the format has no place for, or a query the engine does not run as a whole. Nothing was written or changed.</exception>
     /// <exception cref="IOException">Files are there already.</exception>
     public long Execute(string sql, params ReadOnlySpan<(string Name, object? Value)> parameters) => DualMode.Sync(RunAsync(Read(sql, true, [], parameters), false, CancellationToken.None));
 
@@ -253,41 +265,52 @@ public sealed class SqlCatalog
 
     private Query Query(string text, Kernel.SqlHole[] holes, ReadOnlySpan<(string Name, object? Value)> parameters) => DualMode.Sync(QueryAsync(Read(text, false, holes, parameters), false, CancellationToken.None));
 
-    private async ValueTask<Query> QueryAsync(SqlStatementText statement, bool async, CancellationToken cancellationToken) =>
-        new(SqlFrontend.Table(_tables, EngineBackend.Instance, statement, await OpenAsync(statement, async, cancellationToken).ConfigureAwait(false), ListTable));
+    private async ValueTask<Query> QueryAsync(SqlStatementText statement, bool async, CancellationToken cancellationToken)
+    {
+        Kernel.SqlReading reading = await ReadingAsync(statement, async, cancellationToken).ConfigureAwait(false);
+        Query query = new(SqlFrontend.Table(reading, statement));
+        foreach (ILogicalTableSource table in reading.Read) _made[table].IsLent = true;
+        return query;
+    }
 
     private async ValueTask<long> RunAsync(SqlStatementText statement, bool async, CancellationToken cancellationToken)
     {
-        if (statement.Defines)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            SqlFrontend.Define(_tables, statement);
-            return 0;
-        }
-        ILogicalTableSource[] files = await OpenAsync(statement, async, cancellationToken).ConfigureAwait(false);
-        return await new CopyRun(SqlFrontend.Copy(_tables, EngineBackend.Instance, statement, files, ListTable)).RunAsync(async, cancellationToken).ConfigureAwait(false);
+        Kernel.SqlReading reading = await ReadingAsync(statement, async, cancellationToken).ConfigureAwait(false);
+        return statement.IsCopy
+            ? await new CopyRun(SqlFrontend.Copy(reading, statement)).RunAsync(async, cancellationToken).ConfigureAwait(false)
+            : await ChangeAsync(reading, statement, async, cancellationToken).ConfigureAwait(false);
     }
 
-    // The files a text names, opened: all of them are understood before the first is looked for, and those read alike are opened once.
-    private async ValueTask<ILogicalTableSource[]> OpenAsync(SqlStatementText statement, bool async, CancellationToken cancellationToken)
+    // The catalog for a statement: the files that its text names are opened, and those of the views it reads; all of a text are understood before the first is looked for, and those read alike are opened once.
+    private async ValueTask<Kernel.SqlReading> ReadingAsync(SqlStatementText statement, bool async, CancellationToken cancellationToken)
     {
+        ObjectDisposedException.ThrowIf(_disposed, this);
         cancellationToken.ThrowIfCancellationRequested();
-        if (statement.Files is not [var first, ..]) return [];
-        if (!AllowFileReads)
+        Dictionary<Kernel.SqlFiles, ILogicalTableSource> opened = [];
+        Dictionary<string, ILogicalTableSource> alike = [];
+        HashSet<string> views = new(StringComparer.OrdinalIgnoreCase);
+        Queue<(string Text, Kernel.SqlReads Reads)> texts = new([(statement.Text, statement.Reads)]);
+        while (texts.TryDequeue(out (string Text, Kernel.SqlReads Reads) text))
         {
-            throw first.Error(first.Span, "This catalog does not let the text of a query name files",
-                "The program does, where it trusts whoever writes the text with every file it may read: new SqlCatalog { AllowFileReads = true }. Or it adds the file as a table: catalog.Add(\"sales\", Query.ScanParquet(path)).");
+            SqlFilesText[] files = [.. text.Reads.Files.Select(f => new SqlFilesText(f, text.Text))];
+            if (files is [var first, ..] && !AllowFileReads)
+            {
+                throw first.Error(first.Span, "This catalog does not let the text of a query name files",
+                    "The program does, where it trusts whoever writes the text with every file it may read: new SqlCatalog { AllowFileReads = true }. Or it adds the file as a table: catalog.Add(\"sales\", Query.ScanParquet(path)).");
+            }
+            FileRead[] reads = [.. files.Select(static f => new FileRead(f))];
+            for (int i = 0; i < reads.Length; i++)
+            {
+                string key = files[i].Key;
+                if (!alike.TryGetValue(key, out ILogicalTableSource? table)) alike.Add(key, table = await reads[i].OpenAsync(async, cancellationToken).ConfigureAwait(false));
+                opened[text.Reads.Files[i]] = table;
+            }
+            foreach (string name in text.Reads.Tables)
+            {
+                if (views.Add(name) && _tables.ViewOf(name)?.Value is { } view) texts.Enqueue((view.Text, view.Reads));
+            }
         }
-        FileRead[] reads = [.. statement.Files.Select(static f => new FileRead(f))];
-        Dictionary<string, ILogicalTableSource> opened = [];
-        ILogicalTableSource[] tables = new ILogicalTableSource[reads.Length];
-        for (int i = 0; i < reads.Length; i++)
-        {
-            string key = statement.Files[i].Key;
-            if (!opened.TryGetValue(key, out ILogicalTableSource? table)) opened.Add(key, table = await reads[i].OpenAsync(async, cancellationToken).ConfigureAwait(false));
-            tables[i] = table;
-        }
-        return tables;
+        return SqlFrontend.Reading(_tables, EngineBackend.Instance, opened, ListTable);
     }
 
     // The table of a list's values. (Each type by name: code for one is made at compile time, which Native AOT needs.)

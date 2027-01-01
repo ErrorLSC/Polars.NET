@@ -128,7 +128,10 @@ public sealed partial class Query
         return new HandedStream(query.Schema, query.Execute());
     }
 
-    private async ValueTask<DbDataReader> ReaderAsync(bool async, CancellationToken cancellationToken)
+    /// <summary>The query compiled, as it is to run now: its rows as the engine gives them, batch by batch.</summary>
+    internal CompiledQuery Execution => Current();
+
+    internal async ValueTask<DbDataReader> ReaderAsync(bool async, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         CompiledQuery query = Current();

@@ -27,13 +27,13 @@ module internal SqlDefinedFunctions =
             let made = ScalarExpr.Function(ScalarFunction.ListEval, [ (SqlExpressions.listValue [ v.Expr ] v.Type).Expr; inner ], LogicalType.ListOf t)
             ScalarExpr.Function(ScalarFunction.ListGet, [ made; ScalarExpr.Literal(LiteralValue.Int64 0L) ], t)
 
-    let private typeNamed (binder: SqlBinder) (written: SqlTypeName) : LogicalType =
+    let typeNamed (text: string) (written: SqlTypeName) : LogicalType =
         match SqlTypes.ofTypeName written with
         | Some t -> t
-        | None -> SqlExpressions.fail binder written.Span $"Unknown type {(SqlTypes.unknownName written).Name}" (Some $"Types: {SqlTypes.names}, and lists of them (INTEGER[]).")
+        | None -> raise (SqlException($"Unknown type {(SqlTypes.unknownName written).Name}", text, written.Span, Some $"Types: {SqlTypes.names}, and lists of them (INTEGER[])."))
 
     /// The function a text defines, which calls those of `catalog`; that has none of its name. Fails with SqlException where its body is no expression of its parameters.
-    let private ofDefinition (catalog: ISqlCatalog) (text: string) (definition: SqlFunctionDefinition) : SqlFunction =
+    let ofDefinition (catalog: ISqlCatalog) (text: string) (definition: SqlFunctionDefinition) : SqlFunction =
         let where = "in the body of a function"
         let columns (types: LogicalType list) =
             List.mapi2 (fun i (name: SqlIdentifier, _) t -> { Name = name.Text; Internal = $"{i} of {definition.Name.Text}"; Type = t; Field = None; Unqualified = true }) definition.Parameters types
@@ -51,8 +51,8 @@ module internal SqlDefinedFunctions =
               NextScope = fun () -> failwith "[Samidare Bug] A subquery in the body of a function."
               WindowRefusal = fun _ -> None }
         let unbound = binderOf (columns [ for _ in definition.Parameters -> LogicalTypes.Null ]) Map.empty
-        let types = definition.Parameters |> List.map (snd >> Option.map (typeNamed unbound))
-        let returns = definition.Returns |> Option.map (typeNamed unbound)
+        let types = definition.Parameters |> List.map (snd >> Option.map (typeNamed text))
+        let returns = definition.Returns |> Option.map (typeNamed text)
         SqlExpressions.checkBody definition.Name.Text unbound definition.Body
         /// The body's value of parameters of these types, some of them known.
         let bound (columns: SqlColumn list) (known: Map<string, ScalarExpr>) : SqlValue =
@@ -102,4 +102,4 @@ module internal SqlDefinedFunctions =
             if not (catalog.UnregisterFunction name.Text) && not ifExists then
                 let near = SqlNames.suggest name.Text (catalog :> ISqlCatalog).FunctionNames
                 fail name $"The catalog has no function '{name.Text}'" (match near with Some near -> $"Did you mean {near}?" | None -> "DROP FUNCTION IF EXISTS takes one away where there is one.")
-        | SqlStatement.Copy _ -> failwith "[Samidare Bug] COPY defines nothing."
+        | _ -> failwith "[Samidare Bug] The statement is of no function."

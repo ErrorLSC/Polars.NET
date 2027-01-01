@@ -133,6 +133,7 @@ module internal SqlFormat =
         | SqlExprKind.StructInsert(target, fields) ->
             let inserted = fields |> List.map (fun (f, v) -> $"{name f} := {expression v}") |> join ", "
             $"struct_insert({expression target}, {inserted})"
+        | SqlExprKind.ToColumn(operand, t, _) -> $"CAST({expression operand} AS {t.Display})"
         | SqlExprKind.ListParameter list -> list.Name
         | SqlExprKind.ArrayLiteral items -> "[" + (items |> List.map expression |> join ", ") + "]"
         | SqlExprKind.Slice(target, low, high) ->

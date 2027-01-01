@@ -64,6 +64,8 @@
     <Compile Include="Sql/SqlDefinedFunctions.fs" />
     <Compile Include="Sql/SparkExpressions.fs" />
     <Compile Include="Sql/SqlQueries.fs" />
+    <Compile Include="Sql/SqlReading.fs" />
+    <Compile Include="Sql/SqlChanges.fs" />
     <Compile Include="QueryCache/QueryCacheKey.fs" />
     <Compile Include="IR/GroupRow.fs" />
     <Compile Include="ExpressionPatterns.fs" />

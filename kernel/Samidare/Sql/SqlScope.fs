@@ -36,18 +36,70 @@ type ISqlCatalog =
     /// The names functions are registered under (for a suggestion).
     abstract FunctionNames: string list
 
+/// A view cannot be read: why, and what to do. The query that names it says where.
+exception internal SqlViewUnreadable of reason: string * hint: string option
+
+/// A column of a table that SQL made.
+[<NoEquality; NoComparison>]
+type internal SqlTableColumn =
+    { Name: string
+      Type: LogicalType
+      NotNull: bool
+      /// What a row has that is given no value: a function without parameters; None: null.
+      Default: SqlFunction option }
+
+/// A query whose text is bound each time it is read.
+[<NoEquality; NoComparison>]
+type internal SqlView = { Name: string; Text: string; Query: SqlQuery; Reads: SqlReads }
+
+/// What a name of a catalog stands for.
+[<RequireQualifiedAccess; NoEquality; NoComparison>]
+type internal SqlTable =
+    /// Added by the program: SQL reads it alone.
+    | Given of ILogicalTableSource
+    /// Made by SQL, which may change it.
+    | Made of SqlTableColumn list * ILogicalTableSource
+    | View of SqlView
+
 /// Tables and functions registered by name.
 type SqlCatalog() =
-    let tables = ResizeArray<string * ILogicalTableSource>()
+    let tables = ResizeArray<string * SqlTable>()
     let functions = System.Collections.Generic.Dictionary<string, SqlFunction>(StringComparer.OrdinalIgnoreCase)
     let mutable zone = "UTC"
 
     /// Registers a table under a name; a name registered again (exactly) is replaced.
-    member _.Register(name: string, source: ILogicalTableSource) =
+    member this.Register(name: string, source: ILogicalTableSource) = this.Put(name, SqlTable.Given source)
+
+    member internal _.Put(name: string, table: SqlTable) =
         if String.IsNullOrEmpty name then invalidArg (nameof name) "A table needs a name."
         match tables.FindIndex(fun (n, _) -> n = name) with
-        | -1 -> tables.Add((name, source))
-        | i -> tables.[i] <- (name, source)
+        | -1 -> tables.Add((name, table))
+        | i -> tables.[i] <- (name, table)
+
+    /// What is registered under a name, as `FindTables` finds it.
+    member internal _.Find(name: SqlIdentifier) : (string * SqlTable) list =
+        [ for registered, table in tables do
+              if (if name.Quoted then registered = name.Text else String.Equals(registered, name.Text, StringComparison.OrdinalIgnoreCase)) then
+                  registered, table ]
+
+    /// Whether a name is taken, in any case.
+    member internal _.Has(name: string) : bool = tables.Exists(fun (n, _) -> String.Equals(n, name, StringComparison.OrdinalIgnoreCase))
+
+    /// Puts a table that SQL made in the place of what has the name of it, in any case.
+    member internal this.PutMade(name: string, columns: SqlTableColumn list, rows: ILogicalTableSource) =
+        this.Unregister name |> ignore
+        this.Put(name, SqlTable.Made(columns, rows))
+
+    /// The rows of the tables that SQL made.
+    member internal _.MadeRows : ILogicalTableSource seq = tables |> Seq.choose (fun (_, table) -> match table with SqlTable.Made(_, rows) -> Some rows | _ -> None)
+
+    /// The rows of the table of this name, as it is registered, that SQL made.
+    member internal _.MadeRowsOf(name: string) : ILogicalTableSource option =
+        tables |> Seq.tryPick (fun (n, table) -> match table with SqlTable.Made(_, rows) when n = name -> Some rows | _ -> None)
+
+    /// The view of a name, if there is one.
+    member internal _.ViewOf(name: string) : SqlView option =
+        tables |> Seq.tryPick (fun (n, table) -> match table with SqlTable.View view when String.Equals(n, name, StringComparison.OrdinalIgnoreCase) -> Some view | _ -> None)
 
     /// Removes the tables of a name, ignoring case; whether there was one.
     member _.Unregister(name: string) : bool = tables.RemoveAll(fun (n, _) -> String.Equals(n, name, StringComparison.OrdinalIgnoreCase)) > 0
@@ -82,10 +134,14 @@ type SqlCatalog() =
 
         member _.TableNames = tables |> Seq.map fst |> List.ofSeq
 
-        member _.FindTables(name: SqlIdentifier) =
-            [ for registered, source in tables do
-                  if (if name.Quoted then registered = name.Text else String.Equals(registered, name.Text, StringComparison.OrdinalIgnoreCase)) then
-                      registered, source ]
+        /// (A view is bound by what reads the catalog for a statement: SqlReading.)
+        member this.FindTables(name: SqlIdentifier) =
+            this.Find name
+            |> List.choose (fun (registered, table) ->
+                match table with
+                | SqlTable.Given source
+                | SqlTable.Made(_, source) -> Some(registered, source)
+                | SqlTable.View _ -> None)
 
 /// A column a name can reach: its name as defined, the IR column holding it, its type.
 type internal SqlColumn =

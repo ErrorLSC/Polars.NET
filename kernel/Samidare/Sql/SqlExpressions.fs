@@ -268,6 +268,7 @@ module internal SqlExpressions =
         | SqlExprKind.IsNull(a, _)
         | SqlExprKind.Field(a, _)
         | SqlExprKind.Cast(a, _, _)
+        | SqlExprKind.ToColumn(a, _, _)
         | SqlExprKind.Extract(_, a)
         | SqlExprKind.InSubquery(a, _, _)
         | SqlExprKind.Quantified(a, _, _, _) -> [ a ]
@@ -1499,8 +1500,7 @@ module internal SqlExpressions =
                 | _ -> e :: behind
             let written = operands e []
             let values = if written.Length > 2 then written |> List.map (fun o -> match o.Kind with SqlExprKind.ArrayLiteral _ -> None | _ -> Some(bind binder o)) else []
-            let isText (v: SqlValue option) = match v with Some v -> (match SqlTypes.classify v.Type with SqlTypeClass.String | SqlTypeClass.Null -> true | _ -> false) | None -> false
-            if not values.IsEmpty && values |> List.forall isText then
+            if not values.IsEmpty && values |> List.forall (function Some v -> hasText v | None -> false) then
                 let texts = List.map2 (fun o (v: SqlValue option) -> (asText binder o v.Value).Expr) written values
                 joinedTexts texts
             else
@@ -1677,6 +1677,14 @@ module internal SqlExpressions =
                 | None -> fail binder typeName.Span $"Unknown type {(SqlTypes.unknownName typeName).Name}" (Some $"Types: {SqlTypes.names}, and lists of them (INTEGER[], of 3 items each INTEGER[3]).")
             castTo binder span operand.Span (bind binder operand) target isTry
 
+        | SqlExprKind.ToColumn(operand, target, column) ->
+            let refuse span t = fail binder span $"A list is no {SqlTypes.display t}" None
+            if isUntyped operand then typedAs refuse target operand
+            else
+                let v = bind binder operand
+                try castTo binder operand.Span operand.Span v target false
+                with :? SqlException as e -> fail binder e.Span $"{e.Reason}, the type of the column {column}" e.Suggestion
+
         | SqlExprKind.Extract(field, operand) ->
             let v = bind binder operand
             datePartOf binder span operand.Span "EXTRACT" field v
@@ -1774,12 +1782,20 @@ module internal SqlExpressions =
             let hint = SqlNames.suggest last inReach.Value |> Option.map (fun n -> $"Did you mean {n}?")
             fail binder span $"Unknown column {shown}" hint
 
-    /// A value as text, for || and concat (a number or a date as its SQL text).
+    /// Whether a value is a text or has one: none of lists, structs, maps and bytes.
+    and private hasText (v: SqlValue) =
+        match SqlTypes.classify v.Type with
+        | SqlTypeClass.List _ | SqlTypeClass.Struct _ | SqlTypeClass.Map _ | SqlTypeClass.Blob | SqlTypeClass.Other -> false
+        | _ -> true
+
+    /// A value as text, for || and concat: a number, a date or a time as CAST(... AS VARCHAR) writes it.
     and private asText (binder: SqlBinder) (e: SqlExpr) (v: SqlValue) =
         match SqlTypes.classify v.Type with
         | SqlTypeClass.String -> v
         | SqlTypeClass.Null -> nullOf LogicalTypes.String
-        | _ -> fail binder e.Span $"|| and concat take text; convert the {SqlTypes.display v.Type} with CAST(... AS VARCHAR)" None
+        | _ when hasText v -> castTo binder e.Span e.Span v LogicalTypes.String false
+        | SqlTypeClass.List _ -> fail binder e.Span $"|| and concat take text, and {SqlTypes.display v.Type} is a list" (Some "array_to_string(list, ', ') makes one text of its items.")
+        | _ -> fail binder e.Span $"|| and concat take text, and there is none for a {SqlTypes.display v.Type}" (match SqlTypes.classify v.Type with SqlTypeClass.Struct _ -> Some "Name the fields: s.a || s.b." | SqlTypeClass.Blob -> Some "decode(x) gives the text bytes are in UTF-8, hex(x) one of any bytes." | _ -> None)
 
     /// An instant moved by an interval written out that has days: by its months, then by its days as the query's clocks show them (noon stays noon where the clocks change
     /// between), at last by its hours and what is shorter, which pass.
@@ -3314,6 +3330,10 @@ module internal SqlExpressions =
         | _, _, SqlTypeClass.Uuid -> fail binder span $"Cannot cast {SqlTypes.display v.Type} to UUID" (Some "Texts are cast to one; gen_random_uuid() makes one.")
         | _, _, SqlTypeClass.Time ->
             fail binder span $"Cannot cast {SqlTypes.display v.Type} to TIME" (Some "Texts ('10:30:00') and timestamps are cast to a time of day; make_time(h, m, s) makes one of numbers.")
+        | _, (SqlTypeClass.Integer _ | SqlTypeClass.Decimal _ | SqlTypeClass.Floating _ | SqlTypeClass.Boolean), (SqlTypeClass.Date | SqlTypeClass.Timestamp) ->
+            fail binder span $"Cannot cast {SqlTypes.display v.Type} to {SqlTypes.display target}" (Some "A date is a text, '2024-01-31', or so many days from another: DATE '1970-01-01' + n. Seconds since 1970 are made an instant by to_timestamp(s).")
+        | _, (SqlTypeClass.Date | SqlTypeClass.Timestamp | SqlTypeClass.Interval), (SqlTypeClass.Integer _ | SqlTypeClass.Decimal _ | SqlTypeClass.Floating _ | SqlTypeClass.Boolean) ->
+            fail binder span $"Cannot cast {SqlTypes.display v.Type} to {SqlTypes.display target}" (Some "Its seconds are EXTRACT(EPOCH FROM x), a part of a date EXTRACT(YEAR FROM x), and the days between two dates a - b.")
         | _, _, SqlTypeClass.String
         | _, (SqlTypeClass.Integer _ | SqlTypeClass.Decimal _ | SqlTypeClass.Floating _ | SqlTypeClass.Boolean), SqlTypeClass.Floating _
         | _, (SqlTypeClass.Integer _ | SqlTypeClass.Floating _), SqlTypeClass.Boolean
@@ -4070,7 +4090,7 @@ module internal SqlExpressions =
         | "concat_ws" ->
             if args.Length < 2 then fail binder span "concat_ws() takes a separator and at least one text" None
             let separator = stringLiteral 0
-            text (SqlFunctions.joinedSkippingNulls separator (List.init (args.Length - 1) (fun i -> textArg (i + 1))))
+            text (SqlFunctions.joinedSkippingNulls separator (List.map2 (fun e v -> (asText binder e v).Expr) call.Arguments.Tail args.Tail))
         | "split_part" ->
             // The n-th part, below 0 from the last; one the text does not have is the empty text.
             arity [ 3 ]

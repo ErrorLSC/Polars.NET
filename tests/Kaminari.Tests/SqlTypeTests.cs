@@ -432,4 +432,10 @@ public sealed class SqlTypeTests
         Assert.Contains(message, Assert.Throws<SqlException>(() => Logged("America/New_York", condition)).Message);
         Assert.Contains("There is no time zone 'Tokyo'", Assert.Throws<ArgumentException>(static () => new SqlCatalog { TimeZone = "Tokyo" }).Message);
     }
+
+    /// <summary>A timestamp beside a text is the text CAST makes of it, as DuckDB has it.</summary>
+    [Fact]
+    public void ATimestamp_IsPutTogetherWithTexts() =>
+        Assert.Equal([("at 2024-01-31 10:30:00", "2024-01-31 10:30:00.5/x")],
+            new SqlCatalog().Query("SELECT 'at ' || t, concat_ws('/', t + INTERVAL '500 milliseconds', NULL, 'x') FROM (VALUES (TIMESTAMP '2024-01-31 10:30:00')) v(t)").ToList<(string, string)>());
 }

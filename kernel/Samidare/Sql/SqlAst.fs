@@ -154,6 +154,9 @@ type internal SqlFiles =
       Options: SqlOption list
       Span: SqlSpan }
 
+/// What a text reads: the files it names, and the tables, a common table expression's name perhaps among them.
+type internal SqlReads = { Files: SqlFiles list; Tables: string list }
+
 type internal SqlExpr =
     { Kind: SqlExprKind
       Span: SqlSpan }
@@ -185,6 +188,8 @@ and [<RequireQualifiedAccess>] internal SqlExprKind =
     | Case of operand: SqlExpr option * whens: (SqlExpr * SqlExpr) list * otherwise: SqlExpr option
     /// `CAST(x AS t)`, or `TRY_CAST(x AS t)` (`isTry`: null where the value does not convert).
     | Cast of SqlExpr * SqlTypeName * isTry: bool
+    /// What no text writes: a value given to a column of a table, cast to that one's type.
+    | ToColumn of SqlExpr * Kaminari.Samidare.IR.LogicalType * column: string
     /// `EXTRACT(field FROM x)`, the field upper case.
     | Extract of field: string * SqlExpr
     | Function of SqlFunctionCall
@@ -453,6 +458,95 @@ type internal SqlFunctionDefinition =
       Returns: SqlTypeName option
       Body: SqlExpr }
 
+/// A column as CREATE TABLE and ALTER TABLE ... ADD write it: `name type [NOT NULL] [DEFAULT expression]`.
+type internal SqlColumnDefinition =
+    { Name: SqlIdentifier
+      Type: SqlTypeName
+      NotNull: bool
+      Default: SqlExpr option }
+
+/// What CREATE does where there is one of the name: it fails, puts the new one in its place (`OR REPLACE`), or leaves it (`IF NOT EXISTS`).
+[<RequireQualifiedAccess>]
+type internal SqlExisting =
+    | Fails
+    | Replaced
+    | Kept
+
+/// A query whose rows or whose text CREATE TABLE and CREATE VIEW keep: `name [(columns)] AS query`.
+type internal SqlNamedQuery =
+    { Name: SqlIdentifier
+      Existing: SqlExisting
+      /// The columns' names, where they are written.
+      Columns: SqlIdentifier list
+      Query: SqlQuery }
+
+/// The table a statement changes, by what name its expressions know it, and the common table expressions before the statement.
+type internal SqlTarget =
+    { Table: SqlIdentifier
+      Alias: SqlIdentifier option
+      With: SqlCommonTable list
+      Recursive: bool }
+
+    /// The name its columns are read by: `t.a`.
+    member this.Name = this.Alias |> Option.defaultValue this.Table
+
+/// `SET a = expression, ...`.
+type internal SqlAssignments = (SqlIdentifier * SqlExpr) list
+
+[<RequireQualifiedAccess>]
+type internal SqlInsertColumns =
+    /// The table's, in their order.
+    | All
+    | Named of SqlIdentifier list
+    /// `BY NAME`: those the query's columns are named as.
+    | ByName
+
+[<RequireQualifiedAccess>]
+type internal SqlMergeMatch =
+    | Matched
+    /// Rows of the source that no row of the table meets.
+    | NotMatched
+    /// Rows of the table that no row of the source meets.
+    | NotMatchedBySource
+
+[<RequireQualifiedAccess>]
+type internal SqlMergeAction =
+    /// `UPDATE SET *`: each column by the source's of its name.
+    | UpdateAll
+    | Update of SqlAssignments
+    | Delete
+    | InsertAll
+    | Insert of SqlInsertColumns * SqlExpr list
+    | Nothing
+
+/// `WHEN MATCHED [AND condition] THEN action`.
+type internal SqlMergeClause =
+    { Match: SqlMergeMatch
+      Condition: SqlExpr option
+      Action: SqlMergeAction
+      Span: SqlSpan }
+
+/// `MERGE INTO target USING source ON condition WHEN ...`.
+type internal SqlMerge =
+    { Target: SqlTarget
+      Source: SqlTableRef
+      SourceName: SqlIdentifier
+      On: SqlExpr
+      Clauses: SqlMergeClause list }
+
+/// What ALTER TABLE changes.
+[<RequireQualifiedAccess>]
+type internal SqlAlteration =
+    | AddColumn of SqlColumnDefinition * ifNotExists: bool
+    | DropColumn of SqlIdentifier * ifExists: bool
+    | RenameColumn of SqlIdentifier * SqlIdentifier
+    | RenameTable of SqlIdentifier
+    /// `ALTER COLUMN a TYPE t [USING expression]`.
+    | ColumnType of SqlIdentifier * SqlTypeName * SqlExpr option
+    | NotNull of SqlIdentifier * isSet: bool
+    /// None: DROP DEFAULT.
+    | Default of SqlIdentifier * SqlExpr option
+
 /// What is run, not read as rows.
 [<RequireQualifiedAccess>]
 type internal SqlStatement =
@@ -460,3 +554,14 @@ type internal SqlStatement =
     | CreateFunction of SqlFunctionDefinition
     /// `DROP FUNCTION [IF EXISTS] name`.
     | DropFunction of name: SqlIdentifier * ifExists: bool
+    | CreateTable of SqlIdentifier * SqlExisting * SqlColumnDefinition list
+    | CreateTableAs of SqlNamedQuery * withData: bool
+    | CreateView of SqlNamedQuery
+    | DropTable of name: SqlIdentifier * ifExists: bool
+    | DropView of name: SqlIdentifier * ifExists: bool
+    | Insert of SqlTarget * SqlInsertColumns * SqlQuery
+    | Update of SqlTarget * SqlAssignments * where: SqlExpr option
+    /// DELETE, and TRUNCATE, which has no condition.
+    | Delete of SqlTarget * where: SqlExpr option
+    | Merge of SqlMerge
+    | Alter of table: SqlIdentifier * ifExists: bool * SqlAlteration

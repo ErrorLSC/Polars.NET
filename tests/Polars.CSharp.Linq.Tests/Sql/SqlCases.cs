@@ -37,6 +37,9 @@ public static class SqlCases
         $"SELECT s, lpad(s, 9, '*') AS a, rpad(s, 9, '-') AS b, lpad(s, 3, 'é') AS c, rpad(s, 0, 'x') AS d FROM {Texts} ORDER BY s",
         $"SELECT s, reverse(s) AS a, starts_with(s, 'xx') AS b, ends_with(s, 'xx') AS c, contains(s, 'b') AS d, contains(s, '.') AS e, character_length(s) AS f FROM {Texts} ORDER BY s",
         $"SELECT s, concat_ws('-', s, 'q', NULL, s) AS a, concat_ws(', ', NULL, s) AS b, ifnull(s, 'none') AS c, greatest(s, 'b') AS d, least(s, 'b', NULL) AS e FROM {Texts} ORDER BY s",
+        // Beside a text a number, a boolean, a date or a time is the text CAST makes of it. (Of a timestamp Polars makes another: Kaminari.Tests.)
+        $"SELECT v, v || '!' AS a, 'n' || v || 1 || true AS b, 1 || 2 AS c, concat(v, NULL, 1.50, CAST(v AS DOUBLE)) AS d, concat_ws('-', v, 7, NULL, 'x') AS e FROM {Numbers} ORDER BY v",
+        $"SELECT d, d || ' ' || TIME '10:30:00' AS a, concat(d, '/', 7) AS b, concat_ws('|', d, 'x') AS c FROM {Days} ORDER BY d",
         $"SELECT s, split_part(s, ' ', 1) AS a, split_part(s, ' ', 2) AS b, split_part(s, 'b', 9) AS c, split_part(s, 'xx', 2) AS d, split_part(s, '.', 3) AS e FROM {Texts} ORDER BY s",
         // Numbers: whole numbers of a decimal and of a double, below, above and towards zero; signs; remainders.
         $"SELECT v, floor(v) AS a, ceil(v) AS b, ceiling(v) AS c, trunc(v) AS d, sign(v) AS e, floor(CAST(v AS DOUBLE)) AS f, ceil(CAST(v AS DOUBLE)) AS g, trunc(CAST(v AS DOUBLE)) AS h, sign(CAST(v AS DOUBLE)) AS i FROM {Numbers} ORDER BY v",

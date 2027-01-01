@@ -1,4 +1,5 @@
 using Apache.Arrow;
+using Apache.Arrow.Types;
 using Kaminari.Inazuma;
 using Kaminari.Sazanami.Arrow.Builders;
 using Kaminari.Sazanami.Arrow.Compute;
@@ -31,6 +32,9 @@ internal sealed class HeldRows : IDisposable
         new([.. schema.FieldsList.Select((f, c) => f.IsNullable || System.Array.TrueForAll(batches, b => ArrowNulls.Count(b.Column(c)) == 0) ? f : new Field(f.Name, f.DataType, true, f.Metadata))], schema.Metadata);
 
     public Schema Schema { get; }
+
+    /// <summary>Whose disposal ends the rows, for the message of a query that comes later; null: a frame's.</summary>
+    public string? Owner { get; init; }
 
     /// <summary>How many rows there are; known after the disposal too.</summary>
     public long Count => _batches.Starts[^1];
@@ -65,9 +69,36 @@ internal sealed class HeldRows : IDisposable
         return new(Schema, _batches);
     }
 
+    /// <summary>
+    /// These rows and behind them others, which it takes over. The memory of these is shared; of batches few rows long at the end one is made, each row copied as often as
+    /// the rows before it double: rows added one at a time are neither copied each time nor as many batches.
+    /// </summary>
+    /// <param name="batches">The rows to add, of the same columns; none of the batches is empty.</param>
+    public HeldRows Append(RecordBatch[] batches)
+    {
+        List<RecordBatch> all = [.. _batches.All.Select(static b => ArrowBatches.SliceShared(b.Schema, [.. b.Arrays], 0, b.Length)), .. batches];
+        int first = all.Count - 1;
+        long rows = first < 0 ? 0 : all[first].Length;
+        while (first > 0 && all[first - 1].Length < 2 * rows && all[first - 1].Length + rows <= MostJoined && IsAlike(all[first - 1], all[^1])) rows += all[--first].Length;
+        if (first < all.Count - 1)
+        {
+            RecordBatch[] last = [.. all[first..]];
+            all.RemoveRange(first, last.Length);
+            all.Add(ArrowConcat.Concatenate(last, 1, ownText: true));
+            foreach (RecordBatch batch in last) batch.Dispose();
+        }
+        return new(Schema, [.. all]) { Owner = Owner };
+
+        // (Texts lie as views, with offsets or as a dictionary, as what gave them had them.)
+        static bool IsAlike(RecordBatch a, RecordBatch b) =>
+            a.Arrays.Zip(b.Arrays).All(static pair => pair.First.Data.DataType is not DictionaryType && ArrowTypes.SameType(pair.First.Data.DataType, pair.Second.Data.DataType));
+    }
+
+    private const int MostJoined = 65_536;
+
     /// <summary>Keeps the rows until what it gives is disposed.</summary>
     /// <exception cref="ObjectDisposedException">The frame was disposed.</exception>
-    public IDisposable Hold() => !Volatile.Read(ref _disposed) && _batches.TryHold() ? new Held(_batches) : throw new ObjectDisposedException(nameof(DataFrame), "The frame was disposed, and its rows with it.");
+    public IDisposable Hold() => !Volatile.Read(ref _disposed) && _batches.TryHold() ? new Held(_batches) : throw new ObjectDisposedException(Owner ?? nameof(DataFrame), $"The {(Owner is null ? "frame" : "catalog that made the table")} was disposed, and its rows with it.");
 
     /// <summary>The batch a row is in, and its place there.</summary>
     /// <exception cref="ArgumentOutOfRangeException">There is no such row.</exception>

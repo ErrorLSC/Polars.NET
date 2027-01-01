@@ -165,11 +165,8 @@ public sealed class SqlDefinedFunctionTests
     [InlineData("CREATE FUNCTION IF NOT EXISTS f(x) AS x", "IF", "CREATE FUNCTION takes no IF NOT EXISTS")]
     [InlineData("CREATE FUNCTION f AS 1", "AS", "Expected '(' and the parameters after the function's name, found 'AS'")]
     [InlineData("CREATE FUNCTION f(x) x", "x", "Expected RETURN and an expression after the function's parameters and type, found 'x'")]
-    [InlineData("CREATE TABLE t (a INTEGER)", "TABLE", "CREATE makes functions, no TABLE")]
-    [InlineData("CREATE VIEW v AS SELECT 1", "VIEW", "CREATE makes functions, no VIEW")]
-    [InlineData("DROP TABLE items", "TABLE", "DROP takes functions away, no TABLE")]
     [InlineData("DROP FUNCTION bend", "bend", "The catalog has no function 'bend'")]
-    [InlineData("SELECT 1", "SELECT", "Expected COPY ... TO, CREATE FUNCTION or DROP FUNCTION, found 'SELECT'")]
+    [InlineData("SELECT 1", "SELECT", "Expected a statement, found 'SELECT'")]
     public void WhatIsNoFunction_IsToldAtItsPlace(string sql, string? place, string? reason)
     {
         SqlCatalog catalog = SqlFunctions.Catalog();
@@ -188,12 +185,12 @@ public sealed class SqlDefinedFunctionTests
     [Theory]
     [InlineData("SELECT f(Price) FROM items", "f(Price)", "f() takes 2 argument(s), not 1", null)]
     [InlineData("SELECT f(Name, 1) FROM items", "Name", "Argument 1 of f() is of type DOUBLE, not VARCHAR", "Convert it with CAST(... AS DOUBLE).")]
-    [InlineData("SELECT 1 + g(Name) FROM items", "g(Name)", "g() has no value for these arguments, by 1 in its body: || and concat take text; convert the INTEGER with CAST(... AS VARCHAR)", null)]
+    [InlineData("SELECT 1 + g(Name) FROM items", "g(Name)", "g() has no value for these arguments, by abs(x) in its body: abs() needs a number, not a value of type VARCHAR", null)]
     [InlineData("SELECT digits(Price, Id) FROM items", "digits(Price, Id)", null, null)]
     [InlineData("CREATE FUNCTION h(x) AS x", "CREATE", "CREATE changes the catalog, and only a query is read here", "It is run by a method of its own: catalog.Execute(sql).")]
     public void ACallThatDoesNotFit_IsToldInTheQuery(string sql, string place, string? reason, string? suggestion)
     {
-        SqlCatalog catalog = Catalog("CREATE FUNCTION f(x DOUBLE, y) AS x + y", "CREATE FUNCTION g(x) AS x || 1", "CREATE FUNCTION digits(x, n) AS round(x, n)");
+        SqlCatalog catalog = Catalog("CREATE FUNCTION f(x DOUBLE, y) AS x + y", "CREATE FUNCTION g(x) AS abs(x)", "CREATE FUNCTION digits(x, n) AS round(x, n)");
         SqlException error = Assert.Throws<SqlException>(() => catalog.Query(sql));
         Assert.Equal(place, sql.Substring(error.Span.Start, error.Span.Length));
         if (reason is not null) Assert.Equal((reason, suggestion), (error.Reason, error.Suggestion?.Value));

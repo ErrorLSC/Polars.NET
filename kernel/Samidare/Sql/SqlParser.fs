@@ -47,17 +47,23 @@ module internal SqlParser =
                     d.[i, j] <- min d.[i, j] (d.[i - 2, j - 2] + 1)
         d.[a.Length, b.Length]
 
-    /// The keyword a word is a likely misspelling of.
-    let private nearKeyword (word: string) =
+    /// The words a statement begins with.
+    let private statements = [ "COPY"; "CREATE"; "DROP"; "INSERT"; "UPDATE"; "DELETE"; "MERGE"; "TRUNCATE"; "ALTER" ]
+
+    /// The one of `words` a word is a likely misspelling of.
+    let private near (words: string list) (word: string) =
         if word.Length < 2 then None
         else
             let limit = if word.Length <= 4 then 1 else 2
-            suggestable
+            words
             |> List.map (fun k -> k, distance word k)
             |> List.filter (fun (k, d) -> d > 0 && d <= limit && not (String.Equals(k, word, StringComparison.OrdinalIgnoreCase)))
             |> List.sortBy snd
             |> List.tryHead
             |> Option.map fst
+
+    /// The keyword a word is a likely misspelling of.
+    let private nearKeyword (word: string) = near suggestable word
 
     /// Deeper nesting than this is refused (a deeper text is not a query a person wrote).
     let private maxDepth = 200
@@ -73,8 +79,13 @@ module internal SqlParser =
         /// The files read as tables, by where they stand (a text tried as a query may be read twice).
         let files = System.Collections.Generic.SortedDictionary<int, SqlFiles>()
 
-        /// The files the text reads as tables, in order.
-        member _.Files : SqlFiles list = List.ofSeq files.Values
+        /// The tables named in a FROM: a table, a view or a common table expression.
+        let tables = System.Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase)
+
+        /// The files the text reads as tables, in order, and the tables it names.
+        member _.Reads : SqlReads = { Files = List.ofSeq files.Values; Tables = List.ofSeq tables }
+
+        member _.ReadsTable(name: SqlName) = tables.Add name.Head.Text |> ignore
 
         member _.Peek = tokens.[pos]
         member _.PeekAt(k: int) = tokens.[min (pos + k) (tokens.Length - 1)]
@@ -215,7 +226,8 @@ module internal SqlParser =
         /// `[AS] alias [(columns)]`; without AS only a non-reserved word or a quoted name.
         member this.Alias(where: string) : SqlTableAlias option =
             let explicitAs = this.AcceptWord "AS"
-            if explicitAs || this.AtName() && not (this.AtSemiJoin()) && not (this.AtAsOfJoin()) && not (this.AtUnpivot()) && not (this.AtPivot()) then
+            // (`DELETE FROM t RETURNING *` names no alias, and is told what it asks for.)
+            if explicitAs || this.AtName() && not (this.IsWord "RETURNING" && not (this.IsSymbol("(", 1)) && (this.IsSymbol("*", 1) || this.AtName 1)) && not (this.AtSemiJoin()) && not (this.AtAsOfJoin()) && not (this.AtUnpivot()) && not (this.AtPivot()) then
                 let aliasPosition = this.Position
                 let name = this.Identifier where
                 if not explicitAs && not name.Quoted then lastImplicitAlias <- aliasPosition
@@ -278,11 +290,7 @@ module internal SqlParser =
         member this.Query() : SqlQuery =
             let start = this.Peek.Span.Start
             this.Enter this.Peek.Span
-            let recursive, ctes =
-                if this.AcceptWord "WITH" then
-                    let recursive = this.AcceptWord "RECURSIVE"
-                    recursive, this.CommaList(fun () -> this.CommonTable())
-                else false, []
+            let recursive, ctes = this.CommonTables()
             let body = this.SetExpression()
             let orderBy =
                 if this.AcceptWord "ORDER" then
@@ -314,6 +322,13 @@ module internal SqlParser =
                     elif not (this.AcceptWord "ONLY") then this.Expected("ONLY or WITH TIES", "in FETCH FIRST n ROWS ONLY")
             this.Leave()
             { With = ctes; Recursive = recursive; Body = body; OrderBy = orderBy; Limit = limit; Ties = ties; Offset = offset; Span = this.SpanFrom start }
+
+        /// `WITH [RECURSIVE] name AS (query), ...`, where it is written.
+        member this.CommonTables() : bool * SqlCommonTable list =
+            if this.AcceptWord "WITH" then
+                let recursive = this.AcceptWord "RECURSIVE"
+                recursive, this.CommaList(fun () -> this.CommonTable())
+            else false, []
 
         member this.CommonTable() : SqlCommonTable =
             let start = this.Peek.Span.Start
@@ -818,6 +833,7 @@ module internal SqlParser =
                     | _ -> invalidOp "no call"
                 else
                 let alias = this.Alias "for a table"
+                this.ReadsTable name
                 SqlTableRef.Table(name, alias, this.SpanFrom start)
 
         member this.FilesAs(read: SqlFiles, start: int) : SqlTableRef =
@@ -1774,13 +1790,13 @@ module internal SqlParser =
             this.ExpectWord("COPY", "")
             let refuseFrom () =
                 if this.IsWord "FROM" then
-                    this.Fail("COPY ... FROM loads a file into a table that holds rows, which this catalog has none of", this.Peek.Span, "Add the file as a table: catalog.Add(\"sales\", Query.ScanCsv(path)).")
+                    this.Fail("COPY ... FROM is written as an INSERT here", this.Peek.Span, "INSERT INTO sales SELECT * FROM read_csv('sales.csv'), or to make the table of the file: CREATE TABLE sales AS SELECT * FROM 'sales.csv'.")
             let query =
                 if this.IsSymbol "(" then this.Parenthesized(fun () -> this.Query())
                 else
                     // A table's name is SELECT * FROM it, and its columns SELECT them: read as that, each name at its own place.
                     let start = this.Position
-                    this.Name "of a table after COPY" |> ignore
+                    this.Name "of a table after COPY" |> this.ReadsTable
                     let name = tokens.[start .. this.Position - 1]
                     refuseFrom ()
                     let columnsFrom = this.Position + 1
@@ -1820,16 +1836,8 @@ module internal SqlParser =
                 else []
             { Query = query; Path = path.Text; PathSpan = path.Span; Options = options }
 
-        /// `CREATE [OR REPLACE] [TEMP] FUNCTION | MACRO name(x [type], ...) [RETURNS type] RETURN | AS expression`.
-        member this.CreateFunction() : SqlFunctionDefinition =
-            this.ExpectWord("CREATE", "")
-            let replaces = this.AcceptWord "OR"
-            if replaces then this.ExpectWord("REPLACE", "after CREATE OR")
-            // (Each lives as long as the catalog: none is kept anywhere.)
-            if not (this.AcceptWord "TEMP") then this.AcceptWord "TEMPORARY" |> ignore
-            if this.IsWord "TABLE" || this.IsWord "VIEW" then
-                this.Fail($"CREATE makes functions, no {this.Peek.Text.ToUpperInvariant()}", this.Peek.Span, "A view is a query added to the catalog: catalog.Add(\"paid\", catalog.Query(\"SELECT ...\")). Rows are written to files by COPY (query) TO 'path'.")
-            if not (this.AcceptWord "FUNCTION" || this.AcceptWord "MACRO") then this.Expected("FUNCTION", "after CREATE")
+        /// `name(x [type], ...) [RETURNS type] RETURN | AS expression`, behind CREATE FUNCTION or MACRO.
+        member this.CreateFunction(replaces: bool) : SqlFunctionDefinition =
             if this.IsWord "IF" && this.IsWord("NOT", 1) then
                 this.Fail("CREATE FUNCTION takes no IF NOT EXISTS", this.Peek.Span, "CREATE OR REPLACE FUNCTION puts the function in the place of one of its name.")
             let name = this.Identifier "of the function"
@@ -1851,7 +1859,7 @@ module internal SqlParser =
                     this.Fail($"The function has two parameters named {name.Text}", name.Span))
             let refuseRows () =
                 if this.IsWord "TABLE" || this.IsWord "SELECT" then
-                    this.Fail("A function made in SQL gives one value, no rows of a query", this.Peek.Span, "A view is a query added to the catalog: catalog.Add(\"paid\", catalog.Query(\"SELECT ...\")). A list is one value: FROM f(x) reads its items as rows.")
+                    this.Fail("A function made in SQL gives one value, no rows of a query", this.Peek.Span, "A query with a name is a view: CREATE VIEW paid AS SELECT .... A list is one value: FROM f(x) reads its items as rows.")
             let returns =
                 if this.AcceptWord "RETURNS" then
                     refuseRows ()
@@ -1862,33 +1870,346 @@ module internal SqlParser =
             refuseRows ()
             { Name = name; Replaces = replaces; Parameters = parameters; Returns = returns; Body = this.Expression() }
 
-        /// `DROP FUNCTION | MACRO [IF EXISTS] name`.
-        member this.DropFunction() : SqlIdentifier * bool =
+        member this.ColumnsOnce(names: SqlIdentifier list) =
+            names
+            |> List.iteri (fun i name ->
+                if names |> List.take i |> List.exists (fun before -> String.Equals(before.Text, name.Text, StringComparison.OrdinalIgnoreCase)) then
+                    this.Fail($"The column {name.Text} is named twice", name.Span, "Case does not tell names apart."))
+
+        /// `IF EXISTS`, or with `negated` `IF NOT EXISTS`.
+        member this.AcceptIfExists(negated: bool) : bool =
+            let words = if negated then [ "IF"; "NOT"; "EXISTS" ] else [ "IF"; "EXISTS" ]
+            let isThere = words |> List.indexed |> List.forall (fun (i, word) -> this.IsWord(word, i))
+            if isThere then words |> List.iter (fun _ -> this.Advance() |> ignore)
+            isThere
+
+        /// The name of a table or a view that a statement makes, changes or takes away.
+        member this.Owned(where: string) : SqlIdentifier =
+            match this.Name where with
+            | [ name ] -> name
+            | parts ->
+                let shown = parts |> List.map _.Text |> String.concat "."
+                this.Fail($"The name {shown} has {parts.Length} parts, and a table of this catalog has one", { parts.Head.Span with Length = (List.last parts).Span.End - parts.Head.Span.Start }, $"Write {(List.last parts).Text}, or another name without a dot.")
+
+        /// Column names in parentheses, where they are written.
+        member this.ColumnNames() : SqlIdentifier list =
+            if not (this.IsSymbol "(") then []
+            else
+                let names = this.Parenthesized(fun () -> this.CommaList(fun () -> this.Identifier "of a column"))
+                this.ColumnsOnce names
+                names
+
+        /// Refuses what other databases say of a column or a table and no table here keeps.
+        member this.RefuseConstraint() =
+            let refuse what hint = this.Fail($"{what} are not kept", this.Peek.Span, hint)
+            if this.IsWord "PRIMARY" || this.IsWord "UNIQUE" then refuse "Keys" "Leave it out. MERGE INTO updates the rows that are there and inserts the others, by any condition."
+            elif this.IsWord "CHECK" || this.IsWord "CONSTRAINT" then refuse "Constraints other than NOT NULL" "Leave it out, or look for the rows that break it: SELECT count(*) FROM t WHERE NOT (condition)."
+            elif this.IsWord "REFERENCES" || this.IsWord "FOREIGN" then refuse "Foreign keys" "Leave it out. SELECT * FROM t ANTI JOIN u USING (id) gives the rows that have none there."
+            elif this.IsWord "GENERATED" then refuse "Generated columns" "A view works a column out each time it is read: CREATE VIEW v AS SELECT *, a + b AS c FROM t."
+
+        /// `name type [NOT NULL] [DEFAULT expression]`.
+        member this.ColumnDefinition() : SqlColumnDefinition =
+            let name = this.Identifier "of a column"
+            if this.Peek.Kind <> SqlTokenKind.Word then this.Expected("a type", $"after the column {name.Text}")
+            let columnType = this.TypeName()
+            let mutable notNull, value = false, None
+            let mutable go = true
+            while go do
+                this.RefuseConstraint()
+                if this.AcceptWord "NOT" then
+                    this.ExpectWord("NULL", "after NOT")
+                    notNull <- true
+                elif this.AcceptWord "NULL" then ()
+                // (Tighter than NOT: the next word may be NOT NULL's.)
+                elif this.AcceptWord "DEFAULT" then value <- Some(this.Binary 5)
+                else go <- false
+            { Name = name; Type = columnType; NotNull = notNull; Default = value }
+
+        /// The query behind CREATE TABLE name AS and CREATE VIEW name AS.
+        member this.NamedQuery(name: SqlIdentifier, existing: SqlExisting, columns: SqlIdentifier list) : SqlNamedQuery =
+            this.ExpectWord("AS", "and a query")
+            { Name = name; Existing = existing; Columns = columns; Query = this.Query() }
+
+        /// `name (column type, ...)`, `name [(columns)] AS query [WITH [NO] DATA]`.
+        member this.CreateTable(existing: SqlExisting) : SqlStatement =
+            let name = this.Owned "of the table"
+            if this.IsSymbol "(" && not (this.AtName 1 && (this.IsSymbol(",", 2) || this.IsSymbol(")", 2))) then
+                let columns =
+                    this.Parenthesized(fun () ->
+                        this.CommaList(fun () ->
+                            // (Of the table as a whole, behind the columns.)
+                            if this.IsSymbol("(", 1) || this.IsWord("KEY", 1) || this.IsWord "CONSTRAINT" then this.RefuseConstraint()
+                            this.ColumnDefinition()))
+                this.ColumnsOnce(columns |> List.map _.Name)
+                SqlStatement.CreateTable(name, existing, columns)
+            else
+                let named = this.NamedQuery(name, existing, this.ColumnNames())
+                let withData =
+                    if this.AcceptWord "WITH" then
+                        let none = this.AcceptWord "NO"
+                        this.ExpectWord("DATA", "after WITH")
+                        not none
+                    else true
+                SqlStatement.CreateTableAs(named, withData)
+
+        member this.Create() : SqlStatement =
+            this.ExpectWord("CREATE", "")
+            let replaces = this.AcceptWord "OR"
+            if replaces then this.ExpectWord("REPLACE", "after CREATE OR")
+            // (Each lives as long as the catalog, which is what these say: none is kept anywhere.)
+            if this.IsWord "GLOBAL" then this.Fail("GLOBAL tables are not supported", this.Peek.Span, "Leave the word out: a table is there for all who use this catalog.")
+            this.AcceptWord "LOCAL" |> ignore
+            if not (this.AcceptWord "TEMP") then this.AcceptWord "TEMPORARY" |> ignore
+            let existing () =
+                let word = this.Peek.Span
+                match this.AcceptIfExists true with
+                | true when replaces -> this.Fail("OR REPLACE and IF NOT EXISTS say two things of a name that is taken", word, "Keep one: OR REPLACE puts the new one in its place, IF NOT EXISTS leaves the old one.")
+                | true -> SqlExisting.Kept
+                | false -> if replaces then SqlExisting.Replaced else SqlExisting.Fails
+            if this.AcceptWord "FUNCTION" || this.AcceptWord "MACRO" then SqlStatement.CreateFunction(this.CreateFunction replaces)
+            elif this.AcceptWord "TABLE" then this.CreateTable(existing ())
+            elif this.AcceptWord "VIEW" then
+                let existing = existing ()
+                let name = this.Owned "of the view"
+                SqlStatement.CreateView(this.NamedQuery(name, existing, this.ColumnNames()))
+            elif this.IsWord "MATERIALIZED" then
+                this.Fail("A view's rows are not kept", this.Peek.Span, "CREATE TABLE t AS SELECT ... keeps the rows there are now; CREATE VIEW v AS SELECT ... reads them anew each time.")
+            else this.Expected("TABLE, VIEW or FUNCTION", "after CREATE")
+
+        member this.Drop() : SqlStatement =
             this.ExpectWord("DROP", "")
-            if this.IsWord "TABLE" || this.IsWord "VIEW" then
-                this.Fail($"DROP takes functions away, no {this.Peek.Text.ToUpperInvariant()}", this.Peek.Span, "The program takes a table away: catalog.Remove(\"sales\").")
-            if not (this.AcceptWord "FUNCTION" || this.AcceptWord "MACRO") then this.Expected("FUNCTION", "after DROP")
-            let ifExists = this.IsWord "IF" && this.IsWord("EXISTS", 1)
-            if ifExists then
-                this.Advance() |> ignore
-                this.Advance() |> ignore
-            this.Identifier "of the function", ifExists
+            let made, what =
+                if this.AcceptWord "FUNCTION" || this.AcceptWord "MACRO" then SqlStatement.DropFunction, "of the function"
+                elif this.AcceptWord "TABLE" then SqlStatement.DropTable, "of the table"
+                elif this.AcceptWord "VIEW" then SqlStatement.DropView, "of the view"
+                else this.Expected("TABLE, VIEW or FUNCTION", "after DROP")
+            let ifExists = this.AcceptIfExists false
+            let name = this.Owned what
+            // (Nothing hangs on a table that would go with it: a view that reads it says so when it is read.)
+            if not (this.AcceptWord "CASCADE") then this.AcceptWord "RESTRICT" |> ignore
+            if this.IsSymbol "," then this.Fail("DROP takes one name", this.Peek.Span, "Run one DROP for each.")
+            made (name, ifExists)
+
+        /// `table [[AS] alias]`.
+        member this.Target(ctes: SqlCommonTable list, recursive: bool) : SqlTarget =
+            let table = this.Owned "of the table"
+            let alias = if this.AcceptWord "AS" || this.AtName() && not (this.IsWord "SET" || this.IsWord "RETURNING") then Some(this.Identifier "for the table") else None
+            { Table = table; Alias = alias; With = ctes; Recursive = recursive }
+
+        /// `a = expression, ...`, behind SET.
+        member this.Assignments() : SqlAssignments =
+            if this.IsSymbol "(" then this.Fail("SET takes one column at a time", this.Peek.Span, "Write SET a = x, b = y: each reads the row as it was, so that SET a = b, b = a swaps the two.")
+            let assignments =
+                this.CommaList(fun () ->
+                    match this.Name "of a column after SET" with
+                    | parts when this.IsSymbol "=" ->
+                        this.Advance() |> ignore
+                        parts, this.Expression()
+                    | _ -> this.Expected("'=' and a value", "after the column"))
+            let assignments =
+                assignments
+                |> List.map (fun (name, value) ->
+                    match name with
+                    | [ column ] -> column, value
+                    | _ -> this.Fail($"SET names a column alone, without its table", { name.Head.Span with Length = (List.last name).Span.End - name.Head.Span.Start }, $"Write SET {(List.last name).Text} = ...; a field of a struct is changed with the whole struct: SET s = {{'a': 1, 'b': s.b}}."))
+            this.ColumnsOnce(assignments |> List.map fst)
+            assignments
+
+        member this.WhereOf() : SqlExpr option = if this.AcceptWord "WHERE" then Some(this.Expression()) else None
+
+        member this.Insert(ctes: SqlCommonTable list, recursive: bool) : SqlStatement =
+            this.ExpectWord("INSERT", "")
+            if this.IsWord "OR" then this.Fail("INSERT OR ... is not supported: no table here has a key", this.Peek.Span, "MERGE INTO t USING (SELECT ...) s ON t.id = s.id WHEN MATCHED THEN UPDATE SET * WHEN NOT MATCHED THEN INSERT *.")
+            if this.IsWord "OVERWRITE" then this.Fail("INSERT OVERWRITE is not supported", this.Peek.Span, "CREATE OR REPLACE TABLE t AS SELECT ... puts other rows in the place of all there are.")
+            this.ExpectWord("INTO", "after INSERT")
+            let target = { Table = this.Owned "of the table"; Alias = None; With = ctes; Recursive = recursive }
+            let columns =
+                if this.IsSymbol "(" && not (this.StartsQuery 0) then SqlInsertColumns.Named(this.ColumnNames())
+                elif this.IsWord "BY" && (this.IsWord("NAME", 1) || this.IsWord("POSITION", 1)) then
+                    this.Advance() |> ignore
+                    if this.Advance().Text.Equals("NAME", StringComparison.OrdinalIgnoreCase) then SqlInsertColumns.ByName else SqlInsertColumns.All
+                else SqlInsertColumns.All
+            let start = this.Peek.Span.Start
+            let query =
+                if this.IsWord "DEFAULT" && this.IsWord("VALUES", 1) then
+                    this.Advance() |> ignore
+                    this.Advance() |> ignore
+                    let span = this.SpanFrom start
+                    { With = []; Recursive = false; Body = SqlQueryBody.Values([ [] ], span); OrderBy = []; Limit = None; Ties = false; Offset = None; Span = span }
+                elif this.StartsQuery 0 then this.Query()
+                else this.Expected("VALUES or a query", "after INSERT INTO and the table")
+            if this.IsWord "ON" then this.Fail("ON CONFLICT is not supported: no table here has a key", this.Peek.Span, "MERGE INTO t USING (SELECT ...) s ON t.id = s.id WHEN MATCHED THEN UPDATE SET * WHEN NOT MATCHED THEN INSERT *.")
+            SqlStatement.Insert(target, columns, query)
+
+        member this.Update(ctes: SqlCommonTable list, recursive: bool) : SqlStatement =
+            this.ExpectWord("UPDATE", "")
+            let target = this.Target(ctes, recursive)
+            this.ExpectWord("SET", "after UPDATE and the table")
+            let set = this.Assignments()
+            if this.IsWord "FROM" then
+                this.Fail("UPDATE ... FROM is not supported: a row that meets two others would get the values of either", this.Peek.Span, $"Write MERGE INTO {target.Table.Text} USING s ON condition WHEN MATCHED THEN UPDATE SET ..., or take one value: SET a = (SELECT s.a FROM s WHERE s.id = {target.Name.Text}.id).")
+            SqlStatement.Update(target, set, this.WhereOf())
+
+        member this.Delete(ctes: SqlCommonTable list, recursive: bool) : SqlStatement =
+            this.ExpectWord("DELETE", "")
+            this.ExpectWord("FROM", "after DELETE")
+            let target = this.Target(ctes, recursive)
+            if this.IsWord "USING" then this.Fail("DELETE ... USING is not supported", this.Peek.Span, $"Write DELETE FROM {target.Table.Text} WHERE EXISTS (SELECT 1 FROM s WHERE s.id = {target.Name.Text}.id).")
+            SqlStatement.Delete(target, this.WhereOf())
+
+        member this.MergeClause() : SqlMergeClause =
+            let start = this.Peek.Span.Start
+            this.ExpectWord("WHEN", "and what is done with a row, in MERGE INTO")
+            let negated = this.AcceptWord "NOT"
+            this.ExpectWord("MATCHED", (if negated then "after WHEN NOT" else "after WHEN"))
+            let matches =
+                if not negated then SqlMergeMatch.Matched
+                elif not (this.AcceptWord "BY") then SqlMergeMatch.NotMatched
+                elif this.AcceptWord "SOURCE" then SqlMergeMatch.NotMatchedBySource
+                elif this.AcceptWord "TARGET" then SqlMergeMatch.NotMatched
+                else this.Expected("SOURCE or TARGET", "after WHEN NOT MATCHED BY")
+            let condition = if this.AcceptWord "AND" then Some(this.Expression()) else None
+            this.ExpectWord("THEN", "in WHEN ... THEN")
+            let at = this.Peek
+            let action =
+                if this.AcceptWord "UPDATE" then
+                    this.ExpectWord("SET", "after UPDATE")
+                    if this.AcceptSymbol "*" then SqlMergeAction.UpdateAll else SqlMergeAction.Update(this.Assignments())
+                elif this.AcceptWord "DELETE" then SqlMergeAction.Delete
+                elif this.AcceptWord "INSERT" then
+                    if this.AcceptSymbol "*" then SqlMergeAction.InsertAll
+                    else
+                        let columns = match this.ColumnNames() with [] -> SqlInsertColumns.All | names -> SqlInsertColumns.Named names
+                        this.ExpectWord("VALUES", "after INSERT, or '*'")
+                        SqlMergeAction.Insert(columns, this.Parenthesized(fun () -> this.CommaList(fun () -> this.Expression())))
+                elif this.IsWord "DO" && this.IsWord("NOTHING", 1) then
+                    this.Advance() |> ignore
+                    this.Advance() |> ignore
+                    SqlMergeAction.Nothing
+                else this.Expected("UPDATE, DELETE, INSERT or DO NOTHING", "after THEN")
+            match matches, action with
+            | SqlMergeMatch.NotMatched, (SqlMergeAction.Update _ | SqlMergeAction.UpdateAll | SqlMergeAction.Delete) ->
+                this.Fail("WHEN NOT MATCHED is of rows the table does not have: they are inserted", at.Span, "Rows of the table that the source does not have are WHEN NOT MATCHED BY SOURCE.")
+            | (SqlMergeMatch.Matched | SqlMergeMatch.NotMatchedBySource), (SqlMergeAction.Insert _ | SqlMergeAction.InsertAll) ->
+                this.Fail("Rows the table has are updated or deleted, not inserted", at.Span, "Rows it does not have are WHEN NOT MATCHED.")
+            | SqlMergeMatch.NotMatchedBySource, SqlMergeAction.UpdateAll ->
+                this.Fail("UPDATE SET * takes the source's row, and WHEN NOT MATCHED BY SOURCE there is none", at.Span, "Name the columns: UPDATE SET active = false.")
+            | _ -> ()
+            { Match = matches; Condition = condition; Action = action; Span = this.SpanFrom start }
+
+        member this.Merge(ctes: SqlCommonTable list, recursive: bool) : SqlStatement =
+            this.ExpectWord("MERGE", "")
+            this.ExpectWord("INTO", "after MERGE")
+            let target = this.Target(ctes, recursive)
+            this.ExpectWord("USING", "and the source, after MERGE INTO and the table")
+            let source = this.TableAlone()
+            let name =
+                match source with
+                | SqlTableRef.Table(_, Some alias, _)
+                | SqlTableRef.Files(_, Some alias, _)
+                | SqlTableRef.Derived(_, Some alias, _) -> alias.Name
+                | SqlTableRef.Table(name, None, _) -> List.last name
+                | _ -> this.Fail("The source of MERGE needs a name", source.Span, "Write USING (SELECT ...) AS s.")
+            if String.Equals(name.Text, target.Name.Text, StringComparison.OrdinalIgnoreCase) then
+                this.Fail($"The table and the source of MERGE are both named {name.Text}", name.Span, $"Name one otherwise: MERGE INTO {target.Table.Text} AS x USING ... AS s.")
+            this.ExpectWord("ON", "and the condition by which rows meet")
+            let on = this.Expression()
+            let clauses = ResizeArray [ this.MergeClause() ]
+            while this.IsWord "WHEN" do
+                clauses.Add(this.MergeClause())
+            for i in 1 .. clauses.Count - 1 do
+                if clauses |> Seq.take i |> Seq.exists (fun before -> before.Match = clauses.[i].Match && before.Condition.IsNone) then
+                    this.Fail("No row comes to this clause: one before it takes every row of its kind", clauses.[i].Span, "Write the one without AND last.")
+            SqlStatement.Merge { Target = target; Source = source; SourceName = name; On = on; Clauses = List.ofSeq clauses }
+
+        member this.Alter() : SqlStatement =
+            this.ExpectWord("ALTER", "")
+            if this.IsWord "VIEW" then this.Fail("A view is not altered", this.Peek.Span, "CREATE OR REPLACE VIEW v AS SELECT ... gives it another query.")
+            this.ExpectWord("TABLE", "after ALTER")
+            let ifExists = this.AcceptIfExists false
+            let table = this.Owned "of the table"
+            let column () =
+                this.AcceptWord "COLUMN" |> ignore
+                this.Identifier "of a column"
+            let change =
+                if this.AcceptWord "ADD" then
+                    this.RefuseConstraint()
+                    this.AcceptWord "COLUMN" |> ignore
+                    let ifNotExists = this.AcceptIfExists true
+                    SqlAlteration.AddColumn(this.ColumnDefinition(), ifNotExists)
+                elif this.AcceptWord "DROP" then
+                    this.AcceptWord "COLUMN" |> ignore
+                    let ifExists = this.AcceptIfExists false
+                    SqlAlteration.DropColumn(this.Identifier "of a column", ifExists)
+                elif this.AcceptWord "RENAME" then
+                    if this.AcceptWord "TO" then SqlAlteration.RenameTable(this.Owned "for the table")
+                    else
+                        let before = column ()
+                        this.ExpectWord("TO", "and the new name")
+                        SqlAlteration.RenameColumn(before, this.Identifier "for the column")
+                elif this.AcceptWord "ALTER" then
+                    let name = column ()
+                    let setsType = this.IsWord "SET" && this.IsWord("DATA", 1)
+                    if setsType then
+                        this.Advance() |> ignore
+                        this.Advance() |> ignore
+                    if setsType || this.IsWord "TYPE" then
+                        this.ExpectWord("TYPE", "after SET DATA")
+                        let columnType = this.TypeName()
+                        SqlAlteration.ColumnType(name, columnType, (if this.AcceptWord "USING" then Some(this.Expression()) else None))
+                    else
+                        let isSet = this.AcceptWord "SET"
+                        if not isSet then this.ExpectWord("DROP", "or SET or TYPE, after the column")
+                        if this.AcceptWord "NOT" then
+                            this.ExpectWord("NULL", "after NOT")
+                            SqlAlteration.NotNull(name, isSet)
+                        elif this.AcceptWord "DEFAULT" then SqlAlteration.Default(name, (if isSet then Some(this.Expression()) else None))
+                        else this.Expected("NOT NULL or DEFAULT", "after SET or DROP")
+                else this.Expected("ADD, DROP, RENAME or ALTER", "after ALTER TABLE and the table")
+            if this.IsSymbol "," then this.Fail("ALTER TABLE makes one change", this.Peek.Span, "Run one ALTER TABLE for each.")
+            SqlStatement.Alter(table, ifExists, change)
 
         member this.Statement() : SqlStatement =
-            if this.IsWord "COPY" then SqlStatement.Copy(this.Copy())
-            elif this.IsWord "CREATE" then SqlStatement.CreateFunction(this.CreateFunction())
-            elif this.IsWord "DROP" then SqlStatement.DropFunction(this.DropFunction())
-            else
-                this.Fail($"Expected COPY ... TO, CREATE FUNCTION or DROP FUNCTION, found {this.Describe this.Peek}", this.Peek.Span, "Only these are run as statements: a query is read with Query(sql).")
+            let recursive, ctes = this.CommonTables()
+            let changing () =
+                if this.IsWord "INSERT" then Some(this.Insert(ctes, recursive))
+                elif this.IsWord "UPDATE" then Some(this.Update(ctes, recursive))
+                elif this.IsWord "DELETE" then Some(this.Delete(ctes, recursive))
+                elif this.IsWord "MERGE" then Some(this.Merge(ctes, recursive))
+                else None
+            match changing () with
+            | Some statement ->
+                if this.IsWord "RETURNING" then this.Fail("RETURNING is not supported", this.Peek.Span, "Execute gives how many rows were changed; SELECT the rows before or after it.")
+                statement
+            | None when not ctes.IsEmpty -> this.Expected("INSERT, UPDATE, DELETE or MERGE", "after WITH")
+            | None ->
+                if this.IsWord "COPY" then SqlStatement.Copy(this.Copy())
+                elif this.IsWord "CREATE" then this.Create()
+                elif this.IsWord "DROP" then this.Drop()
+                elif this.IsWord "ALTER" then this.Alter()
+                elif this.AcceptWord "TRUNCATE" then
+                    this.AcceptWord "TABLE" |> ignore
+                    SqlStatement.Delete({ Table = this.Owned "of the table"; Alias = None; With = []; Recursive = false }, None)
+                elif [ "BEGIN"; "START"; "COMMIT"; "ROLLBACK"; "END" ] |> List.exists (fun word -> this.IsWord word) then
+                    this.Fail("There are no transactions of several statements", this.Peek.Span, "Each statement is done whole or not at all: leave it out.")
+                else
+                    let hint =
+                        match near statements this.Peek.Text with
+                        | Some word when this.Peek.Kind = SqlTokenKind.Word -> $"Did you mean {word}?"
+                        | _ -> "A query is read with Query(sql)."
+                    this.Fail($"Expected a statement, found {this.Describe this.Peek}", this.Peek.Span, $"""{hint} Statements begin with {String.Join(", ", statements)}.""")
 
         /// Fails where a query is read and the text is a statement.
         member this.RefuseStatement() =
             let refuse does = this.Fail($"{this.Peek.Text.ToUpperInvariant()} {does}, and only a query is read here", this.Peek.Span, "It is run by a method of its own: catalog.Execute(sql).")
+            let is words = words |> List.exists (fun word -> this.IsWord word)
             if this.IsWord "COPY" then refuse "writes files"
-            elif this.IsWord "CREATE" || this.IsWord "DROP" then refuse "changes the catalog"
+            elif is [ "CREATE"; "DROP"; "ALTER" ] then refuse "changes the catalog"
+            elif is [ "INSERT"; "UPDATE"; "DELETE"; "MERGE"; "TRUNCATE" ] then refuse "changes a table"
 
         member this.Finish(what: string) =
-            this.AcceptSymbol ";" |> ignore
+            let ended = this.AcceptSymbol ";"
+            if ended && this.Peek.Kind <> SqlTokenKind.End then this.Fail("A second statement begins here, and one is run at a time", this.Peek.Span, "Run each by a call of its own.")
             if this.Peek.Kind <> SqlTokenKind.End then this.Expected("the end of the text", $"after the {what}")
 
     let private parserWith holes dialect (text: string) parameter =
@@ -1906,20 +2227,20 @@ module internal SqlParser =
         p.Finish "query"
         query
 
-    /// Reads a query whose parameters and `holes` stand for the literals and the lists `parameter` gives for them, and the files it reads.
-    let parseQueryWith (holes: SqlSpan array) (parameter: SqlToken -> SqlExprKind) (text: string) : SqlQuery * SqlFiles list =
+    /// Reads a query whose parameters and `holes` stand for the literals and the lists `parameter` gives for them, and what it reads.
+    let parseQueryWith (holes: SqlSpan array) (parameter: SqlToken -> SqlExprKind) (text: string) : SqlQuery * SqlReads =
         let p = parserWith holes SqlDialect.Standard text parameter
         p.RefuseStatement()
         let query = p.Query()
         p.Finish "query"
-        query, p.Files
+        query, p.Reads
 
     /// Reads a statement that is run, its parameters and holes as those of a query.
-    let parseStatementWith (holes: SqlSpan array) (parameter: SqlToken -> SqlExprKind) (text: string) : SqlStatement * SqlFiles list =
+    let parseStatementWith (holes: SqlSpan array) (parameter: SqlToken -> SqlExprKind) (text: string) : SqlStatement * SqlReads =
         let p = parserWith holes SqlDialect.Standard text parameter
         let statement = p.Statement()
         p.Finish "statement"
-        statement, p.Files
+        statement, p.Reads
 
     /// Reads a type's name alone.
     let parseType (text: string) : SqlTypeName =

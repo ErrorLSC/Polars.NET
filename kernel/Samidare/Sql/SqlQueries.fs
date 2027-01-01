@@ -347,6 +347,7 @@ module internal SqlQueries =
             | SqlExprKind.RLike(a, p, n) -> SqlExprKind.RLike(s a, s p, n)
             | SqlExprKind.Case(o, whens, otherwise) -> SqlExprKind.Case(Option.map s o, whens |> List.map (fun (w, v) -> s w, s v), Option.map s otherwise)
             | SqlExprKind.Cast(a, t, isTry) -> SqlExprKind.Cast(s a, t, isTry)
+            | SqlExprKind.ToColumn(a, t, column) -> SqlExprKind.ToColumn(s a, t, column)
             | SqlExprKind.Extract(field, a) -> SqlExprKind.Extract(field, s a)
             | SqlExprKind.Subscript(a, k) -> SqlExprKind.Subscript(s a, s k)
             | SqlExprKind.MapLiteral entries -> SqlExprKind.MapLiteral(entries |> List.map (fun (k, v) -> s k, s v))
@@ -1199,7 +1200,7 @@ module internal SqlQueries =
                 let plan = LogicalPlan.Project(body, List.map2 (fun (_, fresh, _) (o: SqlOutput) -> fresh, col o.Internal) renamed bound.Columns)
                 plan, [ { Name = Some relationName; Columns = named renamed; IsItem = false } ]
             | None ->
-                match t.FindTables part with
+                match (try t.FindTables part with SqlViewUnreadable(reason, hint) -> fail t part.Span reason hint) with
                 | [ (_, source) ] -> scanOf t source (Some relationName) alias span
                 | [] when env.Defining |> Option.exists (fun name -> SqlNames.matches part name.Text) ->
                     fail t part.Span $"The common table expression {part.Text} reads itself" (Some "A query that does is written WITH RECURSIVE.")

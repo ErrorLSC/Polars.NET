@@ -130,11 +130,11 @@ module internal SqlParameters =
             invalidArg "parameters" (if sign = "?" then $"The text has {places} ?, and none is for the parameter {extra}." else $"The text does not name the parameter {extra}.")
         parsed
 
-    /// The query of a text, and the files it reads.
-    let parse text holes parameters : SqlQuery * SqlFiles list = parseBy SqlParser.parseQueryWith text holes parameters
+    /// The query of a text, and what it reads.
+    let parse text holes parameters : SqlQuery * SqlReads = parseBy SqlParser.parseQueryWith text holes parameters
 
-    /// The statement of a text that is run, and the files it reads.
-    let parseStatement text holes parameters : SqlStatement * SqlFiles list = parseBy SqlParser.parseStatementWith text holes parameters
+    /// The statement of a text that is run, and what it reads.
+    let parseStatement text holes parameters : SqlStatement * SqlReads = parseBy SqlParser.parseStatementWith text holes parameters
 
     /// A value as the text a column is named by.
     let textOf (value: LiteralValue) : string =
