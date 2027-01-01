@@ -119,7 +119,7 @@ internal static class RewriteDataFiles
     {
         long rows = task.File.RecordCount;
         if (rows <= 0) return false;
-        long deleted = task.PositionDeletes.Where(static d => PositionDeleteFiles.ReferencedFile(d) is not null).Sum(static d => d.RecordCount)
+        long deleted = task.PositionDeletes.Where(d => PositionDeleteFiles.ScopedTo(d, task.File.FilePath)).Sum(static d => d.RecordCount)
                        + (task.DeletionVector is { } dv && PositionDeleteFiles.ReferencedFile(dv) is not null ? dv.RecordCount : 0);
         return (double)Math.Min(deleted, rows) / rows >= DeleteRatioThreshold;
     }

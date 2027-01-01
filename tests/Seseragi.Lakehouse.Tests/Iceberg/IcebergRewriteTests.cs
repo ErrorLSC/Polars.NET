@@ -102,6 +102,16 @@ public sealed class IcebergRewriteTests
     }
 
     [Fact]
+    public void A_delete_file_that_names_one_file_by_its_bounds_counts_for_no_other_of_the_partition()
+    {
+        ContentFile a = Data("a", 800_000), b = Data("b", 800_000), aDel = Positions("a-del", 3, "a");
+        ScanTask[] tasks = TableScan.Assign(Table(), [a, b], [aDel]);
+        Assert.Equal([1, 0], tasks.Select(static t => t.PositionDeletes.Count));
+        Assert.Equal([["a"]], Groups(tasks));
+        Assert.Empty(Groups([Task(b, aDel)])); // whoever planned the task
+    }
+
+    [Fact]
     public void Files_of_older_specs_are_rewritten_together_into_the_current_one()
     {
         ScanTask[] tasks =

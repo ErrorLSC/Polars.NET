@@ -9,6 +9,7 @@ using Kaminari.Seseragi.Lakehouse.Engine;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Manifests;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Transforms;
+using Kaminari.Seseragi.Lakehouse.Iceberg.Writing;
 
 namespace Kaminari.Seseragi.Lakehouse.Iceberg.Scan;
 
@@ -247,10 +248,10 @@ internal sealed class TableScan
     internal static ScanTask[] Assign(TableMetadata metadata, List<ContentFile> data, List<ContentFile> deletes)
     {
         if (deletes.Count == 0) return [.. data.Select(d => new ScanTask(d, [], null, []))];
-        // Indexed as Java's DeleteFileIndex: deletion vectors and the position delete files that reference a data file
-        // by its path; the other position and equality delete files by spec and partition tuple (values read as the types
-        // the table binds them to: one partition before and after a widening); equality deletes of an unpartitioned
-        // spec apply to every data file. The indexes hold positions in deletes: a task lists its deletes in that order.
+        // Indexed as Java's DeleteFileIndex: deletion vectors and the position delete files of one data file (named, or
+        // told by equal path bounds) by its path; the other position and equality delete files by spec and partition
+        // tuple (values read as the types the table binds them to: one partition before and after a widening); equality
+        // deletes of an unpartitioned spec apply to every data file. The indexes hold positions in deletes: a task lists its deletes in that order.
         Dictionary<string, List<int>> vectors = new(StringComparer.Ordinal), referencing = new(StringComparer.Ordinal);
         Dictionary<(int, string), List<int>> positions = [], equalities = [];
         List<int> everywhere = [];
@@ -263,7 +264,7 @@ internal sealed class TableScan
                 else Add(equalities, PartitionKeys.FileKey(d), i);
             }
             else if (d.FileFormat.Equals("PUFFIN", StringComparison.OrdinalIgnoreCase)) Add(vectors, d.ReferencedDataFile ?? "", i);
-            else if (d.ReferencedDataFile is { } referenced) Add(referencing, referenced, i);
+            else if (PositionDeleteFiles.ReferencedFile(d) is { } referenced) Add(referencing, referenced, i);
             else Add(positions, PartitionKeys.FileKey(d), i);
         }
         var tasks = new ScanTask[data.Count];
