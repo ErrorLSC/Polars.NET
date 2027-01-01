@@ -332,7 +332,8 @@ module internal EnumResolution =
             | ScalarExpr.Cast(inner, LogicalType.Arrow(:? Apache.Arrow.Types.Decimal128Type as d), _)
             | ScalarExpr.Function(ScalarFunction.CheckedRescale, [ inner; _ ], LogicalType.Arrow(:? Apache.Arrow.Types.Decimal128Type as d)) ->
                 min (ofType (LogicalType.Arrow d)) (digits inner)
-            | ScalarExpr.Conditional(_, a, b) -> max (digits a) (digits b)
+            | ScalarExpr.Conditional(_, a, b)
+            | ScalarExpr.Function(ScalarFunction.Extremum _, [ a; b ], _) -> max (digits a) (digits b)
             | ScalarExpr.Coalesce exprs when not exprs.IsEmpty -> exprs |> List.map digits |> List.max
             | ScalarExpr.Unary((UnaryOp.Negate | UnaryOp.Abs), inner) -> digits inner
             // Rounding gives a digit more: of 37 the 38 of the type are declared ones, not System.Decimal's.
@@ -588,6 +589,10 @@ module internal EnumResolution =
         | ScalarExpr.Conditional(test, ifTrue, ifFalse) ->
             let ifTrue', ifFalse' = resolvePair ifTrue ifFalse
             ScalarExpr.Conditional(resolve test, ifTrue', ifFalse')
+
+        | ScalarExpr.Function(ScalarFunction.Extremum _ as extremum, [ a; b ], t) ->
+            let a', b' = resolvePair a b
+            ScalarExpr.Function(extremum, [ a'; b' ], t)
 
         | ScalarExpr.Coalesce exprs ->
             let resolvedOthers =

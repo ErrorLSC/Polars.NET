@@ -880,6 +880,9 @@ type ScalarFunction =
     | FoldOrdinal
     /// `[a; b]` over texts: String.Compare(a, b, OrdinalIgnoreCase), an Int32 (.NET 11's value; null before any text).
     | CompareOrdinalIgnoreCase
+    /// `[a; b]` of one type: the greater of the two values of a row, or the lesser; of nulls, NaN and the two zeros as the rule
+    /// says (SEMANTICS.md, The greater of two values). .NET's rule over floating values has the floating type as its result type.
+    | Extremum of greatest: bool * rule: ExtremumRule
     /// `[value]` over floating values: whether the sign bit is set (double.IsNegative: -0.0 too). Null for null.
     | SignBit
     /// `[value]` over doubles: Math.Log10, Log2, Asinh, Acosh, Atanh, as .NET computes them (the C runtime's).
@@ -1195,6 +1198,8 @@ type ScalarFunction =
         | ScalarFunction.CompareOrdinal -> "compare_ordinal"
         | ScalarFunction.FoldOrdinal -> "fold_ordinal"
         | ScalarFunction.CompareOrdinalIgnoreCase -> "compare_ordinal_ignore_case"
+        | ScalarFunction.Extremum(greatest, ExtremumRule.DotNet) -> if greatest then "max" else "min"
+        | ScalarFunction.Extremum(greatest, ExtremumRule.Sql) -> if greatest then "greatest" else "least"
         | ScalarFunction.SignBit -> "sign_bit"
         | ScalarFunction.Log10 -> "log10"
         | ScalarFunction.Log2 -> "log2"

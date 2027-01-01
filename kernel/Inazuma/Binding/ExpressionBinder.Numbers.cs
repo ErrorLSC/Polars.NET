@@ -55,6 +55,15 @@ internal sealed partial class ExpressionBinder
                 if (x == None || y == None) return None;
                 return Made(e, floating, [x, y], target => new MathStep2(target, x, y, floating, function));
             }
+            // Each operand is bound once: what of them is no number is compared by its register.
+            case ScalarExpr.Function { func: ScalarFunction.Extremum { greatest: var greatest, rule: var rule }, args: [var first, var second] }:
+            {
+                int x = Bind(first, node), y = Bind(second, node);
+                if (x == None || y == None) return None;
+                IArrowType type = TypeOf(x);
+                if (!ValueTypes.IsNumeric(type) || !ValueTypes.Same(type, TypeOf(y))) return Bind(ScalarExprOps.extremumWritten(greatest, rule, ValueTypes.IsFloating(type), Name(x), Name(y)), node);
+                return Made(e, type, [x, y], target => new ExtremumStep(target, x, y, type, greatest, rule.IsSql), Math.Max(_registers[x].Digits, _registers[y].Digits));
+            }
             case ScalarExpr.Binary { op.IsPower: true } power when TypeOf(power.left) is DoubleType && TypeOf(power.right) is DoubleType:
             {
                 int x = Bind(power.left, node), y = Bind(power.right, node);

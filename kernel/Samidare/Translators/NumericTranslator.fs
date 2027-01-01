@@ -328,30 +328,11 @@ module internal NumericTranslator =
             | Some a, Some decimals, Some plMode ->
                 Some(ScalarExpr.Function(ScalarFunction.Round plMode, [ a; ScalarExpr.Literal(LiteralValue.Int32 decimals) ], LogicalType.Unknown))
             | _ -> None
-        | "Min", [ x; y ] ->
+        | ("Max" | "Min"), [ x; y ] ->
             t2 x y
-            |> Option.map (fun (l, r) ->
-                let cond = ScalarExpr.Binary(BinaryOp.LtEq, l, r)
-                let minimum = ScalarExpr.Conditional(cond, l, r)
-                // Math.Min is NaN when either operand is (the engine orders NaN above every number, so `<=` alone
-                // would pick the number); NaN + x is NaN. Of two equal zeros it is the negative one.
-                if NaNSemantics.isFloatingClrType x.Type then
-                    let eitherNaN = ScalarExpr.Binary(BinaryOp.Or, ScalarExpr.Unary(UnaryOp.IsNan, l), ScalarExpr.Unary(UnaryOp.IsNan, r))
-                    let ofEqual = ScalarExpr.Conditional(ScalarExpr.Function(ScalarFunction.SignBit, [ l ], LogicalTypes.Boolean), l, r)
-                    ScalarExpr.Conditional(eitherNaN, ScalarExpr.Binary(BinaryOp.Add, l, r), ScalarExpr.Conditional(ScalarExpr.Binary(BinaryOp.Eq, l, r), ofEqual, minimum))
-                else
-                    minimum)
-        | "Max", [ x; y ] ->
-            t2 x y
-            |> Option.map (fun (l, r) ->
-                let cond = ScalarExpr.Binary(BinaryOp.GtEq, l, r)
-                let maximum = ScalarExpr.Conditional(cond, l, r)
-                // The engine orders NaN above every number, as Math.Max returns it; of two equal zeros Max is the positive one.
-                if NaNSemantics.isFloatingClrType x.Type then
-                    let ofEqual = ScalarExpr.Conditional(ScalarExpr.Function(ScalarFunction.SignBit, [ l ], LogicalTypes.Boolean), r, l)
-                    ScalarExpr.Conditional(ScalarExpr.Binary(BinaryOp.Eq, l, r), ofEqual, maximum)
-                else
-                    maximum)
+            |> Option.map (fun (a, b) ->
+                let floating = if NaNSemantics.isFloatingClrType x.Type then (if x.Type = typeof<float32> then LogicalTypes.Float32 else LogicalTypes.Float64) else LogicalType.Unknown
+                ScalarExpr.Function(ScalarFunction.Extremum((m.Name = "Max"), ExtremumRule.DotNet), [ a; b ], floating))
         | "Clamp", [ valExpr; minExpr; maxExpr ] ->
             match t1 valExpr, t1 minExpr, t1 maxExpr with
             | Some v, Some mn, Some mx -> Some(ScalarExpr.Function(ScalarFunction.Clamp, [ v; mn; mx ], LogicalType.Unknown))

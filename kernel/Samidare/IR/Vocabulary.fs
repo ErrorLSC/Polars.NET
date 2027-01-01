@@ -149,6 +149,15 @@ type ValueFormat =
         Fill: string
     }
 
+/// Which of two values a ScalarFunction.Extremum gives where they are not simply one above the other.
+[<RequireQualifiedAccess>]
+type ExtremumRule =
+    /// .NET's Math.Max and Math.Min: NaN as soon as one value is, 0.0 above -0.0. Null as soon as one is, as any call on a null.
+    | DotNet
+    /// SQL's greatest and least: a null is passed over (null of two), NaN is above every number, and of equal values (0.0 and -0.0)
+    /// it is the first.
+    | Sql
+
 /// Tie-breaking method for Rank
 [<RequireQualifiedAccess>]
 type RankMethod =

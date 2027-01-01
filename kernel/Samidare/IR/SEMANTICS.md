@@ -75,6 +75,12 @@ the engine's total order, NaN above every number: `MinNanLargest` skips NaN unle
 `Min` and `Max` of tuples are no aggregate: the frontend takes the first of the tuples sorted by their elements
 (`Comparer<T>.Default`'s order, the sort keys' rules above, strings ordinal), skipping null reference tuples.
 
+**The greater of two values.** `Extremum(greatest, rule)` over `[a; b]`, two values of one type in a row, is one of them, by one of two rules:
+
+- `DotNet` (`Math.Max`, `Math.Min`): null as soon as one is null, NaN as soon as one is NaN, 0.0 above -0.0;
+- `Sql` (`greatest`, `least`, one pair after the other): a null is passed over, null of two nulls; NaN above every number, as in
+  the engine's order; of equal values the first.
+
 **Grouping.** Floating grouping keys follow .NET `Equals` (see Grouping keys).
 
 **Literals.** `LiteralValue.Float16` holds a `Half`.

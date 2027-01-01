@@ -45,6 +45,27 @@ module ScalarExprOps =
     /// The guard of a raising node evaluated on every row it sees (SEMANTICS.md, Guards).
     let unguarded: ScalarExpr = ScalarExpr.Literal(LiteralValue.Bool true)
 
+    /// An Extremum of two values written out as comparisons, for an engine without a function of its own for it: each value
+    /// is written several times, so they should be names, or cheap. `floating`: the values may be NaN.
+    let extremumWritten (greatest: bool) (rule: ExtremumRule) (floating: bool) (a: ScalarExpr) (b: ScalarExpr) : ScalarExpr =
+        let isNull e = ScalarExpr.Unary(UnaryOp.IsNull, e)
+        let isNan e = ScalarExpr.Unary(UnaryOp.IsNan, e)
+        let picked = ScalarExpr.Conditional(ScalarExpr.Binary((if greatest then BinaryOp.GtEq else BinaryOp.LtEq), a, b), a, b)
+        match rule with
+        | ExtremumRule.Sql -> ScalarExpr.Conditional(isNull a, b, ScalarExpr.Conditional(isNull b, a, picked))
+        // (Of a null `b` the comparison is null, and `b` the value.)
+        | ExtremumRule.DotNet when not floating -> ScalarExpr.Conditional(isNull a, a, picked)
+        | ExtremumRule.DotNet ->
+            let negative = ScalarExpr.Function(ScalarFunction.SignBit, [ a ], LogicalTypes.Boolean)
+            let ofEqual = if greatest then ScalarExpr.Conditional(negative, b, a) else ScalarExpr.Conditional(negative, a, b)
+            let ofNumbers = ScalarExpr.Conditional(ScalarExpr.Binary(BinaryOp.Eq, a, b), ofEqual, picked)
+            // The engine's order has NaN above every number: the greater is NaN by itself. NaN + x is NaN, and null of a null.
+            if greatest then
+                ScalarExpr.Conditional(isNull a, a, ofNumbers)
+            else
+                let eitherNan = ScalarExpr.Binary(BinaryOp.Or, isNan a, isNan b)
+                ScalarExpr.Conditional(isNull a, a, ScalarExpr.Conditional(eitherNan, ScalarExpr.Binary(BinaryOp.Add, a, b), ofNumbers))
+
     /// `value`, a key LINQ takes no null for: the query fails with ArgumentNullException (parameter "key") where it is null.
     let nonNull (value: ScalarExpr) : ScalarExpr =
         let error = { Kind = QueryErrorKind.ArgumentNull; Message = "key" }

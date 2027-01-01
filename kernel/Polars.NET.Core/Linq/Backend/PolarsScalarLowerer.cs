@@ -390,6 +390,9 @@ internal static class PolarsScalarLowerer
             case ScalarExpr.Function { func: ScalarFunction.VectorDistance { metric: var metric }, args: [var first, var second, var guard] }:
                 return LowerVectorDistance(metric, first, second, guard);
 
+            case ScalarExpr.Function { func: ScalarFunction.Extremum { greatest: var greatest, rule: var rule }, args: [var first, var second], returnType: var type }:
+                return Lower(ScalarExprOps.extremumWritten(greatest, rule, type is LogicalType.Arrow { arrowType: FloatType or DoubleType }, first, second));
+
             case ScalarExpr.Function f:
                 return LowerFunction(f.func, f.args);
 

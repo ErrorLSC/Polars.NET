@@ -93,10 +93,7 @@ module internal SqlFunctions =
     /// The greatest (or least) of values of one type: nulls are skipped (null when all are), and NaN is above every
     /// number, as the engine's comparisons order it.
     let extreme (greatest: bool) (values: ScalarExpr list) : ScalarExpr =
-        let pick (a: ScalarExpr) (b: ScalarExpr) =
-            let ordered = ScalarExpr.Conditional(bin (if greatest then BinaryOp.GtEq else BinaryOp.LtEq) a b, a, b)
-            ScalarExpr.Conditional(isNull a, b, ScalarExpr.Conditional(isNull b, a, ordered))
-        values |> List.reduce pick
+        values |> List.reduce (fun a b -> fn (ScalarFunction.Extremum(greatest, ExtremumRule.Sql)) [ a; b ] LogicalType.Unknown)
 
     /// Texts joined with a separator between them: null ones are skipped (all null: the empty text).
     let joinedSkippingNulls (separator: string) (items: ScalarExpr list) : ScalarExpr =

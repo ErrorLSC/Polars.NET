@@ -298,6 +298,25 @@ internal sealed class MathStep2(int target, int first, int second, IArrowType ty
     }
 }
 
+/// <summary>The greater of two values of <paramref name="type"/>, or the lesser; <paramref name="passesNulls"/>: by SQL's rule, not by .NET's.</summary>
+internal sealed class ExtremumStep(int target, int first, int second, IArrowType type, bool greatest, bool passesNulls) : Step
+{
+    private readonly Kernel _kernel = ValueTypes.Visit<Of, Kernel>(type, new(passesNulls));
+
+    public override IEnumerable<int> Reads => [first, second];
+
+    public override int Writes => target;
+
+    public override void Run(Worker worker) => worker.Registers[target] = _kernel(worker.Registers[first], worker.Registers[second], greatest, worker.Scratch);
+
+    private delegate ColumnBlock Kernel(in ColumnBlock first, in ColumnBlock second, bool greatest, BlockScratch scratch);
+
+    private readonly struct Of(bool passesNulls) : INumericVisitor<Kernel>
+    {
+        public Kernel Visit<T>(bool floating) where T : unmanaged, System.Numerics.INumber<T> => passesNulls ? ExtremumBlocks.OfThose<T> : ExtremumBlocks.OfBoth<T>;
+    }
+}
+
 /// <summary>Integers of <paramref name="storage"/> with their bits moved by the counts of another register.</summary>
 internal sealed class ShiftStep(int target, int input, int counts, StorageType storage, bool left) : Step
 {

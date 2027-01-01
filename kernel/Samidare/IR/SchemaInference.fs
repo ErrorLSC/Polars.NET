@@ -357,6 +357,11 @@ module internal SchemaInference =
                     if fields |> List.forall Option.isSome then LogicalType.StructOf(fields |> List.map Option.get) else LogicalType.Unknown
                 // The first of the arguments that is not null, as a Coalesce of them.
                 | ScalarFunction.FillNull -> inferScalarType schema (ScalarExpr.Coalesce args)
+                // One of the two, as a Conditional of them.
+                | ScalarFunction.Extremum _ ->
+                    match args with
+                    | [ a; b ] -> inferScalarType schema (ScalarExpr.Conditional(ScalarExprOps.unguarded, a, b))
+                    | _ -> LogicalType.Unknown
                 // A least or greatest value so far, and an aggregate over a frame of rows, are the value's.
                 | ScalarFunction.CumMin
                 | ScalarFunction.CumMax
