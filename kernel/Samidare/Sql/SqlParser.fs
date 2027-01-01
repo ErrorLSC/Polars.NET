@@ -2082,9 +2082,9 @@ module internal SqlParser =
                     if not (this.AcceptSymbol "=") then this.Expected("'=' and a value", "after the property's name")
                     key, (this.CopyValue "A property").Text))
 
-        /// `[USING DELTA] [PARTITIONED BY (a, b)] [TBLPROPERTIES ('key' = 'value', ...)]`, behind the name and the columns of a table in an added catalog.
+        /// `[USING DELTA] [PARTITIONED BY (a, b)] [CLUSTER BY (a, b.c)] [TBLPROPERTIES ('key' = 'value', ...)]`, behind the name and the columns of a table in an added catalog.
         member this.TableOptions(name: SqlName) : SqlTableOptions =
-            let mutable partitions, properties = [], []
+            let mutable partitions, clustered, properties = [], [], []
             let start = this.Peek.Span
             let mutable go = true
             while go do
@@ -2096,13 +2096,21 @@ module internal SqlParser =
                     this.ExpectWord("BY", "after PARTITIONED")
                     partitions <- this.ColumnNames()
                     if partitions.IsEmpty then this.Expected("'(' and the columns", "after PARTITIONED BY")
+                elif this.IsWord "CLUSTER" && clustered.IsEmpty then clustered <- this.ClusterColumns()
                 elif this.IsWord "TBLPROPERTIES" && properties.IsEmpty then
                     this.Advance() |> ignore
                     properties <- this.Properties()
                 else go <- false
-            if name.Tail.IsEmpty && not (partitions.IsEmpty && properties.IsEmpty) then
-                this.Fail("PARTITIONED BY and TBLPROPERTIES are of tables in a lakehouse", start, $"{name.Head.Text} is held in memory: leave them out, or name a table of a lakehouse that was added, lake.{name.Head.Text}.")
-            { PartitionedBy = partitions; Properties = properties }
+            if name.Tail.IsEmpty && not (partitions.IsEmpty && clustered.IsEmpty && properties.IsEmpty) then
+                this.Fail("PARTITIONED BY, CLUSTER BY and TBLPROPERTIES are of tables in a lakehouse", start, $"{name.Head.Text} is held in memory: leave them out, or name a table of a lakehouse that was added, lake.{name.Head.Text}.")
+            { PartitionedBy = partitions; ClusteredBy = clustered; Properties = properties }
+
+        /// `CLUSTER BY (a, b.c)`: fields of records too.
+        member this.ClusterColumns() : SqlName list =
+            this.ExpectWord("CLUSTER", "")
+            this.ExpectWord("BY", "after CLUSTER")
+            if not (this.IsSymbol "(") then this.Expected("'(' and the columns", "after CLUSTER BY")
+            this.Parenthesized(fun () -> this.CommaList(fun () -> this.Name "of a column"))
 
         /// Column names in parentheses, where they are written.
         member this.ColumnNames() : SqlIdentifier list =
@@ -2215,7 +2223,7 @@ module internal SqlParser =
             elif this.AcceptWord "VIEW" then
                 let existing = existing ()
                 let name = this.Owned "of the view"
-                SqlStatement.CreateView(this.NamedQuery([ name ], existing, this.ColumnNames(), { PartitionedBy = []; Properties = [] }))
+                SqlStatement.CreateView(this.NamedQuery([ name ], existing, this.ColumnNames(), SqlTableOptions.None))
             elif this.IsWord "MATERIALIZED" then
                 this.Fail("A view's rows are not kept", this.Peek.Span, "CREATE TABLE t AS SELECT ... keeps the rows there are now; CREATE VIEW v AS SELECT ... reads them anew each time.")
             else this.Expected("TABLE, VIEW or FUNCTION", "after CREATE")
@@ -2432,6 +2440,14 @@ module internal SqlParser =
                             SqlAlteration.NotNull(name, isSet)
                         elif this.AcceptWord "DEFAULT" then SqlAlteration.Default(name, (if isSet then Some(this.Expression()) else None))
                         else this.Expected("NOT NULL or DEFAULT", "after SET or DROP")
+                elif this.IsWord "CLUSTER" then
+                    let start = this.Peek.Span.Start
+                    let by =
+                        if this.IsWord("BY", 1) && this.IsWord("NONE", 2) then
+                            for _ in 1 .. 3 do this.Advance() |> ignore
+                            []
+                        else this.ClusterColumns()
+                    SqlAlteration.ClusterBy(by, this.SpanFrom start)
                 elif this.AcceptWord "SET" then
                     this.ExpectWord("TBLPROPERTIES", "after ALTER TABLE, the table and SET")
                     SqlAlteration.SetProperties(this.Properties())
@@ -2439,14 +2455,15 @@ module internal SqlParser =
                     this.ExpectWord("TBLPROPERTIES", "after UNSET")
                     let ifExists = this.AcceptIfExists false
                     SqlAlteration.UnsetProperties(this.Parenthesized(fun () -> this.CommaList this.PropertyName), ifExists)
-                else this.Expected("ADD, DROP, RENAME, ALTER, SET or UNSET", "after ALTER TABLE and the table")
+                else this.Expected("ADD, DROP, RENAME, ALTER, CLUSTER BY, SET or UNSET", "after ALTER TABLE and the table")
             if this.IsSymbol "," then this.Fail("ALTER TABLE makes one change", this.Peek.Span, "Run one ALTER TABLE for each.")
             SqlStatement.Alter(table, ifExists, change)
 
-        /// `OPTIMIZE table [WHERE condition] [ZORDER BY (column, ...)]`.
+        /// `OPTIMIZE table [FULL] [WHERE condition] [ZORDER BY (column, ...)]`.
         member this.Optimize() : SqlStatement =
             this.ExpectWord("OPTIMIZE", "")
             let name = this.Outside "OPTIMIZE"
+            let full = this.AcceptWord "FULL"
             let where = this.WhereOf()
             let zOrderBy =
                 if not (this.AcceptWord "ZORDER") then []
@@ -2457,8 +2474,7 @@ module internal SqlParser =
                     let named = if this.IsSymbol "(" then this.Parenthesized columns else columns ()
                     this.ColumnsOnce named
                     named
-            if this.IsWord "FULL" then this.Fail("OPTIMIZE ... FULL is not supported yet", this.Peek.Span, "It is of clustered tables, which are not optimized here yet.")
-            SqlStatement.Upkeep(name, SqlUpkeep.Optimize(where, zOrderBy))
+            SqlStatement.Upkeep(name, SqlUpkeep.Optimize(where, zOrderBy, full))
 
         /// `VACUUM table [RETAIN n HOURS] [DRY RUN]`.
         member this.Vacuum() : SqlStatement =

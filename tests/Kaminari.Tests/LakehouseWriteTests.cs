@@ -443,6 +443,61 @@ public sealed class LakehouseWriteTests : IDisposable
         static int Span(JsonNode stats, Func<JsonNode, int> number, string column = "x") => number(stats["maxValues"]![column]!) - number(stats["minValues"]![column]!);
     }
 
+    /// <summary>A clustered table: what is new is laid out by its columns, fields of records too, together with what was while that is little; the rest stays, unless FULL asks for it.</summary>
+    [Fact]
+    public void ClusteredTables_ClusterWhatIsNew()
+    {
+        const int Side = 32;
+        _catalog.Execute("CREATE TABLE lake.t (x INTEGER, r STRUCT(y INTEGER), n VARCHAR) CLUSTER BY (X, r.y)");
+        for (int i = 0; i < 2; i++)
+            _catalog.Execute($"INSERT INTO lake.t SELECT x, {{'y': y}}, 'n' || x || y FROM range({Side}) a(x), range({Side}) b(y) WHERE (x * 7 + y * 3) % 2 = {i} ORDER BY (x * 31 + y * 17) % 97");
+        long size = Files("t").Sum(f => new FileInfo(Path.Combine(_directory, "t", f)).Length);
+        _catalog.Execute("ALTER TABLE lake.t SET TBLPROPERTIES ('delta.targetFileSize' = '" + size / 4 + "')");
+        var rows = All();
+
+        Assert.Equal(2, _catalog.Execute("OPTIMIZE lake.t"));
+        Assert.Equal(rows, All());
+        JsonNode[] adds = [.. Log("t", 4).Split('\n').Where(static l => l.Contains("\"add\"", StringComparison.Ordinal)).Select(static l => JsonNode.Parse(l)!["add"]!)];
+        Assert.Equal(4, adds.Length);
+        Assert.All(adds, static a => Assert.Equal(("liquid", "[\"x\",\"r.y\"]", false), ((string)a["clusteringProvider"]!, (string)a["tags"]!["ZCUBE_ZORDER_BY"]!, (bool)a["dataChange"]!)));
+        Assert.Single(adds.Select(static a => (string)a["tags"]!["ZCUBE_ID"]!).Distinct());
+        // (A quarter of a grid: not all values of both, as each file had before.)
+        Assert.All(adds, static a =>
+        {
+            JsonNode stats = JsonNode.Parse((string)a["stats"]!)!, most = stats["maxValues"]!, least = stats["minValues"]!;
+            Assert.True((int)most["x"]! - (int)least["x"]! + (int)most["r"]!["y"]! - (int)least["r"]!["y"]! < 2 * (Side - 1) * 4 / 5, stats.ToJsonString());
+        });
+        Assert.Equal(0, _catalog.Execute("OPTIMIZE lake.t"));
+
+        _catalog.Execute("INSERT INTO lake.t VALUES (NULL, NULL, 'none'), (1, {'y': NULL}, 'half')");
+        rows = All();
+        Assert.Equal(5, _catalog.Execute("OPTIMIZE lake.t"));
+        _catalog.Execute("ALTER TABLE lake.t CLUSTER BY (n)");
+        Assert.Equal(0, _catalog.Execute("OPTIMIZE lake.t"));
+        Assert.True(_catalog.Execute("OPTIMIZE lake.t FULL") >= 4);
+        Assert.Equal(rows, All());
+
+        Assert.Contains("is clustered by n", Refused("OPTIMIZE lake.t ZORDER BY (x)").Reason);
+        Assert.Contains("no partitions to choose from", Refused("OPTIMIZE lake.t WHERE x = 1").Reason);
+        _catalog.Execute("ALTER TABLE lake.t CLUSTER BY NONE");
+        Assert.Contains("is not clustered", Refused("OPTIMIZE lake.t FULL").Reason);
+
+        List<(int?, int?, string)> All() => _catalog.Query("SELECT x, r.y, n FROM lake.t ORDER BY ALL").ToList<(int?, int?, string)>();
+    }
+
+    /// <summary>A table takes the place of a clustered one with columns of its own to cluster by, or with none.</summary>
+    [Fact]
+    public void AReplacedTable_IsClusteredByItsOwn()
+    {
+        _catalog.Execute("CREATE TABLE lake.t (a INTEGER, \"b.c\" INTEGER) CLUSTER BY (a) TBLPROPERTIES ('delta.columnMapping.mode' = 'name')");
+        _catalog.Execute("CREATE OR REPLACE TABLE lake.t CLUSTER BY (\"b.c\") TBLPROPERTIES ('delta.columnMapping.mode' = 'name') AS SELECT 1 AS a, 2 AS \"b.c\"");
+        Assert.Equal(1, Lines("t", 1, "\"domainMetadata\""));
+        Assert.Equal(1, _catalog.Execute("OPTIMIZE lake.t"));
+        _catalog.Execute("CREATE OR REPLACE TABLE lake.t AS SELECT 1 AS a");
+        Assert.Contains("is not clustered", Refused("OPTIMIZE lake.t FULL").Reason);
+        Assert.Contains("CLUSTER BY", Refused("CREATE TABLE t (a INTEGER) CLUSTER BY (a)").Reason);
+    }
+
     /// <summary>A file is made for so many as go into one of the size the table aims at, and no larger one of all.</summary>
     [Fact]
     public void CompactedFiles_KeepToTheirSize()

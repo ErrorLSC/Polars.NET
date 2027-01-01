@@ -235,12 +235,17 @@ internal sealed partial class DeltaWrite
 
     private DeltaBatchSource SourceOf(DeltaScan part) => new(Path.GetFileName(directory), part, [.. part.Columns.FieldsList.Select(static f => new TableColumn(f.Name, f.Name))]);
 
-    // Rows of the table as they are, into new files, in an order where one is given.
-    private async ValueTask CopyAsync(DeltaScan part, DeltaFiles into, string? kind, bool isChecked, Func<PlannedTable, CompiledQuery> compile, bool async, CancellationToken cancellationToken, SortOrder? order = null)
+    // What a plan gives over rows of the table.
+    private PlannedTable Over(DeltaScan part, Func<LogicalPlan, LogicalSchema, LogicalPlan> plan)
     {
         DeltaBatchSource source = SourceOf(part);
-        LogicalPlan plan = LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), source.Schema);
-        PlannedTable own = SqlFrontend.Table(source.Name, order is null ? plan : LogicalPlan.NewSort(plan, ListModule.OfSeq([order])), [SourceBinding.NewTable(source)]);
+        return SqlFrontend.Table(source.Name, plan(LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), source.Schema), source.Schema), [SourceBinding.NewTable(source)]);
+    }
+
+    // Rows of the table as they are, into new files; or as a plan gives them, in an order, or each with its bucket.
+    private async ValueTask CopyAsync(DeltaScan part, DeltaFiles into, string? kind, bool isChecked, Func<PlannedTable, CompiledQuery> compile, bool async, CancellationToken cancellationToken, Func<LogicalPlan, LogicalSchema, LogicalPlan>? laid = null)
+    {
+        PlannedTable own = Over(part, laid ?? (static (rows, _) => rows));
         using IBatchStream run = compile(isChecked ? Checked(own, []) : own).Execute();
         while (await run.ReadAsync(async, cancellationToken).ConfigureAwait(false) is { } batch)
         {

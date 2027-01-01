@@ -84,6 +84,25 @@ internal static class DeltaUpkeep
         return (await Vacuum.RunAsync(new LocalFileSystem(directory), table, kept, enforceRetention: true, tells, VacuumMode.Full, null, async, cancellationToken).ConfigureAwait(false)).Files;
     }
 
+    /// <summary>Refuses an OPTIMIZE that says otherwise than the table how its rows lie.</summary>
+    /// <param name="table">The table.</param>
+    /// <param name="name">Its name in statements.</param>
+    /// <param name="ordered">Whether the statement has a ZORDER BY.</param>
+    /// <param name="chosen">Whether it has a condition.</param>
+    /// <param name="full">Whether it says FULL.</param>
+    /// <exception cref="SqlTableUnreadable">It does.</exception>
+    public static void EnsureLaidOut(Snapshot table, string name, bool ordered, bool chosen, bool full)
+    {
+        if (Clustering.PhysicalColumns(table.DomainMetadata) is not { Count: > 0 } clustered)
+        {
+            if (full) throw Refused($"{name} is not clustered, and OPTIMIZE ... FULL clusters all rows of a table anew", $"Leave FULL out, or say by what its rows are to lie first: ALTER TABLE {name} CLUSTER BY (...).");
+            return;
+        }
+        string columns = string.Join(", ", Clustering.Fields(table.Schema, clustered).Select(Clustering.LogicalName));
+        if (ordered) throw Refused($"{name} is clustered by {columns}, and its rows are not laid out by others", $"Leave ZORDER BY out: OPTIMIZE {name} clusters what is new. ALTER TABLE {name} CLUSTER BY (...) names other columns.");
+        if (chosen) throw Refused($"{name} is clustered by {columns}, and has no partitions to choose from", $"Leave the condition out: OPTIMIZE {name} takes the rows alone that are not clustered yet.");
+    }
+
     /// <summary>A column an OPTIMIZE lays rows out by, as the table writes its name.</summary>
     /// <exception cref="SqlTableUnreadable">There is none, or rows are not laid out by it.</exception>
     public static string ZOrderColumn(Snapshot table, string column)

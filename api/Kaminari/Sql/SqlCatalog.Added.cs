@@ -5,6 +5,7 @@ using Kaminari.Samidare.IR;
 using Kaminari.Samidare.Sql;
 using Kaminari.Sazanami.Concurrency;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
+using Kaminari.Seseragi.Lakehouse.Delta.Schema;
 using Microsoft.FSharp.Collections;
 using Microsoft.FSharp.Core;
 using FoundTables = System.Collections.Concurrent.ConcurrentDictionary<(object? Catalog, string Key), Kaminari.Samidare.IR.ILogicalTableSource>;
@@ -152,7 +153,8 @@ public sealed partial class SqlCatalog : ITableCatalog
         }
         if (statement.Upkeep?.Value is { } upkeep) return await KeepAsync(statement, upkeep, change, target, async, cancellationToken).ConfigureAwait(false);
         DeltaDefinition? definition = !outside.Creates ? null
-            : DeltaDefinition.Of(change.Columns, [.. outside.Options.PartitionedBy.Select(static p => p.Text)], Properties(statement, outside.Options), target.Snapshot, outside.Replaces);
+            : DeltaDefinition.Of(change.Columns, [.. outside.Options.PartitionedBy.Select(static p => p.Text)],
+                [.. outside.Options.ClusteredBy.Select(static c => ColumnNames.Quoted(c.Select(static p => p.Text)))], Properties(statement, outside.Options), target.Snapshot, outside.Replaces);
         DeltaWrite write = new(target.Directory, target.Snapshot, definition);
         if (change.Counted is SqlCounted.Marked or SqlCounted.Removed)
         {
@@ -195,6 +197,9 @@ public sealed partial class SqlCatalog : ITableCatalog
                 case SqlUpkeep.Restore restored:
                     await DeltaUpkeep.RestoreAsync(target, change.Name, restored.Item, async, cancellationToken).ConfigureAwait(false);
                     return 0;
+                case SqlUpkeep.Optimize laid:
+                    DeltaUpkeep.EnsureLaidOut(target.Snapshot!, change.Name, !laid.zOrderBy.IsEmpty, laid.where is not null, laid.full);
+                    break;
             }
         }
         catch (SqlTableUnreadable e)
@@ -204,7 +209,7 @@ public sealed partial class SqlCatalog : ITableCatalog
         SqlUpkeep.Optimize optimize = (SqlUpkeep.Optimize)upkeep;
         string[] zOrderBy = [.. optimize.zOrderBy.Select(ColumnOf)];
         DeltaWrite write = new(target.Directory, target.Snapshot, null);
-        if (await write.OptimizeAsync(target.Scan, change.Rows?.Value, change.Outside.Value.Condition, zOrderBy, static rows => new Query(rows).Execution, async, cancellationToken).ConfigureAwait(false) is { } replaced) return replaced;
+        if (await write.OptimizeAsync(target.Scan, change.Rows?.Value, change.Outside.Value.Condition, zOrderBy, optimize.full, static rows => new Query(rows).Execution, async, cancellationToken).ConfigureAwait(false) is { } replaced) return replaced;
         string[] partitions = [.. target.Snapshot!.PartitionColumns];
         throw statement.Error(optimize.where.Value.Span, $"OPTIMIZE takes whole partitions of {change.Name}, and this condition asks its rows",
             partitions.Length == 0 ? "The table has no partitions: leave the condition out." : $"It is made of the columns the table is partitioned by alone: {string.Join(", ", partitions)}.");

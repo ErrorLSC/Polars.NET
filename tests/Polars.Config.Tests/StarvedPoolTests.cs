@@ -1198,6 +1198,8 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
                     // (One of its files has deleted rows, which are left out of the one in its place.)
                     Assert.True(catalog.Execute("OPTIMIZE root.lake") > 0);
                     Assert.True(catalog.Execute("OPTIMIZE root.lake ZORDER BY (Id)") > 0);
+                    catalog.Execute("CREATE OR REPLACE TABLE root.clustered CLUSTER BY (Id) TBLPROPERTIES ('delta.targetFileSize' = '4096') AS SELECT Id FROM root.lake");
+                    Assert.True(catalog.Execute("OPTIMIZE root.clustered") > 0);
                     foreach (string changed in (string[])["lake", "copied"])
                     {
                         using DataFrame left = LazyFrame.ScanDelta(Path.Combine(Path.GetDirectoryName(lake)!, changed)).Collect();

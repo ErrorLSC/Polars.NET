@@ -39,6 +39,7 @@ internal static class DeltaAlteration
             SqlOutsideAlteration.Move moved => Made(AlterTable.MoveColumnAsync(files, table, Path(moved.name), After(moved.Item2), null, async, cancellationToken)),
             SqlOutsideAlteration.AddConstraint kept => Made(ConstrainAsync(kept.name, kept.check)),
             SqlOutsideAlteration.DropConstraint dropped => AlterTable.DropConstraintAsync(files, table, Known(dropped.name, dropped.ifExists), true, null, async, cancellationToken),
+            SqlOutsideAlteration.ClusterBy by => AlterTable.ClusterByAsync(files, table, [.. by.Item.Select(static c => ColumnNames.Quoted(c.Select(static p => p.Text)))], null, async, cancellationToken),
             SqlOutsideAlteration.SetProperties set => AlterTable.SetPropertiesAsync(files, table, Once(set.Item), true, null, async, cancellationToken),
             SqlOutsideAlteration.UnsetProperties unset => AlterTable.UnsetPropertiesAsync(files, table, [.. unset.Item1.Select(k => There(k.Text, unset.ifExists))], true, null, async, cancellationToken),
             _ => throw new InvalidOperationException("The change is not known."),

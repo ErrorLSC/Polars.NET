@@ -27,6 +27,8 @@ type internal SqlOutsideAlteration =
     | Move of name: string * SqlColumnPlace
     | AddConstraint of name: string * check: string
     | DropConstraint of name: string * ifExists: bool
+    /// None: the table is clustered no more.
+    | ClusterBy of SqlName list
     | SetProperties of (SqlIdentifier * string) list
     | UnsetProperties of SqlIdentifier list * ifExists: bool
 
@@ -282,7 +284,7 @@ module internal SqlChanges =
                 if target.Within.IsEmpty then None
                 else
                     let left = columns |> List.filter (fun c -> taken |> List.forall (fun given -> given.Name <> c.Name)) |> List.map _.Name
-                    Some { Target = reading.Target.Value; Creates = false; Replaces = false; Options = { PartitionedBy = []; Properties = [] }; Left = left; Condition = ""; Alteration = None }
+                    Some { Target = reading.Target.Value; Creates = false; Replaces = false; Options = SqlTableOptions.None; Left = left; Condition = ""; Alteration = None }
             { Name = table; Columns = columns; Rows = Some rows; Appends = true; Counted = SqlCounted.Written; Span = target.Table.Span; Outside = outside }
         let columnNames (span: SqlSpan) = columns |> List.map (fun c -> quoted span c.Name)
         let query = behind target query
@@ -379,7 +381,7 @@ module internal SqlChanges =
                 let places = [ File; Row ] |> List.map (fun place -> named span place (column span [ place ]))
                 Some(reading.Plan(text, behind target (select span (given @ places) from where), reads))
         let outside =
-            { Target = table; Creates = false; Replaces = false; Options = { PartitionedBy = []; Properties = [] }
+            { Target = table; Creates = false; Replaces = false; Options = SqlTableOptions.None
               Left = (if set.IsSome then columns |> List.filter (fun c -> c.Generated && not (values.ContainsKey c.Name)) |> List.map _.Name else [])
               Condition = (match where with Some condition -> writtenIn text condition | None -> "true")
               Alteration = None }
@@ -444,6 +446,7 @@ module internal SqlChanges =
             | Some other when other.Name <> c.Name -> fail text after.Span $"The table {table} has a column {other.Name}" "Rename or drop that one first."
             | _ -> replaced c ({ c with Name = after.Text }, column span [ c.Name ])
         | SqlAlteration.RenameTable _ -> failwith "[Samidare Bug] A new name changes no rows."
+        | SqlAlteration.ClusterBy(_, at) -> fail text at "CLUSTER BY is of tables in a lakehouse" $"{table} is held in memory, where a query reads all of it."
         | SqlAlteration.SetProperties _
         | SqlAlteration.UnsetProperties _ -> fail text span "Properties are of tables in a lakehouse" $"{table} is held in memory, and has none."
         | SqlAlteration.ColumnType(written, typeName, by) ->
@@ -495,7 +498,7 @@ module internal SqlChanges =
         let change (span: SqlSpan) what =
             Some
                 { Name = table; Columns = columns; Rows = None; Appends = false; Counted = SqlCounted.Nothing; Span = span
-                  Outside = Some { Target = target; Creates = false; Replaces = false; Options = { PartitionedBy = []; Properties = [] }; Left = []; Condition = ""; Alteration = Some what } }
+                  Outside = Some { Target = target; Creates = false; Replaces = false; Options = SqlTableOptions.None; Left = []; Condition = ""; Alteration = Some what } }
         match alteration with
         | SqlAlteration.AddColumn(written, ifNotExists, place) ->
             match tryColumn columns written.Name with
@@ -548,6 +551,7 @@ module internal SqlChanges =
             if (all |> List.map _.Name) = (columns |> List.map _.Name) then None else change written.Span (SqlOutsideAlteration.Move(c.Name, place.Value))
         | SqlAlteration.AddConstraint(name, check, span) -> change span (SqlOutsideAlteration.AddConstraint(name.Text, check))
         | SqlAlteration.DropConstraint(name, ifExists) -> change name.Span (SqlOutsideAlteration.DropConstraint(name.Text, ifExists))
+        | SqlAlteration.ClusterBy(by, span) -> change span (SqlOutsideAlteration.ClusterBy by)
         | SqlAlteration.SetProperties properties -> change (SqlNameText.span name) (SqlOutsideAlteration.SetProperties properties)
         | SqlAlteration.UnsetProperties(names, ifExists) -> change (SqlNameText.span name) (SqlOutsideAlteration.UnsetProperties(names, ifExists))
 
@@ -677,7 +681,7 @@ module internal SqlChanges =
             else
                 let given = clauses |> List.choose (fun (_, _, values) -> values |> Option.map snd) |> Set.unionMany
                 Some
-                    { Target = reading.Target.Value; Creates = false; Replaces = false; Options = { PartitionedBy = []; Properties = [] }
+                    { Target = reading.Target.Value; Creates = false; Replaces = false; Options = SqlTableOptions.None
                       Left = following |> List.filter (given.Contains >> not); Condition = writtenIn text merge.On; Alteration = None }
         { Name = table; Columns = columns; Rows = Some(reading.Plan(text, behind merge.Target (queryOf span all), reads)); Appends = false; Counted = SqlCounted.Marked; Span = span; Outside = outside }
 
@@ -752,12 +756,12 @@ module internal SqlChanges =
                 None
         | SqlStatement.Alter(name, _, alteration) -> alter reading text reads name.Head alteration
         // (The files it is of are those whose rows a DELETE of the same condition would take.)
-        | SqlStatement.Upkeep(name, SqlUpkeep.Optimize(Some _ as where, _)) ->
+        | SqlStatement.Upkeep(name, SqlUpkeep.Optimize(Some _ as where, _, _)) ->
             let target = { Table = List.last name; Within = List.take (name.Length - 1) name; Alias = None; With = []; Recursive = false }
             Some(changeOutside reading text reads target None where)
         | SqlStatement.Upkeep(name, _) ->
             let target, columns = lookedUp reading
-            let outside = { Target = target; Creates = false; Replaces = false; Options = { PartitionedBy = []; Properties = [] }; Left = []; Condition = ""; Alteration = None }
+            let outside = { Target = target; Creates = false; Replaces = false; Options = SqlTableOptions.None; Left = []; Condition = ""; Alteration = None }
             Some { Name = target.Name; Columns = columns; Rows = None; Appends = false; Counted = SqlCounted.Nothing; Span = SqlNameText.span name; Outside = Some outside }
         | SqlStatement.Copy _
         | SqlStatement.Merge _

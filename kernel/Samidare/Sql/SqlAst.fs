@@ -516,10 +516,13 @@ type internal SqlExisting =
     | Replaced
     | Kept
 
-/// What CREATE TABLE says of a table in a lakehouse: `PARTITIONED BY (day) TBLPROPERTIES ('delta.appendOnly' = 'true')`.
+/// What CREATE TABLE says of a table in a lakehouse: `PARTITIONED BY (day) TBLPROPERTIES ('delta.appendOnly' = 'true')`, `CLUSTER BY (shop, customer.id)`.
 type internal SqlTableOptions =
     { PartitionedBy: SqlIdentifier list
+      ClusteredBy: SqlName list
       Properties: (SqlIdentifier * string) list }
+
+    static member None = { PartitionedBy = []; ClusteredBy = []; Properties = [] }
 
 /// A query whose rows or whose text CREATE TABLE and CREATE VIEW keep: `name [(columns)] AS query`.
 type internal SqlNamedQuery =
@@ -609,6 +612,8 @@ type internal SqlAlteration =
     | AddConstraint of SqlIdentifier * check: string * SqlSpan
     /// `DROP CONSTRAINT [IF EXISTS] name`.
     | DropConstraint of SqlIdentifier * ifExists: bool
+    /// `CLUSTER BY (a, b.c)`; none: `CLUSTER BY NONE`.
+    | ClusterBy of SqlName list * SqlSpan
     /// `SET TBLPROPERTIES ('key' = 'value', ...)`.
     | SetProperties of (SqlIdentifier * string) list
     /// `UNSET TBLPROPERTIES [IF EXISTS] ('key', ...)`.
@@ -625,8 +630,8 @@ type internal SqlTold =
 /// What is done for the upkeep of a table in a lakehouse: none of it changes a row, but that RESTORE brings back those of an earlier version.
 [<RequireQualifiedAccess>]
 type internal SqlUpkeep =
-    /// `OPTIMIZE table [WHERE condition] [ZORDER BY (column, ...)]`.
-    | Optimize of where: SqlExpr option * zOrderBy: SqlIdentifier list
+    /// `OPTIMIZE table [FULL] [WHERE condition] [ZORDER BY (column, ...)]`.
+    | Optimize of where: SqlExpr option * zOrderBy: SqlIdentifier list * full: bool
     /// `VACUUM table [RETAIN n HOURS]`.
     | Vacuum of hours: float option
     /// `RESTORE [TABLE] table TO VERSION AS OF n`.
