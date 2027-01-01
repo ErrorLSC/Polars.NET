@@ -13,6 +13,13 @@ using Kaminari.Sazanami.Json;
 
 namespace Kaminari.Sazanami.Data.Mapping;
 
+/// <summary>Whether <typeparamref name="T"/>, the type of the values within a list or a map, has a place for a null.</summary>
+internal static class NullItems<T>
+{
+    public static readonly bool AreTaken = !typeof(T).IsValueType || Nullable.GetUnderlyingType(typeof(T)) is not null
+        || typeof(T).IsGenericType && typeof(T).GetGenericTypeDefinition() == typeof(FSharpValueOption<>);
+}
+
 internal sealed unsafe class ListAccessor<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TElement> : TypedColumnAccessor<TElement[]>,
     ITypedAccessor<TElement[]>,
     ITypedAccessor<List<TElement>>,
@@ -28,6 +35,7 @@ internal sealed unsafe class ListAccessor<[DynamicallyAccessedMembers(Dynamicall
     private readonly ColumnAccessor _childAccessor;
     private readonly TypedColumnAccessor<TElement> _items;
     private readonly int _fixedListSize;
+    private bool _looksForNulls;
     // Where the items of each row start: one of them, by the list's type; neither for lists of a fixed size.
     private int* _offsets;
     private long* _largeOffsets;
@@ -85,6 +93,14 @@ internal sealed unsafe class ListAccessor<[DynamicallyAccessedMembers(Dynamicall
             default:
                 throw new InvalidDataException($"A list column cannot be {array.Data.DataType}.");
         }
+        _looksForNulls = !NullItems<TElement>.AreTaken && _childAccessor.MayHoldNulls;
+    }
+
+    // Of a list of lists, that of the column.
+    internal override string? Column
+    {
+        get => base.Column;
+        set => base.Column = _childAccessor.Column = value;
     }
 
     public override bool UsesFastNullBitmap => true;
@@ -105,8 +121,22 @@ internal sealed unsafe class ListAccessor<[DynamicallyAccessedMembers(Dynamicall
         var (start, length) = Items(index);
         if (length == 0) return [];
         var items = new TElement[length];
-        _items.ReadRange(start, items);
+        Read(index, start, items);
         return items;
+    }
+
+    private void Read(int index, int start, Span<TElement> items)
+    {
+        for (int i = 0; _looksForNulls && i < items.Length; i++)
+            if (_childAccessor.IsNull(start + i)) throw RowNull.OfItem<TElement>("list", Column, index);
+        try
+        {
+            _items.ReadRange(start, items);
+        }
+        catch (InvalidOperationException e) when (RowNull.In(e, index) is { } failure)
+        {
+            throw failure;
+        }
     }
 
     /// <summary>The items in a list of their own, read into its buffer.</summary>
@@ -116,7 +146,7 @@ internal sealed unsafe class ListAccessor<[DynamicallyAccessedMembers(Dynamicall
         List<TElement> items = new(length);
         if (length == 0) return items;
         CollectionsMarshal.SetCount(items, length);
-        _items.ReadRange(start, CollectionsMarshal.AsSpan(items));
+        Read(index, start, CollectionsMarshal.AsSpan(items));
         return items;
     }
 
@@ -374,7 +404,7 @@ internal sealed class StructToListAccessor<[DynamicallyAccessedMembers(Dynamical
         for (int i = 0; i < items.Length; i++)
         {
             ColumnAccessor field = _childAccessors[i];
-            items[i] = field.IsNull(index) ? default!
+            items[i] = field.IsNull(index) ? NullItems<TElement>.AreTaken ? default! : throw RowNull.OfItem<TElement>("fields", Column, index)
                 : _typedChildAccessors[i] is { } typed ? typed.GetTypedValue(index)
                 : (TElement)field.GetValue(index)!;
         }
@@ -642,6 +672,12 @@ internal sealed class MapAccessor<TKey, TValue> : TypedColumnAccessor<Dictionary
 
     public override bool IsNull(int index) => IsNullFast(index);
 
+    internal override string? Column
+    {
+        get => base.Column;
+        set => base.Column = _values.Column = value;
+    }
+
     public override Dictionary<TKey, TValue> GetTypedValue(int index)
     {
         var (start, end) = _array switch
@@ -651,15 +687,28 @@ internal sealed class MapAccessor<TKey, TValue> : TypedColumnAccessor<Dictionary
             _ => throw new InvalidDataException("Invalid map array."),
         };
         var result = new Dictionary<TKey, TValue>(checked((int)(end - start)));
-        for (int i = checked((int)start); i < end; i++)
+        try
+        {
+            Read(result, checked((int)start), checked((int)end), index);
+        }
+        catch (InvalidOperationException e) when (RowNull.In(e, index) is { } failure)
+        {
+            throw failure;
+        }
+        return result;
+    }
+
+    private void Read(Dictionary<TKey, TValue> result, int start, int end, int index)
+    {
+        for (int i = start; i < end; i++)
         {
             if (_keys.IsNull(i)) throw new InvalidDataException($"Map entry {i - start} of row {index} has a null key, which a dictionary cannot hold.");
             TKey key = _typedKeys is not null ? _typedKeys.GetTypedValue(i) : (TKey)_keys.GetValue(i)!;
             ref TValue? slot = ref CollectionsMarshal.GetValueRefOrAddDefault(result, key, out bool repeated);
             if (!repeated)
-                slot = _values.IsNull(i) ? default! : _typedValues is not null ? _typedValues.GetTypedValue(i) : (TValue)_values.GetValue(i)!;
+                slot = _values.IsNull(i) ? NullItems<TValue>.AreTaken ? default! : throw RowNull.OfItem<TValue>("map", Column, index)
+                    : _typedValues is not null ? _typedValues.GetTypedValue(i) : (TValue)_values.GetValue(i)!;
         }
-        return result;
     }
 
     /// <summary>The map at <paramref name="index"/> as <see cref="TargetType"/>: an F# Map for an F# Map, else a dictionary.</summary>

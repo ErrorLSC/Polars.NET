@@ -36,6 +36,8 @@
 
 ### Fixed
 
+* A null within a list or a map read as a type that holds none (`int[]`, `List<double>`, `Dictionary<string, int>`) fails with an error that names the column and the row, as a null in a plain column does. It was read as 0 without a word. Read the values as nullable (`int?[]`) to receive nulls.
+* The row named for a null in an object within a list is the row of the frame; it was the place of the object among those of all lists.
 * Arrow columns of decimal32 and decimal64 are read as decimals by the typed readers and by `ArrowToDbStream`: they were taken for binaries, or read as nulls. A fixed-size binary column of another width than 16 bytes is given as `byte[]`; it was taken for a `Guid`, and reading it failed.
 * `[Geometry]` without a CRS on a member of a row type threw a `NullReferenceException`.
 * Typed CSV and JSON readers and writers threw a `TypeInitializationException` for a row type that cannot be laid out (one that contains itself); they throw the `NotSupportedException` that names the reason.

@@ -41,6 +41,12 @@ public abstract unsafe class ColumnAccessor : IDisposable
     /// <summary>The member of a generated row this accessor reads, for its errors; null elsewhere.</summary>
     internal ReadMember? Member { get; private set; }
 
+    /// <summary>The name of the column, for the errors of the values within its lists and maps.</summary>
+    internal virtual string? Column { get; set; }
+
+    /// <summary>Whether a value of the batch may be null.</summary>
+    internal bool MayHoldNulls => !UsesFastNullBitmap || _nullBitmapPtr != null || _alwaysNull;
+
     /// <summary><see cref="UsesFastNullBitmap"/>, asked once (<see cref="ReadsMember"/>).</summary>
     internal bool FastNulls { get; private set; }
 
@@ -206,6 +212,13 @@ public static class ColumnAccessorFactory
     /// join leaves a missing side); without it, as an object of nulls (data holds such rows).
     /// </summary>
     public static ColumnAccessor Create(Field field, [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] Type targetType, bool foldNulls = false)
+    {
+        ColumnAccessor accessor = Open(field, targetType, foldNulls);
+        accessor.Column = field.Name;
+        return accessor;
+    }
+
+    private static ColumnAccessor Open(Field field, [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] Type targetType, bool foldNulls)
     {
         if (targetType.IsGenericType)
         {

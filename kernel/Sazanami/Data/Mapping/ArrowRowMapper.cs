@@ -210,6 +210,14 @@ internal static class RowNull
             ? Create(what, start + row, advice, e.Data[MemberKey] as string ?? "")
             : null;
 
+    /// <summary>The same failure at <paramref name="row"/>, in whose list or map it lies; null when <paramref name="e"/> is another failure.</summary>
+    public static InvalidOperationException? In(Exception e, long row) => TryRead(e, out _, out long inner) ? At(e, row - inner) : null;
+
+    /// <summary>The failure of a row in whose list or map one of the values, of a type that holds no null, is one.</summary>
+    public static InvalidOperationException OfItem<TItem>(string whole, string? column, long row) =>
+        Create($"One of the values of the {whole}{(column is null ? "" : $" in column '{column}'")} is null, which {typeof(TItem).Name} cannot hold,", row,
+            $"Read them as {typeof(TItem).Name}? to receive nulls, or leave them out in the query.", "");
+
     /// <summary>The member and the row of a null a row's member cannot hold; false when <paramref name="e"/> is another failure.</summary>
     public static bool TryRead(Exception e, out string member, out long row)
     {

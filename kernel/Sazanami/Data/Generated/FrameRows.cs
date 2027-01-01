@@ -73,9 +73,9 @@ public static class FrameRows
         {
             // The items of an array or a List<T>; a collection of another kind is read as reflection reads it.
             ListType or LargeListType or FixedSizeListType when typeof(TList).IsArray || typeof(TList).IsGenericType && typeof(TList).GetGenericArguments() is [var only] && only == typeof(TItem) =>
-                new ListAccessor<TItem>(typeof(TList), field.DataType, foldNulls, item.Open),
+                new ListAccessor<TItem>(typeof(TList), field.DataType, foldNulls, item.Open) { Column = field.Name },
             StructType when typeof(TList).IsArray || typeof(TList).IsGenericType && ColumnAccessorFactory.IsListOfFields(typeof(TList).GetGenericTypeDefinition()) =>
-                new StructToListAccessor<TItem>(typeof(TList), field.DataType, foldNulls, item.Open),
+                new StructToListAccessor<TItem>(typeof(TList), field.DataType, foldNulls, item.Open) { Column = field.Name },
             _ => Open<TList>(field, foldNulls),
         };
     }
@@ -84,7 +84,7 @@ public static class FrameRows
     public static RowValue<TMap> Map<TMap, TKey, TValue>(RowValue<TKey> key, RowValue<TValue> value) where TKey : notnull =>
         new(() => RowLayout.MapNode<TMap, TKey, TValue>(key.Node, value.Node),
             (field, foldNulls) => MapAccessorTypes.TryGetKeyValue(typeof(TMap), out _, out _) && MapAccessorTypes.Entries(field.DataType) is not null
-                ? new MapAccessor<TKey, TValue>(typeof(TMap), field.DataType, foldNulls, key.Open, value.Open)
+                ? new MapAccessor<TKey, TValue>(typeof(TMap), field.DataType, foldNulls, key.Open, value.Open) { Column = field.Name }
                 : Open<TMap>(field, foldNulls));
 
     /// <summary>A record, class or struct within a row.</summary>

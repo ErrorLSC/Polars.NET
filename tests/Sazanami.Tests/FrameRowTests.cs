@@ -146,13 +146,14 @@ public sealed class FrameRowTests
         var ints = new Int32Array.Builder().AppendRange([1, 2, 3]);
         ints = nullItem ? ints.AppendNull() : ints.Append(4);
         Int32Array numbers = ints.AppendRange([5, 6, 7, 8]).Build(PooledArrowAllocator.Instance);
+        Int32Array whole = new Int32Array.Builder().AppendRange([1, 2, 3, 4, 5, 6, 7, 8]).Build(PooledArrowAllocator.Instance);
         var strings = new StringArray.Builder().AppendRange(["a", "b", "c"]);
         strings = nullItem ? strings.AppendNull() : strings.Append("d");
         StringArray texts = strings.AppendRange(["e", "f", "g", "h"]).Build(PooledArrowAllocator.Instance);
         StructArray children = new(new StructType([new Field("Name", StringType.Default, true), new Field("Value", Int32Type.Default, true)]), 8, [texts, numbers],
             new ArrowBuffer((byte[])[nullItem ? (byte)0b1111_0111 : (byte)0xFF]), nullItem ? 1 : 0);
 
-        IArrowArray[] columns = [Lists(numbers), Lists(numbers), Lists(numbers), Lists(numbers), Lists(texts), Lists(children), Lists(children)];
+        IArrowArray[] columns = [Lists(whole), Lists(whole), Lists(numbers), Lists(whole), Lists(texts), Lists(children), Lists(children)];
         string[] names = ["Ints", "Array", "Maybe", "Wide", "Texts", "Children", "ChildArray"];
         using RecordBatch batch = new(new Schema([.. names.Select((n, i) => new Field(n, columns[i].Data.DataType, true))], null), columns, 3);
 
@@ -160,10 +161,10 @@ public sealed class FrameRowTests
         using ArrowBatchCursor<FrameLists> cursor = ArrowRowMapper<FrameLists>.CreateCursor(batch);
         FrameLists first = cursor.ReadRow(0), missing = cursor.ReadRow(1), last = cursor.ReadRow(2);
 
-        Assert.Equal([3, nullItem ? 0 : 4], first.Ints);
-        Assert.Equal([3, nullItem ? 0 : 4], first.Array!);
+        Assert.Equal([3, 4], first.Ints);
+        Assert.Equal([3, 4], first.Array!);
         Assert.Equal([3, nullItem ? null : 4], first.Maybe);
-        Assert.Equal([3L, nullItem ? 0 : 4], first.Wide);
+        Assert.Equal([3L, 4], first.Wide);
         Assert.Equal(["c", nullItem ? null : "d"], first.Texts);
         Assert.Equal([new("c", 3), nullItem ? null : new("d", 4)], first.Children);
         Assert.Equal(first.Children, first.ChildArray);
@@ -175,7 +176,15 @@ public sealed class FrameRowTests
         Assert.Equal(["g", "h"], last.Texts);
         Assert.Equal([new("g", 7), new("h", 8)], last.Children);
         first.Ints!.Add(9); // a list of its own
-        Assert.Equal([3, nullItem ? 0 : 4], cursor.ReadRow(0).Ints);
+        Assert.Equal([3, 4], cursor.ReadRow(0).Ints);
+
+        // A null that the items' type has no place for is told of.
+        if (!nullItem) return;
+        columns[0] = Lists(numbers);
+        using RecordBatch gaps = new(batch.Schema, columns, 3);
+        ReadsTheSame<FrameLists>(gaps, NullFolding.None);
+        using ArrowBatchCursor<FrameLists> told = ArrowRowMapper<FrameLists>.CreateCursor(gaps);
+        Assert.StartsWith("One of the values of the list in column 'Ints' is null, which Int32 cannot hold, at row 0.", Assert.Throws<InvalidOperationException>(() => told.ReadRow(0)).Message);
 
         IArrowArray Lists(IArrowArray items)
         {
