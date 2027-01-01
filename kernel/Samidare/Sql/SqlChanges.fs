@@ -752,7 +752,7 @@ module internal SqlChanges =
                 None
         | SqlStatement.Alter(name, _, alteration) -> alter reading text reads name.Head alteration
         // (The files it is of are those whose rows a DELETE of the same condition would take.)
-        | SqlStatement.Upkeep(name, SqlUpkeep.Optimize(Some _ as where)) ->
+        | SqlStatement.Upkeep(name, SqlUpkeep.Optimize(Some _ as where, _)) ->
             let target = { Table = List.last name; Within = List.take (name.Length - 1) name; Alias = None; With = []; Recursive = false }
             Some(changeOutside reading text reads target None where)
         | SqlStatement.Upkeep(name, _) ->

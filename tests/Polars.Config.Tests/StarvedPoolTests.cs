@@ -1197,6 +1197,7 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
                     catalog.Execute("ALTER TABLE root.copied ADD COLUMN Note VARCHAR");
                     // (One of its files has deleted rows, which are left out of the one in its place.)
                     Assert.True(catalog.Execute("OPTIMIZE root.lake") > 0);
+                    Assert.True(catalog.Execute("OPTIMIZE root.lake ZORDER BY (Id)") > 0);
                     foreach (string changed in (string[])["lake", "copied"])
                     {
                         using DataFrame left = LazyFrame.ScanDelta(Path.Combine(Path.GetDirectoryName(lake)!, changed)).Collect();

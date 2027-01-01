@@ -625,8 +625,8 @@ type internal SqlTold =
 /// What is done for the upkeep of a table in a lakehouse: none of it changes a row, but that RESTORE brings back those of an earlier version.
 [<RequireQualifiedAccess>]
 type internal SqlUpkeep =
-    /// `OPTIMIZE table [WHERE condition]`.
-    | Optimize of where: SqlExpr option
+    /// `OPTIMIZE table [WHERE condition] [ZORDER BY (column, ...)]`.
+    | Optimize of where: SqlExpr option * zOrderBy: SqlIdentifier list
     /// `VACUUM table [RETAIN n HOURS]`.
     | Vacuum of hours: float option
     /// `RESTORE [TABLE] table TO VERSION AS OF n`.

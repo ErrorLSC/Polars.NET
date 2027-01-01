@@ -2443,14 +2443,22 @@ module internal SqlParser =
             if this.IsSymbol "," then this.Fail("ALTER TABLE makes one change", this.Peek.Span, "Run one ALTER TABLE for each.")
             SqlStatement.Alter(table, ifExists, change)
 
-        /// `OPTIMIZE table [WHERE condition]`.
+        /// `OPTIMIZE table [WHERE condition] [ZORDER BY (column, ...)]`.
         member this.Optimize() : SqlStatement =
             this.ExpectWord("OPTIMIZE", "")
             let name = this.Outside "OPTIMIZE"
             let where = this.WhereOf()
-            if this.IsWord "ZORDER" then this.Fail("ZORDER BY is not supported yet", this.Peek.Span, $"OPTIMIZE {SqlNameText.shown name} puts small files together, and leaves the order of the rows open.")
+            let zOrderBy =
+                if not (this.AcceptWord "ZORDER") then []
+                else
+                    this.ExpectWord("BY", "after ZORDER")
+                    // (Spark takes the columns without parentheses too.)
+                    let columns () = this.CommaList(fun () -> this.Identifier "of a column")
+                    let named = if this.IsSymbol "(" then this.Parenthesized columns else columns ()
+                    this.ColumnsOnce named
+                    named
             if this.IsWord "FULL" then this.Fail("OPTIMIZE ... FULL is not supported yet", this.Peek.Span, "It is of clustered tables, which are not optimized here yet.")
-            SqlStatement.Upkeep(name, SqlUpkeep.Optimize where)
+            SqlStatement.Upkeep(name, SqlUpkeep.Optimize(where, zOrderBy))
 
         /// `VACUUM table [RETAIN n HOURS] [DRY RUN]`.
         member this.Vacuum() : SqlStatement =

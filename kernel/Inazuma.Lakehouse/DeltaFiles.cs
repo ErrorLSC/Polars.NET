@@ -17,8 +17,8 @@ namespace Kaminari.Inazuma.Lakehouse;
 /// <param name="partitions">Those it is partitioned by.</param>
 /// <param name="properties">The table's properties.</param>
 /// <param name="isChangeData">Whether they are files of the change data feed, whose rows say what was done with them.</param>
-/// <param name="isWhole">Whether each partition is one file, whatever its size.</param>
-internal sealed class DeltaFiles(TrackingFileSystem files, StructType schema, string[] partitions, IReadOnlyDictionary<string, string> properties, bool isChangeData, bool isWhole = false) : IDisposable
+/// <param name="mostRows">The rows at which a file ends, whatever its size; 0: each partition is one file. Null: a file ends at the size the table aims at.</param>
+internal sealed class DeltaFiles(TrackingFileSystem files, StructType schema, string[] partitions, IReadOnlyDictionary<string, string> properties, bool isChangeData, long? mostRows = null) : IDisposable
 {
     private const string ChangeType = "_change_type";
 
@@ -70,8 +70,8 @@ internal sealed class DeltaFiles(TrackingFileSystem files, StructType schema, st
         int[] keys = [.. partitions.Select(p => names.IndexOf(p))];
         _inFiles = new([.. schema.Fields.Select((f, i) => DataFiles.InFile(rows.FieldsList[i], f)), .. isChangeData ? (Field[])[new(ChangeType, StringViewType.Default, true)] : []], null);
         return new(new DatasetSinkSettings(new TableFileStore(files), new TableFiles(data), keys, [.. keys.Select(static _ => true)],
-            [.. data.Select(f => names.IndexOf(f.Name)), .. isChangeData ? (int[])[names.Length] : []], MaxRowsPerFile: 0,
-            isWhole ? 0 : (long)Math.Min(DataFiles.TargetFileSize(properties), long.MaxValue), DatasetSink<object>.DefaultBudget, Environment.ProcessorCount, SyncOnCommit: false), Describe, PathFor);
+            [.. data.Select(f => names.IndexOf(f.Name)), .. isChangeData ? (int[])[names.Length] : []], MaxRowsPerFile: mostRows ?? 0,
+            mostRows is not null ? 0 : (long)Math.Min(DataFiles.TargetFileSize(properties), long.MaxValue), DatasetSink<object>.DefaultBudget, Environment.ProcessorCount, SyncOnCommit: false), Describe, PathFor);
     }
 
     private Dictionary<string, string?> Describe(PartitionRow? row)

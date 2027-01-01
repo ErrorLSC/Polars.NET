@@ -201,11 +201,25 @@ public sealed partial class SqlCatalog : ITableCatalog
         {
             throw statement.Error(change.Span, e.reason, e.hint?.Value!);
         }
+        SqlUpkeep.Optimize optimize = (SqlUpkeep.Optimize)upkeep;
+        string[] zOrderBy = [.. optimize.zOrderBy.Select(ColumnOf)];
         DeltaWrite write = new(target.Directory, target.Snapshot, null);
-        if (await write.OptimizeAsync(target.Scan, change.Rows?.Value, change.Outside.Value.Condition, static rows => new Query(rows).Execution, async, cancellationToken).ConfigureAwait(false) is { } replaced) return replaced;
+        if (await write.OptimizeAsync(target.Scan, change.Rows?.Value, change.Outside.Value.Condition, zOrderBy, static rows => new Query(rows).Execution, async, cancellationToken).ConfigureAwait(false) is { } replaced) return replaced;
         string[] partitions = [.. target.Snapshot!.PartitionColumns];
-        throw statement.Error(((SqlUpkeep.Optimize)upkeep).where.Value.Span, $"OPTIMIZE takes whole partitions of {change.Name}, and this condition asks its rows",
+        throw statement.Error(optimize.where.Value.Span, $"OPTIMIZE takes whole partitions of {change.Name}, and this condition asks its rows",
             partitions.Length == 0 ? "The table has no partitions: leave the condition out." : $"It is made of the columns the table is partitioned by alone: {string.Join(", ", partitions)}.");
+
+        string ColumnOf(SqlIdentifier column)
+        {
+            try
+            {
+                return DeltaUpkeep.ZOrderColumn(target.Snapshot!, column.Text);
+            }
+            catch (SqlTableUnreadable e)
+            {
+                throw statement.Error(column.Span, e.reason, null!);
+            }
+        }
     }
 
     // Stands for rows that are read once the statement is planned.

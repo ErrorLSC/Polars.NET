@@ -1,3 +1,5 @@
+using System.Globalization;
+using System.Text.Json.Nodes;
 using Kaminari.Samidare.Sql;
 using Kaminari.Seseragi.Lakehouse.Delta;
 using Kaminari.Sql;
@@ -38,6 +40,8 @@ public sealed class LakehouseWriteTests : IDisposable
         Assert.Equal(0, Differing("lake.t", "(" + Rows + ")"));
         Assert.Equal(2, _catalog.Execute("INSERT INTO lake.t " + Rows));
         Assert.Equal([4L], _catalog.Query("SELECT count(*) FROM lake.t").ToList<long>());
+        Assert.Equal(2, _catalog.Execute("OPTIMIZE lake.t ZORDER BY (b, i8, i16, i32, i64, f32, f64, d, s, day, ntz, tz)"));
+        Assert.Equal(0, Differing("lake.t", "(" + Rows + " UNION ALL " + Rows + ")"));
         Assert.Equal("BIGINT", _catalog.Query("DESCRIBE lake.t").ToList<(string, string, string, string?, string?)>()[^1].Item2);
         Assert.Contains("numRecords\\\":2", Log("t", 0));
         Assert.Contains("timestampNtz", Log("t", 0));
@@ -401,7 +405,42 @@ public sealed class LakehouseWriteTests : IDisposable
         SqlException ofRows = Refused("OPTIMIZE lake.t WHERE p = 'a' AND n > 3");
         Assert.Contains("partitioned by alone: p.", ofRows.Suggestion!.Value);
         Assert.Contains("OPTIMIZE is of the tables of a lakehouse", Refused("OPTIMIZE t").Reason);
-        Assert.Contains("ZORDER BY is not supported yet", Refused("OPTIMIZE lake.t ZORDER BY (n)").Reason);
+        Assert.Contains("no column 'm' to Z-order by", Refused("OPTIMIZE lake.t ZORDER BY (n, m)").Reason);
+        Assert.Contains("'p' is a partition column", Refused("OPTIMIZE lake.t ZORDER BY (p)").Reason);
+    }
+
+    /// <summary>Rows are laid out by several columns at once: each file has a part of the values of either, and deleted rows are gone.</summary>
+    [Fact]
+    public void Rows_AreLaidAlongACurve()
+    {
+        const int Side = 32;
+        _catalog.Execute("CREATE TABLE lake.t (x INTEGER, y VARCHAR, l INTEGER[], p VARCHAR) PARTITIONED BY (p) TBLPROPERTIES ('delta.enableDeletionVectors' = 'true')");
+        // (Every file has all there is of x and y.)
+        for (int i = 0; i < 2; i++)
+            _catalog.Execute($"INSERT INTO lake.t SELECT x, 'a longer text ' || lpad(y::VARCHAR, 2, '0'), [x, y], 'a' FROM range({Side}) a(x), range({Side}) b(y) WHERE (x * 7 + y * 3) % 2 = {i} ORDER BY (x * 31 + y * 17) % 97");
+        _catalog.Execute("INSERT INTO lake.t VALUES (1, 'b', NULL, 'b'), (NULL, 'c', [1], 'b'), (0, NULL, [2], 'b')");
+        _catalog.Execute("DELETE FROM lake.t WHERE x IN (5, 25)");
+        long size = Files("t").Where(static f => f.Contains("p=a", StringComparison.Ordinal)).Sum(f => new FileInfo(Path.Combine(_directory, "t", f)).Length);
+        _catalog.Execute("ALTER TABLE lake.t SET TBLPROPERTIES ('delta.targetFileSize' = '" + size / 4 + "')");
+        var rows = All();
+        Assert.Equal(Side * (Side - 2) + 3, rows.Count);
+
+        Assert.Equal(2, _catalog.Execute("OPTIMIZE lake.t WHERE p = 'a' ZORDER BY (X, y)"));
+        Assert.Equal(rows, All());
+        Assert.Contains("\"zOrderBy\":\"[\\\"x\\\",\\\"y\\\"]\"", Log("t", 6).Replace("\\u0022", "\\\""));
+        Assert.Equal((4, 2, 0), (Lines("t", 6, "\"add\""), Lines("t", 6, "\"remove\""), Lines("t", 6, "\"dataChange\":true")));
+        // Of a grid in four files each has a quarter: half the values of one column and half of the other (as many values of x are deleted in either half).
+        (int X, int Y)[] spans = [.. Log("t", 6).Split('\n').Where(static l => l.Contains("\"add\"", StringComparison.Ordinal)).Select(static l => JsonNode.Parse((string)JsonNode.Parse(l)!["add"]!["stats"]!)!)
+            .Select(static s => (Span(s, static v => (int)v), Span(s, static v => int.Parse(((string)v!)[^2..], CultureInfo.InvariantCulture), "y")))];
+        Assert.All(spans, static s => Assert.True(s.X < Side / 2 && s.Y < Side / 2, $"{s}"));
+
+        // Without a condition each partition is written again, by one column too, without parentheses.
+        Assert.Equal(5, _catalog.Execute("OPTIMIZE lake.t ZORDER BY y"));
+        Assert.Equal(rows, All());
+
+        List<(int?, string?, int?, int?, string)> All() => _catalog.Query("SELECT x, y, l[1], l[2], p FROM lake.t ORDER BY p, l[1], l[2]").ToList<(int?, string?, int?, int?, string)>();
+
+        static int Span(JsonNode stats, Func<JsonNode, int> number, string column = "x") => number(stats["maxValues"]![column]!) - number(stats["minValues"]![column]!);
     }
 
     /// <summary>A file is made for so many as go into one of the size the table aims at, and no larger one of all.</summary>

@@ -84,6 +84,20 @@ internal static class DeltaUpkeep
         return (await Vacuum.RunAsync(new LocalFileSystem(directory), table, kept, enforceRetention: true, tells, VacuumMode.Full, null, async, cancellationToken).ConfigureAwait(false)).Files;
     }
 
+    /// <summary>A column an OPTIMIZE lays rows out by, as the table writes its name.</summary>
+    /// <exception cref="SqlTableUnreadable">There is none, or rows are not laid out by it.</exception>
+    public static string ZOrderColumn(Snapshot table, string column)
+    {
+        try
+        {
+            return Compaction.ZOrderColumn(table, column);
+        }
+        catch (DeltaException e)
+        {
+            throw new SqlTableUnreadable(e.Message.TrimEnd('.'), null);
+        }
+    }
+
     // (The log is there and is understood, and has not what was asked for.)
     private static bool IsOfVersion(DeltaException e) => e.GetType() == typeof(DeltaException) && e.InnerException is null;
 
