@@ -2018,10 +2018,23 @@ module internal SqlParser =
             | [ name ] -> name
             | parts ->
                 let shown = parts |> List.map _.Text |> String.concat "."
-                this.Fail($"The name {shown} has {parts.Length} parts, and a table of this catalog has one", { parts.Head.Span with Length = (List.last parts).Span.End - parts.Head.Span.Start }, $"Write {(List.last parts).Text}, or another name without a dot. Of a table in a lakehouse CREATE TABLE, INSERT INTO, UPDATE, DELETE, MERGE INTO, TRUNCATE and queries are understood.")
+                this.Fail($"The name {shown} has {parts.Length} parts, and a table of this catalog has one", { parts.Head.Span with Length = (List.last parts).Span.End - parts.Head.Span.Start }, $"Write {(List.last parts).Text}, or another name without a dot. Of a table in a lakehouse CREATE TABLE, ALTER TABLE, INSERT INTO, UPDATE, DELETE, MERGE INTO, TRUNCATE and queries are understood.")
 
         /// A table's name that may be one in an added catalog.
         member this.OwnedOrOutside(where: string) : SqlName = this.Name where
+
+        /// `'delta.appendOnly'`.
+        member this.PropertyName() : SqlIdentifier =
+            let key = this.CopyValue "A property's name"
+            { Text = key.Text; Quoted = true; Span = key.Span }
+
+        /// `('key' = 'value', ...)`, behind TBLPROPERTIES.
+        member this.Properties() : (SqlIdentifier * string) list =
+            this.Parenthesized(fun () ->
+                this.CommaList(fun () ->
+                    let key = this.PropertyName()
+                    if not (this.AcceptSymbol "=") then this.Expected("'=' and a value", "after the property's name")
+                    key, (this.CopyValue "A property").Text))
 
         /// `[USING DELTA] [PARTITIONED BY (a, b)] [TBLPROPERTIES ('key' = 'value', ...)]`, behind the name and the columns of a table in an added catalog.
         member this.TableOptions(name: SqlName) : SqlTableOptions =
@@ -2039,12 +2052,7 @@ module internal SqlParser =
                     if partitions.IsEmpty then this.Expected("'(' and the columns", "after PARTITIONED BY")
                 elif this.IsWord "TBLPROPERTIES" && properties.IsEmpty then
                     this.Advance() |> ignore
-                    properties <-
-                        this.Parenthesized(fun () ->
-                            this.CommaList(fun () ->
-                                let key = this.CopyValue "A property's name"
-                                if not (this.AcceptSymbol "=") then this.Expected("'=' and a value", "after the property's name")
-                                ({ Text = key.Text; Quoted = true; Span = key.Span }: SqlIdentifier), (this.CopyValue "A property").Text))
+                    properties <- this.Properties()
                 else go <- false
             if name.Tail.IsEmpty && not (partitions.IsEmpty && properties.IsEmpty) then
                 this.Fail("PARTITIONED BY and TBLPROPERTIES are of tables in a lakehouse", start, $"{name.Head.Text} is held in memory: leave them out, or name a table of a lakehouse that was added, lake.{name.Head.Text}.")
@@ -2296,7 +2304,7 @@ module internal SqlParser =
             if this.IsWord "VIEW" then this.Fail("A view is not altered", this.Peek.Span, "CREATE OR REPLACE VIEW v AS SELECT ... gives it another query.")
             this.ExpectWord("TABLE", "after ALTER")
             let ifExists = this.AcceptIfExists false
-            let table = this.Owned "of the table"
+            let table = this.OwnedOrOutside "of the table"
             let column () =
                 this.AcceptWord "COLUMN" |> ignore
                 this.Identifier "of a column"
@@ -2334,7 +2342,14 @@ module internal SqlParser =
                             SqlAlteration.NotNull(name, isSet)
                         elif this.AcceptWord "DEFAULT" then SqlAlteration.Default(name, (if isSet then Some(this.Expression()) else None))
                         else this.Expected("NOT NULL or DEFAULT", "after SET or DROP")
-                else this.Expected("ADD, DROP, RENAME or ALTER", "after ALTER TABLE and the table")
+                elif this.AcceptWord "SET" then
+                    this.ExpectWord("TBLPROPERTIES", "after ALTER TABLE, the table and SET")
+                    SqlAlteration.SetProperties(this.Properties())
+                elif this.AcceptWord "UNSET" then
+                    this.ExpectWord("TBLPROPERTIES", "after UNSET")
+                    let ifExists = this.AcceptIfExists false
+                    SqlAlteration.UnsetProperties(this.Parenthesized(fun () -> this.CommaList this.PropertyName), ifExists)
+                else this.Expected("ADD, DROP, RENAME, ALTER, SET or UNSET", "after ALTER TABLE and the table")
             if this.IsSymbol "," then this.Fail("ALTER TABLE makes one change", this.Peek.Span, "Run one ALTER TABLE for each.")
             SqlStatement.Alter(table, ifExists, change)
 

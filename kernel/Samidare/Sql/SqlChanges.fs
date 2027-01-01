@@ -13,6 +13,19 @@ type internal SqlCounted =
     /// The rows that are no longer there. Of a table in an added catalog: all there are, each taken away.
     | Removed = 3
 
+/// What ALTER TABLE changes of a table of an added catalog: none of its rows is written again. Columns by their names there.
+[<RequireQualifiedAccess; NoEquality; NoComparison>]
+type internal SqlOutsideAlteration =
+    | AddColumn of name: string * LogicalType
+    | DropColumn of name: string
+    | RenameColumn of name: string * after: string
+    | ColumnType of name: string * LogicalType
+    | DropNotNull of name: string
+    /// The default as the table keeps it; None: it has none any more.
+    | Default of name: string * text: string option
+    | SetProperties of (SqlIdentifier * string) list
+    | UnsetProperties of SqlIdentifier list * ifExists: bool
+
 /// What a statement does to a table of an added catalog, which writes it.
 [<NoEquality; NoComparison>]
 type internal SqlOutsideChange =
@@ -25,7 +38,9 @@ type internal SqlOutsideChange =
       /// The table's columns that the statement gives no value for; of an UPDATE those alone that follow from the others.
       Left: string list
       /// What an UPDATE or a DELETE says of the rows it takes, and a MERGE of those that meet, as it is written.
-      Condition: string }
+      Condition: string
+      /// What an ALTER TABLE changes, and nothing else of this is said then.
+      Alteration: SqlOutsideAlteration option }
 
 /// A table as a statement leaves it.
 [<NoEquality; NoComparison>]
@@ -177,6 +192,7 @@ module internal SqlChanges =
             fail text refused.Span $"The DEFAULT of {name.Text} is a value worked out without a row: {refused.Reason}" "It is made of values and functions: 0, 'open', now()."
 
     let private writtenIn (text: string) (e: SqlExpr) = text.Substring(e.Span.Start, e.Span.Length)
+    let private writtenType (text: string) (t: SqlTypeName) = text.Substring(t.Span.Start, t.Span.Length)
 
     let private defined (reading: SqlReading) text (c: SqlColumnDefinition) : SqlTableColumn =
         let t = SqlDefinedFunctions.typeNamed text c.Type
@@ -249,7 +265,7 @@ module internal SqlChanges =
                 if target.Within.IsEmpty then None
                 else
                     let left = columns |> List.filter (fun c -> taken |> List.forall (fun given -> given.Name <> c.Name)) |> List.map _.Name
-                    Some { Target = reading.Target.Value; Creates = false; Replaces = false; Options = { PartitionedBy = []; Properties = [] }; Left = left; Condition = "" }
+                    Some { Target = reading.Target.Value; Creates = false; Replaces = false; Options = { PartitionedBy = []; Properties = [] }; Left = left; Condition = ""; Alteration = None }
             { Name = table; Columns = columns; Rows = Some rows; Appends = true; Counted = SqlCounted.Written; Span = target.Table.Span; Outside = outside }
         let columnNames (span: SqlSpan) = columns |> List.map (fun c -> quoted span c.Name)
         let query = behind target query
@@ -348,7 +364,8 @@ module internal SqlChanges =
         let outside =
             { Target = table; Creates = false; Replaces = false; Options = { PartitionedBy = []; Properties = [] }
               Left = (if set.IsSome then columns |> List.filter (fun c -> c.Generated && not (values.ContainsKey c.Name)) |> List.map _.Name else [])
-              Condition = (match where with Some condition -> writtenIn text condition | None -> "true") }
+              Condition = (match where with Some condition -> writtenIn text condition | None -> "true")
+              Alteration = None }
         { Name = table.Name; Columns = columns; Rows = rows; Appends = false; Counted = (if set.IsSome then SqlCounted.Marked else SqlCounted.Removed); Span = span; Outside = Some outside }
 
     /// The condition by which a query of changeOutside takes rows of its table, over that table's columns; None: it hangs on more than one row's values, or is another each time it is asked.
@@ -403,6 +420,8 @@ module internal SqlChanges =
             | Some other when other.Name <> c.Name -> fail text after.Span $"The table {table} has a column {other.Name}" "Rename or drop that one first."
             | _ -> replaced c ({ c with Name = after.Text }, column span [ c.Name ])
         | SqlAlteration.RenameTable _ -> failwith "[Samidare Bug] A new name changes no rows."
+        | SqlAlteration.SetProperties _
+        | SqlAlteration.UnsetProperties _ -> fail text span "Properties are of tables in a lakehouse" $"{table} is held in memory, and has none."
         | SqlAlteration.ColumnType(written, typeName, by) ->
             let c = find written
             let changed = { c with Type = SqlDefinedFunctions.typeNamed text typeName }
@@ -444,6 +463,59 @@ module internal SqlChanges =
         | Some _, SqlExisting.Replaced -> true
         | Some _, SqlExisting.Fails ->
             fail text span $"There is a table {target.Name}" "CREATE OR REPLACE TABLE puts this one in its place, for all who read it (its versions stay readable until they are vacuumed); CREATE TABLE IF NOT EXISTS leaves it."
+
+    let private alterOutside (reading: SqlReading) text (name: SqlName) (alteration: SqlAlteration) : SqlChange option =
+        let target, columns = lookedUp reading
+        let table = target.Name
+        let find = columnOf text table columns
+        let change (span: SqlSpan) what =
+            Some
+                { Name = table; Columns = columns; Rows = None; Appends = false; Counted = SqlCounted.Nothing; Span = span
+                  Outside = Some { Target = target; Creates = false; Replaces = false; Options = { PartitionedBy = []; Properties = [] }; Left = []; Condition = ""; Alteration = Some what } }
+        match alteration with
+        | SqlAlteration.AddColumn(written, ifNotExists) ->
+            match tryColumn columns written.Name with
+            | Some _ when ifNotExists -> None
+            | Some _ -> fail text written.Name.Span $"The table {table} has a column {written.Name.Text}" "ADD COLUMN IF NOT EXISTS leaves it."
+            | None ->
+                let c = written.Name.Text
+                if written.NotNull then
+                    fail text written.Name.Span $"A column that is added to {table} has no values in the rows there are, and cannot be NOT NULL" "Leave NOT NULL out. A table made anew may have it: CREATE OR REPLACE TABLE."
+                match written.Default with
+                | Some value ->
+                    fail text value.Span $"The rows there are in {table} would not get the DEFAULT: a column that is added is NULL in them"
+                        $"Say so in steps: ALTER TABLE {table} ADD COLUMN {c} {writtenType text written.Type}; ALTER TABLE {table} ALTER COLUMN {c} SET DEFAULT {writtenIn text value}; and for the rows there are UPDATE {table} SET {c} = DEFAULT."
+                | None -> change written.Name.Span (SqlOutsideAlteration.AddColumn(c, SqlDefinedFunctions.typeNamed text written.Type))
+        | SqlAlteration.DropColumn(written, ifExists) ->
+            match tryColumn columns written with
+            | None when ifExists -> None
+            | _ -> change written.Span (SqlOutsideAlteration.DropColumn (find written).Name)
+        | SqlAlteration.RenameColumn(before, after) ->
+            let c = find before
+            match tryColumn columns after with
+            | Some other when other.Name <> c.Name -> fail text after.Span $"The table {table} has a column {other.Name}" "Rename or drop that one first."
+            | Some other when other.Name = after.Text -> None
+            | Some _ -> fail text after.Span $"{c.Name} and {after.Text} are one name to those who read {table}: case does not tell names apart there" "Rename it in two steps, by way of another name."
+            | None -> change before.Span (SqlOutsideAlteration.RenameColumn(c.Name, after.Text))
+        | SqlAlteration.RenameTable after ->
+            fail text after.Span $"The name of {table} is that of its directory, and others read it there" "To have it under another name, CREATE TABLE ... AS SELECT copies it."
+        | SqlAlteration.ColumnType(written, typeName, by) ->
+            let c = find written
+            match by with
+            | Some value ->
+                fail text value.Span $"The rows of {table} are not written again by ALTER TABLE" $"UPDATE {table} SET {c.Name} = ... does that, or a column of another type: ADD COLUMN, UPDATE, DROP COLUMN."
+            | None -> change written.Span (SqlOutsideAlteration.ColumnType(c.Name, SqlDefinedFunctions.typeNamed text typeName))
+        | SqlAlteration.NotNull(written, isSet) ->
+            let c = find written
+            if isSet then
+                fail text written.Span $"A column of a table in a lakehouse is NOT NULL from its first version on, or not at all" $"Look for rows without a value: SELECT count(*) FROM {table} WHERE {c.Name} IS NULL. CREATE OR REPLACE TABLE may declare it."
+            if c.NotNull then change written.Span (SqlOutsideAlteration.DropNotNull c.Name) else None
+        | SqlAlteration.Default(written, value) ->
+            let c = find written
+            value |> Option.iter (fun value -> defaultValue reading text written c.Type value |> ignore)
+            change written.Span (SqlOutsideAlteration.Default(c.Name, value |> Option.map (sparkText text)))
+        | SqlAlteration.SetProperties properties -> change (SqlNameText.span name) (SqlOutsideAlteration.SetProperties properties)
+        | SqlAlteration.UnsetProperties(names, ifExists) -> change (SqlNameText.span name) (SqlOutsideAlteration.UnsetProperties(names, ifExists))
 
     let private createAs (reading: SqlReading) text reads (q: SqlNamedQuery) (withData: bool) : SqlChange =
         let rows = reading.Plan(text, renamed q, reads)
@@ -572,7 +644,7 @@ module internal SqlChanges =
                 let given = clauses |> List.choose (fun (_, _, values) -> values |> Option.map snd) |> Set.unionMany
                 Some
                     { Target = reading.Target.Value; Creates = false; Replaces = false; Options = { PartitionedBy = []; Properties = [] }
-                      Left = following |> List.filter (given.Contains >> not); Condition = writtenIn text merge.On }
+                      Left = following |> List.filter (given.Contains >> not); Condition = writtenIn text merge.On; Alteration = None }
         { Name = table; Columns = columns; Rows = Some(reading.Plan(text, behind merge.Target (queryOf span all), reads)); Appends = false; Counted = SqlCounted.Marked; Span = span; Outside = outside }
 
     /// What a statement other than COPY and MERGE makes of a table; None: what it changes is changed already, or there is nothing to do.
@@ -602,14 +674,14 @@ module internal SqlChanges =
             if not (canMakeOutside text span target existing) then None
             else
                 let columns = written |> List.map (fun c -> { defined reading text c with DefaultText = c.Default |> Option.map (sparkText text) })
-                let outside = { Target = target; Creates = true; Replaces = (existing = SqlExisting.Replaced); Options = options; Left = []; Condition = "" }
+                let outside = { Target = target; Creates = true; Replaces = (existing = SqlExisting.Replaced); Options = options; Left = []; Condition = ""; Alteration = None }
                 Some { Name = target.Name; Columns = columns; Rows = None; Appends = false; Counted = SqlCounted.Nothing; Span = span; Outside = Some outside }
         | SqlStatement.CreateTableAs({ Within = _ :: _ } as q, withData) ->
             let target = reading.Target.Value
             let span = SqlNameText.span (q.Within @ [ q.Name ])
             if not (canMakeOutside text span target q.Existing) then None
             else
-                let outside = { Target = target; Creates = true; Replaces = (q.Existing = SqlExisting.Replaced); Options = q.Options; Left = []; Condition = "" }
+                let outside = { Target = target; Creates = true; Replaces = (q.Existing = SqlExisting.Replaced); Options = q.Options; Left = []; Condition = ""; Alteration = None }
                 Some { createAs reading text reads q withData with Name = target.Name; Span = span; Outside = Some outside }
         | SqlStatement.CreateTable(name, existing, written, _) ->
             let name = name.Head
@@ -631,8 +703,11 @@ module internal SqlChanges =
         | SqlStatement.Delete({ Within = _ :: _ } as target, where) -> Some(changeOutside reading text reads target None where)
         | SqlStatement.Update(target, set, where) -> Some(update reading text reads target set where)
         | SqlStatement.Delete(target, where) -> Some(delete reading text reads target where)
-        | SqlStatement.Alter(name, ifExists, _) when ifExists && (catalog.Find name).IsEmpty -> None
-        | SqlStatement.Alter(name, _, SqlAlteration.RenameTable after) ->
+        | SqlStatement.Alter(_ :: _ :: _ as name, _, alteration) ->
+            // (None of this name, where the statement says IF EXISTS.)
+            if reading.Target.Value.Columns.IsNone then None else alterOutside reading text name alteration
+        | SqlStatement.Alter([ name ], ifExists, _) when ifExists && (catalog.Find name).IsEmpty -> None
+        | SqlStatement.Alter([ name ], _, SqlAlteration.RenameTable after) ->
             let table, columns, source = made catalog text name
             match catalog.Find { after with Quoted = false } with
             | (_, SqlTable.Catalog _) :: _ -> isCatalog text after
@@ -641,7 +716,7 @@ module internal SqlChanges =
                 catalog.Unregister table |> ignore
                 catalog.Put(after.Text, SqlTable.Made(columns, source))
                 None
-        | SqlStatement.Alter(name, _, alteration) -> alter reading text reads name alteration
+        | SqlStatement.Alter(name, _, alteration) -> alter reading text reads name.Head alteration
         | SqlStatement.Copy _
         | SqlStatement.Merge _
         | SqlStatement.Query _

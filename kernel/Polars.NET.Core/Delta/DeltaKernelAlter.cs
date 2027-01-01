@@ -102,7 +102,7 @@ internal static partial class DeltaKernelAlter
         ArgumentException.ThrowIfNullOrEmpty(column);
         ArgumentException.ThrowIfNullOrEmpty(newName);
         return (await RunAsync(tablePath, cloud, async (table, a, ct) => await AlterTable.RenameColumnAsync(table.FileSystem, table.Snapshot, column, newName, null, a, ct,
-            path => DeltaConstraintCheck.RefuseDependents(table.Snapshot, path)).ConfigureAwait(false), async, cancellationToken).ConfigureAwait(false))!.Value;
+            path => TableExpressions.RefuseDependents(table.Snapshot, path)).ConfigureAwait(false), async, cancellationToken).ConfigureAwait(false))!.Value;
     }
 
     /// <summary>
@@ -117,7 +117,7 @@ internal static partial class DeltaKernelAlter
     {
         ArgumentNullException.ThrowIfNull(columns);
         return await RunAsync(tablePath, cloud, (table, a, ct) => AlterTable.DropColumnsAsync(table.FileSystem, table.Snapshot, columns, ifExists, null, a, ct,
-            path => DeltaConstraintCheck.RefuseDependents(table.Snapshot, path)), async, cancellationToken).ConfigureAwait(false);
+            path => TableExpressions.RefuseDependents(table.Snapshot, path)), async, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -134,7 +134,7 @@ internal static partial class DeltaKernelAlter
         ArgumentNullException.ThrowIfNull(type);
         Kaminari.Seseragi.Lakehouse.Delta.Schema.DeltaType deltaType = DeltaKernelWrite.DeltaTypeOf(type, column);
         return await RunAsync(tablePath, cloud, (table, a, ct) => AlterTable.ChangeColumnTypeAsync(table.FileSystem, table.Snapshot, column, deltaType, null, a, ct,
-            path => DeltaConstraintCheck.RefuseDependents(table.Snapshot, path)), async, cancellationToken).ConfigureAwait(false);
+            path => TableExpressions.RefuseDependents(table.Snapshot, path)), async, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>Lets a column hold nulls (Spark's <c>ALTER COLUMN … DROP NOT NULL</c>); returns the version committed.</summary>

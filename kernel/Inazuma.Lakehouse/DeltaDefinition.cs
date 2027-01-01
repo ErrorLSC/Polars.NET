@@ -45,7 +45,7 @@ internal sealed class DeltaDefinition
             Metadata = c.DefaultText?.Value is { } text ? new Dictionary<string, string> { [Constraints.CurrentDefaultKey] = text } : EmptyMap.Instance,
         })];
         bool isMapped = TableFeatures.ColumnMappingModeOf(properties) != ColumnMappingMode.None;
-        if (!isMapped && fields.FirstOrDefault(static f => f.Name.AsSpan().ContainsAny(" ,;{}()\n\t=")) is { } odd)
+        if (!isMapped && fields.FirstOrDefault(static f => IsOdd(f.Name)) is { } odd)
             throw new DeltaException($"The column '{odd.Name}' has a character in its name that Parquet files of other engines do not take (a space, or one of ,;{{}}()=). Give it another: SELECT ... AS total. Or let the files name the columns otherwise: TBLPROPERTIES ('delta.columnMapping.mode' = 'name').");
         if (fields.GroupBy(static f => f.Name, StringComparer.OrdinalIgnoreCase).FirstOrDefault(static g => g.Count() > 1) is { } twice)
             throw new DeltaException($"Two columns are named '{twice.Key}' (case does not tell names apart): give one of them another name.");
@@ -68,6 +68,9 @@ internal sealed class DeltaDefinition
         }
         return new(metadata, schema, protocol, replaces);
     }
+
+    /// <summary>Whether a name has a character that not all engines take in a Parquet file.</summary>
+    public static bool IsOdd(string column) => column.AsSpan().ContainsAny(" ,;{}()\n\t=");
 
     /// <summary>The transaction that makes the table, or puts it in the place of the one there is, whose files it takes away.</summary>
     public Transaction Begin(IWritableFileSystem fileSystem, Snapshot? replaced, bool hasRows)

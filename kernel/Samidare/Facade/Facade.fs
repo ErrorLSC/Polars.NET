@@ -785,6 +785,8 @@ type internal SqlStatementText(text: string, statement: Kaminari.Samidare.Sql.Sq
             | Kaminari.Samidare.Sql.SqlStatement.Explain(explained, _) -> creates explained
             | _ -> false
         creates statement
+    /// Whether it is an ALTER TABLE that does nothing where there is no such table.
+    member _.AltersIfExists = (match statement with Kaminari.Samidare.Sql.SqlStatement.Alter(_, ifExists, _) -> ifExists | _ -> false)
     /// What is wrong at a place of the text, with a suggestion or null.
     member _.Error(span: Kaminari.Samidare.Sql.SqlSpan, reason: string, suggestion: string) = Kaminari.Samidare.Sql.SqlException(reason, text, span, Option.ofObj suggestion)
 

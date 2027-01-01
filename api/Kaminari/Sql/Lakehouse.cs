@@ -26,7 +26,7 @@ public sealed class Lakehouse : ITableCatalog
     /// <summary>The Delta tables in a directory of this machine: <c>lake.sales</c> is the one in <c>sales</c>, <c>lake.gold.sales</c> the one in <c>gold/sales</c>; no deeper. Names are found in any case, where only one is meant.</summary>
     /// <param name="directory">The directory. Nothing in it is read before a table is asked for.</param>
     /// <param name="canWrite">
-    /// Whether the text of a statement may make and change tables in it: <c>CREATE TABLE lake.daily (...) PARTITIONED BY (day)</c>, <c>CREATE TABLE lake.daily AS SELECT ...</c>, <c>INSERT INTO lake.daily</c>, <c>UPDATE</c>, <c>DELETE</c>, <c>TRUNCATE</c> and <c>MERGE INTO</c>.
+    /// Whether the text of a statement may make and change tables in it: <c>CREATE TABLE lake.daily (...) PARTITIONED BY (day)</c>, <c>CREATE TABLE lake.daily AS SELECT ...</c>, <c>INSERT INTO lake.daily</c>, <c>UPDATE</c>, <c>DELETE</c>, <c>TRUNCATE</c>, <c>MERGE INTO</c> and <c>ALTER TABLE</c>.
     /// Each statement is one version of the table, there whole or not at all, for all who read the directory. False unless said: whoever writes the text then only reads.
     /// </param>
     /// <exception cref="NotSupportedException">It is the address of an object store.</exception>
@@ -73,16 +73,17 @@ public sealed class Lakehouse : ITableCatalog
     /// <summary>The table that a statement makes or changes, as it is now.</summary>
     /// <param name="name">Its name, the lakehouse's first.</param>
     /// <param name="creates">Whether the statement makes it: there need be none.</param>
+    /// <param name="mayBeMissing">Whether nothing is done where there is none.</param>
     /// <param name="async">Whether the log is waited for without a thread.</param>
     /// <param name="cancellationToken">Ends it.</param>
     /// <exception cref="SqlTableUnreadable">It cannot be changed, or is not there.</exception>
-    internal async ValueTask<SqlOutsideTarget> TargetAsync(FSharpList<SqlIdentifier> name, bool creates, bool async, CancellationToken cancellationToken)
+    internal async ValueTask<SqlOutsideTarget> TargetAsync(FSharpList<SqlIdentifier> name, bool creates, bool mayBeMissing, bool async, CancellationToken cancellationToken)
     {
         string shown = SqlNameText.shown(name);
         if (!_canWrite)
             throw Unreadable($"{name.Head.Text} was added to be read alone", $"The program says otherwise, where whoever writes the text may change the tables for all who read them: catalog.Add(\"{name.Head.Text}\", Lakehouse.Delta(directory, canWrite: true)).");
         string? directory = DirectoryOf(name, isNew: creates);
-        if (directory is null) throw Unknown(name);
+        if (directory is null) return mayBeMissing ? Missing() : throw Unknown(name);
         ILogicalTableSource known = MissingTable.Instance;
         if (Directory.Exists(directory))
         {
@@ -94,11 +95,13 @@ public sealed class Lakehouse : ITableCatalog
             DeltaTarget target = new(directory, found.Snapshot);
             return new(shown, FSharpOption<FSharpList<SqlTableColumn>>.Some(creates ? ListModule.Empty<SqlTableColumn>() : ListModule.OfArray(target.Columns())), () => target.Rows(shown), target);
         }
-        if (!creates) throw Unknown(name);
+        if (!creates) return mayBeMissing ? Missing() : throw Unknown(name);
         if (Directory.Exists(directory) && Directory.EnumerateFileSystemEntries(directory).Any())
             throw Unreadable($"There is a directory {shown} with files in it, and no Delta table", "A table is made in a directory of its own: give it another name, or move the files away.");
         if (name.Length == 3 && DeltaDirectory.IsTable(Path.GetDirectoryName(directory)!)) throw Unreadable($"{name.Head.Text}.{name.Tail.Head.Text} is a table, no folder of tables", "Give the folder another name.");
         return new(shown, null, null, new DeltaTarget(directory, null));
+
+        SqlOutsideTarget Missing() => new(shown, null, null, null);
     }
 
     // (Within a run the tables it reads are looked up by it, but one not known of is looked for here: what asks for the columns alone looks nothing up.)

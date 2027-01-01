@@ -569,6 +569,10 @@ type internal SqlAlteration =
     | NotNull of SqlIdentifier * isSet: bool
     /// None: DROP DEFAULT.
     | Default of SqlIdentifier * SqlExpr option
+    /// `SET TBLPROPERTIES ('key' = 'value', ...)`.
+    | SetProperties of (SqlIdentifier * string) list
+    /// `UNSET TBLPROPERTIES [IF EXISTS] ('key', ...)`.
+    | UnsetProperties of SqlIdentifier list * ifExists: bool
 
 /// What a text says: what gives rows (a query, and what tells of tables and plans), and what is run.
 [<RequireQualifiedAccess>]
@@ -594,7 +598,7 @@ type internal SqlStatement =
     /// DELETE, and TRUNCATE, which has no condition.
     | Delete of SqlTarget * where: SqlExpr option
     | Merge of SqlMerge
-    | Alter of table: SqlIdentifier * ifExists: bool * SqlAlteration
+    | Alter of table: SqlName * ifExists: bool * SqlAlteration
 
     /// The table it makes or changes, where that is in an added catalog.
     member this.Outside : SqlName option =
@@ -605,6 +609,7 @@ type internal SqlStatement =
         | Update({ Within = _ :: _ } as target, _, _)
         | Delete({ Within = _ :: _ } as target, _) -> Some(target.Within @ [ target.Table ])
         | Merge { Target = { Within = _ :: _ } as target } -> Some(target.Within @ [ target.Table ])
+        | Alter(_ :: _ :: _ as name, _, _) -> Some name
         | Explain(explained, _) -> explained.Outside
         | _ -> None
 

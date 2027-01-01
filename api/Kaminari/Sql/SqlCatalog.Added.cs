@@ -110,7 +110,7 @@ public sealed partial class SqlCatalog : ITableCatalog
         {
             return FSharpOption<SqlOutsideTarget>.Some(_tables.CatalogOf(name.Head)?.Value switch
             {
-                Lakehouse lakehouse => await lakehouse.TargetAsync(name, statement.Creates, async, cancellationToken).ConfigureAwait(false),
+                Lakehouse lakehouse => await lakehouse.TargetAsync(name, statement.Creates, statement.AltersIfExists, async, cancellationToken).ConfigureAwait(false),
                 null => throw statement.Error(SqlNameText.span(name), $"Unknown catalog {name.Head.Text}", $"A table of this catalog has a name of one part. The program adds a lakehouse: catalog.Add(\"{name.Head.Text}\", Lakehouse.Delta(directory, canWrite: true))."),
                 _ => throw statement.Error(SqlNameText.span(name), $"{name.Head.Text} is another catalog, whose tables are read here, not changed", "They are changed by statements of its own."),
             });
@@ -132,6 +132,18 @@ public sealed partial class SqlCatalog : ITableCatalog
         if (change is null) return 0;
         SqlOutsideChange outside = change.Outside.Value;
         DeltaTarget target = (DeltaTarget)outside.Target.Handle;
+        if (outside.Alteration?.Value is { } alteration)
+        {
+            try
+            {
+                await DeltaAlteration.RunAsync(target, change.Name, alteration, async, cancellationToken).ConfigureAwait(false);
+                return 0;
+            }
+            catch (SqlTableUnreadable e)
+            {
+                throw statement.Error(change.Span, e.reason, e.hint?.Value!);
+            }
+        }
         DeltaDefinition? definition = !outside.Creates ? null
             : DeltaDefinition.Of(change.Columns, [.. outside.Options.PartitionedBy.Select(static p => p.Text)], Properties(statement, outside.Options), target.Snapshot, outside.Replaces);
         DeltaWrite write = new(target.Directory, target.Snapshot, definition);

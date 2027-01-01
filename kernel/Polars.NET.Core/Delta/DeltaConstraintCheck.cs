@@ -62,42 +62,6 @@ internal static class DeltaConstraintCheck
             e => new DeltaException($"The CHECK constraint '{name}' ({expression}) cannot be added: {e.Reason}", e));
     }
 
-    /// <summary>
-    /// Refuses changing (dropping, renaming, retyping) the column at <paramref name="path"/> when a CHECK constraint or a
-    /// generated column reads it, a field inside it or the column holding it, with Spark's messages
-    /// (checkDependentExpressions). An expression this kernel cannot bind refuses the change too: whether it reads the
-    /// column is unknown.
-    /// </summary>
-    /// <exception cref="DeltaException">An expression depends on the column.</exception>
-    public static void RefuseDependents(Snapshot snapshot, IReadOnlyList<string> path)
-    {
-        DeltaStructType schema = snapshot.Schema;
-        (string, LogicalType)[] columns = TableExpressions.Columns(schema);
-        string column = string.Join('.', path);
-        string[] constraints = [.. snapshot.Metadata.Configuration
-            .Where(p => p.Key.StartsWith(Constraints.ConfigurationPrefix, StringComparison.OrdinalIgnoreCase) && Reads(p.Value, SparkExpressionUse.Check))
-            .Select(p => $"{p.Key} -> {p.Value}")];
-        if (constraints.Length > 0)
-            throw new DeltaException(
-                $"Cannot alter column {column} because this column is referenced by the following check constraint(s):\n{string.Join('\n', constraints)}");
-        string[] generated = [.. Constraints.GeneratedColumns(schema)
-            .Where(g => Reads(g.Expression, SparkExpressionUse.Generated))
-            .Select(g => $"{g.Column} -> {g.Expression}")];
-        if (generated.Length > 0)
-            throw new DeltaException(
-                $"Cannot alter column {column} because this column is referenced by the following generated column(s):\n{string.Join('\n', generated)}");
-
-        // As Spark: the change touches an expression when one path is a prefix of the other (names in any case).
-        bool Reads(string expression, SparkExpressionUse use)
-        {
-            BoundSparkExpression bound = TableExpressions.Bind(expression, columns, use, DateTimeOffset.UtcNow, e => new DeltaException(
-                $"Cannot alter column {column}: this kernel cannot read the expression {expression} ({e.Reason}), so whether it reads the "
-                + "column is unknown; drop the constraint or generated column first.", e));
-            return TableExpressions.ReadPaths(bound.Expr).Any(read =>
-                read.Split('.').Zip(path).All(p => string.Equals(p.First, p.Second, StringComparison.OrdinalIgnoreCase)));
-        }
-    }
-
     /// <summary>A bound expression's value over the row, cast to the column's type (a value that does not fit is null).</summary>
     internal static ExprHandle ColumnValue(ScalarExpr expr, DeltaType type)
     {

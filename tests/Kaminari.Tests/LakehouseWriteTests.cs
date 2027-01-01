@@ -217,6 +217,87 @@ public sealed class LakehouseWriteTests : IDisposable
         Assert.StartsWith("Merge into lake.t", _catalog.Query("EXPLAIN " + Twice + "WHEN MATCHED THEN DELETE").ToList<string>()[0]);
     }
 
+    /// <summary>A table whose columns change is read by all of its files, old and new ones, and written on; what it has to allow first is told with the statement that does.</summary>
+    [Fact]
+    public void Columns_AreAltered()
+    {
+        Six("");
+        int files = Files("t").Length;
+        Assert.Equal(0, _catalog.Execute("ALTER TABLE lake.T ADD COLUMN note VARCHAR"));
+        Assert.Equal(0, _catalog.Execute("ALTER TABLE lake.t ADD COLUMN IF NOT EXISTS Note INTEGER"));
+        _catalog.Execute("ALTER TABLE lake.t ALTER COLUMN note SET DEFAULT 'new'");
+        _catalog.Execute("INSERT INTO lake.t (id, n, p) VALUES (7, 2147483647, 'a')");
+        Assert.Equal([(6, null), (7, "new")], _catalog.Query("SELECT id, note FROM lake.t WHERE id > 5 ORDER BY id").ToList<(int, string?)>());
+
+        // (Each refusal names what makes it possible.)
+        Allowed("ALTER TABLE lake.t RENAME COLUMN n TO \"a number\"", "columnMapping.mode");
+        Allowed("ALTER TABLE lake.t ALTER COLUMN \"a number\" TYPE BIGINT", "enableTypeWidening");
+        _catalog.Execute("ALTER TABLE lake.t RENAME COLUMN p TO part");
+        Assert.Equal(files + 1, Files("t").Count(static f => f.StartsWith("p=", StringComparison.Ordinal)));
+        Assert.Equal(1, _catalog.Execute("UPDATE lake.t SET \"a number\" = \"a number\" + 1 WHERE id = 7 AND part = 'a'"));
+        Assert.Equal([(6, 60L), (7, 2147483648L)], _catalog.Query("SELECT id, \"a number\" FROM lake.t WHERE id > 5 ORDER BY id").ToList<(int, long)>());
+
+        _catalog.Execute("ALTER TABLE lake.t DROP COLUMN note");
+        _catalog.Execute("ALTER TABLE lake.t DROP COLUMN IF EXISTS note");
+        _catalog.Execute("ALTER TABLE lake.t ADD COLUMN note VARCHAR");
+        // (A column of the name of one that was dropped is another.)
+        Assert.Equal([7L], _catalog.Query("SELECT count(*) FROM lake.t WHERE note IS NULL").ToList<long>());
+        Assert.Equal(["id INTEGER", "a number BIGINT", "part VARCHAR", "note VARCHAR"], _catalog.Query("DESCRIBE lake.t").ToList<(string, string, string, string?)>().Select(static c => c.Item1 + " " + c.Item2));
+        Assert.Equal(6, Query.ScanDelta(Path.Combine(_directory, "t"), new() { Version = 2 }).ToList<(int, int?, string?)>().Count);
+        Assert.Contains("RENAME COLUMN", Log("t", 7));
+
+        void Allowed(string sql, string property)
+        {
+            SqlException refused = Refused(sql);
+            Assert.Contains(property, refused.Suggestion!.Value);
+            _catalog.Execute(refused.Suggestion.Value[..(refused.Suggestion.Value.IndexOf(')') + 1)]);
+            Assert.Equal(0, _catalog.Execute(sql));
+        }
+    }
+
+    [Fact]
+    public void RulesAndProperties_AreAltered()
+    {
+        _catalog.Execute("CREATE TABLE lake.t (id BIGINT NOT NULL, qty INTEGER, other INTEGER) TBLPROPERTIES ('my.owner' = 'me')");
+        Constrain("t");
+        _catalog.Execute("ALTER TABLE lake.t SET TBLPROPERTIES ('delta.columnMapping.mode' = 'name')");
+        Assert.Contains("referenced by the following check constraint", Assert.ThrowsAny<DeltaException>(() => _catalog.Execute("ALTER TABLE lake.t DROP COLUMN qty")).Message);
+        _catalog.Execute("ALTER TABLE lake.t ALTER COLUMN id DROP NOT NULL");
+        Assert.Equal(1, _catalog.Execute("INSERT INTO lake.t (qty) VALUES (1)"));
+        _catalog.Execute("ALTER TABLE lake.t SET TBLPROPERTIES ('delta.enableDeletionVectors' = 'true', 'my.owner' = 'you')");
+        Assert.Contains("\"my.owner\":\"you\"", Log("t", 4));
+        _catalog.Execute("ALTER TABLE lake.t UNSET TBLPROPERTIES ('my.owner')");
+        Assert.DoesNotContain("my.owner\":", Log("t", 5));
+        Assert.Contains("has no property my.owner", Refused("ALTER TABLE lake.t UNSET TBLPROPERTIES ('my.owner')").Reason);
+        Assert.Equal(0, _catalog.Execute("ALTER TABLE lake.t UNSET TBLPROPERTIES IF EXISTS ('my.owner')"));
+        Assert.Equal(0, _catalog.Execute("ALTER TABLE IF EXISTS lake.none ADD COLUMN a INTEGER"));
+        // (What changes nothing is no version.)
+        _catalog.Execute("ALTER TABLE lake.t ALTER COLUMN qty DROP DEFAULT");
+        _catalog.Execute("ALTER TABLE lake.t ALTER COLUMN qty TYPE INTEGER");
+        Assert.False(File.Exists(Path.Combine(_directory, "t", "_delta_log", $"{6:D20}.json")));
+    }
+
+    [Theory]
+    [InlineData("ADD COLUMN c INTEGER NOT NULL", "cannot be NOT NULL")]
+    [InlineData("ADD COLUMN c INTEGER DEFAULT 5", "would not get the DEFAULT")]
+    [InlineData("ADD COLUMN \"b c\" INTEGER", "has a character")]
+    [InlineData("ADD COLUMN A INTEGER", "has a column A")]
+    [InlineData("DROP COLUMN c", "has no column c")]
+    [InlineData("RENAME COLUMN a TO B", "has a column b")]
+    [InlineData("RENAME TO lake2", "that of its directory")]
+    [InlineData("ALTER COLUMN a TYPE SMALLINT", "only made wider")]
+    [InlineData("ALTER COLUMN a TYPE VARCHAR USING a || 'x'", "not written again")]
+    [InlineData("ALTER COLUMN a SET NOT NULL", "from its first version on")]
+    [InlineData("ALTER COLUMN a SET DEFAULT random()", "is a constant")]
+    [InlineData("ALTER COLUMN a SET DEFAULT 'x'", "is no value of")]
+    [InlineData("SET TBLPROPERTIES ('k' = '1', 'k' = '2')", "given twice")]
+    public void WhatIsNotAltered_IsToldAtItsPlace(string change, string reason)
+    {
+        _catalog.Execute("CREATE TABLE lake.t (a INTEGER, b INTEGER)");
+        Assert.Contains(reason, Refused("ALTER TABLE lake.t " + change).Reason);
+        Assert.False(File.Exists(Path.Combine(_directory, "t", "_delta_log", $"{1:D20}.json")));
+    }
+
     private sealed record Change(int Id, int N, string _change_type);
 
     /// <summary>A column that follows from others is worked out for the rows alone whose clause gives no value for it, and each row is asked what the table asks.</summary>
@@ -371,7 +452,7 @@ public sealed class LakehouseWriteTests : IDisposable
     [InlineData("UPDATE lake.n SET a = 1", "Unknown table lake.n")]
     [InlineData("TRUNCATE other.t", "other is another catalog")]
     [InlineData("MERGE INTO lake.n USING (SELECT 1 AS a) s ON true WHEN MATCHED THEN DELETE", "Unknown table lake.n")]
-    [InlineData("ALTER TABLE lake.n ADD COLUMN b INTEGER", "has 2 parts")]
+    [InlineData("ALTER TABLE lake.n ADD COLUMN b INTEGER", "Unknown table lake.n")]
     public void WhatIsNotWritten_IsToldAtItsPlace(string sql, string reason)
     {
         Directory.CreateDirectory(Path.Combine(_directory, "files"));

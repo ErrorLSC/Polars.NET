@@ -1194,6 +1194,7 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
                     Assert.Equal(1L, catalog.Execute("DELETE FROM root.copied WHERE Id = 3"));
                     Assert.Equal(1L, catalog.Execute("DELETE FROM root.lake WHERE Id = 3"));
                     Assert.Equal(2L, catalog.Execute("MERGE INTO root.lake USING (SELECT Id + n AS Id, Part FROM root.copied, (VALUES (0), (-10)) v(n) WHERE Id = 4) s ON lake.Id = s.Id WHEN MATCHED THEN DELETE WHEN NOT MATCHED THEN INSERT (Id, Part) VALUES (s.Id, s.Part)"));
+                    catalog.Execute("ALTER TABLE root.copied ADD COLUMN Note VARCHAR");
                     foreach (string changed in (string[])["lake", "copied"])
                     {
                         using DataFrame left = LazyFrame.ScanDelta(Path.Combine(Path.GetDirectoryName(lake)!, changed)).Collect();
