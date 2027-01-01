@@ -152,6 +152,11 @@ module internal SqlFormat =
         | SqlExprKind.Function({ Name = [ { Text = ("list_zip" | "array_zip") as zip } ]; Arguments = { Kind = SqlExprKind.StructLiteral lists } :: shortest }) ->
             let named = lists |> List.map (fun (list, v) -> $"{name list} := {expression v}")
             zip + "(" + (named @ (shortest |> List.map expression) |> join ", ") + ")"
+        | SqlExprKind.Function({ Name = [ { Text = unnest } ]; Arguments = [ list; { Kind = SqlExprKind.Literal(SqlLiteral.Integer depth) } ] }) when unnest.Equals("unnest", StringComparison.OrdinalIgnoreCase) ->
+            $"unnest({expression list}, max_depth := {depth})"
+        | SqlExprKind.Function({ Name = [ { Text = update } ]; Arguments = [ target; { Kind = SqlExprKind.StructLiteral fields } ] }) when update.Equals("struct_update", StringComparison.OrdinalIgnoreCase) ->
+            let changed = fields |> List.map (fun (f, v) -> $"{name f} := {expression v}") |> join ", "
+            $"struct_update({expression target}, {changed})"
         | SqlExprKind.Function call ->
             let arguments =
                 if call.Star then "*"

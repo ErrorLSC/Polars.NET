@@ -13,7 +13,11 @@ module internal SqlValueFunctions =
 
     /// Their names.
     let names =
-        set [ "typeof"; "ifnull"; "greatest"; "least"; "random"; "gen_random_uuid"; "uuid"; "coalesce"; "nullif"; "pg_typeof"; "divide" ]
+        set [ "typeof"; "ifnull"; "greatest"; "least"; "random"; "gen_random_uuid"; "uuid"; "coalesce"; "nullif"; "pg_typeof"; "divide"; "error"; "assert_true" ]
+
+    /// What fails the query with a text on the rows where that is one: NULL on the others.
+    let private failing (message: ScalarExpr) : SqlValue =
+        value (fn (ScalarFunction.RequirePresent "{}") [ lit (LiteralValue.Null LogicalTypes.Null); message; ScalarExprOps.unguarded ] LogicalTypes.Null) LogicalTypes.Null
 
     /// The value of a call of one of them.
     let bind (f: SqlScalarCall) : SqlValue =
@@ -30,6 +34,20 @@ module internal SqlValueFunctions =
         | "pg_typeof" ->
             arity [ 1 ]
             text (str ((SqlTypes.nameOf args.[0].Type).ToLowerInvariant()))
+        | "error" ->
+            // Fails the query on a row that is reached, with the message; a NULL message fails none. A value of type NULL, as no row has one.
+            arity [ 1 ]
+            failing (f.TextArg 0)
+        | "assert_true" ->
+            // NULL where the condition is true: else, and where it is NULL, it fails as error does.
+            arity [ 1; 2 ]
+            let condition =
+                match SqlTypes.classify args.[0].Type with
+                | SqlTypeClass.Integer _ -> ScalarExpr.Binary(BinaryOp.NotEq, args.[0].Expr, ScalarExpr.Cast(lit (LiteralValue.Int32 0), args.[0].Type, true))
+                | _ -> (expectBoolean binder call.Arguments.[0].Span "The condition of assert_true()" args.[0]).Expr
+            let bare = str "Assertion failed"
+            let message = if args.Length = 1 then bare else ScalarExpr.Coalesce [ (joinedTexts [ str "Assertion: "; f.TextArg 1 ]).Expr; bare ]
+            failing (ScalarExpr.Conditional(ScalarExpr.Coalesce [ condition; lit (LiteralValue.Bool false) ], lit (LiteralValue.Null LogicalTypes.String), message))
         | "divide" ->
             // Of integers the whole part of the quotient, as `//`; of other numbers the quotient.
             arity [ 2 ]

@@ -1,5 +1,6 @@
 using Kaminari.Samidare.IR;
 using Kaminari.Seseragi.Files;
+using Kaminari.Seseragi.Files.Json;
 using static Kaminari.Sazanami.Concurrency.DualMode;
 
 namespace Kaminari.Inazuma.Files;
@@ -33,6 +34,11 @@ internal sealed class FileTable(Func<CancellationToken, ValueTask<DatasetListing
     /// <summary>One file of this machine.</summary>
     public static ValueTask<FileTable> OpenAsync(string path, Func<bool, CancellationToken, ValueTask<ILogicalTableSource>> open, bool async, CancellationToken cancellationToken) =>
         LookedUpAsync(new(ct => DatasetFiles.ListAsync(path, ct), (_, async, ct) => open(async, ct)), async, cancellationToken);
+
+    /// <summary>Files themselves: their paths, their contents, the JSON values in them. Of a path or a pattern that names none there are no rows, but of JSON, whose files are a table's.</summary>
+    public static ValueTask<FileTable> OpenAsync(FilePaths paths, FileContentOptions options, bool async, CancellationToken cancellationToken) =>
+        LookedUpAsync(new(ct => options.Content == FileContent.Json ? DatasetFiles.ListAsync(paths.All, new JsonDatasetOptions(), ct) : DatasetFiles.NamedAsync(paths.All, ct),
+            (listing, _, _) => new(new FileContentSource(listing, options))), async, cancellationToken);
 
     private static async ValueTask<FileTable> LookedUpAsync(FileTable table, bool async, CancellationToken cancellationToken)
     {

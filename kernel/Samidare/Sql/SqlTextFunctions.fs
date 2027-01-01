@@ -80,9 +80,26 @@ module internal SqlTextFunctions =
             | ScalarExpr.Literal(LiteralValue.String "") -> text (textArg 0)
             | _ -> text (fn ScalarFunction.ReplaceAll [ textArg 0; textArg 1; textArg 2; lit (LiteralValue.Bool true) ] LogicalTypes.String)
         | "repeat" ->
-            // So many times: the empty text for 0 and below.
+            // So many times: the empty text for 0 and below. Of a list its items, one list behind the other.
             arity [ 2 ]
-            text (fn ScalarFunction.StrRepeat [ textArg 0; whole binder call.Arguments.[1].Span "The count of repeat()" args.[1] ] LogicalTypes.String)
+            let times = whole binder call.Arguments.[1].Span "The count of repeat()" args.[1]
+            match SqlTypes.classify args.[0].Type with
+            | SqlTypeClass.List _ ->
+                let list, t = args.[0].Expr, args.[0].Type
+                let longs = LogicalType.ListOf LogicalTypes.Int64
+                let none = lit (LiteralValue.Int64 0L)
+                let times =
+                    match times with
+                    | ScalarExpr.Literal(LiteralValue.Int64 n) -> lit (LiteralValue.Int64(max 0L n))
+                    | n -> ScalarExpr.Conditional(ScalarExpr.Binary(BinaryOp.Lt, n, none), none, n)
+                let first = fn ScalarFunction.ListEval [ fn ScalarFunction.ListIndices [ times ] longs; ScalarExpr.Cast(lit (LiteralValue.Int64 1L), LogicalTypes.Int64, true) ] longs
+                match list with
+                | ScalarExpr.Literal(LiteralValue.EmptyList _) -> value (ScalarExpr.Conditional(ScalarExpr.Unary(UnaryOp.IsNull, times), lit (LiteralValue.Null t), list)) t
+                | _ ->
+                    let lists = fn ScalarFunction.ListSelect [ (listValue [ list ] t).Expr; first ] (LogicalType.ListOf t)
+                    value (ScalarExpr.Conditional(ScalarExpr.Unary(UnaryOp.IsNull, list), lit (LiteralValue.Null t), fn ScalarFunction.ListFlatten [ lists ] t)) t
+            | _ ->
+            text (fn ScalarFunction.StrRepeat [ textArg 0; times ] LogicalTypes.String)
         | "chr" ->
             // The character with a number of Unicode's: one that has none fails the query.
             arity [ 1 ]

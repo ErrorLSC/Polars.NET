@@ -2067,14 +2067,19 @@ module internal SqlExpressions =
         elif name = "list_zip" || name = "array_zip" then zip binder call
         elif name = "unnest" then
             let refuse (where: string) = fail binder span $"UNNEST is not allowed {where}" (Some "Unnest in FROM, or in the SELECT of a query in FROM, and read the column of the items.")
-            match binder.WindowsRefused, binder.Unnests, call.Arguments with
+            match binder.WindowsRefused, binder.Unnests, call with
             | Some where, _, _
             | None, SqlUnnests.Refused where, _ -> refuse where
-            | None, SqlUnnests.Items itemOf, [ list ] ->
+            | None, SqlUnnests.Items itemOf, Unnest(list, depth) ->
                 let bound = ofAnySize (bind { binder with Unnests = SqlUnnests.Refused "inside another UNNEST" } list)
+                let struct (lists, item, left) = unnestLevels bound.Type depth
+                if left > 0 && (SqlTypes.classify item).IsStruct then
+                    fail binder span "UNNEST of a struct gives a column for each field, and stands by itself" (Some "Write SELECT unnest(s), or read a field: s.a.")
+                let bound = if SqlTypes.isNull bound.Type then nullOf (LogicalType.ListOf LogicalTypes.Int32) else bound // no rows
                 unnestedItem binder list.Span bound |> ignore
-                itemOf bound
-            | _, _, second :: _ -> fail binder second.Span "UNNEST in SELECT takes one list" (Some "Lists unnested beside each other lie side by side: SELECT unnest(a), unnest(b).")
+                // (The lists within it as one list: a NULL among them, or one without items, has no rows.)
+                let itemsOf (v: SqlValue) _ = let t = (LogicalTypes.tryItem v.Type).Value in value (ScalarExpr.Function(ScalarFunction.ListFlatten, [ v.Expr ], t)) t
+                itemOf ([ 2 .. lists ] |> List.fold itemsOf bound |> ofAnySize)
             | _ -> fail binder span "UNNEST takes a list" None
         elif name = "array_value" then
             // A list of as many items as it is given, which its type says.

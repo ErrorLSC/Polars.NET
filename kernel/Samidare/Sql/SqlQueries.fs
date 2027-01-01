@@ -1475,7 +1475,7 @@ module internal SqlQueries =
         let v = SqlExpressions.bind binder e
         match SqlTypes.classify v.Type with
         | SqlTypeClass.Boolean -> twoValuedInUnderOr v.Expr
-        | SqlTypeClass.Null -> ScalarExpr.Literal(LiteralValue.Bool false)
+        | SqlTypeClass.Null -> (match v.Expr with ScalarExpr.Literal _ -> ScalarExpr.Literal(LiteralValue.Bool false) | worked -> SqlConversions.nullAs LogicalTypes.Boolean worked)
         | _ -> fail t e.Span $"A condition is needed {where}, not a value of type {SqlTypes.display v.Type}" None
 
     /// A join on an ON condition's conjuncts: equalities between the two sides are its keys. An inner join filters by
@@ -1892,6 +1892,10 @@ module internal SqlQueries =
         let name = List.last call.Name
         let shown = $"{name.Text.ToLowerInvariant()}()"
         if call.Name.Length > 1 || (t.Catalog.FindFunction name.Text).IsNone then
+            match name.Text.ToLowerInvariant() with
+            | "summary" -> fail t name.Span "summary() is not supported" (Some "Ask for what it is to tell: SELECT count(x), min(x), max(x), avg(x) FROM t. (A program has Query.Summarize() for it.)")
+            | "histogram_values" -> fail t name.Span "histogram_values() is not supported" (Some "Write SELECT x, count(*) FROM t GROUP BY x, or group by the bounds of ranges.")
+            | _ -> ()
             let hint =
                 match SqlNames.suggest name.Text t.Catalog.FunctionNames with
                 | Some near when call.Name.Length = 1 -> $"Did you mean {near}?"
@@ -2218,7 +2222,7 @@ module internal SqlQueries =
                 let v = SqlExpressions.bind (binderFor (SqlAggregates.Refused "in WHERE") (Some "in WHERE")) w
                 match SqlTypes.classify v.Type with
                 | SqlTypeClass.Boolean -> twoValuedInUnderOr v.Expr
-                | SqlTypeClass.Null -> ScalarExpr.Literal(LiteralValue.Bool false)
+                | SqlTypeClass.Null -> (match v.Expr with ScalarExpr.Literal _ -> ScalarExpr.Literal(LiteralValue.Bool false) | worked -> SqlConversions.nullAs LogicalTypes.Boolean worked)
                 | _ -> fail t w.Span $"WHERE needs a condition, not a value of type {SqlTypes.display v.Type}" None)
         // The FROM joined with the WHERE's conjuncts taken where they apply; the rest (a correlation with the query
         // around, a condition reading no column) filter the joined rows.
@@ -2257,6 +2261,26 @@ module internal SqlQueries =
             s.Items
             |> List.collect (fun item ->
                 match item with
+                // `unnest(s)`: the fields of a struct as columns; of a list with max_depth or recursive those of its items, and of the structs in them.
+                | SqlSelectItem.Expr({ Kind = SqlExprKind.Function(SqlCalls.Unnest(list, depth) as call) } as e, alias) when SqlCalls.rowCalls list = 0 ->
+                    let bound = bindItem list
+                    let struct (lists, taken, left) = SqlConversions.unnestLevels bound.Type depth
+                    if lists > 1 && (s.Items |> List.sumBy (function SqlSelectItem.Expr(e, _) -> SqlCalls.rowCalls e | _ -> 0)) > 1 then
+                        fail t e.Span "UNNEST of lists within lists cannot lie beside another one: which of its items goes with which row is not said" (Some "Unnest one of them in a query in FROM.")
+                    let rec fieldsOf (whole: SqlExpr) (ofType: LogicalType) (left: int) =
+                        match SqlTypes.classify ofType with
+                        | SqlTypeClass.Struct fields when left > 0 ->
+                            Some(
+                                fields
+                                |> List.collect (fun (field, fieldType) ->
+                                    let read = { whole with Kind = SqlExprKind.Field(whole, { Text = field; Quoted = true; Span = e.Span }) }
+                                    fieldsOf read fieldType (left - 1) |> Option.defaultWith (fun () -> [ field, bindItem read, Some read ]))
+                            )
+                        | _ -> None
+                    let items =
+                        if lists = 0 then list
+                        else { e with Kind = SqlExprKind.Function { call with Arguments = [ list; { list with Kind = SqlExprKind.Literal(SqlLiteral.Integer(string lists)) } ] } }
+                    fieldsOf items taken left |> Option.defaultWith (fun () -> [ displayName t e alias, bindItem e, Some e ])
                 | SqlSelectItem.Expr(e, alias) -> [ displayName t e alias, bindItem e, Some e ]
                 // `s.*`, `t.s.*`: the fields of a struct, where no table has the name.
                 | SqlSelectItem.Wildcard(Some name, changes, span) when

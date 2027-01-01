@@ -43,7 +43,7 @@ module internal SqlCalls =
     let otherNames =
         [ "arbitrary", "first"; "argmax", "arg_max"; "argmin", "arg_min"; "array_has", "list_contains"; "count_star", "count"; "countif", "count_if"
           "current_localtime", "localtime"; "current_localtimestamp", "localtimestamp"; "datetrunc", "date_trunc"; "get_current_time", "current_time"
-          "get_current_timestamp", "now"; "geometric_mean", "geomean"; "get_type", "typeof"; "kahan_sum", "fsum"; "list_pack", "list_value"; "mean", "avg"; "quantile", "quantile_disc"; "rank_dense", "dense_rank"
+          "get_current_timestamp", "now"; "geometric_mean", "geomean"; "get_type", "typeof"; "kahan_sum", "fsum"; "list_pack", "list_value"; "unpivot_list", "list_value"; "mean", "avg"; "quantile", "quantile_disc"; "rank_dense", "dense_rank"
           "sum_no_overflow", "sum"; "sumkahan", "fsum"; "uuidv4", "uuid"; "weekday", "dayofweek"; "weighted_avg", "wavg" ]
         |> dict
         |> _.ToFrozenDictionary()
@@ -55,6 +55,14 @@ module internal SqlCalls =
             match otherNames.TryGetValue name with
             | true, known -> Some known
             | _ -> Some name
+        | _ -> None
+
+    /// UNNEST of a list, and how many levels of lists and then of structs it takes apart: one, or as many as `max_depth := n` says (`recursive := true`: all), which the parser
+    /// puts behind the list as a number.
+    let (|Unnest|_|) (call: SqlFunctionCall) =
+        match functionName call, call.Arguments with
+        | Some "unnest", [ list ] -> Some(list, 1)
+        | Some "unnest", [ list; { Kind = SqlExprKind.Literal(SqlLiteral.Integer depth) } ] -> Some(list, int depth)
         | _ -> None
 
     /// Whether a function call is an aggregate over a group (not a window).
@@ -165,3 +173,11 @@ module internal SqlCalls =
                 let answer = children e |> List.exists (holdsWindowOrSubquery known)
                 known.[e] <- answer
                 answer
+
+    /// How many calls within an expression give rows in SELECT: UNNEST and its like.
+    let rec rowCalls (e: SqlExpr) : int =
+        let own =
+            match e.Kind with
+            | SqlExprKind.Function call when (match functionName call with Some("unnest" | "generate_subscripts" | "regexp_split_to_table") -> true | _ -> false) -> 1
+            | _ -> 0
+        own + (children e |> List.sumBy rowCalls)

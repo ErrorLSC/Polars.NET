@@ -31,6 +31,7 @@ is internal; the public API is in the parent folder.
 | `JsonColumns.cs` | `JsonColumn` (`For`: the decoder of a type; mismatches, refusals, unescaped text) and a decoder per type; `JsonColumnContext` (errors ignored, strictness, names ignoring case, the unit's scratch), `JsonScratch` (the native block a unit's decoders unescape into), `JsonNames` (field names looked up by their bytes, shared by threads); the metadata keys of typed rows' columns (`GuidKey`, `EntriesKey`, `EnumKey`) |
 | `JsonSample.cs` | `JsonSample`: a unit's records taken in apart, for an inference from many units side by side |
 | `JsonInference.cs` | `JsonShape`: what the values of a column, a struct field or a list's items held, merged and resolved to Arrow types |
+| `JsonTexts.cs` | `JsonTexts`: the values of a file one after another, each as it is written there (lines, the items of an array, or one behind another), for whoever keeps JSON as a text |
 
 ## Decoding a unit
 

@@ -151,6 +151,14 @@ module internal SqlConversions =
                 | _ -> None
             fail binder span $"UNNEST takes a list, not a value of type {SqlTypes.display list.Type}" hint
 
+    /// What UNNEST of so many levels takes apart of a type: how many lists within one another, what is in them, and the levels left for its fields.
+    let unnestLevels (t: LogicalType) (depth: int) : struct (int * LogicalType * int) =
+        let rec go (lists: int) (t: LogicalType) (left: int) =
+            match SqlTypes.classify t with
+            | SqlTypeClass.List item when left > 0 -> go (lists + 1) item (left - 1)
+            | _ -> struct (lists, t, left)
+        go 0 t depth
+
     /// Lists as one of structs, the item of each list in its field and, with `number`, the items' number from 1 in that field: as long as the longest.
     let sideBySide (lists: (string * ScalarExpr * LogicalType) list) (number: string option) : SqlValue =
         match number with
@@ -240,6 +248,17 @@ module internal SqlConversions =
         let json = ScalarExpr.Conditional(isValid, text, lit (LiteralValue.Null SqlTypes.Json))
         value (if isTry then json else ScalarExpr.Function(ScalarFunction.RequirePresent "'{}' is no JSON (TRY_CAST gives NULL instead)", [ json; text; ScalarExprOps.unguarded ], SqlTypes.Json)) SqlTypes.Json
 
+    /// A value of type NULL as one of type `t`: what is worked out, as error('...') is, stays and is no literal.
+    let rec nullAs (t: LogicalType) (v: ScalarExpr) : ScalarExpr =
+        match v with
+        | ScalarExpr.Literal _ -> lit (LiteralValue.Null t)
+        | ScalarExpr.Function(ScalarFunction.RequirePresent message, _ :: shown, _) ->
+            let none = LogicalTypes.tryArrow t |> Option.map LogicalType.Arrow |> Option.defaultValue t
+            ScalarExpr.Function(ScalarFunction.RequirePresent message, lit (LiteralValue.Null none) :: shown, t)
+        | ScalarExpr.Conditional(test, a, b) -> ScalarExpr.Conditional(test, nullAs t a, nullAs t b)
+        | ScalarExpr.Coalesce values -> ScalarExpr.Coalesce(values |> List.map (nullAs t))
+        | _ -> ScalarExpr.Cast(v, t, false)
+
     /// A value as type `target`, for an implicit conversion: a NULL literal typed, a numeric literal widened, a string
     /// literal read as a date, otherwise a cast (numeric widening, which cannot fail).
     let rec convert (binder: SqlBinder) (span: SqlSpan) (v: SqlValue) (target: LogicalType) : SqlValue =
@@ -248,6 +267,7 @@ module internal SqlConversions =
         else
             match v.Expr, SqlTypes.classify target with
             | ScalarExpr.Literal(LiteralValue.Null _), _ -> nullOf target
+            | worked, _ when SqlTypes.isNull v.Type -> value (nullAs target worked) target
             | literal, _ when (widenLiteral literal target).IsSome -> value (widenLiteral literal target).Value target
             | ScalarExpr.Literal(LiteralValue.String text), (SqlTypeClass.Date | SqlTypeClass.Time | SqlTypeClass.Timestamp | SqlTypeClass.Instant | SqlTypeClass.Uuid) ->
                 let literal = lit (parseTemporal binder span text target)
@@ -344,7 +364,7 @@ module internal SqlConversions =
     let expectBoolean (binder: SqlBinder) (span: SqlSpan) (where: string) (v: SqlValue) =
         match SqlTypes.classify v.Type with
         | SqlTypeClass.Boolean -> v
-        | SqlTypeClass.Null -> nullOf LogicalTypes.Boolean
+        | SqlTypeClass.Null -> value (nullAs LogicalTypes.Boolean v.Expr) LogicalTypes.Boolean
         | _ -> fail binder span $"{where} must be a condition, not a value of type {SqlTypes.display v.Type}" None
 
     /// Structs are equal or not, and sorted; which is the lesser no comparison says (engines differ in where a NULL field stands).
@@ -425,7 +445,8 @@ module internal SqlConversions =
             value (lit (parseTemporal binder operandSpan text target)) target
         | _ when v.Type.Display = target.Display || SqlTypes.sameNested v.Type target -> v
         | ScalarExpr.Literal _, SqlTypeClass.Null, SqlTypeClass.Struct _ -> nullOf target
-        | _, SqlTypeClass.Null, _ -> exact
+        | ScalarExpr.Literal _, SqlTypeClass.Null, _ -> exact
+        | worked, SqlTypeClass.Null, _ -> value (nullAs target worked) target
         // A map casts to a map (keys and values converted; TRY_CAST: null where a value does not convert).
         | _, SqlTypeClass.Map _, SqlTypeClass.Map _ -> if isTry then lenient v.Expr else exact
         | _, SqlTypeClass.Blob, SqlTypeClass.Blob -> v

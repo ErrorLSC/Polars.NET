@@ -25,6 +25,7 @@ it through its facade, `api/Kaminari`.
   CSV, JSON, Arrow IPC, ORC and Avro files are tables too (`ReaderBatchSource`): their readers read the columns asked for, filter the rows and stop at a limit. What they
   say beforehand (`DatasetStatistics`): ORC, Arrow IPC and Avro how many rows they hold, by which rows are passed over; ORC the bounds of its columns; ORC and Arrow IPC
   give samples; of CSV and JSON the rows are estimated by the first records and the files' sizes. `FileTables` makes the table of a row type's members (`MemberColumns`: which column each is, in which type it is read).
+  `FileContentSource` has files that are no tables: their paths, their contents, the JSON values in them.
 * **Everything else is refused before the first row is read**, by an `UnsupportedPlanException` that names every part of
   the plan the engine does not run. What it runs gives what the IR's semantics say (`kernel/Samidare/IR/SEMANTICS.md`).
 

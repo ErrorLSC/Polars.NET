@@ -24,13 +24,14 @@ module internal SqlParser =
     /// The functions of FROM that read files.
     let fileFunctions =
         System.Collections.Frozen.FrozenSet.ToFrozenSet(
-            [ "read_parquet"; "parquet_scan"; "read_csv"; "read_csv_auto"; "read_json"; "read_json_auto"; "read_ndjson"; "read_ndjson_auto"; "read_arrow"; "read_ipc"; "read_feather"; "read_avro"; "read_orc"; "read_xlsx"; "read_excel" ],
+            [ "read_parquet"; "parquet_scan"; "read_csv"; "read_csv_auto"; "read_json"; "read_json_auto"; "read_ndjson"; "read_ndjson_auto"; "read_arrow"; "read_ipc"; "read_feather"; "read_avro"; "read_orc"; "read_xlsx"; "read_excel"
+              "glob"; "read_text"; "read_blob"; "read_json_objects"; "read_json_objects_auto"; "read_ndjson_objects" ],
             StringComparer.OrdinalIgnoreCase)
 
     /// Words read with a parenthesis behind them as something else than a function's name, or as a function whose arguments have a grammar of their own, that are not reserved.
     let ownFunctions =
         System.Collections.Frozen.FrozenSet.ToFrozenSet(
-            [ "any"; "some"; "columns"; "values"; "rollup"; "cube"; "array"; "interval"; "row"; "position"; "extract"; "range"; "generate_series"; "struct_pack"; "struct_insert"; "percentile_cont"; "percentile_disc" ],
+            [ "any"; "some"; "columns"; "values"; "rollup"; "cube"; "array"; "interval"; "row"; "repeat_row"; "position"; "extract"; "range"; "generate_series"; "struct_pack"; "struct_insert"; "struct_update"; "percentile_cont"; "percentile_disc" ],
             StringComparer.OrdinalIgnoreCase)
 
     /// The edit distance of two words, ignoring case (insertions, deletions, substitutions, adjacent swaps).
@@ -812,6 +813,7 @@ module internal SqlParser =
                 let ordinality = this.WithOrdinality()
                 let alias = this.Alias "for the rows of UNNEST"
                 SqlTableRef.Unnest(lists, ordinality, alias, this.SpanFrom start)
+            elif not dialect.IsSpark && (this.IsWord "REPEAT" || this.IsWord "REPEAT_ROW") && this.IsSymbol("(", 1) then this.RepeatedRow start
             elif this.AtSeries() then
                 let series = this.Series()
                 let ordinality = this.WithOrdinality()
@@ -830,7 +832,14 @@ module internal SqlParser =
                 let name = this.Name "for a table"
                 if this.IsSymbol "(" then
                     if dialect.IsSpark then this.Fail("Table functions are not supported", this.Peek.Span)
-                    match (this.FunctionCall(name, start)).Kind with
+                    let made = this.FunctionCall(name, start)
+                    match made.Kind with
+                    | SqlExprKind.Function { Name = [ split ]; Arguments = arguments } when split.Text.Equals("regexp_split_to_table", StringComparison.OrdinalIgnoreCase) ->
+                        let parts = { made with Kind = SqlExprKind.Function { Name = [ { split with Text = "regexp_split_to_array" } ]; Distinct = false; Star = false; Arguments = arguments; OrderBy = []; IgnoreNulls = false; Filter = None; Over = None } }
+                        let ordinality = this.WithOrdinality()
+                        let alias = this.Alias "for the parts of a text" |> Option.defaultValue { Name = { split with Text = "regexp_split_to_table" }; Columns = [] }
+                        let alias = if alias.Columns.IsEmpty then { alias with Columns = [ { alias.Name with Text = "regexp_split_to_table" } ] } else alias
+                        SqlTableRef.Unnest([ parts ], ordinality, Some alias, this.SpanFrom start)
                     | SqlExprKind.Function call ->
                         let ordinality = this.WithOrdinality()
                         let alias = this.Alias "for the rows of a function"
@@ -1316,6 +1325,20 @@ module internal SqlParser =
                         target, this.CommaList(fun () -> this.NamedValue "struct_insert(struct, name := value)"))
                 this.EachOnce(fields |> List.map fst)
                 this.Node(SqlExprKind.StructInsert(target, fields), start)
+            // struct_update(s, a := v, ...): the struct, and one of the fields given.
+            | SqlTokenKind.Word when not dialect.IsSpark && this.IsWord "STRUCT_UPDATE" && this.IsSymbol("(", 1) ->
+                let word = this.Advance()
+                let target, fields, place =
+                    this.Parenthesized(fun () ->
+                        let target = this.Expression()
+                        if not (this.AcceptSymbol ",") then this.Expected("',' and the fields to change", "in struct_update(struct, name := value)")
+                        let place = this.Peek.Span.Start
+                        let fields = this.CommaList(fun () -> this.NamedValue "struct_update(struct, name := value)")
+                        target, fields, place)
+                this.EachOnce(fields |> List.map fst)
+                let given = this.Node(SqlExprKind.StructLiteral fields, place)
+                let name = [ { Text = word.Text; Quoted = false; Span = word.Span } ]
+                this.Node(SqlExprKind.Function { Name = name; Distinct = false; Star = false; Arguments = [ target; given ]; OrderBy = []; IgnoreNulls = false; Filter = None; Over = None }, start)
             // list_zip(a, n := b, ...[, true]): the lists by the names their items go by, as a struct of them.
             | SqlTokenKind.Word when not dialect.IsSpark && (this.IsWord "LIST_ZIP" || this.IsWord "ARRAY_ZIP") && this.IsSymbol("(", 1) ->
                 let word = this.Advance()
@@ -1349,8 +1372,8 @@ module internal SqlParser =
             | SqlTokenKind.Word when not dialect.IsSpark && this.IsWord "UNNEST" && this.IsSymbol("(", 1) ->
                 let word = this.Advance()
                 let name = [ { Text = word.Text; Quoted = false; Span = word.Span } ]
-                let lists = this.ListsToUnnest()
-                this.Node(SqlExprKind.Function { Name = name; Distinct = false; Star = false; Arguments = lists; OrderBy = []; IgnoreNulls = false; Filter = None; Over = None }, start)
+                let list = this.ListToUnnest word.Span
+                this.Node(SqlExprKind.Function { Name = name; Distinct = false; Star = false; Arguments = list; OrderBy = []; IgnoreNulls = false; Filter = None; Over = None }, start)
             // A list of items: ARRAY[a, b], or [a, b] as DuckDB writes it.
             | SqlTokenKind.Word when not dialect.IsSpark && this.IsWord "ARRAY" && this.IsSymbol("[", 1) ->
                 this.Advance() |> ignore
@@ -1492,12 +1515,90 @@ module internal SqlParser =
                 this.Fail($"{name} takes one to three numbers, not {numbers.Length}", opening, $"{name}(stop), {name}(start, stop) or {name}(start, stop, step).")
             { IncludesStop = includesStop; Arguments = numbers; Type = List.tryHead types; Ordinality = false }
 
-        /// The arguments of UNNEST, in FROM and in SELECT.
+        /// The arguments of UNNEST in SELECT: a list or a struct, and behind it how many levels are taken apart where that is said, `recursive := true` or `max_depth := n`, as a number.
+        member private this.ListToUnnest(span: SqlSpan) : SqlExpr list =
+            let depths = ResizeArray<SqlExpr>()
+            let lists =
+                this.Parenthesized(fun () ->
+                    this.CommaList(fun () ->
+                        if this.AtName() && this.IsSymbol(":=", 1) then
+                            let option = this.Advance()
+                            this.Advance() |> ignore
+                            let given = this.Expression()
+                            let depth =
+                                match option.Text.ToLowerInvariant(), given.Kind with
+                                | "recursive", SqlExprKind.Literal(SqlLiteral.Boolean isRecursive) -> if isRecursive then Int32.MaxValue else 1
+                                | "max_depth", SqlExprKind.Literal(SqlLiteral.Integer n) ->
+                                    match Int32.TryParse(n: string) with
+                                    | true, n when n > 0 -> n
+                                    | _ -> this.Fail($"UNNEST takes apart one level at least: max_depth := {n}", given.Span)
+                                | "recursive", _ -> this.Fail("recursive is true or false", given.Span)
+                                | "max_depth", _ -> this.Fail("max_depth is a whole number written as a literal", given.Span)
+                                | _ -> this.Fail($"UNNEST has no option {option.Text} := ...", option.Span, "It has two: recursive := true takes apart every level, max_depth := n so many.")
+                            depths.Add { given with Kind = SqlExprKind.Literal(SqlLiteral.Integer(depth.ToString(Globalization.CultureInfo.InvariantCulture))) }
+                            None
+                        else Some(this.Expression())))
+                |> List.choose id
+            match lists with
+            | [ list ] when depths.Count = 0 -> [ list ]
+            // (Of two options the last.)
+            | [ list ] -> [ list; depths.[depths.Count - 1] ]
+            | _ :: second :: _ -> this.Fail("UNNEST in SELECT takes one list", second.Span, "Lists unnested beside each other lie side by side: SELECT unnest(a), unnest(b).")
+            | [] -> this.Fail("UNNEST takes a list", span)
+
+        /// `repeat(value, n)` and `repeat_row(a, b, num_rows := n)` in FROM: so many rows of the values, each worked out once, as `SELECT r.* FROM (SELECT value) r, range(n)`.
+        member private this.RepeatedRow(start: int) : SqlTableRef =
+            let word = this.Advance()
+            let isRow = word.Text.Length > 6
+            let name = { Text = word.Text.ToLowerInvariant(); Quoted = false; Span = word.Span }
+            let mutable count = None
+            let values =
+                this.Parenthesized(fun () ->
+                    this.CommaList(fun () ->
+                        if isRow && this.IsWord "NUM_ROWS" && (this.IsSymbol(":=", 1) || this.IsSymbol("=", 1)) then
+                            this.Advance() |> ignore
+                            this.Advance() |> ignore
+                            count <- Some(this.Expression())
+                            None
+                        else Some(this.Expression())))
+                |> List.choose id
+            let values, count =
+                match isRow, values, count with
+                | true, _ :: _, Some count -> values, count
+                | false, [ value; count ], _ -> [ value ], count
+                | true, _, _ -> this.Fail("repeat_row takes the values of a row, and how many rows there are", word.Span, "repeat_row(1, 'a', num_rows := 3)")
+                | _ -> this.Fail("repeat takes a value and how many rows there are of it", word.Span, "repeat('a', 3)")
+            let span = this.SpanFrom start
+            let refused = $"The number of rows {name.Text} gives is 0 or more"
+            let expr kind = { Kind = kind; Span = count.Span }
+            let rows =
+                match count.Kind with
+                | SqlExprKind.Literal(SqlLiteral.Integer _) -> count
+                | SqlExprKind.Literal SqlLiteral.Null
+                | SqlExprKind.Unary(_, { Kind = SqlExprKind.Literal(SqlLiteral.Integer _) }) -> this.Fail(refused, count.Span)
+                | _ ->
+                    let isCount = expr (SqlExprKind.Binary(SqlBinaryOp.GtEq, count, expr (SqlExprKind.Literal(SqlLiteral.Integer "0"))))
+                    let error = { Name = [ { Text = "error"; Quoted = false; Span = count.Span } ]; Distinct = false; Star = false; Arguments = [ expr (SqlExprKind.Literal(SqlLiteral.String refused)) ]; OrderBy = []; IgnoreNulls = false; Filter = None; Over = None }
+                    expr (SqlExprKind.Case(None, [ isCount, count ], Some(expr (SqlExprKind.Function error))))
+            let select items from : SqlQuery =
+                let select = { Distinct = false; DistinctOn = []; Items = items; From = from; Where = None; GroupBy = []; Having = None; Windows = []; Qualify = None; Span = span }
+                { With = []; Recursive = false; Body = SqlQueryBody.Select select; OrderBy = []; Limit = None; Ties = false; Offset = None; Span = span }
+            let named i = { name with Text = (if isRow then $"column{i}" else name.Text); Quoted = true }
+            let row = { name with Text = "row"; Quoted = true }
+            let values = select (values |> List.mapi (fun i v -> SqlSelectItem.Expr(v, Some(named i)))) []
+            let from =
+                [ SqlTableRef.Derived(values, Some { Name = row; Columns = [] }, span)
+                  SqlTableRef.Series({ IncludesStop = false; Arguments = [ rows ]; Type = None; Ordinality = false }, None, span) ]
+            let query = select [ SqlSelectItem.Wildcard(Some [ row ], { Exclude = []; Replace = []; Rename = [] }, span) ] from
+            let alias = this.Alias $"for the rows of {name.Text}" |> Option.defaultValue { Name = name; Columns = [] }
+            SqlTableRef.Derived(query, Some alias, this.SpanFrom start)
+
+        /// The arguments of UNNEST in FROM.
         member private this.ListsToUnnest() : SqlExpr list =
             this.Parenthesized(fun () ->
                 this.CommaList(fun () ->
                     if this.AtName() && this.IsSymbol(":=", 1) then
-                        this.Fail($"UNNEST takes lists, and no option {this.Peek.Text} := ...", this.Peek.Span, "The lists that are its items are unnested by an UNNEST in a query around, or by a second one in FROM.")
+                        this.Fail($"UNNEST takes lists, and no option {this.Peek.Text} := ...", this.Peek.Span, "In SELECT it has recursive := true and max_depth := n; here the lists that are its items are unnested by a second UNNEST behind it.")
                     this.Expression()))
 
         /// `name := value`, a field and what it holds.

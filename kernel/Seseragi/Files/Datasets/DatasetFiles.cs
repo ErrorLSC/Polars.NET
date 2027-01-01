@@ -62,6 +62,32 @@ internal static class DatasetFiles
         return new(store, files, hiveStart, versions);
     }
 
+    /// <summary>
+    /// The files of this machine themselves that paths and globs name, empty ones too, each input's in path order: none where there is none, and none for a directory.
+    /// </summary>
+    public static async ValueTask<DatasetListing> NamedAsync(string[] inputs, CancellationToken ct)
+    {
+        List<StoredFile> found = [];
+        foreach (string input in inputs)
+        {
+            string path = Path.DirectorySeparatorChar != '/' ? input.Replace(Path.DirectorySeparatorChar, '/') : input;
+            if (!GlobPattern.IsGlob(path))
+            {
+                if (await LocalFiles.StatAsync(input, ct).ConfigureAwait(false) is { } file) found.Add(file);
+                continue;
+            }
+            GlobPattern glob = GlobPattern.Parse(path);
+            int start = found.Count;
+            await foreach (StoredFile file in LocalFiles.ListAsync(glob.Prefix, glob.Recursive, ct).ConfigureAwait(false))
+            {
+                string listed = Path.DirectorySeparatorChar != '/' ? file.Path.Replace(Path.DirectorySeparatorChar, '/') : file.Path;
+                if (listed.StartsWith(glob.Prefix, StringComparison.Ordinal) && glob.IsMatch(listed.AsSpan(glob.Prefix.Length))) found.Add(file);
+            }
+            found.Sort(start, found.Count - start, Comparer<StoredFile>.Create(static (x, y) => string.CompareOrdinal(x.Path, y.Path)));
+        }
+        return new(LocalFiles, [.. found.Select(static f => (f.Path, (long?)f.Size, (StoredFile?)f))], null, [.. found.Select(static f => (StoredFile?)f)]);
+    }
+
     /// <summary>A file of this machine by itself, as it is now.</summary>
     public static async ValueTask<DatasetListing> ListAsync(string path, CancellationToken ct) => new(LocalFiles, [(path, null, null)], null, [await LocalFiles.StatAsync(path, ct).ConfigureAwait(false)]);
 

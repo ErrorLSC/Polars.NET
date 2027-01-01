@@ -40,7 +40,7 @@ module internal SqlScalarCalls =
             if i >= args.Length then fail binder span $"{name}() takes more than {args.Length} argument(s)" None
             match SqlTypes.classify args.[i].Type with
             | SqlTypeClass.String -> args.[i].Expr
-            | SqlTypeClass.Null -> lit (LiteralValue.Null LogicalTypes.String)
+            | SqlTypeClass.Null -> nullAs LogicalTypes.String args.[i].Expr
             | _ -> fail binder call.Arguments.[i].Span $"Argument {i + 1} of {name}() is text, not a value of type {SqlTypes.display args.[i].Type}" (Some "Convert it with CAST(... AS VARCHAR).")
 
         member _.StringLiteral(i: int) : string =

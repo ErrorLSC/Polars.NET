@@ -414,6 +414,9 @@ internal sealed unsafe class NativeBinaryViewBuilder(IArrowType type) : NativeCo
 
     private long _begun;
 
+    /// <summary><see cref="BeginValue"/>'s room as memory, for a read that is awaited: it stays where it is until the value is ended.</summary>
+    public Memory<byte> BeginMemory(int maxBytes) => new Buffers.PointerMemory((byte*)Unsafe.AsPointer(ref MemoryMarshal.GetReference(BeginValue(maxBytes))), maxBytes).Memory;
+
     public Span<byte> BeginValue(int maxBytes)
     {
         if (_dataIndex < 0 || _data.Length + maxBytes > int.MaxValue) NewDataBuffer();

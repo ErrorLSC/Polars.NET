@@ -37,7 +37,7 @@ internal sealed class FileRead
         {
             if (path.Text.Length == 0) throw files.Error(path.Span, "The path is empty", null!);
             if (path.Text.Contains("://", StringComparison.Ordinal))
-                throw files.Error(path.Span, "A query's text reads files of this machine", "Those of a store are added with it: catalog.Add(\"sales\", Query.ScanParquet(path, new() { Store = store })).");
+                throw files.Error(path.Span, "A query's text reads files of this machine", IsContent(files.Function) ? null! : "Those of a store are added with it: catalog.Add(\"sales\", Query.ScanParquet(path, new() { Store = store })).");
         }
         _paths = new([.. files.Paths.Select(static p => p.Text)]);
         foreach (SqlOptionText option in files.Options)
@@ -57,6 +57,7 @@ internal sealed class FileRead
             "read_orc" => "orc",
             "read_xlsx" or "read_excel" => "xlsx",
             "read_arrow" or "read_ipc" or "read_feather" => "arrow",
+            var function when IsContent(function) => "content",
             _ => "json",
         };
         if (format == "csv") SqlOptions.FormatOf(files.Paths[0].Text, out tabs);
@@ -68,6 +69,7 @@ internal sealed class FileRead
             "arrow" => Common(new IpcDatasetOptions(), "Arrow"),
             "avro" => Common(new AvroDatasetOptions(), "Avro"),
             "orc" => Common(new OrcDatasetOptions(), "ORC"),
+            "content" => Content(files.Function!),
             _ => Excel(),
         };
     }
@@ -75,6 +77,7 @@ internal sealed class FileRead
     /// <summary>Finds the files and reads what tells their columns, now and again each time the table is looked up.</summary>
     public ValueTask<FileTable> OpenAsync(bool async, CancellationToken cancellationToken) => _options is DatasetOptions dataset
         ? FileTable.OpenAsync(_paths, dataset, OpenAsync, async, cancellationToken)
+        : _options is FileContentOptions content ? FileTable.OpenAsync(_paths, content, async, cancellationToken)
         : FileTable.OpenAsync(_paths.All[0], (async, ct) => OpenAsync(_options, async, ct), async, cancellationToken);
 
     private async ValueTask<ILogicalTableSource> OpenAsync(object options, bool async, CancellationToken cancellationToken)
@@ -146,20 +149,45 @@ internal sealed class FileRead
         }
         return options with
         {
-            FilePathColumn = Column("filename"),
-            FileRowIndexColumn = Column("file_row_number"),
+            FilePathColumn = ColumnNamed("filename"),
+            FileRowIndexColumn = ColumnNamed("file_row_number"),
             Partitioning = _given.TryGetValue("hive_partitioning", out SqlOptionText? hive) ? hive.Truth() ? HivePartitioning.On : HivePartitioning.Off : HivePartitioning.Auto,
             SchemaMode = _given.TryGetValue("union_by_name", out SqlOptionText? union) && union.Truth() ? DatasetSchemaMode.UnionByName : DatasetSchemaMode.FirstFile,
         };
+    }
 
-        // True: a column of the option's name; a text: one of that name.
-        string? Column(string name) => !_given.TryGetValue(name, out SqlOptionText? option) ? null : option.One().ToLowerInvariant() switch
+    // True: a column of the option's name; a text: one of that name.
+    private string? ColumnNamed(string name) => !_given.TryGetValue(name, out SqlOptionText? option) ? null : option.One().ToLowerInvariant() switch
+    {
+        "true" => name,
+        "false" => null,
+        "" => throw option.Wrong("is true, or the name of a column"),
+        _ => option.One(),
+    };
+
+    private static bool IsContent(string? function) => function is "glob" or "read_text" or "read_blob" or "read_json_objects" or "read_json_objects_auto" or "read_ndjson_objects";
+
+    // Files that are read as they are: their paths, their contents, the JSON values in them.
+    private FileContentOptions Content(string function)
+    {
+        bool isJson = function.Contains("json", StringComparison.Ordinal);
+        foreach (var (name, option) in _given)
         {
-            "true" => name,
-            "false" => null,
-            "" => throw option.Wrong("is true, or the name of a column"),
-            _ => option.One(),
+            if (!isJson) throw _files.Error(option.Span, $"{function} has no options", null!);
+            if (name is not ("format" or "ignore_errors" or "filename")) throw _files.Error(option.Span, $"{option.Name} is no option of {function}", "Those are format, ignore_errors, filename.");
+        }
+        if (!isJson) return new(function switch { "glob" => FileContent.Path, "read_text" => FileContent.Text, _ => FileContent.Bytes });
+        JsonLayout layout = !_given.TryGetValue("format", out SqlOptionText? format) ? function == "read_ndjson_objects" ? JsonLayout.Lines : JsonLayout.Auto : format.One().ToLowerInvariant() switch
+        {
+            "auto" => JsonLayout.Auto,
+            "newline_delimited" or "nd" or "lines" => JsonLayout.Lines,
+            "array" or "document" => JsonLayout.Array,
+            "unstructured" => JsonLayout.Values,
+            var other => throw format.Wrong($"does not know '{other}'", "It is auto, newline_delimited (a value on each line), array (the items of one array) or unstructured (one value behind another)."),
         };
+        bool ignores = _given.TryGetValue("ignore_errors", out SqlOptionText? errors) && errors.Truth();
+        if (ignores && layout != JsonLayout.Lines) throw errors!.Wrong("is for format := 'newline_delimited' alone", "Only a line's end tells where the next value begins behind one that is wrong.");
+        return new(FileContent.Json, layout, ignores, ColumnNamed("filename"), _files.TypeOf(new("JSON", false, _files.Span)));
     }
 
     private CsvDatasetOptions Csv(bool tabs)

@@ -13,7 +13,8 @@ module internal SqlMapFunctions =
     /// Their names.
     let names =
         set [ "map"; "struct_extract"; "element_at"; "cardinality"; "array_length"; "len"; "map_contains_key"; "map_contains"; "map_keys"; "map_values"; "map_entries"
-              "map_from_entries" ]
+              "map_from_entries"; "map_concat"; "map_contains_entry"; "map_contains_value"; "map_extract"; "map_extract_value"; "struct_concat"; "struct_extract_at"; "struct_keys"
+              "struct_update"; "struct_values"; "struct_contains"; "struct_has"; "struct_indexof"; "struct_position"; "remap_struct" ]
 
     /// A map made of entries with these keys, of which none may come twice: it fails the query, as no value of two is to be lost.
     let private eachKeyOnce (what: string) (keys: SqlValue) (made: ScalarExpr) (mapType: LogicalType) : ScalarExpr =
@@ -21,6 +22,27 @@ module internal SqlMapFunctions =
         let isRepeated = ScalarExpr.Binary(BinaryOp.NotEq, itemCount keys.Expr, itemCount (fn ScalarFunction.ListUnique [ keys.Expr ] keys.Type))
         let count = ScalarExpr.Conditional(isRepeated, lit (LiteralValue.Int64 0L), lit (LiteralValue.Int64 1L))
         fn (ScalarFunction.AssertCount { Min = 1L; Max = None; TooFew = error; TooMany = error }) [ count; made; ScalarExprOps.unguarded ] mapType
+
+    /// What `body` makes of values it reads several times: each is written once, unless it is a column, a literal or a struct made here, whose fields are read without working it out.
+    let private holding (values: SqlValue list) (body: SqlValue list -> SqlValue) : SqlValue =
+        let isPlain (v: SqlValue) =
+            match v.Expr with
+            | ScalarExpr.Column _
+            | ScalarExpr.Literal _
+            | ScalarExpr.Function(ScalarFunction.AsStruct, _, _) -> true
+            | _ -> false
+        if values |> List.forall isPlain then body values
+        else
+            let fields = values |> List.mapi (fun i v -> $"v{i}", v)
+            let held = structValue fields
+            let made = body (fields |> List.map (fun (name, v) -> value (fieldOf (ScalarExpr.Column "") (name, v.Type)) v.Type))
+            value (ScalarExpr.Cast(ScalarExprOps.once held.Expr made.Expr, made.Type, true)) made.Type
+
+    /// A field of a struct: of one made here the value it is made of.
+    let private fieldIn (whole: SqlValue) (i: int) (name: string, t: LogicalType) : SqlValue =
+        match whole.Expr with
+        | ScalarExpr.Function(ScalarFunction.AsStruct, items, _) -> value (match items.[i] with ScalarExpr.Alias(v, _) -> v | v -> v) t
+        | _ -> value (fieldOf whole.Expr (name, t)) t
 
     /// The value of a call of one of them.
     let bind (f: SqlScalarCall) : SqlValue =
@@ -115,4 +137,133 @@ module internal SqlMapFunctions =
                 | _ -> refuse ()
             | SqlTypeClass.Null -> nullOf LogicalTypes.Null
             | _ -> refuse ()
+        | "map_concat" ->
+            // The entries of all maps: of a key in several the last one's value, at the place of the first. A NULL map has none, and of NULL maps alone there is no map.
+            if args.Length < 2 then fail binder span $"map_concat() takes two maps or more, not {args.Length}" None
+            let maps = List.zip (call.Arguments |> List.map _.Span) args |> List.filter (fun (_, v) -> not (SqlTypes.isNull v.Type))
+            for at, v in maps do
+                match SqlTypes.classify v.Type with
+                | SqlTypeClass.Map _ -> ()
+                | _ -> fail binder at $"map_concat() takes maps, not {SqlTypes.display v.Type}" None
+            match maps with
+            | [] -> nullOf LogicalTypes.Null
+            | [ _, one ] -> one
+            | _ ->
+                let maps, mapType = unifyAll binder (List.map fst maps) "put together" (List.map snd maps)
+                match SqlTypes.classify mapType with
+                | SqlTypeClass.Map(keyType, valueType) ->
+                    let entries (m: SqlValue) =
+                        let part f t = fn f [ m.Expr ] (LogicalType.ListOf t)
+                        let zip = zipped false [ "key", part ScalarFunction.MapKeys keyType, keyType; "value", part ScalarFunction.MapValues valueType, valueType ]
+                        value (ScalarExpr.Conditional(ScalarExpr.Unary(UnaryOp.IsNull, m.Expr), lit (LiteralValue.Null zip.Type), zip.Expr)) zip.Type
+                    holding maps (fun maps ->
+                        let all = maps |> List.map entries
+                        let isNull = maps |> List.map (fun m -> ScalarExpr.Unary(UnaryOp.IsNull, m.Expr)) |> List.reduce (fun a b -> ScalarExpr.Binary(BinaryOp.And, a, b))
+                        let t = all.Head.Type
+                        let together = all |> List.map (fun v -> (orEmpty v).Expr) |> List.reduce (fun a b -> fn ScalarFunction.ListConcat [ a; b ] t)
+                        value (fn ScalarFunction.MapOfEntries [ ScalarExpr.Conditional(isNull, lit (LiteralValue.Null t), together); ScalarExprOps.unguarded ] mapType) mapType)
+                | _ -> f.NotHere()
+        | "map_contains_entry"
+        | "map_contains_value"
+        | "map_extract"
+        | "map_extract_value" ->
+            arity [ (if name = "map_contains_entry" then 3 else 2) ]
+            match SqlTypes.classify args.[0].Type with
+            | SqlTypeClass.Null -> nullOf (if name.StartsWith "map_contains" then LogicalTypes.Boolean else LogicalTypes.Null)
+            | SqlTypeClass.Map(keyType, valueType) ->
+                let bin op a b = ScalarExpr.Binary(op, a, b)
+                let no = lit (LiteralValue.Bool false)
+                let ofMap (m: SqlValue) (made: SqlValue) = value (ScalarExpr.Conditional(ScalarExpr.Unary(UnaryOp.IsNull, m.Expr), lit (LiteralValue.Null made.Type), made.Expr)) made.Type
+                /// Whether the map has the key: not a NULL.
+                let has (m: SqlValue) (key: SqlValue) = ScalarExpr.Coalesce [ fn ScalarFunction.MapContainsKey [ m.Expr; key.Expr ] LogicalTypes.Boolean; no ]
+                let valueArg (i: int) =
+                    match SqlTypes.common valueType args.[i].Type with
+                    | Some _ -> unify binder call.Arguments.[i].Span "compare" (value (ScalarExpr.Column "") valueType) args.[i]
+                    | None -> fail binder call.Arguments.[i].Span $"The map's values are {SqlTypes.display valueType}, not {SqlTypes.display args.[i].Type}" None
+                match name with
+                | "map_contains_entry" ->
+                    // (A NULL is the value of an entry whose value is NULL.)
+                    let key = mapKey binder call.Arguments.[1].Span keyType args.[1]
+                    let _, wanted, t = valueArg 2
+                    holding [ args.[0]; key; wanted ] (function
+                        | [ m; key; wanted ] ->
+                            let found = convert binder span (value (SqlMaps.get m.Expr key.Expr valueType) valueType) t
+                            ofMap m (value (bin BinaryOp.And (has m key) (bin BinaryOp.EqMissing found.Expr wanted.Expr)) LogicalTypes.Boolean)
+                        | _ -> f.NotHere())
+                | "map_contains_value" ->
+                    let _, wanted, t = valueArg 1
+                    let values = convert binder span (value (fn ScalarFunction.MapValues [ args.[0].Expr ] (LogicalType.ListOf valueType)) (LogicalType.ListOf valueType)) (LogicalType.ListOf t)
+                    value (fn (ScalarFunction.ListContains false) [ values.Expr; wanted.Expr ] LogicalTypes.Boolean) LogicalTypes.Boolean
+                | "map_extract_value" -> mapLookup binder span args.[0] call.Arguments.[1].Span args.[1]
+                | _ ->
+                    // A list of the one value, or without an item where the map lacks the key.
+                    let key = mapKey binder call.Arguments.[1].Span keyType args.[1]
+                    holding [ args.[0]; key ] (function
+                        | [ m; key ] ->
+                            let found = listValue [ SqlMaps.get m.Expr key.Expr valueType ] valueType
+                            ofMap m (value (ScalarExpr.Conditional(has m key, found.Expr, lit (LiteralValue.EmptyList valueType))) found.Type)
+                        | _ -> f.NotHere())
+            | _ -> fail binder call.Arguments.[0].Span $"{name}() takes a map, not {SqlTypes.display args.[0].Type}" None
+        | "struct_concat" ->
+            // The fields of all of them, in their order; those of a NULL struct are NULL.
+            if args.IsEmpty then fail binder span "struct_concat() takes structs: one at least" None
+            let fieldsOf = args |> List.mapi (fun i v -> match SqlTypes.classify v.Type with SqlTypeClass.Struct fields -> fields | _ -> fail binder call.Arguments.[i].Span $"struct_concat() takes structs, not {SqlTypes.display v.Type}" None)
+            fieldsOf
+            |> List.mapi (fun i fields -> fields |> List.map (fun (field, _) -> i, field))
+            |> List.concat
+            |> List.groupBy (fun (_, field) -> field.ToUpperInvariant())
+            |> List.tryFind (fun (_, alike) -> alike.Length > 1)
+            |> Option.iter (fun (_, alike) ->
+                let i, field = List.last alike
+                fail binder call.Arguments.[i].Span $"Two of the structs have a field {field}" (Some "struct_update(s, name := value) gives a field another value."))
+            holding args (fun args -> List.map2 (fun whole fields -> fields |> List.mapi (fun i (field, t) -> field, fieldIn whole i (field, t))) args fieldsOf |> List.concat |> structValue)
+        | "struct_update" ->
+            // A field of the name gets the value, and the name as it is written; the others come behind the struct's.
+            match args, call.Arguments with
+            | [ whole; { Expr = ScalarExpr.Function(ScalarFunction.AsStruct, _, _) } as given ], [ target; { Kind = SqlExprKind.StructLiteral names } ] ->
+                match SqlTypes.classify whole.Type, SqlTypes.classify given.Type with
+                | SqlTypeClass.Struct had, SqlTypeClass.Struct changes ->
+                    let isNamed (field: string) (name: SqlIdentifier) = String.Equals(name.Text, field, StringComparison.OrdinalIgnoreCase)
+                    holding [ whole; given ] (function
+                        | [ whole; given ] ->
+                            let changes = List.zip changes names |> List.mapi (fun i (change, (written, _)) -> written, (fst change, fieldIn given i change))
+                            let kept = had |> List.mapi (fun i (field, t) -> changes |> List.tryFind (fst >> isNamed field) |> Option.map snd |> Option.defaultWith (fun () -> field, fieldIn whole i (field, t)))
+                            let added = changes |> List.filter (fun (name, _) -> not (had |> List.exists (fun (field, _) -> isNamed field name))) |> List.map snd
+                            structValue (kept @ added)
+                        | _ -> f.NotHere())
+                | _ -> fail binder target.Span $"struct_update() takes a struct, not {SqlTypes.display whole.Type}" None
+            | _ -> fail binder span "struct_update() takes a struct and the fields to change" (Some "Write struct_update(s, name := value).")
+        | "struct_extract_at" ->
+            arity [ 2 ]
+            match SqlTypes.classify args.[0].Type, args.[1].Expr with
+            | SqlTypeClass.Null, _
+            | SqlTypeClass.Struct _, ScalarExpr.Literal(LiteralValue.Null _) -> nullOf LogicalTypes.Null
+            | SqlTypeClass.Struct _, ScalarExpr.Literal(LiteralValue.Int32 _) -> mapLookup binder span args.[0] call.Arguments.[1].Span args.[1]
+            | SqlTypeClass.Struct _, _ -> fail binder call.Arguments.[1].Span "The place of a field is a whole number written as a literal, as the type of the value depends on it" None
+            | _ -> fail binder call.Arguments.[0].Span $"struct_extract_at() takes a struct, not {SqlTypes.display args.[0].Type}" None
+        | "struct_keys"
+        | "struct_values" ->
+            arity [ 1 ]
+            let whole = args.[0]
+            let unlessNull (made: SqlValue) = value (ScalarExpr.Conditional(ScalarExpr.Unary(UnaryOp.IsNull, whole.Expr), lit (LiteralValue.Null made.Type), made.Expr)) made.Type
+            match SqlTypes.classify whole.Type with
+            | SqlTypeClass.Null -> nullOf (if name = "struct_keys" then LogicalType.ListOf LogicalTypes.String else LogicalTypes.Null)
+            | SqlTypeClass.Struct fields when name = "struct_keys" -> unlessNull (listValue (fields |> List.map (fst >> str)) LogicalTypes.String)
+            | SqlTypeClass.Struct fields ->
+                // DuckDB gives a struct without names. Values of one type are a list as well, which is read by the same numbers.
+                match fields |> List.distinctBy (fun (_, t) -> t.Display) with
+                | [ _, t ] ->
+                    holding [ whole ] (fun held ->
+                        let whole = held.Head
+                        let made = listValue (fields |> List.mapi (fun i field -> (fieldIn whole i field).Expr)) t
+                        value (ScalarExpr.Conditional(ScalarExpr.Unary(UnaryOp.IsNull, whole.Expr), lit (LiteralValue.Null made.Type), made.Expr)) made.Type)
+                | _ ->
+                    let types = fields |> List.map (fun (field, t) -> $"{field} {SqlTypes.display t}") |> String.concat ", "
+                    fail binder span $"struct_values() gives a list where the values are of one type, and these are not: {types}" (Some "There are no structs without names: read the fields, s.a, or s[1] by their places.")
+            | _ -> fail binder call.Arguments.[0].Span $"{name}() takes a struct, not {SqlTypes.display whole.Type}" None
+        | "struct_contains"
+        | "struct_has" -> fail binder span $"{name}() looks through a struct without names, and there are none" (Some "Write x IN (a, b, c), or list_contains([a, b, c], x).")
+        | "struct_indexof"
+        | "struct_position" -> fail binder span $"{name}() looks through a struct without names, and there are none" (Some "Write list_position([a, b, c], x).")
+        | "remap_struct" -> fail binder span "remap_struct() is not supported" (Some "Write the struct out, {'v1': s.j, 'v2': NULL::INTEGER}, or CAST(s AS STRUCT(...)), which finds the fields by their names.")
         | _ -> f.NotHere()

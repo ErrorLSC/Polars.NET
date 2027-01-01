@@ -207,7 +207,7 @@ module internal SqlListFunctions =
     let names =
         ofOneList
         + set [ "list_contains"; "array_contains"; "list_has"; "list_position"; "list_indexof"; "array_position"; "array_indexof"; "list_intersect"; "array_intersect"
-                "list_has_any"; "array_has_any"; "list_has_all"; "array_has_all"; "flatten"; "list_slice"; "array_slice"; "list_reverse"
+                "list_has_any"; "array_has_any"; "list_has_all"; "array_has_all"; "flatten"; "regexp_split_to_table"; "list_slice"; "array_slice"; "list_reverse"
                 "array_reverse"; "list_sort"; "array_sort"; "list_reverse_sort"; "array_reverse_sort"; "list_distinct"; "array_distinct"
                 "list_append"; "array_append"; "array_push_back"; "list_prepend"; "array_prepend"; "array_push_front"; "list_concat"; "array_concat"
                 "list_cat"; "array_cat"; "array_to_string"; "array_to_string_comma_default"; "array_pop_back"; "array_pop_front"; "list_resize"; "array_resize"
@@ -497,12 +497,8 @@ module internal SqlListFunctions =
             match args.[1].Expr with
             | ScalarExpr.Literal(LiteralValue.Int32 1) -> ()
             | _ -> fail binder call.Arguments.[1].Span $"{name}() numbers the items of a list, its dimension 1, alone" (Some $"Write {name}(list, 1).")
-            let rec givesRows (e: SqlExpr) =
-                match e.Kind with
-                | SqlExprKind.Function called when (match SqlCalls.functionName called with Some("unnest" | "generate_subscripts") -> true | _ -> false) -> true
-                | _ -> SqlCalls.children e |> List.exists givesRows
             match binder.WindowsRefused, binder.Unnests with
-            | None, SqlUnnests.Items _ when givesRows call.Arguments.[0] -> refuse "over UNNEST"
+            | None, SqlUnnests.Items _ when SqlCalls.rowCalls call.Arguments.[0] > 0 -> refuse "over UNNEST"
             | Some where, _
             | None, SqlUnnests.Refused where -> refuse where
             | None, SqlUnnests.Items rowsOf ->
@@ -510,6 +506,14 @@ module internal SqlListFunctions =
                 else
                     listArg 0 |> ignore
                     rowsOf (value (fn ScalarFunction.ListNumbers [ args.[0].Expr ] longs) longs)
+        | "regexp_split_to_table" ->
+            // The parts of a text between the matches of a pattern, a row each: UNNEST in SELECT of regexp_split_to_array.
+            let refuse (where: string) = fail binder span $"{name}() gives rows, and is not allowed {where}" (Some "Use it in the SELECT of a query in FROM, or write FROM regexp_split_to_table(text, pattern).")
+            match binder.WindowsRefused, binder.Unnests with
+            | None, SqlUnnests.Items _ when call.Arguments |> List.exists (fun a -> SqlCalls.rowCalls a > 0) -> refuse "over UNNEST"
+            | Some where, _
+            | None, SqlUnnests.Refused where -> refuse where
+            | None, SqlUnnests.Items rowsOf -> rowsOf (SqlTextFunctions.bind (SqlScalarCall(binder, span, "regexp_split_to_array", call, args)))
         | "list_unique"
         | "array_unique" ->
             // How many items there are that differ, NULL none of them.
