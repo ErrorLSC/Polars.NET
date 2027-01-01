@@ -18,7 +18,7 @@ namespace Kaminari.Inazuma.Execution;
 /// <param name="active">The rows of the branch it is computed for, where the program may fail.</param>
 internal sealed unsafe class FoldStep(int target, int lists, int first, int[] rows, Pipeline body, StorageType item, StorageType state, ActiveRows active) : Step
 {
-    public override IEnumerable<int> Reads => [lists, .. first < 0 ? (int[])[] : [first], .. rows, .. active.Tests.Select(static t => t.Test)];
+    public override IEnumerable<int> Reads => [lists, .. first < 0 ? (int[])[] : [first], .. rows, .. active.Registers];
 
     public override int Writes => target;
 

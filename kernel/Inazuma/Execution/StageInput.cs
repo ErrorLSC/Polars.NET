@@ -368,19 +368,20 @@ internal sealed class StageInput(Stage stage, SharedRows?[] gathered, EngineOpti
                 MostRows = pipeline.MostRows - skipped,
                 MayEnd = options.MayEnd || stage.Route(_at).Any(p => stage.Pipelines[p].Counts),
                 FromEnd = pipeline.FromEnd,
-                Dictionaries = (bool[])[.. _given.Select(c => ReadByFunctions(pipeline, c.Register))] is var kept && kept.Contains(true) ? kept : null,
+                Dictionaries = ReadByFunctions(pipeline) is { Count: > 0 } kept && _given.Any(c => kept.Contains(c.Register)) ? [.. _given.Select(c => kept.Contains(c.Register))] : null,
                 Fields = _given.Any(static c => c.Fields is not null) ? [.. _given.Select(static c => c.Fields)] : null,
             });
             (_skip, _number) = (_skip - skipped, skipped); // the rows passed over have their numbers
         }
     }
 
-    // Whether the steps that read a column all compute a dictionary's entries once, and one of them asks for it. (It may go on besides, to be put out, grouped or sorted by: what
+    // The columns whose steps all compute a dictionary's entries once, and one of them asks for it. (It may go on besides, to be put out, grouped or sorted by: what
     // takes it there looks its rows up at little cost. A step that would lay it out again, as one that joins strings, may cost more than the others save.)
-    private static bool ReadByFunctions(Pipeline pipeline, int register)
+    private static HashSet<int> ReadByFunctions(Pipeline pipeline)
     {
-        Step[] readers = [.. pipeline.Steps.Where(s => s.Reads.Contains(register))];
-        return readers.Any(static s => s.AsksEntries) && readers.All(static s => s.TakesEntries || s is FilterStep);
+        HashSet<int> asked = [.. pipeline.Steps.Where(static s => s.AsksEntries).SelectMany(static s => s.Reads)];
+        if (asked.Count > 0) asked.ExceptWith(pipeline.Steps.Where(static s => !s.TakesEntries && s is not FilterStep).SelectMany(static s => s.Reads));
+        return asked;
     }
 
     /// <summary>How many rows the joins on the way make of one that enters at <paramref name="entry"/>, about.</summary>

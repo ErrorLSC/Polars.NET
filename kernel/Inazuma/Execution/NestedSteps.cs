@@ -235,7 +235,7 @@ internal sealed class ListIndicesStep(int target, int counts, ActiveRows active)
     /// <summary>The numbers the lists of a block hold at most: 1 GB of them.</summary>
     public const int Most = 1 << 27;
 
-    public override IEnumerable<int> Reads => [counts, .. active.Tests.Select(static t => t.Test)];
+    public override IEnumerable<int> Reads => [counts, .. active.Registers];
 
     public override int Writes => target;
 
@@ -384,7 +384,7 @@ internal abstract unsafe class MapMakingStep(int target, int[] parts, int guard,
     /// <summary>The maps of the rows wanted; those with a null key in <paramref name="nullKeys"/> (null: none).</summary>
     protected abstract ColumnBlock Make(ReadOnlySpan<ColumnBlock> parts, int length, ReadOnlySpan<ulong> rows, BlockScratch scratch, out ulong* nullKeys);
 
-    public override IEnumerable<int> Reads => guard < 0 ? [.. parts, .. active.Tests.Select(static t => t.Test)] : [.. parts, guard, .. active.Tests.Select(static t => t.Test)];
+    public override IEnumerable<int> Reads => guard < 0 ? [.. parts, .. active.Registers] : [.. parts, guard, .. active.Registers];
 
     public override int Writes => target;
 

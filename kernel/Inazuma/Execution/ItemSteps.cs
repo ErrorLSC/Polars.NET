@@ -35,7 +35,7 @@ internal enum ItemResult
 /// <param name="active">The rows of the branch it is computed for, where the program may fail.</param>
 internal sealed unsafe class ItemsStep(int target, int lists, int[] rows, Pipeline body, StorageType storage, ItemResult result, ActiveRows active) : Step
 {
-    public override IEnumerable<int> Reads => [lists, .. rows, .. active.Tests.Select(static t => t.Test)];
+    public override IEnumerable<int> Reads => [lists, .. rows, .. active.Registers];
 
     public override int Writes => target;
 

@@ -14,7 +14,7 @@ internal sealed class UserCallStep(int target, int[] inputs, UserFunction functi
 {
     private readonly CultureInfo _culture = CultureInfo.CurrentCulture;
 
-    public override IEnumerable<int> Reads => [.. inputs, .. active.Tests.Select(static t => t.Test)];
+    public override IEnumerable<int> Reads => [.. inputs, .. active.Registers];
 
     public override int Writes => target;
 

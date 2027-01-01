@@ -22,6 +22,9 @@ internal sealed unsafe record ActiveRows((int Test, bool When)[] Tests)
 {
     public static ActiveRows All { get; } = new([]);
 
+    /// <summary>The registers of the tests: asked of every step for every column, and as many as the branches before this one.</summary>
+    public int[] Registers { get; } = [.. Tests.Select(static t => t.Test)];
+
     /// <summary>These rows as a mask.</summary>
     public Span<ulong> Load(Worker worker)
     {
@@ -54,7 +57,7 @@ internal sealed unsafe record ActiveRows((int Test, bool When)[] Tests)
 /// </summary>
 internal abstract unsafe class CheckedStep(int target, ActiveRows? active, ScalarExpr? shown) : Step
 {
-    public sealed override IEnumerable<int> Reads => active is null ? Inputs : [.. Inputs, .. active.Tests.Select(static t => t.Test)];
+    public sealed override IEnumerable<int> Reads => active is null ? Inputs : [.. Inputs, .. active.Registers];
 
     public sealed override int Writes => target;
 
@@ -180,7 +183,7 @@ internal sealed unsafe class DigitsStep(int target, int source, IntegerType type
 /// </summary>
 internal sealed class PresentStep(int target, int value, int[] shown, string message, ActiveRows active) : Step
 {
-    public override IEnumerable<int> Reads => [value, .. shown, .. active.Tests.Select(static t => t.Test)];
+    public override IEnumerable<int> Reads => [value, .. shown, .. active.Registers];
 
     public override int Writes => target;
 
@@ -218,7 +221,7 @@ internal sealed class PresentStep(int target, int value, int[] shown, string mes
 /// </summary>
 internal sealed unsafe class CountCheckStep(int target, int count, int value, CountCheck check, ActiveRows active) : Step
 {
-    public override IEnumerable<int> Reads => [count, value, .. active.Tests.Select(static t => t.Test)];
+    public override IEnumerable<int> Reads => [count, value, .. active.Registers];
 
     public override int Writes => target;
 
@@ -339,7 +342,7 @@ internal sealed unsafe class FloatingToDecimalStep(int target, int source, bool 
 /// </summary>
 internal sealed class ListedStep(int target, int value, int isListed, string message, ActiveRows active) : Step
 {
-    public override IEnumerable<int> Reads => [value, isListed, .. active.Tests.Select(static t => t.Test)];
+    public override IEnumerable<int> Reads => [value, isListed, .. active.Registers];
 
     public override int Writes => target;
 
