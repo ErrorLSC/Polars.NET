@@ -393,7 +393,13 @@ module ScalarExprOps =
         | ScalarExpr.InList(target, _, _, _) -> collectColumns target
         | ScalarExpr.EnumConvert(_, inner, _) -> collectColumns inner
 
-    /// Checks whether an expression contains an aggregate function.
+    /// The list an expression aggregates the items of (`ListEval [list; Median(Column "")]`): that aggregate is one of each row's own items, none of the rows.
+    let (|OverItems|_|) (expr: ScalarExpr) : ScalarExpr option =
+        match expr with
+        | ScalarExpr.Function(fn, [ list; ScalarExpr.Aggregation(_, Some(ScalarExpr.Column ""), _) ], _) when hasElementLambda fn -> Some list
+        | _ -> None
+
+    /// Checks whether an expression contains an aggregate function of the rows.
     let rec containsAggregation (expr: ScalarExpr) : bool =
         match expr with
         | ScalarExpr.Aggregation _ -> true
@@ -401,6 +407,7 @@ module ScalarExprOps =
         | ScalarExpr.Unary(_, inner)
         | ScalarExpr.Cast(inner, _, _)
         | ScalarExpr.EnumConvert(_, inner, _) -> containsAggregation inner
+        | OverItems list -> containsAggregation list
         | ScalarExpr.Function(_, args, _) -> args |> List.exists containsAggregation
         | ScalarExpr.Window(inner, _, _, _)
         | ScalarExpr.SortBy(inner, _) -> containsAggregation inner

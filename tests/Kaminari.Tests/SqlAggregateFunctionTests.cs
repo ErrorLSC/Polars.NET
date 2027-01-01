@@ -75,6 +75,12 @@ public sealed class SqlAggregateFunctionTests
     [InlineData("SELECT DISTINCT ON (x % 2) x FROM range(7) t(x) ORDER BY x % 2, {'a': -x}", "6/5")]
     public void The_first_rows_by_a_nested_key(string sql, string expected) => Assert.Equal(expected, SqlAnswers.Of(sql));
 
+    /// <summary>An aggregate of each list's items is none of the rows of a subquery, whose aggregates are worked out for all values of the row it reads.</summary>
+    [Theory]
+    [InlineData("SELECT (SELECT list_median(list(x)) + max(x) FROM range(6) u(x) WHERE x % 3 = g) FROM range(3) t(g) ORDER BY g", "4.5/6.5/8.5")]
+    [InlineData("SELECT (SELECT max(list_median([x, g])) FROM range(6) u(x) WHERE x % 3 = g) FROM range(3) t(g) ORDER BY g", "1.5/2.5/3.5")]
+    public void The_items_of_lists_in_a_subquery(string sql, string expected) => Assert.Equal(expected, SqlAnswers.Of(sql));
+
     // d: numbers with both zeros, NaN and nulls; b: few values, and nulls.
     private const string Mixed = """
         (SELECT i, h, CASE WHEN h % 11 = 0 THEN NULL ELSE h % 9 END b, CASE h % 13 WHEN 0 THEN NULL WHEN 1 THEN 'nan'::DOUBLE WHEN 2 THEN '-0.0'::DOUBLE WHEN 3 THEN 0 ELSE h % 97 / 4.0 END d

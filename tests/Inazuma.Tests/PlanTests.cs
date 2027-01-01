@@ -616,4 +616,13 @@ public sealed partial class PlanTests
         var error = Assert.Throws<InvalidDataException>(() => Tables.Run(Scan(source.Schema), source));
         Assert.Contains("'liar' gave column 'a' as int64, not int32", error.Message);
     }
+
+    /// <summary>What is made of each row's list is no aggregate of the rows: a projection of it is not taken for one row.</summary>
+    [Fact]
+    public void AnAggregateOfAListsItems_IsNoneOfTheRows()
+    {
+        ScalarExpr OfItems(ScalarExpr list) => Fn(ScalarFunction.ListEval, list, Agg(AggKind.Median, Col("")));
+        Assert.False(ScalarExprOps.containsAggregation(OfItems(Col("l"))));
+        Assert.True(ScalarExprOps.containsAggregation(OfItems(Agg(AggKind.List, Col("x")))));
+    }
 }

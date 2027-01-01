@@ -105,11 +105,13 @@ module internal Decorrelation =
     let rec private collectAggregations (expr: ScalarExpr) : ScalarExpr list =
         match expr with
         | ScalarExpr.Aggregation _ -> [ expr ]
+        | ScalarExprOps.OverItems list -> collectAggregations list
         | _ -> ScalarExprOps.children expr |> List.collect collectAggregations
 
     let rec private replaceAggregations (replace: ScalarExpr -> ScalarExpr) (expr: ScalarExpr) : ScalarExpr =
         match expr with
         | ScalarExpr.Aggregation _ -> replace expr
+        | ScalarExprOps.OverItems list -> mapChildren (fun part -> if obj.ReferenceEquals(part, list) then replaceAggregations replace part else part) expr
         | _ -> mapChildren (replaceAggregations replace) expr
 
     let rec private replaceSubqueries (replace: int -> ScalarExpr option) (expr: ScalarExpr) : ScalarExpr =
