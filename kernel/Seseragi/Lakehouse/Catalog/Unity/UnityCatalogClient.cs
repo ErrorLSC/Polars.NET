@@ -546,23 +546,8 @@ public sealed partial class UnityCatalogClient : IDisposable
     /// <summary>A Unity Catalog error (<c>{"error_code": ..., "message": ...}</c>) as <c>CODE: message</c>; null for another body.</summary>
     internal static string? Explain(ReadOnlySpan<byte> body)
     {
-        JsonSlot root;
-        try
-        {
-            root = CatalogJson.Root(body);
-        }
-        catch (CatalogException)
-        {
-            return null;
-        }
         Span<JsonSlot> f = stackalloc JsonSlot[ErrorNames.Length];
-        CatalogJson.Fields(body, root, ErrorNames, f);
-        return (CatalogJson.Str(body, f[0]), CatalogJson.Str(body, f[1])) switch
-        {
-            ({ } code, { } message) => $"{code}: {message}",
-            (null, { } message) => message,
-            ({ } code, null) => code,
-            _ => null,
-        };
+        CatalogJson.Fields(body, CatalogJson.RootOrNone(body), ErrorNames, f);
+        return CatalogJson.ErrorText(CatalogJson.Str(body, f[0]), CatalogJson.Str(body, f[1]));
     }
 }

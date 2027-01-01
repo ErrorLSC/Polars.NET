@@ -1,6 +1,7 @@
 using System.Collections;
 using Kaminari.Sazanami.Concurrency;
 using Kaminari.Sazanami.Network;
+using Kaminari.Seseragi.Files.IO;
 using Kaminari.Seseragi.Lakehouse.Storage.Azure;
 using Kaminari.Seseragi.Lakehouse.Storage.Http;
 using Kaminari.Seseragi.Lakehouse.Storage.Gcs;
@@ -81,12 +82,10 @@ public static class CloudStorage
         string? awsCredentialsFile, RenewableCredentials? renewable, bool async, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(url);
-        string scheme = CloudSchemes.SchemeOf(url);
+        (string scheme, string authority, string prefix) = UrlParts.TryParse(url, out UrlParts parts)
+            ? (parts.LowerScheme, parts.Authority.ToString(), parts.Key.TrimEnd('/').ToString())
+            : ("", "", "");
         CloudKind kind = CloudSchemes.KindOfScheme(scheme);
-        string rest = scheme.Length == 0 ? "" : url[(scheme.Length + 3)..].TrimEnd('/');
-        int slash = rest.IndexOf('/');
-        string authority = slash < 0 ? rest : rest[..slash];
-        string prefix = slash < 0 ? "" : rest[(slash + 1)..];
         if (authority.Length == 0 && kind is CloudKind.S3 or CloudKind.Azure or CloudKind.Gcs)
             return (null, $"'{url}' names no bucket or container");
 

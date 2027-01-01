@@ -11,6 +11,7 @@ The HTTP and JSON that the catalog clients share. The retries themselves are `Ht
 | Another way to authorize requests | implement `ICatalogAuth` |
 | The service's own error model in messages | an `ErrorExplainer`, given to `CatalogTransport` |
 | The fields of an answer | `CatalogJson.Root`, `Fields`, then `Str`, `Required`, `Long`, `Millis`, `Strings`, `Map` |
+| An error answer's code and message as a message tells them | `CatalogJson.RootOrNone`, `ErrorText` |
 | One page of a list, with the next page's token | `CatalogJson.Page` |
 | A request's body | `CatalogJson.Write` (dispose it after the request) |
 

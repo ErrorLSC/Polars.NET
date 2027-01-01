@@ -31,6 +31,23 @@ internal static class CatalogJson
         return root.Type == JsonTokenType.StartObject ? root : throw new CatalogException("The catalog response is not a JSON object.");
     }
 
+    /// <summary>The object an error answer holds; nothing (whose fields are all missing) when it is no JSON object.</summary>
+    public static JsonSlot RootOrNone(ReadOnlySpan<byte> source)
+    {
+        try
+        {
+            return JsonFields.Root(source);
+        }
+        catch (JsonSyntaxException)
+        {
+            return default;
+        }
+    }
+
+    /// <summary>An error's code and message as messages tell them: <c>code: message</c>, either alone; null for neither.</summary>
+    public static string? ErrorText(string? code, string? message) =>
+        code is null ? message : message is null ? code : $"{code}: {message}";
+
     /// <summary>Whether the slot holds an object.</summary>
     public static bool IsObject(JsonSlot slot) => slot.Type == JsonTokenType.StartObject;
 

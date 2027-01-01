@@ -40,7 +40,7 @@ internal static class SigV4
         string method, string canonicalPath, string canonicalQuery, IReadOnlyDictionary<string, string> headers,
         string payloadHash, AwsCredential credential, string region, string service, DateTimeOffset time)
     {
-        string amzDate = time.UtcDateTime.ToString("yyyyMMdd'T'HHmmss'Z'", CultureInfo.InvariantCulture);
+        string amzDate = AmzDate(time);
         string date = amzDate[..8];
 
         var sorted = headers.OrderBy(h => h.Key, StringComparer.Ordinal).ToList();

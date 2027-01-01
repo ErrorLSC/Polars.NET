@@ -768,32 +768,16 @@ internal sealed partial class IcebergRestClient : IDisposable
     /// <summary>An Iceberg error answer (<c>{"error": {"message", "type", "code"}}</c>) as "type: message", its stack left out.</summary>
     private static string? Explain(ReadOnlySpan<byte> body)
     {
-        JsonSlot root;
-        try
-        {
-            root = CatalogJson.Root(body);
-        }
-        catch (CatalogException)
-        {
-            return null;
-        }
         Span<JsonSlot> f = stackalloc JsonSlot[1];
-        CatalogJson.Fields(body, root, ErrorNames, f);
+        CatalogJson.Fields(body, CatalogJson.RootOrNone(body), ErrorNames, f);
         return ErrorText(body, f[0]);
     }
 
     /// <summary>An error model (<c>{"message", "type", "code"}</c>) as messages tell it: <c>type: message</c>, either alone; null when it tells neither (or is no object).</summary>
     private static string? ErrorText(ReadOnlySpan<byte> s, JsonSlot error)
     {
-        if (!CatalogJson.IsObject(error)) return null;
         Span<JsonSlot> e = stackalloc JsonSlot[ErrorModelNames.Length];
         CatalogJson.Fields(s, error, ErrorModelNames, e);
-        return (CatalogJson.Str(s, e[1]), CatalogJson.Str(s, e[0])) switch
-        {
-            ({ } type, { } message) => $"{type}: {message}",
-            (null, { } message) => message,
-            ({ } type, null) => type,
-            _ => null,
-        };
+        return CatalogJson.ErrorText(CatalogJson.Str(s, e[1]), CatalogJson.Str(s, e[0]));
     }
 }

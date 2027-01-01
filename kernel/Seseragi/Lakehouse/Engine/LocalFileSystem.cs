@@ -45,6 +45,19 @@ public sealed class LocalFileSystem : IWritableFileSystem, ITailReadable
                                       + $"their paths under it: '{path}' is not one.", nameof(path))
         : Resolve(path);
 
+    /// <summary>The file at a path, open for reading; null when there is none.</summary>
+    private SafeFileHandle? Open(string path)
+    {
+        try
+        {
+            return File.OpenHandle(Resolve(path));
+        }
+        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return null;
+        }
+    }
+
     /// <inheritdoc/>
     public ValueTask<IReadOnlyList<FileEntry>> ListAsync(string directory, string? startFrom, bool async, CancellationToken cancellationToken)
     {
@@ -85,15 +98,7 @@ public sealed class LocalFileSystem : IWritableFileSystem, ITailReadable
     private bool TryReadAll(string path, IBufferWriter<byte> into)
     {
         ArgumentNullException.ThrowIfNull(into);
-        SafeFileHandle file;
-        try
-        {
-            file = File.OpenHandle(Resolve(path));
-        }
-        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException)
-        {
-            return false;
-        }
+        if (Open(path) is not { } file) return false;
         using (file)
         {
             // Straight into the caller's buffer, as much as the file holds (it may grow while read).
@@ -124,15 +129,7 @@ public sealed class LocalFileSystem : IWritableFileSystem, ITailReadable
     private FileTail? ReadTail(string path, int length)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(length);
-        SafeFileHandle file;
-        try
-        {
-            file = File.OpenHandle(Resolve(path));
-        }
-        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException)
-        {
-            return null;
-        }
+        if (Open(path) is not { } file) return null;
         using (file)
         {
             long size = RandomAccess.GetLength(file);
@@ -167,15 +164,7 @@ public sealed class LocalFileSystem : IWritableFileSystem, ITailReadable
     private int ReadRange(string path, long offset, Span<byte> destination)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(offset);
-        SafeFileHandle file;
-        try
-        {
-            file = File.OpenHandle(Resolve(path));
-        }
-        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException)
-        {
-            return -1;
-        }
+        if (Open(path) is not { } file) return -1;
         using (file)
         {
             int total = 0;

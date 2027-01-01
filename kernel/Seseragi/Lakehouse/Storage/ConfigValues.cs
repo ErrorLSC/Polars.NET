@@ -1,19 +1,11 @@
 using System.Collections.Frozen;
+using Kaminari.Seseragi.Lakehouse.Storage.Http;
 
 namespace Kaminari.Seseragi.Lakehouse.Storage;
 
 /// <summary>Configuration values read as the Rust <c>object_store</c> library reads them.</summary>
 internal static class ConfigValues
 {
-    /// <summary>The HTTP client keys every store accepts (each store also takes them behind its own prefix).</summary>
-    public static readonly string[] ClientKeys =
-    [
-        "allow_http", "allow_invalid_certificates", "connect_timeout", "default_content_type", "http1_only",
-        "http2_only", "http2_keep_alive_interval", "http2_keep_alive_timeout", "http2_keep_alive_while_idle",
-        "http2_max_frame_size", "pool_idle_timeout", "pool_max_idle_per_host", "proxy_url", "proxy_ca_certificate",
-        "proxy_excludes", "randomize_addresses", "timeout", "user_agent",
-    ];
-
     /// <summary>Client keys that change nothing for the managed clients.</summary>
     public static readonly string[] HarmlessClientKeys =
     [
@@ -21,6 +13,9 @@ internal static class ConfigValues
         "http2_keep_alive_interval", "http2_keep_alive_timeout", "http2_keep_alive_while_idle", "http2_max_frame_size",
         "pool_idle_timeout", "pool_max_idle_per_host", "randomize_addresses",
     ];
+
+    /// <summary>The HTTP client keys every store accepts (each store also takes them behind its own prefix).</summary>
+    private static readonly string[] ClientKeys = [.. HarmlessClientKeys, .. HttpOptions.Keys];
 
     /// <summary>
     /// A store's key names: each canonical key by every spelling object_store accepts, case ignored (as the library
