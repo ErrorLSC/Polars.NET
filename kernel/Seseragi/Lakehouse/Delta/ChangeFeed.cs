@@ -158,7 +158,8 @@ public static class ChangeFeed
         List<ChangeFile> result = [];
         for (long version = startVersion; version <= end; version++)
         {
-            List<DeltaAction> actions = (await ActionParser.ParseFileAsync(fileSystem, LogFile.CommitPath(version), async, cancellationToken).ConfigureAwait(false))
+            // Where the timeline has it: a catalog's ratified commit not yet published is read too.
+            List<DeltaAction> actions = (await ActionParser.ParseFileAsync(fileSystem, timeline.PathOf(version), async, cancellationToken).ConfigureAwait(false))
                 ?? throw new DeltaException($"The commit of version {version} disappeared while reading the log.");
 
             bool metadataChanged = false;

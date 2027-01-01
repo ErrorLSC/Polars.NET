@@ -63,6 +63,16 @@ public class CatalogManagedTests
     }
 
     [Fact]
+    public void TheChangeFeed_ReadsRatifiedCommitsNotYetPublished()
+    {
+        var (store, catalog) = NewTable();
+        catalog.RatifyStaged(1, string.Join("\n", CommitInfoLine(1001), Lines.Add("a.parquet")));
+
+        List<ChangeFile> changes = ChangeFeed.Read(new CatalogManagedFileSystem(store, catalog), 1, requireEnabled: false);
+        Assert.Equal(["a.parquet"], changes.Select(c => c.Path));
+    }
+
+    [Fact]
     public void ACommit_IsStaged_Ratified_ThenPublished()
     {
         var (store, catalog) = NewTable();
