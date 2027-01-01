@@ -17,6 +17,17 @@ public class DeltaException : Exception
 /// <summary>There is no Delta table at the location: the log directory holds no commit.</summary>
 public sealed class DeltaTableNotFoundException(string message) : DeltaException(message);
 
+/// <summary>Files of a version that is to be brought back were deleted, by a vacuum most likely: nothing was committed.</summary>
+public sealed class DeltaFilesMissingException(long version, IReadOnlyList<string> files) : DeltaException(
+    $"{files.Count} file(s) of version {version} no longer exist (vacuumed?), such as {string.Join(", ", files.Take(5))}. Restore with missing files ignored to bring back the rest.")
+{
+    /// <summary>The version.</summary>
+    public long Version { get; } = version;
+
+    /// <summary>The files, by their paths under the table.</summary>
+    public IReadOnlyList<string> Files { get; } = files;
+}
+
 /// <summary>
 /// The table's protocol or metadata is not one this kernel can honour: a protocol version or table feature it does not
 /// implement, metadata the protocol does not allow (malformed clustering, constraints or invariants), or an action

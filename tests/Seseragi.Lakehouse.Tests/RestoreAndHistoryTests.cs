@@ -88,7 +88,7 @@ public class RestoreAndHistoryTests
         fs.Delete("a.parquet");
         Snapshot current = Snapshot.Load(fs);
 
-        Assert.Contains("no longer exist", Assert.Throws<DeltaException>(() => Restore.Run(fs, current, Snapshot.Load(fs, 1))).Message);
+        Assert.Contains("no longer exist", Assert.Throws<DeltaFilesMissingException>(() => Restore.Run(fs, current, Snapshot.Load(fs, 1))).Message);
         Assert.Equal(current.Version, Snapshot.Load(fs).Version);
 
         RestoreResult result = Restore.Run(fs, current, Snapshot.Load(fs, 1), ignoreMissingFiles: true);

@@ -167,11 +167,18 @@ public static class Vacuum
 
         int directories = emptyCandidates.Count(fileSystem.DeleteDirectoryIfEmpty);
 
-        await Transaction.Start(fileSystem, snapshot, "VACUUM END")
-            .WithParameter("status", "COMPLETED")
-            .WithMetric("numDeletedFiles", deleted.Count)
-            .WithMetric("numVacuumedDirectories", directories)
-            .CommitAsync(clock, async, cancellationToken).ConfigureAwait(false);
+        // (The files are gone: where the table was altered meanwhile, that is told of the table as it is now.)
+        Snapshot? known = snapshot;
+        await ConflictRetry.RunAsync(async (async, ct) =>
+        {
+            Snapshot table = known ?? await Snapshot.LoadAsync(fileSystem, null, async, ct).ConfigureAwait(false);
+            known = null;
+            return await Transaction.Start(fileSystem, table, "VACUUM END")
+                .WithParameter("status", "COMPLETED")
+                .WithMetric("numDeletedFiles", deleted.Count)
+                .WithMetric("numVacuumedDirectories", directories)
+                .CommitAsync(clock, async, ct).ConfigureAwait(false);
+        }, ConflictRetry.DefaultAttempts, async, cancellationToken).ConfigureAwait(false);
         await RecordAsync(fileSystem, lastOutsideRetention, async, cancellationToken).ConfigureAwait(false);
         return new VacuumResult(deleted, deletedBytes, DryRun: false, directories);
     }

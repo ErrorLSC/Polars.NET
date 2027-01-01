@@ -246,7 +246,7 @@ internal static partial class DeltaKernelAlter
                     // partition directories unless the table randomizes file prefixes (as Spark).
                     foreach (AddAction add in DeltaKernelWrite.WriteFiles(
                         dml, dml.ScanFile(file), schema, plan.Now, checkNotNull: false, properties: metadata.Configuration, cancellationToken: token))
-                        plan.Adds.Add(DeltaKernelOptimize.Rearranged(add));
+                        plan.Adds.Add(Compaction.Rearranged(add));
                     plan.Remove(file, dataChange: false);
                 }
 

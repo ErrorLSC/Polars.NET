@@ -119,31 +119,18 @@ internal static class DeltaKernelOptimize
         string[]? zOrderBy = ZOrderColumns(snapshot, zOrderColumns);
 
         // Files of the chosen partitions, by partition.
-        List<List<AddAction>> partitions = [.. ByPartition(snapshot, snapshot.Files.Where(file => InPartitions(snapshot, file, filters)))];
+        List<List<AddAction>> partitions = [.. Compaction.ByPartition(snapshot, snapshot.Files.Where(file => InPartitions(snapshot, file, filters)))];
 
         List<List<AddAction>> bins = zOrderBy is null
-            ? [.. partitions.SelectMany(files => CompactionBins(files, targetFileSize))]
+            ? [.. partitions.SelectMany(files => Compaction.Bins(files, targetFileSize))]
             : partitions; // Z-ordering rewrites every file of a chosen partition
         if (bins.Count == 0) return null;
 
         var plan = new DmlPlan(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
         RewriteBins(table, bins, zOrderBy, targetFileSize, plan, cancellationToken);
 
-        var transaction = Transaction.Start(table.FileSystem, snapshot, "OPTIMIZE");
-        // Rewriting reads the files: a concurrent change to one of them is a conflict; new files are not.
-        transaction.ReadFiles(bins.SelectMany(b => b));
-        transaction.WithParameter("predicate", WherePredicate(partitionFilters))
-            .WithParameter("zOrderBy", JsonText.StringArray(zOrderColumns ?? []))
-            .WithParameter("clusterBy", "[]")
-            .WithParameter("auto", false);
+        Transaction transaction = Compaction.Begin(table.FileSystem, snapshot, bins.SelectMany(static b => b), WherePredicate(partitionFilters), zOrderColumns ?? []);
         return new Pending(transaction, plan, partitions.Sum(p => p.Count));
-
-        // Bins of one partition's files to compact into one file each: files below half the target size, or with a
-        // deletion vector, packed in size order up to 1.2 times the target. A bin worth no rewrite (a single file
-        // without a deletion vector) is dropped.
-        static IEnumerable<List<AddAction>> CompactionBins(List<AddAction> files, long target) =>
-            Pack(files.Where(f => f.Size < target / 2 || f.DeletionVector is not null), target)
-                .Where(bin => bin.Count > 1 || bin.Any(f => f.DeletionVector is not null));
 
         // The Z-order columns by the table's names (given in any case, as Spark resolves them); checked.
         static string[]? ZOrderColumns(Snapshot snapshot, string[]? zOrderColumns) => zOrderColumns is null ? null : [.. zOrderColumns.Select(column =>
@@ -164,58 +151,12 @@ internal static class DeltaKernelOptimize
         DmlTable table, string tablePath, Pending pending, bool async, CancellationToken cancellationToken)
     {
         (Transaction transaction, DmlPlan plan, int consideredFiles) = pending;
-        foreach (RemoveAction remove in plan.Removes) transaction.Add(remove);
-        foreach (AddAction add in plan.Adds) transaction.Add(add);
+        Compaction.AddTo(transaction, plan, consideredFiles);
         long removedBytes = plan.Removes.Sum(r => r.Size ?? 0), addedBytes = plan.Adds.Sum(a => a.Size);
         int vectorsRemoved = plan.Removes.Count(r => r.DeletionVector is not null);
-        transaction.WithMetric("numRemovedFiles", plan.Removes.Count)
-                   .WithMetric("numAddedFiles", plan.Adds.Count)
-                   .WithMetric("numRemovedBytes", removedBytes)
-                   .WithMetric("numAddedBytes", addedBytes)
-                   .WithMetric("numDeletionVectorsRemoved", vectorsRemoved)
-                   .WithMetric("totalConsideredFiles", consideredFiles);
-        // The size distribution of the files written, as Spark reports it.
-        long[] sizes = [.. plan.Adds.Select(f => f.Size).Order()];
-        if (sizes.Length > 0)
-        {
-            long Percentile(double q) => sizes[Math.Min(sizes.Length - 1, (int)(q * sizes.Length))];
-            transaction.WithMetric("minFileSize", sizes[0]).WithMetric("maxFileSize", sizes[^1])
-                       .WithMetric("p25FileSize", Percentile(0.25)).WithMetric("p50FileSize", Percentile(0.5))
-                       .WithMetric("p75FileSize", Percentile(0.75));
-        }
-
         long version = await TableCommits.CommitAsync(transaction, table.FileSystem, tablePath, async, cancellationToken).ConfigureAwait(false);
         return new DeltaOptimizeResult(version, plan.Removes.Count, plan.Adds.Count, removedBytes, addedBytes, vectorsRemoved);
     }
-
-    /// <summary>Files of one partition packed in size order into bins of up to 1.2 times the target size.</summary>
-    private static IEnumerable<List<AddAction>> Pack(IEnumerable<AddAction> files, long target)
-    {
-        long max = target + target / 5;
-        List<AddAction> bin = [];
-        long size = 0;
-        foreach (AddAction file in files.OrderBy(f => f.Size))
-        {
-            if (bin.Count > 0 && size + file.Size > max)
-            {
-                yield return bin;
-                bin = [];
-                size = 0;
-            }
-            bin.Add(file);
-            size += file.Size;
-        }
-        if (bin.Count > 0) yield return bin;
-    }
-
-    /// <summary>The files of the table grouped by partition (all of them in one group for an unpartitioned table).</summary>
-    private static IEnumerable<List<AddAction>> ByPartition(Snapshot snapshot, IEnumerable<AddAction> files) =>
-        files.GroupBy(f =>
-            {
-                Dictionary<string, string?> values = snapshot.PartitionValuesOf(f);
-                return string.Join("\u0001", snapshot.PartitionColumns.Select(c => values.GetValueOrDefault(c) is string v ? "V" + v : "N"));
-            }, StringComparer.Ordinal)
-            .Select(List<AddAction> (g) => [.. g]);
 
     // ------------------------------------------------------------------ reorg
 
@@ -264,7 +205,7 @@ internal static class DeltaKernelOptimize
         }
         else
         {
-            RewriteBins(table, [.. ByPartition(snapshot, files).SelectMany(p => Pack(p, targetFileSize))], null, targetFileSize, plan, cancellationToken);
+            RewriteBins(table, [.. Compaction.ByPartition(snapshot, files).SelectMany(p => Compaction.Pack(p, targetFileSize))], null, targetFileSize, plan, cancellationToken);
         }
 
         var transaction = Transaction.Start(table.FileSystem, snapshot, "REORG");
@@ -352,7 +293,7 @@ internal static class DeltaKernelOptimize
                      return (bin, Rewrite(table, bin, zOrderColumns, target, plan.Now, cancellationToken));
                  }, RewriteGroups.Window(bins.Select(static b => b.Sum(static f => f.Size)))))
         {
-            foreach (AddAction add in added) plan.Adds.Add(Rearranged(add));
+            foreach (AddAction add in added) plan.Adds.Add(Compaction.Rearranged(add));
             foreach (AddAction file in bin) plan.Remove(file, dataChange: false);
         }
     }
@@ -378,20 +319,6 @@ internal static class DeltaKernelOptimize
         }
         return DeltaKernelWrite.WriteFiles(table, rows, schema, now, checkNotNull: false, maxRows, approxBytesPerFile: 0, cancellationToken: cancellationToken);
     }
-
-    /// <summary>The same file, marked as rows rearranged rather than changed (clustered files with their cube).</summary>
-    internal static AddAction Rearranged(AddAction add, IReadOnlyDictionary<string, string?>? tags = null, string? clusteringProvider = null) => new()
-    {
-        Path = add.Path,
-        PartitionValues = add.PartitionValues,
-        Size = add.Size,
-        ModificationTime = add.ModificationTime,
-        DataChange = false,
-        Stats = add.Stats,
-        // The file's own tags (the IcebergCompat version) stay beside the clustering ones.
-        Tags = tags is null ? add.Tags : add.Tags is null ? tags : new Dictionary<string, string?>([.. add.Tags, .. tags], StringComparer.Ordinal),
-        ClusteringProvider = clusteringProvider ?? add.ClusteringProvider,
-    };
 
     // ------------------------------------------------------------------ liquid clustering
 
@@ -515,7 +442,7 @@ internal static class DeltaKernelOptimize
         foreach (AddAction add in DeltaKernelWrite.WriteFiles(
                      table, bucketed, table.Snapshot.Schema, plan.Now, checkNotNull: false, maxRows, approxBytesPerFile: 0, bucketColumn: BucketColumn,
                      cancellationToken: cancellationToken))
-            plan.Adds.Add(Rearranged(add, tags, Clustering.Provider));
+            plan.Adds.Add(Compaction.Rearranged(add, tags, Clustering.Provider));
 
         // The engine's arrays are released as soon as the buckets are made (else they wait for the collector).
         IArrowArray Buckets(IReadOnlyList<IArrowArray> arrays)

@@ -64,10 +64,7 @@ public static class Restore
             if (gone is null) restored.Add(file);
             else missing.Add(gone);
         }
-        if (missing.Count > 0 && !ignoreMissingFiles)
-            throw new DeltaException(
-                $"{missing.Count} file(s) of version {target.Version} no longer exist (vacuumed?), such as {string.Join(", ", missing.Take(5))}. " +
-                "Restore with missing files ignored to bring back the rest.");
+        if (missing.Count > 0 && !ignoreMissingFiles) throw new DeltaFilesMissingException(target.Version, missing);
         AddAction[] removed = [.. current.Files.Where(f => !targetKeys.Contains(Key(f)))];
 
         ProtocolAction? protocol = Protocol(current.Protocol, target.Protocol, protocolDowngradeAllowed);
