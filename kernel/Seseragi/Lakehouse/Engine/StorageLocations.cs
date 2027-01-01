@@ -1,11 +1,10 @@
 using Kaminari.Sazanami.Network;
 using Kaminari.Seseragi.Files.IO;
-using Kaminari.Seseragi.Lakehouse.Storage.Http;
 
-namespace Kaminari.Seseragi.Lakehouse.Storage;
+namespace Kaminari.Seseragi.Lakehouse.Engine;
 
 /// <summary>
-/// The paths of a table's files in the two forms they come in. A file system (<see cref="Engine.IFileSystem"/>), the
+/// The paths of a table's files in the two forms they come in. A file system (<see cref="IFileSystem"/>), the
 /// engine and Iceberg's metadata take them as plain text: a path relative to the table, a URL
 /// (<c>s3://bucket/dir/a b%.parquet</c>), a <c>file:</c> URI or a rooted local path, never percent-decoded. A Delta log
 /// writes them percent-encoded (URI paths): they are decoded once where they are read from it, and encoded where they

@@ -3,11 +3,13 @@ using System.Text.Json;
 using Kaminari.Sazanami.Json;
 using Kaminari.Sazanami.Text;
 using Kaminari.Seseragi.Lakehouse.Catalog.Http;
+using Kaminari.Seseragi.Lakehouse.Iceberg;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Manifests;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
+using Kaminari.Seseragi.Lakehouse.Iceberg.Scan;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Writing;
 
-namespace Kaminari.Seseragi.Lakehouse.Iceberg.Scan;
+namespace Kaminari.Seseragi.Lakehouse.Catalog.IcebergRest;
 
 /// <summary>
 /// The scan tasks a REST catalog planned (the spec's <c>ScanTasks</c>: <c>file-scan-tasks</c>, <c>delete-files</c>,

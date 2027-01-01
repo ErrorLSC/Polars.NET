@@ -193,9 +193,6 @@ internal static class TableDefinitions
     private static bool IsPartitionable(DeltaType type) =>
         type is DecimalType || type is PrimitiveType { Name: not (PrimitiveType.Binary or PrimitiveType.Variant) };
 
-    /// <summary>The key of the catalog's table id, which a catalog-managed table keeps when replaced.</summary>
-    private const string CatalogTableIdKey = "io.unitycatalog.tableId";
-
     /// <summary>
     /// The properties a replaced table keeps, as Spark keeps them, under the given ones: deletion vectors and row
     /// tracking turned on (and the row tracking column names, so that the ids go on); a catalog-managed table keeps
@@ -206,7 +203,7 @@ internal static class TableDefinitions
         string[] keptKeys = [TableFeatures.EnableDeletionVectorsKey, RowTracking.EnableKey, RowTracking.MaterializedRowIdKey, RowTracking.MaterializedRowCommitVersionKey];
         var configuration = old
             .Where(p => catalogOwned
-                ? p.Key.StartsWith("delta.", StringComparison.Ordinal) || p.Key == CatalogTableIdKey
+                ? p.Key.StartsWith("delta.", StringComparison.Ordinal) || p.Key == CatalogManaged.TableIdKey
                 : keptKeys.Contains(p.Key, StringComparer.Ordinal))
             .ToDictionary(StringComparer.Ordinal);
         foreach (var (key, value) in given) configuration[key] = value;

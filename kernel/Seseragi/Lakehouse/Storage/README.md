@@ -9,9 +9,8 @@ Storage. The root namespace holds what the three share; each store has a folder 
 | You need | Use |
 |---|---|
 | A file system rooted at a cloud location | `CloudStorage.TryOpen` (null, with the reason, when the managed clients cannot serve it) |
-| The files of a bucket as a store datasets read and write | `CloudFileStore.Open` (in `Engine/`) |
+| The files of a bucket as a store datasets read and write | `CloudFileStore.Open` |
 | The kind of store a URL names | `CloudSchemes.KindOf` |
-| A path of a table: local or a URL, joined to a root, compared, encoded for a Delta log | `StorageLocations` |
 | Credentials a catalog vends, renewed before they expire | `RenewableCredentials` |
 | A value of your own that expires, renewed by the same rule | `Renewing<T>` |
 | Credentials a store fetches itself (a role, a managed identity) | `CachedCredential<T>`, shared by configuration with `SharedCredentials<T>.Get` |
@@ -24,6 +23,7 @@ Storage. The root namespace holds what the three share; each store has a folder 
 |---|---|
 | `CloudStorage.cs` | Opens a location: the store by its scheme, its settings, its client; Azure's `container@account` authority; the process's environment and `~/.aws`. |
 | `CloudFileSystem.cs` | `CloudFileSystem`: a table on a store. Paths relative to the root; a file of another bucket read by its URL. |
+| `CloudFileStore.cs` | `CloudFileStore`: an object store opened as a `FileSystemStore`. |
 | `CloudWriteStream.cs` | A file written as a stream: one request when it is small, else parts sent side by side. |
 | `CloudSchemes.cs` | `CloudKind` and the URL schemes of each. |
 | `ObjectStoreClient.cs` | `ObjectStoreClient`: the requests a file system needs of one bucket, and what the clients share (ranged and suffix answers, listing page by page, messages). |
@@ -34,7 +34,6 @@ Storage. The root namespace holds what the three share; each store has a folder 
 | `TokenSources.cs` | What the credential sources share: OAuth answers and errors, token files, requests to a machine's credential service. |
 | `ConfigValues.cs` | Configuration keys by all their spellings, booleans, the HTTP keys every store takes. |
 | `StorageOptionKeys.cs` | One name of each key that code hands over. |
-| `StorageLocations.cs` | The forms a table's paths come in. |
 | `StorageException.cs` | The failure of a request. |
 
 ## Folders

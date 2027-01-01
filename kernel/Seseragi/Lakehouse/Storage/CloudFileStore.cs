@@ -1,9 +1,9 @@
 using System.Collections.Frozen;
 using Kaminari.Sazanami.Network;
 using Kaminari.Seseragi.Files.IO;
-using Kaminari.Seseragi.Lakehouse.Storage;
+using Kaminari.Seseragi.Lakehouse.Engine;
 
-namespace Kaminari.Seseragi.Lakehouse.Engine;
+namespace Kaminari.Seseragi.Lakehouse.Storage;
 
 /// <summary>The files of an object store (S3, Azure Blob Storage, Google Cloud Storage) as a store datasets read and write.</summary>
 public static class CloudFileStore

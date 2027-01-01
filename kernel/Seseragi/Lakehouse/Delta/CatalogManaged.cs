@@ -106,6 +106,9 @@ public static class CatalogManaged
     /// <summary>The table feature.</summary>
     public const string Feature = TableFeatures.CatalogManaged;
 
+    /// <summary>The property with the catalog's id of the table, which never changes: a table keeps it when it is replaced.</summary>
+    public const string TableIdKey = "io.unitycatalog.tableId";
+
     /// <summary>The directory staged commits are written to.</summary>
     public const string StagedDirectory = LogFile.LogDirectory + "/_staged_commits";
 

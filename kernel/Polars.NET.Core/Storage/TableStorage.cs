@@ -1,4 +1,3 @@
-using Kaminari.Seseragi.Lakehouse.Storage;
 using Kaminari.Sazanami.Concurrency;
 using Kaminari.Seseragi.Lakehouse.Delta;
 using Kaminari.Seseragi.Lakehouse.Engine;

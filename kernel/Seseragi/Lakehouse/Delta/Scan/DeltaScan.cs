@@ -9,7 +9,6 @@ using Kaminari.Seseragi.Files.Parquet;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Kaminari.Seseragi.Lakehouse.Delta.Schema;
 using Kaminari.Seseragi.Lakehouse.Engine;
-using Kaminari.Seseragi.Lakehouse.Storage;
 using StructType = Kaminari.Seseragi.Lakehouse.Delta.Schema.StructType;
 
 namespace Kaminari.Seseragi.Lakehouse.Delta.Scan;

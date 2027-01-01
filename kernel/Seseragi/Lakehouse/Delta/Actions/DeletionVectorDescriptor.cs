@@ -28,7 +28,7 @@ public sealed class DeletionVectorDescriptor
     /// <summary>
     /// For storage type <c>u</c>, the table-relative path of the vector file,
     /// <c>[prefix/]deletion_vector_UUID.bin</c>. For <c>p</c>, the absolute path the log stores (a URI), decoded: plain,
-    /// as a file system takes it (<see cref="Storage.StorageLocations"/>).
+    /// as a file system takes it (<see cref="Engine.StorageLocations"/>).
     /// </summary>
     /// <exception cref="DeltaException">The vector is inline, or the descriptor is malformed.</exception>
     public string FilePath() => StorageType switch

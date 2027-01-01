@@ -3,7 +3,6 @@ using Kaminari.Sazanami.Encodings;
 using Kaminari.Seseragi.Lakehouse.Delta;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Kaminari.Seseragi.Lakehouse.Engine;
-using Kaminari.Seseragi.Lakehouse.Storage;
 
 namespace Seseragi.Lakehouse.Tests;
 

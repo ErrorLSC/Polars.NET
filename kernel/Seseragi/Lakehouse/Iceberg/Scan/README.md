@@ -15,7 +15,7 @@ filter leaves out, and what a column reads as where a file lacks it.
 | The rows its equality deletes take | `EqualityDeletes.For` |
 | A schema in Arrow types | `IcebergArrow.Schema` |
 | The defaults of a schema's fields | `IcebergDefaults.Initial` (reading), `IcebergDefaults.Write` (writing) |
-| A scan planned by a REST catalog | `IRemotePlanner`, its answer read by `PlannedTasks`, its filter written by `IcebergExpressions` |
+| A scan planned by a REST catalog | `IRemotePlanner`, made by `Catalog/IcebergRest`, its filter written by `IcebergExpressions` |
 
 ## Files
 
@@ -28,7 +28,6 @@ filter leaves out, and what a column reads as where a file lacks it.
 | `IcebergArrow.cs` | `IcebergArrow`: schemas in Arrow types, with field ids. |
 | `IcebergDefaults.cs` | `IcebergDefaults`: identity partition values and column defaults, as dataset defaults. |
 | `RowLineage.cs` | `RowLineage`: the columns `_row_id` and `_last_updated_sequence_number`, and the constants a scan makes them from. |
-| `PlannedTasks.cs` | `PlannedTasks`: a catalog's scan tasks as the tasks this kernel plans. |
 | `IcebergExpressions.cs` | `IcebergExpressions`: a filter as Iceberg's JSON expression. |
 
 ## Rules

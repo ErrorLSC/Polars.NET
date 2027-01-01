@@ -154,7 +154,7 @@ public class UnityCatalogCommitterTests
     private static readonly (string, string)[] Required =
     [
         ("delta.enableInCommitTimestamps", "true"), ("delta.enableDeletionVectors", "true"), ("delta.checkpointPolicy", "v2"),
-        ("delta.checkpoint.writeStatsAsJson", "true"), ("delta.checkpoint.writeStatsAsStruct", "true"), (UnityManagedTables.TableIdKey, "uc-1"),
+        ("delta.checkpoint.writeStatsAsJson", "true"), ("delta.checkpoint.writeStatsAsStruct", "true"), (CatalogManaged.TableIdKey, "uc-1"),
     ];
 
     private static Dictionary<string, string> Properties(params (string Key, string Value)[] changes)
@@ -188,7 +188,7 @@ public class UnityCatalogCommitterTests
     {
         Assert.Equal(
             "The table property 'io.unitycatalog.tableId' is the catalog's id of the table, which cannot change (it is 'uc-1').",
-            UnityManagedTables.BrokenRequirement(Properties(), Properties((UnityManagedTables.TableIdKey, "uc-2"))));
+            UnityManagedTables.BrokenRequirement(Properties(), Properties((CatalogManaged.TableIdKey, "uc-2"))));
         Assert.Null(UnityManagedTables.BrokenRequirement(Properties(), Properties(("foo", "1"), ("delta.enableDeletionVectors", "TRUE"))));
         // A table that already breaks a requirement (an older catalog's, say) can still take commits that leave it so.
         Dictionary<string, string> old = Properties(("delta.checkpointPolicy", "classic"));

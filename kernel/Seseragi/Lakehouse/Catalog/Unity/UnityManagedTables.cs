@@ -238,10 +238,7 @@ public sealed partial class UnityCatalogClient
 public static class UnityManagedTables
 {
     /// <summary>The domains whose configuration the catalog keeps (the Delta API names these two).</summary>
-    private static readonly string[] KeptDomains = ["delta.clustering", "delta.rowTracking"];
-
-    /// <summary>The key of the catalog's id of the table, which never changes.</summary>
-    public const string TableIdKey = "io.unitycatalog.tableId";
+    private static readonly string[] KeptDomains = [Clustering.Domain, RowTracking.Domain];
 
     /// <summary>
     /// The properties the catalog requires of a managed table, with their values: those Unity Catalog 0.7 stages a table
@@ -267,10 +264,10 @@ public static class UnityManagedTables
     {
         ArgumentNullException.ThrowIfNull(before);
         ArgumentNullException.ThrowIfNull(after);
-        before.TryGetValue(TableIdKey, out string? id);
-        after.TryGetValue(TableIdKey, out string? newId);
+        before.TryGetValue(CatalogManaged.TableIdKey, out string? id);
+        after.TryGetValue(CatalogManaged.TableIdKey, out string? newId);
         if (id is not null && newId != id)
-            return $"The table property '{TableIdKey}' is the catalog's id of the table, which cannot change (it is '{id}').";
+            return $"The table property '{CatalogManaged.TableIdKey}' is the catalog's id of the table, which cannot change (it is '{id}').";
         foreach (var (key, required) in RequiredProperties)
         {
             before.TryGetValue(key, out string? old);

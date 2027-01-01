@@ -22,6 +22,7 @@ of Iceberg commits, and scans the catalog plans itself.
 |---|---|
 | `IcebergRestClient.cs` | `IcebergRestClient`: the configuration, namespaces, tables and commits; `IcebergRestTable`, `IcebergStorageCredential`, `IcebergNamespaceUpdate`. |
 | `IcebergRestPlanning.cs` | The client's scan planning calls, `IcebergPlanAnswer`; `IcebergRestPlanner`: a plan asked for, waited for, and its tasks fetched. |
+| `PlannedTasks.cs` | `PlannedTasks`: the scan tasks the catalog planned, as the tasks the Iceberg kernel plans. |
 | `RestCommits.cs` | `RestTarget`, `StagedTarget`; `RestUpdates`: requirements and updates as JSON. |
 | `IcebergFileIO.cs` | `IcebergFileIO`: Iceberg's FileIO properties as the configuration keys of `Storage/`. |
 | `OAuth2ClientCredentials.cs` | A token asked for at the first request, and renewed. |

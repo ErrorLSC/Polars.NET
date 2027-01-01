@@ -109,9 +109,6 @@ public sealed partial class UnityCatalogClient
 /// <param name="tableName">The table's name.</param>
 public sealed class UnityCatalogCommitter(UnityCatalogClient client, string catalogName, string schemaName, string tableName) : ICatalogCommitter
 {
-    /// <summary>The domains whose configuration the catalog keeps a copy of (Spark sends these).</summary>
-    private const string ClusteringDomain = "delta.clustering";
-
     private string? _tableUuid;
 
     /// <inheritdoc/>
@@ -305,21 +302,21 @@ public sealed class UnityCatalogCommitter(UnityCatalogClient client, string cata
     /// <summary>The clustering domain, as Spark sends it: its configuration as an object, without the domain name.</summary>
     private static void WriteDomainChanges(Utf8JsonWriter w, IReadOnlyList<DomainMetadataAction> domains)
     {
-        DomainMetadataAction? clustering = domains.LastOrDefault(d => d.Domain == ClusteringDomain);
+        DomainMetadataAction? clustering = domains.LastOrDefault(d => d.Domain == Clustering.Domain);
         if (clustering is null) return;
         w.WriteStartObject();
         if (clustering.Removed)
         {
             w.WriteString("action", "remove-domain-metadata");
             w.WriteStartArray("domains");
-            w.WriteStringValue(ClusteringDomain);
+            w.WriteStringValue(Clustering.Domain);
             w.WriteEndArray();
         }
         else
         {
             w.WriteString("action", "set-domain-metadata");
             w.WriteStartObject("updates");
-            w.WriteStartObject(ClusteringDomain);
+            w.WriteStartObject(Clustering.Domain);
             CatalogJson.CopyMembers(w, clustering.Configuration, except: "domainName");
             w.WriteEndObject();
             w.WriteEndObject();

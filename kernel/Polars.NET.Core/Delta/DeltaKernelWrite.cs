@@ -11,7 +11,6 @@ using Polars.NET.Core.Helpers;
 using Polars.NET.Core.Wrappers;
 using Kaminari.Sazanami.Concurrency;
 using Polars.NET.Core.Storage;
-using Kaminari.Seseragi.Lakehouse.Storage;
 
 namespace Polars.NET.Core.Delta;
 

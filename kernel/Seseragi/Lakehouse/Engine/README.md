@@ -16,7 +16,8 @@ stores and sources that `Kaminari.Seseragi.Files` reads. Object stores implement
 | A storage around another that changes or watches some of its calls | derive from `ForwardingFileSystem` |
 | A whole file in native memory, whether a file exists, or any member called blocking | `FileSystemReads` (extension methods) |
 | A file read at offsets by a format's reader | `FileSystemRandomAccess` |
-| A file system as a store datasets read and write | `FileSystemStore`; for a bucket, `CloudFileStore.Open` |
+| A file system as a store datasets read and write | `FileSystemStore`; for a bucket, `CloudFileStore.Open` (in `Storage/`) |
+| A path of a table: local or a URL, joined to a root, compared, encoded for a Delta log | `StorageLocations` |
 | A table's file system as the target of a dataset sink | `TableFileStore` |
 
 ## Files
@@ -33,7 +34,7 @@ stores and sources that `Kaminari.Seseragi.Files` reads. Object stores implement
 | `FileSystemRandomAccess.cs` | `FileSystemRandomAccess`: a file read by ranges at one version, its last bytes held. |
 | `FileSystemStore.cs` | `FileSystemStore`: a file system as a store of files, named by URLs below its root. |
 | `TableFileStore.cs` | `TableFileStore`: a table's file system as a store that only writes and deletes, named by paths relative to the table. |
-| `CloudFileStore.cs` | `CloudFileStore`: an object store opened as a `FileSystemStore`. |
+| `StorageLocations.cs` | `StorageLocations`: the forms a table's paths come in. |
 
 ## Rules
 

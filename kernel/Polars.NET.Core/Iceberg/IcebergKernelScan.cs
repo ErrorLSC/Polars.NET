@@ -1,4 +1,3 @@
-using Kaminari.Seseragi.Lakehouse.Storage;
 using Kaminari.Samidare.IR;
 using Apache.Arrow;
 using Kaminari.Seseragi.Files.Avro;

@@ -1,5 +1,4 @@
 using Kaminari.Seseragi.Lakehouse.Engine;
-using Kaminari.Seseragi.Lakehouse.Storage;
 
 namespace Seseragi.Lakehouse.Tests;
 

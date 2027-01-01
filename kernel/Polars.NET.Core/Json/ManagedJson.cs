@@ -1,4 +1,3 @@
-using Kaminari.Seseragi.Lakehouse.Storage;
 using System.Buffers;
 using System.IO.Pipelines;
 using Apache.Arrow;
@@ -11,6 +10,7 @@ using Kaminari.Sazanami.Data.Building;
 using Kaminari.Seseragi.Files;
 using Kaminari.Seseragi.Files.IO;
 using Kaminari.Seseragi.Files.Json;
+using Kaminari.Seseragi.Lakehouse.Engine;
 using Polars.NET.Core.Arrow;
 using Polars.NET.Core.Delta;
 using Polars.NET.Core.Enums;

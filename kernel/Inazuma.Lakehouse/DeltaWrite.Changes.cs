@@ -10,7 +10,6 @@ using Kaminari.Seseragi.Lakehouse.Delta;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Kaminari.Seseragi.Lakehouse.Delta.Scan;
 using Kaminari.Seseragi.Lakehouse.Engine;
-using Kaminari.Seseragi.Lakehouse.Storage;
 using Microsoft.FSharp.Collections;
 
 namespace Kaminari.Inazuma.Lakehouse;
