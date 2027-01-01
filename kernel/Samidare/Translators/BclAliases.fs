@@ -101,6 +101,11 @@ module internal BclAliases =
             Some(Expression.MakeBinary(op, a, b))
         | "Negate", [ x ] when t = typeof<decimal> -> Some(Expression.Negate x)
         | "Compare", [ a; b ] when t = typeof<decimal> -> Some(Expression.Call(a, typeof<decimal>.GetMethod("CompareTo", [| t |]), b))
+        // double.Clamp and float.Clamp are not Math.Clamp: NaN where a bound is, 0.0 above -0.0. The greater of value and least, and the
+        // lesser of that and the greatest, which a Clamp between the two leaves as it is, and makes null where they are the wrong way around.
+        | "Clamp", [ x; least; greatest ] when (t = typeof<float> || t = typeof<float32>) && managedEngine () ->
+            let math (name: string) (args: Expression list) = Expression.Call(typeof<Math>.GetMethod(name, [| for _ in args -> t |]), args) :> Expression
+            Some(math "Min" [ math "Max" [ x; least ]; math "Clamp" [ greatest; least; greatest ] ])
         | _ -> mathTwin m |> Option.map (fun twin -> Expression.Call(twin, args) :> Expression)
 
     /// `a.CompareTo(b)` of a byte, an sbyte, a short, a ushort or a char: the difference of the two values, as .NET computes it.

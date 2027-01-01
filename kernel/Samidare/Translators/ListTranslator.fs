@@ -189,10 +189,6 @@ module internal ListTranslator =
         | AsLambda lam when CompilationScope.TryCurrent |> Option.exists (fun scope -> not scope.Backend.CallsBack) -> Some lam
         | _ -> None
 
-    /// Whether the query is for a backend that takes every function of lists the IR has. (For one that calls back, what it has no function for stays
-    /// one callback.)
-    let private takesEveryListFunction () = CompilationScope.TryCurrent |> Option.exists (fun scope -> not scope.Backend.CallsBack)
-
     let internal isListContainer (t: Type) =
         t <> typeof<string>
         && not (typeof<System.Text.RegularExpressions.MatchCollection>.IsAssignableFrom t)
@@ -286,10 +282,10 @@ module internal ListTranslator =
             | "get_Item", Some source -> not (isNull call.Object) && call.Arguments.Count = 1 && isListContainer source.Type
             | ("First" | "Last" | "FirstOrDefault" | "LastOrDefault"), Some source ->
                 call.Method.DeclaringType = typeof<System.Linq.Enumerable> && isListContainer source.Type
-                && (call.Arguments.Count = 1 || call.Arguments.Count = 2 && isPredicate call.Arguments.[1] && takesEveryListFunction ())
+                && (call.Arguments.Count = 1 || call.Arguments.Count = 2 && isPredicate call.Arguments.[1] && managedEngine ())
             | ("Single" | "SingleOrDefault" | "MinBy" | "MaxBy"), Some source ->
                 call.Method.DeclaringType = typeof<System.Linq.Enumerable> && isListContainer source.Type
-                && (call.Arguments.Count = 1 || call.Arguments.Count = 2 && isPredicate call.Arguments.[1]) && takesEveryListFunction ()
+                && (call.Arguments.Count = 1 || call.Arguments.Count = 2 && isPredicate call.Arguments.[1]) && managedEngine ()
             | ("ElementAt" | "ElementAtOrDefault"), Some source ->
                 call.Method.DeclaringType = typeof<System.Linq.Enumerable> && call.Arguments.Count = 2 && call.Arguments.[1].Type = typeof<int> && isListContainer source.Type
             | _ -> false
@@ -450,14 +446,14 @@ module internal ListTranslator =
                     Some(ListSingleOr(Expression.Call(typeof<System.Linq.Enumerable>, "Where", [| m.ReturnType |], target, lam), List.tryHead rest))
                 | otherwise, [] -> Some(ListSingleOr(target, Some otherwise))
                 | _ -> None
-            | ("TakeWhile" | "SkipWhile"), [ AsLambda lam ] when takesEveryListFunction () -> Some(ListWhile(target, lam, (m.Name = "SkipWhile")))
-            | ("MinBy" | "MaxBy"), [ AsLambda lam ] when takesEveryListFunction () -> Some(ListExtremeBy(target, lam, (m.Name = "MaxBy")))
-            | "DistinctBy", [ AsLambda lam ] when takesEveryListFunction () -> Some(ListUniqueBy(target, lam))
-            | "Zip", [ second; AsLambda lam ] when takesEveryListFunction () -> Some(ListZipped([ target; second ], Some lam))
-            | "Zip", ([ _ ] | [ _; _ ]) when takesEveryListFunction () -> Some(ListZipped(target :: args, None))
+            | ("TakeWhile" | "SkipWhile"), [ AsLambda lam ] when managedEngine () -> Some(ListWhile(target, lam, (m.Name = "SkipWhile")))
+            | ("MinBy" | "MaxBy"), [ AsLambda lam ] when managedEngine () -> Some(ListExtremeBy(target, lam, (m.Name = "MaxBy")))
+            | "DistinctBy", [ AsLambda lam ] when managedEngine () -> Some(ListUniqueBy(target, lam))
+            | "Zip", [ second; AsLambda lam ] when managedEngine () -> Some(ListZipped([ target; second ], Some lam))
+            | "Zip", ([ _ ] | [ _; _ ]) when managedEngine () -> Some(ListZipped(target :: args, None))
             // With the element's index.
-            | "Select", [ AsLambda lam ] when lam.Parameters.Count = 2 && takesEveryListFunction () -> Some(ListSelect(target, lam))
-            | "Where", [ AsLambda lam ] when lam.Parameters.Count = 2 && takesEveryListFunction () -> Some(ListWhere(target, lam))
+            | "Select", [ AsLambda lam ] when lam.Parameters.Count = 2 && managedEngine () -> Some(ListSelect(target, lam))
+            | "Where", [ AsLambda lam ] when lam.Parameters.Count = 2 && managedEngine () -> Some(ListWhere(target, lam))
 
             // 1-arg operations
             | ("Count" | "LongCount"), [] -> Some(ListLen target)
@@ -681,7 +677,7 @@ module internal ListTranslator =
         // Of a list filtered by a predicate that may fail the first item: the list, and where in it that item is.
         let firstWhere (target: Expression) =
             match target with
-            | MethodCall(m, null, [ source; AsLambda lam ]) when m.Name = "Where" && m.DeclaringType = typeof<System.Linq.Enumerable> && takesEveryListFunction () && isListContainer source.Type ->
+            | MethodCall(m, null, [ source; AsLambda lam ]) when m.Name = "Where" && m.DeclaringType = typeof<System.Linq.Enumerable> && managedEngine () && isListContainer source.Type ->
                 if ofNumbered lam |> Option.exists ScalarExprOps.raises then
                     elementsOf source
                     |> Option.bind (fun list ->
@@ -794,7 +790,14 @@ module internal ListTranslator =
                     ScalarExpr.Function(ScalarFunction.ListSum, [ ScalarExpr.Cast(t, LogicalType.ListOf wide, false) ], wide)
                     |> ScalarExprOps.checkedNarrow summed ScalarExprOps.unguarded
                 | None -> ScalarExpr.Function(ScalarFunction.ListSum, [ t ], LogicalType.Unknown))
-        | ListMean target -> elementsOf target |> Option.map (fun t -> ScalarExpr.Function(ScalarFunction.ListMean, [ t ], LogicalTypes.Float64))
+        | ListMean target ->
+            let isDecimal =
+                match ClrTypeHelper.TryGetEnumerableElementType (unwrapSpanOrArray target).Type with
+                | null -> false
+                | element -> ClrTypeHelper.UnwrapCoreType element = typeof<decimal>
+            // (Of decimals: one, written as their sum over their count once their places are known, EnumResolution.)
+            let mean = if isDecimal && managedEngine () then LogicalTypes.decimalOf 38 18 else LogicalTypes.Float64
+            elementsOf target |> Option.map (fun t -> ScalarExpr.Function(ScalarFunction.ListMean, [ t ], mean))
         // .NET's Min of floating values is NaN as soon as one is; the engine's min of a list passes NaN over.
         | ListMin target ->
             elementsOf target

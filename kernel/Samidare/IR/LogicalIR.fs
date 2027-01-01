@@ -1203,6 +1203,7 @@ type ScalarFunction =
         | ScalarFunction.FoldOrdinal -> "fold_ordinal"
         | ScalarFunction.CompareOrdinalIgnoreCase -> "compare_ordinal_ignore_case"
         | ScalarFunction.Extremum(greatest, ExtremumRule.DotNet) -> if greatest then "max" else "min"
+        | ScalarFunction.Extremum(greatest, ExtremumRule.DotNetMagnitude) -> if greatest then "max_magnitude" else "min_magnitude"
         | ScalarFunction.Extremum(greatest, ExtremumRule.Sql) -> if greatest then "greatest" else "least"
         | ScalarFunction.SignBit -> "sign_bit"
         | ScalarFunction.Log10 -> "log10"

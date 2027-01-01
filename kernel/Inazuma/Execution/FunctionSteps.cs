@@ -1,5 +1,6 @@
 using System.Text;
 using Apache.Arrow.Types;
+using Kaminari.Samidare.IR;
 using Kaminari.Sazanami.Blocks;
 using Kaminari.Sazanami.Expressions;
 using Kaminari.Sazanami.Text;
@@ -309,10 +310,10 @@ internal sealed class MathStep2(int target, int first, int second, IArrowType ty
     }
 }
 
-/// <summary>The greater of two values of <paramref name="type"/>, or the lesser; <paramref name="passesNulls"/>: by SQL's rule, not by .NET's.</summary>
-internal sealed class ExtremumStep(int target, int first, int second, IArrowType type, bool greatest, bool passesNulls) : Step
+/// <summary>The greater of two values of <paramref name="type"/>, or the lesser, by <paramref name="rule"/>.</summary>
+internal sealed class ExtremumStep(int target, int first, int second, IArrowType type, bool greatest, ExtremumRule rule) : Step
 {
-    private readonly Kernel _kernel = ValueTypes.Visit<Of, Kernel>(type, new(passesNulls));
+    private readonly Kernel _kernel = ValueTypes.Visit<Of, Kernel>(type, new(rule));
 
     public override IEnumerable<int> Reads => [first, second];
 
@@ -322,10 +323,65 @@ internal sealed class ExtremumStep(int target, int first, int second, IArrowType
 
     private delegate ColumnBlock Kernel(in ColumnBlock first, in ColumnBlock second, bool greatest, BlockScratch scratch);
 
-    private readonly struct Of(bool passesNulls) : INumericVisitor<Kernel>
+    private readonly struct Of(ExtremumRule rule) : INumericVisitor<Kernel>
     {
-        public Kernel Visit<T>(bool floating) where T : unmanaged, System.Numerics.INumber<T> => passesNulls ? ExtremumBlocks.OfThose<T> : ExtremumBlocks.OfBoth<T>;
+        public Kernel Visit<T>(bool floating) where T : unmanaged, System.Numerics.INumber<T> =>
+            rule.IsSql ? ExtremumBlocks.OfThose<T> : rule.IsDotNetMagnitude ? ExtremumBlocks.OfMagnitudes<T> : ExtremumBlocks.OfBoth<T>;
     }
+}
+
+/// <summary>Values of <paramref name="type"/> kept between two others of the row, as .NET's <see cref="Math"/> does; null where those are the wrong way around.</summary>
+internal sealed class ClampStep(int target, int input, int least, int greatest, IArrowType type) : Step
+{
+    private readonly Kernel _kernel = ValueTypes.Visit<Of, Kernel>(type, default);
+
+    public override IEnumerable<int> Reads => [input, least, greatest];
+
+    public override int Writes => target;
+
+    public override void Run(Worker worker) => worker.Registers[target] = _kernel(worker.Registers[input], worker.Registers[least], worker.Registers[greatest], worker.Scratch);
+
+    private delegate ColumnBlock Kernel(in ColumnBlock block, in ColumnBlock least, in ColumnBlock greatest, BlockScratch scratch);
+
+    private readonly struct Of : INumericVisitor<Kernel>
+    {
+        public Kernel Visit<T>(bool floating) where T : unmanaged, System.Numerics.INumber<T> => ExtremumBlocks.Clamped<T>;
+    }
+}
+
+/// <summary>The signs of numbers of <paramref name="type"/>, -1, 0 and 1 as Int32; null for a NaN.</summary>
+internal sealed class SignStep(int target, int input, IArrowType type) : MappingStep(target, input)
+{
+    private readonly Kernel _kernel = ValueTypes.Visit<Of, Kernel>(type, default);
+
+    protected override ColumnBlock Map(in ColumnBlock block, BlockScratch scratch) => _kernel(block, scratch);
+
+    private delegate ColumnBlock Kernel(in ColumnBlock block, BlockScratch scratch);
+
+    private readonly struct Of : INumericVisitor<Kernel>
+    {
+        public Kernel Visit<T>(bool floating) where T : unmanaged, System.Numerics.INumber<T> => MathBlocks.Signs<T>;
+    }
+}
+
+/// <summary>Doubles times 2 to the powers another register holds.</summary>
+internal sealed class ScaleStep(int target, int numbers, int powers) : Step
+{
+    public override IEnumerable<int> Reads => [numbers, powers];
+
+    public override int Writes => target;
+
+    public override void Run(Worker worker) => worker.Registers[target] = MathBlocks.Scaled<double>(worker.Registers[numbers], worker.Registers[powers], worker.Scratch);
+}
+
+/// <summary>The products of doubles of two registers with those of a third added, rounded once.</summary>
+internal sealed class MultiplyAddStep(int target, int first, int second, int added) : Step
+{
+    public override IEnumerable<int> Reads => [first, second, added];
+
+    public override int Writes => target;
+
+    public override void Run(Worker worker) => worker.Registers[target] = MathBlocks.MultipliedAndAdded<double>(worker.Registers[first], worker.Registers[second], worker.Registers[added], worker.Scratch);
 }
 
 /// <summary>Integers of <paramref name="storage"/> with their bits moved by the counts of another register.</summary>

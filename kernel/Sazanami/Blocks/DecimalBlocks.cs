@@ -365,13 +365,13 @@ internal static unsafe class DecimalBlocks
 
     /// <summary>
     /// <paramref name="a"/> without its last <paramref name="places"/> digits (0 to 38), which are 0 then: rounded to the nearest,
-    /// halves to even or away from zero, or cut. Those of more than 38 digits failed.
+    /// halves to even or away from zero, or towards zero, down or up. Those of more than 38 digits failed.
     /// </summary>
     public static ColumnBlock Round(ref ColumnBlock a, int places, MidpointRounding mode, BlockScratch scratch, out ulong* failed)
     {
         failed = null;
         if (places == 0) return a;
-        if (mode != MidpointRounding.ToZero)
+        if (mode is MidpointRounding.ToEven or MidpointRounding.AwayFromZero)
         {
             ColumnBlock rounded = Rescale(ref a, -places, DecimalMath.MaxDigits, scratch, out _, mode == MidpointRounding.AwayFromZero);
             return Rescale(ref rounded, places, DecimalMath.MaxDigits, scratch, out failed);
@@ -382,7 +382,25 @@ internal static unsafe class DecimalBlocks
         ReadOnlySpan<Int128> values = a.As<Int128>();
         var cut = (Int128*)result.Values;
         Int128 unit = PowersOfTen.Int128s[places];
-        for (int i = 0; i < values.Length; i++) cut[i] = values[i] - values[i] % unit;
+        // (A long's remainder is far cheaper.)
+        if (Bound(ref a) <= LongBound && places <= 18)
+            for (int i = 0; i < values.Length; i++) cut[i] = values[i] - (long)values[i] % (long)unit;
+        else
+            for (int i = 0; i < values.Length; i++) cut[i] = values[i] - values[i] % unit;
+        if (mode == MidpointRounding.ToZero) return result;
+        // One more where something was cut off on the side it is rounded to: the whole of a number that lay between two.
+        bool up = mode == MidpointRounding.ToPositiveInfinity;
+        for (int i = 0; i < values.Length; i++)
+        {
+            if (up ? values[i] > cut[i] : values[i] < cut[i]) cut[i] += up ? unit : -unit;
+            if (!DecimalMath.Fits(cut[i], DecimalMath.MaxDigits))
+            {
+                cut[i] = 0;
+                if (IsValid(result.Valid, i)) Fail(ref failed, i, values.Length, scratch);
+            }
+        }
+        result.Bound = 0; // (one may have carried past it)
+        Spread(a, ref failed, scratch);
         return result;
     }
 

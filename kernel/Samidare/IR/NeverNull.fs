@@ -85,7 +85,7 @@ type internal NeverNull() =
             | ScalarExpr.Cast(inner, target, strict) -> holds inner && (strict || hasValue (typeOf inner) target)
             | ScalarExpr.Conditional(_, ifTrue, ifFalse) -> holds ifTrue && holds ifFalse && sameType [ ifTrue; ifFalse ] expr
             | ScalarExpr.Coalesce values -> List.exists holds values && sameType values expr
-            | ScalarExpr.Function(ScalarFunction.Extremum(_, ExtremumRule.DotNet), values, _) -> List.forall holds values && sameType values expr
+            | ScalarExpr.Function(ScalarFunction.Extremum(_, (ExtremumRule.DotNet | ExtremumRule.DotNetMagnitude)), values, _) -> List.forall holds values && sameType values expr
             | ScalarExpr.Function(ScalarFunction.Extremum(_, ExtremumRule.Sql), values, _) -> List.exists holds values && sameType values expr
             | ScalarExpr.InList(_, _, _, true) -> true
             | ScalarExpr.Subquery(_, _, (SubqueryKind.Exists | SubqueryKind.In(_, true))) -> true

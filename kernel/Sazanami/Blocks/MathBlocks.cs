@@ -1,5 +1,7 @@
 using System.Numerics;
 using System.Numerics.Tensors;
+using System.Runtime.Intrinsics;
+using Kaminari.Sazanami.Filters;
 
 namespace Kaminari.Sazanami.Blocks;
 
@@ -26,6 +28,9 @@ internal enum MathFunction : byte
     Sinh,
     Cosh,
     Tanh,
+    Asinh,
+    Acosh,
+    Atanh,
 }
 
 /// <summary>A function of two floating numbers.</summary>
@@ -35,6 +40,9 @@ internal enum MathFunction2 : byte
     Log,
     Pow,
     Atan2,
+
+    /// <summary>What is left of the first by the multiple of the second nearest to it (<see cref="Math.IEEERemainder"/>).</summary>
+    Remainder,
 }
 
 /// <summary>
@@ -76,6 +84,9 @@ internal static unsafe class MathBlocks
                 case MathFunction.Sinh: Each<Sinh>(values, results); break;
                 case MathFunction.Cosh: Each<Cosh>(values, results); break;
                 case MathFunction.Tanh: Each<Tanh>(values, results); break;
+                case MathFunction.Asinh: Each<Asinh>(values, results); break;
+                case MathFunction.Acosh: Each<Acosh>(values, results); break;
+                case MathFunction.Atanh: Each<Atanh>(values, results); break;
                 default: throw new ArgumentOutOfRangeException(nameof(function));
             }
             return ColumnBlock.Flat(StorageTypes.Of<T>(), target, flat.Valid, length);
@@ -142,6 +153,7 @@ internal static unsafe class MathBlocks
             case MathFunction2.Log: Each<LogTo>(x, y, results); break;
             case MathFunction2.Pow: Each<Pow>(x, y, results); break;
             case MathFunction2.Atan2: Each<Atan2>(x, y, results); break;
+            case MathFunction2.Remainder: Each<Remainder>(x, y, results); break;
             default: throw new ArgumentOutOfRangeException(nameof(function));
         }
         return ColumnBlock.Flat(StorageTypes.Of<T>(), target, BlockKernels.ValidInBoth(a, b, scratch), length);
@@ -150,6 +162,70 @@ internal static unsafe class MathBlocks
         {
             for (int i = 0; i < x.Length; i++) results[i] = TOp.Of(x[i], y[i]);
         }
+    }
+
+    /// <summary>Each number times 2 to the power of an Int32, rounded once (<see cref="Math.ScaleB"/>); null where either is.</summary>
+    public static ColumnBlock Scaled<T>(in ColumnBlock numbers, in ColumnBlock powers, BlockScratch scratch) where T : unmanaged, IBinaryFloatingPointIeee754<T>
+    {
+        ColumnBlock a = BlockKernels.Flatten(numbers, StorageTypes.Of<T>(), scratch), n = BlockKernels.Flatten(powers, StorageType.Int32, scratch);
+        T* target = scratch.RentPointer<T>(a.Length); // every value is written
+        ReadOnlySpan<T> values = a.As<T>();
+        ReadOnlySpan<int> by = n.As<int>();
+        for (int i = 0; i < values.Length; i++) target[i] = T.ScaleB(values[i], by[i]);
+        return ColumnBlock.Flat(StorageTypes.Of<T>(), target, BlockKernels.ValidInBoth(a, n, scratch), a.Length);
+    }
+
+    /// <summary>The product of two numbers and a third added, rounded once (<see cref="Math.FusedMultiplyAdd"/>); null where one of the three is.</summary>
+    public static ColumnBlock MultipliedAndAdded<T>(in ColumnBlock first, in ColumnBlock second, in ColumnBlock added, BlockScratch scratch) where T : unmanaged, IBinaryFloatingPointIeee754<T>
+    {
+        StorageType storage = StorageTypes.Of<T>();
+        ColumnBlock a = BlockKernels.Flatten(first, storage, scratch), b = BlockKernels.Flatten(second, storage, scratch), c = BlockKernels.Flatten(added, storage, scratch);
+        T* target = scratch.RentPointer<T>(a.Length); // every value is written
+        TensorPrimitives.FusedMultiplyAdd(a.As<T>(), b.As<T>(), c.As<T>(), new Span<T>(target, a.Length));
+        b.Valid = BlockKernels.ValidInBoth(b, c, scratch);
+        return ColumnBlock.Flat(storage, target, BlockKernels.ValidInBoth(a, b, scratch), a.Length);
+    }
+
+    /// <summary>Whether the sign bit of each number is set, that of a zero and a NaN too (<see cref="double.IsNegative"/>); null where the number is.</summary>
+    public static ColumnBlock AreNegative<T>(in ColumnBlock block, BlockScratch scratch) where T : unmanaged, IBinaryFloatingPointIeee754<T>
+    {
+        ColumnBlock flat = BlockKernels.Flatten(block, StorageTypes.Of<T>(), scratch);
+        int words = Masks.Words(flat.Length);
+        ulong* bits = scratch.RentPointer<ulong>(words); // every word is written, without bits past the last row
+        ReadOnlySpan<T> values = flat.As<T>();
+        for (int w = 0; w < words; w++)
+        {
+            ReadOnlySpan<T> of = values[(w << 6)..Math.Min(values.Length, (w + 1) << 6)];
+            ulong word = 0;
+            int i = 0;
+            for (; i <= of.Length - Vector256<T>.Count; i += Vector256<T>.Count) word |= (ulong)Vector256.Create(of[i..]).ExtractMostSignificantBits() << i;
+            for (; i < of.Length; i++) word |= (T.IsNegative(of[i]) ? 1UL : 0) << i;
+            bits[w] = word;
+        }
+        return ColumnBlock.Flat(StorageType.Bit, bits, flat.Valid, flat.Length);
+    }
+
+    /// <summary>1 for each number above zero, -1 for one below, 0 for a zero of either sign, as an Int32 (<see cref="Math.Sign(double)"/>); null where the number is, and for a NaN (.NET raises).</summary>
+    public static ColumnBlock Signs<T>(in ColumnBlock block, BlockScratch scratch) where T : unmanaged, INumber<T>
+    {
+        ColumnBlock flat = BlockKernels.Flatten(block, StorageTypes.Of<T>(), scratch);
+        int length = flat.Length;
+        int* target = scratch.RentPointer<int>(length); // every value is written
+        ReadOnlySpan<T> values = flat.As<T>();
+        bool nan = false;
+        for (int i = 0; i < values.Length; i++)
+        {
+            T value = values[i];
+            target[i] = (value > T.Zero ? 1 : 0) - (value < T.Zero ? 1 : 0);
+            nan |= T.IsNaN(value);
+        }
+        ColumnBlock result = ColumnBlock.Flat(StorageType.Int32, target, flat.Valid, length);
+        if (!nan) return result;
+        int words = Masks.Words(length);
+        ulong* without = scratch.RentPointer<ulong>(words);
+        new Span<ulong>(without, words).Clear();
+        for (int i = 0; i < values.Length; i++) without[i >> 6] |= (T.IsNaN(values[i]) ? 1UL : 0) << (i & 63);
+        return DecimalBlocks.Without(result, without, scratch);
     }
 
     /// <summary>A random number from 0 to 1, without 1, for each of <paramref name="rows"/> rows: each of the 2^53 there are at even distances is as likely.</summary>
@@ -185,7 +261,11 @@ internal static unsafe class MathBlocks
     private readonly struct Sinh : IOne { public static T Of<T>(T x) where T : IFloatingPointIeee754<T> => T.Sinh(x); }
     private readonly struct Cosh : IOne { public static T Of<T>(T x) where T : IFloatingPointIeee754<T> => T.Cosh(x); }
     private readonly struct Tanh : IOne { public static T Of<T>(T x) where T : IFloatingPointIeee754<T> => T.Tanh(x); }
+    private readonly struct Asinh : IOne { public static T Of<T>(T x) where T : IFloatingPointIeee754<T> => T.Asinh(x); }
+    private readonly struct Acosh : IOne { public static T Of<T>(T x) where T : IFloatingPointIeee754<T> => T.Acosh(x); }
+    private readonly struct Atanh : IOne { public static T Of<T>(T x) where T : IFloatingPointIeee754<T> => T.Atanh(x); }
     private readonly struct LogTo : ITwo { public static T Of<T>(T x, T y) where T : IFloatingPointIeee754<T> => T.Log(x, y); }
     private readonly struct Pow : ITwo { public static T Of<T>(T x, T y) where T : IFloatingPointIeee754<T> => T.Pow(x, y); }
     private readonly struct Atan2 : ITwo { public static T Of<T>(T x, T y) where T : IFloatingPointIeee754<T> => T.Atan2(x, y); }
+    private readonly struct Remainder : ITwo { public static T Of<T>(T x, T y) where T : IFloatingPointIeee754<T> => T.Ieee754Remainder(x, y); }
 }

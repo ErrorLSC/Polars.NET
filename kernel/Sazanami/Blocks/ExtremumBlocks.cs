@@ -18,6 +18,45 @@ internal static unsafe class ExtremumBlocks
         return ColumnBlock.Flat(StorageTypes.Of<T>(), target, BlockKernels.ValidInBoth(a, b, scratch), a.Length);
     }
 
+    /// <summary>The one farther from zero, or nearer to it, as .NET's <see cref="Math"/> has it: NaN where one is, of two as far the greater, or the lesser, 0.0 above -0.0; null where one is.</summary>
+    public static ColumnBlock OfMagnitudes<T>(in ColumnBlock first, in ColumnBlock second, bool greatest, BlockScratch scratch) where T : unmanaged, INumber<T>
+    {
+        ColumnBlock a = BlockKernels.Flatten(first, StorageTypes.Of<T>(), scratch), b = BlockKernels.Flatten(second, StorageTypes.Of<T>(), scratch);
+        T* target = scratch.RentPointer<T>(a.Length); // every value is written
+        Span<T> results = new(target, a.Length);
+        if (greatest) TensorPrimitives.MaxMagnitude(a.As<T>(), b.As<T>(), results);
+        else TensorPrimitives.MinMagnitude(a.As<T>(), b.As<T>(), results);
+        return ColumnBlock.Flat(StorageTypes.Of<T>(), target, BlockKernels.ValidInBoth(a, b, scratch), a.Length);
+    }
+
+    /// <summary>
+    /// Values no less than one bound and no greater than another, as .NET's <see cref="Math"/> has it: a value neither below nor above is left as it is (a NaN, a zero of either sign,
+    /// any beside a bound that is NaN); null where one of the three is, and where the bounds are the wrong way around (.NET raises).
+    /// </summary>
+    public static ColumnBlock Clamped<T>(in ColumnBlock block, in ColumnBlock least, in ColumnBlock greatest, BlockScratch scratch) where T : unmanaged, INumber<T>
+    {
+        StorageType storage = StorageTypes.Of<T>();
+        ColumnBlock a = BlockKernels.Flatten(block, storage, scratch), low = BlockKernels.Flatten(least, storage, scratch), high = BlockKernels.Flatten(greatest, storage, scratch);
+        int length = a.Length;
+        T* target = scratch.RentPointer<T>(length); // every value is written
+        ReadOnlySpan<T> values = a.As<T>(), lows = low.As<T>(), highs = high.As<T>();
+        bool crossed = false;
+        for (int i = 0; i < values.Length; i++)
+        {
+            T value = values[i], from = lows[i], to = highs[i];
+            target[i] = value < from ? from : value > to ? to : value;
+            crossed |= from > to;
+        }
+        low.Valid = BlockKernels.ValidInBoth(low, high, scratch);
+        ColumnBlock result = ColumnBlock.Flat(storage, target, BlockKernels.ValidInBoth(a, low, scratch), length);
+        if (!crossed) return result;
+        int words = Masks.Words(length);
+        ulong* without = scratch.RentPointer<ulong>(words);
+        new Span<ulong>(without, words).Clear();
+        for (int i = 0; i < length; i++) without[i >> 6] |= (lows[i] > highs[i] ? 1UL : 0) << (i & 63);
+        return DecimalBlocks.Without(result, without, scratch);
+    }
+
     /// <summary>As SQL has it: of those that are not null, null where none is; NaN above every number, and of equal ones the first.</summary>
     public static ColumnBlock OfThose<T>(in ColumnBlock first, in ColumnBlock second, bool greatest, BlockScratch scratch) where T : unmanaged, INumber<T>
     {

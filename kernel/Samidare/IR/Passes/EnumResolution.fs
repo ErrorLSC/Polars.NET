@@ -744,6 +744,20 @@ module internal EnumResolution =
             let digitsOf' (e: ScalarExpr) = if ScalarExprOps.readsElement e then typeOf' e else digitsOf e
             let resolveBody = resolveShared (System.Collections.Generic.Dictionary<ScalarExpr, ScalarExpr>(HashIdentity.Reference)) typeOf' digitsOf' within
             ScalarExpr.Function(fn, listOfAnySize typeOf (resolve list) :: List.map resolveBody bodies, t)
+        // .NET's Average of a list of decimals is a decimal (the frontend says so where the engine's results are .NET's own): the sum
+        // over the count of the items that are no null, as of a group's below.
+        | ScalarExpr.Function(ScalarFunction.ListMean, [ list ], LogicalType.Arrow(:? Apache.Arrow.Types.Decimal128Type)) ->
+            let list', items = listOfAnySize typeOf (resolve list), typeWithin typeOf list
+            // (What a selector makes of the items has no type here: System.Decimal's places then, to which the sum is brought.)
+            let sum = ScalarExpr.Function(ScalarFunction.ListSum, [ list' ], LogicalTypes.decimalOf 38 (scaleWithin items |> Option.defaultValue 18))
+            let present = ScalarExpr.Function(ScalarFunction.ListFilter, [ list'; ScalarExpr.Unary(UnaryOp.IsNotNull, ScalarExpr.Column "") ], items)
+            let count = ScalarExpr.Function(ScalarFunction.ListLen, [ present ], LogicalTypes.UInt32)
+            let nullIfZero =
+                ScalarExpr.Conditional(
+                    ScalarExpr.Binary(BinaryOp.Eq, count, ScalarExpr.Literal(LiteralValue.UInt32 0u)),
+                    ScalarExpr.Literal(LiteralValue.Null(LogicalTypes.decimalOf 38 0)),
+                    ScalarExpr.Cast(count, LogicalTypes.decimalOf 38 0, false))
+            ScalarExpr.Binary(BinaryOp.Divide, widened typeOf (quotientScale typeOf sum) sum, nullIfZero)
         // The functions of lists take lists of any number of items: those of a fixed size are cast to them (a cast that
         // moves nothing), and what is made of them is of any size too.
         | ScalarExpr.Function(fn, args, t) ->

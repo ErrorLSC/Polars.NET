@@ -154,6 +154,9 @@ type ValueFormat =
 type ExtremumRule =
     /// .NET's Math.Max and Math.Min: NaN as soon as one value is, 0.0 above -0.0. Null as soon as one is, as any call on a null.
     | DotNet
+    /// .NET's Math.MaxMagnitude and MinMagnitude: NaN as soon as one value is, else the one farther from zero (nearer to it), and of
+    /// two as far the greater (the lesser), 0.0 above -0.0. Null as soon as one is.
+    | DotNetMagnitude
     /// SQL's greatest and least: a null is passed over (null of two), NaN is above every number, and of equal values (0.0 and -0.0)
     /// it is the first.
     | Sql

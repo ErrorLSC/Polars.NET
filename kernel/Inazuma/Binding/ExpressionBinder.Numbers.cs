@@ -62,8 +62,36 @@ internal sealed partial class ExpressionBinder
                 if (x == None || y == None) return None;
                 IArrowType type = TypeOf(x);
                 if (!ValueTypes.IsNumeric(type) || !ValueTypes.Same(type, TypeOf(y))) return Bind(ScalarExprOps.extremumWritten(greatest, rule, ValueTypes.IsFloating(type), Name(x), Name(y)), node);
-                return Made(e, type, [x, y], target => new ExtremumStep(target, x, y, type, greatest, rule.IsSql), Math.Max(_registers[x].Digits, _registers[y].Digits));
+                return Made(e, type, [x, y], target => new ExtremumStep(target, x, y, type, greatest, rule), Math.Max(_registers[x].Digits, _registers[y].Digits));
             }
+            case ScalarExpr.Function { func.IsClamp: true, args: [var value, var least, var greatest] }:
+            {
+                int[] three = [Bind(value, node), Bind(least, node), Bind(greatest, node)];
+                if (three.Contains(None) || BroughtTogether(three, node) is not { } type || !ValueTypes.IsNumeric(type)) return None;
+                return Made(e, type, three, target => new ClampStep(target, three[0], three[1], three[2], type), three.Max(v => _registers[v].Digits));
+            }
+            // An Int32 whatever the number's type.
+            case ScalarExpr.Function { func.IsSign: true, args: [var number] } when TypeOf(number) is IntegerType or FloatType or DoubleType or Decimal128Type:
+            {
+                int input = Bind(number, node);
+                return input == None ? None : Made(e, Int32Type.Default, [input], target => new SignStep(target, input, TypeOf(input)));
+            }
+            case ScalarExpr.Function { func.IsSignBit: true, args: [var number] } when TypeOf(number) is (FloatType or DoubleType) and var signed:
+                return Mapped(e, number, BooleanType.Default, node, (in block, scratch) => signed is FloatType ? MathBlocks.AreNegative<float>(block, scratch) : MathBlocks.AreNegative<double>(block, scratch));
+            case ScalarExpr.Function { func.IsScaleB: true, args: [var number, var power] } when TypeOf(number) is DoubleType && TypeOf(power) is Int32Type:
+            {
+                int x = Bind(number, node), by = Bind(power, node);
+                if (x == None || by == None) return None;
+                return Made(e, DoubleType.Default, [x, by], target => new ScaleStep(target, x, by));
+            }
+            case ScalarExpr.Function { func.IsFusedMultiplyAdd: true, args: [var first, var second, var added] } when TypeOf(first) is DoubleType && TypeOf(second) is DoubleType && TypeOf(added) is DoubleType:
+            {
+                int x = Bind(first, node), y = Bind(second, node), z = Bind(added, node);
+                if (x == None || y == None || z == None) return None;
+                return Made(e, DoubleType.Default, [x, y, z], target => new MultiplyAddStep(target, x, y, z));
+            }
+            case ScalarExpr.Function { func: { IsFloor: true } or { IsCeil: true } or { IsTruncate: true }, args: [var number] } f when TypeOf(e) is Decimal128Type whole:
+                return Rounded(e, number, 0, f.func.IsFloor ? MidpointRounding.ToNegativeInfinity : f.func.IsCeil ? MidpointRounding.ToPositiveInfinity : MidpointRounding.ToZero, whole, node);
             case ScalarExpr.Binary { op.IsPower: true } power when TypeOf(power.left) is DoubleType && TypeOf(power.right) is DoubleType:
             {
                 int x = Bind(power.left, node), y = Bind(power.right, node);
@@ -100,6 +128,11 @@ internal sealed partial class ExpressionBinder
             { IsSinh: true } => MathFunction.Sinh,
             { IsCosh: true } => MathFunction.Cosh,
             { IsTanh: true } => MathFunction.Tanh,
+            { IsAsinh: true } => MathFunction.Asinh,
+            { IsAcosh: true } => MathFunction.Acosh,
+            { IsAtanh: true } => MathFunction.Atanh,
+            { IsLog2: true } => MathFunction.Log2,
+            { IsLog10: true } => MathFunction.Log10,
             _ => null,
         };
 
@@ -108,6 +141,7 @@ internal sealed partial class ExpressionBinder
             { IsLog: true } => MathFunction2.Log,
             { IsPow: true } => MathFunction2.Pow,
             { IsAtan2: true } => MathFunction2.Atan2,
+            { IsIEEERemainder: true } => MathFunction2.Remainder,
             _ => null,
         };
     }

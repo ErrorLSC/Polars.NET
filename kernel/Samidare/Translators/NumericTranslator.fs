@@ -36,6 +36,10 @@ module internal NumericTranslator =
             with ConversionFailure -> None
         | None -> None
 
+    /// Whether the query is for an engine that gives .NET's own results to the last bit (the managed one: it calls nothing back).
+    /// Another keeps its own functions where those differ in rare values alone.
+    let internal managedEngine () = CompilationScope.TryCurrent |> Option.exists (fun scope -> not scope.Backend.CallsBack)
+
     let internal isNumericDeclaringType (t: Type) =
         not (isNull t)
         && (t = typeof<Math>
@@ -357,21 +361,9 @@ module internal NumericTranslator =
             |> Option.map (fun (a, b) ->
                 let size = ScalarExpr.Unary(UnaryOp.Abs, a)
                 ScalarExpr.Conditional(ScalarExpr.Function(ScalarFunction.SignBit, [ b ], LogicalTypes.Boolean), ScalarExpr.Unary(UnaryOp.Negate, size), size))
-        // Math.MaxMagnitude and MinMagnitude of doubles, as .NET decides: a NaN first, then the greater (lesser) magnitude,
-        // and of equal ones the positive (negative) value.
         | ("MaxMagnitude" | "MinMagnitude"), [ x; y ] when m.DeclaringType = typeof<Math> && x.Type = typeof<float> ->
             t2 x y
-            |> Option.map (fun (a, b) ->
-                let isMax = m.Name = "MaxMagnitude"
-                let ax, ay = ScalarExpr.Unary(UnaryOp.Abs, a), ScalarExpr.Unary(UnaryOp.Abs, b)
-                let negative = ScalarExpr.Function(ScalarFunction.SignBit, [ a ], LogicalTypes.Boolean)
-                let ofEqual = if isMax then ScalarExpr.Conditional(negative, b, a) else ScalarExpr.Conditional(negative, a, b)
-                let beyond = ScalarExpr.Binary((if isMax then BinaryOp.Gt else BinaryOp.Lt), ax, ay)
-                ScalarExpr.Conditional(
-                    ScalarExpr.Unary(UnaryOp.IsNan, a), a,
-                    ScalarExpr.Conditional(
-                        ScalarExpr.Unary(UnaryOp.IsNan, b), b,
-                        ScalarExpr.Conditional(beyond, a, ScalarExpr.Conditional(ScalarExpr.Binary(BinaryOp.Eq, ax, ay), ofEqual, b)))))
+            |> Option.map (fun (a, b) -> ScalarExpr.Function(ScalarFunction.Extremum((m.Name = "MaxMagnitude"), ExtremumRule.DotNetMagnitude), [ a; b ], LogicalTypes.Float64))
         | ("IEEERemainder" | "ScaleB"), [ x; y ] when m.DeclaringType = typeof<Math> ->
             let fn = if m.Name = "ScaleB" then ScalarFunction.ScaleB else ScalarFunction.IEEERemainder
             t2 x y |> Option.map (fun (a, b) -> ScalarExpr.Function(fn, [ a; b ], LogicalTypes.Float64))
@@ -418,7 +410,14 @@ module internal NumericTranslator =
                         BinaryOp.Or,
                         is b 1.0,
                         ScalarExpr.Binary(BinaryOp.And, ScalarExpr.Binary(BinaryOp.NotEq, a, number 1.0), ScalarExpr.Binary(BinaryOp.Or, is b 0.0, is b Double.PositiveInfinity)))
-                ScalarExpr.Conditional(noBase, number Double.NaN, ScalarExpr.Function(ScalarFunction.Log, [ a; b ], LogicalTypes.Float64)))
+                // The quotient of the two logarithms, as .NET has it: to the bases 2 and 10 the function of two arguments is exact, SQL's.
+                let logarithm =
+                    if managedEngine () then
+                        let ln e = ScalarExpr.Function(ScalarFunction.Log, [ e ], LogicalTypes.Float64)
+                        ScalarExpr.Binary(BinaryOp.Divide, ln a, ln b)
+                    else
+                        ScalarExpr.Function(ScalarFunction.Log, [ a; b ], LogicalTypes.Float64)
+                ScalarExpr.Conditional(noBase, number Double.NaN, logarithm))
         | "Sin", [ x ] -> t1 x |> Option.map (fun a -> ScalarExpr.Function(ScalarFunction.Sin, [ a ], LogicalTypes.Float64))
         | "Cos", [ x ] -> t1 x |> Option.map (fun a -> ScalarExpr.Function(ScalarFunction.Cos, [ a ], LogicalTypes.Float64))
         | "Tan", [ x ] -> t1 x |> Option.map (fun a -> ScalarExpr.Function(ScalarFunction.Tan, [ a ], LogicalTypes.Float64))

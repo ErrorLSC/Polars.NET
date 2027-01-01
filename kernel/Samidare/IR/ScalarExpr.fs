@@ -53,6 +53,13 @@ module ScalarExprOps =
         let picked = ScalarExpr.Conditional(ScalarExpr.Binary((if greatest then BinaryOp.GtEq else BinaryOp.LtEq), a, b), a, b)
         match rule with
         | ExtremumRule.Sql -> ScalarExpr.Conditional(isNull a, b, ScalarExpr.Conditional(isNull b, a, picked))
+        | ExtremumRule.DotNetMagnitude ->
+            let sizeA, sizeB = ScalarExpr.Unary(UnaryOp.Abs, a), ScalarExpr.Unary(UnaryOp.Abs, b)
+            let negative = ScalarExpr.Function(ScalarFunction.SignBit, [ a ], LogicalTypes.Boolean)
+            let ofEqual = if greatest then ScalarExpr.Conditional(negative, b, a) else ScalarExpr.Conditional(negative, a, b)
+            let beyond = ScalarExpr.Binary((if greatest then BinaryOp.Gt else BinaryOp.Lt), sizeA, sizeB)
+            let ofNumbers = ScalarExpr.Conditional(beyond, a, ScalarExpr.Conditional(ScalarExpr.Binary(BinaryOp.Eq, sizeA, sizeB), ofEqual, b))
+            ScalarExpr.Conditional(ScalarExpr.Binary(BinaryOp.Or, isNull a, isNan a), a, ScalarExpr.Conditional(isNan b, b, ofNumbers))
         // (Of a null `b` the comparison is null, and `b` the value.)
         | ExtremumRule.DotNet when not floating -> ScalarExpr.Conditional(isNull a, a, picked)
         | ExtremumRule.DotNet ->

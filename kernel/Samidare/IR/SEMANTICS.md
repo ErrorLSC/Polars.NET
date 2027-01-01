@@ -75,11 +75,16 @@ the engine's total order, NaN above every number: `MinNanLargest` skips NaN unle
 `Min` and `Max` of tuples are no aggregate: the frontend takes the first of the tuples sorted by their elements
 (`Comparer<T>.Default`'s order, the sort keys' rules above, strings ordinal), skipping null reference tuples.
 
-**The greater of two values.** `Extremum(greatest, rule)` over `[a; b]`, two values of one type in a row, is one of them, by one of two rules:
+**The greater of two values.** `Extremum(greatest, rule)` over `[a; b]`, two values of one type in a row, is one of them, by one of three rules:
 
 - `DotNet` (`Math.Max`, `Math.Min`): null as soon as one is null, NaN as soon as one is NaN, 0.0 above -0.0;
+- `DotNetMagnitude` (`Math.MaxMagnitude`, `Math.MinMagnitude`): null and NaN likewise; else the one farther from zero (nearer
+  to it), of two as far the greater (the lesser), 0.0 above -0.0;
 - `Sql` (`greatest`, `least`, one pair after the other): a null is passed over, null of two nulls; NaN above every number, as in
   the engine's order; of equal values the first.
+
+`Clamp` is .NET's `Math.Clamp`: a value neither below the one bound nor above the other is left as it is, also beside a NaN. Bounds
+the wrong way around give null, as the `Sign` of a NaN does (.NET raises for both). (The Polars backend has its own for a NaN.)
 
 **Grouping.** Floating grouping keys follow .NET `Equals` (see Grouping keys).
 
@@ -405,7 +410,8 @@ Int64; of decimals: 38 digits at their scale): integers wrap, as arithmetic does
 summed there and narrowed back by `CheckedNarrow`, which fails where the total leaves its range. A sum of decimals whose total has more than 38 digits fails
 (`QueryErrorKind.Overflow`) for a row whose value is read, as decimal arithmetic does: not on a row of a `Conditional`'s
 other branch, and whatever the sums on the way to the total were. The items of a sum of floating values are added in
-their order, Float32 ones as doubles. A mean is a Float64; only numbers have a sum or a mean. The least and the greatest pass a NaN over unless every item is one; strings compare by their bytes, false
+their order, Float32 ones as doubles. A mean is a Float64; only numbers have a sum or a mean. (.NET's `Average` of a list of decimals is a
+decimal: the frontend writes the sum over the count of items that are not null, for a backend that calls nothing back.) The least and the greatest pass a NaN over unless every item is one; strings compare by their bytes, false
 comes before true. (.NET's `Min` of floating values is NaN as soon as one is: the frontend says so around `ListMin`.)
 
 **`ListMode`** is the item that comes most often, equal as values inside a value are (every NaN one value), null items passed
