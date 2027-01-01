@@ -176,6 +176,20 @@ module internal ExpressionPatterns =
             Some(idx.Object, idx.Arguments.[0])
         | _ -> None
 
+    /// Whether an assembly is one of .NET or of F#, by its name; asked of every call in every query, and the name is made anew each time.
+    let private areOfDotNet = System.Runtime.CompilerServices.ConditionalWeakTable<System.Reflection.Assembly, obj>()
+
+    let internal isOfDotNet (assembly: System.Reflection.Assembly) : bool =
+        areOfDotNet.GetValue(assembly, fun assembly ->
+            let name = assembly.GetName().Name
+            box (name = "System"
+                 || name = "mscorlib"
+                 || name = "netstandard"
+                 || name = "FSharp.Core"
+                 || name.StartsWith("System.", StringComparison.Ordinal)
+                 || name.StartsWith("Microsoft.VisualBasic", StringComparison.Ordinal)))
+        |> unbox
+
     /// The names of the lambda parameters an expression reads and does not declare itself.
     let internal freeParameters (expr: Expression) : Set<string> =
         let read = System.Collections.Generic.HashSet<string>()

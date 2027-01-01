@@ -57,11 +57,13 @@ module internal ExprTranslator =
             let key = scope.TranslationKeyOf(box ctx, expr)
             match scope.Translations.TryGetValue key with
             | true, translated -> Some translated
+            | _ when scope.Untranslated.Contains key -> None
             | _ ->
                 let translated = translateNode ctx expr
                 match translated with
                 | Some t when translatesAlike scope.Reusable t -> scope.Translations.[key] <- t
-                | _ -> ()
+                | Some _ -> ()
+                | None -> scope.Untranslated.Add key |> ignore
                 translated
 
     /// In a lambda over a list's elements: an expression that reads the row the list is of and not the element, translated as

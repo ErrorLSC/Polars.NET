@@ -31,9 +31,7 @@ module internal ConstructedRows =
     let unheldIn (t: Type) : Unheld option =
         // The user's types, and the objects an F# query carries its tuples in between steps (AnonymousObject).
         let isUsers (t: Type) =
-            let assembly = t.Assembly.GetName().Name
-            t.Namespace = "Microsoft.FSharp.Linq.RuntimeHelpers"
-            || not (assembly = "FSharp.Core" || assembly.StartsWith("System", StringComparison.Ordinal) || assembly = "mscorlib")
+            t.Namespace = "Microsoft.FSharp.Linq.RuntimeHelpers" || not (ExpressionPatterns.isOfDotNet t.Assembly)
         let rec find (seen: Type list) (t: Type) : Unheld option =
             if isNull t || List.contains t seen then
                 None

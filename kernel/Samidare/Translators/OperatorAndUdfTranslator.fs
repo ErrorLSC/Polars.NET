@@ -516,26 +516,12 @@ module internal OperatorAndUdfTranslator =
             // A predicate for a file reader is compiled without a query around it.
             || CompilationScope.TryCurrent |> Option.exists (fun scope -> scope.Backend.IsEngineType m.DeclaringType)
 
-    /// Whether an assembly is one of .NET or of F#, by its name; asked of every call in every query, and the name is made anew each time.
-    let private areOfDotNet = System.Runtime.CompilerServices.ConditionalWeakTable<System.Reflection.Assembly, obj>()
-
-    let internal isOfDotNet (assembly: System.Reflection.Assembly) : bool =
-        areOfDotNet.GetValue(assembly, fun assembly ->
-            let name = assembly.GetName().Name
-            box (name = "System"
-                 || name = "mscorlib"
-                 || name = "netstandard"
-                 || name = "FSharp.Core"
-                 || name.StartsWith("System.", StringComparison.Ordinal)
-                 || name.StartsWith("Microsoft.VisualBasic", StringComparison.Ordinal)))
-        |> unbox
-
     /// Whether a method is the user's, or of a library of theirs: it is called, whatever its name. A method is known by its
     /// name (Sum, First, Rank, ...) only where .NET, F# or the engine declares it.
     let internal isUsersMethod (m: MethodInfo) : bool =
         not (isNull m.DeclaringType)
         && not (isEngineMethod m)
-        && not (isOfDotNet m.DeclaringType.Assembly)
+        && not (ExpressionPatterns.isOfDotNet m.DeclaringType.Assembly)
 
     /// Checks whether a method is an internal LINQ query operator or engine method
     let internal isInternalOrLinqMethod (m: MethodInfo) : bool =

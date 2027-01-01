@@ -1,4 +1,5 @@
 using System.Collections;
+using System.Diagnostics;
 using System.Linq.Expressions;
 using Kaminari.Inazuma;
 using Kaminari.Linq;
@@ -306,6 +307,18 @@ public sealed class QueryTests
         NotSupportedException refused = Assert.ThrowsAny<NotSupportedException>(() => run());
         Assert.IsType<QueryRefusedException>(refused);
         return refused;
+    }
+
+    /// <summary>Each of a chain of calls tries several ways to be translated, and its argument in each: what has no translation is found out once, not some times as often a call (12 of them: 85 s).</summary>
+    [Fact]
+    public void ARefusal_BeneathALongChainOfCalls_ComesSoon()
+    {
+        ParameterExpression x = Expression.Parameter(typeof(Order), "x");
+        Expression of = Expression.Condition(Expression.TypeIs(Expression.Convert(x, typeof(object)), typeof(string)), Expression.Constant(1), Expression.Constant(2));
+        for (int i = 0; i < 12; i++) of = Expression.Call(typeof(int), nameof(int.Parse), null, Expression.Call(of, nameof(ToString), null));
+        long begun = Stopwatch.GetTimestamp();
+        Refused(() => Rows.Orders.AsQuery().Select(Expression.Lambda<Func<Order, int>>(of, x)).ToList());
+        Assert.True(Stopwatch.GetElapsedTime(begun) < TimeSpan.FromSeconds(10));
     }
 
     [Fact]

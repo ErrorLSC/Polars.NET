@@ -195,6 +195,10 @@ type internal CompilationScope private (backend: IQueryBackend, enclosing: Compi
     /// in several places (an Expression instance an expression builder reuses) is translated once, into one object.
     member val Translations = System.Collections.Generic.Dictionary<TranslationKey, ScalarExpr>() with get
 
+    /// What has no translation there: a method tries several ways, each of them its arguments anew, so a chain of calls over such a part would be tried
+    /// some times as often a call more.
+    member val Untranslated = System.Collections.Generic.HashSet<TranslationKey>() with get
+
     /// Whether a translation may be reused (TranslatesAlike), by node object.
     member val Reusable = System.Collections.Generic.Dictionary<ScalarExpr, bool>(HashIdentity.Reference) with get
 

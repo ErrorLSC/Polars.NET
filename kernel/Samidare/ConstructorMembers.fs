@@ -64,8 +64,7 @@ module internal ConstructorMembers =
     let private isUsersType (t: Type) =
         not (ClrTypeHelper.IsScalarType t)
         && not (t.IsDefined(typeof<Runtime.CompilerServices.CompilerGeneratedAttribute>, false))
-        && (let assembly = t.Assembly.GetName().Name
-            not (assembly = "FSharp.Core" || assembly.StartsWith("System", StringComparison.Ordinal) || assembly = "mscorlib"))
+        && not (ExpressionPatterns.isOfDotNet t.Assembly)
 
     /// The construction of a user's object from computed members, if `body` is one.
     let tryAltering (body: Expression) : NewExpression option =

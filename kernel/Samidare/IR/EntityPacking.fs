@@ -138,11 +138,15 @@ module internal EntityPacking =
     /// null-extended side of an outer join, an unmatched row has no entity there, so the struct is null rather than an
     /// instance whose members are all null.
     let private packColumns (cols: Lazy<LogicalSchema>) (entityType: Type) (nullExtended: Lazy<Set<string>>) (fields: (string * string) list) : ScalarExpr =
-        let props = ClrTypeHelper.GetModelProperties entityType
+        // (Each member's attributes are looked up once, not for every field.)
+        let members = System.Collections.Generic.Dictionary<string, System.Reflection.PropertyInfo>()
+        for p in ClrTypeHelper.GetModelProperties entityType do
+            members.TryAdd(p.Name, p) |> ignore
+            members.TryAdd(ClrTypeHelper.GetSerializedName p, p) |> ignore
         let field (name: string) (phys: string) =
-            match props |> Array.tryFind (fun p -> p.Name = name || ClrTypeHelper.GetSerializedName p = name) with
-            | Some prop -> ofDeclaredType cols.Value prop.PropertyType (ScalarExpr.Column phys)
-            | None -> ScalarExpr.Column phys
+            match members.TryGetValue name with
+            | true, prop -> ofDeclaredType cols.Value prop.PropertyType (ScalarExpr.Column phys)
+            | _ -> ScalarExpr.Column phys
         let structExpr =
             ScalarExpr.Function(
                 ScalarFunction.AsStruct,
