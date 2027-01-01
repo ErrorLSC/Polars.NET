@@ -831,9 +831,10 @@ public readonly partial struct PolarsWrapper
         Delta.DeltaKernelCreate.CreatedTable created = await Delta.DeltaKernelCreate.Version0Async(location, staged.Cloud, async, CancellationToken.None)
             .ConfigureAwait(false);
         Kaminari.Seseragi.Lakehouse.Engine.IWritableFileSystem store = (await Storage.TableStorage.OpenAsync(location, staged.Cloud, async, default).ConfigureAwait(false)).Store;
-        UniformConversion.Result? uniform = await UniformConversion.ConvertVersion0Async(store, location, async, CancellationToken.None).ConfigureAwait(false);
+        UniformConversion.Result? uniform = null;
         try
         {
+            uniform = await UniformConversion.ConvertVersion0Async(store, location, async, CancellationToken.None).ConfigureAwait(false);
             using var request = UnityManagedTables.CreateRequest(
                 tableName, location, created.Metadata, created.Protocol, created.Domains, created.Timestamp, uniform?.Metadata);
             await handle.Client.CreateDeltaTableCore(catalogName, schemaName, request.WrittenMemory, async, CancellationToken.None).ConfigureAwait(false);
@@ -846,6 +847,10 @@ public readonly partial struct PolarsWrapper
             throw e.Explained(e.StatusCode is null
                 ? $"Version 0 of {name} was written at {location}, but whether the catalog registered the table is not known (no answer): {e.Message}"
                 : $"Version 0 of {name} was written at {location}, but the catalog did not register the table: {e.Message}");
+        }
+        finally
+        {
+            (store as IDisposable)?.Dispose();
         }
     }
 
