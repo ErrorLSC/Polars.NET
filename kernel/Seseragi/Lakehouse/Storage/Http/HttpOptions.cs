@@ -11,7 +11,7 @@ namespace Kaminari.Seseragi.Lakehouse.Storage.Http;
 /// request (with hosts that bypass it and a CA certificate trusted for all connections), or no certificate checks.
 /// </summary>
 /// <param name="ProxyUrl">The proxy (<c>http://</c>, with optional <c>user:password@</c>), or null.</param>
-/// <param name="ProxyCaPem">A CA certificate (PEM) trusted besides the system's, with a proxy only.</param>
+/// <param name="ProxyCaPem">CA certificates (PEM, one or a bundle) trusted besides the system's, with a proxy only.</param>
 /// <param name="ProxyExcludes">Hosts that bypass the proxy (comma-separated domains, IPs or networks).</param>
 /// <param name="AllowInvalidCertificates">Whether servers' certificates go unchecked.</param>
 internal sealed record HttpOptions(string? ProxyUrl, string? ProxyCaPem, string? ProxyExcludes, bool AllowInvalidCertificates)
@@ -53,21 +53,36 @@ internal sealed record HttpOptions(string? ProxyUrl, string? ProxyCaPem, string?
                 return null;
             }
             ca = config.GetValueOrDefault("proxy_ca_certificate");
-            if (ca is not null)
+            if (ca is not null && !IsCertificates(ca))
             {
-                try
-                {
-                    using var certificate = X509Certificate2.CreateFromPem(ca);
-                }
-                catch (CryptographicException)
-                {
-                    reason = "the proxy CA certificate is not a PEM certificate";
-                    return null;
-                }
+                reason = "the proxy CA certificate is not a PEM certificate";
+                return null;
             }
             excludes = config.GetValueOrDefault("proxy_excludes");
         }
         return proxy is null && !insecure ? Default : new HttpOptions(proxy, ca, excludes, insecure);
+    }
+
+    private static bool IsCertificates(string pem)
+    {
+        try
+        {
+            X509Certificate2Collection certificates = Certificates(pem);
+            foreach (X509Certificate2 certificate in certificates) certificate.Dispose();
+            return certificates.Count > 0; // a text without any is no error of its own
+        }
+        catch (CryptographicException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>The certificates of a PEM text, all of a bundle's.</summary>
+    private static X509Certificate2Collection Certificates(string pem)
+    {
+        X509Certificate2Collection certificates = [];
+        certificates.ImportFromPem(pem);
+        return certificates;
     }
 
     /// <summary>The connection handler these options describe.</summary>
@@ -91,20 +106,25 @@ internal sealed record HttpOptions(string? ProxyUrl, string? ProxyCaPem, string?
         }
         else if (ProxyCaPem is not null)
         {
-            X509Certificate2 authority = X509Certificate2.CreateFromPem(ProxyCaPem);
-            handler.SslOptions.RemoteCertificateValidationCallback = (_, certificate, _, errors) =>
+            X509Certificate2Collection authorities = Certificates(ProxyCaPem);
+            handler.SslOptions.RemoteCertificateValidationCallback = (_, certificate, sent, errors) =>
                 errors == SslPolicyErrors.None
-                || (errors == SslPolicyErrors.RemoteCertificateChainErrors && certificate is not null && IssuedBy(certificate, authority));
+                || (errors == SslPolicyErrors.RemoteCertificateChainErrors && certificate is not null && IssuedBelow(certificate, sent, authorities));
         }
         return handler;
     }
 
-    // Trusts the extra CA besides the system's: only chain errors are forgiven, never a name mismatch.
-    private static bool IssuedBy(X509Certificate certificate, X509Certificate2 authority)
+    /// <summary>
+    /// Whether the certificate's chain ends at one of <paramref name="authorities"/>, trusted besides the system's: only
+    /// chain errors are forgiven, never a name mismatch. The intermediates the server sent (in <paramref name="sent"/>)
+    /// help to build the chain; they are not trusted for themselves.
+    /// </summary>
+    private static bool IssuedBelow(X509Certificate certificate, X509Chain? sent, X509Certificate2Collection authorities)
     {
         using var chain = new X509Chain();
         chain.ChainPolicy.TrustMode = X509ChainTrustMode.CustomRootTrust;
-        chain.ChainPolicy.CustomTrustStore.Add(authority);
+        chain.ChainPolicy.CustomTrustStore.AddRange(authorities);
+        if (sent is not null) chain.ChainPolicy.ExtraStore.AddRange(sent.ChainPolicy.ExtraStore);
         chain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
         using var leaf = new X509Certificate2(certificate);
         return chain.Build(leaf);

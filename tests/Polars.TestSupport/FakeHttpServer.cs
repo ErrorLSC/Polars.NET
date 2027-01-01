@@ -101,7 +101,10 @@ public sealed class FakeHttpServer : IDisposable
     private SslStream Secure(Stream stream)
     {
         var ssl = new SslStream(stream);
-        ssl.AuthenticateAsServer(_certificate!);
+        ssl.AuthenticateAsServer(new SslServerAuthenticationOptions
+        {
+            ServerCertificateContext = SslStreamCertificateContext.Create(_certificate!, Intermediates, offline: true),
+        });
         return ssl;
     }
 
@@ -146,6 +149,9 @@ public sealed class FakeHttpServer : IDisposable
         stream.Write(bytes);
         stream.Flush();
     }
+
+    /// <summary>The authorities between the certificate and its root, sent with it (null: the certificate alone).</summary>
+    public X509Certificate2Collection? Intermediates { get; init; }
 
     /// <summary>The certificate a proxy's tunnel presents as its destination (null: CONNECT is answered as any request).</summary>
     public X509Certificate2? TunnelCertificate { get; init; }
