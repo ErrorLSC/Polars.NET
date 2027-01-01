@@ -1,9 +1,11 @@
+using Kaminari.Seseragi.Lakehouse.Storage;
 using System.Collections.Frozen;
 using Kaminari.Sazanami.Text;
 using Kaminari.Sazanami.Bitmaps;
 using Kaminari.Sazanami.Buffers;
 using Kaminari.Seseragi.Lakehouse.Delta;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
+using Kaminari.Seseragi.Lakehouse.Delta.Scan;
 using Kaminari.Seseragi.Lakehouse.Engine;
 using Kaminari.Seseragi.Lakehouse.Delta.Schema;
 using Kaminari.Seseragi.Lakehouse.Skipping;
@@ -232,7 +234,7 @@ public static class DeltaKernelScan
                     throw new DeltaException(
                         $"The commit of version {change.Version} removed '{change.Path}' without recording its partition values, so its rows cannot be reported.");
 
-                string path = StoragePaths.Combine(tableRoot, change.DecodedPath);
+                string path = StorageLocations.Combine(tableRoot, change.DecodedPath);
                 IReadOnlyDictionary<string, DeltaType> oldTypes = OldTypes(path, cloud, widened, schema, variants);
                 switch (change.Kind)
                 {
@@ -407,7 +409,7 @@ public static class DeltaKernelScan
                 withVectors.Add(file);
                 continue;
             }
-            IReadOnlyDictionary<string, DeltaType> oldTypes = OldTypes(StoragePaths.Combine(tableRoot, file.DecodedPath), cloud, widened, snapshot.Schema, variants);
+            IReadOnlyDictionary<string, DeltaType> oldTypes = OldTypes(StorageLocations.Combine(tableRoot, file.DecodedPath), cloud, widened, snapshot.Schema, variants);
             string key = PartitionKey(snapshot, file) + "|" + string.Join(",", oldTypes.OrderBy(t => t.Key, StringComparer.Ordinal).Select(t => $"{t.Key}:{t.Value}"));
             if (!groups.TryGetValue(key, out var group)) groups[key] = group = ([], oldTypes);
             group.Files.Add(file);
@@ -426,7 +428,7 @@ public static class DeltaKernelScan
             else foreach (var (group, oldTypes) in groups.Values)
             {
                 using SchemaHandle fileSchema = PhysicalFileSchema(schema, partitionColumns, oldTypes: oldTypes);
-                string[] paths = [.. group.Select(f => StoragePaths.Combine(tableRoot, f.DecodedPath))];
+                string[] paths = [.. group.Select(f => StorageLocations.Combine(tableRoot, f.DecodedPath))];
                 LazyFrameHandle lf = ScanFiles(paths, cloud, fileSchema, null, options, variants);
                 frames.Add(Project(lf, snapshot, group[0].Path, group[0].PartitionValues, partitionColumns, oldTypes, keepPath));
             }
@@ -507,7 +509,7 @@ public static class DeltaKernelScan
                 + "tracking metadata is incomplete. Turning row tracking on again in Spark (ALTER TABLE ... SET TBLPROPERTIES "
                 + $"('{RowTracking.EnableKey}' = 'true')) backfills it.");
 
-        string path = StoragePaths.Combine(tableRoot, file.DecodedPath);
+        string path = StorageLocations.Combine(tableRoot, file.DecodedPath);
         IReadOnlyDictionary<string, DeltaType> oldTypes = OldTypes(path, cloud, widened, snapshot.Schema, variants);
         string[] materialized = rowTracking is var (idName, versionName) ? [idName, versionName] : [];
         using SchemaHandle fileSchema = PhysicalFileSchema(snapshot.Schema, partitionColumns, oldTypes: oldTypes, int64Columns: materialized);
@@ -842,7 +844,7 @@ public static class DeltaKernelScan
             partitionSchema = new Apache.Arrow.Schema(fields, null);
         }
         ParquetDatasetFile[] datasetFiles = [.. files.Select(f => new ParquetDatasetFile(
-            StoragePaths.Combine(tableRoot, f.DecodedPath), f.Size, partitionSchema is null ? null : PartitionValues(snapshot.PartitionValuesOf(f), f.Path)))];
+            StorageLocations.Combine(tableRoot, f.DecodedPath), f.Size, partitionSchema is null ? null : PartitionValues(snapshot.PartitionValuesOf(f), f.Path)))];
         bool mapped = snapshot.ColumnMappingMode != ColumnMappingMode.None;
         using SchemaHandle fileSchema = PhysicalFileSchema(snapshot.Schema, partitionColumns);
         LazyFrameHandle lf = ScanManaged([.. datasetFiles.Select(f => f.Path)], cloud, fileSchema, null, options,
@@ -873,41 +875,9 @@ public static class DeltaKernelScan
             or Apache.Arrow.Types.Date32Type or Apache.Arrow.Types.TimestampType
             or Apache.Arrow.Types.StringType or Apache.Arrow.Types.StringViewType;
 
-        // A file's partition values by physical name, as the log writes them, read by PartitionText as the dataset
-        // takes them: decimals as text at their scale, other values typed; null for null.
-        Dictionary<string, object?> PartitionValues(Dictionary<string, string?> byLogicalName, string file)
-        {
-            var values = new Dictionary<string, object?>(StringComparer.Ordinal);
-            foreach (StructField field in partitions)
-            {
-                string? text = byLogicalName[field.Name];
-                PartitionValue value = PartitionText.Parse(text, field.Type, field.Name, file, DeltaSession.Zone, historicOffsets: true);
-                values[field.PhysicalName] = value.Kind switch
-                {
-                    PartitionKind.Null => null,
-                    PartitionKind.Boolean => value.Boolean,
-                    PartitionKind.Integer => value.Integer,
-                    PartitionKind.Float => (float)value.Real,
-                    PartitionKind.Double => value.Real,
-                    PartitionKind.Decimal => value.ToText(),
-                    PartitionKind.Date or PartitionKind.Timestamp or PartitionKind.TimestampNtz => Temporal(field, text!, value),
-                    _ => value.Text,
-                };
-            }
-            return values;
-        }
-
-        // The managed reader takes dates and timestamps as .NET values: within .NET's years.
-        static object Temporal(StructField field, string value, PartitionValue parsed)
-        {
-            long units = parsed.Integer;
-            bool date = parsed.Kind == PartitionKind.Date;
-            (long min, long max) = date ? (-IsoTemporal.UnixEpochDayNumber, 3_652_058L - IsoTemporal.UnixEpochDayNumber) : (MinMicros, MaxMicros); // DateOnly's, DateTime's range
-            if (units < min || units > max)
-                throw new DeltaException(
-                    $"The partition value '{value}' of column '{field.Name}' lies outside the years 1 to 9999, the years a table with variant columns is read in.");
-            return date ? DateOnly.FromDayNumber(IsoTemporal.UnixEpochDayNumber + (int)units) : DateTime.UnixEpoch.AddTicks(units * TimeSpan.TicksPerMicrosecond);
-        }
+        // A file's partition values by physical name.
+        Dictionary<string, object?> PartitionValues(Dictionary<string, string?> byLogicalName, string file) =>
+            partitions.ToDictionary(static f => f.PhysicalName, f => PartitionObjects.Of(byLogicalName[f.Name], f, file), StringComparer.Ordinal);
     }
 
     /// <summary>
@@ -1018,9 +988,6 @@ public static class DeltaKernelScan
             _ => PolarsWrapper.Lit(value.Text!),
         };
     }
-
-    private static readonly long MinMicros = (DateTime.MinValue - DateTime.UnixEpoch).Ticks / TimeSpan.TicksPerMicrosecond;
-    private static readonly long MaxMicros = (DateTime.MaxValue - DateTime.UnixEpoch).Ticks / TimeSpan.TicksPerMicrosecond;
 
     /// <summary>Whether a column has a field, at some depth, whose physical name differs from its logical one.</summary>
     internal static bool NeedsRenaming(DeltaType type) => type switch

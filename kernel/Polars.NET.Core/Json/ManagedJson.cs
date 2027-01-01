@@ -1,3 +1,4 @@
+using Kaminari.Seseragi.Lakehouse.Storage;
 using System.Buffers;
 using System.IO.Pipelines;
 using Apache.Arrow;
@@ -196,7 +197,7 @@ public static class ManagedJson
         ulong? nRows, bool ignoreErrors, string? rowIndexName, uint rowIndexOffset, string? includePathColumn, bool hivePartitioning, CloudArgs? cloud)
     {
         ArgumentNullException.ThrowIfNull(path);
-        bool url = StoragePaths.IsUrl(path);
+        bool url = StorageLocations.IsUrl(path);
         if (!url && !File.Exists(path) && !Directory.Exists(path) && path.IndexOfAny(['*', '?', '[']) < 0)
             throw new FileNotFoundException($"NDJSON file not found: {path}", path);
         RoutingFileStore? owner = ManagedStores.Open([path], (cloud ?? CloudArgs.Local).WithProviderFrom(path));
@@ -477,7 +478,7 @@ public static class ManagedJson
         try
         {
             if (checkExtension) CheckExtension(path, compression);
-            if (StoragePaths.IsUrl(path))
+            if (StorageLocations.IsUrl(path))
             {
                 IWritableFileStore store = owner = OpenStore(path, cloud);
                 file = store.OpenWrite(path, createOnly: false);
@@ -571,7 +572,7 @@ public static class ManagedJson
         try
         {
             IWritableFileStore? store = null;
-            if (StoragePaths.IsUrl(path)) store = owner = OpenStore(path, cloud);
+            if (StorageLocations.IsUrl(path)) store = owner = OpenStore(path, cloud);
             var options = new DatasetWriteOptions
             {
                 Store = store,

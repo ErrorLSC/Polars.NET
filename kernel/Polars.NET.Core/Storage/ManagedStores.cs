@@ -1,3 +1,4 @@
+using Kaminari.Seseragi.Lakehouse.Storage;
 using Kaminari.Seseragi.Files.IO;
 using Kaminari.Seseragi.Lakehouse.Engine;
 using Polars.NET.Core.Enums;
@@ -20,8 +21,8 @@ internal static class ManagedStores
     /// <exception cref="PolarsException">Local paths and URLs are mixed.</exception>
     public static RoutingFileStore? Open(string[] paths, CloudArgs cloud)
     {
-        if (paths.Length == 0 || !StoragePaths.IsUrl(paths[0])) return null;
-        if (paths.FirstOrDefault(p => !StoragePaths.IsUrl(p)) is { } local)
+        if (paths.Length == 0 || !StorageLocations.IsUrl(paths[0])) return null;
+        if (paths.FirstOrDefault(p => !StorageLocations.IsUrl(p)) is { } local)
             throw new PolarsException($"The files of one read are local ({local}) and in a bucket ({paths[0]}): read them apart.");
         // A bucket's store opened in the mode of the read that first comes to it (an S3 region asked for asynchronously).
         var store = new RoutingFileStore(async (bucket, async, cancellationToken) =>

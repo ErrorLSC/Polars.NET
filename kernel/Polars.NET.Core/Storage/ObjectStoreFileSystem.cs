@@ -286,7 +286,7 @@ public sealed class ObjectStoreFileSystem : IWritableFileSystem, ITailReadable, 
             string local = StorageLocations.LocalPathOf(path);
             path = "file://" + (local.StartsWith('/') ? local : "/" + local);
         }
-        if (!StoragePaths.IsUrl(path)) return null;
+        if (!StorageLocations.IsUrl(path)) return null;
         if (path.StartsWith(_root + "/", StringComparison.Ordinal))
         {
             path = path[(_root.Length + 1)..];
@@ -305,7 +305,7 @@ public sealed class ObjectStoreFileSystem : IWritableFileSystem, ITailReadable, 
 
     /// <summary>A path relative to the root, as the native store lists, writes and deletes by.</summary>
     /// <exception cref="ArgumentException">The path is absolute: a file outside the root is read by its URL, nothing more.</exception>
-    private string Under(string path) => StoragePaths.IsUrl(path) || StorageLocations.IsFileUri(path)
+    private string Under(string path) => StorageLocations.IsUrl(path) || StorageLocations.IsFileUri(path)
         ? throw new ArgumentException($"The store of '{_root}' reads a file by its URL, but lists, writes and deletes files by their paths under it: "
                                       + $"'{path}' is not one.", nameof(path))
         : path;

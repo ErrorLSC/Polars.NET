@@ -1,4 +1,5 @@
 #nullable enable
+using Kaminari.Seseragi.Lakehouse.Storage;
 using System.Globalization;
 using System.Text.Json;
 using Kaminari.Seseragi.Lakehouse.Iceberg;
@@ -696,7 +697,7 @@ public sealed class IcebergScanTests
     [InlineData("abfss://c@acct.dfs.core.windows.net/t/a.parquet", "abfss://c@acct.dfs.core.windows.net/t/a.parquet")]
     public void FilePathsResolveToLocalPathsOrStayUrls(string path, string resolved)
     {
-        Assert.Equal(resolved, StoragePaths.Combine("/somewhere/else", path));
+        Assert.Equal(resolved, StorageLocations.Combine("/somewhere/else", path));
     }
 
     // ------------------------------------------------------------------

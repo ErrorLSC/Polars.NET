@@ -13,7 +13,7 @@ their storage here.
 | The store a URL scheme names (one table with the managed clients; `gcs://` refused with the `gs://` spelling) | `CloudSchemes` (`Kaminari.Seseragi.Lakehouse.Storage`) |
 | The kernel's file system on an object store | `ObjectStoreFileSystem` |
 | The store for a list of file URLs (one per bucket), for the managed readers | `ManagedStores.Open`, `ManagedStorage.Open` |
-| Whether a location is a URL; a file's location from a table root and a metadata path | `StoragePaths.IsUrl`, `StoragePaths.Combine` |
+| Whether a location is a URL; a file's location from a table root and a metadata path | `StorageLocations.IsUrl`, `StorageLocations.Combine` (Seseragi.Lakehouse) |
 | A renewable credential source shared by the managed and native stores | `HostCredentials` |
 
 ## Files
@@ -23,7 +23,6 @@ their storage here.
 | `TableStorage.cs` | `TableStorage.Open` (local or object store, wrapped as catalog-managed inside a `CatalogScope`), `RootOf`; `CatalogScope`. |
 | `ObjectStoreFileSystem.cs` | `CloudArgs` (provider from the URL scheme), `ObjectStoreBackend`, and the kernel's `IWritableFileSystem` on object stores: the managed `CloudStorage` clients when they serve the location, else the engine's native store. |
 | `ManagedStores.cs` | `ManagedStores`: the store for URL file lists (one per bucket behind a `RoutingFileStore`), the settings of each bucket; `ManagedStorage`: the store a managed scan reads data files from (local, or the table's object store), with a hook for tests. |
-| `StoragePaths.cs` | `IsUrl`; `Combine`: an absolute URL or path as it is, a decoded `file:` URI as its local path, a relative path joined to the root. |
 | `HostCredentials.cs` | Renewable credential sources by id, and the native credential callback. |
 
 ## Testing

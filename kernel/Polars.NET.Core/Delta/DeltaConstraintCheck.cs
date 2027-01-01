@@ -214,31 +214,7 @@ internal static class DeltaConstraintCheck
     }
 
     /// <summary>The IR type a table column is read as, for the binder (TIMESTAMP an instant, TIMESTAMP_NTZ not).</summary>
-    internal static LogicalType LogicalTypeOf(DeltaType type) => ArrowTypeOf(type) is { } arrow ? LogicalType.NewArrow(arrow) : LogicalType.Unknown;
-
-    private static IArrowType? ArrowTypeOf(DeltaType type) => type switch
-    {
-        PrimitiveType { Name: PrimitiveType.Boolean } => BooleanType.Default,
-        PrimitiveType { Name: PrimitiveType.Byte } => Int8Type.Default,
-        PrimitiveType { Name: PrimitiveType.Short } => Int16Type.Default,
-        PrimitiveType { Name: PrimitiveType.Integer } => Int32Type.Default,
-        PrimitiveType { Name: PrimitiveType.Long } => Int64Type.Default,
-        PrimitiveType { Name: PrimitiveType.Float } => FloatType.Default,
-        PrimitiveType { Name: PrimitiveType.Double } => DoubleType.Default,
-        PrimitiveType { Name: PrimitiveType.String } => StringViewType.Default,
-        PrimitiveType { Name: PrimitiveType.Binary } => BinaryViewType.Default,
-        PrimitiveType { Name: PrimitiveType.Date } => Date32Type.Default,
-        PrimitiveType { Name: PrimitiveType.Timestamp } => new TimestampType(TimeUnit.Microsecond, "UTC"),
-        PrimitiveType { Name: PrimitiveType.TimestampNtz } => new TimestampType(TimeUnit.Microsecond, (string?)null),
-        DeltaDecimalType d => new Decimal128Type(d.Precision, d.Scale),
-        DeltaStructType s when s.Fields.Select(f => ArrowTypeOf(f.Type)).ToArray() is var fields
-            && fields.Length > 0 && fields.All(f => f is not null) => // Arrow has no struct without fields
-            new StructType([.. s.Fields.Select((f, i) => new Field(f.Name, fields[i], f.Nullable))]),
-        DeltaArrayType a when ArrowTypeOf(a.ElementType) is { } element => new ListType(new Field("element", element, a.ContainsNull)),
-        DeltaMapType m when ArrowTypeOf(m.KeyType) is { } key && ArrowTypeOf(m.ValueType) is { } value =>
-            new MapType(new Field("key", key, false), new Field("value", value, m.ValueContainsNull)),
-        _ => null,
-    };
+    internal static LogicalType LogicalTypeOf(DeltaType type) => Kaminari.Seseragi.Lakehouse.Delta.Schema.DeltaArrow.TypeOf(type) is { } arrow ? LogicalType.NewArrow(arrow) : LogicalType.Unknown;
 
     /// <summary>A value as Spark writes it in a violation: dates as days and timestamps as microseconds since the
     /// epoch, floating values as Java does, <c>null</c> for null; a map as Spark shows one, <c>{k -> v, ...}</c> (Spark's

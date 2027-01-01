@@ -1,3 +1,4 @@
+using Kaminari.Seseragi.Lakehouse.Storage;
 using System.Buffers;
 using System.IO.Pipelines;
 using Apache.Arrow;
@@ -258,7 +259,7 @@ public static class ManagedCsv
     {
         ArgumentNullException.ThrowIfNull(path);
         ArgumentNullException.ThrowIfNull(args);
-        bool url = StoragePaths.IsUrl(path);
+        bool url = StorageLocations.IsUrl(path);
         if (!url && !File.Exists(path) && !Directory.Exists(path) && (!args.Glob || path.IndexOfAny(['*', '?', '[']) < 0))
             throw new FileNotFoundException($"CSV file not found: {path}", path);
         RoutingFileStore? owner = ManagedStores.Open([path], (cloud ?? CloudArgs.Local).WithProviderFrom(path));
@@ -597,7 +598,7 @@ public static class ManagedCsv
         try
         {
             FileWriteStream file;
-            if (StoragePaths.IsUrl(path))
+            if (StorageLocations.IsUrl(path))
             {
                 IWritableFileStore store = owner = OpenStore(path, cloud);
                 file = store.OpenWrite(path, createOnly: false);
@@ -692,7 +693,7 @@ public static class ManagedCsv
         try
         {
             if (checkExtension) CheckExtension(path, args.Compression);
-            if (StoragePaths.IsUrl(path))
+            if (StorageLocations.IsUrl(path))
             {
                 IWritableFileStore store = owner = OpenStore(path, cloud);
                 file = store.OpenWrite(path, createOnly: false);
@@ -770,7 +771,7 @@ public static class ManagedCsv
         try
         {
             IWritableFileStore? store = null;
-            if (StoragePaths.IsUrl(path)) store = owner = OpenStore(path, cloud);
+            if (StorageLocations.IsUrl(path)) store = owner = OpenStore(path, cloud);
             var options = new DatasetWriteOptions
             {
                 Store = store,

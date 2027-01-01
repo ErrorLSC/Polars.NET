@@ -208,7 +208,7 @@ internal sealed class Partitions
     /// <summary>The partition types the values can be read as.</summary>
     internal static bool Supported(IArrowType type) => type is BooleanType or Int8Type or Int16Type or Int32Type or Int64Type or UInt8Type or UInt16Type
         or UInt32Type or UInt64Type or FloatType or DoubleType or Decimal128Type or Date32Type or Date64Type or Time32Type or Time64Type or TimestampType
-        or StringType or StringViewType;
+        or StringType or StringViewType or BinaryType or BinaryViewType;
 
     /// <summary>One value per file: texts read as Hive values, or CLR values of the type's kind.</summary>
     private static IArrowArray Build(IArrowType type, IReadOnlyList<object?> values, Func<int, object, string> error)
@@ -218,18 +218,19 @@ internal sealed class Partitions
         int width = type is FixedWidthType f ? f.BitWidth / 8 : 0;
         var data = new byte[type is BooleanType ? valid.Length : Math.Max(width, 1) * values.Count];
         List<string?> strings = [];
+        bool isText = type is StringType or StringViewType or BinaryType or BinaryViewType; // (a binary's bytes are its text's in UTF-8, as a table's log writes them)
         int nulls = 0;
         for (int i = 0; i < values.Count; i++)
         {
             object? value = values[i];
-            if (value is null || value is "" && type is not (StringType or StringViewType))
+            if (value is null || value is "" && !isText)
             {
                 nulls++;
                 strings.Add(null);
                 continue;
             }
             valid[i / 8] |= (byte)(1 << (i % 8));
-            if (type is StringType or StringViewType)
+            if (isText)
             {
                 strings.Add(value as string ?? throw new InvalidDataException(error(i, value)));
                 continue;
@@ -237,7 +238,19 @@ internal sealed class Partitions
             strings.Add(null);
             if (!Write(type, value, data, i)) throw new InvalidDataException(error(i, value));
         }
-        if (type is StringType or StringViewType)
+        if (type is BinaryType or BinaryViewType)
+        {
+            if (type is BinaryType)
+            {
+                var plain = new BinaryArray.Builder();
+                foreach (string? s in strings) _ = s is null ? plain.AppendNull() : plain.Append(Encoding.UTF8.GetBytes(s).AsSpan());
+                return plain.Build(PooledArrowAllocator.Instance);
+            }
+            var bytes = new BinaryViewArray.Builder();
+            foreach (string? s in strings) _ = s is null ? bytes.AppendNull() : bytes.Append(Encoding.UTF8.GetBytes(s).AsSpan());
+            return bytes.Build(PooledArrowAllocator.Instance);
+        }
+        if (isText)
         {
             if (type is StringType)
             {

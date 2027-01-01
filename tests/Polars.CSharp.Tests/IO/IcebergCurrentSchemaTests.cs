@@ -1,3 +1,4 @@
+using Kaminari.Seseragi.Lakehouse.Storage;
 using System.Text;
 using System.Text.Json;
 using Kaminari.Seseragi.Lakehouse.Engine;
@@ -130,7 +131,7 @@ public class IcebergCurrentSchemaTests
         foreach (var (id, reference, asOf) in Selectors(Metadata(table)))
         {
             List<int> read = [];
-            using var scan = new LazyFrame(IcebergKernelScan.Scan(new LocalFileSystem(table), null, id, reference, asOf, null, path => StoragePaths.Combine(table, path),
+            using var scan = new LazyFrame(IcebergKernelScan.Scan(new LocalFileSystem(table), null, id, reference, asOf, null, path => StorageLocations.Combine(table, path),
                 CloudArgs.Local, table, r => read.Add(r.DataFiles), useCurrentSchema: true));
             using DataFrame rows = scan.Filter(filter).Select(Col("id")).Sort("id").Collect();
             Assert.Equal(ids, rows["id"].ToArray<long>());

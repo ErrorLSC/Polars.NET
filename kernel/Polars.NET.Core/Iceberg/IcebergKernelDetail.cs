@@ -1,3 +1,4 @@
+using Kaminari.Seseragi.Lakehouse.Storage;
 using System.Globalization;
 using Kaminari.Seseragi.Lakehouse.Engine;
 using Kaminari.Seseragi.Lakehouse.Iceberg;
@@ -47,14 +48,14 @@ public static class IcebergKernelDetail
         ArgumentException.ThrowIfNullOrWhiteSpace(location);
         cloud = (cloud ?? CloudArgs.Local).WithProviderFrom(location);
         (string root, string? metadataFile) = IcebergKernelScan.Split(location.Trim());
-        IFileSystem fileSystem = StoragePaths.IsUrl(root)
+        IFileSystem fileSystem = StorageLocations.IsUrl(root)
             ? await ObjectStoreFileSystem.OpenCoreAsync(root, cloud, null, async, cancellationToken).ConfigureAwait(false)
             : new LocalFileSystem(root);
         try
         {
             (TableMetadata metadata, string path) = await MetadataFiles.LoadAsync(fileSystem, metadataFile, async, cancellationToken).ConfigureAwait(false);
             // The file as a reader (or a catalog registering the table) opens it: the loader names it under the root.
-            return Of(metadata, StoragePaths.Combine(root, path));
+            return Of(metadata, StorageLocations.Combine(root, path));
         }
         finally
         {
@@ -110,7 +111,7 @@ public static class IcebergKernelDetail
         ArgumentException.ThrowIfNullOrWhiteSpace(location);
         cloud = (cloud ?? CloudArgs.Local).WithProviderFrom(location);
         (string root, string? metadataFile) = IcebergKernelScan.Split(location.Trim());
-        IFileSystem fileSystem = StoragePaths.IsUrl(root)
+        IFileSystem fileSystem = StorageLocations.IsUrl(root)
             ? await ObjectStoreFileSystem.OpenCoreAsync(root, cloud, null, async, cancellationToken).ConfigureAwait(false)
             : new LocalFileSystem(root);
         try

@@ -1,3 +1,4 @@
+using Kaminari.Seseragi.Lakehouse.Storage;
 using Kaminari.Samidare.IR;
 using Kaminari.Seseragi.Lakehouse.Iceberg;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
@@ -155,6 +156,6 @@ internal sealed class PlannedScans(IcebergTableFiles t, TableMetadata m, Snapsho
         TableScan plan;
         lock (_lock) plan = _plan ??= TableScan.Plan(t.Store, m, new SnapshotSelector(snapshotId, reference), t.Planner);
         return IcebergKernelScan.Scan(t.Store, null, snapshotId, reference, null, pathColumn,
-            path => StoragePaths.Combine(t.Root, path), t.Cloud, t.Location, loaded: m, hooks: hooks with { Plan = plan }, planner: t.Planner);
+            path => StorageLocations.Combine(t.Root, path), t.Cloud, t.Location, loaded: m, hooks: hooks with { Plan = plan }, planner: t.Planner);
     }
 }

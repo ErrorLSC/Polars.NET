@@ -27,6 +27,7 @@
     <InternalsVisibleTo Include="Polars.FSharp.Tests" />
     <InternalsVisibleTo Include="Polars.CSharp.Tests" />
     <InternalsVisibleTo Include="Polars.NET.Core" />
+    <InternalsVisibleTo Include="Kaminari.Inazuma.Lakehouse" />
     <InternalsVisibleTo Include="Polars.Config.Tests" />
   </ItemGroup>
 

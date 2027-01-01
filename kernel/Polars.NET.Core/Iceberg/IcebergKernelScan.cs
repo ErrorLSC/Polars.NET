@@ -1,3 +1,4 @@
+using Kaminari.Seseragi.Lakehouse.Storage;
 using Kaminari.Samidare.IR;
 using Apache.Arrow;
 using Kaminari.Seseragi.Files.Avro;
@@ -65,13 +66,13 @@ public static class IcebergKernelScan
         (string root, string? metadataFile) = Split(location.Trim());
         // The table's storage (its metadata and manifests, read while the frame is made and as its runs plan): kept by
         // the scan, released with it.
-        IFileSystem fileSystem = StoragePaths.IsUrl(root)
+        IFileSystem fileSystem = StorageLocations.IsUrl(root)
             ? await ObjectStoreFileSystem.OpenCoreAsync(root, cloud, null, async, cancellationToken).ConfigureAwait(false)
             : new LocalFileSystem(root);
         return await ScanAsync(fileSystem, metadataFile, snapshotId, reference, asOf, includePathColumn, Resolve, cloud, location, async, cancellationToken,
             owner: fileSystem as IDisposable, hooks: includeRowLineage ? new ScanHooks(RowLineage: true) : null, useCurrentSchema: useCurrentSchema).ConfigureAwait(false);
 
-        string Resolve(string path) => StoragePaths.Combine(root, path);
+        string Resolve(string path) => StorageLocations.Combine(root, path);
     }
 
     /// <summary>
@@ -227,7 +228,7 @@ public static class IcebergKernelScan
     /// </summary>
     internal static (string Root, string? MetadataFile) Split(string location)
     {
-        string trimmed = StoragePaths.TableLocation(location).TrimEnd('/', Path.DirectorySeparatorChar);
+        string trimmed = StorageLocations.TableLocation(location).TrimEnd('/', Path.DirectorySeparatorChar);
         if (!trimmed.EndsWith(".metadata.json", StringComparison.Ordinal) && !trimmed.EndsWith(".metadata.json.gz", StringComparison.Ordinal))
             return (trimmed, null);
         string directory = Parent(trimmed);

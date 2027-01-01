@@ -1,3 +1,4 @@
+using Kaminari.Seseragi.Lakehouse.Storage;
 using Apache.Arrow;
 using Kaminari.Samidare.IR;
 using Kaminari.Seseragi.Files;
@@ -31,7 +32,7 @@ public static class ManagedParquet
         HivePartitioning hivePartitioning = HivePartitioning.Auto, int? maxDegreeOfParallelism = null, CloudArgs? cloud = null)
     {
         ArgumentNullException.ThrowIfNull(path);
-        bool url = StoragePaths.IsUrl(path);
+        bool url = StorageLocations.IsUrl(path);
         if (!url && !File.Exists(path) && !Directory.Exists(path) && path.IndexOfAny(['*', '?', '[']) < 0)
             throw new FileNotFoundException($"Parquet file not found: {path}", path);
         CloudArgs settings = (cloud ?? CloudArgs.Local).WithProviderFrom(path);

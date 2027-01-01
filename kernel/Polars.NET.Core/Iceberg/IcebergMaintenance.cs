@@ -1,3 +1,4 @@
+using Kaminari.Seseragi.Lakehouse.Storage;
 using Kaminari.Sazanami.Concurrency;
 using Polars.NET.Core.IO;
 using Kaminari.Seseragi.Lakehouse.Engine;
@@ -300,7 +301,7 @@ internal static class IcebergMaintenance
         bool async, CancellationToken cancellationToken)
     {
         long cutoff = DateTimeOffset.UtcNow.Subtract(age).ToUnixTimeMilliseconds();
-        IWritableFileSystem listing = PathTables.SameLocation(m.Location, t.Root) ? t.Store : (await TableStorage.OpenAsync(StoragePaths.Combine("", m.Location), t.Cloud, async, cancellationToken).ConfigureAwait(false)).Store;
+        IWritableFileSystem listing = PathTables.SameLocation(m.Location, t.Root) ? t.Store : (await TableStorage.OpenAsync(StorageLocations.Combine("", m.Location), t.Cloud, async, cancellationToken).ConfigureAwait(false)).Store;
         try
         {
             List<string> orphans = await OrphanFiles.FindAsync(m, table, metadataFile, listing, t.Store, cutoff, async, cancellationToken).ConfigureAwait(false);

@@ -111,8 +111,14 @@ public sealed class Snapshot
     private static async ValueTask<Snapshot> LoadAsync(IFileSystem fileSystem, long? version, bool useCheckpoints, bool async, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(fileSystem);
-        (LogSegment segment, LogReplay replay) = await ReplayAsync(fileSystem, version, useCheckpoints, CheckpointContent.All, async, cancellationToken)
-            .ConfigureAwait(false);
+        LogSegment segment = await LogSegment.FindAsync(fileSystem, version, useCheckpoints, async, cancellationToken).ConfigureAwait(false);
+        return await LoadSegmentAsync(fileSystem, segment, async, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>The table at the version a segment of its log ends at.</summary>
+    internal static async ValueTask<Snapshot> LoadSegmentAsync(IFileSystem fileSystem, LogSegment segment, bool async, CancellationToken cancellationToken)
+    {
+        LogReplay replay = await ReplayAsync(fileSystem, segment, CheckpointContent.All, async, cancellationToken).ConfigureAwait(false);
         return new Snapshot
         {
             Version = segment.Version,
@@ -140,17 +146,14 @@ public sealed class Snapshot
     internal static async ValueTask<TableHead> LoadHeadAsync(IFileSystem fileSystem, long? version, bool async, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(fileSystem);
-        (LogSegment segment, LogReplay replay) = await ReplayAsync(fileSystem, version, useCheckpoints: true, CheckpointContent.ProtocolAndMetadata,
-            async, cancellationToken).ConfigureAwait(false);
+        LogSegment segment = await LogSegment.FindAsync(fileSystem, version, useCheckpoints: true, async, cancellationToken).ConfigureAwait(false);
+        LogReplay replay = await ReplayAsync(fileSystem, segment, CheckpointContent.ProtocolAndMetadata, async, cancellationToken).ConfigureAwait(false);
         return new TableHead(segment.Version, replay.Protocol!, replay.Metadata!);
     }
 
-    /// <summary>Replays the log up to a version and checks that the result can be read.</summary>
-    private static async ValueTask<(LogSegment Segment, LogReplay Replay)> ReplayAsync(
-        IFileSystem fileSystem, long? version, bool useCheckpoints, CheckpointContent content, bool async, CancellationToken cancellationToken)
+    /// <summary>Replays a segment of the log and checks that the result can be read.</summary>
+    private static async ValueTask<LogReplay> ReplayAsync(IFileSystem fileSystem, LogSegment segment, CheckpointContent content, bool async, CancellationToken cancellationToken)
     {
-        LogSegment segment = await LogSegment.FindAsync(fileSystem, version, useCheckpoints, async, cancellationToken).ConfigureAwait(false);
-
         // Newest first: the commits from the last one back, then the checkpoint they build on.
         var replay = new LogReplay();
         for (int i = segment.Commits.Count - 1; i >= 0; i--)
@@ -173,7 +176,7 @@ public sealed class Snapshot
             throw new DeltaProtocolException(
                 "The table is catalog-managed (catalogManaged): it is read and written through the catalog that manages it, not by its path.");
         if (TableFeatures.ColumnMappingModeOf(metadata) != ColumnMappingMode.None) EnsureMapped(StructType.Parse(metadata.SchemaString));
-        return (segment, replay);
+        return replay;
     }
 
     /// <summary>Under column mapping every field, nested ones included, must carry a physical name and an id.</summary>

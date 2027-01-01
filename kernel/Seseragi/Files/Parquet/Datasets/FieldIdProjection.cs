@@ -22,17 +22,20 @@ internal sealed class FieldIdProjection : FileProjection
     private readonly Dictionary<int, Target> _top;
     private readonly Dictionary<StructType, Dictionary<int, Target>> _structs = new(ReferenceEqualityComparer.Instance);
     private readonly NameMapping? _mapping;
+    private readonly bool _byName;
 
     /// <summary>The prefix of the names of file fields no schema field matches (no query names them).</summary>
     internal const string Unmatched = "\u001funmatched ";
 
     /// <param name="schema">The dataset's schema, its fields with their ids.</param>
     /// <param name="mapping">The ids of files without any, by their fields' names; or null.</param>
+    /// <param name="byName">Whether files with ids of their own take those of <paramref name="mapping"/> too.</param>
     /// <param name="exempt">The top-level columns not from files (partition columns, the file path column): no id needed.</param>
     /// <exception cref="ArgumentException">A field without an id, or an id twice.</exception>
-    public FieldIdProjection(Apache.Arrow.Schema schema, NameMapping? mapping, Func<string, bool> exempt)
+    public FieldIdProjection(Apache.Arrow.Schema schema, NameMapping? mapping, bool byName, Func<string, bool> exempt)
     {
         _mapping = mapping;
+        _byName = byName;
         HashSet<int> ids = [];
         _top = Level([.. schema.FieldsList.Where(f => !exempt(f.Name))], "");
 
@@ -77,7 +80,7 @@ internal sealed class FieldIdProjection : FileProjection
     {
         SchemaElement[] elements = own.Elements;
         bool ids = false;
-        for (int e = 1; e < elements.Length && !ids; e++) ids = elements[e].FieldId is not null;
+        for (int e = 1; e < elements.Length && !ids && !_byName; e++) ids = elements[e].FieldId is not null;
         if (!ids && _mapping is null)
             throw new ParquetFormatException("The file has no field ids to match the schema's by: give the table's name mapping (ParquetDatasetOptions.NameMapping).");
         int unmatched = 0;

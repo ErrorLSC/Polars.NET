@@ -96,8 +96,8 @@ public sealed class ParquetDatasetReader : IDisposable, IAsyncDisposable, IDatas
             throw new ArgumentException("Rows are numbered per file: select them with ParquetDatasetFile.Rows.", nameof(options));
         if (options is { FromEnd: true, RowIndexColumn: not null })
             throw new ArgumentException("Rows read from the end are not numbered across the files: that takes the rows of all files before.", nameof(options));
-        if (options is { SkipRows: > 0 } and not { Filter: null, RowTests.Count: 0, RowIndexColumn: null } || options.SkipRows > 0 && dataset.Files.Any(static f => f.Exclude is not null))
-            throw new ArgumentException("Rows are passed over by the files' row counts: not beside a filter or tests, numbers across the files, or files that leave rows out by key.", nameof(options));
+        if (options is { SkipRows: > 0 } and not { Filter: null, RowTests.Count: 0, RowIndexColumn: null } || options.SkipRows > 0 && dataset.Files.Any(static f => f.Exclude is not null || f.RowsOf is not null))
+            throw new ArgumentException("Rows are passed over by the files' row counts: not beside a filter or tests, numbers across the files, or files that leave rows out by key or tell their rows once opened.", nameof(options));
         if (options.Filter is { } given) options = options with { Filter = FilterShapes.normalize(given) };
         _dataset = dataset;
         _options = options;
@@ -107,6 +107,7 @@ public sealed class ParquetDatasetReader : IDisposable, IAsyncDisposable, IDatas
             options.Columns, options.ColumnPaths, options.Filter, options.FilterRows, options.RowIndexColumn, options.ViewTypes,
             PathOf, static (message, inner) => new ParquetFormatException(message, inner), [.. _made.Select(static m => m.Made)], exclusions: true);
         _read = [.. _shape.Read.Zip(dataset.Files, static (read, file) => read && file.Rows is not { RowCount: 0 })];
+        _told = dataset.Files.Any(static f => f.RowsOf is not null) ? new RowRanges?[dataset.Files.Count] : null;
         Schema = _shape.Output;
         FiltersExactly = _shape.FiltersExactly;
     }
@@ -331,7 +332,7 @@ public sealed class ParquetDatasetReader : IDisposable, IAsyncDisposable, IDatas
     {
         if ((_shape.RowFilter ?? _shape.PositionFilter) is { } filter)
             return await CountReadAsync(filter, useAsync, cancellationToken).ConfigureAwait(false);
-        if (_shape.HasExclusions) return await CountReadAsync(null, useAsync, cancellationToken).ConfigureAwait(false);
+        if (_shape.HasExclusions || _dataset.Files.Any(static f => f.RowsOf is not null)) return await CountReadAsync(null, useAsync, cancellationToken).ConfigureAwait(false);
         IReadOnlyList<ParquetDatasetFile> files = _dataset.Files;
         var footers = new ParquetMetadata?[files.Count];
         long rows = 0;
@@ -425,7 +426,7 @@ public sealed class ParquetDatasetReader : IDisposable, IAsyncDisposable, IDatas
         string path = PathOf(index);
         ShapePlan shape = ShapePlanOf(file, path, index);
         // The rows to read: those selected with the file, and those the conjuncts over the file row index keep.
-        RowRanges? rows = _dataset.Files[index].Rows;
+        RowRanges? rows = _dataset.Files[index].Rows ?? _told?[index];
         bool positionsSelected = false;
         if (_shape.PositionRows(RowCount(file.Metadata), out bool exact) is { } positions)
         {
@@ -603,6 +604,9 @@ public sealed class ParquetDatasetReader : IDisposable, IAsyncDisposable, IDatas
 
     // ---- files ----------------------------------------------------------------------------------------------------
 
+    // The rows that files opened tell (ParquetDatasetFile.RowsOf), by their places.
+    private readonly RowRanges?[]? _told;
+
     /// <summary>Opens a file (its footer from before when there is one, kept for the next reads when worth it).</summary>
     private async ValueTask<ParquetFile> OpenAsync(int index, bool useAsync, CancellationToken ct)
     {
@@ -618,6 +622,18 @@ public sealed class ParquetDatasetReader : IDisposable, IAsyncDisposable, IDatas
             {
                 await file.DisposeAsync().ConfigureAwait(false);
                 throw ParquetDataset.InFile(PathOf(index), e);
+            }
+        }
+        if (_dataset.Files[index].RowsOf is { } rows)
+        {
+            try
+            {
+                _told![index] = await rows(RowCount(file.Metadata), useAsync, ct).ConfigureAwait(false);
+            }
+            catch
+            {
+                await file.DisposeAsync().ConfigureAwait(false);
+                throw;
             }
         }
         return file;

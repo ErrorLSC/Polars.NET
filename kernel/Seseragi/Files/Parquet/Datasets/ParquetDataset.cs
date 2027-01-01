@@ -55,7 +55,7 @@ public sealed class ParquetDataset : IDisposable, IAsyncDisposable
         if (options.UnifyDictionaries && options.Schema is { } declared) fileSchema = DictionaryUnifier.Declared(fileSchema, declared);
         Partitions = partitions;
         if (options.FieldMatching == ParquetFieldMatching.ByFieldId)
-            Projection = new FieldIdProjection(options.Schema!, options.NameMapping, name => partitions?.IndexOf(name) >= 0 || name == options.FilePathColumn);
+            Projection = new FieldIdProjection(options.Schema!, options.NameMapping, options.IdsByName, name => partitions?.IndexOf(name) >= 0 || name == options.FilePathColumn);
         else if (options.CaseInsensitiveNames)
             Projection = new NameProjection(FileSchema, name => partitions?.IndexOf(name) >= 0 || name == options.FilePathColumn);
         Schema = new Apache.Arrow.Schema(DatasetFiles.Columns(fileSchema, partitions, p => PartitionField(p, views: true), options, DatasetFiles.Nullable), fileSchema.Metadata);
@@ -371,6 +371,26 @@ public sealed class ParquetDataset : IDisposable, IAsyncDisposable
             first += count;
         }
         return new(Store, Options, files, Footers, Interner, _first, FileSchema, Partitions);
+    }
+
+    /// <summary>The dataset of some of the same files, by their places: nothing is listed or read again, and a file left out is not opened.</summary>
+    internal ParquetDataset Only(ReadOnlySpan<bool> files)
+    {
+        var kept = new ParquetDatasetFile[Files.Count];
+        for (int f = 0; f < kept.Length; f++) kept[f] = files[f] ? Files[f] : Files[f] with { Rows = Sazanami.Rows.RowRanges.Empty, RowsOf = null };
+        return new(Store, Options, kept, Footers, Interner, _first, FileSchema, Partitions);
+    }
+
+    /// <summary>
+    /// The dataset of a table's files as its log lists them, perhaps none: its columns (<see cref="DatasetOptions.Schema"/>) and the types of its
+    /// partition columns are given, and nothing is read.
+    /// </summary>
+    internal static ParquetDataset OfTable(IFileStore store, ParquetDatasetFile[] files, ParquetDatasetOptions options)
+    {
+        options.Validate();
+        Apache.Arrow.Schema schema = Layout(options.Schema!, views: true);
+        Partitions? partitions = options.PartitionSchema is { } types ? Partitions.FromValues(files, types) : null;
+        return new(store, options, files, new KeptFooters(files.Length), new FooterInterner(), null, schema, partitions);
     }
 
     /// <summary>Nothing is held open between reads; kept for stores that will hold connections.</summary>

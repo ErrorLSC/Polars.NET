@@ -1,3 +1,4 @@
+using Kaminari.Seseragi.Lakehouse.Storage;
 using Kaminari.Sazanami.Concurrency;
 using Kaminari.Seseragi.Lakehouse.Delta;
 using Kaminari.Seseragi.Lakehouse.Engine;
@@ -23,8 +24,8 @@ internal static class TableStorage
         CancellationToken cancellationToken)
     {
         IWritableFileSystem store;
-        string root, location = StoragePaths.TableLocation(tablePath);
-        if (StoragePaths.IsUrl(location))
+        string root, location = StorageLocations.TableLocation(tablePath);
+        if (StorageLocations.IsUrl(location))
         {
             root = location.TrimEnd('/');
             store = await ObjectStoreFileSystem.OpenCoreAsync(root, cloud, null, async, cancellationToken).ConfigureAwait(false);

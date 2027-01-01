@@ -57,7 +57,7 @@ public abstract record DatasetOptions
     /// The types of the partition columns (by name; it may name more than the paths hold); null infers them (a
     /// column the files have takes its type; else booleans, integers, floats, dates when
     /// <see cref="ParseHiveDates"/>, strings). Required with <see cref="DatasetFile.PartitionValues"/>.
-    /// Types: booleans, integers, floats, decimal128, dates, times, timestamps, strings.
+    /// Types: booleans, integers, floats, decimal128, dates, times, timestamps, strings, binaries (the UTF-8 of their texts).
     /// </summary>
     public Apache.Arrow.Schema? PartitionSchema { get; init; }
 

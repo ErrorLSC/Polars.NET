@@ -1,3 +1,4 @@
+using Kaminari.Seseragi.Lakehouse.Storage;
 using Kaminari.Sazanami.Concurrency;
 using Kaminari.Seseragi.Files.IO;
 using Kaminari.Seseragi.Lakehouse.Engine;
@@ -21,7 +22,7 @@ internal sealed class IcebergTableFiles(IWritableFileSystem store, string root, 
     // Opened in the mode of the call that first needs them (an S3 region asked for asynchronously).
     private readonly OpenedOnce<IWritableFileSystem> _others = new(async (other, async, cancellationToken) => other == RoutingKey
         ? new RoutingFileSystem(async (bucket, a, ct) => (await TableStorage.OpenAsync(bucket, ManagedStores.ForBucket(bucket, cloud), a, ct).ConfigureAwait(false)).Store)
-        : (await TableStorage.OpenAsync(StoragePaths.Combine("", other), cloud, async, cancellationToken).ConfigureAwait(false)).Store);
+        : (await TableStorage.OpenAsync(StorageLocations.Combine("", other), cloud, async, cancellationToken).ConfigureAwait(false)).Store);
 
     public IWritableFileSystem Store => store;
 
@@ -58,8 +59,8 @@ internal sealed class IcebergTableFiles(IWritableFileSystem store, string root, 
     /// <inheritdoc cref="Reading"/>
     public async ValueTask<(IFileSystem FileSystem, string Path)> ReadingAsync(string location, TableLocations locations, bool async, CancellationToken cancellationToken)
     {
-        string resolved = StoragePaths.Combine(root, location);
-        return StoragePaths.IsUrl(resolved)
+        string resolved = StorageLocations.Combine(root, location);
+        return StorageLocations.IsUrl(resolved)
             ? (Routing(), resolved)
             : (await FilesAsync(locations, async, cancellationToken).ConfigureAwait(false), locations.Relative(location));
     }
@@ -70,8 +71,8 @@ internal sealed class IcebergTableFiles(IWritableFileSystem store, string root, 
     /// </summary>
     public (IWritableFileSystem FileSystem, string Path)? Placing(string location, TableLocations locations)
     {
-        string resolved = StoragePaths.Combine(root, location);
-        if (StoragePaths.IsUrl(resolved)) return (Routing(), resolved);
+        string resolved = StorageLocations.Combine(root, location);
+        if (StorageLocations.IsUrl(resolved)) return (Routing(), resolved);
         return locations.SpansBuckets || PathTables.Relative(location, locations.Root) is not { } relative ? null : (Files(locations), relative);
     }
 

@@ -42,7 +42,7 @@ internal static class DeltaKernelClone
         if (version is not null && timestamp is not null) throw new ArgumentException("Give a version or a timestamp, not both.");
         string sourceRoot = Root(sourcePath), targetRoot = Root(targetPath);
         // A clone refers to the source's files: it reads them where they are, in its bucket or another of the provider.
-        if (StoragePaths.IsUrl(sourceRoot) != StoragePaths.IsUrl(targetRoot))
+        if (StorageLocations.IsUrl(sourceRoot) != StorageLocations.IsUrl(targetRoot))
             throw new DeltaException($"Cannot clone {sourcePath} into {targetPath}: a clone refers to the source's files, so both must be local, or both in buckets.");
         if (CloudArgs.Local.WithProviderFrom(sourceRoot).Provider is var from && CloudArgs.Local.WithProviderFrom(targetRoot).Provider is var to && from != to)
             throw new DeltaException($"Cannot clone {sourcePath} into {targetPath}: the source lies with {from} and the target with {to}; "
@@ -128,7 +128,7 @@ internal static class DeltaKernelClone
         StorageLocations.IsAbsolute(Uri.UnescapeDataString(escaped)) ? escaped : StorageLocations.EncodeAbsolute(sourceRoot) + "/" + escaped;
 
     /// <summary>A table location normalized: a URL without its trailing slash, a local directory made absolute.</summary>
-    private static string Root(string path) => StoragePaths.TableLocation(path) is var at && StoragePaths.IsUrl(at)
+    private static string Root(string path) => StorageLocations.TableLocation(path) is var at && StorageLocations.IsUrl(at)
         ? at.TrimEnd('/')
         : Path.GetFullPath(at).TrimEnd(Path.DirectorySeparatorChar);
 }

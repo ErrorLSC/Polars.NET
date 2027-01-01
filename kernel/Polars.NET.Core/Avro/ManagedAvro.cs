@@ -1,3 +1,4 @@
+using Kaminari.Seseragi.Lakehouse.Storage;
 using Apache.Arrow;
 using Kaminari.Seseragi.Files;
 using Kaminari.Seseragi.Files.Avro;
@@ -89,7 +90,7 @@ public static class ManagedAvro
         bool hivePartitioning, SchemaHandle? hivePartitionSchema, bool tryParseHiveDates, CloudArgs? cloud)
     {
         ArgumentNullException.ThrowIfNull(path);
-        bool url = StoragePaths.IsUrl(path);
+        bool url = StorageLocations.IsUrl(path);
         if (!url && !File.Exists(path) && !Directory.Exists(path) && (!glob || path.IndexOfAny(['*', '?', '[']) < 0))
             throw new FileNotFoundException($"Avro file not found: {path}", path);
         RoutingFileStore? owner = ManagedStores.Open([path], (cloud ?? CloudArgs.Local).WithProviderFrom(path));

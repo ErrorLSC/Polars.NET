@@ -26,6 +26,12 @@ public sealed record ParquetDatasetOptions : DatasetOptions
     /// </summary>
     public NameMapping? NameMapping { get; init; }
 
+    /// <summary>
+    /// Whether every file's fields take their ids from <see cref="NameMapping"/>, those of files that hold ids too (a Delta table that maps its columns
+    /// by name: what ids a file was written with is then no matter).
+    /// </summary>
+    internal bool IdsByName { get; init; }
+
     internal override void Validate()
     {
         base.Validate();
@@ -70,4 +76,11 @@ public enum ParquetFieldMatching
 /// <param name="Defaults">The values of columns and struct fields this file lacks (see <see cref="DatasetFile.Defaults"/>).</param>
 public sealed record ParquetDatasetFile(string Path, long? Size = null, IReadOnlyDictionary<string, object?>? PartitionValues = null,
     Sazanami.Rows.RowRanges? Rows = null, ParquetMetadata? Metadata = null, IReadOnlyList<ColumnDefault>? Defaults = null)
-    : DatasetFile(Path, Size, PartitionValues, Defaults);
+    : DatasetFile(Path, Size, PartitionValues, Defaults)
+{
+    /// <summary>
+    /// Tells the rows to read (<see cref="Rows"/>, which is then null) once the file is opened, given how many it has: of the files a read comes to alone,
+    /// and where its requests are made. Null: all of them. Such a file's rows cannot be passed over by its footer (<see cref="ParquetReadOptions.SkipRows"/>).
+    /// </summary>
+    internal Func<long, bool, CancellationToken, ValueTask<Sazanami.Rows.RowRanges?>>? RowsOf { get; init; }
+}
