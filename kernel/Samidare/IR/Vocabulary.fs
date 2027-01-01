@@ -133,6 +133,56 @@ type JsonReading =
     /// Whether there is one at all, a JSON null among them: never null but for a null text.
     | Exists
 
+/// What of values beside each other ScalarFunction.JsonMade makes one JSON text.
+[<RequireQualifiedAccess>]
+type JsonMaking =
+    /// The one value: null for null.
+    | Value
+    /// An array of them.
+    | Array
+    /// An object of names (texts) and values, one behind the other.
+    | Object
+
+/// How ScalarFunction.JsonMade writes a value, where its type does not say it.
+[<RequireQualifiedAccess>]
+type JsonWriting =
+    /// By its type, and all in it by theirs.
+    | ByType
+    /// A text that is JSON, which goes in as such and not as a string.
+    | Json
+    /// A list whose items are written so.
+    | Items of JsonWriting
+    /// A struct whose fields are, in their order.
+    | Fields of JsonWriting list
+    /// A map, or a list of structs of a name and a value, as an object, whose values are written so.
+    | Entries of JsonWriting
+
+/// What ScalarFunction.JsonChanged makes of a JSON text, or of two. A path leads to one value (`$.a[0]`, `$.a[#]`: behind the last item).
+[<RequireQualifiedAccess>]
+type JsonChange =
+    /// The same without the blanks between its values.
+    | Compact
+    /// The same over several lines.
+    | Pretty
+    /// The same without blanks, the members of each object in the order of their names.
+    | Sorted
+    /// The same without the members that are null.
+    | WithoutNulls
+    /// The types of what is in it, as JSON.
+    | Structure
+    /// Whether the second is in the first: a Boolean.
+    | Contains
+    /// The first changed by the second, in which a null takes a member away (RFC 7396).
+    | MergePatch
+    /// The same where a null leaves it.
+    | DeepMerge
+    /// The patch that makes the second of the first.
+    | Difference
+    /// The second put at a path of the first; `inserts`: where there is no value yet, `replaces`: where there is one.
+    | Put of path: string * inserts: bool * replaces: bool
+    /// What is at a path taken away.
+    | Remove of path: string
+
 /// What of .NET's reads a text as a value in ScalarFunction.ParsedText. A culture is named ("": the invariant one).
 [<RequireQualifiedAccess>]
 type TextReading =

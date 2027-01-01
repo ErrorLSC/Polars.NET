@@ -868,6 +868,14 @@ type ScalarFunction =
     | JsonReadAll of reading: JsonReading * path: string
     /// `[text]`: whether it is JSON, as strictly as RFC 8259 has it. Null for null.
     | JsonValid
+    /// `[value; ...]`: the JSON text of values of any type, one `writing` for each; instants as the clocks of `zone` show them. Null for one value that is null, never for an array or an object of some.
+    | JsonMade of making: JsonMaking * writings: JsonWriting list * zone: string
+    /// `[text; guard]` or `[text; other; guard]`: what `change` makes of a text that is JSON, without blanks (but for Pretty): a text. Null where one of them is, but for the first of a
+    /// merge or a difference: the other is what is made then. Null where nothing is left. A text that is no JSON fails as JsonRead's does.
+    | JsonChanged of change: JsonChange
+    /// `[text; guard]`: what the value at `path` in a text that is JSON holds, or with `isTree` itself and all in it, a list of structs: key, value, type, atom, id, parent, fullkey and path
+    /// (SEMANTICS.md, JSON). Empty where there is no value, null for null; a text that is no JSON fails as JsonRead's does.
+    | JsonEntries of path: string * isTree: bool
 
     // --- Window & Series ---
     | Shift
@@ -1276,6 +1284,9 @@ type ScalarFunction =
         | ScalarFunction.JsonRead _ -> "json_read"
         | ScalarFunction.JsonReadAll _ -> "json_read_all"
         | ScalarFunction.JsonValid -> "json_valid"
+        | ScalarFunction.JsonMade _ -> "json_made"
+        | ScalarFunction.JsonChanged _ -> "json_changed"
+        | ScalarFunction.JsonEntries _ -> "json_entries"
         | ScalarFunction.Shift -> "shift"
         | ScalarFunction.ShiftNonNull -> "shift_non_null"
         | ScalarFunction.Diff _ -> "diff"

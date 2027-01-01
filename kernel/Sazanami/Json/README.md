@@ -15,10 +15,13 @@ writing a JSON tokenizer, a field-by-field document reader or a string unescaper
 | JSON text held in a string, read as UTF-8 (on the stack when short, else in native memory) | `JsonFields.ReadText` |
 | One value out of a JSON text by a path (`$.a[0]`), the text checked to its end, no exception for one that is no JSON | `JsonPath` (`Parse`, `TryFind`) |
 | The values of several such paths in one pass over the text | `JsonPaths` (`TryFind`) |
-| Whether a text is JSON; the end of a value, without an exception; what is wrong with a text | `JsonScan` (`IsValid`, `Value`, `Nested`, `Failure`) |
+| Whether a text is JSON; the end of a value, without an exception; what is wrong with a text; what a number is | `JsonScan` (`IsValid`, `Value`, `Nested`, `Failure`, `NumberOf`) |
 | Where a document of one top-level array can be cut between elements, in order or in parallel | `JsonArrayScanner` (`Scan`, `Summarize`, `Resume`, `EscapedAfter`) |
 | Where a run of plain string bytes stops; a string's content unescaped into UTF-8; a byte escaped for writing (`\u00xx` in either case) | `JsonStrings` (`Stop`, `StopNarrow`, `Unescape`, `Escape`) |
 | A read failure at a byte offset | `JsonSyntaxException` (`Position`) |
+| One text read whole to be changed or compared: its values in order, its members found by name, itself without blanks | `JsonTape` (`TryRead`, `TextOf`, `Find`, `At`) |
+| A JSON text changed: without blanks, over lines, sorted, without nulls, merged with another, a value put at a path or taken away; the types in it; whether another is in it | `JsonEditor` (`Write`, `Contains`) |
+| Strings and numbers written as JSON, and those of a text in the one form equal ones share | `JsonValueText` (`String`, `Float`, `Canonical`, `Number`, `Name`) over `Buffers`' `TextOut` |
 | A .NET value (scalars, dates, `Guid`, `byte[]`, `JsonElement`, dictionaries, sequences) as JSON text | `JsonValueEncoder.Encode` |
 | JSON text as .NET objects (`Dictionary<string, object?>`, `List<object?>`, `long`, `double`, `string`, `bool`), in one pass | `JsonNormalizeHelper.Parse` |
 | Nested dictionaries flattened into one level of joined keys, to a maximum depth | `JsonNormalizeHelper.SimpleJsonNormalize` |

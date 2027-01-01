@@ -1152,8 +1152,8 @@ internal static class PolarsScalarLowerer
                 throw new NotSupportedException("What a UUID says of itself (uuid_extract_version, uuid_extract_timestamp) is not supported by the Polars engine.");
             case ({ IsBinaryEncode: true } or { IsNumberInBase: true } or { IsBarText: true } or { IsEquiWidthBins: true }, _):
                 throw new NotSupportedException("Digits to a base (bin, to_binary, to_base), bars (bar) and bins (equi_width_bins) are not supported by the Polars engine.");
-            case (ScalarFunction.JsonRead or ScalarFunction.JsonReadAll, _) or ({ IsJsonValid: true }, _):
-                throw new NotSupportedException("SQL's functions of JSON (->, ->>, json_...) are not supported by the Polars engine.");
+            case (ScalarFunction.JsonRead or ScalarFunction.JsonReadAll or ScalarFunction.JsonMade or ScalarFunction.JsonChanged or ScalarFunction.JsonEntries, _) or ({ IsJsonValid: true }, _):
+                throw new NotSupportedException("SQL's functions of JSON (->, ->>, json_..., to_json) are not supported by the Polars engine.");
             case (ScalarFunction.FormattedText, _):
                 throw new NotSupportedException("A width, places or groups of digits in format() and printf() are not supported by the Polars engine; {} and %s are.");
             case ({ IsRandomNumber: true } or { IsRandomUuid: true } or { IsAscendingUuid: true }, _):

@@ -1885,13 +1885,18 @@ module internal SqlQueries =
           Catalog = t.Catalog
           Once = None }
 
+    /// What json_each and json_tree give, as a list of structs.
+    and private jsonRows (binder: SqlBinder) (call: SqlFunctionCall) (span: SqlSpan) : SqlValue =
+        SqlJsonFunctions.rows (SqlScalarCalls.SqlScalarCall(binder, span, (List.last call.Name).Text.ToLowerInvariant(), call, call.Arguments |> List.map (SqlExpressions.bind binder)))
+
     /// `f(a, b)` after the items to its left, which it takes in: their rows, one for each of the values the catalog's function gives for them, in a column, or a column
     /// for each member where they are objects, WITH ORDINALITY its number in one more (`keepsUnmatched`: a row it gives none for stays with NULLs).
     and private called (t: SqlTranslation) (env: SqlEnvironment) (left: FromNode) (call: SqlFunctionCall) (ordinality: bool) (alias: SqlTableAlias option) (span: SqlSpan) (keepsUnmatched: bool) : FromNode =
         let relations = relationsOf left
         let name = List.last call.Name
         let shown = $"{name.Text.ToLowerInvariant()}()"
-        if call.Name.Length > 1 || (t.Catalog.FindFunction name.Text).IsNone then
+        let ofJson = call.Name.Length = 1 && SqlJsonFunctions.rowNames.Contains(name.Text.ToLowerInvariant())
+        if not ofJson && (call.Name.Length > 1 || (t.Catalog.FindFunction name.Text).IsNone) then
             match name.Text.ToLowerInvariant() with
             | "summary" -> fail t name.Span "summary() is not supported" (Some "Ask for what it is to tell: SELECT count(x), min(x), max(x), avg(x) FROM t. (A program has Query.Summarize() for it.)")
             | "histogram_values" -> fail t name.Span "histogram_values() is not supported" (Some "Write SELECT x, count(*) FROM t GROUP BY x, or group by the bounds of ranges.")
@@ -1899,9 +1904,12 @@ module internal SqlQueries =
             let hint =
                 match SqlNames.suggest name.Text t.Catalog.FunctionNames with
                 | Some near when call.Name.Length = 1 -> $"Did you mean {near}?"
-                | _ -> "Those that give rows are range(...), generate_series(...), UNNEST(...), the functions added to the catalog, and those that read files: read_parquet(...), read_csv(...), read_json(...), read_arrow(...), read_avro(...), read_orc(...), read_xlsx(...)."
+                | _ -> "Those that give rows are range(...), generate_series(...), UNNEST(...), json_each(...), json_tree(...), the functions added to the catalog, and those that read files: read_parquet(...), read_csv(...), read_json(...), read_arrow(...), read_avro(...), read_orc(...), read_xlsx(...)."
             fail t name.Span $"There is no function {shown} that gives rows" (Some hint)
-        let v = SqlExpressions.bind (listsBinder t env relations $"{shown} in FROM") { Kind = SqlExprKind.Function call; Span = span }
+        let binder = listsBinder t env relations $"{shown} in FROM"
+        let v =
+            if ofJson then jsonRows binder call span
+            else SqlExpressions.bind binder { Kind = SqlExprKind.Function call; Span = span }
         let itemType =
             match SqlTypes.classify v.Type with
             | SqlTypeClass.List item -> item

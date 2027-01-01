@@ -1274,12 +1274,26 @@ module internal SqlExpressions =
             | SqlTypeClass.Null -> nullOf LogicalTypes.String
             | _ -> fail binder call.Arguments.Head.Span $"{name}() joins texts, not values of type {SqlTypes.display v.Type}" (Some "Convert them with CAST(... AS VARCHAR).")
         | "array_agg"
-        | "list" ->
+        | "list"
+        | "json_group_array"
+        | "json_group_object"
+        | "json_group_structure" ->
             // The group's values as a list, nulls too, in the order of the rows or in the one written; over no rows NULL (the
             // IR's list has no item). With FILTER the rows its condition holds for are the group's; with DISTINCT each
-            // value is there once, NULL too.
-            let v = single ()
+            // value is there once, NULL too. JSON is made of such a list, its items' names and values side by side.
             let kept = kept ()
+            let v =
+                match name, call.Arguments with
+                | "json_group_object", [ k; a ] ->
+                    let key = castTo binder k.Span k.Span (bind binder k) LogicalTypes.String false
+                    let required = ScalarExpr.Function(ScalarFunction.RequirePresent "json_group_object() is given a NULL as a name{}", [ key.Expr; lit (LiteralValue.String ""); ScalarExprOps.unguarded ], LogicalTypes.String)
+                    let required = match kept with Some condition -> ScalarExpr.Conditional(condition, required, lit (LiteralValue.String "")) | None -> required
+                    structValue [ "name", value required LogicalTypes.String; "value", bind binder a ]
+                | "json_group_object", args -> fail binder span $"json_group_object() takes a name and a value, not {args.Length} argument(s)" None
+                | ("json_group_array" | "json_group_structure"), [ a ] ->
+                    let v = bind binder a
+                    if SqlTypes.isNull v.Type then nullOf SqlTypes.Json else v
+                | _ -> single ()
             match SqlTypes.classify v.Type with
             | SqlTypeClass.Null -> fail binder span $"{name}() of NULL has no item type" (Some "Give it one: CAST(NULL AS INTEGER).")
             | _ ->
@@ -1291,7 +1305,15 @@ module internal SqlExpressions =
                     | Some condition ->
                         let counted = ScalarExpr.Conditional(condition, lit (LiteralValue.Int32 1), lit (LiteralValue.Null LogicalTypes.Int32))
                         ScalarExpr.Binary(BinaryOp.Eq, asBigint (ScalarExpr.Aggregation(AggKind.Count, Some counted, false)), zero)
-                value (ScalarExpr.Conditional(noRows, lit (LiteralValue.Null t), listOf v kept)) t
+                let list = value (ScalarExpr.Conditional(noRows, lit (LiteralValue.Null t), listOf v kept)) t
+                let made (writing: JsonWriting) = value (ScalarExpr.Function(ScalarFunction.JsonMade(JsonMaking.Value, [ writing ], binder.Zone), [ list.Expr ], SqlTypes.Json)) SqlTypes.Json
+                match name, SqlTypes.classify v.Type with
+                | "json_group_array", _ -> made (jsonWriting binder call.Arguments.Head.Span t)
+                | "json_group_object", SqlTypeClass.Struct [ _; _, item ] -> made (JsonWriting.Entries(jsonWriting binder call.Arguments.[1].Span item))
+                | "json_group_structure", _ ->
+                    let all = ScalarExpr.Function(ScalarFunction.JsonChanged JsonChange.Structure, [ (made (jsonWriting binder call.Arguments.Head.Span t)).Expr; ScalarExprOps.unguarded ], SqlTypes.Json)
+                    SqlTexts.jsonRead binder $"{name}()" JsonReading.Json span (value all SqlTypes.Json) (Some(span, value (lit (LiteralValue.Int32 0)) LogicalTypes.Int32))
+                | _ -> list
         | "mode" ->
             // The value that comes most often, NULLs passed over: of several that come as often the least, or the first in the order of the values
             // where one is written (`ORDER BY x DESC`: the greatest).
@@ -2097,6 +2119,10 @@ module internal SqlExpressions =
             | "list_concat" | "array_concat" | "list_cat" | "array_cat" -> bindTogether binder "concatenate" call.Arguments
             | "list_intersect" | "array_intersect" | "list_has_any" | "array_has_any" | "list_has_all" | "array_has_all" -> bindTogether binder "compare the items of" call.Arguments
             | "nullif" | "map" | "typeof" -> call.Arguments |> List.map (bind binder)
+            // (A list written without a value of a type is one of JSON there.)
+            | "to_json" | "json_quote" | "array_to_json" | "json_array" | "json_object" ->
+                let typedAs = typedAs (fun span t -> fail binder span $"A list is no {SqlTypes.display t}" None)
+                call.Arguments |> List.map (fun e -> if isUntyped e then typedAs (LogicalType.ListOf SqlTypes.Json) e else bind binder e)
             // (`x -> x + 1` where no function of an item is taken reads as JSON of a column x.)
             | "json_extract" when call.Name.Head.Span.Length = 2 && call.Arguments.Head.Kind.IsColumn ->
                 try call.Arguments |> List.map (bind binder)

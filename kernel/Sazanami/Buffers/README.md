@@ -14,6 +14,7 @@ writer of your own.
 | The same as a struct, for objects made often that hold many buffers | `NativeScratch<T>` |
 | A growable byte buffer handed out as `Memory<byte>` (file blocks, decompression output) | `NativeByteBuffer` (`EnsureCapacity`; `Detach` to hand the memory over) |
 | An `IBufferWriter<byte>` (encoders, pages, an HTTP body read whole) | `NativeBufferWriter` |
+| Text written piece by piece into one, in spans filled in place | `TextOut` (`Room`, `Advance`, `Bytes`, `Format`, `Back`, `Commit`) |
 | An `IBufferWriter<byte>` that writes a large output to a stream through a small window (`Utf8JsonWriter`) | `NativeStreamWriter` (`Flush`) |
 | A write-only `Stream` that appends to a native buffer | `NativeByteBufferStream` |
 | A read-only `Stream` over memory wherever it lives | `ReadOnlyMemoryStream` |

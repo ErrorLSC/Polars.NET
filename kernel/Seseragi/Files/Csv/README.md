@@ -132,7 +132,7 @@ The public types live in `Kaminari.Seseragi.Files.Csv`; the machinery behind the
   `Encodings` (`ByteArrayDictionary`), `Marshalling` (`EnumNameLookup`), `Data/Building` (`ArrowRowBuilder<T>`).
 * **Files** — `IO`: the units of text (`TextUnits`, `StreamInput`), skipped lines (`LineSkip`), sources (`IRandomAccess`
   and its kin), row filters (`RowFilter`) and the writing pipeline (`IO/Writing`: `RowWriter`, `BatchCells`, `ArrayCell`,
-  `TextOut`, the byte sinks). The package root: typed rows (`TypedRows`, `TypedPlan`, `RowBatcher`). `Datasets`: file listing,
+  the byte sinks). The package root: typed rows (`TypedRows`, `TypedPlan`, `RowBatcher`). `Datasets`: file listing,
   partitions, shapes and dataset writing (`DatasetFiles`, `DatasetShape`, `Partitions`, `DatasetSink`).
 
 ## The folders

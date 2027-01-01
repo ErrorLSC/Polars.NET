@@ -35,12 +35,15 @@ internal readonly record struct JsonFound(JsonKind Kind, int Start, int Length, 
 
 /// <summary>
 /// The way to a value inside a JSON text: <c>$</c> the whole, <c>.name</c>, <c>."any name"</c> or <c>['any name']</c> the member of an object, <c>[0]</c> the item of an array, counted
-/// from the end below 0 (<c>[-1]</c>, <c>[#-1]</c>). Of members of one name the last counts, as JSON readers have it. <c>[*]</c> is every item and <c>.*</c> every member: such a path
+/// from the end below 0 (<c>[-1]</c>, <c>[#-1]</c>); <c>[#]</c> is the place behind the last, where there is none yet. Of members of one name the last counts, as JSON readers have it. <c>[*]</c> is every item and <c>.*</c> every member: such a path
 /// leads to any number of values (<see cref="IsMany"/>).
 /// </summary>
 internal sealed class JsonPath
 {
     private const int MostSteps = 100;
+
+    /// <summary>The number of the item behind an array's last (<c>[#]</c>).</summary>
+    public const int Behind = int.MaxValue;
 
     private readonly Step[] _steps;
 
@@ -56,6 +59,11 @@ internal sealed class JsonPath
 
     /// <summary>Its steps, where it leads to one value: the name of a member, or the number of an item.</summary>
     public IEnumerable<(byte[]? Name, int Index)> Steps => _steps.Select(static step => step.Kind == StepKind.Name ? (step.Name, 0) : ((byte[]?)null, step.Index));
+
+    /// <summary>The same with each name as <see cref="JsonTape"/> has it, in quotes.</summary>
+    public (byte[]? Name, int Index)[] Written => _written ??= [.. Steps.Select(static step => (step.Name is null ? null : JsonValueText.Quoted(step.Name), step.Index))];
+
+    private (byte[]? Name, int Index)[]? _written;
 
     /// <summary>Whether it may lead to more than one value.</summary>
     public bool IsMany { get; }
@@ -92,6 +100,7 @@ internal sealed class JsonPath
                     string index = end < 0 ? path[i..] : path[i..end];
                     bool fromEnd = index.StartsWith("#-", StringComparison.Ordinal);
                     if (index == "*") steps.Add(new(StepKind.EveryItem, [], 0));
+                    else if (index == "#") steps.Add(new(StepKind.Index, [], Behind));
                     else if (int.TryParse(fromEnd ? index.AsSpan(1) : index, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out int number) && !index.StartsWith('+')) steps.Add(new(StepKind.Index, [], number));
                     else throw new FormatException($"'{index}' between brackets is no whole number, no * and no name in quotes");
                     i = end < 0 ? path.Length : end;

@@ -214,6 +214,23 @@ module internal SqlTexts =
         | [ one ] -> value one LogicalTypes.String
         | texts -> joinedTexts texts
 
+    /// The path that a key into JSON says: a member's name, an item's number from 0 (below 0 from the end) or a path (`$.a[0]`), written as a literal. None for NULL.
+    let jsonPath (binder: SqlBinder) (name: string) (span: SqlSpan, key: SqlValue) : string option =
+        match key.Expr with
+        | _ when SqlTypes.isNull key.Type -> None
+        | ScalarExpr.Literal(LiteralValue.String "") -> fail binder span "The key is empty" (Some "The whole text is '$', the member with an empty name '$.\"\"'.")
+        | ScalarExpr.Literal(LiteralValue.String s) when s.[0] = '/' ->
+            fail binder span $"'{s}' is a JSON pointer, which is not supported" (Some $"Write a path: '$.a.b[0]'. A name that begins with a slash is '{Kaminari.Sazanami.Json.JsonPath.OfName s}'.")
+        | ScalarExpr.Literal(LiteralValue.String s) when s.[0] = '$' ->
+            try Kaminari.Sazanami.Json.JsonPath.Parse s |> ignore
+            with :? FormatException as e -> fail binder span $"'{s}' is no path into JSON: {e.Message}" (Some $"A path is '$.name[0]', with names in double quotes where they hold a point: '$.\"a.b\"'. A name that begins with $ is '{Kaminari.Sazanami.Json.JsonPath.OfName s}'.")
+            Some s
+        | ScalarExpr.Literal(LiteralValue.String s) -> Some(Kaminari.Sazanami.Json.JsonPath.OfName s)
+        | ScalarExpr.Literal(LiteralValue.Int32 n) -> Some(Kaminari.Sazanami.Json.JsonPath.OfIndex n)
+        | _ ->
+            fail binder span $"The key {name} reads a value by is written as a literal or given as a parameter: a name, a number from 0 on, or a path"
+                (Some "j -> 'name', j -> 0, j -> '$.a[0]'. A function of each item (x -> ...) stands in list_transform and list_filter alone.")
+
     /// `reading` of the value at `key` in a JSON text: a member's name, an item's number from 0 (below 0 from the end) or a path (`$.a[0]`), written as a literal; the whole
     /// text's where there is none.
     let jsonRead (binder: SqlBinder) (name: string) (reading: JsonReading) (textSpan: SqlSpan) (text: SqlValue) (key: (SqlSpan * SqlValue) option) : SqlValue =
@@ -233,21 +250,7 @@ module internal SqlTexts =
         let path =
             match key with
             | None -> Some "$"
-            | Some(span, key) ->
-                match key.Expr with
-                | _ when SqlTypes.isNull key.Type -> None
-                | ScalarExpr.Literal(LiteralValue.String "") -> fail binder span "The key is empty" (Some "The whole text is '$', the member with an empty name '$.\"\"'.")
-                | ScalarExpr.Literal(LiteralValue.String s) when s.[0] = '/' ->
-                    fail binder span $"'{s}' is a JSON pointer, which is not supported" (Some $"Write a path: '$.a.b[0]'. A name that begins with a slash is '{Kaminari.Sazanami.Json.JsonPath.OfName s}'.")
-                | ScalarExpr.Literal(LiteralValue.String s) when s.[0] = '$' ->
-                    try Kaminari.Sazanami.Json.JsonPath.Parse s |> ignore
-                    with :? FormatException as e -> fail binder span $"'{s}' is no path into JSON: {e.Message}" (Some $"A path is '$.name[0]', with names in double quotes where they hold a point: '$.\"a.b\"'. A name that begins with $ is '{Kaminari.Sazanami.Json.JsonPath.OfName s}'.")
-                    Some s
-                | ScalarExpr.Literal(LiteralValue.String s) -> Some(Kaminari.Sazanami.Json.JsonPath.OfName s)
-                | ScalarExpr.Literal(LiteralValue.Int32 n) -> Some(Kaminari.Sazanami.Json.JsonPath.OfIndex n)
-                | _ ->
-                    fail binder span $"The key {name} reads a value by is written as a literal or given as a parameter: a name, a number from 0 on, or a path"
-                        (Some "j -> 'name', j -> 0, j -> '$.a[0]'. A function of each item (x -> ...) stands in list_transform and list_filter alone.")
+            | Some key -> jsonPath binder name key
         match path with
         | None -> nullOf t
         | Some path ->

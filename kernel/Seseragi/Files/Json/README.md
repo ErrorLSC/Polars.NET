@@ -115,7 +115,7 @@ by strings as objects and other dictionaries as arrays of `{"Key": …, "Value":
   `Marshalling` (`EnumNameLookup`), `Data/Building` (`ArrowRowBuilder<T>`, `WideIntegers`).
 * **Files** — `IO`: the units of text (`TextUnits`, `BlockInput`, `StreamInput`), sources (`IRandomAccess`,
   `RandomAccessSource`), row filters (`RowFilter`) and the writing pipeline (`IO/Writing`: `RowWriter`, `BatchCells`,
-  `ArrayCell`, `TextOut`, the byte sinks, `EncodeBudget`). The package root: typed rows (`TypedRows`, `TypedPlan`, `RowBatcher`).
+  `ArrayCell`, the byte sinks, `EncodeBudget`). The package root: typed rows (`TypedRows`, `TypedPlan`, `RowBatcher`).
   `Datasets`: file listing, partitions, shapes and dataset writing (`DatasetFiles`, `DatasetShape`, `Partitions`,
   `DatasetWriting`, `DatasetFileFormat`, `DatasetRows`).
 

@@ -2,7 +2,7 @@
 
 How `CsvWriter` writes the values of Arrow arrays as CSV fields. The writer itself (outputs, encodings, the header,
 errors) is in the parent folder; the pipeline that cuts rows into pieces, encodes them side by side and writes them in
-order is `Files/IO/Writing` (`RowWriter`, `BatchCells`, `ArrayCell`, `TextOut`). Everything here is internal.
+order is `Files/IO/Writing` (`RowWriter`, `BatchCells`, `ArrayCell`; its text goes to Sazanami's `TextOut`). Everything here is internal.
 
 ## The file
 

@@ -115,7 +115,7 @@ internal sealed partial class ExpressionBinder
     {
         ScalarExpr.Function { func: { IsMapOf: true } or { IsMapKeys: true } or { IsMapValues: true } or { IsAsStruct: true } or { IsListOf: true } or { IsListEval: true } or { IsListFilter: true }
             or { IsListHead: true } or { IsListTail: true } or { IsListSlice: true } or { IsListReverse: true } or { IsListSort: true } or { IsListUnique: true } or { IsListUniqueBy: true } or { IsListGroupBy: true } or { IsListSelect: true }
-            or { IsListIntersection: true } or { IsListUnion: true } or { IsListDifference: true } or { IsListConcat: true } or { IsListZip: true } or { IsListNumbers: true } or { IsListIndices: true } or { IsEquiWidthBins: true } or { IsListFlatten: true } or { IsMapOfEntries: true } } => true,
+            or { IsListIntersection: true } or { IsListUnion: true } or { IsListDifference: true } or { IsListConcat: true } or { IsListZip: true } or { IsListNumbers: true } or { IsListIndices: true } or { IsEquiWidthBins: true } or { IsListFlatten: true } or { IsMapOfEntries: true } or { IsJsonEntries: true } } => true,
         // (A list made of one that is bound in a list of its own, to be read more than once.)
         ScalarExpr.Function { func.IsListGet: true, args: [ScalarExpr.Function { func.IsListEval: true, args: [_, ScalarExpr.Aggregation { kind: AggKind.Counts { measure.IsEntropy: false } }] }, _] } => true, // a map, or a list, made of the counts of the items
         ScalarExpr.Function { func.IsListGet: true, args: [ScalarExpr.Function { func.IsListEval: true, args: [_, ScalarExpr.Function { func.IsListHead: true }] }, _] } => true,

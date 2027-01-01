@@ -2,7 +2,7 @@
 
 How `JsonWriter` writes the values of Arrow arrays as JSON. The writer itself (outputs, the layout of objects and lines,
 a document's array, errors at their row) is in the parent folder; the pipeline that cuts rows into pieces, encodes them
-side by side and writes them in order is `Files/IO/Writing` (`RowWriter`, `BatchCells`, `ArrayCell`, `TextOut`).
+side by side and writes them in order is `Files/IO/Writing` (`RowWriter`, `BatchCells`, `ArrayCell`; its text goes to Sazanami's `TextOut`).
 Everything here is internal.
 
 ## The files
@@ -10,7 +10,6 @@ Everything here is internal.
 | File | What it holds |
 |---|---|
 | `JsonCells.cs` | `JsonCell` (one array's values written row by row over its pinned buffers, on `Files/IO/Writing`'s `ArrayCell`: `IsNull`, `Write`, `WriteOrNull`; `Check`: a type JSON cannot hold, refused before anything is written; `For`: the cell of a type) and a cell per type: `NullCell`, `BooleanCell`, `IntegerCell<T>`, `FloatCell<T>`, `DecimalCell`, `BytesCell`, `ViewCell`, `FixedBinaryCell`, `DateCell`, `TimestampCell`, `TimeCell`, `DurationCell`, `ListCell`, `FixedListCell`, `StructCell`, `MapCell`, `DictionaryCell` |
-| `JsonText.cs` | `JsonText`: floats as the engine writes them, strings escaped in quotes, a field's name as its quoted string and a colon |
 
 ## Rules
 
@@ -29,5 +28,5 @@ Everything here is internal.
 * **Nested values.** Lists, large lists, list views and fixed-size lists as arrays; structs as objects of every field,
   nulls included; maps with string keys as objects (a null key refused), maps marked `JsonColumn.EntriesKey` as arrays
   of `{"Key": …, "Value": …}` objects; dictionaries as their values.
-* **Names** are encoded once (`JsonText.Name`): the writer's columns with the `{` or `,` before each, a struct's fields
+* **Names** are encoded once (`JsonValueText.Name`): the writer's columns with the `{` or `,` before each, a struct's fields
   when its cell is made.

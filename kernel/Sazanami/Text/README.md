@@ -18,7 +18,7 @@ a decoder or a record splitter of your own.
 | A stream of any encoding read as UTF-8 | `TextDecodingStream` (in order) / `ParallelTextDecodingStream` (blocks side by side, or a whole input at once with `DecodeAll`) |
 | Where CSV records start, to cut an input into units read side by side | `QuoteSegments` (`Cut`, `CommentCut`, `InOrder`, `Scan`, `LastRecordStart`) / `LazyCut<T>` (found as units are asked for), with `RecordRules` |
 | Decimal text to `double` / `float`, correctly rounded | `FastDouble`; JSON's grammar first through `JsonNumbers` |
-| `double` / `float` as text, as the engine writes it | `FloatText` (layouts) over `ShortestDouble` (the shortest round-trip digits) |
+| `double` / `float` as text, as the engine writes it, or as JSON writers of the web do (`Json`) | `FloatText` (layouts) over `ShortestDouble` (the shortest round-trip digits) |
 | Decimals as plain text and back | `DecimalText` |
 | Eight ASCII digits at once | `AsciiDigits` |
 | Date and timestamp text as Spark's casts read it, in a session time zone (variant casts; Delta's partition values and statistics); a UTC instant as Delta writes a partition value | `SparkDates` (`TryParseDate`, `TryParseTimestamp`, `TryParseTimestampNtz`, `FormatUtcPartition`) |

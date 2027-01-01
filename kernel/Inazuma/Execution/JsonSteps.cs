@@ -22,8 +22,11 @@ internal abstract unsafe class JsonStep(int target, int source, ActiveRows activ
     protected override string Failure(Worker worker, int row)
     {
         ReadOnlySpan<byte> text = BlockKernels.Flatten(worker.Registers[source], StorageType.Views, worker.Scratch).Bytes(row);
-        return $"The text '{Utf8Text.Shown(text)}' is no JSON: {JsonScan.Failure(text)} (json_valid(x) tells which are)";
+        return NoJson(text);
     }
+
+    /// <summary>What is said of a text that is none.</summary>
+    internal static string NoJson(ReadOnlySpan<byte> text) => $"The text '{Utf8Text.Shown(text)}' is no JSON: {JsonScan.Failure(text)} (json_valid(x) tells which are)";
 }
 
 /// <summary>What is <paramref name="asked"/> of the values at <paramref name="path"/>, one of each text.</summary>
@@ -101,4 +104,89 @@ internal sealed unsafe class JsonListStep(int target, int source, JsonPath path,
         ref readonly ColumnBlock texts = ref worker.Registers[Source];
         return names ? TextBlocks.JsonNames(texts, path, worker.Scratch, out failed, worker.Wanted) : TextBlocks.JsonLists(texts, path, asked, worker.Scratch, out failed, worker.Wanted);
     }
+}
+
+/// <summary>Values of any types, each written by its writer, as one JSON text a row.</summary>
+internal sealed class JsonMadeStep(int target, int[] inputs, TextBlocks.JsonValueWriter[] writers, JsonGathering making) : Step
+{
+    public override IEnumerable<int> Reads => inputs;
+
+    public override int Writes => target;
+
+    public override bool TakesSelection => true;
+
+    public override void Run(Worker worker)
+    {
+        Kept kept = worker.State(this, static () => new Kept());
+        worker.Registers[target] = TextBlocks.JsonMade(worker.Gather(inputs), writers, making, worker.Length, worker.Wanted, kept.Memory, worker.Scratch, kept.Room);
+    }
+
+    private sealed class Kept : IDisposable
+    {
+        public TextBlocks.JsonMemory Memory { get; } = new();
+
+        public TextRoom Room { get; } = new();
+
+        public void Dispose()
+        {
+            Memory.Dispose();
+            Room.Dispose();
+        }
+    }
+}
+
+/// <summary>What <paramref name="change"/> makes of a text that is JSON, or of two beside each other; without one whether the second is in the first.</summary>
+internal sealed unsafe class JsonChangeStep(int target, int[] sources, JsonEdit? change, JsonPath? path, ActiveRows active, ScalarExpr shown) : CheckedStep(target, active, shown)
+{
+    protected override int[] Inputs => sources;
+
+    public override bool TakesSelection => true;
+
+    protected override ColumnBlock Compute(Worker worker, out ulong* failed)
+    {
+        Kept kept = worker.State(this, static (step, _) => new Kept(((JsonChangeStep)step).Path));
+        ref readonly ColumnBlock first = ref worker.Registers[sources[0]], second = ref worker.Registers[sources[^1]];
+        return change is { } made
+            ? TextBlocks.JsonChanged(first, second, sources.Length == 2, made, kept.Editor, worker.Wanted, worker.Scratch, kept.Room, out failed)
+            : TextBlocks.JsonContains(first, second, kept.Editor, worker.Wanted, worker.Scratch, out failed);
+    }
+
+    private JsonPath? Path => path;
+
+    protected override Exception Error(string message) => new InvalidOperationException(message);
+
+    protected override string Message(Worker worker, int row, ScalarExpr computed) => Failure(worker, row);
+
+    protected override string Failure(Worker worker, int row)
+    {
+        string failure = "";
+        foreach (int source in sources)
+        {
+            ColumnBlock texts = BlockKernels.Flatten(worker.Registers[source], StorageType.Views, worker.Scratch);
+            if (NestedBlocks.IsValid(texts, row) && !JsonScan.IsValid(texts.Bytes(row))) failure = JsonStep.NoJson(texts.Bytes(row));
+        }
+        return failure;
+    }
+
+    private sealed class Kept(JsonPath? path) : IDisposable
+    {
+        public JsonEditor Editor { get; } = new(path);
+
+        public TextRoom Room { get; } = new();
+
+        public void Dispose()
+        {
+            Editor.Dispose();
+            Room.Dispose();
+        }
+    }
+}
+
+/// <summary>What the value at a path holds, or it and all in it (<paramref name="isTree"/>), as a list of structs.</summary>
+internal sealed unsafe class JsonEntriesStep(int target, int source, string path, bool isTree, ActiveRows active, ScalarExpr shown) : JsonStep(target, source, active, shown)
+{
+    private readonly JsonPath _path = JsonPath.Parse(path);
+
+    protected override ColumnBlock Compute(Worker worker, out ulong* failed) =>
+        TextBlocks.JsonEntries(worker.Registers[Source], path, _path, isTree, worker.State(this, static () => new TextBlocks.JsonEntriesMemory()), worker.Wanted, worker.Scratch, out failed);
 }

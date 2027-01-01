@@ -2,6 +2,7 @@ using System.Runtime.CompilerServices;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Interop;
+using Kaminari.Sazanami.Buffers;
 
 namespace Kaminari.Seseragi.Files.IO.Writing;
 

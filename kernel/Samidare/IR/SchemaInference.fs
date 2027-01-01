@@ -415,9 +415,12 @@ module internal SchemaInference =
                 | ScalarFunction.TextSimilarity(TextMeasure.DamerauLevenshtein | TextMeasure.Mismatches) -> LogicalTypes.Int64
                 | ScalarFunction.TextSimilarity _ -> LogicalTypes.Float64
                 | ScalarFunction.JsonRead(JsonReading.Length, _) -> LogicalTypes.Int64
-                | ScalarFunction.JsonRead(JsonReading.Exists, _) | ScalarFunction.JsonValid -> LogicalTypes.Boolean
+                | ScalarFunction.JsonRead(JsonReading.Exists, _) | ScalarFunction.JsonValid | ScalarFunction.JsonChanged JsonChange.Contains -> LogicalTypes.Boolean
                 | ScalarFunction.JsonRead(JsonReading.Names, _) | ScalarFunction.JsonReadAll _ -> LogicalType.ListOf LogicalTypes.String
-                | ScalarFunction.JsonRead _ -> LogicalTypes.String
+                | ScalarFunction.JsonRead _ | ScalarFunction.JsonMade _ | ScalarFunction.JsonChanged _ -> LogicalTypes.String
+                | ScalarFunction.JsonEntries _ ->
+                    let text, number = LogicalTypes.String, LogicalTypes.UInt64
+                    LogicalType.ListOf(LogicalType.StructOf [ "key", text; "value", text; "type", text; "atom", text; "id", number; "parent", number; "fullkey", text; "path", text ])
                 | ScalarFunction.HashValues -> LogicalTypes.UInt64
                 | ScalarFunction.IntegerHex _ -> LogicalTypes.String
                 | ScalarFunction.FixedText _ | ScalarFunction.FloatScientific _ | ScalarFunction.PercentText _ | ScalarFunction.CustomNumberText _ | ScalarFunction.FormattedText _ -> LogicalTypes.String

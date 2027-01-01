@@ -332,6 +332,21 @@ stands (`->>`; of a JSON null, null), its type, its length, its names, or whethe
 none) fails the query wherever the path leads, as other raising functions do on the rows that are reached alone; `JsonValid` does not. Two steps in a row (`j -> 'a' -> 'b'`) are one path.
 `JsonReadAll` is the list of all values a path with `*` leads to, empty where there are none. SQL's `from_json` is made of these: a struct of the members (NULL for a missing value or a null), a list of the items (NULL where
 there is no array), and `TRY_CAST` of the text of any other value, so `1.7` is no INTEGER (DuckDB: 2).
+Of a map it is the names and the values; where a name comes twice, or is no key of its type, the map is NULL. A `CAST` of JSON to a list, a struct or a map, and `from_json_strict`, fail
+instead of giving NULL, a null alone is one; a cast to a struct takes an object of its members and no others.
+
+**JSON made.** `JsonMade` writes values of any type as one JSON text, or several as an array or an object. Dates, times and UUIDs are what a cast to text makes of them, in quotes; a DECIMAL of up to
+15 digits and a floating number the shortest text of the DOUBLE (`1.5`, `3.0`, `1e-7`), a wider DECIMAL its digits; NaN and the infinities null, as JSON has none (DuckDB writes `NaN`, which
+`JsonValid` refuses); bytes the text DuckDB has for them (`\\xAA`). A map is an object of its keys as texts; one of lists or structs has none, nor has an INTERVAL: they are refused. What is JSON already goes in as such.
+
+**JSON changed.** What `JsonChanged` writes has no blanks between its values, no escapes but those a string needs, and numbers in one form: a whole one as it stands, one with a point or an
+exponent as the shortest text of the DOUBLE where that has all its digits (up to 15), else as it stands (DuckDB makes a DOUBLE of it). Strings and numbers are equal here where that text is, so `1` is not `1.0`. Of members of one
+name the last counts, and it alone stays where it is changed. `MergePatch` is RFC 7396's, of a first value that is no object too (DuckDB leaves the nulls of the second in then). `Put` makes what its path leads through where that is missing: objects, and of an array the
+next item; where the path leads into another value nothing changes. `Contains` looks for the second anywhere in the first. A null text gives null, but as the first of a merge or a difference it is nothing: the second is what is made.
+
+`JsonEntries` takes a value apart into rows (SQL's `json_each`, `json_tree`): of each item or member its key (an item's number from 0, as text), its value and what that is, the value again as `atom` where it
+holds no others and is no null, and its `id`: how many values and names stand before it in the whole text. `parent` is the id of the value around it, in a tree alone; `fullkey` its own path, which reads it again, `path` that of
+the value around it. A value that holds nothing to take apart, or the whole of a tree, is an entry without a key.
 
 **Bytes.** A binary (`LogicalTypes.Binary`, SQL's `BLOB`) is bytes, compared and ordered as such. A `Cast` of a text to it is the text's UTF-8 (SQL's `encode`), one back is null
 where the bytes are none (SQL's `decode` fails). SQL casts neither to the other by `CAST`: a text says bytes in more ways than one (`unhex`, `from_base64`). `HexDecode`
@@ -568,7 +583,7 @@ correlated one is made for each outer row under its guard; a row that another co
 may not be checked, whichever of the two is written first.
 
 **Guards.** `CheckedNarrow`, `CheckedRescale`, `CheckedCast`, `RequireListed` (each `[value; guard]`), `CheckedDivide`
-(`[dividend; divisor; guard]`), `MapOf` (`[key; value; ...; guard]`), `MapOfEntries` (`[entries; guard]`), `VectorDistance` (`[first; second; guard]`), `SeriesCount` (`[first; stop; step; guard]`) and `AssertCount` raise only on rows
+(`[dividend; divisor; guard]`), `MapOf` (`[key; value; ...; guard]`), `MapOfEntries` (`[entries; guard]`), `VectorDistance` (`[first; second; guard]`), `SeriesCount` (`[first; stop; step; guard]`), `JsonRead`, `JsonChanged`, `JsonEntries` and `AssertCount` raise only on rows
 where their guard, a Boolean in the operands' context, is true; elsewhere (false or null) they are null and never
 raise. The guard is the node's whole precondition, so a backend or a pass may evaluate the node on more rows than
 its plan position reaches (split conjuncts, reorder them, push them, merge filters) without raising more. The

@@ -5,6 +5,19 @@ using System.Runtime.Intrinsics;
 
 namespace Kaminari.Sazanami.Json;
 
+/// <summary>What a number in a JSON text is, by the way it is written and its size.</summary>
+internal enum JsonNumber
+{
+    /// <summary>A whole one, 0 or above, that 64 bits hold.</summary>
+    Unsigned,
+
+    /// <summary>A whole one with a sign that they hold.</summary>
+    Negative,
+
+    /// <summary>Any other.</summary>
+    Floating,
+}
+
 /// <summary>
 /// Passes over the values of one JSON text held whole, checked as strictly as <see cref="JsonTokenReader"/> does, with a place of -1 for what is no JSON and no exception: for texts by the
 /// million of which any may be none. The text is taken as valid UTF-8, and an escaped half of a surrogate pair is refused where it stands.
@@ -235,6 +248,22 @@ internal static class JsonScan
         (byte)'f' => JsonKind.False,
         (byte)'n' => JsonKind.Null,
         _ => JsonKind.Number,
+    };
+
+    /// <summary>What the number <paramref name="written"/> is.</summary>
+    public static JsonNumber NumberOf(ReadOnlySpan<byte> written) =>
+        written[0] != '-' ? written.IndexOfAnyExceptInRange((byte)'0', (byte)'9') < 0 && ulong.TryParse(written, out _) ? JsonNumber.Unsigned : JsonNumber.Floating
+        : written[1..].IndexOfAnyExceptInRange((byte)'0', (byte)'9') < 0 && long.TryParse(written, out _) ? JsonNumber.Negative : JsonNumber.Floating;
+
+    /// <summary>What a value is called that is <paramref name="kind"/> and <paramref name="written"/> so: OBJECT, ARRAY, VARCHAR, BOOLEAN, NULL, and of a number UBIGINT, BIGINT or DOUBLE.</summary>
+    public static ReadOnlySpan<byte> TypeOf(JsonKind kind, ReadOnlySpan<byte> written) => kind switch
+    {
+        JsonKind.Null => "NULL"u8,
+        JsonKind.True or JsonKind.False => "BOOLEAN"u8,
+        JsonKind.String => "VARCHAR"u8,
+        JsonKind.Object => "OBJECT"u8,
+        JsonKind.Array => "ARRAY"u8,
+        _ => NumberOf(written) switch { JsonNumber.Unsigned => "UBIGINT"u8, JsonNumber.Negative => "BIGINT"u8, _ => "DOUBLE"u8 },
     };
 
     /// <summary>Whether <paramref name="text"/> is one JSON value, and nothing but white space around it.</summary>

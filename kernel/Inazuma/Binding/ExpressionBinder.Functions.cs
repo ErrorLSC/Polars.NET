@@ -5,6 +5,7 @@ using Kaminari.Sazanami.Blocks;
 using Kaminari.Sazanami.Expressions;
 using Kaminari.Sazanami.Json;
 using Kaminari.Sazanami.Kernels;
+using Kaminari.Sazanami.Text;
 using Microsoft.FSharp.Collections;
 
 namespace Kaminari.Inazuma.Binding;
@@ -52,10 +53,12 @@ internal sealed partial class ExpressionBinder
                     : Made(e, type, [values, otherwise], target => new LookupOrStep(target, values, otherwise, lookup));
             }
             // Where a guard is not true there is null, and no failure.
-            case ScalarExpr.Function { func: var f, args: [var value, var guard], returnType: var type } when (f.IsCheckedRescale || f.IsCheckedNarrow || f.IsCheckedCast || f.IsRequireListed || f.IsJsonRead || f.IsJsonReadAll || f.IsParsedDecimal || f.IsCheckedFloatingToDecimal) && !IsTrue(guard):
+            case ScalarExpr.Function { func: var f, args: [var value, var guard], returnType: var type } when (f.IsCheckedRescale || f.IsCheckedNarrow || f.IsCheckedCast || f.IsRequireListed || f.IsJsonRead || f.IsJsonReadAll || f.IsJsonEntries || f.IsParsedDecimal || f.IsCheckedFloatingToDecimal) && !IsTrue(guard):
                 return Guarded(guard, type, always => ScalarExpr.NewFunction(f, Microsoft.FSharp.Collections.ListModule.OfArray([value, always]), type));
             case ScalarExpr.Function { func: { IsRequirePresent: true } required, args: var given } when !IsTrue(given.Last()) && TypeOf(given.Head) is { } present:
                 return Guarded(given.Last(), LogicalType.NewArrow(present), always => ScalarExpr.NewFunction(required, ListModule.OfArray([.. given.SkipLast(1), always]), LogicalType.NewArrow(present)));
+            case ScalarExpr.Function { func: { IsJsonChanged: true } change, args: var texts, returnType: var made } when !IsTrue(texts.Last()):
+                return Guarded(texts.Last(), made, always => ScalarExpr.NewFunction(change, ListModule.OfArray([.. texts.SkipLast(1), always]), made));
             case ScalarExpr.Function { func: { IsVectorDistance: true } vectors, args: [var one, var other, var guard], returnType: var type } when !IsTrue(guard):
                 return Guarded(guard, type, always => ScalarExpr.NewFunction(vectors, Microsoft.FSharp.Collections.ListModule.OfArray([one, other, always]), type));
             case ScalarExpr.Function { func: { IsSeriesCount: true } numbers, args: [var first, var stop, var step, var guard], returnType: var type } when !IsTrue(guard):
@@ -92,10 +95,59 @@ internal sealed partial class ExpressionBinder
             }
             case ScalarExpr.Function { func.IsJsonValid: true, args: [var text] } when IsText(text):
                 return Mapped(e, text, BooleanType.Default, node, static (in block, scratch, memo, wanted) => TextBlocks.AreJson(block, wanted, scratch, memo));
+            case ScalarExpr.Function { func: ScalarFunction.JsonMade { making: var making, writings: var writings, zone: var zone }, args: var values } when values.Length == writings.Length && TimeZoneOffsets.For(zone) is { } clocks:
+            {
+                int[] inputs = [.. values.Select(v => Bind(v, node))];
+                if (inputs.Contains(None)) return None;
+                TextBlocks.JsonValueWriter?[] writers = [.. inputs.Zip(writings, (input, writing) => TextBlocks.JsonWriterOf(TypeOf(input), FormOf(writing), clocks))];
+                if (writers.Contains(null)) return null;
+                return Made(e, StringViewType.Default, inputs, target => new JsonMadeStep(target, inputs, writers!, making.IsArray ? JsonGathering.Array : making.IsObject ? JsonGathering.Object : JsonGathering.Value));
+            }
+            case ScalarExpr.Function { func: ScalarFunction.JsonChanged { change: var change }, args: var texts } when IsTrue(texts.Last()) && texts.SkipLast(1).All(text => IsText(text) || TypeOf(text) is NullType):
+            {
+                int[] inputs = [.. texts.SkipLast(1).Select(text => Bind(text, node))];
+                if (inputs.Contains(None)) return None;
+                (JsonEdit? kind, string? path) = ChangeOf(change);
+                return Failing(e, kind is null ? BooleanType.Default : StringViewType.Default, inputs, true, true, 0, node, (target, active, shown) => new JsonChangeStep(target, inputs, kind, path is null ? null : JsonPath.Parse(path), active!, shown));
+            }
+            case ScalarExpr.Function { func: ScalarFunction.JsonEntries { path: var path, isTree: var isTree }, args: [var text, var guard] } when IsTrue(guard) && IsText(text):
+            {
+                int input = Bind(text, node);
+                return input == None ? None : Failing(e, s_entries, [input], true, true, 0, node, (target, active, shown) => new JsonEntriesStep(target, input, path, isTree, active!, shown));
+            }
             default:
                 return null;
         }
+
+        static JsonForm FormOf(JsonWriting writing) => writing switch
+        {
+            JsonWriting.Items items => new(JsonFormKind.ByType, [FormOf(items.Item)]),
+            JsonWriting.Fields fields => new(JsonFormKind.ByType, [.. fields.Item.Select(FormOf)]),
+            JsonWriting.Entries entries => new(JsonFormKind.Entries, [FormOf(entries.Item)]),
+            { IsJson: true } => new(JsonFormKind.Json, []),
+            _ => JsonForm.ByType,
+        };
+
+        // (No change: whether the one is in the other.)
+        static (JsonEdit? Change, string? Path) ChangeOf(JsonChange change) => change switch
+        {
+            JsonChange.Put put => (put.inserts && put.replaces ? JsonEdit.Set : put.inserts ? JsonEdit.Insert : JsonEdit.Replace, put.path),
+            JsonChange.Remove remove => (JsonEdit.Remove, remove.path),
+            { IsContains: true } => (null, null),
+            { IsPretty: true } => (JsonEdit.Pretty, null),
+            { IsSorted: true } => (JsonEdit.Sorted, null),
+            { IsWithoutNulls: true } => (JsonEdit.WithoutNulls, null),
+            { IsStructure: true } => (JsonEdit.Structure, null),
+            { IsMergePatch: true } => (JsonEdit.MergePatch, null),
+            { IsDeepMerge: true } => (JsonEdit.DeepMerge, null),
+            { IsDifference: true } => (JsonEdit.Difference, null),
+            _ => (JsonEdit.Compact, null),
+        };
     }
+
+    /// <summary>What a JSON text is taken apart into.</summary>
+    private static readonly ListType s_entries = new(new Apache.Arrow.Field("item",
+        new StructType([.. TextBlocks.JsonEntryFields.ToArray().Select(static name => new Apache.Arrow.Field(name, name is "id" or "parent" ? UInt64Type.Default : StringViewType.Default, true))]), true));
 
     /// <summary>A string without the space around it.</summary>
     private static ScalarExpr WithoutSpace(ScalarExpr text) =>

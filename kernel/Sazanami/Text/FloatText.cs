@@ -97,6 +97,21 @@ internal static class FloatText
         return at + lead + count;
     }
 
+    /// <summary>
+    /// A finite number's shortest digits as JSON writers of the web lay them out: in decimal notation from 1e-6 up to 1e21 (a whole number ends <c>.0</c>), else as
+    /// <c>d.ddde-x</c> without a sign on a positive exponent.
+    /// </summary>
+    public static int Json(double value, Span<byte> destination)
+    {
+        if (value == 0) return Copy(double.IsNegative(value) ? "-0.0"u8 : "0.0"u8, destination);
+        Span<byte> digits = stackalloc byte[32];
+        int count = Digits(value, digits, out int exponent), at = 0;
+        if (value < 0) destination[at++] = (byte)'-';
+        if (exponent is < -6 or > 20) return at + Exponential(digits[..count], exponent, signed: false, destination[at..]);
+        at += Decimal(digits[..count], exponent, destination[at..]);
+        return exponent >= count - 1 ? at + Copy(".0"u8, destination[at..]) : at;
+    }
+
     /// <summary>A finite number's shortest digits in scientific notation: <c>d.ddde-x</c>, no sign on a positive exponent (<c>0e0</c>).</summary>
     public static int Scientific<T>(T value, Span<byte> destination) where T : IFloatingPointIeee754<T>, IUtf8SpanFormattable
     {

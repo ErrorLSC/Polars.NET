@@ -12,13 +12,13 @@ module internal SqlCalls =
     let aggregateNames =
         set [ "count"; "sum"; "avg"; "min"; "max"; "stddev"; "stddev_samp"; "stddev_pop"; "variance"; "var_samp"; "var_pop"
               "median"; "quantile_cont"; "quantile_disc"; "bool_and"; "bool_or"; "every"; "any_value"; "single"; "count_if"; "bit_and"; "bit_or"; "bit_xor"; "approx_count_distinct"; "array_agg"; "list"; "string_agg"; "listagg"; "group_concat"
-              "arg_min"; "arg_max"; "min_by"; "max_by"; "mode"; "first"; "last"
+              "arg_min"; "arg_max"; "min_by"; "max_by"; "mode"; "first"; "last"; "json_group_array"; "json_group_object"; "json_group_structure"
               "corr"; "covar_pop"; "covar_samp"; "regr_count"; "regr_slope"; "regr_intercept"; "regr_r2"; "regr_avgx"; "regr_avgy"; "regr_sxx"; "regr_syy"; "regr_sxy"
               "approx_quantile"; "approx_top_k"; "arg_max_null"; "arg_max_nulls_last"; "arg_min_null"; "arg_min_nulls_last"; "decimal_average"; "entropy"; "favg"; "fsum"
               "geomean"; "histogram"; "histogram_exact"; "kurtosis"; "kurtosis_pop"; "mad"; "product"; "reservoir_quantile"; "sem"; "skewness"; "wavg" ]
 
     /// Aggregates that are a list of the group's values, or made of one: FILTER, DISTINCT and ORDER BY inside the call say which rows it is of and in which order.
-    let listNames = set [ "array_agg"; "list"; "string_agg"; "listagg"; "group_concat" ]
+    let listNames = set [ "array_agg"; "list"; "string_agg"; "listagg"; "group_concat"; "json_group_array"; "json_group_object"; "json_group_structure" ]
 
     /// Aggregates whose value may be a NULL of a row's own: FILTER leaves rows out for them, and does not make their values NULL.
     let ofARowNames = set [ "first"; "last"; "arg_max_null"; "arg_min_null"; "arg_max_nulls_last"; "arg_min_nulls_last" ]

@@ -5,7 +5,9 @@ using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Compute;
 using Kaminari.Sazanami.Arrow.Interop;
 using Kaminari.Sazanami.Arrow.TypeSystem;
+using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Data.Building;
+using Kaminari.Sazanami.Json;
 using Kaminari.Sazanami.Text;
 using Kaminari.Seseragi.Files.IO.Writing;
 
@@ -101,7 +103,7 @@ internal abstract class JsonCell(ArrayData data, Pins pins, string path) : Array
         ListViewType l => new ListCell(data, pins, path, For(data.Children[0], l.ValueField, pins, path + "[]"), ListLayout.Views32),
         LargeListViewType l => new ListCell(data, pins, path, For(data.Children[0], l.ValueField, pins, path + "[]"), ListLayout.Views64),
         FixedSizeListType l => new FixedListCell(data, pins, path, For(data.Children[0], l.ValueField, pins, path + "[]"), l.ListSize),
-        StructType s => new StructCell(data, pins, path, [.. s.Fields.Select((f, i) => (JsonText.Name(f.Name), For(data.Children[i], f, pins, Child(path, f.Name))))]),
+        StructType s => new StructCell(data, pins, path, [.. s.Fields.Select((f, i) => (JsonValueText.Name(f.Name), For(data.Children[i], f, pins, Child(path, f.Name))))]),
         MapType m when IsEntries(field) => new ListCell(data, pins, path,
             For(data.Children[0], new Field("entries", new StructType([new Field("Key", m.KeyField.DataType, false, m.KeyField.Metadata), new Field("Value", m.ValueField.DataType, true, m.ValueField.Metadata)]), false), pins, path + "[]"),
             ListLayout.Offsets32),
@@ -150,7 +152,7 @@ internal sealed unsafe class FloatCell<T>(ArrayData data, Pins pins, string path
     public override void Write(ref TextOut o, long row)
     {
         T value = _values[row + Offset];
-        if (T.IsFinite(value)) JsonText.Float(ref o, value);
+        if (T.IsFinite(value)) JsonValueText.Float(ref o, value);
         else o.Bytes("null"u8);
     }
 }
@@ -204,7 +206,7 @@ internal abstract class TextCell(ArrayData data, Pins pins, string path, bool bi
             o.Advance(written + 2);
             return;
         }
-        JsonText.String(ref o, bytes);
+        JsonValueText.String(ref o, bytes);
     }
 }
 

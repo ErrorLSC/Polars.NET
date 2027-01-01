@@ -8,6 +8,7 @@ using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Compute;
 using Kaminari.Sazanami.Arrow.Interop;
 using Kaminari.Sazanami.Arrow.TypeSystem;
+using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Data.Building;
 using Kaminari.Sazanami.Text;
 using Kaminari.Seseragi.Files.IO.Writing;

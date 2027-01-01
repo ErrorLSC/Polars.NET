@@ -602,7 +602,7 @@ public sealed class SqlFunctionTests : IClassFixture<SqlFunctionTests.SqlData>
     [InlineData("SELECT id, j FROM arrays, range(5, 1, id - 3) g(j)", "The step of range(5, 1, 0) is 0")]
     [InlineData("SELECT generate_series(1, 5, id - 3) FROM arrays", "The step of generate_series(1, 5, 0) is 0")]
     [InlineData("SELECT count(*) FROM arrays, range(-9223372036854775807, 9223372036854775807 - id) g(j)", "More numbers than a BIGINT counts: range(-9223372036854775807, 9223372036854775806, 1)")]
-    [InlineData("SELECT range(id * 100000000) FROM arrays", "have more than 134217728 numbers in one block")]
+    [InlineData("SELECT range(id * 100000000) FROM arrays", "have more than 134217728 items in one block")]
     [InlineData("SELECT j FROM arrays, range(id * 100, type := TINYINT) g(j)", "overflow")]
     [InlineData("SELECT range(id * 100, type := TINYINT) FROM arrays", "overflow")]
     public void ASeriesOfARow_FailsWhereItIsNone(string sql, string message)

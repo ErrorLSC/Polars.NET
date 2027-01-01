@@ -4,7 +4,7 @@ namespace Kaminari.Samidare.IR
 /// right of AND / OR, the untaken branch of CASE and the later arguments of COALESCE (SQL as Spark evaluates it, C#'s
 /// `&&`, `||`, `?:`, `??`) runs this once, right after binding and before the optimizer (which may reorder conjuncts):
 /// it conjoins into each `CheckedNarrow` / `CheckedRescale` / `CheckedCast` / `CheckedDivide` / `RequireListed` / `RequirePresent` /
-/// `AssertCount` / `MapOf` / `MapOfEntries` / `VectorDistance` / `SeriesCount` / `JsonRead` / `ParsedDecimal` / `CheckedFloatingToDecimal` guard the conditions under which the node
+/// `AssertCount` / `MapOf` / `MapOfEntries` / `VectorDistance` / `SeriesCount` / `JsonRead` / `JsonChanged` / `JsonEntries` / `ParsedDecimal` / `CheckedFloatingToDecimal` guard the conditions under which the node
 /// is reached.
 /// Running it twice repeats conditions, which changes nothing but the plan's size.
 module RaisingGuards =
@@ -23,6 +23,8 @@ module RaisingGuards =
         | ScalarFunction.RequireListed _
         | ScalarFunction.JsonRead _
         | ScalarFunction.JsonReadAll _
+        | ScalarFunction.JsonChanged _
+        | ScalarFunction.JsonEntries _
         | ScalarFunction.ParsedDecimal _
         | ScalarFunction.CheckedFloatingToDecimal
         | ScalarFunction.RequirePresent _ -> true
@@ -72,9 +74,14 @@ module RaisingGuards =
         | ScalarExpr.Function(ScalarFunction.SeriesCount _ as count, [ first; stop; step; _ ], t) ->
             let step = disarmed step
             ScalarExpr.Function(count, [ disarmed first; disarmed stop; step; ScalarExpr.Binary(BinaryOp.NotEq, step, ScalarExpr.Literal(LiteralValue.Int64 0L)) ], t)
-        | ScalarExpr.Function((ScalarFunction.JsonRead _ | ScalarFunction.JsonReadAll _) as read, [ text; _ ], t) ->
+        | ScalarExpr.Function((ScalarFunction.JsonRead _ | ScalarFunction.JsonReadAll _ | ScalarFunction.JsonEntries _) as read, [ text; _ ], t) ->
             let text = disarmed text
             ScalarExpr.Function(read, [ text; ScalarExpr.Function(ScalarFunction.JsonValid, [ text ], LogicalTypes.Boolean) ], t)
+        | ScalarExpr.Function(ScalarFunction.JsonChanged _ as change, (_ :: _ as args), t) ->
+            let texts = args |> List.take (args.Length - 1) |> List.map disarmed
+            // (A merge is not null where its first text is.)
+            let valid = texts |> List.map (fun text -> ScalarExpr.Coalesce [ ScalarExpr.Function(ScalarFunction.JsonValid, [ text ], LogicalTypes.Boolean); bool true ])
+            ScalarExpr.Function(change, texts @ [ conjoin valid ], t)
         // The map where no key is null, and null (no failure) where one is.
         | ScalarExpr.Function(ScalarFunction.MapOf, (_ :: _ as args), t) ->
             let operands = args |> List.take (args.Length - 1) |> List.map disarmed

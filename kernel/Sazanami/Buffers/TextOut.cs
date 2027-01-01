@@ -1,7 +1,6 @@
 using System.Globalization;
-using Kaminari.Sazanami.Buffers;
 
-namespace Kaminari.Seseragi.Files.IO.Writing;
+namespace Kaminari.Sazanami.Buffers;
 
 /// <summary>
 /// Where encoded text goes (JSON, CSV): spans of a <see cref="NativeBufferWriter"/> filled in place, committed to it as they fill
@@ -55,6 +54,13 @@ internal ref struct TextOut(NativeBufferWriter writer)
         writer.Advance(_at);
         _at = 0;
         _span = writer.GetSpan(Math.Max(bytes, Step));
+    }
+
+    /// <summary>Takes back what was written behind the first <paramref name="written"/> bytes (<see cref="Written"/>).</summary>
+    public void Back(long written)
+    {
+        Commit();
+        writer.Unwrite((int)(writer.WrittenCount - written));
     }
 
     /// <summary>Hands what was written to the buffer writer.</summary>

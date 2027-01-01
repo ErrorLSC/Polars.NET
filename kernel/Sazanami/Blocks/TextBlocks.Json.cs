@@ -123,7 +123,7 @@ internal static unsafe partial class TextBlocks
                 return;
             }
             UInt128* view = (UInt128*)_values + row;
-            if (_asked == JsonAsked.Type) SetShort(view, TypeOf(kind, text.Slice(value.Start, value.Length)));
+            if (_asked == JsonAsked.Type) SetShort(view, JsonScan.TypeOf(kind, text.Slice(value.Start, value.Length)));
             else if (_asked == JsonAsked.Json && kind == JsonKind.String) SetPart(view, _texts, row, value.Start - 1, value.Length + 2);
             else if (value.IsEscaped) SetUnescaped(view, row, text.Slice(value.Start, value.Length));
             else SetPart(view, _texts, row, value.Start, value.Length);
@@ -166,18 +166,6 @@ internal static unsafe partial class TextBlocks
             result.BufferCount++;
             return result;
         }
-
-        private static ReadOnlySpan<byte> TypeOf(JsonKind kind, ReadOnlySpan<byte> written) => kind switch
-        {
-            JsonKind.Null => "NULL"u8,
-            JsonKind.True or JsonKind.False => "BOOLEAN"u8,
-            JsonKind.String => "VARCHAR"u8,
-            JsonKind.Object => "OBJECT"u8,
-            JsonKind.Array => "ARRAY"u8,
-            _ => written.IndexOfAnyExceptInRange((byte)'0', (byte)'9') < 0 && ulong.TryParse(written, out _) ? "UBIGINT"u8
-                : written[0] == '-' && written[1..].IndexOfAnyExceptInRange((byte)'0', (byte)'9') < 0 && long.TryParse(written, out _) ? "BIGINT"u8
-                : "DOUBLE"u8,
-        };
     }
 
     // The whole view of a string that fits into it.

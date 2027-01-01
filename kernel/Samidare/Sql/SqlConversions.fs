@@ -259,6 +259,44 @@ module internal SqlConversions =
         | ScalarExpr.Coalesce values -> ScalarExpr.Coalesce(values |> List.map (nullAs t))
         | _ -> ScalarExpr.Cast(v, t, false)
 
+    /// How values of type `t` are written as JSON, where their types do not say it: what of them is JSON. One JSON has no text of is refused.
+    let rec jsonWriting (binder: SqlBinder) (span: SqlSpan) (t: LogicalType) : JsonWriting =
+        Depth.check ()
+        let hasText (key: LogicalType) =
+            match SqlTypes.classify key with
+            | SqlTypeClass.List _ | SqlTypeClass.Struct _ | SqlTypeClass.Map _ | SqlTypeClass.Blob | SqlTypeClass.Interval | SqlTypeClass.Other -> false
+            | _ -> true
+        match SqlTypes.classify t with
+        | SqlTypeClass.String when SqlTypes.isJson t -> JsonWriting.Json
+        | SqlTypeClass.List item ->
+            match jsonWriting binder span item with
+            | JsonWriting.ByType -> JsonWriting.ByType
+            | item -> JsonWriting.Items item
+        | SqlTypeClass.Struct fields ->
+            let fields = fields |> List.map (fun (_, t) -> jsonWriting binder span t)
+            if fields |> List.forall _.IsByType then JsonWriting.ByType else JsonWriting.Fields fields
+        | SqlTypeClass.Map(key, item) when hasText key ->
+            match jsonWriting binder span item with
+            | JsonWriting.ByType -> JsonWriting.ByType
+            | item -> JsonWriting.Entries item
+        | SqlTypeClass.Map(key, _) -> fail binder span $"A map with keys of type {SqlTypes.display key} is not written as JSON, where a name is a text" (Some "Its entries are: to_json(map_entries(m)).")
+        | SqlTypeClass.Interval -> fail binder span "An INTERVAL is not written as JSON: it has no text here" (Some "Its seconds are a number: EXTRACT(EPOCH FROM x).")
+        | SqlTypeClass.Other -> fail binder span $"A value of type {SqlTypes.display t} is not written as JSON" None
+        | _ -> JsonWriting.ByType
+
+    /// JSON of values beside each other.
+    let jsonOf (binder: SqlBinder) (making: JsonMaking) (values: (SqlSpan * SqlValue) list) : SqlValue =
+        // (A literal's own type may not be settled in the engine.)
+        let typed (v: SqlValue) = match v.Expr with ScalarExpr.Literal _ when not (SqlTypes.isNull v.Type) -> ScalarExpr.Cast(v.Expr, v.Type, true) | e -> e
+        let writings = values |> List.map (fun (span, v) -> jsonWriting binder span v.Type)
+        value (ScalarExpr.Function(ScalarFunction.JsonMade(making, writings, binder.Zone), values |> List.map (snd >> typed), SqlTypes.Json)) SqlTypes.Json
+
+    /// `to_json(v)`: JSON as it is, another value as the JSON that says it; NULL for NULL.
+    let toJson (binder: SqlBinder) (span: SqlSpan) (v: SqlValue) : SqlValue =
+        if SqlTypes.isJson v.Type then v
+        elif SqlTypes.isNull v.Type then nullOf SqlTypes.Json
+        else jsonOf binder JsonMaking.Value [ span, v ]
+
     /// A value as type `target`, for an implicit conversion: a NULL literal typed, a numeric literal widened, a string
     /// literal read as a date, otherwise a cast (numeric widening, which cannot fail).
     let rec convert (binder: SqlBinder) (span: SqlSpan) (v: SqlValue) (target: LogicalType) : SqlValue =
@@ -414,6 +452,16 @@ module internal SqlConversions =
         | _, SqlTypeClass.Null -> lit (LiteralValue.Null LogicalTypes.Int64)
         | _ -> fail binder span $"{what} is a whole number, not a value of type {SqlTypes.display v.Type}" None
 
+    /// What becomes of a JSON value that is none of the type it is read as.
+    [<RequireQualifiedAccess>]
+    type JsonFit =
+        /// NULL stands for it, and for a member that is not there (from_json, TRY_CAST).
+        | Lenient
+        /// It fails the query, and a member that is not there does; one the type does not name is passed over (from_json_strict).
+        | Strict
+        /// The same, and the members are those of the type alone (CAST).
+        | Exact
+
     /// `CAST(v AS target)`, `TRY_CAST(v AS target)`.
     let rec castTo (binder: SqlBinder) (span: SqlSpan) (operandSpan: SqlSpan) (v: SqlValue) (target: LogicalType) (isTry: bool) : SqlValue =
         // A conversion that cannot fail is a strict Cast; one that may is checked (CheckedNarrow, CheckedRescale,
@@ -429,12 +477,11 @@ module internal SqlConversions =
             match from with
             | SqlTypeClass.String -> jsonOfText isTry v.Expr
             | SqlTypeClass.Null -> nullOf target
-            | _ -> fail binder span $"Cannot cast {SqlTypes.display v.Type} to JSON" (Some "A text that is JSON is cast to it.")
+            | _ -> toJson binder span v
         | _, _, other when SqlTypes.isJson v.Type && not (SqlTypes.isJson target) ->
             match other with
             | SqlTypeClass.String -> value v.Expr target
-            | SqlTypeClass.List _ | SqlTypeClass.Struct _ | SqlTypeClass.Map _ ->
-                fail binder span $"Cannot cast JSON to {SqlTypes.display target}" (Some "from_json(j, 'INTEGER[]') reads a list or a struct of it, with NULL for what is not there.")
+            | SqlTypeClass.List _ | SqlTypeClass.Struct _ | SqlTypeClass.Map _ -> jsonAs (if isTry then JsonFit.Lenient else JsonFit.Exact) binder span v.Expr "$" target
             | _ ->
                 // Of a JSON value the text it says: '"2024-01-31"' is a date, 'null' NULL.
                 let said = ScalarExpr.Function(ScalarFunction.JsonRead(JsonReading.Text, "$"), [ v.Expr; ScalarExprOps.unguarded ], LogicalTypes.String)
@@ -527,29 +574,54 @@ module internal SqlConversions =
         | _, (SqlTypeClass.Date | SqlTypeClass.Timestamp), (SqlTypeClass.Date | SqlTypeClass.Timestamp) -> exact
         | _ -> converted v.Expr
 
-    /// `from_json(j, type)`: the value of a JSON text as `t`: a struct of its members, a list of its items, anything else TRY_CAST of its text. What is not there, or is none of
-    /// its type, is NULL.
-    let rec ofJson (binder: SqlBinder) (span: SqlSpan) (json: ScalarExpr) (path: string) (t: LogicalType) : SqlValue =
+    /// The value at `path` of a JSON text as `t`: a struct of its members, a list of its items, a map of its names and values, anything else a cast of its text. A null is NULL; what is
+    /// none of its type, or is not there, is what `fit` says.
+    and jsonAs (fit: JsonFit) (binder: SqlBinder) (span: SqlSpan) (json: ScalarExpr) (path: string) (t: LogicalType) : SqlValue =
         Depth.check ()
         let read (reading: JsonReading) = ScalarExpr.Function(ScalarFunction.JsonRead(reading, path), [ json; ScalarExprOps.unguarded ], LogicalTypes.String)
-        match SqlTypes.classify t with
-        | SqlTypeClass.Struct fields ->
-            let made = structValue (fields |> List.map (fun (name, t) -> name, ofJson binder span json (path + Kaminari.Sazanami.Json.JsonPath.OfName(name).Substring 1) t))
-            value (ScalarExpr.Conditional(ScalarExpr.Unary(UnaryOp.IsNull, read JsonReading.Text), lit (LiteralValue.Null t), made.Expr)) t
-        | SqlTypeClass.List item ->
-            let isText = SqlTypes.classify item = SqlTypeClass.String && not (SqlTypes.isJson item)
-            let texts = LogicalType.ListOf LogicalTypes.String
-            let items = ScalarExpr.Function(ScalarFunction.JsonReadAll((if isText then JsonReading.Text else JsonReading.Json), path + "[*]"), [ json; ScalarExprOps.unguarded ], texts)
-            let converted = if isText || SqlTypes.isJson item then items else ScalarExpr.Function(ScalarFunction.ListEval, [ items; (ofJson binder span (ScalarExpr.Column "") "$" item).Expr ], t)
-            let isArray = ScalarExpr.Binary(BinaryOp.Eq, read JsonReading.Type, lit (LiteralValue.String "ARRAY"))
-            value (ScalarExpr.Conditional(isArray, converted, lit (LiteralValue.Null t))) t
-        | SqlTypeClass.Map _ -> fail binder span "from_json() makes no maps" (Some "json_keys(j) are the names, j ->> '$.*' the values.")
-        | SqlTypeClass.Blob
-        | SqlTypeClass.Interval
-        | SqlTypeClass.Null
-        | SqlTypeClass.Other -> fail binder span $"from_json() reads no {SqlTypes.display t}" None
-        | SqlTypeClass.String -> value (read (if SqlTypes.isJson t then JsonReading.Json else JsonReading.Text)) t
-        | _ -> castTo binder span span (value (read JsonReading.Text) LogicalTypes.String) t true
+        let readAll (reading: JsonReading) (steps: string) = ScalarExpr.Function(ScalarFunction.JsonReadAll(reading, path + steps), [ json; ScalarExprOps.unguarded ], LogicalType.ListOf LogicalTypes.String)
+        let both (a: ScalarExpr) (b: ScalarExpr) = ScalarExpr.Binary(BinaryOp.And, a, b)
+        let isA (kind: string) = ScalarExpr.Binary(BinaryOp.Eq, read JsonReading.Type, lit (LiteralValue.String kind))
+        // The value where `fits` holds, else NULL or a failure (not of a null: there is no text to show then).
+        let fitting (what: string) (fits: ScalarExpr) (made: ScalarExpr) =
+            let made = ScalarExpr.Conditional(fits, made, lit (LiteralValue.Null t))
+            value (if fit.IsLenient then made else ScalarExpr.Function(ScalarFunction.RequirePresent $"The JSON value {{}} is no {SqlTypes.display t}: {what} (TRY_CAST gives NULL instead)", [ made; read JsonReading.Text; ScalarExprOps.unguarded ], t)) t
+        // The texts of a list's items or a map's values, each as `item`.
+        let isText (item: LogicalType) = SqlTypes.classify item = SqlTypeClass.String && not (SqlTypes.isJson item)
+        let textsFor (item: LogicalType) (steps: string) = readAll (if isText item then JsonReading.Text else JsonReading.Json) steps
+        let itemOf (item: LogicalType) (text: ScalarExpr) = if isText item || SqlTypes.isJson item then text else (jsonAs fit binder span text "$" item).Expr
+        match SqlTypes.classify t, SqlTypes.fixedSize t with
+        | SqlTypeClass.Struct fields, _ ->
+            let steps (name: string) = Kaminari.Sazanami.Json.JsonPath.OfName(name).Substring 1
+            let made = structValue (fields |> List.map (fun (name, t) -> name, jsonAs fit binder span json (path + steps name) t))
+            if fit.IsLenient then value (ScalarExpr.Conditional(ScalarExpr.Unary(UnaryOp.IsNull, read JsonReading.Text), lit (LiteralValue.Null t), made.Expr)) t
+            else
+                let isThere (name: string, _) = ScalarExpr.Function(ScalarFunction.JsonRead(JsonReading.Exists, path + steps name), [ json; ScalarExprOps.unguarded ], LogicalTypes.Boolean)
+                let named = ScalarExpr.Function(ScalarFunction.JsonRead(JsonReading.Names, path), [ json; ScalarExprOps.unguarded ], LogicalType.ListOf LogicalTypes.String)
+                let areAll = fields |> List.map isThere |> List.fold both (isA "OBJECT")
+                let fits = if fit.IsStrict then areAll else both areAll (ScalarExpr.Binary(BinaryOp.Eq, itemCount named, lit (LiteralValue.Int64(int64 fields.Length))))
+                fitting (if fit.IsStrict then "it is an object with a member of each of these names" else "it is an object of members with these names, each once") fits made.Expr
+        | SqlTypeClass.List item, Some _ -> castTo binder span span (jsonAs fit binder span json path (LogicalType.ListOf item)) t fit.IsLenient
+        | SqlTypeClass.List item, _ ->
+            let items = textsFor item "[*]"
+            let converted = if isText item || SqlTypes.isJson item then items else ScalarExpr.Function(ScalarFunction.ListEval, [ items; itemOf item (ScalarExpr.Column "") ], t)
+            fitting "it is an array" (isA "ARRAY") converted
+        | SqlTypeClass.Map(key, item), _ ->
+            let keyType = LogicalType.ListOf key
+            let names = ScalarExpr.Function(ScalarFunction.JsonRead(JsonReading.Names, path), [ json; ScalarExprOps.unguarded ], LogicalType.ListOf LogicalTypes.String)
+            let keys =
+                if isText key then names
+                else ScalarExpr.Function(ScalarFunction.ListEval, [ names; (castTo binder span span (value (ScalarExpr.Column "") LogicalTypes.String) key fit.IsLenient).Expr ], keyType)
+            let values =
+                let texts = textsFor item ".*"
+                if isText item || SqlTypes.isJson item then texts else ScalarExpr.Function(ScalarFunction.ListEval, [ texts; itemOf item (ScalarExpr.Column "") ], LogicalType.ListOf item)
+            let entries = zipped true [ "key", keys, key; "value", values, item ]
+            let isEachOnce = ScalarExpr.Binary(BinaryOp.Eq, itemCount keys, itemCount (ScalarExpr.Function(ScalarFunction.ListUnique, [ keys ], keyType)))
+            let areKeys = ScalarExpr.Function(ScalarFunction.ListAll, [ keys; ScalarExpr.Unary(UnaryOp.IsNotNull, ScalarExpr.Column "") ], LogicalTypes.Boolean)
+            fitting "it is an object with each name once" (both (isA "OBJECT") (both areKeys isEachOnce)) (ScalarExpr.Function(ScalarFunction.MapOfEntries, [ entries.Expr; ScalarExprOps.unguarded ], t))
+        | (SqlTypeClass.Blob | SqlTypeClass.Interval | SqlTypeClass.Null | SqlTypeClass.Other), _ -> fail binder span $"JSON is read as no {SqlTypes.display t}" None
+        | SqlTypeClass.String, _ -> value (read (if SqlTypes.isJson t then JsonReading.Json else JsonReading.Text)) t
+        | _ -> castTo binder span span (value (read JsonReading.Text) LogicalTypes.String) t fit.IsLenient
 
     /// Whether an expression is a list written without a value of a type: `[]`, `[NULL]`.
     let rec isUntyped (e: SqlExpr) : bool =
