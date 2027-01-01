@@ -66,7 +66,8 @@ internal sealed partial class IcebergRestClient
     {
         Session session = await RequireAsync(async, cancellationToken, FetchScanTasksEndpoint, "the scan tasks of a plan").ConfigureAwait(false);
         using var body = CatalogJson.Write(w => w.WriteString("plan-task", planTask));
-        using HttpAnswer answer = await SendAsync(async, cancellationToken, HttpMethod.Post, $"{TableUrl(session, ns, table)}/tasks", body.WrittenMemory).ConfigureAwait(false);
+        using HttpAnswer answer = await SendAsync(async, cancellationToken, HttpMethod.Post, $"{TableUrl(session, ns, table)}/tasks", body.WrittenMemory,
+            idempotent: true).ConfigureAwait(false); // it only reads
         return ReadPlan(answer.Body, metadata);
     }
 

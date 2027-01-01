@@ -230,6 +230,15 @@ public class UnityCatalogClientTests
     }
 
     [Fact]
+    public void Credentials_are_asked_for_again_when_the_catalog_fails_for_a_moment()
+    {
+        int asked = 0;
+        var (client, _) = Make(_ => ++asked == 1 ? (HttpStatusCode.ServiceUnavailable, "{}") : (HttpStatusCode.OK, AwsCredentialsJson));
+        Assert.Equal("AK", client.GetTableCredentials("id-1", write: false).AwsAccessKeyId);
+        Assert.Equal(2, asked);
+    }
+
+    [Fact]
     public void Credentials_of_no_kind_read_name_the_table_and_the_kinds()
     {
         var (client, _) = Make(_ => (HttpStatusCode.OK, """{"expiration_time": 1, "url": "s3://b/t"}"""));

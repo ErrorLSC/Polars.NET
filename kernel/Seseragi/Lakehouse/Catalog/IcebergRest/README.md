@@ -33,7 +33,8 @@ of Iceberg commits, and scans the catalog plans itself.
   over both. It may move the client to another URL.
 * **Only endpoints the configuration lists are called.** One that is missing is an error that names it, or another way is taken where
   there is one (HEAD or a load; fresh credentials or a load).
-* **Changes carry an idempotency key when the server takes them**, and only then are they retried.
+* **Changes carry an idempotency key when the server takes them**, and only then are they retried. Scan tasks are fetched by a
+  POST that changes nothing, and are.
 * **A commit has three ends**: taken; lost to another writer (409: loaded again and tried anew); unknown, when the answer is a 5xx
   or none. Files written are kept when it is unknown.
 * **A staged table does not exist** until its first commit, which asserts that no other was made and sends the whole definition.

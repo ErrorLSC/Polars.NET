@@ -213,10 +213,12 @@ public sealed partial class UnityCatalogClient : IDisposable
     // Cores
     // ------------------------------------------------------------------
 
-    private ValueTask<HttpAnswer> SendCore(HttpMethod method, string pathAndQuery, ReadOnlyMemory<byte>? body, bool async, CancellationToken ct) =>
+    /// <summary>Sends a request; <paramref name="idempotent"/>: sending it again is safe although its method is not.</summary>
+    private ValueTask<HttpAnswer> SendCore(HttpMethod method, string pathAndQuery, ReadOnlyMemory<byte>? body, bool async, CancellationToken ct,
+        bool idempotent = false) =>
         _disposed
             ? throw new ObjectDisposedException(nameof(UnityCatalogClient), "This Unity Catalog client is disposed: create a new one to reach the catalog.")
-            : _transport.SendAsync(method, _baseUrl + pathAndQuery, body, async, ct);
+            : _transport.SendAsync(method, _baseUrl + pathAndQuery, body, async, ct, idempotent);
 
     /// <summary>Sends a request whose answer is not read.</summary>
     private async ValueTask SendOnly(HttpMethod method, string pathAndQuery, ReadOnlyMemory<byte>? body, bool async, CancellationToken ct)
@@ -332,7 +334,9 @@ public sealed partial class UnityCatalogClient : IDisposable
             w.WriteString("table_id", tableId);
             w.WriteString("operation", write ? "READ_WRITE" : "READ");
         });
-        using HttpAnswer answer = await SendCore(HttpMethod.Post, "/temporary-table-credentials", body.WrittenMemory, async, ct).ConfigureAwait(false);
+        // Asking again for credentials is harmless: the request is safe to retry.
+        using HttpAnswer answer = await SendCore(HttpMethod.Post, "/temporary-table-credentials", body.WrittenMemory, async, ct, idempotent: true)
+            .ConfigureAwait(false);
         return Read(answer, (s, e) => ReadCredentials(s, e, $"{(write ? "writing" : "reading")} table {tableId}"));
     }
 

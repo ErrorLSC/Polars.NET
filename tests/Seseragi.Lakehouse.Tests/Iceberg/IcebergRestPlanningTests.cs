@@ -176,6 +176,20 @@ public class IcebergRestPlanningTests
     }
 
     [Fact]
+    public void Scan_tasks_are_fetched_again_when_the_catalog_fails_for_a_moment()
+    {
+        int fetches = 0;
+        var (planner, server, _) = Make(seen => seen.Path switch
+        {
+            Plan => (HttpStatusCode.OK, Tasks([], """["pt-1"]""")[..^1] + """, "status": "completed", "plan-id": "sync-1"}"""),
+            FetchTasks when ++fetches > 1 => (HttpStatusCode.OK, Tasks(["a"])),
+            _ => (HttpStatusCode.ServiceUnavailable, "{}"),
+        });
+        Assert.Single(planner.Plan(Table(), 7, useSnapshotSchema: false, filter: null));
+        Assert.DoesNotContain(server.Requests, r => r.Method == "DELETE");
+    }
+
+    [Fact]
     public void The_plan_of_every_file_is_kept_for_the_same_snapshot_and_asked_again_for_another()
     {
         int plans = 0;
