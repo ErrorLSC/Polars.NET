@@ -64,6 +64,15 @@ module SharedReadsTests =
     let ``A table that joins read whole each time is read once`` () =
         Assert.Contains(people, sharedOf (tables 100_000L) (named id))
 
+    /// Joins in any order search the table with more rows by the keys of the other one, on whichever side it is.
+    [<Fact>]
+    let ``A table of which a few rows are looked up is read by each`` () =
+        let few how = select [ "name" ] (how (filter (both (eq "v" 1L) (both (eq "w" 1L) (eq "day" 1L))) sales) people)
+        let anyOrder left right = join left right "who" "id"
+        let inOrder left right = LogicalPlan.Join(left, right, [ col "who" ], [ col "id" ], JoinKind.Inner, None, JoinKeyCoalescing.KeepBoth, false, true)
+        Assert.DoesNotContain(people, sharedOf (tables 1_000_000L) (union (few anyOrder) (few anyOrder)))
+        Assert.Contains(people, sharedOf (tables 1_000_000L) (union (few inOrder) (few inOrder)))
+
     /// What a table is that is not read once: in memory, of rows nobody counted, in an order it says, more than is to be kept.
     [<Fact>]
     let ``Tables whose rows are not kept`` () =

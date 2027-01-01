@@ -27,6 +27,8 @@ module internal SharedReads =
     let private heldFreely = 32.0 * 1024.0 * 1024.0
     /// One comparison of a filter.
     let private comparing = 0.5
+    /// The most keys a source is told one by one.
+    let private fewKeys = 4096.0
     /// The most memory the rows kept may take: a query is to hold no large table.
     let private mostBytes = 256.0 * 1024.0 * 1024.0
 
@@ -97,7 +99,7 @@ module internal SharedReads =
                 | [ one ], [ other ] -> Set.map (fun c -> if c = one then other else c)
                 | _ -> id
             [ left, asked; right, { asked with Columns = beside asked.Columns; Keys = beside asked.Keys } ]
-        | LogicalPlan.Join(left, right, leftOn, rightOn, how, suffix, _, _, _) ->
+        | LogicalPlan.Join(left, right, leftOn, rightOn, how, suffix, _, _, inOrder) ->
             let ofLeft = (SchemaInference.inferPlanSchema left).Contains
             let leftKeys = readBy leftOn
             // (A column of the right's whose name the left has too comes out with the suffix.)
@@ -119,7 +121,14 @@ module internal SharedReads =
                 | JoinKind.Left
                 | JoinKind.Anti -> mine
                 | _ -> fromAll mine.Columns
-            [ left, left'; right, fromAll (rightColumns + readBy rightOn) ]
+            let right' =
+                let all = fromAll (rightColumns + readBy rightOn)
+                // (Of two sides in any order that with more rows is the one that is told the other's keys.)
+                if how.IsInner && not inOrder && rows left < rows right then
+                    let share = min 1.0 (rows node / max 1.0 (rows right))
+                    if share < 1.0 then { all with Keys = readBy rightOn; Least = share; Kept = share } else all
+                else all
+            [ left, left'; right, right' ]
         | other -> LogicalPlanOps.getInputs other |> List.map (fun input -> input, fromAll (columnsOf input))
 
     let apply (sources: SourceBinding array) (plan: LogicalPlan) : LogicalPlan =
@@ -204,9 +213,18 @@ module internal SharedReads =
                     |> Seq.sumBy (fun (reader, share, _) ->
                         let tested = readBy reader.Filters
                         let keys = reader.Keys - tested
-                        testing reader.Filters
-                        + (if reader.Filters.IsEmpty then cost keys else partly share (cost keys))
-                        + partly (share * reader.Kept) (cost (reader.Needed - tested - keys)))
+                        let rest = partly (share * reader.Kept) (cost (reader.Needed - tested - keys))
+                        // Of few keys the values of one column are told one by one: the others are of the rows those leave.
+                        let looked =
+                            if keys.IsEmpty then 0.0
+                            elif reader.Kept * rows scan <= fewKeys then
+                                let first = keys |> Seq.map (Set.singleton >> cost) |> Seq.min
+                                first + partly reader.Kept (cost keys - first)
+                            else cost keys
+                        let filtersFirst = testing reader.Filters + (if reader.Filters.IsEmpty then looked else partly share (cost keys)) + rest
+                        // (Few keys may be what leaves rows out, the filter then being of those left.)
+                        if keys.IsEmpty then filtersFirst
+                        else min filtersFirst (looked + partly reader.Kept (cost (tested - keys)) + reader.Kept * comparing * float (reader.Filters |> List.sumBy comparisons) + rest))
                 let filter = filterOfAll (readers |> Seq.map (fun (reader, _, _) -> reader))
                 let tested = filter |> Option.map ScalarExprOps.collectColumns |> Option.defaultValue Set.empty
                 let needed = readers |> Seq.map (fun (reader, _, _) -> reader.Needed) |> Set.unionMany
