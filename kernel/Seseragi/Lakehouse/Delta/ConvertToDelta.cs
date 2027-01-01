@@ -149,7 +149,7 @@ public static class ConvertToDelta
 
     private static DeltaType TypeOf(ParquetSchemaElement element, IReadOnlyList<ParquetSchemaElement> schema, ref int at, string file)
     {
-        if (element.ChildCount == 0) return Leaf(element, file);
+        if (element.ChildCount == 0) return ParquetTypes.Of(element, out string? refused) ?? throw Unsupported(element, file, refused!);
         if (element.IsVariant) throw Unsupported(element, file, "VARIANT");
         int start = at;
         var children = new List<StructField>(element.ChildCount);
@@ -165,39 +165,6 @@ public static class ConvertToDelta
         if (element.IsMap && children is [{ Type: ArrayType { ElementType: StructType { Fields: [{ } key, { } value] } } }])
             return new MapType(key.Type, value.Type, valueContainsNull: true);
         return new StructType(children);
-    }
-
-    private static DeltaType Leaf(ParquetSchemaElement e, string file)
-    {
-        if (e.IsTime) throw Unsupported(e, file, "TIME");
-        if (e.Annotation is { } annotation && annotation is not "UUID") throw Unsupported(e, file, annotation);
-        if (e.DecimalScale is int scale)
-            return e.DecimalPrecision is int precision ? new DecimalType(precision, scale) : throw Unsupported(e, file, "DECIMAL without a precision");
-        return e.PhysicalType switch
-        {
-            0 => new PrimitiveType(PrimitiveType.Boolean),
-            1 when e.IsDate => new PrimitiveType(PrimitiveType.Date),
-            1 => new PrimitiveType((e.IntBitWidth, e.IsUnsigned) switch
-            {
-                (8, false) => PrimitiveType.Byte,
-                (8, true) or (16, false) => PrimitiveType.Short,
-                (16, true) => PrimitiveType.Integer,
-                (_, true) => PrimitiveType.Long,
-                _ => PrimitiveType.Integer,
-            }),
-            2 when e.TimeUnit is ParquetTimeUnit.Nanos => throw Unsupported(e, file, "TIMESTAMP(NANOS)"),
-            2 when e.TimeUnit is not null => new PrimitiveType(e.IsAdjustedToUtc ? PrimitiveType.Timestamp : PrimitiveType.TimestampNtz),
-            // Spark reads UINT64 as DECIMAL(20,0); the engine cannot read such a file as that type, so the table would
-            // be one the engine cannot read.
-            2 when e.IsUnsigned => throw Unsupported(e, file, "UINT64, which Spark reads as DECIMAL(20,0) and this engine cannot"),
-            2 => new PrimitiveType(PrimitiveType.Long),
-            3 => new PrimitiveType(PrimitiveType.Timestamp), // INT96
-            4 => new PrimitiveType(PrimitiveType.Float),
-            5 => new PrimitiveType(PrimitiveType.Double),
-            6 when e.IsString => new PrimitiveType(PrimitiveType.String),
-            6 or 7 => new PrimitiveType(PrimitiveType.Binary),
-            _ => throw Unsupported(e, file, $"physical type {e.PhysicalType}"),
-        };
     }
 
     private static DeltaException Unsupported(ParquetSchemaElement e, string file, string what) =>

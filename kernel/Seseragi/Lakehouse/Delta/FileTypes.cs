@@ -40,25 +40,8 @@ public static class FileTypes
         };
 
         // The Delta type a leaf holds, or null when the footer does not tell it apart from others.
-        static DeltaType? TypeOf(ParquetSchemaElement leaf)
-        {
-            if (leaf.DecimalScale is int scale) return leaf.DecimalPrecision is int precision ? new DecimalType(precision, scale) : null;
-            return leaf.PhysicalType switch
-            {
-                0 => new PrimitiveType(PrimitiveType.Boolean),
-                1 when leaf.IsDate => new PrimitiveType(PrimitiveType.Date),
-                1 => new PrimitiveType(leaf.IntBitWidth switch
-                {
-                    8 => PrimitiveType.Byte,
-                    16 => PrimitiveType.Short,
-                    _ => PrimitiveType.Integer,
-                }),
-                2 when leaf.TimeUnit is null => new PrimitiveType(PrimitiveType.Long),
-                4 => new PrimitiveType(PrimitiveType.Float),
-                5 => new PrimitiveType(PrimitiveType.Double),
-                _ => null,
-            };
-        }
+        static DeltaType? TypeOf(ParquetSchemaElement leaf) =>
+            ParquetTypes.Of(leaf, out _) is { } type and not PrimitiveType { Name: PrimitiveType.Timestamp or PrimitiveType.TimestampNtz or PrimitiveType.String or PrimitiveType.Binary } ? type : null;
 
         static bool Same(DeltaType table, DeltaType held) => (table, held) switch
         {

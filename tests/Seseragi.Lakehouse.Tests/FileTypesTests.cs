@@ -57,6 +57,13 @@ public class FileTypesTests
         Assert.Equal(older, FileTypes.HasOlderTypes(schema, [], Footer(Leaf("c", physical, bits, precision, scale, date))));
     }
 
+    [Theory]
+    [InlineData("short", 8)]
+    [InlineData("integer", 16)]
+    [InlineData("long", 32)]
+    public void AnUnsignedLeaf_IsInTheTypeAConversionGivesIt(string tableType, int bits) =>
+        Assert.False(FileTypes.HasOlderTypes(Table(Field("c", $"\"{tableType}\"")), [], Footer(Leaf("c", Int32, bits) with { IsUnsigned = true })));
+
     [Fact]
     public void NestedLeaves_StructsArraysAndMaps_AreCompared()
     {
