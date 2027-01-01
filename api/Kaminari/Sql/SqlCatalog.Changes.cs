@@ -1,5 +1,6 @@
 using System.Data.Common;
 using Apache.Arrow;
+using Apache.Arrow.Types;
 using Kaminari.Inazuma;
 using Kaminari.Samidare;
 using Kaminari.Samidare.IR;
@@ -35,6 +36,7 @@ public sealed partial class SqlCatalog
     private async ValueTask<long> ChangeAsync(SqlReading reading, SqlStatementText statement, bool async, CancellationToken cancellationToken)
     {
         if (statement.Merge?.Value is { } merge) return await MergeAsync(reading, statement, merge, async, cancellationToken).ConfigureAwait(false);
+        if (SqlFrontend.TryUpdate(reading, statement)?.Value is { } update) return await UpdateAsync(statement, update, async, cancellationToken).ConfigureAwait(false);
         SqlChange? change = SqlFrontend.Change(reading, statement)?.Value;
         if (change is null)
         {
@@ -54,6 +56,47 @@ public sealed partial class SqlCatalog
             SqlCounted.Removed => before - given,
             _ => 0,
         };
+    }
+
+    // First the rows taken are looked for, by what the condition reads alone; then the batches that have one are written again, and the table shares the others.
+    private async ValueTask<long> UpdateAsync(SqlStatementText statement, SqlUpdate update, bool async, CancellationToken cancellationToken)
+    {
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        HeldRows old = RowsOf(update.Name)!;
+        using RowMarks marks = new(old.Starts);
+        long taken = 0;
+        using (IBatchStream rows = new Query(update.Taken) { Now = now }.Execution.Execute())
+        {
+            while (await rows.ReadAsync(async, cancellationToken).ConfigureAwait(false) is { } batch)
+            {
+                using (batch)
+                {
+                    marks.Mark(((UInt32Array)batch.Column(0)).Values);
+                    taken += batch.Length;
+                }
+            }
+        }
+        int[] replaced = marks.Batches;
+        using HeldRows marked = Marked(old, marks, replaced);
+        SqlChange change = SqlFrontend.Changed(update, marked.Table);
+        if (taken == 0)
+        {
+            _ = new Query(change.Rows.Value).Execution; // what is wrong with the values is said all the same
+            return 0;
+        }
+        Keep(statement, change, await GatherAsync(statement, change, async, cancellationToken, now).ConfigureAwait(false), replaced);
+        return taken;
+    }
+
+    // Batches of a table with a column more: whether each row is marked.
+    private static HeldRows Marked(HeldRows rows, RowMarks marks, int[] batches)
+    {
+        Field mark = new(SqlChanges.Mark, BooleanType.Default, false);
+        return new(new Schema([.. rows.Schema.FieldsList, mark], null), [.. batches.Select(b =>
+        {
+            using BooleanArray marked = marks.Take(b);
+            return ArrowBatches.SliceShared(new Schema([.. rows[b].Schema.FieldsList, mark], null), [.. rows[b].Arrays, marked], 0, rows[b].Length);
+        })]);
     }
 
     // The source is read once, as rows of its own; then the table's rows and the new ones are worked out, each marked with what was done; then those that stay are taken.
@@ -103,9 +146,9 @@ public sealed partial class SqlCatalog
     }
 
     // The rows a statement gives. Where a value fails, the column it is for is looked for, which the engine's error does not know: only then is each worked out alone.
-    private static async ValueTask<RecordBatch[]> GatherAsync(SqlStatementText statement, SqlChange change, bool async, CancellationToken cancellationToken)
+    private static async ValueTask<RecordBatch[]> GatherAsync(SqlStatementText statement, SqlChange change, bool async, CancellationToken cancellationToken, DateTimeOffset? now = null)
     {
-        Query query = new(change.Rows.Value);
+        Query query = new(change.Rows.Value) { Now = now };
         try
         {
             return await RowsAsync(query).ConfigureAwait(false);
@@ -148,8 +191,8 @@ public sealed partial class SqlCatalog
 
     private static string Quoted(string name) => $"\"{name.Replace("\"", "\"\"")}\"";
 
-    // Puts the rows a statement gives in the place of a table's, or behind them, if they may be there; takes them over.
-    private void Keep(SqlStatementText statement, SqlChange change, RecordBatch[] batches)
+    // Puts the rows a statement gives in the place of a table's, or of some of its batches, or behind them, if they may be there; takes them over.
+    private void Keep(SqlStatementText statement, SqlChange change, RecordBatch[] batches, int[]? replaced = null)
     {
         try
         {
@@ -164,8 +207,8 @@ public sealed partial class SqlCatalog
         RecordBatch[] own = [.. batches.Select(b => ArrowBatches.SliceShared(
             new Schema([.. change.Columns.Select((c, i) => new Field(c.Name, b.Column(i).Data.DataType, !c.NotNull))], null), [.. b.Arrays.Take(change.Columns.Length)], 0, b.Length))];
         foreach (RecordBatch batch in batches) batch.Dispose();
-        HeldRows rows = change.Appends
-            ? RowsOf(change.Name)!.Append(own)
+        HeldRows rows = replaced is not null ? RowsOf(change.Name)!.Replace(replaced, own)
+            : change.Appends ? RowsOf(change.Name)!.Append(own)
             : new(new Schema([.. change.Columns.Select(static c => new Field(c.Name, LogicalTypes.tryArrow(c.Type).Value, !c.NotNull))], null), own) { Owner = nameof(SqlCatalog) };
         ILogicalTableSource table = rows.Table.Named(change.Name);
         _made.Add(table, new(rows));

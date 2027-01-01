@@ -26,6 +26,15 @@ type internal SqlChange =
       /// Where the statement names the table.
       Span: SqlSpan }
 
+/// An UPDATE of some of a table's rows in two steps, so that only the batches with such a row are written again.
+[<NoEquality; NoComparison>]
+type internal SqlUpdate =
+    { Name: string
+      /// The numbers of the rows it takes, from 0, in the one column.
+      Taken: PlannedTable
+      /// What it makes of rows of the table that have one column more, SqlChanges.Mark: whether the row is taken. They come in the order of those.
+      Changed: ILogicalTableSource -> SqlChange }
+
 /// Statements that change the tables and views of a catalog, each as a query over the rows there are: what it gives are the rows there will be.
 module internal SqlChanges =
 
@@ -220,22 +229,44 @@ module internal SqlChanges =
             let ordered = List.map2 (fun (c: SqlTableColumn) value -> named span c.Name value) columns values
             change (reading.Plan(text, select span ordered (tableAs span Source (quoted span Source)) None, noReads))
 
-    let private update (reading: SqlReading) text reads (target: SqlTarget) (set: SqlAssignments) (where: SqlExpr option) : SqlChange =
-        let table, columns, source = made reading.Catalog text target.Table
+    /// The rows `from` gives of the table, those with a mark changed, and the mark behind them.
+    let private updated (reading: SqlReading) text reads (target: SqlTarget) (set: SqlAssignments) (from: SqlTableRef) : SqlChange =
+        let table, columns, _ = made reading.Catalog text target.Table
         let span = target.Table.Span
         let values = assigned reading text table columns set
-        reading.Add(Target, source)
-        // (Whether a row is taken is asked once: random() in the condition is the same for all its columns.)
-        let isTaken = match where with None -> literal span (SqlLiteral.Boolean true) | Some condition -> case span [ condition, literal span (SqlLiteral.Boolean true) ] None
-        let marked = select span [ every span; named span Mark isTaken ] (tableAs span Target target.Name) None
         let mark = column span [ Mark ]
         let items =
             columns
             |> List.map (fun c ->
                 let old = column span [ c.Name ]
                 named span c.Name (match values.TryFind c.Name with Some value -> case span [ mark, value ] (Some old) | None -> old))
-        let changed = select span (items @ [ named span Mark mark ]) (SqlTableRef.Derived(marked, Some { Name = target.Name; Columns = [] }, span)) None
+        let changed = select span (items @ [ named span Mark mark ]) from None
         { Name = table; Columns = columns; Rows = Some(reading.Plan(text, behind target changed, reads)); Appends = false; Counted = SqlCounted.Marked; Span = span }
+
+    let private update (reading: SqlReading) text reads (target: SqlTarget) (set: SqlAssignments) (where: SqlExpr option) : SqlChange =
+        let _, _, source = made reading.Catalog text target.Table
+        let span = target.Table.Span
+        reading.Add(Target, source)
+        // (Whether a row is taken is asked once: random() in the condition is the same for all its columns.)
+        let isTaken = match where with None -> literal span (SqlLiteral.Boolean true) | Some condition -> case span [ condition, literal span (SqlLiteral.Boolean true) ] None
+        let marked = select span [ every span; named span Mark isTaken ] (tableAs span Target target.Name) None
+        updated reading text reads target set (SqlTableRef.Derived(marked, Some { Name = target.Name; Columns = [] }, span))
+
+    /// An UPDATE in two steps, or None where it is one query (`change`): of every row, or with common table expressions, whose rows both steps might read, and not the same ones.
+    let tryUpdate (numbered: ILogicalTableSource -> ILogicalTableSource) (reading: SqlReading) (text: string) (reads: SqlReads) (statement: SqlStatement) : SqlUpdate option =
+        match statement with
+        | SqlStatement.Update(target, set, Some condition) when target.With.IsEmpty ->
+            let table, _, source = made reading.Catalog text target.Table
+            let span = target.Table.Span
+            let from = tableAs span Target target.Name
+            reading.Add(Target, numbered source)
+            let taken = reading.Plan(text, select span [ named span Number (column span [ Number ]) ] from (Some condition), reads)
+            let changed (marked: ILogicalTableSource) =
+                reading.Add(Target, marked)
+                let change = updated reading text reads target set from
+                { change with Rows = change.Rows |> Option.map (fun rows -> PlannedTable(rows.Name, rows.Schema, rows.Plan, rows.Sources, false)) }
+            Some { Name = table; Taken = taken; Changed = changed }
+        | _ -> None
 
     let private delete (reading: SqlReading) text reads (target: SqlTarget) (where: SqlExpr option) : SqlChange =
         let table, columns, source = made reading.Catalog text target.Table

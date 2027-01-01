@@ -886,9 +886,18 @@ type SqlFrontend =
         Depth.guarded (fun () -> Kaminari.Samidare.Sql.SqlChanges.sourceOf reading statement.Text statement.Reads statement.Merge.Value)
 
     static member internal Merge(reading: Kaminari.Samidare.Sql.SqlReading, statement: SqlStatementText, source: ILogicalTableSource) : Kaminari.Samidare.Sql.SqlChange =
-        let numbered (table: ILogicalTableSource) : ILogicalTableSource =
-            SqlFrontend.Table(table.Name, LogicalPlan.WithRowIndex(LogicalPlan.Scan(LogicalPlanSource.Slot 0, table.Schema), Kaminari.Samidare.Sql.SqlChanges.Number, None), [| SourceBinding.Table table |])
-        Depth.guarded (fun () -> Kaminari.Samidare.Sql.SqlChanges.merged numbered reading statement.Text statement.Reads statement.Merge.Value source)
+        Depth.guarded (fun () -> Kaminari.Samidare.Sql.SqlChanges.merged SqlFrontend.Numbered reading statement.Text statement.Reads statement.Merge.Value source)
+
+    /// An UPDATE in two steps (SqlChanges.tryUpdate); None: it is none, or one of a single query, which `Change` gives.
+    static member internal TryUpdate(reading: Kaminari.Samidare.Sql.SqlReading, statement: SqlStatementText) : Kaminari.Samidare.Sql.SqlUpdate option =
+        Depth.guarded (fun () -> Kaminari.Samidare.Sql.SqlChanges.tryUpdate SqlFrontend.Numbered reading statement.Text statement.Reads statement.Statement)
+
+    /// The second step of an UPDATE, over rows that are marked.
+    static member internal Changed(update: Kaminari.Samidare.Sql.SqlUpdate, marked: ILogicalTableSource) : Kaminari.Samidare.Sql.SqlChange = Depth.guarded (fun () -> update.Changed marked)
+
+    /// A table with the numbers of its rows, from 0, in a column more.
+    static member private Numbered(table: ILogicalTableSource) : ILogicalTableSource =
+        SqlFrontend.Table(table.Name, LogicalPlan.WithRowIndex(LogicalPlan.Scan(LogicalPlanSource.Slot 0, table.Schema), Kaminari.Samidare.Sql.SqlChanges.Number, None), [| SourceBinding.Table table |])
 
     /// The function of a catalog that calls `target`. Fails with ArgumentException where SQL has a function of this name itself, or the engine does not call such a one.
     static member internal Function(name: string, target: Delegate) : Kaminari.Samidare.Sql.SqlFunction =

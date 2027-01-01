@@ -103,6 +103,39 @@ public sealed class SqlTableTests : IDisposable
         Assert.Equal([(taken, 0L)], _catalog.Query("SELECT sum(a)::BIGINT, count(*) FILTER (WHERE a <> b) FROM r").ToList<(long, long)>());
     }
 
+    /// <summary>A table of batches of 100, 10 and 1 rows, as INSERT leaves them, rows of which are updated: in the first and the last, in the second alone, in none and in all.</summary>
+    [Theory]
+    [InlineData("b.id % 110 = 0")]
+    [InlineData("b.id IN (SELECT id + 100 FROM t)")]
+    [InlineData("b.id < 0")]
+    [InlineData("b.id >= 0")]
+    public void AnUpdate_OfSomeBatches_LeavesTheOthersAsTheyAre(string condition)
+    {
+        Run("CREATE TABLE b AS SELECT i AS id, 'n' || i AS name, i AS old FROM range(100) r(i)", 100);
+        Run("INSERT INTO b SELECT i, 'n' || i, i FROM range(100, 110) r(i)", 10);
+        Run("INSERT INTO b VALUES (110, NULL, 110)", 1);
+        long taken = _catalog.Query("SELECT count(*) FROM b WHERE " + condition).ToList<long>()[0];
+        string[] expected = [.. _catalog.Query($"SELECT id + CASE WHEN {condition} THEN 1000 ELSE 0 END, CASE WHEN {condition} THEN 'was ' || name ELSE name END, old FROM b ORDER BY old".ToString()).ToList<(long, string?, long)>().Select(static r => r.ToString())];
+        Run($"UPDATE b SET id = id + 1000, name = 'was ' || name WHERE {condition}", taken);
+        Assert.Equal(expected, _catalog.Query("SELECT * FROM b ORDER BY old").ToList<(long, string?, long)>().Select(static r => r.ToString()));
+    }
+
+    [Fact]
+    public void BatchesReplaced_AreCutInAnyWay_AndTheOthersShareTheirMemory()
+    {
+        using SqlCatalog catalog = new();
+        using DataFrame rows = catalog.Query("SELECT i FROM range(10) r(i)").ToDataFrame();
+        using HeldRows held = new(rows.Rows.Schema, [Cut(0, 3), Cut(3, 2), Cut(5, 1), Cut(6, 4)]);
+        // (The second and the fourth, their rows cut as 1 and 5.)
+        using HeldRows replaced = held.Replace([1, 3], [Cut(0, 1), Cut(0, 5)]);
+        using DataFrame all = new(replaced.Share());
+        Assert.Equal([0, 1, 2, 0, 0, 1, 2, 3, 4, 5], all.AsQuery().ToList<long>());
+        Assert.True(Values(held, 0).Overlaps(Values(replaced, 0)));
+
+        RecordBatch Cut(int start, int length) => Kaminari.Sazanami.Arrow.Compute.ArrowBatches.SliceShared(rows.Rows[0].Schema, [.. rows.Rows[0].Arrays], start, length);
+        static ReadOnlySpan<byte> Values(HeldRows of, int batch) => of[batch].Column(0).Data.Buffers[1].Span;
+    }
+
     [Theory]
     [InlineData("INSERT INTO t VALUES (1, 2)", "1, 2", "2 values for 3 columns: id, qty, name")]
     [InlineData("INSERT INTO t (id, nam) VALUES (1, 2)", "nam", "The table t has no column nam")]

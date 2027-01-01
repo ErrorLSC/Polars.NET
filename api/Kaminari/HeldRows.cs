@@ -96,6 +96,37 @@ internal sealed class HeldRows : IDisposable
 
     private const int MostJoined = 65_536;
 
+    /// <summary>These rows, those of some batches replaced by as many others; the memory of the rest is shared.</summary>
+    /// <param name="replaced">The batches replaced, in their order.</param>
+    /// <param name="batches">The rows in their place, in the order of those, which it takes over: cut into batches in any way, none of which is empty.</param>
+    public HeldRows Replace(int[] replaced, RecordBatch[] batches)
+    {
+        List<RecordBatch> all = [];
+        int next = 0, at = 0;
+        long old = 0, given = 0; // the rows of those replaced so far, and of those in their place
+        for (int b = 0; b < Batches; b++)
+        {
+            RecordBatch batch = _batches.All[b];
+            if (at == replaced.Length || replaced[at] != b)
+            {
+                all.Add(ArrowBatches.SliceShared(batch.Schema, [.. batch.Arrays], 0, batch.Length));
+                continue;
+            }
+            at++;
+            old += batch.Length;
+            // (One that goes on into the rows of the next replaced stands at the first of them.)
+            for (; given < old; next++)
+            {
+                all.Add(batches[next]);
+                given += batches[next].Length;
+            }
+        }
+        return new(Schema, [.. all]) { Owner = Owner };
+    }
+
+    /// <summary>The first row of each batch, and at last how many rows there are.</summary>
+    public long[] Starts => _batches.Starts;
+
     /// <summary>Keeps the rows until what it gives is disposed.</summary>
     /// <exception cref="ObjectDisposedException">The frame was disposed.</exception>
     public IDisposable Hold() => !Volatile.Read(ref _disposed) && _batches.TryHold() ? new Held(_batches) : throw new ObjectDisposedException(Owner ?? nameof(DataFrame), $"The {(Owner is null ? "frame" : "catalog that made the table")} was disposed, and its rows with it.");

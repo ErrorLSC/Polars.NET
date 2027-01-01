@@ -25,6 +25,9 @@ public sealed partial class Query
         _compiled = new(Compile);
     }
 
+    /// <summary>The time now() is, for queries that are one statement together; null: that of each run.</summary>
+    internal DateTimeOffset? Now { get; init; }
+
     /// <summary>The query as a table of its plan, for the queries that read it.</summary>
     internal PlannedTable Table => _table;
 
@@ -167,7 +170,7 @@ public sealed partial class Query
         var (plan, inOrder) = SqlFrontend.Optimize(_table, EngineBackend.Instance);
         try
         {
-            return PlanRun.Create(plan, _table.Sources, null, inOrder);
+            return PlanRun.Create(plan, _table.Sources, Now is null ? null : EngineOptions.Default with { Now = Now }, inOrder);
         }
         catch (UnsupportedPlanException refused)
         {

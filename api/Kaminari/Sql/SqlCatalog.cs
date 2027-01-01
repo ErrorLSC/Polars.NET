@@ -7,6 +7,7 @@ using Kaminari.Inazuma;
 using Kaminari.Samidare;
 using Kaminari.Samidare.IR;
 using Kaminari.Sazanami.Arrow.Builders;
+using Kaminari.Sazanami.Arrow.Compute;
 using Kaminari.Sazanami.Concurrency;
 using Kaminari.Sazanami.Data.Generated;
 using Kaminari.Sazanami.Marshalling;
@@ -362,7 +363,7 @@ public sealed partial class SqlCatalog : IDisposable
     }
 
     // The plan of a query, or that of the rows a statement would write or leave; nothing is changed by it.
-    private static string Explained(Kernel.SqlReading reading, SqlStatementText statement)
+    private string Explained(Kernel.SqlReading reading, SqlStatementText statement)
     {
         if (statement.Query?.Value is not null && !statement.IsCopy) return new Query(SqlFrontend.Table(reading, statement)).Explain();
         if (statement.IsCopy) return Plan(SqlFrontend.Table(reading, statement), "Copy to files");
@@ -370,6 +371,14 @@ public sealed partial class SqlCatalog : IDisposable
         {
             Kernel.SqlChange merged = SqlFrontend.Merge(reading, statement, SqlFrontend.MergeSource(reading, statement));
             return Plan(merged.Rows.Value, "Merge into " + merged.Name);
+        }
+        if (SqlFrontend.TryUpdate(reading, statement)?.Value is { } update)
+        {
+            // (Of every batch: which have a row that is taken is known once the first step was run.)
+            HeldRows rowsOf = RowsOf(update.Name)!;
+            using RowMarks none = new(rowsOf.Starts);
+            using HeldRows marked = Marked(rowsOf, none, [.. Enumerable.Range(0, rowsOf.Batches)]);
+            return Plan(SqlFrontend.Changed(update, marked.Table).Rows.Value, "Update " + update.Name) + "\n" + Plan(update.Taken, "The rows it takes");
         }
         if (SqlFrontend.Change(reading, statement)?.Value is not { } change) return "Nothing is done: there is one of this name";
         string does = (change.Appends, change.Counted) switch

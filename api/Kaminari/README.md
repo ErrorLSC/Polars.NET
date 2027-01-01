@@ -238,7 +238,7 @@ record Sale(string Region, decimal Amount, DateOnly Day, bool Paid);
                     filtered as it is read: day >= DATE '2026-06-01'
   ```
 
-  * `EXPLAIN` before `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `COPY` and `CREATE TABLE ... AS` shows how their rows are worked out, and changes nothing. (`MERGE` reads its source once, before the plan shown, which has it where it is used.) There is no `EXPLAIN ANALYZE`.
+  * `EXPLAIN` before `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `COPY` and `CREATE TABLE ... AS` shows how their rows are worked out, and changes nothing. (`MERGE` reads its source once, before the plan shown, which has it where it is used; `UPDATE ... WHERE` has two plans, the second run first: it finds the rows, and the first then writes again only the parts of the table that have one.) There is no `EXPLAIN ANALYZE`.
   * `Count()`, `Sum(..)` and the like run where they are written: explain the query before them.
   * Columns of one name that are read side by side are told apart by their tables (`shops.id`), or by a number where those do not do it: `city#1`, `city#2`, first given on a line `Names: city#1 = city`.
   * It is for people to read; another version may write it otherwise.

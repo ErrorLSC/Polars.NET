@@ -24,6 +24,7 @@ between Arrow types or a size estimate of your own.
 | A row's index into its dictionary, any integer index type | `ArrowDictionaries.Index` |
 | The bytes rows hold / the memory batches keep alive | `ArrowSizes.LogicalBytes` / `ArrowSizes.RetainedBytes` |
 | A row index column (Int64), and numbers a step apart of any integer type (`SeriesOf`) | `RowNumbers` (`Range`, `Selected`, `Runs`, `Shifted`, `Shift`) |
+| Rows of several batches marked by their numbers, as a boolean column of each batch that has one | `RowMarks` |
 | The fields of a schema picked by name, in that order | `ArrowProjection.Select` |
 | A field below a struct column, down a path of names (a filter's argument) | `ArrowProjection.Below` |
 | A batch's first rows, without copying | `ArrowBatches.Head` |
