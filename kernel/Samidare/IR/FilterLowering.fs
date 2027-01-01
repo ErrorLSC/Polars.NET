@@ -186,7 +186,8 @@ module internal FilterLowering =
         | :? Date64Type
         | :? Time64Type
         | :? TimestampType
-        | :? DurationType -> Some(i128 Int64.MinValue, i128 Int64.MaxValue)
+        | :? DurationType
+        | :? Decimal64Type -> Some(i128 Int64.MinValue, i128 Int64.MaxValue)
         | :? UInt64Type -> Some(Int128.Zero, Int128.op_Implicit UInt64.MaxValue)
         | :? Decimal128Type -> Some(Int128.MinValue, Int128.MaxValue)
         | :? BooleanType -> Some(Int128.Zero, Int128.One)
@@ -335,7 +336,7 @@ module internal FilterLowering =
     /// infinity beyond its range).
     let private castLowers (source: IArrowType) (target: IArrowType) (strict: bool) : bool =
         (match source, target with
-         | (:? Decimal128Type), (:? Decimal128Type) -> FilterShapes.castKeepsValues source target
+         | (:? Decimal128Type | :? Decimal64Type), (:? Decimal128Type | :? Decimal64Type) -> FilterShapes.castKeepsValues source target
          | _ -> ValueTypes.Same(source, target) || isLayout source target)
         || ValueTypes.IsArithmetic source
            && ValueTypes.IsArithmetic target
@@ -456,11 +457,14 @@ module internal FilterLowering =
         | _ -> None
 
     /// The type two typed values of different types are compared in, holding every value of both: the narrowest
-    /// integer type holding both integer types (none for Int64 against UInt64), Float64 for Float32 against Float64.
+    /// integer type holding both integer types (none for Int64 against UInt64), Float64 for Float32 against Float64,
+    /// decimals of 128 bits for two of one scale and two widths.
     let private commonType (a: IArrowType) (b: IArrowType) : IArrowType option =
-        if ValueTypes.Same(a, b) then
-            Some a
-        else
+        match a, b with
+        | _ when ValueTypes.Same(a, b) -> Some a
+        | (:? Decimal64Type as d), (:? Decimal128Type as t)
+        | (:? Decimal128Type as t), (:? Decimal64Type as d) when d.Scale = t.Scale -> Some(Decimal128Type(38, t.Scale))
+        | _ ->
             [ Int8Type.Default :> IArrowType; UInt8Type.Default; Int16Type.Default; UInt16Type.Default; Int32Type.Default; UInt32Type.Default
               Int64Type.Default; UInt64Type.Default; FloatType.Default; DoubleType.Default ]
             |> List.tryFind (fun c -> FilterShapes.castKeepsValues a c && FilterShapes.castKeepsValues b c)
@@ -471,10 +475,30 @@ module internal FilterLowering =
         let binary (t: IArrowType) = t :? BinaryType || t :? BinaryViewType || (t :? FixedSizeBinaryType && ValueTypes.IsBytes t)
         stringy a && stringy b || binary a && binary b
 
+    /// The places of a decimal type of 64 or 128 bits.
+    let private decimalScale (t: IArrowType) : int voption =
+        match t with
+        | :? Decimal64Type as d -> ValueSome d.Scale
+        | :? Decimal128Type as d -> ValueSome d.Scale
+        | _ -> ValueNone
+
     /// `left op right` over computed values (CompareOp; `nullsEqual` with Eq), or None.
     let private compareValues (columns: Columns) (schema: Schema) (c: CompareOp) (nullsEqual: bool) (left: ScalarExpr) (right: ScalarExpr) : FilterNode option =
         let node (l: ValueNode) (r: ValueNode) = FilterNode.CompareValues(l, c, r, nullsEqual) :> FilterNode
+        let decimals =
+            match leaf schema left, leaf schema right with
+            | Some l, Some r when (decimalScale l.Values).IsSome && decimalScale l.Values = decimalScale r.Values -> Some(l, r)
+            | _ -> None
         match typing schema left, typing schema right with
+        // Two columns of decimals of one scale, whatever number of digits they are cast to, as they are stored.
+        | _ when decimals.IsSome ->
+            let l, r = decimals.Value
+            commonType l.Values r.Values
+            |> Option.map (fun t ->
+                let side (column: Leaf) =
+                    let own = ValueNode.Column(columns.Index column) :> ValueNode
+                    if ValueTypes.Same(column.Values, t) then own else ValueNode.Cast(own, t) :> ValueNode
+                node (side l) (side r))
         | Typing.Of a, Typing.Of b when (a :? BooleanType && b :? BooleanType) || ValueTypes.IsBytes a && ValueTypes.IsBytes b ->
             // Booleans and bytes: column with column.
             if (a :? BooleanType) || bytesAlike a b then

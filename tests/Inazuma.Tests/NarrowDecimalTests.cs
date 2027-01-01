@@ -145,4 +145,75 @@ public sealed class NarrowDecimalTests : IDisposable
         Assert.Equal(["decimal128:-0.05/2 decimal128:2.56/2"], Rows(table, "SELECT min(a), max(a) FROM t"));
         Assert.Equal(["decimal128:0.01/2 decimal128:2.56/2", "decimal128:-0.05/2 decimal128:0.03/2"], Rows(table, "SELECT a, b FROM t WHERE a < b"));
     }
+
+    // a of 7 digits and b of 18 with the greatest and the least they hold, c at another scale, k in no order, n the rows; nulls in a and b.
+    private static RecordBatch Money()
+    {
+        const int Count = 300;
+        long most = 9_999_999, all = 999_999_999_999_999_999;
+        long[] a = [.. Enumerable.Range(0, Count).Select(i => i switch { 7 => most, 8 => -most, _ => (i * 37 % 101 - 50) * 25 })], b = [.. Enumerable.Range(0, Count).Select(i => i % 10 == 0 ? all : i % 10 == 1 ? -all : i * 1001L - 7000)];
+        long[] c = [.. Enumerable.Range(0, Count).Select(static i => (i * 13 % 60 - 20) * 5L)];
+        long[] n = [.. Enumerable.Range(0, Count).Select(static i => (long)i)], k = [.. n.Select(static i => i * 7 % 5)];
+        Schema schema = new([new Field("a", new Decimal128Type(7, 2), true), new Field("b", new Decimal128Type(18, 2), true), new Field("c", new Decimal128Type(9, 3), false), new Field("k", Int64Type.Default, false), new Field("n", Int64Type.Default, false)], null);
+        return new(schema, [Nulled(schema.FieldsList[0].DataType, a, 9), Nulled(schema.FieldsList[1].DataType, b, 7), ArrowArrayFactory.BuildArray(Column(schema.FieldsList[2].DataType, c)), Of(k), Of(n)], Count);
+
+        static IArrowArray Of(long[] values) => ArrowArrayFactory.BuildArray(new(Int64Type.Default, values.Length, 0, 0, [ArrowBuffer.Empty, new ArrowBuffer((byte[])[.. MemoryMarshal.AsBytes<long>(values)])]));
+
+        static IArrowArray Nulled(IArrowType type, long[] values, int every)
+        {
+            byte[] valid = new byte[(values.Length + 7) / 8];
+            for (int i = 0; i < values.Length; i++) valid[i >> 3] |= (byte)(i % every != 4 ? 1 << (i & 7) : 0);
+            return ArrowArrayFactory.BuildArray(new(type, values.Length, values.Length - valid.Sum(static v => int.PopCount(v)), 0, [new ArrowBuffer(valid), .. Column(type, values).Buffers[1..]]));
+        }
+    }
+
+    /// <summary>Decimals a file gives in 64 bits: every result is that of a table that has them in 128, where they are computed on, and where they meet others.</summary>
+    [Theory]
+    [InlineData("SELECT n, a, b FROM t WHERE a > 1.5")]
+    [InlineData("SELECT n FROM t WHERE a > -3.125 AND a <= 99999.99 AND b < 9999999999999999.99")] // more places than the column; its greatest
+    [InlineData("SELECT n, a FROM t WHERE a < 100000000000000000000")] // beyond 64 bits
+    [InlineData("SELECT n FROM t WHERE a = 2.505 OR b IN (-9999999999999999.99, 0.125, 11.08) OR a IS NULL")]
+    [InlineData("SELECT n FROM t WHERE a < b AND a <> c")]
+    [InlineData("SELECT n, a FROM t WHERE a < b")] // a in 128 bits beside b in 64
+    [InlineData("SELECT n FROM t WHERE coalesce(a, 0) > 2.5 AND n % 2 = 0")]
+    [InlineData("SELECT sum(a), sum(b), count(a), min(a), max(b), avg(a), avg(b), count(DISTINCT a), count(DISTINCT b), sum(a + b) FROM t")]
+    [InlineData("SELECT k, sum(a), sum(b), sum(c), count(b), min(b), max(a), avg(b), count(DISTINCT a) FROM t GROUP BY k")]
+    [InlineData("SELECT k, sum(CASE WHEN n % 3 = 0 THEN a END), sum(CASE WHEN n % 3 = 1 THEN b ELSE 0 END), sum(coalesce(a, 0)), sum(CASE WHEN a > 0 THEN a ELSE c END) FROM t GROUP BY k")]
+    [InlineData("SELECT sum(CASE WHEN k = 1 THEN a ELSE 0 END), sum(CASE WHEN k = 2 THEN a ELSE 0 END), sum(CASE WHEN k = 3 THEN b ELSE 0 END), max(CASE WHEN k = 3 THEN a END) FROM t")]
+    [InlineData("SELECT max(a) FROM t WHERE n < 0")]
+    [InlineData("SELECT x.n, y.a, y.b FROM t x JOIN t y ON x.a = y.c WHERE y.n < 90")] // a key of two scales; columns of the side built
+    [InlineData("SELECT x.k, sum(x.a), sum(y.b) FROM t x LEFT JOIN t y ON x.n = y.n + 200 GROUP BY x.k")]
+    [InlineData("SELECT v, count(*) FROM (SELECT a AS v FROM t UNION ALL SELECT c FROM t UNION ALL SELECT b FROM t) u GROUP BY v")]
+    [InlineData("SELECT sum(v) FROM (SELECT a AS v, n FROM t UNION ALL SELECT a, n + 1 FROM t) u WHERE n > 3")]
+    [InlineData("SELECT DISTINCT k, a FROM t")]
+    [InlineData("SELECT n, a, b FROM t ORDER BY a, n LIMIT 9")]
+    [InlineData("SELECT n, a, sum(a) OVER (PARTITION BY k ORDER BY n) FROM t WHERE n < 40")]
+    public void DecimalsOfAFileIn64BitsAreThoseOf128(string sql)
+    {
+        using RecordBatch rows = Money();
+        string path = Path.Combine(_directory, "money.parquet");
+        ParquetWriter.Write(path, rows.Schema, [rows], new ParquetWriteOptions { RowGroupRows = 100 });
+        IBatchSource files = new ParquetBatchSource("t", ParquetDataset.Open(path));
+        Assert.True(files is INarrowDecimals narrow && narrow.GivesNarrow(0) && narrow.GivesNarrow(1) && narrow.GivesNarrow(2));
+        string[] want = [.. Rows(new MemoryBatchSource("t", rows.Schema, [rows]), sql).Order(StringComparer.Ordinal)], got = [.. Rows(files, sql).Order(StringComparer.Ordinal)];
+        Assert.Equal(want, got);
+    }
+
+    /// <summary>Filters of a file's decimals never see them in 128 bits; where nobody asks for 64 the file is read in 128.</summary>
+    [Theory]
+    [InlineData("SELECT sum(t.k) FROM t JOIN t u ON t.n = u.n WHERE t.a > u.b", 0, 2)]
+    [InlineData("SELECT a, b FROM t", 0, 0)]
+    [InlineData("SELECT sum(n) FROM (SELECT * FROM t LIMIT 250) x WHERE a > b AND a > 2", 0, 2)]
+    public void DecimalsStayIn64BitsWhereNothingElseIsAsked(string sql, int widened, int narrow)
+    {
+        using RecordBatch rows = Money();
+        string path = Path.Combine(_directory, "stay.parquet");
+        ParquetWriter.Write(path, rows.Schema, [rows]);
+        Kaminari.Samidare.Sql.SqlCatalog catalog = new();
+        catalog.Register("t", new ParquetBatchSource("t", ParquetDataset.Open(path)));
+        var (plan, sources, _) = SqlFrontend.Plan(catalog, new MemoryBatchSourceTests.Backend(), sql);
+        Pipeline[] pipelines = [.. Kaminari.Inazuma.Binding.PlanBinder.Bind(plan, sources).Stages.SelectMany(static s => s.Pipelines)];
+        Assert.Equal(widened, pipelines.Sum(static p => p.Steps.Count(static s => s is WidenStep)));
+        Assert.Equal(narrow, pipelines.Where(static p => p.Source is not null).SelectMany(static p => p.Columns).Count(static c => c.Type is Decimal64Type));
+    }
 }

@@ -105,10 +105,11 @@ internal sealed partial class PlanBinder
         /// <summary>Whether it gives the rows of a stage as they are.</summary>
         public bool IsUntouched => Reads is not null && Expressions.Steps.Count == 0;
 
-        /// <summary>A register for the next column of what it reads.</summary>
+        /// <summary>A register for the next column of what it reads (that which holds it: <see cref="ExpressionBinder.Held"/>).</summary>
         public int Read(int register)
         {
-            Columns.Add(new(Columns.Count, "", Expressions.TypeOf(register), register));
+            int held = Expressions.Held(register);
+            Columns.Add(new(Columns.Count, "", Expressions.TypeOf(held), held));
             return register;
         }
 
@@ -137,7 +138,7 @@ internal sealed partial class PlanBinder
         /// <param name="probe">The join it ends in.</param>
         /// <param name="many">The lists or the cells it ends in.</param>
         public Pipeline Pipeline(int[] output, int reads, JoinProbe? probe, ManyEnd? many) => Execution.Pipeline.Pruned(new(Source, reads, Inputs.Length == 0, -1, [.. Columns], [.. Expressions.Steps], output,
-            [.. Expressions.Literals], Expressions.Registers, Expressions.Predicates, [.. Limits], Joins, Part, probe) { Filter = Filter, InOrder = InOrder, FromEnd = FromEnd, Many = many, Types = Expressions.Steps.Any(static s => s is JoinStep) ? [.. Enumerable.Range(0, Expressions.Registers).Select(Expressions.TypeOf)] : [] }, Expressions.StorageOf, Sink is not null);
+            [.. Expressions.Literals], Expressions.Registers, Expressions.Predicates, [.. Limits], Joins, Part, probe) { Filter = Filter, InOrder = InOrder, FromEnd = FromEnd, Many = many, Types = Expressions.Steps.Any(static s => s is JoinStep) ? [.. Enumerable.Range(0, Expressions.Registers).Select(Expressions.TypeOf)] : [] }, Expressions.StorageOf, Sink is not null, Expressions.HeldNarrow);
     }
 
     /// <summary>The rows of a plan node: the pipeline that gives them, and their columns there.</summary>
@@ -611,13 +612,13 @@ internal sealed partial class PlanBinder
         foreach (int register in Carried(rows))
         {
             int moved = to.Expressions.Column(rows.Expressions, register);
-            now.Add(register, read ? to.Read(moved) : moved);
+            now.Add(rows.Expressions.Named(register), read ? to.Read(moved) : moved);
         }
         return new(to, rows.Scope.With(now));
     }
 
-    /// <summary>The registers of the columns, each once.</summary>
-    private static int[] Carried(Bound rows) => [.. rows.Scope.Columns.Where(static c => c.Register != ExpressionBinder.None).Select(static c => c.Register).Distinct()];
+    /// <summary>The registers of the columns, each once: those that hold them (<see cref="ExpressionBinder.Held"/>), for nothing is computed of them here.</summary>
+    private static int[] Carried(Bound rows) => [.. rows.Scope.Columns.Where(static c => c.Register != ExpressionBinder.None).Select(c => rows.Expressions.Held(c.Register)).Distinct()];
 
     private static KeptColumn ColumnOf(Bound rows, int register) => new(register, ValueTypes.AsViews(rows.Expressions.TypeOf(register)));
 
@@ -647,8 +648,8 @@ internal sealed partial class PlanBinder
             foreach (SourceColumn column in columns)
             {
                 int register = another.Expressions.Column(first.Expressions, column.Register);
-                another.Columns.Add(column with { Register = register });
-                now.Add(column.Register, register);
+                another.Columns.Add(column with { Register = another.Expressions.Held(register) });
+                now.Add(first.Expressions.Named(column.Register), register);
             }
             return new(another, first.Scope.With(now));
         }
@@ -717,9 +718,16 @@ internal sealed partial class PlanBinder
                 columns.Add((field.Name, ExpressionBinder.None, parts[0].Scope.Columns[i].WhyNot ?? parts.Select((p, at) => at == 0 ? null : p.Scope.WhyNot(names[at])).FirstOrDefault(static why => why is not null)));
                 continue;
             }
+            IArrowType type = ValueTypes.ValueType(LogicalTypes.tryArrow(field.DataType).Value);
+            // Decimals that every side holds in 64 bits go on so.
+            if (type is Decimal128Type { Precision: <= 18 } wide && registers.All(r => r.Of.TypeOf(r.Of.Held(r.Register)) is Decimal64Type own && own.Scale == wide.Scale))
+            {
+                type = new Decimal64Type(wide.Precision, wide.Scale);
+                registers = [.. registers.Select(static r => (r.Of, r.Of.Held(r.Register)))];
+            }
             for (int p = 0; p < parts.Length; p++) given[p].Add(registers[p].Register);
             // Every side's digits: as many as any has.
-            columns.Add((field.Name, all.Read(all.Expressions.Column(registers, ValueTypes.ValueType(LogicalTypes.tryArrow(field.DataType).Value))), null));
+            columns.Add((field.Name, all.Read(all.Expressions.Column(registers, type)), null));
         }
         for (int p = 0; p < parts.Length; p++) parts[p].Draft.Given = [.. given[p]];
         return new(all, new(columns));
@@ -846,13 +854,13 @@ internal sealed partial class PlanBinder
         GroupKey[] groups = [.. keys.DistinctBy(static k => k.Register)];
         ExpressionBinder before = rows.Expressions;
         int[] same = [.. groups.Where(static k => k.Type is not (HalfFloatType or FloatType or DoubleType)).Select(static k => k.Register)];
-        int[] others = [.. Carried(rows).Except(same)];
+        int[] others = [.. Carried(rows).Where(r => !same.Contains(before.Named(r)))];
         Draft after = Follow(rows.Draft, new AggregateSink(groups, [.. others.Select(before.FirstOf)], inOrder));
         // The keys, then the values of the first rows: as the groups have them.
         int[] ofKeys = [.. groups.Select(k => after.Read(after.Expressions.Column(before, k.Register)))], ofFirst = [.. others.Select(r => after.Read(after.Expressions.Column(before, r)))];
         Dictionary<int, int> now = [];
         foreach (var (key, register) in groups.Zip(ofKeys)) now[key.Register] = register;
-        foreach (var (register, first) in others.Zip(ofFirst)) now[register] = first;
+        foreach (var (register, first) in others.Zip(ofFirst)) now[before.Named(register)] = first;
         return new(after, new([.. rows.Scope.Columns.Select(c => (c.Name, c.Register == ExpressionBinder.None ? c.Register : now[c.Register], c.WhyNot))]));
     }
 
@@ -902,7 +910,7 @@ internal sealed partial class PlanBinder
             foreach (string name in ScalarExprOps.collectColumns(part))
             {
                 int register = rows.Scope.Find(name);
-                if (register == ExpressionBinder.None || draft.Columns.Find(c => c.Register == register) is not { } column) return null;
+                if (register == ExpressionBinder.None || draft.Columns.Find(c => c.Register == draft.Expressions.Held(register)) is not { } column) return null;
                 names.Add(name, ScalarExpr.NewColumn(column.Name));
             }
             return ScalarExprOps.substitute(FuncConvert.FromFunc<string, FSharpOption<ScalarExpr>>(name => names[name]), part);
@@ -928,8 +936,11 @@ internal sealed partial class PlanBinder
             ? (f.Name, ExpressionBinder.None, $"Scan: the source '{source.Name}' has no column '{f.Name}'")
             : Column(f, "Scan", (name, type) =>
         {
+            int ordinal = ordinals[name];
+            // (In 64 bits where the source can and someone asks for them so: Pipeline.Widened.)
+            if (type is Decimal128Type { Precision: <= 18 } wide && source is INarrowDecimals narrow && narrow.GivesNarrow(ordinal)) type = new Decimal64Type(wide.Precision, wide.Scale);
             int register = draft.Expressions.Column(name, type);
-            draft.Columns.Add(new(ordinals[name], name, type, register));
+            draft.Columns.Add(new(ordinal, name, type, draft.Expressions.Held(register)));
             return register;
         }))]));
     }

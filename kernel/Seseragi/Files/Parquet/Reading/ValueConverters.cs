@@ -2,6 +2,7 @@ using System.Buffers.Binary;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Builders;
 using Kaminari.Sazanami.Arrow.TypeSystem;
@@ -71,6 +72,79 @@ internal readonly struct IntegerDecimal : IValueConverter<Int128>
             ReadOnlySpan<int> values = MemoryMarshal.Cast<byte, int>(plain[..(destination.Length * 4)]);
             for (int i = 0; i < values.Length; i++) destination[i] = bound.Checked(values[i]);
         }
+    }
+}
+
+/// <summary>DECIMAL of at most 18 digits in INT32 or INT64, to Decimal64.</summary>
+internal readonly struct IntegerDecimal64 : IValueConverter<long>
+{
+    public static int Width(LeafType type) => IntegerDecimal.Width(type);
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public static void Convert(ReadOnlySpan<byte> plain, Span<long> destination, LeafType type)
+    {
+        // Written first and looked at together: of those beyond the digits, if any, the first is then looked for.
+        long beyond = 0, offset = PowersOfTen.Longs[type.Precision] - 1;
+        Vector256<long> offsets = Vector256.Create(offset), seen = default;
+        Vector256<ulong> span = Vector256.Create(2 * (ulong)offset);
+        ref long target = ref MemoryMarshal.GetReference(destination);
+        int i = 0, n = destination.Length;
+        if (type.Kind == ValueKind.DecimalFromInt64)
+        {
+            ReadOnlySpan<long> values = MemoryMarshal.Cast<byte, long>(plain[..(n * 8)]);
+            ref long from = ref MemoryMarshal.GetReference(values);
+            for (; i <= n - 4; i += 4)
+            {
+                Vector256<long> v = Vector256.LoadUnsafe(ref from, (nuint)i);
+                seen |= Vector256.GreaterThan((v + offsets).AsUInt64(), span).AsInt64();
+                v.StoreUnsafe(ref target, (nuint)i);
+            }
+            for (; i < n; i++) beyond |= Put(values[i], destination, i);
+        }
+        else
+        {
+            ReadOnlySpan<int> values = MemoryMarshal.Cast<byte, int>(plain[..(n * 4)]);
+            ref int from = ref MemoryMarshal.GetReference(values);
+            for (; i <= n - 4; i += 4)
+            {
+                Vector256<long> v = Vector256.WidenLower(Vector128.LoadUnsafe(ref from, (nuint)i).ToVector256Unsafe());
+                seen |= Vector256.GreaterThan((v + offsets).AsUInt64(), span).AsInt64();
+                v.StoreUnsafe(ref target, (nuint)i);
+            }
+            for (; i < n; i++) beyond |= Put(values[i], destination, i);
+        }
+        if (beyond == 0 && seen == default) return;
+        Decimals.LongBound bound = new(type);
+        foreach (long value in destination) bound.Checked(value);
+
+        long Put(long value, Span<long> destination, int i)
+        {
+            destination[i] = value;
+            return (ulong)(value + offset) > 2 * (ulong)offset ? 1 : 0;
+        }
+    }
+}
+
+/// <summary>DECIMAL of at most 18 digits in a FIXED_LEN_BYTE_ARRAY, to Decimal64: as <see cref="FixedBytesDecimal128"/> reads it.</summary>
+internal readonly struct FixedBytesDecimal64 : IValueConverter<long>
+{
+    public static int Width(LeafType type) => type.TypeLength;
+
+    public static void Convert(ReadOnlySpan<byte> plain, Span<long> destination, LeafType type)
+    {
+        int width = type.TypeLength, n = destination.Length;
+        plain = plain[..(n * width)];
+        int i = 0;
+        if (width <= 8)
+        {
+            ref byte start = ref MemoryMarshal.GetReference(plain);
+            Decimals.LongBound bound = new(type);
+            int shift = 64 - 8 * width;
+            // The values a load of 8 bytes stays inside the page for.
+            int loads = plain.Length < 8 ? 0 : Math.Min(n, (plain.Length - 8) / width + 1);
+            for (; i < loads; i++) destination[i] = bound.Checked((long)BinaryPrimitives.ReverseEndianness(Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref start, i * width))) >> shift);
+        }
+        for (; i < n; i++) destination[i] = Decimals.ToInt64(plain.Slice(i * width, width), type);
     }
 }
 
@@ -230,10 +304,10 @@ internal static class Decimals
 
         /// <summary><paramref name="value"/>, if it lies strictly between -10^precision and 10^precision.</summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public Int128 Checked(long value) => (ulong)(value + _offset) <= _span ? value : Refuse(value);
+        public long Checked(long value) => (ulong)(value + _offset) <= _span ? value : Refuse(value);
 
         [MethodImpl(MethodImplOptions.NoInlining)]
-        private Int128 Refuse(long value) => throw TooWide(value.ToString(System.Globalization.CultureInfo.InvariantCulture), _type);
+        private long Refuse(long value) => throw TooWide(value.ToString(System.Globalization.CultureInfo.InvariantCulture), _type);
     }
 
     /// <summary>Big-endian two's complement (any length) to Int128, checked against the precision.</summary>
@@ -245,6 +319,9 @@ internal static class Decimals
         if (value >= bound || value <= -bound) throw TooWide(value.ToString(System.Globalization.CultureInfo.InvariantCulture), type);
         return value;
     }
+
+    /// <summary>The same of a column of at most 18 digits, whose values 64 bits hold.</summary>
+    public static long ToInt64(ReadOnlySpan<byte> bigEndian, LeafType type) => (long)ToInt128(bigEndian, type);
 
     /// <summary>Big-endian two's complement to a 256-bit little-endian value, checked against the precision (nothing allocated but for an error).</summary>
     public static Int256Bits ToInt256(ReadOnlySpan<byte> bigEndian, LeafType type) =>

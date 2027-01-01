@@ -11,7 +11,7 @@ namespace Kaminari.Inazuma;
 /// </summary>
 /// <param name="table">The table.</param>
 /// <param name="order">The columns its rows are sorted by, the first key first.</param>
-internal sealed class OrderedBatchSource(IBatchSource table, FSharpList<ColumnOrder> order) : IBatchSource, ISourceStatistics, IColumnStatisticsSource, ISourceOrdering
+internal sealed class OrderedBatchSource(IBatchSource table, FSharpList<ColumnOrder> order) : INarrowDecimals, ISourceStatistics, IColumnStatisticsSource, ISourceOrdering
 {
     public FSharpList<ColumnOrder> RowOrder => order;
 
@@ -32,6 +32,8 @@ internal sealed class OrderedBatchSource(IBatchSource table, FSharpList<ColumnOr
     public bool Filters(ScalarExpr filter) => table.Filters(filter);
 
     public bool ReadsFields => table.ReadsFields;
+
+    public bool GivesNarrow(int column) => table is INarrowDecimals narrow && narrow.GivesNarrow(column);
 
     public bool ReadsFromEnd => table.ReadsFromEnd;
 

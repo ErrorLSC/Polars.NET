@@ -51,7 +51,7 @@ internal sealed partial class ExpressionBinder
     private static int IntegerDigits(IArrowType type) => type is IntegerType integer ? ArrowWidening.Digits(integer) : 0;
 
     /// <summary>The digits of a decimal type, which its values may all have, or 0 for another type.</summary>
-    private static int OwnDigits(IArrowType type) => type is Decimal128Type decimals ? decimals.Precision : 0;
+    private static int OwnDigits(IArrowType type) => type switch { Decimal128Type wide => wide.Precision, Decimal64Type narrow => narrow.Precision, _ => 0 };
 
     /// <summary>The types decimal arithmetic takes: integers, and decimals with places (a negative scale has no kernel).</summary>
     private static bool IsExact(IArrowType? type) => type is Decimal128Type { Scale: >= 0 } or IntegerType;

@@ -462,7 +462,9 @@ internal static class ValueCompiler
                 IArrowType source = TypeOf(c.Operand, columns) ?? throw new ArgumentException("A cast scalar is to be computed before (folded).");
                 ValueStep operand = Compile(c.Operand, columns, source);
                 if (ValueTypes.Same(source, c.Type)) return operand;
-                if (!ValueTypes.IsArithmetic(source) || !ValueTypes.IsArithmetic(c.Type) || ValueTypes.IsFloating(source) && !ValueTypes.IsFloating(c.Type))
+                // (Decimals of 64 bits are numbers of 128 with the same places.)
+                bool widens = source is Decimal64Type held && c.Type is Decimal128Type wide && held.Scale == wide.Scale;
+                if (!widens && (!ValueTypes.IsArithmetic(source) || !ValueTypes.IsArithmetic(c.Type) || ValueTypes.IsFloating(source) && !ValueTypes.IsFloating(c.Type)))
                     throw new ArgumentException($"No cast from {source.Name} to {c.Type.Name} values.");
                 return ValueTypes.Visit<CastSourceFactory, ValueStep>(source, new(operand, c.Type));
             }

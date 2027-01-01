@@ -69,6 +69,16 @@ internal interface IBatchSource : ILogicalTableSource
     string? ValueName => null;
 }
 
+/// <summary>A table that can give decimals of 128 bits in 64, where a read asks for them so (<see cref="SourceRead.NarrowDecimals"/>).</summary>
+internal interface INarrowDecimals : IBatchSource
+{
+    /// <summary>
+    /// Whether it gives the column of this ordinal, one of decimals of at most 18 digits, as Arrow's decimals of 64 bits too, with the digits and the places its schema says, at no
+    /// more cost than in 128. A value with more digits than that fails the read either way.
+    /// </summary>
+    bool GivesNarrow(int column);
+}
+
 /// <summary>What a table makes of the order its rows are declared to come in (a file's footer, or its caller, says so).</summary>
 internal enum DeclaredOrder
 {
@@ -134,6 +144,12 @@ internal sealed record SourceRead(IReadOnlyList<int> Columns, ScalarExpr? Filter
     /// each entry once. Null: none.
     /// </summary>
     public bool[]? Dictionaries { get; init; }
+
+    /// <summary>
+    /// For each of <see cref="Columns"/> whether its decimals are given in 64 bits; asked only of a source that says it can (<see cref="INarrowDecimals.GivesNarrow"/>). Its
+    /// filter and its tests are of the column as the schema has it all the same. Null: none.
+    /// </summary>
+    public bool[]? NarrowDecimals { get; init; }
 
     /// <summary>
     /// Whether the rows are asked for from the last to the first, of all batches and in each: <see cref="MostRows"/> are then the last ones.

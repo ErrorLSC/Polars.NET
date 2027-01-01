@@ -3,6 +3,9 @@ using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Builders;
 using Kaminari.Sazanami.Buffers;
+using Kaminari.Samidare.IR;
+using Kaminari.Seseragi.Files;
+using Kaminari.Seseragi.Files.IO;
 using Kaminari.Seseragi.Files.Parquet;
 using Kaminari.Seseragi.Files.Parquet.Reading;
 using Kaminari.Seseragi.Files.Parquet.Schema;
@@ -50,6 +53,10 @@ public class ParquetDecimalTests
     {
         var values = new Int128[count];
         FixedBytesDecimal128.Convert(plain, values, type);
+        if (type.Precision > 18) return values;
+        var narrow = new long[count];
+        FixedBytesDecimal64.Convert(plain, narrow, type);
+        Assert.Equal(values, narrow.Select(static v => (Int128)v));
         return values;
     }
 
@@ -194,15 +201,32 @@ public class ParquetDecimalTests
         long largest = precision <= 18 ? Math.Min((long)BigInteger.Pow(10, precision) - 1, limit) : limit;
         long[] values = [largest, -largest, 0, 7 % (largest + 1)];
         Assert.Equal(values.Select(v => (Int128)v), Read(values));
+        if (precision <= 18) Assert.Equal([.. values, .. values, largest], Narrow([.. values, .. values, largest]));
         if (largest < limit)
         {
             string message = Assert.Throws<ParquetFormatException>(() => Read([1, -(largest + 1)])).Message;
             Assert.Contains($"value {-(largest + 1)} (unscaled) has more digits than the column's precision {precision}", message);
+            // In 64 bits the same, wherever it is among the four looked at together and those behind them.
+            for (int at = 0; precision <= 18 && at < 6; at++)
+            {
+                long[] one = [1, 2, 3, 4, 5, 6];
+                one[at] = largest + 1;
+                Assert.Equal(message.Replace($"{-(largest + 1)}", $"{largest + 1}"), Assert.Throws<ParquetFormatException>(() => Narrow(one)).Message);
+            }
+        }
+
+        byte[] Plain(long[] longs) => [.. longs.SelectMany(v => wide ? BitConverter.GetBytes(v) : BitConverter.GetBytes((int)v))];
+
+        long[] Narrow(long[] longs)
+        {
+            var destination = new long[longs.Length];
+            IntegerDecimal64.Convert(Plain(longs), destination, type);
+            return destination;
         }
 
         Int128[] Read(long[] longs)
         {
-            byte[] plain = [.. longs.SelectMany(v => wide ? BitConverter.GetBytes(v) : BitConverter.GetBytes((int)v))];
+            byte[] plain = Plain(longs);
             var destination = new Int128[longs.Length];
             IntegerDecimal.Convert(plain, destination, type);
             return destination;
@@ -236,5 +260,74 @@ public class ParquetDecimalTests
             }
         }
         Assert.Equal(values, read);
+    }
+
+    [Fact]
+    public void A_file_whose_digits_the_dataset_has_no_room_for_is_refused_in_the_same_words()
+    {
+        var store = new MemoryFileStore();
+        var leaf = new ParquetLeaf("d", Repetition.Optional, PhysicalType.Int64, Annotation: Annotation.Decimal, Precision: 12, Scale: 2);
+        store.Add("0.parquet", MinimalParquetWriter.Write([leaf], [new Dictionary<string, object?> { ["d"] = 1L }]));
+        ParquetDataset dataset = ParquetDataset.Open([new ParquetDatasetFile("0.parquet")], new ParquetDatasetOptions { Store = store, Schema = new([new Field("d", new Decimal128Type(7, 2), true)], null) });
+        string[] said = [.. ((string[]?[])[null, ["d"]]).Select(narrow =>
+        {
+            using var reader = dataset.OpenReader(new ParquetReadOptions { NarrowDecimals = narrow });
+            return Assert.Throws<ParquetFormatException>(() => reader.ReadBatches().ToList()).Message;
+        })];
+        Assert.Contains("decimal128(7, 2)", said[0]);
+        Assert.Equal(said[0], said[1]);
+    }
+
+    /// <summary>
+    /// A column asked for in 64 bits (<see cref="ParquetReadOptions.NarrowDecimals"/>) over files that store it in INT32, INT64, fixed and variable bytes, some with fewer digits than the
+    /// dataset gives it: the values, nulls and rows kept by filters are those of 128 bits.
+    /// </summary>
+    [Theory]
+    [InlineData(null, false)]
+    [InlineData("-3.5", false)]
+    [InlineData("0.015", false)] // between two values
+    [InlineData("100000000000000000000", false)] // beyond 64 bits
+    [InlineData("-3.5", true)] // the column filtered by alone
+    public void Files_of_every_storage_read_in_64_bits_as_in_128(string? above, bool onlyFiltered)
+    {
+        (PhysicalType Physical, int Precision, int Width)[] stored = [(PhysicalType.Int32, 7, 0), (PhysicalType.Int64, 18, 0), (PhysicalType.FixedLenByteArray, 7, 4), (PhysicalType.FixedLenByteArray, 18, 9), (PhysicalType.ByteArray, 12, 0)];
+        List<ParquetDatasetFile> files = [];
+        var store = new MemoryFileStore();
+        foreach (var (f, (physical, precision, width)) in stored.Index())
+        {
+            long most = (long)BigInteger.Pow(10, precision) - 1;
+            long?[] values = [most, -most, null, 0, 1, 2, -349, -350, -351, .. Enumerable.Range(0, 91).Select(i => i % 5 == 0 ? (long?)null : 7L * i - 300)];
+            var leaf = new ParquetLeaf("d", Repetition.Optional, physical, Annotation: Annotation.Decimal, Precision: precision, Scale: 2, TypeLength: width);
+            var number = new ParquetLeaf("n", Repetition.Required, PhysicalType.Int64);
+            byte[] file = MinimalParquetWriter.Write([number, leaf], [.. values.Select((v, i) => (IReadOnlyDictionary<string, object?>)new Dictionary<string, object?>
+            {
+                ["n"] = (long)i,
+                ["d"] = v is not { } x ? null : physical switch { PhysicalType.Int32 => (object)(int)x, PhysicalType.Int64 => x, _ => BigEndian(x, width == 0 ? 7 : width) },
+            })]);
+            store.Add($"{f}.parquet", file);
+            files.Add(new($"{f}.parquet"));
+        }
+        ParquetDataset dataset = ParquetDataset.Open(files, new ParquetDatasetOptions { Store = store, Schema = new([new Field("n", Int64Type.Default, true), new Field("d", new Decimal128Type(18, 2), true)], null) });
+        ScalarExpr? filter = above is null ? null : ScalarExpr.NewBinary(BinaryOp.Gt, ScalarExpr.NewColumn("d"),
+            ScalarExpr.NewLiteral(LiteralValue.NewDecimal(decimal.Parse(above, System.Globalization.CultureInfo.InvariantCulture))));
+        List<string> wide = Read(false), narrow = Read(true);
+        Assert.Equal(wide, narrow);
+        Assert.Equal(above == "100000000000000000000", wide.Count == 0);
+
+        List<string> Read(bool isNarrow)
+        {
+            using var reader = dataset.OpenReader(new ParquetReadOptions { Columns = onlyFiltered ? ["n"] : ["n", "d"], Filter = filter, FilterRows = true, NarrowDecimals = isNarrow ? ["d"] : null });
+            Assert.True(reader.FiltersExactly);
+            if (!onlyFiltered) Assert.IsType(isNarrow ? typeof(Decimal64Type) : typeof(Decimal128Type), reader.Schema.GetFieldByName("d").DataType);
+            List<string> rows = [];
+            foreach (RecordBatch batch in reader.ReadBatches())
+            {
+                using (batch)
+                {
+                    for (int i = 0; i < batch.Length; i++) rows.Add($"{((Int64Array)batch.Column(0)).GetValue(i)} {(onlyFiltered ? "" : $"{batch.Column(1) switch { Decimal64Array d => d.GetValue(i), Decimal128Array d => d.GetValue(i), _ => throw new NotSupportedException() }:F2}")}");
+                }
+            }
+            return rows;
+        }
     }
 }

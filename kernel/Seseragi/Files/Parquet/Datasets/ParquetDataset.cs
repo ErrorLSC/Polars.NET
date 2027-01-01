@@ -98,7 +98,7 @@ public sealed class ParquetDataset : IDisposable, IAsyncDisposable
     /// <exception cref="ParquetFormatException">A file's schema is damaged, or (united) no type holds a column's types in two files.</exception>
     internal Apache.Arrow.Schema ColumnsFor(ParquetReadOptions options)
     {
-        Apache.Arrow.Schema columns = ColumnsOf(options);
+        Apache.Arrow.Schema columns = ArrowMapping.Narrowed(ColumnsOf(options), options.NarrowDecimals);
         return Options.UnifyDictionaries ? DictionaryUnifier.Unified(columns) : columns;
     }
 

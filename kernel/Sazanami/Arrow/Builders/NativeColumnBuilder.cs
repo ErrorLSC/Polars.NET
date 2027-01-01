@@ -281,6 +281,7 @@ internal abstract unsafe class NativeColumnBuilder(IArrowType type) : IDisposabl
         HalfFloatType => new NativeFixedWidthBuilder<Half>(type),
         FloatType => new NativeFixedWidthBuilder<float>(type),
         DoubleType => new NativeFixedWidthBuilder<double>(type),
+        Decimal64Type => new NativeFixedWidthBuilder<long>(type),
         Decimal128Type => new NativeFixedWidthBuilder<Int128>(type),
         Decimal256Type => new NativeFixedWidthBuilder<Int256Bits>(type),
         IntervalType { Unit: IntervalUnit.MonthDayNanosecond } => new NativeFixedWidthBuilder<MonthDayNanos>(type),

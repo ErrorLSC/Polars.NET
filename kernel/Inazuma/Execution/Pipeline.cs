@@ -1,6 +1,7 @@
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Samidare.IR;
+using Kaminari.Sazanami.Arrow.TypeSystem;
 using Kaminari.Sazanami.Arrow.Builders;
 using Kaminari.Sazanami.Blocks;
 
@@ -320,13 +321,40 @@ internal sealed record Pipeline(
     public IEnumerable<int> Needs => Steps.OfType<JoinStep>().Where(static s => s.NeedsMatch).Select(static s => s.Table).Concat(Probe is { KeepsUnmatched: false } ? [Probe.Table] : []);
 
     /// <summary>
+    /// The pipeline with a step that fills each register of decimals of 128 bits that someone reads, by what it is named (the key in <paramref name="narrow"/>), from the one of 64 bits
+    /// it is held in, before the first step that reads it. Where no one reads the latter a source gives the column in 128 bits: it is then no cheaper to come by in 64.
+    /// </summary>
+    private static Pipeline Widened(Pipeline whole, IReadOnlyDictionary<int, int> narrow)
+    {
+        HashSet<int> live = [.. whole.Output, .. whole.Probe?.Reads ?? [], .. whole.Many?.Reads ?? []];
+        List<Step> steps = [];
+        foreach (Step step in whole.Steps.Reverse())
+        {
+            if (step.Writes >= 0 && !live.Remove(step.Writes)) continue;
+            live.UnionWith(step.Reads);
+            steps.Add(step);
+        }
+        steps.Reverse();
+        SourceColumn[] columns = [.. whole.Columns];
+        foreach (int named in live.Where(narrow.ContainsKey).Order())
+        {
+            int held = narrow[named], at = System.Array.FindIndex(columns, c => c.Register == held);
+            if (whole.Source is not null && !live.Contains(held) && at >= 0) columns[at] = columns[at] with { Register = named, Type = ArrowTypes.WithWideDecimals(columns[at].Type) };
+            else steps.Insert(steps.FindIndex(s => s.Reads.Contains(named)) is >= 0 and var first ? first : steps.Count, new WidenStep(named, held));
+        }
+        return whole with { Steps = [.. steps], Columns = columns };
+    }
+
+    /// <summary>
     /// The pipeline without what the result does not need: steps whose register no one reads, source columns no step
     /// reads; and with each filter and limit told what comes after it. <paramref name="storageOf"/> says how a register's
-    /// values are stored; <paramref name="gathers"/>, whether a <see cref="StageSink"/> takes the rows (all of them compacted).
+    /// values are stored; <paramref name="gathers"/>, whether a <see cref="StageSink"/> takes the rows (all of them compacted); <paramref name="narrow"/>, by the registers that name
+    /// columns of decimals those that hold them in 64 bits (<see cref="Widened"/>).
     /// </summary>
-    public static Pipeline Pruned(Pipeline whole, Func<int, StorageType> storageOf, bool gathers)
+    public static Pipeline Pruned(Pipeline whole, Func<int, StorageType> storageOf, bool gathers, IReadOnlyDictionary<int, int>? narrow = null)
     {
         whole = Entered(whole);
+        if (narrow is { Count: > 0 }) whole = Widened(whole, narrow);
         HashSet<int> live = [.. whole.Output, .. whole.Probe?.Reads ?? [], .. whole.Many?.Reads ?? []];
         List<Step> steps = [];
         NextUse next = NextUse.Result;

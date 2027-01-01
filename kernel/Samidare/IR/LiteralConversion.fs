@@ -208,6 +208,7 @@ module LiteralConversion =
         | :? UInt32Type -> Some ValueDomain.Integer
         | :? Int64Type
         | :? UInt64Type -> Some ValueDomain.WideInteger
+        | :? Decimal64Type as d -> Some(ValueDomain.Decimal d.Scale)
         | :? Decimal128Type as d -> Some(ValueDomain.Decimal d.Scale)
         | :? BooleanType -> Some ValueDomain.Boolean
         | :? Date32Type -> Some ValueDomain.Date

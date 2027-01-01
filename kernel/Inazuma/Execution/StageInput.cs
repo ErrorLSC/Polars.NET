@@ -368,6 +368,7 @@ internal sealed class StageInput(Stage stage, SharedRows?[] gathered, EngineOpti
                 MostRows = pipeline.MostRows - skipped,
                 MayEnd = options.MayEnd || stage.Route(_at).Any(p => stage.Pipelines[p].Counts),
                 FromEnd = pipeline.FromEnd,
+                NarrowDecimals = _given.Any(static c => c.Type is Decimal64Type) ? [.. _given.Select(static c => c.Type is Decimal64Type)] : null,
                 Dictionaries = ReadByFunctions(pipeline) is { Count: > 0 } kept && _given.Any(c => kept.Contains(c.Register)) ? [.. _given.Select(c => kept.Contains(c.Register))] : null,
                 Fields = _given.Any(static c => c.Fields is not null) ? [.. _given.Select(static c => c.Fields)] : null,
             });
@@ -416,7 +417,7 @@ internal sealed class StageInput(Stage stage, SharedRows?[] gathered, EngineOpti
                 if (type is not NullType && !ValueTypes.Same(type, columns[c].Type) && !(ValueTypes.IsBytes(type) && ValueTypes.IsBytes(columns[c].Type)))
                     throw new InvalidDataException($"The source '{pipeline.Source!.Name}' gave column '{columns[c].Name}' as {type.Name}, not {columns[c].Type.Name}.");
                 // Digits the type promises not to have would go unchecked.
-                if (type is Decimal128Type given && columns[c].Type is Decimal128Type declared && given.Precision > declared.Precision)
+                if (type is Decimal64Type or Decimal128Type && ArrowTypes.DecimalParameters(type) is var given && ArrowTypes.DecimalParameters(columns[c].Type) is var declared && given.Precision > declared.Precision)
                     throw new InvalidDataException($"The source '{pipeline.Source!.Name}' gave column '{columns[c].Name}' as Decimal({given.Precision}, {given.Scale}), not Decimal({declared.Precision}, {declared.Scale}).");
             }
             blocks.Open(batch, views: true);

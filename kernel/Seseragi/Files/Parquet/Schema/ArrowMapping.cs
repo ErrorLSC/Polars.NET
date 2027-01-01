@@ -95,6 +95,13 @@ internal sealed class ReadNode
     /// <summary>The first leaf: its levels define this node's slots.</summary>
     public ReadNode FirstLeaf => Kind == ReadKind.Leaf ? this : Children[0].FirstLeaf;
 
+    /// <summary>This leaf with values of another type.</summary>
+    public ReadNode As(Field field, LeafType leaf) => new()
+    {
+        Field = field, Kind = Kind, Leaf = Leaf, Node = Node, LeafType = leaf, SlotDef = SlotDef, SlotRep = SlotRep, NullDef = NullDef,
+        ElementDef = ElementDef, ElementRep = ElementRep, RejectNulls = RejectNulls, Extract = Extract,
+    };
+
     /// <summary>This node with another field and children (and, when given, another <see cref="RejectNulls"/>).</summary>
     public ReadNode With(Field field, ReadNode[] children, bool? rejectNulls = null) => new()
     {
@@ -136,6 +143,27 @@ internal static class ArrowMapping
         }
         return (new Apache.Arrow.Schema([.. columns.Select(c => c.Field)], null), columns);
     }
+
+    /// <summary>A mapping with the columns of decimals among <paramref name="names"/> in 64 bits (<see cref="ParquetReadOptions.NarrowDecimals"/>).</summary>
+    public static (Apache.Arrow.Schema Schema, ColumnMapping[] Columns) Narrowed((Apache.Arrow.Schema Schema, ColumnMapping[] Columns) mapped, IReadOnlyCollection<string>? names)
+    {
+        if (names is null || !mapped.Columns.Any(c => c.Leaf is not null && names.Contains(c.Field.Name) && Narrowed(c.Field.DataType) is not null)) return mapped;
+        ColumnMapping[] columns = [.. mapped.Columns.Select(c =>
+        {
+            if (c.Leaf is null || !names.Contains(c.Field.Name) || Narrowed(c.Field.DataType) is not { } type) return c;
+            Field field = ArrowFields.Retyped(c.Field, type);
+            LeafType leaf = c.Leaf with { ArrowType = type };
+            return c with { Field = field, Read = c.Read.As(field, leaf), Leaf = leaf };
+        })];
+        return (new Apache.Arrow.Schema([.. columns.Select(static c => c.Field)], mapped.Schema.Metadata), columns);
+    }
+
+    /// <summary>A schema with the decimals among <paramref name="names"/> in 64 bits, as <see cref="Narrowed(ValueTuple{Apache.Arrow.Schema, ColumnMapping[]}, IReadOnlyCollection{string})"/> reads them.</summary>
+    public static Apache.Arrow.Schema Narrowed(Apache.Arrow.Schema schema, IReadOnlyCollection<string>? names) => names is null ? schema
+        : new([.. schema.FieldsList.Select(f => names.Contains(f.Name) && Narrowed(f.DataType) is { } type ? ArrowFields.Retyped(f, type) : f)], schema.Metadata);
+
+    /// <summary>A decimal type of 128 bits in 64, where its digits fit; null for any other type.</summary>
+    public static Decimal64Type? Narrowed(IArrowType type) => type is Decimal128Type { Precision: <= 18 } d ? new(d.Precision, d.Scale) : null;
 
     /// <summary>
     /// The Arrow schema stored by the writer, or null (absent or unreadable: it only refines the mapping). The message is

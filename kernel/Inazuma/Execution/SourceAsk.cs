@@ -42,6 +42,8 @@ internal static class SourceAsk
             {
                 foreach (Step step in at.Steps)
                 {
+                    // (A column named in another width than the source is to give it in: a test is asked of it as it is named.)
+                    if (step is WidenStep widened && known.TryGetValue(widened.Source, out SourceColumn? narrow)) known[widened.Writes] = narrow with { Register = widened.Writes, Type = ArrowTypes.WithWideDecimals(narrow.Type) };
                     // A limit takes the first of all rows; whatever else keeps rows by those it saw may keep others of fewer.
                     if (step is SelectingStep and not FilterStep and not JoinStep) return;
                     if (step is JoinStep { NeedsMatch: true } join) Add(join.Table, join.Keys);

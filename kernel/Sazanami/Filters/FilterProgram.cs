@@ -39,7 +39,7 @@ internal sealed unsafe class FilterProgram
     /// </summary>
     public bool TakesDictionaries(int column)
     {
-        if ((uint)column >= (uint)Columns.Count || ValueType(Columns[column].Type) is not Decimal128Type and var type && !IsBytes(type)) return false;
+        if ((uint)column >= (uint)Columns.Count || ValueType(Columns[column].Type) is not (Decimal64Type or Decimal128Type) and var type && !IsBytes(type)) return false;
         return Plain(_root);
 
         bool Plain(Step step) => step switch

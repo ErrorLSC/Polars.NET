@@ -282,7 +282,7 @@ internal static class StorageTypes
         UInt16Type => StorageType.UInt16,
         Int32Type or Date32Type or Time32Type => StorageType.Int32,
         UInt32Type => StorageType.UInt32,
-        Int64Type or Date64Type or Time64Type or TimestampType or DurationType => StorageType.Int64,
+        Int64Type or Date64Type or Time64Type or TimestampType or DurationType or Decimal64Type => StorageType.Int64,
         UInt64Type => StorageType.UInt64,
         Decimal128Type => StorageType.Int128,
         HalfFloatType => StorageType.Float16,

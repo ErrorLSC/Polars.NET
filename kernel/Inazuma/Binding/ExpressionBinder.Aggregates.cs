@@ -215,14 +215,14 @@ internal sealed partial class ExpressionBinder
     public Aggregate FirstOf(int register) => new(AggKind.First, register, TypeOf(register), _registers[register].Digits, TypeOf(register), Shown(Name(register)));
 
     /// <summary>A register for what an aggregate of the stage before gives.</summary>
-    public int Column(Aggregate aggregate) => Add(aggregate.Type, Meaning.Of(aggregate.Shown), null,
+    public int Column(Aggregate aggregate) => AddColumn(aggregate.Type, Meaning.Of(aggregate.Shown),
         aggregate.Kind.IsSum || aggregate.Kind.IsSumOrNull ? Math.Min(DecimalMath.MaxDigits, aggregate.Digits + SumDigits) : aggregate.Digits);
 
-    /// <summary>A register for the values of a register of the stage before.</summary>
+    /// <summary>A register for the values of a register of the stage before, as that one has them: of a column held in 64 bits, where they go on so (<see cref="Held"/>), the one that names it.</summary>
     public int Column(ExpressionBinder before, int register)
     {
         Register r = before._registers[register];
-        return Add(r.Type, r.Meaning, null, r.Digits);
+        return AddColumn(r.Type, r.Meaning, r.Digits);
     }
 
     /// <summary>The same for a column that comes from several pipelines, as <paramref name="type"/>, which holds the values of all.</summary>
@@ -230,6 +230,6 @@ internal sealed partial class ExpressionBinder
     {
         int digits = 0;
         foreach (var (of, register) in parts) digits = Math.Max(digits, of._registers[register].Digits);
-        return Add(type, parts[0].Of._registers[parts[0].Register].Meaning, null, digits);
+        return AddColumn(type, parts[0].Of._registers[parts[0].Register].Meaning, digits);
     }
 }

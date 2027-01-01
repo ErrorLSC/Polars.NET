@@ -63,6 +63,17 @@ internal sealed class ParquetBatchSource(string name, ParquetDataset dataset, De
 
     public override bool ReadsFields => true;
 
+    /// <summary>
+    /// Every file's reader gives its own so, however the file stores them. (Not where a value may be another than a file's own, or is compared
+    /// with others as the reader goes: a partition's, a default's, a row's left out by its key, those of an order that is checked.)
+    /// </summary>
+    protected override bool ReadsNarrow(string name) =>
+        !_mixes.Value && !(dataset.Partitions?.IndexOf(name) >= 0)
+        && !(ChecksOrder && dataset.CheckedOrder.Any(key => key.Path[0] == name));
+
+    // Whether files leave rows out by keys, or have values of their own for columns they lack.
+    private readonly Lazy<bool> _mixes = new(() => dataset.Options.Defaults is not null || dataset.Files.Any(static f => f.Exclude is not null || f.Defaults is not null));
+
     public override bool ReadsFromEnd => true;
 
     public override long? ExactRows => _statistics.ExactRows;
@@ -86,6 +97,7 @@ internal sealed class ParquetBatchSource(string name, ParquetDataset dataset, De
             RowIndexColumn = numbers is not null && asked.Columns.Contains(numbers) ? numbers : null,
             ColumnPaths = asked.Paths,
             Filter = asked.Filter,
+            NarrowDecimals = asked.NarrowDecimals,
             FilterRows = asked.Filter is not null || asked.Tests.Count > 0,
             RowTests = asked.Tests,
             MaxDegreeOfParallelism = read.Threads,

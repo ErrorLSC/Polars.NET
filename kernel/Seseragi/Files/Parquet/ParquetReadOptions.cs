@@ -191,6 +191,12 @@ public sealed record ParquetReadOptions
     internal IReadOnlyList<string>? KeepDictionaries { get; init; }
 
     /// <summary>
+    /// Top-level columns of decimals of at most 18 digits that are read as Arrow's decimals of 64 bits, for who computes with those; a column that is none
+    /// is read as it is. Null: none.
+    /// </summary>
+    internal IReadOnlyCollection<string>? NarrowDecimals { get; init; }
+
+    /// <summary>
     /// Whether long strings and binaries read as views may stay in the pages they were decompressed to, which the batches then share (on by default; off to compare against, in tests).
     /// </summary>
     internal bool SharePages { get; init; } = true;

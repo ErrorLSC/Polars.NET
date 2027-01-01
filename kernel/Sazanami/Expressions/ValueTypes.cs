@@ -60,12 +60,12 @@ internal static class ValueTypes
 
     /// <summary>Whether <paramref name="type"/> is stored as fixed-width numbers (see <see cref="Visit{TVisitor, TResult}"/>).</summary>
     public static bool IsNumeric(IArrowType type) => ValueType(type) is Int8Type or UInt8Type or Int16Type or UInt16Type or Int32Type or Date32Type or Time32Type
-        or UInt32Type or Int64Type or Date64Type or Time64Type or TimestampType or DurationType or UInt64Type or Decimal128Type or HalfFloatType or FloatType or DoubleType;
+        or UInt32Type or Int64Type or Date64Type or Time64Type or TimestampType or DurationType or UInt64Type or Decimal64Type or Decimal128Type or HalfFloatType or FloatType or DoubleType;
 
     /// <summary>
     /// Calls <paramref name="visitor"/> with the type the values of <paramref name="type"/> (a dictionary's values) are
     /// stored as: integers as themselves, dates, times, timestamps and durations as their 32- or 64-bit counts,
-    /// Decimal128 as its unscaled <see cref="Int128"/>, floating values as themselves.
+    /// decimals of 64 and 128 bits as their unscaled <see cref="long"/> and <see cref="Int128"/>, floating values as themselves.
     /// </summary>
     /// <exception cref="ArgumentException">The type is not stored as fixed-width numbers.</exception>
     public static TResult Visit<TVisitor, TResult>(IArrowType type, TVisitor visitor) where TVisitor : INumericVisitor<TResult> => ValueType(type) switch
@@ -76,7 +76,7 @@ internal static class ValueTypes
         UInt16Type => visitor.Visit<ushort>(false),
         Int32Type or Date32Type or Time32Type => visitor.Visit<int>(false),
         UInt32Type => visitor.Visit<uint>(false),
-        Int64Type or Date64Type or Time64Type or TimestampType or DurationType => visitor.Visit<long>(false),
+        Int64Type or Date64Type or Time64Type or TimestampType or DurationType or Decimal64Type => visitor.Visit<long>(false),
         UInt64Type => visitor.Visit<ulong>(false),
         Decimal128Type => visitor.Visit<Int128>(false),
         HalfFloatType => visitor.Visit<Half>(true),

@@ -154,11 +154,11 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
         IRowTest? ahead = tests.FirstOrDefault(static t => t.ComesFirst);
         if (tests.Length > 0 && ahead is null && _columns.All(c => c.IsFlat && (Filtered(c.Field.Name) || tests.Any(t => t.Columns.Contains(c.Field.Name)))))
             tests = _columns.All(c => Filtered(c.Field.Name)) ? [] : [.. tests.Where(t => t.Columns.All(Filtered))];
-        // The comparisons of decimals (16 bytes a value, decoded and compared) behind the filter's other parts, for the rows those keep.
+        // The comparisons of decimals (checked as they are decoded, in 128 bits twice as wide as other numbers) behind the filter's other parts, for the rows those keep.
         // Not where chunks are fetched: a pass of reads more is a round trip more.
         if (program is not null && !_fetch && Split(options.Filter!, all, HasEntries) is (var first, var decimals)) (program, tests) = (first, [decimals, .. tests]);
         // The filter's strings and decimals behind a test of a column that costs less and leaves out nearly every row.
-        if (program is not null && !_fetch && ahead is not null && !ahead.Columns.Any(Filtered) && program.Columns.Any(c => ValueTypes.IsBytes(c.Type) || c.Type is Decimal128Type && all.Any(a => a.Field.Name == c.Path[0] && !HasEntries(a))) && program.Columns.All(p => p.Path.Length == 1 && all.Any(a => a.IsFlat && a.Field.Name == p.Path[0])))
+        if (program is not null && !_fetch && ahead is not null && !ahead.Columns.Any(Filtered) && program.Columns.Any(c => ValueTypes.IsBytes(c.Type) || c.Type is Decimal64Type or Decimal128Type && all.Any(a => a.Field.Name == c.Path[0] && !HasEntries(a))) && program.Columns.All(p => p.Path.Length == 1 && all.Any(a => a.IsFlat && a.Field.Name == p.Path[0])))
             (program, tests) = (Everything(ahead), [ahead, new ProgramTest(program), .. tests.Where(t => t != ahead)]);
         // The same of the other tests, where there is no filter.
         else if (program is null && !_fetch && rowGroups.Length > 0 && ahead is not null && tests.Any(t => !t.Columns.All(ahead.Columns.Contains)))
@@ -201,7 +201,7 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
         ILookup<bool, ScalarExpr> parts = FilterShapes.conjuncts(filter).ToLookup(part =>
         {
             ColumnMapping[] read = [.. ScalarExprOps.collectColumns(part).Select(name => System.Array.Find(all, a => a.Field.Name == name)).OfType<ColumnMapping>()];
-            return read.All(static c => c.IsFlat) && read.Any(c => c.Field.DataType is Decimal128Type && !hasEntries(c));
+            return read.All(static c => c.IsFlat) && read.Any(c => c.Field.DataType is Decimal64Type or Decimal128Type && !hasEntries(c));
         });
         // (The decimals first: most filters have none, and the rest may list many values, not to be lowered again for nothing.)
         return Lowered(parts[true]) is { } decimals && Lowered(parts[false]) is { } first ? (first, new ProgramTest(decimals)) : null;
@@ -1442,8 +1442,8 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
     private bool KeepsDictionary(int leaf, ColumnMetaData meta) => _kept.Contains(leaf) && DictionaryEncoded(meta)
         && (meta.EncodingStats is not { } pages || pages.All(static p => p.PageType == PageType.DictionaryPage || p.Encoding is ParquetEncoding.PlainDictionary or ParquetEncoding.RleDictionary));
 
-    /// <summary>Whether a leaf's values are decimals of 128 bits.</summary>
-    private static bool IsDecimal(LeafType type) => type.Kind is ValueKind.DecimalFromInt32 or ValueKind.DecimalFromInt64 or ValueKind.DecimalFromBytes && type.ArrowType is Decimal128Type;
+    /// <summary>Whether a leaf's values are decimals of 64 or 128 bits.</summary>
+    private static bool IsDecimal(LeafType type) => type.Kind is ValueKind.DecimalFromInt32 or ValueKind.DecimalFromInt64 or ValueKind.DecimalFromBytes && type.ArrowType is Decimal64Type or Decimal128Type;
 
     /// <summary>
     /// Whether a chunk of decimals has a dictionary page of few entries, as its bytes in the file tell: every batch takes them all. (Values of
@@ -1474,7 +1474,7 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
             // view per row for views, the long values' bytes shared.
             // (A wrapper over the array's own dictionary, never disposed here: the array owns its buffers.)
             IArrowArray dictionary = ArrowArrayFactory.BuildArray(array.Data.Dictionary);
-            using IArrowArray? converted = type is StringType or BinaryType or Decimal128Type ? null : new RelayoutConversion(type).Convert(dictionary);
+            using IArrowArray? converted = type is StringType or BinaryType or Decimal64Type or Decimal128Type ? null : new RelayoutConversion(type).Convert(dictionary);
             IArrowArray entries = converted ?? dictionary;
             using var rows = new NativeArray<int>(Math.Max(1, array.Length));
             ReadOnlySpan<int> indices = array.Data.Buffers[1].Span.CastTo<int>().Slice(array.Data.Offset, array.Length);

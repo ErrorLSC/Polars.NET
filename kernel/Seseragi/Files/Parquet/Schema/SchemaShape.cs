@@ -94,10 +94,13 @@ internal sealed class SchemaShape(SchemaElement[] elements, string? arrowSchema,
 
     /// <summary>
     /// The columns as a reader with <paramref name="options"/> maps them (the options that shape types: views,
-    /// binaries as strings, the INT96 unit), mapped once per shape of options.
+    /// binaries as strings, the INT96 unit), mapped once per shape of options; the decimals asked for in 64 bits are made
+    /// so of what was mapped.
     /// </summary>
     /// <exception cref="ParquetFormatException">The schema has a leaf of an unknown physical type.</exception>
-    public (Apache.Arrow.Schema Schema, ColumnMapping[] Columns) Mapping(ParquetReadOptions options)
+    public (Apache.Arrow.Schema Schema, ColumnMapping[] Columns) Mapping(ParquetReadOptions options) => ArrowMapping.Narrowed(Mapped(options), options.NarrowDecimals);
+
+    private (Apache.Arrow.Schema Schema, ColumnMapping[] Columns) Mapped(ParquetReadOptions options)
     {
         lock (_lock)
         {

@@ -88,6 +88,8 @@ module FilterShapes =
             match source, target with
             | (:? FloatType), (:? DoubleType) -> true
             | (:? Decimal128Type as s), (:? Decimal128Type as t) -> s.Scale = t.Scale && t.Precision >= s.Precision
+            | (:? Decimal64Type as s), (:? Decimal64Type as t) -> s.Scale = t.Scale && t.Precision >= s.Precision
+            | (:? Decimal64Type as s), (:? Decimal128Type as t) -> s.Scale = t.Scale && t.Precision >= s.Precision
             | _ ->
                 match integerWidth source.TypeId, integerWidth target.TypeId with
                 | Some(fromBits, fromSigned), Some(toBits, toSigned) ->

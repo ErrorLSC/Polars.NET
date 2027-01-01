@@ -91,6 +91,7 @@ internal sealed partial class ExpressionBinder(List<string> unsupported)
         first._registers.AddRange(_registers);
         first.Literals.AddRange(Literals);
         first.Steps.AddRange(Steps[..steps]);
+        foreach (var (named, held) in _held) (first._held[named], first._named[held]) = (held, named);
         Steps.RemoveRange(0, steps);
         return first;
     }
@@ -99,7 +100,7 @@ internal sealed partial class ExpressionBinder(List<string> unsupported)
     public StorageType StorageOf(int register) => _registers[register].Storage;
 
     /// <summary>A new register for a column of the source.</summary>
-    public int Column(string name, IArrowType type) => Add(type, ScalarExpr.NewColumn(name), null, OwnDigits(type));
+    public int Column(string name, IArrowType type) => AddColumn(type, new Meaning(ScalarExpr.NewColumn(name), _registers, _registers.Count), OwnDigits(type));
 
     /// <summary>The register of <paramref name="expression"/>, whose columns are those of <paramref name="scope"/>; <see cref="None"/> when it is not supported.</summary>
     public int Bind(ScalarExpr expression, Scope scope, string node) => InRegisters(expression, scope, node) is { } e ? Bind(e, node) : None;
@@ -277,6 +278,12 @@ internal sealed partial class ExpressionBinder(List<string> unsupported)
     private Lowered? Lower(ScalarExpr e)
     {
         if (DepthOf(e) > 2 * MostNested) return null;
+        // (A test reads decimals in the width they are held in: a comparison of two widths is one of the wider.)
+        return LogicalTypeOf(e).Equals(LogicalTypes.Boolean) && OverHeld(e) is { } held && LowerAs(held) is { } narrow ? narrow : LowerAs(e);
+    }
+
+    private Lowered? LowerAs(ScalarExpr e)
+    {
         LogicalSchema read = Schema(e);
         var schema = new Schema([.. read.Fields.Select(static f => new Field(f.Name, ((LogicalType.Arrow)f.DataType).arrowType, true))], null);
         // Only a boolean is a predicate: to the lowering of one, nulls of any type are the null outcome.
@@ -564,7 +571,7 @@ internal sealed partial class ExpressionBinder(List<string> unsupported)
 
     private int Add(IArrowType type, Meaning meaning, Guard? under, int digits)
     {
-        _registers.Add(new(type, meaning, under, type is Decimal128Type d ? Math.Clamp(digits, 1, d.Precision) : 0));
+        _registers.Add(new(type, meaning, under, OwnDigits(type) is > 0 and var most ? Math.Clamp(digits, 1, most) : 0));
         return _registers.Count - 1;
     }
 

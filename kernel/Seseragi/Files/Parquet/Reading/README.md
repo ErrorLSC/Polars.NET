@@ -19,8 +19,8 @@ and drives the decodes of one row group's columns, side by side or in slices of 
 | Only the rows a filter keeps appended | `LeafReader.Keep` (flat leaves whose `CanKeep` is true) |
 | A nested column put together from its leaves | `NestedAssembler.CreateBuilder`, then `Assemble` per batch |
 | One dictionary page loaded once for all the slices of a chunk | `SharedDictionary`, given to each slice's reader by `ReadsSlice` |
-| PLAIN fixed-width values converted to an Arrow type (checked) | an `IValueConverter<T>` (`SameBits`, `NarrowInt32`, `IntegerDecimal`, `FixedBytesDecimal128` / `256`, `Int96Timestamp`, `WideTimestamp`, `IntervalValue`) |
-| A big-endian two's complement decimal checked against its precision | `Decimals.ToInt128` / `ToInt256`, `Decimals.LongBound` for 64-bit values |
+| PLAIN fixed-width values converted to an Arrow type (checked) | an `IValueConverter<T>` (`SameBits`, `NarrowInt32`, `IntegerDecimal` / `IntegerDecimal64`, `FixedBytesDecimal64` / `128` / `256`, `Int96Timestamp`, `WideTimestamp`, `IntervalValue`) |
+| A big-endian two's complement decimal checked against its precision | `Decimals.ToInt64` / `ToInt128` / `ToInt256`, `Decimals.LongBound` for 64-bit values |
 | A VARIANT group's layout checked, its fields taken out, its values put back together | `VariantReads` (`Check`, `CheckArrow`, `Extractions`, `Finish`) |
 | The keys of a declared row order checked while reading | `SortingChecks.Plan`, then a `RowGroupOrderCheck` per row group |
 

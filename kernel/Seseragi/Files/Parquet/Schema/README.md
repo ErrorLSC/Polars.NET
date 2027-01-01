@@ -22,7 +22,7 @@ Everything here is internal; `ParquetFile.Schema` gives the result.
 converted type, else by the physical type alone (an annotation that does not fit is ignored, as the specification
 asks). `ValueKind` says how values reach the column: copied, narrowed with a range check, a decimal from integers or
 big-endian bytes, an INT96 or 12-byte timestamp, a half float, an interval, strings (checked as UTF-8) or bytes.
-Decimals take up to 76 digits (Decimal128 up to 38, Decimal256 above); a fixed-length decimal must fit its byte width.
+Decimals take up to 76 digits (Decimal128 up to 38, Decimal256 above; Decimal64 up to 18, for the columns an engine asks for so: `ArrowMapping.Narrowed`); a fixed-length decimal must fit its byte width.
 INT96 timestamps take the unit and zone the read options give (`Int96Unit`, `Int96Timezone`).
 
 ## Groups and levels

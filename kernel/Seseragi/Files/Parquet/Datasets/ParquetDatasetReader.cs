@@ -459,6 +459,14 @@ public sealed class ParquetDatasetReader : IDisposable, IAsyncDisposable, IDatas
             if (after) Interlocked.Increment(ref _filteredAfter);
             return new FilePlan(reader, converted, after, before);
         }
+        catch (ParquetFormatException) when (_options.NarrowDecimals is not null)
+        {
+            // What a file's column does not convert to is told by the type the dataset has, not by that of a read in 64 bits.
+            reader.Dispose();
+            using var wide = new ParquetDatasetReader(_dataset, _options with { NarrowDecimals = null });
+            wide.Plan(file, index, before, remaining).Dispose();
+            throw;
+        }
         catch
         {
             reader.Dispose();

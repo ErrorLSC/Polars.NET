@@ -255,7 +255,7 @@ internal sealed class RowGatherer : IDisposable
         // A buffer has at most 2^31 - 1 bytes, and is given in whole blocks of 64.
         MostRows = inPieces ? int.MaxValue : (int.MaxValue - 63) / columns.Select(static c => WidthOf(c.Type)).Append(1).Max();
 
-        static int WidthOf(IArrowType type) => type is FixedSizeBinaryType f and not Decimal128Type ? f.ByteWidth
+        static int WidthOf(IArrowType type) => type is FixedSizeBinaryType f and not (Decimal64Type or Decimal128Type) ? f.ByteWidth
             : StorageTypes.InBlocks(type) is var storage && StorageTypes.IsNested(storage) ? sizeof(long) // (a list's offsets; its items are counted where they are appended: BlockAppender says when a batch holds too many)
             : StorageTypes.Size(storage);
     }

@@ -700,6 +700,24 @@ internal sealed unsafe class IntegerCastStep(int target, DecimalOperand source, 
     };
 }
 
+/// <summary>Decimals of 64 bits as the same of 128.</summary>
+internal sealed class WidenStep(int target, int source) : Step
+{
+    /// <summary>The register of those of 64 bits.</summary>
+    public int Source => source;
+
+    public override IEnumerable<int> Reads => [source];
+
+    public override int Writes => target;
+
+    public override void Run(Worker worker)
+    {
+        ColumnBlock wide = DecimalBlocks.FromIntegers(worker.Registers[source], worker.Scratch);
+        wide.Bound = 0; // (that of 64 bits would say less than a look at them)
+        worker.Registers[target] = wide;
+    }
+}
+
 /// <summary>Conversions between decimals and other numbers that every value has.</summary>
 internal enum PlainConversion
 {

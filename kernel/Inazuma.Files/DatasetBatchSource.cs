@@ -28,13 +28,17 @@ internal readonly record struct TableColumn(string Name, string Column, IArrowTy
 /// <param name="Filter">The rows asked for; null for all.</param>
 /// <param name="Tests">Tests of the rows needed that the reader may apply too.</param>
 /// <param name="Read">The read as the engine asks for it: its threads, and how many rows from where.</param>
-internal sealed record DatasetRead(IReadOnlyList<string> Columns, IReadOnlyList<string[]>? Paths, ScalarExpr? Filter, IReadOnlyList<IRowTest> Tests, SourceRead Read);
+internal sealed record DatasetRead(IReadOnlyList<string> Columns, IReadOnlyList<string[]>? Paths, ScalarExpr? Filter, IReadOnlyList<IRowTest> Tests, SourceRead Read)
+{
+    /// <summary>The columns of decimals the reader reads in 64 bits: those asked for so, and those its filter alone reads. Only of a source that can (<see cref="INarrowDecimals"/>); null: none.</summary>
+    public IReadOnlyCollection<string>? NarrowDecimals { get; init; }
+}
 
 /// <summary>
 /// The files of a dataset as a table, whatever their format: a run reads the columns it needs, and of the rows those that pass the filters
 /// the format's reader applies itself. What a format's files say of themselves its own source adds.
 /// </summary>
-internal abstract class DatasetBatchSource : IBatchSource, ISourceDecoding
+internal abstract class DatasetBatchSource : INarrowDecimals, ISourceDecoding
 {
     private readonly Field[] _fields; // the table's columns, under its names
     private readonly TableColumn[] _columns;
@@ -97,11 +101,17 @@ internal abstract class DatasetBatchSource : IBatchSource, ISourceDecoding
         if (OfFiles(filter) is not { } renamed) return false;
         // A reader takes the numbers of a file's rows by themselves alone.
         if (_rowNumbers is { } numbers && ScalarExprOps.collectColumns(renamed) is { Count: > 1 } read && read.Contains(numbers)) return false;
-        using IDatasetBatchReader reader = OpenReader(new([], null, renamed, [], new SourceRead([])));
+        using IDatasetBatchReader reader = OpenReader(new([], null, renamed, [], new SourceRead([])) { NarrowDecimals = Narrow(renamed, [], []) });
         return reader.FiltersExactly;
     }
 
     public virtual bool ReadsFields => false;
+
+    // (One given in another type than the dataset's is converted to that anyway.)
+    public bool GivesNarrow(int column) => _conversions[column] is null && _held[column] is Decimal128Type { Precision: <= 18, Scale: >= 0 } && ReadsNarrow(_columns[column].Column);
+
+    /// <summary>Whether the format's reader reads the dataset's column <paramref name="name"/>, of decimals of at most 18 digits, in 64 bits (<see cref="DatasetRead.NarrowDecimals"/>).</summary>
+    protected virtual bool ReadsNarrow(string name) => false;
 
     public virtual bool ReadsFromEnd => false;
 
@@ -116,13 +126,15 @@ internal abstract class DatasetBatchSource : IBatchSource, ISourceDecoding
     public IBatchStream Open(SourceRead read)
     {
         string[] names = [.. read.Columns.Select(c => _columns[c].Column)];
+        ScalarExpr? files = read.Filter is null ? null : OfFiles(read.Filter) ?? throw new InvalidOperationException($"The files of the table '{Name}' are not read by the filter {read.Filter}.");
+        IReadOnlyCollection<string>? narrow = Narrow(files, names, read.NarrowDecimals ?? []);
         IDatasetBatchReader reader = OpenReader(new(
             // (A column of which some fields are read is named by their paths alone.)
             read.Fields is null ? names : [.. names.Where((_, c) => read.Fields[c] is null)],
             read.Fields is null ? null : [.. names.SelectMany((n, c) => read.Fields[c]?.Select(path => (string[])[n, .. path]) ?? [])],
-            read.Filter is { } filter ? OfFiles(filter) ?? throw new InvalidOperationException($"The files of the table '{Name}' are not read by the filter {filter}.") : null,
-            _renamed is null && _stored is null ? read.Tests : [.. read.Tests.Select(OfFiles)],
-            read));
+            files,
+            _renamed is null && _stored is null && narrow is null ? read.Tests : [.. read.Tests.Select(t => OfFiles(t, narrow))],
+            read) { NarrowDecimals = narrow });
         // The reader gives them in the files' order, and with them the file's path and the rows' numbers where it has those.
         int[] places = [.. names.Select(n => reader.Schema.GetFieldIndex(n))];
         Field[] fields = [.. places.Select((at, c) => read.Fields?[c] is null ? _fields[read.Columns[c]] : Named(reader.Schema.FieldsList[at], _fields[read.Columns[c]].Name))];
@@ -132,6 +144,7 @@ internal abstract class DatasetBatchSource : IBatchSource, ISourceDecoding
         for (int c = 0; c < fields.Length; c++)
         {
             conversions[c] = _conversions[read.Columns[c]];
+            if (read.NarrowDecimals?[c] == true) fields[c] = new(fields[c].Name, Narrowed(fields[c].DataType), fields[c].IsNullable, fields[c].Metadata);
             // A struct read by some of its fields is converted as what is read of it.
             if (read.Fields?[c] is null || conversions[c] is null) continue;
             IArrowType wide = ArrowTypes.WithWideDecimals(fields[c].DataType);
@@ -142,12 +155,26 @@ internal abstract class DatasetBatchSource : IBatchSource, ISourceDecoding
     }
 
     // The test as the reader asks it: of the dataset's columns, as the files hold them.
-    private FileTest OfFiles(IRowTest test)
+    private FileTest OfFiles(IRowTest test, IReadOnlyCollection<string>? narrow)
     {
         int[] places = [.. test.Columns.Select(c => System.Array.FindIndex(_columns, own => own.Name == c))];
-        return new(test, [.. places.Select(p => _columns[p].Column)], [.. places.Select((p, c) => _conversions[p] is null ? test.Types[c] : _held[p])],
-            places.Any(p => _conversions[p] is not null) ? [.. places.Select(p => _conversions[p])] : null);
+        ArrowConversion?[] conversions = [.. places.Select(p => narrow?.Contains(_columns[p].Column) == true ? ConversionOf(Narrowed(_held[p]), _held[p], _columns[p].Name) : _conversions[p])];
+        return new(test, [.. places.Select(p => _columns[p].Column)], [.. places.Select((p, c) => narrow?.Contains(_columns[p].Column) == true ? Narrowed(_held[p]) : _conversions[p] is null ? test.Types[c] : _held[p])],
+            conversions.Any(static c => c is not null) ? conversions : null);
     }
+
+    /// <summary>The dataset's columns read in 64 bits: of the columns <paramref name="names"/> those asked for so, and of a filter's those read for it alone.</summary>
+    private HashSet<string>? Narrow(ScalarExpr? filter, string[] names, bool[] asked)
+    {
+        HashSet<string> narrow = [.. names.Where((_, c) => c < asked.Length && asked[c])];
+        foreach (string column in filter is null ? (IEnumerable<string>)[] : ScalarExprOps.collectColumns(filter))
+        {
+            if (!names.Contains(column) && System.Array.FindIndex(_columns, c => c.Column == column) is >= 0 and var own && GivesNarrow(own)) narrow.Add(column);
+        }
+        return narrow.Count == 0 ? null : narrow;
+    }
+
+    private static Decimal64Type Narrowed(IArrowType type) => type is Decimal128Type { Precision: <= 18 } d ? new(d.Precision, d.Scale) : throw new ArgumentException($"{type.Name} values are not given in 64 bits.");
 
     // The filter as the reader takes it: over the dataset's columns, its values compared as the files hold them; null where the reader does not take it.
     private ScalarExpr? OfFiles(ScalarExpr filter) => _stored is null ? Renamed(filter) : StoredFilters.OfFiles(filter, _stored, HoldsAll) is { } taken ? Renamed(taken) : null;

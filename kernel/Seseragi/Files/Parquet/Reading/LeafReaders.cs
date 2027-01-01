@@ -35,15 +35,27 @@ internal static class LeafReaders
         ValueKind.Float => new FixedLeafReader<float, SameBits<float>>(pages, leaf, type, valueCount),
         ValueKind.Double => new FixedLeafReader<double, SameBits<double>>(pages, leaf, type, valueCount),
         ValueKind.Float16 => new FixedLeafReader<Half, SameBits<Half>>(pages, leaf, type, valueCount),
-        ValueKind.DecimalFromInt32 or ValueKind.DecimalFromInt64 when type.Dictionary => new DecimalDictionaryLeafReader<IntegerDecimal>(pages, leaf, type, valueCount),
-        ValueKind.DecimalFromBytes when type.Dictionary => new DecimalDictionaryLeafReader<FixedBytesDecimal128>(pages, leaf, type, valueCount),
-        ValueKind.DecimalFromInt32 or ValueKind.DecimalFromInt64 => new FixedLeafReader<Int128, IntegerDecimal>(pages, leaf, type, valueCount),
-        ValueKind.DecimalFromBytes when leaf.Element.Type == ParquetType.ByteArray => type.ArrowType is Decimal128Type
-            ? new ByteArrayDecimalLeafReader<Int128>(pages, leaf, type, valueCount, Decimals.ToInt128)
-            : new ByteArrayDecimalLeafReader<Int256Bits>(pages, leaf, type, valueCount, Decimals.ToInt256),
-        ValueKind.DecimalFromBytes => type.ArrowType is Decimal128Type
-            ? new FixedLeafReader<Int128, FixedBytesDecimal128>(pages, leaf, type, valueCount)
-            : new FixedLeafReader<Int256Bits, FixedBytesDecimal256>(pages, leaf, type, valueCount),
+        ValueKind.DecimalFromInt32 or ValueKind.DecimalFromInt64 when type.Dictionary => type.ArrowType is DictionaryType { ValueType: Decimal64Type }
+            ? new DecimalDictionaryLeafReader<long, IntegerDecimal64>(pages, leaf, type, valueCount)
+            : new DecimalDictionaryLeafReader<Int128, IntegerDecimal>(pages, leaf, type, valueCount),
+        ValueKind.DecimalFromBytes when type.Dictionary => type.ArrowType is DictionaryType { ValueType: Decimal64Type }
+            ? new DecimalDictionaryLeafReader<long, FixedBytesDecimal64>(pages, leaf, type, valueCount)
+            : new DecimalDictionaryLeafReader<Int128, FixedBytesDecimal128>(pages, leaf, type, valueCount),
+        ValueKind.DecimalFromInt32 or ValueKind.DecimalFromInt64 => type.ArrowType is Decimal64Type
+            ? new FixedLeafReader<long, IntegerDecimal64>(pages, leaf, type, valueCount)
+            : new FixedLeafReader<Int128, IntegerDecimal>(pages, leaf, type, valueCount),
+        ValueKind.DecimalFromBytes when leaf.Element.Type == ParquetType.ByteArray => type.ArrowType switch
+        {
+            Decimal64Type => new ByteArrayDecimalLeafReader<long>(pages, leaf, type, valueCount, Decimals.ToInt64),
+            Decimal128Type => new ByteArrayDecimalLeafReader<Int128>(pages, leaf, type, valueCount, Decimals.ToInt128),
+            _ => new ByteArrayDecimalLeafReader<Int256Bits>(pages, leaf, type, valueCount, Decimals.ToInt256),
+        },
+        ValueKind.DecimalFromBytes => type.ArrowType switch
+        {
+            Decimal64Type => new FixedLeafReader<long, FixedBytesDecimal64>(pages, leaf, type, valueCount),
+            Decimal128Type => new FixedLeafReader<Int128, FixedBytesDecimal128>(pages, leaf, type, valueCount),
+            _ => new FixedLeafReader<Int256Bits, FixedBytesDecimal256>(pages, leaf, type, valueCount),
+        },
         ValueKind.Int96Timestamp => new FixedLeafReader<long, Int96Timestamp>(pages, leaf, type, valueCount),
         ValueKind.FlbaTimestamp => new FixedLeafReader<long, WideTimestamp>(pages, leaf, type, valueCount),
         ValueKind.Interval => new FixedLeafReader<MonthDayNanos, IntervalValue>(pages, leaf, type, valueCount),
@@ -719,26 +731,26 @@ internal sealed class DictionaryOutputLeafReader(PageReader pages, SchemaNode le
 /// Decimals of a chunk with a small dictionary, output dictionary-encoded for a filter, which tests each entry once: a batch's dictionary is the
 /// chunk's whole, and behind it an entry per value of a page that is not dictionary-encoded.
 /// </summary>
-internal sealed class DecimalDictionaryLeafReader<TConvert>(PageReader pages, SchemaNode leaf, LeafType type, long valueCount)
-    : LeafReader(pages, leaf, type, valueCount) where TConvert : IValueConverter<Int128>
+internal sealed class DecimalDictionaryLeafReader<T, TConvert>(PageReader pages, SchemaNode leaf, LeafType type, long valueCount)
+    : LeafReader(pages, leaf, type, valueCount) where T : unmanaged where TConvert : IValueConverter<T>
 {
     private readonly NativeDictionaryBuilder _builder = new((DictionaryType)type.ArrowType);
-    private DictionaryValues<Int128>? _dictionary;
+    private DictionaryValues<T>? _dictionary;
     private int _entries;      // in the batch's dictionary
     private int _wholeAt = -1; // where the chunk's dictionary begins in it, once it is there
 
     public override NativeColumnBuilder Builder => _builder;
 
-    protected override DictionaryEntries LoadDictionary(ReadOnlySpan<byte> plain, int count) => FixedLeafReader<Int128, TConvert>.Load(plain, count, Type);
+    protected override DictionaryEntries LoadDictionary(ReadOnlySpan<byte> plain, int count) => FixedLeafReader<T, TConvert>.Load(plain, count, Type);
 
-    protected override void UseDictionary(DictionaryEntries? entries) => _dictionary = (DictionaryValues<Int128>)entries!;
+    protected override void UseDictionary(DictionaryEntries? entries) => _dictionary = (DictionaryValues<T>)entries!;
 
     protected override void OnBatchExported() => (_entries, _wholeAt) = (0, -1);
 
     protected override void AppendPlain(int rows, SlotMask mask, int valid, ReadOnlySpan<byte> values, ref int position)
     {
         int bytes = PlainBytes(valid, TConvert.Width(Type), values.Length - position);
-        TConvert.Convert(values.Slice(position, bytes), _builder.Decimals.AppendSlots(valid), Type);
+        TConvert.Convert(values.Slice(position, bytes), _builder.Decimals<T>().AppendSlots(valid), Type);
         position += bytes;
         _own.Reserve(valid);
         Span<int> own = _own.AsSpan(0, valid);
@@ -756,7 +768,7 @@ internal sealed class DecimalDictionaryLeafReader<TConvert>(PageReader pages, Sc
         if (_wholeAt < 0)
         {
             _wholeAt = _entries;
-            _dictionary!.Values.CopyTo(_builder.Decimals.AppendSlots(DictionaryCount));
+            _dictionary!.Values.CopyTo(_builder.Decimals<T>().AppendSlots(DictionaryCount));
             _entries += DictionaryCount;
         }
         AppendIndices(mask, indices, _wholeAt);
