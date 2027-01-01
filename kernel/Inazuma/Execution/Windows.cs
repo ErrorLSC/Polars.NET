@@ -319,7 +319,7 @@ internal sealed partial class WindowSink(KeptColumn[] columns, WindowOrder[] ord
             }
         }
 
-        /// <summary>The functions' columns by the group of each row; false where there are too many groups for a table of each thread's, null once no one wants them.</summary>
+        /// <summary>The functions' columns by the group of each row; false where there are too many groups for a table of each thread's, or no room for these, null once no one wants them.</summary>
         private bool? Grouped(WindowOrder order, List<(int At, WindowFunction Function)> functions)
         {
             AggregateSink aggregates = SinkOf(order, functions);
@@ -383,6 +383,10 @@ internal sealed partial class WindowSink(KeptColumn[] columns, WindowOrder[] ord
                 if (ids is not null) result.Hold(ids);
                 ids = null;
                 return true;
+            }
+            catch (MemoryLimitException) when (order.PartitionBy.Length > 0)
+            {
+                return false; // (each thread's table may hold most of the groups' values: with the rows of a group together they are there once)
             }
             finally
             {

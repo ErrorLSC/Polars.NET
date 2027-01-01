@@ -5,6 +5,8 @@ using Kaminari.Inazuma.Execution;
 using Kaminari.Samidare.IR;
 using Kaminari.Sazanami.Arrow.Spilling;
 using Kaminari.Sazanami.Blocks;
+using Kaminari.Sazanami.Buffers;
+using Kaminari.Sazanami.Grouping;
 using Microsoft.FSharp.Collections;
 using static Inazuma.Tests.PlanTests;
 using static Inazuma.Tests.WindowTests;
@@ -196,6 +198,74 @@ public sealed class SpillTests
         {
             for (int c = 0; c < 4; c++) Assert.Equal(Tables.Value(batch.Column(c), i), Tables.Value(whole.Column(c), i));
             Assert.Equal((Tables.Value(batch.Column(3), i), Tables.Value(batch.Column(0), i)), (Tables.Value(some.Column(0), i), Tables.Value(some.Column(1), i)));
+        }
+    }
+
+    /// <summary>Groups held as rows are more than the rows once each has its own: they are written before the tables made of them at the end find no room.</summary>
+    [Fact]
+    public unsafe void RowsThatAllBecomeGroups_AreWrittenBeforeTheyHaveNoRoom()
+    {
+        const int Count = 2_000_000;
+        using NativeByteBuffer memory = new(Count * sizeof(long));
+        for (int i = 0; i < Count; i++) ((long*)memory.Pointer)[i] = i;
+        Schema schema = new([new("n", Int64Type.Default, false)], null);
+        using RecordBatch numbers = new(schema, [new Int64Array(new ArrowBuffer(memory.Memory[..(Count * sizeof(long))]), ArrowBuffer.Empty, Count, 0, 0)], Count);
+        MemoryBatchSource source = new("numbers", schema, [numbers]);
+        SpillWatch watch = new();
+        LogicalPlan plan = AggregateTests.GroupBy(Scan(source.Schema), [("n", Col("n"))], [("c", AggregateTests.Agg(AggKind.Len, null))], inOrder: false);
+        CompiledQuery query = CompiledQuery.Create(plan, [SourceBinding.NewTable(source)], new(Threads: 4) { MemoryLimit = 256L << 20, Spills = watch });
+        long rows = 0, sum = 0;
+        using IBatchStream stream = query.Execute();
+        while (stream.ReadNextRecordBatch() is { } batch)
+        {
+            using (batch)
+            {
+                rows += batch.Length;
+                foreach (long n in ((Int64Array)batch.Column(0)).Values) sum += n;
+            }
+        }
+        Assert.Equal((Count, Count * (Count - 1L) / 2), (rows, sum));
+        Assert.InRange(watch.Grouped, 1, 1000);
+    }
+
+    /// <summary>Tables that have no room to be merged are as they were: the values of a group with most of them, which several threads were to share, are their groups' again, whichever partitions are asked for next.</summary>
+    [Fact]
+    public unsafe void TablesWithoutRoomToBeMerged_StayWhole()
+    {
+        const int Hot = 300_000, Keys = 2000, Step = 1000;
+        IArrowType int64 = Int64Type.Default;
+        AggregateSink sink = new([new GroupKey(0, int64, StorageType.Int64)], [new Aggregate(AggKind.Count, 1, int64, 0, UInt32Type.Default, Col("v")) { Distinct = true }], inOrder: false);
+        using BlockScratch scratch = new();
+        using NativeArray<long> keys = new(Step), values = new(Step);
+        // Key 0 has values 0 to 449999, half of the second table's in the first one too; key k has k % 5 + 1 of them, the same in both.
+        AggregateTable[] parts = [Filled(0), Filled(Hot / 2)];
+        using (NativeMemoryLedger.Limit(1)) Assert.Throws<MemoryLimitException>(() => AggregateTable.Merged(sink, parts, 4, new(), partitioned: true));
+        using AggregateTable table = new(sink);
+        for (int p = 0; p < KeyGroups.Partitions; p++)
+        {
+            foreach (AggregateTable part in parts) table.TakePart(part, p, p + 1);
+        }
+        foreach (AggregateTable part in parts) part.Dispose();
+        table.Settle(threads: 1);
+        long* key = (long*)table.Block(0, 0, table.Groups, scratch).Values;
+        uint* count = (uint*)table.Block(1, 0, table.Groups, scratch).Values;
+        for (int g = 0; g < table.Groups; g++) Assert.Equal(key[g] == 0 ? Hot * 3 / 2 : key[g] % 5 + 1, count[g]);
+        Assert.Equal(Keys, table.Groups);
+
+        AggregateTable Filled(int first)
+        {
+            AggregateTable made = new(sink);
+            for (int start = 0; start < Hot; start += Step) Add(static (_, _) => 0, static (i, from) => from + i, start, first);
+            for (int start = 0; start < 5 * Keys; start += Step) Add(static (i, _) => i / 5, static (i, _) => i % 5 % (i / 5 % 5 + 1), start, 0);
+            made.Partition();
+            return made;
+
+            void Add(Func<int, int, long> key, Func<int, int, long> value, int start, int from)
+            {
+                scratch.Reset();
+                for (int i = 0; i < Step; i++) (keys.At(i), values.At(i)) = (key(start + i, from), value(start + i, from));
+                made.Append([ColumnBlock.Flat(StorageType.Int64, keys.Pointer, null, Step), ColumnBlock.Flat(StorageType.Int64, values.Pointer, null, Step)], Step, scratch);
+            }
         }
     }
 }

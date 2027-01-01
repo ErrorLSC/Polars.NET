@@ -111,6 +111,7 @@ internal interface IPartialGathering : IGathering
     double ShareLeft(IReadOnlyList<IPartialGathering> parts, StopFlag stop) => 0;
 
     /// <summary>As <see cref="Combine"/>, but to be combined with others again: partitioned gatherings that have no row in common.</summary>
+    /// <exception cref="Kaminari.Sazanami.Buffers.MemoryLimitException">There is no room for that: <paramref name="parts"/> are as they were, and still the caller's.</exception>
     IReadOnlyList<IPartialGathering>? Condense(IReadOnlyList<IPartialGathering> parts, int threads, StopFlag stop) => throw new NotSupportedException();
 
     /// <summary>Takes over what <paramref name="other"/>, of the same sink, gathered: that one starts again.</summary>

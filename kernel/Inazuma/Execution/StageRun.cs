@@ -564,12 +564,28 @@ internal sealed class StageRun : IDisposable
         return bytes;
     }
 
-    private bool NoRoom(QueryMemory memory, long held) => _rowsAlone ? memory.IsFull(Volatile.Read(ref _rowBytes), MoreOfRows) : memory.IsFull(BytesOf(held), MoreOfGroups * _grouping!.Times);
+    private bool NoRoom(QueryMemory memory, long held) => _rowsAlone
+        ? memory.IsFull(Volatile.Read(ref _rowBytes), MoreOfRows)
+        : memory.IsFull(BytesOf(held), MoreOfGroups * _grouping!.Times) || held > 0 && memory.IsFull(held * IPartialGathering.BytesOfARow, (TablesOf(held) * _grouping.Times + (double)memory.Most / MarginShare / IPartialGathering.BytesOfARow) / held);
+
+    // What the tables made at the end of so much set aside hold, at most about: rows not grouped yet are held as less than the groups they may all become. Looked at in some partitions once that has no room.
+    private double TablesOf(long held)
+    {
+        Sample known = _known;
+        return known.Made + (double)Math.Max(0, held - known.Held) * PartitionedRows.RowsPerGroup;
+    }
+
+    private sealed record Sample(long Held, double Made);
+
+    private volatile Sample _known = new(0, 0); // what was set aside when that was last looked at, and what the tables of it would hold
+
+    /// <summary>The part of the memory left free by that estimate: with less of it, it would be made again for every few rows.</summary>
+    private const int MarginShare = 16;
 
     // What so many groups take: as many bytes as a row of a common size each, or half of all that came to be held since the run began, where that is more: groups of many states, or with long strings, take more.
-    private long BytesOf(long held) => Math.Max(held * IPartialGathering.BytesOfARow, (QueryMemory.Held() - _heldBefore) / 2);
+    private long BytesOf(long held) => Math.Max(held * IPartialGathering.BytesOfARow, (QueryMemory.Used() - _usedBefore) / 2);
 
-    private readonly long _heldBefore = QueryMemory.Held();
+    private readonly long _usedBefore = QueryMemory.Used();
 
     // There is no room for what is set aside and what is made of it: tables of the same groups become one where that helps, and else they are the last ones, and the rows set aside go to a file, and so
     // do all that come. The other threads go on meanwhile, as long as there is any room.
@@ -588,12 +604,15 @@ internal sealed class StageRun : IDisposable
             if (parts.Count == 0) return;
             if (!_rowsAlone)
             {
-                if (parts.Count > 1 && parts[0].ShareLeft(parts, _stop) <= MostLeft)
+                long before = parts.Sum(static p => p.Held), bytes = RowBytes(parts);
+                double left = parts[0].ShareLeft(parts, _stop);
+                _known = new(before, before * left);
+                if (!NoRoom(memory, Volatile.Read(ref _held))) return;
+                if (parts.Count > 1 && left <= MostLeft && Condensed(ref parts, memory) is var condensed and not false)
                 {
-                    long before = parts.Sum(static p => p.Held), bytes = RowBytes(parts);
-                    if (parts[0].Condense(parts, _options.Workers, _stop) is not { } condensed) return; // no one wants them
-                    parts = [.. condensed];
+                    if (condensed is null) return;
                     long after = parts.Sum(static p => p.Held);
+                    _known = new(after, after);
                     Volatile.Write(ref _mostHeld, after + Math.Max(_options.MostApart, after));
                     Interlocked.Add(ref _held, after - before);
                     Interlocked.Add(ref _rowBytes, -bytes);
@@ -607,6 +626,22 @@ internal sealed class StageRun : IDisposable
         {
             foreach (IPartialGathering part in parts) _full.Add(part);
             _merging.Exit();
+        }
+    }
+
+    // Makes one of what parts have of the same groups. Null: no one wants them; false: there is no room for that, and they are as they were (the threads that go on meanwhile keep some of it).
+    private bool? Condensed(ref List<IPartialGathering> parts, QueryMemory? memory)
+    {
+        using var limited = NativeMemoryLedger.Limit(memory is null ? NativeMemoryLedger.ThreadLimit : memory.Most + (memory.End - memory.Most) / 2);
+        try
+        {
+            if (parts[0].Condense(parts, _options.Workers, _stop) is not { } condensed) return null;
+            parts = [.. condensed];
+            return true;
+        }
+        catch (MemoryLimitException) when (memory is not null)
+        {
+            return false;
         }
     }
 
@@ -658,14 +693,22 @@ internal sealed class StageRun : IDisposable
             long before = parts.Sum(static p => p.Held), bytes = RowBytes(parts);
             // Where that would leave most of it the rows are merged at the end alone; looked at again when as much again has come, for there may be no end of new groups' rows
             // and one of the groups.
-            if (parts[0].ShareLeft(parts, _stop) > MostLeft)
+            double left = parts[0].ShareLeft(parts, _stop);
+            if (left > MostLeft)
             {
+                _known = new(before, before * left);
                 Volatile.Write(ref _mostHeld, 2 * before);
                 return;
             }
-            if (parts[0].Condense(parts, _options.Workers, _stop) is not { } condensed) return; // no one wants them
-            parts = [.. condensed];
+            switch (Condensed(ref parts, _memory))
+            {
+                case null: return;
+                case false:
+                    Volatile.Write(ref _mostHeld, 2 * before);
+                    return;
+            }
             long after = parts.Sum(static p => p.Held);
+            _known = new(after, after);
             // Next when as much again has come: each row is then merged a few times at most.
             Volatile.Write(ref _mostHeld, after + Math.Max(_options.MostApart, after));
             Interlocked.Add(ref _held, after - before);

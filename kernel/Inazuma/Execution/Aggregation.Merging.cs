@@ -222,6 +222,7 @@ internal sealed unsafe partial class AggregateTable
 
     /// <summary>A table for each range of partitions, with what the parts, partitioned all, have of it; those without groups are left out. The parts are disposed then. Null once <paramref name="stop"/> is set.
     /// The <paramref name="last"/> time nothing more is made of them but their rows.</summary>
+    /// <exception cref="MemoryLimitException">There is no room for them; the parts are as they were, and still the caller's.</exception>
     public static AggregateTable[]? Merged(AggregateSink sink, IReadOnlyList<IPartialGathering> parts, int threads, StopFlag stop, bool partitioned, bool last = false)
     {
         if (sink.Keys.Length == 0)
@@ -272,6 +273,17 @@ internal sealed unsafe partial class AggregateTable
             }
             if (stop.IsSet) return null;
             done = true;
+        }
+        catch (MemoryLimitException)
+        {
+            using (NativeMemoryLedger.Limit(0))
+            {
+                WorkGroup.For(0, parts.Count, threads, p =>
+                {
+                    if (parts[p] is AggregateTable table) foreach (Distincts distincts in table._distincts) distincts.Regroup();
+                });
+            }
+            throw;
         }
         finally
         {
@@ -359,11 +371,15 @@ internal sealed unsafe partial class AggregateTable
     /// <param name="maps">For each part the group that each of its groups is of the first table; null: no one asks.</param>
     public static AggregateTable[] Shared(AggregateSink sink, IReadOnlyList<(AggregateTable Table, int First, int End)> parts, int threads, NativeArray<int>[]? maps = null)
     {
-        WorkGroup.For(0, parts.Count, threads, p =>
+        // (Without a limit: a part is copied at a time, and one column of it put in order and another one not would be neither.)
+        using (NativeMemoryLedger.Limit(0))
         {
-            var (table, first, end) = parts[p];
-            foreach (Distincts distincts in table._distincts) distincts.ShareOut(first, end, threads);
-        });
+            WorkGroup.For(0, parts.Count, threads, p =>
+            {
+                var (table, first, end) = parts[p];
+                foreach (Distincts distincts in table._distincts) distincts.ShareOut(first, end, threads);
+            });
+        }
         var tables = new AggregateTable?[threads + 1];
         bool done = false;
         try

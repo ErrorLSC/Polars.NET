@@ -165,6 +165,7 @@ internal sealed class PartitionedRuns : IDisposable
     /// <summary>Writes the rows of <paramref name="pieces"/>, which stay the caller's, as one run. One thread's at a time.</summary>
     public void Write(IReadOnlyList<IPartitionedPiece> pieces, int threads)
     {
+        using var limited = NativeMemoryLedger.Limit(_memory.EndOfLots); // (what makes room is not to fail for want of it)
         long rows = pieces.Sum(static p => (long)p.Starts[^1]), bytes = pieces.Sum(static p => p.Bytes);
         if (rows == 0) return;
         long most = Math.Max(64, Math.Min(BatchBytes, Math.Max(1, _memory.Lot(1) / 4)) * rows / Math.Max(1, bytes)); // the rows of a batch
@@ -218,6 +219,7 @@ internal sealed class PartitionedRuns : IDisposable
     /// <summary>Writes the rows of <paramref name="pieces"/> by the partitions of the columns <paramref name="keysAt"/>, compared as <paramref name="types"/>; without any they are only read all together, as they came. The pieces are let go of as they are done with.</summary>
     public void Write(List<RecordBatch> pieces, int[] keysAt, IArrowType[] types, int threads)
     {
+        using var limited = NativeMemoryLedger.Limit(_memory.EndOfLots); // (what makes room is not to fail for want of it)
         var parts = new PartitionedBatch?[pieces.Count];
         try
         {

@@ -44,6 +44,9 @@ internal sealed class QueryMemory
     /// <summary>The bytes of data in memory at which the run is ended with an error of ours, before the system ends the process: most of what that may use, whatever the limit. What cannot be written to a file is held up to there.</summary>
     public long End { get; }
 
+    /// <summary>The same for what is known to be small beside it and gone soon, as what rows are written to a file with, or a lot of them read back: the run may hold all it may by then.</summary>
+    public long EndOfLots => End + End / 8;
+
     /// <summary>What a run with these options begins with; null: it writes no rows (a round of a recursion, whose rows are bounded otherwise: <see cref="EngineOptions.MostHeld"/>).</summary>
     public static QueryMemory? Of(EngineOptions options) => options.MostHeld > 0 || options.MemoryLimit < 0 ? null : new(options);
 
@@ -57,7 +60,10 @@ internal sealed class QueryMemory
     public SpillWatch? Watch { get; }
 
     /// <summary>What the process holds: its data, the memory kept for more of them, and the managed heap.</summary>
-    public static long Held() => NativeMemoryLedger.Bytes + NativeMemoryPool.RetainedBytes + GC.GetTotalMemory(forceFullCollection: false);
+    public static long Held() => Used() + NativeMemoryPool.RetainedBytes;
+
+    /// <summary>The same without the memory kept for more data.</summary>
+    public static long Used() => NativeMemoryLedger.Bytes + GC.GetTotalMemory(forceFullCollection: false);
 
     /// <summary>
     /// Whether rows of <paramref name="own"/> bytes, held for one purpose, are to be written now: what is made of them at the end takes <paramref name="more"/> times as much beside them, and there is no

@@ -170,6 +170,17 @@ internal sealed unsafe partial class AggregateTable
             _sealed = true;
         }
 
+        /// <summary>Puts the pairs back in the order of their groups after <see cref="ShareOut"/>, where they were in it.</summary>
+        public void Regroup()
+        {
+            if (!_sealed) return;
+            int groups = 0;
+            foreach (int group in _groupOf.AsSpan(0, Pairs)) groups = Math.Max(groups, group + 1);
+            using NativeArray<int> same = new(Math.Max(1, groups));
+            for (int g = 0; g < groups; g++) same.At(g) = g;
+            Seal(same.AsSpan(0, groups));
+        }
+
         public void Reserve(int count) => _counts.Reserve(count);
 
         /// <summary>The counts of a part, without its pairs.</summary>

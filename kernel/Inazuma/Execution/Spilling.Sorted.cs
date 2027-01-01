@@ -55,6 +55,7 @@ internal sealed class SortedRuns : IDisposable
     /// <summary>Sorts the rows of <paramref name="pieces"/>, its own from now on, which come behind those added before, and writes them.</summary>
     public void Add(List<RecordBatch> pieces, int threads)
     {
+        using var limited = NativeMemoryLedger.Limit(_memory.EndOfLots); // (what makes room is not to fail for want of it)
         long bytes = pieces.Sum(ArrowSizes.AboutBytes);
         if (_memory.Watch is { } watch) Interlocked.Increment(ref watch.Sorted);
         using IRowBlocks sorted = SortedRows.Of(pieces, _inputs, _keysAt, _orders, [.. Enumerable.Range(0, _inputs.Length)], _most, threads);
@@ -118,7 +119,7 @@ internal sealed class SortedRuns : IDisposable
                 held += bytes;
             }
             cuts.Add(sorted.Length);
-            SortedSpill rows = new(_file, _schema, [.. _runs], starts, keys, order, [.. cuts], _inputs, _keysAt, _orders, _at, _most);
+            SortedSpill rows = new(_file, _schema, [.. _runs], starts, keys, order, [.. cuts], _inputs, _keysAt, _orders, _at, _most, _memory.EndOfLots);
             _finished = true;
             return rows;
         }
@@ -197,7 +198,8 @@ internal sealed class SortKeys : IDisposable
 /// <param name="orders">How each is sorted.</param>
 /// <param name="at">Where each column of the result lies among them; -1: it is not read.</param>
 /// <param name="most">How many rows are asked for, the first of them.</param>
-internal sealed class SortedSpill(SpillFile file, Schema schema, SpilledBatch[][] runs, int[] starts, SortKeys firsts, NativeArray<int> order, int[] cuts, KeptColumn[] inputs, int[] keysAt, SortKey[] orders, int[] at, long most) : SpilledRows
+/// <param name="end">The bytes the process may hold while a range is sorted (<see cref="QueryMemory.EndOfLots"/>).</param>
+internal sealed class SortedSpill(SpillFile file, Schema schema, SpilledBatch[][] runs, int[] starts, SortKeys firsts, NativeArray<int> order, int[] cuts, KeptColumn[] inputs, int[] keysAt, SortKey[] orders, int[] at, long most, long end) : SpilledRows
 {
     public override long Count { get; } = Math.Min(most, runs.Sum(static r => r.Sum(static b => (long)b.Rows)));
 
@@ -288,6 +290,7 @@ internal sealed class SortedSpill(SpillFile file, Schema schema, SpilledBatch[][
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 Place[] to = rows.CutBehind(_range++, _before, threads);
+                using var limited = NativeMemoryLedger.Limit(rows.End);
                 List<RecordBatch> pieces = rows.Read(_from, to, threads);
                 _from = to;
                 if (pieces.Count == 0) continue;
@@ -302,6 +305,8 @@ internal sealed class SortedSpill(SpillFile file, Schema schema, SpilledBatch[][
         {
         }
     }
+
+    private long End => end;
 
     private int Runs => runs.Length;
 

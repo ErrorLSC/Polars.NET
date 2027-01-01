@@ -1,4 +1,5 @@
 using Kaminari.Sazanami.Blocks;
+using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Concurrency;
 
 namespace Kaminari.Inazuma.Execution;
@@ -134,15 +135,38 @@ internal abstract class WaysSink : StageSink, IGroupingSink
         }
 
         public IGathering? Combine(IReadOnlyList<IPartialGathering> gatherings, int threads, StopFlag stop) =>
-            Merged(gatherings, threads, stop, partitioned: false) is { } tables ? sink.Of(tables) : null;
+            Merged(gatherings, threads, stop) is { } tables ? sink.Of(tables) : null;
 
         // Each table a gathering of its own, of one grouping's rows.
-        public IReadOnlyList<IPartialGathering>? Condense(IReadOnlyList<IPartialGathering> gatherings, int threads, StopFlag stop) =>
-            Merged(gatherings, threads, stop, partitioned: true) is { } tables
-                ? [.. tables.SelectMany((own, g) => own.Select(table => new Gathering(sink, [.. Enumerable.Range(0, tables.Length).Select(p => p == g ? table : null)])))] : null;
+        public IReadOnlyList<IPartialGathering>? Condense(IReadOnlyList<IPartialGathering> gatherings, int threads, StopFlag stop)
+        {
+            List<Gathering> condensed = [];
+            bool done = false;
+            try
+            {
+                for (int g = 0; g < parts.Length; g++)
+                {
+                    int way = g;
+                    if (AggregateTable.Merged(sink.Ways[g], [.. gatherings.Select(p => ((Gathering)p).Part(way)).OfType<IPartialGathering>()], threads, stop, partitioned: true) is not { } tables) return null;
+                    condensed.AddRange(tables.Select(table => new Gathering(sink, [.. Enumerable.Range(0, parts.Length).Select(p => p == way ? table : null)])));
+                    foreach (IPartialGathering gathering in gatherings) ((Gathering)gathering).Drop(g);
+                }
+                done = true;
+                return condensed;
+            }
+            catch (MemoryLimitException) when (condensed.Count > 0)
+            {
+                done = true; // the groupings after it stay as they are
+                return [.. condensed, .. gatherings];
+            }
+            finally
+            {
+                if (!done) condensed.ForEach(static c => c.Dispose());
+            }
+        }
 
         // The tables of each grouping, with none of its groups in common.
-        private AggregateTable[][]? Merged(IReadOnlyList<IPartialGathering> gatherings, int threads, StopFlag stop, bool partitioned)
+        private AggregateTable[][]? Merged(IReadOnlyList<IPartialGathering> gatherings, int threads, StopFlag stop)
         {
             var merged = new AggregateTable[parts.Length][];
             bool done = false;
@@ -150,7 +174,7 @@ internal abstract class WaysSink : StageSink, IGroupingSink
             {
                 for (int g = 0; g < merged.Length; g++)
                 {
-                    if (AggregateTable.Merged(sink.Ways[g], [.. gatherings.Select(p => ((Gathering)p).Part(g)).OfType<IPartialGathering>()], threads, stop, partitioned) is not { } tables) return null;
+                    if (AggregateTable.Merged(sink.Ways[g], [.. gatherings.Select(p => ((Gathering)p).Part(g)).OfType<IPartialGathering>()], threads, stop, partitioned: false) is not { } tables) return null;
                     merged[g] = tables;
                     // Disposed by now: where the next grouping fails, others may still meet these gatherings.
                     foreach (IPartialGathering gathering in gatherings) ((Gathering)gathering).Drop(g);

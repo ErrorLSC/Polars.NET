@@ -118,7 +118,7 @@ internal abstract class RowGathering(KeptColumn[] inputs, long pieceRows = long.
         if (memory is null || Rows.Bytes < _look && !Asks(Rows) && Rows.Count < Rows.MostRows / 2) return;
         if (Rows.Bytes > 0 && (Rows.Bytes >= _mostBytes || Rows.Count >= Rows.MostRows / 2 || Asks(Rows) || memory.IsFull(Rows.Bytes, more)))
         {
-            using (NativeMemoryLedger.Limit(memory.End)) Write();
+            using (NativeMemoryLedger.Limit(memory.EndOfLots)) Write();
         }
         _look = Rows.Bytes + memory.LookEvery;
     }

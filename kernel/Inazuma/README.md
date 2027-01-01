@@ -213,7 +213,7 @@ batches (`IBatchStream`), read by awaiting or by waiting.
   many the place alone is looked for, by several threads (`Sazanami/Blocks`' `PlaceSelect`). A table put aside has them group after
   group, and tables that are merged share the many of a group (`ValueStore`), which stay where they were written; few are copied.
   Nothing is spilled: they are held until the groups are done (a grouping done as the rows come lets go of them lot
-  by lot), and where the process's data pass half of the memory it may have meanwhile (`HeldValues`) the query fails, naming
+  by lot), and where the process's data pass what .NET says it may use meanwhile (`HeldValues`) the query fails, naming
   the aggregate.
 * **Groupings by several sets of keys** (`GroupingSetsSink`): the rows are grouped once for each set that is no part of
   another; at the end every other level is made of the groups of a finer one, that with the fewest, by merging their states
@@ -377,7 +377,8 @@ batches (`IBatchStream`), read by awaiting or by waiting.
   gets those of a merged join.
   * **A sort** (`SortedRuns`): as many rows as have room are sorted and written, a run. The first row of every batch written stays in memory: these, sorted, cut all runs into ranges of the order that have room, also between
     rows of one key (tied rows stay as they came: by run, then by place). A range is read from all runs and sorted once more. There may be more rows than one batch or one number of 32 bits holds.
-  * **A grouping** (`StageRun.Spill`, `GroupedSpill`): the tables made so far stay; the rows to come are only put in order of the partitions of their keys and written by them (`PartitionedRuns`), no more tables made of them. At
+  * **A grouping** (`StageRun.Spill`, `GroupedSpill`): what the tables made at the end will take is told by grouping some of the partitions once it might have no room. Tables of the same groups are first made one, where that
+    helps; where that itself finds no room they are left as they were. Then the tables made so far stay; the rows to come are only put in order of the partitions of their keys and written by them (`PartitionedRuns`), no more tables made of them. At
     the end a thread each makes the groups of some partitions, of the tables and of the file. The rows of partitions that have far more than others, as of a key that very many rows have, are grouped all the same, and not written
     (`PartitionedRows.Hot`). The distinct values of a group that most rows are of are shared among the threads, by their hashes (`AggregateTable.Shared`, in memory too), and where they have no room the rows are written once more by the
     values, of which some are counted at a time and not kept (`AggregateTable.ByValues`). Groups in the order of their first rows are sorted by those rows' places.
@@ -394,7 +395,7 @@ batches (`IBatchStream`), read by awaiting or by waiting.
     keys tell the partitions come with them, the others are put together until the end (`LevelsSpill`).
   * **Rows kept as they are**, for several readers or to be numbered, are written and read as they lie (`KeptSpill`).
   * **Not written:** the values of one group that a median or a list keeps, the rows of one key of an as-of join, those of one partition that a frame without a start or an end holds (but for running totals), recursions. They are held, and past most of what the process may use the query fails and says which of these it was,
-    before the system ends the process (`QueryMemory.End`).
+    before the system ends the process (`QueryMemory.End`). What writes rows to a file, or reads a lot of them back, may go a little beyond that: it is what makes room.
 
 ## Rules
 
