@@ -1137,12 +1137,22 @@ internal static class PolarsScalarLowerer
             }
             case ({ IsEditDistance: true } or { IsHashValues: true }, _):
                 throw new NotSupportedException("The edit distance of two texts (levenshtein) and the hash of values (hash) are not supported by the Polars engine.");
+            case ({ IsTextSimilarity: true }, _):
+                throw new NotSupportedException("The likeness of two texts (damerau_levenshtein, hamming, jaccard, jaro_similarity, jaro_winkler_similarity) is not supported by the Polars engine.");
+            case ({ IsGraphemeCount: true } or { IsGraphemeSlice: true }, _):
+                throw new NotSupportedException("Texts counted in grapheme clusters (length_grapheme, substring_grapheme, left_grapheme, right_grapheme) are not supported by the Polars engine; length, substring, left and right count characters.");
+            case ({ IsPathPart: true } or { IsPathNames: true } or { IsPathJoin: true }, _):
+                throw new NotSupportedException("SQL's functions of paths (parse_path, parse_filename, parse_dirname, parse_dirpath, path_join) are not supported by the Polars engine.");
+            case ({ IsStripAccents: true } or { IsOverlay: true } or { IsUrlEncode: true } or { IsUrlDecode: true } or { IsByteSizeText: true } or { IsParsedByteSize: true } or { IsBinaryDecode: true } or { IsNumberOfBytes: true }, _):
+                throw new NotSupportedException("strip_accents, overlay, url_encode, url_decode, format_bytes, parse_formatted_bytes, from_binary, md5_number_lower and md5_number_upper are not supported by the Polars engine.");
+            case ({ IsUuidVersion: true } or { IsUuidTime: true }, _):
+                throw new NotSupportedException("What a UUID says of itself (uuid_extract_version, uuid_extract_timestamp) is not supported by the Polars engine.");
             case (ScalarFunction.JsonRead or ScalarFunction.JsonReadAll, _) or ({ IsJsonValid: true }, _):
                 throw new NotSupportedException("SQL's functions of JSON (->, ->>, json_...) are not supported by the Polars engine.");
             case (ScalarFunction.FormattedText, _):
                 throw new NotSupportedException("A width, places or groups of digits in format() and printf() are not supported by the Polars engine; {} and %s are.");
-            case ({ IsRandomNumber: true } or { IsRandomUuid: true }, _):
-                throw new NotSupportedException("Random values (random(), uuid()) are not supported by the Polars engine.");
+            case ({ IsRandomNumber: true } or { IsRandomUuid: true } or { IsAscendingUuid: true }, _):
+                throw new NotSupportedException("Random values (random(), uuid(), uuidv7()) are not supported by the Polars engine.");
 
             // Bitwise operations
             case ({ IsBitLeftShift: true }, [var a, ScalarExpr.Literal { value: LiteralValue.Int32 n }]): return PolarsWrapper.BitLeftShift(L(a), n.Item);

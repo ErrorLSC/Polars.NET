@@ -227,9 +227,6 @@ internal static unsafe partial class TextBlocks
 
     private readonly struct Reverse : IRewrite
     {
-        /// <summary>The UTF-16 units taken from the stack.</summary>
-        private const int OnStack = 256;
-
         public int Most(ReadOnlySpan<byte> text, int row) => text.Length;
 
         [SkipLocalsInit] // the units are written before they are read
@@ -241,44 +238,9 @@ internal static unsafe partial class TextBlocks
                 to[..text.Length].Reverse();
                 return text.Length;
             }
-            char* memory = null;
-            // 512 bytes: a string is seldom longer, and its units are no more than its bytes.
-            Span<char> units = text.Length <= OnStack ? stackalloc char[OnStack] : new(memory = (char*)NativeMemoryPool.Alloc(2L * text.Length), text.Length);
-            try
-            {
-                if (Utf8.ToUtf16(text, units, out _, out int count, replaceInvalidSequences: false) != OperationStatus.Done)
-                {
-                    Units(text, to);
-                    return text.Length;
-                }
-                ReadOnlySpan<char> left = units[..count];
-                int at = 0;
-                while (!left.IsEmpty)
-                {
-                    int element = StringInfo.GetNextTextElementLength(left);
-                    int bytes = Encoding.UTF8.GetByteCount(left[..element]);
-                    text.Slice(at, bytes).CopyTo(to[(text.Length - at - bytes)..]);
-                    at += bytes;
-                    left = left[element..];
-                }
-                return text.Length;
-            }
-            finally
-            {
-                if (memory != null) NativeMemoryPool.Free(memory);
-            }
-        }
-
-        // A byte with the continuation bytes behind it is a unit.
-        private static void Units(ReadOnlySpan<byte> text, Span<byte> to)
-        {
-            for (int at = 0; at < text.Length;)
-            {
-                int end = at + 1;
-                while (end < text.Length && (text[end] & 0xC0) == 0x80) end++;
-                text[at..end].CopyTo(to[(text.Length - end)..]);
-                at = end;
-            }
+            using TextElements elements = new(text, stackalloc char[TextElements.OnStack]);
+            while (elements.Next(out int from, out int length)) text.Slice(from, length).CopyTo(to[(text.Length - from - length)..]);
+            return text.Length;
         }
     }
 

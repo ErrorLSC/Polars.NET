@@ -37,11 +37,17 @@ a decoder or a record splitter of your own.
 | The kind of value a CSV field holds | `ValueInference` (the CSV reader's rules) / `TextValues` (CSV fields and Hive partition values) |
 | A glob over '/'-separated paths | `GlobPattern` |
 | XML in memory without `System.Xml` (workbook parts, object stores' answers): tokens, attributes, entities decoded | [`Xml`](Xml/README.md) (`XmlSpanScanner<TRefusal>`, `XmlText`) |
-| Sizes in bytes as people write them (`512MiB`, `1.5GB`) | `ByteSizes` (`TryParseSpark`: as Spark reads a setting, `128mb` = 128 MiB) |
+| Sizes in bytes as people write them (`512MiB`, `1.5GB`) | `ByteSizes` (`TryParseSpark`: as Spark reads a setting, `128mb` = 128 MiB; `TryParseNamed`: as DuckDB does, `128mb` = 128,000,000), and written so (`Write`) |
 | A number by a format: places, exponent, groups of digits, signs of a culture, a width | `NumberFormat` (`Write`, `WriteFloating`, `WriteDecimal`) |
 | Bytes as hexadecimal digits in UTF-8, and back | `HexText` (`Write`, `TryRead`) |
+| Bytes written in binary digits | `BinaryText` (`TryRead`) |
 | Text in title case, as .NET's `TextInfo.ToTitleCase` | `TitleCase` (`Most`, `Write`) |
 | How many characters two texts are apart (Levenshtein) | `EditDistance` (`Of`) |
+| How alike two texts are, or how far apart: Damerau-Levenshtein, Hamming, Jaccard, Jaro, Jaro-Winkler | `TextSimilarity` (`TryOf`) |
+| The characters a reader sees (grapheme clusters): one after another, how many, a range of them | `TextElements` (`Next`, `Count`, `Range`) |
+| Text without accents, without ICU | `Accents` (`Most`, `Strip`) |
+| Percent-encoding of URLs, and back | `UrlText` (`Encode`, `Decode`) |
+| Parts and names of a path, paths joined, over UTF-8 | `PathText` (`PartOf`, `NextName`, `Join`) |
 
 ## Encodings
 

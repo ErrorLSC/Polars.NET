@@ -4,6 +4,7 @@ using Kaminari.Samidare.IR;
 using Kaminari.Sazanami.Blocks;
 using Kaminari.Sazanami.Expressions;
 using Kaminari.Sazanami.Text;
+using TextMeasure = Kaminari.Sazanami.Text.TextMeasure;
 
 namespace Kaminari.Inazuma.Execution;
 
@@ -134,8 +135,8 @@ internal sealed class SearchStep(int target, int texts, int search, TextSearch w
     public override void Run(Worker worker) => worker.Registers[target] = TextBlocks.Searched(worker.Registers[texts], worker.Registers[search], what, worker.Scratch);
 }
 
-/// <summary>Of strings the characters from a place of the row's own on, as many as another register says (-1: to the end).</summary>
-internal sealed unsafe class RangeStep(int target, int texts, int starts, int counts) : Step
+/// <summary>Of strings the characters from a place of the row's own on, as many as another register says (-1: to the end); <paramref name="elements"/>: characters as a reader sees them.</summary>
+internal sealed unsafe class RangeStep(int target, int texts, int starts, int counts, bool elements = false) : Step
 {
     public override IEnumerable<int> Reads => counts < 0 ? [texts, starts] : [texts, starts, counts];
 
@@ -144,7 +145,7 @@ internal sealed unsafe class RangeStep(int target, int texts, int starts, int co
     public override void Run(Worker worker)
     {
         ColumnBlock many = counts < 0 ? default : worker.Registers[counts];
-        worker.Registers[target] = TextBlocks.Substring(worker.Registers[texts], worker.Registers[starts], counts < 0 ? null : &many, worker.Scratch);
+        worker.Registers[target] = TextBlocks.Substring(worker.Registers[texts], worker.Registers[starts], counts < 0 ? null : &many, worker.Scratch, elements);
     }
 }
 
@@ -169,16 +170,28 @@ internal sealed class TranslateStep(int target, int input, string from, string t
     protected override ColumnBlock Rewrite(in ColumnBlock block, BlockScratch scratch, MapMemo memo, ReadOnlySpan<ulong> wanted) => TextBlocks.Translated(block, _characters, scratch, memo, wanted);
 }
 
-/// <summary>The edit distances of the strings of two registers.</summary>
-internal sealed class DistanceByRowStep(int target, int first, int second) : Step
+/// <summary>A measure of the strings of two registers, a long or a double; 0 where it is less than what a third says (-1: none).</summary>
+internal sealed unsafe class MeasureStep(int target, int first, int second, int least, TextMeasure measure, bool isCount) : Step
 {
-    public override IEnumerable<int> Reads => [first, second];
+    public override IEnumerable<int> Reads => least < 0 ? [first, second] : [first, second, least];
 
     public override int Writes => target;
 
     public override bool TakesSelection => true;
 
-    public override void Run(Worker worker) => worker.Registers[target] = TextBlocks.Distances(worker.Registers[first], worker.Registers[second], worker.Wanted, worker.Scratch);
+    public override void Run(Worker worker)
+    {
+        ref ColumnBlock x = ref worker.Registers[first], y = ref worker.Registers[second];
+        ColumnBlock floor = least < 0 ? default : worker.Registers[least];
+        ColumnBlock* given = least < 0 ? null : &floor;
+        worker.Registers[target] = isCount ? TextBlocks.Measured<long>(x, y, given, measure, worker.Wanted, worker.Scratch) : TextBlocks.Measured<double>(x, y, given, measure, worker.Wanted, worker.Scratch);
+    }
+}
+
+/// <summary>The names of the paths of a register.</summary>
+internal sealed class PathNamesStep(int target, int input, byte separator, byte other) : NestedStep1(target, input)
+{
+    protected override ColumnBlock Make(in ColumnBlock block, ReadOnlySpan<ulong> wanted, BlockScratch scratch) => TextBlocks.PathNames(block, separator, other, wanted, scratch);
 }
 
 /// <summary>The hash of the values of some registers together.</summary>
@@ -255,14 +268,14 @@ internal sealed class IsNormalizedStep(int target, int input, NormalizationForm 
         worker.Registers[target] = TextBlocks.AreNormalized(worker.Registers[input], worker.State(this, static (step, _) => new TextBlocks.NormalizeWork(new TextNormalizer(((IsNormalizedStep)step).Form))), worker.Wanted, worker.Scratch);
 }
 
-/// <summary>A random UUID for each row.</summary>
-internal sealed class RandomUuidStep(int target) : Step
+/// <summary>A random UUID for each row, or one of version 7 greater than those before.</summary>
+internal sealed class RandomUuidStep(int target, bool ascends) : Step
 {
     public override IEnumerable<int> Reads => [];
 
     public override int Writes => target;
 
-    public override void Run(Worker worker) => worker.Registers[target] = TextBlocks.RandomUuids(worker.Length, worker.Scratch, worker.State(this, static () => new TextRoom()));
+    public override void Run(Worker worker) => worker.Registers[target] = TextBlocks.RandomUuids(worker.Length, worker.Scratch, worker.State(this, static () => new TextRoom()), ascends);
 }
 
 /// <summary>A random number from 0 to 1, without 1, for each row.</summary>

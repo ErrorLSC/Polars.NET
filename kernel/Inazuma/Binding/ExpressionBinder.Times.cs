@@ -30,7 +30,13 @@ internal sealed partial class ExpressionBinder
             case ScalarExpr.Function { func: ScalarFunction.GuidText { format: var written }, args: [var guid] } when TypeOf(guid) is BinaryType or BinaryViewType:
                 return Mapped(e, ScalarExprOps.uuidOfGuid(guid), StringViewType.Default, node, (in block, scratch, memo, wanted) => TextBlocks.UuidsShown(block, written, scratch, memo, wanted));
             case ScalarExpr.Function { func.IsRandomUuid: true }:
-                return Made(e, UuidType, [], static target => new RandomUuidStep(target));
+                return Made(e, UuidType, [], static target => new RandomUuidStep(target, ascends: false));
+            case ScalarExpr.Function { func.IsAscendingUuid: true }:
+                return Made(e, UuidType, [], static target => new RandomUuidStep(target, ascends: true));
+            case ScalarExpr.Function { func.IsUuidVersion: true, args: [var uuid] } when TypeOf(uuid) is { } type && ArrowTypes.IsUuid(type):
+                return Mapped(e, uuid, UInt32Type.Default, node, TextBlocks.UuidVersions, asksEntries: false);
+            case ScalarExpr.Function { func.IsUuidTime: true, args: [var uuid], returnType: LogicalType.Arrow { arrowType: TimestampType { Unit: TimeUnit.Microsecond } instant } } when TypeOf(uuid) is { } type && ArrowTypes.IsUuid(type):
+                return Mapped(e, uuid, instant, node, TextBlocks.UuidTimes, asksEntries: false);
             case ScalarExpr.Function { func.IsRandomNumber: true }:
                 return Made(e, DoubleType.Default, [], static target => new RandomStep(target));
             case ScalarExpr.Function { func.IsDtTime: true, args: [var time] } when TypeOf(time) is TimestampType type && TemporalBlocks.HasYears(type) && TypeOf(e) is Time64Type { Unit: TimeUnit.Nanosecond } ofDay:

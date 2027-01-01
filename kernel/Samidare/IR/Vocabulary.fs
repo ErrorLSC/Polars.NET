@@ -89,6 +89,32 @@ type DigestAlgorithm =
     /// 32 bytes.
     | Sha256
 
+/// How ScalarFunction.TextSimilarity compares two texts, in characters (code points).
+[<RequireQualifiedAccess>]
+type TextMeasure =
+    /// The Damerau-Levenshtein distance: of characters put in, left out, changed, or two that change places: an Int64.
+    | DamerauLevenshtein
+    /// The places that hold other characters (the Hamming distance), an Int64; null for texts of two lengths and for empty ones.
+    | Mismatches
+    /// The characters both have among those either has, a Float64 of 0 to 1; null where either text is empty.
+    | Jaccard
+    /// The Jaro similarity, a Float64 of 0 to 1.
+    | Jaro
+    /// The Jaro-Winkler similarity, a Float64 of 0 to 1.
+    | JaroWinkler
+
+/// What ScalarFunction.PathPart gives of a path.
+[<RequireQualifiedAccess>]
+type PathPart =
+    /// The first directory, or the separator the path starts with.
+    | TopDirectory
+    /// All before the last separator.
+    | Directory
+    /// What is behind it.
+    | FileName
+    /// The same without the last dot and what is behind it.
+    | FileStem
+
 /// What ScalarFunction.JsonRead tells of the value it finds in a JSON text.
 [<RequireQualifiedAccess>]
 type JsonReading =

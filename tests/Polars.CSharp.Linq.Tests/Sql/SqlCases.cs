@@ -743,7 +743,7 @@ public static class SqlCases
         "SELECT id, list_transform(s, x -> left(x, id) || right(x, 1)) AS a FROM arrays ORDER BY id",
     ];
 
-    /// <summary>Bytes: digests, hexadecimal digits and Base64, and texts as bytes and back; edit distances (of ASCII, for DuckDB counts bytes); the names of types (Inazuma's alone).</summary>
+    /// <summary>Bytes: digests, hexadecimal digits and Base64, and texts as bytes and back; edit distances; the names of types (Inazuma's alone).</summary>
     public static TheoryData<string> BytesAndDistances =>
     [
         "SELECT s, md5(s) AS a, sha1(s) AS b, sha256(s) AS c, md5(encode(s)) AS d, md5(NULL) AS e FROM txt ORDER BY s",

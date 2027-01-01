@@ -76,7 +76,8 @@ internal static unsafe partial class TextBlocks
     /// <paramref name="counts"/> says (Int64, none where it is below 0; null: all there are): those of the string alone, where the range goes beyond it on
     /// either side. Views of the same buffers.
     /// </summary>
-    public static ColumnBlock Substring(in ColumnBlock texts, in ColumnBlock starts, ColumnBlock* counts, BlockScratch scratch)
+    /// <remarks>With <paramref name="elements"/> characters as a reader sees them are counted (<see cref="TextElements"/>), not code points.</remarks>
+    public static ColumnBlock Substring(in ColumnBlock texts, in ColumnBlock starts, ColumnBlock* counts, BlockScratch scratch, bool elements = false)
     {
         ColumnBlock flat = Flattened(texts, starts.Length, scratch), from = BlockKernels.Flatten(starts, StorageType.Int64, scratch);
         flat.Valid = BlockKernels.ValidInBoth(flat, from, scratch);
@@ -86,7 +87,77 @@ internal static unsafe partial class TextBlocks
             many = BlockKernels.Flatten(*counts, StorageType.Int64, scratch);
             flat.Valid = BlockKernels.ValidInBoth(flat, many, scratch);
         }
-        return PartsByRow(flat, new RowRange((long*)from.Values, counts == null ? null : (long*)many.Values), scratch);
+        long* first = (long*)from.Values, length = counts == null ? null : (long*)many.Values;
+        return elements ? PartsByRow(flat, new ElementRange(first, length), scratch) : PartsByRow(flat, new RowRange(first, length), scratch);
+    }
+
+    private readonly struct ElementRange(long* starts, long* counts) : IPart
+    {
+        public (int From, int Length) Of(ReadOnlySpan<byte> text, int row)
+        {
+            long start = starts[row], count = counts == null ? long.MaxValue : Math.Max(0, counts[row]);
+            if (start < 0)
+            {
+                start += TextElements.Count(text);
+                // (As in RowRange.)
+                if (start < 0)
+                {
+                    if (count != long.MaxValue) count = Math.Max(0, count + start);
+                    start = 0;
+                }
+            }
+            return TextElements.Range(text, start, count);
+        }
+    }
+
+    /// <summary>How many characters as a reader sees them each string has (<see cref="TextElements"/>), an Int64.</summary>
+    public static ColumnBlock ElementCounts(in ColumnBlock texts, BlockScratch scratch, MapMemo? memo = null, ReadOnlySpan<ulong> wanted = default) => Read<long, ElementCount>(texts, new(), scratch, out _, memo, wanted);
+
+    private readonly struct ElementCount : IRead<long>
+    {
+        public bool TryRead(ReadOnlySpan<byte> text, out long value)
+        {
+            value = TextElements.Count(text);
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Each string with the characters (code points) from <paramref name="starts"/> (Int64, from 1) on, so many as <paramref name="counts"/> says (Int64; below 0, or null: as many as
+    /// <paramref name="put"/> has), changed to <paramref name="put"/>. What of the range lies before the string or behind it is no part of it.
+    /// </summary>
+    public static ColumnBlock Overlaid(in ColumnBlock texts, in ColumnBlock put, in ColumnBlock starts, ColumnBlock* counts, BlockScratch scratch, TextRoom? room = null)
+    {
+        ColumnBlock flat = Flattened(texts, put.Length, scratch), others = Flattened(put, texts.Length, scratch), from = BlockKernels.Flatten(starts, StorageType.Int64, scratch);
+        flat.Valid = BlockKernels.ValidInBoth(flat, others, scratch);
+        flat.Valid = BlockKernels.ValidInBoth(flat, from, scratch);
+        long* many = null;
+        if (counts != null)
+        {
+            ColumnBlock lengths = BlockKernels.Flatten(*counts, StorageType.Int64, scratch);
+            flat.Valid = BlockKernels.ValidInBoth(flat, lengths, scratch);
+            many = (long*)lengths.Values;
+        }
+        return RewrittenByRow(flat, new Overlay(others, (long*)from.Values, many), flat.Valid, scratch, room);
+    }
+
+    private readonly struct Overlay(ColumnBlock put, long* starts, long* counts) : IRewrite
+    {
+        public int Most(ReadOnlySpan<byte> text, int row) => checked(text.Length + put.Bytes(row).Length);
+
+        public int Write(ReadOnlySpan<byte> text, Span<byte> to, int row)
+        {
+            ReadOnlySpan<byte> others = put.Bytes(row);
+            long count = counts == null || counts[row] < 0 ? Utf8Text.CodePoints(others) : counts[row];
+            Int128 start = (Int128)starts[row] - 1, end = start + count;
+            int before = Skip(text, Places(start)), behind = Skip(text, Places(end));
+            text[..before].CopyTo(to);
+            others.CopyTo(to[before..]);
+            text[behind..].CopyTo(to[(before + others.Length)..]);
+            return before + others.Length + text.Length - behind;
+        }
+
+        private static long Places(Int128 place) => (long)Int128.Clamp(place, 0, long.MaxValue);
     }
 
     private readonly struct RowRange(long* starts, long* counts) : IPart

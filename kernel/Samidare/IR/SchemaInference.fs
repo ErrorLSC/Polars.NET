@@ -400,12 +400,19 @@ module internal SchemaInference =
                 | ScalarFunction.GuidOrderKey
                 | ScalarFunction.GuidOfUuid -> LogicalTypes.Binary
                 | ScalarFunction.UuidOfGuid
-                | ScalarFunction.RandomUuid _ -> LogicalTypes.Uuid
+                | ScalarFunction.RandomUuid _
+                | ScalarFunction.AscendingUuid _ -> LogicalTypes.Uuid
+                | ScalarFunction.UuidVersion -> LogicalTypes.UInt32
+                | ScalarFunction.UuidTime -> LogicalTypes.DatetimeUtc
                 | ScalarFunction.RandomNumber _ -> LogicalTypes.Float64
                 | ScalarFunction.GuidText _ -> LogicalTypes.String
-                | ScalarFunction.Digest _ | ScalarFunction.HexDecode | ScalarFunction.Base64Decode -> LogicalTypes.Binary
+                | ScalarFunction.Digest _ | ScalarFunction.HexDecode | ScalarFunction.Base64Decode | ScalarFunction.BinaryDecode -> LogicalTypes.Binary
                 | ScalarFunction.HexEncode | ScalarFunction.Base64Encode -> LogicalTypes.String
-                | ScalarFunction.EditDistance -> LogicalTypes.Int64
+                | ScalarFunction.UrlEncode | ScalarFunction.UrlDecode | ScalarFunction.ByteSizeText -> LogicalTypes.String
+                | ScalarFunction.ParsedByteSize | ScalarFunction.NumberOfBytes _ -> LogicalTypes.UInt64
+                | ScalarFunction.EditDistance
+                | ScalarFunction.TextSimilarity(TextMeasure.DamerauLevenshtein | TextMeasure.Mismatches) -> LogicalTypes.Int64
+                | ScalarFunction.TextSimilarity _ -> LogicalTypes.Float64
                 | ScalarFunction.JsonRead(JsonReading.Length, _) -> LogicalTypes.Int64
                 | ScalarFunction.JsonRead(JsonReading.Exists, _) | ScalarFunction.JsonValid -> LogicalTypes.Boolean
                 | ScalarFunction.JsonRead(JsonReading.Names, _) | ScalarFunction.JsonReadAll _ -> LogicalType.ListOf LogicalTypes.String
@@ -417,6 +424,9 @@ module internal SchemaInference =
                 | ScalarFunction.FoldOrdinal
                 | ScalarFunction.Normalize _ -> LogicalTypes.String
                 | ScalarFunction.IsNormalized _ -> LogicalTypes.Boolean
+                | ScalarFunction.StripAccents | ScalarFunction.Overlay | ScalarFunction.GraphemeSlice | ScalarFunction.PathPart _ | ScalarFunction.PathJoin -> LogicalTypes.String
+                | ScalarFunction.GraphemeCount -> LogicalTypes.Int64
+                | ScalarFunction.PathNames _ -> LogicalType.ListOf LogicalTypes.String
                 | ScalarFunction.CharOfCode -> LogicalTypes.String
                 | ScalarFunction.SignBit -> LogicalTypes.Boolean
                 | ScalarFunction.Log10 | ScalarFunction.Log2 | ScalarFunction.Asinh | ScalarFunction.Acosh | ScalarFunction.Atanh

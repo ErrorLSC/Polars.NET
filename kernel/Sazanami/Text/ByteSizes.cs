@@ -1,4 +1,6 @@
+using System.Buffers;
 using System.Globalization;
+using System.Numerics;
 
 namespace Kaminari.Sazanami.Text;
 
@@ -67,6 +69,83 @@ internal static class ByteSizes
             return false;
         bytes = count << shift;
         return true;
+    }
+
+    private static readonly SearchValues<byte> s_ofNumbers = SearchValues.Create("0123456789.eE-"u8), s_space = SearchValues.Create(" \t\n\v\f\r"u8);
+
+    /// <summary>
+    /// Reads a size as DuckDB does: a number (with a fraction or an exponent, if it likes) and a unit that is always there, in any case: <c>B</c>, <c>byte</c>, <c>bytes</c>;
+    /// <c>K</c>, <c>KB</c>, <c>kilobyte</c>, <c>kilobytes</c> and the like of mega, giga and tera in powers of 1000; <c>KiB</c>, <c>MiB</c>, <c>GiB</c>, <c>TiB</c> in powers of 1024. A
+    /// part of a byte is cut off, and what stands behind the unit and a space is not read. False for anything else, a size below 0 or one a UInt64 does not hold.
+    /// </summary>
+    public static bool TryParseNamed(ReadOnlySpan<byte> text, out ulong bytes)
+    {
+        bytes = 0;
+        text = WithoutSpace(text);
+        int digits = text.IndexOfAnyExcept(s_ofNumbers);
+        if (digits <= 0) return false;
+        ReadOnlySpan<byte> number = text[..digits], unit = WithoutSpace(text[digits..]);
+        if (unit.IndexOfAny(s_space) is >= 0 and var end) unit = unit[..end];
+        Span<char> name = stackalloc char[9]; // as many as the longest has
+        if (unit.Length > name.Length || System.Text.Ascii.ToLower(unit, name, out int written) != OperationStatus.Done) return false;
+        ulong factor = name[..written] switch
+        {
+            "b" or "byte" or "bytes" => 1,
+            "k" or "kb" or "kilobyte" or "kilobytes" => 1_000,
+            "m" or "mb" or "megabyte" or "megabytes" => 1_000_000,
+            "g" or "gb" or "gigabyte" or "gigabytes" => 1_000_000_000,
+            "t" or "tb" or "terabyte" or "terabytes" => 1_000_000_000_000,
+            "kib" => 1UL << 10,
+            "mib" => 1UL << 20,
+            "gib" => 1UL << 30,
+            "tib" => 1UL << 40,
+            _ => 0,
+        };
+        if (factor == 0) return false;
+        // A whole number exactly: a double has 53 bits.
+        if (!number.ContainsAnyExceptInRange((byte)'0', (byte)'9'))
+        {
+            if (!ulong.TryParse(number, NumberStyles.None, CultureInfo.InvariantCulture, out ulong whole) || whole > ulong.MaxValue / factor) return false;
+            bytes = whole * factor;
+            return true;
+        }
+        if (!double.TryParse(number, NumberStyles.AllowDecimalPoint | NumberStyles.AllowExponent | NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out double value)) return false;
+        value *= factor;
+        if (!(value is >= 0 and < 18446744073709551616.0)) return false;
+        bytes = (ulong)value;
+        return true;
+
+        static ReadOnlySpan<byte> WithoutSpace(ReadOnlySpan<byte> text) => text.IndexOfAnyExcept(s_space) is >= 0 and var start ? text[start..] : [];
+    }
+
+    /// <summary>The most bytes <see cref="Write"/> writes.</summary>
+    public const int MostWritten = 16;
+
+    /// <summary>Writes a count of bytes as people read it, in powers of 1024 with one place, the rest cut off: <c>15.6 KiB</c>, <c>1 byte</c>, <c>-1.0 MiB</c>. The bytes written.</summary>
+    public static int Write(long bytes, Span<byte> to)
+    {
+        int written = 0;
+        if (bytes < 0) to[written++] = (byte)'-';
+        ulong count = bytes < 0 ? 0 - (ulong)bytes : (ulong)bytes;
+        int power = Math.Min(BitOperations.Log2(count) / 10, 5);
+        (count >> 10 * power).TryFormat(to[written..], out int digits, default, CultureInfo.InvariantCulture);
+        written += digits;
+        ReadOnlySpan<byte> unit = power switch
+        {
+            0 => count == 1 ? " byte"u8 : " bytes"u8,
+            1 => " KiB"u8,
+            2 => " MiB"u8,
+            3 => " GiB"u8,
+            4 => " TiB"u8,
+            _ => " PiB"u8,
+        };
+        if (power > 0)
+        {
+            to[written++] = (byte)'.';
+            to[written++] = (byte)('0' + (count >> 10 * (power - 1) & 1023) * 10 / 1024);
+        }
+        unit.CopyTo(to[written..]);
+        return written + unit.Length;
     }
 
     /// <summary>

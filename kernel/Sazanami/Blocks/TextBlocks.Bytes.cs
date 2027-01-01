@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Buffers.Binary;
 using System.Buffers.Text;
 using System.Globalization;
 using System.Numerics;
@@ -75,6 +76,18 @@ internal static unsafe partial class TextBlocks
         public int Write(ReadOnlySpan<byte> text, Span<byte> to, int row) => HexText.TryRead(text, to) ? text.Length / 2 : -1;
     }
 
+    /// <summary>The bytes each text says in binary digits (<see cref="BinaryText"/>); null where one is none.</summary>
+    public static ColumnBlock BitsRead(in ColumnBlock texts, BlockScratch scratch, MapMemo? memo = null, ReadOnlySpan<ulong> wanted = default) => Rewritten(texts, new BinaryRead(), scratch, memo, wanted);
+
+    private readonly struct BinaryRead : IRewrite
+    {
+        public static bool MayLack => true;
+
+        public int Most(ReadOnlySpan<byte> text, int row) => BinaryText.Bytes(text.Length);
+
+        public int Write(ReadOnlySpan<byte> text, Span<byte> to, int row) => BinaryText.TryRead(text, to) ? BinaryText.Bytes(text.Length) : -1;
+    }
+
     private readonly struct Base64Shown : IRewrite
     {
         public int Most(ReadOnlySpan<byte> text, int row) => Base64.GetMaxEncodedToUtf8Length(text.Length);
@@ -143,30 +156,67 @@ internal static unsafe partial class TextBlocks
         public int Write(ReadOnlySpan<byte> text, Span<byte> to, int row) => TitleCase.Write(text, to);
     }
 
-    /// <summary>The distance of each text from <paramref name="other"/> (<see cref="EditDistance"/>).</summary>
-    public static ColumnBlock Distances(in ColumnBlock texts, ReadOnlyMemory<byte> other, BlockScratch scratch, MapMemo? memo = null, ReadOnlySpan<ulong> wanted = default) =>
-        Read<long, DistanceFrom>(texts, new(other), scratch, out _, memo, wanted);
+    /// <summary>Each text with its accents left out (<see cref="Accents"/>).</summary>
+    public static ColumnBlock WithoutAccents(in ColumnBlock texts, BlockScratch scratch, MapMemo? memo = null, ReadOnlySpan<ulong> wanted = default) => Rewritten(texts, new Unaccented(), scratch, memo, wanted);
 
-    private readonly struct DistanceFrom(ReadOnlyMemory<byte> other) : IRead<long>
+    private readonly struct Unaccented : IRewrite
     {
-        public bool TryRead(ReadOnlySpan<byte> text, out long value)
-        {
-            value = EditDistance.Of(text, other.Span);
-            return true;
-        }
+        public int Most(ReadOnlySpan<byte> text, int row) => Accents.Most(text);
+
+        public int Write(ReadOnlySpan<byte> text, Span<byte> to, int row) => Accents.Strip(text, to);
     }
 
-    /// <summary>The distance of the texts of each row (<see cref="EditDistance"/>); null where either is.</summary>
-    public static ColumnBlock Distances(in ColumnBlock first, in ColumnBlock second, ReadOnlySpan<ulong> wanted, BlockScratch scratch)
+    /// <summary>Each text percent-encoded (<see cref="UrlText"/>).</summary>
+    public static ColumnBlock UrlEncoded(in ColumnBlock texts, BlockScratch scratch, MapMemo? memo = null, ReadOnlySpan<ulong> wanted = default) => Rewritten(texts, new UrlWritten(), scratch, memo, wanted);
+
+    /// <summary>The text each percent-encoded one stands for; null where its bytes are no UTF-8.</summary>
+    public static ColumnBlock UrlDecoded(in ColumnBlock texts, BlockScratch scratch, MapMemo? memo = null, ReadOnlySpan<ulong> wanted = default) => Rewritten(texts, new UrlRead(), scratch, memo, wanted);
+
+    private readonly struct UrlWritten : IRewrite
     {
-        ColumnBlock x = Flattened(first, second.Length, scratch), y = Flattened(second, first.Length, scratch);
-        ulong* valid = BlockKernels.ValidInBoth(x, y, scratch);
-        long* distances = scratch.RentPointer<long>(x.Length); // every row is written
-        for (int row = 0; row < x.Length; row++)
+        public int Most(ReadOnlySpan<byte> text, int row) => UrlText.EncodedLength(text);
+
+        public int Write(ReadOnlySpan<byte> text, Span<byte> to, int row) => UrlText.Encode(text, to);
+    }
+
+    private readonly struct UrlRead : IRewrite
+    {
+        public static bool MayLack => true;
+
+        public int Most(ReadOnlySpan<byte> text, int row) => text.Length;
+
+        public int Write(ReadOnlySpan<byte> text, Span<byte> to, int row) => UrlText.Decode(text, to);
+    }
+
+    /// <summary>Counts of bytes (Int64) as people read them (<see cref="ByteSizes.Write"/>).</summary>
+    public static ColumnBlock ByteSizesShown(in ColumnBlock counts, BlockScratch scratch, MapMemo? memo = null, ReadOnlySpan<ulong> wanted = default) => Shown<long, ByteSizeShown>(counts, new(), scratch, memo, wanted);
+
+    private readonly struct ByteSizeShown : IShow<long>
+    {
+        public int Most => ByteSizes.MostWritten;
+
+        public int Write(long value, Span<byte> to) => ByteSizes.Write(value, to);
+    }
+
+    /// <summary>The bytes each text says (<see cref="ByteSizes.TryParseNamed"/>), a UInt64; null where it says none.</summary>
+    public static ColumnBlock ByteSizesRead(in ColumnBlock texts, BlockScratch scratch, MapMemo? memo = null, ReadOnlySpan<ulong> wanted = default) =>
+        MapKernel.OrNull(texts, StorageType.Views, new EachRead<ulong, ByteSizeRead>(), scratch, memo, wanted);
+
+    private readonly struct ByteSizeRead : IRead<ulong>
+    {
+        public bool TryRead(ReadOnlySpan<byte> text, out ulong value) => ByteSizes.TryParseNamed(text, out value);
+    }
+
+    /// <summary>The eight bytes of each value from <paramref name="from"/> on as a number, the lowest first, a UInt64; null where there are fewer.</summary>
+    public static ColumnBlock NumbersOfBytes(in ColumnBlock values, int from, BlockScratch scratch, MapMemo? memo = null, ReadOnlySpan<ulong> wanted = default) =>
+        MapKernel.OrNull(values, StorageType.Views, new EachRead<ulong, NumberOfBytes>(new(from)), scratch, memo, wanted);
+
+    private readonly struct NumberOfBytes(int from) : IRead<ulong>
+    {
+        public bool TryRead(ReadOnlySpan<byte> text, out ulong value)
         {
-            bool asked = IsSet(valid, row) && (wanted.IsEmpty || (wanted[row >> 6] >> (row & 63) & 1) != 0);
-            distances[row] = asked ? EditDistance.Of(x.Bytes(row), y.Bytes(row)) : 0;
+            value = 0;
+            return text.Length >= from && BinaryPrimitives.TryReadUInt64LittleEndian(text[from..], out value);
         }
-        return ColumnBlock.Flat(StorageType.Int64, distances, valid, x.Length);
     }
 }

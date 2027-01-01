@@ -258,6 +258,14 @@ forms NFC, NFD, NFKC and NFKD (UAX #15), null for null. `IsNormalized` holds whe
 characters there are is the version of Unicode the backend knows. A backend that cannot normalize refuses the plan: .NET without ICU
 (`InvariantGlobalization`) gives every text back as it is, and must not be asked.
 
+**Accents.** `StripAccents` decomposes a text (NFD), leaves its marks out and composes it again; a letter that Unicode does not take apart (`ø`, `ß`) stays. It goes by a table of
+its own, so it gives the same without ICU, where `Normalize` is refused.
+
+**Paths, URLs and sizes as text.** `PathPart`, `PathNames` and `PathJoin` take a path for text and give the same on every system. `PathJoin` writes `/`, leaves `.` out, takes a name away for `..`
+(at a root nothing), and is null where a path with a root of its own, or a scheme and host, does not start with what it is joined to. `UrlEncode` keeps ASCII's letters and digits and `-_.~`;
+`UrlDecode` leaves a `%` without two digits and a `+` as they are, and is null where the bytes are no UTF-8. `ByteSizeText` counts by 1024 and cuts what is beyond one place;
+`ParsedByteSize` wants a unit, counts KB by 1000 and KiB by 1024, and is null for what is no size. `BinaryDecode` is null for a character that is no 0 or 1. SQL fails on these nulls, naming the text.
+
 **Ordinal string order.** Strings compare and sort ordinally, by code point (the UTF-8 byte order), not by
 culture: `"Banana" < "apple" < "äpfel"`. This holds for `Sort`, comparisons, `Min` / `Max`, F#'s `max` and `min` of two strings
 (null the least, as in F#) and the frontend's `CompareTo` (-1 / 0 / 1). F#'s `compare` of strings stays a callback: it
@@ -274,7 +282,8 @@ least or greatest key to have the Guid back. A backend compares binary values by
 order is the order of its text and of .NET's Guids. A column of 16 fixed bytes is taken for one. `UuidOfGuid` and `GuidOfUuid` turn a column of
 Guids into one and back: a table of .NET rows gives SQL its Guids so, those inside lists, records and dictionaries too, and rows read back have them as Guids again. Text is a UUID as 32 hexadecimal
 digits in any case, 8-4-4-4-12 or without a hyphen, in braces or not; a UUID as text is 8-4-4-4-12 in lower case. `RandomUuid` gives another
-one for each row and for each place it is written at; like a callback, no pass writes it at a second place.
+one for each row and for each place it is written at; like a callback, no pass writes it at a second place. So does `AscendingUuid`, of version 7: each is greater than all the process made
+before, in the order they are made, which over several threads is not that of the rows. `UuidVersion` is the four bits a version has (0 to 15); `UuidTime` is null for any version but 7, and beyond the year 9999.
 
 **Text counts code points.** Lengths, positions and counts of characters (`Length`, `IndexOf`, `Substring`, `Remove`,
 padding, indexers) are in code points, neither UTF-8 bytes nor .NET's UTF-16 units: a character beyond U+FFFF
@@ -290,7 +299,11 @@ clusters around, not code points.
 is no part of it. What is looked for, replaced or repeated, and where a slice starts and ends, may be the row's own; a null among them makes
 the row null. The empty text is found in every text, at its start, and replacing it changes nothing. `CodePoint` and `TextOfCodePoint` are a
 character and its number in Unicode; SQL's `chr` fails for a number that is no character's, and SQL's `substr` for a length below 0.
-`EditDistance` (SQL's `levenshtein`) counts code points too, where DuckDB counts bytes. `ToTitlecase` is .NET's `ToTitleCase` of the invariant culture: a word all in
+`EditDistance` (SQL's `levenshtein`) and `TextSimilarity` count code points too, as DuckDB 2.0.1 does. Of the latter `DamerauLevenshtein` takes two characters that change places for one edit, with others
+between them too (`ca` to `abc` is 2); `Mismatches` (SQL's `hamming`) is null for texts of two lengths and for empty ones, `Jaccard` where either is empty, and SQL fails there; `Jaro` and
+`JaroWinkler` are 0 for an empty text, and with a third argument for what is less than it. `Overlay` changes as many characters as it is told, or, without a count and with one below 0, as the
+new text has; what of them lies outside the text is no part of it. `GraphemeCount` and `GraphemeSlice` are `LenChars` and `Slice` over the characters a reader sees, those `Reverse`
+keeps together: a carriage return and a line feed are one. `ToTitlecase` is .NET's `ToTitleCase` of the invariant culture: a word all in
 capitals stays. SQL has no `initcap`: databases disagree on what a word is.
 
 **Formats.** SQL's `format` (Python's and fmt's: `{:>10,.2f}`) and `printf` (C's: `%10.2f`) are read while a query is compiled, so the format is a literal: what is not understood, a value

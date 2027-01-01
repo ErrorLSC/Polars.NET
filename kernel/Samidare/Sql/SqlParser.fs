@@ -1388,6 +1388,21 @@ module internal SqlParser =
                         else [ subject ])
                 let name = [ { Text = word.Text; Quoted = false; Span = word.Span } ]
                 this.Node(SqlExprKind.Function { Name = name; Distinct = false; Star = false; Arguments = arguments; OrderBy = []; IgnoreNulls = false; Filter = None; Over = None }, start)
+            // OVERLAY(x PLACING new FROM start [FOR length]) as well as OVERLAY(x, new, start[, length]).
+            | SqlTokenKind.Word when this.IsWord "OVERLAY" && this.IsSymbol("(", 1) ->
+                let word = this.Advance()
+                let arguments =
+                    this.Parenthesized(fun () ->
+                        let subject = this.Expression()
+                        if this.AcceptWord "PLACING" then
+                            let placed = this.Expression()
+                            this.ExpectWord("FROM", "in OVERLAY(text PLACING new FROM start)")
+                            let from = this.Expression()
+                            if this.AcceptWord "FOR" then [ subject; placed; from; this.Expression() ] else [ subject; placed; from ]
+                        elif this.AcceptSymbol "," then subject :: this.CommaList(fun () -> this.Expression())
+                        else [ subject ])
+                let name = [ { Text = word.Text; Quoted = false; Span = word.Span } ]
+                this.Node(SqlExprKind.Function { Name = name; Distinct = false; Star = false; Arguments = arguments; OrderBy = []; IgnoreNulls = false; Filter = None; Over = None }, start)
             // TRIM([BOTH | LEADING | TRAILING] [characters] FROM x) as well as trim(x[, characters]).
             | SqlTokenKind.Word when not dialect.IsSpark && this.IsWord "TRIM" && this.IsSymbol("(", 1) ->
                 let word = this.Advance()

@@ -33,18 +33,19 @@ internal static unsafe class EditDistance
         {
             if (memory != null) NativeMemoryPool.Free(memory);
         }
+    }
 
-        static int Read(ReadOnlySpan<byte> text, Span<int> to)
+    /// <summary>Reads the characters (code points) of <paramref name="text"/> into <paramref name="to"/>, which has room for one a byte: how many there are.</summary>
+    internal static int Read(ReadOnlySpan<byte> text, Span<int> to)
+    {
+        int count = 0;
+        while (Rune.DecodeFromUtf8(text, out Rune character, out int bytes) is var status && bytes > 0)
         {
-            int count = 0;
-            while (Rune.DecodeFromUtf8(text, out Rune character, out int bytes) is var status && bytes > 0)
-            {
-                // (A byte that is no character's is one of its own.)
-                to[count++] = status == OperationStatus.Done ? character.Value : -1 - text[0];
-                text = text[(status == OperationStatus.Done ? bytes : 1)..];
-            }
-            return count;
+            // (A byte that is no character's is one of its own.)
+            to[count++] = status == OperationStatus.Done ? character.Value : -1 - text[0];
+            text = text[(status == OperationStatus.Done ? bytes : 1)..];
         }
+        return count;
     }
 
     private static int OfCharacters<T>(ReadOnlySpan<T> first, ReadOnlySpan<T> second) where T : unmanaged, IEquatable<T>

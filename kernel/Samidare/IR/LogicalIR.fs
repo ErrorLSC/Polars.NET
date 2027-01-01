@@ -551,6 +551,8 @@ type ScalarFunction =
     | Normalize of form: System.Text.NormalizationForm
     /// Whether the text is in the form already: the text is equal to itself normalized. A Boolean, null where the text is.
     | IsNormalized of form: System.Text.NormalizationForm
+    /// `[text]`: without its accents: decomposed (NFD), its marks left out, and composed again. Needs no ICU. Null for null.
+    | StripAccents
     | StrContains
     | StartsWith
     | EndsWith
@@ -558,6 +560,19 @@ type ScalarFunction =
     /// The place of the first occurrence of the second argument (a text) in the first, counted in characters (code
     /// points) from 1: 0 where it has none, 1 for the empty text; null where either is null. An Int64.
     | StrPosition
+    /// `[text; replacement; start]`, or with a count behind them (Int64 both): the characters from `start` (from 1) on, as many as the count says (below 0, or without
+    /// one: as many as the replacement has), changed to the replacement. Null where one of them is.
+    | Overlay
+    /// `[text]`: how many characters as a reader sees them (grapheme clusters) it has, an Int64. Null for null.
+    | GraphemeCount
+    /// `[text; start; count]`: Slice of a text, counted in grapheme clusters.
+    | GraphemeSlice
+    /// `[path]`: a part of a path, whose names one of the characters `separators` (one or two of ASCII) separates; the empty text where it has none such. Null for null.
+    | PathPart of part: PathPart * separators: string
+    /// `[path]`: its names as a list, before them the separator where it starts with one. Null for null.
+    | PathNames of separators: string
+    /// `[path; ...]`: the paths joined by '/', `.` and `..` worked out; null where they do not go together, and where one is null.
+    | PathJoin
     /// The n-th (the third argument, counted from 1, below 0 from the last) of the parts of the first argument that the second (a separator)
     /// lies between, the characters where that is empty: the empty text where it has fewer parts, and for n = 0; null where one of them is.
     | SplitPart
@@ -590,6 +605,18 @@ type ScalarFunction =
     | HexEncode
     /// `[text]`: the bytes its hexadecimal digits of either case say; null where it is none such, and for null.
     | HexDecode
+    /// `[text]`: the bytes its binary digits say, the first of fewer bits where they are no multiple of eight; null where one is no 0 or 1, and for null.
+    | BinaryDecode
+    /// `[text]`: percent-encoded (RFC 3986), all but letters and digits of ASCII and -_.~ . Null for null.
+    | UrlEncode
+    /// `[text]`: the text it encodes so; null where its bytes are no UTF-8, and for null.
+    | UrlDecode
+    /// `[count]` over Int64: a count of bytes as people read it, in powers of 1024 (15.6 KiB). Null for null.
+    | ByteSizeText
+    /// `[text]`: the bytes it says (16 KiB, 1.5 GB), a UInt64; null where it says none, and for null.
+    | ParsedByteSize
+    /// `[bytes]` over binaries: eight of them from `from` on as a UInt64, the lowest first; null where there are fewer, and for null.
+    | NumberOfBytes of from: int
     /// `[bytes]` over binaries: their Base64. Null for null.
     | Base64Encode
     /// `[text]`: the bytes it says in Base64; null where it is none, and for null.
@@ -598,6 +625,8 @@ type ScalarFunction =
     | Digest of algorithm: DigestAlgorithm
     /// `[a; b]` over texts: their Levenshtein distance, in characters (code points) put in, left out or changed: an Int64. Null where either is null.
     | EditDistance
+    /// `[a; b]` over texts: how far they are from each other or how alike, as `measure` says. Over Jaro and JaroWinkler a third argument may follow (a Float64): what is less gives 0. Null where one of them is.
+    | TextSimilarity of measure: TextMeasure
     /// `[a; b; ...]` over values without items (lists, maps, structs): a UInt64 made of them all, in their order. The same for equal values from run to run;
     /// integers of any width are hashed alike, a null has a hash of its own: never null.
     | HashValues
@@ -879,6 +908,12 @@ type ScalarFunction =
     /// `[]`: a random UUID (version 4) for each row, another one at each evaluation. `place` tells the calls written in a query apart, which are
     /// not one value.
     | RandomUuid of place: int64
+    /// `[]`: a UUID of version 7 for each row, greater than all made before it; `place` as RandomUuid's.
+    | AscendingUuid of place: int64
+    /// `[uuid]`: its version, a UInt32 of 0 to 15. Null for null.
+    | UuidVersion
+    /// `[uuid]`: the instant one of version 7 was made at; null for another version, beyond the year 9999, and for null.
+    | UuidTime
     /// `[]`: a random Float64 from 0 to 1, without 1, for each row, another one at each evaluation; `place` as RandomUuid's.
     | RandomNumber of place: int64
     /// `[value]` over .NET chars (stored as text of one character): the UTF-16 code of each, an Int32. Null for null.
@@ -1035,11 +1070,18 @@ type ScalarFunction =
         | ScalarFunction.PadEnd -> "pad_end"
         | ScalarFunction.Normalize _ -> "normalize"
         | ScalarFunction.IsNormalized _ -> "is_normalized"
+        | ScalarFunction.StripAccents -> "strip_accents"
         | ScalarFunction.StrContains -> "str_contains"
         | ScalarFunction.StartsWith -> "starts_with"
         | ScalarFunction.EndsWith -> "ends_with"
         | ScalarFunction.StrFind -> "str_find"
         | ScalarFunction.StrPosition -> "str_position"
+        | ScalarFunction.Overlay -> "overlay"
+        | ScalarFunction.GraphemeCount -> "grapheme_count"
+        | ScalarFunction.GraphemeSlice -> "grapheme_slice"
+        | ScalarFunction.PathPart _ -> "path_part"
+        | ScalarFunction.PathNames _ -> "path_names"
+        | ScalarFunction.PathJoin -> "path_join"
         | ScalarFunction.SplitPart -> "split_part"
         | ScalarFunction.SubstringIndex -> "substring_index"
         | ScalarFunction.StrRepeat -> "str_repeat"
@@ -1063,6 +1105,17 @@ type ScalarFunction =
         | ScalarFunction.Digest DigestAlgorithm.Sha1 -> "digest_sha1"
         | ScalarFunction.Digest DigestAlgorithm.Sha256 -> "digest_sha256"
         | ScalarFunction.EditDistance -> "edit_distance"
+        | ScalarFunction.TextSimilarity TextMeasure.DamerauLevenshtein -> "damerau_levenshtein"
+        | ScalarFunction.TextSimilarity TextMeasure.Mismatches -> "mismatches"
+        | ScalarFunction.TextSimilarity TextMeasure.Jaccard -> "jaccard"
+        | ScalarFunction.TextSimilarity TextMeasure.Jaro -> "jaro"
+        | ScalarFunction.TextSimilarity TextMeasure.JaroWinkler -> "jaro_winkler"
+        | ScalarFunction.BinaryDecode -> "binary_decode"
+        | ScalarFunction.UrlEncode -> "url_encode"
+        | ScalarFunction.UrlDecode -> "url_decode"
+        | ScalarFunction.ByteSizeText -> "byte_size_text"
+        | ScalarFunction.ParsedByteSize -> "parsed_byte_size"
+        | ScalarFunction.NumberOfBytes _ -> "number_of_bytes"
         | ScalarFunction.HashValues -> "hash_values"
         | ScalarFunction.StrToInteger _ -> "str_to_integer"
         | ScalarFunction.StrToDecimal -> "str_to_decimal"
@@ -1217,6 +1270,9 @@ type ScalarFunction =
         | ScalarFunction.UuidOfGuid -> "uuid_of_guid"
         | ScalarFunction.GuidOfUuid -> "guid_of_uuid"
         | ScalarFunction.RandomUuid _ -> "random_uuid"
+        | ScalarFunction.AscendingUuid _ -> "ascending_uuid"
+        | ScalarFunction.UuidVersion -> "uuid_version"
+        | ScalarFunction.UuidTime -> "uuid_time"
         | ScalarFunction.RandomNumber _ -> "random_number"
         | ScalarFunction.CharCode -> "char_code"
         | ScalarFunction.CharOfCode -> "char_of_code"

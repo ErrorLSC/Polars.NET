@@ -302,7 +302,7 @@ public sealed class SqlFunctionTests : IClassFixture<SqlFunctionTests.SqlData>
         Assert.All(Rows($"SELECT CASE WHEN i > 1000 THEN {value} END FROM num"), static row => Assert.Null(row[0]));
     }
 
-    /// <summary>An edit distance counts characters, where DuckDB counts bytes.</summary>
+    /// <summary>An edit distance counts characters, not bytes.</summary>
     [Fact]
     public void AnEditDistance_IsInCharacters() =>
         Assert.Equal([1L, 1L, 2L, 1L], Rows("SELECT iif(levenshtein('é', 'e') = 1, 1, 0), levenshtein('日本', '日'), levenshtein('日本語', '本'), levenshtein(s, 'a😀c') FROM (VALUES ('a😀b')) t(s)").Single().Select(Convert.ToInt64));

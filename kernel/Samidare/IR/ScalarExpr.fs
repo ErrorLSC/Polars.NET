@@ -516,7 +516,7 @@ module ScalarExprOps =
 
     /// Whether an expression calls back into .NET, or makes a random value. Each place it is written in is a call of its own.
     let rec containsCallback (expr: ScalarExpr) : bool =
-        (match expr with ScalarExpr.Udf _ | ScalarExpr.Function((ScalarFunction.RandomUuid _ | ScalarFunction.RandomNumber _), _, _) -> true | _ -> false) || children expr |> List.exists containsCallback
+        (match expr with ScalarExpr.Udf _ | ScalarExpr.Function((ScalarFunction.RandomUuid _ | ScalarFunction.AscendingUuid _ | ScalarFunction.RandomNumber _), _, _) -> true | _ -> false) || children expr |> List.exists containsCallback
 
     let private mapEach (f: ScalarExpr -> ScalarExpr) (expr: ScalarExpr) : ScalarExpr =
         let orders (os: SortOrder list) = os |> List.map (fun o -> { o with Expr = f o.Expr })
