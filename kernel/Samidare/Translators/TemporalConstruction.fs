@@ -204,7 +204,8 @@ module internal TemporalConstruction =
               literal ":"
               padded 2 (rest 60L (over 1_000_000L size))
               ScalarExpr.Conditional(ScalarExpr.Binary(BinaryOp.Gt, fraction, number 0L), ScalarExpr.Binary(BinaryOp.StringConcat, literal ".", padded 7 fraction), literal "") ]
-        ScalarExpr.Function(ScalarFunction.ConcatString, literal "" :: parts, LogicalTypes.String)
+        // (A null among the parts is passed over: the whole would be "::".)
+        ScalarExpr.Conditional(ScalarExpr.Unary(UnaryOp.IsNull, span), ScalarExpr.Literal(LiteralValue.Null LogicalTypes.String), ScalarExpr.Function(ScalarFunction.ConcatString, literal "" :: parts, LogicalTypes.String))
 
     /// TimeSpan.ToString(format, culture) for "g" ([-][d:]h:mm:ss[.FFFFFFF]), "G" ([-]d:hh:mm:ss.fffffff), both with the
     /// culture's decimal separator (the sign is '-' in every culture), and custom formats: d to dddddddd (the days, at least that many digits), h, hh, m, mm,

@@ -5205,6 +5205,8 @@ public partial class LinqTests
                           e.Id,
                           // 1. Static Regex.Match with lowercase pattern + RegexOptions.IgnoreCase -> Native StrExtract (Group 0)
                           FullTag = Regex.Match(e.Message, @"\[(info|warn|error):(\d+)\]", RegexOptions.IgnoreCase).Value,
+                          // (An option of .NET's alone: matched by .NET.)
+                          LastDigit = Regex.Match(e.Message, @"\d", RegexOptions.RightToLeft).Value,
                           // 2. SG Regex Match with Groups[1] (numeric index) -> Native StrExtract
                           Severity = LogHeaderRegex().Match(e.Message).Groups[1].Value,
                           // 3. Case-Insensitive SG Regex with Named Group ["code"] -> Native StrExtract (Group 2)
@@ -5223,6 +5225,7 @@ public partial class LinqTests
         // Record 1: Normal processing
         Assert.Equal(1, queryResults[0].Id);
         Assert.Equal("[INFO:200]", queryResults[0].FullTag);
+        Assert.Equal("5", queryResults[0].LastDigit);
         Assert.Equal("INFO", queryResults[0].Severity);
         Assert.Equal("200", queryResults[0].StatusCode);
         Assert.Equal("INFO", queryResults[0].NamedSeverity);
@@ -5231,6 +5234,7 @@ public partial class LinqTests
         // Record 2: Error log
         Assert.Equal(2, queryResults[1].Id);
         Assert.Equal("[ERROR:500]", queryResults[1].FullTag);
+        Assert.Equal("0", queryResults[1].LastDigit);
         Assert.Equal("ERROR", queryResults[1].Severity);
         Assert.Equal("500", queryResults[1].StatusCode);
         Assert.Equal("ERROR", queryResults[1].NamedSeverity);

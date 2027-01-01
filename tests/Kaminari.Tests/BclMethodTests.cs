@@ -13,7 +13,7 @@ namespace Kaminari.Tests;
 /// in <c>unbound.tsv</c> (why, the name); one that is not listed fails the test, and so does one listed that binds.
 /// (A method the plan has no operator for is called on the rows, or refused as such: that is no gap between the two.)
 /// </summary>
-public sealed class BclMethodTests
+public sealed partial class BclMethodTests
 {
     private static readonly Type[] s_types =
     [
@@ -132,4 +132,25 @@ public sealed class BclMethodTests
 
     internal sealed record Cells(string S, string S2, char C, char C2, bool B, sbyte I8, sbyte I82, byte U8, byte U82, short I16, short I162, ushort U16, ushort U162, int I, int I2, int I3, uint U, uint U2, long L, long L2, ulong UL, ulong UL2,
         float F, float F2, float F3, double D, double D2, double D3, decimal M, decimal M2, DateTime Dt, DateTime Dt2, DateTimeOffset Do, DateTimeOffset Do2, DateOnly Da, DateOnly Da2, TimeOnly Ti, TimeOnly Ti2, TimeSpan Ts, TimeSpan Ts2, Guid G, Guid G2);
+
+    [GeneratedRegex("[0-9]+-", RegexOptions.RightToLeft)]
+    private static partial Regex Backwards();
+
+    private sealed record Named(Guid Id, TimeSpan? Took);
+
+    /// <summary>What is translated as a function of whole columns gives what .NET does, over many blocks: texts too long for a view, nulls, and rows behind a filter.</summary>
+    [Fact]
+    public void FunctionsOfWholeColumns_AreAsInDotNet()
+    {
+        Named[] rows = [.. Enumerable.Range(0, 20_000).Select(static i => new Named(new Guid(i, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10), i % 7 == 0 ? null : TimeSpan.FromMilliseconds(i * 1234.5)))];
+        using DataFrame<Named> table = DataFrame.From(rows);
+        Regex backwards = Backwards(); // (an option that .NET alone has)
+        var found = table.AsQuery().Where(static r => r.Id != Guid.Empty).Select(r => new { Id = "id " + r.Id, Took = r.Took!.Value.ToString(), Count = backwards.Matches("" + r.Id).Count }).ToList();
+        Assert.Equal(rows.Length, found.Count);
+        for (int i = 0; i < rows.Length; i++)
+        {
+            Named r = rows[i];
+            if (found[i].Id != "id " + r.Id || found[i].Took != r.Took?.ToString() || found[i].Count != backwards.Matches("" + r.Id).Count) Assert.Fail($"{r}: {found[i]}");
+        }
+    }
 }

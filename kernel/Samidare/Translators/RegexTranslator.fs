@@ -241,7 +241,8 @@ module internal RegexTranslator =
             ||| RegexOptions.ECMAScript
             ||| RegexOptions.ExplicitCapture
 
-        if options.HasFlag unsupported then
+        // (HasFlag would ask for all of them.)
+        if options &&& unsupported <> RegexOptions.None then
             None
         else
             let mutable flags = ""
