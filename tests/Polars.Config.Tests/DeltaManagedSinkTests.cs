@@ -11,6 +11,7 @@ using Kaminari.Sazanami.Arrow.TypeSystem;
 using static Polars.CSharp.Polars;
 using ArrowField = Apache.Arrow.Field;
 using ArrowTypes = Apache.Arrow.Types;
+using TableFiles = Kaminari.Seseragi.Lakehouse.Delta.DataFiles;
 using DeltaSchema = Kaminari.Seseragi.Lakehouse.Delta.Schema;
 
 namespace Polars.Config.Tests;
@@ -499,8 +500,7 @@ public sealed class DeltaManagedSinkTests : IDisposable
             var fileSystem = new Kaminari.Seseragi.Lakehouse.Engine.LocalFileSystem(root);
             DeltaSchema.StructField[] fields = [new() { Name = "Value", Type = new DeltaSchema.PrimitiveType("long") }];
             List<int> opened = [];
-            ManagedSink.SinkResult result = Released(ManagedSink.Sink(fileSystem, PolarsWrapper.LazyClone(LazyHandle(rows.Lazy())), ["Key"], preGrouped, fields,
-                keys => keys is null ? -1 : KeyOf(keys),
+            ManagedSink.SinkResult<int> result = Released(ManagedSink.Sink(fileSystem, PolarsWrapper.LazyClone(LazyHandle(rows.Lazy())), First, KeyOf, schema => TableFiles.WriterSchema(schema, fields),
                 (key, index) =>
                 {
                     opened.Add(key);
@@ -536,14 +536,14 @@ public sealed class DeltaManagedSinkTests : IDisposable
         var fileSystem = new Kaminari.Seseragi.Lakehouse.Engine.LocalFileSystem(root);
         DeltaSchema.StructField[] fields = [new() { Name = "Value", Type = new DeltaSchema.PrimitiveType("long") }];
         List<int> described = [];
-        ManagedSink.SinkResult result = Released(ManagedSink.Sink(fileSystem, PolarsWrapper.LazyClone(LazyHandle(rows)), ["Key"], false, fields,
-            keys =>
+        ManagedSink.SinkResult<int> result = Released(ManagedSink.Sink(fileSystem, PolarsWrapper.LazyClone(LazyHandle(rows)), First,
+            row =>
             {
-                int key = KeyOf(keys!);
+                int key = KeyOf(row);
                 described.Add(key);
                 return key;
             },
-            (key, index) => $"Key={key}/part-{index:D5}.parquet", KernelWriteOptions.Default with { RowGroupSize = 1000 }, approxBytesPerFile: 0));
+            schema => TableFiles.WriterSchema(schema, fields), (key, index) => $"Key={key}/part-{index:D5}.parquet", KernelWriteOptions.Default with { RowGroupSize = 1000 }, approxBytesPerFile: 0));
         // Each key described once, in the order the keys first came; one file each.
         using DataFrame all = rows.Collect();
         long[] firstCame = [.. ((Apache.Arrow.Int64Array)Polars.NET.Core.Arrow.ArrowFfiBridge.ExportDataFrame(Handle(all)).Column(0)).Values.ToArray().Distinct()];
@@ -640,9 +640,9 @@ public sealed class DeltaManagedSinkTests : IDisposable
         string root = Table("buffered");
         Directory.CreateDirectory(root);
         DeltaSchema.StructField[] fields = [new() { Name = "Value", Type = new DeltaSchema.PrimitiveType("long") }];
-        ManagedSink.SinkResult result = null!;
-        WithBudget(256 << 10, () => result = Released(ManagedSink.Sink(new BufferingFileSystem(root), PolarsWrapper.LazyClone(LazyHandle(rows.Lazy())), ["Key"], false, fields,
-            keys => KeyOf(keys!), (key, index) => $"Key={key}/part-{index:D5}.parquet", KernelWriteOptions.Default with { RowGroupSize = 5000 }, approxBytesPerFile: 0)));
+        ManagedSink.SinkResult<int> result = null!;
+        WithBudget(256 << 10, () => result = Released(ManagedSink.Sink(new BufferingFileSystem(root), PolarsWrapper.LazyClone(LazyHandle(rows.Lazy())), First,
+            KeyOf, schema => TableFiles.WriterSchema(schema, fields), (key, index) => $"Key={key}/part-{index:D5}.parquet", KernelWriteOptions.Default with { RowGroupSize = 5000 }, approxBytesPerFile: 0)));
         // Every early close but those of partitions with no rows after it opened another file.
         Assert.True(result.ClosedForMemory > 0);
         Assert.InRange(result.Files.Count, 21, 20 + result.ClosedForMemory);
@@ -660,15 +660,15 @@ public sealed class DeltaManagedSinkTests : IDisposable
         Directory.CreateDirectory(root);
         DeltaSchema.StructField[] fields = [new() { Name = "Value", Type = new DeltaSchema.PrimitiveType("long") }];
         var e = Assert.Throws<IOException>(() => ManagedSink.Sink(new BufferingFileSystem(root, refused: "Key=2/"), PolarsWrapper.LazyClone(LazyHandle(rows.Lazy())),
-            ["Key"], false, fields, keys => KeyOf(keys!), (key, index) => $"Key={key}/part-{index:D5}.parquet", KernelWriteOptions.Default, approxBytesPerFile: 0));
+            First, KeyOf, schema => TableFiles.WriterSchema(schema, fields), (key, index) => $"Key={key}/part-{index:D5}.parquet", KernelWriteOptions.Default, approxBytesPerFile: 0));
         Assert.Contains("Key=2/part-00000.parquet", e.Message);
         Assert.False(Directory.Exists(Path.Combine(root, "Key=2")));
     }
 
     /// <summary>The sink's result with its files' footers (native bytes, the caller's) released: the tests look at the rest.</summary>
-    private static ManagedSink.SinkResult Released(ManagedSink.SinkResult result)
+    private static ManagedSink.SinkResult<int> Released(ManagedSink.SinkResult<int> result)
     {
-        foreach (ManagedSink.Written file in result.Files) file.Footer?.Dispose();
+        result.Release();
         return result;
     }
 
@@ -719,9 +719,9 @@ public sealed class DeltaManagedSinkTests : IDisposable
         ];
         using DataFrame rows = DataFrame.From<Tagged>([.. Enumerable.Range(0, 200_000).Select(i => new Tagged(i, i % 20, [new Tag($"k{i % 3}", i)]))]);
         using LazyFrame ordered = rows.Lazy().Select(Col("Part"), Col("Id"), Col("Tags")); // the keys, then the data columns
-        ManagedSink.SinkResult result = null!;
-        WithBudget(64 << 10, () => result = Released(ManagedSink.Sink(store, PolarsWrapper.LazyClone(LazyHandle(ordered)), ["Part"], false, fields,
-            static keys => KeyOf(keys!, "Part"), (part, index) => $"Part={part}/part-{index:D5}.parquet", KernelWriteOptions.Default, approxBytesPerFile: 0)));
+        ManagedSink.SinkResult<int> result = null!;
+        WithBudget(64 << 10, () => result = Released(ManagedSink.Sink(store, PolarsWrapper.LazyClone(LazyHandle(ordered)), First,
+            KeyOf, schema => TableFiles.WriterSchema(schema, fields), (part, index) => $"Part={part}/part-{index:D5}.parquet", KernelWriteOptions.Default, approxBytesPerFile: 0)));
         Assert.True(result.ClosedForMemory > 0);
         Assert.True(result.Files.Count > 20, $"{result.Files.Count} files: some closed early for the budget");
         string[] files = Directory.GetFiles(table, "*.parquet", SearchOption.AllDirectories);
@@ -770,11 +770,9 @@ public sealed class DeltaManagedSinkTests : IDisposable
         Assert.IsType<DeltaSchema.ArrayType>(DeltaSchema.TableSpelling.WithTableMaps(wide, table).Field("m")!.Type);
     }
 
-    private static int KeyOf(DataFrameHandle keys, string column = "Key")
-    {
-        using Apache.Arrow.RecordBatch batch = Polars.NET.Core.Arrow.ArrowFfiBridge.ExportDataFrame(keys);
-        return (int)((Apache.Arrow.Int64Array)batch.Column(batch.Schema.GetFieldIndex(column))).GetValue(0)!.Value;
-    }
+    private static readonly ManagedSink.Keys First = new(1, EmptyIsNull: true);
+
+    private static int KeyOf(Kaminari.Seseragi.Files.PartitionRow? row) => (int)((Apache.Arrow.Int64Array)row!.Value.Keys[0]).Values[row.Value.Row];
 
     [Fact]
     public void TheWriterSchema_CarriesTheFieldIds_IntoArrowMaps()

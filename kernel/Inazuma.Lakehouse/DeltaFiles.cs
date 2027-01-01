@@ -28,7 +28,6 @@ internal sealed class DeltaFiles(TrackingFileSystem files, StructType schema, st
 
     private readonly bool _isMapped = TableFeatures.ColumnMappingModeOf(properties) != ColumnMappingMode.None;
     private readonly int _prefix = FilePrefixes.ForDataFiles(properties);
-    private readonly List<(string Path, Dictionary<string, string?> Values)> _named = [];
     private Schema? _inFiles;
     private DatasetSink<Dictionary<string, string?>>? _sink;
 
@@ -56,8 +55,7 @@ internal sealed class DeltaFiles(TrackingFileSystem files, StructType schema, st
     {
         if (_sink is null) return [];
         List<SunkFile<Dictionary<string, string?>>> sunk = await _sink.FinishAsync(async).ConfigureAwait(false);
-        Dictionary<string, Dictionary<string, string?>> valuesOf = _named.ToDictionary(static n => n.Path, static n => n.Values, StringComparer.Ordinal);
-        return [.. sunk.Select(f => new WrittenFile(f.Path, valuesOf[f.Path], f.Bytes, (ParquetFooter)f.Footer!))];
+        return [.. sunk.Select(static f => new WrittenFile(f.Path, f.Partition, f.Bytes, (ParquetFooter)f.Footer!))];
     }
 
     /// <summary>Leaves the files that are open. (Those that were completed are deleted with all others of the write.)</summary>
@@ -75,23 +73,13 @@ internal sealed class DeltaFiles(TrackingFileSystem files, StructType schema, st
         _inFiles = new([.. schema.Fields.Select((f, i) => DataFiles.InFile(rows.FieldsList[i], f)), .. isChangeData ? (Field[])[new(ChangeType, StringViewType.Default, true)] : [], .. inBuckets ? (Field[])[new(Bucket, UInt32Type.Default, true)] : []], null);
         return new(new DatasetSinkSettings(new TableFileStore(files), new TableFiles(data), keys, [.. keys.Select(static _ => true)],
             [.. data.Select(f => names.IndexOf(f.Name)), .. isChangeData ? (int[])[names.Length] : []], MaxRowsPerFile: mostRows ?? 0,
-            mostRows is not null ? 0 : (long)Math.Min(DataFiles.TargetFileSize(properties), long.MaxValue), DatasetSink<object>.DefaultBudget, Environment.ProcessorCount, SyncOnCommit: false), Describe, PathFor);
-    }
-
-    private Dictionary<string, string?> Describe(PartitionRow? row)
-    {
-        Dictionary<string, string?> values = new(StringComparer.Ordinal);
-        for (int p = 0; p < partitions.Length; p++) values[partitions[p]] = DataFiles.PartitionText(row!.Value.Keys[p], row.Value.Row, schema.Field(partitions[p])!.Type);
-        // (An empty text is none for a partition.)
-        string[] missing = [.. partitions.Where(p => values[p] is null && !schema.Field(p)!.Nullable)];
-        return missing.Length == 0 ? values : throw new DeltaNotNullViolationException(missing);
+            mostRows is not null ? 0 : (long)Math.Min(DataFiles.TargetFileSize(properties), long.MaxValue), DatasetSink<object>.DefaultBudget, Environment.ProcessorCount, SyncOnCommit: false), row => DataFiles.PartitionValues(row, schema, partitions), PathFor);
     }
 
     private string PathFor(Dictionary<string, string?> values, long index)
     {
         string path = DataFiles.PathOf(schema, partitions, values, index, isChangeData, _prefix, ".snappy.parquet");
         files.Track(path);
-        _named.Add((path, values));
         return path;
     }
 

@@ -35,17 +35,28 @@ internal static class ManagedSink
     internal const int DefaultRowGroupRows = ParquetWriteOptions.DefaultRowGroupRows;
 
     /// <summary>
-    /// A file written: its path relative to the table, size, rows and, for a Parquet file, footer (its bytes in native
-    /// memory: the caller disposes it; null for a file of another format); for an ORC file, what its writer gathered
-    /// (statistics, stripes, types).
-    /// </summary>
-    public readonly record struct Written(string Relative, long Size, long Rows, ParquetFooter? Footer, OrcWriteResult? Orc = null);
-
-    /// <summary>
     /// The files written, partition by partition in the order the partitions first came (each partition's in order),
     /// and how many of them were closed before their size to keep the buffered bytes under <see cref="MemoryBudget"/>.
+    /// A Parquet file's footer is a <see cref="ParquetFooter"/> (its bytes in native memory: the caller disposes it), an
+    /// ORC file's what its writer gathered (statistics, stripes, types).
     /// </summary>
-    public sealed record SinkResult(List<Written> Files, int ClosedForMemory);
+    public sealed record SinkResult<TPartition>(List<SunkFile<TPartition>> Files, int ClosedForMemory)
+    {
+        /// <summary>Disposes the footers.</summary>
+        public void Release()
+        {
+            foreach (SunkFile<TPartition> file in Files) (file.Footer as IDisposable)?.Dispose();
+        }
+    }
+
+    /// <summary>The columns whose values split the rows into files (each value a partition, whose files hold its rows alone); they are not written.</summary>
+    /// <param name="Count">How many there are.</param>
+    /// <param name="EmptyIsNull">Whether an empty string is the same partition as a null, or one of its own.</param>
+    /// <param name="Of">Computes them from each chunk, of its length (disposed by the sink); null: they are the rows' first columns.</param>
+    public sealed record Keys(int Count, bool EmptyIsNull, Func<RecordBatch, IArrowArray[]>? Of = null)
+    {
+        public static Keys None { get; } = new(0, false);
+    }
 
     /// <summary>
     /// The environment variable that sets <see cref="MemoryBudget"/>: a size (<c>2GiB</c>, <c>512MiB</c>) or a share of
@@ -71,143 +82,30 @@ internal static class ManagedSink
     internal static long Budget(string? setting, long available) => DatasetSink<object>.Budget(setting, available, MemoryVariable);
 
     /// <summary>
-    /// Sinks <paramref name="rows"/> (consumed: the <paramref name="keys"/> columns, then the data columns under their
-    /// physical names in <paramref name="dataFields"/>' order, then any extra columns) as files, split by the keys'
-    /// values (each value a partition: rows of one partition only in a file, the key columns left out), by size on disk
-    /// and by rows. <paramref name="describe"/> describes a partition from a one-row frame of its rows (null without
-    /// keys), once, when its first rows come; <paramref name="pathFor"/> names its file of an index (0, 1, …), when the
-    /// file opens (calls are serialized). A file is committed when it is full, or at the end. No rows, no file. On a
-    /// failure (a cancellation too) every open file is given up and the files committed before are deleted again:
-    /// nothing of a failed sink stays; the first error, in the order of the rows, is rethrown. The files are written by the shared
+    /// Sinks <paramref name="rows"/> (consumed: the keys' columns if they are among them, then the data columns, then any
+    /// extra ones) as files split by <paramref name="keys"/>, by size on disk and by rows. <paramref name="describe"/>
+    /// describes a partition from its first row (null without keys), once, when that comes;
+    /// <paramref name="pathFor"/> names its file of an index (0, 1, …), when the file opens (calls are serialized). A
+    /// file is committed when it is full, or at the end. No rows, no file. On a failure (a cancellation too) every open
+    /// file is given up and the files committed before are deleted again: nothing of a failed sink stays; the first
+    /// error, in the order of the rows, is rethrown. The files are written by the shared
     /// <see cref="DatasetSink{TPartition}"/> (as the dataset writers write theirs).
     /// </summary>
-    /// <param name="keysPreGrouped">Whether the rows come grouped by their keys (each partition's rows together): then
-    /// not sorted, and a partition's file is closed once the next partition's rows come.</param>
+    /// <param name="writerSchema">From the first batch's schema, the schema the files are written with (field ids in each
+    /// field's metadata) and the paths of the columns to write as Parquet maps.</param>
+    /// <param name="options">How the files are laid out; rows grouped by their keys already are not gathered, and a
+    /// partition's file is closed once the next partition's rows come.</param>
     /// <param name="approxBytesPerFile">The size a file closes at on disk (the last rows cut to fit); 0 for no limit.</param>
-    public static SinkResult Sink<TPartition>(
-        IWritableFileSystem fileSystem, LazyFrameHandle rows, string[] keys, bool keysPreGrouped, StructField[] dataFields,
-        Func<DataFrameHandle?, TPartition> describe, Func<TPartition, long, string> pathFor, KernelWriteOptions options, ulong approxBytesPerFile,
-        CancellationToken cancellationToken = default) =>
-        Sink(fileSystem, rows, keys, keysPreGrouped, schema => DataFiles.WriterSchema(schema, dataFields), describe, pathFor, options, approxBytesPerFile,
-            cancellationToken: cancellationToken);
-
-    /// <summary>
-    /// As <see cref="Sink{TPartition}(IWritableFileSystem, LazyFrameHandle, string[], bool, StructField[], Func{DataFrameHandle?, TPartition}, Func{TPartition, long, string}, KernelWriteOptions, ulong)"/>,
-    /// the files' schema given by <paramref name="writerSchema"/>: from the first batch's schema, the schema the files
-    /// are written with (field ids in each field's metadata) and the paths of the columns to write as Parquet maps.
-    /// Each chunk is shown to <paramref name="inspect"/> first (it may throw to refuse the rows); its last
-    /// <paramref name="trailing"/> columns are not written. A cancellation is seen between the engine's batches: the
-    /// engine stops, the open files are given up (as on a failure) and <see cref="OperationCanceledException"/> thrown.
-    /// With <paramref name="reshape"/>, each chunk is converted first (before it is inspected and written). Rows split by
-    /// keys are written as they come: <paramref name="inspect"/> and <paramref name="reshape"/> take keyless rows only
-    /// (<see cref="SinkKeyed"/> takes keys with them).
-    /// </summary>
-    public static SinkResult Sink<TPartition>(
-        IWritableFileSystem fileSystem, LazyFrameHandle rows, string[] keys, bool keysPreGrouped,
-        Func<Schema, (Schema Schema, IReadOnlySet<string>? Maps)> writerSchema,
-        Func<DataFrameHandle?, TPartition> describe, Func<TPartition, long, string> pathFor, KernelWriteOptions options, ulong approxBytesPerFile,
-        Action<RecordBatch>? inspect = null, int trailing = 0, DatasetFileFormat? format = null, CancellationToken cancellationToken = default,
-        Func<RecordBatch, ReshapedBatch>? reshape = null)
-    {
-        if (keys.Length > 0 && (inspect is not null || reshape is not null))
-            throw new ArgumentException("Rows split by keys are written as they come: inspect and reshape them through SinkKeyed.");
-        int rowGroupRows = options.RowGroupSize > 0 ? options.RowGroupSize : DefaultRowGroupRows;
-        long budget = MemoryBudget;
-        DatasetSink<TPartition>? sink = null;
-        // The batch being written and the rows before each of its chunks: a partition is described from its first row.
-        DataFrameHandle? frame = null;
-        List<int> rowsBefore = [];
-        try
-        {
-            using CollectBatchesHandle batches = PolarsWrapper.LazyCollectBatches(rows, PlEngine.Streaming, options.MaintainOrder, (nuint)rowGroupRows);
-            while (true)
-            {
-                cancellationToken.ThrowIfCancellationRequested(); // disposing the batches then stops the engine
-                using DataFrameHandle batch = PolarsWrapper.CollectBatchesNext(batches, out bool done);
-                if (done) break;
-                cancellationToken.ThrowIfCancellationRequested();
-                if (keys.Length == 0)
-                {
-                    // Without keys each chunk is written as it comes and let go: a frame's chunks are not held together.
-                    foreach (RecordBatch chunk in Chunks(batch))
-                    {
-                        using (chunk)
-                        {
-                            using ReshapedBatch shaped = Reshape(reshape, chunk);
-                            inspect?.Invoke(shaped.Batch);
-                            sink ??= new DatasetSink<TPartition>(Settings(shaped.Batch.ColumnCount), Describe, pathFor);
-                            sink.Write([shaped.Batch]);
-                        }
-                    }
-                    sink?.HoldMemory();
-                    continue;
-                }
-                List<RecordBatch> chunks = [.. Chunks(batch)];
-                try
-                {
-                    if (chunks.Count == 0) continue;
-                    // The columns are known with the first batch: the keys first, every other one written.
-                    sink ??= new DatasetSink<TPartition>(Settings(chunks[0].ColumnCount), Describe, pathFor);
-                    frame = batch;
-                    rowsBefore.Clear();
-                    int before = 0;
-                    foreach (RecordBatch chunk in chunks)
-                    {
-                        rowsBefore.Add(before);
-                        before += chunk.Length;
-                    }
-                    sink.Write(chunks, keysPreGrouped);
-                }
-                finally
-                {
-                    frame = null;
-                    foreach (RecordBatch chunk in chunks) chunk.Dispose();
-                }
-                sink.HoldMemory();
-            }
-            if (sink is null) return new SinkResult([], 0);
-            return new SinkResult([.. sink.Finish().Select(static f => new Written(f.Path, f.Bytes, f.Rows, f.Footer as ParquetFooter, f.Footer as OrcWriteResult))], sink.ClosedForMemory);
-        }
-        catch
-        {
-            GiveUp(fileSystem, sink);
-            throw;
-        }
-        finally
-        {
-            sink?.Dispose();
-        }
-
-        // A partition from its first row, sliced from the batch (the engine renders its values).
-        TPartition Describe(PartitionRow? row)
-        {
-            if (row is not { } first) return describe(null);
-            using DataFrameHandle one = PolarsWrapper.Slice(frame!, rowsBefore[first.Chunk] + first.Row, 1);
-            return describe(one);
-        }
-
-        // Keys as Hive takes them (an empty string is a null), the files written side by side on every processor.
-        DatasetSinkSettings Settings(int columns) => new(
-            new TableFileStore(fileSystem), format ?? new ManagedParquetFormat(writerSchema, options, rowGroupRows),
-            [.. Enumerable.Range(0, keys.Length)], [.. keys.Select(static _ => true)], [.. Enumerable.Range(keys.Length, columns - keys.Length - trailing)],
-            (long)Math.Min(options.MaxRowsPerFile, long.MaxValue), (long)Math.Min(approxBytesPerFile, long.MaxValue), budget,
-            Environment.ProcessorCount, options.SyncOnClose != PlSyncOnClose.None);
-    }
-
-    /// <summary>
-    /// Sinks <paramref name="rows"/> (consumed; every column written) as files split by keys computed from each chunk
-    /// (<paramref name="keysOf"/>: <paramref name="keyCount"/> columns of the chunk's length, disposed here; not written
-    /// into the files), by size on disk and by rows, as the other overloads do. A partition is described from its first
-    /// row of the keys (<paramref name="describe"/>); an empty string is a partition of its own, apart from null.
-    /// Each chunk is shown to <paramref name="inspect"/> first (it may throw to refuse the rows); its last
-    /// <paramref name="trailing"/> columns are not written.
-    /// </summary>
-    public static SinkResult SinkKeyed<TPartition>(
-        IWritableFileSystem fileSystem, LazyFrameHandle rows, int keyCount, Func<RecordBatch, IArrowArray[]> keysOf,
-        Func<PartitionRow, TPartition> describe, Func<Schema, (Schema Schema, IReadOnlySet<string>? Maps)> writerSchema,
-        Func<TPartition, long, string> pathFor, KernelWriteOptions options, ulong approxBytesPerFile,
-        Action<RecordBatch>? inspect = null, int trailing = 0, DatasetFileFormat? format = null, CancellationToken cancellationToken = default,
-        Func<RecordBatch, ReshapedBatch>? reshape = null)
+    /// <param name="inspect">Shown each chunk before any row of it is written (it may throw to refuse the rows).</param>
+    /// <param name="trailing">How many of the last columns are not written.</param>
+    /// <param name="format">The files' format; null for Parquet.</param>
+    /// <param name="cancellationToken">Seen between the engine's batches: the engine stops, and the sink fails.</param>
+    /// <param name="reshape">Converts each chunk first, before it is inspected and its keys computed.</param>
+    public static SinkResult<TPartition> Sink<TPartition>(
+        IWritableFileSystem fileSystem, LazyFrameHandle rows, Keys keys, Func<PartitionRow?, TPartition> describe,
+        Func<Schema, (Schema Schema, IReadOnlySet<string>? Maps)> writerSchema, Func<TPartition, long, string> pathFor,
+        KernelWriteOptions options, ulong approxBytesPerFile, Action<RecordBatch>? inspect = null, int trailing = 0,
+        DatasetFileFormat? format = null, CancellationToken cancellationToken = default, Func<RecordBatch, ReshapedBatch>? reshape = null)
     {
         int rowGroupRows = options.RowGroupSize > 0 ? options.RowGroupSize : DefaultRowGroupRows;
         long budget = MemoryBudget;
@@ -221,43 +119,12 @@ internal static class ManagedSink
                 using DataFrameHandle batch = PolarsWrapper.CollectBatchesNext(batches, out bool done);
                 if (done) break;
                 cancellationToken.ThrowIfCancellationRequested();
-                List<RecordBatch> chunks = [.. Chunks(batch)];
-                List<IArrowArray> keys = [];
-                List<ReshapedBatch> reshaped = [];
-                try
-                {
-                    if (chunks.Count == 0) continue;
-                    // Each chunk with its keys first; the keyed batches share the chunks' arrays (never disposed apart).
-                    List<RecordBatch> keyed = [];
-                    foreach (RecordBatch source in chunks)
-                    {
-                        ReshapedBatch shaped = Reshape(reshape, source);
-                        reshaped.Add(shaped);
-                        RecordBatch chunk = shaped.Batch;
-                        inspect?.Invoke(chunk);
-                        IArrowArray[] chunkKeys = keysOf(chunk);
-                        keys.AddRange(chunkKeys);
-                        Field[] keyFields = [.. chunkKeys.Select(static (k, i) => new Field($"__partition_key_{i}", k.Data.DataType, true))];
-                        keyed.Add(new RecordBatch(new Schema([.. keyFields, .. chunk.Schema.FieldsList], null), [.. chunkKeys, .. chunk.Arrays], chunk.Length));
-                    }
-                    int columns = reshaped[0].Batch.ColumnCount;
-                    sink ??= new DatasetSink<TPartition>(new DatasetSinkSettings(
-                        new TableFileStore(fileSystem), format ?? new ManagedParquetFormat(writerSchema, options, rowGroupRows),
-                        [.. Enumerable.Range(0, keyCount)], new bool[keyCount], [.. Enumerable.Range(keyCount, columns - trailing)],
-                        (long)Math.Min(options.MaxRowsPerFile, long.MaxValue), (long)Math.Min(approxBytesPerFile, long.MaxValue), budget,
-                        Environment.ProcessorCount, options.SyncOnClose != PlSyncOnClose.None), row => describe(row!.Value), pathFor);
-                    sink.Write(keyed, options.KeysPreGrouped);
-                }
-                finally
-                {
-                    foreach (IArrowArray key in keys) key.Dispose();
-                    foreach (ReshapedBatch r in reshaped) r.Dispose();
-                    foreach (RecordBatch chunk in chunks) chunk.Dispose();
-                }
+                // Without keys each chunk is written as it comes and let go: a frame's chunks are not held together.
+                if (keys.Count > 0) Write([.. Chunks(batch)]);
+                else foreach (RecordBatch chunk in Chunks(batch)) Write([chunk]);
                 sink?.HoldMemory();
             }
-            if (sink is null) return new SinkResult([], 0);
-            return new SinkResult([.. sink.Finish().Select(static f => new Written(f.Path, f.Bytes, f.Rows, f.Footer as ParquetFooter, f.Footer as OrcWriteResult))], sink.ClosedForMemory);
+            return sink is null ? new([], 0) : new(sink.Finish(), sink.ClosedForMemory);
         }
         catch
         {
@@ -267,6 +134,49 @@ internal static class ManagedSink
         finally
         {
             sink?.Dispose();
+        }
+
+        // Writes chunks of one batch together, and disposes them.
+        void Write(RecordBatch[] chunks)
+        {
+            List<IArrowArray> computed = [];
+            List<ReshapedBatch> reshaped = [];
+            try
+            {
+                List<RecordBatch> ready = [];
+                foreach (RecordBatch chunk in chunks)
+                {
+                    ReshapedBatch shaped = Reshape(reshape, chunk);
+                    reshaped.Add(shaped);
+                    inspect?.Invoke(shaped.Batch);
+                    ready.Add(keys.Of is null ? shaped.Batch : Keyed(shaped.Batch, keys.Of));
+                }
+                if (ready.Count == 0) return;
+                // The columns are known with the first batch: the keys first, every other one written. The files are
+                // written side by side on every processor.
+                sink ??= new DatasetSink<TPartition>(new DatasetSinkSettings(
+                    new TableFileStore(fileSystem), format ?? new ManagedParquetFormat(writerSchema, options, rowGroupRows),
+                    [.. Enumerable.Range(0, keys.Count)], [.. Enumerable.Repeat(keys.EmptyIsNull, keys.Count)],
+                    [.. Enumerable.Range(keys.Count, ready[0].ColumnCount - keys.Count - trailing)],
+                    (long)Math.Min(options.MaxRowsPerFile, long.MaxValue), (long)Math.Min(approxBytesPerFile, long.MaxValue), budget,
+                    Environment.ProcessorCount, options.SyncOnClose != PlSyncOnClose.None), describe, pathFor);
+                sink.Write(ready, options.KeysPreGrouped);
+            }
+            finally
+            {
+                foreach (IArrowArray key in computed) key.Dispose();
+                foreach (ReshapedBatch shaped in reshaped) shaped.Dispose();
+                foreach (RecordBatch chunk in chunks) chunk.Dispose();
+            }
+
+            // A chunk with its keys first; it shares the chunk's arrays (never disposed apart).
+            RecordBatch Keyed(RecordBatch chunk, Func<RecordBatch, IArrowArray[]> keysOf)
+            {
+                IArrowArray[] own = keysOf(chunk);
+                computed.AddRange(own);
+                IEnumerable<Field> fields = own.Select(static (k, i) => new Field($"__partition_key_{i}", k.Data.DataType, true));
+                return new(new Schema([.. fields, .. chunk.Schema.FieldsList], null), [.. own, .. chunk.Arrays], chunk.Length);
+            }
         }
     }
 

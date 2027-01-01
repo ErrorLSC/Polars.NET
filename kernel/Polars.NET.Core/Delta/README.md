@@ -18,7 +18,7 @@ The public C# and F# APIs reach it through `Wrappers/Wrappers.Delta.cs` and `Wra
 | SHALLOW CLONE, CONVERT TO DELTA | `DeltaKernelClone`, `DeltaKernelConvert` |
 | VACUUM, RESTORE, DESCRIBE HISTORY | `DeltaKernelVacuum`, `DeltaKernelHistory` |
 | A table's storage, cloud settings, object stores | `Storage/` (`TableStorage.Open`, `CloudArgs`, `ObjectStoreFileSystem`) |
-| Data files streamed into files split by keys, size and rows (Delta and Iceberg) | `ManagedSink.Sink` / `SinkKeyed` |
+| Data files streamed into files split by keys, size and rows (Delta and Iceberg) | `ManagedSink.Sink` |
 | A commit followed by a checkpoint when one is due | `TableCommits.CommitAsync` (Seseragi, `Delta/Write/`) |
 
 ## Rules
@@ -41,7 +41,7 @@ The public C# and F# APIs reach it through `Wrappers/Wrappers.Delta.cs` and `Wra
 | `DeltaKernelScan.cs` | `KernelScanOptions`, `DeltaKernelScan`: a snapshot (or a change-feed range) as one lazy frame: partition values as constants, deletion vectors applied, logical names under column mapping, widened columns cast up, row-tracking ids, variant tables through the managed Parquet reader. Shared helpers DML, merge and write use (`ScanFile`, `FileScanContext`, `RowIsListed`, `EngineType`, `CastTo`). |
 | `DeltaScanOrigin.cs` | How a scan was made (version and a re-scan callback), so the LINQ/SQL compiler can scan again with a row filter that skips files. |
 | `VariantColumns.cs` | `variantAsJson`: every variant column, at any depth, as Spark's `to_json` text. |
-| `DeltaKernelWrite.cs` | `KernelWriteOptions`, `KernelWriteMode`, `DeltaKernelWrite`: writes (modes, schema evolution, identity, defaults, generated columns, constraints, names in the table's spelling by Seseragi's `TableSpelling`); `WriteFiles` / `WriteChangeFiles` for DML and OPTIMIZE; engine → Delta types; partition values. (A new table's metadata and protocol, file names, statistics and commits: Seseragi, `Delta/Write/`.) |
+| `DeltaKernelWrite.cs` | `KernelWriteOptions`, `KernelWriteMode`, `DeltaKernelWrite`: writes (modes, schema evolution, identity, defaults, generated columns, constraints, names in the table's spelling by Seseragi's `TableSpelling`); `WriteFiles` / `WriteChangeFiles` for DML and OPTIMIZE; engine → Delta types. (A new table's metadata and protocol, file names, partition values, statistics and commits: Seseragi, `Delta/Write/`.) |
 | `ManagedSink.cs` | Engine batches streamed into data files through Seseragi's `DatasetSink`, split by keys, size and rows, with field ids and Parquet maps (Delta and Iceberg). |
 | `DeltaKernelCreate.cs` | CREATE / REPLACE / CREATE OR REPLACE TABLE with identity, generated and default columns and clustering; a catalog-managed table's version 0. |
 | `DeltaKernelClone.cs` | SHALLOW CLONE and CONVERT TO DELTA of a Parquet directory: the storages opened (a clone's two with one provider), the work Seseragi's `ShallowClone` and `ConvertToDelta`. |

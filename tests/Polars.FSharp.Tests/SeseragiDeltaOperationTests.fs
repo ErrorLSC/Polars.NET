@@ -210,15 +210,17 @@ let ``Delete on an append-only table is refused`` () =
         Assert.Contains("append-only", e.Message)
         Assert.Equal<int list>([ 1; 2 ], ids path))
 
-[<Fact>]
-let ``Writes reject nulls in NOT NULL columns, nested fields included`` () =
+[<Theory>]
+[<InlineData(false)>]
+[<InlineData(true)>]
+let ``Writes reject nulls in NOT NULL columns, nested fields included`` (isPartitioned: bool) =
     withTable "not_null" (fun path ->
         // A table whose schema declares id NOT NULL and s.k NOT NULL inside a nullable struct.
         let schema =
             """{"type":"struct","fields":[{"name":"id","type":"integer","nullable":false,"metadata":{}},"""
             + """{"name":"s","type":{"type":"struct","fields":[{"name":"k","type":"string","nullable":false,"metadata":{}}]},"nullable":true,"metadata":{}}]}"""
         let fs = LocalFileSystem path
-        let metadata = MetadataAction(Id = Guid.NewGuid().ToString(), SchemaString = schema)
+        let metadata = MetadataAction(Id = Guid.NewGuid().ToString(), SchemaString = schema, PartitionColumns = (if isPartitioned then [| "id" |] else [||]))
         Transaction.Create(fs, ProtocolAction(MinReaderVersion = 1, MinWriterVersion = 2), metadata).Commit() |> ignore
 
         let rows (ids: Nullable<int> list) (keys: string list) (structNull: bool list) =

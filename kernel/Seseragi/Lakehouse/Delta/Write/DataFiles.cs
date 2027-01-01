@@ -90,7 +90,7 @@ internal static class DataFiles
         return (ulong)bytes;
     }
 
-    public static bool HasNotNullInside(StructType type) =>
+    private static bool HasNotNullInside(StructType type) =>
         type.Fields.Any(f => !f.Nullable || (f.Type is StructType s && HasNotNullInside(s)));
 
     /// <summary>
@@ -184,29 +184,54 @@ internal static class DataFiles
     };
 
     /// <summary>
-    /// The path of a field of a struct that is declared NOT NULL and has a null where the struct has none, as Spark checks it; null where there is none such. Fields within lists and maps are
-    /// not looked at, nor is the column itself.
+    /// The path of a column or a field of a struct that is declared NOT NULL and has a null, as Spark checks it: a field only where all the structs around it are there. Null where there is none such.
+    /// A column of plain values is not looked at, whose nulls the footers count (<see cref="Added"/>), nor are fields within lists and maps.
     /// </summary>
     public static string? NullInside(IArrowArray array, StructField column)
     {
-        if (column.Type is not DeltaStruct type || !HasNotNullInside(type) || array is not StructArray record) return null;
-        for (int f = 0; f < type.Fields.Count; f++)
+        return LooksInside(column) ? Find(array, column, column.Name, []) : null;
+
+        static string? Find(IArrowArray values, StructField field, string path, StructArray[] around)
         {
-            StructField field = type.Fields[f];
-            IArrowArray values = record.Fields[f];
             if (!field.Nullable && values.NullCount != 0)
             {
-                for (int row = 0; row < record.Length; row++)
-                    if (values.IsNull(row) && !record.IsNull(row)) return $"{column.Name}.{field.Name}";
+                for (int row = 0; row < values.Length; row++)
+                    if (values.IsNull(row) && IsThere(around, row)) return path;
             }
-            if (NullInside(values, field) is { } path) return $"{column.Name}.{path}";
+            if (field.Type is not DeltaStruct type || !HasNotNullInside(type) || values is not StructArray record) return null;
+            for (int f = 0; f < type.Fields.Count; f++)
+            {
+                if (Find(record.Fields[f], type.Fields[f], $"{path}.{type.Fields[f].Name}", [.. around, record]) is { } found) return found;
+            }
+            return null;
         }
-        return null;
+
+        static bool IsThere(StructArray[] around, int row)
+        {
+            foreach (StructArray record in around)
+                if (record.IsNull(row)) return false;
+            return true;
+        }
+    }
+
+    /// <summary>Whether <see cref="NullInside"/> may find something in a column.</summary>
+    public static bool LooksInside(StructField column) =>
+        column.Type is DeltaStruct or DeltaArray or DeltaMap && (!column.Nullable || column.Type is DeltaStruct type && HasNotNullInside(type));
+
+    /// <summary>The values of a partition in the text form of the log, by the columns' logical names, from the first of its rows, whose first keys they are (null: a table without partitions).</summary>
+    /// <exception cref="DeltaNotNullViolationException">A partition column declared NOT NULL has none.</exception>
+    /// <exception cref="NotSupportedException">A column is of a type whose values the log has no text for.</exception>
+    public static Dictionary<string, string?> PartitionValues(PartitionRow? row, StructType schema, string[] partitions)
+    {
+        Dictionary<string, string?> values = new(StringComparer.Ordinal);
+        for (int p = 0; p < partitions.Length; p++) values[partitions[p]] = PartitionText(row!.Value.Keys[p], row.Value.Row, schema.Field(partitions[p])!.Type);
+        // (An empty text is none for a partition.)
+        string[] missing = [.. partitions.Where(p => values[p] is null && !schema.Field(p)!.Nullable)];
+        return missing.Length == 0 ? values : throw new DeltaNotNullViolationException(missing);
     }
 
     /// <summary>A partition's value as the log writes it; null for a null, and for an empty text, which is none to Hive's paths.</summary>
-    /// <exception cref="NotSupportedException">The column is of a type no partition has.</exception>
-    public static string? PartitionText(IArrowArray values, int row, DeltaType type)
+    private static string? PartitionText(IArrowArray values, int row, DeltaType type)
     {
         if (values.IsNull(row)) return null;
         return values switch
@@ -223,7 +248,7 @@ internal static class DataFiles
             Date32Array a => SparkDates.FormatDate(a.Values[row]),
             TimestampArray a => type is PrimitiveType { Name: PrimitiveType.Timestamp } ? SparkDates.FormatUtcPartition(a.Values[row]) : SparkDates.FormatNtzPartition(a.Values[row]),
             Decimal128Array a => DecimalText.Format(ArrowBytes.Unscaled(a, row), ((ArrowTypes.Decimal128Type)a.Data.DataType).Scale, strip: false),
-            _ => throw new NotSupportedException($"A table is not partitioned by a column of the type {type}."),
+            _ => throw new NotSupportedException($"Rows are not written to a table that is partitioned by a column of the type {type}: the log has no text for its values that reads back as they are."),
         };
     }
 }

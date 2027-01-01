@@ -483,22 +483,14 @@ public static class IcebergKernelWrite
         };
         var named = new NewDataFiles(locations, spec, fileFormat);
         Func<RecordBatch, ReshapedBatch>? reshape = ColumnFit.Reshaper(written, reshaped, location);
-        ManagedSink.SinkResult sunk;
+        PartitionKeys? keys = spec.Fields.Count == 0 ? null : new(spec, written);
+        ManagedSink.SinkResult<object?[]> sunk;
         try
         {
-            if (spec.Fields.Count == 0)
-            {
-                sunk = ManagedSink.Sink<object?>(store, shaped, [], false, exported => (WriterSchema.Of(exported, written), null),
-                    static _ => null, (_, index) => named.Name(null, [], index), options, fileSize ?? WriteSettings.TargetFileSize(m.Properties), inspect, trailing,
-                    format, cancellationToken, reshape);
-            }
-            else
-            {
-                var keys = new PartitionKeys(spec, written);
-                sunk = ManagedSink.SinkKeyed(store, shaped, keys.Count, keys.Compute, row => keys.Values(row.Keys, row.Row),
-                    exported => (WriterSchema.Of(exported, written), null), (values, index) => named.Name(keys.PathOf(values), values, index), options, fileSize ?? WriteSettings.TargetFileSize(m.Properties), inspect, trailing, format,
-                    cancellationToken, reshape);
-            }
+            sunk = ManagedSink.Sink(store, shaped, keys is null ? ManagedSink.Keys.None : new(keys.Count, EmptyIsNull: false, keys.Compute),
+                row => row is { } first ? keys!.Values(first.Keys, first.Row) : [], exported => (WriterSchema.Of(exported, written), null),
+                (values, index) => named.Name(keys?.PathOf(values), values, index), options, fileSize ?? WriteSettings.TargetFileSize(m.Properties), inspect, trailing,
+                format, cancellationToken, reshape);
         }
         catch (Kaminari.Seseragi.Files.Orc.OrcValueException e)
         {
@@ -508,16 +500,16 @@ public static class IcebergKernelWrite
         try
         {
             var config = new MetricsConfig(written, m.Properties);
-            return [.. sunk.Files.Select(file => named.Entry(file.Relative, file.Size, file.Rows, (object?)file.Footer ?? file.Orc, config, sortOrderId))];
+            return [.. sunk.Files.Select(file => named.Entry(file.Path, file.Bytes, file.Rows, file.Footer, config, sortOrderId))];
         }
         catch
         {
-            foreach (ManagedSink.Written file in sunk.Files) store.Delete(file.Relative);
+            foreach (SunkFile<object?[]> file in sunk.Files) store.Delete(file.Path);
             throw;
         }
         finally
         {
-            foreach (ManagedSink.Written file in sunk.Files) file.Footer?.Dispose();
+            sunk.Release();
         }
     }
 

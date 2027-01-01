@@ -315,51 +315,6 @@ internal static class DeltaKernelWrite
         }
     }
 
-    /// <summary>
-    /// Rejects rows with a null in a column the schema declares <c>nullable: false</c>. A nested field counts only
-    /// where the struct holding it is not null, as Spark checks it. Arrays and maps are not checked.
-    /// </summary>
-    internal static void EnsureNotNull(DataFrameHandle df, StructType schema)
-    {
-        List<(string Path, Func<ExprHandle> Violation)> checks = [];
-        foreach (StructField field in schema.Fields)
-            Collect(field, [field.Name], parentsPresent: null);
-        if (checks.Count == 0 || PolarsWrapper.DataFrameHeight(df) == 0) return;
-
-        ExprHandle[] exprs = [.. checks.Select((c, i) => PolarsWrapper.Alias(PolarsWrapper.Any(c.Violation(), ignoreNulls: true), $"c{i}"))];
-        using EngineRow row = EngineExprs.OneRow(df, exprs);
-        string[] violated = [.. checks.Where((_, i) => row.IsTrue(i)).Select(c => c.Path)];
-        if (violated.Length > 0)
-            throw new DeltaNotNullViolationException(violated);
-
-        void Collect(StructField field, string[] path, Func<ExprHandle>? parentsPresent)
-        {
-            ExprHandle column() => Access(path);
-            if (!field.Nullable)
-            {
-                Func<ExprHandle>? present = parentsPresent;
-                checks.Add((string.Join('.', path), present is null
-                    ? () => PolarsWrapper.IsNull(column())
-                    : () => PolarsWrapper.And(present(), PolarsWrapper.IsNull(column()))));
-            }
-            if (field.Type is StructType nested)
-            {
-                Func<ExprHandle> here = parentsPresent is null
-                    ? () => PolarsWrapper.IsNotNull(column())
-                    : () => PolarsWrapper.And(parentsPresent(), PolarsWrapper.IsNotNull(column()));
-                foreach (StructField child in nested.Fields)
-                    Collect(child, [.. path, child.Name], here);
-            }
-        }
-
-        static ExprHandle Access(string[] path)
-        {
-            ExprHandle e = PolarsWrapper.Col(path[0]);
-            for (int i = 1; i < path.Length; i++) e = PolarsWrapper.StructFieldByName(e, [path[i]]);
-            return e;
-        }
-    }
-
     /// <summary>The rows in the table's column order, every column cast to the exact type the table reads (<see cref="NormalizeLazy"/>).</summary>
     internal static DataFrameHandle Normalize(DataFrameHandle df, StructType schema) =>
         PolarsWrapper.LazyCollect(NormalizeLazy(PolarsWrapper.DataFrameToLazy(PolarsWrapper.CloneDataFrame(df)), schema), PlEngine.Auto);
@@ -371,7 +326,7 @@ internal static class DeltaKernelWrite
     /// <summary>
     /// Streams the rows of <paramref name="data"/> (consumed) into data files: the engine's partitioned sink splits
     /// them by partition and size and writes each file at a path chosen here; the statistics come from the file
-    /// footers afterwards. Nothing is collected, except to check NOT NULL fields inside structs. Columns the data lacks
+    /// footers afterwards. Columns the data lacks
     /// take their defaults, then generated columns it lacks are computed (one it has is checked, as every constraint).
     /// </summary>
     private static List<AddAction> StreamFiles(
@@ -436,8 +391,8 @@ internal static class DeltaKernelWrite
     }
 
     /// <summary>
-    /// Data files of normalized rows (consumed), with statistics and NOT NULL checks from their footers, and, with
-    /// <paramref name="checkConstraints"/>, the table's CHECK constraints and column invariants checked on every row
+    /// Data files of normalized rows (consumed), with statistics and NOT NULL checks from their footers (of nested columns,
+    /// whose nulls footers do not tell, on the rows as they stream), and, with <paramref name="checkConstraints"/>, the table's CHECK constraints and column invariants checked on every row
     /// as it streams (Spark checks every row it writes, a rewrite's too, except the rows a DELETE keeps).
     /// </summary>
     private static List<AddAction> SunkFiles(
@@ -447,19 +402,10 @@ internal static class DeltaKernelWrite
         CancellationToken cancellationToken = default)
     {
         if (checkConstraints) rows = DeltaConstraintCheck.Apply(rows, schema, tableProperties);
-        if (checkNotNull && schema.Fields.Any(f => (f.Type is StructType s && DataFiles.HasNotNullInside(s)) || (!f.Nullable && f.Type is StructType or ArrayType or MapType)))
-        {
-            // Footers count nulls of primitive columns only (and a null inside a null struct is fine, which they
-            // cannot tell apart): check NOT NULL nested columns on the rows.
-            using DataFrameHandle collected = PolarsWrapper.LazyCollect(rows, PlEngine.Auto);
-            EnsureNotNull(collected, schema);
-            rows = PolarsWrapper.DataFrameToLazy(PolarsWrapper.CloneDataFrame(collected));
-        }
-
         int prefixLength = tableProperties is null ? 0 : FilePrefixes.ForDataFiles(tableProperties);
         List<WrittenFile> files = SinkFiles(
             fileSystem, rows, schema, partitions, changeData: false, options, approxBytesPerFile, prefixLength, materialized,
-            bucketColumn, tableProperties, cancellationToken);
+            bucketColumn, tableProperties, checkNotNull, cancellationToken);
 
         return DataFiles.Added(files, schema, partitions, now, tableProperties, checkNotNull);
     }
@@ -471,11 +417,12 @@ internal static class DeltaKernelWrite
     /// </summary>
     /// <param name="prefixLength">The length of the random directory of each file, which then replaces the partition
     /// directories and <c>_change_data</c>; 0 for those (see <see cref="FilePrefixes.ForDataFiles"/>).</param>
+    /// <param name="checkNotNull">Refuse a null in a nested column that may have none (<see cref="DataFiles.NullInside"/>).</param>
     private static List<WrittenFile> SinkFiles(
         TrackingFileSystem fileSystem, LazyFrameHandle rows, StructType schema, string[] partitions, bool changeData,
         KernelWriteOptions options, ulong approxBytesPerFile, int prefixLength, (string RowId, string CommitVersion)? materialized,
         string? bucketColumn = null, IReadOnlyDictionary<string, string>? tableProperties = null,
-        CancellationToken cancellationToken = default)
+        bool checkNotNull = false, CancellationToken cancellationToken = default)
     {
         StructField[] dataFields = [.. schema.Fields.Where(f => !partitions.Contains(f.Name))];
         // IcebergCompat 2 and 3 (as Delta writes them): the partition columns are in the files too, after the data
@@ -507,38 +454,24 @@ internal static class DeltaKernelWrite
         ];
         using LazyFrameHandle shaped = PolarsWrapper.LazySelect(rows, columns); // consumed by the sink
 
-        List<(string Relative, Dictionary<string, string?> Values)> written = [];
         string suffix = CodecSuffix(options.Compression);
-        string[] notNullPartitions = [.. partitions.Where(p => !schema.Field(p)!.Nullable)];
-        string[] sinkKeys = bucketColumn is null ? keyColumns : [.. keyColumns, bucketColumn];
+        int keyCount = partitions.Length + (bucketColumn is null ? 0 : 1);
+        int[] inspected = checkNotNull ? [.. Enumerable.Range(0, dataFields.Length).Where(f => DataFiles.LooksInside(dataFields[f]))] : [];
         // The managed writer, into any store (one that cannot stream holds each file in native memory until it is
-        // published, counted against the sink's memory budget): files paired with their partition values by path.
-        ManagedSink.SinkResult sunk = ManagedSink.Sink(
-            fileSystem, shaped, sinkKeys, options.KeysPreGrouped, fileFields, Describe, PathFor, options, approxBytesPerFile, cancellationToken);
+        // published, counted against the sink's memory budget). An empty string is the null partition's, as Hive's paths have it.
+        ManagedSink.SinkResult<Dictionary<string, string?>> sunk = ManagedSink.Sink(
+            fileSystem, shaped, new ManagedSink.Keys(keyCount, EmptyIsNull: true), row => DataFiles.PartitionValues(row, schema, partitions),
+            exported => DataFiles.WriterSchema(exported, fileFields), PathFor, options, approxBytesPerFile, inspected.Length > 0 ? Inspect : null, cancellationToken: cancellationToken);
         if (sunk.ClosedForMemory > 0)
             System.Diagnostics.Trace.TraceInformation($"{sunk.ClosedForMemory} data files were closed before their target size to hold the memory the open files take.");
-        Dictionary<string, Dictionary<string, string?>> valuesOf = written.ToDictionary(w => w.Relative, w => w.Values, StringComparer.Ordinal);
-        try
-        {
-            return [.. sunk.Files.Select(f => new WrittenFile(f.Relative, valuesOf[f.Relative], f.Size, f.Footer!))]; // Parquet files: footers
-        }
-        catch
-        {
-            foreach (ManagedSink.Written file in sunk.Files) file.Footer?.Dispose();
-            throw;
-        }
+        return [.. sunk.Files.Select(static f => new WrittenFile(f.Path, f.Partition, f.Bytes, (ParquetFooter)f.Footer!))];
 
-        // The partition values of the rows whose key values are the one row of `keys` (none without sink keys),
-        // checked against the table's NOT NULL partition columns.
-        Dictionary<string, string?> Describe(DataFrameHandle? keys)
+        void Inspect(Apache.Arrow.RecordBatch chunk)
         {
-            Dictionary<string, string?> values = PartitionValues(keys, schema, partitions, keyColumns);
-            foreach (string p in notNullPartitions)
+            foreach (int f in inspected)
             {
-                if (values[p] is null)
-                    throw new DeltaNotNullViolationException([p]);
+                if (DataFiles.NullInside(chunk.Column(keyCount + f), dataFields[f]) is { } path) throw new DeltaNotNullViolationException([path]);
             }
-            return values;
         }
 
         // Names file `index` of the partition of these values, tracked before it is written (deleted again if the
@@ -547,7 +480,6 @@ internal static class DeltaKernelWrite
         {
             string relative = DataFiles.PathOf(schema, partitions, values, index, changeData, prefixLength, suffix);
             fileSystem.Track(relative);
-            written.Add((relative, values));
             return relative;
         }
     }
@@ -673,48 +605,6 @@ internal static class DeltaKernelWrite
         for (int i = 0; i < (extraColumns?.Length ?? 0); i++) exprs[schema.Fields.Count + i] = PolarsWrapper.Col(extraColumns![i]);
         return PolarsWrapper.LazySelect(lf, exprs);
     }
-
-    /// <summary>The partition values of one group in the text form of the log; null for a null value.</summary>
-    private static Dictionary<string, string?> PartitionValues(DataFrameHandle? group, StructType schema, string[] partitions, string[]? columns = null)
-    {
-        var values = new Dictionary<string, string?>(StringComparer.Ordinal);
-        if (partitions.Length == 0 || group is null) return values;
-
-        // The frame's column of each partition column: under its own name, or the one given.
-        columns ??= partitions;
-        string ColumnOf(string p) => columns[Array.IndexOf(partitions, p)];
-        string[] floating = [.. partitions.Where(p => schema.Field(p)!.Type is PrimitiveType { Name: PrimitiveType.Float or PrimitiveType.Double })];
-        ExprHandle[] exprs =
-        [
-            .. partitions.Select(p => PolarsWrapper.Alias(PolarsWrapper.First(Comparable(ColumnOf(p), schema.Field(p)!.Type), ignoreNulls: false), p)),
-            .. floating.Select(p => PolarsWrapper.Alias(PolarsWrapper.First(NonFinite(ColumnOf(p)), ignoreNulls: false), NonFiniteKey(p))),
-        ];
-        using EngineRow row = EngineExprs.OneRow(group, exprs);
-        for (int i = 0; i < partitions.Length; i++)
-        {
-            string p = partitions[i];
-            values[p] = row.IsNull(i) ? null : FormatValue(row, i, schema.Field(p)!.Type, forStatistics: false);
-            if (values[p] is { Length: 0 }) values[p] = null; // an empty string partition is null, as Spark writes it
-        }
-        // NaN and the infinities, which JSON has no number for (the engine writes them as null), as Spark writes them.
-        for (int i = 0; i < floating.Length; i++)
-        {
-            if (row.String(partitions.Length + i) is { } text) values[floating[i]] = text;
-        }
-        return values;
-
-        static string NonFiniteKey(string p) => "\u0001nonfinite:" + p;
-    }
-
-    /// <summary>
-    /// A floating column's NaN and infinities as Spark writes them in partition values (Java's <c>Double.toString</c>:
-    /// <c>NaN</c>, <c>Infinity</c>, <c>-Infinity</c>), null for every other value.
-    /// </summary>
-    private static ExprHandle NonFinite(string column) =>
-        PolarsWrapper.IfElse(PolarsWrapper.ExprIsNan(PolarsWrapper.Col(column)), PolarsWrapper.Lit("NaN"),
-            PolarsWrapper.IfElse(PolarsWrapper.Eq(PolarsWrapper.Col(column), PolarsWrapper.Lit(double.PositiveInfinity)), PolarsWrapper.Lit("Infinity"),
-                PolarsWrapper.IfElse(PolarsWrapper.Eq(PolarsWrapper.Col(column), PolarsWrapper.Lit(double.NegativeInfinity)), PolarsWrapper.Lit("-Infinity"),
-                    PolarsWrapper.LitNull())));
 
     /// <summary>The <c>stats</c> JSON of a data file: row count, and per column minimum, maximum and null count.</summary>
     internal static string Statistics(DataFrameHandle group, StructField[] fields)

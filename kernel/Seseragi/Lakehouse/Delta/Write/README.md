@@ -13,6 +13,8 @@ Internal; the types are in the namespace `Kaminari.Seseragi.Lakehouse.Delta`, as
 | CHECK constraints, generated columns and defaults bound over the table's columns | `TableExpressions` (`Bind`, `Generated`, `Defaults`, `BindNewCheck`) |
 | A column change refused because an expression reads the column | `TableExpressions.RefuseDependents` |
 | The path, size and Arrow schema of a data file | `DataFiles` (`PathOf`, `TargetFileSize`, `WriterSchema`, `InFile`) |
+| The values of a partition as the log writes them, from a sink's `PartitionRow` | `DataFiles.PartitionValues` |
+| A null where a struct's field, a struct, a list or a map may have none | `DataFiles.NullInside`, batch by batch |
 | The actions of files just written | `DataFiles.Added`, and `Changes` for change data, from each one's `WrittenFile` |
 | The rows an operation touches, by file | `RowsByFile`, collected with `RowsByFile.Builder` |
 | The files an OPTIMIZE puts together, the partitions it is asked for, and its commit | `Compaction`; of a clustered table `Cubes` |
