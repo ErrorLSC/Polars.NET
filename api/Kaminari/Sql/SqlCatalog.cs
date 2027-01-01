@@ -351,7 +351,7 @@ public sealed partial class SqlCatalog : IDisposable
 
     internal async ValueTask<Query> QueryAsync(SqlStatementText statement, bool async, CancellationToken cancellationToken)
     {
-        // (Files are opened once for the query, and read each time it runs.)
+        // (Files it names are looked up each time it runs; those a view names later are opened then.)
         ConcurrentDictionary<string, ILogicalTableSource> files = [];
         Kernel.SqlReading reading = await ReadingAsync(statement, files, async, cancellationToken).ConfigureAwait(false);
         return new((PlannedTable)LiveTable.Of(() => Made(reading), () => Made(DualMode.Sync(FilesAsync(statement, files, false, CancellationToken.None)))));
@@ -422,7 +422,7 @@ public sealed partial class SqlCatalog : IDisposable
         };
         return change.Rows?.Value is { } rows ? Plan(rows, does + change.Name) : does + change.Name + ": no rows are read";
 
-        static string Plan(PlannedTable rows, string above) => PlanRun.Explain(new Query(rows).Planned(), above);
+        static string Plan(PlannedTable rows, string above) => PlanRun.Explain(DualMode.Sync(new Query(rows).PlannedAsync(false, CancellationToken.None)), above);
     }
 
     internal async ValueTask<long> RunAsync(SqlStatementText statement, bool async, CancellationToken cancellationToken)
@@ -464,10 +464,25 @@ public sealed partial class SqlCatalog : IDisposable
             }
             foreach (string name in text.Reads.Tables)
             {
-                if (views.Add(name) && _tables.ViewOf(name)?.Value is { } view) texts.Enqueue((view.Text, view.Reads));
+                if (!views.Add(name)) continue;
+                if (_tables.ViewOf(name)?.Value is { } view) texts.Enqueue((view.Text, view.Reads));
+                else if (_tables.GivenOf(name)?.Value is { } given) await LiveTables.PlanAsync(() => LookedAt(given), async, cancellationToken).ConfigureAwait(false);
             }
         }
         return SqlFrontend.Reading(_tables, EngineBackend.Instance, opened, ListTable);
+
+        // (Files it reads are looked up for it. What is wrong with it is told where the text reads it, if it does: a common table expression may have its name.)
+        static ILogicalTableSource LookedAt(ILogicalTableSource given)
+        {
+            try
+            {
+                return TableAsk.Latest(given);
+            }
+            catch (Exception e) when (e is not OperationCanceledException)
+            {
+                return given;
+            }
+        }
     }
 
     // The table of a list's values. (Each type by name: code for one is made at compile time, which Native AOT needs.)

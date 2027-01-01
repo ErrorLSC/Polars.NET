@@ -243,7 +243,9 @@ record Sale(string Region, decimal Amount, DateOnly Day, bool Paid);
   * Columns of one name that are read side by side are told apart by their tables (`shops.id`), or by a number where those do not do it: `city#1`, `city#2`, first given on a line `Names: city#1 = city`.
   * It is for people to read; another version may write it otherwise.
 * **Views in SQL**: `CREATE VIEW v AS SELECT ...` keeps the text of a query, read anew each time: rows inserted later are seen, and files it names are listed again. A table it reads may be altered or dropped: the view then
-  says so when it is read, and works again once there is such a table. `catalog.Add("v", catalog.Query(..))` reads its tables anew each time, too; files named in a `Query` are those there were when it was made.
+  says so when it is read, and works again once there is such a table. `catalog.Add("v", catalog.Query(..))` reads its tables anew each time, too.
+* **A query over files** is a statement as well: each run lists them again, and reads those there are then, as they are then. Files that are the same by their size and the time they were written (or the store's tag) are not opened for
+  their columns and statistics again. Of a directory of very many files, or in a store far away, the listing is felt: `ToDataFrame()` keeps rows that are queried again and again.
 * **Files named in SQL**: `SELECT * FROM 'sales/*.parquet'`, `FROM read_csv('sales.csv', delim := ';', types := {'code': 'VARCHAR'})`. **Off unless the program says `new SqlCatalog { AllowFileReads = true }`**: whoever writes the text
   then reads every file the program may read, and no text can switch it on. `COPY` reads by the same rule; that it writes is up to the program, which calls `Execute` for it.
   * The path is a file, a directory or a glob, in single quotes; its extension says the format (`.parquet`, `.csv`, `.tsv`, `.json`, `.jsonl`, `.arrow`, `.avro`, `.orc`, `.xlsx`, `.xlsb`, `.xls`, `.ods`). Without an alias the table goes by the file's name: `SELECT a.id FROM 'a.csv'`.

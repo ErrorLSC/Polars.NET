@@ -73,7 +73,6 @@ type internal SqlReading(catalog: SqlCatalog, plan: ISqlCatalog -> string -> Sql
                     |> List.map (fun (registered, table) ->
                         tablesFound.[registered] <- struct ({ name with Text = registered; Quoted = true }, table)
                         match table with
-                        | SqlTable.Given(:? PlannedTable as query) -> registered, query.Latest :> ILogicalTableSource
-                        | SqlTable.Given source
+                        | SqlTable.Given source -> registered, TableAsk.Latest source
                         | SqlTable.Made(_, source) -> registered, source
                         | SqlTable.View view -> registered, this.View view)

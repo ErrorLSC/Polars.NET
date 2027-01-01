@@ -107,11 +107,11 @@ public sealed class Query<T> : IOrderedQueryable<T>, IRootQuery, IInternalQueryE
             };
 
     /// <summary>The query bound for the engine, or its refusal: nothing is read here.</summary>
-    private (CompiledQuery Query, RowReading Reading) Bind()
+    private ValueTask<(CompiledQuery Query, RowReading Reading)> BindAsync(bool async, CancellationToken cancellationToken) => LiveTables.PlanAsync(() =>
     {
         var (compiled, reading) = Planned();
         return (PlanRun.Bind(compiled.Plan, compiled.Sources, _provider.Options, compiled.InOrder), reading);
-    }
+    }, async, cancellationToken);
 
     /// <summary>The query's plan, the engine's as a whole, or its refusal.</summary>
     private (CompiledLogicalQuery Compiled, RowReading Reading) Planned()
@@ -147,10 +147,10 @@ public sealed class Query<T> : IOrderedQueryable<T>, IRootQuery, IInternalQueryE
         cancellationToken.ThrowIfCancellationRequested();
         if (InPlace is { } other)
         {
-            other.Planned(); // (Of elements that are made of the rows this is the refusal.)
+            await other.PlannedAsync(async, cancellationToken).ConfigureAwait(false); // (Of elements that are made of the rows this is the refusal.)
             throw Refusals.Upcast(typeof(T), null);
         }
-        var (compiled, reading) = Planned();
+        var (compiled, reading) = await LiveTables.PlanAsync(Planned, async, cancellationToken).ConfigureAwait(false);
         CompiledQuery query = PlanRun.Bind(compiled.Plan, compiled.Sources, _provider.Options, compiled.InOrder);
         if (folding is { } said) reading = reading with { Folding = said };
         FrameColumns columns = FrameColumns.Of(query.Schema, FileColumns.MembersOf<T>(), name ?? ValueNames.Of(compiled.Plan, compiled.Sources, query.Schema.FieldsList[0].Name));
@@ -170,17 +170,17 @@ public sealed class Query<T> : IOrderedQueryable<T>, IRootQuery, IInternalQueryE
     void IBoundQuery.EnsureRuns()
     {
         if (InPlace is { } other) other.EnsureRuns();
-        else Bind();
+        else DualMode.Sync(BindAsync(false, CancellationToken.None));
     }
 
-    PlannedRows IBoundQuery.Planned()
+    async ValueTask<PlannedRows> IBoundQuery.PlannedAsync(bool async, CancellationToken cancellationToken)
     {
-        if (InPlace is { } other) return other.Planned();
-        CompiledLogicalQuery compiled = Planned().Compiled;
+        if (InPlace is { } other) return await other.PlannedAsync(async, cancellationToken).ConfigureAwait(false);
+        CompiledLogicalQuery compiled = (await LiveTables.PlanAsync(Planned, async, cancellationToken).ConfigureAwait(false)).Compiled;
         return new(compiled.Plan, compiled.Sources, compiled.InOrder, _provider.Options, typeof(T), FileColumns.MembersOf<T>());
     }
 
-    PlannedRows IBoundQuery.Beneath() => InPlace?.Beneath() ?? ((IBoundQuery)this).Planned();
+    PlannedRows IBoundQuery.Beneath() => InPlace?.Beneath() ?? DualMode.Sync(((IBoundQuery)this).PlannedAsync(false, CancellationToken.None));
 
     async ValueTask<IEnumerable> IBoundQuery.ElementsAsync(bool async, CancellationToken cancellationToken) =>
         await ((IBoundQuery)this).ListAsync<T>(async, cancellationToken).ConfigureAwait(false);
@@ -188,7 +188,7 @@ public sealed class Query<T> : IOrderedQueryable<T>, IRootQuery, IInternalQueryE
     IEnumerator<TAs> IBoundQuery.Elements<TAs>()
     {
         if (InPlace is { } other) return other.Elements<TAs>();
-        var (query, reading) = Bind();
+        var (query, reading) = DualMode.Sync(BindAsync(false, CancellationToken.None));
         IEnumerable<T> rows = PlanRun.Rows<T>(query, reading);
         return (rows as IEnumerable<TAs> ?? rows.Cast<TAs>()).GetEnumerator();
     }
@@ -201,7 +201,7 @@ public sealed class Query<T> : IOrderedQueryable<T>, IRootQuery, IInternalQueryE
             await foreach (TAs row in other.ElementsAsync<TAs>(cancellationToken).ConfigureAwait(false)) yield return row;
             yield break;
         }
-        var (query, reading) = Bind();
+        var (query, reading) = await BindAsync(true, cancellationToken).ConfigureAwait(false);
         await foreach (T row in PlanRun.RowsAsync<T>(query, reading, cancellationToken).ConfigureAwait(false)) yield return (TAs)(object?)row!;
     }
 
@@ -209,7 +209,7 @@ public sealed class Query<T> : IOrderedQueryable<T>, IRootQuery, IInternalQueryE
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (InPlace is { } other) return await other.ListAsync<TAs>(async, cancellationToken).ConfigureAwait(false);
-        var (query, reading) = Bind();
+        var (query, reading) = await BindAsync(async, cancellationToken).ConfigureAwait(false);
         List<T> rows = await PlanRun.ListAsync<T>(query, reading, int.MaxValue, async, cancellationToken).ConfigureAwait(false);
         return rows as List<TAs> ?? [.. rows.Cast<TAs>()];
     }
@@ -263,7 +263,7 @@ public sealed class Query<T> : IOrderedQueryable<T>, IRootQuery, IInternalQueryE
 internal sealed class QueryProvider(ILogicalTableSource root, EngineOptions? options) : IQueryProvider
 {
     /// <summary>The table every query of this provider reads first.</summary>
-    public ILogicalTableSource Root => root is PlannedTable query ? query.Latest : root;
+    public ILogicalTableSource Root => TableAsk.Latest(root);
 
     /// <summary>The engine's options: null for those it has of itself.</summary>
     public EngineOptions? Options => options;

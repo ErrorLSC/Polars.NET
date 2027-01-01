@@ -45,7 +45,7 @@ public sealed partial class Query
 
     /// <summary>The columns of the rows: their names and types, as the engine gives them (texts as views). Nothing is read for it but what plans the query.</summary>
     /// <exception cref="NotSupportedException">The engine does not run the query as a whole.</exception>
-    public TableSchema Schema => Current(runs: false).Columns;
+    public TableSchema Schema => DualMode.Sync(CurrentAsync(false, CancellationToken.None, runs: false)).Columns;
 
     /// <summary>
     /// The same rows as objects of <typeparamref name="T"/>, to go on in LINQ: the steps that follow and the query are planned as one, so that a filter still reaches the files.
@@ -105,9 +105,11 @@ public sealed partial class Query
     {
         ArgumentOutOfRangeException.ThrowIfNegative(rows);
         // (One more tells whether there are more.)
-        PlannedTable table = Table;
-        LogicalPlan plan = LogicalPlan.NewLimit(LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), table.Schema), 0, (uint)rows + 1);
-        using DataFrame first = new Query(SqlFrontend.Table(table.Name, plan, [SourceBinding.NewTable(table)])).ToDataFrame();
+        using DataFrame first = new Query((PlannedTable)LiveTable.Of(() =>
+        {
+            PlannedTable table = Table;
+            return SqlFrontend.Table(table.Name, LogicalPlan.NewLimit(LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), table.Schema), 0, (uint)rows + 1), [SourceBinding.NewTable(table)]);
+        })).ToDataFrame();
         Console.WriteLine(FrameText.Of(first.Rows, first.Schema, null, rows, FrameText.ConsoleWidth(), areFirst: true));
     }
 
@@ -116,12 +118,12 @@ public sealed partial class Query
     /// Nothing is run. It is for people to read: the text is no format, and another version may write it otherwise.
     /// </summary>
     /// <exception cref="NotSupportedException">The engine does not run the query as a whole.</exception>
-    public string Explain() => PlanRun.Explain(Planned());
+    public string Explain() => PlanRun.Explain(DualMode.Sync(PlannedAsync(false, CancellationToken.None)));
 
     internal async ValueTask<DataFrame> CollectAsync(bool async, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        Compiled query = Current();
+        Compiled query = await CurrentAsync(async, cancellationToken).ConfigureAwait(false);
         Schema schema = query.Schema;
         HeldRows rows = new(schema, await HeldRows.GatherAsync(query.Query.Execute(), null, async, cancellationToken).ConfigureAwait(false));
         if (schema.FieldsList.Zip(rows.Schema.FieldsList).FirstOrDefault(static f => f.First.IsNullable != f.Second.IsNullable).First is not { } wrong) return new(rows);
@@ -130,7 +132,9 @@ public sealed partial class Query
     }
 
     // The query as it is to run now, over the tables there are now; now() is the time of the run.
-    private Compiled Current(bool runs = true)
+    private ValueTask<Compiled> CurrentAsync(bool async, CancellationToken cancellationToken, bool runs = true) => LiveTables.PlanAsync(() => Current(runs), async, cancellationToken);
+
+    private Compiled Current(bool runs)
     {
         PlannedTable table = Table;
         if (_compiled is { } known && ReferenceEquals(known.Table, table) && !(runs && known.Query.ReadsClock)) return known;
@@ -159,12 +163,12 @@ public sealed partial class Query
     }
 
     /// <summary>The query compiled, as it is to run now: its rows as the engine gives them, batch by batch.</summary>
-    internal CompiledQuery Execution => Current().Query;
+    internal CompiledQuery Execution => DualMode.Sync(CurrentAsync(false, CancellationToken.None)).Query;
 
     internal async ValueTask<DbDataReader> ReaderAsync(bool async, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        CompiledQuery query = Execution;
+        CompiledQuery query = (await CurrentAsync(async, cancellationToken).ConfigureAwait(false)).Query;
         IBatchStream rows = query.Execute();
         ArrowToDbStream reader = new(query.Schema, rows.ReadAsync, rows);
         try
@@ -179,7 +183,9 @@ public sealed partial class Query
     }
 
     /// <summary>The query's plan, for its rows to be handed on as columns.</summary>
-    internal PlannedRows Planned()
+    internal ValueTask<PlannedRows> PlannedAsync(bool async, CancellationToken cancellationToken) => LiveTables.PlanAsync(Planned, async, cancellationToken);
+
+    private PlannedRows Planned()
     {
         PlannedTable table = Table;
         var (plan, inOrder) = SqlFrontend.Optimize(table, EngineBackend.Instance);

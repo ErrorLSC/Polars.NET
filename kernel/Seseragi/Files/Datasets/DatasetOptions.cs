@@ -8,6 +8,9 @@ namespace Kaminari.Seseragi.Files;
 /// </summary>
 public abstract record DatasetOptions
 {
+    /// <summary>The files the paths name, listed already: they are not listed again.</summary>
+    internal DatasetListing? Listing { get; init; }
+
     /// <summary>
     /// Where the files are; null for the local file system (a path naming a URL, <c>scheme://…</c>, then needs a store).
     /// </summary>

@@ -839,7 +839,7 @@ type SqlFrontend =
                 | table -> Some table
         let plan (catalog: Kaminari.Samidare.Sql.ISqlCatalog) text (query: Kaminari.Samidare.Sql.SqlQuery) (reads: Kaminari.Samidare.Sql.SqlReads) =
             let marker = $"{System.Threading.Interlocked.Increment(&QueryPlans.translations)}."
-            let files = reads.Files |> Seq.map (fun read -> read.Span.Start, opened.[read]) |> readOnlyDict
+            let files = reads.Files |> Seq.map (fun read -> read.Span.Start, TableAsk.Latest opened.[read]) |> readOnlyDict
             Depth.guarded (fun () ->
                 use _schemas = PlanSchemaCache.Enter()
                 let sql = query |> Kaminari.Samidare.Sql.SqlQueries.translateParsed catalog backend.SupportsAssertions backend.RunsWindowFrames marker tableOf (QueryPlans.optimizeRows false backend) files text

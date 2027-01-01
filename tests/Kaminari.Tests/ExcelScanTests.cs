@@ -162,12 +162,13 @@ public sealed class ExcelScanTests : IDisposable
     public sealed record Sized(Size Region);
 
     [Fact]
-    public void ASheetChanged_AfterTheQueryWasMade_IsNotReadAsItWas()
+    public void ASheetChanged_AfterTheQueryWasMade_IsReadAsItIs()
     {
         string path = Written(new Region("a", 1));
         Query query = Query.ScanExcel(path);
         ((Coded[])[new("b", 2), new("c", 3)]).AsQuery().Select(static c => new { region = c.Code, Units = c.Code }).WriteExcel(path);
-        Assert.Contains("was changed after the query was made", Assert.ThrowsAny<Exception>(() => query.ToList<Region>()).ToString());
+        Assert.Contains("'Units'", Assert.Throws<ArgumentException>(() => query.ToList<Region>()).Message); // (a text now)
+        Assert.Equal([("b", "b"), ("c", "c")], query.ToList<(string, string)>());
     }
 
     /// <summary>Rows of several batches, read again by each run and by both sides of a join; a limit ends the read.</summary>

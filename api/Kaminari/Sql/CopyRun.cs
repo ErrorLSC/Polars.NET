@@ -54,7 +54,7 @@ internal sealed class CopyRun
     /// <summary>Runs the query and writes its rows; gives how many.</summary>
     public async ValueTask<long> RunAsync(bool async, CancellationToken cancellationToken)
     {
-        PlannedRows rows = new Query(_statement.Rows).Planned();
+        PlannedRows rows = await new Query(_statement.Rows).PlannedAsync(async, cancellationToken).ConfigureAwait(false);
         return (_format, _dataset) switch
         {
             (FileFormat<ParquetWrittenFile> parquet, { } dataset) => (await FileWrites.ToDatasetAsync(rows, parquet, _statement.Path, dataset, async, cancellationToken).ConfigureAwait(false)).Files.Sum(static f => f.Rows),

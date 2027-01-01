@@ -3,6 +3,7 @@ using Apache.Arrow.Types;
 using Kaminari.Inazuma;
 using Kaminari.Inazuma.Files;
 using Kaminari.Samidare;
+using Kaminari.Samidare.IR;
 using Kaminari.Samidare.Sql;
 using Kaminari.Seseragi.Files;
 using Kaminari.Seseragi.Files.Avro;
@@ -71,10 +72,14 @@ internal sealed class FileRead
         };
     }
 
-    /// <summary>Finds the files and reads what tells their columns.</summary>
-    public async ValueTask<IBatchSource> OpenAsync(bool async, CancellationToken cancellationToken)
+    /// <summary>Finds the files and reads what tells their columns, now and again each time the table is looked up.</summary>
+    public ValueTask<FileTable> OpenAsync(bool async, CancellationToken cancellationToken) => _options is DatasetOptions dataset
+        ? FileTable.OpenAsync(_paths, dataset, OpenAsync, async, cancellationToken)
+        : FileTable.OpenAsync(_paths.All[0], (async, ct) => OpenAsync(_options, async, ct), async, cancellationToken);
+
+    private async ValueTask<ILogicalTableSource> OpenAsync(object options, bool async, CancellationToken cancellationToken)
     {
-        IBatchSource source = await (_options switch
+        IBatchSource source = await (options switch
         {
             ParquetDatasetOptions parquet => FileTables.ParquetAsync(_paths, parquet, async, cancellationToken),
             CsvDatasetOptions csv => FileTables.CsvAsync(_paths, csv, async, cancellationToken),

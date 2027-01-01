@@ -112,6 +112,10 @@ type SqlCatalog() =
     member internal _.ViewOf(name: string) : SqlView option =
         tables |> Seq.tryPick (fun (n, table) -> match table with SqlTable.View view when String.Equals(n, name, StringComparison.OrdinalIgnoreCase) -> Some view | _ -> None)
 
+    /// What the program added under a name, if there is such.
+    member internal _.GivenOf(name: string) : ILogicalTableSource option =
+        tables |> Seq.tryPick (fun (n, table) -> match table with SqlTable.Given source when String.Equals(n, name, StringComparison.OrdinalIgnoreCase) -> Some source | _ -> None)
+
     /// Removes the tables of a name, ignoring case; whether there was one.
     member _.Unregister(name: string) : bool =
         changed ()

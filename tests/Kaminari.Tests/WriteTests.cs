@@ -380,7 +380,7 @@ public sealed class WriteTests : IDisposable
 
     private static int[] Leaned<T>(IQueryable<T> query)
     {
-        PlannedRows planned = AsyncQueryExtensions.Of(query).Planned();
+        PlannedRows planned = Kaminari.Sazanami.Concurrency.DualMode.Sync(AsyncQueryExtensions.Of(query).PlannedAsync(false, default));
         return [.. PlanRun.Create(planned.Plan, planned.Sources, null, planned.InOrder).LeansOn];
     }
 

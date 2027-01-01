@@ -72,7 +72,7 @@ internal sealed class ExcelBatchSource(string name, string path, ExcelReadOption
             foreach (var (now, then) in reader.Schema.FieldsList.Zip(schema.FieldsList))
             {
                 if (now.Name != then.Name || !ArrowTypes.SameType(now.DataType, then.DataType))
-                    throw new InvalidOperationException($"The sheet '{reader.Sheet.Name}' of '{path}' was changed after the query was made: its column '{then.Name}' held {ArrowTypes.Describe(then.DataType)}, and there is now '{now.Name}' of {ArrowTypes.Describe(now.DataType)}. Make the query anew.");
+                    throw new InvalidOperationException($"The sheet '{reader.Sheet.Name}' of '{path}' was changed as the query began: its column '{then.Name}' held {ArrowTypes.Describe(then.DataType)}, and there is now '{now.Name}' of {ArrowTypes.Describe(now.DataType)}. Run the query again.");
             }
         }
 

@@ -27,7 +27,7 @@ internal sealed class GroupsQuery<TKey, TElement>(QueryProvider provider, Expres
 
     public void EnsureRuns() => _rows.EnsureRuns();
 
-    public PlannedRows Planned() => throw Refusals.Elements("groups of rows (IGrouping)");
+    public ValueTask<PlannedRows> PlannedAsync(bool async, CancellationToken cancellationToken) => throw Refusals.Elements("groups of rows (IGrouping)");
 
     public PlannedRows Beneath() => _rows.Beneath();
 

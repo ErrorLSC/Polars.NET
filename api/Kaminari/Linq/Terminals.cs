@@ -20,7 +20,7 @@ internal static class Terminals
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (QueryCall.NameOf(call) == nameof(Queryable.Aggregate)) return await FoldAsync<T>(provider, call, async, cancellationToken).ConfigureAwait(false);
-        PlannedScalar<T> planned = QueryCompiler.PlanScalar<T>(EngineBackend.Instance, provider, call);
+        PlannedScalar<T> planned = await LiveTables.PlanAsync(() => QueryCompiler.PlanScalar<T>(EngineBackend.Instance, provider, call), async, cancellationToken).ConfigureAwait(false);
         RowReading reading = RowReading.Of(planned.RowsMayBeMissing);
         switch (planned.Query.Terminal)
         {
@@ -103,9 +103,9 @@ internal interface IBoundQuery
     /// <exception cref="QueryRefusedException">It does not.</exception>
     void EnsureRuns();
 
-    /// <summary>What gives its rows, to be handed on as columns and not as objects.</summary>
+    /// <summary>What gives its rows, to be handed on as columns and not as objects; without <paramref name="async"/> the task is done when it returns.</summary>
     /// <exception cref="QueryRefusedException">The query does not run, or its elements are made of the rows.</exception>
-    PlannedRows Planned();
+    ValueTask<PlannedRows> PlannedAsync(bool async, CancellationToken cancellationToken);
 
     /// <summary>What gives the rows the elements are, or are made of.</summary>
     /// <exception cref="QueryRefusedException">The query does not run.</exception>

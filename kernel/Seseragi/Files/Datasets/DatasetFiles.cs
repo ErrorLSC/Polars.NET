@@ -31,6 +31,7 @@ internal static class DatasetFiles
     public static async ValueTask<(IFileStore Store, List<(string Path, long? Size, StoredFile? Listed)> Files, int? HiveStart)> ExpandAsync(string[] inputs, DatasetOptions options,
         CancellationToken ct)
     {
+        if (options.Listing is { } listing) return (listing.Store, listing.Files, listing.HiveStart);
         if (inputs.Length == 0) throw new ArgumentException("No path is given.", nameof(inputs));
         foreach (string input in inputs)
         {
@@ -51,6 +52,18 @@ internal static class DatasetFiles
         bool hive = options.Partitioning == HivePartitioning.On || options.Partitioning == HivePartitioning.Auto && inputs.Length == 1 && directory;
         return (store, files, hive ? hiveStart : null);
     }
+
+    /// <summary>The same, with the version of each file as it is now; of one named by itself, which no listing tells of, the store is asked.</summary>
+    public static async ValueTask<DatasetListing> ListAsync(string[] inputs, DatasetOptions options, CancellationToken ct)
+    {
+        var (store, files, hiveStart) = await ExpandAsync(inputs, options, ct).ConfigureAwait(false);
+        StoredFile?[] versions = new StoredFile?[files.Count];
+        for (int f = 0; f < versions.Length; f++) versions[f] = files[f].Listed ?? await store.StatAsync(files[f].Path, ct).ConfigureAwait(false);
+        return new(store, files, hiveStart, versions);
+    }
+
+    /// <summary>A file of this machine by itself, as it is now.</summary>
+    public static async ValueTask<DatasetListing> ListAsync(string path, CancellationToken ct) => new(LocalFiles, [(path, null, null)], null, [await LocalFiles.StatAsync(path, ct).ConfigureAwait(false)]);
 
     /// <summary>Checks files given (no listing); their store, and where Hive keys start (all of the path, when asked).</summary>
     public static (IFileStore Store, int? HiveStart) Given(IReadOnlyList<DatasetFile> files, DatasetOptions options)
