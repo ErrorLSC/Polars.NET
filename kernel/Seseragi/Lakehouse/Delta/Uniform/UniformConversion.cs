@@ -100,7 +100,9 @@ internal static class UniformConversion
                 }
             }
             Schemas(target, metadata);
-            target.Apply(new TableChange(Final(target.Metadata, metadata, commit.Version, last, highWaterMark, formatVersion), []));
+            // The metadata log is cut here, as the conversion leaves the properties: a commit that mends a wrong setting goes through.
+            var final = new TableChange(Final(target.Metadata, metadata, commit.Version, last, highWaterMark, formatVersion), []);
+            target.Apply(final, MetadataJson.PreviousVersionsMax(final.PropertiesAfter(target.Metadata.Properties)));
 
             string name = $"metadata/{number:D5}-{Guid.NewGuid()}.metadata.json";
             written.AddRange(await OursAsync(table, target, async, cancellationToken).ConfigureAwait(false));
@@ -478,12 +480,11 @@ internal static class UniformConversion
 
         public ReadOnlyMemory<byte> Json => _json.WrittenMemory;
 
-        public void Apply(TableChange change)
+        /// <summary>Applies a change; the metadata log is cut to <paramref name="previousVersionsMax"/> entries, if it is given.</summary>
+        public void Apply(TableChange change, int previousVersionsMax = int.MaxValue)
         {
             long updated = change.Added?.TimestampMs ?? Math.Max(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), Metadata.LastUpdatedMs);
-            int keep = Metadata.Properties.TryGetValue("write.metadata.previous-versions-max", out string? max)
-                       && int.TryParse(max, CultureInfo.InvariantCulture, out int n) ? n : MetadataJson.DefaultPreviousVersionsMax;
-            NativeBufferWriter next = MetadataJson.Commit(_json.WrittenSpan, new MetadataCommit(change, _logged ? null : _previousFile, _previousUpdatedMs, updated), keep);
+            NativeBufferWriter next = MetadataJson.Commit(_json.WrittenSpan, new MetadataCommit(change, _logged ? null : _previousFile, _previousUpdatedMs, updated), previousVersionsMax);
             _json.Dispose();
             _json = next;
             _logged = true;

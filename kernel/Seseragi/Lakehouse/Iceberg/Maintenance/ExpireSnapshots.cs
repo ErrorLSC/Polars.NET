@@ -227,8 +227,8 @@ internal static class ExpireSnapshots
     /// <exception cref="IcebergException">The table's <c>gc.enabled</c> is not true.</exception>
     internal static void RefuseWithoutGc(TableMetadata m, string table, string what)
     {
-        if (m.Properties.TryGetValue("gc.enabled", out string? gc) && !gc.Equals("true", StringComparison.OrdinalIgnoreCase))
-            throw new IcebergException($"{what} the table {table} are not deleted: its property gc.enabled is '{gc}', which is not true (its files may be "
+        if (!TableProperties.Bool(m.Properties, "gc.enabled", otherwise: true))
+            throw new IcebergException($"{what} the table {table} are not deleted: its property gc.enabled is '{m.Properties["gc.enabled"]}', which is not true (its files may be "
                                        + "other tables' too, and deleting them could break those). Set gc.enabled to true if no other table uses its files.");
     }
 

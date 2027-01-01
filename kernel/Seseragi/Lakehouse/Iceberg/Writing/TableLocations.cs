@@ -64,8 +64,8 @@ internal sealed class TableLocations
         }
         string data = p.TryGetValue("write.data.path", out string? d) && !string.IsNullOrWhiteSpace(d) ? d.Trim().TrimEnd('/') : table + "/data";
         string metadata = p.TryGetValue("write.metadata.path", out string? md) && !string.IsNullOrWhiteSpace(md) ? md.Trim().TrimEnd('/') : table + "/metadata";
-        bool objectStore = p.TryGetValue("write.object-storage.enabled", out string? o) && o.Trim().Equals("true", StringComparison.OrdinalIgnoreCase);
-        bool partitionPaths = !(p.TryGetValue("write.object-storage.partitioned-paths", out string? pp) && pp.Trim().Equals("false", StringComparison.OrdinalIgnoreCase));
+        bool objectStore = TableProperties.Bool(p, "write.object-storage.enabled", otherwise: false);
+        bool partitionPaths = TableProperties.Bool(p, "write.object-storage.partitioned-paths", otherwise: true);
         return new TableLocations(table, data, metadata, objectStore, partitionPaths);
     }
 

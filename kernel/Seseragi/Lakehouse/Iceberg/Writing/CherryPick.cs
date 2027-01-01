@@ -131,7 +131,7 @@ internal static class CherryPick
                                        + "ancestors): there is nothing to cherry-pick.");
         bool fastForward = picked.ParentSnapshotId == current?.SnapshotId;
         bool replaces = picked.Operation == "overwrite"
-                        && bool.TryParse(picked.Summary.GetValueOrDefault("replace-partitions"), out bool replace) && replace;
+                        && TableProperties.Bool(picked.Summary, "replace-partitions", otherwise: false);
         if (picked.Operation == "append" || replaces)
         {
             if (Wap.StagedId(picked) is { Length: > 0 } wapId

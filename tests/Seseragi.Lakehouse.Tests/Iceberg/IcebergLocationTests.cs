@@ -30,6 +30,11 @@ public sealed class IcebergLocationTests
             "s3://b/db/t/data/1011/0100/0010/00000011/part=a+b/00000-0-abc-00001.parquet", "s3://b/db/t/data/1110/1000/1010/11100100/x.parquet", "s3://b/db/t" },
         { "write.object-storage.enabled=true,write.object-storage.partitioned-paths=false", "s3://b/db/t/data/1101/0111/0011/00110010-00000-0-abc-00001.parquet",
             "s3://b/db/t/data/1101/0111/0011/00110010-00000-0-abc-00001.parquet", "s3://b/db/t/data/1110/1000/1010/11100100-x.parquet", "s3://b/db/t" },
+        // Boolean.parseBoolean: what is not "true" is false.
+        { "write.object-storage.enabled=TRUE,write.object-storage.partitioned-paths=no", "s3://b/db/t/data/1101/0111/0011/00110010-00000-0-abc-00001.parquet",
+            "s3://b/db/t/data/1101/0111/0011/00110010-00000-0-abc-00001.parquet", "s3://b/db/t/data/1110/1000/1010/11100100-x.parquet", "s3://b/db/t" },
+        { "write.object-storage.enabled= true", "s3://b/db/t/data/00000-0-abc-00001.parquet", "s3://b/db/t/data/part=a+b/00000-0-abc-00001.parquet",
+            "s3://b/db/t/data/x.parquet", "s3://b/db/t" },
         { "write.object-storage.enabled=true,write.data.path=s3://b/elsewhere", "s3://b/elsewhere/1101/0111/0011/00110010/db/t/00000-0-abc-00001.parquet",
             "s3://b/elsewhere/1011/0100/0010/00000011/db/t/part=a+b/00000-0-abc-00001.parquet", "s3://b/elsewhere/1110/1000/1010/11100100/db/t/x.parquet", "s3://b" },
         { "write.object-storage.enabled=true,write.data.path=s3://b/db/t/inside", "s3://b/db/t/inside/1101/0111/0011/00110010/00000-0-abc-00001.parquet",

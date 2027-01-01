@@ -48,8 +48,10 @@ internal static class MetadataJson
     /// <summary>The latest format version this kernel writes.</summary>
     public const int LatestVersion = 3;
 
-    /// <summary>The previous metadata files a table's log keeps when its properties do not say (<c>write.metadata.previous-versions-max</c>).</summary>
-    public const int DefaultPreviousVersionsMax = 100;
+    /// <summary>The previous metadata files a table's log keeps (<c>write.metadata.previous-versions-max</c>; 100 when its properties do not say).</summary>
+    /// <exception cref="IcebergException">The property is not a whole number.</exception>
+    public static int PreviousVersionsMax(IReadOnlyDictionary<string, string> properties) =>
+        TableProperties.Int(properties, "write.metadata.previous-versions-max") ?? 100;
 
     /// <summary>Text as it is (UTF-8, not escaped to <c>\uXXXX</c>), as Java writes it: every JSON this kernel writes for a table.</summary>
     internal static readonly JsonWriterOptions Options = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };

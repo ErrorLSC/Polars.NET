@@ -3,10 +3,10 @@ using System.Globalization;
 namespace Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
 
 /// <summary>
-/// A table's whole-number properties, read as Java's <c>PropertyUtil</c> reads them (<c>Long.parseLong</c>,
-/// <c>Integer.parseInt</c>): digits after an optional sign, nothing around them (ASCII digits only: Java also reads
-/// other scripts' decimal digits, which no engine writes). A value that is not one is refused, as Java refuses it,
-/// rather than passed over for the default.
+/// A table's properties that are whole numbers, or true or false, read as Java's <c>PropertyUtil</c> reads them. Numbers
+/// (<c>Long.parseLong</c>, <c>Integer.parseInt</c>): digits after an optional sign, nothing around them (ASCII digits
+/// only: Java also reads other scripts' decimal digits, which no engine writes); a value that is not one is refused, as
+/// Java refuses it, rather than passed over for the default. True or false (<c>Boolean.parseBoolean</c>): never refused.
 /// </summary>
 internal static class TableProperties
 {
@@ -27,6 +27,16 @@ internal static class TableProperties
         !properties.TryGetValue(key, out string? value) ? null
         : int.TryParse(value, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out int n) ? n
         : throw NotANumber(key, value, long.TryParse(value, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out _) ? " of 32 bits" : "", fix);
+
+    /// <summary>
+    /// Whether the property <paramref name="key"/> is <c>true</c>, in any case; any other value is false, as Java has it
+    /// ("no", "1" and " true" too).
+    /// </summary>
+    /// <param name="properties">The table's properties.</param>
+    /// <param name="key">The property.</param>
+    /// <param name="otherwise">What it is when it is not set.</param>
+    public static bool Bool(IReadOnlyDictionary<string, string> properties, string key, bool otherwise) =>
+        properties.TryGetValue(key, out string? value) ? value.Equals("true", StringComparison.OrdinalIgnoreCase) : otherwise;
 
     private static IcebergException NotANumber(string key, string value, string width, string? fix) =>
         new($"The table's {key} is '{value}', which is not a whole number{width}: {fix ?? "give one (digits, no spaces), or remove the property for its default"}.");

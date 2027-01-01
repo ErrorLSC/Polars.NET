@@ -14,7 +14,7 @@ properties, read from JSON. It knows no other folder of the Iceberg kernel. The 
 | Every field inside a type, with its dotted path | `IcebergType.Descend` |
 | A snapshot with its ancestors | `TableMetadata.Ancestors` |
 | The snapshots, the refs or the history of a table as rows | `MetadataTables` |
-| A whole-number property, a bad value refused | `TableProperties.Long`, `TableProperties.Int` |
+| A whole-number property, a bad value refused; one that is true or false | `TableProperties.Long`, `TableProperties.Int`; `TableProperties.Bool` |
 | A value as a column's default | `DefaultValues.Json` (read back by `Scan/IcebergDefaults`) |
 | A geometry or geography type to or from GeoArrow | `IcebergGeo` |
 
@@ -27,7 +27,7 @@ properties, read from JSON. It knows no other folder of the Iceberg kernel. The 
 | `MetadataParser.cs` | `MetadataParser`: metadata JSON of every format version, type names, transforms. |
 | `MetadataFiles.cs` | `MetadataFiles`: the current metadata file of a table at a path (by the version hint, then the listing), GZIP files. |
 | `MetadataTables.cs` | `MetadataTables`: `snapshots`, `refs` and `history`, as Spark's metadata tables have them, as Arrow batches. |
-| `TableProperties.cs` | `TableProperties`: properties read as numbers by Java's rules. |
+| `TableProperties.cs` | `TableProperties`: properties read as numbers, and as true or false, by Java's rules. |
 | `DefaultValues.cs` | `DefaultValues`: a .NET value as the JSON of a column default, as Java prints it. |
 | `IcebergGeo.cs` | `IcebergGeo`: CRS and edges between Iceberg and GeoArrow, the defaults written out, which columns can be written. |
 

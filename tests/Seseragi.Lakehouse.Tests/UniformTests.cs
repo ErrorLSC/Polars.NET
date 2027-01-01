@@ -2,8 +2,11 @@ using System.Buffers.Binary;
 using Kaminari.Seseragi.Lakehouse.Delta;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Kaminari.Seseragi.Lakehouse.Delta.Uniform;
+using Kaminari.Seseragi.Lakehouse.Engine;
+using Kaminari.Seseragi.Lakehouse.Iceberg;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Manifests;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
+using Seseragi.Lakehouse.Tests.Iceberg;
 
 namespace Seseragi.Lakehouse.Tests;
 
@@ -122,6 +125,36 @@ public class UniformTests
             Span<byte> b = stackalloc byte[8];
             BinaryPrimitives.WriteInt64LittleEndian(b, v);
             return Convert.ToHexString(b);
+        }
+    }
+
+    [Fact]
+    public async Task A_wrong_number_of_metadata_files_to_keep_is_refused_until_a_commit_mends_it()
+    {
+        const string Key = "write.metadata.previous-versions-max";
+        using var dir = new TempDirectory("uniform-keep-");
+        var fs = new LocalFileSystem(dir.Path);
+
+        Assert.Contains($"{Key} is 'x', which is not a whole number", (await Assert.ThrowsAsync<IcebergException>(() => Convert(null, "x"))).Message);
+        UniformIcebergMetadata first = (await Convert(null, "7")).Metadata;
+        string file = Assert.Single(Directory.GetFiles(Path.Combine(dir.Path, "metadata")));
+        // Metadata that holds such a value already (another writer's): the commit that sets a right one is converted.
+        File.WriteAllText(file, File.ReadAllText(file).Replace($"\"{Key}\":\"7\"", $"\"{Key}\":\"x\""));
+        string second = (await Convert(first, "1")).Files[^1];
+
+        TableMetadata m = MetadataParser.Parse(File.ReadAllBytes(Path.Combine(dir.Path, second)));
+        Assert.Equal("1", m.Properties[Key]);
+        Assert.Single(m.MetadataLog);
+
+        Task<UniformConversion.Result> Convert(UniformIcebergMetadata? last, string keep)
+        {
+            var metadata = new MetadataAction
+            {
+                Id = "t", SchemaString = $$"""{"type":"struct","fields":[{{Column(1, "i", "integer")}}]}""",
+                Configuration = new Dictionary<string, string> { [$"delta.universalFormat.config.iceberg.{Key}"] = keep },
+            };
+            return UniformConversion.ConvertAsync(fs, dir.Path, last, new(last is null ? 0 : 1, [metadata]), metadata, null, 1,
+                static (_, _, _) => ValueTask.FromResult<List<DeltaAction>?>(null), null, async: true, default).AsTask();
         }
     }
 
