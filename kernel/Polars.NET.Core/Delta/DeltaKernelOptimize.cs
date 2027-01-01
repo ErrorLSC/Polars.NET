@@ -1,10 +1,8 @@
-using System.Collections.Frozen;
 using Kaminari.Sazanami.Arrow.Interop;
 using Kaminari.Seseragi.Lakehouse.Delta;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Kaminari.Seseragi.Lakehouse.Delta.Schema;
-using Kaminari.Seseragi.Files.Parquet;
-using Kaminari.Seseragi.Lakehouse.Parquet;
+using Kaminari.Seseragi.Lakehouse.Engine;
 using Apache.Arrow;
 using Kaminari.Sazanami.Ordering;
 using Polars.NET.Core.Arrow;
@@ -106,11 +104,11 @@ internal static class DeltaKernelOptimize
             return Cluster(table, Clustering.Fields(snapshot.Schema, clustering), targetFileSize, full, cubeSizes, cancellationToken);
         }
         if (full) throw new DeltaException("OPTIMIZE FULL is only supported for clustered tables.");
-        List<(string Column, string? Value)> filters = PartitionFilters(snapshot, partitionFilters);
+        List<(string Column, string? Value)> filters = Compaction.PartitionFilters(snapshot, partitionFilters);
         string[]? zOrderBy = zOrderColumns is null ? null : [.. zOrderColumns.Select(c => Compaction.ZOrderColumn(snapshot, c))];
 
         // Files of the chosen partitions, by partition.
-        List<List<AddAction>> partitions = [.. Compaction.ByPartition(snapshot, snapshot.Files.Where(file => InPartitions(snapshot, file, filters)))];
+        List<List<AddAction>> partitions = [.. Compaction.ByPartition(snapshot, snapshot.Files.Where(file => Compaction.InPartitions(snapshot, file, filters)))];
 
         List<List<AddAction>> bins = zOrderBy is null
             ? [.. partitions.SelectMany(files => Compaction.Bins(files, targetFileSize))]
@@ -120,7 +118,7 @@ internal static class DeltaKernelOptimize
         var plan = new DmlPlan(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
         RewriteBins(table, bins, zOrderBy, targetFileSize, plan, cancellationToken);
 
-        Transaction transaction = Compaction.Begin(table.FileSystem, snapshot, bins.SelectMany(static b => b), WherePredicate(partitionFilters), zOrderColumns ?? []);
+        Transaction transaction = Compaction.Begin(table.FileSystem, snapshot, bins.SelectMany(static b => b), Compaction.WherePredicate(partitionFilters), zOrderColumns ?? []);
         return new Pending(transaction, plan, partitions.Sum(p => p.Count));
     }
 
@@ -147,12 +145,12 @@ internal static class DeltaKernelOptimize
     /// </summary>
     /// <param name="tablePath">The table location: a local directory or a cloud URL.</param>
     /// <param name="cloud">Cloud settings for a cloud URL.</param>
-    /// <param name="choose">The files to rewrite, from the table as it is now.</param>
+    /// <param name="choose">The files to rewrite, from the table's storage and the table as it is now.</param>
     /// <param name="predicate">The commit's <c>predicate</c> parameter, as Spark records the REORG's WHERE.</param>
     /// <param name="async">Whether to run asynchronously.</param>
     /// <param name="cancellationToken">Cancels the rewrite until its commit is sent.</param>
     internal static async ValueTask<DeltaOptimizeResult?> ReorgAsync(
-        string tablePath, CloudArgs? cloud, Func<DmlTable, IReadOnlyList<AddAction>> choose, string predicate, bool async,
+        string tablePath, CloudArgs? cloud, Func<IFileSystem, Snapshot, IReadOnlyList<AddAction>> choose, string predicate, bool async,
         CancellationToken cancellationToken)
     {
         const long targetFileSize = KernelWriteOptions.DefaultTargetFileSize;
@@ -164,10 +162,10 @@ internal static class DeltaKernelOptimize
     }
 
     private static Pending? PlanReorg(
-        DmlTable table, Func<DmlTable, IReadOnlyList<AddAction>> choose, long targetFileSize, string predicate, CancellationToken cancellationToken)
+        DmlTable table, Func<IFileSystem, Snapshot, IReadOnlyList<AddAction>> choose, long targetFileSize, string predicate, CancellationToken cancellationToken)
     {
         Snapshot snapshot = table.Snapshot;
-        IReadOnlyList<AddAction> files = choose(table);
+        IReadOnlyList<AddAction> files = choose(table.FileSystem, snapshot);
         if (files.Count == 0) return null;
 
         var plan = new DmlPlan(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
@@ -186,10 +184,7 @@ internal static class DeltaKernelOptimize
             RewriteBins(table, [.. Compaction.ByPartition(snapshot, files).SelectMany(p => Compaction.Pack(p, targetFileSize))], null, targetFileSize, plan, cancellationToken);
         }
 
-        var transaction = Transaction.Start(table.FileSystem, snapshot, "REORG");
-        transaction.ReadFiles(files);
-        transaction.WithParameter("predicate", predicate).WithParameter("applyPurge", true);
-        return new Pending(transaction, plan, files.Count);
+        return new Pending(Reorg.Begin(table.FileSystem, snapshot, files, predicate), plan, files.Count);
     }
 
     /// <summary>
@@ -205,57 +200,12 @@ internal static class DeltaKernelOptimize
     internal static ValueTask<DeltaOptimizeResult?> PurgeAsync(
         string tablePath, CloudArgs? cloud, IReadOnlyDictionary<string, string?>? partitionFilters, bool async, CancellationToken cancellationToken)
     {
-        if (partitionFilters is not { Count: > 0 }) return ReorgAsync(tablePath, cloud, PurgeFiles, "[]", async, cancellationToken);
-        return ReorgAsync(tablePath, cloud, table =>
+        if (partitionFilters is not { Count: > 0 }) return ReorgAsync(tablePath, cloud, Reorg.PurgeFiles, "[]", async, cancellationToken);
+        return ReorgAsync(tablePath, cloud, (files, snapshot) =>
         {
-            List<(string Column, string? Value)> filters = PartitionFilters(table.Snapshot, partitionFilters);
-            return [.. PurgeFiles(table).Where(file => InPartitions(table.Snapshot, file, filters))];
-        }, WherePredicate(partitionFilters), async, cancellationToken);
-    }
-
-    /// <summary>
-    /// The partition filters of an OPTIMIZE or REORG … WHERE, by the table's partition column names (any case, as
-    /// Spark resolves them); empty when none. Refuses other columns as Spark does.
-    /// </summary>
-    private static List<(string Column, string? Value)> PartitionFilters(Snapshot snapshot, IReadOnlyDictionary<string, string?>? filters) =>
-        [.. (filters ?? FrozenDictionary<string, string?>.Empty).Select(f => (
-            snapshot.PartitionColumns.FirstOrDefault(c => string.Equals(c, f.Key, StringComparison.OrdinalIgnoreCase))
-                ?? throw new DeltaException(
-                    $"Predicate references non-partition column '{f.Key}'. Only the partition columns may be referenced: [{string.Join(", ", snapshot.PartitionColumns)}]"),
-            f.Value))];
-
-    /// <summary>Whether the file is in a partition the filters choose (text as in the log; null: the column is null).</summary>
-    private static bool InPartitions(Snapshot snapshot, AddAction file, List<(string Column, string? Value)> filters)
-    {
-        if (filters.Count == 0) return true;
-        Dictionary<string, string?> values = snapshot.PartitionValuesOf(file);
-        return filters.All(f => values.GetValueOrDefault(f.Column) == f.Value);
-    }
-
-    /// <summary>
-    /// The WHERE of an OPTIMIZE or REORG as Spark records it in <c>predicate</c>: the unresolved expression's text,
-    /// <c>('p = v)</c> or <c>isnull('p)</c>, joined left to right by <c>AND</c>; <c>[]</c> without one.
-    /// </summary>
-    internal static string WherePredicate(IReadOnlyDictionary<string, string?>? filters) => filters is not { Count: > 0 }
-        ? "[]"
-        : JsonText.StringArray([filters
-            .Select(f => f.Value is null ? $"isnull('{f.Key})" : $"('{f.Key} = {f.Value})")
-            .Aggregate((left, right) => $"({left} AND {right})")]);
-
-    /// <summary>
-    /// The files a purge rewrites, as Spark's <c>DeltaPurgeOperation</c>: those whose footer holds a column the
-    /// table no longer has, then those with a deletion vector that deletes rows (or whose row count is unknown).
-    /// </summary>
-    internal static List<AddAction> PurgeFiles(DmlTable table)
-    {
-        Snapshot snapshot = table.Snapshot;
-        IReadOnlyList<AddAction> files = snapshot.Files;
-        string[] hidden = RowTracking.MaterializedColumns(snapshot.Metadata) is var (rowId, commitVersion) ? [rowId, commitVersion] : [];
-        (long Size, ParquetMetadata Footer)[] footers = ParquetFooters.Read(table.FileSystem, [.. files.Select(f => f.DecodedPath)]);
-        List<AddAction> extra = [.. files.Where((_, i) => FileTypes.HasExtraColumns(snapshot.Schema, hidden, footers[i].Footer))];
-        IEnumerable<AddAction> deleted = files.Where(f =>
-            f.DeletionVector is { } vector && (f.NumRecords is null || vector.Cardinality > 0));
-        return [.. extra.Concat(deleted).Distinct()];
+            List<(string Column, string? Value)> filters = Compaction.PartitionFilters(snapshot, partitionFilters);
+            return [.. Reorg.PurgeFiles(files, snapshot).Where(file => Compaction.InPartitions(snapshot, file, filters))];
+        }, Compaction.WherePredicate(partitionFilters), async, cancellationToken);
     }
 
     /// <summary>

@@ -1,8 +1,6 @@
 using Kaminari.Seseragi.Lakehouse.Delta;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Kaminari.Seseragi.Lakehouse.Delta.Schema;
-using Kaminari.Seseragi.Files.Parquet;
-using Kaminari.Seseragi.Lakehouse.Parquet;
 using Polars.NET.Core.Exceptions;
 using Kaminari.Sazanami.Concurrency;
 using Polars.NET.Core.Helpers;
@@ -48,7 +46,7 @@ internal static partial class DeltaKernelAlter
             async, cancellationToken).ConfigureAwait(false);
         string tag = version.ToString(System.Globalization.CultureInfo.InvariantCulture);
         DeltaOptimizeResult? rewritten = await DeltaKernelOptimize.ReorgAsync(
-            tablePath, cloud, table => [.. table.Snapshot.Files.Where(f => f.Tags?.GetValueOrDefault(IcebergCompat.VersionTag) != tag)],
+            tablePath, cloud, (_, snapshot) => [.. snapshot.Files.Where(f => f.Tags?.GetValueOrDefault(IcebergCompat.VersionTag) != tag)],
             "[]", async, cancellationToken).ConfigureAwait(false);
         await RunAsync(tablePath, cloud, (table, a, ct) => IcebergCompat.UniformIceberg(table.Snapshot.Metadata.Configuration)
             ? ValueTask.FromResult<long?>(null)
@@ -203,11 +201,11 @@ internal static partial class DeltaKernelAlter
     private sealed class EngineRewriter(string tablePath, CloudArgs? cloud) : IFeatureRewriter
     {
         public async ValueTask<long?> PurgeDeletionVectorsAsync(bool async, CancellationToken cancellationToken) =>
-            (await DeltaKernelOptimize.ReorgAsync(tablePath, cloud, DeltaKernelOptimize.PurgeFiles, "[]", async, cancellationToken)
+            (await DeltaKernelOptimize.ReorgAsync(tablePath, cloud, Reorg.PurgeFiles, "[]", async, cancellationToken)
                 .ConfigureAwait(false))?.Version;
 
         public async ValueTask<long?> RewriteWidenedFilesAsync(bool async, CancellationToken cancellationToken) =>
-            (await DeltaKernelOptimize.ReorgAsync(tablePath, cloud, Widened, "[]", async, cancellationToken).ConfigureAwait(false))?.Version;
+            (await DeltaKernelOptimize.ReorgAsync(tablePath, cloud, Reorg.WidenedFiles, "[]", async, cancellationToken).ConfigureAwait(false))?.Version;
 
         /// <summary>
         /// Spark's REMOVE COLUMN MAPPING: every file rewritten under the logical column names (one by one, deleted
@@ -259,15 +257,6 @@ internal static partial class DeltaKernelAlter
                 foreach (AddAction add in plan.Adds) transaction.Add(add);
                 return transaction;
             }
-        }
-
-        /// <summary>The files holding a column in a type older than the table's, found by their footers.</summary>
-        private static List<AddAction> Widened(DmlTable table)
-        {
-            Snapshot snapshot = table.Snapshot;
-            IReadOnlyList<AddAction> files = snapshot.Files;
-            (long Size, ParquetMetadata Footer)[] footers = ParquetFooters.Read(table.FileSystem, [.. files.Select(f => f.DecodedPath)]);
-            return [.. files.Where((_, i) => FileTypes.HasOlderTypes(snapshot.Schema, snapshot.PartitionColumns, footers[i].Footer))];
         }
     }
 

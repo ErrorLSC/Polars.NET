@@ -16,7 +16,8 @@ Internal; the types are in the namespace `Kaminari.Seseragi.Lakehouse.Delta`, as
 | The add actions of files just written | `DataFiles.Added`, from each one's `WrittenFile` |
 | The rows an operation touches, by file | `RowsByFile`, collected with `RowsByFile.Builder` |
 | The actions of a DELETE, UPDATE or MERGE | `DmlPlan` (`Remove`, `MarkDeletedAsync`, `Adds`, `ChangeFiles`), then `AddTo` |
-| The files an OPTIMIZE puts together, and its commit | `Compaction`; of a clustered table `Cubes` |
+| The files an OPTIMIZE puts together, the partitions it is asked for, and its commit | `Compaction`; of a clustered table `Cubes` |
+| The files a REORG writes again, and its commit | `Reorg`, its partitions chosen by `Compaction` |
 | A commit, with the checkpoint and log cleanup that are due after it | `TableCommits.CommitAsync` |
 | An operation run again after a commit conflict | `ConflictRetry.RunAsync` |
 
@@ -28,14 +29,15 @@ Internal; the types are in the namespace `Kaminari.Seseragi.Lakehouse.Delta`, as
 | `TableDefinitions.cs` | `TableDefinitions`: protocol and metadata from columns and properties, both checked, what a replaced table keeps and what it refuses. |
 | `TableExpressions.cs` | `TableExpressions`: the table's Spark SQL expressions bound to the query compiler's IR, the columns they read, values as a violation shows them. |
 | `DmlPlan.cs` | `DmlPlan`, `RowsByFile`: an operation's actions, collected file by file; deletion vectors merged and written. |
-| `Compaction.cs` | `Compaction`: files grouped by partition and packed into bins, Z-order columns checked, the commit of an OPTIMIZE and its metrics. |
+| `Compaction.cs` | `Compaction`: files grouped by partition and packed into bins, partitions chosen by their values, Z-order columns checked, the commit of an OPTIMIZE and its metrics. |
+| `Reorg.cs` | `Reorg`: the files that hold deleted rows, dropped columns or a column's older type; the commit of a REORG. |
 | `Cubes.cs` | `Cubes`, `CubeSizes`: the files of a clustered table an OPTIMIZE takes, put into cubes; their tags and commit. |
 | `TableCommits.cs` | `TableCommits`: commit, then the checkpoint when one is due; a table loaded if there is one. |
 | `ConflictRetry.cs` | `ConflictRetry`: an operation tried again, with a growing wait, when another writer's commit conflicts. |
 
 ## Rules
 
-* **Nothing here reads or writes data files** (`DmlPlan` reads and writes deletion vectors). The engine writes them
+* **Nothing here reads or writes data files** (`DmlPlan` reads and writes deletion vectors, `Reorg` reads footers). The engine writes them
   through a `TrackingFileSystem` and hands over paths, sizes and footers.
 * **An attempt reads the table anew.** `ConflictRetry` runs the whole operation again: a plan made from one snapshot is
   never committed onto another.

@@ -759,7 +759,7 @@ public sealed class DeltaManagedSinkTests : IDisposable
             F("pairs", new DeltaSchema.ArrayType(new DeltaSchema.StructType([F("x", P("long")), F("y", P("long"))]), true)),
             F("extra", Entries(P("string"), P("long"))), // not in the table: left as it is
         ]);
-        DeltaSchema.StructType shaped = DeltaKernelWrite.WithTableMaps(data, table);
+        DeltaSchema.StructType shaped = DeltaSchema.TableSpelling.WithTableMaps(data, table);
         Assert.Equal("map<string,integer>", shaped.Field("m")!.Type.ToString());
         Assert.Equal("struct<inner:map<integer,string>>", shaped.Field("s")!.Type.ToString());
         Assert.Equal("array<map<string,map<string,double>>>", shaped.Field("a")!.Type.ToString());
@@ -767,7 +767,7 @@ public sealed class DeltaManagedSinkTests : IDisposable
         Assert.Equal("array<struct<key:string,value:long>>", shaped.Field("extra")!.Type.ToString());
         // A list of structs of other widths stays a list: the schema check refuses it against the map.
         var wide = new DeltaSchema.StructType([F("m", new DeltaSchema.ArrayType(new DeltaSchema.StructType([F("k", P("string")), F("v", P("long")), F("w", P("long"))]), true))]);
-        Assert.IsType<DeltaSchema.ArrayType>(DeltaKernelWrite.WithTableMaps(wide, table).Field("m")!.Type);
+        Assert.IsType<DeltaSchema.ArrayType>(DeltaSchema.TableSpelling.WithTableMaps(wide, table).Field("m")!.Type);
     }
 
     private static int KeyOf(DataFrameHandle keys, string column = "Key")

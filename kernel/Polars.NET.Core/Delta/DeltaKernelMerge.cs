@@ -113,7 +113,7 @@ internal static class DeltaKernelMerge
                 source = TableSpelled(source, snapshot.Schema);
                 using DataFrameHandle sourceRows = PolarsWrapper.LazyCollect(source, PlEngine.Auto);
                 source = null!;
-                StructType sourceSchema = DeltaKernelWrite.WithTableMaps(DeltaKernelWrite.SchemaOf(sourceRows), snapshot.Schema);
+                StructType sourceSchema = TableSpelling.WithTableMaps(DeltaKernelWrite.SchemaOf(sourceRows), snapshot.Schema);
                 keys = [.. keys.Select(k => snapshot.Schema.FieldInAnyCase(k)?.Name ?? k)];
                 clauses = [.. clauses.Select(c => TableSpelled(c, snapshot.Schema, sourceSchema))];
                 // The source columns a clause takes (every one for a clause of whole rows, else those its assignments name: as
@@ -214,7 +214,7 @@ internal static class DeltaKernelMerge
     private static LazyFrameHandle TableSpelled(LazyFrameHandle source, StructType table)
     {
         StructType given = DeltaKernelWrite.SchemaOf(source);
-        StructType named = DeltaKernelWrite.WithTableNames(given, table, "The merge's source");
+        StructType named = TableSpelling.WithTableNames(given, table, "The merge's source");
         if (!Renamed(given, named)) return source;
         return PolarsWrapper.LazySelect(source, [.. given.Fields.Select((f, i) =>
             PolarsWrapper.Alias(Spelled(PolarsWrapper.Col(f.Name), f.Type, named.Fields[i].Type), named.Fields[i].Name))]);

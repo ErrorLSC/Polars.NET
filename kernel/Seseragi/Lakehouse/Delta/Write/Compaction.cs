@@ -1,3 +1,4 @@
+using System.Collections.Frozen;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Kaminari.Seseragi.Lakehouse.Delta.Schema;
 using Kaminari.Seseragi.Lakehouse.Engine;
@@ -15,6 +16,35 @@ internal static class Compaction
                 return string.Join("\u0001", table.PartitionColumns.Select(c => values.GetValueOrDefault(c) is string v ? "V" + v : "N"));
             }, StringComparer.Ordinal)
             .Select(List<AddAction> (g) => [.. g]);
+
+    /// <summary>
+    /// The partition filters of an OPTIMIZE or REORG … WHERE, by the table's partition column names (any case, as
+    /// Spark resolves them); empty when none. Refuses other columns as Spark does.
+    /// </summary>
+    public static List<(string Column, string? Value)> PartitionFilters(Snapshot snapshot, IReadOnlyDictionary<string, string?>? filters) =>
+        [.. (filters ?? FrozenDictionary<string, string?>.Empty).Select(f => (
+            snapshot.PartitionColumns.FirstOrDefault(c => string.Equals(c, f.Key, StringComparison.OrdinalIgnoreCase))
+                ?? throw new DeltaException(
+                    $"Predicate references non-partition column '{f.Key}'. Only the partition columns may be referenced: [{string.Join(", ", snapshot.PartitionColumns)}]"),
+            f.Value))];
+
+    /// <summary>Whether the file is in a partition the filters choose (text as in the log; null: the column is null).</summary>
+    public static bool InPartitions(Snapshot snapshot, AddAction file, List<(string Column, string? Value)> filters)
+    {
+        if (filters.Count == 0) return true;
+        Dictionary<string, string?> values = snapshot.PartitionValuesOf(file);
+        return filters.All(f => values.GetValueOrDefault(f.Column) == f.Value);
+    }
+
+    /// <summary>
+    /// The WHERE of an OPTIMIZE or REORG as Spark records it in <c>predicate</c>: the unresolved expression's text,
+    /// <c>('p = v)</c> or <c>isnull('p)</c>, joined left to right by <c>AND</c>; <c>[]</c> without one.
+    /// </summary>
+    public static string WherePredicate(IReadOnlyDictionary<string, string?>? filters) => filters is not { Count: > 0 }
+        ? "[]"
+        : JsonText.StringArray([filters
+            .Select(f => f.Value is null ? $"isnull('{f.Key})" : $"('{f.Key} = {f.Value})")
+            .Aggregate((left, right) => $"({left} AND {right})")]);
 
     /// <summary>
     /// Bins of one partition's files to compact into one file each: files below half the target size, or with a deletion vector, packed in size order up to 1.2 times the target.

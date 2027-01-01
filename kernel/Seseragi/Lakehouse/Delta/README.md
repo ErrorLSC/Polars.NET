@@ -1,7 +1,7 @@
 # Kaminari.Seseragi.Lakehouse.Delta
 
 A managed Delta Lake kernel: it reads a table's transaction log into a snapshot, commits new versions, and runs the
-table operations (DDL, table features, checkpoints, log cleanup, vacuum, restore, change data feed, conversion), with
+table operations (DDL, table features, checkpoints, log cleanup, vacuum, restore, change data feed, conversion, shallow clone), with
 delta-spark's semantics. It reads and writes the log only: data files are read and written by its callers
 (`Polars.NET.Core`'s `Delta/` folder and `Inazuma.Lakehouse`, on the Seseragi Parquet reader and writer), which hand it the
 actions to commit.
@@ -27,6 +27,7 @@ The root namespace holds the entry points; the log's pieces live in the folders 
 | The commits of a table; DESCRIBE DETAIL | `History.Read`; `TableDetail.Of` |
 | The files of row-level changes between versions or times | `ChangeFeed.ReadRange` / `ReadRangeBetween` |
 | A directory of Parquet files made a table | `ConvertToDelta.Convert` |
+| A table that refers to another's files | `ShallowClone.CloneAsync` (internal) |
 | A data file's `stats` JSON from its Parquet footer | `FileStatistics` |
 | A table whose commits a catalog ratifies (catalogManaged) | `CatalogManaged`, `ICatalogCommitter`, `CatalogManagedFileSystem` |
 | The files a write created deleted again when its commit did not land (kept when the commit's fate is unknown) | `TrackingFileSystem` around the write's storage |
@@ -80,6 +81,7 @@ The root namespace holds the entry points; the log's pieces live in the folders 
 | `ChangeFeed.cs` | `ChangeFeed`, `ChangeRange`, `ChangeFile`: the files of row-level changes between versions or times (CDC files, or added and removed files and changed deletion vectors), the snapshot whose schema reads them. |
 | `IcebergCompat.cs` | The writer side of UniForm (IcebergCompat V2 and V3): the checks every commit passes, a new table's properties, nested element/key/value ids, row-tracking field ids. The conversion itself is in `Uniform/`. |
 | `ConvertToDelta.cs` | `CONVERT TO DELTA` in place: Parquet files listed, schema from their footers, partition values from Hive directories (written as Spark writes them), version 0 with footer statistics. |
+| `ShallowClone.cs` | `SHALLOW CLONE`: a new table whose version 0 refers to another table's data and deletion-vector files by their absolute paths. |
 | `Vacuum.cs` | `Vacuum`, `VacuumMode`, `VacuumResult`: unreferenced data and deletion-vector files past the retention deleted (Lite from the commits made before the retention since the last vacuum, Full from a listing that passes over hidden names and UniForm's Iceberg metadata), VACUUM START / END commits, `_last_vacuum_info`. |
 | `Restore.cs` | `Restore`, `RestoreResult`: `RESTORE` as a new commit (files added back and removed, metadata brought back, identity high-water marks and checkpoint protection kept). |
 | `FilePrefixes.cs` | `delta.randomizeFilePrefixes` / `delta.randomPrefixLength`: random prefixes for data and deletion-vector files. |

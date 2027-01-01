@@ -134,7 +134,7 @@ internal static class DeltaKernelWrite
                 : DeltaKernelIdentity.Fill(PolarsWrapper.LazyClone(data), identity, SchemaOf(data), out generated);
             LazyFrameHandle rows = withIdentity ?? data;
             StructType incoming = SchemaOf(rows);
-            if (existing is not null) incoming = WithTableMaps(WithTableNames(incoming, existing.Schema), existing.Schema);
+            if (existing is not null) incoming = TableSpelling.WithTableMaps(TableSpelling.WithTableNames(incoming, existing.Schema), existing.Schema);
 
             StructType schema;
             string[] partitions;
@@ -576,76 +576,18 @@ internal static class DeltaKernelWrite
     };
 
     /// <summary>
-    /// The data's schema with maps where the table has them: where the table has a map (at any depth) and the data a
-    /// list of two-field structs (how data without a map type holds one), the data's is taken as a map of the fields'
-    /// types (by position, whatever their names); the data's own maps are looked into. Other types are left as they
-    /// are, for the schema check to judge.
-    /// </summary>
-    internal static StructType WithTableMaps(StructType data, StructType table) => (StructType)Shaped(data, table);
-
-    /// <summary>
     /// The data's top-level columns renamed (null when none is) to the table's spelling where they match one without
-    /// regard to case; nested fields are matched so by <see cref="WithTableNames"/> and <see cref="NormalizeLazy"/>.
+    /// regard to case; nested fields are matched so by <see cref="TableSpelling.WithTableNames"/> and <see cref="NormalizeLazy"/>.
     /// </summary>
     private static LazyFrameHandle? TableNames(LazyFrameHandle data, StructType table)
     {
         StructType given = SchemaOf(data);
-        StructType named = WithTableNames(given, table);
+        StructType named = TableSpelling.WithTableNames(given, table);
         int[] changed = [.. Enumerable.Range(0, given.Fields.Count).Where(i => given.Fields[i].Name != named.Fields[i].Name)];
         return changed.Length == 0
             ? null
             : PolarsWrapper.LazyRename(PolarsWrapper.LazyClone(data), [.. changed.Select(i => given.Fields[i].Name)], [.. changed.Select(i => named.Fields[i].Name)], strict: true);
     }
-
-    /// <summary>
-    /// The data's schema with its column and field names spelled as the table spells them, at any depth (Spark's
-    /// normalizeColumnNames: names match without regard to case); names the table lacks stay as they are.
-    /// </summary>
-    /// <param name="data">The data's schema.</param>
-    /// <param name="table">The table's schema.</param>
-    /// <param name="holder">What has the data, as the refusal names it.</param>
-    /// <exception cref="DeltaException">Two columns or fields of one struct differ only in case.</exception>
-    internal static StructType WithTableNames(StructType data, StructType table, string holder = "The data")
-    {
-        return (StructType)Named(data, table, null);
-
-        DeltaType Named(DeltaType data, DeltaType table, string? path)
-        {
-            switch (data, table)
-            {
-                case (StructType fields, StructType tableFields):
-                    if (fields.Fields.GroupBy(f => f.Name, StringComparer.OrdinalIgnoreCase).FirstOrDefault(g => g.Count() > 1) is { } twins)
-                        throw new DeltaException(
-                            $"{holder} has the columns {string.Join(" and ", twins.Select(f => Shown(f.Name)))}, which differ only in case: Delta matches "
-                            + "column names without regard to case; rename one of them.");
-                    return new StructType([.. fields.Fields.Select(f => tableFields.FieldInAnyCase(f.Name) is { } t
-                        ? new StructField { Name = t.Name, Type = Named(f.Type, t.Type, Path(t.Name)), Nullable = f.Nullable, Metadata = f.Metadata, JsonMetadataKeys = f.JsonMetadataKeys }
-                        : f)]);
-                case (ArrayType array, ArrayType tableArray):
-                    return new ArrayType(Named(array.ElementType, tableArray.ElementType, path), array.ContainsNull);
-                case (MapType map, MapType tableMap):
-                    return new MapType(Named(map.KeyType, tableMap.KeyType, path), Named(map.ValueType, tableMap.ValueType, path), map.ValueContainsNull);
-                default:
-                    return data;
-            }
-
-            string Path(string name) => path is null ? name : $"{path}.{name}";
-            string Shown(string name) => $"'{Path(name)}'";
-        }
-    }
-
-    private static DeltaType Shaped(DeltaType data, DeltaType table) => (data, table) switch
-    {
-        (ArrayType { ElementType: StructType { Fields.Count: 2 } entry }, MapType map) =>
-            new MapType(Shaped(entry.Fields[0].Type, map.KeyType), Shaped(entry.Fields[1].Type, map.ValueType), map.ValueContainsNull),
-        (MapType dataMap, MapType map) =>
-            new MapType(Shaped(dataMap.KeyType, map.KeyType), Shaped(dataMap.ValueType, map.ValueType), dataMap.ValueContainsNull),
-        (ArrayType array, ArrayType tableArray) => new ArrayType(Shaped(array.ElementType, tableArray.ElementType), array.ContainsNull),
-        (StructType fields, StructType tableFields) => new StructType([.. fields.Fields.Select(f => tableFields.Field(f.Name) is { } t
-            ? new StructField { Name = f.Name, Type = Shaped(f.Type, t.Type), Nullable = f.Nullable, Metadata = f.Metadata, JsonMetadataKeys = f.JsonMetadataKeys }
-            : f)]),
-        _ => data,
-    };
 
     /// <summary>
     /// A column's data in the shape of the table's type, for the strict cast to it: a list of two-field structs where
