@@ -465,7 +465,7 @@ public static class IcebergKernelWrite
         IcebergSchema schema = lineage && IcebergRowLineage.Kept(m) ? Kaminari.Seseragi.Lakehouse.Iceberg.Scan.RowLineage.WithColumns(m.CurrentSchema) : m.CurrentSchema;
         // The columns the files hold (unknown ones are left out of data files); the rows are aligned to them below.
         IcebergSchema written = IcebergWriteColumns.Written(schema);
-        foreach (IcebergField field in written.Fields) IcebergGeo.CheckWritable(field.Type, field.Name);
+        IcebergGeo.CheckWritable(written.Struct);
         PartitionSpec spec = m.Spec(m.DefaultSpecId);
         int trailing = mustMatch is null ? 0 : 1;
         LazyFrameHandle shaped;

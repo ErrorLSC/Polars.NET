@@ -37,28 +37,14 @@ internal static class IcebergOrcSchema
     /// <exception cref="IcebergException">A variant, geometry or geography column, at any depth.</exception>
     public static void Check(IcebergSchema table)
     {
-        foreach (IcebergField f in table.Fields) Check(f.Type, f.Name);
-
-        static void Check(IcebergType type, string path)
+        foreach (var (field, path) in table.Struct.Descend())
         {
-            switch (type)
-            {
-                case IcebergStruct s:
-                    foreach (IcebergField f in s.Fields) Check(f.Type, $"{path}.{f.Name}");
-                    break;
-                case IcebergList l:
-                    Check(l.Element, path + ".element");
-                    break;
-                case IcebergMap m:
-                    Check(m.Key, path + ".key");
-                    Check(m.Value, path + ".value");
-                    break;
-                default:
-                    _ = Attributes(type, 0, false, path).Count();
-                    break;
-            }
+            if (field.Type is IcebergPrimitive { Kind: PrimitiveKind.Variant or PrimitiveKind.Geometry or PrimitiveKind.Geography } p) throw Refused(p, path);
         }
     }
+
+    private static IcebergException Refused(IcebergPrimitive type, string path) =>
+        new($"The column '{path}' is a {type}, which Iceberg does not write to ORC data files: set the table's write.format.default to parquet to write it.");
 
     private static Field With(Field field, IcebergType type, int id, bool required, string path)
     {
@@ -110,8 +96,7 @@ internal static class IcebergOrcSchema
                 yield return ("iceberg.timestamp-unit", "NANOS");
                 break;
             case PrimitiveKind.Variant or PrimitiveKind.Geometry or PrimitiveKind.Geography:
-                throw new IcebergException($"The column '{path}' is a {p}, which Iceberg does not write to ORC data files: "
-                                           + "set the table's write.format.default to parquet to write it.");
+                throw Refused(p, path);
         }
     }
 }

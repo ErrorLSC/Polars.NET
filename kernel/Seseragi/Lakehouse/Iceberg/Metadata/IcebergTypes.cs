@@ -5,6 +5,27 @@ internal abstract record IcebergType
 {
     /// <summary>The type as messages name it: <c>struct</c>, <c>list</c>, <c>map</c>, or a primitive whole (<c>decimal(9, 2)</c>).</summary>
     public string TypeName => this switch { IcebergStruct => "struct", IcebergList => "list", IcebergMap => "map", _ => ToString() };
+
+    /// <summary>
+    /// The fields inside the type at any depth, each before those inside it, with their dotted paths below
+    /// <paramref name="path"/>: a struct's fields, a list's <c>element</c>, a map's <c>key</c> and <c>value</c>.
+    /// </summary>
+    public IEnumerable<(IcebergField Field, string Path)> Descend(string path = "")
+    {
+        IEnumerable<IcebergField> fields = this switch
+        {
+            IcebergStruct s => s.Fields,
+            IcebergList l => [l.ElementField],
+            IcebergMap m => [m.KeyField, m.ValueField],
+            _ => [],
+        };
+        foreach (IcebergField field in fields)
+        {
+            string at = path.Length == 0 ? field.Name : $"{path}.{field.Name}";
+            yield return (field, at);
+            foreach (var inside in field.Type.Descend(at)) yield return inside;
+        }
+    }
 }
 
 /// <summary>The primitive types of Iceberg.</summary>

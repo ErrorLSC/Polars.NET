@@ -80,25 +80,15 @@ internal static class IcebergGeo
         && (data.Crs is null || string.Equals(data.Crs, table.Crs ?? DefaultCrs, StringComparison.OrdinalIgnoreCase))
         && (data.Kind != PrimitiveKind.Geography || (data.Algorithm ?? DefaultAlgorithm) == (table.Algorithm ?? DefaultAlgorithm));
 
-    /// <summary>Refuses a type holding a CRS a data file cannot carry (<c>projjson:</c>, which names a table property).</summary>
+    /// <summary>Refuses columns holding, at any depth, a CRS a data file cannot carry (<c>projjson:</c>, which names a table property).</summary>
     /// <exception cref="IcebergException">Such a CRS.</exception>
-    public static void CheckWritable(IcebergType type, string column)
+    public static void CheckWritable(IcebergStruct columns)
     {
-        switch (type)
+        foreach (var (field, path) in columns.Descend())
         {
-            case IcebergPrimitive { Kind: PrimitiveKind.Geometry or PrimitiveKind.Geography, Crs: { } crs } p when crs.StartsWith("projjson:", StringComparison.OrdinalIgnoreCase):
-                throw new IcebergException($"The column '{column}' is of type {p}, whose CRS is a PROJJSON definition in a table property; this writer "
+            if (field.Type is IcebergPrimitive { Kind: PrimitiveKind.Geometry or PrimitiveKind.Geography, Crs: { } crs } p && crs.StartsWith("projjson:", StringComparison.OrdinalIgnoreCase))
+                throw new IcebergException($"The column '{path}' is of type {p}, whose CRS is a PROJJSON definition in a table property; this writer "
                                            + "does not write such columns.");
-            case IcebergStruct s:
-                foreach (IcebergField f in s.Fields) CheckWritable(f.Type, $"{column}.{f.Name}");
-                break;
-            case IcebergList l:
-                CheckWritable(l.Element, column + ".element");
-                break;
-            case IcebergMap m:
-                CheckWritable(m.Key, column + ".key");
-                CheckWritable(m.Value, column + ".value");
-                break;
         }
     }
 }

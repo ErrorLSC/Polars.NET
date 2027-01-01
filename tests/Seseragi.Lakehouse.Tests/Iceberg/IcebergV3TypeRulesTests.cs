@@ -86,7 +86,7 @@ public sealed class IcebergV3TypeRulesTests
         IcebergType written = IcebergGeo.WithDefaults(new IcebergList(1, false, new IcebergPrimitive(PrimitiveKind.Geography)));
         Assert.Equal("geography(OGC:CRS84, spherical)", ((IcebergList)written).Element.ToString());
         Assert.Contains("PROJJSON definition", Assert.Throws<IcebergException>(() =>
-            IcebergGeo.CheckWritable(new IcebergPrimitive(PrimitiveKind.Geometry, Crs: "projjson:crs_prop"), "g")).Message);
+            IcebergGeo.CheckWritable(new([new(1, "g", false, new IcebergPrimitive(PrimitiveKind.Geometry, Crs: "projjson:crs_prop"))]))).Message);
     }
 
     [Theory]

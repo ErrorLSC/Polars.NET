@@ -549,19 +549,7 @@ internal static partial class TableEditor
         }
 
         /// <summary>The ids of a field and every field inside it.</summary>
-        private static IEnumerable<int> Ids(IcebergField field)
-        {
-            yield return field.Id;
-            foreach (int id in Inner(field.Type)) yield return id;
-
-            static IEnumerable<int> Inner(IcebergType type) => type switch
-            {
-                IcebergStruct s => s.Fields.SelectMany(Ids),
-                IcebergList l => [l.ElementId, .. Inner(l.Element)],
-                IcebergMap m => [m.KeyId, m.ValueId, .. Inner(m.Key), .. Inner(m.Value)],
-                _ => [],
-            };
-        }
+        private static IEnumerable<int> Ids(IcebergField field) => [field.Id, .. field.Type.Descend().Select(static f => f.Field.Id)];
 
         // ------------------------------------------------------------------ checks
 
