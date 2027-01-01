@@ -51,16 +51,10 @@ public static class IcebergKernelWrite
     /// <param name="sortOrder">Its sort order's fields, in order; null or none: unsorted.</param>
     /// <param name="properties">Table properties; <c>format-version</c> 2 (the default) or 3.</param>
     /// <param name="cloud">Cloud settings for a cloud URL; null for a local table.</param>
-    /// <exception cref="IcebergException">A table exists there, a column's type has no Iceberg type this writer writes,
-    /// the partitioning or sort order is not valid, or a property is reserved.</exception>
-    public static void CreateTable(
-        string location, SchemaHandle schema, string[]? partitionColumns, string[]? partitionTransforms, string[]? partitionNames,
-        IReadOnlyList<IcebergKernelSortField>? sortOrder, IReadOnlyDictionary<string, string>? properties, CloudArgs? cloud) =>
-        DualMode.Sync(CreateTableAsync(location, schema, partitionColumns, partitionTransforms, partitionNames, sortOrder, properties, cloud, async: false, default));
-
-    /// <inheritdoc cref="CreateTable"/>
     /// <param name="async">Whether the table's metadata is written asynchronously.</param>
     /// <param name="cancellationToken">Cancels the creation until its metadata is committed.</param>
+    /// <exception cref="IcebergException">A table exists there, a column's type has no Iceberg type this writer writes,
+    /// the partitioning or sort order is not valid, or a property is reserved.</exception>
     public static async ValueTask CreateTableAsync(
         string location, SchemaHandle schema, string[]? partitionColumns, string[]? partitionTransforms, string[]? partitionNames,
         IReadOnlyList<IcebergKernelSortField>? sortOrder, IReadOnlyDictionary<string, string>? properties, CloudArgs? cloud, bool async,
@@ -196,21 +190,17 @@ public static class IcebergKernelWrite
     /// kept), as one snapshot, the way the table's <c>write.delete.mode</c> says: copy-on-write (the default), a data
     /// file whose every row matches removed, one holding some written again without them (<c>delete</c>, or
     /// <c>overwrite</c> when a file was written again); merge-on-read, the rows written to position delete files
-    /// (<c>delete</c>; see <see cref="IcebergMergeOnRead.Delete"/>). When no row matches, nothing is committed.
+    /// (<c>delete</c>; see <see cref="IcebergMergeOnRead.DeleteAsync"/>). When no row matches, nothing is committed.
     /// </summary>
     /// <param name="location">The table's directory (a local path or a cloud URL).</param>
     /// <param name="predicate">The rows to delete, over the table's columns (consumed).</param>
     /// <param name="cloud">Cloud settings for a cloud URL; null for a local table.</param>
-    /// <exception cref="IcebergTableNotFoundException">No Iceberg table is there.</exception>
-    /// <exception cref="IcebergException">The table is not one this writer writes, or the commit failed.</exception>
-    public static void Delete(string location, ExprHandle predicate, CloudArgs? cloud, string? branch = null, string? wapId = null) =>
-        DualMode.Sync(DeleteAsync(location, predicate, cloud, async: false, default, branch, wapId));
-
-    /// <inheritdoc cref="Delete"/>
     /// <param name="async">Whether to run asynchronously (the engine's part on a thread of its own: <see cref="EngineWork"/>).</param>
     /// <param name="cancellationToken">Cancels the delete until its commit is sent (the files written are then deleted).</param>
     /// <param name="branch">The branch whose rows are deleted (null: <c>main</c>).</param>
     /// <param name="wapId">The write-audit-publish id the snapshot is staged under (no ref moved to it; Iceberg.PublishChanges publishes it); null: committed to the branch.</param>
+    /// <exception cref="IcebergTableNotFoundException">No Iceberg table is there.</exception>
+    /// <exception cref="IcebergException">The table is not one this writer writes, or the commit failed.</exception>
     public static async ValueTask DeleteAsync(string location, ExprHandle predicate, CloudArgs? cloud, bool async, CancellationToken cancellationToken,
         string? branch = null, string? wapId = null)
     {
@@ -240,18 +230,13 @@ public static class IcebergKernelWrite
     /// <param name="columns">The columns set.</param>
     /// <param name="values">Their values (consumed).</param>
     /// <param name="cloud">Cloud settings for a cloud URL; null for a local table.</param>
-    /// <exception cref="IcebergTableNotFoundException">No Iceberg table is there.</exception>
-    /// <exception cref="IcebergException">The table is not one this writer writes, a column set is not the table's, or
-    /// the commit failed.</exception>
-    public static void Update(string location, ExprHandle? predicate, string[] columns, ExprHandle[] values, CloudArgs? cloud, string? branch = null,
-        string? wapId = null) =>
-        DualMode.Sync(UpdateAsync(location, predicate, columns, values, cloud, async: false, default, branch, wapId));
-
-    /// <inheritdoc cref="Update"/>
     /// <param name="async">Whether to run asynchronously (the engine's part on a thread of its own: <see cref="EngineWork"/>).</param>
     /// <param name="cancellationToken">Cancels the update until its commit is sent (the files written are then deleted).</param>
     /// <param name="branch">The branch whose rows are updated (null: <c>main</c>).</param>
     /// <param name="wapId">The write-audit-publish id the snapshot is staged under (no ref moved to it; Iceberg.PublishChanges publishes it); null: committed to the branch.</param>
+    /// <exception cref="IcebergTableNotFoundException">No Iceberg table is there.</exception>
+    /// <exception cref="IcebergException">The table is not one this writer writes, a column set is not the table's, or
+    /// the commit failed.</exception>
     public static async ValueTask UpdateAsync(string location, ExprHandle? predicate, string[] columns, ExprHandle[] values, CloudArgs? cloud, bool async,
         CancellationToken cancellationToken, string? branch = null, string? wapId = null)
     {
@@ -278,20 +263,15 @@ public static class IcebergKernelWrite
     /// snapshot the way the table's <c>write.merge.mode</c> says (see <see cref="IcebergMerge"/>). When the merge changes
     /// nothing, nothing is committed.
     /// </summary>
-    /// <exception cref="IcebergTableNotFoundException">No Iceberg table is there.</exception>
-    /// <exception cref="IcebergException">The table is not one this writer writes, the merge is not valid for it, a
-    /// table row is matched by more than one source row with an update of matched rows, or the commit failed.</exception>
-    /// <returns>The rows the clauses took, by kind.</returns>
-    internal static MergeRowCounts Merge(string location, LazyFrameHandle source, string[] keys, IReadOnlyList<MergeClause> clauses, bool canEvolve, CloudArgs? cloud,
-        string? branch = null, string? wapId = null) =>
-        DualMode.Sync(MergeAsync(location, source, keys, clauses, canEvolve, cloud, async: false, default, branch, wapId));
-
-    /// <inheritdoc cref="Merge"/>
     /// <param name="async">Whether to run asynchronously (the engine's part on a thread of its own: <see cref="EngineWork"/>).</param>
     /// <param name="cancellationToken">Cancels the merge until its commit is sent (the files written are then deleted).</param>
     /// <param name="canEvolve">Whether a clause of whole rows evolves the table's schema (see <see cref="IcebergMerge.MergeAsync"/>).</param>
     /// <param name="branch">The branch merged into (null: <c>main</c>).</param>
     /// <param name="wapId">The write-audit-publish id the snapshot is staged under (no ref moved to it; Iceberg.PublishChanges publishes it); null: committed to the branch.</param>
+    /// <exception cref="IcebergTableNotFoundException">No Iceberg table is there.</exception>
+    /// <exception cref="IcebergException">The table is not one this writer writes, the merge is not valid for it, a
+    /// table row is matched by more than one source row with an update of matched rows, or the commit failed.</exception>
+    /// <returns>The rows the clauses took, by kind.</returns>
     internal static async ValueTask<MergeRowCounts> MergeAsync(string location, LazyFrameHandle source, string[] keys, IReadOnlyList<MergeClause> clauses, bool canEvolve,
         CloudArgs? cloud, bool async, CancellationToken cancellationToken, string? branch = null, string? wapId = null)
     {

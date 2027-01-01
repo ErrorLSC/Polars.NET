@@ -230,15 +230,11 @@ internal static class IcebergAlter
     /// <param name="location">The table's directory (a local path or a cloud URL).</param>
     /// <param name="changes">The changes, in order.</param>
     /// <param name="cloud">Cloud settings for a cloud URL; null for a local table.</param>
+    /// <param name="async">Whether to run asynchronously.</param>
+    /// <param name="cancellationToken">Cancels until the commit is sent.</param>
     /// <exception cref="IcebergTableNotFoundException">No Iceberg table is there.</exception>
     /// <exception cref="IcebergException">A change is not one the table takes (the message names it), the table is not of
     /// format version 2 or 3, or the commit failed.</exception>
-    public static void AlterTable(string location, IReadOnlyList<IcebergAlteration> changes, CloudArgs? cloud) =>
-        DualMode.Sync(AlterTableAsync(location, changes, cloud, async: false, default));
-
-    /// <inheritdoc cref="AlterTable(string, IReadOnlyList{IcebergAlteration}, CloudArgs?)"/>
-    /// <param name="async">Whether to run asynchronously.</param>
-    /// <param name="cancellationToken">Cancels until the commit is sent.</param>
     public static async ValueTask AlterTableAsync(string location, IReadOnlyList<IcebergAlteration> changes, CloudArgs? cloud, bool async,
         CancellationToken cancellationToken) =>
         await AlteredAsync(location, changes, cloud, async, cancellationToken).ConfigureAwait(false);

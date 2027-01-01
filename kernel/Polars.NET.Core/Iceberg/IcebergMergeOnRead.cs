@@ -29,14 +29,10 @@ internal static class IcebergMergeOnRead
     /// on the table as it is then, up to <c>commit.retry.num-retries</c> times; delete files another writer added
     /// meanwhile do not conflict.
     /// </summary>
-    /// <returns>The snapshot committed; null when nothing matched (nothing is committed).</returns>
-    public static Snapshot? Delete(IcebergTableFiles t, ICommitTarget target, ExprHandle predicate) =>
-        DualMode.Sync(DeleteAsync(t, target, predicate, async: false, default));
-
-    /// <inheritdoc cref="Delete"/>
     /// <remarks>The engine's part (rows found, delete files written) runs as <see cref="EngineWork"/>; the commit is awaited.</remarks>
     /// <param name="branch">The branch whose rows are deleted.</param>
     /// <param name="wapId">The write-audit-publish id the snapshot is staged under (no ref moved to it; Iceberg.PublishChanges publishes it); null: committed to the branch.</param>
+    /// <returns>The snapshot committed; null when nothing matched (nothing is committed).</returns>
     public static async ValueTask<Snapshot?> DeleteAsync(IcebergTableFiles t, ICommitTarget target, ExprHandle predicate, bool async,
         CancellationToken cancellationToken, string branch = "main", string? wapId = null)
     {

@@ -149,9 +149,6 @@ public sealed class IcebergRestCatalogHandle : IDisposable
     /// <summary>The detail of a table as the catalog loads it (its metadata as the catalog sends it).</summary>
     /// <exception cref="IcebergTableNotFoundException">The catalog has no such table.</exception>
     /// <exception cref="CatalogException">The catalog refused it otherwise or could not be reached.</exception>
-    public IcebergDetailInfo Detail(string[] ns, string table) => DualMode.Sync(DetailAsync(ns, table, async: false, default));
-
-    /// <inheritdoc cref="Detail"/>
     public async ValueTask<IcebergDetailInfo> DetailAsync(string[] ns, string table, bool async, CancellationToken cancellationToken)
     {
         IcebergRestTable loaded = await _client.LoadTableAsync(ns, table, async, cancellationToken).ConfigureAwait(false);
@@ -166,18 +163,13 @@ public sealed class IcebergRestCatalogHandle : IDisposable
     /// <param name="includeRowLineage">Adds the row lineage columns <c>_row_id</c> and <c>_last_updated_sequence_number</c>
     /// after the table's columns (before the path column); tables of format version 3 only.</param>
     /// <param name="useCurrentSchema">Reads a snapshot, a tag or a time in the table's current schema instead of its snapshot's.</param>
+    /// <param name="async">Whether the table is loaded, and its scan planned, asynchronously (the schema of its first data
+    /// file is read in place).</param>
+    /// <param name="cancellationToken">Cancels the calls that make the frame; the frame's runs are not.</param>
     /// <exception cref="IcebergTableNotFoundException">The catalog has no such table.</exception>
     /// <exception cref="IcebergException">The table cannot be read (restricted reads, remote signing, a snapshot it
     /// lacks, a file it cannot read, a scan the catalog failed to plan).</exception>
     /// <exception cref="CatalogException">The catalog refused it otherwise or could not be reached.</exception>
-    public LazyFrameHandle Scan(string[] ns, string table, long? snapshotId, string? reference, DateTimeOffset? asOf, string? includePathColumn,
-        bool includeRowLineage, CloudArgs? cloud, bool useCurrentSchema = false) =>
-        DualMode.Sync(ScanAsync(ns, table, snapshotId, reference, asOf, includePathColumn, includeRowLineage, cloud, async: false, default, useCurrentSchema));
-
-    /// <inheritdoc cref="Scan"/>
-    /// <param name="async">Whether the table is loaded, and its scan planned, asynchronously (the schema of its first data
-    /// file is read in place).</param>
-    /// <param name="cancellationToken">Cancels the calls that make the frame; the frame's runs are not.</param>
     public async ValueTask<LazyFrameHandle> ScanAsync(string[] ns, string table, long? snapshotId, string? reference, DateTimeOffset? asOf,
         string? includePathColumn, bool includeRowLineage, CloudArgs? cloud, bool async, CancellationToken cancellationToken, bool useCurrentSchema = false)
     {
@@ -215,16 +207,11 @@ public sealed class IcebergRestCatalogHandle : IDisposable
     // ------------------------------------------------------------------ writes
 
     /// <summary>
-    /// Creates an empty table of format version 2 (3 with the property <c>format-version</c> 3) in the catalog, as <see cref="IcebergKernelWrite.CreateTable"/> creates
+    /// Creates an empty table of format version 2 (3 with the property <c>format-version</c> 3) in the catalog, as <see cref="IcebergKernelWrite.CreateTableAsync"/> creates
     /// one at a path (the catalog numbers its fields afresh and chooses its location unless one is given).
     /// </summary>
     /// <exception cref="CatalogException">A table of that name exists (409), the namespace does not (404), or the catalog
     /// refused it otherwise.</exception>
-    public void CreateTable(string[] ns, string table, SchemaHandle schema, string[]? partitionColumns, string[]? partitionTransforms,
-        string[]? partitionNames, IReadOnlyList<IcebergKernelSortField>? sortOrder, IReadOnlyDictionary<string, string>? properties, string? location) =>
-        DualMode.Sync(CreateTableAsync(ns, table, schema, partitionColumns, partitionTransforms, partitionNames, sortOrder, properties, location, async: false, default));
-
-    /// <inheritdoc cref="CreateTable"/>
     public async ValueTask CreateTableAsync(string[] ns, string table, SchemaHandle schema, string[]? partitionColumns, string[]? partitionTransforms,
         string[]? partitionNames, IReadOnlyList<IcebergKernelSortField>? sortOrder, IReadOnlyDictionary<string, string>? properties, string? location,
         bool async, CancellationToken cancellationToken)
@@ -356,17 +343,12 @@ public sealed class IcebergRestCatalogHandle : IDisposable
 
     /// <summary>
     /// Merges <paramref name="source"/> (consumed) into a table of the catalog with <paramref name="clauses"/>
-    /// (consumed), as <see cref="IcebergKernelWrite.Merge"/> merges into one at a path.
+    /// (consumed), as <see cref="IcebergKernelWrite.MergeAsync"/> merges into one at a path.
     /// </summary>
     /// <exception cref="IcebergTableNotFoundException">The catalog has no such table.</exception>
     /// <exception cref="IcebergException">The merge is not valid for the table, or the commit failed.</exception>
     /// <exception cref="CatalogException">The catalog refused it otherwise or could not be reached.</exception>
     /// <returns>The rows the clauses took, by kind.</returns>
-    internal MergeRowCounts Merge(string[] ns, string table, LazyFrameHandle source, string[] keys, IReadOnlyList<MergeClause> clauses, bool canEvolve, CloudArgs? cloud,
-        string? branch = null, string? wapId = null) =>
-        DualMode.Sync(MergeAsync(ns, table, source, keys, clauses, canEvolve, cloud, async: false, default, branch, wapId));
-
-    /// <inheritdoc cref="Merge"/>
     internal async ValueTask<MergeRowCounts> MergeAsync(string[] ns, string table, LazyFrameHandle source, string[] keys, IReadOnlyList<MergeClause> clauses, bool canEvolve,
         CloudArgs? cloud, bool async, CancellationToken cancellationToken, string? branch = null, string? wapId = null)
     {
@@ -392,16 +374,11 @@ public sealed class IcebergRestCatalogHandle : IDisposable
 
     /// <summary>
     /// Updates the rows of a table of the catalog that <paramref name="predicate"/> matches (consumed; null: every row),
-    /// as <see cref="IcebergKernelWrite.Update"/> updates them in one at a path.
+    /// as <see cref="IcebergKernelWrite.UpdateAsync"/> updates them in one at a path.
     /// </summary>
     /// <exception cref="IcebergTableNotFoundException">The catalog has no such table.</exception>
     /// <exception cref="IcebergException">A column set is not the table's, or the commit failed.</exception>
     /// <exception cref="CatalogException">The catalog refused it otherwise or could not be reached.</exception>
-    public void Update(string[] ns, string table, ExprHandle? predicate, string[] columns, ExprHandle[] values, CloudArgs? cloud, string? branch = null,
-        string? wapId = null) =>
-        DualMode.Sync(UpdateAsync(ns, table, predicate, columns, values, cloud, async: false, default, branch, wapId));
-
-    /// <inheritdoc cref="Update"/>
     public async ValueTask UpdateAsync(string[] ns, string table, ExprHandle? predicate, string[] columns, ExprHandle[] values, CloudArgs? cloud, bool async,
         CancellationToken cancellationToken, string? branch = null, string? wapId = null)
     {
@@ -422,15 +399,11 @@ public sealed class IcebergRestCatalogHandle : IDisposable
 
     /// <summary>
     /// Deletes the rows of a table of the catalog that <paramref name="predicate"/> matches (consumed), as
-    /// <see cref="IcebergKernelWrite.Delete"/> deletes them from one at a path.
+    /// <see cref="IcebergKernelWrite.DeleteAsync"/> deletes them from one at a path.
     /// </summary>
     /// <exception cref="IcebergTableNotFoundException">The catalog has no such table.</exception>
     /// <exception cref="IcebergException">The commit failed.</exception>
     /// <exception cref="CatalogException">The catalog refused it otherwise or could not be reached.</exception>
-    public void Delete(string[] ns, string table, ExprHandle predicate, CloudArgs? cloud, string? branch = null, string? wapId = null) =>
-        DualMode.Sync(DeleteAsync(ns, table, predicate, cloud, async: false, default, branch, wapId));
-
-    /// <inheritdoc cref="Delete"/>
     public async ValueTask DeleteAsync(string[] ns, string table, ExprHandle predicate, CloudArgs? cloud, bool async, CancellationToken cancellationToken,
         string? branch = null, string? wapId = null)
     {
@@ -449,7 +422,7 @@ public sealed class IcebergRestCatalogHandle : IDisposable
 
     /// <summary>
     /// Expires the snapshots of a table of the catalog that no branch or tag keeps and deletes the files only they reached,
-    /// as <see cref="IcebergMaintenance.ExpireSnapshots"/> does at a path (the commit through the catalog).
+    /// as <see cref="IcebergMaintenance.ExpireSnapshotsAsync"/> does at a path (the commit through the catalog).
     /// </summary>
     /// <exception cref="IcebergTableNotFoundException">The catalog has no such table.</exception>
     /// <exception cref="IcebergException">The table's <c>gc.enabled</c> is not true, the commit failed, or files could not be deleted.</exception>
@@ -466,7 +439,7 @@ public sealed class IcebergRestCatalogHandle : IDisposable
 
     /// <summary>
     /// Changes a table of the catalog's schema, partitioning or properties in one commit, as
-    /// <see cref="IcebergAlter.AlterTable(string, IReadOnlyList{IcebergAlteration}, CloudArgs?)"/> changes one at a path (the
+    /// <see cref="IcebergAlter.AlterTableAsync"/> changes one at a path (the
     /// commit through the catalog, requiring the schema and spec the changes were made on).
     /// </summary>
     /// <exception cref="IcebergTableNotFoundException">The catalog has no such table.</exception>
@@ -502,7 +475,7 @@ public sealed class IcebergRestCatalogHandle : IDisposable
     }
 
     /// <summary>
-    /// Compacts the data files of a table of the catalog, as <see cref="IcebergMaintenance.RewriteDataFiles(string, ExprHandle?, IReadOnlyList{string}?, CloudArgs?)"/>
+    /// Compacts the data files of a table of the catalog, as <see cref="IcebergMaintenance.RewriteDataFilesAsync(string, ExprHandle?, IReadOnlyList{string}?, CloudArgs?, bool, CancellationToken)"/>
     /// does at a path (the commit through the catalog).
     /// </summary>
     /// <param name="where">The rows whose files may be rewritten (consumed); null for every file.</param>
@@ -553,7 +526,7 @@ public sealed class IcebergRestCatalogHandle : IDisposable
     }
 
     /// <summary>
-    /// Rewrites the manifests of a table of the catalog, as <see cref="IcebergMaintenance.RewriteManifests(string, CloudArgs?)"/>
+    /// Rewrites the manifests of a table of the catalog, as <see cref="IcebergMaintenance.RewriteManifestsAsync(string, CloudArgs?, bool, CancellationToken)"/>
     /// does at a path (the commit through the catalog).
     /// </summary>
     /// <exception cref="IcebergTableNotFoundException">The catalog has no such table.</exception>
@@ -569,7 +542,7 @@ public sealed class IcebergRestCatalogHandle : IDisposable
 
     /// <summary>
     /// Finds (and with <paramref name="remove"/> deletes) the orphan files of a table of the catalog, as
-    /// <see cref="IcebergMaintenance.FindOrphanFiles"/> finds them at a path: listed with the credentials the catalog vends.
+    /// <see cref="IcebergMaintenance.FindOrphanFilesAsync"/> finds them at a path: listed with the credentials the catalog vends.
     /// </summary>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="olderThan"/> is less than 24 hours.</exception>
     /// <exception cref="IcebergTableNotFoundException">The catalog has no such table.</exception>
@@ -591,11 +564,8 @@ public sealed class IcebergRestCatalogHandle : IDisposable
             $"The storage refused to list or delete the files of {name} with the credentials the catalog vended ({e.Message}): removing orphan files lists "
             + "the table's location and deletes files in it, which those credentials do not allow. Ask for the privilege to write the table's data.", e));
 
-    /// <summary>The snapshots of a table of the catalog, as <see cref="IcebergKernelDetail.Snapshots(string, CloudArgs?)"/> lists them.</summary>
+    /// <summary>The snapshots of a table of the catalog, as <see cref="IcebergKernelDetail.SnapshotsAsync"/> lists them.</summary>
     /// <exception cref="IcebergTableNotFoundException">The catalog has no such table.</exception>
-    public DataFrameHandle Snapshots(string[] ns, string table) => DualMode.Sync(SnapshotsAsync(ns, table, async: false, default));
-
-    /// <inheritdoc cref="Snapshots"/>
     public async ValueTask<DataFrameHandle> SnapshotsAsync(string[] ns, string table, bool async, CancellationToken cancellationToken) =>
         IcebergKernelDetail.Snapshots((await _client.LoadTableAsync(ns, table, async, cancellationToken).ConfigureAwait(false)).Metadata);
 

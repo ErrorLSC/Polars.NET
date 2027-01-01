@@ -38,15 +38,6 @@ internal static class TableStorage
         }
         return (CatalogScope.CatalogFor(tablePath) is { } catalog ? new CatalogManagedFileSystem(store, catalog) : store, root);
     }
-
-    /// <summary>The root data file paths are relative to, for storage <see cref="Open"/> gave (wrapped or not).</summary>
-    public static string RootOf(IFileSystem fileSystem, string tablePath) => fileSystem switch
-    {
-        TrackingFileSystem tracking => RootOf(tracking.Inner, tablePath),
-        CatalogManagedFileSystem managed => RootOf(managed.Inner, tablePath),
-        LocalFileSystem local => local.Root,
-        _ => tablePath.TrimEnd('/'),
-    };
 }
 
 /// <summary>

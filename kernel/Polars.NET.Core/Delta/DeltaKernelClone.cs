@@ -22,12 +22,6 @@ internal static class DeltaKernelClone
     /// <exception cref="DeltaException">The source cannot be read or is catalog-managed, the target is not empty or lies
     /// inside the source, one is local and the other in a bucket, the two are in buckets of different providers, or the
     /// clone cannot be committed.</exception>
-    public static long Clone(
-        string sourcePath, string targetPath, long? version, DateTimeOffset? timestamp, IReadOnlyDictionary<string, string>? properties,
-        CloudArgs? cloud = null) =>
-        DualMode.Sync(CloneAsync(sourcePath, targetPath, version, timestamp, properties, cloud, async: false, default));
-
-    /// <inheritdoc cref="Clone"/>
     public static async ValueTask<long> CloneAsync(string sourcePath, string targetPath, long? version, DateTimeOffset? timestamp, IReadOnlyDictionary<string, string>? properties, CloudArgs? cloud, bool async, CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrEmpty(sourcePath);
@@ -60,10 +54,6 @@ internal static class DeltaKernelConvert
     /// <param name="partitionSchema">The partition columns and their types; null for none.</param>
     /// <param name="collectStatistics">Give each file the statistics of its footer.</param>
     /// <param name="cloud">Cloud settings for a cloud URL.</param>
-    public static long? Convert(string path, Kaminari.Seseragi.Lakehouse.Delta.Schema.StructType? partitionSchema, bool collectStatistics, CloudArgs? cloud = null) =>
-        DualMode.Sync(ConvertAsync(path, partitionSchema, collectStatistics, cloud, async: false, default));
-
-    /// <inheritdoc cref="Convert"/>
     public static async ValueTask<long?> ConvertAsync(string path, Kaminari.Seseragi.Lakehouse.Delta.Schema.StructType? partitionSchema, bool collectStatistics, CloudArgs? cloud, bool async, CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrEmpty(path);

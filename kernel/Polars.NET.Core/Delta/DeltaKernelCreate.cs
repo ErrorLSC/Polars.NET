@@ -57,13 +57,6 @@ internal static class DeltaKernelCreate
     /// <param name="orCreate">Create the table when there is none; otherwise that is refused.</param>
     /// <exception cref="DeltaTableNotFoundException">There is no table to replace (without <paramref name="orCreate"/>).</exception>
     /// <exception cref="DeltaException">The declaration is not valid.</exception>
-    public static long Replace(
-        string tablePath, StructType schema, string[]? partitionBy, IReadOnlyDictionary<string, string>? configuration,
-        IReadOnlyList<KernelIdentityColumn>? identity, CloudArgs? cloud, string[]? clusterBy,
-        IReadOnlyList<DeltaGeneratedColumn>? generated, IReadOnlyList<DeltaColumnDefault>? defaults, bool orCreate) =>
-        DualMode.Sync(ReplaceAsync(tablePath, schema, partitionBy, configuration, identity, cloud, clusterBy, generated, defaults, orCreate, async: false, default));
-
-    /// <inheritdoc cref="Replace"/>
     public static async ValueTask<long> ReplaceAsync(string tablePath, StructType schema, string[]? partitionBy, IReadOnlyDictionary<string, string>? configuration, IReadOnlyList<KernelIdentityColumn>? identity, CloudArgs? cloud, string[]? clusterBy, IReadOnlyList<DeltaGeneratedColumn>? generated, IReadOnlyList<DeltaColumnDefault>? defaults, bool orCreate, bool async, CancellationToken cancellationToken) =>
         await CreateCoreAsync(tablePath, schema, partitionBy, configuration, identity, cloud, clusterBy, null, generated, defaults,
             orCreate ? Replacing.OrCreate : Replacing.Replace, async, cancellationToken).ConfigureAwait(false);
@@ -88,13 +81,6 @@ internal static class DeltaKernelCreate
     /// <param name="defaults">Column defaults; null for none.</param>
     /// <param name="orReplace">Created by <c>CREATE OR REPLACE TABLE</c> (the operation version 0 records).</param>
     /// <exception cref="DeltaException">A table exists at the location, or the declaration is not valid.</exception>
-    public static CreatedTable CreateCatalogManaged(
-        string location, StructType schema, string[]? partitionBy, IReadOnlyDictionary<string, string> configuration,
-        IReadOnlyList<KernelIdentityColumn>? identity, CloudArgs? cloud, string[]? clusterBy, IReadOnlyList<string> features,
-        IReadOnlyList<DeltaGeneratedColumn>? generated = null, IReadOnlyList<DeltaColumnDefault>? defaults = null, bool orReplace = false) =>
-        DualMode.Sync(CreateCatalogManagedAsync(location, schema, partitionBy, configuration, identity, cloud, clusterBy, features, generated, defaults, orReplace, async: false, default));
-
-    /// <inheritdoc cref="CreateCatalogManaged"/>
     public static async ValueTask<CreatedTable> CreateCatalogManagedAsync(string location, StructType schema, string[]? partitionBy, IReadOnlyDictionary<string, string> configuration, IReadOnlyList<KernelIdentityColumn>? identity, CloudArgs? cloud, string[]? clusterBy, IReadOnlyList<string> features, IReadOnlyList<DeltaGeneratedColumn>? generated, IReadOnlyList<DeltaColumnDefault>? defaults, bool orReplace, bool async, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(features);

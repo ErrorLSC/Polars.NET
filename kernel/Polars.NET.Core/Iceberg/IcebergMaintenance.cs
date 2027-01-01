@@ -19,8 +19,8 @@ namespace Polars.NET.Core.Iceberg;
 /// <summary>
 /// Table maintenance of Iceberg tables, as Iceberg's Java library does it: expiring old snapshots
 /// (<see cref="ExpireSnapshots"/>) and removing orphan files (<see cref="OrphanFiles"/>), on tables of every format
-/// version (1 to 3: neither writes data); compacting data files (<see cref="RewriteDataFiles(string, ExprHandle?, IReadOnlyList{string}?, CloudArgs?)"/>)
-/// and rewriting manifests (<see cref="RewriteManifests(string, CloudArgs?)"/>), on version 2 and 3 tables (row lineage kept).
+/// version (1 to 3: neither writes data); compacting data files (<see cref="RewriteDataFilesAsync(string, ExprHandle?, IReadOnlyList{string}?, CloudArgs?, bool, CancellationToken)"/>)
+/// and rewriting manifests (<see cref="RewriteManifestsAsync(string, CloudArgs?, bool, CancellationToken)"/>), on version 2 and 3 tables (row lineage kept).
 /// </summary>
 internal static class IcebergMaintenance
 {
@@ -32,15 +32,11 @@ internal static class IcebergMaintenance
     /// <param name="olderThan">The age past which snapshots expire; null for the table's (five days by default).</param>
     /// <param name="retainLast">The fewest snapshots each branch keeps; null for the table's (one by default).</param>
     /// <param name="cloud">Cloud settings for a cloud URL; null for a local table.</param>
+    /// <param name="async">Whether to run asynchronously.</param>
+    /// <param name="cancellationToken">Cancels the expiry until its commit is sent; the files are then deleted whatever it says.</param>
     /// <exception cref="IcebergTableNotFoundException">No Iceberg table is there.</exception>
     /// <exception cref="IcebergException">The table's <c>gc.enabled</c> is not true, the commit failed, or files of the expired
     /// snapshots could not be deleted.</exception>
-    public static void ExpireSnapshots(string location, TimeSpan? olderThan, int? retainLast, CloudArgs? cloud) =>
-        DualMode.Sync(ExpireSnapshotsAsync(location, olderThan, retainLast, cloud, async: false, default));
-
-    /// <inheritdoc cref="ExpireSnapshots(string, TimeSpan?, int?, CloudArgs?)"/>
-    /// <param name="async">Whether to run asynchronously.</param>
-    /// <param name="cancellationToken">Cancels the expiry until its commit is sent; the files are then deleted whatever it says.</param>
     public static async ValueTask ExpireSnapshotsAsync(string location, TimeSpan? olderThan, int? retainLast, CloudArgs? cloud, bool async,
         CancellationToken cancellationToken) =>
         await ExpiredAsync(location, olderThan, retainLast, cloud, async, cancellationToken).ConfigureAwait(false);
@@ -64,28 +60,20 @@ internal static class IcebergMaintenance
     /// <param name="location">The table's directory (a local path or a cloud URL).</param>
     /// <param name="olderThan">The age a file must pass (24 hours at least); null for three days.</param>
     /// <param name="cloud">Cloud settings for a cloud URL; null for a local table.</param>
+    /// <param name="async">Whether to run asynchronously.</param>
+    /// <param name="cancellationToken">Cancels the search.</param>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="olderThan"/> is less than 24 hours.</exception>
     /// <exception cref="IcebergTableNotFoundException">No Iceberg table is there.</exception>
     /// <exception cref="IcebergException">The table's <c>gc.enabled</c> is not true, or its files are not where its metadata says.</exception>
-    public static List<string> FindOrphanFiles(string location, TimeSpan? olderThan, CloudArgs? cloud) =>
-        DualMode.Sync(FindOrphanFilesAsync(location, olderThan, cloud, async: false, default));
-
-    /// <inheritdoc cref="FindOrphanFiles(string, TimeSpan?, CloudArgs?)"/>
-    /// <param name="async">Whether to run asynchronously.</param>
-    /// <param name="cancellationToken">Cancels the search.</param>
     public static ValueTask<List<string>> FindOrphanFilesAsync(string location, TimeSpan? olderThan, CloudArgs? cloud, bool async, CancellationToken cancellationToken) =>
         OrphansAsync(location, olderThan, cloud, remove: false, async, cancellationToken);
 
-    /// <summary>Removes the orphan files of the table at a path (those <see cref="FindOrphanFiles"/> finds).</summary>
-    /// <inheritdoc cref="FindOrphanFiles(string, TimeSpan?, CloudArgs?)"/>
-    /// <exception cref="IcebergException">The table's <c>gc.enabled</c> is not true, its files are not where its metadata
-    /// says, or orphan files could not be deleted.</exception>
-    public static void RemoveOrphanFiles(string location, TimeSpan? olderThan, CloudArgs? cloud) =>
-        DualMode.Sync(RemoveOrphanFilesAsync(location, olderThan, cloud, async: false, default));
-
-    /// <inheritdoc cref="RemoveOrphanFiles(string, TimeSpan?, CloudArgs?)"/>
+    /// <summary>Removes the orphan files of the table at a path (those <see cref="FindOrphanFilesAsync"/> finds).</summary>
+    /// <inheritdoc cref="FindOrphanFilesAsync"/>
     /// <param name="async">Whether to run asynchronously.</param>
     /// <param name="cancellationToken">Cancels the removal (the files deleted so far stay deleted: each was an orphan).</param>
+    /// <exception cref="IcebergException">The table's <c>gc.enabled</c> is not true, its files are not where its metadata
+    /// says, or orphan files could not be deleted.</exception>
     public static ValueTask<List<string>> RemoveOrphanFilesAsync(string location, TimeSpan? olderThan, CloudArgs? cloud, bool async, CancellationToken cancellationToken) =>
         OrphansAsync(location, olderThan, cloud, remove: true, async, cancellationToken);
 
@@ -114,15 +102,11 @@ internal static class IcebergMaintenance
     /// <param name="where">The rows whose files may be rewritten, over the table's columns (consumed); null for every file.</param>
     /// <param name="zOrderBy">The columns to Z-order the rows of every file <paramref name="where"/> chooses by; null to compact.</param>
     /// <param name="cloud">Cloud settings for a cloud URL; null for a local table.</param>
+    /// <param name="async">Whether to run asynchronously (the engine's part on a thread of its own: <see cref="EngineWork"/>).</param>
+    /// <param name="cancellationToken">Cancels the rewrite until its commit is sent (the files written are then deleted).</param>
     /// <exception cref="IcebergTableNotFoundException">No Iceberg table is there.</exception>
     /// <exception cref="IcebergException">The table is not one this writer writes, <paramref name="where"/> cannot choose
     /// files by their metadata, a column cannot be Z-ordered by, or the commit failed.</exception>
-    public static void RewriteDataFiles(string location, ExprHandle? where, IReadOnlyList<string>? zOrderBy, CloudArgs? cloud) =>
-        DualMode.Sync(RewriteDataFilesAsync(location, where, zOrderBy, cloud, async: false, default));
-
-    /// <inheritdoc cref="RewriteDataFiles(string, ExprHandle?, IReadOnlyList{string}?, CloudArgs?)"/>
-    /// <param name="async">Whether to run asynchronously (the engine's part on a thread of its own: <see cref="EngineWork"/>).</param>
-    /// <param name="cancellationToken">Cancels the rewrite until its commit is sent (the files written are then deleted).</param>
     public static async ValueTask RewriteDataFilesAsync(string location, ExprHandle? where, IReadOnlyList<string>? zOrderBy, CloudArgs? cloud, bool async,
         CancellationToken cancellationToken) =>
         await RewrittenAsync(location, where, zOrderBy, cloud, async, cancellationToken).ConfigureAwait(false);
@@ -207,14 +191,10 @@ internal static class IcebergMaintenance
     /// <summary>Rewrites the manifests of the table at a path (see <see cref="Kaminari.Seseragi.Lakehouse.Iceberg.Maintenance.RewriteManifests"/>).</summary>
     /// <param name="location">The table's directory (a local path or a cloud URL).</param>
     /// <param name="cloud">Cloud settings for a cloud URL; null for a local table.</param>
-    /// <exception cref="IcebergTableNotFoundException">No Iceberg table is there.</exception>
-    /// <exception cref="IcebergException">The table is not one this writer writes, or the commit failed.</exception>
-    public static void RewriteManifests(string location, CloudArgs? cloud) =>
-        DualMode.Sync(RewriteManifestsAsync(location, cloud, async: false, default));
-
-    /// <inheritdoc cref="RewriteManifests(string, CloudArgs?)"/>
     /// <param name="async">Whether to run asynchronously.</param>
     /// <param name="cancellationToken">Cancels the rewrite until its commit is sent (the manifests written are then deleted).</param>
+    /// <exception cref="IcebergTableNotFoundException">No Iceberg table is there.</exception>
+    /// <exception cref="IcebergException">The table is not one this writer writes, or the commit failed.</exception>
     public static async ValueTask RewriteManifestsAsync(string location, CloudArgs? cloud, bool async, CancellationToken cancellationToken) =>
         await ManifestsRewrittenAsync(location, cloud, async, cancellationToken).ConfigureAwait(false);
 

@@ -67,12 +67,9 @@ public static class IcebergKernelDetail
     /// (in the metadata's order): <c>committed_at</c> (UTC, microseconds), <c>snapshot_id</c>, <c>parent_id</c>,
     /// <c>operation</c>, <c>manifest_list</c> and <c>summary</c> (a map of the rest of the summary).
     /// </summary>
+    /// <param name="async">Whether the metadata is read asynchronously.</param>
     /// <exception cref="IcebergTableNotFoundException">No Iceberg table is there.</exception>
     /// <exception cref="IcebergException">Its metadata cannot be read.</exception>
-    public static DataFrameHandle Snapshots(string location, CloudArgs? cloud = null) => DualMode.Sync(SnapshotsAsync(location, cloud, async: false, default));
-
-    /// <inheritdoc cref="Snapshots(string, CloudArgs?)"/>
-    /// <param name="async">Whether the metadata is read asynchronously.</param>
     public static async ValueTask<DataFrameHandle> SnapshotsAsync(string location, CloudArgs? cloud, bool async, CancellationToken cancellationToken) =>
         Snapshots(await MetadataAsync(location, cloud, async, cancellationToken).ConfigureAwait(false));
 
