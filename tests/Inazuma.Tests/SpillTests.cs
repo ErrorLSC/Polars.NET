@@ -200,7 +200,12 @@ public sealed class SpillTests
             Assert.Equal((Tables.Value(batch.Column(3), i), Tables.Value(batch.Column(0), i)), (Tables.Value(some.Column(0), i), Tables.Value(some.Column(1), i)));
         }
     }
+}
 
+/// <summary>What the memory of the whole process decides: no other test is to take or free any meanwhile.</summary>
+[Collection(nameof(MemoryTests))]
+public sealed class SpillLimitTests
+{
     /// <summary>Groups held as rows are more than the rows once each has its own: they are written before the tables made of them at the end find no room.</summary>
     [Fact]
     public unsafe void RowsThatAllBecomeGroups_AreWrittenBeforeTheyHaveNoRoom()
@@ -214,6 +219,8 @@ public sealed class SpillTests
         SpillWatch watch = new();
         LogicalPlan plan = AggregateTests.GroupBy(Scan(source.Schema), [("n", Col("n"))], [("c", AggregateTests.Agg(AggKind.Len, null))], inOrder: false);
         CompiledQuery query = CompiledQuery.Create(plan, [SourceBinding.NewTable(source)], new(Threads: 4) { MemoryLimit = 256L << 20, Spills = watch });
+        NativeMemoryPool.Trim();
+        GC.Collect(); // (what tests before it left on the heap would give room as it goes)
         long rows = 0, sum = 0;
         using IBatchStream stream = query.Execute();
         while (stream.ReadNextRecordBatch() is { } batch)

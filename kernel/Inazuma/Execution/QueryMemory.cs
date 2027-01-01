@@ -35,7 +35,8 @@ internal sealed class QueryMemory
         Watch = options.Spills;
         Directory = options.SpillDirectory ?? ProcessDirectory ?? SpillFile.DefaultDirectory;
         long limit = options.MemoryLimit > 0 ? options.MemoryLimit : ProcessLimit > 0 ? ProcessLimit : (long)(GC.GetGCMemoryInfo().TotalAvailableMemoryBytes * DefaultShare);
-        long held = Held(), all = GC.GetGCMemoryInfo().TotalAvailableMemoryBytes;
+        // (Memory kept unused is not held: it is given back as soon as there is no room.)
+        long held = Used(), all = GC.GetGCMemoryInfo().TotalAvailableMemoryBytes;
         Most = Math.Max(limit, held + limit / LeastShare);
         // (.NET counts three quarters of a machine's or a container's memory as what a process may use: the rest is room for what no one counts.)
         End = Math.Max(Most, Math.Max(all, held + all / 4));
