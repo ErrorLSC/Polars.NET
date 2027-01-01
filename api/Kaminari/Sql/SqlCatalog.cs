@@ -13,6 +13,7 @@ using Kaminari.Sazanami.Concurrency;
 using Kaminari.Sazanami.Data.Generated;
 using Kaminari.Sazanami.Marshalling;
 using Kaminari.Sazanami.Text;
+using FoundTables = System.Collections.Concurrent.ConcurrentDictionary<(object? Catalog, string Key), Kaminari.Samidare.IR.ILogicalTableSource>;
 using Kernel = Kaminari.Samidare.Sql;
 
 namespace Kaminari.Sql;
@@ -97,8 +98,7 @@ public sealed partial class SqlCatalog : IDisposable
 
     private void Add(string name, ILogicalTableSource table)
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(name);
-        if (_tables.Has(name)) throw new ArgumentException($"The catalog has a table or a view '{name}' (case does not tell names apart). Remove it first to put another in its place.", nameof(name));
+        EnsureIsFree(name);
         _tables.Register(name, table is MemoryBatchSource rows ? rows.Named(name) : table);
         if (table is not PlannedTable query) return;
         try
@@ -117,7 +117,7 @@ public sealed partial class SqlCatalog : IDisposable
         }
     }
 
-    /// <summary>Removes a table or a view, whoever made it. A query that reads it fails from then on, until there is one of this name again.</summary>
+    /// <summary>Removes a table, a view or a catalog that was added, whoever made it. A query that reads it fails from then on, until there is one of this name again.</summary>
     /// <returns>Whether there was one.</returns>
     public bool Remove(string name)
     {
@@ -162,7 +162,7 @@ public sealed partial class SqlCatalog : IDisposable
     /// </summary>
     /// <param name="sql">
     /// One query (<c>SELECT</c>, <c>WITH</c>), without statements that write (<c>COPY</c>: <c>Execute</c>); or what tells of the catalog in rows of its own: <c>SHOW TABLES</c> (each name and its kind: <c>TABLE</c>, made by SQL, <c>VIEW</c>,
-    /// or <c>ADDED</c> by the program), <c>DESCRIBE sales</c>, <c>DESCRIBE SELECT ...</c> (the columns: name, type, whether one may hold a null, default), and <c>EXPLAIN</c> before a query or a statement that writes rows, which is
+    /// or <c>ADDED</c> by the program, or a <c>CATALOG</c> with tables of its own), <c>SHOW TABLES FROM lake</c> (those of such a one), <c>DESCRIBE sales</c>, <c>DESCRIBE SELECT ...</c> (the columns: name, type, whether one may hold a null, default), and <c>EXPLAIN</c> before a query or a statement that writes rows, which is
     /// not run (a line of the plan in each row: <see cref="Query.Explain"/>).
     /// </param>
     /// <param name="parameters">
@@ -352,12 +352,17 @@ public sealed partial class SqlCatalog : IDisposable
     internal async ValueTask<Query> QueryAsync(SqlStatementText statement, bool async, CancellationToken cancellationToken)
     {
         // (Files it names are looked up each time it runs; those a view names later are opened then.)
-        ConcurrentDictionary<string, ILogicalTableSource> files = [];
+        FoundTables files = [];
         Kernel.SqlReading reading = await ReadingAsync(statement, files, async, cancellationToken).ConfigureAwait(false);
         return new((PlannedTable)LiveTable.Of(() => Made(reading), () => Made(DualMode.Sync(FilesAsync(statement, files, false, CancellationToken.None)))));
 
         (ILogicalTableSource, Func<bool>) Made(Kernel.SqlReading read)
         {
+            if (statement.ShownFrom?.Value is { } shown)
+            {
+                long then = _tables.Version;
+                return (TableAsk.Latest(Listing(statement, shown, files)), () => _tables.Version == then);
+            }
             PlannedTable table = Bound(read, statement);
             if (statement.Query?.Value is not null) return (table, read.IsSame());
             // (What tells of the catalog hangs on all there is in it.)
@@ -369,7 +374,7 @@ public sealed partial class SqlCatalog : IDisposable
     // A statement that gives rows, over the tables there are.
     private PlannedTable Bound(Kernel.SqlReading reading, SqlStatementText statement)
     {
-        if (statement.ShowsTables) return Told(["name", "kind"], [.. SqlFrontend.Listed(_tables).Select(static t => (string?[])[t.Item1, t.Item2])]);
+        if (statement.ShowsTables) return Shown(SqlFrontend.Listed(_tables));
         if (statement.Describes) return Told(["column_name", "column_type", "null", "default"], [.. SqlFrontend.Described(reading, statement).Select(static c => (string?[])[c.Item1, c.Item2, c.Item3 ? "YES" : "NO", c.Item4])]);
         if (statement.Explained?.Value is { } explained) return Told(["plan"], [.. Explained(reading, explained).Split('\n').Select(static line => (string?[])[line])]);
         return SqlFrontend.Table(reading, statement);
@@ -434,18 +439,24 @@ public sealed partial class SqlCatalog : IDisposable
     }
 
     // The catalog for a statement: the files that its text names are opened, and those of the views it reads; all of a text are understood before the first is looked for, and those read alike are opened once.
-    private ValueTask<Kernel.SqlReading> ReadingAsync(SqlStatementText statement, ConcurrentDictionary<string, ILogicalTableSource> alike, bool async, CancellationToken cancellationToken)
+    private ValueTask<Kernel.SqlReading> ReadingAsync(SqlStatementText statement, FoundTables alike, bool async, CancellationToken cancellationToken)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         return FilesAsync(statement, alike, async, cancellationToken);
     }
 
     // The same, for a query made before the catalog was disposed too: what the program added is still there.
-    private async ValueTask<Kernel.SqlReading> FilesAsync(SqlStatementText statement, ConcurrentDictionary<string, ILogicalTableSource> alike, bool async, CancellationToken cancellationToken)
+    private async ValueTask<Kernel.SqlReading> FilesAsync(SqlStatementText statement, FoundTables alike, bool async, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         Dictionary<Kernel.SqlFiles, ILogicalTableSource> opened = [];
+        Dictionary<string, Kernel.SqlOutside> outside = [];
         HashSet<string> views = new(StringComparer.OrdinalIgnoreCase);
+        if (statement.ShownFrom?.Value is { } shown)
+        {
+            CatalogListing listing = Listing(statement, shown, alike);
+            await LiveTables.PlanAsync(() => TableAsk.Latest(listing), async, cancellationToken).ConfigureAwait(false);
+        }
         Queue<(string Text, Kernel.SqlReads Reads)> texts = new([(statement.Text, statement.Reads)]);
         while (texts.TryDequeue(out (string Text, Kernel.SqlReads Reads) text))
         {
@@ -458,18 +469,25 @@ public sealed partial class SqlCatalog : IDisposable
             FileRead[] reads = [.. files.Select(static f => new FileRead(f))];
             for (int i = 0; i < reads.Length; i++)
             {
-                string key = files[i].Key;
+                (object?, string) key = (null, files[i].Key);
                 if (!alike.TryGetValue(key, out ILogicalTableSource? table)) alike[key] = table = await reads[i].OpenAsync(async, cancellationToken).ConfigureAwait(false);
                 opened[text.Reads.Files[i]] = table;
             }
-            foreach (string name in text.Reads.Tables)
+            foreach (var parts in text.Reads.Tables)
             {
+                if (parts.Length > 1)
+                {
+                    string written = Kernel.SqlNameText.written(parts);
+                    if (!outside.ContainsKey(written) && await OutsideAsync(parts, alike, async, cancellationToken).ConfigureAwait(false) is { } table) outside.Add(written, table);
+                    continue;
+                }
+                string name = parts.Head.Text;
                 if (!views.Add(name)) continue;
                 if (_tables.ViewOf(name)?.Value is { } view) texts.Enqueue((view.Text, view.Reads));
                 else if (_tables.GivenOf(name)?.Value is { } given) await LiveTables.PlanAsync(() => LookedAt(given), async, cancellationToken).ConfigureAwait(false);
             }
         }
-        return SqlFrontend.Reading(_tables, EngineBackend.Instance, opened, ListTable);
+        return SqlFrontend.Reading(_tables, EngineBackend.Instance, opened, outside, ListTable);
 
         // (Files it reads are looked up for it. What is wrong with it is told where the text reads it, if it does: a common table expression may have its name.)
         static ILogicalTableSource LookedAt(ILogicalTableSource given)

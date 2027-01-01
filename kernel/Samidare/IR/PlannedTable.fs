@@ -50,6 +50,14 @@ and [<AbstractClass>] OutsideTable() =
         member this.Name = this.Known.Name
         member this.Schema = this.Known.Schema
 
+/// What an outside table is known as where there is none: before it was looked up, and after it was taken away. Whoever reads the table says so in its own words.
+and [<Sealed>] internal MissingTable private () =
+    static member val Instance: ILogicalTableSource = MissingTable()
+
+    interface ILogicalTableSource with
+        member _.Name = "missing"
+        member _.Schema = { Fields = [] }
+
 /// What is asked for together, on one thread at a time: a plan, and the tables it reads, each of which is one table for all of it.
 and [<Sealed; AllowNullLiteral>] TableAsk() =
     [<ThreadStatic; DefaultValue>]

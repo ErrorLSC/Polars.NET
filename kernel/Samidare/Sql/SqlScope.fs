@@ -3,6 +3,8 @@ namespace Kaminari.Samidare.Sql
 open System
 open System.Collections.Generic
 open System.Runtime.CompilerServices
+open System.Threading
+open System.Threading.Tasks
 open Kaminari.Samidare.IR
 
 /// A value a function of the catalog takes.
@@ -36,8 +38,29 @@ type ISqlCatalog =
     /// The names functions are registered under (for a suggestion).
     abstract FunctionNames: string list
 
-/// A view cannot be read: why, and what to do. The query that names it says where.
-exception internal SqlViewUnreadable of reason: string * hint: string option
+/// A table or a view cannot be read: why, and what to do. The query that names it says where.
+exception internal SqlTableUnreadable of reason: string * hint: string option
+
+/// A catalog added to another: the tables in it, by names whose first part is the name it was added under. Each fails with SqlTableUnreadable where there is none such.
+type internal ITableCatalog =
+    /// A table, with the IO to find it, and to look it up where it lies outside; within planning that is under way (TableAsk) it is looked up by who plans.
+    abstract FindAsync: name: SqlName * async: bool * cancellationToken: CancellationToken -> ValueTask<ILogicalTableSource>
+    /// The tables of the catalog, or of a part of it, each with its kind.
+    abstract ListAsync: name: SqlName * async: bool * cancellationToken: CancellationToken -> ValueTask<struct (string * string) array>
+    /// Whether a table of this name is known of without IO.
+    abstract Knows: table: string -> bool
+
+/// What a name of several parts was found to be, before a text is bound.
+[<RequireQualifiedAccess; NoEquality; NoComparison>]
+type internal SqlOutside =
+    | Found of ILogicalTableSource
+    | Unreadable of reason: string * hint: string option
+
+/// The tables of names of several parts. Fails with SqlTableUnreadable.
+type internal IQualifiedTables =
+    abstract Find: name: SqlName -> ILogicalTableSource
+    /// The name by which a table of an added catalog is read that has this one there, where that is known without IO.
+    abstract With: table: string -> string option
 
 /// A column of a table that SQL made.
 [<NoEquality; NoComparison>]
@@ -62,6 +85,8 @@ type internal SqlTable =
     /// Made by SQL, which may change it.
     | Made of SqlTableColumn list * ILogicalTableSource
     | View of SqlView
+    /// Added by the program, with tables of its own.
+    | Catalog of ITableCatalog
 
 /// Tables and functions registered by name.
 type SqlCatalog() =
@@ -116,6 +141,12 @@ type SqlCatalog() =
     member internal _.GivenOf(name: string) : ILogicalTableSource option =
         tables |> Seq.tryPick (fun (n, table) -> match table with SqlTable.Given source when String.Equals(n, name, StringComparison.OrdinalIgnoreCase) -> Some source | _ -> None)
 
+    /// The catalog added under a name, if there is such.
+    member internal this.CatalogOf(name: SqlIdentifier) : ITableCatalog option =
+        match this.Find name with
+        | [ _, SqlTable.Catalog catalog ] -> Some catalog
+        | _ -> None
+
     /// Removes the tables of a name, ignoring case; whether there was one.
     member _.Unregister(name: string) : bool =
         changed ()
@@ -164,7 +195,8 @@ type SqlCatalog() =
                 match table with
                 | SqlTable.Given source
                 | SqlTable.Made(_, source) -> Some(registered, source)
-                | SqlTable.View _ -> None)
+                | SqlTable.View _
+                | SqlTable.Catalog _ -> None)
 
 /// A column a name can reach: its name as defined, the IR column holding it, its type.
 type internal SqlColumn =
@@ -227,9 +259,14 @@ type internal SqlColumnIndex private (columns: SqlColumn list) =
 /// and its columns.
 type internal SqlRelation =
     { Name: SqlIdentifier option
+      /// The parts before its name, by which its columns are named too: `lake.sales.id`. None behind an alias.
+      Within: SqlIdentifier list
       Columns: SqlColumn list
       /// Whether its name alone names its first column too, where no column has that name: `SELECT g FROM generate_series(1, 3) g`, as PostgreSQL has it.
       IsItem: bool }
+
+    /// Every part of its name.
+    member this.Path: SqlIdentifier list = this.Within @ Option.toList this.Name
 
 /// The relations a name is resolved in, and the scope of the query around (a subquery's correlation): with the IR scope
 /// number the subquery's OuterColumns carry.
@@ -260,9 +297,19 @@ module internal SqlNames =
 
     /// A relation's and column's name as messages show them.
     let qualified (relation: SqlRelation) (column: SqlColumn) =
-        match relation.Name with
-        | Some name -> $"{name.Text}.{column.Name}"
-        | None -> column.Name
+        match relation.Path with
+        | [] -> column.Name
+        | path -> $"{SqlNameText.shown path}.{column.Name}"
+
+    /// The relation whose whole name, of several parts, these parts are or begin with; the longest of them.
+    let within (relations: SqlRelation list) (name: SqlName) : SqlRelation option =
+        let isIt (relation: SqlRelation) =
+            not relation.Within.IsEmpty
+            && (let path = relation.Path
+                path.Length <= name.Length && List.forall2 (fun part (own: SqlIdentifier) -> matches part own.Text) (List.take path.Length name) path)
+        match relations |> List.filter isIt with
+        | [] -> None
+        | found -> Some(found |> List.maxBy _.Within.Length)
 
     /// The field of a struct a name as written means: its name as defined and its type; several where only case tells them apart.
     let fieldsNamed (written: SqlIdentifier) (t: LogicalType) : (string * LogicalType) list =
@@ -293,22 +340,24 @@ module internal SqlNames =
               | Some item -> SqlResolution.Found(item.Columns.Head, outer, fields)
               | None -> SqlResolution.NotFound(lazy [ for r in scope.Relations do for c in r.Columns do if c.Unqualified then c.Name ])
             | many -> SqlResolution.Ambiguous(many |> List.map (fun (r, c) -> qualified r c))
+        let inRelation (relation: SqlRelation) (column: SqlIdentifier) (fields: SqlIdentifier list) =
+            match named alike column relation.Columns with
+            | [ c ] -> SqlResolution.Found(c, outer, fields)
+            | [] -> SqlResolution.NotFound(lazy (relation.Columns |> List.map _.Name))
+            | many -> SqlResolution.Ambiguous(many |> List.map (qualified relation))
         let ofRelation (qualifier: SqlIdentifier) (column: SqlIdentifier) (fields: SqlIdentifier list) =
             let relations = scope.Relations |> List.filter (fun r -> r.Name |> Option.exists (fun n -> matches qualifier n.Text))
             match relations with
             | [] -> SqlResolution.NoRelation qualifier.Text
-            | [ relation ] ->
-                match named alike column relation.Columns with
-                | [ c ] -> SqlResolution.Found(c, outer, fields)
-                | [] -> SqlResolution.NotFound(lazy (relation.Columns |> List.map _.Name))
-                | many -> SqlResolution.Ambiguous(many |> List.map (qualified relation))
-            | many -> SqlResolution.Ambiguous(many |> List.map (fun r -> r.Name.Value.Text + "." + column.Text))
+            | [ relation ] -> inRelation relation column fields
+            | many -> SqlResolution.Ambiguous(many |> List.map (fun r -> SqlNameText.shown r.Path + "." + column.Text))
         // What a name leads to where the first field it reads is one of the column's.
         let withField (found: SqlResolution) =
             match found with
             | SqlResolution.Found(c, _, field :: _) when (fieldsNamed field c.Type).IsEmpty && not (SqlTypes.isJson c.Type) -> SqlResolution.NoField(c, field)
             | _ -> found
-        let local =
+        // By the first part as a table, or as a column.
+        let byParts () =
             match name with
             | [] -> SqlResolution.NotFound(lazy [])
             | [ column ] -> ofColumn column []
@@ -322,6 +371,18 @@ module internal SqlNames =
                     // (A column that is no struct, beside a table of its name or a column of one: the name was the table's.)
                     | SqlResolution.NoField _ when not noColumn.IsNoRelation -> noColumn
                     | field -> field
+        let local =
+            // `lake.sales.id`: the table of the longest name comes first.
+            match within scope.Relations name with
+            | Some relation when name.Length > relation.Path.Length ->
+                let rest = List.skip relation.Path.Length name
+                match withField (inRelation relation rest.Head rest.Tail) with
+                | (SqlResolution.Found _ | SqlResolution.Ambiguous _) as column -> column
+                | noColumn ->
+                    match byParts () with
+                    | (SqlResolution.Found _ | SqlResolution.Ambiguous _) as other -> other
+                    | _ -> noColumn
+            | _ -> byParts ()
         match local, scope.Outer with
         | (SqlResolution.NotFound _ | SqlResolution.NoRelation _ | SqlResolution.NoField _), Some(parent, subquery) ->
             match resolveIn alike parent name (outer @ [ subquery ]) with

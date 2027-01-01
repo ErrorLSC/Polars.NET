@@ -40,6 +40,17 @@ type SqlIdentifier = { Text: string; Quoted: bool; Span: SqlSpan }
 /// A possibly qualified name (`t.a`, `s.t`), its parts in order.
 type internal SqlName = SqlIdentifier list
 
+module internal SqlNameText =
+    /// A name as messages show it.
+    let shown (name: SqlName) = name |> List.map _.Text |> String.concat "."
+
+    /// From the first part to the last.
+    let span (name: SqlName) : SqlSpan = SqlSpan.Cover(name.Head.Span, (List.last name).Span)
+
+    /// A name as SQL: two are written alike where this is the same.
+    let written (name: SqlName) =
+        name |> List.map (fun part -> if part.Quoted then "\"" + part.Text.Replace("\"", "\"\"") + "\"" else part.Text) |> String.concat "."
+
 /// A literal as written. Numbers keep their text: `1.000` is a decimal of scale 3, never a double.
 [<RequireQualifiedAccess>]
 type internal SqlLiteral =
@@ -156,7 +167,7 @@ type internal SqlFiles =
       Span: SqlSpan }
 
 /// What a text reads: the files it names, and the tables, a common table expression's name perhaps among them.
-type internal SqlReads = { Files: SqlFiles list; Tables: string list }
+type internal SqlReads = { Files: SqlFiles list; Tables: SqlName list }
 
 type internal SqlExpr =
     { Kind: SqlExprKind
@@ -553,8 +564,8 @@ type internal SqlAlteration =
 [<RequireQualifiedAccess>]
 type internal SqlStatement =
     | Query of SqlQuery
-    /// `SHOW TABLES`.
-    | ShowTables
+    /// `SHOW TABLES [FROM catalog]`.
+    | ShowTables of from: SqlName option
     /// `DESCRIBE table | query`: the columns of a query's rows; `table`: the name alone, where one is described.
     | Describe of table: SqlIdentifier option * SqlQuery
     /// `EXPLAIN statement`, which is not run.
@@ -579,7 +590,7 @@ type internal SqlStatement =
     member this.GivesRows =
         match this with
         | Query _
-        | ShowTables
+        | ShowTables _
         | Describe _
         | Explain _ -> true
         | _ -> false

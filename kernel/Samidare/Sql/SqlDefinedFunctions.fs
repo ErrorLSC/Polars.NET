@@ -42,7 +42,7 @@ module internal SqlDefinedFunctions =
               Zone = catalog.TimeZone
               Catalog = catalog
               Once = None
-              Scope = { SqlScope.Empty with Relations = [ { Name = None; Columns = columns; IsItem = false } ] }
+              Scope = { SqlScope.Empty with Relations = [ { Name = None; Columns = columns; Within = []; IsItem = false } ] }
               Known = known
               Aggregates = SqlAggregates.Refused where
               WindowsRefused = Some where

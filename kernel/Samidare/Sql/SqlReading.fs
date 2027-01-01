@@ -13,14 +13,28 @@ type internal SqlReading(catalog: SqlCatalog, plan: ISqlCatalog -> string -> Sql
 
     let tablesFound = Dictionary<string, struct (SqlIdentifier * SqlTable)>()
     let functionsFound = Dictionary<string, SqlFunction>()
+    let outsideFound = ResizeArray<SqlOutside>()
+
+    let found (name: SqlIdentifier) (registered: string) (table: SqlTable) =
+        tablesFound.[registered] <- struct ({ name with Text = registered; Quoted = true }, table)
 
     member _.Catalog = catalog
+
+    /// What the names of several parts that the statement reads were found to be, by the names as they are written.
+    member val Outside: IReadOnlyDictionary<string, SqlOutside> = readOnlyDict [] with get, set
 
     /// What tells whether the names read so far stand for the same in the catalog.
     member _.IsSame() : Func<bool> =
         let version = ref catalog.Version
         let tables, functions = Seq.toArray tablesFound.Values, Seq.toArray functionsFound
+        // (A table of another catalog that can no longer be read: this text is bound again, and says so at its own place.)
+        let isRead (table: SqlOutside) =
+            match table with
+            | SqlOutside.Found(:? PlannedTable as planned) when not (isNull planned.Live) -> (try planned.Live.Now |> ignore; true with :? SqlException -> false)
+            | _ -> true
+        let outside = Seq.toArray outsideFound
         Func<bool>(fun () ->
+            outside |> Array.forall isRead &&
             let now = catalog.Version
             version.Value = now
             || (let isSame =
@@ -45,7 +59,7 @@ type internal SqlReading(catalog: SqlCatalog, plan: ISqlCatalog -> string -> Sql
                 try this.Plan(view.Text, view.Query, view.Reads)
                 with :? SqlException as e ->
                     let hint = e.Suggestion |> Option.defaultValue $"CREATE OR REPLACE VIEW {view.Name} AS ... gives it another query, DROP VIEW {view.Name} takes it away."
-                    raise (SqlViewUnreadable($"The view {view.Name} cannot be read: {e.Reason}", Some hint))
+                    raise (SqlTableUnreadable($"The view {view.Name} cannot be read: {e.Reason}", Some hint))
             views.[view.Name] <- bound
             bound
 
@@ -67,12 +81,37 @@ type internal SqlReading(catalog: SqlCatalog, plan: ISqlCatalog -> string -> Sql
             | true, own -> [ name.Text, own ]
             | _ ->
                 match this.Defining with
-                | Some made when String.Equals(made.Text, name.Text, StringComparison.OrdinalIgnoreCase) -> raise (SqlViewUnreadable($"The view {made.Text} reads itself", Some "A query that goes on from its own rows is written WITH RECURSIVE."))
+                | Some made when String.Equals(made.Text, name.Text, StringComparison.OrdinalIgnoreCase) -> raise (SqlTableUnreadable($"The view {made.Text} reads itself", Some "A query that goes on from its own rows is written WITH RECURSIVE."))
                 | _ ->
                     catalog.Find name
                     |> List.map (fun (registered, table) ->
-                        tablesFound.[registered] <- struct ({ name with Text = registered; Quoted = true }, table)
+                        found name registered table
                         match table with
                         | SqlTable.Given source -> registered, TableAsk.Latest source
                         | SqlTable.Made(_, source) -> registered, source
-                        | SqlTable.View view -> registered, this.View view)
+                        | SqlTable.View view -> registered, this.View view
+                        | SqlTable.Catalog _ -> raise (SqlTableUnreadable($"{registered} is a catalog, no table", Some $"Name a table of it: {registered}.sales. SHOW TABLES FROM {registered} lists them.")))
+
+    interface IQualifiedTables with
+        member _.With table =
+            catalog.Listed |> Array.tryPick (fun (struct (registered, known)) -> match known with SqlTable.Catalog other when other.Knows table -> Some $"{registered}.{table}" | _ -> None)
+
+        member this.Find name =
+            let head = name.Head
+            match catalog.Find head with
+            | [ registered, (SqlTable.Catalog _ as table) ] ->
+                found head registered table
+                match this.Outside.[SqlNameText.written name] with
+                | SqlOutside.Found source as outside ->
+                    outsideFound.Add outside
+                    let latest = try TableAsk.Latest source with :? SqlException as e -> raise (SqlTableUnreadable(e.Reason, e.Suggestion))
+                    if latest :? MissingTable then raise (SqlTableUnreadable($"Unknown table {SqlNameText.shown name}", None))
+                    latest
+                | SqlOutside.Unreadable(reason, hint) -> raise (SqlTableUnreadable(reason, hint))
+            | (registered, _) :: _ -> raise (SqlTableUnreadable($"{registered} is a table, no catalog", Some "A name of several parts begins with a catalog that the program added: lake.sales."))
+            | [] ->
+                let hint =
+                    SqlNames.suggest head.Text [ for struct (registered, table) in catalog.Listed do match table with SqlTable.Catalog _ -> registered | _ -> () ]
+                    |> Option.map (fun near -> $"Did you mean {near}?")
+                    |> Option.defaultValue "The program adds it: catalog.Add(\"lake\", Lakehouse.Delta(directory))."
+                raise (SqlTableUnreadable($"Unknown catalog {head.Text}", Some hint))

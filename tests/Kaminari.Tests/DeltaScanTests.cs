@@ -90,18 +90,18 @@ public sealed class DeltaScanTests : IDisposable
         return table;
     }
 
-    private static void Commit(string table, int version, params string[] actions)
+    internal static void Commit(string table, int version, params string[] actions)
     {
         Directory.CreateDirectory(Path.Combine(table, "_delta_log"));
         File.WriteAllLines(Path.Combine(table, "_delta_log", $"{version:D20}.json"), actions);
     }
 
-    private static string Column(string name, string type, string metadata = "") => $$"""{"name":"{{name}}","type":{{(type[0] == '{' ? type : "\"" + type + "\"")}},"nullable":true,"metadata":{ {{metadata}} } }""";
+    internal static string Column(string name, string type, string metadata = "") => $$"""{"name":"{{name}}","type":{{(type[0] == '{' ? type : "\"" + type + "\"")}},"nullable":true,"metadata":{ {{metadata}} } }""";
 
     private static string Mapped(int id, string physical) => $$""" "delta.columnMapping.id":{{id}},"delta.columnMapping.physicalName":"{{physical}}" """;
 
     /// <summary>A file written, and the action that adds it.</summary>
-    private static string Add<T>(string table, string file, T[] rows, string partitions = "", string? statistics = null)
+    internal static string Add<T>(string table, string file, T[] rows, string partitions = "", string? statistics = null)
     {
         rows.AsQuery().WriteParquet(Path.Combine(table, file));
         string stats = (statistics ?? $$"""{"numRecords":{{rows.Length}}}""").Replace("\"", "\\\"", StringComparison.Ordinal);

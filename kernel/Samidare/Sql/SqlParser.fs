@@ -81,17 +81,17 @@ module internal SqlParser =
         let files = System.Collections.Generic.SortedDictionary<int, SqlFiles>()
 
         /// The tables named in a FROM: a table, a view or a common table expression.
-        let tables = System.Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        let tables = System.Collections.Generic.Dictionary<string, SqlName>()
 
         /// The files the text reads as tables, in order, and the tables it names.
-        member _.Reads : SqlReads = { Files = List.ofSeq files.Values; Tables = List.ofSeq tables }
+        member _.Reads : SqlReads = { Files = List.ofSeq files.Values; Tables = List.ofSeq tables.Values }
 
         /// The same of what is read from here on.
         member _.ReadsNothing() =
             files.Clear()
             tables.Clear()
 
-        member _.ReadsTable(name: SqlName) = tables.Add name.Head.Text |> ignore
+        member _.ReadsTable(name: SqlName) = tables.TryAdd(SqlNameText.written name, name) |> ignore
 
         member _.Peek = tokens.[pos]
         member _.PeekAt(k: int) = tokens.[min (pos + k) (tokens.Length - 1)]
@@ -402,6 +402,7 @@ module internal SqlParser =
             elif this.StartsTable 0 && not dialect.IsSpark then
                 this.Advance() |> ignore
                 let name = this.Name "of a table after TABLE"
+                this.ReadsTable name
                 this.EveryColumnOf(SqlTableRef.Table(name, None, { name.Head.Span with Length = (List.last name).Span.End - name.Head.Span.Start }))
             else this.Expected("SELECT", "to start a query")
 
@@ -2017,7 +2018,7 @@ module internal SqlParser =
             | [ name ] -> name
             | parts ->
                 let shown = parts |> List.map _.Text |> String.concat "."
-                this.Fail($"The name {shown} has {parts.Length} parts, and a table of this catalog has one", { parts.Head.Span with Length = (List.last parts).Span.End - parts.Head.Span.Start }, $"Write {(List.last parts).Text}, or another name without a dot.")
+                this.Fail($"The name {shown} has {parts.Length} parts, and a table of this catalog has one", { parts.Head.Span with Length = (List.last parts).Span.End - parts.Head.Span.Start }, $"Write {(List.last parts).Text}, or another name without a dot. The tables of a catalog that was added are read, not changed.")
 
         /// Column names in parentheses, where they are written.
         member this.ColumnNames() : SqlIdentifier list =
@@ -2338,9 +2339,9 @@ module internal SqlParser =
 
         member this.Show() : SqlStatement =
             this.ExpectWord("SHOW", "")
-            if this.AcceptWord "TABLES" then SqlStatement.ShowTables
+            if this.AcceptWord "TABLES" then SqlStatement.ShowTables(if this.AcceptWord "FROM" then Some(this.Name "of a catalog after FROM") else None)
             elif this.IsWord "CREATE" || this.AtName() && this.PeekAt(1).Kind <> SqlTokenKind.Word then
-                this.Fail("SHOW lists the tables and views alone", this.Peek.Span, "SHOW TABLES names them, DESCRIBE t gives the columns of one.")
+                this.Fail("SHOW lists the tables and views alone", this.Peek.Span, "SHOW TABLES names them, SHOW TABLES FROM c those of a catalog that was added, DESCRIBE t gives the columns of one.")
             else this.Expected("TABLES", "after SHOW")
 
         /// `table`, `'file'`, `read_csv(...)`, or a query.

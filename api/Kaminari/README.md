@@ -249,6 +249,11 @@ record Sale(string Region, decimal Amount, DateOnly Day, bool Paid);
   says so when it is read, and works again once there is such a table. `catalog.Add("v", catalog.Query(..))` reads its tables anew each time, too.
 * **A query over files** is a statement as well: each run lists them again, and reads those there are then, as they are then. Files that are the same by their size and the time they were written (or the store's tag) are not opened for
   their columns and statistics again. Of a directory of very many files, or in a store far away, the listing is felt: `ToDataFrame()` keeps rows that are queried again and again.
+* **Catalogs in a catalog**: `catalog.Add("lake", Lakehouse.Delta("/data/lake"))` names every Delta table of a directory: `FROM lake.sales` is the one in `sales`, `FROM lake.gold.sales` the one in `gold/sales`. Nothing is registered one by one, and no
+  `AllowFileReads` is needed, as the program named the directory. `catalog.Add("other", otherCatalog)` does so with the tables and views of another `SqlCatalog`, which keep its functions, time zone and permissions. Tables of all of them go together in one query, planned as one.
+  * Each run reads the newest version of each table, one version however often the table is named, and finds tables that were made since.
+  * Columns are `sales.id` or `lake.sales.id`, all of them `lake.sales.*`; where a table `sales` of the catalog's own stands beside it, only the longer name is not ambiguous.
+  * `SHOW TABLES` has such a one as a `CATALOG`, `SHOW TABLES FROM lake` lists its tables, `DESCRIBE lake.sales` tells their columns. They are read, not changed: no `INSERT INTO lake.sales` yet.
 * **Files named in SQL**: `SELECT * FROM 'sales/*.parquet'`, `FROM read_csv('sales.csv', delim := ';', types := {'code': 'VARCHAR'})`. **Off unless the program says `new SqlCatalog { AllowFileReads = true }`**: whoever writes the text
   then reads every file the program may read, and no text can switch it on. `COPY` reads by the same rule; that it writes is up to the program, which calls `Execute` for it.
   * The path is a file, a directory or a glob, in single quotes; its extension says the format (`.parquet`, `.csv`, `.tsv`, `.json`, `.jsonl`, `.arrow`, `.avro`, `.orc`, `.xlsx`, `.xlsb`, `.xls`, `.ods`). Without an alias the table goes by the file's name: `SELECT a.id FROM 'a.csv'`.
@@ -378,6 +383,7 @@ record Sale(string Region, decimal Amount, DateOnly Day, bool Paid);
 | `Files/FileColumns.cs` | A planned query bound with the columns of a file: names, UUIDs, marks, the order it declares |
 | `Files/FileFormats.cs`, `Files/FileWrites.cs` | The formats' writers as a run drives them; one file whole or not at all, a stream, a dataset |
 | `Sql/SqlCatalog.cs`, `Sql/SqlCatalog.Changes.cs` | `SqlCatalog`: the tables and functions of SQL queries by name; the tables that SQL makes, and the statements that change them (as queries: `Samidare/Sql/SqlChanges.fs`) |
+| `Sql/SqlCatalog.Added.cs`, `Sql/Lakehouse.cs`, `Sql/CatalogListing.cs` | Catalogs added to a catalog: another one, and a directory of Delta tables (`kernel/Inazuma.Lakehouse/DeltaDirectory.cs`); their tables listed |
 | `Sql/SqlStatement.cs` | `SqlStatement`: one of a text of several |
 | `Query.cs` | `Query<T>` (an `IQueryable<T>`: compiles, refuses, binds, reads the rows) and its provider |
 | `Linq/QueryExtensions.cs` | `AsQuery()` |
@@ -401,5 +407,5 @@ facade and by LINQ to Objects; one that is refused is listed with its reasons in
 refused, no more and no less. `QueryTests.cs` has what the shapes cannot tell (when rows are enumerated and let go,
 failures, what a refusal says). `ScanShapeTests.cs` runs every shape again from files of each format; `ScanTests.cs` has the rules of columns, types, partitions and options. Every shape
 runs over a SQL query over a view too, as rows of a type. `WriteTests.cs` writes the rows of every shape in each format and reads them again, and has the rules of what is written. `DataFrameTests.cs`, `ShowTests.cs`, `SummaryTests.cs` and `ExchangeTests.cs` have the rules of frames.
-`SqlCatalogTests.cs` has the rules of catalogs, `As<T>` and data readers, `SqlTableTests.cs` those of tables and views made in SQL, `SqlParameterTests.cs` those of parameters, `SqlStatementsTests.cs` those of texts of several statements, `ExplainTests.cs` those of plans as text. `tests/Kaminari.Aot.Tests` publishes the
+`SqlCatalogTests.cs` has the rules of catalogs, `As<T>` and data readers, `SqlTableTests.cs` those of tables and views made in SQL, `LakehouseTests.cs` those of catalogs in a catalog, `SqlParameterTests.cs` those of parameters, `SqlStatementsTests.cs` those of texts of several statements, `ExplainTests.cs` those of plans as text. `tests/Kaminari.Aot.Tests` publishes the
 same shapes with Native AOT and compares what they give with the JIT's rows and with LINQ to Objects.

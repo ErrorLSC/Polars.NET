@@ -20,7 +20,7 @@ it through its facade, `api/Kaminari`.
   time, dates and times moved by a duration, a substring counted from the start, strings in upper and lower case, in Unicode's normalization forms and behind each other,
   numbers rounded to places, booleans as numbers, checked casts and checked counts under a guard, absolute values.
 * **Types:** every fixed-width Arrow type of up to 128 bits, strings, binaries and dictionaries of them.
-* **Delta tables:** `kernel/Inazuma.Lakehouse` has the table in a directory as a table of the engine (`DeltaTable`, `DeltaBatchSource`), over the same datasets; `Seseragi.Lakehouse` reads the log.
+* **Delta tables:** `kernel/Inazuma.Lakehouse` has the table in a directory as a table of the engine (`DeltaTable`, `DeltaBatchSource`) and a directory of them (`DeltaDirectory`, `LakeTable`), over the same datasets; `Seseragi.Lakehouse` reads the log.
 * **Files:** `kernel/Inazuma.Files` has Parquet files as a table (`ParquetBatchSource` over `Seseragi.Files`' datasets), with what their
   footers say of rows and values for the optimizer, and the order of the rows, of one file or of several that follow each other, that the footers prove and a read can check.
   CSV, JSON, Arrow IPC, ORC and Avro files are tables too (`ReaderBatchSource`): their readers read the columns asked for, filter the rows and stop at a limit. What they

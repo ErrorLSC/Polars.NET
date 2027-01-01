@@ -762,7 +762,9 @@ type internal SqlStatementText(text: string, statement: Kaminari.Samidare.Sql.Sq
         | Kaminari.Samidare.Sql.SqlStatement.Describe(_, query) -> Some query
         | Kaminari.Samidare.Sql.SqlStatement.Copy copy -> Some copy.Query
         | _ -> None
-    member _.ShowsTables = (match statement with Kaminari.Samidare.Sql.SqlStatement.ShowTables -> true | _ -> false)
+    member _.ShowsTables = (match statement with Kaminari.Samidare.Sql.SqlStatement.ShowTables _ -> true | _ -> false)
+    /// The catalog whose tables are shown: `SHOW TABLES FROM lake`.
+    member _.ShownFrom = (match statement with Kaminari.Samidare.Sql.SqlStatement.ShowTables from -> from | _ -> None)
     member _.Describes = (match statement with Kaminari.Samidare.Sql.SqlStatement.Describe _ -> true | _ -> false)
     /// The statement whose plan is asked for.
     member _.Explained =
@@ -826,11 +828,12 @@ type SqlFrontend =
                    counted <- part.Span.Start
                    SqlStatementText(text, part.Statement, part.Span, line, part.Reads) |])
 
-    /// The catalog as one statement reads it. `opened`: the files that texts read, its own and those of the views it reads, as tables. `listTable` makes a table of one column of many values
+    /// The catalog as one statement reads it. `opened`: the files that texts read, its own and those of the views it reads, as tables. `outside`: what the names of several parts
+    /// that they read were found to be, by the names as written. `listTable` makes a table of one column of many values
     /// given as a list (an array of string, int, int64 or DateOnly, or of their nullable forms), or null where it makes none.
     static member internal Reading
         (catalog: Kaminari.Samidare.Sql.SqlCatalog, backend: IQueryBackend, opened: System.Collections.Generic.IReadOnlyDictionary<Kaminari.Samidare.Sql.SqlFiles, ILogicalTableSource>,
-         listTable: System.Func<System.Array, ILogicalTableSource>) : Kaminari.Samidare.Sql.SqlReading =
+         outside: System.Collections.Generic.IReadOnlyDictionary<string, Kaminari.Samidare.Sql.SqlOutside>, listTable: System.Func<System.Array, ILogicalTableSource>) : Kaminari.Samidare.Sql.SqlReading =
         let tableOf (list: Kaminari.Samidare.Sql.SqlListParameter) =
             if list.Values.Length < Kaminari.Samidare.Sql.SqlParameters.LongList then None
             else
@@ -844,7 +847,7 @@ type SqlFrontend =
                 use _schemas = PlanSchemaCache.Enter()
                 let sql = query |> Kaminari.Samidare.Sql.SqlQueries.translateParsed catalog backend.SupportsAssertions backend.RunsWindowFrames marker tableOf (QueryPlans.optimizeRows false backend) files text
                 PlannedTables.table "query" (SqlFrontend.WithNullability(sql.Plan, sql.Columns)) sql.Plan sql.Sources sql.InAnyOrder)
-        Kaminari.Samidare.Sql.SqlReading(catalog, plan)
+        Kaminari.Samidare.Sql.SqlReading(catalog, plan, Outside = outside)
 
     /// A SQL query over the catalog's tables, or that of a `COPY`, as a table of its rows: its names and types resolved, not optimized. Fails with SqlException where the text is not a query over these tables.
     static member internal Table(reading: Kaminari.Samidare.Sql.SqlReading, statement: SqlStatementText) : PlannedTable = reading.Plan(statement.Text, statement.Query.Value, statement.Reads)
@@ -859,14 +862,15 @@ type SqlFrontend =
     static member internal Change(reading: Kaminari.Samidare.Sql.SqlReading, statement: SqlStatementText) : Kaminari.Samidare.Sql.SqlChange option =
         Depth.guarded (fun () -> Kaminari.Samidare.Sql.SqlChanges.change reading statement.Text statement.Reads statement.Statement)
 
-    /// What there is in the catalog, by name: a table SQL made (TABLE), a view (VIEW), or what the program added (ADDED).
+    /// What there is in the catalog, by name: a table SQL made (TABLE), a view (VIEW), or what the program added (ADDED; with tables of its own: CATALOG).
     static member internal Listed(catalog: Kaminari.Samidare.Sql.SqlCatalog) : struct (string * string) array =
         catalog.Listed
         |> Array.map (fun (struct (name, table)) ->
             match table with
             | Kaminari.Samidare.Sql.SqlTable.Made _ -> struct (name, "TABLE")
             | Kaminari.Samidare.Sql.SqlTable.View _ -> struct (name, "VIEW")
-            | Kaminari.Samidare.Sql.SqlTable.Given _ -> struct (name, "ADDED"))
+            | Kaminari.Samidare.Sql.SqlTable.Given _ -> struct (name, "ADDED")
+            | Kaminari.Samidare.Sql.SqlTable.Catalog _ -> struct (name, "CATALOG"))
 
     /// The columns that DESCRIBE tells of: each name, its type, whether it may hold a null, and its DEFAULT as it was written, or null.
     static member internal Described(reading: Kaminari.Samidare.Sql.SqlReading, statement: SqlStatementText) : struct (string * string * bool * string) array =

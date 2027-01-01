@@ -1085,7 +1085,7 @@ module internal SqlQueries =
     and private sortByOutputs (t: SqlTranslation) (env: SqlEnvironment) (bound: SqlBound) (orderBy: SqlOrderItem list) : SqlBound =
         if orderBy.IsEmpty then bound
         else
-            let relation = { Name = None; Columns = bound.Columns |> List.map (fun o -> { Name = o.Name; Internal = o.Internal; Type = o.Type; Field = None; Unqualified = true }); IsItem = false }
+            let relation = { Name = None; Columns = bound.Columns |> List.map (fun o -> { Name = o.Name; Internal = o.Internal; Type = o.Type; Field = None; Unqualified = true }); Within = []; IsItem = false }
             let binder =
                 { Text = t.Text
                   Scope = { Relations = [ relation ]; Outer = env.Outer }
@@ -1136,7 +1136,7 @@ module internal SqlQueries =
         let columns =
             bound.Columns
             |> List.mapi (fun i o -> { Name = (if i < renames.Length then renames.[i].Text else o.Name); Internal = o.Internal; Type = o.Type; Field = None; Unqualified = true })
-        { Name = alias |> Option.map (fun a -> a.Name); Columns = columns; IsItem = false }
+        { Name = alias |> Option.map (fun a -> a.Name); Columns = columns; Within = []; IsItem = false }
 
     /// The columns of a table (each with its name, the IR column's and its type) by the names of an alias's list, which renames the first of them.
     and private aliased (t: SqlTranslation) (table: string) (alias: SqlTableAlias option) (span: SqlSpan) (columns: (string * string * LogicalType) list) : SqlColumn list =
@@ -1148,13 +1148,13 @@ module internal SqlQueries =
             { Name = (if i < renames.Length then renames.[i].Text else n); Internal = internalName; Type = ty; Field = None; Unqualified = true })
 
     /// The rows of a source, under fresh names.
-    and private scanOf (t: SqlTranslation) (source: ILogicalTableSource) (name: SqlIdentifier option) (alias: SqlTableAlias option) (span: SqlSpan) : LogicalPlan * SqlRelation list =
+    and private scanOf (t: SqlTranslation) (source: ILogicalTableSource) (within: SqlIdentifier list) (name: SqlIdentifier option) (alias: SqlTableAlias option) (span: SqlSpan) : LogicalPlan * SqlRelation list =
         let fields = source.Schema.Fields
         let renamed = fields |> List.map (fun f -> f.Name, t.Fresh f.Name, f.DataType)
         let scan = LogicalPlan.Scan(LogicalPlanSource.Slot(t.Slot source), source.Schema)
         let plan = LogicalPlan.Project(scan, List.map2 (fun (_, fresh, _) (f: LogicalField) -> fresh, col f.Name) renamed fields)
         let shown = match name with Some name -> name.Text | None -> "The table of files"
-        plan, [ { Name = name; Columns = aliased t shown alias span renamed; IsItem = false } ]
+        plan, [ { Name = name; Columns = aliased t shown alias span renamed; Within = within; IsItem = false } ]
 
     and private bindTable (t: SqlTranslation) (env: SqlEnvironment) (ref: SqlTableRef) : LogicalPlan * SqlRelation list =
         match ref with
@@ -1175,12 +1175,18 @@ module internal SqlQueries =
                     | name when name.AsSpan().IndexOfAny("*?[") >= 0 -> None
                     | name -> Some { Text = name; Quoted = false; Span = path.Span }
                 | _ -> None
-            scanOf t source named alias span
+            scanOf t source [] named alias span
+        // A table of a catalog that was added: never a common table expression.
+        | SqlTableRef.Table(_ :: _ :: _ as name, alias, span) ->
+            let place = SqlNameText.span name
+            let source =
+                match t.Catalog with
+                | :? IQualifiedTables as tables -> (try tables.Find name with SqlTableUnreadable(reason, hint) -> fail t place reason hint)
+                | _ -> fail t place "Table names of several parts are not supported here" None
+            let within, last = List.splitAt (name.Length - 1) name
+            scanOf t source (if alias.IsSome then [] else within) (Some(alias |> Option.map _.Name |> Option.defaultValue last.Head)) alias span
         | SqlTableRef.Table(name, alias, span) ->
-            let part =
-                match name with
-                | [ part ] -> part
-                | _ -> fail t span "Qualified table names (schema.table) are not supported yet" None
+            let part = name.Head
             let relationName = alias |> Option.map (fun a -> a.Name) |> Option.defaultValue part
             let named = aliased t relationName.Text alias span
             match env.Barred |> List.tryFind (fun (barred, _, _) -> SqlNames.matches part barred.Text) with
@@ -1198,16 +1204,19 @@ module internal SqlQueries =
                 let renamed = bound.Columns |> List.map (fun o -> o.Name, t.Fresh o.Name, o.Type)
                 let body = if t.HoldsSubqueries bound.Plan then bound.Plan else LogicalPlan.Shared(id, bound.Plan)
                 let plan = LogicalPlan.Project(body, List.map2 (fun (_, fresh, _) (o: SqlOutput) -> fresh, col o.Internal) renamed bound.Columns)
-                plan, [ { Name = Some relationName; Columns = named renamed; IsItem = false } ]
+                plan, [ { Name = Some relationName; Columns = named renamed; Within = []; IsItem = false } ]
             | None ->
-                match (try t.FindTables part with SqlViewUnreadable(reason, hint) -> fail t part.Span reason hint) with
-                | [ (_, source) ] -> scanOf t source (Some relationName) alias span
+                match (try t.FindTables part with SqlTableUnreadable(reason, hint) -> fail t part.Span reason hint) with
+                | [ (_, source) ] -> scanOf t source [] (Some relationName) alias span
                 | [] when env.Defining |> Option.exists (fun name -> SqlNames.matches part name.Text) ->
                     fail t part.Span $"The common table expression {part.Text} reads itself" (Some "A query that does is written WITH RECURSIVE.")
                 | [] ->
                     let hint =
                         if part.Quoted && part.Text.AsSpan().IndexOfAny('/', '\\', '.') >= 0 then Some "In double quotes it is a table's name: write a file's path in single quotes."
-                        else SqlNames.suggest part.Text t.Catalog.TableNames |> Option.map (fun n -> $"Did you mean {n}?")
+                        else
+                        match t.Catalog with
+                        | :? IQualifiedTables as tables when (tables.With part.Text).IsSome -> tables.With part.Text |> Option.map (fun known -> $"Did you mean {known}?")
+                        | _ -> SqlNames.suggest part.Text t.Catalog.TableNames |> Option.map (fun n -> $"Did you mean {n}?")
                     fail t part.Span $"Unknown table {part.Text}" hint
                 | many ->
                     let names = many |> List.map fst |> String.concat ", "
@@ -1317,6 +1326,7 @@ module internal SqlQueries =
                         |> List.collect (fun r ->
                             [ { r with Columns = r.Columns |> List.map (fun c -> { c with Unqualified = false }) }
                               { Name = None
+                                Within = []
                                 IsItem = false
                                 Columns =
                                   r.Columns
@@ -1375,7 +1385,7 @@ module internal SqlQueries =
         let columns =
             given
             |> List.mapi (fun i (n, itemType) -> { Name = (if i < renames.Length then renames.[i].Text else n); Internal = t.Fresh n; Type = itemType; Field = None; Unqualified = true })
-        let relation = { Name = Some(alias |> Option.map _.Name |> Option.defaultValue { Text = name; Quoted = false; Span = span }); Columns = columns; IsItem = true }
+        let relation = { Name = Some(alias |> Option.map _.Name |> Option.defaultValue { Text = name; Quoted = false; Span = span }); Columns = columns; Within = []; IsItem = true }
         match left, constantSeries t series span numbers with
         | None, Some source ->
             let scan = LogicalPlan.Scan(LogicalPlanSource.Slot(t.Slot source), (source :> ILogicalTableSource).Schema)
@@ -1781,7 +1791,7 @@ module internal SqlQueries =
         let renames = alias |> Option.map (fun a -> a.Columns) |> Option.defaultValue []
         if renames.Length > all.Length then fail t span $"UNPIVOT gives {all.Length} columns; the alias names {renames.Length}" None
         let all = all |> List.mapi (fun i c -> if i < renames.Length then { c with Name = renames.[i].Text } else c)
-        rows, { Name = alias |> Option.map (fun a -> a.Name); Columns = all; IsItem = false }
+        rows, { Name = alias |> Option.map (fun a -> a.Name); Columns = all; Within = []; IsItem = false }
 
     /// A FROM item as a node of its own.
     and private flatten (t: SqlTranslation) (env: SqlEnvironment) (ref: SqlTableRef) : FromNode =
@@ -1937,7 +1947,7 @@ module internal SqlQueries =
             |> List.choose (fun (_, column, columnType, field) ->
                 field |> Option.map (fun field -> column, ScalarExpr.Function(ScalarFunction.StructFieldByName, [ col item; ScalarExpr.Literal(LiteralValue.String field) ], columnType)))
         let rows (plan: LogicalPlan) = if members.IsEmpty then explode plan else LogicalPlan.WithColumns(explode plan, members)
-        FromNode.Unnest(left, rows, { Name = Some relationName; Columns = columns; IsItem = members.IsEmpty })
+        FromNode.Unnest(left, rows, { Name = Some relationName; Columns = columns; Within = []; IsItem = members.IsEmpty })
 
     /// UNNEST(list, ...) after the items to its left, which it takes in: their rows, one for each item of the row's list with
     /// the item in a column of its own (several lists: side by side, a column for each), WITH ORDINALITY its number in another (`keepsUnmatched`: a row whose list has no item, or is NULL, stays with a NULL).
@@ -1971,7 +1981,7 @@ module internal SqlQueries =
         let kept = relations |> List.collect (fun r -> r.Columns) |> List.map (fun c -> c.Internal) |> List.distinct
         let items = List.map2 (fun (list, itemType) (c: SqlColumn) -> c.Internal, list, itemType) bound (List.take bound.Length columns)
         let explode = takenApart t kept items (if ordinality then Some (List.last columns).Internal else None) keepsUnmatched
-        let relation = { Name = Some name; Columns = columns; IsItem = lists.Length = 1 }
+        let relation = { Name = Some name; Columns = columns; Within = []; IsItem = lists.Length = 1 }
         FromNode.Unnest(left, explode, relation)
 
     /// A FROM item as a node of its own, which comes after `before`: a query that reads the rows of those items without the
@@ -2145,10 +2155,10 @@ module internal SqlQueries =
         let relations = relationsOf from
         // Two FROM items under one name are ambiguous wherever they are named.
         relations
-        |> List.choose (fun r -> r.Name)
-        |> List.groupBy (fun n -> n.Text.ToUpperInvariant())
+        |> List.choose (fun r -> r.Name |> Option.map (fun last -> SqlNameText.shown r.Path, last))
+        |> List.groupBy (fun (path, _) -> path.ToUpperInvariant())
         |> List.tryFind (fun (_, ns) -> ns.Length > 1)
-        |> Option.iter (fun (_, ns) -> fail t ns.[1].Span $"The name {ns.[1].Text} is given to two tables in this FROM" (Some "Give one of them another alias."))
+        |> Option.iter (fun (_, ns) -> fail t (snd ns.[1]).Span $"The name {fst ns.[1]} is given to two tables in this FROM" (Some "Give one of them another alias."))
         let scope = { Relations = relations; Outer = env.Outer }
         // The name an item gives itself is read by the items behind it, WHERE and HAVING (the last of two alike), where no column has it.
         let s =
@@ -2292,7 +2302,8 @@ module internal SqlQueries =
                 | SqlSelectItem.Expr(e, alias) -> [ displayName t e alias, bindItem e, Some e ]
                 // `s.*`, `t.s.*`: the fields of a struct, where no table has the name.
                 | SqlSelectItem.Wildcard(Some name, changes, span) when
-                    not (name.Tail.IsEmpty && relations |> List.exists (fun r -> r.Name |> Option.exists (fun n -> SqlNames.matches name.Head n.Text)))
+                    not (SqlNames.within relations name |> Option.exists (fun r -> r.Path.Length = name.Length))
+                    && not (name.Tail.IsEmpty && relations |> List.exists (fun r -> r.Name |> Option.exists (fun n -> SqlNames.matches name.Head n.Text)))
                     && (name.Length > 1 || not (SqlNames.resolve scope name).IsNotFound)
                     ->
                     let whole = { Kind = SqlExprKind.Column name; Span = span }
@@ -2313,8 +2324,11 @@ module internal SqlQueries =
                         | Some [ q ] ->
                             match relations |> List.filter (fun r -> r.Name |> Option.exists (fun n -> SqlNames.matches q n.Text)) with
                             | [] -> fail t span $"No table or alias named {q.Text} in this query" None
-                            | rs -> rs
-                        | Some _ -> fail t span "Qualified names before .* are not supported" None
+                            | [ r ] -> [ r ]
+                            | many ->
+                                let choices = many |> List.map (fun r -> SqlNameText.shown r.Path + ".*") |> String.concat " or "
+                                fail t span $"{q.Text}.* is ambiguous: it could be {choices}" (Some "Give one of the tables an alias.")
+                        | Some name -> SqlNames.within relations name |> Option.toList
                     if reached.IsEmpty then fail t span "SELECT * needs a FROM" None
                     [ for r in reached do
                           for c in r.Columns do

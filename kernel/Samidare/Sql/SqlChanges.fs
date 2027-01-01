@@ -105,18 +105,23 @@ module internal SqlChanges =
     let private ofProgram text (name: SqlIdentifier) =
         fail text name.Span $"{name.Text} was added by the program, and SQL only reads it" $"A table of SQL's own is a copy: CREATE TABLE {name.Text}_copy AS SELECT * FROM {name.Text}."
 
+    let private isCatalog text (name: SqlIdentifier) =
+        fail text name.Span $"{name.Text} is a catalog that the program added" $"Give the table another name. The catalog's own are read as {name.Text}.sales, and in the program catalog.Remove(\"{name.Text}\") takes it away."
+
     /// The table a statement changes.
     let private made (catalog: SqlCatalog) text (name: SqlIdentifier) : string * SqlTableColumn list * ILogicalTableSource =
         match catalog.Find name with
         | [ (registered, SqlTable.Made(columns, source)) ] -> registered, columns, source
         | (_, SqlTable.View _) :: _ -> fail text name.Span $"{name.Text} is a view, which has no rows of its own" "Change the table it reads."
         | (_, SqlTable.Given _) :: _ -> ofProgram text name
+        | (_, SqlTable.Catalog _) :: _ -> isCatalog text name
         | _ -> unknown catalog text name "table"
 
     /// Whether CREATE goes on, where there may be something of the name: a table in the place of a table, a view in that of a view.
     let private canMake (catalog: SqlCatalog) text (name: SqlIdentifier) (existing: SqlExisting) (isView: bool) : bool =
         match catalog.Find { name with Quoted = false }, existing with
         | [], _ -> true
+        | (_, SqlTable.Catalog _) :: _, _ -> isCatalog text name
         | _, SqlExisting.Kept -> false
         | (_, SqlTable.Given _) :: _, SqlExisting.Replaced -> ofProgram text name
         | (_, table) :: _, _ ->
@@ -424,6 +429,7 @@ module internal SqlChanges =
             | [] when ifExists -> ()
             | [] -> unknown catalog text name what
             | (_, SqlTable.Given _) :: _ -> fail text name.Span $"{name.Text} was added by the program, which takes it away too" $"In the program: catalog.Remove(\"{name.Text}\")."
+            | (_, SqlTable.Catalog _) :: _ -> isCatalog text name
             | (registered, table) :: _ ->
                 if (match table with SqlTable.View _ -> true | _ -> false) <> isView then
                     let other = if isView then "TABLE" else "VIEW"
@@ -456,6 +462,7 @@ module internal SqlChanges =
         | SqlStatement.Alter(name, _, SqlAlteration.RenameTable after) ->
             let table, columns, source = made catalog text name
             match catalog.Find { after with Quoted = false } with
+            | (_, SqlTable.Catalog _) :: _ -> isCatalog text after
             | (other, _) :: _ when other <> table -> fail text after.Span $"There is a table or a view {other}" "Rename it or take it away first."
             | _ ->
                 catalog.Unregister table |> ignore
@@ -465,6 +472,6 @@ module internal SqlChanges =
         | SqlStatement.Copy _
         | SqlStatement.Merge _
         | SqlStatement.Query _
-        | SqlStatement.ShowTables
+        | SqlStatement.ShowTables _
         | SqlStatement.Describe _
         | SqlStatement.Explain _ -> failwith "[Samidare Bug] The statement is not one of a table alone."

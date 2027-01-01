@@ -138,7 +138,7 @@ module internal SqlExpressions =
                 |> List.tryPick (fun r ->
                     r.Columns
                     |> List.tryFind (fun c -> c.Internal = name)
-                    |> Option.map (fun c -> match r.Name with Some n -> $"{n.Text}.{c.Name}" | None -> c.Name))
+                    |> Option.map (fun c -> SqlNames.qualified r c))
                 |> Option.defaultValue name
             let replace (name: string) (_: LogicalType) =
                 match grouping.Keys |> List.tryFind (fun (key, _) -> key = ScalarExpr.Column name) with
@@ -155,7 +155,7 @@ module internal SqlExpressions =
             |> Option.map (fun row ->
                 [ for c in row.Columns do
                       let field = { Text = c.Name; Quoted = true; Span = e.Span }
-                      field, { e with Kind = SqlExprKind.Column [ { row.Name.Value with Quoted = true; Span = e.Span }; field ] } ])
+                      field, { e with Kind = SqlExprKind.Column((row.Path |> List.map (fun part -> { part with Quoted = true; Span = e.Span })) @ [ field ]) } ])
         | _ -> None
 
     and private bindNode (binder: SqlBinder) (e: SqlExpr) : SqlValue =
@@ -1737,7 +1737,7 @@ module internal SqlExpressions =
         let scope =
             { binder.Scope with
                 Relations =
-                    { Name = None; Columns = named; IsItem = false }
+                    { Name = None; Columns = named; Within = []; IsItem = false }
                     :: (binder.Scope.Relations |> List.map (fun r -> { r with Columns = r.Columns |> List.map around })) }
         let inner =
             { binder with
@@ -2197,7 +2197,7 @@ module internal SqlExpressions =
             // (An item hides a parameter of its name.)
             let hidden (c: SqlColumn) = items |> List.exists (fun item -> SqlNames.matches item c.Name)
             let around = binder.Scope.Relations |> List.map (fun r -> { r with Columns = r.Columns |> List.filter (hidden >> not) })
-            within { binder with Scope = { binder.Scope with Relations = { Name = None; Columns = columns; IsItem = false } :: around } }
+            within { binder with Scope = { binder.Scope with Relations = { Name = None; Columns = columns; Within = []; IsItem = false } :: around } }
         | SqlExprKind.Function call ->
             match functionName call with
             | Some name when String.Equals(name, itself, StringComparison.OrdinalIgnoreCase) -> fail binder e.Span $"{itself}() calls itself" (Some "What repeats is WITH RECURSIVE in a query, or a function of the program's: catalog.AddFunction(name, function).")
